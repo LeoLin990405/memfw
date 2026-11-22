@@ -913,18 +913,37 @@ def test_m1_6_keyword_window_chunking_boundary_and_tight_timeout(
     rule_ids = engine.scan_rule_ids(payload)
     assert "okta-access-token" in rule_ids
 
-    # Packed keyword stream spans multiple 32KiB chunks and respects mid-window timeout
-    packed = "okta" * 40_000
+    # Continuous keyword stream (>85 KiB across 3 chunks) respects deadline inside chunk loop
+    okta_rule = next(r for r in engine.rules if r.rule_id == "okta-access-token")
+    okta_only = GitleaksEngine(
+        source_version=engine.source_version,
+        license_name=engine.license,
+        source_toml_sha256=engine.source_toml_sha256,
+        global_allowlist=engine.global_allowlist,
+        rules=(okta_rule,),
+    )
+    packed = ("okta " + ("x" * 300)) * 280  # 280 hits -> single merged window of ~85,400 chars
     call_count = 0
+    entered_windowed = False
+    orig_windowed = gitleaks_mod._iter_keyword_windowed_matches
+
+    def spy_windowed(*args: object, **kwargs: object) -> object:
+        nonlocal entered_windowed
+        entered_windowed = True
+        return orig_windowed(*args, **kwargs)  # type: ignore[arg-type]
 
     def fake_monotonic() -> float:
         nonlocal call_count
         call_count += 1
-        return 100.0 if call_count <= 4 else 120.0
+        # 1 (scan_text) + 1 (rule) + 280 (raw_spans) + 1 (chunk #1) = 283; chunk #2 hits timeout
+        return 100.0 if call_count <= 283 else 120.0
 
+    monkeypatch.setattr(gitleaks_mod, "_iter_keyword_windowed_matches", spy_windowed)
     monkeypatch.setattr(gitleaks_mod.time, "monotonic", fake_monotonic)
     with pytest.raises(gitleaks_mod.GitleaksTimeoutError):
-        engine.scan_text(packed, timeout_seconds=1.0)
+        okta_only.scan_text(packed, timeout_seconds=1.0)
+    assert entered_windowed
+    assert call_count == 284
 
 
 def test_m1_4_oversized_blob_emits_finding_without_rev_parse(
@@ -940,14 +959,20 @@ def test_m1_4_oversized_blob_emits_finding_without_rev_parse(
 
     seen_rev_parse_huge: list[tuple[str, ...]] = []
     orig_run_git_text = ide_mod._run_git_text
+    fail_cat_file = False
 
     def spy_run_git_text(
         repo_path: Path, *args: str, timeout: float = 10.0, environ: object = None
     ) -> str:
         if args[:1] == ("rev-parse",) and any(":files/huge.txt" in arg for arg in args[1:]):
             seen_rev_parse_huge.append(args)
-            raise RuntimeError("unreadable tree entry")
-        if args[:2] == ("cat-file", "-s") and any(":files/huge.txt" in arg for arg in args[2:]):
+            if fail_cat_file:
+                raise RuntimeError("unreadable tree entry")
+        if (
+            fail_cat_file
+            and args[:2] == ("cat-file", "-s")
+            and any(":files/huge.txt" in arg for arg in args[2:])
+        ):
             raise RuntimeError("unreadable blob")
         return orig_run_git_text(repo_path, *args, timeout=timeout, environ=environ)  # type: ignore[arg-type]
 
@@ -958,9 +983,19 @@ def test_m1_4_oversized_blob_emits_finding_without_rev_parse(
         max_blob_bytes=16,
         frontmatter_schema_backend="builtin",
     )
-    res = evaluate_prereceive(bare, [RefUpdate(ZERO_OID, c1, "refs/heads/main")], cfg)
-    assert not res.allowed
-    assert any(f.code == "blob_unreadable" for f in res.findings)
+
+    # 1. Real oversized blob: emits blob_too_large and skips final-tree rev-parse
+    res_large = evaluate_prereceive(bare, [RefUpdate(ZERO_OID, c1, "refs/heads/main")], cfg)
+    assert not res_large.allowed
+    assert any(f.code == "blob_too_large" for f in res_large.findings)
+    assert len(seen_rev_parse_huge) == 1
+
+    # 2. Unreadable blob: final-tree rev-parse is skipped so RuntimeError never escapes
+    seen_rev_parse_huge.clear()
+    fail_cat_file = True
+    res_unreadable = evaluate_prereceive(bare, [RefUpdate(ZERO_OID, c1, "refs/heads/main")], cfg)
+    assert not res_unreadable.allowed
+    assert any(f.code == "blob_unreadable" for f in res_unreadable.findings)
 
 
 def test_m1_1_diverged_force_push_detects_shared_leading_dash_file(tmp_path: Path) -> None:
