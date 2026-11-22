@@ -900,3 +900,106 @@ def test_m1_rulesync_guardrail_blocks_tilde_user_when_home_overridden(
     real_user_claude = Path(os.path.expanduser(f"~{getpass.getuser()}")) / ".claude"
     assert not (real_user_claude / "rulesync.jsonc").exists()
     assert not (real_user_claude / ".rulesync").exists()
+
+
+def test_m1_6_keyword_window_chunking_boundary_and_tight_timeout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    engine = load_default_engine()
+    okta_sample = "Okta_token = '002pQ7rV4wN8zJ3lC5tY1bH6dF0gS4aE8uW5xKk9M2'"
+    # Place a valid secret straddling the 32_768-byte chunk boundary inside a continuous window
+    prefix = "Okta " * 6_553  # 32_765 bytes -> secret crosses 32_768 boundary
+    payload = f"{prefix}\n{okta_sample}\n{'Okta ' * 200}"
+    rule_ids = engine.scan_rule_ids(payload)
+    assert "okta-access-token" in rule_ids
+
+    # Packed keyword stream spans multiple 32KiB chunks and respects mid-window timeout
+    packed = "okta" * 40_000
+    call_count = 0
+
+    def fake_monotonic() -> float:
+        nonlocal call_count
+        call_count += 1
+        return 100.0 if call_count <= 4 else 120.0
+
+    monkeypatch.setattr(gitleaks_mod.time, "monotonic", fake_monotonic)
+    with pytest.raises(gitleaks_mod.GitleaksTimeoutError):
+        engine.scan_text(packed, timeout_seconds=1.0)
+
+
+def test_m1_4_oversized_blob_emits_finding_without_rev_parse(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bare, work = _init_bare_and_clone(tmp_path)
+    (work / "files").mkdir()
+    (work / "files" / "huge.txt").write_text("X" * 128, encoding="utf-8")
+    _git(work, "add", ".")
+    _git(work, "commit", "-m", "oversized blob")
+    _git(work, "push", "origin", "HEAD:refs/heads/main")
+    c1 = _git(work, "rev-parse", "HEAD").stdout.strip()
+
+    seen_rev_parse_huge: list[tuple[str, ...]] = []
+    orig_run_git_text = ide_mod._run_git_text
+
+    def spy_run_git_text(
+        repo_path: Path, *args: str, timeout: float = 10.0, environ: object = None
+    ) -> str:
+        if args[:1] == ("rev-parse",) and any(":files/huge.txt" in arg for arg in args[1:]):
+            seen_rev_parse_huge.append(args)
+            raise RuntimeError("unreadable tree entry")
+        if args[:2] == ("cat-file", "-s") and any(":files/huge.txt" in arg for arg in args[2:]):
+            raise RuntimeError("unreadable blob")
+        return orig_run_git_text(repo_path, *args, timeout=timeout, environ=environ)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(ide_mod, "_run_git_text", spy_run_git_text)
+    cfg = PreReceiveConfig(
+        mode="enforce",
+        force_check=True,
+        max_blob_bytes=16,
+        frontmatter_schema_backend="builtin",
+    )
+    res = evaluate_prereceive(bare, [RefUpdate(ZERO_OID, c1, "refs/heads/main")], cfg)
+    assert not res.allowed
+    assert any(f.code == "blob_unreadable" for f in res.findings)
+
+
+def test_m1_1_diverged_force_push_detects_shared_leading_dash_file(tmp_path: Path) -> None:
+    bare, work = _init_bare_and_clone(tmp_path)
+    cfg = tmp_path / "ext" / ".pre-commit-config.yaml"
+    cfg.parent.mkdir()
+    cfg.write_text("repos: []\n", encoding="utf-8")
+    fake_bin = _write_exec(
+        tmp_path / "ext" / "pre-commit",
+        "#!/bin/sh\necho SHOULD_NOT_RUN >&2\nexit 99\n",
+    )
+
+    (work / "base.txt").write_text("base\n", encoding="utf-8")
+    _git(work, "add", "--", "base.txt")
+    _git(work, "commit", "-m", "base")
+    _git(work, "push", "origin", "HEAD:refs/heads/main")
+    base_oid = _git(work, "rev-parse", "HEAD").stdout.strip()
+
+    # Branch A adds --bad-flag.md
+    (work / "--bad-flag.md").write_text("---\nid: 1\n---\n", encoding="utf-8")
+    _git(work, "add", "--", "--bad-flag.md")
+    _git(work, "commit", "-m", "branch A")
+    _git(work, "push", "origin", "HEAD:refs/heads/main")
+    from_oid = _git(work, "rev-parse", "HEAD").stdout.strip()
+
+    # Diverged Branch B from base also adds identical --bad-flag.md (2-dot diff would hide it!)
+    _git(work, "checkout", "-b", "div", base_oid)
+    (work / "--bad-flag.md").write_text("---\nid: 1\n---\n", encoding="utf-8")
+    _git(work, "add", "--", "--bad-flag.md")
+    _git(work, "commit", "-m", "branch B")
+    _git(work, "push", "origin", "HEAD:refs/heads/div")
+    to_oid = _git(work, "rev-parse", "HEAD").stdout.strip()
+
+    findings = run_precommit_on_refs(
+        bare,
+        from_oid,
+        to_oid,
+        config_path=cfg,
+        precommit_bin=fake_bin,
+        refname="refs/heads/main",
+    )
+    assert any(f.code == "precommit_unsafe_path" for f in findings)

@@ -1638,13 +1638,15 @@ def _precommit_selection_args(
         mb_proc = _run_git_in_dir(
             wt, "merge-base", from_ref, new_oid, env=wt_env, timeout=timeout
         )
+        merge_base = mb_proc.stdout.strip() if mb_proc.returncode == 0 else ""
+        diff_base = merge_base or from_ref
         diff_proc = _run_git_in_dir(
             wt,
             "diff",
             "--name-only",
             "--no-ext-diff",
             "-z",
-            from_ref,
+            diff_base,
             new_oid,
             "--",
             env=wt_env,
@@ -1660,13 +1662,18 @@ def _precommit_selection_args(
         bad_changed = _find_leading_dash_path(changed)
         if bad_changed is not None:
             raise _UnsafePrecommitPathError(bad_changed)
-        if mb_proc.returncode == 0 and mb_proc.stdout.strip():
+        if merge_base:
             return ["--from-ref", from_ref, "--to-ref", new_oid]
 
         # No merge-base (e.g. non-fast-forward unrelated force-push): diff changed files directly.
         if not changed:
             return None
-        return ["--files", *changed] if len(changed) <= 500 else ["--all-files"]
+        if len(changed) <= 500:
+            return ["--files", *changed]
+        bad_tracked = _find_leading_dash_path(_list_wt_files(wt, env=wt_env, timeout=timeout))
+        if bad_tracked is not None:
+            raise _UnsafePrecommitPathError(bad_tracked)
+        return ["--all-files"]
 
     tracked = _list_wt_files(wt, env=wt_env, timeout=timeout)
     bad_tracked = _find_leading_dash_path(tracked)

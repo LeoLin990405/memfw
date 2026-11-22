@@ -1770,18 +1770,19 @@ def evaluate_prereceive(
             findings.extend(read_findings)
 
             # Secret check on final blob (runs even for NUL/non-UTF-8 files).
-            blob_oid = _run_git_text(
-                repo_path,
-                "rev-parse",
-                f"{update.new_oid}:{entry.path}",
-                timeout=cfg.git_timeout_seconds,
-                environ=environ,
-            ).strip()
-            if blob_oid not in scanned_secret_blobs and secret_views:
-                scanned_secret_blobs.add(blob_oid)
-                findings.extend(
-                    _scan_secret_views(entry.path, secret_views, scanner=cfg.secret_scanner)
-                )
+            if secret_views:
+                blob_oid = _run_git_text(
+                    repo_path,
+                    "rev-parse",
+                    f"{update.new_oid}:{entry.path}",
+                    timeout=cfg.git_timeout_seconds,
+                    environ=environ,
+                ).strip()
+                if blob_oid not in scanned_secret_blobs:
+                    scanned_secret_blobs.add(blob_oid)
+                    findings.extend(
+                        _scan_secret_views(entry.path, secret_views, scanner=cfg.secret_scanner)
+                    )
 
             if text is None:
                 continue

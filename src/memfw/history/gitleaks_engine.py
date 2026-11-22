@@ -675,21 +675,30 @@ def _iter_keyword_windowed_matches(
             cur_start, cur_end = start, end
     merged.append((cur_start, cur_end))
 
+    chunk_size = 32_768
+    overlap = min(chunk_size // 2, pre_window + post_window + 64)
+    stride = max(1, chunk_size - overlap)
     last_yielded_end = -1
     for win_start, win_end in merged:
-        _check_deadline(deadline)
-        for match in regex.finditer(text, win_start, win_end):
+        sub_start = win_start
+        while sub_start < win_end:
+            sub_end = min(win_end, sub_start + chunk_size)
             _check_deadline(deadline)
-            if match.end() == win_end and win_end < text_len:
-                # Re-validate on unbounded tail so artificial win_end cannot trigger `$`/`\Z`.
-                full_match = regex.match(text, match.start())
-                if full_match is None:
+            for match in regex.finditer(text, sub_start, sub_end):
+                _check_deadline(deadline)
+                if match.end() == sub_end and sub_end < text_len:
+                    # Re-validate on unbounded tail so artificial sub_end cannot trigger `$`/`\Z`.
+                    full_match = regex.match(text, match.start())
+                    if full_match is None:
+                        continue
+                    match = full_match
+                if match.start() < last_yielded_end:
                     continue
-                match = full_match
-            if match.start() < last_yielded_end:
-                continue
-            last_yielded_end = match.end()
-            yield match
+                last_yielded_end = match.end()
+                yield match
+            if sub_end >= win_end:
+                break
+            sub_start += stride
 
 
 @dataclass(frozen=True, slots=True)
