@@ -18,15 +18,30 @@ def weights_for(tier: str, sources: Sequence[str]) -> dict[str, float]:
 
 
 def fit_weights(judgments: Mapping[str, object], *, split: str) -> dict[str, object]:
-    """Fit on the dev split only. A missing ``ranx`` does not change the weights."""
+    """Fit on the dev split only. A missing ``ranx`` does not change the weights.
 
-    del judgments
+    ``judgments`` may carry ``qrels`` and ``runs`` for ``ranx.optimize_fusion``.
+    Empty judgments leave the defaults. Held-out rows are not accepted.
+    """
+
     if split != "dev":
         raise ValueError("split")
-    sources = ("fts", "conversations")
-    baseline = weights_for("fast", sources)
+    baseline = weights_for("fast", ("fts", "conversations"))
     try:
-        import ranx  # noqa: F401
+        from ranx import Qrels, Run, optimize_fusion
     except Exception:
         return {"weights": baseline, "reason": "ranx_unavailable", "split": "dev"}
-    return {"weights": baseline, "reason": "ranx_unused", "split": "dev"}
+    qrels = judgments.get("qrels") if isinstance(judgments, Mapping) else None
+    runs = judgments.get("runs") if isinstance(judgments, Mapping) else None
+    if not isinstance(qrels, Mapping) or not qrels or not isinstance(runs, Mapping) or not runs:
+        return {"weights": baseline, "reason": "ranx_unused", "split": "dev"}
+    fitted = optimize_fusion(
+        Qrels(dict(qrels)),
+        [Run(dict(run), name=str(name)) for name, run in runs.items()],
+        method="wsum",
+        metric="ndcg",
+    )
+    raw = fitted["weights"] if isinstance(fitted, Mapping) else fitted
+    names = [str(name) for name in runs]
+    weights = {name: float(value) for name, value in zip(names, raw, strict=True)}
+    return {"weights": weights, "reason": "ranx", "split": "dev"}

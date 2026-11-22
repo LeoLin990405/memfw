@@ -28,3 +28,21 @@ def test_fit_refuses_non_dev_and_keeps_defaults_without_ranx() -> None:
     assert fitted["weights"] == {"fts": 1.0, "conversations": 1.0}
     assert fitted["reason"] in {"ranx_unavailable", "ranx_unused"}
     assert fitted["split"] == "dev"
+
+
+def test_fit_calls_ranx_when_dev_judgments_are_present() -> None:
+    pytest.importorskip("ranx")
+    fitted = fit_weights(
+        {
+            "qrels": {"q1": {"d1": 1}, "q2": {"d2": 1}},
+            "runs": {
+                "bm25s": {"q1": {"d1": 2.0, "d2": 0.1}, "q2": {"d1": 0.2, "d2": 1.5}},
+                "dense": {"q1": {"d1": 0.4, "d2": 1.2}, "q2": {"d1": 1.1, "d2": 0.3}},
+            },
+        },
+        split="dev",
+    )
+    assert fitted["reason"] == "ranx"
+    assert set(fitted["weights"]) == {"bm25s", "dense"}
+    assert all(isinstance(value, float) for value in fitted["weights"].values())
+    assert weights_for("fast", ("bm25s", "dense")) == {"bm25s": 1.0, "dense": 1.0}
