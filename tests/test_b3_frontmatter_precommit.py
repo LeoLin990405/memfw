@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import io
 import json
 import math
 import os
@@ -17,6 +18,8 @@ import yaml
 from memfw.meta.frontmatter_schema import (
     ALLOWED_SCHEMA_BACKENDS,
     CheckFinding,
+    _is_zero_oid,
+    _schema_with_ecma_anchors,
     extract_frontmatter,
     load_frontmatter_schema,
     render_precommit_config,
@@ -35,6 +38,9 @@ from memfw.meta.ide_prereceive import (
     evaluate_prereceive,
     render_hook_script,
     validate_frontmatter,
+)
+from memfw.meta.ide_prereceive import (
+    main as prereceive_cli_main,
 )
 
 
@@ -473,6 +479,33 @@ if mode == "rc0_fail_json":
         "parse_errors": []
     }}))
     sys.exit(0)
+if mode == "rc0_empty":
+    sys.exit(0)
+if mode == "rc0_non_json":
+    print("all good maybe")
+    sys.exit(0)
+if mode == "rc0_array":
+    print("[]")
+    sys.exit(0)
+if mode == "rc0_unknown_status":
+    print(json.dumps({{"status": "skipped", "errors": [], "parse_errors": []}}))
+    sys.exit(0)
+if mode == "validatorless_custom_req":
+    print(json.dumps({{
+        "status": "fail",
+        "errors": [{{"path": "$.privacy", "message": "'secret' is not allowed"}}],
+        "parse_errors": []
+    }}))
+    sys.exit(1)
+if mode == "leak_canary_error":
+    canary = os.environ.get("CANARY_SECRET", "CANARY")
+    sys.stderr.write(f"stderr secret leak {{canary}}\\n")
+    print(json.dumps({{
+        "status": "fail",
+        "errors": [{{"path": "$.privacy", "message": f"'{{canary}}' is not allowed"}}],
+        "parse_errors": [f"parse {{canary}}"]
+    }}))
+    sys.exit(1)
 if mode == "crash_text":
     sys.stderr.write("fatal schema loader failure\\n")
     sys.exit(2)
@@ -539,17 +572,45 @@ sys.exit(2)
         ("meta_rule_widening", "widening_english_directive"),
     ]
 
-    # 5. rc == 0 with status="fail" still fails closed
-    monkeypatch.setenv("SHIM_MODE", "rc0_fail_json")
-    res_rc0_fail = validate_frontmatter_with_schema(
-        "files/rc0fail.md",
-        _valid_note_md(),
+    # 5. rc == 0 fail-open guards (fail status, empty stdout, non-JSON, array, unknown status)
+    for bad_rc0_mode in (
+        "rc0_fail_json",
+        "rc0_empty",
+        "rc0_non_json",
+        "rc0_array",
+        "rc0_unknown_status",
+    ):
+        monkeypatch.setenv("SHIM_MODE", bad_rc0_mode)
+        res_rc0 = validate_frontmatter_with_schema(
+            "files/rc0-bad.md",
+            _valid_note_md(),
+            backend="check-jsonschema",
+            check_jsonschema_bin=shim_path,
+        )
+        assert res_rc0.ok is False, bad_rc0_mode
+        assert res_rc0.findings[0].severity == "error"
+
+    # 5b. Validator-less check-jsonschema output distinguishes missing vs invalid custom req key
+    monkeypatch.setenv("SHIM_MODE", "validatorless_custom_req")
+    res_invalid_req = validate_frontmatter_with_schema(
+        "files/req-invalid.md",
+        _valid_note_md().replace("privacy: shared\n", "privacy: secret\n"),
+        required_keys=("id", "title", "privacy"),
         backend="check-jsonschema",
         check_jsonschema_bin=shim_path,
     )
-    assert res_rc0_fail.ok is False
-    assert [(f.code, f.rule) for f in res_rc0_fail.findings] == [
-        ("frontmatter_invalid_field", "expires")
+    assert [(f.code, f.rule) for f in res_invalid_req.findings] == [
+        ("frontmatter_invalid_field", "privacy")
+    ]
+    res_missing_req = validate_frontmatter_with_schema(
+        "files/req-missing.md",
+        _valid_note_md().replace("privacy: shared\n", "privacy: '  '\n"),
+        required_keys=("id", "title", "privacy"),
+        backend="check-jsonschema",
+        check_jsonschema_bin=shim_path,
+    )
+    assert [(f.code, f.rule) for f in res_missing_req.findings] == [
+        ("frontmatter_missing_field", "privacy")
     ]
 
     # 6. Non-JSON crash output fails closed
@@ -636,7 +697,9 @@ def test_explicit_jsonschema_backend_unavailable_fails_closed(
 
 
 def test_render_precommit_config_and_cli_hook(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
     rendered = render_precommit_config()
     for forbidden in ("/" + "Users/", "/" + "home/", "/" + "vol"):
@@ -650,14 +713,65 @@ def test_render_precommit_config_and_cli_hook(
     assert "check-jsonschema" in hook_ids
     assert "memfw-frontmatter-schema" in hook_ids
 
+    monkeypatch.chdir(tmp_path)
     good_file = tmp_path / "good.md"
     good_file.write_text(_valid_note_md(), encoding="utf-8")
     bad_file = tmp_path / "bad.md"
     bad_file.write_text("---\nid: only-id\n---\n", encoding="utf-8")
 
-    assert schema_cli_main(["--backend", "builtin", str(good_file)]) == 0
-    assert schema_cli_main(["--backend", "builtin", str(bad_file)]) == 1
+    assert schema_cli_main(["--backend", "builtin", "good.md"]) == 0
+    assert schema_cli_main(["--backend", "builtin", "bad.md"]) == 1
     assert "frontmatter_missing_field" in capsys.readouterr().err
+
+    # CLI fail-closed guards: missing config, invalid backend, unsafe/missing paths
+    assert schema_cli_main(["--config", "missing.json", "good.md"]) == 1
+    assert "frontmatter_config_error" in capsys.readouterr().err
+
+    bad_backend_cfg = tmp_path / "bad-backend.json"
+    bad_backend_cfg.write_text(
+        json.dumps({"frontmatter_schema_backend": "unknown-backend"}), encoding="utf-8"
+    )
+    assert schema_cli_main(["--config", str(bad_backend_cfg), "good.md"]) == 1
+    assert "frontmatter_config_error" in capsys.readouterr().err
+
+    # check_jsonschema_bin relative to config parent resolves properly
+    rel_cfg_dir = tmp_path / "cfgdir"
+    rel_cfg_dir.mkdir()
+    rel_shim = _write_executable_script(
+        rel_cfg_dir / "bin" / "check-js",
+        f"""#!{sys.executable}
+import json, sys
+print(json.dumps({{"status": "ok", "errors": [], "parse_errors": []}}))
+""",
+    )
+    rel_cfg = rel_cfg_dir / "prereceive.json"
+    rel_cfg.write_text(
+        json.dumps(
+            {
+                "frontmatter_schema_backend": "check-jsonschema",
+                "check_jsonschema_bin": "bin/check-js",
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert rel_shim.is_file()
+    assert schema_cli_main(["--config", str(rel_cfg), "good.md"]) == 0
+
+    assert schema_cli_main(["--backend", "builtin", "does-not-exist.md"]) == 1
+    assert "frontmatter_unsafe_path" in capsys.readouterr().err
+
+    link_md = tmp_path / "link.md"
+    link_md.symlink_to(good_file)
+    assert schema_cli_main(["--backend", "builtin", "link.md"]) == 1
+    assert "frontmatter_unsafe_path" in capsys.readouterr().err
+
+    sub_dir = tmp_path / "sub"
+    sub_dir.mkdir()
+    outside = tmp_path / "outside.md"
+    outside.write_text(_valid_note_md(), encoding="utf-8")
+    monkeypatch.chdir(sub_dir)
+    assert schema_cli_main(["--backend", "builtin", "../outside.md"]) == 1
+    assert "frontmatter_unsafe_path" in capsys.readouterr().err
 
 
 def test_precommit_on_refs_real_git_push_lifecycle(tmp_path: Path) -> None:
@@ -695,15 +809,37 @@ leaked_git_vars = {{
 
 assert args[0] == "run"
 cfg_val = args[args.index("--config") + 1]
-from_ref = args[args.index("--from-ref") + 1]
-to_ref = args[args.index("--to-ref") + 1]
+from_ref = None
+to_ref = None
+files_passed = []
+all_files = False
+diff_rc = None
+diff_files = []
 
-diff_proc = subprocess.run(
-    ["git", "diff", "--name-only", from_ref, to_ref],
-    capture_output=True,
-    text=True,
-    check=False,
-)
+if "--from-ref" in args and "--to-ref" in args:
+    from_ref = args[args.index("--from-ref") + 1]
+    to_ref = args[args.index("--to-ref") + 1]
+    # Simulate real pre-commit's 3-dot symmetric diff check (rejects tree OIDs / unrelated commits).
+    diff_proc = subprocess.run(
+        ["git", "diff", "--name-only", "--no-ext-diff", f"{{from_ref}}...{{to_ref}}"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    diff_rc = diff_proc.returncode
+    if diff_proc.returncode != 0:
+        sys.stderr.write(diff_proc.stderr)
+        sys.exit(diff_proc.returncode)
+    diff_files = [line for line in diff_proc.stdout.splitlines() if line.strip()]
+elif "--files" in args:
+    files_idx = args.index("--files") + 1
+    files_passed = args[files_idx:]
+elif "--all-files" in args:
+    all_files = True
+else:
+    sys.stderr.write("missing target flags\\n")
+    sys.exit(2)
+
 checked_files = sorted(
     str(p.relative_to(Path.cwd()))
     for p in Path.cwd().rglob("*")
@@ -716,9 +852,11 @@ with log_file.open("a", encoding="utf-8") as fh:
         "config": cfg_val,
         "from_ref": from_ref,
         "to_ref": to_ref,
+        "files_passed": files_passed,
+        "all_files": all_files,
         "leaked_git_vars": leaked_git_vars,
-        "diff_rc": diff_proc.returncode,
-        "diff_files": [line for line in diff_proc.stdout.splitlines() if line.strip()],
+        "diff_rc": diff_rc,
+        "diff_files": diff_files,
         "checked_files": checked_files,
     }}) + "\\n")
 
@@ -726,7 +864,7 @@ if mode == "timeout":
     time.sleep(2.0)
     sys.exit(0)
 if mode == "fail":
-    sys.stderr.write("check-jsonschema hook failed on staged range\\n")
+    sys.stderr.write("check-jsonschema hook failed SECRET-CANARY-HOOK\\n")
     sys.exit(1)
 sys.exit(0)
 """,
@@ -756,7 +894,7 @@ sys.exit(0)
     assert loaded_cfg.frontmatter_schema_backend == "builtin"
     _install_hook(bare, cfg_json)
 
-    # 1. Initial push (old_oid == ZERO_OID): passes empty tree oid as --from-ref!
+    # 1. Initial push (old_oid == ZERO_OID, no baseline commit): uses --files (no empty tree OID!)
     (work / "files").mkdir()
     (work / "files" / "note-1.md").write_text(_valid_note_md("mem-1", "First"), encoding="utf-8")
     _git(work, "add", "files/note-1.md")
@@ -767,14 +905,12 @@ sys.exit(0)
 
     inv1 = json.loads(invocations_log.read_text(encoding="utf-8").splitlines()[-1])
     assert inv1["leaked_git_vars"] == {}
-    assert inv1["from_ref"] != ZERO_OID
-    assert inv1["from_ref"] == "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
-    assert inv1["to_ref"] == c1
-    assert inv1["diff_rc"] == 0
-    assert inv1["diff_files"] == ["files/note-1.md"]
+    assert inv1["from_ref"] is None
+    assert inv1["to_ref"] is None
+    assert inv1["files_passed"] == ["files/note-1.md"]
     assert inv1["checked_files"] == ["files/note-1.md"]
 
-    # 2. Subsequent push (old_oid == c1 -> new_oid == c2): passes c1..c2
+    # 2. Subsequent push (old_oid == c1 -> new_oid == c2): passes --from-ref c1 --to-ref c2
     (work / "files" / "note-2.md").write_text(_valid_note_md("mem-2", "Second"), encoding="utf-8")
     _git(work, "add", "files/note-2.md")
     _git(work, "commit", "-m", "second commit")
@@ -807,6 +943,42 @@ sys.exit(0)
     assert inv3["diff_rc"] == 0
     assert inv3["diff_files"] == ["files/note-feat.md"]
 
+    # 3b. Orphan branch push (old_oid == ZERO_OID, no common baseline with main) -> uses --files
+    _git(work, "checkout", "--orphan", "feat/orphan")
+    _git(work, "rm", "-rf", ".")
+    (work / "files").mkdir(exist_ok=True)
+    (work / "files" / "orphan.md").write_text(
+        _valid_note_md("mem-orp", "Orphan Note"), encoding="utf-8"
+    )
+    _git(work, "add", "files/orphan.md")
+    _git(work, "commit", "-m", "orphan commit")
+    c_orphan = _git(work, "rev-parse", "HEAD").stdout.strip()
+    push_orphan = _git(work, "push", "-u", "origin", "feat/orphan")
+    assert push_orphan.returncode == 0
+
+    inv_orphan = json.loads(invocations_log.read_text(encoding="utf-8").splitlines()[-1])
+    assert inv_orphan["from_ref"] is None
+    assert inv_orphan["files_passed"] == ["files/orphan.md"]
+
+    # Force-push unrelated commit onto feat/orphan (no merge-base between c_orphan and c_orphan2)
+    _git(work, "checkout", "--orphan", "feat/orphan-2")
+    _git(work, "rm", "-rf", ".")
+    (work / "files").mkdir(exist_ok=True)
+    (work / "files" / "orphan2.md").write_text(
+        _valid_note_md("mem-orp2", "Orphan 2"), encoding="utf-8"
+    )
+    _git(work, "add", "files/orphan2.md")
+    _git(work, "commit", "-m", "unrelated orphan commit")
+    c_orphan2 = _git(work, "rev-parse", "HEAD").stdout.strip()
+    push_force_unrelated = _git(
+        work, "push", "--force", "origin", f"{c_orphan2}:refs/heads/feat/orphan"
+    )
+    assert push_force_unrelated.returncode == 0
+    inv_force = json.loads(invocations_log.read_text(encoding="utf-8").splitlines()[-1])
+    assert inv_force["from_ref"] is None
+    assert inv_force["files_passed"] == ["files/orphan2.md"]
+    assert c_orphan != c_orphan2
+
     # Deleting non-protected feature branch skips pre-commit cleanly
     count_before_del = len(invocations_log.read_text(encoding="utf-8").splitlines())
     del_feat = _git(work, "push", "origin", ":feat/branch-test")
@@ -814,7 +986,7 @@ sys.exit(0)
     assert len(invocations_log.read_text(encoding="utf-8").splitlines()) == count_before_del
     _git(work, "checkout", "main")
 
-    # 4. Pre-commit hook failure in enforce mode REJECTS push
+    # 4. Pre-commit hook failure in enforce mode REJECTS push WITHOUT leaking hook stderr
     state_file.write_text("fail", encoding="utf-8")
     (work / "files" / "note-3.md").write_text(_valid_note_md("mem-3", "Third"), encoding="utf-8")
     _git(work, "add", "files/note-3.md")
@@ -822,6 +994,7 @@ sys.exit(0)
     push_reject = _git(work, "push", "origin", "main", check=False)
     assert push_reject.returncode != 0
     assert "precommit_failed" in push_reject.stderr
+    assert "SECRET-CANARY-HOOK" not in push_reject.stderr
     assert _git(bare, "rev-parse", "refs/heads/main").stdout.strip() == c2
 
     # 5. Pre-commit hook failure in audit mode ALLOWS push and records finding in audit log!
@@ -848,6 +1021,18 @@ sys.exit(0)
     assert last_audit["decision"] == "allow"
     assert last_audit["clean"] is False
     assert any(f["code"] == "precommit_failed" for f in last_audit["findings"])
+    assert "SECRET-CANARY-HOOK" not in audit_log.read_text(encoding="utf-8")
+
+    # 5b. Git symlink (120000) in pushed tree is rejected BEFORE running pre-commit!
+    state_file.write_text("ok", encoding="utf-8")
+    _install_hook(bare, cfg_json)
+    (work / "files" / "sym.md").symlink_to("../outside.md")
+    _git(work, "add", "files/sym.md")
+    _git(work, "commit", "-m", "push git symlink")
+    push_sym = _git(work, "push", "origin", "main", check=False)
+    assert push_sym.returncode != 0
+    assert "precommit_symlink_rejected" in push_sym.stderr
+    _git(work, "reset", "--hard", "origin/main")
 
     # 6. Pre-commit timeout, missing binary, and missing config fail closed in enforce mode!
     state_file.write_text("timeout", encoding="utf-8")
@@ -894,8 +1079,150 @@ sys.exit(0)
     assert eval_missing_precommit.exit_code == 1
     assert any(f.code == "precommit_not_installed" for f in eval_missing_precommit.findings)
 
-    # Sanity check unused symbols/imports are verified cleanly
+    # Sanity check unused symbols/imports and tightened zero OID check
     assert "auto" in ALLOWED_SCHEMA_BACKENDS
     assert isinstance(CheckFinding(code="x", severity="error", path="a", message="b"), CheckFinding)
+    assert _is_zero_oid("0" * 40) is True
+    assert _is_zero_oid("0" * 64) is True
+    assert _is_zero_oid("0" * 10) is False
     fm, parse_errs = extract_frontmatter("files/a.md", _valid_note_md())
     assert fm is not None and parse_errs == []
+
+
+def test_trailing_newline_rejected_and_jsonschema_anchor_parity() -> None:
+    # Vault note fields with trailing newline must NOT bypass ^...$ anchors.
+    for bad_note in (
+        _valid_note_md().replace("privacy: shared\n", 'privacy: "shared\\n"\n'),
+        _valid_note_md().replace("privacy: shared\n", 'privacy: "Local-Private\\n"\n'),
+        _valid_note_md().replace(
+            "created_at: 2026-11-22T00:00:00Z\n", 'created_at: "2026-11-22\\n"\n'
+        ),
+        _valid_note_md().replace(
+            "created_at: 2026-11-22T00:00:00Z\n",
+            'created_at: "2026-11-22T00:00:00Z\\n"\n',
+        ),
+    ):
+        res = validate_frontmatter_with_schema("files/nl.md", bad_note, backend="builtin")
+        assert res.ok is False
+
+    # Meta rule fields with trailing newline must NOT bypass ^...$ anchors.
+    for bad_meta in (
+        _valid_meta_rule_md().replace("id: m-kb-001\n", 'id: "m-kb-001\\n"\n'),
+        _valid_meta_rule_md().replace("scope: base\n", 'scope: "base\\n"\n'),
+        _valid_meta_rule_md().replace("scope: base\n", 'scope: "agent:kimi\\n"\n'),
+        _valid_meta_rule_md().replace("privacy: shared\n", 'privacy: "public\\n"\n'),
+    ):
+        res_m = validate_frontmatter_with_schema("meta/rules/m-nl.md", bad_meta, backend="builtin")
+        assert res_m.ok is False
+
+    # Verify _schema_with_ecma_anchors converts ^/$ consistently for jsonschema regexes too.
+    import re
+
+    anchored = _schema_with_ecma_anchors(load_frontmatter_schema("meta_rule"))
+    assert re.search(anchored["properties"]["id"]["pattern"], "m-kb-001\n") is None
+    assert re.search(anchored["properties"]["scope"]["pattern"], "base\n") is None
+
+
+def test_secret_values_never_leak_and_degraded_reason_is_surfaced(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    canary = "CANARY-FM-SECRET-778899"
+    monkeypatch.setenv("CANARY_SECRET", canary)
+
+    # 1. Builtin & YAML error paths never echo canary values
+    secret_note = (
+        "---\n"
+        "id: mem-sec\n"
+        "title: Secret Leak Check\n"
+        f"privacy: {canary}\n"
+        f"expires: {canary}\n"
+        "---\n"
+    )
+    res_builtin = validate_frontmatter_with_schema("files/sec.md", secret_note, backend="builtin")
+    assert res_builtin.ok is False
+    for f in res_builtin.findings:
+        assert canary not in f.message
+
+    malformed_yaml = f"---\nid: [unclosed: {canary}\n---\n"
+    res_yaml = validate_frontmatter_with_schema(
+        "files/bad-yaml.md", malformed_yaml, backend="builtin"
+    )
+    assert res_yaml.ok is False
+    for f in res_yaml.findings:
+        assert canary not in f.message
+
+    strict_err = validate_frontmatter(
+        "files/strict.md",
+        f"---\nid: m1\ntitle: T\nversion: {canary}\n---\nbody\n",
+        strict_memory_schema=True,
+        backend="builtin",
+    )
+    assert [f.code for f in strict_err] == ["frontmatter_invalid_schema"]
+    assert canary not in strict_err[0].message
+
+    # 2. check-jsonschema shim emitting canary in stderr/errors never leaks into CheckFinding
+    shim = _write_executable_script(
+        tmp_path / "bin" / "check-jsonschema",
+        f"""#!{sys.executable}
+import json, os, sys
+canary = os.environ.get("CANARY_SECRET", "CANARY")
+print(json.dumps({{
+    "status": "fail",
+    "errors": [{{"path": "$.privacy", "message": f"'{{canary}}' invalid"}}],
+    "parse_errors": [f"parse {{canary}}"]
+}}))
+sys.exit(1)
+""",
+    )
+    res_shim = validate_frontmatter_with_schema(
+        "files/sec.md",
+        secret_note,
+        backend="check-jsonschema",
+        check_jsonschema_bin=shim,
+    )
+    assert res_shim.ok is False
+    for f in res_shim.findings:
+        assert canary not in f.message
+
+    # 3. Degraded reason surfaced in PushEvaluationResult, summary_messages, audit log, and CLI
+    bare, work = _init_bare_and_clone(tmp_path / "repo-degraded")
+    (work / "files").mkdir()
+    (work / "files" / "note.md").write_text(_valid_note_md(), encoding="utf-8")
+    _git(work, "add", "files/note.md")
+    _git(work, "commit", "-m", "clean note")
+    new_oid = _git(work, "rev-parse", "HEAD").stdout.strip()
+    _git(work, "push", "-u", "origin", "main")
+
+    missing_cjs = str(tmp_path / "bin" / "absent-check-jsonschema")
+    audit_log = tmp_path / "degraded-audit.jsonl"
+    eval_res = evaluate_prereceive(
+        bare,
+        [RefUpdate(old_oid=ZERO_OID, new_oid=new_oid, refname="refs/heads/main")],
+        PreReceiveConfig(
+            mode="audit",
+            audit_log_path=audit_log,
+            check_jsonschema_bin=missing_cjs,
+        ),
+    )
+    assert eval_res.allowed is True
+    assert eval_res.frontmatter_backends_used
+    assert eval_res.frontmatter_degraded_reasons
+    assert any("[DEGRADED]" in msg for msg in eval_res.summary_messages)
+
+    rec = json.loads(audit_log.read_text(encoding="utf-8").splitlines()[-1])
+    assert rec["clean"] is True
+    assert rec["frontmatter_backends_used"] == list(eval_res.frontmatter_backends_used)
+    assert rec["frontmatter_degraded_reasons"] == list(eval_res.frontmatter_degraded_reasons)
+
+    # CLI entrypoint emits [DEGRADED] notice to stderr
+    cli_cfg = tmp_path / "degraded-cli.json"
+    cli_cfg.write_text(
+        json.dumps({"mode": "audit", "check_jsonschema_bin": missing_cjs}),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(
+        sys, "stdin", io.StringIO(f"{ZERO_OID} {new_oid} refs/heads/main\n")
+    )
+    rc = prereceive_cli_main(["--repo", str(bare), "--config", str(cli_cfg)])
+    assert rc == 0
+    assert "[DEGRADED]" in capsys.readouterr().err

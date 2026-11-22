@@ -34,6 +34,7 @@ from memfw.core.markdown_parse import parse_memory_markdown
 from .frontmatter_schema import (
     ALLOWED_SCHEMA_BACKENDS,
     CheckFinding,
+    FrontmatterValidationResult,
     SchemaBackend,
     run_precommit_on_refs,
     validate_frontmatter_with_schema,
@@ -555,9 +556,11 @@ class PushEvaluationResult:
     precondition: PreconditionStatus | None
     audit_logged: bool
     summary_messages: tuple[str, ...]
+    frontmatter_backends_used: tuple[str, ...] = ()
+    frontmatter_degraded_reasons: tuple[str, ...] = ()
 
 
-def validate_frontmatter(
+def _evaluate_frontmatter_with_metadata(
     path: str,
     content: str,
     *,
@@ -567,9 +570,7 @@ def validate_frontmatter(
     backend: SchemaBackend = "auto",
     check_jsonschema_bin: str | Path = "check-jsonschema",
     timeout_seconds: float = 10.0,
-) -> list[CheckFinding]:
-    """Validate YAML frontmatter structure and schema for vault or ``meta/`` Markdown."""
-
+) -> tuple[list[CheckFinding], FrontmatterValidationResult]:
     result = validate_frontmatter_with_schema(
         path,
         content,
@@ -589,9 +590,38 @@ def validate_frontmatter(
                     code="frontmatter_invalid_schema",
                     severity="error",
                     path=path,
-                    message=f"Strict MemoryDocument validation failed for '{path}': {exc}",
+                    message=(
+                        f"Strict MemoryDocument validation failed for '{path}' "
+                        f"({type(exc).__name__})."
+                    ),
                 )
             )
+    return findings, result
+
+
+def validate_frontmatter(
+    path: str,
+    content: str,
+    *,
+    required_keys: Sequence[str] = ("id", "title"),
+    strict_memory_schema: bool = False,
+    meta_prefixes: Sequence[str] = ("meta/",),
+    backend: SchemaBackend = "auto",
+    check_jsonschema_bin: str | Path = "check-jsonschema",
+    timeout_seconds: float = 10.0,
+) -> list[CheckFinding]:
+    """Validate YAML frontmatter structure and schema for vault or ``meta/`` Markdown."""
+
+    findings, _ = _evaluate_frontmatter_with_metadata(
+        path,
+        content,
+        required_keys=required_keys,
+        strict_memory_schema=strict_memory_schema,
+        meta_prefixes=meta_prefixes,
+        backend=backend,
+        check_jsonschema_bin=check_jsonschema_bin,
+        timeout_seconds=timeout_seconds,
+    )
     return findings
 
 
@@ -1452,6 +1482,8 @@ def _append_audit_log(
     precondition: PreconditionStatus | None,
     updates: Sequence[RefUpdate],
     findings: Sequence[CheckFinding],
+    frontmatter_backends_used: Sequence[str] = (),
+    frontmatter_degraded_reasons: Sequence[str] = (),
 ) -> None:
     if path.is_symlink():
         raise ValueError("audit_log_path must not be a symlink")
@@ -1476,6 +1508,8 @@ def _append_audit_log(
         "committer": committer,
         "precondition_blocked": pre_blocked,
         "precondition_reasons": pre_reasons,
+        "frontmatter_backends_used": list(frontmatter_backends_used),
+        "frontmatter_degraded_reasons": list(frontmatter_degraded_reasons),
         "refs": [
             {"refname": u.refname, "old_oid": u.old_oid, "new_oid": u.new_oid} for u in updates
         ],
@@ -1518,6 +1552,8 @@ def evaluate_prereceive(
     findings: list[CheckFinding] = []
     files_checked = 0
     observed_committer = committer
+    backends_used: list[str] = []
+    degraded_reasons: list[str] = []
 
     push_decision_refs: list[str] = []
     for opt_key in ("decision_ref", "candidate_apply_ref"):
@@ -1672,18 +1708,20 @@ def evaluate_prereceive(
 
             # Frontmatter schema check on markdown files
             if _is_frontmatter_checked_path(entry.path, cfg):
-                findings.extend(
-                    validate_frontmatter(
-                        entry.path,
-                        text,
-                        required_keys=cfg.required_frontmatter_keys,
-                        strict_memory_schema=cfg.strict_memory_schema,
-                        meta_prefixes=cfg.protected_prefixes,
-                        backend=cfg.frontmatter_schema_backend,
-                        check_jsonschema_bin=cfg.check_jsonschema_bin,
-                        timeout_seconds=cfg.git_timeout_seconds,
-                    )
+                fm_findings, fm_result = _evaluate_frontmatter_with_metadata(
+                    entry.path,
+                    text,
+                    required_keys=cfg.required_frontmatter_keys,
+                    strict_memory_schema=cfg.strict_memory_schema,
+                    meta_prefixes=cfg.protected_prefixes,
+                    backend=cfg.frontmatter_schema_backend,
+                    check_jsonschema_bin=cfg.check_jsonschema_bin,
+                    timeout_seconds=cfg.git_timeout_seconds,
                 )
+                findings.extend(fm_findings)
+                backends_used.append(fm_result.backend_used)
+                if fm_result.degraded_reason is not None:
+                    degraded_reasons.append(fm_result.degraded_reason)
                 if cfg.frontmatter_validator is not None:
                     findings.extend(cfg.frontmatter_validator(entry.path, text))
 
@@ -1728,9 +1766,18 @@ def evaluate_prereceive(
                 )
             )
 
+    unique_backends = tuple(dict.fromkeys(backends_used))
+    unique_degraded = tuple(dict.fromkeys(degraded_reasons))
+
     has_blocking = any(f.severity == "error" for f in findings)
     allowed = True if effective_mode == "audit" else not has_blocking
     exit_code = 0 if allowed else 1
+
+    if unique_degraded:
+        summary_messages.append(
+            "[DEGRADED] frontmatter schema validation degraded "
+            f"({', '.join(unique_degraded)}); active backend(s): {', '.join(unique_backends)}."
+        )
 
     if findings:
         prefix = "REJECTED" if not allowed else "AUDIT"
@@ -1750,6 +1797,8 @@ def evaluate_prereceive(
             precondition=precondition,
             updates=updates,
             findings=findings,
+            frontmatter_backends_used=unique_backends,
+            frontmatter_degraded_reasons=unique_degraded,
         )
         audit_logged = True
 
@@ -1764,6 +1813,8 @@ def evaluate_prereceive(
         precondition=precondition,
         audit_logged=audit_logged,
         summary_messages=tuple(summary_messages),
+        frontmatter_backends_used=unique_backends,
+        frontmatter_degraded_reasons=unique_degraded,
     )
 
 
@@ -1789,12 +1840,15 @@ def run_hook_from_streams(
     config: PreReceiveConfig | None = None,
     *,
     environ: Mapping[str, str] | None = None,
+    emit_degraded_notices: bool = False,
 ) -> int:
     """Execute pre-receive evaluation from git hook streams and write safe stderr."""
 
     updates = parse_prereceive_stdin(stdin.read())
     result = evaluate_prereceive(repo_path, updates, config, environ=environ)
     for msg in result.summary_messages:
+        if not emit_degraded_notices and msg.startswith("[DEGRADED] "):
+            continue
         stderr.write(msg + "\n")
     return result.exit_code
 
@@ -1891,7 +1945,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0 if status.allowed else 1
 
     repo_path = args.repo if args.repo is not None else Path(env.get("GIT_DIR", "."))
-    return run_hook_from_streams(repo_path, sys.stdin, sys.stderr, cfg, environ=env)
+    return run_hook_from_streams(
+        repo_path,
+        sys.stdin,
+        sys.stderr,
+        cfg,
+        environ=env,
+        emit_degraded_notices=True,
+    )
 
 
 if __name__ == "__main__":

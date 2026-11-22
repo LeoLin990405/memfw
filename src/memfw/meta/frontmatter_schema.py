@@ -71,6 +71,7 @@ _SAFE_GIT_CONFIG: Final[tuple[str, ...]] = (
     "core.fsmonitor=false",
     "core.untrackedCache=false",
     "core.hooksPath=/dev/null",
+    "core.symlinks=false",
     "color.ui=false",
 )
 
@@ -277,7 +278,7 @@ def extract_frontmatter(
                 code="frontmatter_invalid_yaml",
                 severity="error",
                 path=path,
-                message=f"Invalid YAML frontmatter in '{path}': {exc}",
+                message=f"Invalid YAML frontmatter in '{path}' ({type(exc).__name__}).",
             )
         ]
     except yaml.YAMLError as exc:
@@ -286,7 +287,7 @@ def extract_frontmatter(
                 code="frontmatter_invalid_yaml",
                 severity="error",
                 path=path,
-                message=f"Invalid YAML frontmatter in '{path}': {exc}",
+                message=f"Invalid YAML frontmatter in '{path}' ({type(exc).__name__}).",
             )
         ]
 
@@ -317,7 +318,7 @@ def extract_frontmatter(
                 code="frontmatter_invalid_yaml",
                 severity="error",
                 path=path,
-                message=f"Invalid frontmatter value in '{path}': {exc}",
+                message=f"Invalid frontmatter value in '{path}' ({type(exc).__name__}).",
             )
         ]
 
@@ -371,6 +372,60 @@ def _json_equal(left: Any, right: Any) -> bool:
     if isinstance(left, bool) is not isinstance(right, bool):
         return False
     return bool(left == right)
+
+
+def _translate_ecma_anchors(pattern: str) -> str:
+    """Translate unescaped ECMA-262 ``^``/``$`` anchors outside ``[...]`` to ``\\A``/``\\Z``."""
+
+    out: list[str] = []
+    in_char_class = False
+    escaped = False
+    class_start_idx = -1
+    for idx, ch in enumerate(pattern):
+        if escaped:
+            out.append(ch)
+            escaped = False
+            continue
+        if ch == "\\":
+            out.append(ch)
+            escaped = True
+            continue
+        if ch == "[" and not in_char_class:
+            in_char_class = True
+            class_start_idx = idx
+            out.append(ch)
+            continue
+        if ch == "]" and in_char_class:
+            # Handle literal ']' immediately after '[' or '[^'.
+            if idx == class_start_idx + 1 or (
+                idx == class_start_idx + 2 and pattern[class_start_idx + 1] == "^"
+            ):
+                out.append(ch)
+                continue
+            in_char_class = False
+            out.append(ch)
+            continue
+        if not in_char_class and ch == "^":
+            out.append(r"\A")
+        elif not in_char_class and ch == "$":
+            out.append(r"\Z")
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
+def _schema_with_ecma_anchors(node: Any) -> Any:
+    if isinstance(node, list):
+        return [_schema_with_ecma_anchors(item) for item in node]
+    if not isinstance(node, Mapping):
+        return node
+    updated: dict[str, Any] = {}
+    for key, val in node.items():
+        if key == "pattern" and isinstance(val, str):
+            updated[key] = _translate_ecma_anchors(val)
+        else:
+            updated[key] = _schema_with_ecma_anchors(val)
+    return updated
 
 
 def _resolve_local_ref(
@@ -429,7 +484,7 @@ def _validate_node_builtin(
             _SchemaViolation(
                 instance_path=path,
                 keyword="const",
-                message=f"expected {schema['const']!r}",
+                message="failed 'const' schema constraint",
             )
         )
         return violations
@@ -439,7 +494,7 @@ def _validate_node_builtin(
             _SchemaViolation(
                 instance_path=path,
                 keyword="enum",
-                message=f"value {value!r} is not one of {schema['enum']!r}",
+                message="failed 'enum' schema constraint",
             )
         )
         return violations
@@ -475,7 +530,7 @@ def _validate_node_builtin(
                 _SchemaViolation(
                     instance_path=path,
                     keyword="anyOf",
-                    message=f"value {value!r} does not satisfy any allowed schema variant",
+                    message="failed 'anyOf' schema constraint",
                 )
             )
             return violations
@@ -492,7 +547,7 @@ def _validate_node_builtin(
                 _SchemaViolation(
                     instance_path=path,
                     keyword="oneOf",
-                    message=f"value {value!r} matched {matches} variants of oneOf (expected 1)",
+                    message=f"failed 'oneOf' schema constraint (matched {matches}, expected 1)",
                 )
             )
             return violations
@@ -503,7 +558,7 @@ def _validate_node_builtin(
                 _SchemaViolation(
                     instance_path=path,
                     keyword="minLength",
-                    message=f"string length {len(value)} < minLength {schema['minLength']}",
+                    message=f"failed 'minLength' schema constraint ({schema['minLength']})",
                 )
             )
             return violations
@@ -512,19 +567,21 @@ def _validate_node_builtin(
                 _SchemaViolation(
                     instance_path=path,
                     keyword="maxLength",
-                    message=f"string length {len(value)} > maxLength {schema['maxLength']}",
+                    message=f"failed 'maxLength' schema constraint ({schema['maxLength']})",
                 )
             )
             return violations
-        if "pattern" in schema and re.search(str(schema["pattern"]), value) is None:
-            violations.append(
-                _SchemaViolation(
-                    instance_path=path,
-                    keyword="pattern",
-                    message=f"string does not match pattern {schema['pattern']!r}",
+        if "pattern" in schema:
+            strict_pat = _translate_ecma_anchors(str(schema["pattern"]))
+            if re.search(strict_pat, value) is None:
+                violations.append(
+                    _SchemaViolation(
+                        instance_path=path,
+                        keyword="pattern",
+                        message="failed 'pattern' schema constraint",
+                    )
                 )
-            )
-            return violations
+                return violations
         fmt = schema.get("format")
         if fmt == "date" and not _is_iso_date_str(value):
             violations.append(
@@ -551,7 +608,7 @@ def _validate_node_builtin(
                 _SchemaViolation(
                     instance_path=path,
                     keyword="minimum",
-                    message=f"{value} < minimum {schema['minimum']}",
+                    message=f"failed 'minimum' schema constraint ({schema['minimum']})",
                 )
             )
             return violations
@@ -560,7 +617,10 @@ def _validate_node_builtin(
                 _SchemaViolation(
                     instance_path=path,
                     keyword="exclusiveMinimum",
-                    message=f"{value} <= exclusiveMinimum {schema['exclusiveMinimum']}",
+                    message=(
+                        f"failed 'exclusiveMinimum' schema constraint "
+                        f"({schema['exclusiveMinimum']})"
+                    ),
                 )
             )
             return violations
@@ -569,7 +629,7 @@ def _validate_node_builtin(
                 _SchemaViolation(
                     instance_path=path,
                     keyword="maximum",
-                    message=f"{value} > maximum {schema['maximum']}",
+                    message=f"failed 'maximum' schema constraint ({schema['maximum']})",
                 )
             )
             return violations
@@ -578,7 +638,10 @@ def _validate_node_builtin(
                 _SchemaViolation(
                     instance_path=path,
                     keyword="exclusiveMaximum",
-                    message=f"{value} >= exclusiveMaximum {schema['exclusiveMaximum']}",
+                    message=(
+                        f"failed 'exclusiveMaximum' schema constraint "
+                        f"({schema['exclusiveMaximum']})"
+                    ),
                 )
             )
             return violations
@@ -686,26 +749,34 @@ def _validate_with_jsonschema_pkg(
     instance: Mapping[str, Any], schema: Mapping[str, Any]
 ) -> list[_SchemaViolation]:
     assert _jsonschema is not None
+    strict_schema = _schema_with_ecma_anchors(dict(schema))
     validator = _jsonschema.Draft202012Validator(
-        dict(schema), format_checker=_build_jsonschema_format_checker()
+        strict_schema, format_checker=_build_jsonschema_format_checker()
     )
     violations: list[_SchemaViolation] = []
     for err in sorted(validator.iter_errors(dict(instance)), key=lambda e: list(e.path)):
         missing_prop: str | None = None
+        raw_msg = str(err.message)
         if err.validator == "required":
-            match = _REQUIRED_MSG_RE.match(err.message)
+            match = _REQUIRED_MSG_RE.match(raw_msg)
             if match is not None:
                 missing_prop = match.group(1)
         inst_path = tuple(p for p in err.path)
         if err.validator == "additionalProperties" and not inst_path:
-            add_match = _ADDITIONAL_MSG_RE.search(err.message)
+            add_match = _ADDITIONAL_MSG_RE.search(raw_msg)
             if add_match is not None:
                 inst_path = (add_match.group(1),)
+        keyword = str(err.validator or "schema")
+        safe_msg = (
+            f"'{missing_prop}' is a required property"
+            if missing_prop is not None
+            else f"failed '{keyword}' schema constraint"
+        )
         violations.append(
             _SchemaViolation(
                 instance_path=inst_path,
-                keyword=str(err.validator),
-                message=str(err.message),
+                keyword=keyword,
+                message=safe_msg,
                 missing_property=missing_prop,
             )
         )
@@ -792,9 +863,9 @@ def _effective_schema_for_validation(
 
 def _extract_check_jsonschema_payload_violations(
     payload: Mapping[str, Any],
-) -> tuple[list[_SchemaViolation], list[str]]:
+) -> tuple[list[_SchemaViolation], int]:
     violations: list[_SchemaViolation] = []
-    parse_errors: list[str] = []
+    parse_error_count = 0
 
     def _consume_error_list(items: Any) -> None:
         if not isinstance(items, list):
@@ -803,36 +874,38 @@ def _extract_check_jsonschema_payload_violations(
             if not isinstance(item, Mapping):
                 continue
             raw_path = str(item.get("path") or "$")
-            message = str(item.get("message") or "schema validation failed")
+            raw_msg = str(item.get("message") or "")
             validator = str(item.get("validator") or "")
             inst_path = _parse_jsonpath(raw_path)
             missing_prop: str | None = None
-            req_match = _REQUIRED_MSG_RE.match(message)
+            req_match = _REQUIRED_MSG_RE.match(raw_msg)
             if req_match is not None and (validator in ("", "required") or not inst_path):
                 missing_prop = req_match.group(1)
                 validator = validator or "required"
             if not inst_path:
-                add_match = _ADDITIONAL_MSG_RE.search(message)
+                add_match = _ADDITIONAL_MSG_RE.search(raw_msg)
                 if add_match is not None:
                     inst_path = (add_match.group(1),)
                     validator = validator or "additionalProperties"
+            keyword = validator or "schema"
+            safe_msg = (
+                f"'{missing_prop}' is a required property"
+                if missing_prop is not None
+                else f"failed '{keyword}' schema constraint"
+            )
             violations.append(
                 _SchemaViolation(
                     instance_path=inst_path,
-                    keyword=validator or "schema",
-                    message=message,
+                    keyword=keyword,
+                    message=safe_msg,
                     missing_property=missing_prop,
                 )
             )
 
     def _consume_parse_list(items: Any) -> None:
-        if not isinstance(items, list):
-            return
-        for item in items:
-            if isinstance(item, Mapping):
-                parse_errors.append(str(item.get("message") or item))
-            else:
-                parse_errors.append(str(item))
+        nonlocal parse_error_count
+        if isinstance(items, list):
+            parse_error_count += len(items)
 
     _consume_error_list(payload.get("errors"))
     _consume_parse_list(payload.get("parse_errors"))
@@ -842,7 +915,7 @@ def _extract_check_jsonschema_payload_violations(
             if isinstance(file_entry, Mapping):
                 _consume_error_list(file_entry.get("errors"))
                 _consume_parse_list(file_entry.get("parse_errors"))
-    return violations, parse_errors
+    return violations, parse_error_count
 
 
 def _run_check_jsonschema_subprocess(
@@ -907,12 +980,13 @@ def _run_check_jsonschema_subprocess(
                     severity="error",
                     path=path,
                     rule="check-jsonschema",
-                    message=f"check-jsonschema failed to execute for '{path}': {exc}",
+                    message=(
+                        f"check-jsonschema failed to execute for '{path}' ({type(exc).__name__})."
+                    ),
                 )
             ]
 
     stdout_text = proc.stdout.strip()
-    stderr_text = proc.stderr.strip()
     parsed_json: Mapping[str, Any] | None = None
     if stdout_text:
         try:
@@ -922,46 +996,67 @@ def _run_check_jsonschema_subprocess(
         except json.JSONDecodeError:
             parsed_json = None
 
-    if parsed_json is not None:
-        violations, parse_errors = _extract_check_jsonschema_payload_violations(parsed_json)
-        extra_findings: list[CheckFinding] = []
-        for err_msg in parse_errors:
-            extra_findings.append(
-                CheckFinding(
-                    code="frontmatter_schema_backend_error",
-                    severity="error",
-                    path=path,
-                    rule="check-jsonschema",
-                    message=f"check-jsonschema parse error for '{path}': {err_msg}",
-                )
-            )
-        status_val = str(parsed_json.get("status", "")).lower()
-        if (proc.returncode != 0 or status_val == "fail") and not violations and not extra_findings:
-            detail = stderr_text or stdout_text or f"exit status {proc.returncode}"
-            extra_findings.append(
-                CheckFinding(
-                    code="frontmatter_schema_backend_error",
-                    severity="error",
-                    path=path,
-                    rule="check-jsonschema",
-                    message=f"check-jsonschema failed for '{path}': {detail[:400]}",
-                )
-            )
-        return violations, extra_findings
-
-    if proc.returncode != 0:
-        detail = stderr_text or stdout_text or f"exit status {proc.returncode}"
+    if parsed_json is None:
         return [], [
             CheckFinding(
                 code="frontmatter_schema_backend_error",
                 severity="error",
                 path=path,
                 rule="check-jsonschema",
-                message=f"check-jsonschema failed for '{path}': {detail[:400]}",
+                message=(
+                    f"check-jsonschema returned invalid/empty JSON for '{path}' "
+                    f"(exit={proc.returncode}; output redacted)."
+                ),
             )
         ]
 
-    return [], []
+    violations, parse_error_count = _extract_check_jsonschema_payload_violations(parsed_json)
+    extra_findings: list[CheckFinding] = []
+    if parse_error_count > 0:
+        extra_findings.append(
+            CheckFinding(
+                code="frontmatter_schema_backend_error",
+                severity="error",
+                path=path,
+                rule="check-jsonschema",
+                message=(
+                    f"check-jsonschema reported {parse_error_count} parse error(s) for '{path}' "
+                    "(details redacted)."
+                ),
+            )
+        )
+
+    status_val = str(parsed_json.get("status", "")).strip().lower()
+    if proc.returncode == 0:
+        if status_val not in {"ok", "pass"} and not violations and not extra_findings:
+            extra_findings.append(
+                CheckFinding(
+                    code="frontmatter_schema_backend_error",
+                    severity="error",
+                    path=path,
+                    rule="check-jsonschema",
+                    message=(
+                        f"check-jsonschema exited 0 with unexpected status "
+                        f"'{status_val or 'missing'}' for '{path}'."
+                    ),
+                )
+            )
+        return violations, extra_findings
+
+    if not violations and not extra_findings:
+        extra_findings.append(
+            CheckFinding(
+                code="frontmatter_schema_backend_error",
+                severity="error",
+                path=path,
+                rule="check-jsonschema",
+                message=(
+                    f"check-jsonschema failed for '{path}' with exit status {proc.returncode} "
+                    "(output redacted)."
+                ),
+            )
+        )
+    return violations, extra_findings
 
 
 def _map_schema_violation_to_finding(
@@ -969,6 +1064,7 @@ def _map_schema_violation_to_finding(
     kind: FrontmatterKind,
     violation: _SchemaViolation,
     required_keys: Sequence[str],
+    metadata: Mapping[str, Any],
 ) -> CheckFinding:
     top_field: str | None = violation.missing_property
     if top_field is None and violation.instance_path:
@@ -983,22 +1079,28 @@ def _map_schema_violation_to_finding(
                 rule="effect_must_be_narrow",
                 message=f"Meta rule '{path}' must have effect='narrow'.",
             )
+        field_hint = f" on '{top_field}'" if top_field else ""
         return CheckFinding(
             code="meta_rule_invalid",
             severity="error",
             path=path,
-            message=f"Meta rule '{path}' failed schema check: {violation.message}",
+            message=f"Meta rule '{path}' failed schema check{field_hint}: {violation.message}.",
         )
 
     req_set = set(required_keys)
     if top_field is not None and top_field in req_set:
-        is_invalid_enum_or_format = top_field in _VAULT_KNOWN_FIELDS and violation.keyword in (
-            "anyOf",
-            "enum",
-            "format",
-            "const",
-        )
-        if not is_invalid_enum_or_format:
+        if top_field in _VAULT_KNOWN_FIELDS:
+            raw_val = metadata.get(top_field)
+            is_non_empty_str = isinstance(raw_val, str) and bool(raw_val.strip())
+            if not is_non_empty_str:
+                return CheckFinding(
+                    code="frontmatter_missing_field",
+                    severity="error",
+                    path=path,
+                    rule=top_field,
+                    message=f"Markdown file '{path}' missing required non-empty key '{top_field}'.",
+                )
+        else:
             return CheckFinding(
                 code="frontmatter_missing_field",
                 severity="error",
@@ -1012,13 +1114,13 @@ def _map_schema_violation_to_finding(
             severity="error",
             path=path,
             rule=top_field,
-            message=f"Invalid '{top_field}' value in '{path}': {violation.message}",
+            message=f"Invalid '{top_field}' value in '{path}': {violation.message}.",
         )
     return CheckFinding(
         code="frontmatter_invalid_field",
         severity="error",
         path=path,
-        message=f"Frontmatter in '{path}' failed schema validation: {violation.message}",
+        message=f"Frontmatter in '{path}' failed schema validation: {violation.message}.",
     )
 
 
@@ -1202,7 +1304,9 @@ def validate_frontmatter_with_schema(
 
     for violation in violations:
         findings.append(
-            _map_schema_violation_to_finding(path, resolved_kind, violation, required_keys)
+            _map_schema_violation_to_finding(
+                path, resolved_kind, violation, required_keys, metadata
+            )
         )
 
     if resolved_kind == "meta_rule":
@@ -1281,7 +1385,7 @@ def render_precommit_config(
 
 
 def _is_zero_oid(oid: str) -> bool:
-    return bool(oid) and set(oid) == {"0"}
+    return len(oid) in (40, 64) and set(oid) == {"0"}
 
 
 def _path_under_dir(raw_path: str, base_resolved: Path) -> bool:
@@ -1392,7 +1496,7 @@ def _resolve_from_ref_for_new_branch(
     bare_env: Mapping[str, str],
     timeout: float,
     refname: str | None,
-) -> str:
+) -> str | None:
     refs_proc = _run_git_in_dir(
         git_dir,
         "for-each-ref",
@@ -1402,7 +1506,7 @@ def _resolve_from_ref_for_new_branch(
         git_dir=git_dir,
     )
     if refs_proc.returncode != 0:
-        raise RuntimeError(f"git for-each-ref failed: {refs_proc.stderr.strip()}")
+        raise RuntimeError(f"git for-each-ref failed (rc={refs_proc.returncode})")
 
     other_oids: list[str] = []
     for line in refs_proc.stdout.splitlines():
@@ -1415,7 +1519,7 @@ def _resolve_from_ref_for_new_branch(
         elif oid and oid != new_oid:
             other_oids.append(oid)
 
-    rev_args = ["rev-list", new_oid]
+    rev_args = ["rev-list", "--topo-order", new_oid]
     if other_oids:
         rev_args.append("--not")
         rev_args.extend(other_oids)
@@ -1423,7 +1527,7 @@ def _resolve_from_ref_for_new_branch(
         git_dir, *rev_args, env=bare_env, timeout=timeout, git_dir=git_dir
     )
     if rev_proc.returncode != 0:
-        raise RuntimeError(f"git rev-list failed: {rev_proc.stderr.strip()}")
+        raise RuntimeError(f"git rev-list failed (rc={rev_proc.returncode})")
     commits = [line.strip() for line in rev_proc.stdout.splitlines() if line.strip()]
     if not commits:
         return new_oid
@@ -1441,24 +1545,99 @@ def _resolve_from_ref_for_new_branch(
         git_dir=git_dir,
     )
     if parents_proc.returncode != 0:
-        raise RuntimeError(f"git rev-list --parents failed: {parents_proc.stderr.strip()}")
+        raise RuntimeError(f"git rev-list --parents failed (rc={parents_proc.returncode})")
     parent_tokens = parents_proc.stdout.strip().split()[1:]
     commit_set = set(commits)
     if parent_tokens and parent_tokens[0] not in commit_set:
         return parent_tokens[0]
+    return None
 
-    empty_proc = subprocess.run(
-        ["git", "--git-dir", str(git_dir), "hash-object", "-t", "tree", "--stdin"],
-        input="",
-        env=dict(bare_env),
-        capture_output=True,
-        text=True,
-        timeout=timeout,
-        check=False,
-    )
-    if empty_proc.returncode != 0:
-        raise RuntimeError("failed to compute empty tree oid")
-    return empty_proc.stdout.strip()
+
+def _find_symlink_in_index(wt: Path, *, env: Mapping[str, str], timeout: float) -> str | None:
+    proc = _run_git_in_dir(wt, "ls-files", "-s", "-z", env=env, timeout=timeout)
+    if proc.returncode != 0:
+        raise RuntimeError(f"git ls-files -s failed (rc={proc.returncode})")
+    for rec in proc.stdout.split("\x00"):
+        if not rec:
+            continue
+        meta, sep, path_part = rec.partition("\t")
+        if not sep:
+            continue
+        parts = meta.split()
+        if parts and parts[0] == "120000":
+            return path_part
+    return None
+
+
+def _list_wt_files(wt: Path, *, env: Mapping[str, str], timeout: float) -> list[str]:
+    proc = _run_git_in_dir(wt, "ls-files", "-z", env=env, timeout=timeout)
+    if proc.returncode != 0:
+        raise RuntimeError(f"git ls-files failed (rc={proc.returncode})")
+    return [item for item in proc.stdout.split("\x00") if item and (wt / item).is_file()]
+
+
+def _precommit_selection_args(
+    wt: Path,
+    git_dir: Path,
+    old_oid: str,
+    new_oid: str,
+    *,
+    bare_env: Mapping[str, str],
+    wt_env: Mapping[str, str],
+    timeout: float,
+    refname: str | None,
+) -> list[str] | None:
+    """Return CLI target flags (``--from-ref/--to-ref``, ``--files``, or ``--all-files``).
+
+    Returns ``None`` when no files exist to validate (e.g., deletion-only force push).
+    """
+
+    from_ref: str | None
+    if _is_zero_oid(old_oid):
+        from_ref = _resolve_from_ref_for_new_branch(
+            git_dir,
+            new_oid,
+            bare_env=bare_env,
+            timeout=timeout,
+            refname=refname,
+        )
+    else:
+        from_ref = old_oid
+
+    if from_ref is not None:
+        mb_proc = _run_git_in_dir(
+            wt, "merge-base", from_ref, new_oid, env=wt_env, timeout=timeout
+        )
+        if mb_proc.returncode == 0 and mb_proc.stdout.strip():
+            return ["--from-ref", from_ref, "--to-ref", new_oid]
+
+        # No merge-base (e.g. non-fast-forward unrelated force-push): diff changed files directly.
+        diff_proc = _run_git_in_dir(
+            wt,
+            "diff",
+            "--name-only",
+            "--no-ext-diff",
+            "-z",
+            from_ref,
+            new_oid,
+            env=wt_env,
+            timeout=timeout,
+        )
+        if diff_proc.returncode != 0:
+            raise RuntimeError(f"git diff failed (rc={diff_proc.returncode})")
+        changed = [
+            rel
+            for rel in diff_proc.stdout.split("\x00")
+            if rel and (wt / rel).is_file()
+        ]
+        if not changed:
+            return None
+        return ["--files", *changed] if len(changed) <= 500 else ["--all-files"]
+
+    tracked = _list_wt_files(wt, env=wt_env, timeout=timeout)
+    if not tracked:
+        return ["--all-files"]
+    return ["--files", *tracked] if len(tracked) <= 500 else ["--all-files"]
 
 
 def run_precommit_on_refs(
@@ -1472,13 +1651,16 @@ def run_precommit_on_refs(
     git_env: Mapping[str, str] | None = None,
     refname: str | None = None,
 ) -> list[CheckFinding]:
-    """Run ``pre-commit run --config <cfg> --from-ref <from> --to-ref <to>`` safely.
+    """Run ``pre-commit`` safely against pushed refs in a bare or worktree repository.
 
     Works against bare repositories and active git ``pre-receive`` quarantine
     directories by materializing ``new_oid`` into an isolated temporary git
-    worktree with quarantine-free git env and alternate object directories.
-    Fails closed when ``pre-commit`` or its config is missing, times out, or
-    returns non-zero.
+    worktree with ``core.symlinks=false``, quarantine-free git env, and alternate
+    object directories. Rejects git symlinks (``120000``) before checkout. When
+    no common baseline commit exists (initial push, orphan branch, or unrelated
+    force-push), passes ``--files`` / ``--all-files`` instead of an empty tree
+    OID to ``--from-ref``. Fails closed when ``pre-commit`` or its config is
+    missing, times out, or returns non-zero.
     """
 
     if timeout_seconds <= 0:
@@ -1498,14 +1680,14 @@ def run_precommit_on_refs(
             )
         ]
     cfg_path = Path(config_path)
-    if not cfg_path.is_file():
+    if cfg_path.is_symlink() or not cfg_path.is_file():
         return [
             CheckFinding(
                 code="precommit_config_missing",
                 severity="error",
                 path=cfg_label,
                 rule="pre-commit",
-                message=f"pre-commit config file does not exist: '{cfg_label}'.",
+                message=f"pre-commit config file is missing or unsafe: '{cfg_label}'.",
             )
         ]
     resolved_cfg = cfg_path.resolve()
@@ -1555,47 +1737,65 @@ def run_precommit_on_refs(
             repo_path, "rev-parse", "--absolute-git-dir", env=bare_env, timeout=timeout_seconds
         )
         if git_dir_proc.returncode != 0:
-            raise RuntimeError(git_dir_proc.stderr.strip() or "unable to resolve git-dir")
-        resolved_git_dir = Path(git_dir_proc.stdout.strip()).resolve()
-
-        if _is_zero_oid(old_oid):
-            from_ref = _resolve_from_ref_for_new_branch(
-                resolved_git_dir,
-                new_oid,
-                bare_env=bare_env,
-                timeout=timeout_seconds,
-                refname=refname,
+            raise RuntimeError(
+                f"git rev-parse --absolute-git-dir failed ({git_dir_proc.returncode})"
             )
-        else:
-            from_ref = old_oid
-        to_ref = new_oid
+        resolved_git_dir = Path(git_dir_proc.stdout.strip()).resolve()
 
         wt_env = _clean_worktree_env(repo_path, resolved_git_dir, git_env)
         with tempfile.TemporaryDirectory(prefix="memfw-precommit-") as tmpdir:
             wt = Path(tmpdir) / "worktree"
             wt.mkdir(parents=True, exist_ok=True)
-            for git_args in (
+            init_steps: tuple[tuple[str, ...], ...] = (
                 ("init", "-q"),
                 ("read-tree", new_oid),
-                ("checkout-index", "-a", "-f"),
-                ("update-ref", "HEAD", new_oid),
-            ):
+            )
+            for git_args in init_steps:
                 step = _run_git_in_dir(wt, *git_args, env=wt_env, timeout=timeout_seconds)
                 if step.returncode != 0:
                     raise RuntimeError(
-                        f"git {' '.join(git_args)} failed: {step.stderr.strip()}"
+                        f"git {' '.join(git_args)} failed (rc={step.returncode})"
                     )
 
-            cmd = [
-                exe,
-                "run",
-                "--config",
-                str(resolved_cfg),
-                "--from-ref",
-                from_ref,
-                "--to-ref",
-                to_ref,
-            ]
+            symlink_path = _find_symlink_in_index(wt, env=wt_env, timeout=timeout_seconds)
+            if symlink_path is not None:
+                return [
+                    CheckFinding(
+                        code="precommit_symlink_rejected",
+                        severity="error",
+                        path=symlink_path,
+                        rule="pre-commit",
+                        message=(
+                            f"Git symlink '{symlink_path}' rejected before pre-commit execution."
+                        ),
+                    )
+                ]
+
+            checkout_steps: tuple[tuple[str, ...], ...] = (
+                ("checkout-index", "-a", "-f"),
+                ("update-ref", "HEAD", new_oid),
+            )
+            for git_args in checkout_steps:
+                step = _run_git_in_dir(wt, *git_args, env=wt_env, timeout=timeout_seconds)
+                if step.returncode != 0:
+                    raise RuntimeError(
+                        f"git {' '.join(git_args)} failed (rc={step.returncode})"
+                    )
+
+            target_args = _precommit_selection_args(
+                wt,
+                resolved_git_dir,
+                old_oid,
+                new_oid,
+                bare_env=bare_env,
+                wt_env=wt_env,
+                timeout=timeout_seconds,
+                refname=refname,
+            )
+            if target_args is None:
+                return []
+
+            cmd = [exe, "run", "--config", str(resolved_cfg), *target_args]
             try:
                 proc = subprocess.run(
                     cmd,
@@ -1616,7 +1816,7 @@ def run_precommit_on_refs(
                         rule="pre-commit",
                         message=(
                             f"pre-commit timed out after {timeout_seconds}s for "
-                            f"{from_ref[:12]}..{to_ref[:12]}."
+                            f"{new_oid[:12]}."
                         ),
                     )
                 ]
@@ -1627,7 +1827,7 @@ def run_precommit_on_refs(
                         severity="error",
                         path=str(resolved_cfg),
                         rule="pre-commit",
-                        message=f"Failed to execute pre-commit: {exc}",
+                        message=f"Failed to execute pre-commit ({type(exc).__name__}).",
                     )
                 ]
     except (RuntimeError, OSError, subprocess.TimeoutExpired) as exc:
@@ -1637,22 +1837,55 @@ def run_precommit_on_refs(
                 severity="error",
                 path=str(resolved_cfg),
                 rule="pre-commit",
-                message=f"Failed to prepare isolated pre-commit worktree: {exc}",
+                message=f"Failed to prepare isolated pre-commit worktree ({type(exc).__name__}).",
             )
         ]
 
     if proc.returncode != 0:
-        detail = (proc.stderr.strip() or proc.stdout.strip() or f"exit status {proc.returncode}")
         return [
             CheckFinding(
                 code="precommit_failed",
                 severity="error",
                 path=str(resolved_cfg),
                 rule="pre-commit",
-                message=f"pre-commit failed (rc={proc.returncode}): {detail[:400]}",
+                message=(
+                    f"pre-commit failed (rc={proc.returncode}) for '{cfg_label}'; "
+                    "raw hook output redacted."
+                ),
             )
         ]
     return []
+
+
+def _resolve_cli_bin(raw_bin: str, *, base_dir: Path) -> str:
+    if "/" in raw_bin or "\\" in raw_bin:
+        candidate = Path(raw_bin)
+        return str(candidate if candidate.is_absolute() else (base_dir / candidate).resolve())
+    return raw_bin
+
+
+def _is_safe_cwd_regular_file(
+    raw_path: str, *, cwd_resolved: Path
+) -> tuple[bool, Path | None, str]:
+    file_path = Path(raw_path)
+    if file_path.is_symlink():
+        return False, None, "input path must not be a symlink"
+    # Check each relative/parent component inside cwd for symlinks too.
+    probe = file_path if file_path.is_absolute() else (cwd_resolved / file_path)
+    for ancestor in (probe, *probe.parents):
+        if ancestor == cwd_resolved:
+            break
+        if ancestor.is_symlink():
+            return False, None, "input path traverses a symlink"
+    try:
+        resolved = probe.resolve()
+    except OSError:
+        return False, None, "input path could not be resolved"
+    if resolved != cwd_resolved and cwd_resolved not in resolved.parents:
+        return False, None, "input path escapes working directory"
+    if not resolved.is_file():
+        return False, None, "input path does not exist or is not a regular file"
+    return True, resolved, ""
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -1697,18 +1930,59 @@ def main(argv: Sequence[str] | None = None) -> int:
     check_bin = "check-jsonschema"
     meta_prefixes: tuple[str, ...] = ("meta/",)
     required_keys: tuple[str, ...] = ("id", "title")
-    if args.config is not None and args.config.is_file():
-        loaded = json.loads(args.config.read_text(encoding="utf-8"))
-        if isinstance(loaded, Mapping):
-            raw_backend = loaded.get("frontmatter_schema_backend")
-            if raw_backend in ALLOWED_SCHEMA_BACKENDS:
-                backend = raw_backend
-            if loaded.get("check_jsonschema_bin"):
-                check_bin = str(loaded["check_jsonschema_bin"])
-            if isinstance(loaded.get("protected_prefixes"), list):
-                meta_prefixes = tuple(str(x) for x in loaded["protected_prefixes"])
-            if isinstance(loaded.get("required_frontmatter_keys"), list):
-                required_keys = tuple(str(x) for x in loaded["required_frontmatter_keys"])
+    if args.config is not None:
+        cfg_path = args.config
+        if cfg_path.is_symlink() or not cfg_path.is_file():
+            sys.stderr.write(
+                f"[frontmatter_config_error] {cfg_path}: config does not exist or is unsafe.\n"
+            )
+            return 1
+        try:
+            loaded = json.loads(cfg_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            sys.stderr.write(
+                f"[frontmatter_config_error] {cfg_path}: failed to read JSON config "
+                f"({type(exc).__name__}).\n"
+            )
+            return 1
+        if not isinstance(loaded, Mapping):
+            sys.stderr.write(
+                f"[frontmatter_config_error] {cfg_path}: config JSON must be an object.\n"
+            )
+            return 1
+        if (
+            "frontmatter_schema_backend" in loaded
+            and loaded["frontmatter_schema_backend"] is not None
+        ):
+            raw_backend = str(loaded["frontmatter_schema_backend"])
+            if raw_backend not in ALLOWED_SCHEMA_BACKENDS:
+                sys.stderr.write(
+                    f"[frontmatter_config_error] {cfg_path}: unsupported "
+                    f"frontmatter_schema_backend {raw_backend!r}.\n"
+                )
+                return 1
+            backend = raw_backend
+        if loaded.get("check_jsonschema_bin"):
+            check_bin = _resolve_cli_bin(
+                str(loaded["check_jsonschema_bin"]), base_dir=cfg_path.resolve().parent
+            )
+        if "protected_prefixes" in loaded:
+            raw_prefixes = loaded["protected_prefixes"]
+            if not isinstance(raw_prefixes, list):
+                sys.stderr.write(
+                    f"[frontmatter_config_error] {cfg_path}: protected_prefixes must be a list.\n"
+                )
+                return 1
+            meta_prefixes = tuple(str(x) for x in raw_prefixes)
+        if "required_frontmatter_keys" in loaded:
+            raw_req = loaded["required_frontmatter_keys"]
+            if not isinstance(raw_req, list):
+                sys.stderr.write(
+                    f"[frontmatter_config_error] {cfg_path}: "
+                    "required_frontmatter_keys must be a list.\n"
+                )
+                return 1
+            required_keys = tuple(str(x) for x in raw_req)
 
     if args.backend is not None:
         backend = args.backend
@@ -1719,14 +1993,28 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.required_keys:
         required_keys = tuple(args.required_keys)
 
+    cwd_resolved = Path.cwd().resolve()
     has_error = False
     for raw_path in args.files:
-        file_path = Path(raw_path)
-        if not file_path.is_file():
+        ok_path, resolved_file, reason = _is_safe_cwd_regular_file(
+            raw_path, cwd_resolved=cwd_resolved
+        )
+        if not ok_path or resolved_file is None:
+            sys.stderr.write(f"[frontmatter_unsafe_path] {raw_path}: {reason}.\n")
+            has_error = True
             continue
-        content = file_path.read_text(encoding="utf-8")
+        try:
+            content = resolved_file.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError) as exc:
+            sys.stderr.write(
+                f"[frontmatter_read_error] {raw_path}: failed to read file "
+                f"({type(exc).__name__}).\n"
+            )
+            has_error = True
+            continue
+        rel_label = str(resolved_file.relative_to(cwd_resolved))
         res = validate_frontmatter_with_schema(
-            raw_path,
+            rel_label,
             content,
             required_keys=required_keys,
             meta_prefixes=meta_prefixes,
