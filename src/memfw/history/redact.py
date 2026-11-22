@@ -42,6 +42,10 @@ from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from typing import Any
 
+from .gitleaks_engine import GitleaksFinding
+from .gitleaks_engine import scan_text as _gitleaks_scan_text
+from .second_pass_scan import LineScanner, scan_lines_with_detect_secrets
+
 MAX_SCAN_CHARS = 1024 * 1024
 """Longest text the scanner accepts; callers skip longer entries outright."""
 
@@ -648,3 +652,151 @@ def redact_path(text: str) -> str:
     """Mask user names in home-directory paths, including dash-encoded ones."""
 
     return _apply(text, (_path_spans,))
+
+
+_FULL_MATCH_MASK_RULES = frozenset({"microsoft-teams-webhook", "jwt-base64"})
+_STRICT_REDACTED_MASK = re.compile(
+    r"\[REDACTED(?::(?:"
+    r"secret|credentials|private_key|aws_access_key|github_token|gitlab_token|"
+    r"api_key|stripe_key|huggingface_token|npm_token|slack_token|"
+    r"google_api_key|google_oauth|jwt|authorization|bearer|"
+    r"cli_user_password|cli_password|email|ip|tailnet|phone|blob|user|host|withheld"
+    r"))?\]"
+)
+
+
+def _span_is_masked(
+    view: str,
+    start: int,
+    end: int,
+    masks: list[tuple[int, int]],
+    mask_starts: list[int],
+) -> bool:
+    inner_start, inner_end = start, end
+    while inner_start < inner_end and view[inner_start] in "\"'":
+        inner_start += 1
+    while inner_end > inner_start and view[inner_end - 1] in "\"'":
+        inner_end -= 1
+    if inner_start >= inner_end:
+        return False
+    idx = bisect.bisect_right(mask_starts, inner_start) - 1
+    return idx >= 0 and masks[idx][0] <= inner_start and inner_end <= masks[idx][1]
+
+
+def _scan_gitleaks_normalized(
+    view: str, *, path: str | None = None
+) -> list[GitleaksFinding]:
+    findings = _gitleaks_scan_text(view, path=path)
+    if not findings or "[REDACTED" not in view:
+        return findings
+    masks = [(match.start(), match.end()) for match in _STRICT_REDACTED_MASK.finditer(view)]
+    if not masks:
+        return findings
+    mask_starts = [left for left, _ in masks]
+    return [
+        item
+        for item in findings
+        if item.secret_end <= item.secret_start
+        or not _span_is_masked(view, item.secret_start, item.secret_end, masks, mask_starts)
+    ]
+
+
+def _gitleaks_spans(value: str, *, path: str | None = None) -> list[tuple[int, int, str]]:
+    findings = _scan_gitleaks_normalized(value, path=path)
+    if not findings:
+        return []
+    spans: list[tuple[int, int, str]] = []
+    for item in findings:
+        if item.rule_id in _FULL_MATCH_MASK_RULES:
+            start, end = item.start, item.end
+        elif item.secret_end > item.secret_start:
+            start, end = item.secret_start, item.secret_end
+            if end - start >= 2 and value[start] == value[end - 1] and value[start] in "\"'":
+                start += 1
+                end -= 1
+        else:
+            start, end = item.start, item.end
+        if end > start:
+            kind = "private_key" if item.rule_id == "private-key" else "secret"
+            spans.append((start, end, kind))
+    return spans
+
+
+def scan_with_gitleaks(text: str, *, path: str | None = None) -> list[GitleaksFinding]:
+    """Return gitleaks v8.30.1 metadata findings on the normalised view (never raw secrets)."""
+
+    return _scan_gitleaks_normalized(normalize(text), path=path)
+
+
+def scan_mature(text: str, *, path: str | None = None) -> list[Finding]:
+    """Return combined builtin ``scan`` and gitleaks v8.30.1 findings (never raw secrets)."""
+
+    view = normalize(text)
+    findings = _findings(view)
+    for item in _scan_gitleaks_normalized(view, path=path):
+        findings.append(Finding(item.rule_id, item.start, item.end))
+    findings.sort(key=lambda entry: (entry.start, entry.end, entry.kind))
+    return findings
+
+
+def redact_mature(
+    text: str,
+    *,
+    path: str | None = None,
+    redact_hostnames: bool = False,
+    hostnames: Iterable[str] = (),
+) -> str:
+    """Mask builtin secrets, gitleaks v8.30.1 findings, and personal data. Idempotent."""
+
+    def gitleaks_finder(value: str) -> list[tuple[int, int, str]]:
+        return _gitleaks_spans(value, path=path)
+
+    finders: tuple[Callable[[str], list[tuple[int, int, str]]], ...] = (
+        _secret_spans,
+        gitleaks_finder,
+        _personal_spans,
+        _path_spans,
+    )
+    if redact_hostnames:
+        finders += (_hostname_finder(hostnames),)
+    return _fixpoint(text, finders)[0]
+
+
+def make_mature_secret_scanner(
+    *,
+    include_builtin: bool = True,
+    include_gitleaks: bool = True,
+    include_detect_secrets: bool = False,
+    line_scanner: LineScanner | None = None,
+    path: str | None = None,
+) -> Callable[[str], list[str]]:
+    """Build a ``SecretScanner`` returning unique matched rule IDs (never raw secrets)."""
+
+    def _scan(text: str) -> list[str]:
+        rule_ids: list[str] = []
+        seen: set[str] = set()
+
+        def add_rule(rule_id: str) -> None:
+            clean = str(rule_id).strip()
+            if clean and clean not in seen:
+                seen.add(clean)
+                rule_ids.append(clean)
+
+        view = normalize(text) if (include_builtin or include_gitleaks) else text
+        if include_builtin:
+            for finding in _findings(view):
+                add_rule(finding.kind)
+        if include_gitleaks:
+            for gl_finding in _scan_gitleaks_normalized(view, path=path):
+                add_rule(gl_finding.rule_id)
+        if include_detect_secrets:
+            second = scan_lines_with_detect_secrets(text, line_scanner=line_scanner)
+            if second.status == "unavailable":
+                raise RuntimeError(second.reason or "detect_secrets_not_installed")
+            if second.status == "error":
+                raise RuntimeError(second.reason or "detect_secrets_scan_error")
+            for ds_finding in second.findings:
+                add_rule(f"detect_secrets:{ds_finding.detector_type}")
+        return rule_ids
+
+    return _scan
