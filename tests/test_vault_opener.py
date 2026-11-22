@@ -24,6 +24,8 @@ NOW = datetime(2026, 10, 18, tzinfo=UTC)
 
 @pytest.fixture(autouse=True)
 def _reset_invocation() -> Iterator[None]:
+    # A previous test in this process may have left ``memfw --now`` set.
+    invocation.set_invocation(now=None, id_seed=None)
     yield
     invocation.set_invocation(now=None, id_seed=None)
 
