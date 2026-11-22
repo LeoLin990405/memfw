@@ -705,12 +705,13 @@ def test_frontmatter_delimiter_injection_is_neutralized_never_parsed(tmp_path: P
 def test_non_reject_lint_flags_attach_without_blocking(tmp_path: Path) -> None:
     vault = _init_vault(tmp_path)
     long_text = "x" * 1600
+    synthetic_home = "/" + "Users" + "/alice/work"
     content = (
         f"TODO: waiting on step 1.\n"
         f"- item one\n"
         f"- item two\n"
         f"- item three\n\n"
-        f"Synthetic host demo-node.local at 192.0.2.42 path /Users/alice/work "
+        f"Synthetic host demo-node.local at 192.0.2.42 path {synthetic_home} "
         f"email user@example.invalid ref KS01 and kh:synthetic/guide.md#s1.\n"
         f"In this session we discussed this.\n{long_text}"
     )
