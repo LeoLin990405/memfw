@@ -451,9 +451,7 @@ def status(
 
     try:
         config, vault = read_config(root)
-        result = WorkState(state_path(config, vault=vault)).status(
-            now=datetime.now(UTC), runs=runs
-        )
+        result = WorkState(state_path(config, vault=vault)).status(now=datetime.now(UTC), runs=runs)
         configured = backend_status(config)
         if configured is not None:  # only when vault.yaml names a backend
             result["backend"] = configured
@@ -472,6 +470,65 @@ def status(
         raise _fail(exc) from exc
     if result.get("degraded") == "backend_not_in_use" or result.get("worker_starved"):
         raise typer.Exit(1)
+
+
+@app.command("backfill")
+def backfill(
+    root: RootOption = None,
+    store: StoreOption = None,
+    state: Annotated[Path | None, typer.Option("--state")] = None,
+    checkpoint: Annotated[Path, typer.Option("--checkpoint")] = Path("backfill-checkpoint.json"),
+    batch_size: Annotated[int, typer.Option("--batch-size", min=1)] = 50,
+    max_batches: Annotated[int, typer.Option("--max-batches", min=1)] = 1,
+    project: Annotated[str, typer.Option("--project")] = "",
+    since: Annotated[str, typer.Option("--since")] = "",
+    until: Annotated[str, typer.Option("--until")] = "",
+    daily_usd: Annotated[float, typer.Option("--daily-usd", min=0)] = 1.0,
+    price_per_million: Annotated[float, typer.Option("--price-per-million", min=0)] = 0.45,
+    backend: Annotated[str, typer.Option("--backend")] = "extractive",
+    allow_cloud: Annotated[bool, typer.Option("--allow-cloud")] = False,
+    apply: Annotated[
+        bool, typer.Option("--apply", help="Actually process; default is dry-run")
+    ] = False,
+) -> None:
+    """Estimate or explicitly run a bounded, resumable backfill."""
+
+    from .adapter import SqliteStoreSource
+    from .backfill import BackfillOptions, run_backfill
+
+    try:
+        config, vault = read_config(root)
+        db = (
+            checked_location(store, config, vault=vault)
+            if store
+            else store_path(config, vault=vault)
+        )
+        state_file = (
+            checked_location(state, config, vault=vault)
+            if state
+            else state_path(config, vault=vault)
+        )
+        model = gated_loader(config)(backend, allow_cloud=allow_cloud)
+        options = BackfillOptions(
+            batch_size=batch_size,
+            max_batches=max_batches,
+            project=project,
+            since=since,
+            until=until,
+            daily_usd=daily_usd,
+            price_per_million=price_per_million,
+            dry_run=not apply,
+        )
+        result = run_backfill(
+            SqliteStoreSource(db),
+            WorkState(state_file),
+            backend=model,
+            checkpoint_path=checkpoint,
+            options=options,
+        )
+    except (ConversationError, MemfwError, OSError, ValueError) as exc:
+        raise _fail(exc) from exc
+    typer.echo(_dump(result))
 
 
 @app.command("schedule")
