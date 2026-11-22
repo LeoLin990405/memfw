@@ -3,11 +3,30 @@
 from __future__ import annotations
 
 import socket
+import sys
+from pathlib import Path
 from typing import Any
 
 import pytest
 
 from tests.real_home_guard import guarding
+
+_ROOT = Path(__file__).resolve().parents[1]
+_SOURCES = [
+    _ROOT / "packages" / "memfw-ports" / "src",
+    _ROOT / "packages" / "memfw-recall" / "src",
+    _ROOT / "packages" / "memfw-pipeline" / "src",
+    _ROOT / "packages" / "memfw-wiki-gate" / "src",
+]
+_ADAPTERS = _ROOT / "packages" / "adapters"
+if _ADAPTERS.is_dir():
+    _SOURCES.extend(
+        sorted(path / "src" for path in _ADAPTERS.iterdir() if (path / "src").is_dir())
+    )
+for _source in _SOURCES:
+    _text = str(_source)
+    if _source.is_dir() and _text not in sys.path:
+        sys.path.insert(0, _text)
 
 
 @pytest.fixture(autouse=True)
