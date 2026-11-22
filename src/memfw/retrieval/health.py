@@ -72,6 +72,11 @@ __all__ = [
     "from_conversation_search",
     "from_memory_search",
     "from_recall",
+    "health_for_outcome",
+    "source_breakdown_for_outcome",
+    "source_breakdown_from_scope",
+    "source_category",
+    "SOURCE_CATEGORIES",
     "withheld_category",
 ]
 
@@ -87,6 +92,50 @@ SCORE_KINDS: Final = ("rank", "bm25", "cosine", "mixed", "keyword", "none")
 WITHHELD_CATEGORIES: Final = ("privacy", "tenant", "retired", "other")
 #: The coordinator's own providers; any other provider name is an adapter.
 BUILTIN_PROVIDERS: Final = frozenset({"fts", "hybrid"})
+
+#: Canonical retrieval source categories surfaced in ``by_source`` breakdowns.
+SOURCE_CATEGORIES: Final = ("memory", "notes", "conversations")
+_CONVERSATION_SOURCES: Final = frozenset(
+    {"conversations", "conversation", "conv", "sessions", "session"}
+)
+_CONVERSATION_PREFIXES: Final = (
+    "conversations-",
+    "conversations_",
+    "conversation-",
+    "conversation_",
+    "conv-",
+    "conv_",
+)
+_NOTE_SOURCES: Final = frozenset({"notes", "note", "qmd-notes", "qmd_notes"})
+_NOTE_PREFIXES: Final = ("notes-", "notes_", "note-", "note_")
+_NOTE_SUFFIXES: Final = ("-notes", "_notes")
+_MEMORY_SOURCES: Final = frozenset(
+    {
+        "fts",
+        "hybrid",
+        "vector",
+        "dense",
+        "bm25",
+        "bm25s",
+        "qdrant",
+        "qmd",
+        "memory",
+        "memories",
+        "vault",
+        "pageindex",
+        "graphrag",
+        "lightrag",
+    }
+)
+_MEMORY_PREFIXES: Final = (
+    "memory-",
+    "memory_",
+    "memories-",
+    "memories_",
+    "fts-",
+    "fts_",
+)
+_MEMORY_SUFFIXES: Final = ("-memory", "_memory")
 
 #: ``affects_mode`` values: ``yes`` (the answer is ``degraded``), ``no``
 #: (informational: listed, never lowers mode or confidence), ``fallback`` (the
@@ -252,6 +301,7 @@ def derive(
     fallback: bool = False,
     failed: bool = False,
     page_empty: bool = False,
+    by_source: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """The ``retrieval-health/1`` object for one answer (module docstring rules).
 
@@ -278,18 +328,28 @@ def derive(
             why = "withheld_only"
         else:
             why = "no_match"
-        return _health("empty", "low", found | {why}, score_kind, _NOTES[why])
+        return _health("empty", "low", found | {why}, score_kind, _NOTES[why], by_source=by_source)
     if fallback or failed or "fallback" in kinds:
-        return _health("fallback", "low", found, score_kind, _NOTES["fallback"])
+        return _health(
+            "fallback", "low", found, score_kind, _NOTES["fallback"], by_source=by_source
+        )
     if "yes" in kinds:
-        return _health("degraded", "medium", found, score_kind, _NOTES["degraded"])
-    return _health("full", "high", found, score_kind, _NOTES["full"])
+        return _health(
+            "degraded", "medium", found, score_kind, _NOTES["degraded"], by_source=by_source
+        )
+    return _health("full", "high", found, score_kind, _NOTES["full"], by_source=by_source)
 
 
 def _health(
-    mode: str, confidence: str, reasons: set[str], score_kind: str, note: str
+    mode: str,
+    confidence: str,
+    reasons: set[str],
+    score_kind: str,
+    note: str,
+    *,
+    by_source: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
-    return {
+    out: dict[str, Any] = {
         "schema": SCHEMA,
         "mode": mode,
         "confidence": confidence,
@@ -297,6 +357,9 @@ def _health(
         "score_kind": score_kind,
         "note": note,
     }
+    if by_source is not None:
+        out["by_source"] = dict(by_source)
+    return out
 
 
 # -- per-output signal readers ------------------------------------------------------
@@ -351,6 +414,7 @@ def from_recall(
     lexical: Iterable[str] = ("fts",),
     builtin: Iterable[str] = BUILTIN_PROVIDERS,
     extra_reasons: Iterable[str] = (),
+    by_source: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Health of one recall coordinator answer.
 
@@ -394,7 +458,141 @@ def from_recall(
         score_kind="rank",
         fallback=rerouted,
         failed=failed,
+        by_source=by_source,
     )
+
+
+def source_category(source: str) -> str:
+    """Map a recall source name to ``memory``, ``notes``, ``conversations``, or ``other``."""
+
+    norm = source.strip().lower()
+    if not norm:
+        return "other"
+    if norm in _CONVERSATION_SOURCES or norm.startswith(_CONVERSATION_PREFIXES):
+        return "conversations"
+    if norm in _NOTE_SOURCES or norm.startswith(_NOTE_PREFIXES) or norm.endswith(_NOTE_SUFFIXES):
+        return "notes"
+    if (
+        norm in _MEMORY_SOURCES
+        or norm.startswith(_MEMORY_PREFIXES)
+        or norm.endswith(_MEMORY_SUFFIXES)
+    ):
+        return "memory"
+    return "other"
+
+
+def _scope_field(row: Any, name: str, default: Any) -> Any:
+    if isinstance(row, Mapping):
+        return row.get(name, default)
+    return getattr(row, name, default)
+
+
+def _non_neg_int(value: Any) -> int:
+    if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+        return value
+    return 0
+
+
+def source_breakdown_from_scope(
+    scope: Sequence[Any],
+    *,
+    hits: Sequence[Any] | None = None,
+) -> dict[str, dict[str, Any]]:
+    """Summarize ``memory``, ``notes``, and ``conversations`` coverage from scope rows."""
+
+    grouped: dict[str, list[tuple[str, str, str, int, int]]] = {
+        cat: [] for cat in SOURCE_CATEGORIES
+    }
+    for row in scope:
+        raw_source = _scope_field(row, "source", "")
+        name = raw_source.strip() if isinstance(raw_source, str) else ""
+        if not name:
+            continue
+        cat = source_category(name)
+        raw_status = _scope_field(row, "status", "error")
+        status = raw_status if isinstance(raw_status, str) and raw_status else "error"
+        raw_reason = _scope_field(row, "reason", "")
+        reason = raw_reason if isinstance(raw_reason, str) else ""
+        candidates = _non_neg_int(_scope_field(row, "candidate_count", 0))
+        row_hits = _non_neg_int(_scope_field(row, "hit_count", 0))
+        grouped.setdefault(cat, []).append((name, status, reason, candidates, row_hits))
+
+    # Deduplicate fused hits per category when hits expose provider lists.
+    hit_counts_by_cat: dict[str, int] = {}
+    use_dedup_hits = False
+    if hits is not None:
+        parsed_any_providers = False
+        for item in hits:
+            raw_provs = _scope_field(item, "providers", None)
+            if isinstance(raw_provs, Sequence) and not isinstance(raw_provs, str | bytes):
+                cats_for_hit = {
+                    source_category(p) for p in raw_provs if isinstance(p, str) and p.strip()
+                }
+                if cats_for_hit:
+                    parsed_any_providers = True
+                    for cat in cats_for_hit:
+                        hit_counts_by_cat[cat] = hit_counts_by_cat.get(cat, 0) + 1
+        use_dedup_hits = (len(hits) == 0) or parsed_any_providers
+
+    out: dict[str, dict[str, Any]] = {}
+    categories: tuple[str, ...] = SOURCE_CATEGORIES + (
+        ("other",) if "other" in grouped and grouped["other"] else ()
+    )
+    for cat in categories:
+        entries = grouped.get(cat, [])
+        sources: list[str] = []
+        ok_sources: list[str] = []
+        degraded_sources: list[str] = []
+        seen_sources: set[str] = set()
+        seen_ok: set[str] = set()
+        seen_deg: set[str] = set()
+        cand_total = 0
+        scope_hit_total = 0
+        for name, status, reason, candidates, row_hits in entries:
+            if name not in seen_sources:
+                seen_sources.add(name)
+                sources.append(name)
+            if status == "ok":
+                if name not in seen_ok:
+                    seen_ok.add(name)
+                    ok_sources.append(name)
+                if reason == "fallback_forced" and name not in seen_deg:
+                    seen_deg.add(name)
+                    degraded_sources.append(name)
+            else:
+                if name not in seen_deg:
+                    seen_deg.add(name)
+                    degraded_sources.append(name)
+            cand_total += candidates
+            scope_hit_total += row_hits
+
+        if not entries:
+            cat_status = "not_requested"
+        elif not ok_sources:
+            cat_status = "unavailable"
+        elif degraded_sources:
+            cat_status = "degraded"
+        else:
+            cat_status = "ok"
+
+        hit_total = hit_counts_by_cat.get(cat, 0) if use_dedup_hits else scope_hit_total
+        out[cat] = {
+            "status": cat_status,
+            "sources": sources,
+            "ok_sources": ok_sources,
+            "degraded_sources": degraded_sources,
+            "candidate_count": cand_total,
+            "hit_count": hit_total,
+        }
+    return out
+
+
+def source_breakdown_for_outcome(outcome: Any) -> dict[str, dict[str, Any]]:
+    """Extract per-source coverage from one ``RecallOutcome``-like object."""
+
+    scope = _scope_field(outcome, "scope", ()) or ()
+    hits = _scope_field(outcome, "hits", None)
+    return source_breakdown_from_scope(scope, hits=hits)
 
 
 def health_for_outcome(outcome: Any) -> dict[str, Any]:
@@ -422,6 +620,7 @@ def health_for_outcome(outcome: Any) -> dict[str, Any]:
         semantic_configured=True,
         lexical=("fts",),
         extra_reasons=extra,
+        by_source=source_breakdown_for_outcome(outcome),
     )
 
 

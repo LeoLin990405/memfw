@@ -33,6 +33,7 @@ class SourceScope:
     reason: str
     candidate_count: int
     elapsed_ms: int
+    hit_count: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -48,14 +49,27 @@ class RecallOutcome:
 
 
 def _scope(
-    source: str, status: str, reason: str, candidate_count: int, elapsed_ms: int
+    source: str,
+    status: str,
+    reason: str,
+    candidate_count: int,
+    elapsed_ms: int,
+    hit_count: int = 0,
 ) -> SourceScope:
-    return SourceScope(source, status, reason, candidate_count, elapsed_ms)
+    return SourceScope(source, status, reason, candidate_count, elapsed_ms, hit_count)
 
 
-def _from_report(report: ProviderReport) -> SourceScope:
+def _from_report(report: ProviderReport, *, hit_count: int = 0) -> SourceScope:
     reason = "" if report.status == "ok" else (report.reason or report.status)
-    return _scope(report.name, report.status, reason, report.candidates, int(report.latency_ms))
+    count = hit_count if report.status == "ok" else 0
+    return _scope(
+        report.name,
+        report.status,
+        reason,
+        report.candidates,
+        int(report.latency_ms),
+        count,
+    )
 
 
 class RecallKernel:
@@ -94,11 +108,15 @@ class RecallKernel:
         if runnable:
             result = self._delegate(query, boundary, runnable)
             hits = result.hits
+            hit_counts: dict[str, int] = {}
+            for hit in hits:
+                for prov in dict.fromkeys(hit.providers):
+                    hit_counts[prov] = hit_counts.get(prov, 0) + 1
             reports = {item.name: item for item in result.metrics.providers}
             for name in runnable:
                 report = reports.get(name)
                 row = (
-                    _from_report(report)
+                    _from_report(report, hit_count=hit_counts.get(name, 0))
                     if report is not None
                     else _scope(name, "error", "absent", 0, 0)
                 )
@@ -112,6 +130,7 @@ class RecallKernel:
                         "fallback_forced",
                         row.candidate_count,
                         row.elapsed_ms,
+                        row.hit_count,
                     )
                 rows[name] = row
         requested_names = set(requested)
