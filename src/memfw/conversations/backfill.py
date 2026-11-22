@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from .adapter import SqliteStoreSource
 from .backends import ModelBackend, prompt_version_of
 from .policy import SharePolicy
 from .store import SessionInfo, ts_key
@@ -27,7 +28,7 @@ class BackfillOptions:
     dry_run: bool = True
 
 
-def _selection(source, options: BackfillOptions) -> list[SessionInfo]:
+def _selection(source: SqliteStoreSource, options: BackfillOptions) -> list[SessionInfo]:
     rows = source.sessions(limit=100_000, offset=0)
     since = ts_key(options.since) if options.since else None
     until = ts_key(options.until) if options.until else None
@@ -40,7 +41,9 @@ def _selection(source, options: BackfillOptions) -> list[SessionInfo]:
     ]
 
 
-def _estimate(source, sessions: list[SessionInfo], options: BackfillOptions) -> dict[str, Any]:
+def _estimate(
+    source: SqliteStoreSource, sessions: list[SessionInfo], options: BackfillOptions
+) -> dict[str, Any]:
     chars = turns = 0
     for info in sessions:
         records = source.turns(info.app, info.session_id, start=0, limit=100_000)
@@ -74,7 +77,9 @@ def _selection_hash(sessions: list[SessionInfo], options: BackfillOptions) -> st
 def _checkpoint(path: Path, selection_hash: str) -> dict[str, Any]:
     if not path.exists():
         return {"next_index": 0, "actual_tokens": 0, "estimated_usd": 0.0}
-    data = json.loads(path.read_text(encoding="utf-8"))
+    data: Any = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(data, dict):
+        raise ValueError("backfill checkpoint must be a JSON object")
     if data.get("selection_hash") != selection_hash:
         raise ValueError("backfill selection changed; refusing to resume the old checkpoint")
     return data
@@ -88,7 +93,7 @@ def _write_checkpoint(path: Path, data: dict[str, Any]) -> None:
 
 
 def run_backfill(
-    source,
+    source: SqliteStoreSource,
     state: WorkState,
     *,
     backend: ModelBackend,
