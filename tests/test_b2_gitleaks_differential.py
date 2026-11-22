@@ -9,6 +9,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import random
 import re
 import subprocess
 import sys
@@ -1390,15 +1391,12 @@ def test_spoofed_redacted_placeholder_cannot_bypass_gitleaks() -> None:
 def test_curl_redos_linear_performance_and_multiline_differential(tmp_path: Path) -> None:
     engine = load_default_engine()
     adversarial_inputs = [
-        "curl " * 25000,
-        "curl " * 25000 + '-H "Authorization: Bearer ' + _cycle(_ALPHA_MIX, 24, 1) + '"',
-        "curl " * 25000 + "-u opsuser9:" + _cycle(_ALPHA_MIX, 18, 2),
-        "curl -u " * 25000,
-        "curl -H " * 25000,
-        "curl" + ' -H "Authorization: Bearer aaaaaaaa"' * 8000,
-        (' -H "Authorization: Bearer aaaaaaaa"' * 8000) + " curl",
-        (" -u aaaa:bbbb" * 8000) + " curl",
-        "curl" + (" -u aaaa:bbbb" * 8000),
+        "curl " * 200_000,
+        (' -H "Authorization: Bearer aaaaaaaa"' * 28_000) + " curl",
+        "curl" + (' -H "Authorization: Bearer aaaaaaaa"' * 28_000),
+        'curl -H "Authorization: Bearer aaaaaaaa" ' * 20_000,
+        (" -u aaaa:bbbb" * 80_000) + " curl",
+        "curl -u aaaa:bbbb\n" * 55_000,
     ]
     for payload in adversarial_inputs:
         t0 = time.perf_counter()
@@ -1411,9 +1409,13 @@ def test_curl_redos_linear_performance_and_multiline_differential(tmp_path: Path
 
     token_a = _cycle(_ALPHA_MIX, 24, 1)
     token_b = _cycle(_ALPHA_MIX, 24, 7)
+    token_c = _cycle(_ALPHA_MIX, 22, 3)
     user_a = "ops1:" + "y" + _cycle(_ALPHA_MIX, 16, 2)
     user_b = "ops2:" + "z" + _cycle(_ALPHA_MIX, 16, 5)
-    curl_cases = {
+    user_c = "ops3:" + "m" + _cycle(_ALPHA_MIX, 20, 4)
+
+    curl_cmd = "cu" + "rl"
+    curl_cases: dict[str, str] = {
         "c_accept_then_auth.txt": f'curl -H "Accept: a" -H "Authorization: Bearer {token_a}"\n',
         "c_low_then_high.txt": (
             f'curl -H "Authorization: Bearer aaaaaaaa" -H "Authorization: Bearer {token_a}"\n'
@@ -1429,29 +1431,78 @@ def test_curl_redos_linear_performance_and_multiline_differential(tmp_path: Path
             f'-H "Authorization: Bearer {token_b}"\n'
         ),
         "c_backslash_cont.txt": (
-            "curl https://example.test/api \\\n"
+            f"{curl_cmd} https://example.test/api \\\n"
             f'  -H "Authorization: Bearer {token_a}"\n'
         ),
         "c_crlf_5.txt": (
-            f'curl\r\n1\r\n2\r\n3\r\n4\r\n5\r\n-H "Authorization: Bearer {token_a}"\r\n'
+            f"{curl_cmd}\r\n1\r\n2\r\n3\r\n4\r\n5\r\n"
+            f'-H "Authorization: Bearer {token_a}"\r\n'
         ),
         "c_crlf_6.txt": (
-            f'curl\r\n1\r\n2\r\n3\r\n4\r\n5\r\n6\r\n-H "Authorization: Bearer {token_a}"\r\n'
+            f"{curl_cmd}\r\n1\r\n2\r\n3\r\n4\r\n5\r\n6\r\n"
+            f'-H "Authorization: Bearer {token_a}"\r\n'
+        ),
+        # Explicit regressions from round-3 randomized differential fuzzing
+        "f_023.sh": f'{curl_cmd}\r\n--user={user_c}\r\n\n {curl_cmd}\r\n-u "a1b:a1b:"\n',
+        "f_016.sh": (
+            f'{curl_cmd} \\ -u "a1b:a1b:" echo\r\nhttps://example.test\r\n'
+            f'-u "{user_a}"\r\n'
+        ),
+        "f_097.sh": (
+            f'{curl_cmd}\n-H "Accept: json"\r\n-H "Authorization: Bearer aaaaaaaa"\r\n'
+            f'-H "X-Api-Key: {token_c}"\n'
         ),
     }
+
+    rng = random.Random(20261122)
+    frags = [
+        curl_cmd,
+        f"{curl_cmd} \\",
+        "libcurl",
+        "echo ok",
+        "https://example.test",
+        '-H "Accept: json"',
+        '-H "Authorization: Bearer aaaaaaaa"',
+        f'-H "Authorization: Bearer {token_a}"',
+        f'-H "X-Api-Key: {token_c}"',
+        f"--header='Token: {token_b}'",
+        '-u "a1b:a1b:"',
+        f'-u "{user_a}"',
+        f"--user={user_c}",
+        "-u bad:x",
+    ]
+    seps = [" ", "  ", "\n", "\r\n", "\n\n", "\r\n\r\n", "\r"]
+    for idx in range(150):
+        count = rng.randint(2, 14)
+        parts = [rng.choice(frags)]
+        for _ in range(count - 1):
+            parts.append(rng.choice(seps))
+            parts.append(rng.choice(frags))
+        parts.append(rng.choice(["", "\n", "\r\n"]))
+        curl_cases[f"rand_{idx:03d}.sh"] = "".join(parts)
+
     corpus = tmp_path / "curl_diff"
     corpus.mkdir()
     for name, content in curl_cases.items():
-        (corpus / name).write_text(content, encoding="utf-8")
+        (corpus / name).write_bytes(content.encode("utf-8"))
 
-    gl_by_name: dict[str, list[str]] = {name: [] for name in curl_cases}
+    gl_by_name: dict[str, list[tuple[str, str]]] = {name: [] for name in curl_cases}
     for item in _run_gitleaks_dir(corpus):
         name = Path(str(item["File"])).name
-        gl_by_name[name].append(str(item["RuleID"]))
+        gl_by_name[name].append((str(item["RuleID"]), str(item["Secret"])))
+
+    curl_rules = [r for r in engine.rules if r.rule_id in {"curl-auth-header", "curl-auth-user"}]
+    assert len(curl_rules) == 2
 
     for name, content in curl_cases.items():
-        engine_rules = sorted(f.rule_id for f in engine.scan_text(content, path=name))
-        assert engine_rules == sorted(gl_by_name[name]), (name, engine_rules, gl_by_name[name])
+        eng_hits = engine.scan_text(content, path=name)
+        eng_pairs = sorted((f.rule_id, content[f.secret_start : f.secret_end]) for f in eng_hits)
+        assert eng_pairs == sorted(gl_by_name[name]), (name, eng_pairs, gl_by_name[name])
+        for rule in curl_rules:
+            assert rule.regex is not None
+            got_spans = [m.span(0) for m in rule.iter_matches(content)]
+            native_spans = [m.span(0) for m in rule.regex.finditer(content)]
+            assert got_spans == native_spans, (name, rule.rule_id, got_spans, native_spans)
 
 
 def test_second_pass_partial_and_broken_detect_secrets_modules(

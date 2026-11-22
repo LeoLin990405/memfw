@@ -358,34 +358,6 @@ class CompiledAllowlist:
         return all(checks) if self.condition == "AND" else any(checks)
 
 
-class _CurlCombinedMatch:
-    """Linear-time match wrapper combining ``\\bcurl\\b`` start with tail captures."""
-
-    __slots__ = ("_start", "_tail")
-
-    def __init__(self, start: int, tail: re.Match[str]) -> None:
-        self._start = start
-        self._tail = tail
-
-    @property
-    def re(self) -> re.Pattern[str]:
-        return self._tail.re
-
-    def start(self, group: int = 0, /) -> int:
-        return self._start if group == 0 else self._tail.start(group)
-
-    def end(self, group: int = 0, /) -> int:
-        return self._tail.end() if group == 0 else self._tail.end(group)
-
-    def span(self, group: int = 0, /) -> tuple[int, int]:
-        return (self._start, self._tail.end()) if group == 0 else self._tail.span(group)
-
-    def group(self, group: int = 0, /) -> str | None:
-        if group == 0:
-            return self._tail.string[self._start : self._tail.end()]
-        return self._tail.group(group)
-
-
 class _NewlineBreakIndex:
     """Prefix-sum index over maximal ``\\n`` runs for O(log k) bridge break queries."""
 
@@ -429,96 +401,66 @@ class _NewlineBreakIndex:
         return head_breaks + (self._prefix[idx_b] - self._prefix[idx_a])
 
 
-def _iter_curl_windowed_matches(
-    text: str, tail_regex: re.Pattern[str], *, greedy: bool
-) -> Iterator[_CurlCombinedMatch]:
+def _iter_curl_prefiltered_matches(
+    text: str, full_regex: re.Pattern[str], tail_regex: re.Pattern[str]
+) -> Iterator[re.Match[str]]:
     curl_starts = [match.start() for match in _CURL_WORD_RE.finditer(text)]
     if not curl_starts:
         return
 
-    breaks = _NewlineBreakIndex(text)
-    text_len = len(text)
-    num_curls = len(curl_starts)
-    curl_idx = 0
-    prev_end = 0
-
-    def next_reachable_curl(t_start: int) -> int | None:
-        nonlocal curl_idx
-        while curl_idx < num_curls and curl_starts[curl_idx] < prev_end:
-            curl_idx += 1
-        while curl_idx < num_curls:
-            c_start = curl_starts[curl_idx]
-            if c_start + 4 > t_start:
-                return None
-            if breaks.count(c_start + 4, t_start) <= 5:
-                return c_start
-            # t_start only increases, so a curl >5 breaks behind can never reach any later match.
-            curl_idx += 1
-        return None
-
-    if not greedy:
-        pos = curl_starts[0] + 4
-        while pos < text_len and curl_idx < num_curls:
-            if pos < curl_starts[curl_idx] + 4:
-                pos = curl_starts[curl_idx] + 4
-                if pos >= text_len:
-                    break
-            t_match = tail_regex.search(text, pos)
-            if t_match is None:
-                break
-            next_pos = t_match.end()
-            if next_pos > t_match.start() and text[next_pos - 1] in " \t\n\r":
-                next_pos -= 1
-            pos = max(pos + 1, next_pos)
-
-            if t_match.start() < prev_end:
-                continue
-            c_start = next_reachable_curl(t_match.start())
-            if c_start is None:
-                continue
-            yield _CurlCombinedMatch(c_start, t_match)
-            prev_end = t_match.end()
-        return
-
-    tail_matches: list[re.Match[str]] = []
+    tail_starts: list[int] = []
     pos = curl_starts[0] + 4
+    text_len = len(text)
     while pos < text_len:
         t_match = tail_regex.search(text, pos)
         if t_match is None:
             break
-        tail_matches.append(t_match)
+        tail_starts.append(t_match.start())
         next_pos = t_match.end()
         if next_pos > t_match.start() and text[next_pos - 1] in " \t\n\r":
             next_pos -= 1
         pos = max(pos + 1, next_pos)
 
-    if not tail_matches:
+    if not tail_starts:
         return
 
-    tail_starts = [m.start() for m in tail_matches]
-    idx = 0
-    total = len(tail_matches)
-    while idx < total and curl_idx < num_curls:
-        t_match = tail_matches[idx]
-        if t_match.start() < prev_end:
-            idx += 1
+    breaks = _NewlineBreakIndex(text)
+    prev_end = 0
+    ci = 0
+    num_curls = len(curl_starts)
+    num_tails = len(tail_starts)
+
+    while ci < num_curls:
+        c_start = curl_starts[ci]
+        if c_start < prev_end:
+            ci = bisect_left(curl_starts, prev_end, lo=ci + 1)
             continue
-        c_start = next_reachable_curl(t_match.start())
-        if c_start is None:
-            if curl_idx < num_curls:
-                jump = bisect_left(tail_starts, curl_starts[curl_idx] + 4, idx + 1)
-                idx = jump
-                continue
+
+        ti = bisect_left(tail_starts, c_start + 4)
+        if ti >= num_tails:
             break
-        best_j = idx
-        while best_j + 1 < total and breaks.count(
-            c_start + 4, tail_matches[best_j + 1].start()
-        ) <= 5:
-            best_j += 1
-        chosen = tail_matches[best_j]
-        yield _CurlCombinedMatch(c_start, chosen)
-        prev_end = chosen.end()
-        idx = best_j + 1
+        if breaks.count(c_start + 4, tail_starts[ti]) > 5:
+            ci += 1
+            continue
+
+        match = full_regex.match(text, c_start)
+        if match is not None:
+            yield match
+            prev_end = match.end()
+            ci = bisect_left(curl_starts, prev_end, lo=ci + 1)
+            continue
+
+        next_nl = text.find("\n", c_start + 4)
+        next_cr = text.find("\r", c_start + 4)
+        if next_nl == -1:
+            next_brk = next_cr
+        elif next_cr == -1:
+            next_brk = next_nl
+        else:
+            next_brk = min(next_nl, next_cr)
+        if next_brk == -1:
+            break
+        ci = bisect_left(curl_starts, next_brk + 1, lo=ci + 1)
 
 
 @dataclass(frozen=True, slots=True)
@@ -534,7 +476,6 @@ class CompiledRule:
     keywords: tuple[str, ...]
     allowlists: tuple[CompiledAllowlist, ...]
     curl_tail_regex: re.Pattern[str] | None = None
-    curl_greedy: bool = False
 
     @classmethod
     def from_dict(cls, raw: Mapping[str, Any]) -> CompiledRule:
@@ -545,14 +486,12 @@ class CompiledRule:
         keywords = tuple(str(kw).lower() for kw in raw.get("keywords", ()) if str(kw))
         allowlists = tuple(CompiledAllowlist.from_dict(al) for al in raw.get("allowlists", ()))
         curl_tail_regex: re.Pattern[str] | None = None
-        curl_greedy = False
         if raw_regex:
             raw_str = str(raw_regex)
             if raw_str.startswith(_CURL_LAZY_PREFIX):
                 curl_tail_regex = compile_re2(raw_str[len(_CURL_LAZY_PREFIX) :])
             elif raw_str.startswith(_CURL_GREEDY_PREFIX):
                 curl_tail_regex = compile_re2(raw_str[len(_CURL_GREEDY_PREFIX) :])
-                curl_greedy = True
         return cls(
             rule_id=str(raw["id"]),
             description=str(raw.get("description") or ""),
@@ -563,21 +502,16 @@ class CompiledRule:
             keywords=keywords,
             allowlists=allowlists,
             curl_tail_regex=curl_tail_regex,
-            curl_greedy=curl_greedy,
         )
 
-    def iter_matches(self, text: str) -> Iterator[re.Match[str] | _CurlCombinedMatch]:
-        if self.curl_tail_regex is not None:
-            return _iter_curl_windowed_matches(
-                text, self.curl_tail_regex, greedy=self.curl_greedy
-            )
+    def iter_matches(self, text: str) -> Iterator[re.Match[str]]:
         assert self.regex is not None
+        if self.curl_tail_regex is not None:
+            return _iter_curl_prefiltered_matches(text, self.regex, self.curl_tail_regex)
         return self.regex.finditer(text)
 
 
-def _extract_secret_span(
-    match: re.Match[str] | _CurlCombinedMatch, secret_group: int | None
-) -> tuple[int, int]:
+def _extract_secret_span(match: re.Match[str], secret_group: int | None) -> tuple[int, int]:
     if secret_group is not None and secret_group > 0:
         if secret_group <= match.re.groups and match.group(secret_group) is not None:
             return match.span(secret_group)
