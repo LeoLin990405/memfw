@@ -9,7 +9,7 @@ the value.
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from ._ports import RecallBudget
 from .policy import FilterPolicy
@@ -25,7 +25,7 @@ class RecallBoundary:
     """One call's time, sources and filters. ``tier`` is required."""
 
     tier: str
-    filters: FilterPolicy
+    filters: FilterPolicy = field(default_factory=FilterPolicy)
     total_timeout_seconds: float = 4.0
     timeout_seconds: float = 1.5
     limit: int = 10

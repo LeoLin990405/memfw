@@ -321,3 +321,29 @@ def test_conversation_provider_uses_share_search_and_drops_snippet() -> None:
     failed.search("北京", limit=2, budget=RecallBudget(), tenant="", as_of=None)
     assert failed.tokenizer_reason == "simple_unavailable"
     assert share.queries[-1] == "北京"
+
+
+def test_fast_boundary_defaults_filters() -> None:
+    boundary = RecallBoundary(tier="fast")
+    assert boundary.filters == FilterPolicy()
+    assert boundary.sources is None
+    assert boundary.skip == frozenset()
+
+
+def test_skip_outside_sources_is_scoped_and_not_partial() -> None:
+    fts = FakeProvider("fts", ["a"])
+    other = FakeProvider("qmd", ["z"])
+    kernel = _kernel(fts, other)
+    outcome = kernel.search(
+        "bounded recall",
+        _boundary(sources=("fts",), skip=frozenset({"qmd", "missing"})),
+    )
+    assert other.calls == 0
+    assert outcome.ids == ["a"]
+    assert outcome.partial is False
+    by_name = {row.source: row for row in outcome.scope}
+    assert set(by_name) == {"fts", "qmd"}
+    assert by_name["qmd"].status == "skipped"
+    assert by_name["qmd"].reason == "caller_skip"
+    assert by_name["qmd"].candidate_count == 0
+    assert by_name["qmd"].elapsed_ms == 0

@@ -114,11 +114,21 @@ class RecallKernel:
                         row.elapsed_ms,
                     )
                 rows[name] = row
-        scope = tuple(rows[name] for name in requested)
+        requested_names = set(requested)
+        for name in sorted(boundary.skip):
+            if name in requested_names or name not in self.providers:
+                continue
+            rows[name] = _scope(name, "skipped", "caller_skip", 0, 0)
+        extra = [
+            name
+            for name in sorted(boundary.skip)
+            if name in rows and name not in requested_names
+        ]
+        scope = tuple(rows[name] for name in (*requested, *extra))
         return RecallOutcome(
             found=bool(hits),
             hits=hits,
-            partial=any(row.status != "ok" for row in scope),
+            partial=any(rows[name].status != "ok" for name in requested),
             scope=scope,
         )
 

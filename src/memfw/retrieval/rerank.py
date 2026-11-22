@@ -5,10 +5,13 @@
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Mapping, Sequence
 from typing import Protocol
 
 from memfw.fallback import forced
+
+_log = logging.getLogger(__name__)
 
 
 class Reranker(Protocol):
@@ -77,6 +80,10 @@ class FakeReranker:
         return ordered
 
 
+def _id_multiset(candidates: Sequence[Mapping[str, object]]) -> list[str]:
+    return sorted(str(item.get("id")) for item in candidates)
+
+
 def rerank_for_tier(
     tier: str,
     query: str,
@@ -87,4 +94,13 @@ def rerank_for_tier(
         return OverlapReranker().rerank(query, candidates)
     if tier == "fast" or reranker is None:
         return list(candidates)
-    return list(reranker.rerank(query, candidates))
+    original = list(candidates)
+    try:
+        ordered = list(reranker.rerank(query, candidates))
+    except Exception:
+        _log.warning("reranker_error")
+        return original
+    if len(ordered) != len(original) or _id_multiset(ordered) != _id_multiset(original):
+        _log.warning("reranker_invalid")
+        return original
+    return ordered
