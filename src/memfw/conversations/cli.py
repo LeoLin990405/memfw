@@ -154,18 +154,15 @@ def list_sessions(
 
     try:
         share = open_share(root, as_app, store=store)
-        typer.echo(
-            _dump(
-                share.list_sessions(
-                    app=app_name,
-                    since=since,
-                    limit=limit,
-                    offset=offset,
-                    with_archive_state=with_archive_state,
-                    archived_only=archived_only,
-                )
-            )
+        payload = share.list_sessions(
+            app=app_name,
+            since=since,
+            limit=limit,
+            offset=offset,
+            with_archive_state=with_archive_state,
+            archived_only=archived_only,
         )
+        typer.echo(_dump({**payload, "as_app": share.caller}))
     except (ConversationError, MemfwError) as exc:
         raise _fail(exc) from exc
 

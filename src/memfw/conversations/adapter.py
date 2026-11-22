@@ -36,6 +36,10 @@ from typing import Any
 from urllib.parse import quote
 
 from memfw.history.index import HistoryError
+from memfw.history.simple_fts import (
+    plan_conversation_query,
+    search_with_simple_fts,
+)
 from memfw.history.store_location import (
     DEFAULT_RELATIVE,
     check_store_path,
@@ -125,8 +129,16 @@ def _like(term: str) -> str:
 class SqliteStoreSource:
     """:class:`~memfw.conversations.store.ConversationSource` over the store file."""
 
-    def __init__(self, db: Path) -> None:
+    def __init__(
+        self,
+        db: Path,
+        *,
+        simple_path: str | None = None,
+        simple_loader: Callable[[sqlite3.Connection], None] | None = None,
+    ) -> None:
         self.db = Path(db)
+        self.simple_path = simple_path
+        self.simple_loader = simple_loader
 
     def available(self) -> bool:
         if not self.db.is_file() or self.db.is_symlink():
@@ -310,30 +322,84 @@ class SqliteStoreSource:
         limit: int = 10,
         offset: int = 0,
     ) -> list[Turn]:
-        terms = [term for term in query.split() if term][:MAX_TERMS]
-        if not terms:
+        plan = plan_conversation_query(
+            query,
+            max_terms=MAX_TERMS,
+            path=self.simple_path,
+            loader=self.simple_loader,
+        )
+        if not plan.terms:
             return []
         scope = self._scope(apps, exclude)
         if scope is None:
             return []
-        where, params = scope
-        clauses = [
-            where,
-            "withheld = 0",
-            "text != ''",
-            *(r"text LIKE ? ESCAPE '\'" for _ in terms),
-        ]
-        params = [*params, *(_like(term) for term in terms)]
+        where, scope_params = scope
         since_value = _since(since)
-        if since_value:
-            clauses.append(f"{TS_FUNCTION}(ts) >= ?")
-            params.append(since_value)
+        since_clause = f"{TS_FUNCTION}(ts) >= ?" if since_value else None
+
         with self._open() as connection:
+            if plan.has_cjk and plan.tokenizer == "simple":
+                fts_rows = search_with_simple_fts(
+                    self.db,
+                    connection,
+                    plan,
+                    where_scope=where,
+                    scope_params=scope_params,
+                    since_clause=since_clause,
+                    since_value=since_value,
+                    ts_key_fn=ts_key,
+                    limit=limit,
+                    offset=offset,
+                    simple_path=self.simple_path,
+                    simple_loader=self.simple_loader,
+                )
+                if fts_rows is not None:
+                    return [self._turn(row) for row in fts_rows]
+
+            base_clauses = [where, "withheld = 0", "text != ''"]
+            base_params: list[Any] = [*scope_params]
+            if since_clause and since_value is not None:
+                base_clauses.append(since_clause)
+                base_params.append(since_value)
+
+            and_clauses = [*base_clauses, *(r"text LIKE ? ESCAPE '\'" for _ in plan.terms)]
+            and_params = [*base_params, *(_like(term) for term in plan.terms)]
+            if not plan.has_cjk or len(plan.terms) == 1:
+                rows = connection.execute(
+                    "SELECT agent, session_id, offset, turn, role, ts, text, tool_calls, withheld"
+                    f" FROM {TURNS_TABLE} WHERE {' AND '.join(and_clauses)}"
+                    f" ORDER BY {TS_FUNCTION}(ts) DESC, agent, session_id, offset"
+                    " LIMIT ? OFFSET ?",
+                    [*and_params, limit, offset],
+                ).fetchall()
+                return [self._turn(row) for row in rows]
+
+            has_all = connection.execute(
+                f"SELECT 1 FROM {TURNS_TABLE} WHERE {' AND '.join(and_clauses)} LIMIT 1",
+                and_params,
+            ).fetchone()
+            if has_all is not None:
+                rows = connection.execute(
+                    "SELECT agent, session_id, offset, turn, role, ts, text, tool_calls, withheld"
+                    f" FROM {TURNS_TABLE} WHERE {' AND '.join(and_clauses)}"
+                    f" ORDER BY {TS_FUNCTION}(ts) DESC, agent, session_id, offset"
+                    " LIMIT ? OFFSET ?",
+                    [*and_params, limit, offset],
+                ).fetchall()
+                return [self._turn(row) for row in rows]
+
+            like_params = [_like(term) for term in plan.terms]
+            coverage_expr = " + ".join(
+                r"(CASE WHEN text LIKE ? ESCAPE '\' THEN 1 ELSE 0 END)" for _ in plan.terms
+            )
+            or_clause = "(" + " OR ".join(r"text LIKE ? ESCAPE '\'" for _ in plan.terms) + ")"
             rows = connection.execute(
-                "SELECT agent, session_id, offset, turn, role, ts, text, tool_calls, withheld"
-                f" FROM {TURNS_TABLE} WHERE {' AND '.join(clauses)}"
-                f" ORDER BY {TS_FUNCTION}(ts) DESC, agent, session_id, offset LIMIT ? OFFSET ?",
-                [*params, limit, offset],
+                "SELECT agent, session_id, offset, turn, role, ts, text, tool_calls, withheld,"
+                f" ({coverage_expr}) AS _coverage"
+                f" FROM {TURNS_TABLE} WHERE {' AND '.join(base_clauses)} AND {or_clause}"
+                f" ORDER BY _coverage DESC, {TS_FUNCTION}(ts) DESC, agent, session_id, offset"
+                " LIMIT ? OFFSET ?",
+                [*like_params, *base_params, *like_params, limit, offset],
             ).fetchall()
         return [self._turn(row) for row in rows]
 

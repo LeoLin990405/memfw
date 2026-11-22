@@ -84,6 +84,7 @@ from .conversations import (
     turn_digest,
 )
 from .redact import has_secret, redact
+from .simple_fts import delete_simple_fts
 
 TURNS_TABLE = "conversation_turns"
 REWRITTEN = ("role", "text", "tool_calls", "cwd", "project", "model")
@@ -788,6 +789,8 @@ def _apply_one(path: Path, options: Options, *, worker: bool) -> dict[str, Any]:
                 checkpoint = connection.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
             if rescan.rows_changed or integrity != "ok":
                 raise ReredactVerifyError("verification after the pass failed", summary())
+            if not worker and counts.rows_changed:
+                delete_simple_fts(path)
             if options.vacuum:
                 if shutil.disk_usage(path.parent).free < _size(path) + SPACE_MARGIN:
                     raise ReredactError("not enough free disk space for --vacuum")

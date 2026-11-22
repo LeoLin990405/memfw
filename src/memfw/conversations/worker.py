@@ -961,8 +961,9 @@ class ConversationWorker:
 
         Pending jobs run before this method. A completed pass records the greatest
         session ``updated_at`` as its high-water mark; later runs query only sessions
-        at/after it. Every eighth incremental run ignores the mark and performs a full
-        pass, so late-arriving old-timestamp sessions are eventually covered too.
+        at/after it. After eight consecutive incremental runs (runs #2-#9 after a
+        full pass), run #10 ignores the mark and performs a full pass, so
+        late-arriving old-timestamp sessions are eventually covered too.
         Internal callers without ``started`` keep the legacy full-scan behavior.
         """
 
@@ -987,7 +988,7 @@ class ConversationWorker:
             report.stopped = "scan_budget"
             return
         watermark, incremental_runs = self._scan_watermark()
-        full_refresh = incremental_runs >= SCAN_FULL_INTERVAL - 1
+        full_refresh = incremental_runs >= SCAN_FULL_INTERVAL
         with self.state.open() as connection:
             has_unstamped = connection.execute(
                 "SELECT 1 FROM unstamped_seen LIMIT 1"

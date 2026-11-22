@@ -22,6 +22,7 @@ import re
 from collections.abc import Callable, Sequence
 from typing import Any, TypeVar
 
+from memfw.history.simple_fts import conversation_query_terms
 from memfw.retrieval.health import HEALTH_KEY, from_conversation_search
 
 from .policy import SharePolicy
@@ -316,7 +317,7 @@ class ConversationShare:
         limit = _clamp(limit, 1, MAX_LIMIT)
         offset = max(0, int(offset))
         include, exclude = self.policy.narrow(self.caller, self._requested(app, agent))
-        terms = query.split()
+        terms = conversation_query_terms(query) or query.split()
         states: dict[tuple[str, str], bool] = {}
         tracked = with_archive_state or archived_only
 

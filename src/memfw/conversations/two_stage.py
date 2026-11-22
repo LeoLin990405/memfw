@@ -33,6 +33,7 @@ from collections import OrderedDict
 from collections.abc import Callable, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, Protocol
 
+from memfw.history.simple_fts import conversation_query_terms
 from memfw.notes.http import is_loopback_url
 from memfw.ports.models import (
     TAG_INTENT_CHARS,
@@ -371,7 +372,7 @@ class _Search:
     ) -> None:
         self.share = share
         self.query = query
-        self.terms = [term.lower() for term in query.split() if term][:8]
+        self.terms = [term.lower() for term in conversation_query_terms(query)][:8]
         self.filters = filters
         self.archived_only = archived_only
         self.since = since
