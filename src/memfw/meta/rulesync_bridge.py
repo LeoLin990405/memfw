@@ -657,17 +657,23 @@ def _extract_rules_bodies_and_tree_id(
 def _validate_unique_non_reserved_rule_ids(
     items: Sequence[tuple[MetaRule, str]],
 ) -> None:
-    seen_ids: set[str] = set()
-    root_stem = Path(ROOT_RULE_FILENAME).stem
+    seen_ids_lower: set[str] = set()
+    root_filename_lower = ROOT_RULE_FILENAME.lower()
+    root_stem_lower = Path(ROOT_RULE_FILENAME).stem.lower()
     for rule, _ in items:
-        if f"{rule.id}.md" == ROOT_RULE_FILENAME or rule.id == root_stem or rule.id == "__root__":
+        rule_id_lower = rule.id.lower()
+        if (
+            f"{rule_id_lower}.md" == root_filename_lower
+            or rule_id_lower == root_stem_lower
+            or rule_id_lower == "__root__"
+        ):
             raise MetaRuleError(
                 f"rule id {rule.id!r} collides with reserved root filename {ROOT_RULE_FILENAME}",
                 code="reserved_id",
             )
-        if rule.id in seen_ids:
+        if rule_id_lower in seen_ids_lower:
             raise MetaRuleError(f"duplicate rule id: {rule.id}", code="duplicate_id")
-        seen_ids.add(rule.id)
+        seen_ids_lower.add(rule_id_lower)
 
 
 def _safety_rejection_reason(rule: MetaRule, body: str = "") -> str | None:

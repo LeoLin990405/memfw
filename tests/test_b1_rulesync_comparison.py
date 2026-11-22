@@ -447,7 +447,7 @@ def test_export_filters_unsafe_and_expired_rules_and_renders_rulesync_layout(
     )
     assert second.active_rule_ids == ("m-ok-base",)
 
-    # Duplicate rule IDs and reserved root filename collisions are rejected
+    # Duplicate rule IDs (case-insensitive for APFS safety) and reserved root collisions
     with pytest.raises(MetaRuleError) as dup_err:
         export_rulesync_workspace(
             [safe_base, _rule("m-ok-base")],
@@ -457,14 +457,24 @@ def test_export_filters_unsafe_and_expired_rules_and_renders_rulesync_layout(
         )
     assert dup_err.value.code == "duplicate_id"
 
-    with pytest.raises(MetaRuleError) as res_err:
+    with pytest.raises(MetaRuleError) as case_dup_err:
         export_rulesync_workspace(
-            [_rule("memfw-meta-root")],
-            tmp_path / "synthetic-reserved",
+            [_rule("m-a"), _rule("M-A")],
+            tmp_path / "synthetic-case-dup",
             targets=["claudecode"],
             now=NOW,
         )
-    assert res_err.value.code == "reserved_id"
+    assert case_dup_err.value.code == "duplicate_id"
+
+    for reserved_id in ("memfw-meta-root", "MEMFW-META-ROOT"):
+        with pytest.raises(MetaRuleError) as res_err:
+            export_rulesync_workspace(
+                [_rule(reserved_id)],
+                tmp_path / f"synthetic-reserved-{reserved_id.lower()}",
+                targets=["claudecode"],
+                now=NOW,
+            )
+        assert res_err.value.code == "reserved_id", reserved_id
 
 
 # --- 3. Offline unavailability behavior ------------------------------------------------
