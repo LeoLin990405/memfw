@@ -68,7 +68,10 @@ def segment_with_library(query: str, path: str | None = None) -> str:
 
 
 def create_memory_fts(
-    connection: sqlite3.Connection, *, library_path: str = "", loader: Callable[[sqlite3.Connection], None] | None = None
+    connection: sqlite3.Connection,
+    *,
+    library_path: str = "",
+    loader: Callable[[sqlite3.Connection], None] | None = None,
 ) -> str:
     """Create ``memfw_boundary_fts``. Return ``simple_unavailable`` when simple was not loaded."""
 
@@ -123,7 +126,10 @@ class SimpleFtsProvider:
         segment: Callable[[str], str] | None = None,
     ) -> None:
         self.connection = connection
-        self.segment = segment if segment is not None else (lambda text: segment_with_library(text, library_path))
+        if segment is None:
+            self.segment = lambda text: segment_with_library(text, library_path)
+        else:
+            self.segment = segment
         self.tokenizer_reason = create_memory_fts(
             connection, library_path=library_path, loader=loader
         )

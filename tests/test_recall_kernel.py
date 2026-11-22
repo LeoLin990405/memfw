@@ -20,7 +20,13 @@ POLICY = FilterPolicy()
 
 
 class FakeProvider:
-    def __init__(self, name: str, refs: Sequence[str] = (), *, block: threading.Event | None = None) -> None:
+    def __init__(
+        self,
+        name: str,
+        refs: Sequence[str] = (),
+        *,
+        block: threading.Event | None = None,
+    ) -> None:
         self.name = name
         self.refs = list(refs)
         self.block = block

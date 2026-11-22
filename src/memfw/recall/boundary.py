@@ -58,7 +58,11 @@ def reject_before_search(boundary: RecallBoundary) -> None:
         or boundary.timeout_seconds <= 0
     ):
         raise ValueError("timeout_seconds")
-    if isinstance(boundary.limit, bool) or not isinstance(boundary.limit, int) or boundary.limit < 1:
+    if (
+        isinstance(boundary.limit, bool)
+        or not isinstance(boundary.limit, int)
+        or boundary.limit < 1
+    ):
         raise ValueError("limit")
     RecallBudget(timeout_seconds=float(boundary.timeout_seconds))
 
