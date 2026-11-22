@@ -134,6 +134,7 @@ for clients that wrap memfw output with their own sources.
 | `source_busy:<name>` | `yes` | source `<name>` was busy (in-flight cap) and was skipped | `two_stage` recall, `memory_context` v=2 |
 | `source_error:<name>` | `yes` | source `<name>` failed or returned invalid output | `memory_search`, `two_stage` recall, `memory_context` v=2, `conversations_search two_stage` |
 | `source_unavailable:<name>` | `yes` | source `<name>` reported itself unavailable | `memory_search` (fts `index_stale`), `two_stage` recall, `memory_context` v=2 |
+| `source_skipped:<name>` | `yes` | source `<name>` was not called; this is not an empty success | bounded recall |
 | `source_fallback:<name>` | `yes` | in a multi-source answer, source `<name>` answered from its own fallback | `memory_search two_stage` (from `degraded_sources`); clients (fleet-memory) for recall and context |
 | `resolver_error:<name>` | `yes` | the `<name>` resolver failed; its candidates were dropped | `two_stage` recall |
 | `adapters_timeout` | `yes` | at least one recall adapter timed out | `two_stage` recall |
@@ -212,6 +213,7 @@ Recall coordinator (`from_recall`, used for `two_stage`), from
 | `timeout` | `source_timeout:<name>` (+ `adapters_timeout` if `<name>` is not a builtin) |
 | `busy` | `source_busy:<name>` (+ `adapters_busy` if not a builtin) |
 | `unavailable` | `source_unavailable:<name>` |
+| `skipped` | `source_skipped:<name>` |
 | `error`, `invalid`, anything else | `source_error:<name>` |
 | `resolvers_degraded` entry | `resolver_error:<name>` |
 | `fallback_reason: routed_providers_failed` | `route_fallback`, mode `fallback` |

@@ -127,6 +127,9 @@ REASON_CODES: Final[Mapping[str, Reason]] = {
     "source_busy:<name>": Reason("yes", "source <name> was busy (in-flight cap) and was skipped"),
     "source_error:<name>": Reason("yes", "source <name> failed or returned invalid output"),
     "source_unavailable:<name>": Reason("yes", "source <name> reported itself unavailable"),
+    "source_skipped:<name>": Reason(
+        "yes", "source <name> was not called; this is not an empty success"
+    ),
     "source_fallback:<name>": Reason(
         "yes", "in a multi-source answer, source <name> answered from its own fallback"
     ),
@@ -328,6 +331,8 @@ def _provider_reasons(degraded: Mapping[str, Any], adapters: Sequence[str]) -> s
                 out.add("adapters_busy")
         elif status == "unavailable":
             out.add(f"source_unavailable:{label}")
+        elif status == "skipped":
+            out.add(f"source_skipped:{label}")
         else:  # error, invalid, anything new
             out.add(f"source_error:{label}")
     return out

@@ -98,6 +98,10 @@
       "affects_mode": "yes",
       "meaning": "in a multi-source answer, source <name> answered from its own fallback"
     },
+    "source_skipped:<name>": {
+      "affects_mode": "yes",
+      "meaning": "source <name> was not called; this is not an empty success"
+    },
     "source_timeout:<name>": {
       "affects_mode": "yes",
       "meaning": "source <name> timed out"
