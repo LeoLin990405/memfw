@@ -10,6 +10,7 @@ from __future__ import annotations
 import importlib.util
 import json
 import os
+import re
 import shlex
 import shutil
 import subprocess
@@ -19,6 +20,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
+import yaml
 
 from memfw.history.redact import make_mature_secret_scanner
 from memfw.history.second_pass_scan import (
@@ -194,11 +196,13 @@ def test_m3_audit_tools_extra_and_lockfile_are_pinned_and_optional() -> None:
     assert len(stanzas) >= 26
     for stanza in stanzas:
         pkg_spec = stanza.splitlines()[0].rstrip("\\").strip()
-        assert "==" in pkg_spec, f"unpinned requirement in audit-tools.txt: {pkg_spec!r}"
+        req_name = pkg_spec.split(";", 1)[0].strip()
+        assert "==" in req_name, f"unpinned requirement in audit-tools.txt: {pkg_spec!r}"
         assert "--hash=sha256:" in stanza, f"missing sha256 hash in stanza: {pkg_spec!r}"
 
     for forbidden in ("/" + "Users/", "/" + "home/", "/" + "tmp/", "C:\\"):
         assert forbidden not in lock_text
+    assert not re.search(r"(?:^|[\s/])tmp/", lock_text)
 
 
 # ---------------------------------------------------------------------------
@@ -223,9 +227,14 @@ def test_m3_b1_real_rulesync_43_11_0_comparison(
             "RULESYNC_DISABLE_TELEMETRY": "1",
         }
     )
-    monkeypatch.setenv("HOME", str(fake_home))
-    monkeypatch.setenv("XDG_CACHE_HOME", rs_env["XDG_CACHE_HOME"])
-    monkeypatch.setenv("XDG_CONFIG_HOME", rs_env["XDG_CONFIG_HOME"])
+    for key in (
+        "HOME",
+        "XDG_CACHE_HOME",
+        "XDG_CONFIG_HOME",
+        "XDG_DATA_HOME",
+        "XDG_STATE_HOME",
+    ):
+        monkeypatch.setenv(key, rs_env[key])
 
     ver = subprocess.run(
         [str(rs_bin), "--version"],
@@ -412,21 +421,31 @@ def test_m3_b2_unavailable_detect_secrets_fails_closed(
 # ---------------------------------------------------------------------------
 
 
-def test_m3_b3_real_check_jsonschema_and_precommit_parity(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_m3_b3_real_check_jsonschema_parity(tmp_path: Path) -> None:
     cj_bin = _find_tool_bin("check-jsonschema")
     pc_bin = _find_tool_bin("pre-commit")
-    if cj_bin is None or pc_bin is None:
-        pytest.skip("optional check-jsonschema==0.39.0 / pre-commit==4.7.0 not installed")
+    if cj_bin is None:
+        if pc_bin is not None:
+            pytest.fail("partial audit-tools install: pre-commit found without check-jsonschema")
+        pytest.skip("optional check-jsonschema==0.39.0 not installed")
 
-    cj_ver = subprocess.run([str(cj_bin), "--version"], capture_output=True, text=True, check=True)
-    pc_ver = subprocess.run([str(pc_bin), "--version"], capture_output=True, text=True, check=True)
+    cli_env = _isolated_env(tmp_path / "cj-home")
+    cj_ver = subprocess.run(
+        [str(cj_bin), "--version"],
+        env=cli_env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=True,
+    )
     assert "0.39.0" in cj_ver.stdout
-    assert "4.7.0" in pc_ver.stdout
 
-    # Backend parity across builtin, real check-jsonschema CLI, and (when present) jsonschema
+    # When check-jsonschema comes from the active Python env, jsonschema must also be importable
+    same_venv_bin = cj_bin.parent.resolve() == Path(sys.executable).parent.resolve()
     has_jsonschema = importlib.util.find_spec("jsonschema") is not None
+    if same_venv_bin:
+        assert has_jsonschema, "jsonschema package missing in check-jsonschema environment"
+
     cases = [
         ("files/note.md", _valid_note_md(), True),
         ("files/bad.md", "---\nbad_only: 1\n---\nbody\n", False),
@@ -447,8 +466,32 @@ def test_m3_b3_real_check_jsonschema_and_precommit_parity(
             assert res_py.backend_used == "jsonschema"
             assert res_py.ok is expected_ok
 
-    # Real pre-commit 4.7.0 hook execution via run_precommit_on_refs (temp HOME only)
+
+def test_m3_b3_real_precommit_4_7_0_parity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cj_bin = _find_tool_bin("check-jsonschema")
+    pc_bin = _find_tool_bin("pre-commit")
+    if pc_bin is None:
+        if cj_bin is not None:
+            pytest.fail("partial audit-tools install: check-jsonschema found without pre-commit")
+        pytest.skip("optional pre-commit==4.7.0 not installed")
+    assert cj_bin is not None, (
+        "partial audit-tools install: pre-commit found without check-jsonschema"
+    )
+
     env = _isolated_env(tmp_path / "pc-home")
+    pc_ver = subprocess.run(
+        [str(pc_bin), "--version"],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=True,
+    )
+    assert "4.7.0" in pc_ver.stdout
+
+    # Real pre-commit 4.7.0 hook execution via run_precommit_on_refs (temp HOME only)
     bare = tmp_path / "origin.git"
     work = tmp_path / "work"
     subprocess.run(["git", "init", "--bare", "-q", str(bare)], env=env, check=True)
@@ -465,16 +508,26 @@ def test_m3_b3_real_check_jsonschema_and_precommit_parity(
     cfg = tmp_path / "ext" / ".pre-commit-config.yaml"
     cfg.parent.mkdir()
     cfg.write_text(
-        f"""repos:
-  - repo: local
-    hooks:
-      - id: memfw-frontmatter-schema
-        name: memfw-frontmatter-schema
-        language: system
-        entry: {hook_entry}
-        files: ^(meta|files)/.*\\.md$
-        types: [file]
-""",
+        yaml.safe_dump(
+            {
+                "repos": [
+                    {
+                        "repo": "local",
+                        "hooks": [
+                            {
+                                "id": "memfw-frontmatter-schema",
+                                "name": "memfw-frontmatter-schema",
+                                "language": "system",
+                                "entry": hook_entry,
+                                "files": r"^(meta|files)/.*\.md$",
+                                "types": ["file"],
+                            }
+                        ],
+                    }
+                ]
+            },
+            sort_keys=False,
+        ),
         encoding="utf-8",
     )
 
