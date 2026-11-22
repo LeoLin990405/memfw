@@ -12,11 +12,12 @@ Findings never retain raw secret strings.
 from __future__ import annotations
 
 import functools
+import importlib.resources
 import json
 import math
 import re
 from bisect import bisect_left
-from collections import Counter
+from collections import Counter, defaultdict
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -47,6 +48,15 @@ _SUPPORTED_PY_FLAGS = ("i", "m", "s")
 _CURL_LAZY_PREFIX = r"\bcurl\b(?:.*?|.*?(?:[\r\n]{1,2}.*?){1,5})"
 _CURL_GREEDY_PREFIX = r"\bcurl\b(?:.*|.*(?:[\r\n]{1,2}.*){1,5})"
 _CURL_WORD_RE = re.compile(r"\bcurl\b", re.ASCII)
+_CURL_HEADER_START_RE = re.compile(
+    r"[ \t\n\r](?:-H|--header)(?:=|[ \t]{0,5})[\"']"
+    r"(?i:authorization:|x-|api-?(?:key|token):|(?:key|token):)",
+    re.ASCII,
+)
+_CURL_USER_START_RE = re.compile(
+    r"[ \t\n\r](?:-u|--user)(?:=|[ \t]{0,5})(?=[\"']|[\w$@.-]+:)",
+    re.ASCII,
+)
 
 
 def _apply_flag_spec(flags: Mapping[str, bool], flag_spec: str) -> dict[str, bool]:
@@ -279,6 +289,58 @@ class GitleaksFinding:
     start_line: int = 1
 
 
+def _compile_stopword_trie(stopwords: tuple[str, ...]) -> re.Pattern[str] | None:
+    """Compile a prefix-minimal trie regex for fast ``any(sw in text ...)`` checks."""
+
+    if len(stopwords) < 8 or any(not sw or len(sw) > 200 for sw in stopwords):
+        return None
+
+    terminal = object()
+    root: dict[str, Any] = {}
+    for word in sorted(set(stopwords)):
+        node = root
+        skip = False
+        for idx, ch in enumerate(word):
+            nxt = node.get(ch)
+            if nxt is terminal:
+                skip = True
+                break
+            if idx == len(word) - 1:
+                node[ch] = terminal
+                skip = True
+                break
+            if nxt is None:
+                nxt = {}
+                node[ch] = nxt
+            node = nxt
+        if skip:
+            continue
+
+    def _serialize(node: dict[str, Any]) -> str:
+        word_leaves: list[str] = []
+        branches: list[str] = []
+        for ch in sorted(node):
+            sub = node[ch]
+            if sub is terminal:
+                if ch.isascii() and (ch.isalnum() or ch == "_"):
+                    word_leaves.append(ch)
+                else:
+                    branches.append(re.escape(ch))
+            else:
+                branches.append(re.escape(ch) + _serialize(sub))
+        if len(word_leaves) >= 2:
+            branches.insert(0, "[" + "".join(word_leaves) + "]")
+        elif len(word_leaves) == 1:
+            branches.insert(0, word_leaves[0])
+        if len(branches) == 1:
+            return branches[0]
+        return "(?:" + "|".join(branches) + ")"
+
+    if not root:
+        return None
+    return re.compile(_serialize(root), re.ASCII)
+
+
 @dataclass(frozen=True, slots=True)
 class CompiledAllowlist:
     """Compiled allowlist rule for global or per-rule filtering."""
@@ -289,6 +351,11 @@ class CompiledAllowlist:
     stopwords: tuple[str, ...]
     regex_target: Literal["secret", "match", "line"]
     condition: Literal["OR", "AND"]
+    stopword_regex: re.Pattern[str] | None = None
+
+    def __post_init__(self) -> None:
+        if self.stopword_regex is None and len(self.stopwords) >= 8:
+            object.__setattr__(self, "stopword_regex", _compile_stopword_trie(self.stopwords))
 
     @classmethod
     def from_dict(cls, raw: Mapping[str, Any]) -> CompiledAllowlist:
@@ -302,13 +369,15 @@ class CompiledAllowlist:
             raise ValueError(f"unsupported allowlist condition: {raw_condition!r}")
         condition: Literal["OR", "AND"] = raw_condition  # type: ignore[assignment]
 
+        stopwords = tuple(str(sw).lower() for sw in raw.get("stopwords", ()) if str(sw))
         return cls(
             description=str(raw.get("description") or ""),
             paths=tuple(compile_re2(str(p)) for p in raw.get("paths", ())),
             regexes=tuple(compile_re2(str(rx)) for rx in raw.get("regexes", ())),
-            stopwords=tuple(str(sw).lower() for sw in raw.get("stopwords", ()) if str(sw)),
+            stopwords=stopwords,
             regex_target=regex_target,
             condition=condition,
+            stopword_regex=_compile_stopword_trie(stopwords),
         )
 
     @property
@@ -322,40 +391,93 @@ class CompiledAllowlist:
             return False
         return any(pattern.search(norm_path) is not None for pattern in self.paths)
 
+    def _matches_paths(self, norm_path: str | None) -> bool:
+        return norm_path is not None and any(
+            pattern.search(norm_path) is not None for pattern in self.paths
+        )
+
+    def _matches_stopwords(self, secret_lower: str) -> bool:
+        if self.stopword_regex is not None:
+            return self.stopword_regex.search(secret_lower) is not None
+        return any(sw in secret_lower for sw in self.stopwords)
+
+    def _matches_regexes(
+        self,
+        *,
+        secret: str,
+        matched: str,
+        line: str,
+        text: str | None,
+        line_span: tuple[int, int] | None,
+        line_regex_cache: dict[tuple[int, int, int], bool] | None,
+    ) -> bool:
+        if self.regex_target == "match":
+            return any(pattern.search(matched) is not None for pattern in self.regexes)
+        if self.regex_target == "line":
+            if text is not None and line_span is not None:
+                if line_regex_cache is not None:
+                    cache_key = (id(self), line_span[0], line_span[1])
+                    cached = line_regex_cache.get(cache_key)
+                    if cached is not None:
+                        return cached
+                target = text[line_span[0] : line_span[1]]
+                hit = any(pattern.search(target) is not None for pattern in self.regexes)
+                if line_regex_cache is not None:
+                    line_regex_cache[(id(self), line_span[0], line_span[1])] = hit
+                return hit
+            return any(pattern.search(line) is not None for pattern in self.regexes)
+        return any(pattern.search(secret) is not None for pattern in self.regexes)
+
     def matches_finding(
         self,
         *,
         secret: str,
         secret_lower: str,
         matched: str,
-        line: str,
+        line: str = "",
         norm_path: str | None,
+        text: str | None = None,
+        line_span: tuple[int, int] | None = None,
+        line_regex_cache: dict[tuple[int, int, int], bool] | None = None,
     ) -> bool:
         if self.is_empty:
             return False
 
-        checks: list[bool] = []
-        if self.paths:
-            path_hit = norm_path is not None and any(
-                pattern.search(norm_path) is not None for pattern in self.paths
-            )
-            checks.append(path_hit)
-        if self.regexes:
-            if self.regex_target == "match":
-                target = matched
-            elif self.regex_target == "line":
-                target = line
-            else:
-                target = secret
-            regex_hit = any(pattern.search(target) is not None for pattern in self.regexes)
-            checks.append(regex_hit)
-        if self.stopwords:
-            stopword_hit = any(sw in secret_lower for sw in self.stopwords)
-            checks.append(stopword_hit)
+        is_and = self.condition == "AND"
+        has_check = False
 
-        if not checks:
-            return False
-        return all(checks) if self.condition == "AND" else any(checks)
+        if self.paths:
+            has_check = True
+            path_hit = self._matches_paths(norm_path)
+            if is_and and not path_hit:
+                return False
+            if not is_and and path_hit:
+                return True
+
+        if self.stopwords:
+            has_check = True
+            stopword_hit = self._matches_stopwords(secret_lower)
+            if is_and and not stopword_hit:
+                return False
+            if not is_and and stopword_hit:
+                return True
+
+        if self.regexes:
+            has_check = True
+            regex_hit = self._matches_regexes(
+                secret=secret,
+                matched=matched,
+                line=line,
+                text=text,
+                line_span=line_span,
+                line_regex_cache=line_regex_cache,
+            )
+            if is_and and not regex_hit:
+                return False
+            if not is_and and regex_hit:
+                return True
+
+        return is_and and has_check
 
 
 class _NewlineBreakIndex:
@@ -402,33 +524,33 @@ class _NewlineBreakIndex:
 
 
 def _iter_curl_prefiltered_matches(
-    text: str, full_regex: re.Pattern[str], tail_regex: re.Pattern[str]
+    text: str, full_regex: re.Pattern[str], flag_regex: re.Pattern[str]
 ) -> Iterator[re.Match[str]]:
     curl_starts = [match.start() for match in _CURL_WORD_RE.finditer(text)]
     if not curl_starts:
         return
 
-    tail_starts: list[int] = []
+    flag_starts: list[int] = []
     pos = curl_starts[0] + 4
     text_len = len(text)
     while pos < text_len:
-        t_match = tail_regex.search(text, pos)
-        if t_match is None:
+        f_match = flag_regex.search(text, pos)
+        if f_match is None:
             break
-        tail_starts.append(t_match.start())
-        next_pos = t_match.end()
-        if next_pos > t_match.start() and text[next_pos - 1] in " \t\n\r":
+        flag_starts.append(f_match.start())
+        next_pos = f_match.end()
+        if next_pos > f_match.start() and text[next_pos - 1] in " \t\n\r":
             next_pos -= 1
         pos = max(pos + 1, next_pos)
 
-    if not tail_starts:
+    if not flag_starts:
         return
 
     breaks = _NewlineBreakIndex(text)
     prev_end = 0
     ci = 0
     num_curls = len(curl_starts)
-    num_tails = len(tail_starts)
+    num_flags = len(flag_starts)
 
     while ci < num_curls:
         c_start = curl_starts[ci]
@@ -436,10 +558,10 @@ def _iter_curl_prefiltered_matches(
             ci = bisect_left(curl_starts, prev_end, lo=ci + 1)
             continue
 
-        ti = bisect_left(tail_starts, c_start + 4)
-        if ti >= num_tails:
+        fi = bisect_left(flag_starts, c_start + 4)
+        if fi >= num_flags:
             break
-        if breaks.count(c_start + 4, tail_starts[ti]) > 5:
+        if breaks.count(c_start + 4, flag_starts[fi]) > 5:
             ci += 1
             continue
 
@@ -475,7 +597,7 @@ class CompiledRule:
     entropy: float | None
     keywords: tuple[str, ...]
     allowlists: tuple[CompiledAllowlist, ...]
-    curl_tail_regex: re.Pattern[str] | None = None
+    curl_flag_regex: re.Pattern[str] | None = None
 
     @classmethod
     def from_dict(cls, raw: Mapping[str, Any]) -> CompiledRule:
@@ -485,13 +607,13 @@ class CompiledRule:
         raw_entropy = raw.get("entropy")
         keywords = tuple(str(kw).lower() for kw in raw.get("keywords", ()) if str(kw))
         allowlists = tuple(CompiledAllowlist.from_dict(al) for al in raw.get("allowlists", ()))
-        curl_tail_regex: re.Pattern[str] | None = None
+        curl_flag_regex: re.Pattern[str] | None = None
         if raw_regex:
             raw_str = str(raw_regex)
             if raw_str.startswith(_CURL_LAZY_PREFIX):
-                curl_tail_regex = compile_re2(raw_str[len(_CURL_LAZY_PREFIX) :])
+                curl_flag_regex = _CURL_HEADER_START_RE
             elif raw_str.startswith(_CURL_GREEDY_PREFIX):
-                curl_tail_regex = compile_re2(raw_str[len(_CURL_GREEDY_PREFIX) :])
+                curl_flag_regex = _CURL_USER_START_RE
         return cls(
             rule_id=str(raw["id"]),
             description=str(raw.get("description") or ""),
@@ -501,13 +623,13 @@ class CompiledRule:
             entropy=float(raw_entropy) if raw_entropy is not None else None,
             keywords=keywords,
             allowlists=allowlists,
-            curl_tail_regex=curl_tail_regex,
+            curl_flag_regex=curl_flag_regex,
         )
 
     def iter_matches(self, text: str) -> Iterator[re.Match[str]]:
         assert self.regex is not None
-        if self.curl_tail_regex is not None:
-            return _iter_curl_prefiltered_matches(text, self.regex, self.curl_tail_regex)
+        if self.curl_flag_regex is not None:
+            return _iter_curl_prefiltered_matches(text, self.regex, self.curl_flag_regex)
         return self.regex.finditer(text)
 
 
@@ -524,13 +646,92 @@ def _extract_secret_span(match: re.Match[str], secret_group: int | None) -> tupl
     return match.span(0)
 
 
-def _extract_line(text: str, start: int, end: int) -> str:
-    line_start = text.rfind("\n", 0, start) + 1
+def _line_span_and_start_line(
+    text_len: int,
+    nl_offsets: list[int],
+    start: int,
+    end: int,
+) -> tuple[tuple[int, int], int]:
+    idx = bisect_left(nl_offsets, start)
+    start_line = idx + 1
+    line_start = 0 if idx == 0 else nl_offsets[idx - 1] + 1
     search_from = max(start, end - 1)
-    line_end = text.find("\n", search_from)
-    if line_end == -1:
-        line_end = len(text)
-    return text[line_start:line_end]
+    end_idx = idx if search_from == start else bisect_left(nl_offsets, search_from, lo=idx)
+    line_end = text_len if end_idx == len(nl_offsets) else nl_offsets[end_idx]
+    return (line_start, line_end), start_line
+
+
+def _newline_offsets(text: str) -> list[int]:
+    offsets: list[int] = []
+    pos = text.find("\n")
+    while pos != -1:
+        offsets.append(pos)
+        pos = text.find("\n", pos + 1)
+    return offsets
+
+
+class _LineSuppressionIndex:
+    """Per-line O(1) exact + O(log M) interval overlap index for generic-api-key suppression."""
+
+    __slots__ = ("_exact", "_n", "_secrets", "_size", "_starts", "_tree")
+
+    def __init__(self, items: list[tuple[GitleaksFinding, str]]) -> None:
+        self._exact: set[str] = {secret for _, secret in items if secret}
+        non_empty = [
+            (finding.secret_start, finding.secret_end, secret)
+            for finding, secret in items
+            if secret
+        ]
+        non_empty.sort(key=lambda entry: (entry[0], entry[1]))
+        self._n = len(non_empty)
+        self._starts = [entry[0] for entry in non_empty]
+        self._secrets = [entry[2] for entry in non_empty]
+        if self._n > 0 and len(self._exact) > 64:
+            size = 1
+            while size < self._n:
+                size *= 2
+            tree = [-1] * (2 * size)
+            for idx, entry in enumerate(non_empty):
+                tree[size + idx] = entry[1]
+            for node in range(size - 1, 0, -1):
+                tree[node] = max(tree[2 * node], tree[2 * node + 1])
+            self._size = size
+            self._tree = tree
+        else:
+            self._size = 0
+            self._tree = []
+
+    def suppresses(self, finding: GitleaksFinding, secret: str) -> bool:
+        if not secret or self._n == 0:
+            return False
+        if secret in self._exact:
+            return True
+        if len(self._exact) <= 64:
+            return any(secret in other or other in secret for other in self._exact)
+        right = bisect_left(self._starts, finding.secret_end)
+        if right == 0:
+            return False
+        g_start = finding.secret_start
+        stack = [(1, 0, self._size)]
+        tree = self._tree
+        secrets = self._secrets
+        size = self._size
+        while stack:
+            node, left_bound, right_bound = stack.pop()
+            if left_bound >= right or tree[node] <= g_start:
+                continue
+            if node >= size:
+                idx = node - size
+                if idx < self._n:
+                    other_secret = secrets[idx]
+                    if secret in other_secret or other_secret in secret:
+                        return True
+                continue
+            mid = (left_bound + right_bound) // 2
+            if mid < right:
+                stack.append((2 * node + 1, mid, right_bound))
+            stack.append((2 * node, left_bound, mid))
+        return False
 
 
 class GitleaksEngine:
@@ -579,6 +780,12 @@ class GitleaksEngine:
             return []
 
         lower_text = text.lower()
+        text_len = len(text)
+        nl_offsets: list[int] | None = None
+        line_regex_cache: dict[tuple[int, int, int], bool] = {}
+        global_needs_line = self.global_allowlist.regex_target == "line" and bool(
+            self.global_allowlist.regexes
+        )
         candidates: list[tuple[GitleaksFinding, str]] = []
 
         for rule in self.rules:
@@ -608,6 +815,9 @@ class GitleaksEngine:
             if rule.keywords and not any(kw in lower_text for kw in rule.keywords):
                 continue
 
+            needs_line = global_needs_line or any(
+                al.regex_target == "line" and bool(al.regexes) for al in rule.allowlists
+            )
             for match in rule.iter_matches(text):
                 secret_start, secret_end = _extract_secret_span(match, rule.secret_group)
                 secret = text[secret_start:secret_end]
@@ -618,18 +828,23 @@ class GitleaksEngine:
 
                 matched = text[match.start() : match.end()]
                 secret_lower = secret.lower()
-                needs_line = (
-                    self.global_allowlist.regex_target == "line"
-                    or any(al.regex_target == "line" for al in rule.allowlists)
-                )
-                line_text = _extract_line(text, match.start(), match.end()) if needs_line else ""
+                line_span: tuple[int, int] | None = None
+                start_line: int | None = None
+                if needs_line:
+                    if nl_offsets is None:
+                        nl_offsets = _newline_offsets(text)
+                    line_span, start_line = _line_span_and_start_line(
+                        text_len, nl_offsets, match.start(), match.end()
+                    )
 
                 if self.global_allowlist.matches_finding(
                     secret=secret,
                     secret_lower=secret_lower,
                     matched=matched,
-                    line=line_text,
                     norm_path=norm_path,
+                    text=text,
+                    line_span=line_span,
+                    line_regex_cache=line_regex_cache,
                 ):
                     continue
 
@@ -638,14 +853,19 @@ class GitleaksEngine:
                         secret=secret,
                         secret_lower=secret_lower,
                         matched=matched,
-                        line=line_text,
                         norm_path=norm_path,
+                        text=text,
+                        line_span=line_span,
+                        line_regex_cache=line_regex_cache,
                     )
                     for al in rule.allowlists
                 ):
                     continue
 
-                start_line = text.count("\n", 0, match.start()) + 1
+                if start_line is None:
+                    if nl_offsets is None:
+                        nl_offsets = _newline_offsets(text)
+                    start_line = bisect_left(nl_offsets, match.start()) + 1
                 candidates.append(
                     (
                         GitleaksFinding(
@@ -668,19 +888,29 @@ class GitleaksEngine:
         # Match gitleaks detect.go suppression: generic-api-key on the same start line as a
         # specific rule whose secret overlaps by containment is suppressed in favor of the
         # specific rule.
-        non_generic = [item for item in candidates if item[0].rule_id != "generic-api-key"]
-        findings: list[GitleaksFinding] = []
-        for finding, secret in candidates:
-            if finding.rule_id == "generic-api-key" and secret:
-                suppressed = any(
-                    other_finding.start_line == finding.start_line
-                    and other_secret
-                    and (secret in other_secret or other_secret in secret)
-                    for other_finding, other_secret in non_generic
-                )
-                if suppressed:
-                    continue
-            findings.append(finding)
+        has_generic = any(
+            finding.rule_id == "generic-api-key" and secret for finding, secret in candidates
+        )
+        if not has_generic:
+            findings = [finding for finding, _ in candidates]
+        else:
+            non_generic_by_line: dict[int, list[tuple[GitleaksFinding, str]]] = defaultdict(list)
+            for finding, secret in candidates:
+                if finding.rule_id != "generic-api-key" and secret:
+                    non_generic_by_line[finding.start_line].append((finding, secret))
+            suppression_by_line: dict[int, _LineSuppressionIndex] = {}
+            findings = []
+            for finding, secret in candidates:
+                if finding.rule_id == "generic-api-key" and secret:
+                    line_items = non_generic_by_line.get(finding.start_line)
+                    if line_items:
+                        index = suppression_by_line.get(finding.start_line)
+                        if index is None:
+                            index = _LineSuppressionIndex(line_items)
+                            suppression_by_line[finding.start_line] = index
+                        if index.suppresses(finding, secret):
+                            continue
+                findings.append(finding)
 
         findings.sort(key=lambda item: (item.start, item.end, item.rule_id))
         return findings
@@ -701,6 +931,18 @@ class GitleaksEngine:
 def load_default_engine() -> GitleaksEngine:
     """Load and cache the default gitleaks v8.30.1 engine."""
 
+    if GITLEAKS_RULESET_PATH.is_file():
+        return GitleaksEngine.from_json_file(GITLEAKS_RULESET_PATH)
+    if __package__:
+        raw = (
+            importlib.resources.files(__package__)
+            .joinpath(GITLEAKS_RULESET_PATH.name)
+            .read_text(encoding="utf-8")
+        )
+        payload = json.loads(raw)
+        if not isinstance(payload, Mapping):
+            raise ValueError("gitleaks ruleset JSON must be an object")
+        return GitleaksEngine.from_dict(payload)
     return GitleaksEngine.from_json_file(GITLEAKS_RULESET_PATH)
 
 

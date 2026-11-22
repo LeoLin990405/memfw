@@ -665,7 +665,13 @@ _STRICT_REDACTED_MASK = re.compile(
 )
 
 
-def _span_is_masked(view: str, start: int, end: int, masks: list[tuple[int, int]]) -> bool:
+def _span_is_masked(
+    view: str,
+    start: int,
+    end: int,
+    masks: list[tuple[int, int]],
+    mask_starts: list[int],
+) -> bool:
     inner_start, inner_end = start, end
     while inner_start < inner_end and view[inner_start] in "\"'":
         inner_start += 1
@@ -673,7 +679,8 @@ def _span_is_masked(view: str, start: int, end: int, masks: list[tuple[int, int]
         inner_end -= 1
     if inner_start >= inner_end:
         return False
-    return any(left <= inner_start and inner_end <= right for left, right in masks)
+    idx = bisect.bisect_right(mask_starts, inner_start) - 1
+    return idx >= 0 and masks[idx][0] <= inner_start and inner_end <= masks[idx][1]
 
 
 def _scan_gitleaks_normalized(
@@ -685,11 +692,12 @@ def _scan_gitleaks_normalized(
     masks = [(match.start(), match.end()) for match in _STRICT_REDACTED_MASK.finditer(view)]
     if not masks:
         return findings
+    mask_starts = [left for left, _ in masks]
     return [
         item
         for item in findings
         if item.secret_end <= item.secret_start
-        or not _span_is_masked(view, item.secret_start, item.secret_end, masks)
+        or not _span_is_masked(view, item.secret_start, item.secret_end, masks, mask_starts)
     ]
 
 

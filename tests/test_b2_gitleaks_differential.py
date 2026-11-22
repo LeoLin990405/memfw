@@ -1442,7 +1442,7 @@ def test_curl_redos_linear_performance_and_multiline_differential(tmp_path: Path
             f"{curl_cmd}\r\n1\r\n2\r\n3\r\n4\r\n5\r\n6\r\n"
             f'-H "Authorization: Bearer {token_a}"\r\n'
         ),
-        # Explicit regressions from round-3 randomized differential fuzzing
+        # Explicit regressions from round-3 & round-4 differential fuzzing (nested quotes)
         "f_023.sh": f'{curl_cmd}\r\n--user={user_c}\r\n\n {curl_cmd}\r\n-u "a1b:a1b:"\n',
         "f_016.sh": (
             f'{curl_cmd} \\ -u "a1b:a1b:" echo\r\nhttps://example.test\r\n'
@@ -1450,6 +1450,14 @@ def test_curl_redos_linear_performance_and_multiline_differential(tmp_path: Path
         ),
         "f_097.sh": (
             f'{curl_cmd}\n-H "Accept: json"\r\n-H "Authorization: Bearer aaaaaaaa"\r\n'
+            f'-H "X-Api-Key: {token_c}"\n'
+        ),
+        "n1_dq.sh": f'{curl_cmd} "https://a.test/\n -u {user_a} " -u {user_b}\n',
+        "n2_sq.sh": f"{curl_cmd} 'https://a.test/\n --user {user_b}' -u {user_c}\n",
+        "n3_eq.sh": f'{curl_cmd} -d "k=1" -u {user_a} --user={user_b}\n',
+        "n4_hdr_nested.sh": (
+            f'{curl_cmd} "https://a.test/\n'
+            f'-H "Authorization: Bearer {token_a}" " '
             f'-H "X-Api-Key: {token_c}"\n'
         ),
     }
@@ -1590,6 +1598,106 @@ def test_second_pass_partial_and_broken_detect_secrets_modules(
     assert import_err.status == "error"
     assert import_err.reason == "detect_secrets_scan_error"
     assert secret_marker not in repr(import_err)
+
+
+def test_scan_text_large_input_linear_performance_and_stopword_trie_equiv() -> None:
+    engine = load_default_engine()
+
+    # Verify compiled stopword prefix-trie matches naive substring check on all allowlists.
+    rng = random.Random(20261123)
+    trie_alphabet = "abcdefghijklmnopqrstuvwxyz0123456789_-./"
+    all_allowlists = [engine.global_allowlist, *[al for r in engine.rules for al in r.allowlists]]
+    trie_count = 0
+    for al in all_allowlists:
+        if al.stopword_regex is None:
+            continue
+        trie_count += 1
+        probes = []
+        for sw in al.stopwords:
+            probes.append(sw)
+            probes.append("pre_" + sw + "_suf")
+            if len(sw) > 1:
+                probes.append(sw[:-1])
+                probes.append(sw[1:])
+        for _ in range(500):
+            probes.append("".join(rng.choices(trie_alphabet, k=rng.randint(4, 36))))
+        for probe in probes:
+            got = al.stopword_regex.search(probe) is not None
+            expected = any(sw in probe for sw in al.stopwords)
+            assert got == expected, probe
+    assert trie_count >= 1
+
+    # Line-allowlist caching must stay isolated per line span across multiple lines.
+    tok1 = "sk_custom_" + _cycle(_ALPHA_MIX, 24, 1)
+    tok2 = "sk_custom_" + _cycle(_ALPHA_MIX, 24, 9)
+    line_cached_text = f"allow_this_line {tok1}\nreal_line {tok2}\n"
+    custom_engine = GitleaksEngine.from_dict(
+        {
+            "source_version": "test",
+            "license": "MIT",
+            "rules": [
+                {
+                    "id": "custom-line-allowlist",
+                    "description": "Custom token",
+                    "regex": r"(sk_custom_[A-Za-z0-9]{24})",
+                    "secretGroup": 1,
+                    "allowlists": [
+                        {
+                            "regexTarget": "line",
+                            "regexes": [r"allow_this_line"],
+                        }
+                    ],
+                }
+            ],
+        }
+    )
+    custom_findings = custom_engine.scan_text(line_cached_text)
+    assert len(custom_findings) == 1
+    assert custom_findings[0].start_line == 2
+    assert line_cached_text[custom_findings[0].secret_start : custom_findings[0].secret_end] == tok2
+
+    # ~1 MiB linear-time benchmarks across all round-4 hotspots (< 1.0s each).
+    aws_prefix = "AK" + "IA"
+    aws_token = aws_prefix + "Q7R4V6N3J5L2B7D3"
+    ada_prefix = "adafruit_" + "key="
+    ada_same = ada_prefix + _cycle(_ALPHA_MIX, 32, 0) + " "
+    ada_unique = "".join(
+        ada_prefix + f"{idx:08x}" + _cycle(_ALPHA_MIX, 24, idx % 17) + " "
+        for idx in range(16_000)
+    )
+    curl_cmd = "cu" + "rl"
+
+    cases = [
+        ("40k_aws", (aws_token + " ") * 40_000, engine.scan_text, 40_000),
+        ("16k_ada_same", ada_same * 16_000, engine.scan_text, 16_000),
+        ("16k_ada_unique", ada_unique, engine.scan_text, 16_000),
+        (
+            "24k_redacted_24k_aws",
+            ("[REDACTED:secret] " * 24_000) + ((aws_token + " ") * 24_000),
+            scan_with_gitleaks,
+            24_000,
+        ),
+        (
+            "40k_curl_accept",
+            (curl_cmd + " -H 'Accept: application/json' https://example.test\n") * 40_000,
+            engine.scan_text,
+            0,
+        ),
+        (
+            "40k_curl_user",
+            (curl_cmd + " -u foo:bar https://example.test\n") * 40_000,
+            engine.scan_text,
+            40_000,
+        ),
+    ]
+    for label, payload, runner, expected_count in cases:
+        t0 = time.perf_counter()
+        findings = runner(payload)
+        elapsed = time.perf_counter() - t0
+        assert len(findings) == expected_count, (label, len(findings), expected_count)
+        if label in {"16k_ada_same", "16k_ada_unique"}:
+            assert all(f.rule_id == "adafruit-api-key" for f in findings)
+        assert elapsed < 1.0, f"{label} took {elapsed:.4f}s (expected < 1.0s)"
 
 
 def test_no_unapproved_paths_or_env_leak_in_tracked_pattern() -> None:
