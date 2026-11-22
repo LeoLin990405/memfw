@@ -187,6 +187,13 @@ def okf_conflict_candidates(
         if not topic:
             continue
         for right in documents[left_index + 1 :]:
+            if (
+                max_seconds is not None
+                and started is not None
+                and monotonic() - started >= max_seconds
+            ):
+                time_exceeded = True
+                break
             if topic != right.get("topic"):
                 continue
             statuses = {left.get("okf_status"), right.get("okf_status")}
@@ -201,6 +208,8 @@ def okf_conflict_candidates(
                         changes={"statuses": sorted(str(status) for status in statuses)},
                     )
                 )
+        if time_exceeded:
+            break
     return candidates, time_exceeded
 
 
@@ -264,7 +273,15 @@ def run_dream_v0(
             )
             for row in experience
         ]
-        documents = [row for row in _rows(memories) if row.get("id") and row.get("text")]
+        time_exceeded = bool(exp_budget["time_exceeded"])
+        documents: list[dict[str, Any]] = []
+        if not time_exceeded:
+            for row in _rows(memories):
+                if monotonic() - started >= max_seconds:
+                    time_exceeded = True
+                    break
+                if row.get("id") and row.get("text"):
+                    documents.append(row)
         dedup_candidates, dedup_report = dedup_lsh_candidates(
             documents,
             threshold=dedup_threshold,
@@ -274,7 +291,7 @@ def run_dream_v0(
             max_seconds=max_seconds,
             monotonic=monotonic,
         )
-        time_exceeded = bool(exp_budget["time_exceeded"] or dedup_report["time_exceeded"])
+        time_exceeded = bool(time_exceeded or dedup_report["time_exceeded"])
         candidates.extend(dedup_candidates)
         if not time_exceeded:
             conflict_candidates, conflict_exceeded = okf_conflict_candidates(

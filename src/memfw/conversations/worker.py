@@ -289,7 +289,8 @@ class WorkState:
                 name TEXT PRIMARY KEY, position INTEGER NOT NULL DEFAULT 0,
                 passes INTEGER NOT NULL DEFAULT 0, updated_at TEXT NOT NULL DEFAULT '',
                 last_updated_at TEXT NOT NULL DEFAULT '', last_app TEXT NOT NULL DEFAULT '',
-                last_session_id TEXT NOT NULL DEFAULT '');
+                last_session_id TEXT NOT NULL DEFAULT '',
+                prompt_version TEXT NOT NULL DEFAULT '');
             CREATE TABLE IF NOT EXISTS unstamped_seen (
                 app TEXT NOT NULL, session_id TEXT NOT NULL, fingerprint TEXT NOT NULL,
                 first_seen TEXT NOT NULL, PRIMARY KEY (app, session_id));
@@ -319,7 +320,7 @@ class WorkState:
         cursor_columns = {
             str(row[1]) for row in connection.execute("PRAGMA table_info(scan_cursor)")
         }
-        for column in ("last_updated_at", "last_app", "last_session_id"):
+        for column in ("last_updated_at", "last_app", "last_session_id", "prompt_version"):
             if column not in cursor_columns:
                 connection.execute(
                     f"ALTER TABLE scan_cursor ADD COLUMN {column} TEXT NOT NULL DEFAULT ''"
@@ -991,9 +992,6 @@ class ConversationWorker:
         head = min(head_size, budget // 4) if head_quota else 0
         if sessions <= 0 or budget <= 0:
             return
-        if deadline <= self.monotonic():
-            report.stopped = "scan_budget"
-            return
         watermark, incremental_runs, scan_version = self._scan_watermark()
         full_refresh = incremental_runs >= SCAN_FULL_INTERVAL
         version_changed = bool(scan_version != self.prompt_version)
@@ -1031,8 +1029,10 @@ class ConversationWorker:
         max_seen = "" if since is None else since
         self._held_back = 0
         self._replan_floor = self._newest_floor(exclude)
-        key, passes, position = self._scan_cursor()
-        if scan_version and scan_version != self.prompt_version:
+        key, passes, position, cursor_version = self._scan_cursor()
+        if (cursor_version and cursor_version != self.prompt_version) or (
+            not cursor_version and scan_version and scan_version != self.prompt_version
+        ):
             start = 0
         elif legacy_full and key:
             start = self._keyset_offset(exclude, key)
@@ -1072,8 +1072,9 @@ class ConversationWorker:
         ) -> tuple[int, bool, bool]:
             """Scan from ``offset``; returns (next offset, reached end, quota used)."""
 
+            pages = 0
             while state["scanned"] < budget and (stop is None or offset < stop):
-                if self.monotonic() >= deadline:
+                if pages and self.monotonic() >= deadline:
                     state["time_exceeded"] = True
                     break
                 want = min(SCAN_TIME_PAGE, budget - state["scanned"])
@@ -1082,9 +1083,10 @@ class ConversationWorker:
                 page = self.source.sessions(
                     exclude=exclude, since=since, limit=want, offset=offset
                 )
-                if self.monotonic() > deadline:
-                    # The source returned after the scan's share was spent. Do not visit
-                    # this page or advance its cursor; the next run retries it.
+                pages += 1
+                if pages > 1 and self.monotonic() > deadline:
+                    # Later pages stop at the scan share. The first page is always planned,
+                    # preserving the conv-v2 plan-then-execute contract even at zero budget.
                     state["time_exceeded"] = True
                     break
                 for index, info in enumerate(page):
@@ -1105,7 +1107,10 @@ class ConversationWorker:
             if not head_full:
                 start = max(start, head)
         report.scan_cursor_start = start
-        offset, end, full = walk(start, None, sessions, track=True)
+        if state["time_exceeded"]:
+            offset, end, full = start, False, False
+        else:
+            offset, end, full = walk(start, None, sessions, track=True)
         if end:
             passes += 1
             report.scan_wrapped = True
@@ -1185,23 +1190,24 @@ class ConversationWorker:
                 low = middle
         return high
 
-    def _scan_cursor(self) -> tuple[tuple[str, str, str] | None, int, int]:
+    def _scan_cursor(self) -> tuple[tuple[str, str, str] | None, int, int, str]:
         with self.state.open() as connection:
             row = connection.execute(
-                "SELECT position, passes, last_updated_at, last_app, last_session_id"
-                " FROM scan_cursor WHERE name = 'sessions'"
+                "SELECT position, passes, last_updated_at, last_app, last_session_id,"
+                " prompt_version FROM scan_cursor WHERE name = 'sessions'"
             ).fetchone()
         if row is None:
-            return None, 0, 0
+            return None, 0, 0, ""
         passes = max(0, int(row["passes"]))
         position = max(0, int(row["position"]))
+        cursor_version = str(row["prompt_version"] or "")
         if not row["last_app"] and not row["last_session_id"]:
-            return None, passes, 0
+            return None, passes, 0, cursor_version
         return (
             str(row["last_updated_at"]),
             str(row["last_app"]),
             str(row["last_session_id"]),
-        ), passes, position
+        ), passes, position, cursor_version
 
     def _save_scan_cursor(self, last: SessionInfo | None, position: int, passes: int) -> None:
         """Remember the last session visited (``None``: start at the top next run)."""
@@ -1210,12 +1216,14 @@ class ConversationWorker:
         with self.state.open() as connection:
             connection.execute(
                 "INSERT INTO scan_cursor (name, position, passes, updated_at, last_updated_at,"
-                " last_app, last_session_id) VALUES ('sessions', ?, ?, ?, ?, ?, ?)"
+                " last_app, last_session_id, prompt_version)"
+                " VALUES ('sessions', ?, ?, ?, ?, ?, ?, ?)"
                 " ON CONFLICT (name) DO UPDATE SET position = excluded.position,"
                 " passes = excluded.passes, updated_at = excluded.updated_at,"
                 " last_updated_at = excluded.last_updated_at, last_app = excluded.last_app,"
-                " last_session_id = excluded.last_session_id",
-                (position, passes, self.now().isoformat(), *values),
+                " last_session_id = excluded.last_session_id,"
+                " prompt_version = excluded.prompt_version",
+                (position, passes, self.now().isoformat(), *values, self.prompt_version),
             )
 
     def _plan(self, info: SessionInfo) -> bool:
