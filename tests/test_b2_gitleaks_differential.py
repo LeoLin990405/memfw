@@ -1,0 +1,1359 @@
+"""Differential and regression tests for B2 gitleaks v8.30.1 & detect-secrets pass.
+
+All secret-like test samples are synthesized dynamically at runtime so zero real
+secrets, private keys, or maintainer paths appear in tracked source files.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import subprocess
+import tomllib
+import warnings
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from memfw.history.detect_secrets_pass import (
+    DetectSecretsFinding,
+    SecondPassResult,
+    detect_secrets_available,
+    scan_lines_with_detect_secrets,
+)
+from memfw.history.gitleaks_engine import (
+    GITLEAKS_RULESET_PATH,
+    GitleaksEngine,
+    GitleaksFinding,
+    compile_re2,
+    load_default_engine,
+    scan_text,
+    shannon_entropy,
+)
+from memfw.history.redact import (
+    has_secret,
+    make_mature_secret_scanner,
+    redact,
+    redact_mature,
+    scan,
+    scan_mature,
+    scan_with_gitleaks,
+)
+
+GITLEAKS_BIN = Path("/opt/homebrew/bin/gitleaks")
+
+
+# -- Deterministic runtime sample synthesis (zero literal secrets in file) ----
+
+_ALPHA_MIX = "k9M2pQ7rV4wN8zJ3lC5tY1bH6dF0gS4aE8uW5xK"
+_LOWER_ALNUM = "k9m2p7q4r8v3w5n1z6j0lctybhdfgsaeux"
+_LOWER_LETTERS = "kqrzvwnjctybhdfgsaeuwpmxol"  # scrambled 26 letters (never 'a..z')
+_HEX_LOWER = "0123456789abcdef"
+_HEX_UPPER = "0123456789ABCDEF"
+_HEX_8 = "01234567"
+_BASE32 = "QWERTYUIOPASDFGHJKLZXCVBNM234567"
+_BECH32 = "QPZRY9X8GF2TVDW0S3JN54KHCE6MUA7L"
+_URLSAFE = "k9M2pQ7rV4wN8zJ3lC5tY1bH6dF0gS-_4aE8uW5xK"
+
+
+def _cycle(alphabet: str, length: int, offset: int = 0) -> str:
+    return "".join(alphabet[(offset + i) % len(alphabet)] for i in range(length))
+
+
+def _uuid(seed: int = 0) -> str:
+    h = _cycle(_HEX_LOWER, 32, seed)
+    return f"{h[0:8]}-{h[8:12]}-{h[12:16]}-{h[16:20]}-{h[20:32]}"
+
+
+def _uuid_upper(seed: int = 0) -> str:
+    return _uuid(seed).upper()
+
+
+def _high_entropy_b64(length: int, offset: int = 0) -> str:
+    # Produces non-ASCII binary when decoded so gitleaks recursive base64 decoding
+    # does not emit secondary findings inside decoded text.
+    raw = _cycle("x9K2mP7qR4vW8nZ3jL5cT1yB6hD0fG", length, offset)
+    return raw
+
+
+def _kv(key: str, value: str, *, quote: str = '"') -> str:
+    return f"{key} = {quote}{value}{quote}"
+
+
+def _build_rule_samples() -> dict[str, tuple[str, str, str]]:
+    """Return ``rule_id -> (relative_filename, text, primary_secret_marker)``.
+
+    Every sample is constructed dynamically and designed so its entropy exceeds
+    the rule threshold while matching the exact gitleaks v8.30.1 rule.
+    """
+
+    h64 = _cycle(_HEX_LOWER, 64, 3)
+    h40 = _cycle(_HEX_LOWER, 40, 5)
+    h32 = _cycle(_HEX_LOWER, 32, 7)
+    a32 = _cycle(_LOWER_ALNUM, 32, 1)
+    a40 = _cycle(_LOWER_ALNUM, 40, 2)
+    a64 = _cycle(_LOWER_ALNUM, 64, 4)
+    m40 = _cycle(_ALPHA_MIX, 40, 3)
+    m36 = _cycle(_ALPHA_MIX, 36, 5)
+
+    # Synthetic PEM private key body (high entropy, non-PEM text outside markers).
+    pem_body = "\n".join(_cycle(_ALPHA_MIX + "+/", 64, i * 7) for i in range(3))
+    pem_text = (
+        "-----BEGIN " + "RSA PRIVATE" + " KEY-----\n"
+        + pem_body
+        + "\n-----END " + "RSA PRIVATE" + " KEY-----\n"
+    )
+
+    # Non-UTF8 base64 payload for k8s yaml so recursive b64 decode does not emit extra findings.
+    k8s_val = "//8BAgMEBQYHCAkKCwwNDg=="
+
+    samples: dict[str, tuple[str, str, str]] = {
+        "1password-secret-key": (
+            "sample.txt",
+            "A3-" + _cycle("ABCDEFGHJKMNPQRSTUVWXYZ23456789", 6, 1)
+            + "-" + _cycle("ABCDEFGHJKMNPQRSTUVWXYZ23456789", 6, 3)
+            + "-" + _cycle("ABCDEFGHJKMNPQRSTUVWXYZ23456789", 5, 5)
+            + "-" + _cycle("ABCDEFGHJKMNPQRSTUVWXYZ23456789", 5, 7)
+            + "-" + _cycle("ABCDEFGHJKMNPQRSTUVWXYZ23456789", 5, 9)
+            + "-" + _cycle("ABCDEFGHJKMNPQRSTUVWXYZ23456789", 5, 11) + "\n",
+            "A3-",
+        ),
+        "1password-service-account-token": (
+            "sample.txt",
+            "ops_eyJ" + _high_entropy_b64(256, 2) + "\n",
+            "ops_eyJ",
+        ),
+        "adafruit-api-key": ("sample.txt", _kv("adafruit_key", a32) + "\n", a32),
+        "adobe-client-id": ("sample.txt", _kv("adobe_client_id", h32) + "\n", h32),
+        "adobe-client-secret": ("sample.txt", "p8e-" + a32 + "\n", "p8e-"),
+        "age-secret-key": (
+            "sample.txt",
+            "AGE-SECRET-KEY-1" + _cycle(_BECH32, 58, 2) + "\n",
+            "AGE-SECRET-KEY-1",
+        ),
+        "airtable-api-key": (
+            "sample.txt",
+            _kv("airtable_key", _cycle(_LOWER_ALNUM, 17, 1)) + "\n",
+            _cycle(_LOWER_ALNUM, 17, 1),
+        ),
+        "airtable-personnal-access-token": (
+            "sample.txt",
+            "# airtable\npat" + _cycle(_ALPHA_MIX, 14, 1) + "." + h64 + "\n",
+            h64,
+        ),
+        "algolia-api-key": ("sample.txt", _kv("algolia_key", a32) + "\n", a32),
+        "alibaba-access-key-id": (
+            "sample.txt",
+            "LTAI" + _cycle(_LOWER_ALNUM, 20, 2) + "\n",
+            "LTAI" + _cycle(_LOWER_ALNUM, 20, 2),
+        ),
+        "alibaba-secret-key": (
+            "sample.txt",
+            _kv("alibaba_secret", _cycle(_LOWER_ALNUM, 30, 3)) + "\n",
+            _cycle(_LOWER_ALNUM, 30, 3),
+        ),
+        "anthropic-admin-api-key": (
+            "sample.txt",
+            "sk-ant-admin01-" + _cycle(_URLSAFE, 93, 1) + "AA\n",
+            "sk-ant-admin01-",
+        ),
+        "anthropic-api-key": (
+            "sample.txt",
+            "sk-ant-api03-" + _cycle(_URLSAFE, 93, 3) + "AA\n",
+            "sk-ant-api03-",
+        ),
+        "artifactory-api-key": (
+            "sample.txt",
+            "AKCp" + _cycle(_ALPHA_MIX, 69, 4) + "\n",
+            "AKCp",
+        ),
+        "artifactory-reference-token": (
+            "sample.txt",
+            "cmVmd" + _cycle(_ALPHA_MIX, 59, 6) + "\n",
+            "cmVmd",
+        ),
+        "asana-client-id": (
+            "sample.txt",
+            _kv("asana_client_id", _cycle("0123456789", 16, 1)) + "\n",
+            _cycle("0123456789", 16, 1),
+        ),
+        "asana-client-secret": ("sample.txt", _kv("asana_secret", a32) + "\n", a32),
+        "atlassian-api-token": (
+            "sample.txt",
+            "ATATT3" + _cycle(_ALPHA_MIX + "_-=", 186, 2) + "\n",
+            "ATATT3",
+        ),
+        "authress-service-client-access-key": (
+            "sample.txt",
+            "sc_" + _cycle(_LOWER_ALNUM, 10, 1) + "." + _cycle(_LOWER_ALNUM, 5, 2)
+            + ".acc_" + _cycle(_LOWER_ALNUM + "-", 14, 3) + "."
+            + _cycle(_ALPHA_MIX + "+/_=-", 36, 4) + "\n",
+            ".acc_",
+        ),
+        "aws-access-token": (
+            "sample.txt",
+            "AKIA" + _cycle(_BASE32, 16, 3) + "\n",
+            "AKIA" + _cycle(_BASE32, 16, 3),
+        ),
+        "aws-amazon-bedrock-api-key-long-lived": (
+            "sample.txt",
+            "ABSK" + _high_entropy_b64(112, 5) + "=\n",
+            "ABSK",
+        ),
+        "aws-amazon-bedrock-api-key-short-lived": (
+            "sample.txt",
+            "bedrock" + "-api-key-" + "YmVkcm9jay5" + "hbWF6b25hd3MuY29t\n",
+            "YmVkcm9jay5hbWF6b25hd3MuY29t",
+        ),
+        "azure-ad-client-secret": (
+            "sample.txt",
+            _cycle(_ALPHA_MIX, 3, 1) + "7Q~" + _cycle(_ALPHA_MIX + "_.-", 33, 2) + "\n",
+            "7Q~",
+        ),
+        "beamer-api-token": (
+            "sample.txt",
+            _kv("beamer_token", "b_" + _cycle(_LOWER_ALNUM + "=_-", 44, 1)) + "\n",
+            "b_" + _cycle(_LOWER_ALNUM + "=_-", 44, 1),
+        ),
+        "bitbucket-client-id": ("sample.txt", _kv("bitbucket_client_id", a32) + "\n", a32),
+        "bitbucket-client-secret": ("sample.txt", _kv("bitbucket_secret", a64) + "\n", a64),
+        "bittrex-access-key": ("sample.txt", _kv("bittrex_access", a32) + "\n", a32),
+        "bittrex-secret-key": ("sample.txt", _kv("bittrex_secret", a32) + "\n", a32),
+        "cisco-meraki-api-key": ("sample.txt", _kv("Meraki_key", h40) + "\n", h40),
+        "clickhouse-cloud-api-secret-key": (
+            "sample.txt",
+            "4b1d" + _cycle(_ALPHA_MIX, 38, 2) + "\n",
+            "4b1d",
+        ),
+        "clojars-api-token": (
+            "sample.txt",
+            "CLOJARS_" + _cycle(_LOWER_ALNUM, 60, 1) + "\n",
+            "CLOJARS_",
+        ),
+        "cloudflare-api-key": (
+            "sample.txt",
+            _kv("cloudflare_key", _cycle(_LOWER_ALNUM + "_-", 40, 2)) + "\n",
+            _cycle(_LOWER_ALNUM + "_-", 40, 2),
+        ),
+        "cloudflare-global-api-key": (
+            "sample.txt",
+            _kv("cloudflare_global", _cycle(_HEX_LOWER, 37, 1)) + "\n",
+            _cycle(_HEX_LOWER, 37, 1),
+        ),
+        "cloudflare-origin-ca-key": (
+            "sample.txt",
+            "# cloudflare\nv1.0-" + _cycle(_HEX_LOWER, 24, 1) + "-"
+            + _cycle(_HEX_LOWER, 146, 3) + "\n",
+            "v1.0-",
+        ),
+        "codecov-access-token": ("sample.txt", _kv("codecov_token", a32) + "\n", a32),
+        "cohere-api-token": ("sample.txt", _kv("cohere_key", m40) + "\n", m40),
+        "coinbase-access-token": ("sample.txt", _kv("coinbase_token", a64) + "\n", a64),
+        "confluent-access-token": (
+            "sample.txt",
+            _kv("confluent_token", _cycle(_LOWER_ALNUM, 16, 4)) + "\n",
+            _cycle(_LOWER_ALNUM, 16, 4),
+        ),
+        "confluent-secret-key": ("sample.txt", _kv("confluent_secret", a64) + "\n", a64),
+        "contentful-delivery-api-token": (
+            "sample.txt",
+            _kv("contentful_token", _cycle(_LOWER_ALNUM + "=_-", 43, 2)) + "\n",
+            _cycle(_LOWER_ALNUM + "=_-", 43, 2),
+        ),
+        "curl-auth-header": (
+            "sample.txt",
+            'curl -H "Authorization: Bearer ' + _cycle(_ALPHA_MIX, 24, 1) + '"\n',
+            _cycle(_ALPHA_MIX, 24, 1),
+        ),
+        "curl-auth-user": (
+            "sample.txt",
+            "curl -u opsuser9:" + _cycle(_ALPHA_MIX, 16, 2) + "\n",
+            _cycle(_ALPHA_MIX, 16, 2),
+        ),
+        "databricks-api-token": ("sample.txt", "dapi" + h32 + "\n", "dapi" + h32),
+        "datadog-access-token": ("sample.txt", _kv("datadog_token", a40) + "\n", a40),
+        "defined-networking-api-token": (
+            "sample.txt",
+            _kv("dnkey_val", "dnkey-" + _cycle(_LOWER_ALNUM, 26, 1) + "-"
+                + _cycle(_LOWER_ALNUM, 52, 3)) + "\n",
+            "dnkey-",
+        ),
+        "digitalocean-access-token": ("sample.txt", "doo_v1_" + h64 + "\n", "doo_v1_"),
+        "digitalocean-pat": ("sample.txt", "dop_v1_" + h64 + "\n", "dop_v1_"),
+        "digitalocean-refresh-token": ("sample.txt", "dor_v1_" + h64 + "\n", "dor_v1_"),
+        "discord-api-token": ("sample.txt", _kv("discord_token", h64) + "\n", h64),
+        "discord-client-id": (
+            "sample.txt",
+            _kv("discord_client_id", _cycle("0123456789", 18, 2)) + "\n",
+            _cycle("0123456789", 18, 2),
+        ),
+        "discord-client-secret": (
+            "sample.txt",
+            _kv("discord_secret", _cycle(_LOWER_ALNUM + "=_-", 32, 3)) + "\n",
+            _cycle(_LOWER_ALNUM + "=_-", 32, 3),
+        ),
+        "doppler-api-token": (
+            "sample.txt",
+            "dp.pt." + _cycle(_LOWER_ALNUM, 43, 1) + "\n",
+            "dp.pt.",
+        ),
+        "droneci-access-token": ("sample.txt", _kv("droneci_token", a32) + "\n", a32),
+        "dropbox-api-token": (
+            "sample.txt",
+            _kv("dropbox_token", _cycle(_LOWER_ALNUM, 15, 2)) + "\n",
+            _cycle(_LOWER_ALNUM, 15, 2),
+        ),
+        "dropbox-long-lived-api-token": (
+            "sample.txt",
+            _kv("dropbox_ll", _cycle(_LOWER_ALNUM, 11, 1) + "AAAAAAAAAA"
+                + _cycle(_LOWER_ALNUM + "-_=", 43, 3)) + "\n",
+            "AAAAAAAAAA",
+        ),
+        "dropbox-short-lived-api-token": (
+            "sample.txt",
+            _kv("dropbox_sl", "sl." + _cycle(_LOWER_ALNUM + "-=_", 135, 2)) + "\n",
+            "sl.",
+        ),
+        "duffel-api-token": (
+            "sample.txt",
+            "duffel_test_" + _cycle(_LOWER_ALNUM + "_-=", 43, 2) + "\n",
+            "duffel_test_",
+        ),
+        "dynatrace-api-token": (
+            "sample.txt",
+            "dt0c01." + _cycle(_LOWER_ALNUM, 24, 1) + "." + a64 + "\n",
+            "dt0c01.",
+        ),
+        "easypost-api-token": (
+            "sample.txt",
+            "EZAK" + _cycle(_LOWER_ALNUM, 54, 1) + "\n",
+            "EZAK",
+        ),
+        "easypost-test-api-token": (
+            "sample.txt",
+            "EZTK" + _cycle(_LOWER_ALNUM, 54, 2) + "\n",
+            "EZTK",
+        ),
+        "etsy-access-token": (
+            "sample.txt",
+            _kv("etsy_token", _cycle(_LOWER_ALNUM, 24, 3)) + "\n",
+            _cycle(_LOWER_ALNUM, 24, 3),
+        ),
+        "facebook-access-token": (
+            "sample.txt",
+            "# facebook\n123456789012345|" + _cycle(_LOWER_ALNUM + "-_", 30, 1) + "\n",
+            "123456789012345|",
+        ),
+        "facebook-page-access-token": (
+            "sample.txt",
+            "EAAM" + _cycle(_LOWER_ALNUM, 108, 2) + "\n",
+            "EAAM",
+        ),
+        "facebook-secret": ("sample.txt", _kv("facebook_secret", h32) + "\n", h32),
+        "fastly-api-token": (
+            "sample.txt",
+            _kv("fastly_token", _cycle(_LOWER_ALNUM + "=_-", 32, 4)) + "\n",
+            _cycle(_LOWER_ALNUM + "=_-", 32, 4),
+        ),
+        "finicity-api-token": ("sample.txt", _kv("finicity_token", h32) + "\n", h32),
+        "finicity-client-secret": (
+            "sample.txt",
+            _kv("finicity_secret", _cycle(_LOWER_ALNUM, 20, 2)) + "\n",
+            _cycle(_LOWER_ALNUM, 20, 2),
+        ),
+        "finnhub-access-token": (
+            "sample.txt",
+            _kv("finnhub_token", _cycle(_LOWER_ALNUM, 20, 3)) + "\n",
+            _cycle(_LOWER_ALNUM, 20, 3),
+        ),
+        "flickr-access-token": ("sample.txt", _kv("flickr_token", a32) + "\n", a32),
+        "flutterwave-encryption-key": (
+            "sample.txt",
+            "FLWSECK_TEST-" + _cycle(_HEX_8, 12, 1) + "\n",
+            "FLWSECK_TEST-" + _cycle(_HEX_8, 12, 1),
+        ),
+        "flutterwave-public-key": (
+            "sample.txt",
+            "FLWPUBK_TEST-" + _cycle(_HEX_8, 32, 2) + "-X\n",
+            "FLWPUBK_TEST-",
+        ),
+        "flutterwave-secret-key": (
+            "sample.txt",
+            "FLWSECK_TEST-" + _cycle(_HEX_8, 32, 3) + "-X\n",
+            "FLWSECK_TEST-" + _cycle(_HEX_8, 32, 3) + "-X",
+        ),
+        "flyio-access-token": (
+            "sample.txt",
+            "fo1_" + _cycle(_URLSAFE, 43, 1) + "\n",
+            "fo1_",
+        ),
+        "frameio-api-token": (
+            "sample.txt",
+            "fio-u-" + _cycle(_LOWER_ALNUM + "-_=", 64, 2) + "\n",
+            "fio-u-",
+        ),
+        "freemius-secret-key": (
+            "freemius_cfg.php",
+            "<?php\n$c = ['secret_key' => 'sk_" + _cycle(_ALPHA_MIX, 29, 1) + "'];\n",
+            _cycle(_ALPHA_MIX, 29, 1),
+        ),
+        "freshbooks-access-token": ("sample.txt", _kv("freshbooks_token", a64) + "\n", a64),
+        "gcp-api-key": ("sample.txt", "AIza" + _cycle(_URLSAFE, 35, 3) + "\n", "AIza"),
+        "generic-api-key": (
+            "sample.txt",
+            _kv("custom_service_api_key", _cycle(_ALPHA_MIX, 24, 1)) + "\n",
+            _cycle(_ALPHA_MIX, 24, 1),
+        ),
+        "github-app-token": ("sample.txt", "ghu_" + m36 + "\n", "ghu_" + m36),
+        "github-fine-grained-pat": (
+            "sample.txt",
+            "github_pat_" + _cycle(_ALPHA_MIX + "_", 82, 2) + "\n",
+            "github_pat_",
+        ),
+        "github-oauth": ("sample.txt", "gho_" + m36 + "\n", "gho_" + m36),
+        "github-pat": ("sample.txt", "ghp_" + m36 + "\n", "ghp_" + m36),
+        "github-refresh-token": ("sample.txt", "ghr_" + m36 + "\n", "ghr_" + m36),
+        "gitlab-cicd-job-token": (
+            "sample.txt",
+            "glcbt-a1b2_" + _cycle(_URLSAFE, 20, 1) + "\n",
+            "glcbt-a1b2_",
+        ),
+        "gitlab-deploy-token": (
+            "sample.txt",
+            "gldt-" + _cycle(_URLSAFE, 20, 2) + "\n",
+            "gldt-",
+        ),
+        "gitlab-feature-flag-client-token": (
+            "sample.txt",
+            "glffct-" + _cycle(_URLSAFE, 20, 3) + "\n",
+            "glffct-",
+        ),
+        "gitlab-feed-token": (
+            "sample.txt",
+            "glft-" + _cycle(_URLSAFE, 20, 4) + "\n",
+            "glft-",
+        ),
+        "gitlab-incoming-mail-token": (
+            "sample.txt",
+            "glimt-" + _cycle(_URLSAFE, 25, 1) + "\n",
+            "glimt-",
+        ),
+        "gitlab-kubernetes-agent-token": (
+            "sample.txt",
+            "glagent-" + _cycle(_URLSAFE, 50, 2) + "\n",
+            "glagent-",
+        ),
+        "gitlab-oauth-app-secret": (
+            "sample.txt",
+            "gloas-" + _cycle(_URLSAFE, 64, 3) + "\n",
+            "gloas-",
+        ),
+        "gitlab-pat": ("sample.txt", "glpat-" + _cycle(_URLSAFE, 20, 4) + "\n", "glpat-"),
+        "gitlab-pat-routable": (
+            "sample.txt",
+            "glpat-" + _cycle(_URLSAFE, 28, 1) + ".01" + _cycle(_LOWER_ALNUM, 7, 2) + "\n",
+            "glpat-" + _cycle(_URLSAFE, 28, 1) + ".01",
+        ),
+        "gitlab-ptt": ("sample.txt", "glptt-" + h40 + "\n", "glptt-"),
+        "gitlab-rrt": ("sample.txt", "GR1348941" + _cycle(_URLSAFE, 20, 1) + "\n", "GR1348941"),
+        "gitlab-runner-authentication-token": (
+            "sample.txt",
+            "glrt-" + _cycle(_URLSAFE, 20, 5) + "\n",
+            "glrt-",
+        ),
+        "gitlab-runner-authentication-token-routable": (
+            "sample.txt",
+            "glrt-t1_" + _cycle(_URLSAFE, 28, 3) + ".01" + _cycle(_LOWER_ALNUM, 7, 4) + "\n",
+            "glrt-t1_",
+        ),
+        "gitlab-scim-token": (
+            "sample.txt",
+            "glsoat-" + _cycle(_URLSAFE, 20, 6) + "\n",
+            "glsoat-",
+        ),
+        "gitlab-session-cookie": ("sample.txt", "_gitlab_session=" + h32 + "\n", h32),
+        "gitter-access-token": (
+            "sample.txt",
+            _kv("gitter_token", _cycle(_LOWER_ALNUM + "_-", 40, 2)) + "\n",
+            _cycle(_LOWER_ALNUM + "_-", 40, 2),
+        ),
+        "gocardless-api-token": (
+            "sample.txt",
+            _kv("gocardless_token", "live_" + _cycle(_LOWER_ALNUM + "-_=", 40, 1)) + "\n",
+            "live_" + _cycle(_LOWER_ALNUM + "-_=", 40, 1),
+        ),
+        "grafana-api-key": (
+            "sample.txt",
+            "eyJrIjoi" + _cycle(_ALPHA_MIX, 72, 1) + "\n",
+            "eyJrIjoi",
+        ),
+        "grafana-cloud-api-token": (
+            "sample.txt",
+            "glc_" + _cycle(_ALPHA_MIX + "+/", 36, 2) + "=\n",
+            "glc_",
+        ),
+        "grafana-service-account-token": (
+            "sample.txt",
+            "glsa_" + _cycle(_ALPHA_MIX, 32, 3) + "_1a2b3c4d\n",
+            "glsa_",
+        ),
+        "harness-api-key": (
+            "sample.txt",
+            "pat." + _cycle(_URLSAFE, 22, 1) + "." + _cycle(_ALPHA_MIX, 24, 2)
+            + "." + _cycle(_ALPHA_MIX, 20, 3) + "\n",
+            "pat.",
+        ),
+        "hashicorp-tf-api-token": (
+            "sample.txt",
+            _cycle(_LOWER_ALNUM, 14, 1) + ".atlasv1." + _cycle(_LOWER_ALNUM + "-_=", 64, 2) + "\n",
+            ".atlasv1.",
+        ),
+        "hashicorp-tf-password": (
+            "main.tf",
+            'password = "' + _cycle(_LOWER_ALNUM + "=_-", 16, 1) + '"\n',
+            _cycle(_LOWER_ALNUM + "=_-", 16, 1),
+        ),
+        "heroku-api-key": ("sample.txt", _kv("heroku_key", _uuid(1)) + "\n", _uuid(1)),
+        "heroku-api-key-v2": (
+            "sample.txt",
+            "HRKU-AA" + _cycle(_URLSAFE, 58, 2) + "\n",
+            "HRKU-AA",
+        ),
+        "hubspot-api-key": (
+            "sample.txt",
+            _kv("hubspot_key", _uuid_upper(2)) + "\n",
+            _uuid_upper(2),
+        ),
+        "huggingface-access-token": (
+            "sample.txt",
+            "hf_" + _cycle(_LOWER_LETTERS, 34, 1) + "\n",
+            "hf_",
+        ),
+        "huggingface-organization-api-token": (
+            "sample.txt",
+            "api_org_" + _cycle(_LOWER_LETTERS, 34, 3) + "\n",
+            "api_org_",
+        ),
+        "infracost-api-token": (
+            "sample.txt",
+            "ico-" + _cycle(_ALPHA_MIX, 32, 2) + "\n",
+            "ico-",
+        ),
+        "intercom-api-key": (
+            "sample.txt",
+            _kv("intercom_key", _cycle(_LOWER_ALNUM + "=_-", 60, 1)) + "\n",
+            _cycle(_LOWER_ALNUM + "=_-", 60, 1),
+        ),
+        "intra42-client-secret": (
+            "sample.txt",
+            "s-s4t2ud-" + h64 + "\n",
+            "s-s4t2ud-",
+        ),
+        "jfrog-api-key": (
+            "sample.txt",
+            _kv("jfrog_key", _cycle(_LOWER_ALNUM, 73, 2)) + "\n",
+            _cycle(_LOWER_ALNUM, 73, 2),
+        ),
+        "jfrog-identity-token": ("sample.txt", _kv("jfrog_token", a64) + "\n", a64),
+        "jwt": (
+            "sample.txt",
+            "ey" + _cycle(_ALPHA_MIX, 20, 1) + ".ey" + _cycle(_ALPHA_MIX, 22, 3)
+            + "." + _cycle(_ALPHA_MIX + "_-", 24, 5) + "\n",
+            "ey" + _cycle(_ALPHA_MIX, 20, 1) + ".ey",
+        ),
+        "jwt-base64": (
+            "sample.txt",
+            "ZXlKaGJHY2lPaU" + _high_entropy_b64(48, 3) + "\n",
+            "ZXlKaGJHY2lPaU",
+        ),
+        "kraken-access-token": (
+            "sample.txt",
+            _kv("kraken_token", _cycle(_LOWER_ALNUM + "/=_+-", 84, 2)) + "\n",
+            _cycle(_LOWER_ALNUM + "/=_+-", 84, 2),
+        ),
+        "kubernetes-secret-yaml": (
+            "secret.yaml",
+            "apiVersion: v1\nkind: Secret\ndata:\n  val: " + k8s_val + "\n",
+            k8s_val,
+        ),
+        "kucoin-access-token": (
+            "sample.txt",
+            _kv("kucoin_token", _cycle(_HEX_LOWER, 24, 2)) + "\n",
+            _cycle(_HEX_LOWER, 24, 2),
+        ),
+        "kucoin-secret-key": ("sample.txt", _kv("kucoin_secret", _uuid(3)) + "\n", _uuid(3)),
+        "launchdarkly-access-token": (
+            "sample.txt",
+            _kv("launchdarkly_token", _cycle(_LOWER_ALNUM + "=_-", 40, 3)) + "\n",
+            _cycle(_LOWER_ALNUM + "=_-", 40, 3),
+        ),
+        "linear-api-key": ("sample.txt", "lin_api_" + a40 + "\n", "lin_api_"),
+        "linear-client-secret": ("sample.txt", _kv("linear_secret", h32) + "\n", h32),
+        "linkedin-client-id": (
+            "sample.txt",
+            _kv("linkedin_id", _cycle(_LOWER_ALNUM, 14, 2)) + "\n",
+            _cycle(_LOWER_ALNUM, 14, 2),
+        ),
+        "linkedin-client-secret": (
+            "sample.txt",
+            _kv("linkedin_secret", _cycle(_LOWER_ALNUM, 16, 4)) + "\n",
+            _cycle(_LOWER_ALNUM, 16, 4),
+        ),
+        "lob-api-key": (
+            "sample.txt",
+            _kv("lob_key", "live_" + _cycle(_HEX_LOWER, 35, 1)) + "\n",
+            "live_" + _cycle(_HEX_LOWER, 35, 1),
+        ),
+        "lob-pub-api-key": (
+            "sample.txt",
+            _kv("lob_pub", "test_pub_" + _cycle(_HEX_LOWER, 31, 2)) + "\n",
+            "test_pub_" + _cycle(_HEX_LOWER, 31, 2),
+        ),
+        "looker-client-id": (
+            "sample.txt",
+            _kv("looker_id", _cycle(_LOWER_ALNUM, 20, 1)) + "\n",
+            _cycle(_LOWER_ALNUM, 20, 1),
+        ),
+        "looker-client-secret": (
+            "sample.txt",
+            _kv("looker_secret", _cycle(_LOWER_ALNUM, 24, 2)) + "\n",
+            _cycle(_LOWER_ALNUM, 24, 2),
+        ),
+        "mailchimp-api-key": (
+            "sample.txt",
+            _kv("mailchimp_key", h32 + "-us12") + "\n",
+            h32 + "-us12",
+        ),
+        "mailgun-private-api-token": (
+            "sample.txt",
+            _kv("mailgun_key", "key-" + h32) + "\n",
+            "key-" + h32,
+        ),
+        "mailgun-pub-key": (
+            "sample.txt",
+            _kv("mailgun_pub", "pubkey-" + h32) + "\n",
+            "pubkey-" + h32,
+        ),
+        "mailgun-signing-key": (
+            "sample.txt",
+            _kv("mailgun_sign", _cycle(_HEX_8, 32, 1) + "-" + _cycle(_HEX_8, 8, 2)
+                + "-" + _cycle(_HEX_8, 8, 3)) + "\n",
+            _cycle(_HEX_8, 32, 1),
+        ),
+        "mapbox-api-token": (
+            "sample.txt",
+            _kv("mapbox_token", "pk." + _cycle(_LOWER_ALNUM, 60, 1) + "."
+                + _cycle(_LOWER_ALNUM, 22, 3)) + "\n",
+            "pk." + _cycle(_LOWER_ALNUM, 60, 1),
+        ),
+        "mattermost-access-token": (
+            "sample.txt",
+            _kv("mattermost_token", _cycle(_LOWER_ALNUM, 26, 2)) + "\n",
+            _cycle(_LOWER_ALNUM, 26, 2),
+        ),
+        "maxmind-license-key": (
+            "sample.txt",
+            _cycle(_ALPHA_MIX, 6, 1) + "_" + _cycle(_ALPHA_MIX, 29, 2) + "_mmk\n",
+            "_mmk",
+        ),
+        "messagebird-api-token": (
+            "sample.txt",
+            _kv("messagebird_token", _cycle(_LOWER_ALNUM, 25, 2)) + "\n",
+            _cycle(_LOWER_ALNUM, 25, 2),
+        ),
+        "messagebird-client-id": ("sample.txt", _kv("messagebird_id", _uuid(4)) + "\n", _uuid(4)),
+        "microsoft-teams-webhook": (
+            "sample.txt",
+            "https://contoso.webhook.office.com/webhookb2/"
+            + _uuid(1) + "@" + _uuid(2) + "/IncomingWebhook/" + h32 + "/" + _uuid(3) + "\n",
+            "webhook.office.com/webhookb2/",
+        ),
+        "netlify-access-token": (
+            "sample.txt",
+            _kv("netlify_token", _cycle(_LOWER_ALNUM + "=_-", 42, 1)) + "\n",
+            _cycle(_LOWER_ALNUM + "=_-", 42, 1),
+        ),
+        "new-relic-browser-api-token": (
+            "sample.txt",
+            _kv("newrelic_browser", "NRJS-" + _cycle(_HEX_LOWER, 19, 1)) + "\n",
+            "NRJS-",
+        ),
+        "new-relic-insert-key": (
+            "sample.txt",
+            _kv("newrelic_insert", "NRII-" + _cycle(_LOWER_ALNUM + "-", 32, 2)) + "\n",
+            "NRII-",
+        ),
+        "new-relic-user-api-id": ("sample.txt", _kv("newrelic_id", a64) + "\n", a64),
+        "new-relic-user-api-key": (
+            "sample.txt",
+            _kv("newrelic_key", "NRAK-" + _cycle(_LOWER_ALNUM, 27, 2)) + "\n",
+            "NRAK-",
+        ),
+        "notion-api-token": (
+            "sample.txt",
+            "ntn_" + _cycle("0123456789", 11, 1) + _cycle(_ALPHA_MIX, 35, 2) + "\n",
+            "ntn_",
+        ),
+        "npm-access-token": ("sample.txt", "npm_" + m36 + "\n", m36),
+        "nuget-config-password": (
+            "nuget.config",
+            '<configuration><add key="Password" value="'
+            + _cycle(_ALPHA_MIX, 12, 1)
+            + '" /></configuration>\n',
+            _cycle(_ALPHA_MIX, 12, 1),
+        ),
+        "nytimes-access-token": (
+            "sample.txt",
+            _kv("nytimes_token", _cycle(_LOWER_ALNUM + "=_-", 32, 5)) + "\n",
+            _cycle(_LOWER_ALNUM + "=_-", 32, 5),
+        ),
+        "octopus-deploy-api-key": (
+            "sample.txt",
+            "API-" + _cycle("ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789", 26, 2) + "\n",
+            "API-" + _cycle("ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789", 26, 2),
+        ),
+        "okta-access-token": (
+            "sample.txt",
+            _kv("okta_token", "00" + m40) + "\n",
+            "00" + m40,
+        ),
+        "openai-api-key": (
+            "sample.txt",
+            "sk-" + _cycle(_ALPHA_MIX, 20, 1) + "T3BlbkFJ" + _cycle(_ALPHA_MIX, 20, 3) + "\n",
+            "T3BlbkFJ",
+        ),
+        "openshift-user-token": (
+            "sample.txt",
+            "sha256~" + _cycle(_URLSAFE, 43, 2) + "\n",
+            "sha256~",
+        ),
+        "perplexity-api-key": (
+            "sample.txt",
+            "pplx-" + _cycle(_ALPHA_MIX, 48, 2) + "\n",
+            "pplx-",
+        ),
+        "pkcs12-file": ("bundle.p12", "synthetic pkcs12 placeholder\n", ""),
+        "plaid-api-token": (
+            "sample.txt",
+            _kv("plaid_token", "access-sandbox-" + _uuid(5)) + "\n",
+            "access-sandbox-" + _uuid(5),
+        ),
+        "plaid-client-id": (
+            "sample.txt",
+            _kv("plaid_client_id", _cycle(_LOWER_ALNUM, 24, 4)) + "\n",
+            _cycle(_LOWER_ALNUM, 24, 4),
+        ),
+        "plaid-secret-key": (
+            "sample.txt",
+            _kv("plaid_secret", _cycle(_LOWER_ALNUM, 30, 5)) + "\n",
+            _cycle(_LOWER_ALNUM, 30, 5),
+        ),
+        "planetscale-api-token": (
+            "sample.txt",
+            "pscale_tkn_" + _cycle(_ALPHA_MIX + "=.-", 36, 1) + "\n",
+            "pscale_tkn_",
+        ),
+        "planetscale-oauth-token": (
+            "sample.txt",
+            "pscale_oauth_" + _cycle(_ALPHA_MIX + "=.-", 36, 2) + "\n",
+            "pscale_oauth_",
+        ),
+        "planetscale-password": (
+            "sample.txt",
+            "pscale_pw_" + _cycle(_ALPHA_MIX + "=.-", 36, 3) + "\n",
+            "pscale_pw_",
+        ),
+        "postman-api-token": (
+            "sample.txt",
+            "PMAK-" + _cycle(_HEX_LOWER, 24, 1) + "-" + _cycle(_HEX_LOWER, 34, 2) + "\n",
+            "PMAK-",
+        ),
+        "prefect-api-token": ("sample.txt", "pnu_" + m36 + "\n", "pnu_"),
+        "private-key": ("sample.txt", pem_text, "PRIVATE" + " KEY"),
+        "privateai-api-token": ("sample.txt", _kv("privateai_token", a32) + "\n", a32),
+        "pulumi-api-token": ("sample.txt", "pul-" + h40 + "\n", "pul-"),
+        "pypi-upload-token": (
+            "sample.txt",
+            "pypi-AgEIcHlwaS5vcmc" + _cycle(_URLSAFE, 52, 2) + "\n",
+            "pypi-AgEIcHlwaS5vcmc",
+        ),
+        "rapidapi-access-token": (
+            "sample.txt",
+            _kv("rapidapi_key", _cycle(_LOWER_ALNUM + "_-", 50, 2)) + "\n",
+            _cycle(_LOWER_ALNUM + "_-", 50, 2),
+        ),
+        "readme-api-token": (
+            "sample.txt",
+            "rdme_" + _cycle(_LOWER_ALNUM, 70, 2) + "\n",
+            "rdme_",
+        ),
+        "rubygems-api-token": (
+            "sample.txt",
+            "rubygems_" + _cycle(_HEX_LOWER, 48, 2) + "\n",
+            "rubygems_",
+        ),
+        "scalingo-api-token": (
+            "sample.txt",
+            "tk-us-" + _cycle(_URLSAFE, 48, 2) + "\n",
+            "tk-us-",
+        ),
+        "sendbird-access-id": ("sample.txt", _kv("sendbird_id", _uuid(6)) + "\n", _uuid(6)),
+        "sendbird-access-token": ("sample.txt", _kv("sendbird_token", h40) + "\n", h40),
+        "sendgrid-api-token": (
+            "sample.txt",
+            "SG." + _cycle(_LOWER_ALNUM + "=_-.", 66, 2) + "\n",
+            "SG.",
+        ),
+        "sendinblue-api-token": (
+            "sample.txt",
+            "xkeysib-" + h64 + "-" + _cycle(_LOWER_ALNUM, 16, 2) + "\n",
+            "xkeysib-",
+        ),
+        "sentry-access-token": ("sample.txt", _kv("sentry_token", h64) + "\n", h64),
+        "sentry-org-token": (
+            "sample.txt",
+            "sntrys_eyJpYXQiO" + _high_entropy_b64(14, 1)
+            + "LCJyZWdpb25fdXJs" + _high_entropy_b64(14, 2)
+            + "_" + _high_entropy_b64(43, 3) + "\n",
+            "sntrys_eyJpYXQiO",
+        ),
+        "sentry-user-token": ("sample.txt", "sntryu_" + h64 + "\n", "sntryu_"),
+        "settlemint-application-access-token": (
+            "sample.txt",
+            "sm_aat_" + _cycle(_ALPHA_MIX, 16, 1) + "\n",
+            "sm_aat_",
+        ),
+        "settlemint-personal-access-token": (
+            "sample.txt",
+            "sm_pat_" + _cycle(_ALPHA_MIX, 16, 2) + "\n",
+            "sm_pat_",
+        ),
+        "settlemint-service-access-token": (
+            "sample.txt",
+            "sm_sat_" + _cycle(_ALPHA_MIX, 16, 3) + "\n",
+            "sm_sat_",
+        ),
+        "shippo-api-token": ("sample.txt", "shippo_live_" + h40 + "\n", "shippo_live_"),
+        "shopify-access-token": ("sample.txt", "shpat_" + h32 + "\n", "shpat_"),
+        "shopify-custom-access-token": ("sample.txt", "shpca_" + h32 + "\n", "shpca_"),
+        "shopify-private-app-access-token": ("sample.txt", "shppa_" + h32 + "\n", "shppa_"),
+        "shopify-shared-secret": ("sample.txt", "shpss_" + h32 + "\n", "shpss_"),
+        "sidekiq-secret": (
+            "sample.txt",
+            _kv("BUNDLE_GEMS__CONTRIBSYS__COM", _cycle(_HEX_LOWER, 8, 1) + ":"
+                + _cycle(_HEX_LOWER, 8, 5)) + "\n",
+            _cycle(_HEX_LOWER, 8, 1) + ":" + _cycle(_HEX_LOWER, 8, 5),
+        ),
+        "sidekiq-sensitive-url": (
+            "sample.txt",
+            "https://" + _cycle(_HEX_LOWER, 8, 2) + ":" + _cycle(_HEX_LOWER, 8, 6)
+            + "@gems.contribsys.com/\n",
+            _cycle(_HEX_LOWER, 8, 2) + ":" + _cycle(_HEX_LOWER, 8, 6),
+        ),
+        "slack-app-token": (
+            "sample.txt",
+            "xapp-1-" + _cycle(_HEX_UPPER, 10, 1) + "-123456-" + _cycle(_LOWER_ALNUM, 16, 2) + "\n",
+            "xapp-1-",
+        ),
+        "slack-bot-token": (
+            "sample.txt",
+            "xoxb" + "-1234567890-12345678901-" + _cycle(_ALPHA_MIX, 24, 1) + "\n",
+            "xoxb" + "-1234567890-12345678901-",
+        ),
+        "slack-config-access-token": (
+            "sample.txt",
+            "xoxe.xoxb-1-" + _cycle("QWERTYUIOPASDFGHJKLZXCVBNM0123456789", 164, 1) + "\n",
+            "xoxe.xoxb-1-",
+        ),
+        "slack-config-refresh-token": (
+            "sample.txt",
+            "xoxe-1-" + _cycle("QWERTYUIOPASDFGHJKLZXCVBNM0123456789", 146, 2) + "\n",
+            "xoxe-1-",
+        ),
+        "slack-legacy-bot-token": (
+            "sample.txt",
+            "xoxb-12345678-" + _cycle(_ALPHA_MIX, 20, 3) + "\n",
+            "xoxb-12345678-",
+        ),
+        "slack-legacy-token": (
+            "sample.txt",
+            "xoxs-12345-67890-112233-" + h32 + "\n",
+            "xoxs-12345-67890-112233-",
+        ),
+        "slack-legacy-workspace-token": (
+            "sample.txt",
+            "xoxa-2-" + _cycle(_ALPHA_MIX, 24, 4) + "\n",
+            "xoxa-2-",
+        ),
+        "slack-user-token": (
+            "sample.txt",
+            "xoxp-1234567890-2345678901-3456789012-" + _cycle(_ALPHA_MIX, 30, 1) + "\n",
+            "xoxp-1234567890-",
+        ),
+        "slack-webhook-url": (
+            "sample.txt",
+            "https://hooks.slack.com/services/" + _cycle(_ALPHA_MIX, 46, 1) + "\n",
+            "hooks.slack.com/services/",
+        ),
+        "snyk-api-token": ("sample.txt", _kv("snyk_api_token", _uuid(7)) + "\n", _uuid(7)),
+        "sonar-api-token": ("sample.txt", _kv("sonar_token", "squ_" + a40) + "\n", "squ_" + a40),
+        "sourcegraph-access-token": (
+            "sample.txt",
+            "sgp_" + _cycle(_HEX_LOWER, 16, 1) + "_" + h40 + "\n",
+            "sgp_",
+        ),
+        "square-access-token": (
+            "sample.txt",
+            "sq0atp-" + _cycle(_URLSAFE, 24, 1) + "\n",
+            "sq0atp-",
+        ),
+        "squarespace-access-token": (
+            "sample.txt",
+            _kv("squarespace_token", _uuid(8)) + "\n",
+            _uuid(8),
+        ),
+        "stripe-access-token": (
+            "sample.txt",
+            "sk_live_" + _cycle(_ALPHA_MIX, 24, 2) + "\n",
+            "sk_live_",
+        ),
+        "sumologic-access-id": (
+            "sample.txt",
+            _kv("Sumo_access_id", "su" + _cycle(_ALPHA_MIX, 12, 1)) + "\n",
+            "su" + _cycle(_ALPHA_MIX, 12, 1),
+        ),
+        "sumologic-access-token": ("sample.txt", _kv("Sumo_token", a64) + "\n", a64),
+        "telegram-bot-api-token": (
+            "sample.txt",
+            _kv("telegram_bot", "123456789:A" + _cycle(_LOWER_ALNUM + "_-", 34, 1)) + "\n",
+            "123456789:A",
+        ),
+        "travisci-access-token": (
+            "sample.txt",
+            _kv("travis_token", _cycle(_LOWER_ALNUM, 22, 3)) + "\n",
+            _cycle(_LOWER_ALNUM, 22, 3),
+        ),
+        "twilio-api-key": ("sample.txt", "SK" + h32 + "\n", "SK" + h32),
+        "twitch-api-token": (
+            "sample.txt",
+            _kv("twitch_token", _cycle(_LOWER_ALNUM, 30, 1)) + "\n",
+            _cycle(_LOWER_ALNUM, 30, 1),
+        ),
+        "twitter-access-secret": (
+            "sample.txt",
+            _kv("twitter_secret", _cycle(_LOWER_ALNUM, 45, 2)) + "\n",
+            _cycle(_LOWER_ALNUM, 45, 2),
+        ),
+        "twitter-access-token": (
+            "sample.txt",
+            _kv("twitter_token", "12345678901234567-" + _cycle(_ALPHA_MIX, 24, 1)) + "\n",
+            "12345678901234567-",
+        ),
+        "twitter-api-key": (
+            "sample.txt",
+            _kv("twitter_api_key", _cycle(_LOWER_ALNUM, 25, 3)) + "\n",
+            _cycle(_LOWER_ALNUM, 25, 3),
+        ),
+        "twitter-api-secret": (
+            "sample.txt",
+            _kv("twitter_api_secret", _cycle(_LOWER_ALNUM, 50, 4)) + "\n",
+            _cycle(_LOWER_ALNUM, 50, 4),
+        ),
+        "twitter-bearer-token": (
+            "sample.txt",
+            _kv("twitter_bearer", "A" * 22 + _cycle(_ALPHA_MIX + "%", 84, 1)) + "\n",
+            "A" * 22 + _cycle(_ALPHA_MIX + "%", 20, 1),
+        ),
+        "typeform-api-token": (
+            "sample.txt",
+            _kv("typeform_token", "tfp_" + _cycle(_LOWER_ALNUM + "-_.=", 59, 1)) + "\n",
+            "tfp_",
+        ),
+        "vault-batch-token": (
+            "sample.txt",
+            "hvb." + _cycle(_URLSAFE, 142, 1) + "\n",
+            "hvb.",
+        ),
+        "vault-service-token": (
+            "sample.txt",
+            "hvs." + _cycle(_URLSAFE, 94, 2) + "\n",
+            "hvs.",
+        ),
+        "yandex-access-token": (
+            "sample.txt",
+            _kv("yandex_token", "t1." + _cycle(_ALPHA_MIX + "_-", 32, 1) + "."
+                + _cycle(_ALPHA_MIX + "_-", 86, 3)) + "\n",
+            "t1." + _cycle(_ALPHA_MIX + "_-", 32, 1),
+        ),
+        "yandex-api-key": (
+            "sample.txt",
+            _kv("yandex_api_key", "AQVN" + _cycle(_URLSAFE, 36, 2)) + "\n",
+            "AQVN",
+        ),
+        "yandex-aws-access-token": (
+            "sample.txt",
+            _kv("yandex_aws", "YC" + _cycle(_URLSAFE, 38, 3)) + "\n",
+            "YC" + _cycle(_URLSAFE, 38, 3),
+        ),
+        "zendesk-secret-key": ("sample.txt", _kv("zendesk_secret", a40) + "\n", a40),
+    }
+    return samples
+
+
+def _run_gitleaks_dir(target_dir: Path) -> list[dict[str, object]]:
+    proc = subprocess.run(
+        [
+            str(GITLEAKS_BIN),
+            "dir",
+            "--no-banner",
+            "--no-color",
+            "--exit-code",
+            "0",
+            "--report-format",
+            "json",
+            "--report-path",
+            "-",
+            str(target_dir),
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    raw = proc.stdout.strip()
+    if not raw:
+        return []
+    return list(json.loads(raw))
+
+
+# -- Ruleset & Compilation Tests ----------------------------------------------
+
+
+def test_ruleset_metadata_and_all_222_rules_compile_cleanly() -> None:
+    payload = json.loads(GITLEAKS_RULESET_PATH.read_text(encoding="utf-8"))
+    assert payload["source_version"] == "8.30.1"
+    assert payload["license"] == "MIT"
+    assert len(payload["rules"]) == 222
+
+    if GITLEAKS_BIN.is_file():
+        data = GITLEAKS_BIN.read_bytes()
+        idx = data.find(b"# This file has been auto-generated.")
+        assert idx != -1
+        toml_bytes = data[idx : idx + 97730]
+        assert hashlib.sha256(toml_bytes).hexdigest() == payload["source_toml_sha256"]
+        parsed_toml = tomllib.loads(toml_bytes.decode("utf-8"))
+        assert len(parsed_toml["rules"]) == 222
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        engine = GitleaksEngine.from_json_file(GITLEAKS_RULESET_PATH)
+        for rx in payload.get("allowlist", {}).get("regexes", ()):
+            compile_re2(rx)
+        for px in payload.get("allowlist", {}).get("paths", ()):
+            compile_re2(px)
+    assert caught == [], f"Unexpected compilation warnings: {[str(w.message) for w in caught]}"
+    assert len(engine.rules) == 222
+
+
+def test_secret_group_preservation_and_entropy_strict_greater() -> None:
+    engine = load_default_engine()
+    sonar_text = _kv("sonar_token", "squ_" + _cycle(_LOWER_ALNUM, 40, 1))
+    findings = engine.scan_text(sonar_text)
+    assert [f.rule_id for f in findings] == ["sonar-api-token"]
+    assert sonar_text[findings[0].secret_start : findings[0].secret_end].startswith("squ_")
+
+    # Exact equality (entropy == 2.0) must NOT match curl-auth-user (strict >).
+    exact_two = "curl -u a1b:a1b:"
+    assert shannon_entropy("a1b:a1b:") == pytest.approx(2.0)
+    assert engine.scan_text(exact_two) == []
+
+    # Strictly above threshold (entropy > 2.0) DOES match.
+    above_two = "curl -u abcd:abcd"
+    assert shannon_entropy("abcd:abcd") > 2.0
+    assert [f.rule_id for f in engine.scan_text(above_two)] == ["curl-auth-user"]
+
+
+# -- 222/222 Differential Test Against Real Gitleaks Binary -------------------
+
+
+@pytest.mark.skipif(not GITLEAKS_BIN.is_file(), reason="gitleaks binary not installed")
+def test_differential_all_222_rules_positive_and_negative(tmp_path: Path) -> None:
+    samples = _build_rule_samples()
+    engine = load_default_engine()
+    all_rule_ids = [rule.rule_id for rule in engine.rules]
+    assert sorted(samples) == sorted(all_rule_ids), "synthetic fixture must cover all 222 rules"
+
+    root = tmp_path / "diff_corpus"
+    root.mkdir()
+
+    # Map relative path (inside root) -> (expected_rule_id, text, case_kind)
+    cases: dict[str, tuple[str, str, str]] = {}
+
+    for idx, rule_id in enumerate(all_rule_ids, start=1):
+        fname, text, _marker = samples[rule_id]
+        rel = f"pos_{idx:03d}_{rule_id}/{fname}"
+        dest = root / rel
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_text(text, encoding="utf-8")
+        cases[rel] = (rule_id, text, "positive")
+
+    # Negative cases: stopwords, low-entropy, path-mismatch, condition=AND, global allowlist
+    negatives: dict[str, tuple[str, str]] = {
+        "neg_global_stopword/case.txt": (
+            _kv("custom_service_api_key", "xyz_abcdefghijklmnopqrstuvwxyz_1234") + "\n",
+            "global-stopword",
+        ),
+        "neg_generic_stopword/case.txt": (
+            _kv("custom_service_api_key", "x9K2msampleP7qR4vW8nZ") + "\n",
+            "rule-stopword",
+        ),
+        "neg_generic_regex_match/case.txt": (
+            _kv("api_version", "v1_9xK2mP7qR4vW8nZ3jL") + "\n",
+            "rule-regex-match",
+        ),
+        "neg_generic_regex_line/case.txt": (
+            "RUN --mount=type=secret," + _kv("custom_service_api_key", "x9K2mP7qR4vW8nZ3jL5c")
+            + "\n",
+            "rule-regex-line",
+        ),
+        "neg_generic_and_bb/recipe.bb": (
+            'LICENSE_KEY = "' + _cycle(_ALPHA_MIX, 20, 1) + '"\n',
+            "rule-condition-and",
+        ),
+        "neg_low_entropy_aws/case.txt": ("AKIA" + "A" * 16 + "\n", "low-entropy-aws"),
+        "neg_low_entropy_ghp/case.txt": ("ghp_" + "A" * 36 + "\n", "low-entropy-ghp"),
+        "neg_low_entropy_generic/case.txt": (
+            _kv("custom_service_api_key", "ab" * 10) + "\n",
+            "low-entropy-generic",
+        ),
+        "neg_low_entropy_nuget/nuget.config": (
+            '<add key="Password" value="aaaabbbb" />\n',
+            "low-entropy-nuget",
+        ),
+        "neg_format_mismatch/case.txt": ("ghp_" + "A" * 10 + "\n", "format-mismatch"),
+        "neg_path_mismatch/tf_in_txt.txt": ("# plain text\npkcs_placeholder\n", "path-mismatch"),
+        "neg_global_path/gitleaks.toml": (
+            _kv("custom_service_api_key", _cycle(_ALPHA_MIX, 24, 1)) + "\n",
+            "global-path-allowlist",
+        ),
+        "neg_global_rx0_true/case.txt": (
+            _kv("custom_service_api_key", "trueX9k2mP7qR4vW8nZ3jL") + "\n",
+            "global-regex-true",
+        ),
+        "neg_gcp_allowlist/case.txt": (
+            "AIzaSy" + "abcdefghijklmnopqrstuvwxyz1234567\n",
+            "rule-allowlist-gcp",
+        ),
+    }
+    for rel, (text, kind) in negatives.items():
+        dest = root / rel
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_text(text, encoding="utf-8")
+        cases[rel] = ("", text, kind)
+
+    gl_report = _run_gitleaks_dir(root)
+    gl_by_rel: dict[str, set[str]] = {rel: set() for rel in cases}
+    for item in gl_report:
+        file_path = Path(str(item["File"]))
+        rel = file_path.relative_to(root).as_posix()
+        gl_by_rel[rel].add(str(item["RuleID"]))
+
+    mismatches: list[str] = []
+    for rel, (expected_rule, text, case_kind) in cases.items():
+        engine_rules = set(engine.scan_rule_ids(text, path=rel))
+        actual_rules = gl_by_rel[rel]
+        if case_kind == "positive":
+            if expected_rule not in engine_rules or engine_rules != actual_rules:
+                mismatches.append(
+                    f"{rel}: expected={expected_rule}, "
+                    f"engine={sorted(engine_rules)}, gitleaks={sorted(actual_rules)}"
+                )
+        else:
+            if engine_rules != actual_rules or engine_rules:
+                mismatches.append(
+                    f"{rel} ({case_kind}): "
+                    f"engine={sorted(engine_rules)}, gitleaks={sorted(actual_rules)}"
+                )
+
+    assert not mismatches, "Differential mismatches:\n" + "\n".join(mismatches)
+
+
+# -- Non-regression, Redaction Idempotence, and No Secret Echo ----------------
+
+
+def test_legacy_redact_rules_unchanged() -> None:
+    assert scan('{"max_tokens": 4096, "input_tokens": 1200}') == []
+    assert not has_secret("password: <redacted>")
+    assert not has_secret("api_key = ${API_KEY}")
+    assert not has_secret("plain prose about tokens and passwords")
+
+    sample_aws = "AKIA" + _cycle(_BASE32, 16, 1)
+    assert has_secret(sample_aws)
+    assert redact(sample_aws) == "[REDACTED:aws_access_key]"
+
+    # Ensure ipv4/phone/home path rules keep working identically.
+    assert redact("ping 192.0.2.7 now") == "ping [REDACTED:ip] now"
+
+
+def test_redact_mature_idempotent_and_never_leaks_secrets() -> None:
+    samples = _build_rule_samples()
+    for rule_id, (fname, text, marker) in samples.items():
+        if rule_id == "pkcs12-file":
+            # Path-only rule produces finding in scan_mature / scan_with_gitleaks.
+            gl_hits = scan_with_gitleaks(text, path=fname)
+            assert [h.rule_id for h in gl_hits] == ["pkcs12-file"]
+            continue
+
+        findings = scan_mature(text, path=fname)
+        assert any(f.kind == rule_id for f in findings), (rule_id, findings)
+
+        masked = redact_mature(text, path=fname)
+        assert "[REDACTED:" in masked, (rule_id, masked)
+        if marker:
+            assert marker not in masked, f"raw secret marker leaked for {rule_id}"
+        assert redact_mature(masked, path=fname) == masked, f"not idempotent for {rule_id}"
+        assert scan_with_gitleaks(masked, path=fname) == [], (
+            f"gitleaks re-scan non-empty for {rule_id}"
+        )
+        # Legacy _URL_CREDENTIALS matches [REDACTED:credentials]@ by design in redact.py.
+        if rule_id != "sidekiq-sensitive-url":
+            assert scan_mature(masked, path=fname) == [], f"re-scan non-empty for {rule_id}"
+
+        # Also ensure GitleaksFinding repr never exposes raw text.
+        for gl_f in scan_with_gitleaks(text, path=fname):
+            if marker:
+                assert marker not in repr(gl_f)
+
+
+def test_mature_secret_scanner_protocol() -> None:
+    scanner = make_mature_secret_scanner()
+    sample = _kv("adafruit_key", _cycle(_LOWER_ALNUM, 32, 1))
+    matched_rules = scanner(sample)
+    assert "adafruit-api-key" in matched_rules
+    assert _cycle(_LOWER_ALNUM, 32, 1) not in " ".join(matched_rules)
+
+    # Clean text returns empty list
+    assert scanner("notes about architecture and design") == []
+
+
+# -- detect_secrets_pass.py Tests ---------------------------------------------
+
+
+def test_detect_secrets_unavailable_never_reports_ok() -> None:
+    if detect_secrets_available():
+        pytest.skip("detect-secrets unexpectedly installed in offline venv")
+    sample = "line one\n" + _kv("api_key", _cycle(_ALPHA_MIX, 20, 1)) + "\n"
+    result = scan_lines_with_detect_secrets(sample)
+    assert isinstance(result, SecondPassResult)
+    assert result.status == "unavailable"
+    assert result.reason == "detect_secrets_not_installed"
+    assert not result.available
+    assert not result.ok
+    assert result.findings == ()
+    assert result.lines_scanned == 0
+
+    # make_mature_secret_scanner(include_detect_secrets=True) must fail closed when unavailable.
+    failing_scanner = make_mature_secret_scanner(include_detect_secrets=True)
+    with pytest.raises(RuntimeError, match="detect_secrets_not_installed"):
+        failing_scanner(sample)
+
+
+def test_detect_secrets_injected_line_scanner_records_metadata_only() -> None:
+    canary = "SYNTH_SECRET_" + _cycle(_ALPHA_MIX, 16, 4)
+    text = f"first line clean\nsecond {canary}\nthird line clean\n"
+
+    seen_lines: list[str] = []
+
+    def fake_line_scanner(line: str) -> list[SimpleNamespace]:
+        seen_lines.append(line)
+        if canary in line:
+            return [
+                SimpleNamespace(
+                    type="Hex High Entropy String",
+                    is_verified=True,
+                    secret_value=canary,
+                )
+            ]
+        return []
+
+    res = scan_lines_with_detect_secrets(text, line_scanner=fake_line_scanner)
+    assert res.status == "findings"
+    assert res.available
+    assert not res.ok
+    assert res.lines_scanned == 3
+    assert len(seen_lines) == 3
+    assert res.findings == (
+        DetectSecretsFinding(
+            line_number=2,
+            detector_type="Hex High Entropy String",
+            is_verified=True,
+        ),
+    )
+    assert canary not in repr(res)
+
+    # Clean scan returns status="ok"
+    clean = scan_lines_with_detect_secrets("hello\nworld\n", line_scanner=lambda _line: [])
+    assert clean.status == "ok"
+    assert clean.available
+    assert clean.ok
+    assert clean.lines_scanned == 2
+    assert clean.findings == ()
+
+    # Scanner exception fails closed with status="error" without echoing line content
+    def crashing_scanner(line: str) -> list[object]:
+        raise ValueError(f"leaked {line}")
+
+    err = scan_lines_with_detect_secrets(f"a\n{canary}\n", line_scanner=crashing_scanner)
+    assert err.status == "error"
+    assert err.reason == "detect_secrets_scan_error"
+    assert canary not in repr(err)
+
+    # SecretScanner integration with injected line_scanner
+    combined = make_mature_secret_scanner(
+        include_builtin=False,
+        include_gitleaks=False,
+        include_detect_secrets=True,
+        line_scanner=fake_line_scanner,
+    )
+    assert combined(text) == ["detect_secrets:Hex High Entropy String"]
+
+
+def test_re2_translation_semantics_and_runtime_isolation(monkeypatch: pytest.MonkeyPatch) -> None:
+    def fail_subprocess(*_args: object, **_kwargs: object) -> object:
+        raise AssertionError("runtime scanner must never spawn subprocesses")
+
+    monkeypatch.setattr(subprocess, "run", fail_subprocess)
+    monkeypatch.setattr(subprocess, "Popen", fail_subprocess)
+
+    # POSIX class, mid-expression (?i), nested (?-i:...), and \z vs $ semantics.
+    rx_true = compile_re2(r"(?i)^true|false|null$")
+    assert rx_true.search("null") is not None
+    assert rx_true.search("null\n") is None
+
+    # ASCII word boundary/class avoids false positives on Chinese prose.
+    assert scan_text('api_key = "这是一段很长的中文测试文本用来验证ASCII匹配行为"') == []
+
+    # Normalisation catches zero-width obfuscation inside tokens.
+    obfuscated = "p8e-\u200b" + _cycle(_LOWER_ALNUM, 32, 1)
+    assert any(f.rule_id == "adobe-client-secret" for f in scan_with_gitleaks(obfuscated))
+    assert "[REDACTED:" in redact_mature(obfuscated)
+    assert isinstance(scan_text(obfuscated), list)
+
+    # Compatible with ide_prereceive.scan_secrets SecretScanner protocol without echoing secrets.
+    from memfw.meta.ide_prereceive import scan_secrets
+
+    secret_val = _cycle(_LOWER_ALNUM, 32, 1)
+    scanner = make_mature_secret_scanner()
+    findings = scan_secrets("notes/sample.md", _kv("adafruit_key", secret_val), scanner=scanner)
+    assert [f.rule for f in findings] == ["adafruit-api-key"]
+    assert all(secret_val not in f.message for f in findings)
+    assert all(isinstance(f, GitleaksFinding) for f in scan_with_gitleaks(obfuscated))
+
+
+def test_no_unapproved_paths_or_env_leak_in_tracked_pattern() -> None:
+    path_re = re.compile(r"/(?:Users|home)/[a-z][a-z0-9_-]*/|/vol[0-9]+/")
+    me = Path(__file__).read_text(encoding="utf-8")
+    assert path_re.findall(me) == []
+    assert os.environ.get("FAKE_UNUSED_CHECK") is None
