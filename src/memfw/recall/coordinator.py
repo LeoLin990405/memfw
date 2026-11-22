@@ -62,6 +62,9 @@ from ._ports import (
     check_name,
     validate_candidate,
 )
+from ._ports import (
+    PATH_REF_RE as PATH_REF_RE,
+)
 from .fusion import DEFAULT_RRF_K, FusedHit, rrf_fuse
 from .policy import FilterPolicy, MemoryMeta, Verdict, evaluate, segment_verdict
 from .resolve import AnyResolution, Resolution, Resolver, SegmentResolution, valid_segment

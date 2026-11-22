@@ -1,8 +1,8 @@
 """Paired comparison of bm25s and an in-process sparse+dense hybrid.
 
 Qdrant is not contacted. ``qdrant_client`` is not installed here, so the
-hybrid arm fuses a bm25s ranking with a hashed dense ranking through the
-existing RRF. Chinese text is cut with jieba before either index is built.
+hybrid arm fuses a bm25s ranking with a hashed dense ranking through
+equal-weight RRF, k=60. Chinese text is cut with jieba before either index is built.
 A sample smaller than 20 queries does not choose a replacement.
 """
 
@@ -13,8 +13,6 @@ import math
 import time
 from collections.abc import Sequence
 from dataclasses import dataclass
-
-from memfw.recall.fusion import rrf_fuse
 
 _MIN_N = 20
 _DENSE_DIM = 64
@@ -31,6 +29,38 @@ class FabricatedDoc:
 class FabricatedQuery:
     text: str
     gold_id: str
+
+
+def _rrf_ids(lists: list[list[str]], *, k: int = 60, limit: int) -> list[str]:
+    """Equal-weight reciprocal rank fusion. Same k and tie break as recall's fuse.
+
+    This copy stays in retrieval so the read layer does not import ``memfw.recall``.
+    """
+
+    scores: dict[str, float] = {}
+    best_rank: dict[str, int] = {}
+    first_list: dict[str, int] = {}
+    for order, ids in enumerate(lists):
+        seen: set[str] = set()
+        position = 0
+        for memory_id in ids:
+            if memory_id in seen:
+                continue
+            seen.add(memory_id)
+            position += 1
+            scores[memory_id] = scores.get(memory_id, 0.0) + 1.0 / (k + position)
+            best_rank[memory_id] = min(best_rank.get(memory_id, position), position)
+            first_list.setdefault(memory_id, order)
+    ordered = sorted(
+        scores,
+        key=lambda memory_id: (
+            -scores[memory_id],
+            best_rank[memory_id],
+            first_list[memory_id],
+            memory_id,
+        ),
+    )
+    return ordered[:limit]
 
 
 def cut_chinese(text: str) -> list[str]:
@@ -121,12 +151,7 @@ def compare_sparse_hybrid(
             reverse=True,
         )
         dense_ids = [ids[index] for index in dense_order[:limit]]
-        fused = rrf_fuse(
-            [("bm25s", sparse_ids), ("dense", dense_ids)],
-            k=60,
-            limit=limit,
-        )
-        hybrid_ids = [hit.memory_id for hit in fused]
+        hybrid_ids = _rrf_ids([sparse_ids, dense_ids], limit=limit)
         hybrid_ms.append((time.perf_counter() - started) * 1000.0)
         bm25_hit.append(item.gold_id in sparse_ids[:limit])
         hybrid_hit.append(item.gold_id in hybrid_ids[:limit])

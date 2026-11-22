@@ -10,14 +10,13 @@ from __future__ import annotations
 from collections.abc import Callable, Sequence
 from typing import Any
 
-from memfw.ports.types import (
+from ._ports import (
     PATH_REF_RE,
     Availability,
     Candidate,
     ProviderUnavailable,
     RecallBudget,
 )
-
 from .simple_fts import prepare_query, segment_with_library
 
 

@@ -19,6 +19,7 @@ if TYPE_CHECKING or "." in (__package__ or ""):
     from ..ports.protocols import RecallProvider
     from ..ports.types import (
         MEMORY_ID_RE,
+        PATH_REF_RE,
         Availability,
         Candidate,
         ExtraValue,
@@ -32,6 +33,7 @@ else:  # the standalone memfw-recall wheel (packages/memfw-recall)
     from memfw_ports.protocols import RecallProvider
     from memfw_ports.types import (
         MEMORY_ID_RE,
+        PATH_REF_RE,
         Availability,
         Candidate,
         ExtraValue,
@@ -44,6 +46,7 @@ else:  # the standalone memfw-recall wheel (packages/memfw-recall)
 
 __all__ = [
     "MEMORY_ID_RE",
+    "PATH_REF_RE",
     "Availability",
     "Candidate",
     "ExtraValue",

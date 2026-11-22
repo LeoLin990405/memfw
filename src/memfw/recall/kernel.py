@@ -11,9 +11,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
-from memfw.ports.types import RecallBudget, RefKind
-from memfw.retrieval.health import from_recall
-
+from ._ports import RecallBudget, RefKind
 from .boundary import RecallBoundary, bounded_limit, reject_before_search
 from .coordinator import (
     Coordinator,
@@ -133,21 +131,3 @@ class RecallKernel:
             kwargs["timer"] = self.timer
         coordinator = Coordinator([self.providers[name] for name in names], **kwargs)
         return coordinator.search(query, limit=bounded_limit(boundary), policy=boundary.filters)
-
-
-def health_for_outcome(outcome: RecallOutcome) -> dict[str, Any]:
-    """Map scope onto the existing health table. ``skipped`` is not ``source_error``."""
-
-    labels = {
-        "degraded": {row.source: row.status for row in outcome.scope if row.status != "ok"},
-        "providers": [row.source for row in outcome.scope if row.status == "ok"],
-        "resolvers_degraded": {},
-        "fail_closed": False,
-        "fallback_reason": "",
-    }
-    return from_recall(
-        labels,
-        result_count=len(outcome.hits),
-        semantic_configured=True,
-        lexical=("fts",),
-    )

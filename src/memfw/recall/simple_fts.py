@@ -15,7 +15,7 @@ import sqlite3
 from collections.abc import Callable, Sequence
 from typing import Any
 
-from memfw.ports.types import Availability, Candidate, ProviderUnavailable, RecallBudget
+from ._ports import Availability, Candidate, ProviderUnavailable, RecallBudget
 
 SIMPLE_VERSION = "0.7.1"
 _TOKENIZE = ("unicode61", "simple")
@@ -129,18 +129,33 @@ def _has_cjk(text: str) -> bool:
     return _CJK.search(text) is not None
 
 
+def _jieba_tokens(text: str) -> list[str]:
+    """Precise-mode jieba tokens. Imported here so the recall wheel stays free of memfw."""
+
+    import jieba
+
+    jieba.setLogLevel(20)
+    return [token.strip() for token in jieba.lcut(text, cut_all=False) if token.strip()]
+
+
 def _fallback_terms(text: str) -> list[str]:
-    """Terms the shared unicode61 builder would quote. Jieba is imported there."""
+    """Quoted-term rules of a unicode61 index: length, casefold, at most 16."""
 
-    from memfw.index.fts_terms import query_terms
-
-    return query_terms(text, "unicode61")
+    seen: set[str] = set()
+    chosen: list[str] = []
+    for token in _jieba_tokens(text):
+        key = token.casefold()
+        if len(token) < 2 or key in seen:
+            continue
+        seen.add(key)
+        chosen.append(token)
+        if len(chosen) == 16:
+            break
+    return chosen
 
 
 def _stored_fallback_body(body: str) -> str:
-    from memfw.index.fts_terms import jieba_segmenter
-
-    tokens = [token.strip() for token in jieba_segmenter()(body) if token.strip()]
+    tokens = _jieba_tokens(body)
     return " ".join(tokens) if tokens else body
 
 

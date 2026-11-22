@@ -393,6 +393,28 @@ def from_recall(
     )
 
 
+def health_for_outcome(outcome: Any) -> dict[str, Any]:
+    """Health for one bounded-recall outcome. ``skipped`` is not ``source_error``.
+
+    The outcome only needs ``scope`` rows (``source``, ``status``) and ``hits``.
+    It lives here so ``memfw.recall`` does not import this package.
+    """
+
+    labels = {
+        "degraded": {row.source: row.status for row in outcome.scope if row.status != "ok"},
+        "providers": [row.source for row in outcome.scope if row.status == "ok"],
+        "resolvers_degraded": {},
+        "fail_closed": False,
+        "fallback_reason": "",
+    }
+    return from_recall(
+        labels,
+        result_count=len(outcome.hits),
+        semantic_configured=True,
+        lexical=("fts",),
+    )
+
+
 #: ``errors`` entries of the vault search paths, by exact code or text prefix.
 _ERROR_CODES: Final[Mapping[str, str]] = {
     # memory_hybrid's code: some memories got no vector (the locality gate).

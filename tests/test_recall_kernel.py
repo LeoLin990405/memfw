@@ -11,10 +11,11 @@ from datetime import datetime
 from memfw.ports.types import Availability, Candidate, RecallBudget
 from memfw.recall.boundary import RecallBoundary
 from memfw.recall.conversations_provider import ConversationRecallProvider
-from memfw.recall.kernel import RecallKernel, health_for_outcome
+from memfw.recall.kernel import RecallKernel
 from memfw.recall.policy import FilterPolicy, MemoryMeta
 from memfw.recall.resolve import Resolution
 from memfw.recall.simple_fts import SimpleUnavailable, prepare_query
+from memfw.retrieval.health import health_for_outcome
 
 POLICY = FilterPolicy()
 

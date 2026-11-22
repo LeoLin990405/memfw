@@ -11,8 +11,7 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass
 
-from memfw.ports.types import RecallBudget
-
+from ._ports import RecallBudget
 from .policy import FilterPolicy
 
 FAST_TIER = "fast"

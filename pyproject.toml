@@ -20,6 +20,7 @@ dev = [
     "sqlite-vec>=0.1.9",
 ]
 notes = ["sqlite-vec>=0.1.9"]
+ranx = ["ranx==0.3.21"]
 
 [project.scripts]
 memfw = "memfw.cli:app"
@@ -89,5 +90,9 @@ module = [
     "memos",
     "memos.*",
 ]
+ignore_missing_imports = true
+
+[[tool.mypy.overrides]]
+module = ["ranx", "ranx.*"]
 ignore_missing_imports = true
 
