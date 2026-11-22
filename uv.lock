@@ -1449,8 +1449,10 @@ dependencies = [
 
 [package.optional-dependencies]
 dev = [
+    { name = "bm25s" },
     { name = "mypy" },
     { name = "pytest" },
+    { name = "ranx" },
     { name = "ruff" },
     { name = "sqlite-vec" },
     { name = "types-pyyaml" },
@@ -1468,6 +1470,7 @@ test = [
 
 [package.metadata]
 requires-dist = [
+    { name = "bm25s", marker = "extra == 'dev'", specifier = "==0.3.16" },
     { name = "bm25s", marker = "extra == 'test'", specifier = "==0.3.16" },
     { name = "filelock", specifier = ">=3.15" },
     { name = "jieba", specifier = ">=0.42.1" },
@@ -1475,6 +1478,7 @@ requires-dist = [
     { name = "pydantic", specifier = ">=2.8" },
     { name = "pytest", marker = "extra == 'dev'", specifier = ">=8.0" },
     { name = "pyyaml", specifier = ">=6.0" },
+    { name = "ranx", marker = "extra == 'dev'", specifier = "==0.3.21" },
     { name = "ranx", marker = "extra == 'ranx'", specifier = "==0.3.21" },
     { name = "ranx", marker = "extra == 'test'", specifier = "==0.3.21" },
     { name = "ruff", marker = "extra == 'dev'", specifier = ">=0.6" },

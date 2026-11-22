@@ -18,6 +18,10 @@ dev = [
     "mypy>=1.11",
     "types-PyYAML>=6.0",
     "sqlite-vec>=0.1.9",
+    # The gate runs ``pip install -e '.[dev]'`` and does not install the
+    # ``test`` extra. These pins keep the bm25s and ranx tests from skipping.
+    "bm25s==0.3.16",
+    "ranx==0.3.21",
 ]
 notes = ["sqlite-vec>=0.1.9"]
 # bm25s and ranx tests importorskip when these are absent. The gate installs
