@@ -41,6 +41,7 @@ from collections.abc import Callable, Collection, Iterable, Mapping
 from typing import Any, Final
 
 from memfw.dream.model import Candidate
+from memfw.fallback import forced
 
 EXPECTED_DATASKETCH_VERSION: Final[str] = "2.0.0"
 MINHASH_HASHFUNC_NAME: Final[str] = "sha1"
@@ -297,6 +298,9 @@ def probe_datasketch(*, require_pinned_version: bool = True) -> dict[str, Any]:
         "fallback_reason": None,
         "python_version": platform.python_version(),
     }
+    if forced("datasketch"):
+        base["fallback_reason"] = "fallback_forced"
+        return base
     try:
         module = importlib.import_module("datasketch")
     except ImportError:

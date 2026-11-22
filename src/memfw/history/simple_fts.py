@@ -26,6 +26,8 @@ from pathlib import Path
 from typing import Any, Final
 from urllib.parse import quote
 
+from memfw.fallback import forced
+
 SIMPLE_VERSION: Final[str] = "0.7.1"
 ENV_SIMPLE_PATH: Final[str] = "MEMFW_SIMPLE_PATH"
 ENV_USE_SIMPLE: Final[str] = "MEMFW_USE_SIMPLE"
@@ -251,6 +253,8 @@ def try_enable_simple(
 ) -> tuple[bool, str]:
     """Attempt to load ``simple`` onto ``connection``. Return ``(loaded, reason)``."""
 
+    if forced("simple"):
+        return False, "fallback_forced"
     if loader is not None:
         if path is None and not simple_enabled(environ):
             return False, "simple_unavailable"
@@ -316,6 +320,8 @@ def prepare_query(
 ) -> tuple[str, str]:
     """Return ``(query, reason)``; ``reason`` is ``''`` only when segmentation ran."""
 
+    if forced("simple"):
+        return query, "fallback_forced"
     fn = segment_with_library if segment is None else segment
     try:
         segmented = fn(query)
@@ -337,7 +343,7 @@ def _is_punct_only(token: str) -> bool:
 
 
 def _jieba_cut(text: str) -> list[str]:
-    import jieba  # type: ignore[import-untyped]
+    import jieba
 
     return [str(tok) for tok in jieba.lcut(text, cut_all=False) if str(tok).strip()]
 
@@ -449,12 +455,22 @@ def plan_conversation_query(
             tokenizer="literal",
             tokenizer_reason="",
         )
+    if forced("simple"):
+        terms = tuple(extract_cjk_terms(cleaned, max_terms=max_terms))
+        return ConversationQueryPlan(
+            raw=cleaned,
+            terms=terms,
+            has_cjk=True,
+            match_mode="and_or_ranked",
+            tokenizer="jieba",
+            tokenizer_reason="fallback_forced",
+            simple_fts_query="",
+        )
     reason = "simple_unavailable"
     tokenizer = "jieba"
     simple_expr = ""
-    presegmented: str | None = None
+    terms = tuple(extract_cjk_terms(cleaned, max_terms=max_terms))
     if _looks_like_simple_fts_expr(cleaned):
-        terms = tuple(extract_cjk_terms(cleaned, max_terms=max_terms))
         if loader is not None or simple_library_path(path, environ):
             try:
                 # Verify simple loads before marking simple as active.
@@ -467,14 +483,11 @@ def plan_conversation_query(
                 pass
     else:
         try:
-            segmented = segment_with_library(cleaned, path, loader=loader, environ=environ)
-            presegmented = segmented
+            simple_expr = segment_with_library(cleaned, path, loader=loader, environ=environ)
             tokenizer = "simple"
             reason = ""
-            simple_expr = segmented
         except SimpleUnavailable:
             pass
-        terms = tuple(extract_cjk_terms(cleaned, max_terms=max_terms, presegmented=presegmented))
     return ConversationQueryPlan(
         raw=cleaned,
         terms=terms,
@@ -544,6 +557,8 @@ def sync_simple_fts(
     Returns ``False`` without writing anything when ``libsimple`` is unavailable.
     """
 
+    if forced("simple"):
+        return False
     probe = sqlite3.connect(":memory:")
     try:
         loaded, _ = try_enable_simple(
@@ -612,7 +627,14 @@ def _simple_term_exprs(
     for term in terms:
         row = fts_conn.execute("SELECT simple_query(?)", (term,)).fetchone()
         if row is not None and isinstance(row[0], str) and row[0].strip():
-            exprs.append(str(row[0]).strip())
+            expr = str(row[0]).strip()
+            if (
+                len(term) >= 2
+                and all(_CJK_CHAR.fullmatch(ch) is not None for ch in term)
+                and expr == " AND ".join(f'"{ch}"' for ch in term)
+            ):
+                expr = f'"{term}"'
+            exprs.append(expr)
     return exprs
 
 
@@ -680,6 +702,8 @@ def search_with_simple_fts(
     loaded so callers fall back transparently to ``jieba`` + ``LIKE``.
     """
 
+    if forced("simple"):
+        return None
     if not plan.terms:
         return []
     fts_conn: sqlite3.Connection | None = None

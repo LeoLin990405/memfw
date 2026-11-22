@@ -702,13 +702,15 @@ def test_k2_injected_simple_extension_and_sidecar_fts_lifecycle(
 
 
 def test_k2_public_query_helpers_preserve_identifiers_and_work_with_recall_provider(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     terms = conversation_query_terms("src/memfw/conversations 的 worker 为什么锁死？")
     assert terms == ["src/memfw/conversations", "worker", "锁死"]
 
     db_path = _seed_chinese_store(tmp_path / "conversations.sqlite")
     share = ConversationShare(SqliteStoreSource(db_path), SharePolicy(enabled=True), "operator")
+    monkeypatch.delenv("MEMFW_SIMPLE_PATH", raising=False)
+    monkeypatch.delenv("MEMFW_USE_SIMPLE", raising=False)
     prepared, reason = prepare_query("知识库分块策略迁移是什么时候决定的")
     assert reason == "simple_unavailable"
     payload = share.search(prepared, limit=5)
