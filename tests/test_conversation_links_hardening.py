@@ -77,9 +77,6 @@ def test_has_secret_rejected_across_memory_note_wikilink_and_project() -> None:
         "[[notes\\b.md]]",
         "note:notes/a\x00b.md",
         "note:notes\\b.md",
-        "note:notes/a\nb.md",
-        "note:notes/a\rb.md",
-        "note:notes/a\tb.md",
         "memory:mem\x00id",
         "memory:mem\\id",
         "project:proj\x00id",
@@ -110,11 +107,9 @@ def test_unsafe_record_project_values_rejected(bad_project: str) -> None:
     assert extract_conversation_links(_record("hello", project=bad_project)) == []
 
 
-def test_multiline_transcript_extracts_punctuated_tokens_across_lines() -> None:
-    """Tokens delimited by space or sentence punctuation before newlines extract cleanly."""
-
+def test_multiline_transcript_still_extracts_valid_tokens_bounded_by_whitespace() -> None:
     links = extract_conversation_links(
-        _record("First memory:mem-01.\nSecond note:docs/a.md, Third project=lumen-lab.\r\nDone")
+        _record("First memory:mem-01\nSecond note:docs/a.md\tThird project=lumen-lab\r\nDone")
     )
     assert {(item.kind, item.target) for item in links} == {
         ("cite", "memory:mem-01"),
@@ -459,11 +454,6 @@ def test_pre_staging_rejects_disallowed_note_and_empty_targets(
 @pytest.mark.parametrize(
     "malformed",
     [
-        "memory:line\nbreak",
-        "memory:line\n",
-        "memory:m1\nmemory:m2",
-        "memory:line\rbreak",
-        "memory:line\tbreak",
         "memory:a\x00b",
         "memory:a\x1fb",
         "memory:a\x7fb",
@@ -483,10 +473,6 @@ def test_pre_staging_rejects_disallowed_note_and_empty_targets(
         "memory:a..",
         "memory:a..,",
         "memory:a...",
-        "note:a\nb",
-        "note:docs/a\n",
-        "note:a\rb",
-        "note:a\tb",
         "note:a\x00b",
         "note:a\x1fb",
         "note:a\x7fb",
@@ -525,19 +511,14 @@ def test_pre_staging_rejects_disallowed_note_and_empty_targets(
         "[[Team/a|b.md]]",
         "[[docs/]]",
         "[[docs/.]]",
+        "[[  bad\nname.md  ]]",
+        "[[  bad\tname.md  ]]",
         "[[  bad\rname.md  ]]",
         "[[  bad\x00name.md  ]]",
         "[[  bad\\name.md  ]]",
-        "project:a\nb",
-        "project:slug\n",
-        "project:a\rb",
-        "project:a\tb",
         "project:a\x00b",
         "project:a\u2028b",
         "project:a\xa0b",
-        "project=a\rb",
-        "project=a\nb",
-        "project=a\tb",
         "project=a\x00b",
         "project:a?x=1",
         "project=a#sec",
@@ -558,6 +539,37 @@ def test_pre_staging_rejects_disallowed_note_and_empty_targets(
 )
 def test_no_truncate_then_accept_across_all_parser_branches(malformed: str) -> None:
     assert extract_conversation_links(_record(malformed)) == []
+
+
+def test_v1_1_bare_newline_delimiters_and_bracketed_newline_rejection() -> None:
+    assert [
+        (item.kind, item.target)
+        for item in extract_conversation_links(_record("memory:line\nbreak"))
+    ] == [("cite", "memory:line")]
+    assert [
+        (item.kind, item.target)
+        for item in extract_conversation_links(_record("memory:m1\nmemory:m2"))
+    ] == [("cite", "memory:m1"), ("cite", "memory:m2")]
+    for sep in ("\n", "\r", "\t"):
+        assert [
+            (item.kind, item.target)
+            for item in extract_conversation_links(_record(f"note:notes/a{sep}b.md"))
+        ] == [("cite", "note:notes/a")]
+    assert [
+        (item.kind, item.target)
+        for item in extract_conversation_links(
+            _record("note:docs/a\tproject=lumen-lab\r\nmemory:\nempty")
+        )
+    ] == [("cite", "note:docs/a"), ("relate", "project:lumen-lab")]
+    assert (
+        extract_conversation_links(
+            _record(
+                "[[  bad\nname.md  ]] [[  bad\rname.md  ]] "
+                "[[  bad\tname.md  ]] [[  bad\x00name.md  ]]"
+            )
+        )
+        == []
+    )
 
 
 @pytest.mark.parametrize(

@@ -21,21 +21,21 @@ from memfw.history.sources.base import ConversationRecord
 LinkKind = Literal["cite", "relate"]
 _TOKEN_LOOKBEHIND = r"(?<![A-Za-z0-9_.:/\\-])"
 _SAFE_DELIMITER = (
-    r"(?=\Z|[ 、，。；：！？（【《「『]"
+    r"(?=\Z|[ \t\r\n、，。；：！？（【《「『]"
     r"|(?<![./])(?:[)\]}>\"'）】》」』]+[.,;!?]?|[.,;!?][)\]}>\"'）】》」』]*)"
     r"(?=[ \n\r\t、，。；：！？]|\Z))"
 )
 _MEMORY = re.compile(
-    rf"{_TOKEN_LOOKBEHIND}memory:(?! )(.+?){_SAFE_DELIMITER}",
+    rf"{_TOKEN_LOOKBEHIND}memory:(?![ \t\r\n])(.+?){_SAFE_DELIMITER}",
     re.DOTALL,
 )
 _NOTE = re.compile(
-    rf"{_TOKEN_LOOKBEHIND}(?i:note:)(?! )(.+?){_SAFE_DELIMITER}",
+    rf"{_TOKEN_LOOKBEHIND}(?i:note:)(?![ \t\r\n])(.+?){_SAFE_DELIMITER}",
     re.DOTALL,
 )
 _WIKI_NOTE = re.compile(r"\[\[([^\[\]]+)\]\]")
 _PROJECT = re.compile(
-    rf"{_TOKEN_LOOKBEHIND}(?i:project[:=])(?! )(.+?){_SAFE_DELIMITER}",
+    rf"{_TOKEN_LOOKBEHIND}(?i:project[:=])(?![ \t\r\n])(.+?){_SAFE_DELIMITER}",
     re.DOTALL,
 )
 _UNSAFE_UNICODE_CATEGORIES = frozenset({"Cc", "Cf", "Cs", "Co", "Cn", "Zl", "Zp", "Zs"})
