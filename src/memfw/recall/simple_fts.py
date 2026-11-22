@@ -1,13 +1,16 @@
 """FTS5 Chinese segmentation through the ``simple`` extension, version 0.7.1.
 
-Loading is injected in tests. When the extension is missing, the original
-query is kept and the reason is ``simple_unavailable``. An empty segmentation
-is not used: that would turn a real query into zero hits.
+Loading is injected in tests. When the extension is missing, the reason is
+``simple_unavailable`` and the unicode61 table stores jieba tokens. A Chinese
+query then tries a quoted AND and, if that is empty, a quoted OR. An empty
+segmentation is not sent as the match string. An ASCII query still uses the
+original text, so a missing extension does not drop those rows.
 """
 
 from __future__ import annotations
 
 import os
+import re
 import sqlite3
 from collections.abc import Callable, Sequence
 from typing import Any
@@ -16,6 +19,7 @@ from memfw.ports.types import Availability, Candidate, ProviderUnavailable, Reca
 
 SIMPLE_VERSION = "0.7.1"
 _TOKENIZE = ("unicode61", "simple")
+_CJK = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]")
 
 
 class SimpleUnavailable(Exception):
@@ -99,6 +103,59 @@ def create_memory_fts(
     return reason
 
 
+def extension_load_reason() -> str:
+    """``enabled`` when this interpreter can toggle extension loading, else a reason.
+
+    The string is never empty. A missing method and a SQLite error are both
+    reasons, so a later load failure is not reported as a silent success.
+    """
+
+    connection = sqlite3.connect(":memory:")
+    try:
+        enable = getattr(connection, "enable_load_extension", None)
+        if enable is None:
+            return "attribute_missing"
+        enable(True)
+        enable(False)
+    except (sqlite3.Error, AttributeError, OSError):
+        return "sqlite_error"
+    else:
+        return "enabled"
+    finally:
+        connection.close()
+
+
+def _has_cjk(text: str) -> bool:
+    return _CJK.search(text) is not None
+
+
+def _fallback_terms(text: str) -> list[str]:
+    """Terms the shared unicode61 builder would quote. Jieba is imported there."""
+
+    from memfw.index.fts_terms import query_terms
+
+    return query_terms(text, "unicode61")
+
+
+def _stored_fallback_body(body: str) -> str:
+    from memfw.index.fts_terms import jieba_segmenter
+
+    tokens = [token.strip() for token in jieba_segmenter()(body) if token.strip()]
+    return " ".join(tokens) if tokens else body
+
+
+def _and_then_or(connection: sqlite3.Connection, query: str, limit: int) -> list[str]:
+    """Quoted AND first. An empty AND with more than one term falls through to OR."""
+
+    quoted = ['"' + term.replace('"', '""') + '"' for term in _fallback_terms(query)]
+    if not quoted:
+        return []
+    found = search_memory_fts(connection, " AND ".join(quoted), limit)
+    if found or len(quoted) == 1:
+        return found
+    return search_memory_fts(connection, " OR ".join(quoted), limit)
+
+
 def search_memory_fts(connection: sqlite3.Connection, query: str, limit: int) -> list[str]:
     try:
         rows = connection.execute(
@@ -133,9 +190,23 @@ class SimpleFtsProvider:
         self.tokenizer_reason = create_memory_fts(
             connection, library_path=library_path, loader=loader
         )
+        self.tokenizer = "simple" if self.tokenizer_reason == "" else "unicode61"
 
     def available(self) -> Availability:
         return Availability.ok()
+
+    def index(self, memory_id: str, body: str) -> None:
+        """Store one row. A unicode61 fallback stores space-joined jieba tokens."""
+
+        if not isinstance(memory_id, str) or not memory_id.strip():
+            raise ValueError("memory_id")
+        if not isinstance(body, str):
+            raise ValueError("body")
+        stored = _stored_fallback_body(body) if self.tokenizer == "unicode61" else body
+        self.connection.execute(
+            "INSERT INTO memfw_boundary_fts(memory_id, body) VALUES (?, ?)",
+            (memory_id, stored),
+        )
 
     def search(
         self,
@@ -150,13 +221,16 @@ class SimpleFtsProvider:
         prepared, reason = prepare_query(query, self.segment)
         if reason:
             self.tokenizer_reason = reason
-        try:
-            ids = search_memory_fts(self.connection, prepared, limit)
-        except ProviderUnavailable:
-            if reason:
-                ids = search_memory_fts(self.connection, query, limit)
-            else:
-                raise
+        if self.tokenizer == "unicode61" and reason == "simple_unavailable" and _has_cjk(query):
+            ids = _and_then_or(self.connection, query, limit)
+        else:
+            try:
+                ids = search_memory_fts(self.connection, prepared, limit)
+            except ProviderUnavailable:
+                if reason and not _has_cjk(query):
+                    ids = search_memory_fts(self.connection, query, limit)
+                else:
+                    raise
         return [
             Candidate(
                 ref=memory_id,

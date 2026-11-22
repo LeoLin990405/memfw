@@ -247,6 +247,56 @@ def test_fts_fallback_still_returns_rows_when_simple_is_missing() -> None:
     assert [row.ref for row in rows] == ["memA"]
 
 
+def test_missing_simple_finds_fabricated_chinese_through_the_kernel() -> None:
+    from memfw.recall.simple_fts import SimpleFtsProvider, extension_load_reason
+
+    assert extension_load_reason() in {"enabled", "attribute_missing", "sqlite_error"}
+
+    def refuse(_: sqlite3.Connection) -> None:
+        raise SimpleUnavailable()
+
+    # The kernel runs this provider on the coordinator's worker thread.
+    connection = sqlite3.connect(":memory:", check_same_thread=False)
+    provider = SimpleFtsProvider(connection, loader=refuse, segment=lambda _text: "")
+    assert provider.tokenizer_reason == "simple_unavailable"
+    provider.index("dock", "城北渡口把潮汐表钉在木牌上")
+    provider.index("sign", "南门木牌写着停航")
+    provider.index("rope", "仓库里只有旧绳子")
+    stored = connection.execute(
+        "SELECT body FROM memfw_boundary_fts WHERE memory_id = ?",
+        ("dock",),
+    ).fetchone()
+    assert stored is not None
+    assert " " in stored[0]
+    assert "潮汐" in stored[0]
+
+    both = provider.search(
+        "木牌潮汐", limit=5, budget=RecallBudget(), tenant="", as_of=None
+    )
+    assert [row.ref for row in both] == ["dock"]
+    tide = provider.search("潮汐表", limit=5, budget=RecallBudget(), tenant="", as_of=None)
+    assert [row.ref for row in tide] == ["dock"]
+    either = provider.search(
+        "木牌绳子", limit=5, budget=RecallBudget(), tenant="", as_of=None
+    )
+    assert {row.ref for row in either} == {"dock", "sign", "rope"}
+
+    kernel = RecallKernel(
+        [provider],
+        resolvers={
+            "memory_id": MetaResolver(
+                {"dock": _meta("dock"), "sign": _meta("sign"), "rope": _meta("rope")}
+            )
+        },
+    )
+    outcome = kernel.search("潮汐表", _boundary(sources=("fts",)))
+    assert outcome.found is True
+    assert outcome.partial is False
+    assert outcome.ids == ["dock"]
+    assert outcome.scope[0].status == "ok"
+    assert outcome.scope[0].reason == ""
+
+
 class _Share:
     def __init__(self) -> None:
         self.queries: list[str] = []
