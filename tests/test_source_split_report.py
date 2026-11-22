@@ -9,8 +9,9 @@ from typing import Any
 
 import pytest
 
-from memfw.ports.types import Availability, Candidate, RecallBudget
+from memfw.ports.types import Availability, Candidate, RecallBudget, RefKind
 from memfw.recall.boundary import RecallBoundary
+from memfw.recall.escalate import SourceHint, search_with_escalation
 from memfw.recall.kernel import RecallKernel, RecallOutcome, SourceScope
 from memfw.recall.policy import FilterPolicy, MemoryMeta
 from memfw.recall.resolve import Resolution, SegmentResolution
@@ -31,7 +32,7 @@ class _StubProvider:
     def __init__(
         self,
         name: str,
-        candidates: Sequence[tuple[str, str]] = (),
+        candidates: Sequence[tuple[RefKind, str]] = (),
         *,
         available: Availability | None = None,
         block: threading.Event | None = None,
@@ -136,7 +137,10 @@ def _boundary(**overrides: Any) -> RecallBoundary:
         ("sessions", "conversations"),
         ("session", "conversations"),
         ("conv-v3", "conversations"),
+        ("conv-notes", "conversations"),
         ("conversation_2", "conversations"),
+        ("memory-notes", "notes"),
+        ("sessions-1", "other"),
         ("custom-plugin", "other"),
         ("", "other"),
         ("   ", "other"),
@@ -381,6 +385,118 @@ def test_derive_and_from_recall_preserve_six_keys_when_by_source_omitted() -> No
     with_split = derive(result_count=1, by_source={"memory": {"status": "ok"}})
     assert "by_source" in with_split
     assert with_split["by_source"] == {"memory": {"status": "ok"}}
+
+    rec_split = from_recall(
+        {
+            "degraded": {},
+            "providers": ["fts", "hybrid"],
+            "resolvers_degraded": {},
+            "fail_closed": False,
+            "fallback_reason": "",
+        },
+        None,
+        result_count=1,
+        by_source={"memory": {"status": "ok"}},
+    )
+    assert rec_split["by_source"] == {"memory": {"status": "ok"}}
+
+
+def test_cross_category_fused_hit_and_hits_fallback_edges() -> None:
+    # A single fused hit spanning memory ("fts") and conversations ("conversations") credits both.
+    fts = _StubProvider("fts", [("memory_id", "cross-1")])
+    convs = _StubProvider("conversations", [("memory_id", "cross-1")])
+    kernel = RecallKernel(
+        [fts, convs],
+        resolvers={"memory_id": _MemResolver({"cross-1": _meta("cross-1")})},
+    )
+    outcome = kernel.search("cross category", _boundary(sources=("fts", "conversations")))
+    by_name = {row.source: row for row in outcome.scope}
+    assert by_name["fts"].hit_count == 1
+    assert by_name["conversations"].hit_count == 1
+    by_source = health_for_outcome(outcome)["by_source"]
+    assert by_source["memory"]["hit_count"] == 1
+    assert by_source["conversations"]["hit_count"] == 1
+
+    # Non-empty hits without providers sum scope hit_count; empty hits=() zeroes it.
+    scope = [
+        {"source": "fts", "status": "ok", "candidate_count": 2, "hit_count": 2},
+        {"source": "fts", "status": "ok", "candidate_count": -3, "hit_count": "bad"},
+        {"source": "notes", "status": "ok", "candidate_count": 1, "hit_count": 1},
+    ]
+    no_prov = source_breakdown_from_scope(scope, hits=[{"id": "x"}])
+    assert no_prov["memory"]["sources"] == ["fts"]
+    assert no_prov["memory"]["candidate_count"] == 2
+    assert no_prov["memory"]["hit_count"] == 2
+    assert no_prov["notes"]["hit_count"] == 1
+
+    empty_hits = source_breakdown_from_scope(scope, hits=())
+    assert empty_hits["memory"]["hit_count"] == 0
+    assert empty_hits["notes"]["hit_count"] == 0
+
+
+def test_non_ok_statuses_clean_degraded_and_escalation_hit_recount() -> None:
+    gate = threading.Event()
+    fts = _StubProvider("fts", [("memory_id", "m1")])
+    err_p = _StubProvider("qmd", [], error=RuntimeError("boom"))
+    unavail_p = _StubProvider("bm25s", [], available=Availability.missing("offline"))
+    slow_p = _StubProvider("vector", [("memory_id", "v1")], block=gate)
+    kernel = RecallKernel(
+        [fts, err_p, unavail_p, slow_p],
+        resolvers={"memory_id": _MemResolver({"m1": _meta("m1"), "v1": _meta("v1")})},
+    )
+    try:
+        outcome = kernel.search(
+            "degraded matrix",
+            _boundary(
+                sources=("fts", "qmd", "bm25s", "vector", "notes"),
+                timeout_seconds=0.05,
+                total_timeout_seconds=0.25,
+            ),
+        )
+    finally:
+        gate.set()
+
+    by_name = {row.source: row for row in outcome.scope}
+    assert by_name["fts"].status == "ok" and by_name["fts"].hit_count == 1
+    assert by_name["qmd"].status == "error" and by_name["qmd"].hit_count == 0
+    assert by_name["bm25s"].status == "unavailable" and by_name["bm25s"].hit_count == 0
+    assert by_name["vector"].status == "timeout" and by_name["vector"].hit_count == 0
+    assert by_name["notes"].status == "skipped" and by_name["notes"].reason == "not_configured"
+    assert by_name["notes"].hit_count == 0
+
+    by_source = health_for_outcome(outcome)["by_source"]
+    assert by_source["memory"]["status"] == "degraded"
+    assert by_source["memory"]["ok_sources"] == ["fts"]
+    assert by_source["memory"]["degraded_sources"] == ["qmd", "bm25s", "vector"]
+    assert by_source["notes"]["status"] == "unavailable"
+
+    # Escalation _fuse re-truncation recounts SourceScope.hit_count to match final hits.
+    p1 = _StubProvider("fts", [("memory_id", "fts-1"), ("memory_id", "fts-2")])
+    p2 = _StubProvider("qmd", [("memory_id", "fts-2"), ("memory_id", "qmd-dropped")])
+    esc_kernel = RecallKernel(
+        [p1, p2],
+        resolvers={
+            "memory_id": _MemResolver(
+                {
+                    "fts-1": _meta("fts-1"),
+                    "fts-2": _meta("fts-2"),
+                    "qmd-dropped": _meta("qmd-dropped"),
+                }
+            )
+        },
+    )
+    esc_outcome = search_with_escalation(
+        esc_kernel,
+        "escalate",
+        _boundary(sources=("fts", "conversations"), limit=2),
+        [SourceHint(source="qmd", kind="project", benefit=1.0, cost=1.0)],
+        max_steps=1,
+    )
+    assert esc_outcome.ids == ["fts-2", "fts-1"]
+    esc_scope = {row.source: row for row in esc_outcome.scope}
+    assert esc_scope["fts"].hit_count == 2
+    assert esc_scope["qmd"].hit_count == 1
+    assert esc_scope["conversations"].hit_count == 0
 
 
 def test_no_top_10_memory_slot_reservation_alters_ranking() -> None:

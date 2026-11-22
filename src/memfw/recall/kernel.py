@@ -48,6 +48,16 @@ class RecallOutcome:
         return [hit.memory_id for hit in self.hits]
 
 
+def count_provider_hits(hits: Sequence[RecallHit]) -> dict[str, int]:
+    """Count final returned hits credited to each provider name."""
+
+    counts: dict[str, int] = {}
+    for hit in hits:
+        for prov in dict.fromkeys(hit.providers):
+            counts[prov] = counts.get(prov, 0) + 1
+    return counts
+
+
 def _scope(
     source: str,
     status: str,
@@ -108,10 +118,7 @@ class RecallKernel:
         if runnable:
             result = self._delegate(query, boundary, runnable)
             hits = result.hits
-            hit_counts: dict[str, int] = {}
-            for hit in hits:
-                for prov in dict.fromkeys(hit.providers):
-                    hit_counts[prov] = hit_counts.get(prov, 0) + 1
+            hit_counts = count_provider_hits(hits)
             reports = {item.name: item for item in result.metrics.providers}
             for name in runnable:
                 report = reports.get(name)

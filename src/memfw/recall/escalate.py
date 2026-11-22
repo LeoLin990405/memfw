@@ -14,7 +14,7 @@ from dataclasses import dataclass, replace
 from .boundary import RecallBoundary, bounded_limit
 from .coordinator import RecallHit
 from .fusion import rrf_fuse
-from .kernel import RecallKernel, RecallOutcome, SourceScope
+from .kernel import RecallKernel, RecallOutcome, SourceScope, count_provider_hits
 
 MAX_ESCALATION_STEPS = 2
 CATALOG_KINDS = frozenset({"project", "task_type", "folder", "category"})
@@ -127,7 +127,14 @@ def _fuse(previous: RecallOutcome, added: RecallOutcome, limit: int) -> RecallOu
         )
         for item in fused
     )
-    scope = previous.scope + added.scope
+    hit_counts = count_provider_hits(hits)
+    scope = tuple(
+        replace(
+            row,
+            hit_count=hit_counts.get(row.source, 0) if row.status == "ok" else 0,
+        )
+        for row in (*previous.scope, *added.scope)
+    )
     return RecallOutcome(
         found=bool(hits),
         hits=hits,
