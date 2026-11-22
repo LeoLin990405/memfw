@@ -70,9 +70,11 @@ def test_thirteen_agent_formats_have_fifteen_registered_readers() -> None:
     assert len(agent_names()) == 15
 
 
-def test_new_agent_reader_flows_through_ingest_query_get_and_handoff(tmp_path: Path) -> None:
+def test_new_agent_reader_flows_through_ingest_query_get_and_handoff(
+    tmp_path: Path, monkeypatch
+) -> None:
     reader = LumenReader()
-    READERS[reader.agent] = reader
+    monkeypatch.setitem(READERS, reader.agent, reader)
     assert get_reader("lumen") is reader
     root = tmp_path / ".lumen" / "sessions"
     root.mkdir(parents=True)
