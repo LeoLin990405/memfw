@@ -78,7 +78,16 @@ memfw.fallback.forced(name: str) -> bool
 - `tokenizer_reason` 是 `fallback_forced`。
 - 搜索成功时，来源状态仍是 `ok`，`partial` 不因此变成真。升级逻辑看的是状态，不看这个原因。范围行的 `reason` 写成 `fallback_forced`。
 
-开关关闭：和现在一样。加载失败时原因是 `simple_unavailable`，范围行的 `reason` 在搜索成功时仍是空字符串。
+开关关闭，并且设置了 `MEMFW_SIMPLE_PATH`：
+
+- 这个值是库文件，不写进源码，也不把库复制进仓库。
+- 带 `.dylib` 的路径，和不带这个后缀的同一路径，都能交给 `load_extension`。SQLite 会自己补 `.dylib`。
+- 词典是库文件旁边的 `dict` 目录。建 `tokenize = 'simple'` 的表之前，必须先在同一条连接上执行 `jieba_dict(<那个目录>)`。没做这一步时，扩展会按进程的当前目录去开 `./dict`，打不开就中止进程。词典目录不在旁边，就不要建 simple 表，原因仍是 `simple_unavailable`，改走 unicode61。
+- 查询用 `jieba_query`，不用 `simple_query`。`jieba_dict` 之后 `simple_query` 仍按字切开。
+
+开关关闭，并且没有这个变量、文件不在、或加载失败：原因是 `simple_unavailable`，范围行的 `reason` 在搜索成功时仍是空字符串。
+
+开关打开时，即使 `MEMFW_SIMPLE_PATH` 有值，也不加载扩展。
 
 会话召回是已知差异。`conversations` 这条在开关打开时不调用 `segment`，把原查询送去 `share.search`，`tokenizer_reason` 是 `fallback_forced`。它的后备不是 jieba。理由：这个提供者原来的后备就是原查询，这一轮不改查询的形状。
 
@@ -135,7 +144,9 @@ memfw.fallback.forced(name: str) -> bool
 
 只有一边能断言的行为，要在测试里写明是哪一边，以及理由。已经确定的差异：
 
-- 中文 jieba 的 AND/OR 只在 `simple` 的后备边上断言。本机没有安装 simple。加载器即使正常返回，SQLite 也没有 `simple` 这个分词器，建表会失败。所以开关关闭的那一边用一个会失败的加载器：它证明加载器仍被调用，原因仍是 `simple_unavailable`，而不是 `fallback_forced`。开关打开的那一边证明加载器不被调用。
+- 真实扩展那一边读 `MEMFW_SIMPLE_PATH`。变量没设，或库文件不在，测试跳过，并写明原因。跳过不算通过。
+- `木牌绳子` 这种两个词不在同一行的问句：扩展的 `jieba_query` 是 AND，结果为空。unicode61 后备在 AND 为空时改走 OR，能命中多行。这是已知差异。理由：扩展返回的是它自己的查询式，后备才有 AND 然后 OR。
+- 没有扩展时，用一个会失败的加载器证明原因仍是 `simple_unavailable`。那不是真实扩展的通过。
 - 会话召回的后备是原查询，不是 jieba。
 - `reranker` 的后备不产生健康度码。
 - `datasketch` 这一轮只断言名字被接受，不断言有降级实现。

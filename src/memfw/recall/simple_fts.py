@@ -39,7 +39,12 @@ def prepare_query(query: str, segment: Callable[[str], str]) -> tuple[str, str]:
 
 
 def load_simple(connection: sqlite3.Connection, path: str) -> None:
-    """Load ``path`` into ``connection``. Raises ``SimpleUnavailable`` on failure."""
+    """Load ``path`` into ``connection``. Raises ``SimpleUnavailable`` on failure.
+
+    ``path`` may be the library file (``libsimple.dylib``) or the same path
+    without the suffix. SQLite appends ``.dylib`` itself. This does not call
+    ``jieba_dict``; ``prepare_extension`` does that before any simple table.
+    """
 
     if not path:
         raise SimpleUnavailable()
@@ -53,15 +58,54 @@ def load_simple(connection: sqlite3.Connection, path: str) -> None:
         raise SimpleUnavailable() from exc
 
 
-def segment_with_library(query: str, path: str | None = None) -> str:
-    """Tokenize ``query`` with ``simple_query`` from the extension at ``path``."""
+def library_from_env(explicit: str = "") -> str:
+    """``explicit`` or ``MEMFW_SIMPLE_PATH``. Never a path written into the source."""
 
-    library = path if path is not None else os.environ.get("MEMFW_SIMPLE_PATH", "")
+    if explicit:
+        return explicit
+    return os.environ.get("MEMFW_SIMPLE_PATH", "")
+
+
+def dict_beside(library: str) -> str:
+    """The ``dict`` directory next to the library, or ``""`` when it is absent.
+
+    The extension aborts the process if a simple table is created before this
+    directory is registered, because it then opens ``./dict`` from the
+    process's current directory.
+    """
+
+    if not library:
+        return ""
+    candidate = os.path.join(os.path.dirname(os.path.abspath(library)), "dict")
+    return candidate if os.path.isdir(candidate) else ""
+
+
+def prepare_extension(connection: sqlite3.Connection, library: str) -> None:
+    """Load ``library`` and register the sibling dictionary. Raises when either is missing."""
+
+    dictionary = dict_beside(library)
+    if not dictionary:
+        raise SimpleUnavailable()
+    load_simple(connection, library)
+    try:
+        connection.execute("SELECT jieba_dict(?)", (dictionary,))
+    except sqlite3.Error as exc:
+        raise SimpleUnavailable() from exc
+
+
+def segment_with_library(query: str, path: str | None = None) -> str:
+    """Tokenize ``query`` with ``jieba_query`` after the sibling dictionary is registered.
+
+    ``simple_query`` stays a character split even after ``jieba_dict``. An empty
+    ``path`` reads ``MEMFW_SIMPLE_PATH``.
+    """
+
+    library = library_from_env() if path is None or path == "" else path
     connection = sqlite3.connect(":memory:")
     try:
-        load_simple(connection, library)
+        prepare_extension(connection, library)
         try:
-            row = connection.execute("SELECT simple_query(?)", (query,)).fetchone()
+            row = connection.execute("SELECT jieba_query(?)", (query,)).fetchone()
         except sqlite3.Error as exc:
             raise SimpleUnavailable() from exc
     finally:
@@ -94,10 +138,13 @@ def create_memory_fts(
                 loader(connection)
                 tokenize = "simple"
                 reason = ""
-            elif library_path:
-                load_simple(connection, library_path)
-                tokenize = "simple"
-                reason = ""
+            else:
+                resolved = library_from_env(library_path)
+                if resolved:
+                    # Dictionary first. Creating tokenize=simple without it aborts.
+                    prepare_extension(connection, resolved)
+                    tokenize = "simple"
+                    reason = ""
         except Exception:
             tokenize = "unicode61"
             reason = "simple_unavailable"
@@ -207,12 +254,20 @@ class SimpleFtsProvider:
         segment: Callable[[str], str] | None = None,
     ) -> None:
         self.connection = connection
+        # A test loader stands in for the extension and must not also read the env.
+        resolved = "" if loader is not None else library_from_env(library_path)
+        chosen: Callable[[str], str]
         if segment is None:
-            self.segment = lambda text: segment_with_library(text, library_path)
+
+            def _segment(text: str) -> str:
+                return segment_with_library(text, resolved)
+
+            chosen = _segment
         else:
-            self.segment = segment
+            chosen = segment
+        self.segment = chosen
         self.tokenizer_reason = create_memory_fts(
-            connection, library_path=library_path, loader=loader
+            connection, library_path=resolved, loader=loader
         )
         self.tokenizer = "simple" if self.tokenizer_reason == "" else "unicode61"
 

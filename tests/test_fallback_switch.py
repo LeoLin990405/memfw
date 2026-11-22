@@ -6,8 +6,10 @@ A behaviour that only one arm can assert is named in that test's docstring.
 
 from __future__ import annotations
 
+import os
 import sqlite3
 from collections.abc import Mapping, Sequence
+from pathlib import Path
 
 import pytest
 from memfw_adapter_qmd.provider import MemorySettings, QmdMemoryProvider
@@ -306,6 +308,85 @@ def test_ranx_fit_switch(monkeypatch: pytest.MonkeyPatch, mode: str) -> None:
         assert fitted["reason"] == "ranx"
         assert set(fitted["weights"]) == {"bm25s", "dense"}
     assert weights_for("fast", ("fts", "qmd")) == {"fts": 1.0, "qmd": 1.0}
+
+
+def _library_file(path: str) -> str:
+    if os.path.isfile(path):
+        return path
+    suffixed = path + ".dylib"
+    if os.path.isfile(suffixed):
+        return suffixed
+    return ""
+
+
+def _require_library() -> str:
+    path = os.environ.get("MEMFW_SIMPLE_PATH", "")
+    if not _library_file(path):
+        pytest.skip(
+            "MEMFW_SIMPLE_PATH is unset or the library is missing; a skip is not a pass"
+        )
+    return path
+
+
+def _other_form(path: str) -> str:
+    if path.endswith(".dylib"):
+        return path[: -len(".dylib")]
+    return path + ".dylib"
+
+
+@pytest.mark.parametrize("form", ["given", "other"])
+def test_real_simple_extension_answers_chinese_and_ascii(
+    monkeypatch: pytest.MonkeyPatch, form: str
+) -> None:
+    """Known difference: the extension's jieba_query is AND only.
+
+    ``木牌绳子`` stays empty. The unicode61 fallback ORs when AND is empty.
+    """
+
+    given = _require_library()
+    path = given if form == "given" else _other_form(given)
+    monkeypatch.setenv("MEMFW_SIMPLE_PATH", path)
+    monkeypatch.delenv("MEMFW_FORCE_FALLBACK", raising=False)
+    connection = sqlite3.connect(":memory:", check_same_thread=False)
+    provider = SimpleFtsProvider(connection)
+    assert provider.tokenizer == "simple"
+    assert provider.tokenizer_reason == ""
+    provider.index("dock", "城北渡口把潮汐表钉在木牌上")
+    provider.index("sign", "南门木牌写着停航")
+    provider.index("rope", "仓库里只有旧绳子")
+    provider.index("memA", "zebra launch codename")
+    both = provider.search("木牌潮汐", limit=5, budget=RecallBudget(), tenant="", as_of=None)
+    assert [row.ref for row in both] == ["dock"]
+    either = provider.search("木牌绳子", limit=5, budget=RecallBudget(), tenant="", as_of=None)
+    assert [row.ref for row in either] == []
+    zebra = provider.search("zebra", limit=5, budget=RecallBudget(), tenant="", as_of=None)
+    assert [row.ref for row in zebra] == ["memA"]
+
+
+def test_force_simple_does_not_load_a_real_library(monkeypatch: pytest.MonkeyPatch) -> None:
+    path = _require_library()
+    monkeypatch.setenv("MEMFW_SIMPLE_PATH", path)
+    monkeypatch.setenv("MEMFW_FORCE_FALLBACK", "simple")
+    provider = SimpleFtsProvider(sqlite3.connect(":memory:"))
+    assert provider.tokenizer == "unicode61"
+    assert provider.tokenizer_reason == "fallback_forced"
+
+
+def test_missing_sibling_dict_stays_on_unicode61(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A library path with no sibling dict must not create a simple table.
+
+    The extension aborts if that table is created before ``jieba_dict``.
+    """
+
+    library = tmp_path / "libsimple.dylib"
+    library.write_bytes(b"not-a-library")
+    monkeypatch.delenv("MEMFW_FORCE_FALLBACK", raising=False)
+    monkeypatch.delenv("MEMFW_SIMPLE_PATH", raising=False)
+    provider = SimpleFtsProvider(sqlite3.connect(":memory:"), library_path=str(library))
+    assert provider.tokenizer == "unicode61"
+    assert provider.tokenizer_reason == "simple_unavailable"
 
 
 def test_datasketch_name_is_accepted_without_an_implementation(
