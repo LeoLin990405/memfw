@@ -24,8 +24,8 @@ dev = [
     "ranx==0.3.21",
 ]
 notes = ["sqlite-vec>=0.1.9"]
-# bm25s and ranx tests importorskip when these are absent. The gate installs
-# this extra so a clean environment fails those tests instead of skipping them.
+# Same pins as dev. Tests importorskip when these are absent.
+# The gate installs ``.[dev]`` only, not this extra.
 # numpy stays unpinned here; the lock resolves it from bm25s.
 test = ["bm25s==0.3.16", "ranx==0.3.21"]
 ranx = ["ranx==0.3.21"]
