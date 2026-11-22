@@ -12,9 +12,41 @@ from __future__ import annotations
 from collections.abc import Callable, Iterable, Mapping
 from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass
-from typing import Any, Literal
+from typing import Any, Final, Literal
 
 LineScanner = Callable[[str], Iterable[Any]]
+
+ALLOWED_DETECTOR_TYPES: Final[frozenset[str]] = frozenset(
+    {
+        "Artifactory Credentials",
+        "AWS Access Key",
+        "Azure Storage Key",
+        "Base64 High Entropy String",
+        "Basic Auth Credentials",
+        "Cloudant Credentials",
+        "Discord Bot Token",
+        "GitHub Token",
+        "GitLab Token",
+        "Hex High Entropy String",
+        "IBM Cloud IAM Key",
+        "IBM COS HMAC Credentials",
+        "IP Public",
+        "JSON Web Token",
+        "Mailchimp Access Key",
+        "NPM tokens",
+        "OpenAI Token",
+        "Private Key",
+        "PyPI Token",
+        "Secret Keyword",
+        "SendGrid API Key",
+        "Slack Token",
+        "SoftLayer Credentials",
+        "Square OAuth Token",
+        "Stripe Access Key",
+        "Telegram Bot Token",
+        "Twilio API Key",
+    }
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -70,30 +102,37 @@ def detect_secrets_available() -> bool:
     return True
 
 
+def _safe_detector_type(raw_type: Any) -> str:
+    candidate = str(raw_type or "").strip()
+    if candidate in ALLOWED_DETECTOR_TYPES:
+        return candidate
+    return "unknown_detector"
+
+
 def _normalize_finding(line_number: int, raw: Any) -> DetectSecretsFinding:
     if isinstance(raw, DetectSecretsFinding):
         return DetectSecretsFinding(
             line_number=line_number,
-            detector_type=raw.detector_type.strip()[:64] or "unknown_detector",
+            detector_type=_safe_detector_type(raw.detector_type),
             is_verified=bool(raw.is_verified),
         )
     if isinstance(raw, Mapping):
-        raw_type = raw.get("detector_type") or raw.get("type") or "unknown_detector"
+        raw_type = raw.get("detector_type") or raw.get("type")
         return DetectSecretsFinding(
             line_number=line_number,
-            detector_type=str(raw_type).strip()[:64] or "unknown_detector",
+            detector_type=_safe_detector_type(raw_type),
             is_verified=bool(raw.get("is_verified", False)),
         )
     if isinstance(raw, str):
         return DetectSecretsFinding(
             line_number=line_number,
-            detector_type=raw.strip()[:64] or "unknown_detector",
+            detector_type=_safe_detector_type(raw),
             is_verified=False,
         )
     raw_type = getattr(raw, "detector_type", None) or getattr(raw, "type", None)
     return DetectSecretsFinding(
         line_number=line_number,
-        detector_type=str(raw_type or "unknown_detector").strip()[:64] or "unknown_detector",
+        detector_type=_safe_detector_type(raw_type),
         is_verified=bool(getattr(raw, "is_verified", False)),
     )
 

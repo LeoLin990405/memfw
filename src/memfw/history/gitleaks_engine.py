@@ -16,14 +16,30 @@ import importlib.resources
 import json
 import math
 import re
+import time
 from bisect import bisect_left
 from collections import Counter, defaultdict
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Final, Literal
 
 GITLEAKS_RULESET_PATH: Path = Path(__file__).with_name("gitleaks_v8_30_1.json")
+DEFAULT_SCAN_TIMEOUT_SECONDS: Final[float] = 10.0
+
+
+class GitleaksTimeoutError(TimeoutError):
+    """Raised (fail-closed, zero secret echo) when a gitleaks scan exceeds its time budget."""
+
+
+def _check_deadline(deadline: float | None) -> None:
+    if deadline is not None and time.monotonic() > deadline:
+        raise GitleaksTimeoutError("gitleaks scan exceeded timeout budget")
+
+
+_NESTED_LAZY_WORD_PREFIX_RE = re.compile(
+    r"^\[\\w\.-\]\{0,(\d+)\}\?\(\?([ims]+):\[\\w\.-\]\{0,(\d+)\}\?"
+)
 
 _POSIX_CLASSES: dict[str, str] = {
     "alnum": "0-9A-Za-z",
@@ -541,6 +557,8 @@ def _iter_curl_prefiltered_matches(
     flag_regex: re.Pattern[str],
     tail_regex: re.Pattern[str],
     disjoint_regex: re.Pattern[str],
+    *,
+    deadline: float | None = None,
 ) -> Iterator[re.Match[str]]:
     curl_starts = [match.start() for match in _CURL_WORD_RE.finditer(text)]
     if not curl_starts:
@@ -553,6 +571,7 @@ def _iter_curl_prefiltered_matches(
     cum_max_ends: list[int] = []
     cur_max_end = 0
     for pm in flag_regex.finditer(text, curl_starts[0] + 4):
+        _check_deadline(deadline)
         t_match = tail_regex.match(text, pm.start())
         if t_match is not None:
             tail_starts.append(t_match.start())
@@ -573,6 +592,7 @@ def _iter_curl_prefiltered_matches(
     num_tails = len(tail_starts)
 
     while ci < num_curls:
+        _check_deadline(deadline)
         c_start = curl_starts[ci]
         if c_start < prev_end:
             ci = bisect_left(curl_starts, prev_end, lo=ci + 1)
@@ -618,6 +638,60 @@ def _iter_curl_prefiltered_matches(
         ci = bisect_left(curl_starts, next_brk + 1, lo=ci + 1)
 
 
+def _iter_keyword_windowed_matches(
+    text: str,
+    lower_text: str,
+    regex: re.Pattern[str],
+    keywords: tuple[str, ...],
+    *,
+    pre_window: int,
+    post_window: int,
+    deadline: float | None = None,
+) -> Iterator[re.Match[str]]:
+    text_len = len(text)
+    if text_len == 0 or not keywords:
+        return
+    raw_spans: list[tuple[int, int]] = []
+    for kw in keywords:
+        kw_len = len(kw)
+        pos = lower_text.find(kw)
+        while pos != -1:
+            _check_deadline(deadline)
+            raw_spans.append(
+                (max(0, pos - pre_window), min(text_len, pos + kw_len + post_window))
+            )
+            pos = lower_text.find(kw, pos + max(1, kw_len))
+    if not raw_spans:
+        return
+    raw_spans.sort()
+    merged: list[tuple[int, int]] = []
+    cur_start, cur_end = raw_spans[0]
+    for start, end in raw_spans[1:]:
+        if start <= cur_end:
+            if end > cur_end:
+                cur_end = end
+        else:
+            merged.append((cur_start, cur_end))
+            cur_start, cur_end = start, end
+    merged.append((cur_start, cur_end))
+
+    last_yielded_end = -1
+    for win_start, win_end in merged:
+        _check_deadline(deadline)
+        for match in regex.finditer(text, win_start, win_end):
+            _check_deadline(deadline)
+            if match.end() == win_end and win_end < text_len:
+                # Re-validate on unbounded tail so artificial win_end cannot trigger `$`/`\Z`.
+                full_match = regex.match(text, match.start())
+                if full_match is None:
+                    continue
+                match = full_match
+            if match.start() < last_yielded_end:
+                continue
+            last_yielded_end = match.end()
+            yield match
+
+
 @dataclass(frozen=True, slots=True)
 class CompiledRule:
     """One compiled gitleaks detection rule."""
@@ -633,6 +707,8 @@ class CompiledRule:
     curl_flag_regex: re.Pattern[str] | None = None
     curl_tail_regex: re.Pattern[str] | None = None
     curl_disjoint_regex: re.Pattern[str] | None = None
+    keyword_window_pre: int | None = None
+    keyword_window_post: int | None = None
 
     @classmethod
     def from_dict(cls, raw: Mapping[str, Any]) -> CompiledRule:
@@ -645,24 +721,37 @@ class CompiledRule:
         curl_flag_regex: re.Pattern[str] | None = None
         curl_tail_regex: re.Pattern[str] | None = None
         curl_disjoint_regex: re.Pattern[str] | None = None
-        if raw_regex:
-            raw_str = str(raw_regex)
-            if raw_str.startswith(_CURL_LAZY_PREFIX):
-                curl_flag_regex = _CURL_HEADER_START_RE
-                curl_tail_regex = compile_re2(raw_str[len(_CURL_LAZY_PREFIX) :])
-                curl_disjoint_regex = compile_re2(
-                    _CURL_DISJOINT_LAZY_PREFIX + raw_str[len(_CURL_LAZY_PREFIX) :]
+        keyword_window_pre: int | None = None
+        keyword_window_post: int | None = None
+        compiled_raw_str: str | None = str(raw_regex) if raw_regex else None
+        if compiled_raw_str is not None:
+            nested_match = _NESTED_LAZY_WORD_PREFIX_RE.match(compiled_raw_str)
+            if nested_match is not None:
+                total_bound = int(nested_match.group(1)) + int(nested_match.group(3))
+                flags = nested_match.group(2)
+                compiled_raw_str = (
+                    f"(?{flags}:[\\w.-]{{0,{total_bound}}}?"
+                    + compiled_raw_str[nested_match.end() :]
                 )
-            elif raw_str.startswith(_CURL_GREEDY_PREFIX):
-                curl_flag_regex = _CURL_USER_START_RE
-                curl_tail_regex = compile_re2(raw_str[len(_CURL_GREEDY_PREFIX) :])
+                if keywords:
+                    keyword_window_pre = total_bound + 32
+                    keyword_window_post = 256
+            if compiled_raw_str.startswith(_CURL_LAZY_PREFIX):
+                curl_flag_regex = _CURL_HEADER_START_RE
+                curl_tail_regex = compile_re2(compiled_raw_str[len(_CURL_LAZY_PREFIX) :])
                 curl_disjoint_regex = compile_re2(
-                    _CURL_DISJOINT_GREEDY_PREFIX + raw_str[len(_CURL_GREEDY_PREFIX) :]
+                    _CURL_DISJOINT_LAZY_PREFIX + compiled_raw_str[len(_CURL_LAZY_PREFIX) :]
+                )
+            elif compiled_raw_str.startswith(_CURL_GREEDY_PREFIX):
+                curl_flag_regex = _CURL_USER_START_RE
+                curl_tail_regex = compile_re2(compiled_raw_str[len(_CURL_GREEDY_PREFIX) :])
+                curl_disjoint_regex = compile_re2(
+                    _CURL_DISJOINT_GREEDY_PREFIX + compiled_raw_str[len(_CURL_GREEDY_PREFIX) :]
                 )
         return cls(
             rule_id=str(raw["id"]),
             description=str(raw.get("description") or ""),
-            regex=compile_re2(str(raw_regex)) if raw_regex else None,
+            regex=compile_re2(compiled_raw_str) if compiled_raw_str else None,
             path=compile_re2(str(raw_path)) if raw_path else None,
             secret_group=int(raw_sg) if raw_sg is not None else None,
             entropy=float(raw_entropy) if raw_entropy is not None else None,
@@ -671,9 +760,17 @@ class CompiledRule:
             curl_flag_regex=curl_flag_regex,
             curl_tail_regex=curl_tail_regex,
             curl_disjoint_regex=curl_disjoint_regex,
+            keyword_window_pre=keyword_window_pre,
+            keyword_window_post=keyword_window_post,
         )
 
-    def iter_matches(self, text: str) -> Iterator[re.Match[str]]:
+    def iter_matches(
+        self,
+        text: str,
+        *,
+        lower_text: str | None = None,
+        deadline: float | None = None,
+    ) -> Iterator[re.Match[str]]:
         assert self.regex is not None
         if (
             self.curl_flag_regex is not None
@@ -686,6 +783,22 @@ class CompiledRule:
                 self.curl_flag_regex,
                 self.curl_tail_regex,
                 self.curl_disjoint_regex,
+                deadline=deadline,
+            )
+        if (
+            self.keyword_window_pre is not None
+            and self.keyword_window_post is not None
+            and self.keywords
+            and lower_text is not None
+        ):
+            return _iter_keyword_windowed_matches(
+                text,
+                lower_text,
+                self.regex,
+                self.keywords,
+                pre_window=self.keyword_window_pre,
+                post_window=self.keyword_window_post,
+                deadline=deadline,
             )
         return self.regex.finditer(text)
 
@@ -862,11 +975,30 @@ class GitleaksEngine:
             raise ValueError("gitleaks ruleset JSON must be an object")
         return cls.from_dict(payload)
 
-    def scan_text(self, text: str, *, path: str | None = None) -> list[GitleaksFinding]:
-        """Scan ``text`` (and optional file ``path``) and return metadata-only findings."""
+    def scan_text(
+        self,
+        text: str,
+        *,
+        path: str | None = None,
+        timeout_seconds: float | None = DEFAULT_SCAN_TIMEOUT_SECONDS,
+    ) -> list[GitleaksFinding]:
+        """Scan ``text`` (and optional file ``path``) and return metadata-only findings.
+
+        Fails closed with :class:`GitleaksTimeoutError` if ``timeout_seconds`` expires.
+        Never pass untrusted attachment filenames as ``path`` when scanning conversation text
+        (path allowlists like ``*.png`` or ``node_modules/`` intentionally skip scanning).
+        """
+
+        if timeout_seconds is not None:
+            if timeout_seconds <= 0:
+                raise GitleaksTimeoutError("gitleaks scan exceeded timeout budget")
+            deadline: float | None = time.monotonic() + timeout_seconds
+        else:
+            deadline = None
 
         norm_path = path.replace("\\", "/") if path is not None else None
         if self.global_allowlist.matches_path_only(norm_path):
+            _check_deadline(deadline)
             return []
 
         lower_text = text.lower()
@@ -879,6 +1011,7 @@ class GitleaksEngine:
         candidates: list[tuple[GitleaksFinding, str]] = []
 
         for rule in self.rules:
+            _check_deadline(deadline)
             if rule.path is not None:
                 if norm_path is None or rule.path.search(norm_path) is None:
                     continue
@@ -908,7 +1041,8 @@ class GitleaksEngine:
             needs_line = global_needs_line or any(
                 al.regex_target == "line" and bool(al.regexes) for al in rule.allowlists
             )
-            for match in rule.iter_matches(text):
+            for match in rule.iter_matches(text, lower_text=lower_text, deadline=deadline):
+                _check_deadline(deadline)
                 secret_start, secret_end = _extract_secret_span(match, rule.secret_group)
                 secret = text[secret_start:secret_end]
                 entropy = shannon_entropy(secret)
@@ -972,6 +1106,7 @@ class GitleaksEngine:
                     )
                 )
 
+        _check_deadline(deadline)
         if not candidates:
             return []
 
@@ -991,6 +1126,7 @@ class GitleaksEngine:
             suppression_by_line: dict[int, _LineSuppressionIndex] = {}
             findings = []
             for finding, secret in candidates:
+                _check_deadline(deadline)
                 if finding.rule_id == "generic-api-key" and secret:
                     line_items = non_generic_by_line.get(finding.start_line)
                     if line_items:
@@ -1005,12 +1141,18 @@ class GitleaksEngine:
         findings.sort(key=lambda item: (item.start, item.end, item.rule_id))
         return findings
 
-    def scan_rule_ids(self, text: str, *, path: str | None = None) -> list[str]:
+    def scan_rule_ids(
+        self,
+        text: str,
+        *,
+        path: str | None = None,
+        timeout_seconds: float | None = DEFAULT_SCAN_TIMEOUT_SECONDS,
+    ) -> list[str]:
         """Return unique matching rule IDs in deterministic first-seen order."""
 
         seen: set[str] = set()
         rule_ids: list[str] = []
-        for finding in self.scan_text(text, path=path):
+        for finding in self.scan_text(text, path=path, timeout_seconds=timeout_seconds):
             if finding.rule_id not in seen:
                 seen.add(finding.rule_id)
                 rule_ids.append(finding.rule_id)
@@ -1036,13 +1178,23 @@ def load_default_engine() -> GitleaksEngine:
     return GitleaksEngine.from_json_file(GITLEAKS_RULESET_PATH)
 
 
-def scan_text(text: str, *, path: str | None = None) -> list[GitleaksFinding]:
+def scan_text(
+    text: str,
+    *,
+    path: str | None = None,
+    timeout_seconds: float | None = DEFAULT_SCAN_TIMEOUT_SECONDS,
+) -> list[GitleaksFinding]:
     """Scan ``text`` using the default gitleaks v8.30.1 engine."""
 
-    return load_default_engine().scan_text(text, path=path)
+    return load_default_engine().scan_text(text, path=path, timeout_seconds=timeout_seconds)
 
 
-def scan_rule_ids(text: str, *, path: str | None = None) -> list[str]:
+def scan_rule_ids(
+    text: str,
+    *,
+    path: str | None = None,
+    timeout_seconds: float | None = DEFAULT_SCAN_TIMEOUT_SECONDS,
+) -> list[str]:
     """Return unique gitleaks rule IDs matching ``text``."""
 
-    return load_default_engine().scan_rule_ids(text, path=path)
+    return load_default_engine().scan_rule_ids(text, path=path, timeout_seconds=timeout_seconds)

@@ -560,9 +560,8 @@ def stage_write(
     )
 
     ctx = context or SourceContext()
-    source_app = normalize_source_app(
-        request.source_app if request.source_app is not None else ctx.source_app
-    )
+    # Server-only identity/authority fields: never accept overrides from request.
+    source_app = normalize_source_app(ctx.source_app)
     current_clock = now or datetime.now(UTC)
     if current_clock.tzinfo is None or current_clock.utcoffset() is None:
         raise StagingError("now must include a timezone")
@@ -584,10 +583,63 @@ def stage_write(
     if not session_key:
         session_key = f"local:{os.getpid()}:{quota_clock.strftime('%Y%m%dT%H%M%SZ')}"
 
+    ctx_for_eval = SourceContext(
+        source_app=ctx.source_app,
+        source_session=session_key,
+        source_path=ctx.source_path,
+        test_mode=ctx.test_mode,
+        actor=ctx.actor,
+        human_decision=ctx.human_decision,
+        previous_causal=ctx.previous_causal,
+        provenance=ctx.provenance,
+        validator_version=ctx.validator_version,
+        lint_version=ctx.lint_version,
+    )
+    recorded_at = current.isoformat()
+
+    def _rejected_stage_result(decision: Any) -> StageResult:
+        return StageResult(
+            staged=False,
+            rejected=True,
+            quarantined=False,
+            authority=False,
+            entry_path=decision.entry_path,
+            candidate_id=None,
+            proposal_id=None,
+            staged_path=None,
+            reason=decision.reason,
+            rule=decision.rule,
+            rules=decision.rules,
+            hint=decision.hint,
+            quarantine_reasons=(),
+            lint_flags=(),
+            source_app=decision.source_app,
+            source_session=decision.source_session,
+            source_path=decision.source_path,
+            lint_version=decision.lint_version,
+            validator_version=decision.validator_version,
+            created_at=decision.created_at,
+            recorded_at=recorded_at,
+            expires_at=None,
+        )
+
+    candidates_dir = vault_root / CANDIDATES_DIR
+    if not candidates_dir.is_symlink() and not candidates_dir.exists():
+        # Pre-evaluate without creating _candidates/ on disk so hard-rejected requests
+        # (identity override, secrets, epistemic failures) leave zero disk artifacts.
+        pre_decision = effective_gate.evaluate(
+            request,
+            context=ctx_for_eval,
+            usage=QuotaUsage(),
+            now=current,
+        )
+        if pre_decision.rejected:
+            return _rejected_stage_result(pre_decision)
+
     # Ensure _candidates is a safe plain directory before opening the file lock.
     candidates_fd = _open_dir_chain(vault_root, (CANDIDATES_DIR,), create=True)
     os.close(candidates_fd)
-    lock = FileLock(str(vault_root / CANDIDATES_DIR / _LOCK_NAME))
+    lock = FileLock(str(candidates_dir / _LOCK_NAME))
 
     with lock:
         usage, existing_titles, existing_kh_refs = _scan_vault_state(
@@ -597,17 +649,6 @@ def stage_write(
             current=quota_clock,
             exclude_proposal_id=request.proposal_id,
         )
-        # Re-inject resolved session_key if caller omitted it so gate and disk agree.
-        ctx_for_eval = SourceContext(
-            source_app=ctx.source_app,
-            source_session=session_key,
-            source_path=ctx.source_path,
-            test_mode=ctx.test_mode,
-            actor=ctx.actor,
-            human_decision=ctx.human_decision,
-            validator_version=ctx.validator_version,
-            lint_version=ctx.lint_version,
-        )
         decision = effective_gate.evaluate(
             request,
             context=ctx_for_eval,
@@ -616,32 +657,8 @@ def stage_write(
             existing_kh_refs=existing_kh_refs,
             now=current,
         )
-        recorded_at = current.isoformat()
         if decision.rejected:
-            return StageResult(
-                staged=False,
-                rejected=True,
-                quarantined=False,
-                authority=False,
-                entry_path=decision.entry_path,
-                candidate_id=None,
-                proposal_id=None,
-                staged_path=None,
-                reason=decision.reason,
-                rule=decision.rule,
-                rules=decision.rules,
-                hint=decision.hint,
-                quarantine_reasons=(),
-                lint_flags=(),
-                source_app=decision.source_app,
-                source_session=decision.source_session,
-                source_path=decision.source_path,
-                lint_version=decision.lint_version,
-                validator_version=decision.validator_version,
-                created_at=decision.created_at,
-                recorded_at=recorded_at,
-                expires_at=None,
-            )
+            return _rejected_stage_result(decision)
 
         proposal_id = str(decision.frontmatter["proposal_id"])
         if decision.quarantined:

@@ -105,17 +105,21 @@ _KNOWN_OTHER_PREFIXES = ("kh:", "mem:", "conv:")
 
 _RESERVED_EXTRA_KEYS: Final[frozenset[str]] = frozenset(
     {
+        "actor",
+        "approved",
         "authority",
         "candidate_id",
         "causal",
         "causal_record",
         "content_hash",
         "created_at",
+        "decision_ref",
         "entry_path",
         "epistemic",
         "evidence",
         "experience",
         "expires_at",
+        "human_decision",
         "kh_refs",
         "lifecycle",
         "limitations",
@@ -127,6 +131,7 @@ _RESERVED_EXTRA_KEYS: Final[frozenset[str]] = frozenset(
         "name",
         "open_question",
         "operation",
+        "previous_causal",
         "privacy",
         "proposal_id",
         "provenance",
@@ -143,6 +148,7 @@ _RESERVED_EXTRA_KEYS: Final[frozenset[str]] = frozenset(
         "tags",
         "target_ids",
         "tenant",
+        "test_mode",
         "title",
         "type",
         "valid_to",
@@ -218,6 +224,8 @@ class SourceContext:
     test_mode: bool = False
     actor: str = "agent"
     human_decision: bool = False
+    previous_causal: str | None = None
+    provenance: str | None = None
     validator_version: str = DEFAULT_VALIDATOR_VERSION
     lint_version: str = LINT_VERSION
 
@@ -231,6 +239,8 @@ class SourceContext:
         source_path: str = "",
         actor: str = "agent",
         human_decision: bool = False,
+        previous_causal: str | None = None,
+        provenance: str | None = None,
         validator_version: str = DEFAULT_VALIDATOR_VERSION,
         lint_version: str = LINT_VERSION,
     ) -> SourceContext:
@@ -244,6 +254,8 @@ class SourceContext:
             test_mode=test_flag in {"1", "true", "yes"},
             actor=actor,
             human_decision=human_decision,
+            previous_causal=previous_causal,
+            provenance=provenance,
             validator_version=validator_version,
             lint_version=lint_version,
         )
@@ -551,11 +563,27 @@ def _scan_secrets(
     *,
     raw_title: str | None,
     request: WriteRequest,
+    source_session: str = "",
+    source_path: str = "",
 ) -> tuple[str, ...]:
     candidates: list[str] = []
     if isinstance(raw_title, str) and raw_title:
         candidates.append(raw_title)
     candidates.append(request.content)
+    for field_val in (
+        request.tenant,
+        request.memory_type,
+        request.source,
+        request.operation,
+        request.valid_to,
+        request.proposal_id,
+        source_session,
+        source_path,
+    ):
+        if isinstance(field_val, str) and field_val:
+            candidates.append(field_val)
+    candidates.extend(request.limitations)
+    candidates.extend(request.target_ids)
     candidates.extend(request.evidence)
     candidates.extend(request.tags)
     candidates.extend(request.kh_refs)
@@ -779,7 +807,7 @@ class WriteGate:
         if request.proposal_id is not None and not _PROPOSAL_ID_RE.fullmatch(request.proposal_id):
             raise WriteValidationError("proposal_id must be 1-128 safe identifier characters")
         for key in request.extra:
-            if str(key) in _RESERVED_EXTRA_KEYS:
+            if str(key).strip().casefold() in _RESERVED_EXTRA_KEYS:
                 raise WriteValidationError(
                     f"extra key {key!r} would replace a server-managed frontmatter field"
                 )
@@ -787,9 +815,8 @@ class WriteGate:
         ctx = context or SourceContext()
         effective_privacy = privacy_value(request.privacy)
         resolved_privacy = effective_privacy if effective_privacy is not None else "local-private"
-        source_app = normalize_source_app(
-            request.source_app if request.source_app is not None else ctx.source_app
-        )
+        # Server-only identity/authority fields: never accept overrides from request.
+        source_app = normalize_source_app(ctx.source_app)
         created_dt = _normalize_timestamp(request.created_at or now)
         created_iso = created_dt.isoformat()
         compact_ts = created_dt.strftime("%Y%m%dT%H%M%SZ")
@@ -816,15 +843,48 @@ class WriteGate:
 
         lint_version = ctx.lint_version or self.lint_version
         validator_version = ctx.validator_version or self.validator_version
-        actor = (request.actor if request.actor is not None else ctx.actor).strip() or "agent"
-        human_decision = bool(
-            request.human_decision if request.human_decision is not None else ctx.human_decision
-        )
+        actor = (ctx.actor or "agent").strip() or "agent"
+        human_decision = bool(ctx.human_decision)
+        previous_causal = ctx.previous_causal
+        ctx_provenance = ctx.provenance
         test_mode = bool(ctx.test_mode or request.test_mode)
+
+        override_fields = tuple(
+            name
+            for name, val in (
+                ("actor", request.actor),
+                ("human_decision", request.human_decision),
+                ("previous_causal", request.previous_causal),
+                ("provenance", request.provenance),
+                ("source_app", request.source_app),
+            )
+            if val is not None
+        )
+        if override_fields:
+            return _build_rejected_decision(
+                entry_path=request.entry_path,
+                reason="request_identity_override",
+                rule="request_identity_override",
+                rules=("request_identity_override",),
+                hint=(
+                    "Client requests may not supply server-only provenance/identity fields "
+                    f"({', '.join(override_fields)}); retry without identity overrides."
+                ),
+                source_app=source_app,
+                source_session=source_session,
+                source_path=source_path,
+                lint_version=lint_version,
+                validator_version=validator_version,
+                created_at_iso=created_iso,
+            )
 
         # 1. Hard Reject: Secrets (never echo matched secret text!)
         matched_rules = _scan_secrets(
-            self.secret_scanner, raw_title=request.title, request=request
+            self.secret_scanner,
+            raw_title=request.title,
+            request=request,
+            source_session=source_session,
+            source_path=source_path,
         )
         if matched_rules:
             primary_rule = matched_rules[0]
@@ -856,8 +916,8 @@ class WriteGate:
         rendered_body, was_escaped = render_candidate_body(title, request.content)
 
         effective_source = request.source or request.entry_path
-        if request.provenance:
-            effective_provenance = request.provenance
+        if ctx_provenance:
+            effective_provenance = ctx_provenance
         elif actor == "human":
             effective_provenance = "human-authored"
         elif request.entry_path == "dream":
@@ -891,7 +951,7 @@ class WriteGate:
                 gate_values,
                 actor=actor,
                 human_decision=human_decision,
-                previous_causal=request.previous_causal,
+                previous_causal=previous_causal,
                 evidence_classes=request.evidence_classes,
             )
             for link in request.links:

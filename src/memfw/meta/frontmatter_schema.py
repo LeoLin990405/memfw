@@ -1193,8 +1193,11 @@ def validate_frontmatter_with_schema(
     if timeout_seconds <= 0:
         raise ValueError("timeout_seconds must be > 0")
 
+    path_cf = path.casefold()
     resolved_kind: FrontmatterKind = kind or (
-        "meta_rule" if any(path.startswith(prefix) for prefix in meta_prefixes) else "vault_note"
+        "meta_rule"
+        if any(path_cf.startswith(prefix.casefold()) for prefix in meta_prefixes)
+        else "vault_note"
     )
 
     metadata, parse_findings = extract_frontmatter(path, content)
@@ -1330,21 +1333,32 @@ def render_precommit_config(
     prereceive_config_path: str | Path | None = None,
     check_jsonschema_rev: str = "0.39.0",
     vault_note_schema_path: str | Path = (
-        "src/memfw/meta/schemas/vault_note_frontmatter.schema.json"
+        "/etc/memfw/schemas/vault_note_frontmatter.schema.json"
     ),
     meta_rule_schema_path: str | Path = (
-        "src/memfw/meta/schemas/meta_rule_frontmatter.schema.json"
+        "/etc/memfw/schemas/meta_rule_frontmatter.schema.json"
     ),
 ) -> str:
     """Render a standard ``.pre-commit-config.yaml`` combining check-jsonschema and memfw."""
 
+    vault_schema_p = Path(vault_note_schema_path)
+    meta_schema_p = Path(meta_rule_schema_path)
+    if not vault_schema_p.is_absolute() or not meta_schema_p.is_absolute():
+        raise ValueError(
+            "vault_note_schema_path and meta_rule_schema_path must be absolute paths"
+        )
+    if prereceive_config_path is not None and not Path(prereceive_config_path).is_absolute():
+        raise ValueError("prereceive_config_path must be an absolute path")
+
     memfw_entry_parts = [
         shlex.quote(str(python_executable)),
+        "-I",
         "-m",
         "memfw.meta.frontmatter_schema",
     ]
     if prereceive_config_path is not None:
         memfw_entry_parts.extend(["--config", shlex.quote(str(prereceive_config_path))])
+    memfw_entry_parts.append("--")
 
     payload = {
         "repos": [
@@ -1356,13 +1370,13 @@ def render_precommit_config(
                         "id": "check-jsonschema",
                         "name": "Validate structured meta frontmatter exports",
                         "files": r"^meta/.*\.(json|ya?ml)$",
-                        "args": ["--schemafile", str(meta_rule_schema_path)],
+                        "args": ["--schemafile", str(meta_schema_p)],
                     },
                     {
                         "id": "check-jsonschema",
                         "name": "Validate structured vault note exports",
                         "files": r"^files/.*\.(json|ya?ml)$",
-                        "args": ["--schemafile", str(vault_note_schema_path)],
+                        "args": ["--schemafile", str(vault_schema_p)],
                     },
                 ],
             },
@@ -1569,6 +1583,21 @@ def _find_symlink_in_index(wt: Path, *, env: Mapping[str, str], timeout: float) 
     return None
 
 
+class _UnsafePrecommitPathError(ValueError):
+    """Raised when a pushed tree contains a leading-dash path unsafe for CLI argv."""
+
+    def __init__(self, path: str) -> None:
+        super().__init__(path)
+        self.path = path
+
+
+def _find_leading_dash_path(paths: Sequence[str]) -> str | None:
+    for item in paths:
+        if item.startswith("-"):
+            return item
+    return None
+
+
 def _list_wt_files(wt: Path, *, env: Mapping[str, str], timeout: float) -> list[str]:
     proc = _run_git_in_dir(wt, "ls-files", "-z", env=env, timeout=timeout)
     if proc.returncode != 0:
@@ -1589,7 +1618,8 @@ def _precommit_selection_args(
 ) -> list[str] | None:
     """Return CLI target flags (``--from-ref/--to-ref``, ``--files``, or ``--all-files``).
 
-    Returns ``None`` when no files exist to validate (e.g., deletion-only force push).
+    Returns ``None`` when no files exist to validate (e.g., deletion-only force push),
+    and raises ``_UnsafePrecommitPathError`` when any candidate file starts with ``-``.
     """
 
     from_ref: str | None
@@ -1608,10 +1638,6 @@ def _precommit_selection_args(
         mb_proc = _run_git_in_dir(
             wt, "merge-base", from_ref, new_oid, env=wt_env, timeout=timeout
         )
-        if mb_proc.returncode == 0 and mb_proc.stdout.strip():
-            return ["--from-ref", from_ref, "--to-ref", new_oid]
-
-        # No merge-base (e.g. non-fast-forward unrelated force-push): diff changed files directly.
         diff_proc = _run_git_in_dir(
             wt,
             "diff",
@@ -1620,6 +1646,7 @@ def _precommit_selection_args(
             "-z",
             from_ref,
             new_oid,
+            "--",
             env=wt_env,
             timeout=timeout,
         )
@@ -1630,11 +1657,21 @@ def _precommit_selection_args(
             for rel in diff_proc.stdout.split("\x00")
             if rel and (wt / rel).is_file()
         ]
+        bad_changed = _find_leading_dash_path(changed)
+        if bad_changed is not None:
+            raise _UnsafePrecommitPathError(bad_changed)
+        if mb_proc.returncode == 0 and mb_proc.stdout.strip():
+            return ["--from-ref", from_ref, "--to-ref", new_oid]
+
+        # No merge-base (e.g. non-fast-forward unrelated force-push): diff changed files directly.
         if not changed:
             return None
         return ["--files", *changed] if len(changed) <= 500 else ["--all-files"]
 
     tracked = _list_wt_files(wt, env=wt_env, timeout=timeout)
+    bad_tracked = _find_leading_dash_path(tracked)
+    if bad_tracked is not None:
+        raise _UnsafePrecommitPathError(bad_tracked)
     if not tracked:
         return ["--all-files"]
     return ["--files", *tracked] if len(tracked) <= 500 else ["--all-files"]
@@ -1782,16 +1819,43 @@ def run_precommit_on_refs(
                         f"git {' '.join(git_args)} failed (rc={step.returncode})"
                     )
 
-            target_args = _precommit_selection_args(
-                wt,
-                resolved_git_dir,
-                old_oid,
-                new_oid,
-                bare_env=bare_env,
-                wt_env=wt_env,
-                timeout=timeout_seconds,
-                refname=refname,
-            )
+            if _path_under_dir(str(resolved_cfg), wt.resolve()):
+                return [
+                    CheckFinding(
+                        code="precommit_config_missing",
+                        severity="error",
+                        path=cfg_label,
+                        rule="pre-commit",
+                        message=(
+                            "pre-commit config must not reside inside the pushed worktree."
+                        ),
+                    )
+                ]
+
+            try:
+                target_args = _precommit_selection_args(
+                    wt,
+                    resolved_git_dir,
+                    old_oid,
+                    new_oid,
+                    bare_env=bare_env,
+                    wt_env=wt_env,
+                    timeout=timeout_seconds,
+                    refname=refname,
+                )
+            except _UnsafePrecommitPathError as unsafe_exc:
+                return [
+                    CheckFinding(
+                        code="precommit_unsafe_path",
+                        severity="error",
+                        path=unsafe_exc.path,
+                        rule="pre-commit",
+                        message=(
+                            f"Path starting with '-' ('{unsafe_exc.path}') rejected before "
+                            "pre-commit execution."
+                        ),
+                    )
+                ]
             if target_args is None:
                 return []
 
@@ -1864,9 +1928,20 @@ def _resolve_cli_bin(raw_bin: str, *, base_dir: Path) -> str:
     return raw_bin
 
 
+def _executable_inside_dir(raw_bin: str, *, base_dir: Path) -> bool:
+    resolved_exe = _resolve_executable(raw_bin)
+    if resolved_exe is not None and _path_under_dir(resolved_exe, base_dir):
+        return True
+    if "/" in raw_bin or "\\" in raw_bin or os.sep in raw_bin:
+        return _path_under_dir(raw_bin, base_dir)
+    return False
+
+
 def _is_safe_cwd_regular_file(
     raw_path: str, *, cwd_resolved: Path
 ) -> tuple[bool, Path | None, str]:
+    if not raw_path or raw_path.startswith("-") or "\x00" in raw_path:
+        return False, None, "input path must not be empty, start with '-', or contain NUL"
     file_path = Path(raw_path)
     if file_path.is_symlink():
         return False, None, "input path must not be a symlink"
@@ -1930,11 +2005,18 @@ def main(argv: Sequence[str] | None = None) -> int:
     check_bin = "check-jsonschema"
     meta_prefixes: tuple[str, ...] = ("meta/",)
     required_keys: tuple[str, ...] = ("id", "title")
+    cwd_resolved = Path.cwd().resolve()
     if args.config is not None:
         cfg_path = args.config
         if cfg_path.is_symlink() or not cfg_path.is_file():
             sys.stderr.write(
                 f"[frontmatter_config_error] {cfg_path}: config does not exist or is unsafe.\n"
+            )
+            return 1
+        if _path_under_dir(str(cfg_path), cwd_resolved):
+            sys.stderr.write(
+                f"[frontmatter_config_error] {cfg_path}: config must not reside inside "
+                "the working directory.\n"
             )
             return 1
         try:
@@ -1966,6 +2048,12 @@ def main(argv: Sequence[str] | None = None) -> int:
             check_bin = _resolve_cli_bin(
                 str(loaded["check_jsonschema_bin"]), base_dir=cfg_path.resolve().parent
             )
+            if _executable_inside_dir(check_bin, base_dir=cwd_resolved):
+                sys.stderr.write(
+                    f"[frontmatter_config_error] {cfg_path}: check_jsonschema_bin must not "
+                    "reside inside the working directory.\n"
+                )
+                return 1
         if "protected_prefixes" in loaded:
             raw_prefixes = loaded["protected_prefixes"]
             if not isinstance(raw_prefixes, list):
@@ -1987,13 +2075,24 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.backend is not None:
         backend = args.backend
     if args.check_jsonschema_bin is not None:
-        check_bin = str(args.check_jsonschema_bin)
+        check_bin = _resolve_cli_bin(str(args.check_jsonschema_bin), base_dir=cwd_resolved)
+        if _executable_inside_dir(check_bin, base_dir=cwd_resolved):
+            sys.stderr.write(
+                "[frontmatter_config_error] --check-jsonschema-bin must not reside inside "
+                "the working directory.\n"
+            )
+            return 1
+    if _executable_inside_dir(check_bin, base_dir=cwd_resolved):
+        sys.stderr.write(
+            "[frontmatter_config_error] check-jsonschema executable must not reside inside "
+            "the working directory.\n"
+        )
+        return 1
     if args.meta_prefixes:
         meta_prefixes = tuple(args.meta_prefixes)
     if args.required_keys:
         required_keys = tuple(args.required_keys)
 
-    cwd_resolved = Path.cwd().resolve()
     has_error = False
     for raw_path in args.files:
         ok_path, resolved_file, reason = _is_safe_cwd_regular_file(

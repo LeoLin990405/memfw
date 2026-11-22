@@ -592,12 +592,31 @@ def _assert_synthetic_output_dir(output_dir: str | Path) -> Path:
                 code="unsafe_path",
             )
 
-    home_candidates: list[Path] = [Path.home()]
-    os_home = Path(os.path.abspath(os.path.expanduser("~")))
-    if not _is_same_or_under(os_home, home_candidates[0]) or not _is_same_or_under(
-        home_candidates[0], os_home
-    ):
-        home_candidates.append(os_home)
+    home_candidates: list[Path] = []
+    seen_home_forms: set[str] = set()
+
+    def _add_home(candidate: Path) -> None:
+        forms = _path_forms(candidate)
+        if any(form in seen_home_forms for form in forms):
+            return
+        seen_home_forms.update(forms)
+        home_candidates.append(candidate)
+
+    _add_home(Path.home())
+    _add_home(Path(os.path.abspath(os.path.expanduser("~"))))
+    try:
+        import pwd
+
+        _add_home(Path(os.path.abspath(pwd.getpwuid(os.getuid()).pw_dir)))
+    except (ImportError, AttributeError, KeyError, OSError):
+        pass
+
+    text = str(output_dir).strip()
+    if text.startswith("~"):
+        tilde_prefix = text.split("/", 1)[0].split("\\", 1)[0]
+        expanded_home = os.path.expanduser(tilde_prefix)
+        if not expanded_home.startswith("~"):
+            _add_home(Path(os.path.abspath(expanded_home)))
 
     for home in home_candidates:
         for cand_form in _path_forms(resolved):

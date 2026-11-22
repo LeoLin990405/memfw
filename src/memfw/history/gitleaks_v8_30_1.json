@@ -4,6 +4,9 @@
   "copyright": "Copyright (c) 2019 Zachary Rice",
   "license_file": "licenses/gitleaks-LICENSE",
   "source_toml_sha256": "0ceeb4f9c567f9f80ee05e8e37eeba4646df809f69c736a64d5b8b1398eb3e4c",
+  "security_patches": [
+    "global allowlist regex '(?i)^true|false|null$' grouped as '(?i)^(?:true|false|null)$' so tokens containing substring 'false' are not allowlisted"
+  ],
   "title": "gitleaks config",
   "min_version": "v8.25.0",
   "allowlist": {
@@ -36,7 +39,7 @@
       "(?:^|/)\\.git$"
     ],
     "regexes": [
-      "(?i)^true|false|null$",
+      "(?i)^(?:true|false|null)$",
       "^(?i:a+|b+|c+|d+|e+|f+|g+|h+|i+|j+|k+|l+|m+|n+|o+|p+|q+|r+|s+|t+|u+|v+|w+|x+|y+|z+|\\*+|\\.+)$",
       "^\\$(?:\\d+|{\\d+})$",
       "^\\$(?:[A-Z_]+|[a-z_]+)$",

@@ -430,8 +430,17 @@ and never replace explicit links.
 - **Secret rulesets (`memfw.history.gitleaks_engine` and `memfw.history.second_pass_scan`):**
   `src/memfw/history/gitleaks_engine.py` evaluates the normalized gitleaks
   v8.30.1 default ruleset (`src/memfw/history/gitleaks_v8_30_1.json`, 222 rules)
-  in pure Python with zero external `gitleaks` calls. Upstream MIT attribution
-  and full license text are in `NOTICE` and `licenses/gitleaks-LICENSE`
-  (included in wheels at `memfw/licenses/gitleaks-LICENSE`). Optional
-  second-pass line scanning via `detect-secrets` fails closed when the package
-  is not installed and is not bundled with `memfw`.
+  in pure Python with zero external `gitleaks` calls and a fail-closed per-call
+  timeout budget (`GitleaksTimeoutError`). Upstream MIT attribution and full
+  license text are in `NOTICE` and `licenses/gitleaks-LICENSE` (included in
+  wheels at `memfw/licenses/gitleaks-LICENSE`). Intentional security divergence
+  from upstream v8.30.1: the global allowlist regex is grouped as
+  `(?i)\A(?:true|false|null)\Z` (upstream `(?i)^true|false|null$` matches any
+  token containing substring `false`), and nested lazy prefix quantifiers are
+  flattened + keyword-windowed at load time to eliminate backtracking CPU DoS.
+  Callers scanning conversation text or candidate payloads must omit `path`
+  (`path=None`), because `path` allowlists (`*.png`, `node_modules/`, etc.) are
+  for trusted repository paths only. Optional second-pass line scanning via
+  `detect-secrets` whitelists recognized detector types (unknown names map to
+  `unknown_detector`), fails closed when unavailable, and is not bundled with
+  `memfw`.

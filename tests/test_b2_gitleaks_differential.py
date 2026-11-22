@@ -1265,7 +1265,7 @@ def test_differential_all_222_rules_positive_and_negative(tmp_path: Path) -> Non
         ),
         "neg_global_rx0_true/case.txt": (
             _kv("custom_service_api_key", "trueX9k2mP7qR4vW8nZ3jL") + "\n",
-            "global-regex-true",
+            "security-patch-global-regex-true",
         ),
         "neg_gcp_allowlist/case.txt": (
             "AIzaSy" + "abcdefghijklmnopqrstuvwxyz1234567\n",
@@ -1294,6 +1294,14 @@ def test_differential_all_222_rules_positive_and_negative(tmp_path: Path) -> Non
                 mismatches.append(
                     f"{rel}: expected={expected_rule}, "
                     f"engine={sorted(engine_rules)}, gitleaks={sorted(actual_rules)}"
+                )
+        elif case_kind == "security-patch-global-regex-true":
+            # M1 security patch grouped `(?i)^(?:true|false|null)$` (upstream gitleaks has the
+            # ungrouped `^true|false|null$` precedence bug and misses tokens starting with `true`).
+            if actual_rules or engine_rules != {"generic-api-key"}:
+                mismatches.append(
+                    f"{rel} ({case_kind}): expected engine=['generic-api-key'], gitleaks=[], "
+                    f"got engine={sorted(engine_rules)}, gitleaks={sorted(actual_rules)}"
                 )
         else:
             if engine_rules != actual_rules or engine_rules:
@@ -1513,34 +1521,82 @@ def test_curl_redos_linear_performance_and_multiline_differential(tmp_path: Path
     engine = load_default_engine()
     curl_cmd = "cu" + "rl"
     token_cr = _cycle(_ALPHA_MIX, 24, 1)
-    adversarial_inputs = [
-        f"{curl_cmd} " * 200_000,
-        (' -H "Authorization: Bearer aaaaaaaa"' * 28_000) + f" {curl_cmd}",
-        curl_cmd + (' -H "Authorization: Bearer aaaaaaaa"' * 28_000),
-        f'{curl_cmd} -H "Authorization: Bearer aaaaaaaa" ' * 20_000,
-        (" -u aaaa:bbbb" * 80_000) + f" {curl_cmd}",
-        f"{curl_cmd} -u aaaa:bbbb\n" * 55_000,
-        # Round-5 lethal CR ReDoS patterns (must complete cleanly in linear time):
-        curl_cmd + ("\r" * 40) + ' -H "Authorization: no"',
-        curl_cmd + ("\r" * 40) + ' -u "nope',
-        curl_cmd + ("\r" * 35) + ' -H "Authorization: Bearer [REDACTED:bearer]"',
-        curl_cmd + ("\r\r " * 30) + ' -H "Authorization: no"',
-        f'{curl_cmd}\n -u "ops1:{token_cr}"\n' + ("\r\r " * 10_000) + '\n -u "nope',
-        curl_cmd + ("\r" * 200_000) + ' -H "Authorization: no"',
-        ('-u "abc ' * 20_000) + ':xyz"',
+    adversarial_pairs: list[tuple[str, str]] = [
+        (f"{curl_cmd} " * 100_000, f"{curl_cmd} " * 200_000),
+        (
+            (' -H "Authorization: Bearer aaaaaaaa"' * 14_000) + f" {curl_cmd}",
+            (' -H "Authorization: Bearer aaaaaaaa"' * 28_000) + f" {curl_cmd}",
+        ),
+        (
+            curl_cmd + (' -H "Authorization: Bearer aaaaaaaa"' * 14_000),
+            curl_cmd + (' -H "Authorization: Bearer aaaaaaaa"' * 28_000),
+        ),
+        (
+            f'{curl_cmd} -H "Authorization: Bearer aaaaaaaa" ' * 10_000,
+            f'{curl_cmd} -H "Authorization: Bearer aaaaaaaa" ' * 20_000,
+        ),
+        (
+            (" -u aaaa:bbbb" * 40_000) + f" {curl_cmd}",
+            (" -u aaaa:bbbb" * 80_000) + f" {curl_cmd}",
+        ),
+        (
+            f"{curl_cmd} -u aaaa:bbbb\n" * 27_500,
+            f"{curl_cmd} -u aaaa:bbbb\n" * 55_000,
+        ),
+        (
+            curl_cmd + ("\r" * 40) + ' -H "Authorization: no"',
+            curl_cmd + ("\r" * 80) + ' -H "Authorization: no"',
+        ),
+        (
+            curl_cmd + ("\r" * 40) + ' -u "nope',
+            curl_cmd + ("\r" * 80) + ' -u "nope',
+        ),
+        (
+            curl_cmd + ("\r" * 35) + ' -H "Authorization: Bearer [REDACTED:bearer]"',
+            curl_cmd + ("\r" * 70) + ' -H "Authorization: Bearer [REDACTED:bearer]"',
+        ),
+        (
+            curl_cmd + ("\r\r " * 30) + ' -H "Authorization: no"',
+            curl_cmd + ("\r\r " * 60) + ' -H "Authorization: no"',
+        ),
+        (
+            f'{curl_cmd}\n -u "ops1:{token_cr}"\n' + ("\r\r " * 5_000) + '\n -u "nope',
+            f'{curl_cmd}\n -u "ops1:{token_cr}"\n' + ("\r\r " * 10_000) + '\n -u "nope',
+        ),
+        (
+            curl_cmd + ("\r" * 100_000) + ' -H "Authorization: no"',
+            curl_cmd + ("\r" * 200_000) + ' -H "Authorization: no"',
+        ),
+        (
+            ('-u "abc ' * 10_000) + ':xyz"',
+            ('-u "abc ' * 20_000) + ':xyz"',
+        ),
     ]
-    for payload in adversarial_inputs:
+    for half_payload, full_payload in adversarial_pairs:
         t0 = time.perf_counter()
-        _ = engine.scan_text(payload)
-        elapsed = time.perf_counter() - t0
-        assert elapsed < 0.5, f"curl scan too slow ({elapsed:.3f}s) for len={len(payload)}"
+        _ = engine.scan_text(half_payload)
+        elapsed_half = time.perf_counter() - t0
+        t1 = time.perf_counter()
+        _ = engine.scan_text(full_payload)
+        elapsed_full = time.perf_counter() - t1
+        assert elapsed_full <= max(elapsed_half * 2.5, 0.05), (
+            f"curl non-linear scaling: half={elapsed_half:.4f}s, "
+            f"full={elapsed_full:.4f}s (len={len(full_payload)})"
+        )
 
+    cr_match_half = (
+        f"{curl_cmd}" + ("\r\r " * 15) + f'\n1\n2\n3\n4\n -H "Authorization: Bearer {token_cr}"'
+    )
     cr_match_sample = (
         f"{curl_cmd}" + ("\r\r " * 30) + f'\n1\n2\n3\n4\n -H "Authorization: Bearer {token_cr}"'
     )
     t0 = time.perf_counter()
+    assert [f.rule_id for f in engine.scan_text(cr_match_half)] == ["curl-auth-header"]
+    cr_half = time.perf_counter() - t0
+    t1 = time.perf_counter()
     cr_findings = engine.scan_text(cr_match_sample)
-    assert time.perf_counter() - t0 < 0.5
+    cr_full = time.perf_counter() - t1
+    assert cr_full <= max(cr_half * 2.5, 0.05)
     assert [f.rule_id for f in cr_findings] == ["curl-auth-header"]
 
     if not GITLEAKS_BIN.is_file():
@@ -1798,6 +1854,10 @@ def test_scan_text_large_input_linear_performance_and_stopword_trie_equiv() -> N
     aws_token = aws_prefix + "Q7R4V6N3J5L2B7D3"
     ada_prefix = "adafruit_" + "key="
     ada_same = ada_prefix + _cycle(_ALPHA_MIX, 32, 0) + " "
+    ada_unique_half = "".join(
+        ada_prefix + f"{idx:08x}" + _cycle(_ALPHA_MIX, 24, idx % 17) + " "
+        for idx in range(8_000)
+    )
     ada_unique = "".join(
         ada_prefix + f"{idx:08x}" + _cycle(_ALPHA_MIX, 24, idx % 17) + " "
         for idx in range(16_000)
@@ -1805,36 +1865,51 @@ def test_scan_text_large_input_linear_performance_and_stopword_trie_equiv() -> N
     curl_cmd = "cu" + "rl"
 
     cases = [
-        ("40k_aws", (aws_token + " ") * 40_000, engine.scan_text, 40_000),
-        ("16k_ada_same", ada_same * 16_000, engine.scan_text, 16_000),
-        ("16k_ada_unique", ada_unique, engine.scan_text, 16_000),
+        (
+            "40k_aws",
+            (aws_token + " ") * 20_000,
+            (aws_token + " ") * 40_000,
+            engine.scan_text,
+            40_000,
+        ),
+        ("16k_ada_same", ada_same * 8_000, ada_same * 16_000, engine.scan_text, 16_000),
+        ("16k_ada_unique", ada_unique_half, ada_unique, engine.scan_text, 16_000),
         (
             "24k_redacted_24k_aws",
+            ("[REDACTED:secret] " * 12_000) + ((aws_token + " ") * 12_000),
             ("[REDACTED:secret] " * 24_000) + ((aws_token + " ") * 24_000),
             scan_with_gitleaks,
             24_000,
         ),
         (
             "40k_curl_accept",
+            (curl_cmd + " -H 'Accept: application/json' https://example.test\n") * 20_000,
             (curl_cmd + " -H 'Accept: application/json' https://example.test\n") * 40_000,
             engine.scan_text,
             0,
         ),
         (
             "40k_curl_user",
+            (curl_cmd + " -u foo:bar https://example.test\n") * 20_000,
             (curl_cmd + " -u foo:bar https://example.test\n") * 40_000,
             engine.scan_text,
             40_000,
         ),
     ]
-    for label, payload, runner, expected_count in cases:
+    for label, half_payload, payload, runner, expected_count in cases:
         t0 = time.perf_counter()
+        half_findings = runner(half_payload)
+        elapsed_half = time.perf_counter() - t0
+        assert len(half_findings) == expected_count // 2
+        t1 = time.perf_counter()
         findings = runner(payload)
-        elapsed = time.perf_counter() - t0
+        elapsed = time.perf_counter() - t1
         assert len(findings) == expected_count, (label, len(findings), expected_count)
         if label in {"16k_ada_same", "16k_ada_unique"}:
             assert all(f.rule_id == "adafruit-api-key" for f in findings)
-        assert elapsed < 1.0, f"{label} took {elapsed:.4f}s (expected < 1.0s)"
+        assert elapsed <= max(elapsed_half * 2.5, 0.05), (
+            f"{label} non-linear scaling: half={elapsed_half:.4f}s, full={elapsed:.4f}s"
+        )
 
     # Verify >64 unique secrets on one line suppress disjoint substring generic-api-key identically.
     ada_tokens_65 = [
@@ -1850,13 +1925,24 @@ def test_scan_text_large_input_linear_performance_and_stopword_trie_equiv() -> N
     assert "generic-api-key" not in {f.rule_id for f in disjoint_findings}
 
     # Same-line disjoint substring suppression with >64 unique + generic miss must stay linear.
+    ada_disjoint_half = (
+        ada_unique_half
+        + f" custom_api_key={_cycle(_ALPHA_MIX, 26, 2)}zzzz " * 250
+    )
     ada_disjoint_many = (
         ada_unique
         + f" custom_api_key={_cycle(_ALPHA_MIX, 26, 2)}zzzz " * 500
     )
     t0 = time.perf_counter()
+    half_many = engine.scan_text(ada_disjoint_half)
+    elapsed_half = time.perf_counter() - t0
+    assert sum(1 for f in half_many if f.rule_id == "adafruit-api-key") == 8_000
+    t1 = time.perf_counter()
     many_findings = engine.scan_text(ada_disjoint_many)
-    assert time.perf_counter() - t0 < 1.0
+    elapsed_full = time.perf_counter() - t1
+    assert elapsed_full <= max(elapsed_half * 2.5, 0.05), (
+        f"ada_disjoint_many non-linear scaling: half={elapsed_half:.4f}s, full={elapsed_full:.4f}s"
+    )
     assert sum(1 for f in many_findings if f.rule_id == "adafruit-api-key") == 16_000
     assert sum(1 for f in many_findings if f.rule_id == "generic-api-key") == 500
 

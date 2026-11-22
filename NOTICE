@@ -22,7 +22,13 @@ This distribution includes ruleset data derived from gitleaks:
   Licensed under the MIT License (full text in licenses/gitleaks-LICENSE)
 
   src/memfw/history/gitleaks_v8_30_1.json is derived from the gitleaks v8.30.1
-  default ruleset.
+  default ruleset. Local security modifications from upstream v8.30.1:
+  (1) global allowlist regex `(?i)^true|false|null$` is grouped as
+  `(?i)^(?:true|false|null)$` (matching `(?i)\A(?:true|false|null)\Z` in
+  Python) so secrets containing the substring `false` are not allowlisted; and
+  (2) nested bounded lazy prefixes in five rules (`okta-access-token`,
+  `cisco-meraki-api-key`, `cohere-api-token`, `privateai-api-token`,
+  `sumologic-access-id`) are flattened at load time with per-call timeouts.
 
 Optional external CLI integrations (such as rulesync) are invoked only as
 external user-installed CLI tools and are not bundled or redistributed with

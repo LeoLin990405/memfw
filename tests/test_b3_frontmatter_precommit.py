@@ -713,10 +713,12 @@ def test_render_precommit_config_and_cli_hook(
     assert "check-jsonschema" in hook_ids
     assert "memfw-frontmatter-schema" in hook_ids
 
-    monkeypatch.chdir(tmp_path)
-    good_file = tmp_path / "good.md"
+    work_dir = tmp_path / "work"
+    work_dir.mkdir()
+    monkeypatch.chdir(work_dir)
+    good_file = work_dir / "good.md"
     good_file.write_text(_valid_note_md(), encoding="utf-8")
-    bad_file = tmp_path / "bad.md"
+    bad_file = work_dir / "bad.md"
     bad_file.write_text("---\nid: only-id\n---\n", encoding="utf-8")
 
     assert schema_cli_main(["--backend", "builtin", "good.md"]) == 0
@@ -734,7 +736,7 @@ def test_render_precommit_config_and_cli_hook(
     assert schema_cli_main(["--config", str(bad_backend_cfg), "good.md"]) == 1
     assert "frontmatter_config_error" in capsys.readouterr().err
 
-    # check_jsonschema_bin relative to config parent resolves properly
+    # check_jsonschema_bin relative to config parent (outside cwd) resolves properly
     rel_cfg_dir = tmp_path / "cfgdir"
     rel_cfg_dir.mkdir()
     rel_shim = _write_executable_script(
@@ -760,14 +762,14 @@ print(json.dumps({{"status": "ok", "errors": [], "parse_errors": []}}))
     assert schema_cli_main(["--backend", "builtin", "does-not-exist.md"]) == 1
     assert "frontmatter_unsafe_path" in capsys.readouterr().err
 
-    link_md = tmp_path / "link.md"
+    link_md = work_dir / "link.md"
     link_md.symlink_to(good_file)
     assert schema_cli_main(["--backend", "builtin", "link.md"]) == 1
     assert "frontmatter_unsafe_path" in capsys.readouterr().err
 
-    sub_dir = tmp_path / "sub"
+    sub_dir = work_dir / "sub"
     sub_dir.mkdir()
-    outside = tmp_path / "outside.md"
+    outside = work_dir / "outside.md"
     outside.write_text(_valid_note_md(), encoding="utf-8")
     monkeypatch.chdir(sub_dir)
     assert schema_cli_main(["--backend", "builtin", "../outside.md"]) == 1

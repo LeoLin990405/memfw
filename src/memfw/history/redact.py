@@ -42,7 +42,7 @@ from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from typing import Any
 
-from .gitleaks_engine import GitleaksFinding
+from .gitleaks_engine import DEFAULT_SCAN_TIMEOUT_SECONDS, GitleaksFinding
 from .gitleaks_engine import scan_text as _gitleaks_scan_text
 from .second_pass_scan import LineScanner, scan_lines_with_detect_secrets
 
@@ -684,9 +684,12 @@ def _span_is_masked(
 
 
 def _scan_gitleaks_normalized(
-    view: str, *, path: str | None = None
+    view: str,
+    *,
+    path: str | None = None,
+    timeout_seconds: float | None = DEFAULT_SCAN_TIMEOUT_SECONDS,
 ) -> list[GitleaksFinding]:
-    findings = _gitleaks_scan_text(view, path=path)
+    findings = _gitleaks_scan_text(view, path=path, timeout_seconds=timeout_seconds)
     if not findings or "[REDACTED" not in view:
         return findings
     masks = [(match.start(), match.end()) for match in _STRICT_REDACTED_MASK.finditer(view)]
@@ -701,8 +704,13 @@ def _scan_gitleaks_normalized(
     ]
 
 
-def _gitleaks_spans(value: str, *, path: str | None = None) -> list[tuple[int, int, str]]:
-    findings = _scan_gitleaks_normalized(value, path=path)
+def _gitleaks_spans(
+    value: str,
+    *,
+    path: str | None = None,
+    timeout_seconds: float | None = DEFAULT_SCAN_TIMEOUT_SECONDS,
+) -> list[tuple[int, int, str]]:
+    findings = _scan_gitleaks_normalized(value, path=path, timeout_seconds=timeout_seconds)
     if not findings:
         return []
     spans: list[tuple[int, int, str]] = []
@@ -722,18 +730,37 @@ def _gitleaks_spans(value: str, *, path: str | None = None) -> list[tuple[int, i
     return spans
 
 
-def scan_with_gitleaks(text: str, *, path: str | None = None) -> list[GitleaksFinding]:
-    """Return gitleaks v8.30.1 metadata findings on the normalised view (never raw secrets)."""
+def scan_with_gitleaks(
+    text: str,
+    *,
+    path: str | None = None,
+    timeout_seconds: float | None = DEFAULT_SCAN_TIMEOUT_SECONDS,
+) -> list[GitleaksFinding]:
+    """Return gitleaks v8.30.1 metadata findings on the normalised view (never raw secrets).
 
-    return _scan_gitleaks_normalized(normalize(text), path=path)
+    Never pass untrusted attachment filenames as ``path`` when scanning conversation text
+    (gitleaks path allowlists such as ``*.png`` or ``node_modules/`` disable scanning).
+    """
+
+    return _scan_gitleaks_normalized(
+        normalize(text), path=path, timeout_seconds=timeout_seconds
+    )
 
 
-def scan_mature(text: str, *, path: str | None = None) -> list[Finding]:
-    """Return combined builtin ``scan`` and gitleaks v8.30.1 findings (never raw secrets)."""
+def scan_mature(
+    text: str,
+    *,
+    path: str | None = None,
+    timeout_seconds: float | None = DEFAULT_SCAN_TIMEOUT_SECONDS,
+) -> list[Finding]:
+    """Return combined builtin ``scan`` and gitleaks v8.30.1 findings (never raw secrets).
+
+    Never pass ``path`` when scanning conversation text or untrusted attachment names.
+    """
 
     view = normalize(text)
     findings = _findings(view)
-    for item in _scan_gitleaks_normalized(view, path=path):
+    for item in _scan_gitleaks_normalized(view, path=path, timeout_seconds=timeout_seconds):
         findings.append(Finding(item.rule_id, item.start, item.end))
     findings.sort(key=lambda entry: (entry.start, entry.end, entry.kind))
     return findings
@@ -745,11 +772,15 @@ def redact_mature(
     path: str | None = None,
     redact_hostnames: bool = False,
     hostnames: Iterable[str] = (),
+    timeout_seconds: float | None = DEFAULT_SCAN_TIMEOUT_SECONDS,
 ) -> str:
-    """Mask builtin secrets, gitleaks v8.30.1 findings, and personal data. Idempotent."""
+    """Mask builtin secrets, gitleaks v8.30.1 findings, and personal data. Idempotent.
+
+    Never pass ``path`` for conversation text; ``path`` is only for trusted repo file paths.
+    """
 
     def gitleaks_finder(value: str) -> list[tuple[int, int, str]]:
-        return _gitleaks_spans(value, path=path)
+        return _gitleaks_spans(value, path=path, timeout_seconds=timeout_seconds)
 
     finders: tuple[Callable[[str], list[tuple[int, int, str]]], ...] = (
         _secret_spans,
@@ -769,8 +800,12 @@ def make_mature_secret_scanner(
     include_detect_secrets: bool = False,
     line_scanner: LineScanner | None = None,
     path: str | None = None,
+    timeout_seconds: float | None = DEFAULT_SCAN_TIMEOUT_SECONDS,
 ) -> Callable[[str], list[str]]:
-    """Build a ``SecretScanner`` returning unique matched rule IDs (never raw secrets)."""
+    """Build a ``SecretScanner`` returning unique matched rule IDs (never raw secrets).
+
+    Leave ``path=None`` when scanning conversation transcripts or write-gate candidates.
+    """
 
     def _scan(text: str) -> list[str]:
         rule_ids: list[str] = []
@@ -787,7 +822,9 @@ def make_mature_secret_scanner(
             for finding in _findings(view):
                 add_rule(finding.kind)
         if include_gitleaks:
-            for gl_finding in _scan_gitleaks_normalized(view, path=path):
+            for gl_finding in _scan_gitleaks_normalized(
+                view, path=path, timeout_seconds=timeout_seconds
+            ):
                 add_rule(gl_finding.rule_id)
         if include_detect_secrets:
             second = scan_lines_with_detect_secrets(text, line_scanner=line_scanner)

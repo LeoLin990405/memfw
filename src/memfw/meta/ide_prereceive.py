@@ -1162,13 +1162,15 @@ def _read_commit_infos(
 class _ApprovalManifest:
     approved_decisions: frozenset[str]
     approved_commits: frozenset[str]
-    decision_scopes: Mapping[str, tuple[tuple[str, ...] | None, str | None]]
+    decision_scopes: Mapping[
+        str, tuple[tuple[str, ...] | None, str | None, frozenset[str] | None]
+    ]
 
 
 def _load_approval_manifest(config: PreReceiveConfig) -> _ApprovalManifest:
     decisions: set[str] = set(config.approved_decision_refs)
     commits: set[str] = set(config.approved_commits)
-    scopes: dict[str, tuple[tuple[str, ...] | None, str | None]] = {}
+    scopes: dict[str, tuple[tuple[str, ...] | None, str | None, frozenset[str] | None]] = {}
 
     if config.approval_manifest_path is not None and config.approval_manifest_path.is_file():
         data = json.loads(config.approval_manifest_path.read_text(encoding="utf-8"))
@@ -1196,7 +1198,13 @@ def _load_approval_manifest(config: PreReceiveConfig) -> _ApprovalManifest:
                     refname_val = (
                         str(meta["refname"]) if meta.get("refname") is not None else None
                     )
-                    scopes[dec_str] = (paths_tuple, refname_val)
+                    raw_dec_commits = meta.get("commits")
+                    commits_set = (
+                        frozenset(str(c) for c in raw_dec_commits if str(c))
+                        if isinstance(raw_dec_commits, list)
+                        else None
+                    )
+                    scopes[dec_str] = (paths_tuple, refname_val, commits_set)
 
     return _ApprovalManifest(
         approved_decisions=frozenset(decisions),
@@ -1205,29 +1213,49 @@ def _load_approval_manifest(config: PreReceiveConfig) -> _ApprovalManifest:
     )
 
 
+_MARKDOWN_EXTENSIONS_CF: Final[tuple[str, ...]] = tuple(
+    ext.casefold() for ext in _MARKDOWN_EXTENSIONS
+)
+_TEXT_EXTENSIONS_CF: Final[tuple[str, ...]] = tuple(ext.casefold() for ext in _TEXT_EXTENSIONS)
+
+
 def _is_protected_path(path: str, config: PreReceiveConfig) -> bool:
+    path_cf = path.casefold()
     prefixes = (*config.protected_prefixes, *config.authority_prefixes)
-    return any(path.startswith(prefix) for prefix in prefixes)
+    return any(path_cf.startswith(prefix.casefold()) for prefix in prefixes)
 
 
 def _is_frontmatter_checked_path(path: str, config: PreReceiveConfig) -> bool:
-    if not path.endswith(_MARKDOWN_EXTENSIONS):
+    path_cf = path.casefold()
+    if not path_cf.endswith(_MARKDOWN_EXTENSIONS_CF):
         return False
-    if any(path.startswith(prefix) for prefix in config.protected_prefixes):
+    if any(path_cf.startswith(prefix.casefold()) for prefix in config.protected_prefixes):
         return True
-    if any(path.startswith(prefix) for prefix in config.frontmatter_exclude_prefixes):
+    if any(path_cf.startswith(prefix.casefold()) for prefix in config.frontmatter_exclude_prefixes):
         return False
-    filename = Path(path).name
-    if filename in config.frontmatter_exclude_filenames:
+    filename_cf = Path(path).name.casefold()
+    exclude_names_cf = {name.casefold() for name in config.frontmatter_exclude_filenames}
+    if filename_cf in exclude_names_cf:
         return False
     return True
 
 
 def _is_text_scanned_path(path: str) -> bool:
-    return path.endswith(_TEXT_EXTENSIONS)
+    return path.casefold().endswith(_TEXT_EXTENSIONS_CF)
 
 
-def _read_blob_text(
+def _nul_safe_secret_views(raw_bytes: bytes) -> tuple[str, ...]:
+    views: list[str] = []
+    for candidate in (
+        raw_bytes.replace(b"\x00", b"\n").decode("utf-8", errors="replace"),
+        raw_bytes.replace(b"\x00", b"").decode("utf-8", errors="replace"),
+    ):
+        if candidate and candidate not in views:
+            views.append(candidate)
+    return tuple(views)
+
+
+def _read_blob_for_checks(
     repo_path: Path,
     rev_spec: str,
     path: str,
@@ -1235,58 +1263,96 @@ def _read_blob_text(
     max_bytes: int,
     timeout: float,
     environ: Mapping[str, str] | None,
-) -> tuple[str | None, list[CheckFinding]]:
+) -> tuple[str | None, tuple[str, ...], list[CheckFinding]]:
     try:
         size_raw = _run_git_text(
             repo_path, "cat-file", "-s", f"{rev_spec}:{path}", timeout=timeout, environ=environ
         )
         size = int(size_raw.strip())
     except (RuntimeError, ValueError):
-        return None, [
-            CheckFinding(
-                code="blob_unreadable",
-                severity="error",
-                path=path,
-                message=f"Could not stat pushed blob '{path}' at {rev_spec[:12]}.",
-            )
-        ]
+        return (
+            None,
+            (),
+            [
+                CheckFinding(
+                    code="blob_unreadable",
+                    severity="error",
+                    path=path,
+                    message=f"Could not stat pushed blob '{path}' at {rev_spec[:12]}.",
+                )
+            ],
+        )
 
     if size > max_bytes:
-        return None, [
-            CheckFinding(
-                code="blob_too_large",
-                severity="error",
-                path=path,
-                message=f"Blob '{path}' ({size} bytes) exceeds max_blob_bytes ({max_bytes}).",
-            )
-        ]
+        return (
+            None,
+            (),
+            [
+                CheckFinding(
+                    code="blob_too_large",
+                    severity="error",
+                    path=path,
+                    message=f"Blob '{path}' ({size} bytes) exceeds max_blob_bytes ({max_bytes}).",
+                )
+            ],
+        )
 
     raw_bytes = _run_git_bytes(
         repo_path, "cat-file", "blob", f"{rev_spec}:{path}", timeout=timeout, environ=environ
     )
     if b"\x00" in raw_bytes:
-        if path.endswith(_MARKDOWN_EXTENSIONS):
-            return None, [
-                CheckFinding(
-                    code="binary_markdown_rejected",
-                    severity="error",
-                    path=path,
-                    message=f"Binary NUL bytes are not allowed in Markdown file '{path}'.",
-                )
-            ]
-        return None, []
+        views = _nul_safe_secret_views(raw_bytes)
+        if path.casefold().endswith(_MARKDOWN_EXTENSIONS_CF):
+            return (
+                None,
+                views,
+                [
+                    CheckFinding(
+                        code="binary_markdown_rejected",
+                        severity="error",
+                        path=path,
+                        message=f"Binary NUL bytes are not allowed in Markdown file '{path}'.",
+                    )
+                ],
+            )
+        return None, views, []
 
     try:
-        return raw_bytes.decode("utf-8"), []
+        text = raw_bytes.decode("utf-8")
+        return text, (text,), []
     except UnicodeDecodeError:
-        return None, [
-            CheckFinding(
-                code="invalid_utf8",
-                severity="error",
-                path=path,
-                message=f"Text file '{path}' is not valid UTF-8.",
-            )
-        ]
+        lossy = raw_bytes.decode("utf-8", errors="replace")
+        views = (lossy,) if lossy else ()
+        return (
+            None,
+            views,
+            [
+                CheckFinding(
+                    code="invalid_utf8",
+                    severity="error",
+                    path=path,
+                    message=f"Text file '{path}' is not valid UTF-8.",
+                )
+            ],
+        )
+
+
+def _scan_secret_views(
+    path: str,
+    views: Sequence[str],
+    *,
+    scanner: SecretScanner | None,
+) -> list[CheckFinding]:
+    deduped: list[CheckFinding] = []
+    seen: set[tuple[str, str, str, str | None]] = set()
+    for view in views:
+        for finding in scan_secrets(path, view, scanner=scanner):
+            key = (finding.code, finding.severity, finding.path, finding.rule)
+            if key in seen:
+                continue
+            seen.add(key)
+            deduped.append(finding)
+    return deduped
 
 
 def _collect_ref_diff_and_commits(
@@ -1318,6 +1384,7 @@ def _collect_ref_diff_and_commits(
             "-M",
             update.old_oid,
             update.new_oid,
+            "--",
             timeout=timeout,
             environ=environ,
         )
@@ -1367,6 +1434,7 @@ def _collect_ref_diff_and_commits(
             "-M",
             base_oid,
             update.new_oid,
+            "--",
             timeout=timeout,
             environ=environ,
         )
@@ -1383,6 +1451,7 @@ def _collect_ref_diff_and_commits(
             "-M",
             parent_tokens[0],
             update.new_oid,
+            "--",
             timeout=timeout,
             environ=environ,
         )
@@ -1401,6 +1470,7 @@ def _collect_ref_diff_and_commits(
             "--root",
             "-m",
             sha,
+            "--",
             timeout=timeout,
             environ=environ,
         )
@@ -1416,6 +1486,7 @@ def _is_protected_change_approved(
     manifest: _ApprovalManifest,
     touching_commits: Sequence[str],
     commit_infos: Mapping[str, _CommitInfo],
+    effective_mode: Mode = "enforce",
 ) -> bool:
     if config.approval_checker is not None:
         return bool(config.approval_checker(change))
@@ -1435,11 +1506,26 @@ def _is_protected_change_approved(
             continue
         scope = manifest.decision_scopes.get(ref_id)
         if scope is None:
+            if effective_mode == "enforce":
+                continue
             return True
-        allowed_paths, allowed_refname = scope
+        allowed_paths, allowed_refname, allowed_commits = scope
+        if effective_mode == "enforce":
+            has_scope = (
+                bool(allowed_paths)
+                or (allowed_refname is not None and bool(allowed_refname.strip()))
+                or bool(allowed_commits)
+            )
+            if not has_scope:
+                continue
+        if allowed_commits is not None:
+            if not check_commits or not all(sha in allowed_commits for sha in check_commits):
+                continue
         if allowed_refname is not None and allowed_refname != change.refname:
             continue
         if allowed_paths is not None:
+            if not allowed_paths:
+                continue
             targets = [change.path]
             if change.old_path is not None:
                 targets.append(change.old_path)
@@ -1582,6 +1668,7 @@ def evaluate_prereceive(
                     manifest=manifest,
                     touching_commits=(),
                     commit_infos={},
+                    effective_mode=effective_mode,
                 ):
                     findings.append(
                         CheckFinding(
@@ -1620,6 +1707,7 @@ def evaluate_prereceive(
                 "--root",
                 "-m",
                 sha,
+                "--",
                 timeout=cfg.git_timeout_seconds,
                 environ=environ,
             )
@@ -1653,6 +1741,7 @@ def evaluate_prereceive(
                     manifest=manifest,
                     touching_commits=touching,
                     commit_infos=commit_infos,
+                    effective_mode=effective_mode,
                 ):
                     findings.append(
                         CheckFinding(
@@ -1670,7 +1759,7 @@ def evaluate_prereceive(
                 continue
 
             files_checked += 1
-            text, read_findings = _read_blob_text(
+            text, secret_views, read_findings = _read_blob_for_checks(
                 repo_path,
                 update.new_oid,
                 entry.path,
@@ -1679,10 +1768,8 @@ def evaluate_prereceive(
                 environ=environ,
             )
             findings.extend(read_findings)
-            if text is None:
-                continue
 
-            # Secret check on final blob
+            # Secret check on final blob (runs even for NUL/non-UTF-8 files).
             blob_oid = _run_git_text(
                 repo_path,
                 "rev-parse",
@@ -1690,9 +1777,14 @@ def evaluate_prereceive(
                 timeout=cfg.git_timeout_seconds,
                 environ=environ,
             ).strip()
-            if blob_oid not in scanned_secret_blobs:
+            if blob_oid not in scanned_secret_blobs and secret_views:
                 scanned_secret_blobs.add(blob_oid)
-                findings.extend(scan_secrets(entry.path, text, scanner=cfg.secret_scanner))
+                findings.extend(
+                    _scan_secret_views(entry.path, secret_views, scanner=cfg.secret_scanner)
+                )
+
+            if text is None:
+                continue
 
             # Prompt-injection check on text/markdown files (or protected paths)
             if _is_text_scanned_path(entry.path) or _is_protected_path(entry.path, cfg):
@@ -1741,7 +1833,7 @@ def evaluate_prereceive(
             if c_blob_oid in scanned_secret_blobs:
                 continue
             scanned_secret_blobs.add(c_blob_oid)
-            c_text, _ = _read_blob_text(
+            _, c_views, _ = _read_blob_for_checks(
                 repo_path,
                 sha,
                 c_path,
@@ -1749,8 +1841,10 @@ def evaluate_prereceive(
                 timeout=cfg.git_timeout_seconds,
                 environ=environ,
             )
-            if c_text is not None:
-                findings.extend(scan_secrets(c_path, c_text, scanner=cfg.secret_scanner))
+            if c_views:
+                findings.extend(
+                    _scan_secret_views(c_path, c_views, scanner=cfg.secret_scanner)
+                )
 
         if cfg.pre_commit_enabled:
             findings.extend(
