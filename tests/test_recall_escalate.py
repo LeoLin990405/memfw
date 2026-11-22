@@ -178,6 +178,23 @@ def test_found_false_escalates_exactly_one_catalog_source() -> None:
     assert "notes" in {row.source for row in outcome.scope}
 
 
+def test_escalation_searches_only_the_new_source_and_fuses() -> None:
+    fts = FakeProvider("fts", ["kept"])
+    notes = FakeProvider("notes", ["added"])
+    kernel = _kernel(fts, notes)
+    outcome = search_with_escalation(
+        kernel,
+        "only the new source",
+        _boundary(sources=("fts", "conversations")),
+        (SourceHint("notes", "category", benefit=2.0, cost=1.0),),
+    )
+    assert fts.calls == 2
+    assert notes.calls == 2
+    assert outcome.ids == ["kept", "added"]
+    assert {row.source for row in outcome.scope} >= {"fts", "notes", "conversations"}
+    assert outcome.partial is True
+
+
 def test_deadline_records_the_unsent_source() -> None:
     notes = FakeProvider("notes", ["a"])
     kernel = _kernel(notes)

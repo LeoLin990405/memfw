@@ -11,7 +11,9 @@ import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
 
-from .boundary import RecallBoundary
+from .boundary import RecallBoundary, bounded_limit
+from .coordinator import RecallHit
+from .fusion import rrf_fuse
 from .kernel import RecallKernel, RecallOutcome, SourceScope
 
 MAX_ESCALATION_STEPS = 2
@@ -75,6 +77,65 @@ def _unsent(outcome: RecallOutcome, source: str) -> RecallOutcome:
     return RecallOutcome(found=outcome.found, hits=outcome.hits, partial=True, scope=scope)
 
 
+def _ranked_lists(hits: Sequence[RecallHit]) -> list[tuple[str, list[str]]]:
+    """Rebuild each source's id list from the ranks already on the hits."""
+
+    buckets: dict[str, list[tuple[int, str]]] = {}
+    order: list[str] = []
+    for hit in hits:
+        pairs = hit.ranks.items() or (("", len(buckets.get("", ())) + 1),)
+        for provider, rank in pairs:
+            if provider not in buckets:
+                order.append(provider)
+                buckets[provider] = []
+            buckets[provider].append((int(rank), hit.memory_id))
+    lists: list[tuple[str, list[str]]] = []
+    for provider in order:
+        ranked = [memory_id for _rank, memory_id in sorted(buckets[provider])]
+        lists.append((provider or "prior", ranked))
+    return lists
+
+
+def _fuse(previous: RecallOutcome, added: RecallOutcome, limit: int) -> RecallOutcome:
+    """Keep the first hit list and fuse it with the one new source. No re-search."""
+
+    lists = _ranked_lists(previous.hits)
+    source = added.scope[0].source if added.scope else ""
+    if source:
+        lists.append((source, [hit.memory_id for hit in added.hits]))
+    fused = rrf_fuse(lists, limit=limit) if lists else []
+    carried: dict[str, RecallHit] = {}
+    for hit in (*previous.hits, *added.hits):
+        prior = carried.get(hit.memory_id)
+        if prior is None:
+            carried[hit.memory_id] = hit
+            continue
+        scores = dict(prior.provider_scores)
+        scores.update(hit.provider_scores)
+        carried[hit.memory_id] = replace(prior, provider_scores=scores)
+    hits = tuple(
+        RecallHit(
+            memory_id=item.memory_id,
+            score=item.score,
+            providers=item.providers,
+            ranks=dict(item.ranks),
+            provider_scores=dict(carried[item.memory_id].provider_scores)
+            if item.memory_id in carried
+            else {},
+            labels=carried[item.memory_id].labels if item.memory_id in carried else (),
+            extra=dict(carried[item.memory_id].extra) if item.memory_id in carried else {},
+        )
+        for item in fused
+    )
+    scope = previous.scope + added.scope
+    return RecallOutcome(
+        found=bool(hits),
+        hits=hits,
+        partial=any(row.status != "ok" for row in scope),
+        scope=scope,
+    )
+
+
 def search_with_escalation(
     kernel: RecallKernel,
     query: str,
@@ -84,7 +145,11 @@ def search_with_escalation(
     max_steps: int = 1,
     timer: Callable[[], float] | None = None,
 ) -> RecallOutcome:
-    """Search once, then add at most ``max_steps`` catalog sources, one at a time."""
+    """Search once, then add catalog sources one at a time without searching again.
+
+    Each added step calls only the new source. Its hits are fused with the
+    hits already in hand. Sources from the first search are not called again.
+    """
 
     if isinstance(max_steps, bool) or not isinstance(max_steps, int) or not 0 <= max_steps:
         raise ValueError("max_steps")
@@ -104,12 +169,10 @@ def search_with_escalation(
         remaining = deadline - clock()
         if remaining <= 0:
             return _unsent(outcome, name)
-        requested = tuple(row.source for row in outcome.scope) + (name,)
-        widened = replace(
-            boundary,
-            sources=requested,
-            total_timeout_seconds=remaining,
+        added = kernel.search(
+            query,
+            replace(boundary, sources=(name,), total_timeout_seconds=remaining),
         )
-        outcome = kernel.search(query, widened)
+        outcome = _fuse(outcome, added, bounded_limit(boundary))
         steps += 1
     return outcome
