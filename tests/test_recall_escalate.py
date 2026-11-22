@@ -158,18 +158,24 @@ def test_max_steps_above_two_rejects_before_search() -> None:
     assert notes.calls == 0
 
 
-def test_complete_empty_does_not_escalate() -> None:
+def test_found_false_escalates_exactly_one_catalog_source() -> None:
     notes = FakeProvider("notes", ["a"])
-    kernel = _kernel(FakeProvider("fts", []), notes)
+    pages = FakeProvider("pages", ["a"])
+    kernel = _kernel(FakeProvider("fts", []), notes, pages)
     outcome = search_with_escalation(
         kernel,
         "complete empty",
         _boundary(),
-        (SourceHint("notes", "category", benefit=9.0, cost=1.0),),
+        (
+            SourceHint("notes", "category", benefit=9.0, cost=1.0),
+            SourceHint("pages", "folder", benefit=1.0, cost=1.0),
+        ),
     )
-    assert notes.calls == 0
-    assert outcome.found is False
-    assert outcome.partial is False
+    assert notes.calls > 0
+    assert pages.calls == 0
+    assert outcome.found is True
+    assert outcome.ids == ["a"]
+    assert "notes" in {row.source for row in outcome.scope}
 
 
 def test_deadline_records_the_unsent_source() -> None:

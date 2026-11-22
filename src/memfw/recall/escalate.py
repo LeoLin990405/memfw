@@ -61,11 +61,13 @@ def next_source(
 
 
 def _enough(outcome: RecallOutcome) -> bool:
+    """Stop only when a hit came back and every requested source is ok.
+
+    ``found`` false is not a stop. A catalog source can still be added,
+    one level at a time, until ``max_steps`` or the deadline.
+    """
+
     return outcome.found and not outcome.partial
-
-
-def _finished_empty(outcome: RecallOutcome) -> bool:
-    return not outcome.found and not outcome.partial
 
 
 def _unsent(outcome: RecallOutcome, source: str) -> RecallOutcome:
@@ -93,7 +95,7 @@ def search_with_escalation(
     deadline = started + boundary.total_timeout_seconds
     outcome = kernel.search(query, boundary)
     steps = 0
-    while steps < max_steps and not _enough(outcome) and not _finished_empty(outcome):
+    while steps < max_steps and not _enough(outcome):
         name = next_source(outcome.scope, catalog)
         if name is None:
             break
