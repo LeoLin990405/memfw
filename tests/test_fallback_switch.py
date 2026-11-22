@@ -475,6 +475,49 @@ def test_missing_sibling_dict_stays_on_unicode61(
     assert provider.tokenizer_reason == "simple_unavailable"
 
 
+@pytest.mark.parametrize("mode", ["external", "fallback"])
+def test_fallback_index_shares_fallback_terms_rule(
+    monkeypatch: pytest.MonkeyPatch, mode: str
+) -> None:
+    """Both simple fallback arms enforce <2 drop, casefold dedup, and max 16 terms on index."""
+
+    def loader(_connection: sqlite3.Connection) -> None:
+        raise SimpleUnavailable()
+
+    def segment(text: str) -> str:
+        return text
+
+    if mode == "fallback":
+        monkeypatch.setenv("MEMFW_FORCE_FALLBACK", "simple")
+    else:
+        monkeypatch.delenv("MEMFW_FORCE_FALLBACK", raising=False)
+
+    provider = _fts(loader, segment)
+    assert provider.tokenizer == "unicode61"
+    expected_reason = "fallback_forced" if mode == "fallback" else "simple_unavailable"
+    assert provider.tokenizer_reason == expected_reason
+
+    provider.index("short_only", "a b c x")
+    provider.index("dedup_case", "x Alpha alpha ALPHA y Beta beta")
+    twenty_terms = " ".join(f"term{index:02d}" for index in range(1, 21))
+    provider.index("cap16", twenty_terms)
+
+    rows = dict(
+        provider.connection.execute("SELECT memory_id, body FROM memfw_boundary_fts").fetchall()
+    )
+    assert rows["short_only"] == ""
+    assert rows["dedup_case"] == "Alpha Beta"
+    assert rows["cap16"].split() == [f"term{index:02d}" for index in range(1, 17)]
+
+    assert [
+        row.ref
+        for row in provider.search("term16", limit=5, budget=RecallBudget(), tenant="", as_of=None)
+    ] == ["cap16"]
+    assert (
+        provider.search("term17", limit=5, budget=RecallBudget(), tenant="", as_of=None) == []
+    )
+
+
 def test_datasketch_name_is_accepted_without_an_implementation(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

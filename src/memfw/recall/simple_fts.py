@@ -202,8 +202,7 @@ def _fallback_terms(text: str) -> list[str]:
 
 
 def _stored_fallback_body(body: str) -> str:
-    tokens = _jieba_tokens(body)
-    return " ".join(tokens) if tokens else body
+    return " ".join(_fallback_terms(body))
 
 
 def _and_then_or(connection: sqlite3.Connection, query: str, limit: int) -> list[str]:
@@ -266,7 +265,7 @@ class SimpleFtsProvider:
         return Availability.ok()
 
     def index(self, memory_id: str, body: str) -> None:
-        """Store one row. A unicode61 fallback stores space-joined jieba tokens."""
+        """Store one row. A unicode61 fallback stores space-joined ``_fallback_terms``."""
 
         if not isinstance(memory_id, str) or not memory_id.strip():
             raise ValueError("memory_id")
