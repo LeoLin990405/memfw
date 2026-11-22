@@ -7,8 +7,10 @@ explicit reasons while unavailable-path and lockfile integrity checks always run
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -119,16 +121,22 @@ def _git(repo: Path, *args: str, env: dict[str, str]) -> str:
 
 
 def _isolated_env(home: Path) -> dict[str, str]:
-    home.mkdir(parents=True, exist_ok=True)
+    for sub in (".cache/pre-commit", ".config", ".local/share", ".local/state"):
+        (home / sub).mkdir(parents=True, exist_ok=True)
     env = {
         k: v
         for k, v in os.environ.items()
-        if not k.startswith(("GIT_", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"))
-        and k not in {"http_proxy", "https_proxy", "all_proxy"}
+        if not k.startswith(("GIT_", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "XDG_"))
+        and k not in {"http_proxy", "https_proxy", "all_proxy", "PRE_COMMIT_HOME"}
     }
     env.update(
         {
             "HOME": str(home),
+            "XDG_CACHE_HOME": str(home / ".cache"),
+            "XDG_CONFIG_HOME": str(home / ".config"),
+            "XDG_DATA_HOME": str(home / ".local" / "share"),
+            "XDG_STATE_HOME": str(home / ".local" / "state"),
+            "PRE_COMMIT_HOME": str(home / ".cache" / "pre-commit"),
             "GIT_AUTHOR_NAME": "Synthetic Author",
             "GIT_AUTHOR_EMAIL": "synthetic@example.invalid",
             "GIT_COMMITTER_NAME": "Synthetic Author",
@@ -164,7 +172,31 @@ def test_m3_audit_tools_extra_and_lockfile_are_pinned_and_optional() -> None:
     lock_text = (REPO_ROOT / "requirements" / "audit-tools.txt").read_text(encoding="utf-8")
     for line in audit_deps:
         assert f"{line} " in lock_text or f"{line}\\" in lock_text
-    assert "--hash=sha256:" in lock_text
+    assert "typing-extensions==" in lock_text
+
+    # Every package stanza must use == pinning and carry >= 1 --hash=sha256: entry
+    stanzas: list[str] = []
+    buf: list[str] = []
+    for raw_line in lock_text.splitlines():
+        stripped = raw_line.strip()
+        if not stripped or stripped.startswith("#"):
+            if buf:
+                stanzas.append("\n".join(buf))
+                buf = []
+            continue
+        if not raw_line.startswith((" ", "\t")) and buf:
+            stanzas.append("\n".join(buf))
+            buf = []
+        buf.append(raw_line)
+    if buf:
+        stanzas.append("\n".join(buf))
+
+    assert len(stanzas) >= 26
+    for stanza in stanzas:
+        pkg_spec = stanza.splitlines()[0].rstrip("\\").strip()
+        assert "==" in pkg_spec, f"unpinned requirement in audit-tools.txt: {pkg_spec!r}"
+        assert "--hash=sha256:" in stanza, f"missing sha256 hash in stanza: {pkg_spec!r}"
+
     for forbidden in ("/" + "Users/", "/" + "home/", "/" + "tmp/", "C:\\"):
         assert forbidden not in lock_text
 
@@ -182,10 +214,27 @@ def test_m3_b1_real_rulesync_43_11_0_comparison(
         pytest.skip("optional rulesync@43.11.0 binary not installed in .tools/rulesync-npm")
 
     fake_home = tmp_path / "rs-home"
-    fake_home.mkdir()
+    rs_env = _isolated_env(fake_home)
+    rs_env.update(
+        {
+            "CI": "1",
+            "NO_UPDATE_NOTIFIER": "1",
+            "npm_config_offline": "true",
+            "RULESYNC_DISABLE_TELEMETRY": "1",
+        }
+    )
     monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.setenv("XDG_CACHE_HOME", rs_env["XDG_CACHE_HOME"])
+    monkeypatch.setenv("XDG_CONFIG_HOME", rs_env["XDG_CONFIG_HOME"])
 
-    ver = subprocess.run([str(rs_bin), "--version"], capture_output=True, text=True, check=True)
+    ver = subprocess.run(
+        [str(rs_bin), "--version"],
+        env=rs_env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=True,
+    )
     assert ver.stdout.strip() == "43.11.0"
 
     rules = [
@@ -251,13 +300,21 @@ def test_m3_b1_real_rulesync_43_11_0_comparison(
         ),
         encoding="utf-8",
     )
-    gen = subprocess.run([str(rs_bin), "generate"], cwd=direct, capture_output=True, text=True)
+    gen = subprocess.run(
+        [str(rs_bin), "generate"],
+        cwd=direct,
+        env=rs_env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
     assert gen.returncode == 0, gen.stderr
     assert (direct / "AGENTS.md").is_file()
     assert (direct / ".kimi-code" / "AGENTS.md").is_file()
 
-    # Verify fake_home remained untouched by local project-scoped rulesync execution
-    assert list(fake_home.iterdir()) == []
+    # Verify fake_home had no rulesync config or output created outside tmp_path workspace
+    assert not (fake_home / ".rulesync").exists()
+    assert not (fake_home / "AGENTS.md").exists()
 
 
 def test_m3_b1_missing_rulesync_still_reports_unavailable(tmp_path: Path) -> None:
@@ -368,7 +425,8 @@ def test_m3_b3_real_check_jsonschema_and_precommit_parity(
     assert "0.39.0" in cj_ver.stdout
     assert "4.7.0" in pc_ver.stdout
 
-    # Backend parity across builtin, jsonschema, and real check-jsonschema CLI
+    # Backend parity across builtin, real check-jsonschema CLI, and (when present) jsonschema
+    has_jsonschema = importlib.util.find_spec("jsonschema") is not None
     cases = [
         ("files/note.md", _valid_note_md(), True),
         ("files/bad.md", "---\nbad_only: 1\n---\nbody\n", False),
@@ -379,14 +437,15 @@ def test_m3_b3_real_check_jsonschema_and_precommit_parity(
         res_cli = validate_frontmatter_with_schema(
             path, content, backend="check-jsonschema", check_jsonschema_bin=cj_bin
         )
-        res_py = validate_frontmatter_with_schema(path, content, backend="jsonschema")
         res_bi = validate_frontmatter_with_schema(path, content, backend="builtin")
         assert res_cli.backend_used == "check-jsonschema"
-        assert res_py.backend_used == "jsonschema"
         assert res_bi.backend_used == "builtin"
         assert res_cli.ok is expected_ok
-        assert res_py.ok is expected_ok
         assert res_bi.ok is expected_ok
+        if has_jsonschema:
+            res_py = validate_frontmatter_with_schema(path, content, backend="jsonschema")
+            assert res_py.backend_used == "jsonschema"
+            assert res_py.ok is expected_ok
 
     # Real pre-commit 4.7.0 hook execution via run_precommit_on_refs (temp HOME only)
     env = _isolated_env(tmp_path / "pc-home")
@@ -400,8 +459,8 @@ def test_m3_b3_real_check_jsonschema_and_precommit_parity(
     _git(work, "checkout", "-b", "main", env=env)
 
     hook_entry = (
-        f"{sys.executable} -I -m memfw.meta.frontmatter_schema "
-        f"--backend check-jsonschema --check-jsonschema-bin {cj_bin} --"
+        f"{shlex.quote(sys.executable)} -I -m memfw.meta.frontmatter_schema "
+        f"--backend check-jsonschema --check-jsonschema-bin {shlex.quote(str(cj_bin))} --"
     )
     cfg = tmp_path / "ext" / ".pre-commit-config.yaml"
     cfg.parent.mkdir()
@@ -420,6 +479,8 @@ def test_m3_b3_real_check_jsonschema_and_precommit_parity(
     )
 
     monkeypatch.setenv("HOME", env["HOME"])
+    monkeypatch.setenv("XDG_CACHE_HOME", env["XDG_CACHE_HOME"])
+    monkeypatch.setenv("PRE_COMMIT_HOME", env["PRE_COMMIT_HOME"])
 
     (work / "files").mkdir()
     (work / "files" / "ok.md").write_text(_valid_note_md(), encoding="utf-8")
