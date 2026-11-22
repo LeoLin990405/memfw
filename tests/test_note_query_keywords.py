@@ -137,8 +137,8 @@ def test_qmd_notes_wrapper_shadow_returns_the_first_search(
     with caplog.at_level(logging.INFO):
         found = wrapped.search(query, limit=3)
     assert found == ["hit"]
-    assert inner.queries[0] == query
-    assert inner.queries[1] == prepare_note_query(query).search_text
+    assert inner.queries == [query]
+    assert "note_keywords_shadow_error" in caplog.text
     assert query not in caplog.text
 
 

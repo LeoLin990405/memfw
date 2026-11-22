@@ -316,39 +316,15 @@ class NoteKeywordProvider:
         return self._inner.available()
 
     def search(self, query: str, **kwargs: Any) -> Any:
-        import time
-        from dataclasses import replace
-
         plan = plan_note_query(query)
         sent = plan.search_text if plan.mode == "on" else query
-        started = time.perf_counter()
         primary = self._inner.search(sent, **kwargs)
-        if not plan.shadow_text:
-            if plan.reason:
-                record_note_keywords(plan.reason)
-            return primary
-        # The coordinator waits one budget for this whole call. A second
-        # search only runs with the time still inside that budget, so a slow
-        # first search cannot be discarded as a timeout.
-        budget = kwargs.get("budget")
-        limit_s = getattr(budget, "timeout_seconds", None)
-        remaining = None if limit_s is None else float(limit_s) - (time.perf_counter() - started)
-        if remaining is not None and remaining <= 0.05:
+        if plan.shadow_text:
+            # Do not issue a second provider search. The coordinator has one
+            # wait for this call, and a QMD search keeps reading after HTTP
+            # returns, so a second call can drop the first hits as a timeout.
             record_note_keywords("note_keywords_shadow_error")
             return primary
-        shadow_kwargs = dict(kwargs)
-        if remaining is not None and budget is not None:
-            shadow_kwargs["budget"] = replace(budget, timeout_seconds=remaining - 0.05)
-        shadow_started = time.perf_counter()
-        try:
-            shadow = self._inner.search(plan.shadow_text, **shadow_kwargs)
-        except Exception:
-            record_note_keywords("note_keywords_shadow_error")
-        else:
-            record_note_keywords(
-                "note_keywords_shadow",
-                primary_hits=len(primary),
-                shadow_hits=len(shadow),
-                elapsed_ms=int((time.perf_counter() - shadow_started) * 1000),
-            )
+        if plan.reason:
+            record_note_keywords(plan.reason)
         return primary
