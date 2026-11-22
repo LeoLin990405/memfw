@@ -6,6 +6,7 @@ import json
 import os
 import re
 import stat
+import unicodedata
 from collections import defaultdict
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
@@ -20,8 +21,9 @@ from memfw.history.sources.base import ConversationRecord
 LinkKind = Literal["cite", "relate"]
 _TOKEN_LOOKBEHIND = r"(?<![A-Za-z0-9_.:/\\-])"
 _SAFE_DELIMITER = (
-    r"(?=$|[ 、，。；：！？（）【】《》「」『』)\]}>\"']"
-    r"|(?<!\.)[.,;!?](?=\s|$))"
+    r"(?=\Z|[ 、，。；：！？（【《「『]"
+    r"|(?<![./])(?:[)\]}>\"'）】》」』]+[.,;!?]?|[.,;!?][)\]}>\"'）】》」』]*)"
+    r"(?=[ \n\r\t、，。；：！？]|\Z))"
 )
 _MEMORY = re.compile(
     rf"{_TOKEN_LOOKBEHIND}memory:(?! )(.+?){_SAFE_DELIMITER}",
@@ -36,6 +38,7 @@ _PROJECT = re.compile(
     rf"{_TOKEN_LOOKBEHIND}(?i:project[:=])(?! )(.+?){_SAFE_DELIMITER}",
     re.DOTALL,
 )
+_UNSAFE_UNICODE_CATEGORIES = frozenset({"Cc", "Cf", "Cs", "Co", "Cn", "Zl", "Zp", "Zs"})
 _SLUG = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
 _MEMORY_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
 _SESSION_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:@+=-]{0,199}$")
@@ -128,7 +131,16 @@ class ConversationLinkCandidate:
 
 
 def _has_control_or_backslash(value: str) -> bool:
-    return any(ord(ch) < 32 or ord(ch) == 127 for ch in value) or "\\" in value
+    for ch in value:
+        if ord(ch) < 32 or ord(ch) == 127 or ch == "\\":
+            return True
+        if ch != " " and unicodedata.category(ch) in _UNSAFE_UNICODE_CATEGORIES:
+            return True
+    return False
+
+
+def _is_allowed_note_char(ch: str) -> bool:
+    return ch.isalnum() or ch in {"/", ".", "-", "_", " "}
 
 
 def _has_parent_traversal(value: str) -> bool:
@@ -144,15 +156,15 @@ def _safe_note(value: str, *, require_md: bool = False) -> str:
         not text
         or not text.strip("./")
         or len(text) > 300
+        or ".." in text
+        or ":" in text
         or text.startswith(("/", "~"))
         or "://" in text
         or _WINDOWS_DRIVE.match(text)
         or _URL_SCHEME.match(text)
         or _has_parent_traversal(text)
-        or "?" in text
-        or "#" in text
-        or '"' in text
-        or "'" in text
+        or not all(_is_allowed_note_char(ch) for ch in text)
+        or any(part in {"", ".", ".."} or part.strip(" ") != part for part in text.split("/"))
         or (require_md and not text.lower().endswith(".md"))
     ):
         return ""

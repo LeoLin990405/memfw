@@ -110,7 +110,9 @@ def test_unsafe_record_project_values_rejected(bad_project: str) -> None:
     assert extract_conversation_links(_record("hello", project=bad_project)) == []
 
 
-def test_multiline_transcript_still_extracts_valid_tokens_bounded_by_whitespace() -> None:
+def test_multiline_transcript_extracts_punctuated_tokens_across_lines() -> None:
+    """Tokens delimited by space or sentence punctuation before newlines extract cleanly."""
+
     links = extract_conversation_links(
         _record("First memory:mem-01.\nSecond note:docs/a.md, Third project=lumen-lab.\r\nDone")
     )
@@ -420,7 +422,20 @@ def test_pre_staging_rejects_bad_edge_keys_and_edge_fields(
         "note:'docs/plan'",
         "note:.",
         "note:..",
+        "note:docs/.",
+        "note:docs/",
         "note:docs/..",
+        "note:docs/a..",
+        "note:docs/a|b",
+        "note:docs/a>b",
+        "note:docs/a<b",
+        "note:docs/a(1).md",
+        "note:docs/a[1].md",
+        "note:123:456",
+        "note:docs/a\u2028b",
+        "note:docs/a\xa0b",
+        "memory:a\u2028b",
+        "project:a\xa0b",
         "note:" + ("a" * 301),
     ],
 )
@@ -445,28 +460,56 @@ def test_pre_staging_rejects_disallowed_note_and_empty_targets(
     "malformed",
     [
         "memory:line\nbreak",
+        "memory:line\n",
+        "memory:m1\nmemory:m2",
         "memory:line\rbreak",
         "memory:line\tbreak",
         "memory:a\x00b",
         "memory:a\x1fb",
         "memory:a\x7fb",
+        "memory:a\u2028b",
+        "memory:a\u2029b",
+        "memory:a\x85b",
+        "memory:a\xa0b",
+        "memory:a\u200bb",
         "memory:a?x=1",
         "memory:a#sec",
         "memory:a:b",
         "memory:a=b",
         "memory:a@b",
+        'memory:a"b',
+        "memory:a)b",
+        "memory:a]b",
         "memory:a..",
         "memory:a..,",
         "memory:a...",
         "note:a\nb",
+        "note:docs/a\n",
         "note:a\rb",
         "note:a\tb",
         "note:a\x00b",
         "note:a\x1fb",
         "note:a\x7fb",
+        "note:docs/a\u2028b",
+        "note:docs/a\u2029b",
+        "note:docs/a\x85b",
+        "note:docs/a\xa0b",
+        "note:docs/a\u200bb",
         "note:a?q=1",
         "note:a#sec",
+        'note:secrets/password="hunter2secret"',
+        'note:docs/a"b.md',
+        "note:docs/a(1).md",
+        "note:docs/a[1].md",
+        "note:docs/a>b",
+        "note:docs/a|b",
+        "note:docs/a<b",
+        "note:123:456",
+        "note:docs/.",
+        "note:docs/",
         "note:docs/..",
+        "note:docs/a..",
+        "note:docs/a.. ",
         "note:..",
         "note:.",
         "note:...",
@@ -476,13 +519,22 @@ def test_pre_staging_rejects_disallowed_note_and_empty_targets(
         "[['Team/Plan.md']]",
         "[[Team/Plan.md?q=1]]",
         "[[Team/Plan.md#sec]]",
+        "[[Team/a\u2028b.md]]",
+        "[[Team/a\xa0b.md]]",
+        "[[Team/a(1).md]]",
+        "[[Team/a|b.md]]",
+        "[[docs/]]",
+        "[[docs/.]]",
         "[[  bad\rname.md  ]]",
         "[[  bad\x00name.md  ]]",
         "[[  bad\\name.md  ]]",
         "project:a\nb",
+        "project:slug\n",
         "project:a\rb",
         "project:a\tb",
         "project:a\x00b",
+        "project:a\u2028b",
+        "project:a\xa0b",
         "project=a\rb",
         "project=a\nb",
         "project=a\tb",
@@ -492,6 +544,8 @@ def test_pre_staging_rejects_disallowed_note_and_empty_targets(
         "project:a:b",
         "project=a=b",
         "project:a@b",
+        'project:a"b',
+        "project=a)b",
         "project:a..",
         "project=a..",
         "foo/memory:mem-1",
@@ -513,6 +567,8 @@ def test_no_truncate_then_accept_across_all_parser_branches(malformed: str) -> N
         "lumen-lab\r",
         "lumen-lab\t",
         "lumen-lab\x00",
+        "lumen-lab\u2028",
+        "lumen-lab\xa0",
         "\nlumen-lab",
         "  lumen-lab\n  ",
         "  lumen-lab\r\n",
@@ -526,7 +582,10 @@ def test_record_project_trailing_or_leading_control_chars_rejected(raw_project: 
 def test_safe_prose_delimiters_preserve_valid_tokens() -> None:
     text = (
         '请对照「memory:mem-1」，(note:docs/plan.v1)、"project=lumen-lab"。'
-        "See memory:mem-2; note:specs/api! project:core-2? [note:docs/extra]."
+        "See memory:mem-2; note:specs/api! project:core-2? [note:docs/extra]. "
+        '(see memory:mem-3) "note:docs/a.md" ("note:docs/b.md"). '
+        "memory:mem-4.\nNext see memory:mem-5 \nsee note:docs/c.md "
+        "[[docs/my-note_v1.2.md]] [[notes/相位 笔记.md]]"
     )
     links = extract_conversation_links(_record(text))
     assert {(item.kind, item.target) for item in links} == {
@@ -537,4 +596,12 @@ def test_safe_prose_delimiters_preserve_valid_tokens() -> None:
         ("cite", "note:specs/api"),
         ("relate", "project:core-2"),
         ("cite", "note:docs/extra"),
+        ("cite", "memory:mem-3"),
+        ("cite", "note:docs/a.md"),
+        ("cite", "note:docs/b.md"),
+        ("cite", "memory:mem-4"),
+        ("cite", "memory:mem-5"),
+        ("cite", "note:docs/c.md"),
+        ("cite", "note:docs/my-note_v1.2.md"),
+        ("cite", "note:notes/相位 笔记.md"),
     }
