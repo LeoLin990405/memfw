@@ -18,19 +18,27 @@ from memfw.history.redact import has_secret
 from memfw.history.sources.base import ConversationRecord
 
 LinkKind = Literal["cite", "relate"]
-_MEMORY = re.compile(
-    r"\bmemory:([A-Za-z0-9](?:[A-Za-z0-9_.-]{0,126}[A-Za-z0-9_-])?)"
-    r"(?![A-Za-z0-9_/\\=\x00-]|\.[A-Za-z0-9_./\\-]|:\S)"
+_TOKEN_LOOKBEHIND = r"(?<![A-Za-z0-9_.:/\\-])"
+_SAFE_DELIMITER = (
+    r"(?=$|[ 、，。；：！？（）【】《》「」『』)\]}>\"']"
+    r"|(?<!\.)[.,;!?](?=\s|$))"
 )
-_NOTE = re.compile(r"\bnote:([^\s\]]+\.md)(?![/\\\x00?#])", re.IGNORECASE)
-_WIKI_NOTE = re.compile(r"\[\[([^\[\]\n\r\t]+\.md)\]\]", re.IGNORECASE)
+_MEMORY = re.compile(
+    rf"{_TOKEN_LOOKBEHIND}memory:(?! )(.+?){_SAFE_DELIMITER}",
+    re.DOTALL,
+)
+_NOTE = re.compile(
+    rf"{_TOKEN_LOOKBEHIND}(?i:note:)(?! )(.+?){_SAFE_DELIMITER}",
+    re.DOTALL,
+)
+_WIKI_NOTE = re.compile(r"\[\[([^\[\]]+)\]\]")
 _PROJECT = re.compile(
-    r"\bproject[:=]([A-Za-z0-9](?:[A-Za-z0-9_.-]{0,62}[A-Za-z0-9_-])?)"
-    r"(?![A-Za-z0-9_/\\=\x00-]|\.[A-Za-z0-9_./\\-]|:\S)",
-    re.IGNORECASE,
+    rf"{_TOKEN_LOOKBEHIND}(?i:project[:=])(?! )(.+?){_SAFE_DELIMITER}",
+    re.DOTALL,
 )
 _SLUG = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
 _MEMORY_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
+_SESSION_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:@+=-]{0,199}$")
 _BATCH_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,95}$")
 _WINDOWS_DRIVE = re.compile(r"^[A-Za-z]:")
 _WINDOWS_DRIVE_PATH = re.compile(r"^[A-Za-z]:(?:[/\\]|$)")
@@ -107,7 +115,15 @@ class ConversationLinkCandidate:
                     session_id=self.session_id,
                 )
             ],
-            changes={"edge": self.as_dict()},
+            changes={
+                "edge": {
+                    "kind": self.kind,
+                    "target": self.target,
+                    "app": self.app,
+                    "session_id": self.session_id,
+                    "offset": self.offset,
+                }
+            },
         )
 
 
@@ -120,19 +136,24 @@ def _has_parent_traversal(value: str) -> bool:
     return ".." in parts or any(part.strip() == ".." for part in parts)
 
 
-def _safe_note(value: str) -> str:
+def _safe_note(value: str, *, require_md: bool = False) -> str:
     if _has_control_or_backslash(value):
         return ""
-    text = value.strip().strip("\"'").strip()
+    text = value.strip(" ")
     if (
         not text
+        or not text.strip("./")
         or len(text) > 300
         or text.startswith(("/", "~"))
         or "://" in text
         or _WINDOWS_DRIVE.match(text)
         or _URL_SCHEME.match(text)
-        or not text.lower().endswith(".md")
         or _has_parent_traversal(text)
+        or "?" in text
+        or "#" in text
+        or '"' in text
+        or "'" in text
+        or (require_md and not text.lower().endswith(".md"))
     ):
         return ""
     if has_secret(text) or has_secret(f"note:{text}"):
@@ -143,7 +164,7 @@ def _safe_note(value: str) -> str:
 def _safe_slug(value: str) -> str:
     if _has_control_or_backslash(value):
         return ""
-    cleaned = value.strip()
+    cleaned = value.strip(" ")
     if (
         not cleaned
         or ".." in cleaned
@@ -161,7 +182,7 @@ def _safe_slug(value: str) -> str:
 def _safe_memory_id(value: str) -> str:
     if _has_control_or_backslash(value):
         return ""
-    cleaned = value.strip()
+    cleaned = value.strip(" ")
     if (
         not cleaned
         or ".." in cleaned
@@ -182,8 +203,7 @@ def extract_conversation_links(record: ConversationRecord) -> list[ConversationL
 
     found: list[ConversationLinkCandidate] = []
     seen_keys: set[tuple[LinkKind, str, str, str, int]] = set()
-    stripped_project = record.project.strip()
-    project_slug = _safe_slug(stripped_project)
+    project_slug = _safe_slug(record.project)
 
     def add(kind: LinkKind, target: str) -> None:
         if not target or has_secret(target):
@@ -207,11 +227,14 @@ def extract_conversation_links(record: ConversationRecord) -> list[ConversationL
         memory_id = _safe_memory_id(match.group(1))
         if memory_id:
             add("cite", f"memory:{memory_id}")
-    for pattern in (_NOTE, _WIKI_NOTE):
-        for match in pattern.finditer(record.text):
-            path = _safe_note(match.group(1))
-            if path:
-                add("cite", f"note:{path}")
+    for match in _NOTE.finditer(record.text):
+        path = _safe_note(match.group(1), require_md=False)
+        if path:
+            add("cite", f"note:{path}")
+    for match in _WIKI_NOTE.finditer(record.text):
+        path = _safe_note(match.group(1), require_md=True)
+        if path:
+            add("cite", f"note:{path}")
     for match in _PROJECT.finditer(record.text):
         slug = _safe_slug(match.group(1))
         if slug:
@@ -225,7 +248,7 @@ def _validate_target(target: str, *, expected_action: str | None = None) -> None
     if not isinstance(target, str) or _has_control_or_backslash(target) or has_secret(target):
         raise ValueError("unsafe target in link candidate")
     prefix, sep, rest = target.partition(":")
-    if sep != ":":
+    if sep != ":" or not rest:
         raise ValueError(f"disallowed target format in link candidate: {target}")
     if prefix == "memory":
         if expected_action is not None and expected_action != "cite":
@@ -236,7 +259,7 @@ def _validate_target(target: str, *, expected_action: str | None = None) -> None
     if prefix == "note":
         if expected_action is not None and expected_action != "cite":
             raise ValueError("note target must use action='cite'")
-        if _safe_note(rest) != rest:
+        if _safe_note(rest, require_md=False) != rest:
             raise ValueError(f"disallowed note target in link candidate: {target}")
         return
     if prefix == "project":
@@ -282,7 +305,7 @@ def _validate_serialized_candidate(payload: dict[str, Any]) -> None:
     if reason not in _ALLOWED_REASONS:
         raise ValueError(f"disallowed link candidate reason: {reason}")
     oid = payload.get("oid", "")
-    if oid != "" and _safe_slug(str(oid)) != str(oid):
+    if not isinstance(oid, str) or (oid != "" and _safe_slug(oid) != oid):
         raise ValueError("disallowed oid in serialized link candidate")
     targets = payload.get("memory_ids")
     if not isinstance(targets, list) or not targets:
@@ -295,15 +318,33 @@ def _validate_serialized_candidate(payload: dict[str, Any]) -> None:
     edge = changes.get("edge")
     if not isinstance(edge, dict):
         raise ValueError("link candidate changes must carry an edge mapping")
+    if set(edge.keys()) != {"kind", "target", "app", "session_id", "offset"}:
+        raise ValueError("edge must contain exact keys: kind, target, app, session_id, offset")
     if edge.get("kind") != action:
         raise ValueError("edge kind mismatch in serialized link candidate")
     edge_target = edge.get("target")
     if not isinstance(edge_target, str) or edge_target not in targets:
         raise ValueError("edge target mismatch in serialized link candidate")
     _validate_target(edge_target, expected_action=action)
-    edge_project = edge.get("project", "")
-    if edge_project != "" and _safe_slug(str(edge_project)) != str(edge_project):
-        raise ValueError("disallowed edge project in serialized link candidate")
+    edge_app = edge.get("app")
+    if not isinstance(edge_app, str) or not edge_app or _safe_slug(edge_app) != edge_app:
+        raise ValueError("disallowed edge app in serialized link candidate")
+    edge_session_id = edge.get("session_id")
+    if (
+        not isinstance(edge_session_id, str)
+        or not edge_session_id
+        or _has_control_or_backslash(edge_session_id)
+        or edge_session_id.strip(" ") != edge_session_id
+        or len(edge_session_id) > 200
+        or ".." in edge_session_id
+        or "/" in edge_session_id
+        or not _SESSION_ID.fullmatch(edge_session_id)
+        or has_secret(edge_session_id)
+    ):
+        raise ValueError("disallowed edge session_id in serialized link candidate")
+    edge_offset = edge.get("offset")
+    if not isinstance(edge_offset, int) or isinstance(edge_offset, bool) or edge_offset < 0:
+        raise ValueError("disallowed edge offset in serialized link candidate")
     evidence = payload.get("evidence")
     if not isinstance(evidence, list) or not evidence:
         raise ValueError("link candidate must carry non-empty evidence")

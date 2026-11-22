@@ -112,7 +112,7 @@ def test_unsafe_record_project_values_rejected(bad_project: str) -> None:
 
 def test_multiline_transcript_still_extracts_valid_tokens_bounded_by_whitespace() -> None:
     links = extract_conversation_links(
-        _record("First memory:mem-01\nSecond note:docs/a.md\tThird project=lumen-lab\r\nDone")
+        _record("First memory:mem-01.\nSecond note:docs/a.md, Third project=lumen-lab.\r\nDone")
     )
     assert {(item.kind, item.target) for item in links} == {
         ("cite", "memory:mem-01"),
@@ -313,3 +313,228 @@ def test_pre_staging_rejects_absolute_path_or_secret_in_evidence(tmp_path: Path)
             tmp_path, "bad-evidence", [bad], created_at="2026-11-22T01:00:00Z"
         )
     assert not (tmp_path / "_candidates" / "dream" / "bad-evidence").exists()
+
+
+def test_note_without_md_accepted_while_wikilink_requires_md_and_trims_spaces(
+    tmp_path: Path,
+) -> None:
+    links = extract_conversation_links(
+        _record(
+            "See note:docs/plan note:README [[  Team/Plan.md  ]] "
+            "[[notes/Case.MD]] [[notes/plain]] [[  bad\nname.md  ]] "
+            "[[  bad\tname.md  ]] [[   ]]",
+            project="lumen-lab",
+        )
+    )
+    assert [(item.kind, item.target) for item in links] == [
+        ("cite", "note:docs/plan"),
+        ("cite", "note:README"),
+        ("cite", "note:Team/Plan.md"),
+        ("cite", "note:notes/Case.MD"),
+        ("relate", "project:lumen-lab"),
+    ]
+    assert stage_conversation_links(
+        tmp_path, "note-variants", links, created_at="2026-11-22T01:00:00Z"
+    )
+
+
+def test_changes_edge_strictly_five_keys_while_project_and_oid_preserved(tmp_path: Path) -> None:
+    links = extract_conversation_links(_record("memory:mem-1", project="lumen-lab"))
+    assert len(links) == 2
+    for link in links:
+        assert link.project == "lumen-lab"
+        cand = link.to_candidate()
+        assert cand.oid == "lumen-lab"
+        assert set(cand.changes.keys()) == {"edge"}
+        assert set(cand.changes["edge"].keys()) == {
+            "kind",
+            "target",
+            "app",
+            "session_id",
+            "offset",
+        }
+        assert "project" not in cand.changes["edge"]
+
+    assert stage_conversation_links(
+        tmp_path, "edge-5keys", links, created_at="2026-11-22T01:00:00Z"
+    )
+    concept_text = (tmp_path / "_candidates" / "dream" / "edge-5keys" / "lumen-lab.md").read_text(
+        encoding="utf-8"
+    )
+    assert "kind: cite" in concept_text
+    assert "offset: 42" in concept_text
+
+
+@pytest.mark.parametrize(
+    "mutator",
+    [
+        lambda edge: edge.__setitem__("project", "lumen-lab"),
+        lambda edge: edge.__setitem__("extra", "nope"),
+        lambda edge: edge.pop("offset"),
+        lambda edge: edge.pop("app"),
+        lambda edge: edge.__setitem__("app", ""),
+        lambda edge: edge.__setitem__("app", "../bad"),
+        lambda edge: edge.__setitem__("app", "bad/app"),
+        lambda edge: edge.__setitem__("session_id", ""),
+        lambda edge: edge.__setitem__("session_id", "../escape"),
+        lambda edge: edge.__setitem__("session_id", "bad session"),
+        lambda edge: edge.__setitem__("offset", -1),
+        lambda edge: edge.__setitem__("offset", True),
+        lambda edge: edge.__setitem__("offset", "42"),
+    ],
+)
+def test_pre_staging_rejects_bad_edge_keys_and_edge_fields(
+    tmp_path: Path, mutator: Any
+) -> None:
+    class MutatedEdgeLink(ConversationLinkCandidate):
+        def to_candidate(self) -> LinkCandidate:
+            base = super().to_candidate()
+            mutator(base.changes["edge"])
+            return base
+
+    bad: Any = MutatedEdgeLink(
+        kind="cite",
+        target="memory:mem-1",
+        app="lumen",
+        session_id="s-1",
+        offset=1,
+        project="lumen-lab",
+    )
+    with pytest.raises(ValueError):
+        stage_conversation_links(
+            tmp_path, "bad-edge", [bad], created_at="2026-11-22T01:00:00Z"
+        )
+    assert not (tmp_path / "_candidates" / "dream" / "bad-edge").exists()
+
+
+@pytest.mark.parametrize(
+    "bad_target",
+    [
+        "note:",
+        "memory:",
+        "project:",
+        "note:  docs/plan  ",
+        "note:docs/plan?x=1",
+        "note:docs/plan#sec",
+        'note:"docs/plan"',
+        "note:'docs/plan'",
+        "note:.",
+        "note:..",
+        "note:docs/..",
+        "note:" + ("a" * 301),
+    ],
+)
+def test_pre_staging_rejects_disallowed_note_and_empty_targets(
+    tmp_path: Path, bad_target: str
+) -> None:
+    bad = ConversationLinkCandidate(
+        kind="relate" if bad_target.startswith("project:") else "cite",
+        target=bad_target,
+        app="lumen",
+        session_id="s-1",
+        offset=1,
+        project="lumen-lab",
+    )
+    with pytest.raises(ValueError):
+        stage_conversation_links(
+            tmp_path, "bad-note-target", [bad], created_at="2026-11-22T01:00:00Z"
+        )
+
+
+@pytest.mark.parametrize(
+    "malformed",
+    [
+        "memory:line\nbreak",
+        "memory:line\rbreak",
+        "memory:line\tbreak",
+        "memory:a\x00b",
+        "memory:a\x1fb",
+        "memory:a\x7fb",
+        "memory:a?x=1",
+        "memory:a#sec",
+        "memory:a:b",
+        "memory:a=b",
+        "memory:a@b",
+        "memory:a..",
+        "memory:a..,",
+        "memory:a...",
+        "note:a\nb",
+        "note:a\rb",
+        "note:a\tb",
+        "note:a\x00b",
+        "note:a\x1fb",
+        "note:a\x7fb",
+        "note:a?q=1",
+        "note:a#sec",
+        "note:docs/..",
+        "note:..",
+        "note:.",
+        "note:...",
+        'note:"docs/a.md"',
+        "note:'docs/a.md'",
+        '[["Team/Plan.md"]]',
+        "[['Team/Plan.md']]",
+        "[[Team/Plan.md?q=1]]",
+        "[[Team/Plan.md#sec]]",
+        "[[  bad\rname.md  ]]",
+        "[[  bad\x00name.md  ]]",
+        "[[  bad\\name.md  ]]",
+        "project:a\nb",
+        "project:a\rb",
+        "project:a\tb",
+        "project:a\x00b",
+        "project=a\rb",
+        "project=a\nb",
+        "project=a\tb",
+        "project=a\x00b",
+        "project:a?x=1",
+        "project=a#sec",
+        "project:a:b",
+        "project=a=b",
+        "project:a@b",
+        "project:a..",
+        "project=a..",
+        "foo/memory:mem-1",
+        "x-note:docs/plan",
+        "a:project=lumen-lab",
+        "1.memory:mem-1",
+        "Note: please check the logs.",
+        "Project: update readme.",
+    ],
+)
+def test_no_truncate_then_accept_across_all_parser_branches(malformed: str) -> None:
+    assert extract_conversation_links(_record(malformed)) == []
+
+
+@pytest.mark.parametrize(
+    "raw_project",
+    [
+        "lumen-lab\n",
+        "lumen-lab\r",
+        "lumen-lab\t",
+        "lumen-lab\x00",
+        "\nlumen-lab",
+        "  lumen-lab\n  ",
+        "  lumen-lab\r\n",
+        "  lumen-lab\t ",
+    ],
+)
+def test_record_project_trailing_or_leading_control_chars_rejected(raw_project: str) -> None:
+    assert extract_conversation_links(_record("hello", project=raw_project)) == []
+
+
+def test_safe_prose_delimiters_preserve_valid_tokens() -> None:
+    text = (
+        '请对照「memory:mem-1」，(note:docs/plan.v1)、"project=lumen-lab"。'
+        "See memory:mem-2; note:specs/api! project:core-2? [note:docs/extra]."
+    )
+    links = extract_conversation_links(_record(text))
+    assert {(item.kind, item.target) for item in links} == {
+        ("cite", "memory:mem-1"),
+        ("cite", "note:docs/plan.v1"),
+        ("relate", "project:lumen-lab"),
+        ("cite", "memory:mem-2"),
+        ("cite", "note:specs/api"),
+        ("relate", "project:core-2"),
+        ("cite", "note:docs/extra"),
+    }
