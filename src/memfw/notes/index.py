@@ -33,6 +33,7 @@ from typing import Any, Protocol
 import yaml
 
 from ..index.fts_terms import MAX_TERMS, query_terms, short_terms_clause, split_short_terms
+from ..note_keywords import plan_note_query, record_note_keywords
 from . import http as notes_http
 
 HEADING_RE = re.compile(r"^(#{1,6})\s+(.+?)\s*$")
@@ -1463,11 +1464,30 @@ class NotesIndex:
                 since=since,
                 until=until,
             )
+            plan = plan_note_query(query)
             lexical = (
-                self._fts_search(connection, query, candidate_limit, filters)
+                self._fts_search(connection, plan.search_text, candidate_limit, filters)
                 if mode in {"fts", "hybrid"}
                 else []
             )
+            if plan.shadow_text and mode in {"fts", "hybrid"}:
+                started = time.perf_counter()
+                try:
+                    shadow_rows = self._fts_search(
+                        connection, plan.shadow_text, candidate_limit, filters
+                    )
+                except Exception:
+                    record_note_keywords("note_keywords_shadow_error")
+                else:
+                    elapsed_ms = int((time.perf_counter() - started) * 1000)
+                    record_note_keywords(
+                        "note_keywords_shadow",
+                        primary_hits=len(lexical),
+                        shadow_hits=len(shadow_rows),
+                        elapsed_ms=elapsed_ms,
+                    )
+            elif plan.reason:
+                record_note_keywords(plan.reason)
             semantic = (
                 self._vector_search(connection, query, candidate_limit, filters)
                 if mode in {"vector", "hybrid"}

@@ -14,6 +14,8 @@ import time
 from collections.abc import Sequence
 from dataclasses import dataclass
 
+from memfw.note_keywords import plan_note_query, record_note_keywords
+
 _MIN_N = 20
 _DENSE_DIM = 64
 _Z = 1.959963984540054
@@ -138,11 +140,29 @@ def compare_sparse_hybrid(
     bm25_hit: list[bool] = []
     hybrid_hit: list[bool] = []
     for item in queries:
-        query_tokens = cut_chinese(item.text)
+        plan = plan_note_query(item.text)
+        query_tokens = cut_chinese(plan.search_text)
         started = time.perf_counter()
         sparse_positions = _bm25_order(model, tokens, query_tokens, limit)
         bm25_ms.append((time.perf_counter() - started) * 1000.0)
         sparse_ids = [ids[int(position)] for position in sparse_positions]
+        if plan.shadow_text:
+            shadow_started = time.perf_counter()
+            try:
+                shadow_positions = _bm25_order(
+                    model, tokens, cut_chinese(plan.shadow_text), limit
+                )
+            except Exception:
+                record_note_keywords("note_keywords_shadow_error")
+            else:
+                record_note_keywords(
+                    "note_keywords_shadow",
+                    primary_hits=len(sparse_ids),
+                    shadow_hits=len(shadow_positions),
+                    elapsed_ms=int((time.perf_counter() - shadow_started) * 1000),
+                )
+        elif plan.reason:
+            record_note_keywords(plan.reason)
         started = time.perf_counter()
         query_dense = _dense(query_tokens)
         dense_order = sorted(
