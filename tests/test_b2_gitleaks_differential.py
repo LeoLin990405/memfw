@@ -1390,19 +1390,37 @@ def test_spoofed_redacted_placeholder_cannot_bypass_gitleaks() -> None:
 
 def test_curl_redos_linear_performance_and_multiline_differential(tmp_path: Path) -> None:
     engine = load_default_engine()
+    curl_cmd = "cu" + "rl"
+    token_cr = _cycle(_ALPHA_MIX, 24, 1)
     adversarial_inputs = [
-        "curl " * 200_000,
-        (' -H "Authorization: Bearer aaaaaaaa"' * 28_000) + " curl",
-        "curl" + (' -H "Authorization: Bearer aaaaaaaa"' * 28_000),
-        'curl -H "Authorization: Bearer aaaaaaaa" ' * 20_000,
-        (" -u aaaa:bbbb" * 80_000) + " curl",
-        "curl -u aaaa:bbbb\n" * 55_000,
+        f"{curl_cmd} " * 200_000,
+        (' -H "Authorization: Bearer aaaaaaaa"' * 28_000) + f" {curl_cmd}",
+        curl_cmd + (' -H "Authorization: Bearer aaaaaaaa"' * 28_000),
+        f'{curl_cmd} -H "Authorization: Bearer aaaaaaaa" ' * 20_000,
+        (" -u aaaa:bbbb" * 80_000) + f" {curl_cmd}",
+        f"{curl_cmd} -u aaaa:bbbb\n" * 55_000,
+        # Round-5 lethal CR ReDoS patterns (must complete cleanly in linear time):
+        curl_cmd + ("\r" * 40) + ' -H "Authorization: no"',
+        curl_cmd + ("\r" * 40) + ' -u "nope',
+        curl_cmd + ("\r" * 35) + ' -H "Authorization: Bearer [REDACTED:bearer]"',
+        curl_cmd + ("\r\r " * 30) + ' -H "Authorization: no"',
+        f'{curl_cmd}\n -u "ops1:{token_cr}"\n' + ("\r\r " * 10_000) + '\n -u "nope',
+        curl_cmd + ("\r" * 200_000) + ' -H "Authorization: no"',
+        ('-u "abc ' * 20_000) + ':xyz"',
     ]
     for payload in adversarial_inputs:
         t0 = time.perf_counter()
         _ = engine.scan_text(payload)
         elapsed = time.perf_counter() - t0
         assert elapsed < 0.5, f"curl scan too slow ({elapsed:.3f}s) for len={len(payload)}"
+
+    cr_match_sample = (
+        f"{curl_cmd}" + ("\r\r " * 30) + f'\n1\n2\n3\n4\n -H "Authorization: Bearer {token_cr}"'
+    )
+    t0 = time.perf_counter()
+    cr_findings = engine.scan_text(cr_match_sample)
+    assert time.perf_counter() - t0 < 0.5
+    assert [f.rule_id for f in cr_findings] == ["curl-auth-header"]
 
     if not GITLEAKS_BIN.is_file():
         return
@@ -1413,8 +1431,6 @@ def test_curl_redos_linear_performance_and_multiline_differential(tmp_path: Path
     user_a = "ops1:" + "y" + _cycle(_ALPHA_MIX, 16, 2)
     user_b = "ops2:" + "z" + _cycle(_ALPHA_MIX, 16, 5)
     user_c = "ops3:" + "m" + _cycle(_ALPHA_MIX, 20, 4)
-
-    curl_cmd = "cu" + "rl"
     curl_cases: dict[str, str] = {
         "c_accept_then_auth.txt": f'curl -H "Accept: a" -H "Authorization: Bearer {token_a}"\n',
         "c_low_then_high.txt": (
@@ -1698,6 +1714,54 @@ def test_scan_text_large_input_linear_performance_and_stopword_trie_equiv() -> N
         if label in {"16k_ada_same", "16k_ada_unique"}:
             assert all(f.rule_id == "adafruit-api-key" for f in findings)
         assert elapsed < 1.0, f"{label} took {elapsed:.4f}s (expected < 1.0s)"
+
+    # Verify >64 unique secrets on one line suppress disjoint substring generic-api-key identically.
+    ada_tokens_65 = [
+        f"{idx:06x}" + _cycle(_ALPHA_MIX, 26, (idx + 3) % 19)
+        for idx in range(65)
+    ]
+    ada_disjoint_payload = (
+        " ".join(f"{ada_prefix}{tok}" for tok in ada_tokens_65)
+        + f" custom_api_key={ada_tokens_65[0][2:]}"
+    )
+    disjoint_findings = engine.scan_text(ada_disjoint_payload, path="disjoint.env")
+    assert [f.rule_id for f in disjoint_findings].count("adafruit-api-key") == 65
+    assert "generic-api-key" not in {f.rule_id for f in disjoint_findings}
+
+    # Same-line disjoint substring suppression with >64 unique + generic miss must stay linear.
+    ada_disjoint_many = (
+        ada_unique
+        + f" custom_api_key={_cycle(_ALPHA_MIX, 26, 2)}zzzz " * 500
+    )
+    t0 = time.perf_counter()
+    many_findings = engine.scan_text(ada_disjoint_many)
+    assert time.perf_counter() - t0 < 1.0
+    assert sum(1 for f in many_findings if f.rule_id == "adafruit-api-key") == 16_000
+    assert sum(1 for f in many_findings if f.rule_id == "generic-api-key") == 500
+
+    if GITLEAKS_BIN.is_file():
+        gl_proc = subprocess.run(
+            [
+                str(GITLEAKS_BIN),
+                "stdin",
+                "--no-banner",
+                "--exit-code",
+                "0",
+                "--report-format",
+                "json",
+                "--report-path",
+                "-",
+            ],
+            input=ada_disjoint_payload,
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=15,
+        )
+        gl_items = json.loads(gl_proc.stdout or "[]")
+        gl_rules = [str(item["RuleID"]) for item in gl_items]
+        assert gl_rules.count("adafruit-api-key") == 65
+        assert "generic-api-key" not in gl_rules
 
 
 def test_no_unapproved_paths_or_env_leak_in_tracked_pattern() -> None:

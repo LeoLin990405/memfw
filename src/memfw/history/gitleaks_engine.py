@@ -47,6 +47,9 @@ _INLINE_FLAG_SCOPED_RE = re.compile(r"\(\?([imsU-]+):")
 _SUPPORTED_PY_FLAGS = ("i", "m", "s")
 _CURL_LAZY_PREFIX = r"\bcurl\b(?:.*?|.*?(?:[\r\n]{1,2}.*?){1,5})"
 _CURL_GREEDY_PREFIX = r"\bcurl\b(?:.*|.*(?:[\r\n]{1,2}.*){1,5})"
+_CURL_DISJOINT_LAZY_PREFIX = r"\bcurl\b(?:[^\n]*?|[^\n]*?(?:\n\n?[^\n]*?){1,5})"
+_CURL_DISJOINT_GREEDY_PREFIX = r"\bcurl\b(?:[^\n]*|[^\n]*(?:\n\n?[^\n]*){1,5})"
+_CURL_MAX_CR_IN_WINDOW = 12
 _CURL_WORD_RE = re.compile(r"\bcurl\b", re.ASCII)
 _CURL_HEADER_START_RE = re.compile(
     r"[ \t\n\r](?:-H|--header)(?:=|[ \t]{0,5})[\"']"
@@ -523,34 +526,51 @@ class _NewlineBreakIndex:
         return head_breaks + (self._prefix[idx_b] - self._prefix[idx_a])
 
 
+def _cr_offsets(text: str, start: int) -> list[int]:
+    offsets: list[int] = []
+    pos = text.find("\r", start)
+    while pos != -1:
+        offsets.append(pos)
+        pos = text.find("\r", pos + 1)
+    return offsets
+
+
 def _iter_curl_prefiltered_matches(
-    text: str, full_regex: re.Pattern[str], flag_regex: re.Pattern[str]
+    text: str,
+    full_regex: re.Pattern[str],
+    flag_regex: re.Pattern[str],
+    tail_regex: re.Pattern[str],
+    disjoint_regex: re.Pattern[str],
 ) -> Iterator[re.Match[str]]:
     curl_starts = [match.start() for match in _CURL_WORD_RE.finditer(text)]
     if not curl_starts:
         return
 
-    flag_starts: list[int] = []
-    pos = curl_starts[0] + 4
-    text_len = len(text)
-    while pos < text_len:
-        f_match = flag_regex.search(text, pos)
-        if f_match is None:
-            break
-        flag_starts.append(f_match.start())
-        next_pos = f_match.end()
-        if next_pos > f_match.start() and text[next_pos - 1] in " \t\n\r":
-            next_pos -= 1
-        pos = max(pos + 1, next_pos)
+    # Scan short flag-header prefixes in linear time, then validate each candidate with
+    # tail_regex.match so neither nested multi-line quoted flags are skipped nor malformed
+    # prefixes (e.g. `-H "Authorization: no"`) reach the {1,5} bridge regex.
+    tail_starts: list[int] = []
+    cum_max_ends: list[int] = []
+    cur_max_end = 0
+    for pm in flag_regex.finditer(text, curl_starts[0] + 4):
+        t_match = tail_regex.match(text, pm.start())
+        if t_match is not None:
+            tail_starts.append(t_match.start())
+            if t_match.end() > cur_max_end:
+                cur_max_end = t_match.end()
+            cum_max_ends.append(cur_max_end)
 
-    if not flag_starts:
+    if not tail_starts:
         return
 
     breaks = _NewlineBreakIndex(text)
+    cr_offsets = _cr_offsets(text, curl_starts[0] + 4) if "\r" in text else []
     prev_end = 0
+    prev_last_ti = 0
     ci = 0
+    text_len = len(text)
     num_curls = len(curl_starts)
-    num_flags = len(flag_starts)
+    num_tails = len(tail_starts)
 
     while ci < num_curls:
         c_start = curl_starts[ci]
@@ -558,14 +578,27 @@ def _iter_curl_prefiltered_matches(
             ci = bisect_left(curl_starts, prev_end, lo=ci + 1)
             continue
 
-        fi = bisect_left(flag_starts, c_start + 4)
-        if fi >= num_flags:
+        ti = bisect_left(tail_starts, c_start + 4)
+        if ti >= num_tails:
             break
-        if breaks.count(c_start + 4, flag_starts[fi]) > 5:
+        if breaks.count(c_start + 4, tail_starts[ti]) > 5:
             ci += 1
             continue
 
-        match = full_regex.match(text, c_start)
+        last_ti = max(ti, prev_last_ti)
+        while last_ti + 1 < num_tails and breaks.count(c_start + 4, tail_starts[last_ti + 1]) <= 5:
+            last_ti += 1
+        prev_last_ti = last_ti
+
+        win_end = cum_max_ends[last_ti]
+        endpos = win_end if win_end == text_len else min(text_len, win_end + 1)
+        if cr_offsets:
+            cr_count = bisect_left(cr_offsets, endpos) - bisect_left(cr_offsets, c_start + 4)
+        else:
+            cr_count = 0
+        rx = full_regex if cr_count <= _CURL_MAX_CR_IN_WINDOW else disjoint_regex
+
+        match = rx.match(text, c_start, endpos)
         if match is not None:
             yield match
             prev_end = match.end()
@@ -598,6 +631,8 @@ class CompiledRule:
     keywords: tuple[str, ...]
     allowlists: tuple[CompiledAllowlist, ...]
     curl_flag_regex: re.Pattern[str] | None = None
+    curl_tail_regex: re.Pattern[str] | None = None
+    curl_disjoint_regex: re.Pattern[str] | None = None
 
     @classmethod
     def from_dict(cls, raw: Mapping[str, Any]) -> CompiledRule:
@@ -608,12 +643,22 @@ class CompiledRule:
         keywords = tuple(str(kw).lower() for kw in raw.get("keywords", ()) if str(kw))
         allowlists = tuple(CompiledAllowlist.from_dict(al) for al in raw.get("allowlists", ()))
         curl_flag_regex: re.Pattern[str] | None = None
+        curl_tail_regex: re.Pattern[str] | None = None
+        curl_disjoint_regex: re.Pattern[str] | None = None
         if raw_regex:
             raw_str = str(raw_regex)
             if raw_str.startswith(_CURL_LAZY_PREFIX):
                 curl_flag_regex = _CURL_HEADER_START_RE
+                curl_tail_regex = compile_re2(raw_str[len(_CURL_LAZY_PREFIX) :])
+                curl_disjoint_regex = compile_re2(
+                    _CURL_DISJOINT_LAZY_PREFIX + raw_str[len(_CURL_LAZY_PREFIX) :]
+                )
             elif raw_str.startswith(_CURL_GREEDY_PREFIX):
                 curl_flag_regex = _CURL_USER_START_RE
+                curl_tail_regex = compile_re2(raw_str[len(_CURL_GREEDY_PREFIX) :])
+                curl_disjoint_regex = compile_re2(
+                    _CURL_DISJOINT_GREEDY_PREFIX + raw_str[len(_CURL_GREEDY_PREFIX) :]
+                )
         return cls(
             rule_id=str(raw["id"]),
             description=str(raw.get("description") or ""),
@@ -624,12 +669,24 @@ class CompiledRule:
             keywords=keywords,
             allowlists=allowlists,
             curl_flag_regex=curl_flag_regex,
+            curl_tail_regex=curl_tail_regex,
+            curl_disjoint_regex=curl_disjoint_regex,
         )
 
     def iter_matches(self, text: str) -> Iterator[re.Match[str]]:
         assert self.regex is not None
-        if self.curl_flag_regex is not None:
-            return _iter_curl_prefiltered_matches(text, self.regex, self.curl_flag_regex)
+        if (
+            self.curl_flag_regex is not None
+            and self.curl_tail_regex is not None
+            and self.curl_disjoint_regex is not None
+        ):
+            return _iter_curl_prefiltered_matches(
+                text,
+                self.regex,
+                self.curl_flag_regex,
+                self.curl_tail_regex,
+                self.curl_disjoint_regex,
+            )
         return self.regex.finditer(text)
 
 
@@ -671,67 +728,100 @@ def _newline_offsets(text: str) -> list[int]:
 
 
 class _LineSuppressionIndex:
-    """Per-line O(1) exact + O(log M) interval overlap index for generic-api-key suppression."""
+    """Exact substring-containment index for generic-api-key suppression on a line."""
 
-    __slots__ = ("_exact", "_n", "_secrets", "_size", "_starts", "_tree")
+    __slots__ = ("_exact", "_gram4", "_index_built", "_memo", "_rare_other", "_short")
 
     def __init__(self, items: list[tuple[GitleaksFinding, str]]) -> None:
         self._exact: set[str] = {secret for _, secret in items if secret}
-        non_empty = [
-            (finding.secret_start, finding.secret_end, secret)
-            for finding, secret in items
-            if secret
-        ]
-        non_empty.sort(key=lambda entry: (entry[0], entry[1]))
-        self._n = len(non_empty)
-        self._starts = [entry[0] for entry in non_empty]
-        self._secrets = [entry[2] for entry in non_empty]
-        if self._n > 0 and len(self._exact) > 64:
-            size = 1
-            while size < self._n:
-                size *= 2
-            tree = [-1] * (2 * size)
-            for idx, entry in enumerate(non_empty):
-                tree[size + idx] = entry[1]
-            for node in range(size - 1, 0, -1):
-                tree[node] = max(tree[2 * node], tree[2 * node + 1])
-            self._size = size
-            self._tree = tree
-        else:
-            self._size = 0
-            self._tree = []
+        self._memo: dict[str, bool] = {}
+        self._index_built = False
+        self._short: tuple[str, ...] = ()
+        self._gram4: dict[str, list[str]] = {}
+        self._rare_other: dict[str, list[str]] = {}
+
+    def _build_indexes(self) -> None:
+        short: list[str] = []
+        long_items: list[str] = []
+        gram4: dict[str, list[str]] = defaultdict(list)
+        for other in self._exact:
+            if len(other) < 4:
+                short.append(other)
+                continue
+            long_items.append(other)
+            seen_q: set[str] = set()
+            for idx in range(len(other) - 3):
+                qgram = other[idx : idx + 4]
+                if qgram not in seen_q:
+                    seen_q.add(qgram)
+                    gram4[qgram].append(other)
+        rare_other: dict[str, list[str]] = defaultdict(list)
+        for other in long_items:
+            best_q = min(
+                (other[idx : idx + 4] for idx in range(len(other) - 3)),
+                key=lambda qgram: len(gram4[qgram]),
+            )
+            rare_other[best_q].append(other)
+        self._short = tuple(short)
+        self._gram4 = dict(gram4)
+        self._rare_other = dict(rare_other)
+        self._index_built = True
+
+    def _matches_substring(self, secret: str) -> bool:
+        if len(self._exact) <= 64:
+            return any(secret in other or other in secret for other in self._exact)
+        if not self._index_built:
+            self._build_indexes()
+        if self._short and any(other in secret for other in self._short):
+            return True
+        secret_len = len(secret)
+        if secret_len < 4:
+            return any(secret in other for other in self._exact)
+
+        # Direction B: secret in other (query rarest 4-gram of secret).
+        gram4 = self._gram4
+        best_bucket: list[str] | None = None
+        best_len = 1 << 60
+        for idx in range(secret_len - 3):
+            bucket = gram4.get(secret[idx : idx + 4])
+            if not bucket:
+                best_bucket = None
+                break
+            blen = len(bucket)
+            if blen < best_len:
+                best_len = blen
+                best_bucket = bucket
+                if blen == 1:
+                    break
+        if best_bucket is not None and any(secret in other for other in best_bucket):
+            return True
+
+        # Direction A: other in secret (each long other lives under its single rarest 4-gram).
+        rare_other = self._rare_other
+        if rare_other:
+            checked_q: set[str] = set()
+            for idx in range(secret_len - 3):
+                qgram = secret[idx : idx + 4]
+                if qgram in checked_q:
+                    continue
+                checked_q.add(qgram)
+                bucket_a = rare_other.get(qgram)
+                if bucket_a and any(other in secret for other in bucket_a):
+                    return True
+        return False
 
     def suppresses(self, finding: GitleaksFinding, secret: str) -> bool:
-        if not secret or self._n == 0:
+        del finding
+        if not secret or not self._exact:
             return False
         if secret in self._exact:
             return True
-        if len(self._exact) <= 64:
-            return any(secret in other or other in secret for other in self._exact)
-        right = bisect_left(self._starts, finding.secret_end)
-        if right == 0:
-            return False
-        g_start = finding.secret_start
-        stack = [(1, 0, self._size)]
-        tree = self._tree
-        secrets = self._secrets
-        size = self._size
-        while stack:
-            node, left_bound, right_bound = stack.pop()
-            if left_bound >= right or tree[node] <= g_start:
-                continue
-            if node >= size:
-                idx = node - size
-                if idx < self._n:
-                    other_secret = secrets[idx]
-                    if secret in other_secret or other_secret in secret:
-                        return True
-                continue
-            mid = (left_bound + right_bound) // 2
-            if mid < right:
-                stack.append((2 * node + 1, mid, right_bound))
-            stack.append((2 * node, left_bound, mid))
-        return False
+        cached = self._memo.get(secret)
+        if cached is not None:
+            return cached
+        matched = self._matches_substring(secret)
+        self._memo[secret] = matched
+        return matched
 
 
 class GitleaksEngine:
