@@ -1395,6 +1395,10 @@ def test_curl_redos_linear_performance_and_multiline_differential(tmp_path: Path
         "curl " * 25000 + "-u opsuser9:" + _cycle(_ALPHA_MIX, 18, 2),
         "curl -u " * 25000,
         "curl -H " * 25000,
+        "curl" + ' -H "Authorization: Bearer aaaaaaaa"' * 8000,
+        (' -H "Authorization: Bearer aaaaaaaa"' * 8000) + " curl",
+        (" -u aaaa:bbbb" * 8000) + " curl",
+        "curl" + (" -u aaaa:bbbb" * 8000),
     ]
     for payload in adversarial_inputs:
         t0 = time.perf_counter()
@@ -1423,6 +1427,16 @@ def test_curl_redos_linear_performance_and_multiline_differential(tmp_path: Path
         "c_two_headers.txt": (
             f'curl -H "Authorization: Bearer {token_a}" '
             f'-H "Authorization: Bearer {token_b}"\n'
+        ),
+        "c_backslash_cont.txt": (
+            "curl https://example.test/api \\\n"
+            f'  -H "Authorization: Bearer {token_a}"\n'
+        ),
+        "c_crlf_5.txt": (
+            f'curl\r\n1\r\n2\r\n3\r\n4\r\n5\r\n-H "Authorization: Bearer {token_a}"\r\n'
+        ),
+        "c_crlf_6.txt": (
+            f'curl\r\n1\r\n2\r\n3\r\n4\r\n5\r\n6\r\n-H "Authorization: Bearer {token_a}"\r\n'
         ),
     }
     corpus = tmp_path / "curl_diff"

@@ -15,6 +15,7 @@ import functools
 import json
 import math
 import re
+from bisect import bisect_left
 from collections import Counter
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
@@ -385,58 +386,102 @@ class _CurlCombinedMatch:
         return self._tail.group(group)
 
 
-def _bridge_breaks_ok(text: str, start: int, end: int) -> bool:
-    """Return True iff ``text[start:end]`` uses at most 5 ``[\\r\\n]{1,2}`` breaks."""
+class _NewlineBreakIndex:
+    """Prefix-sum index over maximal ``\\n`` runs for O(log k) bridge break queries."""
 
-    breaks = 0
-    pos = text.find("\n", start, end)
-    while pos != -1:
-        breaks += 1
-        if breaks > 5:
-            return False
-        nxt = pos + 1
-        if nxt < end and text[nxt] == "\n":
-            nxt += 1
-        pos = text.find("\n", nxt, end)
-    return True
+    __slots__ = ("_prefix", "_run_ends", "_run_starts")
 
+    def __init__(self, text: str) -> None:
+        run_starts: list[int] = []
+        run_ends: list[int] = []
+        prefix: list[int] = [0]
+        pos = text.find("\n")
+        text_len = len(text)
+        while pos != -1:
+            end = pos + 1
+            while end < text_len and text[end] == "\n":
+                end += 1
+            run_starts.append(pos)
+            run_ends.append(end)
+            prefix.append(prefix[-1] + ((end - pos + 1) // 2))
+            pos = text.find("\n", end)
+        self._run_starts = run_starts
+        self._run_ends = run_ends
+        self._prefix = prefix
 
-def _earliest_reachable_curl(text: str, prev_end: int, t_start: int) -> int | None:
-    if t_start - prev_end < 4:
-        return None
-    # At most 5 [\r\n]{1,2} steps can bridge at most 10 '\n' characters.
-    search_floor = prev_end
-    scan_pos = t_start
-    newlines_seen = 0
-    while scan_pos > prev_end:
-        nl = text.rfind("\n", prev_end, scan_pos)
-        if nl == -1:
-            break
-        newlines_seen += 1
-        if newlines_seen > 10:
-            search_floor = nl + 1
-            break
-        scan_pos = nl
-
-    line_start = search_floor
-    while line_start < t_start:
-        nl = text.find("\n", line_start, t_start)
-        line_end = t_start if nl == -1 else nl
-        match = _CURL_WORD_RE.search(text, line_start, line_end)
-        if match is not None and _bridge_breaks_ok(text, match.end(), t_start):
-            return match.start()
-        if nl == -1:
-            break
-        line_start = nl + 1
-    return None
+    def count(self, start: int, end: int) -> int:
+        if not self._run_starts or start >= end:
+            return 0
+        idx_a = bisect_left(self._run_starts, start)
+        head_breaks = 0
+        if idx_a > 0 and self._run_ends[idx_a - 1] > start:
+            prev_end = self._run_ends[idx_a - 1]
+            if prev_end >= end:
+                return (end - start + 1) // 2
+            head_breaks = (prev_end - start + 1) // 2
+        idx_b = bisect_left(self._run_starts, end)
+        if idx_b <= idx_a:
+            return head_breaks
+        last = idx_b - 1
+        if self._run_ends[last] > end:
+            partial = (end - self._run_starts[last] + 1) // 2
+            return head_breaks + (self._prefix[last] - self._prefix[idx_a]) + partial
+        return head_breaks + (self._prefix[idx_b] - self._prefix[idx_a])
 
 
 def _iter_curl_windowed_matches(
     text: str, tail_regex: re.Pattern[str], *, greedy: bool
 ) -> Iterator[_CurlCombinedMatch]:
-    tail_matches: list[re.Match[str]] = []
-    pos = 0
+    curl_starts = [match.start() for match in _CURL_WORD_RE.finditer(text)]
+    if not curl_starts:
+        return
+
+    breaks = _NewlineBreakIndex(text)
     text_len = len(text)
+    num_curls = len(curl_starts)
+    curl_idx = 0
+    prev_end = 0
+
+    def next_reachable_curl(t_start: int) -> int | None:
+        nonlocal curl_idx
+        while curl_idx < num_curls and curl_starts[curl_idx] < prev_end:
+            curl_idx += 1
+        while curl_idx < num_curls:
+            c_start = curl_starts[curl_idx]
+            if c_start + 4 > t_start:
+                return None
+            if breaks.count(c_start + 4, t_start) <= 5:
+                return c_start
+            # t_start only increases, so a curl >5 breaks behind can never reach any later match.
+            curl_idx += 1
+        return None
+
+    if not greedy:
+        pos = curl_starts[0] + 4
+        while pos < text_len and curl_idx < num_curls:
+            if pos < curl_starts[curl_idx] + 4:
+                pos = curl_starts[curl_idx] + 4
+                if pos >= text_len:
+                    break
+            t_match = tail_regex.search(text, pos)
+            if t_match is None:
+                break
+            next_pos = t_match.end()
+            if next_pos > t_match.start() and text[next_pos - 1] in " \t\n\r":
+                next_pos -= 1
+            pos = max(pos + 1, next_pos)
+
+            if t_match.start() < prev_end:
+                continue
+            c_start = next_reachable_curl(t_match.start())
+            if c_start is None:
+                continue
+            yield _CurlCombinedMatch(c_start, t_match)
+            prev_end = t_match.end()
+        return
+
+    tail_matches: list[re.Match[str]] = []
+    pos = curl_starts[0] + 4
     while pos < text_len:
         t_match = tail_regex.search(text, pos)
         if t_match is None:
@@ -450,33 +495,25 @@ def _iter_curl_windowed_matches(
     if not tail_matches:
         return
 
-    prev_end = 0
-    if not greedy:
-        for t_match in tail_matches:
-            if t_match.start() < prev_end:
-                continue
-            c_start = _earliest_reachable_curl(text, prev_end, t_match.start())
-            if c_start is None:
-                continue
-            yield _CurlCombinedMatch(c_start, t_match)
-            prev_end = t_match.end()
-        return
-
+    tail_starts = [m.start() for m in tail_matches]
     idx = 0
     total = len(tail_matches)
-    while idx < total:
+    while idx < total and curl_idx < num_curls:
         t_match = tail_matches[idx]
         if t_match.start() < prev_end:
             idx += 1
             continue
-        c_start = _earliest_reachable_curl(text, prev_end, t_match.start())
+        c_start = next_reachable_curl(t_match.start())
         if c_start is None:
-            idx += 1
-            continue
+            if curl_idx < num_curls:
+                jump = bisect_left(tail_starts, curl_starts[curl_idx] + 4, idx + 1)
+                idx = jump
+                continue
+            break
         best_j = idx
-        while best_j + 1 < total and _bridge_breaks_ok(
-            text, c_start + 4, tail_matches[best_j + 1].start()
-        ):
+        while best_j + 1 < total and breaks.count(
+            c_start + 4, tail_matches[best_j + 1].start()
+        ) <= 5:
             best_j += 1
         chosen = tail_matches[best_j]
         yield _CurlCombinedMatch(c_start, chosen)
