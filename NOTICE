@@ -15,5 +15,18 @@ This distribution includes data derived from OpenCC:
   TSCharacters.txt (Traditional to Simplified), reduced to the first
   simplified form of each character. No other OpenCC code or data is included.
 
+This distribution includes ruleset data derived from gitleaks:
+
+  gitleaks (v8.30.1), https://github.com/gitleaks/gitleaks
+  Copyright (c) 2019 Zachary Rice
+  Licensed under the MIT License (full text in licenses/gitleaks-LICENSE)
+
+  src/memfw/history/gitleaks_v8_30_1.json is derived from the gitleaks v8.30.1
+  default ruleset.
+
+Optional external CLI integrations (such as rulesync) are invoked only as
+external user-installed CLI tools and are not bundled or redistributed with
+memfw.
+
 If future distributions include material from another project, that project's
 attribution and license text must be added here and in the documentation.

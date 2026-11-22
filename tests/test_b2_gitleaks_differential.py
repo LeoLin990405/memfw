@@ -7,15 +7,19 @@ secrets, private keys, or maintainer paths appear in tracked source files.
 from __future__ import annotations
 
 import hashlib
+import importlib.util
 import json
 import os
 import random
 import re
+import shutil
 import subprocess
 import sys
+import tarfile
 import time
 import tomllib
 import warnings
+import zipfile
 from contextlib import contextmanager
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
@@ -1058,6 +1062,123 @@ def test_ruleset_metadata_and_all_222_rules_compile_cleanly() -> None:
         for px in payload.get("allowlist", {}).get("paths", ()):
             compile_re2(px)
     assert caught == [], f"Unexpected compilation warnings: {[str(w.message) for w in caught]}"
+    assert len(engine.rules) == 222
+
+
+def test_gitleaks_mit_attribution_and_license_metadata(tmp_path: Path) -> None:
+    repo_root = Path(__file__).resolve().parent.parent
+    payload = json.loads(GITLEAKS_RULESET_PATH.read_text(encoding="utf-8"))
+    assert payload["license"] == "MIT"
+    assert payload["copyright"] == "Copyright (c) 2019 Zachary Rice"
+    assert payload["license_file"] == "licenses/gitleaks-LICENSE"
+
+    license_path = repo_root / payload["license_file"]
+    assert license_path.is_file()
+    license_text = license_path.read_text(encoding="utf-8")
+    assert "MIT License" in license_text
+    assert "Copyright (c) 2019 Zachary Rice" in license_text
+    assert "Permission is hereby granted, free of charge" in license_text
+
+    notice_text = (repo_root / "NOTICE").read_text(encoding="utf-8")
+    assert "gitleaks" in notice_text.lower()
+    assert "Copyright (c) 2019 Zachary Rice" in notice_text
+    assert "licenses/gitleaks-LICENSE" in notice_text
+    assert "src/memfw/history/gitleaks_v8_30_1.json" in notice_text
+    assert "rulesync" in notice_text
+
+    pyproject = tomllib.loads((repo_root / "pyproject.toml").read_text(encoding="utf-8"))
+    assert pyproject["project"]["license-files"] == [
+        "LICENSE",
+        "NOTICE",
+        "licenses/gitleaks-LICENSE",
+    ]
+    force_include = pyproject["tool"]["hatch"]["build"]["targets"]["wheel"]["force-include"]
+    assert force_include["licenses/gitleaks-LICENSE"] == "memfw/licenses/gitleaks-LICENSE"
+
+    dist_dir = tmp_path / "dist"
+    built = False
+    if importlib.util.find_spec("hatchling") is not None:
+        from hatchling.builders.sdist import SdistBuilder  # type: ignore[import-not-found]
+        from hatchling.builders.wheel import WheelBuilder  # type: ignore[import-not-found]
+
+        dist_dir.mkdir()
+        WheelBuilder(str(repo_root)).build(str(dist_dir))
+        SdistBuilder(str(repo_root)).build(str(dist_dir))
+        built = True
+    elif (uv_bin := shutil.which("uv")) is not None:
+        proc = subprocess.run(
+            [
+                uv_bin,
+                "build",
+                "--wheel",
+                "--sdist",
+                "--offline",
+                "--package",
+                "memfw",
+                "--out-dir",
+                str(dist_dir),
+            ],
+            cwd=str(repo_root),
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=60,
+        )
+        if proc.returncode == 0:
+            built = True
+        else:
+            err_lower = proc.stderr.lower()
+            if not any(tok in err_lower for tok in ("offline", "cache", "no solution")):
+                raise AssertionError(f"uv build failed:\n{proc.stderr}")
+
+    if built:
+        wheels = list(dist_dir.glob("*.whl"))
+        sdists = list(dist_dir.glob("*.tar.gz"))
+        assert len(wheels) == 1 and len(sdists) == 1
+        with zipfile.ZipFile(wheels[0]) as zf:
+            names = set(zf.namelist())
+            assert "memfw/licenses/gitleaks-LICENSE" in names
+            assert zf.read("memfw/licenses/gitleaks-LICENSE").decode("utf-8") == license_text
+            dist_notice = [n for n in names if n.endswith(".dist-info/licenses/NOTICE")]
+            assert dist_notice and zf.read(dist_notice[0]).decode("utf-8") == notice_text
+            dist_gitleaks = [
+                n
+                for n in names
+                if n.endswith(".dist-info/licenses/licenses/gitleaks-LICENSE")
+                or n.endswith(".dist-info/licenses/gitleaks-LICENSE")
+            ]
+            assert dist_gitleaks and zf.read(dist_gitleaks[0]).decode("utf-8") == license_text
+            metadata = [n for n in names if n.endswith(".dist-info/METADATA")]
+            assert metadata
+            meta_text = zf.read(metadata[0]).decode("utf-8")
+            assert "License-File: licenses/gitleaks-LICENSE" in meta_text
+            assert "License-File: NOTICE" in meta_text
+        with tarfile.open(sdists[0], "r:gz") as tf:
+            sdist_names = tf.getnames()
+            lic_member = next(
+                (n for n in sdist_names if n.endswith("/licenses/gitleaks-LICENSE")), None
+            )
+            notice_member = next(
+                (n for n in sdist_names if n.count("/") == 1 and n.endswith("/NOTICE")), None
+            )
+            pkg_info_member = next(
+                (n for n in sdist_names if n.count("/") == 1 and n.endswith("/PKG-INFO")), None
+            )
+            assert lic_member is not None
+            assert notice_member is not None
+            assert pkg_info_member is not None
+            lic_file = tf.extractfile(lic_member)
+            notice_file = tf.extractfile(notice_member)
+            pkg_info_file = tf.extractfile(pkg_info_member)
+            assert lic_file is not None and lic_file.read().decode("utf-8") == license_text
+            assert notice_file is not None and notice_file.read().decode("utf-8") == notice_text
+            assert pkg_info_file is not None
+            assert (
+                "License-File: licenses/gitleaks-LICENSE"
+                in pkg_info_file.read().decode("utf-8")
+            )
+
+    engine = load_default_engine()
     assert len(engine.rules) == 222
 
 

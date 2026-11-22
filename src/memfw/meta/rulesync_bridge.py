@@ -5,6 +5,11 @@ into a ``rulesync`` workspace layout (``.rulesync/rules/*.md`` + ``rulesync.json
 strictly inside synthetic/temporary directories, probes for a local ``rulesync``
 binary without ever downloading packages over the network, and compares W1 vs
 ``rulesync`` on coverage, content consistency, and maintenance cost.
+
+External CLI boundary: ``rulesync`` is invoked solely as an external,
+user-installed CLI tool (via ``shutil.which("rulesync")`` or an explicit
+executable path, refusing ``npx``/package downloaders) and is NOT bundled or
+redistributed with ``memfw``.
 """
 
 from __future__ import annotations
