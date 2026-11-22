@@ -293,7 +293,7 @@ def test_pre_staging_rejects_absolute_path_or_secret_in_evidence(tmp_path: Path)
             base = super().to_candidate()
             base.evidence = [
                 LinkEvidenceRef(
-                    ref="/Users/private/transcript.jsonl",
+                    ref="/srv/private/transcript.jsonl",
                     polarity="support",
                     session_id="s-1",
                 )

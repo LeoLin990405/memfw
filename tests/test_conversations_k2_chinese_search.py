@@ -198,6 +198,95 @@ def test_k1_exact_run1_8_incremental_run10_full_scan_cadence(tmp_path: Path) -> 
     assert all(val is not None for val in spy11.since_calls)
 
 
+def test_k1_prompt_version_switch_resets_incremental_scan_watermark(tmp_path: Path) -> None:
+    from memfw.conversations.backends import ModelReply
+
+    store_db = tmp_path / "store.sqlite"
+    state_db = tmp_path / "work.sqlite"
+    lock_file = tmp_path / "worker.lock"
+    write_store(
+        store_db,
+        [
+            turn("codex", "s-older", 0, "user", "旧时间会话内容", "2026-01-10T10:00:00Z"),
+            turn("codex", "s-newer", 0, "user", "新时间会话内容", "2026-01-10T12:00:00Z"),
+        ],
+    )
+
+    class SpySource(SqliteStoreSource):
+        def __init__(self, db: Path) -> None:
+            super().__init__(db)
+            self.since_calls: list[str | None] = []
+
+        def sessions(self, **kwargs: Any) -> Any:
+            self.since_calls.append(kwargs.get("since"))
+            return super().sessions(**kwargs)
+
+    class FakeV2Backend:
+        name = "fake:conv-v2"
+        local = True
+        prompt_version = "conv-v2"
+        tasks = ("chunk_summary", "session_summary")
+
+        def run(self, task: str, data: dict[str, Any], *, max_tokens: int) -> ModelReply:
+            del task, data, max_tokens
+            payload = {
+                "summary": "合成 conv-v2 摘要。",
+                "tags": {
+                    "project": ["demo"],
+                    "task_type": "dev",
+                    "components": ["worker"],
+                    "intent": "测试版本切换扫描",
+                    "outcome": "done",
+                },
+            }
+            return ModelReply(
+                text=json.dumps(payload, ensure_ascii=False), tokens_in=10, tokens_out=10
+            )
+
+    now_at = datetime(2026, 1, 15, 12, 0, tzinfo=UTC)
+
+    spy1 = SpySource(store_db)
+    rep1 = ConversationWorker(
+        spy1,
+        WorkState(state_db),
+        backend=ExtractiveBackend(),
+        policy=SharePolicy(enabled=True),
+        budgets=Budgets(idle_minutes=0.0),
+        lock_path=lock_file,
+        now=lambda: now_at,
+    ).run()
+    assert rep1.sessions_queued == 2
+
+    # Switching conv-v1 -> conv-v2 must not reuse conv-v1's high-water mark to skip s-older.
+    spy2 = SpySource(store_db)
+    rep2 = ConversationWorker(
+        spy2,
+        WorkState(state_db),
+        backend=FakeV2Backend(),
+        policy=SharePolicy(enabled=True),
+        budgets=Budgets(idle_minutes=0.0),
+        lock_path=lock_file,
+        now=lambda: now_at,
+        backfill_days=30,
+    ).run()
+    assert any(val is None for val in spy2.since_calls)
+    assert rep2.sessions_queued == 2
+
+    # Switching back conv-v2 -> conv-v1 must also see both sessions.
+    spy3 = SpySource(store_db)
+    rep3 = ConversationWorker(
+        spy3,
+        WorkState(state_db),
+        backend=ExtractiveBackend(),
+        policy=SharePolicy(enabled=True),
+        budgets=Budgets(idle_minutes=0.0),
+        lock_path=lock_file,
+        now=lambda: now_at,
+    ).run()
+    assert any(val is None for val in spy3.since_calls)
+    assert rep3.sessions_queued == 2
+
+
 # -- K2: CLI list as_app & Python list_sessions schema -----------------------
 
 

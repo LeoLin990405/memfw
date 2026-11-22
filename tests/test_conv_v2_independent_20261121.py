@@ -698,16 +698,20 @@ def test_r5_new_sessions_have_guaranteed_share_and_are_not_starved(tmp_path: Pat
     all_rows: list[dict[str, Any]] = []
     for idx in range(8):
         all_rows.extend(_multi_chunk_rows(f"sess-half-{idx}", chunks=2, hours_ago=10.0 - idx * 0.2))
-    # Plan all 8 sessions without executing any jobs (hit max_seconds right at _execute),
+    class _PlanOnlyV2Backend(_ScriptedV2Backend):
+        def run(self, task: str, data: dict[str, Any], *, max_tokens: int) -> ModelReply:
+            from memfw.ports.models import BackendBudgetExhausted
+
+            raise BackendBudgetExhausted("stop right before execution")
+
+    # Plan all 8 sessions without executing any jobs (stop right at _execute),
     # then mark chunk 0 of each session done so all 8 are half-done.
     planner = _make_worker(
         tmp_path,
-        _ScriptedV2Backend(tokens_per_call=12_000),
+        _PlanOnlyV2Backend(tokens_per_call=12_000),
         all_rows,
-        budgets=Budgets(idle_minutes=0, max_sessions=20, max_tokens=500_000, max_seconds=1.0),
+        budgets=Budgets(idle_minutes=0, max_sessions=20, max_tokens=500_000),
     )
-    ticks = iter([0.0, 10.0, 10.0, 10.0])
-    planner.monotonic = lambda: next(ticks, 10.0)
     plan_run = planner.run()
     assert plan_run.sessions_queued == 8
     assert plan_run.jobs == {}

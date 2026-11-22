@@ -931,21 +931,27 @@ class ConversationWorker:
 
     # -- scan + plan ----------------------------------------------------------------
 
-    def _scan_watermark(self) -> tuple[str, int]:
+    def _scan_watermark(self) -> tuple[str, int, str]:
         with self.state.open() as connection:
             rows = dict(
                 connection.execute(
                     "SELECT key, value FROM meta WHERE key IN"
-                    " ('scan_high_water', 'scan_incremental_runs')"
+                    " ('scan_high_water', 'scan_incremental_runs', 'scan_prompt_version')"
                 ).fetchall()
             )
         try:
             incremental = max(0, int(rows.get("scan_incremental_runs", 0)))
         except (TypeError, ValueError):
             incremental = 0
-        return str(rows.get("scan_high_water") or ""), incremental
+        return (
+            str(rows.get("scan_high_water") or ""),
+            incremental,
+            str(rows.get("scan_prompt_version") or ""),
+        )
 
-    def _save_scan_watermark(self, watermark: str, incremental_runs: int) -> None:
+    def _save_scan_watermark(
+        self, watermark: str, incremental_runs: int, prompt_version: str
+    ) -> None:
         with self.state.open() as connection:
             connection.executemany(
                 "INSERT INTO meta(key, value) VALUES(?, ?)"
@@ -953,6 +959,7 @@ class ConversationWorker:
                 [
                     ("scan_high_water", watermark),
                     ("scan_incremental_runs", str(incremental_runs)),
+                    ("scan_prompt_version", prompt_version),
                 ],
             )
 
@@ -987,18 +994,52 @@ class ConversationWorker:
         if deadline <= self.monotonic():
             report.stopped = "scan_budget"
             return
-        watermark, incremental_runs = self._scan_watermark()
+        watermark, incremental_runs, scan_version = self._scan_watermark()
         full_refresh = incremental_runs >= SCAN_FULL_INTERVAL
+        version_changed = bool(scan_version != self.prompt_version)
         with self.state.open() as connection:
             has_unstamped = connection.execute(
                 "SELECT 1 FROM unstamped_seen LIMIT 1"
             ).fetchone() is not None
-        since = None if legacy_full or full_refresh or has_unstamped or not watermark else watermark
+            if self.prompt_version == PROMPT_VERSION:
+                has_other_version = (
+                    connection.execute(
+                        "SELECT 1 FROM session_state WHERE fingerprint LIKE '%#%' LIMIT 1"
+                    ).fetchone()
+                    is not None
+                )
+            else:
+                has_other_version = (
+                    connection.execute(
+                        "SELECT 1 FROM session_state WHERE fingerprint NOT LIKE ? LIMIT 1",
+                        (f"%#{self.prompt_version}",),
+                    ).fetchone()
+                    is not None
+                )
+        since = (
+            None
+            if (
+                legacy_full
+                or full_refresh
+                or has_unstamped
+                or has_other_version
+                or version_changed
+                or not watermark
+            )
+            else watermark
+        )
         max_seen = "" if since is None else since
         self._held_back = 0
         self._replan_floor = self._newest_floor(exclude)
         key, passes, position = self._scan_cursor()
-        start = self._keyset_offset(exclude, key) if legacy_full and key else position if key else 0
+        if scan_version and scan_version != self.prompt_version:
+            start = 0
+        elif legacy_full and key:
+            start = self._keyset_offset(exclude, key)
+        elif key:
+            start = position
+        else:
+            start = 0
         seen: set[tuple[str, str]] = set()
         state = {"queued": 0, "scanned": 0, "time_exceeded": False}
         last: list[SessionInfo] = []
@@ -1074,7 +1115,7 @@ class ConversationWorker:
             completed = start <= head or (not full and offset >= start)
             if completed and not state["time_exceeded"]:
                 self._save_scan_watermark(
-                    max_seen, 0 if since is None else incremental_runs + 1
+                    max_seen, 0 if since is None else incremental_runs + 1, self.prompt_version
                 )
                 report.scan_cursor_end = 0
                 self._save_scan_cursor(None, 0, passes)
