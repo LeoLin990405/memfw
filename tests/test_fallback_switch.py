@@ -321,10 +321,10 @@ def _library_file(path: str) -> str:
 
 def _require_library() -> str:
     path = os.environ.get("MEMFW_SIMPLE_PATH", "")
+    if not path:
+        pytest.skip("MEMFW_SIMPLE_PATH not set")
     if not _library_file(path):
-        pytest.skip(
-            "MEMFW_SIMPLE_PATH is unset or the library is missing; a skip is not a pass"
-        )
+        pytest.skip("MEMFW_SIMPLE_PATH file missing")
     return path
 
 
@@ -367,9 +367,76 @@ def test_force_simple_does_not_load_a_real_library(monkeypatch: pytest.MonkeyPat
     path = _require_library()
     monkeypatch.setenv("MEMFW_SIMPLE_PATH", path)
     monkeypatch.setenv("MEMFW_FORCE_FALLBACK", "simple")
+    calls: list[str] = []
+
+    def spy(connection: sqlite3.Connection, library: str) -> None:
+        del connection
+        calls.append(library)
+
+    monkeypatch.setattr("memfw.recall.simple_fts.load_simple", spy)
     provider = SimpleFtsProvider(sqlite3.connect(":memory:"))
+    assert calls == []
     assert provider.tokenizer == "unicode61"
     assert provider.tokenizer_reason == "fallback_forced"
+
+
+def test_real_simple_finds_chinese_mixed_and_pinyin(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("MEMFW_SIMPLE_PATH", _require_library())
+    monkeypatch.delenv("MEMFW_FORCE_FALLBACK", raising=False)
+    provider = SimpleFtsProvider(sqlite3.connect(":memory:"))
+    assert provider.tokenizer == "simple"
+    assert provider.tokenizer_reason == ""
+    provider.index("cn", "梯度下降是一种优化算法")
+    provider.index("mix", "BM25 算法用来给文档打分")
+    provider.index("py", "拼音检索用 tidu xiajiang 这个例子")
+
+    def ids(query: str) -> list[str]:
+        rows = provider.search(query, limit=5, budget=RecallBudget(), tenant="", as_of=None)
+        return [row.ref for row in rows]
+
+    assert "cn" in ids("梯度下降")
+    assert "mix" in ids("BM25算法")
+    assert "cn" in ids("tidu")
+
+
+def test_simple_query_and_jieba_query_hit_counts() -> None:
+    """Record both query functions. The provider default stays simple_query."""
+
+    library = _library_file(_require_library())
+    dictionary = os.path.join(os.path.dirname(library), "dict")
+    if not os.path.isdir(dictionary):
+        pytest.skip("sibling dict directory missing")
+    connection = sqlite3.connect(":memory:")
+    connection.enable_load_extension(True)
+    try:
+        connection.load_extension(library)
+    finally:
+        connection.enable_load_extension(False)
+    connection.execute("CREATE VIRTUAL TABLE t USING fts5(id UNINDEXED, body, tokenize='simple')")
+    connection.executemany(
+        "INSERT INTO t(id, body) VALUES (?, ?)",
+        (
+            ("cn", "梯度下降是一种优化算法"),
+            ("mix", "BM25 算法用来给文档打分"),
+            ("py", "拼音检索用 tidu xiajiang 这个例子"),
+        ),
+    )
+    connection.execute("SELECT jieba_dict(?)", (dictionary,))
+    counts: dict[str, dict[str, int]] = {}
+    for query in ("梯度下降", "BM25算法", "tidu"):
+        counts[query] = {}
+        for function in ("simple_query", "jieba_query"):
+            expression = connection.execute(f"SELECT {function}(?)", (query,)).fetchone()
+            assert expression is not None
+            matched = connection.execute(
+                "SELECT id FROM t WHERE t MATCH ?", (expression[0],)
+            ).fetchall()
+            counts[query][function] = len(matched)
+    assert counts == {
+        "梯度下降": {"simple_query": 1, "jieba_query": 1},
+        "BM25算法": {"simple_query": 1, "jieba_query": 1},
+        "tidu": {"simple_query": 2, "jieba_query": 2},
+    }
 
 
 def test_empty_path_does_not_reread_the_env(monkeypatch: pytest.MonkeyPatch) -> None:

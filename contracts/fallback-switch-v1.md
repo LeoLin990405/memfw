@@ -82,8 +82,7 @@ memfw.fallback.forced(name: str) -> bool
 
 - 这个值是库文件，不写进源码，也不把库复制进仓库。
 - 带 `.dylib` 的路径，和不带这个后缀的同一路径，都能交给 `load_extension`。SQLite 会自己补 `.dylib`。
-- 词典是库文件旁边的 `dict` 目录。建 `tokenize = 'simple'` 的表之前，必须先在同一条连接上执行 `jieba_dict(<那个目录>)`。没做这一步时，扩展会按进程的当前目录去开 `./dict`，打不开就中止进程。词典目录不在旁边，就不要建 simple 表，原因仍是 `simple_unavailable`，改走 unicode61。
-- 查询用 `jieba_query`，不用 `simple_query`。`jieba_dict` 之后 `simple_query` 仍按字切开。
+- 默认查询仍是 `simple_query`。这一轮不改成 `jieba_query`。旁边的 `dict/` 只给对照测试注册 `jieba_dict` 时用。
 
 开关关闭，并且没有这个变量、文件不在、或加载失败：原因是 `simple_unavailable`，范围行的 `reason` 在搜索成功时仍是空字符串。
 

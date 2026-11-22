@@ -67,12 +67,7 @@ def library_from_env(explicit: str = "") -> str:
 
 
 def dict_beside(library: str) -> str:
-    """The ``dict`` directory next to the library, or ``""`` when it is absent.
-
-    The extension aborts the process if a simple table is created before this
-    directory is registered, because it then opens ``./dict`` from the
-    process's current directory.
-    """
+    """The ``dict`` directory next to the library, or ``""`` when it is absent."""
 
     if not library:
         return ""
@@ -81,24 +76,18 @@ def dict_beside(library: str) -> str:
 
 
 def prepare_extension(connection: sqlite3.Connection, library: str) -> None:
-    """Load ``library`` and register the sibling dictionary. Raises when either is missing."""
+    """Load ``library``. Does not call ``jieba_dict``; the default query stays ``simple_query``."""
 
-    dictionary = dict_beside(library)
-    if not dictionary:
+    if not library:
         raise SimpleUnavailable()
     load_simple(connection, library)
-    try:
-        connection.execute("SELECT jieba_dict(?)", (dictionary,))
-    except sqlite3.Error as exc:
-        raise SimpleUnavailable() from exc
 
 
 def segment_with_library(query: str, path: str | None = None) -> str:
-    """Tokenize ``query`` with ``jieba_query`` after the sibling dictionary is registered.
+    """Tokenize ``query`` with ``simple_query``.
 
-    ``simple_query`` stays a character split even after ``jieba_dict``. Only
-    ``path is None`` reads ``MEMFW_SIMPLE_PATH``. An empty string does not, so a
-    caller that already chose not to use the library cannot pick it up later.
+    Only ``path is None`` reads ``MEMFW_SIMPLE_PATH``. An empty string does not.
+    ``jieba_query`` is not the default; a comparison test calls it itself.
     """
 
     library = library_from_env() if path is None else path
@@ -108,7 +97,7 @@ def segment_with_library(query: str, path: str | None = None) -> str:
     try:
         prepare_extension(connection, library)
         try:
-            row = connection.execute("SELECT jieba_query(?)", (query,)).fetchone()
+            row = connection.execute("SELECT simple_query(?)", (query,)).fetchone()
         except sqlite3.Error as exc:
             raise SimpleUnavailable() from exc
     finally:
@@ -144,7 +133,6 @@ def create_memory_fts(
             else:
                 resolved = library_from_env(library_path)
                 if resolved:
-                    # Dictionary first. Creating tokenize=simple without it aborts.
                     prepare_extension(connection, resolved)
                     tokenize = "simple"
                     reason = ""
