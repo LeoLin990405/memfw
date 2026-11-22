@@ -95,20 +95,50 @@ _SYSTEM_ROOT_GUARDS: Final[tuple[str, ...]] = (
     "/Library",
     "/Applications",
 )
+POTENTIAL_WORKSPACE_TARGETS: Final[tuple[str, ...]] = (
+    "CLAUDE.md",
+    "AGENTS.md",
+    "GEMINI.md",
+    "QWEN.md",
+    "rulesync.jsonc",
+    ".cursorrules",
+    ".claude",
+    ".claude/memories",
+    ".claude/rules",
+    ".codex",
+    ".codex/memories",
+    ".codex/rules",
+    ".gemini",
+    ".gemini/memories",
+    ".gemini/rules",
+    ".cursor",
+    ".cursor/rules",
+    ".github",
+    ".github/copilot-instructions.md",
+    ".github/instructions",
+    ".agents",
+    ".agents/rules",
+    ".agent",
+    ".agent/rules",
+    ".opencode",
+    ".opencode/memories",
+    ".opencode/rules",
+    ".qwen",
+    ".qwen/memories",
+    ".qwen/rules",
+    ".kimi",
+    ".kimi/rules",
+    ".grok",
+    ".grok/rules",
+    ".deepseek",
+    ".deepseek/rules",
+    ".rulesync",
+    ".rulesync/rules",
+)
 _DISALLOWED_CLI_BINARIES: Final[frozenset[str]] = frozenset(
     {"npx", "npm", "pnpm", "yarn", "bunx", "bun"}
 )
 _SLUG_RE: Final = re.compile(r"[^a-z0-9_.-]+")
-
-
-def _detect_real_repo_root() -> Path | None:
-    candidate = Path(__file__).resolve().parents[3]
-    if (candidate / "pyproject.toml").is_file() and (candidate / "src" / "memfw").is_dir():
-        return candidate
-    return None
-
-
-_REAL_REPO_ROOT: Final[Path | None] = _detect_real_repo_root()
 
 RulesyncSupportKind = Literal["native", "agentsmd_fallback"]
 RulesyncRunner = Callable[[Path, tuple[str, ...]], tuple[int, str, str]]
@@ -439,11 +469,102 @@ def _expand_user_path(output_dir: str | Path) -> Path:
         return Path.home()
     if text.startswith("~/") or text.startswith("~\\"):
         return Path.home() / text[2:]
+    if text.startswith("~"):
+        expanded = os.path.expanduser(text)
+        if expanded.startswith("~"):
+            raise MetaRuleError(
+                f"refusing unexpanded tilde path: {text!r}",
+                code="unsafe_path",
+            )
+        return Path(expanded)
     return Path(text)
 
 
+def _path_forms(path: str | Path) -> tuple[str, ...]:
+    """Return normalized abspath and realpath forms (case-normalized for APFS/Windows safety)."""
+
+    raw = os.fspath(path)
+    plain = os.path.normcase(os.path.abspath(raw)).lower()
+    real = os.path.normcase(os.path.realpath(raw)).lower()
+    return (plain,) if real == plain else (plain, real)
+
+
+def _is_same_or_under(candidate: str | Path, protected: str | Path) -> bool:
+    cand_forms = _path_forms(candidate)
+    prot_forms = _path_forms(protected)
+    for cand in cand_forms:
+        for prot in prot_forms:
+            if cand == prot or cand.startswith(prot + os.sep):
+                return True
+    return False
+
+
+def _assert_not_inside_git_or_memfw_repo(raw: Path) -> None:
+    checked: set[Path] = set()
+    for base in (Path(os.path.abspath(raw)), Path(os.path.realpath(raw))):
+        for ancestor in (base, *base.parents):
+            if ancestor in checked:
+                continue
+            checked.add(ancestor)
+            try:
+                has_git = (ancestor / ".git").exists()
+                is_memfw_checkout = (ancestor / "pyproject.toml").is_file() and (
+                    ancestor / "src" / "memfw"
+                ).is_dir()
+            except OSError:
+                continue
+            if has_git or is_memfw_checkout:
+                raise MetaRuleError(
+                    f"refusing to write inside git repository or memfw checkout: {ancestor.name}",
+                    code="unsafe_path",
+                )
+
+
+def _assert_workspace_internal_paths_safe(workspace: Path) -> None:
+    """Verify no internal symlinks or out-of-workspace targets exist before I/O or CLI run."""
+
+    if not workspace.exists():
+        return
+    if workspace.is_symlink():
+        raise MetaRuleError(
+            "refusing symlink as synthetic rulesync workspace",
+            code="unsafe_path",
+        )
+    for rel in POTENTIAL_WORKSPACE_TARGETS:
+        cur = workspace
+        for part in Path(rel).parts:
+            cur = cur / part
+            if cur.is_symlink():
+                raise MetaRuleError(
+                    f"refusing symlink path inside workspace: {rel}",
+                    code="unsafe_path",
+                )
+            if cur.exists() and not _is_same_or_under(cur, workspace):
+                raise MetaRuleError(
+                    f"refusing workspace path escaping root: {rel}",
+                    code="unsafe_path",
+                )
+
+    for dirpath, dirnames, filenames in os.walk(workspace, followlinks=False):
+        parent = Path(dirpath)
+        for name in (*dirnames, *filenames):
+            entry = parent / name
+            if entry.is_symlink():
+                rel_entry = entry.relative_to(workspace).as_posix()
+                raise MetaRuleError(
+                    f"refusing symlink entry inside workspace: {rel_entry}",
+                    code="unsafe_path",
+                )
+            if not _is_same_or_under(entry, workspace):
+                rel_entry = entry.relative_to(workspace).as_posix()
+                raise MetaRuleError(
+                    f"refusing entry escaping workspace root: {rel_entry}",
+                    code="unsafe_path",
+                )
+
+
 def _assert_synthetic_output_dir(output_dir: str | Path) -> Path:
-    """Guardrail rejecting real user-home agent files, protected configs, and repo root."""
+    """Guardrail rejecting real user-home agent files, protected configs, and repo/worktrees."""
 
     raw = _expand_user_path(output_dir)
     if raw.is_symlink():
@@ -460,42 +581,35 @@ def _assert_synthetic_output_dir(output_dir: str | Path) -> Path:
     if resolved == resolved.parent:
         raise MetaRuleError("refusing filesystem root as output_dir", code="unsafe_path")
     for sys_dir in _SYSTEM_ROOT_GUARDS:
-        sys_path = Path(sys_dir).resolve()
-        if resolved == sys_path or sys_path in resolved.parents:
+        if _is_same_or_under(raw, sys_dir) or _is_same_or_under(resolved, sys_dir):
             raise MetaRuleError(
                 f"refusing system directory as output_dir: {sys_dir}",
                 code="unsafe_path",
             )
 
-    home = Path.home().resolve()
-    if resolved == home:
-        raise MetaRuleError(
-            "refusing to write directly into user home directory",
-            code="unsafe_path",
-        )
-    for name in (*PROTECTED_HOME_DIRS, *PROTECTED_HOME_FILES):
-        protected = (home / name).resolve()
-        if resolved == protected or protected in resolved.parents:
-            raise MetaRuleError(
-                f"refusing to write into protected user-home agent path: {name}",
-                code="unsafe_path",
-            )
+    home_candidates: list[Path] = [Path.home()]
+    os_home = Path(os.path.abspath(os.path.expanduser("~")))
+    if not _is_same_or_under(os_home, home_candidates[0]) or not _is_same_or_under(
+        home_candidates[0], os_home
+    ):
+        home_candidates.append(os_home)
 
-    if _REAL_REPO_ROOT is not None:
-        repo = _REAL_REPO_ROOT.resolve()
-        if resolved == repo:
-            raise MetaRuleError(
-                "refusing to write directly into repository root",
-                code="unsafe_path",
-            )
-        for name in PROTECTED_REPO_TARGETS:
-            protected = (repo / name).resolve()
-            if resolved == protected or protected in resolved.parents:
+    for home in home_candidates:
+        for cand_form in _path_forms(resolved):
+            if cand_form in _path_forms(home):
                 raise MetaRuleError(
-                    f"refusing to write into real repository agent path: {name}",
+                    "refusing to write directly into user home directory",
+                    code="unsafe_path",
+                )
+        for name in (*PROTECTED_HOME_DIRS, *PROTECTED_HOME_FILES):
+            protected = home / name
+            if _is_same_or_under(raw, protected) or _is_same_or_under(resolved, protected):
+                raise MetaRuleError(
+                    f"refusing to write into protected user-home agent path: {name}",
                     code="unsafe_path",
                 )
 
+    _assert_not_inside_git_or_memfw_repo(raw)
     return resolved
 
 
@@ -540,12 +654,37 @@ def _extract_rules_bodies_and_tree_id(
     return tuple(pairs), resolved_tree
 
 
+def _validate_unique_non_reserved_rule_ids(
+    items: Sequence[tuple[MetaRule, str]],
+) -> None:
+    seen_ids: set[str] = set()
+    root_stem = Path(ROOT_RULE_FILENAME).stem
+    for rule, _ in items:
+        if f"{rule.id}.md" == ROOT_RULE_FILENAME or rule.id == root_stem or rule.id == "__root__":
+            raise MetaRuleError(
+                f"rule id {rule.id!r} collides with reserved root filename {ROOT_RULE_FILENAME}",
+                code="reserved_id",
+            )
+        if rule.id in seen_ids:
+            raise MetaRuleError(f"duplicate rule id: {rule.id}", code="duplicate_id")
+        seen_ids.add(rule.id)
+
+
 def _safety_rejection_reason(rule: MetaRule, body: str = "") -> str | None:
     if rule.effect != META_EFFECT_NARROW:
         return f"disallowed_effect:{rule.effect}"
     if rule.privacy not in META_PRIVACY_VALUES:
         return f"disallowed_privacy:{rule.privacy}"
-    for field_name, content in (("rule", rule.rule), ("rationale", rule.rationale), ("body", body)):
+    fields: tuple[tuple[str, str], ...] = (
+        ("rule", rule.rule),
+        ("rationale", rule.rationale),
+        ("body", body),
+        ("until_fixed", rule.until_fixed or ""),
+        ("evidence", " ".join(rule.evidence)),
+    )
+    for field_name, content in fields:
+        if not content:
+            continue
         widening = detect_widening_phrases(content)
         if widening:
             return f"widening_phrase:{field_name}"
@@ -766,7 +905,9 @@ def export_rulesync_workspace(
     """Compile ``memfw-meta-rule/1`` rules into ``.rulesync/rules/*.md`` and ``rulesync.jsonc``."""
 
     workspace = _assert_synthetic_output_dir(output_dir)
+    _assert_workspace_internal_paths_safe(workspace)
     raw_items, resolved_tree_id = _extract_rules_bodies_and_tree_id(source, tree_id=tree_id)
+    _validate_unique_non_reserved_rule_ids(raw_items)
     meta_version = compute_meta_version(
         resolved_tree_id, "rulesync", renderer_version=renderer_version
     )
@@ -976,7 +1117,7 @@ class RulesyncRunResult:
 def _list_generated_files(workspace: Path) -> tuple[str, ...]:
     found: list[str] = []
     for path in sorted(workspace.rglob("*")):
-        if path.is_symlink() or not path.is_file():
+        if path.is_symlink() or not path.is_file() or not _is_same_or_under(path, workspace):
             continue
         rel = path.relative_to(workspace).as_posix()
         if rel == "rulesync.jsonc" or rel.startswith(".rulesync/"):
@@ -1006,6 +1147,7 @@ def run_rulesync_generate(
     """Run ``rulesync generate`` inside a synthetic workspace if installed locally."""
 
     workspace = _assert_synthetic_output_dir(workspace_dir)
+    _assert_workspace_internal_paths_safe(workspace)
     if not (workspace / ".rulesync" / "rules").is_dir():
         raise MetaRuleError(
             "workspace_dir does not contain .rulesync/rules; export first",
@@ -1038,15 +1180,41 @@ def run_rulesync_generate(
     if runner is not None:
         returncode, stdout, stderr = runner(workspace, command)
     else:
-        completed = subprocess.run(
-            list(command),
-            cwd=str(workspace),
-            capture_output=True,
-            text=True,
-            timeout=timeout_seconds,
-            check=False,
-            env=_offline_safe_env(),
-        )
+        try:
+            completed = subprocess.run(
+                list(command),
+                cwd=str(workspace),
+                capture_output=True,
+                text=True,
+                timeout=timeout_seconds,
+                check=False,
+                env=_offline_safe_env(),
+            )
+        except subprocess.TimeoutExpired:
+            return RulesyncRunResult(
+                status="error",
+                reason="timeout",
+                workspace_dir=str(workspace),
+                binary_path=str(binary) if binary is not None else None,
+                command=command,
+                returncode=None,
+                stdout="",
+                stderr=f"rulesync generate timed out after {timeout_seconds}s",
+                generated_files=_list_generated_files(workspace),
+            )
+        except OSError as exc:
+            err_tag = str(exc.errno) if exc.errno is not None else type(exc).__name__
+            return RulesyncRunResult(
+                status="error",
+                reason=f"os_error:{err_tag}",
+                workspace_dir=str(workspace),
+                binary_path=str(binary) if binary is not None else None,
+                command=command,
+                returncode=None,
+                stdout="",
+                stderr="rulesync subprocess failed to execute",
+                generated_files=_list_generated_files(workspace),
+            )
         returncode, stdout, stderr = completed.returncode, completed.stdout, completed.stderr
 
     generated = _list_generated_files(workspace)
@@ -1391,7 +1559,11 @@ def _collect_agent_generated_files(
     seen: set[str] = set()
     for pattern in spec.rulesync_scan_globs:
         for path in sorted(rulesync_dir.glob(pattern)):
-            if path.is_symlink() or not path.is_file():
+            if (
+                path.is_symlink()
+                or not path.is_file()
+                or not _is_same_or_under(path, rulesync_dir)
+            ):
                 continue
             rel = path.relative_to(rulesync_dir).as_posix()
             if rel not in seen:
@@ -1462,6 +1634,7 @@ def compare_w1_vs_rulesync(
     workspace = _assert_synthetic_output_dir(synthetic_workspace)
     w1_dir = _assert_synthetic_output_dir(workspace / "w1")
     rulesync_dir = _assert_synthetic_output_dir(workspace / "rulesync")
+    _assert_workspace_internal_paths_safe(workspace)
     w1_dir.mkdir(parents=True, exist_ok=True)
     rulesync_dir.mkdir(parents=True, exist_ok=True)
 
@@ -1476,6 +1649,7 @@ def compare_w1_vs_rulesync(
 
     # Extract active rules via the same safety + lifecycle filters used by export.
     raw_items, resolved_tree_id = _extract_rules_bodies_and_tree_id(source)
+    _validate_unique_non_reserved_rule_ids(raw_items)
     safe_rules = [
         rule for rule, body in raw_items if _safety_rejection_reason(rule, body) is None
     ]
@@ -1491,6 +1665,7 @@ def compare_w1_vs_rulesync(
         sorted(lifecycle.active_rules, key=lambda r: (r.priority, r.section, r.id))
     )
     all_active_ids = tuple(rule.id for rule in active_rules)
+    all_active_ids_set = set(all_active_ids)
 
     # 1. Run W1 into synthetic w1_dir
     w1_artifacts: dict[str, W1AgentArtifact] = {}
@@ -1613,7 +1788,9 @@ def compare_w1_vs_rulesync(
         else:
             native_targets.append(spec.agent_id)
 
-        requires_cli_ver = (not spec.upstream_verified) or (spec.agent_id == "geminicli")
+        requires_cli_ver = (not spec.upstream_verified) or (
+            spec.agent_id in {"geminicli", "antigravity"}
+        )
         coverage_entries.append(
             AgentCoverageEntry(
                 agent_id=spec.agent_id,
@@ -1629,12 +1806,14 @@ def compare_w1_vs_rulesync(
             )
         )
 
-        # Rulesync source files exported for this agent's target
+        # Rulesync source files exported for this agent's target (including AGENTS.md bleed).
+        effective_targets = {"*", spec.rulesync_target}
+        if spec.reads_agents_md and "agentsmd" in export_result.configured_targets:
+            effective_targets.add("agentsmd")
         source_ids_for_agent = tuple(
             item.rule_id
             for item in export_result.exported_rules
-            if not item.root
-            and ("*" in item.targets or spec.rulesync_target in item.targets)
+            if not item.root and any(target in effective_targets for target in item.targets)
         )
         preview_map[spec.agent_id] = RulesyncPreviewArtifact(
             agent_id=spec.agent_id,
@@ -1663,7 +1842,10 @@ def compare_w1_vs_rulesync(
             gen_notice = _has_narrowing_notice(combined_text)
             matches_full = set(gen_ids) == set(expected_all)
             exact_parity = set(w1_art.included_rule_ids) == set(gen_ids)
-            resident_parity = set(w1_art.included_rule_ids) <= set(gen_ids)
+            w1_safe_included = {
+                rid for rid in w1_art.included_rule_ids if rid in all_active_ids_set
+            }
+            resident_parity = w1_safe_included <= set(gen_ids)
             bytes_delta = gen_bytes - w1_art.total_file_bytes
             if spec.agent_id == "claudecode":
                 claude_isolation_ok = (
@@ -1837,6 +2019,14 @@ def compare_w1_vs_rulesync(
             ),
         )
     else:
+        offline_primary: Literal["rulesync_pending_cli_verification", "w1_fallback"] = (
+            "rulesync_pending_cli_verification" if preview_comparable else "w1_fallback"
+        )
+        offline_w1_role = (
+            "control_baseline_and_emergency_fallback"
+            if preview_comparable
+            else "active_fallback_due_to_preview_mismatch"
+        )
         decision_summary = DecisionSummary(
             decision_rule=(
                 "Leo 2026-11-22: when comparable, prefer upstream rulesync; retain W1 "
@@ -1845,9 +2035,9 @@ def compare_w1_vs_rulesync(
             comparison_mode="offline_preview_only",
             comparable=None,
             preview_comparable=preview_comparable,
-            recommended_primary="rulesync_pending_cli_verification",
-            w1_role="control_baseline_and_emergency_fallback",
-            freeze_w1_target_expansion=True,
+            recommended_primary=offline_primary,
+            w1_role=offline_w1_role,
+            freeze_w1_target_expansion=preview_comparable,
             prerequisites=(
                 "Pending Leo approval to download/install rulesync@43.11.0 (Node >= 22.22, MIT) "
                 "for live CLI comparison.",
@@ -1888,6 +2078,7 @@ __all__ = [
     "DEFAULT_RULESYNC_BASE_DIRS",
     "DEFAULT_RULESYNC_FEATURES",
     "KNOWN_AGENT_SPECS",
+    "POTENTIAL_WORKSPACE_TARGETS",
     "PROTECTED_HOME_DIRS",
     "PROTECTED_HOME_FILES",
     "PROTECTED_REPO_TARGETS",
