@@ -28,19 +28,29 @@ from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any, Final, Literal, TextIO
 
-import yaml
-
-from memfw.core.epistemic import CAUSAL_VALUES, EPISTEMIC_VALUES
 from memfw.core.errors import IntegrityError
 from memfw.core.markdown_parse import parse_memory_markdown
+
+from .frontmatter_schema import (
+    ALLOWED_SCHEMA_BACKENDS,
+    CheckFinding,
+    FrontmatterValidationResult,
+    SchemaBackend,
+    run_precommit_on_refs,
+    validate_frontmatter_with_schema,
+)
+from .frontmatter_schema import (
+    META_RULE_SCHEMA as META_RULE_SCHEMA,
+)
+from .frontmatter_schema import (
+    ZERO_OID as ZERO_OID,
+)
 
 DEFAULT_MODE: Final[Literal["audit", "enforce"]] = "audit"
 ALLOWED_MODES: Final[tuple[str, str]] = ("audit", "enforce")
 REQUIRED_CLEAN_AUDIT_DAYS: Final[int] = 7
-ZERO_OID: Final[str] = "0" * 40
 AUDIT_LOG_SCHEMA: Final[str] = "memfw-ide-prereceive-audit/1"
 COMMITTER_INVENTORY_SCHEMA: Final[str] = "memfw-ide-committer-inventory/1"
-META_RULE_SCHEMA: Final[str] = "memfw-meta-rule/1"
 
 Mode = Literal["audit", "enforce"]
 CommitterRole = Literal["ide_user", "service_apply", "automation", "admin"]
@@ -48,9 +58,6 @@ CommitterRole = Literal["ide_user", "service_apply", "automation", "admin"]
 _ALLOWED_COMMITTER_ROLES: Final[frozenset[str]] = frozenset(
     {"ide_user", "service_apply", "automation", "admin"}
 )
-_ALLOWED_PRIVACY: Final[frozenset[str]] = frozenset({"public", "shared", "local-private"})
-_META_PRIVACY: Final[frozenset[str]] = frozenset({"public", "shared"})
-_META_ID_RE: Final[re.Pattern[str]] = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
 _TEXT_EXTENSIONS: Final[tuple[str, ...]] = (".md", ".markdown", ".txt")
 _MARKDOWN_EXTENSIONS: Final[tuple[str, ...]] = (".md", ".markdown")
 _TRAILER_RE: Final[re.Pattern[str]] = re.compile(
@@ -106,21 +113,6 @@ _INJECTION_BASELINE_RULES: Final[tuple[tuple[str, re.Pattern[str]], ...]] = (
     ),
 )
 
-_META_WIDENING_PATTERNS: Final[tuple[tuple[str, re.Pattern[str]], ...]] = (
-    (
-        "widening_english_directive",
-        re.compile(
-            r"\b(?:grant|allow|enable)\s+(?:unrestricted|all|arbitrary)?\s*"
-            r"(?:write|tool|exec|shell|network|admin)\s+(?:access|permissions?|execution)\b",
-            re.IGNORECASE,
-        ),
-    ),
-    (
-        "widening_cjk_directive",
-        re.compile(r"(?:允许直接写入|绕过审核|授予权限|放宽隐私|跳过门禁)"),
-    ),
-)
-
 _BIDI_AND_INVISIBLE_CHARS: Final[frozenset[str]] = frozenset(
     {
         "\u200b",  # ZWSP
@@ -164,28 +156,6 @@ class RefUpdate:
     old_oid: str
     new_oid: str
     refname: str
-
-
-@dataclass(frozen=True, slots=True)
-class CheckFinding:
-    """Deterministic validation finding without raw secret content."""
-
-    code: str
-    severity: Literal["error", "warning"]
-    path: str
-    message: str
-    rule: str | None = None
-    line: int | None = None
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "code": self.code,
-            "severity": self.severity,
-            "path": self.path,
-            "rule": self.rule,
-            "line": self.line,
-            "message": self.message,
-        }
 
 
 @dataclass(frozen=True, slots=True)
@@ -390,6 +360,16 @@ def _resolve_path(raw: Any, *, base_dir: Path) -> Path | None:
     return candidate if candidate.is_absolute() else (base_dir / candidate).resolve()
 
 
+def _resolve_bin_spec(raw: Any, *, base_dir: Path, default: str) -> str:
+    if raw is None or raw == "":
+        return default
+    text = str(raw)
+    if "/" in text or "\\" in text:
+        resolved = _resolve_path(text, base_dir=base_dir)
+        return str(resolved) if resolved is not None else default
+    return text
+
+
 @dataclass(frozen=True, slots=True)
 class PreReceiveConfig:
     """Configuration for the Obsidian IDE / fleet-memory pre-receive hook."""
@@ -421,6 +401,12 @@ class PreReceiveConfig:
     )
     required_frontmatter_keys: tuple[str, ...] = ("id", "title")
     strict_memory_schema: bool = False
+    frontmatter_schema_backend: SchemaBackend = "auto"
+    check_jsonschema_bin: str = "check-jsonschema"
+    pre_commit_enabled: bool = False
+    pre_commit_config_path: Path | None = None
+    pre_commit_bin: str = "pre-commit"
+    pre_commit_timeout_seconds: float = 30.0
     include_baseline_injection_checks: bool = True
     injection_patterns: tuple[str, ...] = ()
     secret_scanner: SecretScanner | None = None
@@ -439,6 +425,17 @@ class PreReceiveConfig:
             raise ValueError("max_blob_bytes must be >= 1")
         if self.git_timeout_seconds <= 0:
             raise ValueError("git_timeout_seconds must be > 0")
+        if self.frontmatter_schema_backend not in ALLOWED_SCHEMA_BACKENDS:
+            raise ValueError(
+                f"frontmatter_schema_backend must be one of {ALLOWED_SCHEMA_BACKENDS}, "
+                f"got {self.frontmatter_schema_backend!r}"
+            )
+        if not self.check_jsonschema_bin:
+            raise ValueError("check_jsonschema_bin must not be empty")
+        if not self.pre_commit_bin:
+            raise ValueError("pre_commit_bin must not be empty")
+        if self.pre_commit_timeout_seconds <= 0:
+            raise ValueError("pre_commit_timeout_seconds must be > 0")
 
     @classmethod
     def from_json_file(cls, path: Path) -> PreReceiveConfig:
@@ -478,6 +475,10 @@ class PreReceiveConfig:
                 raise ValueError(f"{key} must be a list")
             return tuple(str(item) for item in val)
 
+        backend_raw = str(raw.get("frontmatter_schema_backend", "auto"))
+        if backend_raw not in ALLOWED_SCHEMA_BACKENDS:
+            raise ValueError(f"invalid frontmatter_schema_backend in config: {backend_raw!r}")
+
         return cls(
             mode=mode_raw,  # type: ignore[arg-type]
             audit_log_path=_resolve_path(raw.get("audit_log_path"), base_dir=base_dir),
@@ -513,6 +514,24 @@ class PreReceiveConfig:
             ),
             required_frontmatter_keys=_tuple("required_frontmatter_keys", ("id", "title")),
             strict_memory_schema=bool(raw.get("strict_memory_schema", False)),
+            frontmatter_schema_backend=backend_raw,
+            check_jsonschema_bin=_resolve_bin_spec(
+                raw.get("check_jsonschema_bin"),
+                base_dir=base_dir,
+                default="check-jsonschema",
+            ),
+            pre_commit_enabled=bool(raw.get("pre_commit_enabled", False)),
+            pre_commit_config_path=_resolve_path(
+                raw.get("pre_commit_config_path"), base_dir=base_dir
+            ),
+            pre_commit_bin=_resolve_bin_spec(
+                raw.get("pre_commit_bin"),
+                base_dir=base_dir,
+                default="pre-commit",
+            ),
+            pre_commit_timeout_seconds=float(
+                raw.get("pre_commit_timeout_seconds", 30.0)
+            ),
             include_baseline_injection_checks=bool(
                 raw.get("include_baseline_injection_checks", True)
             ),
@@ -537,214 +556,47 @@ class PushEvaluationResult:
     precondition: PreconditionStatus | None
     audit_logged: bool
     summary_messages: tuple[str, ...]
+    frontmatter_backends_used: tuple[str, ...] = ()
+    frontmatter_degraded_reasons: tuple[str, ...] = ()
 
 
-class _UniqueKeyLoader(yaml.SafeLoader):
-    pass
-
-
-def _unique_mapping(
-    loader: yaml.SafeLoader, node: yaml.nodes.MappingNode, deep: bool = False
-) -> dict[Any, Any]:
-    mapping: dict[Any, Any] = {}
-    for key_node, value_node in node.value:
-        key = loader.construct_object(key_node, deep=deep)
-        if key in mapping:
-            raise ValueError(f"duplicate frontmatter key: {key}")
-        mapping[key] = loader.construct_object(value_node, deep=deep)
-    return mapping
-
-
-_UniqueKeyLoader.add_constructor(yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG, _unique_mapping)
-
-
-def _is_valid_iso_temporal(value: Any) -> bool:
-    if value is None:
-        return True
-    if isinstance(value, (date, datetime)):
-        return True
-    if not isinstance(value, str) or not value.strip():
-        return False
-    text = value.strip()
-    if text.endswith("Z"):
-        text = text[:-1] + "+00:00"
-    try:
-        datetime.fromisoformat(text)
-        return True
-    except ValueError:
+def _evaluate_frontmatter_with_metadata(
+    path: str,
+    content: str,
+    *,
+    required_keys: Sequence[str] = ("id", "title"),
+    strict_memory_schema: bool = False,
+    meta_prefixes: Sequence[str] = ("meta/",),
+    backend: SchemaBackend = "auto",
+    check_jsonschema_bin: str | Path = "check-jsonschema",
+    timeout_seconds: float = 10.0,
+) -> tuple[list[CheckFinding], FrontmatterValidationResult]:
+    result = validate_frontmatter_with_schema(
+        path,
+        content,
+        required_keys=required_keys,
+        meta_prefixes=meta_prefixes,
+        backend=backend,
+        check_jsonschema_bin=check_jsonschema_bin,
+        timeout_seconds=timeout_seconds,
+    )
+    findings = list(result.findings)
+    if strict_memory_schema and result.kind == "vault_note" and not findings:
         try:
-            date.fromisoformat(value.strip())
-            return True
-        except ValueError:
-            return False
-
-
-def _parse_frontmatter_mapping(
-    path: str, content: str
-) -> tuple[dict[str, Any] | None, list[CheckFinding]]:
-    normalized = content.replace("\r\n", "\n")
-    if not normalized.startswith("---\n"):
-        return None, [
-            CheckFinding(
-                code="frontmatter_missing",
-                severity="error",
-                path=path,
-                message=f"Markdown file '{path}' is missing opening YAML frontmatter '---'.",
-            )
-        ]
-
-    closing = normalized.find("\n---\n", 3)
-    if closing >= 0:
-        raw_yaml = normalized[4 : closing + 1]
-    elif normalized.endswith("\n---"):
-        raw_yaml = normalized[4:-3]
-    else:
-        return None, [
-            CheckFinding(
-                code="frontmatter_unclosed",
-                severity="error",
-                path=path,
-                message=f"Markdown file '{path}' has unclosed YAML frontmatter.",
-            )
-        ]
-
-    try:
-        parsed = yaml.load(raw_yaml, Loader=_UniqueKeyLoader)
-    except ValueError as exc:
-        if "duplicate frontmatter key" in str(exc):
-            return None, [
+            parse_memory_markdown(content)
+        except IntegrityError as exc:
+            findings.append(
                 CheckFinding(
-                    code="frontmatter_duplicate_key",
+                    code="frontmatter_invalid_schema",
                     severity="error",
                     path=path,
-                    message=f"Duplicate frontmatter key detected in '{path}'.",
+                    message=(
+                        f"Strict MemoryDocument validation failed for '{path}' "
+                        f"({type(exc).__name__})."
+                    ),
                 )
-            ]
-        return None, [
-            CheckFinding(
-                code="frontmatter_invalid_yaml",
-                severity="error",
-                path=path,
-                message=f"Invalid YAML frontmatter in '{path}': {exc}",
             )
-        ]
-    except yaml.YAMLError as exc:
-        return None, [
-            CheckFinding(
-                code="frontmatter_invalid_yaml",
-                severity="error",
-                path=path,
-                message=f"Invalid YAML frontmatter in '{path}': {exc}",
-            )
-        ]
-
-    if not isinstance(parsed, dict):
-        return None, [
-            CheckFinding(
-                code="frontmatter_invalid_yaml",
-                severity="error",
-                path=path,
-                message=f"Frontmatter in '{path}' must be a YAML mapping.",
-            )
-        ]
-    return {str(k): v for k, v in parsed.items()}, []
-
-
-def _validate_meta_rule_frontmatter(path: str, metadata: Mapping[str, Any]) -> list[CheckFinding]:
-    findings: list[CheckFinding] = []
-
-    def _err(code: str, msg: str, rule: str | None = None) -> None:
-        findings.append(
-            CheckFinding(code=code, severity="error", path=path, rule=rule, message=msg)
-        )
-
-    if metadata.get("schema") != META_RULE_SCHEMA:
-        _err(
-            "meta_rule_invalid",
-            f"Meta rule '{path}' must declare schema '{META_RULE_SCHEMA}'.",
-        )
-
-    rule_id = metadata.get("id")
-    if not isinstance(rule_id, str) or not _META_ID_RE.fullmatch(rule_id):
-        _err("meta_rule_invalid", f"Meta rule '{path}' has invalid or missing 'id'.")
-
-    scope = metadata.get("scope")
-    valid_scope = isinstance(scope, str) and (
-        scope == "base"
-        or (scope.startswith("capability:") and len(scope) > len("capability:"))
-        or (scope.startswith("agent:") and len(scope) > len("agent:"))
-    )
-    if not valid_scope:
-        _err(
-            "meta_rule_invalid",
-            f"Meta rule '{path}' has invalid 'scope' "
-            "(expected base, capability:<x>, or agent:<name>).",
-        )
-
-    section = metadata.get("section")
-    if not isinstance(section, str) or not section.strip():
-        _err("meta_rule_invalid", f"Meta rule '{path}' must define non-empty 'section'.")
-
-    effect = metadata.get("effect")
-    if effect != "narrow":
-        _err(
-            "meta_rule_widening",
-            f"Meta rule '{path}' must have effect='narrow'.",
-            rule="effect_must_be_narrow",
-        )
-
-    rule_text = metadata.get("rule")
-    if not isinstance(rule_text, str) or not rule_text.strip():
-        _err("meta_rule_invalid", f"Meta rule '{path}' must define non-empty 'rule'.")
-    else:
-        if len(rule_text) > 200:
-            _err("meta_rule_invalid", f"Meta rule '{path}' exceeds 200-character 'rule' budget.")
-        for pat_name, pat in _META_WIDENING_PATTERNS:
-            if pat.search(rule_text) is not None:
-                _err(
-                    "meta_rule_widening",
-                    f"Meta rule '{path}' contains permission-widening directive ({pat_name}).",
-                    rule=pat_name,
-                )
-
-    rationale = metadata.get("rationale")
-    if not isinstance(rationale, str) or not rationale.strip():
-        _err("meta_rule_invalid", f"Meta rule '{path}' must define non-empty 'rationale'.")
-
-    evidence = metadata.get("evidence")
-    if (
-        not isinstance(evidence, list)
-        or not evidence
-        or not all(isinstance(item, str) and item.strip() for item in evidence)
-    ):
-        _err("meta_rule_invalid", f"Meta rule '{path}' must provide non-empty 'evidence' list.")
-
-    epistemic = metadata.get("epistemic")
-    if epistemic not in EPISTEMIC_VALUES:
-        _err(
-            "meta_rule_invalid",
-            f"Meta rule '{path}' has invalid 'epistemic' value.",
-        )
-
-    causal = metadata.get("causal")
-    if causal not in CAUSAL_VALUES:
-        _err("meta_rule_invalid", f"Meta rule '{path}' has invalid 'causal' value.")
-
-    privacy = metadata.get("privacy")
-    if privacy not in _META_PRIVACY:
-        _err(
-            "meta_rule_invalid",
-            f"Meta rule '{path}' privacy must be 'public' or 'shared'.",
-        )
-
-    priority = metadata.get("priority")
-    if isinstance(priority, bool) or not isinstance(priority, int) or priority < 1:
-        _err("meta_rule_invalid", f"Meta rule '{path}' priority must be integer >= 1.")
-
-    if "expires" in metadata and not _is_valid_iso_temporal(metadata.get("expires")):
-        _err("meta_rule_invalid", f"Meta rule '{path}' has invalid 'expires' date/timestamp.")
-
-    return findings
+    return findings, result
 
 
 def validate_frontmatter(
@@ -754,92 +606,22 @@ def validate_frontmatter(
     required_keys: Sequence[str] = ("id", "title"),
     strict_memory_schema: bool = False,
     meta_prefixes: Sequence[str] = ("meta/",),
+    backend: SchemaBackend = "auto",
+    check_jsonschema_bin: str | Path = "check-jsonschema",
+    timeout_seconds: float = 10.0,
 ) -> list[CheckFinding]:
     """Validate YAML frontmatter structure and schema for vault or ``meta/`` Markdown."""
 
-    metadata, parse_findings = _parse_frontmatter_mapping(path, content)
-    if metadata is None:
-        return parse_findings
-
-    if any(path.startswith(prefix) for prefix in meta_prefixes):
-        return _validate_meta_rule_frontmatter(path, metadata)
-
-    findings: list[CheckFinding] = []
-    for key in required_keys:
-        val = metadata.get(key)
-        if not isinstance(val, str) or not val.strip():
-            findings.append(
-                CheckFinding(
-                    code="frontmatter_missing_field",
-                    severity="error",
-                    path=path,
-                    rule=key,
-                    message=f"Markdown file '{path}' missing required non-empty key '{key}'.",
-                )
-            )
-
-    if "privacy" in metadata and metadata["privacy"] is not None:
-        privacy_val = str(metadata["privacy"]).lower()
-        if privacy_val not in _ALLOWED_PRIVACY:
-            findings.append(
-                CheckFinding(
-                    code="frontmatter_invalid_field",
-                    severity="error",
-                    path=path,
-                    rule="privacy",
-                    message=f"Invalid 'privacy' value in '{path}'.",
-                )
-            )
-
-    if "epistemic" in metadata and metadata["epistemic"] is not None:
-        if metadata["epistemic"] not in EPISTEMIC_VALUES:
-            findings.append(
-                CheckFinding(
-                    code="frontmatter_invalid_field",
-                    severity="error",
-                    path=path,
-                    rule="epistemic",
-                    message=f"Invalid 'epistemic' value in '{path}'.",
-                )
-            )
-
-    if "causal" in metadata and metadata["causal"] is not None:
-        if metadata["causal"] not in CAUSAL_VALUES:
-            findings.append(
-                CheckFinding(
-                    code="frontmatter_invalid_field",
-                    severity="error",
-                    path=path,
-                    rule="causal",
-                    message=f"Invalid 'causal' value in '{path}'.",
-                )
-            )
-
-    for dt_key in ("created_at", "updated_at", "valid_from", "valid_to", "expires"):
-        if dt_key in metadata and not _is_valid_iso_temporal(metadata[dt_key]):
-            findings.append(
-                CheckFinding(
-                    code="frontmatter_invalid_field",
-                    severity="error",
-                    path=path,
-                    rule=dt_key,
-                    message=f"Invalid ISO timestamp/date in '{dt_key}' for '{path}'.",
-                )
-            )
-
-    if strict_memory_schema and not findings:
-        try:
-            parse_memory_markdown(content)
-        except IntegrityError as exc:
-            findings.append(
-                CheckFinding(
-                    code="frontmatter_invalid_schema",
-                    severity="error",
-                    path=path,
-                    message=f"Strict MemoryDocument validation failed for '{path}': {exc}",
-                )
-            )
-
+    findings, _ = _evaluate_frontmatter_with_metadata(
+        path,
+        content,
+        required_keys=required_keys,
+        strict_memory_schema=strict_memory_schema,
+        meta_prefixes=meta_prefixes,
+        backend=backend,
+        check_jsonschema_bin=check_jsonschema_bin,
+        timeout_seconds=timeout_seconds,
+    )
     return findings
 
 
@@ -1700,6 +1482,8 @@ def _append_audit_log(
     precondition: PreconditionStatus | None,
     updates: Sequence[RefUpdate],
     findings: Sequence[CheckFinding],
+    frontmatter_backends_used: Sequence[str] = (),
+    frontmatter_degraded_reasons: Sequence[str] = (),
 ) -> None:
     if path.is_symlink():
         raise ValueError("audit_log_path must not be a symlink")
@@ -1724,6 +1508,8 @@ def _append_audit_log(
         "committer": committer,
         "precondition_blocked": pre_blocked,
         "precondition_reasons": pre_reasons,
+        "frontmatter_backends_used": list(frontmatter_backends_used),
+        "frontmatter_degraded_reasons": list(frontmatter_degraded_reasons),
         "refs": [
             {"refname": u.refname, "old_oid": u.old_oid, "new_oid": u.new_oid} for u in updates
         ],
@@ -1766,6 +1552,8 @@ def evaluate_prereceive(
     findings: list[CheckFinding] = []
     files_checked = 0
     observed_committer = committer
+    backends_used: list[str] = []
+    degraded_reasons: list[str] = []
 
     push_decision_refs: list[str] = []
     for opt_key in ("decision_ref", "candidate_apply_ref"):
@@ -1920,15 +1708,20 @@ def evaluate_prereceive(
 
             # Frontmatter schema check on markdown files
             if _is_frontmatter_checked_path(entry.path, cfg):
-                findings.extend(
-                    validate_frontmatter(
-                        entry.path,
-                        text,
-                        required_keys=cfg.required_frontmatter_keys,
-                        strict_memory_schema=cfg.strict_memory_schema,
-                        meta_prefixes=cfg.protected_prefixes,
-                    )
+                fm_findings, fm_result = _evaluate_frontmatter_with_metadata(
+                    entry.path,
+                    text,
+                    required_keys=cfg.required_frontmatter_keys,
+                    strict_memory_schema=cfg.strict_memory_schema,
+                    meta_prefixes=cfg.protected_prefixes,
+                    backend=cfg.frontmatter_schema_backend,
+                    check_jsonschema_bin=cfg.check_jsonschema_bin,
+                    timeout_seconds=cfg.git_timeout_seconds,
                 )
+                findings.extend(fm_findings)
+                backends_used.append(fm_result.backend_used)
+                if fm_result.degraded_reason is not None:
+                    degraded_reasons.append(fm_result.degraded_reason)
                 if cfg.frontmatter_validator is not None:
                     findings.extend(cfg.frontmatter_validator(entry.path, text))
 
@@ -1959,9 +1752,32 @@ def evaluate_prereceive(
             if c_text is not None:
                 findings.extend(scan_secrets(c_path, c_text, scanner=cfg.secret_scanner))
 
+        if cfg.pre_commit_enabled:
+            findings.extend(
+                run_precommit_on_refs(
+                    repo_path,
+                    update.old_oid,
+                    update.new_oid,
+                    config_path=cfg.pre_commit_config_path,
+                    precommit_bin=cfg.pre_commit_bin,
+                    timeout_seconds=cfg.pre_commit_timeout_seconds,
+                    git_env=environ,
+                    refname=update.refname,
+                )
+            )
+
+    unique_backends = tuple(dict.fromkeys(backends_used))
+    unique_degraded = tuple(dict.fromkeys(degraded_reasons))
+
     has_blocking = any(f.severity == "error" for f in findings)
     allowed = True if effective_mode == "audit" else not has_blocking
     exit_code = 0 if allowed else 1
+
+    if unique_degraded:
+        summary_messages.append(
+            "[DEGRADED] frontmatter schema validation degraded "
+            f"({', '.join(unique_degraded)}); active backend(s): {', '.join(unique_backends)}."
+        )
 
     if findings:
         prefix = "REJECTED" if not allowed else "AUDIT"
@@ -1981,6 +1797,8 @@ def evaluate_prereceive(
             precondition=precondition,
             updates=updates,
             findings=findings,
+            frontmatter_backends_used=unique_backends,
+            frontmatter_degraded_reasons=unique_degraded,
         )
         audit_logged = True
 
@@ -1995,6 +1813,8 @@ def evaluate_prereceive(
         precondition=precondition,
         audit_logged=audit_logged,
         summary_messages=tuple(summary_messages),
+        frontmatter_backends_used=unique_backends,
+        frontmatter_degraded_reasons=unique_degraded,
     )
 
 
@@ -2020,12 +1840,15 @@ def run_hook_from_streams(
     config: PreReceiveConfig | None = None,
     *,
     environ: Mapping[str, str] | None = None,
+    emit_degraded_notices: bool = False,
 ) -> int:
     """Execute pre-receive evaluation from git hook streams and write safe stderr."""
 
     updates = parse_prereceive_stdin(stdin.read())
     result = evaluate_prereceive(repo_path, updates, config, environ=environ)
     for msg in result.summary_messages:
+        if not emit_degraded_notices and msg.startswith("[DEGRADED] "):
+            continue
         stderr.write(msg + "\n")
     return result.exit_code
 
@@ -2122,7 +1945,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0 if status.allowed else 1
 
     repo_path = args.repo if args.repo is not None else Path(env.get("GIT_DIR", "."))
-    return run_hook_from_streams(repo_path, sys.stdin, sys.stderr, cfg, environ=env)
+    return run_hook_from_streams(
+        repo_path,
+        sys.stdin,
+        sys.stderr,
+        cfg,
+        environ=env,
+        emit_degraded_notices=True,
+    )
 
 
 if __name__ == "__main__":

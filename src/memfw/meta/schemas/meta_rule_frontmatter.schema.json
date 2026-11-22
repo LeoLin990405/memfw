@@ -1,0 +1,177 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://memfw.local/schemas/meta_rule_frontmatter.schema.json",
+  "title": "Meta Rule Frontmatter (memfw-meta-rule/1)",
+  "description": "Strict Draft 2020-12 JSON Schema for meta/rules/<id>.md YAML frontmatter.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "id",
+    "scope",
+    "section",
+    "effect",
+    "rule",
+    "rationale",
+    "evidence",
+    "epistemic",
+    "causal",
+    "privacy",
+    "priority"
+  ],
+  "$defs": {
+    "nonEmptyString": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "\\S"
+    },
+    "nullableIsoTemporal": {
+      "anyOf": [
+        {
+          "type": "null"
+        },
+        {
+          "type": "string",
+          "format": "date",
+          "pattern": "^\\d{4}-\\d{2}-\\d{2}$"
+        },
+        {
+          "type": "string",
+          "format": "date-time",
+          "pattern": "^\\d{4}-\\d{2}-\\d{2}[Tt ]\\d{2}:\\d{2}:\\d{2}(?:\\.\\d+)?(?:[Zz]|[+-]\\d{2}:\\d{2})$"
+        }
+      ]
+    }
+  },
+  "properties": {
+    "schema": {
+      "type": "string",
+      "const": "memfw-meta-rule/1"
+    },
+    "id": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$"
+    },
+    "scope": {
+      "type": "string",
+      "pattern": "^(?:base|(?:capability|agent):\\S.*)$"
+    },
+    "section": {
+      "$ref": "#/$defs/nonEmptyString"
+    },
+    "effect": {
+      "type": "string",
+      "const": "narrow"
+    },
+    "rule": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 200,
+      "pattern": "\\S"
+    },
+    "rationale": {
+      "$ref": "#/$defs/nonEmptyString"
+    },
+    "evidence": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "$ref": "#/$defs/nonEmptyString"
+      }
+    },
+    "epistemic": {
+      "type": "string",
+      "enum": [
+        "experience",
+        "fact",
+        "judgment",
+        "inference"
+      ]
+    },
+    "causal": {
+      "type": "string",
+      "enum": [
+        "none",
+        "association",
+        "hypothesis",
+        "verified"
+      ]
+    },
+    "privacy": {
+      "type": "string",
+      "enum": [
+        "public",
+        "shared"
+      ]
+    },
+    "priority": {
+      "type": "integer",
+      "minimum": 1,
+      "not": {
+        "type": "boolean"
+      }
+    },
+    "causal_record": {
+      "anyOf": [
+        {
+          "type": "null"
+        },
+        {
+          "type": "object"
+        }
+      ]
+    },
+    "limitations": {
+      "anyOf": [
+        {
+          "type": "null"
+        },
+        {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/nonEmptyString"
+          }
+        }
+      ]
+    },
+    "recheck_when": {
+      "anyOf": [
+        {
+          "type": "null"
+        },
+        {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/nonEmptyString"
+          }
+        }
+      ]
+    },
+    "invalidated_when": {
+      "anyOf": [
+        {
+          "type": "null"
+        },
+        {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/nonEmptyString"
+          }
+        }
+      ]
+    },
+    "until_fixed": {
+      "anyOf": [
+        {
+          "type": "null"
+        },
+        {
+          "$ref": "#/$defs/nonEmptyString"
+        }
+      ]
+    },
+    "expires": {
+      "$ref": "#/$defs/nullableIsoTemporal"
+    }
+  }
+}
