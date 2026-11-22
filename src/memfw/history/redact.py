@@ -42,9 +42,9 @@ from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from typing import Any
 
-from .detect_secrets_pass import LineScanner, scan_lines_with_detect_secrets
 from .gitleaks_engine import GitleaksFinding
 from .gitleaks_engine import scan_text as _gitleaks_scan_text
+from .second_pass_scan import LineScanner, scan_lines_with_detect_secrets
 
 MAX_SCAN_CHARS = 1024 * 1024
 """Longest text the scanner accepts; callers skip longer entries outright."""
@@ -655,6 +655,14 @@ def redact_path(text: str) -> str:
 
 
 _FULL_MATCH_MASK_RULES = frozenset({"microsoft-teams-webhook", "jwt-base64"})
+_STRICT_REDACTED_MASK = re.compile(
+    r"\[REDACTED(?::(?:"
+    r"secret|credentials|private_key|aws_access_key|github_token|gitlab_token|"
+    r"api_key|stripe_key|huggingface_token|npm_token|slack_token|"
+    r"google_api_key|google_oauth|jwt|authorization|bearer|"
+    r"cli_user_password|cli_password|email|ip|tailnet|phone|blob|user|host|withheld"
+    r"))?\]"
+)
 
 
 def _span_is_masked(view: str, start: int, end: int, masks: list[tuple[int, int]]) -> bool:
@@ -674,7 +682,7 @@ def _scan_gitleaks_normalized(
     findings = _gitleaks_scan_text(view, path=path)
     if not findings or "[REDACTED" not in view:
         return findings
-    masks = [(match.start(), match.end()) for match in _MASK.finditer(view)]
+    masks = [(match.start(), match.end()) for match in _STRICT_REDACTED_MASK.finditer(view)]
     if not masks:
         return findings
     return [

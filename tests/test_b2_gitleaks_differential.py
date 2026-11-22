@@ -11,19 +11,16 @@ import json
 import os
 import re
 import subprocess
+import sys
+import time
 import tomllib
 import warnings
+from contextlib import contextmanager
 from pathlib import Path
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 
 import pytest
 
-from memfw.history.detect_secrets_pass import (
-    DetectSecretsFinding,
-    SecondPassResult,
-    detect_secrets_available,
-    scan_lines_with_detect_secrets,
-)
 from memfw.history.gitleaks_engine import (
     GITLEAKS_RULESET_PATH,
     GitleaksEngine,
@@ -41,6 +38,12 @@ from memfw.history.redact import (
     scan,
     scan_mature,
     scan_with_gitleaks,
+)
+from memfw.history.second_pass_scan import (
+    DetectSecretsFinding,
+    SecondPassResult,
+    detect_secrets_available,
+    scan_lines_with_detect_secrets,
 )
 
 GITLEAKS_BIN = Path("/opt/homebrew/bin/gitleaks")
@@ -1238,21 +1241,22 @@ def test_mature_secret_scanner_protocol() -> None:
     assert scanner("notes about architecture and design") == []
 
 
-# -- detect_secrets_pass.py Tests ---------------------------------------------
+# -- second_pass_scan.py Tests ------------------------------------------------
 
 
 def test_detect_secrets_unavailable_never_reports_ok() -> None:
     if detect_secrets_available():
         pytest.skip("detect-secrets unexpectedly installed in offline venv")
     sample = "line one\n" + _kv("api_key", _cycle(_ALPHA_MIX, 20, 1)) + "\n"
-    result = scan_lines_with_detect_secrets(sample)
-    assert isinstance(result, SecondPassResult)
-    assert result.status == "unavailable"
-    assert result.reason == "detect_secrets_not_installed"
-    assert not result.available
-    assert not result.ok
-    assert result.findings == ()
-    assert result.lines_scanned == 0
+    for candidate in (sample, ""):
+        result = scan_lines_with_detect_secrets(candidate)
+        assert isinstance(result, SecondPassResult)
+        assert result.status == "unavailable"
+        assert result.reason == "detect_secrets_not_installed"
+        assert not result.available
+        assert not result.ok
+        assert result.findings == ()
+        assert result.lines_scanned == 0
 
     # make_mature_secret_scanner(include_detect_secrets=True) must fail closed when unavailable.
     failing_scanner = make_mature_secret_scanner(include_detect_secrets=True)
@@ -1350,6 +1354,177 @@ def test_re2_translation_semantics_and_runtime_isolation(monkeypatch: pytest.Mon
     assert [f.rule for f in findings] == ["adafruit-api-key"]
     assert all(secret_val not in f.message for f in findings)
     assert all(isinstance(f, GitleaksFinding) for f in scan_with_gitleaks(obfuscated))
+
+
+def test_spoofed_redacted_placeholder_cannot_bypass_gitleaks() -> None:
+    hex32 = _cycle(_HEX_LOWER, 32, 3)
+    alnum36 = _cycle(_ALPHA_MIX, 36, 2)
+    b32_16 = _cycle(_BASE32, 16, 4)
+
+    spoof_cases = [
+        ("shopify-access-token", "[REDACTED:shpat_" + hex32 + "]"),
+        ("twilio-api-key", "[REDACTED:SK" + hex32 + "]"),
+        ("github-pat", "[REDACTED:ghp_" + alnum36 + "]"),
+        ("aws-access-token", "[REDACTED:AKIA" + b32_16 + "]"),
+    ]
+    scanner = make_mature_secret_scanner()
+    for expected_rule, spoof in spoof_cases:
+        gl_hits = scan_with_gitleaks(spoof)
+        assert any(h.rule_id == expected_rule for h in gl_hits), (expected_rule, gl_hits)
+        assert expected_rule in scanner(spoof)
+        masked = redact_mature(spoof)
+        assert hex32 not in masked
+        assert alnum36 not in masked
+        assert b32_16 not in masked
+        assert "[REDACTED:" in masked
+        assert redact_mature(masked) == masked
+        assert scan_with_gitleaks(masked) == []
+        assert scan_mature(masked) == []
+
+    # Legitimate placeholders remain clean and idempotent.
+    for legitimate in ("[REDACTED:secret]", "[REDACTED:private_key]", "[REDACTED]"):
+        assert scan_with_gitleaks(legitimate) == []
+        assert redact_mature(legitimate) == legitimate
+
+
+def test_curl_redos_linear_performance_and_multiline_differential(tmp_path: Path) -> None:
+    engine = load_default_engine()
+    adversarial_inputs = [
+        "curl " * 25000,
+        "curl " * 25000 + '-H "Authorization: Bearer ' + _cycle(_ALPHA_MIX, 24, 1) + '"',
+        "curl " * 25000 + "-u opsuser9:" + _cycle(_ALPHA_MIX, 18, 2),
+        "curl -u " * 25000,
+        "curl -H " * 25000,
+    ]
+    for payload in adversarial_inputs:
+        t0 = time.perf_counter()
+        _ = engine.scan_text(payload)
+        elapsed = time.perf_counter() - t0
+        assert elapsed < 0.5, f"curl scan too slow ({elapsed:.3f}s) for len={len(payload)}"
+
+    if not GITLEAKS_BIN.is_file():
+        return
+
+    token_a = _cycle(_ALPHA_MIX, 24, 1)
+    token_b = _cycle(_ALPHA_MIX, 24, 7)
+    user_a = "ops1:" + "y" + _cycle(_ALPHA_MIX, 16, 2)
+    user_b = "ops2:" + "z" + _cycle(_ALPHA_MIX, 16, 5)
+    curl_cases = {
+        "c_accept_then_auth.txt": f'curl -H "Accept: a" -H "Authorization: Bearer {token_a}"\n',
+        "c_low_then_high.txt": (
+            f'curl -H "Authorization: Bearer aaaaaaaa" -H "Authorization: Bearer {token_a}"\n'
+        ),
+        "c_user_high_then_low.txt": f'curl -u "{user_a}" -u "a1b:a1b:"\n',
+        "c_multiline_5.txt": f'curl\n1\n2\n3\n4\n5\n-H "Authorization: Bearer {token_a}"\n',
+        "c_multiline_6.txt": f'curl\n1\n2\n3\n4\n5\n6\n-H "Authorization: Bearer {token_a}"\n',
+        "c_blank_10.txt": "curl" + ("\n" * 10) + f'-H "Authorization: Bearer {token_a}"\n',
+        "c_blank_12.txt": "curl" + ("\n" * 12) + f'-H "Authorization: Bearer {token_a}"\n',
+        "c_two_curls.txt": f"curl -u {user_a}\n" + ("x\n" * 15) + f"curl -u {user_b}\n",
+        "c_two_headers.txt": (
+            f'curl -H "Authorization: Bearer {token_a}" '
+            f'-H "Authorization: Bearer {token_b}"\n'
+        ),
+    }
+    corpus = tmp_path / "curl_diff"
+    corpus.mkdir()
+    for name, content in curl_cases.items():
+        (corpus / name).write_text(content, encoding="utf-8")
+
+    gl_by_name: dict[str, list[str]] = {name: [] for name in curl_cases}
+    for item in _run_gitleaks_dir(corpus):
+        name = Path(str(item["File"])).name
+        gl_by_name[name].append(str(item["RuleID"]))
+
+    for name, content in curl_cases.items():
+        engine_rules = sorted(f.rule_id for f in engine.scan_text(content, path=name))
+        assert engine_rules == sorted(gl_by_name[name]), (name, engine_rules, gl_by_name[name])
+
+
+def test_second_pass_partial_and_broken_detect_secrets_modules(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def _clear_ds_modules() -> None:
+        for mod_name in list(sys.modules):
+            if mod_name == "detect_secrets" or mod_name.startswith("detect_secrets."):
+                monkeypatch.delitem(sys.modules, mod_name, raising=False)
+
+    # 1. Partial module missing core.scan / non-callable scan_line -> unavailable, not ok
+    _clear_ds_modules()
+    partial_root = ModuleType("detect_secrets")
+    partial_core = ModuleType("detect_secrets.core")
+    partial_scan = ModuleType("detect_secrets.core.scan")
+    partial_scan.scan_line = None  # type: ignore[attr-defined]
+    partial_settings = ModuleType("detect_secrets.settings")
+    partial_settings.default_settings = lambda: None  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "detect_secrets", partial_root)
+    monkeypatch.setitem(sys.modules, "detect_secrets.core", partial_core)
+    monkeypatch.setitem(sys.modules, "detect_secrets.core.scan", partial_scan)
+    monkeypatch.setitem(sys.modules, "detect_secrets.settings", partial_settings)
+
+    assert not detect_secrets_available()
+    partial_res = scan_lines_with_detect_secrets("line 1\n")
+    assert partial_res.status == "unavailable"
+    assert partial_res.reason == "detect_secrets_not_installed"
+
+    # 2. default_settings() raising a non-ImportError -> status="error" without leaking msg
+    _clear_ds_modules()
+    secret_marker = "SECRET_LEAK_" + _cycle(_ALPHA_MIX, 12, 1)
+    broken_root = ModuleType("detect_secrets")
+    broken_core = ModuleType("detect_secrets.core")
+    broken_scan = ModuleType("detect_secrets.core.scan")
+    broken_scan.scan_line = lambda _line: []  # type: ignore[attr-defined]
+    broken_settings = ModuleType("detect_secrets.settings")
+
+    def exploding_settings() -> object:
+        raise RuntimeError(f"boom {secret_marker}")
+
+    broken_settings.default_settings = exploding_settings  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "detect_secrets", broken_root)
+    monkeypatch.setitem(sys.modules, "detect_secrets.core", broken_core)
+    monkeypatch.setitem(sys.modules, "detect_secrets.core.scan", broken_scan)
+    monkeypatch.setitem(sys.modules, "detect_secrets.settings", broken_settings)
+
+    assert detect_secrets_available()
+    err_res = scan_lines_with_detect_secrets("hello\n")
+    assert err_res.status == "error"
+    assert err_res.reason == "detect_secrets_scan_error"
+    assert secret_marker not in repr(err_res)
+
+    # 3. Empty text short-circuits before creating/entering default_settings() when available
+    settings_calls = 0
+
+    @contextmanager
+    def spy_settings() -> object:
+        nonlocal settings_calls
+        settings_calls += 1
+        yield
+
+    broken_settings.default_settings = spy_settings  # type: ignore[attr-defined]
+    empty_res = scan_lines_with_detect_secrets("")
+    assert empty_res.status == "ok"
+    assert empty_res.lines_scanned == 0
+    assert settings_calls == 0
+
+    # 4. Non-ImportError raised during module import/attribute lookup -> error, never raw msg
+    _clear_ds_modules()
+
+    class ExplodingSettingsModule(ModuleType):
+        def __getattr__(self, name: str) -> object:
+            raise RuntimeError(f"import_boom {secret_marker}")
+
+    monkeypatch.setitem(sys.modules, "detect_secrets", broken_root)
+    monkeypatch.setitem(sys.modules, "detect_secrets.core", broken_core)
+    monkeypatch.setitem(sys.modules, "detect_secrets.core.scan", broken_scan)
+    monkeypatch.setitem(
+        sys.modules,
+        "detect_secrets.settings",
+        ExplodingSettingsModule("detect_secrets.settings"),
+    )
+    assert not detect_secrets_available()
+    import_err = scan_lines_with_detect_secrets("hello\n")
+    assert import_err.status == "error"
+    assert import_err.reason == "detect_secrets_scan_error"
+    assert secret_marker not in repr(import_err)
 
 
 def test_no_unapproved_paths_or_env_leak_in_tracked_pattern() -> None:

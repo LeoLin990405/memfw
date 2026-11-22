@@ -16,7 +16,7 @@ import json
 import math
 import re
 from collections import Counter
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
@@ -43,6 +43,9 @@ _POSIX_CLASSES: dict[str, str] = {
 _INLINE_FLAG_DIR_RE = re.compile(r"\(\?([imsU-]+)\)")
 _INLINE_FLAG_SCOPED_RE = re.compile(r"\(\?([imsU-]+):")
 _SUPPORTED_PY_FLAGS = ("i", "m", "s")
+_CURL_LAZY_PREFIX = r"\bcurl\b(?:.*?|.*?(?:[\r\n]{1,2}.*?){1,5})"
+_CURL_GREEDY_PREFIX = r"\bcurl\b(?:.*|.*(?:[\r\n]{1,2}.*){1,5})"
+_CURL_WORD_RE = re.compile(r"\bcurl\b", re.ASCII)
 
 
 def _apply_flag_spec(flags: Mapping[str, bool], flag_spec: str) -> dict[str, bool]:
@@ -354,6 +357,133 @@ class CompiledAllowlist:
         return all(checks) if self.condition == "AND" else any(checks)
 
 
+class _CurlCombinedMatch:
+    """Linear-time match wrapper combining ``\\bcurl\\b`` start with tail captures."""
+
+    __slots__ = ("_start", "_tail")
+
+    def __init__(self, start: int, tail: re.Match[str]) -> None:
+        self._start = start
+        self._tail = tail
+
+    @property
+    def re(self) -> re.Pattern[str]:
+        return self._tail.re
+
+    def start(self, group: int = 0, /) -> int:
+        return self._start if group == 0 else self._tail.start(group)
+
+    def end(self, group: int = 0, /) -> int:
+        return self._tail.end() if group == 0 else self._tail.end(group)
+
+    def span(self, group: int = 0, /) -> tuple[int, int]:
+        return (self._start, self._tail.end()) if group == 0 else self._tail.span(group)
+
+    def group(self, group: int = 0, /) -> str | None:
+        if group == 0:
+            return self._tail.string[self._start : self._tail.end()]
+        return self._tail.group(group)
+
+
+def _bridge_breaks_ok(text: str, start: int, end: int) -> bool:
+    """Return True iff ``text[start:end]`` uses at most 5 ``[\\r\\n]{1,2}`` breaks."""
+
+    breaks = 0
+    pos = text.find("\n", start, end)
+    while pos != -1:
+        breaks += 1
+        if breaks > 5:
+            return False
+        nxt = pos + 1
+        if nxt < end and text[nxt] == "\n":
+            nxt += 1
+        pos = text.find("\n", nxt, end)
+    return True
+
+
+def _earliest_reachable_curl(text: str, prev_end: int, t_start: int) -> int | None:
+    if t_start - prev_end < 4:
+        return None
+    # At most 5 [\r\n]{1,2} steps can bridge at most 10 '\n' characters.
+    search_floor = prev_end
+    scan_pos = t_start
+    newlines_seen = 0
+    while scan_pos > prev_end:
+        nl = text.rfind("\n", prev_end, scan_pos)
+        if nl == -1:
+            break
+        newlines_seen += 1
+        if newlines_seen > 10:
+            search_floor = nl + 1
+            break
+        scan_pos = nl
+
+    line_start = search_floor
+    while line_start < t_start:
+        nl = text.find("\n", line_start, t_start)
+        line_end = t_start if nl == -1 else nl
+        match = _CURL_WORD_RE.search(text, line_start, line_end)
+        if match is not None and _bridge_breaks_ok(text, match.end(), t_start):
+            return match.start()
+        if nl == -1:
+            break
+        line_start = nl + 1
+    return None
+
+
+def _iter_curl_windowed_matches(
+    text: str, tail_regex: re.Pattern[str], *, greedy: bool
+) -> Iterator[_CurlCombinedMatch]:
+    tail_matches: list[re.Match[str]] = []
+    pos = 0
+    text_len = len(text)
+    while pos < text_len:
+        t_match = tail_regex.search(text, pos)
+        if t_match is None:
+            break
+        tail_matches.append(t_match)
+        next_pos = t_match.end()
+        if next_pos > t_match.start() and text[next_pos - 1] in " \t\n\r":
+            next_pos -= 1
+        pos = max(pos + 1, next_pos)
+
+    if not tail_matches:
+        return
+
+    prev_end = 0
+    if not greedy:
+        for t_match in tail_matches:
+            if t_match.start() < prev_end:
+                continue
+            c_start = _earliest_reachable_curl(text, prev_end, t_match.start())
+            if c_start is None:
+                continue
+            yield _CurlCombinedMatch(c_start, t_match)
+            prev_end = t_match.end()
+        return
+
+    idx = 0
+    total = len(tail_matches)
+    while idx < total:
+        t_match = tail_matches[idx]
+        if t_match.start() < prev_end:
+            idx += 1
+            continue
+        c_start = _earliest_reachable_curl(text, prev_end, t_match.start())
+        if c_start is None:
+            idx += 1
+            continue
+        best_j = idx
+        while best_j + 1 < total and _bridge_breaks_ok(
+            text, c_start + 4, tail_matches[best_j + 1].start()
+        ):
+            best_j += 1
+        chosen = tail_matches[best_j]
+        yield _CurlCombinedMatch(c_start, chosen)
+        prev_end = chosen.end()
+        idx = best_j + 1
+
+
 @dataclass(frozen=True, slots=True)
 class CompiledRule:
     """One compiled gitleaks detection rule."""
@@ -366,6 +496,8 @@ class CompiledRule:
     entropy: float | None
     keywords: tuple[str, ...]
     allowlists: tuple[CompiledAllowlist, ...]
+    curl_tail_regex: re.Pattern[str] | None = None
+    curl_greedy: bool = False
 
     @classmethod
     def from_dict(cls, raw: Mapping[str, Any]) -> CompiledRule:
@@ -375,6 +507,15 @@ class CompiledRule:
         raw_entropy = raw.get("entropy")
         keywords = tuple(str(kw).lower() for kw in raw.get("keywords", ()) if str(kw))
         allowlists = tuple(CompiledAllowlist.from_dict(al) for al in raw.get("allowlists", ()))
+        curl_tail_regex: re.Pattern[str] | None = None
+        curl_greedy = False
+        if raw_regex:
+            raw_str = str(raw_regex)
+            if raw_str.startswith(_CURL_LAZY_PREFIX):
+                curl_tail_regex = compile_re2(raw_str[len(_CURL_LAZY_PREFIX) :])
+            elif raw_str.startswith(_CURL_GREEDY_PREFIX):
+                curl_tail_regex = compile_re2(raw_str[len(_CURL_GREEDY_PREFIX) :])
+                curl_greedy = True
         return cls(
             rule_id=str(raw["id"]),
             description=str(raw.get("description") or ""),
@@ -384,10 +525,22 @@ class CompiledRule:
             entropy=float(raw_entropy) if raw_entropy is not None else None,
             keywords=keywords,
             allowlists=allowlists,
+            curl_tail_regex=curl_tail_regex,
+            curl_greedy=curl_greedy,
         )
 
+    def iter_matches(self, text: str) -> Iterator[re.Match[str] | _CurlCombinedMatch]:
+        if self.curl_tail_regex is not None:
+            return _iter_curl_windowed_matches(
+                text, self.curl_tail_regex, greedy=self.curl_greedy
+            )
+        assert self.regex is not None
+        return self.regex.finditer(text)
 
-def _extract_secret_span(match: re.Match[str], secret_group: int | None) -> tuple[int, int]:
+
+def _extract_secret_span(
+    match: re.Match[str] | _CurlCombinedMatch, secret_group: int | None
+) -> tuple[int, int]:
     if secret_group is not None and secret_group > 0:
         if secret_group <= match.re.groups and match.group(secret_group) is not None:
             return match.span(secret_group)
@@ -484,7 +637,7 @@ class GitleaksEngine:
             if rule.keywords and not any(kw in lower_text for kw in rule.keywords):
                 continue
 
-            for match in rule.regex.finditer(text):
+            for match in rule.iter_matches(text):
                 secret_start, secret_end = _extract_secret_span(match, rule.secret_group)
                 secret = text[secret_start:secret_end]
                 entropy = shannon_entropy(secret)

@@ -44,29 +44,30 @@ class SecondPassResult:
         return self.status == "ok"
 
 
-def detect_secrets_available() -> bool:
-    """Return True when the optional ``detect-secrets`` package is importable."""
-
-    try:
-        import detect_secrets  # type: ignore[import-not-found]
-    except ImportError:
-        return False
-    return detect_secrets is not None
+SettingsFactory = Callable[[], AbstractContextManager[Any]]
 
 
-def _resolve_builtin_scanner() -> tuple[LineScanner | None, AbstractContextManager[Any]]:
-    try:
-        from detect_secrets.core.scan import (  # type: ignore[import-not-found]
-            scan_line as ds_scan_line,
-        )
-        from detect_secrets.settings import (  # type: ignore[import-not-found]
-            default_settings as ds_default_settings,
-        )
-    except ImportError:
-        return None, nullcontext()
+def _resolve_builtin_scanner() -> tuple[LineScanner, SettingsFactory]:
+    from detect_secrets.core.scan import (  # type: ignore[import-not-found]
+        scan_line as ds_scan_line,
+    )
+    from detect_secrets.settings import (  # type: ignore[import-not-found]
+        default_settings as ds_default_settings,
+    )
+
     if not callable(ds_scan_line) or not callable(ds_default_settings):
-        return None, nullcontext()
-    return ds_scan_line, ds_default_settings()
+        raise ImportError("detect_secrets_api_mismatch")
+    return ds_scan_line, ds_default_settings
+
+
+def detect_secrets_available() -> bool:
+    """Return True when the optional ``detect-secrets`` scanner API is importable."""
+
+    try:
+        _resolve_builtin_scanner()
+    except Exception:
+        return False
+    return True
 
 
 def _normalize_finding(line_number: int, raw: Any) -> DetectSecretsFinding:
@@ -111,21 +112,29 @@ def scan_lines_with_detect_secrets(
     """
 
     if line_scanner is not None:
+        if not text:
+            return SecondPassResult(status="ok", reason=None, findings=(), lines_scanned=0)
         scanner: LineScanner = line_scanner
-        context: AbstractContextManager[Any] = nullcontext()
+        settings_factory: SettingsFactory | None = None
     else:
-        resolved_scanner, context = _resolve_builtin_scanner()
-        if resolved_scanner is None:
+        try:
+            scanner, settings_factory = _resolve_builtin_scanner()
+        except ImportError:
             return SecondPassResult(
                 status="unavailable",
                 reason="detect_secrets_not_installed",
                 findings=(),
                 lines_scanned=0,
             )
-        scanner = resolved_scanner
-
-    if not text:
-        return SecondPassResult(status="ok", reason=None, findings=(), lines_scanned=0)
+        except Exception:
+            return SecondPassResult(
+                status="error",
+                reason="detect_secrets_scan_error",
+                findings=(),
+                lines_scanned=0,
+            )
+        if not text:
+            return SecondPassResult(status="ok", reason=None, findings=(), lines_scanned=0)
 
     lines = text.split("\n")
     if len(lines) > 1 and lines[-1] == "":
@@ -134,6 +143,9 @@ def scan_lines_with_detect_secrets(
     findings: list[DetectSecretsFinding] = []
     scanned = 0
     try:
+        context: AbstractContextManager[Any] = (
+            settings_factory() if settings_factory is not None else nullcontext()
+        )
         with context:
             for line_number, raw_line in enumerate(lines, start=1):
                 scanned = line_number
