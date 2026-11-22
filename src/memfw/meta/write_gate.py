@@ -342,6 +342,7 @@ class GateDecision:
     validator_version: str
     created_at: str
     expires_at: str | None = None
+    rules: tuple[str, ...] = ()
 
     def as_dict(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
@@ -351,6 +352,7 @@ class GateDecision:
             "entry_path": self.entry_path,
             "reason": self.reason,
             "rule": self.rule,
+            "rules": list(self.rules),
             "hint": self.hint,
             "quarantine_reasons": list(self.quarantine_reasons),
             "lint_flags": list(self.lint_flags),
@@ -700,6 +702,7 @@ def _build_rejected_decision(
     entry_path: EntryPath,
     reason: str,
     rule: str,
+    rules: tuple[str, ...] = (),
     hint: str,
     source_app: str,
     source_session: str,
@@ -730,6 +733,7 @@ def _build_rejected_decision(
         validator_version=validator_version,
         created_at=created_at_iso,
         expires_at=None,
+        rules=rules,
     )
 
 
@@ -833,6 +837,7 @@ class WriteGate:
                 entry_path=request.entry_path,
                 reason="secret",
                 rule=primary_rule,
+                rules=matched_rules,
                 hint=hint,
                 source_app=source_app,
                 source_session=source_session,
@@ -1086,6 +1091,7 @@ class WriteGate:
             validator_version=validator_version,
             created_at=created_iso,
             expires_at=expires_at,
+            rules=(),
         )
 
 

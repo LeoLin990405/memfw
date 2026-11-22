@@ -860,3 +860,188 @@ def test_atomic_staging_idempotency_symlink_guards_and_no_network(
         WriteRequest(entry_path="remember", title="Env test", content="Body"),
         context=env_ctx,
     ).quarantined is True
+
+
+def test_secret_rules_field_single_multi_sanitized_and_no_echo(tmp_path: Path) -> None:
+    vault = _init_vault(tmp_path)
+    single_canary = "CANARY_SINGLE_7711"
+    single_scanner = FakeSecretScanner({"single_rule": single_canary})
+    single_req = WriteRequest(
+        entry_path="remember",
+        title="Single hit",
+        content=f"Contains {single_canary}.",
+        epistemic="judgment",
+        privacy="local-private",
+    )
+
+    single_decision = evaluate_write(single_req, context=_ctx(), secret_scanner=single_scanner)
+    single_stage = stage_write(vault, single_req, context=_ctx(), secret_scanner=single_scanner)
+    for outcome in (single_decision, single_stage):
+        assert outcome.rejected is True
+        assert outcome.reason == "secret"
+        assert outcome.rule == "single_rule"
+        assert outcome.rules == ("single_rule",)
+        payload = outcome.as_dict()
+        keys = list(payload.keys())
+        assert keys.index("rules") == keys.index("rule") + 1
+        assert payload["rule"] == "single_rule"
+        assert payload["rules"] == ["single_rule"]
+        assert single_canary not in repr(outcome)
+        assert single_canary not in str(payload)
+
+    secrets = {
+        "title": "CANARY_TITLE_11",
+        "content": "CANARY_BODY_22",
+        "evidence": "CANARY_EV_33",
+        "tag1": "CANARY_TAG_44",
+        "tag2": "CANARY_TAG_55",
+        "link": "CANARY_LINK_66",
+    }
+    multi_scanner = FakeSecretScanner(
+        {
+            "title/rule\n!one": secrets["title"],
+            "content rule$two": secrets["content"],
+            "evidence\\rule:three": secrets["evidence"],
+            "__tags;rule4__": secrets["tag1"],
+            "   ": secrets["tag2"],
+            "links*rule=five": secrets["link"],
+        }
+    )
+    multi_req = WriteRequest(
+        entry_path="remember",
+        title=f"Memo {secrets['title']}",
+        content=f"Body {secrets['content']}",
+        evidence=(f"raw:{secrets['evidence']}",),
+        tags=(f"t1:{secrets['tag1']}", f"t2:{secrets['tag2']}", f"dup:{secrets['content']}"),
+        links=({"rel": "cites", "to": f"note:{secrets['link']}", "note": secrets["title"]},),
+        epistemic="inference",
+        privacy="local-private",
+    )
+
+    expected_rules = (
+        "title_rule_one",
+        "content_rule_two",
+        "evidence_rule:three",
+        "tags_rule4",
+        "secret_rule",
+        "links_rule_five",
+    )
+    multi_decision = evaluate_write(multi_req, context=_ctx(), secret_scanner=multi_scanner)
+    multi_stage = stage_write(vault, multi_req, context=_ctx(), secret_scanner=multi_scanner)
+
+    for outcome in (multi_decision, multi_stage):
+        assert outcome.rejected is True
+        assert outcome.reason == "secret"
+        assert outcome.rules == expected_rules
+        assert outcome.rule == outcome.rules[0] == "title_rule_one"
+        payload = outcome.as_dict()
+        keys = list(payload.keys())
+        assert keys.index("rules") == keys.index("rule") + 1
+        assert payload["rule"] == expected_rules[0]
+        assert payload["rules"] == list(expected_rules)
+        for raw_secret in secrets.values():
+            assert raw_secret not in repr(outcome)
+            assert raw_secret not in str(payload)
+
+    assert list_reviewable_candidates(vault) == []
+    assert list_quarantined_candidates(vault) == []
+
+
+def test_non_secret_outcomes_have_empty_rules_field(tmp_path: Path) -> None:
+    vault = _init_vault(tmp_path)
+    now = datetime(2026, 11, 22, 12, 0, 0, tzinfo=UTC)
+    quota = QuotaConfig(session_limit=2, daily_app_limit=5, hard_quota_limit=2)
+
+    # 1. Accepted
+    acc_req = WriteRequest(
+        entry_path="remember",
+        proposal_id="non-secret-accept-1",
+        title="Clean accepted",
+        content="Clean accepted memory.",
+        epistemic="judgment",
+        privacy="shared",
+    )
+    acc_ctx = _ctx(source_app="codex", source_session="sess-non-secret")
+    acc_dec = evaluate_write(acc_req, context=acc_ctx, quota=quota, now=now)
+    acc_stage = stage_write(vault, acc_req, context=acc_ctx, quota=quota, now=now)
+    acc_reuse = stage_write(vault, acc_req, context=acc_ctx, quota=quota, now=now)
+    for outcome in (acc_dec, acc_stage, acc_reuse):
+        assert outcome.rejected is False
+        assert outcome.quarantined is False
+        assert outcome.rule == ""
+        assert outcome.rules == ()
+        assert outcome.as_dict()["rules"] == []
+
+    # 2. Quarantined
+    q_req = WriteRequest(
+        entry_path="remember",
+        title="Quarantined item",
+        content="Quarantined body.",
+        epistemic="judgment",
+        privacy="shared",
+    )
+    q_ctx = _ctx(source_app="eval-rules-check", source_session="sess-q-rules")
+    q_dec = evaluate_write(q_req, context=q_ctx, quota=quota, now=now)
+    q_stage = stage_write(vault, q_req, context=q_ctx, quota=quota, now=now)
+    for outcome in (q_dec, q_stage):
+        assert outcome.rejected is False
+        assert outcome.quarantined is True
+        assert outcome.rule == ""
+        assert outcome.rules == ()
+        assert outcome.as_dict()["rules"] == []
+
+    # 3. Epistemic rejected
+    ep_req = WriteRequest(
+        entry_path="remember",
+        title="Overclaimed causal",
+        content="Claimed verified without human.",
+        epistemic="inference",
+        causal="verified",
+        causal_record={
+            "treatment": "a",
+            "outcome": "b",
+            "estimand": "ATT",
+            "identification": {"assumptions": ["a1"], "untested": []},
+            "robustness": [{"check": "c1", "result": "ok", "failed": False}],
+        },
+        evidence=("result:synthetic-1",),
+        privacy="shared",
+    )
+    ep_dec = evaluate_write(ep_req, context=acc_ctx, quota=quota, now=now)
+    ep_stage = stage_write(vault, ep_req, context=acc_ctx, quota=quota, now=now)
+    for outcome in (ep_dec, ep_stage):
+        assert outcome.rejected is True
+        assert outcome.reason == "epistemic"
+        assert outcome.rule == "epistemic_gate"
+        assert outcome.rules == ()
+        assert outcome.as_dict()["rules"] == []
+
+    # 4. Hard quota rejected (both hard_quota_limit=1 and quota_mode="reject")
+    hq_quota = QuotaConfig(session_limit=1, daily_app_limit=5, hard_quota_limit=1)
+    hq_ctx = _ctx(source_app="codex", source_session="sess-non-secret")
+    hq_req = WriteRequest(
+        entry_path="remember",
+        title="Quota blocked",
+        content="Blocked by hard quota.",
+        epistemic="judgment",
+        privacy="shared",
+    )
+    hq_usage = count_quota_usage(
+        vault, source_app="codex", source_session="sess-non-secret", now=now
+    )
+    hq_dec = evaluate_write(
+        hq_req,
+        context=hq_ctx,
+        quota=hq_quota,
+        usage=hq_usage,
+        now=now,
+    )
+    hq_stage = stage_write(vault, hq_req, context=hq_ctx, quota=hq_quota, now=now)
+    reject_mode_quota = QuotaConfig(session_limit=1, daily_app_limit=5, quota_mode="reject")
+    rm_stage = stage_write(vault, hq_req, context=hq_ctx, quota=reject_mode_quota, now=now)
+    for outcome in (hq_dec, hq_stage, rm_stage):
+        assert outcome.rejected is True
+        assert outcome.reason == "hard_quota_limit"
+        assert outcome.rule == "hard_quota_limit"
+        assert outcome.rules == ()
+        assert outcome.as_dict()["rules"] == []

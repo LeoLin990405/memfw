@@ -73,6 +73,7 @@ class StageResult:
     recorded_at: str
     expires_at: str | None = None
     idempotent_reuse: bool = False
+    rules: tuple[str, ...] = ()
 
     def as_dict(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
@@ -86,6 +87,7 @@ class StageResult:
             "staged_path": self.staged_path,
             "reason": self.reason,
             "rule": self.rule,
+            "rules": list(self.rules),
             "hint": self.hint,
             "quarantine_reasons": list(self.quarantine_reasons),
             "lint_flags": list(self.lint_flags),
@@ -627,6 +629,7 @@ def stage_write(
                 staged_path=None,
                 reason=decision.reason,
                 rule=decision.rule,
+                rules=decision.rules,
                 hint=decision.hint,
                 quarantine_reasons=(),
                 lint_flags=(),
@@ -675,6 +678,7 @@ def stage_write(
                         staged_path=existing.relative_path,
                         reason=decision.reason,
                         rule="",
+                        rules=(),
                         hint="",
                         quarantine_reasons=decision.quarantine_reasons,
                         lint_flags=existing.lint_flags,
@@ -713,6 +717,7 @@ def stage_write(
         staged_path=rel_staged,
         reason=decision.reason,
         rule="",
+        rules=(),
         hint="",
         quarantine_reasons=decision.quarantine_reasons if decision.quarantined else (),
         lint_flags=decision.lint_flags,
