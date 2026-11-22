@@ -21,6 +21,11 @@ dev = [
     "sqlite-vec>=0.1.9",
 ]
 notes = ["sqlite-vec>=0.1.9"]
+audit-tools = [
+    "detect-secrets==1.5.0",
+    "check-jsonschema==0.39.0",
+    "pre-commit==4.7.0",
+]
 
 [project.scripts]
 memfw = "memfw.cli:app"
