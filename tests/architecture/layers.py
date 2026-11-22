@@ -67,6 +67,8 @@ UNITS: Final[dict[str, str]] = {
     "memfw.budget": "L2-kernel-model",
     # Pure budget selectors over the budget model.
     "memfw.policies": "L2-kernel-model",
+    # Fallback switch. Re-exports the ports function; recall must not import it.
+    "memfw.fallback": "L2-kernel-model",
     # --- L2 kernel parts: pieces the vault facade is assembled from.
     "memfw.core.policies": "L2-kernel-parts",
     # Permission workflow policy read from vault.yaml.

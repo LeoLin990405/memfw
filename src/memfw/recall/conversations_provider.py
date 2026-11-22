@@ -16,6 +16,7 @@ from ._ports import (
     Candidate,
     ProviderUnavailable,
     RecallBudget,
+    forced,
 )
 from .simple_fts import prepare_query, segment_with_library
 
@@ -47,7 +48,11 @@ class ConversationRecallProvider:
         as_of: Any,
     ) -> Sequence[Candidate]:
         del budget, tenant, as_of
-        prepared, reason = prepare_query(query, self.segment)
+        if forced("simple"):
+            # This provider's own fallback is the original query, not jieba.
+            prepared, reason = query, "fallback_forced"
+        else:
+            prepared, reason = prepare_query(query, self.segment)
         self.tokenizer_reason = reason
         try:
             payload = self.share.search(prepared, limit=limit)

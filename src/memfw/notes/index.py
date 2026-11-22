@@ -660,7 +660,7 @@ class NotesIndex:
         self._segment = None
         if tokenizer == "unicode61":
             try:
-                import jieba  # type: ignore[import-untyped]
+                import jieba
             except ImportError as exc:  # pragma: no cover - environment dependent
                 raise RuntimeError("jieba is required when FTS5 trigram is unavailable") from exc
             self._segment = lambda text: " ".join(jieba.lcut(text, cut_all=False))

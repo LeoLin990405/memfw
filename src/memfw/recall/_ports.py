@@ -16,6 +16,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING or "." in (__package__ or ""):
+    from ..ports.fallback import forced as forced
     from ..ports.protocols import RecallProvider
     from ..ports.types import (
         MEMORY_ID_RE,
@@ -30,6 +31,7 @@ if TYPE_CHECKING or "." in (__package__ or ""):
         validate_candidate,
     )
 else:  # the standalone memfw-recall wheel (packages/memfw-recall)
+    from memfw_ports.fallback import forced as forced
     from memfw_ports.protocols import RecallProvider
     from memfw_ports.types import (
         MEMORY_ID_RE,

@@ -135,7 +135,7 @@ memfw.fallback.forced(name: str) -> bool
 
 只有一边能断言的行为，要在测试里写明是哪一边，以及理由。已经确定的差异：
 
-- 中文 jieba 的 AND/OR 只在 `simple` 的后备边上断言。外部边用注入的加载器代表扩展，因为本机没有安装 simple，不能把注入器的中文结果说成扩展的结果。
+- 中文 jieba 的 AND/OR 只在 `simple` 的后备边上断言。本机没有安装 simple。加载器即使正常返回，SQLite 也没有 `simple` 这个分词器，建表会失败。所以开关关闭的那一边用一个会失败的加载器：它证明加载器仍被调用，原因仍是 `simple_unavailable`，而不是 `fallback_forced`。开关打开的那一边证明加载器不被调用。
 - 会话召回的后备是原查询，不是 jieba。
 - `reranker` 的后备不产生健康度码。
 - `datasketch` 这一轮只断言名字被接受，不断言有降级实现。

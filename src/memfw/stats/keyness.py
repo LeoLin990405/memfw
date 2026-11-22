@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import TYPE_CHECKING
 
-import jieba  # type: ignore[import-untyped]
+import jieba
 
 if TYPE_CHECKING:
     from memfw.policies import PolicyCandidate

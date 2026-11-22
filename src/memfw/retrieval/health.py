@@ -133,6 +133,10 @@ REASON_CODES: Final[Mapping[str, Reason]] = {
     "source_fallback:<name>": Reason(
         "yes", "in a multi-source answer, source <name> answered from its own fallback"
     ),
+    "fallback_forced:<name>": Reason(
+        "yes",
+        "source <name> was forced onto its fallback; the external component was not used",
+    ),
     "resolver_error:<name>": Reason(
         "yes", "the <name> resolver failed; its candidates were dropped"
     ),
@@ -407,11 +411,17 @@ def health_for_outcome(outcome: Any) -> dict[str, Any]:
         "fail_closed": False,
         "fallback_reason": "",
     }
+    extra = tuple(
+        f"fallback_forced:{_safe_name(row.source)}"
+        for row in outcome.scope
+        if getattr(row, "reason", "") == "fallback_forced"
+    )
     return from_recall(
         labels,
         result_count=len(outcome.hits),
         semantic_configured=True,
         lexical=("fts",),
+        extra_reasons=extra,
     )
 
 

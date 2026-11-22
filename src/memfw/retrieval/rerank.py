@@ -8,6 +8,8 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from typing import Protocol
 
+from memfw.fallback import forced
+
 
 class Reranker(Protocol):
     def rerank(
@@ -81,6 +83,8 @@ def rerank_for_tier(
     candidates: Sequence[Mapping[str, object]],
     reranker: Reranker | None = None,
 ) -> list[Mapping[str, object]]:
+    if forced("reranker"):
+        return OverlapReranker().rerank(query, candidates)
     if tier == "fast" or reranker is None:
         return list(candidates)
     return list(reranker.rerank(query, candidates))

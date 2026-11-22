@@ -136,6 +136,7 @@ for clients that wrap memfw output with their own sources.
 | `source_unavailable:<name>` | `yes` | source `<name>` reported itself unavailable | `memory_search` (fts `index_stale`), `two_stage` recall, `memory_context` v=2 |
 | `source_skipped:<name>` | `yes` | source `<name>` was not called; this is not an empty success | bounded recall |
 | `source_fallback:<name>` | `yes` | in a multi-source answer, source `<name>` answered from its own fallback | `memory_search two_stage` (from `degraded_sources`); clients (fleet-memory) for recall and context |
+| `fallback_forced:<name>` | `yes` | source `<name>` was forced onto its fallback; the external component was not used | bounded recall (a scope row whose reason is `fallback_forced`) |
 | `resolver_error:<name>` | `yes` | the `<name>` resolver failed; its candidates were dropped | `two_stage` recall |
 | `adapters_timeout` | `yes` | at least one recall adapter timed out | `two_stage` recall |
 | `adapters_busy` | `yes` | at least one recall adapter was busy | `two_stage` recall |

@@ -97,11 +97,23 @@ class RecallKernel:
             reports = {item.name: item for item in result.metrics.providers}
             for name in runnable:
                 report = reports.get(name)
-                rows[name] = (
+                row = (
                     _from_report(report)
                     if report is not None
                     else _scope(name, "error", "absent", 0, 0)
                 )
+                provider = self.providers.get(name)
+                token_reason = getattr(provider, "tokenizer_reason", "")
+                if row.status == "ok" and token_reason == "fallback_forced":
+                    # Status stays ok, so escalation does not treat this as partial.
+                    row = _scope(
+                        name,
+                        row.status,
+                        "fallback_forced",
+                        row.candidate_count,
+                        row.elapsed_ms,
+                    )
+                rows[name] = row
         scope = tuple(rows[name] for name in requested)
         return RecallOutcome(
             found=bool(hits),

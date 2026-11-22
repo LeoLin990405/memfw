@@ -100,3 +100,7 @@ ignore_missing_imports = true
 module = ["ranx", "ranx.*"]
 ignore_missing_imports = true
 
+[[tool.mypy.overrides]]
+module = ["jieba", "jieba.*", "bm25s", "bm25s.*"]
+ignore_missing_imports = true
+

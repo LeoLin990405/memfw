@@ -100,6 +100,7 @@ fleet-memory 在升级到 memfw >= 0.5.0 之前自带一份码表副本；升级
 | `source_unavailable:<name>` | `yes` | 来源 `<name>` 报告自己不可用 | memory_search（fts 的 `index_stale`）、two_stage recall、memory_context |
 | `source_skipped:<name>` | `yes` | 来源 `<name>` 这次没有调用；这不是一次空成功 | 有界召回 |
 | `source_fallback:<name>` | `yes` | 多源输出中，来源 `<name>` 自己走了回退 | memory_search two_stage（来自 `degraded_sources`）；其余由客户端给 |
+| `fallback_forced:<name>` | `yes` | 来源 `<name>` 被开关强制走了后备，外部组件这次没有调用 | 有界召回（范围行的 reason 是 `fallback_forced`） |
 | `resolver_error:<name>` | `yes` | `<name>` 解析器失败，它的候选被丢弃 | two_stage recall |
 | `adapters_timeout` | `yes` | 至少一个召回适配器超时 | two_stage recall |
 | `adapters_busy` | `yes` | 至少一个召回适配器忙 | two_stage recall |

@@ -34,6 +34,10 @@
       "affects_mode": "yes",
       "meaning": "multihop expansion added no hit; first-hop results only"
     },
+    "fallback_forced:<name>": {
+      "affects_mode": "yes",
+      "meaning": "source <name> was forced onto its fallback; the external component was not used"
+    },
     "fts_fallback": {
       "affects_mode": "fallback",
       "meaning": "a single-source answer came from the FTS fallback (primary path failed)"

@@ -8,6 +8,8 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 
+from memfw.fallback import forced
+
 TIERS = ("fast", "balanced", "accurate")
 
 
@@ -27,6 +29,8 @@ def fit_weights(judgments: Mapping[str, object], *, split: str) -> dict[str, obj
     if split != "dev":
         raise ValueError("split")
     baseline = weights_for("fast", ("fts", "conversations"))
+    if forced("ranx"):
+        return {"weights": baseline, "reason": "fallback_forced", "split": "dev"}
     try:
         from ranx import Qrels, Run, optimize_fusion
     except Exception:

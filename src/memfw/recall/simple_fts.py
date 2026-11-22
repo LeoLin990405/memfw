@@ -15,7 +15,7 @@ import sqlite3
 from collections.abc import Callable, Sequence
 from typing import Any
 
-from ._ports import Availability, Candidate, ProviderUnavailable, RecallBudget
+from ._ports import Availability, Candidate, ProviderUnavailable, RecallBudget, forced
 
 SIMPLE_VERSION = "0.7.1"
 _TOKENIZE = ("unicode61", "simple")
@@ -77,25 +77,34 @@ def create_memory_fts(
     library_path: str = "",
     loader: Callable[[sqlite3.Connection], None] | None = None,
 ) -> str:
-    """Create ``memfw_boundary_fts``. Return ``simple_unavailable`` when simple was not loaded."""
+    """Create ``memfw_boundary_fts``.
+
+    Return ``fallback_forced`` when the switch is on (the loader is not called),
+    ``simple_unavailable`` when simple was not loaded, or ``""`` when it loaded.
+    """
 
     tokenize = "unicode61"
-    reason = "simple_unavailable"
-    try:
-        if loader is not None:
-            loader(connection)
-            tokenize = "simple"
-            reason = ""
-        elif library_path:
-            load_simple(connection, library_path)
-            tokenize = "simple"
-            reason = ""
-    except Exception:
-        tokenize = "unicode61"
+    if forced("simple"):
+        # The loader is not called. A later segment failure must not replace this.
+        reason = "fallback_forced"
+    else:
         reason = "simple_unavailable"
+        try:
+            if loader is not None:
+                loader(connection)
+                tokenize = "simple"
+                reason = ""
+            elif library_path:
+                load_simple(connection, library_path)
+                tokenize = "simple"
+                reason = ""
+        except Exception:
+            tokenize = "unicode61"
+            reason = "simple_unavailable"
     if tokenize not in _TOKENIZE:
         tokenize = "unicode61"
-        reason = "simple_unavailable"
+        if reason != "fallback_forced":
+            reason = "simple_unavailable"
     connection.execute(
         "CREATE VIRTUAL TABLE memfw_boundary_fts USING fts5("
         f"memory_id UNINDEXED, body, tokenize = '{tokenize}')"
@@ -233,10 +242,17 @@ class SimpleFtsProvider:
         as_of: Any,
     ) -> Sequence[Candidate]:
         del budget, tenant, as_of
-        prepared, reason = prepare_query(query, self.segment)
-        if reason:
-            self.tokenizer_reason = reason
-        if self.tokenizer == "unicode61" and reason == "simple_unavailable" and _has_cjk(query):
+        if self.tokenizer_reason == "fallback_forced":
+            prepared, reason = query, "fallback_forced"
+        else:
+            prepared, reason = prepare_query(query, self.segment)
+            if reason:
+                self.tokenizer_reason = reason
+        if (
+            self.tokenizer == "unicode61"
+            and reason in {"simple_unavailable", "fallback_forced"}
+            and _has_cjk(query)
+        ):
             ids = _and_then_or(self.connection, query, limit)
         else:
             try:
