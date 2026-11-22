@@ -19,7 +19,7 @@ import typer
 from ..core.errors import MemfwError
 from .adapter import checked_location, store_path
 from .backends import PROMPT_VERSION, backend_status, expect_backend, gated_loader
-from .policy import OPERATOR
+from .policy import OPERATOR, SharePolicy
 from .schedule import DEFAULT_INTERVAL, default_log_dir, render
 from .service import open_share, open_worker, read_config
 from .share import render_markdown
@@ -500,12 +500,7 @@ def backfill(
             if store
             else store_path(config, vault=vault)
         )
-        state_file = (
-            checked_location(state, config, vault=vault)
-            if state
-            else state_path(config, vault=vault)
-        )
-        model = gated_loader(config)(backend, allow_cloud=allow_cloud)
+        policy = SharePolicy.from_config(config)
         options = BackfillOptions(
             batch_size=batch_size,
             max_batches=max_batches,
@@ -516,13 +511,27 @@ def backfill(
             price_per_million=price_per_million,
             dry_run=not apply,
         )
-        result = run_backfill(
-            SqliteStoreSource(db),
-            WorkState(state_file),
-            backend=model,
-            checkpoint_path=checkpoint,
-            options=options,
-        )
+        if not apply:
+            result = run_backfill(
+                SqliteStoreSource(db),
+                options=options,
+                policy=policy,
+            )
+        else:
+            state_file = (
+                checked_location(state, config, vault=vault)
+                if state
+                else state_path(config, vault=vault)
+            )
+            model = gated_loader(config)(backend, allow_cloud=allow_cloud)
+            result = run_backfill(
+                SqliteStoreSource(db),
+                WorkState(state_file),
+                backend=model,
+                checkpoint_path=checkpoint,
+                options=options,
+                policy=policy,
+            )
     except (ConversationError, MemfwError, OSError, ValueError) as exc:
         raise _fail(exc) from exc
     typer.echo(_dump(result))

@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import stat
 from collections import defaultdict
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
@@ -17,19 +18,30 @@ from memfw.history.redact import has_secret
 from memfw.history.sources.base import ConversationRecord
 
 LinkKind = Literal["cite", "relate"]
-_MEMORY = re.compile(r"\bmemory:([A-Za-z0-9][A-Za-z0-9_.-]{0,127})")
-_NOTE = re.compile(r"\bnote:([^\s\]]+\.md)", re.IGNORECASE)
+_MEMORY = re.compile(
+    r"\bmemory:([A-Za-z0-9](?:[A-Za-z0-9_.-]{0,126}[A-Za-z0-9_-])?)"
+    r"(?![A-Za-z0-9_/\\=\x00-]|\.[A-Za-z0-9_./\\-]|:\S)"
+)
+_NOTE = re.compile(r"\bnote:([^\s\]]+\.md)(?![/\\\x00?#])", re.IGNORECASE)
 _WIKI_NOTE = re.compile(r"\[\[([^\[\]\n\r\t]+\.md)\]\]", re.IGNORECASE)
 _PROJECT = re.compile(
-    r"\bproject[:=]([A-Za-z0-9][A-Za-z0-9_.-]{0,63})(?![A-Za-z0-9_./-])",
+    r"\bproject[:=]([A-Za-z0-9](?:[A-Za-z0-9_.-]{0,62}[A-Za-z0-9_-])?)"
+    r"(?![A-Za-z0-9_/\\=\x00-]|\.[A-Za-z0-9_./\\-]|:\S)",
     re.IGNORECASE,
 )
 _SLUG = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
+_MEMORY_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
 _BATCH_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,95}$")
+_WINDOWS_DRIVE = re.compile(r"^[A-Za-z]:")
+_WINDOWS_DRIVE_PATH = re.compile(r"^[A-Za-z]:(?:[/\\]|$)")
+_URL_SCHEME = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*:")
 _UNSAFE_FILENAME = re.compile(r"[^A-Za-z0-9._-]+")
 _DREAM_DIR = Path("_candidates") / "dream"
 _DIR_FLAGS = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
-_FORBIDDEN_CANDIDATE_KEYS = frozenset({"text", "raw_text", "snippet", "transcript", "body"})
+_FORBIDDEN_CANDIDATE_KEYS = frozenset(
+    {"text", "raw_text", "snippet", "transcript", "body", "content", "prompt"}
+)
+_ALLOWED_REASONS = frozenset({"conversation-cite-candidate", "conversation-relate-candidate"})
 
 
 @dataclass(frozen=True)
@@ -99,33 +111,68 @@ class ConversationLinkCandidate:
         )
 
 
+def _has_control_or_backslash(value: str) -> bool:
+    return any(ord(ch) < 32 or ord(ch) == 127 for ch in value) or "\\" in value
+
+
+def _has_parent_traversal(value: str) -> bool:
+    parts = PurePosixPath(value).parts
+    return ".." in parts or any(part.strip() == ".." for part in parts)
+
+
 def _safe_note(value: str) -> str:
-    text = value.strip().strip("\"'")
+    if _has_control_or_backslash(value):
+        return ""
+    text = value.strip().strip("\"'").strip()
     if (
         not text
         or len(text) > 300
-        or text.startswith(("/", "~", "\\"))
-        or any(ch in text for ch in ("\x00", "\n", "\r", "\t"))
+        or text.startswith(("/", "~"))
         or "://" in text
-        or "\\" in text
+        or _WINDOWS_DRIVE.match(text)
+        or _URL_SCHEME.match(text)
+        or not text.lower().endswith(".md")
+        or _has_parent_traversal(text)
     ):
         return ""
-    path = PurePosixPath(text)
-    if ".." in path.parts or has_secret(text):
+    if has_secret(text) or has_secret(f"note:{text}"):
         return ""
     return text
 
 
 def _safe_slug(value: str) -> str:
+    if _has_control_or_backslash(value):
+        return ""
     cleaned = value.strip()
-    if not _SLUG.fullmatch(cleaned) or has_secret(cleaned):
+    if (
+        not cleaned
+        or ".." in cleaned
+        or cleaned.startswith(("/", "~"))
+        or "://" in cleaned
+        or _WINDOWS_DRIVE.match(cleaned)
+        or not _SLUG.fullmatch(cleaned)
+        or has_secret(cleaned)
+        or has_secret(f"project:{cleaned}")
+    ):
         return ""
     return cleaned
 
 
 def _safe_memory_id(value: str) -> str:
+    if _has_control_or_backslash(value):
+        return ""
     cleaned = value.strip()
-    if not cleaned or ".." in cleaned or has_secret(cleaned):
+    if (
+        not cleaned
+        or ".." in cleaned
+        or "/" in cleaned
+        or cleaned.startswith(("/", "~"))
+        or "://" in cleaned
+        or _WINDOWS_DRIVE.match(cleaned)
+        or not _MEMORY_ID.fullmatch(cleaned)
+        or has_secret(cleaned)
+        or has_secret(f"memory:{cleaned}")
+    ):
         return ""
     return cleaned
 
@@ -134,21 +181,27 @@ def extract_conversation_links(record: ConversationRecord) -> list[ConversationL
     """Extract bounded refs from one record; source text is never retained."""
 
     found: list[ConversationLinkCandidate] = []
-    project_slug = _safe_slug(record.project)
+    seen_keys: set[tuple[LinkKind, str, str, str, int]] = set()
+    stripped_project = record.project.strip()
+    project_slug = _safe_slug(stripped_project)
 
     def add(kind: LinkKind, target: str) -> None:
         if not target or has_secret(target):
             return
-        candidate = ConversationLinkCandidate(
-            kind=kind,
-            target=target,
-            app=record.agent,
-            session_id=record.session_id,
-            offset=record.offset,
-            project=project_slug,
+        dedup_key = (kind, target, record.agent, record.session_id, record.offset)
+        if dedup_key in seen_keys:
+            return
+        seen_keys.add(dedup_key)
+        found.append(
+            ConversationLinkCandidate(
+                kind=kind,
+                target=target,
+                app=record.agent,
+                session_id=record.session_id,
+                offset=record.offset,
+                project=project_slug,
+            )
         )
-        if candidate not in found:
-            found.append(candidate)
 
     for match in _MEMORY.finditer(record.text):
         memory_id = _safe_memory_id(match.group(1))
@@ -168,26 +221,96 @@ def extract_conversation_links(record: ConversationRecord) -> list[ConversationL
     return found
 
 
-def _validate_candidate_payload(candidate: LinkCandidate) -> None:
-    payload = candidate.as_dict()
+def _validate_target(target: str, *, expected_action: str | None = None) -> None:
+    if not isinstance(target, str) or _has_control_or_backslash(target) or has_secret(target):
+        raise ValueError("unsafe target in link candidate")
+    prefix, sep, rest = target.partition(":")
+    if sep != ":":
+        raise ValueError(f"disallowed target format in link candidate: {target}")
+    if prefix == "memory":
+        if expected_action is not None and expected_action != "cite":
+            raise ValueError("memory target must use action='cite'")
+        if _safe_memory_id(rest) != rest:
+            raise ValueError(f"disallowed memory target in link candidate: {target}")
+        return
+    if prefix == "note":
+        if expected_action is not None and expected_action != "cite":
+            raise ValueError("note target must use action='cite'")
+        if _safe_note(rest) != rest:
+            raise ValueError(f"disallowed note target in link candidate: {target}")
+        return
+    if prefix == "project":
+        if expected_action is not None and expected_action != "relate":
+            raise ValueError("project target must use action='relate'")
+        if _safe_slug(rest) != rest:
+            raise ValueError(f"disallowed project target in link candidate: {target}")
+        return
+    raise ValueError(f"disallowed target scheme in link candidate: {target}")
+
+
+def _validate_serialized_tree(payload: Any) -> None:
     stack: list[Any] = [payload]
     while stack:
         current = stack.pop()
         if isinstance(current, dict):
             for key, value in current.items():
-                if str(key) in _FORBIDDEN_CANDIDATE_KEYS:
+                if str(key).strip().lower() in _FORBIDDEN_CANDIDATE_KEYS:
                     raise ValueError(f"forbidden raw-text key in link candidate: {key}")
                 stack.append(value)
-        elif isinstance(current, list):
+        elif isinstance(current, (list, tuple)):
             stack.extend(current)
         elif isinstance(current, str):
-            if has_secret(current) or "\x00" in current:
+            if (
+                _has_control_or_backslash(current)
+                or has_secret(current)
+                or current.startswith(("/", "~"))
+                or "://" in current
+                or _WINDOWS_DRIVE_PATH.match(current)
+                or _has_parent_traversal(current)
+            ):
                 raise ValueError("unsafe string in serialized link candidate")
-    for target in candidate.memory_ids:
-        if target.startswith(("note:/", "note:~", "note:\\", "memory:/", "memory:~")):
-            raise ValueError("refused target path in link candidate")
-        if ".." in target or "://" in target:
-            raise ValueError("refused target path in link candidate")
+
+
+def _validate_serialized_candidate(payload: dict[str, Any]) -> None:
+    _validate_serialized_tree(payload)
+    if payload.get("operation") != "link":
+        raise ValueError("link candidate operation must be 'link'")
+    action = payload.get("action")
+    if action not in ("cite", "relate"):
+        raise ValueError(f"disallowed link candidate action: {action}")
+    reason = payload.get("reason")
+    if reason not in _ALLOWED_REASONS:
+        raise ValueError(f"disallowed link candidate reason: {reason}")
+    oid = payload.get("oid", "")
+    if oid != "" and _safe_slug(str(oid)) != str(oid):
+        raise ValueError("disallowed oid in serialized link candidate")
+    targets = payload.get("memory_ids")
+    if not isinstance(targets, list) or not targets:
+        raise ValueError("link candidate must carry non-empty memory_ids")
+    for target in targets:
+        _validate_target(target, expected_action=action)
+    changes = payload.get("changes")
+    if not isinstance(changes, dict):
+        raise ValueError("link candidate changes must be a mapping")
+    edge = changes.get("edge")
+    if not isinstance(edge, dict):
+        raise ValueError("link candidate changes must carry an edge mapping")
+    if edge.get("kind") != action:
+        raise ValueError("edge kind mismatch in serialized link candidate")
+    edge_target = edge.get("target")
+    if not isinstance(edge_target, str) or edge_target not in targets:
+        raise ValueError("edge target mismatch in serialized link candidate")
+    _validate_target(edge_target, expected_action=action)
+    edge_project = edge.get("project", "")
+    if edge_project != "" and _safe_slug(str(edge_project)) != str(edge_project):
+        raise ValueError("disallowed edge project in serialized link candidate")
+    evidence = payload.get("evidence")
+    if not isinstance(evidence, list) or not evidence:
+        raise ValueError("link candidate must carry non-empty evidence")
+
+
+def _validate_candidate_payload(candidate: LinkCandidate) -> None:
+    _validate_serialized_candidate(candidate.as_dict())
 
 
 def _candidate_filename(oid: str) -> str:
@@ -202,14 +325,18 @@ def _render_concept(
     created_at: str,
     recorded_at: str,
 ) -> str:
+    serialized_candidates = [candidate.as_dict() for candidate in candidates]
+    for item in serialized_candidates:
+        _validate_serialized_candidate(item)
     front: dict[str, Any] = {
         "dream_id": dream_id,
         "oid": oid,
         "created_at": created_at,
         "recorded_at": recorded_at,
         "authority": False,
-        "candidates": [candidate.as_dict() for candidate in candidates],
+        "candidates": serialized_candidates,
     }
+    _validate_serialized_tree(front)
     lines = [f"# Dream candidates for {oid}", ""]
     for candidate in candidates:
         targets = ", ".join(candidate.memory_ids) or "-"
@@ -253,10 +380,24 @@ def _write_new(directory: int, name: str, text: str) -> None:
 
 def _exists(directory: int, name: str) -> bool:
     try:
-        os.stat(name, dir_fd=directory, follow_symlinks=False)
+        info = os.stat(name, dir_fd=directory, follow_symlinks=False)
     except FileNotFoundError:
         return False
+    if stat.S_ISLNK(info.st_mode):
+        raise ValueError(f"refusing to stage link candidates: {name} is a symlink")
     return True
+
+
+def _cleanup_temp(work: int, temporary: str, base: int, written: list[str]) -> None:
+    for name in written:
+        try:
+            os.unlink(name, dir_fd=work)
+        except OSError:
+            pass
+    try:
+        os.rmdir(temporary, dir_fd=base)
+    except OSError:
+        pass
 
 
 def _stage_atomic(
@@ -267,7 +408,7 @@ def _stage_atomic(
     *,
     created_at: str,
 ) -> bool:
-    if not _BATCH_ID.match(batch_id):
+    if not _BATCH_ID.fullmatch(batch_id):
         raise ValueError("dream id must be 1-96 characters of letters, digits, '.', '_' or '-'")
     recorded_at = datetime.now(UTC).isoformat()
     grouped: dict[str, list[LinkCandidate]] = defaultdict(list)
@@ -308,6 +449,7 @@ def _stage_atomic(
                 _write_new(work, name, rendered)
                 written.append(name)
             full_report = {**report, "files": names, "recorded_at": recorded_at}
+            _validate_serialized_tree(full_report)
             _write_new(
                 work,
                 "report.json",
@@ -315,21 +457,15 @@ def _stage_atomic(
             )
             written.append("report.json")
             if _exists(base, batch_id):
+                _cleanup_temp(work, temporary, base, written)
                 return False
             try:
                 os.rename(temporary, batch_id, src_dir_fd=base, dst_dir_fd=base)
             except OSError:
+                _cleanup_temp(work, temporary, base, written)
                 return False
         except BaseException:
-            for name in written:
-                try:
-                    os.unlink(name, dir_fd=work)
-                except OSError:
-                    pass
-            try:
-                os.rmdir(temporary, dir_fd=base)
-            except OSError:
-                pass
+            _cleanup_temp(work, temporary, base, written)
             raise
     except NotADirectoryError as exc:
         raise ValueError(f"refusing to stage link candidates: {exc.strerror}") from exc
@@ -348,7 +484,16 @@ def stage_conversation_links(
 ) -> bool:
     """Stage only candidates; repeat publication of one batch is idempotent."""
 
-    candidates = [link.to_candidate() for link in links]
+    deduped: list[ConversationLinkCandidate] = []
+    seen_keys: set[tuple[LinkKind, str, str, str, int]] = set()
+    for link in links:
+        key = (link.kind, link.target, link.app, link.session_id, link.offset)
+        if key in seen_keys:
+            continue
+        seen_keys.add(key)
+        deduped.append(link)
+
+    candidates = [link.to_candidate() for link in deduped]
     for candidate in candidates:
         _validate_candidate_payload(candidate)
     report = {
@@ -356,7 +501,7 @@ def stage_conversation_links(
         "authority": False,
         "count": len(candidates),
         "counts_by_kind": {
-            kind: sum(link.kind == kind for link in links) for kind in ("cite", "relate")
+            kind: sum(link.kind == kind for link in deduped) for kind in ("cite", "relate")
         },
     }
     return _stage_atomic(vault, batch_id, candidates, report, created_at=created_at)
