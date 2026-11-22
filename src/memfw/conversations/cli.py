@@ -470,7 +470,7 @@ def status(
         typer.echo(_dump(result))
     except (ConversationError, MemfwError) as exc:
         raise _fail(exc) from exc
-    if result.get("degraded") == "backend_not_in_use":
+    if result.get("degraded") == "backend_not_in_use" or result.get("worker_starved"):
         raise typer.Exit(1)
 
 
