@@ -783,6 +783,38 @@ class Index:
     skipped: Mapping[str, int]
 
 
+_MAX_JSON_DEPTH = 64
+
+
+def _nesting_exceeds(text: str, limit: int = _MAX_JSON_DEPTH) -> bool:
+    """Whether bracket nesting outside strings is past ``limit``.
+
+    A parser that accepts very deep JSON must still skip that file as
+    unreadable, the same as one that raises ``RecursionError``.
+    """
+
+    depth = 0
+    in_string = False
+    escaped = False
+    for char in text:
+        if in_string:
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == '"':
+                in_string = False
+        elif char == '"':
+            in_string = True
+        elif char in "[{":
+            depth += 1
+            if depth > limit:
+                return True
+        elif char in "]}":
+            depth = max(0, depth - 1)
+    return False
+
+
 def load_index(index_dir: Path) -> Index:
     """Every valid tree in ``index_dir``. A bad file is skipped and counted by code."""
 
@@ -795,7 +827,10 @@ def load_index(index_dir: Path) -> Index:
                 raise TreeError("not_a_file")
             if path.stat().st_size > MAX_TREE_BYTES:
                 raise TreeError("too_large")
-            tree = validate_tree(json.loads(path.read_text(encoding="utf-8")))
+            text = path.read_text(encoding="utf-8")
+            if _nesting_exceeds(text):
+                raise ValueError("nested too deeply")
+            tree = validate_tree(json.loads(text))
             if path.name != tree_file_name(tree["source"]):
                 raise TreeError("misnamed")
             trees.append(tree)

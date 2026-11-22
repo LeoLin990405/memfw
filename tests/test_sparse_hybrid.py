@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
+import pytest
+
 from memfw.retrieval.sparse_hybrid import (
     FabricatedDoc,
     FabricatedQuery,
     compare_sparse_hybrid,
     cut_chinese,
 )
+
+pytest.importorskip("bm25s")
 
 _DOCS = (
     FabricatedDoc("dock", "城北渡口把潮汐表钉在木牌上"),
