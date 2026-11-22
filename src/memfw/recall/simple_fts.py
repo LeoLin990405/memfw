@@ -96,11 +96,14 @@ def prepare_extension(connection: sqlite3.Connection, library: str) -> None:
 def segment_with_library(query: str, path: str | None = None) -> str:
     """Tokenize ``query`` with ``jieba_query`` after the sibling dictionary is registered.
 
-    ``simple_query`` stays a character split even after ``jieba_dict``. An empty
-    ``path`` reads ``MEMFW_SIMPLE_PATH``.
+    ``simple_query`` stays a character split even after ``jieba_dict``. Only
+    ``path is None`` reads ``MEMFW_SIMPLE_PATH``. An empty string does not, so a
+    caller that already chose not to use the library cannot pick it up later.
     """
 
-    library = library_from_env() if path is None or path == "" else path
+    library = library_from_env() if path is None else path
+    if not library:
+        raise SimpleUnavailable()
     connection = sqlite3.connect(":memory:")
     try:
         prepare_extension(connection, library)

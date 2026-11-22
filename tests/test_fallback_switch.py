@@ -22,7 +22,7 @@ from memfw.recall.conversations_provider import ConversationRecallProvider
 from memfw.recall.kernel import RecallKernel
 from memfw.recall.policy import FilterPolicy, MemoryMeta
 from memfw.recall.resolve import Resolution
-from memfw.recall.simple_fts import SimpleFtsProvider, SimpleUnavailable
+from memfw.recall.simple_fts import SimpleFtsProvider, SimpleUnavailable, segment_with_library
 from memfw.retrieval.fusion_weights import fit_weights, weights_for
 from memfw.retrieval.health import health_for_outcome
 from memfw.retrieval.rerank import FakeReranker, OverlapReranker, rerank_for_tier
@@ -370,6 +370,25 @@ def test_force_simple_does_not_load_a_real_library(monkeypatch: pytest.MonkeyPat
     provider = SimpleFtsProvider(sqlite3.connect(":memory:"))
     assert provider.tokenizer == "unicode61"
     assert provider.tokenizer_reason == "fallback_forced"
+
+
+def test_empty_path_does_not_reread_the_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A loader-injected provider passes "" and must not load MEMFW_SIMPLE_PATH."""
+
+    monkeypatch.setenv("MEMFW_SIMPLE_PATH", "should-not-be-read")
+    calls: list[str] = []
+
+    def spy(_connection: sqlite3.Connection, library: str) -> None:
+        calls.append(library)
+        raise SimpleUnavailable()
+
+    monkeypatch.setattr("memfw.recall.simple_fts.prepare_extension", spy)
+    with pytest.raises(SimpleUnavailable):
+        segment_with_library("zebra", "")
+    assert calls == []
+    with pytest.raises(SimpleUnavailable):
+        segment_with_library("zebra", None)
+    assert calls == ["should-not-be-read"]
 
 
 def test_missing_sibling_dict_stays_on_unicode61(
