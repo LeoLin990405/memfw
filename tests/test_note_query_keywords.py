@@ -15,6 +15,7 @@ from memfw.note_keywords import (
     prepare_note_query,
 )
 from memfw.notes import NotesIndex
+from memfw.ports.types import RecallBudget
 from memfw.retrieval.note_keywords import prepare_note_query as public_prepare
 
 
@@ -139,6 +140,48 @@ def test_qmd_notes_wrapper_shadow_returns_the_first_search(
     assert inner.queries[0] == query
     assert inner.queries[1] == prepare_note_query(query).search_text
     assert query not in caplog.text
+
+
+def test_vector_search_does_not_plan(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setenv("MEMFW_NOTE_KEYWORDS", "on")
+    index, query = _vault(tmp_path)
+
+    def boom(text: str) -> object:
+        raise AssertionError(text)
+
+    monkeypatch.setattr(notes_index, "plan_note_query", boom)
+    assert index.search(query, mode="vector") == []
+
+
+def test_qmd_shadow_stays_inside_one_budget(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("MEMFW_NOTE_KEYWORDS", "shadow")
+
+    class _Slow:
+        name = "qmd-notes"
+
+        def __init__(self) -> None:
+            self.queries: list[str] = []
+
+        def available(self) -> str:
+            return "ok"
+
+        def search(self, query: str, **kwargs: object) -> list[str]:
+            import time
+
+            budget = kwargs["budget"]
+            assert isinstance(budget, RecallBudget)
+            time.sleep(budget.timeout_seconds)
+            self.queries.append(query)
+            return ["hit"]
+
+    inner = _Slow()
+    found = NoteKeywordProvider(inner).search(
+        "请问梯度下降是什么", budget=RecallBudget(timeout_seconds=0.15)
+    )
+    assert found == ["hit"]
+    assert inner.queries == ["请问梯度下降是什么"]
 
 
 def test_unknown_mode_stays_off(monkeypatch: pytest.MonkeyPatch) -> None:

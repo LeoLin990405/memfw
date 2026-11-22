@@ -164,7 +164,7 @@ def compare_sparse_hybrid(
         elif plan.reason:
             record_note_keywords(plan.reason)
         started = time.perf_counter()
-        query_dense = _dense(query_tokens)
+        query_dense = _dense(cut_chinese(item.text))
         dense_order = sorted(
             range(len(docs)),
             key=lambda index: _cosine(dense_docs[index], query_dense),

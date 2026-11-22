@@ -1464,13 +1464,14 @@ class NotesIndex:
                 since=since,
                 until=until,
             )
-            plan = plan_note_query(query)
+            lexical_mode = mode in {"fts", "hybrid"}
+            plan = plan_note_query(query) if lexical_mode else None
             lexical = (
                 self._fts_search(connection, plan.search_text, candidate_limit, filters)
-                if mode in {"fts", "hybrid"}
+                if plan is not None
                 else []
             )
-            if plan.shadow_text and mode in {"fts", "hybrid"}:
+            if plan is not None and plan.shadow_text:
                 started = time.perf_counter()
                 try:
                     shadow_rows = self._fts_search(
@@ -1486,7 +1487,7 @@ class NotesIndex:
                         shadow_hits=len(shadow_rows),
                         elapsed_ms=elapsed_ms,
                     )
-            elif plan.reason:
+            elif plan is not None and plan.reason:
                 record_note_keywords(plan.reason)
             semantic = (
                 self._vector_search(connection, query, candidate_limit, filters)
