@@ -1,6 +1,6 @@
 # Contract: searchable-memory-v1
 
-Status: v1.0, 2026-11-22. Author: Claude. Plan: `/Users/leo/conductor-wt/inbox/change-event-separation-plan-20261123.md`.
+Status: v1.0, 2026-11-22. Author: Claude. Plan: `change-event-separation-plan-20261123.md`.
 
 ## Purpose
 A vault holds two kinds of documents. **Memories** are what agents recall. **Change events** are structured operational audit records: target, reason, before/after, rollback and validation. Both stay in the vault unchanged. Every search projection returns memories by default and change events only when asked.
