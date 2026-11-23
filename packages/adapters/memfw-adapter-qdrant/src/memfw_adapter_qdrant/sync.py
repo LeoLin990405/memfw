@@ -249,14 +249,18 @@ def _projection_registration(
         if path.is_file()
     ]
     counts: dict[str, Any] = {"admitted": admitted, "skipped": dict(skipped)}
+    authority_head = str(contract.authority_content_head(files, "unavailable"))
     if validate:
         registration.validate_projection_counts(
-            database, kind_set=("memory", "event"), counts=counts
+            database,
+            kind_set=("memory", "event"),
+            counts=counts,
+            authority_head=authority_head,
         )
     return database, {
         "name": "qdrant",
         "kind_set": ("memory", "event"),
-        "authority_head": contract.authority_content_head(files, "unavailable"),
+        "authority_head": authority_head,
         "embedder_fingerprint": fingerprint,
         "counts": counts,
         "status": "ok",

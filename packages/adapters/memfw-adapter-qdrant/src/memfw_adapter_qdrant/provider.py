@@ -56,6 +56,7 @@ from __future__ import annotations
 import math
 import os
 import re
+import sqlite3
 import threading
 import time
 from collections.abc import Iterable, Mapping, Sequence
@@ -240,9 +241,14 @@ TOMBSTONE_REASONS: Final = frozenset({"deleted", "forgotten", "private", "retire
 
 
 def _checked_tombstones(values: Iterable[Any] | None) -> tuple[Any, ...]:
+    if values is None:
+        return ()
+    items = tuple(values)
+    if not items:
+        return ()
     Tombstone = import_module("memfw_catalog_contract").Tombstone
     checked = []
-    for value in values or ():
+    for value in items:
         try:
             stone = value if isinstance(value, Tombstone) else Tombstone(**dict(value))
         except (TypeError, ValueError) as exc:
@@ -254,6 +260,38 @@ def _checked_tombstones(values: Iterable[Any] | None) -> tuple[Any, ...]:
             raise ValueError("tombstone ref must be a memory ref")
         checked.append(stone)
     return tuple(checked)
+
+
+def _read_catalog_tombstones() -> tuple[dict[str, Any], ...]:
+    """Read every active tombstone without creating or modifying the catalogue."""
+
+    database = os.environ.get("MEMFW_CATALOG_DB")
+    if not database:
+        return ()
+    path = Path(database).expanduser().absolute()
+    if path.is_symlink():
+        raise ValueError("cannot read catalog tombstones: database is a symlink")
+    try:
+        connection = sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True)
+        try:
+            rows = connection.execute(
+                "SELECT ref, reason, time FROM tombstones ORDER BY ref, time, reason"
+            ).fetchall()
+        finally:
+            connection.close()
+    except (OSError, sqlite3.Error) as exc:
+        raise ValueError("cannot read catalog tombstones") from exc
+    return tuple({"ref": ref, "reason": reason, "time": stamp} for ref, reason, stamp in rows)
+
+
+def _factory_tombstones(settings: Mapping[str, Any]) -> Iterable[Any] | None:
+    configured = settings.get("tombstones")
+    if not os.environ.get("MEMFW_CATALOG_DB"):
+        return configured
+    catalog = _read_catalog_tombstones()
+    if configured is None:
+        return catalog
+    return (*tuple(configured), *catalog)
 
 
 class QdrantProvider:
@@ -423,6 +461,7 @@ def factory(settings: Mapping[str, Any] | None = None) -> QdrantProvider:
     values = dict(settings or {})
     embedder = values.get("embedder")
     checked = Settings.from_mapping(values)
+    tombstones = _factory_tombstones(values)
     if embedder is None:
         embedder = embedder_from_env(
             timeout=checked.embedding_timeout_seconds,
@@ -431,7 +470,7 @@ def factory(settings: Mapping[str, Any] | None = None) -> QdrantProvider:
     return QdrantProvider(
         checked,
         embedder=embedder,
-        tombstones=values.get("tombstones"),
+        tombstones=tombstones,
     )
 
 
