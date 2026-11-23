@@ -272,8 +272,18 @@ class MemoryHybridRetriever:
 
             from .core.catalog_admit import compat_profile, object_record_from_document
 
+            tombstone = None
+            database = os.environ.get("MEMFW_CATALOG_DB")
+            if database:
+                try:
+                    from .core.catalog_admit import active_tombstones
+
+                    tombstones = active_tombstones(database)
+                except (ImportError, OSError, sqlite3.Error, TypeError, ValueError, UnicodeError):
+                    return False
+                tombstone = tombstones.get(f"mem:{document.id}")
             verdict = admit(
-                object_record_from_document(document),
+                object_record_from_document(document, tombstone=tombstone),
                 compat_profile(
                     tenant=document.tenant,
                     clearance=frozenset({"none", "local-private"}),
