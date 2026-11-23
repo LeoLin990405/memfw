@@ -353,6 +353,12 @@ class ObsidianProjector:
 
         from memfw_catalog_contract import AdmissionProfile, ObjectRecord, admit
 
+        tombstones = {}
+        if database := os.environ.get("MEMFW_CATALOG_DB"):
+            from ..core.catalog_admit import active_tombstones
+
+            tombstones = active_tombstones(database)
+
         skipped = {"unreadable": 0, "tenant": 0, "privacy": 0}
         entries: dict[str, _Entry] = {}
         legacy = vault_legacy_privacy(root)
@@ -410,7 +416,7 @@ class ObsidianProjector:
                 type=document.type,
                 epistemic=document.epistemic,
                 causal=document.causal,
-                tombstone=None,
+                tombstone=tombstones.get(f"mem:{memory_id}"),
             )
             verdict = admit(obj, profile)
             if verdict.reason is not None:
