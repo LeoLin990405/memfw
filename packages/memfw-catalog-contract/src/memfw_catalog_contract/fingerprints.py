@@ -8,18 +8,27 @@ from collections.abc import Sequence
 _AUTHORITY_CONTENT_DOMAIN = "memfw-authority-content-v1"
 
 
+def authority_content_head_from_hashes(
+    files: Sequence[tuple[str, str]], meta_items_sha256: str | None = None
+) -> str:
+    """Return the QMD content head from ``(id, sha256_hex)`` pairs."""
+
+    digest = hashlib.sha256()
+    digest.update(f"{_AUTHORITY_CONTENT_DOMAIN}\n".encode())
+    for memory_id, content_hash in sorted(files, key=lambda pair: pair[0]):
+        digest.update(f"{memory_id}\t{content_hash}\n".encode())
+    meta_hash = meta_items_sha256 if meta_items_sha256 is not None else "unavailable"
+    digest.update(f"meta\t{meta_hash}\n".encode())
+    return digest.hexdigest()
+
+
 def authority_content_head(
     files: Sequence[tuple[str, bytes]], meta_items_sha256: str | None = None
 ) -> str:
     """Return the exact QMD content head for files and joined meta-index items."""
 
-    digest = hashlib.sha256()
-    digest.update(f"{_AUTHORITY_CONTENT_DOMAIN}\n".encode())
-    for memory_id, raw in sorted(files, key=lambda pair: pair[0]):
-        digest.update(f"{memory_id}\t{hashlib.sha256(raw).hexdigest()}\n".encode())
-    meta_hash = meta_items_sha256 if meta_items_sha256 is not None else "unavailable"
-    digest.update(f"meta\t{meta_hash}\n".encode())
-    return digest.hexdigest()
+    hashed = [(memory_id, hashlib.sha256(raw).hexdigest()) for memory_id, raw in files]
+    return authority_content_head_from_hashes(hashed, meta_items_sha256)
 
 
 def embedder_fingerprint(
@@ -43,4 +52,9 @@ def check_embedder(query: str, collection: str) -> str | None:
     return None
 
 
-__all__ = ["authority_content_head", "check_embedder", "embedder_fingerprint"]
+__all__ = [
+    "authority_content_head",
+    "authority_content_head_from_hashes",
+    "check_embedder",
+    "embedder_fingerprint",
+]

@@ -566,11 +566,6 @@ class CatalogBuilder:
                 head = authority_content_head(
                     sorted(files, key=lambda item: item[0]), meta_items_sha256
                 )
-                memory_files = sorted(
-                    (ref[4:], raw) for ref, raw in files if ref.startswith("mem:")
-                )
-                memory_content_head = authority_content_head(memory_files, meta_items_sha256)
-                memory_vault_content_head = authority_content_head(memory_files, "unavailable")
                 inserted = sum(
                     ref not in old.objects
                     or (old.objects[ref]["input_hash"] or old.objects[ref]["content_hash"])
@@ -591,8 +586,7 @@ class CatalogBuilder:
                     old=old,
                     generation=generation,
                     authority_head=head,
-                    memory_content_head=memory_content_head,
-                    memory_vault_content_head=memory_vault_content_head,
+                    memory_meta_items_sha256=meta_items_sha256 or "unavailable",
                 )
                 self._validate_snapshot()
                 os.replace(temporary, destination)
@@ -1447,8 +1441,7 @@ class CatalogBuilder:
         old: _OldState,
         generation: int,
         authority_head: str,
-        memory_content_head: str,
-        memory_vault_content_head: str,
+        memory_meta_items_sha256: str,
     ) -> None:
         self._remove_temporary(temporary)
         flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY
@@ -1565,8 +1558,7 @@ class CatalogBuilder:
                 "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
                 [
                     ("authority_head", authority_head),
-                    ("memory_content_head", memory_content_head),
-                    ("memory_vault_content_head", memory_vault_content_head),
+                    ("memory_meta_items_sha256", memory_meta_items_sha256),
                 ],
             )
             _validate_accounting(connection, len(objects))

@@ -214,8 +214,7 @@ def test_qmd_authority_mismatch_happens_before_generation_creation(
     CatalogBuilder(root).build(database, meta_index=meta)
     with sqlite3.connect(database) as connection:
         connection.execute(
-            "UPDATE meta SET value = ? WHERE key IN "
-            "('memory_content_head', 'memory_vault_content_head')",
+            "UPDATE meta SET value = ? WHERE key = 'memory_meta_items_sha256'",
             ("c" * 64,),
         )
     monkeypatch.setenv("MEMFW_CATALOG_DB", str(database))

@@ -9,15 +9,15 @@ from collections.abc import Mapping
 from datetime import UTC, datetime
 from pathlib import Path
 
+from memfw_catalog_contract import authority_content_head_from_hashes
+
 from .store import create_schema
 
 _STATUSES = frozenset({"ok", "stale", "failed"})
 _AUTHORITY_META_KEYS = (
-    "memory_content_head",
-    "memory_vault_content_head",
-    # Read an older catalogue conservatively. New builders write the two
-    # projection-specific heads above; the legacy head is accepted only when it
-    # is the sole available snapshot value.
+    "memory_meta_items_sha256",
+    # Older catalogues have only the aggregate head and no per-projection
+    # snapshot inputs; retain that conservative compatibility path.
     "authority_head",
 )
 
@@ -67,13 +67,20 @@ def _authority_heads(connection: sqlite3.Connection) -> frozenset[str]:
         _AUTHORITY_META_KEYS,
     ).fetchall()
     values = {str(key): str(value) for key, value in rows}
-    specific = {
-        values[key]
-        for key in ("memory_content_head", "memory_vault_content_head")
-        if values.get(key)
-    }
-    if specific:
-        return frozenset(specific)
+    meta_items_sha256 = values.get("memory_meta_items_sha256")
+    if meta_items_sha256:
+        files = [
+            (str(ref)[4:], str(content_hash))
+            for ref, content_hash in connection.execute(
+                "SELECT ref, content_hash FROM objects WHERE ref LIKE 'mem:%'"
+            )
+        ]
+        return frozenset(
+            {
+                authority_content_head_from_hashes(files, meta_items_sha256),
+                authority_content_head_from_hashes(files, "unavailable"),
+            }
+        )
     legacy = values.get("authority_head")
     return frozenset({legacy}) if legacy else frozenset()
 

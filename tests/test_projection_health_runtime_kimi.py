@@ -37,11 +37,7 @@ def test_runtime_health_reads_projection_rows_and_marks_stale(
     assert "source_unavailable:fts" not in current["reasons"]
 
     with sqlite3.connect(database) as connection:
-        connection.execute(
-            "UPDATE meta SET value = ? WHERE key IN "
-            "('memory_content_head', 'memory_vault_content_head')",
-            ("c" * 64,),
-        )
+        connection.execute("UPDATE objects SET content_hash = ?", ("c" * 64,))
     stale = runtime.search("searchable", mode="fts")["retrieval_health"]
     assert stale["projections"][0]["fresh"] is False
     assert stale["mode"] == "degraded"
