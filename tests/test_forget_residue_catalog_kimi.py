@@ -84,3 +84,27 @@ def test_catalog_tombstone_makes_residue_clean(tmp_path: Path) -> None:
         )
     report = projection_residue(repository.root, "mem-a", catalog_db=catalog)
     assert report["clean"] is True
+
+
+def test_catalog_tombstone_does_not_hide_object_residue(tmp_path: Path) -> None:
+    repository = Repository(tmp_path / "vault")
+    repository.init()
+    repository.add("Synthetic", "synthetic body", memory_id="mem-a")
+    repository.delete("mem-a")
+    catalog = tmp_path / "catalog.sqlite3"
+    with sqlite3.connect(catalog) as connection:
+        create_schema(connection)
+        connection.execute(
+            "INSERT INTO objects(ref,kind,tenant,privacy,content_hash,input_hash,metadata) "
+            "VALUES('mem:mem-a','memory','','public',?,?,'{}')",
+            ("a" * 64, "a" * 64),
+        )
+        connection.execute(
+            "INSERT INTO tombstones(ref,reason,time) VALUES(?,?,?)",
+            ("mem:mem-a", "deleted", "2026-01-01T00:00:00Z"),
+        )
+
+    report = projection_residue(repository.root, "mem-a", catalog_db=catalog)
+
+    assert report["clean"] is False
+    assert "catalog" in report["residue"]

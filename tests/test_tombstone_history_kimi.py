@@ -83,4 +83,50 @@ def test_legacy_ref_primary_key_is_migrated_without_losing_history(tmp_path: Pat
     assert version == (str(SCHEMA_VERSION),)
     assert key_columns["ref"] == 1
     assert key_columns["time"] == 2
-    assert key_columns["reason"] == 0
+    assert key_columns["reason"] == 3
+
+
+def test_one_ref_allows_different_reasons_at_the_same_time(tmp_path: Path) -> None:
+    database = tmp_path / "catalog.sqlite3"
+    with sqlite3.connect(database) as connection:
+        create_schema(connection)
+        connection.executemany(
+            "INSERT INTO tombstones(ref, reason, time) VALUES (?, ?, ?)",
+            [(REF, "deleted", FIRST_TIME), (REF, "forgotten", FIRST_TIME)],
+        )
+        rows = connection.execute(
+            "SELECT ref, reason, time FROM tombstones ORDER BY reason"
+        ).fetchall()
+
+    assert rows == [(REF, "deleted", FIRST_TIME), (REF, "forgotten", FIRST_TIME)]
+    assert export_catalog(database)["tombstones"] == [
+        {"ref": REF, "reason": "deleted"},
+        {"ref": REF, "reason": "forgotten"},
+    ]
+
+
+def test_ref_time_key_is_migrated_to_include_reason(tmp_path: Path) -> None:
+    database = tmp_path / "catalog.sqlite3"
+    with sqlite3.connect(database) as connection:
+        connection.execute("CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT)")
+        connection.execute(
+            "CREATE TABLE tombstones(ref TEXT, reason TEXT, time TEXT, PRIMARY KEY(ref, time))"
+        )
+        connection.execute(
+            "INSERT INTO tombstones VALUES (?, ?, ?)", (REF, "deleted", FIRST_TIME)
+        )
+
+        create_schema(connection)
+        connection.execute(
+            "INSERT INTO tombstones(ref, reason, time) VALUES (?, ?, ?)",
+            (REF, "forgotten", FIRST_TIME),
+        )
+        rows = connection.execute(
+            "SELECT ref, reason, time FROM tombstones ORDER BY reason"
+        ).fetchall()
+        key_columns = {
+            row[1]: row[5] for row in connection.execute("PRAGMA table_info(tombstones)")
+        }
+
+    assert rows == [(REF, "deleted", FIRST_TIME), (REF, "forgotten", FIRST_TIME)]
+    assert key_columns == {"ref": 1, "reason": 3, "time": 2}

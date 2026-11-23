@@ -562,9 +562,15 @@ class CatalogBuilder:
                     if link.relation not in relations:
                         raise CatalogError("unknown_relation")
                 self._check_legacy_conflicts(legacy_ids, old.legacy_ids)
+                meta_items_sha256 = self._meta_items_sha256(meta_index)
                 head = authority_content_head(
-                    sorted(files, key=lambda item: item[0]), self._meta_items_sha256(meta_index)
+                    sorted(files, key=lambda item: item[0]), meta_items_sha256
                 )
+                memory_files = sorted(
+                    (ref[4:], raw) for ref, raw in files if ref.startswith("mem:")
+                )
+                memory_content_head = authority_content_head(memory_files, meta_items_sha256)
+                memory_vault_content_head = authority_content_head(memory_files, "unavailable")
                 inserted = sum(
                     ref not in old.objects
                     or (old.objects[ref]["input_hash"] or old.objects[ref]["content_hash"])
@@ -585,6 +591,8 @@ class CatalogBuilder:
                     old=old,
                     generation=generation,
                     authority_head=head,
+                    memory_content_head=memory_content_head,
+                    memory_vault_content_head=memory_vault_content_head,
                 )
                 self._validate_snapshot()
                 os.replace(temporary, destination)
@@ -1439,6 +1447,8 @@ class CatalogBuilder:
         old: _OldState,
         generation: int,
         authority_head: str,
+        memory_content_head: str,
+        memory_vault_content_head: str,
     ) -> None:
         self._remove_temporary(temporary)
         flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY
@@ -1550,10 +1560,14 @@ class CatalogBuilder:
                     _canonical_json(counts),
                 ),
             )
-            connection.execute(
-                "INSERT INTO meta(key, value) VALUES ('authority_head', ?) "
+            connection.executemany(
+                "INSERT INTO meta(key, value) VALUES (?, ?) "
                 "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                (authority_head,),
+                [
+                    ("authority_head", authority_head),
+                    ("memory_content_head", memory_content_head),
+                    ("memory_vault_content_head", memory_vault_content_head),
+                ],
             )
             _validate_accounting(connection, len(objects))
             connection.commit()

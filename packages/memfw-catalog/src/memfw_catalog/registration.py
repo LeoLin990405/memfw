@@ -12,6 +12,14 @@ from pathlib import Path
 from .store import create_schema
 
 _STATUSES = frozenset({"ok", "stale", "failed"})
+_AUTHORITY_META_KEYS = (
+    "memory_content_head",
+    "memory_vault_content_head",
+    # Read an older catalogue conservatively. New builders write the two
+    # projection-specific heads above; the legacy head is accepted only when it
+    # is the sole available snapshot value.
+    "authority_head",
+)
 
 
 def _checked_counts(counts: Mapping[str, object]) -> tuple[int, dict[str, int]]:
@@ -52,13 +60,37 @@ def _validate_counts(
     return {"admitted": admitted, "skipped": skipped}
 
 
+def _authority_heads(connection: sqlite3.Connection) -> frozenset[str]:
+    placeholders = ",".join("?" for _ in _AUTHORITY_META_KEYS)
+    rows = connection.execute(
+        f"SELECT key, value FROM meta WHERE key IN ({placeholders})",
+        _AUTHORITY_META_KEYS,
+    ).fetchall()
+    values = {str(key): str(value) for key, value in rows}
+    specific = {
+        values[key]
+        for key in ("memory_content_head", "memory_vault_content_head")
+        if values.get(key)
+    }
+    if specific:
+        return frozenset(specific)
+    legacy = values.get("authority_head")
+    return frozenset({legacy}) if legacy else frozenset()
+
+
+def _validate_authority(connection: sqlite3.Connection, authority_head: str) -> None:
+    if authority_head not in _authority_heads(connection):
+        raise ValueError("projection_authority_mismatch")
+
+
 def validate_projection_counts(
     database: str | os.PathLike[str],
     *,
     kind_set: tuple[str, ...],
     counts: Mapping[str, object],
+    authority_head: str | None = None,
 ) -> None:
-    """Check accounting before a build replaces its currently active projection."""
+    """Check accounting and snapshot identity before replacing a projection."""
 
     path = Path(database)
     if not path.exists():
@@ -66,6 +98,8 @@ def validate_projection_counts(
     uri = f"{path.absolute().as_uri()}?mode=ro"
     with sqlite3.connect(uri, uri=True) as connection:
         _validate_counts(connection, kind_set, counts)
+        if authority_head is not None:
+            _validate_authority(connection, authority_head)
 
 
 def record_projection(
@@ -87,6 +121,7 @@ def record_projection(
     with sqlite3.connect(path) as connection:
         create_schema(connection)
         checked = _validate_counts(connection, kind_set, counts)
+        _validate_authority(connection, authority_head)
         generation_row = connection.execute(
             "SELECT COALESCE(MAX(generation), 0) + 1 FROM projections"
         ).fetchone()
@@ -123,7 +158,7 @@ def record_projection(
 
 
 def projection_health(database: str | os.PathLike[str]) -> list[dict[str, object]]:
-    """Read registered health; ``authority_head`` is the caller's comparison value."""
+    """Read registered health against the catalogue's current authority snapshot."""
 
     path = Path(database)
     if not path.exists():
@@ -137,6 +172,7 @@ def projection_health(database: str | os.PathLike[str]) -> list[dict[str, object
             FROM projections ORDER BY name
             """
         ).fetchall()
+        authority_heads = _authority_heads(connection)
     return [
         {
             "name": row[0],
@@ -147,7 +183,7 @@ def projection_health(database: str | os.PathLike[str]) -> list[dict[str, object
             "embedder_fingerprint": row[5],
             "counts": json.loads(row[6]),
             "status": row[7],
-            "fresh": row[7] == "ok",
+            "fresh": row[7] == "ok" and row[4] in authority_heads,
         }
         for row in rows
     ]

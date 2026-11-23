@@ -217,16 +217,20 @@ def _fts_projection_registration(
     if database is None:
         return None
     counts = {"admitted": count, "skipped": {}}
+    from ..core.catalog_admit import vault_content_head
+
+    authority_head = vault_content_head(repository.root)
     if validate:
         validate_projection_counts(
-            database, kind_set=("memory", "event"), counts=counts
+            database,
+            kind_set=("memory", "event"),
+            counts=counts,
+            authority_head=authority_head,
         )
-    from ..catalog_admit import vault_content_head
-
     return database, {
         "name": "fts",
         "kind_set": ("memory", "event"),
-        "authority_head": vault_content_head(repository.root),
+        "authority_head": authority_head,
         "embedder_fingerprint": tokenizer,
         "counts": counts,
         "status": "ok",

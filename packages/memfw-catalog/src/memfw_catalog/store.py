@@ -12,7 +12,7 @@ from typing import Final
 
 from memfw_catalog_contract import ObjectRecord
 
-SCHEMA_VERSION: Final = 2
+SCHEMA_VERSION: Final = 3
 
 __all__ = [
     "SCHEMA_VERSION",
@@ -33,12 +33,12 @@ _COUNTS_TABLES: Final = (
 
 
 def _migrate_single_ref_tombstones(connection: sqlite3.Connection) -> None:
-    """Replace the legacy ref-only key without discarding recorded events."""
+    """Replace older ref/time keys without discarding recorded events."""
     columns = connection.execute("PRAGMA table_info(tombstones)").fetchall()
     primary_key = [
         row[1] for row in sorted(columns, key=lambda row: row[5]) if row[5] > 0
     ]
-    if primary_key != ["ref"]:
+    if primary_key not in (["ref"], ["ref", "time"]):
         return
 
     connection.execute("BEGIN IMMEDIATE")
@@ -50,7 +50,7 @@ def _migrate_single_ref_tombstones(connection: sqlite3.Connection) -> None:
                 ref TEXT,
                 reason TEXT,
                 time TEXT,
-                PRIMARY KEY (ref, time)
+                PRIMARY KEY (ref, time, reason)
             )
             """
         )
@@ -122,7 +122,7 @@ def create_schema(connection: sqlite3.Connection) -> None:
             ref TEXT,
             reason TEXT,
             time TEXT,
-            PRIMARY KEY (ref, time)
+            PRIMARY KEY (ref, time, reason)
         );
 
         CREATE INDEX IF NOT EXISTS idx_objects_kind ON objects(kind);

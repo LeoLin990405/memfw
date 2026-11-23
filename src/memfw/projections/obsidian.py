@@ -256,17 +256,21 @@ def _obsidian_projection_registration(
     database = configured_catalog_database()
     if database is None:
         return None
-    from ..catalog_admit import vault_content_head
+    from ..core.catalog_admit import vault_content_head
 
     counts: dict[str, Any] = {"admitted": projected, "skipped": dict(skipped)}
+    authority_head = vault_content_head(root)
     if validate:
         validate_projection_counts(
-            database, kind_set=("memory", "event"), counts=counts
+            database,
+            kind_set=("memory", "event"),
+            counts=counts,
+            authority_head=authority_head,
         )
     return database, {
         "name": "obsidian",
         "kind_set": ("memory", "event"),
-        "authority_head": vault_content_head(root),
+        "authority_head": authority_head,
         "embedder_fingerprint": fingerprint,
         "counts": counts,
         "status": "ok",

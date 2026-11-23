@@ -294,9 +294,9 @@ def _catalog_check(path: Path, memory_id: str, gone: bool) -> StoreCheck:
     except (sqlite3.Error, OSError):
         check.error = "unreadable"
     if check.error is None and gone:
-        check.residue = check.rows.get("tombstones", 0) == 0 and any(
-            check.rows.get(name, 0) for name in ("objects", "links")
-        )
+        # A tombstone records the withdrawal event; it does not prove that the
+        # exported object or its links were removed from the catalogue.
+        check.residue = any(check.rows.get(name, 0) for name in ("objects", "links"))
     return check
 
 

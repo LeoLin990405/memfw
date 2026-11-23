@@ -204,3 +204,24 @@ def test_hybrid_rebuild_registers_after_preflight_accounting(
     assert row["counts"] == {"admitted": result["files"], "skipped": {}}
     assert row["embedder_fingerprint"] == result["manifest"]["embedding_fingerprint"]
     assert row["fresh"] is True
+
+
+def test_qmd_authority_mismatch_happens_before_generation_creation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root, meta_path, meta = _qmd_vault(tmp_path)
+    database = tmp_path / "catalog.sqlite3"
+    CatalogBuilder(root).build(database, meta_index=meta)
+    with sqlite3.connect(database) as connection:
+        connection.execute(
+            "UPDATE meta SET value = ? WHERE key IN "
+            "('memory_content_head', 'memory_vault_content_head')",
+            ("c" * 64,),
+        )
+    monkeypatch.setenv("MEMFW_CATALOG_DB", str(database))
+    out = tmp_path / "must-not-exist"
+
+    with pytest.raises(ValueError, match="projection_authority_mismatch"):
+        export_projection(root, out, lifecycle_source=meta_path)
+
+    assert not out.exists()

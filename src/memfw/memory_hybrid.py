@@ -179,16 +179,20 @@ class MemoryHybridRetriever:
         if database is None:
             return None
         counts = {"admitted": admitted, "skipped": {}}
+        from .core.catalog_admit import vault_content_head
+
+        authority_head = vault_content_head(self.repository.root)
         if validate:
             validate_projection_counts(
-                database, kind_set=("memory", "event"), counts=counts
+                database,
+                kind_set=("memory", "event"),
+                counts=counts,
+                authority_head=authority_head,
             )
-        from .catalog_admit import vault_content_head
-
         return database, {
             "name": "hybrid",
             "kind_set": ("memory", "event"),
-            "authority_head": vault_content_head(self.repository.root),
+            "authority_head": authority_head,
             "embedder_fingerprint": fingerprint,
             "counts": counts,
             "status": "ok",
@@ -266,7 +270,7 @@ class MemoryHybridRetriever:
         if os.environ.get("MEMFW_CATALOG_ADMIT_HYBRID") == "1":
             from memfw_catalog_contract import admit
 
-            from .catalog_admit import compat_profile, object_record_from_document
+            from .core.catalog_admit import compat_profile, object_record_from_document
 
             verdict = admit(
                 object_record_from_document(document),
