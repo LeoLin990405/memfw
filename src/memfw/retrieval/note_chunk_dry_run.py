@@ -107,7 +107,12 @@ def dry_run_note_chunks(
     pageindex_notes = 0
     pageindex_nodes = 0
 
-    for directory, dirs, files in os.walk(resolved_root, followlinks=False):
+    def _on_walk_error(_exc: OSError) -> None:
+        nonlocal files_errors
+        reasons["unreadable"] += 1
+        files_errors += 1
+
+    for directory, dirs, files in os.walk(resolved_root, followlinks=False, onerror=_on_walk_error):
         kept_dirs: list[str] = []
         for dname in sorted(dirs):
             full_dir = os.path.join(directory, dname)

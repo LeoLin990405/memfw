@@ -208,6 +208,12 @@ class NotePathMap:
                 ambiguous_handles=frozenset(),
             )
 
+        if max_files <= 0:
+            return cls(
+                exact_files=frozenset(),
+                handle_to_rel={},
+                ambiguous_handles=frozenset(),
+            )
         exact: set[str] = set()
         groups: dict[str, list[str]] = {}
         scanned = 0

@@ -103,7 +103,16 @@ def test_note_path_map_strict_exact_handelized_case_and_collision(tmp_path: Path
     # Hidden, non-markdown, and unsafe paths never resolve.
     assert path_map.resolve(".obsidian/secret.md").status == "not_found"
     assert path_map.resolve("notes.sqlite").status == "not_found"
-    for bad in ("", "../outside.md", "sub/../Week 1 notes.md", "sub\\file.md", "a\x00b.md"):
+    for bad in (
+        "",
+        "../outside.md",
+        "sub/../Week 1 notes.md",
+        "./Week 1 notes.md",
+        "sub//file.md",
+        "C:foo.md",
+        "sub\\file.md",
+        "a\x00b.md",
+    ):
         assert path_map.resolve(bad).status == "unsafe"
         assert path_map.resolve(bad).resolved is None
 
@@ -311,7 +320,31 @@ def test_resolve_path_handles_nested_subdir(tmp_path: Path) -> None:
     assert json.loads(miss.output) == {"status": "not_found", "resolved": None}
 
 
-def test_real_import_smoke_types() -> None:
-    assert isinstance(DRY_RUN_SCHEMA, str)
-    extra: dict[str, Any] = {"ok": True}
-    assert extra["ok"] is True
+def test_edge_cases_zero_max_files_and_walk_onerror(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    root = tmp_path / "notes"
+    root.mkdir()
+    (root / "a.md").write_text(
+        "# A\n\nBody text long enough to chunk properly.\n", encoding="utf-8"
+    )
+
+    empty_map = NotePathMap.from_root(root, max_files=0)
+    assert empty_map.exact_files == frozenset()
+    assert empty_map.resolve("a.md").status == "not_found"
+
+    import os as std_os
+
+    real_walk = std_os.walk
+
+    def walk_with_error(top: Any, **kwargs: Any) -> Any:
+        onerror = kwargs.get("onerror")
+        if callable(onerror):
+            onerror(PermissionError(13, "denied"))
+        yield from real_walk(top, **kwargs)
+
+    monkeypatch.setattr(std_os, "walk", walk_with_error)
+    report = dry_run_note_chunks(root)
+    assert report["schema"] == DRY_RUN_SCHEMA
+    assert report["files"]["errors"] == 1
+    assert report["reason_codes"]["unreadable"] == 1

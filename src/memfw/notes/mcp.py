@@ -22,6 +22,7 @@ import argparse
 import json
 import os
 import sqlite3
+import stat
 import sys
 from pathlib import Path
 from typing import Any
@@ -312,7 +313,10 @@ class NotesGateway:
             path = exact_disk_file(self.root, rel)
             if path is None:
                 resolution = NotePathMap.from_root(self.root).resolve(rel)
-                if resolution.status != "handelized" or resolution.resolved is None:
+                if (
+                    resolution.status not in {"exact", "handelized"}
+                    or resolution.resolved is None
+                ):
                     raise FileNotFoundError(raw_rel)
                 resolved_rel = resolution.resolved
                 path = exact_disk_file(self.root, resolved_rel)
@@ -326,6 +330,14 @@ class NotesGateway:
                 fd = os.open(path, flags)
             except OSError:
                 raise FileNotFoundError(raw_rel) from None
+            try:
+                is_reg = stat.S_ISREG(os.fstat(fd).st_mode)
+            except OSError:
+                os.close(fd)
+                raise FileNotFoundError(raw_rel) from None
+            if not is_reg:
+                os.close(fd)
+                raise FileNotFoundError(raw_rel)
             with os.fdopen(fd, "r", encoding="utf-8", errors="replace") as stream:
                 content = stream.read()
             return {"path": resolved_rel, "content": content}
