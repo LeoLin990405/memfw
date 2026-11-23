@@ -57,6 +57,12 @@ these rows instead of inventing a second freshness rule: `fresh` requires both
 Deletion, forget, retirement and transition to local-private write only
 `ref, reason, time`; no body is retained. `admit` rejects a tombstoned ref before
 all profile rules. Residue checks cover the catalogue, bm25s, Qdrant and QMD.
+Catalog rebuilds preserve active tombstones for surviving objects and clear a
+ref only when its event log records a restore/update. When a projection's own
+admission switch and `MEMFW_CATALOG_DB` are both set, it loads active tombstones
+read-only and passes them into every primary and related admission; a read or
+validation failure fails closed. With either setting absent, that projection
+keeps its legacy path and does not load the database.
 
 Qdrant's tombstone sync deletes matching points before embedding or upserting,
 so a failed later request cannot resurrect withdrawn data. Other stores keep
