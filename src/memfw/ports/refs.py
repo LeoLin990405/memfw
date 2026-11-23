@@ -219,6 +219,9 @@ _SESSION_ID_RE: Final = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:@+=-]{0,199}$")
 _HISTORY_SOURCE_RE: Final = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
 _HISTORY_FID_RE: Final = re.compile(r"^[0-9a-f]{16}$")
 _CONCEPT_OID_RE: Final = re.compile(r"^concept:[A-Za-z0-9][A-Za-z0-9_.:-]{0,511}$")
+_ATTACHMENT_ID_RE: Final = re.compile(
+    r"^att-[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+)
 
 
 class ObjectRef(str):
@@ -258,7 +261,7 @@ class ObjectRef(str):
         if self.startswith("wiki:"):
             return "wiki"
         if self.startswith("att:"):
-            return "attachment_segment"
+            return "attachment" if _ATTACHMENT_ID_RE.fullmatch(self[4:]) else "attachment_segment"
         return "unknown"
 
 
@@ -355,6 +358,8 @@ def _normalize_object_ref_unchecked(value: object, *, context: str = "auto") -> 
                 return None
             return canonical_ref(raw)
         if value.startswith(("kh:", "att:", "wiki:")):
+            if value.startswith("att:") and _ATTACHMENT_ID_RE.fullmatch(value[4:]):
+                return value
             canonical = canonical_ref(value)
             if (
                 canonical is not None

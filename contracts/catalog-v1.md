@@ -34,10 +34,12 @@ Normalization is idempotent and never authorizes reading the target.
 | conversation | `conv:<app>:<session>@<offset>`; legacy `#turn<n>` or no position is preserved | missing `conv:` only with conversation context |
 | history | `hist:<source>:<fid>@<offset>` | missing `hist:` only with history context |
 | wiki | existing `wiki:` grammar | existing canonical aliases |
-| attachment_segment | existing proxy-segment `att:` grammar | none |
+| attachment | original `att:<att-uuid7>` | none |
+| attachment_segment | existing proxy-segment `att:<prx-uuid7>:<n>` grammar | none |
 
-`kh:` path cleaning, percent encoding, `mem:` id/version rules, `wiki:` sections
-and `att:` proxy-segment rules are the existing `memfw.ports.refs` rules. A
+`kh:` path cleaning, percent encoding, `mem:` id/version rules, `wiki:` sections,
+original attachment UUID7 and `att:` proxy-segment rules are the existing
+`memfw.ports.refs` rules. A
 `wiki-` id is not a memory ObjectRef. Memory and card ids are case-sensitive.
 Conversation app names normalize to lowercase; session case is preserved.
 Offsets and parts are bounded decimal integers. A final `#<positive integer>`
