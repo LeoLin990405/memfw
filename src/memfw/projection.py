@@ -922,10 +922,109 @@ def _canonical(value: Any) -> str:
     return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
 
 
+def _catalog_admit_qmd_enabled() -> bool:
+    return os.environ.get("MEMFW_CATALOG_ADMIT_QMD") == "1"
+
+
+def _catalog_object_record(
+    record: Mapping[str, Any],
+    *,
+    document: MemoryDocument | None = None,
+    policy: ProjectionPolicy | None = None,
+) -> Any:
+    """Map every contract field without changing the legacy record's shape."""
+
+    from memfw_catalog_contract import ObjectRecord
+
+    memory_id = record.get("id") or (document.id if document is not None else "unknown")
+    join_status = record.get("join_status", "")
+    if not isinstance(join_status, str):
+        join_status = ""
+    privacy = record.get("privacy_class")
+    tier = record.get("tier")
+    if not isinstance(tier, str):
+        tier = document.tier.value if document is not None else "hot"
+    layer = record.get("layer")
+    if not isinstance(layer, str):
+        layer = document.layer.value if document is not None else "current"
+    tenant = record.get("tenant")
+    if not isinstance(tenant, str):
+        tenant = document.tenant if document is not None else ""
+    kind = (
+        "event"
+        if document is not None and policy is not None and is_change_event(document, policy)
+        else "memory"
+    )
+    return ObjectRecord(
+        ref=f"mem:{memory_id}",
+        kind=kind,
+        content_hash=record.get("content_sha256"),
+        tenant=tenant,
+        source=record.get(
+            "source", document.source if document is not None else "manual"
+        ),
+        privacy=privacy,
+        sensitivity_private=False,
+        sensitivity_class=privacy if isinstance(privacy, str) else None,
+        status=record.get(
+            "status", document.status if document is not None else "unconfirmed"
+        ),
+        lifecycle=record.get("lifecycle"),
+        superseded_by=record.get("superseded_by"),
+        valid_from=record.get(
+            "valid_from", document.valid_from if document is not None else None
+        ),
+        valid_to=record.get("valid_to"),
+        valid_until=record.get("valid_until"),
+        created_at=record.get(
+            "created_at", document.created_at if document is not None else None
+        ),
+        tier=tier,
+        is_stub=record.get("is_stub", document.is_stub if document is not None else False),
+        layer=layer,
+        version=record.get("version", document.version if document is not None else None),
+        lifecycle_join=record.get("lifecycle_join")
+        or ("ok" if join_status == "ok" else "unjoined"),
+        meta_valid_to=record.get("meta_valid_to"),
+        join_status=join_status,
+        tags=tuple(document.tags if document is not None else record.get("tags") or ()),
+        type=record.get("type", document.type if document is not None else None),
+        epistemic=record.get("epistemic"),
+        causal=record.get("causal"),
+        tombstone=record.get("tombstone"),
+    )
+
+
 def _skip_reason(
     document: MemoryDocument, record: Mapping[str, Any], policy: ProjectionPolicy
 ) -> str | None:
     """First matching exclusion, in a fixed order; ``None`` = project it."""
+
+    if not _catalog_admit_qmd_enabled():
+        return _legacy_skip_reason(document, record, policy)
+    from memfw_catalog_contract import AdmissionProfile, admit
+
+    verdict = admit(
+        _catalog_object_record(record, document=document, policy=policy),
+        AdmissionProfile(
+            name="projection",
+            stage="build",
+            include_change_events=policy.include_change_events,
+            change_event_prefix=policy.change_event_marker.tag_prefix,
+            exclude_stubbed=policy.exclude_stubbed,
+            exclude_tiers=policy.exclude_tiers,
+            exclude_lifecycle=policy.exclude_lifecycle,
+            skip_privacy=policy.skip_privacy or ("local-private", "unknown"),
+            off_host=False,
+        ),
+    )
+    return verdict.reason
+
+
+def _legacy_skip_reason(
+    document: MemoryDocument, record: Mapping[str, Any], policy: ProjectionPolicy
+) -> str | None:
+    """The pre-catalog build filter, retained for opt-in comparisons."""
 
     if not policy.include_change_events and is_change_event(document, policy):
         return "change_event"
@@ -1024,6 +1123,11 @@ def export_projection(
     previous_manifest, previous_sha = _read_previous(
         Path(previous).expanduser() if previous else None
     )
+    catalog_admit = _catalog_admit_qmd_enabled()
+    previous_config = previous_manifest.get("config") if previous_manifest is not None else None
+    previous_catalog_admit = isinstance(previous_config, Mapping) and bool(
+        previous_config.get("catalog_admit")
+    )
 
     if (
         previous_manifest is not None
@@ -1031,6 +1135,7 @@ def export_projection(
         and previous_manifest.get("authority_content_head") == head
         and previous_manifest.get("policy_sha256") == policy.sha256
         and previous_manifest.get("lifecycle_source_status") == status
+        and previous_catalog_admit == catalog_admit
     ):
         return {
             "schema": EXPORT_SCHEMA,
@@ -1055,7 +1160,7 @@ def export_projection(
     }
     for lifecycle in policy.exclude_lifecycle:
         skipped.setdefault(lifecycle, 0)
-    if policy.skip_privacy:
+    if policy.skip_privacy or _catalog_admit_qmd_enabled():
         skipped["privacy"] = 0
     join_counts = {"unjoined": 0, "id_mismatch": 0}
     privacy_counts: dict[str, int] = {}
@@ -1188,6 +1293,7 @@ def export_projection(
             "exclude_lifecycle": list(policy.exclude_lifecycle),
             "tenant_map": policy.tenant_map,
             "skip_privacy": list(policy.skip_privacy),
+            **({"catalog_admit": True} if catalog_admit else {}),
         },
         "counts": counts,
         "projection_sha256": projection_sha,
@@ -1454,6 +1560,30 @@ def filter_decision(
 
     Privacy, tenant and join failures are never bypassed by ``include_retired``.
     """
+
+    if not _catalog_admit_qmd_enabled():
+        return _legacy_filter_decision(record, settings)
+    from memfw_catalog_contract import AdmissionProfile, admit
+
+    verdict = admit(
+        _catalog_object_record(record),
+        AdmissionProfile(
+            name="projection",
+            stage="resolve",
+            clearance=settings.clearance,
+            tenants=settings.tenants,
+            include_retired=settings.include_retired,
+            now=settings.now,
+            off_host=False,
+        ),
+    )
+    return verdict.reason, list(verdict.labels)
+
+
+def _legacy_filter_decision(
+    record: Mapping[str, Any], settings: FilterSettings
+) -> tuple[str | None, list[str]]:
+    """The pre-catalog resolve filter, retained for opt-in comparisons."""
 
     labels: list[str] = []
     if record.get("join_status") != "ok":
