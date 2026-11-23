@@ -16,7 +16,11 @@ from typing import Any
 import yaml
 
 from ..core.errors import IntegrityError
-from ..ports.write_gate import WriteGateHook, resolve_default_write_gate_hook
+from ..ports.write_gate import (
+    WriteGateHook,
+    enforce_outcome_allowed,
+    resolve_default_write_gate_hook,
+)
 from .model import DraftDocument, candidate_filename
 
 CANDIDATE_DIR = Path("_candidates") / "experience"
@@ -94,6 +98,7 @@ def stage_candidate(
             experience=exp_payload,
             stage_on_quarantine=(effective_hook.mode == "enforce"),
         )
+        enforce_outcome_allowed(outcome)
         if outcome.quarantined:
             if outcome.staged_path is not None:
                 return Path(outcome.staged_path)
@@ -187,6 +192,7 @@ def stage_invalidation(
             extra={"experience_record": exp_payload} if exp_payload is not None else None,
             stage_on_quarantine=(effective_hook.mode == "enforce"),
         )
+        enforce_outcome_allowed(outcome)
         if outcome.quarantined:
             if outcome.staged_path is not None:
                 return Path(outcome.staged_path)

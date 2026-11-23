@@ -263,6 +263,71 @@ def append_shadow_event(
             pass
 
 
+def _count_today_proposal_events(
+    vault: Path,
+    *,
+    source_app: str,
+    now: datetime,
+) -> int:
+    """Count accepted ``agent_proposal`` events recorded today for ``source_app``."""
+
+    events_path = vault / "events.jsonl"
+    if events_path.is_symlink():
+        return 0
+    try:
+        fd = os.open(events_path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    except OSError:
+        return 0
+    owned = True
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_size > 33_554_432:
+            return 0
+        owned = False
+        with os.fdopen(fd, "rb") as handle:
+            raw_bytes = handle.read()
+    except OSError:
+        return 0
+    finally:
+        if owned:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+    norm_app = normalize_source_app(source_app)
+    today = now.astimezone(UTC).date()
+    count = 0
+    for line in raw_bytes.decode("utf-8", errors="replace").splitlines():
+        text = line.strip()
+        if not text:
+            continue
+        try:
+            row = json.loads(text)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(row, Mapping) or row.get("kind") != "agent_proposal":
+            continue
+        raw_ts = row.get("timestamp")
+        if not isinstance(raw_ts, str):
+            continue
+        try:
+            ts = datetime.fromisoformat(raw_ts.replace("Z", "+00:00"))
+            if ts.tzinfo is None:
+                ts = ts.replace(tzinfo=UTC)
+            if ts.astimezone(UTC).date() != today:
+                continue
+        except ValueError:
+            continue
+        details = row.get("details")
+        if not isinstance(details, Mapping):
+            continue
+        raw_agent = details.get("agent_id")
+        if isinstance(raw_agent, str) and normalize_source_app(raw_agent) == norm_app:
+            count += 1
+    return count
+
+
 def _safe_quota_usage(
     vault: Path,
     *,
@@ -270,15 +335,20 @@ def _safe_quota_usage(
     source_session: str,
     now: datetime,
 ) -> QuotaUsage:
+    base_usage = QuotaUsage()
     candidates_dir = vault / CANDIDATES_DIR
-    if not candidates_dir.is_dir() or candidates_dir.is_symlink():
-        return QuotaUsage()
-    try:
-        return count_quota_usage(
-            vault, source_app=source_app, source_session=source_session, now=now
-        )
-    except StagingError:
-        return QuotaUsage()
+    if candidates_dir.is_dir() and not candidates_dir.is_symlink():
+        try:
+            base_usage = count_quota_usage(
+                vault, source_app=source_app, source_session=source_session, now=now
+            )
+        except StagingError:
+            base_usage = QuotaUsage()
+    proposal_today = _count_today_proposal_events(vault, source_app=source_app, now=now)
+    return QuotaUsage(
+        session_count=base_usage.session_count,
+        daily_app_count=base_usage.daily_app_count + proposal_today,
+    )
 
 
 class MetaWriteGateHook:

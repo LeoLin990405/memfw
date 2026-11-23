@@ -24,7 +24,11 @@ from typing import Any
 import yaml
 
 from ..ports.staging import trash_staged_file
-from ..ports.write_gate import WriteGateHook, resolve_default_write_gate_hook
+from ..ports.write_gate import (
+    WriteGateHook,
+    enforce_outcome_allowed,
+    resolve_default_write_gate_hook,
+)
 from .model import Candidate, candidate_filename
 
 DREAM_DIR = Path("_candidates") / "dream"
@@ -158,7 +162,7 @@ def stage(
     )
     if effective_hook is not None and effective_hook.mode == "enforce":
         for oid, (item_pid, payload_text) in concept_payloads.items():
-            effective_hook.check_write(
+            preflight_outcome = effective_hook.check_write(
                 vault,
                 entry_path="dream",
                 content=payload_text,
@@ -166,6 +170,7 @@ def stage(
                 proposal_id=item_pid,
                 stage_on_quarantine=False,
             )
+            enforce_outcome_allowed(preflight_outcome)
     quarantined_paths: dict[str, str] = {}
     newly_quarantined: list[str] = []
     opened: list[int] = []
@@ -191,6 +196,7 @@ def stage(
                     proposal_id=item_pid,
                     stage_on_quarantine=(effective_hook.mode == "enforce"),
                 )
+                enforce_outcome_allowed(outcome)
                 if outcome.quarantined:
                     quarantined_paths[oid] = outcome.staged_path or "quarantined"
                     if outcome.staged_path is not None and not outcome.idempotent_reuse:

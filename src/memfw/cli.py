@@ -782,20 +782,57 @@ def _candidate_error(details: dict[str, object], error: str, message: str) -> No
     raise typer.Exit(code=1)
 
 
-def _read_staged_candidate(candidate: Path) -> Candidate:
-    from .capture.lifecycle import read_candidate
+def _parse_verified_candidate(verified: dict[str, Any]) -> Candidate:
+    from .capture.lifecycle import parse_candidate_bytes
     from .capture.review import InvalidProposalIdError
 
+    verified_path = Path(str(verified["verified_path"]))
     try:
-        return read_candidate(candidate)
+        return parse_candidate_bytes(verified_path, bytes(verified["raw_bytes"]))
     except InvalidProposalIdError as exc:
         _candidate_error(
-            {"candidate": str(candidate)},
+            {"candidate": str(verified_path)},
             "invalid_proposal_id",
             f"{exc}; proposal_id must be a non-blank string, re-stage the candidate with /stage",
         )
     except (MemfwError, OSError) as exc:
-        _candidate_error({"candidate": str(candidate)}, "invalid_candidate", str(exc))
+        _candidate_error({"candidate": str(verified_path)}, "invalid_candidate", str(exc))
+
+
+def _verify_candidate_or_exit(vault_root: Path, candidate: Path) -> dict[str, Any]:
+    from .meta import HumanApprovalRequiredError, StagingError, verify_candidate_for_apply
+
+    try:
+        return verify_candidate_for_apply(vault_root, candidate)
+    except (HumanApprovalRequiredError, StagingError, ValueError) as exc:
+        msg = str(exc)
+        err_code = msg.split(":", 1)[0].strip() if ":" in msg else "candidate_refused"
+        typer.echo(
+            json.dumps(
+                {
+                    "candidate": str(candidate),
+                    "error": err_code,
+                    "status": err_code,
+                    "message": msg,
+                },
+                ensure_ascii=False,
+            )
+        )
+        raise typer.Exit(code=2) from exc
+
+
+def _mark_applied_pinned(
+    mark_fn: Callable[..., None],
+    staged: Candidate,
+    memory_id: str,
+    expected_stat: tuple[int, int],
+) -> None:
+    import inspect
+
+    if "expected_stat" in inspect.signature(mark_fn).parameters:
+        mark_fn(staged, memory_id, expected_stat=expected_stat)
+    else:
+        mark_fn(staged, memory_id)
 
 
 def _require_proposal_id(staged: Candidate, details: dict[str, object]) -> None:
@@ -830,29 +867,12 @@ def candidate_apply(
         mark_candidate_applied,
         validate_candidate_hash,
     )
-    from .meta import HumanApprovalRequiredError, StagingError, verify_candidate_for_apply
 
     repository = _repo(root, allow_pending=not dry_run)
-    try:
-        verify_candidate_for_apply(repository.root, candidate)
-    except (HumanApprovalRequiredError, StagingError, ValueError) as exc:
-        msg = str(exc)
-        err_code = msg.split(":", 1)[0].strip() if ":" in msg else "candidate_refused"
-        typer.echo(
-            json.dumps(
-                {
-                    "candidate": str(candidate),
-                    "error": err_code,
-                    "status": err_code,
-                    "message": msg,
-                },
-                ensure_ascii=False,
-            )
-        )
-        raise typer.Exit(code=2) from exc
 
     if dry_run:
-        staged = _read_staged_candidate(candidate)
+        verified = _verify_candidate_or_exit(repository.root, candidate)
+        staged = _parse_verified_candidate(verified)
         details = candidate_dict(staged)
         if staged.content_hash is None or staged.content_hash == "":
             typer.echo(
@@ -896,7 +916,9 @@ def candidate_apply(
     with repository._locked():
         if repository.pending_path.exists():
             raise typer.BadParameter("Vault has a pending transaction; run `memfw recover` first")
-        staged = _read_staged_candidate(candidate)
+        verified = _verify_candidate_or_exit(repository.root, candidate)
+        expected_stat = (int(verified["st_dev"]), int(verified["st_ino"]))
+        staged = _parse_verified_candidate(verified)
         details = candidate_dict(staged)
         if staged.content_hash is None or staged.content_hash == "":
             typer.echo(
@@ -947,7 +969,9 @@ def candidate_apply(
         recovered_id = find_applied_memory_id(repository, staged)
         if recovered_id is not None:
             try:
-                mark_candidate_applied(staged, recovered_id)
+                _mark_applied_pinned(
+                    mark_candidate_applied, staged, recovered_id, expected_stat
+                )
             except Exception as exc:
                 typer.echo(
                     json.dumps(
@@ -991,7 +1015,7 @@ def candidate_apply(
             privacy=staged.privacy,
         )
         try:
-            mark_candidate_applied(staged, document.id)
+            _mark_applied_pinned(mark_candidate_applied, staged, document.id, expected_stat)
         except Exception as exc:
             typer.echo(
                 json.dumps(
@@ -1095,11 +1119,7 @@ def candidates_review(
     dry_run: Annotated[bool, typer.Option("--dry-run")] = False,
 ) -> None:
     """List or human-review staged candidates (never grants authority)."""
-    import hashlib
     import os
-    import pwd
-    import secrets
-    import sys
 
     from .meta import (
         HumanApprovalRequiredError,
@@ -1241,50 +1261,26 @@ def candidates_review(
             reviewer=reviewer,
             candidates=planned,
         )
-        expected_hashes = {rec.candidate_id: rec.content_hash for rec in planned}
-        signer_principal: str | None = None
-        if allowed_signers is not None:
-            if approval_sig is None:
-                raise HumanApprovalRequiredError(
-                    "human_approval_signature_required: "
-                    "runtime.review.allowed_signers is configured; pass --approval-sig"
-                )
-            proof = verify_ssh_approval_signature(
-                allowed_signers,
-                principal=reviewer,
-                payload_bytes=ticket_bytes,
-                signature_path=approval_sig,
+        expected_hashes = {rec.relative_path: rec.content_hash for rec in planned}
+        if allowed_signers is None:
+            raise HumanApprovalRequiredError(
+                "allowed_signers_not_configured: runtime.review.allowed_signers must be "
+                "configured in vault.yaml; interactive TTY fallback is disabled"
             )
-            proof_kind = proof["proof_kind"]
-            signer_principal = proof["signer_principal"]
-            ticket_sha256 = proof["ticket_sha256"]
-        else:
-            if not (sys.stdin.isatty() and sys.stderr.isatty()):
-                raise HumanApprovalRequiredError(
-                    "human_identity_unverified: non-interactive sessions must configure "
-                    "runtime.review.allowed_signers and pass --approval-sig"
-                )
-            os_user = pwd.getpwuid(os.getuid()).pw_name
-            if reviewer.strip() != os_user:
-                raise HumanApprovalRequiredError(
-                    f"request_identity_override: --reviewer must match OS user {os_user!r} "
-                    "when no allowed_signers key is configured"
-                )
-            challenge = secrets.token_hex(4)
-            typer.echo(
-                f"Confirm human {review_action} decision={decision_id} candidates={len(planned)} "
-                f"as {os_user}. Type challenge '{challenge}': ",
-                err=True,
-                nl=False,
+        if approval_sig is None:
+            raise HumanApprovalRequiredError(
+                "human_approval_signature_required: "
+                "runtime.review.allowed_signers is configured; pass --approval-sig"
             )
-            reply = sys.stdin.readline().strip()
-            if not secrets.compare_digest(reply, challenge):
-                raise HumanApprovalRequiredError(
-                    "human_challenge_failed: interactive confirmation code did not match"
-                )
-            proof_kind = "interactive-tty"
-            signer_principal = os_user
-            ticket_sha256 = "sha256:" + hashlib.sha256(ticket_bytes).hexdigest()
+        proof = verify_ssh_approval_signature(
+            allowed_signers,
+            principal=reviewer,
+            payload_bytes=ticket_bytes,
+            signature_path=approval_sig,
+        )
+        proof_kind = proof["proof_kind"]
+        signer_principal = proof["signer_principal"]
+        ticket_sha256 = proof["ticket_sha256"]
 
         human_ctx = SourceContext(
             actor="human",
@@ -2272,6 +2268,8 @@ def cold_restore(
 def _check_proposal_gate(
     repository: Repository,
     *,
+    mode: Literal["off", "shadow", "enforce"],
+    context: Any,
     memory_id: str,
     operation: str,
     rationale: str,
@@ -2281,14 +2279,11 @@ def _check_proposal_gate(
     dry_run: bool,
 ) -> Any | None:
     from collections.abc import Mapping
+    from dataclasses import replace
 
-    from .meta import (
-        MetaWriteGateHook,
-        SourceContext,
-        resolve_write_gate_mode,
-    )
+    from .meta import MetaWriteGateHook
+    from .ports.write_gate import enforce_outcome_allowed
 
-    mode = resolve_write_gate_mode(repository.root)
     if mode == "off" or (dry_run and mode != "enforce"):
         return None
 
@@ -2312,7 +2307,8 @@ def _check_proposal_gate(
         if isinstance(prev_prov_raw, str) and prev_prov_raw.strip()
         else None
     )
-    ctx = SourceContext.from_env(
+    ctx = replace(
+        context,
         previous_causal=previous_causal,
         provenance=existing_provenance,
     )
@@ -2365,7 +2361,7 @@ def _check_proposal_gate(
         if isinstance(body_part, str) and body_part.strip():
             content = f"{content}\n\n{body_part}".strip()
 
-    return hook.check_write(
+    outcome = hook.check_write(
         repository.root,
         entry_path="propose",
         content=content,
@@ -2387,6 +2383,8 @@ def _check_proposal_gate(
         extra={"claimed_agent_id": agent_id} if agent_id else None,
         stage_on_quarantine=(not dry_run and mode == "enforce"),
     )
+    enforce_outcome_allowed(outcome)
+    return outcome
 
 
 @app.command("record-proposal")
@@ -2403,25 +2401,39 @@ def record_proposal(
     dry_run: Annotated[bool, typer.Option("--dry-run/--apply")] = False,
 ) -> None:
     """Append an agent proposal with a hash bound to its exact payload."""
+    from .meta import SourceContext, resolve_write_gate_mode
+
     parsed = _json_object(payload, "--payload")
     if parsed.get("memory_id") != memory_id or parsed.get("operation") != operation:
         raise typer.BadParameter("Payload memory_id/operation must match the command options")
     changes = parsed.get("changes", {})
     if not isinstance(changes, dict):
         raise typer.BadParameter("Payload changes must be a JSON object")
+
+    def _effective_identity(
+        repository: Repository,
+    ) -> tuple[Literal["off", "shadow", "enforce"], SourceContext, str]:
+        mode = resolve_write_gate_mode(repository.root)
+        ctx = SourceContext.from_env()
+        effective_agent_id = ctx.source_app if mode != "off" else agent_id
+        return mode, ctx, effective_agent_id
+
     if dry_run:
         # The same checks the real run makes, minus the append; nothing stricter.
         try:
             repository = _repo(root)
+            mode, ctx, effective_agent_id = _effective_identity(repository)
             repository.check_proposal(
                 memory_id=memory_id,
                 operation=operation,
                 changes=changes,
-                agent_id=agent_id,
+                agent_id=effective_agent_id,
                 signature=signature,
             )
             outcome = _check_proposal_gate(
                 repository,
+                mode=mode,
+                context=ctx,
                 memory_id=memory_id,
                 operation=operation,
                 rationale=rationale,
@@ -2456,15 +2468,18 @@ def record_proposal(
         return
     try:
         repository = _repo(root)
+        mode, ctx, effective_agent_id = _effective_identity(repository)
         repository.check_proposal(
             memory_id=memory_id,
             operation=operation,
             changes=changes,
-            agent_id=agent_id,
+            agent_id=effective_agent_id,
             signature=signature,
         )
         outcome = _check_proposal_gate(
             repository,
+            mode=mode,
+            context=ctx,
             memory_id=memory_id,
             operation=operation,
             rationale=rationale,
@@ -2493,7 +2508,7 @@ def record_proposal(
             operation=operation,
             changes=changes,
             rationale=rationale,
-            agent_id=agent_id,
+            agent_id=effective_agent_id,
             signature=signature,
         )
     except (MemfwError, ValueError) as exc:

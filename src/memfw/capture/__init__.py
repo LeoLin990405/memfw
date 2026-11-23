@@ -16,7 +16,11 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 from ..agents import JudgeAgent
 from ..core.models import CaptureState, EventKind
 from ..core.repository import Repository
-from ..ports.write_gate import WriteGateHook, resolve_default_write_gate_hook
+from ..ports.write_gate import (
+    WriteGateHook,
+    enforce_outcome_allowed,
+    resolve_default_write_gate_hook,
+)
 from ..storage.capture_stage import (
     CaptureCandidate,
     Decision,
@@ -560,6 +564,7 @@ class CaptureSession:
                     source_session=self.session_id,
                     stage_on_quarantine=(hook.mode == "enforce"),
                 )
+                enforce_outcome_allowed(outcome)
                 if outcome.quarantined:
                     return None
         sequence = self._sequence

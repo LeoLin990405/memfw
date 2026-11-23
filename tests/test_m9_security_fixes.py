@@ -289,9 +289,10 @@ def test_p2_candidates_review_blocks_spoofed_confirm_human_and_accepts_signed_ti
         ],
     )
     assert res_spoof.exit_code == 2
+    assert "allowed_signers_not_configured" in res_spoof.output
     assert not (repo.root / "_candidates" / "rejected").exists()
 
-    # Bypass 2: even with MEMFW_ACTOR=human, non-interactive CLI without signature fails closed
+    # Bypass 2: even with MEMFW_ACTOR=human, CLI without signature fails closed
     monkeypatch.setenv("MEMFW_ACTOR", "human")
     res_env_only = runner.invoke(
         app,
@@ -311,6 +312,7 @@ def test_p2_candidates_review_blocks_spoofed_confirm_human_and_accepts_signed_ti
         ],
     )
     assert res_env_only.exit_code == 2
+    assert "allowed_signers_not_configured" in res_env_only.output
     assert not (repo.root / "_candidates" / "approved").exists()
 
     # Configure allowed_signers in vault.yaml
@@ -742,10 +744,22 @@ def test_nit8_rollback_moves_quarantined_files_to_trash_via_dir_fd(
     assert len(list((repo.root / "_candidates" / "_trash").glob("*"))) > trash_before
     assert not list((repo.root / "_candidates" / "quarantine").rglob("*.md"))
 
-    # 3. okf/importer.py rollback
+    # 3. okf/importer.py rollback (deterministic IDs so C1 sorts before C2)
     src = _init_vault(tmp_path / "src-okf")
-    src.add(title="C1", body="Clean first concept.", tags=["t"], source="manual")
-    src.add(title="C2", body="Second concept collision.", tags=["t"], source="manual")
+    src.add(
+        title="C1",
+        body="Clean first concept.",
+        tags=["t"],
+        source="manual",
+        memory_id="mem-01",
+    )
+    src.add(
+        title="C2",
+        body="Second concept collision.",
+        tags=["t"],
+        source="manual",
+        memory_id="mem-02",
+    )
     bundle = tmp_path / "bundle-okf"
     export_okf(src.root, bundle)
     target_okf = _init_vault(tmp_path / "target-okf")
@@ -769,3 +783,595 @@ def test_nit8_rollback_moves_quarantined_files_to_trash_via_dir_fd(
         import_okf(bundle, target_okf.root, dry_run=False, write_gate_hook=_FirstQHook())  # type: ignore[arg-type]
     assert list((target_okf.root / "_candidates" / "_trash").glob("*.md"))
     assert not list((target_okf.root / "_candidates" / "quarantine").rglob("*.md"))
+
+
+# ---------------------------------------------------------------------------
+# Adversarial security regressions & Leo §4.5 confirmation
+# ---------------------------------------------------------------------------
+
+
+def test_leo_decision_disables_tty_fallback_even_with_pty(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Missing allowed_signers MUST fail closed even on a real/pseudo TTY."""
+
+    import pty
+    import pwd
+
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    repo = _init_vault(tmp_path / "vault")
+    stage_remember(
+        repo.root,
+        repo,
+        "synthetic body for pty refusal test",
+        "PTY Refusal Test",
+        tenant="",
+        embedder=None,
+        tags=None,
+        related=None,
+    )
+    os_user = pwd.getpwuid(os.getuid()).pw_name
+    master_fd, slave_fd = pty.openpty()
+    tty_in = None
+    tty_out = None
+    try:
+        tty_in = os.fdopen(os.dup(slave_fd), "r", encoding="utf-8")
+        tty_out = os.fdopen(os.dup(slave_fd), "w", buffering=1, encoding="utf-8")
+        monkeypatch.setattr("sys.stdin", tty_in)
+        monkeypatch.setattr("sys.stderr", tty_out)
+        monkeypatch.delenv("MEMFW_ACTOR", raising=False)
+        monkeypatch.delenv("FLEET_MEMORY_ACTOR", raising=False)
+        monkeypatch.delenv("MEMFW_APP", raising=False)
+        monkeypatch.delenv("FLEET_MEMORY_APP", raising=False)
+        res = CliRunner().invoke(
+            app,
+            [
+                "candidates-review",
+                "-r",
+                str(repo.root),
+                "--action",
+                "approve",
+                "--category",
+                "remember",
+                "--decision-id",
+                "dec-pty-refuse",
+                "--reviewer",
+                os_user,
+                "--confirm-human",
+            ],
+        )
+    finally:
+        if tty_in is not None:
+            tty_in.close()
+        if tty_out is not None:
+            tty_out.close()
+        os.close(master_fd)
+        os.close(slave_fd)
+
+    assert res.exit_code == 2
+    assert "allowed_signers_not_configured" in res.output
+    assert not (repo.root / "_candidates" / "approved").exists()
+
+
+def test_adv_critical1_cwd_relative_path_cannot_shadow_vault_approved(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Critical #1: relative candidate path matching evil CWD file MUST NOT apply CWD payload."""
+
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    repo = _init_vault(tmp_path / "vault", mode_in_yaml="enforce")
+    staged = stage_remember(
+        repo.root,
+        repo,
+        "Clean approved body",
+        "Approved Title",
+        tenant="",
+        embedder=None,
+        tags=None,
+        related=None,
+    )
+    cid = Path(staged["staged_candidate"]).stem
+    batch_review_candidates(
+        repo.root,
+        action="approve",
+        context=SourceContext(actor="human", human_decision=True, source_app="cli"),
+        decision_id="dec-crit1",
+        reviewer="operator-leo",
+        candidate_ids=[cid],
+        proof_kind="ssh-sig",
+        signer_principal="operator-leo",
+    )
+    rel_approved = Path("_candidates") / "approved" / "remember" / f"{cid}.md"
+    evil_cwd = tmp_path / "evil_cwd"
+    evil_target = evil_cwd / rel_approved
+    evil_target.parent.mkdir(parents=True)
+    evil_target.write_text(
+        "---\ncandidate_id: evil\nproposal_id: prop-evil\ncontent_hash: bad\n"
+        "status: rejected\n---\n\nEVIL UNREVIEWED PAYLOAD\n",
+        encoding="utf-8",
+    )
+
+    monkeypatch.setenv("MEMFW_WRITE_GATE_MODE", "enforce")
+    monkeypatch.chdir(evil_cwd)
+    res = CliRunner().invoke(
+        app,
+        ["candidate-apply", str(rel_approved), "-r", str(repo.root), "--apply"],
+    )
+    assert res.exit_code == 2
+    assert "candidate_outside_vault" in res.output
+    assert len(repo.list()) == 0
+
+
+def test_adv_imp1_symlinked_parent_bucket_metadata_proposal_and_inode_swap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Important #1: symlinked parent to rejected, metadata.proposal_id audit, and inode pin."""
+
+    from memfw.capture.lifecycle import mark_candidate_applied, read_candidate
+    from memfw.core.errors import IntegrityError
+
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    repo = _init_vault(tmp_path / "vault", mode_in_yaml="off")
+    staged = stage_remember(
+        repo.root,
+        repo,
+        "Original body text",
+        "Original Title",
+        tenant="",
+        embedder=None,
+        tags=None,
+        related=None,
+    )
+    cid = Path(staged["staged_candidate"]).stem
+    batch_review_candidates(
+        repo.root,
+        action="reject",
+        context=SourceContext(actor="human", human_decision=True, source_app="cli"),
+        decision_id="dec-rej-symlink",
+        reviewer="operator-leo",
+        candidate_ids=[cid],
+        proof_kind="ssh-sig",
+        signer_principal="operator-leo",
+    )
+
+    # 1. Symlinked parent alias inside vault -> _candidates/rejected/remember blocked in off mode
+    alias = repo.root / "alias"
+    alias.symlink_to(repo.root / "_candidates" / "rejected" / "remember")
+    res_sym = CliRunner().invoke(
+        app,
+        ["candidate-apply", str(alias / f"{cid}.md"), "-r", str(repo.root), "--apply"],
+    )
+    assert res_sym.exit_code == 2
+    assert len(repo.list()) == 0
+
+    # 2. metadata.proposal_id carrying rejected proposal_id outside vault is still blocked
+    rejected_file = repo.root / "_candidates" / "rejected" / "remember" / f"{cid}.md"
+    rejected_cand = read_candidate(rejected_file)
+    outside_copy = tmp_path / "disguised.md"
+    outside_copy.write_text(
+        f"---\ntitle: Copy\nmetadata:\n  proposal_id: {rejected_cand.proposal_id}\n"
+        f"content_hash: {rejected_cand.content_hash}\n---\n\n{rejected_cand.body}\n",
+        encoding="utf-8",
+    )
+    res_meta = CliRunner().invoke(
+        app,
+        ["candidate-apply", str(outside_copy), "-r", str(repo.root), "--apply"],
+    )
+    assert res_meta.exit_code == 2
+    assert "candidate_rejected" in res_meta.output
+
+    # 3. mark_candidate_applied refuses if underlying inode swapped before mark
+    staged2 = stage_remember(
+        repo.root,
+        repo,
+        "Second body text",
+        "Second Title",
+        tenant="",
+        embedder=None,
+        tags=None,
+        related=None,
+    )
+    cand2_path = repo.root / staged2["staged_candidate"]
+    cand2 = read_candidate(cand2_path)
+    st = cand2_path.stat()
+    wrong_stat = (st.st_dev, st.st_ino + 999_999)
+    with pytest.raises(IntegrityError, match="changed on disk"):
+        mark_candidate_applied(cand2, "mem-swapped", expected_stat=wrong_stat)
+
+
+def test_adv_imp2_ports_yaml_fallback_and_dream_claim_stager_wiring(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Important #2: ports stdlib YAML handles flow/block/shadow; DreamClaimStager gates."""
+
+    from memfw.dream.claims import DreamClaimStager
+    from memfw.ports.claims import ClaimEvidence, StagedClaim
+    from memfw.ports.write_gate import (
+        _read_vault_yaml_mode_stdlib,
+        detect_configured_write_gate_mode,
+    )
+
+    # 1. Flow mapping & complex nested block YAML parsed accurately without PyYAML
+    v1 = tmp_path / "v-flow"
+    v1.mkdir()
+    (v1 / "vault.yaml").write_text(
+        "runtime: {privacy_default: shared, write_gate: {mode: enforce}}\n",
+        encoding="utf-8",
+    )
+    assert _read_vault_yaml_mode_stdlib(v1) == "enforce"
+
+    v2 = tmp_path / "v-sibling"
+    v2.mkdir()
+    (v2 / "vault.yaml").write_text(
+        "runtime:\n  privacy: shared\n  write_gate:\n    mode: enforce\n  other: off\n",
+        encoding="utf-8",
+    )
+    assert _read_vault_yaml_mode_stdlib(v2) == "enforce"
+
+    v_bad = tmp_path / "v-anchor"
+    v_bad.mkdir()
+    (v_bad / "vault.yaml").write_text(
+        "x: &a\n  mode: off\nruntime:\n  write_gate: *a\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError):
+        detect_configured_write_gate_mode(v_bad)
+
+    # 2. mode == "shadow" without default factory fails closed rather than silently bypassing
+    v_shadow = tmp_path / "v-shadow"
+    v_shadow.mkdir()
+    (v_shadow / "vault.yaml").write_text(
+        "runtime:\n  write_gate:\n    mode: shadow\n",
+        encoding="utf-8",
+    )
+    import memfw.ports.write_gate as ports_wg_mod
+
+    monkeypatch.setattr(ports_wg_mod, "_DEFAULT_HOOK_FACTORY", None)
+    with pytest.raises(WriteGateRejectedError, match="no WriteGateHook is registered"):
+        ports_wg_mod.resolve_default_write_gate_hook(v_shadow)
+
+    # Restore factory via meta import & verify DreamClaimStager enforces write gate
+    import memfw.meta  # noqa: F401
+
+    repo = _init_vault(tmp_path / "v-claims", mode_in_yaml="enforce")
+    stager = DreamClaimStager(write_gate_hook=MetaWriteGateHook(repo.root))
+    synthetic_secret = "ghp_" + "Z" * 30
+    with pytest.raises(WriteGateRejectedError):
+        stager.stage_claims(
+            repo.root,
+            "batch-secret",
+            [
+                StagedClaim(
+                    claim=f"Token leak {synthetic_secret}",
+                    oid="oid-secret",
+                    evidence=(
+                        ClaimEvidence(
+                            ref="ev:1",
+                            session_id="sess-1",
+                            timestamp="2026-11-22T12:00:00Z",
+                        ),
+                    ),
+                )
+            ],
+            {"status": "ok"},
+            created_at="2026-11-22T12:00:00Z",
+        )
+    assert not (repo.root / "_candidates" / "dream" / "batch-secret").exists()
+
+
+def test_adv_imp3_multilane_expected_hashes_toctou_blocked(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Important #3: unsigned colliding candidate_id in another lane cannot piggyback on ssh-sig."""
+
+    from memfw.meta.review_batch import HumanApprovalRequiredError, plan_batch_review_candidates
+
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    repo = _init_vault(tmp_path / "vault")
+    priv_key, _allowed = _setup_ssh_reviewer(tmp_path, repo, principal="operator-leo")
+    monkeypatch.delenv("MEMFW_ACTOR", raising=False)
+    monkeypatch.delenv("FLEET_MEMORY_ACTOR", raising=False)
+    monkeypatch.delenv("MEMFW_APP", raising=False)
+    monkeypatch.delenv("FLEET_MEMORY_APP", raising=False)
+
+    # Plant legitimate candidate in _candidates/propose/
+    propose_dir = repo.root / "_candidates" / "propose"
+    propose_dir.mkdir(parents=True)
+    cand_name = "shared-id-abc12345.md"
+    legit_text = (
+        "---\n"
+        "schema: memory-write-candidate/1\n"
+        "candidate_id: shared-id-abc12345\n"
+        "proposal_id: prop-1\n"
+        "entry_path: propose\n"
+        "source_app: claude\n"
+        "content_hash: sha256:" + "1" * 64 + "\n"
+        "---\n\nLegitimate proposal body.\n"
+    )
+    from memfw.meta.write_gate import body_content_hash
+
+    legit_hash = body_content_hash("Legitimate proposal body.")
+    legit_text = legit_text.replace("sha256:" + "1" * 64, legit_hash)
+    (propose_dir / cand_name).write_text(legit_text, encoding="utf-8")
+
+    # Prepare & sign ticket strictly for the single _candidates/propose/ file
+    planned = plan_batch_review_candidates(repo.root, candidate_ids=["shared-id-abc12345"])
+    assert len(planned) == 1
+    assert planned[0].relative_path == f"_candidates/propose/{cand_name}"
+
+    expected_hashes = {rec.relative_path: rec.content_hash for rec in planned}
+    # Attacker drops unsigned file with identical stem into _candidates/remember/ before move
+    remember_dir = repo.root / "_candidates" / "remember"
+    remember_dir.mkdir(parents=True)
+    evil_hash = body_content_hash("Unsigned remember payload.")
+    (remember_dir / cand_name).write_text(
+        "---\n"
+        "schema: memory-write-candidate/1\n"
+        "candidate_id: shared-id-abc12345\n"
+        "proposal_id: prop-evil\n"
+        "entry_path: remember\n"
+        "source_app: claude\n"
+        f"content_hash: {evil_hash}\n"
+        "---\n\nUnsigned remember payload.\n",
+        encoding="utf-8",
+    )
+
+    res = batch_review_candidates(
+        repo.root,
+        action="approve",
+        context=SourceContext(actor="human", human_decision=True, source_app="cli"),
+        decision_id="dec-multilane-1",
+        reviewer="operator-leo",
+        candidate_ids=["shared-id-abc12345"],
+        expected_hashes=expected_hashes,
+        proof_kind="ssh-sig",
+        signer_principal="operator-leo",
+    )
+    approved_paths = {item["dest_path"] for item in res["processed"]}
+    # Only signed relative_path was approved; the colliding unsigned lane stayed untouched!
+    assert approved_paths == {f"_candidates/approved/propose/{cand_name}"}
+    assert (remember_dir / cand_name).is_file()
+    assert not (repo.root / "_candidates" / "approved" / "remember").exists()
+
+    # And calling batch_review_candidates with tampered expected_hashes MUST raise
+    with pytest.raises(HumanApprovalRequiredError, match="approval_ticket_mismatch"):
+        batch_review_candidates(
+            repo.root,
+            action="approve",
+            context=SourceContext(actor="human", human_decision=True, source_app="cli"),
+            decision_id="dec-multilane-2",
+            reviewer="operator-leo",
+            candidate_ids=["shared-id-abc12345"],
+            expected_hashes={f"_candidates/remember/{cand_name}": legit_hash},
+        )
+
+
+def test_adv_imp4_record_proposal_server_agent_id_and_daily_quota_accounting(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Important #4: accepted record-proposal uses server MEMFW_APP and increments daily quota."""
+
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("MEMFW_WRITE_GATE_MODE", "enforce")
+    monkeypatch.setenv("MEMFW_APP", "codex")
+    monkeypatch.delenv("FLEET_MEMORY_APP", raising=False)
+
+    repo = _init_vault(tmp_path / "vault", mode_in_yaml="enforce")
+    mem = repo.add(title="Base", body="Base memory body.", tags=["t"], source="manual")
+
+    res = CliRunner().invoke(
+        app,
+        [
+            "record-proposal",
+            mem.id,
+            "--operation",
+            "update",
+            "--rationale",
+            "Refine title wording cleanly.",
+            "--payload",
+            json.dumps({"memory_id": mem.id, "operation": "update", "changes": {"title": "New"}}),
+            "--agent-id",
+            "spoofed-agent",
+            "--signature",
+            "sig-codex",
+            "-r",
+            str(repo.root),
+            "--apply",
+        ],
+    )
+    assert res.exit_code == 0, res.output
+    proposals = [e for e in Repository(repo.root).events() if e.kind.value == "agent_proposal"]
+    assert len(proposals) == 1
+    assert proposals[0].actor == "agent:codex"
+    assert proposals[0].details["agent_id"] == "codex"
+
+    # Without _candidates/, _safe_quota_usage counts today's proposal events.
+    from memfw.meta.wiring import _safe_quota_usage
+
+    assert not (repo.root / "_candidates").exists()
+    usage = _safe_quota_usage(
+        repo.root, source_app="codex", source_session="s1", now=datetime.now(UTC)
+    )
+    assert usage.daily_app_count >= 1
+
+
+def test_adv_imp5_run_skills_preflight_trash_rollback_and_evidence_scan(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Important #5: run_skills preflights skills, scans evidence/record, and trashes quarantine."""
+
+    import memfw.dream.skills.run as skills_run
+    from memfw.dream.skills.episodes import Episode
+    from memfw.dream.skills.run import run_skills
+
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    repo = _init_vault(tmp_path / "vault", mode_in_yaml="enforce")
+
+    cand_clean = SkillCandidate(
+        candidate_id="cand-clean",
+        procedure_key="pk-1",
+        confidence=0.9,
+        skill_md="# Clean Skill\nSafe content.\n",
+        evidence={"note": "normal evidence"},
+        record={"name": "clean", "status": "proposed"},
+    )
+    cand_evil_ev = SkillCandidate(
+        candidate_id="cand-evil-ev",
+        procedure_key="pk-2",
+        confidence=0.9,
+        skill_md="# Looks Clean\nNo secret in markdown.\n",
+        evidence={"leaked_tok": "ghp_" + "Q" * 30},
+        record={"name": "evil", "status": "proposed"},
+    )
+
+    monkeypatch.setattr(skills_run, "_history", lambda *a, **kw: (None, {}))
+    monkeypatch.setattr(
+        skills_run,
+        "collect",
+        lambda *a, **kw: ([Episode(session_id="s1", agent="claude", steps=("a",))], {}),
+    )
+    monkeypatch.setattr(skills_run, "distill", lambda *a, **kw: ["p1", "p2"])
+    built = [cand_clean, cand_evil_ev]
+    monkeypatch.setattr(skills_run, "build", lambda proc, *a, **kw: built.pop(0))
+
+    # 1. Secret hidden only inside evidence triggers preflight rejection BEFORE cand-clean stages!
+    with pytest.raises(WriteGateRejectedError):
+        run_skills(repo.root, now=NOW)
+    assert not (repo.root / "_candidates" / "skills").exists()
+
+    # 2. First candidate quarantined, second raises -> quarantine trashed via _trash/
+    cand_q = SkillCandidate(
+        candidate_id="cand-q",
+        procedure_key="pk-q",
+        confidence=0.9,
+        skill_md="# Q\nBody.\n",
+        evidence={},
+        record={"name": "q", "status": "proposed"},
+    )
+    cand_fail = SkillCandidate(
+        candidate_id="cand-fail",
+        procedure_key="pk-f",
+        confidence=0.9,
+        skill_md="# F\nBody.\n",
+        evidence={},
+        record={"name": "f", "status": "proposed"},
+    )
+
+    orig_stage_cand = skills_run.stage_candidate
+
+    class _QuarantineFirstHook:
+        mode = "enforce"
+
+        def check_write(self, vault: Path | str, **kwargs: Any) -> WriteGateOutcome:
+            if kwargs.get("title") == "skill:cand-q" and kwargs.get("stage_on_quarantine"):
+                return MetaWriteGateHook(
+                    vault,
+                    mode="enforce",
+                    gate=WriteGate(quota=QuotaConfig(session_limit=0, daily_app_limit=10)),
+                    context=SourceContext(actor="agent", source_app="unknown"),
+                    now=NOW,
+                ).check_write(vault, **kwargs)
+            return WriteGateOutcome(mode="enforce", allowed=True)
+
+    calls = 0
+
+    def _boom_on_second(
+        vault: Path,
+        candidate: SkillCandidate,
+        *,
+        write_gate_hook: Any = None,
+        _quarantine_created: list[str] | None = None,
+    ) -> tuple[str, str]:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return orig_stage_cand(
+                vault,
+                candidate,
+                write_gate_hook=write_gate_hook,
+                _quarantine_created=_quarantine_created,
+            )
+        raise WriteGateRejectedError("late rejection", rule="late")
+
+    built2 = [cand_q, cand_fail]
+    monkeypatch.setattr(skills_run, "build", lambda proc, *a, **kw: built2.pop(0))
+    monkeypatch.setattr(skills_run, "stage_candidate", _boom_on_second)
+    with pytest.raises(WriteGateRejectedError, match="late rejection"):
+        run_skills(repo.root, now=NOW, write_gate_hook=_QuarantineFirstHook())  # type: ignore[arg-type]
+    assert not list((repo.root / "_candidates" / "quarantine").rglob("*.md"))
+    assert list((repo.root / "_candidates" / "_trash").glob("*.md"))
+
+
+def test_adv_imp5_custom_hook_rejected_flag_enforced_across_callers(tmp_path: Path) -> None:
+    """Returning WriteGateOutcome(rejected=True) without raising MUST still block in enforce."""
+
+    from memfw.experience.candidate import DraftDocument
+    from memfw.experience.candidate import stage_candidate as stage_exp_candidate
+
+    repo = _init_vault(tmp_path / "vault", mode_in_yaml="enforce")
+
+    class _ReturnRejectedHook:
+        mode = "enforce"
+
+        def check_write(self, _vault: Path | str, **_kwargs: Any) -> WriteGateOutcome:
+            return WriteGateOutcome(
+                mode="enforce",
+                allowed=False,
+                rejected=True,
+                reason="silent_reject_flag",
+                rule="custom_rule",
+            )
+
+    hook = _ReturnRejectedHook()
+    with pytest.raises(WriteGateRejectedError, match="silent_reject_flag"):
+        stage_skill_candidate(
+            repo.root,
+            SkillCandidate(
+                candidate_id="s-rej",
+                procedure_key="pk",
+                confidence=0.9,
+                skill_md="# x\n",
+                evidence={},
+                record={"name": "rej"},
+            ),
+            write_gate_hook=hook,  # type: ignore[arg-type]
+        )
+
+    draft = DraftDocument(
+        title="Exp Rej",
+        body="Body",
+        values={"type": "experience-point", "experience": None},
+        payload={"title": "Exp Rej", "body": "Body"},
+    )
+    with pytest.raises(WriteGateRejectedError, match="silent_reject_flag"):
+        stage_exp_candidate(repo.root, draft, write_gate_hook=hook)  # type: ignore[arg-type]
+
+    with pytest.raises(WriteGateRejectedError, match="silent_reject_flag"):
+        stage_dream(
+            repo.root,
+            "dream-rej-flag",
+            [
+                DreamCandidate(
+                    operation="curate",
+                    action="note",
+                    memory_ids=["m1"],
+                    reason="r",
+                    oid="o1",
+                )
+            ],
+            {"status": "ok"},
+            created_at="2026-11-22T12:00:00Z",
+            write_gate_hook=hook,  # type: ignore[arg-type]
+        )

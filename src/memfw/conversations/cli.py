@@ -274,6 +274,7 @@ def worker(
 
     from memfw.dream.claims import DreamClaimStager, DreamClaimVerifier
     from memfw.dream.run import load_judge
+    from memfw.meta import MetaWriteGateHook
 
     try:
         # No --backend: the one vault.yaml names (gated on conversations.cloud).
@@ -290,7 +291,7 @@ def worker(
             ingest=ingest,
             judge=load_judge(judge),
             verifier=DreamClaimVerifier(),
-            stager=DreamClaimStager(),
+            stager=DreamClaimStager(write_gate_hook=MetaWriteGateHook(root)),
             max_sessions=max_sessions,
             max_tokens=max_tokens,
             max_seconds=max_seconds,

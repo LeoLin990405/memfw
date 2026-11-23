@@ -330,6 +330,16 @@ def _read_regular_file_nofollow(path: Path, *, max_bytes: int = 1_048_576, what:
         os.close(fd)
 
 
+def _refuse_symlink_ancestors(base: Path, rel_parts: tuple[str, ...], *, what: str) -> None:
+    """Reject any symlink along ``base / rel_parts`` using lstat on each segment."""
+
+    cursor = base
+    for part in rel_parts:
+        cursor = cursor / part
+        if cursor.is_symlink():
+            raise StagingError(f"{what} must not traverse a symlink ({part})")
+
+
 def resolve_review_allowed_signers(vault: Path | str) -> Path | None:
     """Read ``runtime.review.allowed_signers`` strictly from ``vault.yaml`` (no overrides)."""
 
@@ -364,8 +374,36 @@ def resolve_review_allowed_signers(vault: Path | str) -> Path | None:
     raw_path = Path(raw_signers.strip()).expanduser()
     signers_path = raw_path if raw_path.is_absolute() else (vault_root / raw_path)
     candidates_dir = vault_root / CANDIDATES_DIR
-    if _inside_directory(signers_path, candidates_dir):
+    resolved_candidates = candidates_dir.resolve()
+    try:
+        signers_path.relative_to(candidates_dir)
+        in_cand_unresolved = True
+    except ValueError:
+        in_cand_unresolved = False
+    if (
+        in_cand_unresolved
+        or _inside_directory(signers_path, candidates_dir)
+        or _inside_directory(signers_path.resolve(), resolved_candidates)
+    ):
         raise StagingError("allowed_signers must not reside inside _candidates/")
+
+    if not raw_path.is_absolute():
+        _refuse_symlink_ancestors(vault_root, raw_path.parts, what="allowed_signers")
+    else:
+        for base in (vault_root, vault_root.resolve()):
+            try:
+                rel = signers_path.relative_to(base)
+            except ValueError:
+                continue
+            _refuse_symlink_ancestors(base, rel.parts, what="allowed_signers")
+    # Also ensure an outside parent directory itself is not a direct symlink redirecting into vault.
+    if signers_path.parent.is_symlink():
+        resolved_parent = signers_path.parent.resolve()
+        if _inside_directory(resolved_parent, resolved_candidates) or _inside_directory(
+            resolved_parent, vault_root.resolve()
+        ):
+            raise StagingError("allowed_signers parent must not be a symlink into vault")
+
     # Verify readability, regular file, non-symlink
     _read_regular_file_nofollow(signers_path, what="allowed_signers")
     return signers_path
@@ -427,10 +465,11 @@ def build_approval_ticket_payload(
             {
                 "candidate_id": rec.candidate_id,
                 "content_hash": rec.content_hash,
+                "relative_path": rec.relative_path,
             }
             for rec in candidates
         ),
-        key=lambda item: (item["candidate_id"], item["content_hash"]),
+        key=lambda item: (item["candidate_id"], item["relative_path"], item["content_hash"]),
     )
     ticket = {
         "action": action,
@@ -593,10 +632,12 @@ def batch_review_candidates(
             if id_filter:
                 matched = [rec for rec in matched if rec.candidate_id in id_filter]
             if expected_hashes is not None:
-                matched = [rec for rec in matched if rec.candidate_id in expected_hashes]
-                by_id = {rec.candidate_id: rec.content_hash for rec in matched}
-                if set(by_id) != set(expected_hashes) or any(
-                    by_id[cid] != expected_hashes[cid] for cid in expected_hashes
+                matched = [rec for rec in matched if rec.relative_path in expected_hashes]
+                by_rel = {rec.relative_path: rec.content_hash for rec in matched}
+                if (
+                    len(matched) != len(expected_hashes)
+                    or set(by_rel) != set(expected_hashes)
+                    or any(by_rel[rel] != expected_hashes[rel] for rel in expected_hashes)
                 ):
                     raise HumanApprovalRequiredError(
                         "approval_ticket_mismatch: candidates changed after ticket preparation"
@@ -723,6 +764,40 @@ def batch_review_candidates(
         os.close(cand_fd)
 
 
+def _read_regular_file_nofollow_with_stat(
+    path: Path, *, max_bytes: int = 10_485_760, what: str
+) -> tuple[bytes, int, int]:
+    """Open and read a regular non-symlink file via ``O_NOFOLLOW`` with ``(st_dev, st_ino)``."""
+
+    try:
+        fd = os.open(path, os.O_RDONLY | _O_NOFOLLOW)
+    except FileNotFoundError as exc:
+        raise StagingError(f"{what} does not exist: {path}") from exc
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise StagingError(f"{what} must not be a symlink: {path}") from None
+        raise StagingError(f"cannot open {what}: {exc.strerror}") from exc
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise StagingError(f"{what} must be a regular file: {path}")
+        if info.st_size > max_bytes:
+            raise StagingError(f"{what} exceeds {max_bytes} bytes")
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            chunk = os.read(fd, 65_536)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_bytes:
+                raise StagingError(f"{what} exceeds {max_bytes} bytes")
+            chunks.append(chunk)
+        return b"".join(chunks), info.st_dev, info.st_ino
+    finally:
+        os.close(fd)
+
+
 def verify_candidate_for_apply(
     vault: Path | str,
     candidate_path: Path | str,
@@ -736,31 +811,39 @@ def verify_candidate_for_apply(
     effective_mode = resolve_write_gate_mode(vault_root, mode=mode)
 
     raw_cand = Path(candidate_path).expanduser()
-    cand_abs = raw_cand if raw_cand.is_absolute() else (Path.cwd() / raw_cand)
-    if not raw_cand.is_absolute():
-        try:
-            cand_abs.relative_to(vault_root)
-        except ValueError:
-            vault_rel = vault_root / raw_cand
-            if vault_rel.is_symlink() or vault_rel.exists():
-                cand_abs = vault_rel
+    if raw_cand.is_absolute():
+        cand_abs = raw_cand
+    else:
+        cwd_cand = Path.cwd() / raw_cand
+        vault_rel = vault_root / raw_cand
+        # Never verify one target and later apply another: prefer existing CWD path when present.
+        if cwd_cand.is_symlink() or cwd_cand.exists():
+            cand_abs = cwd_cand
+        elif vault_rel.is_symlink() or vault_rel.exists():
+            cand_abs = vault_rel
+        else:
+            cand_abs = cwd_cand
 
     if cand_abs.is_symlink():
         raise StagingError("candidate_symlink: candidate must not be a symlink")
 
-    # Check symlink components from vault_root down when inside vault_root.
     candidates_base = vault_root / CANDIDATES_DIR
     if candidates_base.is_symlink():
         raise StagingError("candidate_outside_vault: _candidates must not be a symlink")
 
+    # Check unresolved path against vault_root or resolved_vault (catch symlinked parents).
+    vault_rel_base: Path | None = None
     rel_parts: tuple[str, ...] | None = None
-    try:
-        rel_parts = cand_abs.relative_to(vault_root).parts
-    except ValueError:
+    for base in (vault_root, resolved_vault):
         try:
-            rel_parts = cand_abs.resolve().relative_to(resolved_vault).parts
+            rel_parts = cand_abs.relative_to(base).parts
+            vault_rel_base = base
+            break
         except ValueError:
-            rel_parts = None
+            continue
+
+    if vault_rel_base is not None and rel_parts is not None:
+        _refuse_symlink_ancestors(vault_rel_base, rel_parts, what="candidate")
 
     inside_candidates = bool(
         rel_parts is not None and len(rel_parts) >= 3 and rel_parts[0] == CANDIDATES_DIR
@@ -770,16 +853,20 @@ def verify_candidate_for_apply(
             "candidate_outside_vault: candidate file must reside inside <vault>/_candidates/"
         )
 
-    if inside_candidates and rel_parts is not None:
-        # Walk ancestor parts under vault_root via lstat to catch symlinks before openat.
-        cursor = vault_root
-        for part in rel_parts:
-            cursor = cursor / part
-            if cursor.is_symlink():
-                raise StagingError(f"candidate_symlink: symlink component not allowed ({part})")
+    # Also resolve target path to detect symlinked outside parents landing inside _candidates/.
+    resolved_bucket = ""
+    resolved_rel_posix = ""
+    try:
+        resolved_rel_parts = cand_abs.resolve().relative_to(resolved_vault).parts
+    except ValueError:
+        resolved_rel_parts = ()
+    if len(resolved_rel_parts) >= 3 and resolved_rel_parts[0] == CANDIDATES_DIR:
+        resolved_bucket = resolved_rel_parts[1]
+        resolved_rel_posix = Path(*resolved_rel_parts).as_posix()
+
+    if inside_candidates and rel_parts is not None and vault_rel_base is not None:
         bucket = rel_parts[1]
-        # Open via O_NOFOLLOW dir_fd chain and read exact bytes.
-        parent_fd = _open_dir_chain(vault_root, rel_parts[:-1], create=False)
+        parent_fd = _open_dir_chain(vault_rel_base, rel_parts[:-1], create=False)
         try:
             raw_fd: int | None = None
             try:
@@ -798,6 +885,8 @@ def verify_candidate_for_apply(
                 info = os.fstat(raw_fd)
                 if not stat.S_ISREG(info.st_mode):
                     raise StagingError("candidate_not_regular: candidate must be a regular file")
+                st_dev = info.st_dev
+                st_ino = info.st_ino
                 owned_fd = raw_fd
                 raw_fd = None
                 with os.fdopen(owned_fd, "rb") as handle:
@@ -809,26 +898,31 @@ def verify_candidate_for_apply(
             os.close(parent_fd)
         rel_posix = Path(*rel_parts).as_posix()
         cand_stem = Path(rel_parts[-1]).stem
+        verified_abs = vault_rel_base.joinpath(*rel_parts)
     else:
-        raw_bytes = _read_regular_file_nofollow(cand_abs, what="candidate")
+        raw_bytes, st_dev, st_ino = _read_regular_file_nofollow_with_stat(
+            cand_abs, what="candidate"
+        )
         parts_any = cand_abs.parts
         bucket = ""
         if CANDIDATES_DIR in parts_any:
             idx = parts_any.index(CANDIDATES_DIR)
             if len(parts_any) > idx + 1:
                 bucket = parts_any[idx + 1]
-        rel_posix = str(cand_abs)
+        rel_posix = resolved_rel_posix or str(cand_abs)
         cand_stem = cand_abs.stem
+        verified_abs = cand_abs
 
-    if bucket == REJECTED_DIR:
+    effective_bucket = resolved_bucket or bucket
+    if bucket == REJECTED_DIR or effective_bucket == REJECTED_DIR:
         raise HumanApprovalRequiredError(
             "candidate_rejected: candidate is in _candidates/rejected/"
         )
-    if bucket == QUARANTINE_DIR:
+    if bucket == QUARANTINE_DIR or effective_bucket == QUARANTINE_DIR:
         raise HumanApprovalRequiredError(
             "candidate_quarantined: candidate is in _candidates/quarantine/"
         )
-    if bucket == TRASH_DIR:
+    if bucket == TRASH_DIR or effective_bucket == TRASH_DIR:
         raise HumanApprovalRequiredError("candidate_trashed: candidate is in _candidates/_trash/")
 
     try:
@@ -837,6 +931,7 @@ def verify_candidate_for_apply(
         raise StagingError("invalid_candidate: non-UTF-8 bytes") from exc
 
     fm: dict[str, Any] = {}
+    fm_meta: dict[str, Any] = {}
     actual_hash = ""
     if text.startswith("---\n"):
         pieces = text.split("---\n", 2)
@@ -847,25 +942,37 @@ def verify_candidate_for_apply(
                 raise StagingError("invalid_candidate: malformed frontmatter YAML") from exc
             if isinstance(parsed, Mapping):
                 fm = dict(parsed)
+                raw_meta = fm.get("metadata")
+                if isinstance(raw_meta, Mapping):
+                    fm_meta = dict(raw_meta)
             body = pieces[2][1:] if pieces[2].startswith("\n") else pieces[2]
             body = body[:-1] if body.endswith("\n") else body
             actual_hash = body_content_hash(body)
 
     if (
         fm.get("quarantined") is True
+        or fm_meta.get("quarantined") is True
         or bool(fm.get("quarantine_reasons"))
+        or bool(fm_meta.get("quarantine_reasons"))
         or str(fm.get("lifecycle") or "").strip().lower() == "quarantined"
+        or str(fm_meta.get("lifecycle") or "").strip().lower() == "quarantined"
         or str(fm.get("status") or "").strip().lower() in {"rejected", "quarantined"}
+        or str(fm_meta.get("status") or "").strip().lower() in {"rejected", "quarantined"}
     ):
         raise HumanApprovalRequiredError(
             "candidate_quarantined_or_rejected: frontmatter indicates quarantined or rejected state"
         )
 
-    cand_id = str(fm.get("candidate_id") or "").strip() or cand_stem
-    fm_proposal_id = str(fm.get("proposal_id") or "").strip() or None
+    raw_cand_id = fm["candidate_id"] if "candidate_id" in fm else fm_meta.get("candidate_id")
+    cand_id = str(raw_cand_id or "").strip() or cand_stem
+    raw_prop_id = fm["proposal_id"] if "proposal_id" in fm else fm_meta.get("proposal_id")
+    fm_proposal_id = (
+        raw_prop_id.strip() if isinstance(raw_prop_id, str) and raw_prop_id.strip() else None
+    )
 
     audit_rows = read_review_audit(vault_root)
     latest_for_cand: dict[str, Any] | None = None
+    latest_for_stem: dict[str, Any] | None = None
     latest_for_prop: dict[str, Any] | None = None
     matching_approve: dict[str, Any] | None = None
     for row in audit_rows:
@@ -873,6 +980,8 @@ def verify_candidate_for_apply(
         row_pid = str(row.get("proposal_id") or "").strip() or None
         if row_cid == cand_id:
             latest_for_cand = row
+        if row_cid == cand_stem:
+            latest_for_stem = row
         if fm_proposal_id is not None and row_pid == fm_proposal_id:
             latest_for_prop = row
         if row.get("dest_path") == rel_posix:
@@ -885,12 +994,16 @@ def verify_candidate_for_apply(
         raise HumanApprovalRequiredError(
             f"candidate_rejected: candidate {cand_id!r} was rejected by review-audit.jsonl"
         )
+    if latest_for_stem is not None and latest_for_stem.get("action") == "reject":
+        raise HumanApprovalRequiredError(
+            f"candidate_rejected: candidate {cand_stem!r} was rejected by review-audit.jsonl"
+        )
     if latest_for_prop is not None and latest_for_prop.get("action") == "reject":
         raise HumanApprovalRequiredError(
             f"candidate_rejected: proposal {fm_proposal_id!r} was rejected by review-audit.jsonl"
         )
 
-    if bucket == APPROVED_DIR or effective_mode == "enforce":
+    if effective_bucket == APPROVED_DIR or effective_mode == "enforce":
         if not inside_candidates or bucket != APPROVED_DIR:
             raise HumanApprovalRequiredError(
                 "candidate_unreviewed: enforce mode requires candidate in _candidates/approved/"
@@ -902,7 +1015,8 @@ def verify_candidate_for_apply(
                 "missing_approval_audit: approved candidate lacks human approve audit record"
             )
         audit_hash = str(matching_approve.get("content_hash") or "").strip()
-        fm_hash = str(fm.get("content_hash") or "").strip()
+        fm_hash_val = fm["content_hash"] if "content_hash" in fm else fm_meta.get("content_hash")
+        fm_hash = str(fm_hash_val or "").strip()
         if not actual_hash or not audit_hash or audit_hash != actual_hash or fm_hash != actual_hash:
             raise HumanApprovalRequiredError(
                 "approval_hash_mismatch: content_hash does not match approved review-audit entry"
@@ -916,6 +1030,10 @@ def verify_candidate_for_apply(
             "status": "approved",
             "mode": effective_mode,
             "relative_path": rel_posix,
+            "verified_path": str(verified_abs),
+            "raw_bytes": raw_bytes,
+            "st_dev": st_dev,
+            "st_ino": st_ino,
             "decision_id": matching_approve["decision_id"],
             "reviewer": matching_approve.get("reviewer"),
         }
@@ -924,6 +1042,10 @@ def verify_candidate_for_apply(
         "status": "unreviewed_off_or_shadow",
         "mode": effective_mode,
         "relative_path": rel_posix,
+        "verified_path": str(verified_abs),
+        "raw_bytes": raw_bytes,
+        "st_dev": st_dev,
+        "st_ino": st_ino,
     }
 
 

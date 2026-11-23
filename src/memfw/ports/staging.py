@@ -20,7 +20,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from .types import DerivedView, IngestItem, StageResult, check_name
-from .write_gate import WriteGateHook, resolve_default_write_gate_hook
+from .write_gate import WriteGateHook, enforce_outcome_allowed, resolve_default_write_gate_hook
 
 CANDIDATES_DIR = "_candidates"
 TRASH_DIR = "_trash"
@@ -110,23 +110,35 @@ def _open_dir_nofollow(parent_fd: int, name: str, *, create: bool = False) -> in
 def trash_staged_file(vault: Path | str, target: Path | str) -> Path | None:
     """Safely move a staged file inside ``_candidates/`` to ``_candidates/_trash/``."""
 
-    vault_root = Path(vault).expanduser().resolve()
+    vault_dir = Path(vault).expanduser()
+    resolved_vault = vault_dir.resolve()
     raw_target = Path(target).expanduser()
-    candidate_path = raw_target if raw_target.is_absolute() else (vault_root / raw_target)
+    candidate_path = raw_target if raw_target.is_absolute() else (vault_dir / raw_target)
+    if candidate_path.is_symlink():
+        return None
     try:
-        rel = candidate_path.relative_to(vault_root)
+        rel = candidate_path.relative_to(vault_dir)
     except ValueError:
         try:
-            rel = candidate_path.resolve().relative_to(vault_root)
+            rel = candidate_path.relative_to(resolved_vault)
         except ValueError:
-            return None
+            try:
+                rel = candidate_path.resolve().relative_to(resolved_vault)
+            except ValueError:
+                return None
     parts = rel.parts
     if len(parts) < 3 or parts[0] != CANDIDATES_DIR:
         return None
 
+    cursor = vault_dir
+    for part in parts:
+        cursor = cursor / part
+        if cursor.is_symlink():
+            return None
+
     opened: list[int] = []
     try:
-        root_fd = os.open(vault_root, _DIR_FLAGS & ~getattr(os, "O_NOFOLLOW", 0))
+        root_fd = os.open(resolved_vault, _DIR_FLAGS & ~getattr(os, "O_NOFOLLOW", 0))
         opened.append(root_fd)
         cand_fd = _open_dir_nofollow(root_fd, CANDIDATES_DIR, create=False)
         opened.append(cand_fd)
@@ -174,7 +186,7 @@ def run_write_gate_for_items(
     if hook.mode == "enforce":
         for identifier, item in prepared:
             extra_meta = {"item_metadata": dict(item.metadata)} if item.metadata else None
-            hook.check_write(
+            preflight = hook.check_write(
                 vault,
                 entry_path="candidates",
                 content=item.body,
@@ -184,6 +196,7 @@ def run_write_gate_for_items(
                 extra=extra_meta,
                 stage_on_quarantine=False,
             )
+            enforce_outcome_allowed(preflight)
 
     quarantined_ids: set[str] = set()
     quarantined_paths: list[Path] = []
@@ -201,6 +214,8 @@ def run_write_gate_for_items(
                 extra=extra_meta,
                 stage_on_quarantine=(hook.mode == "enforce"),
             )
+            if hook.mode == "enforce":
+                enforce_outcome_allowed(outcome)
             if outcome.quarantined:
                 quarantined_ids.add(identifier)
                 if outcome.staged_path and not outcome.idempotent_reuse:

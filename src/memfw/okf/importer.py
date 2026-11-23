@@ -45,6 +45,7 @@ from memfw.ports.staging import trash_staged_file
 from memfw.ports.write_gate import (
     WriteGateHook,
     WriteGateRejectedError,
+    enforce_outcome_allowed,
     resolve_default_write_gate_hook,
 )
 from memfw.storage.candidate_files import (
@@ -668,7 +669,7 @@ def import_okf(
     if effective_hook is not None and effective_hook.mode == "enforce":
         try:
             for plan in planned:
-                effective_hook.check_write(
+                preflight_outcome = effective_hook.check_write(
                     vault_root,
                     entry_path="import",
                     content=plan.body,
@@ -681,6 +682,7 @@ def import_okf(
                     extra=plan.extra or None,
                     stage_on_quarantine=False,
                 )
+                enforce_outcome_allowed(preflight_outcome)
         except WriteGateRejectedError as exc:
             raise OkfImportError("bundle refused: write gate rejected", [str(exc)]) from exc
 
@@ -706,6 +708,7 @@ def import_okf(
                         extra=plan.extra or None,
                         stage_on_quarantine=(effective_hook.mode == "enforce"),
                     )
+                    enforce_outcome_allowed(outcome)
                 except WriteGateRejectedError as exc:
                     raise OkfImportError(
                         "bundle refused: write gate rejected", [str(exc)]
