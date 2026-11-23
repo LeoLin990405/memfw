@@ -3,15 +3,22 @@
 from __future__ import annotations
 
 from .review_batch import (
+    APPROVAL_SIG_NAMESPACE,
+    APPROVAL_TICKET_SCHEMA,
     APPROVED_DIR,
     AUDIT_SCHEMA,
     REJECTED_DIR,
     REVIEW_AUDIT_FILENAME,
     HumanApprovalRequiredError,
     batch_review_candidates,
+    build_approval_ticket_payload,
     list_batch_candidates,
+    plan_batch_review_candidates,
     read_review_audit,
     require_human_reviewer,
+    resolve_review_allowed_signers,
+    verify_candidate_for_apply,
+    verify_ssh_approval_signature,
 )
 from .staging import (
     CANDIDATES_DIR,
@@ -111,6 +118,8 @@ __all__ = [
     "render_candidate_body",
     "render_candidate_markdown",
     "stage_write",
+    "APPROVAL_SIG_NAMESPACE",
+    "APPROVAL_TICKET_SCHEMA",
     "APPROVED_DIR",
     "AUDIT_SCHEMA",
     "HumanApprovalRequiredError",
@@ -121,11 +130,16 @@ __all__ = [
     "WIRED_ENTRY_PATHS",
     "append_shadow_event",
     "batch_review_candidates",
+    "build_approval_ticket_payload",
     "list_batch_candidates",
     "parse_write_gate_mode",
+    "plan_batch_review_candidates",
     "read_review_audit",
     "require_human_reviewer",
+    "resolve_review_allowed_signers",
     "resolve_write_gate_mode",
     "shadow_log_path",
     "stage_conversation_links",
+    "verify_candidate_for_apply",
+    "verify_ssh_approval_signature",
 ]

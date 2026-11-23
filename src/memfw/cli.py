@@ -8,7 +8,7 @@ import time
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Annotated, Any, NoReturn
+from typing import Annotated, Any, Literal, NoReturn
 
 import typer
 
@@ -830,8 +830,27 @@ def candidate_apply(
         mark_candidate_applied,
         validate_candidate_hash,
     )
+    from .meta import HumanApprovalRequiredError, StagingError, verify_candidate_for_apply
 
     repository = _repo(root, allow_pending=not dry_run)
+    try:
+        verify_candidate_for_apply(repository.root, candidate)
+    except (HumanApprovalRequiredError, StagingError, ValueError) as exc:
+        msg = str(exc)
+        err_code = msg.split(":", 1)[0].strip() if ":" in msg else "candidate_refused"
+        typer.echo(
+            json.dumps(
+                {
+                    "candidate": str(candidate),
+                    "error": err_code,
+                    "status": err_code,
+                    "message": msg,
+                },
+                ensure_ascii=False,
+            )
+        )
+        raise typer.Exit(code=2) from exc
+
     if dry_run:
         staged = _read_staged_candidate(candidate)
         details = candidate_dict(staged)
@@ -1044,8 +1063,15 @@ def candidates_expire(
 def candidates_review(
     root: Annotated[Path, typer.Option("--root", "-r")] = Path("."),
     action: Annotated[
-        str, typer.Option("--action", help="list | approve | reject")
+        str, typer.Option("--action", help="list | prepare-ticket | approve | reject")
     ] = "list",
+    target_action: Annotated[
+        str,
+        typer.Option(
+            "--target-action",
+            help="Target decision action when using --action prepare-ticket (approve | reject)",
+        ),
+    ] = "approve",
     category: Annotated[str | None, typer.Option("--category")] = None,
     candidate_id: Annotated[list[str] | None, typer.Option("--candidate-id")] = None,
     source_app: Annotated[str | None, typer.Option("--source-app")] = None,
@@ -1056,23 +1082,42 @@ def candidates_review(
     reviewer: Annotated[str | None, typer.Option("--reviewer")] = None,
     reason: Annotated[str, typer.Option("--reason")] = "",
     confirm_human: Annotated[bool, typer.Option("--confirm-human")] = False,
+    approval_sig: Annotated[
+        Path | None,
+        typer.Option(
+            "--approval-sig",
+            help=(
+                "Detached SSH signature (.sig) over prepare-ticket payload "
+                "verified against runtime.review.allowed_signers"
+            ),
+        ),
+    ] = None,
     dry_run: Annotated[bool, typer.Option("--dry-run")] = False,
 ) -> None:
     """List or human-review staged candidates (never grants authority)."""
+    import hashlib
     import os
+    import pwd
+    import secrets
+    import sys
 
     from .meta import (
         HumanApprovalRequiredError,
         SourceContext,
         StagingError,
         batch_review_candidates,
+        build_approval_ticket_payload,
         list_batch_candidates,
+        plan_batch_review_candidates,
+        resolve_review_allowed_signers,
+        verify_ssh_approval_signature,
     )
 
     normalized_action = action.strip().lower()
-    if normalized_action not in ("list", "approve", "reject"):
+    if normalized_action not in ("list", "prepare-ticket", "approve", "reject"):
         typer.echo(
-            f"error: unsupported --action {action!r}; expected list, approve, or reject",
+            f"error: unsupported --action {action!r}; "
+            "expected list, prepare-ticket, approve, or reject",
             err=True,
         )
         raise typer.Exit(code=2)
@@ -1108,11 +1153,54 @@ def candidates_review(
         )
         return
 
+    if normalized_action == "prepare-ticket":
+        clean_target = target_action.strip().lower()
+        if clean_target not in ("approve", "reject"):
+            typer.echo("error: --target-action must be 'approve' or 'reject'", err=True)
+            raise typer.Exit(code=2)
+        if not decision_id or not reviewer:
+            typer.echo(
+                "error: --decision-id and --reviewer are required for prepare-ticket",
+                err=True,
+            )
+            raise typer.Exit(code=2)
+        try:
+            repository = _repo(root)
+            matched = plan_batch_review_candidates(
+                repository.root,
+                category=category,
+                candidate_ids=candidate_id,
+                source_app=source_app,
+                lint_flag=lint_flag,
+                include_quarantined=include_quarantined,
+                include_expired=include_expired,
+            )
+            payload_bytes = build_approval_ticket_payload(
+                repository.root,
+                action="approve" if clean_target == "approve" else "reject",
+                decision_id=decision_id,
+                reviewer=reviewer,
+                candidates=matched,
+            )
+        except (HumanApprovalRequiredError, StagingError, MemfwError, ValueError, OSError) as exc:
+            typer.echo(f"error: {exc}", err=True)
+            raise typer.Exit(code=2) from exc
+        typer.echo(payload_bytes.decode("utf-8"), nl=False)
+        return
+
     for env_name in ("MEMFW_ACTOR", "FLEET_MEMORY_ACTOR"):
         raw_actor = os.environ.get(env_name, "").strip().lower()
         if raw_actor and raw_actor != "human":
             typer.echo(
-                f"error: human-only action blocked by non-human {env_name}={raw_actor!r}",
+                f"error: request_identity_override blocked by non-human {env_name}={raw_actor!r}",
+                err=True,
+            )
+            raise typer.Exit(code=2)
+
+    for app_env in ("MEMFW_APP", "FLEET_MEMORY_APP"):
+        if os.environ.get(app_env, "").strip():
+            typer.echo(
+                f"error: request_identity_override blocked by agent environment variable {app_env}",
                 err=True,
             )
             raise typer.Exit(code=2)
@@ -1131,16 +1219,81 @@ def candidates_review(
         )
         raise typer.Exit(code=2)
 
-    human_ctx = SourceContext(
-        actor="human",
-        human_decision=True,
-        source_app="cli",
-    )
     try:
         repository = _repo(root)
+        review_action: Literal["approve", "reject"] = (
+            "approve" if normalized_action == "approve" else "reject"
+        )
+        allowed_signers = resolve_review_allowed_signers(repository.root)
+        planned = plan_batch_review_candidates(
+            repository.root,
+            category=category,
+            candidate_ids=candidate_id,
+            source_app=source_app,
+            lint_flag=lint_flag,
+            include_quarantined=include_quarantined,
+            include_expired=include_expired,
+        )
+        ticket_bytes = build_approval_ticket_payload(
+            repository.root,
+            action=review_action,
+            decision_id=decision_id,
+            reviewer=reviewer,
+            candidates=planned,
+        )
+        expected_hashes = {rec.candidate_id: rec.content_hash for rec in planned}
+        signer_principal: str | None = None
+        if allowed_signers is not None:
+            if approval_sig is None:
+                raise HumanApprovalRequiredError(
+                    "human_approval_signature_required: "
+                    "runtime.review.allowed_signers is configured; pass --approval-sig"
+                )
+            proof = verify_ssh_approval_signature(
+                allowed_signers,
+                principal=reviewer,
+                payload_bytes=ticket_bytes,
+                signature_path=approval_sig,
+            )
+            proof_kind = proof["proof_kind"]
+            signer_principal = proof["signer_principal"]
+            ticket_sha256 = proof["ticket_sha256"]
+        else:
+            if not (sys.stdin.isatty() and sys.stderr.isatty()):
+                raise HumanApprovalRequiredError(
+                    "human_identity_unverified: non-interactive sessions must configure "
+                    "runtime.review.allowed_signers and pass --approval-sig"
+                )
+            os_user = pwd.getpwuid(os.getuid()).pw_name
+            if reviewer.strip() != os_user:
+                raise HumanApprovalRequiredError(
+                    f"request_identity_override: --reviewer must match OS user {os_user!r} "
+                    "when no allowed_signers key is configured"
+                )
+            challenge = secrets.token_hex(4)
+            typer.echo(
+                f"Confirm human {review_action} decision={decision_id} candidates={len(planned)} "
+                f"as {os_user}. Type challenge '{challenge}': ",
+                err=True,
+                nl=False,
+            )
+            reply = sys.stdin.readline().strip()
+            if not secrets.compare_digest(reply, challenge):
+                raise HumanApprovalRequiredError(
+                    "human_challenge_failed: interactive confirmation code did not match"
+                )
+            proof_kind = "interactive-tty"
+            signer_principal = os_user
+            ticket_sha256 = "sha256:" + hashlib.sha256(ticket_bytes).hexdigest()
+
+        human_ctx = SourceContext(
+            actor="human",
+            human_decision=True,
+            source_app="cli",
+        )
         result = batch_review_candidates(
             repository.root,
-            action="approve" if normalized_action == "approve" else "reject",
+            action=review_action,
             context=human_ctx,
             decision_id=decision_id,
             reviewer=reviewer,
@@ -1152,6 +1305,10 @@ def candidates_review(
             include_expired=include_expired,
             reason=reason,
             dry_run=dry_run,
+            expected_hashes=expected_hashes,
+            proof_kind=proof_kind,
+            signer_principal=signer_principal,
+            ticket_sha256=ticket_sha256,
         )
     except (
         HumanApprovalRequiredError,
@@ -2122,19 +2279,18 @@ def _check_proposal_gate(
     changes: dict[str, Any],
     agent_id: str,
     dry_run: bool,
-) -> None:
+) -> Any | None:
     from collections.abc import Mapping
 
     from .meta import (
         MetaWriteGateHook,
         SourceContext,
-        normalize_source_app,
         resolve_write_gate_mode,
     )
 
     mode = resolve_write_gate_mode(repository.root)
     if mode == "off" or (dry_run and mode != "enforce"):
-        return
+        return None
 
     current_doc: dict[str, Any] = {}
     try:
@@ -2156,9 +2312,7 @@ def _check_proposal_gate(
         if isinstance(prev_prov_raw, str) and prev_prov_raw.strip()
         else None
     )
-    ctx = SourceContext(
-        actor="agent",
-        source_app=normalize_source_app(agent_id),
+    ctx = SourceContext.from_env(
         previous_causal=previous_causal,
         provenance=existing_provenance,
     )
@@ -2211,7 +2365,7 @@ def _check_proposal_gate(
         if isinstance(body_part, str) and body_part.strip():
             content = f"{content}\n\n{body_part}".strip()
 
-    hook.check_write(
+    return hook.check_write(
         repository.root,
         entry_path="propose",
         content=content,
@@ -2230,6 +2384,8 @@ def _check_proposal_gate(
         source=source,
         operation=operation,
         target_ids=(memory_id,),
+        extra={"claimed_agent_id": agent_id} if agent_id else None,
+        stage_on_quarantine=(not dry_run and mode == "enforce"),
     )
 
 
@@ -2264,7 +2420,7 @@ def record_proposal(
                 agent_id=agent_id,
                 signature=signature,
             )
-            _check_proposal_gate(
+            outcome = _check_proposal_gate(
                 repository,
                 memory_id=memory_id,
                 operation=operation,
@@ -2276,6 +2432,22 @@ def record_proposal(
             )
         except (MemfwError, ValueError) as exc:
             raise typer.BadParameter(str(exc)) from exc
+        if outcome is not None and outcome.quarantined:
+            typer.echo(
+                json.dumps(
+                    {
+                        "valid": True,
+                        "authority": False,
+                        "memory_id": memory_id,
+                        "operation": operation,
+                        "quarantined": True,
+                        "quarantine_reasons": list(outcome.quarantine_reasons),
+                        "would_record_proposal": False,
+                    },
+                    ensure_ascii=False,
+                )
+            )
+            return
         typer.echo(
             json.dumps(
                 {"valid": True, "memory_id": memory_id, "operation": operation}, ensure_ascii=False
@@ -2291,7 +2463,7 @@ def record_proposal(
             agent_id=agent_id,
             signature=signature,
         )
-        _check_proposal_gate(
+        outcome = _check_proposal_gate(
             repository,
             memory_id=memory_id,
             operation=operation,
@@ -2301,6 +2473,21 @@ def record_proposal(
             agent_id=agent_id,
             dry_run=False,
         )
+        if outcome is not None and outcome.quarantined:
+            typer.echo(
+                json.dumps(
+                    {
+                        "status": "quarantined",
+                        "authority": False,
+                        "quarantined": True,
+                        "quarantine_reasons": list(outcome.quarantine_reasons),
+                        "staged_candidate": outcome.staged_path,
+                        "rule": outcome.rule,
+                    },
+                    ensure_ascii=False,
+                )
+            )
+            return
         event = repository.record_proposal(
             memory_id=memory_id,
             operation=operation,

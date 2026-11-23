@@ -27,9 +27,12 @@ from ..staging import (
     check_ingest_args,
     content_sha256,
     create_exclusive,
+    run_write_gate_for_items,
     stage_candidates,
+    trash_staged_file,
 )
 from ..types import Availability, ExtraValue, IngestItem, StageResult, check_name
+from ..write_gate import WriteGateHook
 
 #: Largest file ``items_from_json`` / ``items_from_markdown`` read.
 MAX_INPUT_BYTES = 8 * 1024 * 1024
@@ -113,8 +116,11 @@ def items_from_markdown(paths: Sequence[Path]) -> list[IngestItem]:
 class JsonIngestor:
     """Stages through ``memfw.ports.staging.stage_candidates``."""
 
-    def __init__(self, *, name: str = "json") -> None:
+    def __init__(
+        self, *, name: str = "json", write_gate_hook: WriteGateHook | None = None
+    ) -> None:
         self.name = check_name(name, what="ingestor")
+        self._write_gate_hook = write_gate_hook
 
     def available(self) -> Availability:
         return Availability.ok()
@@ -126,8 +132,18 @@ class JsonIngestor:
         *,
         proposal_id: str,
         source: str,
+        write_gate_hook: WriteGateHook | None = None,
     ) -> StageResult:
-        return stage_candidates(vault, self.name, items, proposal_id=proposal_id, source=source)
+        return stage_candidates(
+            vault,
+            self.name,
+            items,
+            proposal_id=proposal_id,
+            source=source,
+            write_gate_hook=(
+                write_gate_hook if write_gate_hook is not None else self._write_gate_hook
+            ),
+        )
 
 
 class MarkdownIngestor:
@@ -137,8 +153,11 @@ class MarkdownIngestor:
     content), so the same item is the same candidate in either format.
     """
 
-    def __init__(self, *, name: str = "markdown") -> None:
+    def __init__(
+        self, *, name: str = "markdown", write_gate_hook: WriteGateHook | None = None
+    ) -> None:
         self.name = check_name(name, what="ingestor")
+        self._write_gate_hook = write_gate_hook
 
     def available(self) -> Availability:
         return Availability.ok()
@@ -150,9 +169,10 @@ class MarkdownIngestor:
         *,
         proposal_id: str,
         source: str,
+        write_gate_hook: WriteGateHook | None = None,
     ) -> StageResult:
         check_ingest_args(proposal_id, source)
-        prepared: list[tuple[str, str, bytes]] = []
+        prepared: list[tuple[str, str, bytes, IngestItem]] = []
         seen: set[str] = set()
         duplicates: list[str] = []
         for item in items:
@@ -187,17 +207,36 @@ class MarkdownIngestor:
             if "-->" in header:
                 raise StagingError("item header cannot contain '-->'")
             text = f"{_HEADER_OPEN}{header}{_HEADER_CLOSE}\n# {item.title}\n\n{item.body}\n"
-            prepared.append((identifier, digest, text.encode("utf-8")))
-        directory = candidate_directory(vault, self.name)
+            prepared.append((identifier, digest, text.encode("utf-8"), item))
+
+        effective_hook = (
+            write_gate_hook if write_gate_hook is not None else self._write_gate_hook
+        )
+        quarantined_ids, quarantined_paths = run_write_gate_for_items(
+            vault,
+            proposal_id=proposal_id,
+            prepared=[(identifier, item) for identifier, _digest, _data, item in prepared],
+            write_gate_hook=effective_hook,
+        )
+
+        vault_root = Path(vault).expanduser()
         staged: list[str] = []
-        for identifier, digest, data in prepared:
-            if create_exclusive(directory, identifier, ".md", data):
-                staged.append(identifier)
-            elif read_header(directory / f"{identifier}.md").get("content_sha256") == digest:
-                duplicates.append(identifier)
-            else:
-                raise StagingError("a different candidate already uses this id")
-        return StageResult(staged=tuple(staged), duplicates=tuple(duplicates))
+        try:
+            directory = candidate_directory(vault, self.name)
+            for identifier, digest, data, _item in prepared:
+                if identifier in quarantined_ids:
+                    continue
+                if create_exclusive(directory, identifier, ".md", data):
+                    staged.append(identifier)
+                elif read_header(directory / f"{identifier}.md").get("content_sha256") == digest:
+                    duplicates.append(identifier)
+                else:
+                    raise StagingError("a different candidate already uses this id")
+            return StageResult(staged=tuple(staged), duplicates=tuple(duplicates))
+        except Exception:
+            for q_path in quarantined_paths:
+                trash_staged_file(vault_root, q_path)
+            raise
 
 
 def read_header(path: Path) -> dict[str, object]:

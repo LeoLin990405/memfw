@@ -16,7 +16,7 @@ from typing import Any
 import yaml
 
 from ..core.errors import IntegrityError
-from ..ports.write_gate import WriteGateHook
+from ..ports.write_gate import WriteGateHook, resolve_default_write_gate_hook
 from .model import DraftDocument, candidate_filename
 
 CANDIDATE_DIR = Path("_candidates") / "experience"
@@ -71,14 +71,17 @@ def stage_candidate(
     """
 
     base = Path(root).expanduser()
-    if write_gate_hook is not None and write_gate_hook.mode != "off":
+    effective_hook = (
+        write_gate_hook if write_gate_hook is not None else resolve_default_write_gate_hook(base)
+    )
+    if effective_hook is not None and effective_hook.mode != "off":
         exp_obj = draft.values.get("experience")
         exp_payload = (
             exp_obj.model_dump(mode="json")
             if exp_obj is not None and hasattr(exp_obj, "model_dump")
             else None
         )
-        outcome = write_gate_hook.check_write(
+        outcome = effective_hook.check_write(
             base,
             entry_path="propose",
             content=draft.body,
@@ -89,7 +92,7 @@ def stage_candidate(
             tags=[str(item) for item in draft.values.get("tags") or ()],
             evidence=[str(item) for item in draft.values.get("evidence") or ()],
             experience=exp_payload,
-            stage_on_quarantine=True,
+            stage_on_quarantine=(effective_hook.mode == "enforce"),
         )
         if outcome.quarantined:
             if outcome.staged_path is not None:
@@ -166,11 +169,14 @@ def stage_invalidation(
     """Write one invalidation proposal and return its path relative to ``root``."""
 
     base = Path(root).expanduser()
-    if write_gate_hook is not None and write_gate_hook.mode != "off":
+    effective_hook = (
+        write_gate_hook if write_gate_hook is not None else resolve_default_write_gate_hook(base)
+    )
+    if effective_hook is not None and effective_hook.mode != "off":
         exp_payload = (
             experience.model_dump(mode="json") if hasattr(experience, "model_dump") else None
         )
-        outcome = write_gate_hook.check_write(
+        outcome = effective_hook.check_write(
             base,
             entry_path="propose",
             content=reason,
@@ -179,7 +185,7 @@ def stage_invalidation(
             epistemic="experience",
             causal="none",
             extra={"experience_record": exp_payload} if exp_payload is not None else None,
-            stage_on_quarantine=True,
+            stage_on_quarantine=(effective_hook.mode == "enforce"),
         )
         if outcome.quarantined:
             if outcome.staged_path is not None:

@@ -16,7 +16,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 from ..agents import JudgeAgent
 from ..core.models import CaptureState, EventKind
 from ..core.repository import Repository
-from ..ports.write_gate import WriteGateHook
+from ..ports.write_gate import WriteGateHook, resolve_default_write_gate_hook
 from ..storage.capture_stage import (
     CaptureCandidate,
     Decision,
@@ -544,19 +544,24 @@ class CaptureSession:
                 self._stage_candidate(signal, text=signal.text)
         self._ring.clear()
 
-    def _stage_candidate(self, signal: TimedSignal, *, text: str) -> CaptureCandidate:
-        if (
-            self._write_gate_hook is not None
-            and self._write_gate_hook.mode != "off"
-            and self.repository is not None
-        ):
-            self._write_gate_hook.check_write(
-                self.repository.root,
-                entry_path="candidates",
-                content=text,
-                title=f"capture:{self.session_id}",
-                source_session=self.session_id,
+    def _stage_candidate(self, signal: TimedSignal, *, text: str) -> CaptureCandidate | None:
+        if self.repository is not None:
+            hook = (
+                self._write_gate_hook
+                if self._write_gate_hook is not None
+                else resolve_default_write_gate_hook(self.repository.root)
             )
+            if hook is not None and hook.mode != "off":
+                outcome = hook.check_write(
+                    self.repository.root,
+                    entry_path="candidates",
+                    content=text,
+                    title=f"capture:{self.session_id}",
+                    source_session=self.session_id,
+                    stage_on_quarantine=(hook.mode == "enforce"),
+                )
+                if outcome.quarantined:
+                    return None
         sequence = self._sequence
         self._sequence += 1
         identity = (

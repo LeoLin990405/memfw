@@ -15,6 +15,7 @@ same evidence gives the same candidate id, so a rerun stages nothing new.
 
 from __future__ import annotations
 
+import inspect
 import json
 import os
 from dataclasses import dataclass, field
@@ -24,6 +25,7 @@ from typing import Any
 
 from memfw.core.repository import Repository
 from memfw.history import HistoryError, has_secret
+from memfw.ports.write_gate import WriteGateHook, resolve_default_write_gate_hook
 
 from ..run import _history
 from ..stage import _DIR_FLAGS, DreamStageError, _child_dir, _exists, _write_new
@@ -408,16 +410,50 @@ def _append_evidence(base: int, staged_id: str, candidate: SkillCandidate) -> bo
         os.close(directory)
 
 
-def stage_candidate(vault: Path, candidate: SkillCandidate) -> tuple[str, str]:
+def _check_skill_write_gate(
+    vault: Path,
+    candidate: SkillCandidate,
+    *,
+    write_gate_hook: WriteGateHook | None = None,
+) -> tuple[bool, str]:
+    hook = (
+        write_gate_hook
+        if write_gate_hook is not None
+        else resolve_default_write_gate_hook(vault)
+    )
+    if hook is not None and hook.mode != "off":
+        outcome = hook.check_write(
+            vault,
+            entry_path="dream",
+            content=candidate.skill_md,
+            title=f"skill:{candidate.candidate_id}",
+            proposal_id=candidate.candidate_id,
+            extra={"procedure_key": candidate.procedure_key},
+            stage_on_quarantine=(hook.mode == "enforce"),
+        )
+        if outcome.quarantined:
+            return True, (outcome.staged_path or "quarantined")
+    return False, ""
+
+
+def stage_candidate(
+    vault: Path,
+    candidate: SkillCandidate,
+    *,
+    write_gate_hook: WriteGateHook | None = None,
+) -> tuple[str, str]:
     """Publish one candidate directory with a single rename.
 
-    Returns ``(status, candidate id)``: ``staged``; ``exists`` (same id, so
-    the same evidence); or ``known`` (the same procedure is already staged
-    under another id, from older evidence; its SKILL.md is left for the
-    reviewer and the newer support is appended to its ``evidence.json``).
+    Returns ``(status, candidate id_or_quarantine_path)``: ``staged``; ``exists``;
+    ``known``; or ``quarantined`` (only staged under ``_candidates/quarantine/``).
     """
 
     _refuse_skill_home(Path(vault))
+    quarantined, q_ref = _check_skill_write_gate(
+        vault, candidate, write_gate_hook=write_gate_hook
+    )
+    if quarantined:
+        return "quarantined", q_ref
     opened: list[int] = []
     try:
         root = os.open(Path(vault), _DIR_FLAGS & ~getattr(os, "O_NOFOLLOW", 0))
@@ -485,6 +521,7 @@ def run_skills(
     options: SkillOptions | None = None,
     queue_parts: dict[str, Any] | None = None,
     episode_feed: EpisodeFeed | None = None,
+    write_gate_hook: WriteGateHook | None = None,
 ) -> SkillResult:
     """``episode_feed``: the conversation worker's queue for ``--from-queue``, injected
     by the caller (``memfw dream skills`` passes
@@ -543,16 +580,33 @@ def run_skills(
             candidates.append(candidate)
         errors = 0
         if not dry_run:
+            accepts_hook = "write_gate_hook" in inspect.signature(stage_candidate).parameters
             for candidate in candidates:
                 # One failure must not hide what was already staged: report each.
                 try:
-                    candidate.status, staged_id = stage_candidate(repository.root, candidate)
+                    if accepts_hook and write_gate_hook is not None:
+                        candidate.status, staged_id = stage_candidate(
+                            repository.root, candidate, write_gate_hook=write_gate_hook
+                        )
+                    else:
+                        if not accepts_hook and write_gate_hook is not None:
+                            q_blocked, q_ref = _check_skill_write_gate(
+                                repository.root, candidate, write_gate_hook=write_gate_hook
+                            )
+                            if q_blocked:
+                                candidate.status = "quarantined"
+                                candidate.path = q_ref
+                                continue
+                        candidate.status, staged_id = stage_candidate(repository.root, candidate)
                 except (DreamStageError, OSError) as exc:
                     candidate.status = "error"
                     candidate.error = str(exc)
                     errors += 1
                     continue
-                candidate.path = (SKILLS_DIR / staged_id).as_posix()
+                if candidate.status == "quarantined":
+                    candidate.path = staged_id
+                else:
+                    candidate.path = (SKILLS_DIR / staged_id).as_posix()
     except BaseException:
         if batch is not None:
             settle(

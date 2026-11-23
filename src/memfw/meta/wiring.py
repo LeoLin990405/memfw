@@ -25,10 +25,13 @@ from memfw.history.transcripts import check_private_location
 from memfw.ports.privacy import privacy_value
 from memfw.ports.write_gate import (
     WRITE_GATE_ENV,
+    WRITE_GATE_MODE_RANK,
     WRITE_GATE_MODES,
+    WriteGateHook,
     WriteGateMode,
     WriteGateOutcome,
     WriteGateRejectedError,
+    register_default_write_gate_factory,
 )
 
 from .staging import (
@@ -86,23 +89,34 @@ def resolve_write_gate_mode(
     mode: str | None = None,
     environ: Mapping[str, str] | None = None,
 ) -> WriteGateMode:
-    """Resolve mode: arg > ``MEMFW_WRITE_GATE_MODE`` > ``vault.yaml`` > ``off``."""
+    """Resolve effective mode strictly tighten-only: ``max(vault.yaml, env, arg)``."""
 
+    candidates: list[WriteGateMode] = ["off"]
     if mode is not None:
-        return parse_write_gate_mode(mode)
+        candidates.append(parse_write_gate_mode(mode))
 
     env = os.environ if environ is None else environ
     env_raw = env.get(WRITE_GATE_ENV)
     if env_raw is not None and env_raw.strip() != "":
-        return parse_write_gate_mode(env_raw)
+        candidates.append(parse_write_gate_mode(env_raw))
 
     if vault is not None:
         cfg_path = Path(vault).expanduser() / "vault.yaml"
-        if cfg_path.is_symlink():
-            raise ValueError("vault.yaml must not be a symlink")
-        if cfg_path.is_file():
+        try:
+            fd = os.open(cfg_path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        except FileNotFoundError:
+            fd = -1
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                raise ValueError("vault.yaml must not be a symlink") from None
+            raise ValueError("vault.yaml is unreadable") from exc
+        if fd >= 0:
             try:
-                loaded = yaml.safe_load(cfg_path.read_text(encoding="utf-8"))
+                if not stat.S_ISREG(os.fstat(fd).st_mode):
+                    raise ValueError("vault.yaml must be a regular file")
+                with os.fdopen(fd, "r", encoding="utf-8") as handle:
+                    raw_yaml = handle.read()
+                loaded = yaml.safe_load(raw_yaml)
             except (OSError, yaml.YAMLError, UnicodeDecodeError) as exc:
                 raise ValueError("vault.yaml is unreadable") from exc
             if loaded is not None and not isinstance(loaded, Mapping):
@@ -119,9 +133,9 @@ def resolve_write_gate_mode(
                                 "runtime.write_gate in vault.yaml must be a mapping"
                             )
                         if "mode" in wg_sec:
-                            return parse_write_gate_mode(wg_sec["mode"])
+                            candidates.append(parse_write_gate_mode(wg_sec["mode"]))
 
-    return "off"
+    return max(candidates, key=lambda item: WRITE_GATE_MODE_RANK[item])
 
 
 def shadow_log_path(vault: Path | str, *, home: Path | None = None) -> Path:
@@ -847,6 +861,13 @@ def stage_conversation_links(
             outcome=outcome,
         )
     return result
+
+
+def _default_hook_for_vault(vault: Path | str) -> WriteGateHook:
+    return MetaWriteGateHook(vault)
+
+
+register_default_write_gate_factory(_default_hook_for_vault)
 
 
 __all__ = [

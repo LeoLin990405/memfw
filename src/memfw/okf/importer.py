@@ -41,7 +41,12 @@ from yaml.nodes import Node
 from memfw.core.errors import MemfwError
 from memfw.core.repository import Repository
 from memfw.ports.privacy import imported_value
-from memfw.ports.write_gate import WriteGateHook, WriteGateRejectedError
+from memfw.ports.staging import trash_staged_file
+from memfw.ports.write_gate import (
+    WriteGateHook,
+    WriteGateRejectedError,
+    resolve_default_write_gate_hook,
+)
 from memfw.storage.candidate_files import (
     candidate_is_expired,
     read_candidate,
@@ -651,10 +656,19 @@ def import_okf(
     if dry_run:
         return result
 
-    if write_gate_hook is not None and write_gate_hook.mode == "enforce":
+    try:
+        effective_hook = (
+            write_gate_hook
+            if write_gate_hook is not None
+            else resolve_default_write_gate_hook(vault_root)
+        )
+    except WriteGateRejectedError as exc:
+        raise OkfImportError("bundle refused: write gate rejected", [str(exc)]) from exc
+
+    if effective_hook is not None and effective_hook.mode == "enforce":
         try:
             for plan in planned:
-                write_gate_hook.check_write(
+                effective_hook.check_write(
                     vault_root,
                     entry_path="import",
                     content=plan.body,
@@ -677,9 +691,9 @@ def import_okf(
     completed = False
     try:
         for plan in planned:
-            if write_gate_hook is not None and write_gate_hook.mode != "off":
+            if effective_hook is not None and effective_hook.mode != "off":
                 try:
-                    outcome = write_gate_hook.check_write(
+                    outcome = effective_hook.check_write(
                         vault_root,
                         entry_path="import",
                         content=plan.body,
@@ -690,7 +704,7 @@ def import_okf(
                         proposal_id=plan.item.proposal_id,
                         source_path=plan.item.concept,
                         extra=plan.extra or None,
-                        stage_on_quarantine=(write_gate_hook.mode == "enforce"),
+                        stage_on_quarantine=(effective_hook.mode == "enforce"),
                     )
                 except WriteGateRejectedError as exc:
                     raise OkfImportError(
@@ -726,10 +740,7 @@ def import_okf(
                 except OSError:
                     pass
             for q_path in quarantined_created:
-                try:
-                    q_path.unlink(missing_ok=True)
-                except OSError:
-                    pass
+                trash_staged_file(vault_root, q_path)
             for plan in planned:
                 if plan.item.status in ("staged", "quarantined"):
                     plan.item.status = "would_stage"

@@ -3,37 +3,51 @@
 from __future__ import annotations
 
 import errno
+import hashlib
 import json
 import os
 import re
+import shutil
 import stat
-from collections.abc import Sequence
+import subprocess
+import tempfile
+from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Final, Literal
 
+import yaml
 from filelock import FileLock
+
+from memfw.core.local_data import vault_key
+from memfw.ports.staging import TRASH_DIR
 
 from .staging import (
     _LOCK_NAME,
     CANDIDATES_DIR,
+    QUARANTINE_DIR,
     StagedCandidateRecord,
     StagingError,
     _inside_directory,
     _open_dir_chain,
+    _UniqueKeyLoader,
     _validate_vault_root,
     list_quarantined_candidates,
     list_reviewable_candidates,
 )
-from .write_gate import ENTRY_PATHS, SourceContext, normalize_source_app
+from .wiring import resolve_write_gate_mode
+from .write_gate import ENTRY_PATHS, SourceContext, body_content_hash, normalize_source_app
 
 AUDIT_SCHEMA: Final[str] = "candidate-review-decision/1"
+APPROVAL_TICKET_SCHEMA: Final[str] = "candidate-approval-ticket/1"
+APPROVAL_SIG_NAMESPACE: Final[str] = "memfw-candidate-review"
 APPROVED_DIR: Final[str] = "approved"
 REJECTED_DIR: Final[str] = "rejected"
 REVIEW_AUDIT_FILENAME: Final[str] = "review-audit.jsonl"
 
 _SAFE_ID_RE: Final = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:@+-]{0,127}$")
 _O_NOFOLLOW: Final[int] = getattr(os, "O_NOFOLLOW", 0)
+_MAX_SIG_BYTES: Final[int] = 16_384
 
 
 class HumanApprovalRequiredError(PermissionError):
@@ -284,6 +298,213 @@ def _atomic_move_candidate(
         os.close(src_dir_fd)
 
 
+def _read_regular_file_nofollow(path: Path, *, max_bytes: int = 1_048_576, what: str) -> bytes:
+    """Open and read a regular non-symlink file via ``O_NOFOLLOW``."""
+
+    try:
+        fd = os.open(path, os.O_RDONLY | _O_NOFOLLOW)
+    except FileNotFoundError as exc:
+        raise StagingError(f"{what} does not exist: {path}") from exc
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise StagingError(f"{what} must not be a symlink: {path}") from None
+        raise StagingError(f"cannot open {what}: {exc.strerror}") from exc
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise StagingError(f"{what} must be a regular file: {path}")
+        if info.st_size > max_bytes:
+            raise StagingError(f"{what} exceeds {max_bytes} bytes")
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            chunk = os.read(fd, 65_536)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_bytes:
+                raise StagingError(f"{what} exceeds {max_bytes} bytes")
+            chunks.append(chunk)
+        return b"".join(chunks)
+    finally:
+        os.close(fd)
+
+
+def resolve_review_allowed_signers(vault: Path | str) -> Path | None:
+    """Read ``runtime.review.allowed_signers`` strictly from ``vault.yaml`` (no overrides)."""
+
+    vault_root = _validate_vault_root(vault)
+    cfg_path = vault_root / "vault.yaml"
+    if not cfg_path.exists() and not cfg_path.is_symlink():
+        return None
+    raw = _read_regular_file_nofollow(cfg_path, what="vault.yaml")
+    try:
+        loaded = yaml.safe_load(raw.decode("utf-8"))
+    except (UnicodeDecodeError, yaml.YAMLError) as exc:
+        raise StagingError("vault.yaml is unreadable") from exc
+    if loaded is None:
+        return None
+    if not isinstance(loaded, Mapping):
+        raise StagingError("vault.yaml must contain a mapping")
+    runtime_sec = loaded.get("runtime")
+    if runtime_sec is None:
+        return None
+    if not isinstance(runtime_sec, Mapping):
+        raise StagingError("runtime section in vault.yaml must be a mapping")
+    review_sec = runtime_sec.get("review")
+    if review_sec is None:
+        return None
+    if not isinstance(review_sec, Mapping):
+        raise StagingError("runtime.review in vault.yaml must be a mapping")
+    raw_signers = review_sec.get("allowed_signers")
+    if raw_signers is None:
+        return None
+    if not isinstance(raw_signers, str) or not raw_signers.strip():
+        raise StagingError("runtime.review.allowed_signers must be a non-empty path string")
+    raw_path = Path(raw_signers.strip()).expanduser()
+    signers_path = raw_path if raw_path.is_absolute() else (vault_root / raw_path)
+    candidates_dir = vault_root / CANDIDATES_DIR
+    if _inside_directory(signers_path, candidates_dir):
+        raise StagingError("allowed_signers must not reside inside _candidates/")
+    # Verify readability, regular file, non-symlink
+    _read_regular_file_nofollow(signers_path, what="allowed_signers")
+    return signers_path
+
+
+def plan_batch_review_candidates(
+    vault: Path | str,
+    *,
+    category: str | None = None,
+    candidate_ids: Sequence[str] | None = None,
+    source_app: str | None = None,
+    lint_flag: str | None = None,
+    include_quarantined: bool = False,
+    include_expired: bool = False,
+    now: datetime | None = None,
+) -> list[StagedCandidateRecord]:
+    """Select exact reviewable candidates matching batch filters (deterministic order)."""
+
+    if category is not None and category not in ENTRY_PATHS:
+        raise ValueError(f"unknown candidate category: {category!r}")
+    id_filter: set[str] = set()
+    if candidate_ids is not None:
+        for raw_id in candidate_ids:
+            id_filter.add(_validate_identifier(raw_id, field_name="candidate_id"))
+    if category is None and not id_filter:
+        raise ValueError("must specify at least one of category or candidate_ids")
+
+    matched = list_batch_candidates(
+        vault,
+        category=category,
+        source_app=source_app,
+        lint_flag=lint_flag,
+        include_quarantined=include_quarantined,
+        include_expired=include_expired,
+        now=now,
+    )
+    if id_filter:
+        matched = [rec for rec in matched if rec.candidate_id in id_filter]
+    return sorted(matched, key=lambda rec: (rec.candidate_id, rec.relative_path))
+
+
+def build_approval_ticket_payload(
+    vault: Path | str,
+    *,
+    action: Literal["approve", "reject"],
+    decision_id: str,
+    reviewer: str,
+    candidates: Sequence[StagedCandidateRecord],
+) -> bytes:
+    """Build deterministic canonical JSON bytes bound to vault, decision, reviewer & hashes."""
+
+    if action not in ("approve", "reject"):
+        raise ValueError("action must be 'approve' or 'reject'")
+    clean_decision_id = _validate_identifier(decision_id, field_name="decision_id")
+    clean_reviewer = _validate_identifier(reviewer, field_name="reviewer")
+    vault_root = _validate_vault_root(vault)
+    entries = sorted(
+        (
+            {
+                "candidate_id": rec.candidate_id,
+                "content_hash": rec.content_hash,
+            }
+            for rec in candidates
+        ),
+        key=lambda item: (item["candidate_id"], item["content_hash"]),
+    )
+    ticket = {
+        "action": action,
+        "candidates": entries,
+        "decision_id": clean_decision_id,
+        "reviewer": clean_reviewer,
+        "schema": APPROVAL_TICKET_SCHEMA,
+        "vault_key": vault_key(vault_root),
+    }
+    return json.dumps(ticket, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode(
+        "utf-8"
+    )
+
+
+def verify_ssh_approval_signature(
+    allowed_signers: Path | str,
+    *,
+    principal: str,
+    payload_bytes: bytes,
+    signature_path: Path | str,
+) -> dict[str, str]:
+    """Verify an OpenSSH detached signature over canonical ticket bytes."""
+
+    clean_principal = _validate_identifier(principal, field_name="reviewer")
+    if clean_principal.startswith("-"):
+        raise HumanApprovalRequiredError("reviewer principal must not start with '-'")
+    signers_bytes = _read_regular_file_nofollow(
+        Path(allowed_signers).expanduser(), what="allowed_signers"
+    )
+    sig_bytes = _read_regular_file_nofollow(
+        Path(signature_path).expanduser(), max_bytes=_MAX_SIG_BYTES, what="approval signature"
+    )
+    ssh_keygen = shutil.which("ssh-keygen")
+    if not ssh_keygen:
+        raise HumanApprovalRequiredError("ssh-keygen is required to verify approval signatures")
+
+    with tempfile.TemporaryDirectory(prefix="memfw-sig-") as tmp_dir:
+        tmp_root = Path(tmp_dir)
+        tmp_signers = tmp_root / "allowed_signers"
+        tmp_sig = tmp_root / "ticket.sig"
+        tmp_signers.write_bytes(signers_bytes)
+        tmp_sig.write_bytes(sig_bytes)
+        os.chmod(tmp_signers, 0o600)
+        os.chmod(tmp_sig, 0o600)
+        proc = subprocess.run(
+            [
+                ssh_keygen,
+                "-Y",
+                "verify",
+                "-f",
+                str(tmp_signers),
+                "-I",
+                clean_principal,
+                "-n",
+                APPROVAL_SIG_NAMESPACE,
+                "-s",
+                str(tmp_sig),
+            ],
+            input=payload_bytes,
+            capture_output=True,
+            timeout=10,
+            check=False,
+        )
+    if proc.returncode != 0:
+        raise HumanApprovalRequiredError(
+            "invalid_human_approval_signature: detached signature failed allowed_signers check"
+        )
+    return {
+        "proof_kind": "ssh-sig",
+        "signer_principal": clean_principal,
+        "ticket_sha256": "sha256:" + hashlib.sha256(payload_bytes).hexdigest(),
+    }
+
+
 def batch_review_candidates(
     vault: Path | str,
     *,
@@ -300,6 +521,10 @@ def batch_review_candidates(
     reason: str = "",
     dry_run: bool = False,
     now: datetime | None = None,
+    expected_hashes: Mapping[str, str] | None = None,
+    proof_kind: str = "server-context",
+    signer_principal: str | None = None,
+    ticket_sha256: str | None = None,
 ) -> dict[str, Any]:
     """Approve or reject staged candidates in bulk into non-authoritative buckets."""
 
@@ -349,6 +574,13 @@ def batch_review_candidates(
         dest_bucket = APPROVED_DIR if action == "approve" else REJECTED_DIR
 
         def _execute() -> dict[str, Any]:
+            if not dry_run:
+                prior_rows = read_review_audit(vault_root)
+                if any(row.get("decision_id") == clean_decision_id for row in prior_rows):
+                    raise HumanApprovalRequiredError(
+                        f"duplicate_decision_id: decision_id {clean_decision_id!r} was already used"
+                    )
+
             matched = list_batch_candidates(
                 vault_root,
                 category=category,
@@ -360,6 +592,15 @@ def batch_review_candidates(
             )
             if id_filter:
                 matched = [rec for rec in matched if rec.candidate_id in id_filter]
+            if expected_hashes is not None:
+                matched = [rec for rec in matched if rec.candidate_id in expected_hashes]
+                by_id = {rec.candidate_id: rec.content_hash for rec in matched}
+                if set(by_id) != set(expected_hashes) or any(
+                    by_id[cid] != expected_hashes[cid] for cid in expected_hashes
+                ):
+                    raise HumanApprovalRequiredError(
+                        "approval_ticket_mismatch: candidates changed after ticket preparation"
+                    )
 
             matched_ids = {rec.candidate_id for rec in matched}
             missing_ids = sorted(id_filter - matched_ids) if id_filter else []
@@ -391,12 +632,13 @@ def batch_review_candidates(
                     raise StagingError(
                         f"destination candidate already exists: {Path(*dst_parts).as_posix()}"
                     )
-                entry = {
+                entry: dict[str, Any] = {
                     "schema": AUDIT_SCHEMA,
                     "decision_id": clean_decision_id,
                     "action": action,
                     "reviewer": clean_reviewer,
                     "actor": human_ctx.actor,
+                    "proof_kind": proof_kind,
                     "decided_at": decided_at,
                     "category": effective_category,
                     "candidate_id": record.candidate_id,
@@ -408,19 +650,50 @@ def batch_review_candidates(
                     "authority": False,
                     "reason": clean_reason,
                 }
+                if signer_principal is not None:
+                    entry["signer_principal"] = signer_principal
+                if ticket_sha256 is not None:
+                    entry["ticket_sha256"] = ticket_sha256
                 planned.append((record, src_parts, dst_parts, entry))
 
             if not dry_run and planned:
-                audit_fd = _open_audit_fd(cand_fd)
-                audit_entries: list[dict[str, Any]] = []
-                try:
+                # Validate all source & destination handles first before writing audit (Nit #7).
+                for _record, src_parts, dst_parts, _entry in planned:
+                    s_fd = _open_dir_chain(vault_root, src_parts[:-1], create=False)
                     try:
-                        for _record, src_parts, dst_parts, entry in planned:
-                            _atomic_move_candidate(vault_root, src_parts, dst_parts)
-                            audit_entries.append(entry)
+                        f_fd = os.open(src_parts[-1], os.O_RDONLY | _O_NOFOLLOW, dir_fd=s_fd)
+                        try:
+                            if not stat.S_ISREG(os.fstat(f_fd).st_mode):
+                                raise StagingError(
+                                    f"candidate is not a regular file: {src_parts[-1]}"
+                                )
+                        finally:
+                            os.close(f_fd)
+                    except OSError as exc:
+                        raise StagingError(
+                            f"cannot pre-verify candidate {src_parts[-1]}: {exc.strerror}"
+                        ) from exc
                     finally:
-                        if audit_entries:
-                            _write_audit_fd(audit_fd, cand_fd, audit_entries)
+                        os.close(s_fd)
+                    d_fd = _open_dir_chain(vault_root, dst_parts[:-1], create=True)
+                    try:
+                        try:
+                            os.stat(dst_parts[-1], dir_fd=d_fd, follow_symlinks=False)
+                        except FileNotFoundError:
+                            pass
+                        else:
+                            dest_str = Path(*dst_parts).as_posix()
+                            raise StagingError(
+                                f"destination candidate already exists: {dest_str}"
+                            )
+                    finally:
+                        os.close(d_fd)
+
+                audit_fd = _open_audit_fd(cand_fd)
+                try:
+                    for _record, src_parts, dst_parts, entry in planned:
+                        _write_audit_fd(audit_fd, cand_fd, [entry])
+                        _atomic_move_candidate(vault_root, src_parts, dst_parts)
                 finally:
                     os.close(audit_fd)
 
@@ -448,6 +721,210 @@ def batch_review_candidates(
             return _execute()
     finally:
         os.close(cand_fd)
+
+
+def verify_candidate_for_apply(
+    vault: Path | str,
+    candidate_path: Path | str,
+    *,
+    mode: str | None = None,
+) -> dict[str, Any]:
+    """Fail-closed gate checked before ``candidate-apply`` reads/applies a staged file."""
+
+    vault_root = _validate_vault_root(vault)
+    resolved_vault = vault_root.resolve()
+    effective_mode = resolve_write_gate_mode(vault_root, mode=mode)
+
+    raw_cand = Path(candidate_path).expanduser()
+    cand_abs = raw_cand if raw_cand.is_absolute() else (Path.cwd() / raw_cand)
+    if not raw_cand.is_absolute():
+        try:
+            cand_abs.relative_to(vault_root)
+        except ValueError:
+            vault_rel = vault_root / raw_cand
+            if vault_rel.is_symlink() or vault_rel.exists():
+                cand_abs = vault_rel
+
+    if cand_abs.is_symlink():
+        raise StagingError("candidate_symlink: candidate must not be a symlink")
+
+    # Check symlink components from vault_root down when inside vault_root.
+    candidates_base = vault_root / CANDIDATES_DIR
+    if candidates_base.is_symlink():
+        raise StagingError("candidate_outside_vault: _candidates must not be a symlink")
+
+    rel_parts: tuple[str, ...] | None = None
+    try:
+        rel_parts = cand_abs.relative_to(vault_root).parts
+    except ValueError:
+        try:
+            rel_parts = cand_abs.resolve().relative_to(resolved_vault).parts
+        except ValueError:
+            rel_parts = None
+
+    inside_candidates = bool(
+        rel_parts is not None and len(rel_parts) >= 3 and rel_parts[0] == CANDIDATES_DIR
+    )
+    if not inside_candidates and effective_mode == "enforce":
+        raise StagingError(
+            "candidate_outside_vault: candidate file must reside inside <vault>/_candidates/"
+        )
+
+    if inside_candidates and rel_parts is not None:
+        # Walk ancestor parts under vault_root via lstat to catch symlinks before openat.
+        cursor = vault_root
+        for part in rel_parts:
+            cursor = cursor / part
+            if cursor.is_symlink():
+                raise StagingError(f"candidate_symlink: symlink component not allowed ({part})")
+        bucket = rel_parts[1]
+        # Open via O_NOFOLLOW dir_fd chain and read exact bytes.
+        parent_fd = _open_dir_chain(vault_root, rel_parts[:-1], create=False)
+        try:
+            raw_fd: int | None = None
+            try:
+                raw_fd = os.open(rel_parts[-1], os.O_RDONLY | _O_NOFOLLOW, dir_fd=parent_fd)
+            except FileNotFoundError as exc:
+                raise StagingError(
+                    f"candidate_missing: candidate file does not exist: {rel_parts[-1]}"
+                ) from exc
+            except OSError as exc:
+                if exc.errno == errno.ELOOP:
+                    raise StagingError(
+                        "candidate_symlink: candidate must not be a symlink"
+                    ) from None
+                raise StagingError(f"candidate_unreadable: {exc.strerror}") from exc
+            try:
+                info = os.fstat(raw_fd)
+                if not stat.S_ISREG(info.st_mode):
+                    raise StagingError("candidate_not_regular: candidate must be a regular file")
+                owned_fd = raw_fd
+                raw_fd = None
+                with os.fdopen(owned_fd, "rb") as handle:
+                    raw_bytes = handle.read()
+            finally:
+                if raw_fd is not None:
+                    os.close(raw_fd)
+        finally:
+            os.close(parent_fd)
+        rel_posix = Path(*rel_parts).as_posix()
+        cand_stem = Path(rel_parts[-1]).stem
+    else:
+        raw_bytes = _read_regular_file_nofollow(cand_abs, what="candidate")
+        parts_any = cand_abs.parts
+        bucket = ""
+        if CANDIDATES_DIR in parts_any:
+            idx = parts_any.index(CANDIDATES_DIR)
+            if len(parts_any) > idx + 1:
+                bucket = parts_any[idx + 1]
+        rel_posix = str(cand_abs)
+        cand_stem = cand_abs.stem
+
+    if bucket == REJECTED_DIR:
+        raise HumanApprovalRequiredError(
+            "candidate_rejected: candidate is in _candidates/rejected/"
+        )
+    if bucket == QUARANTINE_DIR:
+        raise HumanApprovalRequiredError(
+            "candidate_quarantined: candidate is in _candidates/quarantine/"
+        )
+    if bucket == TRASH_DIR:
+        raise HumanApprovalRequiredError("candidate_trashed: candidate is in _candidates/_trash/")
+
+    try:
+        text = raw_bytes.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise StagingError("invalid_candidate: non-UTF-8 bytes") from exc
+
+    fm: dict[str, Any] = {}
+    actual_hash = ""
+    if text.startswith("---\n"):
+        pieces = text.split("---\n", 2)
+        if len(pieces) == 3:
+            try:
+                parsed = yaml.load(pieces[1], Loader=_UniqueKeyLoader) or {}
+            except yaml.YAMLError as exc:
+                raise StagingError("invalid_candidate: malformed frontmatter YAML") from exc
+            if isinstance(parsed, Mapping):
+                fm = dict(parsed)
+            body = pieces[2][1:] if pieces[2].startswith("\n") else pieces[2]
+            body = body[:-1] if body.endswith("\n") else body
+            actual_hash = body_content_hash(body)
+
+    if (
+        fm.get("quarantined") is True
+        or bool(fm.get("quarantine_reasons"))
+        or str(fm.get("lifecycle") or "").strip().lower() == "quarantined"
+        or str(fm.get("status") or "").strip().lower() in {"rejected", "quarantined"}
+    ):
+        raise HumanApprovalRequiredError(
+            "candidate_quarantined_or_rejected: frontmatter indicates quarantined or rejected state"
+        )
+
+    cand_id = str(fm.get("candidate_id") or "").strip() or cand_stem
+    fm_proposal_id = str(fm.get("proposal_id") or "").strip() or None
+
+    audit_rows = read_review_audit(vault_root)
+    latest_for_cand: dict[str, Any] | None = None
+    latest_for_prop: dict[str, Any] | None = None
+    matching_approve: dict[str, Any] | None = None
+    for row in audit_rows:
+        row_cid = str(row.get("candidate_id") or "").strip()
+        row_pid = str(row.get("proposal_id") or "").strip() or None
+        if row_cid == cand_id:
+            latest_for_cand = row
+        if fm_proposal_id is not None and row_pid == fm_proposal_id:
+            latest_for_prop = row
+        if row.get("dest_path") == rel_posix:
+            if row.get("action") == "approve":
+                matching_approve = row
+            elif row.get("action") == "reject":
+                matching_approve = None
+
+    if latest_for_cand is not None and latest_for_cand.get("action") == "reject":
+        raise HumanApprovalRequiredError(
+            f"candidate_rejected: candidate {cand_id!r} was rejected by review-audit.jsonl"
+        )
+    if latest_for_prop is not None and latest_for_prop.get("action") == "reject":
+        raise HumanApprovalRequiredError(
+            f"candidate_rejected: proposal {fm_proposal_id!r} was rejected by review-audit.jsonl"
+        )
+
+    if bucket == APPROVED_DIR or effective_mode == "enforce":
+        if not inside_candidates or bucket != APPROVED_DIR:
+            raise HumanApprovalRequiredError(
+                "candidate_unreviewed: enforce mode requires candidate in _candidates/approved/"
+            )
+        if matching_approve is None or matching_approve.get("actor") != "human" or not str(
+            matching_approve.get("decision_id") or ""
+        ).strip():
+            raise HumanApprovalRequiredError(
+                "missing_approval_audit: approved candidate lacks human approve audit record"
+            )
+        audit_hash = str(matching_approve.get("content_hash") or "").strip()
+        fm_hash = str(fm.get("content_hash") or "").strip()
+        if not actual_hash or not audit_hash or audit_hash != actual_hash or fm_hash != actual_hash:
+            raise HumanApprovalRequiredError(
+                "approval_hash_mismatch: content_hash does not match approved review-audit entry"
+            )
+        row_cid = str(matching_approve.get("candidate_id") or "").strip()
+        if row_cid and row_cid != cand_id and cand_stem != row_cid:
+            raise HumanApprovalRequiredError(
+                "approval_candidate_mismatch: candidate_id mismatches approved audit entry"
+            )
+        return {
+            "status": "approved",
+            "mode": effective_mode,
+            "relative_path": rel_posix,
+            "decision_id": matching_approve["decision_id"],
+            "reviewer": matching_approve.get("reviewer"),
+        }
+
+    return {
+        "status": "unreviewed_off_or_shadow",
+        "mode": effective_mode,
+        "relative_path": rel_posix,
+    }
 
 
 def read_review_audit(
@@ -513,13 +990,20 @@ def read_review_audit(
 
 
 __all__ = [
+    "APPROVAL_SIG_NAMESPACE",
+    "APPROVAL_TICKET_SCHEMA",
     "APPROVED_DIR",
     "AUDIT_SCHEMA",
     "REJECTED_DIR",
     "REVIEW_AUDIT_FILENAME",
     "HumanApprovalRequiredError",
     "batch_review_candidates",
+    "build_approval_ticket_payload",
     "list_batch_candidates",
+    "plan_batch_review_candidates",
     "read_review_audit",
     "require_human_reviewer",
+    "resolve_review_allowed_signers",
+    "verify_candidate_for_apply",
+    "verify_ssh_approval_signature",
 ]

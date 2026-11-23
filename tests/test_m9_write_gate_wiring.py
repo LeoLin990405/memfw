@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+import shutil
 import stat
+import subprocess
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, cast
@@ -125,7 +127,7 @@ def test_mode_resolution_defaults_off_and_precedence_fails_closed(tmp_path: Path
             mode="off",
             environ={"MEMFW_WRITE_GATE_MODE": "enforce"},
         )
-        == "off"
+        == "enforce"
     )
 
     for bad in ("strict", "1", "yes", "on", "warn", True, 1):
@@ -919,8 +921,77 @@ def test_cli_candidates_review_fail_closed_and_success(
         assert blocked.exit_code == 2
         monkeypatch.delenv(env_key)
 
-    # Human actor confirmed succeeds cleanly
+    # Unverified non-interactive CLI without signature must fail closed even with MEMFW_ACTOR=human
     monkeypatch.setenv("MEMFW_ACTOR", "human")
+    unverified_cli = runner.invoke(
+        app,
+        [
+            "candidates-review",
+            "-r",
+            str(repo.root),
+            "--action",
+            "approve",
+            "--candidate-id",
+            cid_a,
+            "--decision-id",
+            "dec-cli-unverified",
+            "--reviewer",
+            "operator-leo",
+            "--confirm-human",
+        ],
+    )
+    assert unverified_cli.exit_code == 2
+
+    # Human actor with configured allowed_signers + detached SSH signature succeeds cleanly
+    ssh_keygen = shutil.which("ssh-keygen")
+    assert ssh_keygen is not None
+    priv_key = tmp_path / "cli_reviewer_ed25519"
+    subprocess.run(
+        [ssh_keygen, "-q", "-t", "ed25519", "-N", "", "-C", "operator-leo", "-f", str(priv_key)],
+        check=True,
+    )
+    pub_line = priv_key.with_suffix(".pub").read_text(encoding="utf-8").strip()
+    allowed_signers = tmp_path / "cli_allowed_signers"
+    allowed_signers.write_text(f"operator-leo {pub_line}\n", encoding="utf-8")
+    cfg = yaml.safe_load(repo.config_path.read_text(encoding="utf-8")) or {}
+    cfg.setdefault("runtime", {})["review"] = {"allowed_signers": str(allowed_signers)}
+    repo.config_path.write_text(yaml.safe_dump(cfg, sort_keys=False), encoding="utf-8")
+
+    prep = runner.invoke(
+        app,
+        [
+            "candidates-review",
+            "-r",
+            str(repo.root),
+            "--action",
+            "prepare-ticket",
+            "--target-action",
+            "approve",
+            "--candidate-id",
+            cid_a,
+            "--decision-id",
+            "dec-cli-ok",
+            "--reviewer",
+            "operator-leo",
+        ],
+    )
+    assert prep.exit_code == 0, prep.output
+    ticket_file = tmp_path / "cli_ticket.json"
+    ticket_file.write_bytes(prep.stdout.encode("utf-8"))
+    subprocess.run(
+        [
+            ssh_keygen,
+            "-q",
+            "-Y",
+            "sign",
+            "-f",
+            str(priv_key),
+            "-n",
+            "memfw-candidate-review",
+            str(ticket_file),
+        ],
+        check=True,
+    )
     approved = runner.invoke(
         app,
         [
@@ -938,6 +1009,8 @@ def test_cli_candidates_review_fail_closed_and_success(
             "--reason",
             "cli approved batch",
             "--confirm-human",
+            "--approval-sig",
+            f"{ticket_file}.sig",
         ],
     )
     assert approved.exit_code == 0, approved.output
@@ -987,7 +1060,21 @@ def test_batch_review_handles_runtime_remember_and_okf_import_candidates(
         assert row["dest_path"].startswith("_candidates/approved/remember/")
         assert (repo.root / row["dest_path"]).is_file()
 
-    # CLI candidates-review can also reject another staged remember candidate
+    # CLI candidates-review can also reject another staged remember candidate (with signed ticket)
+    ssh_keygen = shutil.which("ssh-keygen")
+    assert ssh_keygen is not None
+    priv_key = tmp_path / "rej_ed25519"
+    subprocess.run(
+        [ssh_keygen, "-q", "-t", "ed25519", "-N", "", "-C", "operator-leo", "-f", str(priv_key)],
+        check=True,
+    )
+    pub_line = priv_key.with_suffix(".pub").read_text(encoding="utf-8").strip()
+    allowed_signers = tmp_path / "rej_allowed_signers"
+    allowed_signers.write_text(f"operator-leo {pub_line}\n", encoding="utf-8")
+    cfg = yaml.safe_load(repo.config_path.read_text(encoding="utf-8")) or {}
+    cfg.setdefault("runtime", {})["review"] = {"allowed_signers": str(allowed_signers)}
+    repo.config_path.write_text(yaml.safe_dump(cfg, sort_keys=False), encoding="utf-8")
+
     rt.remember("Another remember candidate.", "Reject Me", tags=None, related=None)
     runner = CliRunner()
     listed_cli = runner.invoke(
@@ -997,6 +1084,41 @@ def test_batch_review_handles_runtime_remember_and_okf_import_candidates(
     assert listed_cli.exit_code == 0, listed_cli.output
     cands = json.loads(listed_cli.output)["candidates"]
     assert len(cands) == 1
+    prep_rej = runner.invoke(
+        app,
+        [
+            "candidates-review",
+            "-r",
+            str(repo.root),
+            "--action",
+            "prepare-ticket",
+            "--target-action",
+            "reject",
+            "--candidate-id",
+            cands[0]["candidate_id"],
+            "--decision-id",
+            "dec-rem-rej",
+            "--reviewer",
+            "operator-leo",
+        ],
+    )
+    assert prep_rej.exit_code == 0, prep_rej.output
+    rej_ticket = tmp_path / "rej_ticket.json"
+    rej_ticket.write_bytes(prep_rej.stdout.encode("utf-8"))
+    subprocess.run(
+        [
+            ssh_keygen,
+            "-q",
+            "-Y",
+            "sign",
+            "-f",
+            str(priv_key),
+            "-n",
+            "memfw-candidate-review",
+            str(rej_ticket),
+        ],
+        check=True,
+    )
     rej_cli = runner.invoke(
         app,
         [
@@ -1012,6 +1134,8 @@ def test_batch_review_handles_runtime_remember_and_okf_import_candidates(
             "--reviewer",
             "operator-leo",
             "--confirm-human",
+            "--approval-sig",
+            f"{rej_ticket}.sig",
         ],
     )
     assert rej_cli.exit_code == 0, rej_cli.output

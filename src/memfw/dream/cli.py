@@ -263,7 +263,12 @@ def dream_skills(
 
             feed = WorkerEpisodeFeed()
         result = run_skills(
-            root, now=_now(now), dry_run=dry_run, options=options, episode_feed=feed
+            root,
+            now=_now(now),
+            dry_run=dry_run,
+            options=options,
+            episode_feed=feed,
+            write_gate_hook=(None if dry_run else MetaWriteGateHook(root)),
         )
     except (DreamStageError, HistoryError, MemfwError, ValueError, ImportError, OSError) as exc:
         typer.echo(f"error: {exc}", err=True)

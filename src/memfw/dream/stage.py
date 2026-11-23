@@ -23,7 +23,8 @@ from typing import Any
 
 import yaml
 
-from ..ports.write_gate import WriteGateHook
+from ..ports.staging import trash_staged_file
+from ..ports.write_gate import WriteGateHook, resolve_default_write_gate_hook
 from .model import Candidate, candidate_filename
 
 DREAM_DIR = Path("_candidates") / "dream"
@@ -152,9 +153,12 @@ def stage(
                 json.dumps(item.as_dict(), ensure_ascii=False, sort_keys=True) for item in items
             ),
         )
-    if write_gate_hook is not None and write_gate_hook.mode == "enforce":
+    effective_hook = (
+        write_gate_hook if write_gate_hook is not None else resolve_default_write_gate_hook(vault)
+    )
+    if effective_hook is not None and effective_hook.mode == "enforce":
         for oid, (item_pid, payload_text) in concept_payloads.items():
-            write_gate_hook.check_write(
+            effective_hook.check_write(
                 vault,
                 entry_path="dream",
                 content=payload_text,
@@ -177,15 +181,15 @@ def stage(
         opened.append(base)
         if _exists(base, dream_id):
             raise DreamExistsError(f"dream {dream_id} is already staged")
-        if write_gate_hook is not None and write_gate_hook.mode != "off":
+        if effective_hook is not None and effective_hook.mode != "off":
             for oid, (item_pid, payload_text) in concept_payloads.items():
-                outcome = write_gate_hook.check_write(
+                outcome = effective_hook.check_write(
                     vault,
                     entry_path="dream",
                     content=payload_text,
                     title=f"dream:{oid}",
                     proposal_id=item_pid,
-                    stage_on_quarantine=(write_gate_hook.mode == "enforce"),
+                    stage_on_quarantine=(effective_hook.mode == "enforce"),
                 )
                 if outcome.quarantined:
                     quarantined_paths[oid] = outcome.staged_path or "quarantined"
@@ -253,10 +257,7 @@ def stage(
     finally:
         if not dream_published:
             for rel_q in newly_quarantined:
-                try:
-                    (Path(vault) / rel_q).unlink(missing_ok=True)
-                except OSError:
-                    pass
+                trash_staged_file(vault, rel_q)
         for descriptor in reversed(opened):
             os.close(descriptor)
     return DREAM_DIR / dream_id
