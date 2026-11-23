@@ -157,6 +157,7 @@ def test_factory_loads_every_catalog_tombstone_and_prevents_resurrection(
     database = tmp_path / "catalog.sqlite3"
     write_catalog(database)
     monkeypatch.setenv("MEMFW_CATALOG_DB", str(database))
+    monkeypatch.setenv("MEMFW_CATALOG_ADMIT_QDRANT", "1")
     client, embedder, events = fake_backend(tmp_path, monkeypatch)
     client.seed("gone-public")
     client.seed("gone-retired")
@@ -180,6 +181,7 @@ def test_cli_loads_catalog_tombstones_and_prevents_resurrection(
     database = tmp_path / "catalog.sqlite3"
     write_catalog(database)
     monkeypatch.setenv("MEMFW_CATALOG_DB", str(database))
+    monkeypatch.setenv("MEMFW_CATALOG_ADMIT_QDRANT", "1")
     client, embedder, events = fake_backend(tmp_path, monkeypatch)
     client.seed("gone-public")
     client.seed("gone-retired")
@@ -218,8 +220,25 @@ def test_factory_and_cli_fail_closed_when_catalog_cannot_be_read(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     monkeypatch.setenv("MEMFW_CATALOG_DB", str(tmp_path / "missing.sqlite3"))
+    monkeypatch.setenv("MEMFW_CATALOG_ADMIT_QDRANT", "1")
 
     with pytest.raises(ValueError, match="catalog tombstones"):
         qprovider.factory({"vault": str(tmp_path)})
     assert cli_main(["sync", "--vault", str(tmp_path)]) == 2
     assert "catalog tombstones" in capsys.readouterr().err
+
+
+def test_catalog_tombstones_are_not_loaded_when_qdrant_switch_is_off(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    database = tmp_path / "catalog.sqlite3"
+    write_catalog(database)
+    monkeypatch.setenv("MEMFW_CATALOG_DB", str(database))
+    monkeypatch.delenv("MEMFW_CATALOG_ADMIT_QDRANT", raising=False)
+
+    provider = qprovider.factory({"vault": str(tmp_path), "embedder": object()})
+    assert provider.tombstones == ()
+
+    monkeypatch.setenv("MEMFW_CATALOG_DB", str(tmp_path / "missing.sqlite3"))
+    provider = qprovider.factory({"vault": str(tmp_path), "embedder": object()})
+    assert provider.tombstones == ()

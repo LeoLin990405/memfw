@@ -286,7 +286,10 @@ def _read_catalog_tombstones() -> tuple[dict[str, Any], ...]:
 
 def _factory_tombstones(settings: Mapping[str, Any]) -> Iterable[Any] | None:
     configured = settings.get("tombstones")
-    if not os.environ.get("MEMFW_CATALOG_DB"):
+    if (
+        not os.environ.get("MEMFW_CATALOG_DB")
+        or os.environ.get("MEMFW_CATALOG_ADMIT_QDRANT") != "1"
+    ):
         return configured
     catalog = _read_catalog_tombstones()
     if configured is None:
