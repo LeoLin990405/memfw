@@ -424,9 +424,9 @@ def _projection_build(obj: ObjectRecord, profile: AdmissionProfile) -> Verdict:
     if obj.tier in profile.exclude_tiers:
         return Verdict("cold")
     if obj.join_status != "ok":
-        return Verdict(str(obj.join_status))
+        return Verdict(obj.join_status or "unjoined")
     if isinstance(obj.lifecycle, str) and obj.lifecycle in profile.exclude_lifecycle:
-        return Verdict(obj.lifecycle)
+        return Verdict(obj.lifecycle or "lifecycle")
     privacy = _privacy(obj)
     skipped = _clearance(frozenset(profile.skip_privacy), profile)
     if privacy in skipped or (profile.off_host and privacy not in {"public", "shared"}):
@@ -476,7 +476,7 @@ def _projection_resolve(obj: ObjectRecord, profile: AdmissionProfile) -> Verdict
         return Verdict("filtered_archived")
     # Resolved projection records use None for unavailable privacy, not public.
     privacy = "unknown" if obj.privacy is None else _privacy(obj)
-    if privacy not in _clearance(profile.clearance, profile) or (
+    if privacy == "unknown" or privacy not in _clearance(profile.clearance, profile) or (
         profile.off_host and privacy not in {"public", "shared"}
     ):
         return Verdict("filtered_privacy")
@@ -501,6 +501,8 @@ def _projection_resolve(obj: ObjectRecord, profile: AdmissionProfile) -> Verdict
         if not profile.include_retired:
             return Verdict("filtered_expired")
         labels.append("expired")
+    if privacy == "local-private":
+        labels.append("privacy:local-private")
     if obj.status == "disputed":
         labels.append("disputed")
     if obj.layer in {"anchor", "consolidated"}:
