@@ -691,6 +691,11 @@ class Repository(
             "floor_explanation",
             "kind",
             "input_hash",
+            "admission_snapshot",
+            "privacy",
+            "lifecycle",
+            "superseded_by",
+            "valid_to",
         }
         if set(details) - allowed:
             raise IntegrityError("Event details accept metadata keys only")

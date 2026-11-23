@@ -60,10 +60,20 @@ these rows instead of inventing a second freshness rule: `fresh` requires both
 Deletion, forget, retirement and transition to local-private write only
 `ref, reason, time`; no body is retained. `admit` rejects a tombstoned ref before
 all profile rules. Residue checks cover the catalogue, bm25s, Qdrant and QMD.
-Catalog rebuilds preserve active tombstones for surviving objects and clear a
-ref only when its event log records a restore/update at least as new as the
-latest tombstone; older create/update events cannot erase a newer withdrawal.
-All historical rows are preserved with deterministic newest-active semantics.
+`delete`, `external_delete` and `forget` events produce `deleted`; `supersede`
+produces `retired`. New `update` and `external_edit` events carry
+`after_hash` and a scalar `admission_snapshot=1` with `privacy`, `lifecycle`,
+`superseded_by` and `valid_to`. The builder replays each event's own snapshot
+through `admit()`, independently preserving privacy, lifecycle and expiry
+reasons; it never reinterprets history from the current file. Structurally
+invalid snapshots and legacy update events without one are no-ops, never
+restores. `create` and `memory_restore` remain explicit restores. A restore
+clears only tombstones no newer than its event time; older create/update events
+cannot erase a newer withdrawal. Remaining historical rows use deterministic
+newest-active semantics, including multiple reasons at the same timestamp.
+File absence alone does not fabricate a tombstone: without a replayable event,
+a deleted catalog cannot reconstruct that history. This is a known limitation
+of the legacy L0 deletion format, not a query-time bypass.
 When a projection's own admission switch and `MEMFW_CATALOG_DB` are both set, it
 loads active tombstones read-only and passes them into every primary and related
 admission, including runtime provider search. A read or validation failure fails

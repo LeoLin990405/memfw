@@ -1392,6 +1392,15 @@ class CatalogBuilder:
         if not path.exists():
             return tombstones
         raw, _mtime = self._read(path)
+        privacy_profile = AdmissionProfile(
+            name="projection",
+            stage="build",
+            kind_set=_PROJECTION_KINDS,
+            exclude_stubbed=False,
+            exclude_tiers=(),
+            exclude_lifecycle=(),
+            skip_privacy=frozenset({"local-private", "unknown"}),
+        )
         for line in raw.decode("utf-8").splitlines():
             if not line.strip():
                 continue
@@ -1406,7 +1415,75 @@ class CatalogBuilder:
             stamp = str(event.get("timestamp") or "1970-01-01T00:00:00Z")
             if kind in {"delete", "external_delete", "forget"}:
                 markers.append((Tombstone(ref=ref, reason="deleted", time=stamp), stamp, False))
-            elif kind in {"create", "update", "external_edit", "memory_restore"}:
+            elif kind == "supersede":
+                markers.append((Tombstone(ref=ref, reason="retired", time=stamp), stamp, False))
+            elif kind in {"update", "external_edit"}:
+                details = event.get("details")
+                after_hash = event.get("after_hash")
+                required = ("privacy", "lifecycle", "superseded_by", "valid_to")
+                if (
+                    not isinstance(details, dict)
+                    or type(details.get("admission_snapshot")) is not int
+                    or details.get("admission_snapshot") != 1
+                    or any(not isinstance(details.get(field), str) for field in required)
+                    or not isinstance(after_hash, str)
+                    or re.fullmatch(r"[0-9a-f]{64}", after_hash) is None
+                ):
+                    continue
+                parsed = parse_object_ref(ref)
+                assert parsed is not None
+                event_time = Tombstone(ref=ref, reason="snapshot", time=stamp).time
+                resolve_profile = AdmissionProfile(
+                    name="projection",
+                    stage="resolve",
+                    kind_set=_PROJECTION_KINDS,
+                    now=event_time,
+                )
+                privacy_record = ObjectRecord(
+                    ref=ref,
+                    kind=parsed.kind,
+                    content_hash=after_hash,
+                    privacy=details["privacy"],
+                    join_status="ok",
+                )
+                lifecycle_record = ObjectRecord(
+                    ref=ref,
+                    kind=parsed.kind,
+                    content_hash=after_hash,
+                    privacy="public",
+                    lifecycle=details["lifecycle"] or "active",
+                    superseded_by=details["superseded_by"],
+                    valid_to="",
+                    join_status="ok",
+                )
+                expiry_record = ObjectRecord(
+                    ref=ref,
+                    kind=parsed.kind,
+                    content_hash=after_hash,
+                    privacy="public",
+                    lifecycle="active",
+                    superseded_by="",
+                    valid_to=details["valid_to"],
+                    join_status="ok",
+                )
+                verdicts = (
+                    admit(privacy_record, privacy_profile),
+                    admit(lifecycle_record, resolve_profile),
+                    admit(expiry_record, resolve_profile),
+                )
+                reasons = {
+                    verdict.reason.removeprefix("filtered_")
+                    for verdict in verdicts
+                    if verdict.reason is not None
+                }
+                if reasons:
+                    for reason in sorted(reasons):
+                        markers.append(
+                            (Tombstone(ref=ref, reason=reason, time=stamp), stamp, False)
+                        )
+                else:
+                    markers.append((Tombstone(ref=ref, reason="restored", time=stamp), stamp, True))
+            elif kind in {"create", "memory_restore"}:
                 markers.append((Tombstone(ref=ref, reason="restored", time=stamp), stamp, True))
 
         # Fold by event time, not log order. Restores win ties and clear all older history.
