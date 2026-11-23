@@ -45,7 +45,14 @@ from .index import (
     split_frontmatter,
 )
 from .path_map import NotePathMap, clean_relative_note_path, exact_disk_file
-from .retrieval import HttpRerankerProvider, NotesRetriever, RetrievalConfig, query_coverage
+from .retrieval import (
+    DEFAULT_RERANK_BATCH_SIZE,
+    DEFAULT_RERANK_MODEL,
+    HttpRerankerProvider,
+    NotesRetriever,
+    RetrievalConfig,
+    query_coverage,
+)
 
 SERVER_INFO = {"name": "memfw-notes", "version": "0.5.0"}
 CLEARANCE_ENV = "MEMFW_NOTES_CLEARANCE"
@@ -313,10 +320,7 @@ class NotesGateway:
             path = exact_disk_file(self.root, rel)
             if path is None:
                 resolution = NotePathMap.from_root(self.root).resolve(rel)
-                if (
-                    resolution.status not in {"exact", "handelized"}
-                    or resolution.resolved is None
-                ):
+                if resolution.status not in {"exact", "handelized"} or resolution.resolved is None:
                     raise FileNotFoundError(raw_rel)
                 resolved_rel = resolution.resolved
                 path = exact_disk_file(self.root, resolved_rel)
@@ -510,7 +514,9 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--feedback-db", type=Path)
     parser.add_argument("--related-db", type=Path)
     parser.add_argument("--rerank-endpoint")
-    parser.add_argument("--rerank-model", default="reranker")
+    parser.add_argument("--rerank-model", default=DEFAULT_RERANK_MODEL)
+    parser.add_argument("--rerank-format", choices=("tei", "jina"), default="tei")
+    parser.add_argument("--rerank-batch-size", type=int, default=DEFAULT_RERANK_BATCH_SIZE)
     parser.add_argument(
         "--clearance",
         default=None,
@@ -544,7 +550,12 @@ def main(argv: list[str] | None = None) -> None:
         )
     reranker = None
     if args.rerank_endpoint:
-        reranker = HttpRerankerProvider(args.rerank_endpoint, model=args.rerank_model)
+        reranker = HttpRerankerProvider(
+            args.rerank_endpoint,
+            model=args.rerank_model,
+            api_format=args.rerank_format,
+            batch_size=args.rerank_batch_size,
+        )
     feedback_store = FeedbackStore(args.feedback_db) if args.feedback_db else None
     serve(
         NotesGateway(

@@ -78,7 +78,7 @@ from .notes import (
 from .notes.mcp import NotesGateway
 from .notes.mcp import serve as serve_notes_mcp
 from .notes.path_map import NotePathMap, clean_relative_note_path
-from .notes.retrieval import Mode
+from .notes.retrieval import DEFAULT_RERANK_BATCH_SIZE, DEFAULT_RERANK_MODEL, Mode
 from .okf import export_okf, validate_okf_bundle
 from .ontology.cli import app as concepts_app
 from .policies import PolicyName
@@ -260,7 +260,13 @@ def notes_search(
     rerank_endpoint: Annotated[
         str | None, typer.Option("--rerank-endpoint", help="llama.cpp /v1/rerank URL")
     ] = None,
-    rerank_model: Annotated[str, typer.Option("--rerank-model")] = "reranker",
+    rerank_model: Annotated[str, typer.Option("--rerank-model")] = DEFAULT_RERANK_MODEL,
+    rerank_format: Annotated[
+        str, typer.Option("--rerank-format", help="TEI or Jina/QMD wire format")
+    ] = "tei",
+    rerank_batch_size: Annotated[
+        int, typer.Option("--rerank-batch-size")
+    ] = DEFAULT_RERANK_BATCH_SIZE,
     rerank_candidates: Annotated[int, typer.Option("--rerank-candidates")] = 0,
     rerank_timeout: Annotated[float, typer.Option("--rerank-timeout")] = 60.0,
     meta: Annotated[
@@ -304,6 +310,8 @@ def notes_search(
             rerank_endpoint,
             model=rerank_model,
             timeout=rerank_timeout,
+            api_format=rerank_format,  # type: ignore[arg-type]
+            batch_size=rerank_batch_size,
         )
     retriever = NotesRetriever(
         index,

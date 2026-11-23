@@ -80,6 +80,65 @@ class FakeReranker:
         return ordered
 
 
+class HttpReranker:
+    """Mapping-candidate adapter for the shared HTTP provider and public tiers."""
+
+    def __init__(
+        self,
+        endpoint: str,
+        *,
+        model: str,
+        timeout: float = 60.0,
+        retries: int = 1,
+        max_doc_chars: int = 4000,
+        api_format: str = "jina",
+        batch_size: int = 20,
+        allow_remote: bool | None = None,
+    ) -> None:
+        from memfw.notes.retrieval import HttpRerankerProvider
+
+        self.provider = HttpRerankerProvider(
+            endpoint,
+            model=model,
+            timeout=timeout,
+            retries=retries,
+            max_doc_chars=max_doc_chars,
+            api_format=api_format,  # type: ignore[arg-type]
+            batch_size=batch_size,
+        )
+        self.name = self.provider.name
+        self.endpoint = endpoint
+        self.allow_remote = allow_remote
+
+    def rerank(
+        self, query: str, candidates: Sequence[Mapping[str, object]]
+    ) -> list[Mapping[str, object]]:
+        if not candidates:
+            return []
+        from memfw.notes import http as notes_http
+        from memfw.notes.index import NoteHit, remote_embedding_allowed
+
+        allow_remote = self.allow_remote
+        if allow_remote is None:
+            allow_remote = remote_embedding_allowed()
+        if not allow_remote and notes_http.embedder_sends_off_host(self.provider):
+            raise RuntimeError("reranker_error")
+        hits = [
+            NoteHit(
+                path=str(index),
+                title="",
+                heading="",
+                content=str(item.get("text") or ""),
+                score=0.0,
+                rank=index,
+                source="http-rerank-input",
+            )
+            for index, item in enumerate(candidates)
+        ]
+        ordered = self.provider.rerank(query, hits, top_k=len(hits))
+        return [candidates[int(hit.path)] for hit in ordered]
+
+
 def _id_multiset(candidates: Sequence[Mapping[str, object]]) -> list[str]:
     return sorted(str(item.get("id")) for item in candidates)
 
@@ -97,8 +156,12 @@ def rerank_for_tier(
     original = list(candidates)
     try:
         ordered = list(reranker.rerank(query, candidates))
-    except Exception:
-        _log.warning("reranker_error")
+    except Exception as exc:
+        from memfw.notes.retrieval import RerankerInvalidResponse
+
+        _log.warning(
+            "reranker_invalid" if isinstance(exc, RerankerInvalidResponse) else "reranker_error"
+        )
         return original
     if len(ordered) != len(original) or _id_multiset(ordered) != _id_multiset(original):
         _log.warning("reranker_invalid")

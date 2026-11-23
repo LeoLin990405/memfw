@@ -13,6 +13,7 @@ import urllib.request
 import uuid
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
+from math import isfinite
 from typing import Literal, Protocol
 
 import jieba
@@ -25,6 +26,8 @@ from .index import SEMANTIC_QUERY_WITHHELD, NoteHit, NotesIndex, remote_embeddin
 #: query or passage sent) because the operator did not opt in.
 RERANK_WITHHELD = "rerank_withheld"
 REWRITE_WITHHELD = "rewrite_withheld"
+DEFAULT_RERANK_MODEL = "Alibaba-NLP/gte-multilingual-reranker-base"
+DEFAULT_RERANK_BATCH_SIZE = 20
 
 Mode = Literal["fts", "vector", "hybrid"]
 
@@ -45,8 +48,12 @@ class NoOpReranker:
         return list(candidates[:top_k])
 
 
+class RerankerInvalidResponse(RuntimeError):
+    """A syntactically valid HTTP response that violates rerank id conservation."""
+
+
 class HttpRerankerProvider:
-    """OpenAI/llama.cpp ``/v1/rerank`` client with bounded truncation."""
+    """TEI and Jina/QMD/llama.cpp rerank client with bounded truncation."""
 
     def __init__(
         self,
@@ -56,28 +63,42 @@ class HttpRerankerProvider:
         timeout: float = 60.0,
         retries: int = 1,
         max_doc_chars: int = 4000,
+        api_format: Literal["tei", "jina"] = "jina",
+        batch_size: int = DEFAULT_RERANK_BATCH_SIZE,
     ) -> None:
         if max_doc_chars < 1:
             raise ValueError("max_doc_chars must be positive")
+        if api_format not in {"tei", "jina"}:
+            raise ValueError("api_format must be tei or jina")
+        if not isfinite(timeout) or timeout <= 0:
+            raise ValueError("timeout must be positive and finite")
+        if (
+            isinstance(batch_size, bool)
+            or not isinstance(batch_size, int)
+            or not 1 <= batch_size <= 32
+        ):
+            raise ValueError("batch_size must be an integer within [1, 32]")
         self.endpoint = endpoint
         self.model = model
         self.name = f"http-rerank:{model}"
         self.timeout = timeout
         self.retries = max(0, retries)
         self.max_doc_chars = max_doc_chars
+        self.api_format = api_format
+        self.batch_size = batch_size
 
-    def rerank(self, query: str, candidates: Sequence[NoteHit], *, top_k: int) -> list[NoteHit]:
-        if not candidates:
-            return []
+    def _request_batch(self, query: str, candidates: Sequence[NoteHit]) -> list[tuple[float, int]]:
         documents = [hit.content[: self.max_doc_chars] for hit in candidates]
-        payload = json.dumps(
-            {
+        if self.api_format == "tei":
+            request_body: dict[str, object] = {"query": query, "texts": documents}
+        else:
+            request_body = {
                 "model": self.model,
                 "query": query,
                 "documents": documents,
-                "top_n": min(top_k, len(candidates)),
+                "top_n": len(candidates),
             }
-        ).encode("utf-8")
+        payload = json.dumps(request_body).encode("utf-8")
         last: Exception | None = None
         for attempt in range(self.retries + 1):
             try:
@@ -88,51 +109,76 @@ class HttpRerankerProvider:
                 )
                 with notes_http.open_http(request, timeout=self.timeout) as response:
                     body = json.loads(response.read().decode("utf-8"))
-                if isinstance(body, dict):
-                    rows = body.get("results")
-                else:
+                if self.api_format == "tei":
                     rows = body
-                if not isinstance(rows, list):
-                    raise RuntimeError("reranker returned an unexpected response")
-                scored: list[tuple[float, NoteHit]] = []
+                else:
+                    rows = body.get("results") if isinstance(body, dict) else None
+                if not isinstance(rows, list) or len(rows) != len(candidates):
+                    raise RerankerInvalidResponse("reranker_invalid")
+                scored: list[tuple[float, int]] = []
+                seen: set[int] = set()
                 for row in rows:
                     if not isinstance(row, dict):
-                        continue
+                        raise RerankerInvalidResponse("reranker_invalid")
                     index = row.get("index")
-                    score = row.get("relevance_score", row.get("score"))
+                    score = (
+                        row.get("score") if self.api_format == "tei" else row.get("relevance_score")
+                    )
                     if (
                         isinstance(index, bool)
                         or not isinstance(index, int)
                         or index < 0
                         or index >= len(candidates)
+                        or index in seen
                         or isinstance(score, bool)
                         or not isinstance(score, (int, float))
                     ):
-                        continue
-                    scored.append((float(score), candidates[index]))
-                if not scored:
-                    raise RuntimeError("reranker returned no valid scores")
-                scored.sort(key=lambda item: item[0], reverse=True)
-                return [
-                    NoteHit(
-                        path=hit.path,
-                        title=hit.title,
-                        heading=hit.heading,
-                        content=hit.content,
-                        score=score,
-                        rank=position,
-                        source=f"rerank:{hit.source}",
-                        tags=hit.tags,
-                        section_id=hit.section_id,
-                        content_hash=hit.content_hash,
-                    )
-                    for position, (score, hit) in enumerate(scored[:top_k], start=1)
-                ]
+                        raise RerankerInvalidResponse("reranker_invalid")
+                    try:
+                        numeric_score = float(score)
+                    except (OverflowError, ValueError) as exc:
+                        raise RerankerInvalidResponse("reranker_invalid") from exc
+                    if not isfinite(numeric_score):
+                        raise RerankerInvalidResponse("reranker_invalid")
+                    seen.add(index)
+                    scored.append((numeric_score, index))
+                if seen != set(range(len(candidates))):
+                    raise RerankerInvalidResponse("reranker_invalid")
+                return scored
+            except RerankerInvalidResponse:
+                raise
             except Exception as exc:  # noqa: BLE001 - retry/degrade boundary
                 last = exc
                 if attempt < self.retries:
                     continue
-        raise RuntimeError(f"rerank request failed: {last}") from last
+        raise RuntimeError("reranker_error") from last
+
+    def rerank(self, query: str, candidates: Sequence[NoteHit], *, top_k: int) -> list[NoteHit]:
+        if not candidates or top_k == 0:
+            return []
+        if top_k < 0:
+            raise ValueError("top_k must be non-negative")
+        scored: list[tuple[float, int, NoteHit]] = []
+        for start in range(0, len(candidates), self.batch_size):
+            batch = candidates[start : start + self.batch_size]
+            for score, index in self._request_batch(query, batch):
+                scored.append((score, start + index, batch[index]))
+        scored.sort(key=lambda item: (-item[0], item[1]))
+        return [
+            NoteHit(
+                path=hit.path,
+                title=hit.title,
+                heading=hit.heading,
+                content=hit.content,
+                score=score,
+                rank=position,
+                source=f"rerank:{hit.source}",
+                tags=hit.tags,
+                section_id=hit.section_id,
+                content_hash=hit.content_hash,
+            )
+            for position, (score, _index, hit) in enumerate(scored[:top_k], start=1)
+        ]
 
 
 @dataclass(frozen=True)
@@ -490,16 +536,29 @@ class NotesRetriever:
             tail = candidates[self.config.rerank_candidates :]
             try:
                 reranked_head = self.reranker.rerank(query, head, top_k=len(head))
-                if not reranked_head:
-                    raise RuntimeError("reranker returned no candidates")
-                known = {(hit.path, hit.section_id) for hit in head}
-                valid = [hit for hit in reranked_head if (hit.path, hit.section_id) in known]
-                if not valid:
-                    raise RuntimeError("reranker returned unknown candidates")
-                candidates = _dedupe([*valid, *tail])
+                if isinstance(self.reranker, HttpRerankerProvider):
+                    before = sorted((hit.path, str(hit.section_id)) for hit in head)
+                    after = sorted((hit.path, str(hit.section_id)) for hit in reranked_head)
+                    if len(reranked_head) != len(head) or before != after:
+                        raise RerankerInvalidResponse("reranker_invalid")
+                    candidates = [*reranked_head, *tail]
+                else:
+                    # Legacy injected rerankers keep the pre-HTTP partial-result behaviour.
+                    if not reranked_head:
+                        raise RuntimeError("reranker returned no candidates")
+                    known = {(hit.path, hit.section_id) for hit in head}
+                    valid = [hit for hit in reranked_head if (hit.path, hit.section_id) in known]
+                    if not valid:
+                        raise RuntimeError("reranker returned unknown candidates")
+                    candidates = _dedupe([*valid, *tail])
                 reranked = True
-            except Exception as exc:  # noqa: BLE001 - rerank failure degrades
-                errors.append(f"rerank: {exc}")
+            except RerankerInvalidResponse:
+                errors.append("reranker_invalid")
+            except Exception as exc:  # noqa: BLE001 - degrade without suppressing hits
+                if isinstance(self.reranker, HttpRerankerProvider):
+                    errors.append("reranker_error")
+                else:
+                    errors.append(f"rerank: {exc}")
         for rank, hit in enumerate(candidates[:final_k], start=1):
             candidates[rank - 1] = NoteHit(
                 path=hit.path,
