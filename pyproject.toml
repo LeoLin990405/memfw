@@ -53,7 +53,6 @@ members = [
     "packages/memfw-recall",
     "packages/memfw-pipeline",
     "packages/memfw-wiki-gate",
-    "packages/memfw-catalog-contract",
     "packages/adapters/memfw-adapter-deepseek",
     "packages/adapters/memfw-adapter-bm25s",
     "packages/adapters/memfw-adapter-qdrant",
