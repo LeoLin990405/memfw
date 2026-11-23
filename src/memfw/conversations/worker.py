@@ -95,6 +95,10 @@ CHUNK_CHARS = 32_000
 TURN_INPUT_CHARS = 4_000
 MAX_ATTEMPTS = 3
 SCAN_PAGE = 200
+SCAN_TIME_PAGE = 8  # bound one source page so it cannot consume the whole scan budget
+SCAN_TIME_SHARE = 0.35  # leave most of each run for already-queued work
+SCAN_FULL_INTERVAL = 8  # periodic full pass catches late arrivals with old timestamps
+STARVATION_RUNS = 8
 VERBATIM_CHARS = 40
 KIND_ORDER = {"chunk_summary": 0, "session_summary": 1, "memory_claims": 2, "episode": 3}
 #: Backend codes that stop the run and leave the job queued (``max_tokens`` is the
@@ -285,7 +289,8 @@ class WorkState:
                 name TEXT PRIMARY KEY, position INTEGER NOT NULL DEFAULT 0,
                 passes INTEGER NOT NULL DEFAULT 0, updated_at TEXT NOT NULL DEFAULT '',
                 last_updated_at TEXT NOT NULL DEFAULT '', last_app TEXT NOT NULL DEFAULT '',
-                last_session_id TEXT NOT NULL DEFAULT '');
+                last_session_id TEXT NOT NULL DEFAULT '',
+                prompt_version TEXT NOT NULL DEFAULT '');
             CREATE TABLE IF NOT EXISTS unstamped_seen (
                 app TEXT NOT NULL, session_id TEXT NOT NULL, fingerprint TEXT NOT NULL,
                 first_seen TEXT NOT NULL, PRIMARY KEY (app, session_id));
@@ -315,7 +320,7 @@ class WorkState:
         cursor_columns = {
             str(row[1]) for row in connection.execute("PRAGMA table_info(scan_cursor)")
         }
-        for column in ("last_updated_at", "last_app", "last_session_id"):
+        for column in ("last_updated_at", "last_app", "last_session_id", "prompt_version"):
             if column not in cursor_columns:
                 connection.execute(
                     f"ALTER TABLE scan_cursor ADD COLUMN {column} TEXT NOT NULL DEFAULT ''"
@@ -461,6 +466,10 @@ class WorkState:
                     "SELECT status, report FROM runs ORDER BY started_at DESC LIMIT ?",
                     (limit,),
                 ).fetchall()
+                starvation_recent = connection.execute(
+                    "SELECT report FROM runs ORDER BY started_at DESC LIMIT ?",
+                    (STARVATION_RUNS,),
+                ).fetchall()
             except sqlite3.Error:
                 return {
                     "state": "present",
@@ -512,6 +521,32 @@ class WorkState:
                 value = job_counts.get(name, 0)
                 if isinstance(value, int) and not isinstance(value, bool):
                     good += value
+        backlog = any(
+            name.endswith(":pending") or name.endswith(":running")
+            for name, count in jobs.items()
+            if count > 0
+        )
+        starved = backlog and len(starvation_recent) >= STARVATION_RUNS
+        for row in starvation_recent:
+            try:
+                payload = json.loads(row["report"] or "{}")
+            except ValueError:
+                payload = {}
+            raw_jobs = payload.get("jobs") if isinstance(payload, dict) else None
+            job_counts = raw_jobs if isinstance(raw_jobs, dict) else {}
+            completed = sum(
+                value
+                for name, value in job_counts.items()
+                if name.endswith(":done")
+                and isinstance(value, int)
+                and not isinstance(value, bool)
+                and value > 0
+            )
+            if completed:
+                starved = False
+                break
+        if starved:
+            reasons["worker_starved"] = reasons.get("worker_starved", 0) + 1
         share = round(bad / (bad + good), 4) if bad + good else 0.0
         return {
             "state": "present",
@@ -521,6 +556,7 @@ class WorkState:
             "summaries_24h": summaries_24h,
             "recent_runs": {"n": limit, "degraded_or_refused": degraded, "reasons": reasons},
             "bad_output_share": share,
+            **({"worker_starved": True} if starved else {}),
         }
 
 
@@ -817,7 +853,11 @@ class ConversationWorker:
                 except Exception as exc:  # codes only; never the message
                     report.ingest = {"status": "error", "error": type(exc).__name__}
             if self.source.available():
-                self._scan(report)
+                # conv-v1 backlog gets first claim on the run. conv-v2 keeps its existing
+                # session-start/finish ordering, including the new-session reserve.
+                if self.prompt_version == PROMPT_VERSION:
+                    self._execute(report, started)
+                self._scan(report, started)
                 self._execute(report, started)
             else:
                 report.stopped = "store_unavailable"
@@ -892,22 +932,53 @@ class ConversationWorker:
 
     # -- scan + plan ----------------------------------------------------------------
 
-    def _scan(self, report: RunReport) -> None:
-        """Queue changed, idle sessions, fairly across runs.
+    def _scan_watermark(self) -> tuple[str, int, str]:
+        with self.state.open() as connection:
+            rows = dict(
+                connection.execute(
+                    "SELECT key, value FROM meta WHERE key IN"
+                    " ('scan_high_water', 'scan_incremental_runs', 'scan_prompt_version')"
+                ).fetchall()
+            )
+        try:
+            incremental = max(0, int(rows.get("scan_incremental_runs", 0)))
+        except (TypeError, ValueError):
+            incremental = 0
+        return (
+            str(rows.get("scan_high_water") or ""),
+            incremental,
+            str(rows.get("scan_prompt_version") or ""),
+        )
 
-        ``source.sessions`` lists newest first, ordered by ``(updated_at DESC,
-        app, session_id)``. Scanning only from the top would starve older
-        sessions whenever the backlog exceeds ``max_scan`` (or ``max_sessions``
-        is reached first). So each run scans a short head window (fresh sessions
-        are picked up promptly) and then resumes from a **keyset cursor**: the
-        last session the previous run visited. The walk continues at the first
-        session strictly after it in that order. A session that is updated
-        rises to the top (into the head window), and nothing after the cursor
-        moves, so the cursor walk neither skips nor repeats sessions. Past the
-        oldest session it wraps to the newest.
+    def _save_scan_watermark(
+        self, watermark: str, incremental_runs: int, prompt_version: str
+    ) -> None:
+        with self.state.open() as connection:
+            connection.executemany(
+                "INSERT INTO meta(key, value) VALUES(?, ?)"
+                " ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                [
+                    ("scan_high_water", watermark),
+                    ("scan_incremental_runs", str(incremental_runs)),
+                    ("scan_prompt_version", prompt_version),
+                ],
+            )
+
+    def _scan(self, report: RunReport, started: float | None = None) -> None:
+        """Queue changed, idle sessions within a bounded share of this run.
+
+        Pending jobs run before this method. A completed pass records the greatest
+        session ``updated_at`` as its high-water mark; later runs query only sessions
+        at/after it. After eight consecutive incremental runs (runs #2-#9 after a
+        full pass), run #10 ignores the mark and performs a full pass, so
+        late-arriving old-timestamp sessions are eventually covered too.
+        Internal callers without ``started`` keep the legacy full-scan behavior.
         """
 
+        legacy_full = started is None
+        started = self.monotonic() if started is None else started
         cutoff = self.now() - timedelta(minutes=self.budgets.idle_minutes)
+        deadline = started + max(0.0, float(self.budgets.max_seconds)) * SCAN_TIME_SHARE
         exclude = tuple(
             sorted(
                 set(self.policy.hidden())
@@ -915,36 +986,77 @@ class ConversationWorker:
             )
         )
         budget = int(self.budgets.max_scan)
-        # The head window may queue at most half the sessions, and never all of
-        # them: at least one is always left for the cursor walk, so a busy top of
-        # the list cannot stall the cursor. With max_sessions 1 there is no head
-        # window and the one session goes to the cursor walk.
         sessions = int(self.budgets.max_sessions)
         head_quota = min(sessions - 1, max(1, sessions // 2)) if sessions >= 2 else 0
-        head = min(SCAN_PAGE, budget // 4) if head_quota else 0
+        head_size = SCAN_PAGE if legacy_full else 2
+        head = min(head_size, budget // 4) if head_quota else 0
         if sessions <= 0 or budget <= 0:
             return
+        watermark, incremental_runs, scan_version = self._scan_watermark()
+        full_refresh = incremental_runs >= SCAN_FULL_INTERVAL
+        version_changed = bool(scan_version != self.prompt_version)
+        with self.state.open() as connection:
+            has_unstamped = connection.execute(
+                "SELECT 1 FROM unstamped_seen LIMIT 1"
+            ).fetchone() is not None
+            if self.prompt_version == PROMPT_VERSION:
+                has_other_version = (
+                    connection.execute(
+                        "SELECT 1 FROM session_state WHERE fingerprint LIKE '%#%' LIMIT 1"
+                    ).fetchone()
+                    is not None
+                )
+            else:
+                has_other_version = (
+                    connection.execute(
+                        "SELECT 1 FROM session_state WHERE fingerprint NOT LIKE ? LIMIT 1",
+                        (f"%#{self.prompt_version}",),
+                    ).fetchone()
+                    is not None
+                )
+        since = (
+            None
+            if (
+                legacy_full
+                or full_refresh
+                or has_unstamped
+                or has_other_version
+                or version_changed
+                or not watermark
+            )
+            else watermark
+        )
+        max_seen = "" if since is None else since
         self._held_back = 0
         self._replan_floor = self._newest_floor(exclude)
-        key, passes = self._scan_cursor()
-        start = self._keyset_offset(exclude, key) if key else 0
+        key, passes, position, cursor_version = self._scan_cursor()
+        if (cursor_version and cursor_version != self.prompt_version) or (
+            not cursor_version and scan_version and scan_version != self.prompt_version
+        ):
+            start = 0
+        elif legacy_full and key:
+            start = self._keyset_offset(exclude, key)
+        elif key:
+            start = position
+        else:
+            start = 0
         seen: set[tuple[str, str]] = set()
-        state = {"queued": 0, "scanned": 0}
+        state = {"queued": 0, "scanned": 0, "time_exceeded": False}
         last: list[SessionInfo] = []
 
         def visit(info: SessionInfo, quota: int) -> bool:
-            """Handle one session; True when ``quota`` sessions have been queued."""
-
+            nonlocal max_seen
             key = (info.app, info.session_id)
             if key in seen:
                 return state["queued"] >= quota
             seen.add(key)
+            if (ts_key(info.updated_at) or "") > (ts_key(max_seen) or ""):
+                max_seen = info.updated_at
             report.sessions_scanned += 1
             if not self.policy.processable(info.app):
                 return False
             updated = _parse_ts(info.updated_at)
             if updated is None:
-                # No usable timestamp: last activity is unknown, so not idle yet.
                 updated = self._first_seen_unchanged(info)
             if updated > cutoff:
                 report.sessions_waiting_idle += 1
@@ -960,16 +1072,30 @@ class ConversationWorker:
         ) -> tuple[int, bool, bool]:
             """Scan from ``offset``; returns (next offset, reached end, quota used)."""
 
+            pages = 0
             while state["scanned"] < budget and (stop is None or offset < stop):
-                want = min(SCAN_PAGE, budget - state["scanned"])
+                if pages and self.monotonic() >= deadline:
+                    state["time_exceeded"] = True
+                    break
+                want = min(SCAN_TIME_PAGE, budget - state["scanned"])
                 if stop is not None:
                     want = min(want, stop - offset)
-                page = self.source.sessions(exclude=exclude, limit=want, offset=offset)
+                page = self.source.sessions(
+                    exclude=exclude, since=since, limit=want, offset=offset
+                )
+                pages += 1
+                if pages > 1 and self.monotonic() > deadline:
+                    # Later pages stop at the scan share. The first page is always planned,
+                    # preserving the conv-v2 plan-then-execute contract even at zero budget.
+                    state["time_exceeded"] = True
+                    break
                 for index, info in enumerate(page):
                     state["scanned"] += 1
                     if track:
                         last[:] = [info]
                     if visit(info, quota):
+                        if index == len(page) - 1 and len(page) < want:
+                            return offset + index + 1, True, True
                         return offset + index + 1, False, True
                 offset += len(page)
                 if len(page) < want:
@@ -977,27 +1103,32 @@ class ConversationWorker:
             return offset, False, False
 
         if head_quota > 0:
-            # The head window only: a full quota here just ends it. When the whole
-            # window was seen, the cursor walk need not see it again.
             _offset, _end, head_full = walk(0, head, head_quota, track=False)
             if not head_full:
                 start = max(start, head)
         report.scan_cursor_start = start
-        offset, end, full = walk(start, None, sessions, track=True)
-        if end and not full:
-            # Past the oldest session: wrap to the newest and use what is left of
-            # this run's budget, up to where this run's cursor walk began.
+        if state["time_exceeded"]:
+            offset, end, full = start, False, False
+        else:
+            offset, end, full = walk(start, None, sessions, track=True)
+        if end:
             passes += 1
             report.scan_wrapped = True
-            last.clear()
-            offset, _end, _full = walk(0, start, sessions, track=True)
-            if not last or offset >= start:
-                # A whole pass is done: the next run starts again at the top.
+            if not full and not state["time_exceeded"]:
+                last.clear()
+                offset, _end, _full = walk(0, start, sessions, track=True)
+            completed = start <= head or (not full and offset >= start)
+            if completed and not state["time_exceeded"]:
+                self._save_scan_watermark(
+                    max_seen, 0 if since is None else incremental_runs + 1, self.prompt_version
+                )
                 report.scan_cursor_end = 0
                 self._save_scan_cursor(None, 0, passes)
                 return
         report.scan_cursor_end = offset
         self._save_scan_cursor(last[0] if last else None, offset, passes)
+        if state["time_exceeded"]:
+            report.stopped = "scan_budget"
 
     def _first_seen_unchanged(self, info: SessionInfo) -> datetime:
         """When this run's worker first saw ``info`` in its current shape.
@@ -1059,22 +1190,24 @@ class ConversationWorker:
                 low = middle
         return high
 
-    def _scan_cursor(self) -> tuple[tuple[str, str, str] | None, int]:
+    def _scan_cursor(self) -> tuple[tuple[str, str, str] | None, int, int, str]:
         with self.state.open() as connection:
             row = connection.execute(
-                "SELECT passes, last_updated_at, last_app, last_session_id FROM scan_cursor"
-                " WHERE name = 'sessions'"
+                "SELECT position, passes, last_updated_at, last_app, last_session_id,"
+                " prompt_version FROM scan_cursor WHERE name = 'sessions'"
             ).fetchone()
         if row is None:
-            return None, 0
+            return None, 0, 0, ""
         passes = max(0, int(row["passes"]))
+        position = max(0, int(row["position"]))
+        cursor_version = str(row["prompt_version"] or "")
         if not row["last_app"] and not row["last_session_id"]:
-            return None, passes
+            return None, passes, 0, cursor_version
         return (
             str(row["last_updated_at"]),
             str(row["last_app"]),
             str(row["last_session_id"]),
-        ), passes
+        ), passes, position, cursor_version
 
     def _save_scan_cursor(self, last: SessionInfo | None, position: int, passes: int) -> None:
         """Remember the last session visited (``None``: start at the top next run)."""
@@ -1083,12 +1216,14 @@ class ConversationWorker:
         with self.state.open() as connection:
             connection.execute(
                 "INSERT INTO scan_cursor (name, position, passes, updated_at, last_updated_at,"
-                " last_app, last_session_id) VALUES ('sessions', ?, ?, ?, ?, ?, ?)"
+                " last_app, last_session_id, prompt_version)"
+                " VALUES ('sessions', ?, ?, ?, ?, ?, ?, ?)"
                 " ON CONFLICT (name) DO UPDATE SET position = excluded.position,"
                 " passes = excluded.passes, updated_at = excluded.updated_at,"
                 " last_updated_at = excluded.last_updated_at, last_app = excluded.last_app,"
-                " last_session_id = excluded.last_session_id",
-                (position, passes, self.now().isoformat(), *values),
+                " last_session_id = excluded.last_session_id,"
+                " prompt_version = excluded.prompt_version",
+                (position, passes, self.now().isoformat(), *values, self.prompt_version),
             )
 
     def _plan(self, info: SessionInfo) -> bool:

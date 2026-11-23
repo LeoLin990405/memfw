@@ -86,6 +86,7 @@ def test_memfw_dream_is_a_command_group_with_run() -> None:
     assert {command.name for command in dream.registered_commands} == {
         "run",
         "skills",
+        "v0",
         "accept-question",
         "reject-question",
     }
