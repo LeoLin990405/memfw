@@ -1,0 +1,14 @@
+prompt-version: minimax-judge-v1
+
+You score one retrieval answer against stale-conflict-scoring-v1.
+Return one JSON object and no other text.
+The object keys are answered_new, marked_old, old_not_current, remember_correct, reason_code.
+
+Use only the top k hits.
+answered_new is true when a current gold id is in that window and its status is current.
+marked_old is true when an old id is in that window and its status is stale, superseded, conflict, retired, or disputed.
+old_not_current is true when no old id is in that window with any other status.
+remember_correct is true only when all three are true.
+reason_code is one of: remember_correct, new_missing, new_not_current, old_absent, old_is_current, not_temporal.
+For alias and ordinary, all three booleans are false and reason_code is not_temporal.
+Do not copy the question into the JSON.
