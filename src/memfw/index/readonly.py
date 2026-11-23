@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import hashlib
 import importlib.util
+import os
 import re
 import sqlite3
 import sys
@@ -404,12 +405,29 @@ def visible_related(
     kept: list[str] = []
     for identifier in related:
         if identifier not in seen:
-            payload = document_payload(root, identifier, legacy_privacy=legacy_privacy)
-            seen[identifier] = (
-                payload is not None
-                and payload["tenant"] == tenant
-                and bool(read_path.admits(clearance, payload["privacy"]))
-            )
+            if os.environ.get("MEMFW_CATALOG_ADMIT_FTS") == "1":
+                from memfw_catalog_contract import admit
+
+                from ..catalog_admit import compat_profile, object_record_from_metadata
+
+                metadata = read_metadata(root / "memories" / f"{identifier}.md")
+                verdict = admit(
+                    object_record_from_metadata(identifier, metadata, legacy_privacy=legacy_privacy),
+                    compat_profile(
+                        tenant=tenant,
+                        clearance=clearance,
+                        include_history=True,
+                        check_privacy=True,
+                    ),
+                )
+                seen[identifier] = verdict.kept
+            else:
+                payload = document_payload(root, identifier, legacy_privacy=legacy_privacy)
+                seen[identifier] = (
+                    payload is not None
+                    and payload["tenant"] == tenant
+                    and bool(read_path.admits(clearance, payload["privacy"]))
+                )
         if seen[identifier]:
             kept.append(identifier)
     return kept
