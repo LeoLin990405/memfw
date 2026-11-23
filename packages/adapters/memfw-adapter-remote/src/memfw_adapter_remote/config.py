@@ -118,7 +118,15 @@ _FORBIDDEN_CLI_SECRET_FLAGS: Final[frozenset[str]] = frozenset(
     f"--{key}" for key in _FORBIDDEN_CLI_SECRET_KEYS
 )
 _FORBIDDEN_SSH_OPTIONS: Final[frozenset[str]] = frozenset(
-    {"proxycommand", "localcommand", "permitlocalcommand"}
+    {
+        "proxycommand",
+        "localcommand",
+        "permitlocalcommand",
+        "localforward",
+        "remoteforward",
+        "dynamicforward",
+        "remotecommand",
+    }
 )
 _SSH_BOOL_SHORT_FLAGS: Final[frozenset[str]] = frozenset("46AaCfGgKkMNnqsTtVvXxYy")
 
@@ -154,6 +162,8 @@ def is_forbidden_collection(collection: str | None) -> bool:
         cleaned = decoded
     cleaned = cleaned.strip().lower().replace("\\", "/")
     cleaned = cleaned.split("#", 1)[0].split("?", 1)[0].strip()
+    if not cleaned:
+        return False
     while True:
         if cleaned.startswith("qmd://"):
             cleaned = cleaned[len("qmd://") :].strip()
@@ -165,11 +175,13 @@ def is_forbidden_collection(collection: str | None) -> bool:
         return False
     stack: list[str] = []
     for seg in cleaned.split("/"):
-        s = seg.strip()
+        s = seg.split(";", 1)[0].strip()
         if not s or s == ".":
             continue
         if s == "..":
             if stack:
+                if stack[0] in FORBIDDEN_COLLECTIONS:
+                    return True
                 stack.pop()
             continue
         stack.append(s)
@@ -212,25 +224,29 @@ def is_tailscale_host(host: str | None) -> bool:
     return address in _TS_IPV6_NET
 
 
+def _is_bad_url_path_text(path: str) -> bool:
+    return (
+        "//" in path
+        or "\\" in path
+        or ";" in path
+        or ".." in path.split("/")
+        or "#" in path
+        or "?" in path
+        or _has_control_or_whitespace(path)
+    )
+
+
 def _has_bad_url_path(path: str) -> bool:
     current = path
-    for pass_idx in range(3):
-        if (
-            "//" in current
-            or "\\" in current
-            or ";" in current
-            or ".." in current.split("/")
-            or "#" in current
-            or "?" in current
-            or _has_control_or_whitespace(current)
-        ):
-            return True
-        if pass_idx == 2:
-            break
+    if _is_bad_url_path_text(current):
+        return True
+    for _ in range(4):
         decoded = unquote(current)
         if decoded == current:
             break
         current = decoded
+        if _is_bad_url_path_text(current):
+            return True
     return False
 
 
@@ -380,7 +396,9 @@ class EmbedderIdentity:
         }
 
 
-def _check_local_embedder_endpoint(embedder: Any) -> None:
+def check_local_embedder_endpoint(embedder: Any) -> None:
+    """Verify that a Tier B local embedder does not target a non-loopback endpoint."""
+
     if embedder is None or getattr(embedder, "local", None) is True:
         return
     for attr in ("endpoint", "base_url", "url"):
@@ -395,6 +413,9 @@ def _check_local_embedder_endpoint(embedder: Any) -> None:
             raise ValueError("tier_b_local_embedder_required") from exc
         if not is_loopback_host(hostname):
             raise ValueError("tier_b_local_embedder_required")
+
+
+_check_local_embedder_endpoint = check_local_embedder_endpoint
 
 
 def _check_local_embedding_env() -> None:
@@ -439,7 +460,7 @@ def extract_local_embedder_identity(
     """Extract and validate local embedder identity (enforcing Tier B loopback gate)."""
 
     if require_local_embedder:
-        _check_local_embedder_endpoint(embedder)
+        check_local_embedder_endpoint(embedder)
 
     for label, value in (
         ("model_name", model_name),
@@ -602,14 +623,16 @@ def _validate_ssh_executable(
 
 def _check_ssh_o_value(opt: str) -> None:
     opt_clean = opt.strip().lower().lstrip("=").strip()
-    opt_key = opt_clean.split("=", 1)[0].split(None, 1)[0].strip()
-    if opt_key in _FORBIDDEN_SSH_OPTIONS or any(
-        bad in opt_key for bad in _FORBIDDEN_SSH_OPTIONS
-    ):
+    parts = re.split(r"[\s=]+", opt_clean, maxsplit=1)
+    opt_key = parts[0].lower()
+    rest = parts[1] if len(parts) > 1 else ""
+    if opt_key in _FORBIDDEN_SSH_OPTIONS:
         raise ValueError("forbidden_ssh_option")
-    if opt_key == "setenv" and "=" in opt_clean:
-        inner = opt_clean.split("=", 1)[1].strip()
-        if "=" in inner and inner.split("=", 1)[0].strip() in _FORBIDDEN_CLI_SECRET_KEYS:
+    if opt_key == "setenv" and "=" in rest:
+        inner_key = rest.split("=", 1)[0].strip().lower().replace("-", "_")
+        if inner_key in SECRET_KEYS or any(
+            marker in inner_key for marker in _SECRET_QUERY_MARKERS
+        ):
             raise ValueError("inline_secret_forbidden")
 
 
@@ -1006,7 +1029,7 @@ class Settings:
             )
 
         if tier == "B":
-            _check_local_embedder_endpoint(embedder)
+            check_local_embedder_endpoint(embedder)
             _check_local_embedding_env()
 
         embedder_identity: EmbedderIdentity | None = None
@@ -1093,6 +1116,7 @@ __all__ = [
     "EmbedderIdentity",
     "Settings",
     "check_endpoint",
+    "check_local_embedder_endpoint",
     "check_remote_embedder_identity",
     "extract_local_embedder_identity",
     "is_forbidden_collection",

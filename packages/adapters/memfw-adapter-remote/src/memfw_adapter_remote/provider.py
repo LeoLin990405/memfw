@@ -30,6 +30,7 @@ from collections.abc import Mapping, Sequence
 from collections.abc import Set as AbstractSet
 from datetime import datetime
 from typing import Any, Literal
+from urllib.parse import unquote
 
 from ._ports import (
     MEMORY_ID_RE,
@@ -52,6 +53,7 @@ from .config import (
     EmbedderIdentity,
     Settings,
     check_endpoint,
+    check_local_embedder_endpoint,
     check_remote_embedder_identity,
     extract_local_embedder_identity,
     is_forbidden_collection,
@@ -239,11 +241,31 @@ def _safe_relative_path(path_value: Any, *, collection: str) -> str | None:
     return text
 
 
+def _has_unsafe_row_path(value: str) -> bool:
+    current = value
+    for pass_idx in range(4):
+        normalized = current.replace("\\", "/")
+        if ";" in normalized or ".." in normalized.split("/"):
+            return True
+        path_only = normalized.split("#", 1)[0].split("?", 1)[0]
+        if any(seg.strip() == ".." for seg in path_only.split("/")):
+            return True
+        if pass_idx == 3:
+            break
+        decoded = unquote(current)
+        if decoded == current:
+            break
+        current = decoded
+    return False
+
+
 def _row_forbidden(row: Mapping[str, Any]) -> bool:
     for key in ("collection", "file", "uri", "path"):
         value = row.get(key)
         if value is not None:
             if not isinstance(value, str) or is_forbidden_collection(value):
+                return True
+            if key in ("file", "path", "uri") and _has_unsafe_row_path(value):
                 return True
     return False
 
@@ -266,25 +288,30 @@ def _row_admitted(row: Mapping[str, Any], *, tenant: str, clearance: frozenset[s
                 or not admits(clearance, priv)
             ):
                 return False
-    tags = row.get("tags")
-    if isinstance(tags, (Sequence, AbstractSet)) and not isinstance(tags, (str, bytes, bytearray)):
+    if "tags" in row:
+        tags = row["tags"]
+        if not isinstance(tags, (Sequence, AbstractSet)) or isinstance(
+            tags, (str, bytes, bytearray, memoryview)
+        ):
+            return False
         for tag in tags:
-            if isinstance(tag, str):
-                tag_norm = tag.strip().lower()
-                if tag_norm in _FORBIDDEN_TAGS:
-                    return False
-                if tag_norm.startswith("privacy:"):
-                    val = tag_norm.split(":", 1)[1].strip()
-                    if val not in ("", "none", "null"):
-                        mapped = "shared" if val == "fleet" else val
-                        if (
-                            mapped in _DISALLOWED_PRIVACY
-                            or mapped not in REMOTE_CLEARANCE
-                            or not admits(clearance, mapped)
-                        ):
-                            return False
-                elif tag_norm.startswith("sensitivity:"):
-                    return False
+            if not isinstance(tag, str):
+                return False
+            tag_norm = tag.strip().lower()
+            if tag_norm in _FORBIDDEN_TAGS:
+                return False
+            if tag_norm.startswith("privacy:"):
+                val = tag_norm.split(":", 1)[1].strip()
+                if val not in ("", "none", "null"):
+                    mapped = "shared" if val == "fleet" else val
+                    if (
+                        mapped in _DISALLOWED_PRIVACY
+                        or mapped not in REMOTE_CLEARANCE
+                        or not admits(clearance, mapped)
+                    ):
+                        return False
+            elif tag_norm.startswith("sensitivity:"):
+                return False
     return True
 
 
@@ -392,12 +419,22 @@ class RemoteRecallProvider:
         resolved_embedder = embedder if embedder is not None else settings.embedder
         self.embedder = resolved_embedder
 
+        if settings.tier == "B" and resolved_embedder is not None:
+            check_local_embedder_endpoint(resolved_embedder)
+
         self.local_identity: EmbedderIdentity | None = None
         if (
+            settings.verify_embedder
+            and (
+                resolved_embedder is not None
+                or settings.model_name
+                or settings.model_version
+                or settings.embedding_dimension is not None
+            )
+        ) or (
             resolved_embedder is not None
-            or settings.model_name
-            or settings.model_version
-            or settings.embedding_dimension is not None
+            and settings.tier == "B"
+            and getattr(resolved_embedder, "dimension", None) is not None
         ):
             self.local_identity = extract_local_embedder_identity(
                 resolved_embedder,

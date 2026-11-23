@@ -2607,3 +2607,308 @@ def test_w4_minor3_memfw_adapter_remote_fake_module_end_to_end_smoke() -> None:
         assert len(qmd_fake.tool_calls()) == 1
         assert "NO_LEAK" not in repr(found_qmd[0])
 
+
+def test_w4_r2_c1_row_admitted_fails_closed_on_malformed_or_string_tags() -> None:
+    pkg = _remote_pkg()
+    emb = WordsEmbedder()
+    hostile_rows: list[dict[str, Any]] = [
+        {
+            "id": "m-str-priv",
+            "score": 0.99,
+            "tenant": "",
+            "privacy": "public",
+            "tags": "private",
+        },
+        {
+            "id": "m-str-local",
+            "score": 0.98,
+            "tenant": "",
+            "privacy": "public",
+            "tags": "local-private",
+        },
+        {
+            "id": "m-int-elem",
+            "score": 0.97,
+            "tenant": "",
+            "privacy": "public",
+            "tags": ["ok", 123],
+        },
+        {
+            "id": "m-int-tags",
+            "score": 0.96,
+            "tenant": "",
+            "privacy": "public",
+            "tags": 123,
+        },
+        {
+            "id": "m-none-tags",
+            "score": 0.95,
+            "tenant": "",
+            "privacy": "public",
+            "tags": None,
+        },
+        {
+            "id": "m-dict-tags",
+            "score": 0.94,
+            "tenant": "",
+            "privacy": "public",
+            "tags": {"local-private": True},
+        },
+        {
+            "id": "m-sens-secret",
+            "score": 0.93,
+            "tenant": "",
+            "privacy": "public",
+            "tags": ["sensitivity:secret"],
+        },
+        {
+            "id": "m-clean",
+            "score": 0.70,
+            "tenant": "",
+            "privacy": "public",
+            "tags": ["homelab", "infra"],
+        },
+    ]
+
+    with FakeMemfwHttp(embedder=_identity_dict(), results_fn=lambda _b: hostile_rows) as fake:
+        cfg = pkg.Settings.from_mapping({"endpoint": fake.url, "embedder": emb})
+        provider = pkg.RemoteRecallProvider(cfg, embedder=emb)
+        try:
+            found = provider.search(
+                "homelab", limit=20, budget=RecallBudget(), tenant="", as_of=None
+            )
+            assert [c.ref for c in found] == ["m-clean"]
+        finally:
+            provider.close()
+
+
+def test_w4_r2_i1_forbidden_collection_semicolon_and_pre_dotdot_segments() -> None:
+    pkg = _remote_pkg()
+    assert pkg.is_forbidden_collection("fleet-memory;v=1") is True
+    assert pkg.is_forbidden_collection("fleet-memory/../safe") is True
+    assert pkg.is_forbidden_collection("fleet-memory/..") is True
+    assert pkg.is_forbidden_collection("qmd://fleet-memory;x=1/doc.md") is True
+    assert pkg.is_forbidden_collection("safe/fleet-memory/../other") is False
+    assert pkg.is_forbidden_collection("memfw-memory") is False
+
+    for bad_col in ("fleet-memory;v=1", "fleet-memory/../safe", "fleet-memory/.."):
+        with pytest.raises(ValueError, match="^forbidden_collection$"):
+            pkg.Settings.from_mapping({"collection": bad_col, "verify_embedder": False})
+
+    hostile_rows: list[dict[str, Any]] = [
+        {
+            "id": "m-safe",
+            "score": 0.99,
+            "tenant": "",
+            "privacy": "public",
+            "collection": "fleet-memory;v=1",
+        },
+        {
+            "id": "m-safe",
+            "score": 0.98,
+            "tenant": "",
+            "privacy": "public",
+            "file": "fleet-memory/../safe/x.md",
+        },
+        {
+            "id": "m-safe",
+            "score": 0.97,
+            "tenant": "",
+            "privacy": "public",
+            "file": "fleet-memory;v=1/x.md",
+        },
+        {"id": "m-good", "score": 0.60, "tenant": "", "privacy": "public"},
+    ]
+
+    with FakeMemfwHttp(
+        omit_embedder_in_health=True,
+        omit_embedder_in_search=True,
+        results_fn=lambda _b: hostile_rows,
+    ) as fake:
+        provider = pkg.factory({"endpoint": fake.url, "collection": "", "verify_embedder": False})
+        try:
+            found = provider.search(
+                "homelab", limit=20, budget=RecallBudget(), tenant="", as_of=None
+            )
+            assert [c.ref for c in found] == ["m-good"]
+        finally:
+            provider.close()
+
+
+def test_w4_r2_i2_ssh_o_space_separated_setenv_and_forwarding_aliases() -> None:
+    pkg = _remote_pkg()
+    bad_arg_lists: tuple[list[str], ...] = (
+        ["-o", "SetEnv token=topsecret_val_999"],
+        ["-o SetEnv token=topsecret_val_999"],
+        ["-oSetEnv token=topsecret_val_999"],
+        ["-o", "LocalForward=8080 127.0.0.1:80"],
+        ["-o", "RemoteForward=9000 127.0.0.1:90"],
+        ["-o", "DynamicForward=1080"],
+        ["-o", "RemoteCommand=id"],
+    )
+
+    for bad_args in bad_arg_lists:
+        with pytest.raises(ValueError) as caught_args:
+            pkg.Settings.from_mapping(
+                {
+                    "backend": "ssh-stdin-json",
+                    "ssh_target": "memfw@memfw-remote.example.ts.net",
+                    "ssh_args": bad_args,
+                    "verify_embedder": False,
+                }
+            )
+        assert str(caught_args.value) in {"inline_secret_forbidden", "forbidden_ssh_option"}
+        assert "topsecret_val_999" not in str(caught_args.value)
+        assert "topsecret_val_999" not in repr(caught_args.value)
+
+        with pytest.raises(ValueError) as caught_cmd:
+            pkg.Settings.from_mapping(
+                {
+                    "backend": "ssh-stdin-json",
+                    "ssh_command": ["ssh", *bad_args, "remote.example"],
+                    "verify_embedder": False,
+                }
+            )
+        assert str(caught_cmd.value) in {"inline_secret_forbidden", "forbidden_ssh_option"}
+        assert "topsecret_val_999" not in str(caught_cmd.value)
+        assert "topsecret_val_999" not in repr(caught_cmd.value)
+
+
+def test_w4_r2_i3_no_dim_embedder_parity_across_settings_and_provider() -> None:
+    pkg = _remote_pkg()
+
+    class NoDimLocalEmbedder:
+        model = "tiny-embed"
+
+        def embed(self, texts: Sequence[str], *, role: str = "document") -> list[list[float]]:
+            del role
+            return [[0.1] for _ in texts]
+
+    class RemoteNoDimEmbedder:
+        endpoint = "https://embed.example/v1/embeddings"
+        model = "tiny-embed"
+
+        def embed(self, texts: Sequence[str], *, role: str = "document") -> list[list[float]]:
+            del role
+            return [[0.1] for _ in texts]
+
+    local_emb = NoDimLocalEmbedder()
+    remote_emb = RemoteNoDimEmbedder()
+
+    with FakeMemfwHttp(omit_embedder_in_health=True, omit_embedder_in_search=True) as fake:
+        cfg_b = pkg.Settings.from_mapping(
+            {
+                "endpoint": fake.url,
+                "tier": "B",
+                "verify_embedder": False,
+                "embedder": local_emb,
+            }
+        )
+        assert cfg_b.embedder_identity is None
+        p_b = pkg.factory(
+            {
+                "endpoint": fake.url,
+                "tier": "B",
+                "verify_embedder": False,
+                "embedder": local_emb,
+            }
+        )
+        try:
+            assert p_b.lexical is True
+            assert p_b.local_identity is None
+            assert p_b.available() == Availability.ok()
+        finally:
+            p_b.close()
+
+        cfg_c = pkg.Settings.from_mapping(
+            {
+                "endpoint": fake.url,
+                "tier": "C",
+                "verify_embedder": False,
+                "embedder": remote_emb,
+            }
+        )
+        assert cfg_c.embedder_identity is None
+        p_c = pkg.factory(
+            {
+                "endpoint": fake.url,
+                "tier": "C",
+                "verify_embedder": False,
+                "embedder": remote_emb,
+            }
+        )
+        try:
+            assert p_c.lexical is True
+            assert p_c.local_identity is None
+            assert p_c.available() == Availability.ok()
+        finally:
+            p_c.close()
+
+        with pytest.raises(ValueError, match="^tier_b_local_embedder_required$"):
+            pkg.Settings.from_mapping(
+                {
+                    "endpoint": fake.url,
+                    "tier": "B",
+                    "verify_embedder": False,
+                    "embedder": remote_emb,
+                }
+            )
+
+        cfg_b_clean = pkg.Settings.from_mapping(
+            {"endpoint": fake.url, "tier": "B", "verify_embedder": False}
+        )
+        with pytest.raises(ValueError, match="^tier_b_local_embedder_required$"):
+            pkg.RemoteRecallProvider(cfg_b_clean, embedder=remote_emb)
+
+
+def test_w4_r2_minors_subprocess_index_stale_c1_header_and_triple_encoded_url(
+    tmp_path: Path,
+) -> None:
+    from memfw_adapter_remote.config import normalized_endpoint
+    from memfw_adapter_remote.transport import PersistentHttpTransport, RemoteTransportError
+
+    pkg = _remote_pkg()
+    fake_ssh = tmp_path / "fake_ssh_index_stale.py"
+    fake_ssh.write_text(
+        f"#!{sys.executable}\n"
+        "import json, sys\n"
+        "_ = sys.stdin.read()\n"
+        "sys.stdout.write(json.dumps({'ok': False, 'error_code': 'index_stale'}))\n"
+        "sys.exit(1)\n",
+        encoding="utf-8",
+    )
+    fake_ssh.chmod(0o755)
+    provider = pkg.factory(
+        {
+            "backend": "ssh-stdin-json",
+            "ssh_target": "memfw@memfw-remote.example.ts.net",
+            "ssh_binary": str(fake_ssh),
+            "verify_embedder": False,
+        }
+    )
+    with pytest.raises(ProviderUnavailable) as caught_stale:
+        provider.search("homelab", limit=5, budget=RecallBudget(), tenant="", as_of=None)
+    assert caught_stale.value.code == "index_stale"
+
+    triple_encoded = "http://127.0.0.1:8080/a/%25252e%25252e/b"
+    assert pkg.check_endpoint(triple_encoded) != ""
+    with pytest.raises(ValueError, match="^bad_url$"):
+        normalized_endpoint(triple_encoded)
+
+    with FakeMemfwHttp(omit_embedder_in_health=True, omit_embedder_in_search=True) as fake:
+        port = int(fake.url.rsplit(":", 1)[1])
+        transport = PersistentHttpTransport("http", "127.0.0.1", port)
+        try:
+            with pytest.raises(RemoteTransportError) as t_caught:
+                transport.request(
+                    "GET",
+                    "/health",
+                    headers={"X-Memfw-Token": "SECRET_C1_VAL\x85evil"},
+                )
+            assert t_caught.value.code == "unauthorized"
+            assert "SECRET_C1_VAL" not in str(t_caught.value)
+            assert "SECRET_C1_VAL" not in repr(t_caught.value)
+            assert fake.requests == []
+        finally:
+            transport.close()
+

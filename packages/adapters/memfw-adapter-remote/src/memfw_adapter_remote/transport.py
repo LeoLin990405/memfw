@@ -55,12 +55,14 @@ _HEADER_NAME_RE = re.compile(r"[!#$%&'*+\-.^_`|~0-9A-Za-z]+")
 _SECRET_HEADER_NAMES = frozenset({"x-memfw-token", "authorization"})
 _SUBPROCESS_SAFE_ERROR_CODES = frozenset(
     {
+        "bad_request",
         "unauthorized",
         "rate_limited",
         "forbidden_collection",
         "embedder_mismatch",
         "semantic_unavailable",
         "authority_stale",
+        "index_stale",
         "upstream_error",
         "unreachable",
         "bad_response",
@@ -118,7 +120,12 @@ def _is_valid_header_name(name: object) -> bool:
 def _is_valid_header_value(value: object) -> bool:
     if not isinstance(value, str):
         return False
-    return all(32 <= ord(ch) <= 255 and ord(ch) != 127 for ch in value)
+    for ch in value:
+        code = ord(ch)
+        # Printable ASCII + RFC 9110 obs-text; reject C0/DEL/C1 controls.
+        if not ((32 <= code <= 126) or (160 <= code <= 255)):
+            return False
+    return True
 
 
 def _build_request_headers(headers: Mapping[str, str] | None) -> dict[str, str]:
@@ -398,11 +405,6 @@ class PersistentHttpTransport:
                     sock.close()
                 except OSError:
                     pass
-            if target_conn is not None:
-                try:
-                    target_conn.close()
-                except OSError:
-                    pass
 
         timer = threading.Timer(max(0.001, rem), abort)
         timer.daemon = True
@@ -545,7 +547,7 @@ class PersistentHttpTransport:
             http.client.HTTPException,
         ) as exc:
             raise _map_transport_exception(exc, timed_out=timed_out.is_set()) from None
-        except ValueError:
+        except (ValueError, AttributeError):
             if timed_out.is_set():
                 raise RemoteTransportError("timeout") from None
             raise
