@@ -165,14 +165,55 @@ class MemoryHybridRetriever:
             labels[EMBEDDING_GATE_LABEL] = EMBEDDING_GATE_VALUE
         return labels
 
+    def _projection_registration(
+        self, *, admitted: int, fingerprint: str, validate: bool
+    ) -> tuple[Path, dict[str, Any]] | None:
+        if not os.environ.get("MEMFW_CATALOG_DB"):
+            return None
+        from memfw_catalog.registration import (
+            configured_catalog_database,
+            validate_projection_counts,
+        )
+
+        database = configured_catalog_database()
+        if database is None:
+            return None
+        counts = {"admitted": admitted, "skipped": {}}
+        if validate:
+            validate_projection_counts(
+                database, kind_set=("memory", "event"), counts=counts
+            )
+        from .catalog_admit import vault_content_head
+
+        return database, {
+            "name": "hybrid",
+            "kind_set": ("memory", "event"),
+            "authority_head": vault_content_head(self.repository.root),
+            "embedder_fingerprint": fingerprint,
+            "counts": counts,
+            "status": "ok",
+        }
+
     def rebuild(self) -> dict[str, Any]:
         self.repository.init()
         self._legacy = None
+        fingerprint = str(getattr(self.embedder, "fingerprint", "") if self.embedder else "")
+        registration = self._projection_registration(
+            admitted=len(self.repository.list()) if os.environ.get("MEMFW_CATALOG_DB") else 0,
+            fingerprint=fingerprint,
+            validate=True,
+        )
         counts = self.notes_index.index(self.repository.memories_dir)
         if self.entity_enabled:
             counts["entities"] = self.entity_index.rebuild(self.repository)
         manifest = build_manifest(self.notes_index, labels=self._manifest_labels())
         write_manifest(self.manifest_path, manifest)
+        if registration is not None:
+            from memfw_catalog.registration import record_projection
+
+            database, arguments = registration
+            arguments["counts"] = {"admitted": counts["files"], "skipped": {}}
+            record_projection(database, **arguments)
         return {**counts, "manifest": manifest.as_dict()}
 
     def _ensure_index(self) -> None:
@@ -216,7 +257,7 @@ class MemoryHybridRetriever:
         return {"epistemic": document.epistemic, "causal": document.causal}
 
     @staticmethod
-    def _visible(
+    def _legacy__visible(
         document: MemoryDocument,
         *,
         include_history: bool,
@@ -245,6 +286,8 @@ class MemoryHybridRetriever:
             return start <= as_of and (end is None or end > as_of)
         # A superseded memory is history even when no valid_to was written.
         return document.valid_to is None and not document.superseded_by
+
+    _visible = _legacy__visible
 
     def _source_allowed(self, source: str, requested: str) -> bool:
         if requested and source != requested:
