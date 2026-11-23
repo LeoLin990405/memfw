@@ -10,6 +10,7 @@ from typing import Any
 import pytest
 
 from memfw.core.repository import Repository
+from memfw.ports import RecallBudget
 
 ROOT = Path(__file__).resolve().parents[1]
 for source in (
@@ -212,3 +213,113 @@ def test_catalog_failure_closes_before_either_cache_hit(
 
     with pytest.raises(ValueError, match="cannot read catalog tombstones"):
         provider.refresh()
+
+
+def test_tombstone_committed_after_corpus_read_retries_before_search(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = _vault(tmp_path)
+    database = tmp_path / "catalog.sqlite3"
+    _catalog(database)
+    monkeypatch.setenv(ENV, "1")
+    monkeypatch.setenv(DATABASE, str(database))
+    provider = _provider(root, tmp_path)
+    original = store.read_corpus
+    calls: list[int] = []
+
+    def corpus_then_withdraw(*args: Any, **kwargs: Any) -> store.Corpus:
+        corpus = original(*args, **kwargs)
+        calls.append(1)
+        if len(calls) == 1:
+            _tombstone(database)
+        return corpus
+
+    monkeypatch.setattr(store, "read_corpus", corpus_then_withdraw)
+    withdrawn = provider.search(
+        "deleted wombat",
+        limit=10,
+        budget=RecallBudget(timeout_seconds=5),
+        tenant="",
+        as_of=None,
+    )
+
+    assert [candidate.ref for candidate in withdrawn] == []
+    assert calls == [1, 1]
+    built = provider.refresh()
+    assert built.ids == ("alive",)
+    assert built.skipped["tombstone"] == 1
+    assert built.fingerprint
+    assert (provider.index_dir() / f"idx-{built.fingerprint}" / store.MANIFEST).is_file()
+    remaining = provider.search(
+        "living quokka",
+        limit=10,
+        budget=RecallBudget(timeout_seconds=5),
+        tenant="",
+        as_of=None,
+    )
+    assert [candidate.ref for candidate in remaining] == ["alive"]
+    assert calls == [1, 1]
+
+
+def test_continuous_changes_retry_once_and_fail_closed_without_saving(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = _vault(tmp_path)
+    database = tmp_path / "catalog.sqlite3"
+    _catalog(database)
+    monkeypatch.setenv(ENV, "1")
+    monkeypatch.setenv(DATABASE, str(database))
+    provider = _provider(root, tmp_path)
+    original = store.read_corpus
+    calls: list[int] = []
+
+    def corpus_then_withdraw(*args: Any, **kwargs: Any) -> store.Corpus:
+        corpus = original(*args, **kwargs)
+        calls.append(1)
+        _tombstone(database, ref="mem:gone" if len(calls) == 1 else "mem:alive")
+        return corpus
+
+    monkeypatch.setattr(store, "read_corpus", corpus_then_withdraw)
+    candidates = provider.search(
+        "living quokka",
+        limit=10,
+        budget=RecallBudget(timeout_seconds=5),
+        tenant="",
+        as_of=None,
+    )
+
+    assert candidates == []
+    assert calls == [1, 1]
+    assert provider._built is not None
+    assert provider._built.fingerprint == ""
+    assert provider._built.ids == ()
+    assert not provider.index_dir().exists()
+
+
+def test_default_off_change_after_corpus_read_keeps_legacy_result_unsaved(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = _vault(tmp_path)
+    provider = _provider(root, tmp_path)
+    original = store.read_corpus
+    calls: list[int] = []
+
+    def corpus_then_change(*args: Any, **kwargs: Any) -> store.Corpus:
+        corpus = original(*args, **kwargs)
+        calls.append(1)
+        memory = root / "memories" / "gone.md"
+        memory.write_text(
+            memory.read_text(encoding="utf-8") + "\nchanged after corpus read\n",
+            encoding="utf-8",
+        )
+        return corpus
+
+    monkeypatch.setattr(store, "read_corpus", corpus_then_change)
+
+    built = provider.refresh()
+
+    assert built.ids == ("alive", "gone")
+    assert built.model is not None
+    assert built.fingerprint == ""
+    assert calls == [1]
+    assert not provider.index_dir().exists()
