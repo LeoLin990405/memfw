@@ -290,6 +290,91 @@ def evaluate(meta: MemoryMeta | None, policy: FilterPolicy, *, now: datetime) ->
     return Verdict(None, tuple(labels), weight, mismatch)
 
 
+def catalog_evaluate(
+    meta: MemoryMeta | None,
+    policy: FilterPolicy,
+    *,
+    now: datetime,
+    tombstone: object = None,
+) -> Verdict:
+    """Evaluate one memory through catalog-v1, preserving the recall ``Verdict``.
+
+    This is the opt-in adapter for the coordinator's final admission check;
+    :func:`evaluate` remains the default and is intentionally unchanged.  The
+    contract owns rule ordering, labels and weight.  ``privacy_mismatch`` is a
+    recall-only metric, so it is derived here with exactly the legacy rule:
+    tenant and pre-recall rejections have no mismatch, and compat does not
+    inspect privacy at all.
+    """
+
+    if meta is None:
+        return Verdict("missing_meta")
+
+    # Imported only when the opt-in adapter is called.  The standalone recall
+    # package and the default runtime therefore keep their old dependencies.
+    from memfw_catalog_contract.admission import (  # type: ignore[import-untyped]
+        AdmissionProfile,
+        admit,
+    )
+    from memfw_catalog_contract.models import ObjectRecord  # type: ignore[import-untyped]
+
+    try:
+        record = ObjectRecord(
+            ref=f"mem:{meta.memory_id}",
+            kind="memory",
+            tenant=meta.tenant,
+            source=meta.source,
+            privacy=meta.privacy,
+            sensitivity_private=meta.sensitivity_private,
+            sensitivity_class=meta.sensitivity_class,
+            status=meta.status,
+            lifecycle=meta.lifecycle,
+            superseded_by=meta.superseded_by,
+            valid_from=meta.valid_from,
+            valid_to=meta.valid_to,
+            valid_until=meta.valid_until,
+            created_at=meta.created_at,
+            tier=meta.tier,
+            is_stub=meta.is_stub,
+            layer=meta.layer,
+            version=meta.version,
+            lifecycle_join=meta.lifecycle_join,
+            meta_valid_to=meta.meta_valid_to,
+            tombstone=tombstone,
+        )
+    except (TypeError, ValueError, UnicodeError, OverflowError):
+        return Verdict("missing_meta")
+
+    profile = AdmissionProfile(
+        name="compat" if policy.temporal_mode == "index" else "strict",
+        tenant=policy.tenant,
+        clearance=policy.privacy_clearance,
+        allowed_sources=policy.allowed_sources,
+        source=policy.source,
+        as_of=policy.as_of,
+        now=now,
+        include_history=policy.include_history,
+        include_retired=policy.include_retired,
+        excluded_statuses=policy.excluded_statuses,
+        drop_archived=policy.drop_archived,
+        check_privacy=policy.check_privacy,
+        check_status=policy.check_status,
+        temporal_mode=policy.temporal_mode,
+        disputed_weight=policy.disputed_weight,
+        status_weights=policy.status_weights,
+    )
+    verdict = admit(record, profile)
+    mismatch = False
+    if (
+        policy.check_privacy
+        and verdict.reason not in {"tombstone", "change_event", "kind", "tenant"}
+        and isinstance(meta.tenant, str)
+        and meta.tenant == policy.tenant
+    ):
+        _privacy, mismatch = meta.privacy_class()
+    return Verdict(verdict.reason, verdict.labels, verdict.weight, mismatch)
+
+
 def _lenient(value: TemporalValue) -> datetime | None:
     try:
         return _as_datetime(value)
@@ -426,6 +511,7 @@ __all__ = [
     "MemoryMeta",
     "PrivacyClass",
     "Verdict",
+    "catalog_evaluate",
     "classify_privacy",
     "evaluate",
     "parse_clearance",

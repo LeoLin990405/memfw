@@ -942,6 +942,44 @@ class Runtime:
             clock=lambda: moment,
         )
         result = coordinator.search(query, limit=limit, policy=filter_policy)
+        import os
+
+        if os.environ.get("MEMFW_CATALOG_ADMIT_RECALL") == "1":
+            # Opt-in final admission check.  The coordinator's legacy evaluate
+            # above is untouched; rollback is simply unsetting the switch.
+            from dataclasses import replace
+
+            from memfw.recall.builtin import document_meta
+            from memfw.recall.policy import catalog_evaluate
+
+            kept_hits = []
+            dropped = dict(result.metrics.dropped)
+            recheck_dropped = False
+            for hit in result.hits:
+                try:
+                    document = repository.get(hit.memory_id)
+                    meta = document_meta(document, lifecycle)
+                except (MemfwError, OSError, ValueError):
+                    dropped["missing_meta"] = dropped.get("missing_meta", 0) + 1
+                    recheck_dropped = True
+                    continue
+                verdict = catalog_evaluate(meta, filter_policy, now=moment)
+                if verdict.kept:
+                    kept_hits.append(hit)
+                    continue
+                reason = verdict.reason or "missing_meta"
+                dropped[reason] = dropped.get(reason, 0) + 1
+                recheck_dropped = True
+            if recheck_dropped:
+                result = replace(
+                    result,
+                    hits=tuple(kept_hits),
+                    metrics=replace(
+                        result.metrics,
+                        returned=len(kept_hits),
+                        dropped=dropped,
+                    ),
+                )
         result = _with_open_question_labels(
             repository,
             result,
