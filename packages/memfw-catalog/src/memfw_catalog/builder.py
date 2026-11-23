@@ -1381,12 +1381,12 @@ class CatalogBuilder:
         ordered = sorted(items, key=lambda item: (item["path"], _canonical_json(item)))
         return hashlib.sha256(_canonical_json(ordered).encode("utf-8")).hexdigest()
 
-    def _event_tombstones(self, objects: dict[str, _Object]) -> dict[str, tuple[str, str]]:
+    def _event_tombstones(self, old: _OldState) -> dict[str, tuple[str, str]]:
+        tombstones = dict(old.tombstones)
         path = self.root / "events.jsonl"
         if not path.exists():
-            return {}
+            return tombstones
         raw, _mtime = self._read(path)
-        tombstones: dict[str, tuple[str, str]] = {}
         for line in raw.decode("utf-8").splitlines():
             if not line.strip():
                 continue
@@ -1403,7 +1403,7 @@ class CatalogBuilder:
                 tombstones[ref] = ("deleted", stamp)
             elif kind in {"create", "update", "external_edit", "memory_restore"}:
                 tombstones.pop(ref, None)
-        return {ref: value for ref, value in tombstones.items() if ref not in objects}
+        return tombstones
 
     def _admission_counts(self, objects: dict[str, _Object]) -> dict[str, object]:
         admitted = 0
@@ -1516,9 +1516,8 @@ class CatalogBuilder:
                 sorted(legacy_ids.items()),
             )
 
-            # Absence alone is not an L0 deletion event; only replayable events
-            # create tombstones, so a fresh rebuild has identical output.
-            tombstones = self._event_tombstones(objects)
+            # Preserve producer tombstones and replay lifecycle events over them.
+            tombstones = self._event_tombstones(old)
             connection.executemany(
                 "INSERT INTO tombstones(ref, reason, time) VALUES (?, ?, ?)",
                 [(ref, reason, stamp) for ref, (reason, stamp) in sorted(tombstones.items())],
