@@ -202,10 +202,25 @@ def _insert_documents(
     return count
 
 
+def _load_rebuild_tombstones() -> dict[str, Any] | None:
+    """Load one active-tombstone snapshot for an opted-in rebuild, or fail closed."""
+
+    database = os.environ.get("MEMFW_CATALOG_DB")
+    if os.environ.get("MEMFW_CATALOG_ADMIT_FTS") != "1" or not database:
+        return None
+    from ..core.catalog_admit import active_tombstones
+
+    try:
+        return active_tombstones(database)
+    except (ImportError, OSError, sqlite3.Error, TypeError, ValueError, UnicodeError) as exc:
+        raise RuntimeError(f"catalog tombstones unreadable: {database}: {exc}") from exc
+
+
 def _fts_projection_registration(
     repository: Repository,
     *,
-    count: int,
+    admitted: int,
+    skipped: dict[str, int],
     tokenizer: str,
     validate: bool,
 ) -> tuple[Path, dict[str, Any]] | None:
@@ -216,7 +231,7 @@ def _fts_projection_registration(
     database = configured_catalog_database()
     if database is None:
         return None
-    counts = {"admitted": count, "skipped": {}}
+    counts = {"admitted": admitted, "skipped": skipped}
     from ..core.catalog_admit import vault_content_head
 
     authority_head = vault_content_head(repository.root)
@@ -283,6 +298,7 @@ class MemoryIndex:
     def rebuild(self, repository: Repository) -> int:
         """Build a complete replacement under the Repository's shared file lock."""
 
+        tombstones = _load_rebuild_tombstones()
         temporary = self.path.with_name(self.path.name + ".tmp")
 
         # Share the vault lock with Repository mutations. list() is read-only and the
@@ -291,6 +307,11 @@ class MemoryIndex:
             self.path.parent.mkdir(parents=True, exist_ok=True)
             temporary.unlink(missing_ok=True)
             documents = repository.list()
+            tombstoned = (
+                sum(f"mem:{document.id}" in tombstones for document in documents)
+                if tombstones is not None
+                else 0
+            )
             searchable_bodies = {
                 document.id: _read_archived_body(repository, document)
                 for document in documents
@@ -311,7 +332,11 @@ class MemoryIndex:
                 connection.close()
                 connection = None
                 registration = _fts_projection_registration(
-                    repository, count=count, tokenizer=tokenizer, validate=True
+                    repository,
+                    admitted=count - tombstoned,
+                    skipped={"tombstone": tombstoned} if tombstoned else {},
+                    tokenizer=tokenizer,
+                    validate=True,
                 )
 
                 # The old index remains readable until the complete new database is
