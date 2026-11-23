@@ -13,9 +13,11 @@ from contextlib import closing
 from pathlib import Path
 from typing import Any, Literal
 
+from .. import searchable as _searchable
 from ..core.errors import IntegrityError
 from ..core.models import MemoryDocument
 from ..core.repository import Repository
+from ..searchable import is_change_event, verify_searchable_accounting
 from .fts_terms import (
     fts_match,
     fts_query_from_terms,
@@ -24,6 +26,29 @@ from .fts_terms import (
     short_terms_clause,
     split_short_terms,
 )
+
+_ORIG_VERIFY_SEARCHABLE_ACCOUNTING = verify_searchable_accounting
+
+
+def _verify_searchable_accounting(
+    *,
+    memory_documents: int,
+    change_event_documents: int,
+    vault_documents_considered: int,
+) -> dict[str, int]:
+    """Verify rebuild accounting, honoring monkeypatches on index or searchable."""
+
+    verifier = verify_searchable_accounting
+    if (
+        verifier is _ORIG_VERIFY_SEARCHABLE_ACCOUNTING
+        and _searchable.verify_searchable_accounting is not _ORIG_VERIFY_SEARCHABLE_ACCOUNTING
+    ):
+        verifier = _searchable.verify_searchable_accounting
+    return verifier(
+        memory_documents=memory_documents,
+        change_event_documents=change_event_documents,
+        vault_documents_considered=vault_documents_considered,
+    )
 
 _ROW_COLUMNS = (
     "id",
@@ -207,6 +232,7 @@ class MemoryIndex:
 
     def __init__(self, path: Path | str) -> None:
         self.path = Path(path)
+        self.last_build_report: dict[str, Any] = {}
 
     def schema_is_current(self) -> bool:
         """True when the file carries the table set and schema generation we write.
@@ -247,6 +273,14 @@ class MemoryIndex:
             self.path.parent.mkdir(parents=True, exist_ok=True)
             temporary.unlink(missing_ok=True)
             documents = repository.list()
+            memory_documents = 0
+            change_event_documents = 0
+            for document in documents:
+                if is_change_event(document):
+                    change_event_documents += 1
+                else:
+                    memory_documents += 1
+            vault_documents_considered = memory_documents + change_event_documents
             searchable_bodies = {
                 document.id: _read_archived_body(repository, document)
                 for document in documents
@@ -267,6 +301,12 @@ class MemoryIndex:
                 connection.close()
                 connection = None
 
+                _verify_searchable_accounting(
+                    memory_documents=memory_documents,
+                    change_event_documents=change_event_documents,
+                    vault_documents_considered=vault_documents_considered,
+                )
+
                 # The old index remains readable until the complete new database is
                 # durable. The temporary file is a sibling, so os.replace is atomic.
                 with temporary.open("rb") as stream:
@@ -281,6 +321,13 @@ class MemoryIndex:
                 except OSError:
                     # Some filesystems do not support syncing directory handles.
                     pass
+                self.last_build_report = {
+                    "skipped": {"change_event": 0},
+                    "indexed_documents": count,
+                    "memory_documents": memory_documents,
+                    "change_event_documents": change_event_documents,
+                    "vault_documents_considered": vault_documents_considered,
+                }
                 return count
             except BaseException:
                 if connection is not None:

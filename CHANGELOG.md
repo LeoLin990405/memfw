@@ -30,6 +30,13 @@ accepted. The package version is unchanged. This section is not a release.
 - Dream v0: retrieval-experience candidates, MinHash and LSH dedup, and
   conflict candidates.
 - Shared fallback switch for recall and conversations.
+- Qdrant recall from `gemini/qdrant`: embedder fingerprint check, the
+  in-flight unavailable reason, and the sparse-hybrid query path.
+- Searchable memory: change events stay out of default recall. Callers opt in
+  with `scope=events`, `scope=all`, or `intent=progress`. The events channel
+  is its own scope row (`source=events`). That row's `hit_count` counts only
+  the events round and is not added to memory, notes, or conversation rows.
+  The row is absent when events are off, which is the default.
 
 ### Fixed
 

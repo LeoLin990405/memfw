@@ -28,12 +28,13 @@ from array import array
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Protocol
+from typing import Any, Final, Protocol
 
 import yaml
 
 from ..index.fts_terms import MAX_TERMS, query_terms, short_terms_clause, split_short_terms
 from ..note_keywords import plan_note_query, record_note_keywords
+from ..ports.searchable import is_change_event
 from . import http as notes_http
 
 HEADING_RE = re.compile(r"^(#{1,6})\s+(.+?)\s*$")
@@ -44,7 +45,14 @@ EMBED_MAX_CHARS = 8000
 BACKFILL_BATCH = 64
 FTS_K = 60
 FTS_TOKENIZERS = ("trigram", "unicode61")
+CHANGE_EVENT_MODES: Final[frozenset[str]] = frozenset({"include", "exclude", "only"})
 _TOKENIZE_RE = re.compile(r"tokenize\s*=\s*['\"]?(\w+)")
+
+
+def _validate_change_event_mode(mode: str) -> str:
+    if not isinstance(mode, str) or mode not in CHANGE_EVENT_MODES:
+        raise ValueError("change_event_mode must be include, exclude or only")
+    return mode
 
 
 class NoteParseError(RuntimeError):
@@ -612,6 +620,26 @@ def _has_tags(tags: object, tags_json: object, wanted_json: str) -> int:
     return int(all(str(tag) in note_tags for tag in json.loads(wanted_json)))
 
 
+def _is_change_event_sql(tags_json: object, frontmatter: object) -> int:
+    """SQL function: 1 when stored ``tags_json`` or ``frontmatter`` marks a change event."""
+    if isinstance(tags_json, str) and tags_json:
+        try:
+            loaded = json.loads(tags_json)
+        except (TypeError, ValueError):
+            return 0
+        if isinstance(loaded, list):
+            return int(is_change_event({"tags": loaded}))
+        return 0
+    if isinstance(frontmatter, str) and frontmatter:
+        try:
+            loaded = json.loads(frontmatter)
+        except (TypeError, ValueError):
+            return 0
+        if isinstance(loaded, dict):
+            return int(is_change_event(loaded))
+    return 0
+
+
 class NotesIndex:
     """SQLite-backed section index. All writes are explicit; search is read-only."""
 
@@ -696,13 +724,23 @@ class NotesIndex:
         connection.row_factory = sqlite3.Row
         connection.execute("PRAGMA foreign_keys=ON")
         connection.create_function("memfw_has_tags", 3, _has_tags, deterministic=True)
+        connection.create_function(
+            "memfw_is_change_event", 2, _is_change_event_sql, deterministic=True
+        )
         return connection
 
     @staticmethod
-    def _tags_json_column(connection: sqlite3.Connection) -> str:
-        """``n.tags_json`` on current indexes, ``NULL`` on ones built before it existed."""
+    def _column_or_null(connection: sqlite3.Connection, column: str) -> str:
+        """``n.<column>`` on current indexes, ``NULL`` on ones built before it existed."""
+        if not re.fullmatch(r"[A-Za-z0-9_]+", column):
+            raise ValueError("column name must be an identifier")
         columns = {str(row[1]) for row in connection.execute("PRAGMA table_info(notes)")}
-        return "n.tags_json" if "tags_json" in columns else "NULL"
+        return f"n.{column}" if column in columns else "NULL"
+
+    @classmethod
+    def _tags_json_column(cls, connection: sqlite3.Connection) -> str:
+        """``n.tags_json`` on current indexes, ``NULL`` on ones built before it existed."""
+        return cls._column_or_null(connection, "tags_json")
 
     def _filters(
         self,
@@ -714,12 +752,14 @@ class NotesIndex:
         metadata: dict[str, str] | None,
         since: float | None,
         until: float | None,
+        change_event_mode: str = "include",
     ) -> Filters:
         """SQL clauses over ``sections s JOIN notes n`` for the search filters.
 
         They are applied while collecting candidates, so a filter never
         empties a result that the candidate cap cut short.
         """
+        _validate_change_event_mode(change_event_mode)
         clauses: list[str] = []
         parameters: list[object] = []
         if path_prefix:
@@ -732,6 +772,11 @@ class NotesIndex:
             tags_json = self._tags_json_column(connection)
             clauses.append(f"memfw_has_tags(n.tags, {tags_json}, ?) = 1")
             parameters.append(json.dumps([str(tag) for tag in tags], ensure_ascii=False))
+        if change_event_mode != "include":
+            tags_col = self._column_or_null(connection, "tags_json")
+            fm_col = self._column_or_null(connection, "frontmatter")
+            expected = 0 if change_event_mode == "exclude" else 1
+            clauses.append(f"memfw_is_change_event({tags_col}, {fm_col}) = {expected}")
         if since is not None:
             clauses.append("n.mtime >= ?")
             parameters.append(float(since))
@@ -1395,20 +1440,21 @@ class NotesIndex:
             if not allowed:
                 return []
         if self._has_table(connection, "vec_sections"):
+            vec_limit = max(1, min(int(limit), 4096))
             blob = array("f", vector).tobytes()
             try:
                 if allowed is None:
                     rows = connection.execute(
                         "SELECT section_id, distance FROM vec_sections "
                         "WHERE embedding MATCH ? ORDER BY distance LIMIT ?",
-                        (blob, limit),
+                        (blob, vec_limit),
                     ).fetchall()
                 else:
                     rows = connection.execute(
                         "SELECT section_id, distance FROM vec_sections WHERE embedding MATCH ? "
                         "AND section_id IN (SELECT value FROM json_each(?)) "
                         "ORDER BY distance LIMIT ?",
-                        (blob, json.dumps(sorted(allowed)), limit),
+                        (blob, json.dumps(sorted(allowed)), vec_limit),
                     ).fetchall()
                 return [(int(row["section_id"]), float(row["distance"])) for row in rows]
             except sqlite3.OperationalError:
@@ -1441,10 +1487,12 @@ class NotesIndex:
         metadata: dict[str, str] | None = None,
         since: float | None = None,
         until: float | None = None,
+        change_event_mode: str = "include",
         mode: str = "hybrid",
         candidates: int | None = None,
         rrf_k: int = FTS_K,
     ) -> list[NoteHit]:
+        _validate_change_event_mode(change_event_mode)
         if not query.strip() or limit <= 0 or not self.db_path.exists():
             return []
         if mode not in {"fts", "vector", "hybrid"}:
@@ -1463,6 +1511,7 @@ class NotesIndex:
                 metadata=metadata,
                 since=since,
                 until=until,
+                change_event_mode=change_event_mode,
             )
             lexical_mode = mode in {"fts", "hybrid"}
             plan = plan_note_query(query) if lexical_mode else None

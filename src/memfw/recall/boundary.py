@@ -11,7 +11,7 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass, field
 
-from ._ports import RecallBudget
+from ._ports import RecallBudget, validate_searchable_scope
 from .policy import FilterPolicy
 
 FAST_TIER = "fast"
@@ -31,6 +31,8 @@ class RecallBoundary:
     limit: int = 10
     sources: tuple[str, ...] | None = None
     skip: frozenset[str] = frozenset()
+    scope: str = "memories"
+    intent: str | None = None
 
     def requested(self) -> tuple[str, ...]:
         if self.sources is None:
@@ -64,6 +66,7 @@ def reject_before_search(boundary: RecallBoundary) -> None:
     ):
         raise ValueError("limit")
     RecallBudget(timeout_seconds=float(boundary.timeout_seconds))
+    validate_searchable_scope(boundary.scope, allow_empty=False)
 
 
 def bounded_limit(boundary: RecallBoundary) -> int:

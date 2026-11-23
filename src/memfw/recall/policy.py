@@ -10,7 +10,7 @@ from __future__ import annotations
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field, replace
 from datetime import UTC, date, datetime
-from typing import Literal
+from typing import Final, Literal
 
 #: Privacy classes, from least to most restricted.
 PrivacyClass = Literal["none", "local-private", "unknown"]
@@ -25,6 +25,7 @@ GRANTABLE_PRIVACY: frozenset[str] = frozenset({"none", "local-private"})
 ACTIVE_LIFECYCLES: frozenset[str] = frozenset({"", "active"})
 
 KNOWN_STATUSES: frozenset[str] = frozenset({"confirmed", "unconfirmed", "disputed"})
+CHANGE_EVENT_MODES: Final[frozenset[str]] = frozenset({"exclude", "only", "include"})
 
 #: Every drop reason the filter can report.
 DROP_REASONS: tuple[str, ...] = (
@@ -44,6 +45,8 @@ DROP_REASONS: tuple[str, ...] = (
     "archived",
     "unjoined",
 )
+#: Change-event scope drop reasons (M11, kept separate from core R6 ``DROP_REASONS``).
+SEARCHABLE_DROP_REASONS: tuple[str, ...] = ("change_event", "not_change_event")
 
 DEFAULT_CLEARANCE: frozenset[str] = frozenset({"none"})
 
@@ -119,6 +122,7 @@ class MemoryMeta:
     #: ``valid_to`` from the meta-index item (the vault's is ``valid_to``).
     #: Strict only, like ``valid_until``: the index clause never sees it.
     meta_valid_to: TemporalValue = None
+    is_change_event: bool = False
 
     def privacy_class(self) -> tuple[PrivacyClass, bool]:
         """Strictest class of the two sources, and whether they disagreed."""
@@ -160,6 +164,7 @@ class FilterPolicy:
     temporal_mode: Literal["strict", "index"] = "strict"
     disputed_weight: float = 0.5
     status_weights: Mapping[str, float] = field(default_factory=dict)
+    change_event_mode: str = "exclude"
 
     def __post_init__(self) -> None:
         if not isinstance(self.tenant, str):
@@ -168,8 +173,50 @@ class FilterPolicy:
             raise ValueError("as_of must include a timezone")
         if not 0.0 <= self.disputed_weight <= 1.0:
             raise ValueError("disputed_weight must be within [0, 1]")
+        if self.change_event_mode not in CHANGE_EVENT_MODES:
+            raise ValueError("change_event_mode must be exclude, only or include")
         object.__setattr__(self, "privacy_clearance", frozenset(self.privacy_clearance))
         object.__setattr__(self, "status_weights", dict(self.status_weights))
+
+    @classmethod
+    def strict(
+        cls,
+        *,
+        tenant: str = "",
+        privacy_clearance: frozenset[str] = DEFAULT_CLEARANCE,
+        allowed_sources: tuple[str, ...] = (),
+        source: str = "",
+        as_of: datetime | None = None,
+        include_history: bool = False,
+        include_retired: bool = False,
+        excluded_statuses: frozenset[str] = frozenset(),
+        drop_archived: bool = True,
+        check_privacy: bool = True,
+        check_status: bool = True,
+        temporal_mode: Literal["strict", "index"] = "strict",
+        disputed_weight: float = 0.5,
+        status_weights: Mapping[str, float] | None = None,
+        change_event_mode: str = "exclude",
+    ) -> FilterPolicy:
+        """Build the strict two-stage policy with optional overrides."""
+
+        return cls(
+            tenant=tenant,
+            privacy_clearance=privacy_clearance,
+            allowed_sources=allowed_sources,
+            source=source,
+            as_of=as_of,
+            include_history=include_history,
+            include_retired=include_retired,
+            excluded_statuses=excluded_statuses,
+            drop_archived=drop_archived,
+            check_privacy=check_privacy,
+            check_status=check_status,
+            temporal_mode=temporal_mode,
+            disputed_weight=disputed_weight,
+            status_weights={} if status_weights is None else status_weights,
+            change_event_mode=change_event_mode,
+        )
 
     @classmethod
     def compat_fts(
@@ -180,6 +227,7 @@ class FilterPolicy:
         source: str = "",
         as_of: datetime | None = None,
         include_history: bool = False,
+        change_event_mode: str = "exclude",
     ) -> FilterPolicy:
         """Only the filters the current FTS path applies: tenant, source, temporal.
 
@@ -200,6 +248,7 @@ class FilterPolicy:
             check_status=False,
             temporal_mode="index",
             disputed_weight=1.0,
+            change_event_mode=change_event_mode,
         )
 
     def with_tenant(self, tenant: str) -> FilterPolicy:
@@ -285,6 +334,10 @@ def evaluate(meta: MemoryMeta | None, policy: FilterPolicy, *, now: datetime) ->
         return Verdict(reason, privacy_mismatch=mismatch)
     if policy.drop_archived and (meta.is_stub or meta.tier == "cold"):
         return Verdict("archived", privacy_mismatch=mismatch)
+    if policy.change_event_mode == "exclude" and meta.is_change_event:
+        return Verdict("change_event", privacy_mismatch=mismatch)
+    if policy.change_event_mode == "only" and not meta.is_change_event:
+        return Verdict("not_change_event", privacy_mismatch=mismatch)
     if meta.layer == "anchor":
         labels.append("anchor")
     return Verdict(None, tuple(labels), weight, mismatch)

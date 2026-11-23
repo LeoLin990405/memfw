@@ -24,6 +24,7 @@ from ._ports import (
     MemoryFile,
     admits,
     effective_level,
+    is_change_event,
     iter_memories,
     legacy_default_from_config,
 )
@@ -118,7 +119,14 @@ class Outgoing:
     sha: str
 
 
-def outgoing(vault: Path, clearance: frozenset[str], skipped: dict[str, int]) -> Iterator[Outgoing]:
+def outgoing(
+    vault: Path,
+    clearance: frozenset[str],
+    skipped: dict[str, int],
+    *,
+    include_change_events: bool = False,
+    accounting: dict[str, int] | None = None,
+) -> Iterator[Outgoing]:
     """The memories ``clearance`` admits, in id order; counts the rest in ``skipped``.
 
     ``clearance`` must be within ``public``/``shared``: anything wider raises,
@@ -128,18 +136,40 @@ def outgoing(vault: Path, clearance: frozenset[str], skipped: dict[str, int]) ->
     if not clearance or not clearance <= REMOTE_CLEARANCE:
         raise ValueError("only public and shared memories are ever sent")
     legacy = legacy_privacy(vault)
+    memory_documents = 0
+    change_event_documents = 0
+    vault_documents_considered = 0
+    skipped_ce = 0
+    saw_change_event = False
     for memory_id, memory in iter_memories(vault):
         if memory is None:
             skipped["unreadable"] = skipped.get("unreadable", 0) + 1
             continue
+        change_event = is_change_event(memory)
+        if change_event:
+            saw_change_event = True
         level = privacy_level(memory, legacy)
         if level == "local-private" or not admits(clearance, level):
             skipped["privacy"] = skipped.get("privacy", 0) + 1
             continue
+        vault_documents_considered += 1
+        if change_event:
+            change_event_documents += 1
+            if not include_change_events:
+                skipped_ce += 1
+                continue
+        else:
+            memory_documents += 1
         tenant = memory.text("tenant")
         text = f"{memory.text('title')}\n{memory.body}"
         digest = hashlib.sha256(f"{tenant}\0{text}".encode()).hexdigest()[:32]
         yield Outgoing(memory_id, tenant, text, digest)
+    if change_event_documents > 0 or saw_change_event or include_change_events:
+        skipped["change_event"] = skipped_ce
+    if accounting is not None:
+        accounting["memory_documents"] = memory_documents
+        accounting["change_event_documents"] = change_event_documents
+        accounting["vault_documents_considered"] = vault_documents_considered
 
 
 __all__ = ["Outgoing", "legacy_privacy", "outgoing", "privacy_level", "vault_key"]

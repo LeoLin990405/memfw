@@ -12,6 +12,7 @@ from typing import Any, Protocol
 
 from memfw.core.models import EventKind, Tier
 from memfw.index import MemoryIndex
+from memfw.searchable import is_change_event
 
 
 class Retriever(Protocol):
@@ -60,32 +61,51 @@ class VaultRetriever:
             "cold_restore_seconds_by_memory": {},
         }
 
-    def retrieve(self, query: str, *, limit: int = 20) -> list[str]:
+    def retrieve(
+        self, query: str, *, limit: int = 20, include_change_events: bool = False
+    ) -> list[str]:
+        if not isinstance(include_change_events, bool):
+            raise ValueError("include_change_events must be a boolean")
         with self.repository._locked():
             started = self.timer()
             if not self.index.schema_is_current():
                 self.index.rebuild(self.repository)
-            rows = (
-                self.index.ranked_search(query, limit=max(0, limit), ranking=self.ranking)
-                if limit > 0
-                else []
-            )
-            identifiers = [memory_id for memory_id, _ in rows]
+            identifiers: list[str] = []
             restore_times: dict[str, float] = {}
-            for memory_id in identifiers:
-                document = self.repository.get(memory_id)
-                if self.admit is not None and not self.admit(document):
-                    continue
-                if self.autowarm and (document.is_stub or document.tier == Tier.COLD):
-                    restore_started = self.timer()
-                    self.repository.autowarm(memory_id, actor="mechanism")
-                    restore_times[memory_id] = max(0.0, self.timer() - restore_started)
-                if self.record_access:
-                    self.repository.capture_event(
-                        EventKind.MEMORY_ACCESS,
-                        actor="mechanism",
-                        details={"memory_id": memory_id, "operation": "retrieve"},
+            if limit > 0:
+                fetch_limit = limit if include_change_events else max(limit * 4, 64)
+                seen_ids: set[str] = set()
+                while len(identifiers) < limit:
+                    rows = self.index.ranked_search(
+                        query, limit=fetch_limit, ranking=self.ranking
                     )
+                    for memory_id, _ in rows:
+                        if memory_id in seen_ids:
+                            continue
+                        seen_ids.add(memory_id)
+                        document = self.repository.get(memory_id)
+                        admitted = self.admit is None or self.admit(document)
+                        if not include_change_events and is_change_event(document):
+                            continue
+                        identifiers.append(memory_id)
+                        if admitted:
+                            if self.autowarm and (document.is_stub or document.tier == Tier.COLD):
+                                restore_started = self.timer()
+                                self.repository.autowarm(memory_id, actor="mechanism")
+                                restore_times[memory_id] = max(
+                                    0.0, self.timer() - restore_started
+                                )
+                            if self.record_access:
+                                self.repository.capture_event(
+                                    EventKind.MEMORY_ACCESS,
+                                    actor="mechanism",
+                                    details={"memory_id": memory_id, "operation": "retrieve"},
+                                )
+                        if len(identifiers) >= limit:
+                            break
+                    if include_change_events or len(rows) < fetch_limit:
+                        break
+                    fetch_limit *= 4
             elapsed = max(0.0, self.timer() - started)
         self.last_metrics = {
             "elapsed_seconds": elapsed,

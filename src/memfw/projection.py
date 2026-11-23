@@ -47,6 +47,9 @@ from typing import Any, Literal
 
 import yaml
 
+from memfw.searchable import ChangeEventMarker
+from memfw.searchable import is_change_event as _searchable_is_change_event
+
 from .core.errors import IntegrityError, MemfwError
 from .core.markdown_parse import parse_memory_markdown
 from .core.models import MemoryDocument
@@ -122,12 +125,6 @@ class ProjectionError(MemfwError):
 
 
 # --------------------------------------------------------------------------- policy
-
-
-@dataclass(frozen=True)
-class ChangeEventMarker:
-    tag_prefix: str = "fleet_path:feedback-change-event-"
-    type: str = "change-event"
 
 
 @dataclass(frozen=True)
@@ -759,10 +756,7 @@ def label_tags(tags: Iterable[str]) -> list[str]:
 
 
 def is_change_event(document: MemoryDocument, policy: ProjectionPolicy) -> bool:
-    marker = policy.change_event_marker
-    return document.type == marker.type or any(
-        tag.startswith(marker.tag_prefix) for tag in document.tags
-    )
+    return _searchable_is_change_event(document, marker=policy.change_event_marker)
 
 
 def joined_record(
@@ -927,8 +921,6 @@ def _skip_reason(
 ) -> str | None:
     """First matching exclusion, in a fixed order; ``None`` = project it."""
 
-    if not policy.include_change_events and is_change_event(document, policy):
-        return "change_event"
     if policy.exclude_stubbed and document.is_stub:
         return "stub"
     if document.tier.value in policy.exclude_tiers:
@@ -940,6 +932,8 @@ def _skip_reason(
         return lifecycle
     if record["privacy_class"] in policy.skip_privacy:
         return "privacy"
+    if not policy.include_change_events and is_change_event(document, policy):
+        return "change_event"
     return None
 
 

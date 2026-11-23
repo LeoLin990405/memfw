@@ -29,6 +29,8 @@ adds ``vault`` and ``embedder``):
     the key itself is never a setting.
 ``clearance``
     ``public``, ``shared`` or both (default ``public,shared``).
+``include_change_events``
+    Whether ``sync`` sends operational change-event documents (default ``false``).
 ``timeout_seconds``
     Per-request timeout (default 2.0).
 ``embedding_timeout_seconds``
@@ -114,6 +116,7 @@ KNOWN: Final = frozenset(
         "api_key_env",
         "allow_remote",
         "clearance",
+        "include_change_events",
         "timeout_seconds",
         "embedding_timeout_seconds",
         "embedding_batch_size",
@@ -149,6 +152,7 @@ class Settings:
     verify_embedder_fingerprint: bool = False
     expected_embedder_fingerprint: str = ""
     embedder_version: str = ""
+    include_change_events: bool = False
 
     @classmethod
     def from_mapping(cls, settings: Mapping[str, Any]) -> Settings:
@@ -163,6 +167,9 @@ class Settings:
         allow_remote = settings.get("allow_remote", False)
         if not isinstance(allow_remote, bool):
             raise ValueError("allow_remote must be true or false")
+        include_change_events = settings.get("include_change_events", False)
+        if not isinstance(include_change_events, bool):
+            raise ValueError("include_change_events must be true or false")
         url = check_base_url(str(settings.get("url", DEFAULT_URL)), allow_remote=allow_remote)
         collection = settings.get("collection", DEFAULT_COLLECTION)
         if not isinstance(collection, str) or not _COLLECTION.fullmatch(collection):
@@ -237,6 +244,7 @@ class Settings:
             verify_embedder_fingerprint=verify_embedder_fingerprint,
             expected_embedder_fingerprint=expected_embedder_fingerprint,
             embedder_version=embedder_version,
+            include_change_events=include_change_events,
         )
 
 

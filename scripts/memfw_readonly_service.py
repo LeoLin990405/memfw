@@ -1457,9 +1457,10 @@ def search_vault_v3(root: Path | str, query: str, **kwargs: Any) -> dict[str, An
     result = search_vault(root, query, **kwargs)
     base = Path(root).expanduser().resolve()
     legacy = _library.vault_legacy_privacy(base)
-    for item in result["results"]:
-        payload = _document_payload(base, str(item["id"]), legacy_privacy=legacy)
-        item["recorded_at"] = payload["recorded_at"] if payload is not None else None
+    for bucket in (result["results"], result.get("events") or ()):
+        for item in bucket:
+            payload = _document_payload(base, str(item["id"]), legacy_privacy=legacy)
+            item["recorded_at"] = payload["recorded_at"] if payload is not None else None
     return _tagged(result, CONTRACT_V3)
 
 
@@ -1775,6 +1776,7 @@ class Handler(BaseHTTPRequestHandler):
                     as_of=payload.get("as_of"),
                     scope=payload.get("scope", ""),
                     clearance=configured_clearance(),
+                    include_change_events=payload.get("include_change_events", False),
                 )
             elif self.path == "/related":
                 result = related_vault(

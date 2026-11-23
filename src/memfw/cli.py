@@ -1853,7 +1853,28 @@ def index_search(
         if not index.schema_is_current():
             typer.echo(json.dumps({"would_rebuild": True, "writes": False, "results": []}))
             return
-        matches = index.search(query)
+        from .searchable import is_change_event
+
+        matches: list[tuple[str, str]] = []
+        fetch_limit = 64
+        seen_ids: set[str] = set()
+        while len(matches) < 20:
+            raw_matches = index.search(query, limit=fetch_limit)
+            for memory_id, title in raw_matches:
+                if memory_id in seen_ids:
+                    continue
+                seen_ids.add(memory_id)
+                try:
+                    if is_change_event(repository.get(memory_id)):
+                        continue
+                except (MemfwError, OSError, UnicodeDecodeError, ValueError):
+                    pass
+                matches.append((memory_id, title))
+                if len(matches) >= 20:
+                    break
+            if len(matches) >= 20 or len(raw_matches) < fetch_limit:
+                break
+            fetch_limit *= 4
         typer.echo(json.dumps({"writes": False, "results": matches}, ensure_ascii=False))
         return
     retriever = VaultRetriever(repository, index)
@@ -3180,6 +3201,174 @@ def graph_match_command(
     typer.echo(json.dumps(payload, ensure_ascii=False))
 
 
+def _cli_runtime(root: Path) -> tuple[Repository, Any, str | None]:
+    """Open the vault and build a read-only ``Runtime`` from environment settings."""
+    from .runtime import build_runtime, resolve_settings
+
+    repository = _repo(root)
+    settings = resolve_settings()
+    runtime = build_runtime(
+        repository.root,
+        tenant=settings.tenant,
+        allowed_sources=settings.allowed_sources,
+        embedder=settings.embedder,
+        entity_enabled=settings.entity_enabled,
+        usage_signal=settings.usage_signal,
+        record_access=False,
+        clearance=settings.clearance,
+        embedding_allow_remote=settings.embedding_allow_remote,
+    )
+    return repository, runtime, (settings.app or None)
+
+
+def _validate_cli_scope(scope: str) -> str:
+    """Validate ``--scope`` strictly for ``search`` and ``recall``."""
+    from .ports.searchable import InvalidScopeError, validate_searchable_scope
+
+    try:
+        return validate_searchable_scope(scope, allow_empty=True)
+    except InvalidScopeError as exc:
+        _projection_fail(exc)
+        raise
+
+
+def _echo_search_results(payload: dict[str, Any]) -> None:
+    for row in payload.get("results") or ():
+        kind = f" [{row['kind']}]" if row.get("kind") else ""
+        typer.echo(f"{row['id']}{kind}\t{row.get('title', '')}")
+    events = payload.get("events")
+    if events:
+        typer.echo("events:")
+        for row in events:
+            typer.echo(f"  {row['id']}\t{row.get('title', '')}")
+
+
+@app.command("search")
+def search_command(
+    query: Annotated[str, typer.Argument(help="Search query")],
+    root: Annotated[Path, typer.Option("--root", "-r", help="memfw vault root")] = Path("."),
+    limit: Annotated[int, typer.Option("--limit", "-n", help="Maximum results")] = 10,
+    mode: Annotated[
+        str, typer.Option("--mode", help="fts, hybrid, vector, multihop, or two_stage")
+    ] = "fts",
+    scope: Annotated[
+        str, typer.Option("--scope", help="Search scope: memories, events, or all")
+    ] = "memories",
+    include_change_events: Annotated[
+        bool,
+        typer.Option(
+            "--include-change-events",
+            help="Include change events alongside memories when scope is memories",
+        ),
+    ] = False,
+    intent: Annotated[
+        str | None, typer.Option("--intent", help="Optional query intent (e.g. progress)")
+    ] = None,
+    source: Annotated[str, typer.Option("--source", help="Filter by source")] = "",
+    include_history: Annotated[
+        bool, typer.Option("--include-history", help="Include superseded/expired records")
+    ] = False,
+    as_of: Annotated[
+        str | None, typer.Option("--as-of", help="ISO-8601 point-in-time filter")
+    ] = None,
+    as_json: Annotated[bool, typer.Option("--json", help="Print JSON output")] = False,
+) -> None:
+    """Search the vault (read-only; excludes change events by default)."""
+    from .index.readonly import ServiceError
+    from .ports.searchable import InvalidScopeError
+
+    validated_scope = _validate_cli_scope(scope)
+    repository, runtime, caller_app = _cli_runtime(root)
+    try:
+        payload = runtime.search(
+            query,
+            limit,
+            mode=mode,
+            source=source,
+            include_history=include_history,
+            as_of=as_of,
+            search_scope=validated_scope,
+            include_change_events=include_change_events,
+            intent=intent,
+            app=caller_app,
+        )
+    except (InvalidScopeError, MemfwError, OSError, ServiceError, ValueError) as exc:
+        _projection_fail(exc)
+        return
+    if as_json:
+        typer.echo(json.dumps(payload, ensure_ascii=False))
+        return
+    _echo_search_results(payload)
+
+
+@app.command("recall")
+def recall_command(
+    query: Annotated[str, typer.Argument(help="Recall query")],
+    root: Annotated[Path, typer.Option("--root", "-r", help="memfw vault root")] = Path("."),
+    limit: Annotated[int, typer.Option("--limit", "-n", help="Maximum results")] = 10,
+    scope: Annotated[
+        str, typer.Option("--scope", help="Search scope: memories, events, or all")
+    ] = "memories",
+    intent: Annotated[
+        str | None, typer.Option("--intent", help="Optional query intent (e.g. progress)")
+    ] = None,
+    policy: Annotated[
+        str, typer.Option("--policy", help="Filter policy: compat_fts or strict")
+    ] = "compat_fts",
+    source: Annotated[str, typer.Option("--source", help="Filter by source")] = "",
+    include_history: Annotated[
+        bool, typer.Option("--include-history", help="Include superseded/expired records")
+    ] = False,
+    as_of: Annotated[
+        str | None, typer.Option("--as-of", help="ISO-8601 point-in-time filter")
+    ] = None,
+    as_json: Annotated[bool, typer.Option("--json", help="Print JSON output")] = False,
+) -> None:
+    """Two-stage recall over memories and change events (read-only)."""
+    from .index.readonly import ServiceError
+    from .ports.searchable import InvalidScopeError
+
+    validated_scope = _validate_cli_scope(scope)
+    repository, runtime, caller_app = _cli_runtime(root)
+    try:
+        payload = runtime.recall_query(
+            query,
+            limit=limit,
+            scope=validated_scope,
+            intent=intent,
+            policy=policy,
+            source=source,
+            include_history=include_history,
+            as_of=as_of,
+            app=caller_app,
+        )
+    except (InvalidScopeError, MemfwError, OSError, ServiceError, ValueError) as exc:
+        _projection_fail(exc)
+        return
+    if as_json:
+        typer.echo(json.dumps(payload, ensure_ascii=False))
+        return
+    _echo_search_results(payload)
+
+
+@app.command("status")
+def status_command(
+    root: Annotated[Path, typer.Option("--root", "-r", help="memfw vault root")] = Path("."),
+    as_json: Annotated[bool, typer.Option("--json", help="Print JSON output")] = False,
+) -> None:
+    """Report visible memory and change-event counts and log status."""
+    repository, runtime, _caller_app = _cli_runtime(root)
+    try:
+        payload = runtime.status(repository)
+    except (MemfwError, OSError, ValueError) as exc:
+        _projection_fail(exc)
+        return
+    if as_json:
+        typer.echo(json.dumps(payload, ensure_ascii=False))
+        return
+    typer.echo(json.dumps(payload, ensure_ascii=False, indent=2))
+
+
 # --- grouped top-level help ----------------------------------------------------
 
 PANEL_DAILY = "Daily"
@@ -3196,6 +3385,8 @@ HELP_PANELS: dict[str, str] = {
     "add": PANEL_DAILY,
     "list": PANEL_DAILY,
     "show": PANEL_DAILY,
+    "search": PANEL_DAILY,
+    "recall": PANEL_DAILY,
     "update": PANEL_DAILY,
     "delete": PANEL_DAILY,
     "rollback": PANEL_DAILY,
@@ -3223,6 +3414,7 @@ HELP_PANELS: dict[str, str] = {
     "experience": PANEL_APPROVAL,
     "corroboration": PANEL_APPROVAL,
     # Vault health, indexes, budgets, tiers, stores and settings.
+    "status": PANEL_OPS,
     "fsck": PANEL_OPS,
     "recover": PANEL_OPS,
     "index": PANEL_OPS,

@@ -11,10 +11,17 @@ import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
 
+from ._ports import PROGRESS_EVENTS_LIMIT, PROGRESS_INTENT, validate_searchable_scope
 from .boundary import RecallBoundary, bounded_limit
 from .coordinator import RecallHit
 from .fusion import rrf_fuse
-from .kernel import RecallKernel, RecallOutcome, SourceScope, count_provider_hits
+from .kernel import (
+    EVENTS_SCOPE_SOURCE,
+    RecallKernel,
+    RecallOutcome,
+    SourceScope,
+    count_provider_hits,
+)
 
 MAX_ESCALATION_STEPS = 2
 CATALOG_KINDS = frozenset({"project", "task_type", "folder", "category"})
@@ -74,7 +81,13 @@ def _enough(outcome: RecallOutcome) -> bool:
 
 def _unsent(outcome: RecallOutcome, source: str) -> RecallOutcome:
     scope = outcome.scope + (SourceScope(source, "skipped", "deadline", 0, 0),)
-    return RecallOutcome(found=outcome.found, hits=outcome.hits, partial=True, scope=scope)
+    return RecallOutcome(
+        found=outcome.found,
+        hits=outcome.hits,
+        partial=True,
+        scope=scope,
+        events=outcome.events,
+    )
 
 
 def _ranked_lists(hits: Sequence[RecallHit]) -> list[tuple[str, list[str]]]:
@@ -96,16 +109,24 @@ def _ranked_lists(hits: Sequence[RecallHit]) -> list[tuple[str, list[str]]]:
     return lists
 
 
-def _fuse(previous: RecallOutcome, added: RecallOutcome, limit: int) -> RecallOutcome:
-    """Keep the first hit list and fuse it with the one new source. No re-search."""
-
-    lists = _ranked_lists(previous.hits)
-    source = added.scope[0].source if added.scope else ""
+def _fuse_hit_list(
+    previous_hits: Sequence[RecallHit],
+    added_hits: Sequence[RecallHit],
+    source: str,
+    limit: int,
+    *,
+    excluded_ids: frozenset[str] = frozenset(),
+) -> tuple[RecallHit, ...]:
+    filtered_prev = [hit for hit in previous_hits if hit.memory_id not in excluded_ids]
+    filtered_added = [hit for hit in added_hits if hit.memory_id not in excluded_ids]
+    if not filtered_prev and not filtered_added:
+        return ()
+    lists = _ranked_lists(filtered_prev)
     if source:
-        lists.append((source, [hit.memory_id for hit in added.hits]))
+        lists.append((source, [hit.memory_id for hit in filtered_added]))
     fused = rrf_fuse(lists, limit=limit) if lists else []
     carried: dict[str, RecallHit] = {}
-    for hit in (*previous.hits, *added.hits):
+    for hit in (*filtered_prev, *filtered_added):
         prior = carried.get(hit.memory_id)
         if prior is None:
             carried[hit.memory_id] = hit
@@ -113,7 +134,7 @@ def _fuse(previous: RecallOutcome, added: RecallOutcome, limit: int) -> RecallOu
         scores = dict(prior.provider_scores)
         scores.update(hit.provider_scores)
         carried[hit.memory_id] = replace(prior, provider_scores=scores)
-    hits = tuple(
+    return tuple(
         RecallHit(
             memory_id=item.memory_id,
             score=item.score,
@@ -127,19 +148,78 @@ def _fuse(previous: RecallOutcome, added: RecallOutcome, limit: int) -> RecallOu
         )
         for item in fused
     )
+
+
+def _recount_scope(
+    scope: Sequence[SourceScope],
+    hits: Sequence[RecallHit],
+    events: Sequence[RecallHit],
+) -> tuple[SourceScope, ...]:
+    """Credit memory hits to provider rows and events hits only to the events row."""
+
     hit_counts = count_provider_hits(hits)
-    scope = tuple(
-        replace(
-            row,
-            hit_count=hit_counts.get(row.source, 0) if row.status == "ok" else 0,
+    provider_rows: list[SourceScope] = []
+    event_rows: list[SourceScope] = []
+    for row in scope:
+        if row.source == EVENTS_SCOPE_SOURCE:
+            event_rows.append(row)
+            continue
+        provider_rows.append(
+            replace(
+                row,
+                hit_count=hit_counts.get(row.source, 0) if row.status == "ok" else 0,
+            )
         )
-        for row in (*previous.scope, *added.scope)
+    if not event_rows:
+        return tuple(provider_rows)
+    if events:
+        status, reason, hit_count = "ok", "", len(events)
+    else:
+        bad = next((row for row in event_rows if row.status != "ok"), None)
+        if bad is None:
+            status, reason, hit_count = "ok", "", 0
+        else:
+            status, reason, hit_count = bad.status, bad.reason, 0
+    provider_rows.append(
+        SourceScope(
+            EVENTS_SCOPE_SOURCE,
+            status,
+            reason,
+            sum(row.candidate_count for row in event_rows),
+            sum(row.elapsed_ms for row in event_rows),
+            hit_count,
+        )
     )
+    return tuple(provider_rows)
+
+
+def _fuse(
+    previous: RecallOutcome,
+    added: RecallOutcome,
+    limit: int,
+    *,
+    event_limit: int | None = None,
+) -> RecallOutcome:
+    """Keep the first hit list and fuse it with the one new source. No re-search."""
+
+    provider_rows = [row for row in added.scope if row.source != EVENTS_SCOPE_SOURCE]
+    source = provider_rows[0].source if provider_rows else ""
+    hits = _fuse_hit_list(previous.hits, added.hits, source, limit)
+    effective_event_limit = limit if event_limit is None else event_limit
+    events = _fuse_hit_list(
+        previous.events,
+        added.events,
+        source,
+        effective_event_limit,
+        excluded_ids=frozenset(hit.memory_id for hit in hits),
+    )
+    scope = _recount_scope((*previous.scope, *added.scope), hits, events)
     return RecallOutcome(
-        found=bool(hits),
+        found=bool(hits or events),
         hits=hits,
-        partial=any(row.status != "ok" for row in scope),
+        partial=any(row.status != "ok" and row.source != EVENTS_SCOPE_SOURCE for row in scope),
         scope=scope,
+        events=events,
     )
 
 
@@ -166,6 +246,13 @@ def search_with_escalation(
     started = clock()
     deadline = started + boundary.total_timeout_seconds
     outcome = kernel.search(query, boundary)
+    searchable_scope = validate_searchable_scope(boundary.scope, allow_empty=False)
+    limit = bounded_limit(boundary)
+    event_limit = (
+        min(limit, PROGRESS_EVENTS_LIMIT)
+        if searchable_scope == "memories" and boundary.intent == PROGRESS_INTENT
+        else limit
+    )
     steps = 0
     while steps < max_steps and not _enough(outcome):
         name = next_source(outcome.scope, catalog)
@@ -180,6 +267,6 @@ def search_with_escalation(
             query,
             replace(boundary, sources=(name,), total_timeout_seconds=remaining),
         )
-        outcome = _fuse(outcome, added, bounded_limit(boundary))
+        outcome = _fuse(outcome, added, limit, event_limit=event_limit)
         steps += 1
     return outcome

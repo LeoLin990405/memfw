@@ -296,6 +296,49 @@ def _head(code: str) -> str:
     return code.split(":", 1)[0]
 
 
+def _validated_accounting(
+    memory_documents: int | None,
+    change_event_documents: int | None,
+    vault_documents_considered: int | None,
+) -> dict[str, int] | None:
+    """Validate optional searchable-memory accounting counts, or return ``None`` when omitted."""
+
+    if (
+        memory_documents is None
+        and change_event_documents is None
+        and vault_documents_considered is None
+    ):
+        return None
+    if memory_documents is None or change_event_documents is None:
+        raise ValueError("searchable_accounting_mismatch")
+    if (
+        isinstance(memory_documents, bool)
+        or not isinstance(memory_documents, int)
+        or memory_documents < 0
+        or isinstance(change_event_documents, bool)
+        or not isinstance(change_event_documents, int)
+        or change_event_documents < 0
+    ):
+        raise ValueError("searchable_accounting_mismatch")
+    considered = (
+        vault_documents_considered
+        if vault_documents_considered is not None
+        else memory_documents + change_event_documents
+    )
+    if (
+        isinstance(considered, bool)
+        or not isinstance(considered, int)
+        or considered < 0
+        or memory_documents + change_event_documents != considered
+    ):
+        raise ValueError("searchable_accounting_mismatch")
+    return {
+        "memory_documents": memory_documents,
+        "change_event_documents": change_event_documents,
+        "vault_documents_considered": considered,
+    }
+
+
 def derive(
     *,
     result_count: int,
@@ -305,6 +348,9 @@ def derive(
     failed: bool = False,
     page_empty: bool = False,
     by_source: Mapping[str, Any] | None = None,
+    memory_documents: int | None = None,
+    change_event_documents: int | None = None,
+    vault_documents_considered: int | None = None,
 ) -> dict[str, Any]:
     """The ``retrieval-health/1`` object for one answer (module docstring rules).
 
@@ -318,6 +364,7 @@ def derive(
 
     if score_kind not in SCORE_KINDS:
         raise ValueError(f"unknown score_kind: {score_kind!r}")
+    _validated_accounting(memory_documents, change_event_documents, vault_documents_considered)
     found = {check_reason(code) for code in reasons} - _EMPTY_ONLY
     kinds = {affects_mode(code) for code in found}
     if result_count <= 0:
@@ -331,16 +378,52 @@ def derive(
             why = "withheld_only"
         else:
             why = "no_match"
-        return _health("empty", "low", found | {why}, score_kind, _NOTES[why], by_source=by_source)
+        return _health(
+            "empty",
+            "low",
+            found | {why},
+            score_kind,
+            _NOTES[why],
+            by_source=by_source,
+            memory_documents=memory_documents,
+            change_event_documents=change_event_documents,
+            vault_documents_considered=vault_documents_considered,
+        )
     if fallback or failed or "fallback" in kinds:
         return _health(
-            "fallback", "low", found, score_kind, _NOTES["fallback"], by_source=by_source
+            "fallback",
+            "low",
+            found,
+            score_kind,
+            _NOTES["fallback"],
+            by_source=by_source,
+            memory_documents=memory_documents,
+            change_event_documents=change_event_documents,
+            vault_documents_considered=vault_documents_considered,
         )
     if "yes" in kinds:
         return _health(
-            "degraded", "medium", found, score_kind, _NOTES["degraded"], by_source=by_source
+            "degraded",
+            "medium",
+            found,
+            score_kind,
+            _NOTES["degraded"],
+            by_source=by_source,
+            memory_documents=memory_documents,
+            change_event_documents=change_event_documents,
+            vault_documents_considered=vault_documents_considered,
         )
-    return _health("full", "high", found, score_kind, _NOTES["full"], by_source=by_source)
+    return _health(
+        "full",
+        "high",
+        found,
+        score_kind,
+        _NOTES["full"],
+        by_source=by_source,
+        memory_documents=memory_documents,
+        change_event_documents=change_event_documents,
+        vault_documents_considered=vault_documents_considered,
+    )
 
 
 def _health(
@@ -351,6 +434,9 @@ def _health(
     note: str,
     *,
     by_source: Mapping[str, Any] | None = None,
+    memory_documents: int | None = None,
+    change_event_documents: int | None = None,
+    vault_documents_considered: int | None = None,
 ) -> dict[str, Any]:
     out: dict[str, Any] = {
         "schema": SCHEMA,
@@ -362,6 +448,11 @@ def _health(
     }
     if by_source is not None:
         out["by_source"] = dict(by_source)
+    accounting = _validated_accounting(
+        memory_documents, change_event_documents, vault_documents_considered
+    )
+    if accounting is not None:
+        out.update(accounting)
     return out
 
 
@@ -422,6 +513,9 @@ def from_recall(
     builtin: Iterable[str] = BUILTIN_PROVIDERS,
     extra_reasons: Iterable[str] = (),
     by_source: Mapping[str, Any] | None = None,
+    memory_documents: int | None = None,
+    change_event_documents: int | None = None,
+    vault_documents_considered: int | None = None,
 ) -> dict[str, Any]:
     """Health of one recall coordinator answer.
 
@@ -466,6 +560,9 @@ def from_recall(
         fallback=rerouted,
         failed=failed,
         by_source=by_source,
+        memory_documents=memory_documents,
+        change_event_documents=change_event_documents,
+        vault_documents_considered=vault_documents_considered,
     )
 
 
@@ -513,7 +610,9 @@ def source_breakdown_from_scope(
     for row in scope:
         raw_source = _scope_field(row, "source", "")
         name = raw_source.strip() if isinstance(raw_source, str) else ""
-        if not name:
+        if not name or name == "events":
+            # The events channel has its own scope row. Its hits are not part of
+            # memory, notes, or conversations.
             continue
         cat = source_category(name)
         raw_status = _scope_field(row, "status", "error")
@@ -530,6 +629,9 @@ def source_breakdown_from_scope(
     if hits is not None:
         parsed_any_providers = False
         for item in hits:
+            extra = _scope_field(item, "extra", None)
+            if isinstance(extra, Mapping) and extra.get("kind") == "change-event":
+                continue
             raw_provs = _scope_field(item, "providers", None)
             if isinstance(raw_provs, Sequence) and not isinstance(raw_provs, str | bytes):
                 cats_for_hit = {
@@ -609,6 +711,7 @@ def health_for_outcome(outcome: Any) -> dict[str, Any]:
     It lives here so ``memfw.recall`` does not import this package.
     """
 
+    provider_scope = [row for row in outcome.scope if getattr(row, "source", None) != "events"]
     labels = {
         "degraded": {
             row.source: (
@@ -617,17 +720,17 @@ def health_for_outcome(outcome: Any) -> dict[str, Any]:
                 and getattr(row, "reason", "") == "embedder_mismatch"
                 else row.status
             )
-            for row in outcome.scope
+            for row in provider_scope
             if row.status != "ok"
         },
-        "providers": [row.source for row in outcome.scope if row.status == "ok"],
+        "providers": [row.source for row in provider_scope if row.status == "ok"],
         "resolvers_degraded": {},
         "fail_closed": False,
         "fallback_reason": "",
     }
     extra = tuple(
         f"fallback_forced:{_safe_name(row.source)}"
-        for row in outcome.scope
+        for row in provider_scope
         if getattr(row, "reason", "") == "fallback_forced"
     )
     return from_recall(
@@ -683,6 +786,9 @@ def from_memory_search(
     *,
     requested_mode: str,
     semantic_configured: bool | None = None,
+    memory_documents: int | None = None,
+    change_event_documents: int | None = None,
+    vault_documents_considered: int | None = None,
 ) -> dict[str, Any]:
     """Health of one ``memory_search`` payload (any mode).
 
@@ -724,6 +830,9 @@ def from_memory_search(
             result_count=len(results),
             semantic_configured=semantic_configured,
             extra_reasons=extra,
+            memory_documents=memory_documents,
+            change_event_documents=change_event_documents,
+            vault_documents_considered=vault_documents_considered,
         )
     reasons = _error_reasons(errors)
     used = str(payload.get("mode") or requested_mode)
@@ -759,6 +868,9 @@ def from_memory_search(
         score_kind=score_kind,
         fallback=fallback,
         failed=failed,
+        memory_documents=memory_documents,
+        change_event_documents=change_event_documents,
+        vault_documents_considered=vault_documents_considered,
     )
 
 

@@ -48,6 +48,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
+from ._ports import SearchableAccountingError, verify_searchable_accounting
 from .embed import (
     DEFAULT_BATCH_SIZE,
     MAX_BATCH_SIZE,
@@ -96,6 +97,9 @@ class SyncReport:
     rejected: int = 0
     #: Why the run stopped before the end: ``max_seconds``, ``failures`` or "".
     stopped: str = ""
+    memory_documents: int = 0
+    change_event_documents: int = 0
+    vault_documents_considered: int = 0
 
     @property
     def complete(self) -> bool:
@@ -110,6 +114,9 @@ class SyncReport:
             "deleted": self.deleted,
             "created_collection": self.created_collection,
             "skipped": dict(self.skipped),
+            "memory_documents": self.memory_documents,
+            "change_event_documents": self.change_event_documents,
+            "vault_documents_considered": self.vault_documents_considered,
             "embedded": self.embedded,
             "failed_requests": self.failed_requests,
             "failures": dict(self.failures),
@@ -242,12 +249,28 @@ def sync(
     dimension = dimension_of(provider.embedder)
     fingerprint = provider.embedder_fingerprint() or fingerprint_of(provider.embedder)
     report = SyncReport()
+    accounting: dict[str, int] = {}
+    # Decide what may stay and verify accounting before touching Qdrant or
+    # embedding anything, so an accounting failure leaves the collection
+    # untouched; then delete withdrawn points before anything is embedded/sent.
+    sendable = list(
+        outgoing(
+            provider.root,
+            settings.clearance,
+            report.skipped,
+            include_change_events=settings.include_change_events,
+            accounting=accounting,
+        )
+    )
+    try:
+        verify_searchable_accounting(**accounting)
+    except (ValueError, SearchableAccountingError, TypeError) as exc:
+        raise QdrantError("searchable_accounting_mismatch") from exc
+    report.memory_documents = accounting["memory_documents"]
+    report.change_event_documents = accounting["change_event_documents"]
+    report.vault_documents_considered = accounting["vault_documents_considered"]
     report.created_collection = ensure_collection(client, settings.collection, dimension)
     existing = existing_points(client, settings.collection, provider.vault_key)
-    # Decide what may stay before anything is embedded or sent, and delete the
-    # rest first: a failing embedder or upsert later in the run must never
-    # leave a memory in Qdrant after it was removed or became unsendable.
-    sendable = list(outgoing(provider.root, settings.clearance, report.skipped))
     keep = {point_id(provider.vault_key, item.memory_id) for item in sendable}
     stale = sorted(set(existing) - keep)
     for start in range(0, len(stale), UPSERT_BATCH * 4):

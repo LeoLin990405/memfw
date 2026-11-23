@@ -6,6 +6,7 @@ to use it, including on ``--help``.
 
 from __future__ import annotations
 
+import unicodedata
 from collections.abc import Iterable, Mapping
 from typing import Any
 
@@ -216,3 +217,42 @@ def metadata_level(metadata: Mapping[str, Any], legacy: str = LEGACY_PRIVACY_FAL
         legacy=legacy,
         sensitivity=metadata.get(SENSITIVITY_KEY),
     )
+
+
+# ---------------------------------------------------------------------------
+# Searchable change-event predicate (searchable-memory-v1)
+# ---------------------------------------------------------------------------
+
+CHANGE_EVENT_TAG_PREFIX = "fleet_path:feedback-change-event-"
+CHANGE_EVENT_KIND = "change-event"
+
+
+def is_change_event(memory: Any) -> bool:
+    """Stdlib mirror of ``memfw.ports.searchable.is_change_event``."""
+
+    norm_prefix = unicodedata.normalize("NFC", CHANGE_EVENT_TAG_PREFIX)
+    if memory is None:
+        return False
+    if isinstance(memory, Mapping):
+        raw_tags = memory.get("tags")
+    else:
+        attr = getattr(memory, "tags", None)
+        raw_tags = attr() if callable(attr) else attr
+
+    if (
+        raw_tags is None
+        or isinstance(raw_tags, (str, bytes, bytearray, Mapping))
+        or not isinstance(raw_tags, Iterable)
+    ):
+        return False
+
+    for tag in raw_tags:
+        if not isinstance(tag, str):
+            continue
+        norm_tag = unicodedata.normalize("NFC", tag)
+        if not norm_tag.startswith(norm_prefix):
+            continue
+        if ".." in norm_tag or "\\" in norm_tag or "\x00" in norm_tag:
+            continue
+        return True
+    return False
