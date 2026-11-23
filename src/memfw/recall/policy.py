@@ -10,6 +10,7 @@ from __future__ import annotations
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field, replace
 from datetime import UTC, date, datetime
+from importlib import import_module
 from typing import Literal
 
 #: Privacy classes, from least to most restricted.
@@ -316,11 +317,11 @@ def catalog_evaluate(
 
     # Imported only when the opt-in adapter is called.  The standalone recall
     # package and the default runtime therefore keep their old dependencies.
-    from memfw_catalog_contract.admission import (  # type: ignore[import-untyped]
-        AdmissionProfile,
-        admit,
-    )
-    from memfw_catalog_contract.models import ObjectRecord  # type: ignore[import-untyped]
+    admission = import_module("memfw_catalog_contract.admission")
+    models = import_module("memfw_catalog_contract.models")
+    AdmissionProfile = admission.AdmissionProfile
+    admit = admission.admit
+    ObjectRecord = models.ObjectRecord
 
     try:
         record = ObjectRecord(
