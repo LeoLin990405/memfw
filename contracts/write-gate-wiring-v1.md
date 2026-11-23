@@ -147,29 +147,27 @@
 
 ---
 
-### 4.5 人的身份来源与防 Agent 冒充设计（Important #2，待 Leo 确认；现按最保守 Fail-Closed 方案实现）
+### 4.5 人的身份来源与防 Agent 冒充设计（Important #2，已获 Leo 确认：方案 A + 禁掉交互 TTY 后备）
 
-#### 威胁模型：为什么仅靠「环境变量未设 + `--confirm-human`」不足以防 Agent
+#### 威胁模型：为什么仅靠「环境变量未设 + `--confirm-human`」与同 UID TTY 均不足以防 Agent
 在同一台本机运行环境下，coding agent（如 Claude / Codex / Gemini）派生的子进程通常与运维人类运行在**相同 OS UID**下：
-1. 子进程可以随意 `env -u MEMFW_ACTOR -u FLEET_MEMORY_ACTOR memfw candidates-review ... --confirm-human --reviewer operator-leo`，甚至传入 `MEMFW_ACTOR=human` 或用 `pty.openpty()` 模拟终端；
+1. 子进程可以随意 `env -u MEMFW_ACTOR -u FLEET_MEMORY_ACTOR memfw candidates-review ... --confirm-human --reviewer operator-leo`，甚至传入 `MEMFW_ACTOR=human` 或用 `pty.openpty()` 伪造交互终端并通过挑战；
 2. 放在同一 UID 主目录下无口令的 `0o600` 对称密钥或文本凭证，同一 UID 下的 agent 子进程可直接读取或伪造签名，同样不够安全。
 
 #### 人的身份从哪里来、为什么 Agent 拿不到
-必须由**agent 无法静默触发或读取的带外部物理/窗口存在边界的凭证**提供人类证明，主方案（Option A，零额外 PyPI 依赖、macOS + Linux 通用）与备选方案如下：
+必须由**agent 无法静默触发或读取的带外部物理/窗口存在边界的凭证**提供人类证明，已由 Leo 拍板采用 **Option A（唯一允许方案，零额外 PyPI 依赖、macOS + Linux 通用）**：
 
-- **Option A（推荐，已先按最保守方案实现）—— 固定公钥环 `runtime.review.allowed_signers` + OpenSSH 分离签名（`ssh-keygen -Y verify`）绑定硬件/用户存在密钥（Secure Enclave / Touch ID SSH Agent / FIDO2 `ed25519-sk` YubiKey / 人类独立终端口令密钥）**：
-  1. **公钥信任根仅由人工配置在 `<vault>/vault.yaml` 的 `runtime.review.allowed_signers`（拒绝 CLI/环境变量覆盖，拒绝 symlink，拒绝位于 `_candidates/` 内）**；
+- **Option A（唯一允许方案）—— 固定公钥环 `runtime.review.allowed_signers` + OpenSSH 分离签名（`ssh-keygen -Y verify`）绑定硬件/用户存在密钥（Secure Enclave / Touch ID SSH Agent / FIDO2 `ed25519-sk` YubiKey / 人类独立终端口令密钥）**：
+  1. **公钥信任根仅由人工配置在 `<vault>/vault.yaml` 的 `runtime.review.allowed_signers`（拒绝 CLI/环境变量覆盖，拒绝经由 symlink 或父目录 symlink 解析，拒绝位于 `_candidates/` 内）**；
   2. 私钥不以无保护明文文件形式暴露给 agent（例如存放在 Apple Secure Enclave / Secretive / 1Password Touch ID SSH Agent / FIDO2 安全密钥中，签名动作由 macOS WindowServer 生物识别弹窗或物理触摸确认，同 UID 后台 agent 子进程既拿不到私钥字节，也无法绕过生物识别/物理触摸弹窗代签）；
   3. 待签审批票据格式 `candidate-approval-ticket/1` 为确定性规范化 JSON：
-     `{"action":..., "candidates":[{"candidate_id":...,"content_hash":...},...], "decision_id":..., "reviewer":..., "schema":"candidate-approval-ticket/1", "vault_key":...}`（由 `memfw candidates-review --action prepare-ticket` 输出给人类终端签名）；
+     `{"action":..., "candidates":[{"candidate_id":...,"content_hash":...,"relative_path":...},...], "decision_id":..., "reviewer":..., "schema":"candidate-approval-ticket/1", "vault_key":...}`（由 `memfw candidates-review --action prepare-ticket` 输出给人类终端签名）；
   4. `memfw candidates-review --action approve|reject` 调用 `ssh-keygen -Y verify -f <allowed_signers> -I <reviewer> -n memfw-candidate-review -s <approval-sig>`（`shell=False`）对票据原字节验签：只有与 `allowed_signers` 中匹配 `reviewer` principal 的合法签名且 `decision_id` 未在 `review-audit.jsonl` 重放过，才允许构造人类 `SourceContext`。
-- **Option B（备选，纯 macOS 原生桥接）**：macOS Keychain `kSecAccessControlUserPresence`（Touch ID）直接持有 Ed25519 私钥，需 Swift/PyObjC 原生辅助二进制，无 Linux 支持。
-- **Option C（备选，独立 UID 本地审批守护进程）**：以独立 OS 用户运行只读终端确认代理持有口令/硬件会话，增加部署复杂度。
 
-#### 当前最保守 Fail-Closed 实现边界（在 Leo 最终拍板前生效）
+#### 已确认 Fail-Closed 边界（Leo 2026-11-22 拍板）
 1. 环境变量存在 `MEMFW_ACTOR != "human"`、`FLEET_MEMORY_ACTOR != "human"`、或任意 `MEMFW_APP` / `FLEET_MEMORY_APP` 非空值时：**一律 fail-closed 退出码 `2`（原因 `request_identity_override`）**；
 2. 当 `vault.yaml` 配有 `runtime.review.allowed_signers` 时：`--approval-sig` 为**强制必填**，仅验证 `ssh-keygen -Y verify` 通过且 `--reviewer` 匹配票据与 signer principal 的签名票据（绝不退化回仅凭 `--confirm-human`）；
-3. 当 `vault.yaml` 未配置 `runtime.review.allowed_signers` 时：**绝不允许「环境变量未设 + `--confirm-human`」直接通过（含 `CliRunner`/管道/后台子进程及任意 `--reviewer` 伪造）**；仅当标准输入与标准错误均为真实交互 TTY、且 `--reviewer` 严格等于当前 OS 登录用户名（`pwd.getpwuid(os.getuid()).pw_name`）、且人类在 stderr/stdin 交互确认现算一次性随机挑战码时才可继续（提示未配硬件签名键的同 UID 边界限制，推荐始终配置 `runtime.review.allowed_signers`）。
+3. 当 `vault.yaml` 未配置 `runtime.review.allowed_signers` 时：**禁掉交互 TTY 后备，任何非只读审批动作（`approve` / `reject`）一律 fail-closed 退出码 `2`（原因码 `allowed_signers_not_configured`）**——即使处于真实 TTY 或伪终端（`pty.openpty()`）也不例外，绝不退化回仅凭 OS 用户名或交互挑战码。
 
 ---
 
