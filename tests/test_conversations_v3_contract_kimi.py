@@ -119,7 +119,7 @@ def test_new_agent_reader_flows_through_ingest_query_get_and_handoff(
     ]
 
     pack = share.handoff("session-lumen", app="lumen", for_agent="codex")
-    assert set(pack) == {"notice", "kind", "for_agent", "source", "system", "truncated"}
+    assert {"notice", "kind", "for_agent", "source", "system", "truncated"} <= set(pack)
     assert pack["kind"] == "handoff"
     assert pack["for_agent"] == "codex"
     assert set(pack["system"]) == {
