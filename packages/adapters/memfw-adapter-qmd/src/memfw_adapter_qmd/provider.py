@@ -70,6 +70,7 @@ from ._ports import (
     ProviderUnavailable,
     RecallBudget,
     admits,
+    forced,
     metadata_level,
     strictest,
 )
@@ -349,7 +350,7 @@ class _QmdProvider:
             settings.endpoint, allow_remote=settings.allow_remote
         )
         self._client = client
-        if self._client is None and not self._endpoint_reason:
+        if self._client is None and not self._endpoint_reason and not forced("qmd"):
             from . import __version__
 
             self._client = McpHttpClient(
@@ -360,6 +361,8 @@ class _QmdProvider:
         self.projection_version = ""
 
     def _available(self) -> Availability:
+        if forced("qmd"):
+            return Availability.missing("fallback_forced")
         if self._endpoint_reason:
             return Availability.missing(self._endpoint_reason)
         return Availability.ok()

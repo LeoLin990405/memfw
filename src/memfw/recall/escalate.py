@@ -1,0 +1,178 @@
+"""One-step escalation from a source catalog. No network and no experience data.
+
+``next_source`` reads only the catalog the caller passes. An experience list
+is accepted and ignored. ``expand_query`` returns nothing, so a paraphrase
+is not invented here. ``max_steps`` above 2 is rejected before any search.
+"""
+
+from __future__ import annotations
+
+import time
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass, replace
+
+from .boundary import RecallBoundary, bounded_limit
+from .coordinator import RecallHit
+from .fusion import rrf_fuse
+from .kernel import RecallKernel, RecallOutcome, SourceScope
+
+MAX_ESCALATION_STEPS = 2
+CATALOG_KINDS = frozenset({"project", "task_type", "folder", "category"})
+
+
+@dataclass(frozen=True, slots=True)
+class SourceHint:
+    """One cheap place to look. ``benefit / cost`` is the only rank."""
+
+    source: str
+    kind: str
+    benefit: float
+    cost: float
+
+
+def expand_query(query: str) -> tuple[str, ...]:
+    """No ontology expansion in this version. The query is not rewritten."""
+
+    del query
+    return ()
+
+
+def next_source(
+    scope: Sequence[SourceScope],
+    catalog: Sequence[SourceHint],
+    experience: Sequence[str] | None = None,
+) -> str | None:
+    """The single next source, or ``None`` when the catalog has nothing new."""
+
+    del experience
+    seen = {row.source for row in scope}
+    best_score = None
+    best_name = None
+    for hint in catalog:
+        if hint.kind not in CATALOG_KINDS or hint.source in seen:
+            continue
+        if hint.cost <= 0 or hint.benefit < 0:
+            continue
+        score = hint.benefit / hint.cost
+        if best_score is None or score > best_score or (
+            score == best_score and (best_name is None or hint.source < best_name)
+        ):
+            best_score = score
+            best_name = hint.source
+    return best_name
+
+
+def _enough(outcome: RecallOutcome) -> bool:
+    """Stop only when a hit came back and every requested source is ok.
+
+    ``found`` false is not a stop. A catalog source can still be added,
+    one level at a time, until ``max_steps`` or the deadline.
+    """
+
+    return outcome.found and not outcome.partial
+
+
+def _unsent(outcome: RecallOutcome, source: str) -> RecallOutcome:
+    scope = outcome.scope + (SourceScope(source, "skipped", "deadline", 0, 0),)
+    return RecallOutcome(found=outcome.found, hits=outcome.hits, partial=True, scope=scope)
+
+
+def _ranked_lists(hits: Sequence[RecallHit]) -> list[tuple[str, list[str]]]:
+    """Rebuild each source's id list from the ranks already on the hits."""
+
+    buckets: dict[str, list[tuple[int, str]]] = {}
+    order: list[str] = []
+    for hit in hits:
+        pairs = hit.ranks.items() or (("", len(buckets.get("", ())) + 1),)
+        for provider, rank in pairs:
+            if provider not in buckets:
+                order.append(provider)
+                buckets[provider] = []
+            buckets[provider].append((int(rank), hit.memory_id))
+    lists: list[tuple[str, list[str]]] = []
+    for provider in order:
+        ranked = [memory_id for _rank, memory_id in sorted(buckets[provider])]
+        lists.append((provider or "prior", ranked))
+    return lists
+
+
+def _fuse(previous: RecallOutcome, added: RecallOutcome, limit: int) -> RecallOutcome:
+    """Keep the first hit list and fuse it with the one new source. No re-search."""
+
+    lists = _ranked_lists(previous.hits)
+    source = added.scope[0].source if added.scope else ""
+    if source:
+        lists.append((source, [hit.memory_id for hit in added.hits]))
+    fused = rrf_fuse(lists, limit=limit) if lists else []
+    carried: dict[str, RecallHit] = {}
+    for hit in (*previous.hits, *added.hits):
+        prior = carried.get(hit.memory_id)
+        if prior is None:
+            carried[hit.memory_id] = hit
+            continue
+        scores = dict(prior.provider_scores)
+        scores.update(hit.provider_scores)
+        carried[hit.memory_id] = replace(prior, provider_scores=scores)
+    hits = tuple(
+        RecallHit(
+            memory_id=item.memory_id,
+            score=item.score,
+            providers=item.providers,
+            ranks=dict(item.ranks),
+            provider_scores=dict(carried[item.memory_id].provider_scores)
+            if item.memory_id in carried
+            else {},
+            labels=carried[item.memory_id].labels if item.memory_id in carried else (),
+            extra=dict(carried[item.memory_id].extra) if item.memory_id in carried else {},
+        )
+        for item in fused
+    )
+    scope = previous.scope + added.scope
+    return RecallOutcome(
+        found=bool(hits),
+        hits=hits,
+        partial=any(row.status != "ok" for row in scope),
+        scope=scope,
+    )
+
+
+def search_with_escalation(
+    kernel: RecallKernel,
+    query: str,
+    boundary: RecallBoundary,
+    catalog: Sequence[SourceHint],
+    *,
+    max_steps: int = 1,
+    timer: Callable[[], float] | None = None,
+) -> RecallOutcome:
+    """Search once, then add catalog sources one at a time without searching again.
+
+    Each added step calls only the new source. Its hits are fused with the
+    hits already in hand. Sources from the first search are not called again.
+    """
+
+    if isinstance(max_steps, bool) or not isinstance(max_steps, int) or not 0 <= max_steps:
+        raise ValueError("max_steps")
+    if max_steps > MAX_ESCALATION_STEPS:
+        raise ValueError("max_steps")
+    clock = timer or time.monotonic
+    started = clock()
+    deadline = started + boundary.total_timeout_seconds
+    outcome = kernel.search(query, boundary)
+    steps = 0
+    while steps < max_steps and not _enough(outcome):
+        name = next_source(outcome.scope, catalog)
+        if name is None:
+            break
+        if clock() >= deadline:
+            return _unsent(outcome, name)
+        remaining = deadline - clock()
+        if remaining <= 0:
+            return _unsent(outcome, name)
+        added = kernel.search(
+            query,
+            replace(boundary, sources=(name,), total_timeout_seconds=remaining),
+        )
+        outcome = _fuse(outcome, added, bounded_limit(boundary))
+        steps += 1
+    return outcome

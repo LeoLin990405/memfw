@@ -33,6 +33,7 @@ from typing import Any, Protocol
 import yaml
 
 from ..index.fts_terms import MAX_TERMS, query_terms, short_terms_clause, split_short_terms
+from ..note_keywords import plan_note_query, record_note_keywords
 from . import http as notes_http
 
 HEADING_RE = re.compile(r"^(#{1,6})\s+(.+?)\s*$")
@@ -660,7 +661,7 @@ class NotesIndex:
         self._segment = None
         if tokenizer == "unicode61":
             try:
-                import jieba  # type: ignore[import-untyped]
+                import jieba
             except ImportError as exc:  # pragma: no cover - environment dependent
                 raise RuntimeError("jieba is required when FTS5 trigram is unavailable") from exc
             self._segment = lambda text: " ".join(jieba.lcut(text, cut_all=False))
@@ -1463,11 +1464,31 @@ class NotesIndex:
                 since=since,
                 until=until,
             )
+            lexical_mode = mode in {"fts", "hybrid"}
+            plan = plan_note_query(query) if lexical_mode else None
             lexical = (
-                self._fts_search(connection, query, candidate_limit, filters)
-                if mode in {"fts", "hybrid"}
+                self._fts_search(connection, plan.search_text, candidate_limit, filters)
+                if plan is not None
                 else []
             )
+            if plan is not None and plan.shadow_text:
+                started = time.perf_counter()
+                try:
+                    shadow_rows = self._fts_search(
+                        connection, plan.shadow_text, candidate_limit, filters
+                    )
+                except Exception:
+                    record_note_keywords("note_keywords_shadow_error")
+                else:
+                    elapsed_ms = int((time.perf_counter() - started) * 1000)
+                    record_note_keywords(
+                        "note_keywords_shadow",
+                        primary_hits=len(lexical),
+                        shadow_hits=len(shadow_rows),
+                        elapsed_ms=elapsed_ms,
+                    )
+            elif plan is not None and plan.reason:
+                record_note_keywords(plan.reason)
             semantic = (
                 self._vector_search(connection, query, candidate_limit, filters)
                 if mode in {"vector", "hybrid"}

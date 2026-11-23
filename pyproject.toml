@@ -19,6 +19,10 @@ dev = [
     "mypy>=1.11",
     "types-PyYAML>=6.0",
     "sqlite-vec>=0.1.9",
+    # The gate runs ``pip install -e '.[dev]'`` and does not install the
+    # ``test`` extra. These pins keep the bm25s and ranx tests from skipping.
+    "bm25s==0.3.16",
+    "ranx==0.3.21",
 ]
 notes = ["sqlite-vec>=0.1.9"]
 audit-tools = [
@@ -26,6 +30,11 @@ audit-tools = [
     "check-jsonschema==0.39.0",
     "pre-commit==4.7.0",
 ]
+# Same pins as dev. Tests importorskip when these are absent.
+# The gate installs ``.[dev]`` only, not this extra.
+# numpy stays unpinned here; the lock resolves it from bm25s.
+test = ["bm25s==0.3.16", "ranx==0.3.21"]
+ranx = ["ranx==0.3.21"]
 
 [project.scripts]
 memfw = "memfw.cli:app"
@@ -96,5 +105,13 @@ module = [
     "memos",
     "memos.*",
 ]
+ignore_missing_imports = true
+
+[[tool.mypy.overrides]]
+module = ["ranx", "ranx.*"]
+ignore_missing_imports = true
+
+[[tool.mypy.overrides]]
+module = ["jieba", "jieba.*", "bm25s", "bm25s.*"]
 ignore_missing_imports = true
 

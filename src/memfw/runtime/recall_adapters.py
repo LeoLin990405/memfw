@@ -40,6 +40,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Final
 
+from memfw.note_keywords import NoteKeywordProvider
 from memfw.ports.protocols import RecallProvider
 
 #: The keys the runtime fills in; ``options`` may not set them.
@@ -162,6 +163,8 @@ def load_adapters(
         if not isinstance(name, str) or name in names:
             raise RecallAdapterError("duplicate_name")
         names.add(name)
+        if name == "qmd-notes":
+            provider = NoteKeywordProvider(provider)
         loaded.append(LoadedAdapter(provider, entry.weight, entry.timeout_seconds))
     return tuple(loaded)
 

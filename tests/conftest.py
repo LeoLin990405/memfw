@@ -11,6 +11,9 @@ import pytest
 
 from tests.real_home_guard import guarding
 
+# CI installs only ``pip install -e '.[dev]'``. The adapter packages live in
+# this repo and are not dependencies of that extra, so tests import them from
+# their source trees. An already-installed copy stays behind these entries.
 _ROOT = Path(__file__).resolve().parents[1]
 _SOURCES = [
     _ROOT / "packages" / "memfw-ports" / "src",

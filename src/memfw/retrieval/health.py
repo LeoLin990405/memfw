@@ -127,8 +127,15 @@ REASON_CODES: Final[Mapping[str, Reason]] = {
     "source_busy:<name>": Reason("yes", "source <name> was busy (in-flight cap) and was skipped"),
     "source_error:<name>": Reason("yes", "source <name> failed or returned invalid output"),
     "source_unavailable:<name>": Reason("yes", "source <name> reported itself unavailable"),
+    "source_skipped:<name>": Reason(
+        "yes", "source <name> was not called; this is not an empty success"
+    ),
     "source_fallback:<name>": Reason(
         "yes", "in a multi-source answer, source <name> answered from its own fallback"
+    ),
+    "fallback_forced:<name>": Reason(
+        "yes",
+        "source <name> was forced onto its fallback; the external component was not used",
     ),
     "resolver_error:<name>": Reason(
         "yes", "the <name> resolver failed; its candidates were dropped"
@@ -328,6 +335,8 @@ def _provider_reasons(degraded: Mapping[str, Any], adapters: Sequence[str]) -> s
                 out.add("adapters_busy")
         elif status == "unavailable":
             out.add(f"source_unavailable:{label}")
+        elif status == "skipped":
+            out.add(f"source_skipped:{label}")
         else:  # error, invalid, anything new
             out.add(f"source_error:{label}")
     return out
@@ -385,6 +394,34 @@ def from_recall(
         score_kind="rank",
         fallback=rerouted,
         failed=failed,
+    )
+
+
+def health_for_outcome(outcome: Any) -> dict[str, Any]:
+    """Health for one bounded-recall outcome. ``skipped`` is not ``source_error``.
+
+    The outcome only needs ``scope`` rows (``source``, ``status``) and ``hits``.
+    It lives here so ``memfw.recall`` does not import this package.
+    """
+
+    labels = {
+        "degraded": {row.source: row.status for row in outcome.scope if row.status != "ok"},
+        "providers": [row.source for row in outcome.scope if row.status == "ok"],
+        "resolvers_degraded": {},
+        "fail_closed": False,
+        "fallback_reason": "",
+    }
+    extra = tuple(
+        f"fallback_forced:{_safe_name(row.source)}"
+        for row in outcome.scope
+        if getattr(row, "reason", "") == "fallback_forced"
+    )
+    return from_recall(
+        labels,
+        result_count=len(outcome.hits),
+        semantic_configured=True,
+        lexical=("fts",),
+        extra_reasons=extra,
     )
 
 

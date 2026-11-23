@@ -67,6 +67,8 @@ UNITS: Final[dict[str, str]] = {
     "memfw.budget": "L2-kernel-model",
     # Pure budget selectors over the budget model.
     "memfw.policies": "L2-kernel-model",
+    # Fallback switch. Re-exports the ports function; recall must not import it.
+    "memfw.fallback": "L2-kernel-model",
     # --- L2 kernel parts: pieces the vault facade is assembled from.
     "memfw.core.policies": "L2-kernel-parts",
     # Permission workflow policy read from vault.yaml.
@@ -107,6 +109,8 @@ UNITS: Final[dict[str, str]] = {
     "memfw.projection": "L1-projection",
     # Notes library index/retrieval (a projection over a note vault).
     "memfw.notes": "L1-projection",
+    # Note-query keyword plan. Notes FTS calls it; retrieval re-exports the cutter.
+    "memfw.note_keywords": "L1-projection",
     # Read-only index over agent transcripts.
     "memfw.history": "L1-projection",
     # Rebuildable corroboration counts (U4); the share policy is injected.
@@ -169,6 +173,7 @@ SAME_LAYER_ALLOWED: Final[dict[tuple[str, str], str]] = {
     ("memfw.index", "memfw.stats"): "BM25/keyness scoring",
     ("memfw.history", "memfw.index"): "transcript index reuses FTS term building",
     ("memfw.notes", "memfw.index"): "notes index reuses FTS term building",
+    ("memfw.notes", "memfw.note_keywords"): "notes FTS applies the keyword plan",
     ("memfw.related", "memfw.entities"): "entity overlap is one relatedness signal",
     ("memfw.related", "memfw.notes"): "relatedness edges over notes",
     # Read paths.
