@@ -297,6 +297,44 @@ def _factory_tombstones(settings: Mapping[str, Any]) -> Iterable[Any] | None:
     return (*tuple(configured), *catalog)
 
 
+@dataclass(frozen=True)
+class _CatalogAdmission:
+    """One search's contract, latest active tombstones and recall profile."""
+
+    contract: Any
+    tombstones: Mapping[str, Any]
+    profile: Any
+
+
+def _catalog_tombstones(contract: Any) -> dict[str, Any]:
+    """Load the newest active marker per ref without creating or writing the catalog."""
+
+    latest: dict[str, Any] = {}
+    for values in _read_catalog_tombstones():
+        marker = contract.Tombstone(**values)
+        key = str(marker.ref)
+        previous = latest.get(key)
+        if previous is None or marker.time >= previous.time:
+            latest[key] = marker
+    return latest
+
+
+def _catalog_admission(tenant: str) -> _CatalogAdmission:
+    """Build the opt-in admission view; the legacy path never imports the contract."""
+
+    contract = import_module("memfw_catalog_contract")
+    profile = contract.AdmissionProfile(
+        name="compat",
+        tenant=tenant,
+        clearance=frozenset({"none"}),
+        check_privacy=False,
+        check_status=False,
+        drop_archived=False,
+        temporal_mode="index",
+    )
+    return _CatalogAdmission(contract, _catalog_tombstones(contract), profile)
+
+
 class QdrantProvider:
     """Semantic recall from Qdrant over the memories ``sync`` wrote there."""
 
@@ -377,6 +415,23 @@ class QdrantProvider:
             return []
         if self.embedder is None:
             raise ProviderUnavailable("no_embedder")
+        catalog: _CatalogAdmission | None = None
+        if os.environ.get("MEMFW_CATALOG_ADMIT_QDRANT") == "1" and os.environ.get(
+            "MEMFW_CATALOG_DB"
+        ):
+            try:
+                catalog = _catalog_admission(tenant)
+            except (
+                ImportError,
+                OSError,
+                RuntimeError,
+                TypeError,
+                ValueError,
+                UnicodeError,
+                OverflowError,
+                sqlite3.Error,
+            ):
+                raise ProviderUnavailable("catalog_admission_unavailable") from None
         try:
             if isinstance(self.embedder, EnvEmbedder):
                 # A long sync timeout must not pin the worker: never wait for the query
@@ -436,6 +491,20 @@ class QdrantProvider:
                 continue  # never trust the service with isolation
             if not isinstance(score, (int, float)) or not math.isfinite(score):
                 continue
+            if catalog is not None:
+                try:
+                    obj = catalog.contract.ObjectRecord(
+                        ref=f"mem:{memory_id}",
+                        kind="memory",
+                        tenant=tenant,
+                        privacy="none",
+                        tombstone=catalog.tombstones.get(f"mem:{memory_id}"),
+                    )
+                    verdict = catalog.contract.admit(obj, catalog.profile)
+                except (TypeError, ValueError, UnicodeError, OverflowError):
+                    continue
+                if not verdict.kept:
+                    continue
             seen.add(memory_id)
             out.append(
                 Candidate(
