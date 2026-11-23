@@ -1,0 +1,185 @@
+{
+  "items": [
+    {
+      "alias": "evening card",
+      "canonical": "Cinder Spiral",
+      "memory_id": "mem:alias-0000-new",
+      "question_id": "alias-0000"
+    },
+    {
+      "alias": "river sketch",
+      "canonical": "Moss Ladder",
+      "memory_id": "mem:alias-0001-new",
+      "question_id": "alias-0001"
+    },
+    {
+      "alias": "harbor note",
+      "canonical": "Ink Petal",
+      "memory_id": "mem:alias-0002-new",
+      "question_id": "alias-0002"
+    },
+    {
+      "alias": "cellar drawing",
+      "canonical": "Glass Finch",
+      "memory_id": "mem:alias-0003-new",
+      "question_id": "alias-0003"
+    },
+    {
+      "alias": "meadow sheet",
+      "canonical": "Dock Lantern",
+      "memory_id": "mem:alias-0004-new",
+      "question_id": "alias-0004"
+    },
+    {
+      "alias": "orchard ticket",
+      "canonical": "Vesper Coil",
+      "memory_id": "mem:alias-0005-new",
+      "question_id": "alias-0005"
+    },
+    {
+      "alias": "attic label",
+      "canonical": "Brine Lattice",
+      "memory_id": "mem:alias-0006-new",
+      "question_id": "alias-0006"
+    },
+    {
+      "alias": "quarry slip",
+      "canonical": "Amber Stair",
+      "memory_id": "mem:alias-0007-new",
+      "question_id": "alias-0007"
+    },
+    {
+      "alias": "pantry tag",
+      "canonical": "Quill Halo",
+      "memory_id": "mem:alias-0008-new",
+      "question_id": "alias-0008"
+    },
+    {
+      "alias": "maple memo",
+      "canonical": "Fern Wick",
+      "memory_id": "mem:alias-0009-new",
+      "question_id": "alias-0009"
+    },
+    {
+      "alias": "velvet card",
+      "canonical": "Pebble Arc",
+      "memory_id": "mem:alias-0010-new",
+      "question_id": "alias-0010"
+    },
+    {
+      "alias": "marble sketch",
+      "canonical": "Soot Compass",
+      "memory_id": "mem:alias-0011-new",
+      "question_id": "alias-0011"
+    },
+    {
+      "alias": "barley note",
+      "canonical": "Lumen Braid",
+      "memory_id": "mem:alias-0012-new",
+      "question_id": "alias-0012"
+    },
+    {
+      "alias": "copper drawing",
+      "canonical": "Coral Hinge",
+      "memory_id": "mem:alias-0013-new",
+      "question_id": "alias-0013"
+    },
+    {
+      "alias": "willow sheet",
+      "canonical": "Nimbus Cup",
+      "memory_id": "mem:alias-0014-new",
+      "question_id": "alias-0014"
+    },
+    {
+      "alias": "fennel ticket",
+      "canonical": "Thistle Frame",
+      "memory_id": "mem:alias-0015-new",
+      "question_id": "alias-0015"
+    },
+    {
+      "alias": "cobalt label",
+      "canonical": "Harbor Prism",
+      "memory_id": "mem:alias-0016-new",
+      "question_id": "alias-0016"
+    },
+    {
+      "alias": "granite slip",
+      "canonical": "Ivory Notch",
+      "memory_id": "mem:alias-0017-new",
+      "question_id": "alias-0017"
+    },
+    {
+      "alias": "saffron tag",
+      "canonical": "Cedar Loop",
+      "memory_id": "mem:alias-0018-new",
+      "question_id": "alias-0018"
+    },
+    {
+      "alias": "juniper memo",
+      "canonical": "Moth Filigree",
+      "memory_id": "mem:alias-0019-new",
+      "question_id": "alias-0019"
+    },
+    {
+      "alias": "linen card",
+      "canonical": "Ripple Clasp",
+      "memory_id": "mem:alias-0020-new",
+      "question_id": "alias-0020"
+    },
+    {
+      "alias": "pewter sketch",
+      "canonical": "Orchid Valve",
+      "memory_id": "mem:alias-0021-new",
+      "question_id": "alias-0021"
+    },
+    {
+      "alias": "poppy note",
+      "canonical": "Basalt Crown",
+      "memory_id": "mem:alias-0022-new",
+      "question_id": "alias-0022"
+    },
+    {
+      "alias": "indigo drawing",
+      "canonical": "Willow Gauge",
+      "memory_id": "mem:alias-0023-new",
+      "question_id": "alias-0023"
+    },
+    {
+      "alias": "topaz sheet",
+      "canonical": "Ember Lattice",
+      "memory_id": "mem:alias-0024-new",
+      "question_id": "alias-0024"
+    },
+    {
+      "alias": "russet ticket",
+      "canonical": "Plum Socket",
+      "memory_id": "mem:alias-0025-new",
+      "question_id": "alias-0025"
+    },
+    {
+      "alias": "flint label",
+      "canonical": "Gale Rib",
+      "memory_id": "mem:alias-0026-new",
+      "question_id": "alias-0026"
+    },
+    {
+      "alias": "yarrow slip",
+      "canonical": "Opal Thread",
+      "memory_id": "mem:alias-0027-new",
+      "question_id": "alias-0027"
+    },
+    {
+      "alias": "kelp tag",
+      "canonical": "Yarrow Shade",
+      "memory_id": "mem:alias-0028-new",
+      "question_id": "alias-0028"
+    },
+    {
+      "alias": "bison memo",
+      "canonical": "Kiln Whisper",
+      "memory_id": "mem:alias-0029-new",
+      "question_id": "alias-0029"
+    }
+  ],
+  "schema": "eval-bank-aliases-v1"
+}
