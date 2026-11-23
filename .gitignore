@@ -20,6 +20,9 @@ htmlcov/
 /vaults/
 **/vault/
 **/vaults/
+# public-synthetic-v1 is fictional and is part of the eval contract.
+!eval/banks/public-v1/vault/
+!eval/banks/public-v1/vault/**
 
 # Model weights, runtime caches, and generated artifacts
 /models/
