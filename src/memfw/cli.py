@@ -77,6 +77,7 @@ from .notes import (
 )
 from .notes.mcp import NotesGateway
 from .notes.mcp import serve as serve_notes_mcp
+from .notes.path_map import NotePathMap, clean_relative_note_path
 from .notes.retrieval import Mode
 from .okf import export_okf, validate_okf_bundle
 from .ontology.cli import app as concepts_app
@@ -92,6 +93,7 @@ from .projection import resolve as resolve_hits
 from .projections import ObsidianProjector
 from .related import RelatedIndex
 from .retrieval import VaultRetriever
+from .retrieval.note_chunk_dry_run import dry_run_note_chunks
 from .stats import measure_runtime
 from .storage.evidence import gate_evidence_classes
 from .storage.operations import lookup_current
@@ -707,6 +709,51 @@ def notes_status(
 ) -> None:
     """Show notes index counts, tokenizer and vector state."""
     typer.echo(json.dumps(NotesIndex(db).status(), ensure_ascii=False, indent=2))
+
+
+@notes_app.command("resolve-path")
+def notes_resolve_path(
+    path: Annotated[str, typer.Argument(help="Relative note path or handelized QMD handle")],
+    root: Annotated[Path, typer.Option("--root", "-r", help="Markdown notes root")] = Path("."),
+) -> None:
+    """Resolve a note path or handelized handle deterministically without guessing."""
+    candidate = root.expanduser()
+    if candidate.is_symlink() or not candidate.is_dir():
+        typer.echo(json.dumps({"error": "invalid notes root"}, ensure_ascii=False), err=True)
+        raise typer.Exit(2)
+    resolved_root = candidate.resolve()
+    cleaned = clean_relative_note_path(path)
+    if cleaned is None:
+        typer.echo(json.dumps({"status": "unsafe", "resolved": None}, ensure_ascii=False))
+        raise typer.Exit(2)
+    resolution = NotePathMap.from_root(resolved_root).resolve(cleaned)
+    typer.echo(
+        json.dumps(
+            {"status": resolution.status, "resolved": resolution.resolved},
+            ensure_ascii=False,
+        )
+    )
+    if resolution.resolved is None:
+        raise typer.Exit(2)
+
+
+@notes_app.command("chunk-dry-run")
+def notes_chunk_dry_run(
+    root: Annotated[Path, typer.Option("--root", "-r", help="Markdown notes root")] = Path("."),
+    max_files: Annotated[
+        int | None, typer.Option("--max-files", help="Cap scanned markdown files")
+    ] = None,
+    max_bytes: Annotated[
+        int, typer.Option("--max-bytes", help="Skip files larger than this byte limit")
+    ] = 2 * 1024 * 1024,
+) -> None:
+    """Read-only unified chunking dry-run stats (zero bodies, titles, headings, or paths)."""
+    try:
+        report = dry_run_note_chunks(root, max_files=max_files, max_file_bytes=max_bytes)
+    except ValueError as exc:
+        typer.echo(json.dumps({"error": str(exc)}, ensure_ascii=False), err=True)
+        raise typer.Exit(2) from exc
+    typer.echo(json.dumps(report, ensure_ascii=False, indent=2))
 
 
 @code_app.command("index")
