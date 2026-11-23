@@ -216,6 +216,7 @@ class MarkdownIngestor:
             vault,
             proposal_id=proposal_id,
             prepared=[(identifier, item) for identifier, _digest, _data, item in prepared],
+            source=source,
             write_gate_hook=effective_hook,
         )
 

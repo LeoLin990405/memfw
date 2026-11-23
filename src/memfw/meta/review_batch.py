@@ -769,6 +769,8 @@ def _read_regular_file_nofollow_with_stat(
 ) -> tuple[bytes, int, int]:
     """Open and read a regular non-symlink file via ``dir_fd`` + ``O_NOFOLLOW``."""
 
+    if ".." in path.parts:
+        raise StagingError(f"{what} path must not contain '..': {path}")
     if path.parent.is_symlink():
         raise StagingError(f"{what} parent directory must not be a symlink: {path}")
     parent_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | _O_NOFOLLOW

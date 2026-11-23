@@ -365,7 +365,7 @@ def _read_vault_yaml_mode_stdlib(vault: Path | str) -> WriteGateMode | None:
     finally:
         os.close(fd)
     try:
-        text = b"".join(chunks).decode("utf-8").lstrip("\ufeff")
+        text = b"".join(chunks).decode("utf-8").removeprefix("\ufeff")
     except UnicodeDecodeError as exc:
         raise ValueError("vault.yaml is unreadable") from exc
 

@@ -172,6 +172,7 @@ def run_write_gate_for_items(
     *,
     proposal_id: str,
     prepared: Sequence[tuple[str, IngestItem]],
+    source: str | None = None,
     write_gate_hook: WriteGateHook | None = None,
 ) -> tuple[set[str], list[Path]]:
     """Shared two-phase preflight + quarantine runner for stdlib ingestors (M9 #5, Nit #8)."""
@@ -193,6 +194,7 @@ def run_write_gate_for_items(
                 title=item.title,
                 proposal_id=_item_proposal_id(proposal_id, identifier),
                 source_path=item.external_ref,
+                source=source,
                 extra=extra_meta,
                 stage_on_quarantine=False,
             )
@@ -211,6 +213,7 @@ def run_write_gate_for_items(
                 title=item.title,
                 proposal_id=_item_proposal_id(proposal_id, identifier),
                 source_path=item.external_ref,
+                source=source,
                 extra=extra_meta,
                 stage_on_quarantine=(hook.mode == "enforce"),
             )
@@ -283,6 +286,7 @@ def stage_candidates(
         vault,
         proposal_id=proposal_id,
         prepared=[(identifier, item) for identifier, _digest, _data, item in prepared],
+        source=source,
         write_gate_hook=write_gate_hook,
     )
 

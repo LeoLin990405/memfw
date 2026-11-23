@@ -1478,3 +1478,166 @@ def test_redteam_unicode_escaped_proposal_payload_and_dict_key_secret_blocked(
     off_repo = _init_vault(tmp_path / "off_vault", mode_in_yaml="off")
     with pytest.raises(StagingError, match="symlink"):
         verify_candidate_for_apply(off_repo.root, sym_parent / "ext.md")
+
+
+def test_redteam_220cebb6_residual_metadata_okf_bom_and_traversal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Delta audit 220cebb6: dict kv, OKF metadata/source, capture source, BOM, '..'."""
+
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("MEMFW_WRITE_GATE_MODE", "enforce")
+    monkeypatch.setenv("MEMFW_APP", "claude")
+
+    repo = _init_vault(tmp_path / "vault", mode_in_yaml="enforce")
+    aws_key_val = "a8K3mQ9zL2pV7xN4cB6wR" + "1tY5jF0hD8sG3uE2iO9/"
+
+    # (a) aws_secret_access_key dict-kv across JsonIngestor, MarkdownIngestor, dream.skills, OKF
+    kv_item = IngestItem(
+        external_ref="ref-aws-kv",
+        title="Clean Title",
+        body="Clean body.",
+        metadata={"aws_secret_access_key": aws_key_val},
+    )
+    for ingestor in (JsonIngestor(), MarkdownIngestor()):
+        with pytest.raises(WriteGateRejectedError):
+            ingestor.stage(repo.root, [kv_item], proposal_id="p-aws-kv", source="src:clean")
+    assert not list((repo.root / "_candidates" / "json").glob("*"))
+    md_dir = repo.root / "_candidates" / "markdown"
+    assert not list(md_dir.glob("*")) if md_dir.exists() else True
+
+    aws_skill = SkillCandidate(
+        candidate_id="skill-aws-kv",
+        procedure_key="proc-aws",
+        confidence=0.9,
+        skill_md="---\nname: clean\n---\n\nClean skill instructions.\n",
+        evidence={"aws_secret_access_key": aws_key_val},
+        record={"candidate_id": "skill-aws-kv", "status": "proposed", "approved": False},
+    )
+    with pytest.raises(WriteGateRejectedError):
+        stage_skill_candidate(repo.root, aws_skill)
+    assert not (repo.root / "_candidates" / "skills" / "skill-aws-kv").exists()
+
+    # OKF import with aws_secret_access_key frontmatter field
+    src_vault = _init_vault(tmp_path / "okf-src")
+    src_vault.add(title="CleanConcept", body="Clean body.", tags=["t"], source="manual")
+    okf_kv_bundle = tmp_path / "okf-kv-bundle"
+    export_okf(src_vault.root, okf_kv_bundle)
+    kv_md = next(
+        p
+        for p in sorted(okf_kv_bundle.glob("*.md"))
+        if p.name.lower() not in {"readme.md", "index.md", "log.md"}
+    )
+    orig_text = kv_md.read_text(encoding="utf-8")
+    assert "type: Memory\n" in orig_text
+    kv_md.write_text(
+        orig_text.replace(
+            "type: Memory\n", f"type: Memory\naws_secret_access_key: {aws_key_val}\n"
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(OkfImportError, match="write gate rejected"):
+        import_okf(okf_kv_bundle, repo.root, dry_run=False)
+    assert not list((repo.root / "_candidates").glob("*.md"))
+
+    # (b) OKF frontmatter `type` secret and bundle directory name secret
+    okf_type_bundle = tmp_path / "okf-type-bundle"
+    export_okf(src_vault.root, okf_type_bundle)
+    type_md = next(
+        p
+        for p in sorted(okf_type_bundle.glob("*.md"))
+        if p.name.lower() not in {"readme.md", "index.md", "log.md"}
+    )
+    orig_type_text = type_md.read_text(encoding="utf-8")
+    assert "type: Memory\n" in orig_type_text
+    type_tok = "ghp_" + "T" * 36
+    type_md.write_text(
+        orig_type_text.replace("type: Memory\n", f"type: {type_tok}\n"),
+        encoding="utf-8",
+    )
+    with pytest.raises(OkfImportError, match="write gate rejected"):
+        import_okf(okf_type_bundle, repo.root, dry_run=False)
+    assert not list((repo.root / "_candidates").glob("*.md"))
+
+    bundle_tok = "ghp_" + "B" * 36
+    okf_name_bundle = tmp_path / f"bundle-{bundle_tok}"
+    export_okf(src_vault.root, okf_name_bundle)
+    with pytest.raises(OkfImportError, match="write gate rejected"):
+        import_okf(okf_name_bundle, repo.root, dry_run=False)
+    assert not list((repo.root / "_candidates").glob("*.md"))
+
+    # (c) Secret in `source` of ingestors and `source` / `source_id` of CaptureSession
+    clean_item = IngestItem(
+        external_ref="ref-clean", title="Clean Title", body="Clean body.", metadata={}
+    )
+    for idx, ingestor in enumerate((JsonIngestor(), MarkdownIngestor())):
+        src_tok = f"src:ghp_{'S' * 35}{idx}"
+        with pytest.raises(WriteGateRejectedError):
+            ingestor.stage(repo.root, [clean_item], proposal_id=f"p-src-{idx}", source=src_tok)
+
+    seen_capture_kwargs: list[dict[str, Any]] = []
+    real_hook = MetaWriteGateHook(repo.root)
+
+    class _SpyCaptureHook:
+        mode = "enforce"
+
+        def check_write(self, vault: Path | str, **kwargs: Any) -> WriteGateOutcome:
+            seen_capture_kwargs.append(dict(kwargs))
+            return real_hook.check_write(vault, **kwargs)
+
+    cap_session = CaptureSession(
+        repository=repo,
+        session_id="cap-src-sec",
+        load_staged=False,
+        write_gate_hook=_SpyCaptureHook(),  # type: ignore[arg-type]
+    )
+    cap_session.feed(
+        TimedSignal(
+            timestamp=datetime.now(UTC),
+            source="model",
+            source_id="srcid-clean",
+            action="content",
+            intensity=0.95,
+            text="clean capture text",
+        )
+    )
+    assert seen_capture_kwargs
+    assert seen_capture_kwargs[-1]["source"] == "model"
+    assert seen_capture_kwargs[-1]["extra"] == {"source_id": "srcid-clean"}
+    with pytest.raises(WriteGateRejectedError):
+        cap_session.feed(
+            TimedSignal(
+                timestamp=datetime.now(UTC),
+                source="model",
+                source_id=f"ghp_{'D' * 36}",
+                action="content",
+                intensity=0.95,
+                text="clean capture text",
+            )
+        )
+    assert len(cap_session.items()) == 1
+
+    # (d) Double UTF-8 BOM in vault.yaml fails closed (never returns 'off')
+    from memfw.ports.write_gate import _read_vault_yaml_mode_stdlib
+
+    bom2_vault = tmp_path / "bom2_vault"
+    bom2_vault.mkdir()
+    (bom2_vault / "vault.yaml").write_bytes(
+        b"\xef\xbb\xbf\xef\xbb\xbfruntime:\n  write_gate:\n    mode: off\n"
+    )
+    assert _read_vault_yaml_mode_stdlib(bom2_vault) is None
+
+    # (e) `sym_parent/sub/../ext.md` path traversal via '..' refused even in off mode
+    from memfw.meta.review_batch import StagingError, verify_candidate_for_apply
+
+    real_dir = tmp_path / "real_dir"
+    (real_dir / "sub").mkdir(parents=True)
+    (real_dir / "ext.md").write_text("---\ntitle: Ext\n---\n\nBody.\n", encoding="utf-8")
+    sym_dir = tmp_path / "sym_dir_trav"
+    sym_dir.symlink_to(real_dir)
+    monkeypatch.delenv("MEMFW_WRITE_GATE_MODE", raising=False)
+    off_vault = _init_vault(tmp_path / "off_vault_trav", mode_in_yaml="off")
+    with pytest.raises(StagingError, match=r"\.\."):
+        verify_candidate_for_apply(off_vault.root, sym_dir / "sub" / ".." / "ext.md")

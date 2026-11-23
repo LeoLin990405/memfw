@@ -549,7 +549,21 @@ def _iter_strings(value: Any) -> Iterator[str]:
         for key, item in value.items():
             if isinstance(key, str) and key:
                 yield key
+                if isinstance(item, (bytes, bytearray)):
+                    val_text = bytes(item).decode("utf-8", errors="replace")
+                    if val_text:
+                        yield f"{key}: {val_text}"
+                        yield f"{key}={val_text}"
+                elif isinstance(item, (str, int, float, bool)):
+                    val_text = str(item)
+                    if val_text:
+                        yield f"{key}: {val_text}"
+                        yield f"{key}={val_text}"
             yield from _iter_strings(item)
+    elif isinstance(value, (bytes, bytearray)):
+        decoded = bytes(value).decode("utf-8", errors="replace")
+        if decoded:
+            yield decoded
     elif isinstance(value, Sequence) and not isinstance(value, (bytes, bytearray)):
         for item in value:
             yield from _iter_strings(item)

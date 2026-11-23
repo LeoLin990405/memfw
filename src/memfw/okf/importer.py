@@ -468,7 +468,7 @@ def _render(
     bundle_name: str,
     bundle_key: str,
     warnings: list[str],
-) -> str:
+) -> tuple[str, tuple[str, ...], dict[str, Any]]:
     tags = _tags(front, concept_type, warnings, rel)
     provenance: dict[str, Any] = {
         "bundle": bundle_name,
@@ -489,6 +489,7 @@ def _render(
     if item.unknown_fields:
         provenance["unknown_fields"] = _json_safe({key: front[key] for key in item.unknown_fields})
     assert item.proposal_id is not None
+    provenance_extra: dict[str, Any] = {"okf_import": provenance}
     document = candidate_document(
         title=item.title,
         text=body,
@@ -498,13 +499,13 @@ def _render(
         related=[],
         suggestions=[],
         source=source,
-        extra={"okf_import": provenance},
+        extra=provenance_extra,
         privacy=_imported_privacy(raw_memfw),
     )
     size = len(document.encode("utf-8"))
     if size > MAX_RENDERED_BYTES:
         raise OkfImportError(f"{rel}: candidate would be {size} bytes (cap {MAX_RENDERED_BYTES})")
-    return document
+    return document, tuple(tags), provenance_extra
 
 
 def import_okf(
@@ -606,7 +607,7 @@ def import_okf(
         seen_hashes[content_hash] = rel
 
         try:
-            document = _render(
+            document, concept_tags, extra_payload = _render(
                 rel,
                 front,
                 body,
@@ -627,20 +628,7 @@ def import_okf(
         filename = _free_filename(candidate_dir, f"{_slug(item.title)}-{item.proposal_id}", taken)
         item.candidate = str(candidate_dir / filename)
         item.status = "would_stage"
-        raw_tags = front.get("tags")
-        concept_tags = tuple(str(tag) for tag in raw_tags) if isinstance(raw_tags, list) else ()
-        okf_extra: dict[str, Any] = {}
-        for meta_key in ("description", "resource", "status", "sources", "generated"):
-            if meta_key in front:
-                okf_extra[meta_key] = _json_safe(front[meta_key])
-        if item.unknown_fields:
-            okf_extra["unknown_fields"] = _json_safe(
-                {key: front[key] for key in item.unknown_fields}
-            )
         raw_memfw = front.get("memfw")
-        if isinstance(raw_memfw, dict) and raw_memfw:
-            okf_extra["memfw"] = _json_safe(raw_memfw)
-        extra_payload = {"okf_metadata": okf_extra} if okf_extra else {}
         planned.append(
             _Planned(
                 item,
@@ -679,6 +667,7 @@ def import_okf(
                     tenant=tenant,
                     proposal_id=plan.item.proposal_id,
                     source_path=plan.item.concept,
+                    source=source,
                     extra=plan.extra or None,
                     stage_on_quarantine=False,
                 )
@@ -705,6 +694,7 @@ def import_okf(
                         tenant=tenant,
                         proposal_id=plan.item.proposal_id,
                         source_path=plan.item.concept,
+                        source=source,
                         extra=plan.extra or None,
                         stage_on_quarantine=(effective_hook.mode == "enforce"),
                     )
