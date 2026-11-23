@@ -300,6 +300,7 @@ class QdrantProvider:
         )
         self._checked_at: float | None = None
         self._checked_fingerprint: str = ""
+        self._checked_dimension: int = 0
         self._lock = threading.Lock()
         self.projection_version = self._compute_projection_version()
 
@@ -310,6 +311,7 @@ class QdrantProvider:
         if self.embedder is None:
             return ""
         try:
+            dimension_of(self.embedder)
             return f"qdrant-{self.embedder_fingerprint()}"
         except EmbedderError:
             return ""
@@ -318,7 +320,7 @@ class QdrantProvider:
         if self.embedder is None:
             return ""
         version = self.settings.embedder_version
-        if version and not getattr(self.embedder, "model_version", ""):
+        if version and getattr(self.embedder, "model_version", "") != version:
             base = fingerprint_of(self.embedder)
             return hashlib.sha256(f"{base}|{version}".encode()).hexdigest()[:16]
         return fingerprint_of(self.embedder)
@@ -327,6 +329,7 @@ class QdrantProvider:
         with self._lock:
             self._checked_at = None
             self._checked_fingerprint = ""
+            self._checked_dimension = 0
 
     # --- RecallProvider -------------------------------------------------------
 
@@ -334,6 +337,7 @@ class QdrantProvider:
         """Cheap checks first; then the server's version and the collection (cached 30 s)."""
 
         if not is_vault(self.root):
+            self.invalidate_availability_cache()
             return Availability.missing("no_vault")
         if self.embedder is None:
             self.invalidate_availability_cache()
@@ -358,6 +362,7 @@ class QdrantProvider:
             if (
                 self._checked_at is not None
                 and self._checked_fingerprint == fingerprint
+                and self._checked_dimension == dim
                 and time.monotonic() - self._checked_at < AVAILABILITY_TTL
             ):
                 return Availability.ok()
@@ -413,6 +418,7 @@ class QdrantProvider:
         with self._lock:
             self._checked_at = time.monotonic()
             self._checked_fingerprint = fingerprint
+            self._checked_dimension = dim
         return Availability.ok()
 
     def search(
@@ -436,6 +442,7 @@ class QdrantProvider:
             self.projection_version = ""
             raise _unavailable("no_embedder")
         try:
+            expected_dim = dimension_of(self.embedder)
             fingerprint = self.embedder_fingerprint()
         except EmbedderError as exc:
             self.invalidate_availability_cache()
@@ -451,7 +458,6 @@ class QdrantProvider:
             raise _unavailable("embedder_mismatch")
         started = time.monotonic()
         try:
-            expected_dim = dimension_of(self.embedder)
             if isinstance(self.embedder, EnvEmbedder):
                 # A long sync timeout must not pin the worker: never wait for the query
                 # embedding longer than the default 30 s (or a larger budget). Not the

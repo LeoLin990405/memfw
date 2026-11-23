@@ -59,14 +59,14 @@
 ### 3.3 `QdrantProvider.available()` 检查与缓存
 
 按顺序执行：
-1. 若 `not is_vault(self.root)` → `Availability.missing("no_vault")`；
-2. 若 `self.embedder is None` → 清空 `projection_version = ""` 并返回 `Availability.missing("no_embedder")`；
-3. 计算当前 `fingerprint = self.embedder_fingerprint()` 并同步更新 `self.projection_version = f"qdrant-{fingerprint}"`（若 `embedder` 维度非法导致 `EmbedderError("bad_dimension")`，清除缓存并返回 `Availability.missing("bad_dimension")`）；
+1. 若 `not is_vault(self.root)` → 清除可用性缓存并返回 `Availability.missing("no_vault")`；
+2. 若 `self.embedder is None` → 清除可用性缓存、清空 `projection_version = ""` 并返回 `Availability.missing("no_embedder")`；
+3. 计算当前 `fingerprint = self.embedder_fingerprint()` 与 `dim = dimension_of(self.embedder)`，并同步更新 `self.projection_version = f"qdrant-{fingerprint}"`（若 `embedder` 维度非法导致 `EmbedderError("bad_dimension")`，清除缓存、清空 `projection_version = ""` 并返回 `Availability.missing("bad_dimension")`）；
 4. 当 `self.verify_embedder_fingerprint` 为 `True` 且 `self.expected_embedder_fingerprint` 非空时：
    - 若 `fingerprint != self.expected_embedder_fingerprint`：清除可用性缓存并**不发任何 HTTP 请求**直接返回 `Availability.missing("embedder_mismatch")`；
-5. 指纹键控的 30 秒 TTL 缓存（`AVAILABILITY_TTL = 30.0`）：
-   - 缓存同时记录 `(checked_at, checked_fingerprint)`；仅当 `self._checked_at is not None`、`self._checked_fingerprint == fingerprint` 且 `time.monotonic() - self._checked_at < AVAILABILITY_TTL` 时命中并返回 `Availability.ok()`；
-   - 一旦 `embedder` 变更导致 `fingerprint` 改变，缓存自动失效并重新校验；
+5. 指纹与维度联合键控的 30 秒 TTL 缓存（`AVAILABILITY_TTL = 30.0`）：
+   - 缓存同时记录 `(checked_at, checked_fingerprint, checked_dimension)`；仅当 `self._checked_at is not None`、`self._checked_fingerprint == fingerprint`、`self._checked_dimension == dim` 且 `time.monotonic() - self._checked_at < AVAILABILITY_TTL` 时命中并返回 `Availability.ok()`；
+   - 一旦 `embedder` 变更导致 `fingerprint` 或 `dimension` 改变，缓存自动失效并重新校验；
 6. 服务端检查（`timeout = min(self.settings.timeout_seconds, 1.0)`）：
    - `GET /`：若 `not server_supported(info.get("version"))` → 清除缓存并返回 `Availability.missing("unsupported_version")`；
    - 若 `not self.verify_embedder_fingerprint`：沿用 `GET /collections/{collection}/exists`，不为 `True` 时返回 `Availability.missing("no_collection")`；
@@ -89,13 +89,13 @@
         - 若 `points` 非空（存在本 vault 但 `embedder != fingerprint` 的点）→ `Availability.missing("embedder_mismatch")`；
         - 若 `points` 为空（包括空集合或本 vault 0 条记录）→ 允许通过；
    - 以上任一步抛 `QdrantError(code)` 时清除缓存并返回 `Availability.missing(exc.code)`（覆盖 `timeout` / `unreachable` / `unauthorized` / `redirect_refused` / `bad_response` / `response_too_large`）；
-7. 全部通过后记录 `(self._checked_at = time.monotonic(), self._checked_fingerprint = fingerprint)` 并返回 `Availability.ok()`。
+7. 全部通过后记录 `(self._checked_at = time.monotonic(), self._checked_fingerprint = fingerprint, self._checked_dimension = dim)` 并返回 `Availability.ok()`。
 
 ### 3.4 `QdrantProvider.search()` 降级码、预算扣除与响应防污染
 
 1. 基础参数校验：`query` 校验（非字符串或长度 > 512 抛 `ValueError`）；`cap = min(int(limit), budget.max_candidates)`，若 `cap < 1` 或 `not query.strip()` 直接返回 `[]`（保持已有 `projection_version`）。
-2. 若 `self.embedder is None` → 抛出 `ProviderUnavailable("no_embedder", code="no_embedder")`。
-3. 计算 `fingerprint = self.embedder_fingerprint()`，同步 `self.projection_version = f"qdrant-{fingerprint}"`。
+2. 若 `self.embedder is None` → 清空 `projection_version = ""` 并抛出 `ProviderUnavailable("no_embedder", code="no_embedder")`。
+3. 校验 `expected_dim = dimension_of(self.embedder)` 与 `fingerprint = self.embedder_fingerprint()`（若抛 `EmbedderError`，清除可用性缓存、清空 `projection_version = ""` 并抛出 `ProviderUnavailable(exc.code, code=exc.code)`），随后同步 `self.projection_version = f"qdrant-{fingerprint}"`。
 4. 若 `self.verify_embedder_fingerprint` 为 `True` 且 `self.expected_embedder_fingerprint` 非空且 `fingerprint != self.expected_embedder_fingerprint`：
    - 清除可用性缓存，抛出 `ProviderUnavailable("embedder_mismatch", code="embedder_mismatch")`。
 5. 记录嵌入开始时间 `started = time.monotonic()`，调用嵌入器并捕获错误：
@@ -142,7 +142,7 @@
 3. 发出规则：
    - `from_recall` 的 `_provider_reasons` 当 `degraded[name]` 为 `"unavailable:embedder_mismatch"`（或以 `unavailable:` 开头且细节为 `embedder_mismatch`）时，同时发出 `source_unavailable:<label>` 与 `embedder_mismatch:<label>`；
    - `health_for_outcome(outcome)` 读取 `outcome.scope` 中非 `ok` 行的 `reason`：当 `row.status == "unavailable"` 且 `getattr(row, "reason", "") == "embedder_mismatch"`（或透传 `f"{row.status}:{row.reason}"`）时，同样发出 `source_unavailable:<label>` 与 `embedder_mismatch:<label>`；
-   - 有命中时 `mode == "degraded"`（`confidence == "medium"`），0 命中时 `mode == "empty"` 且带 `"empty_degraded"`（全失败时带 `"all_sources_failed"`）；
+   - 有命中时 `mode == "degraded"`（`confidence == "medium"`），0 命中时 `mode == "empty"` 且带 `"empty_degraded"`（`from_recall(..., fail_closed=True, result_count=0)` 带 `"all_sources_failed"`）；
    - `check_reason("embedder_mismatch:qdrant") == "embedder_mismatch:qdrant"`，且 `affects_mode("embedder_mismatch:qdrant") == "yes"`。
 
 ---
@@ -172,7 +172,7 @@
      - `check_embedder_fingerprint(actual: str, expected: str) -> str | None`：当且仅当两者均为非空字符串且相等时返回 `None`，任一为空或不等均返回 `"embedder_mismatch"`。
    - `EnvEmbedder(..., model_version: str = "")` 与 `embedder_from_env(..., model_version: str | None = None)`（读取环境变量 `MEMFW_EMBEDDING_VERSION`）以及 `Settings` / `factory` 的 `"embedder_version"` 选项（选项优先于环境变量）：
      - 当版本为空（默认）时：`EnvEmbedder.fingerprint` 保持 4 字段 16 位算法，与 `HttpEmbeddingProvider.fingerprint` 精确相等；
-     - 当版本非空时：`EnvEmbedder.fingerprint` 纳入 `model_version`（`sha256(f"{model}\|{model_version}\|{dimension}\|\|")[:16]`），与无版本默认指纹区分；`QdrantProvider.embedder_fingerprint()` 在注入嵌入器未自带该 `model_version` 时亦纳入 `self.embedder_version` 计算（不修改注入对象）。
+     - 当版本非空时：`EnvEmbedder.fingerprint` 纳入 `model_version`（`sha256(f"{model}\|{model_version}\|{dimension}\|\|")[:16]`），与无版本默认指纹区分；`QdrantProvider.embedder_fingerprint()` 在注入嵌入器未自带该 `model_version`（即 `getattr(embedder, "model_version", "") != self.embedder_version`）时亦纳入 `self.embedder_version` 计算（不修改注入对象）。
    - **0.8.0 迁移预留**：默认 4 字段 16 hex 指纹与 `HttpEmbeddingProvider` 对等行为保持不变，直到 0.8.0 计划中的一次性重嵌入迁移窗口再切换默认值。
 
 ---
@@ -185,10 +185,10 @@
    - `memfw-adapter-qdrant` 仅依赖标准库、`PyYAML==6.0.3` 与 `memfw-ports==0.4.0`（或 `memfw.ports.*`），包版本保持 `0.1.3`。
 2. **`compare_sparse_hybrid` 扩展契约**：
    - 签名：`compare_sparse_hybrid(docs, queries, *, limit=5, qdrant_provider=None, qdrant_timeout_seconds=2.0, tenant="") -> dict[str, object]`。
-   - 默认路径（`qdrant_provider is None`）：行为与返回字典键完全不变（`"qdrant_used": False, "qdrant_reason": "client_missing"`）。
+   - 默认路径（`qdrant_provider is None`）：行为与返回字典键完全不变（`"qdrant_used": False, "qdrant_reason": "client_missing"`），保留 `bm25s.retrieve` 原始返回列表。
    - Opt-in 路径（传入 duck-typed `RecallProvider` 实例 `qdrant_provider`）：
-     - 先检查 `qdrant_provider.available()`；若不可用则不报错，回退至进程内 `_dense` 对照分支，设置 `"qdrant_used": False, "qdrant_reason": <fixed_code>, "qdrant_hits": 0, "qdrant_p50_ms": 0.0, "qdrant_projection_version": ""`。
+     - 先检查 `qdrant_provider.available()`；若不可用则不报错，回退至进程内 `_dense` 对照分支与**未过滤的原始 `bm25s` 列表**（使 `bm25s_hits`、`hybrid_hits`、`n11..n00`、`effect`、`ci_low`、`ci_high`、`decision` 与 `qdrant_provider=None` 对照臂完全一致），同时设置 `"qdrant_used": False, "qdrant_reason": <fixed_code>, "qdrant_hits": 0, "qdrant_p50_ms": 0.0, "qdrant_projection_version": ""`。
      - 可用时，对每个 query 使用原文 `item.text`（不走 `plan_note_query` 分词）调用 `qdrant_provider.search(item.text, limit=limit, budget=RecallBudget(timeout_seconds=qdrant_timeout_seconds), tenant=tenant, as_of=None)`；bm25s 分支仍保持 `plan_note_query`。
-     - 用客户端等权 RRF（`_rrf_ids([sparse_ids, qdrant_ids], k=60, limit=limit)`）融合双路候选。
+     - 用客户端等权 RRF（`_rrf_ids([sparse_ids, qdrant_ids], k=60, limit=limit)`）融合双路候选；当且仅当全部查询均通过 Qdrant 完成（`qdrant_used=True`）时，仅保留 `bm25s` 得分 `> 0.0` 的真实命中参与 `bm25s_hits` 与双路 RRF，避免未命中填充的零分条目污染配对比较或 RRF 并列打破。
      - 返回全部既有字段，并附带 `"qdrant_used": True, "qdrant_reason": "", "qdrant_hits": <int>, "qdrant_p50_ms": <float>, "qdrant_projection_version": str(getattr(qdrant_provider, "projection_version", "") or "")`。
-     - 若查询过程中 `qdrant_provider.search` 抛出 `ProviderUnavailable` 或其他异常，干净提取固定原因码（`getattr(exc, "code", None)` 或合法短码，否则 `"unavailable"` / `"error"`），安全回退至进程内 `_dense` 分支并返回 `"qdrant_used": False, "qdrant_reason": <code >`，绝不崩溃。
+     - 若查询过程中 `qdrant_provider.search` 抛出 `ProviderUnavailable` 或其他异常，干净提取固定原因码（`getattr(exc, "code", None)` 或合法短码，否则 `"unavailable"` / `"error"`），安全回退至进程内 `_dense` 与原始 `bm25s` 列表并返回 `"qdrant_used": False, "qdrant_reason": <code>`，绝不崩溃。

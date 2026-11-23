@@ -143,29 +143,36 @@ def _percentile(values: list[float], fraction: float) -> float:
     return ordered[lower] * (1.0 - weight) + ordered[upper] * weight
 
 
-def _bm25_order(
-    model: object,
-    tokens: list[list[str]],
-    query: list[str],
-    limit: int,
-    *,
-    drop_zero_scores: bool = False,
-) -> list[str]:
+def _bm25_order(model: object, tokens: list[list[str]], query: list[str], limit: int) -> list[str]:
     import bm25s
 
     if not isinstance(model, bm25s.BM25):
         raise TypeError("model")
     found = model.retrieve([query], k=min(limit, len(tokens)), show_progress=False)
-    scores = getattr(found, "scores", None)
-    if drop_zero_scores and scores is not None:
-        positions = [
-            int(index)
-            for index, score in zip(found.documents[0], scores[0], strict=True)
-            if float(score) > 0.0
-        ]
-    else:
-        positions = [int(index) for index in found.documents[0]]
+    positions = [int(index) for index in found.documents[0]]
     return [str(index) for index in positions]
+
+
+def _bm25_positions(
+    model: object, tokens: list[list[str]], query: list[str], limit: int
+) -> tuple[list[str], list[str]]:
+    """Return baseline raw indices and positive-score (> 0.0) indices from one retrieve."""
+
+    import bm25s
+
+    if not isinstance(model, bm25s.BM25):
+        raise TypeError("model")
+    found = model.retrieve([query], k=min(limit, len(tokens)), show_progress=False)
+    raw = [str(int(index)) for index in found.documents[0]]
+    scores = getattr(found, "scores", None)
+    if scores is None:
+        return raw, raw
+    positive = [
+        str(int(index))
+        for index, score in zip(found.documents[0], scores[0], strict=True)
+        if float(score) > 0.0
+    ]
+    return raw, positive
 
 
 def _sparse_pass(
@@ -175,44 +182,40 @@ def _sparse_pass(
     queries: Sequence[FabricatedQuery],
     *,
     limit: int,
-    drop_zero_scores: bool = False,
-) -> tuple[list[list[str]], list[float], list[bool]]:
+) -> tuple[list[list[str]], list[list[str]], list[float], list[bool], list[bool]]:
     bm25_ms: list[float] = []
-    bm25_hit: list[bool] = []
-    sparse_lists: list[list[str]] = []
+    raw_hits: list[bool] = []
+    pos_hits: list[bool] = []
+    raw_lists: list[list[str]] = []
+    pos_lists: list[list[str]] = []
     for item in queries:
         plan = plan_note_query(item.text)
         query_tokens = cut_chinese(plan.search_text)
         started = time.perf_counter()
-        sparse_positions = _bm25_order(
-            model, tokens, query_tokens, limit, drop_zero_scores=drop_zero_scores
-        )
+        raw_positions, pos_positions = _bm25_positions(model, tokens, query_tokens, limit)
         bm25_ms.append((time.perf_counter() - started) * 1000.0)
-        sparse_ids = [ids[int(position)] for position in sparse_positions]
+        raw_ids = [ids[int(position)] for position in raw_positions]
+        pos_ids = [ids[int(position)] for position in pos_positions]
         if plan.shadow_text:
             shadow_started = time.perf_counter()
             try:
-                shadow_positions = _bm25_order(
-                    model,
-                    tokens,
-                    cut_chinese(plan.shadow_text),
-                    limit,
-                    drop_zero_scores=drop_zero_scores,
-                )
+                shadow_positions = _bm25_order(model, tokens, cut_chinese(plan.shadow_text), limit)
             except Exception:
                 record_note_keywords("note_keywords_shadow_error")
             else:
                 record_note_keywords(
                     "note_keywords_shadow",
-                    primary_hits=len(sparse_ids),
+                    primary_hits=len(raw_ids),
                     shadow_hits=len(shadow_positions),
                     elapsed_ms=int((time.perf_counter() - shadow_started) * 1000),
                 )
         elif plan.reason:
             record_note_keywords(plan.reason)
-        sparse_lists.append(sparse_ids)
-        bm25_hit.append(item.gold_id in sparse_ids[:limit])
-    return sparse_lists, bm25_ms, bm25_hit
+        raw_lists.append(raw_ids)
+        pos_lists.append(pos_ids)
+        raw_hits.append(item.gold_id in raw_ids[:limit])
+        pos_hits.append(item.gold_id in pos_ids[:limit])
+    return raw_lists, pos_lists, bm25_ms, raw_hits, pos_hits
 
 
 def _inprocess_dense_hybrid(
@@ -352,13 +355,12 @@ def compare_sparse_hybrid(
     tokens = [cut_chinese(doc.text) for doc in docs]
     model = bm25s.BM25()
     model.index(tokens, show_progress=False)
-    sparse_lists, bm25_ms, bm25_hit = _sparse_pass(
+    raw_lists, pos_lists, bm25_ms, bm25_hit, pos_bm25_hit = _sparse_pass(
         model,
         ids,
         tokens,
         queries,
         limit=limit,
-        drop_zero_scores=qdrant_provider is not None,
     )
 
     qdrant_used = False
@@ -369,7 +371,7 @@ def compare_sparse_hybrid(
 
     if qdrant_provider is None:
         hybrid_ms, hybrid_hit = _inprocess_dense_hybrid(
-            docs, ids, tokens, queries, sparse_lists, limit=limit
+            docs, ids, tokens, queries, raw_lists, limit=limit
         )
     else:
         (
@@ -384,17 +386,18 @@ def compare_sparse_hybrid(
             qdrant_provider,
             ids,
             queries,
-            sparse_lists,
+            pos_lists,
             limit=limit,
             timeout_seconds=timeout_seconds,
             tenant=tenant,
         )
         if qdrant_used:
+            bm25_hit = pos_bm25_hit
             qdrant_hits = sum(qdrant_hit)
             qdrant_p50_ms = _percentile(qdrant_ms, 0.5)
         else:
             hybrid_ms, hybrid_hit = _inprocess_dense_hybrid(
-                docs, ids, tokens, queries, sparse_lists, limit=limit
+                docs, ids, tokens, queries, raw_lists, limit=limit
             )
 
     n11 = n10 = n01 = n00 = 0

@@ -1,4 +1,4 @@
-"""Contract tests for qdrant-recall-v1 (M12, TDD RED baseline).
+"""Contract tests for qdrant-recall-v1 (M12).
 
 Covers:
 1. ProviderUnavailable fixed code propagation in Coordinator and RecallKernel.
@@ -454,7 +454,6 @@ def test_hostile_server_ignoring_filter_raises_embedder_mismatch_and_invalidates
 
     vkey = points_key(repository.root)
     requests: list[tuple[str, str]] = []
-    query_mode = {"fail": False}
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
@@ -499,9 +498,6 @@ def test_hostile_server_ignoring_filter_raises_embedder_mismatch_and_invalidates
                 )
                 return
             if self.path == "/collections/memfw/points/query":
-                if query_mode["fail"]:
-                    self._send(503, {"status": {"error": "down"}})
-                    return
                 # Hostile server ignores filter & returns this vault with wrong embedder.
                 self._send(
                     200,
@@ -577,6 +573,35 @@ def test_availability_cache_invalidates_on_embedder_change_and_search_error(
     assert provider.available() == Availability.missing("embedder_mismatch")
     assert fake.requests  # actually queried Qdrant
 
+    # Mutating dimension even with the same static fingerprint also invalidates cache & clears
+    # projection_version if dimension becomes invalid.
+    provider.embedder = WordsEmbedder()
+    assert provider.available() == Availability.ok()
+    fake.requests.clear()
+
+    class StaticFpBadDim:
+        fingerprint = WordsEmbedder.fingerprint
+        dimension = 0
+
+        def embed(self, texts: Sequence[str], *, role: str = "document") -> list[list[float]]:
+            del texts, role
+            return []
+
+    provider.embedder = StaticFpBadDim()
+    assert provider.available() == Availability.missing("bad_dimension")
+    assert provider.projection_version == ""
+
+    class StaticFpDim8(WordsEmbedder):
+        fingerprint = WordsEmbedder.fingerprint
+        dimension = 8
+
+    provider.embedder = WordsEmbedder()
+    assert provider.available() == Availability.ok()
+    fake.requests.clear()
+    provider.embedder = StaticFpDim8()
+    assert provider.available() == Availability.missing("embedder_mismatch")
+    assert fake.requests  # dimension change invalidated cache despite identical fingerprint
+
     # Re-establish ok cache on WordsEmbedder, then trigger search error -> invalidates cache.
     provider.embedder = WordsEmbedder()
     assert provider.available() == Availability.ok()
@@ -647,6 +672,22 @@ def test_env_embedder_and_factory_version_opt_in(
     assert isinstance(p_env.embedder, EnvEmbedder)
     assert p_env.embedder.fingerprint != base_env.fingerprint
     assert p_env.embedder.fingerprint != versioned.fingerprint
+
+    # Injecting an embedder that already carries model_version="v1" with conflicting
+    # settings.embedder_version="v2" must NOT silently alias onto "v1".
+    p_conflict_v2 = factory(
+        {
+            "vault": str(repository.root),
+            "url": fake.url,
+            "embedder": versioned,
+            "embedder_version": "v2",
+        }
+    )
+    assert (
+        p_conflict_v2.embedder_fingerprint()
+        != _provider(repository, fake, versioned).embedder_fingerprint()
+    )
+    assert p_conflict_v2.projection_version == f"qdrant-{p_conflict_v2.embedder_fingerprint()}"
 
 
 # ---------------------------------------------------------------------------
@@ -1317,3 +1358,26 @@ def test_compare_sparse_hybrid_opt_in_qdrant_and_clean_fallbacks(
     assert down_report["qdrant_used"] is False
     assert down_report["qdrant_reason"] == "unreachable"
     assert int(down_report["bm25s_hits"]) >= 1
+
+    # Fallback parity with qdrant_provider=None even on zero-overlap queries where bm25s pads
+    # zero-score rows (important #1 regression test).
+    zero_queries = (FabricatedQuery("完全不存在的词条测试", "dock"),)
+    baseline_zero = compare_sparse_hybrid(docs, zero_queries, limit=1)
+    fallback_zero = compare_sparse_hybrid(docs, zero_queries, limit=1, qdrant_provider=down)
+    mismatch_fallback_zero = compare_sparse_hybrid(
+        docs, zero_queries, limit=1, qdrant_provider=mismatched
+    )
+    for key in (
+        "bm25s_hits",
+        "hybrid_hits",
+        "n11",
+        "n10",
+        "n01",
+        "n00",
+        "effect",
+        "ci_low",
+        "ci_high",
+        "decision",
+    ):
+        assert fallback_zero[key] == baseline_zero[key]
+        assert mismatch_fallback_zero[key] == baseline_zero[key]
