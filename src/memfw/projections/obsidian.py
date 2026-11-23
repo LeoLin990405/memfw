@@ -163,7 +163,7 @@ def parse_clearance(value: str | Iterable[str] | None) -> frozenset[str]:
     return frozenset(cleaned)
 
 
-def privacy_level(
+def _legacy_privacy_level(
     document: MemoryDocument, memory: MemoryFile, legacy: str = LEGACY_PRIVACY_FALLBACK
 ) -> str:
     """``public``, ``shared``, ``local-private`` or ``unknown`` (strictest reading wins).
@@ -181,8 +181,10 @@ def privacy_level(
         level = strictest_level([level, file_class])
     return level
 
+privacy_level = _legacy_privacy_level
 
-def vault_legacy_privacy(root: Path) -> str:
+
+def _legacy_vault_legacy_privacy(root: Path) -> str:
     """``legacy_privacy_default`` of the vault at ``root``; unreadable → ``local-private``."""
 
     try:
@@ -190,6 +192,8 @@ def vault_legacy_privacy(root: Path) -> str:
     except (OSError, UnicodeDecodeError, yaml.YAMLError):
         config = None
     return legacy_default_from_config(config)
+
+vault_legacy_privacy = _legacy_vault_legacy_privacy
 
 
 def safe_name(raw: str) -> str:
@@ -235,6 +239,49 @@ class _Entry:
     supersedes: list[str] = field(default_factory=list)
 
 
+def _obsidian_projection_registration(
+    root: Path,
+    *,
+    projected: int,
+    skipped: Mapping[str, int],
+    fingerprint: str,
+    validate: bool,
+) -> tuple[Path, dict[str, Any]] | None:
+    """Prepare opt-in registration and preflight accounting for Obsidian."""
+
+    if not os.environ.get("MEMFW_CATALOG_DB"):
+        return None
+    from memfw_catalog.registration import configured_catalog_database, validate_projection_counts
+
+    database = configured_catalog_database()
+    if database is None:
+        return None
+    from ..catalog_admit import vault_content_head
+
+    counts: dict[str, Any] = {"admitted": projected, "skipped": dict(skipped)}
+    if validate:
+        validate_projection_counts(
+            database, kind_set=("memory", "event"), counts=counts
+        )
+    return database, {
+        "name": "obsidian",
+        "kind_set": ("memory", "event"),
+        "authority_head": vault_content_head(root),
+        "embedder_fingerprint": fingerprint,
+        "counts": counts,
+        "status": "ok",
+    }
+
+
+def _record_obsidian_projection(registration: tuple[Path, dict[str, Any]] | None) -> None:
+    if registration is None:
+        return
+    from memfw_catalog.registration import record_projection
+
+    database, arguments = registration
+    record_projection(database, **arguments)
+
+
 class ObsidianProjector:
     """``Projector`` (L0 port): vault → an Obsidian folder. See the module docstring."""
 
@@ -271,12 +318,19 @@ class ObsidianProjector:
         target = _check_out(Path(out).expanduser(), root)
         entries, skipped = self._select(root)
         files = self._render(root, entries)
-        previous = _read_manifest(target)
-        result = _apply(target, files, previous, self._manifest_bytes(policy, files))
         digest = hashlib.sha256()
         for relative in sorted(files):
             digest.update(relative.encode("utf-8") + b"\x00")
             digest.update(hashlib.sha256(files[relative]).digest())
+        registration = _obsidian_projection_registration(
+            root,
+            projected=len(entries),
+            skipped=skipped,
+            fingerprint=digest.hexdigest(),
+            validate=True,
+        )
+        previous = _read_manifest(target)
+        result = _apply(target, files, previous, self._manifest_bytes(policy, files))
         manifest = Manifest(
             projector=self.name,
             policy_version=policy.version,
@@ -286,6 +340,7 @@ class ObsidianProjector:
             generated_at=self.clock.now(),
             files=tuple(sorted(files)),
         )
+        _record_obsidian_projection(registration)
         return ObsidianResult(manifest, *result)
 
     def _select(self, root: Path) -> tuple[dict[str, _Entry], dict[str, int]]:
