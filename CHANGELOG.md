@@ -17,6 +17,20 @@ projections out of the vault; see the 0.4.0
 
 ## [Unreleased]
 
+### 0.6.0
+
+Integrated on `release/0.6.0-merge` from work that was already delivered and
+accepted. The package version is unchanged. This section is not a release.
+
+- Bounded recall kernel, with `RecallProvider` adapters for FTS5, the
+  conversation store, QMD memory, QMD notes, bm25s, and Qdrant.
+- Unified note chunking. One chunker feeds the QMD, bm25s, and Qdrant inputs.
+- Conversations v3: generic ingest, sessions, memory and note links, a bounded
+  worker scan, resumable backfill, and pure-Chinese query terms.
+- Dream v0: retrieval-experience candidates, MinHash and LSH dedup, and
+  conflict candidates.
+- Shared fallback switch for recall and conversations.
+
 ### Fixed
 
 - Handoff fitting reserved every `omitted_fields` name while measuring, so a
