@@ -205,8 +205,10 @@ def _front_bool(value: object) -> object:
     return value
 
 
-def _catalog_values(memory_id: str, memory: MemoryFile) -> dict[str, object]:
-    """Map L0 front matter without applying any privacy policy in the adapter."""
+def _catalog_values(
+    memory_id: str, memory: MemoryFile, legacy: str = "local-private"
+) -> dict[str, object]:
+    """Map L0 front matter and its effective privacy level for catalogue admission."""
 
     front = memory.front
     sensitivity = front.get("sensitivity")
@@ -224,7 +226,7 @@ def _catalog_values(memory_id: str, memory: MemoryFile) -> dict[str, object]:
         "content_hash": hashlib.sha256(memory.raw).hexdigest(),
         "tenant": memory.text("tenant"),
         "source": memory.text("source"),
-        "privacy": front.get("privacy"),
+        "privacy": privacy_level(memory, legacy),
         "sensitivity_private": sensitivity_private,
         "sensitivity_class": sensitivity_class,
         "status": front.get("status", "unconfirmed"),
@@ -267,11 +269,14 @@ def _read_corpus_catalog(vault: Path, clearance: frozenset[str]) -> Corpus:
     tenants: list[str] = []
     tokens: list[list[str]] = []
     skipped = {"unreadable": 0, "privacy": 0}
+    legacy: str | None = None
     for memory_id, memory in iter_memories(vault):
         if memory is None:
             skipped["unreadable"] += 1
             continue
-        values = _catalog_values(memory_id, memory)
+        if legacy is None and "privacy" not in memory.front:
+            legacy = legacy_privacy(vault)
+        values = _catalog_values(memory_id, memory, legacy or "local-private")
         try:
             obj: object = catalog.ObjectRecord(**values)  # type: ignore[arg-type]
         except (TypeError, ValueError, UnicodeError, OverflowError):
@@ -414,7 +419,10 @@ def _projection_registration(built: Built) -> tuple[Path, dict[str, Any]] | None
         return None
     counts = {"admitted": len(built.ids), "skipped": dict(built.skipped)}
     registration.validate_projection_counts(
-        database, kind_set=("memory", "event"), counts=counts
+        database,
+        kind_set=("memory", "event"),
+        counts=counts,
+        authority_head=built.authority_head,
     )
     return database, {
         "name": "bm25s",
