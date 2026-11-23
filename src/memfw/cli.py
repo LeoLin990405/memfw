@@ -2302,6 +2302,18 @@ def forget_residue(
     entities_db: Annotated[
         Path | None, typer.Option("--entities-db", help="Entity projection to check too")
     ] = None,
+    catalog_db: Annotated[
+        Path | None, typer.Option("--catalog-db", help="Catalog SQLite database to check")
+    ] = None,
+    bm25s_manifest: Annotated[
+        Path | None, typer.Option("--bm25s-manifest", help="bm25s docs/manifest JSON to check")
+    ] = None,
+    qdrant_manifest: Annotated[
+        Path | None, typer.Option("--qdrant-manifest", help="Qdrant export JSON to check")
+    ] = None,
+    qmd_manifest: Annotated[
+        Path | None, typer.Option("--qmd-manifest", help="QMD manifest JSON to check")
+    ] = None,
 ) -> None:
     """Check that a forgotten memory left nothing in the index or projections.
 
@@ -2312,7 +2324,16 @@ def forget_residue(
     from .curation.residue import projection_residue
 
     try:
-        report = projection_residue(root, memory_id, related_db=related_db, entities_db=entities_db)
+        report = projection_residue(
+            root,
+            memory_id,
+            related_db=related_db,
+            entities_db=entities_db,
+            catalog_db=catalog_db,
+            bm25s_manifest=bm25s_manifest,
+            qdrant_manifest=qdrant_manifest,
+            qmd_manifest=qmd_manifest,
+        )
     except (MemfwError, ValueError) as exc:
         raise typer.BadParameter(str(exc)) from exc
     typer.echo(json.dumps(report, ensure_ascii=False, sort_keys=True, indent=2))
