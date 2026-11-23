@@ -392,7 +392,7 @@ A real client ignores it and uses its own configuration.
 python -m eval.tool run \
   --backend fleet \
   --fleet-arg .venv/bin/python \
-  --fleet-arg -m \
+  --fleet-arg=-m \
   --fleet-arg eval.tool.fake_fleet \
   --bank eval/banks/public-v1 \
   --arms eval/tool/fleet-arms.json \

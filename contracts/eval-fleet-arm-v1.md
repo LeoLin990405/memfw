@@ -19,7 +19,7 @@
 - 带 `fleet` 的路只调用 CLI。`fleet` 只能是 `recall` 或 `search`。这条路的 memory、bm25s、qdrant 都必须是 false，也不能开 multihop。
 - 另一路没有 `fleet`，走 `eval-baseline-v1` 的内核。一次运行必须正好是这两条路，否则拒绝。
 - `recall` 的参数是问句和 `--limit 20`。`search` 的参数是问句和 `--max-tokens 2000`。不传会改库的子命令。
-- 进程参数由重复的 `--fleet-arg` 给出，原样放在子命令前面。不写 `--fleet-arg` 就拒绝，避免默认落到某个已安装的客户端。
+- 进程参数由重复的 `--fleet-arg` 给出，原样放在子命令前面。值如果以 `-` 开头，要写成 `--fleet-arg=-m` 这种等号形式，否则会被当成工具自己的选项。不写 `--fleet-arg` 就拒绝，避免默认落到某个已安装的客户端。
 - 参数基名是 `memfw-fleet` 时，必须同时给 `--fleet-live`，否则拒绝并且不启动子进程。公开演示不使用这个开关。
 - 演示用的替身是 `python -m eval.tool.fake_fleet`。它读环境变量 `EVAL_FLEET_BANK`（工具会把它设成 `--bank`），用词面重叠模拟排序，不打开套接字。真实客户端忽略这个变量，仍用它自己的配置。因此替身和真实客户端不能靠这个变量互换数据源。
 
