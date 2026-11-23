@@ -343,7 +343,13 @@ def test_projection_resolve_matches_filter_decision_and_distribution(include_ret
         )
         reason, labels = filter_decision(old_record, settings)
         verdict = admit(obj, profile)
-        assert verdict == Verdict(reason, tuple(labels), 1.0)
+        # catalog-v1 adds one documented privacy label; every legacy value still matches.
+        privacy_label = (
+            ("privacy:local-private",)
+            if reason is None and old_record["privacy_class"] == "local-private"
+            else ()
+        )
+        assert verdict == Verdict(reason, (*labels, *privacy_label), 1.0)
         old_counts[reason or "admitted"] += 1
         new_counts[verdict.reason or "admitted"] += 1
     assert new_counts == old_counts
@@ -588,3 +594,55 @@ def test_metadata_hashes_reject_body_uppercase_and_overlong_values() -> None:
                 status="ok",
             )
     assert record(content_hash="c" * 64).content_hash == "c" * 64
+
+
+def test_unknown_privacy_is_rejected_even_if_clearance_contains_unknown() -> None:
+    obj = record(privacy="sensitive", lifecycle="active", join_status="ok")
+    profile = AdmissionProfile(
+        name="projection",
+        stage="resolve",
+        clearance=frozenset({"unknown"}),
+        tenants=frozenset({"tenant-a"}),
+        now=NOW,
+    )
+    assert admit(obj, profile).reason == "filtered_privacy"
+
+
+@pytest.mark.parametrize("profile_name", ["compat", "strict"])
+def test_local_private_label_compat_and_strict(profile_name: str) -> None:
+    obj = record(privacy="local-private")
+    profile = AdmissionProfile(
+        name=profile_name,  # type: ignore[arg-type]
+        tenant="tenant-a",
+        clearance=frozenset({"none", "local-private"}),
+        check_privacy=True,
+        now=NOW,
+    )
+    verdict = admit(obj, profile)
+    assert verdict.kept
+    assert "privacy:local-private" in verdict.labels
+
+
+def test_local_private_label_projection_resolve() -> None:
+    obj = record(privacy="local-private", lifecycle="active", join_status="ok")
+    profile = AdmissionProfile(
+        name="projection",
+        stage="resolve",
+        clearance=frozenset({"none", "local-private"}),
+        tenants=frozenset({"tenant-a"}),
+        now=NOW,
+    )
+    verdict = admit(obj, profile)
+    assert verdict.kept
+    assert "privacy:local-private" in verdict.labels
+
+
+def test_projection_build_empty_join_and_lifecycle_have_fixed_reasons() -> None:
+    assert admit(record(join_status=""), "projection").reason == "unjoined"
+    profile = AdmissionProfile(
+        name="projection",
+        stage="build",
+        exclude_lifecycle=("",),
+    )
+    obj = record(join_status="ok", lifecycle="")
+    assert admit(obj, profile).reason == "lifecycle"
