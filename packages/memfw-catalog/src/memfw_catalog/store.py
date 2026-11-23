@@ -12,7 +12,7 @@ from typing import Final
 
 from memfw_catalog_contract import ObjectRecord
 
-SCHEMA_VERSION: Final = 1
+SCHEMA_VERSION: Final = 2
 
 __all__ = [
     "SCHEMA_VERSION",
@@ -30,6 +30,40 @@ _COUNTS_TABLES: Final = (
     "projections",
     "tombstones",
 )
+
+
+def _migrate_single_ref_tombstones(connection: sqlite3.Connection) -> None:
+    """Replace the legacy ref-only key without discarding recorded events."""
+    columns = connection.execute("PRAGMA table_info(tombstones)").fetchall()
+    primary_key = [
+        row[1] for row in sorted(columns, key=lambda row: row[5]) if row[5] > 0
+    ]
+    if primary_key != ["ref"]:
+        return
+
+    connection.execute("BEGIN IMMEDIATE")
+    try:
+        connection.execute("ALTER TABLE tombstones RENAME TO tombstones_single_ref")
+        connection.execute(
+            """
+            CREATE TABLE tombstones (
+                ref TEXT,
+                reason TEXT,
+                time TEXT,
+                PRIMARY KEY (ref, time)
+            )
+            """
+        )
+        connection.execute(
+            """
+            INSERT INTO tombstones(ref, reason, time)
+            SELECT ref, reason, time FROM tombstones_single_ref
+            """
+        )
+        connection.execute("DROP TABLE tombstones_single_ref")
+    except BaseException:
+        connection.rollback()
+        raise
 
 
 def create_schema(connection: sqlite3.Connection) -> None:
@@ -85,9 +119,10 @@ def create_schema(connection: sqlite3.Connection) -> None:
         );
 
         CREATE TABLE IF NOT EXISTS tombstones (
-            ref TEXT PRIMARY KEY,
+            ref TEXT,
             reason TEXT,
-            time TEXT
+            time TEXT,
+            PRIMARY KEY (ref, time)
         );
 
         CREATE INDEX IF NOT EXISTS idx_objects_kind ON objects(kind);
@@ -97,6 +132,7 @@ def create_schema(connection: sqlite3.Connection) -> None:
         CREATE INDEX IF NOT EXISTS idx_legacy_ids_ref ON legacy_ids(ref);
         """
     )
+    _migrate_single_ref_tombstones(connection)
     connection.execute(
         """
         INSERT INTO meta(key, value) VALUES ('schema_version', ?)
