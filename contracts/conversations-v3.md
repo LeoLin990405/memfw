@@ -78,7 +78,7 @@
 - `kind = "handoff"`
 - `for_agent`
 - `source`：SessionInfo 加 `turns_read/turns_start`
-- `system`：固定含 `label/goal/files_touched/decisions/open_questions/recent_turns`
+- `system` 至少包含 `label`、`goal`、`files_touched`、`decisions`、`open_questions`、`recent_turns`。0.5.1 另在 `system` 里固定有 `files`、`evidence_refs`、`next_step`、`constraints`。
 - `truncated`
 
 0.5.1 新增的三个顶层键也在包里：`schema`、`redaction_policy`、`omitted_fields`。`model_summarized: {label, summary}` 仍是可选键。

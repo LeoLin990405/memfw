@@ -122,14 +122,14 @@ def test_new_agent_reader_flows_through_ingest_query_get_and_handoff(
     assert {"notice", "kind", "for_agent", "source", "system", "truncated"} <= set(pack)
     assert pack["kind"] == "handoff"
     assert pack["for_agent"] == "codex"
-    assert set(pack["system"]) == {
+    assert {
         "label",
         "goal",
         "files_touched",
         "decisions",
         "open_questions",
         "recent_turns",
-    }
+    } <= set(pack["system"])
     assert [turn["ref"] for turn in pack["system"]["recent_turns"]] == [
         "lumen:session-lumen@37",
         "lumen:session-lumen@83",
