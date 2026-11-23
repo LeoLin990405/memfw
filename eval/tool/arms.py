@@ -8,6 +8,7 @@ from typing import Any
 _NAME = re.compile(r"^[a-z][a-z0-9-]{0,40}$")
 _CHANNELS = ("memory", "bm25s", "qdrant")
 _FUSIONS = ("fill", "rrf")
+_FLEET = ("recall", "search")
 
 
 def rotate(names: list[str], index: int) -> list[str]:
@@ -30,7 +31,13 @@ def validate_arm(arm: dict[str, Any]) -> dict[str, Any]:
         if not isinstance(arm.get(channel), bool):
             raise ValueError("invalid_arm")
         flags[channel] = arm[channel]
-    if not any(flags.values()):
+    fleet = arm.get("fleet")
+    if fleet is not None and fleet not in _FLEET:
+        raise ValueError("invalid_arm")
+    if fleet:
+        if any(flags.values()) or arm.get("multihop"):
+            raise ValueError("invalid_arm")
+    elif not any(flags.values()):
         raise ValueError("invalid_arm")
     fusion = arm.get("fusion")
     if fusion not in _FUSIONS:
@@ -47,7 +54,7 @@ def validate_arm(arm: dict[str, Any]) -> dict[str, Any]:
         if value < 0:
             raise ValueError("invalid_weight")
         weights[key] = float(value)
-    return {
+    normalised = {
         "name": name,
         "memory": flags["memory"],
         "bm25s": flags["bm25s"],
@@ -57,6 +64,9 @@ def validate_arm(arm: dict[str, Any]) -> dict[str, Any]:
         "weights": weights,
         "rerank": arm["rerank"],
     }
+    if fleet:
+        normalised["fleet"] = fleet
+    return normalised
 
 
 __all__ = ["rotate", "validate_arm"]

@@ -14,6 +14,7 @@ from typing import Any
 from eval.banks.split import split_of
 from eval.scoring.score import hit_at_k, score_remember
 from eval.tool.arms import rotate, validate_arm
+from eval.tool.fleet import pair_block
 from eval.tool.fuse import fuse_hits
 from eval.tool.stats import exact_mcnemar, percentile
 
@@ -26,7 +27,7 @@ _SOURCES = (
 _TEMPORAL = ("stale", "conflict", "superseded")
 _TEMPORAL_SET = frozenset(_TEMPORAL)
 _SEGMENTS = ("encode", "retrieve", "fuse", "rerank", "total")
-_SCHEMAS = frozenset({"eval-tool-v1", "eval-baseline-v1"})
+_SCHEMAS = frozenset({"eval-tool-v1", "eval-baseline-v1", "eval-fleet-arm-v1"})
 _COMMIT = re.compile(r"[0-9a-f]{40}")
 _BRANCH = re.compile(r"[A-Za-z0-9._/-]{1,80}")
 
@@ -89,7 +90,8 @@ def run_questions(
             fuse_ms = _ms(retrieve_done, fused_done)
             rerank_ms = _ms(fused_done, rerank_done)
             record = _score_one(question, fused, k)
-            record["reasons"] = [channel["reason"] for channel in channels if channel.get("reason")]
+            record["id"] = str(question["id"])
+            record["reasons"] = _reasons(channels)
             record["timing_ms"] = {
                 "encode": encode_ms,
                 "retrieve": retrieve_ms,
@@ -108,6 +110,7 @@ def run_questions(
         k=k,
         bank_version=bank_version,
         schema=_schema_of(backend),
+        latency_ratio=_latency_ratio(backend),
     )
     if results_dir is not None:
         _write_results(
@@ -165,6 +168,7 @@ def _summary(
     k: int,
     bank_version: str,
     schema: str,
+    latency_ratio: float | None,
 ) -> dict[str, Any]:
     arm_reports = {arm["name"]: _arm_report(per_arm[arm["name"]]) for arm in arms}
     pairs: list[dict[str, Any]] = []
@@ -172,7 +176,7 @@ def _summary(
         baseline = arms[0]["name"]
         for arm in arms[1:]:
             pairs.extend(_pairs(arm["name"], baseline, per_arm[arm["name"]], per_arm[baseline]))
-    return {
+    report: dict[str, Any] = {
         "schema": schema,
         "bank_version": bank_version,
         "split": split,
@@ -181,6 +185,9 @@ def _summary(
         "arms": arm_reports,
         "pairs": pairs,
     }
+    if schema == "eval-fleet-arm-v1":
+        report.update(pair_block(list(arms), dict(per_arm), latency_ratio))
+    return report
 
 
 def _arm_report(rows: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
@@ -350,6 +357,30 @@ def _remember(rows: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
     if total_n:
         report["rate"] = total_hits / total_n
     return report
+
+
+def _reasons(channels: Sequence[Mapping[str, Any]]) -> list[str]:
+    found: list[str] = []
+    for channel in channels:
+        one = channel.get("reason")
+        if isinstance(one, str) and one:
+            found.append(one)
+        extra = channel.get("reasons")
+        if isinstance(extra, list):
+            found.extend(item for item in extra if isinstance(item, str) and item)
+    return found
+
+
+def _latency_ratio(backend: Any) -> float | None:
+    method = getattr(backend, "latency_ratio", None)
+    if not callable(method):
+        return None
+    value = method()
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError("latency_ratio")
+    return float(value)
 
 
 def _schema_of(backend: Any) -> str:

@@ -376,3 +376,39 @@ and each adapter's `projection_version`. Timing segments report p50 and p90.
 also split by those three categories when a category has at least one
 question. A private bank is the same command with a different `--bank`
 directory. Do not copy its question text into this document or into a commit.
+
+## Fleet arm (`eval-fleet-arm-v1`)
+
+`--backend fleet` runs two arms from `eval/tool/fleet-arms.json`. `fleet-recall`
+is a subprocess. `kernel` is the in-process recall kernel from the section
+above. The default lexical backend and `--backend kernel` stay as they were.
+
+The public demonstration must pass the local stand-in. It does not spawn the
+installed fleet client. The stand-in ranks the bank by token overlap and does
+not open a socket. `EVAL_FLEET_BANK` is set to `--bank` for that stand-in only.
+A real client ignores it and uses its own configuration.
+
+```sh
+python -m eval.tool run \
+  --backend fleet \
+  --fleet-arg .venv/bin/python \
+  --fleet-arg -m \
+  --fleet-arg eval.tool.fake_fleet \
+  --bank eval/banks/public-v1 \
+  --arms eval/tool/fleet-arms.json \
+  --split dev \
+  --out eval-results/fleet-arm-public-v1
+```
+
+A machine that is allowed to call the real client replaces the three
+`--fleet-arg` values with one argument, the client executable name, and adds
+`--fleet-live`. Without `--fleet-live` that name is refused and no process is
+started. Add `--latency-ratio R` only when R was chosen before looking at the
+run. Omit it and the latency gate stays `target_unset`, so the result-3 gate
+is not met. The ratio is not chosen inside this repository from a score.
+
+`summary.json` adds `exclusive` (question ids, not question text) and `gate`.
+`gate.hit_at_10` passes when the kernel hit rate is greater than or equal to
+the fleet hit rate on the questions in this run. Historical counts from
+another bank are not an input. `items.jsonl` stays gitignored. Do not copy
+private question text into this document or into a commit.
