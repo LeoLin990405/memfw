@@ -15,7 +15,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Final
-from urllib.parse import parse_qsl, urlsplit
+from urllib.parse import parse_qsl, unquote, urlsplit
 
 from ._ports import REMOTE_CLEARANCE, check_name
 
@@ -98,9 +98,29 @@ _TS_IPV6_NET: Final[ipaddress.IPv6Network] = ipaddress.IPv6Network("fd7a:115c:a1
 _TS_MAGIC_DNS_RE: Final[re.Pattern[str]] = re.compile(
     r"^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+ts\.net$"
 )
-_COLLECTION_RE: Final[re.Pattern[str]] = re.compile(r"^[A-Za-z0-9._:/-]{1,128}$")
+_COLLECTION_RE: Final[re.Pattern[str]] = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,127}$")
 _ENV_NAME_RE: Final[re.Pattern[str]] = re.compile(r"^[A-Z_][A-Z0-9_]{0,63}$")
 _SECRET_QUERY_MARKERS: Final[tuple[str, ...]] = ("token", "secret", "key", "pass", "auth")
+_FORBIDDEN_CLI_SECRET_KEYS: Final[frozenset[str]] = frozenset(
+    {
+        "token",
+        "api_key",
+        "api-key",
+        "password",
+        "secret",
+        "auth_token",
+        "auth-token",
+        "bearer_token",
+        "bearer-token",
+    }
+)
+_FORBIDDEN_CLI_SECRET_FLAGS: Final[frozenset[str]] = frozenset(
+    f"--{key}" for key in _FORBIDDEN_CLI_SECRET_KEYS
+)
+_FORBIDDEN_SSH_OPTIONS: Final[frozenset[str]] = frozenset(
+    {"proxycommand", "localcommand", "permitlocalcommand"}
+)
+_SSH_BOOL_SHORT_FLAGS: Final[frozenset[str]] = frozenset("46AaCfGgKkMNnqsTtVvXxYy")
 
 
 def _has_control_or_whitespace(text: str) -> bool:
@@ -126,14 +146,34 @@ def is_forbidden_collection(collection: str | None) -> bool:
 
     if not isinstance(collection, str):
         return False
-    cleaned = collection.strip().lower().replace("\\", "/")
-    if cleaned.startswith("qmd://"):
-        cleaned = cleaned[len("qmd://") :]
-    cleaned = cleaned.lstrip("/")
+    cleaned = collection
+    for _ in range(3):
+        decoded = unquote(cleaned)
+        if decoded == cleaned:
+            break
+        cleaned = decoded
+    cleaned = cleaned.strip().lower().replace("\\", "/")
+    cleaned = cleaned.split("#", 1)[0].split("?", 1)[0].strip()
+    while True:
+        if cleaned.startswith("qmd://"):
+            cleaned = cleaned[len("qmd://") :].strip()
+        elif cleaned.startswith("qmd:"):
+            cleaned = cleaned[len("qmd:") :].strip()
+        else:
+            break
     if not cleaned:
         return False
-    first_segment = cleaned.split("/", 1)[0]
-    return first_segment in FORBIDDEN_COLLECTIONS
+    stack: list[str] = []
+    for seg in cleaned.split("/"):
+        s = seg.strip()
+        if not s or s == ".":
+            continue
+        if s == "..":
+            if stack:
+                stack.pop()
+            continue
+        stack.append(s)
+    return bool(stack) and stack[0] in FORBIDDEN_COLLECTIONS
 
 
 def is_loopback_host(host: str | None) -> bool:
@@ -172,6 +212,28 @@ def is_tailscale_host(host: str | None) -> bool:
     return address in _TS_IPV6_NET
 
 
+def _has_bad_url_path(path: str) -> bool:
+    current = path
+    for pass_idx in range(3):
+        if (
+            "//" in current
+            or "\\" in current
+            or ";" in current
+            or ".." in current.split("/")
+            or "#" in current
+            or "?" in current
+            or _has_control_or_whitespace(current)
+        ):
+            return True
+        if pass_idx == 2:
+            break
+        decoded = unquote(current)
+        if decoded == current:
+            break
+        current = decoded
+    return False
+
+
 def check_endpoint(
     url: str,
     *,
@@ -199,6 +261,8 @@ def check_endpoint(
         return "bad_url"
     if parts.username is not None or parts.password is not None:
         return "inline_secret_forbidden"
+    if _has_bad_url_path(parts.path):
+        return "bad_url"
     if parts.query or "?" in url:
         query_keys = [k.lower() for k, _ in parse_qsl(parts.query, keep_blank_values=True)]
         query_lower = parts.query.lower()
@@ -237,13 +301,18 @@ def normalized_endpoint(url: str) -> tuple[str, str, int, str]:
 
     if not isinstance(url, str) or not url or _has_control_or_whitespace(url) or "#" in url:
         raise ValueError("bad_url")
-    parts = urlsplit(url)
+    try:
+        parts = urlsplit(url)
+        port = parts.port
+    except ValueError as exc:
+        raise ValueError("bad_url") from exc
     scheme = parts.scheme.lower()
     if scheme not in {"http", "https"} or not parts.hostname:
         raise ValueError("bad_url")
     if parts.username is not None or parts.password is not None or parts.query or "?" in url:
         raise ValueError("bad_url")
-    port = parts.port
+    if _has_bad_url_path(parts.path):
+        raise ValueError("bad_url")
     if port is None:
         port = 443 if scheme == "https" else 80
     elif not 1 <= port <= 65535:
@@ -312,17 +381,20 @@ class EmbedderIdentity:
 
 
 def _check_local_embedder_endpoint(embedder: Any) -> None:
-    if embedder is None:
+    if embedder is None or getattr(embedder, "local", None) is True:
         return
     for attr in ("endpoint", "base_url", "url"):
-        ep = getattr(embedder, attr, None)
-        if isinstance(ep, str) and ep.strip():
-            try:
-                hostname = urlsplit(ep.strip()).hostname
-            except ValueError as exc:
-                raise ValueError("tier_b_local_embedder_required") from exc
-            if not is_loopback_host(hostname):
-                raise ValueError("tier_b_local_embedder_required")
+        if not hasattr(embedder, attr):
+            continue
+        ep = getattr(embedder, attr)
+        if not isinstance(ep, str) or not ep.strip():
+            raise ValueError("tier_b_local_embedder_required")
+        try:
+            hostname = urlsplit(ep.strip()).hostname
+        except ValueError as exc:
+            raise ValueError("tier_b_local_embedder_required") from exc
+        if not is_loopback_host(hostname):
+            raise ValueError("tier_b_local_embedder_required")
 
 
 def _check_local_embedding_env() -> None:
@@ -362,10 +434,12 @@ def extract_local_embedder_identity(
     dimension: int | None = None,
     query_instruction: str = "",
     document_instruction: str = "",
+    require_local_embedder: bool = True,
 ) -> EmbedderIdentity:
     """Extract and validate local embedder identity (enforcing Tier B loopback gate)."""
 
-    _check_local_embedder_endpoint(embedder)
+    if require_local_embedder:
+        _check_local_embedder_endpoint(embedder)
 
     for label, value in (
         ("model_name", model_name),
@@ -502,6 +576,93 @@ def _parse_bool(raw: Mapping[str, Any], key: str, default: bool) -> bool:
     return value
 
 
+def _validate_ssh_executable(
+    raw_exe: Any,
+    *,
+    type_or_ctrl_msg: str,
+    empty_msg: str,
+    invalid_msg: str,
+) -> str:
+    if not isinstance(raw_exe, str) or any(ch in ("\x00", "\r", "\n") for ch in raw_exe):
+        raise ValueError(type_or_ctrl_msg)
+    if not raw_exe.strip():
+        raise ValueError(empty_msg)
+    normalized = raw_exe.strip().replace("\\", "/").rstrip("/")
+    exe_base = os.path.basename(normalized).strip().lower()
+    if exe_base in FORBIDDEN_SHELLS:
+        raise ValueError("forbidden_ssh_shell")
+    if (
+        not exe_base
+        or raw_exe != raw_exe.strip()
+        or any(ord(ch) < 32 or ord(ch) == 127 for ch in raw_exe)
+    ):
+        raise ValueError(invalid_msg)
+    return raw_exe
+
+
+def _check_ssh_o_value(opt: str) -> None:
+    opt_clean = opt.strip().lower().lstrip("=").strip()
+    opt_key = opt_clean.split("=", 1)[0].split(None, 1)[0].strip()
+    if opt_key in _FORBIDDEN_SSH_OPTIONS or any(
+        bad in opt_key for bad in _FORBIDDEN_SSH_OPTIONS
+    ):
+        raise ValueError("forbidden_ssh_option")
+    if opt_key == "setenv" and "=" in opt_clean:
+        inner = opt_clean.split("=", 1)[1].strip()
+        if "=" in inner and inner.split("=", 1)[0].strip() in _FORBIDDEN_CLI_SECRET_KEYS:
+            raise ValueError("inline_secret_forbidden")
+
+
+def _validate_ssh_args(items: Sequence[Any], *, what: str) -> tuple[str, ...]:
+    validated: list[str] = []
+    expect_o_value = False
+    for item in items:
+        if not isinstance(item, str) or any(ch in ("\x00", "\r", "\n") for ch in item):
+            raise ValueError(f"{what} items must be strings without null or newlines")
+        if not item or not item.strip():
+            raise ValueError(f"{what} items must not be empty")
+
+        tok = item.strip()
+        lower = tok.lower()
+        secret_head = lower.split("=", 1)[0].strip()
+        if (
+            lower in _FORBIDDEN_CLI_SECRET_FLAGS
+            or secret_head in _FORBIDDEN_CLI_SECRET_FLAGS
+            or ("=" in lower and secret_head in _FORBIDDEN_CLI_SECRET_KEYS)
+        ):
+            raise ValueError("inline_secret_forbidden")
+
+        if tok in {"-W", "-L", "-R", "-D"} or tok.startswith(("-W", "-L", "-R", "-D")):
+            raise ValueError("forbidden_ssh_option")
+
+        if expect_o_value:
+            _check_ssh_o_value(tok)
+            expect_o_value = False
+            validated.append(item)
+            continue
+
+        if tok.startswith("-") and not tok.startswith("--") and len(tok) >= 2:
+            pos = 1
+            while pos < len(tok) and tok[pos] in _SSH_BOOL_SHORT_FLAGS:
+                pos += 1
+            if pos < len(tok):
+                flag = tok[pos]
+                if flag in {"W", "L", "R", "D"}:
+                    raise ValueError("forbidden_ssh_option")
+                if flag == "o":
+                    rest = tok[pos + 1 :]
+                    if not rest:
+                        expect_o_value = True
+                    else:
+                        _check_ssh_o_value(rest)
+
+        validated.append(item)
+
+    if expect_o_value:
+        raise ValueError("forbidden_ssh_option")
+    return tuple(validated)
+
+
 def _parse_ssh_argv(
     settings: Mapping[str, Any], *, required: bool
 ) -> tuple[tuple[str, ...], str, str, tuple[str, ...]]:
@@ -516,28 +677,24 @@ def _parse_ssh_argv(
         cmd = list(raw_cmd)
         if not cmd:
             raise ValueError("ssh_command must not be empty")
-        for idx, item in enumerate(cmd):
-            if not isinstance(item, str) or any(ch in ("\x00", "\r", "\n") for ch in item):
-                raise ValueError("ssh_command items must be strings without null or newlines")
-            if idx == 0 and not item.strip():
-                raise ValueError("ssh_command executable must not be empty")
-        exe_base = os.path.basename(cmd[0]).lower()
-        if exe_base in FORBIDDEN_SHELLS:
-            raise ValueError("forbidden_ssh_shell")
+        exe = _validate_ssh_executable(
+            cmd[0],
+            type_or_ctrl_msg="ssh_command items must be strings without null or newlines",
+            empty_msg="ssh_command executable must not be empty",
+            invalid_msg="ssh_command executable must be a valid executable name or path",
+        )
+        cmd_args = _validate_ssh_args(cmd[1:], what="ssh_command")
         if raw_target is not None or raw_args is not None or raw_binary is not None:
             raise ValueError("cannot combine ssh_command with ssh_target, ssh_binary, or ssh_args")
-        return tuple(cmd), cmd[0], "", tuple(cmd[1:])
+        return (exe, *cmd_args), exe, "", cmd_args
 
     if raw_binary is not None:
-        if (
-            not isinstance(raw_binary, str)
-            or not raw_binary.strip()
-            or any(ord(ch) < 32 or ord(ch) == 127 for ch in raw_binary)
-        ):
-            raise ValueError("ssh_binary must be a valid executable name or path")
-        if os.path.basename(raw_binary).lower() in FORBIDDEN_SHELLS:
-            raise ValueError("forbidden_ssh_shell")
-        ssh_binary = raw_binary
+        ssh_binary = _validate_ssh_executable(
+            raw_binary,
+            type_or_ctrl_msg="ssh_binary must be a valid executable name or path",
+            empty_msg="ssh_binary must be a valid executable name or path",
+            invalid_msg="ssh_binary must be a valid executable name or path",
+        )
     else:
         ssh_binary = "ssh"
 
@@ -545,11 +702,7 @@ def _parse_ssh_argv(
     if raw_args is not None:
         if not isinstance(raw_args, Sequence) or isinstance(raw_args, (str, bytes, bytearray)):
             raise ValueError("ssh_args must be a sequence of strings")
-        args_list = list(raw_args)
-        for item in args_list:
-            if not isinstance(item, str) or any(ch in ("\x00", "\r", "\n") for ch in item):
-                raise ValueError("ssh_args items must be strings without null or newlines")
-        ssh_args = tuple(args_list)
+        ssh_args = _validate_ssh_args(raw_args, what="ssh_args")
 
     if not required and raw_target is None:
         return (), ssh_binary, "", ssh_args
@@ -677,7 +830,12 @@ class Settings:
                 raise ValueError("forbidden_collection")
             if (
                 _has_control_or_whitespace(raw_collection)
+                or raw_collection.startswith((".", "/"))
+                or raw_collection.endswith((".", "/"))
                 or ".." in raw_collection
+                or "//" in raw_collection
+                or any(ch in raw_collection for ch in "%?#:\\")
+                or any(seg in ("", ".", "..") for seg in raw_collection.split("/"))
                 or not _COLLECTION_RE.fullmatch(raw_collection)
             ):
                 raise ValueError("invalid collection name")
@@ -862,6 +1020,7 @@ class Settings:
                 embedding_dimension=embedding_dimension,
                 query_instruction=raw_qi,
                 document_instruction=raw_di,
+                require_local_embedder=(tier == "B"),
             )
         elif verify_embedder and embedding_dimension is not None:
             embedder_identity = extract_local_embedder_identity(
@@ -871,6 +1030,7 @@ class Settings:
                 embedding_dimension=embedding_dimension,
                 query_instruction=raw_qi,
                 document_instruction=raw_di,
+                require_local_embedder=(tier == "B"),
             )
 
         return cls(

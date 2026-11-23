@@ -20,14 +20,16 @@ from __future__ import annotations
 
 import json
 import math
+import numbers
 import os
 import re
 import shutil
 import threading
 import time
 from collections.abc import Mapping, Sequence
+from collections.abc import Set as AbstractSet
 from datetime import datetime
-from typing import Any
+from typing import Any, Literal
 
 from ._ports import (
     MEMORY_ID_RE,
@@ -89,6 +91,15 @@ _ALLOWED_EXTRA_KEYS = frozenset(
 _MAX_EXTRA_STRING = 64
 _MAX_EXTRA_BYTES = 256
 _DISALLOWED_PRIVACY = frozenset({"local-private", "private", "unknown"})
+_FORBIDDEN_TAGS = frozenset({"local-private", "private", "secret"})
+_SAFE_EMBED_ERROR_CODES = frozenset(
+    {
+        "embedding_timeout",
+        "embedding_unreachable",
+        "embedding_bad_response",
+        "timeout",
+    }
+)
 
 # Keep explicit references to imported helpers re-checked for package hygiene.
 _ENDPOINT_CHECKS = (
@@ -229,7 +240,7 @@ def _safe_relative_path(path_value: Any, *, collection: str) -> str | None:
 
 
 def _row_forbidden(row: Mapping[str, Any]) -> bool:
-    for key in ("collection", "file", "uri"):
+    for key in ("collection", "file", "uri", "path"):
         value = row.get(key)
         if value is not None:
             if not isinstance(value, str) or is_forbidden_collection(value):
@@ -238,25 +249,66 @@ def _row_forbidden(row: Mapping[str, Any]) -> bool:
 
 
 def _row_admitted(row: Mapping[str, Any], *, tenant: str, clearance: frozenset[str]) -> bool:
-    if "tenant" in row and row["tenant"] is not None:
-        if not isinstance(row["tenant"], str) or row["tenant"] != tenant:
+    if "tenant" in row:
+        row_tenant = row["tenant"]
+        if not isinstance(row_tenant, str) or row_tenant != tenant:
             return False
-    raw_privacy = row.get("privacy")
-    if raw_privacy is None or raw_privacy == "":
-        raw_privacy = row.get("privacy_class")
-    if raw_privacy is None or raw_privacy == "":
-        raw_privacy = row.get("sensitivity")
-    if raw_privacy is not None:
-        if not isinstance(raw_privacy, str):
-            return False
-        priv = raw_privacy.strip().lower()
-        if priv and (
-            priv in _DISALLOWED_PRIVACY
-            or priv not in REMOTE_CLEARANCE
-            or not admits(clearance, priv)
-        ):
-            return False
+    for key in ("privacy", "privacy_class", "sensitivity"):
+        if key in row:
+            raw_privacy = row[key]
+            if not isinstance(raw_privacy, str):
+                return False
+            priv = raw_privacy.strip().lower()
+            if (
+                not priv
+                or priv in _DISALLOWED_PRIVACY
+                or priv not in REMOTE_CLEARANCE
+                or not admits(clearance, priv)
+            ):
+                return False
+    tags = row.get("tags")
+    if isinstance(tags, (Sequence, AbstractSet)) and not isinstance(tags, (str, bytes, bytearray)):
+        for tag in tags:
+            if isinstance(tag, str):
+                tag_norm = tag.strip().lower()
+                if tag_norm in _FORBIDDEN_TAGS:
+                    return False
+                if tag_norm.startswith("privacy:"):
+                    val = tag_norm.split(":", 1)[1].strip()
+                    if val not in ("", "none", "null"):
+                        mapped = "shared" if val == "fleet" else val
+                        if (
+                            mapped in _DISALLOWED_PRIVACY
+                            or mapped not in REMOTE_CLEARANCE
+                            or not admits(clearance, mapped)
+                        ):
+                            return False
+                elif tag_norm.startswith("sensitivity:"):
+                    return False
     return True
+
+
+def _resolve_ref(
+    *,
+    configured_ref_kind: str,
+    raw_id: Any,
+    rel_path: str | None,
+) -> tuple[str, Literal["memory_id", "path"]] | None:
+    if configured_ref_kind == "memory_id":
+        if isinstance(raw_id, str) and raw_id and MEMORY_ID_RE.fullmatch(raw_id):
+            return raw_id, "memory_id"
+        return None
+    if configured_ref_kind == "path":
+        if rel_path is not None:
+            return rel_path, "path"
+        return None
+    if raw_id is not None and raw_id != "":
+        if not isinstance(raw_id, str) or not MEMORY_ID_RE.fullmatch(raw_id):
+            return None
+        return raw_id, "memory_id"
+    if rel_path is not None:
+        return rel_path, "path"
+    return None
 
 
 def _finite_score(raw: Any) -> float | None:
@@ -354,6 +406,7 @@ class RemoteRecallProvider:
                 dimension=settings.embedding_dimension,
                 query_instruction=settings.query_instruction,
                 document_instruction=settings.document_instruction,
+                require_local_embedder=(settings.tier == "B"),
             )
 
         self.lexical: bool = not bool(settings.verify_embedder and self.local_identity is not None)
@@ -372,6 +425,7 @@ class RemoteRecallProvider:
         self._mcp_protocol = MCP_PROTOCOL_VERSION
         self._server_embedder: Any = None
         self._init_collection: Any = None
+        self._init_authority_head: Any = None
         self._rpc_id = 0
 
         self._base_path = ""
@@ -453,6 +507,19 @@ class RemoteRecallProvider:
         self._mcp_protocol = MCP_PROTOCOL_VERSION
         self._server_embedder = None
         self._init_collection = None
+        self._init_authority_head = None
+
+    def _clear_mcp_session(self, *, timeout: float = 0.0) -> None:
+        acquired = (
+            self._session_lock.acquire(blocking=False)
+            if timeout <= 0
+            else self._session_lock.acquire(timeout=timeout)
+        )
+        if acquired:
+            try:
+                self._clear_mcp_session_locked()
+            finally:
+                self._session_lock.release()
 
     def _next_rpc_id(self) -> int:
         self._rpc_id += 1
@@ -469,6 +536,8 @@ class RemoteRecallProvider:
         if token_env:
             token = os.environ.get(token_env, "")
             if token:
+                if any(ord(ch) < 32 or ord(ch) == 127 for ch in token) or not token.isascii():
+                    raise RemoteTransportError("unauthorized")
                 headers["X-Memfw-Token"] = token
         return headers
 
@@ -539,8 +608,10 @@ class RemoteRecallProvider:
     def _embed_query_with_budget(
         self, query: str, *, eff_timeout: float, started: float
     ) -> tuple[list[float] | None, float]:
-        wants_vector = self.embedder is not None and (
-            self.settings.verify_embedder or self.settings.tier == "B"
+        wants_vector = (
+            self.embedder is not None
+            and self.settings.verify_embedder
+            and self.settings.backend != "qmd-http"
         )
         if wants_vector:
             if self.local_identity is None:
@@ -549,27 +620,42 @@ class RemoteRecallProvider:
                 vectors = self.embedder.embed([query], role="query")
             except TimeoutError:
                 raise _unavailable(self._fail_code("embedding_timeout")) from None
-            except (RuntimeError, OSError):
-                raise _unavailable(self._fail_code("embedding_unreachable")) from None
+            except Exception as exc:
+                raw_code = getattr(exc, "code", None)
+                code = (
+                    raw_code
+                    if isinstance(raw_code, str) and raw_code in _SAFE_EMBED_ERROR_CODES
+                    else "embedding_unreachable"
+                )
+                raise _unavailable(self._fail_code(code)) from None
 
-            if (
-                isinstance(vectors, (str, bytes))
-                or not isinstance(vectors, Sequence)
-                or len(vectors) != 1
-            ):
+            if isinstance(vectors, (str, bytes, bytearray, Mapping, AbstractSet)):
                 raise _unavailable(self._fail_code("embedding_bad_response"))
-            vector = vectors[0]
-            if (
-                isinstance(vector, (str, bytes))
-                or not isinstance(vector, Sequence)
-                or len(vector) != self.local_identity.dimension
-            ):
+            try:
+                vector_list = list(vectors)
+            except TypeError:
+                raise _unavailable(self._fail_code("embedding_bad_response")) from None
+            if len(vector_list) != 1:
                 raise _unavailable(self._fail_code("embedding_bad_response"))
+
+            vector = vector_list[0]
+            if isinstance(vector, (str, bytes, bytearray, Mapping, AbstractSet)):
+                raise _unavailable(self._fail_code("embedding_bad_response"))
+            try:
+                items = list(vector)
+            except TypeError:
+                raise _unavailable(self._fail_code("embedding_bad_response")) from None
+            if len(items) != self.local_identity.dimension:
+                raise _unavailable(self._fail_code("embedding_bad_response"))
+
             parsed: list[float] = []
-            for item in vector:
-                if isinstance(item, bool) or not isinstance(item, (int, float)):
+            for item in items:
+                if isinstance(item, bool) or not isinstance(item, numbers.Real):
                     raise _unavailable(self._fail_code("embedding_bad_response"))
-                fval = float(item)
+                try:
+                    fval = float(item)
+                except (TypeError, ValueError, OverflowError):
+                    raise _unavailable(self._fail_code("embedding_bad_response")) from None
                 if not math.isfinite(fval):
                     raise _unavailable(self._fail_code("embedding_bad_response"))
                 parsed.append(fval)
@@ -661,13 +747,23 @@ class RemoteRecallProvider:
     ) -> Availability:
         if self._http is None:
             return Availability.missing(self._fail_code("unreachable"))
-        with self._session_lock:
+        deadline = time.monotonic() + timeout
+        rem_lock = deadline - time.monotonic()
+        if rem_lock <= 0 or not self._session_lock.acquire(timeout=rem_lock):
+            return Availability.missing(self._fail_code("timeout"))
+
+        try:
+            rem_init = deadline - time.monotonic()
+            if rem_init <= 0:
+                return Availability.missing(self._fail_code("timeout"))
             try:
-                self._ensure_mcp_session_locked(timeout_seconds=timeout)
+                self._ensure_mcp_session_locked(timeout_seconds=rem_init)
             except RemoteTransportError as exc:
+                self._clear_mcp_session_locked()
                 return Availability.missing(self._fail_code(_safe_code(exc.code)))
             init_collection = self._init_collection
             server_embedder = self._server_embedder
+            init_authority_head = self._init_authority_head
 
             if is_forbidden_collection(init_collection):
                 self._clear_mcp_session_locked()
@@ -676,6 +772,13 @@ class RemoteRecallProvider:
             if emb_err is not None:
                 self._clear_mcp_session_locked()
                 return Availability.missing(emb_err)
+            if self.settings.expected_authority_head and init_authority_head is not None:
+                auth_err = self._verify_authority_head(init_authority_head)
+                if auth_err is not None:
+                    self._clear_mcp_session_locked()
+                    return Availability.missing(auth_err)
+        finally:
+            self._session_lock.release()
         return self._record_ok(cache_key)
 
     # ------------------------------------------------------------------ MCP session
@@ -730,6 +833,10 @@ class RemoteRecallProvider:
                 init_emb = server_info.get("embedder")
             self._server_embedder = init_emb
             self._init_collection = result.get("collection")
+            init_auth = result.get("authority_head")
+            if init_auth is None and isinstance(server_info, Mapping):
+                init_auth = server_info.get("authority_head")
+            self._init_authority_head = init_auth
 
             remaining = deadline - time.monotonic()
             if remaining <= 0:
@@ -763,7 +870,7 @@ class RemoteRecallProvider:
 
     def _call_qmd_query_locked(
         self, query: str, *, cap: int, deadline: float
-    ) -> tuple[dict[str, Any], Any, Any]:
+    ) -> tuple[dict[str, Any], Any, Any, Any]:
         if self._http is None:
             raise RemoteTransportError("unreachable")
         arguments = {
@@ -780,7 +887,7 @@ class RemoteRecallProvider:
                 raise RemoteTransportError("timeout")
             if not self._mcp_initialized:
                 self._ensure_mcp_session_locked(timeout_seconds=remaining)
-            if (
+            if is_forbidden_collection(self._init_collection) or (
                 self.settings.verify_embedder
                 and self._server_embedder is not None
                 and self.local_identity is not None
@@ -789,8 +896,9 @@ class RemoteRecallProvider:
             ):
                 server_emb = self._server_embedder
                 init_col = self._init_collection
+                init_auth = self._init_authority_head
                 self._clear_mcp_session_locked()
-                return {}, server_emb, init_col
+                return {}, server_emb, init_col, init_auth
 
             remaining = deadline - time.monotonic()
             if remaining <= 0:
@@ -832,7 +940,12 @@ class RemoteRecallProvider:
             result = _decode_mcp_result(resp, req_id)
             if result.get("isError") is True:
                 raise RemoteTransportError("upstream_error")
-            return result, self._server_embedder, self._init_collection
+            return (
+                result,
+                self._server_embedder,
+                self._init_collection,
+                self._init_authority_head,
+            )
         raise RemoteTransportError("unreachable")  # pragma: no cover
 
     # ------------------------------------------------------------------ search
@@ -944,7 +1057,14 @@ class RemoteRecallProvider:
         if meta_err is not None:
             raise _unavailable(meta_err)
 
+        errors = payload.get("errors")
+        if isinstance(errors, Sequence) and not isinstance(errors, (str, bytes, bytearray)):
+            if "index_stale" in errors:
+                raise _unavailable(self._fail_code("index_stale"))
+
         results = payload.get("results")
+        if payload.get("degraded") is True and not results:
+            raise _unavailable(self._fail_code("upstream_error"))
         if not isinstance(results, list):
             raise _unavailable(self._fail_code("bad_response"))
 
@@ -960,56 +1080,82 @@ class RemoteRecallProvider:
         if self._http is None:
             raise _unavailable(self._fail_code("unreachable"))
 
-        with self._session_lock:
+        rem_lock = deadline - time.monotonic()
+        if rem_lock <= 0 or not self._session_lock.acquire(timeout=rem_lock):
+            raise _unavailable(self._fail_code("timeout"))
+
+        transport_err_code: str | None = None
+        result: dict[str, Any] = {}
+        server_embedder: Any = None
+        init_collection: Any = None
+        init_authority_head: Any = None
+        try:
             try:
-                result, server_embedder, init_collection = self._call_qmd_query_locked(
-                    query, cap=cap, deadline=deadline
+                result, server_embedder, init_collection, init_authority_head = (
+                    self._call_qmd_query_locked(query, cap=cap, deadline=deadline)
                 )
             except RemoteTransportError as exc:
-                raise _unavailable(self._fail_code(_safe_code(exc.code))) from None
+                self._clear_mcp_session_locked()
+                transport_err_code = _safe_code(exc.code)
+            except Exception:
+                self._clear_mcp_session_locked()
+                raise
+        finally:
+            self._session_lock.release()
 
-        if is_forbidden_collection(init_collection):
-            raise _unavailable(self._fail_code("forbidden_collection"))
-        if not result:
-            emb_err = self._verify_embedder_metadata(server_embedder)
+        if transport_err_code is not None:
+            raise _unavailable(self._fail_code(transport_err_code)) from None
+
+        try:
+            if is_forbidden_collection(init_collection):
+                raise _unavailable(self._fail_code("forbidden_collection"))
+            if self.settings.expected_authority_head and init_authority_head is not None:
+                init_auth_err = self._verify_authority_head(init_authority_head)
+                if init_auth_err is not None:
+                    raise _unavailable(init_auth_err)
+            if not result:
+                emb_err = self._verify_embedder_metadata(server_embedder)
+                if emb_err is not None:
+                    raise _unavailable(emb_err)
+                raise _unavailable(self._fail_code("bad_response"))
+
+            sc = result.get("structuredContent")
+            if not isinstance(sc, Mapping):
+                raise _unavailable(self._fail_code("bad_response"))
+
+            if is_forbidden_collection(sc.get("collection")) or is_forbidden_collection(
+                result.get("collection")
+            ):
+                raise _unavailable(self._fail_code("forbidden_collection"))
+
+            if "embedder" in sc:
+                remote_emb = sc["embedder"]
+            elif "embedder" in result:
+                remote_emb = result["embedder"]
+            else:
+                remote_emb = server_embedder
+            emb_err = self._verify_embedder_metadata(remote_emb)
             if emb_err is not None:
                 raise _unavailable(emb_err)
-            raise _unavailable(self._fail_code("bad_response"))
 
-        sc = result.get("structuredContent")
-        if not isinstance(sc, Mapping):
-            raise _unavailable(self._fail_code("bad_response"))
+            if self.settings.expected_authority_head:
+                head = (
+                    sc.get("authority_head")
+                    if "authority_head" in sc
+                    else result.get("authority_head")
+                )
+                auth_err = self._verify_authority_head(head)
+                if auth_err is not None:
+                    raise _unavailable(auth_err)
 
-        if is_forbidden_collection(sc.get("collection")) or is_forbidden_collection(
-            result.get("collection")
-        ):
-            raise _unavailable(self._fail_code("forbidden_collection"))
+            self._maybe_update_projection_version(sc, result)
 
-        if "embedder" in sc:
-            remote_emb = sc["embedder"]
-        elif "embedder" in result:
-            remote_emb = result["embedder"]
-        else:
-            remote_emb = server_embedder
-        emb_err = self._verify_embedder_metadata(remote_emb)
-        if emb_err is not None:
-            raise _unavailable(emb_err)
-
-        if self.settings.expected_authority_head:
-            head = (
-                sc.get("authority_head")
-                if "authority_head" in sc
-                else result.get("authority_head")
-            )
-            auth_err = self._verify_authority_head(head)
-            if auth_err is not None:
-                raise _unavailable(auth_err)
-
-        self._maybe_update_projection_version(sc, result)
-
-        rows = sc.get("results")
-        if not isinstance(rows, list):
-            raise _unavailable(self._fail_code("bad_response"))
+            rows = sc.get("results")
+            if not isinstance(rows, list):
+                raise _unavailable(self._fail_code("bad_response"))
+        except ProviderUnavailable:
+            self._clear_mcp_session(timeout=max(0.0, deadline - time.monotonic()))
+            raise
 
         out: list[Candidate] = []
         seen: set[tuple[str, str]] = set()
@@ -1035,15 +1181,14 @@ class RemoteRecallProvider:
             if has_file and rel_path is None:
                 continue
 
-            explicit_id = row.get("memory_id")
-            if isinstance(explicit_id, str) and explicit_id:
-                if not MEMORY_ID_RE.fullmatch(explicit_id):
-                    continue
-                ref, ref_kind = explicit_id, "memory_id"
-            elif rel_path is not None:
-                ref, ref_kind = rel_path, "path"
-            else:
+            ref_pair = _resolve_ref(
+                configured_ref_kind=self.settings.ref_kind,
+                raw_id=row.get("memory_id"),
+                rel_path=rel_path,
+            )
+            if ref_pair is None:
                 continue
+            ref, ref_kind = ref_pair
 
             key = (ref_kind, ref)
             if key in seen:
@@ -1052,7 +1197,7 @@ class RemoteRecallProvider:
             out.append(
                 Candidate(
                     ref=ref,
-                    ref_kind=ref_kind,  # type: ignore[arg-type]
+                    ref_kind=ref_kind,
                     score=score,
                     provider=self.name,
                     rank=len(out) + 1,
@@ -1106,18 +1251,17 @@ class RemoteRecallProvider:
 
         if resp.get("ok") is not True:
             raw_err = resp.get("error")
-            code_val: Any = (
-                raw_err.get("code")
-                if isinstance(raw_err, Mapping)
-                else raw_err
-                if isinstance(raw_err, str)
-                else resp.get("reason") or resp.get("code")
-            )
-            code = (
-                code_val
-                if isinstance(code_val, str) and _REASON_CODE_RE.fullmatch(code_val)
-                else "upstream_error"
-            )
+            err_field = raw_err.get("code") if isinstance(raw_err, Mapping) else raw_err
+            code = "upstream_error"
+            for candidate in (
+                resp.get("error_code"),
+                err_field,
+                resp.get("reason"),
+                resp.get("code"),
+            ):
+                if isinstance(candidate, str) and _REASON_CODE_RE.fullmatch(candidate):
+                    code = candidate
+                    break
             raise _unavailable(self._fail_code(code))
 
         remote_emb: Any = resp.get("embedder")
@@ -1157,6 +1301,12 @@ class RemoteRecallProvider:
                 continue
             if _row_forbidden(row):
                 continue
+            row_col = row.get("collection")
+            if row_col is not None and (
+                not isinstance(row_col, str)
+                or (self.settings.collection and row_col != self.settings.collection)
+            ):
+                continue
             if not _row_admitted(row, tenant=tenant, clearance=self.settings.clearance):
                 continue
             score = _finite_score(row.get("score"))
@@ -1174,7 +1324,7 @@ class RemoteRecallProvider:
             out.append(
                 Candidate(
                     ref=ref,
-                    ref_kind=ref_kind,  # type: ignore[arg-type]
+                    ref_kind=ref_kind,
                     score=score,
                     provider=self.name,
                     rank=len(out) + 1,
@@ -1185,18 +1335,22 @@ class RemoteRecallProvider:
                 break
         return out
 
-    def _extract_ref(self, row: Mapping[str, Any]) -> tuple[str, str] | None:
+    def _extract_ref(
+        self, row: Mapping[str, Any]
+    ) -> tuple[str, Literal["memory_id", "path"]] | None:
         raw_id = row.get("memory_id") if row.get("memory_id") is not None else row.get("id")
-        if raw_id is not None and raw_id != "":
-            if not isinstance(raw_id, str) or not MEMORY_ID_RE.fullmatch(raw_id):
-                return None
-            return raw_id, "memory_id"
-
         raw_path = row.get("path") if row.get("path") is not None else row.get("file")
-        rel = _safe_relative_path(raw_path, collection=self.settings.collection)
-        if rel is None:
-            return None
-        return rel, "path"
+        rel_path = (
+            _safe_relative_path(raw_path, collection=self.settings.collection)
+            if self.settings.ref_kind == "path"
+            or (self.settings.ref_kind == "auto" and (raw_id is None or raw_id == ""))
+            else None
+        )
+        return _resolve_ref(
+            configured_ref_kind=self.settings.ref_kind,
+            raw_id=raw_id,
+            rel_path=rel_path,
+        )
 
 
 def factory(settings: Mapping[str, Any] | None = None) -> RemoteRecallProvider:

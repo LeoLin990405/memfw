@@ -16,6 +16,7 @@ import http.client
 import json
 import math
 import os
+import re
 import signal
 import socket
 import ssl
@@ -50,6 +51,8 @@ PROXY_ENV_VARS: tuple[str, ...] = (
 )
 
 _IDEMPOTENT_METHODS = frozenset({"GET", "HEAD", "OPTIONS", "PUT", "DELETE"})
+_HEADER_NAME_RE = re.compile(r"[!#$%&'*+\-.^_`|~0-9A-Za-z]+")
+_SECRET_HEADER_NAMES = frozenset({"x-memfw-token", "authorization"})
 _SUBPROCESS_SAFE_ERROR_CODES = frozenset(
     {
         "unauthorized",
@@ -108,12 +111,22 @@ def _active_socket(
     return None
 
 
+def _is_valid_header_name(name: object) -> bool:
+    return isinstance(name, str) and bool(name) and _HEADER_NAME_RE.fullmatch(name) is not None
+
+
+def _is_valid_header_value(value: object) -> bool:
+    if not isinstance(value, str):
+        return False
+    return all(32 <= ord(ch) <= 255 and ord(ch) != 127 for ch in value)
+
+
 def _build_request_headers(headers: Mapping[str, str] | None) -> dict[str, str]:
     out: dict[str, str] = {}
     if headers:
         for key, value in headers.items():
-            out[str(key)] = str(value)
-    if not any(key.lower() == "connection" for key in out):
+            out[key] = value
+    if not any(isinstance(key, str) and key.lower() == "connection" for key in out):
         out["Connection"] = "keep-alive"
     return out
 
@@ -254,8 +267,19 @@ class PersistentHttpTransport:
         if conn is not None:
             try:
                 conn.close()
-            except OSError:
+            except (OSError, ValueError):
                 pass
+
+    def _validate_headers_locked(self, headers: Mapping[str, str]) -> None:
+        for key, value in headers.items():
+            if not _is_valid_header_name(key) or not _is_valid_header_value(value):
+                self._close_conn_locked()
+                code = (
+                    "unauthorized"
+                    if isinstance(key, str) and key.lower() in _SECRET_HEADER_NAMES
+                    else "bad_request"
+                )
+                raise RemoteTransportError(code) from None
 
     def close(self) -> None:
         """Safely close and clear any cached persistent connection."""
@@ -348,7 +372,10 @@ class PersistentHttpTransport:
     ) -> HttpResponse:
         rem = deadline - time.monotonic()
         if rem <= 0:
+            self._close_conn_locked()
             raise RemoteTransportError("timeout")
+
+        self._validate_headers_locked(headers)
 
         timed_out = threading.Event()
         state_lock = threading.Lock()
@@ -393,6 +420,7 @@ class PersistentHttpTransport:
                     state["conn"] = conn
                     state["sock"] = conn.sock
 
+                value_error_code: str | None = None
                 try:
                     if conn.sock is None:
                         conn.connect()
@@ -423,14 +451,13 @@ class PersistentHttpTransport:
                     raise _map_transport_exception(exc, timed_out=timed_out.is_set()) from None
                 except ValueError:
                     self._close_conn_locked()
-                    if timed_out.is_set():
-                        raise RemoteTransportError("timeout") from None
-                    raise
-
-                with state_lock:
-                    state["sock"] = _active_socket(conn, resp) or state["sock"]
+                    value_error_code = "timeout" if timed_out.is_set() else "bad_request"
+                if value_error_code is not None:
+                    raise RemoteTransportError(value_error_code) from None
 
                 try:
+                    with state_lock:
+                        state["sock"] = _active_socket(conn, resp) or state["sock"]
                     resp_obj = self._read_checked_response(
                         resp,
                         conn,
@@ -441,12 +468,18 @@ class PersistentHttpTransport:
                         allow_client_error=allow_client_error,
                     )
                 except BaseException:
-                    resp.close()
+                    try:
+                        resp.close()
+                    except (OSError, ValueError):
+                        pass
                     self._close_conn_locked()
                     raise
 
                 will_close = bool(resp.will_close)
-                resp.close()
+                try:
+                    resp.close()
+                except (OSError, ValueError):
+                    will_close = True
                 if will_close:
                     self._close_conn_locked()
 
