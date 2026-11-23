@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import sqlite3
 import sys
+import threading
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
@@ -215,3 +216,79 @@ def test_default_off_never_reads_catalog_and_preserves_legacy_refs(
 
     assert _refs(provider) == ["deleted", "kept"]
     assert client.calls == 1
+
+
+def test_concurrent_searches_keep_independent_catalog_snapshots(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    provider, client = _provider(tmp_path)
+    _enable(monkeypatch, _database(tmp_path))
+    a_calling = threading.Event()
+    b_admission = threading.Event()
+    allow_a = threading.Event()
+    allow_b = threading.Event()
+    real_admission = provider_module._catalog_admission
+    real_call_tool = client.call_tool
+
+    def controlled_admission(tenant: str) -> Any:
+        if threading.current_thread().name == "search-b":
+            b_admission.set()
+            assert allow_b.wait(5)
+        return real_admission(tenant)
+
+    def controlled_call_tool(
+        name: str, arguments: dict[str, Any], *, deadline: float
+    ) -> dict[str, Any]:
+        if threading.current_thread().name == "search-a":
+            a_calling.set()
+            assert allow_a.wait(5)
+        return real_call_tool(name, arguments, deadline=deadline)
+
+    monkeypatch.setattr(provider_module, "_catalog_admission", controlled_admission)
+    monkeypatch.setattr(client, "call_tool", controlled_call_tool)
+    results: dict[str, list[str]] = {}
+    contexts: dict[str, Any] = {}
+    errors: list[Exception] = []
+
+    def run(name: str) -> None:
+        try:
+            results[name] = _refs(provider)
+        except Exception as exc:
+            errors.append(exc)
+        finally:
+            contexts[name] = provider._catalog.get()
+
+    first = threading.Thread(name="search-a", target=run, args=("a",))
+    second = threading.Thread(name="search-b", target=run, args=("b",))
+    first.start()
+    try:
+        assert a_calling.wait(5)
+        second.start()
+        assert b_admission.wait(5)
+    finally:
+        allow_a.set()
+        allow_b.set()
+    first.join(5)
+    second.join(5)
+
+    assert not first.is_alive() and not second.is_alive()
+    assert not errors, errors
+    assert results == {"a": ["kept"], "b": ["kept"]}
+    assert contexts == {"a": None, "b": None}
+
+
+def test_catalog_context_is_reset_after_transport_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    provider, client = _provider(tmp_path)
+    _enable(monkeypatch, _database(tmp_path))
+
+    def fail_call_tool(name: str, arguments: dict[str, Any], *, deadline: float) -> dict[str, Any]:
+        del name, arguments, deadline
+        raise RuntimeError("synthetic transport failure")
+
+    monkeypatch.setattr(client, "call_tool", fail_call_tool)
+
+    with pytest.raises(RuntimeError, match="synthetic transport failure"):
+        _refs(provider)
+    assert provider._catalog.get() is None

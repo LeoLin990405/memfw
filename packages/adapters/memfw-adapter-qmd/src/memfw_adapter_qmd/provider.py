@@ -54,6 +54,7 @@ import stat
 import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from importlib import import_module
@@ -628,7 +629,9 @@ class QmdMemoryProvider(_QmdProvider):
         self._manifest = _ManifestCache(settings.manifest)
         self._clock = clock
         self._view: _ManifestView | None = None
-        self._catalog: _CatalogAdmission | None = None
+        self._catalog: ContextVar[_CatalogAdmission | None] = ContextVar(
+            "qmd_catalog_admission", default=None
+        )
 
     def _current(self) -> tuple[_ManifestView | None, str]:
         view, error = self._manifest.get()
@@ -666,10 +669,10 @@ class QmdMemoryProvider(_QmdProvider):
     ) -> Sequence[Candidate]:
         """Apply the same active-tombstone snapshot to every row in this search."""
 
-        self._catalog = None
+        catalog = None
         if os.environ.get("MEMFW_CATALOG_ADMIT_QMD") == "1" and query.strip() and limit >= 1:
             try:
-                self._catalog = _catalog_admission(tenant)
+                catalog = _catalog_admission(tenant)
             except (
                 ImportError,
                 OSError,
@@ -681,7 +684,11 @@ class QmdMemoryProvider(_QmdProvider):
                 sqlite3.Error,
             ):
                 raise ProviderUnavailable("catalog_admission_unavailable") from None
-        return super().search(query, limit=limit, budget=budget, tenant=tenant, as_of=as_of)
+        token = self._catalog.set(catalog)
+        try:
+            return super().search(query, limit=limit, budget=budget, tenant=tenant, as_of=as_of)
+        finally:
+            self._catalog.reset(token)
 
     def _map(self, row: _Row, *, tenant: str) -> tuple[str, str] | None:
         view = self._view
@@ -697,7 +704,7 @@ class QmdMemoryProvider(_QmdProvider):
             return None
         if entry.valid_until is not None and entry.valid_until <= self._clock():
             return None  # expired, or an unparsable valid_until
-        catalog = self._catalog
+        catalog = self._catalog.get()
         if catalog is not None:
             try:
                 obj = catalog.contract.ObjectRecord(
