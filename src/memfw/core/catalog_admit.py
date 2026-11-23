@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sqlite3
 from datetime import datetime
 from importlib import import_module
 from pathlib import Path
@@ -9,7 +10,7 @@ from typing import Any
 
 from memfw_catalog_contract import AdmissionProfile, ObjectRecord, Tombstone
 
-from .core.models import MemoryDocument
+from .models import MemoryDocument
 
 
 def object_record_from_document(
@@ -56,20 +57,45 @@ def object_record_from_metadata(
     metadata: dict[str, Any],
     *,
     legacy_privacy: str = "",
+    effective_privacy: str | None = None,
     tombstone: Tombstone | None = None,
     join_status: str = "ok",
 ) -> ObjectRecord:
-    """The same mapping for the stdlib readonly index's metadata dictionaries."""
+    """Map readonly metadata, using its resolved MM0 privacy when supplied.
 
-    tags = metadata.get("tags")
+    ``effective_privacy`` already includes missing/empty ``privacy`` handling,
+    the vault legacy default and every privacy/sensitivity label. In that mode
+    the raw labels must not be interpreted a second time by the contract.
+    """
+
+    raw_tags = metadata.get("tags")
+    tags = tuple(raw_tags) if isinstance(raw_tags, list) else ()
+    resolved = effective_privacy is not None
+    if resolved:
+        tags = tuple(
+            tag
+            for tag in tags
+            if not isinstance(tag, str)
+            or not tag.lower().startswith(("privacy:", "sensitivity:"))
+        )
     return ObjectRecord(
         ref=f"mem:{memory_id}",
         kind="memory",
         tenant=str(metadata.get("tenant") or ""),
         source=str(metadata.get("source") or ""),
-        privacy=metadata.get("privacy") if metadata.get("privacy") is not None else legacy_privacy,
-        sensitivity_private=bool(metadata.get("sensitivity_private", False)),
-        sensitivity_class=metadata.get("sensitivity_class"),
+        privacy=(
+            effective_privacy
+            if resolved
+            else (
+                metadata.get("privacy")
+                if metadata.get("privacy") is not None
+                else legacy_privacy
+            )
+        ),
+        sensitivity_private=(
+            False if resolved else bool(metadata.get("sensitivity_private", False))
+        ),
+        sensitivity_class=None if resolved else metadata.get("sensitivity_class"),
         status=metadata.get("status", "unconfirmed"),
         lifecycle=metadata.get("lifecycle"),
         superseded_by=metadata.get("superseded_by"),
@@ -84,7 +110,7 @@ def object_record_from_metadata(
         lifecycle_join=metadata.get("lifecycle_join", ""),
         meta_valid_to=metadata.get("meta_valid_to"),
         join_status=join_status,
-        tags=tuple(tags) if isinstance(tags, list) else (),
+        tags=tags,
         type=metadata.get("type"),
         epistemic=metadata.get("epistemic"),
         causal=metadata.get("causal"),
@@ -92,10 +118,35 @@ def object_record_from_metadata(
     )
 
 
+def active_tombstones(database: str | Path) -> dict[str, Tombstone]:
+    """Read the catalog's active tombstones without opening a writable database.
+
+    The catalog stores only active markers in ``tombstones``. Multiple historical
+    rows for one ref collapse to the newest valid marker; any read or validation
+    error is propagated so the caller can fail closed.
+    """
+
+    uri = Path(database).expanduser().resolve().as_uri() + "?mode=ro"
+    connection = sqlite3.connect(uri, uri=True, timeout=5)
+    try:
+        connection.execute("PRAGMA query_only=ON")
+        rows = connection.execute("SELECT ref, reason, time FROM tombstones").fetchall()
+    finally:
+        connection.close()
+    latest: dict[str, Tombstone] = {}
+    for ref, reason, stamp in rows:
+        marker = Tombstone(ref=ref, reason=reason, time=stamp)
+        key = str(marker.ref)
+        previous = latest.get(key)
+        if previous is None or marker.time >= previous.time:
+            latest[key] = marker
+    return latest
+
+
 def compat_profile(
     *,
     tenant: str,
-    clearance: frozenset[str],
+    clearance: frozenset[str] | None,
     as_of: datetime | None = None,
     include_history: bool = False,
     check_privacy: bool = False,
@@ -126,3 +177,10 @@ def vault_content_head(root: Path) -> str:
         if path.is_file()
     ]
     return str(contract.authority_content_head(files, "unavailable"))
+
+
+def registered_projection_health(database: str | Path) -> list[dict[str, Any]]:
+    """Load registered projection health without coupling the runtime to the catalog package."""
+
+    registration = import_module("memfw_catalog.registration")
+    return list(registration.retrieval_health(database))

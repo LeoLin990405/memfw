@@ -387,6 +387,71 @@ def document_payload(
     }
 
 
+def _catalog_admission_enabled() -> bool:
+    return os.environ.get("MEMFW_CATALOG_ADMIT_FTS") == "1"
+
+
+def _load_catalog_tombstones() -> dict[str, Any]:
+    database = os.environ.get("MEMFW_CATALOG_DB")
+    if not database:
+        return {}
+    from ..core.catalog_admit import active_tombstones
+
+    return active_tombstones(database)
+
+
+def _catalog_admit_document(
+    root: Path,
+    identifier: str,
+    *,
+    tenant: str,
+    clearance: frozenset[str] | None,
+    legacy_privacy: str,
+    tombstones: dict[str, Any],
+) -> bool:
+    """Admit one authoritative Markdown document through catalog-v1.
+
+    The opt-in path never turns a missing or malformed file into empty metadata:
+    absence, decoding failures and unreadable frontmatter are all rejected. The
+    effective MM0 privacy is resolved before constructing the contract record so
+    legacy defaults and strict ``privacy:*`` labels retain their old meaning.
+    """
+
+    if not identifier or "/" in identifier or ".." in identifier or "\\" in identifier:
+        return False
+    try:
+        text = (root / "memories" / f"{identifier}.md").read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return False
+    if not header_is_mapping(text):
+        return False
+    try:
+        metadata = fold_temporal_aliases(_metadata_from_text(text), strict=False)
+        privacy = metadata_privacy(text, metadata, legacy_privacy)
+        from memfw_catalog_contract import admit
+
+        from ..core.catalog_admit import compat_profile, object_record_from_metadata
+
+        verdict = admit(
+            object_record_from_metadata(
+                identifier,
+                metadata,
+                legacy_privacy=legacy_privacy,
+                effective_privacy=privacy,
+                tombstone=tombstones.get(f"mem:{identifier}"),
+            ),
+            compat_profile(
+                tenant=tenant,
+                clearance=clearance,
+                include_history=True,
+                check_privacy=clearance is not None,
+            ),
+        )
+    except (ImportError, TypeError, ValueError, UnicodeError, OverflowError):
+        return False
+    return verdict.kept
+
+
 def _legacy_visible_related(
     root: Path,
     related: list[str],
@@ -395,38 +460,36 @@ def _legacy_visible_related(
     clearance: frozenset[str] | None,
     legacy_privacy: str,
     cache: dict[str, bool] | None = None,
+    tombstones: dict[str, Any] | None = None,
 ) -> list[str]:
     """``related`` ids a caller with ``clearance`` may learn about (MM0).
 
-    No clearance returns the list unchanged. Otherwise an id is kept only
-    when it names a memory of ``tenant`` that the clearance admits; a missing
-    or unreadable target is dropped too, so a withheld id is never listed.
+    The default is the unchanged legacy path. With catalog admission enabled,
+    every target must be readable and admitted, even when no privacy clearance
+    was requested; a configured catalog read failure withholds the whole list.
     """
 
-    if clearance is None:
+    catalog_enabled = _catalog_admission_enabled()
+    if not catalog_enabled and clearance is None:
         return related
+    if catalog_enabled and tombstones is None:
+        try:
+            tombstones = _load_catalog_tombstones()
+        except (ImportError, OSError, sqlite3.Error, TypeError, ValueError, UnicodeError):
+            return []
     seen = cache if cache is not None else {}
     kept: list[str] = []
     for identifier in related:
         if identifier not in seen:
-            if os.environ.get("MEMFW_CATALOG_ADMIT_FTS") == "1":
-                from memfw_catalog_contract import admit
-
-                from ..catalog_admit import compat_profile, object_record_from_metadata
-
-                metadata = read_metadata(root / "memories" / f"{identifier}.md")
-                verdict = admit(
-                    object_record_from_metadata(
-                        identifier, metadata, legacy_privacy=legacy_privacy
-                    ),
-                    compat_profile(
-                        tenant=tenant,
-                        clearance=clearance,
-                        include_history=True,
-                        check_privacy=True,
-                    ),
+            if catalog_enabled:
+                seen[identifier] = _catalog_admit_document(
+                    root,
+                    identifier,
+                    tenant=tenant,
+                    clearance=clearance,
+                    legacy_privacy=legacy_privacy,
+                    tombstones=tombstones or {},
                 )
-                seen[identifier] = verdict.kept
             else:
                 payload = document_payload(root, identifier, legacy_privacy=legacy_privacy)
                 seen[identifier] = (
@@ -749,6 +812,7 @@ def _alias_expansion(
     clearance: frozenset[str] | None = None,
     legacy_privacy: str | None = None,
     related_cache: dict[str, bool] | None = None,
+    tombstones: dict[str, Any] | None = None,
 ) -> tuple[list[dict[str, Any]], str | None]:
     """Fuse alias hits into ``results``. No ``concepts/`` directory costs one stat.
 
@@ -780,13 +844,27 @@ def _alias_expansion(
         sys.stderr.write(f"memfw alias expansion failed: {exc}\n")
         del results[limit:]
         return [], "alias expansion unavailable: a concept file is invalid"
+    catalog_enabled = _catalog_admission_enabled()
     alias_rows: list[dict[str, Any]] = []
     for memory_id, why in hits:
         payload = document_payload(base, memory_id, legacy_privacy=legacy_privacy)
-        if payload is None or payload["tenant"] != tenant:
+        if payload is None:
             continue
-        if not read_path.admits(clearance, payload["privacy"]):
-            continue
+        if catalog_enabled:
+            if not _catalog_admit_document(
+                base,
+                memory_id,
+                tenant=tenant,
+                clearance=clearance,
+                legacy_privacy=legacy_privacy or vault_legacy_privacy(base),
+                tombstones=tombstones or {},
+            ):
+                continue
+        else:
+            if payload["tenant"] != tenant:
+                continue
+            if not read_path.admits(clearance, payload["privacy"]):
+                continue
         meta = read_metadata(base / "memories" / f"{memory_id}.md")
         if source and str(meta.get("source") or "") != source:
             continue
@@ -805,6 +883,7 @@ def _alias_expansion(
                 clearance=clearance,
                 legacy_privacy=legacy_privacy or vault_legacy_privacy(base),
                 cache=related_cache,
+                tombstones=tombstones,
             ),
             "valid_from": optional_text(payload["valid_from"]),
             "valid_to": optional_text(payload["valid_to"]),
@@ -882,6 +961,19 @@ def search_vault(
         raise bad_request("include_history must be a boolean")
     cleared = checked_clearance(clearance)
     legacy_privacy = vault_legacy_privacy(base)
+    catalog_enabled = _catalog_admission_enabled()
+    tombstones: dict[str, Any] = {}
+    if catalog_enabled:
+        try:
+            tombstones = _load_catalog_tombstones()
+        except (ImportError, OSError, sqlite3.Error, TypeError, ValueError, UnicodeError):
+            return {
+                "contract": CONTRACT,
+                "mode": "fts",
+                "degraded": True,
+                "errors": ["catalog_admission_unavailable"],
+                "results": [],
+            }
 
     connection = _connect_index(base)
     try:
@@ -927,10 +1019,21 @@ def search_vault(
                 payload = document_payload(base, str(row["id"]), legacy_privacy=legacy_privacy)
                 if payload is None:
                     continue
-                if payload["tenant"] != tenant:
-                    continue
-                if not read_path.admits(cleared, payload["privacy"]):
-                    continue
+                if catalog_enabled:
+                    if not _catalog_admit_document(
+                        base,
+                        str(row["id"]),
+                        tenant=tenant,
+                        clearance=cleared,
+                        legacy_privacy=legacy_privacy,
+                        tombstones=tombstones,
+                    ):
+                        continue
+                else:
+                    if payload["tenant"] != tenant:
+                        continue
+                    if not read_path.admits(cleared, payload["privacy"]):
+                        continue
                 matched.append(row)
                 payloads.append(payload)
                 if len(matched) >= pool:
@@ -967,6 +1070,7 @@ def search_vault(
                 clearance=cleared,
                 legacy_privacy=legacy_privacy,
                 cache=related_cache,
+                tombstones=tombstones,
             ),
             "valid_from": optional_text(payload["valid_from"]),
             "valid_to": optional_text(payload["valid_to"]),
@@ -997,6 +1101,7 @@ def search_vault(
         clearance=cleared,
         legacy_privacy=legacy_privacy,
         related_cache=related_cache,
+        tombstones=tombstones,
     )
     errors: list[str] = []
     if term_note:
