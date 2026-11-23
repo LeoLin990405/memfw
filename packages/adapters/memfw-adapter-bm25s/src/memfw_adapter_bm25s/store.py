@@ -174,9 +174,106 @@ class Corpus:
     skipped: dict[str, int] = field(default_factory=dict)
 
 
+def _front_bool(value: object) -> object:
+    """Convert the reference reader's scalar booleans; leave bad values fail-closed."""
+
+    if isinstance(value, str):
+        normalized = value.strip().lower()
+        if normalized in {"", "0", "false", "no"}:
+            return False
+        if normalized in {"1", "true", "yes"}:
+            return True
+    return value
+
+
+def _catalog_values(memory_id: str, memory: MemoryFile) -> dict[str, object]:
+    """Map L0 front matter without applying any privacy policy in the adapter."""
+
+    front = memory.front
+    sensitivity = front.get("sensitivity")
+    sensitivity_values = sensitivity if isinstance(sensitivity, list) else [sensitivity]
+    sensitivity_private = any(
+        isinstance(value, str) and value.strip().lower() == "private"
+        for value in sensitivity_values
+    )
+    sensitivity_class = front.get("sensitivity_class")
+    if sensitivity_class is None and not sensitivity_private:
+        sensitivity_class = sensitivity
+    return {
+        "ref": f"mem:{memory_id}",
+        "kind": "memory",
+        "content_hash": hashlib.sha256(memory.raw).hexdigest(),
+        "tenant": memory.text("tenant"),
+        "source": memory.text("source"),
+        "privacy": front.get("privacy"),
+        "sensitivity_private": sensitivity_private,
+        "sensitivity_class": sensitivity_class,
+        "status": front.get("status", "unconfirmed"),
+        "lifecycle": front.get("lifecycle"),
+        "superseded_by": front.get("superseded_by"),
+        "valid_from": front.get("valid_from"),
+        "valid_to": front.get("valid_to"),
+        "valid_until": front.get("valid_until"),
+        "created_at": front.get("created_at"),
+        "tier": front.get("tier", "hot"),
+        "is_stub": _front_bool(front.get("is_stub", False)),
+        "layer": front.get("layer", "current"),
+        "version": memory.version(),
+        "lifecycle_join": front.get("lifecycle_join", ""),
+        "meta_valid_to": front.get("meta_valid_to"),
+        # Direct L0 memories have no separate manifest join to fail.
+        "join_status": front.get("join_status", "ok"),
+        "tags": tuple(memory.tags()),
+        "type": front.get("type"),
+        "epistemic": front.get("epistemic"),
+        "causal": front.get("causal"),
+    }
+
+
+def _read_corpus_catalog(vault: Path, clearance: frozenset[str]) -> Corpus:
+    """Build the off-host corpus using only catalogue projection admission."""
+
+    import memfw_catalog_contract as catalog
+
+    skip_privacy = tuple(
+        sorted({"public", "shared", "local-private", "unknown"} - set(clearance))
+    )
+    profile = catalog.AdmissionProfile(
+        name="projection",
+        stage="build",
+        skip_privacy=skip_privacy,
+        off_host=True,
+    )
+    ids: list[str] = []
+    tenants: list[str] = []
+    tokens: list[list[str]] = []
+    skipped = {"unreadable": 0, "privacy": 0}
+    for memory_id, memory in iter_memories(vault):
+        if memory is None:
+            skipped["unreadable"] += 1
+            continue
+        values = _catalog_values(memory_id, memory)
+        try:
+            obj: object = catalog.ObjectRecord(**values)  # type: ignore[arg-type]
+        except (TypeError, ValueError, UnicodeError, OverflowError):
+            # Let the contract return its fail-closed missing_meta verdict.
+            obj = values
+        verdict = catalog.admit(obj, profile)  # type: ignore[arg-type]
+        if not verdict.kept:
+            reason = verdict.reason or "unknown"
+            skipped[reason] = skipped.get(reason, 0) + 1
+            continue
+        ids.append(memory_id)
+        tenants.append(memory.text("tenant"))
+        tokens.append(hashed(tokenize(f"{memory.text('title')}\n{memory.body}")))
+    return Corpus(tuple(ids), tuple(tenants), tuple(tokens), skipped)
+
+
 def read_corpus(vault: Path, clearance: frozenset[str]) -> Corpus:
     """Every readable memory the clearance admits (title + body), in id order."""
 
+    if os.environ.get("MEMFW_CATALOG_ADMIT_BM25S") == "1":
+        return _read_corpus_catalog(vault, clearance)
     legacy = legacy_privacy(vault)
     ids: list[str] = []
     tenants: list[str] = []
