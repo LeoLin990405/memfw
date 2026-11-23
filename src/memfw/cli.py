@@ -1087,7 +1087,11 @@ def candidates_expire(
 def candidates_review(
     root: Annotated[Path, typer.Option("--root", "-r")] = Path("."),
     action: Annotated[
-        str, typer.Option("--action", help="list | prepare-ticket | approve | reject")
+        str,
+        typer.Option(
+            "--action",
+            help="list | prepare-ticket | approve | reject | check-signer-isolation",
+        ),
     ] = "list",
     target_action: Annotated[
         str,
@@ -1120,24 +1124,33 @@ def candidates_review(
 ) -> None:
     """List or human-review staged candidates (never grants authority)."""
     import os
+    from collections.abc import Mapping
 
     from .meta import (
         HumanApprovalRequiredError,
         SourceContext,
         StagingError,
+        audit_signer_key_isolation,
         batch_review_candidates,
         build_approval_ticket_payload,
         list_batch_candidates,
         plan_batch_review_candidates,
         resolve_review_allowed_signers,
+        resolve_signer_isolation_warn_enabled,
         verify_ssh_approval_signature,
     )
 
     normalized_action = action.strip().lower()
-    if normalized_action not in ("list", "prepare-ticket", "approve", "reject"):
+    if normalized_action not in (
+        "list",
+        "prepare-ticket",
+        "approve",
+        "reject",
+        "check-signer-isolation",
+    ):
         typer.echo(
             f"error: unsupported --action {action!r}; "
-            "expected list, prepare-ticket, approve, or reject",
+            "expected list, prepare-ticket, approve, reject, or check-signer-isolation",
             err=True,
         )
         raise typer.Exit(code=2)
@@ -1206,6 +1219,16 @@ def candidates_review(
             typer.echo(f"error: {exc}", err=True)
             raise typer.Exit(code=2) from exc
         typer.echo(payload_bytes.decode("utf-8"), nl=False)
+        return
+
+    if normalized_action == "check-signer-isolation":
+        try:
+            repository = _repo(root)
+            report = audit_signer_key_isolation(repository.root, check_ssh_agent=True)
+        except (StagingError, MemfwError, ValueError, OSError) as exc:
+            typer.echo(f"error: {exc}", err=True)
+            raise typer.Exit(code=2) from exc
+        typer.echo(json.dumps(report, ensure_ascii=False, indent=2))
         return
 
     for env_name in ("MEMFW_ACTOR", "FLEET_MEMORY_ACTOR"):
@@ -1281,6 +1304,7 @@ def candidates_review(
         proof_kind = proof["proof_kind"]
         signer_principal = proof["signer_principal"]
         ticket_sha256 = proof["ticket_sha256"]
+        warn_isolation = resolve_signer_isolation_warn_enabled(repository.root)
 
         human_ctx = SourceContext(
             actor="human",
@@ -1316,6 +1340,18 @@ def candidates_review(
         typer.echo(f"error: {exc}", err=True)
         raise typer.Exit(code=2) from exc
     typer.echo(json.dumps(result, ensure_ascii=False, indent=2))
+    if warn_isolation:
+        try:
+            audit_report = audit_signer_key_isolation(repository.root, check_ssh_agent=True)
+            for w in audit_report.get("warnings") or ():
+                if isinstance(w, Mapping):
+                    code = w.get("code", "signer_isolation_warning")
+                    message = w.get("message", "")
+                    typer.echo(f"warning: {code}: {message}", err=True)
+                else:
+                    typer.echo(f"warning: {w}", err=True)
+        except Exception:
+            pass
 
 
 @app.command("memory-related-build")

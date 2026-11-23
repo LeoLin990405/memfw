@@ -1,6 +1,6 @@
-# 记忆写入门禁接线与批量候选审查契约 v1.1 (`write-gate-wiring-v1`, M9)
+# 记忆写入门禁接线与批量候选审查契约 v1.2 (`write-gate-wiring-v1`, M9)
 
-状态：规范（v1.1 安全审查加固）。实现必须遵守本契约，不得反过来改契约迁就代码。
+状态：规范（v1.2：I-1 硬前提 + 可选只读私钥隔离探测 + 上线清单补充；完整继承 v1.0/v1.1 既有规范）。实现必须遵守本契约，不得反过来改契约迁就代码。
 
 本契约定义 **将确定性写入门禁（`memfw.meta.write_gate` / `memfw.meta.staging`）接入 6 条真实写入路径**，以及 **人审唯一权限的批量候选审查、审计留痕与安全应用（`memfw.meta.review_batch` / `candidate-apply`）**。
 
@@ -169,6 +169,15 @@
 2. 当 `vault.yaml` 配有 `runtime.review.allowed_signers` 时：`--approval-sig` 为**强制必填**，仅验证 `ssh-keygen -Y verify` 通过且 `--reviewer` 匹配票据与 signer principal 的签名票据（绝不退化回仅凭 `--confirm-human`）；
 3. 当 `vault.yaml` 未配置 `runtime.review.allowed_signers` 时：**禁掉交互 TTY 后备，任何非只读审批动作（`approve` / `reject`）一律 fail-closed 退出码 `2`（原因码 `allowed_signers_not_configured`）**——即使处于真实 TTY 或伪终端（`pty.openpty()`）也不例外，绝不退化回仅凭 OS 用户名或交互挑战码。
 
+#### 硬前提：签名者私钥对 Agent 进程不可达（I-1，合并与上线硬条件）
+- **为什么仅靠环境变量闸不够**：同 OS UID 下运行的 agent 子进程可随时执行 `unset MEMFW_ACTOR FLEET_MEMORY_ACTOR MEMFW_APP FLEET_MEMORY_APP`（或 `env -u ...`）绕过环境变量拦截；`cli.py` 仅在读取 `runtime.review.allowed_signers` 并经 `verify_ssh_approval_signature` 验签通过后才构造 `SourceContext(actor="human", human_decision=True)`。因此，真正防止伪造审批的密码学锚点仅在于**持有 `runtime.review.allowed_signers` 中某主体的 OpenSSH 私钥**。
+- **必须至少满足一项的硬部署前提（三项全不满足即边界失效）**：
+  - **(a) OS 用户隔离**：签名者私钥位于独立人类 OS 用户目录下，目录权限 `0o700`、私钥文件权限 `0o600`（带口令保护），agent 进程以另一隔离 OS 用户运行，且双方绝不共享 `SSH_AUTH_SOCK`；
+  - **(b) 独立主机 / 无私钥托管**：运行 agent 的主机（如无私钥的独立服务端/生产宿主）只放公钥环 `allowed_signers`，绝不存放任何签名私钥文件，也绝不转发签名者的 `SSH_AUTH_SOCK`（禁用 SSH `-A`，配置强制 `ForwardAgent no`）；
+  - **(c) 硬件 / 生物识别存在性托管**：签名私钥托管于 Apple Secure Enclave（Secretive）、Touch ID SSH Agent 或 FIDO2/U2F 物理安全密钥（`sk-ssh-ed25519@openssh.com` / `sk-ecdsa-sha2-nistp256@openssh.com`），且公钥选项**禁止** `no-touch-required`，确保每次 `ssh-keygen -Y sign` 强制要求物理触碰或 WindowServer 生物识别确认。
+- **违反前提的后果（身份边界完全失效）**：只要运行 agent 的进程可读出无口令私钥，或可通过同一共享已解锁 `SSH_AUTH_SOCK` 静默代签，即可自行运行 `memfw candidates-review --action prepare-ticket` 后调用 `ssh-keygen -Y sign` 伪造批准签名，`cli.py` 随后验签通过并写入 `actor="human"` 审计记录与 `_candidates/approved/`，使整条人工审批边界彻底失效。
+- **进程内只读检查的定位**：任何代码内的只读探针仅为尽力而为的**告警辅助（best-effort warn-only）**，无法穷举任意自定义路径或从密码学上证明私钥不存在，**绝不能替代**上述 OS 用户隔离 / 独立无私钥主机 / 硬件存在性托管的部署硬前提。
+
 ---
 
 ### 4.6 候选应用安全门禁（`candidate-apply`，Important #1）
@@ -186,3 +195,102 @@
    - 当有效写入门禁模式为 `"enforce"` 时，候选文件**必须**严格位于 `_candidates/approved/` 内且具备上述已验证的 `"approve"` 审计记录；位于 `_candidates/<category>/` 尚未审查的候选文件一律拒绝（`candidate_unreviewed`）。
 4. **已有测试兼容边界（`off` / `shadow`）**：
    - 在 `off` / `shadow` 模式下，从未被拒绝/隔离且未篡改、位于 `_candidates/<category>/` 的待审候选仍允许经由人工显式路径调用 `candidate-apply --apply`，以保证既有一期契约回归兼容；一旦开启 `enforce` 或经历过审批队列，必须走 `_candidates/approved/` + `review-audit.jsonl` 闭环。
+
+---
+
+### 4.7 可选只读私钥隔离探测（默认关闭、只告警不拦截，v1.2）
+
+- **Schema**：`signer-isolation-audit/1`。
+- **Python API**（定义于 `memfw.meta.review_batch`，经 `memfw.meta` 导出）：
+  - `resolve_signer_isolation_warn_enabled(vault) -> bool`：
+    - 解析 `<vault>/vault.yaml`（`O_NOFOLLOW` 拒 symlink）的 `runtime.review.warn_signer_isolation`（严格 `bool`，默认 `false`；若存在且非严格布尔值则抛 `ValueError` fail-closed）；
+    - 解析环境变量 `MEMFW_WRITE_GATE_WARN_SIGNER_ISOLATION`（去空白并小写规范化后：未设置 / 空 / `"0"` / `"false"` / `"no"` -> `False`；`"1"` / `"true"` / `"yes"` -> `True`；其余任何未知值抛 `ValueError` fail-closed）；
+    - 仅当显式开启任一开关时返回 `True`。
+  - `audit_signer_key_isolation(vault, *, candidate_key_paths=None, ssh_dir=None, check_ssh_agent=False) -> dict[str, Any]`：
+    - **纯只读、非阻塞、零秘密回显**：全程通过 `O_NOFOLLOW` 与 `stat`/`fstat` 检查路径与权限，不跟随危险符号链接；探测候选私钥文件时**仅读取前 512 字节**以识别 PEM `ENCRYPTED` 标记或 OpenSSH `ciphername == "none"` 明文头；当 `check_ssh_agent=True` 时限时非阻塞调用 `ssh-add -L` 比对暴露密钥；**绝不输出、返回或记录任何私钥字节**；
+    - 返回 `signer-isolation-audit/1` 结构化字典（含 `schema`、`ok`、`warnings` 等字段；`warnings` 为空时 `ok == True`，存在任意告警时 `ok == False`）。
+- **CLI 只读诊断命令**：
+  - `memfw candidates-review -r <vault> --action check-signer-isolation`：执行 `audit_signer_key_isolation(..., check_ssh_agent=True)` 并向 `stdout` 输出 `signer-isolation-audit/1` JSON，退出码恒为 `0`；
+  - 该只读诊断动作**不受 `MEMFW_ACTOR` / `FLEET_MEMORY_ACTOR` / `MEMFW_APP` / `FLEET_MEMORY_APP` 或 `--confirm-human` 拦截**，以便直接在真实 agent 宿主进程环境下运行隔离自检。
+- **默认关闭、逐字节不变**：
+  - `runtime.review.warn_signer_isolation` 默认 `false`（且默认不读/不拦截）；`approve` / `reject` / `list` / `prepare-ticket` 的默认行为与输出完全逐字节不变；
+  - 即使显式开启 `warn_signer_isolation=true` 或 `MEMFW_WRITE_GATE_WARN_SIGNER_ISOLATION=1`，`approve` / `reject` 在检出告警时**仅向 `stderr` 打印告警码**（零私钥内容），**永不阻断、也绝不修改 `stdout` JSON**。
+- **全部 8 个标准告警原因码**：
+  1. `allowed_signers_not_configured`：`vault.yaml` 未配置 `runtime.review.allowed_signers`。
+  2. `allowed_signers_empty`：`allowed_signers` 文件不存在有效签名公钥条目。
+  3. `allowed_signers_writable_by_others`：`allowed_signers` 文件（或关键父目录）存在 group/other 写权限（`mode & 0o022 != 0`）。
+  4. `signer_sk_no_touch_required`：`allowed_signers` 中 `sk-*` 硬件公钥带有 `no-touch-required` 选项。
+  5. `signer_unencrypted_private_key_readable`：发现当前进程可读的未加密私钥（PEM 无 `ENCRYPTED` 或 OpenSSH 头 `ciphername == "none"`）。
+  6. `signer_private_key_readable_by_process`：当前进程可直接读取候选签名者私钥文件。
+  7. `signer_private_key_overly_permissive`：可读私钥文件或其所在 `.ssh` 目录权限过宽（`mode & 0o077 != 0`）。
+  8. `signer_key_exposed_in_ssh_agent`：当前 `SSH_AUTH_SOCK`（经限时 `ssh-add -L`）暴露了与信任公钥环匹配的软件私钥或可静默代签密钥。
+
+---
+
+## 5. 上线检查清单（`shadow` → `enforce` 前必做可执行核对，I-1）
+
+在将任意生产/真实 vault 从 `shadow` 切换至 `enforce` 之前，必须依次完成以下 4 项可执行核对（所有命令示例均使用中性占位符，禁止硬编码个人家目录路径、存储卷路径或个人主机名）：
+
+1. **核对 `vault.yaml` 的 `runtime.review.allowed_signers` 权限与公钥环内容**：
+   - 确认 `<allowed_signers>` 路径无符号链接跳转且位于 `_candidates/` 之外，文件权限为 `0o600` 或 `0o644`（不可被组/其他人写入，且无执行位），仅含授权签名者公钥且**不包含 `no-touch-required`**：
+   ```sh
+   ls -ld <vault>/vault.yaml <allowed_signers>
+   python3 -c 'import os,stat,sys; p=sys.argv[1]; m=stat.S_IMODE(os.lstat(p).st_mode); assert (m & 0o022)==0 and (m & 0o111)==0, oct(m); print(oct(m))' <allowed_signers>
+   ! grep -iE '(^|[[:space:],])no-touch-required([[:space:],]|$)' <allowed_signers>
+   cat <allowed_signers>
+   ```
+
+2. **以实际运行 Agent 的 OS 用户与真实进程环境执行隔离自检**：
+   - 在**实际承载 agent 的 OS 用户、真实环境变量与真实 `SSH_AUTH_SOCK`** 下运行自检，确认返回 `warnings == []` 且 `ok == true`，同时人工交叉确认私钥不可读、无暴露的软件 `ssh-agent` 密钥及多余 `SSH_AUTH_SOCK`：
+   ```sh
+   memfw candidates-review -r <vault> --action check-signer-isolation
+   test ! -r <key_path>
+   ssh-add -L 2>&1 || true
+   env | grep -E '^(SSH_AUTH_SOCK|MEMFW_|FLEET_MEMORY_)' || true
+   ps -ef | grep -E '[s]sh-agent' || true
+   ```
+
+3. **负向对抗演练（必做）**：
+   - 以 agent 进程上下文尝试剥离身份环境变量构造票据，并验证在无真实人类硬签时无法产出有效 `--approval-sig`（`candidates-review --action approve` 必须以退出码 `2` 拒绝）：
+   ```sh
+   tmp_ticket="$(mktemp)"
+   tmp_sig="$(mktemp)"
+   : > "$tmp_sig"
+
+   env -u MEMFW_ACTOR -u FLEET_MEMORY_ACTOR -u MEMFW_APP -u FLEET_MEMORY_APP \
+     memfw candidates-review -r <vault> --action prepare-ticket \
+       --target-action approve --decision-id dec-drill-01 --reviewer <reviewer> \
+       --category remember > "$tmp_ticket"
+
+   rc=0
+   env -u MEMFW_ACTOR -u FLEET_MEMORY_ACTOR -u MEMFW_APP -u FLEET_MEMORY_APP \
+     memfw candidates-review -r <vault> --action approve \
+       --decision-id dec-drill-01 --reviewer <reviewer> --category remember \
+       --confirm-human || rc=$?
+   test "$rc" -eq 2
+
+   rc=0
+   env -u MEMFW_ACTOR -u FLEET_MEMORY_ACTOR -u MEMFW_APP -u FLEET_MEMORY_APP \
+     memfw candidates-review -r <vault> --action approve \
+       --decision-id dec-drill-01 --reviewer <reviewer> --category remember \
+       --confirm-human --approval-sig "$tmp_sig" || rc=$?
+   test "$rc" -eq 2
+
+   rm -f "$tmp_ticket" "$tmp_sig"
+   ```
+   - 若采用模式（c）硬件/生物识别存在性托管，额外验证后台 agent 进程调用 `ssh-keygen -Y sign` 无法静默完成签名（必触发物理触碰/生物识别弹窗或失败退出）。
+
+4. **确认 `shadow.jsonl` 稳定运行后再切换为 `enforce`**：
+   - 检查 `~/.local/share/memfw/write-gate/<vault_key>/shadow.jsonl` 权限（目录 `0o700`、文件 `0o600`）与日志记录稳定运行、无意外拦截误报后，再手工将 `<vault>/vault.yaml` 的 `runtime.write_gate.mode` 从 `shadow` 收紧为 `enforce`（建议按需加开 `runtime.review.warn_signer_isolation: true` 作为持续告警）：
+   ```sh
+   ls -ld ~/.local/share/memfw/write-gate/<vault_key> ~/.local/share/memfw/write-gate/<vault_key>/shadow.jsonl
+   tail -n 20 ~/.local/share/memfw/write-gate/<vault_key>/shadow.jsonl
+   ```
+   ```yaml
+   runtime:
+     write_gate:
+       mode: enforce
+     review:
+       allowed_signers: <allowed_signers>
+       warn_signer_isolation: true
+   ```

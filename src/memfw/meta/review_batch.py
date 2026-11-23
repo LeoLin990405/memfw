@@ -2,16 +2,19 @@
 
 from __future__ import annotations
 
+import base64
+import binascii
 import errno
 import hashlib
 import json
 import os
 import re
+import shlex
 import shutil
 import stat
 import subprocess
 import tempfile
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Final, Literal
@@ -44,10 +47,30 @@ APPROVAL_SIG_NAMESPACE: Final[str] = "memfw-candidate-review"
 APPROVED_DIR: Final[str] = "approved"
 REJECTED_DIR: Final[str] = "rejected"
 REVIEW_AUDIT_FILENAME: Final[str] = "review-audit.jsonl"
+SIGNER_ISOLATION_AUDIT_SCHEMA: Final[str] = "signer-isolation-audit/1"
+WARN_SIGNER_ISOLATION_ENV: Final[str] = "MEMFW_WRITE_GATE_WARN_SIGNER_ISOLATION"
 
 _SAFE_ID_RE: Final = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:@+-]{0,127}$")
 _O_NOFOLLOW: Final[int] = getattr(os, "O_NOFOLLOW", 0)
+_O_NONBLOCK: Final[int] = getattr(os, "O_NONBLOCK", 0)
 _MAX_SIG_BYTES: Final[int] = 16_384
+_MAX_ALLOWED_SIGNERS_BYTES: Final[int] = 1_048_576
+_MAX_PRIVATE_KEY_HEADER_BYTES: Final[int] = 512
+_MAX_SSH_DIR_SCAN_ENTRIES: Final[int] = 64
+_MAX_RAW_SCANDIR_ITERATIONS: Final[int] = 1024
+_B64_TOKEN_RE: Final = re.compile(r"^[A-Za-z0-9+/]+=*$")
+_LEGACY_PEM_PRIVATE_KEY_RE: Final = re.compile(
+    rb"-----BEGIN (?:RSA |EC |DSA )PRIVATE KEY-----"
+)
+_KNOWN_SSH_KEY_TYPES: Final[frozenset[str]] = frozenset(
+    {
+        "ssh-ed25519",
+        "ssh-rsa",
+        "ssh-dss",
+        "sk-ssh-ed25519@openssh.com",
+        "sk-ecdsa-sha2-nistp256@openssh.com",
+    }
+)
 
 
 class HumanApprovalRequiredError(PermissionError):
@@ -407,6 +430,493 @@ def resolve_review_allowed_signers(vault: Path | str) -> Path | None:
     # Verify readability, regular file, non-symlink
     _read_regular_file_nofollow(signers_path, what="allowed_signers")
     return signers_path
+
+
+def resolve_signer_isolation_warn_enabled(vault: Path | str) -> bool:
+    """Resolve opt-in signer isolation warning flag from ``vault.yaml`` and env (default off)."""
+
+    raw_env = os.environ.get(WARN_SIGNER_ISOLATION_ENV)
+    env_cleaned = (raw_env or "").strip().lower()
+    if env_cleaned in ("", "0", "false", "no"):
+        env_enabled = False
+    elif env_cleaned in ("1", "true", "yes"):
+        env_enabled = True
+    else:
+        raise ValueError(f"invalid {WARN_SIGNER_ISOLATION_ENV} boolean value")
+
+    vault_root = _validate_vault_root(vault)
+    cfg_path = vault_root / "vault.yaml"
+    yaml_enabled = False
+    if cfg_path.exists() or cfg_path.is_symlink():
+        raw = _read_regular_file_nofollow(cfg_path, what="vault.yaml")
+        try:
+            loaded = yaml.safe_load(raw.decode("utf-8"))
+        except (UnicodeDecodeError, yaml.YAMLError) as exc:
+            raise StagingError("vault.yaml is unreadable") from exc
+        if loaded is not None:
+            if not isinstance(loaded, Mapping):
+                raise StagingError("vault.yaml must contain a mapping")
+            runtime_sec = loaded.get("runtime")
+            if runtime_sec is not None:
+                if not isinstance(runtime_sec, Mapping):
+                    raise StagingError("runtime section in vault.yaml must be a mapping")
+                review_sec = runtime_sec.get("review")
+                if review_sec is not None:
+                    if not isinstance(review_sec, Mapping):
+                        raise StagingError("runtime.review in vault.yaml must be a mapping")
+                    if "warn_signer_isolation" in review_sec:
+                        raw_warn = review_sec["warn_signer_isolation"]
+                        if raw_warn is not None:
+                            if type(raw_warn) is not bool:
+                                raise ValueError(
+                                    "runtime.review.warn_signer_isolation must be a boolean"
+                                )
+                            yaml_enabled = raw_warn
+
+    return bool(yaml_enabled or env_enabled)
+
+
+def _is_ssh_key_type(token: str) -> bool:
+    return token in _KNOWN_SSH_KEY_TYPES or token.startswith(
+        ("ssh-ed25519", "ssh-rsa", "ssh-dss", "ecdsa-sha2-", "sk-ssh-", "sk-ecdsa-")
+    )
+
+
+def _tokenize_ssh_line(line: str) -> list[str]:
+    try:
+        return shlex.split(line, comments=False, posix=True)
+    except ValueError:
+        return line.split()
+
+
+def _parse_allowed_signers_text(text: str) -> tuple[set[tuple[str, str]], bool]:
+    """Extract trusted ``(key_type, key_b64)`` entries and ``sk-*`` no-touch option flags."""
+
+    trusted_keys: set[tuple[str, str]] = set()
+    has_sk_no_touch_required = False
+    for raw_line in text.splitlines():
+        stripped = raw_line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        tokens = _tokenize_ssh_line(stripped)
+        if len(tokens) < 3:
+            continue
+        key_idx: int | None = None
+        for idx in range(1, len(tokens) - 1):
+            if _is_ssh_key_type(tokens[idx]) and _B64_TOKEN_RE.fullmatch(tokens[idx + 1]):
+                key_idx = idx
+                break
+        if key_idx is None:
+            continue
+        key_type = tokens[key_idx]
+        key_b64 = tokens[key_idx + 1]
+        trusted_keys.add((key_type, key_b64))
+        if key_type.startswith("sk-"):
+            for opt_field in tokens[1:key_idx]:
+                for raw_opt in re.split(r"[\s,]+", opt_field):
+                    clean_opt = raw_opt.strip().strip("\"'").lower()
+                    if clean_opt == "no-touch-required":
+                        has_sk_no_touch_required = True
+    return trusted_keys, has_sk_no_touch_required
+
+
+def _parse_ssh_pubkey_lines(text: str) -> list[tuple[str, str]]:
+    """Extract ``(key_type, key_b64)`` pairs from ``.pub`` files or ``ssh-add -L`` output."""
+
+    keys: list[tuple[str, str]] = []
+    for raw_line in text.splitlines():
+        stripped = raw_line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        tokens = _tokenize_ssh_line(stripped)
+        if len(tokens) < 2:
+            continue
+        for idx in range(0, len(tokens) - 1):
+            if _is_ssh_key_type(tokens[idx]) and _B64_TOKEN_RE.fullmatch(tokens[idx + 1]):
+                keys.append((tokens[idx], tokens[idx + 1]))
+                break
+    return keys
+
+
+def _read_bounded_fd(fd: int, max_bytes: int) -> bytes:
+    chunks: list[bytes] = []
+    total = 0
+    while total < max_bytes:
+        chunk = os.read(fd, min(65_536, max_bytes - total))
+        if not chunk:
+            break
+        chunks.append(chunk)
+        total += len(chunk)
+    return b"".join(chunks)
+
+
+def _inspect_private_key_header(raw_bytes: bytes) -> tuple[bool, bool]:
+    """Identify whether leading bytes look like a private key and whether it is encrypted."""
+
+    openssh_marker = b"-----BEGIN OPENSSH PRIVATE KEY-----"
+    if openssh_marker in raw_bytes:
+        after_begin = raw_bytes.split(openssh_marker, 1)[1]
+        body_lines: list[bytes] = []
+        for line in after_begin.splitlines():
+            stripped = line.strip()
+            if not stripped:
+                continue
+            if stripped.startswith(b"-----END "):
+                break
+            body_lines.append(stripped)
+        b64_blob = b"".join(body_lines)
+        usable_len = (len(b64_blob) // 4) * 4
+        if usable_len > 0:
+            try:
+                decoded = base64.b64decode(b64_blob[:usable_len], validate=True)
+            except (binascii.Error, ValueError):
+                decoded = b""
+            magic = b"openssh-key-v1\x00"
+            if decoded.startswith(magic):
+                offset = len(magic)
+                if len(decoded) >= offset + 4:
+                    cipher_len = int.from_bytes(decoded[offset : offset + 4], "big")
+                    offset += 4
+                    if len(decoded) >= offset + cipher_len:
+                        ciphername = decoded[offset : offset + cipher_len]
+                        if ciphername != b"none":
+                            return True, True
+                        offset += cipher_len
+                        if len(decoded) >= offset + 4:
+                            kdf_len = int.from_bytes(decoded[offset : offset + 4], "big")
+                            offset += 4
+                            if len(decoded) >= offset + kdf_len:
+                                kdfname = decoded[offset : offset + kdf_len]
+                                return True, kdfname != b"none"
+        return True, True
+
+    if b"-----BEGIN ENCRYPTED PRIVATE KEY-----" in raw_bytes:
+        return True, True
+    if b"-----BEGIN PRIVATE KEY-----" in raw_bytes:
+        return True, False
+    if _LEGACY_PEM_PRIVATE_KEY_RE.search(raw_bytes):
+        is_encrypted = (
+            b"Proc-Type: 4,ENCRYPTED" in raw_bytes or b"DEK-Info:" in raw_bytes
+        )
+        return True, is_encrypted
+    return False, False
+
+
+def _inspect_candidate_key_in_dir(
+    dir_fd: int,
+    filename: str,
+    *,
+    seen_inodes: set[tuple[int, int]],
+    add_warning: Callable[[str, str], None],
+) -> bool:
+    """Safely inspect one candidate private key via ``dir_fd`` without following symlinks."""
+
+    try:
+        lstat_info = os.stat(filename, dir_fd=dir_fd, follow_symlinks=False)
+    except OSError:
+        return False
+    if stat.S_ISLNK(lstat_info.st_mode) or not stat.S_ISREG(lstat_info.st_mode):
+        return False
+    try:
+        fd = os.open(filename, os.O_RDONLY | _O_NOFOLLOW | _O_NONBLOCK, dir_fd=dir_fd)
+    except OSError:
+        return False
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            return False
+        inode_key = (info.st_dev, info.st_ino)
+        if inode_key in seen_inodes:
+            return False
+        seen_inodes.add(inode_key)
+        header = _read_bounded_fd(fd, _MAX_PRIVATE_KEY_HEADER_BYTES)
+    finally:
+        os.close(fd)
+
+    is_priv, is_encrypted = _inspect_private_key_header(header)
+    if not is_priv:
+        return True
+
+    safe_name = Path(filename).name or "private-key"
+    if is_encrypted:
+        add_warning(
+            "signer_private_key_readable_by_process",
+            f"private key is readable by the current process ({safe_name})",
+        )
+    else:
+        add_warning(
+            "signer_unencrypted_private_key_readable",
+            f"unencrypted private key is readable by the current process ({safe_name})",
+        )
+    if (stat.S_IMODE(info.st_mode) & 0o077) != 0:
+        add_warning(
+            "signer_private_key_overly_permissive",
+            f"readable private key has overly permissive file mode ({safe_name})",
+        )
+    return True
+
+
+def audit_signer_key_isolation(
+    vault: Path | str,
+    *,
+    candidate_key_paths: Sequence[Path | str] | None = None,
+    ssh_dir: Path | str | None = None,
+    check_ssh_agent: bool = False,
+) -> dict[str, Any]:
+    """Read-only, non-blocking audit of signer key isolation relative to this process."""
+
+    allowed_signers = resolve_review_allowed_signers(vault)
+    if allowed_signers is None:
+        return {
+            "schema": SIGNER_ISOLATION_AUDIT_SCHEMA,
+            "ok": True,
+            "configured": False,
+            "warnings": [
+                {
+                    "code": "allowed_signers_not_configured",
+                    "message": "runtime.review.allowed_signers is not configured in vault.yaml",
+                }
+            ],
+            "details": {
+                "allowed_signers_configured": False,
+                "trusted_key_count": 0,
+                "checked_agent": bool(check_ssh_agent),
+            },
+        }
+
+    try:
+        signers_fd = os.open(allowed_signers, os.O_RDONLY | _O_NOFOLLOW | _O_NONBLOCK)
+    except FileNotFoundError as exc:
+        raise StagingError(f"allowed_signers does not exist: {allowed_signers}") from exc
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise StagingError(
+                f"allowed_signers must not be a symlink: {allowed_signers}"
+            ) from None
+        raise StagingError(f"cannot open allowed_signers: {exc.strerror}") from exc
+
+    try:
+        signers_stat = os.fstat(signers_fd)
+        if not stat.S_ISREG(signers_stat.st_mode):
+            raise StagingError(f"allowed_signers must be a regular file: {allowed_signers}")
+        if signers_stat.st_size > _MAX_ALLOWED_SIGNERS_BYTES:
+            raise StagingError(f"allowed_signers exceeds {_MAX_ALLOWED_SIGNERS_BYTES} bytes")
+        signers_bytes = _read_bounded_fd(signers_fd, _MAX_ALLOWED_SIGNERS_BYTES + 1)
+        if len(signers_bytes) > _MAX_ALLOWED_SIGNERS_BYTES:
+            raise StagingError(f"allowed_signers exceeds {_MAX_ALLOWED_SIGNERS_BYTES} bytes")
+    finally:
+        os.close(signers_fd)
+
+    warnings: list[dict[str, str]] = []
+    seen_codes: set[str] = set()
+
+    def add_warning(code: str, message: str) -> None:
+        if code in seen_codes:
+            return
+        seen_codes.add(code)
+        warnings.append({"code": code, "message": message})
+
+    if (stat.S_IMODE(signers_stat.st_mode) & 0o022) != 0:
+        add_warning(
+            "allowed_signers_writable_by_others",
+            "allowed_signers file is writable by group or others",
+        )
+
+    signers_text = signers_bytes.decode("utf-8", errors="replace")
+    trusted_keys, has_sk_no_touch = _parse_allowed_signers_text(signers_text)
+    if has_sk_no_touch:
+        add_warning(
+            "signer_sk_no_touch_required",
+            "allowed_signers contains an sk-* hardware key with no-touch-required",
+        )
+    if not trusted_keys:
+        add_warning(
+            "allowed_signers_empty",
+            "allowed_signers file contains no valid trusted public keys",
+        )
+
+    seen_inodes: set[tuple[int, int]] = {(signers_stat.st_dev, signers_stat.st_ino)}
+    inspected_key_files = 0
+    dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | _O_NOFOLLOW
+
+    # Location 1: co-located files inside allowed_signers.parent (only if parent is not a symlink)
+    signers_parent = allowed_signers.parent
+    if not signers_parent.is_symlink():
+        try:
+            parent_dir_fd = os.open(signers_parent, dir_flags)
+        except OSError:
+            parent_dir_fd = -1
+        if parent_dir_fd >= 0:
+            try:
+                candidate_names: list[str] = []
+                try:
+                    with os.scandir(signers_parent) as it:
+                        for raw_idx, entry in enumerate(it):
+                            if raw_idx >= _MAX_RAW_SCANDIR_ITERATIONS:
+                                break
+                            name = entry.name
+                            if (
+                                name.startswith(".")
+                                or name == allowed_signers.name
+                                or name.endswith((".pub", ".sig"))
+                            ):
+                                continue
+                            try:
+                                if entry.is_symlink() or not entry.is_file(follow_symlinks=False):
+                                    continue
+                            except OSError:
+                                continue
+                            candidate_names.append(name)
+                except OSError:
+                    candidate_names = []
+                for name in sorted(candidate_names)[:_MAX_SSH_DIR_SCAN_ENTRIES]:
+                    if _inspect_candidate_key_in_dir(
+                        parent_dir_fd,
+                        name,
+                        seen_inodes=seen_inodes,
+                        add_warning=add_warning,
+                    ):
+                        inspected_key_files += 1
+            finally:
+                os.close(parent_dir_fd)
+
+    # Location 2: matching .pub siblings inside target_ssh_dir (default ~/.ssh)
+    target_ssh_dir = (
+        Path(ssh_dir).expanduser() if ssh_dir is not None else (Path.home() / ".ssh")
+    )
+    if target_ssh_dir.exists() and not target_ssh_dir.is_symlink() and target_ssh_dir.is_dir():
+        try:
+            ssh_dir_fd = os.open(target_ssh_dir, dir_flags)
+        except OSError:
+            ssh_dir_fd = -1
+        if ssh_dir_fd >= 0:
+            try:
+                pub_names: list[str] = []
+                try:
+                    with os.scandir(target_ssh_dir) as it:
+                        for raw_idx, entry in enumerate(it):
+                            if raw_idx >= _MAX_RAW_SCANDIR_ITERATIONS:
+                                break
+                            name = entry.name
+                            if not name.endswith(".pub") or len(name) <= 4:
+                                continue
+                            try:
+                                if entry.is_symlink() or not entry.is_file(follow_symlinks=False):
+                                    continue
+                            except OSError:
+                                continue
+                            pub_names.append(name)
+                except OSError:
+                    pub_names = []
+
+                for pub_name in sorted(pub_names)[:_MAX_SSH_DIR_SCAN_ENTRIES]:
+                    try:
+                        pub_fd = os.open(
+                            pub_name, os.O_RDONLY | _O_NOFOLLOW | _O_NONBLOCK, dir_fd=ssh_dir_fd
+                        )
+                    except OSError:
+                        continue
+                    try:
+                        pub_info = os.fstat(pub_fd)
+                        if not stat.S_ISREG(pub_info.st_mode) or pub_info.st_size > 65_536:
+                            continue
+                        pub_raw = _read_bounded_fd(pub_fd, 65_536)
+                    finally:
+                        os.close(pub_fd)
+
+                    pub_text = pub_raw.decode("utf-8", errors="replace")
+                    parsed_pub_keys = _parse_ssh_pubkey_lines(pub_text)
+                    if not any(pair in trusted_keys for pair in parsed_pub_keys):
+                        continue
+
+                    sibling_name = pub_name[:-4]
+                    if _inspect_candidate_key_in_dir(
+                        ssh_dir_fd,
+                        sibling_name,
+                        seen_inodes=seen_inodes,
+                        add_warning=add_warning,
+                    ):
+                        inspected_key_files += 1
+            finally:
+                os.close(ssh_dir_fd)
+
+    # Location 3: explicit candidate_key_paths (never follow symlinks or symlinked parents)
+    if candidate_key_paths is not None:
+        for raw_candidate in candidate_key_paths:
+            cand_path = Path(raw_candidate).expanduser()
+            if not cand_path.name or cand_path.parent.is_symlink():
+                continue
+            try:
+                lst = os.lstat(cand_path)
+            except OSError:
+                continue
+            if stat.S_ISLNK(lst.st_mode) or not stat.S_ISREG(lst.st_mode):
+                continue
+            try:
+                cand_dir_fd = os.open(cand_path.parent, dir_flags)
+            except OSError:
+                continue
+            try:
+                if _inspect_candidate_key_in_dir(
+                    cand_dir_fd,
+                    cand_path.name,
+                    seen_inodes=seen_inodes,
+                    add_warning=add_warning,
+                ):
+                    inspected_key_files += 1
+            finally:
+                os.close(cand_dir_fd)
+
+    # Optional non-blocking SSH agent check
+    ssh_auth_sock = (os.environ.get("SSH_AUTH_SOCK") or "").strip()
+    checked_agent = False
+    agent_key_count = 0
+    if check_ssh_agent and ssh_auth_sock:
+        checked_agent = True
+        clean_env = {k: v for k, v in os.environ.items() if k != "SSH_ASKPASS"}
+        clean_env["SSH_ASKPASS_REQUIRE"] = "never"
+        ssh_add_bin = shutil.which("ssh-add") or "ssh-add"
+        try:
+            proc = subprocess.run(
+                [ssh_add_bin, "-L"],
+                capture_output=True,
+                text=True,
+                stdin=subprocess.DEVNULL,
+                timeout=2,
+                env=clean_env,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError):
+            proc = None
+        if proc is not None and proc.returncode == 0 and proc.stdout:
+            stdout_text = (
+                proc.stdout.decode("utf-8", errors="replace")
+                if isinstance(proc.stdout, bytes)
+                else proc.stdout
+            )
+            agent_keys = _parse_ssh_pubkey_lines(stdout_text)
+            agent_key_count = len(agent_keys)
+            for ktype, kb64 in agent_keys:
+                if (ktype, kb64) in trusted_keys and not ktype.startswith("sk-"):
+                    add_warning(
+                        "signer_key_exposed_in_ssh_agent",
+                        "trusted non-hardware signing key is loaded in SSH_AUTH_SOCK agent",
+                    )
+                    break
+
+    return {
+        "schema": SIGNER_ISOLATION_AUDIT_SCHEMA,
+        "ok": len(warnings) == 0,
+        "configured": True,
+        "warnings": warnings,
+        "details": {
+            "allowed_signers_configured": True,
+            "trusted_key_count": len(trusted_keys),
+            "checked_agent": checked_agent,
+            "inspected_key_files": inspected_key_files,
+            "agent_key_count": agent_key_count,
+        },
+    }
 
 
 def plan_batch_review_candidates(
@@ -1132,7 +1642,10 @@ __all__ = [
     "AUDIT_SCHEMA",
     "REJECTED_DIR",
     "REVIEW_AUDIT_FILENAME",
+    "SIGNER_ISOLATION_AUDIT_SCHEMA",
+    "WARN_SIGNER_ISOLATION_ENV",
     "HumanApprovalRequiredError",
+    "audit_signer_key_isolation",
     "batch_review_candidates",
     "build_approval_ticket_payload",
     "list_batch_candidates",
@@ -1140,6 +1653,7 @@ __all__ = [
     "read_review_audit",
     "require_human_reviewer",
     "resolve_review_allowed_signers",
+    "resolve_signer_isolation_warn_enabled",
     "verify_candidate_for_apply",
     "verify_ssh_approval_signature",
 ]
