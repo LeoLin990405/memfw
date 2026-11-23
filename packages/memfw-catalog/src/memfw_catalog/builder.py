@@ -26,6 +26,7 @@ from memfw_catalog_contract import (
     AdmissionProfile,
     ObjectRecord,
     ProjectionRecord,
+    Tombstone,
     admit,
     authority_content_head,
     is_change_event,
@@ -193,7 +194,7 @@ class _Link:
 @dataclass(slots=True)
 class _OldState:
     objects: dict[str, sqlite3.Row]
-    tombstones: dict[str, tuple[str, str]]
+    tombstones: set[tuple[str, str, str]]
     projections: list[sqlite3.Row]
     generation: int
     legacy_ids: dict[str, str]
@@ -605,7 +606,7 @@ class CatalogBuilder:
         )
 
     def _read_old(self, database: Path) -> _OldState:
-        empty = _OldState({}, {}, [], 0, {}, {})
+        empty = _OldState({}, set(), [], 0, {}, {})
         if not database.exists():
             return empty
         connection = _readonly_connection(database)
@@ -625,7 +626,7 @@ class CatalogBuilder:
                 )
             }
             tombstones = {
-                str(row["ref"]): (str(row["reason"]), str(row["time"]))
+                (str(row["ref"]), str(row["reason"]), str(row["time"]))
                 for row in connection.execute("SELECT ref, reason, time FROM tombstones")
             }
             projections = list(
@@ -1381,8 +1382,16 @@ class CatalogBuilder:
         ordered = sorted(items, key=lambda item: (item["path"], _canonical_json(item)))
         return hashlib.sha256(_canonical_json(ordered).encode("utf-8")).hexdigest()
 
-    def _event_tombstones(self, old: _OldState) -> dict[str, tuple[str, str]]:
-        tombstones = dict(old.tombstones)
+    def _event_tombstones(self, old: _OldState) -> set[tuple[str, str, str]]:
+        tombstones = set(old.tombstones)
+        latest: dict[str, Tombstone] = {}
+        for ref, reason, stamp in sorted(tombstones):
+            marker = Tombstone(ref=ref, reason=reason, time=stamp)
+            key = str(marker.ref)
+            previous = latest.get(key)
+            if previous is None or marker.time >= previous.time:
+                latest[key] = marker
+
         path = self.root / "events.jsonl"
         if not path.exists():
             return tombstones
@@ -1398,11 +1407,20 @@ class CatalogBuilder:
                 raise CatalogError("invalid_event_log")
             kind = event.get("kind")
             ref = _normalize_ref(event.get("memory_id"), bare_memory=True)
+            stamp = str(event.get("timestamp") or "1970-01-01T00:00:00Z")
             if kind in {"delete", "external_delete", "forget"}:
-                stamp = str(event.get("timestamp") or "1970-01-01T00:00:00Z")
-                tombstones[ref] = ("deleted", stamp)
+                marker = Tombstone(ref=ref, reason="deleted", time=stamp)
+                previous = latest.get(ref)
+                if previous is None or marker.time >= previous.time:
+                    tombstones.add((ref, "deleted", stamp))
+                    latest[ref] = marker
             elif kind in {"create", "update", "external_edit", "memory_restore"}:
-                tombstones.pop(ref, None)
+                marker = Tombstone(ref=ref, reason="restored", time=stamp)
+                previous = latest.get(ref)
+                if previous is None or marker.time >= previous.time:
+                    tombstones = {row for row in tombstones if row[0] != ref}
+                    # Remember restores so a later, older delete cannot resurrect one.
+                    latest[ref] = marker
         return tombstones
 
     def _admission_counts(self, objects: dict[str, _Object]) -> dict[str, object]:
@@ -1516,11 +1534,11 @@ class CatalogBuilder:
                 sorted(legacy_ids.items()),
             )
 
-            # Preserve producer tombstones and replay lifecycle events over them.
+            # Preserve producer history and replay lifecycle events over it.
             tombstones = self._event_tombstones(old)
             connection.executemany(
                 "INSERT INTO tombstones(ref, reason, time) VALUES (?, ?, ?)",
-                [(ref, reason, stamp) for ref, (reason, stamp) in sorted(tombstones.items())],
+                sorted(tombstones),
             )
 
             for row in old.projections:
