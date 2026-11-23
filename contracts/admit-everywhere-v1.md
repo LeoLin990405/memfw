@@ -28,8 +28,11 @@ privacy, lifecycle, validity, archive state or change events itself.
 ## 2. Profiles and compatibility
 
 - FTS and hybrid use compat semantics; strict recall uses strict semantics.
-- bm25s and Qdrant use projection build. Qdrant also sets `off_host=True`, so
-  only public/shared can leave the machine.
+- bm25s and Qdrant use projection build with `off_host=True`, so only
+  public/shared can leave the machine. Their existing off-host acceptance takes
+  precedence over the legacy local-clearance behavior: `local-private` is not
+  projected even when the caller includes it in clearance; `unknown` is always
+  rejected.
 - QMD uses projection build for export and projection resolve for resolved hits.
 - Obsidian uses projection build with `off_host=False`.
 - `unknown` is rejected regardless of clearance. `local-private` emits
