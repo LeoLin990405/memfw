@@ -38,6 +38,7 @@ import json
 import os
 import re
 import shutil
+import sqlite3
 import stat
 import tempfile
 import unicodedata
@@ -251,13 +252,41 @@ def _catalog_values(
     }
 
 
+def _catalog_tombstones(catalog: Any) -> dict[str, Any]:
+    """Load the newest active marker per ref without creating or writing the catalog."""
+
+    database = os.environ.get("MEMFW_CATALOG_DB")
+    if not database:
+        return {}
+    uri = Path(database).expanduser().resolve().as_uri() + "?mode=ro"
+    try:
+        connection = sqlite3.connect(uri, uri=True, timeout=5)
+        try:
+            connection.execute("PRAGMA query_only=ON")
+            rows = connection.execute("SELECT ref, reason, time FROM tombstones").fetchall()
+        finally:
+            connection.close()
+    except (OSError, sqlite3.Error) as exc:
+        raise ValueError("cannot read catalog tombstones") from exc
+
+    latest: dict[str, Any] = {}
+    for ref, reason, stamp in rows:
+        marker = catalog.Tombstone(ref=ref, reason=reason, time=stamp)
+        key = str(marker.ref)
+        previous = latest.get(key)
+        if previous is None or marker.time >= previous.time:
+            latest[key] = marker
+    return latest
+
+
 def _read_corpus_catalog(vault: Path, clearance: frozenset[str]) -> Corpus:
-    """Build the off-host corpus using only catalogue projection admission."""
+    """Build the local corpus using only catalogue projection admission."""
 
     import memfw_catalog_contract as catalog
 
+    tombstones = _catalog_tombstones(catalog)
     skip_privacy = tuple(
-        sorted({"public", "shared", "local-private", "unknown"} - set(clearance))
+        sorted(({"public", "shared", "local-private"} - set(clearance)) | {"unknown"})
     )
     profile = catalog.AdmissionProfile(
         name="projection",
@@ -277,6 +306,7 @@ def _read_corpus_catalog(vault: Path, clearance: frozenset[str]) -> Corpus:
         if legacy is None and "privacy" not in memory.front:
             legacy = legacy_privacy(vault)
         values = _catalog_values(memory_id, memory, legacy or "local-private")
+        values["tombstone"] = tombstones.get(f"mem:{memory_id}")
         try:
             obj: object = catalog.ObjectRecord(**values)  # type: ignore[arg-type]
         except (TypeError, ValueError, UnicodeError, OverflowError):
