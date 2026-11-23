@@ -169,7 +169,7 @@ def projection_health(database: str | os.PathLike[str]) -> list[dict[str, object
 
     path = Path(database)
     if not path.exists():
-        return []
+        raise FileNotFoundError(path)
     uri = f"{path.absolute().as_uri()}?mode=ro"
     with sqlite3.connect(uri, uri=True) as connection:
         rows = connection.execute(
