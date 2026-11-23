@@ -1024,7 +1024,9 @@ def _legacy__skip_reason(
             exclude_stubbed=policy.exclude_stubbed,
             exclude_tiers=policy.exclude_tiers,
             exclude_lifecycle=policy.exclude_lifecycle,
-            skip_privacy=policy.skip_privacy or ("local-private", "unknown"),
+            skip_privacy=tuple(
+                sorted(set(policy.skip_privacy or ("local-private",)) | {"unknown"})
+            ),
             off_host=False,
         ),
     )
@@ -1124,7 +1126,10 @@ def _qmd_projection_registration(
     }
     if validate:
         validate_projection_counts(
-            database, kind_set=("memory", "event"), counts=registration_counts
+            database,
+            kind_set=("memory", "event"),
+            counts=registration_counts,
+            authority_head=authority_head,
         )
     return database, {
         "name": "qmd",
