@@ -29,6 +29,7 @@ from memfw.meta import (
     QuotaConfig,
     SourceContext,
     WriteRequest,
+    normalize_source_app,
     stage_write,
 )
 from memfw.notes.http import embedder_sends_off_host
@@ -67,6 +68,7 @@ def stage_remember(
     record_access: bool = True,
     write_gate_hook: WriteGateHook | None = None,
     write_gate_mode: WriteGateMode | None = None,
+    source_app: str | None = None,
 ) -> dict[str, Any]:
     """Stage one candidate under ``_candidates/remember/`` of ``root``.
 
@@ -79,11 +81,25 @@ def stage_remember(
     """
 
     first_proposal_id = f"mcp-{uuid.uuid4().hex}"
-    hook = (
-        write_gate_hook
-        if write_gate_hook is not None
-        else MetaWriteGateHook(root, mode=write_gate_mode)
-    )
+    if write_gate_hook is not None:
+        hook = write_gate_hook
+    else:
+        env_ctx = SourceContext.from_env()
+        ctx = (
+            SourceContext(
+                source_app=normalize_source_app(source_app),
+                source_session=env_ctx.source_session,
+                source_path=env_ctx.source_path,
+                test_mode=env_ctx.test_mode,
+                actor=env_ctx.actor,
+                human_decision=env_ctx.human_decision,
+                previous_causal=env_ctx.previous_causal,
+                provenance=env_ctx.provenance,
+            )
+            if source_app is not None and source_app.strip()
+            else env_ctx
+        )
+        hook = MetaWriteGateHook(root, mode=write_gate_mode, context=ctx)
     gate_outcome: WriteGateOutcome | None = None
     if hook.mode != "off":
         gate_outcome = hook.check_write(
@@ -134,16 +150,6 @@ def stage_remember(
             stage_res = stage_write(
                 root, request, context=hook.context, gate=hook.gate, now=hook.now
             )
-            if not stage_res.quarantined and not stage_res.rejected:
-                stage_res = stage_write(
-                    root,
-                    request,
-                    context=hook.context,
-                    quota=QuotaConfig(
-                        session_limit=0, daily_app_limit=0, quota_mode="quarantine"
-                    ),
-                    now=hook.now,
-                )
         else:
             stage_res = stage_write(
                 root,
@@ -160,7 +166,7 @@ def stage_remember(
             )
         return {
             "staged_candidate": stage_res.staged_path,
-            "quarantined": True,
+            "quarantined": stage_res.quarantined,
             "quarantine_reasons": list(
                 gate_outcome.quarantine_reasons or stage_res.quarantine_reasons
             ),

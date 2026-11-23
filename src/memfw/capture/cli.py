@@ -154,9 +154,11 @@ def simulate(
         repository: Repository | None = None
         config_repository = Repository(vault) if vault is not None else None
         capture_config = _capture_config(config_repository)
+        gate_hook: MetaWriteGateHook | None = None
         if not dry_run:
             if config_repository is None:
                 raise ValueError("--vault is required unless --dry-run is set")
+            gate_hook = MetaWriteGateHook(config_repository.root)
             # Reuse the root CLI's injected seed when present. Otherwise derive event
             # IDs from the stream and current event count so replay is still stable.
             if invocation.injected_id_seed() is not None:
@@ -181,11 +183,6 @@ def simulate(
             )
             repository.init()
         session_id_value = session_id or f"sim-{stream_hash[:16]}"
-        gate_hook = (
-            MetaWriteGateHook(repository.root)
-            if repository is not None and not dry_run
-            else None
-        )
         session = CaptureSession(
             repository=repository,
             session_id=session_id_value,

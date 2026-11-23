@@ -20,6 +20,7 @@ from memfw.dream.model import Candidate
 from memfw.dream.stage import stage as stage_dream
 from memfw.experience.candidate import stage_candidate, stage_invalidation
 from memfw.experience.model import ExperienceDraftInput, build_draft
+from memfw.mcp.base import GatewayBase
 from memfw.meta import (
     AUDIT_SCHEMA,
     SHADOW_SCHEMA,
@@ -359,7 +360,7 @@ def test_entry_propose_experience_and_cli_record_proposal(
             write_gate_hook=_canary_hook(repo.root, mode="enforce"),
         )
 
-    # CLI experience draft --apply under enforce rejects invalid empty/short content when configured
+    # CLI experience draft --apply passes valid experience draft under enforce (authority=False)
     runner = CliRunner()
     draft_json = tmp_path / "draft.json"
     draft_json.write_text(
@@ -938,3 +939,426 @@ def test_cli_candidates_review_fail_closed_and_success(
     assert res["count"] == 1
     assert res["authority"] is False
     assert (repo.root / res["processed"][0]["dest_path"]).is_file()
+
+
+# ---------------------------------------------------------------------------
+# Regression tests covering M9 review findings (Critical #1-3, Important #1-8, Nits)
+# ---------------------------------------------------------------------------
+
+
+def test_batch_review_handles_runtime_remember_and_okf_import_candidates(
+    tmp_path: Path,
+) -> None:
+    src = _init_vault(tmp_path / "src")
+    src.add(title="OKF Note", body="Clean OKF knowledge body.", tags=["k:okf"], source="manual")
+    bundle = tmp_path / "bundle"
+    export_okf(src.root, bundle)
+
+    repo = _init_vault(tmp_path / "vault")
+    rt = build_runtime(repo.root)
+    rt.remember("Remembered plain note body.", "Remember Title", tags=["t:rem"], related=None)
+    import_okf(bundle, repo.root, dry_run=False)
+
+    listed = list_batch_candidates(repo.root, category="remember")
+    assert len(listed) == 2
+    assert all(rec.entry_path == "" for rec in listed)
+
+    human_ctx = SourceContext(actor="human", human_decision=True, source_app="cli")
+    approved = batch_review_candidates(
+        repo.root,
+        action="approve",
+        context=human_ctx,
+        decision_id="dec-rem-okf-1",
+        reviewer="operator-leo",
+        category="remember",
+        reason="approve runtime remember and okf candidates",
+        now=NOW,
+    )
+    assert approved["count"] == 2
+    assert approved["authority"] is False
+    for row in approved["processed"]:
+        assert row["category"] == "remember"
+        assert row["dest_path"].startswith("_candidates/approved/remember/")
+        assert (repo.root / row["dest_path"]).is_file()
+
+    # CLI candidates-review can also reject another staged remember candidate
+    rt.remember("Another remember candidate.", "Reject Me", tags=None, related=None)
+    runner = CliRunner()
+    listed_cli = runner.invoke(
+        app,
+        ["candidates-review", "-r", str(repo.root), "--action", "list", "--category", "remember"],
+    )
+    assert listed_cli.exit_code == 0, listed_cli.output
+    cands = json.loads(listed_cli.output)["candidates"]
+    assert len(cands) == 1
+    rej_cli = runner.invoke(
+        app,
+        [
+            "candidates-review",
+            "-r",
+            str(repo.root),
+            "--action",
+            "reject",
+            "--candidate-id",
+            cands[0]["candidate_id"],
+            "--decision-id",
+            "dec-rem-rej",
+            "--reviewer",
+            "operator-leo",
+            "--confirm-human",
+        ],
+    )
+    assert rej_cli.exit_code == 0, rej_cli.output
+    assert json.loads(rej_cli.output)["count"] == 1
+
+
+def test_default_meta_hook_scans_secrets_and_degrades_best_effort_in_shadow(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    repo = _init_vault(tmp_path / "vault")
+
+    synthetic_aws = "AKIA" + "IOSFODNN7EXAMPLE"
+    # Default MetaWriteGateHook (no FakeSecretScanner passed) blocks synthetic AWS key in enforce
+    hook_enforce = MetaWriteGateHook(
+        repo.root,
+        mode="enforce",
+        context=SourceContext(actor="agent", source_app="claude"),
+        now=NOW,
+    )
+    with pytest.raises(WriteGateRejectedError):
+        build_runtime(repo.root, write_gate_hook=hook_enforce).remember(
+            f"Config snippet key={synthetic_aws}", "Secret scan check", tags=None, related=None
+        )
+
+    # Raising scanner in shadow logs and allows write; enforce fails closed
+    def _boom_scanner(_text: str) -> list[str]:
+        raise RuntimeError("scanner timeout")
+
+    shadow_hook = MetaWriteGateHook(
+        repo.root,
+        mode="shadow",
+        secret_scanner=_boom_scanner,
+        context=SourceContext(actor="agent", source_app="claude"),
+        shadow_path=shadow_log_path(repo.root, home=home),
+        now=NOW,
+    )
+    out = build_runtime(repo.root, write_gate_hook=shadow_hook).remember(
+        "Normal body survives scanner failure in shadow",
+        "Shadow resilient",
+        tags=None,
+        related=None,
+    )
+    assert (repo.root / out["staged_candidate"]).is_file()
+    rows = _read_shadow(shadow_log_path(repo.root, home=home))
+    assert any(r["rule"] == "scanner_error" and r["would_reject"] is True for r in rows)
+
+    enforce_boom = MetaWriteGateHook(
+        repo.root,
+        mode="enforce",
+        secret_scanner=_boom_scanner,
+        context=SourceContext(actor="agent", source_app="claude"),
+    )
+    with pytest.raises(WriteGateRejectedError) as exc_info:
+        enforce_boom.check_write(repo.root, entry_path="remember", content="body")
+    assert exc_info.value.rule == "scanner_error"
+
+    # Non-mapping vault.yaml fails closed; append_shadow_event keeps valid ts & 64-hex sha256
+    bad_yaml_dir = tmp_path / "list-yaml"
+    bad_yaml_dir.mkdir()
+    (bad_yaml_dir / "vault.yaml").write_text("- not\n- a\n- mapping\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="mapping"):
+        resolve_write_gate_mode(bad_yaml_dir, environ={})
+
+    custom_shadow = tmp_path / "private-shadow" / "shadow.jsonl"
+    full_hex = "a" * 64
+    append_shadow_event(
+        custom_shadow,
+        {
+            "ts": "2026-11-22T01:02:03Z",
+            "entry_path": "remember",
+            "content_sha256": f"sha256:{full_hex}",
+            "content_chars": 12,
+        },
+        vault=repo.root,
+    )
+    logged = _read_shadow(custom_shadow)[0]
+    assert logged["ts"] == "2026-11-22T01:02:03Z"
+    assert logged["content_sha256"] == f"sha256:{'a' * 16}"
+
+
+def test_conversation_links_off_and_shadow_never_quarantine_and_log_links(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    repo = _init_vault(tmp_path / "vault")
+
+    # Default SourceContext() has source_app='unknown', test_mode=True, and actor override:
+    # off mode must STILL stage cleanly under _candidates/conversation-links/ without quarantine.
+    off_res = stage_conversation_links(
+        repo.root,
+        {
+            "entry_path": "conversation-links",
+            "title": "Unknown app off link",
+            "content": "Links session s-off to mem:1.",
+            "links": [{"type": "mentions", "to": "mem:1"}],
+            "actor": "human",
+            "test_mode": True,
+            "proposal_id": "convlink-off-unknown",
+        },
+        mode="off",
+        context=SourceContext(),
+        now=NOW,
+    )
+    assert off_res.staged is True
+    assert off_res.quarantined is False
+    assert off_res.rejected is False
+    assert str(off_res.staged_path).startswith("_candidates/conversation-links/")
+
+    # Shadow mode logs secrets inside links[] and identity overrides while NOT quarantining
+    slog = shadow_log_path(repo.root, home=home)
+    shadow_res = stage_conversation_links(
+        repo.root,
+        {
+            "entry_path": "conversation-links",
+            "title": "Eval app shadow link",
+            "content": "Clean body.",
+            "links": [{"type": "mentions", "to": f"mem:{CANARY}"}],
+            "test_mode": True,
+            "proposal_id": "convlink-shadow-eval",
+        },
+        mode="shadow",
+        context=SourceContext(actor="agent", source_app="eval-harness", source_session="s-eval"),
+        secret_scanner=FakeSecretScanner({"synthetic_canary": CANARY}),
+        shadow_path=slog,
+        now=NOW,
+    )
+    assert shadow_res.staged is True
+    assert shadow_res.quarantined is False
+    assert str(shadow_res.staged_path).startswith("_candidates/conversation-links/")
+    rows = _read_shadow(slog)
+    assert any(
+        r["proposal_id"] == "convlink-shadow-eval"
+        and r["would_reject"] is True
+        and r["rule"] == "synthetic_canary"
+        for r in rows
+    )
+
+
+def test_gateway_base_source_app_and_runtime_dream_run_forwarding(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = _init_vault(tmp_path / "vault", mode_in_yaml="enforce")
+    monkeypatch.delenv("MEMFW_APP", raising=False)
+    gw = GatewayBase(repo.root, app="claude")
+    assert gw.app == "claude"
+    res = gw.runtime.remember(
+        "Remember note with explicit app claude from GatewayBase.",
+        "Gateway App Note",
+        tags=["t:gw"],
+        related=None,
+    )
+    assert res.get("quarantined") is not True
+    assert str(res["staged_candidate"]).startswith("_candidates/remember/")
+
+    # Runtime.dream_run forwards write_gate_hook / write_gate_mode to run_interface_dream
+    called: list[str] = []
+
+    class _DreamSpyHook:
+        mode = "enforce"
+
+        def check_write(self, vault: Path | str, **kwargs: Any) -> WriteGateOutcome:
+            called.append(str(kwargs.get("entry_path")))
+            raise WriteGateRejectedError("blocked dream", rule="spy_block")
+
+    spy_rt = build_runtime(
+        repo.root,
+        write_gate_hook=_DreamSpyHook(),  # type: ignore[arg-type]
+    )
+    # Seed a memory that is > stale_days old at 2030-01-01 so curate produces a candidate.
+    repo.add(
+        title="Aged Fact",
+        body="Fact that becomes stale by 2030.",
+        tags=["topic:d"],
+        source="manual",
+    )
+    dream_now = datetime(2030, 1, 1, tzinfo=UTC)
+    assert spy_rt.dream_run(
+        repo,
+        now=dream_now,
+        dry_run=True,
+        focus="",
+        all_memories=False,
+        limit=10,
+        max_sessions=5,
+        source="",
+        since="",
+        until="",
+        stale_days=1,
+        min_events=2,
+    )["dry_run"] is True
+    with pytest.raises(WriteGateRejectedError, match="blocked dream"):
+        spy_rt.dream_run(
+            repo,
+            now=dream_now,
+            dry_run=False,
+            focus="spy",
+            all_memories=True,
+            limit=10,
+            max_sessions=5,
+            source="",
+            since="",
+            until="",
+            stale_days=1,
+            min_events=2,
+        )
+    assert "dream" in called
+
+
+def test_batch_review_checks_audit_symlink_before_moving_and_proposal_dry_run_parity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = _init_vault(tmp_path / "vault")
+    cid_a, _, _ = _seed_staged_candidates(repo.root)
+    human_ctx = SourceContext(actor="human", human_decision=True, source_app="cli")
+    sym_target = tmp_path / "outside.jsonl"
+    sym_target.write_text("", encoding="utf-8")
+    audit_path = repo.root / "_candidates" / "review-audit.jsonl"
+    audit_path.symlink_to(sym_target)
+
+    with pytest.raises(StagingError, match="symlink"):
+        batch_review_candidates(
+            repo.root,
+            action="approve",
+            context=human_ctx,
+            decision_id="dec-sym-precheck",
+            reviewer="operator-leo",
+            candidate_ids=[cid_a],
+        )
+    # File MUST remain in _candidates/remember/, untouched before audit check passed!
+    assert len(list_batch_candidates(repo.root, category="remember")) == 1
+    assert not (repo.root / "_candidates" / "approved").exists()
+
+    # record-proposal --dry-run parity with --apply under enforce + synthetic secret
+    mem = repo.add(title="Host mem", body="Baseline memory.", tags=["t"], source="manual")
+    synthetic_aws = "AKIA" + "IOSFODNN7EXAMPLE"
+    monkeypatch.setenv("MEMFW_WRITE_GATE_MODE", "enforce")
+    runner = CliRunner()
+    common_args = [
+        "record-proposal",
+        mem.id,
+        "--operation",
+        "update",
+        "--rationale",
+        f"Leak {synthetic_aws}",
+        "--payload",
+        json.dumps({"memory_id": mem.id, "operation": "update", "changes": {"title": "New"}}),
+        "--agent-id",
+        "claude",
+        "--signature",
+        "sig-1",
+        "-r",
+        str(repo.root),
+    ]
+    dry = runner.invoke(app, [*common_args, "--dry-run"])
+    real = runner.invoke(app, [*common_args, "--apply"])
+    assert dry.exit_code == 2
+    assert real.exit_code == 2
+
+    # capture simulate with invalid MEMFW_WRITE_GATE_MODE fails BEFORE initializing repo
+    stream_file = tmp_path / "stream.jsonl"
+    stream_file.write_text(
+        json.dumps({"timestamp": "2026-11-22T12:00:00Z", "source": "model", "action": "sleep"})
+        + "\n"
+        + json.dumps({"type": "end", "timestamp": "2026-11-22T12:01:00Z"})
+        + "\n",
+        encoding="utf-8",
+    )
+    uninit_vault = tmp_path / "uninit-vault"
+    monkeypatch.setenv("MEMFW_WRITE_GATE_MODE", "bad-mode")
+    cap_bad = runner.invoke(
+        app,
+        ["capture", "simulate", str(stream_file), "--vault", str(uninit_vault)],
+    )
+    assert cap_bad.exit_code == 2
+    assert not (uninit_vault / "vault.yaml").exists()
+
+
+def test_enforce_quarantine_routing_across_propose_import_candidates_and_dream(
+    tmp_path: Path,
+) -> None:
+    src = _init_vault(tmp_path / "src")
+    src.add(title="OKF Q", body="Clean bundle body.", tags=["k:q"], source="manual")
+    bundle = tmp_path / "bundle"
+    export_okf(src.root, bundle)
+
+    repo = _init_vault(tmp_path / "vault")
+    q_hook = MetaWriteGateHook(
+        repo.root,
+        mode="enforce",
+        context=SourceContext(actor="agent", source_app="unknown"),
+        now=NOW,
+    )
+
+    # propose (experience) -> _candidates/quarantine/
+    draft = build_draft(
+        ExperienceDraftInput(
+            task="Q task",
+            conditions=["cond"],
+            actions=["act"],
+            evidence=["att:1"],
+            review=ExperienceReview(verdict="accepted", reviewer="leo"),
+            title="Experience Quarantine",
+            body="Body for quarantine routing.",
+        )
+    )
+    propose_rel = stage_candidate(repo.root, draft, write_gate_hook=q_hook)
+    assert propose_rel.as_posix().startswith("_candidates/quarantine/")
+    assert (repo.root / propose_rel).is_file()
+    assert not (repo.root / "_candidates" / "experience").exists()
+
+    # import (OKF) -> _candidates/quarantine/
+    okf_res = import_okf(bundle, repo.root, dry_run=False, write_gate_hook=q_hook)
+    assert okf_res.items[0].status == "quarantined"
+    assert not any((repo.root / "_candidates" / "remember").glob("*.md"))
+    assert okf_res.items[0].candidate is not None
+    assert "_candidates/quarantine/" in okf_res.items[0].candidate
+
+    # candidates (ports.staging) -> _candidates/quarantine/
+    cand_res = stage_candidates(
+        repo.root,
+        "imessage",
+        [IngestItem(external_ref="msg:q1", title="Cap Q", body="Msg body.", metadata={"k": "v"})],
+        proposal_id="prop-q-1",
+        source="imessage:sync",
+        write_gate_hook=q_hook,
+    )
+    assert cand_res.staged == ()
+    assert not list((repo.root / "_candidates" / "imessage").glob("*.json"))
+
+    # dream (stage) -> _candidates/quarantine/
+    dream_rel = stage_dream(
+        repo.root,
+        "dream-20261122T120000Z-q",
+        [
+            Candidate(
+                operation="verify",
+                action="confirm",
+                memory_ids=["mem-q"],
+                reason="Verified clean",
+                oid="mem-q",
+            )
+        ],
+        {"dream_id": "dream-20261122T120000Z-q"},
+        created_at="2026-11-22T12:00:00Z",
+        write_gate_hook=q_hook,
+    )
+    report_json = json.loads((repo.root / dream_rel / "report.json").read_text(encoding="utf-8"))
+    assert report_json["files"] == {}
+    assert report_json["quarantined"]["mem-q"].startswith("_candidates/quarantine/")
+    assert (repo.root / report_json["quarantined"]["mem-q"]).is_file()
+

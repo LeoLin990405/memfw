@@ -9,15 +9,20 @@ import json
 import os
 import re
 import stat
+import uuid
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Final, cast
 
 import yaml
+from filelock import FileLock
 
+from memfw.core.epistemic import EvidenceClass
 from memfw.core.local_data import ensure_private_dir, projection_dir, vault_key
+from memfw.history.redact import make_mature_secret_scanner
 from memfw.history.transcripts import check_private_location
+from memfw.ports.privacy import privacy_value
 from memfw.ports.write_gate import (
     WRITE_GATE_ENV,
     WRITE_GATE_MODES,
@@ -26,7 +31,20 @@ from memfw.ports.write_gate import (
     WriteGateRejectedError,
 )
 
-from .staging import CANDIDATES_DIR, StageResult, StagingError, count_quota_usage, stage_write
+from .staging import (
+    _LOCK_NAME,
+    CANDIDATES_DIR,
+    StageResult,
+    StagingError,
+    _atomic_link_file,
+    _deterministic_filename,
+    _open_dir_chain,
+    _unique_filename,
+    _validate_vault_root,
+    count_quota_usage,
+    read_staged_candidate,
+    stage_write,
+)
 from .write_gate import (
     ENTRY_PATHS,
     EntryPath,
@@ -39,9 +57,11 @@ from .write_gate import (
     WriteGate,
     WriteRequest,
     WriteValidationError,
+    body_content_hash,
     coerce_write_request,
-    noop_secret_scanner,
     normalize_source_app,
+    render_candidate_body,
+    render_candidate_markdown,
 )
 
 SHADOW_SCHEMA: Final[str] = "memory-write-shadow/1"
@@ -85,6 +105,8 @@ def resolve_write_gate_mode(
                 loaded = yaml.safe_load(cfg_path.read_text(encoding="utf-8"))
             except (OSError, yaml.YAMLError, UnicodeDecodeError) as exc:
                 raise ValueError("vault.yaml is unreadable") from exc
+            if loaded is not None and not isinstance(loaded, Mapping):
+                raise ValueError("vault.yaml must contain a mapping")
             if isinstance(loaded, Mapping):
                 runtime_sec = loaded.get("runtime")
                 if runtime_sec is not None:
@@ -149,16 +171,27 @@ def append_shadow_event(
     pid = str(event.get("proposal_id") or "").strip()[:128]
     if "\n" in pid or "\r" in pid or "/" in pid:
         pid = ""
-    raw_hash = str(event.get("content_sha256") or "")
+    raw_hash = str(event.get("content_sha256") or "").strip().lower()
+    hash_match = re.fullmatch(r"sha256:([a-f0-9]{16,64})", raw_hash)
     hash_clean = (
-        raw_hash
-        if re.fullmatch(r"sha256:[a-f0-9]{16}", raw_hash)
+        f"sha256:{hash_match.group(1)[:16]}"
+        if hash_match is not None
         else "sha256:" + hashlib.sha256(b"").hexdigest()[:16]
+    )
+    raw_ts = str(event.get("ts") or "").strip()
+    ts_clean = (
+        raw_ts
+        if raw_ts
+        and "\n" not in raw_ts
+        and "\r" not in raw_ts
+        and len(raw_ts) <= 64
+        and re.fullmatch(r"\d{4}-\d{2}-\d{2}T[0-9:.+-]+Z?", raw_ts)
+        else _utc_iso()
     )
 
     payload_obj = {
         "schema": SHADOW_SCHEMA,
-        "ts": _utc_iso(),
+        "ts": ts_clean,
         "vault_key": vk_clean,
         "entry_path": entry_clean,
         "mode": "shadow",
@@ -256,8 +289,11 @@ class MetaWriteGateHook:
             self.vault, mode=mode, environ=environ
         )
         self.context = context or SourceContext.from_env(environ)
+        effective_scanner = (
+            secret_scanner if secret_scanner is not None else make_mature_secret_scanner()
+        )
         self.gate = gate or WriteGate(
-            secret_scanner=secret_scanner,
+            secret_scanner=effective_scanner,
             epistemic_validator=epistemic_validator,
             quota=quota,
         )
@@ -283,24 +319,51 @@ class MetaWriteGateHook:
         kh_refs: Sequence[str] = (),
         source_session: str | None = None,
         source_path: str | None = None,
+        links: Sequence[Mapping[str, Any]] = (),
+        target_ids: Sequence[str] = (),
+        operation: str | None = None,
+        source: str | None = None,
+        causal_record: Mapping[str, Any] | None = None,
+        limitations: Sequence[str] = (),
+        experience: Mapping[str, Any] | None = None,
+        open_question: Mapping[str, Any] | None = None,
+        valid_to: str | None = None,
+        evidence_classes: Mapping[str, Any] | None = None,
+        extra: Mapping[str, Any] | None = None,
+        actor: str | None = None,
+        human_decision: bool | None = None,
+        previous_causal: str | None = None,
+        provenance: str | None = None,
+        source_app: str | None = None,
+        test_mode: bool | None = None,
+        stage_on_quarantine: bool = False,
     ) -> WriteGateOutcome:
         if self.mode == "off":
             return WriteGateOutcome(mode="off", allowed=True)
 
         vault_root = Path(vault).expanduser()
         current = (self.now or datetime.now(UTC)).astimezone(UTC)
-        source_app = normalize_source_app(self.context.source_app)
-        effective_session = (source_session or self.context.source_session or "").strip()
+        compact_ts = current.strftime("%Y%m%dT%H%M%SZ")
+        ctx_source_app = normalize_source_app(self.context.source_app)
+        raw_session = (source_session or self.context.source_session or "").strip()
+        effective_session = raw_session or f"local:{os.getpid()}:{compact_ts}"
         usage = _safe_quota_usage(
             vault_root,
-            source_app=source_app,
-            source_session=effective_session or f"local:{os.getpid()}",
+            source_app=ctx_source_app,
+            source_session=effective_session,
             now=current,
         )
 
         decision: GateDecision | None = None
+        req: WriteRequest | None = None
         validation_error = ""
+        scanner_error = ""
         try:
+            typed_evidence_classes = (
+                cast(Mapping[str, EvidenceClass], evidence_classes)
+                if evidence_classes is not None
+                else None
+            )
             req = WriteRequest(
                 entry_path=cast(EntryPath, entry_path),
                 content=content,
@@ -308,36 +371,65 @@ class MetaWriteGateHook:
                 memory_type=memory_type,
                 epistemic=epistemic,
                 causal=causal,
+                causal_record=causal_record,
+                limitations=tuple(limitations),
+                experience=experience,
+                open_question=open_question,
                 evidence=tuple(evidence),
                 privacy=privacy,
                 tags=tuple(tags),
                 related=tuple(related),
                 kh_refs=tuple(kh_refs),
+                links=tuple(links),
                 tenant=tenant,
+                valid_to=valid_to,
                 proposal_id=proposal_id,
-                source_session=source_session,
+                target_ids=tuple(target_ids),
+                operation=operation,
+                source=source,
+                provenance=provenance,
+                previous_causal=previous_causal,
+                evidence_classes=typed_evidence_classes,
+                actor=actor,
+                human_decision=human_decision,
+                source_app=source_app,
+                source_session=effective_session,
                 source_path=source_path,
+                test_mode=test_mode,
+                extra=dict(extra) if extra is not None else {},
             )
             decision = self.gate.evaluate(
                 req, context=self.context, usage=usage, now=current
             )
         except WriteValidationError as exc:
             validation_error = str(exc)
+        except Exception as exc:
+            scanner_error = str(exc) or "write gate evaluation failed"
 
-        would_reject = bool(validation_error) or (
-            decision is not None and decision.rejected
+        would_reject = (
+            bool(validation_error)
+            or bool(scanner_error)
+            or (decision is not None and decision.rejected)
         )
         would_quarantine = decision is not None and decision.quarantined
-        rule = "validation_error" if validation_error else (decision.rule if decision else "")
-        rules = (
-            ("validation_error",)
-            if validation_error
-            else (decision.rules if decision is not None else ())
-        )
+        if validation_error:
+            rule = "validation_error"
+            rules: tuple[str, ...] = ("validation_error",)
+        elif scanner_error:
+            rule = "scanner_error"
+            rules = ("scanner_error",)
+        elif decision is not None:
+            rule = decision.rule
+            rules = decision.rules
+        else:
+            rule = ""
+            rules = ()
         quarantine_reasons = decision.quarantine_reasons if decision is not None else ()
         lint_flags = decision.lint_flags if decision is not None else ()
-        reason = validation_error or (
-            (decision.hint or decision.reason) if decision is not None else ""
+        reason = (
+            validation_error
+            or scanner_error
+            or ((decision.hint or decision.reason) if decision is not None else "")
         )
 
         if self.mode == "shadow":
@@ -345,7 +437,7 @@ class MetaWriteGateHook:
                 vault_root,
                 entry_path=entry_path,
                 content=content,
-                source_app=source_app,
+                source_app=ctx_source_app,
                 proposal_id=proposal_id or "",
                 would_reject=would_reject,
                 would_quarantine=would_quarantine,
@@ -386,14 +478,50 @@ class MetaWriteGateHook:
                 outcome=outcome,
             )
 
+        staged_path: str | None = None
+        final_quarantined = would_quarantine
+        final_q_reasons = quarantine_reasons
+        final_lint = lint_flags
+        final_reason = reason
+        if would_quarantine and stage_on_quarantine and req is not None:
+            stage_res = stage_write(
+                vault_root,
+                req,
+                context=self.context,
+                gate=self.gate,
+                now=current,
+            )
+            if stage_res.rejected:
+                rej_outcome = WriteGateOutcome(
+                    mode="enforce",
+                    allowed=False,
+                    would_reject=True,
+                    rejected=True,
+                    rule=stage_res.rule,
+                    rules=stage_res.rules,
+                    lint_flags=stage_res.lint_flags,
+                    reason=stage_res.hint or stage_res.reason,
+                )
+                raise WriteGateRejectedError(
+                    f"write gate rejected ({stage_res.rule or stage_res.reason})",
+                    rule=stage_res.rule,
+                    outcome=rej_outcome,
+                )
+            staged_path = stage_res.staged_path
+            final_quarantined = stage_res.quarantined
+            final_q_reasons = stage_res.quarantine_reasons
+            final_lint = stage_res.lint_flags
+            final_reason = stage_res.hint or stage_res.reason
+
         return WriteGateOutcome(
             mode="enforce",
             allowed=True,
             would_quarantine=would_quarantine,
-            quarantined=would_quarantine,
-            quarantine_reasons=quarantine_reasons,
-            lint_flags=lint_flags,
-            reason=reason,
+            quarantined=final_quarantined,
+            quarantine_reasons=final_q_reasons,
+            lint_flags=final_lint,
+            reason=final_reason,
+            staged_path=staged_path,
         )
 
     def _best_effort_shadow(
@@ -436,6 +564,157 @@ class MetaWriteGateHook:
             )
         except Exception:
             pass  # best-effort: shadow logging must never block writes
+
+
+def _stage_conversation_links_passthrough(
+    vault: Path,
+    req: WriteRequest,
+    *,
+    context: SourceContext,
+    now: datetime | None = None,
+) -> StageResult:
+    """Stage conversation-links directly into ``_candidates/conversation-links/`` without
+    quarantine or write-gate rejection (preserving structural/path/idempotency guarantees).
+    """
+
+    vault_root = _validate_vault_root(vault)
+    current = (req.created_at or now or datetime.now(UTC)).astimezone(UTC)
+    compact_ts = current.strftime("%Y%m%dT%H%M%SZ")
+    created_iso = current.isoformat()
+    recorded_at = datetime.now(UTC).isoformat()
+
+    raw_title = req.title.strip() if isinstance(req.title, str) and req.title.strip() else None
+    title = " ".join(raw_title.split()) if raw_title is not None else "conversation-links candidate"
+    rendered_body, _ = render_candidate_body(title, req.content)
+    content_hash = body_content_hash(rendered_body)
+
+    source_app = normalize_source_app(context.source_app)
+    raw_session = (
+        req.source_session
+        if req.source_session is not None and req.source_session.strip()
+        else context.source_session
+    )
+    source_session = (raw_session or "").strip() or f"local:{os.getpid()}:{compact_ts}"
+    raw_path = (
+        req.source_path
+        if req.source_path is not None and req.source_path.strip()
+        else context.source_path
+    )
+    source_path = (raw_path or "").strip() or "entry:conversation-links"
+    proposal_id = req.proposal_id or f"wg-{uuid.uuid4().hex}"
+    resolved_privacy = privacy_value(req.privacy) or "local-private"
+    actor = (context.actor or "agent").strip() or "agent"
+    provenance = context.provenance or ("human-authored" if actor == "human" else "agent")
+
+    parts = (CANDIDATES_DIR, "conversation-links")
+    if req.proposal_id is not None:
+        filename = _deterministic_filename(proposal_id)
+    else:
+        filename = _unique_filename("conversation-links", title, proposal_id, compact_ts)
+    candidate_id = filename[:-3]
+    rel_staged = Path(*parts, filename).as_posix()
+
+    frontmatter: dict[str, Any] = {
+        "name": title,
+        "title": title,
+        "type": "candidate",
+        "lifecycle": "staged",
+        "status": "pending",
+        "entry_path": "conversation-links",
+        "proposal_id": proposal_id,
+        "source": req.source or "conversation-links",
+        "provenance": provenance,
+        "source_app": source_app,
+        "source_session": source_session,
+        "source_path": source_path,
+        "lint_version": context.lint_version,
+        "validator_version": context.validator_version,
+        "created_at": created_iso,
+        "recorded_at": recorded_at,
+        "content_hash": content_hash,
+        "authority": False,
+        "quarantined": False,
+        "privacy": resolved_privacy,
+        "tenant": req.tenant,
+        "tags": list(req.tags),
+        "related": list(req.related),
+        "links": [dict(link) for link in req.links],
+        "kh_refs": list(req.kh_refs),
+        "lint_flags": [],
+        "candidate_id": candidate_id,
+    }
+
+    cand_fd = _open_dir_chain(vault_root, (CANDIDATES_DIR,), create=True)
+    os.close(cand_fd)
+    lock_path = vault_root / CANDIDATES_DIR / _LOCK_NAME
+    if lock_path.is_symlink():
+        raise StagingError(f"write gate lock must not be a symlink: {lock_path}")
+
+    with FileLock(str(lock_path)):
+        dir_fd = _open_dir_chain(vault_root, parts, create=True)
+        try:
+            target_path = vault_root / rel_staged
+            if req.proposal_id is not None and target_path.exists():
+                existing = read_staged_candidate(target_path, vault=vault_root, now=current)
+                if (
+                    existing.proposal_id == proposal_id
+                    and existing.content_hash == content_hash
+                ):
+                    return StageResult(
+                        staged=True,
+                        rejected=False,
+                        quarantined=False,
+                        authority=False,
+                        entry_path="conversation-links",
+                        candidate_id=existing.candidate_id,
+                        proposal_id=existing.proposal_id,
+                        staged_path=existing.relative_path,
+                        reason="",
+                        rule="",
+                        rules=(),
+                        hint="",
+                        quarantine_reasons=(),
+                        lint_flags=(),
+                        source_app=existing.source_app,
+                        source_session=existing.source_session,
+                        source_path=existing.source_path,
+                        lint_version=existing.lint_version,
+                        validator_version=existing.validator_version,
+                        created_at=existing.created_at,
+                        recorded_at=existing.recorded_at,
+                        expires_at=existing.expires_at,
+                        idempotent_reuse=True,
+                    )
+            markdown = render_candidate_markdown(frontmatter, rendered_body)
+            _atomic_link_file(dir_fd, filename, markdown)
+        except FileExistsError as exc:
+            raise StagingError(f"candidate file already exists: {rel_staged}") from exc
+        finally:
+            os.close(dir_fd)
+
+    return StageResult(
+        staged=True,
+        rejected=False,
+        quarantined=False,
+        authority=False,
+        entry_path="conversation-links",
+        candidate_id=candidate_id,
+        proposal_id=proposal_id,
+        staged_path=rel_staged,
+        reason="",
+        rule="",
+        rules=(),
+        hint="",
+        quarantine_reasons=(),
+        lint_flags=(),
+        source_app=source_app,
+        source_session=source_session,
+        source_path=source_path,
+        lint_version=context.lint_version,
+        validator_version=context.validator_version,
+        created_at=created_iso,
+        recorded_at=recorded_at,
+    )
 
 
 def stage_conversation_links(
@@ -493,32 +772,40 @@ def stage_conversation_links(
             kh_refs=req.kh_refs,
             source_session=req.source_session,
             source_path=req.source_path,
+            links=req.links,
+            target_ids=req.target_ids,
+            operation=req.operation,
+            source=req.source,
+            causal_record=req.causal_record,
+            limitations=req.limitations,
+            experience=req.experience,
+            open_question=req.open_question,
+            valid_to=req.valid_to,
+            evidence_classes=req.evidence_classes,
+            extra=req.extra,
+            actor=req.actor,
+            human_decision=req.human_decision,
+            previous_causal=req.previous_causal,
+            provenance=req.provenance,
+            source_app=req.source_app,
+            test_mode=req.test_mode,
         )
 
     if resolved_mode in ("off", "shadow"):
-        # Neither 'off' nor 'shadow' enforces rejection/quarantine; preserve structural
-        # server-side frontmatter rendering & symlink-safe staging under conversation-links/.
-        passthrough_gate = WriteGate(
-            secret_scanner=noop_secret_scanner,
-            epistemic_validator=lambda *_args, **_kwargs: None,
-            quota=QuotaConfig(
-                session_limit=10**9,
-                daily_app_limit=10**9,
-                hard_quota_limit=None,
-                long_content_chars=10**9,
-            ),
-        )
-        return stage_write(
-            vault_root, req, context=ctx, gate=passthrough_gate, now=now
+        return _stage_conversation_links_passthrough(
+            vault_root, req, context=ctx, now=now
         )
 
+    effective_scanner = (
+        secret_scanner if secret_scanner is not None else make_mature_secret_scanner()
+    )
     result = stage_write(
         vault_root,
         req,
         context=ctx,
         gate=gate,
         quota=quota,
-        secret_scanner=secret_scanner,
+        secret_scanner=effective_scanner,
         epistemic_validator=epistemic_validator,
         now=now,
     )

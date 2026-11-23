@@ -179,6 +179,7 @@ class Runtime:
         lifecycle_source: Path | None = None,
         write_gate_mode: WriteGateMode | None = None,
         write_gate_hook: WriteGateHook | None = None,
+        source_app: str | None = None,
     ) -> None:
         self.root = root
         #: Replaces ``runtime.recall.lifecycle_source`` when set (the C4
@@ -188,6 +189,7 @@ class Runtime:
         self._embedding_allow_remote = embedding_allow_remote
         self._write_gate_mode = write_gate_mode
         self._write_gate_hook = write_gate_hook
+        self._source_app = source_app
         self.tenant = tenant
         #: Privacy levels this interface may return (MM0). ``None`` filters
         #: nothing, the behaviour before MM0.
@@ -558,6 +560,7 @@ class Runtime:
             record_access=self.record_access(),
             write_gate_hook=self._write_gate_hook,
             write_gate_mode=self._write_gate_mode,
+            source_app=self._source_app,
         )
 
     def related(self, repository: Repository, memory_id: str, limit: int) -> dict[str, Any]:
@@ -657,6 +660,9 @@ class Runtime:
             until=until,
             stale_days=stale_days,
             min_events=min_events,
+            write_gate_hook=self._write_gate_hook,
+            write_gate_mode=self._write_gate_mode,
+            source_app=self._source_app,
         )
 
     def staged_dreams(self, repository: Repository) -> tuple[list[dict[str, Any]], list[str]]:
@@ -1370,6 +1376,7 @@ def build_runtime(
     lifecycle_source: Path | None = None,
     write_gate_mode: WriteGateMode | None = None,
     write_gate_hook: WriteGateHook | None = None,
+    source_app: str | None = None,
 ) -> Runtime:
     """The default assembly: today's behaviour unless a switch is set.
 
@@ -1400,6 +1407,7 @@ def build_runtime(
         lifecycle_source=lifecycle_source,
         write_gate_mode=write_gate_mode,
         write_gate_hook=write_gate_hook,
+        source_app=source_app,
     )
 
 

@@ -8,7 +8,7 @@ through an injected hook from ``L4``/``L5`` without cross-importing
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Final, Literal, Protocol, runtime_checkable
@@ -93,6 +93,24 @@ class WriteGateHook(Protocol):
         kh_refs: Sequence[str] = (),
         source_session: str | None = None,
         source_path: str | None = None,
+        links: Sequence[Mapping[str, Any]] = (),
+        target_ids: Sequence[str] = (),
+        operation: str | None = None,
+        source: str | None = None,
+        causal_record: Mapping[str, Any] | None = None,
+        limitations: Sequence[str] = (),
+        experience: Mapping[str, Any] | None = None,
+        open_question: Mapping[str, Any] | None = None,
+        valid_to: str | None = None,
+        evidence_classes: Mapping[str, Any] | None = None,
+        extra: Mapping[str, Any] | None = None,
+        actor: str | None = None,
+        human_decision: bool | None = None,
+        previous_causal: str | None = None,
+        provenance: str | None = None,
+        source_app: str | None = None,
+        test_mode: bool | None = None,
+        stage_on_quarantine: bool = False,
     ) -> WriteGateOutcome: ...
 
 

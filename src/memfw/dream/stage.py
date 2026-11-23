@@ -141,23 +141,41 @@ def stage(
     """
 
     check_dream_id(dream_id)
-    if write_gate_hook is not None and write_gate_hook.mode != "off":
-        for oid, items in group_by_concept(candidates).items():
-            payload_text = "\n".join(
-                json.dumps(item.as_dict(), ensure_ascii=False, sort_keys=True)
-                for item in items
-            )
+    grouped = group_by_concept(candidates)
+    concept_payloads: dict[str, str] = {
+        oid: "\n".join(
+            json.dumps(item.as_dict(), ensure_ascii=False, sort_keys=True) for item in items
+        )
+        for oid, items in grouped.items()
+    }
+    if write_gate_hook is not None and write_gate_hook.mode == "enforce":
+        for oid, payload_text in concept_payloads.items():
             write_gate_hook.check_write(
                 vault,
                 entry_path="dream",
                 content=payload_text,
                 title=f"dream:{oid}",
                 proposal_id=dream_id,
+                stage_on_quarantine=False,
             )
-    # Transaction time: the server clock, never the caller's injected one.
-    recorded_at = datetime.now(UTC).isoformat()
+    quarantined_paths: dict[str, str] = {}
     opened: list[int] = []
+    dream_published = False
     try:
+        if write_gate_hook is not None and write_gate_hook.mode != "off":
+            for oid, payload_text in concept_payloads.items():
+                outcome = write_gate_hook.check_write(
+                    vault,
+                    entry_path="dream",
+                    content=payload_text,
+                    title=f"dream:{oid}",
+                    proposal_id=dream_id,
+                    stage_on_quarantine=(write_gate_hook.mode == "enforce"),
+                )
+                if outcome.quarantined and outcome.staged_path is not None:
+                    quarantined_paths[oid] = outcome.staged_path
+        # Transaction time: the server clock, never the caller's injected one.
+        recorded_at = datetime.now(UTC).isoformat()
         root = os.open(Path(vault), _DIR_FLAGS & ~getattr(os, "O_NOFOLLOW", 0))
         opened.append(root)
         candidates_dir = _child_dir(root, DREAM_DIR.parts[0], create=True)
@@ -176,7 +194,9 @@ def stage(
         written: list[str] = []
         try:
             names: dict[str, str] = {}
-            for oid, items in group_by_concept(candidates).items():
+            for oid, items in grouped.items():
+                if oid in quarantined_paths:
+                    continue
                 name = candidate_filename(oid)
                 if name in names.values():
                     stem = name[:-3]
@@ -189,7 +209,13 @@ def stage(
                     work, name, render_concept(dream_id, oid, items, created_at, recorded_at)
                 )
                 written.append(name)
-            full_report = {**report, "files": names, "recorded_at": recorded_at}
+            full_report: dict[str, Any] = {
+                **report,
+                "files": names,
+                "recorded_at": recorded_at,
+            }
+            if quarantined_paths:
+                full_report["quarantined"] = dict(quarantined_paths)
             _write_new(
                 work,
                 "report.json",
@@ -203,6 +229,7 @@ def stage(
                 os.rename(temporary, dream_id, src_dir_fd=base, dst_dir_fd=base)
             except OSError as exc:
                 raise DreamExistsError(f"dream {dream_id} is already staged") from exc
+            dream_published = True
         except BaseException:
             for name in written:
                 try:
@@ -217,6 +244,12 @@ def stage(
     except NotADirectoryError as exc:
         raise DreamStageError(f"refusing to stage dreams: {exc.strerror}") from exc
     finally:
+        if not dream_published:
+            for rel_q in quarantined_paths.values():
+                try:
+                    (Path(vault) / rel_q).unlink(missing_ok=True)
+                except OSError:
+                    pass
         for descriptor in reversed(opened):
             os.close(descriptor)
     return DREAM_DIR / dream_id

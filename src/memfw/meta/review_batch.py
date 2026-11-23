@@ -92,6 +92,17 @@ def _fsync_dir_fd(dir_fd: int) -> None:
         pass
 
 
+def _effective_entry_path(record: StagedCandidateRecord) -> str:
+    """Resolve candidate category from frontmatter or ``_candidates/<lane>/`` parent dir."""
+
+    if record.entry_path in ENTRY_PATHS:
+        return record.entry_path
+    parts = Path(record.relative_path).parts
+    if len(parts) >= 3 and parts[0] == CANDIDATES_DIR and parts[1] in ENTRY_PATHS:
+        return parts[1]
+    return record.entry_path
+
+
 def list_batch_candidates(
     vault: Path | str,
     *,
@@ -121,7 +132,9 @@ def list_batch_candidates(
             now=now,
         )
         if category is not None:
-            quarantined = [rec for rec in quarantined if rec.entry_path == category]
+            quarantined = [
+                rec for rec in quarantined if _effective_entry_path(rec) == category
+            ]
         records.extend(quarantined)
 
     target_app = (
@@ -163,13 +176,7 @@ def _safe_relative_parts(record: StagedCandidateRecord, vault_root: Path) -> tup
     return parts
 
 
-def _append_audit_records(cand_fd: int, records: Sequence[dict[str, Any]]) -> None:
-    if not records:
-        return
-    lines = [
-        json.dumps(entry, ensure_ascii=False, separators=(",", ":")) + "\n" for entry in records
-    ]
-    payload = "".join(lines).encode("utf-8")
+def _open_audit_fd(cand_fd: int) -> int:
     try:
         fd = os.open(
             REVIEW_AUDIT_FILENAME,
@@ -190,6 +197,20 @@ def _append_audit_records(cand_fd: int, records: Sequence[dict[str, Any]]) -> No
             os.fchmod(fd, 0o600)
         except OSError:
             pass
+    except Exception:
+        os.close(fd)
+        raise
+    return fd
+
+
+def _write_audit_fd(fd: int, cand_fd: int, records: Sequence[dict[str, Any]]) -> None:
+    if not records:
+        return
+    lines = [
+        json.dumps(entry, ensure_ascii=False, separators=(",", ":")) + "\n" for entry in records
+    ]
+    payload = "".join(lines).encode("utf-8")
+    try:
         view = memoryview(payload)
         written = 0
         while written < len(payload):
@@ -200,8 +221,6 @@ def _append_audit_records(cand_fd: int, records: Sequence[dict[str, Any]]) -> No
         os.fsync(fd)
     except OSError as exc:
         raise StagingError(f"cannot write review-audit.jsonl: {exc.strerror}") from exc
-    finally:
-        os.close(fd)
     _fsync_dir_fd(cand_fd)
 
 
@@ -350,13 +369,16 @@ def batch_review_candidates(
             ] = []
             seen_dests: set[tuple[str, ...]] = set()
             for record in matched:
-                if record.entry_path not in ENTRY_PATHS:
-                    raise StagingError(f"unsupported candidate entry_path: {record.entry_path!r}")
+                effective_category = _effective_entry_path(record)
+                if effective_category not in ENTRY_PATHS:
+                    raise StagingError(
+                        f"unsupported candidate entry_path: {record.entry_path!r}"
+                    )
                 src_parts = _safe_relative_parts(record, vault_root)
                 dst_parts: tuple[str, ...] = (
                     CANDIDATES_DIR,
                     dest_bucket,
-                    record.entry_path,
+                    effective_category,
                     src_parts[-1],
                 )
                 if dst_parts in seen_dests:
@@ -376,7 +398,7 @@ def batch_review_candidates(
                     "reviewer": clean_reviewer,
                     "actor": human_ctx.actor,
                     "decided_at": decided_at,
-                    "category": record.entry_path,
+                    "category": effective_category,
                     "candidate_id": record.candidate_id,
                     "proposal_id": record.proposal_id,
                     "content_hash": record.content_hash,
@@ -388,15 +410,19 @@ def batch_review_candidates(
                 }
                 planned.append((record, src_parts, dst_parts, entry))
 
-            if not dry_run:
+            if not dry_run and planned:
+                audit_fd = _open_audit_fd(cand_fd)
                 audit_entries: list[dict[str, Any]] = []
                 try:
-                    for _record, src_parts, dst_parts, entry in planned:
-                        _atomic_move_candidate(vault_root, src_parts, dst_parts)
-                        audit_entries.append(entry)
+                    try:
+                        for _record, src_parts, dst_parts, entry in planned:
+                            _atomic_move_candidate(vault_root, src_parts, dst_parts)
+                            audit_entries.append(entry)
+                    finally:
+                        if audit_entries:
+                            _write_audit_fd(audit_fd, cand_fd, audit_entries)
                 finally:
-                    if audit_entries:
-                        _append_audit_records(cand_fd, audit_entries)
+                    os.close(audit_fd)
 
             return {
                 "schema": AUDIT_SCHEMA,

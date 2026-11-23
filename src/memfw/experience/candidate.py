@@ -72,15 +72,27 @@ def stage_candidate(
 
     base = Path(root).expanduser()
     if write_gate_hook is not None and write_gate_hook.mode != "off":
-        write_gate_hook.check_write(
+        exp_obj = draft.values.get("experience")
+        exp_payload = (
+            exp_obj.model_dump(mode="json")
+            if exp_obj is not None and hasattr(exp_obj, "model_dump")
+            else None
+        )
+        outcome = write_gate_hook.check_write(
             base,
             entry_path="propose",
             content=draft.body,
             title=draft.title,
-            memory_type="experience",
+            memory_type=str(draft.values.get("type") or "experience-point"),
             epistemic="experience",
             causal="none",
+            tags=[str(item) for item in draft.values.get("tags") or ()],
+            evidence=[str(item) for item in draft.values.get("evidence") or ()],
+            experience=exp_payload,
+            stage_on_quarantine=True,
         )
+        if outcome.quarantined and outcome.staged_path is not None:
+            return Path(outcome.staged_path)
     directory = base / CANDIDATE_DIR
     directory.mkdir(parents=True, exist_ok=True)
     if directory.is_symlink():
@@ -153,15 +165,22 @@ def stage_invalidation(
 
     base = Path(root).expanduser()
     if write_gate_hook is not None and write_gate_hook.mode != "off":
-        write_gate_hook.check_write(
+        exp_payload = (
+            experience.model_dump(mode="json") if hasattr(experience, "model_dump") else None
+        )
+        outcome = write_gate_hook.check_write(
             base,
             entry_path="propose",
             content=reason,
             title=title,
-            memory_type="experience",
+            memory_type="experience-point",
             epistemic="experience",
             causal="none",
+            experience=exp_payload,
+            stage_on_quarantine=True,
         )
+        if outcome.quarantined and outcome.staged_path is not None:
+            return Path(outcome.staged_path)
     directory = base / CANDIDATE_DIR
     directory.mkdir(parents=True, exist_ok=True)
     if directory.is_symlink():

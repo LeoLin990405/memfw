@@ -101,7 +101,7 @@ def stage_candidates(
 
     check_ingest_args(proposal_id, source)
     check_name(ingestor, what="ingestor")
-    prepared: list[tuple[str, str, bytes]] = []
+    prepared: list[tuple[str, str, bytes, IngestItem]] = []
     batch: set[str] = set()
     duplicates: list[str] = []
     for item in items:
@@ -131,11 +131,11 @@ def stage_candidates(
             duplicates.append(identifier)
             continue
         batch.add(identifier)
-        prepared.append((identifier, digest, data + b"\n"))
-    if write_gate_hook is not None and write_gate_hook.mode != "off":
-        for item in items:
-            if not isinstance(item, IngestItem):
-                raise StagingError("items must be IngestItem values")
+        prepared.append((identifier, digest, data + b"\n", item))
+
+    if write_gate_hook is not None and write_gate_hook.mode == "enforce":
+        for _identifier, _digest, _data, item in prepared:
+            extra_meta = {"item_metadata": dict(item.metadata)} if item.metadata else None
             write_gate_hook.check_write(
                 vault,
                 entry_path="candidates",
@@ -143,18 +143,51 @@ def stage_candidates(
                 title=item.title,
                 proposal_id=proposal_id,
                 source_path=item.external_ref,
+                extra=extra_meta,
+                stage_on_quarantine=False,
             )
 
-    directory = candidate_directory(vault, ingestor)
+    quarantined_ids: set[str] = set()
+    quarantined_paths: list[Path] = []
     staged: list[str] = []
-    for identifier, digest, data in prepared:
-        if _write_new(directory, identifier, data):
-            staged.append(identifier)
-            continue
-        if _existing_digest(directory / f"{identifier}.json") != digest:
-            raise StagingError("a different candidate already uses this id")
-        duplicates.append(identifier)
-    return StageResult(staged=tuple(staged), duplicates=tuple(duplicates))
+    vault_root = Path(vault).expanduser()
+    try:
+        if write_gate_hook is not None and write_gate_hook.mode != "off":
+            for identifier, _digest, _data, item in prepared:
+                extra_meta = {"item_metadata": dict(item.metadata)} if item.metadata else None
+                outcome = write_gate_hook.check_write(
+                    vault,
+                    entry_path="candidates",
+                    content=item.body,
+                    title=item.title,
+                    proposal_id=proposal_id,
+                    source_path=item.external_ref,
+                    extra=extra_meta,
+                    stage_on_quarantine=(write_gate_hook.mode == "enforce"),
+                )
+                if outcome.quarantined:
+                    quarantined_ids.add(identifier)
+                    if outcome.staged_path:
+                        quarantined_paths.append(vault_root / outcome.staged_path)
+
+        directory = candidate_directory(vault, ingestor)
+        for identifier, digest, data, _item in prepared:
+            if identifier in quarantined_ids:
+                continue
+            if _write_new(directory, identifier, data):
+                staged.append(identifier)
+                continue
+            if _existing_digest(directory / f"{identifier}.json") != digest:
+                raise StagingError("a different candidate already uses this id")
+            duplicates.append(identifier)
+        return StageResult(staged=tuple(staged), duplicates=tuple(duplicates))
+    except Exception:
+        for q_path in quarantined_paths:
+            try:
+                q_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+        raise
 
 
 def _write_new(directory: Path, identifier: str, data: bytes) -> bool:

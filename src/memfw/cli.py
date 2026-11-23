@@ -2109,6 +2109,54 @@ def cold_restore(
         raise typer.BadParameter(str(exc)) from exc
 
 
+def _check_proposal_gate(
+    root: Path,
+    *,
+    memory_id: str,
+    operation: str,
+    rationale: str,
+    payload: str,
+    changes: dict[str, Any],
+    agent_id: str,
+    dry_run: bool,
+) -> None:
+    from .meta import (
+        MetaWriteGateHook,
+        SourceContext,
+        normalize_source_app,
+        resolve_write_gate_mode,
+    )
+
+    mode = resolve_write_gate_mode(root)
+    if dry_run and mode != "enforce":
+        return
+    ctx = SourceContext(actor="agent", source_app=normalize_source_app(agent_id))
+    hook = MetaWriteGateHook(root, mode=mode, context=ctx)
+    raw_tags = changes.get("tags")
+    tags = [str(item) for item in raw_tags] if isinstance(raw_tags, list) else ()
+    raw_evidence = changes.get("evidence")
+    evidence = [str(item) for item in raw_evidence] if isinstance(raw_evidence, list) else ()
+    raw_epistemic = changes.get("epistemic")
+    epistemic = raw_epistemic if isinstance(raw_epistemic, str) else None
+    raw_causal = changes.get("causal")
+    causal = raw_causal if isinstance(raw_causal, str) else "none"
+    raw_privacy = changes.get("privacy")
+    privacy = raw_privacy if isinstance(raw_privacy, str) else None
+    hook.check_write(
+        root,
+        entry_path="propose",
+        content=f"{rationale}\n{payload}".strip(),
+        title=f"{operation}:{memory_id}",
+        epistemic=epistemic,
+        causal=causal,
+        evidence=evidence,
+        tags=tags,
+        privacy=privacy,
+        operation=operation,
+        target_ids=(memory_id,),
+    )
+
+
 @app.command("record-proposal")
 def record_proposal(
     memory_id: Annotated[str, typer.Argument()],
@@ -2132,12 +2180,23 @@ def record_proposal(
     if dry_run:
         # The same checks the real run makes, minus the append; nothing stricter.
         try:
-            _repo(root).check_proposal(
+            repository = _repo(root)
+            repository.check_proposal(
                 memory_id=memory_id,
                 operation=operation,
                 changes=changes,
                 agent_id=agent_id,
                 signature=signature,
+            )
+            _check_proposal_gate(
+                repository.root,
+                memory_id=memory_id,
+                operation=operation,
+                rationale=rationale,
+                payload=payload,
+                changes=changes,
+                agent_id=agent_id,
+                dry_run=True,
             )
         except (MemfwError, ValueError) as exc:
             raise typer.BadParameter(str(exc)) from exc
@@ -2149,13 +2208,15 @@ def record_proposal(
         return
     try:
         repository = _repo(root)
-        from .meta import MetaWriteGateHook
-
-        MetaWriteGateHook(repository.root).check_write(
+        _check_proposal_gate(
             repository.root,
-            entry_path="propose",
-            content=f"{rationale}\n{payload}".strip(),
-            title=f"{operation}:{memory_id}",
+            memory_id=memory_id,
+            operation=operation,
+            rationale=rationale,
+            payload=payload,
+            changes=changes,
+            agent_id=agent_id,
+            dry_run=False,
         )
         event = repository.record_proposal(
             memory_id=memory_id,
@@ -3320,6 +3381,7 @@ HELP_PANELS: dict[str, str] = {
     "candidates": PANEL_APPROVAL,
     "candidate-apply": PANEL_APPROVAL,
     "candidates-expire": PANEL_APPROVAL,
+    "candidates-review": PANEL_APPROVAL,
     "capture": PANEL_APPROVAL,
     "consolidate": PANEL_APPROVAL,
     "dream": PANEL_APPROVAL,
