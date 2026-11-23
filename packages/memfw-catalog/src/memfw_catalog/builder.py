@@ -1384,13 +1384,9 @@ class CatalogBuilder:
 
     def _event_tombstones(self, old: _OldState) -> set[tuple[str, str, str]]:
         tombstones = set(old.tombstones)
-        latest: dict[str, Tombstone] = {}
+        markers: list[tuple[Tombstone, str, bool]] = []
         for ref, reason, stamp in sorted(tombstones):
-            marker = Tombstone(ref=ref, reason=reason, time=stamp)
-            key = str(marker.ref)
-            previous = latest.get(key)
-            if previous is None or marker.time >= previous.time:
-                latest[key] = marker
+            markers.append((Tombstone(ref=ref, reason=reason, time=stamp), stamp, False))
 
         path = self.root / "events.jsonl"
         if not path.exists():
@@ -1409,18 +1405,21 @@ class CatalogBuilder:
             ref = _normalize_ref(event.get("memory_id"), bare_memory=True)
             stamp = str(event.get("timestamp") or "1970-01-01T00:00:00Z")
             if kind in {"delete", "external_delete", "forget"}:
-                marker = Tombstone(ref=ref, reason="deleted", time=stamp)
-                previous = latest.get(ref)
-                if previous is None or marker.time >= previous.time:
-                    tombstones.add((ref, "deleted", stamp))
-                    latest[ref] = marker
+                markers.append((Tombstone(ref=ref, reason="deleted", time=stamp), stamp, False))
             elif kind in {"create", "update", "external_edit", "memory_restore"}:
-                marker = Tombstone(ref=ref, reason="restored", time=stamp)
-                previous = latest.get(ref)
-                if previous is None or marker.time >= previous.time:
-                    tombstones = {row for row in tombstones if row[0] != ref}
-                    # Remember restores so a later, older delete cannot resurrect one.
-                    latest[ref] = marker
+                markers.append((Tombstone(ref=ref, reason="restored", time=stamp), stamp, True))
+
+        # Fold by event time, not log order. Restores win ties and clear all older history.
+        tombstones.clear()
+        for marker, stamp, restored in sorted(
+            markers,
+            key=lambda item: (item[0].time, item[2], str(item[0].ref), item[0].reason, item[1]),
+        ):
+            ref = str(marker.ref)
+            if restored:
+                tombstones = {row for row in tombstones if row[0] != ref}
+            else:
+                tombstones.add((ref, marker.reason, stamp))
         return tombstones
 
     def _admission_counts(self, objects: dict[str, _Object]) -> dict[str, object]:
