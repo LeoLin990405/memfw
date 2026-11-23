@@ -15,7 +15,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from typing import Literal, Protocol
 
-import jieba  # type: ignore[import-untyped]
+import jieba
 
 from . import http as notes_http
 from .feedback import CandidateTrace, FeedbackStore, RetrievalTrace

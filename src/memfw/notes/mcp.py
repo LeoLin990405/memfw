@@ -22,6 +22,7 @@ import argparse
 import json
 import os
 import sqlite3
+import stat
 import sys
 from pathlib import Path
 from typing import Any
@@ -36,7 +37,14 @@ from ..ports.privacy import (
 )
 from ..related import RelatedIndex
 from .feedback import FeedbackEvent, FeedbackStore
-from .index import HttpEmbeddingProvider, NoteParseError, NotesIndex, split_frontmatter
+from .index import (
+    HttpEmbeddingProvider,
+    NoteParseError,
+    NotesIndex,
+    note_file_inside_root,
+    split_frontmatter,
+)
+from .path_map import NotePathMap, clean_relative_note_path, exact_disk_file
 from .retrieval import HttpRerankerProvider, NotesRetriever, RetrievalConfig, query_coverage
 
 SERVER_INFO = {"name": "memfw-notes", "version": "0.5.0"}
@@ -297,16 +305,42 @@ class NotesGateway:
         if name == "notes_status":
             return self._status()
         if name == "notes_get":
-            rel = str(args.get("path") or "").strip().lstrip("/")
-            if not rel or ".." in Path(rel).parts:
+            raw_rel = str(args.get("path") or "").strip().lstrip("/")
+            rel = clean_relative_note_path(raw_rel)
+            if rel is None:
                 raise ValueError("unsafe note path")
-            path = (self.root / rel).resolve()
-            if self.root not in path.parents or not path.is_file():
-                raise FileNotFoundError(rel)
-            if not self.admitted(rel):
+            resolved_rel = rel
+            path = exact_disk_file(self.root, rel)
+            if path is None:
+                resolution = NotePathMap.from_root(self.root).resolve(rel)
+                if (
+                    resolution.status not in {"exact", "handelized"}
+                    or resolution.resolved is None
+                ):
+                    raise FileNotFoundError(raw_rel)
+                resolved_rel = resolution.resolved
+                path = exact_disk_file(self.root, resolved_rel)
+            if path is None or not note_file_inside_root(path, self.root):
+                raise FileNotFoundError(raw_rel)
+            if not self.admitted(resolved_rel):
                 # The same answer as a missing note: existence is not revealed.
-                raise FileNotFoundError(rel)
-            return {"path": rel, "content": path.read_text(encoding="utf-8", errors="replace")}
+                raise FileNotFoundError(raw_rel)
+            flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+            try:
+                fd = os.open(path, flags)
+            except OSError:
+                raise FileNotFoundError(raw_rel) from None
+            try:
+                is_reg = stat.S_ISREG(os.fstat(fd).st_mode)
+            except OSError:
+                os.close(fd)
+                raise FileNotFoundError(raw_rel) from None
+            if not is_reg:
+                os.close(fd)
+                raise FileNotFoundError(raw_rel)
+            with os.fdopen(fd, "r", encoding="utf-8", errors="replace") as stream:
+                content = stream.read()
+            return {"path": resolved_rel, "content": content}
         if name == "notes_search":
             query = str(args.get("query") or "")
             limit = max(1, min(int(args.get("limit", 10)), 50))

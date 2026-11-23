@@ -278,6 +278,8 @@ def test_every_port_has_at_least_two_implementations() -> None:
 
 @pytest.mark.parametrize("name", sorted(RECALL))
 def test_recall_providers_pass_the_same_contract(tmp_path: Path, name: str) -> None:
+    if name == "hybrid":
+        pytest.importorskip("sqlite_vec", reason="sqlite_vec optional dependency not installed")
     repository = _vault(tmp_path)
     provider = RECALL[name](repository.root)
     tenants = {doc.id: doc.tenant for doc in repository.list()}

@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
+
 from memfw.core.repository import Repository
 from memfw.notes.index import NotesIndex
 from memfw.related import RelatedIndex
@@ -58,6 +60,7 @@ def test_related_returns_backlinks_and_memory_explicit(tmp_path: Path) -> None:
 
 
 def test_semantic_edges_are_opt_in_and_cross_source(tmp_path: Path) -> None:
+    pytest.importorskip("sqlite_vec", reason="sqlite_vec optional dependency not installed")
     from memfw.notes import HashEmbeddingProvider
 
     notes = tmp_path / "notes"

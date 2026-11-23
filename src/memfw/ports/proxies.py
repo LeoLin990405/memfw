@@ -860,10 +860,47 @@ def _segment(
     )
 
 
+_MAX_JSON_DEPTH = 64
+
+
+def _nesting_exceeds(text: str, limit: int = _MAX_JSON_DEPTH) -> bool:
+    """Whether ``[``/``{`` nesting outside strings is past ``limit``.
+
+    Python 3.14's JSON parser accepts nesting that used to raise
+    ``RecursionError``. The limit is checked on the text first, so a very
+    deep value is refused before it is built.
+    """
+
+    depth = 0
+    in_string = False
+    escaped = False
+    for char in text:
+        if in_string:
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == '"':
+                in_string = False
+        elif char == '"':
+            in_string = True
+        elif char in "[{":
+            depth += 1
+            if depth > limit:
+                return True
+        elif char in "]}":
+            depth = max(0, depth - 1)
+    return False
+
+
 def load_proxy_import(
     text: str | bytes, *, media_type: str, known: SourceDimensions | None = None
 ) -> ProxyImport:
     """:func:`parse_proxy_import` on JSON text (duplicate keys are refused)."""
+
+    raw = text.decode("utf-8") if isinstance(text, (bytes, bytearray)) else text
+    if isinstance(raw, str) and _nesting_exceeds(raw):
+        raise ProxyFormatError("not valid JSON: nested too deeply")
 
     def no_duplicates(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
         result: dict[str, Any] = {}
@@ -874,7 +911,7 @@ def load_proxy_import(
         return result
 
     try:
-        payload = json.loads(text, object_pairs_hook=no_duplicates)
+        payload = json.loads(raw, object_pairs_hook=no_duplicates)
     except ProxyFormatError:
         raise
     except (ValueError, UnicodeDecodeError) as exc:

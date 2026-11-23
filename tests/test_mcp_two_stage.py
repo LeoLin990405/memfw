@@ -477,6 +477,7 @@ def test_filter_with_as_of_and_history_through_mcp(
 
 
 def test_embedder_path_keeps_tenant_and_allowed_sources(tmp_path: Path) -> None:
+    pytest.importorskip("sqlite_vec", reason="sqlite_vec optional dependency not installed")
     repository = _vault(tmp_path)
     embedder = HashEmbeddingProvider(dimension=64)
     query = "what is the nightly plan for the storage box"

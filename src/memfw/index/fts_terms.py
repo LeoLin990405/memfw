@@ -21,7 +21,7 @@ def jieba_segmenter() -> Callable[[str], list[str]]:
     """Segmenter used to store and to query a unicode61 index."""
 
     try:
-        import jieba  # type: ignore[import-untyped]
+        import jieba
     except ImportError as exc:
         raise RuntimeError(
             "SQLite FTS5 trigram is unavailable and jieba is required for the unicode61 fallback; "
