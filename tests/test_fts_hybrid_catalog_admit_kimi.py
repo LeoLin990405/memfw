@@ -51,10 +51,16 @@ def test_hybrid_switch_matches_old_visibility_rules(monkeypatch: pytest.MonkeyPa
     )
 
 
-def test_fts_switch_matches_old_related_rules(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+def test_fts_switch_matches_old_related_rules(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
     root = tmp_path / "vault"
     (root / "memories").mkdir(parents=True)
-    for memory_id, privacy in (("public-doc", "public"), ("private-doc", "local-private"), ("bad-doc", "unknown")):
+    for memory_id, privacy in (
+        ("public-doc", "public"),
+        ("private-doc", "local-private"),
+        ("bad-doc", "unknown"),
+    ):
         (root / "memories" / f"{memory_id}.md").write_text(
             "---\n"
             f"id: {memory_id}\n"
