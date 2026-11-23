@@ -1253,3 +1253,83 @@ def test_audit_signer_key_isolation_unknown_tilde_and_quoted_options(
     assert unquoted_report["ok"] is False
     assert "signer_sk_no_touch_required" in _warning_codes(unquoted_report)
 
+
+def test_audit_signer_key_isolation_non_symlink_dotdot_and_nul_basename(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _isolate_env(monkeypatch, tmp_path)
+    ssh_empty = tmp_path / "ssh-empty"
+    ssh_empty.mkdir(mode=0o700)
+    os.chmod(ssh_empty, 0o700)
+
+    # 1. vault.yaml with relative '../trust_rel/allowed_signers' on a 0o777 dir with co-located key
+    trust_rel = tmp_path / "trust_rel"
+    trust_rel.mkdir(mode=0o700)
+    priv_rel, _pub_rel, pub_line_rel = _generate_ssh_keypair(trust_rel / "id_ed25519")
+    os.chmod(priv_rel, 0o600)
+    signers_rel = _write_allowed_signers(
+        trust_rel / "allowed_signers", f"operator-leo {pub_line_rel}\n", mode=0o600
+    )
+    assert signers_rel.is_file()
+    os.chmod(trust_rel, 0o777)
+
+    vault_rel = _init_vault(tmp_path / "vault_rel")
+    _set_review_config(vault_rel, allowed_signers="../trust_rel/allowed_signers")
+
+    try:
+        rel_report = _audit_isolation(vault_rel.root, ssh_dir=ssh_empty, check_ssh_agent=False)
+        rel_codes = _warning_codes(rel_report)
+        assert rel_report["ok"] is False
+        assert "allowed_signers_writable_by_others" in rel_codes
+        assert "signer_unencrypted_private_key_readable" in rel_codes
+        _assert_no_private_key_leak(json.dumps(rel_report), priv_rel)
+
+        # CLI --action check-signer-isolation must catch it identically too
+        cli_runner = CliRunner()
+        cli_rel = cli_runner.invoke(
+            app,
+            ["candidates-review", "-r", str(vault_rel.root), "--action", "check-signer-isolation"],
+        )
+        assert cli_rel.exit_code == 0, (cli_rel.stdout, cli_rel.stderr)
+        cli_data = json.loads(cli_rel.stdout)
+        assert cli_data["ok"] is False
+        assert "allowed_signers_writable_by_others" in _warning_codes(cli_data)
+        assert "signer_unencrypted_private_key_readable" in _warning_codes(cli_data)
+    finally:
+        os.chmod(trust_rel, 0o700)
+
+    # 2. Sibling cwd with '../myvault' in Python API also audits allowed_signers.parent safely
+    sibling_dir = tmp_path / "sibling_cwd"
+    sibling_dir.mkdir(mode=0o700)
+    os.chmod(sibling_dir, 0o700)
+    vault_sib = _init_vault(tmp_path / "myvault")
+    sib_trust = vault_sib.root / "trust"
+    sib_trust.mkdir(mode=0o700)
+    priv_sib, _pub_sib, pub_line_sib = _generate_ssh_keypair(sib_trust / "id_ed25519")
+    os.chmod(priv_sib, 0o600)
+    _write_allowed_signers(
+        sib_trust / "allowed_signers", f"operator-leo {pub_line_sib}\n", mode=0o600
+    )
+    _set_review_config(vault_sib, allowed_signers="trust/allowed_signers")
+    os.chmod(sib_trust, 0o777)
+    try:
+        monkeypatch.chdir(sibling_dir)
+        sib_report = _audit_isolation(Path("../myvault"), ssh_dir=ssh_empty, check_ssh_agent=False)
+        sib_codes = _warning_codes(sib_report)
+        assert sib_report["ok"] is False
+        assert "allowed_signers_writable_by_others" in sib_codes
+        assert "signer_unencrypted_private_key_readable" in sib_codes
+    finally:
+        os.chmod(sib_trust, 0o700)
+
+    # 3. Embedded NUL in candidate_key_paths basename must skip cleanly without ValueError
+    nul_report = _audit_isolation(
+        vault_sib.root,
+        ssh_dir=ssh_empty,
+        candidate_key_paths=[str(trust_rel / "k\x00bad")],
+        check_ssh_agent=False,
+    )
+    assert isinstance(nul_report["ok"], bool)
+    assert "allowed_signers_writable_by_others" not in _warning_codes(nul_report)
+
+

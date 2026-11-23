@@ -210,7 +210,7 @@
     - **纯只读、非阻塞、零秘密回显**：全程通过 `O_NOFOLLOW` 与 `stat`/`fstat` 检查路径与权限，不跟随危险符号链接；探测候选私钥文件时**仅读取前 512 字节**以识别 PEM `ENCRYPTED` 标记或 OpenSSH `ciphername == "none"` 明文头；当 `check_ssh_agent=True` 时限时非阻塞调用 `ssh-add -L` 比对暴露密钥；**绝不输出、返回或记录任何私钥字节**；
     - 返回 `signer-isolation-audit/1` 结构化字典（含 `schema`、`ok`、`warnings` 等字段；`warnings` 为空时 `ok == True`，存在任意告警时 `ok == False`）。
 - **CLI 只读诊断命令**：
-  - `memfw candidates-review -r <vault> --action check-signer-isolation`：执行 `audit_signer_key_isolation(..., check_ssh_agent=True)` 并向 `stdout` 输出 `signer-isolation-audit/1` JSON；正常完成审计（无论 `ok == true` 或检出 `ok == false` 告警发现）均以 `0` 退出；若 `vault.yaml` 或已配置的 `allowed_signers` 文件本身缺失、不可读、为符号链接或非常规文件（或配置解析失败），则 fail-closed 并以 `2` 退出；
+  - `memfw candidates-review -r <vault> --action check-signer-isolation`：执行 `audit_signer_key_isolation(..., check_ssh_agent=True)` 并向 `stdout` 输出 `signer-isolation-audit/1` JSON；正常完成审计（包括未配置 `allowed_signers` / 无 `vault.yaml` 返回 `allowed_signers_not_configured`，无论 `ok == true` 或检出 `ok == false` 告警发现）均以 `0` 退出；若存在 `vault.yaml` 但不可读/为符号链接/非常规文件/解析失败，或已配置的 `allowed_signers` 文件本身缺失、不可读、为符号链接或非常规文件，则 fail-closed 并以 `2` 退出；
   - 该只读诊断动作**不受 `MEMFW_ACTOR` / `FLEET_MEMORY_ACTOR` / `MEMFW_APP` / `FLEET_MEMORY_APP` 或 `--confirm-human` 拦截**，以便直接在真实 agent 宿主进程环境下运行隔离自检。
 - **默认关闭、逐字节不变**：
   - `runtime.review.warn_signer_isolation` 默认 `false`（且默认不读/不拦截）；`approve` / `reject` / `list` / `prepare-ticket` 的默认行为与输出完全逐字节不变；

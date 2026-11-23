@@ -662,9 +662,11 @@ def _inspect_candidate_key_in_dir(
 ) -> bool:
     """Safely inspect one candidate private key via ``dir_fd`` without following symlinks."""
 
+    if not filename or "\x00" in filename:
+        return False
     try:
         lstat_info = os.stat(filename, dir_fd=dir_fd, follow_symlinks=False)
-    except OSError:
+    except (OSError, ValueError):
         return False
     if stat.S_ISLNK(lstat_info.st_mode) or not stat.S_ISREG(lstat_info.st_mode):
         return False
@@ -707,13 +709,23 @@ def _inspect_candidate_key_in_dir(
     return True
 
 
-def _open_safe_dir_nofollow(directory: Path) -> int | None:
-    """Open ``directory`` step-by-step via ``O_NOFOLLOW | O_DIRECTORY``, rejecting '..'."""
+def _open_safe_dir_nofollow(
+    directory: Path, *, allow_non_symlink_dotdot: bool = False
+) -> int | None:
+    """Open ``directory`` step-by-step via ``O_NOFOLLOW | O_DIRECTORY``.
 
-    if ".." in directory.parts or "\x00" in str(directory):
+    By default ``..`` segments are rejected outright. When ``allow_non_symlink_dotdot``
+    is ``True`` (used for legitimate vault-external relative ``allowed_signers`` paths),
+    each step opens with ``O_NOFOLLOW`` so any symlink along the path still fails with
+    ``ELOOP``, while non-symlink ``..`` pops the verified directory FD stack safely.
+    """
+
+    if "\x00" in str(directory):
+        return None
+    if not allow_non_symlink_dotdot and ".." in directory.parts:
         return None
     target = directory if directory.is_absolute() else (Path.cwd() / directory)
-    if ".." in target.parts:
+    if not allow_non_symlink_dotdot and ".." in target.parts:
         return None
     parts = target.parts
     if not parts or not target.anchor or parts[0] != target.anchor:
@@ -722,9 +734,16 @@ def _open_safe_dir_nofollow(directory: Path) -> int | None:
     dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | _O_NOFOLLOW | _O_NONBLOCK
     anchor = Path(target.anchor)
     try:
-        cur_fd = os.open(anchor, dir_flags)
+        fd_stack: list[int] = [os.open(anchor, dir_flags)]
     except OSError:
         return None
+
+    def _close_stack() -> None:
+        while fd_stack:
+            try:
+                os.close(fd_stack.pop())
+            except OSError:
+                pass
 
     start_idx = 1
     segments_prefix: tuple[str, ...] = ()
@@ -739,24 +758,36 @@ def _open_safe_dir_nofollow(directory: Path) -> int | None:
             if top_alias.is_symlink():
                 real_top = Path(os.path.realpath(top_alias))
                 if real_top.anchor != "/" or ".." in real_top.parts:
-                    os.close(cur_fd)
+                    _close_stack()
                     return None
                 segments_prefix = real_top.parts[1:]
                 start_idx = 2
 
-        for seg in (*segments_prefix, *parts[start_idx:]):
+        for seg in segments_prefix:
             if not seg or seg == ".":
                 continue
-            next_fd = os.open(seg, dir_flags, dir_fd=cur_fd)
-            old_fd = cur_fd
-            cur_fd = next_fd
-            os.close(old_fd)
-        return cur_fd
+            fd_stack.append(os.open(seg, dir_flags, dir_fd=fd_stack[-1]))
+
+        for seg in parts[start_idx:]:
+            if not seg or seg == ".":
+                continue
+            if seg == "..":
+                if not allow_non_symlink_dotdot:
+                    _close_stack()
+                    return None
+                if len(fd_stack) > 1:
+                    os.close(fd_stack.pop())
+                continue
+            fd_stack.append(os.open(seg, dir_flags, dir_fd=fd_stack[-1]))
+
+        result_fd = fd_stack.pop()
+        _close_stack()
+        return result_fd
     except (OSError, ValueError):
-        os.close(cur_fd)
+        _close_stack()
         return None
     except BaseException:
-        os.close(cur_fd)
+        _close_stack()
         raise
 
 
@@ -877,8 +908,10 @@ def audit_signer_key_isolation(
     seen_inodes: set[tuple[int, int]] = {(signers_stat.st_dev, signers_stat.st_ino)}
     inspected_key_files = 0
 
-    # Location 1: co-located files inside allowed_signers.parent (never follow symlinks or '..')
-    parent_dir_fd = _open_safe_dir_nofollow(allowed_signers.parent)
+    # Location 1: co-located files inside allowed_signers.parent (never follow symlinks)
+    parent_dir_fd = _open_safe_dir_nofollow(
+        allowed_signers.parent, allow_non_symlink_dotdot=True
+    )
     if parent_dir_fd is not None:
         try:
             parent_stat = os.fstat(parent_dir_fd)
@@ -963,12 +996,15 @@ def audit_signer_key_isolation(
     # Location 3: explicit candidate_key_paths (never follow symlinks, '..' or symlinked ancestors)
     if candidate_key_paths is not None:
         for raw_candidate in candidate_key_paths:
+            if "\x00" in str(raw_candidate):
+                continue
             try:
                 cand_path = Path(raw_candidate).expanduser()
             except RuntimeError:
                 continue
             if (
-                ".." in cand_path.parts
+                "\x00" in str(cand_path)
+                or ".." in cand_path.parts
                 or not cand_path.name
                 or cand_path.name in (".", "..")
             ):
