@@ -24,6 +24,9 @@ htmlcov/
 !eval/banks/public-v1/vault/
 !eval/banks/public-v1/vault/**
 
+# Per-question eval-tool output. Summaries go in the report, not here.
+/eval-results/
+
 # Model weights, runtime caches, and generated artifacts
 /models/
 /model_cache/

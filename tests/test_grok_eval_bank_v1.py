@@ -23,8 +23,11 @@ INTENTS = {
     "superseded": "supersede",
     "ordinary": "lookup",
 }
+_BANNED_HOME = "/" + "users/"
+_BANNED_VOLUME = "/vol" + "1/"
 DENY = re.compile(
-    r"(/users/|/vol1/|/srv/|127\.0\.0\.1|localhost|ha500|gen8|typeless|knowledge-hub|obsidian|\bleo\b)",
+    rf"({_BANNED_HOME}|{_BANNED_VOLUME}|/srv/|127\.0\.0\.1|localhost|ha500|gen8|"
+    r"typeless|knowledge-hub|obsidian|\bleo\b)",
     re.IGNORECASE,
 )
 

@@ -294,3 +294,53 @@ memfw eval context /tmp/vault-snapshot \
 The tests (`tests/test_context_eval.py`) check every number on a hand-worked
 synthetic fixture (`tests/context_eval_fixtures.py`) plus invariants on a
 generated one; none of it is real data.
+
+## Public bank tool (`eval-tool-v1`)
+
+This section is the runner for a directory that already follows `eval-bank-v1`.
+It does not replace the context-eval command above. The formula for hit@k and
+for “记得对不对” stays in `stale-conflict-scoring-v1`. The tool only adds arm
+switches, exact McNemar, and segmented timing.
+
+Run it on the fictional bank that ships in the repo:
+
+```sh
+python -m eval.tool run \
+  --bank eval/banks/public-v1 \
+  --arms eval/tool/demo-arms.json \
+  --split dev \
+  --out eval-results/demo
+```
+
+`--split` defaults to `dev`. `held-out` and `all` are reports, not tuning.
+`fit_arm_weights` rejects anything except `dev` before it reads a question, and
+this version does not search for new weights.
+
+`--out` receives three files:
+
+- `summary.json` is counts, rates, `+N/−M`, exact p-values, and p50 timings.
+  It has no question text, question id, gold id, or hit id.
+- `items.jsonl` is the per-question win/loss file. It stays on the machine.
+  `/eval-results/` is gitignored.
+- `manifest.json` records the bank version, the question-file sha256, the
+  memfw version, and each adapter's `projection_version` and
+  `embed_fingerprint`.
+
+How to read a pair: the first arm in the JSON file is the baseline. `plus` is
+how many questions the candidate hit and the baseline missed. `minus` is the
+opposite. `p_exact` is the two-sided binomial sum on those discordant
+questions, not a chi-square. Read the `memory` row when the question is whether
+memory got better. The `overall` row can move because a note hit landed inside
+the global top 10.
+
+A private bank is the same command with a different `--bank` directory. The
+directory must satisfy `eval-bank-v1` (`questions.jsonl`, `manifest.json`,
+`aliases.json`, and the vault / notes / conversations the gold ids point at).
+Do not copy private question text into this document, into `summary.json`, or
+into a commit. The person who is allowed to read that bank runs the command
+locally and keeps `items.jsonl` local.
+
+Qdrant is not contacted. An arm with `"qdrant": true` records
+`qdrant_unavailable` and still returns whatever the other switches produced.
+bm25s is used only when that package imports. There is no external reranker;
+the rerank segment is 0.

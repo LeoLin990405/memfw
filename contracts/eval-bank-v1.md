@@ -120,7 +120,7 @@ eval/banks/public-v1/conversations/<session>.jsonl
 - `kh:catalog/<slug>.md#<Heading>` 对应 `notes/catalog/<slug>.md`，其中有一行 `# <Heading>`。
 - `conv:paper-lantern:<session>@<offset>` 对应 `conversations/<session>.jsonl` 里一个带同样 `id` 的 JSON 对象。
 
-语料和题面里禁止出现：真实用户家目录、`/vol1/`、`/srv/`、回环地址、本机或机房主机名、知识库产品名、以及任务主人的名字。生成脚本和测试用同一份拒绝词表检查。编造的人或房间可以出现，但必须是脚本里写死的虚构名字。
+语料和题面里禁止出现：真实用户家目录、NAS 卷前缀、`/srv/`、回环地址、本机或机房主机名、知识库产品名、以及任务主人的名字。生成脚本和测试用同一份拒绝词表检查。编造的人或房间可以出现，但必须是脚本里写死的虚构名字。
 
 五类题各 30 道：
 
