@@ -76,7 +76,7 @@ def strictest(classes: Iterable[PrivacyClass]) -> PrivacyClass:
     return found
 
 
-def tags_privacy_class(tags: Iterable[str]) -> PrivacyClass:
+def _legacy_tags_privacy_class(tags: Iterable[str]) -> PrivacyClass:
     """Class from ``privacy:*`` and ``sensitivity:*`` tags, any case, strictest wins.
 
     ``sensitivity:private`` is ``local-private``, any other ``sensitivity:``
@@ -92,6 +92,9 @@ def tags_privacy_class(tags: Iterable[str]) -> PrivacyClass:
         elif lowered.startswith("sensitivity:"):
             classes.append(_sensitivity_class(tag.split(":", 1)[1]))
     return strictest(classes)
+
+
+tags_privacy_class = _legacy_tags_privacy_class
 
 
 @dataclass(frozen=True, slots=True)

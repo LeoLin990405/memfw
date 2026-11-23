@@ -222,12 +222,14 @@ def header_is_mapping(raw: str) -> bool:
     return isinstance(parsed, dict)
 
 
-def metadata_privacy(raw: str, metadata: dict[str, Any], legacy: str) -> str:
+def _legacy_metadata_privacy(raw: str, metadata: dict[str, Any], legacy: str) -> str:
     """The level of one memory file's text, ``unknown`` when its header is unreadable."""
 
     if not header_is_mapping(raw):
         return "unknown"
     return str(read_path.metadata_level(metadata, legacy))
+
+metadata_privacy = _legacy_metadata_privacy
 
 
 def read_metadata(path: Path) -> dict[str, Any]:
@@ -325,7 +327,7 @@ def fold_temporal_aliases(data: dict[str, Any], *, strict: bool = True) -> dict[
     return folded
 
 
-def vault_legacy_privacy(root: Path) -> str:
+def _legacy_vault_legacy_privacy(root: Path) -> str:
     """``legacy_privacy_default`` from ``<root>/vault.yaml``; unreadable → ``local-private``."""
 
     try:
@@ -333,6 +335,8 @@ def vault_legacy_privacy(root: Path) -> str:
     except (OSError, UnicodeDecodeError, yaml.YAMLError):
         config = None
     return str(read_path.legacy_default_from_config(config))
+
+vault_legacy_privacy = _legacy_vault_legacy_privacy
 
 
 def checked_clearance(clearance: Any) -> frozenset[str] | None:
@@ -383,7 +387,7 @@ def document_payload(
     }
 
 
-def visible_related(
+def _legacy_visible_related(
     root: Path,
     related: list[str],
     *,
@@ -412,7 +416,9 @@ def visible_related(
 
                 metadata = read_metadata(root / "memories" / f"{identifier}.md")
                 verdict = admit(
-                    object_record_from_metadata(identifier, metadata, legacy_privacy=legacy_privacy),
+                    object_record_from_metadata(
+                        identifier, metadata, legacy_privacy=legacy_privacy
+                    ),
                     compat_profile(
                         tenant=tenant,
                         clearance=clearance,
@@ -431,6 +437,8 @@ def visible_related(
         if seen[identifier]:
             kept.append(identifier)
     return kept
+
+visible_related = _legacy_visible_related
 
 
 # ---------------------------------------------------------------------------

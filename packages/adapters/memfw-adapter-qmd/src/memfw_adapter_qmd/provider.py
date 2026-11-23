@@ -733,7 +733,7 @@ def _privacy_view(mapping: dict[str, Any] | None) -> list[Any] | None:
     return [mapping.get(key) for key in _PRIVACY_KEYS]
 
 
-def forced_privacy(*values: Any) -> Any:
+def _legacy_forced_privacy(*values: Any) -> Any:
     """The ``privacy`` an ambiguous close is read with: never looser than any reading.
 
     ``local-private``, unless one of ``values`` (the ``privacy`` of each
@@ -747,6 +747,9 @@ def forced_privacy(*values: Any) -> Any:
         if not isinstance(value, str) or value.strip().lower() not in _KNOWN_LEVELS:
             return value
     return "local-private"
+
+
+forced_privacy = _legacy_forced_privacy
 
 
 def frontmatter_close(lines: Sequence[str]) -> tuple[int | None, bool]:

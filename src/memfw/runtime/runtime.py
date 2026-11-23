@@ -264,7 +264,7 @@ class Runtime:
         if not self._visible(document):
             raise ValueError("memory is not visible in this tenant")
 
-    def legacy_privacy(self) -> str:
+    def _legacy_legacy_privacy(self) -> str:
         """The vault's ``legacy_privacy_default``, re-read when ``vault.yaml`` changes."""
 
         path = self.root / "vault.yaml"
@@ -279,6 +279,8 @@ class Runtime:
         value = vault_legacy_privacy(self.root)
         self._legacy_privacy_cache = (key, value)
         return value
+
+    legacy_privacy = _legacy_legacy_privacy
 
     def _question_keep(self) -> Callable[[MemoryDocument], bool] | None:
         """Which open questions may label a hit: ``None`` (all) without a clearance."""
@@ -1151,7 +1153,7 @@ class Runtime:
 
         return context_request(v, policy)
 
-    def _visible(self, document: MemoryDocument) -> bool:
+    def _legacy__visible(self, document: MemoryDocument) -> bool:
         """v1's rule: the bound tenant and, when set, an allowed source."""
 
         if document.tenant != self.tenant:
@@ -1159,6 +1161,8 @@ class Runtime:
         if self.allowed_sources and document.source not in self.allowed_sources:
             return False
         return self.privacy_admits(document)
+
+    _visible = _legacy__visible
 
     def context_keep(
         self, policy_name: str, *, now: datetime, repository: Repository | None = None

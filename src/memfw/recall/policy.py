@@ -67,7 +67,7 @@ def parse_clearance(value: str | Iterable[str] | None) -> frozenset[str]:
     return frozenset(cleaned)
 
 
-def classify_privacy(raw: str | None) -> PrivacyClass:
+def _legacy_classify_privacy(raw: str | None) -> PrivacyClass:
     """Map a raw privacy value to a class (§3.8). Anything unrecognised is ``unknown``."""
 
     if raw is None:
@@ -78,6 +78,8 @@ def classify_privacy(raw: str | None) -> PrivacyClass:
     if value == "local-private":
         return "local-private"
     return "unknown"
+
+classify_privacy = _legacy_classify_privacy
 
 
 @dataclass(frozen=True, slots=True)
@@ -246,7 +248,7 @@ def _as_datetime(value: TemporalValue) -> datetime | None:
     return parsed
 
 
-def evaluate(meta: MemoryMeta | None, policy: FilterPolicy, *, now: datetime) -> Verdict:
+def _legacy_evaluate(meta: MemoryMeta | None, policy: FilterPolicy, *, now: datetime) -> Verdict:
     """Apply §5.4 to one memory. ``None`` metadata always fails closed."""
 
     if meta is None:
@@ -288,6 +290,8 @@ def evaluate(meta: MemoryMeta | None, policy: FilterPolicy, *, now: datetime) ->
     if meta.layer == "anchor":
         labels.append("anchor")
     return Verdict(None, tuple(labels), weight, mismatch)
+
+evaluate = _legacy_evaluate
 
 
 def catalog_evaluate(
@@ -411,7 +415,7 @@ def _index_temporal(meta: MemoryMeta, policy: FilterPolicy) -> str | None:
     return None
 
 
-def _strict_lifecycle(
+def _legacy__strict_lifecycle(
     meta: MemoryMeta, policy: FilterPolicy, now: datetime, labels: list[str]
 ) -> str | None:
     """§5.4: lifecycle, supersession and validity. Unparsable dates fail closed.
@@ -464,6 +468,8 @@ def _strict_lifecycle(
             return "expired"
         labels.append("expired")
     return None
+
+_strict_lifecycle = _legacy__strict_lifecycle
 
 
 #: MM0 privacy levels (``memfw.ports.privacy.PRIVACY_LEVELS``) → recall classes.
