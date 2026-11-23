@@ -203,7 +203,11 @@ class Bm25sProvider:
             if built is None:
                 corpus = store.read_corpus(self.root, self.settings.clearance)
                 built = store.build(
-                    corpus, k1=self.settings.k1, b=self.settings.b, fingerprint_value=before
+                    corpus,
+                    k1=self.settings.k1,
+                    b=self.settings.b,
+                    fingerprint_value=before,
+                    authority_head=store.registration_authority_head(self.root),
                 )
                 if self._fingerprint() == before:
                     store.save(built, directory, bm25s_version=BM25S_VERSION)

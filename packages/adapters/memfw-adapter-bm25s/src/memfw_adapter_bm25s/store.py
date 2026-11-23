@@ -43,6 +43,7 @@ import tempfile
 import unicodedata
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field
+from importlib import import_module
 from pathlib import Path
 from typing import Any, Final
 
@@ -110,7 +111,7 @@ def vault_key(root: Path | str) -> str:
     return hashlib.sha256(resolved.encode("utf-8")).hexdigest()[:24]
 
 
-def legacy_privacy(vault: Path) -> str:
+def _legacy_legacy_privacy(vault: Path) -> str:
     """The vault's ``legacy_privacy_default``, read as memfw reads it.
 
     ``yaml.safe_load`` of ``vault.yaml`` and the L0 rule
@@ -127,8 +128,10 @@ def legacy_privacy(vault: Path) -> str:
         config = None
     return str(legacy_default_from_config(config))
 
+legacy_privacy = _legacy_legacy_privacy
 
-def privacy_level(memory: MemoryFile, legacy: str) -> str:
+
+def _legacy_privacy_level(memory: MemoryFile, legacy: str) -> str:
     """The level an exit acts on (L0 rules); a present empty ``privacy`` is ``unknown``."""
 
     raw = memory.front.get("privacy")
@@ -140,6 +143,8 @@ def privacy_level(memory: MemoryFile, legacy: str) -> str:
         legacy=legacy,
         sensitivity=memory.front.get("sensitivity"),
     )
+
+privacy_level = _legacy_privacy_level
 
 
 def fingerprint(vault: Path, *, settings: Sequence[str]) -> str:
@@ -162,6 +167,20 @@ def fingerprint(vault: Path, *, settings: Sequence[str]) -> str:
     for memory_id in memory_ids(vault):
         add(memory_id, vault / "memories" / f"{memory_id}.md")
     return digest.hexdigest()[:32]
+
+
+def registration_authority_head(vault: Path) -> str:
+    """The catalog content head when registration is opted in, else an empty marker."""
+
+    if not os.environ.get("MEMFW_CATALOG_DB"):
+        return ""
+    contract = import_module("memfw_catalog_contract")
+    files = [
+        (path.stem, path.read_bytes())
+        for path in sorted((vault / "memories").glob("*.md"))
+        if path.is_file()
+    ]
+    return str(contract.authority_content_head(files, "unavailable"))
 
 
 @dataclass(frozen=True, slots=True)
@@ -340,6 +359,7 @@ class Built:
     tenants: tuple[str, ...]
     skipped: dict[str, int]
     masks: dict[str, Any] = field(default_factory=dict)
+    authority_head: str = ""
 
     def mask(self, tenant: str) -> Any:
         """1.0 for this tenant's documents, 0.0 for the others (exact match), cached."""
@@ -357,7 +377,14 @@ def _model_params(k1: float, b: float) -> dict[str, Any]:
     return {"k1": k1, "b": b, "method": "lucene"}
 
 
-def build(corpus: Corpus, *, k1: float, b: float, fingerprint_value: str) -> Built:
+def build(
+    corpus: Corpus,
+    *,
+    k1: float,
+    b: float,
+    fingerprint_value: str,
+    authority_head: str = "",
+) -> Built:
     """Index ``corpus`` in memory with bm25s (numpy backend, no progress bars)."""
 
     model = None
@@ -366,7 +393,44 @@ def build(corpus: Corpus, *, k1: float, b: float, fingerprint_value: str) -> Bui
 
         model = bm25s.BM25(**_model_params(k1, b), backend="numpy")
         model.index(list(corpus.tokens), show_progress=False)
-    return Built(fingerprint_value, model, corpus.ids, corpus.tenants, dict(corpus.skipped))
+    return Built(
+        fingerprint_value,
+        model,
+        corpus.ids,
+        corpus.tenants,
+        dict(corpus.skipped),
+        authority_head=authority_head,
+    )
+
+
+def _projection_registration(built: Built) -> tuple[Path, dict[str, Any]] | None:
+    if not os.environ.get("MEMFW_CATALOG_DB"):
+        return None
+    if not built.authority_head:
+        raise ValueError("projection_authority_head_missing")
+    registration = import_module("memfw_catalog.registration")
+    database = registration.configured_catalog_database()
+    if database is None:
+        return None
+    counts = {"admitted": len(built.ids), "skipped": dict(built.skipped)}
+    registration.validate_projection_counts(
+        database, kind_set=("memory", "event"), counts=counts
+    )
+    return database, {
+        "name": "bm25s",
+        "kind_set": ("memory", "event"),
+        "authority_head": built.authority_head,
+        "embedder_fingerprint": built.fingerprint,
+        "counts": counts,
+        "status": "ok",
+    }
+
+
+def _record_projection(registration: tuple[Path, dict[str, Any]] | None) -> None:
+    if registration is None:
+        return
+    database, arguments = registration
+    import_module("memfw_catalog.registration").record_projection(database, **arguments)
 
 
 def save(built: Built, directory: Path, *, bm25s_version: str) -> Path:
@@ -376,10 +440,12 @@ def save(built: Built, directory: Path, *, bm25s_version: str) -> Path:
     builds of this vault are removed (best effort).
     """
 
+    registration = _projection_registration(built)
     private_dir(directory.parent)
     private_dir(directory)
     final = directory / f"idx-{built.fingerprint}"
     if (final / MANIFEST).is_file():
+        _record_projection(registration)
         return final
     temporary = Path(tempfile.mkdtemp(prefix=".tmp-", dir=directory))
     try:
@@ -411,6 +477,7 @@ def save(built: Built, directory: Path, *, bm25s_version: str) -> Path:
     for stale in directory.glob("idx-*"):
         if stale != final and not stale.is_symlink() and stale.is_dir():
             shutil.rmtree(stale, ignore_errors=True)
+    _record_projection(registration)
     return final
 
 
