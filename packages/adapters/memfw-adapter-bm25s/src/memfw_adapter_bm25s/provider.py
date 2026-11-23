@@ -176,15 +176,19 @@ class Bm25sProvider:
 
     def _fingerprint(self) -> str:
         settings = self.settings
-        return store.fingerprint(
-            self.root,
-            settings=[
-                BM25S_VERSION,
-                repr(settings.k1),
-                repr(settings.b),
-                ",".join(sorted(settings.clearance)),
-            ],
-        )
+        values = [
+            BM25S_VERSION,
+            repr(settings.k1),
+            repr(settings.b),
+            ",".join(sorted(settings.clearance)),
+        ]
+        if os.environ.get("MEMFW_CATALOG_ADMIT_BM25S") == "1":
+            values.append("catalog-admission-v1")
+            if os.environ.get("MEMFW_CATALOG_DB"):
+                # Read before either cache fast-path: an unavailable catalog must
+                # fail closed, and a new snapshot must select another disk build.
+                values.append(store.catalog_tombstones_sha256())
+        return store.fingerprint(self.root, settings=values)
 
     def refresh(self) -> store.Built:
         """The current build: the loaded one, the saved one, or a new one (saved).

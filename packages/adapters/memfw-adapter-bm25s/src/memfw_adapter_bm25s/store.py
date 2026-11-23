@@ -279,6 +279,23 @@ def _catalog_tombstones(catalog: Any) -> dict[str, Any]:
     return latest
 
 
+def catalog_tombstones_sha256() -> str:
+    """A canonical hash of the active tombstone snapshot used for admission."""
+
+    catalog = import_module("memfw_catalog_contract")
+    tombstones = _catalog_tombstones(catalog)
+    canonical = json.dumps(
+        [
+            [ref, marker.reason, marker.time.isoformat().replace("+00:00", "Z")]
+            for ref, marker in sorted(tombstones.items())
+        ],
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
 def _read_corpus_catalog(vault: Path, clearance: frozenset[str]) -> Corpus:
     """Build the local corpus using only catalogue projection admission."""
 
