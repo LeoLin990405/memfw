@@ -44,8 +44,13 @@ privacy, lifecycle, validity, archive state or change events itself.
 Every completed projection build records `name, kind_set, generation, built_at,
 authority_head, embedder_fingerprint, counts{admitted, skipped{reason:n}},
 status`. `admitted + sum(skipped.values())` equals the participating object
-count. Failed or mismatched builds keep the previous projection. Health readers
-use these rows instead of inventing a second freshness rule.
+count. Failed or mismatched builds keep the previous projection. Before the
+replacement, `authority_head` must also match the current catalogue snapshot.
+The catalogue stores `memory_meta_items_sha256`; registration and health readers
+derive projection heads from current `objects.content_hash` through the same
+contract algorithm (`authority_content_head_from_hashes`). Health readers use
+these rows instead of inventing a second freshness rule: `fresh` requires both
+`status=ok` and a matching current snapshot head.
 
 ## 4. Tombstones and residue
 
