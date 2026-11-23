@@ -78,7 +78,14 @@ from memfw.projection import (
 )
 
 from .labels import OpenQuestionIndex, open_question_labels
-from .policy import ACTIVE_LIFECYCLES, FilterPolicy, MemoryMeta, classify_privacy, evaluate
+from .policy import (
+    ACTIVE_LIFECYCLES,
+    CHANGE_EVENT_MODES,
+    FilterPolicy,
+    MemoryMeta,
+    classify_privacy,
+    evaluate,
+)
 from .resolve import (
     AnyResolution,
     MemoryPathResolver,
@@ -711,6 +718,25 @@ def _candidates(name: str, items: Sequence[dict[str, Any]], *, why: str) -> list
     return out
 
 
+def _validate_change_event_mode(mode: str) -> str:
+    if not isinstance(mode, str) or mode not in CHANGE_EVENT_MODES:
+        raise ValueError("change_event_mode must be exclude, only or include")
+    return mode
+
+
+def _normalise_change_event_mode(
+    change_event_mode: str = "exclude",
+    *,
+    include_change_events: bool = False,
+) -> str:
+    if not isinstance(include_change_events, bool):
+        raise ValueError("include_change_events must be a boolean")
+    validated = _validate_change_event_mode(change_event_mode)
+    if include_change_events and validated != "only":
+        return "include"
+    return validated
+
+
 class FtsProvider:
     """Lexical recall through ``search_vault`` (the ``mode=fts`` path)."""
 
@@ -727,6 +753,8 @@ class FtsProvider:
         allowed_sources: tuple[str, ...] = (),
         prepare: Prepare | None = None,
         observe: Observe | None = None,
+        change_event_mode: str = "exclude",
+        include_change_events: bool = False,
     ) -> None:
         self.name = name
         self.root = Path(root).expanduser()
@@ -736,7 +764,28 @@ class FtsProvider:
         self.allowed_sources = tuple(allowed_sources)
         self.prepare = prepare
         self.observe = observe
+        self.change_event_mode = _normalise_change_event_mode(
+            change_event_mode, include_change_events=include_change_events
+        )
         self.projection_version = ""
+
+    def with_change_event_mode(self, mode: str) -> FtsProvider:
+        validated = _validate_change_event_mode(mode)
+        if validated == self.change_event_mode:
+            return self
+        updated = FtsProvider(
+            self.root,
+            name=self.name,
+            source=self.source,
+            include_history=self.include_history,
+            scope=self.scope,
+            allowed_sources=self.allowed_sources,
+            prepare=self.prepare,
+            observe=self.observe,
+            change_event_mode=validated,
+        )
+        updated.projection_version = self.projection_version
+        return updated
 
     def available(self) -> Availability:
         if not _vault_ok(self.root):
@@ -772,6 +821,8 @@ class FtsProvider:
             sources: tuple[str, ...] = (self.source,)
         else:
             sources = tuple(dict.fromkeys(self.allowed_sources))
+        search_scope = "events" if self.change_event_mode == "only" else self.scope
+        include_events = self.change_event_mode == "include"
         merged: list[dict[str, Any]] = []
         payloads: list[dict[str, Any]] = []
         for each in sources:
@@ -783,8 +834,8 @@ class FtsProvider:
                 tenant=tenant,
                 include_history=self.include_history,
                 as_of=as_of.isoformat() if as_of is not None else None,
-                scope=self.scope,
-                include_change_events=True,
+                scope=search_scope,
+                include_change_events=include_events,
             )
             payloads.append(payload)
             merged.extend(
@@ -817,6 +868,8 @@ class HybridProvider:
         entity_enabled: bool = False,
         observe: Observe | None = None,
         embedding_allow_remote: bool = False,
+        change_event_mode: str = "exclude",
+        include_change_events: bool = False,
     ) -> None:
         if mode not in {"hybrid", "vector"}:
             raise ValueError("mode must be hybrid or vector")
@@ -831,7 +884,30 @@ class HybridProvider:
         self.observe = observe
         #: The memory embedding locality opt-in (``MemoryHybridRetriever``).
         self.embedding_allow_remote = embedding_allow_remote
+        self.change_event_mode = _normalise_change_event_mode(
+            change_event_mode, include_change_events=include_change_events
+        )
         self.projection_version = ""
+
+    def with_change_event_mode(self, mode: str) -> HybridProvider:
+        validated = _validate_change_event_mode(mode)
+        if validated == self.change_event_mode:
+            return self
+        updated = HybridProvider(
+            self.root,
+            embedder=self.embedder,
+            name=self.name,
+            mode=self.mode,
+            source=self.source,
+            include_history=self.include_history,
+            allowed_sources=self.allowed_sources,
+            entity_enabled=self.entity_enabled,
+            observe=self.observe,
+            embedding_allow_remote=self.embedding_allow_remote,
+            change_event_mode=validated,
+        )
+        updated.projection_version = self.projection_version
+        return updated
 
     def available(self) -> Availability:
         if not _vault_ok(self.root):
@@ -878,7 +954,8 @@ class HybridProvider:
             include_history=self.include_history,
             as_of=as_of,
             tenant=tenant,
-            include_change_events=True,
+            include_change_events=(self.change_event_mode == "include"),
+            only_change_events=(self.change_event_mode == "only"),
         )
         if result.get("mode") != self.mode:
             # The retriever answered from FTS. That is the FTS provider's job.
@@ -905,6 +982,8 @@ class MultihopProvider:
         allowed_sources: tuple[str, ...] = (),
         rounds: int | None = None,
         prepare: Prepare | None = None,
+        change_event_mode: str = "exclude",
+        include_change_events: bool = False,
     ) -> None:
         self.name = name
         self.root = Path(root).expanduser()
@@ -913,7 +992,27 @@ class MultihopProvider:
         self.allowed_sources = tuple(allowed_sources)
         self.rounds = rounds
         self.prepare = prepare
+        self.change_event_mode = _normalise_change_event_mode(
+            change_event_mode, include_change_events=include_change_events
+        )
         self.projection_version = ""
+
+    def with_change_event_mode(self, mode: str) -> MultihopProvider:
+        validated = _validate_change_event_mode(mode)
+        if validated == self.change_event_mode:
+            return self
+        updated = MultihopProvider(
+            self.root,
+            name=self.name,
+            source=self.source,
+            include_history=self.include_history,
+            allowed_sources=self.allowed_sources,
+            rounds=self.rounds,
+            prepare=self.prepare,
+            change_event_mode=validated,
+        )
+        updated.projection_version = self.projection_version
+        return updated
 
     def available(self) -> Availability:
         if not _vault_ok(self.root):
@@ -947,7 +1046,8 @@ class MultihopProvider:
             include_history=self.include_history,
             as_of=as_of,
             rounds=self.rounds,
-            include_change_events=True,
+            include_change_events=(self.change_event_mode == "include"),
+            only_change_events=(self.change_event_mode == "only"),
         )
         return _candidates(self.name, result["results"], why="lexical")
 

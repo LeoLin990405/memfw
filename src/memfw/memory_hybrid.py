@@ -424,7 +424,8 @@ class MemoryHybridRetriever:
                 only_change_events=only_change_events,
             ):
                 return False
-            kept_count += 1
+            if admitted:
+                kept_count += 1
             return admitted
 
         self.last_access_operation = "retrieve"
@@ -436,7 +437,11 @@ class MemoryHybridRetriever:
             record_access=self.record_access,
             autowarm=self.autowarm,
             admit=admit,
-        ).retrieve(query, limit=legacy_fetch)
+        ).retrieve(
+            query,
+            limit=legacy_fetch,
+            include_change_events=include_change_events or only_change_events,
+        )
         results = []
         for memory_id in legacy:
             document = self.repository.get(memory_id)

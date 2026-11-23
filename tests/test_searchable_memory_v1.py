@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import copy
 import hashlib
+import importlib
 import json
 import re
 import socket
@@ -25,11 +26,12 @@ from typer.testing import CliRunner
 
 from memfw.cli import app
 from memfw.core.errors import MemfwError
-from memfw.core.models import MemoryDocument
+from memfw.core.models import EventKind, Layer, MemoryDocument, Tier
 from memfw.core.repository import Repository
 from memfw.index import MemoryIndex, readonly
 from memfw.mcp.server import Gateway
 from memfw.notes import HashEmbeddingProvider
+from memfw.ontology.model import Concept, Label, save_concept
 from memfw.ports import RecallBudget
 from memfw.ports.testing import tree_digest
 from memfw.projection import ChangeEventMarker as ProjectionChangeEventMarker
@@ -38,7 +40,7 @@ from memfw.projection import is_change_event as projection_is_change_event
 from memfw.recall.boundary import RecallBoundary
 from memfw.recall.builtin import FtsProvider, default_resolvers
 from memfw.recall.kernel import RecallKernel
-from memfw.retrieval import health
+from memfw.retrieval import VaultRetriever, health
 from memfw.runtime import build_runtime
 
 pytest.importorskip("bm25s")
@@ -1108,3 +1110,405 @@ def test_accounting_health_status_and_vault_immutability(
         MemoryIndex(repo.index_path).rebuild(repo)
     assert repo.index_path.read_bytes() == prev_index_bytes
     assert _snapshot_vault(root) == before
+
+
+# ---------------------------------------------------------------------------
+# Wave 5B regression tests: starvation, quoting/CRLF, alias fusion, adapters,
+# and auxiliary retrieval / context / HTTP v3 parity paths
+# ---------------------------------------------------------------------------
+
+
+def _init_public_legacy_vault(tmp_path: Path, name: str) -> tuple[Repository, Path]:
+    vault_dir = tmp_path / name
+    repository = Repository(vault_dir, clock=lambda: BASE_CLOCK)
+    repository.init()
+    config_path = repository.root / "vault.yaml"
+    config_path.write_text(
+        config_path.read_text(encoding="utf-8") + "legacy_privacy_default: public\n",
+        encoding="utf-8",
+    )
+    return repository, repository.root
+
+
+def test_starvation_resistance_on_event_heavy_and_memory_heavy_vaults(tmp_path: Path) -> None:
+    # Event-heavy vault: 60 non-private change events + 2 ordinary memories.
+    eh_repo, eh_root = _init_public_legacy_vault(tmp_path, "event-heavy")
+    for idx in range(1, 61):
+        eh_repo.add(
+            f"Heavy event {idx:02d}",
+            f"Audit change event {idx:02d} mentioning {TERM}.",
+            memory_id=f"evt-{idx:02d}",
+            memory_type="change-event",
+            tags=[f"fleet_path:feedback-change-event-heavy-{idx:02d}"],
+            privacy="public",
+        )
+    eh_repo.add(
+        "Ordinary A",
+        f"Ordinary memory A mentioning {TERM}.",
+        memory_id="mem-a",
+        tags=["ops"],
+        privacy="public",
+    )
+    eh_repo.add(
+        "Ordinary B",
+        f"Ordinary memory B mentioning {TERM}.",
+        memory_id="mem-b",
+        tags=["ops"],
+        privacy="public",
+    )
+    MemoryIndex(eh_repo.index_path).rebuild(eh_repo)
+
+    ro_eh = readonly.search_vault(eh_root, TERM, limit=2, clearance="public,shared")
+    assert ro_eh["results"] != []
+    assert {item["id"] for item in ro_eh["results"]} == {"mem-a", "mem-b"}
+    assert all(item.get("kind") != "change-event" for item in ro_eh["results"])
+
+    gw_eh = Gateway(eh_root, embedder=HashEmbeddingProvider(8), clearance="public,shared")
+    for mode in ("fts", "hybrid", "multihop", "two_stage"):
+        payload = gw_eh.search(TERM, limit=2, mode=mode)
+        assert payload["results"] != [], mode
+        assert {item["id"] for item in payload["results"]} == {"mem-a", "mem-b"}, mode
+        assert all(item.get("kind") != "change-event" for item in payload["results"]), mode
+
+    rt_eh = build_runtime(
+        eh_root,
+        embedder=HashEmbeddingProvider(8),
+        clearance=frozenset({"public", "shared"}),
+        record_access=False,
+    )
+    rq_eh = rt_eh.recall_query(TERM, limit=2)
+    assert rq_eh["results"] != []
+    assert {item["id"] for item in rq_eh["results"]} == {"mem-a", "mem-b"}
+    assert all(item.get("kind") != "change-event" for item in rq_eh["results"])
+
+    rk_eh = RecallKernel([FtsProvider(eh_root)], resolvers=default_resolvers(eh_root)).search(
+        TERM, RecallBoundary(tier="fast", limit=2, sources=("fts",), scope="memories")
+    )
+    assert rk_eh.hits != ()
+    assert set(rk_eh.ids) == {"mem-a", "mem-b"}
+    assert rk_eh.events == ()
+
+    # Memory-heavy vault: 60 ordinary memories + 2 non-private change events.
+    mh_repo, mh_root = _init_public_legacy_vault(tmp_path, "memory-heavy")
+    for idx in range(1, 61):
+        mh_repo.add(
+            f"Heavy memory {idx:02d}",
+            f"Ordinary memory {idx:02d} mentioning {TERM}.",
+            memory_id=f"mem-{idx:02d}",
+            tags=["ops"],
+            privacy="public",
+        )
+    mh_repo.add(
+        "Event X",
+        f"Change event X mentioning {TERM}.",
+        memory_id="evt-x",
+        memory_type="change-event",
+        tags=["fleet_path:feedback-change-event-x"],
+        privacy="public",
+    )
+    mh_repo.add(
+        "Event Y",
+        f"Change event Y mentioning {TERM}.",
+        memory_id="evt-y",
+        memory_type="change-event",
+        tags=["fleet_path:feedback-change-event-y"],
+        privacy="public",
+    )
+    MemoryIndex(mh_repo.index_path).rebuild(mh_repo)
+
+    ro_mh = readonly.search_vault(
+        mh_root, TERM, limit=2, scope="events", clearance="public,shared"
+    )
+    assert {item["id"] for item in ro_mh["results"]} == {"evt-x", "evt-y"}
+    assert all(item["kind"] == "change-event" for item in ro_mh["results"])
+
+    gw_mh = Gateway(mh_root, embedder=HashEmbeddingProvider(8), clearance="public,shared")
+    for mode in ("fts", "hybrid", "two_stage"):
+        payload = gw_mh.search(TERM, limit=2, mode=mode, scope="events")
+        assert {item["id"] for item in payload["results"]} == {"evt-x", "evt-y"}, mode
+        assert all(item["kind"] == "change-event" for item in payload["results"]), mode
+
+    rt_mh = build_runtime(
+        mh_root,
+        embedder=HashEmbeddingProvider(8),
+        clearance=frozenset({"public", "shared"}),
+        record_access=False,
+    )
+    rq_mh = rt_mh.recall_query(TERM, limit=2, scope="events")
+    assert {item["id"] for item in rq_mh["results"]} == {"evt-x", "evt-y"}
+    assert all(item["kind"] == "change-event" for item in rq_mh["results"])
+
+    rk_mh = RecallKernel([FtsProvider(mh_root)], resolvers=default_resolvers(mh_root)).search(
+        TERM, RecallBoundary(tier="fast", limit=2, sources=("fts",), scope="events")
+    )
+    assert set(rk_mh.ids) == {"evt-x", "evt-y"}
+    assert all(hit.extra.get("kind") == "change-event" for hit in rk_mh.hits)
+
+
+def test_quoted_comma_and_crlf_tags_fail_open_toward_memories(tmp_path: Path) -> None:
+    from memfw.runtime.search import _frontmatter_tags
+
+    repo, root = _init_public_legacy_vault(tmp_path, "quoted-crlf")
+    repo.add("DQ memory", f"Double-quoted tag {TERM}.", memory_id="mem-dq", privacy="public")
+    repo.add("SQ memory", f"Single-quoted tag {TERM}.", memory_id="mem-sq", privacy="public")
+    repo.add("CRLF memory", f"CRLF frontmatter {TERM}.", memory_id="mem-crlf", privacy="public")
+    repo.add(
+        "CRLF event",
+        f"CRLF change event {TERM}.",
+        memory_id="evt-crlf",
+        memory_type="change-event",
+        privacy="public",
+    )
+
+    patches = {
+        "mem-dq": ('tags: ["note,fleet_path:feedback-change-event-x"] # comment', False),
+        "mem-sq": ("tags: ['note,fleet_path:feedback-change-event-y']", False),
+        "mem-crlf": ('tags: ["ops"]', True),
+        "evt-crlf": ('tags: ["fleet_path:feedback-change-event-crlf"]', True),
+    }
+    for memory_id, (tag_line, use_crlf) in patches.items():
+        md_path = root / "memories" / f"{memory_id}.md"
+        text = md_path.read_text(encoding="utf-8")
+        assert "tags: []" in text
+        updated = text.replace("tags: []", tag_line, 1)
+        if use_crlf:
+            md_path.write_bytes(updated.replace("\n", "\r\n").encode("utf-8"))
+        else:
+            md_path.write_text(updated, encoding="utf-8")
+
+    MemoryIndex(repo.index_path).rebuild(repo)
+
+    assert (
+        _frontmatter_tags(
+            b'---\r\ntags: ["note,fleet_path:feedback-change-event-x"] # comment\r\n---\r\n'
+        )
+        == ["note,fleet_path:feedback-change-event-x"]
+    )
+    assert (
+        _frontmatter_tags(
+            b"---\r\ntags: ['note,fleet_path:feedback-change-event-y']\r\n---\r\n"
+        )
+        == ["note,fleet_path:feedback-change-event-y"]
+    )
+    assert _frontmatter_tags((root / "memories" / "mem-dq.md").read_bytes()) == [
+        "note,fleet_path:feedback-change-event-x"
+    ]
+    assert _frontmatter_tags((root / "memories" / "mem-crlf.md").read_bytes()) == ["ops"]
+    assert _frontmatter_tags((root / "memories" / "evt-crlf.md").read_bytes()) == [
+        "fleet_path:feedback-change-event-crlf"
+    ]
+
+    expected = {"mem-dq", "mem-sq", "mem-crlf"}
+    gateway = Gateway(root)
+    for mode in ("fts", "multihop", "two_stage"):
+        payload = gateway.search(TERM, limit=20, mode=mode)
+        ids = {item["id"] for item in payload["results"]}
+        assert ids == expected, mode
+        assert "evt-crlf" not in ids, mode
+
+    kernel_out = RecallKernel([FtsProvider(root)], resolvers=default_resolvers(root)).search(
+        TERM, RecallBoundary(tier="fast", limit=20, sources=("fts",), scope="memories")
+    )
+    assert set(kernel_out.ids) == expected
+    assert "evt-crlf" not in kernel_out.ids
+
+
+def test_alias_fusion_does_not_truncate_valid_memories(tmp_path: Path) -> None:
+    repo, root = _init_public_legacy_vault(tmp_path, "alias-fusion")
+
+    repo.add(
+        "Private alias record",
+        "Private zxqalias payload.",
+        memory_id="aaa-priv",
+        about=["concept:topic:alpha"],
+        privacy="local-private",
+    )
+    repo.add(
+        "Change event alias record",
+        "Change event zxqalias payload.",
+        memory_id="evt-alias",
+        memory_type="change-event",
+        tags=["fleet_path:feedback-change-event-alias"],
+        about=["concept:topic:alpha"],
+        privacy="public",
+    )
+    repo.add(
+        "Ordinary alpha A",
+        "First ordinary memory without literal query token.",
+        memory_id="mem-a",
+        about=["concept:topic:alpha"],
+        privacy="public",
+    )
+    repo.add(
+        "Ordinary alpha B",
+        "Second ordinary memory without literal query token.",
+        memory_id="mem-b",
+        about=["concept:topic:alpha"],
+        privacy="public",
+    )
+    MemoryIndex(repo.index_path).rebuild(repo)
+
+    save_concept(
+        root,
+        Concept(
+            oid="concept:topic:alpha",
+            class_name="Concept",
+            pref_label="Alpha Topic",
+            alt_labels=(Label("zxqalias"),),
+            status="active",
+        ),
+        apply=True,
+    )
+    assert (root / "concepts" / "Concept" / "alpha.md").is_file()
+
+    gateway = Gateway(root, embedder=HashEmbeddingProvider(8), clearance="public,shared")
+    for mode in ("hybrid", "multihop"):
+        payload = gateway.search("zxqalias", limit=2, mode=mode)
+        ids = {item["id"] for item in payload["results"]}
+        assert ids == {"mem-a", "mem-b"}, mode
+        assert "aaa-priv" not in ids, mode
+        assert "evt-alias" not in ids, mode
+        assert all(
+            item["why"] == "alias(zxqalias→concept:topic:alpha)"
+            for item in payload["results"]
+        ), mode
+
+
+def test_adapters_private_event_only_vault_emits_zero_change_event_skipped(
+    tmp_path: Path, fake_qdrant: FakeQdrant
+) -> None:
+    repo, root = _init_public_legacy_vault(tmp_path, "private-event-only")
+    repo.add(
+        "Public ordinary memory",
+        f"Public memory about {TERM}.",
+        memory_id="mem-pub",
+        tags=["ops"],
+        privacy="public",
+    )
+    repo.add(
+        "Private change event",
+        f"Private change event about {TERM}.",
+        memory_id="evt-priv",
+        memory_type="change-event",
+        tags=["fleet_path:feedback-change-event-priv", "sensitivity:private"],
+        privacy="local-private",
+    )
+    MemoryIndex(repo.index_path).rebuild(repo)
+
+    bm = Bm25sProvider(Bm25sSettings(vault=root, data_dir=tmp_path / "bm"))
+    st = bm.status()
+    assert st["skipped"]["privacy"] == 1
+    assert st["skipped"]["change_event"] == 0
+    assert st["memory_documents"] == 1
+    assert st["change_event_documents"] == 0
+    assert st["vault_documents_considered"] == 1
+    bm_hits = bm.search(TERM, limit=20, budget=RecallBudget(), tenant="", as_of=None)
+    assert {c.ref for c in bm_hits} == {"mem-pub"}
+
+    qp = qdrant_factory({"vault": str(root), "url": fake_qdrant.url, "embedder": WordsEmbedder()})
+    report = qdrant_sync(qp)
+    assert report.skipped["privacy"] == 1
+    assert report.skipped["change_event"] == 0
+    assert report.memory_documents == 1
+    assert report.change_event_documents == 0
+    assert report.vault_documents_considered == 1
+    stored_ids = {
+        point["payload"]["memory_id"]
+        for point in fake_qdrant.collections["memfw"]["points"].values()
+    }
+    assert stored_ids == {"mem-pub"}
+
+
+def test_auxiliary_paths_index_search_context_and_http_v3_parity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("MEMFW_MCP_CLEARANCE", "public,shared")
+    repo, root = _init_public_legacy_vault(tmp_path, "aux-paths")
+    repo.add(
+        "Hot ordinary memory",
+        f"Hot anchor memory matching {TERM}.",
+        memory_id="mem-hot",
+        layer=Layer.ANCHOR,
+        tags=["ops"],
+        privacy="public",
+    )
+    repo.add(
+        "Cold change event",
+        f"Cold procedural change event matching {TERM}.",
+        memory_id="evt-cold",
+        layer=Layer.CURRENT,
+        tier=Tier.COLD,
+        memory_type="procedural",
+        tags=["fleet_path:feedback-change-event-cold"],
+        privacy="public",
+    )
+    assert repo.get("evt-cold").tier == Tier.COLD
+
+    index = MemoryIndex(repo.index_path)
+    index.rebuild(repo)
+    assert {row[0] for row in index.search(TERM, limit=20)} == {"mem-hot", "evt-cold"}
+
+    retrieved = VaultRetriever(repo, record_access=True, autowarm=True).retrieve(TERM, limit=20)
+    assert retrieved == ["mem-hot"]
+    assert repo.get("evt-cold").tier.value == "cold"
+    assert not any(
+        ev.kind == EventKind.MEMORY_ACCESS and ev.details.get("memory_id") == "evt-cold"
+        for ev in repo.events()
+    )
+
+    runner = CliRunner(env=TERMINAL_ENV)
+    dry_res = runner.invoke(
+        app, ["index", "search", TERM, "--root", str(root), "--dry-run", "--json"]
+    )
+    assert dry_res.exit_code == 0, dry_res.output
+    dry_payload = json.loads(dry_res.stdout)
+    assert [row[0] for row in dry_payload["results"]] == ["mem-hot"]
+
+    live_res = runner.invoke(app, ["index", "search", TERM, "--root", str(root), "--json"])
+    assert live_res.exit_code == 0, live_res.output
+    live_payload = json.loads(live_res.stdout)
+    assert [row["id"] for row in live_payload["results"]] == ["mem-hot"]
+    assert repo.get("evt-cold").tier.value == "cold"
+    assert not any(
+        ev.kind == EventKind.MEMORY_ACCESS and ev.details.get("memory_id") == "evt-cold"
+        for ev in repo.events()
+    )
+    access_lines = [
+        json.loads(line)
+        for line in (root / "events.jsonl").read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    assert not any(
+        entry.get("kind") == "memory_access"
+        and entry.get("details", {}).get("memory_id") == "evt-cold"
+        for entry in access_lines
+    )
+
+    runtime = build_runtime(root, clearance=frozenset({"public", "shared"}), record_access=False)
+    ctx_v1 = runtime.context_v1(repo, limit_tokens=4000)
+    assert [entry["id"] for entry in ctx_v1["entries"]] == ["mem-hot"]
+    keep = runtime.context_keep("compat_fts", now=BASE_CLOCK)
+    assert keep(repo.get("mem-hot")) is True
+    assert keep(repo.get("evt-cold")) is False
+
+    rt_status = runtime.status(repo)
+    assert rt_status["memory_documents"] == 1
+    assert rt_status["change_event_documents"] == 1
+    assert rt_status["vault_documents_considered"] == 2
+
+    readonly_service = importlib.import_module("scripts.memfw_readonly_service")
+    v3_payload = readonly_service.search_vault_v3(
+        root, TERM, limit=20, scope="all", clearance="public,shared"
+    )
+    assert v3_payload["contract"] == "memfw-http/3"
+    assert [item["id"] for item in v3_payload["results"]] == ["mem-hot"]
+    assert [item["id"] for item in v3_payload["events"]] == ["evt-cold"]
+    assert all(item["kind"] == "change-event" for item in v3_payload["events"])
+    assert all(
+        "recorded_at" in item and item["recorded_at"] is not None
+        for item in v3_payload["results"]
+    )
+    assert all(
+        "recorded_at" in item and item["recorded_at"] is not None
+        for item in v3_payload["events"]
+    )

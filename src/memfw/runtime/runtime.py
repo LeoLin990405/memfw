@@ -749,17 +749,15 @@ class Runtime:
         budget = RecallBudget(timeout_seconds=self.provider_timeout)
         fts_kwargs: dict[str, Any] = {}
         fts_scope = scope
-        if change_event_mode == "only":
-            if _supports_kwarg(FtsProvider, "change_event_mode"):
-                fts_kwargs["change_event_mode"] = "only"
-            elif _supports_kwarg(FtsProvider, "only_change_events"):
+        if _supports_kwarg(FtsProvider, "change_event_mode"):
+            fts_kwargs["change_event_mode"] = change_event_mode
+        elif change_event_mode == "only":
+            if _supports_kwarg(FtsProvider, "only_change_events"):
                 fts_kwargs["only_change_events"] = True
             else:
                 fts_scope = "events"
         elif change_event_mode == "include":
-            if _supports_kwarg(FtsProvider, "change_event_mode"):
-                fts_kwargs["change_event_mode"] = "include"
-            elif _supports_kwarg(FtsProvider, "include_change_events"):
+            if _supports_kwarg(FtsProvider, "include_change_events"):
                 fts_kwargs["include_change_events"] = True
 
         providers: list[Any] = [
@@ -776,15 +774,13 @@ class Runtime:
         configs: dict[str, Any] = {"fts": ProviderConfig(budget=budget)}
         if self.embedder:
             hybrid_kwargs: dict[str, Any] = {}
-            if change_event_mode == "only":
-                if _supports_kwarg(HybridProvider, "change_event_mode"):
-                    hybrid_kwargs["change_event_mode"] = "only"
-                elif _supports_kwarg(HybridProvider, "only_change_events"):
+            if _supports_kwarg(HybridProvider, "change_event_mode"):
+                hybrid_kwargs["change_event_mode"] = change_event_mode
+            elif change_event_mode == "only":
+                if _supports_kwarg(HybridProvider, "only_change_events"):
                     hybrid_kwargs["only_change_events"] = True
             elif change_event_mode == "include":
-                if _supports_kwarg(HybridProvider, "change_event_mode"):
-                    hybrid_kwargs["change_event_mode"] = "include"
-                elif _supports_kwarg(HybridProvider, "include_change_events"):
+                if _supports_kwarg(HybridProvider, "include_change_events"):
                     hybrid_kwargs["include_change_events"] = True
             providers.append(
                 HybridProvider(
@@ -1006,8 +1002,12 @@ class Runtime:
 
             return record
 
+        from .search import _supports_kwarg
+
         provider_kwargs: dict[str, Any] = {}
-        if change_event_mode != "exclude":
+        if _supports_kwarg(self._two_stage_providers, "change_event_mode"):
+            provider_kwargs["change_event_mode"] = change_event_mode
+        elif change_event_mode != "exclude":
             provider_kwargs["change_event_mode"] = change_event_mode
         providers, configs = self._two_stage_providers(
             root,
@@ -1273,6 +1273,11 @@ class Runtime:
             return False
         return self.privacy_admits(document)
 
+    def _context_visible(self, document: MemoryDocument) -> bool:
+        """Context visibility excludes change events in addition to ``self._visible``."""
+
+        return self._visible(document) and not is_change_event(document)
+
     def context_keep(
         self, policy_name: str, *, now: datetime, repository: Repository | None = None
     ) -> Keep:
@@ -1280,19 +1285,20 @@ class Runtime:
 
         ``compat_fts`` is v1's tenant/source rule (what
         ``FilterPolicy.compat_fts`` checks when the slot does its own temporal
-        filtering). ``strict`` is the recall strict ``FilterPolicy`` evaluated on
-        ``meta_from_document``: privacy clearance ``none`` (fail-closed tag
-        reading), status, lifecycle, supersession, validity and archive; with
-        ``runtime.recall.lifecycle_source`` set, imported documents are joined
-        to that meta-index first (``document_meta``), as in ``two_stage``.
-        ``repository`` is the caller's open vault (opened here when omitted,
-        only for ``strict``). Any other name raises ``ValueError`` (fail closed).
+        filtering), excluding change events. ``strict`` is the recall strict
+        ``FilterPolicy`` evaluated on ``meta_from_document``: privacy clearance
+        ``none`` (fail-closed tag reading), status, lifecycle, supersession,
+        validity and archive; with ``runtime.recall.lifecycle_source`` set,
+        imported documents are joined to that meta-index first
+        (``document_meta``), as in ``two_stage``. ``repository`` is the caller's
+        open vault (opened here when omitted, only for ``strict``). Any other
+        name raises ``ValueError`` (fail closed).
         """
 
         if policy_name not in RECALL_POLICIES:
             raise ValueError("unknown policy")
         if policy_name == "compat_fts":
-            return self._visible
+            return self._context_visible
         # Imported here so callers that never use strict never load them.
         from memfw.recall import FilterPolicy, evaluate
         from memfw.recall.builtin import document_meta
@@ -1310,7 +1316,7 @@ class Runtime:
     def context_v1(self, repository: Repository, *, limit_tokens: Any) -> dict[str, Any]:
         """The original ``memory_context`` payload for the caller's open vault."""
 
-        return core_context_v1(repository, keep=self._visible, limit_tokens=limit_tokens)
+        return core_context_v1(repository, keep=self._context_visible, limit_tokens=limit_tokens)
 
     def context_health(self, payload: dict[str, Any]) -> dict[str, Any]:
         """``retrieval_health`` of a ``memory_context`` v=2 payload (its slots' codes).
@@ -1377,7 +1383,7 @@ class Runtime:
                 tenant=self.tenant,
                 policy=policy_name,
                 allowed_sources=tuple(self.allowed_sources),
-                visible=self._visible,
+                visible=self._context_visible,
             )
             return CoreSlotProvider(repository, keep, candidates=candidates)
         if name == HANDOFF_SLOT:

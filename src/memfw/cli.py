@@ -1806,7 +1806,19 @@ def index_search(
         if not index.schema_is_current():
             typer.echo(json.dumps({"would_rebuild": True, "writes": False, "results": []}))
             return
-        matches = index.search(query)
+        from .searchable import is_change_event
+
+        raw_matches = index.search(query, limit=1000)
+        matches: list[tuple[str, str]] = []
+        for memory_id, title in raw_matches:
+            try:
+                if is_change_event(repository.get(memory_id)):
+                    continue
+            except (MemfwError, OSError, UnicodeDecodeError, ValueError):
+                pass
+            matches.append((memory_id, title))
+            if len(matches) >= 20:
+                break
         typer.echo(json.dumps({"writes": False, "results": matches}, ensure_ascii=False))
         return
     retriever = VaultRetriever(repository, index)

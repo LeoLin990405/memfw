@@ -140,16 +140,20 @@ def outgoing(
     change_event_documents = 0
     vault_documents_considered = 0
     skipped_ce = 0
+    saw_change_event = False
     for memory_id, memory in iter_memories(vault):
         if memory is None:
             skipped["unreadable"] = skipped.get("unreadable", 0) + 1
             continue
+        change_event = is_change_event(memory)
+        if change_event:
+            saw_change_event = True
         level = privacy_level(memory, legacy)
         if level == "local-private" or not admits(clearance, level):
             skipped["privacy"] = skipped.get("privacy", 0) + 1
             continue
         vault_documents_considered += 1
-        if is_change_event(memory):
+        if change_event:
             change_event_documents += 1
             if not include_change_events:
                 skipped_ce += 1
@@ -160,7 +164,7 @@ def outgoing(
         text = f"{memory.text('title')}\n{memory.body}"
         digest = hashlib.sha256(f"{tenant}\0{text}".encode()).hexdigest()[:32]
         yield Outgoing(memory_id, tenant, text, digest)
-    if change_event_documents > 0 or include_change_events:
+    if change_event_documents > 0 or saw_change_event or include_change_events:
         skipped["change_event"] = skipped_ce
     if accounting is not None:
         accounting["memory_documents"] = memory_documents

@@ -196,15 +196,19 @@ def read_corpus(
     change_event_documents = 0
     vault_documents_considered = 0
     skipped_change_events = 0
+    saw_change_event = False
     for memory_id, memory in iter_memories(vault):
         if memory is None:
             skipped["unreadable"] += 1
             continue
+        change_event = is_change_event(memory)
+        if change_event:
+            saw_change_event = True
         if not admits(clearance, privacy_level(memory, legacy)):
             skipped["privacy"] += 1
             continue
         vault_documents_considered += 1
-        if is_change_event(memory):
+        if change_event:
             change_event_documents += 1
             if not include_change_events:
                 skipped_change_events += 1
@@ -214,7 +218,7 @@ def read_corpus(
         ids.append(memory_id)
         tenants.append(memory.text("tenant"))
         tokens.append(hashed(tokenize(f"{memory.text('title')}\n{memory.body}")))
-    if change_event_documents > 0 or include_change_events:
+    if change_event_documents > 0 or saw_change_event or include_change_events:
         skipped["change_event"] = skipped_change_events
     verify_searchable_accounting(
         memory_documents=memory_documents,

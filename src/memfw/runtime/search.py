@@ -81,49 +81,308 @@ def _recorded_at_of(path: Path) -> str | None:
     return result
 
 
+_YAML_DOUBLE_ESCAPES: dict[str, str] = {
+    "0": "\x00",
+    "a": "\x07",
+    "b": "\x08",
+    "t": "\t",
+    "\t": "\t",
+    "n": "\n",
+    "v": "\x0b",
+    "f": "\x0c",
+    "r": "\r",
+    "e": "\x1b",
+    " ": " ",
+    '"': '"',
+    "/": "/",
+    "\\": "\\",
+    "N": "\u0085",
+    "_": "\u00a0",
+    "L": "\u2028",
+    "P": "\u2029",
+}
+
+
+def _strip_yaml_comment(line: str) -> str:
+    """Strip an unquoted YAML ``# comment`` from ``line``."""
+
+    in_single = False
+    in_double = False
+    escaped = False
+    i = 0
+    n = len(line)
+    while i < n:
+        ch = line[i]
+        if in_single:
+            if ch == "'":
+                if i + 1 < n and line[i + 1] == "'":
+                    i += 2
+                    continue
+                in_single = False
+        elif in_double:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_double = False
+        else:
+            prev = line[i - 1] if i > 0 else ""
+            if ch == "'" and (i == 0 or prev in (" ", "\t", "[", ",", ":", "-", "{")):
+                in_single = True
+            elif ch == '"' and (i == 0 or prev in (" ", "\t", "[", ",", ":", "-", "{")):
+                in_double = True
+            elif ch == "#" and (i == 0 or prev in (" ", "\t", "'", '"', "]", "}")):
+                return line[:i]
+        i += 1
+    return line
+
+
+def _unquote_yaml_scalar(token: str) -> str | None:
+    """Decode one YAML single-quoted, double-quoted, or plain scalar; ``None`` if invalid/null."""
+
+    s = token.strip()
+    if not s:
+        return None
+    if s[0] == "'":
+        out: list[str] = []
+        i = 1
+        n = len(s)
+        closed = False
+        while i < n:
+            ch = s[i]
+            if ch == "'":
+                if i + 1 < n and s[i + 1] == "'":
+                    out.append("'")
+                    i += 2
+                    continue
+                closed = True
+                i += 1
+                break
+            out.append(ch)
+            i += 1
+        if not closed or i != n:
+            return None
+        return "".join(out)
+    if s[0] == '"':
+        out = []
+        i = 1
+        n = len(s)
+        closed = False
+        while i < n:
+            ch = s[i]
+            if ch == '"':
+                closed = True
+                i += 1
+                break
+            if ch == "\\":
+                i += 1
+                if i >= n:
+                    return None
+                esc = s[i]
+                if esc in _YAML_DOUBLE_ESCAPES:
+                    out.append(_YAML_DOUBLE_ESCAPES[esc])
+                    i += 1
+                elif esc in ("x", "u", "U"):
+                    width = 2 if esc == "x" else (4 if esc == "u" else 8)
+                    hex_part = s[i + 1 : i + 1 + width]
+                    if len(hex_part) != width:
+                        return None
+                    try:
+                        code = int(hex_part, 16)
+                    except ValueError:
+                        return None
+                    if code > 0x10FFFF or 0xD800 <= code <= 0xDFFF:
+                        return None
+                    out.append(chr(code))
+                    i += 1 + width
+                else:
+                    return None
+                continue
+            out.append(ch)
+            i += 1
+        if not closed or i != n:
+            return None
+        return "".join(out)
+    if s in {"null", "Null", "NULL", "~"} or s.startswith(("[", "{", "]", "}")):
+        return None
+    return s
+
+
+def _scan_flow(text: str) -> tuple[list[str], int | None, bool, bool]:
+    """Tokenize a YAML flow list ``[...]`` at quote/bracket depth 0.
+
+    Returns ``(tokens, closed_at, has_error, unclosed_quote)``.
+    """
+
+    s = text.strip()
+    if not s.startswith("["):
+        return [], None, True, False
+    n = len(s)
+    depth = 1
+    brace_depth = 0
+    in_single = False
+    in_double = False
+    escaped = False
+    token_start = 1
+    tokens: list[str] = []
+    closed_at: int | None = None
+    i = 1
+    while i < n:
+        ch = s[i]
+        if in_single:
+            if ch == "'":
+                if i + 1 < n and s[i + 1] == "'":
+                    i += 2
+                    continue
+                in_single = False
+        elif in_double:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_double = False
+        else:
+            prev = s[i - 1]
+            if ch == "'" and prev in (" ", "\t", "\n", "[", ",", "{"):
+                in_single = True
+            elif ch == '"' and prev in (" ", "\t", "\n", "[", ",", "{"):
+                in_double = True
+            elif ch == "[":
+                depth += 1
+            elif ch == "{":
+                brace_depth += 1
+            elif ch == "}":
+                brace_depth -= 1
+                if brace_depth < 0:
+                    return [], None, True, False
+            elif ch == "]":
+                depth -= 1
+                if depth == 0:
+                    if brace_depth != 0:
+                        return [], None, True, False
+                    tokens.append(s[token_start:i])
+                    closed_at = i
+                    break
+                if depth < 0:
+                    return [], None, True, False
+            elif ch == "," and depth == 1 and brace_depth == 0:
+                tokens.append(s[token_start:i])
+                token_start = i + 1
+        i += 1
+    unclosed_quote = in_single or in_double or escaped
+    if closed_at is None or unclosed_quote:
+        return [], closed_at, True, unclosed_quote
+    if s[closed_at + 1 :].strip():
+        return [], closed_at, True, False
+    return tokens, closed_at, False, False
+
+
+def _parse_flow_list(text: str) -> list[str]:
+    """Parse an inline YAML flow list ``[...]``; fail open to ``[]`` on malformed syntax."""
+
+    tokens, _closed_at, has_error, _unclosed_quote = _scan_flow(text)
+    if has_error:
+        return []
+    tags: list[str] = []
+    for idx, raw_token in enumerate(tokens):
+        cleaned = raw_token.strip()
+        if not cleaned:
+            if idx == len(tokens) - 1:
+                continue
+            return []
+        value = _unquote_yaml_scalar(cleaned)
+        if value is None:
+            if cleaned.startswith(('"', "'")):
+                return []
+            continue
+        if value:
+            tags.append(value)
+    return tags
+
+
+def _parse_flow_from_lines(first: str, lines: list[str], start: int) -> list[str]:
+    """Parse an inline or multi-line YAML flow list starting with ``first`` at ``lines[start]``."""
+
+    _, closed_at, _, unclosed_quote = _scan_flow(first)
+    if unclosed_quote:
+        return []
+    if closed_at is not None:
+        return _parse_flow_list(first)
+    parts = [first]
+    for line in lines[start + 1 :]:
+        nxt = _strip_yaml_comment(line).strip()
+        if not nxt:
+            continue
+        if not line.startswith((" ", "\t")) and not nxt.startswith(("]", ",", '"', "'")):
+            return []
+        parts.append(nxt)
+        combined = " ".join(parts)
+        _, combined_closed, _, combined_unclosed = _scan_flow(combined)
+        if combined_unclosed:
+            return []
+        if combined_closed is not None:
+            return _parse_flow_list(combined)
+    return []
+
+
 def _frontmatter_tags(raw: bytes) -> list[str]:
     """Extract top-level ``tags:`` strings from raw frontmatter without YAML parsing."""
 
-    if not raw.startswith(b"---\n"):
+    text = raw.replace(b"\r\n", b"\n")
+    if not text.startswith(b"---\n"):
         return []
-    end = raw.find(b"\n---\n", 4)
-    block = raw[4:] if end < 0 else raw[4:end]
+    end = text.find(b"\n---\n", 3)
+    if end < 0 and text.endswith(b"\n---"):
+        end = len(text) - 4
+    block = text[4:] if end < 0 else text[4:end]
+    lines = block.decode("utf-8", "replace").splitlines()
     tags: list[str] = []
     in_tags = False
-    for line in block.splitlines():
+    for idx, line in enumerate(lines):
         if not in_tags:
-            if not line.startswith(b"tags:"):
+            if not line.startswith("tags:"):
                 continue
-            rest = line[5:].strip()
+            rest = _strip_yaml_comment(line[5:]).strip()
             if not rest:
                 in_tags = True
                 continue
-            if rest.startswith(b"[") and rest.endswith(b"]"):
-                inner = rest[1:-1].strip()
-                if not inner:
-                    return []
-                for part in inner.split(b","):
-                    token = part.strip()
-                    if len(token) >= 2 and token[0] in b"'\"" and token[-1:] == token[:1]:
-                        token = token[1:-1]
-                    if token:
-                        tags.append(token.decode("utf-8", "replace"))
+            if rest.startswith("["):
+                return _parse_flow_from_lines(rest, lines, idx)
             return tags
-        if line.startswith((b" ", b"\t", b"-")):
-            stripped = line.strip()
-            if stripped.startswith(b"- "):
-                token = stripped[2:].strip()
-                if len(token) >= 2 and token[0] in b"'\"" and token[-1:] == token[:1]:
-                    token = token[1:-1]
-                if token:
-                    tags.append(token.decode("utf-8", "replace"))
-            elif stripped == b"-" or not stripped:
-                continue
-            elif not line.startswith((b" ", b"\t")):
-                break
-        else:
+        stripped_raw = line.strip()
+        if not stripped_raw or stripped_raw.startswith("#"):
+            continue
+        if not line.startswith((" ", "\t", "-")):
             break
+        if stripped_raw == "---":
+            break
+        if stripped_raw == "-":
+            continue
+        if stripped_raw.startswith("-") and stripped_raw[1] in (" ", "\t"):
+            item_text = _strip_yaml_comment(stripped_raw[1:]).strip()
+            if not item_text:
+                continue
+            value = _unquote_yaml_scalar(item_text)
+            if value is None:
+                if item_text.startswith(('"', "'")):
+                    return []
+                continue
+            if value:
+                tags.append(value)
+            continue
+        if not tags and stripped_raw.startswith("[") and line.startswith((" ", "\t")):
+            return _parse_flow_from_lines(stripped_raw, lines, idx)
+        break
     return tags
+
+
+def _frontmatter_epistemic(raw: bytes) -> tuple[str | None, str]:
+    return (
+        _frontmatter_scalar(raw, "epistemic") or None,
+        _frontmatter_scalar(raw, "causal") or "none",
+    )
 
 
 def _frontmatter_scan(path: Path) -> tuple[str | None, str, list[str]]:
@@ -134,11 +393,7 @@ def _frontmatter_scan(path: Path) -> tuple[str | None, str, list[str]]:
             raw = handle.read(_FRONTMATTER_SCAN_BYTES)
     except OSError:
         return None, "none", []
-    return (
-        _frontmatter_scalar(raw, "epistemic") or None,
-        _frontmatter_scalar(raw, "causal") or "none",
-        _frontmatter_tags(raw),
-    )
+    return (*_frontmatter_epistemic(raw), _frontmatter_tags(raw))
 
 
 def _epistemic_labels_of(path: Path) -> tuple[str | None, str]:
@@ -150,8 +405,12 @@ def _epistemic_labels_of(path: Path) -> tuple[str | None, str]:
     ``causal`` means ``none`` because that is the field's default.
     """
 
-    epistemic_label, causal_label, _tags = _frontmatter_scan(path)
-    return epistemic_label, causal_label
+    try:
+        with path.open("rb") as handle:
+            raw = handle.read(_FRONTMATTER_SCAN_BYTES)
+    except OSError:
+        return None, "none"
+    return _frontmatter_epistemic(raw)
 
 
 def _content_hash(path: Path) -> str:
@@ -325,13 +584,15 @@ def _index_row(
     }
     # The two labels an answering agent must see. An old file has no
     # epistemic type; ``causal`` defaults to ``none``.
-    epistemic_label, causal_label, scanned_tags = _frontmatter_scan(memory_path)
+    if "tags" in item:
+        epistemic_label, causal_label = _epistemic_labels_of(memory_path)
+        scanned_tags: list[str] = []
+    else:
+        epistemic_label, causal_label, scanned_tags = _frontmatter_scan(memory_path)
     row["epistemic"] = epistemic_label
     row["causal"] = causal_label
-    if (
-        item.get("kind") == CHANGE_EVENT_KIND
-        or ("tags" in item and is_change_event(item))
-        or is_change_event({"tags": scanned_tags})
+    if item.get("kind") == CHANGE_EVENT_KIND or (
+        is_change_event(item) if "tags" in item else is_change_event({"tags": scanned_tags})
     ):
         row["kind"] = CHANGE_EVENT_KIND
     readonly.read_path.annotate(
@@ -641,6 +902,12 @@ def _fts_raw(
     return out
 
 
+def _clamped_page(limit: int, *, mode: str) -> int:
+    raw = int(limit)
+    floor = 0 if mode in ("hybrid", "vector") else 1
+    return max(floor, min(raw, 50))
+
+
 def _single_mode_channel(
     runtime: Runtime,
     repository: Repository,
@@ -661,8 +928,8 @@ def _single_mode_channel(
 ]:
     concepts = repository.root / "concepts"
     expand = concepts.is_dir() and not concepts.is_symlink()
+    page = _clamped_page(limit, mode=mode)
     if mode == "fts":
-        page = max(1, min(int(limit), 50))
         fts_scope = (
             "events"
             if target_scope == "events"
@@ -720,7 +987,6 @@ def _single_mode_channel(
         return result, rows, list(result.get("ambiguity") or []), None, event_rows
 
     if mode == "multihop":
-        page = max(1, min(limit, 50))
         runtime.ensure_index(repository)
         parsed_as_of = None
         if as_of:
@@ -755,7 +1021,6 @@ def _single_mode_channel(
             **extra_mh,
         )
     else:
-        page = max(0, min(limit, 50))
         retriever = _retriever(runtime, repository)
         extra_hr: dict[str, Any] = {}
         if target_scope == "events":
@@ -799,10 +1064,17 @@ def _single_mode_channel(
             scope=ontology_scope,
             client_message=client_message,
         )
+        if alias_rows:
+            alias_rows = _cleared_rows(runtime, repository, alias_rows)
+            alias_rows = _filter_rows(
+                alias_rows,
+                only_events=(target_scope == "events"),
+                include_events=(target_scope == "memories" and include_change_events),
+            )
     if alias_rows:
         from memfw.ontology.expand import fuse_rows
 
-        rows = fuse_rows(rows, alias_rows, limit=50 if need_oversample else page)
+        rows = fuse_rows(rows, alias_rows, limit=max(page, 50))
     rows = _cleared_rows(runtime, repository, rows)
     rows = _filter_rows(
         rows,
@@ -887,7 +1159,7 @@ def memory_search(
         if intent is not None and intent != PROGRESS_INTENT:
             two_stage_payload["events"] = []
         elif doc_scope == "all" or (doc_scope == "memories" and intent == PROGRESS_INTENT):
-            page = max(1, min(int(limit), 50))
+            page = _clamped_page(limit, mode="two_stage")
             events_limit = page if doc_scope == "all" else min(page, PROGRESS_EVENTS_LIMIT)
             events_payload = _search_two_stage(
                 runtime,
@@ -968,12 +1240,7 @@ def memory_search(
     if intent is not None and intent != PROGRESS_INTENT:
         payload["events"] = []
     elif doc_scope == "all" or (doc_scope == "memories" and intent == PROGRESS_INTENT):
-        raw_page = int(limit)
-        page = (
-            max(0, min(raw_page, 50))
-            if mode in ("hybrid", "vector")
-            else max(1, min(raw_page, 50))
-        )
+        page = _clamped_page(limit, mode=mode)
         events_limit = page if doc_scope == "all" else min(page, PROGRESS_EVENTS_LIMIT)
         if events_limit <= 0:
             payload["events"] = []
@@ -1074,7 +1341,7 @@ def _search_two_stage(
     # errors, before any provider runs.
     needle = query.strip()
     readonly.check_query_text(needle)
-    page = max(1, min(int(limit), 50))
+    page = _clamped_page(limit, mode="two_stage")
     # Like ``mode=fts``: a timestamp without a timezone is read as UTC.
     parsed_as_of = (
         datetime.fromisoformat(readonly.normalise_as_of(as_of)) if as_of is not None else None

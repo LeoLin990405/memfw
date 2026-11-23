@@ -73,6 +73,16 @@ def _event_overfetch(event_limit: int, max_candidates: int = 50) -> int:
     return max(1, (max_candidates + event_limit - 1) // max(1, event_limit))
 
 
+def _adapt_providers_for_mode(providers: Sequence[Any], mode: str) -> list[Any]:
+    """Adapt providers that support ``with_change_event_mode``; keep others unchanged."""
+
+    adapted: list[Any] = []
+    for provider in providers:
+        adapt = getattr(provider, "with_change_event_mode", None)
+        adapted.append(adapt(mode) if callable(adapt) else provider)
+    return adapted
+
+
 def _merge_scope_rows(primary: SourceScope, secondary: SourceScope) -> SourceScope:
     if primary.status == "ok" and secondary.status != "ok":
         status = secondary.status
@@ -156,9 +166,15 @@ class RecallKernel:
                 )
                 clock = self.timer or time.monotonic
                 run_started = clock() if needs_events else 0.0
+                memory_mode = (
+                    "include"
+                    if searchable_scope == "memories"
+                    and boundary.filters.change_event_mode == "include"
+                    else "exclude"
+                )
                 memory_boundary = replace(
                     boundary,
-                    filters=replace(boundary.filters, change_event_mode="exclude"),
+                    filters=replace(boundary.filters, change_event_mode=memory_mode),
                 )
                 result = self._delegate(query, memory_boundary, runnable, limit=limit)
                 hits = result.hits
@@ -284,6 +300,10 @@ class RecallKernel:
         }
         if self.timer is not None:
             kwargs["timer"] = self.timer
-        coordinator = Coordinator([self.providers[name] for name in names], **kwargs)
+        providers = _adapt_providers_for_mode(
+            [self.providers[name] for name in names],
+            boundary.filters.change_event_mode,
+        )
+        coordinator = Coordinator(providers, **kwargs)
         effective_limit = bounded_limit(boundary) if limit is None else limit
         return coordinator.search(query, limit=effective_limit, policy=boundary.filters)

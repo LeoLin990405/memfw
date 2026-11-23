@@ -322,7 +322,8 @@ class MemoryIndex:
                     # Some filesystems do not support syncing directory handles.
                     pass
                 self.last_build_report = {
-                    "skipped": {"change_event": change_event_documents},
+                    "skipped": {"change_event": 0},
+                    "indexed_documents": count,
                     "memory_documents": memory_documents,
                     "change_event_documents": change_event_documents,
                     "vault_documents_considered": vault_documents_considered,
