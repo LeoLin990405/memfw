@@ -34,7 +34,9 @@ def test_runtime_health_reads_projection_rows_and_marks_stale(
     current = runtime.search("searchable", mode="fts")["retrieval_health"]
     assert current["projections"][0]["name"] == "fts"
     assert current["projections"][0]["fresh"] is True
+    assert all(row["fresh"] is True for row in current["projections"])
     assert "source_unavailable:fts" not in current["reasons"]
+    assert "source_unavailable:shadow" not in current["reasons"]
 
     with sqlite3.connect(database) as connection:
         connection.execute("UPDATE objects SET content_hash = ?", ("c" * 64,))

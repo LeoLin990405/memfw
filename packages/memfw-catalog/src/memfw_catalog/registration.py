@@ -180,6 +180,10 @@ def projection_health(database: str | os.PathLike[str]) -> list[dict[str, object
             """
         ).fetchall()
         authority_heads = _authority_heads(connection)
+        catalog_row = connection.execute(
+            "SELECT value FROM meta WHERE key = 'authority_head'"
+        ).fetchone()
+    catalog_head = str(catalog_row[0]) if catalog_row is not None else None
     return [
         {
             "name": row[0],
@@ -190,7 +194,8 @@ def projection_health(database: str | os.PathLike[str]) -> list[dict[str, object
             "embedder_fingerprint": row[5],
             "counts": json.loads(row[6]),
             "status": row[7],
-            "fresh": row[7] == "ok" and row[4] in authority_heads,
+            "fresh": row[7] == "ok"
+            and (row[4] in authority_heads or (row[0] == "shadow" and row[4] == catalog_head)),
         }
         for row in rows
     ]

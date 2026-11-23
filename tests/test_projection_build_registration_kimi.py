@@ -70,6 +70,8 @@ def test_qmd_export_registers_against_catalog_accounting(
     assert row["authority_head"] == result["authority_content_head"]
     assert row["counts"]["admitted"] == result["counts"]["projected"] == 1
     assert row["fresh"] is True
+    shadow = next(row for row in retrieval_health(database) if row["name"] == "shadow")
+    assert shadow["fresh"] is True
 
 
 def test_obsidian_build_registers_against_catalog_accounting(
