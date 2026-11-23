@@ -59,6 +59,7 @@ from memfw.ports.privacy import (
     metadata_level,
     sensitivity_key_levels,
 )
+from memfw.ports.searchable import is_change_event
 from memfw.ports.types import (
     Availability,
     Candidate,
@@ -178,6 +179,7 @@ def meta_from_document(document: MemoryDocument) -> MemoryMeta:
         is_stub=document.is_stub,
         layer=document.layer.value,
         version=document.version,
+        is_change_event=is_change_event(document),
     )
 
 
@@ -782,6 +784,7 @@ class FtsProvider:
                 include_history=self.include_history,
                 as_of=as_of.isoformat() if as_of is not None else None,
                 scope=self.scope,
+                include_change_events=True,
             )
             payloads.append(payload)
             merged.extend(
@@ -875,6 +878,7 @@ class HybridProvider:
             include_history=self.include_history,
             as_of=as_of,
             tenant=tenant,
+            include_change_events=True,
         )
         if result.get("mode") != self.mode:
             # The retriever answered from FTS. That is the FTS provider's job.
@@ -943,6 +947,7 @@ class MultihopProvider:
             include_history=self.include_history,
             as_of=as_of,
             rounds=self.rounds,
+            include_change_events=True,
         )
         return _candidates(self.name, result["results"], why="lexical")
 

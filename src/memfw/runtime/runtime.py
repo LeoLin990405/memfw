@@ -37,6 +37,12 @@ from memfw.ports.privacy import admits, effective_level, privacy_value
 from memfw.ports.usage import UsageSignal, UsageSink
 from memfw.recall.coordinator import InflightRegistry
 from memfw.retrieval.health import HEALTH_KEY, from_context_pack, from_memory_search
+from memfw.searchable import (
+    PROGRESS_INTENT,
+    count_vault_searchable,
+    is_change_event,
+    validate_searchable_scope,
+)
 
 from .context_cache import ContextCache, cached_core_candidates
 from .context_sources import concept_catalogue, share_feed
@@ -446,6 +452,9 @@ class Runtime:
         labels: bool = False,
         client_message: Callable[[str, Path], str] | None = None,
         app: str | None = None,
+        include_change_events: bool = False,
+        intent: str | None = None,
+        search_scope: str | None = None,
     ) -> dict[str, Any]:
         """``memory_search``: check the arguments, open the vault, run ``mode``.
 
@@ -473,7 +482,7 @@ class Runtime:
         ``errors`` and ``recall`` fields; rows, order and scores are unchanged.
         """
 
-        from .search import checked_scope, memory_search
+        from .search import checked_scope, memory_search, resolve_scopes
 
         if not query.strip():
             raise ValueError("query required")
@@ -483,7 +492,12 @@ class Runtime:
             raise ValueError("unknown policy")
         if mode != "two_stage" and policy != "compat_fts":
             raise ValueError("policy only applies to mode=two_stage")
+        if not isinstance(include_change_events, bool):
+            raise ValueError("include_change_events must be a boolean")
+        if intent is not None and not isinstance(intent, str):
+            raise ValueError("intent must be a string")
         cleaned_scope = checked_scope(scope)
+        doc_scope, _ontology_scope = resolve_scopes(cleaned_scope, search_scope)
         if source and self.allowed_sources and source not in self.allowed_sources:
             raise ValueError("source is not allowed for this account")
         repository = self.open_repository()
@@ -502,11 +516,61 @@ class Runtime:
             labels=labels,
             client_message=client_message or _plain_message,
             app=app,
+            include_change_events=include_change_events,
+            intent=intent,
+            search_scope=search_scope,
         )
+        accounting = count_vault_searchable(self._visible_vault_documents(repository))
+        health_kwargs: dict[str, Any] = {}
+        if (
+            accounting["change_event_documents"] > 0
+            or doc_scope != "memories"
+            or include_change_events
+            or intent is not None
+            or search_scope is not None
+        ):
+            health_kwargs = accounting
         # Read from the payload's own signals only; nothing above changes.
         payload[HEALTH_KEY] = from_memory_search(
-            payload, requested_mode=mode, semantic_configured=self.embedder is not None
+            payload,
+            requested_mode=mode,
+            semantic_configured=self.embedder is not None,
+            **health_kwargs,
         )
+        return payload
+
+    def recall_query(
+        self,
+        query: str,
+        limit: int = 10,
+        *,
+        scope: str = "memories",
+        intent: str | None = None,
+        policy: str = "compat_fts",
+        source: str = "",
+        include_history: bool = False,
+        as_of: str | None = None,
+        include_change_events: bool = False,
+        app: str | None = None,
+    ) -> dict[str, Any]:
+        """Two-stage recall entry point with strict searchable-scope and intent handling."""
+
+        validated_scope = validate_searchable_scope(scope, allow_empty=True)
+        payload = self.search(
+            query,
+            limit,
+            mode="two_stage",
+            source=source,
+            include_history=include_history,
+            as_of=as_of,
+            policy=policy,
+            include_change_events=include_change_events,
+            intent=intent,
+            search_scope=validated_scope,
+            app=app,
+        )
+        if intent is not None and intent != PROGRESS_INTENT:
+            payload["events"] = []
         return payload
 
     # --- memory_remember, memory_related, memory_status (A3b) -------------------
@@ -667,6 +731,7 @@ class Runtime:
         include_history: bool,
         scope: str,
         observe: Callable[[str], Any],
+        change_event_mode: str = "exclude",
     ) -> tuple[list[Any], dict[str, Any]]:
         """The ``two_stage`` providers and their configs for one call.
 
@@ -678,20 +743,49 @@ class Runtime:
         from memfw.recall import ProviderConfig
         from memfw.recall.builtin import FtsProvider, HybridProvider
 
+        from .search import _supports_kwarg
+
         allowed = tuple(self.allowed_sources)
         budget = RecallBudget(timeout_seconds=self.provider_timeout)
+        fts_kwargs: dict[str, Any] = {}
+        fts_scope = scope
+        if change_event_mode == "only":
+            if _supports_kwarg(FtsProvider, "change_event_mode"):
+                fts_kwargs["change_event_mode"] = "only"
+            elif _supports_kwarg(FtsProvider, "only_change_events"):
+                fts_kwargs["only_change_events"] = True
+            else:
+                fts_scope = "events"
+        elif change_event_mode == "include":
+            if _supports_kwarg(FtsProvider, "change_event_mode"):
+                fts_kwargs["change_event_mode"] = "include"
+            elif _supports_kwarg(FtsProvider, "include_change_events"):
+                fts_kwargs["include_change_events"] = True
+
         providers: list[Any] = [
             FtsProvider(
                 root,
                 source=source,
                 include_history=include_history,
-                scope=scope,
+                scope=fts_scope,
                 allowed_sources=allowed,
                 observe=observe("fts"),
+                **fts_kwargs,
             )
         ]
         configs: dict[str, Any] = {"fts": ProviderConfig(budget=budget)}
         if self.embedder:
+            hybrid_kwargs: dict[str, Any] = {}
+            if change_event_mode == "only":
+                if _supports_kwarg(HybridProvider, "change_event_mode"):
+                    hybrid_kwargs["change_event_mode"] = "only"
+                elif _supports_kwarg(HybridProvider, "only_change_events"):
+                    hybrid_kwargs["only_change_events"] = True
+            elif change_event_mode == "include":
+                if _supports_kwarg(HybridProvider, "change_event_mode"):
+                    hybrid_kwargs["change_event_mode"] = "include"
+                elif _supports_kwarg(HybridProvider, "include_change_events"):
+                    hybrid_kwargs["include_change_events"] = True
             providers.append(
                 HybridProvider(
                     root,
@@ -702,6 +796,7 @@ class Runtime:
                     entity_enabled=self.entity_enabled,
                     observe=observe("hybrid"),
                     embedding_allow_remote=self.embedding_allow_remote(),
+                    **hybrid_kwargs,
                 )
             )
             configs["hybrid"] = ProviderConfig(budget=budget)
@@ -825,6 +920,19 @@ class Runtime:
             )
         }
 
+    def _access_keep(self, change_event_mode: str) -> Callable[[MemoryDocument], bool] | None:
+        base = None if self.clearance is None else self.privacy_admits
+        if change_event_mode == "include":
+            return base
+        want_event = change_event_mode == "only"
+
+        def keep(document: MemoryDocument) -> bool:
+            if base is not None and not base(document):
+                return False
+            return is_change_event(document) is want_event
+
+        return keep
+
     def recall(
         self,
         repository: Repository,
@@ -836,6 +944,7 @@ class Runtime:
         include_history: bool,
         as_of: datetime | None,
         scope: str,
+        change_event_mode: str = "exclude",
     ) -> RecallOutcome:
         """Run the ``two_stage`` providers through the coordinator.
 
@@ -875,6 +984,8 @@ class Runtime:
 
         if policy_name not in RECALL_POLICIES:
             raise ValueError("unknown policy")
+        if change_event_mode not in ("exclude", "only", "include"):
+            raise ValueError("unknown change_event_mode")
         root = repository.root
 
         # Imported here so callers that never recall never load them.
@@ -895,12 +1006,16 @@ class Runtime:
 
             return record
 
+        provider_kwargs: dict[str, Any] = {}
+        if change_event_mode != "exclude":
+            provider_kwargs["change_event_mode"] = change_event_mode
         providers, configs = self._two_stage_providers(
             root,
             source=source,
             include_history=include_history,
             scope=scope,
             observe=observe,
+            **provider_kwargs,
         )
         adapters = self.recall_adapters(
             repository, taken=[str(getattr(p, "name", "")) for p in providers]
@@ -919,8 +1034,20 @@ class Runtime:
                     weight=adapter.weight, budget=RecallBudget(timeout_seconds=timeout)
                 )
         filter_policy = self._filter_policy(
-            policy_name, source=source, include_history=include_history, as_of=as_of
+            policy_name,
+            source=source,
+            include_history=include_history,
+            as_of=as_of,
+            change_event_mode=change_event_mode,
         )
+        if change_event_mode == "only" and configs:
+            from dataclasses import replace
+
+            event_overfetch = max(1, (50 + limit - 1) // max(1, limit))
+            configs = {
+                name: replace(cfg, overfetch=max(cfg.overfetch, event_overfetch))
+                for name, cfg in configs.items()
+            }
         wiring = self.recall_wiring(repository)
         # One meta-index snapshot judges the whole call (resolve and labels).
         lifecycle = self.configured_lifecycle(repository)
@@ -954,7 +1081,7 @@ class Runtime:
         if self.record_access():
             # The rows are cleared later (``_cleared_rows``); a hit the
             # clearance withholds must not feed access or tier signals either.
-            keep = None if self.clearance is None else self.privacy_admits
+            keep = self._access_keep(change_event_mode)
             errors = _touch_returned(repository, [hit.memory_id for hit in result.hits], keep)
         answered = set(result.labels.providers)
         seen = {name: captured[name] for name in list(captured) if name in answered}
@@ -967,6 +1094,7 @@ class Runtime:
         source: str,
         include_history: bool,
         as_of: datetime | None,
+        change_event_mode: str = "exclude",
     ) -> Any:
         """The ``FilterPolicy`` for ``policy_name`` (already checked by the caller)."""
 
@@ -980,6 +1108,7 @@ class Runtime:
                 source=source,
                 as_of=as_of,
                 include_history=include_history,
+                change_event_mode=change_event_mode,
             )
         return FilterPolicy.compat_fts(
             tenant=self.tenant,
@@ -987,6 +1116,7 @@ class Runtime:
             source=source,
             as_of=as_of,
             include_history=include_history,
+            change_event_mode=change_event_mode,
         )
 
     def open_question_labels(
@@ -1112,6 +1242,27 @@ class Runtime:
         """Validate ``memory_context`` ``v`` and ``policy`` (see ``memfw.context``)."""
 
         return context_request(v, policy)
+
+    def _visible_vault_documents(self, repository: Repository) -> list[MemoryDocument]:
+        """Visible vault documents for accounting without triggering ``Path.read_bytes``."""
+
+        if type(repository).list is not Repository.list:
+            return [document for document in repository.list() if self._visible(document)]
+        repository.assert_no_pending()
+        memories_dir = repository.memories_dir
+        if not memories_dir.exists():
+            return []
+        documents: list[MemoryDocument] = []
+        for path in sorted(memories_dir.glob("*.md")):
+            try:
+                with path.open("rb") as handle:
+                    raw_text = handle.read().decode("utf-8")
+                document = repository.parse(raw_text, expected_id=path.stem)
+            except (MemfwError, OSError, UnicodeDecodeError):
+                continue
+            if self._visible(document):
+                documents.append(document)
+        return documents
 
     def _visible(self, document: MemoryDocument) -> bool:
         """v1's rule: the bound tenant and, when set, an allowed source."""

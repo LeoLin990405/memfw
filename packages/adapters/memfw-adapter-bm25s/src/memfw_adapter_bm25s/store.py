@@ -50,13 +50,15 @@ from ._ports import (
     MemoryFile,
     admits,
     effective_level,
+    is_change_event,
     iter_memories,
     legacy_default_from_config,
     memory_ids,
+    verify_searchable_accounting,
 )
 
 #: Bump when the files or their meaning change: older builds are then ignored.
-INDEX_FORMAT: Final = 1
+INDEX_FORMAT: Final = 2
 #: The tokenizer the stored hashes came from (see ``tokenize``).
 TOKENIZER: Final = "jieba-lcut-nfkc-casefold-v1"
 #: Under the home directory: memfw's local data directory (as the usage store).
@@ -81,7 +83,7 @@ def _segmenter() -> Callable[[str], list[str]]:
 
     global _segment
     if _segment is None:
-        import jieba  # type: ignore[import-untyped]
+        import jieba  # type: ignore[import-untyped,unused-ignore]
 
         _segment = lambda text: jieba.lcut(text, cut_all=False)  # noqa: E731
     return _segment
@@ -172,16 +174,28 @@ class Corpus:
     tenants: tuple[str, ...]
     tokens: tuple[list[str], ...]
     skipped: dict[str, int] = field(default_factory=dict)
+    memory_documents: int = 0
+    change_event_documents: int = 0
+    vault_documents_considered: int = 0
 
 
-def read_corpus(vault: Path, clearance: frozenset[str]) -> Corpus:
+def read_corpus(
+    vault: Path,
+    clearance: frozenset[str],
+    *,
+    include_change_events: bool = False,
+) -> Corpus:
     """Every readable memory the clearance admits (title + body), in id order."""
 
     legacy = legacy_privacy(vault)
     ids: list[str] = []
     tenants: list[str] = []
     tokens: list[list[str]] = []
-    skipped = {"unreadable": 0, "privacy": 0}
+    skipped: dict[str, int] = {"unreadable": 0, "privacy": 0}
+    memory_documents = 0
+    change_event_documents = 0
+    vault_documents_considered = 0
+    skipped_change_events = 0
     for memory_id, memory in iter_memories(vault):
         if memory is None:
             skipped["unreadable"] += 1
@@ -189,10 +203,33 @@ def read_corpus(vault: Path, clearance: frozenset[str]) -> Corpus:
         if not admits(clearance, privacy_level(memory, legacy)):
             skipped["privacy"] += 1
             continue
+        vault_documents_considered += 1
+        if is_change_event(memory):
+            change_event_documents += 1
+            if not include_change_events:
+                skipped_change_events += 1
+                continue
+        else:
+            memory_documents += 1
         ids.append(memory_id)
         tenants.append(memory.text("tenant"))
         tokens.append(hashed(tokenize(f"{memory.text('title')}\n{memory.body}")))
-    return Corpus(tuple(ids), tuple(tenants), tuple(tokens), skipped)
+    if change_event_documents > 0 or include_change_events:
+        skipped["change_event"] = skipped_change_events
+    verify_searchable_accounting(
+        memory_documents=memory_documents,
+        change_event_documents=change_event_documents,
+        vault_documents_considered=vault_documents_considered,
+    )
+    return Corpus(
+        tuple(ids),
+        tuple(tenants),
+        tuple(tokens),
+        skipped,
+        memory_documents=memory_documents,
+        change_event_documents=change_event_documents,
+        vault_documents_considered=vault_documents_considered,
+    )
 
 
 # --- the data directory -----------------------------------------------------
@@ -243,6 +280,9 @@ class Built:
     tenants: tuple[str, ...]
     skipped: dict[str, int]
     masks: dict[str, Any] = field(default_factory=dict)
+    memory_documents: int = 0
+    change_event_documents: int = 0
+    vault_documents_considered: int = 0
 
     def mask(self, tenant: str) -> Any:
         """1.0 for this tenant's documents, 0.0 for the others (exact match), cached."""
@@ -263,13 +303,27 @@ def _model_params(k1: float, b: float) -> dict[str, Any]:
 def build(corpus: Corpus, *, k1: float, b: float, fingerprint_value: str) -> Built:
     """Index ``corpus`` in memory with bm25s (numpy backend, no progress bars)."""
 
+    verify_searchable_accounting(
+        memory_documents=corpus.memory_documents,
+        change_event_documents=corpus.change_event_documents,
+        vault_documents_considered=corpus.vault_documents_considered,
+    )
     model = None
     if corpus.ids:
         import bm25s  # type: ignore[import-untyped,unused-ignore]
 
         model = bm25s.BM25(**_model_params(k1, b), backend="numpy")
         model.index(list(corpus.tokens), show_progress=False)
-    return Built(fingerprint_value, model, corpus.ids, corpus.tenants, dict(corpus.skipped))
+    return Built(
+        fingerprint_value,
+        model,
+        corpus.ids,
+        corpus.tenants,
+        dict(corpus.skipped),
+        memory_documents=corpus.memory_documents,
+        change_event_documents=corpus.change_event_documents,
+        vault_documents_considered=corpus.vault_documents_considered,
+    )
 
 
 def save(built: Built, directory: Path, *, bm25s_version: str) -> Path:
@@ -279,6 +333,11 @@ def save(built: Built, directory: Path, *, bm25s_version: str) -> Path:
     builds of this vault are removed (best effort).
     """
 
+    verify_searchable_accounting(
+        memory_documents=built.memory_documents,
+        change_event_documents=built.change_event_documents,
+        vault_documents_considered=built.vault_documents_considered,
+    )
     private_dir(directory.parent)
     private_dir(directory)
     final = directory / f"idx-{built.fingerprint}"
@@ -301,6 +360,9 @@ def save(built: Built, directory: Path, *, bm25s_version: str) -> Path:
                 "bm25s": bm25s_version,
                 "documents": len(built.ids),
                 "skipped": built.skipped,
+                "memory_documents": built.memory_documents,
+                "change_event_documents": built.change_event_documents,
+                "vault_documents_considered": built.vault_documents_considered,
             },
         )
         try:
@@ -326,6 +388,8 @@ def load(directory: Path, fingerprint_value: str) -> Built | None:
     try:
         manifest = json.loads((final / MANIFEST).read_text(encoding="utf-8"))
         docs = json.loads((final / DOCS).read_text(encoding="utf-8"))
+        if not isinstance(manifest, dict) or not isinstance(docs, dict):
+            return None
         if manifest.get("format") != INDEX_FORMAT or manifest.get("tokenizer") != TOKENIZER:
             return None
         if manifest.get("fingerprint") != fingerprint_value:
@@ -334,6 +398,11 @@ def load(directory: Path, fingerprint_value: str) -> Built | None:
         tenants = tuple(str(item) for item in docs["tenants"])
         if len(ids) != len(tenants) or len(ids) != manifest.get("documents"):
             return None
+        counts = verify_searchable_accounting(
+            memory_documents=manifest["memory_documents"],
+            change_event_documents=manifest["change_event_documents"],
+            vault_documents_considered=manifest["vault_documents_considered"],
+        )
         model = None
         if ids:
             import bm25s  # type: ignore[import-untyped,unused-ignore]
@@ -348,6 +417,9 @@ def load(directory: Path, fingerprint_value: str) -> Built | None:
             ids,
             tenants,
             dict(skipped) if isinstance(skipped, dict) else {},
+            memory_documents=counts["memory_documents"],
+            change_event_documents=counts["change_event_documents"],
+            vault_documents_considered=counts["vault_documents_considered"],
         )
     except (OSError, ValueError, KeyError, TypeError):
         return None

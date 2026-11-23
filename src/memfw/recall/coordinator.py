@@ -51,6 +51,7 @@ from datetime import UTC, datetime
 from typing import Any, Literal, Protocol
 
 from ._ports import (
+    CHANGE_EVENT_KIND,
     MEMORY_ID_RE,
     Availability,
     Candidate,
@@ -435,6 +436,7 @@ class Coordinator:
         )
         now = self.clock()
         verdicts: dict[str, Verdict] = {}
+        change_event_ids: set[str] = set()
         unresolved_refs: set[tuple[str, str]] = set()
         lists: list[tuple[str, list[str]]] = []
         first_candidate: dict[str, Candidate] = {}
@@ -469,6 +471,12 @@ class Coordinator:
                 if verdict is None:
                     verdict = self._verdict(resolution, policy, now)
                     verdicts[memory_id] = verdict
+                    if (
+                        verdict.kept
+                        and resolution.meta is not None
+                        and resolution.meta.is_change_event
+                    ):
+                        change_event_ids.add(memory_id)
                 if not verdict.kept:
                     continue
                 if memory_id not in kept:
@@ -528,7 +536,10 @@ class Coordinator:
                     ranks=item.ranks,
                     provider_scores=dict(scores_by_id.get(item.memory_id, {})),
                     labels=verdicts[item.memory_id].labels,
-                    extra=dict(first_candidate[item.memory_id].extra),
+                    extra=_hit_extra(
+                        first_candidate[item.memory_id],
+                        is_event=item.memory_id in change_event_ids,
+                    ),
                 )
                 for item in fused
             )
@@ -741,6 +752,13 @@ def _resolver_call(resolver: Resolver, refs: list[str]) -> Callable[[], object]:
         return resolver.resolve(refs)
 
     return call
+
+
+def _hit_extra(candidate: Candidate, *, is_event: bool) -> dict[str, ExtraValue]:
+    extra = dict(candidate.extra)
+    if is_event:
+        extra["kind"] = CHANGE_EVENT_KIND
+    return extra
 
 
 def _segment_hit(

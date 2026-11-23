@@ -7,6 +7,7 @@ a disposable projection, rebuilt from that directory and never written back.
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
 import time
 from collections.abc import Callable, Mapping
@@ -33,6 +34,7 @@ from .notes.versioning import (
 )
 from .ports.privacy import effective_level
 from .retrieval import VaultRetriever
+from .searchable import CHANGE_EVENT_KIND, is_change_event
 
 #: ``errors`` code of a ``hybrid``/``vector`` search whose semantic side skips
 #: memories the locality gate kept from an off-host embedder.
@@ -282,6 +284,46 @@ class MemoryHybridRetriever:
 
         return self.admit is None or self.admit(document)
 
+    @staticmethod
+    def _matches_event_scope(
+        document: MemoryDocument,
+        *,
+        include_change_events: bool,
+        only_change_events: bool,
+    ) -> bool:
+        event = is_change_event(document)
+        if only_change_events:
+            return event
+        if include_change_events:
+            return True
+        return not event
+
+    def _notes_count(self) -> int:
+        path = self.notes_index.db_path
+        if not path.is_file():
+            return 0
+        try:
+            with closing(sqlite3.connect(path)) as connection:
+                row = connection.execute("SELECT COUNT(*) FROM notes").fetchone()
+            return int(row[0] or 0) if row is not None else 0
+        except sqlite3.Error:
+            return 0
+
+    def _memories_count(self) -> int:
+        directory = self.repository.memories_dir
+        if not directory.is_dir():
+            return 0
+        try:
+            with os.scandir(directory) as entries:
+                return sum(1 for entry in entries if entry.name.endswith(".md"))
+        except OSError:
+            return 0
+
+    def _fetch_limit(self, limit: int, *, use_repo_count: bool = False) -> int:
+        target = max(1, limit)
+        total = self._memories_count() if use_repo_count else self._notes_count()
+        return max(target, self.candidates, min(total, 5000))
+
     def _fts_search(
         self,
         query: str,
@@ -291,21 +333,25 @@ class MemoryHybridRetriever:
         include_history: bool = False,
         as_of: datetime | None = None,
         tenant: str = "",
+        include_change_events: bool = False,
+        only_change_events: bool = False,
     ) -> tuple[list[dict[str, Any]], list[str]]:
         errors: list[str] = []
         notes_result = None
+        target_limit = max(1, limit)
         try:
             self._ensure_index()
+            fetch_limit = self._fetch_limit(target_limit)
             retriever = NotesRetriever(
                 self.notes_index,
                 config=RetrievalConfig(
                     mode="fts",
-                    candidates=self.candidates,
-                    final_k=max(1, limit),
+                    candidates=fetch_limit,
+                    final_k=fetch_limit,
                     rrf_k=self.rrf_k,
                 ),
             )
-            notes_result = retriever.search(query, limit=max(1, limit))
+            notes_result = retriever.search(query, limit=fetch_limit)
         except Exception as exc:  # noqa: BLE001
             errors.append(f"fts index unavailable: {exc}")
         if notes_result is not None:
@@ -324,6 +370,12 @@ class MemoryHybridRetriever:
                 if not self._source_allowed(document.source, source):
                     continue
                 admitted = self._admitted(document)
+                if not self._matches_event_scope(
+                    document,
+                    include_change_events=include_change_events,
+                    only_change_events=only_change_events,
+                ):
+                    continue
                 if admitted and self.autowarm and (document.is_stub or document.tier == Tier.COLD):
                     self.repository.autowarm(document.id, actor="mechanism")
                     document = self.repository.get(document.id)
@@ -334,36 +386,57 @@ class MemoryHybridRetriever:
                         details={"memory_id": document.id, "operation": "fts_retrieve"},
                     )
                 index_version, projection_hash = self._projection_stamp(document.id)
-                results.append(
-                    {
-                        "id": document.id,
-                        "title": document.title,
-                        "score": hit.score,
-                        "source": document.source,
-                        **self._epistemic_labels(document),
-                        "path": f"memories/{document.id}.md",
-                        "index_version": index_version,
-                        "projection_hash": projection_hash,
-                    }
-                )
+                item: dict[str, Any] = {
+                    "id": document.id,
+                    "title": document.title,
+                    "score": hit.score,
+                    "source": document.source,
+                    **self._epistemic_labels(document),
+                    "path": f"memories/{document.id}.md",
+                    "index_version": index_version,
+                    "projection_hash": projection_hash,
+                }
+                if (include_change_events or only_change_events) and is_change_event(document):
+                    item["kind"] = CHANGE_EVENT_KIND
+                results.append(item)
+                if len(results) >= target_limit:
+                    break
             return results, errors
+
+        legacy_limit = max(0, limit)
+        kept_count = 0
 
         def admit(document: MemoryDocument) -> bool:
             # Warm and log only what this call can return (the loop below).
-            return (
+            nonlocal kept_count
+            if kept_count >= legacy_limit:
+                return False
+            if not (
                 document.tenant == tenant
                 and self._visible(document, include_history=include_history, as_of=as_of)
                 and self._source_allowed(document.source, source)
-                and self._admitted(document)
-            )
+            ):
+                return False
+            admitted = self._admitted(document)
+            if not self._matches_event_scope(
+                document,
+                include_change_events=include_change_events,
+                only_change_events=only_change_events,
+            ):
+                return False
+            kept_count += 1
+            return admitted
 
         self.last_access_operation = "retrieve"
+        legacy_fetch = (
+            self._fetch_limit(legacy_limit, use_repo_count=True) if legacy_limit > 0 else 0
+        )
         legacy = VaultRetriever(
             self.repository,
             record_access=self.record_access,
             autowarm=self.autowarm,
             admit=admit,
-        ).retrieve(query, limit=max(0, limit))
+        ).retrieve(query, limit=legacy_fetch)
         results = []
         for memory_id in legacy:
             document = self.repository.get(memory_id)
@@ -373,19 +446,28 @@ class MemoryHybridRetriever:
                 continue
             if not self._source_allowed(document.source, source):
                 continue
+            if not self._matches_event_scope(
+                document,
+                include_change_events=include_change_events,
+                only_change_events=only_change_events,
+            ):
+                continue
             index_version, projection_hash = self._projection_stamp(document.id)
-            results.append(
-                {
-                    "id": document.id,
-                    "title": document.title,
-                    "score": 0.0,
-                    "source": document.source,
-                    **self._epistemic_labels(document),
-                    "path": f"memories/{document.id}.md",
-                    "index_version": index_version,
-                    "projection_hash": projection_hash,
-                }
-            )
+            item = {
+                "id": document.id,
+                "title": document.title,
+                "score": 0.0,
+                "source": document.source,
+                **self._epistemic_labels(document),
+                "path": f"memories/{document.id}.md",
+                "index_version": index_version,
+                "projection_hash": projection_hash,
+            }
+            if (include_change_events or only_change_events) and is_change_event(document):
+                item["kind"] = CHANGE_EVENT_KIND
+            results.append(item)
+            if len(results) >= legacy_limit:
+                break
         return results, errors
 
     def search(
@@ -398,6 +480,8 @@ class MemoryHybridRetriever:
         include_history: bool = False,
         as_of: str | datetime | None = None,
         tenant: str | None = None,
+        include_change_events: bool = False,
+        only_change_events: bool = False,
     ) -> dict[str, Any]:
         if not query.strip():
             raise ValueError("query required")
@@ -406,6 +490,7 @@ class MemoryHybridRetriever:
             raise ValueError("mode must be fts, hybrid or vector")
         as_of_dt = self._parse_as_of(as_of)
         tenant_value = self.tenant if tenant is None else tenant
+        target_limit = max(1, limit)
         errors: list[str] = []
         mode_used = "fts"
         degraded = mode != "fts"
@@ -416,22 +501,20 @@ class MemoryHybridRetriever:
         if mode != "fts" and self.embedder is not None and not self.embedding_gated:
             try:
                 self._ensure_index()
+                fetch_limit = self._fetch_limit(target_limit)
                 retriever = NotesRetriever(
                     self.notes_index,
                     config=RetrievalConfig(
                         mode=mode,  # type: ignore[arg-type]
-                        candidates=self.candidates,
-                        final_k=max(1, limit),
+                        candidates=fetch_limit,
+                        final_k=fetch_limit,
                         rrf_k=self.rrf_k,
                     ),
                 )
-                notes_result = retriever.search(query, limit=max(1, limit))
+                notes_result = retriever.search(query, limit=fetch_limit)
                 self.last_access_operation = "hybrid_retrieve"
                 for hit in notes_result.hits:
-                    if hit.path.startswith("/"):
-                        path = Path(hit.path)
-                    else:
-                        path = Path(hit.path)
+                    path = Path(hit.path)
                     memory_id = path.stem
                     try:
                         document = self.repository.get(memory_id)
@@ -446,6 +529,12 @@ class MemoryHybridRetriever:
                     if not self._visible(document, include_history=include_history, as_of=as_of_dt):
                         continue
                     admitted = self._admitted(document)
+                    if not self._matches_event_scope(
+                        document,
+                        include_change_events=include_change_events,
+                        only_change_events=only_change_events,
+                    ):
+                        continue
                     if (
                         admitted
                         and self.autowarm
@@ -460,18 +549,21 @@ class MemoryHybridRetriever:
                             details={"memory_id": memory_id, "operation": "hybrid_retrieve"},
                         )
                     index_version, projection_hash = self._projection_stamp(document.id)
-                    results.append(
-                        {
-                            "id": document.id,
-                            "title": document.title,
-                            "score": hit.score,
-                            "source": document.source,
-                            **self._epistemic_labels(document),
-                            "path": f"memories/{document.id}.md",
-                            "index_version": index_version,
-                            "projection_hash": projection_hash,
-                        }
-                    )
+                    item: dict[str, Any] = {
+                        "id": document.id,
+                        "title": document.title,
+                        "score": hit.score,
+                        "source": document.source,
+                        **self._epistemic_labels(document),
+                        "path": f"memories/{document.id}.md",
+                        "index_version": index_version,
+                        "projection_hash": projection_hash,
+                    }
+                    if (include_change_events or only_change_events) and is_change_event(document):
+                        item["kind"] = CHANGE_EVENT_KIND
+                    results.append(item)
+                    if len(results) >= target_limit:
+                        break
                 mode_used = notes_result.mode_used
                 degraded = notes_result.degraded
                 errors.extend(notes_result.errors)
@@ -486,6 +578,8 @@ class MemoryHybridRetriever:
                 include_history=include_history,
                 as_of=as_of_dt,
                 tenant=tenant_value,
+                include_change_events=include_change_events,
+                only_change_events=only_change_events,
             )
             errors.extend(fts_errors)
             mode_used = "fts"
@@ -520,7 +614,13 @@ class MemoryHybridRetriever:
                         continue
                     if not self._source_allowed(document.source, source):
                         continue
-                    by_id[memory_id] = {
+                    if not self._matches_event_scope(
+                        document,
+                        include_change_events=include_change_events,
+                        only_change_events=only_change_events,
+                    ):
+                        continue
+                    entity_item: dict[str, Any] = {
                         "id": document.id,
                         "title": document.title,
                         "score": 0.0,
@@ -529,12 +629,15 @@ class MemoryHybridRetriever:
                         "path": f"memories/{document.id}.md",
                         "why": "related",
                     }
+                    if (include_change_events or only_change_events) and is_change_event(document):
+                        entity_item["kind"] = CHANGE_EVENT_KIND
+                    by_id[memory_id] = entity_item
                 results = sorted(
                     by_id.values(), key=lambda item: (-scores.get(item["id"], 0.0), item["id"])
                 )
                 for item in results:
                     item["score"] = scores.get(item["id"], 0.0)
-        results = results[: max(1, limit)]
+        results = results[:target_limit]
         model_versions = {}
         if self.embedder is not None:
             model_versions["embedding"] = str(

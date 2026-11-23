@@ -23,6 +23,8 @@ adds ``vault``):
     a directory at or under the vault root is refused.
 ``clearance``
     Comma separated privacy levels to index (default ``public,shared``).
+``include_change_events``
+    Whether to index operational change-event documents (default ``false``).
 ``name``, ``k1``, ``b``
     Provider name (default ``bm25s``) and the BM25 parameters (1.5, 0.75).
 
@@ -61,7 +63,18 @@ MAX_QUERY_CHARS: Final = 512
 DEFAULT_CLEARANCE: Final = "public,shared"
 #: Settings the runtime fills in itself; ``embedder`` is accepted and ignored.
 INJECTED: Final = frozenset({"vault", "embedder"})
-KNOWN: Final = frozenset({"vault", "embedder", "data_dir", "clearance", "name", "k1", "b"})
+KNOWN: Final = frozenset(
+    {
+        "vault",
+        "embedder",
+        "data_dir",
+        "clearance",
+        "name",
+        "k1",
+        "b",
+        "include_change_events",
+    }
+)
 _LEVELS: Final = frozenset({"public", "shared", "local-private"})
 
 
@@ -75,6 +88,7 @@ class Settings:
     name: str = NAME
     k1: float = 1.5
     b: float = 0.75
+    include_change_events: bool = False
 
     @classmethod
     def from_mapping(cls, settings: Mapping[str, Any]) -> Settings:
@@ -107,6 +121,9 @@ class Settings:
                 raise ValueError(f"{label} must be finite and not negative")
         if b > 1:
             raise ValueError("b must be at most 1")
+        include_change_events = settings.get("include_change_events", False)
+        if not isinstance(include_change_events, bool):
+            raise ValueError("include_change_events must be true or false")
         return cls(
             vault=Path(vault).expanduser(),
             data_dir=Path(data_dir).expanduser() if data_dir is not None else None,
@@ -114,6 +131,7 @@ class Settings:
             name=check_name(name, what="provider"),
             k1=float(k1),
             b=float(b),
+            include_change_events=include_change_events,
         )
 
 
@@ -183,6 +201,7 @@ class Bm25sProvider:
                 repr(settings.k1),
                 repr(settings.b),
                 ",".join(sorted(settings.clearance)),
+                str(int(settings.include_change_events)),
             ],
         )
 
@@ -201,7 +220,11 @@ class Bm25sProvider:
             directory = self.index_dir()
             built = store.load(directory, before)
             if built is None:
-                corpus = store.read_corpus(self.root, self.settings.clearance)
+                corpus = store.read_corpus(
+                    self.root,
+                    self.settings.clearance,
+                    include_change_events=self.settings.include_change_events,
+                )
                 built = store.build(
                     corpus, k1=self.settings.k1, b=self.settings.b, fingerprint_value=before
                 )
@@ -220,6 +243,9 @@ class Bm25sProvider:
         return {
             "provider": self.name,
             "documents": len(built.ids),
+            "memory_documents": built.memory_documents,
+            "change_event_documents": built.change_event_documents,
+            "vault_documents_considered": built.vault_documents_considered,
             "skipped": dict(built.skipped),
             "fingerprint": built.fingerprint,
             "index_dir": str(self.index_dir()),

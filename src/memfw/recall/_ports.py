@@ -18,6 +18,24 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING or "." in (__package__ or ""):
     from ..ports.fallback import forced as forced
     from ..ports.protocols import RecallProvider
+    from ..ports.searchable import (
+        CHANGE_EVENT_KIND as CHANGE_EVENT_KIND,
+    )
+    from ..ports.searchable import (
+        PROGRESS_EVENTS_LIMIT as PROGRESS_EVENTS_LIMIT,
+    )
+    from ..ports.searchable import (
+        PROGRESS_INTENT as PROGRESS_INTENT,
+    )
+    from ..ports.searchable import (
+        InvalidScopeError as InvalidScopeError,
+    )
+    from ..ports.searchable import (
+        is_change_event as is_change_event,
+    )
+    from ..ports.searchable import (
+        validate_searchable_scope as validate_searchable_scope,
+    )
     from ..ports.types import (
         MEMORY_ID_RE,
         PATH_REF_RE,
@@ -33,6 +51,24 @@ if TYPE_CHECKING or "." in (__package__ or ""):
 else:  # the standalone memfw-recall wheel (packages/memfw-recall)
     from memfw_ports.fallback import forced as forced
     from memfw_ports.protocols import RecallProvider
+    from memfw_ports.searchable import (
+        CHANGE_EVENT_KIND as CHANGE_EVENT_KIND,
+    )
+    from memfw_ports.searchable import (
+        PROGRESS_EVENTS_LIMIT as PROGRESS_EVENTS_LIMIT,
+    )
+    from memfw_ports.searchable import (
+        PROGRESS_INTENT as PROGRESS_INTENT,
+    )
+    from memfw_ports.searchable import (
+        InvalidScopeError as InvalidScopeError,
+    )
+    from memfw_ports.searchable import (
+        is_change_event as is_change_event,
+    )
+    from memfw_ports.searchable import (
+        validate_searchable_scope as validate_searchable_scope,
+    )
     from memfw_ports.types import (
         MEMORY_ID_RE,
         PATH_REF_RE,

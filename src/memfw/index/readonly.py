@@ -22,6 +22,8 @@ import importlib.util
 import re
 import sqlite3
 import sys
+import unicodedata
+from collections.abc import Callable, Iterable, Mapping
 from datetime import UTC, datetime
 from pathlib import Path
 from types import ModuleType
@@ -74,6 +76,60 @@ def _load_read_path() -> Any:
 
 
 read_path = _load_read_path()
+
+_SEARCHABLE_DOC_SCOPES = frozenset({"memories", "events", "all"})
+
+
+def _load_searchable() -> tuple[str, str, Callable[[Any], bool]]:
+    """Load the change-event predicate without importing ``memfw`` in standalone mode."""
+
+    if __name__ == "memfw.index.readonly":
+        from memfw.ports import searchable as port_searchable
+
+        return (
+            port_searchable.CHANGE_EVENT_KIND,
+            port_searchable.CHANGE_EVENT_TAG_PREFIX,
+            port_searchable.is_change_event,
+        )
+
+    fallback_kind = str(getattr(read_path, "CHANGE_EVENT_KIND", "change-event"))
+    fallback_prefix = str(
+        getattr(read_path, "CHANGE_EVENT_TAG_PREFIX", "fleet_path:feedback-change-event-")
+    )
+
+    def fallback_predicate(memory: Any) -> bool:
+        norm_prefix = unicodedata.normalize("NFC", fallback_prefix)
+        if memory is None:
+            return False
+        if isinstance(memory, Mapping):
+            raw_tags = memory.get("tags")
+        else:
+            attr = getattr(memory, "tags", None)
+            raw_tags = attr() if callable(attr) else attr
+        if (
+            raw_tags is None
+            or isinstance(raw_tags, (str, bytes, bytearray, Mapping))
+            or not isinstance(raw_tags, Iterable)
+        ):
+            return False
+        for tag in raw_tags:
+            if not isinstance(tag, str):
+                continue
+            norm_tag = unicodedata.normalize("NFC", tag)
+            if not norm_tag.startswith(norm_prefix):
+                continue
+            if ".." in norm_tag or "\\" in norm_tag or "\x00" in norm_tag:
+                continue
+            return True
+        return False
+
+    resolved_predicate: Callable[[Any], bool] = getattr(
+        read_path, "is_change_event", fallback_predicate
+    )
+    return fallback_kind, fallback_prefix, resolved_predicate
+
+
+CHANGE_EVENT_KIND, CHANGE_EVENT_TAG_PREFIX, is_change_event = _load_searchable()
 
 
 CONTRACT = "memfw-http/2"
@@ -275,6 +331,12 @@ def _string_list(value: Any) -> list[str]:
     return [str(item) for item in value]
 
 
+def _tags_list(value: Any) -> list[str]:
+    if not isinstance(value, list):
+        return []
+    return [item for item in value if isinstance(item, str)]
+
+
 def _collapsed(text: str, limit: int) -> str:
     return " ".join(text.split())[:limit]
 
@@ -365,6 +427,7 @@ def document_payload(
     return {
         "tenant": str(metadata.get("tenant") or ""),
         "related": _string_list(metadata.get("related")),
+        "tags": _tags_list(metadata.get("tags")),
         "valid_from": iso_string(metadata.get("valid_from")),
         "valid_to": iso_string(metadata.get("valid_to")),
         "superseded_by": iso_string(metadata.get("superseded_by")),
@@ -723,6 +786,9 @@ def _alias_expansion(
     clearance: frozenset[str] | None = None,
     legacy_privacy: str | None = None,
     related_cache: dict[str, bool] | None = None,
+    doc_scope: str = "memories",
+    include_change_events: bool = False,
+    events: list[dict[str, Any]] | None = None,
 ) -> tuple[list[dict[str, Any]], str | None]:
     """Fuse alias hits into ``results``. No ``concepts/`` directory costs one stat.
 
@@ -732,12 +798,17 @@ def _alias_expansion(
 
     directory = base / "concepts"
     if directory.is_symlink() or not directory.is_dir():
+        del results[limit:]
+        if events is not None:
+            del events[limit:]
         return [], None
     try:
         from memfw.ontology.expand import fuse_rows, matching_memories
         from memfw.ontology.model import OntologyError
     except ImportError:
         del results[limit:]
+        if events is not None:
+            del events[limit:]
         return [], "alias expansion unavailable"
     try:
         hits, ambiguities = matching_memories(
@@ -753,8 +824,11 @@ def _alias_expansion(
         # The detail can name a vault file; it goes to the operator log only.
         sys.stderr.write(f"memfw alias expansion failed: {exc}\n")
         del results[limit:]
+        if events is not None:
+            del events[limit:]
         return [], "alias expansion unavailable: a concept file is invalid"
     alias_rows: list[dict[str, Any]] = []
+    alias_event_rows: list[dict[str, Any]] = []
     for memory_id, why in hits:
         payload = document_payload(base, memory_id, legacy_privacy=legacy_privacy)
         if payload is None or payload["tenant"] != tenant:
@@ -764,7 +838,12 @@ def _alias_expansion(
         meta = read_metadata(base / "memories" / f"{memory_id}.md")
         if source and str(meta.get("source") or "") != source:
             continue
-        item = {
+        event = is_change_event(payload)
+        if doc_scope == "memories" and not include_change_events and event:
+            continue
+        if doc_scope == "events" and not event:
+            continue
+        item: dict[str, Any] = {
             "id": memory_id,
             "title": str(meta.get("title") or ""),
             "summary": _collapsed(str(meta.get("summary") or ""), MAX_SUMMARY_CHARS),
@@ -793,6 +872,8 @@ def _alias_expansion(
             "provenance": str(meta.get("provenance") or ""),
             "why": why,
         }
+        if event and (include_change_events or doc_scope in ("events", "all")):
+            item["kind"] = CHANGE_EVENT_KIND
         read_path.annotate(
             item,
             provenance=str(payload.get("provenance") or ""),
@@ -801,10 +882,73 @@ def _alias_expansion(
             sot_version=payload.get("version"),
             why=why,
         )
-        alias_rows.append(item)
-    fused = fuse_rows(results, alias_rows, limit=limit)
-    results[:] = fused
+        if doc_scope == "all" and event:
+            alias_event_rows.append(item)
+        else:
+            alias_rows.append(item)
+    results[:] = fuse_rows(results, alias_rows, limit=limit)
+    if doc_scope == "all" and events is not None:
+        events[:] = fuse_rows(events, alias_event_rows, limit=limit)
     return ambiguities, None
+
+
+def _build_search_results(
+    matched: list[sqlite3.Row],
+    payloads: list[dict[str, Any]],
+    *,
+    base: Path,
+    tenant: str,
+    cleared: frozenset[str] | None,
+    legacy_privacy: str,
+    related_cache: dict[str, bool],
+    mark_change_events: bool,
+) -> list[dict[str, Any]]:
+    items: list[dict[str, Any]] = []
+    previous_score: float | None = None
+    for rank, (row, payload) in enumerate(zip(matched, payloads, strict=True)):
+        score, raw_score, _used_bm25 = _score_from_raw(row["raw_score"], rank)
+        if raw_score is None and previous_score is not None:
+            # A substring hit ranked after bm25 hits never outscores them.
+            score = min(score, previous_score)
+        previous_score = score
+        summary = _collapsed(
+            str(row["summary"] or "") or str(row["search_body"] or ""), MAX_SUMMARY_CHARS
+        )
+        item: dict[str, Any] = {
+            "id": str(row["id"]),
+            "title": str(row["title"]),
+            "summary": summary,
+            "source": str(row["source"]),
+            "tier": str(row["tier"]),
+            "layer": str(row["layer"]),
+            "tenant": payload["tenant"],
+            "related": visible_related(
+                base,
+                payload["related"],
+                tenant=tenant,
+                clearance=cleared,
+                legacy_privacy=legacy_privacy,
+                cache=related_cache,
+            ),
+            "valid_from": optional_text(payload["valid_from"]),
+            "valid_to": optional_text(payload["valid_to"]),
+            "superseded_by": optional_text(payload["superseded_by"]),
+            "score": score,
+            "raw_score": raw_score,
+            "content_hash": payload["content_hash"],
+        }
+        if mark_change_events and is_change_event(payload):
+            item["kind"] = CHANGE_EVENT_KIND
+        read_path.annotate(
+            item,
+            provenance=str(payload.get("provenance") or row["provenance"] or ""),
+            source=str(row["source"]),
+            index_version=row["version"],
+            sot_version=payload.get("version"),
+            why="lexical",
+        )
+        items.append(item)
+    return items
 
 
 def search_vault(
@@ -818,6 +962,7 @@ def search_vault(
     as_of: str | None = None,
     scope: str = "",
     clearance: frozenset[str] | str | None = None,
+    include_change_events: bool = False,
 ) -> dict[str, Any]:
     """FTS search over the vault index; Markdown decides tenant and privacy.
 
@@ -854,6 +999,15 @@ def search_vault(
     as_of_normalised = normalise_as_of(as_of) if as_of is not None else None
     if not isinstance(include_history, bool):
         raise bad_request("include_history must be a boolean")
+    if not isinstance(include_change_events, bool):
+        raise bad_request("include_change_events must be a boolean")
+    cleaned_scope = scope.strip()
+    if cleaned_scope in _SEARCHABLE_DOC_SCOPES:
+        doc_scope = cleaned_scope
+        ontology_scope = ""
+    else:
+        doc_scope = "memories"
+        ontology_scope = cleaned_scope
     cleared = checked_clearance(clearance)
     legacy_privacy = vault_legacy_privacy(base)
 
@@ -862,13 +1016,16 @@ def search_vault(
         if not _index_is_current(connection):
             # Never an empty page that looks like "no match": the caller must
             # rebuild the disposable index (``memfw index rebuild``).
-            return {
+            stale_response: dict[str, Any] = {
                 "contract": CONTRACT,
                 "mode": "fts",
                 "degraded": True,
                 "errors": [INDEX_STALE],
                 "results": [],
             }
+            if doc_scope == "all":
+                stale_response["events"] = []
+            return stale_response
         temporal_sql, temporal_params = _temporal_clause(
             connection, include_history, as_of_normalised
         )
@@ -878,10 +1035,12 @@ def search_vault(
             term_note = _shared_query_terms()[1]
         concepts = base / "concepts"
         pool = MAX_LIMIT if concepts.is_dir() and not concepts.is_symlink() else limit
-        batch = pool
+        batch = max(pool, MAX_LIMIT)
         offset = 0
-        matched: list[sqlite3.Row] = []
-        payloads: list[dict[str, Any]] = []
+        matched_memories: list[sqlite3.Row] = []
+        memory_payloads: list[dict[str, Any]] = []
+        matched_events: list[sqlite3.Row] = []
+        event_payloads: list[dict[str, Any]] = []
         while True:
             rows = _search_batch(
                 connection,
@@ -905,59 +1064,92 @@ def search_vault(
                     continue
                 if not read_path.admits(cleared, payload["privacy"]):
                     continue
-                matched.append(row)
-                payloads.append(payload)
-                if len(matched) >= pool:
-                    break
-            if len(matched) >= pool or len(rows) < batch:
+                event = is_change_event(payload)
+                if doc_scope == "memories":
+                    if not include_change_events and event:
+                        continue
+                    matched_memories.append(row)
+                    memory_payloads.append(payload)
+                    if len(matched_memories) >= pool:
+                        break
+                elif doc_scope == "events":
+                    if not event:
+                        continue
+                    matched_events.append(row)
+                    event_payloads.append(payload)
+                    if len(matched_events) >= pool:
+                        break
+                else:
+                    if event:
+                        if len(matched_events) < pool:
+                            matched_events.append(row)
+                            event_payloads.append(payload)
+                    else:
+                        if len(matched_memories) < pool:
+                            matched_memories.append(row)
+                            memory_payloads.append(payload)
+                    if len(matched_memories) >= pool and len(matched_events) >= pool:
+                        break
+            if len(rows) < batch:
+                break
+            if doc_scope == "memories" and len(matched_memories) >= pool:
+                break
+            if doc_scope == "events" and len(matched_events) >= pool:
+                break
+            if (
+                doc_scope == "all"
+                and len(matched_memories) >= pool
+                and len(matched_events) >= pool
+            ):
                 break
     finally:
         connection.close()
 
-    results = []
     related_cache: dict[str, bool] = {}
-    previous_score: float | None = None
-    for rank, (row, payload) in enumerate(zip(matched, payloads, strict=True)):
-        score, raw_score, _used_bm25 = _score_from_raw(row["raw_score"], rank)
-        if raw_score is None and previous_score is not None:
-            # A substring hit ranked after bm25 hits never outscores them.
-            score = min(score, previous_score)
-        previous_score = score
-        summary = _collapsed(
-            str(row["summary"] or "") or str(row["search_body"] or ""), MAX_SUMMARY_CHARS
+    events_list: list[dict[str, Any]] = []
+    if doc_scope == "events":
+        results = _build_search_results(
+            matched_events,
+            event_payloads,
+            base=base,
+            tenant=tenant,
+            cleared=cleared,
+            legacy_privacy=legacy_privacy,
+            related_cache=related_cache,
+            mark_change_events=True,
         )
-        item = {
-            "id": str(row["id"]),
-            "title": str(row["title"]),
-            "summary": summary,
-            "source": str(row["source"]),
-            "tier": str(row["tier"]),
-            "layer": str(row["layer"]),
-            "tenant": payload["tenant"],
-            "related": visible_related(
-                base,
-                payload["related"],
-                tenant=tenant,
-                clearance=cleared,
-                legacy_privacy=legacy_privacy,
-                cache=related_cache,
-            ),
-            "valid_from": optional_text(payload["valid_from"]),
-            "valid_to": optional_text(payload["valid_to"]),
-            "superseded_by": optional_text(payload["superseded_by"]),
-            "score": score,
-            "raw_score": raw_score,
-            "content_hash": payload["content_hash"],
-        }
-        read_path.annotate(
-            item,
-            provenance=str(payload.get("provenance") or row["provenance"] or ""),
-            source=str(row["source"]),
-            index_version=row["version"],
-            sot_version=payload.get("version"),
-            why="lexical",
+    elif doc_scope == "all":
+        results = _build_search_results(
+            matched_memories,
+            memory_payloads,
+            base=base,
+            tenant=tenant,
+            cleared=cleared,
+            legacy_privacy=legacy_privacy,
+            related_cache=related_cache,
+            mark_change_events=False,
         )
-        results.append(item)
+        events_list = _build_search_results(
+            matched_events,
+            event_payloads,
+            base=base,
+            tenant=tenant,
+            cleared=cleared,
+            legacy_privacy=legacy_privacy,
+            related_cache=related_cache,
+            mark_change_events=True,
+        )
+    else:
+        results = _build_search_results(
+            matched_memories,
+            memory_payloads,
+            base=base,
+            tenant=tenant,
+            cleared=cleared,
+            legacy_privacy=legacy_privacy,
+            related_cache=related_cache,
+            mark_change_events=include_change_events,
+        )
     ambiguities, alias_error = _alias_expansion(
         base,
         needle,
@@ -967,10 +1159,13 @@ def search_vault(
         limit,
         include_history=include_history,
         as_of=as_of_normalised,
-        scope=scope.strip(),
+        scope=ontology_scope,
         clearance=cleared,
         legacy_privacy=legacy_privacy,
         related_cache=related_cache,
+        doc_scope=doc_scope,
+        include_change_events=include_change_events,
+        events=events_list if doc_scope == "all" else None,
     )
     errors: list[str] = []
     if term_note:
@@ -984,6 +1179,8 @@ def search_vault(
         "errors": errors,
         "results": results,
     }
+    if doc_scope == "all":
+        response["events"] = events_list
     if ambiguities:
         response["ambiguity"] = ambiguities
     return response

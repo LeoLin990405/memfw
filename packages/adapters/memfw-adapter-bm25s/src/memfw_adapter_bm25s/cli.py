@@ -1,7 +1,9 @@
 """``memfw-adapter-bm25s``: build the index ahead of the first search, or report on it.
 
     memfw-adapter-bm25s build  --vault PATH [--data-dir DIR] [--clearance LEVELS]
+                               [--include-change-events]
     memfw-adapter-bm25s status --vault PATH [--data-dir DIR] [--clearance LEVELS]
+                               [--include-change-events]
 
 Both print one JSON object of counts (documents indexed, skipped by reason),
 the fingerprint and the index directory; never an id or any text. ``build``
@@ -25,8 +27,13 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--vault", required=True)
     parser.add_argument("--data-dir", default=None)
     parser.add_argument("--clearance", default=DEFAULT_CLEARANCE)
+    parser.add_argument("--include-change-events", action="store_true")
     args = parser.parse_args(argv)
-    settings: dict[str, object] = {"vault": args.vault, "clearance": args.clearance}
+    settings: dict[str, object] = {
+        "vault": args.vault,
+        "clearance": args.clearance,
+        "include_change_events": args.include_change_events,
+    }
     if args.data_dir:
         settings["data_dir"] = args.data_dir
     try:

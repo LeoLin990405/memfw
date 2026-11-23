@@ -11,12 +11,14 @@ from __future__ import annotations
 import os
 import re
 import sqlite3
+import unicodedata
 from collections import Counter
 from contextlib import closing
 from datetime import datetime
 from typing import Any
 
 from memfw.core.repository import Repository
+from memfw.searchable import CHANGE_EVENT_KIND, CHANGE_EVENT_TAG_PREFIX, is_change_event
 from memfw.stats.bm25 import BM25Scorer
 from memfw.stats.keyness import tokenize
 
@@ -81,6 +83,33 @@ def expansion_terms(
     return [term for _rank, _frequency, _length, term in ranked[:limit]]
 
 
+def _row_is_change_event(repository: Repository, row: dict[str, Any]) -> bool:
+    tags_text = unicodedata.normalize("NFC", str(row.get("tags") or ""))
+    if CHANGE_EVENT_TAG_PREFIX not in tags_text:
+        return False
+    try:
+        document = repository.get(str(row["id"]))
+    except Exception:  # noqa: BLE001 - fail-open toward keeping as ordinary memory
+        return False
+    return is_change_event(document)
+
+
+def _matches_event_scope(
+    repository: Repository,
+    row: dict[str, Any],
+    *,
+    include_change_events: bool,
+    only_change_events: bool,
+) -> bool:
+    event = _row_is_change_event(repository, row)
+    row["_is_change_event"] = event
+    if only_change_events:
+        return event
+    if include_change_events:
+        return True
+    return not event
+
+
 def search_multihop(
     repository: Repository,
     query: str,
@@ -92,6 +121,8 @@ def search_multihop(
     include_history: bool = False,
     as_of: datetime | None = None,
     rounds: int | None = None,
+    include_change_events: bool = False,
+    only_change_events: bool = False,
 ) -> dict[str, Any]:
     """Run one routed search. ``degraded`` is true when expansion adds no hit.
 
@@ -109,11 +140,19 @@ def search_multihop(
         identifier = _identifier(query.strip())
         if identifier not in by_id:
             route = "lexical"
+    tenants: dict[str, str] = {}
     visible = [
         row
         for row in rows
-        if _row_visible(row, include_history=include_history, as_of=as_of)
+        if _row_tenant(row, repository, tenants) == tenant
+        and _row_visible(row, include_history=include_history, as_of=as_of)
         and _source_ok(row, source, allowed_sources)
+        and _matches_event_scope(
+            repository,
+            row,
+            include_change_events=include_change_events,
+            only_change_events=only_change_events,
+        )
     ]
     corpus = {
         row["id"]: " ".join((row["title"], row["search_body"], row["summary"], row["tags"]))
@@ -121,7 +160,6 @@ def search_multihop(
     }
     scorer = BM25Scorer(corpus) if corpus else None
     frequencies = _document_frequencies(rows, scorer)
-    tenants: dict[str, str] = {}
     first = _first_hop(
         route,
         query,
@@ -186,6 +224,8 @@ def search_multihop(
             "superseded_by": row["superseded_by"] or None,
             "provenance": row["provenance"],
         }
+        if (include_change_events or only_change_events) and row.get("_is_change_event"):
+            item["kind"] = CHANGE_EVENT_KIND
         if row.get("tenant_known"):
             item["memory_type"] = row["memory_type"]
         results.append(item)

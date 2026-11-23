@@ -2,7 +2,8 @@
 
     memfw-adapter-qdrant sync   --vault PATH [--url URL] [--collection NAME]
                                 [--clearance public,shared] [--api-key-env NAME]
-                                [--allow-remote] [--embedding-timeout SECONDS]
+                                [--allow-remote] [--include-change-events]
+                                [--embedding-timeout SECONDS]
                                 [--embedding-batch-size N] [--max-seconds SECONDS]
     memfw-adapter-qdrant status --vault PATH [same options]
 
@@ -58,6 +59,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--clearance", default=DEFAULT_CLEARANCE)
     parser.add_argument("--api-key-env", default="")
     parser.add_argument("--allow-remote", action="store_true")
+    parser.add_argument("--include-change-events", action="store_true")
     parser.add_argument("--embedding-timeout", type=float, default=None, metavar="SECONDS")
     parser.add_argument("--embedding-batch-size", type=int, default=None, metavar="N")
     parser.add_argument("--max-seconds", type=float, default=None, metavar="SECONDS")
@@ -69,6 +71,7 @@ def main(argv: list[str] | None = None) -> int:
         "clearance": args.clearance,
         "api_key_env": args.api_key_env,
         "allow_remote": args.allow_remote,
+        "include_change_events": args.include_change_events,
     }
     if args.embedding_timeout is not None:
         settings["embedding_timeout_seconds"] = args.embedding_timeout

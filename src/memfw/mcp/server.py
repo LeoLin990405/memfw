@@ -92,6 +92,15 @@ __all__ = [
 ]
 
 
+def _intent_argument(arguments: dict[str, Any]) -> str | None:
+    value = arguments.get("intent")
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ValueError("intent must be a string")
+    return value
+
+
 class Gateway(
     SearchTools,
     MemoryTools,
@@ -104,6 +113,32 @@ class Gateway(
     ProtocolMixin,
 ):
     """MCP tool implementations bound to one local vault root."""
+
+    def recall(
+        self,
+        query: str,
+        limit: int = 10,
+        *,
+        scope: str = "memories",
+        intent: str | None = None,
+        policy: str = "compat_fts",
+        source: str = "",
+        include_history: bool = False,
+        as_of: str | None = None,
+    ) -> dict[str, Any]:
+        """Two-stage recall over memories and change events."""
+
+        return self.runtime.recall_query(
+            query,
+            limit=limit,
+            scope=scope,
+            intent=intent,
+            policy=policy,
+            source=source,
+            include_history=include_history,
+            as_of=as_of,
+            app=self.app,
+        )
 
     def tools(self) -> list[dict[str, Any]]:
         """``tools/list``: the mixins' list, plus the attachment tools when enabled."""
@@ -165,6 +200,9 @@ class Gateway(
                 scope=args.get("scope"),
                 policy=_policy_argument(args),
                 labels=_flag(args, "labels", False),
+                include_change_events=_flag(args, "include_change_events", False),
+                intent=_intent_argument(args),
+                search_scope=args.get("search_scope"),
             ),
             "memory_get": lambda args: self.get(str(args.get("memory_id") or "")),
             "memory_remember": lambda args: self.remember(

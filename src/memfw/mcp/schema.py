@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import Any
 
 from memfw.ports.models import TAG_OUTCOMES, TASK_TYPES
+from memfw.ports.searchable import SEARCHABLE_SCOPES
 
 SERVER_INFO = {"name": "memfw", "version": "0.5.0"}
 PROTOCOL = "2024-11-05"
@@ -67,6 +68,29 @@ TOOLS: list[dict[str, Any]] = [
                 "rounds": {"type": "integer", "minimum": 1, "maximum": 2},
                 "source": {"type": "string"},
                 "scope": {"type": "string"},
+                "search_scope": {
+                    "type": "string",
+                    "enum": sorted(SEARCHABLE_SCOPES),
+                    "description": (
+                        "Searchable document scope: memories (default, excludes change events), "
+                        "events (change events only), or all (separate results and events lists)."
+                    ),
+                },
+                "include_change_events": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": (
+                        "Include change-event audit records alongside ordinary memories "
+                        "(default false: change events are excluded)."
+                    ),
+                },
+                "intent": {
+                    "type": "string",
+                    "description": (
+                        "Optional query intent (e.g. progress to also return up to 5 change "
+                        "events in a separate events list)."
+                    ),
+                },
                 "labels": {
                     "type": "boolean",
                     "default": False,
