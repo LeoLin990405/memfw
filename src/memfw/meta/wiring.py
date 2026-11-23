@@ -479,6 +479,7 @@ class MetaWriteGateHook:
             )
 
         staged_path: str | None = None
+        idempotent_reuse = False
         final_quarantined = would_quarantine
         final_q_reasons = quarantine_reasons
         final_lint = lint_flags
@@ -508,6 +509,7 @@ class MetaWriteGateHook:
                     outcome=rej_outcome,
                 )
             staged_path = stage_res.staged_path
+            idempotent_reuse = stage_res.idempotent_reuse
             final_quarantined = stage_res.quarantined
             final_q_reasons = stage_res.quarantine_reasons
             final_lint = stage_res.lint_flags
@@ -522,6 +524,7 @@ class MetaWriteGateHook:
             lint_flags=final_lint,
             reason=final_reason,
             staged_path=staged_path,
+            idempotent_reuse=idempotent_reuse,
         )
 
     def _best_effort_shadow(
@@ -799,16 +802,34 @@ def stage_conversation_links(
     effective_scanner = (
         secret_scanner if secret_scanner is not None else make_mature_secret_scanner()
     )
-    result = stage_write(
-        vault_root,
-        req,
-        context=ctx,
-        gate=gate,
-        quota=quota,
-        secret_scanner=effective_scanner,
-        epistemic_validator=epistemic_validator,
-        now=now,
-    )
+    try:
+        result = stage_write(
+            vault_root,
+            req,
+            context=ctx,
+            gate=gate,
+            quota=quota,
+            secret_scanner=effective_scanner,
+            epistemic_validator=epistemic_validator,
+            now=now,
+        )
+    except (WriteValidationError, WriteGateRejectedError, StagingError):
+        raise
+    except Exception as exc:
+        err_outcome = WriteGateOutcome(
+            mode="enforce",
+            allowed=False,
+            would_reject=True,
+            rejected=True,
+            rule="scanner_error",
+            rules=("scanner_error",),
+            reason=str(exc) or "write gate evaluation failed",
+        )
+        raise WriteGateRejectedError(
+            f"write gate rejected (scanner_error): {err_outcome.reason}",
+            rule="scanner_error",
+            outcome=err_outcome,
+        ) from exc
     if result.rejected:
         outcome = WriteGateOutcome(
             mode="enforce",

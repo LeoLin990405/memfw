@@ -14,7 +14,13 @@ from typer.testing import CliRunner
 
 from memfw.capture import CaptureSession, TimedSignal
 from memfw.cli import app
-from memfw.core.epistemic import ExperienceReview
+from memfw.core.epistemic import (
+    EXPERIENCE_DISCLAIMER,
+    CausalRecord,
+    ExperiencePoint,
+    ExperienceReview,
+    Identification,
+)
 from memfw.core.repository import Repository
 from memfw.dream.model import Candidate
 from memfw.dream.stage import stage as stage_dream
@@ -1361,4 +1367,287 @@ def test_enforce_quarantine_routing_across_propose_import_candidates_and_dream(
     assert report_json["files"] == {}
     assert report_json["quarantined"]["mem-q"].startswith("_candidates/quarantine/")
     assert (repo.root / report_json["quarantined"]["mem-q"]).is_file()
+
+
+def test_multi_item_quarantine_no_collision_and_idempotent_reuse_rollback(
+    tmp_path: Path,
+) -> None:
+    repo = _init_vault(tmp_path / "vault")
+    q_hook = MetaWriteGateHook(
+        repo.root,
+        mode="enforce",
+        context=SourceContext(actor="agent", source_app="unknown"),
+        now=NOW,
+    )
+
+    # 1. Multiple IngestItems in stage_candidates under enforce quarantine MUST NOT collide
+    items = [
+        IngestItem(external_ref="msg:1", title="First msg", body="First body.", metadata={"i": 1}),
+        IngestItem(
+            external_ref="msg:2", title="Second msg", body="Second body.", metadata={"i": 2}
+        ),
+    ]
+    res_cand = stage_candidates(
+        repo.root,
+        "imessage",
+        items,
+        proposal_id="prop-multi",
+        source="imessage:sync",
+        write_gate_hook=q_hook,
+    )
+    assert res_cand.staged == ()
+    q_files = sorted((repo.root / "_candidates" / "quarantine" / "unknown").glob("*.md"))
+    assert len(q_files) == 2
+
+    # 2. Idempotent reuse protection: failing second item MUST NOT unlink pre-existing item 1
+    bad_item = IngestItem(
+        external_ref="msg:3",
+        title="Third msg",
+        body=f"Secrets {CANARY}",
+        metadata={},
+    )
+    with pytest.raises(WriteGateRejectedError):
+        stage_candidates(
+            repo.root,
+            "imessage",
+            [items[0], bad_item],
+            proposal_id="prop-multi",
+            source="imessage:sync",
+            write_gate_hook=_canary_hook(
+                repo.root,
+                mode="enforce",
+                quota=QuotaConfig(session_limit=0, daily_app_limit=10, quota_mode="quarantine"),
+            ),
+        )
+    assert q_files[0].exists()
+
+    # 3. Multiple distinct oid concepts in dream.stage.stage under enforce quarantine do not collide
+    dream_rel = stage_dream(
+        repo.root,
+        "dream-20261122T120000Z-multi",
+        [
+            Candidate(
+                operation="verify",
+                action="confirm",
+                memory_ids=["m1"],
+                reason="Concept one clean",
+                oid="concept:one",
+            ),
+            Candidate(
+                operation="verify",
+                action="confirm",
+                memory_ids=["m2"],
+                reason="Concept two clean",
+                oid="concept:two",
+            ),
+        ],
+        {"dream_id": "dream-20261122T120000Z-multi"},
+        created_at="2026-11-22T12:00:00Z",
+        write_gate_hook=q_hook,
+    )
+    dream_report = json.loads((repo.root / dream_rel / "report.json").read_text(encoding="utf-8"))
+    assert len(dream_report["quarantined"]) == 2
+    assert (repo.root / dream_report["quarantined"]["concept:one"]).is_file()
+    assert (repo.root / dream_report["quarantined"]["concept:two"]).is_file()
+    assert (
+        dream_report["quarantined"]["concept:one"]
+        != dream_report["quarantined"]["concept:two"]
+    )
+
+
+def test_experience_invalidate_and_partial_verified_proposal_under_enforce(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    repo = _init_vault(tmp_path / "vault")
+
+    # 1. Valid experience-point invalidation passes CLI under enforce and shadow
+    exp_mem = repo.add(
+        title="Deploy rule",
+        body=f"Always run smoke test.\n\n{EXPERIENCE_DISCLAIMER}",
+        memory_type="experience-point",
+        epistemic="experience",
+        experience=ExperiencePoint(
+            task="Deploy",
+            conditions=["staging"],
+            actions=["smoke test"],
+            review=ExperienceReview(verdict="accepted", reviewer="leo"),
+        ),
+        actor="human",
+    )
+    runner = CliRunner()
+    monkeypatch.setenv("MEMFW_WRITE_GATE_MODE", "enforce")
+    monkeypatch.setenv("MEMFW_APP", "claude")
+    inv_ok = runner.invoke(
+        app,
+        [
+            "experience",
+            "invalidate",
+            exp_mem.id,
+            "--reason",
+            "New cluster topology",
+            "-r",
+            str(repo.root),
+        ],
+    )
+    assert inv_ok.exit_code == 0, inv_ok.output
+    inv_payload = json.loads(inv_ok.output)
+    assert inv_payload["authority"] is False
+    assert (repo.root / inv_payload["staged"]).is_file()
+
+    monkeypatch.setenv("MEMFW_WRITE_GATE_MODE", "shadow")
+    inv_shadow = runner.invoke(
+        app,
+        [
+            "experience",
+            "invalidate",
+            exp_mem.id,
+            "--reason",
+            "Cluster check shadow",
+            "-r",
+            str(repo.root),
+        ],
+    )
+    assert inv_shadow.exit_code == 0, inv_shadow.output
+    inv_rows = _read_shadow(shadow_log_path(repo.root, home=home))
+    assert any(r["entry_path"] == "propose" and r["would_reject"] is False for r in inv_rows)
+    monkeypatch.setenv("MEMFW_WRITE_GATE_MODE", "enforce")
+
+    # 2. record-proposal partial update on causal=verified memory preserves causal_record & succeeds
+    verified_mem = repo.add(
+        title="Verified causal claim",
+        body="Caching cuts tail latency by 40%.",
+        epistemic="fact",
+        causal="verified",
+        causal_record=CausalRecord(
+            treatment="caching",
+            outcome="p99 latency",
+            estimand="ATT",
+            identification=Identification(assumptions=["random assignment"]),
+        ),
+        limitations=["staging benchmark only"],
+        evidence=["result:bench-01"],
+        actor="human",
+    )
+    update_payload = json.dumps(
+        {
+            "memory_id": verified_mem.id,
+            "operation": "update",
+            "changes": {"title": "Verified causal claim v2", "causal": "verified"},
+        }
+    )
+    dry_res = runner.invoke(
+        app,
+        [
+            "record-proposal",
+            verified_mem.id,
+            "--operation",
+            "update",
+            "--rationale",
+            "Clarify title",
+            "--payload",
+            update_payload,
+            "--agent-id",
+            "claude",
+            "--signature",
+            "sig-v2",
+            "-r",
+            str(repo.root),
+            "--dry-run",
+        ],
+    )
+    assert dry_res.exit_code == 0, dry_res.output
+    apply_res = runner.invoke(
+        app,
+        [
+            "record-proposal",
+            verified_mem.id,
+            "--operation",
+            "update",
+            "--rationale",
+            "Clarify title",
+            "--payload",
+            update_payload,
+            "--agent-id",
+            "claude",
+            "--signature",
+            "sig-v2",
+            "-r",
+            str(repo.root),
+            "--apply",
+        ],
+    )
+    assert apply_res.exit_code == 0, apply_res.output
+
+    # Invalid proposal under shadow fails check_proposal BEFORE writing to shadow.jsonl
+    monkeypatch.setenv("MEMFW_WRITE_GATE_MODE", "shadow")
+    slog = shadow_log_path(repo.root, home=home)
+    rows_before = len(_read_shadow(slog))
+    bad_shadow = runner.invoke(
+        app,
+        [
+            "record-proposal",
+            verified_mem.id,
+            "--operation",
+            "update",
+            "--rationale",
+            "Bad field",
+            "--payload",
+            json.dumps(
+                {
+                    "memory_id": verified_mem.id,
+                    "operation": "update",
+                    "changes": {"nonexistent_field": 1},
+                }
+            ),
+            "--agent-id",
+            "claude",
+            "--signature",
+            "sig-bad",
+            "-r",
+            str(repo.root),
+            "--apply",
+        ],
+    )
+    assert bad_shadow.exit_code == 2
+    assert len(_read_shadow(slog)) == rows_before
+
+
+def test_candidates_review_list_candidate_id_filter_and_convlink_scanner_error(
+    tmp_path: Path,
+) -> None:
+    repo = _init_vault(tmp_path / "vault")
+    cid_a, cid_b, _ = _seed_staged_candidates(repo.root)
+    runner = CliRunner()
+    filtered = runner.invoke(
+        app,
+        ["candidates-review", "-r", str(repo.root), "--action", "list", "--candidate-id", cid_b],
+    )
+    assert filtered.exit_code == 0, filtered.output
+    data = json.loads(filtered.output)
+    assert data["count"] == 1
+    assert data["candidates"][0]["candidate_id"] == cid_b
+    assert cid_a != cid_b
+
+    def _boom(_text: str) -> list[str]:
+        raise RuntimeError("scanner crash")
+
+    with pytest.raises(WriteGateRejectedError) as exc_info:
+        stage_conversation_links(
+            repo.root,
+            WriteRequest(
+                entry_path="conversation-links",
+                title="Conv",
+                content="Link text",
+                links=({"type": "mentions", "to": "mem:m1"},),
+            ),
+            mode="enforce",
+            context=SourceContext(actor="agent", source_app="claude", source_session="s-1"),
+            secret_scanner=_boom,
+            now=NOW,
+        )
+    assert exc_info.value.rule == "scanner_error"
+
 

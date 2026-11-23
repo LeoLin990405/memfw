@@ -12,6 +12,7 @@ instant memfw wrote them (transaction time, as for staged memory candidates).
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -142,38 +143,30 @@ def stage(
 
     check_dream_id(dream_id)
     grouped = group_by_concept(candidates)
-    concept_payloads: dict[str, str] = {
-        oid: "\n".join(
-            json.dumps(item.as_dict(), ensure_ascii=False, sort_keys=True) for item in items
+    concept_payloads: dict[str, tuple[str, str]] = {}
+    for oid, items in grouped.items():
+        oid_hash = hashlib.sha256(oid.encode("utf-8")).hexdigest()[:12]
+        concept_payloads[oid] = (
+            f"{dream_id[:96]}:{oid_hash}",
+            "\n".join(
+                json.dumps(item.as_dict(), ensure_ascii=False, sort_keys=True) for item in items
+            ),
         )
-        for oid, items in grouped.items()
-    }
     if write_gate_hook is not None and write_gate_hook.mode == "enforce":
-        for oid, payload_text in concept_payloads.items():
+        for oid, (item_pid, payload_text) in concept_payloads.items():
             write_gate_hook.check_write(
                 vault,
                 entry_path="dream",
                 content=payload_text,
                 title=f"dream:{oid}",
-                proposal_id=dream_id,
+                proposal_id=item_pid,
                 stage_on_quarantine=False,
             )
     quarantined_paths: dict[str, str] = {}
+    newly_quarantined: list[str] = []
     opened: list[int] = []
     dream_published = False
     try:
-        if write_gate_hook is not None and write_gate_hook.mode != "off":
-            for oid, payload_text in concept_payloads.items():
-                outcome = write_gate_hook.check_write(
-                    vault,
-                    entry_path="dream",
-                    content=payload_text,
-                    title=f"dream:{oid}",
-                    proposal_id=dream_id,
-                    stage_on_quarantine=(write_gate_hook.mode == "enforce"),
-                )
-                if outcome.quarantined and outcome.staged_path is not None:
-                    quarantined_paths[oid] = outcome.staged_path
         # Transaction time: the server clock, never the caller's injected one.
         recorded_at = datetime.now(UTC).isoformat()
         root = os.open(Path(vault), _DIR_FLAGS & ~getattr(os, "O_NOFOLLOW", 0))
@@ -184,6 +177,20 @@ def stage(
         opened.append(base)
         if _exists(base, dream_id):
             raise DreamExistsError(f"dream {dream_id} is already staged")
+        if write_gate_hook is not None and write_gate_hook.mode != "off":
+            for oid, (item_pid, payload_text) in concept_payloads.items():
+                outcome = write_gate_hook.check_write(
+                    vault,
+                    entry_path="dream",
+                    content=payload_text,
+                    title=f"dream:{oid}",
+                    proposal_id=item_pid,
+                    stage_on_quarantine=(write_gate_hook.mode == "enforce"),
+                )
+                if outcome.quarantined:
+                    quarantined_paths[oid] = outcome.staged_path or "quarantined"
+                    if outcome.staged_path is not None and not outcome.idempotent_reuse:
+                        newly_quarantined.append(outcome.staged_path)
         temporary = f".tmp-{dream_id}-{os.getpid()}-{os.urandom(4).hex()}"
         try:
             os.mkdir(temporary, 0o700, dir_fd=base)
@@ -245,7 +252,7 @@ def stage(
         raise DreamStageError(f"refusing to stage dreams: {exc.strerror}") from exc
     finally:
         if not dream_published:
-            for rel_q in quarantined_paths.values():
+            for rel_q in newly_quarantined:
                 try:
                     (Path(vault) / rel_q).unlink(missing_ok=True)
                 except OSError:

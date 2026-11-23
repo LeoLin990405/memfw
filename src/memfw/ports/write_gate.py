@@ -35,6 +35,7 @@ class WriteGateOutcome:
     lint_flags: tuple[str, ...] = ()
     reason: str = ""
     staged_path: str | None = None
+    idempotent_reuse: bool = False
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -50,6 +51,7 @@ class WriteGateOutcome:
             "lint_flags": list(self.lint_flags),
             "reason": self.reason,
             "staged_path": self.staged_path,
+            "idempotent_reuse": self.idempotent_reuse,
         }
 
 

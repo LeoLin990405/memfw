@@ -6,10 +6,12 @@ Moved from ``memfw.mcp.tools_memory`` unchanged; ``Runtime.remember``,
 
 from __future__ import annotations
 
+import os
 import re
 import time
 import uuid
 from collections.abc import Callable
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -100,6 +102,13 @@ def stage_remember(
             else env_ctx
         )
         hook = MetaWriteGateHook(root, mode=write_gate_mode, context=ctx)
+    gate_now: datetime | None = hook.now if isinstance(hook, MetaWriteGateHook) else None
+    stable_now = (gate_now or datetime.now(UTC)).astimezone(UTC)
+    compact_ts = stable_now.strftime("%Y%m%dT%H%M%SZ")
+    stable_session = ""
+    if isinstance(hook, MetaWriteGateHook):
+        raw_session = hook.context.source_session.strip()
+        stable_session = raw_session or f"local:{os.getpid()}:{compact_ts}"
     gate_outcome: WriteGateOutcome | None = None
     if hook.mode != "off":
         gate_outcome = hook.check_write(
@@ -112,6 +121,7 @@ def stage_remember(
             privacy=privacy,
             tenant=tenant,
             proposal_id=first_proposal_id,
+            source_session=stable_session or None,
         )
 
     if (
@@ -145,10 +155,11 @@ def stage_remember(
             privacy=privacy,
             tenant=tenant,
             proposal_id=first_proposal_id,
+            source_session=stable_session or None,
         )
         if isinstance(hook, MetaWriteGateHook):
             stage_res = stage_write(
-                root, request, context=hook.context, gate=hook.gate, now=hook.now
+                root, request, context=hook.context, gate=hook.gate, now=stable_now
             )
         else:
             stage_res = stage_write(

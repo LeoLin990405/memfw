@@ -1088,6 +1088,9 @@ def candidates_review(
                 include_quarantined=include_quarantined,
                 include_expired=include_expired,
             )
+            if candidate_id:
+                id_set = set(candidate_id)
+                records = [rec for rec in records if rec.candidate_id in id_set]
         except (StagingError, MemfwError, ValueError, OSError) as exc:
             typer.echo(f"error: {exc}", err=True)
             raise typer.Exit(code=2) from exc
@@ -2110,7 +2113,7 @@ def cold_restore(
 
 
 def _check_proposal_gate(
-    root: Path,
+    repository: Repository,
     *,
     memory_id: str,
     operation: str,
@@ -2120,6 +2123,8 @@ def _check_proposal_gate(
     agent_id: str,
     dry_run: bool,
 ) -> None:
+    from collections.abc import Mapping
+
     from .meta import (
         MetaWriteGateHook,
         SourceContext,
@@ -2127,31 +2132,102 @@ def _check_proposal_gate(
         resolve_write_gate_mode,
     )
 
-    mode = resolve_write_gate_mode(root)
+    mode = resolve_write_gate_mode(repository.root)
     if dry_run and mode != "enforce":
         return
-    ctx = SourceContext(actor="agent", source_app=normalize_source_app(agent_id))
-    hook = MetaWriteGateHook(root, mode=mode, context=ctx)
-    raw_tags = changes.get("tags")
-    tags = [str(item) for item in raw_tags] if isinstance(raw_tags, list) else ()
-    raw_evidence = changes.get("evidence")
-    evidence = [str(item) for item in raw_evidence] if isinstance(raw_evidence, list) else ()
-    raw_epistemic = changes.get("epistemic")
+
+    current_doc: dict[str, Any] = {}
+    try:
+        current_doc = repository.get(memory_id).model_dump(mode="json")
+    except MemfwError:
+        pass
+    merged: dict[str, Any] = dict(current_doc)
+    merged.update(changes)
+
+    prev_causal_raw = current_doc.get("causal")
+    previous_causal = (
+        str(prev_causal_raw).strip()
+        if isinstance(prev_causal_raw, str) and prev_causal_raw.strip()
+        else None
+    )
+    prev_prov_raw = current_doc.get("provenance")
+    existing_provenance = (
+        str(prev_prov_raw).strip()
+        if isinstance(prev_prov_raw, str) and prev_prov_raw.strip()
+        else None
+    )
+    ctx = SourceContext(
+        actor="agent",
+        source_app=normalize_source_app(agent_id),
+        previous_causal=previous_causal,
+        provenance=existing_provenance,
+    )
+    hook = MetaWriteGateHook(repository.root, mode=mode, context=ctx)
+
+    raw_type = merged.get("type")
+    memory_type = raw_type if isinstance(raw_type, str) else None
+    raw_epistemic = merged.get("epistemic")
     epistemic = raw_epistemic if isinstance(raw_epistemic, str) else None
-    raw_causal = changes.get("causal")
+    raw_causal = merged.get("causal")
     causal = raw_causal if isinstance(raw_causal, str) else "none"
-    raw_privacy = changes.get("privacy")
+    raw_causal_record = merged.get("causal_record")
+    causal_record = raw_causal_record if isinstance(raw_causal_record, Mapping) else None
+    raw_limitations = merged.get("limitations")
+    limitations = (
+        [str(item) for item in raw_limitations]
+        if isinstance(raw_limitations, (list, tuple))
+        else ()
+    )
+    raw_experience = merged.get("experience")
+    experience = (
+        raw_experience
+        if memory_type == "experience-point" and isinstance(raw_experience, Mapping)
+        else None
+    )
+    raw_question = merged.get("open_question")
+    open_question = (
+        raw_question
+        if memory_type == "open-question" and isinstance(raw_question, Mapping)
+        else None
+    )
+    raw_evidence = merged.get("evidence")
+    evidence = (
+        [str(item) for item in raw_evidence]
+        if isinstance(raw_evidence, (list, tuple))
+        else ()
+    )
+    raw_tags = merged.get("tags")
+    tags = [str(item) for item in raw_tags] if isinstance(raw_tags, (list, tuple)) else ()
+    raw_privacy = merged.get("privacy")
     privacy = raw_privacy if isinstance(raw_privacy, str) else None
+    raw_valid_to = merged.get("valid_to")
+    valid_to = str(raw_valid_to) if raw_valid_to is not None else None
+    raw_source = merged.get("source")
+    source = raw_source if isinstance(raw_source, str) else None
+
+    content = f"{rationale}\n{payload}".strip()
+    if memory_type == "experience-point":
+        body_part = merged.get("body")
+        if isinstance(body_part, str) and body_part.strip():
+            content = f"{content}\n\n{body_part}".strip()
+
     hook.check_write(
-        root,
+        repository.root,
         entry_path="propose",
-        content=f"{rationale}\n{payload}".strip(),
+        content=content,
         title=f"{operation}:{memory_id}",
+        memory_type=memory_type,
         epistemic=epistemic,
         causal=causal,
+        causal_record=causal_record,
+        limitations=limitations,
+        experience=experience,
+        open_question=open_question,
         evidence=evidence,
         tags=tags,
         privacy=privacy,
+        valid_to=valid_to,
+        source=source,
         operation=operation,
         target_ids=(memory_id,),
     )
@@ -2189,7 +2265,7 @@ def record_proposal(
                 signature=signature,
             )
             _check_proposal_gate(
-                repository.root,
+                repository,
                 memory_id=memory_id,
                 operation=operation,
                 rationale=rationale,
@@ -2208,8 +2284,15 @@ def record_proposal(
         return
     try:
         repository = _repo(root)
+        repository.check_proposal(
+            memory_id=memory_id,
+            operation=operation,
+            changes=changes,
+            agent_id=agent_id,
+            signature=signature,
+        )
         _check_proposal_gate(
-            repository.root,
+            repository,
             memory_id=memory_id,
             operation=operation,
             rationale=rationale,

@@ -134,14 +134,15 @@ def stage_candidates(
         prepared.append((identifier, digest, data + b"\n", item))
 
     if write_gate_hook is not None and write_gate_hook.mode == "enforce":
-        for _identifier, _digest, _data, item in prepared:
+        for identifier, _digest, _data, item in prepared:
             extra_meta = {"item_metadata": dict(item.metadata)} if item.metadata else None
+            item_proposal_id = f"{proposal_id[:80]}:{identifier}"
             write_gate_hook.check_write(
                 vault,
                 entry_path="candidates",
                 content=item.body,
                 title=item.title,
-                proposal_id=proposal_id,
+                proposal_id=item_proposal_id,
                 source_path=item.external_ref,
                 extra=extra_meta,
                 stage_on_quarantine=False,
@@ -155,19 +156,20 @@ def stage_candidates(
         if write_gate_hook is not None and write_gate_hook.mode != "off":
             for identifier, _digest, _data, item in prepared:
                 extra_meta = {"item_metadata": dict(item.metadata)} if item.metadata else None
+                item_proposal_id = f"{proposal_id[:80]}:{identifier}"
                 outcome = write_gate_hook.check_write(
                     vault,
                     entry_path="candidates",
                     content=item.body,
                     title=item.title,
-                    proposal_id=proposal_id,
+                    proposal_id=item_proposal_id,
                     source_path=item.external_ref,
                     extra=extra_meta,
                     stage_on_quarantine=(write_gate_hook.mode == "enforce"),
                 )
                 if outcome.quarantined:
                     quarantined_ids.add(identifier)
-                    if outcome.staged_path:
+                    if outcome.staged_path and not outcome.idempotent_reuse:
                         quarantined_paths.append(vault_root / outcome.staged_path)
 
         directory = candidate_directory(vault, ingestor)

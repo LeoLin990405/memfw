@@ -91,8 +91,10 @@ def stage_candidate(
             experience=exp_payload,
             stage_on_quarantine=True,
         )
-        if outcome.quarantined and outcome.staged_path is not None:
-            return Path(outcome.staged_path)
+        if outcome.quarantined:
+            if outcome.staged_path is not None:
+                return Path(outcome.staged_path)
+            raise IntegrityError("experience draft quarantined without staged_path")
     directory = base / CANDIDATE_DIR
     directory.mkdir(parents=True, exist_ok=True)
     if directory.is_symlink():
@@ -173,14 +175,16 @@ def stage_invalidation(
             entry_path="propose",
             content=reason,
             title=title,
-            memory_type="experience-point",
+            memory_type="experience-invalidation",
             epistemic="experience",
             causal="none",
-            experience=exp_payload,
+            extra={"experience_record": exp_payload} if exp_payload is not None else None,
             stage_on_quarantine=True,
         )
-        if outcome.quarantined and outcome.staged_path is not None:
-            return Path(outcome.staged_path)
+        if outcome.quarantined:
+            if outcome.staged_path is not None:
+                return Path(outcome.staged_path)
+            raise IntegrityError("experience invalidation quarantined without staged_path")
     directory = base / CANDIDATE_DIR
     directory.mkdir(parents=True, exist_ok=True)
     if directory.is_symlink():

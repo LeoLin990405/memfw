@@ -696,11 +696,15 @@ def import_okf(
                     raise OkfImportError(
                         "bundle refused: write gate rejected", [str(exc)]
                     ) from exc
-                if outcome.quarantined and outcome.staged_path is not None:
-                    q_full = vault_root / outcome.staged_path
-                    quarantined_created.append(q_full)
+                if outcome.quarantined:
+                    if outcome.staged_path is not None:
+                        q_full = vault_root / outcome.staged_path
+                        if not outcome.idempotent_reuse:
+                            quarantined_created.append(q_full)
+                        plan.item.candidate = str(q_full)
+                    else:
+                        plan.item.candidate = None
                     plan.item.status = "quarantined"
-                    plan.item.candidate = str(q_full)
                     plan.item.reason = ",".join(outcome.quarantine_reasons) or outcome.reason
                     continue
             try:

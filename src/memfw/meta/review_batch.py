@@ -480,10 +480,15 @@ def read_review_audit(
 
         try:
             if not stat.S_ISREG(os.fstat(fd).st_mode):
+                os.close(fd)
                 raise StagingError("review-audit.jsonl must be a regular file")
             with os.fdopen(fd, "r", encoding="utf-8") as handle:
                 lines = handle.read().splitlines()
         except OSError as exc:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
             raise StagingError(f"cannot read review-audit.jsonl: {exc.strerror}") from exc
     finally:
         os.close(cand_fd)
