@@ -129,19 +129,26 @@ class MemoryHybridRetriever:
         )
         self.last_metrics: dict[str, Any] = {}
         self._legacy: str | None = None
+        #: One read-only catalog snapshot, installed only for an opted-in rebuild.
+        self._rebuild_tombstones: Mapping[str, Any] | None = None
         #: The ``memory_access`` operation of the path that answered the last
         #: ``search`` (``hybrid_retrieve``, ``fts_retrieve`` or ``retrieve``),
         #: for a caller that records access itself for the hits it keeps.
         self.last_access_operation = ""
 
     def _embeddable(self, path: str, _frontmatter: Mapping[str, Any] | None = None) -> bool:
-        """Under the gate: whether the memory at ``path`` (``<id>.md``) may be embedded.
+        """Whether the memory at ``path`` (``<id>.md``) may be embedded.
 
-        Only a readable memory whose effective MM0 level is ``public`` or
-        ``shared``; anything else (``local-private``, ``unknown``, unreadable)
-        stays on this machine.
+        An opted-in rebuild first rejects active catalog tombstones. The locality
+        gate then retains its legacy rule: only a readable memory whose effective
+        MM0 level is ``public`` or ``shared`` may leave this machine.
         """
 
+        if self._rebuild_tombstones is not None:
+            if f"mem:{Path(path).stem}" in self._rebuild_tombstones:
+                return False
+            if not self.embedding_gated:
+                return True
         try:
             document = self.repository.get(Path(path).stem)
         except Exception:  # noqa: BLE001 - unreadable: never sent
@@ -159,6 +166,20 @@ class MemoryHybridRetriever:
             self._legacy = vault_legacy_privacy(self.repository.root)
         return self._legacy
 
+    @staticmethod
+    def _load_rebuild_tombstones() -> dict[str, Any] | None:
+        """Load one active-tombstone snapshot for an opted-in rebuild, or fail closed."""
+
+        database = os.environ.get("MEMFW_CATALOG_DB")
+        if os.environ.get("MEMFW_CATALOG_ADMIT_HYBRID") != "1" or not database:
+            return None
+        from .core.catalog_admit import active_tombstones
+
+        try:
+            return active_tombstones(database)
+        except (ImportError, OSError, sqlite3.Error, TypeError, ValueError, UnicodeError) as exc:
+            raise RuntimeError(f"catalog tombstones unreadable: {database}: {exc}") from exc
+
     def _manifest_labels(self) -> dict[str, str]:
         labels = {"kind": "memory-vault"}
         if self.embedding_gated:
@@ -166,7 +187,12 @@ class MemoryHybridRetriever:
         return labels
 
     def _projection_registration(
-        self, *, admitted: int, fingerprint: str, validate: bool
+        self,
+        *,
+        admitted: int,
+        skipped: Mapping[str, int],
+        fingerprint: str,
+        validate: bool,
     ) -> tuple[Path, dict[str, Any]] | None:
         if not os.environ.get("MEMFW_CATALOG_DB"):
             return None
@@ -178,7 +204,7 @@ class MemoryHybridRetriever:
         database = configured_catalog_database()
         if database is None:
             return None
-        counts = {"admitted": admitted, "skipped": {}}
+        counts = {"admitted": admitted, "skipped": dict(skipped)}
         from .core.catalog_admit import vault_content_head
 
         authority_head = vault_content_head(self.repository.root)
@@ -201,13 +227,30 @@ class MemoryHybridRetriever:
     def rebuild(self) -> dict[str, Any]:
         self.repository.init()
         self._legacy = None
+        tombstones = self._load_rebuild_tombstones()
+        documents = self.repository.list() if os.environ.get("MEMFW_CATALOG_DB") else []
+        tombstoned = (
+            {document.id for document in documents if f"mem:{document.id}" in tombstones}
+            if tombstones is not None
+            else set()
+        )
+        skipped = {"tombstone": len(tombstoned)} if tombstoned else {}
         fingerprint = str(getattr(self.embedder, "fingerprint", "") if self.embedder else "")
         registration = self._projection_registration(
-            admitted=len(self.repository.list()) if os.environ.get("MEMFW_CATALOG_DB") else 0,
+            admitted=len(documents) - len(tombstoned),
+            skipped=skipped,
             fingerprint=fingerprint,
             validate=True,
         )
-        counts = self.notes_index.index(self.repository.memories_dir)
+        original_filter = self.notes_index.embed_filter
+        self._rebuild_tombstones = tombstones
+        if tombstones is not None:
+            self.notes_index.embed_filter = self._embeddable
+        try:
+            counts = self.notes_index.index(self.repository.memories_dir)
+        finally:
+            self.notes_index.embed_filter = original_filter
+            self._rebuild_tombstones = None
         if self.entity_enabled:
             counts["entities"] = self.entity_index.rebuild(self.repository)
         manifest = build_manifest(self.notes_index, labels=self._manifest_labels())
@@ -216,7 +259,10 @@ class MemoryHybridRetriever:
             from memfw_catalog.registration import record_projection
 
             database, arguments = registration
-            arguments["counts"] = {"admitted": counts["files"], "skipped": {}}
+            arguments["counts"] = {
+                "admitted": counts["files"] - len(tombstoned),
+                "skipped": skipped,
+            }
             record_projection(database, **arguments)
         return {**counts, "manifest": manifest.as_dict()}
 
