@@ -767,35 +767,47 @@ def batch_review_candidates(
 def _read_regular_file_nofollow_with_stat(
     path: Path, *, max_bytes: int = 10_485_760, what: str
 ) -> tuple[bytes, int, int]:
-    """Open and read a regular non-symlink file via ``O_NOFOLLOW`` with ``(st_dev, st_ino)``."""
+    """Open and read a regular non-symlink file via ``dir_fd`` + ``O_NOFOLLOW``."""
 
+    if path.parent.is_symlink():
+        raise StagingError(f"{what} parent directory must not be a symlink: {path}")
+    parent_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | _O_NOFOLLOW
     try:
-        fd = os.open(path, os.O_RDONLY | _O_NOFOLLOW)
-    except FileNotFoundError as exc:
-        raise StagingError(f"{what} does not exist: {path}") from exc
+        dir_fd = os.open(path.parent, parent_flags)
     except OSError as exc:
-        if exc.errno == errno.ELOOP:
-            raise StagingError(f"{what} must not be a symlink: {path}") from None
-        raise StagingError(f"cannot open {what}: {exc.strerror}") from exc
+        if exc.errno == errno.ELOOP or path.parent.is_symlink():
+            raise StagingError(f"{what} parent directory must not be a symlink: {path}") from None
+        raise StagingError(f"cannot open {what} directory: {exc.strerror}") from exc
     try:
-        info = os.fstat(fd)
-        if not stat.S_ISREG(info.st_mode):
-            raise StagingError(f"{what} must be a regular file: {path}")
-        if info.st_size > max_bytes:
-            raise StagingError(f"{what} exceeds {max_bytes} bytes")
-        chunks: list[bytes] = []
-        total = 0
-        while True:
-            chunk = os.read(fd, 65_536)
-            if not chunk:
-                break
-            total += len(chunk)
-            if total > max_bytes:
+        try:
+            fd = os.open(path.name, os.O_RDONLY | _O_NOFOLLOW, dir_fd=dir_fd)
+        except FileNotFoundError as exc:
+            raise StagingError(f"{what} does not exist: {path}") from exc
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                raise StagingError(f"{what} must not be a symlink: {path}") from None
+            raise StagingError(f"cannot open {what}: {exc.strerror}") from exc
+        try:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode):
+                raise StagingError(f"{what} must be a regular file: {path}")
+            if info.st_size > max_bytes:
                 raise StagingError(f"{what} exceeds {max_bytes} bytes")
-            chunks.append(chunk)
-        return b"".join(chunks), info.st_dev, info.st_ino
+            chunks: list[bytes] = []
+            total = 0
+            while True:
+                chunk = os.read(fd, 65_536)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > max_bytes:
+                    raise StagingError(f"{what} exceeds {max_bytes} bytes")
+                chunks.append(chunk)
+            return b"".join(chunks), info.st_dev, info.st_ino
+        finally:
+            os.close(fd)
     finally:
-        os.close(fd)
+        os.close(dir_fd)
 
 
 def verify_candidate_for_apply(

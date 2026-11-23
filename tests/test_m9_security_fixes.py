@@ -1375,3 +1375,106 @@ def test_adv_imp5_custom_hook_rejected_flag_enforced_across_callers(tmp_path: Pa
             created_at="2026-11-22T12:00:00Z",
             write_gate_hook=hook,  # type: ignore[arg-type]
         )
+
+    # Nit 3: stage_remember enforces outcome.rejected == True without raising
+    with pytest.raises(WriteGateRejectedError, match="silent_reject_flag"):
+        stage_remember(
+            repo.root,
+            repo,
+            "Clean body",
+            "Clean title",
+            tenant="",
+            embedder=None,
+            tags=None,
+            related=None,
+            write_gate_hook=hook,  # type: ignore[arg-type]
+        )
+
+
+def test_redteam_unicode_escaped_proposal_payload_and_dict_key_secret_blocked(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Important 1 & 2 from 1d1997b0: \\uXXXX JSON secret escape and dict-key secret blocked."""
+
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("MEMFW_WRITE_GATE_MODE", "enforce")
+    monkeypatch.setenv("MEMFW_APP", "claude")
+
+    repo = _init_vault(tmp_path / "vault", mode_in_yaml="enforce")
+    mem = repo.add(title="Base", body="Body text.", tags=["t"], source="manual")
+
+    # Important #1: \u0067hp_... inside JSON changes MUST fail write gate!
+    escaped_token = "\\u0067hp_" + "A" * 36
+    escaped_payload = (
+        '{"memory_id":"'
+        + mem.id
+        + '","operation":"update","changes":{"body":"leaked '
+        + escaped_token
+        + '"}}'
+    )
+    res_esc = CliRunner().invoke(
+        app,
+        [
+            "record-proposal",
+            mem.id,
+            "--operation",
+            "update",
+            "--rationale",
+            "Update memory note cleanly.",
+            "--payload",
+            escaped_payload,
+            "--agent-id",
+            "claude",
+            "--signature",
+            "sig-esc",
+            "-r",
+            str(repo.root),
+            "--apply",
+        ],
+    )
+    assert res_esc.exit_code == 2
+
+    # Important #2: secret inside dict KEY of metadata/extra MUST be rejected
+    secret_key = "ghp_" + "K" * 36
+    ingestor = JsonIngestor()
+    with pytest.raises(WriteGateRejectedError):
+        ingestor.stage(
+            repo.root,
+            [
+                IngestItem(
+                    external_ref="ref-dict-key",
+                    title="Clean Title",
+                    body="Clean body.",
+                    metadata={secret_key: "innocent_value"},
+                )
+            ],
+            proposal_id="prop-dict-key",
+            source="src:test",
+        )
+    assert not list((repo.root / "_candidates" / "json").glob("*"))
+
+    # Nit 4: UTF-8 BOM in vault.yaml still parses mode cleanly in stdlib fallback
+    bom_vault = tmp_path / "bom_vault"
+    bom_vault.mkdir()
+    (bom_vault / "vault.yaml").write_bytes(
+        b"\xef\xbb\xbfruntime:\n  write_gate:\n    mode: enforce\n"
+    )
+    from memfw.ports.write_gate import _read_vault_yaml_mode_stdlib
+
+    assert _read_vault_yaml_mode_stdlib(bom_vault) == "enforce"
+
+    # Nit 5: external symlinked parent dir in off mode refused at verify_candidate_for_apply
+    real_ext = tmp_path / "real_ext"
+    real_ext.mkdir()
+    ext_file = real_ext / "ext.md"
+    ext_file.write_text("---\ntitle: Ext\n---\n\nExt body.\n", encoding="utf-8")
+    sym_parent = tmp_path / "sym_parent"
+    sym_parent.symlink_to(real_ext)
+    from memfw.meta.review_batch import StagingError, verify_candidate_for_apply
+
+    monkeypatch.delenv("MEMFW_WRITE_GATE_MODE", raising=False)
+    off_repo = _init_vault(tmp_path / "off_vault", mode_in_yaml="off")
+    with pytest.raises(StagingError, match="symlink"):
+        verify_candidate_for_apply(off_repo.root, sym_parent / "ext.md")

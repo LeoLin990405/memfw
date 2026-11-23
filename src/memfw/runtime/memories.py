@@ -41,6 +41,7 @@ from memfw.ports.write_gate import (
     WriteGateMode,
     WriteGateOutcome,
     WriteGateRejectedError,
+    enforce_outcome_allowed,
 )
 from memfw.related import RelatedIndex
 
@@ -123,6 +124,7 @@ def stage_remember(
             proposal_id=first_proposal_id,
             source_session=stable_session or None,
         )
+        enforce_outcome_allowed(gate_outcome)
 
     if (
         embedder is not None

@@ -2355,11 +2355,25 @@ def _check_proposal_gate(
     raw_source = merged.get("source")
     source = raw_source if isinstance(raw_source, str) else None
 
-    content = f"{rationale}\n{payload}".strip()
+    decoded_changes = json.dumps(changes, ensure_ascii=False, sort_keys=True)
+    content_parts = [rationale, decoded_changes]
+    for field_key in ("title", "body"):
+        field_val = changes.get(field_key)
+        if isinstance(field_val, str) and field_val.strip():
+            content_parts.append(field_val)
     if memory_type == "experience-point":
         body_part = merged.get("body")
-        if isinstance(body_part, str) and body_part.strip():
-            content = f"{content}\n\n{body_part}".strip()
+        if (
+            isinstance(body_part, str)
+            and body_part.strip()
+            and body_part != changes.get("body")
+        ):
+            content_parts.append(body_part)
+    content = "\n".join(part for part in content_parts if part).strip()
+
+    extra_meta: dict[str, Any] = {"proposal_changes": changes}
+    if agent_id:
+        extra_meta["claimed_agent_id"] = agent_id
 
     outcome = hook.check_write(
         repository.root,
@@ -2380,7 +2394,7 @@ def _check_proposal_gate(
         source=source,
         operation=operation,
         target_ids=(memory_id,),
-        extra={"claimed_agent_id": agent_id} if agent_id else None,
+        extra=extra_meta,
         stage_on_quarantine=(not dry_run and mode == "enforce"),
     )
     enforce_outcome_allowed(outcome)
