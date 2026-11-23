@@ -19,7 +19,13 @@ import jieba
 
 from . import http as notes_http
 from .feedback import CandidateTrace, FeedbackStore, RetrievalTrace
-from .index import SEMANTIC_QUERY_WITHHELD, NoteHit, NotesIndex, remote_embedding_allowed
+from .index import (
+    SEMANTIC_QUERY_WITHHELD,
+    NoteHit,
+    NotesIndex,
+    _validate_change_event_mode,
+    remote_embedding_allowed,
+)
 
 #: ``errors`` codes: an off-host reranker or query rewriter was skipped (no
 #: query or passage sent) because the operator did not opt in.
@@ -376,10 +382,12 @@ class NotesRetriever:
         metadata: dict[str, str] | None = None,
         since: float | None = None,
         until: float | None = None,
+        change_event_mode: str = "include",
         task_id: str | None = None,
         tenant: str = "",
         source: str = "",
     ) -> RetrievalResult:
+        _validate_change_event_mode(change_event_mode)
         final_k = limit or self.config.final_k
         errors: list[str] = []
         if getattr(self.index, "remote_gated", False) and self.config.mode != "fts":
@@ -397,6 +405,7 @@ class NotesRetriever:
                 metadata=metadata,
                 since=since,
                 until=until,
+                change_event_mode=change_event_mode,
                 mode=self.config.mode,
                 candidates=self.config.candidates,
                 rrf_k=self.config.rrf_k,
@@ -450,6 +459,7 @@ class NotesRetriever:
                     metadata=metadata,
                     since=since,
                     until=until,
+                    change_event_mode=change_event_mode,
                 )
                 # With an admission (a clearance) the note is silent: "nothing
                 # vector-recalled" must read the same whether nothing matched

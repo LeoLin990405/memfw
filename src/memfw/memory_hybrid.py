@@ -6,6 +6,7 @@ a disposable projection, rebuilt from that directory and never written back.
 
 from __future__ import annotations
 
+import inspect
 import json
 import os
 import sqlite3
@@ -44,6 +45,32 @@ _EMBEDDABLE_LEVELS = frozenset({"public", "shared"})
 #: Manifest label recording that the index was built under the gate.
 EMBEDDING_GATE_LABEL = "embedding_gate"
 EMBEDDING_GATE_VALUE = "public,shared"
+
+
+def _supports_kwarg(target: Any, name: str) -> bool:
+    """Return True if ``target`` accepts keyword argument ``name`` or ``**kwargs``."""
+
+    try:
+        params = inspect.signature(target).parameters
+    except (TypeError, ValueError):
+        return False
+    return name in params or any(
+        param.kind is inspect.Parameter.VAR_KEYWORD for param in params.values()
+    )
+
+
+def _search_notes_retriever(
+    retriever: NotesRetriever,
+    query: str,
+    *,
+    limit: int,
+    change_event_mode: str,
+) -> Any:
+    """Call ``retriever.search`` forwarding ``change_event_mode`` when supported."""
+
+    if _supports_kwarg(retriever.search, "change_event_mode"):
+        return retriever.search(query, limit=limit, change_event_mode=change_event_mode)
+    return retriever.search(query, limit=limit)
 
 
 class MemoryHybridRetriever:
@@ -322,7 +349,7 @@ class MemoryHybridRetriever:
     def _fetch_limit(self, limit: int, *, use_repo_count: bool = False) -> int:
         target = max(1, limit)
         total = self._memories_count() if use_repo_count else self._notes_count()
-        return max(target, self.candidates, min(total, 5000))
+        return min(max(target * 4, self.candidates, min(total, 4096)), 4096)
 
     def _fts_search(
         self,
@@ -339,6 +366,9 @@ class MemoryHybridRetriever:
         errors: list[str] = []
         notes_result = None
         target_limit = max(1, limit)
+        change_event_mode = (
+            "only" if only_change_events else ("include" if include_change_events else "exclude")
+        )
         try:
             self._ensure_index()
             fetch_limit = self._fetch_limit(target_limit)
@@ -351,7 +381,12 @@ class MemoryHybridRetriever:
                     rrf_k=self.rrf_k,
                 ),
             )
-            notes_result = retriever.search(query, limit=fetch_limit)
+            notes_result = _search_notes_retriever(
+                retriever,
+                query,
+                limit=fetch_limit,
+                change_event_mode=change_event_mode,
+            )
         except Exception as exc:  # noqa: BLE001
             errors.append(f"fts index unavailable: {exc}")
         if notes_result is not None:
@@ -501,6 +536,9 @@ class MemoryHybridRetriever:
         degraded = mode != "fts"
         results: list[dict[str, Any]] = []
         started = time.perf_counter()
+        change_event_mode = (
+            "only" if only_change_events else ("include" if include_change_events else "exclude")
+        )
         # Under the gate no query is embedded either (it may be private):
         # hybrid and vector answer from FTS, degraded, with a fixed code.
         if mode != "fts" and self.embedder is not None and not self.embedding_gated:
@@ -516,7 +554,12 @@ class MemoryHybridRetriever:
                         rrf_k=self.rrf_k,
                     ),
                 )
-                notes_result = retriever.search(query, limit=fetch_limit)
+                notes_result = _search_notes_retriever(
+                    retriever,
+                    query,
+                    limit=fetch_limit,
+                    change_event_mode=change_event_mode,
+                )
                 self.last_access_operation = "hybrid_retrieve"
                 for hit in notes_result.hits:
                     path = Path(hit.path)

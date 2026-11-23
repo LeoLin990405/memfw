@@ -1808,17 +1808,26 @@ def index_search(
             return
         from .searchable import is_change_event
 
-        raw_matches = index.search(query, limit=1000)
         matches: list[tuple[str, str]] = []
-        for memory_id, title in raw_matches:
-            try:
-                if is_change_event(repository.get(memory_id)):
+        fetch_limit = 64
+        seen_ids: set[str] = set()
+        while len(matches) < 20:
+            raw_matches = index.search(query, limit=fetch_limit)
+            for memory_id, title in raw_matches:
+                if memory_id in seen_ids:
                     continue
-            except (MemfwError, OSError, UnicodeDecodeError, ValueError):
-                pass
-            matches.append((memory_id, title))
-            if len(matches) >= 20:
+                seen_ids.add(memory_id)
+                try:
+                    if is_change_event(repository.get(memory_id)):
+                        continue
+                except (MemfwError, OSError, UnicodeDecodeError, ValueError):
+                    pass
+                matches.append((memory_id, title))
+                if len(matches) >= 20:
+                    break
+            if len(matches) >= 20 or len(raw_matches) < fetch_limit:
                 break
+            fetch_limit *= 4
         typer.echo(json.dumps({"writes": False, "results": matches}, ensure_ascii=False))
         return
     retriever = VaultRetriever(repository, index)

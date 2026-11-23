@@ -1512,3 +1512,224 @@ def test_auxiliary_paths_index_search_context_and_http_v3_parity(
         "recorded_at" in item and item["recorded_at"] is not None
         for item in v3_payload["events"]
     )
+
+
+def _multisection_5kb_body(label: str, *, term_repeats: int = 24) -> str:
+    sections: list[str] = []
+    for sec_idx in range(1, 4):
+        term_cluster = " ".join([TERM] * term_repeats)
+        paragraph = (
+            f"Section {sec_idx} rollout audit for {label} tracking configuration drift, "
+            "snapshot verification, checkpoint latency, and operational readiness. "
+        ) * 11
+        sections.append(f"## Section {sec_idx}\n\n{term_cluster}\n\n{paragraph}")
+    body = "\n\n".join(sections)
+    assert len(body) > 4500
+    return body
+
+
+def test_multisection_5kb_change_events_do_not_starve_hybrid_or_vector(tmp_path: Path) -> None:
+    import sqlite3
+
+    from memfw.notes import NotesIndex
+    from memfw.recall.builtin import HybridProvider
+
+    pytest.importorskip("sqlite_vec")
+
+    # Event-heavy vault: 60 ~5 KB multi-section change events + 2 ordinary memories.
+    eh_repo, eh_root = _init_public_legacy_vault(tmp_path, "multisection-event-heavy")
+    eh_docs: list[dict[str, Any]] = [
+        {
+            "title": f"Multi-section event {idx:02d}",
+            "body": _multisection_5kb_body(f"event-{idx:02d}"),
+            "memory_id": f"evt-{idx:02d}",
+            "memory_type": "change-event",
+            "tags": [f"fleet_path:feedback-change-event-multi-{idx:02d}"],
+            "privacy": "public",
+        }
+        for idx in range(1, 61)
+    ] + [
+        {
+            "title": "Ordinary A",
+            "body": (
+                f"Ordinary memory A noting {TERM} baseline. "
+                + (
+                    "General engineering context covering architecture, deployment, "
+                    "monitoring, backups, and testing procedures. "
+                )
+                * 6
+            ),
+            "memory_id": "mem-a",
+            "tags": ["ops"],
+            "privacy": "public",
+        },
+        {
+            "title": "Ordinary B",
+            "body": (
+                f"Ordinary memory B noting {TERM} baseline. "
+                + (
+                    "General engineering context covering architecture, deployment, "
+                    "monitoring, backups, and testing procedures. "
+                )
+                * 6
+            ),
+            "memory_id": "mem-b",
+            "tags": ["ops"],
+            "privacy": "public",
+        },
+    ]
+    eh_repo.add_many(eh_docs)
+    MemoryIndex(eh_repo.index_path).rebuild(eh_repo)
+
+    gw_eh = Gateway(eh_root, embedder=WordsEmbedder(), clearance="public,shared")
+    for mode in ("hybrid", "vector"):
+        payload = gw_eh.search(TERM, limit=2, mode=mode)
+        assert {item["id"] for item in payload["results"]} == {"mem-a", "mem-b"}, mode
+        assert payload["mode"] == mode, mode
+        assert payload["degraded"] is False, mode
+        assert all(item.get("kind") != "change-event" for item in payload["results"]), mode
+
+    two_stage_eh = gw_eh.search(TERM, limit=2, mode="two_stage")
+    assert {item["id"] for item in two_stage_eh["results"]} == {"mem-a", "mem-b"}
+    assert two_stage_eh["degraded"] is False
+    assert all(item.get("kind") != "change-event" for item in two_stage_eh["results"])
+
+    rk_eh = RecallKernel(
+        [FtsProvider(eh_root), HybridProvider(eh_root, embedder=WordsEmbedder())],
+        resolvers=default_resolvers(eh_root),
+    ).search(
+        TERM,
+        RecallBoundary(tier="fast", limit=2, sources=("fts", "hybrid"), scope="memories"),
+    )
+    assert set(rk_eh.ids) == {"mem-a", "mem-b"}
+    assert rk_eh.partial is False
+    eh_scopes = {row.source: row for row in rk_eh.scope}
+    assert eh_scopes["hybrid"].status == "ok"
+
+    # Direct NotesIndex check with vec_sections and candidates=5000 (above sqlite-vec 4096 k cap).
+    db_path = eh_root / ".memory-hybrid.sqlite"
+    with sqlite3.connect(db_path) as conn:
+        assert (
+            conn.execute("SELECT 1 FROM sqlite_master WHERE name='vec_sections'").fetchone()
+            is not None
+        )
+        section_count = int(conn.execute("SELECT count(*) FROM sections").fetchone()[0])
+        assert section_count >= 182
+    vec_hits = NotesIndex(db_path, embedder=WordsEmbedder()).search(
+        TERM, candidates=5000, mode="vector", change_event_mode="exclude"
+    )
+    assert {Path(hit.path).stem for hit in vec_hits} == {"mem-a", "mem-b"}
+
+    # Reverse vault: 60 ~5 KB multi-section ordinary memories + 2 change events.
+    mh_repo, mh_root = _init_public_legacy_vault(tmp_path, "multisection-memory-heavy")
+    mh_docs: list[dict[str, Any]] = [
+        {
+            "title": f"Multi-section memory {idx:02d}",
+            "body": _multisection_5kb_body(f"memory-{idx:02d}"),
+            "memory_id": f"mem-{idx:02d}",
+            "tags": ["ops"],
+            "privacy": "public",
+        }
+        for idx in range(1, 61)
+    ] + [
+        {
+            "title": "Event X",
+            "body": (
+                f"Change event X noting {TERM} baseline. "
+                + (
+                    "General operational audit covering rollout progress, "
+                    "checkpoint status, timing, and verification notes. "
+                )
+                * 6
+            ),
+            "memory_id": "evt-x",
+            "memory_type": "change-event",
+            "tags": ["fleet_path:feedback-change-event-x"],
+            "privacy": "public",
+        },
+        {
+            "title": "Event Y",
+            "body": (
+                f"Change event Y noting {TERM} baseline. "
+                + (
+                    "General operational audit covering rollout progress, "
+                    "checkpoint status, timing, and verification notes. "
+                )
+                * 6
+            ),
+            "memory_id": "evt-y",
+            "memory_type": "change-event",
+            "tags": ["fleet_path:feedback-change-event-y"],
+            "privacy": "public",
+        },
+    ]
+    mh_repo.add_many(mh_docs)
+    MemoryIndex(mh_repo.index_path).rebuild(mh_repo)
+
+    gw_mh = Gateway(mh_root, embedder=WordsEmbedder(), clearance="public,shared")
+    for mode in ("hybrid", "vector", "two_stage"):
+        payload = gw_mh.search(TERM, limit=2, mode=mode, scope="events")
+        assert {item["id"] for item in payload["results"]} == {"evt-x", "evt-y"}, mode
+        if mode in {"hybrid", "vector"}:
+            assert payload["mode"] == mode, mode
+        assert payload["degraded"] is False, mode
+        assert all(item.get("kind") == "change-event" for item in payload["results"]), mode
+
+    rk_mh = RecallKernel(
+        [FtsProvider(mh_root), HybridProvider(mh_root, embedder=WordsEmbedder())],
+        resolvers=default_resolvers(mh_root),
+    ).search(
+        TERM,
+        RecallBoundary(tier="fast", limit=2, sources=("fts", "hybrid"), scope="events"),
+    )
+    assert set(rk_mh.ids) == {"evt-x", "evt-y"}
+    assert rk_mh.partial is False
+    mh_scopes = {row.source: row for row in rk_mh.scope}
+    assert mh_scopes["hybrid"].status == "ok"
+    assert all(hit.extra.get("kind") == "change-event" for hit in rk_mh.hits)
+
+
+def test_index_search_dry_run_no_starvation_above_1000_events(tmp_path: Path) -> None:
+    repo, root = _init_public_legacy_vault(tmp_path, "over-1000-events")
+    docs: list[dict[str, Any]] = [
+        {
+            "title": f"Event {idx:04d}",
+            "body": f"Audit change event {idx:04d} matching {TERM} and {TERM}.",
+            "memory_id": f"evt-{idx:04d}",
+            "memory_type": "change-event",
+            "tags": [f"fleet_path:feedback-change-event-{idx:04d}"],
+            "privacy": "public",
+        }
+        for idx in range(1, 1051)
+    ] + [
+        {
+            "title": "Ordinary A",
+            "body": f"Ordinary memory A context matching {TERM}.",
+            "memory_id": "mem-a",
+            "tags": ["ops"],
+            "privacy": "public",
+        },
+        {
+            "title": "Ordinary B",
+            "body": f"Ordinary memory B context matching {TERM}.",
+            "memory_id": "mem-b",
+            "tags": ["ops"],
+            "privacy": "public",
+        },
+    ]
+    repo.add_many(docs)
+    MemoryIndex(repo.index_path).rebuild(repo)
+
+    retrieved = VaultRetriever(repo).retrieve(TERM, limit=2)
+    assert set(retrieved) == {"mem-a", "mem-b"}
+
+    runner = CliRunner(env=TERMINAL_ENV)
+    dry_res = runner.invoke(
+        app, ["index", "search", TERM, "--root", str(root), "--dry-run", "--json"]
+    )
+    assert dry_res.exit_code == 0, dry_res.output
+    dry_payload = json.loads(dry_res.stdout)
+    assert dry_payload["writes"] is False
+    dry_ids = [row[0] for row in dry_payload["results"]]
+    assert set(dry_ids) == {"mem-a", "mem-b"}
+    assert all(not memory_id.startswith("evt-") for memory_id in dry_ids)
