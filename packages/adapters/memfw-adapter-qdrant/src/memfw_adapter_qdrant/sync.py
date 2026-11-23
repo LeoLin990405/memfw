@@ -41,11 +41,14 @@ idempotent. The returned counts carry no id or text.
 from __future__ import annotations
 
 import math
+import os
 import time
 import uuid
 from collections import deque
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
+from importlib import import_module
+from pathlib import Path
 from typing import Any
 
 from .embed import (
@@ -225,6 +228,41 @@ def check_max_seconds(value: Any) -> float:
     return float(value)
 
 
+def _projection_registration(
+    root: Path,
+    *,
+    fingerprint: str,
+    admitted: int,
+    skipped: dict[str, int],
+    validate: bool,
+) -> tuple[Path, dict[str, Any]] | None:
+    if not os.environ.get("MEMFW_CATALOG_DB"):
+        return None
+    registration = import_module("memfw_catalog.registration")
+    database = registration.configured_catalog_database()
+    if database is None:
+        return None
+    contract = import_module("memfw_catalog_contract")
+    files = [
+        (path.stem, path.read_bytes())
+        for path in sorted((root / "memories").glob("*.md"))
+        if path.is_file()
+    ]
+    counts: dict[str, Any] = {"admitted": admitted, "skipped": dict(skipped)}
+    if validate:
+        registration.validate_projection_counts(
+            database, kind_set=("memory", "event"), counts=counts
+        )
+    return database, {
+        "name": "qdrant",
+        "kind_set": ("memory", "event"),
+        "authority_head": contract.authority_content_head(files, "unavailable"),
+        "embedder_fingerprint": fingerprint,
+        "counts": counts,
+        "status": "ok",
+    }
+
+
 def sync(
     provider: QdrantProvider,
     *,
@@ -259,6 +297,13 @@ def sync(
             report.skipped["tombstone"] = report.skipped.get("tombstone", 0) + 1
         else:
             sendable.append(item)
+    registration = _projection_registration(
+        provider.root,
+        fingerprint=fingerprint,
+        admitted=len(sendable),
+        skipped=report.skipped,
+        validate=True,
+    )
     keep = {point_id(provider.vault_key, item.memory_id) for item in sendable}
     tombstone_points = {point_id(provider.vault_key, memory_id) for memory_id in tombstoned}
     # Tombstones are deleted even when the object remains in the vault. They are
@@ -318,6 +363,13 @@ def sync(
             continue
         in_a_row = 0
     report.remaining += sum(len(batch) for batch in queue)
+    if report.complete and registration is not None:
+        database, arguments = registration
+        arguments["counts"] = {
+            "admitted": report.upserted + report.unchanged,
+            "skipped": dict(report.skipped),
+        }
+        import_module("memfw_catalog.registration").record_projection(database, **arguments)
     return report
 
 
