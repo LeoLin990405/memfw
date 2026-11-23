@@ -202,6 +202,46 @@ def _insert_documents(
     return count
 
 
+def _fts_projection_registration(
+    repository: Repository,
+    *,
+    count: int,
+    tokenizer: str,
+    validate: bool,
+) -> tuple[Path, dict[str, Any]] | None:
+    if not os.environ.get("MEMFW_CATALOG_DB"):
+        return None
+    from memfw_catalog.registration import configured_catalog_database, validate_projection_counts
+
+    database = configured_catalog_database()
+    if database is None:
+        return None
+    counts = {"admitted": count, "skipped": {}}
+    if validate:
+        validate_projection_counts(
+            database, kind_set=("memory", "event"), counts=counts
+        )
+    from ..catalog_admit import vault_content_head
+
+    return database, {
+        "name": "fts",
+        "kind_set": ("memory", "event"),
+        "authority_head": vault_content_head(repository.root),
+        "embedder_fingerprint": tokenizer,
+        "counts": counts,
+        "status": "ok",
+    }
+
+
+def _record_fts_projection(registration: tuple[Path, dict[str, Any]] | None) -> None:
+    if registration is None:
+        return
+    from memfw_catalog.registration import record_projection
+
+    database, arguments = registration
+    record_projection(database, **arguments)
+
+
 class MemoryIndex:
     """Search projection. All writes happen in ``rebuild``; ``search`` is read-only."""
 
@@ -266,6 +306,9 @@ class MemoryIndex:
                 connection.commit()
                 connection.close()
                 connection = None
+                registration = _fts_projection_registration(
+                    repository, count=count, tokenizer=tokenizer, validate=True
+                )
 
                 # The old index remains readable until the complete new database is
                 # durable. The temporary file is a sibling, so os.replace is atomic.
@@ -281,6 +324,7 @@ class MemoryIndex:
                 except OSError:
                     # Some filesystems do not support syncing directory handles.
                     pass
+                _record_fts_projection(registration)
                 return count
             except BaseException:
                 if connection is not None:

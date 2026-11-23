@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 from datetime import datetime
+from importlib import import_module
+from pathlib import Path
 from typing import Any
 
 from memfw_catalog_contract import AdmissionProfile, ObjectRecord, Tombstone
@@ -112,3 +114,15 @@ def compat_profile(
         temporal_mode="index",
         disputed_weight=1.0,
     )
+
+
+def vault_content_head(root: Path) -> str:
+    """QMD's content-head algorithm over vault memory bytes, without lifecycle metadata."""
+
+    contract = import_module("memfw_catalog_contract")
+    files = [
+        (path.stem, path.read_bytes())
+        for path in sorted((root / "memories").glob("*.md"))
+        if path.is_file()
+    ]
+    return str(contract.authority_content_head(files, "unavailable"))
