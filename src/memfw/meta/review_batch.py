@@ -9,10 +9,10 @@ import hashlib
 import json
 import os
 import re
-import shlex
 import shutil
 import stat
 import subprocess
+import sys
 import tempfile
 from collections.abc import Callable, Mapping, Sequence
 from datetime import UTC, datetime
@@ -65,10 +65,24 @@ _LEGACY_PEM_PRIVATE_KEY_RE: Final = re.compile(
 _KNOWN_SSH_KEY_TYPES: Final[frozenset[str]] = frozenset(
     {
         "ssh-ed25519",
+        "ssh-ed25519-cert-v01@openssh.com",
         "ssh-rsa",
+        "ssh-rsa-cert-v01@openssh.com",
+        "rsa-sha2-256",
+        "rsa-sha2-512",
+        "rsa-sha2-256-cert-v01@openssh.com",
+        "rsa-sha2-512-cert-v01@openssh.com",
         "ssh-dss",
+        "ecdsa-sha2-nistp256",
+        "ecdsa-sha2-nistp384",
+        "ecdsa-sha2-nistp521",
+        "ecdsa-sha2-nistp256-cert-v01@openssh.com",
+        "ecdsa-sha2-nistp384-cert-v01@openssh.com",
+        "ecdsa-sha2-nistp521-cert-v01@openssh.com",
         "sk-ssh-ed25519@openssh.com",
+        "sk-ssh-ed25519-cert-v01@openssh.com",
         "sk-ecdsa-sha2-nistp256@openssh.com",
+        "sk-ecdsa-sha2-nistp256-cert-v01@openssh.com",
     }
 )
 
@@ -325,7 +339,7 @@ def _read_regular_file_nofollow(path: Path, *, max_bytes: int = 1_048_576, what:
     """Open and read a regular non-symlink file via ``O_NOFOLLOW``."""
 
     try:
-        fd = os.open(path, os.O_RDONLY | _O_NOFOLLOW)
+        fd = os.open(path, os.O_RDONLY | _O_NOFOLLOW | _O_NONBLOCK)
     except FileNotFoundError as exc:
         raise StagingError(f"{what} does not exist: {path}") from exc
     except OSError as exc:
@@ -394,7 +408,10 @@ def resolve_review_allowed_signers(vault: Path | str) -> Path | None:
         return None
     if not isinstance(raw_signers, str) or not raw_signers.strip():
         raise StagingError("runtime.review.allowed_signers must be a non-empty path string")
-    raw_path = Path(raw_signers.strip()).expanduser()
+    try:
+        raw_path = Path(raw_signers.strip()).expanduser()
+    except RuntimeError as exc:
+        raise StagingError("allowed_signers home directory cannot be resolved") from exc
     signers_path = raw_path if raw_path.is_absolute() else (vault_root / raw_path)
     candidates_dir = vault_root / CANDIDATES_DIR
     resolved_candidates = candidates_dir.resolve()
@@ -477,16 +494,51 @@ def resolve_signer_isolation_warn_enabled(vault: Path | str) -> bool:
 
 
 def _is_ssh_key_type(token: str) -> bool:
-    return token in _KNOWN_SSH_KEY_TYPES or token.startswith(
-        ("ssh-ed25519", "ssh-rsa", "ssh-dss", "ecdsa-sha2-", "sk-ssh-", "sk-ecdsa-")
-    )
+    return token in _KNOWN_SSH_KEY_TYPES
+
+
+def _split_outside_double_quotes(text: str, *, split_commas: bool) -> list[str]:
+    """Split ``text`` on unquoted whitespace (and optionally commas), keeping quotes."""
+
+    parts: list[str] = []
+    buf: list[str] = []
+    in_quotes = False
+    escaped = False
+    for ch in text:
+        if escaped:
+            buf.append(ch)
+            escaped = False
+            continue
+        if in_quotes:
+            if ch == "\\":
+                buf.append(ch)
+                escaped = True
+            elif ch == '"':
+                buf.append(ch)
+                in_quotes = False
+            else:
+                buf.append(ch)
+            continue
+        if ch == '"':
+            buf.append(ch)
+            in_quotes = True
+        elif ch.isspace() or (split_commas and ch == ","):
+            if buf:
+                parts.append("".join(buf))
+                buf.clear()
+        else:
+            buf.append(ch)
+    if buf:
+        parts.append("".join(buf))
+    return parts
 
 
 def _tokenize_ssh_line(line: str) -> list[str]:
-    try:
-        return shlex.split(line, comments=False, posix=True)
-    except ValueError:
-        return line.split()
+    return _split_outside_double_quotes(line, split_commas=False)
+
+
+def _split_unquoted_options(opt_text: str) -> list[str]:
+    return _split_outside_double_quotes(opt_text, split_commas=True)
 
 
 def _parse_allowed_signers_text(text: str) -> tuple[set[tuple[str, str]], bool]:
@@ -513,9 +565,8 @@ def _parse_allowed_signers_text(text: str) -> tuple[set[tuple[str, str]], bool]:
         trusted_keys.add((key_type, key_b64))
         if key_type.startswith("sk-"):
             for opt_field in tokens[1:key_idx]:
-                for raw_opt in re.split(r"[\s,]+", opt_field):
-                    clean_opt = raw_opt.strip().strip("\"'").lower()
-                    if clean_opt == "no-touch-required":
+                for raw_opt in _split_unquoted_options(opt_field):
+                    if raw_opt.strip().lower() == "no-touch-required":
                         has_sk_no_touch_required = True
     return trusted_keys, has_sk_no_touch_required
 
@@ -656,6 +707,94 @@ def _inspect_candidate_key_in_dir(
     return True
 
 
+def _open_safe_dir_nofollow(directory: Path) -> int | None:
+    """Open ``directory`` step-by-step via ``O_NOFOLLOW | O_DIRECTORY``, rejecting '..'."""
+
+    if ".." in directory.parts or "\x00" in str(directory):
+        return None
+    target = directory if directory.is_absolute() else (Path.cwd() / directory)
+    if ".." in target.parts:
+        return None
+    parts = target.parts
+    if not parts or not target.anchor or parts[0] != target.anchor:
+        return None
+
+    dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | _O_NOFOLLOW | _O_NONBLOCK
+    anchor = Path(target.anchor)
+    try:
+        cur_fd = os.open(anchor, dir_flags)
+    except OSError:
+        return None
+
+    start_idx = 1
+    segments_prefix: tuple[str, ...] = ()
+    try:
+        if (
+            sys.platform == "darwin"
+            and target.anchor == "/"
+            and len(parts) >= 2
+            and parts[1] in ("var", "tmp", "etc")
+        ):
+            top_alias = anchor / parts[1]
+            if top_alias.is_symlink():
+                real_top = Path(os.path.realpath(top_alias))
+                if real_top.anchor != "/" or ".." in real_top.parts:
+                    os.close(cur_fd)
+                    return None
+                segments_prefix = real_top.parts[1:]
+                start_idx = 2
+
+        for seg in (*segments_prefix, *parts[start_idx:]):
+            if not seg or seg == ".":
+                continue
+            next_fd = os.open(seg, dir_flags, dir_fd=cur_fd)
+            old_fd = cur_fd
+            cur_fd = next_fd
+            os.close(old_fd)
+        return cur_fd
+    except (OSError, ValueError):
+        os.close(cur_fd)
+        return None
+    except BaseException:
+        os.close(cur_fd)
+        raise
+
+
+def _collect_regular_filenames_in_dir(
+    dir_fd: int, include_name: Callable[[str], bool]
+) -> list[str]:
+    """Collect regular non-symlink entry names from a verified ``dir_fd``."""
+
+    names: list[str] = []
+    try:
+        scan_fd = os.dup(dir_fd)
+    except OSError:
+        return names
+    try:
+        try:
+            with os.scandir(scan_fd) as it:
+                for raw_idx, entry in enumerate(it):
+                    if raw_idx >= _MAX_RAW_SCANDIR_ITERATIONS:
+                        break
+                    name = entry.name
+                    if not include_name(name):
+                        continue
+                    try:
+                        if entry.is_symlink() or not entry.is_file(follow_symlinks=False):
+                            continue
+                    except OSError:
+                        continue
+                    names.append(name)
+        except OSError:
+            return []
+    finally:
+        try:
+            os.close(scan_fd)
+        except OSError:
+            pass
+    return names
+
+
 def audit_signer_key_isolation(
     vault: Path | str,
     *,
@@ -669,7 +808,7 @@ def audit_signer_key_isolation(
     if allowed_signers is None:
         return {
             "schema": SIGNER_ISOLATION_AUDIT_SCHEMA,
-            "ok": True,
+            "ok": False,
             "configured": False,
             "warnings": [
                 {
@@ -737,124 +876,105 @@ def audit_signer_key_isolation(
 
     seen_inodes: set[tuple[int, int]] = {(signers_stat.st_dev, signers_stat.st_ino)}
     inspected_key_files = 0
-    dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | _O_NOFOLLOW
 
-    # Location 1: co-located files inside allowed_signers.parent (only if parent is not a symlink)
-    signers_parent = allowed_signers.parent
-    if not signers_parent.is_symlink():
+    # Location 1: co-located files inside allowed_signers.parent (never follow symlinks or '..')
+    parent_dir_fd = _open_safe_dir_nofollow(allowed_signers.parent)
+    if parent_dir_fd is not None:
         try:
-            parent_dir_fd = os.open(signers_parent, dir_flags)
-        except OSError:
-            parent_dir_fd = -1
-        if parent_dir_fd >= 0:
-            try:
-                candidate_names: list[str] = []
-                try:
-                    with os.scandir(signers_parent) as it:
-                        for raw_idx, entry in enumerate(it):
-                            if raw_idx >= _MAX_RAW_SCANDIR_ITERATIONS:
-                                break
-                            name = entry.name
-                            if (
-                                name.startswith(".")
-                                or name == allowed_signers.name
-                                or name.endswith((".pub", ".sig"))
-                            ):
-                                continue
-                            try:
-                                if entry.is_symlink() or not entry.is_file(follow_symlinks=False):
-                                    continue
-                            except OSError:
-                                continue
-                            candidate_names.append(name)
-                except OSError:
-                    candidate_names = []
-                for name in sorted(candidate_names)[:_MAX_SSH_DIR_SCAN_ENTRIES]:
-                    if _inspect_candidate_key_in_dir(
-                        parent_dir_fd,
-                        name,
-                        seen_inodes=seen_inodes,
-                        add_warning=add_warning,
-                    ):
-                        inspected_key_files += 1
-            finally:
-                os.close(parent_dir_fd)
+            parent_stat = os.fstat(parent_dir_fd)
+            if (stat.S_IMODE(parent_stat.st_mode) & 0o022) != 0:
+                add_warning(
+                    "allowed_signers_writable_by_others",
+                    "allowed_signers parent directory is writable by group or others",
+                )
+            candidate_names = _collect_regular_filenames_in_dir(
+                parent_dir_fd,
+                lambda name: (
+                    not name.startswith(".")
+                    and name != allowed_signers.name
+                    and not name.endswith((".pub", ".sig"))
+                ),
+            )
+            for name in sorted(candidate_names)[:_MAX_SSH_DIR_SCAN_ENTRIES]:
+                if _inspect_candidate_key_in_dir(
+                    parent_dir_fd,
+                    name,
+                    seen_inodes=seen_inodes,
+                    add_warning=add_warning,
+                ):
+                    inspected_key_files += 1
+        finally:
+            os.close(parent_dir_fd)
 
     # Location 2: matching .pub siblings inside target_ssh_dir (default ~/.ssh)
-    target_ssh_dir = (
-        Path(ssh_dir).expanduser() if ssh_dir is not None else (Path.home() / ".ssh")
-    )
-    if target_ssh_dir.exists() and not target_ssh_dir.is_symlink() and target_ssh_dir.is_dir():
+    target_ssh_dir: Path | None = None
+    if ssh_dir is None or not (isinstance(ssh_dir, str) and not ssh_dir.strip()):
         try:
-            ssh_dir_fd = os.open(target_ssh_dir, dir_flags)
-        except OSError:
-            ssh_dir_fd = -1
-        if ssh_dir_fd >= 0:
-            try:
-                pub_names: list[str] = []
+            target_ssh_dir = (
+                Path(ssh_dir).expanduser() if ssh_dir is not None else (Path.home() / ".ssh")
+            )
+        except RuntimeError:
+            target_ssh_dir = None
+    ssh_dir_fd = _open_safe_dir_nofollow(target_ssh_dir) if target_ssh_dir is not None else None
+    if ssh_dir_fd is not None:
+        try:
+            ssh_dir_stat = os.fstat(ssh_dir_fd)
+            if (stat.S_IMODE(ssh_dir_stat.st_mode) & 0o077) != 0:
+                add_warning(
+                    "signer_private_key_overly_permissive",
+                    "ssh directory has overly permissive file mode",
+                )
+            pub_names = _collect_regular_filenames_in_dir(
+                ssh_dir_fd,
+                lambda name: name.endswith(".pub") and len(name) > 4,
+            )
+
+            for pub_name in sorted(pub_names)[:_MAX_SSH_DIR_SCAN_ENTRIES]:
                 try:
-                    with os.scandir(target_ssh_dir) as it:
-                        for raw_idx, entry in enumerate(it):
-                            if raw_idx >= _MAX_RAW_SCANDIR_ITERATIONS:
-                                break
-                            name = entry.name
-                            if not name.endswith(".pub") or len(name) <= 4:
-                                continue
-                            try:
-                                if entry.is_symlink() or not entry.is_file(follow_symlinks=False):
-                                    continue
-                            except OSError:
-                                continue
-                            pub_names.append(name)
+                    pub_fd = os.open(
+                        pub_name, os.O_RDONLY | _O_NOFOLLOW | _O_NONBLOCK, dir_fd=ssh_dir_fd
+                    )
                 except OSError:
-                    pub_names = []
-
-                for pub_name in sorted(pub_names)[:_MAX_SSH_DIR_SCAN_ENTRIES]:
-                    try:
-                        pub_fd = os.open(
-                            pub_name, os.O_RDONLY | _O_NOFOLLOW | _O_NONBLOCK, dir_fd=ssh_dir_fd
-                        )
-                    except OSError:
+                    continue
+                try:
+                    pub_info = os.fstat(pub_fd)
+                    if not stat.S_ISREG(pub_info.st_mode) or pub_info.st_size > 65_536:
                         continue
-                    try:
-                        pub_info = os.fstat(pub_fd)
-                        if not stat.S_ISREG(pub_info.st_mode) or pub_info.st_size > 65_536:
-                            continue
-                        pub_raw = _read_bounded_fd(pub_fd, 65_536)
-                    finally:
-                        os.close(pub_fd)
+                    pub_raw = _read_bounded_fd(pub_fd, 65_536)
+                finally:
+                    os.close(pub_fd)
 
-                    pub_text = pub_raw.decode("utf-8", errors="replace")
-                    parsed_pub_keys = _parse_ssh_pubkey_lines(pub_text)
-                    if not any(pair in trusted_keys for pair in parsed_pub_keys):
-                        continue
+                pub_text = pub_raw.decode("utf-8", errors="replace")
+                parsed_pub_keys = _parse_ssh_pubkey_lines(pub_text)
+                if not any(pair in trusted_keys for pair in parsed_pub_keys):
+                    continue
 
-                    sibling_name = pub_name[:-4]
-                    if _inspect_candidate_key_in_dir(
-                        ssh_dir_fd,
-                        sibling_name,
-                        seen_inodes=seen_inodes,
-                        add_warning=add_warning,
-                    ):
-                        inspected_key_files += 1
-            finally:
-                os.close(ssh_dir_fd)
+                sibling_name = pub_name[:-4]
+                if _inspect_candidate_key_in_dir(
+                    ssh_dir_fd,
+                    sibling_name,
+                    seen_inodes=seen_inodes,
+                    add_warning=add_warning,
+                ):
+                    inspected_key_files += 1
+        finally:
+            os.close(ssh_dir_fd)
 
-    # Location 3: explicit candidate_key_paths (never follow symlinks or symlinked parents)
+    # Location 3: explicit candidate_key_paths (never follow symlinks, '..' or symlinked ancestors)
     if candidate_key_paths is not None:
         for raw_candidate in candidate_key_paths:
-            cand_path = Path(raw_candidate).expanduser()
-            if not cand_path.name or cand_path.parent.is_symlink():
-                continue
             try:
-                lst = os.lstat(cand_path)
-            except OSError:
+                cand_path = Path(raw_candidate).expanduser()
+            except RuntimeError:
                 continue
-            if stat.S_ISLNK(lst.st_mode) or not stat.S_ISREG(lst.st_mode):
+            if (
+                ".." in cand_path.parts
+                or not cand_path.name
+                or cand_path.name in (".", "..")
+            ):
                 continue
-            try:
-                cand_dir_fd = os.open(cand_path.parent, dir_flags)
-            except OSError:
+            cand_dir_fd = _open_safe_dir_nofollow(cand_path.parent)
+            if cand_dir_fd is None:
                 continue
             try:
                 if _inspect_candidate_key_in_dir(
@@ -1292,7 +1412,7 @@ def _read_regular_file_nofollow_with_stat(
         raise StagingError(f"cannot open {what} directory: {exc.strerror}") from exc
     try:
         try:
-            fd = os.open(path.name, os.O_RDONLY | _O_NOFOLLOW, dir_fd=dir_fd)
+            fd = os.open(path.name, os.O_RDONLY | _O_NOFOLLOW | _O_NONBLOCK, dir_fd=dir_fd)
         except FileNotFoundError as exc:
             raise StagingError(f"{what} does not exist: {path}") from exc
         except OSError as exc:

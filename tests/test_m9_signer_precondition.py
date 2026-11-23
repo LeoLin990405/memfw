@@ -10,6 +10,7 @@ import re
 import shutil
 import struct
 import subprocess
+import time
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
@@ -20,7 +21,12 @@ from typer.testing import CliRunner
 
 from memfw.cli import app
 from memfw.core.repository import Repository
-from memfw.meta import StagingError
+from memfw.meta import (
+    StagingError,
+    audit_signer_key_isolation,
+    resolve_review_allowed_signers,
+    resolve_signer_isolation_warn_enabled,
+)
 from memfw.runtime.memories import stage_remember
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -355,7 +361,7 @@ def test_audit_signer_key_isolation_clean_isolated_and_unconfigured(
 
     unconf = _audit_isolation(repo_unconf.root, ssh_dir=ssh_empty, check_ssh_agent=False)
     assert unconf["schema"] == "signer-isolation-audit/1"
-    assert unconf["ok"] is True
+    assert unconf["ok"] is False
     assert unconf["configured"] is False
     assert "allowed_signers_not_configured" in _warning_codes(unconf)
     assert "details" in unconf
@@ -969,3 +975,281 @@ def test_cli_candidates_review_check_signer_isolation_readonly_under_agent_env(
     assert not (repo.root / "_candidates" / "approved").exists()
     assert not (repo.root / "_candidates" / "rejected").exists()
     assert not (repo.root / "_candidates" / "review-audit.jsonl").exists()
+
+
+# ---------------------------------------------------------------------------
+# 5. Adversarial regression tests for parent perms, FIFOs, symlinks, quoting
+# ---------------------------------------------------------------------------
+
+
+def test_audit_signer_key_isolation_parent_and_ssh_dir_permissions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _isolate_env(monkeypatch, tmp_path)
+    ssh_empty = tmp_path / "ssh-empty"
+    ssh_empty.mkdir(mode=0o700)
+    os.chmod(ssh_empty, 0o700)
+
+    _priv, _pub, pub_line = _generate_ssh_keypair(tmp_path / "ephemeral-perm" / "signer")
+    shutil.rmtree(tmp_path / "ephemeral-perm")
+
+    trust_dir = tmp_path / "trust-parent-perm"
+    trust_dir.mkdir(mode=0o700)
+    os.chmod(trust_dir, 0o700)
+    signers = _write_allowed_signers(
+        trust_dir / "allowed_signers", f"operator-leo {pub_line}\n", mode=0o600
+    )
+    repo = _init_vault(tmp_path / "vault-parent-perm")
+    _set_review_config(repo, allowed_signers=signers)
+
+    os.chmod(trust_dir, 0o777)
+    try:
+        bad_parent = _audit_isolation(repo.root, ssh_dir=ssh_empty, check_ssh_agent=False)
+        assert bad_parent["ok"] is False
+        assert "allowed_signers_writable_by_others" in _warning_codes(bad_parent)
+    finally:
+        os.chmod(trust_dir, 0o700)
+
+    restored = _audit_isolation(repo.root, ssh_dir=ssh_empty, check_ssh_agent=False)
+    assert restored["ok"] is True
+    assert restored["warnings"] == []
+
+    ssh_perm_dir = tmp_path / "ssh-permissive"
+    ssh_perm_dir.mkdir(mode=0o755)
+    os.chmod(ssh_perm_dir, 0o755)
+    ssh_priv, _ssh_pub, ssh_pub_line = _generate_ssh_keypair(ssh_perm_dir / "id_ed25519")
+    os.chmod(ssh_priv, 0o600)
+    _write_allowed_signers(signers, f"operator-leo {ssh_pub_line}\n", mode=0o600)
+
+    bad_ssh_dir = _audit_isolation(repo.root, ssh_dir=ssh_perm_dir, check_ssh_agent=False)
+    assert bad_ssh_dir["ok"] is False
+    assert "signer_private_key_overly_permissive" in _warning_codes(bad_ssh_dir)
+    _assert_no_private_key_leak(json.dumps(bad_ssh_dir), ssh_priv)
+
+    os.chmod(ssh_perm_dir, 0o700)
+    fixed_ssh_dir = _audit_isolation(repo.root, ssh_dir=ssh_perm_dir, check_ssh_agent=False)
+    assert fixed_ssh_dir["ok"] is False
+    assert "signer_unencrypted_private_key_readable" in _warning_codes(fixed_ssh_dir)
+    assert "signer_private_key_overly_permissive" not in _warning_codes(fixed_ssh_dir)
+
+
+def test_audit_and_warn_enabled_reject_fifos_without_blocking(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    if not hasattr(os, "mkfifo"):
+        pytest.skip("os.mkfifo is required for FIFO regression tests")
+    _isolate_env(monkeypatch, tmp_path)
+    ssh_empty = tmp_path / "ssh-empty"
+    ssh_empty.mkdir(mode=0o700)
+    os.chmod(ssh_empty, 0o700)
+
+    # 1. FIFO at vault.yaml -> resolve_signer_isolation_warn_enabled fails closed immediately
+    repo_cfg_fifo = _init_vault(tmp_path / "vault-cfg-fifo")
+    repo_cfg_fifo.config_path.unlink()
+    os.mkfifo(repo_cfg_fifo.config_path)
+    t0 = time.monotonic()
+    with pytest.raises(StagingError):
+        resolve_signer_isolation_warn_enabled(repo_cfg_fifo.root)
+    assert time.monotonic() - t0 < 1.0
+
+    # 2. FIFO at allowed_signers -> resolve_review_allowed_signers & audit_signer_key_isolation fail
+    trust_fifo = tmp_path / "trust-fifo"
+    trust_fifo.mkdir(mode=0o700)
+    os.chmod(trust_fifo, 0o700)
+    signers_fifo = trust_fifo / "allowed_signers"
+    os.mkfifo(signers_fifo)
+    repo_signers_fifo = _init_vault(tmp_path / "vault-signers-fifo")
+    _set_review_config(repo_signers_fifo, allowed_signers=signers_fifo)
+
+    t0 = time.monotonic()
+    with pytest.raises(StagingError):
+        resolve_review_allowed_signers(repo_signers_fifo.root)
+    assert time.monotonic() - t0 < 1.0
+
+    t0 = time.monotonic()
+    with pytest.raises(StagingError):
+        audit_signer_key_isolation(
+            repo_signers_fifo.root, ssh_dir=ssh_empty, check_ssh_agent=False
+        )
+    assert time.monotonic() - t0 < 1.0
+
+    # 3. FIFOs at candidate_key_paths and inside allowed_signers.parent / ssh_dir are ignored
+    _priv, _pub, pub_line = _generate_ssh_keypair(tmp_path / "ephemeral-fifo" / "signer")
+    shutil.rmtree(tmp_path / "ephemeral-fifo")
+    clean_trust = tmp_path / "trust-clean-fifo"
+    clean_trust.mkdir(mode=0o700)
+    os.chmod(clean_trust, 0o700)
+    clean_signers = _write_allowed_signers(
+        clean_trust / "allowed_signers", f"operator-leo {pub_line}\n", mode=0o600
+    )
+    os.mkfifo(clean_trust / "coloc_fifo")
+
+    ssh_fifo_dir = tmp_path / "ssh-fifo"
+    ssh_fifo_dir.mkdir(mode=0o700)
+    os.chmod(ssh_fifo_dir, 0o700)
+    os.mkfifo(ssh_fifo_dir / "pub_fifo.pub")
+    matched_pub = ssh_fifo_dir / "matched_fifo.pub"
+    matched_pub.write_text(f"{pub_line}\n", encoding="utf-8")
+    os.chmod(matched_pub, 0o600)
+    os.mkfifo(ssh_fifo_dir / "matched_fifo")
+
+    cand_fifo_dir = tmp_path / "cand-fifo-dir"
+    cand_fifo_dir.mkdir(mode=0o700)
+    os.chmod(cand_fifo_dir, 0o700)
+    cand_fifo = cand_fifo_dir / "id_ed25519_fifo"
+    os.mkfifo(cand_fifo)
+
+    repo_clean = _init_vault(tmp_path / "vault-fifo-ignored")
+    _set_review_config(repo_clean, allowed_signers=clean_signers)
+
+    t0 = time.monotonic()
+    fifo_report = audit_signer_key_isolation(
+        repo_clean.root,
+        ssh_dir=ssh_fifo_dir,
+        candidate_key_paths=[cand_fifo],
+        check_ssh_agent=False,
+    )
+    assert time.monotonic() - t0 < 1.0
+    assert fifo_report["schema"] == "signer-isolation-audit/1"
+    assert fifo_report["ok"] is True
+    assert fifo_report["warnings"] == []
+    assert fifo_report["details"]["inspected_key_files"] == 0
+
+
+def test_audit_signer_key_isolation_rejects_grandparent_symlinks_and_dotdot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _isolate_env(monkeypatch, tmp_path)
+    ssh_empty = tmp_path / "ssh-empty"
+    ssh_empty.mkdir(mode=0o700)
+    os.chmod(ssh_empty, 0o700)
+
+    outside_dir = tmp_path / "outside"
+    outside_sub = outside_dir / "sub"
+    outside_sub.mkdir(parents=True, mode=0o700)
+    os.chmod(outside_dir, 0o700)
+    os.chmod(outside_sub, 0o700)
+    outside_priv, _outside_pub, pub_line = _generate_ssh_keypair(outside_sub / "id_ed25519")
+    os.chmod(outside_priv, 0o600)
+
+    trust_dir = tmp_path / "trust-gp-dotdot"
+    trust_dir.mkdir(mode=0o700)
+    os.chmod(trust_dir, 0o700)
+    signers = _write_allowed_signers(
+        trust_dir / "allowed_signers", f"operator-leo {pub_line}\n", mode=0o600
+    )
+    repo = _init_vault(tmp_path / "vault-gp-dotdot")
+    _set_review_config(repo, allowed_signers=signers)
+
+    # Sanity check: real direct path does trigger unencrypted readable warning
+    direct = _audit_isolation(
+        repo.root,
+        ssh_dir=outside_sub,
+        candidate_key_paths=[outside_priv],
+        check_ssh_agent=False,
+    )
+    assert direct["ok"] is False
+    assert "signer_unencrypted_private_key_readable" in _warning_codes(direct)
+
+    # 1. Grandparent symlink gp_sym -> outside_dir
+    gp_sym = tmp_path / "gp_sym"
+    gp_sym.symlink_to(outside_dir)
+    gp_ssh_dir = gp_sym / "sub"
+    gp_key_path = gp_ssh_dir / "id_ed25519"
+    assert not gp_ssh_dir.is_symlink()
+    assert not gp_key_path.parent.is_symlink()
+    assert gp_key_path.exists()
+
+    gp_cases: tuple[tuple[Path, list[Path] | None], ...] = (
+        (ssh_empty, [gp_key_path]),
+        (gp_ssh_dir, None),
+        (gp_ssh_dir, [gp_key_path]),
+    )
+    for test_ssh_dir, test_cand_paths in gp_cases:
+        gp_report = _audit_isolation(
+            repo.root,
+            ssh_dir=test_ssh_dir,
+            candidate_key_paths=test_cand_paths,
+            check_ssh_agent=False,
+        )
+        assert gp_report["schema"] == "signer-isolation-audit/1"
+        assert gp_report["ok"] is True
+        assert gp_report["warnings"] == []
+        assert gp_report["details"]["inspected_key_files"] == 0
+
+    # 2. Traversal via '..' after a symlink: holder/link/../outside/sub/id_ed25519
+    other_dir = tmp_path / "other"
+    other_dir.mkdir(mode=0o700)
+    os.chmod(other_dir, 0o700)
+    holder = tmp_path / "holder"
+    holder.mkdir(mode=0o700)
+    os.chmod(holder, 0o700)
+    (holder / "link").symlink_to(other_dir)
+
+    dd_ssh_dir = holder / "link" / ".." / "outside" / "sub"
+    dd_key_path = dd_ssh_dir / "id_ed25519"
+    assert dd_key_path.exists()
+
+    dd_cases: tuple[tuple[Path, list[Path] | None], ...] = (
+        (ssh_empty, [dd_key_path]),
+        (dd_ssh_dir, None),
+        (dd_ssh_dir, [dd_key_path]),
+    )
+    for test_ssh_dir, test_cand_paths in dd_cases:
+        dd_report = _audit_isolation(
+            repo.root,
+            ssh_dir=test_ssh_dir,
+            candidate_key_paths=test_cand_paths,
+            check_ssh_agent=False,
+        )
+        assert dd_report["schema"] == "signer-isolation-audit/1"
+        assert dd_report["ok"] is True
+        assert dd_report["warnings"] == []
+        assert dd_report["details"]["inspected_key_files"] == 0
+
+
+def test_audit_signer_key_isolation_unknown_tilde_and_quoted_options(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _isolate_env(monkeypatch, tmp_path)
+    ssh_empty = tmp_path / "ssh-empty"
+    ssh_empty.mkdir(mode=0o700)
+    os.chmod(ssh_empty, 0o700)
+
+    sk_pub = _synthetic_sk_pubkey_line(label="quoted-opt-sk")
+    trust_dir = tmp_path / "trust-tilde-quoted"
+    trust_dir.mkdir(mode=0o700)
+    os.chmod(trust_dir, 0o700)
+    signers = _write_allowed_signers(
+        trust_dir / "allowed_signers",
+        f'operator-leo namespaces="foo,no-touch-required" {sk_pub}\n',
+        mode=0o600,
+    )
+    repo = _init_vault(tmp_path / "vault-tilde-quoted")
+    _set_review_config(repo, allowed_signers=signers)
+
+    tilde_report = _audit_isolation(
+        repo.root,
+        ssh_dir=ssh_empty,
+        candidate_key_paths=["~nonexistent_user_check_999/k"],
+        check_ssh_agent=False,
+    )
+    assert tilde_report["schema"] == "signer-isolation-audit/1"
+    assert tilde_report["ok"] is True
+    assert tilde_report["warnings"] == []
+    assert "signer_sk_no_touch_required" not in _warning_codes(tilde_report)
+
+    _write_allowed_signers(
+        signers,
+        f'operator-leo namespaces="foo",no-touch-required {sk_pub}\n',
+        mode=0o600,
+    )
+    unquoted_report = _audit_isolation(
+        repo.root,
+        ssh_dir=ssh_empty,
+        check_ssh_agent=False,
+    )
+    assert unquoted_report["schema"] == "signer-isolation-audit/1"
+    assert unquoted_report["ok"] is False
+    assert "signer_sk_no_touch_required" in _warning_codes(unquoted_report)
+
