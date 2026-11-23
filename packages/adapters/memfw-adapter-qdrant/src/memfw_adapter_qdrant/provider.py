@@ -58,9 +58,10 @@ import os
 import re
 import threading
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
+from importlib import import_module
 from pathlib import Path
 from typing import Any, Final
 from urllib.parse import urlsplit
@@ -108,6 +109,7 @@ KNOWN: Final = frozenset(
     {
         "vault",
         "embedder",
+        "tombstones",
         "url",
         "collection",
         "api_key_env",
@@ -234,16 +236,43 @@ def server_supported(version: Any) -> bool:
     )
 
 
+TOMBSTONE_REASONS: Final = frozenset({"deleted", "forgotten", "private", "retired"})
+
+
+def _checked_tombstones(values: Iterable[Any] | None) -> tuple[Any, ...]:
+    Tombstone = import_module("memfw_catalog_contract").Tombstone
+    checked = []
+    for value in values or ():
+        try:
+            stone = value if isinstance(value, Tombstone) else Tombstone(**dict(value))
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"invalid tombstone: {exc}") from exc
+        if stone.reason not in TOMBSTONE_REASONS:
+            allowed = ", ".join(sorted(TOMBSTONE_REASONS))
+            raise ValueError(f"tombstone reason must be one of: {allowed}")
+        if not str(stone.ref).startswith("mem:"):
+            raise ValueError("tombstone ref must be a memory ref")
+        checked.append(stone)
+    return tuple(checked)
+
+
 class QdrantProvider:
     """Semantic recall from Qdrant over the memories ``sync`` wrote there."""
 
     lexical = False
 
-    def __init__(self, settings: Settings, *, embedder: Any = None) -> None:
+    def __init__(
+        self,
+        settings: Settings,
+        *,
+        embedder: Any = None,
+        tombstones: Iterable[Any] | None = None,
+    ) -> None:
         self.settings = settings
         self.name = settings.name
         self.root = settings.vault
         self.embedder = embedder
+        self.tombstones = _checked_tombstones(tombstones)
         self.vault_key = points_key(self.root, settings.vault_id)
         self.projection_version = ""
         key = os.environ.get(settings.api_key_env) if settings.api_key_env else None
@@ -399,7 +428,11 @@ def factory(settings: Mapping[str, Any] | None = None) -> QdrantProvider:
             timeout=checked.embedding_timeout_seconds,
             batch_size=checked.embedding_batch_size,
         )
-    return QdrantProvider(checked, embedder=embedder)
+    return QdrantProvider(
+        checked,
+        embedder=embedder,
+        tombstones=values.get("tombstones"),
+    )
 
 
 SPEC = AdapterSpec(

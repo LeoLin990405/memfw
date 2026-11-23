@@ -247,9 +247,23 @@ def sync(
     # Decide what may stay before anything is embedded or sent, and delete the
     # rest first: a failing embedder or upsert later in the run must never
     # leave a memory in Qdrant after it was removed or became unsendable.
-    sendable = list(outgoing(provider.root, settings.clearance, report.skipped))
+    tombstoned = {
+        str(stone.ref)[4:].split("@v", 1)[0]
+        for stone in provider.tombstones
+        if str(stone.ref).startswith("mem:")
+    }
+    candidates = list(outgoing(provider.root, settings.clearance, report.skipped))
+    sendable = []
+    for item in candidates:
+        if item.memory_id in tombstoned:
+            report.skipped["tombstone"] = report.skipped.get("tombstone", 0) + 1
+        else:
+            sendable.append(item)
     keep = {point_id(provider.vault_key, item.memory_id) for item in sendable}
-    stale = sorted(set(existing) - keep)
+    tombstone_points = {point_id(provider.vault_key, memory_id) for memory_id in tombstoned}
+    # Tombstones are deleted even when the object remains in the vault. They are
+    # also excluded above, so no later failure or retry can add the point back.
+    stale = sorted((set(existing) - keep) | tombstone_points)
     for start in range(0, len(stale), UPSERT_BATCH * 4):
         chunk = stale[start : start + UPSERT_BATCH * 4]
         client.call(

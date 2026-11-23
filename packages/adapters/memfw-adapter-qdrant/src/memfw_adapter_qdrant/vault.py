@@ -12,10 +12,12 @@ clearance (``public``/``shared``, never ``local-private``) are sent.
 from __future__ import annotations
 
 import hashlib
+import os
 import re
 import uuid
 from collections.abc import Iterator
 from dataclasses import dataclass
+from importlib import import_module
 from pathlib import Path
 from typing import Any
 
@@ -118,25 +120,67 @@ class Outgoing:
     sha: str
 
 
+def _catalog_admit_enabled() -> bool:
+    """The catalog contract is an explicit rollout, never a default behavior change."""
+
+    return os.environ.get("MEMFW_CATALOG_ADMIT_QDRANT") == "1"
+
+
+def _catalog_profile(contract: Any, clearance: frozenset[str]) -> Any:
+    # Projection/build deliberately uses skip_privacy, not resolve-time clearance.
+    return contract.AdmissionProfile(
+        name="projection",
+        stage="build",
+        off_host=True,
+        skip_privacy=tuple(sorted(REMOTE_CLEARANCE - clearance)),
+    )
+
+
+def _catalog_record(
+    contract: Any, memory_id: str, memory: MemoryFile, tenant: str, level: str
+) -> Any:
+    return contract.ObjectRecord(
+        ref=f"mem:{memory_id}",
+        kind="memory",
+        tenant=tenant,
+        privacy=level,
+        lifecycle=memory.text("lifecycle") or "active",
+        tier=memory.text("tier") or "hot",
+        is_stub=memory.text("is_stub").strip().lower() in {"1", "true", "yes"},
+        join_status="ok",
+        tags=tuple(memory.tags()),
+    )
+
+
 def outgoing(vault: Path, clearance: frozenset[str], skipped: dict[str, int]) -> Iterator[Outgoing]:
     """The memories ``clearance`` admits, in id order; counts the rest in ``skipped``.
 
     ``clearance`` must be within ``public``/``shared``: anything wider raises,
-    so no caller can widen what leaves the machine.
+    so no caller can widen what leaves the machine. The opt-in catalog path uses
+    the projection/build/off-host contract; the legacy predicate stays unchanged.
     """
 
     if not clearance or not clearance <= REMOTE_CLEARANCE:
         raise ValueError("only public and shared memories are ever sent")
+    contract = import_module("memfw_catalog_contract") if _catalog_admit_enabled() else None
+    profile = _catalog_profile(contract, clearance) if contract is not None else None
     legacy = legacy_privacy(vault)
     for memory_id, memory in iter_memories(vault):
         if memory is None:
             skipped["unreadable"] = skipped.get("unreadable", 0) + 1
             continue
         level = privacy_level(memory, legacy)
-        if level == "local-private" or not admits(clearance, level):
+        tenant = memory.text("tenant")
+        if profile is not None:
+            record = _catalog_record(contract, memory_id, memory, tenant, level)
+            verdict = contract.admit(record, profile)
+            if not verdict.kept:
+                reason = verdict.reason or "missing_meta"
+                skipped[reason] = skipped.get(reason, 0) + 1
+                continue
+        elif level == "local-private" or not admits(clearance, level):
             skipped["privacy"] = skipped.get("privacy", 0) + 1
             continue
-        tenant = memory.text("tenant")
         text = f"{memory.text('title')}\n{memory.body}"
         digest = hashlib.sha256(f"{tenant}\0{text}".encode()).hexdigest()[:32]
         yield Outgoing(memory_id, tenant, text, digest)
