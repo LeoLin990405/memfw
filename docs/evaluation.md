@@ -344,3 +344,35 @@ Qdrant is not contacted. An arm with `"qdrant": true` records
 `qdrant_unavailable` and still returns whatever the other switches produced.
 bm25s is used only when that package imports. There is no external reranker;
 the rerank segment is 0.
+
+## Kernel baseline (`eval-baseline-v1`)
+
+`--backend kernel` keeps the same arms, rotation, exact McNemar and scores,
+and retrieves through `RecallKernel`. The default remains the lexical backend
+above. The kernel memory channel is `SimpleFtsProvider` on
+`memfw_boundary_fts`. The simple extension is declined, so the index is
+unicode61 plus the installed jieba cut on every machine.
+
+Qdrant in this backend is an in-process hashed bag of words. It does not open
+a socket and it does not read a service address. Its `embed_fingerprint` is
+`hashed-bow-v1`. That is not a semantic embedding. bm25s is in-process too.
+If it cannot be imported, the arm records `bm25s_unavailable` and keeps the
+other channels. Multihop searches the canonical phrase from `aliases.json`
+once more and places those hits ahead of the original query. Fusion (`fill`
+or `rrf`) still happens in the tool, after each channel returns.
+
+```sh
+python -m eval.tool run \
+  --backend kernel \
+  --bank eval/banks/public-v1 \
+  --arms eval/tool/baseline-arms.json \
+  --split dev \
+  --out eval-results/baseline-public-v1
+```
+
+The manifest schema is `eval-baseline-v1`. It adds `git_branch`, `git_commit`,
+and each adapter's `projection_version`. Timing segments report p50 and p90.
+`remember_correct` is the rate over stale, conflict and superseded questions,
+also split by those three categories when a category has at least one
+question. A private bank is the same command with a different `--bank`
+directory. Do not copy its question text into this document or into a commit.

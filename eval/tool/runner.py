@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import time
 from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
@@ -22,8 +23,12 @@ _SOURCES = (
     ("notes", "gt_notes"),
     ("conversations", "gt_conversations"),
 )
-_TEMPORAL = frozenset({"stale", "conflict", "superseded"})
+_TEMPORAL = ("stale", "conflict", "superseded")
+_TEMPORAL_SET = frozenset(_TEMPORAL)
 _SEGMENTS = ("encode", "retrieve", "fuse", "rerank", "total")
+_SCHEMAS = frozenset({"eval-tool-v1", "eval-baseline-v1"})
+_COMMIT = re.compile(r"[0-9a-f]{40}")
+_BRANCH = re.compile(r"[A-Za-z0-9._/-]{1,80}")
 
 
 def fit_arm_weights(
@@ -84,9 +89,7 @@ def run_questions(
             fuse_ms = _ms(retrieve_done, fused_done)
             rerank_ms = _ms(fused_done, rerank_done)
             record = _score_one(question, fused, k)
-            record["reasons"] = [
-                channel["reason"] for channel in channels if channel.get("reason")
-            ]
+            record["reasons"] = [channel["reason"] for channel in channels if channel.get("reason")]
             record["timing_ms"] = {
                 "encode": encode_ms,
                 "retrieve": retrieve_ms,
@@ -97,7 +100,15 @@ def run_questions(
             per_arm[name].append(record)
             items.append({"id": question["id"], "arm": name, **_public_item(record)})
 
-    summary = _summary(chosen, normalised, per_arm, split=split, k=k, bank_version=bank_version)
+    summary = _summary(
+        chosen,
+        normalised,
+        per_arm,
+        split=split,
+        k=k,
+        bank_version=bank_version,
+        schema=_schema_of(backend),
+    )
     if results_dir is not None:
         _write_results(
             Path(results_dir),
@@ -122,12 +133,12 @@ def _score_one(
         *question["gt_notes"],
         *question["gt_conversations"],
     ]
-    scored: dict[str, Any] = {"hit": {}}
+    scored: dict[str, Any] = {"hit": {}, "category": question["category"]}
     for source, field in _SOURCES:
         gold = current if field is None else list(question[field])
         value = hit_at_k(ids, gold, k)
         scored["hit"][source] = None if value is None else int(value)
-    if question["category"] in _TEMPORAL:
+    if question["category"] in _TEMPORAL_SET:
         judged = score_remember(question, hits, k=k)
         scored["remember_correct"] = int(judged["remember_correct"])
     else:
@@ -153,6 +164,7 @@ def _summary(
     split: str,
     k: int,
     bank_version: str,
+    schema: str,
 ) -> dict[str, Any]:
     arm_reports = {arm["name"]: _arm_report(per_arm[arm["name"]]) for arm in arms}
     pairs: list[dict[str, Any]] = []
@@ -161,7 +173,7 @@ def _summary(
         for arm in arms[1:]:
             pairs.extend(_pairs(arm["name"], baseline, per_arm[arm["name"]], per_arm[baseline]))
     return {
-        "schema": "eval-tool-v1",
+        "schema": schema,
         "bank_version": bank_version,
         "split": split,
         "k": k,
@@ -179,6 +191,7 @@ def _arm_report(rows: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
         segment: {
             "n": len(rows),
             "p50": percentile([float(row["timing_ms"][segment]) for row in rows], 50),
+            "p90": percentile([float(row["timing_ms"][segment]) for row in rows], 90),
         }
         for segment in _SEGMENTS
         if rows
@@ -197,6 +210,7 @@ def _arm_report(rows: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
         "n": len(rows),
         "hit_at_10": (sum(overall_values) / len(overall_values)) if overall_values else None,
         "by_source": by_source,
+        "remember_correct": _remember(rows),
         "degraded": {"count": sum(reasons.values()), "reasons": dict(reasons)},
         "timing_ms": timing,
     }
@@ -279,13 +293,14 @@ def _write_results(
     root.mkdir(parents=True, exist_ok=True)
     adapters = list(backend.adapters()) if hasattr(backend, "adapters") else []
     manifest = {
-        "schema": "eval-tool-v1",
+        "schema": summary["schema"],
         "bank_version": bank_version,
         "questions_sha256": questions_sha256,
         "memfw_version": _memfw_version(),
         "adapters": adapters,
-        "arms": arms,
+        "arms": list(arms),
     }
+    manifest.update(_provenance(backend))
     (root / "manifest.json").write_text(
         json.dumps(manifest, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
         encoding="utf-8",
@@ -311,6 +326,58 @@ def _selected(question_id: str, split: str) -> bool:
 
 def _ms(started: float, finished: float) -> float:
     return max(0.0, (finished - started) * 1000.0)
+
+
+def _remember(rows: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    """Rate of remember-correct over stale, conflict, and superseded questions."""
+
+    by_category: dict[str, dict[str, Any]] = {}
+    total_n = 0
+    total_hits = 0
+    for name in _TEMPORAL:
+        values = [
+            int(row["remember_correct"])
+            for row in rows
+            if row.get("category") == name and row["remember_correct"] is not None
+        ]
+        if not values:
+            continue
+        hits = sum(values)
+        total_n += len(values)
+        total_hits += hits
+        by_category[name] = {"n": len(values), "rate": hits / len(values)}
+    report: dict[str, Any] = {"n": total_n, "by_category": by_category}
+    if total_n:
+        report["rate"] = total_hits / total_n
+    return report
+
+
+def _schema_of(backend: Any) -> str:
+    method = getattr(backend, "result_schema", None)
+    if not callable(method):
+        return "eval-tool-v1"
+    name = method()
+    if name not in _SCHEMAS:
+        raise ValueError("schema")
+    return str(name)
+
+
+def _provenance(backend: Any) -> dict[str, str]:
+    method = getattr(backend, "provenance", None)
+    if not callable(method):
+        return {}
+    raw = method()
+    if not isinstance(raw, dict) or set(raw) - {"git_branch", "git_commit"}:
+        raise ValueError("provenance")
+    branch = raw.get("git_branch", "")
+    commit = raw.get("git_commit", "")
+    if not isinstance(branch, str) or not isinstance(commit, str):
+        raise ValueError("provenance")
+    if branch and _BRANCH.fullmatch(branch) is None:
+        raise ValueError("provenance")
+    if commit and _COMMIT.fullmatch(commit) is None:
+        raise ValueError("provenance")
+    return {"git_branch": branch, "git_commit": commit}
 
 
 def _memfw_version() -> str:

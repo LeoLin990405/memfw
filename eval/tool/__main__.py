@@ -8,6 +8,7 @@ import sys
 from pathlib import Path
 
 from eval.banks.load import load_bank
+from eval.tool.kernel import KernelIndex
 from eval.tool.lexical import LexicalIndex
 from eval.tool.runner import run_questions
 
@@ -17,6 +18,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("command", choices=("run",))
     parser.add_argument("--bank", type=Path, required=True)
     parser.add_argument("--arms", type=Path, required=True)
+    parser.add_argument("--backend", choices=("lexical", "kernel"), default="lexical")
     parser.add_argument("--split", default="dev")
     parser.add_argument("--k", type=int, default=10)
     parser.add_argument("--out", type=Path, required=True)
@@ -27,7 +29,7 @@ def main(argv: list[str] | None = None) -> int:
         summary = run_questions(
             bank.questions,
             arms,
-            LexicalIndex(args.bank),
+            KernelIndex(args.bank) if args.backend == "kernel" else LexicalIndex(args.bank),
             split=args.split,
             k=args.k,
             results_dir=args.out,
