@@ -427,7 +427,7 @@ def lifecycle_source_from_config(config: Mapping[str, Any], root: Path | str) ->
     return path if path.is_absolute() else Path(root) / path
 
 
-def load_lifecycle(root: Path | str, source: Path | str | None = None) -> Lifecycle:
+def _legacy_load_lifecycle(root: Path | str, source: Path | str | None = None) -> Lifecycle:
     """The lifecycle meta-index: ``source``, else ``<root>/status/memory-meta-index.json``.
 
     The one reader for every caller (recall's ``VaultIdResolver``, the
@@ -465,6 +465,8 @@ def load_lifecycle(root: Path | str, source: Path | str | None = None) -> Lifecy
         return Lifecycle(meta=_cached_meta_index(path, info))
     except (OSError, ProjectionError):
         return Lifecycle(unreadable=True)
+
+load_lifecycle = _legacy_load_lifecycle
 
 
 # ----------------------------------------------------------------------------- join
@@ -515,7 +517,7 @@ def join_meta(memory_id: str, tags: Sequence[str], meta: MetaIndex | None) -> Jo
     return JoinResult("ok", rel, item, "ok")
 
 
-def tag_privacy_class(tags: Iterable[str]) -> PrivacyClass:
+def _legacy_tag_privacy_class(tags: Iterable[str]) -> PrivacyClass:
     """Privacy from vault ``sensitivity:*`` tags (fail closed).
 
     No tag → ``none``; only ``sensitivity:private`` (any case) → ``local-private``;
@@ -533,8 +535,10 @@ def tag_privacy_class(tags: Iterable[str]) -> PrivacyClass:
         return "local-private"
     return "unknown"
 
+tag_privacy_class = _legacy_tag_privacy_class
 
-def classify_privacy(
+
+def _legacy_classify_privacy(
     raw: Any, *, tagged_private: bool = False, tag_class: PrivacyClass | None = None
 ) -> tuple[PrivacyClass, bool]:
     """Return ``(privacy_class, source_mismatch)``; disagreement takes the stricter.
@@ -555,6 +559,8 @@ def classify_privacy(
     if _PRIVACY_STRICTNESS[tag_class] > _PRIVACY_STRICTNESS[meta_class]:
         return tag_class, mismatch
     return meta_class, mismatch
+
+classify_privacy = _legacy_classify_privacy
 
 
 def hit_to_id(hit: str) -> str | None:
@@ -708,7 +714,7 @@ def latest_change(entries: Iterable[VaultEntry]) -> tuple[datetime | None, bool]
     return latest, complete
 
 
-def lifecycle_source_state(
+def _legacy_lifecycle_source_state(
     meta: MetaIndex | None,
     latest_change: datetime | None,
     max_lag_seconds: int,
@@ -731,6 +737,8 @@ def lifecycle_source_state(
         return "ok", 0
     lag = max(0, int((latest_change - generated).total_seconds()))
     return ("stale" if lag > max_lag_seconds else "ok"), lag
+
+lifecycle_source_state = _legacy_lifecycle_source_state
 
 
 # -------------------------------------------------------------------- joined record
@@ -758,11 +766,13 @@ def label_tags(tags: Iterable[str]) -> list[str]:
     ]
 
 
-def is_change_event(document: MemoryDocument, policy: ProjectionPolicy) -> bool:
+def _legacy_is_change_event(document: MemoryDocument, policy: ProjectionPolicy) -> bool:
     marker = policy.change_event_marker
     return document.type == marker.type or any(
         tag.startswith(marker.tag_prefix) for tag in document.tags
     )
+
+is_change_event = _legacy_is_change_event
 
 
 def joined_record(
@@ -995,7 +1005,7 @@ def _catalog_object_record(
     )
 
 
-def _skip_reason(
+def _legacy__skip_reason(
     document: MemoryDocument, record: Mapping[str, Any], policy: ProjectionPolicy
 ) -> str | None:
     """First matching exclusion, in a fixed order; ``None`` = project it."""
@@ -1019,6 +1029,8 @@ def _skip_reason(
         ),
     )
     return verdict.reason
+
+_skip_reason = _legacy__skip_reason
 
 
 def _legacy_skip_reason(
@@ -1089,6 +1101,50 @@ def _write_private(path: Path, data: bytes) -> None:
         os.fsync(stream.fileno())
 
 
+def _qmd_projection_registration(
+    *,
+    authority_head: str,
+    projection_sha256: str,
+    counts: Mapping[str, Any],
+    lifecycle_status: str,
+    validate: bool,
+) -> tuple[Path, dict[str, Any]] | None:
+    """Prepare opt-in QMD registration, optionally checking before generation swap."""
+
+    if not os.environ.get("MEMFW_CATALOG_DB"):
+        return None
+    from memfw_catalog.registration import configured_catalog_database, validate_projection_counts
+
+    database = configured_catalog_database()
+    if database is None:
+        return None
+    registration_counts = {
+        "admitted": counts["projected"],
+        "skipped": counts["skipped"],
+    }
+    if validate:
+        validate_projection_counts(
+            database, kind_set=("memory", "event"), counts=registration_counts
+        )
+    return database, {
+        "name": "qmd",
+        "kind_set": ("memory", "event"),
+        "authority_head": authority_head,
+        "embedder_fingerprint": projection_sha256,
+        "counts": registration_counts,
+        "status": "ok" if lifecycle_status == "ok" else "stale",
+    }
+
+
+def _record_qmd_projection(registration: tuple[Path, dict[str, Any]] | None) -> None:
+    if registration is None:
+        return
+    from memfw_catalog.registration import record_projection
+
+    database, arguments = registration
+    record_projection(database, **arguments)
+
+
 def export_projection(
     root: Path,
     out: Path,
@@ -1137,6 +1193,14 @@ def export_projection(
         and previous_manifest.get("lifecycle_source_status") == status
         and previous_catalog_admit == catalog_admit
     ):
+        registration = _qmd_projection_registration(
+            authority_head=head,
+            projection_sha256=str(previous_manifest["projection_sha256"]),
+            counts=previous_manifest["counts"],
+            lifecycle_status=status,
+            validate=False,
+        )
+        _record_qmd_projection(registration)
         return {
             "schema": EXPORT_SCHEMA,
             "status": "no_change_fast_path",
@@ -1302,6 +1366,13 @@ def export_projection(
         "previous_manifest_sha256": previous_sha,
     }
     manifest_bytes = (json.dumps(manifest, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+    registration = _qmd_projection_registration(
+        authority_head=head,
+        projection_sha256=projection_sha,
+        counts=counts,
+        lifecycle_status=status,
+        validate=True,
+    )
 
     _make_private_dirs(out)
     final = out / tree_name
@@ -1328,6 +1399,7 @@ def export_projection(
     finally:
         if staging.exists():
             shutil.rmtree(staging, ignore_errors=True)
+    _record_qmd_projection(registration)
     return {
         "schema": EXPORT_SCHEMA,
         "status": "exported",
@@ -1553,7 +1625,7 @@ def _expiry(record: Mapping[str, Any]) -> tuple[datetime | None, bool]:
     return (min(stamps) if stamps else None), False
 
 
-def filter_decision(
+def _legacy_filter_decision(
     record: Mapping[str, Any], settings: FilterSettings
 ) -> tuple[str | None, list[str]]:
     """``(drop_counter, labels)`` for one resolved document (§5.4); ``None`` = keep.
@@ -1578,6 +1650,8 @@ def filter_decision(
         ),
     )
     return verdict.reason, list(verdict.labels)
+
+filter_decision = _legacy_filter_decision
 
 
 def _legacy_filter_decision(
