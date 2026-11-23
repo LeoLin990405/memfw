@@ -289,6 +289,85 @@ class ObsidianProjector:
         return ObsidianResult(manifest, *result)
 
     def _select(self, root: Path) -> tuple[dict[str, _Entry], dict[str, int]]:
+        if os.environ.get("MEMFW_CATALOG_ADMIT_OBSIDIAN") != "1":
+            return self._select_legacy(root)
+
+        from memfw_catalog_contract import AdmissionProfile, ObjectRecord, admit
+
+        skipped = {"unreadable": 0, "tenant": 0, "privacy": 0}
+        entries: dict[str, _Entry] = {}
+        legacy = vault_legacy_privacy(root)
+        skip_privacy = tuple(
+            level for level in (*CLEARANCE_LEVELS, "unknown") if level not in self.clearance
+        )
+        profile = AdmissionProfile(
+            name="projection",
+            stage="build",
+            tenant=self.tenant,
+            clearance=self.clearance,
+            include_change_events=True,
+            exclude_stubbed=False,
+            exclude_tiers=(),
+            exclude_lifecycle=(),
+            skip_privacy=skip_privacy,
+            off_host=False,
+        )
+        for memory_id, memory in iter_memories(root):
+            document = _parse(memory_id, memory)
+            if memory is None or document is None:
+                skipped["unreadable"] += 1
+                continue
+            if document.tenant != self.tenant:
+                skipped["tenant"] += 1
+                continue
+            level = privacy_level(document, memory, legacy)
+            change_event = document.type == "change-event" or any(
+                tag.startswith("fleet_path:feedback-change-event-") for tag in document.tags
+            )
+            obj = ObjectRecord(
+                ref=f"mem:{memory_id}",
+                kind="event" if change_event else "memory",
+                content_hash=hashlib.sha256(memory.raw).hexdigest(),
+                tenant=document.tenant,
+                source=document.source,
+                privacy=level,
+                sensitivity_private=False,
+                sensitivity_class=level,
+                status=document.status,
+                lifecycle="active",
+                superseded_by=document.superseded_by,
+                valid_from=document.valid_from,
+                valid_to=document.valid_to,
+                valid_until=None,
+                created_at=document.created_at,
+                tier=document.tier.value,
+                is_stub=document.is_stub,
+                layer=document.layer.value,
+                version=document.version,
+                lifecycle_join="ok",
+                meta_valid_to=None,
+                join_status="ok",
+                tags=tuple(document.tags),
+                type=document.type,
+                epistemic=document.epistemic,
+                causal=document.causal,
+                tombstone=None,
+            )
+            verdict = admit(obj, profile)
+            if verdict.reason is not None:
+                skipped[verdict.reason] = skipped.get(verdict.reason, 0) + 1
+                continue
+            folder = QUESTIONS if document.type == OPEN_QUESTION_TYPE else MEMORIES
+            entries[memory_id] = _Entry(document, level, f"{folder}/{memory_id}")
+        for memory_id, entry in entries.items():
+            successor = entry.document.superseded_by
+            if successor and successor in entries and successor != memory_id:
+                entries[successor].supersedes.append(memory_id)
+        return entries, skipped
+
+    def _select_legacy(self, root: Path) -> tuple[dict[str, _Entry], dict[str, int]]:
+        """The pre-catalog selection path, retained for opt-in comparisons."""
+
         skipped = {"unreadable": 0, "tenant": 0, "privacy": 0}
         entries: dict[str, _Entry] = {}
         legacy = vault_legacy_privacy(root)
