@@ -7,6 +7,7 @@ a disposable projection, rebuilt from that directory and never written back.
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
 import time
 from collections.abc import Callable, Mapping
@@ -221,6 +222,21 @@ class MemoryHybridRetriever:
         include_history: bool,
         as_of: datetime | None,
     ) -> bool:
+        if os.environ.get("MEMFW_CATALOG_ADMIT_HYBRID") == "1":
+            from memfw_catalog_contract import admit
+
+            from .catalog_admit import compat_profile, object_record_from_document
+
+            verdict = admit(
+                object_record_from_document(document),
+                compat_profile(
+                    tenant=document.tenant,
+                    clearance=frozenset({"none", "local-private"}),
+                    as_of=as_of,
+                    include_history=include_history,
+                ),
+            )
+            return verdict.kept
         if include_history:
             return True
         if as_of is not None:
