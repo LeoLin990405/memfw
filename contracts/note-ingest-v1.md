@@ -4,7 +4,7 @@
 
 本契约定义 **M8 知识库（notes）入库基础闭环** 的两部分能力：
 1. **确定性、不可模糊的笔记路径映射（`memfw.notes.path_map` + `notes_get` 接入）**：当查询/召回返回经 QMD `handelize` 规范化后的路径时，在严格区分大小写与唯一性约束下映射回真实 Markdown 文件；冲突或异常一律 fail closed，绝不猜文件或做模糊搜索；
-2. **只读统一分块演练（`memfw.retrieval.note_chunk_dry_run` + CLI）**：基于 [note-chunking-v1.md](file:///Users/leo/conductor-wt/inbox/contracts/note-chunking-v1.md)（`memfw.retrieval.note_chunks.chunk_note`）在不改写索引、不吐出任何正文/标题/路径的前提下统计目录分块分布、导出输入数与固定原因码；真实个人笔记目录演练留待本地执行。
+2. **只读统一分块演练（`memfw.retrieval.note_chunk_dry_run` + CLI）**：基于 `note-chunking-v1.md` 契约（`memfw.retrieval.note_chunks.chunk_note`）在不改写索引、不吐出任何正文/标题/路径的前提下统计目录分块分布、导出输入数与固定原因码；真实个人笔记目录演练留待本地执行。
 
 ---
 
