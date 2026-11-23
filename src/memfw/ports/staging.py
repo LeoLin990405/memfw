@@ -81,6 +81,13 @@ def check_ingest_args(proposal_id: str, source: str) -> None:
         raise StagingError("source required")
 
 
+def _item_proposal_id(proposal_id: str, identifier: str) -> str:
+    if len(proposal_id) <= 80:
+        return f"{proposal_id}:{identifier}"
+    digest = hashlib.sha256(proposal_id.encode("utf-8")).hexdigest()[:12]
+    return f"{proposal_id[:67]}-{digest}:{identifier}"
+
+
 def stage_candidates(
     vault: Path,
     ingestor: str,
@@ -136,7 +143,7 @@ def stage_candidates(
     if write_gate_hook is not None and write_gate_hook.mode == "enforce":
         for identifier, _digest, _data, item in prepared:
             extra_meta = {"item_metadata": dict(item.metadata)} if item.metadata else None
-            item_proposal_id = f"{proposal_id[:80]}:{identifier}"
+            item_proposal_id = _item_proposal_id(proposal_id, identifier)
             write_gate_hook.check_write(
                 vault,
                 entry_path="candidates",
@@ -156,7 +163,7 @@ def stage_candidates(
         if write_gate_hook is not None and write_gate_hook.mode != "off":
             for identifier, _digest, _data, item in prepared:
                 extra_meta = {"item_metadata": dict(item.metadata)} if item.metadata else None
-                item_proposal_id = f"{proposal_id[:80]}:{identifier}"
+                item_proposal_id = _item_proposal_id(proposal_id, identifier)
                 outcome = write_gate_hook.check_write(
                     vault,
                     entry_path="candidates",

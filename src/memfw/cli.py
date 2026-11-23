@@ -2133,7 +2133,7 @@ def _check_proposal_gate(
     )
 
     mode = resolve_write_gate_mode(repository.root)
-    if dry_run and mode != "enforce":
+    if mode == "off" or (dry_run and mode != "enforce"):
         return
 
     current_doc: dict[str, Any] = {}
