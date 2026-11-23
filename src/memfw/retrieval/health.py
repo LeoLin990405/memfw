@@ -176,6 +176,9 @@ REASON_CODES: Final[Mapping[str, Reason]] = {
     "source_busy:<name>": Reason("yes", "source <name> was busy (in-flight cap) and was skipped"),
     "source_error:<name>": Reason("yes", "source <name> failed or returned invalid output"),
     "source_unavailable:<name>": Reason("yes", "source <name> reported itself unavailable"),
+    "embedder_mismatch:<name>": Reason(
+        "yes", "source <name> embedder fingerprint does not match the collection"
+    ),
     "source_skipped:<name>": Reason(
         "yes", "source <name> was not called; this is not an empty success"
     ),
@@ -385,7 +388,8 @@ def _safe_name(value: object) -> str:
 def _provider_reasons(degraded: Mapping[str, Any], adapters: Sequence[str]) -> set[str]:
     out: set[str] = set()
     for name, code in degraded.items():
-        status = _head(str(code))
+        raw = str(code)
+        status = _head(raw)
         label = _safe_name(name)
         adapter = name in adapters
         if status == "timeout":
@@ -398,6 +402,9 @@ def _provider_reasons(degraded: Mapping[str, Any], adapters: Sequence[str]) -> s
                 out.add("adapters_busy")
         elif status == "unavailable":
             out.add(f"source_unavailable:{label}")
+            detail = raw.split(":", 1)[1] if ":" in raw else ""
+            if detail == "embedder_mismatch":
+                out.add(f"embedder_mismatch:{label}")
         elif status == "skipped":
             out.add(f"source_skipped:{label}")
         else:  # error, invalid, anything new
@@ -603,7 +610,16 @@ def health_for_outcome(outcome: Any) -> dict[str, Any]:
     """
 
     labels = {
-        "degraded": {row.source: row.status for row in outcome.scope if row.status != "ok"},
+        "degraded": {
+            row.source: (
+                "unavailable:embedder_mismatch"
+                if row.status == "unavailable"
+                and getattr(row, "reason", "") == "embedder_mismatch"
+                else row.status
+            )
+            for row in outcome.scope
+            if row.status != "ok"
+        },
         "providers": [row.source for row in outcome.scope if row.status == "ok"],
         "resolvers_degraded": {},
         "fail_closed": False,

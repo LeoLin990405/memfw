@@ -617,7 +617,8 @@ class Coordinator:
             latency = max(0.0, slot.finished_at - began) * 1000.0
             if slot.error is not None:
                 if isinstance(slot.error, ProviderUnavailable):
-                    report = ProviderReport(name, "unavailable", "unavailable", latency)
+                    reason = _code(getattr(slot.error, "code", None), "unavailable")
+                    report = ProviderReport(name, "unavailable", reason, latency)
                 else:
                     report = ProviderReport(name, "error", "exception", latency)
                 outcomes[name] = _Outcome(report, [])

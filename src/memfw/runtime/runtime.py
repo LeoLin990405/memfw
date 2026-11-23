@@ -56,6 +56,7 @@ if TYPE_CHECKING:
     from memfw.history import TranscriptIndex
     from memfw.projection import Lifecycle
     from memfw.recall import RecallResult
+    from memfw.recall.kernel import RecallKernel
     from memfw.recall.resolve import Resolver
 
 #: Default per-provider wait in ``mode=two_stage`` (the coordinator's total
@@ -959,6 +960,69 @@ class Runtime:
         answered = set(result.labels.providers)
         seen = {name: captured[name] for name in list(captured) if name in answered}
         return RecallOutcome(result=result, observed=seen, errors=errors)
+
+    def build_recall_kernel(
+        self,
+        repository: Repository | None = None,
+        *,
+        source: str = "",
+        include_history: bool = False,
+        scope: str = "",
+        include_builtin: bool = True,
+        timer: Callable[[], float] | None = None,
+    ) -> RecallKernel:
+        """Assemble an opt-in ``RecallKernel`` with built-in and configured adapters."""
+
+        if repository is None:
+            repository = self.open_repository()
+        root = repository.root
+
+        from memfw.ports import RecallBudget
+        from memfw.recall import ProviderConfig
+        from memfw.recall.builtin import default_resolvers
+        from memfw.recall.kernel import RecallKernel
+
+        providers: list[Any]
+        configs: dict[str, Any]
+        if include_builtin:
+            providers, configs = self._two_stage_providers(
+                root,
+                source=source,
+                include_history=include_history,
+                scope=scope,
+                observe=lambda _name: None,
+            )
+        else:
+            providers, configs = [], {}
+
+        adapters = self.recall_adapters(
+            repository, taken=[str(getattr(p, "name", "")) for p in providers]
+        )
+        for adapter in adapters:
+            name = adapter.provider.name
+            if name in configs or any(getattr(p, "name", None) == name for p in providers):
+                raise RecallAdapterError("duplicate_name")
+            providers.append(adapter.provider)
+            timeout = adapter.timeout_seconds or self.provider_timeout
+            configs[name] = ProviderConfig(
+                weight=adapter.weight, budget=RecallBudget(timeout_seconds=timeout)
+            )
+
+        wiring = self.recall_wiring(repository)
+        lifecycle = self.configured_lifecycle(repository)
+        resolvers = default_resolvers(
+            root,
+            lifecycle_source=wiring.lifecycle_source,
+            schemes=self._notes_schemes(repository),
+            lifecycle=lifecycle,
+        )
+        return RecallKernel(
+            providers,
+            resolvers=resolvers,
+            timer=timer,
+            provider_configs=configs,
+            inflight=self.recall_inflight,
+        )
 
     def _filter_policy(
         self,

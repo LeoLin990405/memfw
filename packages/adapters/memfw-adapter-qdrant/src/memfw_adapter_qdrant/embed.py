@@ -46,6 +46,56 @@ TIMEOUT_ENV = "MEMFW_EMBEDDING_TIMEOUT"
 #: HTTP statuses that refuse this one input (bad, too large, unprocessable).
 REJECTING_STATUS = frozenset({400, 413, 422})
 BATCH_SIZE_ENV = "MEMFW_EMBEDDING_BATCH_SIZE"
+VERSION_ENV = "MEMFW_EMBEDDING_VERSION"
+
+
+def check_model_version(value: Any, *, what: str = "model_version") -> str:
+    """Validate an optional embedder version tag (<=64 chars, no control chars or ``|``)."""
+
+    if not isinstance(value, str):
+        raise ValueError(f"{what} must be a string")
+    if any(ord(ch) < 32 or ord(ch) == 127 or ch == "|" for ch in value):
+        raise ValueError(f"{what} must not contain control characters or '|'")
+    if len(value) > 64:
+        raise ValueError(f"{what} must be at most 64 characters")
+    return value
+
+
+def unified_embedder_fingerprint(
+    model: str,
+    version: str,
+    dimension: int,
+    query_instruction: str = "",
+    document_instruction: str = "",
+) -> str:
+    """Unified 5-field SHA-256 embedder fingerprint (64 lowercase hex characters)."""
+
+    for label, value in (
+        ("model", model),
+        ("version", version),
+        ("query_instruction", query_instruction),
+        ("document_instruction", document_instruction),
+    ):
+        if not isinstance(value, str):
+            raise ValueError(f"{label} must be a string")
+    if isinstance(dimension, bool) or not isinstance(dimension, int) or dimension <= 0:
+        raise ValueError("dimension must be a positive integer")
+    marker = f"{model}|{version}|{dimension}|{query_instruction}|{document_instruction}"
+    return hashlib.sha256(marker.encode("utf-8")).hexdigest()
+
+
+def check_embedder_fingerprint(actual: str, expected: str) -> str | None:
+    """Return ``None`` iff both fingerprints are non-empty equal strings."""
+
+    if (
+        isinstance(actual, str)
+        and isinstance(expected, str)
+        and actual
+        and expected
+        and actual == expected
+    ):
+        return None
+    return "embedder_mismatch"
 
 
 def check_timeout(value: Any, *, what: str = "embedding_timeout_seconds") -> float:
@@ -109,6 +159,7 @@ class EnvEmbedder:
         dimension: int,
         timeout: float = DEFAULT_TIMEOUT,
         batch_size: int = DEFAULT_BATCH_SIZE,
+        model_version: str = "",
     ) -> None:
         scheme = urlsplit(endpoint).scheme if isinstance(endpoint, str) else ""
         if scheme not in {"http", "https"}:
@@ -118,12 +169,16 @@ class EnvEmbedder:
         self.dimension = dimension
         self.timeout = check_timeout(timeout, what="timeout")
         self.batch_size = check_batch_size(batch_size, what="batch_size")
+        self.model_version = check_model_version(model_version, what="model_version")
 
     @property
     def fingerprint(self) -> str:
         """As ``memfw.notes.HttpEmbeddingProvider`` without instructions."""
 
-        marker = f"{self.model}|{self.dimension}||"
+        if self.model_version:
+            marker = f"{self.model}|{self.model_version}|{self.dimension}||"
+        else:
+            marker = f"{self.model}|{self.dimension}||"
         return hashlib.sha256(marker.encode("utf-8")).hexdigest()[:16]
 
     def embed(
@@ -214,12 +269,14 @@ def embedder_from_env(
     *,
     timeout: float | None = None,
     batch_size: int | None = None,
+    model_version: str | None = None,
 ) -> EnvEmbedder | None:
     """memfw's ``MEMFW_EMBEDDING_*`` settings (same defaults), or None without a URL.
 
     ``timeout`` / ``batch_size`` (the adapter options) win over
     ``MEMFW_EMBEDDING_TIMEOUT`` / ``MEMFW_EMBEDDING_BATCH_SIZE``; both fall
-    back to 30 s and 16. A bad value raises ``ValueError``.
+    back to 30 s and 16. ``model_version`` wins over ``MEMFW_EMBEDDING_VERSION``
+    when provided. A bad value raises ``ValueError``.
     """
 
     env = os.environ if environ is None else environ
@@ -232,6 +289,15 @@ def embedder_from_env(
     batch_name = "embedding_batch_size"
     if batch_size is None:
         batch_size, batch_name = _env_number(env, BATCH_SIZE_ENV, int), BATCH_SIZE_ENV
+    if model_version is None:
+        raw_version = env.get(VERSION_ENV)
+        if raw_version is None:
+            version = ""
+        else:
+            check_model_version(raw_version, what=VERSION_ENV)
+            version = raw_version.strip()
+    else:
+        version = check_model_version(model_version, what="model_version")
     return EnvEmbedder(
         endpoint,
         model=env.get("MEMFW_EMBEDDING_MODEL", "embedding-model"),
@@ -242,6 +308,7 @@ def embedder_from_env(
             if batch_size is None
             else check_batch_size(batch_size, what=batch_name)
         ),
+        model_version=version,
     )
 
 
@@ -253,12 +320,16 @@ __all__ = [
     "MAX_TIMEOUT",
     "REJECTING_STATUS",
     "TIMEOUT_ENV",
+    "VERSION_ENV",
     "Embedder",
     "EmbedderError",
     "EnvEmbedder",
     "check_batch_size",
+    "check_embedder_fingerprint",
+    "check_model_version",
     "check_timeout",
     "dimension_of",
     "embedder_from_env",
     "fingerprint_of",
+    "unified_embedder_fingerprint",
 ]

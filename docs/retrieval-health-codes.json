@@ -26,6 +26,10 @@
       "affects_mode": "empty",
       "meaning": "every source failed: an empty answer proves nothing"
     },
+    "embedder_mismatch:<name>": {
+      "affects_mode": "yes",
+      "meaning": "source <name> embedder fingerprint does not match the collection"
+    },
     "empty_degraded": {
       "affects_mode": "empty",
       "meaning": "nothing came back while a path was degraded or fell back: not proof of absence"
