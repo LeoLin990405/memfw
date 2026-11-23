@@ -24,8 +24,21 @@ from memfw.core.errors import NotFoundError
 from memfw.core.models import Layer, MemoryDocument, Tier
 from memfw.core.repository import Repository
 from memfw.index.readonly import vault_legacy_privacy
+from memfw.meta import (
+    MetaWriteGateHook,
+    QuotaConfig,
+    SourceContext,
+    WriteRequest,
+    stage_write,
+)
 from memfw.notes.http import embedder_sends_off_host
 from memfw.ports.privacy import effective_level
+from memfw.ports.write_gate import (
+    WriteGateHook,
+    WriteGateMode,
+    WriteGateOutcome,
+    WriteGateRejectedError,
+)
 from memfw.related import RelatedIndex
 
 #: The largest ``memory_remember`` content, in UTF-8 bytes (64 KiB).
@@ -52,6 +65,8 @@ def stage_remember(
     allowed_sources: tuple[str, ...] = (),
     visible: Callable[[MemoryDocument], bool] | None = None,
     record_access: bool = True,
+    write_gate_hook: WriteGateHook | None = None,
+    write_gate_mode: WriteGateMode | None = None,
 ) -> dict[str, Any]:
     """Stage one candidate under ``_candidates/remember/`` of ``root``.
 
@@ -62,6 +77,26 @@ def stage_remember(
     (its ``privacy``, tags and the vault default) gets lexical suggestions
     only, so its text never leaves the machine.
     """
+
+    first_proposal_id = f"mcp-{uuid.uuid4().hex}"
+    hook = (
+        write_gate_hook
+        if write_gate_hook is not None
+        else MetaWriteGateHook(root, mode=write_gate_mode)
+    )
+    gate_outcome: WriteGateOutcome | None = None
+    if hook.mode != "off":
+        gate_outcome = hook.check_write(
+            root,
+            entry_path="remember",
+            content=text,
+            title=title,
+            tags=list(tags or ()),
+            related=list(related or ()),
+            privacy=privacy,
+            tenant=tenant,
+            proposal_id=first_proposal_id,
+        )
 
     if (
         embedder is not None
@@ -84,10 +119,58 @@ def stage_remember(
     )
     suggestion_rows = [item.as_dict() for item in suggestions]
     related_ids = list(related) if related else [item.memory_id for item in suggestions]
+    if gate_outcome is not None and hook.mode == "enforce" and gate_outcome.quarantined:
+        request = WriteRequest(
+            entry_path="remember",
+            content=text,
+            title=title,
+            tags=tuple(tags or ()),
+            related=tuple(related_ids),
+            privacy=privacy,
+            tenant=tenant,
+            proposal_id=first_proposal_id,
+        )
+        if isinstance(hook, MetaWriteGateHook):
+            stage_res = stage_write(
+                root, request, context=hook.context, gate=hook.gate, now=hook.now
+            )
+            if not stage_res.quarantined and not stage_res.rejected:
+                stage_res = stage_write(
+                    root,
+                    request,
+                    context=hook.context,
+                    quota=QuotaConfig(
+                        session_limit=0, daily_app_limit=0, quota_mode="quarantine"
+                    ),
+                    now=hook.now,
+                )
+        else:
+            stage_res = stage_write(
+                root,
+                request,
+                context=SourceContext.from_env(),
+                quota=QuotaConfig(
+                    session_limit=0, daily_app_limit=0, quota_mode="quarantine"
+                ),
+            )
+        if stage_res.rejected or stage_res.staged_path is None:
+            raise WriteGateRejectedError(
+                f"write gate rejected ({stage_res.rule or stage_res.reason})",
+                rule=stage_res.rule,
+            )
+        return {
+            "staged_candidate": stage_res.staged_path,
+            "quarantined": True,
+            "quarantine_reasons": list(
+                gate_outcome.quarantine_reasons or stage_res.quarantine_reasons
+            ),
+            "authority": False,
+            "suggestions": suggestion_rows,
+        }
     stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
     published: str | None = None
-    for _ in range(5):
-        proposal_id = f"mcp-{uuid.uuid4().hex}"
+    for attempt in range(5):
+        proposal_id = first_proposal_id if attempt == 0 else f"mcp-{uuid.uuid4().hex}"
         filename = f"{stamp}-{_slug(title)}-{proposal_id}.md"
         document = candidate_document(
             title=title,

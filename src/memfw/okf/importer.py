@@ -41,6 +41,7 @@ from yaml.nodes import Node
 from memfw.core.errors import MemfwError
 from memfw.core.repository import Repository
 from memfw.ports.privacy import imported_value
+from memfw.ports.write_gate import WriteGateHook, WriteGateRejectedError
 from memfw.storage.candidate_files import (
     candidate_is_expired,
     read_candidate,
@@ -429,6 +430,8 @@ class _Planned:
     item: OkfImportItem
     filename: str
     document: str
+    body: str = ""
+    privacy: str | None = None
 
 
 def _imported_privacy(raw_memfw: Any) -> str | None:
@@ -502,6 +505,7 @@ def import_okf(
     *,
     dry_run: bool = True,
     tenant: str = "",
+    write_gate_hook: WriteGateHook | None = None,
 ) -> OkfImportResult:
     """Stage every concept of ``bundle`` as a candidate in the vault at ``root``.
 
@@ -615,11 +619,35 @@ def import_okf(
         filename = _free_filename(candidate_dir, f"{_slug(item.title)}-{item.proposal_id}", taken)
         item.candidate = str(candidate_dir / filename)
         item.status = "would_stage"
-        planned.append(_Planned(item, filename, document))
+        planned.append(
+            _Planned(
+                item,
+                filename,
+                document,
+                body=body,
+                privacy=_imported_privacy(front.get("memfw")),
+            )
+        )
     if render_errors:
         raise OkfImportError("bundle refused: candidates could not be built", render_errors)
     if dry_run:
         return result
+
+    if write_gate_hook is not None and write_gate_hook.mode != "off":
+        try:
+            for plan in planned:
+                write_gate_hook.check_write(
+                    vault_root,
+                    entry_path="import",
+                    content=plan.body,
+                    title=plan.item.title,
+                    privacy=plan.privacy,
+                    tenant=tenant,
+                    proposal_id=plan.item.proposal_id,
+                    source_path=plan.item.concept,
+                )
+        except WriteGateRejectedError as exc:
+            raise OkfImportError("bundle refused: write gate rejected", [str(exc)]) from exc
 
     # Phase 2: publish. Any failure or interrupt, even one that lands right
     # after a link, removes every file this run linked into place.

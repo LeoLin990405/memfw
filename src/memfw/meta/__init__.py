@@ -2,6 +2,17 @@
 
 from __future__ import annotations
 
+from .review_batch import (
+    APPROVED_DIR,
+    AUDIT_SCHEMA,
+    REJECTED_DIR,
+    REVIEW_AUDIT_FILENAME,
+    HumanApprovalRequiredError,
+    batch_review_candidates,
+    list_batch_candidates,
+    read_review_audit,
+    require_human_reviewer,
+)
 from .staging import (
     CANDIDATES_DIR,
     QUARANTINE_DIR,
@@ -14,6 +25,16 @@ from .staging import (
     list_reviewable_candidates,
     read_staged_candidate,
     stage_write,
+)
+from .wiring import (
+    SHADOW_SCHEMA,
+    WIRED_ENTRY_PATHS,
+    MetaWriteGateHook,
+    append_shadow_event,
+    parse_write_gate_mode,
+    resolve_write_gate_mode,
+    shadow_log_path,
+    stage_conversation_links,
 )
 from .write_gate import (
     DEFAULT_DAILY_APP_LIMIT,
@@ -90,4 +111,21 @@ __all__ = [
     "render_candidate_body",
     "render_candidate_markdown",
     "stage_write",
+    "APPROVED_DIR",
+    "AUDIT_SCHEMA",
+    "HumanApprovalRequiredError",
+    "MetaWriteGateHook",
+    "REJECTED_DIR",
+    "REVIEW_AUDIT_FILENAME",
+    "SHADOW_SCHEMA",
+    "WIRED_ENTRY_PATHS",
+    "append_shadow_event",
+    "batch_review_candidates",
+    "list_batch_candidates",
+    "parse_write_gate_mode",
+    "read_review_audit",
+    "require_human_reviewer",
+    "resolve_write_gate_mode",
+    "shadow_log_path",
+    "stage_conversation_links",
 ]

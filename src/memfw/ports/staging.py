@@ -17,6 +17,7 @@ from collections.abc import Callable, Sequence
 from pathlib import Path
 
 from .types import DerivedView, IngestItem, StageResult, check_name
+from .write_gate import WriteGateHook
 
 CANDIDATES_DIR = "_candidates"
 
@@ -87,6 +88,7 @@ def stage_candidates(
     *,
     proposal_id: str,
     source: str,
+    write_gate_hook: WriteGateHook | None = None,
 ) -> StageResult:
     """Write one JSON candidate per item; identical existing candidates are reused.
 
@@ -130,6 +132,19 @@ def stage_candidates(
             continue
         batch.add(identifier)
         prepared.append((identifier, digest, data + b"\n"))
+    if write_gate_hook is not None and write_gate_hook.mode != "off":
+        for item in items:
+            if not isinstance(item, IngestItem):
+                raise StagingError("items must be IngestItem values")
+            write_gate_hook.check_write(
+                vault,
+                entry_path="candidates",
+                content=item.body,
+                title=item.title,
+                proposal_id=proposal_id,
+                source_path=item.external_ref,
+            )
+
     directory = candidate_directory(vault, ingestor)
     staged: list[str] = []
     for identifier, digest, data in prepared:

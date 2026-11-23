@@ -11,6 +11,7 @@ import typer
 
 from ..core.errors import IntegrityError, MemfwError
 from ..core.repository import Repository
+from ..meta import MetaWriteGateHook
 from .candidate import stage_candidate, stage_invalidation
 from .github import draft_input_from_pull_request, fetch_pull_request
 from .model import ExperienceDraftInput, build_draft, load_draft_input
@@ -37,7 +38,7 @@ def _stage(root: Path, draft_input: ExperienceDraftInput) -> dict[str, object]:
     # not a vault instead of scattering candidate files wherever it was run.
     _repository(root)
     draft = build_draft(draft_input)
-    staged = stage_candidate(root, draft)
+    staged = stage_candidate(root, draft, write_gate_hook=MetaWriteGateHook(root))
     return {
         "authority": False,
         "dry_run": False,
@@ -85,7 +86,7 @@ def draft(
     try:
         draft_input = load_draft_input(from_json)
         _emit(_stage(root, draft_input) if apply else _preview(draft_input))
-    except MemfwError as exc:
+    except (MemfwError, ValueError) as exc:
         typer.echo(f"error: {exc}", err=True)
         raise typer.Exit(code=2) from exc
 
@@ -141,6 +142,7 @@ def invalidate(
             reason=reason.strip(),
             experience=document.experience,
             now=datetime.now(UTC),
+            write_gate_hook=MetaWriteGateHook(root),
         )
         _emit(
             {
@@ -152,7 +154,7 @@ def invalidate(
                 "reason": reason.strip(),
             }
         )
-    except MemfwError as exc:
+    except (MemfwError, ValueError) as exc:
         typer.echo(f"error: {exc}", err=True)
         raise typer.Exit(code=2) from exc
 

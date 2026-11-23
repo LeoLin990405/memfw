@@ -16,6 +16,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 from ..agents import JudgeAgent
 from ..core.models import CaptureState, EventKind
 from ..core.repository import Repository
+from ..ports.write_gate import WriteGateHook
 from ..storage.capture_stage import (
     CaptureCandidate,
     Decision,
@@ -156,6 +157,7 @@ class CaptureSession:
         dormant_seconds: float = 120.0,
         ring_seconds: float = 30.0,
         load_staged: bool = True,
+        write_gate_hook: WriteGateHook | None = None,
     ) -> None:
         if not (0 <= low_threshold < high_threshold <= 1):
             raise ValueError("thresholds must satisfy 0 <= low < high <= 1")
@@ -183,6 +185,7 @@ class CaptureSession:
         self._standby_since: datetime | None = None
         self._last_timestamp: datetime | None = None
         self._last_event_timestamp: datetime | None = None
+        self._write_gate_hook = write_gate_hook
         self.events: list[CaptureEvent] = []
         self._staging = self._staging_path()
         if self.repository is not None:
@@ -542,6 +545,18 @@ class CaptureSession:
         self._ring.clear()
 
     def _stage_candidate(self, signal: TimedSignal, *, text: str) -> CaptureCandidate:
+        if (
+            self._write_gate_hook is not None
+            and self._write_gate_hook.mode != "off"
+            and self.repository is not None
+        ):
+            self._write_gate_hook.check_write(
+                self.repository.root,
+                entry_path="candidates",
+                content=text,
+                title=f"capture:{self.session_id}",
+                source_session=self.session_id,
+            )
         sequence = self._sequence
         self._sequence += 1
         identity = (

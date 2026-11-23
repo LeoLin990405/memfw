@@ -22,6 +22,7 @@ from typing import Any
 
 import yaml
 
+from ..ports.write_gate import WriteGateHook
 from .model import Candidate, candidate_filename
 
 DREAM_DIR = Path("_candidates") / "dream"
@@ -131,6 +132,7 @@ def stage(
     report: dict[str, Any],
     *,
     created_at: str,
+    write_gate_hook: WriteGateHook | None = None,
 ) -> Path:
     """Publish one dream; return its directory (relative to the vault).
 
@@ -139,6 +141,19 @@ def stage(
     """
 
     check_dream_id(dream_id)
+    if write_gate_hook is not None and write_gate_hook.mode != "off":
+        for oid, items in group_by_concept(candidates).items():
+            payload_text = "\n".join(
+                json.dumps(item.as_dict(), ensure_ascii=False, sort_keys=True)
+                for item in items
+            )
+            write_gate_hook.check_write(
+                vault,
+                entry_path="dream",
+                content=payload_text,
+                title=f"dream:{oid}",
+                proposal_id=dream_id,
+            )
     # Transaction time: the server clock, never the caller's injected one.
     recorded_at = datetime.now(UTC).isoformat()
     opened: list[int] = []

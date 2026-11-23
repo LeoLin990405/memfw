@@ -1040,6 +1040,128 @@ def candidates_expire(
     )
 
 
+@app.command("candidates-review")
+def candidates_review(
+    root: Annotated[Path, typer.Option("--root", "-r")] = Path("."),
+    action: Annotated[
+        str, typer.Option("--action", help="list | approve | reject")
+    ] = "list",
+    category: Annotated[str | None, typer.Option("--category")] = None,
+    candidate_id: Annotated[list[str] | None, typer.Option("--candidate-id")] = None,
+    source_app: Annotated[str | None, typer.Option("--source-app")] = None,
+    lint_flag: Annotated[str | None, typer.Option("--lint-flag")] = None,
+    include_quarantined: Annotated[bool, typer.Option("--include-quarantined")] = False,
+    include_expired: Annotated[bool, typer.Option("--include-expired")] = False,
+    decision_id: Annotated[str | None, typer.Option("--decision-id")] = None,
+    reviewer: Annotated[str | None, typer.Option("--reviewer")] = None,
+    reason: Annotated[str, typer.Option("--reason")] = "",
+    confirm_human: Annotated[bool, typer.Option("--confirm-human")] = False,
+    dry_run: Annotated[bool, typer.Option("--dry-run")] = False,
+) -> None:
+    """List or human-review staged candidates (never grants authority)."""
+    import os
+
+    from .meta import (
+        HumanApprovalRequiredError,
+        SourceContext,
+        StagingError,
+        batch_review_candidates,
+        list_batch_candidates,
+    )
+
+    normalized_action = action.strip().lower()
+    if normalized_action not in ("list", "approve", "reject"):
+        typer.echo(
+            f"error: unsupported --action {action!r}; expected list, approve, or reject",
+            err=True,
+        )
+        raise typer.Exit(code=2)
+
+    if normalized_action == "list":
+        try:
+            repository = _repo(root)
+            records = list_batch_candidates(
+                repository.root,
+                category=category,
+                source_app=source_app,
+                lint_flag=lint_flag,
+                include_quarantined=include_quarantined,
+                include_expired=include_expired,
+            )
+        except (StagingError, MemfwError, ValueError, OSError) as exc:
+            typer.echo(f"error: {exc}", err=True)
+            raise typer.Exit(code=2) from exc
+        typer.echo(
+            json.dumps(
+                {
+                    "action": "list",
+                    "authority": False,
+                    "count": len(records),
+                    "candidates": [rec.as_dict() for rec in records],
+                },
+                ensure_ascii=False,
+                indent=2,
+            )
+        )
+        return
+
+    for env_name in ("MEMFW_ACTOR", "FLEET_MEMORY_ACTOR"):
+        raw_actor = os.environ.get(env_name, "").strip().lower()
+        if raw_actor and raw_actor != "human":
+            typer.echo(
+                f"error: human-only action blocked by non-human {env_name}={raw_actor!r}",
+                err=True,
+            )
+            raise typer.Exit(code=2)
+
+    if not confirm_human:
+        typer.echo(
+            "error: batch approve/reject requires explicit --confirm-human acknowledgment",
+            err=True,
+        )
+        raise typer.Exit(code=2)
+
+    if not decision_id or not reviewer:
+        typer.echo(
+            "error: --decision-id and --reviewer are required for approve/reject",
+            err=True,
+        )
+        raise typer.Exit(code=2)
+
+    human_ctx = SourceContext(
+        actor="human",
+        human_decision=True,
+        source_app="cli",
+    )
+    try:
+        repository = _repo(root)
+        result = batch_review_candidates(
+            repository.root,
+            action="approve" if normalized_action == "approve" else "reject",
+            context=human_ctx,
+            decision_id=decision_id,
+            reviewer=reviewer,
+            category=category,
+            candidate_ids=candidate_id,
+            source_app=source_app,
+            lint_flag=lint_flag,
+            include_quarantined=include_quarantined,
+            include_expired=include_expired,
+            reason=reason,
+            dry_run=dry_run,
+        )
+    except (
+        HumanApprovalRequiredError,
+        StagingError,
+        MemfwError,
+        ValueError,
+        OSError,
+    ) as exc:
+        typer.echo(f"error: {exc}", err=True)
+        raise typer.Exit(code=2) from exc
+    typer.echo(json.dumps(result, ensure_ascii=False, indent=2))
+
+
 @app.command("memory-related-build")
 def memory_related_build(
     root: Annotated[Path, typer.Option("--root", "-r")] = Path("."),
@@ -2026,7 +2148,16 @@ def record_proposal(
         )
         return
     try:
-        event = _repo(root).record_proposal(
+        repository = _repo(root)
+        from .meta import MetaWriteGateHook
+
+        MetaWriteGateHook(repository.root).check_write(
+            repository.root,
+            entry_path="propose",
+            content=f"{rationale}\n{payload}".strip(),
+            title=f"{operation}:{memory_id}",
+        )
+        event = repository.record_proposal(
             memory_id=memory_id,
             operation=operation,
             changes=changes,
@@ -2773,10 +2904,29 @@ def okf_import(
     is refused whole. Concepts whose body is already in the vault are skipped.
     Apply each staged candidate with ``memfw candidate-apply --apply``.
     """
+    from .meta import MetaWriteGateHook
     from .okf.importer import OkfImportError, import_okf
 
+    gate_hook = None
+    gate_config_error: OkfImportError | None = None
+    if not dry_run:
+        try:
+            gate_hook = MetaWriteGateHook(root)
+        except ValueError as exc:
+            gate_config_error = OkfImportError(
+                "bundle refused: invalid write gate configuration", [str(exc)]
+            )
+
     try:
-        result = import_okf(bundle, root, dry_run=dry_run, tenant=tenant)
+        if gate_config_error is not None:
+            raise gate_config_error
+        result = import_okf(
+            bundle,
+            root,
+            dry_run=dry_run,
+            tenant=tenant,
+            write_gate_hook=gate_hook,
+        )
     except OkfImportError as exc:
         if json_output:
             # Same shape and exit code as ``okf validate`` on an invalid bundle.

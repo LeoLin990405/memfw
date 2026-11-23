@@ -14,6 +14,7 @@ from pydantic import BaseModel, ConfigDict, ValidationError
 from ..core import invocation
 from ..core.models import CaptureState
 from ..core.repository import Repository
+from ..meta import MetaWriteGateHook
 from . import CaptureEvent, CaptureSession, TimedSignal
 
 app = typer.Typer(help="Replay capture state streams.")
@@ -180,6 +181,11 @@ def simulate(
             )
             repository.init()
         session_id_value = session_id or f"sim-{stream_hash[:16]}"
+        gate_hook = (
+            MetaWriteGateHook(repository.root)
+            if repository is not None and not dry_run
+            else None
+        )
         session = CaptureSession(
             repository=repository,
             session_id=session_id_value,
@@ -189,6 +195,7 @@ def simulate(
             standby_seconds=capture_config["standby_seconds"],
             dormant_seconds=capture_config["dormant_seconds"],
             ring_seconds=capture_config["ring_seconds"],
+            write_gate_hook=gate_hook,
         )
         for signal in signals:
             session.feed(signal)

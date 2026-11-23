@@ -18,6 +18,8 @@ from typing import Any
 from memfw.core.repository import Repository
 from memfw.dream.run import DreamOptions, run_dream
 from memfw.dream.stage import DREAM_DIR
+from memfw.meta import MetaWriteGateHook
+from memfw.ports.write_gate import WriteGateHook
 
 _REPORT_MAX_BYTES = 1024 * 1024
 
@@ -37,6 +39,7 @@ def run_interface_dream(
     until: str,
     stale_days: int,
     min_events: int,
+    write_gate_hook: WriteGateHook | None = None,
 ) -> dict[str, Any]:
     """One dream over this vault and tenant. Never loads a judge (no code from callers)."""
 
@@ -60,8 +63,17 @@ def run_interface_dream(
         refresh=False,
         read_only_history=True,
     )
+    effective_hook = (
+        write_gate_hook
+        if write_gate_hook is not None
+        else (None if dry_run else MetaWriteGateHook(repository.root))
+    )
     result: dict[str, Any] = run_dream(
-        repository.root, now=now, dry_run=dry_run, options=options
+        repository.root,
+        now=now,
+        dry_run=dry_run,
+        options=options,
+        write_gate_hook=effective_hook,
     ).as_dict()
     return result
 

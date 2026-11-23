@@ -16,6 +16,7 @@ from typing import Any
 import yaml
 
 from ..core.errors import IntegrityError
+from ..ports.write_gate import WriteGateHook
 from .model import DraftDocument, candidate_filename
 
 CANDIDATE_DIR = Path("_candidates") / "experience"
@@ -61,6 +62,7 @@ def stage_candidate(
     draft: DraftDocument,
     *,
     now: datetime | None = None,
+    write_gate_hook: WriteGateHook | None = None,
 ) -> Path:
     """Write one candidate file; return its path relative to ``root``.
 
@@ -69,6 +71,16 @@ def stage_candidate(
     """
 
     base = Path(root).expanduser()
+    if write_gate_hook is not None and write_gate_hook.mode != "off":
+        write_gate_hook.check_write(
+            base,
+            entry_path="propose",
+            content=draft.body,
+            title=draft.title,
+            memory_type="experience",
+            epistemic="experience",
+            causal="none",
+        )
     directory = base / CANDIDATE_DIR
     directory.mkdir(parents=True, exist_ok=True)
     if directory.is_symlink():
@@ -135,10 +147,21 @@ def stage_invalidation(
     reason: str,
     experience: Any,
     now: datetime | None = None,
+    write_gate_hook: WriteGateHook | None = None,
 ) -> Path:
     """Write one invalidation proposal and return its path relative to ``root``."""
 
     base = Path(root).expanduser()
+    if write_gate_hook is not None and write_gate_hook.mode != "off":
+        write_gate_hook.check_write(
+            base,
+            entry_path="propose",
+            content=reason,
+            title=title,
+            memory_type="experience",
+            epistemic="experience",
+            causal="none",
+        )
     directory = base / CANDIDATE_DIR
     directory.mkdir(parents=True, exist_ok=True)
     if directory.is_symlink():

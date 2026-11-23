@@ -35,6 +35,7 @@ from memfw.index.readonly import vault_legacy_privacy
 from memfw.ports.context import ContextPack, ContextSlotProvider, SlotRequest
 from memfw.ports.privacy import admits, effective_level, privacy_value
 from memfw.ports.usage import UsageSignal, UsageSink
+from memfw.ports.write_gate import WriteGateHook, WriteGateMode
 from memfw.recall.coordinator import InflightRegistry
 from memfw.retrieval.health import HEALTH_KEY, from_context_pack, from_memory_search
 
@@ -176,6 +177,8 @@ class Runtime:
         context_current: bool | None = None,
         embedding_allow_remote: bool | None = None,
         lifecycle_source: Path | None = None,
+        write_gate_mode: WriteGateMode | None = None,
+        write_gate_hook: WriteGateHook | None = None,
     ) -> None:
         self.root = root
         #: Replaces ``runtime.recall.lifecycle_source`` when set (the C4
@@ -183,6 +186,8 @@ class Runtime:
         self._lifecycle_source_override = lifecycle_source
         #: ``MEMFW_EMBEDDING_ALLOW_REMOTE``; ``None``: ``runtime.embedding.allow_remote``.
         self._embedding_allow_remote = embedding_allow_remote
+        self._write_gate_mode = write_gate_mode
+        self._write_gate_hook = write_gate_hook
         self.tenant = tenant
         #: Privacy levels this interface may return (MM0). ``None`` filters
         #: nothing, the behaviour before MM0.
@@ -551,6 +556,8 @@ class Runtime:
             # never names a memory this caller could not read.
             visible=self._visible,
             record_access=self.record_access(),
+            write_gate_hook=self._write_gate_hook,
+            write_gate_mode=self._write_gate_mode,
         )
 
     def related(self, repository: Repository, memory_id: str, limit: int) -> dict[str, Any]:
@@ -1361,6 +1368,8 @@ def build_runtime(
     context_current: bool | None = None,
     embedding_allow_remote: bool | None = None,
     lifecycle_source: Path | None = None,
+    write_gate_mode: WriteGateMode | None = None,
+    write_gate_hook: WriteGateHook | None = None,
 ) -> Runtime:
     """The default assembly: today's behaviour unless a switch is set.
 
@@ -1389,6 +1398,8 @@ def build_runtime(
         context_current=context_current,
         embedding_allow_remote=embedding_allow_remote,
         lifecycle_source=lifecycle_source,
+        write_gate_mode=write_gate_mode,
+        write_gate_hook=write_gate_hook,
     )
 
 
