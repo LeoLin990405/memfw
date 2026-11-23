@@ -16,6 +16,7 @@ from __future__ import annotations
 import json
 import math
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 from urllib.parse import unquote, urlsplit
@@ -39,6 +40,11 @@ def _matches(payload: dict[str, Any], flt: Any) -> bool:
         wanted = (condition.get("match") or {}).get("value")
         if payload.get(key) != wanted:
             return False
+    for condition in flt.get("must_not") or []:
+        key = condition.get("key")
+        wanted = (condition.get("match") or {}).get("value")
+        if key in payload and payload.get(key) == wanted:
+            return False
     return True
 
 
@@ -59,9 +65,16 @@ def _select(payload: dict[str, Any], selector: Any) -> dict[str, Any] | None:
 class FakeQdrant:
     """``with FakeQdrant() as fake:`` then point the adapter at ``fake.url``."""
 
-    def __init__(self, *, api_key: str | None = None, version: str = VERSION) -> None:
+    def __init__(
+        self,
+        *,
+        api_key: str | None = None,
+        version: str = VERSION,
+        delay_seconds: float = 0.0,
+    ) -> None:
         self.api_key = api_key
         self.version = version
+        self.delay_seconds = float(delay_seconds)
         self.collections: dict[str, dict[str, Any]] = {}
         self.requests: list[dict[str, Any]] = []
         self._lock = threading.Lock()
@@ -73,11 +86,14 @@ class FakeQdrant:
 
             def _send(self, status: int, payload: Any) -> None:
                 data = json.dumps(payload).encode("utf-8")
-                self.send_response(status)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(data)))
-                self.end_headers()
-                self.wfile.write(data)
+                try:
+                    self.send_response(status)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(data)))
+                    self.end_headers()
+                    self.wfile.write(data)
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
 
             def _handle(self, method: str) -> None:
                 length = int(self.headers.get("Content-Length") or 0)
@@ -99,6 +115,8 @@ class FakeQdrant:
                         401, _error("Must provide an API key or an Authorization bearer token")
                     )
                     return
+                if fake.delay_seconds > 0:
+                    time.sleep(fake.delay_seconds)
                 status, payload = fake.route(method, parts.path, body)
                 self._send(status, payload)
 

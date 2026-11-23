@@ -240,7 +240,7 @@ def sync(
     settings = provider.settings
     client = provider.client
     dimension = dimension_of(provider.embedder)
-    fingerprint = fingerprint_of(provider.embedder)
+    fingerprint = provider.embedder_fingerprint() or fingerprint_of(provider.embedder)
     report = SyncReport()
     report.created_collection = ensure_collection(client, settings.collection, dimension)
     existing = existing_points(client, settings.collection, provider.vault_key)

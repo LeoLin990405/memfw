@@ -65,10 +65,14 @@ def check_name(value: str, *, what: str = "name") -> str:
 class ProviderUnavailable(RuntimeError):
     """Raised by a provider that cannot serve right now.
 
-    The coordinator records the provider as degraded with reason
-    ``unavailable``. The message is kept out of metrics; only the reason code
-    is reported.
+    The coordinator records the provider as degraded with ``unavailable``
+    or ``unavailable:<code>`` when a fixed reason ``code`` is supplied.
+    The message is kept out of metrics; only the validated code is reported.
     """
+
+    def __init__(self, *args: object, code: str | None = None) -> None:
+        super().__init__(*args)
+        self.code: str | None = code
 
 
 @dataclass(frozen=True, slots=True)

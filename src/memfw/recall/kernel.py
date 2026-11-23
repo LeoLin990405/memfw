@@ -8,13 +8,14 @@ providers named here are constructed into the coordinator.
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 from ._ports import RecallBudget, RefKind
 from .boundary import RecallBoundary, bounded_limit, reject_before_search
 from .coordinator import (
     Coordinator,
+    InflightRegistry,
     ProviderConfig,
     ProviderReport,
     RecallHit,
@@ -34,6 +35,7 @@ class SourceScope:
     candidate_count: int
     elapsed_ms: int
     hit_count: int = 0
+    projection_version: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -46,6 +48,14 @@ class RecallOutcome:
     @property
     def ids(self) -> list[str]:
         return [hit.memory_id for hit in self.hits]
+
+    @property
+    def projection_versions(self) -> dict[str, str]:
+        return {
+            row.source: row.projection_version
+            for row in self.scope
+            if row.status == "ok" and row.projection_version
+        }
 
 
 def count_provider_hits(hits: Sequence[RecallHit]) -> dict[str, int]:
@@ -65,13 +75,28 @@ def _scope(
     candidate_count: int,
     elapsed_ms: int,
     hit_count: int = 0,
+    projection_version: str = "",
 ) -> SourceScope:
-    return SourceScope(source, status, reason, candidate_count, elapsed_ms, hit_count)
+    return SourceScope(
+        source,
+        status,
+        reason,
+        candidate_count,
+        elapsed_ms,
+        hit_count,
+        projection_version,
+    )
 
 
-def _from_report(report: ProviderReport, *, hit_count: int = 0) -> SourceScope:
+def _from_report(
+    report: ProviderReport,
+    *,
+    hit_count: int = 0,
+    projection_version: str = "",
+) -> SourceScope:
     reason = "" if report.status == "ok" else (report.reason or report.status)
     count = hit_count if report.status == "ok" else 0
+    version = projection_version if report.status == "ok" else ""
     return _scope(
         report.name,
         report.status,
@@ -79,6 +104,7 @@ def _from_report(report: ProviderReport, *, hit_count: int = 0) -> SourceScope:
         report.candidates,
         int(report.latency_ms),
         count,
+        version,
     )
 
 
@@ -91,10 +117,17 @@ class RecallKernel:
         *,
         resolvers: Mapping[RefKind, Resolver],
         timer: Callable[[], float] | None = None,
+        provider_configs: Mapping[str, ProviderConfig] | None = None,
+        inflight: InflightRegistry | None = None,
     ) -> None:
         self.providers = {provider.name: provider for provider in providers}
+        unknown = set(provider_configs or {}) - set(self.providers)
+        if unknown:
+            raise ValueError("config for unknown provider(s)")
         self.resolvers = dict(resolvers)
         self.timer = timer
+        self.provider_configs = dict(provider_configs or {})
+        self.inflight = inflight
 
     def search(self, query: str, boundary: RecallBoundary) -> RecallOutcome:
         reject_before_search(boundary)
@@ -120,10 +153,15 @@ class RecallKernel:
             hits = result.hits
             hit_counts = count_provider_hits(hits)
             reports = {item.name: item for item in result.metrics.providers}
+            versions = result.labels.projection_versions
             for name in runnable:
                 report = reports.get(name)
                 row = (
-                    _from_report(report, hit_count=hit_counts.get(name, 0))
+                    _from_report(
+                        report,
+                        hit_count=hit_counts.get(name, 0),
+                        projection_version=versions.get(name, ""),
+                    )
                     if report is not None
                     else _scope(name, "error", "absent", 0, 0)
                 )
@@ -131,14 +169,7 @@ class RecallKernel:
                 token_reason = getattr(provider, "tokenizer_reason", "")
                 if row.status == "ok" and token_reason == "fallback_forced":
                     # Status stays ok, so escalation does not treat this as partial.
-                    row = _scope(
-                        name,
-                        row.status,
-                        "fallback_forced",
-                        row.candidate_count,
-                        row.elapsed_ms,
-                        row.hit_count,
-                    )
+                    row = replace(row, reason="fallback_forced")
                 rows[name] = row
         requested_names = set(requested)
         for name in sorted(boundary.skip):
@@ -167,8 +198,20 @@ class RecallKernel:
     def _delegate(
         self, query: str, boundary: RecallBoundary, names: Sequence[str]
     ) -> RecallResult:
-        budget = RecallBudget(timeout_seconds=float(boundary.timeout_seconds))
-        configs = {name: ProviderConfig(budget=budget) for name in names}
+        timeout = float(boundary.timeout_seconds)
+        configs: dict[str, ProviderConfig] = {}
+        for name in names:
+            if name in self.provider_configs:
+                cfg = self.provider_configs[name]
+                capped_budget = RecallBudget(
+                    timeout_seconds=min(float(cfg.budget.timeout_seconds), timeout),
+                    max_candidates=cfg.budget.max_candidates,
+                )
+                configs[name] = replace(cfg, budget=capped_budget)
+            else:
+                configs[name] = ProviderConfig(
+                    budget=RecallBudget(timeout_seconds=timeout)
+                )
         kwargs: dict[str, Any] = {
             "resolvers": self.resolvers,
             "router": AllProvidersRouter(),
@@ -177,5 +220,7 @@ class RecallKernel:
         }
         if self.timer is not None:
             kwargs["timer"] = self.timer
+        if self.inflight is not None:
+            kwargs["inflight"] = self.inflight
         coordinator = Coordinator([self.providers[name] for name in names], **kwargs)
         return coordinator.search(query, limit=bounded_limit(boundary), policy=boundary.filters)

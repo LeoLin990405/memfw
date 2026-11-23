@@ -53,6 +53,7 @@ adds ``vault`` and ``embedder``):
 
 from __future__ import annotations
 
+import hashlib
 import math
 import os
 import re
@@ -118,10 +119,14 @@ KNOWN: Final = frozenset(
         "embedding_batch_size",
         "name",
         "vault_id",
+        "verify_embedder_fingerprint",
+        "expected_embedder_fingerprint",
+        "embedder_version",
     }
 )
 _COLLECTION = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 _ENV_NAME = re.compile(r"^[A-Z_][A-Z0-9_]{0,63}$")
+_FINGERPRINT_RE = re.compile(r"^[A-Za-z0-9._:-]{1,64}$")
 
 
 @dataclass(frozen=True, slots=True)
@@ -141,6 +146,9 @@ class Settings:
     #: Embedding request timeout / batch size; None: environment, else 30 s / 16.
     embedding_timeout_seconds: float | None = None
     embedding_batch_size: int | None = None
+    verify_embedder_fingerprint: bool = False
+    expected_embedder_fingerprint: str = ""
+    embedder_version: str = ""
 
     @classmethod
     def from_mapping(cls, settings: Mapping[str, Any]) -> Settings:
@@ -197,6 +205,23 @@ class Settings:
             raise ValueError(
                 "a remote Qdrant needs vault_id (several hosts may share the collection)"
             )
+        verify_embedder_fingerprint = settings.get("verify_embedder_fingerprint", False)
+        if not isinstance(verify_embedder_fingerprint, bool):
+            raise ValueError("verify_embedder_fingerprint must be true or false")
+        expected_embedder_fingerprint = settings.get("expected_embedder_fingerprint", "")
+        if not isinstance(expected_embedder_fingerprint, str) or (
+            expected_embedder_fingerprint
+            and not _FINGERPRINT_RE.fullmatch(expected_embedder_fingerprint)
+        ):
+            raise ValueError("expected_embedder_fingerprint must be 1-64 of [A-Za-z0-9._:-]")
+        raw_embedder_version = settings.get("embedder_version", "")
+        if not isinstance(raw_embedder_version, str):
+            raise ValueError("embedder_version must be a string")
+        if any(ord(ch) < 32 or ord(ch) == 127 or ch == "|" for ch in raw_embedder_version):
+            raise ValueError("embedder_version must not contain control characters or '|'")
+        embedder_version = raw_embedder_version.strip()
+        if len(embedder_version) > 64:
+            raise ValueError("embedder_version must be at most 64 characters")
         return cls(
             vault=Path(vault).expanduser(),
             url=url,
@@ -209,6 +234,9 @@ class Settings:
             vault_id=str(vault_id),
             embedding_timeout_seconds=embedding_timeout,
             embedding_batch_size=embedding_batch,
+            verify_embedder_fingerprint=verify_embedder_fingerprint,
+            expected_embedder_fingerprint=expected_embedder_fingerprint,
+            embedder_version=embedder_version,
         )
 
 
@@ -234,6 +262,27 @@ def server_supported(version: Any) -> bool:
     )
 
 
+def _unavailable(code: str) -> ProviderUnavailable:
+    """Construct ``ProviderUnavailable`` with ``code``, compatible pre/post ports update."""
+
+    try:
+        return ProviderUnavailable(code, code=code)  # type: ignore[call-arg, unused-ignore]
+    except TypeError:
+        exc = ProviderUnavailable(code)
+        exc.code = code  # type: ignore[attr-defined, unused-ignore]
+        return exc
+
+
+def _collection_vector_size(info: Any) -> int | None:
+    if not isinstance(info, dict):
+        return None
+    config = info.get("config")
+    params = config.get("params") if isinstance(config, dict) else None
+    vectors = params.get("vectors") if isinstance(params, dict) else None
+    size = vectors.get("size") if isinstance(vectors, dict) else None
+    return size if isinstance(size, int) and not isinstance(size, bool) else None
+
+
 class QdrantProvider:
     """Semantic recall from Qdrant over the memories ``sync`` wrote there."""
 
@@ -245,19 +294,42 @@ class QdrantProvider:
         self.root = settings.vault
         self.embedder = embedder
         self.vault_key = points_key(self.root, settings.vault_id)
-        self.projection_version = ""
         key = os.environ.get(settings.api_key_env) if settings.api_key_env else None
         self.client = QdrantClient(
             settings.url, api_key=key or None, timeout=settings.timeout_seconds
         )
         self._checked_at: float | None = None
+        self._checked_fingerprint: str = ""
+        self._checked_dimension: int = 0
         self._lock = threading.Lock()
+        self.projection_version = self._compute_projection_version()
 
     def __repr__(self) -> str:
         return f"QdrantProvider({self.settings.url!r}, collection={self.settings.collection!r})"
 
+    def _compute_projection_version(self) -> str:
+        if self.embedder is None:
+            return ""
+        try:
+            dimension_of(self.embedder)
+            return f"qdrant-{self.embedder_fingerprint()}"
+        except EmbedderError:
+            return ""
+
     def embedder_fingerprint(self) -> str:
-        return fingerprint_of(self.embedder) if self.embedder is not None else ""
+        if self.embedder is None:
+            return ""
+        version = self.settings.embedder_version
+        if version and getattr(self.embedder, "model_version", "") != version:
+            base = fingerprint_of(self.embedder)
+            return hashlib.sha256(f"{base}|{version}".encode()).hexdigest()[:16]
+        return fingerprint_of(self.embedder)
+
+    def invalidate_availability_cache(self) -> None:
+        with self._lock:
+            self._checked_at = None
+            self._checked_fingerprint = ""
+            self._checked_dimension = 0
 
     # --- RecallProvider -------------------------------------------------------
 
@@ -265,27 +337,88 @@ class QdrantProvider:
         """Cheap checks first; then the server's version and the collection (cached 30 s)."""
 
         if not is_vault(self.root):
+            self.invalidate_availability_cache()
             return Availability.missing("no_vault")
         if self.embedder is None:
+            self.invalidate_availability_cache()
+            self.projection_version = ""
             return Availability.missing("no_embedder")
+        try:
+            fingerprint = self.embedder_fingerprint()
+            dim = dimension_of(self.embedder)
+        except EmbedderError as exc:
+            self.invalidate_availability_cache()
+            self.projection_version = ""
+            return Availability.missing(exc.code)
+        self.projection_version = f"qdrant-{fingerprint}"
+        if (
+            self.settings.verify_embedder_fingerprint
+            and self.settings.expected_embedder_fingerprint
+            and fingerprint != self.settings.expected_embedder_fingerprint
+        ):
+            self.invalidate_availability_cache()
+            return Availability.missing("embedder_mismatch")
         with self._lock:
-            checked = self._checked_at
-            if checked is not None and time.monotonic() - checked < AVAILABILITY_TTL:
+            if (
+                self._checked_at is not None
+                and self._checked_fingerprint == fingerprint
+                and self._checked_dimension == dim
+                and time.monotonic() - self._checked_at < AVAILABILITY_TTL
+            ):
                 return Availability.ok()
         timeout = min(self.settings.timeout_seconds, 1.0)
         try:
             info = self.client.call("GET", "/", timeout=timeout, envelope=False)
             if not server_supported(info.get("version")):
+                self.invalidate_availability_cache()
                 return Availability.missing("unsupported_version")
-            exists = self.client.call(
-                "GET", collection_path(self.settings.collection, "/exists"), timeout=timeout
-            )
+            if not self.settings.verify_embedder_fingerprint:
+                exists = self.client.call(
+                    "GET", collection_path(self.settings.collection, "/exists"), timeout=timeout
+                )
+                if not isinstance(exists, dict) or exists.get("exists") is not True:
+                    self.invalidate_availability_cache()
+                    return Availability.missing("no_collection")
+            else:
+                collection_info = self.client.call(
+                    "GET",
+                    collection_path(self.settings.collection),
+                    timeout=timeout,
+                    allow_missing=True,
+                )
+                if collection_info is None:
+                    self.invalidate_availability_cache()
+                    return Availability.missing("no_collection")
+                if _collection_vector_size(collection_info) != dim:
+                    self.invalidate_availability_cache()
+                    return Availability.missing("embedder_mismatch")
+                scroll = self.client.call(
+                    "POST",
+                    collection_path(self.settings.collection, "/points/scroll"),
+                    {
+                        "limit": 1,
+                        "filter": {
+                            "must": [{"key": "vault", "match": {"value": self.vault_key}}],
+                            "must_not": [{"key": "embedder", "match": {"value": fingerprint}}],
+                        },
+                        "with_payload": False,
+                        "with_vector": False,
+                    },
+                    timeout=timeout,
+                )
+                if not isinstance(scroll, dict) or not isinstance(scroll.get("points"), list):
+                    self.invalidate_availability_cache()
+                    return Availability.missing("bad_response")
+                if scroll["points"]:
+                    self.invalidate_availability_cache()
+                    return Availability.missing("embedder_mismatch")
         except QdrantError as exc:
+            self.invalidate_availability_cache()
             return Availability.missing(exc.code)
-        if not isinstance(exists, dict) or exists.get("exists") is not True:
-            return Availability.missing("no_collection")
         with self._lock:
             self._checked_at = time.monotonic()
+            self._checked_fingerprint = fingerprint
+            self._checked_dimension = dim
         return Availability.ok()
 
     def search(
@@ -306,7 +439,24 @@ class QdrantProvider:
         if cap < 1 or not query.strip():
             return []
         if self.embedder is None:
-            raise ProviderUnavailable("no_embedder")
+            self.projection_version = ""
+            raise _unavailable("no_embedder")
+        try:
+            expected_dim = dimension_of(self.embedder)
+            fingerprint = self.embedder_fingerprint()
+        except EmbedderError as exc:
+            self.invalidate_availability_cache()
+            self.projection_version = ""
+            raise _unavailable(exc.code) from None
+        self.projection_version = f"qdrant-{fingerprint}"
+        if (
+            self.settings.verify_embedder_fingerprint
+            and self.settings.expected_embedder_fingerprint
+            and fingerprint != self.settings.expected_embedder_fingerprint
+        ):
+            self.invalidate_availability_cache()
+            raise _unavailable("embedder_mismatch")
+        started = time.monotonic()
         try:
             if isinstance(self.embedder, EnvEmbedder):
                 # A long sync timeout must not pin the worker: never wait for the query
@@ -321,11 +471,28 @@ class QdrantProvider:
                 )
             else:  # an injected embedder: its own timeout, called exactly as before
                 (vector,) = self.embedder.embed([query], role="query")
-            if len(vector) != dimension_of(self.embedder):
-                raise ProviderUnavailable("embedding_bad_response")
         except EmbedderError as exc:
-            raise ProviderUnavailable(exc.code) from None
-        fingerprint = self.embedder_fingerprint()
+            self.invalidate_availability_cache()
+            raise _unavailable(exc.code) from None
+        except TimeoutError:
+            self.invalidate_availability_cache()
+            raise _unavailable("embedding_timeout") from None
+        except (RuntimeError, OSError):
+            self.invalidate_availability_cache()
+            raise _unavailable("embedding_unreachable") from None
+        if len(vector) != expected_dim:
+            self.invalidate_availability_cache()
+            raise _unavailable("embedding_bad_response")
+        if self.settings.verify_embedder_fingerprint:
+            remaining = min(self.settings.timeout_seconds, float(budget.timeout_seconds)) - (
+                time.monotonic() - started
+            )
+            if remaining <= 0:
+                self.invalidate_availability_cache()
+                raise _unavailable("timeout")
+            timeout = remaining
+        else:
+            timeout = min(self.settings.timeout_seconds, max(0.1, float(budget.timeout_seconds)))
         body = {
             "query": [float(value) for value in vector],
             "limit": cap,
@@ -333,7 +500,6 @@ class QdrantProvider:
             "with_payload": list(SEARCH_PAYLOAD),
             "with_vector": False,
         }
-        timeout = min(self.settings.timeout_seconds, max(0.1, budget.timeout_seconds))
         try:
             result = self.client.call(
                 "POST",
@@ -342,8 +508,8 @@ class QdrantProvider:
                 timeout=timeout,
             )
         except QdrantError as exc:
-            raise ProviderUnavailable(exc.code) from None
-        self.projection_version = f"qdrant-{fingerprint}"
+            self.invalidate_availability_cache()
+            raise _unavailable(exc.code) from None
         points = result.get("points") if isinstance(result, dict) else None
         out: list[Candidate] = []
         seen: set[str] = set()
@@ -352,7 +518,16 @@ class QdrantProvider:
                 continue
             payload = point.get("payload")
             score = point.get("score")
-            if not isinstance(payload, dict) or isinstance(score, bool):
+            if not isinstance(payload, dict):
+                continue
+            if (
+                self.settings.verify_embedder_fingerprint
+                and payload.get("vault") == self.vault_key
+                and payload.get("embedder") != fingerprint
+            ):
+                self.invalidate_availability_cache()
+                raise _unavailable("embedder_mismatch")
+            if isinstance(score, bool):
                 continue
             memory_id = payload.get("memory_id")
             if not isinstance(memory_id, str) or not MEMORY_ID_RE.fullmatch(memory_id):
@@ -395,9 +570,11 @@ def factory(settings: Mapping[str, Any] | None = None) -> QdrantProvider:
     embedder = values.get("embedder")
     checked = Settings.from_mapping(values)
     if embedder is None:
+        raw_version = values.get("embedder_version")
         embedder = embedder_from_env(
             timeout=checked.embedding_timeout_seconds,
             batch_size=checked.embedding_batch_size,
+            model_version=None if raw_version is None else checked.embedder_version,
         )
     return QdrantProvider(checked, embedder=embedder)
 
