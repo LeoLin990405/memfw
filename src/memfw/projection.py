@@ -35,6 +35,7 @@ import os
 import re
 import secrets
 import shutil
+import sqlite3
 import stat as stat_mode
 import threading
 import time
@@ -936,6 +937,33 @@ def _catalog_admit_qmd_enabled() -> bool:
     return os.environ.get("MEMFW_CATALOG_ADMIT_QMD") == "1"
 
 
+def _load_catalog_tombstones() -> dict[str, Any]:
+    """Read one active-tombstone snapshot when QMD catalog admission uses a catalog."""
+
+    database = os.environ.get("MEMFW_CATALOG_DB")
+    if not _catalog_admit_qmd_enabled() or not database:
+        return {}
+    from .core.catalog_admit import active_tombstones
+
+    try:
+        return active_tombstones(database)
+    except (ImportError, OSError, sqlite3.Error, TypeError, ValueError, UnicodeError) as exc:
+        raise ProjectionError(f"catalog tombstones unreadable: {database}: {exc}") from exc
+
+
+def _catalog_tombstones_sha256(tombstones: Mapping[str, Any]) -> str:
+    """A stable cache key for one snapshot, without adding it to the authority head."""
+
+    return _sha256(
+        _canonical(
+            [
+                [ref, marker.reason, _iso(marker.time)]
+                for ref, marker in sorted(tombstones.items())
+            ]
+        )
+    )
+
+
 def _catalog_object_record(
     record: Mapping[str, Any],
     *,
@@ -1006,7 +1034,11 @@ def _catalog_object_record(
 
 
 def _legacy__skip_reason(
-    document: MemoryDocument, record: Mapping[str, Any], policy: ProjectionPolicy
+    document: MemoryDocument,
+    record: Mapping[str, Any],
+    policy: ProjectionPolicy,
+    *,
+    tombstones: Mapping[str, Any] | None = None,
 ) -> str | None:
     """First matching exclusion, in a fixed order; ``None`` = project it."""
 
@@ -1014,8 +1046,12 @@ def _legacy__skip_reason(
         return _legacy_skip_reason(document, record, policy)
     from memfw_catalog_contract import AdmissionProfile, admit
 
+    if tombstones is None:
+        tombstones = _load_catalog_tombstones()
+    memory_id = record.get("id") or document.id
+    admitted_record = {**record, "tombstone": tombstones.get(f"mem:{memory_id}")}
     verdict = admit(
-        _catalog_object_record(record, document=document, policy=policy),
+        _catalog_object_record(admitted_record, document=document, policy=policy),
         AdmissionProfile(
             name="projection",
             stage="build",
@@ -1185,9 +1221,20 @@ def export_projection(
         Path(previous).expanduser() if previous else None
     )
     catalog_admit = _catalog_admit_qmd_enabled()
+    tombstones = _load_catalog_tombstones()
+    tombstones_sha = (
+        _catalog_tombstones_sha256(tombstones)
+        if catalog_admit and os.environ.get("MEMFW_CATALOG_DB")
+        else None
+    )
     previous_config = previous_manifest.get("config") if previous_manifest is not None else None
     previous_catalog_admit = isinstance(previous_config, Mapping) and bool(
         previous_config.get("catalog_admit")
+    )
+    previous_tombstones_sha = (
+        previous_config.get("catalog_tombstones_sha256")
+        if isinstance(previous_config, Mapping)
+        else None
     )
 
     if (
@@ -1197,6 +1244,7 @@ def export_projection(
         and previous_manifest.get("policy_sha256") == policy.sha256
         and previous_manifest.get("lifecycle_source_status") == status
         and previous_catalog_admit == catalog_admit
+        and previous_tombstones_sha == tombstones_sha
     ):
         registration = _qmd_projection_registration(
             authority_head=head,
@@ -1260,7 +1308,7 @@ def export_projection(
             klass = str(record["privacy_class"])
             privacy_counts[klass] = privacy_counts.get(klass, 0) + 1
             privacy_mismatch += int(bool(record["privacy_source_mismatch"]))
-        reason = _skip_reason(document, record, policy)
+        reason = _skip_reason(document, record, policy, tombstones=tombstones)
         if reason is not None:
             skipped[reason] = skipped.get(reason, 0) + 1
             continue
@@ -1339,7 +1387,10 @@ def export_projection(
     }
     # The name covers everything a manifest records about content, so a
     # re-export whose only change is metadata never collides with its parent.
-    generation_sha = _sha256(_canonical([projection_sha, head, status, _canonical(counts)]))
+    generation_inputs = [projection_sha, head, status, _canonical(counts)]
+    if tombstones_sha is not None:
+        generation_inputs.append(tombstones_sha)
+    generation_sha = _sha256(_canonical(generation_inputs))
     tree_name = f"tree-{moment.strftime('%Y%m%dT%H%M%SZ')}-{generation_sha[:8]}"
     manifest = {
         "schema_version": MANIFEST_SCHEMA_VERSION,
@@ -1363,6 +1414,11 @@ def export_projection(
             "tenant_map": policy.tenant_map,
             "skip_privacy": list(policy.skip_privacy),
             **({"catalog_admit": True} if catalog_admit else {}),
+            **(
+                {"catalog_tombstones_sha256": tombstones_sha}
+                if tombstones_sha is not None
+                else {}
+            ),
         },
         "counts": counts,
         "projection_sha256": projection_sha,
@@ -1631,7 +1687,10 @@ def _expiry(record: Mapping[str, Any]) -> tuple[datetime | None, bool]:
 
 
 def _legacy_filter_decision(
-    record: Mapping[str, Any], settings: FilterSettings
+    record: Mapping[str, Any],
+    settings: FilterSettings,
+    *,
+    tombstones: Mapping[str, Any] | None = None,
 ) -> tuple[str | None, list[str]]:
     """``(drop_counter, labels)`` for one resolved document (§5.4); ``None`` = keep.
 
@@ -1642,8 +1701,14 @@ def _legacy_filter_decision(
         return _legacy_filter_decision(record, settings)
     from memfw_catalog_contract import AdmissionProfile, admit
 
+    if tombstones is None:
+        tombstones = _load_catalog_tombstones()
+    admitted_record = {
+        **record,
+        "tombstone": tombstones.get(f"mem:{record.get('id')}"),
+    }
     verdict = admit(
-        _catalog_object_record(record),
+        _catalog_object_record(admitted_record),
         AdmissionProfile(
             name="projection",
             stage="resolve",
@@ -1654,7 +1719,9 @@ def _legacy_filter_decision(
             off_host=False,
         ),
     )
-    return verdict.reason, list(verdict.labels)
+    reason = "filtered_tombstone" if verdict.reason == "tombstone" else verdict.reason
+    return reason, list(verdict.labels)
+
 
 filter_decision = _legacy_filter_decision
 
@@ -1722,9 +1789,25 @@ def filter_resolved(payload: Mapping[str, Any], settings: FilterSettings) -> dic
                 "fallback_reason": f"lifecycle_source_{status or 'unavailable'}",
             },
         }
+    tombstones: Mapping[str, Any] | None = None
+    if _catalog_admit_qmd_enabled():
+        try:
+            tombstones = _load_catalog_tombstones()
+        except ProjectionError:
+            return {
+                "documents": [],
+                "output_meta": {
+                    **counts,
+                    "fail_closed": True,
+                    "fallback_reason": "catalog_admission_unavailable",
+                },
+            }
+        if tombstones:
+            counts["filtered_tombstone"] = 0
+
     kept: list[dict[str, Any]] = []
     for record in payload.get("documents") or []:
-        counter, labels = filter_decision(record, settings)
+        counter, labels = filter_decision(record, settings, tombstones=tombstones)
         if counter is not None:
             counts[counter] += 1
             continue
