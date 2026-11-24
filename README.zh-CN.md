@@ -12,14 +12,14 @@ Markdown 即真相 · 哈希链 JSONL 事件 · 可重建 FTS5 索引 · 先核�
 
 <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue?style=flat-square" alt="License"></a>
 <a href="https://www.python.org/"><img src="https://img.shields.io/badge/python-3.11%2B-3776AB?style=flat-square&logo=python&logoColor=white" alt="Python 3.11+"></a>
-<a href="#-现状与边界"><img src="https://img.shields.io/badge/release-v0.5.0-2563EB?style=flat-square" alt="Release v0.5.0"></a>
+<a href="#-现状与边界"><img src="https://img.shields.io/badge/candidate-v0.6.0-2563EB?style=flat-square" alt="0.6.0 candidate"></a>
 <a href="#-mcp-工具"><img src="https://img.shields.io/badge/MCP-15_tools_(%2B3_opt--in),_3_resources_(%2B1_opt--in)-8B5CF6?style=flat-square" alt="15 MCP tools (+3 opt-in), 3 resources (+1 opt-in)"></a>
 <a href="#-会话库所有-agent-汇到一处"><img src="https://img.shields.io/badge/agent_readers-15-10B981?style=flat-square" alt="15 agent readers"></a>
 <a href="#-架构分层与端口"><img src="https://img.shields.io/badge/ports-13-0EA5E9?style=flat-square" alt="13 ports"></a>
-<a href="#-可选适配器"><img src="https://img.shields.io/badge/adapters-11_(off_by_default)-64748B?style=flat-square" alt="11 adapters (off by default)"></a>
+<a href="#-可选适配器"><img src="https://img.shields.io/badge/adapters-12_(off_by_default)-64748B?style=flat-square" alt="12 adapters (off by default)"></a>
 <a href="#评估"><img src="https://img.shields.io/badge/evaluation-bounded-D97706?style=flat-square" alt="Bounded evaluation"></a>
 
-<sub>数字以 <code>main</code> 为准；release 徽章是最近一次打标签的版本（v0.5.0）。</sub>
+<sub>这支是 0.6.0 候选。最近一次打标签的版本仍是 v0.5.0。还没有合进 <code>main</code>。</sub>
 
 </div>
 
@@ -48,12 +48,30 @@ agent CLI / 应用 ──reader──► 会话库（本地、已脱敏）
         │                         │
         │ MCP                     ├─► 会话 worker ─► 摘要、episode
         ▼                         ├─► 交接包（换一个 agent 接着做）
-     memfw-mcp ──► vault ◄── 人 ◄─┴─► dream：核对 · 整理 · 提炼 · 技能
-                    ├─ memories/*.md     （唯一真相）           （只出候选）
-                    ├─ attachments/*.md  （附件记录；原件在 vault 之外）
-                    ├─ events.jsonl      （哈希链审计日志）
-                    └─ index.sqlite3     （FTS5，可重建）
+     memfw-mcp ──► Runtime ──► vault ◄─┴─► dream v0（只出候选）
+                    │             ├─ memories/*.md     （唯一真相）
+                    │             ├─ attachments/*.md  （附件记录；原件在 vault 之外）
+                    │             ├─ events.jsonl      （哈希链审计日志）
+                    │             └─ index.sqlite3     （FTS5，可重建）
+                    │
+                    ├─ 默认搜索：fts / hybrid / vector，走上面的索引
+                    └─ 可选 RecallKernel.search(boundary)
+                          ├─ 内置 RecallProvider（FTS、会话库）
+                          └─ 适配器，写进 runtime.recall.adapters 才启用
+                                （bm25s、Qdrant、QMD、remote……）
+                                只读，不写 vault
 ```
+
+**这支上的 0.6.0 候选，每条一句：**
+
+- 有界召回内核只叫边界点名的 provider。`Runtime.build_recall_kernel()` 组装它。默认搜索仍是 `hybrid`。
+- `RecallProvider` 适配器接在这个内核上。FTS 和会话库是内置的；QMD、bm25s、Qdrant、remote 只有配置了才跑。
+- 笔记只切一次。QMD、bm25s、Qdrant 用同一批块。
+- 对话 v3 加上通用导入、会话、记忆和笔记链接、有界的 worker 扫描，以及可续跑的回填。
+- 做梦 v0 只暂存检索经验、MinHash/LSH 去重和冲突候选。进不进 vault 仍由人决定。
+- Searchable memory 默认不召回变更事件。事件命中单独占一行 scope，不加进其他行的 `hit_count`。
+- Qdrant 召回会核对 embedder 指纹，也可以走 sparse-hybrid 查询。
+- remote 适配器从配好的端点返回引用。memfw 不导入它，没列入配置就不启用。
 
 ## 🧭 设计原则
 
@@ -77,7 +95,7 @@ uv venv .venv && uv sync --frozen --extra dev   # 或：python -m venv .venv && 
 . .venv/bin/activate
 ```
 
-装好后有两个命令：`memfw`（命令行）和 `memfw-mcp`（stdio MCP 服务）。`memfw --version` 打印已安装的版本（`memfw 0.5.0`），发版冒烟测试会用它核对。`memfw --help` 把命令分成 Daily、Approval、Ops、Export 四组显示。
+装好后有两个命令：`memfw`（命令行）和 `memfw-mcp`（stdio MCP 服务）。`memfw --version` 打印已安装的版本（这支上是 `memfw 0.6.0`），发版冒烟测试会用它核对。`memfw --help` 把命令分成 Daily、Approval、Ops、Export 四组显示。
 
 建一个 vault，加一条记忆，再搜出来：
 
@@ -441,6 +459,7 @@ memfw 分成若干层，只允许向下依赖，并由 CI 强制检查：
 | `memfw-adapter-graphrag`（0.1.1） | `Deriver`（`graph`、`reports`） | 把 GraphRAG 3.3.0 当作离线批处理，输入是一代 `memfw projection export`（只取 `public` / `shared`）；`graphrag index` 只在被调用时运行，是一个本地子进程，除非 `cloud: true`，只连 loopback 的模型端点 | 已合并 |
 | `memfw-adapter-tailnet`（0.1.0） | `Ingestor` | 读 `tailscale status --json`（导出的文件，或一次有界的 CLI 调用），为新出现、重新上线、消失或有变化的机器生成只含身份字段的 `host-fact` 候选，默认 `local-private`；主机 id 是哈希，不读用户、密钥和端点信息；另出一份不含名字的白名单报告 | 已合并 |
 | `memfw-adapter-wikigen`（0.1.0） | `Deriver`（`wiki_page`） | 通过 loopback Ollama（或 stub）`ModelBackend`，把一个 `memfw-wiki-job/1` 工作包变成一个 `memfw-wiki-page/1` 页面候选；每句话都必须引用工作包里的来源，否则丢掉；页面隐私取来源里最严格的级别 | 已合并 |
+| `memfw-adapter-remote`（0.1.0） | `RecallProvider` | 只返回引用，走配好的端点（标准库传输）；memfw 不导入它；CI 的 wheel 清单里没有它 | 在这支上 |
 
 派生器的输出最高只到 `epistemic: inference`，必须经过审核才能成为记忆。召回适配器挂了或太慢时会被标成降级，FTS 照常回答。各适配器的细节见 [`docs/COMPONENTS.zh-CN.md`](docs/COMPONENTS.zh-CN.md)、[`docs/adapter-bm25s.md`](docs/adapter-bm25s.md)、[`docs/adapter-qdrant.md`](docs/adapter-qdrant.md)、[`docs/adapter-langextract.md`](docs/adapter-langextract.md)、[`docs/adapter-lightrag.md`](docs/adapter-lightrag.md)、[`docs/adapter-graphrag.md`](docs/adapter-graphrag.md)、[`docs/adapter-tailnet.md`](docs/adapter-tailnet.md)、[`docs/adapter-wikigen.md`](docs/adapter-wikigen.md)、[`docs/qmd-projection.md`](docs/qmd-projection.md) 以及各包自己的 `README.md`。
 
@@ -456,6 +475,8 @@ memfw 用小 PR 推进，每个 PR 只做一件事；截至 2026-11-20，已有 
 | 0.3.0 | 2026-11-17 | 可替换端口后面的分层内核、召回与上下文包 v2、认知类型与经人审核的经验点、把不确定性记成记录、概念层级、按条记忆的隐私级别与需显式开启的 clearance，以及跳过进行中会话的会话库。 |
 | 0.4.0 | 2026-11-18 | 附件及其文本代理、类型化边知识图谱、`memfw-http/3`（`/context`、经审核的 `/forget`），以及召回和派生适配器，全部默认关闭。 |
 | **0.5.0** | **2026-11-20** | Stage 流水线和 LLM Wiki 的契约及首批包、Tailscale 主机清单导入器、扛得住慢 embedder 的 Qdrant 同步，以及每个搜索和上下文回复里的 `retrieval_health`。 |
+| 0.5.1 | 2026-11-22，未打 tag | 会话卡、固定的交接续接字段、`conversations get --around`。已在 `main`（#122）。 |
+| 0.6.0 候选 | 未发布 | 有界召回内核、笔记分块、对话 v3、做梦 v0、searchable memory、Qdrant 召回、remote 适配器。在 `release/0.6.0-merge`，还没进 `main`。 |
 
 **v0.5.0 新增：** ports 0.4.0 里的 LLM Wiki 契约（`Citation.ref`、`memfw-wiki-page/1` 与 `memfw-wiki-job/1` 两种格式、`EntailmentChecker` 端口及其契约检查）；`memfw-pipeline` Stage 运行器（只带示例 stage）；每个 `memory_search`、`memory_context` v=2 和 `conversations_search` 回复里的 `retrieval_health`；`memfw-wiki-gate` 页面检查；两个新适配器 `memfw-adapter-tailnet`（`Ingestor`）和 `memfw-adapter-wikigen`（`Deriver`），全部默认关闭；Qdrant 适配器的 sync 能扛住慢的或出错的 embedder（0.1.3）。
 
@@ -469,18 +490,22 @@ memfw 用小 PR 推进，每个 PR 只做一件事；截至 2026-11-20，已有 
   - 加 `--apply` 后，依次：拿会话库的锁和 worker 的锁（任一被占就以 exit 3 退出），写一份校验过的备份，分批改写（每批都有防并发保护），改完复扫确认不再有变化，最后做完整性检查。
   - 需要改动主键的行只报告，不改写。
 
-### 进行中：0.5.1
+### 0.5.1，已在 `main`，未打 tag
 
-以下改动还在审查分支上，可能还会变：
+#122（`6a70e62d`，2026-11-22）已经落地：
 
 - 会话搜索的命中带上**会话卡**：摘要、标签、建议从哪里开始读。
-- **交接包**改为固定的一组字段。
-- **`conversations get --around`**：读取命中位置前后的一段对话。
-- 每个会话回复都写明 **`redaction_policy`**，并列出 **`omitted_fields`**（只列字段名，不含值）。
+- **交接包**始终带上续接字段。
+- **`conversations get --around`** 按存储偏移读取命中前后的一段对话。
+- 搜索、读取和交接都写明 **`redaction_policy`**，并列出 **`omitted_fields`**（只列字段名，不含值）。
 
-### 计划：0.6.0
+### 0.6.0 候选
 
-只是方向，不是承诺：
+在 `release/0.6.0-merge`。还没合进 `main`，没打 tag，也没发布。每条一句的清单在[memfw 是什么](#memfw-是什么)。这支的数字在[测试](#-测试)。
+
+### 不在这个候选里
+
+下面仍只是方向：
 
 - **元认知**：每个 agent 的工作规则作为经审核的记忆存在 vault 里，再从这里下发给 agent；另外为任务级的细小事实定写入规范。
 - **可编辑的记忆视图**：带防护的、可编辑的 Obsidian vault 视图。每次编辑仍然记成事件，并经过审核。
@@ -492,11 +517,21 @@ memfw 用小 PR 推进，每个 PR 只做一件事；截至 2026-11-20，已有 
 
 | 关卡 | 检查什么 | 位置 |
 |---|---|---|
-| 测试集 | 6,789 个 pytest 测试（v0.5.0 加 #118–#119 时的数量），覆盖 vault、事件日志、索引、各 reader、脱敏、会话、交接、dream、MCP、HTTP 和每个适配器的契约 | [`tests/`](tests)，`pytest -q` |
+| 测试集 | 这个候选：7,485 通过，28 跳过。Python 3.14.8 退出码 0。Python 3.11.16 有 1 条 teardown 错误，是运行期间本机会话库被改了；该文件单独再跑通过。细节和更早的门禁数字见 [`docs/testing/0.6.0.md`](docs/testing/0.6.0.md) | [`tests/`](tests)，`pytest -q` |
 | 架构守卫 | 包的分层表、只减不增的导入白名单、替换演练、逐字节一致性测试工具 | [`tests/architecture/`](tests/architecture)、[`tests/harness/`](tests/harness)、`tests/test_architecture_layers.py`、`tests/test_swap_drills.py` |
 | 静态检查 | `ruff`；`src` 和带类型的包跑 `mypy` | CI 的 `checks` 任务 |
 | 独立 wheel | 每个包单独构建 wheel，在不含 memfw 源码的干净环境里安装并冒烟测试 | `standalone-wheels` 任务、[`tests/standalone/wheel_smoke.py`](tests/standalone/wheel_smoke.py) |
 | CI | 每次 push 和 PR，GitHub Actions 都会跑 `checks` 和 `standalone-wheels` | [`.github/workflows/ci.yml`](.github/workflows/ci.yml) |
+
+**这个候选**（`185ea164`，父提交 `b9ebb5ba` 和 `230b1ac8`）。pytest 串行，没有 xdist。Gitea 预检那一格等这次 run 记下来再填。独立验收没有在这笔提交上重跑；通过、失败和失败归类见 [`docs/testing/0.6.0.md`](docs/testing/0.6.0.md)。
+
+| 检查 | 结果 |
+|---|---|
+| Python 3.14.8 全量 | 7,485 通过，28 跳过，退出码 0 |
+| Python 3.11.16 全量 | 7,485 通过，28 跳过，1 条 teardown 错误，退出码 1。同一文件单独跑：23 通过，退出码 0。归类：运行期间本机会话库的修改时间变了 |
+| `185ea164` 的 Gitea 预检 | run 196，6/6 成功（1134 秒）。job：linux-shard (0)、linux-shard (1)、linux-shard (2)、quality、standalone、macos |
+| 公开题库的内核对照 | 待补 |
+| 私人题库的配对比较 | 待补 |
 
 **测试做法**
 
@@ -526,6 +561,8 @@ memfw 用小 PR 推进，每个 PR 只做一件事；截至 2026-11-20，已有 
 
 完整证据和局限见 [`docs/evaluation.md`](docs/evaluation.md)。
 
+0.6.0 公开题库的内核对照，以及私人题库的配对比较，都是**待补**。这份 README 不给这两处写数字。
+
 ## 📚 文档地图
 
 | 文档 | 内容 |
@@ -553,13 +590,19 @@ memfw 用小 PR 推进，每个 PR 只做一件事；截至 2026-11-20，已有 
 | [`docs/v1-integration.md`](docs/v1-integration.md)、[`docs/READONLY-SERVICE-UPGRADE.md`](docs/READONLY-SERVICE-UPGRADE.md) | 联邦接口（`memfw-http/2` 与 `/3`、`/context`、`/forget`）与服务升级 |
 | [`docs/evaluation.md`](docs/evaluation.md)、[`reports/`](reports)、[`results/`](results) | 评估证据、多模态因果语料、C4 上下文包评估 |
 | [`docs/RELEASE-READINESS.md`](docs/RELEASE-READINESS.md) | 实测检查结果与已知局限 |
+| [`docs/recall-kernel.md`](docs/recall-kernel.md) | 召回内核契约。文件开头仍写着内核还没实现；这支上已有 `memfw.recall.kernel` |
+| [`docs/note-chunking.md`](docs/note-chunking.md) | QMD、bm25s、Qdrant 共用的一次分块 |
+| [`docs/fallback.md`](docs/fallback.md) | 共用的后备开关 |
+| [`docs/qmd-query.md`](docs/qmd-query.md) | QMD 查询关键词 |
+| [`docs/testing/0.6.0.md`](docs/testing/0.6.0.md) | 这个候选的实测数字 |
+| [`contracts/conversations-v3.md`](contracts/conversations-v3.md)、[`contracts/searchable-memory-v1.md`](contracts/searchable-memory-v1.md)、[`contracts/qdrant-recall-v1.md`](contracts/qdrant-recall-v1.md)、[`contracts/remote-recall-v1.md`](contracts/remote-recall-v1.md)、[`contracts/note-ingest-v1.md`](contracts/note-ingest-v1.md)、[`contracts/note-query-keywords-v1.md`](contracts/note-query-keywords-v1.md)、[`contracts/fallback-switch-v1.md`](contracts/fallback-switch-v1.md)、[`contracts/source-split-report-v1.md`](contracts/source-split-report-v1.md) | 这支上的 0.6.0 契约 |
 | [`docs/legacy-design-notes.md`](docs/legacy-design-notes.md) | 早期设计笔记（历史资料） |
 
 除 `COMPONENTS` 和 `retrieval-health` 外，`docs/` 下的文档目前只有英文版。
 
 ## 📍 现状与边界
 
-发版状态：**v0.5.0**（2026-11-20）。Apache-2.0 许可，在单机上离线运行，没有发布到 PyPI。已经实现：vault 与哈希链事件日志、保留策略与 `10MB` 预算、可重建的 FTS5 索引与读路径（按词匹配、概念别名、多跳）、认知类型、因果分级与经人审核的经验点、带十三个端口和 `memfw.runtime` 组装根的分层内核、`two_stage` 召回、带槽位、资源和 `if_version` 的上下文包 v2、待解问题、召回标签与佐证、概念层级与关系类型表、隐私级别与按需开启的 clearance、MCP 服务、notes 索引与代码检索、只读转录索引、带 15 个 reader 的会话库、跳过进行中会话的 settled 导入、共享与 worker（附一个默认关闭的 DeepSeek 打标签适配器）、交接包、dream（核对、整理、提炼、预算、技能、待解问题候选）、OKF v0.2 导出与导入、Obsidian 投影，以及只读 HTTP 服务（`memfw-http/2`）。逐条变更见 [`CHANGELOG.md`](CHANGELOG.md)。
+发版状态：**0.6.0 候选**，在 `release/0.6.0-merge`。还没合进 `main`，没打 tag，也没发布。最近一次打标签的版本仍是 **v0.5.0**（2026-11-20）。Apache-2.0 许可，在单机上离线运行，没有发布到 PyPI。已经实现：vault 与哈希链事件日志、保留策略与 `10MB` 预算、可重建的 FTS5 索引与读路径（按词匹配、概念别名、多跳）、认知类型、因果分级与经人审核的经验点、带十三个端口和 `memfw.runtime` 组装根的分层内核、`two_stage` 召回、带槽位、资源和 `if_version` 的上下文包 v2、待解问题、召回标签与佐证、概念层级与关系类型表、隐私级别与按需开启的 clearance、MCP 服务、notes 索引与代码检索、只读转录索引、带 15 个 reader 的会话库、跳过进行中会话的 settled 导入、共享与 worker（附一个默认关闭的 DeepSeek 打标签适配器）、交接包、dream（核对、整理、提炼、预算、技能、待解问题候选）、OKF v0.2 导出与导入、Obsidian 投影，以及只读 HTTP 服务（`memfw-http/2`）。这个候选另外有可选的召回内核、统一的笔记分块、对话 v3、做梦 v0、searchable memory、Qdrant 召回路径和 remote 适配器。逐条变更见 [`CHANGELOG.md`](CHANGELOG.md)。
 
 各版本加了什么、`main` 上已有什么、接下来做什么，见[迭代](#-迭代)。
 

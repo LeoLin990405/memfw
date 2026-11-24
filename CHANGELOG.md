@@ -15,28 +15,63 @@ projections out of the vault; see the 0.4.0
 [Compatibility / upgrade notes](#compatibility--upgrade-notes) and, for
 `0.1.x` → `0.2.0`, [Compatibility and upgrade](#compatibility-and-upgrade).
 
-## [Unreleased]
+## [0.6.0] — 未发布
 
-### 0.6.0
+Candidate on `release/0.6.0-merge`. Not merged to `main`, not tagged, and not
+published. The date is left blank until the release is cut. The package
+version is `0.6.0` (`pyproject.toml`, `memfw.__version__`, and the `memfw` and
+`memfw-notes` MCP `serverInfo` versions). The vault format is unchanged.
 
-Integrated on `release/0.6.0-merge` from work that was already delivered and
-accepted. The package version is unchanged. This section is not a release.
+Default `memory_search` mode is still `hybrid`. It does not call the recall
+kernel. `Runtime.build_recall_kernel()` builds the kernel, and
+`RecallKernel.search` calls only the providers named by the boundary.
 
-- Bounded recall kernel, with `RecallProvider` adapters for FTS5, the
-  conversation store, QMD memory, QMD notes, bm25s, and Qdrant.
+### Added
+
+- Bounded recall kernel, as above.
+- Unified `RecallProvider` adapters on that kernel: built-in FTS5 and the
+  conversation store, plus QMD memory, QMD notes, bm25s, and Qdrant when
+  configured. An adapter stays off until it is listed.
 - Unified note chunking. One chunker feeds the QMD, bm25s, and Qdrant inputs.
 - Conversations v3: generic ingest, sessions, memory and note links, a bounded
   worker scan, resumable backfill, and pure-Chinese query terms.
 - Dream v0: retrieval-experience candidates, MinHash and LSH dedup, and
   conflict candidates.
 - Shared fallback switch for recall and conversations.
-- Qdrant recall from `gemini/qdrant`: embedder fingerprint check, the
-  in-flight unavailable reason, and the sparse-hybrid query path.
+- Qdrant recall from `gemini/qdrant` (`bc7ed773`): embedder fingerprint check,
+  the in-flight unavailable reason, and the sparse-hybrid query path.
 - Searchable memory: change events stay out of default recall. Callers opt in
   with `scope=events`, `scope=all`, or `intent=progress`. The events channel
   is its own scope row (`source=events`). That row's `hit_count` counts only
   the events round and is not added to memory, notes, or conversation rows.
   The row is absent when events are off, which is the default.
+- Remote recall adapter `memfw-adapter-remote` 0.1.0 from `gemini/remote`
+  (`230b1ac8`). The merge adds the package, the contract, and the tests.
+  memfw does not import it. It stays off until configured. The CI wheel list
+  does not build it.
+
+## [0.5.1] — 2026-11-22
+
+On `main` as `6a70e62d` (#122). Not tagged. The heading date is that commit's
+date, not a release date.
+
+### Added
+
+- Conversation search hits carry a session card: summary, tags, and
+  `suggested_start`. `suggested_start` is the store offset of the hit, or
+  null when the result has no turn hit. `intent` and `outcome` are copied
+  from stored tags when those strings are non-empty.
+- Handoff packs always include the continuation keys `goal`, `decisions`,
+  `open_questions`, `constraints`, `files`, `next_step`, and `evidence_refs`.
+  Search, get, and handoff responses also name `redaction_policy` and
+  `omitted_fields` (names only).
+- `memfw conversations get --around` reads a window around a store offset
+  (the number after `@` in a turn ref, and `session_card.suggested_start`),
+  not a turn index.
+
+The notes below were already on `main` and had no version heading. They are
+not part of 0.6.0. Redaction gap fixes are #118. `conversations reredact` is
+#119. The rest landed with #122.
 
 ### Fixed
 

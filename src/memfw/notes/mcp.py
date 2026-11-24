@@ -47,7 +47,7 @@ from .index import (
 from .path_map import NotePathMap, clean_relative_note_path, exact_disk_file
 from .retrieval import HttpRerankerProvider, NotesRetriever, RetrievalConfig, query_coverage
 
-SERVER_INFO = {"name": "memfw-notes", "version": "0.5.0"}
+SERVER_INFO = {"name": "memfw-notes", "version": "0.6.0"}
 CLEARANCE_ENV = "MEMFW_NOTES_CLEARANCE"
 PROTOCOL = "2024-11-05"
 

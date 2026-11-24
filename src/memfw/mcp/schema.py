@@ -7,7 +7,7 @@ from typing import Any
 from memfw.ports.models import TAG_OUTCOMES, TASK_TYPES
 from memfw.ports.searchable import SEARCHABLE_SCOPES
 
-SERVER_INFO = {"name": "memfw", "version": "0.5.0"}
+SERVER_INFO = {"name": "memfw", "version": "0.6.0"}
 PROTOCOL = "2024-11-05"
 INSTRUCTIONS = (
     "memfw exposes a local Markdown memory vault. Use memory_search before answering "
