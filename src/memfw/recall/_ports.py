@@ -17,6 +17,12 @@ from typing import TYPE_CHECKING
 
 if TYPE_CHECKING or "." in (__package__ or ""):
     from ..ports.fallback import forced as forced
+    from ..ports.fts import (
+        fts_safe_tokens as fts_safe_tokens,
+    )
+    from ..ports.fts import (
+        sanitize_fts_query as sanitize_fts_query,
+    )
     from ..ports.protocols import RecallProvider
     from ..ports.searchable import (
         CHANGE_EVENT_KIND as CHANGE_EVENT_KIND,
@@ -50,6 +56,12 @@ if TYPE_CHECKING or "." in (__package__ or ""):
     )
 else:  # the standalone memfw-recall wheel (packages/memfw-recall)
     from memfw_ports.fallback import forced as forced
+    from memfw_ports.fts import (
+        fts_safe_tokens as fts_safe_tokens,
+    )
+    from memfw_ports.fts import (
+        sanitize_fts_query as sanitize_fts_query,
+    )
     from memfw_ports.protocols import RecallProvider
     from memfw_ports.searchable import (
         CHANGE_EVENT_KIND as CHANGE_EVENT_KIND,

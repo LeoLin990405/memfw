@@ -15,7 +15,15 @@ import sqlite3
 from collections.abc import Callable, Sequence
 from typing import Any
 
-from ._ports import Availability, Candidate, ProviderUnavailable, RecallBudget, forced
+from ._ports import (
+    Availability,
+    Candidate,
+    ProviderUnavailable,
+    RecallBudget,
+    forced,
+    fts_safe_tokens,
+    sanitize_fts_query,
+)
 
 SIMPLE_VERSION = "0.7.1"
 _TOKENIZE = ("unicode61", "simple")
@@ -205,28 +213,38 @@ def _stored_fallback_body(body: str) -> str:
     return " ".join(_fallback_terms(body))
 
 
-def _and_then_or(connection: sqlite3.Connection, query: str, limit: int) -> list[str]:
-    """Quoted AND first. An empty AND with more than one term falls through to OR."""
-
-    quoted = ['"' + term.replace('"', '""') + '"' for term in _fallback_terms(query)]
-    if not quoted:
-        return []
-    found = search_memory_fts(connection, " AND ".join(quoted), limit)
-    if found or len(quoted) == 1:
-        return found
-    return search_memory_fts(connection, " OR ".join(quoted), limit)
-
-
-def search_memory_fts(connection: sqlite3.Connection, query: str, limit: int) -> list[str]:
+def _exec_memory_fts(
+    connection: sqlite3.Connection, match_expr: str, limit: int
+) -> list[str]:
     try:
         rows = connection.execute(
             "SELECT memory_id FROM memfw_boundary_fts WHERE memfw_boundary_fts MATCH ? "
             "ORDER BY rank LIMIT ?",
-            (query, limit),
+            (match_expr, limit),
         ).fetchall()
     except sqlite3.Error as exc:
         raise ProviderUnavailable("fts_query") from exc
     return [str(row[0]) for row in rows if row[0]]
+
+
+def _and_then_or(connection: sqlite3.Connection, query: str, limit: int) -> list[str]:
+    """Quoted AND first. An empty AND with more than one term falls through to OR."""
+
+    terms = [term for term in _fallback_terms(query) if fts_safe_tokens(term)]
+    quoted = ['"' + term.replace('"', '""') + '"' for term in terms]
+    if not quoted:
+        return []
+    found = _exec_memory_fts(connection, " AND ".join(quoted), limit)
+    if found or len(quoted) == 1:
+        return found
+    return _exec_memory_fts(connection, " OR ".join(quoted), limit)
+
+
+def search_memory_fts(connection: sqlite3.Connection, query: str, limit: int) -> list[str]:
+    safe_expr = sanitize_fts_query(query)
+    if safe_expr is None:
+        return []
+    return _exec_memory_fts(connection, safe_expr, limit)
 
 
 class SimpleFtsProvider:
@@ -287,10 +305,14 @@ class SimpleFtsProvider:
         as_of: Any,
     ) -> Sequence[Candidate]:
         del budget, tenant, as_of
+        safe_tokens = fts_safe_tokens(query)
+        if not safe_tokens:
+            return []
+        cleaned_query = " ".join(safe_tokens)
         if self.tokenizer_reason == "fallback_forced":
-            prepared, reason = query, "fallback_forced"
+            prepared, reason = cleaned_query, "fallback_forced"
         else:
-            prepared, reason = prepare_query(query, self.segment)
+            prepared, reason = prepare_query(cleaned_query, self.segment)
             if reason:
                 self.tokenizer_reason = reason
         if (
@@ -299,6 +321,11 @@ class SimpleFtsProvider:
             and _has_cjk(query)
         ):
             ids = _and_then_or(self.connection, query, limit)
+        elif self.tokenizer == "simple" and not reason:
+            try:
+                ids = _exec_memory_fts(self.connection, prepared, limit)
+            except ProviderUnavailable:
+                ids = search_memory_fts(self.connection, query, limit)
         else:
             try:
                 ids = search_memory_fts(self.connection, prepared, limit)
