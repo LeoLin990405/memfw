@@ -20,9 +20,12 @@ import sqlite3
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 
-from memfw_catalog_contract import Tombstone
+from memfw_catalog_contract.models import Tombstone  # type: ignore[import-untyped]
+
+if TYPE_CHECKING:
+    from memfw.ontology.model import Concept, Label
 
 MAX_QUERY_LIMIT = 200
 
@@ -86,7 +89,7 @@ def _status(connection: sqlite3.Connection) -> CatalogStatus:
         raise CatalogQueryError("corrupt") from exc
 
 
-def _labels(value: object) -> tuple[object, ...]:
+def _labels(value: object) -> tuple[Label, ...]:
     from memfw.ontology.model import Label
 
     if not isinstance(value, list):
@@ -107,7 +110,7 @@ def _labels(value: object) -> tuple[object, ...]:
     return tuple(labels)
 
 
-def _concepts(connection: sqlite3.Connection) -> dict[str, object]:
+def _concepts(connection: sqlite3.Connection) -> dict[str, Concept]:
     from memfw.ontology.model import Concept
 
     try:

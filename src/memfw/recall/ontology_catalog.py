@@ -19,7 +19,7 @@ import os
 from collections.abc import Mapping, Sequence
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from memfw_catalog.query import MAX_QUERY_LIMIT, AboutHit, CatalogQuery, CatalogQueryError
 
@@ -124,7 +124,9 @@ class CatalogOntologyProvider:
         return candidates
 
 
-def _candidate_ref(hit: AboutHit) -> tuple[str | None, str | None]:
+def _candidate_ref(
+    hit: AboutHit,
+) -> tuple[str | None, Literal["memory_id", "path"] | None]:
     if hit.kind == "memory" and hit.ref.startswith("mem:"):
         identifier = hit.ref[4:]
         return (identifier, "memory_id") if identifier else (None, None)

@@ -278,7 +278,7 @@ def search_cards(
     clearance: frozenset[str] | None,
     allowed_sources: tuple[str, ...],
     limit: int = 20,
-) -> list[dict]:
+) -> list[dict[str, Any]]:
     """Search only card ids and statements, with deterministic id ordering."""
     scope = _scope(tenant, clearance, allowed_sources)
     if scope is None or not isinstance(query, str):
@@ -294,7 +294,7 @@ def search_cards(
     directory = repository.root / "knowledge" / "cards"
     if not directory.is_dir():
         return []
-    matches: list[dict] = []
+    matches: list[dict[str, Any]] = []
     for path in sorted(Path(directory).glob("*.md")):
         try:
             card = repository.get_knowledge_card(path.stem)
@@ -323,7 +323,7 @@ def card_read(
     tenant: str,
     clearance: frozenset[str] | None,
     allowed_sources: tuple[str, ...],
-) -> dict:
+) -> dict[str, Any]:
     """Read one card through the same resolver and visibility rules as search."""
     scope = _scope(tenant, clearance, allowed_sources)
     if scope is None:
