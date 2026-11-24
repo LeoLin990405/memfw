@@ -168,10 +168,9 @@ def _unquote_yaml_scalar(raw: str) -> str | bool:
         return inner
     if len(val) >= 2 and val[0] == "'" and val[-1] == "'":
         return val[1:-1].replace("''", "'")
-    low = val.lower()
-    if low in {"off", "false", "no", "n"}:
+    if val in {"off", "Off", "OFF", "false", "False", "FALSE", "no", "No", "NO"}:
         return False
-    if low in {"on", "true", "yes", "y"}:
+    if val in {"on", "On", "ON", "true", "True", "TRUE", "yes", "Yes", "YES"}:
         return True
     return val
 
@@ -346,7 +345,7 @@ def _extract_mode_from_flow_runtime(rt_map: dict[str, Any]) -> WriteGateMode | N
     wg = rt_map["write_gate"]
     if not isinstance(wg, dict):
         raise ValueError("runtime.write_gate in vault.yaml must be a mapping")
-    if "mode" not in wg or wg["mode"] is None:
+    if "mode" not in wg:
         return None
     return parse_write_gate_mode_literal(wg["mode"])
 
@@ -467,7 +466,15 @@ def _read_vault_yaml_mode_stdlib(vault: Path | str) -> WriteGateMode | None:
                 return _extract_mode_from_flow_runtime({"write_gate": parsed_flow})
             continue
 
+        is_wg_mode = (
+            len(stack) == 2
+            and stack[0][1] == "runtime"
+            and stack[1][1] == "write_gate"
+            and key_name == "mode"
+        )
         if val_part in {"|", "|-", "|+", ">", ">-", ">+"}:
+            if is_wg_mode:
+                return parse_write_gate_mode_literal(None)
             block_scalar_indent = indent
             continue
 
@@ -485,16 +492,13 @@ def _read_vault_yaml_mode_stdlib(vault: Path | str) -> WriteGateMode | None:
                 if val_part in {"null", "~"}:
                     return None
                 raise ValueError("runtime.write_gate in vault.yaml must be a mapping")
-            if (
-                len(stack) == 2
-                and stack[0][1] == "runtime"
-                and stack[1][1] == "write_gate"
-                and key_name == "mode"
-            ):
+            if is_wg_mode:
                 if in_single or in_double:
                     raise ValueError("multiline write_gate.mode is invalid in vault.yaml")
                 return parse_write_gate_mode_literal(_unquote_yaml_scalar(val_part))
         else:
+            if is_wg_mode:
+                return parse_write_gate_mode_literal(None)
             stack.append((indent, key_name))
     return None
 

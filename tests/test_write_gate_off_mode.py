@@ -24,10 +24,18 @@ def _write_vault_yaml(tmp_path: Path, name: str, yaml_text: str) -> Path:
     "yaml_text",
     [
         "runtime:\n  write_gate:\n    mode: off\n",
+        "runtime:\n  write_gate:\n    mode: Off\n",
         "runtime:\n  write_gate:\n    mode: OFF\n",
+        "runtime:\n  write_gate:\n    mode: oFf\n",
         "runtime:\n  write_gate:\n    mode: false\n",
+        "runtime:\n  write_gate:\n    mode: False\n",
+        "runtime:\n  write_gate:\n    mode: FALSE\n",
         "runtime:\n  write_gate:\n    mode: no\n",
+        "runtime:\n  write_gate:\n    mode: No\n",
+        "runtime:\n  write_gate:\n    mode: NO\n",
         "runtime: {write_gate: {mode: off}}\n",
+        "runtime: {write_gate: {mode: false}}\n",
+        "runtime: {write_gate: {mode: no}}\n",
         "runtime:\n  write_gate: {mode: off}\n",
         "runtime:\n  write_gate:\n    mode: 'off'\n",
         'runtime:\n  write_gate:\n    mode: "off"\n',
@@ -55,10 +63,13 @@ def test_quoted_shadow_and_enforce_unchanged(tmp_path: Path) -> None:
     [
         "runtime:\n  write_gate:\n    mode: true\n",
         "runtime:\n  write_gate:\n    mode: True\n",
+        "runtime:\n  write_gate:\n    mode: TRUE\n",
         "runtime:\n  write_gate:\n    mode: on\n",
+        "runtime:\n  write_gate:\n    mode: On\n",
         "runtime:\n  write_gate:\n    mode: ON\n",
         "runtime:\n  write_gate:\n    mode: yes\n",
-        "runtime:\n  write_gate:\n    mode: y\n",
+        "runtime:\n  write_gate:\n    mode: Yes\n",
+        "runtime:\n  write_gate:\n    mode: YES\n",
         "runtime: {write_gate: {mode: true}}\n",
         "runtime: {write_gate: {mode: on}}\n",
     ],
@@ -76,6 +87,38 @@ def test_boolean_true_in_yaml_rejected_with_allowed_values_and_quote_hint(
         assert "quote" in msg.lower()
         assert str(tmp_path) not in msg
         assert "/" not in msg
+
+
+@pytest.mark.parametrize(
+    "yaml_text",
+    [
+        "runtime:\n  write_gate:\n    mode: n\n",
+        "runtime:\n  write_gate:\n    mode: N\n",
+        "runtime:\n  write_gate:\n    mode: FaLsE\n",
+        "runtime:\n  write_gate:\n    mode: nO\n",
+        "runtime:\n  write_gate:\n    mode: y\n",
+        "runtime:\n  write_gate:\n    mode: Y\n",
+        "runtime:\n  write_gate:\n    mode: oN\n",
+        "runtime:\n  write_gate:\n    mode: tRuE\n",
+        "runtime:\n  write_gate:\n    mode: yEs\n",
+        "runtime: {write_gate: {mode: n}}\n",
+        "runtime: {write_gate: {mode: FaLsE}}\n",
+        "runtime:\n  write_gate:\n    mode:\n",
+        "runtime:\n  write_gate:\n    mode:   # comment\n",
+        "runtime:\n  write_gate:\n    mode:\n      nested: enforce\n",
+        "runtime:\n  write_gate:\n    mode: |\n      invalid\n",
+        "runtime:\n  write_gate:\n    mode: null\n",
+        "runtime:\n  write_gate:\n    mode: ~\n",
+        "runtime: {write_gate: {mode: null}}\n",
+    ],
+)
+def test_yaml_non_boolean_edge_and_empty_mode_fail_closed_in_both_parsers(
+    tmp_path: Path, yaml_text: str
+) -> None:
+    vault = _write_vault_yaml(tmp_path, "v_edge_fail", yaml_text)
+    for fn in (resolve_write_gate_mode, detect_configured_write_gate_mode):
+        with pytest.raises(ValueError):
+            fn(vault, environ={})
 
 
 def test_direct_bool_mode_literal_parsing() -> None:
@@ -134,6 +177,15 @@ def test_env_string_false_still_rejected_and_tighten_only_preserved(tmp_path: Pa
             detect_configured_write_gate_mode(
                 vault_off, environ={"MEMFW_WRITE_GATE_MODE": bad_env}
             )
+
+    vault_enforce = _write_vault_yaml(
+        tmp_path, "v_tight_enf", "runtime:\n  write_gate:\n    mode: enforce\n"
+    )
+    assert resolve_write_gate_mode(vault_enforce, mode=False, environ={}) == "enforce"  # type: ignore[arg-type]
+    assert (
+        detect_configured_write_gate_mode(vault_enforce, mode=False, environ={})  # type: ignore[arg-type]
+        == "enforce"
+    )
 
     vault_true = _write_vault_yaml(
         tmp_path, "v_tight_true", "runtime:\n  write_gate:\n    mode: true\n"
