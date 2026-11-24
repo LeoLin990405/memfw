@@ -47,26 +47,16 @@ from tests.conversation_fixtures import (
     turn,
     write_store,
 )
-from tests.real_home_guard import inspecting_real_home
+from tests.real_home_guard import assert_real_home_untouched, guard_provenance
 
 NOW = datetime(2026, 1, 6, 12, 0, tzinfo=UTC)
-REAL_DATA = Path(os.path.expanduser("~")) / ".local" / "share" / "memfw"
 
 
 @pytest.fixture(autouse=True)
 def real_home_untouched(isolated_home: Path) -> Any:  # noqa: F811
-    def state() -> Any:
-        try:
-            return sorted((entry.name, entry.stat().st_mtime_ns) for entry in REAL_DATA.iterdir())
-        except OSError:
-            return None
-
-    with inspecting_real_home():
-        before = state()
+    before = guard_provenance()
     yield
-    assert Path.home() == isolated_home
-    with inspecting_real_home():
-        assert state() == before
+    assert_real_home_untouched(isolated_home, since=before)
 
 
 class FakeBackend:

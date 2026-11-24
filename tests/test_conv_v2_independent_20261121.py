@@ -8,7 +8,6 @@ or the developer's own acceptance tests.
 from __future__ import annotations
 
 import json
-import os
 import random
 import socket
 import sqlite3
@@ -46,12 +45,11 @@ from tests.conversation_fixtures import (
     turn,
     write_store,
 )
-from tests.real_home_guard import inspecting_real_home
+from tests.real_home_guard import assert_real_home_untouched, guard_provenance
 
 SPEC = "memfw_adapter_deepseek:factory"
 TEST_KEY = "sk-test-independent-0000000000000000"
 CANARY = "PRIVATE_CANARY_9c4e_内部工单"
-REAL_DATA = Path(os.path.expanduser("~")) / ".local" / "share" / "memfw"
 
 _CONNECT = socket.socket.connect
 _CONNECT_EX = socket.socket.connect_ex
@@ -85,18 +83,9 @@ def _loopback_only(disable_network: None, monkeypatch: pytest.MonkeyPatch) -> No
 
 @pytest.fixture(autouse=True)
 def _real_home_untouched(isolated_home: Path) -> Any:  # noqa: F811
-    def snapshot() -> Any:
-        try:
-            return sorted((entry.name, entry.stat().st_mtime_ns) for entry in REAL_DATA.iterdir())
-        except OSError:
-            return None
-
-    with inspecting_real_home():
-        before = snapshot()
+    before = guard_provenance()
     yield
-    assert Path.home() == isolated_home
-    with inspecting_real_home():
-        assert snapshot() == before
+    assert_real_home_untouched(isolated_home, since=before)
 
 
 @pytest.fixture

@@ -9,7 +9,7 @@ from typing import Any
 
 import pytest
 
-from tests.real_home_guard import guarding
+from tests.real_home_guard import guarding, is_guard_active
 
 # CI installs only ``pip install -e '.[dev]'``. The adapter packages live in
 # this repo and are not dependencies of that extra, so tests import them from
@@ -32,14 +32,16 @@ for _source in _SOURCES:
 
 @pytest.fixture(autouse=True)
 def guard_real_home() -> Any:
-    """Fail any test that opens, connects to or lists a path under the real data dirs.
+    """Fail any test that touches protected real-home paths or deactivates the guard.
 
-    ``tests.real_home_guard`` has the dirs, the audit hook and
-    ``inspecting_real_home`` (for before/after snapshot fixtures only).
+    ``tests.real_home_guard`` provides ``PROTECTED_DIRS``, ``PROTECTED_WRITE_DIRS``,
+    the audit hook, and ``assert_real_home_untouched`` for in-process provenance checks
+    (``inspecting_real_home`` is reserved for guard self-test setup).
     """
 
     with guarding():
         yield
+        assert is_guard_active(), "real_home_guard was deactivated during the test"
 
 
 @pytest.fixture(autouse=True)
