@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import sqlite3
 import stat
@@ -345,6 +346,7 @@ class NotesGateway:
             query = str(args.get("query") or "")
             limit = max(1, min(int(args.get("limit", 10)), 50))
             tags = args.get("tags") or []
+            min_query_coverage = _parse_min_query_coverage(args.get("min_query_coverage"))
             retriever = NotesRetriever(
                 self.index,
                 config=RetrievalConfig(
@@ -353,6 +355,7 @@ class NotesGateway:
                     final_k=limit,
                     rrf_k=max(1, min(int(args.get("rrf_k", 60)), 1000)),
                     rerank_candidates=max(0, min(int(args.get("rerank_candidates", 0)), 500)),
+                    min_query_coverage=min_query_coverage,
                 ),
                 reranker=self.reranker,
                 trace_store=self.feedback_store,
@@ -397,6 +400,22 @@ class NotesGateway:
                 "results": [hit.as_dict() for hit in hits],
             }
         raise KeyError(name)
+
+
+def _parse_min_query_coverage(raw: Any) -> float | None:
+    """Validate optional ``min_query_coverage`` in ``[0.0, 1.0]``."""
+
+    if raw is None:
+        return None
+    if (
+        isinstance(raw, bool)
+        or not isinstance(raw, (int, float))
+        or not math.isfinite(raw)
+        or raw < 0.0
+        or raw > 1.0
+    ):
+        raise ValueError("min_query_coverage must be between 0 and 1")
+    return float(raw)
 
 
 def _related_note_path(item: Any) -> str | None:

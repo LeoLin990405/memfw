@@ -39,6 +39,7 @@ from typing import Any
 # to prove the search path never parses YAML.
 import yaml  # noqa: F401
 
+from memfw.mcp.fleet_schema import compat_tools
 from memfw.mcp.protocol import ProtocolMixin, _flag, _rpc_error, client_endpoint_fields
 from memfw.mcp.schema import INSTRUCTIONS, PROTOCOL, SEARCH_POLICIES, SERVER_INFO, TOOLS
 from memfw.mcp.tools_attachments import ATTACHMENT_TOOLS, AttachmentTools
@@ -52,6 +53,11 @@ from memfw.mcp.tools_dream import (
     DREAM_MAX_STAGED,
     DREAM_STAGE_INTERVAL_SECONDS,
     DreamTools,
+)
+from memfw.mcp.tools_fleet_compat import (
+    FleetCompatTools,
+    compat_clearance_is_valid,
+    resolve_fleet_compat,
 )
 from memfw.mcp.tools_history import HistoryTools
 from memfw.mcp.tools_memory import MemoryTools
@@ -110,6 +116,7 @@ class Gateway(
     DreamTools,
     UsageTools,
     AttachmentTools,
+    FleetCompatTools,
     ProtocolMixin,
 ):
     """MCP tool implementations bound to one local vault root."""
@@ -141,11 +148,13 @@ class Gateway(
         )
 
     def tools(self) -> list[dict[str, Any]]:
-        """``tools/list``: the mixins' list, plus the attachment tools when enabled."""
+        """``tools/list``: the mixins' list, plus the attachment/compat tools when enabled."""
 
         listed: list[dict[str, Any]] = super().tools()
         if self.attachment_tools_enabled():
             listed = [*listed, *ATTACHMENT_TOOLS]
+        if self.fleet_compat_enabled():
+            return compat_tools(listed)
         return listed
 
     def handlers(self) -> dict[str, Callable[[dict[str, Any]], Any]]:
@@ -156,6 +165,8 @@ class Gateway(
             )
         if self.attachment_tools_enabled():
             table.update(self.attachment_handlers())
+        if self.fleet_compat_enabled():
+            table.update(self.compat_handlers())
         return table
 
     def _handlers(self) -> dict[str, Callable[[dict[str, Any]], Any]]:
@@ -262,8 +273,14 @@ class Gateway(
         }
 
 
-def serve(root: Path | str, app: str | None = None) -> int:
-    gateway = Gateway(root, app=app)
+def serve(
+    root: Path | str,
+    app: str | None = None,
+    *,
+    fleet_compat: bool | None = None,
+    notes_gateway: Any = None,
+) -> int:
+    gateway = Gateway(root, app=app, fleet_compat=fleet_compat, notes_gateway=notes_gateway)
     sys.stderr.write("memfw MCP server ready\n")
     sys.stderr.flush()
     for line in sys.stdin:
@@ -295,13 +312,28 @@ def main(argv: list[str] | None = None) -> int:
         help="name of the app running this server, e.g. claude (or set MEMFW_APP); "
         "conversation sharing rules in vault.yaml apply to it",
     )
+    parser.add_argument(
+        "--fleet-compat",
+        action="store_true",
+        help="enable Fleet MCP compatibility layer (16 Fleet tools alongside memfw tools)",
+    )
     args = parser.parse_args(argv)
     root = args.root if args.root is not None else os.environ.get("MEMFW_ROOT")
     if root is None or not str(root).strip():
         parser.error("memfw vault root is required: pass --root or set MEMFW_ROOT")
-    if not clearance_is_valid(os.environ.get("MEMFW_MCP_CLEARANCE")):
+    root_path = Path(str(root)).expanduser()
+    compat_explicit = True if args.fleet_compat else None
+    try:
+        compat_enabled = resolve_fleet_compat(compat_explicit, root_path)
+    except ValueError as exc:
+        parser.error(str(exc))
+    raw_clearance = os.environ.get("MEMFW_MCP_CLEARANCE")
+    if compat_enabled:
+        if not compat_clearance_is_valid(raw_clearance):
+            parser.error("MEMFW_MCP_CLEARANCE must list only public, shared, fleet, local-private")
+    elif not clearance_is_valid(raw_clearance):
         parser.error("MEMFW_MCP_CLEARANCE must list only public, shared, local-private")
-    return serve(Path(str(root)), app=args.app)
+    return serve(Path(str(root)), app=args.app, fleet_compat=compat_explicit)
 
 
 if __name__ == "__main__":

@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import os
 from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from memfw.ports.privacy import REMOTE_CLEARANCE
 from memfw.runtime import build_runtime, history_refresh_seconds, resolve_settings
 
 __all__ = ["GatewayBase"]
@@ -32,16 +34,36 @@ class GatewayBase:
         allowed_sources: tuple[str, ...] | None = None,
         app: str | None = None,
         clearance: str | frozenset[str] | None = None,
+        fleet_compat: bool | None = None,
+        notes_gateway: Any = None,
     ) -> None:
         self.root = Path(root).expanduser()
+        from memfw.mcp.tools_fleet_compat import parse_compat_clearance, resolve_fleet_compat
+
+        self._fleet_compat = resolve_fleet_compat(fleet_compat, self.root)
+        self._notes_gateway = notes_gateway
+        self._locked_caller_app = ""
+        self._initialize_seen = False
+        self._operator_init_rejected = False
+        effective_clearance: str | frozenset[str] | None = clearance
+        if self._fleet_compat:
+            raw_clearance = (
+                clearance if clearance is not None else os.environ.get("MEMFW_MCP_CLEARANCE")
+            )
+            parsed_compat = parse_compat_clearance(raw_clearance)
+            effective_clearance = REMOTE_CLEARANCE if parsed_compat is None else parsed_compat
         settings = resolve_settings(
             embedder=embedder,
             tenant=tenant,
             entity_enabled=entity_enabled,
             allowed_sources=allowed_sources,
             app=app,
-            clearance=clearance,
+            clearance=effective_clearance,
         )
+        if self._fleet_compat and (
+            settings.app.strip().lower() == "operator" or settings.app.strip().startswith("-")
+        ):
+            raise ValueError("'operator' and dash-prefixed names are rejected for caller app")
         self.app = settings.app
         # The composition root owns the recall wiring and the index check: one
         # Runtime per Gateway, one InflightRegistry per Runtime. Every

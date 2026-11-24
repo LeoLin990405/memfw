@@ -114,6 +114,14 @@ class ProtocolMixin(GatewayBase):
         """``tools/list``: ``TOOLS`` (``memfw.mcp.tools_usage.UsageTools`` may add one)."""
         return TOOLS
 
+    def fleet_compat_enabled(self) -> bool:
+        """Whether S4 Fleet compatibility mode is active (default off)."""
+        return bool(getattr(self, "_fleet_compat", False))
+
+    def compat_initialize(self, params: dict[str, Any]) -> None:
+        """Hook called on ``initialize`` in compat mode (overridden by FleetCompatTools)."""
+        del params
+
     def respond(self, payload: dict[str, Any]) -> None:
         sys.stdout.write(json.dumps(payload, ensure_ascii=False) + "\n")
         sys.stdout.flush()
@@ -142,6 +150,8 @@ class ProtocolMixin(GatewayBase):
                 self.respond(_rpc_error(msg_id, -32602, "invalid params"))
             return
         if method == "initialize":
+            if self.fleet_compat_enabled():
+                self.compat_initialize(params)
             self.respond(
                 {
                     "jsonrpc": "2.0",
@@ -205,6 +215,11 @@ class ProtocolMixin(GatewayBase):
                 return
             try:
                 result = handler(arguments)
+                is_error = (
+                    self.fleet_compat_enabled()
+                    and isinstance(result, dict)
+                    and result.get("ok") is False
+                )
                 self.respond(
                     {
                         "jsonrpc": "2.0",
@@ -216,7 +231,7 @@ class ProtocolMixin(GatewayBase):
                                     "text": json.dumps(result, ensure_ascii=False),
                                 }
                             ],
-                            "isError": False,
+                            "isError": is_error,
                         },
                     }
                 )
