@@ -50,6 +50,10 @@ kernel. `Runtime.build_recall_kernel()` builds the kernel, and
   memfw does not import it. It stays off until configured. The CI wheel list
   does not build it.
 
+Serial pytest on `3c9d81f4256dd903184334e493205527fa415b40`, no xdist:
+Python 3.14.8 — 11 failed, 8,256 passed, 36 skipped, 6 xfailed, exit 1 (1948.00s);
+Python 3.11.16 — 11 failed, 8,256 passed, 36 skipped, 6 xfailed, exit 1 (1298.24s).
+
 ## [0.5.1] — 2026-11-22
 
 On `main` as `6a70e62d` (#122). Not tagged. The heading date is that commit's
