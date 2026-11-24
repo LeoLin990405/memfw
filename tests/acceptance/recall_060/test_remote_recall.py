@@ -2325,3 +2325,189 @@ def test_r300_observed_codes_all_belong_to_the_contract_vocabulary(api: _Adapter
     # The adapter is importable on this ref, so its own vocabulary is a
     # meaningful thing to compare against the contract's.
     assert api.module is not None
+
+
+# --------------------------------------------------------------------------- #
+# 0.6.0 发版阻塞：显式 null 与隐私标签的 fail-closed
+#
+# 规范：/Users/leo/conductor-wt/inbox/openspec-draft/changes/
+#       fix-remote-recall-isolation-060/specs/remote-recall/spec.md
+# 来源：Codex 0.6.0 阶段 1 审计（milestones/codex-060-remote-recall.codex-review.md，
+#       VERDICT: BLOCK）的第 2、3 条 Important。
+#
+# 这一节只写规范里的**场景**，不读实现；断言的依据是 spec 的 Requirement/Scenario。
+# --------------------------------------------------------------------------- #
+
+
+def test_iso_explicit_null_collection_is_dropped(api: _AdapterAPI) -> None:
+    """Requirement: Cross-collection isolation for response rows.
+
+    Scenario: explicit null collection is dropped.
+    WHEN the configured collection is ``notes`` and a response row contains
+    ``"collection": null`` THEN the row is not returned as a candidate.
+    """
+    row = {"id": "m-null", "score": 0.9, "privacy": "public", "collection": None}
+    fake = _fake_memfw(results_fn=lambda _body: [row])
+    fake.start()
+    try:
+        provider = api.module.factory(
+            {"endpoint": fake.url, "collection": "notes", "verify_embedder": False}
+        )
+        candidates = provider.search(
+            "hello",
+            limit=10,
+            budget=api.RecallBudget(timeout_seconds=1.5),
+            tenant="",
+            as_of=None,
+        )
+        assert candidates == [], f"显式 collection: null 的行必须被丢弃：{candidates}"
+    finally:
+        fake.close()
+
+
+def test_iso_missing_collection_key_keeps_current_behaviour(api: _AdapterAPI) -> None:
+    """Requirement: Cross-collection isolation for response rows.
+
+    Scenario: missing collection key keeps current behaviour.
+    WHEN the configured collection is ``notes`` and a response row has no
+    ``collection`` key THEN the row is handled exactly as before this change.
+    """
+    row = {"id": "m-no-key", "score": 0.9, "privacy": "public"}
+    fake = _fake_memfw(results_fn=lambda _body: [row])
+    fake.start()
+    try:
+        provider = api.module.factory(
+            {"endpoint": fake.url, "collection": "notes", "verify_embedder": False}
+        )
+        candidates = provider.search(
+            "hello",
+            limit=10,
+            budget=api.RecallBudget(timeout_seconds=1.5),
+            tenant="",
+            as_of=None,
+        )
+        # 没有 collection 键的行不受集合隔离影响；这一行其它字段都干净，
+        # 所以它仍然是一个候选。
+        assert [c.ref for c in candidates] == ["m-no-key"]
+    finally:
+        fake.close()
+
+
+def test_iso_explicit_null_collection_is_dropped_on_both_parsing_paths(api: _AdapterAPI) -> None:
+    """Requirement: Cross-collection isolation for response rows.
+
+    Scenario: both parsing paths.
+    WHEN the same ``"collection": null`` row arrives through ``memfw-http``
+    and through ``ssh-stdin-json`` THEN it is dropped in both cases.
+    """
+    # -- memfw-http ------------------------------------------------------- #
+    row = {"id": "m-null", "score": 0.9, "privacy": "public", "collection": None}
+    fake = _fake_memfw(results_fn=lambda _body: [row])
+    fake.start()
+    try:
+        provider = api.module.factory(
+            {"endpoint": fake.url, "collection": "notes", "verify_embedder": False}
+        )
+        candidates = provider.search(
+            "hello",
+            limit=10,
+            budget=api.RecallBudget(timeout_seconds=1.5),
+            tenant="",
+            as_of=None,
+        )
+        assert candidates == [], f"memfw-http 路径必须丢弃：{candidates}"
+    finally:
+        fake.close()
+
+    # -- ssh-stdin-json ---------------------------------------------------- #
+    child = (
+        "import json,sys;"
+        "d=json.load(sys.stdin);"
+        "print(json.dumps({'ok':True,'projection_version':'remote-ssh-1',"
+        "'results':[{'id':'m-null','score':0.9,'tenant':d.get('tenant',''),"
+        "'privacy':'public','collection':None}]}))"
+    )
+    provider = _ssh_provider(api, child, collection="notes")
+    candidates = provider.search(
+        "q", limit=7, budget=api.RecallBudget(timeout_seconds=5.0), tenant="alpha", as_of=None
+    )
+    assert candidates == [], f"ssh-stdin-json 路径必须丢弃：{candidates}"
+
+
+@pytest.mark.parametrize("tag", ["privacy:none", "sensitivity:none"])
+def test_iso_privacy_none_tag_is_dropped(api: _AdapterAPI, tag: str) -> None:
+    """Requirement: Privacy tags must be admitted values.
+
+    Scenario: privacy:none dropped.
+    WHEN a row carries the tag ``privacy:none`` THEN the row is not returned.
+    """
+    row = {"id": "m1", "score": 0.9, "privacy": "public", "tags": [tag]}
+    fake = _fake_memfw(results_fn=lambda _body: [row])
+    fake.start()
+    try:
+        provider = api.module.factory(
+            {"endpoint": fake.url, "collection": "safe-collection", "verify_embedder": False}
+        )
+        candidates = provider.search(
+            "hello",
+            limit=10,
+            budget=api.RecallBudget(timeout_seconds=1.5),
+            tenant="",
+            as_of=None,
+        )
+        assert candidates == [], f"标签 {tag!r} 不是准入值，整行必须丢弃：{candidates}"
+    finally:
+        fake.close()
+
+
+@pytest.mark.parametrize("tag", ["privacy:null", "privacy:", "sensitivity:null", "sensitivity:"])
+def test_iso_privacy_null_and_empty_tag_are_dropped(api: _AdapterAPI, tag: str) -> None:
+    """Requirement: Privacy tags must be admitted values.
+
+    Scenario: privacy:null and empty value dropped.
+    WHEN a row carries the tag ``privacy:null`` or ``privacy:`` THEN the row
+    is not returned.
+    """
+    row = {"id": "m1", "score": 0.9, "privacy": "public", "tags": [tag]}
+    fake = _fake_memfw(results_fn=lambda _body: [row])
+    fake.start()
+    try:
+        provider = api.module.factory(
+            {"endpoint": fake.url, "collection": "safe-collection", "verify_embedder": False}
+        )
+        candidates = provider.search(
+            "hello",
+            limit=10,
+            budget=api.RecallBudget(timeout_seconds=1.5),
+            tenant="",
+            as_of=None,
+        )
+        assert candidates == [], f"标签 {tag!r} 不是准入值，整行必须丢弃：{candidates}"
+    finally:
+        fake.close()
+
+
+def test_iso_an_admitted_privacy_tag_keeps_the_row(api: _AdapterAPI) -> None:
+    """Requirement: Privacy tags must be admitted values.
+
+    Scenario: admitted value kept.
+    WHEN a row carries the tag ``privacy:public`` and the current clearance
+    admits ``public`` THEN the row is returned as before.
+    """
+    row = {"id": "m1", "score": 0.9, "privacy": "public", "tags": ["privacy:public"]}
+    fake = _fake_memfw(results_fn=lambda _body: [row])
+    fake.start()
+    try:
+        provider = api.module.factory(
+            {"endpoint": fake.url, "collection": "safe-collection", "verify_embedder": False}
+        )
+        candidates = provider.search(
+            "hello",
+            limit=10,
+            budget=api.RecallBudget(timeout_seconds=1.5),
+            tenant="",
+            as_of=None,
+        )
+        assert [c.ref for c in candidates] == ["m1"]
+    finally:
+        fake.close()
