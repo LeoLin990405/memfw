@@ -1,0 +1,34 @@
+# memfw-adapter-remote: Tier B ("compute locally, retrieve remotely")
+# RecallProvider for the memfw recall coordinator over memfw-http, qmd-http,
+# and ssh-stdin-json. Standard library plus PyYAML; depends only on memfw-ports
+# for the RecallProvider contract and privacy helpers. memfw itself never
+# imports it unless configured and enabled by the operator.
+#
+# Build a wheel:  uv build --wheel --package memfw-adapter-remote
+[build-system]
+requires = ["hatchling==1.33.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "memfw-adapter-remote"
+version = "0.1.0"
+description = "Tier B remote recall provider (memfw-http, qmd-http, ssh-stdin-json) for the memfw recall coordinator"
+readme = "README.md"
+requires-python = ">=3.11"
+license = "Apache-2.0"
+# Symlinks to memfw's own LICENSE and NOTICE (one copy of the text).
+license-files = ["LICENSE", "NOTICE"]
+dependencies = [
+    "memfw-ports==0.4.0",
+    "PyYAML==6.0.3",
+]
+
+# Discovery only (AdapterRegistry.discover imports nothing); still off until enabled.
+[project.entry-points."memfw.adapters"]
+remote = "memfw_adapter_remote:SPEC"
+
+[tool.uv.sources]
+memfw-ports = { workspace = true }
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/memfw_adapter_remote"]
