@@ -23,7 +23,18 @@ from .coordinator import (
     Router,
     SegmentHit,
 )
-from .fusion import DEFAULT_RRF_K, FusedHit, rrf_fuse
+from .fusion import (
+    DEFAULT_FILL_MEMORY_RESERVED_SLOTS,
+    DEFAULT_FUSION_MODE,
+    DEFAULT_PRIMARY_MEMORY_PROVIDERS,
+    DEFAULT_RRF_K,
+    MAX_RESERVED_SLOTS,
+    FusedHit,
+    FusionConfig,
+    FusionMode,
+    fill_fuse,
+    rrf_fuse,
+)
 from .labels import (
     CONFLICTED_LABEL,
     OPEN_QUESTION_LABEL_PREFIX,
@@ -56,14 +67,20 @@ from .routing import AllProvidersRouter, DefaultRouter, RouteDecision, classify_
 __all__ = [
     "CONFLICTED_LABEL",
     "DEFAULT_CLEARANCE",
+    "DEFAULT_FILL_MEMORY_RESERVED_SLOTS",
+    "DEFAULT_FUSION_MODE",
+    "DEFAULT_PRIMARY_MEMORY_PROVIDERS",
     "DEFAULT_RRF_K",
     "DEFAULT_TOTAL_TIMEOUT",
     "DROP_REASONS",
+    "MAX_RESERVED_SLOTS",
     "AllProvidersRouter",
     "Coordinator",
     "DefaultRouter",
     "FilterPolicy",
     "FusedHit",
+    "FusionConfig",
+    "FusionMode",
     "InflightRegistry",
     "MemoryMeta",
     "MemoryPathResolver",
@@ -88,6 +105,7 @@ __all__ = [
     "classify_privacy",
     "classify_query",
     "evaluate",
+    "fill_fuse",
     "open_question_labels",
     "parse_clearance",
     "parse_kh_ref",

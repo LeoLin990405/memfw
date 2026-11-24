@@ -1065,6 +1065,7 @@ class Runtime:
             configs=configs,
             inflight=self.recall_inflight,
             total_timeout=self.total_timeout,
+            fusion=wiring.fusion,
             # One instant for the whole call: the coordinator's filter and the
             # open-question labels judge validity at the same ``now``.
             clock=lambda: moment,
@@ -1149,6 +1150,7 @@ class Runtime:
             timer=timer,
             provider_configs=configs,
             inflight=self.recall_inflight,
+            fusion=wiring.fusion,
         )
 
     def _filter_policy(
