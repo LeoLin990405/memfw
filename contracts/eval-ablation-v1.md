@@ -34,7 +34,7 @@
 
 `split` 不是 `dev` 时，选择函数在读取任何逐题得失之前抛 `ValueError("split")`。held-out 和 `all` 不产生 `ablation.chosen`。
 
-dev 上，相邻层的 plus / minus 用工具已有的精确 McNemar：候选对了而上一层错了算 plus，反过来算 minus。从 `l0-memory` 往下走。下一层相对**紧挨着的上一层** plus 大于 minus，已选层才前进。否则停在当前已选层。后面的层仍写进边际表，不再被选中。
+dev 上，相邻层的 plus / minus 用工具已有的精确 McNemar：候选对了而上一层错了算 plus，反过来算 minus。`ablation.layers` 按层序记录这四步相邻比较。选择则从 `l0-memory` 往下看每一层：只有它相对**当前已选层** plus 大于 minus，已选层才换成它。打平或变差的层跳过，不挡住后面真正多命中的层。
 
 `ablation.layers` 列出这四步的 `baseline`、`candidate`、`plus`、`minus`、`p_exact`。`ablation.chosen` 是一个层的名字。summary 里不写题号列表。
 

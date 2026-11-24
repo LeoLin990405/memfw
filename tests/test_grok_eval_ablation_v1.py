@@ -136,7 +136,7 @@ def test_layer_pairs_use_the_shipped_mcnemar_and_dev_only_choice() -> None:
         ("l3-multihop", "l4-all", 0, 0),
     ]
     assert pairs[0]["p_exact"] == exact_mcnemar(1, 0)
-    assert choose_combination(bits, split="dev") == "l1-bm25s"
+    assert choose_combination(bits, split="dev") == "l3-multihop"
 
 
 def test_runner_on_a_loaded_bank_names_the_dev_combination(tmp_path: Path) -> None:

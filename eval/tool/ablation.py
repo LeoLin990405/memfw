@@ -35,21 +35,20 @@ def layer_pairs(bits: Mapping[str, Sequence[int | None]], *, split: str) -> list
 
 
 def choose_combination(bits: Mapping[str, Sequence[int | None]], *, split: str) -> str:
-    """Furthest layer whose step from the previous layer has plus > minus.
+    """Keep a later layer only when it beats the layer already chosen.
 
-    A step that does not strictly help stops the walk. Later layers stay in
-    the marginal table and are not selected.
+    A layer that does not strictly help is skipped. The next layer is still
+    compared with the last layer that did help, so a flat step does not hide
+    a later gain. The marginal table still records each adjacent step.
     """
 
     if split != "dev":
         raise ValueError("split")
     chosen = LAYER_ORDER[0]
-    for baseline, candidate in zip(LAYER_ORDER, LAYER_ORDER[1:], strict=False):
-        plus, minus = _count(bits[candidate], bits[baseline])
+    for candidate in LAYER_ORDER[1:]:
+        plus, minus = _count(bits[candidate], bits[chosen])
         if plus > minus:
             chosen = candidate
-            continue
-        break
     return chosen
 
 
