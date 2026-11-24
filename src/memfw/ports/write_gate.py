@@ -125,11 +125,24 @@ class WriteGateHook(Protocol):
 def parse_write_gate_mode_literal(raw: object) -> WriteGateMode:
     """Validate and normalize ``off | shadow | enforce`` (stdlib-only, fail-closed)."""
 
-    if isinstance(raw, bool) or not isinstance(raw, str):
-        raise ValueError("write_gate.mode must be one of: off, shadow, enforce")
+    if raw is False:
+        return "off"
+    if raw is True:
+        raise ValueError(
+            'write_gate.mode must be one of: off, shadow, enforce '
+            '(got boolean true; quote the value in YAML, e.g. "off")'
+        )
+    if not isinstance(raw, str):
+        raise ValueError(
+            "write_gate.mode must be one of: off, shadow, enforce "
+            "(quote the value in YAML if needed)"
+        )
     cleaned = raw.strip().lower()
     if cleaned not in WRITE_GATE_MODES:
-        raise ValueError("write_gate.mode must be one of: off, shadow, enforce")
+        raise ValueError(
+            "write_gate.mode must be one of: off, shadow, enforce "
+            "(quote the value in YAML if needed)"
+        )
     return cast(WriteGateMode, cleaned)
 
 
@@ -156,8 +169,10 @@ def _unquote_yaml_scalar(raw: str) -> str | bool:
     if len(val) >= 2 and val[0] == "'" and val[-1] == "'":
         return val[1:-1].replace("''", "'")
     low = val.lower()
-    if low in {"off", "false", "no", "on", "true", "yes"}:
-        return low in {"on", "true", "yes"}
+    if low in {"off", "false", "no", "n"}:
+        return False
+    if low in {"on", "true", "yes", "y"}:
+        return True
     return val
 
 

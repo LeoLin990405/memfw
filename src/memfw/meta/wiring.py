@@ -26,11 +26,11 @@ from memfw.ports.privacy import privacy_value
 from memfw.ports.write_gate import (
     WRITE_GATE_ENV,
     WRITE_GATE_MODE_RANK,
-    WRITE_GATE_MODES,
     WriteGateHook,
     WriteGateMode,
     WriteGateOutcome,
     WriteGateRejectedError,
+    parse_write_gate_mode_literal,
     register_default_write_gate_factory,
 )
 
@@ -75,12 +75,7 @@ _VAULT_KEY_RE: Final = re.compile(r"^[a-f0-9]{24}$")
 def parse_write_gate_mode(raw: object) -> WriteGateMode:
     """Validate and normalize ``off | shadow | enforce`` (never fails open)."""
 
-    if isinstance(raw, bool) or not isinstance(raw, str):
-        raise ValueError("write_gate.mode must be one of: off, shadow, enforce")
-    cleaned = raw.strip().lower()
-    if cleaned not in WRITE_GATE_MODES:
-        raise ValueError("write_gate.mode must be one of: off, shadow, enforce")
-    return cast(WriteGateMode, cleaned)
+    return parse_write_gate_mode_literal(raw)
 
 
 def resolve_write_gate_mode(
