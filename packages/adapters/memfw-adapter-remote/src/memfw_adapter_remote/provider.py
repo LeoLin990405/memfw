@@ -29,8 +29,8 @@ import time
 from collections.abc import Mapping, Sequence
 from collections.abc import Set as AbstractSet
 from datetime import datetime
-from typing import Any, Literal
-from urllib.parse import unquote
+from typing import Any, Final, Literal
+from urllib.parse import unquote, urlsplit
 
 from ._ports import (
     MEMORY_ID_RE,
@@ -102,6 +102,7 @@ _SAFE_EMBED_ERROR_CODES = frozenset(
         "timeout",
     }
 )
+_MISSING: Final = object()
 
 # Keep explicit references to imported helpers re-checked for package hygiene.
 _ENDPOINT_CHECKS = (
@@ -259,13 +260,76 @@ def _has_unsafe_row_path(value: str) -> bool:
     return False
 
 
+def _is_forbidden_uri(value: str) -> bool:
+    """Return True if ``uri`` is malformed or references a forbidden collection."""
+
+    if is_forbidden_collection(value):
+        return True
+    current = value
+    for pass_idx in range(4):
+        normalized = current.replace("\\", "/").strip()
+        try:
+            parsed = urlsplit(normalized)
+        except ValueError:
+            return True
+        if parsed.scheme:
+            for candidate in (parsed.hostname, parsed.netloc, parsed.path):
+                if candidate and is_forbidden_collection(candidate):
+                    return True
+        elif is_forbidden_collection(normalized):
+            return True
+        if pass_idx == 3:
+            break
+        decoded = unquote(current)
+        if decoded == current:
+            break
+        current = decoded
+    return False
+
+
+def _check_collection_value(value: Any) -> str | None:
+    """Validate response-level ``collection`` fail-closed."""
+
+    if value is _MISSING:
+        return None
+    if not isinstance(value, str) or not value.strip():
+        return "bad_response"
+    if is_forbidden_collection(value):
+        return "forbidden_collection"
+    return None
+
+
+def _check_response_collection(mapping: Mapping[str, Any]) -> str | None:
+    if "collection" not in mapping:
+        return None
+    return _check_collection_value(mapping["collection"])
+
+
+def _row_collection_ok(row: Mapping[str, Any], configured_collection: str) -> bool:
+    if "collection" not in row:
+        return True
+    row_col = row["collection"]
+    if not isinstance(row_col, str) or not row_col.strip():
+        return False
+    if configured_collection and row_col != configured_collection:
+        return False
+    return True
+
+
 def _row_forbidden(row: Mapping[str, Any]) -> bool:
     for key in ("collection", "file", "uri", "path"):
-        value = row.get(key)
-        if value is not None:
-            if not isinstance(value, str) or is_forbidden_collection(value):
+        if key not in row:
+            continue
+        value = row[key]
+        if not isinstance(value, str) or not value.strip():
+            return True
+        if key == "uri":
+            if _is_forbidden_uri(value) or _has_unsafe_row_path(value):
                 return True
-            if key in ("file", "path", "uri") and _has_unsafe_row_path(value):
+        else:
+            if is_forbidden_collection(value):
+                return True
+            if key in ("file", "path") and _has_unsafe_row_path(value):
                 return True
     return False
 
@@ -302,14 +366,14 @@ def _row_admitted(row: Mapping[str, Any], *, tenant: str, clearance: frozenset[s
                 return False
             if tag_norm.startswith("privacy:"):
                 val = tag_norm.split(":", 1)[1].strip()
-                if val not in ("", "none", "null"):
-                    mapped = "shared" if val == "fleet" else val
-                    if (
-                        mapped in _DISALLOWED_PRIVACY
-                        or mapped not in REMOTE_CLEARANCE
-                        or not admits(clearance, mapped)
-                    ):
-                        return False
+                mapped = "shared" if val == "fleet" else val
+                if (
+                    not mapped
+                    or mapped in _DISALLOWED_PRIVACY
+                    or mapped not in REMOTE_CLEARANCE
+                    or not admits(clearance, mapped)
+                ):
+                    return False
             elif tag_norm.startswith("sensitivity:"):
                 return False
     return True
@@ -461,7 +525,7 @@ class RemoteRecallProvider:
         self._mcp_initialized = False
         self._mcp_protocol = MCP_PROTOCOL_VERSION
         self._server_embedder: Any = None
-        self._init_collection: Any = None
+        self._init_collection: Any = _MISSING
         self._init_authority_head: Any = None
         self._rpc_id = 0
 
@@ -543,7 +607,7 @@ class RemoteRecallProvider:
         self._mcp_initialized = False
         self._mcp_protocol = MCP_PROTOCOL_VERSION
         self._server_embedder = None
-        self._init_collection = None
+        self._init_collection = _MISSING
         self._init_authority_head = None
 
     def _clear_mcp_session(self, *, timeout: float = 0.0) -> None:
@@ -630,8 +694,9 @@ class RemoteRecallProvider:
         remote_embedder: Any,
         check_authority: bool = True,
     ) -> str | None:
-        if is_forbidden_collection(payload.get("collection")):
-            return self._fail_code("forbidden_collection")
+        col_err = _check_response_collection(payload)
+        if col_err is not None:
+            return self._fail_code(col_err)
         emb_err = self._verify_embedder_metadata(remote_embedder)
         if emb_err is not None:
             return emb_err
@@ -802,9 +867,10 @@ class RemoteRecallProvider:
             server_embedder = self._server_embedder
             init_authority_head = self._init_authority_head
 
-            if is_forbidden_collection(init_collection):
+            init_col_err = _check_collection_value(init_collection)
+            if init_col_err is not None:
                 self._clear_mcp_session_locked()
-                return Availability.missing(self._fail_code("forbidden_collection"))
+                return Availability.missing(self._fail_code(init_col_err))
             emb_err = self._verify_embedder_metadata(server_embedder)
             if emb_err is not None:
                 self._clear_mcp_session_locked()
@@ -869,7 +935,7 @@ class RemoteRecallProvider:
             if init_emb is None and isinstance(server_info, Mapping):
                 init_emb = server_info.get("embedder")
             self._server_embedder = init_emb
-            self._init_collection = result.get("collection")
+            self._init_collection = result["collection"] if "collection" in result else _MISSING
             init_auth = result.get("authority_head")
             if init_auth is None and isinstance(server_info, Mapping):
                 init_auth = server_info.get("authority_head")
@@ -924,7 +990,7 @@ class RemoteRecallProvider:
                 raise RemoteTransportError("timeout")
             if not self._mcp_initialized:
                 self._ensure_mcp_session_locked(timeout_seconds=remaining)
-            if is_forbidden_collection(self._init_collection) or (
+            if _check_collection_value(self._init_collection) is not None or (
                 self.settings.verify_embedder
                 and self._server_embedder is not None
                 and self.local_identity is not None
@@ -1144,8 +1210,9 @@ class RemoteRecallProvider:
             raise _unavailable(self._fail_code(transport_err_code)) from None
 
         try:
-            if is_forbidden_collection(init_collection):
-                raise _unavailable(self._fail_code("forbidden_collection"))
+            init_col_err = _check_collection_value(init_collection)
+            if init_col_err is not None:
+                raise _unavailable(self._fail_code(init_col_err))
             if self.settings.expected_authority_head and init_authority_head is not None:
                 init_auth_err = self._verify_authority_head(init_authority_head)
                 if init_auth_err is not None:
@@ -1160,10 +1227,10 @@ class RemoteRecallProvider:
             if not isinstance(sc, Mapping):
                 raise _unavailable(self._fail_code("bad_response"))
 
-            if is_forbidden_collection(sc.get("collection")) or is_forbidden_collection(
-                result.get("collection")
-            ):
-                raise _unavailable(self._fail_code("forbidden_collection"))
+            for col_source in (sc, result):
+                col_err = _check_response_collection(col_source)
+                if col_err is not None:
+                    raise _unavailable(self._fail_code(col_err))
 
             if "embedder" in sc:
                 remote_emb = sc["embedder"]
@@ -1201,11 +1268,7 @@ class RemoteRecallProvider:
                 continue
             if _row_forbidden(row):
                 continue
-            row_col = row.get("collection")
-            if row_col is not None and (
-                not isinstance(row_col, str)
-                or (self.settings.collection and row_col != self.settings.collection)
-            ):
+            if not _row_collection_ok(row, self.settings.collection):
                 continue
             if not _row_admitted(row, tenant=tenant, clearance=self.settings.clearance):
                 continue
@@ -1213,7 +1276,7 @@ class RemoteRecallProvider:
             if score is None:
                 continue
 
-            has_file = "file" in row and row["file"] is not None
+            has_file = "file" in row
             rel_path = _strip_qmd_collection(row.get("file"), self.settings.collection)
             if has_file and rel_path is None:
                 continue
@@ -1338,11 +1401,7 @@ class RemoteRecallProvider:
                 continue
             if _row_forbidden(row):
                 continue
-            row_col = row.get("collection")
-            if row_col is not None and (
-                not isinstance(row_col, str)
-                or (self.settings.collection and row_col != self.settings.collection)
-            ):
+            if not _row_collection_ok(row, self.settings.collection):
                 continue
             if not _row_admitted(row, tenant=tenant, clearance=self.settings.clearance):
                 continue

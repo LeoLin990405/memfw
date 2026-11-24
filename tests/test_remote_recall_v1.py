@@ -2911,4 +2911,3 @@ def test_w4_r2_minors_subprocess_index_stale_c1_header_and_triple_encoded_url(
             assert fake.requests == []
         finally:
             transport.close()
-
