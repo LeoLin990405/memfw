@@ -148,6 +148,15 @@ def test_large_disagreements_are_ids_only() -> None:
     assert report["by_category"]["conflict"] == 1.0
 
 
+def test_prompt_states_omitted_status_and_iff() -> None:
+    from eval.judge.calibrate import load_prompt
+
+    text = load_prompt()
+    assert text.startswith("prompt-version: minimax-judge-v1\n")
+    assert "A hit with no status field is treated as status=current." in text
+    assert "remember_correct is true if and only if all three are true." in text
+
+
 def test_default_transport_does_not_connect() -> None:
     with pytest.raises(ValueError, match="^network_disabled$"):
         network_disabled("https://example.invalid", b"{}")

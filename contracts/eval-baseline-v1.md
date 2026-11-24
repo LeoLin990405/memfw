@@ -43,11 +43,11 @@
 
 适配器名是 `fts`、`bm25s`、`qdrant`。每个都有 `projection_version` 和 `embed_fingerprint`。`fts` 的版本串含 `unicode61`、jieba 版本和题库 id 的摘要。`qdrant` 的版本串以 `qdrant-fake-` 开头。
 
-`summary.json` 的每一段计时除了 p50，还有 p90。两者都是最近名次百分位，与 `eval/retrieval_r0/metrics.py` 的 `percentile` 相同。
+`summary.json` 的每一段计时除了 p50，还有 p90。两者都是最近名次百分位，与 `eval/retrieval_r0/metrics.py` 的 `percentile` 相同。p50 和 p90 都算计时，不纳入两次运行必须相同的比较。
 
 每一路另外给出 `remember_correct`：`n` 是过时、冲突、被取代三类的题数，`rate` 是其中记得对的比例。`by_category` 只包含题数大于 0 的类。`n = 0` 时不写 `rate`。
 
-汇总和 manifest 里没有问句、金标或命中 id。`items.jsonl` 仍是逐题得失，不提交。
+汇总和 manifest 里没有问句、金标或命中 id。`items.jsonl` 的字段与 `eval-tool-v1` 相同，不提交。
 
 ---
 

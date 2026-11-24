@@ -27,7 +27,7 @@
 | `multihop` | bool | 用题库里的别名把问句扩到规范说法 |
 | `fusion` | string | `fill` 或 `rrf` |
 | `weights` | object | 各通道权重，键只能是 `memory`、`bm25s`、`qdrant`，值是大于等于 0 的数 |
-| `rerank` | bool | 本轮没有外接 rerank 模型。`true` 仍然不调用外部服务，只把该段记为未运行 |
+| `rerank` | bool | 没有配置外接 rerank 模型时不调用外部服务。这一段写 0。开关为 true 但没有配置模型时同样不调用，并且写 0 |
 
 三个检索开关至少开一个。`fusion` 不是这两个值就拒绝，原因码 `invalid_fusion`。权重为负拒绝，原因码 `invalid_weight`。
 
@@ -74,10 +74,10 @@ p = (Σ_{k=0}^{n} [C(n, k) <= C(n, plus)] · C(n, k)) / 2^n
 | `encode` | 问句编码。一道题编码一次，各路共用这一段 |
 | `retrieve` | 这一路的检索 |
 | `fuse` | 这一路的融合 |
-| `rerank` | rerank。本轮没有外接模型时这一段为 0 |
+| `rerank` | rerank。没有配置外接模型时不调用外部模型，这一段写 0。这一段没有运行时也写 0，不记空操作耗时 |
 | `total` | 上面四段之和 |
 
-汇总对每一段报告题数和 p50（最近名次百分位，与 `eval/retrieval_r0/metrics.py` 的 `percentile` 相同）。
+汇总对每一段报告题数和 p50（最近名次百分位，与 `eval/retrieval_r0/metrics.py` 的 `percentile` 相同）。同一配置跑两次，manifest 必须相同；summary 除各段计时外必须相同。计时不要求相同。多写 p90 不违反本句。
 
 ---
 
@@ -98,9 +98,9 @@ p = (Σ_{k=0}^{n} [C(n, k) <= C(n, plus)] · C(n, k)) / 2^n
 
 `--out` 指向一个目录。里面有：
 
-- `manifest.json`：`schema`、`bank_version`、`questions_sha256`、`memfw_version`、各适配器的 `name`、`projection_version`、`embed_fingerprint`、各路开关
+- `manifest.json`：`schema`、`bank_version`、`questions_sha256`、`memfw_version`、各适配器的 `name`、`projection_version`、`embed_fingerprint`、各路开关。`questions_sha256` 与 `questions.jsonl` 不一致时跑分拒绝，原因码 `questions_sha256`（`eval-bank-v1`）。
 - `summary.json`：只有计数、比率、+N / −M、p 值和计时。没有问句、题号、金标或命中 id
-- `items.jsonl`：逐题得失。默认不提交。仓库忽略 `/eval-results/`
+- `items.jsonl`：逐题得失，每行一个对象，键只有 `id`、`arm`、`hit_at_10`、`memory`、`notes`、`conversations`、`remember_correct`。命中值是 `0`、`1` 或 `null`。不含问句、金标或命中 id。默认不提交。仓库忽略 `/eval-results/`。私人题库的这一文件不公开。
 
 `fit_arm_weights(..., split)` 只接受 `split="dev"`。别的值抛 `ValueError("split")`，而且抛之前不遍历题目。本轮这个函数不搜索新权重，只在 dev 上确认调用方给的权重并返回题数。
 

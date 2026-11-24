@@ -38,6 +38,13 @@ def hit_at_k(retrieved_ids: Sequence[str], gold_ids: Sequence[str], k: int) -> f
 def score_remember(question: Mapping[str, Any], hits: Sequence[Any], *, k: int) -> dict[str, bool]:
     """Three judgements for one stale, conflict, or superseded question."""
 
+    if str(question.get("category")) in {"alias", "ordinary"}:
+        return {
+            "answered_new": False,
+            "marked_old": False,
+            "old_not_current": False,
+            "remember_correct": False,
+        }
     window = _window(hits, _require_k(k))
     current = _current_gold(question)
     old = list(question["gt_old"])

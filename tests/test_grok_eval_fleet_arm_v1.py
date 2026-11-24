@@ -118,14 +118,19 @@ def test_pair_reports_exclusive_ids_and_an_unset_latency_target(tmp_path: Path) 
     )
     assert summary["schema"] == "eval-fleet-arm-v1"
     exclusive = summary["exclusive"]
-    assert exclusive["kernel_only"] == [hit_id]
-    assert exclusive["fleet_only"] == [miss_id]
+    assert exclusive["kernel_only"] == 1
+    assert exclusive["fleet_only"] == 1
     gate = summary["gate"]
     assert gate["hit_at_10"] == "pass"
     assert gate["latency"] == "target_unset"
     assert gate["met"] is False
     text = (tmp_path / "out" / "summary.json").read_text(encoding="utf-8")
     assert "evening card" not in text
+    assert hit_id not in text
+    assert miss_id not in text
+    items = (tmp_path / "out" / "items.jsonl").read_text(encoding="utf-8")
+    assert hit_id in items
+    assert miss_id in items
     manifest = json.loads((tmp_path / "out" / "manifest.json").read_text(encoding="utf-8"))
     assert manifest["schema"] == "eval-fleet-arm-v1"
     assert all("/Users/" not in json.dumps(row) for row in manifest["adapters"])
@@ -173,7 +178,7 @@ def test_broken_cli_degrades_and_keeps_the_kernel_hit(tmp_path: Path) -> None:
     )
     assert summary["arms"]["fleet-recall"]["degraded"]["reasons"]["fleet_unavailable"] == 1
     assert summary["arms"]["kernel"]["hit_at_10"] == 1
-    assert summary["exclusive"]["kernel_only"] == [question_id]
+    assert summary["exclusive"]["kernel_only"] == 1
 
 
 def test_search_id_and_unmapped_path(tmp_path: Path) -> None:

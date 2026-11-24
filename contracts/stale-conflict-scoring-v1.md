@@ -81,7 +81,7 @@ wilson95_hit_at_10   # [lower, upper]
 
 ## 5. 记得对不对
 
-只对 `stale`、`conflict`、`superseded` 三类计分。`alias` 和 `ordinary` 不进入这三类的分母，避免普通题把「记得对不对」抬高。
+只对 `stale`、`conflict`、`superseded` 三类计分。`alias` 和 `ordinary` 不进入这三类的分母，避免普通题把「记得对不对」抬高。对这两类，`score_remember` 的三个布尔和 `remember_correct` 都是假，不得按窗口里的金标把 `answered_new` 算成真。
 
 对一道这类题，在全局前 `k` 条上看三个布尔值：
 
@@ -123,7 +123,7 @@ lower  = max(0, center - margin)
 upper  = min(1, center + margin)
 ```
 
-`n <= 0`、`successes` 不在 `0..n`、或两者不是整数（布尔值不算）时抛 `ValueError`。`successes = 0` 时下界为 0。`successes = n` 时上界为 1。
+`n <= 0`、`successes` 不在 `0..n`、或两者不是整数（布尔值不算）时抛 `ValueError`。`successes = 0` 时下界为精确 0。`successes = n` 时上界为精确 1。闭式若因浮点停在 0 或 1 内侧，仍取精确 0 或精确 1，不把差 1 ulp 的值当结果。
 
 不使用「p ± 1.96 * sqrt(p(1-p)/n)」。那条在 0 和 1 附近会跑出 `[0, 1]`，小样本上也不该用。
 

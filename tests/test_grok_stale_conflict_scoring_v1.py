@@ -111,6 +111,18 @@ def test_remember_correct_requires_all_three_judgements() -> None:
     assert new_marked_stale["remember_correct"] is False
 
 
+def test_score_remember_is_all_false_for_alias_and_ordinary() -> None:
+    hits = [{"id": "mem:a", "status": "current"}]
+    for category, memory in (("alias", ["mem:a"]), ("ordinary", ["mem:b"])):
+        question = _question(f"{category}-0000", category, memory=memory)
+        assert score_remember(question, hits, k=K10) == {
+            "answered_new": False,
+            "marked_old": False,
+            "old_not_current": False,
+            "remember_correct": False,
+        }
+
+
 def test_alias_and_ordinary_do_not_enter_remember_denominator() -> None:
     rows = [
         _question("alias-0000", "alias", memory=["mem:a"]),

@@ -84,11 +84,12 @@ def run_questions(
             retrieve_done = now()
             fused = fuse_hits(channels, arm, k)
             fused_done = now()
-            # No external reranker is called in this version.
-            rerank_done = now()
+            # No external model is configured. The segment is 0, not the
+            # time spent noticing that. now() still advances a scripted clock.
+            now()
             retrieve_ms = _ms(retrieve_started, retrieve_done)
             fuse_ms = _ms(retrieve_done, fused_done)
-            rerank_ms = _ms(fused_done, rerank_done)
+            rerank_ms = 0.0
             record = _score_one(question, fused, k)
             record["id"] = str(question["id"])
             record["reasons"] = _reasons(channels)

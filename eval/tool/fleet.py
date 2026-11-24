@@ -133,7 +133,7 @@ def pair_block(
     per_arm: dict[str, list[dict[str, Any]]],
     latency_ratio: float | None,
 ) -> dict[str, Any]:
-    """Exclusive hit ids and the result-3 gate. Latency stays unset until a ratio is given."""
+    """Exclusive hit counts and the result-3 gate. Latency stays unset until a ratio is given."""
 
     fleet_arms = [arm for arm in arms if arm.get("fleet")]
     kernel_arms = [arm for arm in arms if not arm.get("fleet")]
@@ -175,8 +175,8 @@ def pair_block(
         latency = "fail"
     return {
         "exclusive": {
-            "kernel_only": sorted(kernel_only),
-            "fleet_only": sorted(fleet_only),
+            "kernel_only": len(kernel_only),
+            "fleet_only": len(fleet_only),
         },
         "gate": {
             "criterion": "result-3",

@@ -22,7 +22,7 @@
 prompt-version: minimax-judge-v1
 ```
 
-程序只认这一版。文件变了但版本号没变，加载时拒绝，原因码 `prompt_version`。提示词里只有规则和占位说明，没有题面，没有金标，没有主机、家目录或卷路径。
+程序只认版本字符串 `minimax-judge-v1`，并且文件 sha256 必须等于加载器钉死的摘要。任一不符就拒绝，原因码 `prompt_version`。改提示词正文必须同时改钉死的摘要。本轮不升版本字符串。提示词里只有规则和占位说明，没有题面，没有金标，没有主机、家目录或卷路径。
 
 ---
 
@@ -80,7 +80,7 @@ kappa = (p_o - p_e) / (1 - p_e)    其他情况
 
 逐类一致率是该类里 `remember_correct` 相同的题数除以该类参与校准的题数。类是 `stale`、`conflict`、`superseded`。某一类题数为 0 时不报告比率。
 
-分歧清单只含题号、两边的 `remember_correct`、以及四个布尔里不一致的个数。`remember_correct` 不一致，或不一致个数大于等于 2，才列入。按不一致个数降序，再按题号升序。清单里没有问句。
+分歧清单只含题号、两边的 `remember_correct`、以及四个布尔里不一致的个数。四个布尔是 `answered_new`、`marked_old`、`old_not_current`、`remember_correct`。`remember_correct` 不一致，或不一致个数大于等于 1，才列入。只差一个布尔也列入。按不一致个数降序，再按题号升序。清单里没有问句。
 
 ---
 
@@ -92,7 +92,7 @@ kappa = (p_o - p_e) / (1 - p_e)    其他情况
 estimate items=N input_tokens=I output_tokens=O usd=U prompt=minimax-judge-v1
 ```
 
-`input_tokens` 是提示词字符数与每题输入字符数之和，除以 4，向上取整。`output_tokens` 是每题 80。费用用调用方给的价目表：`usd_per_million_input` 和 `usd_per_million_output`，都是非负数字。没有价目表就拒绝，原因码 `rate_card`，并且不调用评判。工具不向网络询价。
+`items` 是所选 split 里参与估算的标注行数，含 `alias` 和 `ordinary`，不是题库总题数。每题输入是该题 packet 的 `json.dumps(..., ensure_ascii=False, sort_keys=True)`。`input_tokens` 是提示词字符数与这些串直接拼接后的字符数之和，除以 4，向上取整；空串为 0。`output_tokens` 是 `items` 乘 80。`usd` 等于 `input_tokens / 1000000 * usd_per_million_input + output_tokens / 1000000 * usd_per_million_output`，打印 8 位小数。命令行把这一行写到标准错误，不写到标准输出。价目表的 `usd_per_million_input` 和 `usd_per_million_output` 必须是非负数字。没有价目表就拒绝，原因码 `rate_card`，并且不调用评判。工具不向网络询价。
 
 ---
 

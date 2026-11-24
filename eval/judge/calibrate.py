@@ -14,7 +14,7 @@ from eval.judge.kappa import cohen_kappa
 from eval.judge.schema import apply_model_judgement
 
 PROMPT_VERSION = "minimax-judge-v1"
-PROMPT_SHA256 = "801d2c08ebebc2a33d33de793f65c173068f3a85e2cee37b5f01b322bf17bdb4"
+PROMPT_SHA256 = "a071dd6e10c41219376166c14e86d75084039e27779bad204318c3d21fb5ce40"
 _PROMPT_PATH = Path(__file__).resolve().parent / "prompts" / "minimax-judge-v1.txt"
 _TEMPORAL = frozenset({"stale", "conflict", "superseded"})
 _FIELDS = ("answered_new", "marked_old", "old_not_current", "remember_correct")
@@ -79,7 +79,7 @@ def _report(compared: list[tuple[Mapping[str, Any], Mapping[str, Any]]]) -> dict
         matched = row["remember_correct"] is judged["remember_correct"]
         by_category[str(row["category"])].append(matched)
         mismatches = sum(row[name] is not judged[name] for name in _FIELDS)
-        if row["remember_correct"] is not judged["remember_correct"] or mismatches >= 2:
+        if row["remember_correct"] is not judged["remember_correct"] or mismatches >= 1:
             disagreements.append(
                 {
                     "human_remember": row["remember_correct"],

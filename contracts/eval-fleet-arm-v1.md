@@ -39,8 +39,8 @@
 
 `summary.schema` 是 `eval-fleet-arm-v1`。除了原有的 hit@10、分来源、记得对不对、p50/p90、降级和精确 McNemar，还写：
 
-- `exclusive.kernel_only`：内核总 hit@10 为 1 且 fleet 为 0 的题号，排序后列出
-- `exclusive.fleet_only`：反过来的题号
+- `exclusive.kernel_only`：内核总 hit@10 为 1 且 fleet 为 0 的题数。summary 里只写这个非负整数，不写题号。
+- `exclusive.fleet_only`：fleet 总 hit@10 为 1 且内核为 0 的题数。summary 里只写这个非负整数，不写题号。
 - `gate.criterion` 固定为 `result-3`
 - `gate.hit_at_10`：内核的总 hit@10 不低于 fleet 为 `pass`，否则 `fail`。相等算不低于
 - `gate.latency`：比较的是两边 `timing_ms.retrieve` 的 p50。不给 `--latency-ratio` 时为 `target_unset`。给了比值 R（0 以上、1 以下或等于 1）时，内核 p50 小于 fleet p50，并且小于或等于 fleet p50 乘以 R，才是 `pass`
@@ -48,6 +48,6 @@
 
 这个比值必须在看见本次分数之前由调用方给定。演示不传它。历史题集上的命中计数不是本次运行的输入，工具不读取那批题。
 
-`--out` 仍写 `manifest.json`、`summary.json`、`items.jsonl`。后一份不进版本库。manifest 的适配器多一行 `fleet-cli`，`projection_version` 只含可执行文件的基名，不含目录。`embed_fingerprint` 为 `none`。
+`--out` 仍写 `manifest.json`、`summary.json`、`items.jsonl`。后一份不进版本库。题号名单不进入 summary、manifest 或标准输出。名单只能从 items.jsonl 还原：同一题号上，内核那一路 hit_at_10 为 1 且 fleet 那一路为 0 的题号（排序后）即 kernel_only，反过来即 fleet_only。私人题库的 items.jsonl 不公开、不提交。manifest 的适配器多一行 `fleet-cli`，`projection_version` 只含可执行文件的基名，不含目录。`embed_fingerprint` 为 `none`。
 
 默认 split 仍是 dev。`fit_arm_weights` 仍拒绝非 dev。换 `--bank` 就换题库，命令的其余部分不变。
