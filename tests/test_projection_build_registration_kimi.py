@@ -18,7 +18,12 @@ from memfw.projections import ObsidianProjector
 
 
 def _qmd_vault(tmp_path: Path) -> tuple[Path, Path, dict[str, object]]:
-    repository = Repository(tmp_path / "vault")
+    # rev38 fixed-clock requirement: before=wall clock → after=export_projection now;
+    # generated_at no longer depends on real time or crosses the 600-second threshold.
+    repository = Repository(
+        tmp_path / "vault",
+        clock=FixedClock(datetime(2026, 11, 23, 1, 0, tzinfo=UTC)).now,
+    )
     repository.init()
     relative = "synthetic/memory.md"
     memory_id = stable_id(relative)

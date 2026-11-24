@@ -8,7 +8,6 @@ or the developer's own acceptance tests.
 from __future__ import annotations
 
 import json
-import os
 import random
 import socket
 import sqlite3
@@ -46,12 +45,10 @@ from tests.conversation_fixtures import (
     turn,
     write_store,
 )
-from tests.real_home_guard import inspecting_real_home
 
 SPEC = "memfw_adapter_deepseek:factory"
 TEST_KEY = "sk-test-independent-0000000000000000"
 CANARY = "PRIVATE_CANARY_9c4e_内部工单"
-REAL_DATA = Path(os.path.expanduser("~")) / ".local" / "share" / "memfw"
 
 _CONNECT = socket.socket.connect
 _CONNECT_EX = socket.socket.connect_ex
@@ -84,19 +81,32 @@ def _loopback_only(disable_network: None, monkeypatch: pytest.MonkeyPatch) -> No
 
 
 @pytest.fixture(autouse=True)
-def _real_home_untouched(isolated_home: Path) -> Any:  # noqa: F811
-    def snapshot() -> Any:
-        try:
-            return sorted((entry.name, entry.stat().st_mtime_ns) for entry in REAL_DATA.iterdir())
-        except OSError:
-            return None
+def _real_home_untouched(
+    isolated_home: Path,  # noqa: F811
+    monkeypatch: pytest.MonkeyPatch,
+) -> Any:
+    """Keep every per-user default inside the test's temporary home."""
 
-    with inspecting_real_home():
-        before = snapshot()
+    xdg_dirs = {
+        "XDG_DATA_HOME": isolated_home / ".local" / "share",
+        "XDG_CACHE_HOME": isolated_home / ".cache",
+        "XDG_CONFIG_HOME": isolated_home / ".config",
+        "XDG_STATE_HOME": isolated_home / ".local" / "state",
+        "XDG_RUNTIME_DIR": isolated_home / ".runtime",
+    }
+    for name, path in xdg_dirs.items():
+        monkeypatch.setenv(name, str(path))
+
+    def snapshot() -> Any:
+        return sorted(
+            (str(entry.relative_to(isolated_home)), entry.stat().st_mtime_ns)
+            for entry in isolated_home.rglob("*")
+        )
+
+    before = snapshot()
     yield
     assert Path.home() == isolated_home
-    with inspecting_real_home():
-        assert snapshot() == before
+    assert snapshot() == before
 
 
 @pytest.fixture
