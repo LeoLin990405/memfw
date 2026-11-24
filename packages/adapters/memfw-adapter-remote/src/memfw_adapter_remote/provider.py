@@ -267,17 +267,48 @@ def _is_forbidden_uri(value: str) -> bool:
         return True
     current = value
     for pass_idx in range(4):
+        if any(ord(ch) < 32 or ord(ch) == 127 for ch in current):
+            return True
         normalized = current.replace("\\", "/").strip()
-        try:
-            parsed = urlsplit(normalized)
-        except ValueError:
+        if normalized.startswith(":"):
             return True
-        if parsed.scheme:
-            for candidate in (parsed.hostname, parsed.netloc, parsed.path):
-                if candidate and is_forbidden_collection(candidate):
+        target = normalized
+        for _ in range(4):
+            if is_forbidden_collection(target):
+                return True
+            try:
+                parsed = urlsplit(target)
+            except ValueError:
+                return True
+            if parsed.scheme or parsed.netloc:
+                try:
+                    _ = parsed.port
+                except ValueError:
                     return True
-        elif is_forbidden_collection(normalized):
-            return True
+                if parsed.netloc:
+                    if parsed.netloc.count("@") > 1:
+                        return True
+                    candidates = [parsed.netloc, parsed.netloc.rstrip(".")]
+                    if parsed.hostname:
+                        candidates.extend((parsed.hostname, parsed.hostname.rstrip(".")))
+                    for part in parsed.netloc.split("@"):
+                        host_only = part.split(":", 1)[0]
+                        candidates.extend(
+                            (part, part.rstrip("."), host_only, host_only.rstrip("."))
+                        )
+                    if any(cand and is_forbidden_collection(cand) for cand in candidates):
+                        return True
+                if parsed.path:
+                    if is_forbidden_collection(parsed.path):
+                        return True
+                    if parsed.scheme and (
+                        "://" in parsed.path
+                        or parsed.path.startswith(":")
+                        or parsed.path.lower().startswith("qmd:")
+                    ):
+                        target = parsed.path
+                        continue
+            break
         if pass_idx == 3:
             break
         decoded = unquote(current)
@@ -287,7 +318,7 @@ def _is_forbidden_uri(value: str) -> bool:
     return False
 
 
-def _check_collection_value(value: Any) -> str | None:
+def _check_collection_value(value: Any, *, configured_collection: str = "") -> str | None:
     """Validate response-level ``collection`` fail-closed."""
 
     if value is _MISSING:
@@ -296,13 +327,19 @@ def _check_collection_value(value: Any) -> str | None:
         return "bad_response"
     if is_forbidden_collection(value):
         return "forbidden_collection"
+    if configured_collection and value != configured_collection:
+        return "bad_response"
     return None
 
 
-def _check_response_collection(mapping: Mapping[str, Any]) -> str | None:
+def _check_response_collection(
+    mapping: Mapping[str, Any], *, configured_collection: str = ""
+) -> str | None:
     if "collection" not in mapping:
         return None
-    return _check_collection_value(mapping["collection"])
+    return _check_collection_value(
+        mapping["collection"], configured_collection=configured_collection
+    )
 
 
 def _row_collection_ok(row: Mapping[str, Any], configured_collection: str) -> bool:
@@ -526,7 +563,7 @@ class RemoteRecallProvider:
         self._mcp_protocol = MCP_PROTOCOL_VERSION
         self._server_embedder: Any = None
         self._init_collection: Any = _MISSING
-        self._init_authority_head: Any = None
+        self._init_authority_head: Any = _MISSING
         self._rpc_id = 0
 
         self._base_path = ""
@@ -608,7 +645,7 @@ class RemoteRecallProvider:
         self._mcp_protocol = MCP_PROTOCOL_VERSION
         self._server_embedder = None
         self._init_collection = _MISSING
-        self._init_authority_head = None
+        self._init_authority_head = _MISSING
 
     def _clear_mcp_session(self, *, timeout: float = 0.0) -> None:
         acquired = (
@@ -694,7 +731,9 @@ class RemoteRecallProvider:
         remote_embedder: Any,
         check_authority: bool = True,
     ) -> str | None:
-        col_err = _check_response_collection(payload)
+        col_err = _check_response_collection(
+            payload, configured_collection=self.settings.collection
+        )
         if col_err is not None:
             return self._fail_code(col_err)
         emb_err = self._verify_embedder_metadata(remote_embedder)
@@ -867,7 +906,9 @@ class RemoteRecallProvider:
             server_embedder = self._server_embedder
             init_authority_head = self._init_authority_head
 
-            init_col_err = _check_collection_value(init_collection)
+            init_col_err = _check_collection_value(
+                init_collection, configured_collection=self.settings.collection
+            )
             if init_col_err is not None:
                 self._clear_mcp_session_locked()
                 return Availability.missing(self._fail_code(init_col_err))
@@ -875,7 +916,7 @@ class RemoteRecallProvider:
             if emb_err is not None:
                 self._clear_mcp_session_locked()
                 return Availability.missing(emb_err)
-            if self.settings.expected_authority_head and init_authority_head is not None:
+            if self.settings.expected_authority_head and init_authority_head is not _MISSING:
                 auth_err = self._verify_authority_head(init_authority_head)
                 if auth_err is not None:
                     self._clear_mcp_session_locked()
@@ -931,14 +972,20 @@ class RemoteRecallProvider:
                 session_id if isinstance(session_id, str) and session_id else None
             )
             server_info = result.get("serverInfo")
-            init_emb = result.get("embedder")
-            if init_emb is None and isinstance(server_info, Mapping):
+            if "embedder" in result:
+                init_emb = result["embedder"]
+            elif isinstance(server_info, Mapping):
                 init_emb = server_info.get("embedder")
+            else:
+                init_emb = None
             self._server_embedder = init_emb
             self._init_collection = result["collection"] if "collection" in result else _MISSING
-            init_auth = result.get("authority_head")
-            if init_auth is None and isinstance(server_info, Mapping):
-                init_auth = server_info.get("authority_head")
+            if "authority_head" in result:
+                init_auth = result["authority_head"]
+            elif isinstance(server_info, Mapping) and "authority_head" in server_info:
+                init_auth = server_info["authority_head"]
+            else:
+                init_auth = _MISSING
             self._init_authority_head = init_auth
 
             remaining = deadline - time.monotonic()
@@ -990,7 +1037,10 @@ class RemoteRecallProvider:
                 raise RemoteTransportError("timeout")
             if not self._mcp_initialized:
                 self._ensure_mcp_session_locked(timeout_seconds=remaining)
-            if _check_collection_value(self._init_collection) is not None or (
+            init_col_err = _check_collection_value(
+                self._init_collection, configured_collection=self.settings.collection
+            )
+            if init_col_err is not None or (
                 self.settings.verify_embedder
                 and self._server_embedder is not None
                 and self.local_identity is not None
@@ -1190,8 +1240,8 @@ class RemoteRecallProvider:
         transport_err_code: str | None = None
         result: dict[str, Any] = {}
         server_embedder: Any = None
-        init_collection: Any = None
-        init_authority_head: Any = None
+        init_collection: Any = _MISSING
+        init_authority_head: Any = _MISSING
         try:
             try:
                 result, server_embedder, init_collection, init_authority_head = (
@@ -1210,10 +1260,12 @@ class RemoteRecallProvider:
             raise _unavailable(self._fail_code(transport_err_code)) from None
 
         try:
-            init_col_err = _check_collection_value(init_collection)
+            init_col_err = _check_collection_value(
+                init_collection, configured_collection=self.settings.collection
+            )
             if init_col_err is not None:
                 raise _unavailable(self._fail_code(init_col_err))
-            if self.settings.expected_authority_head and init_authority_head is not None:
+            if self.settings.expected_authority_head and init_authority_head is not _MISSING:
                 init_auth_err = self._verify_authority_head(init_authority_head)
                 if init_auth_err is not None:
                     raise _unavailable(init_auth_err)
@@ -1228,7 +1280,9 @@ class RemoteRecallProvider:
                 raise _unavailable(self._fail_code("bad_response"))
 
             for col_source in (sc, result):
-                col_err = _check_response_collection(col_source)
+                col_err = _check_response_collection(
+                    col_source, configured_collection=self.settings.collection
+                )
                 if col_err is not None:
                     raise _unavailable(self._fail_code(col_err))
 
@@ -1364,9 +1418,12 @@ class RemoteRecallProvider:
                     break
             raise _unavailable(self._fail_code(code))
 
-        remote_emb: Any = resp.get("embedder")
-        if remote_emb is None and isinstance(resp.get("model"), Mapping):
-            remote_emb = resp.get("model")
+        if "embedder" in resp:
+            remote_emb: Any = resp["embedder"]
+        elif isinstance(resp.get("model"), Mapping):
+            remote_emb = resp["model"]
+        else:
+            remote_emb = None
 
         meta_err = self._verify_payload_metadata(
             resp,

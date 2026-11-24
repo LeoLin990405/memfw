@@ -673,3 +673,197 @@ def test_top_level_forbidden_collection_still_reports_forbidden_collection() -> 
         with pytest.raises(ProviderUnavailable) as excinfo:
             p.search("hello", limit=10, budget=RecallBudget(), tenant="", as_of=None)
         assert excinfo.value.code == "forbidden_collection"
+
+
+@pytest.mark.parametrize(
+    "bad_uri",
+    [
+        "//host.ts.net/fleet-memory/a.md",
+        "//fleet-memory:8080/a.md",
+        "//user@fleet-memory/a.md",
+        "://fleet-memory/a.md",
+        "https://host.ts.net/fleet-memory\x00/a.md",
+        "https://host.ts.net/fleet-memory%00/a.md",
+        "https://[::1]:bad/safe/a.md",
+        "memfw://fleet-memory./a.md",
+        "https://user@fleet-memory@host.ts.net/a.md",
+        "qmd:https://host.ts.net/fleet-memory/a.md",
+        "fleet-\nmemory/a.md",
+    ],
+)
+def test_protocol_relative_malformed_control_and_edge_uris_dropped(bad_uri: str) -> None:
+    import memfw_adapter_remote
+
+    emb = _WordsEmbedder()
+    rows = [
+        {"id": "m-bad-uri", "score": 0.99, "uri": bad_uri, "privacy": "public", "tenant": ""},
+        {
+            "id": "m-ok-proto-rel",
+            "score": 0.60,
+            "uri": "//host.ts.net/safe-notes/a.md",
+            "privacy": "public",
+            "tenant": "",
+        },
+        {
+            "id": "m-ok-port",
+            "score": 0.55,
+            "uri": "https://host.ts.net:8443/safe-notes/a.md",
+            "privacy": "public",
+            "tenant": "",
+        },
+    ]
+    with _CustomMemfwHttp(rows=rows) as srv:
+        p = memfw_adapter_remote.factory(
+            {"endpoint": srv.url, "collection": "safe-notes", "embedder": emb}
+        )
+        found = p.search("hello", limit=10, budget=RecallBudget(), tenant="", as_of=None)
+        assert [c.ref for c in found] == ["m-ok-proto-rel", "m-ok-port"]
+
+
+def test_response_level_collection_mismatch_fails_closed_all_backends(tmp_path: Path) -> None:
+    import memfw_adapter_remote
+
+    emb = _WordsEmbedder()
+    valid_row = [{"id": "m-leak", "score": 0.9, "privacy": "public", "tenant": ""}]
+
+    with _CustomMemfwHttp(
+        rows=valid_row,
+        health_extra={"collection": "other-col"},
+        search_extra={"collection": "other-col"},
+    ) as srv_bad:
+        p = memfw_adapter_remote.factory(
+            {"endpoint": srv_bad.url, "collection": "notes", "embedder": emb}
+        )
+        assert p.available() == Availability.missing("bad_response")
+        with pytest.raises(ProviderUnavailable) as excinfo:
+            p.search("hello", limit=10, budget=RecallBudget(), tenant="", as_of=None)
+        assert excinfo.value.code == "bad_response"
+
+    with _CustomMemfwHttp(
+        rows=valid_row,
+        health_extra={"collection": "notes"},
+        search_extra={"collection": "notes"},
+    ) as srv_ok:
+        p_ok = memfw_adapter_remote.factory(
+            {"endpoint": srv_ok.url, "collection": "notes", "embedder": emb}
+        )
+        assert p_ok.available() == Availability.ok()
+        found_ok = p_ok.search("hello", limit=10, budget=RecallBudget(), tenant="", as_of=None)
+        assert [c.ref for c in found_ok] == ["m-leak"]
+
+    ssh_bin = _write_fake_ssh(
+        tmp_path,
+        {
+            "ok": True,
+            "collection": "other-col",
+            "embedder": _identity_dict(),
+            "results": valid_row,
+        },
+        name="ssh_mismatch_topcol.py",
+    )
+    p_ssh = memfw_adapter_remote.factory(
+        {
+            "backend": "ssh-stdin-json",
+            "ssh_target": "memfw@memfw-remote.example.ts.net",
+            "ssh_binary": ssh_bin,
+            "collection": "notes",
+            "timeout_seconds": 5.0,
+            "embedder": emb,
+        }
+    )
+    with pytest.raises(ProviderUnavailable) as exc_ssh:
+        p_ssh.search(
+            "hello", limit=10, budget=RecallBudget(timeout_seconds=5.0), tenant="", as_of=None
+        )
+    assert exc_ssh.value.code == "bad_response"
+
+    qmd_valid = [{"file": "notes/ok.md", "score": 0.9, "privacy": "public"}]
+    for loc in ("init_extra", "result_extra", "sc_extra"):
+        with _CustomQmdMcp(rows=qmd_valid, **{loc: {"collection": "other-col"}}) as qmd:
+            p_qmd = memfw_adapter_remote.factory(
+                {
+                    "backend": "qmd-http",
+                    "transport": "ssh-tunnel",
+                    "endpoint": qmd.url,
+                    "collection": "notes",
+                    "embedder": emb,
+                }
+            )
+            try:
+                if loc == "init_extra":
+                    assert p_qmd.available() == Availability.missing("bad_response")
+                with pytest.raises(ProviderUnavailable) as exc_qmd:
+                    p_qmd.search("hello", limit=10, budget=RecallBudget(), tenant="", as_of=None)
+                assert exc_qmd.value.code == "bad_response"
+            finally:
+                p_qmd.close()
+
+
+def test_explicit_null_metadata_fields_do_not_bypass_via_fallback(tmp_path: Path) -> None:
+    import memfw_adapter_remote
+
+    emb = _WordsEmbedder()
+    valid_row = [{"id": "m-ok", "score": 0.9, "privacy": "public", "tenant": ""}]
+
+    with _CustomQmdMcp(
+        rows=[{"file": "notes/ok.md", "score": 0.9, "privacy": "public"}],
+        init_extra={"authority_head": None},
+    ) as qmd_auth:
+        p_auth = memfw_adapter_remote.factory(
+            {
+                "backend": "qmd-http",
+                "transport": "ssh-tunnel",
+                "endpoint": qmd_auth.url,
+                "collection": "notes",
+                "expected_authority_head": "head-expected",
+                "embedder": emb,
+            }
+        )
+        try:
+            assert p_auth.available() == Availability.missing("authority_stale")
+        finally:
+            p_auth.close()
+
+    with _CustomQmdMcp(
+        rows=[{"file": "notes/ok.md", "score": 0.9, "privacy": "public"}],
+        init_extra={"embedder": None},
+    ) as qmd_emb:
+        p_emb = memfw_adapter_remote.factory(
+            {
+                "backend": "qmd-http",
+                "transport": "ssh-tunnel",
+                "endpoint": qmd_emb.url,
+                "collection": "notes",
+                "embedder": emb,
+            }
+        )
+        try:
+            assert p_emb.available() == Availability.missing("embedder_mismatch")
+        finally:
+            p_emb.close()
+
+    ssh_bin = _write_fake_ssh(
+        tmp_path,
+        {
+            "ok": True,
+            "embedder": None,
+            "model": _identity_dict(),
+            "results": valid_row,
+        },
+        name="ssh_null_embedder.py",
+    )
+    p_ssh = memfw_adapter_remote.factory(
+        {
+            "backend": "ssh-stdin-json",
+            "ssh_target": "memfw@memfw-remote.example.ts.net",
+            "ssh_binary": ssh_bin,
+            "collection": "notes",
+            "timeout_seconds": 5.0,
+            "embedder": emb,
+        }
+    )
+    with pytest.raises(ProviderUnavailable) as exc_ssh:
+        p_ssh.search(
+            "hello", limit=10, budget=RecallBudget(timeout_seconds=5.0), tenant="", as_of=None
+        )
+    assert exc_ssh.value.code == "embedder_mismatch"
