@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+import sqlite3
 import sys
 from collections.abc import Callable
 from pathlib import Path
@@ -14,6 +15,15 @@ from memfw.mcp.schema import INSTRUCTIONS, PROTOCOL, RESOURCES, SERVER_INFO, TOO
 from memfw.mcp.tools_context import ResourceQueryError
 
 _CONCEPT_ERROR = "alias expansion skipped: a concept file is invalid"
+_INTERNAL_ERROR = "internal error (details in server log)"
+_INTERNAL_ERROR_PATTERN = re.compile(
+    r"(?i)(?:traceback \(most recent|file is not a database|no such table|"
+    r"no such column|has no column named|ambiguous column name|"
+    r"unable to open database|constraint failed|readonly database|"
+    r"database is locked|database disk image|database schema|disk i/o error|"
+    r"database or disk is full|like or glob|pattern too complex|"
+    r"sqlite3?\.|syntax error near|fts5:|malformed database)"
+)
 
 
 def _client_message(message: str, root: Path) -> str:
@@ -22,19 +32,35 @@ def _client_message(message: str, root: Path) -> str:
     Errors raised below the gateway (the ontology loader, for one) can name
     absolute vault paths. Those never reach the client: the detail goes to
     stderr and the client gets the message with vault paths made relative,
-    or a fixed message when an absolute path would remain.
+    or a fixed message when an absolute path would remain. SQLite internal
+    errors and tracebacks are also logged to stderr and replaced with a safe
+    message.
     """
 
     text = message
     for base in {str(root.expanduser()), str(root.expanduser().resolve())}:
         if base and base != "/":
             text = text.replace(base.rstrip("/") + "/", "").replace(base, ".")
-    if text != message or _ABSOLUTE_PATH.search(text):
+    has_internal = bool(_INTERNAL_ERROR_PATTERN.search(text))
+    has_abs_path = bool(_ABSOLUTE_PATH.search(text))
+    if text != message or has_abs_path or has_internal:
         sys.stderr.write(f"memfw MCP: {message}\n")
         sys.stderr.flush()
-    if _ABSOLUTE_PATH.search(text):
-        return _CONCEPT_ERROR if "concept" in text else "internal error (details in server log)"
+    if has_internal:
+        return _INTERNAL_ERROR
+    if has_abs_path:
+        return _CONCEPT_ERROR if "concept" in text else _INTERNAL_ERROR
     return text
+
+
+def _exception_message(exc: Exception, root: Path) -> str:
+    """Return a client-safe message for an exception caught at the protocol boundary."""
+
+    if isinstance(exc, sqlite3.Error) or _INTERNAL_ERROR_PATTERN.search(str(exc)):
+        sys.stderr.write(f"memfw MCP: {exc}\n")
+        sys.stderr.flush()
+        return _INTERNAL_ERROR
+    return _client_message(str(exc), root)[:500]
 
 
 _ABSOLUTE_PATH = re.compile(r"(?:^|[\s'\"(=:])(?:/|~/|[A-Za-z]:\\)[^\s'\"]+")
@@ -114,6 +140,14 @@ class ProtocolMixin(GatewayBase):
         """``tools/list``: ``TOOLS`` (``memfw.mcp.tools_usage.UsageTools`` may add one)."""
         return TOOLS
 
+    def fleet_compat_enabled(self) -> bool:
+        """Whether S4 Fleet compatibility mode is active (default off)."""
+        return bool(getattr(self, "_fleet_compat", False))
+
+    def compat_initialize(self, params: dict[str, Any]) -> None:
+        """Hook called on ``initialize`` in compat mode (overridden by FleetCompatTools)."""
+        del params
+
     def respond(self, payload: dict[str, Any]) -> None:
         sys.stdout.write(json.dumps(payload, ensure_ascii=False) + "\n")
         sys.stdout.flush()
@@ -142,6 +176,8 @@ class ProtocolMixin(GatewayBase):
                 self.respond(_rpc_error(msg_id, -32602, "invalid params"))
             return
         if method == "initialize":
+            if self.fleet_compat_enabled():
+                self.compat_initialize(params)
             self.respond(
                 {
                     "jsonrpc": "2.0",
@@ -179,7 +215,7 @@ class ProtocolMixin(GatewayBase):
                 self.respond(_rpc_error(msg_id, -32602, "invalid params"))
                 return
             except Exception as exc:  # pragma: no cover - protocol boundary
-                text = _client_message(str(exc), self.root)[:500]
+                text = _exception_message(exc, self.root)
                 self.respond(_rpc_error(msg_id, -32603, text))
                 return
             if result is None:
@@ -205,6 +241,11 @@ class ProtocolMixin(GatewayBase):
                 return
             try:
                 result = handler(arguments)
+                is_error = (
+                    self.fleet_compat_enabled()
+                    and isinstance(result, dict)
+                    and result.get("ok") is False
+                )
                 self.respond(
                     {
                         "jsonrpc": "2.0",
@@ -216,12 +257,12 @@ class ProtocolMixin(GatewayBase):
                                     "text": json.dumps(result, ensure_ascii=False),
                                 }
                             ],
-                            "isError": False,
+                            "isError": is_error,
                         },
                     }
                 )
             except Exception as exc:  # pragma: no cover - protocol boundary
-                text = _client_message(str(exc), self.root)[:500]
+                text = _exception_message(exc, self.root)
                 self.respond(
                     {
                         "jsonrpc": "2.0",
