@@ -18,6 +18,16 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import unquote
 
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - non-POSIX fallback
+    fcntl = None  # type: ignore[assignment]
+
+try:
+    import pwd
+except ImportError:  # pragma: no cover - non-POSIX fallback
+    pwd = None  # type: ignore[assignment]
+
 #: The real HOME's live data (memfw's conversation store and worker state, the
 #: fleet-memory deployment). Read once at import, before any test changes HOME.
 _HOME = os.path.abspath(os.path.expanduser("~"))
@@ -57,12 +67,21 @@ _READ_PATH_EVENTS = frozenset(
         "os.listdir",
         "os.scandir",
         "os.walk",
+        "os.fwalk",
         "glob.glob",
         "glob.glob/2",
         "pathlib.Path.glob",
         "pathlib.Path.rglob",
     }
 )
+_WRITE_ONE_DIR_FD_INDEX: dict[str, int] = {
+    "os.remove": 1,
+    "os.rmdir": 1,
+    "os.mkdir": 2,
+    "os.chmod": 2,
+    "os.chown": 3,
+    "os.utime": 3,
+}
 _WRITE_ONE_PATH_EVENTS = frozenset(
     {
         "sqlite3.connect",
@@ -94,7 +113,7 @@ _WRITE_TWO_PATH_EVENTS = frozenset(
         "shutil.copymode",
     }
 )
-_PROCESS_EVENTS = frozenset({"subprocess.Popen", "os.posix_spawn", "os.system"})
+_PROCESS_EVENTS = frozenset({"subprocess.Popen", "os.posix_spawn", "os.exec", "os.system"})
 #: All audit events inspected by the guard.
 _PATH_EVENTS = (
     frozenset({"open"})
@@ -102,6 +121,12 @@ _PATH_EVENTS = (
     | _WRITE_ONE_PATH_EVENTS
     | _WRITE_TWO_PATH_EVENTS
     | _PROCESS_EVENTS
+)
+
+_BOUNDARY_PREFIX = r"(?:^|[\s\"'=:(,;<>|&`])"
+_BOUNDARY_SUFFIX = r"(?=$|[/\\\s\"':;),<>|&`])"
+_TILDE_TOKEN_RE = re.compile(
+    r"(^|[\s\"'=:(,;<>|&`])~([^/\s\"':;),<>|&`]*)(?=$|[/\s\"':;),<>|&`])"
 )
 
 
@@ -128,7 +153,42 @@ def _all_protected_dirs() -> tuple[str, ...]:
     return PROTECTED_DIRS + PROTECTED_WRITE_DIRS
 
 
-def _match_roots(value: Any, roots: tuple[str, ...]) -> str | None:
+def _resolve_dir_fd(fd: Any) -> str | None:
+    if not isinstance(fd, int) or isinstance(fd, bool) or fd < 0:
+        return None
+    if fcntl is not None and hasattr(fcntl, "F_GETPATH"):
+        try:
+            buf = fcntl.fcntl(fd, fcntl.F_GETPATH, b"\0" * 1024)
+        except (OSError, ValueError):
+            return None
+        raw = os.fsdecode(bytes(buf).split(b"\0", 1)[0])
+        return raw or None
+    try:
+        return os.readlink(f"/proc/self/fd/{fd}")
+    except OSError:
+        return None
+
+
+def _resolve_with_dir_fd(value: Any, dir_fd: Any = None) -> Any:
+    if isinstance(value, int) and not isinstance(value, bool):
+        return _resolve_dir_fd(value)
+    if value is None:
+        return None
+    if not isinstance(dir_fd, int) or isinstance(dir_fd, bool) or dir_fd < 0:
+        return value
+    try:
+        raw = os.fsdecode(os.fspath(value))
+    except (TypeError, ValueError):
+        return value
+    if not raw or os.path.isabs(raw):
+        return raw
+    base = _resolve_dir_fd(dir_fd)
+    if base is None:
+        return value
+    return os.path.join(base, raw)
+
+
+def _extract_path(value: Any, *, home_override: str | None = None) -> str | None:
     if isinstance(value, int) or value is None:
         return None
     try:
@@ -141,9 +201,22 @@ def _match_roots(value: Any, roots: tuple[str, ...]) -> str | None:
         raw = unquote(raw[5:].split("?", 1)[0])
         if raw.startswith("//localhost/"):
             raw = raw[len("//localhost") :]
+    if home_override is not None and (raw == "~" or raw.startswith("~/")):
+        return home_override + raw[1:]
     try:
-        expanded = os.path.expanduser(raw)
+        return os.path.expanduser(raw)
     except (OSError, ValueError):
+        return None
+
+
+def _match_roots(
+    value: Any,
+    roots: tuple[str, ...],
+    *,
+    home_override: str | None = None,
+) -> str | None:
+    expanded = _extract_path(value, home_override=home_override)
+    if expanded is None:
         return None
     for path in _forms(expanded):
         for root in roots:
@@ -172,6 +245,21 @@ def _is_write_open(args: tuple[Any, ...]) -> bool:
     return False
 
 
+def _is_protected_write_open(args: tuple[Any, ...], candidate: Any) -> bool:
+    if _is_write_open(args):
+        return True
+    flags = args[2] if len(args) > 2 else 0
+    if isinstance(flags, int) and (flags & getattr(os, "O_DIRECTORY", 0)) != 0:
+        return True
+    expanded = _extract_path(candidate)
+    if expanded is None:
+        return False
+    try:
+        return os.path.isdir(expanded)
+    except (OSError, ValueError):
+        return False
+
+
 def _format_violation(root: str, event: str) -> str:
     if root in PROTECTED_WRITE_DIRS and root not in PROTECTED_DIRS:
         return (
@@ -184,8 +272,58 @@ def _format_violation(root: str, event: str) -> str:
     )
 
 
-def _text_matches_roots(value: Any, roots: tuple[str, ...]) -> str | None:
-    found = _match_roots(value, roots)
+def _resolve_tilde_user(user: str) -> str | None:
+    if not user:
+        return None
+    home_name = Path(_HOME).name
+    if home_name and user == home_name:
+        return _HOME
+    if pwd is not None:
+        try:
+            return os.path.abspath(pwd.getpwnam(user).pw_dir)
+        except KeyError:
+            return None
+    return None
+
+
+def _resolve_child_home(env: Any) -> str:
+    if isinstance(env, Mapping):
+        for key, val in env.items():
+            try:
+                if os.fsdecode(key) == "HOME":
+                    raw = os.fsdecode(val)
+                    return os.path.abspath(os.path.expanduser(raw)) if raw else _HOME
+            except (TypeError, ValueError, OSError):
+                continue
+        return _HOME
+    current = os.environ.get("HOME")
+    if current:
+        try:
+            return os.path.abspath(os.path.expanduser(current))
+        except (OSError, ValueError):
+            return _HOME
+    return _HOME
+
+
+def _expand_shell_tildes(text: str, child_home: str) -> str:
+    def _replace(match: re.Match[str]) -> str:
+        prefix, user = match.group(1), match.group(2)
+        target = child_home if not user else _resolve_tilde_user(user)
+        if not target:
+            return match.group(0)
+        return f"{prefix}{target}"
+
+    return _TILDE_TOKEN_RE.sub(_replace, text)
+
+
+def _text_matches_roots(
+    value: Any,
+    roots: tuple[str, ...],
+    *,
+    child_home: str | None = None,
+) -> str | None:
+    effective_home = _resolve_child_home(None) if child_home is None else child_home
+    found = _match_roots(value, roots, home_override=effective_home)
     if found is not None:
         return found
     try:
@@ -193,13 +331,15 @@ def _text_matches_roots(value: Any, roots: tuple[str, ...]) -> str | None:
     except (TypeError, ValueError):
         return None
     if "=" in text:
-        found = _match_roots(text.split("=", 1)[1], roots)
+        found = _match_roots(text.split("=", 1)[1], roots, home_override=effective_home)
         if found is not None:
             return found
-    norm = os.path.normcase(text)
-    for root in roots:
-        if re.search(rf"(?:^|[\s\"'=:(,]){re.escape(root)}(?=$|[/\\\s\"':;),])", norm):
-            return root
+    home_forms = _forms(effective_home) or (effective_home,)
+    for home_form in home_forms:
+        norm = os.path.normcase(_expand_shell_tildes(text, home_form))
+        for root in roots:
+            if re.search(rf"{_BOUNDARY_PREFIX}{re.escape(root)}{_BOUNDARY_SUFFIX}", norm):
+                return root
     return None
 
 
@@ -210,7 +350,13 @@ def _current_home_is_isolated() -> bool:
     return not any(form in _HOME_FORMS for form in _forms(current))
 
 
-def _check_env_mapping(env: Mapping[Any, Any], event: str, roots: tuple[str, ...]) -> str | None:
+def _check_env_mapping(
+    env: Mapping[Any, Any],
+    event: str,
+    roots: tuple[str, ...],
+    *,
+    child_home: str,
+) -> str | None:
     home_isolated = _current_home_is_isolated()
     for key, val in env.items():
         try:
@@ -218,10 +364,10 @@ def _check_env_mapping(env: Mapping[Any, Any], event: str, roots: tuple[str, ...
             val_text = os.fsdecode(val)
         except (TypeError, ValueError):
             continue
-        found = _text_matches_roots(val_text, roots)
+        found = _text_matches_roots(val_text, roots, child_home=child_home)
         if found is None and os.pathsep in val_text:
             for part in val_text.split(os.pathsep):
-                found = _match_roots(part, roots)
+                found = _match_roots(part, roots, home_override=child_home)
                 if found is not None:
                     break
         if found is not None:
@@ -242,49 +388,102 @@ def _check_env_mapping(env: Mapping[Any, Any], event: str, roots: tuple[str, ...
 def _check_process_event(event: str, args: tuple[Any, ...]) -> str | None:
     roots = _all_protected_dirs()
     if event == "os.system":
-        found = _text_matches_roots(args[0], roots)
+        found = _text_matches_roots(args[0], roots, child_home=_resolve_child_home(None))
         return _format_violation(found, event) if found is not None else None
 
-    # subprocess.Popen: (executable, argv, cwd, env); os.posix_spawn: (path, argv, env)
+    # subprocess.Popen: (executable, argv, cwd, env)
+    # os.posix_spawn / os.exec: (path, argv, env)
     executable = args[0]
     argv = args[1] if len(args) > 1 else ()
     cwd = args[2] if event == "subprocess.Popen" and len(args) > 2 else None
     env = (
         args[3]
         if event == "subprocess.Popen" and len(args) > 3
-        else (args[2] if event == "os.posix_spawn" and len(args) > 2 else None)
+        else (args[2] if event in {"os.posix_spawn", "os.exec"} and len(args) > 2 else None)
     )
+    child_home = _resolve_child_home(env)
 
     for candidate in (executable, cwd):
-        found = _match_roots(candidate, roots)
+        found = _match_roots(candidate, roots, home_override=child_home)
         if found is not None:
             return _format_violation(found, event)
 
     items = [argv] if isinstance(argv, (str, bytes, os.PathLike)) else (argv or ())
     for item in items:
-        found = _text_matches_roots(item, roots)
+        found = _text_matches_roots(item, roots, child_home=child_home)
         if found is not None:
             return _format_violation(found, event)
 
     if isinstance(env, Mapping):
-        return _check_env_mapping(env, event, roots)
+        return _check_env_mapping(env, event, roots, child_home=child_home)
+    return None
+
+
+def _check_symlink_event(args: tuple[Any, ...], roots: tuple[str, ...]) -> str | None:
+    if len(args) < 2:
+        return None
+    dir_fd = args[2] if len(args) > 2 else None
+    resolved_dst = _resolve_with_dir_fd(args[1], dir_fd)
+    found = _match_roots(resolved_dst, roots)
+    if found is not None:
+        return _format_violation(found, "os.symlink")
+    src = args[0]
+    found = _match_roots(src, roots)
+    if found is not None:
+        return _format_violation(found, "os.symlink")
+    try:
+        src_raw = os.fsdecode(os.fspath(src))
+        dst_raw = os.fsdecode(os.fspath(resolved_dst))
+    except (TypeError, ValueError):
+        return None
+    if src_raw and dst_raw and not os.path.isabs(src_raw) and not src_raw.startswith("~"):
+        for parent_fn in (os.path.abspath, os.path.realpath):
+            try:
+                dst_parent = os.path.dirname(parent_fn(dst_raw))
+            except (OSError, ValueError):
+                continue
+            found = _match_roots(os.path.join(dst_parent, src_raw), roots)
+            if found is not None:
+                return _format_violation(found, "os.symlink")
     return None
 
 
 def _check_event(event: str, args: tuple[Any, ...]) -> str | None:
     if event == "open":
-        roots = _all_protected_dirs() if _is_write_open(args) else PROTECTED_DIRS
-        found = _match_roots(args[0], roots)
-        return _format_violation(found, event) if found is not None else None
+        candidate = _resolve_with_dir_fd(args[0])
+        found = _match_roots(candidate, PROTECTED_DIRS)
+        if found is not None:
+            return _format_violation(found, event)
+        found_write = _match_roots(candidate, PROTECTED_WRITE_DIRS)
+        if found_write is not None and _is_protected_write_open(args, candidate):
+            return _format_violation(found_write, event)
+        return None
     if event in _READ_PATH_EVENTS:
-        found = _match_roots(args[0], PROTECTED_DIRS)
+        target = _resolve_with_dir_fd(args[0]) if event in {"os.listdir", "os.scandir"} else args[0]
+        found = _match_roots(target, PROTECTED_DIRS)
         return _format_violation(found, event) if found is not None else None
     if event in _WRITE_ONE_PATH_EVENTS:
-        found = _match_roots(args[0], _all_protected_dirs())
+        fd_idx = _WRITE_ONE_DIR_FD_INDEX.get(event)
+        dir_fd = args[fd_idx] if fd_idx is not None and len(args) > fd_idx else None
+        target = _resolve_with_dir_fd(args[0], dir_fd)
+        found = _match_roots(target, _all_protected_dirs())
         return _format_violation(found, event) if found is not None else None
     if event in _WRITE_TWO_PATH_EVENTS:
         roots = _all_protected_dirs()
-        for value in args[:2]:
+        if event == "os.symlink":
+            return _check_symlink_event(args, roots)
+        if len(args) < 2:
+            return None
+        if event in {"os.rename", "os.link"}:
+            src_dir_fd = args[2] if len(args) > 2 else None
+            dst_dir_fd = args[3] if len(args) > 3 else None
+            candidates = (
+                _resolve_with_dir_fd(args[0], src_dir_fd),
+                _resolve_with_dir_fd(args[1], dst_dir_fd),
+            )
+        else:
+            candidates = args[:2]
+        for value in candidates:
             found = _match_roots(value, roots)
             if found is not None:
                 return _format_violation(found, event)

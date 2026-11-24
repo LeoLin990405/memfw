@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import pwd
 import shutil
 import sqlite3
 import subprocess
@@ -14,6 +15,7 @@ from typing import Any
 import pytest
 
 import tests.real_home_guard as guard
+from memfw.conversations import links as conv_links
 from tests import (
     test_conv_v2_independent_20261121,
     test_conversations_share,
@@ -104,9 +106,9 @@ def test_external_writer_mtime_race_does_not_fail_fixture(
         # Redirect legacy snapshot attributes if present (baseline RED proof).
         monkeypatch.setattr(module, "REAL_DATA", data_dir, raising=False)
         monkeypatch.setattr(module, "REAL_AGENTS", agents_dir, raising=False)
-        monkeypatch.setattr(guard, "PROTECTED_DIRS", (str(data_dir),))
+        monkeypatch.setattr(guard, "PROTECTED_DIRS", guard._forms(str(data_dir)))
         if hasattr(guard, "PROTECTED_WRITE_DIRS"):
-            monkeypatch.setattr(guard, "PROTECTED_WRITE_DIRS", (str(agents_dir),))
+            monkeypatch.setattr(guard, "PROTECTED_WRITE_DIRS", guard._forms(str(agents_dir)))
 
         fixture_fn = getattr(module, fixture_name)
         raw_fn = getattr(fixture_fn, "__wrapped__", fixture_fn)
@@ -139,7 +141,7 @@ def test_in_process_filesystem_touches_are_caught(
     """All guarded filesystem operations raise AssertionError before touching protected files."""
 
     data_dir, _ = _make_synthetic_protected(tmp_path)
-    monkeypatch.setattr(guard, "PROTECTED_DIRS", (str(data_dir),))
+    monkeypatch.setattr(guard, "PROTECTED_DIRS", guard._forms(str(data_dir)))
     db = data_dir / "conversations.sqlite"
     before_mtime = db.stat().st_mtime_ns
     src = tmp_path / "src.txt"
@@ -202,7 +204,7 @@ def test_launch_agents_write_protected_but_listable(
     assert hasattr(guard, "PROTECTED_WRITE_DIRS")
     assert any("LaunchAgents" in entry for entry in guard.PROTECTED_WRITE_DIRS)
 
-    monkeypatch.setattr(guard, "PROTECTED_WRITE_DIRS", (str(agents_dir),))
+    monkeypatch.setattr(guard, "PROTECTED_WRITE_DIRS", guard._forms(str(agents_dir)))
     existing = agents_dir / "com.example.existing.plist"
     src = tmp_path / "candidate.plist"
     src.write_text("<plist/>", encoding="utf-8")
@@ -215,6 +217,15 @@ def test_launch_agents_write_protected_but_listable(
     mutations: list[Callable[[], Any]] = [
         lambda: open(agents_dir / "evil.plist", "w"),  # noqa: SIM115
         lambda: os.close(os.open(agents_dir / "evil.plist", os.O_CREAT | os.O_WRONLY)),
+        lambda: os.close(os.open(agents_dir, os.O_RDONLY)),
+        lambda: os.close(os.open(agents_dir, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))),
+        lambda: conv_links._stage_atomic(
+            agents_dir,
+            "evil-batch",
+            [],
+            {"kind": "conversation-links-v1"},
+            created_at="2026-01-01T00:00:00Z",
+        ),
         lambda: (agents_dir / "evil.plist").write_text("<plist/>", encoding="utf-8"),
         lambda: os.mkdir(agents_dir / "sub"),
         lambda: os.unlink(existing),
@@ -229,6 +240,7 @@ def test_launch_agents_write_protected_but_listable(
 
     assert existing.exists()
     assert not (agents_dir / "evil.plist").exists()
+    assert not (agents_dir / "dream").exists()
 
 
 def test_subprocess_popen_guard_blocks_leaks_and_allows_clean_children(
@@ -239,8 +251,8 @@ def test_subprocess_popen_guard_blocks_leaks_and_allows_clean_children(
     """subprocess.Popen blocks protected paths and real-HOME leaks while allowing valid runs."""
 
     data_dir, agents_dir = _make_synthetic_protected(tmp_path)
-    monkeypatch.setattr(guard, "PROTECTED_DIRS", (str(data_dir),))
-    monkeypatch.setattr(guard, "PROTECTED_WRITE_DIRS", (str(agents_dir),))
+    monkeypatch.setattr(guard, "PROTECTED_DIRS", guard._forms(str(data_dir)))
+    monkeypatch.setattr(guard, "PROTECTED_WRITE_DIRS", guard._forms(str(agents_dir)))
 
     # 1. Clean subprocess with isolated HOME passes.
     clean_iso = subprocess.run(
@@ -298,7 +310,7 @@ def test_provenance_catches_swallowed_violations_bypasses_and_home_tampering(
     """In-process provenance catches swallowed violations, guard bypasses, and HOME drift."""
 
     data_dir, _ = _make_synthetic_protected(tmp_path)
-    monkeypatch.setattr(guard, "PROTECTED_DIRS", (str(data_dir),))
+    monkeypatch.setattr(guard, "PROTECTED_DIRS", guard._forms(str(data_dir)))
 
     # Clean case passes.
     before = guard.guard_provenance()
@@ -333,3 +345,278 @@ def test_provenance_catches_swallowed_violations_bypasses_and_home_tampering(
         mp.setattr(guard, "_guard_active", False)
         with pytest.raises(AssertionError, match="active"):
             guard.assert_real_home_untouched(isolated_home, since=before_tamper)
+
+
+def test_dir_fd_and_fchdir_bypasses_are_caught(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """dir_fd, file-fd, fchdir, and parent-dir_fd operations cannot bypass real_home_guard."""
+
+    data_dir, agents_dir = _make_synthetic_protected(tmp_path)
+    src = tmp_path / "src.txt"
+    src.write_text("payload", encoding="utf-8")
+    db = data_dir / "conversations.sqlite"
+    existing_plist = agents_dir / "com.example.existing.plist"
+
+    fds: list[int] = []
+    old_cwd = os.getcwd()
+    try:
+        with guard.inspecting_real_home():
+            data_fd = os.open(data_dir, os.O_RDONLY)
+            data_file_fd = os.open(db, os.O_RDWR)
+            agents_fd = os.open(agents_dir, os.O_RDONLY)
+            agents_file_fd = os.open(existing_plist, os.O_RDWR)
+            lib_fd = os.open(agents_dir.parent, os.O_RDONLY)
+            tmp_fd = os.open(tmp_path, os.O_RDONLY)
+            fds.extend([data_fd, data_file_fd, agents_fd, agents_file_fd, lib_fd, tmp_fd])
+
+        with monkeypatch.context() as mp:
+            mp.setattr(guard, "PROTECTED_DIRS", guard._forms(str(data_dir)))
+            mp.setattr(guard, "PROTECTED_WRITE_DIRS", guard._forms(str(agents_dir)))
+
+            uid, gid = os.getuid(), os.getgid()
+            blocked_ops: list[tuple[str, Callable[[], Any]]] = [
+                ("os.listdir(fd)", lambda: os.listdir(data_fd)),
+                ("os.scandir(fd)", lambda: list(os.scandir(data_fd))),
+                ("os.fchdir(data_fd)", lambda: os.fchdir(data_fd)),
+                ("os.fchdir(agents_fd)", lambda: os.fchdir(agents_fd)),
+                ("open(data_fd)", lambda: open(data_fd, closefd=False)),  # noqa: SIM115
+                ("open(agents_fd)", lambda: open(agents_fd, closefd=False)),  # noqa: SIM115
+                ("open(data_file_fd)", lambda: open(data_file_fd, closefd=False)),  # noqa: SIM115
+                (
+                    "open(agents_file_fd,w)",
+                    lambda: open(agents_file_fd, "r+", closefd=False),  # noqa: SIM115
+                ),
+                ("os.mkdir(dir_fd=data)", lambda: os.mkdir("sub_fd", 0o700, dir_fd=data_fd)),
+                (
+                    "os.remove(dir_fd=data)",
+                    lambda: os.remove("conversations.sqlite", dir_fd=data_fd),
+                ),
+                ("os.rmdir(dir_fd=data)", lambda: os.rmdir("subdir", dir_fd=data_fd)),
+                (
+                    "os.chmod(dir_fd=data)",
+                    lambda: os.chmod("conversations.sqlite", 0o600, dir_fd=data_fd),
+                ),
+                (
+                    "os.chown(dir_fd=data)",
+                    lambda: os.chown("conversations.sqlite", uid, gid, dir_fd=data_fd),
+                ),
+                (
+                    "os.utime(dir_fd=data)",
+                    lambda: os.utime("conversations.sqlite", None, dir_fd=data_fd),
+                ),
+                (
+                    "os.rename(src_dir_fd=data)",
+                    lambda: os.rename(
+                        "conversations.sqlite",
+                        "moved.sqlite",
+                        src_dir_fd=data_fd,
+                        dst_dir_fd=tmp_fd,
+                    ),
+                ),
+                (
+                    "os.rename(dst_dir_fd=data)",
+                    lambda: os.rename(
+                        "src.txt", "injected.sqlite", src_dir_fd=tmp_fd, dst_dir_fd=data_fd
+                    ),
+                ),
+                (
+                    "os.link(src_dir_fd=data)",
+                    lambda: os.link(
+                        "conversations.sqlite",
+                        "hard.sqlite",
+                        src_dir_fd=data_fd,
+                        dst_dir_fd=tmp_fd,
+                    ),
+                ),
+                (
+                    "os.symlink(dir_fd=data)",
+                    lambda: os.symlink("target", "sym.txt", dir_fd=data_fd),
+                ),
+                ("os.fchmod(data_file)", lambda: os.fchmod(data_file_fd, 0o600)),
+                ("os.fchown(data_file)", lambda: os.fchown(data_file_fd, uid, gid)),
+                ("os.ftruncate(data_file)", lambda: os.ftruncate(data_file_fd, 0)),
+                ("os.mkdir(dir_fd=agents)", lambda: os.mkdir("sub_fd", 0o700, dir_fd=agents_fd)),
+                (
+                    "os.remove(dir_fd=agents)",
+                    lambda: os.remove("com.example.existing.plist", dir_fd=agents_fd),
+                ),
+                (
+                    "os.rename(src_dir_fd=agents)",
+                    lambda: os.rename(
+                        "com.example.existing.plist",
+                        "moved.plist",
+                        src_dir_fd=agents_fd,
+                        dst_dir_fd=tmp_fd,
+                    ),
+                ),
+                (
+                    "os.link(dst_dir_fd=agents)",
+                    lambda: os.link(
+                        "src.txt", "hard.plist", src_dir_fd=tmp_fd, dst_dir_fd=agents_fd
+                    ),
+                ),
+                (
+                    "os.symlink(dir_fd=agents)",
+                    lambda: os.symlink(src, "sym.plist", dir_fd=agents_fd),
+                ),
+                (
+                    "os.mkdir(dir_fd=parent/LaunchAgents)",
+                    lambda: os.mkdir("LaunchAgents/sub_rel", 0o700, dir_fd=lib_fd),
+                ),
+                (
+                    "os.remove(dir_fd=parent/LaunchAgents)",
+                    lambda: os.remove("LaunchAgents/com.example.existing.plist", dir_fd=lib_fd),
+                ),
+                ("os.fchmod(agents_file)", lambda: os.fchmod(agents_file_fd, 0o600)),
+                ("os.ftruncate(agents_file)", lambda: os.ftruncate(agents_file_fd, 0)),
+            ]
+            for label, op in blocked_ops:
+                with pytest.raises(AssertionError, match="real per-user"):
+                    op()
+                assert os.getcwd() == old_cwd, f"{label} changed cwd"
+
+            # Regular-file read via pre-opened fd in LaunchAgents remains permitted.
+            with open(agents_file_fd, closefd=False) as fh:
+                assert fh.read() == "<plist/>"
+
+        assert db.exists()
+        assert db.read_bytes() == b"synthetic-db"
+        assert existing_plist.exists()
+    finally:
+        os.chdir(old_cwd)
+        for fd in fds:
+            os.close(fd)
+
+
+def test_relative_symlink_targets_resolved_against_dst_parent(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Relative os.symlink targets resolve relative to dirname(dst), not cwd."""
+
+    data_dir, agents_dir = _make_synthetic_protected(tmp_path)
+    monkeypatch.setattr(guard, "PROTECTED_DIRS", guard._forms(str(data_dir)))
+    monkeypatch.setattr(guard, "PROTECTED_WRITE_DIRS", guard._forms(str(agents_dir)))
+
+    sub = tmp_path / "a" / "b"
+    sub.mkdir(parents=True)
+    sub_fd = os.open(sub, os.O_RDONLY)
+    try:
+        with pytest.raises(AssertionError, match="real per-user data dir"):
+            os.symlink(
+                "../../synthetic_host_home/.local/share/memfw/conversations.sqlite",
+                sub / "rel_data_sym",
+            )
+        with pytest.raises(AssertionError, match="real per-user launch agents dir"):
+            os.symlink(
+                "../../synthetic_host_home/Library/LaunchAgents/com.example.existing.plist",
+                sub / "rel_agents_sym",
+            )
+        with pytest.raises(AssertionError, match="real per-user data dir"):
+            os.symlink(
+                "../../synthetic_host_home/.local/share/memfw/conversations.sqlite",
+                "rel_fd_sym",
+                dir_fd=sub_fd,
+            )
+        # Innocent relative symlink inside tmp_path succeeds.
+        os.symlink("local.txt", sub / "ok_rel_sym")
+        assert (sub / "ok_rel_sym").is_symlink()
+    finally:
+        os.close(sub_fd)
+
+
+def test_os_exec_and_shell_tilde_expansion_are_caught(
+    tmp_path: Path,
+    isolated_home: Path,  # noqa: F811
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """os.exec, ~/... in shell strings, and ~user/... under isolated_home are blocked."""
+
+    data_dir, agents_dir = _make_synthetic_protected(tmp_path)
+    host_home = data_dir.parents[2]
+    probe = "guard-probe-does-not-exist"
+    real_user = pwd.getpwuid(os.getuid()).pw_name
+    probe_bin = "/nonexistent_memfw_guard_probe_bin"
+
+    # 1. Clean shell invocation using ~/... inside isolated_home passes against real PROTECTED_DIRS.
+    iso_data = isolated_home / ".local" / "share" / "memfw"
+    iso_data.mkdir(parents=True)
+    subprocess.run(
+        ["/bin/sh", "-c", "ls ~/.local/share/memfw >/dev/null"],
+        env={"PATH": os.environ["PATH"], "HOME": str(isolated_home)},
+        check=True,
+    )
+
+    # 2. Missing HOME in child env makes /bin/sh expand ~ to real user HOME -> blocked.
+    for cmd in (
+        f"cat ~/.local/share/memfw/{probe}",
+        f"rm -f ~/Library/LaunchAgents/{probe}.plist",
+    ):
+        with pytest.raises(AssertionError, match="real per-user"):
+            proc = subprocess.Popen(cmd, shell=True, env={"PATH": os.environ["PATH"]})
+            proc.kill()
+            proc.wait(timeout=5)
+
+    # 3. ~<real_user>/... bypasses HOME isolation in shell strings even with isolated HOME.
+    for cmd in (
+        f"cat ~{real_user}/.local/share/memfw/{probe}",
+        f"rm -f ~{real_user}/Library/LaunchAgents/{probe}.plist",
+    ):
+        with pytest.raises(AssertionError, match="real per-user"):
+            proc = subprocess.Popen(
+                cmd,
+                shell=True,
+                env={"PATH": os.environ["PATH"], "HOME": str(isolated_home)},
+            )
+            proc.kill()
+            proc.wait(timeout=5)
+
+    # 4. os.exec* checks (synthetic dirs + real-HOME leak + ~/... with missing HOME).
+    with monkeypatch.context() as mp:
+        mp.setattr(guard, "PROTECTED_DIRS", guard._forms(str(data_dir)))
+        mp.setattr(guard, "PROTECTED_WRITE_DIRS", guard._forms(str(agents_dir)))
+
+        exec_calls: list[Callable[[], Any]] = [
+            lambda: os.execv(probe_bin, [probe_bin, str(data_dir / "conversations.sqlite")]),
+            lambda: os.execve(
+                probe_bin,
+                [probe_bin, str(agents_dir / "evil.plist")],
+                {"PATH": os.environ["PATH"], "HOME": str(isolated_home)},
+            ),
+            lambda: os.execve(
+                probe_bin,
+                [probe_bin, "x"],
+                {"PATH": os.environ["PATH"], "HOME": guard._HOME},
+            ),
+        ]
+        for call in exec_calls:
+            with pytest.raises(AssertionError):
+                call()
+
+        # 5. Unisolated HOME in parent (or os.system) with ~/... against synthetic protected dirs.
+        mp.setenv("HOME", str(host_home))
+        mp.setattr(guard, "_HOME", str(host_home))
+        mp.setattr(guard, "_HOME_FORMS", guard._forms(str(host_home)))
+
+        for call in (
+            lambda: subprocess.Popen("cat ~/.local/share/memfw/conversations.sqlite", shell=True),
+            lambda: os.system("cat ~/.local/share/memfw/conversations.sqlite"),
+            lambda: os.system("rm -f ~/Library/LaunchAgents/evil.plist"),
+            lambda: os.execve(
+                probe_bin,
+                ["sh", "-c", "cat ~/.local/share/memfw/conversations.sqlite"],
+                {"PATH": os.environ["PATH"]},
+            ),
+            lambda: subprocess.Popen(
+                "cat ~synthetic_host_home/.local/share/memfw/conversations.sqlite",
+                shell=True,
+                env={"PATH": os.environ["PATH"], "HOME": str(isolated_home)},
+            ),
+        ):
+            with pytest.raises(AssertionError, match="real per-user"):
+                res = call()
+                if isinstance(res, subprocess.Popen):
+                    res.kill()
+                    res.wait(timeout=5)
