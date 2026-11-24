@@ -165,16 +165,22 @@ def _recount_scope(
     scope: Sequence[SourceScope],
     hits: Sequence[RecallHit],
     events: Sequence[RecallHit],
+    *,
+    events_only: bool = False,
 ) -> tuple[SourceScope, ...]:
     """Credit memory hits to provider rows and events hits only to the events row."""
 
-    hit_counts = count_provider_hits(hits)
+    hit_counts = {} if events_only else count_provider_hits(hits)
     provider_rows: list[SourceScope] = []
+    seen_providers: set[str] = set()
     event_rows: list[SourceScope] = []
     for row in scope:
         if row.source == EVENTS_SCOPE_SOURCE:
             event_rows.append(row)
             continue
+        if row.source in seen_providers:
+            continue
+        seen_providers.add(row.source)
         provider_rows.append(
             replace(
                 row,
@@ -183,8 +189,9 @@ def _recount_scope(
         )
     if not event_rows:
         return tuple(provider_rows)
-    if events:
-        status, reason, hit_count = "ok", "", len(events)
+    channel_hits = hits if events_only else events
+    if channel_hits:
+        status, reason, hit_count = "ok", "", len(channel_hits)
     else:
         bad = next((row for row in event_rows if row.status != "ok"), None)
         if bad is None:
@@ -211,6 +218,7 @@ def _fuse(
     *,
     event_limit: int | None = None,
     fusion: FusionConfig | None = None,
+    events_only: bool = False,
 ) -> RecallOutcome:
     """Keep the first hit list and fuse it with the one new source. No re-search."""
 
@@ -218,18 +226,22 @@ def _fuse(
     source = provider_rows[0].source if provider_rows else ""
     hits = _fuse_hit_list(previous.hits, added.hits, source, limit, fusion=fusion)
     effective_event_limit = limit if event_limit is None else event_limit
-    events = _fuse_hit_list(
-        previous.events,
-        added.events,
-        source,
-        effective_event_limit,
-        excluded_ids=frozenset(hit.memory_id for hit in hits),
+    events = (
+        ()
+        if events_only
+        else _fuse_hit_list(
+            previous.events,
+            added.events,
+            source,
+            effective_event_limit,
+            excluded_ids=frozenset(hit.memory_id for hit in hits),
+        )
     )
-    scope = _recount_scope((*previous.scope, *added.scope), hits, events)
+    scope = _recount_scope((*previous.scope, *added.scope), hits, events, events_only=events_only)
     return RecallOutcome(
         found=bool(hits or events),
         hits=hits,
-        partial=any(row.status != "ok" and row.source != EVENTS_SCOPE_SOURCE for row in scope),
+        partial=previous.partial or added.partial,
         scope=scope,
         events=events,
     )
@@ -281,7 +293,12 @@ def search_with_escalation(
             return _unsent(outcome, name)
         added = kernel.search(
             query,
-            replace(boundary, sources=(name,), total_timeout_seconds=remaining),
+            replace(
+                boundary,
+                sources=(name,),
+                skip=boundary.skip & frozenset({name}),
+                total_timeout_seconds=remaining,
+            ),
         )
         outcome = _fuse(
             outcome,
@@ -289,6 +306,7 @@ def search_with_escalation(
             limit,
             event_limit=event_limit,
             fusion=kernel.fusion,
+            events_only=(searchable_scope == "events"),
         )
         steps += 1
     return outcome

@@ -192,7 +192,7 @@ class RecallKernel:
         if not isinstance(query, str) or not query.strip():
             raise ValueError("query required")
         searchable_scope = validate_searchable_scope(boundary.scope, allow_empty=False)
-        requested = boundary.requested()
+        requested = tuple(dict.fromkeys(boundary.requested()))
         rows: dict[str, SourceScope] = {}
         active_requested: list[str] = []
         runnable: list[str] = []
