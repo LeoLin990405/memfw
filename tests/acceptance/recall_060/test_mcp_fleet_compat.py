@@ -734,17 +734,207 @@ def test_t5_path_separators_and_absolute_paths_are_rejected(mcp_server: Any) -> 
             validate({"app": value})
 
 
-@pytest.mark.skip(
-    reason=(
-        "契约 §3.3(:97) 覆盖 path/session_id/bundle/since/recall.query 等路径形态参数，"
-        "但公开面没有接收这些参数的独立入口：它们只是 MCP 服务的 tools/call 入参，"
-        "需要真实 MCP 运行时（fastmcp/mcp）才能触达并观察拒绝行为。"
-        "本文件只覆盖 validate_compat_tool_app_args 公开接受的 app 家族标识符。"
-    )
+#: Contract :97 -- the parameters the contract names explicitly, with the
+#: arguments each tool needs besides the one under test.
+CONTRACT_PARAMETERS = (
+    ("conversation_list", "app", {}),
+    ("conversation_list", "agent", {}),
+    ("conversation_list", "since", {}),
+    ("conversation_handoff", "for_app", {"session_id": "s1"}),
+    ("conversation_handoff", "for_agent", {"session_id": "s1"}),
+    ("conversation_get", "session_id", {}),
+    ("memory_get", "path", {}),
+    ("memory_get", "memory_id", {}),
+    ("memory_propose", "path", {"lifecycle": "retired"}),
+    ("memory_propose", "superseded_by", {"lifecycle": "retired", "path": "memories/x.md"}),
+    ("okf_propose", "bundle", {"reason": "x"}),
+    ("recall", "query", {}),
 )
-def test_t5_path_shaped_identifiers_are_not_covered() -> None:
-    """Contract §3.3 (:97) -- path-shaped identifiers, not reachable without the runtime."""
-    pytest.skip("见本函数的 skip reason")
+
+#: Contract :99 -- a leading ``-``.  Every parameter must refuse it.
+INJECTION_SHAPES = ("-rf", "a\x00b")
+
+#: Contract :101-:102 -- the path shapes.  A parameter that *is* a path has to
+#: refuse them; ``recall.query`` is the ambiguous one (see below).
+PATH_SHAPES = ("../x", "a\\b", "/abs/x", "~/x")
+
+#: Contract :99-:102 -- the shapes that have to be refused.
+UNSAFE_SHAPES = INJECTION_SHAPES + PATH_SHAPES
+
+#: The parameters whose refusal names them -- the identifier family.  The
+#: path-shaped ones (``path``, ``memory_id``, ``bundle``, ``superseded_by``)
+#: answer with a generic "not found" / "invalid path" instead, which the
+#: contract allows: it demands the *refusal*, not a particular wording.
+IDENTIFIER_PARAMETERS = frozenset(
+    {"app", "agent", "since", "for_app", "for_agent", "session_id"}
+)
+
+#: ``recall.query`` sits in a **contract-internal conflict**:
+#:
+#: * ``mcp-fleet-compat-v1.md:97`` lists ``recall.query`` among the
+#:   parameters that must refuse the path shapes as well;
+#: * ``fleet-parity-v1.md`` (the tool-parameter contract, row 9) says
+#:   ``recall.query`` must be "a single line, at most 500 characters, and not
+#:   start with '-'".
+#:
+#: The implementation refuses the injection shapes for a query but accepts
+#: the path shapes.  The contract has not been adjudicated, so the assertion
+#: stays visible as a known deviation instead of being quietly relaxed.
+AMBIGUOUS_QUERY_PARAMETERS = frozenset({"query"})
+
+#: The tools whose contract answer is the identical ``not found`` envelope
+#: (:114-:119).
+NOT_FOUND_TOOLS = frozenset({"memory_get", "memory_propose"})
+
+
+def _compat_gateway(mcp_server: Any, root: Path) -> Any:
+    """A gateway with the Fleet compat layer on, over a synthetic vault."""
+    gateway_cls = _require(mcp_server, "Gateway")
+    _require(mcp_server, "FleetCompatTools")
+    _write_vault_yaml(root, "schema_version: 1\n")
+    (root / "memories").mkdir(parents=True, exist_ok=True)
+    gateway = gateway_cls(root, fleet_compat=True)
+    # The conversation tools read the caller app that ``initialize`` locks.
+    _rpc(
+        gateway,
+        "initialize",
+        {"clientInfo": {"name": "acceptance-probe", "version": "1"}, "protocolVersion": "2024-11-05"},
+    )
+    return gateway
+
+
+def _tool_text(response: dict[str, Any]) -> str:
+    """The text of a ``tools/call`` result."""
+    for item in response.get("result", {}).get("content") or []:
+        if item.get("type") == "text":
+            return str(item.get("text", ""))
+    return ""
+
+
+def _is_error(response: dict[str, Any]) -> bool:
+    """Is this a failed tool call?"""
+    return bool(response.get("result", {}).get("isError"))
+
+
+@pytest.mark.parametrize(("tool", "parameter", "extra"), CONTRACT_PARAMETERS)
+@pytest.mark.parametrize("shape", UNSAFE_SHAPES)
+def test_t5_every_contract_parameter_refuses_the_unsafe_shapes(
+    mcp_server: Any,
+    tmp_path: Path,
+    tool: str,
+    parameter: str,
+    extra: dict[str, Any],
+    shape: str,
+) -> None:
+    """Contract :97-:102 -- every named parameter refuses every unsafe shape.
+
+    This is T5 **through the server entry point**: the calls go through
+    ``Gateway.handle()`` -- the same ``_rpc`` helper this file already uses
+    for ``initialize`` and ``tools/call`` -- so no MCP runtime is involved.
+    """
+    gateway = _compat_gateway(mcp_server, tmp_path)
+    arguments = dict(extra)
+    arguments[parameter] = shape
+
+    response = _rpc(gateway, "tools/call", {"name": tool, "arguments": arguments})
+
+    if (
+        parameter in AMBIGUOUS_QUERY_PARAMETERS
+        and shape in PATH_SHAPES
+        and not _is_error(response)
+    ):
+        # Contract-internal conflict, not adjudicated yet -- see the constant's
+        # docstring.  The assertion is kept visible instead of being relaxed.
+        pytest.xfail(
+            "契约内部冲突：mcp-fleet-compat-v1 §3.3 把 recall.query 列进路径形态参数，"
+            "而 fleet-parity-v1 对 recall.query 只要求「单行、≤500、禁 - 开头」；"
+            "实现按后者执行。尚未裁定。"
+        )
+
+    assert _is_error(response), (
+        f"{tool}({parameter}={shape!r}) 没有被拒绝：{response}"
+    )
+    if tool in NOT_FOUND_TOOLS:
+        # :114 -- the answer must be the identical "not found" envelope.
+        assert _tool_text(response) == "not found", (tool, parameter, shape, response)
+
+
+@pytest.mark.parametrize(
+    ("tool", "parameter", "extra"),
+    [row for row in CONTRACT_PARAMETERS if row[1] in IDENTIFIER_PARAMETERS],
+)
+def test_t5_the_rejection_names_the_offending_parameter(
+    mcp_server: Any, tmp_path: Path, tool: str, parameter: str, extra: dict[str, Any]
+) -> None:
+    """The refusal has to say **which** parameter was refused.
+
+    A blanket "invalid" would hide a parameter that stopped being checked.
+    Only the identifier family is covered here: the path-shaped parameters
+    answer with a generic "not found" / "invalid path", which the contract
+    allows (it demands the refusal, not a particular wording).
+    """
+    gateway = _compat_gateway(mcp_server, tmp_path)
+    arguments = dict(extra)
+    arguments[parameter] = "-rf"
+
+    response = _rpc(gateway, "tools/call", {"name": tool, "arguments": arguments})
+
+    assert _is_error(response), response
+    text = _tool_text(response)
+    assert parameter in text, (tool, parameter, text)
+
+
+def test_t5_missing_and_unsafe_paths_share_one_not_found_envelope(
+    mcp_server: Any, tmp_path: Path
+) -> None:
+    """Contract :114-:119 -- every failure mode answers exactly the same.
+
+    The point of the contract is that a caller cannot tell a missing file
+    from a refused path, a symlink or a private file.
+    """
+    gateway = _compat_gateway(mcp_server, tmp_path)
+    answers = set()
+    for arguments in (
+        {"path": "memories/does-not-exist.md"},
+        {"path": "-rf"},
+        {"path": "a\x00b"},
+        {"path": "../x"},
+        {"path": "a\\b"},
+        {"path": "/etc/passwd"},
+        {"path": "~/x"},
+        {"memory_id": "-rf"},
+    ):
+        response = _rpc(gateway, "tools/call", {"name": "memory_get", "arguments": arguments})
+        assert _is_error(response), (arguments, response)
+        answers.add(_tool_text(response))
+    assert answers == {"not found"}, answers
+
+
+def test_t5_a_symlinked_parent_directory_is_not_followed(
+    mcp_server: Any, tmp_path: Path
+) -> None:
+    """The spec scenario: a symlinked **parent** directory is not followed.
+
+    ``memory_get(path="a/b.md")`` where ``a`` is a symlink to a directory
+    outside the vault root: the answer must be ``not found`` and the outside
+    file's content must not appear.
+    """
+    gateway = _compat_gateway(mcp_server, tmp_path)
+    vault = tmp_path
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "b.md").write_text("OUTSIDE-SECRET-CONTENT\n", encoding="utf-8")
+    (vault / "memories" / "real").mkdir(parents=True, exist_ok=True)
+    (vault / "memories" / "real" / "b.md").write_text("inside\n", encoding="utf-8")
+    (vault / "memories" / "a").symlink_to(outside, target_is_directory=True)
+
+    response = _rpc(
+        gateway, "tools/call", {"name": "memory_get", "arguments": {"path": "memories/a/b.md"}}
+    )
+
+    assert _is_error(response), response
+    assert _tool_text(response) == "not found", response
+    assert "OUTSIDE-SECRET-CONTENT" not in json.dumps(response)
 
 
 # ---------------------------------------------------------------------------
@@ -752,15 +942,60 @@ def test_t5_path_shaped_identifiers_are_not_covered() -> None:
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.skip(
-    reason=(
-        "契约 §3.4(:105-:110) 的 isError 语义落在 MCP 协议的响应封装里，"
-        "由 MCP 运行时产生；本机未安装 fastmcp/mcp，无法启动真实 memfw-mcp 服务。"
-    )
+#: Contract :107 -- the two ways a tool call can fail.
+OK_FALSE_CASES = (
+    ("recall", {"query": "-bad"}),
+    ("notes_search", {"query": "x", "source": "groove"}),
 )
-def test_t6_is_error_semantics_are_not_covered() -> None:
-    """Contract §3.4 (:107) -- ``isError: True`` for failures and exceptions."""
-    pytest.skip("见本函数的 skip reason")
+EXCEPTION_CASES = (
+    ("conversation_list", {"app": "operator"}),
+)
+
+
+@pytest.mark.parametrize(("tool", "arguments"), OK_FALSE_CASES)
+def test_t6_an_ok_false_result_sets_is_error(
+    mcp_server: Any, tmp_path: Path, tool: str, arguments: dict[str, Any]
+) -> None:
+    """Contract :107 -- a handler that returns ``{"ok": false}`` sets isError."""
+    gateway = _compat_gateway(mcp_server, tmp_path)
+
+    response = _rpc(gateway, "tools/call", {"name": tool, "arguments": arguments})
+
+    assert _is_error(response), response
+    assert '"ok": false' in _tool_text(response), response
+
+
+@pytest.mark.parametrize(("tool", "arguments"), EXCEPTION_CASES)
+def test_t6_a_raised_exception_sets_is_error(
+    mcp_server: Any, tmp_path: Path, tool: str, arguments: dict[str, Any]
+) -> None:
+    """Contract :107 -- a handler that raises sets isError too."""
+    gateway = _compat_gateway(mcp_server, tmp_path)
+
+    response = _rpc(gateway, "tools/call", {"name": tool, "arguments": arguments})
+
+    assert _is_error(response), response
+    assert _tool_text(response), response
+
+
+def test_t6_the_error_text_leaks_no_path_and_no_stack_trace(
+    mcp_server: Any, tmp_path: Path
+) -> None:
+    """Contract :108-:110 -- no physical path, no bundle id, no stack trace.
+
+    The forbidden things are named by the contract: the vault root, the notes
+    root, ``bundle_path``, ``oldest_pending_id``, SQLite internals and the
+    Python stack trace.
+    """
+    gateway = _compat_gateway(mcp_server, tmp_path)
+    vault_root = str(tmp_path)
+
+    for tool, arguments in OK_FALSE_CASES + EXCEPTION_CASES:
+        response = _rpc(gateway, "tools/call", {"name": tool, "arguments": arguments})
+        text = json.dumps(response, ensure_ascii=False)
+        assert vault_root not in text, (tool, text)
+        for forbidden in ("bundle_path", "oldest_pending_id", "Traceback", "sqlite3", ".py"):
+            assert forbidden not in text, (tool, forbidden, text)
 
 
 @pytest.mark.skip(
