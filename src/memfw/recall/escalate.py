@@ -14,7 +14,7 @@ from dataclasses import dataclass, replace
 from ._ports import PROGRESS_EVENTS_LIMIT, PROGRESS_INTENT, validate_searchable_scope
 from .boundary import RecallBoundary, bounded_limit
 from .coordinator import RecallHit
-from .fusion import rrf_fuse
+from .fusion import FusionConfig, fill_fuse, rrf_fuse
 from .kernel import (
     EVENTS_SCOPE_SOURCE,
     RecallKernel,
@@ -116,6 +116,7 @@ def _fuse_hit_list(
     limit: int,
     *,
     excluded_ids: frozenset[str] = frozenset(),
+    fusion: FusionConfig | None = None,
 ) -> tuple[RecallHit, ...]:
     filtered_prev = [hit for hit in previous_hits if hit.memory_id not in excluded_ids]
     filtered_added = [hit for hit in added_hits if hit.memory_id not in excluded_ids]
@@ -124,7 +125,17 @@ def _fuse_hit_list(
     lists = _ranked_lists(filtered_prev)
     if source:
         lists.append((source, [hit.memory_id for hit in filtered_added]))
-    fused = rrf_fuse(lists, limit=limit) if lists else []
+    if not lists:
+        fused = []
+    elif fusion is not None and fusion.mode == "fill":
+        fused = fill_fuse(
+            lists,
+            primary_providers=fusion.primary_providers,
+            memory_reserved_slots=fusion.memory_reserved_slots,
+            limit=limit,
+        )
+    else:
+        fused = rrf_fuse(lists, limit=limit)
     carried: dict[str, RecallHit] = {}
     for hit in (*filtered_prev, *filtered_added):
         prior = carried.get(hit.memory_id)
@@ -199,12 +210,13 @@ def _fuse(
     limit: int,
     *,
     event_limit: int | None = None,
+    fusion: FusionConfig | None = None,
 ) -> RecallOutcome:
     """Keep the first hit list and fuse it with the one new source. No re-search."""
 
     provider_rows = [row for row in added.scope if row.source != EVENTS_SCOPE_SOURCE]
     source = provider_rows[0].source if provider_rows else ""
-    hits = _fuse_hit_list(previous.hits, added.hits, source, limit)
+    hits = _fuse_hit_list(previous.hits, added.hits, source, limit, fusion=fusion)
     effective_event_limit = limit if event_limit is None else event_limit
     events = _fuse_hit_list(
         previous.events,
@@ -242,6 +254,10 @@ def search_with_escalation(
         raise ValueError("max_steps")
     if max_steps > MAX_ESCALATION_STEPS:
         raise ValueError("max_steps")
+    disabled = frozenset(
+        name for name, cfg in kernel.provider_configs.items() if cfg.weight <= 0.0
+    )
+    active_catalog = [hint for hint in catalog if hint.source not in disabled]
     clock = timer or time.monotonic
     started = clock()
     deadline = started + boundary.total_timeout_seconds
@@ -255,7 +271,7 @@ def search_with_escalation(
     )
     steps = 0
     while steps < max_steps and not _enough(outcome):
-        name = next_source(outcome.scope, catalog)
+        name = next_source(outcome.scope, active_catalog)
         if name is None:
             break
         if clock() >= deadline:
@@ -267,6 +283,12 @@ def search_with_escalation(
             query,
             replace(boundary, sources=(name,), total_timeout_seconds=remaining),
         )
-        outcome = _fuse(outcome, added, limit, event_limit=event_limit)
+        outcome = _fuse(
+            outcome,
+            added,
+            limit,
+            event_limit=event_limit,
+            fusion=kernel.fusion,
+        )
         steps += 1
     return outcome

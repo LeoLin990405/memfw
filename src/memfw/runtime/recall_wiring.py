@@ -40,17 +40,19 @@ mapping), so the call fails instead of silently running without it.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Final
 
 from memfw.ports.privacy import PRIVACY_LEVELS
 from memfw.projection import ProjectionError, lifecycle_source_from_config
+from memfw.recall.fusion import DEFAULT_FUSION_MODE, FusionConfig
 
 from .recall_adapters import RecallAdapterError
 
 _NOTES_KEYS: Final = frozenset({"root", "index", "legacy_privacy", "tenant"})
+_FUSION_KEYS: Final = frozenset({"mode", "memory_reserved_slots", "primary_providers"})
 _MAX_PATH = 4096
 
 
@@ -66,10 +68,11 @@ class NotesWiring:
 
 @dataclass(frozen=True, slots=True)
 class RecallWiring:
-    """The checked ``runtime.recall`` wiring keys (both ``None``: the defaults)."""
+    """The checked ``runtime.recall`` wiring keys (all ``None``: the defaults)."""
 
     lifecycle_source: Path | None = None
     notes: NotesWiring | None = None
+    fusion: FusionConfig | None = None
 
 
 def _path(value: Any, root: Path, code: str) -> Path:
@@ -100,6 +103,40 @@ def _notes(raw: Any, root: Path) -> NotesWiring | None:
     )
 
 
+def _fusion(raw: Any) -> FusionConfig | None:
+    if raw is None:
+        return None
+    if not isinstance(raw, Mapping) or not set(raw) <= _FUSION_KEYS:
+        raise RecallAdapterError("bad_fusion")
+    mode = raw.get("mode", DEFAULT_FUSION_MODE)
+    if not isinstance(mode, str) or mode not in ("rrf", "fill"):
+        raise RecallAdapterError("bad_fusion")
+    reserved = raw.get("memory_reserved_slots")
+    if reserved is not None and (isinstance(reserved, bool) or not isinstance(reserved, int)):
+        raise RecallAdapterError("bad_fusion")
+    raw_primary = raw.get("primary_providers")
+    primary: tuple[str, ...] | None = None
+    if raw_primary is not None:
+        if (
+            isinstance(raw_primary, str | bytes)
+            or not isinstance(raw_primary, Sequence)
+            or len(raw_primary) == 0
+        ):
+            raise RecallAdapterError("bad_fusion")
+        for item in raw_primary:
+            if not isinstance(item, str):
+                raise RecallAdapterError("bad_fusion")
+        primary = tuple(raw_primary)
+    try:
+        return FusionConfig(
+            mode=mode,  # type: ignore[arg-type]
+            memory_reserved_slots=reserved,
+            primary_providers=primary,
+        )
+    except ValueError as exc:
+        raise RecallAdapterError("bad_fusion") from exc
+
+
 def parse_wiring(config: Mapping[str, Any], *, root: Path) -> RecallWiring:
     """The ``runtime.recall`` wiring of a parsed ``vault.yaml`` (none without the keys)."""
 
@@ -117,7 +154,11 @@ def parse_wiring(config: Mapping[str, Any], *, root: Path) -> RecallWiring:
         lifecycle = lifecycle_source_from_config(config, root)
     except ProjectionError:
         raise RecallAdapterError("bad_lifecycle_source") from None
-    return RecallWiring(lifecycle_source=lifecycle, notes=_notes(recall.get("notes"), root))
+    return RecallWiring(
+        lifecycle_source=lifecycle,
+        notes=_notes(recall.get("notes"), root),
+        fusion=_fusion(recall.get("fusion")),
+    )
 
 
 __all__ = ["NotesWiring", "RecallWiring", "parse_wiring"]

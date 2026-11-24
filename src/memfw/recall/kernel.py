@@ -29,6 +29,7 @@ from .coordinator import (
     RecallHit,
     RecallResult,
 )
+from .fusion import FusionConfig
 from .resolve import Resolver
 from .routing import AllProvidersRouter
 
@@ -168,15 +169,23 @@ class RecallKernel:
         timer: Callable[[], float] | None = None,
         provider_configs: Mapping[str, ProviderConfig] | None = None,
         inflight: InflightRegistry | None = None,
+        fusion: FusionConfig | None = None,
     ) -> None:
         self.providers = {provider.name: provider for provider in providers}
         unknown = set(provider_configs or {}) - set(self.providers)
         if unknown:
             raise ValueError("config for unknown provider(s)")
+        if fusion is not None and not isinstance(fusion, FusionConfig):
+            raise ValueError("fusion must be a FusionConfig")
         self.resolvers = dict(resolvers)
         self.timer = timer
         self.provider_configs = dict(provider_configs or {})
         self.inflight = inflight
+        self.fusion: FusionConfig = fusion if fusion is not None else FusionConfig()
+
+    def _is_zero_weight(self, name: str) -> bool:
+        cfg = self.provider_configs.get(name)
+        return cfg is not None and cfg.weight <= 0.0
 
     def search(self, query: str, boundary: RecallBoundary) -> RecallOutcome:
         reject_before_search(boundary)
@@ -185,8 +194,12 @@ class RecallKernel:
         searchable_scope = validate_searchable_scope(boundary.scope, allow_empty=False)
         requested = boundary.requested()
         rows: dict[str, SourceScope] = {}
+        active_requested: list[str] = []
         runnable: list[str] = []
         for name in requested:
+            if self._is_zero_weight(name):
+                continue
+            active_requested.append(name)
             if name in boundary.skip:
                 rows[name] = _scope(name, "skipped", "caller_skip", 0, 0)
             elif name not in self.providers:
@@ -298,7 +311,7 @@ class RecallKernel:
                         events_row = _events_channel_row(event_rows, len(events))
         requested_names = set(requested)
         for name in sorted(boundary.skip):
-            if name in requested_names or name not in self.providers:
+            if name in requested_names or name not in self.providers or self._is_zero_weight(name):
                 continue
             rows[name] = _scope(name, "skipped", "caller_skip", 0, 0)
         extra = [
@@ -306,13 +319,13 @@ class RecallKernel:
             for name in sorted(boundary.skip)
             if name in rows and name not in requested_names
         ]
-        scope = tuple(rows[name] for name in (*requested, *extra))
+        scope = tuple(rows[name] for name in (*active_requested, *extra))
         if events_row is not None:
             scope = scope + (events_row,)
         return RecallOutcome(
             found=bool(hits or events),
             hits=hits,
-            partial=any(rows[name].status != "ok" for name in requested),
+            partial=any(rows[name].status != "ok" for name in active_requested),
             scope=scope,
             events=events,
         )
@@ -388,6 +401,7 @@ class RecallKernel:
             "router": AllProvidersRouter(),
             "configs": configs,
             "total_timeout": float(boundary.total_timeout_seconds),
+            "fusion": None if boundary.filters.change_event_mode == "only" else self.fusion,
         }
         if self.timer is not None:
             kwargs["timer"] = self.timer
