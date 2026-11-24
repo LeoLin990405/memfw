@@ -48,6 +48,7 @@ from .path_map import NotePathMap, clean_relative_note_path, exact_disk_file
 from .retrieval import (
     DEFAULT_RERANK_BATCH_SIZE,
     DEFAULT_RERANK_MODEL,
+    RERANK_BACKENDS,
     HttpRerankerProvider,
     NotesRetriever,
     RetrievalConfig,
@@ -515,7 +516,18 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--related-db", type=Path)
     parser.add_argument("--rerank-endpoint")
     parser.add_argument("--rerank-model", default=DEFAULT_RERANK_MODEL)
-    parser.add_argument("--rerank-format", choices=("tei", "jina"), default="tei")
+    parser.add_argument(
+        "--rerank-backend",
+        choices=tuple(RERANK_BACKENDS),
+        default=None,
+        help="llama.cpp (Jina/QMD wire format, /v1/rerank; default) or tei",
+    )
+    parser.add_argument(
+        "--rerank-format",
+        choices=("tei", "jina"),
+        default=None,
+        help="older wire-format switch; must agree with --rerank-backend",
+    )
     parser.add_argument("--rerank-batch-size", type=int, default=DEFAULT_RERANK_BATCH_SIZE)
     parser.add_argument(
         "--clearance",
@@ -550,12 +562,16 @@ def main(argv: list[str] | None = None) -> None:
         )
     reranker = None
     if args.rerank_endpoint:
-        reranker = HttpRerankerProvider(
-            args.rerank_endpoint,
-            model=args.rerank_model,
-            api_format=args.rerank_format,
-            batch_size=args.rerank_batch_size,
-        )
+        try:
+            reranker = HttpRerankerProvider(
+                args.rerank_endpoint,
+                model=args.rerank_model,
+                api_format=args.rerank_format,
+                batch_size=args.rerank_batch_size,
+                backend=args.rerank_backend,
+            )
+        except ValueError as exc:
+            parser.error(str(exc))
     feedback_store = FeedbackStore(args.feedback_db) if args.feedback_db else None
     serve(
         NotesGateway(

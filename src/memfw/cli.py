@@ -78,7 +78,13 @@ from .notes import (
 from .notes.mcp import NotesGateway
 from .notes.mcp import serve as serve_notes_mcp
 from .notes.path_map import NotePathMap, clean_relative_note_path
-from .notes.retrieval import DEFAULT_RERANK_BATCH_SIZE, DEFAULT_RERANK_MODEL, Mode
+from .notes.retrieval import (
+    DEFAULT_RERANK_BATCH_SIZE,
+    DEFAULT_RERANK_MODEL,
+    RERANK_BACKENDS,
+    Mode,
+    resolve_rerank_backend,
+)
 from .okf import export_okf, validate_okf_bundle
 from .ontology.cli import app as concepts_app
 from .policies import PolicyName
@@ -261,9 +267,17 @@ def notes_search(
         str | None, typer.Option("--rerank-endpoint", help="llama.cpp /v1/rerank URL")
     ] = None,
     rerank_model: Annotated[str, typer.Option("--rerank-model")] = DEFAULT_RERANK_MODEL,
+    rerank_backend: Annotated[
+        str | None,
+        typer.Option(
+            "--rerank-backend",
+            help="llama.cpp (Jina/QMD wire format, /v1/rerank; default) or tei",
+        ),
+    ] = None,
     rerank_format: Annotated[
-        str, typer.Option("--rerank-format", help="TEI or Jina/QMD wire format")
-    ] = "tei",
+        str | None,
+        typer.Option("--rerank-format", help="older wire-format switch: jina or tei"),
+    ] = None,
     rerank_batch_size: Annotated[
         int, typer.Option("--rerank-batch-size")
     ] = DEFAULT_RERANK_BATCH_SIZE,
@@ -299,6 +313,15 @@ def notes_search(
     FTS, with ``semantic_query_withheld`` in ``errors``.
     """
 
+    if rerank_backend is not None and rerank_backend not in RERANK_BACKENDS:
+        raise typer.BadParameter("must be llama.cpp or tei", param_hint="'--rerank-backend'")
+    if rerank_endpoint:
+        try:
+            resolve_rerank_backend(rerank_backend, rerank_format)
+        except ValueError as exc:
+            raise typer.BadParameter(
+                str(exc), param_hint="'--rerank-backend' / '--rerank-format'"
+            ) from exc
     index = NotesIndex(
         db,
         embedder=_notes_embedder(endpoint, model, dimension, 16),
@@ -312,6 +335,7 @@ def notes_search(
             timeout=rerank_timeout,
             api_format=rerank_format,  # type: ignore[arg-type]
             batch_size=rerank_batch_size,
+            backend=rerank_backend,  # type: ignore[arg-type]
         )
     retriever = NotesRetriever(
         index,

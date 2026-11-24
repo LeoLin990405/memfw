@@ -91,9 +91,10 @@ class HttpReranker:
         timeout: float = 60.0,
         retries: int = 1,
         max_doc_chars: int = 4000,
-        api_format: str = "jina",
+        api_format: str | None = None,
         batch_size: int = 20,
         allow_remote: bool | None = None,
+        backend: str | None = None,
     ) -> None:
         from memfw.notes.retrieval import HttpRerankerProvider
 
@@ -105,6 +106,7 @@ class HttpReranker:
             max_doc_chars=max_doc_chars,
             api_format=api_format,  # type: ignore[arg-type]
             batch_size=batch_size,
+            backend=backend,  # type: ignore[arg-type]
         )
         self.name = self.provider.name
         self.endpoint = endpoint

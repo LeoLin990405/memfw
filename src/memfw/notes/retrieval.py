@@ -28,6 +28,35 @@ RERANK_WITHHELD = "rerank_withheld"
 REWRITE_WITHHELD = "rewrite_withheld"
 DEFAULT_RERANK_MODEL = "Alibaba-NLP/gte-multilingual-reranker-base"
 DEFAULT_RERANK_BATCH_SIZE = 20
+#: Rerank backend used when rerank is enabled and no ``backend`` is configured.
+DEFAULT_RERANK_BACKEND = "llama.cpp"
+#: Backend name -> wire format. llama.cpp ``/v1/rerank`` speaks the Jina/QMD format.
+RERANK_BACKENDS: dict[str, Literal["tei", "jina"]] = {"llama.cpp": "jina", "tei": "tei"}
+_RERANK_FORMAT_BACKENDS = {"jina": "llama.cpp", "tei": "tei"}
+
+
+def resolve_rerank_backend(
+    backend: object = None, api_format: object = None
+) -> tuple[str, Literal["tei", "jina"]]:
+    """Return ``(backend, wire_format)``; no backend and no format means llama.cpp.
+
+    ``backend`` is ``llama.cpp`` or ``tei``; ``api_format`` (the older wire-format
+    switch) is ``jina`` or ``tei``. Both may be given only when they agree.
+    """
+
+    if backend is not None and (not isinstance(backend, str) or backend not in RERANK_BACKENDS):
+        raise ValueError("rerank backend must be llama.cpp or tei")
+    if api_format is not None and (
+        not isinstance(api_format, str) or api_format not in _RERANK_FORMAT_BACKENDS
+    ):
+        raise ValueError("api_format must be tei or jina")
+    if backend is None:
+        backend = _RERANK_FORMAT_BACKENDS[api_format] if api_format else DEFAULT_RERANK_BACKEND
+    wire = RERANK_BACKENDS[backend]
+    if api_format is not None and api_format != wire:
+        raise ValueError("rerank backend and api_format disagree")
+    return backend, wire
+
 
 Mode = Literal["fts", "vector", "hybrid"]
 
@@ -63,13 +92,13 @@ class HttpRerankerProvider:
         timeout: float = 60.0,
         retries: int = 1,
         max_doc_chars: int = 4000,
-        api_format: Literal["tei", "jina"] = "jina",
+        api_format: Literal["tei", "jina"] | None = None,
         batch_size: int = DEFAULT_RERANK_BATCH_SIZE,
+        backend: Literal["llama.cpp", "tei"] | None = None,
     ) -> None:
         if max_doc_chars < 1:
             raise ValueError("max_doc_chars must be positive")
-        if api_format not in {"tei", "jina"}:
-            raise ValueError("api_format must be tei or jina")
+        resolved_backend, wire_format = resolve_rerank_backend(backend, api_format)
         if not isfinite(timeout) or timeout <= 0:
             raise ValueError("timeout must be positive and finite")
         if (
@@ -84,7 +113,8 @@ class HttpRerankerProvider:
         self.timeout = timeout
         self.retries = max(0, retries)
         self.max_doc_chars = max_doc_chars
-        self.api_format = api_format
+        self.backend = resolved_backend
+        self.api_format = wire_format
         self.batch_size = batch_size
 
     def _request_batch(self, query: str, candidates: Sequence[NoteHit]) -> list[tuple[float, int]]:

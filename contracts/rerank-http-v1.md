@@ -1,6 +1,6 @@
 # HTTP Rerank 适配器契约 v1
 
-依据：`contracts/rerank-v1.md`、`inbox/kimi.md` rev 33、`inbox/reports/minimax-rev24-20261123.md` 1.7 与 1.10。
+依据：`contracts/rerank-v1.md`、`inbox/kimi.md` rev 33、`inbox/reports/minimax-rev24-20261123.md` 1.7 与 1.10；默认后端依据 OpenSpec change `rerank-default-llamacpp`（计划 A2.10）。
 
 本契约规定 HTTP rerank 适配器与 TEI、Jina/QMD、llama.cpp 服务之间的线格式，以及它接入现有 rerank 管道时必须遵守的守恒、回退、排序、隐私和测试要求。本契约不授权下载或接入真实模型。
 
@@ -8,16 +8,18 @@
 
 1. HTTP rerank **默认关闭**。开关未显式打开时，不得发出 HTTP 请求，不得加载运行时或模型，现有行为必须逐字节不变。
 2. `fast` 不重排；`reranker is None` 与 `MEMFW_FORCE_FALLBACK=reranker` 的既有行为不变。HTTP 适配器只能挂在既有 rerank 档位之后，不能绕过公开管道 `rerank_for_tier`。
-3. 库构造器的 legacy 调用在省略线格式参数时，默认 `jina`，以保持既有调用兼容。
-4. CLI 为新部署生成配置时，应显式写入 `wire_format: tei`，不得依赖 legacy 构造器默认值。
-5. 部署优先级为 **llama.cpp 运行时 + TEI 线格式**；原生 TEI 运行时是备选，复用同一 TEI 线格式。Jina/QMD 及需要 Jina 格式的 llama.cpp 部署使用 `jina` 模式。
+3. **默认后端是 `llama.cpp`**（A2.10 `rerank-default-llamacpp`）：rerank 已开启（给了端点）但没有配置 `backend` 时，使用 llama.cpp 的 `POST /v1/rerank`，即 Jina/QMD 线格式（`wire_format: jina`）。库构造器、通用 Mapping 适配器、`memfw notes search` 与 `memfw-notes-mcp` 的缺省一致。
+4. `backend` 只接受 `llama.cpp` 或 `tei`（大小写、空白敏感；空字符串、其他字符串和非字符串一律拒绝）。`backend: tei` 选择 TEI 线格式，行为与本变更之前一致。CLI 与 MCP 对应参数为 `--rerank-backend`。
+5. 较早的线格式开关（库参数 `api_format`、CLI/MCP 参数 `--rerank-format`，取值 `jina`/`tei`）保留：只给它时按它选择（`jina` → `llama.cpp`，`tei` → `tei`）；与 `backend` 同时给出且不一致时，构造或启动时明确拒绝，不得静默择一。
+6. 适配器把配置的端点 URL 原样用作请求地址，不追加或改写路径；llama.cpp 部署应把端点写成 `.../v1/rerank`，TEI 部署写成 `.../rerank`。
+7. 部署优先级为 **llama.cpp 运行时 + Jina/QMD 线格式**（`/v1/rerank`）；原生 TEI 运行时是备选，需显式写 `backend: tei`。
 
 配置示例仅示例，不会启用功能或下载模型：
 
 ```yaml
 enabled: false
-wire_format: tei
-endpoint: http://127.0.0.1:8099/rerank
+# backend 省略即为 llama.cpp（Jina/QMD 线格式，/v1/rerank）；TEI 需显式写 backend: tei
+endpoint: http://127.0.0.1:8099/v1/rerank
 model: Alibaba-NLP/gte-multilingual-reranker-base
 batch_size: 20
 timeout_seconds: 60
@@ -35,9 +37,9 @@ timeout_seconds: 60
 4. 不得设置小于本批次候选数的 `top_n`。TEI 请求不发送 `top_n`；Jina 模式发送的 `top_n` 必须等于本批次候选数。
 5. 不得把 TEI 与 Jina 字段混发。尤其不得向 TEI 发送 `documents`、`model` 或 `top_n`。
 
-### 2.2 TEI 模式（`wire_format: tei`）
+### 2.2 TEI 模式（`backend: tei`，`wire_format: tei`）
 
-默认请求体只含：
+请求体只含：
 
 ```json
 {
@@ -57,7 +59,7 @@ timeout_seconds: 60
 
 `text` 可省略；适配器不依赖回显文本确定候选身份，也不要求它与输入相同。数组顺序没有语义，身份只由 `index` 确定。
 
-### 2.3 Jina/QMD/llama.cpp 兼容模式（`wire_format: jina`）
+### 2.3 Jina/QMD/llama.cpp 模式（默认；`backend: llama.cpp`，`wire_format: jina`）
 
 请求体为：
 
@@ -141,7 +143,7 @@ timeout_seconds: 60
 契约测试只能使用本机临时假服务和造出来的数据，不下载模型、不连接真实 rerank 服务、不读真实 vault、笔记或会话库。至少覆盖：
 
 1. 默认关闭时零请求且原行为不变；空候选零请求。
-2. TEI 与 Jina 两种请求字段精确匹配；TEI 不带 `top_n`，Jina `top_n` 等于批大小；legacy 构造器缺省为 `jina`，CLI 新配置显式为 `tei`。
+2. TEI 与 Jina 两种请求字段精确匹配；TEI 不带 `top_n`，Jina `top_n` 等于批大小；开启但未写 `backend` 时库构造器、CLI 与 MCP 均为 llama.cpp/`jina`；`backend: tei` 仍走 TEI；非法 `backend` 及与 `--rerank-format` 冲突均被拒绝。
 3. 正常响应确实能改变顺序；乱序返回的各行按 index 正确映射，而不是按响应数组位置映射。
 4. 相同分数稳定保原序；分数不进入阈值或权重逻辑。
 5. 重复、缺失、越界 index，顶层/`results` 非列表，结果行非对象，非数值及非有限分数，均为 `reranker_invalid` 并回整个原顺序。
@@ -172,6 +174,6 @@ llama-server -m ~/models/gte-multilingual-reranker-base-Q8_0.gguf \
   --reranking --pooling rank --port 8099 --ctx-size 8192 --ubatch-size 8192
 ```
 
-bge 与 Qwen3-0.6B 只替换为表中对应 GGUF；Qwen3 的 pooling/排序必须另做正确性检查，未通过不得接入。TEI 作为 gte/bge 的备选运行时，使用同一 TEI `/rerank` 线格式；M5 Metal 需要 Homebrew 原生 TEI，ARM64 Docker 仅 CPU。Qwen3ForCausalLM 不得走 TEI。
+bge 与 Qwen3-0.6B 只替换为表中对应 GGUF；Qwen3 的 pooling/排序必须另做正确性检查，未通过不得接入。TEI 作为 gte/bge 的备选运行时，需显式配置 `backend: tei`，使用 TEI `/rerank` 线格式；M5 Metal 需要 Homebrew 原生 TEI，ARM64 Docker 仅 CPU。Qwen3ForCausalLM 不得走 TEI。
 
 真实接入模型前必须先冻结 held-out 题库与评测口径，并取得 Leo 的明确批准；批准前不得下载权重、默认开启 HTTP rerank 或把真实模型接入管道。真实接入后还须通过排序正确性检查，并在冻结的 held-out 评测上比较 nDCG、MRR 与延迟，不能仅凭合成题集或公开榜单启用。
