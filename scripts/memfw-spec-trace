@@ -1,0 +1,413 @@
+#!/usr/bin/env python3
+"""Trace openspec scenarios to acceptance-test docstrings.
+
+Stdlib only. Does not import the product package or the tests it reads.
+"""
+
+from __future__ import annotations
+
+import argparse
+import ast
+import hashlib
+import json
+import sys
+import xml.etree.ElementTree as ET
+from pathlib import Path
+from typing import NoReturn, TypeGuard
+
+OUTCOMES = ("failed", "xpassed", "xfailed", "skipped", "passed", "missing")
+XPASS_MESSAGE = "xfail-marked test passes unexpectedly"
+
+
+def _die(message: str) -> NoReturn:
+    print(message, file=sys.stderr)
+    raise SystemExit(2)
+
+
+class _Parser(argparse.ArgumentParser):
+    def error(self, message: str) -> NoReturn:
+        _die("usage error")
+
+
+def _relative(path: Path, root: Path) -> str:
+    return path.resolve().relative_to(root.resolve()).as_posix()
+
+
+def _spec_files(root: Path) -> list[Path]:
+    found: list[Path] = []
+    living = root / "openspec" / "specs"
+    if living.is_dir():
+        found.extend(path for path in living.rglob("spec.md") if path.is_file())
+    changes = root / "openspec" / "changes"
+    if changes.is_dir():
+        for change in changes.iterdir():
+            if not change.is_dir() or change.name == "archive":
+                continue
+            specs = change / "specs"
+            if specs.is_dir():
+                found.extend(path for path in specs.rglob("spec.md") if path.is_file())
+    return sorted(found)
+
+
+def _capability(rel: str) -> str | None:
+    parts = rel.split("/")
+    if "specs" not in parts:
+        return None
+    index = parts.index("specs")
+    if index + 1 >= len(parts) or parts[index + 1] == "spec.md":
+        return None
+    return parts[index + 1]
+
+
+def _collect_scenarios(root: Path) -> list[dict[str, str]]:
+    rows: list[dict[str, str]] = []
+    for path in _spec_files(root):
+        rel = _relative(path, root)
+        capability = _capability(rel)
+        if capability is None:
+            continue
+        requirement = ""
+        for line in path.read_text(encoding="utf-8").splitlines():
+            if line.startswith("### Requirement:"):
+                requirement = line[len("### Requirement:") :].strip()
+                continue
+            if line.startswith("#### Scenario:") and requirement:
+                scenario = line[len("#### Scenario:") :].strip()
+                rows.append(
+                    {
+                        "id": f"{capability}/{requirement}/{scenario}",
+                        "source": rel,
+                        "requirement": requirement,
+                        "scenario": scenario,
+                    }
+                )
+    rows.sort(key=lambda row: (row["id"], row["source"]))
+    return rows
+
+
+def _is_test(node: ast.AST) -> TypeGuard[ast.FunctionDef | ast.AsyncFunctionDef]:
+    if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+        return False
+    return node.name.startswith("test")
+
+
+def _functions(tree: ast.AST) -> list[ast.FunctionDef | ast.AsyncFunctionDef]:
+    found: list[ast.FunctionDef | ast.AsyncFunctionDef] = []
+    for node in getattr(tree, "body", []):
+        if _is_test(node):
+            found.append(node)
+        elif isinstance(node, ast.ClassDef):
+            for child in node.body:
+                if _is_test(child):
+                    found.append(child)
+    return found
+
+
+def _links(doc: str) -> list[tuple[str, str]]:
+    current: str | None = None
+    pairs: list[tuple[str, str]] = []
+    for raw in doc.splitlines():
+        line = raw.strip()
+        if line.startswith("Requirement:"):
+            current = line[len("Requirement:") :].strip()
+        elif line.startswith("Scenario:"):
+            scenario = line[len("Scenario:") :].strip()
+            pairs.append((current or "", scenario))
+    return pairs
+
+
+def _read_tests(root: Path) -> tuple[list[dict[str, str]], list[str]]:
+    links: list[dict[str, str]] = []
+    unreadable: list[str] = []
+    base = root / "tests" / "acceptance"
+    if not base.is_dir():
+        return links, unreadable
+    for path in sorted(base.rglob("test_*.py")):
+        if not path.is_file():
+            continue
+        rel = _relative(path, root)
+        try:
+            tree = ast.parse(path.read_text(encoding="utf-8"))
+        except (OSError, SyntaxError, UnicodeError):
+            unreadable.append(rel)
+            continue
+        for node in _functions(tree):
+            doc = ast.get_docstring(node, clean=True) or ""
+            for requirement, scenario in _links(doc):
+                links.append(
+                    {
+                        "file": rel,
+                        "function": node.name,
+                        "requirement": requirement,
+                        "scenario": scenario,
+                    }
+                )
+    return links, unreadable
+
+
+def _known_names(links: list[dict[str, str]]) -> set[tuple[str, str]]:
+    return {(item["file"], item["function"]) for item in links}
+
+
+def _file_from_classname(classname: str, root: Path) -> str | None:
+    parts = [part for part in classname.split(".") if part]
+    for end in range(len(parts), 0, -1):
+        rel = "/".join(parts[:end]) + ".py"
+        if (root / rel).is_file():
+            return rel
+    return None
+
+
+def _function_name(file_name: str, raw_name: str, known: set[tuple[str, str]]) -> str:
+    if (file_name, raw_name) in known:
+        return raw_name
+    if "[" in raw_name:
+        base = raw_name.split("[", 1)[0]
+        if (file_name, base) in known:
+            return base
+    return raw_name
+
+
+def _one_outcome(node: ET.Element) -> str:
+    if node.find("failure") is not None:
+        return "failed"
+    if node.find("error") is not None:
+        return "failed"
+    skipped = node.find("skipped")
+    if skipped is not None:
+        message = skipped.attrib.get("message", "")
+        kind = skipped.attrib.get("type", "")
+        if message == XPASS_MESSAGE or message.startswith(XPASS_MESSAGE):
+            return "xpassed"
+        if "xfail" in kind.lower() or "xfail" in message.lower():
+            return "xfailed"
+        return "skipped"
+    return "passed"
+
+
+def _worse(left: str, right: str) -> str:
+    return left if OUTCOMES.index(left) <= OUTCOMES.index(right) else right
+
+
+def _junit_outcomes(
+    path: Path,
+    root: Path,
+    known: set[tuple[str, str]],
+) -> dict[tuple[str, str], str]:
+    try:
+        document = ET.parse(path)
+    except (ET.ParseError, OSError):
+        _die("junit is not xml")
+    found: dict[tuple[str, str], str] = {}
+    for node in document.iter("testcase"):
+        file_attr = node.attrib.get("file", "")
+        if file_attr:
+            candidate = Path(file_attr)
+            if not candidate.is_absolute():
+                candidate = root / candidate
+            try:
+                file_name = _relative(candidate, root)
+            except ValueError:
+                continue
+        else:
+            file_name = _file_from_classname(node.attrib.get("classname", ""), root) or ""
+        if not file_name:
+            continue
+        function = _function_name(file_name, node.attrib.get("name", ""), known)
+        key = (file_name, function)
+        outcome = _one_outcome(node)
+        found[key] = _worse(found[key], outcome) if key in found else outcome
+    return found
+
+
+def _attach(row: dict[str, str], outcomes: dict[tuple[str, str], str] | None) -> dict[str, str]:
+    item = {"file": row["file"], "function": row["function"]}
+    if outcomes is not None:
+        item["outcome"] = outcomes.get((row["file"], row["function"]), "missing")
+    return item
+
+
+def _manifest(root: Path) -> dict[str, list[str]]:
+    modified: list[str] = []
+    unlisted: list[str] = []
+    missing: list[str] = []
+    base = root / "tests" / "acceptance"
+    if not base.is_dir():
+        return {"modified": [], "unlisted": [], "missing": []}
+    for manifest in sorted(base.glob("*/MANIFEST.sha256")):
+        suite = manifest.parent
+        listed: set[str] = set()
+        for line in manifest.read_text(encoding="utf-8").splitlines():
+            if not line.strip():
+                continue
+            digest, separator, rel_path = line.partition("  ")
+            rel_path = rel_path.strip()
+            digest_text = digest.strip().lower()
+            malformed = (
+                separator != "  "
+                or not rel_path
+                or len(digest_text) != 64
+                or any(char not in "0123456789abcdef" for char in digest_text)
+                or rel_path.startswith("/")
+                or ".." in Path(rel_path).parts
+            )
+            if malformed:
+                modified.append(_relative(manifest, root))
+                continue
+            target = (suite / rel_path).resolve()
+            try:
+                target.relative_to(root.resolve())
+                repo_rel = target.relative_to(root.resolve()).as_posix()
+            except ValueError:
+                continue
+            listed.add(repo_rel)
+            if not target.is_file():
+                missing.append(repo_rel)
+            elif hashlib.sha256(target.read_bytes()).hexdigest() != digest.strip().lower():
+                modified.append(repo_rel)
+        for path in sorted(suite.rglob("*")):
+            if not path.is_file():
+                continue
+            tracked = path.name == "conftest.py" or (
+                path.name.startswith("test_") and path.suffix == ".py"
+            )
+            if tracked:
+                repo_rel = _relative(path, root)
+                if repo_rel not in listed:
+                    unlisted.append(repo_rel)
+    return {
+        "modified": sorted(set(modified)),
+        "unlisted": sorted(set(unlisted)),
+        "missing": sorted(set(missing)),
+    }
+
+
+def _markdown(report: dict[str, object]) -> str:
+    lines = ["| scenario | source | tests |", "| --- | --- | --- |"]
+    scenarios = report["scenarios"]
+    assert isinstance(scenarios, list)
+    for row in scenarios:
+        assert isinstance(row, dict)
+        tests = row["tests"]
+        assert isinstance(tests, list)
+        rendered = ", ".join(
+            f"{item['file']}::{item['function']}"
+            + (f" ({item['outcome']})" if "outcome" in item else "")
+            for item in tests
+        )
+        lines.append(f"| {row['id']} | {row['source']} | {rendered} |")
+    uncovered = report["uncovered"]
+    dangling = report["dangling"]
+    assert isinstance(uncovered, list)
+    assert isinstance(dangling, list)
+    lines.append("")
+    lines.append("uncovered: " + ", ".join(str(item) for item in uncovered))
+    names = [
+        f"{item['file']}::{item['function']}"
+        for item in dangling
+        if isinstance(item, dict)
+    ]
+    lines.append("dangling: " + ", ".join(names))
+    return "\n".join(lines) + "\n"
+
+
+def _build(root: Path, junit: Path | None, check_manifest: bool) -> tuple[dict[str, object], int]:
+    scenarios = _collect_scenarios(root)
+    links, unreadable = _read_tests(root)
+    known = {(row["requirement"], row["scenario"]) for row in scenarios}
+    outcomes = _junit_outcomes(junit, root, _known_names(links)) if junit is not None else None
+    by_key: dict[tuple[str, str], list[dict[str, str]]] = {}
+    dangling: list[dict[str, str]] = []
+    for link in links:
+        key = (link["requirement"], link["scenario"])
+        item = _attach(link, outcomes)
+        if key in known:
+            by_key.setdefault(key, [])
+            if item not in by_key[key]:
+                by_key[key].append(item)
+        else:
+            dangling.append(
+                {
+                    **item,
+                    "requirement": link["requirement"],
+                    "scenario": link["scenario"],
+                }
+            )
+    published: list[dict[str, object]] = []
+    uncovered: list[str] = []
+    for row in scenarios:
+        tests = by_key.get((row["requirement"], row["scenario"]), [])
+        published.append({**row, "tests": tests})
+        if not tests and row["id"] not in uncovered:
+            uncovered.append(row["id"])
+    report: dict[str, object] = {
+        "scenarios": published,
+        "uncovered": uncovered,
+        "dangling": dangling,
+    }
+    if unreadable:
+        report["unreadable"] = unreadable
+    status = 0
+    if unreadable:
+        status = 1
+    if check_manifest:
+        manifest = _manifest(root)
+        report["manifest"] = manifest
+        if manifest["modified"] or manifest["unlisted"] or manifest["missing"]:
+            status = 1
+    return report, status
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = _Parser(prog="memfw-spec-trace")
+    parser.add_argument("--root", default=".")
+    parser.add_argument("--junit")
+    parser.add_argument("--check-manifest", action="store_true")
+    parser.add_argument("--strict", action="store_true")
+    parser.add_argument("--out")
+    parser.add_argument("--markdown")
+    args = parser.parse_args(argv)
+    root = Path(args.root)
+    if not root.is_dir():
+        _die("root is not a directory")
+    junit: Path | None = None
+    if args.junit:
+        junit = Path(args.junit)
+        if not junit.is_absolute():
+            junit = Path.cwd() / junit
+        if not junit.is_file():
+            _die("junit is not a file")
+    report, status = _build(root, junit, args.check_manifest)
+    if args.strict and (report["uncovered"] or report["dangling"]):
+        status = 1
+    payload = json.dumps(report, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
+    if args.out:
+        destination = Path(args.out)
+        if not destination.is_absolute():
+            destination = Path.cwd() / destination
+        try:
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            destination.write_text(payload, encoding="utf-8")
+        except OSError:
+            _die("cannot write output")
+    else:
+        sys.stdout.write(payload)
+    if args.markdown:
+        destination = Path(args.markdown)
+        if not destination.is_absolute():
+            destination = Path.cwd() / destination
+        try:
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            destination.write_text(_markdown(report), encoding="utf-8")
+        except OSError:
+            _die("cannot write output")
+    return status
+
+
+if __name__ == "__main__":
+    try:
+        raise SystemExit(main())
+    except SystemExit:
+        raise
+    except Exception:
+        _die("trace failed")
