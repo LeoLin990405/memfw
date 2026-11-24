@@ -17,6 +17,7 @@ from .. import searchable as _searchable
 from ..core.errors import IntegrityError
 from ..core.models import MemoryDocument
 from ..core.repository import Repository
+from ..ports.fts import run_fts_match
 from ..searchable import is_change_event, verify_searchable_accounting
 from .fts_terms import (
     fts_match,
@@ -511,14 +512,16 @@ def _search_connection(
 
 
 def _fts_rows(connection: sqlite3.Connection, match: str, limit: int) -> list[tuple[str, str]]:
-    rows = connection.execute(
+    sql = (
         "SELECT r.id,r.title FROM memory_fts AS f "
         "JOIN memory_rows AS r ON r.id=f.id "
         f"WHERE memory_fts MATCH ? AND r.{_CURRENT} "
-        "ORDER BY bm25(memory_fts),r.id LIMIT ?",
-        (match, limit),
+        "ORDER BY bm25(memory_fts),r.id LIMIT ?"
     )
-    return [(str(row[0]), str(row[1])) for row in rows]
+    cursor = run_fts_match(match, lambda expr: connection.execute(sql, (expr, limit)))
+    if cursor is None:
+        return []
+    return [(str(row[0]), str(row[1])) for row in cursor.fetchall()]
 
 
 def _read_archived_body(repository: Repository, document: MemoryDocument) -> str:

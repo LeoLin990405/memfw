@@ -7,6 +7,8 @@ sanitization contract without double-escaping.
 
 from __future__ import annotations
 
+import re
+import sqlite3
 import unicodedata
 
 _MAX_EXPR_DEPTH = 32
@@ -174,6 +176,71 @@ def is_valid_fts_boolean_expr(expr: str) -> bool:
     return depth == 0 and state in {"ATOM", "GROUP"}
 
 
+_QUERY_REJECTED = (
+    "syntax error",
+    "unterminated string",
+    "no such column",
+    "unknown special query",
+)
+
+
+def is_fts_syntax_error(exc: BaseException) -> bool:
+    """True when FTS5 rejected the query text.
+
+    SQLite does not always say ``syntax error``. A missing column, an open
+    quote, and an unknown special query are the same kind of rejection: the
+    expression did not run. Disk and lock errors are not.
+    """
+
+    if not isinstance(exc, sqlite3.OperationalError):
+        return False
+    text = str(exc).lower()
+    return any(piece in text for piece in _QUERY_REJECTED)
+
+
+_NEAR_WITHOUT_DISTANCE = re.compile(r"NEAR\s*\([^,)]*\)")
+
+
+def _kept_sanitized(query: str) -> bool:
+    """Forms the punctuation fix neutralizes even though SQLite would run them.
+
+    ``NEAR(a b)`` without a distance, and ``^`` / ``+`` operators, stay
+    sanitized so existing injection checks keep their results. A quoted
+    phrase, ``AND`` / ``OR`` / ``NOT``, a prefix, a column filter, and
+    ``NEAR(a b, n)`` do not match this and are tried as written.
+    """
+
+    if _NEAR_WITHOUT_DISTANCE.search(query):
+        return True
+    return "^" in query or "+" in query
+
+
+def run_fts_match(query: str, execute):
+    """Run ``execute(query)`` once. Sanitize and run once more only on a syntax error.
+
+    ``execute`` binds ``query`` into one FTS ``MATCH`` statement and returns the
+    cursor. A query that SQLite accepts is not rewritten, except the legacy
+    injection forms in ``_kept_sanitized``. When sanitizing yields nothing, or
+    the same string, the syntax error is not tried again and the result is
+    ``None``. Any other database error propagates.
+    """
+
+    if _kept_sanitized(query):
+        safe = sanitize_fts_query(query)
+        if safe is None:
+            return None
+        return execute(safe)
+    try:
+        return execute(query)
+    except sqlite3.OperationalError as exc:
+        if not is_fts_syntax_error(exc):
+            raise
+        safe = sanitize_fts_query(query)
+        if safe is None or safe == query:
+            return None
+        return execute(safe)
+
+
 def coerce_safe_fts_expr(expr: str, fallback_query: str) -> str | None:
     """Keep valid structured tokenizer expressions; otherwise sanitize ``fallback_query``."""
 
@@ -185,6 +252,8 @@ def coerce_safe_fts_expr(expr: str, fallback_query: str) -> str | None:
 __all__ = [
     "coerce_safe_fts_expr",
     "fts_safe_tokens",
+    "is_fts_syntax_error",
     "is_valid_fts_boolean_expr",
+    "run_fts_match",
     "sanitize_fts_query",
 ]

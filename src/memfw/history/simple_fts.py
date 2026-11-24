@@ -27,7 +27,7 @@ from typing import Any, Final
 from urllib.parse import quote
 
 from memfw.fallback import forced
-from memfw.ports.fts import coerce_safe_fts_expr, fts_safe_tokens, sanitize_fts_query
+from memfw.ports.fts import coerce_safe_fts_expr, fts_safe_tokens, run_fts_match
 
 SIMPLE_VERSION: Final[str] = "0.7.1"
 ENV_SIMPLE_PATH: Final[str] = "MEMFW_SIMPLE_PATH"
@@ -649,15 +649,15 @@ def _simple_term_exprs(
 def _fts_match_scores(
     fts_conn: sqlite3.Connection, expr: str, *, prebuilt: bool = False
 ) -> dict[int, float]:
-    match_expr: str | None = expr if prebuilt else sanitize_fts_query(expr)
-    if match_expr is None:
-        return {}
-    rows = fts_conn.execute(
+    del prebuilt
+    sql = (
         "SELECT rowid, bm25(conversation_turns_fts) FROM conversation_turns_fts"
-        " WHERE conversation_turns_fts MATCH ?",
-        (match_expr,),
-    ).fetchall()
-    return {int(row[0]): float(row[1]) for row in rows}
+        " WHERE conversation_turns_fts MATCH ?"
+    )
+    cursor = run_fts_match(expr, lambda match: fts_conn.execute(sql, (match,)))
+    if cursor is None:
+        return {}
+    return {int(row[0]): float(row[1]) for row in cursor.fetchall()}
 
 
 def _fetch_scoped_rows(

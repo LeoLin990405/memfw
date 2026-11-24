@@ -32,6 +32,8 @@ from urllib.parse import quote
 
 import yaml
 
+from memfw.ports.fts import run_fts_match
+
 #: The ``read_path.READ_PATH_VERSION`` this file needs.
 REQUIRED_READ_PATH_VERSION = 2
 
@@ -735,7 +737,13 @@ def _search_batch(
         if match is None:
             return []
         sql = fts_select + " ORDER BY raw_score, r.id LIMIT ? OFFSET ?"
-        return list(connection.execute(sql, [match, *filter_params, limit, offset]).fetchall())
+        cursor = run_fts_match(
+            match,
+            lambda expr: connection.execute(sql, [expr, *filter_params, limit, offset]),
+        )
+        if cursor is None:
+            return []
+        return list(cursor.fetchall())
     # A trigram index cannot match a term under three characters, so those
     # terms are a substring OR over the same fields. FTS hits come first in
     # rank order, then the substring-only hits by id; one row appears once.
@@ -754,13 +762,22 @@ def _search_batch(
     if match is None:
         sql = substring_select + " ORDER BY id LIMIT ? OFFSET ?"
         params = [*substring_params, limit, offset]
+        return list(connection.execute(sql, params).fetchall())
     else:
         sql = (
             f"{fts_select} UNION ALL {substring_select} "
             "ORDER BY branch, raw_score, id LIMIT ? OFFSET ?"
         )
-        params = [match, *filter_params, *substring_params, limit, offset]
-    return list(connection.execute(sql, params).fetchall())
+        def _execute(expr: str):
+            replaced = [expr if item == match else item for item in substring_params]
+            return connection.execute(
+                sql, [expr, *filter_params, *replaced, limit, offset]
+            )
+
+        cursor = run_fts_match(match, _execute)
+        if cursor is None:
+            return []
+        return list(cursor.fetchall())
 
 
 def _score_from_raw(raw_score: Any, rank: int) -> tuple[float, float | None, bool]:

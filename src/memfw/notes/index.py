@@ -34,6 +34,7 @@ import yaml
 
 from ..index.fts_terms import MAX_TERMS, query_terms, short_terms_clause, split_short_terms
 from ..note_keywords import plan_note_query, record_note_keywords
+from ..ports.fts import run_fts_match
 from ..ports.searchable import is_change_event
 from . import http as notes_http
 
@@ -1363,12 +1364,16 @@ class NotesIndex:
                 else ""
             )
             try:
-                rows = connection.execute(
+                sql = (
                     "SELECT sections_fts.rowid AS id, bm25(sections_fts) AS score "
                     "FROM sections_fts" + join + " WHERE sections_fts MATCH ?" + suffix + " "
-                    "ORDER BY score LIMIT ?",
-                    (expression, *filter_parameters, limit),
-                ).fetchall()
+                    "ORDER BY score LIMIT ?"
+                )
+                cursor = run_fts_match(
+                    expression,
+                    lambda expr: connection.execute(sql, (expr, *filter_parameters, limit)),
+                )
+                rows = [] if cursor is None else cursor.fetchall()
             except sqlite3.OperationalError:
                 rows = []
         if short_terms and len(rows) < limit:

@@ -24,6 +24,9 @@ if TYPE_CHECKING or "." in (__package__ or ""):
         fts_safe_tokens as fts_safe_tokens,
     )
     from ..ports.fts import (
+        run_fts_match as run_fts_match,
+    )
+    from ..ports.fts import (
         sanitize_fts_query as sanitize_fts_query,
     )
     from ..ports.protocols import RecallProvider
@@ -64,6 +67,9 @@ else:  # the standalone memfw-recall wheel (packages/memfw-recall)
     )
     from memfw_ports.fts import (
         fts_safe_tokens as fts_safe_tokens,
+    )
+    from memfw_ports.fts import (
+        run_fts_match as run_fts_match,
     )
     from memfw_ports.fts import (
         sanitize_fts_query as sanitize_fts_query,

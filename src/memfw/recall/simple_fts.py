@@ -24,6 +24,7 @@ from ._ports import (
     coerce_safe_fts_expr,
     forced,
     fts_safe_tokens,
+    run_fts_match,
     sanitize_fts_query,
 )
 
@@ -218,15 +219,19 @@ def _stored_fallback_body(body: str) -> str:
 def _exec_memory_fts(
     connection: sqlite3.Connection, match_expr: str, limit: int
 ) -> list[str]:
+    sql = (
+        "SELECT memory_id FROM memfw_boundary_fts WHERE memfw_boundary_fts MATCH ? "
+        "ORDER BY rank LIMIT ?"
+    )
     try:
-        rows = connection.execute(
-            "SELECT memory_id FROM memfw_boundary_fts WHERE memfw_boundary_fts MATCH ? "
-            "ORDER BY rank LIMIT ?",
-            (match_expr, limit),
-        ).fetchall()
+        cursor = run_fts_match(
+            match_expr, lambda expr: connection.execute(sql, (expr, limit))
+        )
     except sqlite3.Error as exc:
         raise ProviderUnavailable("fts_query") from exc
-    return [str(row[0]) for row in rows if row[0]]
+    if cursor is None:
+        return []
+    return [str(row[0]) for row in cursor.fetchall() if row[0]]
 
 
 def _and_then_or(connection: sqlite3.Connection, query: str, limit: int) -> list[str]:
@@ -256,10 +261,11 @@ def _and_then_or(connection: sqlite3.Connection, query: str, limit: int) -> list
 
 
 def search_memory_fts(connection: sqlite3.Connection, query: str, limit: int) -> list[str]:
-    safe_expr = sanitize_fts_query(query)
-    if safe_expr is None:
+    """Match ``query`` as written. A syntax error is sanitized once inside ``_exec``."""
+
+    if not isinstance(query, str) or not query:
         return []
-    return _exec_memory_fts(connection, safe_expr, limit)
+    return _exec_memory_fts(connection, query, limit)
 
 
 class SimpleFtsProvider:
@@ -320,14 +326,12 @@ class SimpleFtsProvider:
         as_of: Any,
     ) -> Sequence[Candidate]:
         del budget, tenant, as_of
-        safe_tokens = fts_safe_tokens(query)
-        if not safe_tokens:
+        if not isinstance(query, str) or not query.strip():
             return []
-        cleaned_query = " ".join(safe_tokens)
         if self.tokenizer_reason == "fallback_forced":
-            prepared, reason = cleaned_query, "fallback_forced"
+            prepared, reason = query, "fallback_forced"
         else:
-            prepared, reason = prepare_query(cleaned_query, self.segment)
+            prepared, reason = prepare_query(query, self.segment)
             if reason:
                 self.tokenizer_reason = reason
         if (
@@ -336,13 +340,28 @@ class SimpleFtsProvider:
             and _has_cjk(query)
         ):
             ids = _and_then_or(self.connection, query, limit)
-        else:
-            match_expr = coerce_safe_fts_expr(prepared, cleaned_query)
+        elif self.tokenizer == "simple" and reason == "":
+            # A segmenter that echoes the user text is not libsimple output.
+            # Sanitize that text so a passthrough cannot keep ``riv*`` or
+            # boolean operators. A real segmenter returns a different
+            # expression, which is kept only when it is already structured.
+            if prepared == query:
+                match_expr = sanitize_fts_query(query)
+            else:
+                match_expr = coerce_safe_fts_expr(prepared, query)
             ids = (
                 _exec_memory_fts(self.connection, match_expr, limit)
                 if match_expr is not None
                 else []
             )
+        else:
+            try:
+                ids = search_memory_fts(self.connection, prepared, limit)
+            except ProviderUnavailable:
+                if reason and not _has_cjk(query):
+                    ids = search_memory_fts(self.connection, query, limit)
+                else:
+                    raise
         return [
             Candidate(
                 ref=memory_id,

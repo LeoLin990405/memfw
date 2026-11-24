@@ -17,6 +17,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol
 
+from memfw.ports.fts import run_fts_match
+
 IGNORED = {".git", ".venv", "venv", "__pycache__", "node_modules", "dist", "build"}
 _SYMBOL_DEF = re.compile(
     r"(?:where\s+is\s+)?([A-Za-z_]\w*)\s+(?:defined|definition)|def\s+([A-Za-z_]\w*)|class\s+([A-Za-z_]\w*)",
@@ -179,11 +181,16 @@ class CodeIndex:
             if not terms:
                 return []
             match = " OR ".join('"' + term.replace('"', '""') + '"' for term in terms)
-            rows = connection.execute(
-                "SELECT rowid FROM code_fts WHERE code_fts MATCH ? ORDER BY bm25(code_fts) LIMIT ?",
-                (match, limit),
-            ).fetchall()
-            return [int(row[0]) for row in rows]
+            sql = (
+                "SELECT rowid FROM code_fts WHERE code_fts MATCH ? "
+                "ORDER BY bm25(code_fts) LIMIT ?"
+            )
+            cursor = run_fts_match(
+                match, lambda expr: connection.execute(sql, (expr, limit))
+            )
+            if cursor is None:
+                return []
+            return [int(row[0]) for row in cursor.fetchall()]
         except sqlite3.OperationalError:
             return []
         finally:
