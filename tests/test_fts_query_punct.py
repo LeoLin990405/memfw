@@ -672,9 +672,15 @@ def test_shared_fts_boolean_expr_validator_and_coercion() -> None:
         '"a"',
         '"a" "b"',
         '"a""b"',
+        '"123"*',
         '("a" OR "b") AND "c"',
         '("a")AND("b")',
         '("木牌" OR "mupai") AND ("潮汐" OR "chaoxi")',
+        "a* AND b*",
+        "( t+i+d+u* OR ti+du* OR tidu* )",
+        '( b+m* OR bm* ) AND "25"* AND "算" AND "法"',
+        '( h+e+l+l+o* OR hello* ) AND "_" AND ( w+o+r+l+d* OR world* )',
+        "( n+o+t* OR not* )",
     ):
         assert is_valid_fts_boolean_expr(valid), valid
         assert coerce_safe_fts_expr(valid, "fallback") == valid
@@ -683,6 +689,10 @@ def test_shared_fts_boolean_expr_validator_and_coercion() -> None:
         "",
         "()",
         '""',
+        '""""',
+        '"   "',
+        '"?"',
+        "river",
         "foo OR bar",
         "foo AND baz NOT bar",
         "river NOT sketch",
@@ -692,16 +702,26 @@ def test_shared_fts_boolean_expr_validator_and_coercion() -> None:
         'NOT "sketch"',
         '"river" NOT "sketch"',
         'text:"river"',
-        '((river',
+        "((river",
         'river"sketch',
         '"river" OR col:bad',
         '("a")("b")',
         '("a") ("b")',
         '"a" ("b")',
         '("a") "b"',
-        '"a"*',
+        'a+b* ("456")',
+        '("123"*) def*',
+        "NOT*",
+        "OR*",
+        "col:a*",
+        "a**",
+        '"a"**',
+        "a+*",
+        "+a*",
+        "a++b*",
         '"a" AND',
         '"a\x00b"',
+        '"a\ud800b"',
         '("a" OR)',
     ):
         assert not is_valid_fts_boolean_expr(invalid), invalid
@@ -727,6 +747,9 @@ def test_recall_simple_passthrough_blocks_unquoted_operator_and_col_bypass() -> 
     assert search_ids("river NOT sketch") == ["doc_river_not"]
     assert search_ids("river OR sketch") == ["doc_river_or"]
     assert search_ids("river AND sketch") == ["doc_river_and"]
+    # User-supplied wildcard/plus syntax must still be stripped even with passthrough segment
+    assert search_ids("riv*") == []
+    assert search_ids("river* NOT?") == ["doc_river_not"]
 
     # Column filter emitted by a compromised/careless segment callback must be coerced away
     provider.segment = lambda _text: "body:unrelated"

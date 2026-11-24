@@ -11,8 +11,12 @@ import unicodedata
 
 _MAX_EXPR_DEPTH = 32
 _EXPR_WS = frozenset({" ", "\t", "\r", "\n"})
-_POST_QUOTE_BOUNDARY = _EXPR_WS | frozenset({")", '"'})
+_POST_LEAF_BOUNDARY = _EXPR_WS | frozenset({")"})
 _OP_BOUNDARY = _EXPR_WS | frozenset({"(", '"'})
+
+
+def _is_searchable_char(ch: str) -> bool:
+    return ch == "_" or unicodedata.category(ch)[0] in {"L", "M", "N"}
 
 
 def fts_safe_tokens(query: str) -> list[str]:
@@ -26,10 +30,7 @@ def fts_safe_tokens(query: str) -> list[str]:
 
     if not isinstance(query, str) or not query:
         return []
-    cleaned = "".join(
-        ch if (ch == "_" or unicodedata.category(ch)[0] in {"L", "M", "N"}) else " "
-        for ch in query
-    )
+    cleaned = "".join(ch if _is_searchable_char(ch) else " " for ch in query)
     return cleaned.split()
 
 
@@ -50,21 +51,52 @@ def sanitize_fts_query(query: str) -> str | None:
 
 
 def _scan_quoted_literal(expr: str, start: int) -> int | None:
+    """Scan ``"..."[*]`` rejecting empty/punct-only literals and control/surrogate chars."""
+
     n = len(expr)
     idx = start + 1
-    inner_nonempty = False
+    has_searchable = False
     while idx < n:
         ch = expr[idx]
         if ch == '"':
             if idx + 1 < n and expr[idx + 1] == '"':
-                inner_nonempty = True
                 idx += 2
                 continue
-            return idx + 1 if inner_nonempty else None
+            if not has_searchable:
+                return None
+            end = idx + 1
+            if end < n and expr[end] == "*":
+                end += 1
+            return end
         if unicodedata.category(ch)[0] == "C":
             return None
-        inner_nonempty = True
+        if _is_searchable_char(ch):
+            has_searchable = True
         idx += 1
+    return None
+
+
+def _scan_pinyin_prefix_chain(expr: str, start: int) -> int | None:
+    """Scan ``libsimple`` lowercase ASCII/pinyin ``+``-chain ending in ``*``."""
+
+    n = len(expr)
+    idx = start
+    seg_len = 0
+    while idx < n:
+        ch = expr[idx]
+        if "a" <= ch <= "z":
+            seg_len += 1
+            idx += 1
+            continue
+        if ch == "+":
+            if seg_len == 0:
+                return None
+            seg_len = 0
+            idx += 1
+            continue
+        if ch == "*":
+            return idx + 1 if seg_len > 0 else None
+        return None
     return None
 
 
@@ -78,13 +110,15 @@ def _match_binary_op(expr: str, start: int) -> int | None:
 
 
 def is_valid_fts_boolean_expr(expr: str) -> bool:
-    """Return True only for structured tokenizer output using quoted literals, parens, AND/OR.
+    """Return True only for structured tokenizer output (quoted or pinyin-prefix, parens, AND/OR).
 
-    Enforces SQLite FTS5 juxtaposition rules: adjacent double-quoted string
-    literals are valid implicit AND, while parenthesized groups require ``AND`` or
-    ``OR`` between adjacent operands. Rejects bare words, ``NOT``, ``NEAR``,
-    column filters (``col:`` / ``{col}:``), ``*``, ``^``, ``+``, ``-``, empty
-    groups ``()``, dangling operators, and control characters.
+    Accepts quoted literals (``"算"``, ``"123"*``) and lowercase ``libsimple``
+    ``+``-joined prefix chains (``t+i+d+u*``, ``a*``), balanced parentheses,
+    and uppercase binary ``AND`` / ``OR``. Rejects bare unquoted words (``river``,
+    ``NOT``, ``NEAR``), column filters (``col:`` / ``{col}:``), wildcards without
+    a valid chain/literal, ``^``, ``+``, ``-``, empty groups ``()``, dangling
+    operators, invalid paren juxtaposition (``("a")("b")``, ``("a") "b"``), and
+    control/surrogate characters.
     """
 
     if not isinstance(expr, str) or not expr:
@@ -92,7 +126,7 @@ def is_valid_fts_boolean_expr(expr: str) -> bool:
     n = len(expr)
     idx = 0
     depth = 0
-    state = "START"  # START | OP | QUOTED | GROUP
+    state = "START"  # START | OP | ATOM | GROUP
     while idx < n:
         ch = expr[idx]
         if ch in _EXPR_WS:
@@ -106,34 +140,38 @@ def is_valid_fts_boolean_expr(expr: str) -> bool:
             idx += 1
             continue
         if ch == ")":
-            if depth <= 0 or state not in {"QUOTED", "GROUP"}:
+            if depth <= 0 or state not in {"ATOM", "GROUP"}:
                 return False
             depth -= 1
             state = "GROUP"
             idx += 1
             continue
-        if ch == '"':
-            if state not in {"START", "OP", "QUOTED"}:
+        if ch == '"' or ("a" <= ch <= "z"):
+            if state not in {"START", "OP", "ATOM"}:
                 return False
-            next_idx = _scan_quoted_literal(expr, idx)
+            next_idx = (
+                _scan_quoted_literal(expr, idx)
+                if ch == '"'
+                else _scan_pinyin_prefix_chain(expr, idx)
+            )
             if next_idx is None:
                 return False
-            if next_idx < n and expr[next_idx] not in _POST_QUOTE_BOUNDARY:
+            if next_idx < n and expr[next_idx] not in _POST_LEAF_BOUNDARY:
                 # Permit immediately adjacent binary operator such as "a"AND"b".
                 if _match_binary_op(expr, next_idx) is None:
                     return False
-            state = "QUOTED"
+            state = "ATOM"
             idx = next_idx
             continue
         op_end = _match_binary_op(expr, idx)
         if op_end is not None:
-            if state not in {"QUOTED", "GROUP"}:
+            if state not in {"ATOM", "GROUP"}:
                 return False
             state = "OP"
             idx = op_end
             continue
         return False
-    return depth == 0 and state in {"QUOTED", "GROUP"}
+    return depth == 0 and state in {"ATOM", "GROUP"}
 
 
 def coerce_safe_fts_expr(expr: str, fallback_query: str) -> str | None:

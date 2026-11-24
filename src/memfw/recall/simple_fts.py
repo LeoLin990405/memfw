@@ -12,6 +12,7 @@ from __future__ import annotations
 import os
 import re
 import sqlite3
+import unicodedata
 from collections.abc import Callable, Sequence
 from typing import Any
 
@@ -235,7 +236,12 @@ def _and_then_or(connection: sqlite3.Connection, query: str, limit: int) -> list
     quoted: list[str] = []
     for token in _jieba_tokens(query):
         key = token.casefold()
-        if len(token) < 2 or key in seen or not fts_safe_tokens(token):
+        if (
+            len(token) < 2
+            or key in seen
+            or any(unicodedata.category(ch)[0] == "C" for ch in token)
+            or not fts_safe_tokens(token)
+        ):
             continue
         seen.add(key)
         quoted.append('"' + token.replace('"', '""') + '"')
