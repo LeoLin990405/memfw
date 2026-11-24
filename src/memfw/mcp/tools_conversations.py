@@ -37,4 +37,4 @@ class ConversationTools(GatewayBase):
     def _conversations(self) -> Any:
         """The shared conversation store as this server's app sees it (``Runtime``)."""
 
-        return self.runtime.conversation_share(self.app)
+        return self.runtime.conversation_share(self._effective_caller_app())

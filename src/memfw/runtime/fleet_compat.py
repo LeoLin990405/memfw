@@ -385,6 +385,23 @@ def _check_app_name(val: Any, field: str, *, required: bool = False) -> str | No
     return norm
 
 
+_COMPAT_APP_ARG_KEYS: tuple[tuple[str, bool], ...] = (
+    ("app", False),
+    ("agent", False),
+    ("for_app", False),
+    ("for_agent", False),
+    ("as_app", True),
+)
+
+
+def validate_compat_tool_app_args(args: Mapping[str, Any]) -> None:
+    """Reject ``operator`` and malformed app/agent/for_app/for_agent/as_app arguments."""
+
+    for key, required in _COMPAT_APP_ARG_KEYS:
+        if key in args and args[key] is not None:
+            _check_app_name(args[key], key, required=required)
+
+
 def _check_session_id(val: Any, field: str = "session_id") -> str:
     cleaned = _check_no_dash_or_ctrl(val, field)
     if "/" in cleaned or "\\" in cleaned or ".." in cleaned:
@@ -528,10 +545,11 @@ def _sanitize_err(msg: str, *roots: Path, exc: BaseException | None = None) -> s
     for base in sorted(bases, key=len, reverse=True):
         if base and base != "/":
             sanitized = sanitized.replace(base.rstrip("/") + "/", "").replace(base, ".")
-    if sanitized != first_line or _ABS_PATH_RE.search(sanitized):
+    has_tilde = bool(_TILDE_REF_RE.search(sanitized))
+    if sanitized != first_line or _ABS_PATH_RE.search(sanitized) or has_tilde:
         sys.stderr.write(f"memfw compat MCP sanitized: {first_line}\n")
         sys.stderr.flush()
-    if _ABS_PATH_RE.search(sanitized):
+    if _ABS_PATH_RE.search(sanitized) or has_tilde:
         return "internal error"
     lowered = sanitized.lower()
     if any(marker in lowered for marker in _INTERNAL_ERR_MARKERS):
@@ -1774,8 +1792,7 @@ class FleetCompatEngine:
                 return fn
 
             def _guarded(args: dict[str, Any]) -> Any:
-                if "as_app" in args and args["as_app"] is not None:
-                    _check_app_name(args["as_app"], "as_app", required=True)
+                validate_compat_tool_app_args(args)
                 return fn(args)
 
             return _guarded
@@ -2632,7 +2649,10 @@ class FleetCompatEngine:
                             continue
                         if entry.is_dir(follow_symlinks=False):
                             stack.append(cur_dir / entry.name)
-                        elif entry.is_file(follow_symlinks=False) and entry.name.endswith(".md"):
+                        elif entry.is_file(follow_symlinks=False) and (
+                            entry.name.endswith(".md")
+                            or (sub_name == "proposals" and entry.name.endswith(".json"))
+                        ):
                             try:
                                 st = entry.stat(follow_symlinks=False)
                             except OSError:
@@ -3609,11 +3629,10 @@ class FleetCompatEngine:
     # --- (9) recall ---------------------------------------------------------
 
     def _compat_recall(self, args: dict[str, Any]) -> dict[str, Any]:
-        if "as_app" in args and args["as_app"] is not None:
-            try:
-                _check_app_name(args["as_app"], "as_app", required=True)
-            except ValueError as exc:
-                return {"ok": False, "error": str(exc)}
+        try:
+            validate_compat_tool_app_args(args)
+        except ValueError as exc:
+            return {"ok": False, "error": str(exc)}
 
         raw_query = args.get("query")
         if (
@@ -4580,4 +4599,5 @@ __all__ = [
     "parse_compat_clearance",
     "resolve_fleet_compat",
     "validate_compat_app_name",
+    "validate_compat_tool_app_args",
 ]

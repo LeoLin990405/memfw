@@ -67,7 +67,11 @@ from memfw.mcp.tools_search import (
 )
 from memfw.mcp.tools_usage import UsageTools
 from memfw.ports.privacy import clearance_is_valid
-from memfw.runtime.fleet_compat import compat_clearance_is_valid, resolve_fleet_compat
+from memfw.runtime.fleet_compat import (
+    compat_clearance_is_valid,
+    resolve_fleet_compat,
+    validate_compat_tool_app_args,
+)
 
 # Names that lived here before the A4a split stay importable from this module.
 # They are read-only re-exports: the code reads each name from its defining module
@@ -141,7 +145,7 @@ class Gateway(
             source=source,
             include_history=include_history,
             as_of=as_of,
-            app=self.app,
+            app=self._effective_caller_app(),
         )
 
     def tools(self) -> list[dict[str, Any]]:
@@ -154,6 +158,16 @@ class Gateway(
             return compat_tools(listed)
         return listed
 
+    @staticmethod
+    def _wrap_compat_arg_guard(
+        fn: Callable[[dict[str, Any]], Any],
+    ) -> Callable[[dict[str, Any]], Any]:
+        def _guarded(args: dict[str, Any]) -> Any:
+            validate_compat_tool_app_args(args)
+            return fn(args)
+
+        return _guarded
+
     def handlers(self) -> dict[str, Callable[[dict[str, Any]], Any]]:
         table = self._handlers()
         if self.usage_enabled():
@@ -164,6 +178,10 @@ class Gateway(
             table.update(self.attachment_handlers())
         if self.fleet_compat_enabled():
             table.update(self.compat_handlers())
+            return {
+                name: (fn if name == "recall" else self._wrap_compat_arg_guard(fn))
+                for name, fn in table.items()
+            }
         return table
 
     def _handlers(self) -> dict[str, Callable[[dict[str, Any]], Any]]:

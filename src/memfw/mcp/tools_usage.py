@@ -26,4 +26,4 @@ class UsageTools(GatewayBase):
     def memory_used(self, ids: object, session_ref: object) -> dict[str, Any]:
         """Record one signal (the Runtime checks and filters the ids); ``{"ok": true}``."""
 
-        return self.runtime.memory_used(ids, session_ref, app=self.app)
+        return self.runtime.memory_used(ids, session_ref, app=self._effective_caller_app())

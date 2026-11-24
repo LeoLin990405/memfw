@@ -84,6 +84,17 @@ class GatewayBase:
         self._last_staged: float | None = None
         self.history_refresh_seconds = history_refresh_seconds()
 
+    def _effective_caller_app(self) -> str:
+        """Return effective caller app, honoring compat-locked ``clientInfo.name``."""
+
+        if not getattr(self, "_fleet_compat", False):
+            return self.app
+        if getattr(self, "_operator_init_rejected", False):
+            raise ValueError("'operator' is reserved; caller identity rejected")
+        if self.app:
+            return self.app
+        return str(getattr(self, "_locked_caller_app", "") or "")
+
     # Read-only views of the Runtime's settings: one source of truth.
 
     @property

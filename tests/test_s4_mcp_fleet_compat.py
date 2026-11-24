@@ -2763,8 +2763,144 @@ def test_r3_sqlite_arbitrary_errors_as_app_operator_tilde_and_explore_budget(
     MemoryIndex(repo_b.index_path).rebuild(repo_b)
     gw_b = Gateway(vault_b, fleet_compat=True)
     explored_b = _tool_ok(
-        gw_b, "memory_explore", {"query": "calibration", "top": 3, "max_tokens": 15}, capsys=capsys
+        gw_b, "memory_explore", {"query": "calibration", "top": 3, "max_tokens": 100}, capsys=capsys
     )
     total_chars = sum(len(str(item.get("content") or "")) for item in explored_b["items"])
-    assert total_chars <= 15 * 4
+    assert len(explored_b["items"]) >= 1
+    assert 0 < total_chars <= 100 * 4
+    assert any(item.get("truncated") is True for item in explored_b["items"])
+
+
+def test_r4_operator_arg_guard_caller_app_propagation_err_tilde_and_proposal_stats(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from memfw.mcp.protocol import _INTERNAL_ERROR, _exception_message
+    from memfw.runtime.fleet_compat import _sanitize_err
+
+    monkeypatch.setenv("MEMFW_USAGE_SIGNAL", "1")
+
+    # 1) Operator & malformed values rejected in app/agent/for_app/for_agent/as_app on ALL tools
+    env = _build_populated_vault(
+        tmp_path / "r4_main",
+        mcp_cfg={"fleet_compat": True},
+    )
+    gw = Gateway(env["vault"], fleet_compat=True)
+    _initialize(gw, capsys=capsys, client_name="codex")
+
+    for bad_val in ("operator", "OPERATOR", "-rf"):
+        for key in ("app", "agent", "for_app", "for_agent", "as_app"):
+            for tool_name, base_args in (
+                ("conversation_get", {"session_id": "s-alpha"}),
+                ("conversation_list", {}),
+                ("conversation_search", {"query": "pump"}),
+                ("conversation_handoff", {"session_id": "s-alpha"}),
+                ("memory_search", {"query": "pump"}),
+                ("memory_context", {"v": 2, "slots": ["core"]}),
+                ("history_list", {}),
+                ("history_search", {"query": "pump"}),
+                ("history_read", {"ref": "otherapp:o1:0"}),
+                ("memory_related", {"memory_id": env["pub_id"]}),
+                ("dream_run", {"dry_run": True}),
+                ("dream_list", {}),
+                ("memory_used", {"ids": [env["pub_id"]]}),
+            ):
+                err_text = _tool_err_text(gw, tool_name, {**base_args, key: bad_val}, capsys=capsys)
+                assert err_text
+                _assert_no_leaks(err_text, str(tmp_path), str(tmp_path.resolve()))
+
+            recall_err = _tool_err_text(
+                gw, "recall", {"query": "pump", key: bad_val}, capsys=capsys
+            )
+            recall_payload = json.loads(recall_err)
+            assert recall_payload["ok"] is False
+            assert "retrieval_health" not in recall_payload
+
+    # 2) First-initialize caller_app propagated to HistoryTools, ContextTools, UsageTools
+    env_share = _build_populated_vault(
+        tmp_path / "r4_share",
+        mcp_cfg={"fleet_compat": True},
+        share_cfg={
+            "enabled": True,
+            "apps": {
+                "codex": {"can_read": False},
+                "reader": {"can_read": True},
+            },
+        },
+    )
+    other_logs = tmp_path / "r4_share" / "otherapp-logs"
+    other_logs.mkdir(parents=True, exist_ok=True)
+    (other_logs / "o1.jsonl").write_text(
+        json.dumps(
+            {
+                "session_id": "o1",
+                "ts": "2026-06-12T00:00:00Z",
+                "message": "quarry pump log from otherapp",
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    _write_vault_config(
+        env_share["vault"], {"history_sources": {"otherapp": str(other_logs)}}
+    )
+
+    gw_denied = Gateway(env_share["vault"], fleet_compat=True)
+    _initialize(gw_denied, capsys=capsys, client_name="codex")
+    for h_tool, h_args in (
+        ("history_list", {}),
+        ("history_search", {"query": "pump"}),
+        ("history_read", {"ref": "otherapp:o1:0"}),
+    ):
+        err = _tool_err_text(gw_denied, h_tool, h_args, capsys=capsys)
+        assert "codex" in err or "may not read" in err
+
+    gw_reader = Gateway(env_share["vault"], fleet_compat=True)
+    _initialize(gw_reader, capsys=capsys, client_name="reader")
+    h_ok = _tool_ok(gw_reader, "history_list", {}, capsys=capsys)
+    assert h_ok["sessions"]
+    ctx_ok = _tool_ok(
+        gw_reader, "memory_context", {"v": 2, "slots": ["handoff"]}, capsys=capsys
+    )
+    handoff_slot = next(s for s in ctx_ok["slots"] if s["name"] == "handoff")
+    assert handoff_slot["entries"]
+    res_read = _rpc(
+        gw_reader, "resources/read", {"uri": "memfw://context/handoff"}, capsys=capsys
+    )
+    res_payload = json.loads(res_read["result"]["contents"][0]["text"])
+    res_handoff = next(s for s in res_payload["slots"] if s["name"] == "handoff")
+    assert res_handoff["entries"]
+
+    gw_op = Gateway(env_share["vault"], fleet_compat=True)
+    _initialize(gw_op, capsys=capsys, client_name="operator")
+    for op_tool, op_args in (
+        ("history_list", {}),
+        ("memory_context", {"v": 1}),
+        ("memory_context", {"v": 2, "slots": ["core"]}),
+        ("memory_used", {"ids": [env_share["pub_id"]]}),
+    ):
+        op_err = _tool_err_text(gw_op, op_tool, op_args, capsys=capsys)
+        assert op_err
+
+    # 3) Minor #2: bare ~user scrubbed in _sanitize_err and full-disk sqlite msg in protocol
+    assert _sanitize_err("cannot read ~bob record", env["vault"]) == "internal error"
+    assert (
+        _exception_message(RuntimeError("database or disk is full"), env["vault"])
+        == _INTERNAL_ERROR
+    )
+
+    # 4) Minor #3: memory_propose .json proposals reflected in candidates_stats without path leak
+    before_stats = _tool_ok(gw, "candidates_stats", {}, capsys=capsys)
+    proposed = _tool_ok(
+        gw,
+        "memory_propose",
+        {"path": env["pub_rel"], "lifecycle": "retired", "reason": "r4 stats check"},
+        capsys=capsys,
+    )
+    assert proposed["authority"] is False
+    prop_id = proposed["proposal"]["proposal_id"]
+    after_stats = _tool_ok(gw, "candidates_stats", {}, capsys=capsys)
+    assert after_stats["pending_total"] == before_stats["pending_total"] + 1
+    assert after_stats["by_dir"]["proposals"] == before_stats["by_dir"].get("proposals", 0) + 1
+    _assert_no_leaks(after_stats, prop_id, str(tmp_path), str(tmp_path.resolve()))
+
 

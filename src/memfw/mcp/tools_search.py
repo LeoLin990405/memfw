@@ -75,7 +75,7 @@ class SearchTools(GatewayBase):
             policy=policy,
             labels=labels,
             client_message=_client_message,
-            app=self.app,
+            app=self._effective_caller_app(),
             include_change_events=include_change_events,
             intent=intent,
             search_scope=search_scope,

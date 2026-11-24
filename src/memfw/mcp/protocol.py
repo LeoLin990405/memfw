@@ -21,6 +21,7 @@ _INTERNAL_ERROR_PATTERN = re.compile(
     r"no such column|has no column named|ambiguous column name|"
     r"unable to open database|constraint failed|readonly database|"
     r"database is locked|database disk image|database schema|disk i/o error|"
+    r"database or disk is full|like or glob|pattern too complex|"
     r"sqlite3?\.|syntax error near|fts5:|malformed database)"
 )
 
