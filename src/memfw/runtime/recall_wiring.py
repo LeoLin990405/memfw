@@ -120,4 +120,63 @@ def parse_wiring(config: Mapping[str, Any], *, root: Path) -> RecallWiring:
     return RecallWiring(lifecycle_source=lifecycle, notes=_notes(recall.get("notes"), root))
 
 
-__all__ = ["NotesWiring", "RecallWiring", "parse_wiring"]
+def lint_knowledge_links(repository: Any) -> list[dict[str, str]]:
+    """Read-only broken-``kh:`` review over the edges K3 already collects.
+
+    Reason codes are stable: ``malformed_kh``, ``noncanonical_kh``,
+    ``note_root_unconfigured`` and ``missing_note``. No fsck, external-edit
+    registration, quarantine, index rebuild or event append is performed.
+    """
+
+    from memfw.edges import collect_edges
+    from memfw.ports.refs import canonical_ref
+    from memfw.recall.builtin import NotesSegmentResolver
+
+    config = repository.read_config() if repository.config_path.exists() else {}
+    notes = parse_wiring(config, root=repository.root).notes
+    checked = {"cites", "promoted_from", "answered_by", "explains"}
+    edges = [
+        edge
+        for edge in collect_edges(repository)
+        if edge.relation in checked and edge.source_kind == "memory" and edge.target_kind == "note"
+    ]
+    resolver = None
+    if notes is not None:
+        resolver = NotesSegmentResolver(
+            notes.root,
+            notes.index,
+            # Lint checks structural resolvability, not the caller's recall clearance.
+            clearance=frozenset(PRIVACY_LEVELS),
+            legacy_privacy_default=notes.legacy_privacy,
+            tenant=notes.tenant,
+        )
+    candidates: set[str] = set()
+    for edge in edges:
+        canonical = canonical_ref(edge.target)
+        if canonical is not None and canonical == edge.target and canonical.startswith("kh:"):
+            candidates.add(canonical)
+    resolved: Mapping[str, Any] = (
+        {} if resolver is None else resolver.resolve(sorted(candidates))
+    )
+
+    issues: list[dict[str, str]] = []
+    for edge in edges:
+        raw = edge.target
+        canonical = canonical_ref(raw)
+        if canonical is None or not canonical.startswith("kh:"):
+            reason = "malformed_kh"
+        elif canonical != raw:
+            reason = "noncanonical_kh"
+        elif notes is None:
+            reason = "note_root_unconfigured"
+        elif canonical not in resolved:
+            # One fixed code for missing files/headings, symlinks, root escapes,
+            # unreadable notes and stale/missing indexes: unresolved is withheld.
+            reason = "missing_note"
+        else:
+            continue
+        issues.append({"reason": reason, "memory_id": edge.source, "kh": raw})
+    return issues
+
+
+__all__ = ["NotesWiring", "RecallWiring", "lint_knowledge_links", "parse_wiring"]

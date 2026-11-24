@@ -19,11 +19,11 @@
 #   cycles          whether a chain of this relation may loop back
 #   epistemic_max   the strongest epistemic type an edge of this kind can carry
 #   filter          privacy and tenant filtering; both must be true
-version: 1
-node_kinds: [memory, concept, attachment, note, external, task]
+version: 2
+node_kinds: [memory, concept, attachment, note, external, task, card]
 relations:
   - name: about
-    from: [memory, concept]
+    from: [memory, concept, note]
     to: [concept]
     fields: {memory: [about], concept: [about]}
     derived: false
@@ -31,7 +31,37 @@ relations:
     cycles: true
     epistemic_max: inference
     filter: {privacy: true, tenant: true}
-    description: "what a memory is about; matched by label or alias"
+    description: "what a memory or note is about; matched by label or alias"
+  - name: promoted_from
+    from: [memory]
+    to: [note]
+    fields: {memory: [promoted_from]}
+    derived: false
+    typed: true
+    cycles: false
+    epistemic_max: fact
+    filter: {privacy: true, tenant: true}
+    description: "the note this memory was promoted from"
+  - name: answered_by
+    from: [memory]
+    to: [note, card]
+    fields: {memory: [answered_by]}
+    derived: false
+    typed: true
+    cycles: false
+    epistemic_max: fact
+    filter: {privacy: true, tenant: true}
+    description: "the note or card that answers this memory"
+  - name: explains
+    from: [memory]
+    to: [memory, note]
+    fields: {memory: [explains]}
+    derived: false
+    typed: true
+    cycles: true
+    epistemic_max: inference
+    filter: {privacy: true, tenant: true}
+    description: "a candidate explanation until review makes it authoritative"
   - name: applies_to
     from: [memory, concept]
     to: [concept]

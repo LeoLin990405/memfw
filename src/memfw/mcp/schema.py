@@ -427,6 +427,34 @@ TOOLS: list[dict[str, Any]] = [
     },
 ]
 
+#: Knowledge-link tools are opt-in and never part of the default ``TOOLS`` shape.
+MEMORY_CITED_BY_TOOL: dict[str, Any] = {
+    "name": "memory_cited_by",
+    "description": (
+        "Read visible memory ids citing one canonical kh: note ref through the existing "
+        "edge projection (read-only; never rebuilds). A document-only kh:path is exact "
+        "and does not aggregate kh:path#heading section refs."
+    ),
+    "inputSchema": {
+        "type": "object",
+        "properties": {
+            "kh_ref": {"type": "string"},
+            "limit": {"type": "integer", "default": 20, "minimum": 1, "maximum": 100},
+        },
+        "required": ["kh_ref"],
+    },
+}
+
+CARD_READ_TOOL: dict[str, Any] = {
+    "name": "card_read",
+    "description": "Read one knowledge card when every source is visible (read-only).",
+    "inputSchema": {
+        "type": "object",
+        "properties": {"card_id": {"type": "string"}},
+        "required": ["card_id"],
+    },
+}
+
 #: ``memory_used`` (C5). Not in ``TOOLS``: listed (and callable) only when the usage
 #: signal is enabled (``runtime.usage.enabled`` in vault.yaml or ``MEMFW_USAGE_SIGNAL``),
 #: so with it off ``tools/list`` is exactly ``TOOLS``.

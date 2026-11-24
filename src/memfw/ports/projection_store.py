@@ -27,7 +27,7 @@ The contract (``memfw.ports.testing.check_projection_store``):
 
 **Visibility (fail closed).** Every edge carries the tenant and privacy level
 of both endpoints. A memory endpoint has a tenant and a level; a concept
-endpoint has a level only when its file states one; attachments, notes,
+endpoint has a level only when its file states one; attachments, notes, cards,
 external references and tasks have neither (``None``, *neutral*): they are
 only ever reached through the memory or concept that names them. An edge is
 visible to a scope only when every endpoint tenant that is set equals the
@@ -59,6 +59,7 @@ NODE_KINDS: Final[tuple[str, ...]] = (
     "note",
     "external",
     "task",
+    "card",
 )
 #: Levels an endpoint may carry; ``None`` (neutral) is allowed too.
 ENDPOINT_LEVELS: Final[frozenset[str]] = frozenset({*PRIVACY_LEVELS, "unknown"})

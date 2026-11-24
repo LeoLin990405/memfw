@@ -476,7 +476,7 @@ def memory_search(
         )
         if labels:
             _corroborate(repository, payload["results"], app=app)
-        return payload
+        return _knowledge_features(runtime, repository, payload, query)
     concepts = repository.root / "concepts"
     expand = concepts.is_dir() and not concepts.is_symlink()
     if mode == "multihop":
@@ -622,7 +622,7 @@ def memory_search(
         payload["ambiguity"] = ambiguities
     if "route" in result:
         payload["route"] = result["route"]
-    return payload
+    return _knowledge_features(runtime, repository, payload, query)
 
 
 def _cleared_rows(
@@ -815,6 +815,51 @@ def note_rows(
         for segment in segments
         if segment.source == "notes" and (clearance is None or segment.privacy in clearance)
     ]
+
+
+def _knowledge_features(
+    runtime: Runtime, repository: Repository, payload: dict[str, Any], query: str
+) -> dict[str, Any]:
+    """Opt-in knowledge lanes, kept apart from memory RRF/access/warming.
+
+    With both switches unset this function returns the payload untouched and
+    imports neither the graph nor the card integration.
+    """
+
+    if os.environ.get("MEMFW_KNOWLEDGE_LINKS") == "1":
+        from .graph import GraphError, memory_cited_by
+
+        for row in payload.get("notes") or []:
+            try:
+                cited = memory_cited_by(
+                    repository,
+                    str(row.get("ref") or ""),
+                    tenant=runtime.tenant,
+                    clearance=runtime.clearance,
+                    allowed_sources=runtime.allowed_sources,
+                )
+            except GraphError:
+                row["cited_by"] = []
+                row["cited_by_error"] = "graph_unavailable"
+            else:
+                row["cited_by"] = cited["memory_ids"]
+                if cited["truncated"]:
+                    row["cited_by_truncated"] = True
+    if os.environ.get("MEMFW_KNOWLEDGE_CARDS") == "1":
+        from memfw.ports.privacy import REMOTE_CLEARANCE
+
+        from .cards import search_cards
+
+        payload["cards"] = search_cards(
+            repository,
+            # The card lane is lexical and independent of the memory page/RRF.
+            query,
+            tenant=runtime.tenant,
+            clearance=REMOTE_CLEARANCE if runtime.clearance is None else runtime.clearance,
+            allowed_sources=runtime.allowed_sources,
+            limit=20,
+        )
+    return payload
 
 
 __all__ = [
