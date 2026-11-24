@@ -152,6 +152,8 @@ def _status_allowed(
 
 
 def _status_error(status: int) -> RemoteTransportError:
+    if status == 400:
+        return RemoteTransportError("bad_request", status=status)
     if status in (401, 403):
         return RemoteTransportError("unauthorized", status=status)
     if status == 429:
