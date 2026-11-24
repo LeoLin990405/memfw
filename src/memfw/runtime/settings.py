@@ -41,20 +41,14 @@ class RuntimeSettings:
     embedding_allow_remote: bool | None = None
 
 
-def embedder_from_env(environ: Mapping[str, str]) -> Any:
-    """``HttpEmbeddingProvider`` from ``MEMFW_EMBEDDING_*``, or None without a URL."""
+def embedder_from_env(
+    environ: Mapping[str, str], *, switch: str = "MEMFW_CATALOG_EMBEDDER_HYBRID"
+) -> Any:
+    """Delegate to the notes-layer embedder configuration for one projection view."""
 
-    endpoint = environ.get("MEMFW_EMBEDDING_URL")
-    if not endpoint:
-        return None
-    # Imported here: only a configured endpoint loads the notes package.
-    from memfw.notes import HttpEmbeddingProvider
+    from memfw.notes.index import embedder_from_env as notes_embedder_from_env
 
-    return HttpEmbeddingProvider(
-        endpoint,
-        model=environ.get("MEMFW_EMBEDDING_MODEL", "embedding-model"),
-        dimension=int(environ.get("MEMFW_EMBEDDING_DIMENSION", "1024")),
-    )
+    return notes_embedder_from_env(environ, switch=switch)
 
 
 def resolve_settings(

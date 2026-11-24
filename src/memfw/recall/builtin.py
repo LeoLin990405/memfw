@@ -884,6 +884,8 @@ class HybridProvider:
             as_of=as_of,
             tenant=tenant,
         )
+        if "embedder_mismatch" in result.get("errors", []):
+            raise ProviderUnavailable("embedder_mismatch")
         if result.get("mode") != self.mode:
             # The retriever answered from FTS. That is the FTS provider's job.
             raise ProviderUnavailable("fell_back_to_fts")

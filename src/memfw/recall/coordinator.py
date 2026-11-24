@@ -421,8 +421,15 @@ class Coordinator:
         decision = self.router.route(query, self.order, lexical=self.lexical())
         routed = tuple(name for name in decision.providers if name in self.providers)
         outcomes = self._recall(query, routed, limit=limit, policy=policy, deadline=deadline)
+        fatal_mismatch = any(
+            item.report.reason == "embedder_mismatch" for item in outcomes.values()
+        )
         fallback_reason = ""
-        if routed and not any(item.report.status == "ok" for item in outcomes.values()):
+        if (
+            not fatal_mismatch
+            and routed
+            and not any(item.report.status == "ok" for item in outcomes.values())
+        ):
             rest = tuple(name for name in self.order if name not in routed)
             if rest and self.timer() < deadline:
                 fallback_reason = "routed_providers_failed"
@@ -430,6 +437,13 @@ class Coordinator:
                     self._recall(query, rest, limit=limit, policy=policy, deadline=deadline)
                 )
         tried = tuple(name for name in self.order if name in outcomes)
+        if any(item.report.reason == "embedder_mismatch" for item in outcomes.values()):
+            return self._fatal_embedder_mismatch(
+                decision=decision,
+                outcomes=outcomes,
+                tried=tried,
+                started=started,
+            )
         ok = [name for name in tried if outcomes[name].report.status == "ok"]
         resolutions, resolver_degraded = self._resolve(
             [candidate for name in ok for candidate in outcomes[name].candidates],
@@ -575,6 +589,46 @@ class Coordinator:
                 _log.warning("recall metrics sink failed")
         return RecallResult(hits=hits, labels=labels, metrics=metrics, segments=segments)
 
+    def _fatal_embedder_mismatch(
+        self,
+        *,
+        decision: RouteDecision,
+        outcomes: Mapping[str, _Outcome],
+        tried: Sequence[str],
+        started: float,
+    ) -> RecallResult:
+        """Close the whole recall before resolve, filter or another provider's fusion."""
+
+        degraded = {
+            name: _degraded_code(outcomes[name].report)
+            for name in tried
+            if outcomes[name].report.status != "ok"
+        }
+        labels = RecallLabels(
+            route=decision.kind,
+            providers=(),
+            degraded=degraded,
+            projection_versions={},
+            fail_closed=True,
+            fallback_reason="embedder_mismatch",
+        )
+        metrics = RecallMetrics(
+            total_ms=max(0.0, self.timer() - started) * 1000.0,
+            route=decision.kind,
+            providers=tuple(outcomes[name].report for name in tried),
+            resolved=0,
+            returned=0,
+            dropped={},
+            segments=0,
+        )
+        self.last_metrics = metrics
+        if self.metrics_sink is not None:
+            try:
+                self.metrics_sink(metrics)
+            except Exception:  # noqa: BLE001 - metrics never break a search
+                _log.warning("recall metrics sink failed")
+        return RecallResult(hits=(), labels=labels, metrics=metrics, segments=())
+
     # -- steps ---------------------------------------------------------
 
     def _verdict(self, resolution: Resolution, policy: FilterPolicy, now: datetime) -> Verdict:
@@ -620,7 +674,12 @@ class Coordinator:
             latency = max(0.0, slot.finished_at - began) * 1000.0
             if slot.error is not None:
                 if isinstance(slot.error, ProviderUnavailable):
-                    report = ProviderReport(name, "unavailable", "unavailable", latency)
+                    reason = (
+                        "embedder_mismatch"
+                        if str(slot.error) == "embedder_mismatch"
+                        else "unavailable"
+                    )
+                    report = ProviderReport(name, "unavailable", reason, latency)
                 else:
                     report = ProviderReport(name, "error", "exception", latency)
                 outcomes[name] = _Outcome(report, [])

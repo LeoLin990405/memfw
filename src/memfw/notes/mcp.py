@@ -36,7 +36,15 @@ from ..ports.privacy import (
 )
 from ..related import RelatedIndex
 from .feedback import FeedbackEvent, FeedbackStore
-from .index import HttpEmbeddingProvider, NoteParseError, NotesIndex, split_frontmatter
+from .index import (
+    CATALOG_EMBEDDER_NOTES_ENV,
+    EmbedderMismatchError,
+    HttpEmbeddingProvider,
+    NoteParseError,
+    NotesIndex,
+    catalog_embedding_options,
+    split_frontmatter,
+)
 from .retrieval import HttpRerankerProvider, NotesRetriever, RetrievalConfig, query_coverage
 
 SERVER_INFO = {"name": "memfw-notes", "version": "0.5.0"}
@@ -385,6 +393,8 @@ _CONFIG_ERRORS = frozenset(
 def _client_error_text(exc: Exception) -> str:
     """Safe MCP error text. SQLite and other internal messages stay server-side."""
 
+    if isinstance(exc, EmbedderMismatchError):
+        return str(exc)
     text = str(exc).splitlines()[0].strip() if str(exc) else ""
     lowered = text.lower()
     internal = "like or glob" in lowered or "pattern too complex" in lowered
@@ -507,6 +517,7 @@ def main(argv: list[str] | None = None) -> None:
             model=args.model,
             dimension=args.dimension,
             batch_size=args.batch_size,
+            **catalog_embedding_options(switch=CATALOG_EMBEDDER_NOTES_ENV),
         )
     reranker = None
     if args.rerank_endpoint:

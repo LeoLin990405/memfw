@@ -625,17 +625,31 @@ class Runtime:
     def related(self, repository: Repository, memory_id: str, limit: int) -> dict[str, Any]:
         """``memory_related`` for a memory visible to this Runtime's caller."""
 
-        from .memories import related_memories
+        import os
 
-        return related_memories(
-            self.root,
-            repository,
-            memory_id,
-            limit,
-            tenant=self.tenant,
-            visible=self._visible,
-            require=self.require_visible,
-        )
+        from memfw.related import related_query_embedder
+
+        from .memories import related_memories
+        from .settings import embedder_from_env
+
+        embedder = self.embedder
+        if (
+            os.environ.get("MEMFW_CATALOG_EMBEDDER_RELATED") == "1"
+            and os.environ.get("MEMFW_EMBEDDING_URL")
+        ):
+            embedder = embedder_from_env(
+                os.environ, switch="MEMFW_CATALOG_EMBEDDER_RELATED"
+            )
+        with related_query_embedder(embedder):
+            return related_memories(
+                self.root,
+                repository,
+                memory_id,
+                limit,
+                tenant=self.tenant,
+                visible=self._visible,
+                require=self.require_visible,
+            )
 
     def status(self, repository: Repository) -> dict[str, Any]:
         """``memory_status``: visible memories per layer and tier, and the log head."""

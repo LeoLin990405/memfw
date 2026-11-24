@@ -556,6 +556,18 @@ def memory_search(
             as_of=as_of,
             tenant=runtime.tenant,
         )
+    if "embedder_mismatch" in result.get("errors", []):
+        # A closed semantic projection has no page to supplement. In particular,
+        # ontology aliases and knowledge lanes must not turn it into a success.
+        return {
+            "mode": result["mode"],
+            "degraded": True,
+            "errors": [
+                client_message(str(item), repository.root) for item in result["errors"]
+            ],
+            "model_versions": result["model_versions"],
+            "results": [],
+        }
     why = "lexical" if result["mode"] == "fts" else "semantic"
     rows = []
     for offset, item in enumerate(result["results"]):
@@ -762,6 +774,10 @@ def _search_two_stage(
         if code not in errors:
             errors.append(code)
     labels = result.labels
+    if any(code == "unavailable:embedder_mismatch" for code in labels.degraded.values()):
+        payload_degraded = True
+        if "embedder_mismatch" not in errors:
+            errors.append("embedder_mismatch")
     payload: dict[str, Any] = {
         "mode": "two_stage",
         "policy": policy,

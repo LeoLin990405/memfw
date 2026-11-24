@@ -20,6 +20,7 @@ import html
 import inspect
 import json
 import math
+import os
 import re
 import sqlite3
 import time
@@ -63,6 +64,62 @@ SEMANTIC_QUERY_WITHHELD = "semantic_query_withheld"
 
 #: The opt-in that lets an off-host embedder receive every note, memory and query.
 ALLOW_REMOTE_ENV = "MEMFW_EMBEDDING_ALLOW_REMOTE"
+CATALOG_EMBEDDER_NOTES_ENV = "MEMFW_CATALOG_EMBEDDER_NOTES"
+CATALOG_EMBEDDER_HYBRID_ENV = "MEMFW_CATALOG_EMBEDDER_HYBRID"
+EMBEDDER_MISMATCH = "embedder_mismatch"
+
+
+class EmbedderMismatchError(RuntimeError):
+    """The stored vector projection cannot be compared with this embedder."""
+
+    def __init__(self) -> None:
+        super().__init__(EMBEDDER_MISMATCH)
+
+
+def catalog_embedder_opt_in(
+    environ: Mapping[str, str] | None = None,
+    *,
+    switch: str = CATALOG_EMBEDDER_NOTES_ENV,
+) -> bool:
+    """One projection's canonical-fingerprint behavior, independently opted in."""
+
+    import os
+
+    return (os.environ if environ is None else environ).get(switch) == "1"
+
+
+def catalog_embedding_options(
+    environ: Mapping[str, str] | None = None,
+    *,
+    switch: str = CATALOG_EMBEDDER_NOTES_ENV,
+) -> dict[str, str]:
+    """New embedder fields only while this projection's switch is enabled."""
+
+    env = os.environ if environ is None else environ
+    if not catalog_embedder_opt_in(env, switch=switch):
+        return {}
+    return {
+        "version": env.get("MEMFW_EMBEDDING_VERSION", ""),
+        "query_instruction": env.get("MEMFW_EMBEDDING_QUERY_INSTRUCTION", ""),
+        "document_instruction": env.get("MEMFW_EMBEDDING_DOCUMENT_INSTRUCTION", ""),
+    }
+
+
+def canonical_embedder_fingerprint(embedder: EmbeddingProvider) -> str:
+    """The contract package's full fingerprint for a configured embedder."""
+
+    from memfw_catalog_contract.fingerprints import embedder_fingerprint  # type: ignore
+
+    def text(value: Any) -> str:
+        return "" if value is None else str(value)
+
+    return embedder_fingerprint(  # type: ignore[no-any-return]
+        text(getattr(embedder, "model", "")) or type(embedder).__name__,
+        text(getattr(embedder, "version", "")),
+        int(getattr(embedder, "dimension", 0) or 0),
+        text(getattr(embedder, "query_instruction", "")),
+        text(getattr(embedder, "document_instruction", "")),
+    )
 
 
 def remote_embedding_allowed(environ: Mapping[str, str] | None = None) -> bool:
@@ -132,11 +189,13 @@ class HttpEmbeddingProvider:
         batch_size: int = 16,
         timeout: float = 120.0,
         retries: int = 3,
+        version: str = "",
         query_instruction: str = "",
         document_instruction: str = "",
     ) -> None:
         self.endpoint = endpoint
         self.model = model
+        self.version = version
         self.dimension = dimension
         self.api_key = api_key
         self.batch_size = max(1, batch_size)
@@ -185,6 +244,25 @@ class HttpEmbeddingProvider:
             else:
                 raise RuntimeError(f"embedding request failed: {last}") from last
         return vectors
+
+
+def embedder_from_env(
+    environ: Mapping[str, str], *, switch: str = CATALOG_EMBEDDER_HYBRID_ENV
+) -> HttpEmbeddingProvider | None:
+    """Build the configured HTTP embedder for one projection's gated view."""
+
+    endpoint = environ.get("MEMFW_EMBEDDING_URL")
+    if not endpoint:
+        return None
+    options = catalog_embedding_options(environ, switch=switch)
+    return HttpEmbeddingProvider(
+        endpoint,
+        model=environ.get("MEMFW_EMBEDDING_MODEL", "embedding-model"),
+        dimension=int(environ.get("MEMFW_EMBEDDING_DIMENSION", "1024")),
+        version=options.get("version", ""),
+        query_instruction=options.get("query_instruction", ""),
+        document_instruction=options.get("document_instruction", ""),
+    )
 
 
 @dataclass(frozen=True)
@@ -626,9 +704,14 @@ class NotesIndex:
         embed_filter: EmbedFilter | None = None,
         allow_remote: bool | None = None,
         legacy_privacy_default: str = "local-private",
+        catalog_embedder_switch: str = CATALOG_EMBEDDER_NOTES_ENV,
     ) -> None:
         self.db_path = Path(db_path)
         self.embedder = embedder
+        self.catalog_embedder_switch = catalog_embedder_switch
+        self.catalog_embedder_enabled = catalog_embedder_opt_in(
+            switch=catalog_embedder_switch
+        )
         #: The locality gate: the embedder sends text off this machine
         #: (``notes_http.embedder_sends_off_host``) and ``allow_remote`` is off.
         #: Then no query text is embedded (``_vector_search`` returns nothing,
@@ -764,6 +847,38 @@ class NotesIndex:
 
     def _dimension(self) -> int:
         return int(getattr(self.embedder, "dimension", 0) or 0)
+
+    def current_embedder_fingerprint(self) -> str:
+        """Canonical full64 only for an opted-in projection, else the legacy value."""
+
+        if self.embedder is None:
+            return ""
+        if self.catalog_embedder_enabled:
+            return canonical_embedder_fingerprint(self.embedder)
+        return str(getattr(self.embedder, "fingerprint", ""))
+
+    def embedder_mismatch(self) -> str | None:
+        """Compare stored and query fingerprints without embedding or writing."""
+
+        if not self.catalog_embedder_enabled or self.embedder is None:
+            return None
+        from memfw_catalog_contract.fingerprints import check_embedder
+
+        stored = ""
+        if self.db_path.is_file():
+            with self._connect() as connection:
+                if self._has_table(connection, "meta"):
+                    row = connection.execute(
+                        "SELECT value FROM meta WHERE key='embedding_fingerprint'"
+                    ).fetchone()
+                    stored = str(row[0] or "") if row is not None else ""
+        return check_embedder(  # type: ignore[no-any-return]
+            canonical_embedder_fingerprint(self.embedder), stored
+        )
+
+    def _require_embedder_match(self) -> None:
+        if self.embedder_mismatch() is not None:
+            raise EmbedderMismatchError
 
     def _embedder_identity(self) -> str:
         """Provider class, dimension and fingerprint the stored vectors came from."""
@@ -909,7 +1024,15 @@ class NotesIndex:
                 str(row[0]): str(row[1])
                 for row in connection.execute("SELECT key,value FROM meta").fetchall()
             }
-            if self.embedder is not None and self._vectors_stale(meta):
+            fingerprint = self.current_embedder_fingerprint()
+            stale = self.embedder is not None and self._vectors_stale(meta)
+            if self.embedder is not None and self.catalog_embedder_enabled:
+                from memfw_catalog_contract.fingerprints import check_embedder
+
+                stale = stale or check_embedder(
+                    fingerprint, meta.get("embedding_fingerprint", "")
+                ) is not None
+            if stale:
                 # A different model or dimension: old vectors are not comparable.
                 self._drop_vectors(connection)
             if dimension:
@@ -923,7 +1046,6 @@ class NotesIndex:
                         "CREATE TABLE IF NOT EXISTS section_vectors ("
                         "section_id INTEGER PRIMARY KEY, dim INTEGER NOT NULL, data BLOB NOT NULL)"
                     )
-            fingerprint = getattr(self.embedder, "fingerprint", "") if self.embedder else ""
             embedding_meta = {
                 "embedding_model": type(self.embedder).__name__ if self.embedder else "",
                 "embedding_fingerprint": str(fingerprint),
@@ -1448,7 +1570,15 @@ class NotesIndex:
         candidates: int | None = None,
         rrf_k: int = FTS_K,
     ) -> list[NoteHit]:
-        if not query.strip() or limit <= 0 or not self.db_path.exists():
+        if not query.strip() or limit <= 0:
+            return []
+        if (
+            mode in {"vector", "hybrid"}
+            and self.catalog_embedder_enabled
+            and self.embedder is not None
+        ):
+            self._require_embedder_match()
+        if not self.db_path.exists():
             return []
         if mode not in {"fts", "vector", "hybrid"}:
             raise ValueError("mode must be fts, vector or hybrid")

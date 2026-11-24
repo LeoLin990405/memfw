@@ -653,6 +653,15 @@ def _related_from_edges(
         ).fetchall()
     finally:
         connection.close()
+    if os.environ.get("MEMFW_CATALOG_EMBEDDER_RELATED") == "1":
+        from memfw.related import EmbedderMismatchError, _check_semantic_evidence
+
+        try:
+            _check_semantic_evidence([*outgoing, *incoming])
+        except EmbedderMismatchError as exc:
+            error = ServiceError(409, EmbedderMismatchError.code)
+            error.code = EmbedderMismatchError.code
+            raise error from exc
     merged: dict[tuple[str, str], dict[str, Any]] = {}
     for row, outgoing_edge in [(row, True) for row in outgoing] + [
         (row, False) for row in incoming
