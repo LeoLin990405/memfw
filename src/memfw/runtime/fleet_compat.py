@@ -20,7 +20,8 @@ import stat
 import sys
 import time
 import uuid
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from pathlib import Path
@@ -156,6 +157,87 @@ _DIR_OPEN_FLAGS = (
 )
 _UNPARSABLE_SENTINEL = "unparsable"
 
+# Test-only. Production leaves this as None. See set_fleet_path_open_hook.
+_FLEET_PATH_OPEN_HOOK: Callable[[str], None] | None = None
+
+
+def set_fleet_path_open_hook(hook: Callable[[str], None] | None) -> None:
+    """Install a test-only hook between path components. Default is ``None``.
+
+    Import ``memfw.runtime.fleet_compat.set_fleet_path_open_hook``. ``hook`` is
+    called with the relative POSIX path of each directory component after that
+    directory's descriptor is open and before the next component is opened.
+    For ``a/b.md`` the argument is ``"a"``. The next open uses that descriptor,
+    not a fresh lookup of the path, so replacing the directory with a symlink
+    inside the hook does not change which directory is read. Pass ``None`` to
+    clear the hook. Not used by product callers.
+    """
+
+    global _FLEET_PATH_OPEN_HOOK
+    _FLEET_PATH_OPEN_HOOK = hook
+
+
+def _read_some(fd: int, count: int) -> bytes:
+    buf = bytearray()
+    while len(buf) < count:
+        chunk = os.read(fd, count - len(buf))
+        if not chunk:
+            break
+        buf += chunk
+    return bytes(buf)
+
+
+@contextmanager
+def _regular_fd_under_root(path: Path, resolved_root: Path) -> Iterator[int]:
+    """Yield a file descriptor opened one component at a time with ``O_NOFOLLOW``.
+
+    Starts at ``resolved_root``. Each directory component uses
+    ``O_RDONLY | O_DIRECTORY | O_NOFOLLOW``. The last component uses
+    ``O_RDONLY | O_NOFOLLOW``. The full path string is not opened. Every
+    descriptor is closed on the way out, including when opening fails.
+    """
+
+    try:
+        relative = path.relative_to(resolved_root)
+    except ValueError as exc:
+        raise FileNotFoundError("not found") from exc
+    parts = relative.parts
+    if not parts or any(part in ("", ".", "..") for part in parts):
+        raise FileNotFoundError("not found")
+    opened: list[int] = []
+    try:
+        root_fd = os.open(os.fspath(resolved_root), os.O_RDONLY | os.O_DIRECTORY)
+        opened.append(root_fd)
+        current = root_fd
+        file_fd = -1
+        for index, part in enumerate(parts):
+            last = index == len(parts) - 1
+            flags = _FILE_OPEN_FLAGS if last else _DIR_OPEN_FLAGS
+            try:
+                nxt = os.open(part, flags, dir_fd=current)
+            except OSError as exc:
+                raise FileNotFoundError("not found") from exc
+            opened.append(nxt)
+            if last:
+                file_fd = nxt
+                break
+            hook = _FLEET_PATH_OPEN_HOOK
+            if hook is not None:
+                hook("/".join(parts[: index + 1]))
+            current = nxt
+        if file_fd < 0:
+            raise FileNotFoundError("not found")
+        info = os.fstat(file_fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise FileNotFoundError("not found")
+        yield file_fd
+    finally:
+        for fd in reversed(opened):
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
 
 class _DuplicateYamlKeyError(ValueError):
     pass
@@ -261,33 +343,14 @@ def validate_compat_app_name(app: str) -> str:
     return norm
 
 
-def _read_regular_file_nofollow(path: Path, *, max_bytes: int) -> bytes:
-    """Open and read a regular file without following symlinks on the leaf."""
-
-    fd = os.open(path, _FILE_OPEN_FLAGS)
-    try:
-        info = os.fstat(fd)
-        if not stat.S_ISREG(info.st_mode):
-            raise OSError("not a regular file")
-        if info.st_size > max_bytes:
-            raise ValueError("file exceeds maximum size")
-        with os.fdopen(fd, "rb") as stream:
-            fd = -1
-            data = stream.read(max_bytes + 1)
-    finally:
-        if fd >= 0:
-            os.close(fd)
-    if len(data) > max_bytes:
-        raise ValueError("file exceeds maximum size")
-    return data
-
-
 def _read_vault_yaml_safe(root: Path) -> dict[str, Any] | None:
     """Read ``<root>/vault.yaml`` safely without ``yaml.safe_load``."""
 
     vault_yaml = Path(root).expanduser() / "vault.yaml"
     try:
-        raw = _read_regular_file_nofollow(vault_yaml, max_bytes=_MAX_VAULT_YAML_BYTES)
+        raw = _open_regular_under_root(
+            vault_yaml, Path(root).expanduser(), max_bytes=_MAX_VAULT_YAML_BYTES
+        )
         parsed = yaml.load(raw.decode("utf-8"), Loader=_UniqueSafeLoader)
     except _HOSTILE_READ_ERRORS:
         return None
@@ -313,7 +376,9 @@ def resolve_fleet_compat(
         return env_val
     vault_yaml = Path(root).expanduser() / "vault.yaml"
     try:
-        raw = _read_regular_file_nofollow(vault_yaml, max_bytes=_MAX_VAULT_YAML_BYTES)
+        raw = _open_regular_under_root(
+            vault_yaml, Path(root).expanduser(), max_bytes=_MAX_VAULT_YAML_BYTES
+        )
     except (OSError, ValueError):
         return False
     if b"fleet_compat" not in raw:
@@ -663,17 +728,15 @@ def _no_symlink_under_root(path: Path, resolved_root: Path) -> bool:
 
 
 def _open_regular_under_root(path: Path, resolved_root: Path, *, max_bytes: int) -> bytes:
-    """Safely read ``path`` under ``resolved_root`` without following symlinks."""
+    """Read ``path`` under ``resolved_root`` without following any symlink component."""
 
-    if not _no_symlink_under_root(path, resolved_root):
-        raise FileNotFoundError("not found")
-    data = _read_regular_file_nofollow(path, max_bytes=max_bytes)
-    try:
-        resolved = path.resolve()
-        if resolved.parent != resolved_root and resolved_root not in resolved.parents:
-            raise FileNotFoundError("not found")
-    except OSError as exc:
-        raise FileNotFoundError("not found") from exc
+    with _regular_fd_under_root(path, resolved_root) as fd:
+        info = os.fstat(fd)
+        if info.st_size > max_bytes:
+            raise ValueError("file exceeds maximum size")
+        data = _read_some(fd, max_bytes + 1)
+    if len(data) > max_bytes:
+        raise ValueError("file exceeds maximum size")
     return data
 
 
@@ -1344,7 +1407,7 @@ def _compat_note_admitted(
     if disk is None or not note_file_inside_root(disk, resolved_root):
         return False
     try:
-        raw = _read_regular_file_nofollow(disk, max_bytes=_MAX_MEMORY_FILE_BYTES)
+        raw = _open_regular_under_root(disk, resolved_root, max_bytes=_MAX_MEMORY_FILE_BYTES)
         text = raw.decode("utf-8", errors="replace")
         fm, _body, _offset = split_frontmatter(text)
     except (OSError, ValueError, NoteParseError, RecursionError, yaml.YAMLError):
@@ -3466,36 +3529,29 @@ class FleetCompatEngine:
         disk: Path,
         clearance: frozenset[str],
         legacy_privacy: str,
+        *,
+        root: Path,
     ) -> tuple[dict[str, Any], str]:
         """Read note header for clearance check BEFORE enforcing ``_MAX_NOTE_EXPLORE_BYTES``."""
 
-        fd = -1
         try:
-            fd = os.open(disk, _FILE_OPEN_FLAGS)
-            info = os.fstat(fd)
-            if not stat.S_ISREG(info.st_mode):
-                raise FileNotFoundError("not found")
-            with os.fdopen(fd, "rb") as stream:
-                fd = -1
-                head_bytes = stream.read(_MAX_NOTE_HEADER_BYTES)
+            with _regular_fd_under_root(disk, root) as fd:
+                info = os.fstat(fd)
+                if not stat.S_ISREG(info.st_mode):
+                    raise FileNotFoundError("not found")
+                head_bytes = _read_some(fd, _MAX_NOTE_HEADER_BYTES)
                 header_ok, header_level = _read_note_header_privacy(head_bytes, legacy_privacy)
                 if not header_ok or not admits(clearance, header_level):
                     raise FileNotFoundError("not found")
                 if info.st_size > _MAX_NOTE_EXPLORE_BYTES:
                     raise ValueError("file exceeds maximum size")
                 remaining = _MAX_NOTE_EXPLORE_BYTES - len(head_bytes)
-                tail_bytes = stream.read(remaining + 1)
+                tail_bytes = _read_some(fd, remaining + 1)
                 raw = head_bytes + tail_bytes
         except FileNotFoundError:
             raise
         except OSError as exc:
             raise FileNotFoundError("not found") from exc
-        finally:
-            if fd >= 0:
-                try:
-                    os.close(fd)
-                except OSError:
-                    pass
         if len(raw) > _MAX_NOTE_EXPLORE_BYTES:
             raise ValueError("file exceeds maximum size")
         try:
@@ -3569,7 +3625,9 @@ class FleetCompatEngine:
                 if disk is None or not note_file_inside_root(disk, resolved_root):
                     raise FileNotFoundError("not found")
 
-                _fm, body = self._explore_read_note(disk, clearance, legacy_privacy)
+                _fm, body = self._explore_read_note(
+                    disk, clearance, legacy_privacy, root=resolved_root
+                )
                 parsed = _parse_markdown_explore(body)
                 item["path"] = rel
                 item["headings"] = parsed["headings"]

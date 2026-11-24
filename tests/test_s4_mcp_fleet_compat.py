@@ -2902,5 +2902,3 @@ def test_r4_operator_arg_guard_caller_app_propagation_err_tilde_and_proposal_sta
     assert after_stats["pending_total"] == before_stats["pending_total"] + 1
     assert after_stats["by_dir"]["proposals"] == before_stats["by_dir"].get("proposals", 0) + 1
     _assert_no_leaks(after_stats, prop_id, str(tmp_path), str(tmp_path.resolve()))
-
-
