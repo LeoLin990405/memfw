@@ -13,6 +13,7 @@ from typing import Any
 
 from eval.banks.split import split_of
 from eval.scoring.score import hit_at_k, score_remember
+from eval.tool.ablation import ablation_block
 from eval.tool.arms import rotate, validate_arm
 from eval.tool.fleet import pair_block
 from eval.tool.fuse import fuse_hits
@@ -188,6 +189,9 @@ def _summary(
     }
     if schema == "eval-fleet-arm-v1":
         report.update(pair_block(list(arms), dict(per_arm), latency_ratio))
+    block = ablation_block(per_arm, split=split)
+    if block is not None:
+        report["ablation"] = block
     return report
 
 

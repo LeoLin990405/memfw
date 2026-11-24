@@ -70,12 +70,52 @@ def fuse_hits(
                     continue
                 seen.add(item)
                 ordered.append(item)
-        ordered = ordered[:limit]
     elif arm["fusion"] == "rrf":
-        ordered = rrf_ids(lists, weights if isinstance(weights, dict) else {}, limit=limit)
+        width = max(limit, sum(len(ids) for _name, ids in lists))
+        ordered = rrf_ids(lists, weights if isinstance(weights, dict) else {}, limit=width)
     else:
         raise ValueError("invalid_fusion")
+    floor = arm.get("memory_floor")
+    if floor is not None:
+        ordered = apply_memory_floor(lists, ordered, floor, limit)
+    else:
+        ordered = ordered[:limit]
     return [{"id": item, "status": status.get(item, "current")} for item in ordered]
 
 
-__all__ = ["RRF_K", "fuse_hits", "rrf_ids"]
+def apply_memory_floor(
+    lists: Sequence[tuple[str, Sequence[str]]],
+    ordered: Sequence[str],
+    floor: int,
+    limit: int,
+) -> list[str]:
+    """Reserve the first ``floor`` slots for the memory channel, then others."""
+
+    if isinstance(floor, bool) or not isinstance(floor, int) or floor < 0:
+        raise ValueError("invalid_floor")
+    memory = next((ids for name, ids in lists if name == "memory"), ())
+    reserved: list[str] = []
+    seen: set[str] = set()
+    for item in memory:
+        if item in seen:
+            continue
+        seen.add(item)
+        reserved.append(item)
+        if len(reserved) == floor:
+            break
+    rest: list[str] = []
+    for item in ordered:
+        if item in seen:
+            continue
+        if any(item in ids for name, ids in lists if name != "memory"):
+            seen.add(item)
+            rest.append(item)
+    for item in memory:
+        if item in seen:
+            continue
+        seen.add(item)
+        rest.append(item)
+    return (reserved + rest)[:limit]
+
+
+__all__ = ["RRF_K", "apply_memory_floor", "fuse_hits", "rrf_ids"]

@@ -54,6 +54,9 @@ def validate_arm(arm: dict[str, Any]) -> dict[str, Any]:
         if value < 0:
             raise ValueError("invalid_weight")
         weights[key] = float(value)
+    floor = arm.get("memory_floor")
+    if floor is not None and (isinstance(floor, bool) or not isinstance(floor, int) or floor < 0):
+        raise ValueError("invalid_floor")
     normalised = {
         "name": name,
         "memory": flags["memory"],
@@ -64,6 +67,8 @@ def validate_arm(arm: dict[str, Any]) -> dict[str, Any]:
         "weights": weights,
         "rerank": arm["rerank"],
     }
+    if floor is not None:
+        normalised["memory_floor"] = floor
     if fleet:
         normalised["fleet"] = fleet
     return normalised
