@@ -88,7 +88,29 @@ _MEM_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$")
 _DRIVE_RE = re.compile(r"^[A-Za-z]:")
 _CTRL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]")
 _CTRL_KEEP_NEWLINE_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
-_ABS_PATH_RE = re.compile(r"(?:^|[\s'\"(=:])(?:/|~/|[A-Za-z]:\\)[^\s'\"]+")
+_ABS_PATH_RE = re.compile(
+    r"(?:^|[\s'\"(=:])(?:(?:/|[A-Za-z]:\\)[^\s'\"]+|~[^\s'\"/\\]*[/\\][^\s'\"]*)"
+)
+_TILDE_REF_RE = re.compile(
+    r"(?:^|[\s'\"(=:])~(?:[A-Za-z_][A-Za-z0-9._-]*)?(?:[/\\][^\s'\"]*)?(?=$|[\s'\",);:])"
+)
+_INTERNAL_ERR_MARKERS = (
+    "sqlite",
+    "file is not a database",
+    "no such table",
+    "no such column",
+    "unable to open database",
+    "constraint failed",
+    "readonly database",
+    "database is locked",
+    "database disk image",
+    "syntax error near",
+    "fts5:",
+    "malformed database",
+    "like or glob",
+    "pattern too complex",
+    "traceback",
+)
 _MD_LINK_RE = re.compile(r"(?<!!)\[[^\]]*\]\(([^)\s]+)(?:\s+\"[^\"]*\")?\)")
 
 _MAX_FM_LINES = 200
@@ -477,7 +499,7 @@ def _sanitize_err(msg: str, *roots: Path) -> str:
     text = str(msg or "").strip()
     if not text:
         return "internal error"
-    if "Traceback (most recent call last)" in text:
+    if "Traceback (most recent call last)" in text or "traceback" in text.lower():
         sys.stderr.write(f"memfw compat MCP error: {text}\n")
         sys.stderr.flush()
         return "internal error"
@@ -502,9 +524,66 @@ def _sanitize_err(msg: str, *roots: Path) -> str:
     if _ABS_PATH_RE.search(sanitized):
         return "internal error"
     lowered = sanitized.lower()
-    if "sqlite" in lowered or "like or glob" in lowered or "pattern too complex" in lowered:
+    if any(marker in lowered for marker in _INTERNAL_ERR_MARKERS):
         return "internal error"
     return sanitized or "internal error"
+
+
+def _root_path_strings(*roots: Path) -> tuple[str, ...]:
+    """Return distinct non-trivial filesystem path strings for ``roots``."""
+
+    bases: set[str] = set()
+    for root in roots:
+        for cand in (root, root.expanduser()):
+            cand_str = str(cand)
+            if cand.is_absolute() or (
+                len(cand_str) > 1 and ("/" in cand_str or "\\" in cand_str)
+            ):
+                bases.add(cand_str)
+            try:
+                bases.add(str(cand.resolve()))
+            except OSError:
+                pass
+    return tuple(sorted((b for b in bases if b and b not in ("/", ".")), key=len, reverse=True))
+
+
+def _is_unsafe_meta_str(text: str, root_bases: Sequence[str]) -> bool:
+    """True when ``text`` contains NUL, filesystem paths, ``~`` home refs, or root paths."""
+
+    if "\x00" in text:
+        return True
+    trimmed = text.strip()
+    if (
+        trimmed.startswith(("/", "~", "\\"))
+        or _DRIVE_RE.match(trimmed)
+        or _ABS_PATH_RE.search(text)
+        or _TILDE_REF_RE.search(text)
+    ):
+        return True
+    return any(base in text for base in root_bases)
+
+
+def _sanitize_meta_index_value(val: Any, *roots: Path, depth: int = 0) -> Any:
+    """Recursively scrub paths, ``~`` home refs, NUL bytes, and root paths from meta-index."""
+
+    if depth > 16:
+        return "redacted"
+    root_bases = _root_path_strings(*roots)
+    if isinstance(val, str):
+        return "redacted" if _is_unsafe_meta_str(val, root_bases) else val
+    if isinstance(val, Mapping):
+        cleaned: dict[str, Any] = {}
+        for k, v in val.items():
+            key_str = str(k)
+            if _is_unsafe_meta_str(key_str, root_bases):
+                continue
+            cleaned[key_str] = _sanitize_meta_index_value(v, *roots, depth=depth + 1)
+        return cleaned
+    if isinstance(val, (list, tuple)):
+        return [_sanitize_meta_index_value(item, *roots, depth=depth + 1) for item in val]
+    if val is None or isinstance(val, (bool, int, float)):
+        return val
+    return "redacted"
 
 
 def _check_safe_rel_path(raw: Any, *, allow_fleet_prefix: bool = False) -> tuple[str, bool]:
@@ -810,6 +889,27 @@ def _meta_item_for(
     if joined.status != "ok" or joined.item is None:
         return None, True
     return joined.item, False
+
+
+def _meta_privacy_admitted(
+    base_privacy: str,
+    meta_item: Mapping[str, Any] | None,
+    clearance: frozenset[str],
+    legacy_privacy: str,
+) -> tuple[bool, str]:
+    """Compute effective privacy with ``meta_item`` override and check ``clearance``."""
+
+    eff_privacy = base_privacy
+    if (
+        meta_item is not None
+        and "privacy" in meta_item
+        and meta_item.get("privacy") is not None
+    ):
+        meta_priv = _compat_privacy_level(
+            meta_item.get("privacy"), (), present=True, legacy=legacy_privacy
+        )
+        eff_privacy = str(strictest([eff_privacy, meta_priv]))
+    return bool(admits(clearance, eff_privacy)), eff_privacy
 
 
 def _strongest_lifecycle_value(lifecycles: Sequence[str]) -> str | None:
@@ -1155,22 +1255,39 @@ def _read_note_header_privacy(
     with ``---`` and does not close within ``_MAX_FM_LINES`` / ``_MAX_NOTE_HEADER_BYTES``.
     """
 
-    head_text = head_bytes.decode("utf-8", errors="replace")
-    normalized = head_text.replace("\r\n", "\n")
-    lines = normalized.split("\n")
-    if not lines or lines[0] != "---":
-        return True, _fm_privacy_level({}, legacy_privacy)
-    scan_limit = min(len(lines), _MAX_FM_LINES + 2)
-    closing_idx: int | None = None
-    for idx in range(1, scan_limit):
-        if lines[idx] == "---":
-            closing_idx = idx
-            break
-    if closing_idx is None or (closing_idx - 1) > _MAX_FM_LINES:
-        return False, "unknown"
     try:
+        head_text = head_bytes.decode("utf-8", errors="replace")
+        if not head_text.startswith("---"):
+            return True, _fm_privacy_level({}, legacy_privacy)
+        lines = head_text.splitlines()
+        if not lines or lines[0].strip() != "---":
+            return True, _fm_privacy_level({}, legacy_privacy)
+        scan_limit = min(len(lines), _MAX_FM_LINES + 2)
+        closing_idx: int | None = None
+        hard_closing_idx: int | None = None
+        for idx in range(1, scan_limit):
+            if lines[idx].strip() == "---":
+                if closing_idx is None:
+                    closing_idx = idx
+                if lines[idx][:1] not in (" ", "\t"):
+                    hard_closing_idx = idx
+                    break
+        if closing_idx is None or (closing_idx - 1) > _MAX_FM_LINES:
+            return False, "unknown"
+        if hard_closing_idx is None and (
+            len(head_bytes) >= _MAX_NOTE_HEADER_BYTES or len(lines) > _MAX_FM_LINES + 2
+        ):
+            return False, "unknown"
         fm, _body, _offset = split_frontmatter(head_text)
-    except (NoteParseError, ValueError, RecursionError, yaml.YAMLError):
+    except (
+        OSError,
+        UnicodeDecodeError,
+        NoteParseError,
+        ValueError,
+        TypeError,
+        RecursionError,
+        yaml.YAMLError,
+    ):
         return False, "unknown"
     return True, _fm_privacy_level(fm, legacy_privacy)
 
@@ -1740,7 +1857,7 @@ class FleetCompatEngine:
 
         lifecycle, wiring_failed = self._load_lifecycle_strict(repository)
         meta_unreadable = wiring_failed or bool(lifecycle is not None and lifecycle.unreadable)
-        if meta_unreadable and (not include_retired or policy == "strict"):
+        if meta_unreadable:
             score_kind = "bm25" if mode == "fts" else ("cosine" if mode == "vector" else "rank")
             rh = health.derive(
                 result_count=0,
@@ -1945,21 +2062,14 @@ class FleetCompatEngine:
             tags_list = [str(t) for t in raw_tags] if isinstance(raw_tags, list) else []
             meta_item, join_failed = _meta_item_for(mem_id, tags_list, lifecycle)
 
-            eff_privacy = live.privacy_level
-            if (
-                meta_item is not None
-                and "privacy" in meta_item
-                and meta_item.get("privacy") is not None
-            ):
-                meta_priv = _compat_privacy_level(
-                    meta_item.get("privacy"), (), present=True, legacy=legacy_privacy
-                )
-                eff_privacy = str(strictest([eff_privacy, meta_priv]))
-            if not admits(clearance, eff_privacy):
+            admitted, eff_privacy = _meta_privacy_admitted(
+                live.privacy_level, meta_item, clearance, legacy_privacy
+            )
+            if not admitted:
                 withheld_privacy += 1
                 return
 
-            if join_failed and (policy == "strict" or not include_retired):
+            if join_failed:
                 withheld_other += 1
                 return
 
@@ -2096,21 +2206,14 @@ class FleetCompatEngine:
                 ev_tags_raw = ev_fm.get("tags") or []
                 ev_tags = [str(t) for t in ev_tags_raw] if isinstance(ev_tags_raw, list) else []
                 ev_meta_item, ev_join_failed = _meta_item_for(ev_id, ev_tags, lifecycle)
-                ev_privacy = live_ev.privacy_level
-                if (
-                    ev_meta_item is not None
-                    and "privacy" in ev_meta_item
-                    and ev_meta_item.get("privacy") is not None
-                ):
-                    ev_meta_priv = _compat_privacy_level(
-                        ev_meta_item.get("privacy"), (), present=True, legacy=legacy_privacy
-                    )
-                    ev_privacy = str(strictest([ev_privacy, ev_meta_priv]))
-                if not admits(clearance, ev_privacy):
+                ev_admitted, ev_privacy = _meta_privacy_admitted(
+                    live_ev.privacy_level, ev_meta_item, clearance, legacy_privacy
+                )
+                if not ev_admitted:
                     if ev_id not in evaluated_ids:
                         withheld_privacy += 1
                     continue
-                if ev_join_failed and (policy == "strict" or not include_retired):
+                if ev_join_failed:
                     continue
                 ev_lc, ev_sup, ev_retired = _evaluate_doc_lifecycle(
                     ev_fm,
@@ -2389,17 +2492,10 @@ class FleetCompatEngine:
         meta_item, join_failed = _meta_item_for(live.memory_id, tags_list, lifecycle)
         if wiring_failed or join_failed:
             raise FileNotFoundError("not found")
-        eff_privacy = live.privacy_level
-        if (
-            meta_item is not None
-            and "privacy" in meta_item
-            and meta_item.get("privacy") is not None
-        ):
-            meta_priv = _compat_privacy_level(
-                meta_item.get("privacy"), (), present=True, legacy=legacy_privacy
-            )
-            eff_privacy = str(strictest([eff_privacy, meta_priv]))
-        if not admits(clearance, eff_privacy):
+        admitted, eff_privacy = _meta_privacy_admitted(
+            live.privacy_level, meta_item, clearance, legacy_privacy
+        )
+        if not admitted:
             raise FileNotFoundError("not found")
 
         if has_path:
@@ -2429,18 +2525,11 @@ class FleetCompatEngine:
                 ),
             }
             if meta_item is not None:
-                payload["meta_index"] = {
-                    k: v
-                    for k, v in meta_item.items()
-                    if not isinstance(v, str)
-                    or not (
-                        v.startswith(("/", "~/", "~\\", "\\"))
-                        or _DRIVE_RE.match(v)
-                        or _ABS_PATH_RE.search(v)
-                        or str(self._root) in v
-                        or str(resolved_root) in v
-                    )
-                }
+                sanitized_meta = _sanitize_meta_index_value(
+                    meta_item, self._root, resolved_root
+                )
+                if isinstance(sanitized_meta, dict):
+                    payload["meta_index"] = sanitized_meta
             return payload
 
         try:
@@ -2748,35 +2837,45 @@ class FleetCompatEngine:
         if not isinstance(raw_path, str) or not raw_path.strip():
             raise FileNotFoundError("not found")
 
-        target = _resolve_memory_by_path(raw_path, resolved_root, legacy_privacy=legacy_privacy)
-        if str(target.frontmatter.get("tenant") or "") != self._tenant:
-            raise FileNotFoundError("not found")
-        target_source = (
-            str(target.frontmatter.get("source") or "")
-            if "source" in target.frontmatter
-            else "manual"
+        lifecycle_state, wiring_failed = self._load_lifecycle_strict(repository)
+        meta_unreadable = wiring_failed or bool(
+            lifecycle_state is not None and lifecycle_state.unreadable
         )
-        if self._allowed_sources and target_source not in self._allowed_sources:
+        if meta_unreadable:
             raise FileNotFoundError("not found")
-        if not admits(clearance, target.privacy_level):
-            raise FileNotFoundError("not found")
+
+        def _ensure_propose_visible(mem: _LiveMemory) -> None:
+            if str(mem.frontmatter.get("tenant") or "") != self._tenant:
+                raise FileNotFoundError("not found")
+            mem_source = (
+                str(mem.frontmatter.get("source") or "")
+                if "source" in mem.frontmatter
+                else "manual"
+            )
+            if self._allowed_sources and mem_source not in self._allowed_sources:
+                raise FileNotFoundError("not found")
+            if not admits(clearance, mem.privacy_level):
+                raise FileNotFoundError("not found")
+            tags_raw = mem.frontmatter.get("tags") or []
+            tags_list = [str(t) for t in tags_raw] if isinstance(tags_raw, list) else []
+            meta_item, join_failed = _meta_item_for(mem.memory_id, tags_list, lifecycle_state)
+            if join_failed:
+                raise FileNotFoundError("not found")
+            admitted, _ = _meta_privacy_admitted(
+                mem.privacy_level, meta_item, clearance, legacy_privacy
+            )
+            if not admitted:
+                raise FileNotFoundError("not found")
+
+        target = _resolve_memory_by_path(raw_path, resolved_root, legacy_privacy=legacy_privacy)
+        _ensure_propose_visible(target)
 
         resolved_sup_rel = ""
         if sup_trimmed:
             sup_live = _resolve_memory_by_path(
                 sup_trimmed, resolved_root, legacy_privacy=legacy_privacy
             )
-            if str(sup_live.frontmatter.get("tenant") or "") != self._tenant:
-                raise FileNotFoundError("not found")
-            sup_source = (
-                str(sup_live.frontmatter.get("source") or "")
-                if "source" in sup_live.frontmatter
-                else "manual"
-            )
-            if self._allowed_sources and sup_source not in self._allowed_sources:
-                raise FileNotFoundError("not found")
-            if not admits(clearance, sup_live.privacy_level):
-                raise FileNotFoundError("not found")
+            _ensure_propose_visible(sup_live)
             if (
                 sup_live.memory_id == target.memory_id
                 or sup_trimmed == raw_path.strip()
@@ -3318,8 +3417,9 @@ class FleetCompatEngine:
     ) -> tuple[dict[str, Any], str]:
         """Read note header for clearance check BEFORE enforcing ``_MAX_NOTE_EXPLORE_BYTES``."""
 
-        fd = os.open(disk, _FILE_OPEN_FLAGS)
+        fd = -1
         try:
+            fd = os.open(disk, _FILE_OPEN_FLAGS)
             info = os.fstat(fd)
             if not stat.S_ISREG(info.st_mode):
                 raise FileNotFoundError("not found")
@@ -3334,9 +3434,16 @@ class FleetCompatEngine:
                 remaining = _MAX_NOTE_EXPLORE_BYTES - len(head_bytes)
                 tail_bytes = stream.read(remaining + 1)
                 raw = head_bytes + tail_bytes
+        except FileNotFoundError:
+            raise
+        except OSError as exc:
+            raise FileNotFoundError("not found") from exc
         finally:
             if fd >= 0:
-                os.close(fd)
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
         if len(raw) > _MAX_NOTE_EXPLORE_BYTES:
             raise ValueError("file exceeds maximum size")
         try:
@@ -4020,14 +4127,18 @@ class FleetCompatEngine:
         caller, share = self._open_compat_share()
         app_norm, agent_norm = self._compat_app_agent_args(args)
         raw_since = args.get("since")
-        since_dt = _parse_iso_dt(raw_since, "since") if raw_since is not None else None
+        since_dt = (
+            _parse_iso_dt(raw_since, "since")
+            if raw_since is not None and raw_since != ""
+            else None
+        )
         limit = _check_int(args.get("limit", 20), "limit", default=20, minimum=1, maximum=50)
         offset = _check_int(args.get("offset", 0), "offset", default=0, minimum=0)
         out = dict(
             share.list_sessions(
                 app=app_norm,
                 agent=agent_norm,
-                since=str(args["since"]).strip() if since_dt is not None else None,
+                since=str(raw_since).strip() if since_dt is not None else None,
                 limit=limit,
                 offset=offset,
             )
@@ -4042,7 +4153,11 @@ class FleetCompatEngine:
         if not isinstance(raw_query, str) or "\x00" in raw_query:
             raise ValueError("query must be a string")
         raw_since = args.get("since")
-        since_dt = _parse_iso_dt(raw_since, "since") if raw_since is not None else None
+        since_dt = (
+            _parse_iso_dt(raw_since, "since")
+            if raw_since is not None and raw_since != ""
+            else None
+        )
         limit = _check_int(args.get("limit", 10), "limit", default=10, minimum=1, maximum=50)
         offset = _check_int(args.get("offset", 0), "offset", default=0, minimum=0)
 
@@ -4065,7 +4180,7 @@ class FleetCompatEngine:
                 raw_query,
                 app=app_norm,
                 agent=agent_norm,
-                since=str(args["since"]).strip() if since_dt is not None else None,
+                since=str(raw_since).strip() if since_dt is not None else None,
                 limit=limit,
                 offset=offset,
                 **extra,
@@ -4146,11 +4261,11 @@ class FleetCompatEngine:
         try:
             while stack:
                 cur_fd, rel_prefix, depth = stack.pop()
+                dirs_to_push: list[tuple[int, str, int]] = []
                 try:
                     if not stat.S_ISDIR(os.fstat(cur_fd).st_mode):
                         raise ValueError("invalid bundle")
                     names = sorted(os.listdir(cur_fd))
-                    dirs_to_push: list[tuple[int, str, int]] = []
                     file_names: list[str] = []
 
                     for name in names:
@@ -4197,10 +4312,19 @@ class FleetCompatEngine:
                             manifest_raw = raw
 
                     # Push in reverse order so DFS visits directories in sorted order
-                    for entry_tuple in reversed(dirs_to_push):
-                        stack.append(entry_tuple)
+                    stack.extend(reversed(dirs_to_push))
+                    dirs_to_push.clear()
                 finally:
-                    os.close(cur_fd)
+                    for orphan_fd, _, _ in dirs_to_push:
+                        try:
+                            os.close(orphan_fd)
+                        except OSError:
+                            pass
+                    dirs_to_push.clear()
+                    try:
+                        os.close(cur_fd)
+                    except OSError:
+                        pass
         except BaseException:
             while stack:
                 leftover_fd, _, _ = stack.pop()
@@ -4235,6 +4359,8 @@ class FleetCompatEngine:
             OSError,
             UnicodeDecodeError,
             ValueError,
+            TypeError,
+            AttributeError,
             MemfwError,
             RecursionError,
             yaml.YAMLError,
@@ -4247,10 +4373,11 @@ class FleetCompatEngine:
         if manifest_raw is not None:
             try:
                 loaded_m = json.loads(manifest_raw.decode("utf-8"))
-                if isinstance(loaded_m, dict):
-                    manifest = loaded_m
-            except (UnicodeDecodeError, ValueError):
-                manifest = {}
+            except (UnicodeDecodeError, ValueError) as exc:
+                raise ValueError("invalid OKF bundle") from exc
+            if not isinstance(loaded_m, dict):
+                raise ValueError("invalid OKF bundle")
+            manifest = loaded_m
 
         raw_cc = manifest.get("concept_count")
         concept_count = (
@@ -4370,14 +4497,15 @@ class FleetCompatEngine:
                     trimmed = val.strip()
                     if (
                         not trimmed
-                        or trimmed.startswith(("/", "~/", "~\\", "\\"))
-                        or trimmed == "~"
+                        or trimmed.startswith(("/", "~", "\\"))
                         or _DRIVE_RE.match(trimmed)
+                        or ":" in trimmed
                         or ".." in trimmed
                         or "\\" in trimmed
                         or "\x00" in trimmed
                         or _CTRL_CHARS_RE.search(trimmed)
                         or _ABS_PATH_RE.search(trimmed)
+                        or _TILDE_REF_RE.search(trimmed)
                     ):
                         val = "redacted"
                     else:
@@ -4385,6 +4513,7 @@ class FleetCompatEngine:
             elif isinstance(val, str):
                 if (
                     _ABS_PATH_RE.search(val)
+                    or _TILDE_REF_RE.search(val)
                     or str(self._root) in val
                     or (resolved_root is not None and str(resolved_root) in val)
                 ):

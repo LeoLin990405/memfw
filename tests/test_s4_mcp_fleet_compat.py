@@ -1,4 +1,4 @@
-"""TDD RED acceptance & security test suite for Replacement Plan S4 (``mcp-fleet-compat-v1``)."""
+"""Acceptance, parity, and adversarial security test suite for Replacement Plan S4 (``mcp-fleet-compat-v1``)."""  # noqa: E501
 
 from __future__ import annotations
 
@@ -6,6 +6,7 @@ import hashlib
 import io
 import json
 import os
+import sqlite3
 import sys
 import time
 from datetime import UTC, datetime
@@ -2295,3 +2296,393 @@ def test_r1_vault_notes_auto_source_empty_and_case_and_invalid_app(
         Gateway(vault, fleet_compat=True)
     with pytest.raises(ValueError):
         Gateway(vault, fleet_compat=True, app="operator\x00")
+
+
+# ---------------------------------------------------------------------------
+# 7. Round 2 Adversarial Regressions (Finding Fix Wave 2)
+# ---------------------------------------------------------------------------
+
+
+def test_r2_okf_propose_no_fd_leak_on_subdirectory_failure_and_list_manifest(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    env = _build_populated_vault(tmp_path)
+    vault: Path = env["vault"]
+    gw = Gateway(vault, fleet_compat=True)
+    _initialize(gw, capsys=capsys, client_name="codex")
+
+    # F1: Subdirectories opened before a trailing symlink failure must all be closed.
+    fd_bundle = vault / "fd-leak-bundle"
+    for sub_name in ("aaa_sub1", "aaa_sub2", "aaa_sub3"):
+        sub_dir = fd_bundle / sub_name
+        sub_dir.mkdir(parents=True, exist_ok=True)
+        (sub_dir / "item.md").write_text("---\ntype: fact\n---\n\nfact\n", encoding="utf-8")
+    outside_target = tmp_path / "outside-target.md"
+    outside_target.write_text("outside", encoding="utf-8")
+    os.symlink(outside_target, fd_bundle / "zzz_sym.md")
+
+    fd_dir = Path("/dev/fd")
+    assert fd_dir.is_dir()
+    before_fds = len(os.listdir(fd_dir))
+    for _ in range(10):
+        err = _tool_err_text(
+            gw,
+            "okf_propose",
+            {"bundle": "fd-leak-bundle", "reason": "subdir fd leak check"},
+            capsys=capsys,
+        )
+        assert err
+        _assert_no_leaks(err, str(tmp_path), str(tmp_path.resolve()))
+    after_fds = len(os.listdir(fd_dir))
+    assert after_fds - before_fds == 0
+
+    # F6: A JSON list manifest.json ("[]") must fail cleanly without AttributeError leak.
+    okf_src = Repository(tmp_path / "okf-list-src")
+    okf_src.init()
+    okf_src.add(
+        "List Manifest Fact",
+        "Pump pressure stays below threshold.",
+        memory_id="okf-list-1",
+        tags=["type:fact"],
+        privacy="public",
+    )
+    list_bundle = vault / "list-manifest-bundle"
+    export_okf(okf_src.root, list_bundle)
+    (list_bundle / "manifest.json").write_text("[]", encoding="utf-8")
+
+    manifest_err = _tool_err_text(
+        gw,
+        "okf_propose",
+        {"bundle": "list-manifest-bundle", "reason": "list manifest check"},
+        capsys=capsys,
+    )
+    assert manifest_err
+    assert "has no attribute 'get'" not in manifest_err
+    assert "AttributeError" not in manifest_err
+    _assert_no_leaks(manifest_err, "has no attribute", str(tmp_path), str(tmp_path.resolve()))
+
+
+def test_r2_memory_propose_respects_meta_index_privacy_and_corrupt_fail_closed(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    env = _build_populated_vault(tmp_path)
+    meta_path: Path = env["meta_path"]
+    pub_id: str = env["pub_id"]
+    pub2_id: str = env["pub2_id"]
+    pub_rel: str = env["pub_rel"]
+
+    meta_payload = json.loads(meta_path.read_text(encoding="utf-8"))
+    meta_payload["items"][0]["privacy"] = "local-private"
+    meta_path.write_text(json.dumps(meta_payload), encoding="utf-8")
+
+    gw = Gateway(env["vault"], fleet_compat=True)
+    _initialize(gw, capsys=capsys, client_name="codex")
+
+    err_missing = _tool_err_text(
+        gw, "memory_get", {"path": "memories/nonexistent-r2-id.md"}, capsys=capsys
+    )
+    assert err_missing == "not found"
+
+    for candidate_path in (f"memories/{pub_id}.md", f"fleet_path:{pub_rel}"):
+        err_get = _tool_err_text(gw, "memory_get", {"path": candidate_path}, capsys=capsys)
+        err_prop = _tool_err_text(
+            gw,
+            "memory_propose",
+            {"path": candidate_path, "lifecycle": "retired", "reason": "meta privacy check"},
+            capsys=capsys,
+        )
+        err_sup = _tool_err_text(
+            gw,
+            "memory_propose",
+            {
+                "path": f"memories/{pub2_id}.md",
+                "lifecycle": "superseded",
+                "superseded_by": candidate_path,
+                "reason": "meta privacy superseded_by check",
+            },
+            capsys=capsys,
+        )
+        assert err_get == err_missing
+        assert err_prop == err_get == "not found"
+        assert err_sup == err_get == "not found"
+
+    meta_path.write_text("{broken", encoding="utf-8")
+    for candidate_path in (f"memories/{pub_id}.md", f"fleet_path:{pub_rel}"):
+        err_corrupt = _tool_err_text(
+            gw,
+            "memory_propose",
+            {"path": candidate_path, "lifecycle": "retired", "reason": "corrupt meta check"},
+            capsys=capsys,
+        )
+        err_corrupt_sup = _tool_err_text(
+            gw,
+            "memory_propose",
+            {
+                "path": f"memories/{pub2_id}.md",
+                "lifecycle": "superseded",
+                "superseded_by": candidate_path,
+                "reason": "corrupt meta superseded_by check",
+            },
+            capsys=capsys,
+        )
+        assert err_corrupt == "not found"
+        assert err_corrupt_sup == "not found"
+
+
+def test_r2_memory_search_include_retired_true_fails_closed_on_corrupt_meta_index(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    env = _build_populated_vault(tmp_path)
+    env["meta_path"].write_text("{broken", encoding="utf-8")
+
+    gw = Gateway(env["vault"], fleet_compat=True)
+    res = _tool_ok(
+        gw,
+        "memory_search",
+        {"query": "pump", "include_retired": True},
+        capsys=capsys,
+    )
+    result_ids = [row["id"] for row in res["results"]]
+    assert env["pub_id"] not in result_ids
+    rh = _assert_valid_retrieval_health(res)
+    assert "meta_index_stale" in rh["reasons"]
+    _assert_no_leaks(
+        res,
+        env["priv_id"],
+        PRIVATE_MARKER,
+        str(tmp_path),
+        str(tmp_path.resolve()),
+    )
+
+
+def test_r2_notes_explore_no_space_frontmatter_or_eperm_oracle(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    env = _build_populated_vault(
+        tmp_path, mcp_cfg={"fleet_compat": True, "notes_allow_local": True}
+    )
+    repo: Repository = env["repo"]
+    cfg = repo.read_config()
+    cfg["runtime"]["recall"]["notes"]["legacy_privacy"] = "public"
+    repo.configure(cfg)
+
+    notes_root: Path = env["notes_root"]
+    (notes_root / "oversized-space.md").write_text(
+        "--- \ntitle: BigPriv\nprivacy: local-private\n---\n" + ("p" * (320 * 1024)),
+        encoding="utf-8",
+    )
+    unreadable = notes_root / "unreadable.md"
+    unreadable.write_text(
+        "---\ntitle: Unreadable\nprivacy: public\n---\n\n# Secret\n\nquarry pump eperm target.\n",
+        encoding="utf-8",
+    )
+    NotesIndex(env["notes_db"]).index(notes_root)
+
+    class _StaleExploreStub:
+        def call(self, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+            del name
+            q = str(arguments.get("query") or "")
+            if "Unreadable" in q:
+                target = "unreadable.md"
+                title = "Unreadable"
+            else:
+                target = "oversized-space.md"
+                title = "BigPriv"
+            return {
+                "ok": True,
+                "results": [
+                    {
+                        "path": target,
+                        "title": title,
+                        "privacy": "public",
+                        "snippet": "stale stub",
+                    }
+                ],
+            }
+
+    gw_local = Gateway(env["vault"], fleet_compat=True)
+    local_space = _tool_ok(
+        gw_local,
+        "notes_explore",
+        {"query": "BigPriv", "source": "local", "limit": 3},
+        capsys=capsys,
+    )
+    assert all(row.get("path") != "oversized-space.md" for row in local_space["results"])
+    _assert_no_leaks(
+        local_space, "exceeds maximum size", str(tmp_path), str(tmp_path.resolve())
+    )
+
+    gw_qmd = Gateway(env["vault"], fleet_compat=True, notes_gateway=_StaleExploreStub())
+    payload = _tool_ok(
+        gw_qmd,
+        "notes_explore",
+        {"query": "BigPriv", "source": "qmd", "limit": 3},
+        capsys=capsys,
+    )
+    rh = _assert_valid_retrieval_health(payload)
+    assert "source_error:notes_get" in rh["reasons"]
+    assert len(payload["results"]) == 1
+    item = payload["results"][0]
+    assert item["path"] == "oversized-space.md"
+    assert item.get("read_error") == "not found"
+    _assert_no_leaks(payload, "exceeds maximum size", str(tmp_path), str(tmp_path.resolve()))
+
+    if os.geteuid() != 0:
+        os.chmod(unreadable, 0o000)
+        try:
+            local_eperm = _tool_ok(
+                gw_local,
+                "notes_explore",
+                {"query": "quarry pump eperm target", "source": "local", "limit": 3},
+                capsys=capsys,
+            )
+            assert all(row.get("path") != "unreadable.md" for row in local_eperm["results"])
+            _assert_no_leaks(
+                local_eperm, "Permission denied", str(tmp_path), str(tmp_path.resolve())
+            )
+
+            qmd_eperm = _tool_ok(
+                gw_qmd,
+                "notes_explore",
+                {"query": "Unreadable", "source": "qmd", "limit": 3},
+                capsys=capsys,
+            )
+            rh_eperm = _assert_valid_retrieval_health(qmd_eperm)
+            assert "source_error:notes_get" in rh_eperm["reasons"]
+            assert len(qmd_eperm["results"]) == 1
+            item_eperm = qmd_eperm["results"][0]
+            assert item_eperm["path"] == "unreadable.md"
+            assert item_eperm.get("read_error") == "not found"
+            _assert_no_leaks(
+                qmd_eperm,
+                "Permission denied",
+                "Errno",
+                "quarry pump eperm target",
+                str(tmp_path),
+                str(tmp_path.resolve()),
+            )
+        finally:
+            os.chmod(unreadable, 0o644)
+
+
+def test_r2_sqlite_internal_errors_and_okf_tilde_user_and_since_empty_and_nested_meta(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # F5a: Corrupt notes.sqlite schema -> isError: True without SQLite schema/engine details.
+    env_f5a = _build_populated_vault(
+        tmp_path / "f5a", mcp_cfg={"fleet_compat": True, "notes_allow_local": True}
+    )
+    with sqlite3.connect(env_f5a["notes_db"]) as conn:
+        conn.execute("DROP TABLE sections")
+        conn.execute("CREATE TABLE sections(id INT)")
+    gw_f5a = Gateway(env_f5a["vault"], fleet_compat=True)
+    err_f5a = _tool_err_text(
+        gw_f5a, "notes_search", {"query": "pump", "source": "local"}, capsys=capsys
+    )
+    assert err_f5a
+    assert "no such column" not in err_f5a.lower()
+    assert "sqlite" not in err_f5a.lower()
+    _assert_no_leaks(err_f5a, str(tmp_path), str(tmp_path.resolve()))
+
+    # F5b: Corrupt related_db configured on notes_gateway -> notes_explore never leaks SQL errors.
+    env_f5b = _build_populated_vault(
+        tmp_path / "f5b", mcp_cfg={"fleet_compat": True, "notes_allow_local": True}
+    )
+    related_db = env_f5b["vault"] / "notes-related.sqlite"
+    with sqlite3.connect(related_db) as rconn:
+        rconn.execute("CREATE TABLE unrelated_stub(id INT)")
+    notes_gw = NotesGateway(
+        env_f5b["notes_root"],
+        env_f5b["notes_db"],
+        related_db=related_db,
+        legacy_privacy_default="local-private",
+    )
+    gw_f5b = Gateway(env_f5b["vault"], fleet_compat=True, notes_gateway=notes_gw)
+    resp_f5b = _call_tool(
+        gw_f5b,
+        "notes_explore",
+        {"query": "pump", "source": "local", "limit": 5},
+        capsys=capsys,
+    )
+    assert "error" not in resp_f5b, resp_f5b
+    text_f5b = str(resp_f5b["result"]["content"][0]["text"])
+    assert "no such table" not in text_f5b.lower()
+    assert "sqlite" not in text_f5b.lower()
+    _assert_no_leaks(text_f5b, str(tmp_path), str(tmp_path.resolve()))
+
+    related_db.write_bytes(b"corrupted-not-a-sqlite-database")
+    resp_f5b_bad = _call_tool(
+        gw_f5b,
+        "notes_explore",
+        {"query": "pump", "source": "local", "limit": 5},
+        capsys=capsys,
+    )
+    assert "error" not in resp_f5b_bad, resp_f5b_bad
+    text_f5b_bad = str(resp_f5b_bad["result"]["content"][0]["text"])
+    assert "no such table" not in text_f5b_bad.lower()
+    assert "file is not a database" not in text_f5b_bad.lower()
+    assert "sqlite" not in text_f5b_bad.lower()
+    _assert_no_leaks(text_f5b_bad, str(tmp_path), str(tmp_path.resolve()))
+
+    # M1: Tilde-user bundle_ref (~alice/secret-bundle) is redacted in okf_status.
+    env_m1 = _build_populated_vault(tmp_path / "m1")
+    tilde_record = env_m1["vault"] / "_okf_proposals" / "okf-tilde-user" / "proposal.json"
+    tilde_record.parent.mkdir(parents=True, exist_ok=True)
+    tilde_record.write_text(
+        json.dumps(
+            {
+                "approval_id": "okf-tilde-user",
+                "status": "pending",
+                "bundle_ref": "~alice/secret-bundle",
+                "bundle_sha256": "0" * 64,
+                "concept_count": 1,
+                "reason": "tilde user bundle_ref check",
+                "created_at": "2026-06-01T00:00:00Z",
+            }
+        ),
+        encoding="utf-8",
+    )
+    gw_m1 = Gateway(env_m1["vault"], fleet_compat=True)
+    _initialize(gw_m1, capsys=capsys, client_name="codex")
+    status_m1 = _tool_ok(gw_m1, "okf_status", {}, capsys=capsys)
+    assert any(rec.get("approval_id") == "okf-tilde-user" for rec in status_m1["pending"])
+    _assert_no_leaks(
+        status_m1,
+        "alice",
+        "secret-bundle",
+        "~alice",
+        str(tmp_path),
+        str(tmp_path.resolve()),
+    )
+
+    # M2: conversation_list(since="") succeeds identically to conversations_list(since="").
+    gw_m2 = Gateway(env_m1["vault"], fleet_compat=True, app="codex")
+    list_singular = _tool_ok(gw_m2, "conversation_list", {"since": ""}, capsys=capsys)
+    list_plural = _tool_ok(gw_m2, "conversations_list", {"since": ""}, capsys=capsys)
+    list_none = _tool_ok(gw_m2, "conversation_list", {}, capsys=capsys)
+    assert list_singular == list_plural == list_none
+    assert list_singular["sessions"]
+
+    # M3: Nested path-like strings inside meta-index items are scrubbed in memory_get.
+    env_m3 = _build_populated_vault(tmp_path / "m3")
+    meta_m3_path: Path = env_m3["meta_path"]
+    meta_m3 = json.loads(meta_m3_path.read_text(encoding="utf-8"))
+    meta_m3["items"][0]["nested"] = {"abs": "/synthetic-home/secret/file"}
+    meta_m3_path.write_text(json.dumps(meta_m3), encoding="utf-8")
+
+    gw_m3 = Gateway(env_m3["vault"], fleet_compat=True)
+    got_m3 = _tool_ok(
+        gw_m3,
+        "memory_get",
+        {"path": f"memories/{env_m3['pub_id']}.md"},
+        capsys=capsys,
+    )
+    assert got_m3["id"] == env_m3["pub_id"]
+    _assert_no_leaks(
+        got_m3,
+        "secret",
+        "synthetic-home",
+        "/synthetic-home/secret/file",
+        str(tmp_path),
+        str(tmp_path.resolve()),
+    )

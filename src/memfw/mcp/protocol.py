@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+import sqlite3
 import sys
 from collections.abc import Callable
 from pathlib import Path
@@ -14,9 +15,12 @@ from memfw.mcp.schema import INSTRUCTIONS, PROTOCOL, RESOURCES, SERVER_INFO, TOO
 from memfw.mcp.tools_context import ResourceQueryError
 
 _CONCEPT_ERROR = "alias expansion skipped: a concept file is invalid"
+_INTERNAL_ERROR = "internal error (details in server log)"
 _INTERNAL_ERROR_PATTERN = re.compile(
     r"(?i)(?:traceback \(most recent|file is not a database|no such table|"
-    r"database disk image|sqlite3?\.|syntax error near|fts5:|malformed database)"
+    r"no such column|unable to open database|constraint failed|"
+    r"readonly database|database is locked|database disk image|"
+    r"sqlite3?\.|syntax error near|fts5:|malformed database)"
 )
 
 
@@ -41,10 +45,20 @@ def _client_message(message: str, root: Path) -> str:
         sys.stderr.write(f"memfw MCP: {message}\n")
         sys.stderr.flush()
     if has_internal:
-        return "internal error (details in server log)"
+        return _INTERNAL_ERROR
     if has_abs_path:
-        return _CONCEPT_ERROR if "concept" in text else "internal error (details in server log)"
+        return _CONCEPT_ERROR if "concept" in text else _INTERNAL_ERROR
     return text
+
+
+def _exception_message(exc: Exception, root: Path) -> str:
+    """Return a client-safe message for an exception caught at the protocol boundary."""
+
+    if isinstance(exc, sqlite3.Error) or _INTERNAL_ERROR_PATTERN.search(str(exc)):
+        sys.stderr.write(f"memfw MCP: {exc}\n")
+        sys.stderr.flush()
+        return _INTERNAL_ERROR
+    return _client_message(str(exc), root)[:500]
 
 
 _ABSOLUTE_PATH = re.compile(r"(?:^|[\s'\"(=:])(?:/|~/|[A-Za-z]:\\)[^\s'\"]+")
@@ -199,7 +213,7 @@ class ProtocolMixin(GatewayBase):
                 self.respond(_rpc_error(msg_id, -32602, "invalid params"))
                 return
             except Exception as exc:  # pragma: no cover - protocol boundary
-                text = _client_message(str(exc), self.root)[:500]
+                text = _exception_message(exc, self.root)
                 self.respond(_rpc_error(msg_id, -32603, text))
                 return
             if result is None:
@@ -246,7 +260,7 @@ class ProtocolMixin(GatewayBase):
                     }
                 )
             except Exception as exc:  # pragma: no cover - protocol boundary
-                text = _client_message(str(exc), self.root)[:500]
+                text = _exception_message(exc, self.root)
                 self.respond(
                     {
                         "jsonrpc": "2.0",
