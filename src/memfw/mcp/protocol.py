@@ -14,6 +14,10 @@ from memfw.mcp.schema import INSTRUCTIONS, PROTOCOL, RESOURCES, SERVER_INFO, TOO
 from memfw.mcp.tools_context import ResourceQueryError
 
 _CONCEPT_ERROR = "alias expansion skipped: a concept file is invalid"
+_INTERNAL_ERROR_PATTERN = re.compile(
+    r"(?i)(?:traceback \(most recent|file is not a database|no such table|"
+    r"database disk image|sqlite3?\.|syntax error near|fts5:|malformed database)"
+)
 
 
 def _client_message(message: str, root: Path) -> str:
@@ -22,17 +26,23 @@ def _client_message(message: str, root: Path) -> str:
     Errors raised below the gateway (the ontology loader, for one) can name
     absolute vault paths. Those never reach the client: the detail goes to
     stderr and the client gets the message with vault paths made relative,
-    or a fixed message when an absolute path would remain.
+    or a fixed message when an absolute path would remain. SQLite internal
+    errors and tracebacks are also logged to stderr and replaced with a safe
+    message.
     """
 
     text = message
     for base in {str(root.expanduser()), str(root.expanduser().resolve())}:
         if base and base != "/":
             text = text.replace(base.rstrip("/") + "/", "").replace(base, ".")
-    if text != message or _ABSOLUTE_PATH.search(text):
+    has_internal = bool(_INTERNAL_ERROR_PATTERN.search(text))
+    has_abs_path = bool(_ABSOLUTE_PATH.search(text))
+    if text != message or has_abs_path or has_internal:
         sys.stderr.write(f"memfw MCP: {message}\n")
         sys.stderr.flush()
-    if _ABSOLUTE_PATH.search(text):
+    if has_internal:
+        return "internal error (details in server log)"
+    if has_abs_path:
         return _CONCEPT_ERROR if "concept" in text else "internal error (details in server log)"
     return text
 

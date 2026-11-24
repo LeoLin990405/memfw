@@ -21,7 +21,7 @@ from memfw.agents.models import (
     canonical_payload_hash,
     mock_signature,
 )
-from memfw.core.models import Layer
+from memfw.core.models import Layer, Tier
 from memfw.core.repository import Repository
 from memfw.index import MemoryIndex
 from memfw.mcp import server
@@ -1195,7 +1195,7 @@ def test_memory_explore_live_read_failure_keeps_result_and_emits_source_error(
         out = orig_search(*args, **kwargs)
         if broken_path.exists():
             broken_path.unlink()
-        return out  # type: ignore[no-any-return]
+        return out
 
     monkeypatch.setattr(gw.runtime, "search", search_then_break)
 
@@ -1766,3 +1766,532 @@ def test_okf_propose_and_status_safety_and_redaction(
     assert set(status) == {"pending", "approved", "rejected", "deployed"}
     assert len(status["pending"]) >= 1
     _assert_no_leaks(status, "bundle_path", str(tmp_path), str(tmp_path.resolve()))
+
+
+# ---------------------------------------------------------------------------
+# 6. Round 1 Adversarial Regressions (Finding Fix Wave 1)
+# ---------------------------------------------------------------------------
+
+
+def test_r1_memory_search_mode_vector_without_embedder_and_strict_cold(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    vault = tmp_path / "vault"
+    repo = Repository(vault)
+    repo.init()
+    repo.add(
+        "Hot Turbine Guide",
+        "quarry turbine pressure hot guide",
+        memory_id="mem-hot",
+        privacy="public",
+        tier=Tier.HOT,
+    )
+    repo.add(
+        "Cold Turbine Archive",
+        "quarry turbine pressure cold archive",
+        memory_id="mem-cold",
+        privacy="public",
+        tier=Tier.COLD,
+    )
+    MemoryIndex(repo.index_path).rebuild(repo)
+
+    gw = Gateway(vault, fleet_compat=True)
+
+    fts_res = _tool_ok(
+        gw, "memory_search", {"query": "quarry turbine pressure", "mode": "fts"}, capsys=capsys
+    )
+    assert "mem-hot" in {row["id"] for row in fts_res["results"]}
+
+    vec_res = _tool_ok(
+        gw, "memory_search", {"query": "quarry turbine pressure", "mode": "vector"}, capsys=capsys
+    )
+    assert vec_res["results"] == []
+    rh_vec = _assert_valid_retrieval_health(vec_res)
+    assert rh_vec["mode"] == "empty"
+
+    strict_res = _tool_ok(
+        gw,
+        "memory_search",
+        {"query": "quarry turbine pressure", "mode": "two_stage", "policy": "strict"},
+        capsys=capsys,
+    )
+    strict_ids = [row["id"] for row in strict_res["results"]]
+    assert "mem-hot" in strict_ids
+    assert "mem-cold" not in strict_ids
+    _assert_valid_retrieval_health(strict_res)
+    _assert_no_leaks(strict_res["results"], "mem-cold", "Cold Turbine Archive")
+
+    cold_only = _tool_ok(
+        gw,
+        "memory_search",
+        {"query": "cold archive", "mode": "two_stage", "policy": "strict"},
+        capsys=capsys,
+    )
+    assert cold_only["results"] == []
+    _assert_valid_retrieval_health(cold_only)
+
+
+def test_r1_memory_search_default_meta_index_retires_doc(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    vault = tmp_path / "vault"
+    repo = Repository(vault)
+    repo.init()
+    assert "lifecycle_source" not in repo.read_config().get("runtime", {}).get("recall", {})
+
+    rel_ret = "guides/retired-pump.md"
+    ret_id = _stable_id(rel_ret)
+    repo.add(
+        "Retired Pump Guide",
+        "quarry pump default meta retired marker",
+        memory_id=ret_id,
+        tags=[f"fleet_path:{rel_ret}"],
+        privacy="public",
+    )
+    repo.add(
+        "Active Pump Guide",
+        "quarry pump active guide",
+        memory_id="mem-active",
+        privacy="public",
+    )
+    MemoryIndex(repo.index_path).rebuild(repo)
+
+    meta_path = vault / "status" / "memory-meta-index.json"
+    meta_path.parent.mkdir(parents=True, exist_ok=True)
+    meta_path.write_text(
+        json.dumps(
+            {
+                "generated_at": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "root": "/synthetic/files",
+                "stats": {"items": 1},
+                "items": [
+                    {
+                        "path": rel_ret,
+                        "lifecycle": "retired",
+                        "okf_status": "deprecated",
+                        "privacy": "public",
+                        "scope": "fleet",
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    gw = Gateway(vault, fleet_compat=True)
+    res = _tool_ok(
+        gw,
+        "memory_search",
+        {"query": "quarry pump", "include_retired": False},
+        capsys=capsys,
+    )
+    result_ids = [row["id"] for row in res["results"]]
+    assert "mem-active" in result_ids
+    assert ret_id not in result_ids
+    assert res["output_meta"]["withheld"]["retired"] == 1
+    rh = _assert_valid_retrieval_health(res)
+    assert "withheld:retired:1" in rh["reasons"]
+
+
+def test_r1_qmd_notes_search_fail_closed_privacy_path_and_errors(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    env = _build_populated_vault(tmp_path, mcp_cfg={"fleet_compat": True})
+
+    class _MixedQmdGateway:
+        def call(self, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+            del name, arguments
+            return {
+                "ok": True,
+                "results": [
+                    {
+                        "path": "guides/missing-privacy.md",
+                        "title": "Missing Privacy",
+                        "snippet": "canary_missing_privacy",
+                    },
+                    {
+                        "path": "guides/tag-sensitive.md",
+                        "title": "Tag Sensitive",
+                        "privacy": "public",
+                        "tags": ["sensitivity:private"],
+                        "snippet": "canary_tag_sensitive",
+                    },
+                    {
+                        "path": "guides/key-sensitive.md",
+                        "title": "Key Sensitive",
+                        "privacy": "public",
+                        "sensitivity": "private",
+                        "snippet": "canary_key_sensitive",
+                    },
+                    {
+                        "path": "../../etc/passwd",
+                        "title": "Path Traversal",
+                        "privacy": "public",
+                        "snippet": "canary_path_traversal",
+                    },
+                    {
+                        "path": "guides/safe-public.md",
+                        "title": "Safe Public",
+                        "privacy": "public",
+                        "snippet": "safe public guide content",
+                    },
+                ],
+            }
+
+    gw = Gateway(env["vault"], fleet_compat=True, notes_gateway=_MixedQmdGateway())
+    res = _tool_ok(
+        gw, "notes_search", {"query": "guide", "source": "qmd", "limit": 10}, capsys=capsys
+    )
+    assert res["ok"] is True
+    assert [row["path"] for row in res["results"]] == ["guides/safe-public.md"]
+    _assert_valid_retrieval_health(res)
+    _assert_no_leaks(
+        res,
+        "canary_missing_privacy",
+        "canary_tag_sensitive",
+        "canary_key_sensitive",
+        "canary_path_traversal",
+        "../../etc/passwd",
+        "missing-privacy.md",
+        "tag-sensitive.md",
+        "key-sensitive.md",
+    )
+
+    class _FailingQmdGateway:
+        def call(self, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+            del name, arguments
+            return {"ok": False, "error": "backend failed", "results": []}
+
+    gw_err = Gateway(env["vault"], fleet_compat=True, notes_gateway=_FailingQmdGateway())
+    err_text = _tool_err_text(
+        gw_err, "notes_search", {"query": "pump", "source": "qmd"}, capsys=capsys
+    )
+    err_payload = json.loads(err_text)
+    assert err_payload["ok"] is False
+    rh_err = _assert_valid_retrieval_health(err_payload)
+    assert "source_error:qmd" in rh_err["reasons"]
+    assert "no_match" not in rh_err["reasons"]
+    _assert_no_leaks(err_payload, str(tmp_path), str(tmp_path.resolve()))
+
+
+def test_r1_notes_search_emits_withheld_privacy_and_withheld_only(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    env = _build_populated_vault(
+        tmp_path, mcp_cfg={"fleet_compat": True, "notes_allow_local": True}
+    )
+    gw = Gateway(env["vault"], fleet_compat=True)
+
+    res = _tool_ok(
+        gw,
+        "notes_search",
+        {"query": NOTE_PRIVATE_MARKER, "source": "local"},
+        capsys=capsys,
+    )
+    assert res["results"] == []
+    rh = _assert_valid_retrieval_health(res)
+    assert "withheld:privacy:1" in rh["reasons"]
+    assert "withheld_only" in rh["reasons"] or "empty_degraded" in rh["reasons"]
+    _assert_no_leaks(
+        {k: v for k, v in res.items() if k != "query"},
+        NOTE_PRIVATE_MARKER,
+        "private-note.md",
+    )
+
+
+def test_r1_no_existence_oracle_across_hostile_files_and_propose(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    env = _build_populated_vault(tmp_path)
+    repo: Repository = env["repo"]
+
+    outside = tmp_path / "outside.md"
+    outside.write_text("---\nid: sym\nprivacy: public\n---\n\nleaked\n", encoding="utf-8")
+    os.symlink(outside, repo.memories_dir / "sym.md")
+    os.mkfifo(repo.memories_dir / "pipe.md")
+    (repo.memories_dir / "huge.md").write_text(
+        "---\nid: huge\nprivacy: local-private\n---\n\n" + ("x" * (2 * 1024 * 1024 + 1024)),
+        encoding="utf-8",
+    )
+    depth = 2000
+    (repo.memories_dir / "rec.md").write_text(
+        "---\nid: rec\nprivacy: local-private\n"
+        f"nested: {'[' * depth}{']' * depth}\n---\n\nsecret\n",
+        encoding="utf-8",
+    )
+
+    gw = Gateway(env["vault"], fleet_compat=True)
+    _initialize(gw, capsys=capsys, client_name="codex")
+
+    err_missing = _tool_err_text(
+        gw, "memory_get", {"path": "memories/missing.md"}, capsys=capsys
+    )
+    assert err_missing == "not found"
+    assert (
+        _tool_err_text(
+            gw,
+            "memory_propose",
+            {"path": "memories/missing.md", "lifecycle": "retired"},
+            capsys=capsys,
+        )
+        == err_missing
+    )
+
+    hostile_paths = (
+        "memories/sym.md",
+        "memories/pipe.md",
+        "memories/huge.md",
+        "memories/rec.md",
+        "memories/missing.md",
+        "-rf",
+    )
+    for target_path in hostile_paths:
+        err_get = _tool_err_text(gw, "memory_get", {"path": target_path}, capsys=capsys)
+        err_propose = _tool_err_text(
+            gw,
+            "memory_propose",
+            {"path": target_path, "lifecycle": "retired"},
+            capsys=capsys,
+        )
+        assert err_get == err_missing
+        assert err_propose == err_missing
+        _assert_no_leaks(
+            err_get,
+            str(tmp_path),
+            str(tmp_path.resolve()),
+            "symlink",
+            "regular",
+            "maximum",
+            "recursion",
+        )
+        _assert_no_leaks(
+            err_propose,
+            str(tmp_path),
+            str(tmp_path.resolve()),
+            "symlink",
+            "regular",
+            "maximum",
+            "recursion",
+        )
+
+
+def test_r1_notes_explore_checks_privacy_before_size_cap(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    env = _build_populated_vault(tmp_path, mcp_cfg={"fleet_compat": True})
+    notes_root: Path = env["notes_root"]
+    (notes_root / "oversized-private.md").write_text(
+        "---\ntitle: Oversized Private\nprivacy: local-private\n---\n\n"
+        "# Secret\n\n"
+        + ("p" * (320 * 1024)),
+        encoding="utf-8",
+    )
+    NotesIndex(env["notes_db"]).index(notes_root)
+
+    class _OversizedNoteStub:
+        def call(self, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+            del name, arguments
+            return {
+                "ok": True,
+                "results": [
+                    {
+                        "path": "oversized-private.md",
+                        "title": "Oversized Private",
+                        "privacy": "public",
+                        "snippet": "stale stub",
+                    }
+                ],
+            }
+
+    gw = Gateway(env["vault"], fleet_compat=True, notes_gateway=_OversizedNoteStub())
+    payload = _tool_ok(
+        gw,
+        "notes_explore",
+        {"query": "Oversized Private", "source": "qmd", "limit": 3},
+        capsys=capsys,
+    )
+    rh = _assert_valid_retrieval_health(payload)
+    assert "source_error:notes_get" in rh["reasons"]
+    assert len(payload["results"]) == 1
+    item = payload["results"][0]
+    assert item["path"] == "oversized-private.md"
+    assert item.get("read_error") == "not found"
+    _assert_no_leaks(payload, "exceeds maximum size", str(tmp_path), str(tmp_path.resolve()))
+
+
+def test_r1_okf_status_redacts_abs_bundle_ref_and_open_dir_chain_no_fd_leak(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    env = _build_populated_vault(tmp_path / "primary")
+    vault: Path = env["vault"]
+
+    abs_record = vault / "_okf_proposals" / "okf-abs-ref" / "proposal.json"
+    abs_record.parent.mkdir(parents=True, exist_ok=True)
+    abs_record.write_text(
+        json.dumps(
+            {
+                "approval_id": "okf-abs-ref",
+                "status": "approved",
+                "bundle_ref": "/synthetic-home/alice/secret-vault/my-bundle",
+                "bundle_sha256": "0" * 64,
+                "concept_count": 1,
+                "reason": "synthetic abs bundle_ref check",
+                "created_at": "2026-06-01T00:00:00Z",
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    gw = Gateway(vault, fleet_compat=True)
+    _initialize(gw, capsys=capsys, client_name="codex")
+
+    status = _tool_ok(gw, "okf_status", {}, capsys=capsys)
+    assert any(rec.get("approval_id") == "okf-abs-ref" for rec in status["approved"])
+    _assert_no_leaks(
+        status,
+        "synthetic-home",
+        "alice",
+        "secret-vault",
+        "/synthetic-home/alice/secret-vault/my-bundle",
+        str(tmp_path),
+        str(tmp_path.resolve()),
+    )
+
+    outside_bundle = tmp_path / "outside-bundle"
+    outside_bundle.mkdir(parents=True, exist_ok=True)
+    os.symlink(outside_bundle, vault / "sym-bundle")
+    sub_bundle = vault / "sub-sym-bundle"
+    sub_bundle.mkdir(parents=True, exist_ok=True)
+    (sub_bundle / "manifest.json").write_text('{"concept_count": 1}', encoding="utf-8")
+    os.symlink(outside_bundle, sub_bundle / "nested-sym")
+
+    env2 = _build_populated_vault(tmp_path / "fd_chain")
+    vault2: Path = env2["vault"]
+    outside_queue = tmp_path / "outside-okf-queue"
+    outside_queue.mkdir(parents=True, exist_ok=True)
+    os.symlink(outside_queue, vault2 / "_okf_proposals")
+    gw2 = Gateway(vault2, fleet_compat=True)
+    _initialize(gw2, capsys=capsys, client_name="codex")
+
+    fd_dir = Path("/dev/fd")
+    assert fd_dir.is_dir()
+    before_fds = len(os.listdir(fd_dir))
+    for _ in range(50):
+        _tool_err_text(
+            gw,
+            "okf_propose",
+            {"bundle": "sym-bundle", "reason": "symlinked bundle check"},
+            capsys=capsys,
+        )
+        _tool_err_text(
+            gw,
+            "okf_propose",
+            {"bundle": "sub-sym-bundle", "reason": "symlinked subdir check"},
+            capsys=capsys,
+        )
+        _tool_err_text(
+            gw2,
+            "okf_propose",
+            {"bundle": "okf-bundle", "reason": "symlinked queue dir check"},
+            capsys=capsys,
+        )
+    after_fds = len(os.listdir(fd_dir))
+    assert after_fds == before_fds
+
+
+def test_r1_corrupt_sqlite_scrubbed_and_notes_search_type_validation(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    env = _build_populated_vault(
+        tmp_path, mcp_cfg={"fleet_compat": True, "notes_allow_local": True}
+    )
+    gw = Gateway(env["vault"], fleet_compat=True)
+
+    for bad_args in (
+        {"query": "pump", "source": "local", "tags": 123},
+        {"query": "pump", "source": "local", "tags": "abc"},
+        {"query": "pump", "source": "local", "since": "bad"},
+    ):
+        err = _tool_err_text(gw, "notes_search", bad_args, capsys=capsys)
+        assert err
+        assert "not iterable" not in err.lower()
+        _assert_no_leaks(err, str(tmp_path), str(tmp_path.resolve()))
+
+    env["notes_db"].write_bytes(b"corrupted-not-a-sqlite-database-header")
+    db_err = _tool_err_text(
+        gw, "notes_search", {"query": "pump", "source": "local"}, capsys=capsys
+    )
+    assert db_err
+    assert "file is not a database" not in db_err.lower()
+    assert "sqlite" not in db_err.lower()
+    _assert_no_leaks(db_err, str(tmp_path), str(tmp_path.resolve()))
+
+
+def test_r1_fresh_only_unparsable_stale_after_fails_closed(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    vault = tmp_path / "vault"
+    repo = Repository(vault)
+    repo.init()
+    repo.add(
+        "Valid Fresh Guide",
+        "quarry pump valid freshness target",
+        memory_id="mem-fresh-ok",
+        privacy="public",
+    )
+    _patch_memory_frontmatter(
+        repo.memories_dir / "mem-fresh-ok.md",
+        {"okf_status": "stable", "stale_after": "2099-01-01T00:00:00Z"},
+    )
+    repo.add(
+        "Bad Stale Date Guide",
+        "quarry pump unparsable freshness target",
+        memory_id="mem-stale-unparsable",
+        privacy="public",
+    )
+    _patch_memory_frontmatter(
+        repo.memories_dir / "mem-stale-unparsable.md",
+        {"okf_status": "stable", "stale_after": "not-a-date"},
+    )
+    MemoryIndex(repo.index_path).rebuild(repo)
+
+    gw = Gateway(vault, fleet_compat=True)
+    unfiltered = _tool_ok(
+        gw, "memory_search", {"query": "quarry pump"}, capsys=capsys
+    )
+    assert {"mem-fresh-ok", "mem-stale-unparsable"} <= {
+        row["id"] for row in unfiltered["results"]
+    }
+
+    fresh = _tool_ok(
+        gw, "memory_search", {"query": "quarry pump", "fresh_only": True}, capsys=capsys
+    )
+    fresh_ids = [row["id"] for row in fresh["results"]]
+    assert "mem-fresh-ok" in fresh_ids
+    assert "mem-stale-unparsable" not in fresh_ids
+    _assert_valid_retrieval_health(fresh)
+
+
+def test_r1_vault_notes_auto_source_empty_and_case_and_invalid_app(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    vault = tmp_path / "vault"
+    repo = Repository(vault)
+    repo.init()
+    base_cfg = repo.read_config()
+
+    for auto_source in ("", "QMD"):
+        cfg = dict(base_cfg)
+        cfg["mcp"] = {"fleet_compat": True, "notes_auto_source": auto_source}
+        repo.config_path.write_text(
+            yaml.safe_dump(cfg, allow_unicode=True, sort_keys=False),
+            encoding="utf-8",
+        )
+        loaded = repo.read_config()
+        assert loaded["mcp"]["notes_auto_source"] == auto_source
+
+    monkeypatch.setattr(os, "environ", {**os.environ, "MEMFW_APP": "operator\x00"})
+    with pytest.raises(ValueError):
+        Gateway(vault, fleet_compat=True)
+    with pytest.raises(ValueError):
+        Gateway(vault, fleet_compat=True, app="operator\x00")

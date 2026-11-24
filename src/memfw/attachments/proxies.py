@@ -140,10 +140,12 @@ def validate_proxy_config(raw: dict[str, Any]) -> None:
                 raise IntegrityError(f"mcp.{key} must be true or false")
         if "notes_auto_source" in section:
             auto_source = section["notes_auto_source"]
-            if auto_source is not None and (
-                not isinstance(auto_source, str) or auto_source not in NOTES_AUTO_SOURCES
-            ):
-                raise IntegrityError("mcp.notes_auto_source must be memfw, qmd or local")
+            if auto_source is not None:
+                if not isinstance(auto_source, str):
+                    raise IntegrityError("mcp.notes_auto_source must be memfw, qmd or local")
+                normalized = auto_source.strip().lower()
+                if normalized and normalized not in NOTES_AUTO_SOURCES:
+                    raise IntegrityError("mcp.notes_auto_source must be memfw, qmd or local")
 
     value = raw.get(PROXY_MAX_BYTES_KEY)
     if PROXY_MAX_BYTES_KEY in raw and (

@@ -54,11 +54,7 @@ from memfw.mcp.tools_dream import (
     DREAM_STAGE_INTERVAL_SECONDS,
     DreamTools,
 )
-from memfw.mcp.tools_fleet_compat import (
-    FleetCompatTools,
-    compat_clearance_is_valid,
-    resolve_fleet_compat,
-)
+from memfw.mcp.tools_fleet_compat import FleetCompatTools
 from memfw.mcp.tools_history import HistoryTools
 from memfw.mcp.tools_memory import MemoryTools
 from memfw.mcp.tools_search import (
@@ -71,6 +67,7 @@ from memfw.mcp.tools_search import (
 )
 from memfw.mcp.tools_usage import UsageTools
 from memfw.ports.privacy import clearance_is_valid
+from memfw.runtime.fleet_compat import compat_clearance_is_valid, resolve_fleet_compat
 
 # Names that lived here before the A4a split stay importable from this module.
 # They are read-only re-exports: the code reads each name from its defining module
@@ -333,7 +330,9 @@ def main(argv: list[str] | None = None) -> int:
             parser.error("MEMFW_MCP_CLEARANCE must list only public, shared, fleet, local-private")
     elif not clearance_is_valid(raw_clearance):
         parser.error("MEMFW_MCP_CLEARANCE must list only public, shared, local-private")
-    return serve(Path(str(root)), app=args.app, fleet_compat=compat_explicit)
+    if args.fleet_compat:
+        return serve(Path(str(root)), app=args.app, fleet_compat=True)
+    return serve(Path(str(root)), app=args.app)
 
 
 if __name__ == "__main__":

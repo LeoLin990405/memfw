@@ -38,7 +38,11 @@ class GatewayBase:
         notes_gateway: Any = None,
     ) -> None:
         self.root = Path(root).expanduser()
-        from memfw.mcp.tools_fleet_compat import parse_compat_clearance, resolve_fleet_compat
+        from memfw.runtime.fleet_compat import (
+            parse_compat_clearance,
+            resolve_fleet_compat,
+            validate_compat_app_name,
+        )
 
         self._fleet_compat = resolve_fleet_compat(fleet_compat, self.root)
         self._notes_gateway = notes_gateway
@@ -60,11 +64,7 @@ class GatewayBase:
             app=app,
             clearance=effective_clearance,
         )
-        if self._fleet_compat and (
-            settings.app.strip().lower() == "operator" or settings.app.strip().startswith("-")
-        ):
-            raise ValueError("'operator' and dash-prefixed names are rejected for caller app")
-        self.app = settings.app
+        self.app = validate_compat_app_name(settings.app) if self._fleet_compat else settings.app
         # The composition root owns the recall wiring and the index check: one
         # Runtime per Gateway, one InflightRegistry per Runtime. Every
         # ``mode=two_stage`` call shares it, so a hung provider holds at most
