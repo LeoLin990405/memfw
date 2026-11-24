@@ -27,7 +27,7 @@ from typing import Any, Final
 from urllib.parse import quote
 
 from memfw.fallback import forced
-from memfw.ports.fts import fts_safe_tokens, sanitize_fts_query
+from memfw.ports.fts import coerce_safe_fts_expr, fts_safe_tokens, sanitize_fts_query
 
 SIMPLE_VERSION: Final[str] = "0.7.1"
 ENV_SIMPLE_PATH: Final[str] = "MEMFW_SIMPLE_PATH"
@@ -639,18 +639,10 @@ def _simple_term_exprs(
                 and expr == " AND ".join(f'"{ch}"' for ch in clean)
             ):
                 expr = f'"{clean}"'
-            elif (
-                '"' not in expr
-                and "(" not in expr
-                and ")" not in expr
-                and " AND " not in expr
-                and " OR " not in expr
-            ):
-                safe = sanitize_fts_query(expr)
-                if safe is None:
-                    continue
-                expr = safe
-            exprs.append(expr)
+            safe_expr = coerce_safe_fts_expr(expr, clean)
+            if safe_expr is None:
+                continue
+            exprs.append(safe_expr)
     return exprs
 
 

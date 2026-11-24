@@ -20,6 +20,7 @@ from ._ports import (
     Candidate,
     ProviderUnavailable,
     RecallBudget,
+    coerce_safe_fts_expr,
     forced,
     fts_safe_tokens,
     sanitize_fts_query,
@@ -230,8 +231,16 @@ def _exec_memory_fts(
 def _and_then_or(connection: sqlite3.Connection, query: str, limit: int) -> list[str]:
     """Quoted AND first. An empty AND with more than one term falls through to OR."""
 
-    terms = [term for term in _fallback_terms(query) if fts_safe_tokens(term)]
-    quoted = ['"' + term.replace('"', '""') + '"' for term in terms]
+    seen: set[str] = set()
+    quoted: list[str] = []
+    for token in _jieba_tokens(query):
+        key = token.casefold()
+        if len(token) < 2 or key in seen or not fts_safe_tokens(token):
+            continue
+        seen.add(key)
+        quoted.append('"' + token.replace('"', '""') + '"')
+        if len(quoted) == 16:
+            break
     if not quoted:
         return []
     found = _exec_memory_fts(connection, " AND ".join(quoted), limit)
@@ -321,19 +330,13 @@ class SimpleFtsProvider:
             and _has_cjk(query)
         ):
             ids = _and_then_or(self.connection, query, limit)
-        elif self.tokenizer == "simple" and not reason:
-            try:
-                ids = _exec_memory_fts(self.connection, prepared, limit)
-            except ProviderUnavailable:
-                ids = search_memory_fts(self.connection, query, limit)
         else:
-            try:
-                ids = search_memory_fts(self.connection, prepared, limit)
-            except ProviderUnavailable:
-                if reason and not _has_cjk(query):
-                    ids = search_memory_fts(self.connection, query, limit)
-                else:
-                    raise
+            match_expr = coerce_safe_fts_expr(prepared, cleaned_query)
+            ids = (
+                _exec_memory_fts(self.connection, match_expr, limit)
+                if match_expr is not None
+                else []
+            )
         return [
             Candidate(
                 ref=memory_id,

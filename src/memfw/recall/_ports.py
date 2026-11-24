@@ -18,6 +18,9 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING or "." in (__package__ or ""):
     from ..ports.fallback import forced as forced
     from ..ports.fts import (
+        coerce_safe_fts_expr as coerce_safe_fts_expr,
+    )
+    from ..ports.fts import (
         fts_safe_tokens as fts_safe_tokens,
     )
     from ..ports.fts import (
@@ -56,6 +59,9 @@ if TYPE_CHECKING or "." in (__package__ or ""):
     )
 else:  # the standalone memfw-recall wheel (packages/memfw-recall)
     from memfw_ports.fallback import forced as forced
+    from memfw_ports.fts import (
+        coerce_safe_fts_expr as coerce_safe_fts_expr,
+    )
     from memfw_ports.fts import (
         fts_safe_tokens as fts_safe_tokens,
     )

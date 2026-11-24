@@ -658,3 +658,180 @@ def test_already_sanitized_entry_points_retrieve_gold_with_punct(tmp_path: Path)
     assert [row[0] for row in _search_connection(mconn, "BM25 算法？", "unicode61", 10)] == ["m1"]
     assert _search_connection(mconn, "???", "unicode61", 10) == []
     mconn.close()
+
+
+# ---------------------------------------------------------------------------
+# 6. Adversarial review round-2 hardening: boolean expression grammar & bypasses
+# ---------------------------------------------------------------------------
+
+
+def test_shared_fts_boolean_expr_validator_and_coercion() -> None:
+    from memfw.ports.fts import coerce_safe_fts_expr, is_valid_fts_boolean_expr
+
+    for valid in (
+        '"a"',
+        '"a" "b"',
+        '"a""b"',
+        '("a" OR "b") AND "c"',
+        '("a")AND("b")',
+        '("木牌" OR "mupai") AND ("潮汐" OR "chaoxi")',
+    ):
+        assert is_valid_fts_boolean_expr(valid), valid
+        assert coerce_safe_fts_expr(valid, "fallback") == valid
+
+    for invalid in (
+        "",
+        "()",
+        '""',
+        "foo OR bar",
+        "foo AND baz NOT bar",
+        "river NOT sketch",
+        "river OR sketch",
+        "river AND sketch",
+        "col:river AND sketch",
+        'NOT "sketch"',
+        '"river" NOT "sketch"',
+        'text:"river"',
+        '((river',
+        'river"sketch',
+        '"river" OR col:bad',
+        '("a")("b")',
+        '("a") ("b")',
+        '"a" ("b")',
+        '("a") "b"',
+        '"a"*',
+        '"a" AND',
+        '"a\x00b"',
+        '("a" OR)',
+    ):
+        assert not is_valid_fts_boolean_expr(invalid), invalid
+        assert coerce_safe_fts_expr(invalid, "safe fallback") == '"safe" "fallback"'
+
+
+def test_recall_simple_passthrough_blocks_unquoted_operator_and_col_bypass() -> None:
+    conn = sqlite3.connect(":memory:", check_same_thread=False)
+    provider = SimpleFtsProvider(conn, loader=_refuse_simple, segment=lambda text: text)
+    provider.index("doc_only_river", "river entry without sketch")
+    provider.index("doc_river_not", "river NOT sketch literal entry")
+    provider.index("doc_river_or", "river OR sketch literal entry")
+    provider.index("doc_river_and", "river AND sketch literal entry")
+    provider.index("doc_unrelated", "unrelated entry body")
+    provider.tokenizer = "simple"
+    provider.tokenizer_reason = ""
+
+    def search_ids(q: str) -> list[str]:
+        rows = provider.search(q, limit=10, budget=RecallBudget(), tenant="", as_of=None)
+        return [r.ref for r in rows]
+
+    # Operators NOT/OR/AND must match literally, NOT act as FTS5 boolean operators
+    assert search_ids("river NOT sketch") == ["doc_river_not"]
+    assert search_ids("river OR sketch") == ["doc_river_or"]
+    assert search_ids("river AND sketch") == ["doc_river_and"]
+
+    # Column filter emitted by a compromised/careless segment callback must be coerced away
+    provider.segment = lambda _text: "body:unrelated"
+    rows = provider.search("river?", limit=10, budget=RecallBudget(), tenant="", as_of=None)
+    assert "doc_unrelated" not in [r.ref for r in rows]
+    assert "doc_only_river" in [r.ref for r in rows]
+    conn.close()
+
+
+def test_recall_unicode61_preserves_structured_segmenter_and_symbol_heavy_cjk() -> None:
+    conn = sqlite3.connect(":memory:", check_same_thread=False)
+    # 1. Valid structured segmenter output on unicode61 connection must still work cleanly
+    structured = SimpleFtsProvider(
+        conn,
+        loader=_refuse_simple,
+        segment=lambda _text: '("木牌" OR "mupai") AND ("潮汐" OR "chaoxi")',
+    )
+    structured.index("dock", "城北渡口把潮汐表钉在木牌上")
+    structured.index("other", "南门木牌写着停航")
+    assert structured.tokenizer == "unicode61"
+    rows = structured.search(
+        "木牌潮汐？", limit=10, budget=RecallBudget(), tenant="", as_of=None
+    )
+    assert [r.ref for r in rows] == ["dock"]
+
+    # 2. Falling back to jieba _and_then_or after 16+ symbol runs must keep CJK terms
+    structured.segment = lambda _text: ""
+    symbol_prefix = " ".join("#" * count for count in range(2, 20))
+    fb_rows = structured.search(
+        f"{symbol_prefix} 潮汐", limit=10, budget=RecallBudget(), tenant="", as_of=None
+    )
+    assert [r.ref for r in fb_rows] == ["dock"]
+    conn.close()
+
+
+def test_history_simple_fts_blocks_operator_and_pathological_udf_bypass(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from memfw.history.simple_fts import _simple_term_exprs
+
+    monkeypatch.delenv("MEMFW_FORCE_FALLBACK", raising=False)
+    monkeypatch.setattr("memfw.history.simple_fts.FTS5_TOKENIZER", "unicode61")
+
+    db_path = tmp_path / "conversations.sqlite"
+    store_conn = sqlite3.connect(db_path)
+    store_conn.row_factory = sqlite3.Row
+    store_conn.execute(
+        "CREATE TABLE conversation_turns ("
+        "agent TEXT, session_id TEXT, offset INTEGER, turn INTEGER, role TEXT, ts TEXT, "
+        "text TEXT, tool_calls TEXT, withheld INTEGER DEFAULT 0)"
+    )
+    store_conn.execute(
+        "INSERT INTO conversation_turns VALUES "
+        "('gemini', 's_only_foo', 0, 1, 'user', '2026-11-23T00:00:00Z', '算法 foo', NULL, 0)"
+    )
+    store_conn.execute(
+        "INSERT INTO conversation_turns VALUES "
+        "('gemini', 's_foo_baz', 1, 2, 'user', '2026-11-23T00:01:00Z', '算法 foo baz', NULL, 0)"
+    )
+    store_conn.execute(
+        "INSERT INTO conversation_turns VALUES ('gemini', 's_literal_ops', 2, 3, 'user', "
+        "'2026-11-23T00:02:00Z', '算法 foo OR bar AND baz NOT', NULL, 0)"
+    )
+    store_conn.commit()
+
+    def _passthrough_loader(c: sqlite3.Connection) -> None:
+        c.create_function("simple_query", 1, lambda q: str(q))
+
+    def _search_sessions(query: str) -> list[str]:
+        plan = plan_conversation_query(query, path="", loader=_passthrough_loader)
+        rows = search_with_simple_fts(
+            db_path,
+            store_conn,
+            plan,
+            where_scope="agent = ?",
+            scope_params=("gemini",),
+            since_clause=None,
+            since_value=None,
+            ts_key_fn=lambda ts: ts,
+            limit=10,
+            offset=0,
+            simple_path="",
+            simple_loader=_passthrough_loader,
+        )
+        assert rows is not None
+        return [str(r["session_id"]) for r in rows]
+
+    # foo:OR:bar & foo:AND:baz:NOT:bar must match literal tokens, NOT execute OR/NOT operators
+    assert _search_sessions("算法 foo:OR:bar") == ["s_literal_ops"]
+    assert _search_sessions("算法 foo:AND:baz:NOT:bar") == ["s_literal_ops"]
+
+    # Direct _simple_term_exprs check against pathological UDF outputs
+    probe_conn = sqlite3.connect(":memory:")
+    for bad_udf_output in (
+        "col:river AND sketch",
+        'NOT "sketch"',
+        '"river" NOT "sketch"',
+        'text:"river"',
+        "((river",
+        'river"sketch',
+        '"river" OR col:bad',
+    ):
+        probe_conn.create_function(
+            "simple_query", 1, lambda _q, out=bad_udf_output: out
+        )
+        assert _simple_term_exprs(probe_conn, ["river"]) == ['"river"']
+    probe_conn.close()
+    store_conn.close()
