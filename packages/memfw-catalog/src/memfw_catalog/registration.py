@@ -11,7 +11,8 @@ from pathlib import Path
 
 from memfw_catalog_contract import authority_content_head_from_hashes
 
-from .store import create_schema
+from .placement import placement_enabled, placement_summary
+from .store import _open_readonly, create_schema
 
 _STATUSES = frozenset({"ok", "stale", "failed"})
 _AUTHORITY_META_KEYS = (
@@ -201,10 +202,24 @@ def projection_health(database: str | os.PathLike[str]) -> list[dict[str, object
     ]
 
 
-def retrieval_health(database: str | os.PathLike[str]) -> list[dict[str, object]]:
-    """The retrieval-health view: currency, model fingerprint and build counts."""
+def retrieval_health(
+    database: str | os.PathLike[str], *, include_placement: bool = True
+) -> list[dict[str, object]]:
+    """The retrieval-health view, with placement only on direct shadow reports."""
 
-    return projection_health(database)
+    rows = projection_health(database)
+    if not include_placement or not placement_enabled():
+        return rows
+    shadow = next((row for row in rows if row["name"] == "shadow"), None)
+    if shadow is None:
+        return rows
+    connection = _open_readonly(database)
+    try:
+        summary = placement_summary(connection)
+    finally:
+        connection.close()
+    shadow["placement"] = summary
+    return rows
 
 
 def configured_catalog_database() -> Path | None:
