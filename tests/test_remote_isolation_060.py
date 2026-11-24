@@ -828,7 +828,7 @@ def test_explicit_null_metadata_fields_do_not_bypass_via_fallback(tmp_path: Path
         rows=[{"file": "notes/ok.md", "score": 0.9, "privacy": "public"}],
         init_extra={"embedder": None},
     ) as qmd_emb:
-        p_emb = memfw_adapter_remote.factory(
+        p_emb_search_first = memfw_adapter_remote.factory(
             {
                 "backend": "qmd-http",
                 "transport": "ssh-tunnel",
@@ -838,9 +838,14 @@ def test_explicit_null_metadata_fields_do_not_bypass_via_fallback(tmp_path: Path
             }
         )
         try:
-            assert p_emb.available() == Availability.missing("embedder_mismatch")
+            with pytest.raises(ProviderUnavailable) as exc_qmd_search:
+                p_emb_search_first.search(
+                    "hello", limit=10, budget=RecallBudget(), tenant="", as_of=None
+                )
+            assert exc_qmd_search.value.code == "embedder_mismatch"
+            assert p_emb_search_first.available() == Availability.missing("embedder_mismatch")
         finally:
-            p_emb.close()
+            p_emb_search_first.close()
 
     ssh_bin = _write_fake_ssh(
         tmp_path,
@@ -867,3 +872,70 @@ def test_explicit_null_metadata_fields_do_not_bypass_via_fallback(tmp_path: Path
             "hello", limit=10, budget=RecallBudget(timeout_seconds=5.0), tenant="", as_of=None
         )
     assert exc_ssh.value.code == "embedder_mismatch"
+
+
+@pytest.mark.parametrize(
+    "bad_uri",
+    [
+        "memfw:://fleet-memory/a.md",
+        "qmd:://fleet-memory/a.md",
+        "qmd:memfw:fleet-memory/a.md",
+        "memfw:file:fleet-memory/a.md",
+        "memfw:https:fleet-memory/a.md",
+        "qmd: //fleet-memory:8080/a.md",
+        "memfw: //host.ts.net/fleet-memory/a.md",
+        "a:b:c:d:https://host.ts.net/fleet-memory/a.md",
+        "https://user:fleet-memory@host.ts.net/safe/a.md",
+        ("a:" * 20) + "safe/a.md",
+    ],
+)
+def test_nested_scheme_userinfo_password_and_deep_uris_dropped(bad_uri: str) -> None:
+    import memfw_adapter_remote
+
+    emb = _WordsEmbedder()
+    rows = [
+        {"id": "m-bad-uri", "score": 0.99, "uri": bad_uri, "privacy": "public", "tenant": ""},
+        {
+            "id": "m-ok-colon-doc",
+            "score": 0.60,
+            "uri": "https://host.ts.net:8443/safe-notes/doc:v1.md",
+            "privacy": "public",
+            "tenant": "",
+        },
+        {
+            "id": "m-ok-qmd-rel",
+            "score": 0.55,
+            "uri": "qmd:safe-notes/a.md",
+            "privacy": "public",
+            "tenant": "",
+        },
+        {
+            "id": "m-ok-rel-colon",
+            "score": 0.50,
+            "uri": "safe-notes/doc:v1.md",
+            "privacy": "public",
+            "tenant": "",
+        },
+    ]
+    with _CustomMemfwHttp(rows=rows) as srv:
+        p = memfw_adapter_remote.factory(
+            {"endpoint": srv.url, "collection": "safe-notes", "embedder": emb}
+        )
+        found = p.search("hello", limit=10, budget=RecallBudget(), tenant="", as_of=None)
+        assert [c.ref for c in found] == ["m-ok-colon-doc", "m-ok-qmd-rel", "m-ok-rel-colon"]
+
+
+@pytest.mark.parametrize("field", ["path", "file", "collection", "uri"])
+@pytest.mark.parametrize("ctrl_val", ["fleet-\nmemory/a.md", "notes/a.md\x00", "notes/a.md%00"])
+def test_control_chars_in_routing_fields_dropped(field: str, ctrl_val: str) -> None:
+    import memfw_adapter_remote
+
+    emb = _WordsEmbedder()
+    rows = [
+        {"id": "m-bad-ctrl", "score": 0.99, field: ctrl_val, "privacy": "public", "tenant": ""},
+        {"id": "m-ok", "score": 0.50, "privacy": "public", "tenant": ""},
+    ]
+    with _CustomMemfwHttp(rows=rows) as srv:
+        p = memfw_adapter_remote.factory({"endpoint": srv.url, "embedder": emb})
+        found = p.search("hello", limit=10, budget=RecallBudget(), tenant="", as_of=None)
+        assert [c.ref for c in found] == ["m-ok"]

@@ -242,7 +242,25 @@ def _safe_relative_path(path_value: Any, *, collection: str) -> str | None:
     return text
 
 
+def _has_control_chars(value: str) -> bool:
+    """Return True if ``value`` contains ASCII control chars before or after % decoding."""
+
+    current = value
+    for pass_idx in range(4):
+        if any(ord(ch) < 32 or ord(ch) == 127 for ch in current):
+            return True
+        if pass_idx == 3:
+            break
+        decoded = unquote(current)
+        if decoded == current:
+            break
+        current = decoded
+    return False
+
+
 def _has_unsafe_row_path(value: str) -> bool:
+    if _has_control_chars(value):
+        return True
     current = value
     for pass_idx in range(4):
         normalized = current.replace("\\", "/")
@@ -263,17 +281,16 @@ def _has_unsafe_row_path(value: str) -> bool:
 def _is_forbidden_uri(value: str) -> bool:
     """Return True if ``uri`` is malformed or references a forbidden collection."""
 
-    if is_forbidden_collection(value):
+    if is_forbidden_collection(value) or _has_control_chars(value):
         return True
     current = value
     for pass_idx in range(4):
-        if any(ord(ch) < 32 or ord(ch) == 127 for ch in current):
-            return True
         normalized = current.replace("\\", "/").strip()
-        if normalized.startswith(":"):
-            return True
         target = normalized
-        for _ in range(4):
+        for _ in range(16):
+            target = target.strip()
+            if not target or target.startswith(":"):
+                return True
             if is_forbidden_collection(target):
                 return True
             try:
@@ -291,24 +308,36 @@ def _is_forbidden_uri(value: str) -> bool:
                     candidates = [parsed.netloc, parsed.netloc.rstrip(".")]
                     if parsed.hostname:
                         candidates.extend((parsed.hostname, parsed.hostname.rstrip(".")))
-                    for part in parsed.netloc.split("@"):
-                        host_only = part.split(":", 1)[0]
+                    if "@" in parsed.netloc:
+                        userinfo, hostport = parsed.netloc.split("@", 1)
+                        for part in userinfo.split(":"):
+                            candidates.extend((part, part.rstrip(".")))
+                        host_only = hostport.split(":", 1)[0]
                         candidates.extend(
-                            (part, part.rstrip("."), host_only, host_only.rstrip("."))
+                            (hostport, hostport.rstrip("."), host_only, host_only.rstrip("."))
                         )
                     if any(cand and is_forbidden_collection(cand) for cand in candidates):
                         return True
                 if parsed.path:
                     if is_forbidden_collection(parsed.path):
                         return True
-                    if parsed.scheme and (
-                        "://" in parsed.path
-                        or parsed.path.startswith(":")
-                        or parsed.path.lower().startswith("qmd:")
-                    ):
-                        target = parsed.path
-                        continue
+                    if parsed.scheme and not parsed.netloc:
+                        path_stripped = parsed.path.lstrip()
+                        if path_stripped:
+                            try:
+                                nested_scheme = urlsplit(path_stripped).scheme
+                            except ValueError:
+                                return True
+                            if (
+                                path_stripped.startswith(("//", ":"))
+                                or "://" in path_stripped
+                                or bool(nested_scheme)
+                            ):
+                                target = path_stripped
+                                continue
             break
+        else:
+            return True
         if pass_idx == 3:
             break
         decoded = unquote(current)
@@ -358,7 +387,7 @@ def _row_forbidden(row: Mapping[str, Any]) -> bool:
         if key not in row:
             continue
         value = row[key]
-        if not isinstance(value, str) or not value.strip():
+        if not isinstance(value, str) or not value.strip() or _has_control_chars(value):
             return True
         if key == "uri":
             if _is_forbidden_uri(value) or _has_unsafe_row_path(value):
@@ -561,7 +590,7 @@ class RemoteRecallProvider:
         self._mcp_session: str | None = None
         self._mcp_initialized = False
         self._mcp_protocol = MCP_PROTOCOL_VERSION
-        self._server_embedder: Any = None
+        self._server_embedder: Any = _MISSING
         self._init_collection: Any = _MISSING
         self._init_authority_head: Any = _MISSING
         self._rpc_id = 0
@@ -643,7 +672,7 @@ class RemoteRecallProvider:
         self._mcp_session = None
         self._mcp_initialized = False
         self._mcp_protocol = MCP_PROTOCOL_VERSION
-        self._server_embedder = None
+        self._server_embedder = _MISSING
         self._init_collection = _MISSING
         self._init_authority_head = _MISSING
 
@@ -974,10 +1003,10 @@ class RemoteRecallProvider:
             server_info = result.get("serverInfo")
             if "embedder" in result:
                 init_emb = result["embedder"]
-            elif isinstance(server_info, Mapping):
-                init_emb = server_info.get("embedder")
+            elif isinstance(server_info, Mapping) and "embedder" in server_info:
+                init_emb = server_info["embedder"]
             else:
-                init_emb = None
+                init_emb = _MISSING
             self._server_embedder = init_emb
             self._init_collection = result["collection"] if "collection" in result else _MISSING
             if "authority_head" in result:
@@ -1042,7 +1071,7 @@ class RemoteRecallProvider:
             )
             if init_col_err is not None or (
                 self.settings.verify_embedder
-                and self._server_embedder is not None
+                and self._server_embedder is not _MISSING
                 and self.local_identity is not None
                 and check_remote_embedder_identity(self.local_identity, self._server_embedder)
                 is not None
@@ -1239,7 +1268,7 @@ class RemoteRecallProvider:
 
         transport_err_code: str | None = None
         result: dict[str, Any] = {}
-        server_embedder: Any = None
+        server_embedder: Any = _MISSING
         init_collection: Any = _MISSING
         init_authority_head: Any = _MISSING
         try:
