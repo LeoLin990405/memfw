@@ -95,6 +95,26 @@ def test_syntax_error_is_sanitized_once_and_does_not_raise() -> None:
     assert _match_count(connection, lambda: _ids(connection, "???")) == 1
 
 
+def test_simple_echo_segmenter_keeps_a_quoted_phrase() -> None:
+    from memfw.ports.types import RecallBudget
+    from memfw.recall.simple_fts import SimpleFtsProvider
+
+    connection = sqlite3.connect(":memory:")
+
+    def refuse(_connection: sqlite3.Connection) -> None:
+        raise RuntimeError("no simple")
+
+    provider = SimpleFtsProvider(connection, loader=refuse, segment=lambda text: text)
+    provider.index("phrase", "north star is a phrase")
+    provider.index("split", "north one star are separated")
+    provider.tokenizer = "simple"
+    provider.tokenizer_reason = ""
+    rows = provider.search(
+        '"north star"', limit=10, budget=RecallBudget(), tenant="", as_of=None
+    )
+    assert [row.ref for row in rows] == ["phrase"]
+
+
 def test_history_match_keeps_a_phrase() -> None:
     connection = _turns()
     scores = _fts_match_scores(connection, '"north star"')

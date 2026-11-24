@@ -32,8 +32,6 @@ from urllib.parse import quote
 
 import yaml
 
-from memfw.ports.fts import run_fts_match
-
 #: The ``read_path.READ_PATH_VERSION`` this file needs.
 REQUIRED_READ_PATH_VERSION = 2
 
@@ -737,9 +735,11 @@ def _search_batch(
         if match is None:
             return []
         sql = fts_select + " ORDER BY raw_score, r.id LIMIT ? OFFSET ?"
-        cursor = run_fts_match(
+        cursor = _fts_cursor(
+            connection,
+            sql,
             match,
-            lambda expr: connection.execute(sql, [expr, *filter_params, limit, offset]),
+            lambda expr: [expr, *filter_params, limit, offset],
         )
         if cursor is None:
             return []
@@ -768,16 +768,32 @@ def _search_batch(
             f"{fts_select} UNION ALL {substring_select} "
             "ORDER BY branch, raw_score, id LIMIT ? OFFSET ?"
         )
-        def _execute(expr: str):
+        def _bind(expr: str) -> list[Any]:
             replaced = [expr if item == match else item for item in substring_params]
-            return connection.execute(
-                sql, [expr, *filter_params, *replaced, limit, offset]
-            )
+            return [expr, *filter_params, *replaced, limit, offset]
 
-        cursor = run_fts_match(match, _execute)
+        cursor = _fts_cursor(connection, sql, match, _bind)
         if cursor is None:
             return []
         return list(cursor.fetchall())
+
+
+def _fts_cursor(connection: sqlite3.Connection, sql: str, match: str, bind):
+    """Run one FTS statement. A standalone copy has no ``memfw`` and executes once."""
+
+    try:
+        from memfw.ports.fts import run_fts_match
+    except ModuleNotFoundError:
+        return connection.execute(sql, bind(match))
+    cursor = run_fts_match(match, lambda expr: connection.execute(sql, bind(expr)))
+    if cursor is not None:
+        return cursor
+
+    class _NoRows:
+        def fetchall(self) -> list[Any]:
+            return []
+
+    return _NoRows()
 
 
 def _score_from_raw(raw_score: Any, rank: int) -> tuple[float, float | None, bool]:

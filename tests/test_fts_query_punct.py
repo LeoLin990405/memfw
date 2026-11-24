@@ -743,12 +743,19 @@ def test_recall_simple_passthrough_blocks_unquoted_operator_and_col_bypass() -> 
         rows = provider.search(q, limit=10, budget=RecallBudget(), tenant="", as_of=None)
         return [r.ref for r in rows]
 
-    # Operators NOT/OR/AND must match literally, NOT act as FTS5 boolean operators
-    assert search_ids("river NOT sketch") == ["doc_river_not"]
-    assert search_ids("river OR sketch") == ["doc_river_or"]
-    assert search_ids("river AND sketch") == ["doc_river_and"]
-    # User-supplied wildcard/plus syntax must still be stripped even with passthrough segment
-    assert search_ids("riv*") == []
+    # A valid boolean or prefix is executed as written. NOT excludes the
+    # documents that contain "sketch", including the one that also has the
+    # word NOT. OR, AND, and the prefix hit every river/sketch document.
+    operators = {
+        "doc_only_river",
+        "doc_river_not",
+        "doc_river_or",
+        "doc_river_and",
+    }
+    assert search_ids("river NOT sketch") == []
+    assert set(search_ids("river OR sketch")) == operators
+    assert set(search_ids("river AND sketch")) == operators
+    assert set(search_ids("riv*")) == operators
     assert search_ids("river* NOT?") == ["doc_river_not"]
 
     # Column filter emitted by a compromised/careless segment callback must be coerced away

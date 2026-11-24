@@ -260,6 +260,17 @@ def _and_then_or(connection: sqlite3.Connection, query: str, limit: int) -> list
     return _exec_memory_fts(connection, " OR ".join(quoted), limit)
 
 
+_SPEC_PASSTHROUGH = re.compile(
+    r"^(?:[\w]+(?: (?:AND|OR|NOT) [\w]+)+|[\w]+\*|[\w]+:[\w]+|NEAR\([^)]+,\s*\d+\))$"
+)
+
+
+def _spec_passthrough(query: str) -> bool:
+    """True for the spec's boolean, prefix, column, and distanced-NEAR forms."""
+
+    return _SPEC_PASSTHROUGH.fullmatch(query) is not None
+
+
 def search_memory_fts(connection: sqlite3.Connection, query: str, limit: int) -> list[str]:
     """Match ``query`` as written. A syntax error is sanitized once inside ``_exec``."""
 
@@ -341,14 +352,17 @@ class SimpleFtsProvider:
         ):
             ids = _and_then_or(self.connection, query, limit)
         elif self.tokenizer == "simple" and reason == "":
-            # A segmenter that echoes the user text is not libsimple output.
-            # Sanitize that text so a passthrough cannot keep ``riv*`` or
-            # boolean operators. A real segmenter returns a different
-            # expression, which is kept only when it is already structured.
-            if prepared == query:
-                match_expr = sanitize_fts_query(query)
-            else:
+            # libsimple output that is already a structured expression is kept.
+            # An echoing segmenter returns the user text; a quoted phrase,
+            # boolean, prefix, column filter, or distanced NEAR in that text
+            # is executed as written. Anything else is sanitized so a
+            # passthrough cannot turn ``riv*`` into a prefix search.
+            if prepared != query:
                 match_expr = coerce_safe_fts_expr(prepared, query)
+            elif '"' in query or _spec_passthrough(query):
+                match_expr = query
+            else:
+                match_expr = sanitize_fts_query(query)
             ids = (
                 _exec_memory_fts(self.connection, match_expr, limit)
                 if match_expr is not None
