@@ -15,6 +15,7 @@ import json
 import math
 import os
 import re
+import sqlite3
 import stat
 import sys
 import time
@@ -99,11 +100,16 @@ _INTERNAL_ERR_MARKERS = (
     "file is not a database",
     "no such table",
     "no such column",
+    "has no column named",
+    "ambiguous column name",
     "unable to open database",
     "constraint failed",
     "readonly database",
     "database is locked",
     "database disk image",
+    "database schema",
+    "disk i/o error",
+    "database or disk is full",
     "syntax error near",
     "fts5:",
     "malformed database",
@@ -493,9 +499,13 @@ def _optional_iso_dt(val: Any) -> datetime | None:
     return parsed
 
 
-def _sanitize_err(msg: str, *roots: Path) -> str:
-    """Strip root paths, tracebacks, and internal filesystem paths from an error."""
+def _sanitize_err(msg: str, *roots: Path, exc: BaseException | None = None) -> str:
+    """Strip root paths, SQLite internals, tracebacks, and internal paths from an error."""
 
+    if exc is not None and isinstance(exc, sqlite3.Error):
+        sys.stderr.write(f"memfw compat MCP sqlite error: {exc}\n")
+        sys.stderr.flush()
+        return "internal error"
     text = str(msg or "").strip()
     if not text:
         return "internal error"
@@ -1757,7 +1767,20 @@ class FleetCompatEngine:
     def handlers(self) -> dict[str, Callable[[dict[str, Any]], Any]]:
         """Return handlers for all 16 Fleet tools plus the 4 plural conversation tools."""
 
-        return {
+        def _wrap(
+            name: str, fn: Callable[[dict[str, Any]], Any]
+        ) -> Callable[[dict[str, Any]], Any]:
+            if name == "recall":
+                return fn
+
+            def _guarded(args: dict[str, Any]) -> Any:
+                if "as_app" in args and args["as_app"] is not None:
+                    _check_app_name(args["as_app"], "as_app", required=True)
+                return fn(args)
+
+            return _guarded
+
+        raw_handlers: dict[str, Callable[[dict[str, Any]], Any]] = {
             "memory_search": self._compat_memory_search,
             "memory_explore": self._compat_memory_explore,
             "memory_get": self._compat_memory_get,
@@ -1779,6 +1802,7 @@ class FleetCompatEngine:
             "okf_propose": self._compat_okf_propose,
             "okf_status": self._compat_okf_status,
         }
+        return {name: _wrap(name, fn) for name, fn in raw_handlers.items()}
 
     # --- (1) memory_search --------------------------------------------------
 
@@ -2351,6 +2375,7 @@ class FleetCompatEngine:
         items: list[dict[str, Any]] = []
         skipped_without_path = 0
         had_read_error = False
+        remaining_body_chars = max(1, max_tokens * 4)
 
         for hit in list(search_payload.get("results") or [])[:top]:
             mem_id = str(hit.get("id") or "")
@@ -2383,11 +2408,18 @@ class FleetCompatEngine:
                     raise FileNotFoundError("not found")
                 body_lines = live.body.splitlines()
                 content = "\n".join(body_lines[:max_lines])
+                budget_truncated = False
+                if len(content) > remaining_body_chars:
+                    content = content[:remaining_body_chars]
+                    budget_truncated = True
+                remaining_body_chars = max(0, remaining_body_chars - len(content))
                 item: dict[str, Any] = {
                     "result": hit,
                     "path": live.rel_path,
                     "content": content,
                 }
+                if budget_truncated or len(body_lines) > max_lines:
+                    item["truncated"] = True
                 if "okf" in hit:
                     item["okf"] = hit["okf"]
                 items.append(item)
@@ -2396,7 +2428,7 @@ class FleetCompatEngine:
                 safe_err = (
                     "not found"
                     if isinstance(exc, FileNotFoundError)
-                    else _sanitize_err(str(exc), self._root, resolved_root)
+                    else _sanitize_err(str(exc), self._root, resolved_root, exc=exc)
                 )
                 items.append({"result": hit, "read_error": safe_err})
 
@@ -3159,7 +3191,7 @@ class FleetCompatEngine:
             try:
                 qmd_raw = self._run_qmd_notes(query, limit, args)
             except Exception as exc:
-                err_text = _sanitize_err(str(exc), self._root)
+                err_text = _sanitize_err(str(exc), self._root, exc=exc)
                 return {
                     "query": query,
                     "ok": False,
@@ -3549,7 +3581,7 @@ class FleetCompatEngine:
                 safe_msg = (
                     "not found"
                     if isinstance(exc, FileNotFoundError)
-                    else _sanitize_err(str(exc), self._root, notes_root)
+                    else _sanitize_err(str(exc), self._root, notes_root, exc=exc)
                 )
                 item["read_error"] = safe_msg
                 errors.append(safe_msg)
@@ -3577,6 +3609,12 @@ class FleetCompatEngine:
     # --- (9) recall ---------------------------------------------------------
 
     def _compat_recall(self, args: dict[str, Any]) -> dict[str, Any]:
+        if "as_app" in args and args["as_app"] is not None:
+            try:
+                _check_app_name(args["as_app"], "as_app", required=True)
+            except ValueError as exc:
+                return {"ok": False, "error": str(exc)}
+
         raw_query = args.get("query")
         if (
             not isinstance(raw_query, str)
@@ -4511,13 +4549,16 @@ class FleetCompatEngine:
                     else:
                         val = trimmed
             elif isinstance(val, str):
-                if (
+                if _TILDE_REF_RE.search(val):
+                    val = "redacted"
+                elif (
                     _ABS_PATH_RE.search(val)
-                    or _TILDE_REF_RE.search(val)
                     or str(self._root) in val
                     or (resolved_root is not None and str(resolved_root) in val)
                 ):
                     val = _sanitize_err(val, *roots)
+            elif val is not None and not isinstance(val, (int, float, bool)):
+                val = _sanitize_meta_index_value(val, *roots)
             out[key] = val
         out["status"] = status
         out.setdefault("requires_human_approval", True)

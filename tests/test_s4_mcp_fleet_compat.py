@@ -2686,3 +2686,85 @@ def test_r2_sqlite_internal_errors_and_okf_tilde_user_and_since_empty_and_nested
         str(tmp_path),
         str(tmp_path.resolve()),
     )
+
+
+def test_r3_sqlite_arbitrary_errors_as_app_operator_tilde_and_explore_budget(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # 1) Arbitrary sqlite3.Error without marker words is scrubbed in notes_explore
+    env = _build_populated_vault(
+        tmp_path / "r3_main",
+        mcp_cfg={"fleet_compat": True, "notes_allow_local": True, "notes_auto_source": "local"},
+    )
+    rel_db = env["vault"] / "rel.sqlite"
+    notes_gw = NotesGateway(env["notes_root"], env["notes_db"], related_db=rel_db)
+    assert notes_gw.related is not None
+
+    def _boom_sqlite(*_args: Any, **_kwargs: Any) -> Any:
+        raise sqlite3.OperationalError("disk I/O error on secret_col_99")
+
+    monkeypatch.setattr(notes_gw.related, "related", _boom_sqlite)
+    gw = Gateway(env["vault"], fleet_compat=True, notes_gateway=notes_gw)
+    _initialize(gw, capsys=capsys, client_name="codex")
+
+    exp = _tool_ok(gw, "notes_explore", {"query": "pump", "source": "local"}, capsys=capsys)
+    assert any(row.get("read_error") == "internal error" for row in exp["results"])
+    _assert_no_leaks(exp, "disk I/O error", "secret_col_99", str(tmp_path), str(tmp_path.resolve()))
+
+    # 2) Contract §3.2: as_app="operator" / "-rf" rejected with isError: True on compat tools
+    for tool_name, args in (
+        ("conversation_list", {"as_app": "operator"}),
+        ("conversation_list", {"as_app": "OPERATOR"}),
+        ("conversation_list", {"as_app": "-rf"}),
+        ("memory_search", {"query": "pump", "as_app": "operator"}),
+    ):
+        err_text = _tool_err_text(gw, tool_name, args, capsys=capsys)
+        assert err_text
+        _assert_no_leaks(err_text, str(tmp_path), str(tmp_path.resolve()))
+
+    recall_err = _tool_err_text(
+        gw, "recall", {"query": "pump", "as_app": "operator"}, capsys=capsys
+    )
+    recall_payload = json.loads(recall_err)
+    assert recall_payload["ok"] is False
+    assert "retrieval_health" not in recall_payload
+
+    # 3) Bare ~bob (without trailing slash) in okf_status reason is redacted
+    bare_tilde_path = env["vault"] / "_okf_proposals" / "okf-bare-tilde" / "proposal.json"
+    bare_tilde_path.parent.mkdir(parents=True, exist_ok=True)
+    bare_tilde_path.write_text(
+        json.dumps(
+            {
+                "approval_id": "okf-bare-tilde",
+                "status": "pending",
+                "bundle_ref": "okf-bundle",
+                "bundle_sha256": "0" * 64,
+                "concept_count": 1,
+                "reason": "see ~bob for details",
+                "created_at": "2026-06-01T00:00:00Z",
+            }
+        ),
+        encoding="utf-8",
+    )
+    okf_st = _tool_ok(gw, "okf_status", {}, capsys=capsys)
+    _assert_no_leaks(okf_st, "~bob", str(tmp_path), str(tmp_path.resolve()))
+
+    # 4) memory_explore enforces combined max_tokens budget across explored item bodies
+    vault_b = tmp_path / "r3_budget"
+    repo_b = Repository(vault_b)
+    repo_b.init()
+    for idx in range(3):
+        repo_b.add(
+            f"Budget Item {idx}",
+            f"Budget body {idx}: " + ("calibration token text. " * 20),
+            memory_id=f"mem-budget-{idx}",
+            privacy="public",
+        )
+    MemoryIndex(repo_b.index_path).rebuild(repo_b)
+    gw_b = Gateway(vault_b, fleet_compat=True)
+    explored_b = _tool_ok(
+        gw_b, "memory_explore", {"query": "calibration", "top": 3, "max_tokens": 15}, capsys=capsys
+    )
+    total_chars = sum(len(str(item.get("content") or "")) for item in explored_b["items"])
+    assert total_chars <= 15 * 4
+

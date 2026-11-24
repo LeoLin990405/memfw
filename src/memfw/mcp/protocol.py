@@ -18,8 +18,9 @@ _CONCEPT_ERROR = "alias expansion skipped: a concept file is invalid"
 _INTERNAL_ERROR = "internal error (details in server log)"
 _INTERNAL_ERROR_PATTERN = re.compile(
     r"(?i)(?:traceback \(most recent|file is not a database|no such table|"
-    r"no such column|unable to open database|constraint failed|"
-    r"readonly database|database is locked|database disk image|"
+    r"no such column|has no column named|ambiguous column name|"
+    r"unable to open database|constraint failed|readonly database|"
+    r"database is locked|database disk image|database schema|disk i/o error|"
     r"sqlite3?\.|syntax error near|fts5:|malformed database)"
 )
 
