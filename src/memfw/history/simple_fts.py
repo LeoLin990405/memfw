@@ -27,6 +27,7 @@ from typing import Any, Final
 from urllib.parse import quote
 
 from memfw.fallback import forced
+from memfw.ports.fts import coerce_safe_fts_expr, fts_safe_tokens, run_fts_match
 
 SIMPLE_VERSION: Final[str] = "0.7.1"
 ENV_SIMPLE_PATH: Final[str] = "MEMFW_SIMPLE_PATH"
@@ -625,28 +626,38 @@ def _simple_term_exprs(
 ) -> list[str]:
     exprs: list[str] = []
     for term in terms:
-        row = fts_conn.execute("SELECT simple_query(?)", (term,)).fetchone()
+        tokens = fts_safe_tokens(term)
+        if not tokens:
+            continue
+        clean = " ".join(tokens)
+        row = fts_conn.execute("SELECT simple_query(?)", (clean,)).fetchone()
         if row is not None and isinstance(row[0], str) and row[0].strip():
             expr = str(row[0]).strip()
             if (
-                len(term) >= 2
-                and all(_CJK_CHAR.fullmatch(ch) is not None for ch in term)
-                and expr == " AND ".join(f'"{ch}"' for ch in term)
+                len(clean) >= 2
+                and all(_CJK_CHAR.fullmatch(ch) is not None for ch in clean)
+                and expr == " AND ".join(f'"{ch}"' for ch in clean)
             ):
-                expr = f'"{term}"'
-            exprs.append(expr)
+                expr = f'"{clean}"'
+            safe_expr = coerce_safe_fts_expr(expr, clean)
+            if safe_expr is None:
+                continue
+            exprs.append(safe_expr)
     return exprs
 
 
 def _fts_match_scores(
-    fts_conn: sqlite3.Connection, expr: str
+    fts_conn: sqlite3.Connection, expr: str, *, prebuilt: bool = False
 ) -> dict[int, float]:
-    rows = fts_conn.execute(
+    del prebuilt
+    sql = (
         "SELECT rowid, bm25(conversation_turns_fts) FROM conversation_turns_fts"
-        " WHERE conversation_turns_fts MATCH ?",
-        (expr,),
-    ).fetchall()
-    return {int(row[0]): float(row[1]) for row in rows}
+        " WHERE conversation_turns_fts MATCH ?"
+    )
+    cursor = run_fts_match(expr, lambda match: fts_conn.execute(sql, (match,)))
+    if cursor is None:
+        return {}
+    return {int(row[0]): float(row[1]) for row in cursor.fetchall()}
 
 
 def _fetch_scoped_rows(
@@ -760,7 +771,7 @@ def search_with_simple_fts(
             return []
         and_expr = " AND ".join(f"({expr})" for expr in exprs)
         try:
-            and_scores = _fts_match_scores(fts_conn, and_expr)
+            and_scores = _fts_match_scores(fts_conn, and_expr, prebuilt=True)
         except sqlite3.Error:
             and_scores = {}
 
@@ -786,7 +797,7 @@ def search_with_simple_fts(
         coverage: dict[int, int] = {}
         for expr in exprs:
             try:
-                hits = _fts_match_scores(fts_conn, expr)
+                hits = _fts_match_scores(fts_conn, expr, prebuilt=True)
             except sqlite3.Error:
                 continue
             for rid in hits:
@@ -795,7 +806,7 @@ def search_with_simple_fts(
             return []
         or_expr = " OR ".join(f"({expr})" for expr in exprs)
         try:
-            or_scores = _fts_match_scores(fts_conn, or_expr)
+            or_scores = _fts_match_scores(fts_conn, or_expr, prebuilt=True)
         except sqlite3.Error:
             or_scores = {rid: 0.0 for rid in coverage}
         scoped_or = _fetch_scoped_rows(

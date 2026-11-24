@@ -735,7 +735,15 @@ def _search_batch(
         if match is None:
             return []
         sql = fts_select + " ORDER BY raw_score, r.id LIMIT ? OFFSET ?"
-        return list(connection.execute(sql, [match, *filter_params, limit, offset]).fetchall())
+        cursor = _fts_cursor(
+            connection,
+            sql,
+            match,
+            lambda expr: [expr, *filter_params, limit, offset],
+        )
+        if cursor is None:
+            return []
+        return list(cursor.fetchall())
     # A trigram index cannot match a term under three characters, so those
     # terms are a substring OR over the same fields. FTS hits come first in
     # rank order, then the substring-only hits by id; one row appears once.
@@ -754,13 +762,38 @@ def _search_batch(
     if match is None:
         sql = substring_select + " ORDER BY id LIMIT ? OFFSET ?"
         params = [*substring_params, limit, offset]
+        return list(connection.execute(sql, params).fetchall())
     else:
         sql = (
             f"{fts_select} UNION ALL {substring_select} "
             "ORDER BY branch, raw_score, id LIMIT ? OFFSET ?"
         )
-        params = [match, *filter_params, *substring_params, limit, offset]
-    return list(connection.execute(sql, params).fetchall())
+        def _bind(expr: str) -> list[Any]:
+            replaced = [expr if item == match else item for item in substring_params]
+            return [expr, *filter_params, *replaced, limit, offset]
+
+        cursor = _fts_cursor(connection, sql, match, _bind)
+        if cursor is None:
+            return []
+        return list(cursor.fetchall())
+
+
+def _fts_cursor(connection: sqlite3.Connection, sql: str, match: str, bind):
+    """Run one FTS statement. A standalone copy has no ``memfw`` and executes once."""
+
+    try:
+        from memfw.ports.fts import run_fts_match
+    except ModuleNotFoundError:
+        return connection.execute(sql, bind(match))
+    cursor = run_fts_match(match, lambda expr: connection.execute(sql, bind(expr)))
+    if cursor is not None:
+        return cursor
+
+    class _NoRows:
+        def fetchall(self) -> list[Any]:
+            return []
+
+    return _NoRows()
 
 
 def _score_from_raw(raw_score: Any, rank: int) -> tuple[float, float | None, bool]:

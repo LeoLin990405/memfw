@@ -67,6 +67,7 @@ from ..core.errors import IntegrityError, MemfwError, NotFoundError
 from ..core.local_data import VaultIdentity, ensure_private_dir, vault_identity
 from ..core.models import ATTACHMENT_EVENT_KINDS, Event, EventKind
 from ..core.repository import Repository
+from ..ports.fts import run_fts_match
 from .fts_terms import (
     fts_query_from_terms,
     jieba_segmenter,
@@ -456,13 +457,17 @@ class ProxyIndex:
             long_terms, short_terms = split_short_terms(query_terms(needle, tokenizer), tokenizer)
             match = fts_query_from_terms(long_terms)
             if match is not None:
-                rows = connection.execute(
+                sql = (
                     f"SELECT {columns}, bm25(proxy_segments) FROM proxy_segments AS f "
                     f"JOIN segment_rows AS r ON r.ref = f.ref WHERE proxy_segments MATCH ? "
-                    f"AND {where} ORDER BY bm25(proxy_segments), r.ref LIMIT ?",
-                    [match, *params, limit],
+                    f"AND {where} ORDER BY bm25(proxy_segments), r.ref LIMIT ?"
                 )
-                add(rows, lambda row: -float(row[8]))
+                cursor = run_fts_match(
+                    match,
+                    lambda expr: connection.execute(sql, [expr, *params, limit]),
+                )
+                if cursor is not None:
+                    add(cursor, lambda row: -float(row[8]))
             if short_terms and len(found) < limit:
                 clause, short_params = short_terms_clause(["r.text"], short_terms)
                 rows = connection.execute(

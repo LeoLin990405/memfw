@@ -12,10 +12,21 @@ from __future__ import annotations
 import os
 import re
 import sqlite3
+import unicodedata
 from collections.abc import Callable, Sequence
 from typing import Any
 
-from ._ports import Availability, Candidate, ProviderUnavailable, RecallBudget, forced
+from ._ports import (
+    Availability,
+    Candidate,
+    ProviderUnavailable,
+    RecallBudget,
+    coerce_safe_fts_expr,
+    forced,
+    fts_safe_tokens,
+    run_fts_match,
+    sanitize_fts_query,
+)
 
 SIMPLE_VERSION = "0.7.1"
 _TOKENIZE = ("unicode61", "simple")
@@ -205,28 +216,67 @@ def _stored_fallback_body(body: str) -> str:
     return " ".join(_fallback_terms(body))
 
 
+def _exec_memory_fts(
+    connection: sqlite3.Connection, match_expr: str, limit: int
+) -> list[str]:
+    sql = (
+        "SELECT memory_id FROM memfw_boundary_fts WHERE memfw_boundary_fts MATCH ? "
+        "ORDER BY rank LIMIT ?"
+    )
+    try:
+        cursor = run_fts_match(
+            match_expr, lambda expr: connection.execute(sql, (expr, limit))
+        )
+    except sqlite3.Error as exc:
+        raise ProviderUnavailable("fts_query") from exc
+    if cursor is None:
+        return []
+    return [str(row[0]) for row in cursor.fetchall() if row[0]]
+
+
 def _and_then_or(connection: sqlite3.Connection, query: str, limit: int) -> list[str]:
     """Quoted AND first. An empty AND with more than one term falls through to OR."""
 
-    quoted = ['"' + term.replace('"', '""') + '"' for term in _fallback_terms(query)]
+    seen: set[str] = set()
+    quoted: list[str] = []
+    for token in _jieba_tokens(query):
+        key = token.casefold()
+        if (
+            len(token) < 2
+            or key in seen
+            or any(unicodedata.category(ch)[0] == "C" for ch in token)
+            or not fts_safe_tokens(token)
+        ):
+            continue
+        seen.add(key)
+        quoted.append('"' + token.replace('"', '""') + '"')
+        if len(quoted) == 16:
+            break
     if not quoted:
         return []
-    found = search_memory_fts(connection, " AND ".join(quoted), limit)
+    found = _exec_memory_fts(connection, " AND ".join(quoted), limit)
     if found or len(quoted) == 1:
         return found
-    return search_memory_fts(connection, " OR ".join(quoted), limit)
+    return _exec_memory_fts(connection, " OR ".join(quoted), limit)
+
+
+_SPEC_PASSTHROUGH = re.compile(
+    r"^(?:[\w]+(?: (?:AND|OR|NOT) [\w]+)+|[\w]+\*|[\w]+:[\w]+|NEAR\([^)]+,\s*\d+\))$"
+)
+
+
+def _spec_passthrough(query: str) -> bool:
+    """True for the spec's boolean, prefix, column, and distanced-NEAR forms."""
+
+    return _SPEC_PASSTHROUGH.fullmatch(query) is not None
 
 
 def search_memory_fts(connection: sqlite3.Connection, query: str, limit: int) -> list[str]:
-    try:
-        rows = connection.execute(
-            "SELECT memory_id FROM memfw_boundary_fts WHERE memfw_boundary_fts MATCH ? "
-            "ORDER BY rank LIMIT ?",
-            (query, limit),
-        ).fetchall()
-    except sqlite3.Error as exc:
-        raise ProviderUnavailable("fts_query") from exc
-    return [str(row[0]) for row in rows if row[0]]
+    """Match ``query`` as written. A syntax error is sanitized once inside ``_exec``."""
+
+    if not isinstance(query, str) or not query:
+        return []
+    return _exec_memory_fts(connection, query, limit)
 
 
 class SimpleFtsProvider:
@@ -287,6 +337,8 @@ class SimpleFtsProvider:
         as_of: Any,
     ) -> Sequence[Candidate]:
         del budget, tenant, as_of
+        if not isinstance(query, str) or not query.strip():
+            return []
         if self.tokenizer_reason == "fallback_forced":
             prepared, reason = query, "fallback_forced"
         else:
@@ -299,6 +351,23 @@ class SimpleFtsProvider:
             and _has_cjk(query)
         ):
             ids = _and_then_or(self.connection, query, limit)
+        elif self.tokenizer == "simple" and reason == "":
+            # libsimple output that is already a structured expression is kept.
+            # An echoing segmenter returns the user text; a quoted phrase,
+            # boolean, prefix, column filter, or distanced NEAR in that text
+            # is executed as written. Anything else is sanitized so a
+            # passthrough cannot turn ``riv*`` into a prefix search.
+            if prepared != query:
+                match_expr = coerce_safe_fts_expr(prepared, query)
+            elif '"' in query or _spec_passthrough(query):
+                match_expr = query
+            else:
+                match_expr = sanitize_fts_query(query)
+            ids = (
+                _exec_memory_fts(self.connection, match_expr, limit)
+                if match_expr is not None
+                else []
+            )
         else:
             try:
                 ids = search_memory_fts(self.connection, prepared, limit)
