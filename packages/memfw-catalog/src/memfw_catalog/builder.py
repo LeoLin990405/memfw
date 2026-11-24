@@ -75,6 +75,11 @@ _METADATA_FIELDS: Final = frozenset(
         "type",
         "epistemic",
         "causal",
+        # Concept names and merge metadata used by the read-only ontology query.
+        "pref_label",
+        "alt_labels",
+        "same_as",
+        "merged_into",
     }
 )
 _RELATIONS: Final = frozenset(
@@ -100,6 +105,9 @@ _RELATIONS: Final = frozenset(
         "derived_from",
         "part_of",
         "runs_on",
+        # memory-knowledge-links-v1 / relation registry v2 additions.
+        "promoted_from",
+        "answered_by",
         # Candidate producers already use this relation in catalog-v1 sidecars.
         "explains",
     }
@@ -768,6 +776,12 @@ class CatalogBuilder:
         for name in _METADATA_FIELDS - {"tags", "superseded_by"}:
             if name in frontmatter:
                 values[name] = frontmatter[name]
+        merged = values.get("merged_into")
+        if merged not in (None, ""):
+            normalized_merged = _normalize_ref(merged)
+            if not normalized_merged.startswith("concept:"):
+                raise CatalogError("invalid_object_metadata")
+            values["merged_into"] = normalized_merged
         try:
             record = ObjectRecord(**values)  # type: ignore[arg-type]
             metadata = {
@@ -780,6 +794,18 @@ class CatalogBuilder:
             json.loads(encoded)
         except (TypeError, ValueError, OverflowError) as exc:
             raise CatalogError("invalid_object_metadata") from exc
+        source_input = self._input_metadata(frontmatter)
+        if kind == "concept":
+            # A complete key set marks the rev36 input shape. Older catalogs
+            # re-read once; unchanged sparse concepts still reuse afterwards.
+            defaults: dict[str, object] = {
+                "pref_label": "",
+                "alt_labels": [],
+                "same_as": [],
+                "merged_into": None,
+            }
+            for name, default in defaults.items():
+                source_input.setdefault(name, default)
         return _Object(
             ref=canonical,
             kind=kind,
@@ -790,7 +816,7 @@ class CatalogBuilder:
             source_mtime=source_mtime,
             metadata=metadata,
             input_hash=hashlib.sha256(raw).hexdigest(),
-            source_input=self._input_metadata(frontmatter),
+            source_input=source_input,
         )
 
     def _add_object(self, objects: dict[str, _Object], item: _Object) -> None:
@@ -829,6 +855,11 @@ class CatalogBuilder:
                     previous is not None
                     and previous["content_hash"] == digest
                     and previous["ref"] in old.source_inputs
+                    and (
+                        category != "concept"
+                        or {"pref_label", "alt_labels", "same_as", "merged_into"}
+                        <= old.source_inputs[str(previous["ref"])].keys()
+                    )
                 )
                 if reused:
                     assert previous is not None
