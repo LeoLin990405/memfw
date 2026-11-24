@@ -199,6 +199,76 @@ def test_strict_exits_1_and_paths_stay_relative(tmp_path: Path) -> None:
     assert proc.stdout.strip() == ""
 
 
+def test_repo_relative_manifest_detects_a_real_change(tmp_path: Path) -> None:
+    root = tmp_path / "repo"
+    suite = root / "tests/acceptance/suite"
+    suite.mkdir(parents=True)
+    target = suite / "test_boom.py"
+    target.write_text("def test_boom():\n    pass\n", encoding="utf-8")
+    digest = hashlib.sha256(target.read_bytes()).hexdigest()
+    listed = "tests/acceptance/suite/test_boom.py"
+    (suite / "MANIFEST.sha256").write_text(f"{digest}  {listed}\n", encoding="utf-8")
+    proc = _run(root, "--check-manifest")
+    assert proc.returncode == 0, proc.stderr
+    report = json.loads(proc.stdout)
+    assert report["manifest"] == {"missing": [], "modified": [], "unlisted": []}
+    target.write_text(target.read_text(encoding="utf-8") + "# changed\n", encoding="utf-8")
+    proc = _run(root, "--check-manifest")
+    assert proc.returncode == 1
+    report = json.loads(proc.stdout)
+    assert report["manifest"]["modified"] == [listed]
+    assert str(root) not in proc.stdout
+
+
+def test_outside_symlink_is_a_manifest_failure(tmp_path: Path) -> None:
+    root = tmp_path / "repo"
+    suite = root / "tests/acceptance/suite"
+    suite.mkdir(parents=True)
+    ok = suite / "test_ok.py"
+    ok.write_text("def test_ok():\n    pass\n", encoding="utf-8")
+    digest = hashlib.sha256(ok.read_bytes()).hexdigest()
+    outside = tmp_path / "outside.txt"
+    outside.write_text("different bytes\n", encoding="utf-8")
+    ok.unlink()
+    ok.symlink_to(outside)
+    link = suite / "escape_link"
+    link.symlink_to("/etc/hosts")
+    (suite / "MANIFEST.sha256").write_text(
+        f"{digest}  test_ok.py\n{'0' * 64}  escape_link\n",
+        encoding="utf-8",
+    )
+    proc = _run(root, "--check-manifest")
+    assert proc.returncode == 1, proc.stderr
+    report = json.loads(proc.stdout)
+    assert "tests/acceptance/suite/test_ok.py" in report["manifest"]["modified"]
+    assert "tests/acceptance/suite/escape_link" in report["manifest"]["modified"]
+    text = proc.stdout + proc.stderr
+    assert "/etc/hosts" not in text
+    assert str(outside) not in text
+    assert str(root) not in text
+
+
+def test_junit_file_outside_root_uses_classname(tmp_path: Path) -> None:
+    _tree(tmp_path)
+    junit = tmp_path / "junit.xml"
+    junit.write_text(
+        """<?xml version="1.0" encoding="utf-8"?>
+<testsuite>
+  <testcase classname="tests.acceptance.suite.test_cov" name="test_links" file="/etc/hosts">
+    <failure message="no"/>
+  </testcase>
+</testsuite>
+""",
+        encoding="utf-8",
+    )
+    proc = _run(tmp_path, "--junit", "junit.xml")
+    assert proc.returncode == 0, proc.stderr
+    report = json.loads(proc.stdout)
+    exact = next(row for row in report["scenarios"] if row["id"] == "recall/Remember/exact")
+    assert exact["tests"][0]["outcome"] == "failed"
+    assert "/etc/hosts" not in proc.stdout
+
+
 def test_usage_error_exits_2(tmp_path: Path) -> None:
     proc = _run(tmp_path, "--junit", "missing.xml")
     assert proc.returncode == 2

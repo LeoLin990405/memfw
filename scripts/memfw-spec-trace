@@ -30,7 +30,15 @@ class _Parser(argparse.ArgumentParser):
 
 
 def _relative(path: Path, root: Path) -> str:
-    return path.resolve().relative_to(root.resolve()).as_posix()
+    """Path relative to root. Do not resolve a final symlink out of root."""
+
+    try:
+        parent = path.parent.resolve().relative_to(root.resolve()).as_posix()
+    except ValueError as exc:
+        raise ValueError("outside root") from exc
+    if parent == ".":
+        return path.name
+    return f"{parent}/{path.name}"
 
 
 def _spec_files(root: Path) -> list[Path]:
@@ -125,7 +133,11 @@ def _read_tests(root: Path) -> tuple[list[dict[str, str]], list[str]]:
     for path in sorted(base.rglob("test_*.py")):
         if not path.is_file():
             continue
-        rel = _relative(path, root)
+        try:
+            rel = _relative(path, root)
+        except ValueError:
+            unreadable.append("outside-root")
+            continue
         try:
             tree = ast.parse(path.read_text(encoding="utf-8"))
         except (OSError, SyntaxError, UnicodeError):
@@ -201,6 +213,7 @@ def _junit_outcomes(
     found: dict[tuple[str, str], str] = {}
     for node in document.iter("testcase"):
         file_attr = node.attrib.get("file", "")
+        file_name = ""
         if file_attr:
             candidate = Path(file_attr)
             if not candidate.is_absolute():
@@ -208,8 +221,8 @@ def _junit_outcomes(
             try:
                 file_name = _relative(candidate, root)
             except ValueError:
-                continue
-        else:
+                file_name = ""
+        if not file_name:
             file_name = _file_from_classname(node.attrib.get("classname", ""), root) or ""
         if not file_name:
             continue
@@ -225,6 +238,27 @@ def _attach(row: dict[str, str], outcomes: dict[tuple[str, str], str] | None) ->
     if outcomes is not None:
         item["outcome"] = outcomes.get((row["file"], row["function"]), "missing")
     return item
+
+
+def _inside_name(path: Path, root: Path) -> str | None:
+    """Repo-relative path that does not resolve a symlink out of root."""
+
+    try:
+        parent = path.parent.resolve().relative_to(root.resolve()).as_posix()
+    except ValueError:
+        return None
+    if parent == ".":
+        return path.name
+    return f"{parent}/{path.name}"
+
+
+def _listed_file(suite: Path, root: Path, rel_path: str) -> tuple[Path, str]:
+    suite_repo = suite.resolve().relative_to(root.resolve()).as_posix()
+    prefix = suite_repo + "/"
+    if rel_path == suite_repo or rel_path.startswith(prefix):
+        return root / rel_path, rel_path
+    lexical = f"{prefix}{rel_path}" if suite_repo else rel_path
+    return suite / rel_path, lexical
 
 
 def _manifest(root: Path) -> dict[str, list[str]]:
@@ -254,16 +288,14 @@ def _manifest(root: Path) -> dict[str, list[str]]:
             if malformed:
                 modified.append(_relative(manifest, root))
                 continue
-            target = (suite / rel_path).resolve()
-            try:
-                target.relative_to(root.resolve())
-                repo_rel = target.relative_to(root.resolve()).as_posix()
-            except ValueError:
-                continue
+            opened, repo_rel = _listed_file(suite, root, rel_path)
             listed.add(repo_rel)
-            if not target.is_file():
+            try:
+                payload = opened.read_bytes()
+            except OSError:
                 missing.append(repo_rel)
-            elif hashlib.sha256(target.read_bytes()).hexdigest() != digest.strip().lower():
+                continue
+            if hashlib.sha256(payload).hexdigest() != digest_text:
                 modified.append(repo_rel)
         for path in sorted(suite.rglob("*")):
             if not path.is_file():
@@ -271,10 +303,14 @@ def _manifest(root: Path) -> dict[str, list[str]]:
             tracked = path.name == "conftest.py" or (
                 path.name.startswith("test_") and path.suffix == ".py"
             )
-            if tracked:
-                repo_rel = _relative(path, root)
-                if repo_rel not in listed:
-                    unlisted.append(repo_rel)
+            if not tracked:
+                continue
+            named = _inside_name(path, root)
+            if named is None:
+                modified.append(_relative(manifest, root))
+                continue
+            if named not in listed:
+                unlisted.append(named)
     return {
         "modified": sorted(set(modified)),
         "unlisted": sorted(set(unlisted)),
