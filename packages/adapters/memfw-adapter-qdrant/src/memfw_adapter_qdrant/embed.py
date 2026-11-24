@@ -33,6 +33,8 @@ import os
 import urllib.error
 import urllib.request
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from importlib import import_module
 from typing import Any, Protocol
 from urllib.parse import urlsplit
 
@@ -96,6 +98,133 @@ def dimension_of(embedder: Any) -> int:
     if isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= 65536:
         raise EmbedderError("bad_dimension")
     return value
+
+
+FINGERPRINT_SWITCH = "MEMFW_CATALOG_EMBEDDER_QDRANT"
+VERSION_ENV = "MEMFW_EMBEDDING_VERSION"
+QUERY_INSTRUCTION_ENV = "MEMFW_EMBEDDING_QUERY_INSTRUCTION"
+DOCUMENT_INSTRUCTION_ENV = "MEMFW_EMBEDDING_DOCUMENT_INSTRUCTION"
+
+
+def fingerprint_enabled(environ: Mapping[str, str] | None = None) -> bool:
+    """The rev37 behavior is opt-in; every legacy caller keeps the old formula."""
+
+    env = os.environ if environ is None else environ
+    return env.get(FINGERPRINT_SWITCH) == "1"
+
+
+def embedding_instruction(
+    role: str, environ: Mapping[str, str] | None = None
+) -> str:
+    """The role's environment instruction, or the legacy empty string when off."""
+
+    env = os.environ if environ is None else environ
+    if not fingerprint_enabled(env):
+        return ""
+    name = QUERY_INSTRUCTION_ENV if role == "query" else DOCUMENT_INSTRUCTION_ENV
+    return env.get(name, "")
+
+
+def instructed_texts(
+    texts: Sequence[str], *, role: str, environ: Mapping[str, str] | None = None
+) -> list[str]:
+    """Apply exactly the instruction that participates in the canonical fingerprint."""
+
+    instruction = embedding_instruction(role, environ)
+    return [instruction + text for text in texts] if instruction else list(texts)
+
+
+def _embedder_attribute_text(embedder: Any, name: str) -> str:
+    value = getattr(embedder, name, "")
+    return "" if value is None else str(value)
+
+
+@dataclass(frozen=True, slots=True)
+class EmbedderView:
+    """The complete immutable opt-in embedder configuration captured at construction."""
+
+    model: str
+    version: str
+    dimension: int
+    query_instruction: str
+    document_instruction: str
+    fingerprint: str
+    embedder_class: type[Any]
+    execution_version: str
+    execution_query_instruction: str
+    execution_document_instruction: str
+
+    @property
+    def collection(self) -> str:
+        return f"memfw-{self.fingerprint}"
+
+    def texts(self, texts: Sequence[str], *, role: str) -> list[str]:
+        instruction = self.query_instruction if role == "query" else self.document_instruction
+        return [instruction + text for text in texts] if instruction else list(texts)
+
+    def matches_execution(self, embedder: Any) -> bool:
+        """Whether the mutable object is still the execution identity that was frozen."""
+
+        model = str(getattr(embedder, "model", "") or type(embedder).__name__)
+        return (
+            type(embedder) is self.embedder_class
+            and model == self.model
+            and _embedder_attribute_text(embedder, "version") == self.execution_version
+            and dimension_of(embedder) == self.dimension
+            and _embedder_attribute_text(embedder, "query_instruction")
+            == self.execution_query_instruction
+            and _embedder_attribute_text(embedder, "document_instruction")
+            == self.execution_document_instruction
+        )
+
+
+def embedder_view_of(
+    embedder: Any, environ: Mapping[str, str] | None = None
+) -> EmbedderView:
+    """Capture every vector-semantics input once; later env/object changes cannot split it."""
+
+    contract = import_module("memfw_catalog_contract")
+    env = os.environ if environ is None else environ
+    model = str(getattr(embedder, "model", "") or type(embedder).__name__)
+    version = env.get(VERSION_ENV, "") if fingerprint_enabled(env) else ""
+    dimension = dimension_of(embedder)
+    query_instruction = embedding_instruction("query", env)
+    document_instruction = embedding_instruction("document", env)
+    fingerprint = contract.embedder_fingerprint(
+        model,
+        version,
+        dimension,
+        query_instruction,
+        document_instruction,
+    )
+    return EmbedderView(
+        model=model,
+        version=version,
+        dimension=dimension,
+        query_instruction=query_instruction,
+        document_instruction=document_instruction,
+        fingerprint=fingerprint,
+        embedder_class=type(embedder),
+        execution_version=_embedder_attribute_text(embedder, "version"),
+        execution_query_instruction=_embedder_attribute_text(embedder, "query_instruction"),
+        execution_document_instruction=_embedder_attribute_text(
+            embedder, "document_instruction"
+        ),
+    )
+
+
+def canonical_fingerprint_of(
+    embedder: Any, environ: Mapping[str, str] | None = None
+) -> str:
+    """The contract's full sha256, with version and instructions read independently."""
+
+    return embedder_view_of(embedder, environ).fingerprint
+
+
+def projection_collection_of(
+    embedder: Any, environ: Mapping[str, str] | None = None
+) -> str:
+    return embedder_view_of(embedder, environ).collection
 
 
 class EnvEmbedder:
@@ -255,10 +384,17 @@ __all__ = [
     "TIMEOUT_ENV",
     "Embedder",
     "EmbedderError",
+    "EmbedderView",
     "EnvEmbedder",
+    "canonical_fingerprint_of",
     "check_batch_size",
     "check_timeout",
     "dimension_of",
     "embedder_from_env",
+    "embedder_view_of",
+    "embedding_instruction",
+    "fingerprint_enabled",
     "fingerprint_of",
+    "instructed_texts",
+    "projection_collection_of",
 ]

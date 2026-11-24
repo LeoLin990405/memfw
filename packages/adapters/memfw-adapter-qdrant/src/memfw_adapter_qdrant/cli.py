@@ -39,9 +39,10 @@ import sys
 from pathlib import Path
 from typing import IO, Any
 
+from ._ports import ProviderUnavailable
 from .embed import EmbedderError
 from .http import QdrantError
-from .provider import DEFAULT_CLEARANCE, DEFAULT_COLLECTION, DEFAULT_URL, factory
+from .provider import DEFAULT_CLEARANCE, DEFAULT_URL, factory
 
 #: Exit status when another ``sync`` of the same vault and collection is running.
 LOCKED = 3
@@ -51,10 +52,11 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="memfw-adapter-qdrant", description=__doc__.split("\n")[0]
     )
-    parser.add_argument("command", choices=("sync", "status"))
+    parser.add_argument("command", choices=("sync", "sync-notes", "sync-concepts", "status"))
     parser.add_argument("--vault", required=True)
+    parser.add_argument("--notes-root", default=None)
     parser.add_argument("--url", default=DEFAULT_URL)
-    parser.add_argument("--collection", default=DEFAULT_COLLECTION)
+    parser.add_argument("--collection", default=None)
     parser.add_argument("--clearance", default=DEFAULT_CLEARANCE)
     parser.add_argument("--api-key-env", default="")
     parser.add_argument("--allow-remote", action="store_true")
@@ -65,16 +67,17 @@ def main(argv: list[str] | None = None) -> int:
     settings: dict[str, Any] = {
         "vault": args.vault,
         "url": args.url,
-        "collection": args.collection,
         "clearance": args.clearance,
         "api_key_env": args.api_key_env,
         "allow_remote": args.allow_remote,
     }
+    if args.collection is not None:
+        settings["collection"] = args.collection
     if args.embedding_timeout is not None:
         settings["embedding_timeout_seconds"] = args.embedding_timeout
     if args.embedding_batch_size is not None:
         settings["embedding_batch_size"] = args.embedding_batch_size
-    from .sync import batch_size_of, check_max_seconds, sync
+    from .sync import batch_size_of, check_max_seconds, sync, sync_concepts, sync_notes
 
     try:
         if args.max_seconds is not None:
@@ -90,6 +93,9 @@ def main(argv: list[str] | None = None) -> int:
     if provider.embedder is None:
         print("memfw-adapter-qdrant: no embedder (set MEMFW_EMBEDDING_URL)", file=sys.stderr)
         return 1
+    if args.command == "sync-notes" and not args.notes_root:
+        print("memfw-adapter-qdrant: sync-notes needs --notes-root", file=sys.stderr)
+        return 2
     try:
         lock = acquire_lock(provider)
     except OSError as exc:  # e.g. ENOLCK on NFS, or an unwritable state directory
@@ -100,10 +106,23 @@ def main(argv: list[str] | None = None) -> int:
         print("memfw-adapter-qdrant: another sync of this vault is running", file=sys.stderr)
         return LOCKED
     try:
-        report = sync(provider, max_seconds=args.max_seconds)
+        if args.command == "sync-notes":
+            report = sync_notes(
+                provider, notes_root=args.notes_root, max_seconds=args.max_seconds
+            )
+        elif args.command == "sync-concepts":
+            report = sync_concepts(provider, max_seconds=args.max_seconds)
+        else:
+            report = sync(provider, max_seconds=args.max_seconds)
     except (QdrantError, EmbedderError) as exc:
         print(f"memfw-adapter-qdrant: sync failed: {exc.code}", file=sys.stderr)
         return 1
+    except ProviderUnavailable as exc:
+        print(f"memfw-adapter-qdrant: sync failed: {exc}", file=sys.stderr)
+        return 1
+    except ValueError as exc:
+        print(f"memfw-adapter-qdrant: sync failed: {exc}", file=sys.stderr)
+        return 2
     finally:
         lock.close()
     print(json.dumps(report.as_dict(), sort_keys=True))

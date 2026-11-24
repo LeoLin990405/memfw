@@ -86,6 +86,8 @@ from .embed import (
     check_timeout,
     dimension_of,
     embedder_from_env,
+    embedder_view_of,
+    fingerprint_enabled,
     fingerprint_of,
 )
 from .http import QdrantClient, QdrantError, check_base_url, collection_path, is_loopback_host
@@ -104,6 +106,16 @@ DEFAULT_CLEARANCE: Final = "public,shared"
 MAX_QUERY_CHARS: Final = 512
 #: The payload fields a search asks for: references only.
 SEARCH_PAYLOAD: Final = ("memory_id", "tenant", "vault", "embedder")
+PROJECTION_SEARCH_PAYLOAD: Final = (
+    "kind",
+    "ref",
+    "memory_id",
+    "tenant",
+    "vault",
+    "embedder",
+    "sha",
+)
+_FINGERPRINT_COLLECTION = re.compile(r"^memfw-[0-9a-f]{64}$")
 #: How long a successful availability check is reused, in seconds.
 AVAILABILITY_TTL: Final = 30.0
 KNOWN: Final = frozenset(
@@ -144,6 +156,8 @@ class Settings:
     #: Embedding request timeout / batch size; None: environment, else 30 s / 16.
     embedding_timeout_seconds: float | None = None
     embedding_batch_size: int | None = None
+    #: Whether the operator explicitly named a collection (including legacy ``memfw``).
+    collection_explicit: bool = False
 
     @classmethod
     def from_mapping(cls, settings: Mapping[str, Any]) -> Settings:
@@ -160,7 +174,13 @@ class Settings:
             raise ValueError("allow_remote must be true or false")
         url = check_base_url(str(settings.get("url", DEFAULT_URL)), allow_remote=allow_remote)
         collection = settings.get("collection", DEFAULT_COLLECTION)
-        if not isinstance(collection, str) or not _COLLECTION.fullmatch(collection):
+        collection_ok = isinstance(collection, str) and (
+            _COLLECTION.fullmatch(collection)
+            or (fingerprint_enabled() and _FINGERPRINT_COLLECTION.fullmatch(collection))
+        )
+        if not collection_ok:
+            if fingerprint_enabled():
+                raise ValueError("collection must be a legacy name or memfw-<full64> when enabled")
             raise ValueError("collection must be 1-64 letters, digits, _ or -")
         api_key_env = settings.get("api_key_env", "")
         if not isinstance(api_key_env, str) or (
@@ -212,6 +232,7 @@ class Settings:
             vault_id=str(vault_id),
             embedding_timeout_seconds=embedding_timeout,
             embedding_batch_size=embedding_batch,
+            collection_explicit="collection" in settings,
         )
 
 
@@ -229,6 +250,14 @@ def tenant_filter(vault: str, embedder: str, tenant: str) -> dict[str, Any]:
             {"key": "tenant", "match": {"value": tenant}},
         ]
     }
+
+
+def kind_filter(vault: str, embedder: str, tenant: str, kind: str) -> dict[str, Any]:
+    """The complete isolation filter used by every admitted-kind query."""
+
+    found = tenant_filter(vault, embedder, tenant)
+    found["must"].append({"key": "kind", "match": {"value": kind}})
+    return found
 
 
 def server_supported(version: Any) -> bool:
@@ -256,7 +285,18 @@ def _checked_tombstones(values: Iterable[Any] | None) -> tuple[Any, ...]:
         if stone.reason not in TOMBSTONE_REASONS:
             allowed = ", ".join(sorted(TOMBSTONE_REASONS))
             raise ValueError(f"tombstone reason must be one of: {allowed}")
-        if not str(stone.ref).startswith("mem:"):
+        ref = str(stone.ref)
+        if ref.startswith("mem:"):
+            pass
+        elif fingerprint_enabled() and ref.startswith("concept:"):
+            if not re.fullmatch(r"concept:[A-Za-z0-9][A-Za-z0-9_.:-]{0,511}", ref):
+                raise ValueError("tombstone ref must be a canonical concept OID")
+        elif fingerprint_enabled() and ref.startswith("kh:"):
+            contract = import_module("memfw_catalog_contract")
+            parsed = contract.parse_object_ref(ref)
+            if parsed is None or parsed.kind != "note":
+                raise ValueError("tombstone ref must be a contained note ref")
+        else:
             raise ValueError("tombstone ref must be a memory ref")
         checked.append(stone)
     return tuple(checked)
@@ -286,9 +326,9 @@ def _read_catalog_tombstones() -> tuple[dict[str, Any], ...]:
 
 def _factory_tombstones(settings: Mapping[str, Any]) -> Iterable[Any] | None:
     configured = settings.get("tombstones")
-    if (
-        not os.environ.get("MEMFW_CATALOG_DB")
-        or os.environ.get("MEMFW_CATALOG_ADMIT_QDRANT") != "1"
+    if not os.environ.get("MEMFW_CATALOG_DB") or (
+        os.environ.get("MEMFW_CATALOG_ADMIT_QDRANT") != "1"
+        and not fingerprint_enabled()
     ):
         return configured
     catalog = _read_catalog_tombstones()
@@ -354,6 +394,22 @@ class QdrantProvider:
         self.tombstones = _checked_tombstones(tombstones)
         self.vault_key = points_key(self.root, settings.vault_id)
         self.projection_version = ""
+        self.fingerprint_enabled = fingerprint_enabled()
+        self.embedder_view = (
+            embedder_view_of(embedder)
+            if self.fingerprint_enabled and embedder is not None
+            else None
+        )
+        self._canonical_fingerprint = (
+            self.embedder_view.fingerprint if self.embedder_view is not None else ""
+        )
+        self.projection_collection = (
+            self.embedder_view.collection
+            if self.embedder_view is not None
+            and not settings.collection_explicit
+            and settings.collection == DEFAULT_COLLECTION
+            else settings.collection
+        )
         key = os.environ.get(settings.api_key_env) if settings.api_key_env else None
         self.client = QdrantClient(
             settings.url, api_key=key or None, timeout=settings.timeout_seconds
@@ -365,7 +421,54 @@ class QdrantProvider:
         return f"QdrantProvider({self.settings.url!r}, collection={self.settings.collection!r})"
 
     def embedder_fingerprint(self) -> str:
+        """Legacy 16-hex marker; deliberately unchanged for the default path."""
+
         return fingerprint_of(self.embedder) if self.embedder is not None else ""
+
+    def canonical_embedder_fingerprint(self) -> str:
+        return self._canonical_fingerprint
+
+    def projection_dimension(self) -> int:
+        if self.embedder_view is not None:
+            return self.embedder_view.dimension
+        return dimension_of(self.embedder)
+
+    def projection_texts(self, texts: Sequence[str], *, role: str) -> list[str]:
+        if self.embedder_view is not None:
+            return self.embedder_view.texts(texts, role=role)
+        # Rev37 never changes the legacy input bytes, even if the env changes later.
+        return list(texts)
+
+    def require_projection_execution(self) -> None:
+        """Reject a mutable execution object that no longer matches the frozen view."""
+
+        if self.embedder_view is None:
+            return
+        try:
+            matches = self.embedder_view.matches_execution(self.embedder)
+        except Exception:  # the execution-identity boundary fails closed
+            matches = False
+        if not matches:
+            raise ProviderUnavailable("embedder_mismatch")
+
+    def require_projection_embedder(self) -> None:
+        """Fail closed before any vector input or mutation when the collection disagrees."""
+
+        if not self.fingerprint_enabled:
+            return
+        configured = self.settings.collection
+        collection_fingerprint = (
+            self._canonical_fingerprint
+            if not self.settings.collection_explicit and configured == DEFAULT_COLLECTION
+            else configured[6:]
+            if _FINGERPRINT_COLLECTION.fullmatch(configured)
+            else ""
+        )
+        reason = import_module("memfw_catalog_contract").check_embedder(
+            self._canonical_fingerprint, collection_fingerprint
+        )
+        if reason is not None:
+            raise ProviderUnavailable(reason)
 
     # --- RecallProvider -------------------------------------------------------
 
@@ -376,6 +479,11 @@ class QdrantProvider:
             return Availability.missing("no_vault")
         if self.embedder is None:
             return Availability.missing("no_embedder")
+        if self.fingerprint_enabled:
+            try:
+                self.require_projection_embedder()
+            except ProviderUnavailable as exc:
+                return Availability.missing(str(exc))
         with self._lock:
             checked = self._checked_at
             if checked is not None and time.monotonic() - checked < AVAILABILITY_TTL:
@@ -386,7 +494,7 @@ class QdrantProvider:
             if not server_supported(info.get("version")):
                 return Availability.missing("unsupported_version")
             exists = self.client.call(
-                "GET", collection_path(self.settings.collection, "/exists"), timeout=timeout
+                "GET", collection_path(self.projection_collection, "/exists"), timeout=timeout
             )
         except QdrantError as exc:
             return Availability.missing(exc.code)
@@ -415,6 +523,7 @@ class QdrantProvider:
             return []
         if self.embedder is None:
             raise ProviderUnavailable("no_embedder")
+        self.require_projection_embedder()
         catalog: _CatalogAdmission | None = None
         if os.environ.get("MEMFW_CATALOG_ADMIT_QDRANT") == "1" and os.environ.get(
             "MEMFW_CATALOG_DB"
@@ -432,37 +541,49 @@ class QdrantProvider:
                 sqlite3.Error,
             ):
                 raise ProviderUnavailable("catalog_admission_unavailable") from None
+        prepared = self.projection_texts([query], role="query")
+        self.require_projection_execution()
         try:
             if isinstance(self.embedder, EnvEmbedder):
                 # A long sync timeout must not pin the worker: never wait for the query
                 # embedding longer than the default 30 s (or a larger budget). Not the
                 # budget itself: a cold model on a slow host needs time to load.
                 (vector,) = self.embedder.embed(
-                    [query],
+                    prepared,
                     role="query",
                     timeout=min(
                         self.embedder.timeout, max(budget.timeout_seconds, DEFAULT_TIMEOUT)
                     ),
                 )
             else:  # an injected embedder: its own timeout, called exactly as before
-                (vector,) = self.embedder.embed([query], role="query")
-            if len(vector) != dimension_of(self.embedder):
+                (vector,) = self.embedder.embed(prepared, role="query")
+            if len(vector) != self.projection_dimension():
                 raise ProviderUnavailable("embedding_bad_response")
         except EmbedderError as exc:
             raise ProviderUnavailable(exc.code) from None
-        fingerprint = self.embedder_fingerprint()
+        fingerprint = (
+            self.canonical_embedder_fingerprint()
+            if self.fingerprint_enabled
+            else self.embedder_fingerprint()
+        )
         body = {
             "query": [float(value) for value in vector],
             "limit": cap,
-            "filter": tenant_filter(self.vault_key, fingerprint, tenant),
-            "with_payload": list(SEARCH_PAYLOAD),
+            "filter": (
+                kind_filter(self.vault_key, fingerprint, tenant, "memory")
+                if self.fingerprint_enabled
+                else tenant_filter(self.vault_key, fingerprint, tenant)
+            ),
+            "with_payload": list(
+                PROJECTION_SEARCH_PAYLOAD if self.fingerprint_enabled else SEARCH_PAYLOAD
+            ),
             "with_vector": False,
         }
         timeout = min(self.settings.timeout_seconds, max(0.1, budget.timeout_seconds))
         try:
             result = self.client.call(
                 "POST",
-                collection_path(self.settings.collection, "/points/query"),
+                collection_path(self.projection_collection, "/points/query"),
                 body,
                 timeout=timeout,
             )
@@ -487,6 +608,15 @@ class QdrantProvider:
                 or payload.get("vault") != self.vault_key
                 or payload.get("embedder") != fingerprint
                 or memory_id in seen
+                or (
+                    self.fingerprint_enabled
+                    and (
+                        payload.get("kind") != "memory"
+                        or payload.get("ref") != f"mem:{memory_id}"
+                        or not isinstance(payload.get("sha"), str)
+                        or not payload.get("sha")
+                    )
+                )
             ):
                 continue  # never trust the service with isolation
             if not isinstance(score, (int, float)) or not math.isfinite(score):
@@ -562,6 +692,7 @@ __all__ = [
     "DEFAULT_COLLECTION",
     "DEFAULT_URL",
     "NAME",
+    "PROJECTION_SEARCH_PAYLOAD",
     "SEARCH_PAYLOAD",
     "SERVER_SERIES",
     "SERVER_VERSION",
@@ -570,6 +701,7 @@ __all__ = [
     "Settings",
     "__version__",
     "factory",
+    "kind_filter",
     "server_supported",
     "tenant_filter",
 ]
