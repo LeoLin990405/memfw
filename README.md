@@ -934,7 +934,8 @@ By convention, every change passes these gates before it is merged.
 | Check | Result |
 |---|---|
 | Python 3.14.8 full suite | 7,485 passed, 28 skipped, exit 0 |
-| Python 3.11.16 full suite | 7,485 passed, 28 skipped, 1 teardown error, exit 1. Same file alone: 23 passed, exit 0. Class: the live conversation store's modification time changed during the run |
+| Python 3.11.16 full suite on `185ea164` | 7,485 passed, 28 skipped, 1 teardown error, exit 1. Same file alone: 23 passed, exit 0. Class: the live conversation store's modification time changed during the run |
+| Retest on the version commit `350cb5a` | Python 3.14.8 and 3.11.16: 7,485 passed, 28 skipped, exit 0. The teardown error did not recur |
 | Gitea preflight on `185ea164` | run 196, 6/6 success (1134s). Jobs: linux-shard (0), linux-shard (1), linux-shard (2), quality, standalone, macos |
 | Public-bank kernel comparison | 待补 |
 | Private-bank paired comparison | 待补 |
