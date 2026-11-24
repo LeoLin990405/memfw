@@ -13,13 +13,13 @@ from typing import Any
 import pytest
 import yaml
 from memfw_catalog.builder import CatalogBuilder
+from memfw_catalog.ontology_provider import CatalogOntologyProvider, factory
 from memfw_catalog_contract import Tombstone
 
 from memfw.core.repository import Repository
 from memfw.index import MemoryIndex
 from memfw.ports import Availability, Candidate, RecallBudget
 from memfw.recall import Coordinator, FilterPolicy, MemoryMeta, Resolution, SegmentResolution
-from memfw.recall.ontology_catalog import CatalogOntologyProvider, factory
 from memfw.recall.policy import catalog_evaluate
 from memfw.runtime import build_runtime
 from memfw.runtime.recall_adapters import AdapterEntry, load_adapters
@@ -278,7 +278,7 @@ def test_only_explicit_adapter_configuration_loads_the_factory(
     root, database = _policy_catalog(tmp_path)
     monkeypatch.setenv("MEMFW_CATALOG_DB", str(database))
     loaded = load_adapters(
-        [AdapterEntry("memfw.recall.ontology_catalog:factory")],
+        [AdapterEntry("memfw_catalog.ontology_provider:factory")],
         root=root,
         embedder=None,
     )
@@ -400,7 +400,7 @@ def test_real_runtime_adapter_filters_active_memory_and_note_tombstones_without_
             "recall": {
                 "adapters": [
                     {
-                        "factory": "memfw.recall.ontology_catalog:factory",
+                        "factory": "memfw_catalog.ontology_provider:factory",
                         "options": {"scope": "project:workshop"},
                     }
                 ],

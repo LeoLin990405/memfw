@@ -1,7 +1,7 @@
 """Opt-in lexical ontology recall over ``MEMFW_CATALOG_DB``.
 
 Nothing imports this module on the default recall path. Operators must name
-``memfw.recall.ontology_catalog:factory`` explicitly under
+``memfw_catalog.ontology_provider:factory`` explicitly under
 ``runtime.recall.adapters``; the factory then reads ``MEMFW_CATALOG_DB``.
 Missing, corrupt or stale state marks only this provider unavailable.
 
@@ -21,9 +21,9 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Literal
 
-from memfw_catalog.query import MAX_QUERY_LIMIT, AboutHit, CatalogQuery, CatalogQueryError
-
 from memfw.ports import Availability, Candidate, ProviderUnavailable, RecallBudget
+
+from .query import MAX_QUERY_LIMIT, AboutHit, CatalogQuery, CatalogQueryError
 
 NAME = "catalog-ontology"
 #: Documented lexical approximations, also stable enough for diagnostics/tests.

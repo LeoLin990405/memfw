@@ -33,7 +33,8 @@ New retrieval and write-back behavior is default off:
   attestation producer. It is currently a no-op and cannot enable staging;
   every write-back request fails closed with `knowledge_usage_unavailable`.
 - The catalog ontology provider is registered only by explicit
-  `runtime.recall.adapters` configuration and requires `MEMFW_CATALOG_DB`.
+  `runtime.recall.adapters` configuration using
+`memfw_catalog.ontology_provider:factory` and requires `MEMFW_CATALOG_DB`.
   No adapter configuration means no import, query or output change.
 
 Rollback is `unset <switch>` and rerunning the query/task. Remove the explicit
