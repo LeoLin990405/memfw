@@ -360,11 +360,14 @@ def memory_cited_by(
     event. The K4 live-vault checks apply tenant, clearance and source filters.
     """
 
-    from memfw.ports.refs import canonical_ref
+    from memfw.ports.refs import canonical_ref, normalize_object_ref
 
     if not isinstance(kh_ref, str) or not kh_ref.strip():
         raise GraphError("kh_ref is empty")
-    canonical = canonical_ref(kh_ref.strip())
+    text = kh_ref.strip()
+    # catalog-v1 §2: the legacy note:<path>[#heading] spelling becomes kh:; a
+    # note:<path>#<heading>#<part> chunk ref stays note: and is refused below.
+    canonical = normalize_object_ref(text) if text.startswith("note:") else canonical_ref(text)
     if canonical is None or not canonical.startswith("kh:"):
         raise GraphError("kh_ref must be a valid kh: note ref")
     found = graph_match(

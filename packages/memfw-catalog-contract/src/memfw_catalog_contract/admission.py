@@ -95,6 +95,17 @@ class AdmissionProfile:
             raise ValueError("stage/off_host apply only to the projection profile")
         if self.temporal_mode not in (None, "strict", "index"):
             raise ValueError("unknown temporal mode")
+        # catalog-v1 §6: a tenant key the selected stage would ignore is invalid
+        # configuration, never a silently disabled tenant filter.
+        if self.name in {"compat", "strict"} and self.tenants is not None:
+            raise ValueError("tenants applies only to the projection resolve stage; use tenant")
+        if (
+            self.name == "projection"
+            and self.stage == "resolve"
+            and isinstance(self.tenant, str)
+            and self.tenant != ""
+        ):
+            raise ValueError("tenant does not apply to the projection resolve stage; use tenants")
 
         def strings(value: object, name: str) -> tuple[str, ...]:
             if isinstance(value, (str, bytes, bytearray)):
@@ -424,9 +435,10 @@ def _projection_build(obj: ObjectRecord, profile: AdmissionProfile) -> Verdict:
     if obj.tier in profile.exclude_tiers:
         return Verdict("cold")
     if obj.join_status != "ok":
-        return Verdict(obj.join_status or "unjoined")
+        # admit-everywhere-v1 §2: a blank join state has the fixed reason code.
+        return Verdict(obj.join_status if obj.join_status.strip() else "unjoined")
     if isinstance(obj.lifecycle, str) and obj.lifecycle in profile.exclude_lifecycle:
-        return Verdict(obj.lifecycle or "lifecycle")
+        return Verdict(obj.lifecycle if obj.lifecycle.strip() else "lifecycle")
     privacy = _privacy(obj)
     skipped = _clearance(frozenset(profile.skip_privacy), profile)
     if privacy in skipped or (profile.off_host and privacy not in {"public", "shared"}):
