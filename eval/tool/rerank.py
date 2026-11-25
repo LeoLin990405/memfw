@@ -8,7 +8,10 @@ response. Failures carry only the fixed codes ``reranker_error`` and
 ``reranker_invalid``; no query, document, or response text is kept.
 
 Requests go to a loopback endpoint only, never through a proxy, and never
-follow a redirect.
+follow a redirect. ``timeout_seconds`` is a hard wall-clock bound on each
+HTTP attempt; a question makes at most ``ceil(candidates / batch_size) *
+(retries + 1)`` attempts. A question is marked as timed out when any of its
+attempts timed out.
 """
 
 from __future__ import annotations
@@ -16,6 +19,7 @@ from __future__ import annotations
 import ipaddress
 import json
 import socket
+import threading
 import urllib.request
 from collections.abc import Callable, Mapping, Sequence
 from math import isfinite
@@ -117,6 +121,33 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 
 
 def _open(request: urllib.request.Request, timeout: float) -> bytes:
+    """One request with a hard wall-clock bound of ``timeout`` seconds.
+
+    urllib's ``timeout`` bounds each socket operation, so a server that sends
+    one byte at a time can hold a request far longer. The request runs in a
+    daemon thread; if it is not done by the deadline it is a timeout, and the
+    thread ends on its own socket timeout.
+    """
+
+    box: dict[str, Any] = {}
+
+    def work() -> None:
+        try:
+            box["body"] = _open_once(request, timeout)
+        except BaseException as exc:  # noqa: BLE001 - handed to the caller
+            box["error"] = exc
+
+    worker = threading.Thread(target=work, name="eval-rerank-http", daemon=True)
+    worker.start()
+    worker.join(timeout)
+    if worker.is_alive():
+        raise TimeoutError("reranker_error")
+    if "error" in box:
+        raise box["error"]
+    return bytes(box["body"])
+
+
+def _open_once(request: urllib.request.Request, timeout: float) -> bytes:
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
     with opener.open(request, timeout=timeout) as response:
         status = getattr(response, "status", 200)
@@ -163,7 +194,7 @@ class HttpRerank:
                 "top_n": len(documents),
             }
         payload = json.dumps(body, ensure_ascii=False).encode("utf-8")
-        last: BaseException | None = None
+        timed_out = False
         for _attempt in range(int(self.config["retries"]) + 1):
             request = urllib.request.Request(
                 str(self.config["endpoint"]),
@@ -175,10 +206,10 @@ class HttpRerank:
                 raw = self._open(request, float(self.config["timeout_seconds"]))
                 parsed = json.loads(raw.decode("utf-8"))
             except Exception as exc:  # noqa: BLE001 - degrade boundary, no text kept
-                last = exc
+                timed_out = timed_out or _is_timeout(exc)
                 continue
             return _rows(parsed, len(documents), tei)
-        raise RerankError(timeout=last is not None and _is_timeout(last)) from None
+        raise RerankError(timeout=timed_out) from None
 
 
 def _rows(parsed: Any, n: int, tei: bool) -> list[tuple[float, int]]:

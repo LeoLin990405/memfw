@@ -54,6 +54,7 @@ class Reply:
     body: bytes = b""
     delay: float = 0.0
     drop: bool = False
+    drip: float = 0.0
 
 
 def scored_payload(body: dict[str, Any]) -> Any:
@@ -123,7 +124,13 @@ def _handler(state: FakeRerank) -> type[http.server.BaseHTTPRequestHandler]:
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(reply.body)))
                 self.end_headers()
-                self.wfile.write(reply.body)
+                if reply.drip:
+                    for byte in reply.body:
+                        self.wfile.write(bytes([byte]))
+                        self.wfile.flush()
+                        time.sleep(reply.drip)
+                else:
+                    self.wfile.write(reply.body)
             except OSError:
                 return
 
@@ -920,6 +927,7 @@ def test_summary_items_and_manifest_carry_the_rerank_block(
     }
     assert summary["arms"]["rr"]["rerank"] == {
         "config": config,
+        "complete": False,
         "n": 3,
         "applied": 1,
         "fallback": 1,
@@ -985,3 +993,56 @@ def test_a_dev_run_never_sends_held_out_queries(tmp_path: Path, fake: FakeRerank
     for qid in held:
         for path in out.iterdir():
             assert qid not in path.read_text(encoding="utf-8")
+
+
+# --------------------------------------------------------------- review fixes
+
+
+def test_a_dripping_server_hits_the_hard_deadline(tmp_path: Path, fake: FakeRerank) -> None:
+    """Each byte arrives well inside the socket timeout; the whole answer does not."""
+
+    def drip(_n: int, body: Any, _path: str) -> Reply:
+        return Reply(body=json.dumps(scored_payload(body)).encode(), drip=0.05)
+
+    fake.script = drip
+    bank = _Bank([0.1, 0.2, 0.3, 0.9])
+    arm = _on(**_cfg(fake.url("/v1/rerank"), candidates=4, timeout_seconds=0.5, retries=0))
+    started = time.monotonic()
+    summary, items = _run(tmp_path / "out", [_question("ordinary-0030", 0)], [arm], bank, k=1)
+    assert time.monotonic() - started < 2.0
+    assert (items[0]["rerank"], items[0]["rerank_timeout"]) == ("reranker_error", True)
+    assert items[0]["hit_at_10"] == 1  # fused order kept
+    block = summary["arms"]["rr"]["rerank"]
+    assert (block["fallback"], block["timeout"], block["complete"]) == (1, 1, False)
+
+
+def test_a_timeout_on_any_attempt_sets_the_flag(tmp_path: Path, fake: FakeRerank) -> None:
+    def script(n: int, body: Any, _path: str) -> Reply:
+        if n == 0:
+            return Reply(body=json.dumps(scored_payload(body)).encode(), delay=0.8)
+        return Reply(drop=True)
+
+    fake.script = script
+    bank = _Bank([0.1, 0.2, 0.3, 0.9])
+    arm = _on(**_cfg(fake.url("/v1/rerank"), candidates=4, timeout_seconds=0.2, retries=1))
+    summary, items = _run(tmp_path / "out", [_question("ordinary-0031", 0)], [arm], bank, k=1)
+    assert len(fake.requests) == 2
+    assert (items[0]["rerank"], items[0]["rerank_timeout"]) == ("reranker_error", True)
+    assert summary["arms"]["rr"]["rerank"]["timeout"] == 1
+
+
+def test_rerank_with_a_memory_floor_is_refused() -> None:
+    arm = {**_on(**_cfg("http://127.0.0.1:9/v1/rerank")), "memory_floor": 2}
+    _reject(arm, "rerank_floor")
+    off = {**_off(), "memory_floor": 2}
+    assert validate_arm(off)["memory_floor"] == 2
+
+
+def test_complete_is_true_only_without_fallbacks(tmp_path: Path, fake: FakeRerank) -> None:
+    bank = _Bank([0.1, 0.2, 0.3, 0.9], per_question={"ordinary-0033": []})
+    arm = _on(**_cfg(fake.url("/v1/rerank"), candidates=4))
+    questions = [_question("ordinary-0032", 3), _question("ordinary-0033", 3)]
+    summary, _items = _run(tmp_path / "out", questions, [arm], bank, k=1)
+    block = summary["arms"]["rr"]["rerank"]
+    assert (block["applied"], block["empty"], block["fallback"]) == (1, 1, 0)
+    assert block["complete"] is True

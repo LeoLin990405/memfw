@@ -53,6 +53,10 @@ def validate_arm(arm: dict[str, Any]) -> dict[str, Any]:
         if "rerank_backend" not in arm:
             raise ValueError("rerank_config_missing")
         rerank_backend = validate_rerank_config(arm["rerank_backend"])
+        if arm.get("memory_floor") is not None:
+            # A rerank reorders the head and would push reserved memory slots
+            # out of the top k, so the floor would no longer hold.
+            raise ValueError("rerank_floor")
     elif "rerank_backend" in arm:
         raise ValueError("rerank_config_unused")
     raw_weights = arm.get("weights", {})

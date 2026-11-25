@@ -261,12 +261,16 @@ def _rerank_report(config: Mapping[str, Any], rows: Sequence[Mapping[str, Any]])
     reasons = {
         code: outcomes[code] for code in ("reranker_error", "reranker_invalid") if outcomes[code]
     }
+    fallback = sum(reasons.values())
     return {
         "config": dict(config),
+        # True only when every question that had candidates was reranked. A
+        # rerank-on vs rerank-off comparison is only a model comparison then.
+        "complete": fallback == 0,
         "n": len(rows),
         "applied": outcomes["applied"],
         "empty": outcomes["empty"],
-        "fallback": sum(reasons.values()),
+        "fallback": fallback,
         "timeout": sum(1 for row in rows if row["rerank_timeout"]),
         "reasons": reasons,
     }
