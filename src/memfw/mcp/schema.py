@@ -320,6 +320,14 @@ TOOLS: list[dict[str, Any]] = [
                     "default": False,
                     "description": "default mode: add archived to each result",
                 },
+                "with_session_card": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": (
+                        "default mode: add a session_card (summary, tags, suggested_start) "
+                        "to each result; two_stage always carries cards"
+                    ),
+                },
                 "windows": {
                     "type": "integer",
                     "default": 2,
