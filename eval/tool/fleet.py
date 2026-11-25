@@ -131,11 +131,11 @@ class FleetPair:
         if unmapped:
             reasons.append("fleet_unmapped")
         health = payload.get("retrieval_health")
-        by_source = (
-            normalize_health_by_source(health.get("by_source"))
-            if isinstance(health, dict)
-            else None
-        )
+        by_source = None
+        if isinstance(health, dict) and "by_source" in health:
+            by_source = normalize_health_by_source(health["by_source"])
+            if by_source is None:
+                reasons.append("fleet_by_source_invalid")
         return hits, list(dict.fromkeys(reasons)), by_source
 
 

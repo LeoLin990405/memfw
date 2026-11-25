@@ -427,3 +427,165 @@ def test_sources_module_does_not_import_memfw() -> None:
         check=True,
     )
     assert out.stdout.strip() == "False"
+
+
+BANK_ARM = {**ARM, "name": "bank", "qdrant": True}
+
+
+def _bank_question(index: int) -> dict:
+    return _question(index)
+
+
+class _Bank:
+    """Eval-bank channels: each one searches all three sources at once."""
+
+    def __init__(self, *, qdrant: str = "ok", memory_reason: str = "") -> None:
+        self.qdrant = qdrant
+        self.memory_reason = memory_reason
+
+    def retrieve(self, question: dict, arm: dict) -> list[dict]:
+        index = int(question["id"].split("-")[1])
+        memory: dict = {
+            "name": "memory",
+            "hits": [
+                {"id": f"mem:gold-{index}"},
+                {"id": f"kh:catalog/gold-{index}.md#Current"},
+                {"id": f"conv:paper:sess-{index}@0"},
+                {"id": "mem:other"},
+            ],
+        }
+        if self.memory_reason:
+            memory["reasons"] = [self.memory_reason]
+        qdrant: dict = {"name": "qdrant", "hits": [{"id": f"kh:catalog/gold-{index}.md#Current"}]}
+        if self.qdrant != "ok":
+            qdrant = {"name": "qdrant", "hits": [], "reason": "qdrant_unavailable"}
+        return [memory, qdrant]
+
+
+def test_bank_channels_cover_all_three_sources() -> None:
+    questions = [_bank_question(index) for index in range(2)]
+    summary = run_questions(questions, [BANK_ARM], _Bank(), split="all", k=10)
+    by_source = summary["by_source"]
+    for category in ("memory", "notes", "conversations"):
+        entry = by_source[category]["bank"]
+        assert entry["availability"] == {"ok": 2}, category
+        assert entry["hit_count_total"] <= entry["candidate_count_total"], category
+    assert by_source["memory"]["bank"]["candidate_count_total"] == 4
+    assert by_source["notes"]["bank"]["candidate_count_total"] == 4
+    assert by_source["conversations"]["bank"]["candidate_count_total"] == 2
+    assert by_source["notes"]["bank"]["source_statuses"] == {
+        "memory": {"ok": 2},
+        "qdrant": {"ok": 2},
+    }
+
+
+def test_one_bank_channel_down_degrades_every_source() -> None:
+    questions = [_bank_question(index) for index in range(3)]
+    summary = run_questions(questions, [BANK_ARM], _Bank(qdrant="down"), split="all", k=10)
+    for category in ("memory", "notes", "conversations"):
+        entry = summary["by_source"][category]["bank"]
+        assert entry["availability"] == {"degraded": 3}, category
+        assert entry["source_statuses"]["qdrant"] == {"unavailable": 3}
+
+
+def test_reason_with_hits_is_degraded_not_ok() -> None:
+    questions = [_bank_question(index) for index in range(2)]
+    backend = _Bank(memory_reason="fleet_fallback")
+    summary = run_questions(questions, [ARM], backend, split="all", k=10)
+    entry = summary["by_source"]["notes"]["mixed"]
+    assert entry["availability"] == {"degraded": 2}
+    assert entry["source_statuses"]["memory"] == {"ok": 2}
+
+
+def test_failed_bank_channel_marks_every_source_unavailable() -> None:
+    class Down:
+        def retrieve(self, q: dict, arm: dict) -> list[dict]:
+            return [{"name": "memory", "hits": [], "reasons": ["fleet_unavailable"]}]
+
+    summary = run_questions([_question(0)], [ARM], Down(), split="all", k=10)
+    for category in ("memory", "notes", "conversations"):
+        assert summary["by_source"][category]["mixed"]["availability"] == {"unavailable": 1}
+
+
+def test_real_kernel_bank_reports_every_source(tmp_path: Path) -> None:
+    from eval.tool.kernel import KernelIndex
+
+    bank = tmp_path / "bank"
+    (bank / "vault").mkdir(parents=True)
+    (bank / "notes" / "catalog").mkdir(parents=True)
+    (bank / "conversations").mkdir(parents=True)
+    (bank / "vault" / "a.md").write_text(
+        "---\nid: mem:amber-lamp\nstatus: current\n---\nThe amber lamp has seven wicks.\n",
+        encoding="utf-8",
+    )
+    (bank / "notes" / "catalog" / "amber.md").write_text(
+        "# Current\nThe amber lamp sits on the north shelf.\n", encoding="utf-8"
+    )
+    (bank / "conversations" / "c.jsonl").write_text(
+        json.dumps({"id": "conv:paper:sess-amber@0", "text": "we moved the amber lamp"}) + "\n",
+        encoding="utf-8",
+    )
+    question = {
+        **_question(0),
+        "query": "amber lamp",
+        "gt_memory": ["mem:amber-lamp"],
+        "gt_notes": ["kh:catalog/amber.md#Current"],
+        "gt_conversations": ["conv:paper:sess-amber@0"],
+    }
+    arm = {**ARM, "name": "kernel", "bm25s": True, "fusion": "rrf"}
+    summary = run_questions([question], [arm], KernelIndex(bank), split="all", k=10)
+    for category in ("memory", "notes", "conversations"):
+        entry = summary["by_source"][category]["kernel"]
+        assert entry["availability"] == {"ok": 1}, category
+        assert entry["candidate_count_total"] >= entry["hit_count_total"] >= 1, category
+        assert entry["hit_at_10_strict"] == 1.0, category
+
+
+def test_unsafe_provider_names_are_replaced() -> None:
+    rows = [
+        {"source": "ordinary-0001", "status": "ok"},
+        {"source": "secret-plan.md", "status": "ok"},
+        {"source": "a/b", "status": "ok"},
+        {"source": "fts", "status": "Bad Status!"},
+    ]
+
+    class Leaky:
+        def retrieve(self, q: dict, arm: dict) -> list[dict]:
+            return [{"name": "x", "hits": [{"id": "mem:gold-0"}], "scope": rows}]
+
+    summary = run_questions([_question(0)], [ARM], Leaky(), split="all", k=10)
+    text = json.dumps(summary["by_source"])
+    for unsafe in ("ordinary-0001", "secret-plan", "a/b", "Bad Status"):
+        assert unsafe not in text
+    assert summary["by_source"]["other"]["mixed"]["source_statuses"] == {"invalid": {"ok": 3}}
+    assert summary["by_source"]["memory"]["mixed"]["source_statuses"] == {"fts": {"invalid": 1}}
+
+
+def test_malformed_alternatives_are_ignored() -> None:
+    question = {**_question(0), "gt_alternatives": 5}
+    summary = run_questions([question], [ARM], _Mixed(), split="all", k=10)
+    assert summary["by_source"]["memory"]["mixed"]["hit_at_10_loose"] == 1.0
+    question = {**_question(0), "gt_alternatives": "mem:gold-0"}
+    summary = run_questions([question], [ARM], _Mixed(), split="all", k=10)
+    assert summary["by_source"]["memory"]["mixed"]["n_gold"] == 1
+
+
+def test_fleet_malformed_by_source_is_flagged(tmp_path: Path) -> None:
+    from eval.tool.fleet import FleetPair
+
+    bank = tmp_path / "bank"
+    (bank / "vault").mkdir(parents=True)
+    (bank / "vault" / "a.md").write_text(
+        "---\nid: mem:a\nstatus: current\n---\nAlpha.\n", encoding="utf-8"
+    )
+    script = tmp_path / "cli.py"
+    payload = {
+        "ok": True,
+        "results": [{"eval_id": "mem:a"}],
+        "retrieval_health": {"mode": "full", "by_source": {"memory": {"status": "great"}}},
+    }
+    script.write_text("import json\nprint(json.dumps(" + repr(payload) + "))\n", encoding="utf-8")
+    pair = FleetPair(bank, [sys.executable, str(script)])
+    channels = pair.retrieve({"id": "ordinary-0000", "query": "Alpha"}, {"fleet": "recall"})
+    assert "by_source" not in channels[0]
+    assert channels[0]["reasons"] == ["fleet_by_source_invalid"]

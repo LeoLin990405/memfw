@@ -6,11 +6,12 @@ that visible.
 
 Two kinds of category are used, and they are not the same thing:
 
-* A provider category comes from the provider (channel or scope row) name,
+* A provider category comes from the provider (scope row or channel) name,
   through ``eval_source_category``. It drives ``availability``,
-  ``source_statuses``, and ``candidate_count_total``. The bank channels
-  ``memory``, ``bm25s`` and ``qdrant`` all count as memory providers, even
-  though the eval bank puts notes and conversations in the same index.
+  ``source_statuses``, and ``candidate_count_total``. The eval tool's own
+  channels ``memory``, ``bm25s`` and ``qdrant`` are the exception: each one
+  searches the whole bank, so it counts for all three sources, and its
+  candidates are split by id prefix.
 * An item category comes from the id prefix, through
   ``gold_source_category``. It drives the rank metrics and
   ``hit_count_total``. Eval hits carry no provider list, so the contract's
@@ -77,7 +78,12 @@ _GOLD_PREFIXES = (
     ("conv:", "conversations"),
 )
 _GOLD_FIELDS = ("gt_memory", "gt_notes", "gt_conversations")
-_PROVIDER = re.compile(r"^[A-Za-z0-9._-]{1,40}$")
+# No dots or slashes (file names, paths) and no question-id shape.
+_PROVIDER = re.compile(r"^[A-Za-z][A-Za-z0-9_-]{0,31}$")
+_QUESTION_ID = re.compile(r"^[a-z]+-[0-9]{4}$")
+# The eval tool's own channels. Each one searches the whole bank: memory,
+# notes, and conversations together.
+_BANK_CHANNELS = frozenset({"memory", "bm25s", "qdrant"})
 _STATUS = re.compile(r"^[a-z][a-z0-9_]{0,23}$")
 
 
@@ -131,9 +137,11 @@ def extract_gold_by_source(question: Mapping[str, Any]) -> dict[str, list[str]]:
 def scope_breakdown(scope: Sequence[Any]) -> dict[str, dict[str, Any]]:
     """Per-category status from kernel-shaped scope rows.
 
-    Matches ``memfw.retrieval.health.source_breakdown_from_scope(scope)`` with
-    no ``hits``. A ``hit_count`` or ``candidate_count`` that is a bool or
-    negative raises ``ValueError("scope")``.
+    For well-formed rows this matches
+    ``memfw.retrieval.health.source_breakdown_from_scope(scope)`` with no
+    ``hits``. Unlike the kernel, a ``hit_count`` or ``candidate_count`` that
+    is not a non-negative int raises ``ValueError("scope")`` instead of
+    counting as 0 (contract 5.1 rejects such rows on the eval side).
     """
 
     rows = [_scope_row(row) for row in scope]
@@ -163,16 +171,17 @@ def question_split(
                 if row is not None:
                     rows.append(row)
             continue
-        rows.append(_channel_row(channel))
+        rows.extend(_channel_rows(channel))
     from_rows = _breakdown(rows)
 
     gold = extract_gold_by_source(question)
     refused = question.get("category") == "refusal" or bool(question.get("refusal"))
     ids = _unique([hit.get("id") for hit in fused if isinstance(hit, Mapping)])
     kept: Counter[str] = Counter(gold_source_category(item) for item in ids)
-    alternatives = [
-        item for item in question.get("gt_alternatives", []) or [] if isinstance(item, str)
-    ]
+    raw_alternatives = question.get("gt_alternatives")
+    if not isinstance(raw_alternatives, (list, tuple)):
+        raw_alternatives = []
+    alternatives = [item for item in raw_alternatives if isinstance(item, str)]
 
     categories = list(EVAL_SOURCE_CATEGORIES)
     if gold.get("other") or "other" in from_rows or any("other" in one for one in health):
@@ -337,26 +346,37 @@ def _scope_row(row: Any) -> dict[str, Any] | None:
     }
 
 
-def _channel_row(channel: Mapping[str, Any]) -> dict[str, Any]:
-    """A bank channel with no scope: one row named after the channel."""
+def _channel_rows(channel: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """Rows for a channel with no scope, named after the channel."""
 
     name = str(channel.get("name", "")).strip() or "unnamed"
-    hits = channel.get("hits") or []
+    hits = [hit for hit in channel.get("hits") or [] if isinstance(hit, Mapping)]
     reasons = [channel.get("reason")]
     extra = channel.get("reasons")
     if isinstance(extra, list):
         reasons.extend(extra)
     flagged = any(isinstance(item, str) and item for item in reasons)
     status = "unavailable" if flagged and not hits else "ok"
-    return {
-        "source": name,
-        "category": eval_source_category(name),
-        "status": status,
-        # A channel that answered with a reason is degraded but still ok.
-        "degraded": flagged,
-        "candidate_count": len(hits),
-        "hit_count": 0,
-    }
+    if name in _BANK_CHANNELS:
+        per_category = Counter(gold_source_category(hit.get("id")) for hit in hits)
+        categories = list(EVAL_SOURCE_CATEGORIES)
+        if per_category.get("other"):
+            categories.append("other")
+    else:
+        per_category = Counter({eval_source_category(name): len(hits)})
+        categories = [eval_source_category(name)]
+    return [
+        {
+            "source": name,
+            "category": category,
+            "status": status,
+            # A channel that answered with a reason is degraded but still ok.
+            "degraded": flagged,
+            "candidate_count": per_category.get(category, 0),
+            "hit_count": 0,
+        }
+        for category in categories
+    ]
 
 
 def _breakdown(rows: Sequence[Mapping[str, Any]]) -> dict[str, dict[str, Any]]:
@@ -411,7 +431,8 @@ def _combine(statuses: Sequence[str]) -> str:
 def _provider_statuses(counter: Counter[tuple[str, str]]) -> dict[str, dict[str, int]]:
     out: dict[str, dict[str, int]] = {}
     for (provider, status), count in counter.items():
-        provider = provider if _PROVIDER.fullmatch(provider) else "invalid"
+        safe = _PROVIDER.fullmatch(provider) and not _QUESTION_ID.fullmatch(provider)
+        provider = provider if safe else "invalid"
         status = status if _STATUS.fullmatch(status) else "invalid"
         bucket = out.setdefault(provider, {})
         bucket[status] = bucket.get(status, 0) + count
