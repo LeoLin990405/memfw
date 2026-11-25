@@ -87,16 +87,6 @@ NON_STRING = [
     pytest.param(b"host-a", id="bytes"),
 ]
 
-DEFECT_NONSTR_IDENTITY = (
-    "缺陷：meta-rule-v1.md §4.2/§4.3 + CONVENTIONS §6.1 — 非字符串身份字段被 str() "
-    "强转后照常构建候选（如 source_app=\"['host-a']\"），而 null/空/空白同字段会被拒；"
-    "应 fail-closed 拒绝"
-)
-DEFECT_NONSTR_AGENT = (
-    "缺陷：meta-rule-v1.md §3.2/§3.4 — 非字符串 agent 被 str() 强转并写进可信收窄头"
-    "（如 agent=['host-a']）与 meta_version，null/空/空白则被拒；应 fail-closed 拒绝"
-)
-
 
 def _api() -> types.SimpleNamespace:
     from memfw.meta import lifecycle, renderer, rules, writeback
@@ -376,7 +366,6 @@ def test_writeback_identity_emptyish_is_rejected(field: str, value: Any) -> None
 
 @pytest.mark.parametrize("value", NON_STRING)
 @pytest.mark.parametrize("field", ["source_app", "source_session"])
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=DEFECT_NONSTR_IDENTITY)
 def test_writeback_identity_non_string_is_rejected(field: str, value: Any) -> None:
     """meta-rule-v1.md §4.2 + CONVENTIONS §6.1：身份字段非字符串时拒绝，不得 str() 强转。"""
     api = _api()
@@ -409,11 +398,6 @@ def test_writeback_identity_is_stored_stripped(field: str) -> None:
         pytest.param("app\\a", id="backslash"),
         pytest.param("app\x00a", id="nul"),
     ],
-)
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason="缺陷：memory-write-v1.md §3.1 — 写回候选进入 _candidates/remember/，source_app 含 / \\ .. NUL 应拒绝，实测照常构建",
 )
 def test_writeback_source_app_path_like_is_rejected(value: str) -> None:
     """memory-write-v1.md §3.1 + meta-rule-v1.md §4.2：source_app 含路径分隔、.. 或 NUL 时不得构建候选。"""
@@ -469,7 +453,6 @@ def test_meta_feedback_emptyish_identity_is_rejected(field: str, value: Any) -> 
 
 @pytest.mark.parametrize("value", NON_STRING)
 @pytest.mark.parametrize("field", ["source_app", "source_session"])
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=DEFECT_NONSTR_IDENTITY)
 def test_meta_feedback_non_string_identity_is_rejected(field: str, value: Any) -> None:
     """meta-rule-v1.md §4.3 + CONVENTIONS §6.1：meta-feedback 身份字段非字符串时拒绝，不得强转。"""
     api = _api()
@@ -594,12 +577,6 @@ def test_catalog_event_source_app_emptyish_is_rejected(value: Any) -> None:
 
 
 @pytest.mark.parametrize("value", NON_STRING)
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason="缺陷：meta-rule-v1.md §4.1 fail-closed — 非字符串事件 source_app 被 str() 强转，"
-    "与字符串 viewer_app（如 \"7\"）对上后条目可见；null/空/空白同字段会报错",
-)
 def test_catalog_event_source_app_non_string_leaks_nothing(value: Any) -> None:
     """meta-rule-v1.md §4.1（fail-closed）：非字符串事件 source_app 要么报错，要么被排除。"""
     api = _api()
@@ -698,14 +675,7 @@ def _nonstr_agent_params() -> list[Any]:
     params = []
     for kind in RENDER_KINDS:
         for value, label in ((7, "int"), (["host-a"], "list")):
-            # build_meta_slot_items already refuses a list agent (ValueError); only
-            # the combinations measured as coerced carry the defect marker.
-            marks = (
-                ()
-                if (kind, label) == ("slot_items", "list")
-                else (pytest.mark.xfail(strict=True, raises=AssertionError, reason=DEFECT_NONSTR_AGENT),)
-            )
-            params.append(pytest.param(kind, value, id=f"{kind}-{label}", marks=marks))
+            params.append(pytest.param(kind, value, id=f"{kind}-{label}"))
     return params
 
 
@@ -722,22 +692,14 @@ def test_renderer_agent_non_string_is_rejected(kind: str, value: Any) -> None:
     raise AssertionError(f"non-string agent {value!r} accepted by {kind}")
 
 
-_CAP_CRASH = pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason="缺陷：meta-rule-v1.md §3.2 + CONVENTIONS §6.1 — capabilities 含 null/非字符串项且存在 "
-    "capability: 规则时 render_snippet 抛未结构化的 AttributeError，而不是 MetaRuleError/ValueError",
-)
-
-
 @pytest.mark.parametrize(
     "value",
     [
-        pytest.param(None, id="null", marks=_CAP_CRASH),
+        pytest.param(None, id="null"),
         pytest.param("", id="empty"),
         pytest.param("   ", id="ws"),
-        pytest.param(7, id="int", marks=_CAP_CRASH),
-        pytest.param(["nomcp"], id="list", marks=_CAP_CRASH),
+        pytest.param(7, id="int"),
+        pytest.param(["nomcp"], id="list"),
     ],
 )
 def test_bad_capability_values_never_unlock_capability_rules(value: Any) -> None:

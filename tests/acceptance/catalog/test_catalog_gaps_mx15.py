@@ -270,16 +270,6 @@ def test_an_absent_privacy_is_public(value: Any, pname: str) -> None:
     assert got == want, f"{pname}: privacy={show(value)} -> {got}，public -> {want}"
 
 
-@pytest.mark.xfail(
-    strict=True, raises=AssertionError,
-    reason=(
-        "缺陷：catalog-v1 §4（absent/null -> public）与 §6.4（resolve 保持 "
-        "filter_decision 语义）。实测 resolve 档对 privacy 键缺失或 None 返回 "
-        "filtered_privacy，而 privacy='' 被当作 public 放行；同一个 '无隐私' 对象在 "
-        "compat/strict/build 都是 public。方向是 fail closed，但会让没有 privacy 字段的"
-        "旧记忆在 QMD resolve 里全部不可见。"
-    ),
-)
 @pytest.mark.parametrize("value", [MISSING, None], ids=["missing", "null"])
 def test_the_resolve_stage_treats_an_absent_privacy_as_public(value: Any) -> None:
     """catalog-v1 §4 + §6.4: privacy missing/None resolves like public."""
@@ -509,15 +499,6 @@ def test_a_whitespace_profile_tenant_matches_no_ordinary_tenant(value: str) -> N
         assert got[0] == "tenant", f"profile tenant={value!r} 记录 tenant={tenant!r}: {got}"
 
 
-@pytest.mark.xfail(
-    strict=True, raises=AssertionError,
-    reason=(
-        "缺陷：catalog-v1 §6（profile 键 tenant/tenants 对所有档可用；"
-        "'Invalid configuration raises ValueError rather than silently disabling a filter'）。"
-        "实测 resolve 档静默忽略 tenant='t1'（t1 记录被 filtered_tenant，tenant 为空的记录被放行），"
-        "compat 档静默忽略 tenants=('t1',)（t1 记录被拒，空 tenant 记录被放行）。"
-    ),
-)
 @pytest.mark.parametrize(
     ("pname", "key", "value"),
     [("resolve", "tenant", "t1"), ("compat", "tenants", ("t1",)), ("strict", "tenants", ("t1",))],
@@ -559,14 +540,6 @@ def test_a_blank_join_or_lifecycle_never_yields_a_blank_reason(field: str, value
     assert not blank, f"{field}={show(value)} 得到空白原因码：{blank}"
 
 
-@pytest.mark.xfail(
-    strict=True, raises=AssertionError,
-    reason=(
-        "缺陷：admit-everywhere-v1 §2（空 join/lifecycle 有固定原因码，绝不是空串）。"
-        "实测 build 档对 join_status='   ' / '\\t' 原样把空白串当作 reason 返回，"
-        "skipped{reason} 计数里会出现一个空白键；join_status='' 则返回固定的 'unjoined'。"
-    ),
-)
 @pytest.mark.parametrize("value", ["   ", "\t"], ids=["spaces", "tab"])
 def test_a_whitespace_join_status_has_a_fixed_build_reason(value: str) -> None:
     """admit-everywhere-v1 §2 + catalog-v1 §6.3 step 2 (join status)."""
@@ -896,9 +869,7 @@ def test_a_blank_or_non_string_candidate_endpoint_fails_the_build(tmp_path: Path
 @pytest.mark.parametrize(
     ("field", "value"),
     [("weight", None), ("weight", "0.5"), ("weight", True), ("evidence", None), ("evidence", "x"),
-     pytest.param("evidence", [], marks=pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
-         "缺陷：catalog-store-v1 §6（'evidence is a JSON object'）。实测 evidence=[] 的候选行"
-         "被接受，构建成功。"))), ("origin", None), ("origin", ""), ("origin", " candidate")],
+     ("evidence", []), ("origin", None), ("origin", ""), ("origin", " candidate")],
     ids=["weight-null", "weight-str", "weight-bool", "evidence-null", "evidence-str", "evidence-list",
          "origin-null", "origin-empty", "origin-padded"],
 )
@@ -1012,14 +983,6 @@ def test_cited_by_refuses_a_blank_or_non_note_ref(tmp_path: Path, mkl_vault: Pat
     assert "kh_ref" in proc.stderr, f"kh_ref={value!r} 的错误信息没点名 kh_ref：{tail(proc)}"
 
 
-@pytest.mark.xfail(
-    strict=True, raises=AssertionError,
-    reason=(
-        "缺陷：memory-knowledge-links-v1 §3（'It canonicalizes the note ref'）+ catalog-v1 §2"
-        "（note:<path> 是 kh: 的旧写法，规范化为 kh:）。实测 `graph cited-by note:alpha.md` "
-        "直接报 'kh_ref must be a valid kh: note ref'，没有先规范化。"
-    ),
-)
 def test_cited_by_canonicalizes_a_legacy_note_ref(tmp_path: Path, mkl_vault: Path) -> None:
     """memory-knowledge-links-v1 §3: a legacy ``note:`` spelling is canonicalized, not rejected."""
     require_command(tmp_path, "graph", "cited-by")

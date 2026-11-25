@@ -326,12 +326,6 @@ def test_switch_falsy_json_values_stay_off(tmp_path: Path, value: Any) -> None:
         assert getattr(cfg, key) is not True
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason="缺陷：obsidian-ide-enforce-v1.md §2.4/§4.1.3 leo_approved 是 bool 且须 `is True`；"
-    "from_json_file 把 JSON 字符串 \"false\"/\"no\"/\"0\"/\"off\" 读成 True（等于自动获得 Leo 批准）",
-)
 def test_leo_approved_false_like_strings_do_not_approve(tmp_path: Path) -> None:
     """obsidian-ide-enforce-v1.md §2.4 leo_approved: bool、§4.1 第 3 项 `config.leo_approved is True`。"""
     m = _m()
@@ -349,12 +343,6 @@ def test_leo_approved_false_like_strings_do_not_approve(tmp_path: Path) -> None:
     assert wrong == {}
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason="缺陷：obsidian-ide-enforce-v1.md §2.4 force_check 仅限隔离测试、默认 False；"
-    "from_json_file 把 \"false\"/\"no\"/\"0\"/\"off\" 读成 True，绕过 §4.1 前提门禁",
-)
 def test_force_check_false_like_strings_do_not_enable_bypass(tmp_path: Path) -> None:
     """obsidian-ide-enforce-v1.md §2.4 force_check（生产禁止）、§4.2 前提未过须降级。"""
     m = _m()
@@ -372,12 +360,6 @@ def test_force_check_false_like_strings_do_not_enable_bypass(tmp_path: Path) -> 
     assert wrong == {}
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason="缺陷：obsidian-ide-enforce-v1.md §4.2 前提未通过须降级 audit 且 exit 0；"
-    "配置 force_check=\"false\"（字符串）时被当成 True，真实推送被拒",
-)
 def test_force_check_string_false_does_not_lock_real_push(tmp_path: Path) -> None:
     """obsidian-ide-enforce-v1.md §4.2「不意外锁死推送」端到端：mode=enforce、无审计历史、force_check="false"。"""
     bare, work = repos(tmp_path)
@@ -418,12 +400,6 @@ def test_cli_leo_flag_alone_or_without_history_does_not_enforce(tmp_path: Path) 
 # --------------------------------------------------------------------------- preconditions / identity
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason="缺陷：obsidian-ide-enforce-v1.md §4.1 第 3 项要求 `config.leo_approved is True`；"
-    "leo_approved=\"false\"/\"yes\"/1 时 check_enforce_preconditions 仍 allowed=True",
-)
 def test_precondition_leo_approved_must_be_literal_true(tmp_path: Path) -> None:
     """obsidian-ide-enforce-v1.md §4.1 第 3 项 Leo 显式批准。"""
     wrong = {}
@@ -544,12 +520,6 @@ def test_inventory_flags_falsy_values_rejected(tmp_path: Path, field: str, value
     assert status.allowed is False
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason="缺陷：obsidian-ide-enforce-v1.md §3 要求 `complete is True` / `verified is True`；"
-    "字符串 \"false\" 与 \"true\"、整数 1 都被当成 True 放行",
-)
 @pytest.mark.parametrize("field", ["verified", "complete"])
 def test_inventory_flags_must_be_literal_true(tmp_path: Path, field: str) -> None:
     """obsidian-ide-enforce-v1.md §3 校验规则（`is True` 字面要求）。"""

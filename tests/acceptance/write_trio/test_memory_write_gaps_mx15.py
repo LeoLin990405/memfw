@@ -371,23 +371,13 @@ def test_tenant_absent_defaults_to_empty_string(tmp_path: Path, value: Any) -> N
     assert record.frontmatter.get("tenant", "") == "", record.frontmatter
 
 
-_TENANT_COERCION = pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason=(
-        "缺陷：memory-write-v1.md §2.2 tenant: str — 非字符串 tenant 未被拒绝，"
-        "被 str() 静默改写后落盘（7→'7'，True→'True'，['t']→\"['t']\"）"
-    ),
-)
-
-
 @pytest.mark.parametrize(
     "value",
     [
-        pytest.param(7, id="int", marks=_TENANT_COERCION),
-        pytest.param(True, id="bool", marks=_TENANT_COERCION),
-        pytest.param(["tenant-a"], id="list", marks=_TENANT_COERCION),
-        pytest.param({"id": "tenant-a"}, id="mapping", marks=_TENANT_COERCION),
+        pytest.param(7, id="int"),
+        pytest.param(True, id="bool"),
+        pytest.param(["tenant-a"], id="list"),
+        pytest.param({"id": "tenant-a"}, id="mapping"),
     ],
 )
 def test_tenant_non_string_rejected_without_write(tmp_path: Path, value: Any) -> None:
@@ -448,16 +438,6 @@ def test_proposal_id_absent_is_generated_safe(tmp_path: Path, value: Any) -> Non
     assert ids[0] != ids[1], ids
 
 
-_PID_TYPE = pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason=(
-        "缺陷：memory-write-v1.md §2.2 proposal_id — 非字符串未以 WriteValidationError 拒绝，"
-        "而是泄出 TypeError（expected string or bytes-like object）"
-    ),
-)
-
-
 @pytest.mark.parametrize(
     "value",
     [
@@ -469,9 +449,9 @@ _PID_TYPE = pytest.mark.xfail(
         pytest.param("a b", id="inner-space"),
         pytest.param("a\x00b", id="nul"),
         pytest.param("a" * 129, id="129-chars"),
-        pytest.param(7, id="int", marks=_PID_TYPE),
-        pytest.param(True, id="bool", marks=_PID_TYPE),
-        pytest.param(["mx15-id"], id="list", marks=_PID_TYPE),
+        pytest.param(7, id="int"),
+        pytest.param(True, id="bool"),
+        pytest.param(["mx15-id"], id="list"),
     ],
 )
 def test_proposal_id_invalid_rejected_without_write(tmp_path: Path, value: Any) -> None:
@@ -535,23 +515,13 @@ def test_request_source_path_absent_defaults_to_entry_marker(tmp_path: Path, val
     assert record.frontmatter["source_path"] == "entry:dream", record.frontmatter
 
 
-_SESSION_TYPE = pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason=(
-        "缺陷：memory-write-v1.md §2.2 source_session/source_path — 请求里的非字符串值"
-        "未以校验错误拒绝，泄出 AttributeError（'int' object has no attribute 'strip'）"
-    ),
-)
-
-
 @pytest.mark.parametrize("field", ["source_session", "source_path"])
 @pytest.mark.parametrize(
     "value",
     [
-        pytest.param(7, id="int", marks=_SESSION_TYPE),
-        pytest.param(True, id="bool", marks=_SESSION_TYPE),
-        pytest.param(["mx15"], id="list", marks=_SESSION_TYPE),
+        pytest.param(7, id="int"),
+        pytest.param(True, id="bool"),
+        pytest.param(["mx15"], id="list"),
     ],
 )
 def test_request_source_fields_non_string_rejected_without_write(

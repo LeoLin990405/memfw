@@ -483,15 +483,6 @@ def test_allowed_signers_symlink_file_is_refused(tmp_path: Path):
         print("audit:", audit_signer_key_isolation(vault))
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason=(
-        "缺陷：write-gate-wiring-v1.md §4.5 item 1 says allowed_signers is refused when it "
-        "resolves through a symlinked parent directory; at 56422e7e a path <link-dir>/signers "
-        "whose parent is a symlink is accepted and returned as the trust root."
-    ),
-)
 def test_allowed_signers_under_symlinked_parent_directory_is_refused(tmp_path: Path):
     """write-gate-wiring-v1.md §4.5 item 1 — parent-directory symlink refused."""
     from memfw.meta import resolve_review_allowed_signers
@@ -677,15 +668,6 @@ def test_audit_private_key_in_world_readable_ssh_dir_via_ssh_dir(tmp_path: Path)
     assert "signer_private_key_overly_permissive" in _codes(report), report
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason=(
-        "缺陷：write-gate-wiring-v1.md §4.7 code 7 covers a readable key whose .ssh directory is "
-        "too open (mode & 0o077); at 56422e7e the same key passed via candidate_key_paths (not "
-        "ssh_dir) in a 0o755 .ssh directory yields no signer_private_key_overly_permissive."
-    ),
-)
 def test_audit_private_key_in_world_readable_ssh_dir_via_candidate_path(tmp_path: Path):
     """write-gate-wiring-v1.md §4.7 code 7 — the same check through ``candidate_key_paths``."""
     from memfw.meta import audit_signer_key_isolation
@@ -841,15 +823,6 @@ def test_warn_switch_yaml_non_bool_fails_closed(tmp_path: Path, raw: str):
         print(f"{raw!r} -> {got!r}")
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason=(
-        "缺陷：write-gate-wiring-v1.md §4.7 says warn_signer_isolation, if present and not a strict "
-        "bool, raises ValueError; at 56422e7e an explicit null (`warn_signer_isolation: null` or an "
-        "empty value) is silently read as False."
-    ),
-)
 @pytest.mark.parametrize("raw", ["null", ""])
 def test_warn_switch_yaml_explicit_null_fails_closed(tmp_path: Path, raw: str):
     """write-gate-wiring-v1.md §4.7 — an explicit null is present and not a bool."""
@@ -1044,15 +1017,6 @@ def test_approve_empty_app_env_is_not_an_override(tmp_path: Path, env_name: str)
     assert proc.returncode == 0, f"{env_name}=''\n{_show(proc)}"
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason=(
-        "缺陷：write-gate-wiring-v1.md §4.5 fail-closed item 1 — any non-empty MEMFW_APP / "
-        "FLEET_MEMORY_APP must exit 2 (request_identity_override); at 56422e7e a whitespace-only "
-        "value ('  ') is treated as unset and a signed approve succeeds."
-    ),
-)
 @pytest.mark.parametrize("env_name", ["MEMFW_APP", "FLEET_MEMORY_APP"])
 def test_approve_whitespace_app_env_is_an_override(tmp_path: Path, env_name: str):
     """write-gate-wiring-v1.md §4.5 fail-closed item 1 — whitespace is a non-empty value."""
@@ -1064,15 +1028,6 @@ def test_approve_whitespace_app_env_is_an_override(tmp_path: Path, env_name: str
     assert proc.returncode == 2 and "request_identity_override" in proc.stderr, _show(proc)
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason=(
-        "缺陷：write-gate-wiring-v1.md §4.5 fail-closed item 1 — MEMFW_ACTOR / FLEET_MEMORY_ACTOR "
-        "!= \"human\" must exit 2; at 56422e7e 'HUMAN', ' human ' and 'Human' are normalised to "
-        "human and a signed approve succeeds."
-    ),
-)
 @pytest.mark.parametrize("env_name,value", [
     ("MEMFW_ACTOR", "HUMAN"),
     ("MEMFW_ACTOR", " human "),
