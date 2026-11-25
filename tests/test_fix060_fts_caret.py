@@ -113,28 +113,66 @@ def test_simple_fts_provider_keeps_native_caret_semantics() -> None:
         "^north x^2",
     ],
 )
-def test_caret_that_does_not_open_a_term_stays_sanitized(query: str) -> None:
-    """``x^2`` and friends keep matching their words instead of SQLite's
-    silent initial-token reading; a lone ``^`` yields no query at all."""
+def _assert_native_semantics(conn: sqlite3.Connection, query: str) -> None:
+    """fix-fts-phrase-060 spec, "Valid FTS queries pass through unchanged".
 
-    conn = _raw_table()
+    A query SQLite accepts runs once, as written, with SQLite's own rows. A
+    query SQLite rejects with a syntax error is sanitized: at most two
+    statements, the last one the sanitized string, with that string's native
+    rows; when nothing is left after sanitizing there are no rows.
+    """
+
     seen: list[str] = []
     rows = _via_helper(conn, query, seen)
+    try:
+        native = _native(conn, query)
+    except sqlite3.OperationalError:
+        native = None
+    if native is not None:
+        assert seen == [query]
+        assert rows == native
+        return
     safe = sanitize_fts_query(query)
-    if safe is None:
-        assert seen == [] and rows == []
+    assert len(seen) <= 2
+    assert set(seen) <= {query, safe}
+    if safe is None or safe == query:
+        assert rows == []
+        assert safe not in seen or safe == query
     else:
-        assert seen == [safe]
+        assert seen[-1] == safe
         assert rows == _native(conn, safe)
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        "^",
+        "a ^ b",
+        "north^",
+        "^^north",
+        "^(north)",
+        "x^2",
+        "alpha^beta",
+        "^alpha^beta",
+        "^_^ north",
+        "中文^测试",
+        "^north x^2",
+    ],
+)
+def test_caret_that_does_not_open_a_term_follows_native_sqlite(query: str) -> None:
+    """A ``^`` SQLite accepts (``x^2``, ``a ^ b``, ``^_^ north``) keeps SQLite's
+    own reading; one SQLite rejects (``^``, ``north^``, ``^(north)``) is
+    sanitized once."""
+
+    conn = _raw_table()
+    _assert_native_semantics(conn, query)
     conn.close()
 
 
-def test_plus_and_distance_less_near_stay_sanitized() -> None:
-    """Unchanged legacy forms: ``+`` chains and ``NEAR(a b)`` are still neutralized."""
+def test_plus_and_distance_less_near_follow_native_sqlite() -> None:
+    """``^river +bend`` and ``NEAR(north star)`` are valid FTS5: run as written."""
 
     conn = _raw_table()
     for query in ("^river +bend", "NEAR(north star)"):
-        seen: list[str] = []
-        _via_helper(conn, query, seen)
-        assert seen == [sanitize_fts_query(query)]
+        _assert_native_semantics(conn, query)
     conn.close()
