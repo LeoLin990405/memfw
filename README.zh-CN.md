@@ -517,18 +517,19 @@ memfw 用小 PR 推进，每个 PR 只做一件事；截至 2026-11-20，已有 
 
 | 关卡 | 检查什么 | 位置 |
 |---|---|---|
-| 测试集 | 第二轮候选 `07b0a323`：Python 3.14.8 和 3.11.16 都是 8,636 通过，46 跳过，6 xfailed，5 xpassed，0 失败，退出码 0。r3 的全量数字待补。细节见 [`docs/testing/0.6.0.md`](docs/testing/0.6.0.md) | [`tests/`](tests)，`pytest -q` |
+| 测试集 | 这个候选（`921bc1c8`）：Python 3.11.16 1 失败，8,824 通过；Python 3.14.8 3 失败，8,822 通过。四条失败都是机器高负载下的超时（HOLD，还没在空载下重跑）。细节见 [`docs/testing/0.6.0.md`](docs/testing/0.6.0.md) | [`tests/`](tests)，`pytest -q` |
 | 架构守卫 | 包的分层表、只减不增的导入白名单、替换演练、逐字节一致性测试工具 | [`tests/architecture/`](tests/architecture)、[`tests/harness/`](tests/harness)、`tests/test_architecture_layers.py`、`tests/test_swap_drills.py` |
 | 静态检查 | `ruff`；`src` 和带类型的包跑 `mypy` | CI 的 `checks` 任务 |
 | 独立 wheel | 每个包单独构建 wheel，在不含 memfw 源码的干净环境里安装并冒烟测试 | `standalone-wheels` 任务、[`tests/standalone/wheel_smoke.py`](tests/standalone/wheel_smoke.py) |
 | CI | 每次 push 和 PR，GitHub Actions 都会跑 `checks` 和 `standalone-wheels` | [`.github/workflows/ci.yml`](.github/workflows/ci.yml) |
 
-**这个候选的数字**。下面是第二轮候选 `07b0a323` 的数字，先占位。r3 的全量待补。pytest 串行，没有 xdist，清掉代理变量，`HOME` 隔离。细节见 [`docs/testing/0.6.0.md`](docs/testing/0.6.0.md)。
+**这个候选**（`921bc1c8`，`release/0.6.0-r3`）。pytest 串行，没有 xdist，清掉代理变量，`HOME` 隔离。第二轮候选 `07b0a323` 两版都是 0 失败（8,636 通过）。细节见 [`docs/testing/0.6.0.md`](docs/testing/0.6.0.md)。
 
 | 检查 | 结果 |
 |---|---|
-| 整仓，Python 3.14.8 和 3.11.16 | 两版都是 8,636 通过，46 跳过，6 xfailed，5 xpassed，0 失败，退出码 0 |
-| `tests/acceptance`，Python 3.14.8 和 3.11.16 | 两版都是 571 通过，18 跳过，6 xfailed，5 xpassed，退出码 0 |
+| 整仓，Python 3.11.16 | 1 失败，8,824 通过，46 跳过，6 xfailed，3 xpassed，退出码 1。失败是高负载下 1 秒的子进程超时 |
+| 整仓，Python 3.14.8 | 3 失败，8,822 通过，46 跳过，6 xfailed，3 xpassed，退出码 1。失败是高负载下 SSH 子进程超时；同样负载下第二轮的代码也是这样失败 |
+| `tests/acceptance`，Python 3.14.8 和 3.11.16 | 两版都是 573 通过，18 跳过，6 xfailed，3 xpassed，退出码 0 |
 | 公开题库的内核对照 | public-v1 dev 105 题。kernel 臂（评测工具用 `or_tokens` 查询形状）hit@10 0.848，MRR@10 0.419。测的是 r2。fleet 后端 HOLD，没有数字 |
 | 私人题库的配对比较 | 不在公开仓库发布 |
 
