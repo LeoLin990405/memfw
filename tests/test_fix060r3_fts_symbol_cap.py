@@ -129,7 +129,8 @@ def test_over_cap_query_drops_symbol_tokens_before_the_cap() -> None:
 def test_over_cap_query_keeps_word_tokens_in_order_and_caps_at_16() -> None:
     conn, provider = _provider()
     words = [f"w{n:02d}" for n in range(20)]
-    query = " ".join(f"{w} %%" if n == 3 else w for n, w in enumerate(words))
+    # The fallback only runs for CJK queries; the trailing CJK word is past the cap.
+    query = " ".join(f"{w} %%" if n == 3 else w for n, w in enumerate(words)) + " 潮汐"
     _assert_runs(conn, provider, query, words[:16])
     conn.close()
 
@@ -172,7 +173,8 @@ def test_random_queries_follow_the_narrow_exception() -> None:
     conn, provider = _provider()
     for _ in range(400):
         pool = _WORDS + [f"t{n}" for n in range(rng.randint(0, 20))]
-        pieces = [rng.choice(pool) for _ in range(rng.randint(1, 24))]
+        pieces = [rng.choice(_WORDS[:8])]  # at least one CJK word: the fallback path
+        pieces += [rng.choice(pool) for _ in range(rng.randint(0, 24))]
         if rng.random() < 0.6:
             pieces += [rng.choice(_SYMBOLS) * rng.randint(1, 4) for _ in range(rng.randint(1, 20))]
             rng.shuffle(pieces)
