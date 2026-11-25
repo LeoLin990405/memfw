@@ -279,7 +279,8 @@ explicit Gateway(..., fleet_compat=...) (非 None)
 - **返回**：`{"notice": str, "as_app": str, "sessions": list, "next_offset": int | None}`；错误返回 `{"ok": False, "error": ...}` 并置 `isError: True`。
 
 #### (11) `conversation_search`
-- **入参**：与 `conversations_search` 完全一致：`query`（string，必填）、`app`、`agent`（与 `app` 冲突时拒绝）、`since`、`limit=10`（`1..50`）、`offset=0`、`mode`（`default | two_stage`）、`task_type`、`outcome`、`project`、`component`、`intent_like`、`archived_only`、`with_archive_state`、`windows=2`、`window_turns=1`、`max_bytes=16384`。
+- **入参**：与 `conversations_search` 完全一致：`query`（string，必填）、`app`、`agent`（与 `app` 冲突时拒绝）、`since`、`limit=10`（`1..50`）、`offset=0`、`mode`（`default | two_stage`）、`task_type`、`outcome`、`project`、`component`、`intent_like`、`archived_only`、`with_archive_state`、`with_session_card`（boolean，默认 `false`）、`windows=2`、`window_turns=1`、`max_bytes=16384`。
+- **`with_session_card`**：语义同 Python `ConversationShare.search(with_session_card=True)` 与 CLI `--with-session-card`。不传、`false` 或 `null` 时默认模式每项仍只有 `ref/app/session_id/offset/role/ts/snippet` 七字段（另加 `with_archive_state` 的 `archived`），输出与不传逐字节相同；`true` 时每项加 `session_card`，其 `suggested_start` 等于该项 `offset`；`mode=two_stage` 本身总带卡片，此开关不改变其形状；非布尔值按 `with_archive_state` 同样的方式拒绝（`with_session_card must be a boolean`，`isError: True`）。常规 handler 与 Fleet 兼容 handler 行为一致。
 - **安全与行为**：受 §3.2 `caller_app` 锁、禁 `"operator"` 及 §3.3 校验约束；输出经二次脱敏。
 - **返回**：与 `conversations_search` 一致（`notice`、`as_app`、`results`/`sessions`、`next_offset`、`retrieval_health`）；错误或 `ok: False` 时置 `isError: True`。
 

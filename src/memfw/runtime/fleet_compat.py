@@ -4286,7 +4286,7 @@ class FleetCompatEngine:
         for key in ("windows", "window_turns", "max_bytes"):
             if args.get(key) is not None:
                 extra[key] = _check_int(args[key], key, minimum=1)
-        for key in ("archived_only", "with_archive_state"):
+        for key in ("archived_only", "with_archive_state", "with_session_card"):
             if _flag(args, key, False):
                 extra[key] = True
 
