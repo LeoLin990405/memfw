@@ -213,10 +213,38 @@ def require_module(dotted: str) -> Any:
         pytest.fail(f"本 ref 没有该模块: {dotted} ({exc})")
 
 
+#: Every registry write :func:`register_reader` made during the current test,
+#: as ``(registry, key, previous value or _MISSING)``.  The autouse fixture
+#: below undoes them after each test.
+_MISSING = object()
+_REGISTRY_WRITES: list[tuple[dict, str, Any]] = []
+
+
+@pytest.fixture(autouse=True)
+def _restore_reader_registry() -> Iterator[None]:
+    """Undo the invented readers after each test.
+
+    ``READERS`` is process-global: without this, ``acceptance-fake`` and
+    ``acceptance-other`` stayed registered and leaked into every later test
+    in the same pytest process.  Nothing is imported here (see the module
+    docstring); only writes recorded by :func:`register_reader` are reverted.
+    """
+    yield
+    while _REGISTRY_WRITES:
+        registry, key, previous = _REGISTRY_WRITES.pop()
+        if previous is _MISSING:
+            registry.pop(key, None)
+        else:
+            registry[key] = previous
+
+
 def register_reader(reader_class: Any) -> Any:
     """Register an invented reader in the public registry and return an instance."""
     sources = require_module("memfw.history.sources")
 
+    _REGISTRY_WRITES.append(
+        (sources.READERS, reader_class.agent, sources.READERS.get(reader_class.agent, _MISSING))
+    )
     sources.READERS[reader_class.agent] = reader_class
     return reader_class()
 
