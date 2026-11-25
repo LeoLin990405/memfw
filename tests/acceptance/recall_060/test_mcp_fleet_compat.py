@@ -843,6 +843,7 @@ def test_t5_every_contract_parameter_refuses_the_unsafe_shapes(
         request.node.add_marker(
             pytest.mark.xfail(
                 strict=True,
+                raises=AssertionError,
                 reason=(
                     "现行 spec（fix-mcp-path-nofollow-060 mcp-tools，2026-11-24 裁定）"
                     "采用 fleet-parity-v1：recall.query 是自由文本，含 / .. \\ 时不得拒绝；"
