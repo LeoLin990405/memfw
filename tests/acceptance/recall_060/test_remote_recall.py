@@ -50,6 +50,15 @@ contract section                    covered by
 §5.3  ``ssh-stdin-json`` wire format ``test_r343_*``
 ==================================  ==============================================
 
+Plus the **null-valued field** requirement that was added to the spec on
+2026-11-24 from MiniMax MX11a §3 (``fix-remote-recall-isolation-060``,
+requirement "Null-valued routing and privacy fields fail closed"):
+``test_null_valued_privacy_field_fails_closed``,
+``test_null_valued_routing_field_fails_closed``,
+``test_forbidden_collection_via_uri_drops_the_row``,
+``test_null_response_level_collection_fails_the_provider``,
+``test_missing_row_field_keeps_the_existing_behaviour``.
+
 How the subject under test is reached
 --------------------------------------
 * The adapter is imported **inside the test body** (through the ``api``
@@ -2509,5 +2518,299 @@ def test_iso_an_admitted_privacy_tag_keeps_the_row(api: _AdapterAPI) -> None:
             as_of=None,
         )
         assert [c.ref for c in candidates] == ["m1"]
+    finally:
+        fake.close()
+
+
+# --------------------------------------------------------------------------- #
+# 0.6.0 发版阻塞：null 值字段的 fail-closed
+#
+# 规范：/Users/leo/conductor-wt/inbox/openspec-draft/changes/
+#       fix-remote-recall-isolation-060/specs/remote-recall/spec.md
+#       的**最后一条需求**「Null-valued routing and privacy fields fail closed」
+#       （共 4 个场景，2026-11-24 由 Claude 从 MX11a §3 的规范缺口补进 spec）
+# 来源：MX11a §3「规范缺口」（minimax 远程召回隔离验收测试）
+#
+# 这一节只写规范里的**场景**，不读实现；断言的依据是 spec 的
+# Requirement / Scenario 原文。
+#
+# 需求原文：
+#   "For each of the row fields ``privacy``, ``privacy_class``,
+#   ``sensitivity``, ``collection``, ``file``, ``path`` and ``uri``, and for
+#   the response-level ``collection``, a key that is present with value
+#   ``null``, an empty or whitespace-only string, or a non-string SHALL be
+#   treated as failing its check: the row is dropped (row fields) or the
+#   whole response is rejected with ``ProviderUnavailable`` (response-level
+#   ``collection``).  A missing key keeps the existing behaviour."
+# --------------------------------------------------------------------------- #
+
+#: 需求点名的七个行字段。
+NULL_VALUED_ROW_FIELDS = (
+    "privacy",
+    "privacy_class",
+    "sensitivity",
+    "collection",
+    "file",
+    "path",
+    "uri",
+)
+
+#: 需求点名的三种坏值：null、空串、纯空白串，以及一个非字符串。
+NULL_VALUED_FIELD_VALUES = (None, "", "   ", 7)
+
+#: 需求点名的三种坏值的可读名字（用于测试 id）。
+NULL_VALUED_FIELD_VALUE_IDS = ("null", "empty", "whitespace_only", "non_string")
+
+
+def _row_with_field(field: str, value: Any) -> dict[str, Any]:
+    """A synthetic result row whose ``field`` carries ``value``.
+
+    The other routing and privacy fields keep their ordinary values, so the
+    only thing under test is the field named by the scenario.
+    """
+    row: dict[str, Any] = {"id": "m1", "score": 0.9, "privacy": "public"}
+    row[field] = value
+    return row
+
+
+@pytest.mark.parametrize("field", ("privacy", "privacy_class", "sensitivity"))
+@pytest.mark.parametrize(
+    "value", NULL_VALUED_FIELD_VALUES, ids=NULL_VALUED_FIELD_VALUE_IDS
+)
+def test_null_valued_privacy_field_fails_closed(
+    api: _AdapterAPI, field: str, value: Any
+) -> None:
+    """Requirement: Null-valued routing and privacy fields fail closed.
+
+    Scenario: null privacy_class or sensitivity field.
+    WHEN a row contains ``"privacy_class": null`` or ``"sensitivity": ""``
+    THEN the row is not returned.
+    """
+    row = _row_with_field(field, value)
+    fake = _fake_memfw(results_fn=lambda _body: [row])
+    fake.start()
+    try:
+        provider = api.module.factory(
+            {"endpoint": fake.url, "collection": "safe-collection", "verify_embedder": False}
+        )
+        candidates = provider.search(
+            "hello",
+            limit=10,
+            budget=api.RecallBudget(timeout_seconds=1.5),
+            tenant="",
+            as_of=None,
+        )
+        assert candidates == [], f"字段 {field}={value!r} 必须是 fail closed：{candidates}"
+    finally:
+        fake.close()
+
+
+@pytest.mark.parametrize("field", ("collection", "file", "path", "uri"))
+@pytest.mark.parametrize(
+    "value", NULL_VALUED_FIELD_VALUES, ids=NULL_VALUED_FIELD_VALUE_IDS
+)
+def test_null_valued_routing_field_fails_closed(
+    api: _AdapterAPI, field: str, value: Any
+) -> None:
+    """Requirement: Null-valued routing and privacy fields fail closed.
+
+    Scenario: null file, path or uri.
+    WHEN a row contains ``"file": null``, ``"path": null`` or ``"uri": null``
+    THEN the row is not returned.
+    """
+    row = _row_with_field(field, value)
+    fake = _fake_memfw(results_fn=lambda _body: [row])
+    fake.start()
+    try:
+        provider = api.module.factory(
+            {"endpoint": fake.url, "collection": "safe-collection", "verify_embedder": False}
+        )
+        candidates = provider.search(
+            "hello",
+            limit=10,
+            budget=api.RecallBudget(timeout_seconds=1.5),
+            tenant="",
+            as_of=None,
+        )
+        assert candidates == [], f"字段 {field}={value!r} 必须是 fail closed：{candidates}"
+    finally:
+        fake.close()
+
+
+@pytest.mark.parametrize(
+    "uri",
+    (
+        "fleet-memory://notes/a.md",
+        "fleet-memory://a.md",
+        "fleet-memory-legacy://a.md",
+        "FLEET-MEMORY://a.md",
+        "qmd://fleet-memory/a.md",
+        "fleet-memory/a.md",
+    ),
+)
+def test_forbidden_collection_via_uri_drops_the_row(api: _AdapterAPI, uri: str) -> None:
+    """Requirement: Null-valued routing and privacy fields fail closed.
+
+    Scenario: forbidden collection via uri.
+    WHEN a row's ``uri`` points into a forbidden collection THEN the row is
+    not returned, as for ``collection``, ``file`` and ``path``.
+    """
+    row = {"id": "m1", "score": 0.9, "privacy": "public", "uri": uri}
+    fake = _fake_memfw(results_fn=lambda _body: [row])
+    fake.start()
+    try:
+        provider = api.module.factory(
+            {"endpoint": fake.url, "collection": "safe-collection", "verify_embedder": False}
+        )
+        candidates = provider.search(
+            "hello",
+            limit=10,
+            budget=api.RecallBudget(timeout_seconds=1.5),
+            tenant="",
+            as_of=None,
+        )
+        assert candidates == [], f"uri={uri!r} 指向禁止集合，整行必须丢弃：{candidates}"
+    finally:
+        fake.close()
+
+
+@pytest.mark.parametrize(
+    "value", (None, "", 7), ids=("null", "empty", "non_string")
+)
+def test_null_response_level_collection_fails_the_provider(
+    api: _AdapterAPI, value: Any
+) -> None:
+    """Requirement: Null-valued routing and privacy fields fail closed.
+
+    Scenario: null response-level collection.
+    WHEN the response body has top-level ``"collection": null`` while a
+    collection is configured THEN the provider raises ``ProviderUnavailable``
+    and returns no candidates.
+    """
+    server = ScriptedServer()
+    server.route(
+        "GET",
+        "/health",
+        200,
+        {
+            "ok": True,
+            "service": "memfw",
+            "contract": "memfw-http/3",
+            "index_present": True,
+            "contracts": ["memfw-http/2", "memfw-http/3"],
+            "modes": ["fts", "semantic"],
+            "endpoints": ["/health", "/search"],
+        },
+    )
+    server.route(
+        "POST",
+        "/search",
+        200,
+        {
+            "ok": True,
+            "contract": "memfw-http/3",
+            "mode": "fts",
+            "degraded": False,
+            "errors": [],
+            "results": [{"id": "m1", "score": 0.9, "privacy": "public"}],
+            "collection": value,
+        },
+    )
+    try:
+        provider = api.module.factory(
+            {"endpoint": server.url, "collection": "notes", "verify_embedder": False}
+        )
+        with pytest.raises(api.ProviderUnavailable):
+            provider.search(
+                "hello",
+                limit=5,
+                budget=api.RecallBudget(timeout_seconds=1.5),
+                tenant="",
+                as_of=None,
+            )
+    finally:
+        server.close()
+
+
+@pytest.mark.parametrize("field", NULL_VALUED_ROW_FIELDS)
+def test_missing_row_field_keeps_the_existing_behaviour(
+    api: _AdapterAPI, field: str
+) -> None:
+    """Requirement: Null-valued routing and privacy fields fail closed.
+
+    "A missing key keeps the existing behaviour."  A row that simply does not
+    carry the field is admitted exactly as before this requirement; the
+    existing behaviour measured on ``gemini/remote`` is that the row is
+    returned.
+    """
+    row = {"id": "m1", "score": 0.9, "privacy": "public"}
+    if field == "privacy":
+        row = {"id": "m1", "score": 0.9}
+    fake = _fake_memfw(results_fn=lambda _body: [row])
+    fake.start()
+    try:
+        provider = api.module.factory(
+            {"endpoint": fake.url, "collection": "safe-collection", "verify_embedder": False}
+        )
+        candidates = provider.search(
+            "hello",
+            limit=10,
+            budget=api.RecallBudget(timeout_seconds=1.5),
+            tenant="",
+            as_of=None,
+        )
+        assert [c.ref for c in candidates] == ["m1"], f"缺键时字段 {field} 的既有行为不能变"
+    finally:
+        fake.close()
+
+
+@pytest.mark.parametrize("field", ("file", "path"))
+@pytest.mark.parametrize(
+    "spelling",
+    (
+        "fleet-memory/a.md",
+        "fleet-memory://a.md",
+        "fleet-memory://notes/a.md",
+        "qmd://fleet-memory/a.md",
+        "fleet-memory-legacy://a.md",
+        "FLEET-MEMORY://a.md",
+    ),
+)
+def test_forbidden_collection_via_file_or_path_drops_the_row(
+    api: _AdapterAPI, field: str, spelling: str
+) -> None:
+    """Requirement: Null-valued routing and privacy fields fail closed.
+
+    Scenario: forbidden collection via uri.
+    WHEN a row's ``uri`` points into a forbidden collection THEN the row is
+    not returned, **as for ``collection``, ``file`` and ``path``**.
+
+    The scenario names ``uri``; the requirement states that ``file`` and
+    ``path`` must behave the same way.  This test therefore holds the three
+    path-like routing fields to one behaviour: a routing field that names a
+    forbidden collection drops the whole row.
+
+    The row-level ``collection`` field is deliberately **not** part of this
+    parameterisation: a forbidden *configured* collection is refused at load
+    time (contract §3.1 rule 2, ``test_r121_*``), so the row-level forbidden
+    check for ``collection`` cannot be reached -- a row whose ``collection``
+    names a forbidden set is dropped anyway, because it does not match the
+    configured collection.
+    """
+    row = {"id": "m1", "score": 0.9, "privacy": "public", field: spelling}
+    fake = _fake_memfw(results_fn=lambda _body: [row])
+    fake.start()
+    try:
+        provider = api.module.factory(
+            {"endpoint": fake.url, "collection": "safe-collection", "verify_embedder": False}
+        )
+        candidates = provider.search(
+            "hello",
+            limit=10,
+            budget=api.RecallBudget(timeout_seconds=1.5),
+            tenant="",
+            as_of=None,
+        )
+        assert candidates == [], f"{field}={spelling!r} 指向禁止集合，整行必须丢弃：{candidates}"
     finally:
         fake.close()
