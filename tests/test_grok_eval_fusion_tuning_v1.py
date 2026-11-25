@@ -1040,3 +1040,99 @@ def test_cli_argument_errors_print_only_a_reason_code(
     code, _out, stderr = _run_cli(["accept", "--bank", str(_BANK)])
     assert code == 2
     assert stderr.strip() == "arguments"
+
+
+# --------------------------------------------------------------------------- 12 recheck fixes
+
+
+def _edited_bank(tmp_path: Path, edit: Any) -> Path:
+    import shutil
+
+    root = tmp_path / "bank-edited"
+    shutil.copytree(_BANK, root)
+    rows = [
+        json.loads(line)
+        for line in (root / "questions.jsonl").read_text(encoding="utf-8").splitlines()
+    ]
+    rows = edit(rows)
+    raw = ("\n".join(json.dumps(row, sort_keys=True) for row in rows) + "\n").encode("utf-8")
+    (root / "questions.jsonl").write_bytes(raw)
+    manifest = json.loads((root / "manifest.json").read_text(encoding="utf-8"))
+    manifest["questions_sha256"] = hashlib.sha256(raw).hexdigest()
+    manifest["bank_version"] = "edited-v1"
+    (root / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+    return root
+
+
+def _drop_one_held_out(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    first = next(row for row in rows if split_of(row["id"]) == "held-out")
+    return [row for row in rows if row is not first]
+
+
+def _rename_one_held_out(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    # Not an alias question: aliases.json names those by id.
+    first = next(
+        row for row in rows if split_of(row["id"]) == "held-out" and row["category"] != "alias"
+    )
+    number = 9000
+    while split_of(f"{first['category']}-{number:04d}") != "held-out":
+        number += 1
+    first["id"] = f"{first['category']}-{number:04d}"
+    return rows
+
+
+@pytest.mark.parametrize("edit", [_drop_one_held_out, _rename_one_held_out])
+def test_cli_ledger_refuses_any_overlap_with_a_used_held_out_set(
+    public_fit: dict[str, Any], tmp_path: Path, edit: Any
+) -> None:
+    ledger = tmp_path / "ledger.jsonl"
+    rec_path = public_fit["out"] / "recommendation.json"
+    code, _out, stderr = _run_cli(_accept_argv(rec_path, ledger, tmp_path / "a1"))
+    assert code == 0, stderr
+    other = _edited_bank(tmp_path, edit)
+    code, _out, stderr = _run_cli(_fit_argv(other, tmp_path / "fit2"))
+    assert code == 0, stderr
+    argv = _accept_argv(tmp_path / "fit2" / "recommendation.json", ledger, tmp_path / "a2")
+    argv[argv.index("--bank") + 1] = str(other)
+    code, _out, stderr = _run_cli(argv)
+    assert code == 2
+    assert stderr.strip() == "held_out_used"
+    assert "stale-0000" not in ledger.read_text(encoding="utf-8")
+
+
+def _nan_weight(rec: dict[str, Any]) -> None:
+    rec["recommended"]["arm"]["fusion"] = "rrf"
+    rec["recommended"]["arm"]["weights"] = {"memory": float("nan")}
+
+
+def _fill_with_source_weights(rec: dict[str, Any]) -> None:
+    rec["recommended"]["arm"]["fusion"] = "fill"
+    rec["recommended"]["source_weights"]["memory"] = 4.0
+
+
+def _fill_with_weights(rec: dict[str, Any]) -> None:
+    rec["recommended"]["arm"]["fusion"] = "fill"
+    rec["recommended"]["arm"]["weights"] = {"memory": 2.0}
+
+
+@pytest.mark.parametrize("change", [_nan_weight, _fill_with_source_weights, _fill_with_weights])
+def test_cli_accept_refuses_weights_that_would_not_be_applied(
+    public_fit: dict[str, Any], tmp_path: Path, change: Any
+) -> None:
+    path = _resealed(public_fit, tmp_path, change)
+    ledger = tmp_path / "ledger.jsonl"
+    code, _out, stderr = _run_cli(_accept_argv(path, ledger, tmp_path / "a"))
+    assert code == 2
+    assert stderr.strip() == "recommendation"
+    assert not ledger.exists()
+
+
+def test_cli_fit_calls_restrict_aliases(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from eval.tool import tune
+
+    seen: list[str] = []
+    real = tune.restrict_aliases
+    monkeypatch.setattr(tune, "restrict_aliases", lambda b, s: (seen.append(s), real(b, s)))
+    code, _out, stderr = _run_cli(_fit_argv(_BANK, tmp_path / "fit"))
+    assert code == 0, stderr
+    assert seen == ["dev"]

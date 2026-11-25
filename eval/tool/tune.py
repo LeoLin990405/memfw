@@ -21,6 +21,7 @@ from eval.tool.tuning import (
     check_recommendation,
     fit_fusion,
     held_out_key,
+    held_out_marks,
     restrict_aliases,
 )
 
@@ -93,21 +94,27 @@ def _fit(args: argparse.Namespace) -> dict[str, Any]:
     return payload
 
 
-def _used(text: str, questions_sha256: str, held_sha256: str) -> bool:
+def _used(text: str, new: dict[str, Any]) -> bool:
+    ids, queries = set(new["held_out_ids"]), set(new["held_out_queries"])
     for line in text.splitlines():
         if not line.strip():
             continue
         row = json.loads(line)
         if not isinstance(row, dict):
             continue
-        if row.get("questions_sha256") == questions_sha256:
+        if row.get("questions_sha256") == new["questions_sha256"]:
             return True
-        if row.get("held_out_sha256") == held_sha256:
+        if row.get("held_out_sha256") == new["held_out_sha256"]:
+            return True
+        # Any shared held-out question, by id or by query, counts as a reuse.
+        if ids & set(row.get("held_out_ids") or ()):
+            return True
+        if queries & set(row.get("held_out_queries") or ()):
             return True
     return False
 
 
-def _claim(ledger: Path, row: dict[str, str]) -> None:
+def _claim(ledger: Path, row: dict[str, Any]) -> None:
     """Refuse a held-out set already in the ledger, else append it. Locked."""
 
     ledger.parent.mkdir(parents=True, exist_ok=True)
@@ -116,7 +123,7 @@ def _claim(ledger: Path, row: dict[str, str]) -> None:
             fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
         try:
             handle.seek(0)
-            if _used(handle.read(), row["questions_sha256"], row["held_out_sha256"]):
+            if _used(handle.read(), row):
                 raise ValueError("held_out_used")
             handle.seek(0, 2)
             handle.write(json.dumps(row, sort_keys=True) + "\n")
@@ -134,15 +141,18 @@ def _accept(args: argparse.Namespace) -> dict[str, Any]:
     # bad file does not use up the held-out set.
     check_recommendation(recommendation, sha)
     held = [question for question in bank.questions if split_of(str(question["id"])) == "held-out"]
+    marks = held_out_marks(held)
     row = {
         "bank_version": str(bank.manifest["bank_version"]),
         "fingerprint": str(recommendation["fingerprint"]),
+        "held_out_ids": marks["ids"],
+        "held_out_queries": marks["queries"],
         "held_out_sha256": held_out_key(str(question["id"]) for question in held),
         "questions_sha256": sha,
     }
     # The ledger line goes in before any held-out row is scored, so a crash
-    # still counts as the one use. It is keyed on the held-out id set too, so
-    # reordering or re-saving the bank file does not buy a second look.
+    # still counts as the one use. It also keys on per-question hashes, so
+    # reordering, dropping or renaming questions does not buy a second look.
     _claim(args.ledger, row)
     payload = accept(
         held,

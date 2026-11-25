@@ -536,6 +536,23 @@ def held_out_key(question_ids: Iterable[str]) -> str:
     return hashlib.sha256("\n".join(ids).encode("utf-8")).hexdigest()
 
 
+def held_out_marks(questions: Iterable[Mapping[str, Any]]) -> dict[str, list[str]]:
+    """Per-question hashes of a held-out set: one list for ids, one for queries.
+
+    The ledger refuses any overlap, so dropping or renaming one question does
+    not make the rest of the set new. Only hashes are stored.
+    """
+
+    def digest(text: str) -> str:
+        return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+    rows = list(questions)
+    return {
+        "ids": sorted({digest(str(row["id"])) for row in rows}),
+        "queries": sorted({digest(" ".join(str(row["query"]).casefold().split())) for row in rows}),
+    }
+
+
 def _check_structure(recommendation: Mapping[str, Any]) -> None:
     k = recommendation.get("k")
     if isinstance(k, bool) or not isinstance(k, int) or k < 1:
@@ -552,6 +569,8 @@ def _check_structure(recommendation: Mapping[str, Any]) -> None:
             raise ValueError("recommendation")
     if set(arm["weights"]) - {name for name in CHANNELS if base[name]}:
         raise ValueError("recommendation")
+    if not all(_number(value) for value in arm["weights"].values()):
+        raise ValueError("recommendation")
     floor = arm.get("memory_floor")
     if floor is not None and not 1 <= floor <= k:
         raise ValueError("recommendation")
@@ -559,6 +578,14 @@ def _check_structure(recommendation: Mapping[str, Any]) -> None:
         raise ValueError("recommendation")
     if not all(_number(value) and value > 0 for value in sources.values()):
         raise ValueError("recommendation")
+    if arm["fusion"] != "rrf":
+        # fill ignores weights and source weights. Only the unchanged base arm
+        # may be fill, so the file never names a config that is not applied.
+        same = {key: value for key, value in arm.items() if key != "name"}
+        if same != {key: value for key, value in base.items() if key != "name"}:
+            raise ValueError("recommendation")
+        if any(value != 1.0 for value in sources.values()):
+            raise ValueError("recommendation")
 
 
 def check_recommendation(
@@ -638,6 +665,7 @@ __all__ = [
     "fit_fusion",
     "fuse_tuned",
     "held_out_key",
+    "held_out_marks",
     "holm",
     "neutral_config",
     "restrict_aliases",
