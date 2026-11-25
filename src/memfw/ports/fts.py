@@ -199,20 +199,30 @@ def is_fts_syntax_error(exc: BaseException) -> bool:
 
 
 _NEAR_WITHOUT_DISTANCE = re.compile(r"NEAR\s*\([^,)]*\)")
+# ``^`` that opens a term: at the start, after whitespace, ``(`` or a column
+# ``:``, and directly before a word character or a quote (``^north``,
+# ``body:^north``, ``^"north star"``).
+_INITIAL_TOKEN_CARET = re.compile(r'(?<![^\s(:])\^(?=[\w"])')
 
 
 def _kept_sanitized(query: str) -> bool:
     """Forms the punctuation fix neutralizes even though SQLite would run them.
 
-    ``NEAR(a b)`` without a distance, and ``^`` / ``+`` operators, stay
-    sanitized so existing injection checks keep their results. A quoted
-    phrase, ``AND`` / ``OR`` / ``NOT``, a prefix, a column filter, and
-    ``NEAR(a b, n)`` do not match this and are tried as written.
+    ``NEAR(a b)`` without a distance, the ``+`` phrase operator, and a ``^``
+    that does not open a term (``x^2``, ``alpha ^ beta``, ``^_^``) stay
+    sanitized so existing injection checks keep their results and everyday
+    text keeps matching its words. A quoted phrase, ``AND`` / ``OR`` /
+    ``NOT``, a prefix, a column filter, ``NEAR(a b, n)``, and the
+    initial-token operator ``^term`` do not match this and are tried as
+    written.
     """
 
     if _NEAR_WITHOUT_DISTANCE.search(query):
         return True
-    return "^" in query or "+" in query
+    if "+" in query:
+        return True
+    carets = query.count("^")
+    return carets > 0 and carets != len(_INITIAL_TOKEN_CARET.findall(query))
 
 
 def run_fts_match(query: str, execute):
