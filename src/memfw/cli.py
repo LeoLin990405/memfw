@@ -1231,8 +1231,11 @@ def candidates_review(
         typer.echo(json.dumps(report, ensure_ascii=False, indent=2))
         return
 
+    # write-gate-wiring-v1 §4.5 fail-closed item 1: literal comparison, no
+    # case folding or stripping ("HUMAN" / " human " are not "human"). An unset
+    # or empty actor variable is treated as absent.
     for env_name in ("MEMFW_ACTOR", "FLEET_MEMORY_ACTOR"):
-        raw_actor = os.environ.get(env_name, "").strip().lower()
+        raw_actor = os.environ.get(env_name, "")
         if raw_actor and raw_actor != "human":
             typer.echo(
                 f"error: request_identity_override blocked by non-human {env_name}={raw_actor!r}",
@@ -1240,8 +1243,9 @@ def candidates_review(
             )
             raise typer.Exit(code=2)
 
+    # Any non-empty app value (whitespace-only included) blocks.
     for app_env in ("MEMFW_APP", "FLEET_MEMORY_APP"):
-        if os.environ.get(app_env, "").strip():
+        if os.environ.get(app_env, ""):
             typer.echo(
                 f"error: request_identity_override blocked by agent environment variable {app_env}",
                 err=True,

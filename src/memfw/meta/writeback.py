@@ -13,7 +13,14 @@ import yaml
 from yaml.nodes import Node
 
 from memfw.core.epistemic import CAUSAL_VALUES, EPISTEMIC_VALUES, evidence_source_class
-from memfw.ports.meta_rule import META_PRIVACY_VALUES, MetaRule, MetaRuleError, evidence_prefix_kind
+from memfw.ports.meta_rule import (
+    META_PRIVACY_VALUES,
+    MetaRule,
+    MetaRuleError,
+    clean_identity_text,
+    evidence_prefix_kind,
+    is_path_like_app,
+)
 from memfw.ports.refs import note_ref, parse_memory_ref, parse_note_ref
 from memfw.ports.types import MEMORY_ID_RE
 
@@ -189,9 +196,12 @@ class CatalogSearchEvent:
             if isinstance(term, str) and term.strip()
         )
         object.__setattr__(self, "query_terms", clean_terms)
-        clean_app = str(self.source_app or "").strip().lower()
+        # §4.1 fail-closed: non-string source_app is rejected like a blank one.
+        clean_app = clean_identity_text(self.source_app, lower=True)
         if not clean_app:
-            raise MetaRuleError("source_app required on CatalogSearchEvent", code="field")
+            raise MetaRuleError(
+                "source_app required on CatalogSearchEvent (non-empty string)", code="field"
+            )
         object.__setattr__(self, "source_app", clean_app)
         object.__setattr__(self, "session_ref", str(self.session_ref or "").strip())
         priv = str(self.privacy or "local-private").strip().lower()
@@ -218,7 +228,8 @@ class CatalogCitation:
         if not clean_id:
             raise MetaRuleError("source_id required on CatalogCitation", code="field")
         object.__setattr__(self, "source_id", clean_id)
-        object.__setattr__(self, "source_app", str(self.source_app or "").strip().lower())
+        # Non-string source_app degrades to "" (never visible cross-app / as own app).
+        object.__setattr__(self, "source_app", clean_identity_text(self.source_app, lower=True))
         priv = str(self.privacy or "local-private").strip().lower()
         if priv not in ("public", "shared", "local-private"):
             priv = "local-private"
@@ -330,9 +341,9 @@ def build_directory_catalog(
 ) -> DirectoryCatalog:
     """Build a filtered, deterministic, unasserted ``kh:`` directory catalog."""
 
-    clean_viewer = str(viewer_app or "").strip().lower()
+    clean_viewer = clean_identity_text(viewer_app, lower=True)
     if not clean_viewer:
-        raise MetaRuleError("viewer_app is required", code="field")
+        raise MetaRuleError("viewer_app is required (non-empty string)", code="field")
     policy = CatalogVisibilityPolicy.from_config(share_config)
     allowed_levels = {lvl.strip().lower() for lvl in clearance} if clearance is not None else None
 
@@ -502,10 +513,15 @@ def build_writeback_candidate(
     if privacy not in META_PRIVACY_VALUES:
         return WritebackBuildResult(accepted=False, reason="disallowed_privacy")
 
-    source_app = str(request.source_app or "").strip().lower()
-    source_session = str(request.source_session or "").strip()
+    # §4.2 + CONVENTIONS §6.1: non-string identity is rejected like null/blank.
+    source_app = clean_identity_text(request.source_app, lower=True)
+    source_session = clean_identity_text(request.source_session)
     if not source_app or not source_session:
         return WritebackBuildResult(accepted=False, reason="missing_source_identity")
+    # memory-write-v1 §3.1: source_app with "/", "\\", ".." or NUL is rejected for any
+    # memory candidate (contract preamble: every candidate path stages under _candidates/).
+    if is_path_like_app(source_app):
+        return WritebackBuildResult(accepted=False, reason="invalid_source_app")
 
     title = " ".join(str(request.title or "").split())
     if not title:
@@ -653,10 +669,13 @@ def build_meta_feedback_candidate(
     clean_reason = " ".join(str(rejection_reason or "").split())
     if not clean_reason:
         raise MetaRuleError("rejection_reason must be non-empty", code="field")
-    clean_app = str(source_app or "").strip().lower()
-    clean_session = str(source_session or "").strip()
+    # §4.3 + CONVENTIONS §6.1: non-string identity is rejected like null/blank.
+    clean_app = clean_identity_text(source_app, lower=True)
+    clean_session = clean_identity_text(source_session)
     if not clean_app or not clean_session:
-        raise MetaRuleError("source_app and source_session are required", code="field")
+        raise MetaRuleError(
+            "source_app and source_session are required (non-empty strings)", code="field"
+        )
     clean_privacy = str(privacy or "").strip().lower()
     if clean_privacy not in META_PRIVACY_VALUES:
         raise MetaRuleError(

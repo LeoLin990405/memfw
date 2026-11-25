@@ -290,7 +290,8 @@ class CommitterInventoryReport:
                     commit_count=int(item.get("commit_count", 0)),
                     paths_touched=tuple(str(p) for p in raw_paths),
                     can_mutate_meta=bool(item.get("can_mutate_meta", False)),
-                    verified=bool(item.get("verified", False)),
+                    # §3: `verified is True` — only a JSON boolean true counts.
+                    verified=item.get("verified", False) is True,
                 )
             )
         raw_unverified = payload.get("unverified_committers", [])
@@ -305,7 +306,8 @@ class CommitterInventoryReport:
             committers=tuple(entries),
             unverified_committers=tuple(str(x) for x in raw_unverified),
             total_commits_audited=int(payload.get("total_commits_audited", 0)),
-            complete=bool(payload.get("complete", False)),
+            # §3: `complete is True` — only a JSON boolean true counts.
+            complete=payload.get("complete", False) is True,
         )
 
     @classmethod
@@ -488,11 +490,13 @@ class PreReceiveConfig:
             required_clean_audit_days=int(
                 raw.get("required_clean_audit_days", REQUIRED_CLEAN_AUDIT_DAYS)
             ),
-            leo_approved=bool(raw.get("leo_approved", False)),
+            # §2.2 bool switches: only a JSON boolean true enables them; any other
+            # value (e.g. the string "false") stays off instead of becoming truthy.
+            leo_approved=raw.get("leo_approved", False) is True,
             leo_approval_ref=(
                 str(raw["leo_approval_ref"]) if raw.get("leo_approval_ref") is not None else None
             ),
-            force_check=bool(raw.get("force_check", False)),
+            force_check=raw.get("force_check", False) is True,
             protected_prefixes=_tuple("protected_prefixes", ("meta/",)),
             authority_prefixes=_tuple("authority_prefixes", ()),
             protected_refs=_tuple("protected_refs", ("refs/heads/main", "refs/heads/master")),
@@ -899,11 +903,11 @@ def check_enforce_preconditions(
         if loaded_inventory.schema != COMMITTER_INVENTORY_SCHEMA:
             reasons.append("invalid_committer_inventory")
             inv_ok = False
-        if not loaded_inventory.complete or not loaded_inventory.committers:
+        if loaded_inventory.complete is not True or not loaded_inventory.committers:
             reasons.append("incomplete_committer_inventory")
             inv_ok = False
         if loaded_inventory.unverified_committers or any(
-            not entry.verified for entry in loaded_inventory.committers
+            entry.verified is not True for entry in loaded_inventory.committers
         ):
             reasons.append("unverified_committer_present")
             inv_ok = False
@@ -919,7 +923,9 @@ def check_enforce_preconditions(
                 inv_ok = False
         inventory_valid = inv_ok
 
-    if not config.leo_approved:
+    # §4.1 item 3: `config.leo_approved is True` (strings such as "false"/"yes" or 1 do not count).
+    leo_ok = config.leo_approved is True
+    if not leo_ok:
         reasons.append("missing_leo_approval")
 
     deduped_reasons = tuple(dict.fromkeys(reasons))
@@ -930,7 +936,7 @@ def check_enforce_preconditions(
         window_start=window_start.isoformat() if window_start is not None else None,
         window_end=window_end.isoformat() if window_end is not None else None,
         inventory_valid=inventory_valid,
-        leo_approved=config.leo_approved,
+        leo_approved=leo_ok,
         reasons=deduped_reasons,
     )
 
@@ -1625,7 +1631,8 @@ def evaluate_prereceive(
 
     precondition: PreconditionStatus | None = None
     effective_mode: Mode = cfg.mode
-    if cfg.mode == "enforce" and not cfg.force_check:
+    # §4.2: only a literal True force_check skips the precondition gate.
+    if cfg.mode == "enforce" and cfg.force_check is not True:
         precondition = check_enforce_preconditions(cfg, as_of=now)
         if not precondition.allowed:
             effective_mode = "audit"

@@ -170,6 +170,26 @@ def _check_safe_text(text: str, *, field: str) -> str:
     return text
 
 
+def clean_identity_text(value: object, *, lower: bool = False) -> str:
+    """Strip an identity field (``agent`` / ``source_app`` / ``source_session``).
+
+    Only real ``str`` values are accepted; any other type (``None``, ``int``,
+    ``list``, ``bytes``, ``bool``...) normalises to ``""`` so callers reject it
+    exactly like a missing / blank value instead of ``str()``-coercing it.
+    """
+
+    if not isinstance(value, str):
+        return ""
+    cleaned = value.strip()
+    return cleaned.lower() if lower else cleaned
+
+
+def is_path_like_app(value: str) -> bool:
+    """memory-write-v1 §3.1: ``source_app`` containing ``/``, ``\\``, ``..`` or NUL is invalid."""
+
+    return "/" in value or "\\" in value or ".." in value or "\x00" in value
+
+
 def parse_scope(scope: object) -> tuple[str, str | None]:
     """Parse ``base | capability:<x> | agent:<name>`` into ``(kind, target)``."""
 
@@ -432,8 +452,11 @@ class MetaRule:
         if kind == "base":
             return True
         if kind == "agent":
-            return target == agent.strip().lower()
-        return target in {item.strip().lower() for item in capabilities}
+            return target == clean_identity_text(agent, lower=True)
+        # Fail closed: non-string capability items never unlock a capability rule.
+        return target in {
+            item.strip().lower() for item in (capabilities or ()) if isinstance(item, str)
+        }
 
     def has_raw_evidence(self) -> bool:
         return any(evidence_prefix_kind(ptr) == "raw" for ptr in self.evidence)
@@ -512,7 +535,9 @@ __all__ = [
     "VAULT_REF_PREFIXES",
     "MetaRule",
     "MetaRuleError",
+    "clean_identity_text",
     "evidence_prefix_kind",
+    "is_path_like_app",
     "normalize_expires",
     "parse_scope",
 ]

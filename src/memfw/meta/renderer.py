@@ -29,6 +29,7 @@ from memfw.ports.meta_rule import (
     RULE_SECTIONS,
     MetaRule,
     MetaRuleError,
+    clean_identity_text,
 )
 from memfw.ports.types import PATH_REF_RE
 
@@ -146,6 +147,32 @@ def _is_render_safe(rule: MetaRule) -> bool:
     return True
 
 
+def _clean_agent(agent: object) -> str:
+    """§3.2-§3.4: ``agent`` must be a non-blank ``str``; never ``str()``-coerce other types."""
+
+    clean = clean_identity_text(agent, lower=True)
+    if not clean:
+        raise MetaRuleError("agent must be a non-empty string", code="field")
+    return clean
+
+
+def _clean_capabilities(capabilities: Collection[str] | None) -> tuple[str, ...]:
+    """§3.2: capability items must be strings; blank items are dropped (never unlock rules)."""
+
+    if capabilities is None:
+        return ()
+    cleaned: list[str] = []
+    for item in capabilities:
+        if not isinstance(item, str):
+            raise MetaRuleError(
+                f"capabilities items must be strings, got {type(item).__name__}", code="field"
+            )
+        token = item.strip().lower()
+        if token:
+            cleaned.append(token)
+    return tuple(cleaned)
+
+
 def _prepare_rules(
     source: MetaRuleTree | Sequence[MetaRule | ParsedRuleFile],
     *,
@@ -160,9 +187,8 @@ def _prepare_rules(
     superseded_memories: Collection[str],
     invalidated_evidence: Collection[str],
 ) -> tuple[str, str, str, LifecycleEvaluation, tuple[MetaRule, ...]]:
-    clean_agent = str(agent or "").strip().lower()
-    if not clean_agent:
-        raise MetaRuleError("agent must be a non-empty string", code="field")
+    clean_agent = _clean_agent(agent)
+    clean_capabilities = _clean_capabilities(capabilities)
     raw_rules, resolved_tree_id, resolved_ref = _extract_rules_and_tree_id(
         source, tree_id=tree_id, source_ref=source_ref
     )
@@ -172,7 +198,7 @@ def _prepare_rules(
     matching = [
         rule
         for rule in raw_rules
-        if _is_render_safe(rule) and rule.matches_agent(clean_agent, capabilities)
+        if _is_render_safe(rule) and rule.matches_agent(clean_agent, clean_capabilities)
     ]
     evaluation = evaluate_lifecycle(
         matching,
@@ -240,7 +266,7 @@ def render_snippet(
     """Render trusted narrowing header + active ``priority=1`` rules within ``bytes_budget``."""
 
     budget = resolve_bytes_budget(target_kind=target_kind, bytes_budget=bytes_budget)
-    clean_agent = str(agent or "").strip().lower()
+    clean_agent = _clean_agent(agent)
     meta_version, resolved_tree_id, _, evaluation, active_sorted = _prepare_rules(
         source,
         agent=clean_agent,
@@ -401,7 +427,7 @@ def render_meta_doc(
     if type(max_tokens) is not int or max_tokens <= 0:
         raise MetaRuleError("max_tokens must be a positive integer", code="field")
     effective_max = min(max_tokens, MAX_META_GET_TOKENS)
-    clean_agent = str(agent or "").strip().lower()
+    clean_agent = _clean_agent(agent)
     meta_version, resolved_tree_id, resolved_ref, evaluation, active_sorted = _prepare_rules(
         source,
         agent=clean_agent,
@@ -595,7 +621,7 @@ def build_meta_slot_items(
 ) -> tuple[ContextItem, ...]:
     """Build deterministic ``ContextItem`` entries for the optional ``meta`` slot."""
 
-    clean_agent = str(agent or "").strip().lower()
+    clean_agent = _clean_agent(agent)
     meta_version, _, _, _, active_sorted = _prepare_rules(
         source,
         agent=clean_agent,

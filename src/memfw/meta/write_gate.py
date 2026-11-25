@@ -425,10 +425,28 @@ def _str_tuple(value: Any, *, field_name: str) -> tuple[str, ...]:
     return tuple(items)
 
 
+def _optional_str_field(value: Any, *, field_name: str) -> str | None:
+    """memory-write-v1 §2.2: ``str | None`` fields reject every other type (no coercion)."""
+
+    if value is None or isinstance(value, str):
+        return value
+    raise WriteValidationError(f"{field_name} must be a string or null")
+
+
+def _validate_request_field_types(request: WriteRequest) -> None:
+    """Type-check identity/routing fields that later code calls string methods on."""
+
+    if not isinstance(request.tenant, str):
+        raise WriteValidationError("tenant must be a string")
+    for name in ("proposal_id", "source_session", "source_path"):
+        _optional_str_field(getattr(request, name), field_name=name)
+
+
 def coerce_write_request(raw: WriteRequest | Mapping[str, Any]) -> WriteRequest:
     """Convert a mapping or ``WriteRequest`` into a validated ``WriteRequest``."""
 
     if isinstance(raw, WriteRequest):
+        _validate_request_field_types(raw)
         return raw
     if not isinstance(raw, Mapping):
         raise WriteValidationError("write request must be a WriteRequest or mapping")
@@ -451,6 +469,11 @@ def coerce_write_request(raw: WriteRequest | Mapping[str, Any]) -> WriteRequest:
     raw_extra = raw.get("extra")
     if raw_extra is not None and not isinstance(raw_extra, Mapping):
         raise WriteValidationError("extra must be a mapping")
+    raw_tenant = raw.get("tenant")
+    if raw_tenant is None:
+        raw_tenant = ""
+    elif not isinstance(raw_tenant, str):
+        raise WriteValidationError("tenant must be a string")
     return WriteRequest(
         entry_path=entry_path,
         content=content,
@@ -468,9 +491,9 @@ def coerce_write_request(raw: WriteRequest | Mapping[str, Any]) -> WriteRequest:
         related=_str_tuple(raw.get("related"), field_name="related"),
         kh_refs=_str_tuple(raw.get("kh_refs"), field_name="kh_refs"),
         links=tuple(links_list),
-        tenant=str(raw.get("tenant") or ""),
+        tenant=raw_tenant,
         valid_to=raw.get("valid_to"),
-        proposal_id=raw.get("proposal_id"),
+        proposal_id=_optional_str_field(raw.get("proposal_id"), field_name="proposal_id"),
         target_ids=_str_tuple(raw.get("target_ids"), field_name="target_ids"),
         operation=raw.get("operation"),
         source=raw.get("source"),
@@ -480,8 +503,8 @@ def coerce_write_request(raw: WriteRequest | Mapping[str, Any]) -> WriteRequest:
         actor=raw.get("actor"),
         human_decision=raw.get("human_decision"),
         source_app=raw.get("source_app"),
-        source_session=raw.get("source_session"),
-        source_path=raw.get("source_path"),
+        source_session=_optional_str_field(raw.get("source_session"), field_name="source_session"),
+        source_path=_optional_str_field(raw.get("source_path"), field_name="source_path"),
         test_mode=raw.get("test_mode"),
         created_at=raw.get("created_at"),
         extra=dict(raw_extra or {}),

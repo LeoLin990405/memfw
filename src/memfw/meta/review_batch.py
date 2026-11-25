@@ -444,9 +444,48 @@ def resolve_review_allowed_signers(vault: Path | str) -> Path | None:
         ):
             raise StagingError("allowed_signers parent must not be a symlink into vault")
 
+    # §4.5 item 1: refuse resolution through a symlinked parent (any ancestor
+    # directory). Each segment is opened with O_NOFOLLOW | O_DIRECTORY; the only
+    # tolerated alias is the OS-managed macOS top-level /var, /tmp, /etc link
+    # (same rule as the isolation audit).
+    if "\x00" in str(signers_path):
+        raise StagingError("allowed_signers path must not contain NUL bytes")
+    if not os.path.lexists(signers_path):
+        _read_regular_file_nofollow(signers_path, what="allowed_signers")  # raises "does not exist"
+    parent_fd = _open_safe_dir_nofollow(signers_path.parent, allow_non_symlink_dotdot=True)
+    if parent_fd is None:
+        raise StagingError(
+            "allowed_signers parent directory must not traverse a symlink "
+            f"(or is not accessible): {signers_path.parent}"
+        )
+    try:
+        _check_regular_file_in_dir_fd(parent_fd, signers_path.name, what="allowed_signers")
+    finally:
+        os.close(parent_fd)
+
     # Verify readability, regular file, non-symlink
     _read_regular_file_nofollow(signers_path, what="allowed_signers")
     return signers_path
+
+
+def _check_regular_file_in_dir_fd(dir_fd: int, name: str, *, what: str) -> None:
+    """Open ``name`` relative to a verified ``dir_fd`` with ``O_NOFOLLOW``; must be regular."""
+
+    if not name or name in (".", "..") or "\x00" in name:
+        raise StagingError(f"{what} must name a regular file")
+    try:
+        fd = os.open(name, os.O_RDONLY | _O_NOFOLLOW | _O_NONBLOCK, dir_fd=dir_fd)
+    except FileNotFoundError as exc:
+        raise StagingError(f"{what} does not exist: {name}") from exc
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise StagingError(f"{what} must not be a symlink: {name}") from None
+        raise StagingError(f"cannot open {what}: {exc.strerror}") from exc
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise StagingError(f"{what} must be a regular file: {name}")
+    finally:
+        os.close(fd)
 
 
 def resolve_signer_isolation_warn_enabled(vault: Path | str) -> bool:
@@ -483,12 +522,13 @@ def resolve_signer_isolation_warn_enabled(vault: Path | str) -> bool:
                         raise StagingError("runtime.review in vault.yaml must be a mapping")
                     if "warn_signer_isolation" in review_sec:
                         raw_warn = review_sec["warn_signer_isolation"]
-                        if raw_warn is not None:
-                            if type(raw_warn) is not bool:
-                                raise ValueError(
-                                    "runtime.review.warn_signer_isolation must be a boolean"
-                                )
-                            yaml_enabled = raw_warn
+                        # §4.7: present but not a strict bool (explicit null /
+                        # empty value included) fails closed.
+                        if type(raw_warn) is not bool:
+                            raise ValueError(
+                                "runtime.review.warn_signer_isolation must be a boolean"
+                            )
+                        yaml_enabled = raw_warn
 
     return bool(yaml_enabled or env_enabled)
 
@@ -659,8 +699,13 @@ def _inspect_candidate_key_in_dir(
     *,
     seen_inodes: set[tuple[int, int]],
     add_warning: Callable[[str, str], None],
+    containing_ssh_dir_mode: int | None = None,
 ) -> bool:
-    """Safely inspect one candidate private key via ``dir_fd`` without following symlinks."""
+    """Safely inspect one candidate private key via ``dir_fd`` without following symlinks.
+
+    ``containing_ssh_dir_mode`` is the mode of the ``.ssh`` directory holding the
+    key (when known); an over-permissive one is reported as code 7 (§4.7).
+    """
 
     if not filename or "\x00" in filename:
         return False
@@ -705,6 +750,14 @@ def _inspect_candidate_key_in_dir(
         add_warning(
             "signer_private_key_overly_permissive",
             f"readable private key has overly permissive file mode ({safe_name})",
+        )
+    elif (
+        containing_ssh_dir_mode is not None
+        and (stat.S_IMODE(containing_ssh_dir_mode) & 0o077) != 0
+    ):
+        add_warning(
+            "signer_private_key_overly_permissive",
+            f"readable private key sits in an overly permissive .ssh directory ({safe_name})",
         )
     return True
 
@@ -1013,11 +1066,18 @@ def audit_signer_key_isolation(
             if cand_dir_fd is None:
                 continue
             try:
+                ssh_dir_mode: int | None = None
+                if cand_path.parent.name == ".ssh":
+                    try:
+                        ssh_dir_mode = os.fstat(cand_dir_fd).st_mode
+                    except OSError:
+                        ssh_dir_mode = None
                 if _inspect_candidate_key_in_dir(
                     cand_dir_fd,
                     cand_path.name,
                     seen_inodes=seen_inodes,
                     add_warning=add_warning,
+                    containing_ssh_dir_mode=ssh_dir_mode,
                 ):
                     inspected_key_files += 1
             finally:
