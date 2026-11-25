@@ -106,7 +106,7 @@ def eval_source_category(source: str) -> str:
     return "other"
 
 
-def gold_source_category(gold_id: str) -> str:
+def gold_source_category(gold_id: Any) -> str:
     """Category of one gold or hit id, by prefix."""
 
     if not isinstance(gold_id, str):
