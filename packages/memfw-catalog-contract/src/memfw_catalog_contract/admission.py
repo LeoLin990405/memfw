@@ -99,6 +99,9 @@ class AdmissionProfile:
         # configuration, never a silently disabled tenant filter.
         if self.name in {"compat", "strict"} and self.tenants is not None:
             raise ValueError("tenants applies only to the projection resolve stage; use tenant")
+        if self.name == "projection" and self.stage == "build" and self.tenants is not None:
+            # §6.3: the build chain has no tenant step, so tenants would be ignored.
+            raise ValueError("tenants does not apply to the projection build stage")
         if (
             self.name == "projection"
             and self.stage == "resolve"

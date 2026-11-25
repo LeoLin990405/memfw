@@ -1708,9 +1708,10 @@ def _legacy_filter_decision(
         "tombstone": tombstones.get(f"mem:{record.get('id')}"),
     }
     if not isinstance(admitted_record.get("privacy_class"), str):
-        # A resolved record without a privacy class has no known privacy
-        # (legacy filter_decision: filtered_privacy). catalog-v1 §4 reads an
-        # absent raw privacy as public, so say "unknown" explicitly here.
+        # Only collapses a missing/non-string privacy class into "unknown" so
+        # admit() never raises on it; the verdict stays the legacy
+        # filter_decision result (filtered_privacy). C1 (catalog-v1 §4 vs §6.4)
+        # is on HOLD, so absent privacy is deliberately not read as public here.
         admitted_record["privacy_class"] = "unknown"
     verdict = admit(
         _catalog_object_record(admitted_record),

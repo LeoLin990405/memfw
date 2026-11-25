@@ -175,8 +175,18 @@ def test_c2_the_tenant_keys_each_stage_uses_still_work() -> None:
     # defaults: resolve without tenants keeps "" and "fleet"; explicit tenant "" is the default
     assert _v(_record(tenant="fleet"), RESOLVE)[0] is None
     assert _v(_record(tenant=""), {**RESOLVE, "tenant": ""})[0] is None
-    # build ignores tenancy by design (catalog-v1 §6.3); its in-repo callers pass tenant
+    # build has no tenant step (catalog-v1 §6.3). Rejecting a build-stage `tenant`
+    # is on HOLD (an in-repo obsidian caller passes it); pin today's behaviour.
     assert _v(_record(tenant="t2"), {**BUILD, "tenant": "t1"})[0] is None
+
+
+@pytest.mark.parametrize("value", [("t1",), (), ["t1"]], ids=["tuple", "empty", "list"])
+def test_c2_build_stage_rejects_tenants(value: Any) -> None:
+    # catalog-v1 §6 + §6.3: tenants would be silently ignored by the build chain.
+    with pytest.raises(ValueError):
+        AdmissionProfile(**{**BUILD, "tenants": value})
+    with pytest.raises(ValueError):
+        admit(_record(tenant="t1"), {**BUILD, "tenants": value})
 
 
 # --------------------------------------------------------------------------- C3
@@ -186,6 +196,17 @@ def test_c2_the_tenant_keys_each_stage_uses_still_work() -> None:
 @pytest.mark.parametrize("off_host", [False, True])
 def test_c3_a_blank_join_status_has_the_fixed_build_reason(value: str, off_host: bool) -> None:
     assert _v(_record(join_status=value), {**BUILD, "off_host": off_host})[0] == "unjoined"
+
+
+@pytest.mark.parametrize("value", ["   ", "\t"], ids=["spaces", "tab"])
+def test_c3_a_blank_excluded_lifecycle_has_the_fixed_build_reason(value: str) -> None:
+    profile = {**BUILD, "exclude_lifecycle": (value,)}
+    assert _v(_record(lifecycle=value), profile)[0] == "lifecycle"
+
+
+def test_c3_a_named_excluded_lifecycle_is_still_the_build_reason() -> None:
+    assert _v(_record(lifecycle="retired"), BUILD)[0] == "retired"
+    assert _v(_record(lifecycle="active"), BUILD)[0] is None
 
 
 def test_c3_a_named_join_status_is_still_the_build_reason() -> None:
