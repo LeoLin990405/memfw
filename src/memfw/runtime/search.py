@@ -888,6 +888,70 @@ def _attach_scope_rows(
     payload["scopes"] = rows
 
 
+def _withhold_private_events(
+    runtime: Runtime, repository: Repository, rows: list[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    """Drop the change-event rows the strict recall policy withholds for privacy.
+
+    searchable-memory-v1 §5/§6 row 2: a change event is returned only under
+    the existing privacy rules. ``policy=strict`` already drops a private
+    event (``recall_metrics.dropped.privacy``); the other paths (``mode=fts``
+    and the other modes, ``policy=compat_fts``) apply no privacy rule without
+    a Runtime clearance. Every change-event row is therefore judged here
+    exactly as the strict filter judges it: the vault document's privacy
+    class (the ``privacy`` field, ``privacy:`` tags and ``sensitivity:``
+    tags/key, strictest wins, plus the lifecycle meta-index's ``privacy``
+    when the event joins it, as ``VaultIdResolver`` reads it; see
+    ``memfw.recall.builtin.document_meta``) must be in the strict policy's
+    default clearance. An event that cannot be read, or whose meta-index
+    cannot be read, is dropped (fail closed). Ordinary memories are returned
+    unchanged, so the compatibility behaviour of memory rows does not move.
+    """
+
+    if not any(_is_change_event_row(row) for row in rows):
+        return rows
+    from memfw.projection import Lifecycle, load_lifecycle
+    from memfw.recall.builtin import document_meta
+    from memfw.recall.policy import DEFAULT_CLEARANCE
+
+    # The same meta-index the strict resolver reads: the operator's
+    # ``lifecycle_source``, else the vault's default file.
+    try:
+        source = runtime.recall_wiring(repository).lifecycle_source
+        lifecycle = load_lifecycle(repository.root, source)
+    except Exception:  # noqa: BLE001 - a bad wiring must not widen access
+        lifecycle = Lifecycle(unreadable=True)
+
+    kept: list[dict[str, Any]] = []
+    for row in rows:
+        if not _is_change_event_row(row):
+            kept.append(row)
+            continue
+        try:
+            document = repository.get(str(row.get("id") or ""))
+        except (MemfwError, OSError, ValueError):
+            continue
+        meta = document_meta(document, lifecycle)
+        if lifecycle.unreadable and meta.lifecycle_join == "unjoined":
+            continue  # the meta-index's privacy cannot be read
+        privacy, _mismatch = meta.privacy_class()
+        if privacy != "unknown" and privacy in DEFAULT_CLEARANCE:
+            kept.append(row)
+    return kept
+
+
+def _withhold_private_events_in(
+    runtime: Runtime, repository: Repository, payload: dict[str, Any]
+) -> None:
+    """``_withhold_private_events`` on ``results`` and, when present, ``events``."""
+
+    payload["results"] = _withhold_private_events(
+        runtime, repository, list(payload.get("results") or [])
+    )
+    if payload.get("events"):
+        payload["events"] = _withhold_private_events(runtime, repository, list(payload["events"]))
+
+
 def _filter_rows(
     rows: list[dict[str, Any]], *, only_events: bool, include_events: bool
 ) -> list[dict[str, Any]]:
@@ -1273,6 +1337,7 @@ def memory_search(
                 if message not in two_stage_payload["errors"]:
                     two_stage_payload["errors"].append(message)
             events_round_metrics = events_payload.get("recall_metrics") or {}
+        _withhold_private_events_in(runtime, repository, two_stage_payload)
         _attach_scope_rows(two_stage_payload, doc_scope, events_round_metrics)
         if labels:
             _corroborate(repository, two_stage_payload["results"], app=app)
@@ -1299,6 +1364,7 @@ def memory_search(
         include_change_events=main_include,
         client_message=client_message,
     )
+    rows = _withhold_private_events(runtime, repository, rows)
     if labels and rows:
         # Opt-in (U2): the Runtime computes them with the compat_fts policy
         # these modes filter by; without the flag rows are unchanged.
@@ -1365,6 +1431,7 @@ def memory_search(
                     payload["errors"].append(text)
             if evt_alias_note and evt_alias_note not in payload["errors"]:
                 payload["errors"].append(evt_alias_note)
+    _withhold_private_events_in(runtime, repository, payload)
     if ambiguities:
         payload["ambiguity"] = ambiguities
     if "route" in result:
