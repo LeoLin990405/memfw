@@ -211,6 +211,28 @@ def _fallback_terms(text: str) -> list[str]:
     return chosen
 
 
+def _query_terms(query: str) -> list[str]:
+    """Query-side ``_fallback_terms`` with the symbol-only cap exception.
+
+    Spec fix-fts-phrase-060, Exception (read narrowly): only when more than 16
+    candidate tokens (length >= 2, casefold dedup) exist are tokens without any
+    letter, mark, number or ``_`` dropped before the cap. Otherwise the list is
+    exactly the baseline ``_fallback_terms``. The index side is not changed.
+    """
+
+    seen: set[str] = set()
+    candidates: list[str] = []
+    for token in _jieba_tokens(query):
+        key = token.casefold()
+        if len(token) < 2 or key in seen:
+            continue
+        seen.add(key)
+        candidates.append(token)
+    if len(candidates) > 16:
+        candidates = [token for token in candidates if fts_safe_tokens(token)]
+    return candidates[:16]
+
+
 def _stored_fallback_body(body: str) -> str:
     return " ".join(_fallback_terms(body))
 
@@ -295,11 +317,12 @@ def _and_then_or(connection: sqlite3.Connection, query: str, limit: int) -> list
     """Quoted AND first. An empty AND with more than one term falls through to OR.
 
     The term list is the baseline ``_fallback_terms`` (spec fix-fts-phrase-060:
-    a query that ran before the punctuation fix runs exactly as before). Only
+    a query that ran before the punctuation fix runs exactly as before), apart
+    from the symbol-only cap exception in ``_query_terms``. Only
     when SQLite rejects that expression is the guarded list used instead.
     """
 
-    primary = _quoted(_fallback_terms(query))
+    primary = _quoted(_query_terms(query))
     if not primary:
         return []
     guarded = _quoted(_guarded_terms(query))
