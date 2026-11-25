@@ -16,6 +16,7 @@ import sqlite3
 
 import pytest
 
+from memfw.ports.fts import fts_safe_tokens
 from memfw.ports.types import RecallBudget
 from memfw.recall.simple_fts import SimpleFtsProvider, _jieba_tokens
 
@@ -187,9 +188,48 @@ def test_random_queries_follow_the_narrow_exception() -> None:
             seen.add(token.casefold())
             candidates.append(token)
         if len(candidates) > 16:
-            words = [t for t in candidates if any(ch.isalnum() or ch == "_" for ch in t)]
+            words = [t for t in candidates if fts_safe_tokens(t)]
             terms = words[:16]
         else:
             terms = _baseline_terms(query)
         _assert_runs(conn, provider, query, terms)
+    conn.close()
+
+
+# --- the cap boundary and the symbol-only definition ------------------------
+
+
+def test_exactly_16_candidates_with_a_symbol_token_stays_baseline() -> None:
+    conn, provider = _provider()
+    query = " ".join("#" * n for n in range(2, 17)) + " 潮汐"  # 15 symbol runs + 1 word
+    terms = _baseline_terms(query)
+    assert len(terms) == 16 and '"潮汐"' not in terms
+    _assert_runs(conn, provider, query, terms)
+    conn.close()
+
+
+def test_17_candidates_with_a_symbol_token_drops_it() -> None:
+    conn, provider = _provider()
+    query = " ".join("#" * n for n in range(2, 18)) + " 潮汐"  # 16 symbol runs + 1 word
+    rows = _assert_runs(conn, provider, query, ["潮汐"])
+    assert rows == ["dock"]
+    conn.close()
+
+
+def test_underscore_mark_and_number_tokens_are_not_symbol_only(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Letters, marks, numbers and ``_`` keep a token; only the rest is symbol-only.
+
+    Real jieba splits most such tokens into single characters, so the tokens
+    are fed in directly.
+    """
+
+    import memfw.recall.simple_fts as simple_fts
+
+    keep = ["__", "\u0301\u0301", "１２", "ⅫⅫ", "潮汐"]
+    symbols = ["#" * n for n in range(2, 19)]
+    conn, provider = _provider()  # index with real jieba first
+    monkeypatch.setattr(simple_fts, "_jieba_tokens", lambda _t: [*symbols, *keep])
+    _assert_runs(conn, provider, "潮汐 (tokens fed in)", keep)
     conn.close()
