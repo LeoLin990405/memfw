@@ -44,7 +44,7 @@ from typing import Any
 
 import pytest
 
-from conftest import (  # noqa: F401  -- the suite's own fixtures and helpers
+from searchable_memory_support import (  # noqa: F401  -- the suite's own fixtures and helpers
     ALL_IDS,
     EVENT_IDS,
     EXPECTED_CHANGE_EVENT_DOCUMENTS,
@@ -383,15 +383,7 @@ def test_s3_valid_scopes_are_accepted() -> None:
         assert searchable.validate_searchable_scope(scope) == scope
 
 
-@pytest.mark.xfail(
-    strict=False,
-    reason=(
-        f"{CONTRACT} section 3: 每条通道要各自报 scope hit_count，events 是额外一行 "
-        "(source=events)，其 hit_count 只数 events 那一轮。这个提交的任何公开出口"
-        "(memfw search / memfw recall / memfw status / MCP memory_search)都没有"
-        "scope 行，仓库公开面里也没有 hit_count -- 产品缺陷候选。"
-    ),
-)
+# Hard gate since 0.6.0 F3 (was a non-strict xfail before the fix).
 def test_s3_events_channel_reports_its_own_hit_count(synthetic_vault: Path) -> None:
     """Contract section 3 -- "Each channel reports its own scope ``hit_count``"."""
     payload = recall_json(synthetic_vault, "--policy", "strict", "--scope", "all").json
@@ -726,16 +718,7 @@ def test_s6_row7_accounting_sums_up_and_a_tampered_count_is_rejected() -> None:
         )
 
 
-@pytest.mark.xfail(
-    strict=False,
-    reason=(
-        f"{CONTRACT} section 6 row 2: scope=events 应当只回 2 个事件，私密那条按既有"
-        "隐私规则扣留。compat_fts 策略不套用 clearance，实测私密那条也被返回；"
-        "对照实验：私密但非变更事件的普通记忆同样被返回，说明这条路径本来就不套隐私，"
-        "不是变更事件功能弄坏的。strict 策略下契约是满足的（见 test_s6_row2）。"
-        " -- 产品缺陷候选/规范缺口。"
-    ),
-)
+# Hard gate since 0.6.0 F3 (was a non-strict xfail before the fix).
 def test_s6_row2_compat_policy_also_withholds_the_private_change_event(
     synthetic_vault: Path,
 ) -> None:
