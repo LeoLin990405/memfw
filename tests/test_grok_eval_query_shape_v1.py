@@ -344,3 +344,81 @@ def test_cli_kernel_run_writes_query_shape(
     assert printed["arms"]["kernel-legacy"]["query_shape"] == "quoted_and_tokens"
     manifest = json.loads((out / "manifest.json").read_text(encoding="utf-8"))
     assert [arm["query_shape"] for arm in manifest["arms"]] == ["raw", "quoted_and_tokens"]
+
+
+# --- or_tokens (tool-side, outside the spec) --------------------------------
+# Added for the 0.6.0 evaluation: the product FTS there is all-terms AND with
+# no OR fallback for ASCII questions, so ``raw`` and ``quoted_and_tokens``
+# both score 0 on the public dev split. ``or_tokens`` must be chosen
+# explicitly; the spec default stays ``raw``.
+
+OR_ARM = {**ARM, "name": "kernel-or", "query_shape": "or_tokens"}
+
+
+def _old_or_query(query: str) -> str:
+    tokens = _TOKEN.findall(query)
+    return " OR ".join('"' + token.replace('"', '""') + '"' for token in tokens)
+
+
+def test_validate_arm_accepts_or_tokens() -> None:
+    assert validate_arm(dict(OR_ARM))["query_shape"] == "or_tokens"
+
+
+def test_or_tokens_hands_fts_the_quoted_tokens_joined_with_or(
+    monkeypatch: pytest.MonkeyPatch, bank: Any, index: KernelIndex
+) -> None:
+    question = _question(bank, "ordinary-0001")
+    seen = _record_queries(monkeypatch)
+    index.retrieve(question, validate_arm(dict(OR_ARM)))
+    by_source = dict(seen)
+    assert by_source["fts"] == _old_or_query(question["query"])
+    assert " OR " in by_source["fts"]
+    # bm25s and qdrant have no boolean operators: an ``OR`` word would be a
+    # query term there, so they get the same token string as before.
+    assert by_source["bm25s"] == _old_match_query(question["query"])
+    assert by_source["qdrant"] == _old_match_query(question["query"])
+
+
+def test_or_tokens_with_one_token_has_no_operator(
+    monkeypatch: pytest.MonkeyPatch, index: KernelIndex
+) -> None:
+    seen = _record_queries(monkeypatch)
+    arm = validate_arm({**OR_ARM, "bm25s": False, "qdrant": False})
+    index.retrieve({"id": "one", "query": "Moss?"}, arm)
+    assert seen == [("fts", '"Moss"')]
+
+
+def test_or_tokens_without_ascii_tokens_returns_no_hits(index: KernelIndex) -> None:
+    channels = index.retrieve({"id": "none", "query": " ?! "}, validate_arm(dict(OR_ARM)))
+    assert [channel["hits"] for channel in channels] == [[], [], []]
+    assert all("reason" not in channel for channel in channels)
+
+
+def test_or_tokens_finds_the_gold_memory_the_and_shape_misses(
+    bank: Any, index: KernelIndex
+) -> None:
+    question = _question(bank, "ordinary-0001")
+    single = {"bm25s": False, "qdrant": False}
+    legacy = index.retrieve(question, validate_arm({**LEGACY, **single}))
+    relaxed = index.retrieve(question, validate_arm({**OR_ARM, **single}))
+    assert legacy[0]["hits"] == []
+    assert question["gt_memory"][0] in [hit["id"] for hit in relaxed[0]["hits"][:10]]
+
+
+def test_or_tokens_is_recorded_in_summary_and_manifest(
+    tmp_path: Path, bank: Any, index: KernelIndex
+) -> None:
+    question = _question(bank, "ordinary-0001")
+    out = tmp_path / "out"
+    summary = run_questions(
+        [question], [ARM, LEGACY, OR_ARM], index, split="all", k=10, results_dir=out
+    )
+    assert summary["arms"]["kernel-or"]["query_shape"] == "or_tokens"
+    manifest = json.loads((out / "manifest.json").read_text(encoding="utf-8"))
+    shapes = [arm["query_shape"] for arm in manifest["arms"]]
+    assert shapes == ["raw", "quoted_and_tokens", "or_tokens"]
+
+
+def test_or_tokens_is_refused_on_a_fleet_arm() -> None:
+    with pytest.raises(ValueError, match="^invalid_arm$"):
+        validate_arm({**FLEET, "query_shape": "or_tokens"})

@@ -11,8 +11,10 @@ _FUSIONS = ("fill", "rrf")
 _FLEET = ("recall", "search")
 # How a kernel arm hands the question to the recall kernel. ``raw`` is the
 # question text as a real caller sends it. ``quoted_and_tokens`` is the old
-# shape: every ASCII token quoted, joined with an implicit AND.
-QUERY_SHAPES = ("raw", "quoted_and_tokens")
+# shape: every ASCII token quoted, joined with an implicit AND. ``or_tokens``
+# is a tool-side shape outside the spec: the same quoted tokens joined with OR
+# for the FTS source, ranked by FTS. It is only used when an arm names it.
+QUERY_SHAPES = ("raw", "quoted_and_tokens", "or_tokens")
 
 
 def rotate(names: list[str], index: int) -> list[str]:

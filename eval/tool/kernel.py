@@ -9,7 +9,10 @@ rule; the eval id and its status stay in this process.
 
 An arm's ``query_shape`` decides the string handed to the kernel. ``raw``
 (the default) is the question text. ``quoted_and_tokens`` is the previous
-tool's string, kept so old numbers can be reproduced.
+tool's string, kept so old numbers can be reproduced. ``or_tokens`` (outside
+the spec, explicit only) joins the quoted tokens with OR for the FTS source;
+bm25s and qdrant have no operators, so they get the ``quoted_and_tokens``
+string there and an ``OR`` word never becomes a query term.
 """
 
 from __future__ import annotations
@@ -52,11 +55,11 @@ def _row_id(eval_id: str) -> str:
     return hashlib.sha256(eval_id.encode("utf-8")).hexdigest()[:20]
 
 
-def _match_query(query: str) -> str:
+def _match_query(query: str, joiner: str = " ") -> str:
     tokens = _TOKEN.findall(query)
     if not tokens:
         return ""
-    return " ".join('"' + token.replace('"', '""') + '"' for token in tokens)
+    return joiner.join('"' + token.replace('"', '""') + '"' for token in tokens)
 
 
 def query_shape_of(arm: dict[str, Any]) -> str:
@@ -68,8 +71,10 @@ def query_shape_of(arm: dict[str, Any]) -> str:
     return shape
 
 
-def _shaped_query(query: str, shape: str) -> str:
-    if shape == "quoted_and_tokens":
+def _shaped_query(query: str, shape: str, source: str) -> str:
+    if shape == "or_tokens" and source == "fts":
+        return _match_query(query, " OR ")
+    if shape in {"quoted_and_tokens", "or_tokens"}:
         return _match_query(query)
     return query if query.strip() else ""
 
@@ -372,7 +377,7 @@ class KernelIndex:
         reported, so an unavailable source is counted instead of looking empty.
         """
 
-        text = _shaped_query(query, shape)
+        text = _shaped_query(query, shape, provider.name)
         if not text:
             return [], False
         kernel = RecallKernel([provider], resolvers={"memory_id": self._resolver})
