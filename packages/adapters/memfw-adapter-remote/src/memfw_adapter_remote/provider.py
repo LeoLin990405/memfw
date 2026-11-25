@@ -278,10 +278,56 @@ def _has_unsafe_row_path(value: str) -> bool:
     return False
 
 
+_LEADING_SCHEME_RE: Final = re.compile(r"[A-Za-z][A-Za-z0-9+.\-]*:")
+
+
+def _scheme_names_forbidden_collection(value: str) -> bool:
+    """Return True if a leading URI scheme of ``value`` is a forbidden collection.
+
+    Covers ``fleet-memory://a.md``, ``FLEET-MEMORY:a.md``, ``qmd://fleet-memory://a.md``
+    and percent-encoded spellings. The scheme must equal a forbidden name exactly, so
+    ``fleet-memory-other://a.md`` or ``myfleet-memory://a.md`` are untouched. A chain
+    of leading ``scheme:`` tokens is peeled (slashes after each colon dropped, so a
+    ``host:port`` right after ``//`` is read the same way ``_is_forbidden_uri`` reads
+    the host); once at least one token was peeled, the remainder is also checked with
+    :func:`is_forbidden_collection` so ``file:///fleet-memory/a.md`` in ``file`` or
+    ``path`` is dropped like it is in ``uri``. A chain longer than 16 tokens fails
+    closed, as ``_is_forbidden_uri`` does.
+    """
+
+    current = value
+    for pass_idx in range(4):
+        text = current.replace("\\", "/").strip()
+        peeled = False
+        for _ in range(16):
+            match = _LEADING_SCHEME_RE.match(text)
+            if match is None:
+                break
+            if is_forbidden_collection(match.group(0)[:-1]):
+                return True
+            text = text[match.end() :].lstrip("/").strip()
+            peeled = True
+        else:
+            return True
+        if peeled and is_forbidden_collection(text):
+            return True
+        if pass_idx == 3:
+            break
+        decoded = unquote(current)
+        if decoded == current:
+            break
+        current = decoded
+    return False
+
+
 def _is_forbidden_uri(value: str) -> bool:
     """Return True if ``uri`` is malformed or references a forbidden collection."""
 
-    if is_forbidden_collection(value) or _has_control_chars(value):
+    if (
+        is_forbidden_collection(value)
+        or _has_control_chars(value)
+        or _scheme_names_forbidden_collection(value)
+    ):
         return True
     current = value
     for pass_idx in range(4):
@@ -296,6 +342,8 @@ def _is_forbidden_uri(value: str) -> bool:
             try:
                 parsed = urlsplit(target)
             except ValueError:
+                return True
+            if parsed.scheme and is_forbidden_collection(parsed.scheme):
                 return True
             if parsed.scheme or parsed.netloc:
                 try:
@@ -394,6 +442,8 @@ def _row_forbidden(row: Mapping[str, Any]) -> bool:
                 return True
         else:
             if is_forbidden_collection(value):
+                return True
+            if key in ("file", "path") and _scheme_names_forbidden_collection(value):
                 return True
             if key in ("file", "path") and _has_unsafe_row_path(value):
                 return True
