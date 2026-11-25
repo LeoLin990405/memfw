@@ -52,7 +52,9 @@ def _notes(tmp_path: Path) -> tuple[Path, Path]:
     return root, db
 
 
-def _vault(tmp_path: Path, notes: dict[str, Any] | None) -> Repository:
+def _vault(
+    tmp_path: Path, notes: dict[str, Any] | None, extra: tuple[dict[str, Any], ...] = ()
+) -> Repository:
     repository = Repository(tmp_path / "vault")
     repository.init()
     repository.add("Restore drill", "restore drill memory", memory_id="m-restore")
@@ -69,7 +71,8 @@ def _vault(tmp_path: Path, notes: dict[str, Any] | None) -> Repository:
                         "kh:ops/missing.md",
                     ],
                 },
-            }
+            },
+            *extra,
         ]
     }
     if notes is not None:
@@ -191,3 +194,16 @@ def test_notes_row_keeps_its_count_when_events_are_open(
         for name, row in rows.items():
             if name not in (STUB, "events"):
                 assert row["hit_count"] == 0, name
+
+
+def test_a_provider_that_is_down_counts_zero_and_leaves_the_notes_count(tmp_path: Path) -> None:
+    root, db = _notes(tmp_path)
+    down = {"factory": "tests.recall_adapter_stub:down_factory", "options": {}}
+    repository = _vault(tmp_path, {"root": str(root), "index": str(db)}, (down,))
+    payload = build_runtime(repository.root).search("restore drill", limit=10, mode="two_stage")
+    rows = _rows(payload)
+    failed = [row for row in rows.values() if row["status"] != "ok"]
+    assert failed, "the down provider reports a non-ok row"
+    assert all(row["hit_count"] == 0 for row in failed)
+    assert rows[STUB]["status"] == "ok"
+    assert rows[STUB]["hit_count"] == len(payload["notes"]) == 1

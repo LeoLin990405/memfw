@@ -816,8 +816,13 @@ def _provider_scope_rows(
     ``hits`` credits ``hit_count`` with the final rows that name the provider;
     ``None`` is the events round, whose hits stay on the events row.
     ``notes`` are the note sections returned in ``payload["notes"]``: the
-    notes channel's own hits, counted in every round, events open or not. A
-    provider that did not answer ``ok`` counts no hit, as in the kernel.
+    notes channel's own hits, counted in every round, events open or not.
+    This differs on purpose from the kernel's ``SourceScope.hit_count``, which
+    leaves ``result.segments`` out (source-split-report-v1 §3 item 6):
+    searchable-memory-v1 §3 has every channel count its own returned hits.
+    Rows are per provider, so a provider that answers both memory and note
+    refs counts both. A provider that did not answer ``ok`` counts no hit, as
+    in the kernel.
     """
 
     out: list[dict[str, Any]] = []
