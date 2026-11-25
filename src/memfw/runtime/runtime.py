@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import threading
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
@@ -33,6 +34,12 @@ from memfw.core.models import EventKind, MemoryDocument, Tier
 from memfw.core.repository import Repository
 from memfw.index.readonly import vault_legacy_privacy
 from memfw.ports.context import ContextPack, ContextSlotProvider, SlotRequest
+from memfw.ports.fts import (
+    DEFAULT_FTS_TERM_FALLBACK,
+    FTS_TERM_FALLBACK_ENV,
+    FtsTermFallback,
+    validate_fts_term_fallback,
+)
 from memfw.ports.privacy import admits, effective_level, privacy_value
 from memfw.ports.usage import UsageSignal, UsageSink
 from memfw.recall.coordinator import InflightRegistry
@@ -183,7 +190,16 @@ class Runtime:
         context_current: bool | None = None,
         embedding_allow_remote: bool | None = None,
         lifecycle_source: Path | None = None,
+        fts_term_fallback: str | None = None,
     ) -> None:
+        resolved_term_fallback: FtsTermFallback | None = None
+        if fts_term_fallback is not None:
+            resolved_term_fallback = validate_fts_term_fallback(fts_term_fallback)
+        else:
+            env_term_fallback = os.environ.get(FTS_TERM_FALLBACK_ENV)
+            if env_term_fallback is not None and env_term_fallback != "":
+                validate_fts_term_fallback(env_term_fallback)
+        self._fts_term_fallback = resolved_term_fallback
         self.root = root
         #: Replaces ``runtime.recall.lifecycle_source`` when set (the C4
         #: evaluation points it at its private copy of the meta-index).
@@ -733,6 +749,7 @@ class Runtime:
         scope: str,
         observe: Callable[[str], Any],
         change_event_mode: str = "exclude",
+        term_fallback: str | None = None,
     ) -> tuple[list[Any], dict[str, Any]]:
         """The ``two_stage`` providers and their configs for one call.
 
@@ -760,6 +777,8 @@ class Runtime:
         elif change_event_mode == "include":
             if _supports_kwarg(FtsProvider, "include_change_events"):
                 fts_kwargs["include_change_events"] = True
+        if term_fallback is not None and _supports_kwarg(FtsProvider, "term_fallback"):
+            fts_kwargs["term_fallback"] = term_fallback
 
         providers: list[Any] = [
             FtsProvider(
@@ -874,6 +893,19 @@ class Runtime:
             if self._recall_wiring is None:
                 self._recall_wiring = wiring
             return self._recall_wiring
+
+    def fts_term_fallback(self, repository: Repository | None = None) -> FtsTermFallback:
+        """Resolved ``recall.fts.term_fallback`` (explicit > env > ``vault.yaml`` > ``'off'``)."""
+
+        wiring = self.recall_wiring(repository)
+        if self._fts_term_fallback is not None:
+            return self._fts_term_fallback
+        env_val = os.environ.get(FTS_TERM_FALLBACK_ENV)
+        if env_val is not None and env_val != "":
+            return validate_fts_term_fallback(env_val)
+        if wiring.fts_term_fallback is not None:
+            return wiring.fts_term_fallback
+        return DEFAULT_FTS_TERM_FALLBACK
 
     def configured_lifecycle(self, repository: Repository | None = None) -> Lifecycle | None:
         """The ``lifecycle_source`` meta-index, or ``None`` when none is configured.
@@ -1005,11 +1037,14 @@ class Runtime:
 
         from .search import _supports_kwarg
 
+        resolved_term_fallback = self.fts_term_fallback(repository)
         provider_kwargs: dict[str, Any] = {}
         if _supports_kwarg(self._two_stage_providers, "change_event_mode"):
             provider_kwargs["change_event_mode"] = change_event_mode
         elif change_event_mode != "exclude":
             provider_kwargs["change_event_mode"] = change_event_mode
+        if _supports_kwarg(self._two_stage_providers, "term_fallback"):
+            provider_kwargs["term_fallback"] = resolved_term_fallback
         providers, configs = self._two_stage_providers(
             root,
             source=source,
@@ -1110,15 +1145,22 @@ class Runtime:
         from memfw.recall.builtin import default_resolvers
         from memfw.recall.kernel import RecallKernel
 
+        from .search import _supports_kwarg
+
+        resolved_term_fallback = self.fts_term_fallback(repository)
         providers: list[Any]
         configs: dict[str, Any]
         if include_builtin:
+            provider_kwargs: dict[str, Any] = {}
+            if _supports_kwarg(self._two_stage_providers, "term_fallback"):
+                provider_kwargs["term_fallback"] = resolved_term_fallback
             providers, configs = self._two_stage_providers(
                 root,
                 source=source,
                 include_history=include_history,
                 scope=scope,
                 observe=lambda _name: None,
+                **provider_kwargs,
             )
         else:
             providers, configs = [], {}
@@ -1151,6 +1193,7 @@ class Runtime:
             provider_configs=configs,
             inflight=self.recall_inflight,
             fusion=wiring.fusion,
+            fts_term_fallback=resolved_term_fallback,
         )
 
     def _filter_policy(
@@ -1584,6 +1627,7 @@ def build_runtime(
     context_current: bool | None = None,
     embedding_allow_remote: bool | None = None,
     lifecycle_source: Path | None = None,
+    fts_term_fallback: str | None = None,
 ) -> Runtime:
     """The default assembly: today's behaviour unless a switch is set.
 
@@ -1612,6 +1656,7 @@ def build_runtime(
         context_current=context_current,
         embedding_allow_remote=embedding_allow_remote,
         lifecycle_source=lifecycle_source,
+        fts_term_fallback=fts_term_fallback,
     )
 
 

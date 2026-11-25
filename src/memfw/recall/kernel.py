@@ -7,6 +7,7 @@ providers named here are constructed into the coordinator.
 
 from __future__ import annotations
 
+import os
 import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
@@ -14,10 +15,12 @@ from typing import Any
 
 from ._ports import (
     CHANGE_EVENT_KIND,
+    FTS_TERM_FALLBACK_ENV,
     PROGRESS_EVENTS_LIMIT,
     PROGRESS_INTENT,
     RecallBudget,
     RefKind,
+    resolve_fts_term_fallback,
     validate_searchable_scope,
 )
 from .boundary import RecallBoundary, bounded_limit, reject_before_search
@@ -134,6 +137,26 @@ def _adapt_providers_for_mode(providers: Sequence[Any], mode: str) -> list[Any]:
     return adapted
 
 
+def _adapt_providers_for_term_fallback(
+    providers: Sequence[Any],
+    mode: str,
+    *,
+    explicit: bool,
+    env_set: bool,
+) -> list[Any]:
+    """Adapt providers that support ``with_term_fallback`` when kernel/env dictates it."""
+
+    adapted: list[Any] = []
+    for provider in providers:
+        adapt = getattr(provider, "with_term_fallback", None)
+        provider_explicit = bool(getattr(provider, "_explicit_term_fallback", False))
+        if callable(adapt) and (explicit or (env_set and not provider_explicit)):
+            adapted.append(adapt(mode))
+        else:
+            adapted.append(provider)
+    return adapted
+
+
 #: Scope row for the change-event channel. Absent when that channel is off.
 EVENTS_SCOPE_SOURCE = "events"
 
@@ -170,8 +193,17 @@ class RecallKernel:
         provider_configs: Mapping[str, ProviderConfig] | None = None,
         inflight: InflightRegistry | None = None,
         fusion: FusionConfig | None = None,
+        fts_term_fallback: str | None = None,
     ) -> None:
-        self.providers = {provider.name: provider for provider in providers}
+        resolved_fallback = resolve_fts_term_fallback(explicit=fts_term_fallback)
+        env_set = bool(os.environ.get(FTS_TERM_FALLBACK_ENV))
+        adapted_providers = _adapt_providers_for_term_fallback(
+            providers,
+            resolved_fallback,
+            explicit=fts_term_fallback is not None,
+            env_set=env_set,
+        )
+        self.providers = {provider.name: provider for provider in adapted_providers}
         unknown = set(provider_configs or {}) - set(self.providers)
         if unknown:
             raise ValueError("config for unknown provider(s)")
@@ -182,6 +214,7 @@ class RecallKernel:
         self.provider_configs = dict(provider_configs or {})
         self.inflight = inflight
         self.fusion: FusionConfig = fusion if fusion is not None else FusionConfig()
+        self.fts_term_fallback = resolved_fallback
 
     def _is_zero_weight(self, name: str) -> bool:
         cfg = self.provider_configs.get(name)

@@ -3217,6 +3217,7 @@ def _cli_runtime(root: Path) -> tuple[Repository, Any, str | None]:
         record_access=False,
         clearance=settings.clearance,
         embedding_allow_remote=settings.embedding_allow_remote,
+        fts_term_fallback=settings.fts_term_fallback,
     )
     return repository, runtime, (settings.app or None)
 
@@ -3278,8 +3279,8 @@ def search_command(
     from .ports.searchable import InvalidScopeError
 
     validated_scope = _validate_cli_scope(scope)
-    repository, runtime, caller_app = _cli_runtime(root)
     try:
+        repository, runtime, caller_app = _cli_runtime(root)
         payload = runtime.search(
             query,
             limit,
@@ -3329,8 +3330,8 @@ def recall_command(
     from .ports.searchable import InvalidScopeError
 
     validated_scope = _validate_cli_scope(scope)
-    repository, runtime, caller_app = _cli_runtime(root)
     try:
+        repository, runtime, caller_app = _cli_runtime(root)
         payload = runtime.recall_query(
             query,
             limit=limit,

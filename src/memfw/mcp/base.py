@@ -79,6 +79,7 @@ class GatewayBase:
             record_access=settings.record_access,
             clearance=settings.clearance,
             embedding_allow_remote=settings.embedding_allow_remote,
+            fts_term_fallback=settings.fts_term_fallback,
         )
         self.dream_clock: Callable[[], datetime] = lambda: datetime.now(UTC)
         self._last_staged: float | None = None
