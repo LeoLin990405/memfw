@@ -1138,6 +1138,10 @@ class CatalogBuilder:
                     for name in ("valid_from", "valid_to", "epistemic_max")
                 ):
                     raise CatalogError("invalid_candidate_metadata")
+                # catalog-store-v1 §6: sidecar evidence must be a JSON object;
+                # array evidence is allowed only for the K3 imports (§3.2).
+                if not isinstance(item.get("evidence"), dict):
+                    raise CatalogError("invalid_candidate_evidence")
                 evidence = self._candidate_evidence(item.get("evidence"))
                 self._put_link(
                     links,

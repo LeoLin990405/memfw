@@ -489,8 +489,9 @@ def _projection_resolve(obj: ObjectRecord, profile: AdmissionProfile) -> Verdict
         return Verdict("filtered_unjoined")
     if obj.is_stub or obj.tier == "cold":
         return Verdict("filtered_archived")
-    # Resolved projection records use None for unavailable privacy, not public.
-    privacy = "unknown" if obj.privacy is None else _privacy(obj)
+    # catalog-v1 §4 + §6.4 legacy-value mapping: absent/null/empty privacy is
+    # public here too; a legacy privacy_class=None arrives as "unknown".
+    privacy = _privacy(obj)
     if privacy == "unknown" or privacy not in _clearance(profile.clearance, profile) or (
         profile.off_host and privacy not in {"public", "shared"}
     ):
