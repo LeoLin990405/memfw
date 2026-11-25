@@ -261,12 +261,16 @@ def test_s2_excluded_documents_are_neither_deleted_nor_rewritten(
 
 
 def test_s2_opt_in_brings_the_change_events_back(synthetic_vault: Path) -> None:
-    """Contract section 2 -- the opt-in column: ``include_change_events=True``."""
+    """Contract section 2 -- the opt-in column: ``include_change_events=True``.
+
+    Opting in brings the public change events back; the private one stays
+    withheld (contract section 5: exclusion never weakens a privacy rule).
+    """
     payload = search_json(synthetic_vault, "--include-change-events").json
 
     returned = set(result_ids(payload))
     assert set(EVENT_IDS) <= returned
-    assert PRIVATE_EVENT_ID in returned
+    assert PRIVATE_EVENT_ID not in returned
 
 
 # ---------------------------------------------------------------------------
