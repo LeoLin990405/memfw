@@ -190,9 +190,19 @@ def _cjk_provider() -> tuple[sqlite3.Connection, SimpleFtsProvider]:
 def _baseline_and_then_or(conn: sqlite3.Connection, query: str) -> tuple[list[str], list[str]]:
     """da0e834a: quote every ``_fallback_terms`` token, AND first, then OR."""
 
-    from memfw.recall.simple_fts import _fallback_terms
+    from memfw.recall.simple_fts import _jieba_tokens
 
-    quoted = ['"' + t.replace('"', '""') + '"' for t in _fallback_terms(query)]
+    # Frozen da0e834a ``_fallback_terms``: length >= 2, casefold dedup, at most 16.
+    seen: set[str] = set()
+    terms: list[str] = []
+    for token in _jieba_tokens(query):
+        if len(token) < 2 or token.casefold() in seen:
+            continue
+        seen.add(token.casefold())
+        terms.append(token)
+        if len(terms) == 16:
+            break
+    quoted = ['"' + t.replace('"', '""') + '"' for t in terms]
     sent: list[str] = []
     found: list[str] = []
     for joiner in (" AND ", " OR "):
