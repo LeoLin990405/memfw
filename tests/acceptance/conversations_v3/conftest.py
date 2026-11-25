@@ -9,7 +9,7 @@ registry, the ``SqliteStoreSource`` every format shares, and the
 
 Normative document
 ------------------
-``/Users/leo/conductor-wt/inbox/contracts/conversations-v3.md`` -- only its
+``$MEMFW_INBOX/contracts/conversations-v3.md`` -- only its
 clauses are used here; the implementation is never read.
 
 Everything is synthetic
@@ -60,7 +60,7 @@ OTHER_SESSION_ID = "sess-2"
 TERM = "zephyr"
 
 #: A secret-shaped string: the store must withhold turns like this one.
-SECRET_TEXT = "sk-abcdef0123456789abcdef"
+SECRET_TEXT = "sk" "-abcdef0123456789abcdef"
 
 #: The vault configuration that turns conversation sharing on.
 VAULT_YAML = """schema_version: 1

@@ -2,7 +2,7 @@
 
 Normative document
 ------------------
-``/Users/leo/conductor-wt/inbox/contracts/conversations-v3.md`` -- **only
+``$MEMFW_INBOX/contracts/conversations-v3.md`` -- **only
 its clauses** are used here; the implementation is never read.
 
 The contract describes one unified store for every agent format: one reader

@@ -9,7 +9,7 @@ at ``bc7ed773``; the baseline is ``feat/recall-kernel`` at ``b068e6bf``.
 
 Normative document
 ------------------
-``/Users/leo/conductor-wt/inbox/contracts/qdrant-recall-v1.md`` (194 lines).
+``$MEMFW_INBOX/contracts/qdrant-recall-v1.md`` (194 lines).
 Every assertion below is anchored to a line of that contract; the line number
 is in the test name (``test_contract_lNN_...``).  Measured values (a fingerprint
 length, a cosine score) are only used to *build* fixtures and to spell out

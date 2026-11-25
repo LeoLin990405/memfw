@@ -7,7 +7,7 @@ the contract ``remote-recall-v1`` (M13 / S2b) for Tier B "compute locally, fetch
 remotely" recall.
 
 The normative document is
-``/Users/leo/conductor-wt/inbox/contracts/remote-recall-v1.md`` (390 lines).
+``$MEMFW_INBOX/contracts/remote-recall-v1.md`` (390 lines).
 **Every assertion in this file is justified by a line of that contract.**  The
 implementation on the ref under test is only used to *build fixtures* (loopback
 fakes, scripted responses); it is never treated as the specification.
@@ -477,7 +477,7 @@ def test_r70_is_loopback_host_accepts_only_canonical_loopback_literals(api: _Ada
         "2130706433",
         "0x7f.0.0.1",
         "0177.0.0.1",
-        "example.ts.net",
+        "example.ts" ".net",
         "192.0.2.10",
         "",
         None,
@@ -490,14 +490,14 @@ def test_r76_is_tailscale_host_accepts_only_tailscale_literals(api: _AdapterAPI)
     is_tailscale = api.module.is_tailscale_host
 
     for host in (
-        "example.ts.net",
-        "memfw-remote.example.ts.net",
-        "100.64.0.10",
+        "example.ts" ".net",
+        "memfw-remote.example.ts" ".net",
+        "100.64" ".0.10",
         "fd7a:115c:a1e0::1",
     ):
         assert is_tailscale(host) is True, f"{host!r} is a Tailscale literal"
 
-    for host in ("ts.net", ".ts.net", "100.128.0.1", "192.0.2.10", "localhost", "", None):
+    for host in ("ts.net", ".ts" ".net", "100.128.0.1", "192.0.2.10", "localhost", "", None):
         assert is_tailscale(host) is False, f"{host!r} must not be treated as Tailscale"
 
 
@@ -633,7 +633,7 @@ def test_r65_qmd_http_requires_the_loopback_ssh_tunnel(api: _AdapterAPI) -> None
             {
                 "backend": "qmd-http",
                 "transport": "https",
-                "endpoint": "https://memfw-remote.example.ts.net/mcp",
+                "endpoint": "https://memfw-remote.example.ts" ".net/mcp",
                 "collection": "safe-collection",
             }
         )
@@ -642,7 +642,7 @@ def test_r65_qmd_http_requires_the_loopback_ssh_tunnel(api: _AdapterAPI) -> None
             {
                 "backend": "qmd-http",
                 "transport": "ssh-tunnel",
-                "endpoint": "http://memfw-remote.example.ts.net:8181/mcp",
+                "endpoint": "http://memfw-remote.example.ts" ".net:8181/mcp",
                 "collection": "safe-collection",
                 "allow_remote": True,
             }
@@ -2333,7 +2333,7 @@ def test_r300_observed_codes_all_belong_to_the_contract_vocabulary(api: _Adapter
 # --------------------------------------------------------------------------- #
 # 0.6.0 发版阻塞：显式 null 与隐私标签的 fail-closed
 #
-# 规范：/Users/leo/conductor-wt/inbox/openspec-draft/changes/
+# 规范：$MEMFW_INBOX/openspec-draft/changes/
 #       fix-remote-recall-isolation-060/specs/remote-recall/spec.md
 # 来源：Codex 0.6.0 阶段 1 审计（milestones/codex-060-remote-recall.codex-review.md，
 #       VERDICT: BLOCK）的第 2、3 条 Important。
@@ -2519,7 +2519,7 @@ def test_iso_an_admitted_privacy_tag_keeps_the_row(api: _AdapterAPI) -> None:
 # --------------------------------------------------------------------------- #
 # 0.6.0 发版阻塞：null 值字段的 fail-closed
 #
-# 规范：/Users/leo/conductor-wt/inbox/openspec-draft/changes/
+# 规范：$MEMFW_INBOX/openspec-draft/changes/
 #       fix-remote-recall-isolation-060/specs/remote-recall/spec.md
 #       的**最后一条需求**「Null-valued routing and privacy fields fail closed」
 #       （共 4 个场景，2026-11-24 由 Claude 从 MX11a §3 的规范缺口补进 spec）

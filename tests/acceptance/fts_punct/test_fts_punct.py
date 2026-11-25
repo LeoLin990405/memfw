@@ -2,7 +2,7 @@
 
 Normative document
 ------------------
-``/Users/leo/conductor-wt/inbox/openspec-draft/changes/fix-fts-phrase-060/specs/recall/spec.md``
+``$MEMFW_INBOX/openspec-draft/changes/fix-fts-phrase-060/specs/recall/spec.md``
 -- **only its scenarios** are used here; the implementation is never read.
 
 The spec has two requirements:

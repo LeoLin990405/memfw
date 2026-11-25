@@ -9,7 +9,7 @@ the contract names (``memfw search``, ``memfw recall``, the MCP
 
 Normative document
 ------------------
-``/Users/leo/conductor-wt/inbox/contracts/searchable-memory-v1.md`` -- only
+``$MEMFW_INBOX/contracts/searchable-memory-v1.md`` -- only
 its clauses are used here; the implementation is never read.
 
 Everything is synthetic
