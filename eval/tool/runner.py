@@ -13,11 +13,11 @@ from typing import Any
 
 from eval.banks.split import split_of
 from eval.scoring.score import hit_at_k, score_remember
+from eval.tool import rerank as rerank_tool
 from eval.tool.ablation import ablation_block
 from eval.tool.arms import rotate, validate_arm
 from eval.tool.fleet import pair_block
 from eval.tool.fuse import fuse_hits
-from eval.tool.rerank import HttpRerank, rerank_hits
 from eval.tool.stats import exact_mcnemar, percentile
 
 _SOURCES = (
@@ -74,7 +74,9 @@ def run_questions(
     per_arm: dict[str, list[dict[str, Any]]] = {name: [] for name in names}
     items: list[dict[str, Any]] = []
     rerankers = {
-        arm["name"]: HttpRerank(arm["rerank_backend"]) for arm in normalised if arm["rerank"]
+        arm["name"]: rerank_tool.HttpRerank(arm["rerank_backend"])
+        for arm in normalised
+        if arm["rerank"]
     }
     texts = _doc_texts(backend) if rerankers and chosen else {}
 
@@ -100,7 +102,7 @@ def run_questions(
                 width = max(k, int(arm["rerank_backend"]["candidates"]))
                 wide = fuse_hits(channels, arm, width)
                 fused_done = now()
-                fused, outcome, timed_out = rerank_hits(
+                fused, outcome, timed_out = rerank_tool.rerank_hits(
                     reranker, str(question["query"]), wide, texts, k
                 )
                 rerank_ms = _ms(fused_done, now())
@@ -135,6 +137,11 @@ def run_questions(
         schema=_schema_of(backend),
         latency_ratio=_latency_ratio(backend),
     )
+    for arm in normalised:
+        if arm["rerank"]:
+            summary["arms"][arm["name"]]["rerank"] = _rerank_report(
+                arm["rerank_backend"], per_arm[arm["name"]]
+            )
     if results_dir is not None:
         _write_results(
             Path(results_dir),
@@ -194,11 +201,6 @@ def _summary(
     latency_ratio: float | None,
 ) -> dict[str, Any]:
     arm_reports = {arm["name"]: _arm_report(per_arm[arm["name"]]) for arm in arms}
-    for arm in arms:
-        if arm["rerank"]:
-            arm_reports[arm["name"]]["rerank"] = _rerank_report(
-                arm["rerank_backend"], per_arm[arm["name"]]
-            )
     pairs: list[dict[str, Any]] = []
     if arms:
         baseline = arms[0]["name"]

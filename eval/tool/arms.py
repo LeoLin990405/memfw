@@ -47,6 +47,7 @@ def validate_arm(arm: dict[str, Any]) -> dict[str, Any]:
     rerank = arm.get("rerank", False)
     if not isinstance(rerank, bool):
         raise ValueError("invalid_arm")
+    arm = {**arm, "rerank": rerank}
     rerank_backend = None
     if rerank:
         if "rerank_backend" not in arm:
@@ -75,14 +76,14 @@ def validate_arm(arm: dict[str, Any]) -> dict[str, Any]:
         "multihop": bool(arm.get("multihop")),
         "fusion": fusion,
         "weights": weights,
-        "rerank": rerank,
+        "rerank": arm["rerank"],
     }
+    if rerank_backend is not None:
+        normalised["rerank_backend"] = rerank_backend
     if floor is not None:
         normalised["memory_floor"] = floor
     if fleet:
         normalised["fleet"] = fleet
-    if rerank_backend is not None:
-        normalised["rerank_backend"] = rerank_backend
     return normalised
 
 
