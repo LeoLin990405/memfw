@@ -17,6 +17,7 @@ from eval.tool.ablation import ablation_block
 from eval.tool.arms import rotate, validate_arm
 from eval.tool.fleet import pair_block
 from eval.tool.fuse import fuse_hits
+from eval.tool.rerank import HttpRerank, rerank_hits
 from eval.tool.stats import exact_mcnemar, percentile
 
 _SOURCES = (
@@ -72,6 +73,10 @@ def run_questions(
     now = clock or time.perf_counter
     per_arm: dict[str, list[dict[str, Any]]] = {name: [] for name in names}
     items: list[dict[str, Any]] = []
+    rerankers = {
+        arm["name"]: HttpRerank(arm["rerank_backend"]) for arm in normalised if arm["rerank"]
+    }
+    texts = _doc_texts(backend) if rerankers and chosen else {}
 
     for index, question in enumerate(chosen):
         started = now()
@@ -83,14 +88,24 @@ def run_questions(
             retrieve_started = now()
             channels = list(backend.retrieve(question, arm))
             retrieve_done = now()
-            fused = fuse_hits(channels, arm, k)
-            fused_done = now()
-            # No external model is configured. The segment is 0, not the
-            # time spent noticing that. now() still advances a scripted clock.
-            now()
+            reranker = rerankers.get(name)
+            if reranker is None:
+                fused = fuse_hits(channels, arm, k)
+                fused_done = now()
+                # No external model is configured. The segment is 0, not the
+                # time spent noticing that. now() still advances a scripted clock.
+                now()
+                rerank_ms = 0.0
+            else:
+                width = max(k, int(arm["rerank_backend"]["candidates"]))
+                wide = fuse_hits(channels, arm, width)
+                fused_done = now()
+                fused, outcome, timed_out = rerank_hits(
+                    reranker, str(question["query"]), wide, texts, k
+                )
+                rerank_ms = _ms(fused_done, now())
             retrieve_ms = _ms(retrieve_started, retrieve_done)
             fuse_ms = _ms(retrieve_done, fused_done)
-            rerank_ms = 0.0
             record = _score_one(question, fused, k)
             record["id"] = str(question["id"])
             record["reasons"] = _reasons(channels)
@@ -101,8 +116,14 @@ def run_questions(
                 "rerank": rerank_ms,
                 "total": encode_ms + retrieve_ms + fuse_ms + rerank_ms,
             }
+            item = {"id": question["id"], "arm": name, **_public_item(record)}
+            if reranker is not None:
+                record["rerank"] = outcome
+                record["rerank_timeout"] = timed_out
+                item["rerank"] = outcome
+                item["rerank_timeout"] = timed_out
             per_arm[name].append(record)
-            items.append({"id": question["id"], "arm": name, **_public_item(record)})
+            items.append(item)
 
     summary = _summary(
         chosen,
@@ -173,6 +194,11 @@ def _summary(
     latency_ratio: float | None,
 ) -> dict[str, Any]:
     arm_reports = {arm["name"]: _arm_report(per_arm[arm["name"]]) for arm in arms}
+    for arm in arms:
+        if arm["rerank"]:
+            arm_reports[arm["name"]]["rerank"] = _rerank_report(
+                arm["rerank_backend"], per_arm[arm["name"]]
+            )
     pairs: list[dict[str, Any]] = []
     if arms:
         baseline = arms[0]["name"]
@@ -226,6 +252,33 @@ def _arm_report(rows: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
         "degraded": {"count": sum(reasons.values()), "reasons": dict(reasons)},
         "timing_ms": timing,
     }
+
+
+def _rerank_report(config: Mapping[str, Any], rows: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    outcomes = Counter(str(row["rerank"]) for row in rows)
+    reasons = {
+        code: outcomes[code] for code in ("reranker_error", "reranker_invalid") if outcomes[code]
+    }
+    return {
+        "config": dict(config),
+        "n": len(rows),
+        "applied": outcomes["applied"],
+        "empty": outcomes["empty"],
+        "fallback": sum(reasons.values()),
+        "timeout": sum(1 for row in rows if row["rerank_timeout"]),
+        "reasons": reasons,
+    }
+
+
+def _doc_texts(backend: Any) -> dict[str, str]:
+    """Bank text by eval id, from the backend's own loaded documents."""
+
+    docs = getattr(backend, "docs", None)
+    if docs is None:
+        docs = getattr(getattr(backend, "kernel", None), "docs", None)
+    if not isinstance(docs, list):
+        raise ValueError("rerank_text")
+    return {str(doc["id"]): str(doc["text"]) for doc in docs}
 
 
 def _pairs(

@@ -5,6 +5,8 @@ from __future__ import annotations
 import re
 from typing import Any
 
+from eval.tool.rerank import validate_rerank_config
+
 _NAME = re.compile(r"^[a-z][a-z0-9-]{0,40}$")
 _CHANNELS = ("memory", "bm25s", "qdrant")
 _FUSIONS = ("fill", "rrf")
@@ -42,8 +44,16 @@ def validate_arm(arm: dict[str, Any]) -> dict[str, Any]:
     fusion = arm.get("fusion")
     if fusion not in _FUSIONS:
         raise ValueError("invalid_fusion")
-    if not isinstance(arm.get("rerank"), bool):
+    rerank = arm.get("rerank", False)
+    if not isinstance(rerank, bool):
         raise ValueError("invalid_arm")
+    rerank_backend = None
+    if rerank:
+        if "rerank_backend" not in arm:
+            raise ValueError("rerank_config_missing")
+        rerank_backend = validate_rerank_config(arm["rerank_backend"])
+    elif "rerank_backend" in arm:
+        raise ValueError("rerank_config_unused")
     raw_weights = arm.get("weights", {})
     if not isinstance(raw_weights, dict):
         raise ValueError("invalid_weight")
@@ -65,12 +75,14 @@ def validate_arm(arm: dict[str, Any]) -> dict[str, Any]:
         "multihop": bool(arm.get("multihop")),
         "fusion": fusion,
         "weights": weights,
-        "rerank": arm["rerank"],
+        "rerank": rerank,
     }
     if floor is not None:
         normalised["memory_floor"] = floor
     if fleet:
         normalised["fleet"] = fleet
+    if rerank_backend is not None:
+        normalised["rerank_backend"] = rerank_backend
     return normalised
 
 

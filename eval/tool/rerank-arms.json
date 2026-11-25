@@ -1,0 +1,31 @@
+[
+  {
+    "name": "memory-bm25s-rrf",
+    "memory": true,
+    "bm25s": true,
+    "qdrant": false,
+    "multihop": false,
+    "fusion": "rrf",
+    "weights": {"memory": 1, "bm25s": 1},
+    "rerank": false
+  },
+  {
+    "name": "memory-bm25s-rrf-rerank",
+    "memory": true,
+    "bm25s": true,
+    "qdrant": false,
+    "multihop": false,
+    "fusion": "rrf",
+    "weights": {"memory": 1, "bm25s": 1},
+    "rerank": true,
+    "rerank_backend": {
+      "endpoint": "http://127.0.0.1:8099/v1/rerank",
+      "backend": "llama.cpp",
+      "model": "example-reranker",
+      "timeout_seconds": 60,
+      "candidates": 20,
+      "batch_size": 20,
+      "retries": 1
+    }
+  }
+]
