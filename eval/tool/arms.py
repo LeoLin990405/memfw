@@ -9,6 +9,10 @@ _NAME = re.compile(r"^[a-z][a-z0-9-]{0,40}$")
 _CHANNELS = ("memory", "bm25s", "qdrant")
 _FUSIONS = ("fill", "rrf")
 _FLEET = ("recall", "search")
+# How a kernel arm hands the question to the recall kernel. ``raw`` is the
+# question text as a real caller sends it. ``quoted_and_tokens`` is the old
+# shape: every ASCII token quoted, joined with an implicit AND.
+QUERY_SHAPES = ("raw", "quoted_and_tokens")
 
 
 def rotate(names: list[str], index: int) -> list[str]:
@@ -35,7 +39,7 @@ def validate_arm(arm: dict[str, Any]) -> dict[str, Any]:
     if fleet is not None and fleet not in _FLEET:
         raise ValueError("invalid_arm")
     if fleet:
-        if any(flags.values()) or arm.get("multihop"):
+        if any(flags.values()) or arm.get("multihop") or "query_shape" in arm:
             raise ValueError("invalid_arm")
     elif not any(flags.values()):
         raise ValueError("invalid_arm")
@@ -57,6 +61,9 @@ def validate_arm(arm: dict[str, Any]) -> dict[str, Any]:
     floor = arm.get("memory_floor")
     if floor is not None and (isinstance(floor, bool) or not isinstance(floor, int) or floor < 0):
         raise ValueError("invalid_floor")
+    shape = arm.get("query_shape")
+    if "query_shape" in arm and (not isinstance(shape, str) or shape not in QUERY_SHAPES):
+        raise ValueError("invalid_query_shape")
     normalised = {
         "name": name,
         "memory": flags["memory"],
@@ -71,7 +78,9 @@ def validate_arm(arm: dict[str, Any]) -> dict[str, Any]:
         normalised["memory_floor"] = floor
     if fleet:
         normalised["fleet"] = fleet
+    if "query_shape" in arm:
+        normalised["query_shape"] = shape
     return normalised
 
 
-__all__ = ["rotate", "validate_arm"]
+__all__ = ["QUERY_SHAPES", "rotate", "validate_arm"]

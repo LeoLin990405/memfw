@@ -31,6 +31,7 @@ _SEGMENTS = ("encode", "retrieve", "fuse", "rerank", "total")
 _SCHEMAS = frozenset({"eval-tool-v1", "eval-baseline-v1", "eval-fleet-arm-v1"})
 _COMMIT = re.compile(r"[0-9a-f]{40}")
 _BRANCH = re.compile(r"[A-Za-z0-9._/-]{1,80}")
+_SETTINGS = frozenset({"query_shape"})
 
 
 def fit_arm_weights(
@@ -66,6 +67,8 @@ def run_questions(
     if isinstance(k, bool) or not isinstance(k, int) or k < 1:
         raise ValueError("k")
     normalised = [validate_arm(dict(arm)) for arm in arms]
+    settings = {arm["name"]: _arm_settings(backend, arm) for arm in normalised}
+    recorded = [{**arm, **settings[arm["name"]]} for arm in normalised]
     chosen = [question for question in questions if _selected(str(question["id"]), split)]
     names = [arm["name"] for arm in normalised]
     by_name = {arm["name"]: arm for arm in normalised}
@@ -108,6 +111,7 @@ def run_questions(
         chosen,
         normalised,
         per_arm,
+        settings,
         split=split,
         k=k,
         bank_version=bank_version,
@@ -120,7 +124,7 @@ def run_questions(
             summary,
             items,
             backend,
-            normalised,
+            recorded,
             bank_version=bank_version,
             questions_sha256=questions_sha256,
         )
@@ -165,6 +169,7 @@ def _summary(
     questions: Sequence[Mapping[str, Any]],
     arms: Sequence[Mapping[str, Any]],
     per_arm: Mapping[str, list[dict[str, Any]]],
+    settings: Mapping[str, Mapping[str, str]],
     *,
     split: str,
     k: int,
@@ -172,7 +177,9 @@ def _summary(
     schema: str,
     latency_ratio: float | None,
 ) -> dict[str, Any]:
-    arm_reports = {arm["name"]: _arm_report(per_arm[arm["name"]]) for arm in arms}
+    arm_reports = {
+        arm["name"]: {**_arm_report(per_arm[arm["name"]]), **settings[arm["name"]]} for arm in arms
+    }
     pairs: list[dict[str, Any]] = []
     if arms:
         baseline = arms[0]["name"]
@@ -374,6 +381,26 @@ def _reasons(channels: Sequence[Mapping[str, Any]]) -> list[str]:
         if isinstance(extra, list):
             found.extend(item for item in extra if isinstance(item, str) and item)
     return found
+
+
+def _arm_settings(backend: Any, arm: Mapping[str, Any]) -> dict[str, str]:
+    """Settings the backend applied to one arm. Only ``query_shape`` today.
+
+    A backend without ``arm_settings`` has no kernel, so an arm that asks for
+    a query shape there is refused rather than silently ignored.
+    """
+
+    method = getattr(backend, "arm_settings", None)
+    if not callable(method):
+        if "query_shape" in arm:
+            raise ValueError("query_shape_backend")
+        return {}
+    raw = method(dict(arm))
+    if not isinstance(raw, dict) or set(raw) - _SETTINGS:
+        raise ValueError("arm_settings")
+    if not all(isinstance(value, str) for value in raw.values()):
+        raise ValueError("arm_settings")
+    return dict(raw)
 
 
 def _latency_ratio(backend: Any) -> float | None:

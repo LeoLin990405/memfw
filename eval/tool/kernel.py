@@ -6,6 +6,10 @@ words: it does not open a socket and it does not read a service address.
 The simple extension is declined so the index stays unicode61 on every
 machine. Bank ids are stored as hashes that match the kernel's memory-id
 rule; the eval id and its status stay in this process.
+
+An arm's ``query_shape`` decides the string handed to the kernel. ``raw``
+(the default) is the question text. ``quoted_and_tokens`` is the previous
+tool's string, kept so old numbers can be reproduced.
 """
 
 from __future__ import annotations
@@ -19,6 +23,7 @@ import subprocess
 from pathlib import Path
 from typing import Any
 
+from eval.tool.arms import QUERY_SHAPES
 from memfw.ports.types import Availability, Candidate
 from memfw.recall.boundary import RecallBoundary
 from memfw.recall.kernel import RecallKernel
@@ -52,6 +57,21 @@ def _match_query(query: str) -> str:
     if not tokens:
         return ""
     return " ".join('"' + token.replace('"', '""') + '"' for token in tokens)
+
+
+def query_shape_of(arm: dict[str, Any]) -> str:
+    """The arm's query shape. An arm without one is ``raw``."""
+
+    shape = arm.get("query_shape", "raw")
+    if not isinstance(shape, str) or shape not in QUERY_SHAPES:
+        raise ValueError("invalid_query_shape")
+    return shape
+
+
+def _shaped_query(query: str, shape: str) -> str:
+    if shape == "quoted_and_tokens":
+        return _match_query(query)
+    return query if query.strip() else ""
 
 
 def _vector(text: str) -> list[float]:
@@ -291,35 +311,49 @@ class KernelIndex:
             },
         ]
 
+    def arm_settings(self, arm: dict[str, Any]) -> dict[str, str]:
+        """Settings this backend applied to ``arm``, for the manifest and summary."""
+
+        return {"query_shape": query_shape_of(arm)}
+
     def retrieve(self, question: dict[str, Any], arm: dict[str, Any]) -> list[dict[str, Any]]:
         query = str(question["query"])
+        shape = query_shape_of(arm)
         channels: list[dict[str, Any]] = []
         if arm["memory"] or arm["multihop"]:
-            hits = self._hits(self.fts_provider, query)
+            hits, partial = self._hits(self.fts_provider, query, shape)
             if arm["multihop"]:
-                hits = self._expand(query, hits)
-            channels.append({"name": "memory", "hits": hits})
+                hits, more = self._expand(query, hits, shape)
+                partial = partial or more
+            channels.append(_channel("memory", hits, partial))
         if arm["bm25s"]:
             channel: dict[str, Any] = {"name": "bm25s", "hits": []}
             if self._bm25 is None:
                 channel["reason"] = self._bm25_reason or "bm25s_unavailable"
             else:
-                channel["hits"] = self._hits(self._bm25, query)
+                bm25_hits, partial = self._hits(self._bm25, query, shape)
+                channel = _channel("bm25s", bm25_hits, partial)
             channels.append(channel)
         if arm["qdrant"]:
-            channels.append({"name": "qdrant", "hits": self._hits(self._qdrant, query)})
+            qdrant_hits, partial = self._hits(self._qdrant, query, shape)
+            channels.append(_channel("qdrant", qdrant_hits, partial))
         return channels
 
-    def _expand(self, query: str, hits: list[dict[str, str]]) -> list[dict[str, str]]:
+    def _expand(
+        self, query: str, hits: list[dict[str, str]], shape: str
+    ) -> tuple[list[dict[str, str]], bool]:
         folded = query.casefold()
         phrases = sorted(self.aliases, key=lambda item: len(item["alias"]), reverse=True)
         front: list[dict[str, str]] = []
         seen: set[str] = set()
+        partial = False
         for item in phrases:
             alias = item["alias"].casefold()
             if alias not in folded:
                 continue
-            for hit in self._hits(self.fts_provider, item["canonical"]):
+            found, missed = self._hits(self.fts_provider, item["canonical"], shape)
+            partial = partial or missed
+            for hit in found:
                 if hit["id"] in seen:
                     continue
                 seen.add(hit["id"])
@@ -329,12 +363,18 @@ class KernelIndex:
                 continue
             seen.add(hit["id"])
             front.append(hit)
-        return front[:_KEEP]
+        return front[:_KEEP], partial
 
-    def _hits(self, provider: Any, query: str) -> list[dict[str, str]]:
-        text = _match_query(query)
+    def _hits(self, provider: Any, query: str, shape: str) -> tuple[list[dict[str, str]], bool]:
+        """Kernel hits and whether the kernel reported the provider as not ok.
+
+        A partial outcome keeps the previous rule (no hits) and is now also
+        reported, so an unavailable source is counted instead of looking empty.
+        """
+
+        text = _shaped_query(query, shape)
         if not text:
-            return []
+            return [], False
         kernel = RecallKernel([provider], resolvers={"memory_id": self._resolver})
         outcome = kernel.search(
             text,
@@ -346,14 +386,14 @@ class KernelIndex:
             ),
         )
         if outcome.partial:
-            return []
+            return [], True
         found: list[dict[str, str]] = []
         for hit in outcome.hits:
             doc = self.by_row.get(hit.memory_id)
             if doc is None:
                 continue
             found.append({"id": doc["id"], "status": doc["status"]})
-        return found
+        return found, False
 
     def _load(self) -> None:
         vault = self.root / "vault"
@@ -405,6 +445,13 @@ class KernelIndex:
         self.by_row[row_id] = doc
 
 
+def _channel(name: str, hits: list[dict[str, str]], partial: bool) -> dict[str, Any]:
+    channel: dict[str, Any] = {"name": name, "hits": hits}
+    if partial:
+        channel["reason"] = f"{name}_unavailable"
+    return channel
+
+
 def _parse_memory(text: str) -> tuple[str, str, str]:
     if not text.startswith("---\n"):
         raise ValueError("memory_front_matter")
@@ -419,4 +466,4 @@ def _parse_memory(text: str) -> tuple[str, str, str]:
     return fields["id"], fields.get("status", "current"), text[end + 5 :]
 
 
-__all__ = ["KernelIndex"]
+__all__ = ["KernelIndex", "query_shape_of"]

@@ -70,6 +70,13 @@ class FleetPair:
         )
         return rows
 
+    def arm_settings(self, arm: dict[str, Any]) -> dict[str, str]:
+        """A fleet CLI arm has no kernel settings. A kernel arm reports the kernel's."""
+
+        if arm.get("fleet") in _COMMANDS:
+            return {}
+        return self.kernel.arm_settings(arm)
+
     def retrieve(self, question: dict[str, Any], arm: dict[str, Any]) -> list[dict[str, Any]]:
         command = arm.get("fleet")
         if command in _COMMANDS:
