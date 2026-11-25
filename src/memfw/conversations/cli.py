@@ -99,6 +99,13 @@ def search(
     max_bytes: Annotated[
         int | None, typer.Option("--max-bytes", help="two_stage: output size cap")
     ] = None,
+    with_session_card: Annotated[
+        bool,
+        typer.Option(
+            "--with-session-card",
+            help="default mode: add a session_card (summary, tags, suggested_start) per item",
+        ),
+    ] = False,
 ) -> None:
     """Redacted snippets of turns matching every query term (QUERY may be '' with
     --mode two_stage and a tag filter)."""
@@ -131,6 +138,7 @@ def search(
                     windows=windows,
                     window_turns=window_turns,
                     max_bytes=max_bytes,
+                    with_session_card=with_session_card,
                 )
             )
         )
@@ -181,8 +189,8 @@ def get(
         typer.Option(
             "--around",
             help=(
-                "Center on this store offset (the number after @ in a turn ref, "
-                "and session_card.suggested_start). Not a turn index. "
+                "Center on this store offset (a search item's offset, the number after @ in a ref, "
+                "or session_card.suggested_start). Not a turn index. "
                 "Ignores --start and --end. Unknown offset exits 2."
             ),
         ),
