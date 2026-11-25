@@ -121,6 +121,9 @@ Contract vs. implementation deviations (reported, not worked around)
    ``xfail(strict=True)``: the test is never relaxed to make the suite
    green, and the deviation stays visible.
    See ``test_r300_http_400_maps_to_bad_request``.
+   **Resolved for 0.6.0:** the implementation now returns ``bad_request``, the
+   strict marker turned into ``XPASS(strict)`` and was removed.  The assertion
+   is unchanged.
 
 The following codes are produced by the implementation but are **not** listed
 in the contract, so they are only exercised as "observed behaviour" and are
@@ -1928,15 +1931,6 @@ def test_r300_other_status_codes_map_to_the_contract_reason_codes(
         fake.close()
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "contract :300 requires HTTP 400 -> 'bad_request'; the implementation on "
-        "gemini/remote returns 'http_400'. This is an unadjudicated conflict "
-        "between the contract and the implementation, so the assertion stays "
-        "written against the contract and is never relaxed to make the suite green."
-    ),
-)
 def test_r300_http_400_maps_to_bad_request(api: _AdapterAPI) -> None:
     """§5.1 line 300: HTTP ``400`` must map to ``bad_request``."""
     fake = _fake_memfw(status_override=400)
