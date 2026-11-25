@@ -4,13 +4,35 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
 from pathlib import Path
 from typing import Any
 
+try:
+    import fcntl
+except ImportError:  # Windows: no advisory lock, the ledger check still runs
+    fcntl = None  # type: ignore[assignment]
+
 from eval.banks.load import load_bank
 from eval.banks.split import split_of
-from eval.tool.tuning import accept, check_recommendation, fit_fusion
+from eval.tool.tuning import (
+    accept,
+    check_recommendation,
+    fit_fusion,
+    held_out_key,
+    restrict_aliases,
+)
+
+_CODE = re.compile(r"[a-z][a-z0-9_]{0,40}")
+
+
+class _Parser(argparse.ArgumentParser):
+    """argparse that prints one reason code instead of the usage text."""
+
+    def error(self, message: str) -> None:  # noqa: ARG002
+        print("arguments", file=sys.stderr)
+        raise SystemExit(2)
 
 
 def _backend(name: str, root: Path) -> Any:
@@ -52,9 +74,13 @@ def _fit(args: argparse.Namespace) -> dict[str, Any]:
     # Only the id goes through split_of. Held-out rows are dropped here and
     # fit_fusion refuses any that slip through.
     dev = [question for question in bank.questions if split_of(str(question["id"])) == "dev"]
+    backend = _backend(args.backend, args.bank)
+    # Alias items name their question; a held-out item's canonical text points
+    # at that question's gold, so the fit only sees dev items.
+    restrict_aliases(backend, "dev")
     payload = fit_fusion(
         dev,
-        _backend(args.backend, args.bank),
+        backend,
         base,
         split="dev",
         k=args.k,
@@ -67,36 +93,57 @@ def _fit(args: argparse.Namespace) -> dict[str, Any]:
     return payload
 
 
-def _used(ledger: Path, questions_sha256: str) -> bool:
-    if not ledger.exists():
-        return False
-    for line in ledger.read_text(encoding="utf-8").splitlines():
+def _used(text: str, questions_sha256: str, held_sha256: str) -> bool:
+    for line in text.splitlines():
         if not line.strip():
             continue
         row = json.loads(line)
-        if isinstance(row, dict) and row.get("questions_sha256") == questions_sha256:
+        if not isinstance(row, dict):
+            continue
+        if row.get("questions_sha256") == questions_sha256:
+            return True
+        if row.get("held_out_sha256") == held_sha256:
             return True
     return False
+
+
+def _claim(ledger: Path, row: dict[str, str]) -> None:
+    """Refuse a held-out set already in the ledger, else append it. Locked."""
+
+    ledger.parent.mkdir(parents=True, exist_ok=True)
+    with ledger.open("a+", encoding="utf-8") as handle:
+        if fcntl is not None:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+        try:
+            handle.seek(0)
+            if _used(handle.read(), row["questions_sha256"], row["held_out_sha256"]):
+                raise ValueError("held_out_used")
+            handle.seek(0, 2)
+            handle.write(json.dumps(row, sort_keys=True) + "\n")
+            handle.flush()
+        finally:
+            if fcntl is not None:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
 
 
 def _accept(args: argparse.Namespace) -> dict[str, Any]:
     bank = load_bank(args.bank)
     sha = str(bank.manifest["questions_sha256"])
     recommendation = json.loads(args.recommendation.read_text(encoding="utf-8"))
+    # Every check on the recommendation runs before the ledger is touched, so a
+    # bad file does not use up the held-out set.
     check_recommendation(recommendation, sha)
-    if _used(args.ledger, sha):
-        raise ValueError("held_out_used")
-    args.ledger.parent.mkdir(parents=True, exist_ok=True)
+    held = [question for question in bank.questions if split_of(str(question["id"])) == "held-out"]
     row = {
         "bank_version": str(bank.manifest["bank_version"]),
-        "fingerprint": recommendation["fingerprint"],
+        "fingerprint": str(recommendation["fingerprint"]),
+        "held_out_sha256": held_out_key(str(question["id"]) for question in held),
         "questions_sha256": sha,
     }
     # The ledger line goes in before any held-out row is scored, so a crash
-    # still counts as the one use.
-    with args.ledger.open("a", encoding="utf-8") as handle:
-        handle.write(json.dumps(row, sort_keys=True) + "\n")
-    held = [question for question in bank.questions if split_of(str(question["id"])) == "held-out"]
+    # still counts as the one use. It is keyed on the held-out id set too, so
+    # reordering or re-saving the bank file does not buy a second look.
+    _claim(args.ledger, row)
     payload = accept(
         held,
         _backend(args.backend, args.bank),
@@ -109,8 +156,8 @@ def _accept(args: argparse.Namespace) -> dict[str, Any]:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="fusion-tuning-v1")
-    sub = parser.add_subparsers(dest="command", required=True)
+    parser = _Parser(description="fusion-tuning-v1")
+    sub = parser.add_subparsers(dest="command", required=True, parser_class=_Parser)
     fit = sub.add_parser("fit")
     fit.add_argument("--bank", type=Path, required=True)
     fit.add_argument("--arms", type=Path, required=True)
@@ -129,11 +176,12 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         payload = _fit(args) if args.command == "fit" else _accept(args)
-    except (OSError, ValueError, json.JSONDecodeError, KeyError, TypeError) as exc:
-        if isinstance(exc, json.JSONDecodeError) or not isinstance(exc, ValueError) or not str(exc):
+    except Exception as exc:  # noqa: BLE001 - every failure maps to one reason code
+        message = str(exc) if isinstance(exc, ValueError) else ""
+        if isinstance(exc, json.JSONDecodeError) or _CODE.fullmatch(message) is None:
             code = exc.__class__.__name__
         else:
-            code = str(exc)
+            code = message
         print(code, file=sys.stderr)
         return 2
     json.dump(payload, sys.stdout, sort_keys=True)

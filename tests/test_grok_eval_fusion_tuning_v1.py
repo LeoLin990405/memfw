@@ -917,3 +917,126 @@ def test_cli_fit_refuses_grid_too_large(tmp_path: Path) -> None:
     )
     assert code == 2
     assert stderr.strip() == "grid_too_large"
+
+
+# --------------------------------------------------------------------------- 11 review fixes
+
+
+def _fit_argv(bank: Path, out: Path, *extra: str) -> list[str]:
+    return [
+        "fit",
+        "--bank",
+        str(bank),
+        "--arms",
+        str(_ARMS),
+        "--base",
+        "l4-all",
+        "--backend",
+        "lexical",
+        "--out",
+        str(out),
+        *extra,
+    ]
+
+
+def _reordered_bank(tmp_path: Path) -> Path:
+    import shutil
+
+    root = tmp_path / "bank-reordered"
+    shutil.copytree(_BANK, root)
+    lines = (root / "questions.jsonl").read_bytes().decode("utf-8").splitlines()
+    raw = ("\n".join(reversed(lines)) + "\n").encode("utf-8")
+    (root / "questions.jsonl").write_bytes(raw)
+    manifest = json.loads((root / "manifest.json").read_text(encoding="utf-8"))
+    manifest["questions_sha256"] = hashlib.sha256(raw).hexdigest()
+    (root / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+    return root
+
+
+def test_cli_ledger_keys_on_the_held_out_set_not_the_file_bytes(
+    public_fit: dict[str, Any], tmp_path: Path
+) -> None:
+    ledger = tmp_path / "ledger.jsonl"
+    rec_path = public_fit["out"] / "recommendation.json"
+    code, _out, stderr = _run_cli(_accept_argv(rec_path, ledger, tmp_path / "a1"))
+    assert code == 0, stderr
+    other = _reordered_bank(tmp_path)
+    code, _out, stderr = _run_cli(_fit_argv(other, tmp_path / "fit2"))
+    assert code == 0, stderr
+    argv = _accept_argv(tmp_path / "fit2" / "recommendation.json", ledger, tmp_path / "a2")
+    argv[argv.index("--bank") + 1] = str(other)
+    code, _out, stderr = _run_cli(argv)
+    assert code == 2
+    assert stderr.strip() == "held_out_used"
+
+
+def _resealed(public_fit: dict[str, Any], tmp_path: Path, change: Any) -> Path:
+    rec = json.loads((public_fit["out"] / "recommendation.json").read_text(encoding="utf-8"))
+    change(rec)
+    rec["fingerprint"] = _fingerprint(rec)
+    path = tmp_path / "rec.json"
+    path.write_text(json.dumps(rec), encoding="utf-8")
+    return path
+
+
+def _bad_k(rec: dict[str, Any]) -> None:
+    rec["k"] = "ten"
+
+
+def _negative_source(rec: dict[str, Any]) -> None:
+    rec["recommended"]["source_weights"]["notes"] = -1.0
+
+
+def _flag_mismatch(rec: dict[str, Any]) -> None:
+    rec["recommended"]["arm"]["bm25s"] = not rec["base_arm"]["bm25s"]
+
+
+def _floor_over_k(rec: dict[str, Any]) -> None:
+    rec["recommended"]["arm"]["memory_floor"] = rec["k"] + 1
+
+
+@pytest.mark.parametrize("change", [_bad_k, _negative_source, _flag_mismatch, _floor_over_k])
+def test_cli_accept_checks_the_whole_recommendation_before_the_ledger(
+    public_fit: dict[str, Any], tmp_path: Path, change: Any
+) -> None:
+    path = _resealed(public_fit, tmp_path, change)
+    ledger = tmp_path / "ledger.jsonl"
+    code, _out, stderr = _run_cli(_accept_argv(path, ledger, tmp_path / "a"))
+    assert code == 2
+    assert stderr.strip() == "recommendation"
+    assert not ledger.exists()
+
+
+def test_cli_fit_small_k_drops_default_floors_above_k(tmp_path: Path) -> None:
+    code, _out, stderr = _run_cli(_fit_argv(_BANK, tmp_path / "fit", "--k", "5"))
+    assert code == 0, stderr
+    rec = json.loads((tmp_path / "fit" / "recommendation.json").read_text(encoding="utf-8"))
+    assert rec["k"] == 5
+    assert rec["grid"]["memory_floor"] == [None, 1, 2, 3, 5]
+
+
+def test_fit_backend_sees_only_dev_aliases() -> None:
+    from eval.tool.lexical import LexicalIndex
+
+    backend = LexicalIndex(_BANK)
+    before = len(backend.aliases)
+    _tuning().restrict_aliases(backend, "dev")
+    kept = backend.aliases
+    assert 0 < len(kept) < before
+    assert all(split_of(str(item["question_id"])) == "dev" for item in kept)
+
+
+def test_cli_fit_refuses_non_finite_grid_with_a_reason_code(tmp_path: Path) -> None:
+    grid = tmp_path / "grid.json"
+    grid.write_text('{"weights": [Infinity], "source_weights": [1], "memory_floor": [null]}')
+    code, _out, stderr = _run_cli(_fit_argv(_BANK, tmp_path / "fit", "--grid", str(grid)))
+    assert code == 2
+    assert stderr.strip() == "invalid_grid"
+
+
+def test_cli_argument_errors_print_only_a_reason_code(
+    public_fit: dict[str, Any], tmp_path: Path
+) -> None:
+    code, _out, stderr = _run_cli(["accept", "--bank", str(_BANK)])
+    assert code == 2
+    assert stderr.strip() == "arguments"

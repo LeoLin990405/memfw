@@ -11,6 +11,7 @@ from __future__ import annotations
 import hashlib
 import itertools
 import json
+import math
 from collections.abc import Iterable, Mapping, Sequence
 from fractions import Fraction
 from importlib.metadata import version
@@ -54,7 +55,11 @@ def source_of(item_id: str) -> str:
 
 
 def _number(value: Any) -> bool:
-    return not isinstance(value, bool) and isinstance(value, (int, float))
+    return (
+        not isinstance(value, bool)
+        and isinstance(value, (int, float))
+        and math.isfinite(float(value))
+    )
 
 
 def validate_grid(grid: Mapping[str, Any] | None, k: int) -> dict[str, list[Any]]:
@@ -68,6 +73,9 @@ def validate_grid(grid: Mapping[str, Any] | None, k: int) -> dict[str, list[Any]
     out: dict[str, list[Any]] = {}
     for key, default in DEFAULT_GRID.items():
         values = raw.get(key, default)
+        if grid is None and key == "memory_floor":
+            # The default floors stop at 7; a smaller k keeps only those that fit.
+            values = [value for value in values if value is None or value <= k]
         if not isinstance(values, list) or not values:
             raise ValueError("invalid_grid")
         clean: list[Any] = []
@@ -506,6 +514,53 @@ def holm(pvalues: Sequence[float]) -> list[float]:
     return adjusted
 
 
+def restrict_aliases(backend: Any, split: str) -> None:
+    """Keep only alias items whose question is in ``split``. Items without an id stay."""
+
+    items = getattr(backend, "aliases", None)
+    if not isinstance(items, list):
+        return
+    backend.aliases = [
+        item
+        for item in items
+        if not isinstance(item, Mapping)
+        or "question_id" not in item
+        or split_of(str(item["question_id"])) == split
+    ]
+
+
+def held_out_key(question_ids: Iterable[str]) -> str:
+    """Order-free fingerprint of a held-out set: sha256 of the sorted ids."""
+
+    ids = sorted({str(item) for item in question_ids})
+    return hashlib.sha256("\n".join(ids).encode("utf-8")).hexdigest()
+
+
+def _check_structure(recommendation: Mapping[str, Any]) -> None:
+    k = recommendation.get("k")
+    if isinstance(k, bool) or not isinstance(k, int) or k < 1:
+        raise ValueError("recommendation")
+    try:
+        base = validate_arm(dict(recommendation["base_arm"]))
+        recommended = recommendation["recommended"]
+        arm = validate_arm(dict(recommended["arm"]))
+        sources = recommended["source_weights"]
+    except (KeyError, TypeError, ValueError) as exc:
+        raise ValueError("recommendation") from exc
+    for flag in ("memory", "bm25s", "qdrant", "multihop", "rerank"):
+        if arm[flag] != base[flag]:
+            raise ValueError("recommendation")
+    if set(arm["weights"]) - {name for name in CHANNELS if base[name]}:
+        raise ValueError("recommendation")
+    floor = arm.get("memory_floor")
+    if floor is not None and not 1 <= floor <= k:
+        raise ValueError("recommendation")
+    if not isinstance(sources, Mapping) or set(sources) != set(SOURCES):
+        raise ValueError("recommendation")
+    if not all(_number(value) and value > 0 for value in sources.values()):
+        raise ValueError("recommendation")
+
+
 def check_recommendation(
     recommendation: Mapping[str, Any], questions_sha256: str | None = None
 ) -> None:
@@ -517,6 +572,7 @@ def check_recommendation(
         raise ValueError("fingerprint")
     if questions_sha256 is not None and questions_sha256 != recommendation.get("questions_sha256"):
         raise ValueError("bank_mismatch")
+    _check_structure(recommendation)
 
 
 def accept(
@@ -527,7 +583,10 @@ def accept(
     split: str,
     questions_sha256: str | None = None,
 ) -> dict[str, Any]:
-    """Score a frozen recommendation once on held-out rows."""
+    """Score a frozen recommendation on held-out rows.
+
+    The once-per-held-out-set rule lives in the CLI ledger, not here.
+    """
 
     if split != "held-out":
         raise ValueError("split")
@@ -550,6 +609,8 @@ def accept(
             pair["minus"] > pair["plus"] and pair["p_holm"] < ALPHA for pair in pairs
         ),
         "improved": any(pair["plus"] > pair["minus"] and pair["p_holm"] < ALPHA for pair in pairs),
+        # Raw direction, no test: true when any metric lost more than it gained.
+        "any_minus_gt_plus": any(pair["minus"] > pair["plus"] for pair in pairs),
     }
     return {
         "schema": ACCEPT_SCHEMA,
@@ -576,8 +637,10 @@ __all__ = [
     "fingerprint_of",
     "fit_fusion",
     "fuse_tuned",
+    "held_out_key",
     "holm",
     "neutral_config",
+    "restrict_aliases",
     "source_of",
     "validate_grid",
 ]
