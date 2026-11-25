@@ -7,7 +7,7 @@ The FTS ``MATCH`` entry points of the memfw recall line -- here the public
 
 Normative document
 ------------------
-``/Users/leo/conductor-wt/inbox/openspec-draft/changes/fix-fts-phrase-060/specs/recall/spec.md``
+``$MEMFW_INBOX/openspec-draft/changes/fix-fts-phrase-060/specs/recall/spec.md``
 -- only its **scenarios** are used; the implementation is never read.
 
 Everything is synthetic: the index is an in-memory SQLite database built from

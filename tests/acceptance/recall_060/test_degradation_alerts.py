@@ -12,7 +12,7 @@ written by Claude and **installed only after Leo approves**.
 Normative document
 ------------------
 There is **no contract for M16**.  The only normative text is the design plan
-``/Users/leo/conductor-wt/inbox/memfw-memory-quality-plan-20261123.md``:
+``$MEMFW_INBOX/memfw-memory-quality-plan-20261123.md``:
 
 * line 22 -- "a source that stays degraded for more than 24 hours: write an
   alert into the inbox (``inbox/alerts/``) and push a notification; after it
@@ -31,12 +31,12 @@ What is *not* available
 At the time of writing (2026-11-23) M16 is **not implemented at all**.  This
 was established with three independent checks, not by guessing:
 
-* no contract: no file in ``/Users/leo/conductor-wt/inbox/contracts/`` covers
+* no contract: no file in ``$MEMFW_INBOX/contracts/`` covers
   a 24 hour degradation alert (``fallback-switch-v1.md`` is about forced
   fallback reason codes, ``worker-scan-v1.md`` is about a starved worker --
   neither is this);
 * no milestone: neither ``grok-D16.md`` nor ``gemini-from-grok-D16.md``
-  exists under ``/Users/leo/conductor-wt/inbox/milestones/``;
+  exists under ``$MEMFW_INBOX/milestones/``;
 * no branch: no ref named ``gemini/alerts`` or ``grok/alerts`` exists, and the
   developer brief ``inbox/.state/queue/gemini/22-dev-alerts.md`` is still in
   the *pending* queue, not in ``sent/``.
@@ -67,13 +67,17 @@ are excluded on purpose, and that exclusion is what the AST-based check does.
 from __future__ import annotations
 
 import ast
+import os
 import subprocess
 from pathlib import Path
 
 import pytest
 
-#: The design plan that carries the only normative text for M16.
-PLAN = Path("/Users/leo/conductor-wt/inbox/memfw-memory-quality-plan-20261123.md")
+#: The design plan that carries the only normative text for M16.  It lives in
+#: the planning inbox, outside the repository: ``MEMFW_INBOX`` names that
+#: directory.  When it is unset the plan is unreachable and the test that
+#: reads it skips, exactly as it does when the file is missing.
+PLAN = Path(os.environ.get("MEMFW_INBOX", "<MEMFW_INBOX unset>")) / "memfw-memory-quality-plan-20261123.md"
 
 #: The four labels of the M16 clauses, as quoted from the plan.
 PLAN_LINE_ALERT = 22
@@ -97,7 +101,7 @@ LAUNCH_AGENTS_SEGMENT = "launchagents"
 #: Labels that would belong to an M16 launch agent.  Scoped on purpose: the
 #: machine has unrelated memfw agents installed (conversations cycle, obsidian
 #: refresh) and they are **not** part of M16 -- and it also has agents that
-#: are not memfw's at all (e.g. ``com.leo.codexbar-health.plist``), which must
+#: are not memfw's at all (e.g. ``com.example.codexbar-health.plist``), which must
 #: not trip this check either.  M16 is a memfw feature, so the label has to
 #: name memfw **and** one of these tokens.
 #: Tokens that belong to the M16 task specifically.  "health" and "watch" on

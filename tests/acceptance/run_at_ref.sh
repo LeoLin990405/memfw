@@ -24,12 +24,16 @@ SUITE="${1:?usage: run_at_ref.sh <suite> <ref> [pytest args...]}"
 REF="${2:?usage: run_at_ref.sh <suite> <ref> [pytest args...]}"
 shift 2
 
-REPO_GIT_DIR="${MEMFW_GIT_DIR:-/Users/leo/Documents/Codex/memfw-core/.git}"
 ACCEPTANCE_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# The repository this runner is checked out in (its shared git dir, so a
+# linked worktree resolves to the same object store).  MEMFW_GIT_DIR
+# overrides it.
+REPO_GIT_DIR="${MEMFW_GIT_DIR:-$(git -C "${ACCEPTANCE_DIR}" rev-parse --path-format=absolute --git-common-dir)}"
+REPO_ROOT="$(cd "${ACCEPTANCE_DIR}/../.." && pwd)"
 SUITE_DIR="${ACCEPTANCE_DIR}/${SUITE}"
-# The default points at a venv that actually exists.  MEMFW_VENV overrides it
-# when another interpreter is wanted (the suites are run on 3.11 and 3.14).
-VENV="${MEMFW_VENV:-/Users/leo/conductor-wt/mw-minimax-acc060/.venv314}"
+# The default is the .venv at the root of this checkout.  MEMFW_VENV overrides
+# it when another interpreter is wanted (the suites are run on 3.11 and 3.14).
+VENV="${MEMFW_VENV:-${REPO_ROOT}/.venv}"
 PYTHON="${VENV}/bin/python"
 if [ ! -x "${PYTHON}" ]; then
   echo "run_at_ref.sh: no interpreter at ${PYTHON} -- set MEMFW_VENV to a venv that has one" >&2
