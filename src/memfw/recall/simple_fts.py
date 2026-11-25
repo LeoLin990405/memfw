@@ -229,11 +229,15 @@ def _exec_memory_fts(connection: sqlite3.Connection, match_expr: str, limit: int
     return [str(row[0]) for row in cursor.fetchall() if row[0]]
 
 
-def _and_then_or(connection: sqlite3.Connection, query: str, limit: int) -> list[str]:
-    """Quoted AND first. An empty AND with more than one term falls through to OR."""
+def _quoted(terms: Sequence[str]) -> list[str]:
+    return ['"' + term.replace('"', '""') + '"' for term in terms]
+
+
+def _guarded_terms(query: str) -> list[str]:
+    """Fallback terms without punctuation-only or control-character tokens."""
 
     seen: set[str] = set()
-    quoted: list[str] = []
+    chosen: list[str] = []
     for token in _jieba_tokens(query):
         key = token.casefold()
         if (
@@ -244,15 +248,65 @@ def _and_then_or(connection: sqlite3.Connection, query: str, limit: int) -> list
         ):
             continue
         seen.add(key)
-        quoted.append('"' + token.replace('"', '""') + '"')
-        if len(quoted) == 16:
+        chosen.append(token)
+        if len(chosen) == 16:
             break
-    if not quoted:
+    return chosen
+
+
+def _exec_terms(
+    connection: sqlite3.Connection,
+    primary: Sequence[str],
+    guarded: Sequence[str],
+    joiner: str,
+    limit: int,
+) -> list[str]:
+    """Run ``joiner.join(primary)``; only if SQLite rejects it, run the guarded terms.
+
+    ``run_fts_match`` decides what counts as a rejection and asks for one
+    retry; the retry runs the guarded term list instead of the generic
+    sanitized string, so the AND / OR shape is kept.
+    """
+
+    sql = (
+        "SELECT memory_id FROM memfw_boundary_fts WHERE memfw_boundary_fts MATCH ? "
+        "ORDER BY rank LIMIT ?"
+    )
+    first = joiner.join(primary)
+    retry = joiner.join(guarded)
+
+    def execute(expr: str):
+        if expr == first:
+            return connection.execute(sql, (first, limit))
+        if not retry:
+            return connection.execute("SELECT NULL LIMIT 0")
+        return connection.execute(sql, (retry, limit))
+
+    try:
+        cursor = run_fts_match(first, execute)
+    except sqlite3.Error as exc:
+        raise ProviderUnavailable("fts_query") from exc
+    if cursor is None:
         return []
-    found = _exec_memory_fts(connection, " AND ".join(quoted), limit)
-    if found or len(quoted) == 1:
+    return [str(row[0]) for row in cursor.fetchall() if row[0]]
+
+
+def _and_then_or(connection: sqlite3.Connection, query: str, limit: int) -> list[str]:
+    """Quoted AND first. An empty AND with more than one term falls through to OR.
+
+    The term list is the baseline ``_fallback_terms`` (spec fix-fts-phrase-060:
+    a query that ran before the punctuation fix runs exactly as before). Only
+    when SQLite rejects that expression is the guarded list used instead.
+    """
+
+    primary = _quoted(_fallback_terms(query))
+    if not primary:
+        return []
+    guarded = _quoted(_guarded_terms(query))
+    found = _exec_terms(connection, primary, guarded, " AND ", limit)
+    if found or len(primary) == 1:
         return found
-    return _exec_memory_fts(connection, " OR ".join(quoted), limit)
+    return _exec_terms(connection, primary, guarded, " OR ", limit)
 
 
 def search_memory_fts(connection: sqlite3.Connection, query: str, limit: int) -> list[str]:

@@ -172,3 +172,87 @@ def test_cjk_unicode61_fallback_keeps_baseline_and_then_or() -> None:
     assert rows == ["cjk"]
     assert matches and " AND " in matches[0]
     conn.close()
+
+
+# --- unicode61 + jieba fallback for Chinese: baseline da0e834a term list ----
+
+_CJK_DOCS = {"m1": "北京 天气", "m2": "北京 地铁", "m3": "上海 天气"}
+
+
+def _cjk_provider() -> tuple[sqlite3.Connection, SimpleFtsProvider]:
+    conn = sqlite3.connect(":memory:", check_same_thread=False)
+    provider = SimpleFtsProvider(conn, loader=_refuse, segment=lambda _t: "")
+    for doc_id, body in _CJK_DOCS.items():
+        provider.index(doc_id, body)
+    return conn, provider
+
+
+def _baseline_and_then_or(conn: sqlite3.Connection, query: str) -> tuple[list[str], list[str]]:
+    """da0e834a: quote every ``_fallback_terms`` token, AND first, then OR."""
+
+    from memfw.recall.simple_fts import _fallback_terms
+
+    quoted = ['"' + t.replace('"', '""') + '"' for t in _fallback_terms(query)]
+    sent: list[str] = []
+    found: list[str] = []
+    for joiner in (" AND ", " OR "):
+        expr = joiner.join(quoted)
+        sent.append(expr)
+        found = [
+            str(r[0])
+            for r in conn.execute(
+                "SELECT memory_id FROM memfw_boundary_fts WHERE memfw_boundary_fts MATCH ? "
+                "ORDER BY rank LIMIT ?",
+                (expr, 10),
+            ).fetchall()
+        ]
+        if found or len(quoted) == 1:
+            break
+    return found, sent
+
+
+@pytest.mark.parametrize(
+    "query", ["北京...天气", "北京&&天气", "北京 -- 天气", "北京天气", "北京 天气 地铁", "北京"]
+)
+def test_cjk_fallback_runs_baseline_match_strings(query: str) -> None:
+    conn, provider = _cjk_provider()
+    expected, sent = _baseline_and_then_or(conn, query)
+    rows, matches = _search(conn, provider, query)
+    assert rows == expected
+    assert len(matches) == len(sent), matches
+    for expr, statement in zip(sent, matches, strict=True):
+        assert _literal(expr) in statement, (expr, statement)
+    conn.close()
+
+
+def test_cjk_fallback_punct_term_falls_back_to_or_like_baseline() -> None:
+    conn, provider = _cjk_provider()
+    rows, _ = _search(conn, provider, "北京...天气")
+    assert sorted(rows) == ["m1", "m2", "m3"]
+    conn.close()
+
+
+def test_cjk_fallback_uses_guarded_terms_only_when_rejected(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A token SQLite cannot take (a lone surrogate) swaps in the guarded list once."""
+
+    import memfw.recall.simple_fts as simple_fts
+
+    conn, provider = _cjk_provider()
+    monkeypatch.setattr(simple_fts, "_jieba_tokens", lambda _t: ["北京", "x\ud800y", "天气"])
+    rows, matches = _search(conn, provider, "北京天气")
+    assert rows == ["m1"]
+    # The surrogate never reaches SQLite (bind fails), so only the guarded AND is traced.
+    assert len(matches) == 1 and _literal('"北京" AND "天气"') in matches[0], matches
+    conn.close()
+
+
+def test_cjk_fallback_non_query_error_is_unavailable() -> None:
+    from memfw.ports.types import ProviderUnavailable
+
+    conn, provider = _cjk_provider()
+    conn.execute("DROP TABLE memfw_boundary_fts")
+    with pytest.raises(ProviderUnavailable):
+        provider.search("北京天气", limit=10, budget=RecallBudget(), tenant="", as_of=None)
+    conn.close()
