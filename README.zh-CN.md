@@ -19,7 +19,7 @@ Markdown 即真相 · 哈希链 JSONL 事件 · 可重建 FTS5 索引 · 先核�
 <a href="#-可选适配器"><img src="https://img.shields.io/badge/adapters-12_(off_by_default)-64748B?style=flat-square" alt="12 adapters (off by default)"></a>
 <a href="#评估"><img src="https://img.shields.io/badge/evaluation-bounded-D97706?style=flat-square" alt="Bounded evaluation"></a>
 
-<sub>这支是 0.6.0 候选。最近一次打标签的版本仍是 v0.5.0。还没有合进 <code>main</code>。</sub>
+<sub>这支是 0.6.0 候选，在 <code>release/0.6.0-r3</code>，经过三轮修复。最近一次打标签的版本仍是 v0.5.0。还没有合进 <code>main</code>。</sub>
 
 </div>
 
@@ -247,7 +247,7 @@ conversation_optout:
 
 所有输出在出库时会再脱敏一次，有大小上限，并标明“这是数据，不是指令”。被隐藏的会话和不存在的会话，返回结果一模一样。这只是互相配合的本地应用之间的可见性设置，不是身份认证。
 
-`conversations get --around OFFSET` 的中心是**存储 offset**（turn ref 里 `@` 后面的数，也就是 `session_card.suggested_start`），不是第几条。offset 不连续。它先在会话里找到这一行，再按顺序取前后各 `--radius` 条（默认 2，含两端）。回复里用 `center_offset` 写明窗口中心那一行的 offset，用 `center_index` 写明它是第几条（0 起，和该行的 `index` 相同）。这个 offset 不在会话里就退出码 2，不会返回空窗口。`--start` / `--end` 仍是 turn 下标，给了 `--around` 就忽略它们。MCP `conversations_get` 仍然只按 turn 下标翻页。
+`conversations get --around OFFSET` 的中心是**存储 offset**（turn ref 里 `@` 后面的数，也就是搜索结果项自带的 `offset`；`session_card` 现在要显式开启），不是第几条。offset 不连续。它先在会话里找到这一行，再按顺序取前后各 `--radius` 条（默认 2，含两端）。回复里用 `center_offset` 写明窗口中心那一行的 offset，用 `center_index` 写明它是第几条（0 起，和该行的 `index` 相同）。这个 offset 不在会话里就退出码 2，不会返回空窗口。`--start` / `--end` 仍是 turn 下标，给了 `--around` 就忽略它们。MCP `conversations_get` 仍然只按 turn 下标翻页。
 
 **两阶段搜索与标签过滤。** `conversations search`（以及 MCP `conversations_search`）可以按 worker 打的 `conv-v2` 标签过滤：`--task-type`、`--outcome`、`--project`、`--component` 和 `--intent-like`；没打标签的会话不会命中任何过滤条件。`--mode two_stage` 用倒数排名融合三路结果：关键词搜索、对“摘要 + 标签”的语义匹配（用 runtime 的 embedder；除非 `conversations.cloud: true`，否则只用 loopback 的，不满足时报 `semantic_off`），以及标签过滤；每一路在排序前都先裁剪到调用方可见的应用。每个会话返回时带上摘要和标签（标为 `untrusted_model_output: true`），以及命中前后的脱敏对话窗口，总量受 `max_bytes` 限制。不用这些选项时输出不变。
 
@@ -476,7 +476,7 @@ memfw 用小 PR 推进，每个 PR 只做一件事；截至 2026-11-20，已有 
 | 0.4.0 | 2026-11-18 | 附件及其文本代理、类型化边知识图谱、`memfw-http/3`（`/context`、经审核的 `/forget`），以及召回和派生适配器，全部默认关闭。 |
 | **0.5.0** | **2026-11-20** | Stage 流水线和 LLM Wiki 的契约及首批包、Tailscale 主机清单导入器、扛得住慢 embedder 的 Qdrant 同步，以及每个搜索和上下文回复里的 `retrieval_health`。 |
 | 0.5.1 | 2026-11-22，未打 tag | 会话卡、固定的交接续接字段、`conversations get --around`。已在 `main`（#122）。 |
-| 0.6.0 候选 | 未发布 | 有界召回内核、笔记分块、对话 v3、做梦 v0、searchable memory、Qdrant 召回、remote 适配器。在 `release/0.6.0-merge`，还没进 `main`。 |
+| 0.6.0 候选 | 未发布 | 有界召回内核、笔记分块、对话 v3、做梦 v0、searchable memory、Qdrant 召回、remote 适配器。在 `release/0.6.0-r3`，还没进 `main`。 |
 
 **v0.5.0 新增：** ports 0.4.0 里的 LLM Wiki 契约（`Citation.ref`、`memfw-wiki-page/1` 与 `memfw-wiki-job/1` 两种格式、`EntailmentChecker` 端口及其契约检查）；`memfw-pipeline` Stage 运行器（只带示例 stage）；每个 `memory_search`、`memory_context` v=2 和 `conversations_search` 回复里的 `retrieval_health`；`memfw-wiki-gate` 页面检查；两个新适配器 `memfw-adapter-tailnet`（`Ingestor`）和 `memfw-adapter-wikigen`（`Deriver`），全部默认关闭；Qdrant 适配器的 sync 能扛住慢的或出错的 embedder（0.1.3）。
 
@@ -494,14 +494,14 @@ memfw 用小 PR 推进，每个 PR 只做一件事；截至 2026-11-20，已有 
 
 #122（`6a70e62d`，2026-11-22）已经落地：
 
-- 会话搜索的命中带上**会话卡**：摘要、标签、建议从哪里开始读。
+- 会话搜索的命中带上**会话卡**：摘要、标签、建议从哪里开始读。在 0.6.0 候选上要显式开启：`--with-session-card`。
 - **交接包**始终带上续接字段。
 - **`conversations get --around`** 按存储偏移读取命中前后的一段对话。
 - 搜索、读取和交接都写明 **`redaction_policy`**，并列出 **`omitted_fields`**（只列字段名，不含值）。
 
 ### 0.6.0 候选
 
-在 `release/0.6.0-merge`。还没合进 `main`，没打 tag，也没发布。每条一句的清单在[memfw 是什么](#memfw-是什么)。这支的数字在[测试](#-测试)。
+在 `release/0.6.0-r3`。还没合进 `main`，没打 tag，也没发布。每条一句的清单在[memfw 是什么](#memfw-是什么)。这支的数字在[测试](#-测试)。
 
 ### 不在这个候选里
 
@@ -517,22 +517,20 @@ memfw 用小 PR 推进，每个 PR 只做一件事；截至 2026-11-20，已有 
 
 | 关卡 | 检查什么 | 位置 |
 |---|---|---|
-| 测试集 | 这个候选：7,485 通过，28 跳过。Python 3.14.8 退出码 0。Python 3.11.16 有 1 条 teardown 错误，是运行期间本机会话库被改了；该文件单独再跑通过。细节和更早的门禁数字见 [`docs/testing/0.6.0.md`](docs/testing/0.6.0.md) | [`tests/`](tests)，`pytest -q` |
+| 测试集 | 第二轮候选 `07b0a323`：Python 3.14.8 和 3.11.16 都是 8,636 通过，46 跳过，6 xfailed，5 xpassed，0 失败，退出码 0。r3 的全量数字待补。细节见 [`docs/testing/0.6.0.md`](docs/testing/0.6.0.md) | [`tests/`](tests)，`pytest -q` |
 | 架构守卫 | 包的分层表、只减不增的导入白名单、替换演练、逐字节一致性测试工具 | [`tests/architecture/`](tests/architecture)、[`tests/harness/`](tests/harness)、`tests/test_architecture_layers.py`、`tests/test_swap_drills.py` |
 | 静态检查 | `ruff`；`src` 和带类型的包跑 `mypy` | CI 的 `checks` 任务 |
 | 独立 wheel | 每个包单独构建 wheel，在不含 memfw 源码的干净环境里安装并冒烟测试 | `standalone-wheels` 任务、[`tests/standalone/wheel_smoke.py`](tests/standalone/wheel_smoke.py) |
 | CI | 每次 push 和 PR，GitHub Actions 都会跑 `checks` 和 `standalone-wheels` | [`.github/workflows/ci.yml`](.github/workflows/ci.yml) |
 
-**这个候选**（`185ea164`，父提交 `b9ebb5ba` 和 `230b1ac8`）。pytest 串行，没有 xdist。Gitea 预检那一格等这次 run 记下来再填。独立验收没有在这笔提交上重跑；通过、失败和失败归类见 [`docs/testing/0.6.0.md`](docs/testing/0.6.0.md)。
+**这个候选的数字**。下面是第二轮候选 `07b0a323` 的数字，先占位。r3 的全量待补。pytest 串行，没有 xdist，清掉代理变量，`HOME` 隔离。细节见 [`docs/testing/0.6.0.md`](docs/testing/0.6.0.md)。
 
 | 检查 | 结果 |
 |---|---|
-| Python 3.14.8 全量 | 7,485 通过，28 跳过，退出码 0 |
-| `185ea164` 上的 Python 3.11.16 全量 | 7,485 通过，28 跳过，1 条 teardown 错误，退出码 1。同一文件单独跑：23 通过，退出码 0。归类：运行期间本机会话库的修改时间变了 |
-| 版本提交 `350cb5a` 复测 | Python 3.14.8 和 3.11.16 都是 7,485 通过，28 跳过，退出码 0。那条 teardown 错误没有再出现 |
-| `185ea164` 的 Gitea 预检 | run 196，6/6 成功（1134 秒）。job：linux-shard (0)、linux-shard (1)、linux-shard (2)、quality、standalone、macos |
-| 公开题库的内核对照 | 待补 |
-| 私人题库的配对比较 | 待补 |
+| 整仓，Python 3.14.8 和 3.11.16 | 两版都是 8,636 通过，46 跳过，6 xfailed，5 xpassed，0 失败，退出码 0 |
+| `tests/acceptance`，Python 3.14.8 和 3.11.16 | 两版都是 571 通过，18 跳过，6 xfailed，5 xpassed，退出码 0 |
+| 公开题库的内核对照 | public-v1 dev 105 题。kernel 臂（评测工具用 `or_tokens` 查询形状）hit@10 0.848，MRR@10 0.419。测的是 r2。fleet 后端 HOLD，没有数字 |
+| 私人题库的配对比较 | 不在公开仓库发布 |
 
 **测试做法**
 
@@ -562,7 +560,7 @@ memfw 用小 PR 推进，每个 PR 只做一件事；截至 2026-11-20，已有 
 
 完整证据和局限见 [`docs/evaluation.md`](docs/evaluation.md)。
 
-0.6.0 公开题库的内核对照，以及私人题库的配对比较，都是**待补**。这份 README 不给这两处写数字。
+0.6.0 公开题库：public-v1 dev 105 题。kernel 臂（评测工具用 `or_tokens` 查询形状）hit@10 0.848，MRR@10 0.419。测的是 r2，r3 上没重跑。fleet 后端 HOLD。私人题库的对比不在公开仓库发布。
 
 ## 📚 文档地图
 
@@ -603,7 +601,7 @@ memfw 用小 PR 推进，每个 PR 只做一件事；截至 2026-11-20，已有 
 
 ## 📍 现状与边界
 
-发版状态：**0.6.0 候选**，在 `release/0.6.0-merge`。还没合进 `main`，没打 tag，也没发布。最近一次打标签的版本仍是 **v0.5.0**（2026-11-20）。Apache-2.0 许可，在单机上离线运行，没有发布到 PyPI。已经实现：vault 与哈希链事件日志、保留策略与 `10MB` 预算、可重建的 FTS5 索引与读路径（按词匹配、概念别名、多跳）、认知类型、因果分级与经人审核的经验点、带十三个端口和 `memfw.runtime` 组装根的分层内核、`two_stage` 召回、带槽位、资源和 `if_version` 的上下文包 v2、待解问题、召回标签与佐证、概念层级与关系类型表、隐私级别与按需开启的 clearance、MCP 服务、notes 索引与代码检索、只读转录索引、带 15 个 reader 的会话库、跳过进行中会话的 settled 导入、共享与 worker（附一个默认关闭的 DeepSeek 打标签适配器）、交接包、dream（核对、整理、提炼、预算、技能、待解问题候选）、OKF v0.2 导出与导入、Obsidian 投影，以及只读 HTTP 服务（`memfw-http/2`）。这个候选另外有可选的召回内核、统一的笔记分块、对话 v3、做梦 v0、searchable memory、Qdrant 召回路径和 remote 适配器。逐条变更见 [`CHANGELOG.md`](CHANGELOG.md)。
+发版状态：**0.6.0 候选**，在 `release/0.6.0-r3`。还没合进 `main`，没打 tag，也没发布。最近一次打标签的版本仍是 **v0.5.0**（2026-11-20）。Apache-2.0 许可，在单机上离线运行，没有发布到 PyPI。已经实现：vault 与哈希链事件日志、保留策略与 `10MB` 预算、可重建的 FTS5 索引与读路径（按词匹配、概念别名、多跳）、认知类型、因果分级与经人审核的经验点、带十三个端口和 `memfw.runtime` 组装根的分层内核、`two_stage` 召回、带槽位、资源和 `if_version` 的上下文包 v2、待解问题、召回标签与佐证、概念层级与关系类型表、隐私级别与按需开启的 clearance、MCP 服务、notes 索引与代码检索、只读转录索引、带 15 个 reader 的会话库、跳过进行中会话的 settled 导入、共享与 worker（附一个默认关闭的 DeepSeek 打标签适配器）、交接包、dream（核对、整理、提炼、预算、技能、待解问题候选）、OKF v0.2 导出与导入、Obsidian 投影，以及只读 HTTP 服务（`memfw-http/2`）。这个候选另外有可选的召回内核、统一的笔记分块、对话 v3、做梦 v0、searchable memory、Qdrant 召回路径和 remote 适配器。逐条变更见 [`CHANGELOG.md`](CHANGELOG.md)。
 
 各版本加了什么、`main` 上已有什么、接下来做什么，见[迭代](#-迭代)。
 

@@ -19,7 +19,7 @@ Markdown is the source of truth · hash-linked JSONL events · rebuildable FTS5 
 <a href="#-optional-adapters"><img src="https://img.shields.io/badge/adapters-12_(off_by_default)-64748B?style=flat-square" alt="12 adapters (off by default)"></a>
 <a href="#evaluation"><img src="https://img.shields.io/badge/evaluation-bounded-D97706?style=flat-square" alt="Bounded evaluation"></a>
 
-<sub>This branch is the 0.6.0 candidate. The latest tagged release is still v0.5.0. It is not on <code>main</code>.</sub>
+<sub>This branch is the 0.6.0 candidate on <code>release/0.6.0-r3</code>, after three rounds of fixes. The latest tagged release is still v0.5.0. It is not on <code>main</code>.</sub>
 
 </div>
 
@@ -375,7 +375,7 @@ instructions. A hidden session answers exactly like a missing one. This is a vis
 between cooperating local apps, not authentication.
 
 `conversations get --around OFFSET` centers on a **store offset** (the number after `@` in a
-turn ref, and `session_card.suggested_start`), not on a turn index. Offsets are not contiguous.
+turn ref, and each search result's own `offset`), not on a turn index. Offsets are not contiguous.
 It finds that turn, then returns it plus `--radius` turns on each side in session order (default
 2, both ends included). The reply names that center turn as `center_offset` and its 0-based
 `center_index` (the same value as that turn's `index`). An offset that is not in the session
@@ -859,7 +859,7 @@ cuts a numbered release when a set of them belongs together. Every release entry
 | 0.4.0 | 2026-11-18 | Attachments and their text proxies, a typed-edge knowledge graph, `memfw-http/3` (`/context`, reviewed `/forget`), and recall and deriver adapters, all off by default. |
 | **0.5.0** | **2026-11-20** | The Stage pipeline and LLM Wiki contracts and their first packages, a Tailscale host-inventory ingestor, a Qdrant sync that survives a slow embedder, and `retrieval_health` on every search and context reply. |
 | 0.5.1 | 2026-11-22, not tagged | Session cards, fixed handoff continuation keys, and `conversations get --around`. On `main` (#122). |
-| 0.6.0 candidate | not released | Bounded recall kernel, note chunking, conversations v3, dream v0, searchable memory, Qdrant recall, and the remote adapter. On `release/0.6.0-merge`, not on `main`. |
+| 0.6.0 candidate | not released | Bounded recall kernel, note chunking, conversations v3, dream v0, searchable memory, Qdrant recall, and the remote adapter. On `release/0.6.0-r3`, not on `main`. |
 
 **New in v0.5.0:** the LLM Wiki contracts in ports 0.4.0 (`Citation.ref`, the
 `memfw-wiki-page/1` and `memfw-wiki-job/1` formats, the `EntailmentChecker` port and their
@@ -895,7 +895,7 @@ LightRAG, GraphRAG), all off by default. Known limitations of v0.4.0 recall are 
 
 Landed in #122 (`6a70e62d`, 2026-11-22):
 
-- Conversation search hits carry a **session card** (summary, tags, where to start reading).
+- Conversation search hits carry a **session card** (summary, tags, where to start reading). On the 0.6.0 candidate it is opt-in: `--with-session-card`.
 - **Handoff packs** always include the continuation keys.
 - **`conversations get --around`** reads a window around a store offset.
 - Search, get, and handoff name **`redaction_policy`** and list **`omitted_fields`**
@@ -903,7 +903,7 @@ Landed in #122 (`6a70e62d`, 2026-11-22):
 
 ### 0.6.0 candidate
 
-On `release/0.6.0-merge`. Not on `main`, not tagged, not published. The one-line
+On `release/0.6.0-r3`. Not on `main`, not tagged, not published. The one-line
 list is under [What is memfw](#what-is-memfw). Counts for this candidate are in
 [Testing](#-testing).
 
@@ -923,22 +923,20 @@ By convention, every change passes these gates before it is merged.
 
 | Gate | What it checks | Where |
 |---|---|---|
-| Test suite | This candidate: 7,485 passed, 28 skipped. Python 3.14.8 exit 0. Python 3.11.16 had one teardown error from the live conversation store changing during the run; that file alone passed. Detail and the older gate count are in [`docs/testing/0.6.0.md`](docs/testing/0.6.0.md) | [`tests/`](tests), `pytest -q` |
+| Test suite | Second-round candidate `07b0a323`: 8,636 passed, 46 skipped, 6 xfailed, 5 xpassed, 0 failed, exit 0 on Python 3.14.8 and 3.11.16. Full r3 counts are still to come. Detail in [`docs/testing/0.6.0.md`](docs/testing/0.6.0.md) | [`tests/`](tests), `pytest -q` |
 | Architecture guards | the package layer map, the shrinking import allowlist, the swap drills and the byte-identical harness | [`tests/architecture/`](tests/architecture), [`tests/harness/`](tests/harness), `tests/test_architecture_layers.py`, `tests/test_swap_drills.py` |
 | Static checks | `ruff`, and `mypy` on `src` and the typed packages | the `checks` job in CI |
 | Standalone wheels | builds every package as its own wheel, then installs and smoke-tests them in a clean environment without the memfw source tree | the `standalone-wheels` job, [`tests/standalone/wheel_smoke.py`](tests/standalone/wheel_smoke.py) |
 | CI | GitHub Actions runs `checks` and `standalone-wheels` on every push and pull request | [`.github/workflows/ci.yml`](.github/workflows/ci.yml) |
 
-**This candidate** (`185ea164`, parents `b9ebb5ba` and `230b1ac8`). Serial pytest, no xdist. The Gitea preflight cell is filled when that run is recorded. Independent suites were not re-run on this commit; their pass/fail and the failure classes are in [`docs/testing/0.6.0.md`](docs/testing/0.6.0.md).
+**Placeholder counts from the second-round candidate** (`07b0a323`, `release/0.6.0-r2`). Serial pytest, no xdist, proxy variables cleared, isolated `HOME`. The r3 full runs are still to come; detail is in [`docs/testing/0.6.0.md`](docs/testing/0.6.0.md).
 
 | Check | Result |
 |---|---|
-| Python 3.14.8 full suite | 7,485 passed, 28 skipped, exit 0 |
-| Python 3.11.16 full suite on `185ea164` | 7,485 passed, 28 skipped, 1 teardown error, exit 1. Same file alone: 23 passed, exit 0. Class: the live conversation store's modification time changed during the run |
-| Retest on the version commit `350cb5a` | Python 3.14.8 and 3.11.16: 7,485 passed, 28 skipped, exit 0. The teardown error did not recur |
-| Gitea preflight on `185ea164` | run 196, 6/6 success (1134s). Jobs: linux-shard (0), linux-shard (1), linux-shard (2), quality, standalone, macos |
-| Public-bank kernel comparison | 待补 |
-| Private-bank paired comparison | 待补 |
+| Full suite, Python 3.14.8 and 3.11.16 | each: 8,636 passed, 46 skipped, 6 xfailed, 5 xpassed, 0 failed, exit 0 |
+| `tests/acceptance`, Python 3.14.8 and 3.11.16 | each: 571 passed, 18 skipped, 6 xfailed, 5 xpassed, exit 0 |
+| Public-bank kernel comparison (measured on r2) | public-v1 dev, 105 questions, kernel arm, evaluation-tool query shape `or_tokens`: hit@10 0.848, MRR@10 0.419. The fleet backend is HOLD (no number) |
+| Private-bank paired comparison | not published in this public repository |
 
 **How changes are tested**
 
@@ -979,7 +977,7 @@ and a logical retention projection rather than a physical-vault capacity test.
 
 Full evidence and limits: [`docs/evaluation.md`](docs/evaluation.md).
 
-The 0.6.0 public-bank kernel comparison and the private-bank paired comparison are **待补**. This README does not give a number for either.
+0.6.0 public-bank kernel comparison (measured on r2 `07b0a323`, not re-run on r3): public-v1 dev, 105 questions, kernel arm, evaluation-tool query shape `or_tokens`, hit@10 **0.848**, MRR@10 **0.419**. The fleet backend is HOLD. The private-bank paired comparison is not published in this public repository.
 
 ## 📚 Docs map
 
@@ -1018,7 +1016,7 @@ The 0.6.0 public-bank kernel comparison and the private-bank paired comparison a
 
 ## 📍 Status and boundaries
 
-Release status: **0.6.0 candidate** on `release/0.6.0-merge`. Not merged to `main`,
+Release status: **0.6.0 candidate** on `release/0.6.0-r3`. Not merged to `main`,
 not tagged, and not published. The latest tagged release is still **v0.5.0**
 (2026-11-20). Apache-2.0; runs offline on one machine; not published
 to PyPI. Implemented: the vault and hash-linked event log, retention and the `10MB` budget, the

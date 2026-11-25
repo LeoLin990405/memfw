@@ -17,10 +17,11 @@ projections out of the vault; see the 0.4.0
 
 ## [0.6.0] — 未发布
 
-Candidate on `release/0.6.0-merge`. Not merged to `main`, not tagged, and not
-published. The date is left blank until the release is cut. The package
-version is `0.6.0` (`pyproject.toml`, `memfw.__version__`, and the `memfw` and
-`memfw-notes` MCP `serverInfo` versions). The vault format is unchanged.
+Candidate on `release/0.6.0-r3`, after three rounds of fixes. Not merged to
+`main`, not tagged, and not published. The date is left blank until the
+release is cut. The package version is `0.6.0` (`pyproject.toml`,
+`memfw.__version__`, and the `memfw` and `memfw-notes` MCP `serverInfo`
+versions). The vault format is unchanged.
 
 Default `memory_search` mode is still `hybrid`. It does not call the recall
 kernel. `Runtime.build_recall_kernel()` builds the kernel, and
@@ -44,15 +45,112 @@ kernel. `Runtime.build_recall_kernel()` builds the kernel, and
   with `scope=events`, `scope=all`, or `intent=progress`. The events channel
   is its own scope row (`source=events`). That row's `hit_count` counts only
   the events round and is not added to memory, notes, or conversation rows.
-  The row is absent when events are off, which is the default.
+  The row is absent when events are off, which is the default. Private
+  events stay withheld even after opt-in (see Changed).
 - Remote recall adapter `memfw-adapter-remote` 0.1.0 from `gemini/remote`
   (`230b1ac8`). The merge adds the package, the contract, and the tests.
   memfw does not import it. It stays off until configured. The CI wheel list
   does not build it.
 
-Serial pytest on `3c9d81f4256dd903184334e493205527fa415b40`, no xdist:
-Python 3.14.8 — 11 failed, 8,256 passed, 36 skipped, 6 xfailed, exit 1 (1948.00s);
-Python 3.11.16 — 11 failed, 8,256 passed, 36 skipped, 6 xfailed, exit 1 (1298.24s).
+### Changed
+
+- FTS5: a valid MATCH expression now runs as written. The MATCH string, the
+  hits, and their order match native SQLite. Only a query that SQLite rejects
+  is cleaned and retried, once. A query runs at most two statements.
+  `^term`, `^ term`, `+` phrase joins, and `NEAR(a b)` without a distance keep
+  their native meaning. Results change for queries that used to be cleaned
+  into plain terms, usually to fewer hits:
+  - `^river + sketch` is a column-start phrase. It only matches documents
+    that begin with "river sketch".
+  - `x^2` and `alpha^beta` are valid FTS5, so `^` keeps its native meaning.
+    They may return 0 hits.
+  - `NEAR(north star)` now returns hits. It used to return none.
+  To get a plain-term search, remove the FTS5 operators (`^`, `+`, `NEAR`)
+  from the query, for example `river sketch`.
+- FTS5 with the `simple` tokenizer: a query the tokenizer echoes back runs
+  as written. The CJK fallback (unicode61 plus jieba) first runs AND, then OR,
+  with the development-line term list. It switches to the filtered term list
+  only when SQLite rejects the query.
+- FTS5 term cap: when a query has more than 16 terms, terms made only of
+  symbols (no letter, digit, underscore, or combining mark, such as `#` or
+  `...`) are dropped first, then the rest is cut to 16. A run of `#` no longer
+  pushes later Chinese terms out. Queries within the cap, or over it with no
+  symbol-only terms, build the same MATCH string as before.
+- `memfw recall` (two_stage) now prints a top-level `scopes` list. Each
+  provider gets one row with `source`, `status`, `reason`, `candidate_count`, and
+  `hit_count`. When events are on, one more row has `source: events`,
+  which counts only the events round.
+- Change events are withheld by default. With no clearance (the CLI
+  default), `memfw search --scope events` or `--scope all`,
+  `--include-change-events`, `--intent progress`, `memfw recall` with the
+  default `compat_fts` policy, and MCP `memory_search` all withhold
+  `local-private` and `sensitivity:private` change events, the same as
+  `recall --policy strict`. If the event file or the meta index cannot be
+  read, events are withheld too. Opt-in brings back public events only.
+- Conversations v3: `conversations search` returns only the seven frozen
+  contract fields per hit, plus `archived` with `with_archive_state`.
+  `session_card` is no longer returned by default. To keep it, opt in:
+  Python `with_session_card=True`, CLI `--with-session-card`, or MCP
+  `conversations_search` with `with_session_card: true`. Both MCP handlers
+  take the flag: the regular one and the Fleet-compatible
+  `conversations_search` / `conversation_search`.
+- MCP `with_session_card` must be a boolean. Any other value returns an
+  `isError` result with `with_session_card must be a boolean`. Under
+  two_stage, a non-boolean value used to be ignored. It is now an error too.
+- The start that `conversations get --around` needs is the hit's own
+  `offset`. The card's `session_card.suggested_start` held the same value.
+  Callers that read `suggested_start` can read `offset` instead, or opt in
+  to the card.
+- `conversations get` fills a withheld turn's text with the fixed marker
+  `[withheld: secret-shaped content]`. It used to be an empty string.
+  `withheld=true` is unchanged. Keep checking the flag, not the text.
+- Remote recall: a 400 from the remote returns the `bad_request` reason code.
+
+### Fixed
+
+- FTS5: three more SQLite rejections are now cleaned and retried instead of
+  marking the provider unavailable: `expected integer` (a NEAR distance that
+  is not an integer), `parser stack overflow`, and `queries are not
+  supported` (tables with `detail=none` or `detail=column`).
+- FTS5: a query with a lone surrogate character is cleaned and retried. It
+  no longer crashes.
+- Two_stage recall: the notes provider's scope row `hit_count` now counts the
+  note chunks it returns in `payload["notes"]`. It was always 0. The count is
+  taken after clearance and tenant filters, so it counts only what is
+  returned. A provider that returns both memories and notes adds the two.
+  Output is unchanged when notes are not configured.
+- Remote recall: before building candidates, the adapter drops any row whose
+  `uri`, `file`, or `path` points into a blocked collection (`fleet-memory`,
+  `fleet-memory-legacy`). This covers the collection name used as a scheme,
+  such as `fleet-memory://a.md`, `qmd://fleet-memory://a.md`, and
+  `file:///fleet-memory/a.md`. Up to three rounds of percent-decoding are
+  applied first.
+- `eval/stepG_runner.py` no longer rewrites `NO_PROXY` / `no_proxy` on
+  import. It sets them only when it sends a request.
+
+### Known limitations
+
+- Remote recall: a full URL in `file` or `path` (such as
+  `https://example.test/fleet-memory/a.md`) is not filtered as a blocked
+  collection. The same value in `uri` is dropped.
+- Plain (not two_stage) `memfw search` prints no `scopes`. Only two_stage
+  recall has scope rows.
+- `contracts/mcp-fleet-compat-v1.md` still describes `recall.query` as a
+  path-shaped argument. The product accepts queries with `/`, `..`, and `\`
+  for Fleet parity. The contract text and the behavior differ.
+- Importing `eval/stepG_pipeline.py` still writes loopback addresses into
+  `NO_PROXY` / `no_proxy` in the process environment.
+- The last privacy filter runs after paging. A page can hold fewer items than
+  `limit`.
+- Items dropped by the privacy filter on the compat path are not counted in
+  `recall_metrics.dropped.privacy`. That count can read 0.
+- The Fleet-compatible probe re-checks clearance on its own. With a wider
+  clearance, there is a code path that can return events the base result had
+  withheld. Only the default, no-clearance case is verified.
+- `scope=events` still returns `payload["notes"]`, and the events row total
+  includes the notes provider. Pending a contract ruling.
+
+Test results are in `docs/testing/0.6.0.md`.
 
 ## [0.5.1] — 2026-11-22
 
