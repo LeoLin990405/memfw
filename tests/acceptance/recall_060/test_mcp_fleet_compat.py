@@ -769,7 +769,7 @@ IDENTIFIER_PARAMETERS = frozenset(
     {"app", "agent", "since", "for_app", "for_agent", "session_id"}
 )
 
-#: ``recall.query`` sits in a **contract-internal conflict**:
+#: ``recall.query`` sat in a **contract-internal conflict**:
 #:
 #: * ``mcp-fleet-compat-v1.md:97`` lists ``recall.query`` among the
 #:   parameters that must refuse the path shapes as well;
@@ -777,9 +777,14 @@ IDENTIFIER_PARAMETERS = frozenset(
 #:   ``recall.query`` must be "a single line, at most 500 characters, and not
 #:   start with '-'".
 #:
-#: The implementation refuses the injection shapes for a query but accepts
-#: the path shapes.  The contract has not been adjudicated, so the assertion
-#: stays visible as a known deviation instead of being quietly relaxed.
+#: Adjudicated 2026-11-24 (openspec change ``fix-mcp-path-nofollow-060``,
+#: ``specs/mcp-tools/spec.md``, "``recall.query`` is free text"): Fleet parity
+#: wins.  A query SHALL be refused for a leading ``-``, NUL, a line break or
+#: more than 500 characters, and SHALL NOT be refused for ``/``, ``..`` or
+#: ``\``.  The injection shapes therefore still have to be refused; for the
+#: path shapes the refusal assertion below is the opposite of the spec and is
+#: marked ``xfail(strict=True)`` -- if the product ever starts refusing a path
+#: shape in a query (a Fleet-parity regression) the XPASS fails the suite.
 AMBIGUOUS_QUERY_PARAMETERS = frozenset({"query"})
 
 #: The tools whose contract answer is the identical ``not found`` envelope
@@ -825,6 +830,7 @@ def test_t5_every_contract_parameter_refuses_the_unsafe_shapes(
     parameter: str,
     extra: dict[str, Any],
     shape: str,
+    request: pytest.FixtureRequest,
 ) -> None:
     """Contract :97-:102 -- every named parameter refuses every unsafe shape.
 
@@ -832,24 +838,24 @@ def test_t5_every_contract_parameter_refuses_the_unsafe_shapes(
     ``Gateway.handle()`` -- the same ``_rpc`` helper this file already uses
     for ``initialize`` and ``tools/call`` -- so no MCP runtime is involved.
     """
+    if parameter in AMBIGUOUS_QUERY_PARAMETERS and shape in PATH_SHAPES:
+        # Adjudicated for Fleet parity -- see the constant's docstring.
+        request.node.add_marker(
+            pytest.mark.xfail(
+                strict=True,
+                reason=(
+                    "现行 spec（fix-mcp-path-nofollow-060 mcp-tools，2026-11-24 裁定）"
+                    "采用 fleet-parity-v1：recall.query 是自由文本，含 / .. \\ 时不得拒绝；"
+                    "本断言要求拒绝，与 spec 相反，故 strict 预期失败。"
+                ),
+            )
+        )
+
     gateway = _compat_gateway(mcp_server, tmp_path)
     arguments = dict(extra)
     arguments[parameter] = shape
 
     response = _rpc(gateway, "tools/call", {"name": tool, "arguments": arguments})
-
-    if (
-        parameter in AMBIGUOUS_QUERY_PARAMETERS
-        and shape in PATH_SHAPES
-        and not _is_error(response)
-    ):
-        # Contract-internal conflict, not adjudicated yet -- see the constant's
-        # docstring.  The assertion is kept visible instead of being relaxed.
-        pytest.xfail(
-            "契约内部冲突：mcp-fleet-compat-v1 §3.3 把 recall.query 列进路径形态参数，"
-            "而 fleet-parity-v1 对 recall.query 只要求「单行、≤500、禁 - 开头」；"
-            "实现按后者执行。尚未裁定。"
-        )
 
     assert _is_error(response), (
         f"{tool}({parameter}={shape!r}) 没有被拒绝：{response}"
