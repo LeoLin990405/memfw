@@ -805,14 +805,18 @@ EVENTS_SCOPE_SOURCE = "events"
 
 
 def _provider_scope_rows(
-    recall_metrics: Mapping[str, Any], hits: Sequence[Mapping[str, Any]] | None
+    recall_metrics: Mapping[str, Any],
+    hits: Sequence[Mapping[str, Any]] | None,
+    notes: Sequence[Mapping[str, Any]] = (),
 ) -> list[dict[str, Any]]:
     """One scope row per provider of a ``two_stage`` round (searchable-memory-v1 §3).
 
     The same fields as the recall kernel's ``SourceScope`` minus timings
     (``recall_metrics`` keeps those), so the row is stable between calls.
     ``hits`` credits ``hit_count`` with the final rows that name the provider;
-    ``None`` is the events round, whose hits stay on the events row. A
+    ``None`` is the events round, whose hits stay on the events row.
+    ``notes`` are the note sections returned in ``payload["notes"]``: the
+    notes channel's own hits, counted in every round, events open or not. A
     provider that did not answer ``ok`` counts no hit, as in the kernel.
     """
 
@@ -822,8 +826,9 @@ def _provider_scope_rows(
         status = str(report.get("status") or "error")
         ok = status == "ok"
         count = 0
-        if ok and hits is not None:
-            count = sum(1 for hit in hits if name in (hit.get("providers") or ()))
+        if ok:
+            own = [*(hits or ()), *notes]
+            count = sum(1 for hit in own if name in (hit.get("providers") or ()))
         out.append(
             {
                 "source": name,
@@ -867,21 +872,28 @@ def _attach_scope_rows(
 ) -> None:
     """Set ``payload["scopes"]`` for a ``two_stage`` answer (searchable-memory-v1 §3).
 
-    ``scope="events"``: the only round is the events round, so provider rows
-    count no hit and the events row counts ``results``. A second events round
-    (``scope="all"`` or ``intent="progress"``; ``events_round_metrics`` is its
-    ``recall_metrics``): provider rows count ``results`` only and the events
-    row counts ``events``. Otherwise events are off and there is no events row.
-    Call it after the rows are final, so the counts match what is returned.
+    Each row counts its own channel only. Note sections sit in
+    ``payload["notes"]``, apart from ``results``, so the notes provider's row
+    counts them in every case below; a memory provider's row counts the
+    memory rows in ``results``.
+
+    ``scope="events"``: the only round is the events round, so memory
+    provider rows count no hit and the events row counts ``results``. A second
+    events round (``scope="all"`` or ``intent="progress"``;
+    ``events_round_metrics`` is its ``recall_metrics``): provider rows count
+    ``results`` and ``notes`` only, and the events row counts ``events``.
+    Otherwise events are off and there is no events row. Call it after the
+    rows are final, so the counts match what is returned.
     """
 
     main_metrics = payload.get("recall_metrics") or {}
     results = list(payload.get("results") or [])
+    notes = list(payload.get("notes") or [])
     if doc_scope == "events":
-        rows = _provider_scope_rows(main_metrics, None)
+        rows = _provider_scope_rows(main_metrics, None, notes)
         rows.append(_events_scope_row(rows, len(results)))
     else:
-        rows = _provider_scope_rows(main_metrics, results)
+        rows = _provider_scope_rows(main_metrics, results, notes)
         if events_round_metrics is not None:
             event_rows = _provider_scope_rows(events_round_metrics, None)
             rows.append(_events_scope_row(event_rows, len(payload.get("events") or [])))
