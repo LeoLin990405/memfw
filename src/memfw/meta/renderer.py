@@ -157,10 +157,21 @@ def _clean_agent(agent: object) -> str:
 
 
 def _clean_capabilities(capabilities: Collection[str] | None) -> tuple[str, ...]:
-    """§3.2: capability items must be strings; blank items are dropped (never unlock rules)."""
+    """§3.2: capabilities is ``None`` (empty) or a list/tuple/set/frozenset of strings.
+
+    Any other container (``str``, ``bytes``, ``int``, ``dict``...) is rejected rather than
+    iterated (a bare ``"search"`` would otherwise be split into single letters).  Blank
+    items are dropped and never unlock ``capability:`` rules.
+    """
 
     if capabilities is None:
         return ()
+    if not isinstance(capabilities, list | tuple | set | frozenset):
+        raise MetaRuleError(
+            "capabilities must be a list/tuple/set/frozenset of strings, "
+            f"got {type(capabilities).__name__}",
+            code="field",
+        )
     cleaned: list[str] = []
     for item in capabilities:
         if not isinstance(item, str):

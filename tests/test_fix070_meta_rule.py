@@ -42,7 +42,7 @@ PATH_LIKE = [
 
 @pytest.fixture(autouse=True)
 def _isolated_env(tmp_path, monkeypatch):
-    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
     monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "xdg-data"))
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg-config"))
     monkeypatch.setenv("MEMFW_VAULT", str(tmp_path / "vault"))
@@ -302,3 +302,111 @@ def test_compute_meta_version_valid_agent_normalized_and_stable() -> None:
     assert len(base) == 64
     assert compute_meta_version("a" * 64, "  KIMI ") == base
     assert compute_meta_version("a" * 64, "codex") != base
+
+
+# --- M4 (rulesync bypass): agent / target names must be strings -------------
+
+RULESYNC_BAD_AGENTS = [*NON_STRING, None, "", "   "]
+
+
+@pytest.mark.parametrize("value", RULESYNC_BAD_AGENTS)
+def test_rulesync_resolve_agent_spec_bad_agent_rejected(value: Any) -> None:
+    from memfw.meta.rulesync_bridge import list_agent_coverage_matrix, resolve_agent_spec
+
+    with pytest.raises(MetaRuleError) as caught:
+        resolve_agent_spec(value)
+    assert caught.value.code == "field"
+    with pytest.raises(MetaRuleError):
+        list_agent_coverage_matrix([value])
+
+
+@pytest.mark.parametrize("value", RULESYNC_BAD_AGENTS)
+def test_rulesync_resolve_target_bad_name_rejected(value: Any) -> None:
+    from memfw.meta.rulesync_bridge import resolve_rulesync_target
+
+    with pytest.raises(MetaRuleError) as caught:
+        resolve_rulesync_target(value)
+    assert caught.value.code == "field"
+
+
+@pytest.mark.parametrize("value", NON_STRING)
+def test_rulesync_export_non_string_target_rejected(tmp_path, value: Any) -> None:
+    from memfw.meta.rulesync_bridge import export_rulesync_workspace
+
+    with pytest.raises(MetaRuleError) as caught:
+        export_rulesync_workspace([_rule()], tmp_path / "export", targets=[value], now=NOW)
+    assert caught.value.code == "field"
+
+
+@pytest.mark.parametrize("value", NON_STRING)
+def test_rulesync_compare_non_string_agent_rejected(tmp_path, value: Any) -> None:
+    from memfw.meta.rulesync_bridge import compare_w1_vs_rulesync
+
+    with pytest.raises(MetaRuleError) as caught:
+        compare_w1_vs_rulesync(
+            [_rule()], tmp_path / "cmp", agents=[value], execute_rulesync=False, now=NOW
+        )
+    assert caught.value.code == "field"
+
+
+def test_rulesync_valid_string_agents_still_work(tmp_path) -> None:
+    from memfw.meta.rulesync_bridge import (
+        compare_w1_vs_rulesync,
+        export_rulesync_workspace,
+        resolve_agent_spec,
+        resolve_rulesync_target,
+    )
+
+    assert resolve_agent_spec("  Kimi ").agent_id == "kimi"
+    assert resolve_agent_spec("custom-x").agent_id == "custom-x"
+    assert resolve_rulesync_target(" AGENTSMD ") == "agentsmd"
+    result = export_rulesync_workspace(
+        [_rule()], tmp_path / "export", targets=[" Kimi ", "agentsmd"], now=NOW
+    )
+    assert result.requested_agents == ("kimi", "agentsmd")
+    report = compare_w1_vs_rulesync(
+        [_rule()], tmp_path / "cmp", agents=[" Kimi "], execute_rulesync=False, now=NOW
+    )
+    assert report is not None
+
+
+# --- M6 (container): capabilities must be list/tuple/set/frozenset or None ----
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        pytest.param(5, id="int"),
+        pytest.param("search", id="str"),
+        pytest.param(b"search", id="bytes"),
+        pytest.param({"search": True}, id="dict"),
+    ],
+)
+@pytest.mark.parametrize("kind", ["snippet", "meta_doc", "slot_items"])
+def test_renderer_capabilities_bad_container_rejected(kind: str, value: Any) -> None:
+    with pytest.raises(MetaRuleError) as caught:
+        _render(kind, "kimi", capabilities=value)
+    assert caught.value.code == "field"
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        pytest.param(["NoMCP"], id="list"),
+        pytest.param((" nomcp ",), id="tuple"),
+        pytest.param({"nomcp"}, id="set"),
+        pytest.param(frozenset({"nomcp"}), id="frozenset"),
+    ],
+)
+def test_renderer_capabilities_valid_containers_unlock(value: Any) -> None:
+    cap = _rule("fx-cap", scope="capability:nomcp")
+    snippet = render_snippet([cap], agent="kimi", capabilities=value, now=NOW, bytes_budget=2000)
+    assert snippet.included_ids == ("fx-cap",)
+
+
+def test_renderer_capabilities_none_is_empty() -> None:
+    cap = _rule("fx-cap", scope="capability:nomcp")
+    snippet = render_snippet(
+        [cap, _rule()], agent="kimi", capabilities=None, now=NOW, bytes_budget=2000
+    )
+    assert snippet.included_ids == ("fx-rule",)

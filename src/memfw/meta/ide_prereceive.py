@@ -822,15 +822,23 @@ def check_enforce_preconditions(
                 if rec_date > today:
                     continue
                 has_any[rec_date] = True
-                finding_count = int(obj.get("finding_count", 0))
-                is_clean = bool(obj.get("clean", finding_count == 0))
-                pre_blocked = bool(obj.get("precondition_blocked", False))
+                # §4.1 item 1: a day is clean only when
+                # `clean is True and finding_count == 0 and not precondition_blocked`
+                # (§6 types: clean bool, finding_count int, precondition_blocked bool).
+                # Wrong-typed values (e.g. clean="false", finding_count="0",
+                # precondition_blocked=0) fail closed and mark the day dirty.
+                # Missing keys keep the pre-existing defaults (contract is silent).
+                raw_count = obj.get("finding_count", 0)
+                count_ok = type(raw_count) is int and raw_count == 0
+                raw_clean = obj.get("clean", count_ok)
+                is_clean = raw_clean is True
+                pre_blocked = obj.get("precondition_blocked", False) is not False
                 is_enforced_rejection = (
                     obj.get("effective_mode") == "enforce"
                     and obj.get("decision") == "reject"
                 )
                 if not is_enforced_rejection and (
-                    not is_clean or finding_count > 0 or pre_blocked
+                    not is_clean or not count_ok or pre_blocked
                 ):
                     has_dirty[rec_date] = True
                 committer_val = obj.get("committer")

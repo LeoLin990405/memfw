@@ -282,3 +282,93 @@ def test_literal_true_force_check_still_enforces(tmp_path: Path) -> None:
     )
     assert result.effective_mode == "enforce"
     assert result.allowed is False
+
+
+# --- §4.1 item 1: audit record flags
+
+
+def _window_status(tmp: Path, **over: Any) -> m.PreconditionStatus:
+    """7 synthetic audit days where every record carries ``over``; inventory and approval valid."""
+    audit = tmp / "audit.jsonl"
+    audit.write_text(
+        "".join(
+            json.dumps({**_audit_rec(NOW - timedelta(days=d)), **over}) + "\n"
+            for d in range(6, -1, -1)
+        ),
+        encoding="utf-8",
+    )
+    inv = tmp / "inventory.json"
+    inv.write_text(json.dumps(_inv_doc()), encoding="utf-8")
+    cfg = m.PreReceiveConfig(
+        mode="enforce", audit_log_path=audit, committer_inventory_path=inv, leo_approved=True
+    )
+    return m.check_enforce_preconditions(cfg, as_of=NOW)
+
+
+def _assert_not_clean(status: m.PreconditionStatus) -> None:
+    assert status.allowed is False
+    assert status.clean_audit_days == 0
+    assert "insufficient_clean_audit_days" in status.reasons
+
+
+@pytest.mark.parametrize("value", ("false", "true", 1, "yes", "1", [True]), ids=repr)
+def test_audit_clean_must_be_literal_true(tmp_path: Path, value: Any) -> None:
+    _assert_not_clean(_window_status(tmp_path, clean=value))
+
+
+@pytest.mark.parametrize("value", ("false", 1, "0", "no", [False], "", 0, None), ids=repr)
+def test_audit_precondition_blocked_non_bool_is_dirty(tmp_path: Path, value: Any) -> None:
+    _assert_not_clean(_window_status(tmp_path, precondition_blocked=value))
+
+
+@pytest.mark.parametrize("value", ("0", False, 0.0, -1, None), ids=repr)
+def test_audit_finding_count_must_be_int_zero(tmp_path: Path, value: Any) -> None:
+    _assert_not_clean(_window_status(tmp_path, finding_count=value))
+
+
+def test_audit_literal_flags_still_clean(tmp_path: Path) -> None:
+    status = _window_status(tmp_path, clean=True, finding_count=0, precondition_blocked=False)
+    assert status.allowed is True
+    assert status.clean_audit_days == 7
+    assert status.reasons == ()
+
+
+def test_audit_missing_optional_flags_keep_existing_defaults(tmp_path: Path) -> None:
+    """Missing keys are not specified by the contract; keep pre-fix defaults (clean)."""
+    audit = tmp_path / "audit.jsonl"
+    recs = []
+    for d in range(6, -1, -1):
+        rec = _audit_rec(NOW - timedelta(days=d))
+        for key in ("clean", "precondition_blocked", "finding_count"):
+            rec.pop(key)
+        recs.append(rec)
+    audit.write_text("".join(json.dumps(r) + "\n" for r in recs), encoding="utf-8")
+    inv = tmp_path / "inventory.json"
+    inv.write_text(json.dumps(_inv_doc()), encoding="utf-8")
+    cfg = m.PreReceiveConfig(
+        mode="enforce", audit_log_path=audit, committer_inventory_path=inv, leo_approved=True
+    )
+    status = m.check_enforce_preconditions(cfg, as_of=NOW)
+    assert status.allowed is True and status.clean_audit_days == 7
+
+
+def test_audit_enforced_rejection_with_string_clean_does_not_dirty(tmp_path: Path) -> None:
+    """§4.1: an enforced rejection never pollutes the window, whatever its flags."""
+    audit = tmp_path / "audit.jsonl"
+    recs = [_audit_rec(NOW - timedelta(days=d)) for d in range(6, -1, -1)]
+    recs.append(
+        {
+            **_audit_rec(NOW),
+            "effective_mode": "enforce",
+            "decision": "reject",
+            "clean": "false",
+            "finding_count": 1,
+        }
+    )
+    audit.write_text("".join(json.dumps(r) + "\n" for r in recs), encoding="utf-8")
+    inv = tmp_path / "inventory.json"
+    inv.write_text(json.dumps(_inv_doc()), encoding="utf-8")
+    cfg = m.PreReceiveConfig(
+        mode="enforce", audit_log_path=audit, committer_inventory_path=inv, leo_approved=True
+    )
+    assert m.check_enforce_preconditions(cfg, as_of=NOW).allowed is True

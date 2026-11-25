@@ -35,6 +35,7 @@ from memfw.ports.meta_rule import (
     META_RULE_SCHEMA,
     MetaRule,
     MetaRuleError,
+    clean_identity_text,
 )
 
 from .lifecycle import (
@@ -421,9 +422,10 @@ _ALIAS_TO_SPEC_ID: Final[dict[str, str]] = {
 def resolve_agent_spec(agent: str) -> AgentTargetSpec:
     """Resolve an agent name or alias to its :class:`AgentTargetSpec`."""
 
-    cleaned = str(agent or "").strip().lower()
+    # §3.2-§3.4: non-string agent names are rejected like blank ones (no str() coercion).
+    cleaned = clean_identity_text(agent, lower=True)
     if not cleaned:
-        raise MetaRuleError("agent name must be non-empty", code="field")
+        raise MetaRuleError("agent name must be a non-empty string", code="field")
     canonical = _ALIAS_TO_SPEC_ID.get(cleaned)
     if canonical is not None:
         return KNOWN_AGENT_SPECS[canonical]
@@ -448,9 +450,9 @@ def resolve_agent_spec(agent: str) -> AgentTargetSpec:
 def resolve_rulesync_target(name: str) -> str:
     """Map an agent name or alias to its configured ``rulesync`` target identifier."""
 
-    cleaned = str(name or "").strip().lower()
+    cleaned = clean_identity_text(name, lower=True)
     if not cleaned:
-        raise MetaRuleError("target name must be non-empty", code="field")
+        raise MetaRuleError("target name must be a non-empty string", code="field")
     if cleaned in {"*", "agentsmd"}:
         return cleaned
     return resolve_agent_spec(cleaned).rulesync_target
@@ -950,7 +952,7 @@ def export_rulesync_workspace(
     configured_targets: list[str] = []
     fallback_mappings: dict[str, str] = {}
     for item in requested:
-        clean_item = str(item or "").strip().lower()
+        clean_item = clean_identity_text(item, lower=True)
         if not clean_item:
             raise MetaRuleError("target entries must be non-empty strings", code="field")
         if clean_item in {"*", "agentsmd"}:
@@ -1075,7 +1077,7 @@ def export_rulesync_workspace(
         tree_id=resolved_tree_id,
         meta_version=meta_version,
         configured_targets=tuple(configured_targets),
-        requested_agents=tuple(str(item).strip().lower() for item in requested),
+        requested_agents=tuple(clean_identity_text(item, lower=True) for item in requested),
         fallback_mappings=fallback_mappings,
         features=clean_features or DEFAULT_RULESYNC_FEATURES,
         base_dirs=clean_base_dirs or DEFAULT_RULESYNC_BASE_DIRS,
@@ -1671,11 +1673,11 @@ def compare_w1_vs_rulesync(
     ordered_specs: list[tuple[str, AgentTargetSpec]] = []
     seen_agent_ids: set[str] = set()
     for raw_agent in agents:
-        spec = resolve_agent_spec(raw_agent)
+        spec = resolve_agent_spec(raw_agent)  # rejects non-string / blank agents
         if spec.agent_id in seen_agent_ids:
             continue
         seen_agent_ids.add(spec.agent_id)
-        ordered_specs.append((str(raw_agent).strip().lower(), spec))
+        ordered_specs.append((clean_identity_text(raw_agent, lower=True), spec))
 
     # Extract active rules via the same safety + lifecycle filters used by export.
     raw_items, resolved_tree_id = _extract_rules_bodies_and_tree_id(source)
