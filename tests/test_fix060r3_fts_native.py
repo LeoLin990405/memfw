@@ -249,9 +249,35 @@ def test_non_syntax_errors_propagate() -> None:
 # --- randomized grammar-boundary sweep -------------------------------------
 
 _PIECES = [
-    "north", "star", "river", "nor", "^", "+", "*", "(", ")", '"', ",", ":",
-    "body", "{body}", "{", "}", "-", "NEAR", "AND", "OR", "NOT", "2", "0",
-    " ", " ", " ", "\t", "?", "中文",
+    "north",
+    "star",
+    "river",
+    "nor",
+    "^",
+    "+",
+    "*",
+    "(",
+    ")",
+    '"',
+    ",",
+    ":",
+    "body",
+    "{body}",
+    "{",
+    "}",
+    "-",
+    "NEAR",
+    "AND",
+    "OR",
+    "NOT",
+    "2",
+    "0",
+    " ",
+    " ",
+    " ",
+    "\t",
+    "?",
+    "中文",
 ]
 
 
