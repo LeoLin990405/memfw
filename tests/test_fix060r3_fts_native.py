@@ -303,7 +303,9 @@ def test_parser_stack_overflow_is_a_rejection() -> None:
     conn.close()
 
 
-@pytest.mark.parametrize("query", ['"north star"', "body:north", "NEAR(north star)", "north + star"])
+@pytest.mark.parametrize(
+    "query", ['"north star"', "body:north", "NEAR(north star)", "north + star"]
+)
 def test_detail_none_refusal_is_a_rejection(query: str) -> None:
     conn = sqlite3.connect(":memory:")
     conn.execute("CREATE VIRTUAL TABLE t USING fts5(doc_id UNINDEXED, body, detail=none)")
