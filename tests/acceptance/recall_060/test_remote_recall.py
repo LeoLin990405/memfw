@@ -555,8 +555,14 @@ def test_r84_http_transport_ignores_the_proxy_environment(api: _AdapterAPI, monk
 def test_r60_ssh_subprocess_strips_every_proxy_variable(
     api: _AdapterAPI, tmp_path, monkeypatch
 ) -> None:
-    """§2.1 line 60: the SSH child must see none of the eight proxy variables."""
-    for name in (
+    """§2.1 line 60: the SSH child must see none of the eight proxy variables.
+
+    The contract lists exactly eight names (HTTP, HTTPS, ALL and FTP, each in
+    upper and lower case). ``NO_PROXY`` / ``no_proxy`` are not on that list,
+    so a value inherited from the caller's shell is neither required nor
+    forbidden in the child; only the eight listed names are checked.
+    """
+    stripped = (
         "HTTP_PROXY",
         "HTTPS_PROXY",
         "ALL_PROXY",
@@ -565,7 +571,8 @@ def test_r60_ssh_subprocess_strips_every_proxy_variable(
         "https_proxy",
         "all_proxy",
         "ftp_proxy",
-    ):
+    )
+    for name in stripped:
         monkeypatch.setenv(name, "http://192.0.2.99:3128")
 
     report = tmp_path / "child-env.json"
@@ -573,7 +580,7 @@ def test_r60_ssh_subprocess_strips_every_proxy_variable(
         "import json,os,sys;"
         "json.load(sys.stdin);"
         "open(sys.argv[1],'w').write(json.dumps("
-        "{k:v for k,v in os.environ.items() if 'proxy' in k.lower()}));"
+        f"{{k:v for k,v in os.environ.items() if k in {stripped!r}}}));"
         "print(json.dumps({'ok':True,'results':[]}))"
     )
     provider = api.module.factory(
@@ -591,7 +598,7 @@ def test_r60_ssh_subprocess_strips_every_proxy_variable(
     )
 
     seen = json.loads(report.read_text(encoding="utf-8"))
-    assert seen == {}, f"§2.1 line 60 requires stripping every proxy variable, saw {seen}"
+    assert seen == {}, f"§2.1 line 60 requires stripping the eight proxy variables, saw {seen}"
 
 
 def test_r59_ssh_query_payload_travels_on_stdin_never_in_argv(api: _AdapterAPI, tmp_path) -> None:

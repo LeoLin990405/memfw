@@ -88,7 +88,10 @@ GOLD_MATCH_CASES: list[tuple[str, str, str]] = [
     ("col_injection_still_finds_text", "col:river", "doc_col_word"),
     ("parens_match", "(river sketch)", "doc_river"),
     ("near_injection_finds_words", "NEAR(river sketch)", "doc_river"),
-    ("caret_plus_minus_match", "^river +sketch", "doc_river"),
+    # ``^river +sketch`` is the valid FTS5 expression ``^river + sketch``: the
+    # phrase "river sketch" at the start of the column. Only doc_river_no_near
+    # starts that way, so SQLite itself returns it and not doc_river.
+    ("caret_plus_minus_match", "^river +sketch", "doc_river_no_near"),
     ("mixed_cjk_fullwidth_q", "BM25 算法？", "doc_mix"),
     ("cjk_fullwidth_q", "木牌潮汐？", "doc_cjk"),
     ("bare_keyword_not", "NOT", "doc_kw_not"),
@@ -96,6 +99,42 @@ GOLD_MATCH_CASES: list[tuple[str, str, str]] = [
     ("bare_keyword_or", "OR", "doc_kw_or"),
     ("bare_keyword_near", "NEAR", "doc_kw_near"),
 ]
+
+# Valid FTS5 expressions run as written (fix-fts-phrase-060 spec
+# "Valid FTS queries pass through unchanged"): for these cases the MATCH
+# parameter must be the query itself and the rows must equal SQLite's own
+# execution of that string on the same table, not a sanitized rewrite.
+NATIVE_PARITY_CASES = frozenset({"near_injection_finds_words", "caret_plus_minus_match"})
+
+
+class _MatchRecorder:
+    """Connection stand-in that records every MATCH parameter it binds."""
+
+    def __init__(self, conn: sqlite3.Connection) -> None:
+        self._conn = conn
+        self.match_params: list[str] = []
+
+    def execute(self, sql: str, params: Sequence[object] = ()) -> sqlite3.Cursor:
+        if "MATCH" in sql:
+            self.match_params.append(str(params[0]))
+        return self._conn.execute(sql, params)
+
+    def __getattr__(self, name: str) -> object:
+        return getattr(self._conn, name)
+
+
+_MEMORY_MATCH_SQL = (
+    "SELECT memory_id FROM memfw_boundary_fts WHERE memfw_boundary_fts MATCH ? "
+    "ORDER BY rank LIMIT ?"
+)
+_HISTORY_MATCH_SQL = (
+    "SELECT rowid, bm25(conversation_turns_fts) FROM conversation_turns_fts"
+    " WHERE conversation_turns_fts MATCH ?"
+)
+
+
+def _native_memory_ids(conn: sqlite3.Connection, query: str, limit: int) -> list[str]:
+    return [str(row[0]) for row in conn.execute(_MEMORY_MATCH_SQL, (query, limit))]
 
 
 def _seed_recall_docs(provider: SimpleFtsProvider) -> dict[str, MemoryMeta]:
@@ -168,10 +207,12 @@ def test_search_memory_fts_direct_retrieves_gold_doc(
     # Direct search_memory_fts skips SimpleFtsProvider's jieba query segmentation;
     # test space-delimited CJK tokens directly here (unsegmented CJK is covered via Kernel).
     effective = "木牌 潮汐？" if case_id == "cjk_fullwidth_q" else query
-    rows = search_memory_fts(conn, effective, 10)
+    recorder = _MatchRecorder(conn)
+    rows = search_memory_fts(recorder, effective, 10)  # type: ignore[arg-type]
     assert gold_id in rows
-    if case_id == "near_injection_finds_words":
-        assert "doc_river_no_near" not in rows
+    if case_id in NATIVE_PARITY_CASES:
+        assert recorder.match_params == [query]
+        assert rows == _native_memory_ids(conn, query, 10)
     conn.close()
 
 
@@ -203,13 +244,16 @@ def test_recall_kernel_unicode61_ok_and_retrieves_gold(
         limit=10,
         filters=FilterPolicy.compat_fts(tenant="", include_history=True),
     )
+    recorder = _MatchRecorder(conn)
+    provider.connection = recorder  # type: ignore[assignment]
     outcome = kernel.search(query, boundary)
     assert outcome.partial is False
     assert outcome.scope[0].status == "ok"
     assert outcome.scope[0].reason == ""
     assert gold_id in outcome.ids
-    if case_id == "near_injection_finds_words":
-        assert "doc_river_no_near" not in outcome.ids
+    if case_id in NATIVE_PARITY_CASES:
+        assert recorder.match_params == [query]
+        assert list(outcome.ids) == _native_memory_ids(conn, query, 10)
     assert "doc_noise" not in kernel.search("memory_id:doc_noise", boundary).ids
     conn.close()
 
@@ -346,13 +390,22 @@ def test_history_simple_fts_match_scores_retrieves_gold(
         (3, "BM25 算法 用来 给 文档 打分"),
         (4, "城北渡口把潮汐表钉在木牌上 木牌 潮汐"),
         (5, "NOT AND OR NEAR literal keyword entry"),
+        (6, "river sketch opening line entry"),
     ]
     fts_conn.executemany(
         "INSERT INTO conversation_turns_fts(rowid, text) VALUES (?, ?)", bodies
     )
     effective = "木牌 潮汐？" if case_id == "cjk_fullwidth_q" else query
-    scores = _fts_match_scores(fts_conn, effective)
+    recorder = _MatchRecorder(fts_conn)
+    scores = _fts_match_scores(recorder, effective)  # type: ignore[arg-type]
     assert len(scores) >= 1
+    if case_id in NATIVE_PARITY_CASES:
+        assert recorder.match_params == [query]
+        native = {
+            int(row[0]): float(row[1])
+            for row in fts_conn.execute(_HISTORY_MATCH_SQL, (query,))
+        }
+        assert scores == native
     fts_conn.close()
 
 

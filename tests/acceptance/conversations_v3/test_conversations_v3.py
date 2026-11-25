@@ -49,7 +49,7 @@ from typing import Any
 
 import pytest
 
-from conftest import (  # noqa: F401  -- the suite's own fixtures and helpers
+from conversations_v3_support import (  # noqa: F401  -- the suite's own fixtures and helpers
     FAKE_AGENT,
     FAKE_SESSION_ID,
     OTHER_AGENT,
