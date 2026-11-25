@@ -332,7 +332,9 @@ def _scope_row(row: Any) -> dict[str, Any] | None:
     counts = {}
     for key in ("candidate_count", "hit_count"):
         value = _field(row, key, 0)
-        if value is None:
+        if value is None and not isinstance(row, Mapping):
+            # Contract 5.1: an attribute row counts a None value as absent.
+            # A mapping that carries the key with None is rejected below.
             value = 0
         if isinstance(value, bool) or not isinstance(value, int) or value < 0:
             raise ValueError("scope")
@@ -349,7 +351,10 @@ def _scope_row(row: Any) -> dict[str, Any] | None:
 def _channel_rows(channel: Mapping[str, Any]) -> list[dict[str, Any]]:
     """Rows for a channel with no scope, named after the channel."""
 
-    name = str(channel.get("name", "")).strip() or "unnamed"
+    raw_name = channel.get("name")
+    # A missing, empty or non-string name stays empty here so that
+    # ``_provider_statuses`` records it as ``invalid`` (contract 6).
+    name = raw_name.strip() if isinstance(raw_name, str) else ""
     hits = [hit for hit in channel.get("hits") or [] if isinstance(hit, Mapping)]
     reasons = [channel.get("reason")]
     extra = channel.get("reasons")
