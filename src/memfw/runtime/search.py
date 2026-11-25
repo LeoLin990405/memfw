@@ -800,6 +800,158 @@ def _is_change_event_row(row: Mapping[str, Any]) -> bool:
     return row.get("kind") == CHANGE_EVENT_KIND
 
 
+#: Source name of the change-event channel's scope row (``memfw.recall.kernel``).
+EVENTS_SCOPE_SOURCE = "events"
+
+
+def _provider_scope_rows(
+    recall_metrics: Mapping[str, Any], hits: Sequence[Mapping[str, Any]] | None
+) -> list[dict[str, Any]]:
+    """One scope row per provider of a ``two_stage`` round (searchable-memory-v1 §3).
+
+    The same fields as the recall kernel's ``SourceScope`` minus timings
+    (``recall_metrics`` keeps those), so the row is stable between calls.
+    ``hits`` credits ``hit_count`` with the final rows that name the provider;
+    ``None`` is the events round, whose hits stay on the events row. A
+    provider that did not answer ``ok`` counts no hit, as in the kernel.
+    """
+
+    out: list[dict[str, Any]] = []
+    for report in recall_metrics.get("providers") or ():
+        name = str(report.get("name") or "")
+        status = str(report.get("status") or "error")
+        ok = status == "ok"
+        count = 0
+        if ok and hits is not None:
+            count = sum(1 for hit in hits if name in (hit.get("providers") or ()))
+        out.append(
+            {
+                "source": name,
+                "status": status,
+                "reason": "" if ok else str(report.get("reason") or status),
+                "candidate_count": int(report.get("candidates") or 0),
+                "hit_count": count,
+            }
+        )
+    return out
+
+
+def _events_scope_row(event_rows: Sequence[Mapping[str, Any]], hit_count: int) -> dict[str, Any]:
+    """The one extra scope row for the events round (``source: events``).
+
+    Status and reason are the first provider's that was not ``ok``; then
+    ``hit_count`` is 0, as ``memfw.recall.kernel._events_channel_row`` does.
+    """
+
+    status = "ok"
+    reason = ""
+    candidates = 0
+    for row in event_rows:
+        candidates += int(row.get("candidate_count") or 0)
+        if status == "ok" and row.get("status") != "ok":
+            status = str(row.get("status") or "error")
+            reason = str(row.get("reason") or "")
+    return {
+        "source": EVENTS_SCOPE_SOURCE,
+        "status": status,
+        "reason": reason,
+        "candidate_count": candidates,
+        "hit_count": hit_count if status == "ok" else 0,
+    }
+
+
+def _attach_scope_rows(
+    payload: dict[str, Any],
+    doc_scope: str,
+    events_round_metrics: Mapping[str, Any] | None,
+) -> None:
+    """Set ``payload["scopes"]`` for a ``two_stage`` answer (searchable-memory-v1 §3).
+
+    ``scope="events"``: the only round is the events round, so provider rows
+    count no hit and the events row counts ``results``. A second events round
+    (``scope="all"`` or ``intent="progress"``; ``events_round_metrics`` is its
+    ``recall_metrics``): provider rows count ``results`` only and the events
+    row counts ``events``. Otherwise events are off and there is no events row.
+    Call it after the rows are final, so the counts match what is returned.
+    """
+
+    main_metrics = payload.get("recall_metrics") or {}
+    results = list(payload.get("results") or [])
+    if doc_scope == "events":
+        rows = _provider_scope_rows(main_metrics, None)
+        rows.append(_events_scope_row(rows, len(results)))
+    else:
+        rows = _provider_scope_rows(main_metrics, results)
+        if events_round_metrics is not None:
+            event_rows = _provider_scope_rows(events_round_metrics, None)
+            rows.append(_events_scope_row(event_rows, len(payload.get("events") or [])))
+    payload["scopes"] = rows
+
+
+def _withhold_private_events(
+    runtime: Runtime, repository: Repository, rows: list[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    """Drop the change-event rows the strict recall policy withholds for privacy.
+
+    searchable-memory-v1 §5/§6 row 2: a change event is returned only under
+    the existing privacy rules. ``policy=strict`` already drops a private
+    event (``recall_metrics.dropped.privacy``); the other paths (``mode=fts``
+    and the other modes, ``policy=compat_fts``) apply no privacy rule without
+    a Runtime clearance. Every change-event row is therefore judged here
+    exactly as the strict filter judges it: the vault document's privacy
+    class (the ``privacy`` field, ``privacy:`` tags and ``sensitivity:``
+    tags/key, strictest wins, plus the lifecycle meta-index's ``privacy``
+    when the event joins it, as ``VaultIdResolver`` reads it; see
+    ``memfw.recall.builtin.document_meta``) must be in the strict policy's
+    default clearance. An event that cannot be read, or whose meta-index
+    cannot be read, is dropped (fail closed). Ordinary memories are returned
+    unchanged, so the compatibility behaviour of memory rows does not move.
+    """
+
+    if not any(_is_change_event_row(row) for row in rows):
+        return rows
+    from memfw.projection import Lifecycle, load_lifecycle
+    from memfw.recall.builtin import document_meta
+    from memfw.recall.policy import DEFAULT_CLEARANCE
+
+    # The same meta-index the strict resolver reads: the operator's
+    # ``lifecycle_source``, else the vault's default file.
+    try:
+        source = runtime.recall_wiring(repository).lifecycle_source
+        lifecycle = load_lifecycle(repository.root, source)
+    except Exception:  # noqa: BLE001 - a bad wiring must not widen access
+        lifecycle = Lifecycle(unreadable=True)
+
+    kept: list[dict[str, Any]] = []
+    for row in rows:
+        if not _is_change_event_row(row):
+            kept.append(row)
+            continue
+        try:
+            document = repository.get(str(row.get("id") or ""))
+        except (MemfwError, OSError, ValueError):
+            continue
+        meta = document_meta(document, lifecycle)
+        if lifecycle.unreadable and meta.lifecycle_join == "unjoined":
+            continue  # the meta-index's privacy cannot be read
+        privacy, _mismatch = meta.privacy_class()
+        if privacy != "unknown" and privacy in DEFAULT_CLEARANCE:
+            kept.append(row)
+    return kept
+
+
+def _withhold_private_events_in(
+    runtime: Runtime, repository: Repository, payload: dict[str, Any]
+) -> None:
+    """``_withhold_private_events`` on ``results`` and, when present, ``events``."""
+
+    payload["results"] = _withhold_private_events(
+        runtime, repository, list(payload.get("results") or [])
+    )
+    if payload.get("events"):
+        payload["events"] = _withhold_private_events(runtime, repository, list(payload["events"]))
+
+
 def _filter_rows(
     rows: list[dict[str, Any]], *, only_events: bool, include_events: bool
 ) -> list[dict[str, Any]]:
@@ -1156,6 +1308,7 @@ def memory_search(
             client_message=client_message,
             change_event_mode=change_event_mode,
         )
+        events_round_metrics: Mapping[str, Any] | None = None
         if intent is not None and intent != PROGRESS_INTENT:
             two_stage_payload["events"] = []
         elif doc_scope == "all" or (doc_scope == "memories" and intent == PROGRESS_INTENT):
@@ -1183,6 +1336,9 @@ def memory_search(
             for message in events_payload["errors"]:
                 if message not in two_stage_payload["errors"]:
                     two_stage_payload["errors"].append(message)
+            events_round_metrics = events_payload.get("recall_metrics") or {}
+        _withhold_private_events_in(runtime, repository, two_stage_payload)
+        _attach_scope_rows(two_stage_payload, doc_scope, events_round_metrics)
         if labels:
             _corroborate(repository, two_stage_payload["results"], app=app)
             if two_stage_payload.get("events"):
@@ -1208,6 +1364,7 @@ def memory_search(
         include_change_events=main_include,
         client_message=client_message,
     )
+    rows = _withhold_private_events(runtime, repository, rows)
     if labels and rows:
         # Opt-in (U2): the Runtime computes them with the compat_fts policy
         # these modes filter by; without the flag rows are unchanged.
@@ -1274,6 +1431,7 @@ def memory_search(
                     payload["errors"].append(text)
             if evt_alias_note and evt_alias_note not in payload["errors"]:
                 payload["errors"].append(evt_alias_note)
+    _withhold_private_events_in(runtime, repository, payload)
     if ambiguities:
         payload["ambiguity"] = ambiguities
     if "route" in result:
