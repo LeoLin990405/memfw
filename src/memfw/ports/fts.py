@@ -7,7 +7,6 @@ sanitization contract without double-escaping.
 
 from __future__ import annotations
 
-import re
 import sqlite3
 import unicodedata
 
@@ -181,6 +180,12 @@ _QUERY_REJECTED = (
     "unterminated string",
     "no such column",
     "unknown special query",
+    # ``NEAR(a b, x)``: the distance is not an integer.
+    "expected integer",
+    # Nesting deeper than the FTS5 parser stack.
+    "parser stack overflow",
+    # ``detail=none`` / ``detail=column`` tables refuse phrase, column or NEAR forms.
+    "queries are not supported",
 )
 
 
@@ -198,57 +203,33 @@ def is_fts_syntax_error(exc: BaseException) -> bool:
     return any(piece in text for piece in _QUERY_REJECTED)
 
 
-_NEAR_WITHOUT_DISTANCE = re.compile(r"NEAR\s*\([^,)]*\)")
-# ``^`` that opens a term: at the start, after whitespace, ``(`` or a column
-# ``:``, and directly before a word character or a quote (``^north``,
-# ``body:^north``, ``^"north star"``).
-_INITIAL_TOKEN_CARET = re.compile(r'(?<![^\s(:])\^(?=[\w"])')
-
-
-def _kept_sanitized(query: str) -> bool:
-    """Forms the punctuation fix neutralizes even though SQLite would run them.
-
-    ``NEAR(a b)`` without a distance, the ``+`` phrase operator, and a ``^``
-    that does not open a term (``x^2``, ``alpha ^ beta``, ``^_^``) stay
-    sanitized so existing injection checks keep their results and everyday
-    text keeps matching its words. A quoted phrase, ``AND`` / ``OR`` /
-    ``NOT``, a prefix, a column filter, ``NEAR(a b, n)``, and the
-    initial-token operator ``^term`` do not match this and are tried as
-    written.
-    """
-
-    if _NEAR_WITHOUT_DISTANCE.search(query):
-        return True
-    if "+" in query:
-        return True
-    carets = query.count("^")
-    return carets > 0 and carets != len(_INITIAL_TOKEN_CARET.findall(query))
-
-
 def run_fts_match(query: str, execute):
     """Run ``execute(query)`` once. Sanitize and run once more only on a syntax error.
 
     ``execute`` binds ``query`` into one FTS ``MATCH`` statement and returns the
-    cursor. A query that SQLite accepts is not rewritten, except the legacy
-    injection forms in ``_kept_sanitized``. When sanitizing yields nothing, or
-    the same string, the syntax error is not tried again and the result is
-    ``None``. Any other database error propagates.
+    cursor. A query that SQLite accepts runs exactly as written, with SQLite's
+    own meaning: ``^ term``, ``a + b``, ``NEAR(a b)``, ``x^2`` and every other
+    valid FTS5 form keep the same match string, results and order. Only a
+    query that SQLite rejects (see :func:`is_fts_syntax_error`) is sanitized
+    and tried once more; so is a query Python cannot bind (a lone
+    surrogate). When sanitizing yields nothing, or the same string,
+    it is not tried again and the result is ``None``. Any other database error
+    propagates.
     """
 
-    if _kept_sanitized(query):
-        safe = sanitize_fts_query(query)
-        if safe is None:
-            return None
-        return execute(safe)
     try:
         return execute(query)
+    except UnicodeEncodeError:
+        # A lone surrogate cannot be bound at all, so SQLite never sees it.
+        # Sanitizing drops it (category ``Cs``), as before the native-pass change.
+        pass
     except sqlite3.OperationalError as exc:
         if not is_fts_syntax_error(exc):
             raise
-        safe = sanitize_fts_query(query)
-        if safe is None or safe == query:
-            return None
-        return execute(safe)
+    safe = sanitize_fts_query(query)
+    if safe is None or safe == query:
+        return None
+    return execute(safe)
 
 
 def coerce_safe_fts_expr(expr: str, fallback_query: str) -> str | None:

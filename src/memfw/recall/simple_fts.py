@@ -25,7 +25,6 @@ from ._ports import (
     forced,
     fts_safe_tokens,
     run_fts_match,
-    sanitize_fts_query,
 )
 
 SIMPLE_VERSION = "0.7.1"
@@ -216,17 +215,13 @@ def _stored_fallback_body(body: str) -> str:
     return " ".join(_fallback_terms(body))
 
 
-def _exec_memory_fts(
-    connection: sqlite3.Connection, match_expr: str, limit: int
-) -> list[str]:
+def _exec_memory_fts(connection: sqlite3.Connection, match_expr: str, limit: int) -> list[str]:
     sql = (
         "SELECT memory_id FROM memfw_boundary_fts WHERE memfw_boundary_fts MATCH ? "
         "ORDER BY rank LIMIT ?"
     )
     try:
-        cursor = run_fts_match(
-            match_expr, lambda expr: connection.execute(sql, (expr, limit))
-        )
+        cursor = run_fts_match(match_expr, lambda expr: connection.execute(sql, (expr, limit)))
     except sqlite3.Error as exc:
         raise ProviderUnavailable("fts_query") from exc
     if cursor is None:
@@ -234,11 +229,15 @@ def _exec_memory_fts(
     return [str(row[0]) for row in cursor.fetchall() if row[0]]
 
 
-def _and_then_or(connection: sqlite3.Connection, query: str, limit: int) -> list[str]:
-    """Quoted AND first. An empty AND with more than one term falls through to OR."""
+def _quoted(terms: Sequence[str]) -> list[str]:
+    return ['"' + term.replace('"', '""') + '"' for term in terms]
+
+
+def _guarded_terms(query: str) -> list[str]:
+    """Fallback terms without punctuation-only or control-character tokens."""
 
     seen: set[str] = set()
-    quoted: list[str] = []
+    chosen: list[str] = []
     for token in _jieba_tokens(query):
         key = token.casefold()
         if (
@@ -249,26 +248,65 @@ def _and_then_or(connection: sqlite3.Connection, query: str, limit: int) -> list
         ):
             continue
         seen.add(key)
-        quoted.append('"' + token.replace('"', '""') + '"')
-        if len(quoted) == 16:
+        chosen.append(token)
+        if len(chosen) == 16:
             break
-    if not quoted:
+    return chosen
+
+
+def _exec_terms(
+    connection: sqlite3.Connection,
+    primary: Sequence[str],
+    guarded: Sequence[str],
+    joiner: str,
+    limit: int,
+) -> list[str]:
+    """Run ``joiner.join(primary)``; only if SQLite rejects it, run the guarded terms.
+
+    ``run_fts_match`` decides what counts as a rejection and asks for one
+    retry; the retry runs the guarded term list instead of the generic
+    sanitized string, so the AND / OR shape is kept.
+    """
+
+    sql = (
+        "SELECT memory_id FROM memfw_boundary_fts WHERE memfw_boundary_fts MATCH ? "
+        "ORDER BY rank LIMIT ?"
+    )
+    first = joiner.join(primary)
+    retry = joiner.join(guarded)
+
+    def execute(expr: str):
+        if expr == first:
+            return connection.execute(sql, (first, limit))
+        if not retry:
+            return connection.execute("SELECT NULL LIMIT 0")
+        return connection.execute(sql, (retry, limit))
+
+    try:
+        cursor = run_fts_match(first, execute)
+    except sqlite3.Error as exc:
+        raise ProviderUnavailable("fts_query") from exc
+    if cursor is None:
         return []
-    found = _exec_memory_fts(connection, " AND ".join(quoted), limit)
-    if found or len(quoted) == 1:
+    return [str(row[0]) for row in cursor.fetchall() if row[0]]
+
+
+def _and_then_or(connection: sqlite3.Connection, query: str, limit: int) -> list[str]:
+    """Quoted AND first. An empty AND with more than one term falls through to OR.
+
+    The term list is the baseline ``_fallback_terms`` (spec fix-fts-phrase-060:
+    a query that ran before the punctuation fix runs exactly as before). Only
+    when SQLite rejects that expression is the guarded list used instead.
+    """
+
+    primary = _quoted(_fallback_terms(query))
+    if not primary:
+        return []
+    guarded = _quoted(_guarded_terms(query))
+    found = _exec_terms(connection, primary, guarded, " AND ", limit)
+    if found or len(primary) == 1:
         return found
-    return _exec_memory_fts(connection, " OR ".join(quoted), limit)
-
-
-_SPEC_PASSTHROUGH = re.compile(
-    r"^(?:[\w]+(?: (?:AND|OR|NOT) [\w]+)+|[\w]+\*|[\w]+:[\w]+|NEAR\([^)]+,\s*\d+\))$"
-)
-
-
-def _spec_passthrough(query: str) -> bool:
-    """True for the spec's boolean, prefix, column, and distanced-NEAR forms."""
-
-    return _SPEC_PASSTHROUGH.fullmatch(query) is not None
+    return _exec_terms(connection, primary, guarded, " OR ", limit)
 
 
 def search_memory_fts(connection: sqlite3.Connection, query: str, limit: int) -> list[str]:
@@ -306,9 +344,7 @@ class SimpleFtsProvider:
         else:
             chosen = segment
         self.segment = chosen
-        self.tokenizer_reason = create_memory_fts(
-            connection, library_path=resolved, loader=loader
-        )
+        self.tokenizer_reason = create_memory_fts(connection, library_path=resolved, loader=loader)
         self.tokenizer = "simple" if self.tokenizer_reason == "" else "unicode61"
 
     def available(self) -> Availability:
@@ -353,16 +389,13 @@ class SimpleFtsProvider:
             ids = _and_then_or(self.connection, query, limit)
         elif self.tokenizer == "simple" and reason == "":
             # libsimple output that is already a structured expression is kept.
-            # An echoing segmenter returns the user text; a quoted phrase,
-            # boolean, prefix, column filter, or distanced NEAR in that text
-            # is executed as written. Anything else is sanitized so a
-            # passthrough cannot turn ``riv*`` into a prefix search.
+            # An echoing segmenter returns the user text, which then runs
+            # exactly as written; ``run_fts_match`` sanitizes it only when
+            # SQLite rejects it (spec fix-fts-phrase-060).
             if prepared != query:
                 match_expr = coerce_safe_fts_expr(prepared, query)
-            elif '"' in query or _spec_passthrough(query):
-                match_expr = query
             else:
-                match_expr = sanitize_fts_query(query)
+                match_expr = query
             ids = (
                 _exec_memory_fts(self.connection, match_expr, limit)
                 if match_expr is not None
