@@ -253,6 +253,7 @@ def raw_cfg(endpoint: str = "http://127.0.0.1:9/v1/rerank", **kw: Any) -> dict[s
         "backend": "llama.cpp",
         "model": DEFAULT_MODEL,
         "timeout_seconds": 5,
+        "candidates": 20,
     }
     cfg.update(kw)
     return cfg
@@ -315,7 +316,14 @@ def assert_sanitized_stderr(stderr: str, forbidden: Sequence[str] = ()) -> str:
     return code
 
 
-CONTRACT_MANIFEST_RB_KEYS = ("backend", "endpoint", "model", "batch_size", "timeout_seconds")
+CONTRACT_MANIFEST_RB_KEYS = (
+    "backend",
+    "endpoint",
+    "model",
+    "batch_size",
+    "timeout_seconds",
+    "candidates",
+)
 
 
 def assert_manifest_rb(got: dict[str, Any], expected: dict[str, Any]) -> None:
@@ -323,6 +331,10 @@ def assert_manifest_rb(got: dict[str, Any], expected: dict[str, Any]) -> None:
     assert set(expected) == set(CONTRACT_MANIFEST_RB_KEYS), expected
     for key in CONTRACT_MANIFEST_RB_KEYS:
         assert got.get(key) == expected[key], (key, got, expected)
+    assert type(got.get("candidates")) is int, (
+        f"manifest rerank_backend['candidates'] must be int, "
+        f"got {type(got.get('candidates')).__name__}: {got!r}"
+    )
 
 
 def _collect_strings(obj: Any) -> set[str]:
@@ -476,14 +488,6 @@ def _strip_additive_080(obj: Any) -> Any:
 # ==========================================================================
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason=(
-        "HOLD-1 / eval-tool-v1 §2 + rerank-http-v1 §1: 854d184e rejects 5-key contract "
-        "rerank_backend without undocumented 'candidates'"
-    ),
-)
 def test_scenario_llamacpp_jina_wire_format_and_default_model(tmp_path, stub):
     """rerank-http-v1.md §1, §2.1, §2.3, §8 (RR-1/RR-3): Jina body
     {model, query, documents, top_n=len(batch)} POSTed to endpoint verbatim,
@@ -515,14 +519,6 @@ def test_scenario_llamacpp_jina_wire_format_and_default_model(tmp_path, stub):
     assert rows[("rr", b["qid"])]["hit_at_10"] == 1
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason=(
-        "HOLD-1 / eval-tool-v1 §2 + rerank-http-v1 §1: 854d184e rejects 5-key contract "
-        "rerank_backend without undocumented 'candidates'"
-    ),
-)
 def test_endpoint_path_used_verbatim(tmp_path, stub):
     """rerank-http-v1.md §1.6: configured URL is the request address verbatim."""
     s = stub(jina_keyword("teapot"))
@@ -534,14 +530,6 @@ def test_endpoint_path_used_verbatim(tmp_path, stub):
     assert [r["path"] for r in s.log] == ["/deep/custom/rank?tag=7"], [r["path"] for r in s.log]
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason=(
-        "HOLD-1 / eval-tool-v1 §2 + rerank-http-v1 §1: 854d184e rejects 5-key contract "
-        "rerank_backend without undocumented 'candidates'"
-    ),
-)
 def test_cli_manifest_same_for_omitted_and_explicit_llamacpp_backend(tmp_path, stub):
     """eval-tool-v1.md §2 rerank_backend (EVT-1); rerank-http-v1 §1.3, §5.1:
     omitting backend defaults to llama.cpp, normalized block in manifest.json
@@ -583,6 +571,7 @@ def test_cli_manifest_same_for_omitted_and_explicit_llamacpp_backend(tmp_path, s
             "model": DEFAULT_MODEL,
             "timeout_seconds": 5.0,
             "batch_size": 20,
+            "candidates": 20,
         },
     )
     assert n1 == 2 and len(s.log) == 4, (n1, len(s.log))
@@ -593,14 +582,6 @@ def test_cli_manifest_same_for_omitted_and_explicit_llamacpp_backend(tmp_path, s
     assert s1 == s2, (s1, s2)
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason=(
-        "HOLD-1 / eval-tool-v1 §2 + rerank-http-v1 §1: 854d184e rejects 5-key contract "
-        "rerank_backend without undocumented 'candidates'"
-    ),
-)
 def test_scenario_explicit_tei_wire_format_and_echo_ignored(tmp_path, stub):
     """rerank-http-v1.md §2.1.5, §2.2, §6.4: explicit TEI sends exactly
     {query, texts} (no model/documents/top_n), maps bare list by index, and
@@ -785,14 +766,6 @@ def test_rerank_timing_zero_for_empty_head(tmp_path, stub):
     assert t["p50"] == 0 and t.get("p90", 0) == 0, t
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason=(
-        "HOLD-1 / eval-tool-v1 §2 + rerank-http-v1 §1: 854d184e rejects 5-key contract "
-        "rerank_backend without undocumented 'candidates'"
-    ),
-)
 def test_rerank_timing_measured_when_run(tmp_path, stub):
     """eval-tool-v1.md §5: an applied rerank is timed and included in total."""
 
@@ -855,14 +828,6 @@ def test_rerank_config_unused_rejected_exit_2(tmp_path, stub, extra):
     assert s.log == [], s.log
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason=(
-        "HOLD-1 / eval-tool-v1 §2 + rerank-http-v1 §1: 854d184e rejects 5-key contract "
-        "rerank_backend without undocumented 'candidates'"
-    ),
-)
 @pytest.mark.parametrize(
     "ep",
     [
@@ -905,14 +870,6 @@ INVALID_ENDPOINTS = [
 ]
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason=(
-        "HOLD-1 / eval-tool-v1 §2 + rerank-http-v1 §1: 854d184e rejects 5-key contract "
-        "rerank_backend without undocumented 'candidates'"
-    ),
-)
 @pytest.mark.parametrize("ep", INVALID_ENDPOINTS, ids=[f"{ep!r}" for ep in INVALID_ENDPOINTS])
 def test_invalid_or_non_loopback_endpoint_rejected_exit_2(tmp_path, stub, ep):
     """rerank-http-v1.md §1.6, §6.5, §7; eval-tool-v1.md §2, §8: invalid or
@@ -1033,6 +990,74 @@ def test_cli_rejects_other_invalid_rerank_inputs_exit_2(
     assert s.log == [], (label, s.log)
 
 
+def test_candidates_missing_rejected_exit_2(tmp_path, stub):
+    """eval-tool-v1.md §2 (A1 HOLD-1), §8: omitting 'candidates' from
+    rerank_backend exits 2 with stderr 'rerank_config_missing:candidates' and
+    zero HTTP requests."""
+    s = stub(jina_by_tag({}))
+    b = empty_bank(tmp_path / "bank")
+    cfg = raw_cfg(s.url())
+    del cfg["candidates"]
+    proc, _ = run_cli(
+        tmp_path,
+        b["root"],
+        [arm("base", rerank=False), arm("rr", rerank=True, rerank_backend=cfg)],
+    )
+    assert proc.returncode == 2, (
+        f"missing candidates: rc={proc.returncode} "
+        f"stderr={proc.stderr!r} stdout={proc.stdout[:300]!r}"
+    )
+    code = assert_sanitized_stderr(proc.stderr)
+    assert code == "rerank_config_missing:candidates", (
+        f"unexpected reason code: got={code!r} want='rerank_config_missing:candidates'"
+    )
+    assert s.log == [], f"expected zero HTTP requests, got {s.log}"
+
+
+INVALID_CANDIDATES_CASES = [
+    pytest.param("none", None, (), id="none"),
+    pytest.param("zero", 0, (), id="zero"),
+    pytest.param("neg_1", -1, (), id="neg_1"),
+    pytest.param("neg_100", -100, ("-100",), id="neg_100"),
+    pytest.param("bool_true", True, (), id="bool_true"),
+    pytest.param("bool_false", False, (), id="bool_false"),
+    pytest.param("float_1_0", 1.0, ("1.0",), id="float_1_0"),
+    pytest.param("float_2_5", 2.5, ("2.5",), id="float_2_5"),
+    pytest.param("float_inf", math.inf, ("Infinity",), id="float_inf"),
+    pytest.param("float_ninf", -math.inf, ("Infinity",), id="float_ninf"),
+    pytest.param("float_nan", math.nan, ("NaN",), id="float_nan"),
+    pytest.param("str_empty", "", (), id="str_empty"),
+    pytest.param("str_spaces", "   ", (), id="str_spaces"),
+    pytest.param("str_20", "20", ("20",), id="str_20"),
+    pytest.param("str_twenty", "twenty", ("twenty",), id="str_twenty"),
+    pytest.param("list_empty", [], (), id="list_empty"),
+    pytest.param("dict_empty", {}, (), id="dict_empty"),
+]
+
+
+@pytest.mark.parametrize("label,value,forbidden", INVALID_CANDIDATES_CASES)
+def test_candidates_invalid_rejected_exit_2(tmp_path, stub, label, value, forbidden):
+    """eval-tool-v1.md §2 (A1 HOLD-1), §8: non-positive or wrong-type
+    candidates exits 2 with stderr 'rerank_config_invalid:candidates' and zero
+    HTTP requests."""
+    s = stub(jina_by_tag({}))
+    b = empty_bank(tmp_path / "bank")
+    proc, _ = run_cli(
+        tmp_path,
+        b["root"],
+        [arm("base", rerank=False), rr_arm("rr", s.url(), candidates=value)],
+    )
+    assert proc.returncode == 2, (
+        f"[{label}] value={value!r}: rc={proc.returncode} "
+        f"stderr={proc.stderr!r} stdout={proc.stdout[:300]!r}"
+    )
+    code = assert_sanitized_stderr(proc.stderr, forbidden=forbidden)
+    assert code == "rerank_config_invalid:candidates", (
+        f"[{label}] value={value!r}: got={code!r} want='rerank_config_invalid:candidates'"
+    )
+    assert s.log == [], f"[{label}] expected zero HTTP requests, got {s.log}"
+
+
 VALID_BOUNDARY_CASES = [
     ("endpoint", "http://127.0.0.1:9/v1/rerank"),
     ("endpoint", "https://127.0.0.1:9/rerank"),
@@ -1051,14 +1076,6 @@ VALID_BOUNDARY_CASES = [
 ]
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason=(
-        "HOLD-1 / eval-tool-v1 §2 + rerank-http-v1 §1: 854d184e rejects 5-key contract "
-        "rerank_backend without undocumented 'candidates'"
-    ),
-)
 @pytest.mark.parametrize(
     "key,value", VALID_BOUNDARY_CASES, ids=[f"{k}={v!r}" for k, v in VALID_BOUNDARY_CASES]
 )
@@ -1076,19 +1093,82 @@ def test_valid_boundary_value_per_key_in_manifest(tmp_path, key, value):
     assert marm["rerank_backend"][key] == want, (key, marm["rerank_backend"])
 
 
+VALID_CANDIDATES_CASES = [
+    pytest.param(1, id="1"),
+    pytest.param(5, id="5"),
+    pytest.param(20, id="20"),
+    pytest.param(100, id="100"),
+    pytest.param(
+        10**9,
+        id="1e9",
+        marks=pytest.mark.xfail(
+            strict=True,
+            raises=AssertionError,
+            reason=(
+                "A1-candidates: eval-tool-v1 §2 allows any positive int, "
+                "but 854d184e rejects 10**9 with rerank_config_invalid:candidates"
+            ),
+        ),
+    ),
+    pytest.param(
+        10**18,
+        id="1e18",
+        marks=pytest.mark.xfail(
+            strict=True,
+            raises=AssertionError,
+            reason=(
+                "A1-candidates: eval-tool-v1 §2 allows any positive int, "
+                "but 854d184e rejects 10**18 with rerank_config_invalid:candidates"
+            ),
+        ),
+    ),
+]
+
+
+@pytest.mark.parametrize("value", VALID_CANDIDATES_CASES)
+def test_candidates_valid_positive_int_in_manifest(tmp_path, stub, value):
+    """eval-tool-v1.md §2 (A1 HOLD-1): valid positive integer candidates
+    (including huge integers) succeed and appear verbatim as int in
+    manifest.json."""
+    s = stub(jina_by_tag({}))
+    b = empty_bank(tmp_path / "bank")
+    proc, out = run_cli(
+        tmp_path,
+        b["root"],
+        [arm("base", rerank=False), rr_arm("rr", s.url(), candidates=value)],
+    )
+    assert proc.returncode == 0, (
+        f"value={value!r}: rc={proc.returncode} "
+        f"stderr={proc.stderr!r} stdout={proc.stdout[:300]!r}"
+    )
+    manifest = json.loads((out / "manifest.json").read_text())
+    marm = {a["name"]: a for a in manifest["arms"]}["rr"]
+    assert marm["rerank"] is True, marm
+    rb = marm["rerank_backend"]
+    got = rb.get("candidates")
+    assert type(got) is int, (
+        f"expected int for candidates, got {type(got).__name__}: {got!r} in {rb}"
+    )
+    assert got == value, f"manifest candidates mismatch: got={got!r} want={value!r} rb={rb}"
+    assert_manifest_rb(
+        rb,
+        {
+            "endpoint": s.url(),
+            "backend": "llama.cpp",
+            "model": DEFAULT_MODEL,
+            "timeout_seconds": 5.0,
+            "batch_size": 20,
+            "candidates": value,
+        },
+    )
+    assert s.log == [], f"expected zero HTTP requests on empty bank, got {s.log}"
+
+
 # ==========================================================================
 # 3. Ordering, batching, empty head (via public CLI)
 # ==========================================================================
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason=(
-        "HOLD-1 / eval-tool-v1 §2 + rerank-http-v1 §1: 854d184e rejects 5-key contract "
-        "rerank_backend without undocumented 'candidates'"
-    ),
-)
 def test_cli_k_smaller_than_head_sorts_before_truncating(tmp_path, stub):
     """rerank-http-v1.md §4.2: cutting to k happens after sorting the entire head."""
     s = stub(jina_by_tag({"DOC4": 0.9, "DOC3": 0.8}))
@@ -1105,14 +1185,66 @@ def test_cli_k_smaller_than_head_sorts_before_truncating(tmp_path, stub):
     assert rows[("rr", b["qids"][0])] == 1
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason=(
-        "HOLD-1 / eval-tool-v1 §2 + rerank-http-v1 §1: 854d184e rejects 5-key contract "
-        "rerank_backend without undocumented 'candidates'"
-    ),
-)
+def test_candidates_head_bound_and_tail_conservation(tmp_path, stub):
+    """eval-tool-v1.md §2 + rerank-http-v1.md §4.2, §4.4, §7.3, §7.10:
+    candidates=4 on a 7-doc bank sends only DOC0..DOC3 (zero mem:doc- IDs) to
+    the stub, reorders the 4-doc head under --k 1/3/4, and conserves tail DOC4
+    at rank 5 under --k 5."""
+    scores = {
+        "DOC0": 0.1,
+        "DOC1": 0.5,
+        "DOC2": 0.7,
+        "DOC3": 0.9,
+        "DOC4": 1.0,
+        "DOC5": 1.0,
+        "DOC6": 1.0,
+    }
+    s = stub(jina_by_tag(scores, reverse=True))
+    b = ranked_bank(tmp_path / "bank", 7, gold_indices=[3, 2, 1, 0, 4])
+    arms = [arm("base", rerank=False), rr_arm("rr", s.url(), candidates=4)]
+    expected_hits = {
+        1: {"base": [0, 0, 0, 1, 0], "rr": [1, 0, 0, 0, 0]},
+        3: {"base": [0, 1, 1, 1, 0], "rr": [1, 1, 1, 0, 0]},
+        4: {"base": [1, 1, 1, 1, 0], "rr": [1, 1, 1, 1, 0]},
+        5: {"base": [1, 1, 1, 1, 1], "rr": [1, 1, 1, 1, 1]},
+    }
+    seen_so_far = 0
+    for k, want in expected_hits.items():
+        proc, out = run_cli(tmp_path, b["root"], arms, out=f"k{k}", extra=["--k", str(k)])
+        assert proc.returncode == 0, (
+            f"k={k}: rc={proc.returncode} stderr={proc.stderr!r} stdout={proc.stdout[:300]!r}"
+        )
+        new_reqs = s.log[seen_so_far:]
+        seen_so_far = len(s.log)
+        assert len(new_reqs) == len(b["qids"]), (
+            f"k={k}: expected {len(b['qids'])} stub requests, got {len(new_reqs)}: {new_reqs}"
+        )
+        for idx, req in enumerate(new_reqs):
+            docs = req["body"]["documents"]
+            tags = [d.split()[0] for d in docs]
+            assert len(docs) == 4, f"k={k} req={idx}: len(docs)={len(docs)} docs={docs}"
+            assert req["body"]["top_n"] == 4, f"k={k} req={idx}: body={req['body']}"
+            assert tags == ["DOC0", "DOC1", "DOC2", "DOC3"], (
+                f"k={k} req={idx}: expected DOC0..DOC3, got {tags}"
+            )
+            assert all("mem:doc-" not in d for d in docs), (
+                f"k={k} req={idx}: document ID leaked in docs={docs}"
+            )
+        manifest = json.loads((out / "manifest.json").read_text())
+        marm = {a["name"]: a for a in manifest["arms"]}["rr"]
+        rb = marm["rerank_backend"]
+        assert type(rb.get("candidates")) is int and rb.get("candidates") == 4, (
+            f"k={k}: unexpected manifest candidates in {rb}"
+        )
+        hits = {(r["arm"], r["id"]): r["hit_at_10"] for r in sb.read_jsonl(out / "items.jsonl")}
+        for arm_name, want_list in want.items():
+            got_list = [hits[(arm_name, qid)] for qid in b["qids"]]
+            assert got_list == want_list, (
+                f"k={k} arm={arm_name}: got={got_list} want={want_list} "
+                f"qids={b['qids']} hits={hits}"
+            )
+
+
 @pytest.mark.parametrize("backend", ["llama.cpp", "tei"])
 def test_out_of_order_rows_mapped_by_index(tmp_path, stub, backend):
     """rerank-http-v1.md §2.2, §2.3, §4.1, §7.3: reversed response rows map by
@@ -1138,14 +1270,6 @@ def test_out_of_order_rows_mapped_by_index(tmp_path, stub, backend):
     assert rows[("rr", b["qids"][0])] == 1
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason=(
-        "HOLD-1 / eval-tool-v1 §2 + rerank-http-v1 §1: 854d184e rejects 5-key contract "
-        "rerank_backend without undocumented 'candidates'"
-    ),
-)
 @pytest.mark.parametrize("batch_size", [2, 4, 20])
 def test_ties_are_stable_within_and_across_batches(tmp_path, stub, batch_size):
     """rerank-http-v1.md §4.2, §5.5, §7.4, §7.9: equal scores keep original
@@ -1167,14 +1291,6 @@ def test_ties_are_stable_within_and_across_batches(tmp_path, stub, batch_size):
     assert h2[("rr", b["qids"][1])] == 1, (batch_size, "DOC3 not rank 2")
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason=(
-        "HOLD-1 / eval-tool-v1 §2 + rerank-http-v1 §1: 854d184e rejects 5-key contract "
-        "rerank_backend without undocumented 'candidates'"
-    ),
-)
 def test_all_equal_scores_keep_order_and_do_not_filter(tmp_path, stub):
     """rerank-http-v1.md §4.2, §4.3: equal 0.0 scores preserve original order
     and never act as a threshold to drop candidates."""
@@ -1195,14 +1311,6 @@ def test_all_equal_scores_keep_order_and_do_not_filter(tmp_path, stub):
     assert h5[("rr", b["qids"][1])] == 1
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason=(
-        "HOLD-1 / eval-tool-v1 §2 + rerank-http-v1 §1: 854d184e rejects 5-key contract "
-        "rerank_backend without undocumented 'candidates'"
-    ),
-)
 @pytest.mark.parametrize("backend", ["llama.cpp", "tei"])
 def test_batching_local_indices_and_top_n(tmp_path, stub, backend):
     """rerank-http-v1.md §2.1.1, §2.1.4, §5.2, §5.3: consecutive batches of
@@ -1235,14 +1343,6 @@ def test_batching_local_indices_and_top_n(tmp_path, stub, backend):
     assert rows[("rr", b["qids"][0])] == 1
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason=(
-        "HOLD-1 / eval-tool-v1 §2 + rerank-http-v1 §1: 854d184e rejects 5-key contract "
-        "rerank_backend without undocumented 'candidates'"
-    ),
-)
 def test_default_batch_size_20(tmp_path, stub):
     """rerank-http-v1.md §5.1, §7.9: omitting batch_size defaults to 20
     (20 docs go in one batch [20] with manifest batch_size=20, while
@@ -1287,14 +1387,6 @@ def test_default_batch_size_20(tmp_path, stub):
     assert rows[("rr19", dev[0])] == 1
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason=(
-        "HOLD-1 / eval-tool-v1 §2 + rerank-http-v1 §1: 854d184e rejects 5-key contract "
-        "rerank_backend without undocumented 'candidates'"
-    ),
-)
 def test_empty_head_zero_requests(tmp_path, stub):
     """rerank-http-v1.md §2.1.3, §4.5, §7.1: empty candidate head sends zero requests."""
     s = stub(jina_by_tag({}))
@@ -1427,14 +1519,6 @@ INVALID_CASES = [("llama.cpp", n, f) for n, f in JINA_INVALID] + [
 ]
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason=(
-        "HOLD-1 / eval-tool-v1 §2 + rerank-http-v1 §1: 854d184e rejects 5-key contract "
-        "rerank_backend without undocumented 'candidates'"
-    ),
-)
 @pytest.mark.parametrize(
     "backend,label,make", INVALID_CASES, ids=[f"{b}-{n}" for b, n, _ in INVALID_CASES]
 )
@@ -1476,14 +1560,6 @@ TRANSPORT_CASES = [
 ]
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason=(
-        "HOLD-1 / eval-tool-v1 §2 + rerank-http-v1 §1: 854d184e rejects 5-key contract "
-        "rerank_backend without undocumented 'candidates'"
-    ),
-)
 @pytest.mark.parametrize("label,reply", TRANSPORT_CASES, ids=[c[0] for c in TRANSPORT_CASES])
 def test_transport_and_non200_is_reranker_error_original_order(tmp_path, stub, label, reply):
     """rerank-http-v1.md §3.1.1 (200-only), §3.2, §7.6: non-200 HTTP (incl.
@@ -1508,14 +1584,6 @@ def test_transport_and_non200_is_reranker_error_original_order(tmp_path, stub, l
     assert "reranker_invalid" not in diag, (label, arm_summary)
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason=(
-        "HOLD-1 / eval-tool-v1 §2 + rerank-http-v1 §1: 854d184e rejects 5-key contract "
-        "rerank_backend without undocumented 'candidates'"
-    ),
-)
 def test_connection_refused_is_reranker_error(tmp_path):
     """rerank-http-v1.md §3.2, §7.6: connection failure -> reranker_error, original order."""
     b = pair_bank(tmp_path / "bank")
@@ -1537,14 +1605,6 @@ def test_connection_refused_is_reranker_error(tmp_path):
     assert "reranker_invalid" not in diag, arm_summary
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason=(
-        "HOLD-1 / eval-tool-v1 §2 + rerank-http-v1 §1: 854d184e rejects 5-key contract "
-        "rerank_backend without undocumented 'candidates'"
-    ),
-)
 def test_timeout_is_reranker_error_and_bounded(tmp_path, stub):
     """rerank-http-v1.md §2.1.3, §3.2, §7.6: timeout -> reranker_error,
     original order, and timeout_seconds is honoured."""
@@ -1573,14 +1633,6 @@ def test_timeout_is_reranker_error_and_bounded(tmp_path, stub):
     assert "reranker_invalid" not in diag, arm_summary
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason=(
-        "HOLD-1 / eval-tool-v1 §2 + rerank-http-v1 §1: 854d184e rejects 5-key contract "
-        "rerank_backend without undocumented 'candidates'"
-    ),
-)
 @pytest.mark.parametrize("bad", ["invalid", "error"])
 @pytest.mark.parametrize("failing_batch", [0, 1, 2])
 def test_partial_batch_failure_applies_nothing(tmp_path, stub, bad, failing_batch):
@@ -1624,14 +1676,6 @@ def test_partial_batch_failure_applies_nothing(tmp_path, stub, bad, failing_batc
     assert want_code in diag and other_code not in diag, arm_summary
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason=(
-        "HOLD-1 / eval-tool-v1 §2 + rerank-http-v1 §1: 854d184e rejects 5-key contract "
-        "rerank_backend without undocumented 'candidates'"
-    ),
-)
 @pytest.mark.parametrize("status", [301, 302, 307, 308])
 def test_redirect_not_followed(tmp_path, stub, status):
     """rerank-http-v1.md §3.2, §6.5: 3xx redirects are reranker_error,
@@ -1656,14 +1700,6 @@ def test_redirect_not_followed(tmp_path, stub, status):
     assert "reranker_error" in diag and "reranker_invalid" not in diag, arm_summary
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason=(
-        "HOLD-1 / eval-tool-v1 §2 + rerank-http-v1 §1: 854d184e rejects 5-key contract "
-        "rerank_backend without undocumented 'candidates'"
-    ),
-)
 def test_errors_carry_no_text(tmp_path, stub):
     """rerank-http-v1.md §6.1-§6.3, §7.8: failures record only fixed short codes,
     never query text, document text, or HTTP response bodies."""
@@ -1719,14 +1755,6 @@ def test_errors_carry_no_text(tmp_path, stub):
 # ==========================================================================
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason=(
-        "HOLD-1 / eval-tool-v1 §2 + rerank-http-v1 §1: 854d184e rejects 5-key contract "
-        "rerank_backend without undocumented 'candidates'"
-    ),
-)
 @pytest.mark.parametrize("backend", ["lexical", "kernel"])
 def test_cli_rerank_changes_hits(tmp_path, stub, backend):
     """rerank-http-v1.md §7.10: with k=1 the base arm misses and the rerank arm
@@ -1784,14 +1812,6 @@ def test_cli_items_jsonl_key_whitelist(tmp_path, stub):
         assert set(r.keys()) == CONTRACT_ITEM_KEYS, r
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason=(
-        "HOLD-1 / eval-tool-v1 §2 + rerank-http-v1 §1: 854d184e rejects 5-key contract "
-        "rerank_backend without undocumented 'candidates'"
-    ),
-)
 def test_cli_outputs_counts_manifest_privacy_and_held_out(tmp_path, stub):
     """eval-tool-v1.md §2, §5, §7; rerank-http-v1.md §1, §5.1, §6: observable
     fixed short codes via structure-agnostic summary scan, contract-derived
@@ -1866,6 +1886,7 @@ def test_cli_outputs_counts_manifest_privacy_and_held_out(tmp_path, stub):
             "model": DEFAULT_MODEL,
             "timeout_seconds": 5.0,
             "batch_size": 20,
+            "candidates": 20,
         },
         "bad": {
             "endpoint": bad.url(),
@@ -1873,6 +1894,7 @@ def test_cli_outputs_counts_manifest_privacy_and_held_out(tmp_path, stub):
             "model": DEFAULT_MODEL,
             "timeout_seconds": 5.0,
             "batch_size": 20,
+            "candidates": 20,
         },
         "err": {
             "endpoint": err.url(),
@@ -1880,6 +1902,7 @@ def test_cli_outputs_counts_manifest_privacy_and_held_out(tmp_path, stub):
             "model": DEFAULT_MODEL,
             "timeout_seconds": 5.0,
             "batch_size": 20,
+            "candidates": 20,
         },
         "slow": {
             "endpoint": slow.url(),
@@ -1887,6 +1910,7 @@ def test_cli_outputs_counts_manifest_privacy_and_held_out(tmp_path, stub):
             "model": DEFAULT_MODEL,
             "timeout_seconds": 0.2,
             "batch_size": 20,
+            "candidates": 20,
         },
         "tei": {
             "endpoint": tei_good.url("/rerank"),
@@ -1894,6 +1918,7 @@ def test_cli_outputs_counts_manifest_privacy_and_held_out(tmp_path, stub):
             "model": DEFAULT_MODEL,
             "timeout_seconds": 5.0,
             "batch_size": 20,
+            "candidates": 20,
         },
     }
     marms = {a["name"]: a for a in manifest["arms"]}
@@ -1924,14 +1949,6 @@ def test_cli_outputs_counts_manifest_privacy_and_held_out(tmp_path, stub):
         assert sent == dev_queries, sent
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason=(
-        "HOLD-1 / eval-tool-v1 §2 + rerank-http-v1 §1: 854d184e rejects 5-key contract "
-        "rerank_backend without undocumented 'candidates'"
-    ),
-)
 def test_cli_held_out_split_positive_control(tmp_path, stub):
     """eval-tool-v1.md §7: explicit --split held-out runs only the held-out query."""
     s = stub(jina_keyword("teapot"))
@@ -1947,14 +1964,6 @@ def test_cli_held_out_split_positive_control(tmp_path, stub):
     assert {r["body"]["query"] for r in s.log} == ho_queries, [r["body"]["query"] for r in s.log]
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason=(
-        "HOLD-1 / eval-tool-v1 §2 + rerank-http-v1 §1: 854d184e rejects 5-key contract "
-        "rerank_backend without undocumented 'candidates'"
-    ),
-)
 def test_cli_proxy_env_not_used(tmp_path, stub):
     """rerank-http-v1.md: subprocess proxy vars pointing at a second loopback
     stub receive zero requests while the rerank endpoint is hit directly."""
@@ -1987,14 +1996,6 @@ def test_cli_proxy_env_not_used(tmp_path, stub):
         assert rows[("base", qid)] == 0 and rows[("rr", qid)] == 1, (qid, rows)
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason=(
-        "HOLD-1 / eval-tool-v1 §2 + rerank-http-v1 §1: 854d184e rejects 5-key contract "
-        "rerank_backend without undocumented 'candidates'"
-    ),
-)
 def test_cli_same_config_twice_same_manifest_and_summary(tmp_path, stub):
     """eval-tool-v1.md §5: same config run twice -> identical manifest;
     summary equal except timing."""
