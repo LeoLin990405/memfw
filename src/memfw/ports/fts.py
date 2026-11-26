@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import sqlite3
 import unicodedata
+from collections.abc import Callable
+from typing import TypeVar
 
 _MAX_EXPR_DEPTH = 32
 _EXPR_WS = frozenset({" ", "\t", "\r", "\n"})
@@ -203,7 +205,10 @@ def is_fts_syntax_error(exc: BaseException) -> bool:
     return any(piece in text for piece in _QUERY_REJECTED)
 
 
-def run_fts_match(query: str, execute):
+_ResultT = TypeVar("_ResultT")
+
+
+def run_fts_match(query: str, execute: Callable[[str], _ResultT]) -> _ResultT | None:
     """Run ``execute(query)`` once. Sanitize and run once more only on a syntax error.
 
     ``execute`` binds ``query`` into one FTS ``MATCH`` statement and returns the

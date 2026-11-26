@@ -23,11 +23,11 @@ import re
 import sqlite3
 import sys
 import unicodedata
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from types import ModuleType
-from typing import Any
+from typing import Any, Protocol
 from urllib.parse import quote
 
 import yaml
@@ -778,7 +778,16 @@ def _search_batch(
         return list(cursor.fetchall())
 
 
-def _fts_cursor(connection: sqlite3.Connection, sql: str, match: str, bind):
+class _FtsRowsCursor(Protocol):
+    def fetchall(self) -> list[sqlite3.Row]: ...
+
+
+def _fts_cursor(
+    connection: sqlite3.Connection,
+    sql: str,
+    match: str,
+    bind: Callable[[str], Sequence[object]],
+) -> _FtsRowsCursor:
     """Run one FTS statement. A standalone copy has no ``memfw`` and executes once."""
 
     try:
