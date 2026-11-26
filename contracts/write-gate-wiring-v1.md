@@ -159,6 +159,8 @@
 
 - **Option A（唯一允许方案）—— 固定公钥环 `runtime.review.allowed_signers` + OpenSSH 分离签名（`ssh-keygen -Y verify`）绑定硬件/用户存在密钥（Secure Enclave / Touch ID SSH Agent / FIDO2 `ed25519-sk` YubiKey / 人类独立终端口令密钥）**：
   1. **公钥信任根仅由人工配置在 `<vault>/vault.yaml` 的 `runtime.review.allowed_signers`（拒绝 CLI/环境变量覆盖，拒绝经由 symlink 或父目录 symlink 解析，拒绝位于 `_candidates/` 内）**；
+     - 父目录范围（Leo 2026-11-25, 070-N08）：「父目录」指 `allowed_signers` 实际路径上的每一级，包括 vault 根及其祖先；vault 根本身是符号链接也照样拒绝（须改用真实路径）。唯一豁免是 macOS 上 `/var`、`/tmp`、`/etc` 这三个指向 `/private/...` 的顶层系统别名，其他符号链接一律拒绝。
+     - 被拒的覆盖来源（Leo 2026-11-25, 070-N44）：全部 `MEMFW_*` / `FLEET_MEMORY_*` 环境变量，以及 CLI 的 `--allowed-signers` 一类参数，都不能覆盖或替换 `vault.yaml` 中的 `runtime.review.allowed_signers`；信任根只认 `vault.yaml`。
   2. 私钥不以无保护明文文件形式暴露给 agent（例如存放在 Apple Secure Enclave / Secretive / 1Password Touch ID SSH Agent / FIDO2 安全密钥中，签名动作由 macOS WindowServer 生物识别弹窗或物理触摸确认，同 UID 后台 agent 子进程既拿不到私钥字节，也无法绕过生物识别/物理触摸弹窗代签）；
   3. 待签审批票据格式 `candidate-approval-ticket/1` 为确定性规范化 JSON：
      `{"action":..., "candidates":[{"candidate_id":...,"content_hash":...,"relative_path":...},...], "decision_id":..., "reviewer":..., "schema":"candidate-approval-ticket/1", "vault_key":...}`（由 `memfw candidates-review --action prepare-ticket` 输出给人类终端签名）；
@@ -166,6 +168,7 @@
 
 #### 已确认 Fail-Closed 边界（Leo 2026-11-22 拍板）
 1. 环境变量存在 `MEMFW_ACTOR != "human"`、`FLEET_MEMORY_ACTOR != "human"`、或任意 `MEMFW_APP` / `FLEET_MEMORY_APP` 非空值时：**一律 fail-closed 退出码 `2`（原因 `request_identity_override`）**；
+   - 空值算存在（Leo 2026-11-25, 070-N09）：`MEMFW_ACTOR` / `FLEET_MEMORY_ACTOR` 的条件是「存在」，不是「非空」。变量已设置但值为空字符串（如 `MEMFW_ACTOR=""`）或其他任何不等于 `"human"` 的值，同样 fail-closed 退出码 `2`（`request_identity_override`）；只有变量未设置才不触发本条。`MEMFW_APP` / `FLEET_MEMORY_APP` 仍按「非空」判断。
 2. 当 `vault.yaml` 配有 `runtime.review.allowed_signers` 时：`--approval-sig` 为**强制必填**，仅验证 `ssh-keygen -Y verify` 通过且 `--reviewer` 匹配票据与 signer principal 的签名票据（绝不退化回仅凭 `--confirm-human`）；
 3. 当 `vault.yaml` 未配置 `runtime.review.allowed_signers` 时：**禁掉交互 TTY 后备，任何非只读审批动作（`approve` / `reject`）一律 fail-closed 退出码 `2`（原因码 `allowed_signers_not_configured`）**——即使处于真实 TTY 或伪终端（`pty.openpty()`）也不例外，绝不退化回仅凭 OS 用户名或交互挑战码。
 
@@ -209,6 +212,7 @@
   - `audit_signer_key_isolation(vault, *, candidate_key_paths=None, ssh_dir=None, check_ssh_agent=False) -> dict[str, Any]`：
     - **纯只读、非阻塞、零秘密回显**：全程通过 `O_NOFOLLOW` 与 `stat`/`fstat` 检查路径与权限，不跟随危险符号链接；探测候选私钥文件时**仅读取前 512 字节**以识别 PEM `ENCRYPTED` 标记或 OpenSSH `ciphername == "none"` 明文头；当 `check_ssh_agent=True` 时限时非阻塞调用 `ssh-add -L` 比对暴露密钥；**绝不输出、返回或记录任何私钥字节**；
     - 返回 `signer-isolation-audit/1` 结构化字典（含 `schema`、`ok`、`warnings` 等字段；`warnings` 为空时 `ok == True`，存在任意告警时 `ok == False`）。
+    - 信任根经符号链接（Leo 2026-11-25, 070-N07）：已配置的 `allowed_signers` 文件本身或其路径上任一级父目录经由符号链接（范围同 §4.5 Option A 第 1 条）时，本函数抛 `ValueError` fail-closed，不返回 `ok == False` 的字典（8 个告警码里没有对应项）；与 CLI 的 fail-closed 退出码 `2` 对应。
 - **CLI 只读诊断命令**：
   - `memfw candidates-review -r <vault> --action check-signer-isolation`：执行 `audit_signer_key_isolation(..., check_ssh_agent=True)` 并向 `stdout` 输出 `signer-isolation-audit/1` JSON；正常完成审计（包括未配置 `allowed_signers` / 无 `vault.yaml` 返回 `allowed_signers_not_configured`，无论 `ok == true` 或检出 `ok == false` 告警发现）均以 `0` 退出；若存在 `vault.yaml` 但不可读/为符号链接/非常规文件/解析失败，或已配置的 `allowed_signers` 文件本身缺失、不可读、为符号链接或非常规文件，则 fail-closed 并以 `2` 退出；
   - 该只读诊断动作**不受 `MEMFW_ACTOR` / `FLEET_MEMORY_ACTOR` / `MEMFW_APP` / `FLEET_MEMORY_APP` 或 `--confirm-human` 拦截**，以便直接在真实 agent 宿主进程环境下运行隔离自检。
@@ -224,6 +228,7 @@
   6. `signer_private_key_readable_by_process`：当前进程可直接读取候选签名者私钥文件。
   7. `signer_private_key_overly_permissive`：可读私钥文件或其所在 `.ssh` 目录权限过宽（`mode & 0o077 != 0`）。
   8. `signer_key_exposed_in_ssh_agent`：当前 `SSH_AUTH_SOCK`（经限时 `ssh-add -L`）暴露了与信任公钥环匹配的软件私钥或可静默代签密钥。
+- 码 5 与码 6 不互斥（Leo 2026-11-25, 070-N44）：同一个可读的未加密私钥文件可以同时报 `signer_unencrypted_private_key_readable`（5）和 `signer_private_key_readable_by_process`（6）。
 
 ---
 

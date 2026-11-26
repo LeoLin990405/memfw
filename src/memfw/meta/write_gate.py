@@ -161,6 +161,47 @@ class WriteValidationError(ValueError):
     """Raised when a write request violates structural or path-safety constraints."""
 
 
+# memory-write-v1 §2.2 (Leo 2026-11-25, 070-N36): key names an agent may not
+# declare through ``extra``; the server or downstream readers own them.
+# Keys are normalised like the ``_RESERVED_EXTRA_KEYS`` check above
+# (str() -> strip() -> casefold()) before whole-name / prefix comparison.
+# Zero-width / other Unicode look-alike variants are not folded (not required).
+_CONTRACT_RESERVED_EXTRA_NAMES: Final[frozenset[str]] = frozenset(
+    {
+        "privacy",
+        "privacy_class",
+        "sensitivity",
+        "sensitivity_class",
+        "authority",
+        "actor",
+        "human_decision",
+        "status",
+        "lifecycle",
+        "entry_path",
+        "created_at",
+        "recorded_at",
+    }
+)
+_CONTRACT_RESERVED_EXTRA_PREFIXES: Final[tuple[str, ...]] = ("source_", "lint_", "quarantine")
+
+
+def _reject_reserved_extra_keys(extra: Any) -> None:
+    """Reject ``extra`` that is not a mapping or carries a contract-reserved key."""
+
+    if extra is None:
+        return
+    if not isinstance(extra, Mapping):
+        raise WriteValidationError("extra must be a mapping")
+    for key in extra:
+        folded = str(key).strip().casefold()
+        if folded in _CONTRACT_RESERVED_EXTRA_NAMES or folded.startswith(
+            _CONTRACT_RESERVED_EXTRA_PREFIXES
+        ):
+            raise WriteValidationError(
+                f"extra key {str(key)!r} is reserved for server-managed fields"
+            )
+
+
 class _SingleLine(str):
     """String tagged for single-line double-quoted YAML scalar rendering."""
 
@@ -425,10 +466,29 @@ def _str_tuple(value: Any, *, field_name: str) -> tuple[str, ...]:
     return tuple(items)
 
 
+def _optional_str_field(value: Any, *, field_name: str) -> str | None:
+    """memory-write-v1 §2.2: ``str | None`` fields reject every other type (no coercion)."""
+
+    if value is None or isinstance(value, str):
+        return value
+    raise WriteValidationError(f"{field_name} must be a string or null")
+
+
+def _validate_request_field_types(request: WriteRequest) -> None:
+    """Type-check identity/routing fields that later code calls string methods on."""
+
+    if not isinstance(request.tenant, str):
+        raise WriteValidationError("tenant must be a string")
+    for name in ("proposal_id", "source_session", "source_path"):
+        _optional_str_field(getattr(request, name), field_name=name)
+
+
 def coerce_write_request(raw: WriteRequest | Mapping[str, Any]) -> WriteRequest:
     """Convert a mapping or ``WriteRequest`` into a validated ``WriteRequest``."""
 
     if isinstance(raw, WriteRequest):
+        _validate_request_field_types(raw)
+        _reject_reserved_extra_keys(raw.extra)
         return raw
     if not isinstance(raw, Mapping):
         raise WriteValidationError("write request must be a WriteRequest or mapping")
@@ -451,6 +511,13 @@ def coerce_write_request(raw: WriteRequest | Mapping[str, Any]) -> WriteRequest:
     raw_extra = raw.get("extra")
     if raw_extra is not None and not isinstance(raw_extra, Mapping):
         raise WriteValidationError("extra must be a mapping")
+    _reject_reserved_extra_keys(raw_extra)
+    # memory-write-v1 §2.2 types ``tenant: str = ""``: only a missing key takes
+    # the default; an explicit null is a non-string and is rejected, matching
+    # the WriteRequest object entry (_validate_request_field_types).
+    raw_tenant = raw.get("tenant", "")
+    if not isinstance(raw_tenant, str):
+        raise WriteValidationError("tenant must be a string")
     return WriteRequest(
         entry_path=entry_path,
         content=content,
@@ -468,9 +535,9 @@ def coerce_write_request(raw: WriteRequest | Mapping[str, Any]) -> WriteRequest:
         related=_str_tuple(raw.get("related"), field_name="related"),
         kh_refs=_str_tuple(raw.get("kh_refs"), field_name="kh_refs"),
         links=tuple(links_list),
-        tenant=str(raw.get("tenant") or ""),
+        tenant=raw_tenant,
         valid_to=raw.get("valid_to"),
-        proposal_id=raw.get("proposal_id"),
+        proposal_id=_optional_str_field(raw.get("proposal_id"), field_name="proposal_id"),
         target_ids=_str_tuple(raw.get("target_ids"), field_name="target_ids"),
         operation=raw.get("operation"),
         source=raw.get("source"),
@@ -480,8 +547,8 @@ def coerce_write_request(raw: WriteRequest | Mapping[str, Any]) -> WriteRequest:
         actor=raw.get("actor"),
         human_decision=raw.get("human_decision"),
         source_app=raw.get("source_app"),
-        source_session=raw.get("source_session"),
-        source_path=raw.get("source_path"),
+        source_session=_optional_str_field(raw.get("source_session"), field_name="source_session"),
+        source_path=_optional_str_field(raw.get("source_path"), field_name="source_path"),
         test_mode=raw.get("test_mode"),
         created_at=raw.get("created_at"),
         extra=dict(raw_extra or {}),

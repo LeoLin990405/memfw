@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import re
 import sqlite3
 from collections.abc import Iterable, Iterator, Mapping, Sequence
@@ -37,6 +38,8 @@ from .base import (
 )
 
 PARSER_VERSION = "1"
+
+logger = logging.getLogger(__name__)
 
 AGENT = "typeless"
 DEFAULT_ROOTS: tuple[str, ...] = (
@@ -111,29 +114,208 @@ def _is_truthy(value: Any) -> bool:
 
 
 def _is_encrypted_mapping(mapping: Mapping[str, Any]) -> bool:
+    """Return True for an encrypted envelope (typeless-ingest-v1 §4.2, 070-N18).
+
+    ``_encrypted``/``encrypted`` set to ``True``, or the mere presence of either
+    ``_key`` or ``_data`` (any value), marks the whole object as an envelope.
+    """
+
     if mapping.get("_encrypted") is True or mapping.get("encrypted") is True:
         return True
-    return bool(mapping.get("_key")) and bool(mapping.get("_data"))
+    return "_key" in mapping or "_data" in mapping
+
+
+# Envelope scan limits (typeless-ingest-v1 §4.2 "解码层数", Leo 2026-11-26, 070-N18).
+# Exceeding any of them fails closed: the whole ``audio_context`` is ignored (no cwd,
+# project or summary) and ``AUDIO_CONTEXT_TOO_DEEP`` is logged at DEBUG on this
+# module's logger (``record.reason``; ``record.limit`` names the limit hit).
+AUDIO_CONTEXT_TOO_DEEP = "audio_context_too_deep"
+# A top-level audio_context that starts with ``"``, ``{`` or ``[`` (after a BOM) but
+# does not parse is ignored as a whole and logged with this code (fix070r3 I2).
+AUDIO_CONTEXT_UNPARSABLE = "audio_context_unparsable"
+_MAX_ENVELOPE_DECODE_DEPTH = 64  # JSON decodes along one path, counted from raw text
+_MAX_ENVELOPE_SCAN_ITEMS = 262_144  # total items ever pushed on the worklist
+# Bracket nesting cap per JSON text, checked before every ``json.loads`` (fix070r3,
+# cross-version). It is NOT the contract's 64 *encoding* layers (how many times a
+# string was JSON-encoded); it caps ``{``/``[`` nesting inside one JSON text. Why
+# 512: CPython's json scanner and our recursive ``_strip_encrypted``/``render`` hit
+# RecursionError near the default limit of 1000 at interpreter-dependent depths
+# (3.11 fails between ~950 and 5000, 3.14 later), so behaviour differed by version.
+# A fixed 512 sits well below both, keeps the review's 257-level plaintext, and
+# makes the outcome the same everywhere: <= 512 kept, > 512 dropped as
+# ``audio_context_too_deep`` / ``limit=nest_depth``. ``RecursionError`` stays as a
+# backstop (``limit=recursion``) for a lowered ``sys.getrecursionlimit()``.
+_MAX_JSON_BRACKET_DEPTH = 512
+_ENVELOPE_WORK_FACTOR = 16  # decoded chars <= factor * input length + slack
+_ENVELOPE_WORK_SLACK = 4_096
+
+
+class _DecodeLimitExceeded(Exception):
+    """Internal: an envelope scan hit a hard limit (``limit`` names which)."""
+
+    def __init__(self, limit: str) -> None:
+        super().__init__(limit)
+        self.limit = limit
+
+
+def _log_too_deep(limit: str, field: str, reason: str = AUDIO_CONTEXT_TOO_DEEP) -> None:
+    logger.debug(
+        "%s: %s in %s; dropped",
+        reason,
+        limit,
+        field,
+        extra={"reason": reason, "limit": limit, "field": field},
+    )
+
+
+_BOM = "\ufeff"
+_JSON_START = ("{", "[", '"')
+# An envelope key written as a JSON object key, at any escaping level
+# (``"_key":``, ``\\"_key\\":``, ``\\u0022_key\\u0022:`` ...). Used only on
+# JSON-looking strings that fail to parse, so an unterminated or truncated envelope
+# can never be kept as plain text (fix070r3 I2).
+_ENVELOPE_KEY_TEXT = re.compile(
+    r'(?:\\*"|\\+u0022)(?:_key|_data|_encrypted|encrypted)(?:\\*"|\\+u0022)\s*:'
+)
+
+
+_JSON_STRING_LITERAL = re.compile(r'"(?:[^"\\]|\\.)*"?', re.S)
+_NON_BRACKET = re.compile(r"[^\[\]{}]+")
+
+
+def _bracket_depth(text: str) -> int:
+    """Max ``{``/``[`` nesting of ``text`` outside string literals (no recursion)."""
+
+    brackets = _NON_BRACKET.sub("", _JSON_STRING_LITERAL.sub("", text))
+    depth = deepest = 0
+    for ch in brackets:
+        if ch in "[{":
+            depth += 1
+            if depth > deepest:
+                deepest = depth
+        elif depth:
+            depth -= 1
+    return deepest
+
+
+def _check_bracket_depth(text: str) -> None:
+    if text[:1] in "[{" and _bracket_depth(text) > _MAX_JSON_BRACKET_DEPTH:
+        raise _DecodeLimitExceeded("nest_depth")
+
+
+def _strip_text(text: str) -> str:
+    """Strip whitespace and any leading BOMs (fix070r3 nit)."""
+
+    out = text.strip()
+    while out.startswith(_BOM):
+        out = out[len(_BOM):].strip()
+    return out
+
+
+def _contains_envelope(value: Any, decodes: int = 0) -> bool:
+    """Return True when ``value`` holds an encrypted envelope anywhere (070-N18).
+
+    Walks dicts and lists and decodes every string that parses as JSON (object,
+    array, or a re-encoded string) with an explicit worklist; there is no fixed
+    "depth means encrypted" rule, so legitimate plaintext encoded five, six or
+    eight times is kept (fix070r3 C2), and an envelope is found at any depth.
+
+    Termination (strictly shrinking). Only strings are ever decoded. Let L be the
+    length of a stripped string ``t`` that ``json.loads`` accepts:
+    * ``t`` is a JSON string literal: it has two delimiting quotes, every escape
+      (``\\x`` 2 chars, ``\\uXXXX`` 6 chars, a surrogate pair 12 chars) yields at
+      most 2 code points from >= 2 source chars, and plain chars map 1:1, so the
+      decoded string has length <= L - 2. It can never equal ``t``.
+    * ``t`` is an object/array: every string inside (values *and* keys, both are
+      scanned, fix070r3 I3) is a disjoint substring of ``t`` that is itself a
+      string literal (so <= its own length - 2), and the brackets are not part of
+      any of them, so the decoded strings' total length is < L.
+    Hence the total length of strings still to decode strictly decreases with each
+    decode, and the loop ends. On top of that proof the loop is also hard-bounded
+    and raises ``_DecodeLimitExceeded`` (callers fail closed and log
+    ``AUDIO_CONTEXT_TOO_DEEP``): <= ``_MAX_ENVELOPE_DECODE_DEPTH`` JSON decodes along
+    one path (``decodes`` = loads already applied by the caller to reach ``value``),
+    <= ``_MAX_ENVELOPE_SCAN_ITEMS`` worklist items, and decoded characters <=
+    ``_ENVELOPE_WORK_FACTOR`` x input length + ``_ENVELOPE_WORK_SLACK``.
+    ``RecursionError`` is mapped to the same. Every JSON text is also capped at
+    ``_MAX_JSON_BRACKET_DEPTH`` bracket nesting before it is parsed, the same cap
+    on the top-level path and inside string fields, so <= 512 levels is kept and
+    deeper is dropped on every interpreter (fix070r3 I1 + 3.11 parity).
+
+    A string that looks like JSON (``{``, ``[``, ``"`` after BOM/whitespace) but
+    does not parse is plain text, unless it carries an envelope key in JSON key
+    form (``_ENVELOPE_KEY_TEXT``); then it counts as an envelope.
+    """
+
+    if isinstance(value, str):
+        budget = _ENVELOPE_WORK_FACTOR * len(value) + _ENVELOPE_WORK_SLACK
+    else:
+        budget = _ENVELOPE_WORK_FACTOR * MAX_AUDIO_CONTEXT_INPUT_CHARS + _ENVELOPE_WORK_SLACK
+    # Worklist entries: (item, decode depth).
+    stack: list[tuple[Any, int]] = [(value, decodes)]
+    pushed = 1
+    work = 0
+    try:
+        while stack:
+            item, decodes = stack.pop()
+            if isinstance(item, (dict, list)):
+                if isinstance(item, dict):
+                    if _is_encrypted_mapping(item):
+                        return True
+                    children = [*item.keys(), *item.values()]
+                else:
+                    children = item
+                pushed += len(children)
+                if pushed > _MAX_ENVELOPE_SCAN_ITEMS:
+                    raise _DecodeLimitExceeded("scan_items")
+                stack.extend((child, decodes) for child in children)
+            elif isinstance(item, str):
+                stripped = _strip_text(item)
+                if not stripped.startswith(_JSON_START):
+                    continue
+                work += len(stripped)
+                if work > budget:
+                    raise _DecodeLimitExceeded("work_budget")
+                _check_bracket_depth(stripped)
+                try:
+                    decoded = json.loads(stripped)
+                except ValueError:
+                    if _ENVELOPE_KEY_TEXT.search(stripped):
+                        return True  # truncated/unterminated envelope text
+                    continue  # not JSON: plain text, decoding stops here
+                if decodes >= _MAX_ENVELOPE_DECODE_DEPTH:
+                    raise _DecodeLimitExceeded("decode_layers")  # this was load #65+
+                if isinstance(decoded, (dict, list, str)):
+                    pushed += 1
+                    if pushed > _MAX_ENVELOPE_SCAN_ITEMS:
+                        raise _DecodeLimitExceeded("scan_items")
+                    stack.append((decoded, decodes + 1))
+    except RecursionError:
+        raise _DecodeLimitExceeded("recursion") from None
+    return False
 
 
 def _looks_encrypted_text(text: str) -> bool:
-    stripped = text.lstrip()
-    if not stripped.startswith("{"):
-        return False
+    """Envelope check for ``refined_text``: over-limit text is dropped like an envelope."""
+
     try:
-        parsed = json.loads(stripped)
-    except (ValueError, RecursionError):
-        return False
-    return isinstance(parsed, dict) and _is_encrypted_mapping(parsed)
+        return _contains_envelope(text)
+    except _DecodeLimitExceeded as exc:
+        _log_too_deep(exc.limit, "refined_text")
+        return True
 
 
-def _strip_encrypted(value: Any) -> Any:
+def _strip_encrypted(value: Any, decodes: int = 1) -> Any:
+    """Drop envelopes and empties; ``decodes`` = JSON loads applied to reach ``value``."""
+
     if isinstance(value, dict):
         if _is_encrypted_mapping(value):
             return None
         cleaned: dict[str, Any] = {}
         for key, item in value.items():
-            sub = _strip_encrypted(item)
+            if _contains_envelope(str(key), decodes):  # envelope in a key: drop entry (I3)
+                continue
+            sub = _strip_encrypted(item, decodes)
             if sub is None:
                 continue
             if isinstance(sub, str) and not sub.strip():
@@ -145,7 +327,7 @@ def _strip_encrypted(value: Any) -> Any:
     if isinstance(value, list):
         items = []
         for item in value:
-            sub = _strip_encrypted(item)
+            sub = _strip_encrypted(item, decodes)
             if sub is None:
                 continue
             if isinstance(sub, str) and not sub.strip():
@@ -154,72 +336,122 @@ def _strip_encrypted(value: Any) -> Any:
                 continue
             items.append(sub)
         return items
+    if isinstance(value, str) and _contains_envelope(value, decodes):
+        return None
     return value
 
 
 def _parse_audio_context(raw: Any) -> tuple[str, str, str]:
     """Return ``(cwd, project, summary)`` from plaintext JSON or text ``audio_context``.
 
-    Encrypted envelopes and malformed JSON are ignored fail-closed.
+    Encrypted envelopes and malformed JSON are ignored fail-closed. Content nested
+    deeper than the scan limits (64 JSON decodes, typeless-ingest-v1 §4.2) or deep
+    enough to raise ``RecursionError`` ignores the whole ``audio_context`` and logs
+    ``AUDIO_CONTEXT_TOO_DEEP``; it never raises.
     """
 
-    text = _decode_text(raw).strip()
+    try:
+        return _parse_audio_context_unbounded(raw)
+    except _DecodeLimitExceeded as exc:
+        _log_too_deep(exc.limit, "audio_context")
+    except RecursionError:
+        _log_too_deep("recursion", "audio_context")
+    except _Unparsable as exc:
+        _log_too_deep(exc.limit, "audio_context", AUDIO_CONTEXT_UNPARSABLE)
+    return "", "", ""
+
+
+class _Unparsable(Exception):
+    """Internal: a JSON-looking top-level audio_context did not parse (I2)."""
+
+    def __init__(self, limit: str) -> None:
+        super().__init__(limit)
+        self.limit = limit
+
+
+def _parse_audio_context_unbounded(raw: Any) -> tuple[str, str, str]:
+
+    text = _strip_text(_decode_text(raw))
     if not text or text.lower() == "null":
         return "", "", ""
     if len(text) > MAX_AUDIO_CONTEXT_INPUT_CHARS:
-        if text.startswith(("{", "[")):
-            return "", "", ""
+        if text.startswith(_JSON_START):
+            raise _Unparsable("oversize")  # truncating JSON text cannot be parsed safely
         text = text[:MAX_AUDIO_CONTEXT_INPUT_CHARS]
 
-    if text.startswith(("{", "[")):
-        try:
-            parsed = json.loads(text)
-        except (ValueError, RecursionError):
+    value, decodes = _unwrap_audio_context(text)
+    if value is None:
+        return "", "", ""
+    if isinstance(value, dict):
+        if _is_encrypted_mapping(value):
             return "", "", ""
-        if isinstance(parsed, dict):
-            if _is_encrypted_mapping(parsed):
-                return "", "", ""
-            cwd = ""
-            for key in _CWD_KEYS:
-                val = parsed.get(key)
-                if isinstance(val, str) and val.strip():
-                    cwd = _truncate(val.strip(), MAX_FIELD_CHARS)
-                    break
-            project = ""
-            for key in _PROJECT_KEYS:
-                val = parsed.get(key)
-                if isinstance(val, str) and val.strip():
-                    project = _truncate(val.strip(), MAX_FIELD_CHARS)
-                    break
-            if not project and cwd and cwd.rstrip("/"):
-                project = _truncate(PurePosixPath(cwd.rstrip("/")).name, MAX_FIELD_CHARS)
-            cleaned = _strip_encrypted(parsed)
-            if not isinstance(cleaned, dict) or not cleaned:
-                return cwd, project, ""
-            summary = _collapse_ws(render(cleaned))
-            return cwd, project, _truncate(summary, MAX_AUDIO_CONTEXT_SUMMARY_CHARS)
-        if isinstance(parsed, list):
-            cleaned_list = _strip_encrypted(parsed)
-            if not isinstance(cleaned_list, list) or not cleaned_list:
-                return "", "", ""
-            summary = _collapse_ws(render(cleaned_list))
-            return "", "", _truncate(summary, MAX_AUDIO_CONTEXT_SUMMARY_CHARS)
-        if isinstance(parsed, str):
-            summary = _collapse_ws(parsed)
-            return "", "", _truncate(summary, MAX_AUDIO_CONTEXT_SUMMARY_CHARS)
-        return "", "", ""
+        cleaned = _strip_encrypted(value, decodes)
+        if not isinstance(cleaned, dict):
+            return "", "", ""
+        cwd = ""
+        for key in _CWD_KEYS:
+            val = cleaned.get(key)
+            if isinstance(val, str) and val.strip():
+                cwd = _truncate(val.strip(), MAX_FIELD_CHARS)
+                break
+        project = ""
+        for key in _PROJECT_KEYS:
+            val = cleaned.get(key)
+            if isinstance(val, str) and val.strip():
+                project = _truncate(val.strip(), MAX_FIELD_CHARS)
+                break
+        if not project and cwd and cwd.rstrip("/"):
+            project = _truncate(PurePosixPath(cwd.rstrip("/")).name, MAX_FIELD_CHARS)
+        if not cleaned:
+            return cwd, project, ""
+        summary = _collapse_ws(render(cleaned))
+        return cwd, project, _truncate(summary, MAX_AUDIO_CONTEXT_SUMMARY_CHARS)
+    if isinstance(value, list):
+        cleaned_list = _strip_encrypted(value, decodes)
+        if not isinstance(cleaned_list, list) or not cleaned_list:
+            return "", "", ""
+        summary = _collapse_ws(render(cleaned_list))
+        return "", "", _truncate(summary, MAX_AUDIO_CONTEXT_SUMMARY_CHARS)
+    if isinstance(value, str):
+        if decodes and _contains_envelope(value, decodes):
+            return "", "", ""
+        return "", "", _truncate(_collapse_ws(value), MAX_AUDIO_CONTEXT_SUMMARY_CHARS)
+    return "", "", ""
 
-    if text.startswith('"'):
+
+def _unwrap_audio_context(text: str) -> tuple[Any, int]:
+    """Peel JSON-string layers off the whole ``audio_context`` (typeless-ingest-v1 §4.2).
+
+    While the value is a string that (after whitespace/BOM) starts with ``"``, ``{``
+    or ``[`` and parses, decode it again, each time after the bracket-depth precheck.
+    Returns ``(value, decodes)``; ``value`` is None when the row must be dropped.
+    The first load failing is ``_Unparsable``; a later layer failing keeps that layer
+    as text unless it carries an envelope key (then dropped). More than
+    ``_MAX_ENVELOPE_DECODE_DEPTH`` loads raises ``decode_layers``. Strings nested in
+    field values are not unwrapped here (they render as-is, envelopes still checked).
+    """
+
+    value: Any = text
+    decodes = 0
+    while isinstance(value, str):
+        current = _strip_text(value)
+        if not current.startswith(_JSON_START):
+            return current, decodes
+        _check_bracket_depth(current)
         try:
-            decoded = json.loads(text)
-        except (ValueError, RecursionError):
-            decoded = text
-        if isinstance(decoded, str):
-            summary = _collapse_ws(decoded)
-            return "", "", _truncate(summary, MAX_AUDIO_CONTEXT_SUMMARY_CHARS)
-        return "", "", ""
-
-    return "", "", _truncate(_collapse_ws(text), MAX_AUDIO_CONTEXT_SUMMARY_CHARS)
+            decoded = json.loads(current)
+        except ValueError:
+            if decodes == 0:
+                kind = "malformed_string" if current.startswith('"') else "malformed_json"
+                raise _Unparsable(kind) from None
+            if _ENVELOPE_KEY_TEXT.search(current):
+                return None, decodes
+            return current, decodes
+        if decodes >= _MAX_ENVELOPE_DECODE_DEPTH:
+            raise _DecodeLimitExceeded("decode_layers")
+        decodes += 1
+        value = decoded
+    return value, decodes
 
 
 def _session_id_for_timestamp(timestamp: str) -> str:

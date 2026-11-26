@@ -15,7 +15,12 @@ from memfw.core.epistemic import (
     OPEN_QUESTION_TYPE,
     OpenQuestion,
 )
-from memfw.ports.meta_rule import META_RENDERER_VERSION, MetaRule, MetaRuleError
+from memfw.ports.meta_rule import (
+    META_RENDERER_VERSION,
+    MetaRule,
+    MetaRuleError,
+    clean_identity_text,
+)
 
 from .rules import ParsedRuleFile
 
@@ -31,7 +36,8 @@ def compute_meta_version(
     """Compute ``meta_version = sha256(tree_id + agent + renderer_version)`` deterministically."""
 
     clean_tree = str(tree_id or "").strip()
-    clean_agent = str(agent or "").strip().lower()
+    # §2.3/§3.4: a non-string agent is rejected like null/blank, never str()-coerced.
+    clean_agent = clean_identity_text(agent, lower=True)
     clean_renderer = str(renderer_version or "").strip()
     if not clean_tree or not clean_agent or not clean_renderer:
         raise MetaRuleError(

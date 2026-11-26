@@ -1605,7 +1605,7 @@ def test_redteam_220cebb6_residual_metadata_okf_bom_and_traversal(
     )
     assert seen_capture_kwargs
     assert seen_capture_kwargs[-1]["source"] == "model"
-    assert seen_capture_kwargs[-1]["extra"] == {"source_id": "srcid-clean"}
+    assert seen_capture_kwargs[-1]["extra"] == {"capture_source_id": "srcid-clean"}
     with pytest.raises(WriteGateRejectedError):
         cap_session.feed(
             TimedSignal(
