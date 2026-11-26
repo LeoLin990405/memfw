@@ -17,7 +17,7 @@ projections out of the vault; see the 0.4.0
 
 ## [0.7.0] — 未发布
 
-Candidate on `release/0.7.0-merge` (tested at `1a06a216`). Not merged to
+Candidate on `release/0.7.0-merge` (tested at `13692179`). Not merged to
 `main`, not tagged, and not published. The date is left blank until the
 release is cut.
 
@@ -91,6 +91,9 @@ release is cut.
   `sensitivity:` tags (case-insensitive prefix, literal class after colon)
   per `catalog-v1` §4, resolving `public`/`shared` ties to `shared`
   (`{public}` clearance rejects `shared`; `{public, shared}` admits it).
+  OKF concept exports and Dream conflict open questions map `shared` /
+  `fleet` top-level `sensitivity` fields to `memfw.privacy = "shared"` when
+  privacy is public or unset (preserving stricter explicit privacy).
   `READ_PATH_VERSION` and `readonly.REQUIRED_READ_PATH_VERSION` advance from
   `2` to `3`, while three-tier reference readers keep `shared`/`fleet`
   sensitivity fail-closed (`unknown`).
