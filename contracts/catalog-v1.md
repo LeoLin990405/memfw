@@ -209,8 +209,15 @@ files sorted by id, then `meta\t<items-hash-or-unavailable>\n`.
 
 `embedder_fingerprint(model, version, dimension, query_instr, doc_instr)` is
 `sha256(model|version|dimension|query_instr|doc_instr)` using UTF-8 and lowercase
-hex. `check_embedder(query, collection)` returns `embedder_mismatch` when the
-fingerprints differ, otherwise `None`.
+hex. Inputs are used as given and never stripped, so whitespace takes part in
+the fingerprint (Leo 2026-11-25, MX18-6).
+
+`check_embedder(query, collection)` fails closed (Leo 2026-11-25, MX18-6): it
+returns `embedder_mismatch` when either side is missing (`None`), empty,
+whitespace-only or not a string, or when the fingerprints differ; otherwise
+`None`. Values are compared as given, never stripped. It is called only on
+paths whose `embedder-fingerprint-v1` §1 switch is on; with every switch off,
+no call is made and legacy behaviour stays byte-identical.
 
 Catalogue rows contain metadata and hashes only. Tombstones contain no body.
 Local-private objects must not enter an off-host projection. Every projection

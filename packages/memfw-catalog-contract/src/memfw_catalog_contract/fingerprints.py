@@ -44,9 +44,16 @@ def embedder_fingerprint(
     return hashlib.sha256(value.encode("utf-8")).hexdigest()
 
 
-def check_embedder(query: str, collection: str) -> str | None:
+def check_embedder(query: object, collection: object) -> str | None:
     """Return the stable mismatch reason, or ``None`` when settings agree."""
 
+    if (
+        not isinstance(query, str)
+        or not isinstance(collection, str)
+        or not query.strip()
+        or not collection.strip()
+    ):
+        return "embedder_mismatch"
     if query != collection:
         return "embedder_mismatch"
     return None

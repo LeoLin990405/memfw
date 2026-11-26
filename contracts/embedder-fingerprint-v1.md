@@ -28,6 +28,11 @@ not inferred from server/chunker/document versions. Instructions must affect
 both the fingerprint and the actual embedded input; empty instructions preserve
 legacy input bytes.
 
+Values are used as given (Leo 2026-11-25, MX18-6): version and instruction
+values enter the fingerprint exactly as supplied. They are not stripped or
+otherwise normalized, so a whitespace-only value is hashed as that whitespace
+and differs from the empty string.
+
 Rollback is `unset <switch>` and using the previous index/collection again.
 New indexes and collections are never substituted for old ones implicitly.
 
