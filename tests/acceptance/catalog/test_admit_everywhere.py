@@ -54,11 +54,13 @@ Sources used, with the line numbers quoted in the test docstrings:
 
 from __future__ import annotations
 
+import ast
 import datetime as dt
 import importlib.util
 import json
 import re
 import sqlite3
+import subprocess
 from pathlib import Path
 from typing import Any, Mapping
 
@@ -177,17 +179,44 @@ _TEST_FILE_NAMES: frozenset[str] = frozenset({"conftest.py"})
 
 
 def _repo_root() -> Path:
-    """The checkout under test.
+    """The checkout whose code is under test.
 
-    The suite is copied into a throwaway worktree by ``run_at_ref.sh``, so the
-    repository root is found by walking up from this file until a directory
-    with ``src/memfw`` or ``packages`` shows up.
+    Corrected 2026-11-26: the scan must look at the code under test, not at
+    the checkout that happens to hold this test file.  When the suite runs
+    from a separate test worktree with ``PYTHONPATH`` pointing at the ref
+    under test, walking up from ``__file__`` scanned the *test* worktree's own
+    (older) ``src`` -- that was the source of the 39 hits reported as the
+    architecture-scan HOLD.  The importable ``memfw`` package is located
+    without importing it (``find_spec``); its checkout root is used when it
+    has the ``src/memfw`` layout.  Otherwise (``run_at_ref.sh`` copies the
+    suite into the ref's own worktree) the old walk-up rule applies.
     """
+    spec = importlib.util.find_spec("memfw")
+    if spec is not None and spec.origin:
+        package_dir = Path(spec.origin).resolve().parent
+        if package_dir.name == "memfw" and package_dir.parent.name == "src":
+            return package_dir.parent.parent
     here = Path(__file__).resolve()
     for parent in here.parents:
         if (parent / "src" / "memfw").is_dir() or (parent / "packages").is_dir():
             return parent
     return here.parents[3]
+
+
+def _tracked_files(root: Path) -> set[str] | None:
+    """admit-everywhere-v1 §6 Baseline: only tracked files count.
+
+    ``None`` when ``root`` is not a git checkout (a synthetic tree or an
+    exported archive, where every file is by construction a source file).
+    """
+    if not (root / ".git").exists():
+        return None
+    proc = subprocess.run(
+        ["git", "-C", str(root), "ls-files", "-z"], capture_output=True, check=False
+    )
+    if proc.returncode != 0:
+        return None
+    return {name for name in proc.stdout.decode("utf-8", "replace").split("\0") if name}
 
 
 def _scan_files(root: Path) -> list[Path]:
@@ -207,6 +236,9 @@ def _scan_files(root: Path) -> list[Path]:
     unique: dict[str, Path] = {}
     for path in files:
         unique.setdefault(path.as_posix(), path)
+    tracked = _tracked_files(root)
+    if tracked is not None:
+        unique = {k: v for k, v in unique.items() if v.relative_to(root).as_posix() in tracked}
     return list(unique.values())
 
 
@@ -244,6 +276,71 @@ def scan_judgment_definitions(root: Path | None = None) -> list[tuple[str, str, 
                 line = text.count("\n", 0, match.start()) + 1
                 hits.append((path.relative_to(root).as_posix(), name, line))
     return sorted(hits)
+
+
+#: admit-everywhere-v1 §6 Baseline: a byte-identical copy of
+#: ``<inbox>/contracts/admit-everywhere-v1-baseline.txt``, kept in this
+#: directory (and in MANIFEST.sha256) so the suite never reads the inbox.
+BASELINE_FILE = Path(__file__).with_name("admit-everywhere-v1-baseline.txt")
+
+
+def load_baseline() -> set[str]:
+    """``<repo-relative path>::<qualified name>`` entries; blank lines ignored."""
+    text = BASELINE_FILE.read_text(encoding="utf-8")
+    return {line for line in text.splitlines() if line.strip()}
+
+
+def qualified_judgment_definitions(root: Path | None = None) -> list[str]:
+    """The scan result as ``<repo-relative path>::<qualified name>`` (sorted).
+
+    Same files and names as ``scan_judgment_definitions``; the qualified name
+    (``Class.method``, ``outer.<locals>.inner``) comes from ``ast``.  A file
+    that does not parse falls back to the bare names the regex finds, so a
+    broken file can never hide a definition.
+    """
+    root = root or _repo_root()
+    out: set[str] = set()
+    for rel, name, _line in scan_judgment_definitions(root):
+        path = root / rel
+        try:
+            tree = ast.parse(path.read_text(encoding="utf-8", errors="replace"))
+        except SyntaxError:
+            out.add(f"{rel}::{name}")
+            continue
+        found = False
+
+        def walk(node: ast.AST, prefix: str) -> None:
+            nonlocal found
+            for child in ast.iter_child_nodes(node):
+                if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    qual = f"{prefix}{child.name}"
+                    if child.name == name:
+                        out.add(f"{rel}::{qual}")
+                        found = True
+                    walk(child, f"{qual}.<locals>.")
+                elif isinstance(child, ast.ClassDef):
+                    walk(child, f"{prefix}{child.name}.")
+                else:
+                    walk(child, prefix)
+
+        walk(tree, "")
+        if not found:
+            out.add(f"{rel}::{name}")
+    return sorted(out)
+
+
+def _assert_scan_within_baseline(root: Path | None = None) -> None:
+    root = root or _repo_root()
+    hits = qualified_judgment_definitions(root)
+    baseline = load_baseline()
+    new = [h for h in hits if h not in baseline]
+    rendered = "\n".join(f"  {h}" for h in new)
+    assert not new, (
+        f"扫描根 {root}：白名单 {WHITELISTED_PACKAGE_DIRS} 之外出现了 {len(new)} 处"
+        f"基线清单（{BASELINE_FILE.name}，{len(baseline)} 条）以外的隐私/生命周期判断定义：\n"
+        f"{rendered}\n"
+        "admit-everywhere-v1 §6 Baseline：清单外的定义一律失败；改名或移动算新增。"
+    )
 
 
 def _legacy_privacy_class(catalog_privacy: str) -> str:
@@ -1009,20 +1106,6 @@ def test_importing_the_contract_package_does_not_change_the_legacy_chain(
 # ---------------------------------------------------------------------------
 
 
-_ARCH_GUARD_HOLD = pytest.mark.xfail(
-    strict=False,
-    reason=(
-        "HOLD（契约未写清，2026-11-26，断言未改）：admit-everywhere-v1 §6 只说扫描"
-        "『must show no new independent classifier after migration』，且『Existing legacy "
-        "functions are temporary compatibility shims』。读法一：白名单外一处判断定义都不许有"
-        "（本用例的口径，5ba8117a 实测 39 处）；读法二：旧函数作为兼容垫片允许保留，只禁止"
-        "迁移后新增的分类器——但契约没有给出『迁移时的基线清单』，无法判断这 39 处里哪些是新增。"
-        "待规划者裁定基线或口径"
-    ),
-)
-
-
-@_ARCH_GUARD_HOLD
 def test_only_the_contract_package_may_judge_privacy_and_lifecycle() -> None:
     """Design draft :253 and task book line 14.
 
@@ -1043,18 +1126,11 @@ def test_only_the_contract_package_may_judge_privacy_and_lifecycle() -> None:
       comparison, so the comparison side of the suite is an allowed
       exception, not a violation.
     """
-    hits = scan_judgment_definitions()
-    rendered = "\n".join(f"  {path}:{line}: {name}" for path, name, line in hits)
-    assert not hits, (
-        "白名单 "
-        f"{WHITELISTED_PACKAGE_DIRS} 之外出现了 {len(hits)} 处自有隐私/生命周期判断：\n"
-        f"{rendered}\n"
-        "设计稿 §5.1（:164）要求把隐私词表合成一套，:253 要求任何地方都不许"
-        "自己写隐私或生命周期的判断。把这些判断改成调用契约包。"
-    )
+    # Aligned 2026-11-26 to admit-everywhere-v1 §6 Baseline (Leo: fixed
+    # baseline, only new definitions are forbidden): scan result ⊆ baseline.
+    _assert_scan_within_baseline()
 
 
-@_ARCH_GUARD_HOLD
 def test_the_architecture_scan_finds_nothing_after_the_migration(tmp_path) -> None:
     """RETIRED 2026-11-23: the reverse assertion this test used to carry.
 
@@ -1118,15 +1194,10 @@ def test_the_architecture_scan_finds_nothing_after_the_migration(tmp_path) -> No
     root = _repo_root()
 
     # (1) The migration goal: no judgment definition outside the whitelist.
-    hits = scan_judgment_definitions()
-    rendered = "\n".join(f"  {path}:{line}: {name}" for path, name, line in hits)
-    assert not hits, (
-        "白名单 "
-        f"{WHITELISTED_PACKAGE_DIRS} 之外出现了 {len(hits)} 处自有隐私/生命周期判断：\n"
-        f"{rendered}\n"
-        "迁移后应该一处都不剩：有投影又在替自己判断隐私或生命周期，"
-        "把它改成调用契约包。"
-    )
+    # Aligned 2026-11-26 to admit-everywhere-v1 §6 Baseline: nothing outside
+    # the frozen baseline (at 5ba8117a the baseline is empty, so this is
+    # still "the scan finds nothing").
+    _assert_scan_within_baseline(root)
 
     # (2a) The scope is not broken: the scan really looked at the tree.
     scanned = _scan_files(root)
@@ -1148,6 +1219,9 @@ def test_the_architecture_scan_finds_nothing_after_the_migration(tmp_path) -> No
     assert [name for _, name, _ in found] == ["classify_privacy"], (
         "架构扫描在一个确定含判断定义的合成树上什么都没找到："
         "关键字表或定义正则坏了，「扫描为 0」这条断言就成了空断言。"
+    )
+    assert qualified_judgment_definitions(synthetic_root) == ["src/memfw/rogue.py::classify_privacy"], (
+        "限定名扫描在合成树上没给出 src/memfw/rogue.py::classify_privacy：基线比对会失明。"
     )
 
 

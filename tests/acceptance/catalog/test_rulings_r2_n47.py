@@ -151,33 +151,18 @@ MEMORY_SETS = [
     pytest.param(("other",), id="mem-other"),
 ]
 
-_N47_XFAIL = pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason=(
-        "070-N47 待开发收紧：契约 catalog-store-v1 §5 规定旁车 tenant 只能是规范值 \"\"，"
-        "`default` 不是 \"\" 的别名、属于 tenant mismatch，且本版不读任何 vault 配置键；"
-        "实测 fix070r3/catalog @ 5ba8117a 在 vault 里有记忆带同一 tenant 时放行该旁车"
-        "（实现偏差，不是契约不清）"
-    ),
-)
-
-#: (memory set id, sidecar tenant) pairs measured on 5ba8117a to be accepted
-#: although the contract requires a failure.  Filled in from the run, never by
-#: reading the implementation.
-_DEVIATIONS = {
-    ("mem-default", "default"),
-    ("mem-empty+default", "default"),
-    ("mem-other", "other"),
-}
+#: History: on fix070r3/catalog @ 5ba8117a three pairs -- (mem-default, default),
+#: (mem-empty+default, default), (mem-other, other) -- were accepted and carried
+#: a strict xfail (070-N47).  gemini2/n47-tenant @ 87098bd0 makes them fail the
+#: build as the contract requires (XPASS(strict) on 3.14 and 3.11), so the
+#: markers were removed on 2026-11-26 with the assertions unchanged.
 
 
 def _mismatch_params() -> list[Any]:
     out = []
     for mem in MEMORY_SETS:
         for tenant in ("default", "Default", "other"):
-            marks = [_N47_XFAIL] if (mem.id, tenant) in _DEVIATIONS else []
-            out.append(pytest.param(mem.values[0], tenant, id=f"{mem.id}-sidecar-{tenant}", marks=marks))
+            out.append(pytest.param(mem.values[0], tenant, id=f"{mem.id}-sidecar-{tenant}"))
     return out
 
 
