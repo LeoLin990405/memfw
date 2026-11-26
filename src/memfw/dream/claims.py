@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any
 
 from memfw.ports.claims import StagedClaim
+from memfw.ports.write_gate import WriteGateHook
 
 from .model import Candidate, EvidenceRef
 from .stage import DreamExistsError, stage
@@ -35,6 +36,9 @@ class DreamClaimStager:
     a claim comes from a transcript and must not reach a remote exit by way
     of the vault's defaults.
     """
+
+    def __init__(self, *, write_gate_hook: WriteGateHook | None = None) -> None:
+        self._write_gate_hook = write_gate_hook
 
     def stage_claims(
         self,
@@ -68,7 +72,14 @@ class DreamClaimStager:
             for item in claims
         ]
         try:
-            stage(vault, batch_id, candidates, dict(report), created_at=created_at)
+            stage(
+                vault,
+                batch_id,
+                candidates,
+                dict(report),
+                created_at=created_at,
+                write_gate_hook=self._write_gate_hook,
+            )
         except DreamExistsError:
             return False  # staged by an earlier, interrupted run: idempotent
         return True

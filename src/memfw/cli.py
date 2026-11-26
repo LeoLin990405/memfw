@@ -8,7 +8,7 @@ import time
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Annotated, Any, NoReturn
+from typing import Annotated, Any, Literal, NoReturn
 
 import typer
 
@@ -888,20 +888,57 @@ def _candidate_error(details: dict[str, object], error: str, message: str) -> No
     raise typer.Exit(code=1)
 
 
-def _read_staged_candidate(candidate: Path) -> Candidate:
-    from .capture.lifecycle import read_candidate
+def _parse_verified_candidate(verified: dict[str, Any]) -> Candidate:
+    from .capture.lifecycle import parse_candidate_bytes
     from .capture.review import InvalidProposalIdError
 
+    verified_path = Path(str(verified["verified_path"]))
     try:
-        return read_candidate(candidate)
+        return parse_candidate_bytes(verified_path, bytes(verified["raw_bytes"]))
     except InvalidProposalIdError as exc:
         _candidate_error(
-            {"candidate": str(candidate)},
+            {"candidate": str(verified_path)},
             "invalid_proposal_id",
             f"{exc}; proposal_id must be a non-blank string, re-stage the candidate with /stage",
         )
     except (MemfwError, OSError) as exc:
-        _candidate_error({"candidate": str(candidate)}, "invalid_candidate", str(exc))
+        _candidate_error({"candidate": str(verified_path)}, "invalid_candidate", str(exc))
+
+
+def _verify_candidate_or_exit(vault_root: Path, candidate: Path) -> dict[str, Any]:
+    from .meta import HumanApprovalRequiredError, StagingError, verify_candidate_for_apply
+
+    try:
+        return verify_candidate_for_apply(vault_root, candidate)
+    except (HumanApprovalRequiredError, StagingError, ValueError) as exc:
+        msg = str(exc)
+        err_code = msg.split(":", 1)[0].strip() if ":" in msg else "candidate_refused"
+        typer.echo(
+            json.dumps(
+                {
+                    "candidate": str(candidate),
+                    "error": err_code,
+                    "status": err_code,
+                    "message": msg,
+                },
+                ensure_ascii=False,
+            )
+        )
+        raise typer.Exit(code=2) from exc
+
+
+def _mark_applied_pinned(
+    mark_fn: Callable[..., None],
+    staged: Candidate,
+    memory_id: str,
+    expected_stat: tuple[int, int],
+) -> None:
+    import inspect
+
+    if "expected_stat" in inspect.signature(mark_fn).parameters:
+        mark_fn(staged, memory_id, expected_stat=expected_stat)
+    else:
+        mark_fn(staged, memory_id)
 
 
 def _require_proposal_id(staged: Candidate, details: dict[str, object]) -> None:
@@ -938,8 +975,10 @@ def candidate_apply(
     )
 
     repository = _repo(root, allow_pending=not dry_run)
+
     if dry_run:
-        staged = _read_staged_candidate(candidate)
+        verified = _verify_candidate_or_exit(repository.root, candidate)
+        staged = _parse_verified_candidate(verified)
         details = candidate_dict(staged)
         if staged.content_hash is None or staged.content_hash == "":
             typer.echo(
@@ -983,7 +1022,9 @@ def candidate_apply(
     with repository._locked():
         if repository.pending_path.exists():
             raise typer.BadParameter("Vault has a pending transaction; run `memfw recover` first")
-        staged = _read_staged_candidate(candidate)
+        verified = _verify_candidate_or_exit(repository.root, candidate)
+        expected_stat = (int(verified["st_dev"]), int(verified["st_ino"]))
+        staged = _parse_verified_candidate(verified)
         details = candidate_dict(staged)
         if staged.content_hash is None or staged.content_hash == "":
             typer.echo(
@@ -1034,7 +1075,9 @@ def candidate_apply(
         recovered_id = find_applied_memory_id(repository, staged)
         if recovered_id is not None:
             try:
-                mark_candidate_applied(staged, recovered_id)
+                _mark_applied_pinned(
+                    mark_candidate_applied, staged, recovered_id, expected_stat
+                )
             except Exception as exc:
                 typer.echo(
                     json.dumps(
@@ -1078,7 +1121,7 @@ def candidate_apply(
             privacy=staged.privacy,
         )
         try:
-            mark_candidate_applied(staged, document.id)
+            _mark_applied_pinned(mark_candidate_applied, staged, document.id, expected_stat)
         except Exception as exc:
             typer.echo(
                 json.dumps(
@@ -1144,6 +1187,277 @@ def candidates_expire(
     typer.echo(
         json.dumps(mark_expired_candidates(root, dry_run=dry_run), ensure_ascii=False, indent=2)
     )
+
+
+@app.command("candidates-review")
+def candidates_review(
+    root: Annotated[Path, typer.Option("--root", "-r")] = Path("."),
+    action: Annotated[
+        str,
+        typer.Option(
+            "--action",
+            help="list | prepare-ticket | approve | reject | check-signer-isolation",
+        ),
+    ] = "list",
+    target_action: Annotated[
+        str,
+        typer.Option(
+            "--target-action",
+            help="Target decision action when using --action prepare-ticket (approve | reject)",
+        ),
+    ] = "approve",
+    category: Annotated[str | None, typer.Option("--category")] = None,
+    candidate_id: Annotated[list[str] | None, typer.Option("--candidate-id")] = None,
+    source_app: Annotated[str | None, typer.Option("--source-app")] = None,
+    lint_flag: Annotated[str | None, typer.Option("--lint-flag")] = None,
+    include_quarantined: Annotated[bool, typer.Option("--include-quarantined")] = False,
+    include_expired: Annotated[bool, typer.Option("--include-expired")] = False,
+    decision_id: Annotated[str | None, typer.Option("--decision-id")] = None,
+    reviewer: Annotated[str | None, typer.Option("--reviewer")] = None,
+    reason: Annotated[str, typer.Option("--reason")] = "",
+    confirm_human: Annotated[bool, typer.Option("--confirm-human")] = False,
+    approval_sig: Annotated[
+        Path | None,
+        typer.Option(
+            "--approval-sig",
+            help=(
+                "Detached SSH signature (.sig) over prepare-ticket payload "
+                "verified against runtime.review.allowed_signers"
+            ),
+        ),
+    ] = None,
+    dry_run: Annotated[bool, typer.Option("--dry-run")] = False,
+) -> None:
+    """List or human-review staged candidates (never grants authority)."""
+    import os
+    from collections.abc import Mapping
+
+    from .meta import (
+        HumanApprovalRequiredError,
+        SourceContext,
+        StagingError,
+        audit_signer_key_isolation,
+        batch_review_candidates,
+        build_approval_ticket_payload,
+        list_batch_candidates,
+        plan_batch_review_candidates,
+        resolve_review_allowed_signers,
+        resolve_signer_isolation_warn_enabled,
+        verify_ssh_approval_signature,
+    )
+
+    normalized_action = action.strip().lower()
+    if normalized_action not in (
+        "list",
+        "prepare-ticket",
+        "approve",
+        "reject",
+        "check-signer-isolation",
+    ):
+        typer.echo(
+            f"error: unsupported --action {action!r}; "
+            "expected list, prepare-ticket, approve, reject, or check-signer-isolation",
+            err=True,
+        )
+        raise typer.Exit(code=2)
+
+    if normalized_action == "list":
+        try:
+            repository = _repo(root)
+            records = list_batch_candidates(
+                repository.root,
+                category=category,
+                source_app=source_app,
+                lint_flag=lint_flag,
+                include_quarantined=include_quarantined,
+                include_expired=include_expired,
+            )
+            if candidate_id:
+                id_set = set(candidate_id)
+                records = [rec for rec in records if rec.candidate_id in id_set]
+        except (StagingError, MemfwError, ValueError, OSError) as exc:
+            typer.echo(f"error: {exc}", err=True)
+            raise typer.Exit(code=2) from exc
+        typer.echo(
+            json.dumps(
+                {
+                    "action": "list",
+                    "authority": False,
+                    "count": len(records),
+                    "candidates": [rec.as_dict() for rec in records],
+                },
+                ensure_ascii=False,
+                indent=2,
+            )
+        )
+        return
+
+    if normalized_action == "prepare-ticket":
+        clean_target = target_action.strip().lower()
+        if clean_target not in ("approve", "reject"):
+            typer.echo("error: --target-action must be 'approve' or 'reject'", err=True)
+            raise typer.Exit(code=2)
+        if not decision_id or not reviewer:
+            typer.echo(
+                "error: --decision-id and --reviewer are required for prepare-ticket",
+                err=True,
+            )
+            raise typer.Exit(code=2)
+        try:
+            repository = _repo(root)
+            matched = plan_batch_review_candidates(
+                repository.root,
+                category=category,
+                candidate_ids=candidate_id,
+                source_app=source_app,
+                lint_flag=lint_flag,
+                include_quarantined=include_quarantined,
+                include_expired=include_expired,
+            )
+            payload_bytes = build_approval_ticket_payload(
+                repository.root,
+                action="approve" if clean_target == "approve" else "reject",
+                decision_id=decision_id,
+                reviewer=reviewer,
+                candidates=matched,
+            )
+        except (HumanApprovalRequiredError, StagingError, MemfwError, ValueError, OSError) as exc:
+            typer.echo(f"error: {exc}", err=True)
+            raise typer.Exit(code=2) from exc
+        typer.echo(payload_bytes.decode("utf-8"), nl=False)
+        return
+
+    if normalized_action == "check-signer-isolation":
+        try:
+            repository = _repo(root)
+            report = audit_signer_key_isolation(repository.root, check_ssh_agent=True)
+        except (StagingError, MemfwError, ValueError, OSError) as exc:
+            typer.echo(f"error: {exc}", err=True)
+            raise typer.Exit(code=2) from exc
+        typer.echo(json.dumps(report, ensure_ascii=False, indent=2))
+        return
+
+    for env_name in ("MEMFW_ACTOR", "FLEET_MEMORY_ACTOR"):
+        raw_actor = os.environ.get(env_name, "").strip().lower()
+        if raw_actor and raw_actor != "human":
+            typer.echo(
+                f"error: request_identity_override blocked by non-human {env_name}={raw_actor!r}",
+                err=True,
+            )
+            raise typer.Exit(code=2)
+
+    for app_env in ("MEMFW_APP", "FLEET_MEMORY_APP"):
+        if os.environ.get(app_env, "").strip():
+            typer.echo(
+                f"error: request_identity_override blocked by agent environment variable {app_env}",
+                err=True,
+            )
+            raise typer.Exit(code=2)
+
+    if not confirm_human:
+        typer.echo(
+            "error: batch approve/reject requires explicit --confirm-human acknowledgment",
+            err=True,
+        )
+        raise typer.Exit(code=2)
+
+    if not decision_id or not reviewer:
+        typer.echo(
+            "error: --decision-id and --reviewer are required for approve/reject",
+            err=True,
+        )
+        raise typer.Exit(code=2)
+
+    try:
+        repository = _repo(root)
+        review_action: Literal["approve", "reject"] = (
+            "approve" if normalized_action == "approve" else "reject"
+        )
+        allowed_signers = resolve_review_allowed_signers(repository.root)
+        planned = plan_batch_review_candidates(
+            repository.root,
+            category=category,
+            candidate_ids=candidate_id,
+            source_app=source_app,
+            lint_flag=lint_flag,
+            include_quarantined=include_quarantined,
+            include_expired=include_expired,
+        )
+        ticket_bytes = build_approval_ticket_payload(
+            repository.root,
+            action=review_action,
+            decision_id=decision_id,
+            reviewer=reviewer,
+            candidates=planned,
+        )
+        expected_hashes = {rec.relative_path: rec.content_hash for rec in planned}
+        if allowed_signers is None:
+            raise HumanApprovalRequiredError(
+                "allowed_signers_not_configured: runtime.review.allowed_signers must be "
+                "configured in vault.yaml; interactive TTY fallback is disabled"
+            )
+        if approval_sig is None:
+            raise HumanApprovalRequiredError(
+                "human_approval_signature_required: "
+                "runtime.review.allowed_signers is configured; pass --approval-sig"
+            )
+        proof = verify_ssh_approval_signature(
+            allowed_signers,
+            principal=reviewer,
+            payload_bytes=ticket_bytes,
+            signature_path=approval_sig,
+        )
+        proof_kind = proof["proof_kind"]
+        signer_principal = proof["signer_principal"]
+        ticket_sha256 = proof["ticket_sha256"]
+        warn_isolation = resolve_signer_isolation_warn_enabled(repository.root)
+
+        human_ctx = SourceContext(
+            actor="human",
+            human_decision=True,
+            source_app="cli",
+        )
+        result = batch_review_candidates(
+            repository.root,
+            action=review_action,
+            context=human_ctx,
+            decision_id=decision_id,
+            reviewer=reviewer,
+            category=category,
+            candidate_ids=candidate_id,
+            source_app=source_app,
+            lint_flag=lint_flag,
+            include_quarantined=include_quarantined,
+            include_expired=include_expired,
+            reason=reason,
+            dry_run=dry_run,
+            expected_hashes=expected_hashes,
+            proof_kind=proof_kind,
+            signer_principal=signer_principal,
+            ticket_sha256=ticket_sha256,
+        )
+    except (
+        HumanApprovalRequiredError,
+        StagingError,
+        MemfwError,
+        ValueError,
+        OSError,
+    ) as exc:
+        typer.echo(f"error: {exc}", err=True)
+        raise typer.Exit(code=2) from exc
+    typer.echo(json.dumps(result, ensure_ascii=False, indent=2))
+    if warn_isolation:
+        try:
+            audit_report = audit_signer_key_isolation(repository.root, check_ssh_agent=True)
+            for w in audit_report.get("warnings") or ():
+                if isinstance(w, Mapping):
+                    code = w.get("code", "signer_isolation_warning")
+                    message = w.get("message", "")
+                    typer.echo(f"warning: {code}: {message}", err=True)
+                else:
+                    typer.echo(f"warning: {w}", err=True)
+        except Exception:
+            pass
 
 
 @app.command("memory-related-build")
@@ -2114,6 +2428,142 @@ def cold_restore(
         raise typer.BadParameter(str(exc)) from exc
 
 
+def _check_proposal_gate(
+    repository: Repository,
+    *,
+    mode: Literal["off", "shadow", "enforce"],
+    context: Any,
+    memory_id: str,
+    operation: str,
+    rationale: str,
+    payload: str,
+    changes: dict[str, Any],
+    agent_id: str,
+    dry_run: bool,
+) -> Any | None:
+    from collections.abc import Mapping
+    from dataclasses import replace
+
+    from .meta import MetaWriteGateHook
+    from .ports.write_gate import enforce_outcome_allowed
+
+    if mode == "off" or (dry_run and mode != "enforce"):
+        return None
+
+    current_doc: dict[str, Any] = {}
+    try:
+        current_doc = repository.get(memory_id).model_dump(mode="json")
+    except MemfwError:
+        pass
+    merged: dict[str, Any] = dict(current_doc)
+    merged.update(changes)
+
+    prev_causal_raw = current_doc.get("causal")
+    previous_causal = (
+        str(prev_causal_raw).strip()
+        if isinstance(prev_causal_raw, str) and prev_causal_raw.strip()
+        else None
+    )
+    prev_prov_raw = current_doc.get("provenance")
+    existing_provenance = (
+        str(prev_prov_raw).strip()
+        if isinstance(prev_prov_raw, str) and prev_prov_raw.strip()
+        else None
+    )
+    ctx = replace(
+        context,
+        previous_causal=previous_causal,
+        provenance=existing_provenance,
+    )
+    hook = MetaWriteGateHook(repository.root, mode=mode, context=ctx)
+
+    raw_type = merged.get("type")
+    memory_type = raw_type if isinstance(raw_type, str) else None
+    raw_epistemic = merged.get("epistemic")
+    epistemic = raw_epistemic if isinstance(raw_epistemic, str) else None
+    raw_causal = merged.get("causal")
+    causal = raw_causal if isinstance(raw_causal, str) else "none"
+    raw_causal_record = merged.get("causal_record")
+    causal_record = raw_causal_record if isinstance(raw_causal_record, Mapping) else None
+    raw_limitations = merged.get("limitations")
+    limitations = (
+        [str(item) for item in raw_limitations]
+        if isinstance(raw_limitations, (list, tuple))
+        else ()
+    )
+    raw_experience = merged.get("experience")
+    experience = (
+        raw_experience
+        if memory_type == "experience-point" and isinstance(raw_experience, Mapping)
+        else None
+    )
+    raw_question = merged.get("open_question")
+    open_question = (
+        raw_question
+        if memory_type == "open-question" and isinstance(raw_question, Mapping)
+        else None
+    )
+    raw_evidence = merged.get("evidence")
+    evidence = (
+        [str(item) for item in raw_evidence]
+        if isinstance(raw_evidence, (list, tuple))
+        else ()
+    )
+    raw_tags = merged.get("tags")
+    tags = [str(item) for item in raw_tags] if isinstance(raw_tags, (list, tuple)) else ()
+    raw_privacy = merged.get("privacy")
+    privacy = raw_privacy if isinstance(raw_privacy, str) else None
+    raw_valid_to = merged.get("valid_to")
+    valid_to = str(raw_valid_to) if raw_valid_to is not None else None
+    raw_source = merged.get("source")
+    source = raw_source if isinstance(raw_source, str) else None
+
+    decoded_changes = json.dumps(changes, ensure_ascii=False, sort_keys=True)
+    content_parts = [rationale, decoded_changes]
+    for field_key in ("title", "body"):
+        field_val = changes.get(field_key)
+        if isinstance(field_val, str) and field_val.strip():
+            content_parts.append(field_val)
+    if memory_type == "experience-point":
+        body_part = merged.get("body")
+        if (
+            isinstance(body_part, str)
+            and body_part.strip()
+            and body_part != changes.get("body")
+        ):
+            content_parts.append(body_part)
+    content = "\n".join(part for part in content_parts if part).strip()
+
+    extra_meta: dict[str, Any] = {"proposal_changes": changes}
+    if agent_id:
+        extra_meta["claimed_agent_id"] = agent_id
+
+    outcome = hook.check_write(
+        repository.root,
+        entry_path="propose",
+        content=content,
+        title=f"{operation}:{memory_id}",
+        memory_type=memory_type,
+        epistemic=epistemic,
+        causal=causal,
+        causal_record=causal_record,
+        limitations=limitations,
+        experience=experience,
+        open_question=open_question,
+        evidence=evidence,
+        tags=tags,
+        privacy=privacy,
+        valid_to=valid_to,
+        source=source,
+        operation=operation,
+        target_ids=(memory_id,),
+        extra=extra_meta,
+        stage_on_quarantine=(not dry_run and mode == "enforce"),
+    )
+    enforce_outcome_allowed(outcome)
+    return outcome
+
+
 @app.command("record-proposal")
 def record_proposal(
     memory_id: Annotated[str, typer.Argument()],
@@ -2128,24 +2578,65 @@ def record_proposal(
     dry_run: Annotated[bool, typer.Option("--dry-run/--apply")] = False,
 ) -> None:
     """Append an agent proposal with a hash bound to its exact payload."""
+    from .meta import SourceContext, resolve_write_gate_mode
+
     parsed = _json_object(payload, "--payload")
     if parsed.get("memory_id") != memory_id or parsed.get("operation") != operation:
         raise typer.BadParameter("Payload memory_id/operation must match the command options")
     changes = parsed.get("changes", {})
     if not isinstance(changes, dict):
         raise typer.BadParameter("Payload changes must be a JSON object")
+
+    def _effective_identity(
+        repository: Repository,
+    ) -> tuple[Literal["off", "shadow", "enforce"], SourceContext, str]:
+        mode = resolve_write_gate_mode(repository.root)
+        ctx = SourceContext.from_env()
+        effective_agent_id = ctx.source_app if mode != "off" else agent_id
+        return mode, ctx, effective_agent_id
+
     if dry_run:
         # The same checks the real run makes, minus the append; nothing stricter.
         try:
-            _repo(root).check_proposal(
+            repository = _repo(root)
+            mode, ctx, effective_agent_id = _effective_identity(repository)
+            repository.check_proposal(
                 memory_id=memory_id,
                 operation=operation,
                 changes=changes,
-                agent_id=agent_id,
+                agent_id=effective_agent_id,
                 signature=signature,
+            )
+            outcome = _check_proposal_gate(
+                repository,
+                mode=mode,
+                context=ctx,
+                memory_id=memory_id,
+                operation=operation,
+                rationale=rationale,
+                payload=payload,
+                changes=changes,
+                agent_id=agent_id,
+                dry_run=True,
             )
         except (MemfwError, ValueError) as exc:
             raise typer.BadParameter(str(exc)) from exc
+        if outcome is not None and outcome.quarantined:
+            typer.echo(
+                json.dumps(
+                    {
+                        "valid": True,
+                        "authority": False,
+                        "memory_id": memory_id,
+                        "operation": operation,
+                        "quarantined": True,
+                        "quarantine_reasons": list(outcome.quarantine_reasons),
+                        "would_record_proposal": False,
+                    },
+                    ensure_ascii=False,
+                )
+            )
+            return
         typer.echo(
             json.dumps(
                 {"valid": True, "memory_id": memory_id, "operation": operation}, ensure_ascii=False
@@ -2153,12 +2644,48 @@ def record_proposal(
         )
         return
     try:
-        event = _repo(root).record_proposal(
+        repository = _repo(root)
+        mode, ctx, effective_agent_id = _effective_identity(repository)
+        repository.check_proposal(
+            memory_id=memory_id,
+            operation=operation,
+            changes=changes,
+            agent_id=effective_agent_id,
+            signature=signature,
+        )
+        outcome = _check_proposal_gate(
+            repository,
+            mode=mode,
+            context=ctx,
+            memory_id=memory_id,
+            operation=operation,
+            rationale=rationale,
+            payload=payload,
+            changes=changes,
+            agent_id=agent_id,
+            dry_run=False,
+        )
+        if outcome is not None and outcome.quarantined:
+            typer.echo(
+                json.dumps(
+                    {
+                        "status": "quarantined",
+                        "authority": False,
+                        "quarantined": True,
+                        "quarantine_reasons": list(outcome.quarantine_reasons),
+                        "staged_candidate": outcome.staged_path,
+                        "rule": outcome.rule,
+                    },
+                    ensure_ascii=False,
+                )
+            )
+            return
+        event = repository.record_proposal(
             memory_id=memory_id,
             operation=operation,
             changes=changes,
             rationale=rationale,
-            agent_id=agent_id,
+            agent_id=effective_agent_id,
             signature=signature,
         )
     except (MemfwError, ValueError) as exc:
@@ -2921,10 +3448,29 @@ def okf_import(
     is refused whole. Concepts whose body is already in the vault are skipped.
     Apply each staged candidate with ``memfw candidate-apply --apply``.
     """
+    from .meta import MetaWriteGateHook
     from .okf.importer import OkfImportError, import_okf
 
+    gate_hook = None
+    gate_config_error: OkfImportError | None = None
+    if not dry_run:
+        try:
+            gate_hook = MetaWriteGateHook(root)
+        except ValueError as exc:
+            gate_config_error = OkfImportError(
+                "bundle refused: invalid write gate configuration", [str(exc)]
+            )
+
     try:
-        result = import_okf(bundle, root, dry_run=dry_run, tenant=tenant)
+        if gate_config_error is not None:
+            raise gate_config_error
+        result = import_okf(
+            bundle,
+            root,
+            dry_run=dry_run,
+            tenant=tenant,
+            write_gate_hook=gate_hook,
+        )
     except OkfImportError as exc:
         if json_output:
             # Same shape and exit code as ``okf validate`` on an invalid bundle.
@@ -3603,6 +4149,7 @@ HELP_PANELS: dict[str, str] = {
     "candidates": PANEL_APPROVAL,
     "candidate-apply": PANEL_APPROVAL,
     "candidates-expire": PANEL_APPROVAL,
+    "candidates-review": PANEL_APPROVAL,
     "capture": PANEL_APPROVAL,
     "consolidate": PANEL_APPROVAL,
     "dream": PANEL_APPROVAL,

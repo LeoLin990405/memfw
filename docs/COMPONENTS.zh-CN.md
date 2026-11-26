@@ -226,3 +226,9 @@ MCP 工具 `memory_related` 暴露记忆关联边；配置 related DB 后，可�
 可选的 Conductor 写入桥接会把人工批准的提议暂存到远程服务的非权威 `/stage` 端点；它只写入 `_candidates/`，并且仍需 MemFW 人工确认。
 
 语义边是可选能力：在重建命令中添加 `--embedding-url`/`--embedding-model` 即可使用 `sqlite-vec` 进行 KNN。同一次构建中的所有索引源共享同一个 embedder/fingerprint。当前 QMD 覆盖使用本地的 memfw notes 索引；纯远程 QMD 命中在建立本地向量投影前不会纳入。语义分始终是独立方法，绝不替代显式链接。
+
+
+## 可选 IDE 规则同步与密钥规则集
+
+- **IDE 规则同步（`memfw.meta.rulesync_bridge`）：** 将 `memfw-meta-rule/1` 规则编译到临时的 `.rulesync/rules/*.md` + `rulesync.jsonc` 工作区，用于与 `rulesync`（v43.11.0 规范）进行对比。`rulesync` 仅作为用户自行安装的外部 CLI 二进制调用（拒绝 `npx` 等包下载器，并禁用网络/更新检查），**不随 `memfw` 打包或再分发**。
+- **密钥规则集（`memfw.history.gitleaks_engine` 与 `memfw.history.second_pass_scan`）：** `src/memfw/history/gitleaks_engine.py` 使用纯 Python 执行归一化后的 gitleaks v8.30.1 默认规则集（`src/memfw/history/gitleaks_v8_30_1.json`，共 222 条规则），不调用外部 `gitleaks` 二进制，并在每次扫描加装 fail-closed 时间预算（超时抛出 `GitleaksTimeoutError`）。上游 MIT 版权署名与完整许可正文见 `NOTICE` 与 `licenses/gitleaks-LICENSE`（wheel 中随附于 `memfw/licenses/gitleaks-LICENSE` 及 `.dist-info/licenses/`）。与上游 v8.30.1 的刻意安全差异：全局白名单正则已加括号修正为 `(?i)\A(?:true|false|null)\Z`（避免上游无括号写法放过包含 `false` 子串的密钥），并在加载时将嵌套懒惰前缀压平配对关键词窗口以消除回溯 CPU 拒绝服务风险。对会话文本或写入候选执行扫描时禁止传入 `path`（保留 `path=None`），防止不可信附件名命中路径白名单（如 `*.png`、`node_modules/`）而静默跳过扫描。可选的 `detect-secrets` 二次逐行扫描适配器仅放行白名单内的检测器名称（未知名称统一映射为 `unknown_detector`），未安装时 fail-closed 且不随 `memfw` 打包分发。

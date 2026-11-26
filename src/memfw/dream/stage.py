@@ -12,6 +12,7 @@ instant memfw wrote them (transaction time, as for staged memory candidates).
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -22,6 +23,12 @@ from typing import Any
 
 import yaml
 
+from ..ports.staging import trash_staged_file
+from ..ports.write_gate import (
+    WriteGateHook,
+    enforce_outcome_allowed,
+    resolve_default_write_gate_hook,
+)
 from .model import Candidate, candidate_filename
 
 DREAM_DIR = Path("_candidates") / "dream"
@@ -131,6 +138,7 @@ def stage(
     report: dict[str, Any],
     *,
     created_at: str,
+    write_gate_hook: WriteGateHook | None = None,
 ) -> Path:
     """Publish one dream; return its directory (relative to the vault).
 
@@ -139,10 +147,37 @@ def stage(
     """
 
     check_dream_id(dream_id)
-    # Transaction time: the server clock, never the caller's injected one.
-    recorded_at = datetime.now(UTC).isoformat()
+    grouped = group_by_concept(candidates)
+    concept_payloads: dict[str, tuple[str, str]] = {}
+    for oid, items in grouped.items():
+        oid_hash = hashlib.sha256(oid.encode("utf-8")).hexdigest()[:12]
+        concept_payloads[oid] = (
+            f"{dream_id[:96]}:{oid_hash}",
+            "\n".join(
+                json.dumps(item.as_dict(), ensure_ascii=False, sort_keys=True) for item in items
+            ),
+        )
+    effective_hook = (
+        write_gate_hook if write_gate_hook is not None else resolve_default_write_gate_hook(vault)
+    )
+    if effective_hook is not None and effective_hook.mode == "enforce":
+        for oid, (item_pid, payload_text) in concept_payloads.items():
+            preflight_outcome = effective_hook.check_write(
+                vault,
+                entry_path="dream",
+                content=payload_text,
+                title=f"dream:{oid}",
+                proposal_id=item_pid,
+                stage_on_quarantine=False,
+            )
+            enforce_outcome_allowed(preflight_outcome)
+    quarantined_paths: dict[str, str] = {}
+    newly_quarantined: list[str] = []
     opened: list[int] = []
+    dream_published = False
     try:
+        # Transaction time: the server clock, never the caller's injected one.
+        recorded_at = datetime.now(UTC).isoformat()
         root = os.open(Path(vault), _DIR_FLAGS & ~getattr(os, "O_NOFOLLOW", 0))
         opened.append(root)
         candidates_dir = _child_dir(root, DREAM_DIR.parts[0], create=True)
@@ -151,6 +186,21 @@ def stage(
         opened.append(base)
         if _exists(base, dream_id):
             raise DreamExistsError(f"dream {dream_id} is already staged")
+        if effective_hook is not None and effective_hook.mode != "off":
+            for oid, (item_pid, payload_text) in concept_payloads.items():
+                outcome = effective_hook.check_write(
+                    vault,
+                    entry_path="dream",
+                    content=payload_text,
+                    title=f"dream:{oid}",
+                    proposal_id=item_pid,
+                    stage_on_quarantine=(effective_hook.mode == "enforce"),
+                )
+                enforce_outcome_allowed(outcome)
+                if outcome.quarantined:
+                    quarantined_paths[oid] = outcome.staged_path or "quarantined"
+                    if outcome.staged_path is not None and not outcome.idempotent_reuse:
+                        newly_quarantined.append(outcome.staged_path)
         temporary = f".tmp-{dream_id}-{os.getpid()}-{os.urandom(4).hex()}"
         try:
             os.mkdir(temporary, 0o700, dir_fd=base)
@@ -161,7 +211,9 @@ def stage(
         written: list[str] = []
         try:
             names: dict[str, str] = {}
-            for oid, items in group_by_concept(candidates).items():
+            for oid, items in grouped.items():
+                if oid in quarantined_paths:
+                    continue
                 name = candidate_filename(oid)
                 if name in names.values():
                     stem = name[:-3]
@@ -174,7 +226,13 @@ def stage(
                     work, name, render_concept(dream_id, oid, items, created_at, recorded_at)
                 )
                 written.append(name)
-            full_report = {**report, "files": names, "recorded_at": recorded_at}
+            full_report: dict[str, Any] = {
+                **report,
+                "files": names,
+                "recorded_at": recorded_at,
+            }
+            if quarantined_paths:
+                full_report["quarantined"] = dict(quarantined_paths)
             _write_new(
                 work,
                 "report.json",
@@ -188,6 +246,7 @@ def stage(
                 os.rename(temporary, dream_id, src_dir_fd=base, dst_dir_fd=base)
             except OSError as exc:
                 raise DreamExistsError(f"dream {dream_id} is already staged") from exc
+            dream_published = True
         except BaseException:
             for name in written:
                 try:
@@ -202,6 +261,9 @@ def stage(
     except NotADirectoryError as exc:
         raise DreamStageError(f"refusing to stage dreams: {exc.strerror}") from exc
     finally:
+        if not dream_published:
+            for rel_q in newly_quarantined:
+                trash_staged_file(vault, rel_q)
         for descriptor in reversed(opened):
             os.close(descriptor)
     return DREAM_DIR / dream_id

@@ -41,6 +41,13 @@ from yaml.nodes import Node
 from memfw.core.errors import MemfwError
 from memfw.core.repository import Repository
 from memfw.ports.privacy import imported_value
+from memfw.ports.staging import trash_staged_file
+from memfw.ports.write_gate import (
+    WriteGateHook,
+    WriteGateRejectedError,
+    enforce_outcome_allowed,
+    resolve_default_write_gate_hook,
+)
 from memfw.storage.candidate_files import (
     candidate_is_expired,
     read_candidate,
@@ -429,6 +436,10 @@ class _Planned:
     item: OkfImportItem
     filename: str
     document: str
+    body: str = ""
+    privacy: str | None = None
+    tags: tuple[str, ...] = ()
+    extra: dict[str, Any] = field(default_factory=dict)
 
 
 def _imported_privacy(raw_memfw: Any) -> str | None:
@@ -457,7 +468,7 @@ def _render(
     bundle_name: str,
     bundle_key: str,
     warnings: list[str],
-) -> str:
+) -> tuple[str, tuple[str, ...], dict[str, Any]]:
     tags = _tags(front, concept_type, warnings, rel)
     provenance: dict[str, Any] = {
         "bundle": bundle_name,
@@ -478,6 +489,7 @@ def _render(
     if item.unknown_fields:
         provenance["unknown_fields"] = _json_safe({key: front[key] for key in item.unknown_fields})
     assert item.proposal_id is not None
+    provenance_extra: dict[str, Any] = {"okf_import": provenance}
     document = candidate_document(
         title=item.title,
         text=body,
@@ -487,13 +499,13 @@ def _render(
         related=[],
         suggestions=[],
         source=source,
-        extra={"okf_import": provenance},
+        extra=provenance_extra,
         privacy=_imported_privacy(raw_memfw),
     )
     size = len(document.encode("utf-8"))
     if size > MAX_RENDERED_BYTES:
         raise OkfImportError(f"{rel}: candidate would be {size} bytes (cap {MAX_RENDERED_BYTES})")
-    return document
+    return document, tuple(tags), provenance_extra
 
 
 def import_okf(
@@ -502,6 +514,7 @@ def import_okf(
     *,
     dry_run: bool = True,
     tenant: str = "",
+    write_gate_hook: WriteGateHook | None = None,
 ) -> OkfImportResult:
     """Stage every concept of ``bundle`` as a candidate in the vault at ``root``.
 
@@ -594,7 +607,7 @@ def import_okf(
         seen_hashes[content_hash] = rel
 
         try:
-            document = _render(
+            document, concept_tags, extra_payload = _render(
                 rel,
                 front,
                 body,
@@ -615,18 +628,92 @@ def import_okf(
         filename = _free_filename(candidate_dir, f"{_slug(item.title)}-{item.proposal_id}", taken)
         item.candidate = str(candidate_dir / filename)
         item.status = "would_stage"
-        planned.append(_Planned(item, filename, document))
+        raw_memfw = front.get("memfw")
+        planned.append(
+            _Planned(
+                item,
+                filename,
+                document,
+                body=body,
+                privacy=_imported_privacy(raw_memfw),
+                tags=concept_tags,
+                extra=extra_payload,
+            )
+        )
     if render_errors:
         raise OkfImportError("bundle refused: candidates could not be built", render_errors)
     if dry_run:
         return result
 
+    try:
+        effective_hook = (
+            write_gate_hook
+            if write_gate_hook is not None
+            else resolve_default_write_gate_hook(vault_root)
+        )
+    except WriteGateRejectedError as exc:
+        raise OkfImportError("bundle refused: write gate rejected", [str(exc)]) from exc
+
+    if effective_hook is not None and effective_hook.mode == "enforce":
+        try:
+            for plan in planned:
+                preflight_outcome = effective_hook.check_write(
+                    vault_root,
+                    entry_path="import",
+                    content=plan.body,
+                    title=plan.item.title,
+                    tags=plan.tags,
+                    privacy=plan.privacy,
+                    tenant=tenant,
+                    proposal_id=plan.item.proposal_id,
+                    source_path=plan.item.concept,
+                    source=source,
+                    extra=plan.extra or None,
+                    stage_on_quarantine=False,
+                )
+                enforce_outcome_allowed(preflight_outcome)
+        except WriteGateRejectedError as exc:
+            raise OkfImportError("bundle refused: write gate rejected", [str(exc)]) from exc
+
     # Phase 2: publish. Any failure or interrupt, even one that lands right
     # after a link, removes every file this run linked into place.
     created: list[PublishedCandidate] = []
+    quarantined_created: list[Path] = []
     completed = False
     try:
         for plan in planned:
+            if effective_hook is not None and effective_hook.mode != "off":
+                try:
+                    outcome = effective_hook.check_write(
+                        vault_root,
+                        entry_path="import",
+                        content=plan.body,
+                        title=plan.item.title,
+                        tags=plan.tags,
+                        privacy=plan.privacy,
+                        tenant=tenant,
+                        proposal_id=plan.item.proposal_id,
+                        source_path=plan.item.concept,
+                        source=source,
+                        extra=plan.extra or None,
+                        stage_on_quarantine=(effective_hook.mode == "enforce"),
+                    )
+                    enforce_outcome_allowed(outcome)
+                except WriteGateRejectedError as exc:
+                    raise OkfImportError(
+                        "bundle refused: write gate rejected", [str(exc)]
+                    ) from exc
+                if outcome.quarantined:
+                    if outcome.staged_path is not None:
+                        q_full = vault_root / outcome.staged_path
+                        if not outcome.idempotent_reuse:
+                            quarantined_created.append(q_full)
+                        plan.item.candidate = str(q_full)
+                    else:
+                        plan.item.candidate = None
+                    plan.item.status = "quarantined"
+                    plan.item.reason = ",".join(outcome.quarantine_reasons) or outcome.reason
+                    continue
             try:
                 publish_candidate(vault_root, plan.filename, plan.document, created=created)
             except FileExistsError:
@@ -634,6 +721,8 @@ def import_okf(
                 continue
             plan.item.status = "staged"
         completed = True
+    except OkfImportError:
+        raise
     except Exception as exc:
         raise OkfImportError("staging failed; nothing was staged", [str(exc)]) from exc
     finally:
@@ -643,8 +732,10 @@ def import_okf(
                     unpublish_candidate(vault_root, entry)
                 except OSError:
                     pass
+            for q_path in quarantined_created:
+                trash_staged_file(vault_root, q_path)
             for plan in planned:
-                if plan.item.status == "staged":
+                if plan.item.status in ("staged", "quarantined"):
                     plan.item.status = "would_stage"
     return result
 

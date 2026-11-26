@@ -29,6 +29,7 @@ from memfw.history import (
     default_db,
     sources_from_config,
 )
+from memfw.ports.write_gate import WriteGateHook
 from memfw.storage.evidence import gate_evidence_classes
 from memfw.storage.operations import lookup_current
 
@@ -175,6 +176,7 @@ def run_dream(
     now: datetime,
     dry_run: bool = False,
     options: DreamOptions | None = None,
+    write_gate_hook: WriteGateHook | None = None,
 ) -> DreamResult:
     """Run one dream over the vault at ``root``."""
 
@@ -350,6 +352,7 @@ def run_dream(
             candidates,
             report,
             created_at=report["created_at"],
+            write_gate_hook=write_gate_hook,
         )
         result.staged = staged.as_posix()
     return result

@@ -97,10 +97,12 @@ def _suggestions(value: Any) -> list[Any]:
     return [value]
 
 
-def read_candidate(path: Path | str) -> Candidate:
+def parse_candidate_bytes(path: Path | str, raw_bytes: bytes) -> Candidate:
+    """Parse exact verified candidate bytes without re-reading the filesystem."""
+
     candidate_path = Path(path)
     try:
-        text = candidate_path.read_bytes().decode("utf-8")
+        text = raw_bytes.decode("utf-8")
     except UnicodeDecodeError as exc:
         raise IntegrityError(f"Invalid candidate: {candidate_path}") from exc
     if not text.startswith("---\n"):
@@ -153,6 +155,11 @@ def read_candidate(path: Path | str) -> Candidate:
         expired=expired,
         privacy=_candidate_privacy(frontmatter, metadata),
     )
+
+
+def read_candidate(path: Path | str) -> Candidate:
+    candidate_path = Path(path)
+    return parse_candidate_bytes(candidate_path, candidate_path.read_bytes())
 
 
 def _candidate_privacy(frontmatter: dict[str, Any], metadata: dict[str, Any]) -> str | None:
@@ -328,6 +335,7 @@ __all__ = [
     "candidate_dict",
     "candidate_inside_vault",
     "candidate_provenance",
+    "parse_candidate_bytes",
     "parse_candidate_provenance",
     "read_candidate",
     "staged_candidate_paths",

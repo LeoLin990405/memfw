@@ -16,6 +16,11 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 from ..agents import JudgeAgent
 from ..core.models import CaptureState, EventKind
 from ..core.repository import Repository
+from ..ports.write_gate import (
+    WriteGateHook,
+    enforce_outcome_allowed,
+    resolve_default_write_gate_hook,
+)
 from ..storage.capture_stage import (
     CaptureCandidate,
     Decision,
@@ -156,6 +161,7 @@ class CaptureSession:
         dormant_seconds: float = 120.0,
         ring_seconds: float = 30.0,
         load_staged: bool = True,
+        write_gate_hook: WriteGateHook | None = None,
     ) -> None:
         if not (0 <= low_threshold < high_threshold <= 1):
             raise ValueError("thresholds must satisfy 0 <= low < high <= 1")
@@ -183,6 +189,7 @@ class CaptureSession:
         self._standby_since: datetime | None = None
         self._last_timestamp: datetime | None = None
         self._last_event_timestamp: datetime | None = None
+        self._write_gate_hook = write_gate_hook
         self.events: list[CaptureEvent] = []
         self._staging = self._staging_path()
         if self.repository is not None:
@@ -541,7 +548,28 @@ class CaptureSession:
                 self._stage_candidate(signal, text=signal.text)
         self._ring.clear()
 
-    def _stage_candidate(self, signal: TimedSignal, *, text: str) -> CaptureCandidate:
+    def _stage_candidate(self, signal: TimedSignal, *, text: str) -> CaptureCandidate | None:
+        if self.repository is not None:
+            hook = (
+                self._write_gate_hook
+                if self._write_gate_hook is not None
+                else resolve_default_write_gate_hook(self.repository.root)
+            )
+            if hook is not None and hook.mode != "off":
+                extra_meta = {"source_id": signal.source_id} if signal.source_id else None
+                outcome = hook.check_write(
+                    self.repository.root,
+                    entry_path="candidates",
+                    content=text,
+                    title=f"capture:{self.session_id}",
+                    source_session=self.session_id,
+                    source=signal.source,
+                    extra=extra_meta,
+                    stage_on_quarantine=(hook.mode == "enforce"),
+                )
+                enforce_outcome_allowed(outcome)
+                if outcome.quarantined:
+                    return None
         sequence = self._sequence
         self._sequence += 1
         identity = (

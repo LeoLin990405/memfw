@@ -160,6 +160,8 @@ UNITS: Final[dict[str, str]] = {
     "memfw.memory_eval": "L3-capability",
     # Session-start context packs (C1); filters are injected, no capability imports.
     "memfw.context": "L3-capability",
+    # Metacognition rules, write gate, staging, and IDE pre-receive hook (W0/W1/W3).
+    "memfw.meta": "L3-capability",
     # --- L4 runtime: the composition root (A3a: recall wiring; A3b: every MCP tool).
     "memfw.runtime": "L4-runtime",
     # --- L5 interfaces: protocol translation only.
@@ -234,5 +236,6 @@ DYNAMIC_IMPORT_ALLOWED: Final[dict[str, tuple[str, int]]] = {
     "memfw.dream.run": ("operator-configured judge `module:function`", 1),
     "memfw.dream.skills.draft": ("operator-configured drafter `module:function`", 1),
     "memfw.index.readonly": ("standalone script loads sibling read_path.py", 1),
+    "memfw.meta.ide_prereceive": ("operator-configured secret_scanner `module:attribute`", 1),
     "memfw.runtime.recall_adapters": ("operator-configured recall provider `module:factory`", 1),
 }

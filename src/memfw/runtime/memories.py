@@ -6,10 +6,12 @@ Moved from ``memfw.mcp.tools_memory`` unchanged; ``Runtime.remember``,
 
 from __future__ import annotations
 
+import os
 import re
 import time
 import uuid
 from collections.abc import Callable
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -24,8 +26,23 @@ from memfw.core.errors import NotFoundError
 from memfw.core.models import Layer, MemoryDocument, Tier
 from memfw.core.repository import Repository
 from memfw.index.readonly import vault_legacy_privacy
+from memfw.meta import (
+    MetaWriteGateHook,
+    QuotaConfig,
+    SourceContext,
+    WriteRequest,
+    normalize_source_app,
+    stage_write,
+)
 from memfw.notes.http import embedder_sends_off_host
 from memfw.ports.privacy import effective_level
+from memfw.ports.write_gate import (
+    WriteGateHook,
+    WriteGateMode,
+    WriteGateOutcome,
+    WriteGateRejectedError,
+    enforce_outcome_allowed,
+)
 from memfw.related import RelatedIndex
 from memfw.searchable import count_vault_searchable
 
@@ -53,6 +70,9 @@ def stage_remember(
     allowed_sources: tuple[str, ...] = (),
     visible: Callable[[MemoryDocument], bool] | None = None,
     record_access: bool = True,
+    write_gate_hook: WriteGateHook | None = None,
+    write_gate_mode: WriteGateMode | None = None,
+    source_app: str | None = None,
 ) -> dict[str, Any]:
     """Stage one candidate under ``_candidates/remember/`` of ``root``.
 
@@ -63,6 +83,49 @@ def stage_remember(
     (its ``privacy``, tags and the vault default) gets lexical suggestions
     only, so its text never leaves the machine.
     """
+
+    first_proposal_id = f"mcp-{uuid.uuid4().hex}"
+    if write_gate_hook is not None:
+        hook = write_gate_hook
+    else:
+        env_ctx = SourceContext.from_env()
+        ctx = (
+            SourceContext(
+                source_app=normalize_source_app(source_app),
+                source_session=env_ctx.source_session,
+                source_path=env_ctx.source_path,
+                test_mode=env_ctx.test_mode,
+                actor=env_ctx.actor,
+                human_decision=env_ctx.human_decision,
+                previous_causal=env_ctx.previous_causal,
+                provenance=env_ctx.provenance,
+            )
+            if source_app is not None and source_app.strip()
+            else env_ctx
+        )
+        hook = MetaWriteGateHook(root, mode=write_gate_mode, context=ctx)
+    gate_now: datetime | None = hook.now if isinstance(hook, MetaWriteGateHook) else None
+    stable_now = (gate_now or datetime.now(UTC)).astimezone(UTC)
+    compact_ts = stable_now.strftime("%Y%m%dT%H%M%SZ")
+    stable_session = ""
+    if isinstance(hook, MetaWriteGateHook):
+        raw_session = hook.context.source_session.strip()
+        stable_session = raw_session or f"local:{os.getpid()}:{compact_ts}"
+    gate_outcome: WriteGateOutcome | None = None
+    if hook.mode != "off":
+        gate_outcome = hook.check_write(
+            root,
+            entry_path="remember",
+            content=text,
+            title=title,
+            tags=list(tags or ()),
+            related=list(related or ()),
+            privacy=privacy,
+            tenant=tenant,
+            proposal_id=first_proposal_id,
+            source_session=stable_session or None,
+        )
+        enforce_outcome_allowed(gate_outcome)
 
     if (
         embedder is not None
@@ -85,10 +148,49 @@ def stage_remember(
     )
     suggestion_rows = [item.as_dict() for item in suggestions]
     related_ids = list(related) if related else [item.memory_id for item in suggestions]
+    if gate_outcome is not None and hook.mode == "enforce" and gate_outcome.quarantined:
+        request = WriteRequest(
+            entry_path="remember",
+            content=text,
+            title=title,
+            tags=tuple(tags or ()),
+            related=tuple(related_ids),
+            privacy=privacy,
+            tenant=tenant,
+            proposal_id=first_proposal_id,
+            source_session=stable_session or None,
+        )
+        if isinstance(hook, MetaWriteGateHook):
+            stage_res = stage_write(
+                root, request, context=hook.context, gate=hook.gate, now=stable_now
+            )
+        else:
+            stage_res = stage_write(
+                root,
+                request,
+                context=SourceContext.from_env(),
+                quota=QuotaConfig(
+                    session_limit=0, daily_app_limit=0, quota_mode="quarantine"
+                ),
+            )
+        if stage_res.rejected or stage_res.staged_path is None:
+            raise WriteGateRejectedError(
+                f"write gate rejected ({stage_res.rule or stage_res.reason})",
+                rule=stage_res.rule,
+            )
+        return {
+            "staged_candidate": stage_res.staged_path,
+            "quarantined": stage_res.quarantined,
+            "quarantine_reasons": list(
+                gate_outcome.quarantine_reasons or stage_res.quarantine_reasons
+            ),
+            "authority": False,
+            "suggestions": suggestion_rows,
+        }
     stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
     published: str | None = None
-    for _ in range(5):
-        proposal_id = f"mcp-{uuid.uuid4().hex}"
+    for attempt in range(5):
+        proposal_id = first_proposal_id if attempt == 0 else f"mcp-{uuid.uuid4().hex}"
         filename = f"{stamp}-{_slug(title)}-{proposal_id}.md"
         document = candidate_document(
             title=title,
