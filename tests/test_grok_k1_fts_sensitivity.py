@@ -119,6 +119,21 @@ def test_check_read_path_accepts_version_3() -> None:
     assert readonly._check_read_path(module, "synthetic-origin") is module
 
 
+def test_reference_reader_does_not_export_shared_as_unrestricted() -> None:
+    """The 3-class reference reader has no shared bucket. Fail closed, not none."""
+
+    from memfw.ports.reference._vault import _sensitivity_class, _sensitivity_tag_class
+
+    assert _sensitivity_class("public") == "none"
+    assert _sensitivity_class("shared") == "unknown"
+    assert _sensitivity_class("fleet") == "unknown"
+    assert _sensitivity_class("local-private") == "local-private"
+    assert _sensitivity_tag_class("sensitivity:public") == "none"
+    assert _sensitivity_tag_class("sensitivity:shared") == "unknown"
+    assert _sensitivity_tag_class("sensitivity:fleet") == "unknown"
+    assert _sensitivity_tag_class("sensitivity:local-private") == "local-private"
+
+
 def test_service_script_keeps_required_read_path_version_2() -> None:
     script = Path(__file__).resolve().parents[1] / "scripts" / "memfw_readonly_service.py"
     lines = script.read_text(encoding="utf-8").splitlines()

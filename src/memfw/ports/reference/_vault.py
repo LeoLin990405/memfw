@@ -64,20 +64,25 @@ def _declared_class(value: str) -> PrivacyClass:
     return "unknown"
 
 
-def _sensitivity_class(value: str) -> PrivacyClass:
-    """Top-level sensitivity field: trim and case-fold.
+def _reference_sensitivity(class_text: str) -> PrivacyClass:
+    """Map one literal or already-folded sensitivity class into this reader.
 
-    ``public``, ``shared`` and ``fleet`` are ``none`` (this reader has no
-    public/shared split). ``local-private`` and ``private`` are
-    ``local-private``. Anything else, including whitespace-only, is ``unknown``.
+    This reader has no ``shared`` class. ``public`` is ``none`` (visible).
+    ``shared`` and ``fleet`` stay ``unknown`` so a deriver does not export them
+    as unrestricted. ``local-private`` and ``private`` are ``local-private``.
     """
 
-    folded = value.strip().lower()
-    if folded in {"public", "shared", "fleet"}:
+    if class_text == "public":
         return "none"
-    if folded in {"local-private", "private"}:
+    if class_text in {"local-private", "private"}:
         return "local-private"
     return "unknown"
+
+
+def _sensitivity_class(value: str) -> PrivacyClass:
+    """Top-level sensitivity field: trim and case-fold, then :func:`_reference_sensitivity`."""
+
+    return _reference_sensitivity(value.strip().lower())
 
 
 def _sensitivity_tag_class(tag: str) -> PrivacyClass:
@@ -86,12 +91,7 @@ def _sensitivity_tag_class(tag: str) -> PrivacyClass:
     prefix = "sensitivity:"
     if len(tag) < len(prefix) or tag[: len(prefix)].lower() != prefix:
         return "unknown"
-    class_text = tag[len(prefix) :]
-    if class_text in {"public", "shared", "fleet"}:
-        return "none"
-    if class_text in {"local-private", "private"}:
-        return "local-private"
-    return "unknown"
+    return _reference_sensitivity(tag[len(prefix) :])
 
 
 def strictest(classes: Iterable[PrivacyClass]) -> PrivacyClass:
@@ -109,11 +109,12 @@ def _legacy_tags_privacy_class(tags: Iterable[str]) -> PrivacyClass:
 
     A ``privacy:`` value is case-folded: ``none`` for the public values,
     ``local-private`` for ``local-private`` and ``unknown`` otherwise.
-    A ``sensitivity:`` class is literal (catalog-v1 §4): ``public``,
-    ``shared`` and ``fleet`` are ``none``; ``local-private`` and ``private``
-    are ``local-private``; anything else, including ``PUBLIC`` or a space
-    after the colon, is ``unknown``. The prefix is case-insensitive. A
-    leading space does not match it.
+    A ``sensitivity:`` class is literal (catalog-v1 §4). ``public`` is
+    ``none``. This reader has no shared class, so ``shared`` and ``fleet``
+    stay ``unknown`` (not exported as unrestricted). ``local-private`` and
+    ``private`` are ``local-private``. Anything else, including ``PUBLIC`` or
+    a space after the colon, is ``unknown``. The prefix is case-insensitive.
+    A leading space does not match it.
     """
 
     classes: list[PrivacyClass] = []
