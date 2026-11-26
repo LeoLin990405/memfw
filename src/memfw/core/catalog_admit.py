@@ -76,9 +76,10 @@ def object_record_from_metadata(
             tag
             for tag in tags
             if not isinstance(tag, str)
-            # catalog-v1 §4 (070-N45): privacy tags are recognised after
-            # trimming, prefix case-insensitive; drop the same set here.
-            or not tag.strip().lower().startswith(("privacy:", "sensitivity:"))
+            # Drop exactly the tags MM0 already counted (read_path tag_levels:
+            # no trimming). Others stay for the contract (catalog-v1 §4,
+            # 070-N45), which can only make the result stricter.
+            or not str(tag).lower().startswith(("privacy:", "sensitivity:"))
         )
     return ObjectRecord(
         ref=f"mem:{memory_id}",

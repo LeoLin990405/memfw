@@ -263,14 +263,20 @@ def _clearance(values: frozenset[str] | None, profile: AdmissionProfile) -> froz
 _PRIVACY_TAG_PREFIXES = ("privacy:", "sensitivity:")
 
 
-def _strictest(classes: Iterable[PrivacyClass]) -> PrivacyClass:
-    """Strictest class; on equal strictness (public/shared) the first one wins."""
+# Comparison-only order: public and shared stay equally strict for clearance
+# and off-host rules (_PRIVACY_ORDER), but on a tie the narrower audience wins
+# so a public field never hides a shared tag (or vice versa).
+_STRICTEST_RANK = {"public": 0, "shared": 1, "local-private": 2, "unknown": 3}
 
-    result: PrivacyClass | None = None
+
+def _strictest(classes: Iterable[PrivacyClass]) -> PrivacyClass:
+    """Strictest class; between public and shared, shared wins."""
+
+    result: PrivacyClass = "public"
     for value in classes:
-        if result is None or _PRIVACY_ORDER[value] > _PRIVACY_ORDER[result]:
+        if _STRICTEST_RANK[value] > _STRICTEST_RANK[result]:
             result = value
-    return "public" if result is None else result
+    return result
 
 
 def _privacy_tag_class(tag: object) -> PrivacyClass | None:

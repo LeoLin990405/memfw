@@ -139,8 +139,11 @@ def test_sensitivity_public_tag_is_public_not_unknown() -> None:
 
 def test_shared_tag_and_field() -> None:
     assert _cls(privacy="fleet") == "shared"
-    # public and shared have equal strictness; the declared field keeps the tie.
+    # public and shared are equally strict for clearance, but a tie resolves to
+    # shared whichever side carries it (review I2).
     assert _cls(privacy="shared", tags=("sensitivity:public",)) == "shared"
+    assert _cls(privacy="public", tags=("privacy:shared",)) == "shared"
+    assert _cls(privacy="", tags=("privacy:fleet",)) == "shared"
     assert _cls(privacy="fleet", tags=("privacy:public",)) == "shared"
     assert admit(_record(privacy="fleet", tags=("privacy:fleet",)), RESOLVE).reason is None
 
@@ -184,3 +187,58 @@ def test_tag_without_class_fails_closed(tag: str) -> None:
     """A privacy/sensitivity tag naming no class stays unknown (no relaxation)."""
 
     assert _cls(privacy="public", tags=(tag,)) == "unknown"
+
+
+PUBLIC_ONLY = {**RESOLVE, "clearance": frozenset({"public"})}
+
+
+@pytest.mark.parametrize(
+    ("privacy", "tags"),
+    [
+        ("public", ("privacy:shared",)),
+        ("", ("privacy:fleet",)),
+        ("shared", ("privacy:public",)),
+        ("fleet", ("sensitivity:public",)),
+    ],
+    ids=["public-field-shared-tag", "empty-field-fleet-tag", "shared-field-public-tag", "fleet-field-public-tag"],
+)
+def test_public_shared_tie_is_shared_and_needs_shared_clearance(
+    privacy: str, tags: tuple[str, ...]
+) -> None:
+    assert admit(_record(privacy=privacy, tags=tags), PUBLIC_ONLY).reason == "filtered_privacy"
+    shared_ok = {**RESOLVE, "clearance": frozenset({"public", "shared"})}
+    assert admit(_record(privacy=privacy, tags=tags), shared_ok).reason is None
+
+
+@pytest.mark.parametrize(
+    "tag", [" privacy:local-private", "\tsensitivity:private", " PRIVACY:local-private"]
+)
+def test_resolved_metadata_keeps_untrimmed_tags_for_the_contract(tag: str) -> None:
+    # MM0 (read_path.tag_levels) does not trim, so it resolved these to public;
+    # object_record_from_metadata must not drop them (review I1).
+    src = str(_ROOT / "src")
+    if src not in sys.path:
+        sys.path.insert(0, src)
+    from memfw.core.catalog_admit import object_record_from_metadata
+
+    obj = object_record_from_metadata(
+        "alpha", {"privacy": "public", "tags": [tag]}, effective_privacy="public"
+    )
+    assert tag in obj.tags
+    assert _privacy(obj) == "local-private"
+    assert admit(obj, RESOLVE).reason == "filtered_privacy"
+
+
+def test_resolved_metadata_still_drops_tags_mm0_counted() -> None:
+    src = str(_ROOT / "src")
+    if src not in sys.path:
+        sys.path.insert(0, src)
+    from memfw.core.catalog_admit import object_record_from_metadata
+
+    obj = object_record_from_metadata(
+        "alpha",
+        {"privacy": "public", "tags": ["privacy:local-private", "topic:x"]},
+        effective_privacy="local-private",
+    )
+    assert obj.tags == ("topic:x",)
+    assert _privacy(obj) == "local-private"
