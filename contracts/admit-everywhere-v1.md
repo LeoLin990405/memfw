@@ -18,7 +18,13 @@ existing path and its byte-level output are unchanged.
 | Recall coordinator | `MEMFW_CATALOG_ADMIT_RECALL=1` |
 
 Rollback is `unset <switch>` (or set it to `0`) and rerun the same build/query;
-the old function remains in place. Do not remove old filtering functions during
+the old function remains in place.
+
+QMD switch values (Leo 2026-11-25, 070-N50): `MEMFW_CATALOG_ADMIT_QMD` is on
+only when it is exactly `1`. Unset, `0`, the empty string and whitespace-only
+values are off; any other value raises `ValueError`. Off keeps the legacy
+path, so an empty value never relaxes the §5 QMD privacy default. A CLI
+`--tenant ''` means the default tenant (`""`). Do not remove old filtering functions during
 this contract version. Each projection migration is a separate commit.
 
 New calls use only `memfw_catalog_contract.admit` and `ObjectRecord` /
