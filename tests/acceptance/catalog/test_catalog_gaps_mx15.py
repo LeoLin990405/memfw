@@ -620,7 +620,7 @@ MEMORY = (
 #: notes root (see MX2 ``SIDECAR_PATH_CONVENTION`` -- the open §5 dispute is
 #: pinned there, not here).
 NOTE_PATH = "alpha.md"
-SIDECAR_OK = {"path": NOTE_PATH, "tenant": "default", "privacy": "shared", "about": "[]"}
+SIDECAR_OK = {"path": NOTE_PATH, "tenant": "''", "privacy": "shared", "about": "[]"}
 
 YAML_VALUES = {
     "null": "null",
@@ -686,7 +686,7 @@ def make_vault(
     *,
     sidecar: Mapping[str, str | None] | None = SIDECAR_OK,
     sidecar_raw: str | None = None,
-    tenant_line: str = "tenant: default\n",
+    tenant_line: str = "tenant: ''\n",
     candidate: str | None = None,
 ) -> Path:
     for name in ("memories", "notes", "note-meta", "_candidates/links"):
@@ -809,7 +809,7 @@ def test_a_blank_or_non_string_about_item_fails_the_build(tmp_path: Path, varian
     require_command(tmp_path, "catalog")
     raw = (
         "---\n"
-        f"path: {NOTE_PATH}\ntenant: default\nprivacy: shared\nabout:\n  - {YAML_VALUES[variant]}\n"
+        f"path: {NOTE_PATH}\ntenant: ''\nprivacy: shared\nabout:\n  - {YAML_VALUES[variant]}\n"
         "---\n"
     )
     root = make_vault(tmp_path / "v", sidecar_raw=raw)
@@ -888,7 +888,7 @@ def test_the_well_formed_fixture_builds(tmp_path: Path) -> None:
     proc = build(tmp_path, root)
     assert proc.returncode == 0, tail(proc)
     note = row_for(root, f"kh:{NOTE_PATH}")
-    assert (note.get("tenant"), note.get("privacy")) == ("default", "shared"), note
+    assert (note.get("tenant"), note.get("privacy")) == ("", "shared"), note
 
 
 # ===========================================================================

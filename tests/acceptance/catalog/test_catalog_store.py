@@ -148,7 +148,7 @@ created_at: '2026-11-23T00:00:00.000000Z'
 updated_at: '2026-11-23T00:00:00.000000Z'
 layer: current
 tier: hot
-tenant: {tenant}
+tenant: {tenant_yaml}
 source: manual
 provenance: human-authored
 anchor: null
@@ -171,7 +171,7 @@ recorded_at: '2026-11-23T00:00:00.000000Z'
 
 SIDECAR_TEMPLATE = """---
 path: {path}
-tenant: {tenant}
+tenant: {tenant_yaml}
 privacy: {privacy}
 about:
 {about}---
@@ -211,6 +211,16 @@ def sidecar_digest(rel_path: str) -> str:
     this machine for non-ASCII paths.
     """
     return sha256_bytes(nfc(rel_path).encode("utf-8"))
+
+
+def yaml_tenant(tenant: str) -> str:
+    """The tenant as a double-quoted YAML scalar.
+
+    catalog-store-v1 §5 (070-N47): the canonical tenant is ``""`` and a
+    single-tenant vault writes ``tenant: ""``; a bare ``tenant:`` would be
+    YAML null, so the value is always quoted.
+    """
+    return json.dumps(tenant, ensure_ascii=False)
 
 
 def _as_text(raw: bytes) -> str:
@@ -332,12 +342,12 @@ class SyntheticVault:
         mid: str,
         *,
         tags: Sequence[str] = (),
-        tenant: str = "default",
+        tenant: str = "",
         body: str = MEMORY_BODY_MARK,
     ) -> Path:
         tag_block = "".join(f"  - {tag}\n" for tag in tags) if tags else "  []\n"
         text = MEMORY_TEMPLATE.format(
-            mid=mid, title=f"Memory {mid}", tenant=tenant, tags=tag_block, body=body
+            mid=mid, title=f"Memory {mid}", tenant_yaml=yaml_tenant(tenant), tags=tag_block, body=body
         )
         path = self.root / "memories" / f"{mid}.md"
         path.write_text(text, encoding="utf-8")
@@ -353,7 +363,7 @@ class SyntheticVault:
         self,
         note_file: str,
         *,
-        tenant: str = "default",
+        tenant: str = "",
         privacy: str = "shared",
         about: Sequence[str] = (),
         body: str = "",
@@ -371,7 +381,7 @@ class SyntheticVault:
         digest_input = digest_path if digest_path is not None else spelled
         about_block = "".join(f"  - {item}\n" for item in about) if about else "  []\n"
         text = SIDECAR_TEMPLATE.format(
-            path=spelled, tenant=tenant, privacy=privacy, about=about_block, body=body
+            path=spelled, tenant_yaml=yaml_tenant(tenant), privacy=privacy, about=about_block, body=body
         )
         digest = sidecar_digest(digest_input)
         path = self.root / "note-meta" / f"{digest}.md"
@@ -418,12 +428,12 @@ def vault(tmp_path: Path) -> SyntheticVault:
     )
     v.add_sidecar(
         ALPHA_NOTE_PATH,
-        tenant="default",
+        tenant="",
         privacy="shared",
         about=("concept:example",),
         body=SIDECAR_BODY_MARK,
     )
-    v.add_sidecar(BETA_NOTE_FILE, tenant="default", privacy="local-private", about=())
+    v.add_sidecar(BETA_NOTE_FILE, tenant="", privacy="local-private", about=())
     v.add_candidates(
         "batch.jsonl",
         [
@@ -770,7 +780,7 @@ def test_note_tenant_and_privacy_come_from_the_sidecar(catalog_cli, vault: Synth
     ]
     assert rows, "没有找到 alpha 笔记的对象行"
     for row in rows:
-        assert row.get("tenant") == "default", f"tenant 不是旁车里的值：{row.get('tenant')!r}"
+        assert row.get("tenant") == "", f"tenant 不是旁车里的规范值 ''（070-N47）：{row.get('tenant')!r}"
         assert row.get("privacy") == "shared", f"privacy 不是旁车里的值：{row.get('privacy')!r}"
     for row in object_rows(vault.database()):
         assert row.get("privacy") in (None, "public", "shared", "local-private", "unknown"), (
@@ -805,7 +815,10 @@ def test_a_note_without_a_sidecar_follows_the_vault_defaults(
     rows = [row for row in object_rows(v.database()) if ALPHA_NOTE_PATH in str(row.get("ref", ""))]
     assert rows, "没有找到 alpha 笔记的对象行"
     for row in rows:
-        assert row.get("tenant") == "default", f"tenant 没有走 vault 默认：{row.get('tenant')!r}"
+        # 070-N47 (catalog-store-v1 §5): the vault's default tenant is the fixed
+        # canonical "" and "this release reads no vault configuration key for
+        # it", so the tenant key written above must not change the note tenant.
+        assert row.get("tenant") == "", f"tenant 不是规范值 ''（070-N47，本版不读 vault 配置键）：{row.get('tenant')!r}"
         assert row.get("privacy") == "shared", f"privacy 没有走 vault 默认：{row.get('privacy')!r}"
 
 
@@ -936,7 +949,7 @@ def _conflicting_vault(tmp_path: Path, name: str) -> SyntheticVault:
     v.add_memory("m-alpha", tags=("fleet_path:dup",))
     v.add_memory("m-beta", tags=("fleet_path:dup",))
     v.add_note(ALPHA_NOTE_FILE, heading=ALPHA_HEADING, body=ALPHA_BODY_MARK)
-    v.add_sidecar(ALPHA_NOTE_FILE, tenant="default", privacy="shared", about=())
+    v.add_sidecar(ALPHA_NOTE_FILE, tenant="", privacy="shared", about=())
     return v
 
 
@@ -1033,7 +1046,7 @@ def test_a_conflicting_build_leaves_the_old_catalogue_untouched(
     v = SyntheticVault(tmp_path / "vault-keepold")
     v.add_memory("m-alpha", tags=("fleet_path:alpha",))
     v.add_note(ALPHA_NOTE_FILE, heading=ALPHA_HEADING, body=ALPHA_BODY_MARK)
-    v.add_sidecar(ALPHA_NOTE_FILE, tenant="default", privacy="shared", about=())
+    v.add_sidecar(ALPHA_NOTE_FILE, tenant="", privacy="shared", about=())
     proc = build(v)
     expect_build_ok(proc)
     before = v.database().read_bytes()
@@ -1226,8 +1239,8 @@ def test_candidate_file_order_does_not_change_the_link_rows(
         v.add_memory("m-beta", tags=("fleet_path:beta",))
         v.add_note(ALPHA_NOTE_FILE, heading=ALPHA_HEADING, body=ALPHA_BODY_MARK)
         v.add_note(BETA_NOTE_FILE, heading=BETA_HEADING, body=BETA_BODY_MARK)
-        v.add_sidecar(ALPHA_NOTE_FILE, tenant="default", privacy="shared", about=())
-        v.add_sidecar(BETA_NOTE_FILE, tenant="default", privacy="shared", about=())
+        v.add_sidecar(ALPHA_NOTE_FILE, tenant="", privacy="shared", about=())
+        v.add_sidecar(BETA_NOTE_FILE, tenant="", privacy="shared", about=())
         v.add_candidates("batch.jsonl", order)
         proc = build(v)
         expect_build_ok(proc)
@@ -1315,7 +1328,7 @@ def test_the_sidecar_path_is_the_vault_relative_path_the_contract_fixes(
     v.add_note(ALPHA_NOTE_FILE, heading=ALPHA_HEADING, body=ALPHA_BODY_MARK)
     v.add_sidecar(
         ALPHA_NOTE_FILE,
-        tenant="default",
+        tenant="",
         privacy="shared",
         about=(),
         convention=VAULT_RELATIVE_PATH_CONVENTION,
@@ -1363,7 +1376,7 @@ def test_the_sidecar_path_is_nfc_normalized(catalog_cli, tmp_path: Path) -> None
     # name is the NFC digest while the frontmatter carries the NFD spelling.
     v.add_sidecar(
         rel_path,
-        tenant="default",
+        tenant="",
         privacy="shared",
         about=(),
         spelled_path=rel_path,
@@ -1379,7 +1392,7 @@ def test_a_sidecar_with_a_wrong_digest_is_a_build_error(catalog_cli, tmp_path: P
     v.add_note(ALPHA_NOTE_FILE, heading=ALPHA_HEADING, body=ALPHA_BODY_MARK)
     v.add_sidecar(
         ALPHA_NOTE_FILE,
-        tenant="default",
+        tenant="",
         privacy="shared",
         about=(),
         digest_path="other.md",
@@ -1392,7 +1405,7 @@ def test_a_sidecar_for_an_unknown_note_is_a_build_error(catalog_cli, tmp_path: P
     """Section 5: an unknown path is a build error."""
     v = SyntheticVault(tmp_path / "vault-unknownpath")
     v.add_note(ALPHA_NOTE_FILE, heading=ALPHA_HEADING, body=ALPHA_BODY_MARK)
-    v.add_sidecar("does-not-exist.md", tenant="default", privacy="shared", about=())
+    v.add_sidecar("does-not-exist.md", tenant="", privacy="shared", about=())
     proc = build(v)
     assert proc.returncode != 0, "旁车指向不存在的笔记时构建必须失败"
 
@@ -1401,10 +1414,10 @@ def test_two_sidecars_claiming_one_note_is_a_build_error(catalog_cli, tmp_path: 
     """Section 5: duplicate ownership is a build error."""
     v = SyntheticVault(tmp_path / "vault-dupowner")
     v.add_note(ALPHA_NOTE_FILE, heading=ALPHA_HEADING, body=ALPHA_BODY_MARK)
-    v.add_sidecar(ALPHA_NOTE_FILE, tenant="default", privacy="shared", about=())
+    v.add_sidecar(ALPHA_NOTE_FILE, tenant="", privacy="shared", about=())
     other = v.add_sidecar(
         ALPHA_NOTE_FILE,
-        tenant="default",
+        tenant="",
         privacy="shared",
         about=(),
         digest_path="alpha.md-duplicate",
@@ -1418,7 +1431,7 @@ def test_an_invalid_sidecar_privacy_fails_closed(catalog_cli, tmp_path: Path) ->
     """Section 5: an invalid or unknown privacy value fails closed."""
     v = SyntheticVault(tmp_path / "vault-badprivacy")
     v.add_note(ALPHA_NOTE_FILE, heading=ALPHA_HEADING, body=ALPHA_BODY_MARK)
-    v.add_sidecar(ALPHA_NOTE_FILE, tenant="default", privacy="not-a-privacy-class", about=())
+    v.add_sidecar(ALPHA_NOTE_FILE, tenant="", privacy="not-a-privacy-class", about=())
     proc = build(v)
     if proc.returncode == 0:
         rows = [
@@ -1437,7 +1450,7 @@ def test_about_must_be_a_list(catalog_cli, tmp_path: Path) -> None:
     path.write_text(
         "---\n"
         f"path: {ALPHA_NOTE_PATH}\n"
-        "tenant: default\n"
+        'tenant: ""\n'
         "privacy: shared\n"
         "about: concept:example\n"
         "---\n",
@@ -1501,7 +1514,7 @@ def test_a_candidate_may_not_inject_an_authored_origin(catalog_cli, tmp_path: Pa
     v = SyntheticVault(tmp_path / "vault-origin")
     v.add_memory("m-alpha", tags=("fleet_path:alpha",))
     v.add_note(ALPHA_NOTE_FILE, heading=ALPHA_HEADING, body=ALPHA_BODY_MARK)
-    v.add_sidecar(ALPHA_NOTE_FILE, tenant="default", privacy="shared", about=())
+    v.add_sidecar(ALPHA_NOTE_FILE, tenant="", privacy="shared", about=())
     v.add_candidates(
         "batch.jsonl",
         [
@@ -1525,7 +1538,7 @@ def test_a_candidate_weight_must_be_finite(catalog_cli, tmp_path: Path, literal:
     v = SyntheticVault(tmp_path / f"vault-weight-{literal}")
     v.add_memory("m-alpha", tags=("fleet_path:alpha",))
     v.add_note(ALPHA_NOTE_FILE, heading=ALPHA_HEADING, body=ALPHA_BODY_MARK)
-    v.add_sidecar(ALPHA_NOTE_FILE, tenant="default", privacy="shared", about=())
+    v.add_sidecar(ALPHA_NOTE_FILE, tenant="", privacy="shared", about=())
     v.add_candidates(
         "batch.jsonl",
         [
@@ -1546,7 +1559,7 @@ def test_candidate_evidence_may_not_carry_a_body(
     v = SyntheticVault(tmp_path / f"vault-evidence-{bad_field}")
     v.add_memory("m-alpha", tags=("fleet_path:alpha",))
     v.add_note(ALPHA_NOTE_FILE, heading=ALPHA_HEADING, body=ALPHA_BODY_MARK)
-    v.add_sidecar(ALPHA_NOTE_FILE, tenant="default", privacy="shared", about=())
+    v.add_sidecar(ALPHA_NOTE_FILE, tenant="", privacy="shared", about=())
     v.add_candidates(
         "batch.jsonl",
         [
@@ -1587,7 +1600,7 @@ def test_candidate_endpoint_kinds_are_derived_not_taken_from_the_sidecar(
     v = SyntheticVault(tmp_path / "vault-srckind")
     v.add_memory("m-alpha", tags=("fleet_path:alpha",))
     v.add_note(ALPHA_NOTE_FILE, heading=ALPHA_HEADING, body=ALPHA_BODY_MARK)
-    v.add_sidecar(ALPHA_NOTE_FILE, tenant="default", privacy="shared", about=())
+    v.add_sidecar(ALPHA_NOTE_FILE, tenant="", privacy="shared", about=())
     v.add_candidates(
         "batch.jsonl",
         [
@@ -1621,7 +1634,7 @@ def test_unknown_candidate_fields_are_rejected(catalog_cli, tmp_path: Path) -> N
     v = SyntheticVault(tmp_path / "vault-unknownfield")
     v.add_memory("m-alpha", tags=("fleet_path:alpha",))
     v.add_note(ALPHA_NOTE_FILE, heading=ALPHA_HEADING, body=ALPHA_BODY_MARK)
-    v.add_sidecar(ALPHA_NOTE_FILE, tenant="default", privacy="shared", about=())
+    v.add_sidecar(ALPHA_NOTE_FILE, tenant="", privacy="shared", about=())
     v.add_candidates(
         "batch.jsonl",
         [
@@ -1657,7 +1670,7 @@ def test_a_malformed_candidate_fails_the_build(
     v = SyntheticVault(tmp_path / f"vault-badcand-{name}")
     v.add_memory("m-alpha", tags=("fleet_path:alpha",))
     v.add_note(ALPHA_NOTE_FILE, heading=ALPHA_HEADING, body=ALPHA_BODY_MARK)
-    v.add_sidecar(ALPHA_NOTE_FILE, tenant="default", privacy="shared", about=())
+    v.add_sidecar(ALPHA_NOTE_FILE, tenant="", privacy="shared", about=())
     base = {
         "relation": "cites",
         "src": "mem:m-alpha",
@@ -1689,13 +1702,13 @@ def test_loading_candidates_never_approves_them(catalog_cli, tmp_path: Path) -> 
     plain = SyntheticVault(tmp_path / "vault-nocand")
     plain.add_memory("m-alpha", tags=("fleet_path:alpha",))
     plain.add_note(ALPHA_NOTE_FILE, heading=ALPHA_HEADING, body=ALPHA_BODY_MARK)
-    plain.add_sidecar(ALPHA_NOTE_FILE, tenant="default", privacy="shared", about=())
+    plain.add_sidecar(ALPHA_NOTE_FILE, tenant="", privacy="shared", about=())
     expect_build_ok(build(plain))
 
     with_cand = SyntheticVault(tmp_path / "vault-cand")
     with_cand.add_memory("m-alpha", tags=("fleet_path:alpha",))
     with_cand.add_note(ALPHA_NOTE_FILE, heading=ALPHA_HEADING, body=ALPHA_BODY_MARK)
-    with_cand.add_sidecar(ALPHA_NOTE_FILE, tenant="default", privacy="shared", about=())
+    with_cand.add_sidecar(ALPHA_NOTE_FILE, tenant="", privacy="shared", about=())
     with_cand.add_candidates(
         "batch.jsonl",
         [
@@ -1797,10 +1810,10 @@ def _failure_modes() -> list[tuple[str, Any]]:
             ],
         )),
         ("bad-sidecar-digest", lambda v: v.add_sidecar(
-            ALPHA_NOTE_PATH, tenant="default", privacy="shared", about=(), digest_path="other.md"
+            ALPHA_NOTE_PATH, tenant="", privacy="shared", about=(), digest_path="other.md"
         )),
         ("bad-privacy", lambda v: v.add_sidecar(
-            ALPHA_NOTE_PATH, tenant="default", privacy="not-a-class", about=()
+            ALPHA_NOTE_PATH, tenant="", privacy="not-a-class", about=()
         )),
         ("legacy-conflict", lambda v: v.add_memory("m-gamma", tags=("fleet_path:alpha",))),
     ]
@@ -1814,7 +1827,7 @@ def test_a_failed_build_keeps_the_old_catalogue_byte_for_byte(
     v = SyntheticVault(tmp_path / f"vault-fail-{mode}")
     v.add_memory("m-alpha", tags=("fleet_path:alpha",))
     v.add_note(ALPHA_NOTE_FILE, heading=ALPHA_HEADING, body=ALPHA_BODY_MARK)
-    v.add_sidecar(ALPHA_NOTE_FILE, tenant="default", privacy="shared", about=())
+    v.add_sidecar(ALPHA_NOTE_FILE, tenant="", privacy="shared", about=())
     expect_build_ok(build(v))
     before = v.database().read_bytes()
     before_export = export(v).stdout
@@ -1836,7 +1849,7 @@ def test_a_failed_build_leaves_no_partial_catalogue(
     v = SyntheticVault(tmp_path / f"vault-partial-{mode}")
     v.add_memory("m-alpha", tags=("fleet_path:alpha",))
     v.add_note(ALPHA_NOTE_FILE, heading=ALPHA_HEADING, body=ALPHA_BODY_MARK)
-    v.add_sidecar(ALPHA_NOTE_FILE, tenant="default", privacy="shared", about=())
+    v.add_sidecar(ALPHA_NOTE_FILE, tenant="", privacy="shared", about=())
     for name, mutate in _failure_modes():
         if name == mode:
             mutate(v)

@@ -1220,7 +1220,7 @@ def test_the_deletion_is_processed_in_the_same_transaction(tmp_path) -> None:
     sidecar = vault / "note-meta"
     sidecar.mkdir(parents=True, exist_ok=True)
     (sidecar / f"{'0' * 64}.md").write_text(
-        "---\npath: relative/note.md\ntenant: default\nprivacy: nonsense\n---\n",
+        "---\npath: relative/note.md\ntenant: \"\"\nprivacy: nonsense\n---\n",
         encoding="utf-8",
     )
 
