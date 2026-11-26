@@ -161,6 +161,46 @@ class WriteValidationError(ValueError):
     """Raised when a write request violates structural or path-safety constraints."""
 
 
+# memory-write-v1 §2.2 (Leo 2026-11-25, 070-N36): key names an agent may not
+# declare through ``extra``; the server or downstream readers own them.
+# Matched literally (the contract does not specify case/whitespace folding);
+# ``_RESERVED_EXTRA_KEYS`` above still applies its own strip+casefold check.
+_CONTRACT_RESERVED_EXTRA_NAMES: Final[frozenset[str]] = frozenset(
+    {
+        "privacy",
+        "privacy_class",
+        "sensitivity",
+        "sensitivity_class",
+        "authority",
+        "actor",
+        "human_decision",
+        "status",
+        "lifecycle",
+        "entry_path",
+        "created_at",
+        "recorded_at",
+    }
+)
+_CONTRACT_RESERVED_EXTRA_PREFIXES: Final[tuple[str, ...]] = ("source_", "lint_", "quarantine")
+
+
+def _reject_reserved_extra_keys(extra: Any) -> None:
+    """Reject ``extra`` that is not a mapping or carries a contract-reserved key."""
+
+    if extra is None:
+        return
+    if not isinstance(extra, Mapping):
+        raise WriteValidationError("extra must be a mapping")
+    for key in extra:
+        name = str(key)
+        if name in _CONTRACT_RESERVED_EXTRA_NAMES or name.startswith(
+            _CONTRACT_RESERVED_EXTRA_PREFIXES
+        ):
+            raise WriteValidationError(
+                f"extra key {name!r} is reserved for server-managed fields"
+            )
+
+
 class _SingleLine(str):
     """String tagged for single-line double-quoted YAML scalar rendering."""
 
@@ -447,6 +487,7 @@ def coerce_write_request(raw: WriteRequest | Mapping[str, Any]) -> WriteRequest:
 
     if isinstance(raw, WriteRequest):
         _validate_request_field_types(raw)
+        _reject_reserved_extra_keys(raw.extra)
         return raw
     if not isinstance(raw, Mapping):
         raise WriteValidationError("write request must be a WriteRequest or mapping")
@@ -469,6 +510,7 @@ def coerce_write_request(raw: WriteRequest | Mapping[str, Any]) -> WriteRequest:
     raw_extra = raw.get("extra")
     if raw_extra is not None and not isinstance(raw_extra, Mapping):
         raise WriteValidationError("extra must be a mapping")
+    _reject_reserved_extra_keys(raw_extra)
     raw_tenant = raw.get("tenant")
     if raw_tenant is None:
         raw_tenant = ""

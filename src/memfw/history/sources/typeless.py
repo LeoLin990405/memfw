@@ -111,9 +111,15 @@ def _is_truthy(value: Any) -> bool:
 
 
 def _is_encrypted_mapping(mapping: Mapping[str, Any]) -> bool:
+    """Return True for an encrypted envelope (typeless-ingest-v1 §4.2, 070-N18).
+
+    ``_encrypted``/``encrypted`` set to ``True``, or the mere presence of either
+    ``_key`` or ``_data`` (any value), marks the whole object as an envelope.
+    """
+
     if mapping.get("_encrypted") is True or mapping.get("encrypted") is True:
         return True
-    return bool(mapping.get("_key")) and bool(mapping.get("_data"))
+    return "_key" in mapping or "_data" in mapping
 
 
 def _looks_encrypted_text(text: str) -> bool:
@@ -154,6 +160,8 @@ def _strip_encrypted(value: Any) -> Any:
                 continue
             items.append(sub)
         return items
+    if isinstance(value, str) and _looks_encrypted_text(value):
+        return None
     return value
 
 
@@ -205,6 +213,8 @@ def _parse_audio_context(raw: Any) -> tuple[str, str, str]:
             summary = _collapse_ws(render(cleaned_list))
             return "", "", _truncate(summary, MAX_AUDIO_CONTEXT_SUMMARY_CHARS)
         if isinstance(parsed, str):
+            if _looks_encrypted_text(parsed):
+                return "", "", ""
             summary = _collapse_ws(parsed)
             return "", "", _truncate(summary, MAX_AUDIO_CONTEXT_SUMMARY_CHARS)
         return "", "", ""
@@ -215,6 +225,8 @@ def _parse_audio_context(raw: Any) -> tuple[str, str, str]:
         except (ValueError, RecursionError):
             decoded = text
         if isinstance(decoded, str):
+            if _looks_encrypted_text(decoded):
+                return "", "", ""
             summary = _collapse_ws(decoded)
             return "", "", _truncate(summary, MAX_AUDIO_CONTEXT_SUMMARY_CHARS)
         return "", "", ""
