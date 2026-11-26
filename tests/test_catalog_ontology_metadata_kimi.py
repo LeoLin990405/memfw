@@ -140,7 +140,7 @@ def _catalog(tmp_path: Path) -> tuple[Path, Path]:
             "dst": "concept:tool:hammer",
             "origin": "candidate",
             "weight": 0.5,
-            "evidence": [],
+            "evidence": {},
         },
         {
             "relation": "promoted_from",
@@ -148,7 +148,7 @@ def _catalog(tmp_path: Path) -> tuple[Path, Path]:
             "dst": "kh:hammer.md",
             "origin": "candidate",
             "weight": 0.5,
-            "evidence": [],
+            "evidence": {},
         },
         {
             "relation": "answered_by",
@@ -156,7 +156,7 @@ def _catalog(tmp_path: Path) -> tuple[Path, Path]:
             "dst": "card:card-one",
             "origin": "candidate",
             "weight": 0.5,
-            "evidence": [],
+            "evidence": {},
         },
         {
             "relation": "explains",
@@ -164,7 +164,7 @@ def _catalog(tmp_path: Path) -> tuple[Path, Path]:
             "dst": "kh:hammer.md",
             "origin": "candidate",
             "weight": 0.5,
-            "evidence": [],
+            "evidence": {},
         },
         {
             "relation": "resolved_by",
@@ -172,7 +172,7 @@ def _catalog(tmp_path: Path) -> tuple[Path, Path]:
             "dst": "mem:m-hammer",
             "origin": "candidate",
             "weight": 0.5,
-            "evidence": [],
+            "evidence": {},
         },
     ]
     (candidates / "synthetic.jsonl").write_text(

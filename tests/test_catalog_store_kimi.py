@@ -78,7 +78,7 @@ def _vault(root: Path) -> None:
                 "dst": "kh:a.md",
                 "origin": "candidate",
                 "weight": 0.5,
-                "evidence": ["mem:mem-event"],
+                "evidence": {"producer": "mem:mem-event"},
             }
         )
         + "\n",

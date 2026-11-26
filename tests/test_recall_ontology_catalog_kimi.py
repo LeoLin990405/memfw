@@ -102,7 +102,7 @@ def _policy_catalog(tmp_path: Path) -> tuple[Path, Path]:
         "dst": "concept:tool:hammer",
         "origin": "candidate",
         "weight": 0.5,
-        "evidence": [],
+        "evidence": {},
     }
     candidate_path = root / "_candidates" / "links" / "about.jsonl"
     candidate_path.parent.mkdir(parents=True)
