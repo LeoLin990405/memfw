@@ -1,0 +1,24 @@
+[build-system]
+requires = ["hatchling==1.33.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "memfw-catalog-contract"
+version = "0.1.0"
+description = "Metadata-only catalogue refs, records, admission policy and fingerprints"
+readme = "README.md"
+requires-python = ">=3.11"
+license = "Apache-2.0"
+license-files = ["LICENSE", "NOTICE"]
+dependencies = []
+
+[project.entry-points."memfw.contracts"]
+catalog-v1 = "memfw_catalog_contract:CONTRACT"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/memfw_catalog_contract"]
+
+[tool.hatch.build.targets.wheel.force-include]
+"../../src/memfw/ports/refs.py" = "memfw_catalog_contract/refs.py"
+"../../src/memfw/ports/proxies.py" = "memfw_catalog_contract/proxies.py"
+"py.typed" = "memfw_catalog_contract/py.typed"

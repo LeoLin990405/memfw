@@ -206,19 +206,248 @@ def citation_ref_kind(ref: object) -> CitationRefKind:
     raise CitationRefError("citation ref must start with mem:, kh:, att: or wiki:")
 
 
+# ---------------------------------------------------------------------------
+# Catalogue ObjectRef (catalog-v1). These additions do not change CitationRef.
+
+MAX_OBJECT_REF_CHARS: Final = 512
+_OBJECT_CONTEXTS: Final = frozenset(
+    {"auto", "memory", "conversation", "history", "note_chunk", "edge"}
+)
+_CARD_ID_RE: Final = _MEMORY_ID_RE
+_APP_ID_RE: Final = re.compile(r"^[a-z0-9][a-z0-9_.-]{0,63}$")
+_SESSION_ID_RE: Final = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:@+=-]{0,199}$")
+_HISTORY_SOURCE_RE: Final = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
+_HISTORY_FID_RE: Final = re.compile(r"^[0-9a-f]{16}$")
+_CONCEPT_OID_RE: Final = re.compile(r"^concept:[A-Za-z0-9][A-Za-z0-9_.:-]{0,511}$")
+
+
+class ObjectRef(str):
+    """A canonical catalogue reference; ``kind`` is derived from its prefix.
+
+    ``context`` is required for ambiguous legacy bare ids. Invalid input raises
+    ``ValueError``; :func:`parse_object_ref` is the non-raising untrusted-input
+    entry point.
+    """
+
+    def __new__(cls, value: object, *, context: str = "auto") -> ObjectRef:
+        canonical = normalize_object_ref(value, context=context)
+        if canonical is None:
+            raise ValueError("malformed or ambiguous object ref")
+        return str.__new__(cls, canonical)
+
+    @property
+    def value(self) -> str:
+        return str(self)
+
+    @property
+    def kind(self) -> str:
+        if self.startswith(("mem:", "memory:")):
+            return "memory"
+        if self.startswith("kh:"):
+            return "note"
+        if self.startswith("note:"):
+            return "note_chunk"
+        if self.startswith("concept:"):
+            return "concept"
+        if self.startswith("card:"):
+            return "card"
+        if self.startswith("conv:"):
+            return "conversation"
+        if self.startswith("hist:"):
+            return "history"
+        if self.startswith("wiki:"):
+            return "wiki"
+        if self.startswith("att:"):
+            return "attachment_segment"
+        return "unknown"
+
+
+def _valid_decimal(value: str, *, positive: bool) -> bool:
+    if not value.isascii() or not value.isdigit() or len(value) > 18:
+        return False
+    if len(value) > 1 and value.startswith("0"):
+        return False
+    return value != "0" if positive else True
+
+
+def _normalize_note(value: str, context: str) -> str | None:
+    body = value[5:]
+    base, separator, possible_part = body.rpartition("#")
+    if separator and "#" in base and possible_part.isascii() and possible_part.isdigit():
+        if not _valid_decimal(possible_part, positive=True):
+            return None
+        try:
+            section = canonical_ref("kh:" + base)
+        except (UnicodeError, ValueError):
+            return None
+        if section is None:
+            return None
+        return f"note:{section[3:]}#{possible_part}"
+    try:
+        # A note without a part always becomes kh, including in note_chunk context.
+        return canonical_ref("kh:" + body)
+    except (UnicodeError, ValueError):
+        return None
+
+
+def _normalize_conversation(value: str) -> str | None:
+    body = value[5:] if value[:5].lower() == "conv:" else value
+    app, colon, position = body.partition(":")
+    if not colon:
+        return None
+    session = position
+    suffix = ""
+    if "@" in position:
+        session, _separator, offset = position.rpartition("@")
+        if not _valid_decimal(offset, positive=False):
+            return None
+        suffix = f"@{int(offset)}"
+    elif "#turn" in position:
+        session, _separator, turn = position.rpartition("#turn")
+        if not _valid_decimal(turn, positive=True):
+            return None
+        suffix = f"#turn{int(turn)}"
+    session = session[:-1] if session.endswith("/") else session
+    app = app.lower()
+    if not _APP_ID_RE.fullmatch(app) or not _SESSION_ID_RE.fullmatch(session):
+        return None
+    if ".." in session:
+        return None
+    return f"conv:{app}:{session}{suffix}"
+
+
+def _normalize_history(value: str) -> str | None:
+    body = value[5:] if value.startswith("hist:") else value
+    head, separator, offset = body.rpartition("@")
+    source, colon, fid = head.partition(":")
+    if not separator or not colon or not _HISTORY_SOURCE_RE.fullmatch(source):
+        return None
+    if not _valid_decimal(offset, positive=False):
+        return None
+    if not fid or len(fid) > 512 or "\\" in fid or _CONTROL_RE.search(fid):
+        return None
+    if fid.startswith("/") or any(part in ("", ".", "..") for part in fid.split("/")):
+        return None
+    if not _HISTORY_FID_RE.fullmatch(fid):
+        try:
+            fid.encode("utf-8", errors="strict")
+        except UnicodeError:
+            return None
+    return f"hist:{source}:{fid}@{int(offset)}"
+
+
+def _normalize_object_ref_unchecked(value: object, *, context: str = "auto") -> str | None:
+    """Internal canonicalizer; the public wrapper also bounds encoded output."""
+
+    if context not in _OBJECT_CONTEXTS:
+        return None
+    if isinstance(value, ObjectRef):
+        value = str(value)
+    if type(value) is not str or not value or len(value) > MAX_OBJECT_REF_CHARS:
+        return None
+    try:
+        if value.startswith(("mem:", "memory:")):
+            raw = "mem:" + value.split(":", 1)[1]
+            parsed = parse_memory_ref(raw)
+            if parsed is None or parsed[0].startswith(WIKI_RECORD_PREFIX):
+                return None
+            if context == "edge" and parsed[1] is not None:
+                return None
+            return canonical_ref(raw)
+        if value.startswith(("kh:", "att:", "wiki:")):
+            canonical = canonical_ref(value)
+            if (
+                canonical is not None
+                and value.startswith("att:")
+                and parse_attachment_ref(value) is None
+            ):
+                return None
+            return canonical
+        if value.startswith("note:"):
+            return _normalize_note(value, context)
+        if value.startswith("card:"):
+            return value if _CARD_ID_RE.fullmatch(value[5:]) else None
+        if value.startswith("concept:"):
+            return value if _CONCEPT_OID_RE.fullmatch(value) else None
+        if value[:5].lower() == "conv:":
+            return _normalize_conversation(value)
+        if value.startswith("hist:"):
+            return _normalize_history(value)
+        if context in ("memory", "edge"):
+            parsed = parse_memory_ref("mem:" + value)
+            if parsed is None or parsed[0].startswith(WIKI_RECORD_PREFIX):
+                return None
+            if context == "edge" and parsed[1] is not None:
+                return None
+            return canonical_ref("mem:" + value)
+        if context == "conversation":
+            return _normalize_conversation(value)
+        if context == "history":
+            return _normalize_history(value)
+    except (UnicodeError, ValueError, OverflowError):
+        return None
+    return None
+
+
+def normalize_object_ref(value: object, *, context: str = "auto") -> str | None:
+    """Canonical spelling with bounded input and output, or ``None``."""
+
+    canonical = _normalize_object_ref_unchecked(value, context=context)
+    if canonical is None or len(canonical) > MAX_OBJECT_REF_CHARS:
+        return None
+    return canonical
+
+
+def parse_object_ref(value: object, *, context: str = "auto") -> ObjectRef | None:
+    """Non-raising ObjectRef parser for untrusted input."""
+
+    try:
+        return ObjectRef(value, context=context)
+    except (UnicodeError, ValueError, OverflowError):
+        return None
+
+
+def object_ref_from_edge(node: object, node_kind: str = "memory") -> ObjectRef | None:
+    """Add the catalogue prefix to an edge-table node without guessing its kind."""
+
+    if node_kind != "memory":
+        return parse_object_ref(node)
+    if isinstance(node, str) and "@v" in node:
+        raise ValueError("edge nodes cannot carry a memory version")
+    return parse_object_ref(node, context="edge")
+
+
+def object_ref_to_edge(ref: object) -> str:
+    """The bare edge-table id; refuse every lossy or non-memory conversion."""
+
+    parsed = parse_object_ref(ref, context="memory")
+    if parsed is None or parsed.kind != "memory":
+        raise ValueError("edge conversion requires a memory ObjectRef")
+    memory = parse_memory_ref(str(parsed))
+    if memory is None or memory[1] is not None:
+        raise ValueError("edge conversion would drop a memory version")
+    return memory[0]
+
+
 __all__ = [
     "CITATION_REF_KINDS",
     "MAX_CITATION_REF_CHARS",
+    "MAX_OBJECT_REF_CHARS",
     "WIKI_PAGE_KEY_RE",
     "WIKI_RECORD_PREFIX",
     "WIKI_SECTIONS",
     "CitationRefError",
+    "ObjectRef",
     "canonical_ref",
     "note_ref",
     "CitationRefKind",
     "citation_ref_kind",
+    "normalize_object_ref",
+    "object_ref_from_edge",
+    "object_ref_to_edge",
     "parse_attachment_ref",
     "parse_memory_ref",
     "parse_note_ref",
+    "parse_object_ref",
     "parse_wiki_ref",
 ]
