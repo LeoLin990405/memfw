@@ -47,6 +47,12 @@ privacy, lifecycle, validity, archive state or change events itself.
 - Before enabling, each projection has a differential test showing the old and
   new paths return identical reasons, labels, weights and skip distributions,
   except the documented new privacy label.
+- Documented differences (Leo 2026-11-26, 070-N45): because tags now take part
+  in classification (catalog-v1 §4), a `sensitivity:public` or `privacy:<class>`
+  tag can give a different class than the legacy path, which read only
+  `sensitivity:` and treated `sensitivity:public` as unknown. These rows are
+  expected differences and the differential test lists them explicitly instead
+  of requiring identity.
 
 ## 3. Projection registration
 

@@ -94,6 +94,7 @@ Unknown always fails closed when privacy is checked.
 | absent, empty, `none`, `null`, `public` | `public` |
 | `fleet`, `shared` | `shared` |
 | `local-private` | `local-private` |
+| `private` in a `sensitivity:` tag only (Leo 2026-11-26, keeps legacy data recallable locally; never off-host) | `local-private` |
 | anything else, including a whitespace-only value | `unknown` |
 
 "Empty" means the zero-length string. A whitespace-only value is not empty and
@@ -107,6 +108,14 @@ recognised after trimming surrounding whitespace, with the prefix compared
 case-insensitively; its `<class>` maps through the table above, so
 `sensitivity:public` is `public` and `privacy:local-private` is
 `local-private`. Other prefixes such as `x-sensitivity:` do not qualify.
+
+Tag class matching (Leo 2026-11-26): the `<class>` after the colon is compared
+literally against the table: it is not case-folded and not trimmed, so
+`privacy:PUBLIC`, `privacy:Shared` and `privacy: public` (a space after the
+colon) are `unknown`, the same as the field layer (`normalize_privacy("PUBLIC")`
+is `unknown`). A tag with an empty class (`privacy:` or `sensitivity:`) is
+`unknown`, not `public`: the empty-is-public row applies only to the privacy
+field, never to a tag.
 
 Note sidecars are outside this table (Leo 2026-11-25, 070-N46): a
 human-confirmed `note-meta` sidecar must state its privacy, and null, empty or
