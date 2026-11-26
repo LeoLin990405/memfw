@@ -20,6 +20,7 @@ import ipaddress
 import json
 import socket
 import threading
+import unicodedata
 import urllib.request
 from collections.abc import Callable, Mapping, Sequence
 from math import isfinite
@@ -27,8 +28,12 @@ from typing import Any
 from urllib.parse import urlsplit
 
 BACKENDS = ("llama.cpp", "tei")
-REQUIRED = ("endpoint", "backend", "model", "timeout_seconds", "candidates")
-OPTIONAL = {"batch_size": 20, "retries": 1}
+# rerank-http-v1 section 1 item 3 / eval-tool-v1 section 2 (EVT-1): a block
+# without ``backend`` uses llama.cpp. The normalised block always names it, so
+# the manifest is the same whether or not the arm file wrote it.
+DEFAULT_BACKEND = "llama.cpp"
+REQUIRED = ("endpoint", "model", "timeout_seconds", "candidates")
+OPTIONAL = {"backend": DEFAULT_BACKEND, "batch_size": 20, "retries": 1}
 MAX_CANDIDATES = 200
 MAX_TIMEOUT = 600.0
 
@@ -59,9 +64,11 @@ def validate_rerank_config(raw: Any) -> dict[str, Any]:
         if key not in raw:
             raise ValueError(f"rerank_config_missing:{key}")
     endpoint = raw["endpoint"]
-    if not isinstance(endpoint, str) or not _loopback_url(endpoint):
+    if not endpoint_ok(endpoint):
         raise ValueError("rerank_config_invalid:endpoint")
-    backend = raw["backend"]
+    # Only a missing key takes the default. An explicit JSON null is a value,
+    # and like any other non-string it is rejected.
+    backend = raw["backend"] if "backend" in raw else DEFAULT_BACKEND
     if not isinstance(backend, str) or backend not in BACKENDS:
         raise ValueError("rerank_config_invalid:backend")
     model = raw["model"]
@@ -93,6 +100,24 @@ def _int_in(value: Any, low: int, high: int, key: str) -> int:
     if isinstance(value, bool) or not isinstance(value, int) or not low <= value <= high:
         raise ValueError(f"rerank_config_invalid:{key}")
     return value
+
+
+def endpoint_ok(endpoint: Any) -> bool:
+    """True when ``endpoint`` is a usable loopback URL, exactly as written.
+
+    The endpoint is whitespace sensitive (EVT-4/5): any whitespace or control
+    character, at either end or inside, rejects it. ``urlsplit`` drops
+    surrounding spaces and inner tabs and newlines, and urllib strips the ends
+    again, so without this check the string checked here and the address
+    requested could differ. Nothing is stripped; the checked string is the one
+    sent.
+    """
+
+    if not isinstance(endpoint, str) or not endpoint:
+        return False
+    if any(ch.isspace() or unicodedata.category(ch)[0] in "CZ" for ch in endpoint):
+        return False
+    return _loopback_url(endpoint)
 
 
 def _loopback_url(url: str) -> bool:
@@ -150,8 +175,9 @@ def _open(request: urllib.request.Request, timeout: float) -> bytes:
 def _open_once(request: urllib.request.Request, timeout: float) -> bytes:
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
     with opener.open(request, timeout=timeout) as response:
-        status = getattr(response, "status", 200)
-        if not 200 <= int(status) < 300:
+        # rerank-http-v1 section 3.1 item 1 (MX18-5): only 200 is success.
+        # 201, 204 and every other status are reranker_error (section 3.2).
+        if getattr(response, "status", None) != 200:
             raise OSError("reranker_error")
         return bytes(response.read())
 
@@ -168,6 +194,8 @@ class HttpRerank:
 
     def __init__(self, config: Mapping[str, Any], *, opener: Opener | None = None) -> None:
         self.config = dict(config)
+        if not endpoint_ok(self.config.get("endpoint")):
+            raise ValueError("rerank_config_invalid:endpoint")
         self._open = opener or _open
 
     def order(self, query: str, documents: Sequence[str]) -> list[int]:
@@ -283,6 +311,8 @@ __all__ = [
     "HttpRerank",
     "RerankError",
     "RerankInvalid",
+    "DEFAULT_BACKEND",
+    "endpoint_ok",
     "rerank_hits",
     "validate_rerank_config",
 ]
