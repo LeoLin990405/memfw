@@ -369,14 +369,17 @@ def test_backend_block_that_is_not_a_dict_is_invalid(value: Any) -> None:
 def test_each_required_key_is_reported_missing(key: str) -> None:
     cfg = _cfg(_GOOD_ENDPOINT)
     del cfg[key]
-    _reject(_arm_with(cfg), f"rerank_config_missing:{key}")
+    if key == "backend":
+        assert validate_arm(_arm_with(cfg))["rerank_backend"]["backend"] == "llama.cpp"
+    else:
+        _reject(_arm_with(cfg), f"rerank_config_missing:{key}")
 
 
 def test_first_missing_key_follows_the_spec_order() -> None:
     cfg = _cfg(_GOOD_ENDPOINT)
     for key in ("candidates", "model", "backend"):
         del cfg[key]
-    _reject(_arm_with(cfg), "rerank_config_missing:backend")
+    _reject(_arm_with(cfg), "rerank_config_missing:model")
 
 
 def test_unknown_keys_report_the_first_sorted() -> None:
