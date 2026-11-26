@@ -18,8 +18,9 @@ import json
 import os
 import subprocess
 import sys
+from collections.abc import Iterable, Sequence
 from pathlib import Path
-from typing import Any, Iterable, Sequence
+from typing import Any
 
 import pytest
 
@@ -208,7 +209,7 @@ def default_bank(root: Path, *, per_category: int = 2, held_out: int = 1) -> dic
     ho_ids: list[str] = []
     t = 0
     seq = 0
-    for cat_index, cat in enumerate(INTENT):
+    for cat in INTENT:
         prefix = {"alias": "alias", "stale": "stale", "conflict": "conflict",
                   "superseded": "superseded", "ordinary": "ordinary"}[cat]
         ids = [(q, "dev") for q in pick_ids(prefix, per_category, "dev")]
@@ -247,7 +248,9 @@ def default_bank(root: Path, *, per_category: int = 2, held_out: int = 1) -> dic
             (dev_ids if split == "dev" else ho_ids).append(qid)
     # one distractor memory that matches no question
     memories["mem:unrelated-sundial"] = "A sundial in the courtyard is painted green."
-    write_bank(root, questions, memories=memories, notes=notes, conversations=convs, aliases=aliases)
+    write_bank(
+        root, questions, memories=memories, notes=notes, conversations=convs, aliases=aliases
+    )
     return {"root": Path(root), "questions": questions, "dev_ids": dev_ids,
             "held_out_ids": ho_ids, "aliases": aliases}
 
@@ -257,7 +260,11 @@ def default_bank(root: Path, *, per_category: int = 2, held_out: int = 1) -> dic
 # --------------------------------------------------------------------------
 
 def clean_env(home: Path, extra: dict[str, str] | None = None) -> dict[str, str]:
-    env = {k: v for k, v in os.environ.items() if k not in PROXY_VARS and not k.startswith("MEMFW_")}
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if k not in PROXY_VARS and not k.startswith("MEMFW_")
+    }
     env["HOME"] = str(home)
     env["PYTHONDONTWRITEBYTECODE"] = "1"
     if extra:
@@ -265,8 +272,15 @@ def clean_env(home: Path, extra: dict[str, str] | None = None) -> dict[str, str]
     return env
 
 
-def run_module(module: str, args: Sequence[str], *, home: Path, cwd: Path | None = None,
-               extra_env: dict[str, str] | None = None, timeout: float = 300) -> subprocess.CompletedProcess:
+def run_module(
+    module: str,
+    args: Sequence[str],
+    *,
+    home: Path,
+    cwd: Path | None = None,
+    extra_env: dict[str, str] | None = None,
+    timeout: float = 300,
+) -> subprocess.CompletedProcess:
     """Run ``python -m <module> <args>`` from the repo root with a clean env."""
     return subprocess.run(
         [sys.executable, "-m", module, *args],
@@ -284,7 +298,11 @@ def write_arms(path: Path, arms: Sequence[dict[str, Any]]) -> Path:
 
 
 def read_jsonl(path: Path) -> list[dict[str, Any]]:
-    return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    return [
+        json.loads(line)
+        for line in path.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
 
 
 def file_bytes(out: Path) -> dict[str, bytes]:
@@ -324,28 +342,53 @@ def export_ref(ref: str, dest: Path) -> Path:
     return dest
 
 
-def run_module_at(tree: Path, module: str, args: Sequence[str], *, home: Path,
-                  extra_env: dict[str, str] | None = None, timeout: float = 300) -> subprocess.CompletedProcess:
+def run_module_at(
+    tree: Path,
+    module: str,
+    args: Sequence[str],
+    *,
+    home: Path,
+    extra_env: dict[str, str] | None = None,
+    timeout: float = 300,
+) -> subprocess.CompletedProcess:
     """Run ``python -m <module>`` against the source tree *tree* (exported ref)."""
     tree = Path(tree)
     paths = [str(tree), str(tree / "src")]
-    for pkg in sorted((tree / "packages").glob("*/src")) + sorted((tree / "packages" / "adapters").glob("*/src")):
+    for pkg in (
+        sorted((tree / "packages").glob("*/src"))
+        + sorted((tree / "packages" / "adapters").glob("*/src"))
+    ):
         paths.append(str(pkg))
     env = clean_env(home, extra_env)
     env["PYTHONPATH"] = os.pathsep.join(paths)
     return subprocess.run(
-        [sys.executable, "-m", module, *args], cwd=str(tree), env=env,
-        capture_output=True, text=True, timeout=timeout,
+        [sys.executable, "-m", module, *args],
+        cwd=str(tree),
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=timeout,
     )
 
 
-def run_python_at(tree: Path, code: str, *, home: Path, timeout: float = 300) -> subprocess.CompletedProcess:
+def run_python_at(
+    tree: Path, code: str, *, home: Path, timeout: float = 300
+) -> subprocess.CompletedProcess:
     """Run a snippet with ``python -c`` against the source tree *tree*."""
     tree = Path(tree)
     paths = [str(tree), str(tree / "src")]
-    for pkg in sorted((tree / "packages").glob("*/src")) + sorted((tree / "packages" / "adapters").glob("*/src")):
+    for pkg in (
+        sorted((tree / "packages").glob("*/src"))
+        + sorted((tree / "packages" / "adapters").glob("*/src"))
+    ):
         paths.append(str(pkg))
     env = clean_env(home)
     env["PYTHONPATH"] = os.pathsep.join(paths)
-    return subprocess.run([sys.executable, "-c", code], cwd=str(tree), env=env,
-                          capture_output=True, text=True, timeout=timeout)
+    return subprocess.run(
+        [sys.executable, "-c", code],
+        cwd=str(tree),
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+    )
