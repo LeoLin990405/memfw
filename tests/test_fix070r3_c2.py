@@ -247,30 +247,46 @@ def test_over_cap_nested_field_drops_whole_audio_context(
 
 
 @pytest.mark.parametrize("depth", [300, 5_000, 30_000])
-def test_malicious_deep_brackets_dropped_fast(
+def test_deep_brackets_bounded_and_consistent(
     depth: int, caplog: pytest.LogCaptureFixture
 ) -> None:
+    # I1: no bracket-nesting cap; envelopes inside are still found and dropped.
     caplog.set_level(logging.DEBUG, logger=_LOGGER)
-    deep = "[" * depth + json.dumps({"_key": K}) + "]" * depth
+    deep_env = "[" * depth + json.dumps({"_key": K}) + "]" * depth
     plain_deep = "[" * depth + json.dumps(PLAIN) + "]" * depth
-    raws = [
-        json.dumps({"cwd": "/tmp/w/proj", "blob": deep}),
-        json.dumps({"cwd": "/tmp/w/proj", "blob": plain_deep}),
-        json.dumps(deep),
-        json.dumps(plain_deep),
-        json.dumps({"app": "Notes", "blob": json.dumps(json.dumps(deep))}),
-    ]
-    if depth >= 1_000:  # raw top-level brackets: used to raise RecursionError
-        raws += [deep, plain_deep]
     t0 = time.perf_counter()
-    for raw in raws:
-        assert _parse_audio_context(raw) == EMPTY
+    for raw in (
+        json.dumps(deep_env),
+        json.dumps(json.dumps(deep_env)),
+        json.dumps({"cwd": "/tmp/w/proj", "blob": deep_env}),
+        json.dumps({"app": "Notes", "blob": json.dumps(json.dumps(deep_env))}),
+    ):
+        triple = _parse_audio_context(raw)
+        _clean(triple)
+        assert "[[[" not in triple[2]
+    # plaintext deep brackets in a string field / JSON string: kept (any depth)
+    assert _parse_audio_context(json.dumps(plain_deep))[2].startswith("[[[")
+    cwd, _p, summary = _parse_audio_context(json.dumps({"cwd": "/tmp/w/proj", "b": plain_deep}))
+    assert cwd == "/tmp/w/proj" and summary.startswith("cwd: /tmp/w/proj; b:")
+    # raw top-level brackets: kept below the recursion limit, fail closed above it
+    if depth < 1_000:
+        assert _parse_audio_context(plain_deep)[2]
+        _clean(_parse_audio_context(deep_env))
+        assert _limits(caplog) == []
+    else:
+        assert _parse_audio_context(plain_deep) == EMPTY
+        assert _parse_audio_context(deep_env) == EMPTY
+        assert _limits(caplog) == ["recursion", "recursion"]
     assert time.perf_counter() - t0 < 2.0
-    limits = _limits(caplog)
-    assert len(limits) == len(raws)
-    assert set(limits) <= {"nest_depth", "recursion"}
-    if depth >= 1_000:
-        assert "recursion" in limits
+
+
+def test_i1_review_repro_257_brackets_kept() -> None:
+    deep = "[" * 257 + '"x"' + "]" * 257
+    assert _parse_audio_context(json.dumps(deep))[2].startswith("[[[")
+    assert _parse_audio_context(json.dumps({"app": "Notes", "b": deep}))[2].startswith(
+        "app: Notes; b:"
+    )
+    assert _parse_audio_context(deep)[2]  # top level, same content: also kept
 
 
 @pytest.mark.parametrize(
@@ -302,7 +318,7 @@ def test_reader_survives_too_deep_rows(
         ("Before.", json.dumps({"app": "Mail"})),
         ("Raw brackets.", deep),
         ("Raw plain brackets.", "[" * 5_000 + json.dumps(PLAIN) + "]" * 5_000),
-        ("Nested brackets.", json.dumps({"cwd": "/tmp/w/proj", "b": deep})),
+        ("Nested brackets.", json.dumps({"app": "Notes", "b": deep})),
         ("After.", json.dumps({"cwd": "/tmp/w/proj", "note": _enc(PLAIN, 5)})),
     ]
     t0 = time.perf_counter()
@@ -312,7 +328,7 @@ def test_reader_survives_too_deep_rows(
         "Before.\n[audio_context] app: Mail",
         "Raw brackets.",
         "Raw plain brackets.",
-        "Nested brackets.",
+        "Nested brackets.\n[audio_context] app: Notes",
     ]
     assert texts[4].startswith("After.\n[audio_context] cwd: /tmp/w/proj") and PLAIN in texts[4]
     for marker in (K, D, E):
@@ -320,7 +336,7 @@ def test_reader_survives_too_deep_rows(
     assert '"/tmp/w/proj", "proj"' in blob  # only the After row carries cwd/project
     assert blob.count('"/tmp/w/proj", "proj"') == 1
     limits = _limits(caplog)  # rows may be parsed more than once by the reader
-    assert len(limits) >= 3 and set(limits) <= {"nest_depth", "recursion"}
+    assert len(limits) >= 2 and set(limits) == {"recursion"}
 
 
 def test_refined_text_over_limit_dropped(
@@ -362,3 +378,115 @@ def test_shrinking_chain_ending_in_envelope_dropped() -> None:
     raw = _enc({"_data": D}, 3)
     assert _tl._contains_envelope(raw) is True
     assert _parse_audio_context(raw) == EMPTY
+
+
+# --- review round: I2 unparsable JSON-looking text, I3 keys, BOM -------------
+
+def _unparsable(caplog: pytest.LogCaptureFixture) -> list[str]:
+    return [
+        getattr(r, "limit", "")
+        for r in caplog.records
+        if getattr(r, "reason", "") == "audio_context_unparsable"
+    ]
+
+
+def _i2_forms() -> list[str]:
+    env = {"_key": K, "_data": D, "_encrypted": True, "payload": E}
+    return [
+        json.dumps(json.dumps({"_key": K, "pad": "x" * 70_000})),  # oversize, re-encoded
+        '"' + json.dumps(env).replace('"', '\\"'),  # unterminated JSON string
+        '"' + json.dumps(json.dumps(env))[1:-1],  # quote opened, never closed
+        json.dumps(json.dumps(env))[:-1],  # truncated before the closing quote
+        json.dumps(env)[:-1],  # truncated object
+    ]
+
+
+def test_i2_unparsable_json_looking_dropped_whole(caplog: pytest.LogCaptureFixture) -> None:
+    caplog.set_level(logging.DEBUG, logger=_LOGGER)
+    forms = _i2_forms()
+    for raw in forms:
+        assert _parse_audio_context(raw) == EMPTY
+    assert sorted(set(_unparsable(caplog))) == ["malformed_json", "malformed_string", "oversize"]
+    assert len(_unparsable(caplog)) == len(forms)
+
+
+def test_i2_nested_unterminated_envelope_text_dropped() -> None:
+    for inner in ('{"_key": "' + K, '{\\"_data\\": \\"' + D, '["x", {"_encrypted": tr'):
+        triple = _parse_audio_context(json.dumps({"app": "Notes", "b": inner}))
+        _clean(triple)
+        assert "Notes" in triple[2]
+    assert _tl._looks_encrypted_text('"' + json.dumps({"_key": K}).replace('"', '\\"')) is True
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "plain text {x",
+        "note: [draft] \"quoted\" words",
+        "an encrypted backup was made",
+        "x" * 70_000,  # oversize plain text: truncated, kept
+    ],
+)
+def test_i2_plain_non_json_text_unchanged(raw: str, caplog: pytest.LogCaptureFixture) -> None:
+    caplog.set_level(logging.DEBUG, logger=_LOGGER)
+    summary = _parse_audio_context(raw)[2]
+    assert summary and summary[:10] == " ".join(raw.split())[:10]
+    assert _unparsable(caplog) == []
+
+
+def test_i2_nested_plain_malformed_strings_still_kept() -> None:
+    summary = _parse_audio_context(json.dumps({"app": "Notes", "s": "{x", "t": '"open'}))[2]
+    assert "{x" in summary and "open" in summary
+
+
+def test_i3_envelope_in_key_dropped() -> None:
+    for key in (json.dumps({"_key": K}), json.dumps(json.dumps({"_data": D})), json.dumps([{"_key": K}])):
+        triple = _parse_audio_context(json.dumps({key: "v", "app": "Notes"}))
+        _clean(triple)
+        assert triple[2] == "app: Notes"
+        assert _tl._contains_envelope(json.dumps({key: "v"})) is True
+    nested = json.dumps({"app": "Notes", "m": {json.dumps({"_key": K}): {"x": 1}}})
+    _clean(_parse_audio_context(nested))
+
+
+def test_i3_plain_json_keys_kept() -> None:
+    summary = _parse_audio_context(json.dumps({json.dumps({"k": PLAIN}): "v", "app": "Notes"}))[2]
+    assert PLAIN in summary and "Notes" in summary
+
+
+def test_bom_prefixed_envelope_dropped() -> None:
+    bom = "\ufeff"
+    for raw in (bom + json.dumps({"_key": K}), bom + " " + json.dumps(json.dumps({"_data": D}))):
+        assert _parse_audio_context(raw) == EMPTY
+    triple = _parse_audio_context(json.dumps({"app": "Notes", "b": bom + json.dumps({"_key": K})}))
+    _clean(triple)
+    assert triple[2] == "app: Notes"
+    assert _tl._looks_encrypted_text(bom + json.dumps({"_key": K})) is True
+    assert _parse_audio_context(bom + json.dumps({"app": "Mail"}))[2] == "app: Mail"
+
+
+def test_review_round_end_to_end(tmp_path: Path) -> None:
+    rows: list[tuple[str, Any]] = [(f"I2 {i}.", raw) for i, raw in enumerate(_i2_forms())]
+    rows += [
+        ("I3.", json.dumps({json.dumps({"_key": K}): "v", "app": "Notes"})),
+        ("BOM.", "\ufeff" + json.dumps({"_key": K})),
+        ("\ufeff" + json.dumps({"_data": D}), None),  # BOM envelope as refined_text
+        ("Deep.", json.dumps({"app": "Notes", "b": "[" * 257 + '"x"' + "]" * 257})),
+        ("Plain.", "plain text {x"),
+        ("Plain key.", json.dumps({json.dumps({"k": PLAIN}): "v"})),
+    ]
+    texts, blob = _read(tmp_path, rows)
+    for marker in (K, D, E):
+        assert marker not in blob
+    n = len(_i2_forms())
+    assert texts[:n] == [f"I2 {i}." for i in range(n)]
+    assert texts[n:] == [
+        "I3.\n[audio_context] app: Notes",
+        "BOM.",
+        texts[n + 2],
+        "Plain.\n[audio_context] plain text {x",
+        texts[n + 4],
+    ]
+    assert texts[n + 2].startswith("Deep.\n[audio_context] app: Notes; b:")
+    assert texts[n + 4].startswith("Plain key.\n[audio_context] ") and PLAIN in texts[n + 4]
+    assert len(texts) == len(rows) - 1
