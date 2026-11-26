@@ -13,8 +13,8 @@ Spec (``specs/recall/spec.md``, quoted):
 Scenarios: *default is off*, *invalid value rejected*.  The resolution-order
 tests below are supplementary (they test the requirement's own sentence).
 
-The entry points are assumptions A2-A6 of ``_relaxfts_surface`` -- the spec
-does not name them.
+The entry points are E1-E6 of ``_relaxfts_surface`` (named by the spec since
+A219-1); round 1 had to assume them.
 
 Behavioural probe used throughout: the spec's fallback scenario query
 ``How many filaments does the river sketch use?`` against an index whose only
@@ -47,8 +47,12 @@ def _probe(term_fallback: str | None = None) -> list[str]:
         connection.close()
 
 
-def _assert_config_error(exc: BaseException, *extra_paths: str) -> None:
+def _assert_config_error(exc: BaseException, *extra_paths: str, value: str | None = None) -> None:
     message = str(exc)
+    # Whitespace variants of an allowed word (" or ") are substrings of any
+    # message that lists the allowed values, so they cannot be checked here.
+    if value is not None and value.strip() and value.strip() not in surface.ALLOWED_VALUES:
+        assert value not in message, f"错误信息回显了输入值 {value!r}（规范 A219-3 不许）：{message!r}"
     assert surface.is_configuration_error(exc), (
         f"抛出的不是配置错误：{type(exc).__name__}: {message!r}"
     )
@@ -72,7 +76,7 @@ def test_default_is_off_resolved_value() -> None:
     Scenario: default is off
 
     WHEN no argument, environment variable or ``vault.yaml`` key is set
-    THEN the effective value is ``off`` -- read through the resolver (A4).
+    THEN the effective value is ``off`` -- read through the resolver (E3).
     """
     assert surface.resolve() == "off"
 
@@ -109,7 +113,7 @@ def test_invalid_env_value_rejected(monkeypatch: pytest.MonkeyPatch) -> None:
     allowed values, and the message contains no filesystem path.
 
     "Recall setup" = building the provider; the first search is accepted as the
-    latest point (assumption A3).
+    latest point (E1; spec A219-2 allows either, before any FTS statement).
     """
     monkeypatch.setenv(SETTING_ENV, "maybe")
     connection = sqlite3.connect(":memory:")
@@ -131,7 +135,7 @@ def test_invalid_env_value_rejected_by_resolver(monkeypatch: pytest.MonkeyPatch)
     """Requirement: FTS term fallback setting
     Scenario: invalid value rejected
 
-    The same through the resolver (A4).
+    The same through the resolver (E3).
     """
     monkeypatch.setenv(SETTING_ENV, "maybe")
     with pytest.raises(Exception) as caught:
@@ -196,17 +200,17 @@ def test_env_value_used(monkeypatch: pytest.MonkeyPatch, value: str) -> None:
 
 @pytest.mark.parametrize(
     ("written", "value"),
-    [("off", "off"), ("or", "or"), ('"off"', "off"), ('"or"', "or")],
-    ids=["off-bare", "or-bare", "off-quoted", "or-quoted"],
+    [("or", "or"), ('"off"', "off"), ('"or"', "or")],
+    ids=["or-bare", "off-quoted", "or-quoted"],
 )
 def test_vault_yaml_value_used(tmp_path, written: str, value: str) -> None:
     """Requirement: FTS term fallback setting (supplementary: ``vault.yaml``
-    tier, nested key per assumption A5).
+    tier, nested key per E5).
 
-    ``off-bare`` is deliberate: YAML 1.1 loaders (PyYAML) read a bare ``off``
-    as the boolean ``false``.  A user writes ``term_fallback: off``; the spec
-    names the value ``off``; so the bare form must resolve to ``off`` too.
-    This is the author's reading of the spec and is listed as a spec gap.
+    Round 1 had an ``off-bare`` case expecting ``off``; spec A219-4 (Leo
+    2026-11-25) rejects a bare ``off`` instead, so that case moved to
+    ``test_bare_off_in_vault_yaml_rejected``.  A bare ``or`` is not a YAML 1.1
+    boolean word and stays a string.
     """
     surface.write_vault_yaml(tmp_path, written)
     assert surface.resolve(vault_root=tmp_path) == value
@@ -262,3 +266,208 @@ def test_explicit_or_beats_env_off_on_provider(monkeypatch: pytest.MonkeyPatch) 
     """
     monkeypatch.setenv(SETTING_ENV, "off")
     assert "doc_strands" in _probe("or"), f"实际结果：{_probe('or')!r}"
+
+
+# --------------------------------------------------------------------------- #
+# Round 2 (spec amended by Leo 2026-11-25, A219-2/3/4)
+# --------------------------------------------------------------------------- #
+def test_invalid_env_value_rejected_before_any_fts_statement(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Requirement: FTS term fallback setting
+    Scenario: invalid value rejected
+
+    "... and no FTS statement has been executed before the error" (A219-2):
+    the connection's SQLite trace holds no ``MATCH`` statement when the
+    configuration error surfaces.
+    """
+    monkeypatch.setenv(SETTING_ENV, "maybe")
+    connection = sqlite3.connect(":memory:")
+    statements: list[str] = []
+    connection.set_trace_callback(statements.append)
+    try:
+        with pytest.raises(ValueError) as caught:
+            provider = surface.make_provider(connection, PROBE_DOCUMENTS)
+            surface.search(provider, PROBE_QUERY)
+        _assert_config_error(caught.value, value="maybe")
+        assert surface.match_strings(statements) == [], f"报错前已执行 FTS 语句：{statements!r}"
+    finally:
+        connection.close()
+
+
+def test_invalid_env_value_rejected_by_kernel(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Requirement: FTS term fallback setting
+    Scenario: invalid value rejected
+
+    Setup = constructing the provider, the kernel or the runtime (A219-2).
+    The provider is built first with a valid explicit ``off``; constructing
+    ``RecallKernel`` while the environment says ``maybe`` must raise, before
+    any FTS statement.
+    """
+    connection = sqlite3.connect(":memory:")
+    statements: list[str] = []
+    try:
+        provider = surface.make_provider(connection, PROBE_DOCUMENTS, term_fallback="off")
+        connection.set_trace_callback(statements.append)
+        monkeypatch.setenv(SETTING_ENV, "maybe")
+        with pytest.raises(ValueError) as caught:
+            surface.make_kernel(provider)
+        _assert_config_error(caught.value, value="maybe")
+        assert surface.match_strings(statements) == [], f"报错前已执行 FTS 语句：{statements!r}"
+    finally:
+        connection.close()
+
+
+def test_invalid_env_value_rejected_by_runtime(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
+    """Requirement: FTS term fallback setting
+    Scenario: invalid value rejected
+
+    The runtime path (E4): ``MEMFW_RECALL_FTS_TERM_FALLBACK=maybe`` and a
+    made-up vault directory -- setup raises, no path in the message.
+    """
+    vault = tmp_path / "vault-made-up"
+    vault.mkdir()
+    monkeypatch.setenv(SETTING_ENV, "maybe")
+    with pytest.raises(ValueError) as caught:
+        surface.resolve(vault_root=vault)
+    _assert_config_error(caught.value, str(vault), str(tmp_path), "vault-made-up", value="maybe")
+
+
+@pytest.mark.parametrize("value", ["OR", "Off", "oR", "OFF", " or ", "or ", " "])
+def test_case_variants_rejected_explicit(value: str) -> None:
+    """Requirement: FTS term fallback setting
+    Scenario: case variants rejected, empty environment variable unset
+
+    Explicit argument ``OR`` / ``Off`` (and other case or whitespace variants)
+    raise the configuration error at the provider (A219-3: case-sensitive,
+    not stripped).
+    """
+    connection = sqlite3.connect(":memory:")
+    try:
+        with pytest.raises(ValueError) as caught:
+            surface.make_provider(connection, PROBE_DOCUMENTS, term_fallback=value)
+        _assert_config_error(caught.value, value=value)
+    finally:
+        connection.close()
+
+
+@pytest.mark.parametrize("value", ["OR", "Off"])
+def test_case_variants_rejected_explicit_kernel(value: str) -> None:
+    """Requirement: FTS term fallback setting
+    Scenario: case variants rejected, empty environment variable unset
+
+    The kernel's explicit argument ``fts_term_fallback`` (E2) rejects them too.
+    """
+    connection = sqlite3.connect(":memory:")
+    try:
+        provider = surface.make_provider(connection, PROBE_DOCUMENTS)
+        with pytest.raises(ValueError) as caught:
+            surface.make_kernel(provider, fts_term_fallback=value)
+        _assert_config_error(caught.value, value=value)
+    finally:
+        connection.close()
+
+
+@pytest.mark.parametrize("value", ["OR", "Off", " or ", " "])
+def test_case_variants_rejected_env(monkeypatch: pytest.MonkeyPatch, value: str) -> None:
+    """Requirement: FTS term fallback setting
+    Scenario: case variants rejected, empty environment variable unset
+
+    ``MEMFW_RECALL_FTS_TERM_FALLBACK`` set to ``OR`` / ``Off`` -- or to a
+    non-empty whitespace value (A219-3) -- raises at provider setup and in
+    the resolver.
+    """
+    monkeypatch.setenv(SETTING_ENV, value)
+    connection = sqlite3.connect(":memory:")
+    try:
+        with pytest.raises(ValueError) as caught:
+            surface.make_provider(connection, PROBE_DOCUMENTS)
+        _assert_config_error(caught.value, value=value)
+    finally:
+        connection.close()
+    with pytest.raises(ValueError) as caught_resolver:
+        surface.resolve()
+    _assert_config_error(caught_resolver.value, value=value)
+
+
+@pytest.mark.parametrize("value", ['"OR"', '"Off"'])
+def test_case_variants_rejected_vault_yaml(tmp_path, value: str) -> None:
+    """Requirement: FTS term fallback setting (supplementary: the same case
+    variants, quoted, in ``vault.yaml`` are rejected by the runtime).
+    """
+    surface.write_vault_yaml(tmp_path, value)
+    with pytest.raises(ValueError) as caught:
+        surface.resolve(vault_root=tmp_path)
+    _assert_config_error(caught.value, str(tmp_path), value=value.strip('"'))
+
+
+def test_empty_env_counts_as_unset(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Requirement: FTS term fallback setting
+    Scenario: case variants rejected, empty environment variable unset
+
+    ``MEMFW_RECALL_FTS_TERM_FALLBACK=""`` is treated as unset: no error, the
+    resolver gives the default ``off`` and the provider does not fall back.
+    """
+    monkeypatch.setenv(SETTING_ENV, "")
+    assert surface.resolve() == "off"
+    assert _probe() == []
+
+
+def test_empty_env_does_not_override_vault_yaml(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
+    """Requirement: FTS term fallback setting
+    Scenario: case variants rejected, empty environment variable unset
+
+    Being unset, the empty environment variable lets the ``vault.yaml`` tier
+    decide: ``"or"`` in ``vault.yaml`` wins over ``""`` in the environment.
+    """
+    surface.write_vault_yaml(tmp_path, '"or"')
+    monkeypatch.setenv(SETTING_ENV, "")
+    assert surface.resolve(vault_root=tmp_path) == "or"
+
+
+def test_empty_env_keeps_explicit(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Requirement: FTS term fallback setting (supplementary: the empty
+    environment variable does not disturb an explicit ``or``).
+    """
+    monkeypatch.setenv(SETTING_ENV, "")
+    assert "doc_strands" in _probe("or")
+
+
+@pytest.mark.xfail(
+    strict=True,
+    reason=(
+        "开发尖端 gemini/relax-fts-all-terms @ fa3aefd1 上实测：裸 off 被拒绝、类型和无路径都对，"
+        "但信息仍是固定的 \"recall.fts.term_fallback must be 'off' or 'or'\"，"
+        "没有规范 A219-4 要求补的「值必须是带引号的字符串」；修好后 XPASS 会让本条变红，届时删掉此标记"
+    ),
+)
+def test_bare_off_in_vault_yaml_rejected(tmp_path) -> None:
+    """Requirement: FTS term fallback setting
+    Scenario: bare off in vault.yaml rejected
+
+    ``vault.yaml`` has ``recall: {fts: {term_fallback: off}}`` without quotes
+    and nothing else is set: recall setup (the runtime, E4) raises the
+    configuration error, and the message says the value must be a quoted
+    string, still without any path (A219-4).  Replaces round 1's
+    ``test_vault_yaml_value_used[off-bare]``, which expected ``off``.
+    """
+    vault = tmp_path / "vault-made-up"
+    vault.mkdir()
+    surface.write_vault_yaml(vault, "off")
+    with pytest.raises(ValueError) as caught:
+        surface.resolve(vault_root=vault)
+    _assert_config_error(caught.value, str(vault), str(tmp_path), "vault-made-up")
+    message = str(caught.value).lower()
+    assert "quot" in message or "引号" in message, f"错误信息没有说明值必须是带引号的字符串：{caught.value}"
+
+
+def test_bare_off_rejected_as_config_error(tmp_path) -> None:
+    """Requirement: FTS term fallback setting
+    Scenario: bare off in vault.yaml rejected
+
+    Rejected without the "quoted string" wording check: the error is a
+    configuration error with no path.  Kept apart so the type and the wording
+    are reported separately.
+    """
+    surface.write_vault_yaml(tmp_path, "off")
+    with pytest.raises(ValueError) as caught:
+        surface.resolve(vault_root=tmp_path)
+    _assert_config_error(caught.value, str(tmp_path))

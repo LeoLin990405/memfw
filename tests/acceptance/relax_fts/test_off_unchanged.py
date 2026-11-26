@@ -22,7 +22,7 @@ syntax form (``_relaxfts_queries.SYNTAX_QUERIES``) -- 317 queries.
 "With the setting ``off``" is reached three ways, each its own test:
 default (nothing set), ``off`` in the environment, ``off`` as an explicit
 argument.  The first two must pass on the baseline too; the third needs the
-new argument (assumption A2) and is expected to fail there.
+new argument (E1 of ``_relaxfts_surface``) and is expected to fail there.
 
 The MATCH expressions the provider sends to SQLite are compared as well
 (supplementary): "same results" for every query is easiest to break by
@@ -122,7 +122,7 @@ def test_byte_identical_when_off_explicit() -> None:
     """Requirement: Off keeps current behaviour
     Scenario: byte-identical results when off
 
-    Setting ``off`` as an explicit argument (A2).  Needs the new argument, so
+    Setting ``off`` as an explicit argument (E1).  Needs the new argument, so
     it is expected to fail on the baseline.
     """
     diff = _diff(_run("off"), "results")

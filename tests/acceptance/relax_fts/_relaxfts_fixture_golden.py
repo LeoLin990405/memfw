@@ -1,11 +1,16 @@
 # ruff: noqa: E501  (fixture data and spec quotes are kept on one line)
 """Golden results recorded on the baseline, before the change.
 
+Round 2 (2026-11-25): re-recorded on d294a0d0; every entry is identical to the
+round-1 record on release/0.6.0-r2 @ 07b0a323.
+
 Recorded by the acceptance author (not by the code under test) with
 ``SimpleFtsProvider(connection)`` -- no ``term_fallback`` argument, setting
-environment variable unset -- on ``release/0.6.0-r2`` @
-``07b0a323241e1f861df3c8d60c44b9adb4df82ed``, Python 3.14.8,
-2026-11-24, and re-checked identical on the other Python version.  Each entry is
+environment variable unset -- on ``fix060r3/fts`` @
+``d294a0d070c43aeb660d65ca87334710dc187d4a`` (provisional: the spec names the 0.6.0
+final commit, still a placeholder on 2026-11-25; re-record on it), Python
+3.14.8,
+2026-11-25, and re-checked identical on the other Python version.  Each entry is
 ``label -> {status, results: [(ref, score)], match: [MATCH expressions]}``.
 
 ``OFF_GOLDEN`` covers the 105 public dev questions (raw and quoted-token form)

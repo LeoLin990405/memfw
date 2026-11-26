@@ -12,30 +12,36 @@ If the delivered code exposes the setting under another name, only this file
 has to change -- and that change is a spec gap the planner must close in the
 spec, not something the tests may guess silently.
 
-Assumptions (each one is listed as a spec gap in the MX17 report)
------------------------------------------------------------------
-A1  The FTS provider is the public ``memfw.recall.simple_fts.SimpleFtsProvider``
-    (the proposal names the ``simple_fts`` query path; the 0.6.0 punctuation
-    suite uses the same class).
-A2  "Explicit argument" = keyword argument ``term_fallback=`` of
-    ``SimpleFtsProvider(connection, ...)``.
-A3  "Recall setup" for this provider = constructing it.  An invalid value
-    coming from the environment is accepted as rejected if the configuration
-    error is raised either by the constructor or, at the latest, by the first
-    ``search`` call.
-A4  The resolution order (argument, environment, ``vault.yaml``, default) is
-    observable through a public resolver function
-    ``resolve_term_fallback(explicit=None, *, vault_root=None) -> str``, looked
-    up in ``memfw.recall.simple_fts`` and then ``memfw.recall``.  The provider
-    takes a SQLite connection, not a vault root, so the ``vault.yaml`` tier can
-    only be reached through such a resolver.
-A5  The ``vault.yaml`` key ``recall.fts.term_fallback`` is the nested mapping
-    ``recall: {fts: {term_fallback: ...}}``.
-A6  "Configuration error" = an exception that is a ``ValueError`` or whose
-    class name contains ``Config``.  A ``TypeError`` for an unknown keyword is
-    *not* one.
-A7  Provider status ``ok`` (not ``unavailable``) = ``available()`` reports ok
-    and ``search`` does not raise ``memfw.ports.ProviderUnavailable``.
+Entry points (spec ``specs/recall/spec.md`` as amended by Leo 2026-11-25, A219-1..4)
+-----------------------------------------------------------------------------------
+The first MX17 round had to assume these names (A1-A7, spec gaps G1-G5).  The
+spec now fixes them, so this round maps the suite onto the spec's names; the
+test functions only call the helpers below.
+
+E1  Provider: ``memfw.recall.simple_fts.SimpleFtsProvider(connection, ...,
+    term_fallback=None)``.  It resolves only argument > environment > ``off``
+    and never reads ``vault.yaml``.
+E2  Kernel: ``memfw.recall.kernel.RecallKernel(providers, *, resolvers, ...,
+    fts_term_fallback=None)`` -- the second explicit-argument entry.
+E3  L0 resolver: ``memfw.ports.fts.resolve_fts_term_fallback(*, explicit,
+    environ, config)``; ``config`` is the parsed ``vault.yaml`` mapping, not a
+    path.
+E4  The ``vault.yaml`` layer is read only by the runtime:
+    ``memfw.runtime.runtime.build_runtime(root, fts_term_fallback=None)`` then
+    ``Runtime.fts_term_fallback()``, which merges all four layers.  This suite
+    reaches the ``vault.yaml`` tier through that public pair on a made-up vault
+    directory that contains nothing but ``vault.yaml``.
+E5  Key shape: nested under the top-level ``recall:`` mapping,
+    ``recall: {fts: {term_fallback: "or"}}``; values must be quoted strings, a
+    bare ``off`` (YAML boolean) is rejected.
+E6  Configuration error: ``ValueError`` or a subclass (the runtime raises
+    ``RecallAdapterError("bad_fts_term_fallback")``); the message names the
+    setting and both values and contains neither the input value nor a path.
+    Values are case-sensitive and not stripped; an empty environment variable
+    counts as unset.
+E7  Provider status ``ok`` (not ``unavailable``) = ``available()`` reports ok
+    and ``search`` does not raise ``memfw.ports.ProviderUnavailable``
+    (unchanged from round 1; the spec still does not name an observer).
 """
 
 from __future__ import annotations
@@ -62,7 +68,7 @@ class SurfaceMissing(AssertionError):
 # Provider
 # --------------------------------------------------------------------------- #
 def provider_class() -> Any:
-    from memfw.recall.simple_fts import SimpleFtsProvider  # A1
+    from memfw.recall.simple_fts import SimpleFtsProvider  # E1
 
     return SimpleFtsProvider
 
@@ -82,7 +88,7 @@ def make_provider(
     if term_fallback is None:
         provider = cls(connection)
     else:
-        provider = cls(connection, term_fallback=term_fallback)  # A2
+        provider = cls(connection, term_fallback=term_fallback)  # E1
     for memory_id, body in documents:
         provider.index(memory_id, body)
     return provider
@@ -103,7 +109,7 @@ def search(provider: Any, query: str, *, limit: int = 10) -> list[tuple[str, flo
 
 
 def search_status(provider: Any, query: str) -> tuple[str, list[str]]:
-    """``("ok"|"unavailable", refs)`` as defined by assumption A7."""
+    """``("ok"|"unavailable", refs)`` as defined by E7."""
     from memfw.ports import ProviderUnavailable
 
     try:
@@ -130,44 +136,69 @@ def match_strings(statements: list[str]) -> list[str]:
 
 
 # --------------------------------------------------------------------------- #
-# Resolver (A4)
+# Kernel (E2)
+# --------------------------------------------------------------------------- #
+def make_kernel(provider: Any, *, fts_term_fallback: str | None = None) -> Any:
+    """A ``RecallKernel`` over one provider; ``None`` = argument not passed."""
+    from memfw.recall.kernel import RecallKernel
+
+    if fts_term_fallback is None:
+        return RecallKernel([provider], resolvers={})
+    return RecallKernel([provider], resolvers={}, fts_term_fallback=fts_term_fallback)
+
+
+# --------------------------------------------------------------------------- #
+# Resolver (E3, E4)
 # --------------------------------------------------------------------------- #
 def resolver() -> Callable[..., str]:
-    for module_name in ("memfw.recall.simple_fts", "memfw.recall"):
-        try:
-            module = importlib.import_module(module_name)
-        except ImportError:
-            continue
-        fn = getattr(module, "resolve_term_fallback", None)
-        if callable(fn):
-            return fn
-    raise SurfaceMissing(
-        "找不到公开的设置解析入口：memfw.recall.simple_fts / memfw.recall 都没有 "
-        "resolve_term_fallback（规范缺口 A4：spec 没写这个入口叫什么）"
-    )
+    try:
+        module = importlib.import_module("memfw.ports.fts")
+    except ImportError as exc:
+        raise SurfaceMissing(f"此 ref 没有 memfw.ports.fts（规范 A219-1 的 L0 解析入口）：{exc}") from None
+    fn = getattr(module, "resolve_fts_term_fallback", None)
+    if not callable(fn):
+        raise SurfaceMissing("memfw.ports.fts 没有 resolve_fts_term_fallback（规范 A219-1 的 L0 解析入口）")
+    return fn
 
 
 def resolve(explicit: str | None = None, *, vault_root: Path | None = None) -> str:
-    fn = resolver()
+    """The effective value.
+
+    Without ``vault_root``: the L0 resolver over the process environment and
+    no configuration (E3).  With ``vault_root``: the runtime, the only layer
+    that reads ``vault.yaml`` (E4).
+    """
+    import os
+
     if vault_root is None:
-        return fn(explicit)
-    return fn(explicit, vault_root=vault_root)
+        return resolver()(explicit=explicit, environ=dict(os.environ), config=None)
+    try:
+        from memfw.runtime.runtime import build_runtime
+    except ImportError as exc:
+        raise SurfaceMissing(f"此 ref 没有 memfw.runtime.runtime.build_runtime：{exc}") from None
+    if explicit is None:
+        runtime = build_runtime(vault_root)
+    else:
+        runtime = build_runtime(vault_root, fts_term_fallback=explicit)
+    method = getattr(runtime, "fts_term_fallback", None)
+    if not callable(method):
+        raise SurfaceMissing("Runtime 没有 fts_term_fallback()（规范 A219-1 的 vault.yaml 合并入口）")
+    return method()
 
 
 def write_vault_yaml(root: Path, value: str) -> Path:
-    """A ``vault.yaml`` with only the setting (A5)."""
+    """A ``vault.yaml`` with only the setting (E5); ``value`` is written as given."""
     path = root / "vault.yaml"
     path.write_text(f"recall:\n  fts:\n    term_fallback: {value}\n", encoding="utf-8")
     return path
 
 
 # --------------------------------------------------------------------------- #
-# Configuration error (A6)
+# Configuration error (E6)
 # --------------------------------------------------------------------------- #
 def is_configuration_error(exc: BaseException) -> bool:
-    if isinstance(exc, TypeError):
-        return False
-    return isinstance(exc, ValueError) or "config" in type(exc).__name__.lower()
+    """``ValueError`` or a subclass (spec A219-3)."""
+    return isinstance(exc, ValueError)
 
 
 _PATHISH = re.compile(r"(^|[\s'\"(=:])(/|~/|[A-Za-z]:\\)[^\s'\"]*")

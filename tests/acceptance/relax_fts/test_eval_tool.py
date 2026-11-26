@@ -45,6 +45,29 @@ import pytest
 from _relaxfts_env import subprocess_env
 
 HERE = Path(__file__).resolve().parent
+
+
+def _checkout_root() -> Path | None:
+    for parent in HERE.parents:
+        if (parent / "src" / "memfw").is_dir():
+            return parent
+    return None
+
+
+_ROOT = _checkout_root()
+_TOOL_PRESENT = _ROOT is not None and (_ROOT / "eval" / "tool" / "__main__.py").is_file()
+
+#: Round 2 (2026-11-25): on the product dev tip ``gemini/relax-fts-all-terms``
+#: @ ``fa3aefd1`` there is no evaluation tool (``eval/tool`` lives on the
+#: tool branch ``grok/eval-query-shape`` and is not merged into the product
+#: line), so every test here fails there for that reason alone.  They are
+#: strict xfail **only while the checkout has no ``eval/tool``**: once the
+#: tool is merged the marker no longer applies and the tests must pass.
+pytestmark = pytest.mark.xfail(
+    condition=not _TOOL_PRESENT,
+    strict=True,
+    reason="此 ref 没有 eval/tool：评测工具在 grok/eval-query-shape，未合入产品线（fa3aefd1 实测）",
+)
 SPY = HERE / "_relaxfts_tool_spy.py"
 BANK_REL = "eval/banks/public-v1"
 TOOL_TIMEOUT_S = 600
@@ -148,18 +171,6 @@ def _manifest_arm(run: ToolRun, name: str) -> dict[str, Any]:
     found = [a for a in arms if isinstance(a, dict) and a.get("name") == name]
     assert len(found) == 1, f"manifest.json 的 arms 里找不到唯一的 {name!r}：{arms!r}"
     return found[0]
-
-
-def _summary_arm(run: ToolRun, name: str) -> Any:
-    summary = run.json_file("summary.json")
-    arms = summary.get("arms")
-    if isinstance(arms, dict) and name in arms:
-        return arms[name]
-    if isinstance(arms, list):
-        found = [a for a in arms if isinstance(a, dict) and a.get("name") == name]
-        if len(found) == 1:
-            return found[0]
-    raise AssertionError(f"summary.json 里找不到路 {name!r}：arms={arms!r}")
 
 
 def _find_key(node: Any, key: str, path: str = "") -> list[tuple[str, Any]]:
@@ -334,19 +345,62 @@ def test_summary_lists_query_shape(
     """Requirement: Kernel arm query shape
     Scenario: shape is recorded
 
-    After the kernel arm finishes, ``summary.json`` must carry ``query_shape``
-    with the shape the arm actually used, inside that arm's entry (on the
-    previous tool version the entry is ``summary["arms"][<name>]``, a dict of
-    the arm's results).  Run for both shapes.  Where exactly inside the arm's
-    entry ("next to the arm's other settings") is not pinned down further:
-    ``eval-tool-v1`` puts no settings into ``summary.json`` today, so any
-    location within the arm's entry is accepted.
+    Amended by Leo 2026-11-25 (A219-7): the arm's settings in
+    ``manifest.json`` include ``query_shape``, and an arm without
+    ``query_shape`` shows ``raw``; ``summary.json`` stays numbers only
+    (``eval-tool-v1`` section 7).  The function keeps its round-1 name so the
+    scenario trace stays stable; it now reads ``manifest.json``.  Run for both
+    shapes.
     """
     run = _default_run(repo_root, tmp_path_factory) if label == "default" else _legacy_run(repo_root, tmp_path_factory)
-    entry = _summary_arm(run, "kernel")
-    hits = _find_key(entry, "query_shape")
-    assert hits, (
-        f"summary.json 里路 'kernel' 的条目没有 query_shape（条目顶层键：{sorted(entry) if isinstance(entry, dict) else entry!r}）"
-    )
-    values = {repr(v) for _, v in hits}
-    assert values == {repr(expected)}, f"summary.json 里该路的 query_shape 应为 {expected!r}，实际 {hits!r}"
+    arm = _manifest_arm(run, "kernel")
+    assert arm.get("query_shape") == expected, f"manifest.json 里该路的 query_shape 应为 {expected!r}，实际 {arm!r}"
+
+
+@pytest.mark.xfail(
+    condition=_TOOL_PRESENT,
+    strict=True,
+    reason=(
+        "工具开发尖端 grok/eval-query-shape @ 67f63709 上实测：summary.json 有 arms.kernel.query_shape='raw'，"
+        "与规范 A219-7「summary.json stays numbers only」不符；工具修好后 XPASS 会让本条变红，届时删掉此标记"
+    ),
+)
+def test_summary_has_no_settings(repo_root: Path, tmp_path_factory: pytest.TempPathFactory) -> None:
+    """Supplementary to Requirement: Kernel arm query shape (A219-7:
+    "``summary.json`` stays numbers only"): ``query_shape`` does not appear in
+    ``summary.json``.
+    """
+    run = _default_run(repo_root, tmp_path_factory)
+    hits = _find_key(run.json_file("summary.json"), "query_shape")
+    assert not hits, f"summary.json 里出现了 query_shape：{hits!r}"
+
+
+def test_invalid_query_shape_reason_code(repo_root: Path, tmp_path_factory: pytest.TempPathFactory) -> None:
+    """Supplementary to Requirement: Kernel arm query shape (A219-9): an
+    unknown value exits with code 2 and standard error carries the reason
+    code ``invalid_query_shape``.
+    """
+    run = _run(repo_root, tmp_path_factory, "invalid", {**BASE_ARM, "query_shape": "no-such-shape"})
+    assert run.returncode == 2, run.describe()
+    assert "invalid_query_shape" in run.stderr, f"标准错误里没有原因码 invalid_query_shape：{run.stderr[-500:]!r}"
+
+
+@pytest.mark.parametrize("value", ["RAW", "Quoted_And_Tokens", ""])
+def test_query_shape_variants_rejected(repo_root: Path, tmp_path_factory: pytest.TempPathFactory, value: str) -> None:
+    """Supplementary to Requirement: Kernel arm query shape (A219-9: "Any
+    other value SHALL exit with code 2 ... before any question is searched").
+    """
+    run = _run(repo_root, tmp_path_factory, f"variant-{value or 'empty'}", {**BASE_ARM, "query_shape": value})
+    kernel_calls = [c for c in run.calls if c.get("layer") == "kernel"]
+    assert run.returncode == 2, run.describe()
+    assert "invalid_query_shape" in run.stderr, run.describe()
+    assert not kernel_calls, f"拒绝前已经检索了 {len(kernel_calls)} 次"
+
+
+def test_or_tokens_shape_accepted_and_recorded(repo_root: Path, tmp_path_factory: pytest.TempPathFactory) -> None:
+    """Supplementary to Requirement: Kernel arm query shape (A219-9 lists
+    ``or_tokens`` as a value): the run finishes and the manifest records it.
+    """
+    run = _run(repo_root, tmp_path_factory, "or-tokens", {**BASE_ARM, "query_shape": "or_tokens"})
+    arm = _manifest_arm(run, "kernel")
+    assert arm.get("query_shape") == "or_tokens", f"{arm!r}"

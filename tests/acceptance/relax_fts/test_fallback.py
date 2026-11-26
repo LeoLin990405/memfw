@@ -12,7 +12,7 @@ Scenarios: *all-terms hit is unchanged*, *falls back to any-term*, *single term
 does not double-query*, *CJK path untouched*.
 
 The setting is passed as the explicit argument ``term_fallback=`` (assumption
-A2 of ``_relaxfts_surface``).  The number of FTS queries is read from SQLite's
+E1 of ``_relaxfts_surface``).  The number of FTS queries is read from SQLite's
 own trace callback (statements containing ``MATCH``), the same public
 mechanism the 0.6.0 punctuation suite uses.
 """
@@ -353,3 +353,123 @@ def test_cjk_path_untouched(term_fallback: str | None) -> None:
     """
     diffs = _cjk_diff(_cjk_results(term_fallback))
     assert not diffs, "\n".join(diffs)
+
+
+# --------------------------------------------------------------------------- #
+# Round 2 (spec amended by Leo 2026-11-25, A219-5/6)
+# --------------------------------------------------------------------------- #
+def test_single_term_with_question_mark_runs_two_statements(run_or) -> None:
+    """Requirement: Non-CJK all-terms-then-any fallback
+    Scenario: single term does not double-query
+
+    The amended scenario's own example: "for ``zeppelin?`` that is two".
+    """
+    run = run_or()
+    assert run.search("zeppelin?") == []
+    assert len(run.matches) == 2, f"MATCH={run.matches!r}"
+    assert len(_off_matches(VAULT_DOCUMENTS, "zeppelin?")) == 2
+
+
+def _zero_row_multi_term_queries() -> list[str]:
+    """Golden "off" queries without CJK that returned no rows and have 2+ terms."""
+    from _relaxfts_queries import off_queries
+
+    out = []
+    for label, query in off_queries():
+        golden = OFF_GOLDEN[label]
+        if golden["results"] or golden["status"] != "ok" or re.search(r"[㐀-鿿]", query):
+            continue
+        terms = {t.casefold() for t in re.findall(r"\w+", query)}
+        if len(terms) >= 2:
+            out.append(query)
+    return out
+
+
+def test_fallback_adds_at_most_one_statement(run_or) -> None:
+    """Requirement: Non-CJK all-terms-then-any fallback
+    Scenario: fallback adds at most one statement
+
+    WHEN the setting is ``or`` and a query with two or more searchable terms
+    returns no rows in the first step
+    THEN at most one more FTS statement is executed than with the setting
+    ``off``, and at most three in total -- checked on every such query of the
+    golden set (the 105 dev questions in raw and quoted form plus the syntax
+    forms), with the ``off`` count taken from the baseline record.
+    """
+    queries = _zero_row_multi_term_queries()
+    assert len(queries) >= 150, f"夹具前提不成立：只有 {len(queries)} 条 0 行多词查询"
+    from _relaxfts_queries import off_queries
+
+    off_count = {q: len(OFF_GOLDEN[label]["match"]) for label, q in off_queries()}
+    run = run_or()
+    bad = []
+    for query in queries:
+        run.search(query)
+        n = len(run.matches)
+        if n > off_count[query] + 1 or n > 3:
+            bad.append(f"{query!r}: or={n} off={off_count[query]} MATCH={run.matches!r}")
+    assert not bad, f"{len(bad)} 条超出上限：\n" + "\n".join(bad[:15])
+
+
+def test_fallback_first_step_equals_off(run_or) -> None:
+    """Requirement: Non-CJK all-terms-then-any fallback
+    Scenario: fallback adds at most one statement
+
+    The statements ``or`` executes before the extra one are exactly the ones
+    ``off`` executes (the first step is unchanged; A219-5: "a valid explicit
+    FTS expression is still executed unchanged in the first step").
+    """
+    from _relaxfts_queries import off_queries
+
+    by_query = {q: OFF_GOLDEN[label]["match"] for label, q in off_queries()}
+    run = run_or()
+    bad = []
+    for query in _zero_row_multi_term_queries():
+        run.search(query)
+        want = by_query[query]
+        if run.matches[: len(want)] != want:
+            bad.append(f"{query!r}: off={want!r} or={run.matches!r}")
+    assert not bad, f"{len(bad)} 条第一步与 off 不同：\n" + "\n".join(bad[:15])
+
+
+def test_explicit_boolean_falls_back_to_literal_or(run_or) -> None:
+    """Requirement: Non-CJK all-terms-then-any fallback (supplementary, A219-5
+    "Explicit FTS syntax"): ``moss NOT ladder`` with zero rows in the first step
+    falls back to its literal terms joined with OR, so the operator is lost
+    and ``NOT`` is searched as a term.
+
+    Index: one document with both ``moss`` and ``ladder`` (so ``moss NOT
+    ladder`` has no row) and one with only ``ladder``.
+    """
+    docs = (("doc_both", "moss on the ladder"), ("doc_ladder", "a ladder leans"))
+    run = run_or(docs)
+    refs = [ref for ref, _ in run.search("moss NOT ladder")]
+    assert run.matches[0] == "moss NOT ladder", f"第一步没有原样执行：{run.matches!r}"
+    assert len(run.matches) == 2, f"MATCH={run.matches!r}"
+    last = run.matches[-1]
+    for term in ("moss", "NOT", "ladder"):
+        assert f'"{term}"' in last, f"第二步不是字面词 OR：{last!r}"
+    assert " OR " in last and " NOT " not in last.replace('"NOT"', ""), f"第二步保留了运算符：{last!r}"
+    assert set(refs) == {"doc_both", "doc_ladder"}, f"refs={refs!r}"
+
+
+def test_possessive_gives_two_terms(run_or) -> None:
+    """Requirement: Non-CJK all-terms-then-any fallback (supplementary, A219-5
+    "Searchable term"): ``river's`` gives ``river`` and ``s`` -- two terms, so
+    a zero-row first step falls back.
+    """
+    docs = (("doc_river", "a river bend at dusk"),)
+    run = run_or(docs)
+    refs = [ref for ref, _ in run.search("river's zeppelin")]
+    assert "doc_river" in refs, f"MATCH={run.matches!r}"
+
+
+def test_casefold_duplicates_count_once(run_or) -> None:
+    """Requirement: Non-CJK all-terms-then-any fallback (supplementary, A219-5:
+    terms are deduplicated by casefold, so ``Zeppelin zeppelin ZEPPELIN`` is
+    one searchable term and gets no second step).
+    """
+    run = run_or()
+    query = "Zeppelin zeppelin ZEPPELIN"
+    assert run.search(query) == []
+    assert len(run.matches) == len(_off_matches(VAULT_DOCUMENTS, query)), f"MATCH={run.matches!r}"
