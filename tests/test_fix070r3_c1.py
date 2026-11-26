@@ -271,3 +271,150 @@ def _vault(tmp_path: Path, memories: list[tuple[str, str, list[str]]]) -> Reposi
         (repository.root / "memories" / f"{memory_id}.md").write_text(text, encoding="utf-8")
     MemoryIndex(repository.index_path).rebuild(repository)
     return repository
+
+
+# ------------------------------------------------------------------ QMD projection build (I1)
+
+
+def _build_skip(
+    monkeypatch: pytest.MonkeyPatch,
+    tags: list[str],
+    *,
+    privacy: object = "public",
+    enabled: bool = True,
+) -> str | None:
+    """Real build chain: joined_record + _skip_reason (+ _catalog_object_record)."""
+
+    from datetime import UTC, datetime
+
+    from memfw import projection as qmd
+    from memfw.core.models import MemoryDocument
+    from memfw.projection import JoinResult, ProjectionPolicy
+
+    if enabled:
+        monkeypatch.setenv("MEMFW_CATALOG_ADMIT_QMD", "1")
+    else:
+        monkeypatch.delenv("MEMFW_CATALOG_ADMIT_QMD", raising=False)
+    now = datetime(2026, 1, 1, tzinfo=UTC)
+    document = MemoryDocument(
+        id="alpha",
+        title="alpha",
+        created_at=now,
+        updated_at=now,
+        body="synthetic body",
+        source="synthetic-source",
+        tags=["fleet_path:synthetic.md", *tags],
+    )
+    item: dict[str, Any] = {"lifecycle": "active", "privacy": privacy}
+    policy = ProjectionPolicy()
+    record = qmd.joined_record(document, JoinResult("ok", "synthetic.md", item, "ok"), policy)
+    return qmd._skip_reason(document, record, policy, tombstones={})
+
+
+def _build_direct(tags: list[str], privacy: str = "public") -> str | None:
+    """The same metadata straight into admit() with the build profile."""
+
+    from memfw_catalog_contract import AdmissionProfile, ObjectRecord
+
+    record = ObjectRecord(
+        ref="mem:alpha",
+        kind="memory",
+        tenant="",
+        source="synthetic-source",
+        privacy=privacy,
+        status="unconfirmed",
+        lifecycle="active",
+        tier="hot",
+        is_stub=False,
+        layer="current",
+        lifecycle_join="ok",
+        join_status="ok",
+        tags=("fleet_path:synthetic.md", *tags),
+    )
+    profile = AdmissionProfile(
+        name="projection",
+        stage="build",
+        skip_privacy=("local-private", "unknown"),
+        off_host=False,
+    )
+    return admit(record, profile).reason
+
+
+@pytest.mark.parametrize(
+    "tags",
+    [
+        ["sensitivity:public"],
+        ["sensitivity:shared"],
+        ["sensitivity:fleet"],
+        ["sensitivity:none"],
+        ["sensitivity:public", "privacy:public"],
+        ["privacy:public"],
+        ["privacy:shared"],
+    ],
+)
+def test_qmd_build_admits_contract_open_tags(
+    monkeypatch: pytest.MonkeyPatch, tags: list[str]
+) -> None:
+    assert _build_direct(tags) is None
+    assert _build_skip(monkeypatch, tags) is None
+
+
+@pytest.mark.parametrize(
+    "tags",
+    [
+        ["privacy:PUBLIC"],
+        ["privacy:Shared"],
+        ["privacy: public"],
+        ["privacy:"],
+        ["sensitivity:"],
+        ["sensitivity:secret"],
+        ["sensitivity:private"],
+        ["sensitivity:Private"],
+        ["privacy:local-private"],
+        [" privacy:local-private"],
+        ["\tsensitivity:private"],
+        ["sensitivity:public", "privacy:local-private"],
+        ["sensitivity:public", "sensitivity:secret"],
+    ],
+)
+def test_qmd_build_still_skips_strict_tags(
+    monkeypatch: pytest.MonkeyPatch, tags: list[str]
+) -> None:
+    assert _build_direct(tags) == "privacy"
+    assert _build_skip(monkeypatch, tags) == "privacy"
+
+
+@pytest.mark.parametrize("privacy", ["local-private", "secret"])
+def test_qmd_build_strict_field_not_relaxed_by_public_tag(
+    monkeypatch: pytest.MonkeyPatch, privacy: str
+) -> None:
+    assert _build_skip(monkeypatch, ["sensitivity:public"], privacy=privacy) == "privacy"
+
+
+def test_qmd_build_switch_off_is_legacy(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Off: legacy default skip_privacy=() exports everything, unchanged.
+    assert _build_skip(monkeypatch, ["sensitivity:secret"], enabled=False) is None
+
+
+def test_qmd_build_mutated_record_keeps_stricter_legacy_class(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from datetime import UTC, datetime
+
+    from memfw import projection as qmd
+    from memfw.core.models import MemoryDocument
+
+    now = datetime(2026, 1, 1, tzinfo=UTC)
+    document = MemoryDocument(
+        id="alpha",
+        title="alpha",
+        created_at=now,
+        updated_at=now,
+        body="b",
+        source="s",
+        tags=["fleet_path:synthetic.md", "sensitivity:public"],
+    )
+    # privacy_class not what joined_record computes for this field + tags.
+    record = {"id": "alpha", "privacy_class": "local-private", "privacy_raw": "public"}
+    obj = qmd._catalog_object_record(record, document=document)
+    assert _privacy(obj) == "local-private"

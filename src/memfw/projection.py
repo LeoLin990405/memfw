@@ -990,6 +990,16 @@ def _catalog_object_record(
     if not isinstance(join_status, str):
         join_status = ""
     privacy = record.get("privacy_class")
+    if document is not None and isinstance(privacy, str) and "privacy_raw" in record:
+        # fix070r3 C1 (catalog-v1 §4 N45 + "Tag class matching", Leo
+        # 2026-11-26): the legacy class folds in tag_privacy_class, which reads
+        # every sensitivity:<x> but private as unknown. Keep only its field part
+        # and hand the raw tags (below) to the contract, which takes the
+        # strictest. Used only when the record is exactly what joined_record
+        # built; otherwise the stricter legacy class stands.
+        raw = record.get("privacy_raw")
+        if privacy == classify_privacy(raw, tag_class=tag_privacy_class(document.tags))[0]:
+            privacy = classify_privacy(raw)[0]
     tier = record.get("tier")
     if not isinstance(tier, str):
         tier = document.tier.value if document is not None else "hot"

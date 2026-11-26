@@ -185,6 +185,17 @@ def test_field_layer_unchanged_c1() -> None:
 
 
 # ------------------------------------------------------------------ differential
+#
+# fix070r3 I2: the differential runs the real QMD projection build chain on
+# both sides, not the classifiers in isolation:
+#   legacy = joined_record + _skip_reason with MEMFW_CATALOG_ADMIT_QMD unset
+#            (the retained _legacy_skip_reason);
+#   new    = joined_record + _skip_reason with MEMFW_CATALOG_ADMIT_QMD=1
+#            (_catalog_object_record + admit()).
+# Each case is built twice, with skip_privacy=("unknown",) and
+# ("local-private", "unknown"), which gives three buckets: "open" (public or
+# shared: kept by both), "local-private" (kept only by the first), "unknown"
+# (skipped by both). The field is the lifecycle item's privacy (privacy_raw).
 
 # Field values the legacy projection path and the contract already agree on.
 _FIELDS: tuple[object, ...] = (
@@ -209,67 +220,103 @@ _TAG_SETS: tuple[tuple[str, ...], ...] = (
     ("privacy:shared",),
     ("privacy:local-private",),
     ("privacy:PUBLIC",),
+    ("privacy:",),
+    (" sensitivity:private",),
     ("sensitivity:private", "privacy:local-private"),
 )
 
-# Expected differences, admit-everywhere-v1 §2 "Documented differences
-# (Leo 2026-11-26, 070-N45)" / catalog-v1 §4. Keyed by (field, tags); value is
-# (legacy bucket, contract bucket). Buckets: "open" = public or shared (both may
-# leave the host), "local-private", "unknown".
-#  - The legacy path reads only sensitivity: tags and maps every value except
-#    `private` to unknown; §4 maps sensitivity:public through the table (N45).
-#  - The legacy path ignores privacy: tags; §4 makes them take part, strictest
-#    wins (N45).
-#  - The legacy path case-folds the class; §4 compares it literally, so
-#    sensitivity:Private and privacy:PUBLIC are unknown (Leo 2026-11-26).
+_N45 = "catalog-v1 §4 N45 (Leo 2026-11-25): every privacy:/sensitivity: tag takes part"
+_N45_TRIM = "catalog-v1 §4 N45: a tag is recognised after trimming surrounding whitespace"
+_LITERAL = "catalog-v1 §4 Tag class matching (Leo 2026-11-26): literal class"
+_EMPTY = "catalog-v1 §4 Tag class matching (Leo 2026-11-26): empty tag class is unknown"
+_OPEN_FIELDS = (MISSING, None, "", "public", "none", "fleet", "shared")
 
 
-def _expected_differences() -> dict[tuple[object, tuple[str, ...]], tuple[str, str]]:
-    diffs: dict[tuple[object, tuple[str, ...]], tuple[str, str]] = {}
-    open_fields = (MISSING, None, "", "public", "none", "fleet", "shared")
-    for field in open_fields:
-        # N45: sensitivity:public is public, not unknown.
-        diffs[(field, ("sensitivity:public",))] = ("unknown", "open")
-        # N45: privacy:local-private now counts.
-        diffs[(field, ("privacy:local-private",))] = ("open", "local-private")
-        # Leo 2026-11-26: literal class; privacy:PUBLIC is unknown.
-        diffs[(field, ("privacy:PUBLIC",))] = ("open", "unknown")
-    for field in (*open_fields, "local-private"):
-        # Leo 2026-11-26: literal class; sensitivity:Private is unknown.
-        diffs[(field, ("sensitivity:Private",))] = ("local-private", "unknown")
-    # N45 on a local-private field: sensitivity:public no longer raises it.
-    diffs[("local-private", ("sensitivity:public",))] = ("unknown", "local-private")
-    # Leo 2026-11-26 on a local-private field: privacy:PUBLIC is unknown.
-    diffs[("local-private", ("privacy:PUBLIC",))] = ("local-private", "unknown")
+def _expected_differences() -> dict[tuple[object, tuple[str, ...]], tuple[str, str, str]]:
+    """Frozen (legacy bucket, new bucket, source) per (field, tags), real chain."""
+
+    diffs: dict[tuple[object, tuple[str, ...]], tuple[str, str, str]] = {}
+    for field in _OPEN_FIELDS:
+        # Legacy tag_privacy_class reads sensitivity:public as unknown.
+        diffs[(field, ("sensitivity:public",))] = ("unknown", "open", _N45)
+        # Legacy ignores privacy: tags.
+        diffs[(field, ("privacy:local-private",))] = ("open", "local-private", _N45)
+        # Legacy does not trim, so it never saw the tag.
+        diffs[(field, (" sensitivity:private",))] = ("open", "local-private", _N45_TRIM)
+        diffs[(field, ("privacy:PUBLIC",))] = ("open", "unknown", _LITERAL)
+        diffs[(field, ("privacy:",))] = ("open", "unknown", _EMPTY)
+    for field in (*_OPEN_FIELDS, "local-private"):
+        # Legacy case-folds sensitivity:Private to private.
+        diffs[(field, ("sensitivity:Private",))] = ("local-private", "unknown", _LITERAL)
+    diffs[("local-private", ("sensitivity:public",))] = ("unknown", "local-private", _N45)
+    diffs[("local-private", ("privacy:PUBLIC",))] = ("local-private", "unknown", _LITERAL)
+    diffs[("local-private", ("privacy:",))] = ("local-private", "unknown", _EMPTY)
     return diffs
 
 
-def _legacy_bucket(field: object, tags: tuple[str, ...]) -> str:
-    from memfw.projection import classify_privacy, tag_privacy_class
+def _build_bucket(
+    monkeypatch: pytest.MonkeyPatch, field: object, tags: tuple[str, ...], *, enabled: bool
+) -> str:
+    from memfw import projection as qmd
+    from memfw.core.models import MemoryDocument
+    from memfw.projection import JoinResult, ProjectionPolicy
 
-    raw = None if field is MISSING else field
-    cls, _ = classify_privacy(raw, tag_class=tag_privacy_class(tags))
-    return "open" if cls == "none" else cls
+    if enabled:
+        monkeypatch.setenv("MEMFW_CATALOG_ADMIT_QMD", "1")
+    else:
+        monkeypatch.delenv("MEMFW_CATALOG_ADMIT_QMD", raising=False)
+    document = MemoryDocument(
+        id="alpha",
+        title="alpha",
+        created_at=NOW,
+        updated_at=NOW,
+        body="synthetic body",
+        source="synthetic-source",
+        tags=["fleet_path:synthetic.md", *tags],
+    )
+    item: dict[str, Any] = {"lifecycle": "active"}
+    if field is not MISSING:
+        item["privacy"] = field
+    reasons = []
+    for skip in (("unknown",), ("local-private", "unknown")):
+        policy = ProjectionPolicy(skip_privacy=skip)
+        record = qmd.joined_record(
+            document, JoinResult("ok", "synthetic.md", item, "ok"), policy
+        )
+        reasons.append(qmd._skip_reason(document, record, policy, tombstones={}))
+    monkeypatch.delenv("MEMFW_CATALOG_ADMIT_QMD", raising=False)
+    buckets = {
+        (None, None): "open",
+        (None, "privacy"): "local-private",
+        ("privacy", "privacy"): "unknown",
+    }
+    return buckets[tuple(reasons)]
 
 
-def _contract_bucket(field: object, tags: tuple[str, ...]) -> str:
-    cls = _cls(privacy=field, tags=tags)
-    return "open" if cls in {"public", "shared"} else cls
-
-
-def test_differential_against_legacy_projection_lists_every_difference() -> None:
+def test_differential_against_legacy_projection_lists_every_difference(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     diffs = _expected_differences()
     seen: set[tuple[object, tuple[str, ...]]] = set()
     for field in _FIELDS:
         for tags in _TAG_SETS:
             key = (field, tags)
-            legacy = _legacy_bucket(field, tags)
-            contract = _contract_bucket(field, tags)
+            legacy = _build_bucket(monkeypatch, field, tags, enabled=False)
+            new = _build_bucket(monkeypatch, field, tags, enabled=True)
             if key in diffs:
                 seen.add(key)
-                assert (legacy, contract) == diffs[key], key
-                assert legacy != contract, key
+                assert (legacy, new) == diffs[key][:2], key
+                assert legacy != new, key
             else:
-                assert legacy == contract, (key, legacy, contract)
+                assert legacy == new, (key, legacy, new)
     # Every listed difference was exercised (no stale rows).
     assert seen == set(diffs)
+
+
+def test_only_documented_n45_rows_relax() -> None:
+    # The one relaxing direction is N45's sensitivity:public (admit-everywhere-v1
+    # §2 Documented differences); every other row is stricter on the new path.
+    order = {"open": 0, "local-private": 1, "unknown": 2}
+    for (_field, tags), (legacy, new, source) in _expected_differences().items():
+        if order[new] < order[legacy]:
+            assert tags == ("sensitivity:public",) and source == _N45

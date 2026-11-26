@@ -97,7 +97,7 @@ def test_public_field_loses_to_privacy_local_private_tag() -> None:
         ("\tprivacy:LOCAL-PRIVATE\n", "unknown"),
     ],
 )
-def test_trimmed_case_insensitive_tag_is_local_private(tag: str, expected: str) -> None:
+def test_trimmed_tag_case_insensitive_prefix_literal_class(tag: str, expected: str) -> None:
     assert _cls(privacy="public", tags=(tag,)) == expected
 
 
