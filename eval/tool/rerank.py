@@ -113,7 +113,9 @@ def endpoint_ok(endpoint: Any) -> bool:
     sent.
     """
 
-    if not isinstance(endpoint, str) or not endpoint:
+    if not isinstance(endpoint, str) or not endpoint or not endpoint.isascii():
+        # Non-ASCII text passes urlsplit but fails at every request, which
+        # would silently turn the whole arm into the fused order.
         return False
     if any(ch.isspace() or unicodedata.category(ch)[0] in "CZ" for ch in endpoint):
         return False
@@ -127,7 +129,12 @@ def _loopback_url(url: str) -> bool:
         parts.port  # noqa: B018 - raises on a bad port
     except ValueError:
         return False
-    if parts.scheme not in {"http", "https"} or not host or parts.username or parts.password:
+    if parts.scheme not in {"http", "https"} or not host:
+        return False
+    # Any userinfo, even an empty one ("http://@127.0.0.1/"), and any percent
+    # sign in the authority (an IPv6 zone id) make urllib request a host
+    # string other than the one checked here, so both are rejected.
+    if "@" in parts.netloc or "%" in parts.netloc:
         return False
     if host == "localhost":
         return True
@@ -193,9 +200,10 @@ class HttpRerank:
     """One configured endpoint. ``rerank`` returns a new order or raises."""
 
     def __init__(self, config: Mapping[str, Any], *, opener: Opener | None = None) -> None:
-        self.config = dict(config)
-        if not endpoint_ok(self.config.get("endpoint")):
-            raise ValueError("rerank_config_invalid:endpoint")
+        # Re-validate, so a block that skipped ``validate_rerank_config`` gets
+        # the same default backend and the same rejections. A normalised
+        # block comes back unchanged.
+        self.config = validate_rerank_config(dict(config))
         self._open = opener or _open
 
     def order(self, query: str, documents: Sequence[str]) -> list[int]:
