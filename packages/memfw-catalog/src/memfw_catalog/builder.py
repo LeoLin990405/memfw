@@ -395,17 +395,6 @@ def _number(value: object) -> float:
     return result
 
 
-def _tenant(value: object) -> str:
-    if (
-        not isinstance(value, str)
-        or len(value) > 128
-        or value != value.strip()
-        or any(ord(char) < 32 or ord(char) == 127 for char in value)
-    ):
-        raise CatalogError("invalid_tenant")
-    return value
-
-
 def _sqlite_inputs(path: Path) -> list[Path]:
     paths = [path]
     for suffix in ("-wal",):
@@ -943,10 +932,7 @@ class CatalogBuilder:
             files.append((item.ref, raw))
             note_paths[relative] = item.ref
 
-        known_tenants = {
-            item.tenant for item in objects.values() if item.kind in {"memory", "event"}
-        }
-        self._load_note_sidecars(objects, files, links, note_paths, known_tenants)
+        self._load_note_sidecars(objects, files, links, note_paths)
         events_path = self.root / "events.jsonl"
         if events_path.exists():
             raw, _mtime = self._read(events_path)
@@ -1050,7 +1036,6 @@ class CatalogBuilder:
         files: list[tuple[str, bytes]],
         links: dict[tuple[str, str, str, str], _Link],
         note_paths: dict[str, str],
-        known_tenants: set[str],
     ) -> None:
         expected_names = {
             hashlib.sha256(path.encode("utf-8")).hexdigest(): path for path in note_paths
@@ -1065,7 +1050,14 @@ class CatalogBuilder:
             declared = metadata.get("path")
             if declared != relative or "tenant" not in metadata or "privacy" not in metadata:
                 raise CatalogError("invalid_note_sidecar")
-            tenant = _tenant(metadata.get("tenant"))
+            # catalog-store-v1 §5 (Leo 2026-11-25, 070-N47; Leo 2026-11-26 ruling):
+            # a confirmed sidecar's tenant is required and must equal the vault's
+            # canonical tenant value "". "default" is not an alias of "" and is a
+            # tenant mismatch; this release reads no vault configuration key for it.
+            raw_tenant = metadata.get("tenant")
+            if not isinstance(raw_tenant, str) or raw_tenant != "":
+                raise CatalogError("invalid_note_sidecar")
+            tenant = ""
             # catalog-store-v1 §5 (Leo 2026-11-25, 070-N46): a confirmed sidecar's
             # privacy is required. Null, empty or whitespace-only is a missing
             # field; catalog-v1 §4 "empty -> public" does not apply here.
@@ -1073,7 +1065,7 @@ class CatalogBuilder:
             if raw_privacy is None or (isinstance(raw_privacy, str) and not raw_privacy.strip()):
                 raise CatalogError("invalid_note_sidecar")
             privacy = normalize_privacy(raw_privacy)
-            if privacy == "unknown" or (tenant and tenant not in known_tenants):
+            if privacy == "unknown":
                 raise CatalogError("invalid_note_sidecar")
             ref = note_paths[relative]
             old = objects[ref]
