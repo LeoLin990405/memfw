@@ -1,12 +1,19 @@
 """Contract oracle for sensitivity on the FTS read path. Levels are literals."""
 
+from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 import yaml
 
+from memfw.core.models import MemoryDocument
+from memfw.dream.model import Candidate
+from memfw.dream.questions import conflict_questions, is_private
 from memfw.index import read_path, readonly
+from memfw.okf.export import _concept
+
+_NOW = datetime(2026, 1, 1, tzinfo=UTC)
 
 _PUBLIC = frozenset({"public"})
 _PUBLIC_SHARED = frozenset({"public", "shared"})
@@ -132,6 +139,82 @@ def test_reference_reader_does_not_export_shared_as_unrestricted() -> None:
     assert _sensitivity_tag_class("sensitivity:shared") == "unknown"
     assert _sensitivity_tag_class("sensitivity:fleet") == "unknown"
     assert _sensitivity_tag_class("sensitivity:local-private") == "local-private"
+
+
+def _memory(memory_id: str, privacy: str | None, sensitivity: str | None) -> MemoryDocument:
+    document = MemoryDocument(
+        id=memory_id,
+        title="synthetic",
+        created_at=_NOW,
+        updated_at=_NOW,
+        body="synthetic body",
+        privacy=privacy,
+    )
+    if sensitivity is not None:
+        document._sensitivity_key = (sensitivity,)
+    return document
+
+
+@pytest.mark.parametrize(
+    ("privacy", "sensitivity", "expected"),
+    [
+        ("public", "shared", "shared"),
+        ("public", "fleet", "shared"),
+        (None, "shared", "shared"),
+        (None, "fleet", "shared"),
+        ("public", "public", "public"),
+        (None, "public", None),
+        ("local-private", "shared", "local-private"),
+        ("public", "private", "local-private"),
+    ],
+)
+def test_okf_concept_exports_shared_sensitivity(
+    privacy: str | None, sensitivity: str, expected: str | None
+) -> None:
+    _concept_id, _concept_type, front = _concept(
+        _memory("m-synth", privacy, sensitivity), "synthetic"
+    )
+    assert front["memfw"].get("privacy") == expected
+
+
+def test_open_question_stamps_shared_when_privacy_fields_are_absent() -> None:
+    left = _memory("m-left", None, "shared")
+    right = _memory("m-right", None, "fleet")
+    assert is_private(left) is False
+    assert is_private(right) is False
+    found, stats = conflict_questions(
+        [
+            Candidate(
+                operation="curate",
+                action="supersede",
+                memory_ids=["m-left", "m-right"],
+                reason="synthetic disagreement",
+            )
+        ],
+        [left, right],
+        tenant="",
+    )
+    assert stats.skipped_private == 0
+    assert len(found) == 1
+    assert found[0].changes["new_memory"]["privacy"] == "shared"
+
+
+def test_open_question_stays_unstamped_without_a_sensitivity_class() -> None:
+    left = _memory("m-left", None, None)
+    right = _memory("m-right", None, "public")
+    found, _stats = conflict_questions(
+        [
+            Candidate(
+                operation="curate",
+                action="supersede",
+                memory_ids=["m-left", "m-right"],
+                reason="synthetic disagreement",
+            )
+        ],
+        [left, right],
+        tenant="",
+    )
+    assert "privacy" not in found[0].changes["new_memory"]
 
 
 def test_service_script_keeps_required_read_path_version_2() -> None:

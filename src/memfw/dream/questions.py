@@ -379,6 +379,16 @@ def pair_privacy(
     """
 
     if left.privacy is None and right.privacy is None:
+        # No privacy field to stamp, unless a sensitivity key imposes a class.
+        # ``shared`` must not travel unstamped. ``public`` still stamps nothing.
+        levels = [
+            *sensitivity_key_levels(left.top_level_sensitivity),
+            *sensitivity_key_levels(right.top_level_sensitivity),
+        ]
+        if any(level in {"local-private", "unknown"} for level in levels):
+            return "local-private"
+        if "shared" in levels:
+            return "shared"
         return None
     return strictest(
         effective_level(

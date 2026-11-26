@@ -124,11 +124,14 @@ def _concept(document: MemoryDocument, generated_by: str) -> tuple[str, str, dic
     if document.privacy is not None:
         memfw["privacy"] = document.privacy
     # A hand-added top-level ``sensitivity`` key is not part of the bundle.
-    # Export a restricting effect only: ``local-private`` or ``unknown`` travels
-    # as ``local-private``. ``public`` and ``shared`` do not tighten the export.
+    # ``local-private`` or ``unknown`` travels as ``local-private``. ``shared``
+    # (including a ``fleet`` field) must not travel as public or be omitted.
+    # A stricter privacy already on the concept is left as written.
     key_levels = sensitivity_key_levels(document.top_level_sensitivity)
     if any(level in {"local-private", "unknown"} for level in key_levels):
         memfw["privacy"] = "local-private"
+    elif "shared" in key_levels and memfw.get("privacy") in {None, "public"}:
+        memfw["privacy"] = "shared"
     if document.experience is not None:
         memfw["experience"] = document.experience.model_dump(mode="json")
     # An open question says what is unknown; a consumer must not read it as a
