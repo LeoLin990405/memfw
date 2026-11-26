@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import re
 import sqlite3
 from collections.abc import Iterable, Iterator, Mapping, Sequence
@@ -37,6 +38,8 @@ from .base import (
 )
 
 PARSER_VERSION = "1"
+
+logger = logging.getLogger(__name__)
 
 AGENT = "typeless"
 DEFAULT_ROOTS: tuple[str, ...] = (
@@ -122,44 +125,119 @@ def _is_encrypted_mapping(mapping: Mapping[str, Any]) -> bool:
     return "_key" in mapping or "_data" in mapping
 
 
-_MAX_ENVELOPE_DECODE_DEPTH = 4
+# Envelope scan limits (typeless-ingest-v1 §4.2 "解码层数", Leo 2026-11-26, 070-N18).
+# Exceeding any of them fails closed: the whole ``audio_context`` is ignored (no cwd,
+# project or summary) and ``AUDIO_CONTEXT_TOO_DEEP`` is logged at DEBUG on this
+# module's logger (``record.reason``; ``record.limit`` names the limit hit).
+AUDIO_CONTEXT_TOO_DEEP = "audio_context_too_deep"
+_MAX_ENVELOPE_DECODE_DEPTH = 64  # JSON decodes along one path, counted from raw text
+_MAX_ENVELOPE_NEST_DEPTH = 256  # dict/list nesting along one path (all levels)
+_MAX_ENVELOPE_SCAN_ITEMS = 262_144  # total items ever pushed on the worklist
+_ENVELOPE_WORK_FACTOR = 16  # decoded chars <= factor * input length + slack
+_ENVELOPE_WORK_SLACK = 4_096
 
 
-def _contains_envelope(value: Any, decode_depth: int = 0) -> bool:
+class _DecodeLimitExceeded(Exception):
+    """Internal: an envelope scan hit a hard limit (``limit`` names which)."""
+
+    def __init__(self, limit: str) -> None:
+        super().__init__(limit)
+        self.limit = limit
+
+
+def _log_too_deep(limit: str, field: str) -> None:
+    logger.debug(
+        "%s: %s exceeded in %s; dropped",
+        AUDIO_CONTEXT_TOO_DEEP,
+        limit,
+        field,
+        extra={"reason": AUDIO_CONTEXT_TOO_DEEP, "limit": limit, "field": field},
+    )
+
+
+def _contains_envelope(value: Any, decodes: int = 0) -> bool:
     """Return True when ``value`` holds an encrypted envelope anywhere (070-N18).
 
-    Recurses through dicts and lists, and decodes strings that parse as JSON
-    (object, array, or a re-encoded string) up to ``_MAX_ENVELOPE_DECODE_DEPTH``
-    levels. Exceeding that depth or hitting ``RecursionError`` fails closed.
+    Walks dicts and lists and decodes every string that parses as JSON (object,
+    array, or a re-encoded string) with an explicit worklist; there is no fixed
+    "depth means encrypted" rule, so legitimate plaintext encoded five, six or
+    eight times is kept (fix070r3 C2), and an envelope is found at any depth.
+
+    Termination (strictly shrinking). Only strings are ever decoded. Let L be the
+    length of a stripped string ``t`` that ``json.loads`` accepts:
+    * ``t`` is a JSON string literal: it has two delimiting quotes, every escape
+      (``\\x`` 2 chars, ``\\uXXXX`` 6 chars, a surrogate pair 12 chars) yields at
+      most 2 code points from >= 2 source chars, and plain chars map 1:1, so the
+      decoded string has length <= L - 2. It can never equal ``t``.
+    * ``t`` is an object/array: every string inside is a disjoint substring of
+      ``t`` that is itself a string literal (so <= its own length - 2), and the
+      brackets are not part of any of them, so the decoded strings' total length
+      is < L.
+    Hence the total length of strings still to decode strictly decreases with each
+    decode, and the loop ends. On top of that proof the loop is also hard-bounded
+    and raises ``_DecodeLimitExceeded`` (callers fail closed and log
+    ``AUDIO_CONTEXT_TOO_DEEP``): <= ``_MAX_ENVELOPE_DECODE_DEPTH`` JSON decodes along
+    one path (``decodes`` = loads already applied by the caller to reach ``value``),
+    <= ``_MAX_ENVELOPE_NEST_DEPTH`` container nesting, <= ``_MAX_ENVELOPE_SCAN_ITEMS``
+    worklist items, and decoded characters <= ``_ENVELOPE_WORK_FACTOR`` x input
+    length + ``_ENVELOPE_WORK_SLACK``. ``RecursionError`` is mapped to the same.
     """
 
+    if isinstance(value, str):
+        budget = _ENVELOPE_WORK_FACTOR * len(value) + _ENVELOPE_WORK_SLACK
+    else:
+        budget = _ENVELOPE_WORK_FACTOR * MAX_AUDIO_CONTEXT_INPUT_CHARS + _ENVELOPE_WORK_SLACK
+    # Worklist entries: (item, decode depth, nesting depth).
+    stack: list[tuple[Any, int, int]] = [(value, decodes, 0)]
+    pushed = 1
+    work = 0
     try:
-        if isinstance(value, dict):
-            if _is_encrypted_mapping(value):
-                return True
-            return any(_contains_envelope(item, decode_depth) for item in value.values())
-        if isinstance(value, list):
-            return any(_contains_envelope(item, decode_depth) for item in value)
-        if isinstance(value, str):
-            stripped = value.strip()
-            if not stripped.startswith(("{", "[", '"')):
-                return False
-            try:
-                decoded = json.loads(stripped)
-            except ValueError:
-                return False
-            if not isinstance(decoded, (dict, list, str)):
-                return False
-            if decode_depth >= _MAX_ENVELOPE_DECODE_DEPTH:
-                return True
-            return _contains_envelope(decoded, decode_depth + 1)
+        while stack:
+            item, decodes, nest = stack.pop()
+            if isinstance(item, (dict, list)):
+                if nest >= _MAX_ENVELOPE_NEST_DEPTH:
+                    raise _DecodeLimitExceeded("nest_depth")
+                if isinstance(item, dict):
+                    if _is_encrypted_mapping(item):
+                        return True
+                    children = list(item.values())
+                else:
+                    children = item
+                pushed += len(children)
+                if pushed > _MAX_ENVELOPE_SCAN_ITEMS:
+                    raise _DecodeLimitExceeded("scan_items")
+                stack.extend((child, decodes, nest + 1) for child in children)
+            elif isinstance(item, str):
+                stripped = item.strip()
+                if not stripped.startswith(("{", "[", '"')):
+                    continue
+                work += len(stripped)
+                if work > budget:
+                    raise _DecodeLimitExceeded("work_budget")
+                try:
+                    decoded = json.loads(stripped)
+                except ValueError:
+                    continue  # not JSON: plain text, decoding stops here
+                if decodes >= _MAX_ENVELOPE_DECODE_DEPTH:
+                    raise _DecodeLimitExceeded("decode_depth")  # this was load #65+
+                if isinstance(decoded, (dict, list, str)):
+                    pushed += 1
+                    if pushed > _MAX_ENVELOPE_SCAN_ITEMS:
+                        raise _DecodeLimitExceeded("scan_items")
+                    stack.append((decoded, decodes + 1, nest))
     except RecursionError:
-        return True
+        raise _DecodeLimitExceeded("recursion") from None
     return False
 
 
 def _looks_encrypted_text(text: str) -> bool:
-    return _contains_envelope(text)
+    """Envelope check for ``refined_text``: over-limit text is dropped like an envelope."""
+
+    try:
+        return _contains_envelope(text)
+    except _DecodeLimitExceeded as exc:
+        _log_too_deep(exc.limit, "refined_text")
+        return True
 
 
 def _strip_encrypted(value: Any) -> Any:
@@ -189,7 +267,8 @@ def _strip_encrypted(value: Any) -> Any:
                 continue
             items.append(sub)
         return items
-    if isinstance(value, str) and _contains_envelope(value):
+    # Strings here come from an already-parsed audio_context: one load applied.
+    if isinstance(value, str) and _contains_envelope(value, 1):
         return None
     return value
 
@@ -197,8 +276,22 @@ def _strip_encrypted(value: Any) -> Any:
 def _parse_audio_context(raw: Any) -> tuple[str, str, str]:
     """Return ``(cwd, project, summary)`` from plaintext JSON or text ``audio_context``.
 
-    Encrypted envelopes and malformed JSON are ignored fail-closed.
+    Encrypted envelopes and malformed JSON are ignored fail-closed. Content nested
+    deeper than the scan limits (64 JSON decodes, typeless-ingest-v1 §4.2) or deep
+    enough to raise ``RecursionError`` ignores the whole ``audio_context`` and logs
+    ``AUDIO_CONTEXT_TOO_DEEP``; it never raises.
     """
+
+    try:
+        return _parse_audio_context_unbounded(raw)
+    except _DecodeLimitExceeded as exc:
+        _log_too_deep(exc.limit, "audio_context")
+    except RecursionError:
+        _log_too_deep("recursion", "audio_context")
+    return "", "", ""
+
+
+def _parse_audio_context_unbounded(raw: Any) -> tuple[str, str, str]:
 
     text = _decode_text(raw).strip()
     if not text or text.lower() == "null":
@@ -211,7 +304,7 @@ def _parse_audio_context(raw: Any) -> tuple[str, str, str]:
     if text.startswith(("{", "[")):
         try:
             parsed = json.loads(text)
-        except (ValueError, RecursionError):
+        except ValueError:
             return "", "", ""
         if isinstance(parsed, dict):
             if _is_encrypted_mapping(parsed):
@@ -244,7 +337,7 @@ def _parse_audio_context(raw: Any) -> tuple[str, str, str]:
             summary = _collapse_ws(render(cleaned_list))
             return "", "", _truncate(summary, MAX_AUDIO_CONTEXT_SUMMARY_CHARS)
         if isinstance(parsed, str):
-            if _looks_encrypted_text(parsed):
+            if _contains_envelope(parsed, 1):
                 return "", "", ""
             summary = _collapse_ws(parsed)
             return "", "", _truncate(summary, MAX_AUDIO_CONTEXT_SUMMARY_CHARS)
@@ -253,10 +346,10 @@ def _parse_audio_context(raw: Any) -> tuple[str, str, str]:
     if text.startswith('"'):
         try:
             decoded = json.loads(text)
-        except (ValueError, RecursionError):
+        except ValueError:
             decoded = text
         if isinstance(decoded, str):
-            if _looks_encrypted_text(decoded):
+            if _contains_envelope(decoded, 1 if decoded is not text else 0):
                 return "", "", ""
             summary = _collapse_ws(decoded)
             return "", "", _truncate(summary, MAX_AUDIO_CONTEXT_SUMMARY_CHARS)

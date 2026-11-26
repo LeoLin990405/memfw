@@ -512,10 +512,11 @@ def coerce_write_request(raw: WriteRequest | Mapping[str, Any]) -> WriteRequest:
     if raw_extra is not None and not isinstance(raw_extra, Mapping):
         raise WriteValidationError("extra must be a mapping")
     _reject_reserved_extra_keys(raw_extra)
-    raw_tenant = raw.get("tenant")
-    if raw_tenant is None:
-        raw_tenant = ""
-    elif not isinstance(raw_tenant, str):
+    # memory-write-v1 §2.2 types ``tenant: str = ""``: only a missing key takes
+    # the default; an explicit null is a non-string and is rejected, matching
+    # the WriteRequest object entry (_validate_request_field_types).
+    raw_tenant = raw.get("tenant", "")
+    if not isinstance(raw_tenant, str):
         raise WriteValidationError("tenant must be a string")
     return WriteRequest(
         entry_path=entry_path,
