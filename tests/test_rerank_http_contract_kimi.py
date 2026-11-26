@@ -351,7 +351,7 @@ def test_cli_defaults_are_gte_tei_batch_twenty_and_disabled() -> None:
     from memfw.cli import notes_search
 
     parameters = inspect.signature(notes_search).parameters
-    assert parameters["rerank_model"].default == "Alibaba-NLP/gte-multilingual-reranker-base"
+    assert parameters["rerank_model"].default == "bge-reranker-v2-m3-Q8_0"
     # A2.10 (rerank-default-llamacpp): no format/backend given now means llama.cpp/Jina.
     assert parameters["rerank_format"].default is None
     assert parameters["rerank_batch_size"].default == 20
@@ -378,7 +378,7 @@ def test_mcp_defaults_construct_gte_tei_provider(
     )
     assert len(captured) == 1
     provider = captured[0].reranker  # type: ignore[attr-defined]
-    assert provider.model == "Alibaba-NLP/gte-multilingual-reranker-base"
+    assert provider.model == "bge-reranker-v2-m3-Q8_0"
     # A2.10 (rerank-default-llamacpp): enabled without a backend means llama.cpp/Jina.
     assert provider.api_format == "jina"
     assert provider.batch_size == 20

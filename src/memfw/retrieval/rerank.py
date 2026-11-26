@@ -107,6 +107,7 @@ class HttpReranker:
             api_format=api_format,  # type: ignore[arg-type]
             batch_size=batch_size,
             backend=backend,  # type: ignore[arg-type]
+            allow_remote=allow_remote,
         )
         self.name = self.provider.name
         self.endpoint = endpoint
@@ -123,7 +124,9 @@ class HttpReranker:
         allow_remote = self.allow_remote
         if allow_remote is None:
             allow_remote = remote_embedding_allowed()
-        if not allow_remote and notes_http.embedder_sends_off_host(self.provider):
+        if (
+            not allow_remote and notes_http.embedder_sends_off_host(self.provider)
+        ) or self.provider._remote_blocked():
             raise RuntimeError("reranker_error")
         hits = [
             NoteHit(

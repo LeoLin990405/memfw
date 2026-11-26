@@ -200,8 +200,9 @@ def test_http_reranker_provider_maps_results(monkeypatch) -> None:
         )
 
     monkeypatch.setattr("memfw.notes.http.open_http", fake_urlopen)
+    # Leo 2026-11-25 MX18-10: rerank-http-v1 §6.5 loopback gate
     provider = HttpRerankerProvider(
-        "http://example.invalid/v1/rerank", model="test-reranker", max_doc_chars=4
+        "http://127.0.0.1:8099/v1/rerank", model="test-reranker", max_doc_chars=4
     )
     candidates = [
         NoteHit("a.md", "A", "h", "abcdef", 0, 0, "hybrid"),

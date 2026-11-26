@@ -26,7 +26,7 @@ from .index import SEMANTIC_QUERY_WITHHELD, NoteHit, NotesIndex, remote_embeddin
 #: query or passage sent) because the operator did not opt in.
 RERANK_WITHHELD = "rerank_withheld"
 REWRITE_WITHHELD = "rewrite_withheld"
-DEFAULT_RERANK_MODEL = "Alibaba-NLP/gte-multilingual-reranker-base"
+DEFAULT_RERANK_MODEL = "bge-reranker-v2-m3-Q8_0"
 DEFAULT_RERANK_BATCH_SIZE = 20
 #: Rerank backend used when rerank is enabled and no ``backend`` is configured.
 DEFAULT_RERANK_BACKEND = "llama.cpp"
@@ -95,6 +95,7 @@ class HttpRerankerProvider:
         api_format: Literal["tei", "jina"] | None = None,
         batch_size: int = DEFAULT_RERANK_BATCH_SIZE,
         backend: Literal["llama.cpp", "tei"] | None = None,
+        allow_remote: bool | None = None,
     ) -> None:
         if max_doc_chars < 1:
             raise ValueError("max_doc_chars must be positive")
@@ -116,8 +117,15 @@ class HttpRerankerProvider:
         self.backend = resolved_backend
         self.api_format = wire_format
         self.batch_size = batch_size
+        self.allow_remote = allow_remote
+
+    def _remote_blocked(self) -> bool:
+        allow = remote_embedding_allowed() if self.allow_remote is None else self.allow_remote
+        return not allow and notes_http.embedder_sends_off_host(self)
 
     def _request_batch(self, query: str, candidates: Sequence[NoteHit]) -> list[tuple[float, int]]:
+        if self._remote_blocked():
+            raise RuntimeError("reranker_error")
         documents = [hit.content[: self.max_doc_chars] for hit in candidates]
         if self.api_format == "tei":
             request_body: dict[str, object] = {"query": query, "texts": documents}
@@ -188,6 +196,8 @@ class HttpRerankerProvider:
             return []
         if top_k < 0:
             raise ValueError("top_k must be non-negative")
+        if self._remote_blocked():
+            return list(candidates[:top_k])
         scored: list[tuple[float, int, NoteHit]] = []
         for start in range(0, len(candidates), self.batch_size):
             batch = candidates[start : start + self.batch_size]
@@ -352,10 +362,12 @@ class NotesRetriever:
         #: search reports ``rerank_withheld`` / ``rewrite_withheld``.
         if allow_remote is None:
             allow_remote = remote_embedding_allowed()
-        self.rerank_withheld = (
-            reranker is not None
-            and not allow_remote
-            and notes_http.embedder_sends_off_host(reranker)
+        self.rerank_withheld = reranker is not None and (
+            (isinstance(reranker, HttpRerankerProvider) and reranker._remote_blocked())
+            or (
+                (not allow_remote or getattr(reranker, "allow_remote", None) is False)
+                and notes_http.embedder_sends_off_host(reranker)
+            )
         )
         self.rewrite_withheld = (
             language_model is not None
@@ -365,6 +377,11 @@ class NotesRetriever:
         #: The caller's admission (a clearance): a hit it refuses is dropped
         #: before anything else sees it (the reranker included).
         self.admit = admit
+
+    def _rerank_is_withheld(self) -> bool:
+        if self.rerank_withheld:
+            return True
+        return isinstance(self.reranker, HttpRerankerProvider) and self.reranker._remote_blocked()
 
     def _record_trace(
         self,
@@ -558,7 +575,11 @@ class NotesRetriever:
         vector_recall = any(hit.source in {"vector", "hybrid"} for hit in candidates)
         reranked = False
         withheld = False
-        if self.reranker is not None and self.config.rerank_candidates > 0 and self.rerank_withheld:
+        if (
+            self.reranker is not None
+            and self.config.rerank_candidates > 0
+            and self._rerank_is_withheld()
+        ):
             errors.append(RERANK_WITHHELD)
             withheld = True
         elif self.reranker is not None and self.config.rerank_candidates > 0:

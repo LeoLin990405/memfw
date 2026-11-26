@@ -336,6 +336,7 @@ def notes_search(
             api_format=rerank_format,  # type: ignore[arg-type]
             batch_size=rerank_batch_size,
             backend=rerank_backend,  # type: ignore[arg-type]
+            allow_remote=True if allow_remote else None,
         )
     retriever = NotesRetriever(
         index,

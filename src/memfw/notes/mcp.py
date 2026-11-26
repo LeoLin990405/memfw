@@ -569,6 +569,7 @@ def main(argv: list[str] | None = None) -> None:
                 api_format=args.rerank_format,
                 batch_size=args.rerank_batch_size,
                 backend=args.rerank_backend,
+                allow_remote=True if args.allow_remote else None,
             )
         except ValueError as exc:
             parser.error(str(exc))
