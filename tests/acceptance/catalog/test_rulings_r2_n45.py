@@ -308,7 +308,7 @@ def test_non_qualifying_prefix_with_unknown_value_is_ignored(catalog, tag: str) 
         "（privacy:PUBLIC→public、privacy:LOCAL-PRIVATE→local-private）。〔判断〕实现偏离契约字面："
         "catalog-v1 §4 只让前缀不区分大小写，<class> 按表映射，而字段层 normalize_privacy('PUBLIC') "
         "已被 test_catalog_metadata 钉为 unknown；PUBLIC/Shared 方向是放宽（unknown→可离机）。"
-        "须 Leo 裁定后改契约或改实现"
+        "Leo 2026-11-26 已裁定按字面（catalog-v1 §4 Tag class matching），实现待 fix070r3/catalog"
     ),
 )
 @pytest.mark.parametrize("prefix", PREFIXES)
@@ -326,7 +326,7 @@ def test_class_part_is_not_case_folded(catalog, prefix: str, value: str) -> None
     reason=(
         "accept070r2：fix070r2/catalog@8621d5b8 把冒号后的空白也去掉了（'privacy: public'→public）。"
         "〔判断〕实现偏离契约字面：catalog-v1 §4 只修剪整个标签的首尾空白，' public' 不在表里应为 "
-        "unknown；方向是放宽。契约也可写得更清楚，须 Leo 裁定"
+        "unknown；方向是放宽。Leo 2026-11-26 已裁定按字面（catalog-v1 §4 Tag class matching），实现待 fix070r3/catalog"
     ),
 )
 @pytest.mark.parametrize("prefix", PREFIXES)
@@ -337,20 +337,24 @@ def test_whitespace_inside_after_colon_is_not_trimmed(catalog, prefix: str, valu
     assert_class(catalog, obj("public", (f"{prefix}:{value}",)), "unknown")
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason=(
-        "accept070r2：fix070r2/catalog@8621d5b8 把无值标签 'privacy:'/'sensitivity:' 判为 unknown，"
-        "开发报告 §2.2 第 2 条已声明为有意偏离、待 Leo 写进契约。按现行契约字面空 class → public；"
-        "实现方向更严（不离机）。契约未定稿前保留字面断言"
-    ),
-)
 @pytest.mark.parametrize("prefix", PREFIXES)
-def test_empty_class_maps_to_public(catalog, prefix: str) -> None:
-    """〔判断，按字面〕`privacy:` 的 `<class>` 是零长度串；表："empty -> public"。
-    字段 public 时结果 public（不提升严格度）。"""
-    assert_class(catalog, obj("public", (f"{prefix}:",)), "public")
+def test_empty_class_tag_maps_to_unknown(catalog, prefix: str) -> None:
+    """catalog-v1 §4「Tag class matching」(Leo 2026-11-26)：空 class 的标签（`privacy:` /
+    `sensitivity:`）是 unknown，不是 public；empty -> public 那一行只适用于字段。
+    （accept070r3：原 test_empty_class_maps_to_public 按旧字面期望 public，契约改后改期望。）"""
+    assert_class(catalog, obj("public", (f"{prefix}:",)), "unknown")
+
+
+def test_sensitivity_private_tag_maps_to_local_private(catalog) -> None:
+    """catalog-v1 §4 表 (Leo 2026-11-26)：`private` 仅在 `sensitivity:` 标签里映射为
+    `local-private`（保留旧数据在本机可召回，永不离机）。"""
+    assert_class(catalog, obj("public", ("sensitivity:private",)), "local-private")
+
+
+def test_privacy_private_tag_maps_to_unknown(catalog) -> None:
+    """catalog-v1 §4 表 (Leo 2026-11-26)：`private` 的 local-private 映射只限 `sensitivity:`
+    标签；`privacy:private` 不在表里 -> unknown（fail closed，不离机）。"""
+    assert_class(catalog, obj("public", ("privacy:private",)), "unknown")
 
 
 # ---------------------------------------------------------------------------
@@ -360,8 +364,8 @@ def test_empty_class_maps_to_public(catalog, prefix: str) -> None:
 #    若先切分再看 class 则是 whitespace-only -> unknown。两种读法都说得通，未断言。
 # 2. 裸标签 `local-private` / `private`：旧表 "private sensitivity tag" 一句已并入 N45 段，
 #    新段只认 `privacy:<class>` / `sensitivity:<class>`，字面看裸标签不参与；但未明确排除，未断言。
-# 3. `sensitivity:private`（旧 mx15 用的值）：新段说 class 走同一张表，`private` 不在表里 ->
-#    unknown；结果仍不离机。旧 mx15 钉的是 local-private 标签行为，二者会不同，未在此断言。
+# 3. （已由 Leo 2026-11-26 定稿并写成断言：sensitivity:private -> local-private，
+#    privacy:private -> unknown，见上面两条用例。）
 # 4. local-private 与 unknown 之间谁更严未写（见 test_local_private_and_unknown_tags_both_stay_on_host）。
 # 5. 字段 public + 标签 shared 的结果是 public 还是 shared：同级，未写取哪个。
 # 6. 前缀与冒号之间有空白（`privacy :local-private`）、全角冒号、非 str 的 tag 元素：未写。

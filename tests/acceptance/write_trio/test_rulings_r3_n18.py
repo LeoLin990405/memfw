@@ -439,3 +439,37 @@ def test_n18r3_boundary_02_not_envelope_nested_renders(tmp_path: Path, ctx: dict
 #    json.loads 递归限制）该如何处理未写，本文件只覆盖 1–8 层。
 # 7. 明文对象的字符串值本身是编码后的信封 JSON 文本：契约没说是否要对字符串值解码检查；
 #    只断言密钥不出现，不断言同对象其他明文保留与否。
+
+
+# --------------------------------------------------------------------------
+# accept070r3（Leo 2026-11-26，typeless-ingest-v1 §4.2「解码层数」）
+# --------------------------------------------------------------------------
+# 契约：多层 JSON 字符串编码要逐层解开，最多 64 层；64 层以内的合法明文无论在第几层都要保留；
+# 超过 64 层 fail-closed 整条忽略，原因码 audio_context_too_deep。
+#
+# 〔事实〕每多编码一层，json.dumps 都要转义上一层的引号和反斜杠，长度约翻倍：一个 15 字符的
+# canary 编码 14 层是 32 781 字符，15 层是 65 549 字符，已超过 §4.1 的
+# MAX_AUDIO_CONTEXT_INPUT_CHARS = 65_536。所以经由公开入口（Typeless 库的 audio_context 列）
+# 能送进去的合法输入最多只有 14 层：
+#   - 「64 层以内保留」只能验证到 14 层，由下面的用例覆盖；
+#   - 「超过 64 层整条忽略」需要 2^65 量级的输入，公开入口无法构造，不写断言；
+#     原因码 audio_context_too_deep 在 read()/候选/入库三处输出面都看不到，也不断言。
+
+
+def _max_layers_within_input_cap(value: Any, cap: int = 65_536) -> int:
+    layers = 1
+    while len(_encode(value, layers + 1)) <= cap:
+        layers += 1
+    return layers
+
+
+@pytest.mark.parametrize("layers", range(9, 15), ids=lambda n: f"L{n}")
+@pytest.mark.parametrize("inner_kind", ["object", "text"])
+def test_n18r3_depth64_plain_kept_up_to_input_cap(tmp_path: Path, inner_kind: str, layers: int) -> None:
+    """64 层以内的合法明文必须保留。公开输入能构造的最深层数受 65 536 字符上限约束（约 14 层）。"""
+    canary = f"PLAIN-N18R3-D64-{inner_kind[0].upper()}{layers}"
+    inner: Any = {"n": canary} if inner_kind == "object" else canary
+    if layers > _max_layers_within_input_cap(inner):
+        pytest.fail(f"构造错误：{layers} 层已超过输入上限（测试自身问题，不是产品问题）")
+    out = _run(tmp_path, _encode(inner, layers))
+    _assert_plain_visible(out, canary)
