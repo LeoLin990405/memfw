@@ -19,7 +19,7 @@ Markdown is the source of truth · hash-linked JSONL events · rebuildable FTS5 
 <a href="#-optional-adapters"><img src="https://img.shields.io/badge/adapters-12_(off_by_default)-64748B?style=flat-square" alt="12 adapters (off by default)"></a>
 <a href="#evaluation"><img src="https://img.shields.io/badge/evaluation-bounded-D97706?style=flat-square" alt="Bounded evaluation"></a>
 
-<sub>This branch is the 0.6.0 candidate on <code>release/0.6.0-r3</code>, after three rounds of fixes. The latest tagged release is still v0.5.0. It is not on <code>main</code>.</sub>
+<sub>This branch is the 0.6.0 candidate on <code>release/0.6.0-r3</code>, after four review rounds (Codex round 4: MERGE). The latest tagged release is still v0.5.0. It is not on <code>main</code>.</sub>
 
 </div>
 
@@ -923,18 +923,18 @@ By convention, every change passes these gates before it is merged.
 
 | Gate | What it checks | Where |
 |---|---|---|
-| Test suite | This candidate (`921bc1c8`): Python 3.11.16 1 failed, 8,824 passed; Python 3.14.8 3 failed, 8,822 passed. All four failures are timing failures under heavy machine load (HOLD, not yet re-run on an idle machine). Detail in [`docs/testing/0.6.0.md`](docs/testing/0.6.0.md) | [`tests/`](tests), `pytest -q` |
+| Test suite | This candidate (`b7f1ee5f`): 8,846 passed, 46 skipped, 6 xfailed, 3 xpassed, 0 failed, exit 0 on Python 3.11.16 and 3.14.8. Codex round 4: MERGE. Detail in [`docs/testing/0.6.0.md`](docs/testing/0.6.0.md) | [`tests/`](tests), `pytest -q` |
 | Architecture guards | the package layer map, the shrinking import allowlist, the swap drills and the byte-identical harness | [`tests/architecture/`](tests/architecture), [`tests/harness/`](tests/harness), `tests/test_architecture_layers.py`, `tests/test_swap_drills.py` |
 | Static checks | `ruff`, and `mypy` on `src` and the typed packages | the `checks` job in CI |
 | Standalone wheels | builds every package as its own wheel, then installs and smoke-tests them in a clean environment without the memfw source tree | the `standalone-wheels` job, [`tests/standalone/wheel_smoke.py`](tests/standalone/wheel_smoke.py) |
 | CI | GitHub Actions runs `checks` and `standalone-wheels` on every push and pull request | [`.github/workflows/ci.yml`](.github/workflows/ci.yml) |
 
-**This candidate** (`921bc1c8`, `release/0.6.0-r3`). Serial pytest, no xdist, proxy variables cleared, isolated `HOME`. The second-round candidate `07b0a323` had 0 failed on both Pythons (8,636 passed). Detail is in [`docs/testing/0.6.0.md`](docs/testing/0.6.0.md).
+**This candidate** (`b7f1ee5f`, `release/0.6.0-r3`). Serial pytest, no xdist, proxy variables cleared, isolated `HOME`. Codex round 4: MERGE @ `b7f1ee5f`. Detail is in [`docs/testing/0.6.0.md`](docs/testing/0.6.0.md).
 
 | Check | Result |
 |---|---|
-| Full suite, Python 3.11.16 | 1 failed, 8,824 passed, 46 skipped, 6 xfailed, 3 xpassed, exit 1. The failure is a 1-second subprocess timeout under load |
-| Full suite, Python 3.14.8 | 3 failed, 8,822 passed, 46 skipped, 6 xfailed, 3 xpassed, exit 1. The failures are SSH subprocess timeouts under load; they fail the same way on the round 2 code |
+| Full suite, Python 3.11.16 and 3.14.8 | each: 8,846 passed, 46 skipped, 6 xfailed, 3 xpassed, 0 failed, exit 0 |
+| FTS-targeted tests, Python 3.11.16 and 3.14.8 | each: 351 passed |
 | `tests/acceptance`, Python 3.14.8 and 3.11.16 | each: 573 passed, 18 skipped, 6 xfailed, 3 xpassed, exit 0 |
 | Public-bank kernel comparison (measured on r2) | public-v1 dev, 105 questions, kernel arm, evaluation-tool query shape `or_tokens`: hit@10 0.848, MRR@10 0.419. The fleet backend is HOLD (no number) |
 | Private-bank paired comparison | not published in this public repository |
@@ -978,7 +978,7 @@ and a logical retention projection rather than a physical-vault capacity test.
 
 Full evidence and limits: [`docs/evaluation.md`](docs/evaluation.md).
 
-0.6.0 public-bank kernel comparison (measured on r2 `07b0a323`, not re-run on r3): public-v1 dev, 105 questions, kernel arm, evaluation-tool query shape `or_tokens`, hit@10 **0.848**, MRR@10 **0.419**. The fleet backend is HOLD. The private-bank paired comparison is not published in this public repository.
+0.6.0 public-bank kernel comparison (measured on r2 `07b0a323`, not re-run on `b7f1ee5f`): public-v1 dev, 105 questions, kernel arm, evaluation-tool query shape `or_tokens`, hit@10 **0.848**, MRR@10 **0.419**. The fleet backend is HOLD. The private-bank paired comparison is not published in this public repository.
 
 ## 📚 Docs map
 

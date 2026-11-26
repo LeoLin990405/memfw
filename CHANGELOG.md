@@ -17,7 +17,8 @@ projections out of the vault; see the 0.4.0
 
 ## [0.6.0] — 未发布
 
-Candidate on `release/0.6.0-r3`, after three rounds of fixes. Not merged to
+Candidate on `release/0.6.0-r3` at `b7f1ee5f`, after four review rounds
+(Codex round 4: MERGE). Not merged to
 `main`, not tagged, and not published. The date is left blank until the
 release is cut. The package version is `0.6.0` (`pyproject.toml`,
 `memfw.__version__`, and the `memfw` and `memfw-notes` MCP `serverInfo`
@@ -125,6 +126,10 @@ kernel. `Runtime.build_recall_kernel()` builds the kernel, and
   such as `fleet-memory://a.md`, `qmd://fleet-memory://a.md`, and
   `file:///fleet-memory/a.md`. Up to three rounds of percent-decoding are
   applied first.
+- FTS5: one FTS query runs at most two MATCH statements, on its error paths
+  too. The AND round, the OR round, and the compat retry share that one
+  budget. When the budget is spent, the provider returns what it already
+  has, or `unavailable` if it has nothing.
 - `eval/stepG_runner.py` no longer rewrites `NO_PROXY` / `no_proxy` on
   import. It sets them only when it sends a request.
 
