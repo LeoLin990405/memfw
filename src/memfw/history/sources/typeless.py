@@ -305,15 +305,17 @@ def _looks_encrypted_text(text: str) -> bool:
         return True
 
 
-def _strip_encrypted(value: Any) -> Any:
+def _strip_encrypted(value: Any, decodes: int = 1) -> Any:
+    """Drop envelopes and empties; ``decodes`` = JSON loads applied to reach ``value``."""
+
     if isinstance(value, dict):
         if _is_encrypted_mapping(value):
             return None
         cleaned: dict[str, Any] = {}
         for key, item in value.items():
-            if _contains_envelope(str(key), 1):  # envelope in a key: drop the entry (I3)
+            if _contains_envelope(str(key), decodes):  # envelope in a key: drop entry (I3)
                 continue
-            sub = _strip_encrypted(item)
+            sub = _strip_encrypted(item, decodes)
             if sub is None:
                 continue
             if isinstance(sub, str) and not sub.strip():
@@ -325,7 +327,7 @@ def _strip_encrypted(value: Any) -> Any:
     if isinstance(value, list):
         items = []
         for item in value:
-            sub = _strip_encrypted(item)
+            sub = _strip_encrypted(item, decodes)
             if sub is None:
                 continue
             if isinstance(sub, str) and not sub.strip():
@@ -334,8 +336,7 @@ def _strip_encrypted(value: Any) -> Any:
                 continue
             items.append(sub)
         return items
-    # Strings here come from an already-parsed audio_context: one load applied.
-    if isinstance(value, str) and _contains_envelope(value, 1):
+    if isinstance(value, str) and _contains_envelope(value, decodes):
         return None
     return value
 
@@ -378,62 +379,79 @@ def _parse_audio_context_unbounded(raw: Any) -> tuple[str, str, str]:
             raise _Unparsable("oversize")  # truncating JSON text cannot be parsed safely
         text = text[:MAX_AUDIO_CONTEXT_INPUT_CHARS]
 
-    if text.startswith(("{", "[")):
-        _check_bracket_depth(text)
-        try:
-            parsed = json.loads(text)
-        except ValueError:
-            raise _Unparsable("malformed_json") from None
-        if isinstance(parsed, dict):
-            if _is_encrypted_mapping(parsed):
-                return "", "", ""
-            cleaned = _strip_encrypted(parsed)
-            if not isinstance(cleaned, dict):
-                return "", "", ""
-            cwd = ""
-            for key in _CWD_KEYS:
-                val = cleaned.get(key)
-                if isinstance(val, str) and val.strip():
-                    cwd = _truncate(val.strip(), MAX_FIELD_CHARS)
-                    break
-            project = ""
-            for key in _PROJECT_KEYS:
-                val = cleaned.get(key)
-                if isinstance(val, str) and val.strip():
-                    project = _truncate(val.strip(), MAX_FIELD_CHARS)
-                    break
-            if not project and cwd and cwd.rstrip("/"):
-                project = _truncate(PurePosixPath(cwd.rstrip("/")).name, MAX_FIELD_CHARS)
-            if not cleaned:
-                return cwd, project, ""
-            summary = _collapse_ws(render(cleaned))
-            return cwd, project, _truncate(summary, MAX_AUDIO_CONTEXT_SUMMARY_CHARS)
-        if isinstance(parsed, list):
-            cleaned_list = _strip_encrypted(parsed)
-            if not isinstance(cleaned_list, list) or not cleaned_list:
-                return "", "", ""
-            summary = _collapse_ws(render(cleaned_list))
-            return "", "", _truncate(summary, MAX_AUDIO_CONTEXT_SUMMARY_CHARS)
-        if isinstance(parsed, str):
-            if _contains_envelope(parsed, 1):
-                return "", "", ""
-            summary = _collapse_ws(parsed)
-            return "", "", _truncate(summary, MAX_AUDIO_CONTEXT_SUMMARY_CHARS)
+    value, decodes = _unwrap_audio_context(text)
+    if value is None:
         return "", "", ""
+    if isinstance(value, dict):
+        if _is_encrypted_mapping(value):
+            return "", "", ""
+        cleaned = _strip_encrypted(value, decodes)
+        if not isinstance(cleaned, dict):
+            return "", "", ""
+        cwd = ""
+        for key in _CWD_KEYS:
+            val = cleaned.get(key)
+            if isinstance(val, str) and val.strip():
+                cwd = _truncate(val.strip(), MAX_FIELD_CHARS)
+                break
+        project = ""
+        for key in _PROJECT_KEYS:
+            val = cleaned.get(key)
+            if isinstance(val, str) and val.strip():
+                project = _truncate(val.strip(), MAX_FIELD_CHARS)
+                break
+        if not project and cwd and cwd.rstrip("/"):
+            project = _truncate(PurePosixPath(cwd.rstrip("/")).name, MAX_FIELD_CHARS)
+        if not cleaned:
+            return cwd, project, ""
+        summary = _collapse_ws(render(cleaned))
+        return cwd, project, _truncate(summary, MAX_AUDIO_CONTEXT_SUMMARY_CHARS)
+    if isinstance(value, list):
+        cleaned_list = _strip_encrypted(value, decodes)
+        if not isinstance(cleaned_list, list) or not cleaned_list:
+            return "", "", ""
+        summary = _collapse_ws(render(cleaned_list))
+        return "", "", _truncate(summary, MAX_AUDIO_CONTEXT_SUMMARY_CHARS)
+    if isinstance(value, str):
+        if decodes and _contains_envelope(value, decodes):
+            return "", "", ""
+        return "", "", _truncate(_collapse_ws(value), MAX_AUDIO_CONTEXT_SUMMARY_CHARS)
+    return "", "", ""
 
-    if text.startswith('"'):
+
+def _unwrap_audio_context(text: str) -> tuple[Any, int]:
+    """Peel JSON-string layers off the whole ``audio_context`` (typeless-ingest-v1 §4.2).
+
+    While the value is a string that (after whitespace/BOM) starts with ``"``, ``{``
+    or ``[`` and parses, decode it again, each time after the bracket-depth precheck.
+    Returns ``(value, decodes)``; ``value`` is None when the row must be dropped.
+    The first load failing is ``_Unparsable``; a later layer failing keeps that layer
+    as text unless it carries an envelope key (then dropped). More than
+    ``_MAX_ENVELOPE_DECODE_DEPTH`` loads raises ``decode_layers``. Strings nested in
+    field values are not unwrapped here (they render as-is, envelopes still checked).
+    """
+
+    value: Any = text
+    decodes = 0
+    while isinstance(value, str):
+        current = _strip_text(value)
+        if not current.startswith(_JSON_START):
+            return current, decodes
+        _check_bracket_depth(current)
         try:
-            decoded = json.loads(text)
+            decoded = json.loads(current)
         except ValueError:
-            raise _Unparsable("malformed_string") from None
-        if isinstance(decoded, str):
-            if _contains_envelope(decoded, 1):
-                return "", "", ""
-            summary = _collapse_ws(decoded)
-            return "", "", _truncate(summary, MAX_AUDIO_CONTEXT_SUMMARY_CHARS)
-        return "", "", ""
-
-    return "", "", _truncate(_collapse_ws(text), MAX_AUDIO_CONTEXT_SUMMARY_CHARS)
+            if decodes == 0:
+                kind = "malformed_string" if current.startswith('"') else "malformed_json"
+                raise _Unparsable(kind) from None
+            if _ENVELOPE_KEY_TEXT.search(current):
+                return None, decodes
+            return current, decodes
+        if decodes >= _MAX_ENVELOPE_DECODE_DEPTH:
+            raise _DecodeLimitExceeded("decode_layers")
+        decodes += 1
+        value = decoded
+    return value, decodes
 
 
 def _session_id_for_timestamp(timestamp: str) -> str:

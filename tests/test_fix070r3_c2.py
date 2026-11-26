@@ -296,7 +296,7 @@ def test_brackets_over_cap_dropped(depth: int, caplog: pytest.LogCaptureFixture)
 
 def test_i1_review_repro_257_brackets_kept() -> None:
     deep = "[" * 257 + '"x"' + "]" * 257
-    assert _parse_audio_context(json.dumps(deep))[2].startswith("[[[")
+    assert _parse_audio_context(json.dumps(deep))[2]  # unwrapped to the list, rendered
     assert _parse_audio_context(json.dumps({"app": "Notes", "b": deep}))[2].startswith(
         "app: Notes; b:"
     )
@@ -384,22 +384,22 @@ def test_refined_text_over_limit_dropped(
 # string. The closest cases are chains that shrink by exactly two each step.
 
 @pytest.mark.parametrize(
-    ("raw", "expected"),
+    ("raw", "expected", "final"),
     [
-        ('"\\"x\\""', '"x"'),  # -> '"x"' -> 'x' (plain, stops)
-        ('"\\"\\""', '""'),  # -> '""' -> '' (empty, stops)
-        ('""', ""),
-        ('"[x"', "[x"),  # decodes to malformed JSON: kept as plain text
-        ('"{\\"a\\""', '{"a"'),
-        ('"\\"\\\\\\"\\\\\\"\\""', '"\\"\\""'),  # 3-step chain to ''
+        ('"\\"x\\""', '"x"', "x"),  # -> '"x"' -> 'x' (plain, stops)
+        ('"\\"\\""', '""', ""),  # -> '""' -> '' (empty, stops)
+        ('""', "", ""),
+        ('"[x"', "[x", "[x"),  # decodes to malformed JSON: kept as plain text
+        ('"{\\"a\\""', '{"a"', '{"a"'),
+        ('"\\"\\\\\\"\\\\\\"\\""', '"\\"\\""', ""),  # 3-step chain to ''
     ],
 )
-def test_shrinking_chains_terminate(raw: str, expected: str) -> None:
+def test_shrinking_chains_terminate(raw: str, expected: str, final: str) -> None:
     t0 = time.perf_counter()
     assert _tl._contains_envelope(raw) is False
     assert json.loads(raw) == expected and len(expected) <= len(raw) - 2
-    summary = _parse_audio_context(raw)[2]
-    assert summary == " ".join(expected.split())
+    summary = _parse_audio_context(raw)[2]  # whole audio_context unwrapped to the end
+    assert summary == final
     assert time.perf_counter() - t0 < 2.0
 
 
@@ -519,3 +519,88 @@ def test_review_round_end_to_end(tmp_path: Path) -> None:
     assert texts[n + 2].startswith("Deep.\n[audio_context] app: Notes; b:")
     assert texts[n + 4].startswith("Plain key.\n[audio_context] ") and PLAIN in texts[n + 4]
     assert len(texts) == len(rows) - 1
+
+
+# --- acceptance round: unwrap the whole audio_context layer by layer ----------
+# typeless-ingest-v1 §4.2: decode until it is no longer a JSON string (<= 64 layers).
+
+def _max_layers(base: Any) -> int:
+    value, layers = json.dumps(base), 1
+    while len(nxt := json.dumps(value)) <= _tl.MAX_AUDIO_CONTEXT_INPUT_CHARS:
+        value, layers = nxt, layers + 1
+    return layers
+
+
+TEXT = "hello plain"
+OBJ = {"app": "Notes", "cwd": "/tmp/w/proj", "note": "hello"}
+LAYERS_TEXT = list(range(1, _max_layers(TEXT) + 1))  # 1..14 within 64K
+LAYERS_OBJ = list(range(1, _max_layers(OBJ) + 1))  # 1..13 within 64K
+
+
+@pytest.mark.parametrize("levels", LAYERS_TEXT)
+def test_unwrap_text_every_layer(levels: int) -> None:
+    assert _parse_audio_context(_enc(TEXT, levels)) == ("", "", TEXT)
+
+
+@pytest.mark.parametrize("levels", LAYERS_OBJ)
+def test_unwrap_object_every_layer(levels: int) -> None:
+    cwd, project, summary = _parse_audio_context(_enc(OBJ, levels))
+    assert (cwd, project) == ("/tmp/w/proj", "proj")  # taken from the unwrapped dict
+    assert summary == "app: Notes; cwd: /tmp/w/proj; note: hello"
+    assert "\\" not in summary
+
+
+def test_unwrap_list_and_reach() -> None:
+    assert len(LAYERS_TEXT) >= 14 and len(LAYERS_OBJ) >= 9
+    for levels in (1, 5, 10):
+        summary = _parse_audio_context(_enc([TEXT, "ok"], levels))[2]
+        assert TEXT in summary and "\\" not in summary
+
+
+ENVS = [{"_key": K}, {"_data": D}, {"_encrypted": True, "p": E}, {"app": "N", "x": {"_key": K}}]
+
+
+@pytest.mark.parametrize("levels", LAYERS_OBJ)
+@pytest.mark.parametrize("env", ENVS)
+def test_unwrap_envelope_every_layer_dropped(levels: int, env: Any) -> None:
+    triple = _parse_audio_context(_enc(env, levels))
+    joined = "\n".join(triple)
+    for bad in (K, D, E, "_key", "_data", "_encrypted"):
+        assert bad not in joined  # never in plain or escaped form
+    # the envelope check is independent of the unwrap: it decodes to the end itself
+    assert _tl._contains_envelope(_enc(env, levels)) is True
+
+
+def test_unwrap_layer_limits(monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture) -> None:
+    caplog.set_level(logging.DEBUG, logger=_LOGGER)
+    monkeypatch.setattr(_tl, "_MAX_ENVELOPE_DECODE_DEPTH", CAP)
+    assert _parse_audio_context(_enc(TEXT, CAP)) == ("", "", TEXT)
+    assert _parse_audio_context(_enc(OBJ, CAP))[0] == "/tmp/w/proj"
+    assert _parse_audio_context(_enc(TEXT, CAP + 1)) == EMPTY
+    assert _parse_audio_context(_enc(OBJ, CAP + 1)) == EMPTY
+    assert _limits(caplog) == ["decode_layers", "decode_layers"]
+
+
+def test_unwrap_intermediate_layer_unparsable() -> None:
+    # layer 2 is JSON-looking but broken: kept as text unless it has an envelope key
+    assert _parse_audio_context(json.dumps("[draft")) == ("", "", "[draft")
+    assert _parse_audio_context(json.dumps(json.dumps("{oops"))) == ("", "", "{oops")
+    broken_env = '{"_key": "' + K
+    assert _parse_audio_context(json.dumps(broken_env)) == EMPTY
+    assert _parse_audio_context(json.dumps(json.dumps(broken_env))) == EMPTY
+
+
+def test_unwrap_end_to_end(tmp_path: Path) -> None:
+    rows: list[tuple[str, Any]] = [(f"T{n}.", _enc(TEXT, n)) for n in LAYERS_TEXT]
+    rows += [(f"O{n}.", _enc(OBJ, n)) for n in LAYERS_OBJ]
+    rows += [(f"E{n}.", _enc({"_key": K}, n)) for n in LAYERS_OBJ]
+    texts, blob = _read(tmp_path, rows)
+    for bad in (K, "_key"):
+        assert bad not in blob
+    nt, no = len(LAYERS_TEXT), len(LAYERS_OBJ)
+    assert texts[:nt] == [f"T{n}.\n[audio_context] {TEXT}" for n in LAYERS_TEXT]
+    assert texts[nt : nt + no] == [
+        f"O{n}.\n[audio_context] app: Notes; cwd: /tmp/w/proj; note: hello" for n in LAYERS_OBJ
+    ]
+    assert texts[nt + no :] == [f"E{n}." for n in LAYERS_OBJ]
+    assert blob.count('"/tmp/w/proj", "proj"') == no
