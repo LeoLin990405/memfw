@@ -127,9 +127,10 @@ def test_top_level_single_key_envelope_ignored(ctx: dict[str, Any]) -> None:
     ],
 )
 def test_nested_single_key_envelope_stripped(ctx: dict[str, Any]) -> None:
-    _cwd, _project, summary = _parse_audio_context(json.dumps(ctx))
+    triple = _parse_audio_context(json.dumps(ctx))
+    summary = triple[2]
     assert "Notes" in summary
-    assert K not in summary and D not in summary
+    _clean(triple)
     assert "note" not in summary
 
 
@@ -138,9 +139,9 @@ def test_nested_single_key_envelope_stripped(ctx: dict[str, Any]) -> None:
     [[{"_key": K}, {"app": "Mail"}], [{"_data": D}, {"app": "Mail"}]],
 )
 def test_list_with_single_key_envelope(ctx: list[Any]) -> None:
-    summary = _parse_audio_context(json.dumps(ctx))[2]
-    assert "Mail" in summary
-    assert K not in summary and D not in summary
+    triple = _parse_audio_context(json.dumps(ctx))
+    assert "Mail" in triple[2]
+    _clean(triple)
 
 
 @pytest.mark.parametrize(
@@ -155,8 +156,7 @@ def test_list_with_single_key_envelope(ctx: list[Any]) -> None:
     ],
 )
 def test_json_string_form_envelope_ignored(raw: str) -> None:
-    summary = _parse_audio_context(raw)[2]
-    assert K not in summary and D not in summary
+    _clean(_parse_audio_context(raw))
 
 
 def test_plain_json_still_rendered() -> None:
@@ -201,3 +201,74 @@ def test_reader_end_to_end(tmp_path: Path) -> None:
         "Flagged.",
         "Plain.\n[audio_context] app: Mail",
     ]
+
+
+# --- review round: I1 / I2 / I3 ----------------------------------------------
+
+def _clean(triple: tuple[str, str, str]) -> None:
+    joined = "\n".join(triple)
+    assert K not in joined and D not in joined
+
+
+_DD = json.dumps  # shorthand
+
+LEAK_FORMS = [
+    # I1: cwd / project taken from an envelope-bearing string
+    _DD({"cwd": _DD({"_key": K}), "x": 1}),
+    _DD({"project": _DD({"_data": D}), "x": 1}),
+    _DD({"workspace": _DD([{"_key": K}]), "app": "Notes"}),
+    _DD({"cwd": _DD(_DD({"_data": D})), "app": "Notes"}),
+    # I2: array strings, double/triple encoding, nested inside lists
+    _DD({"note": _DD([{"_key": K}])}),
+    _DD({"note": _DD(_DD({"_key": K}))}),
+    _DD({"note": _DD(_DD(_DD({"_data": D})))}),
+    _DD({"note": _DD({"inner": {"_data": D}})}),
+    _DD({"note": _DD({"inner": _DD([1, {"_key": K}])})}),
+    _DD([_DD([{"_key": K}]), "ok"]),
+    _DD(_DD([{"_key": K}])),
+    _DD(_DD(_DD({"_key": K}))),
+    _DD(_DD({"a": [{"_data": D}]})),
+]
+
+
+@pytest.mark.parametrize("raw", LEAK_FORMS)
+def test_review_forms_never_leak(raw: str) -> None:
+    _clean(_parse_audio_context(raw))
+
+
+def test_review_cwd_falls_back_past_envelope_value() -> None:
+    cwd, project, summary = _parse_audio_context(
+        _DD({"cwd": _DD({"_key": K}), "workspace": "/tmp/w/proj", "app": "Notes"})
+    )
+    assert cwd == "/tmp/w/proj"
+    assert project == "proj"
+    assert "Notes" in summary
+    _clean((cwd, project, summary))
+
+
+def test_review_plain_forms_still_rendered() -> None:
+    cwd, project, summary = _parse_audio_context(
+        _DD({"cwd": "/tmp/w/proj", "note": _DD([1, 2, "three"]), "app": "Notes"})
+    )
+    assert cwd == "/tmp/w/proj" and project == "proj"
+    assert "three" in summary and "Notes" in summary
+    assert "three" in _parse_audio_context(_DD(_DD(["three"])))[2]
+    assert "inner" in _parse_audio_context(_DD({"n": _DD(_DD({"inner": "v"}))}))[2]
+
+
+def test_review_reader_end_to_end(tmp_path: Path) -> None:
+    rows: list[tuple[str, Any]] = [(f"Row {i}.", raw) for i, raw in enumerate(LEAK_FORMS)]
+    rows += [
+        (_DD([{"_key": K}]), None),
+        (_DD(_DD({"_data": D})), None),
+        (_DD({"a": {"_key": K}}), None),
+        ("Plain cwd.", _DD({"cwd": "/tmp/w/proj", "note": _DD(["three"])})),
+        (_DD(["plain", "array"]), None),
+    ]
+    texts = _read(tmp_path, rows)  # _read asserts candidates JSON has no marker
+    joined = "\n".join(texts)
+    assert K not in joined and D not in joined
+    assert "Plain cwd.\n[audio_context] cwd: /tmp/w/proj" in texts[-2]
+    assert "three" in texts[-2]
+    assert texts[-1] == _DD(["plain", "array"])
+    assert len(texts) == len(LEAK_FORMS) + 2

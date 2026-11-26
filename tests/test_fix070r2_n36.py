@@ -178,3 +178,32 @@ def test_empty_and_missing_extra_unchanged() -> None:
     assert dict(coerce_write_request(_request()).extra) == {}
     assert dict(coerce_write_request(_request(extra=None)).extra) == {}
     assert dict(coerce_write_request(_request(extra={})).extra) == {}
+
+
+# Coordinator 2026-11-25: same normalisation as the existing reserved-key check
+# (str() -> strip() -> casefold()) before whole-name / prefix comparison.
+FOLDED_RESERVED_KEYS = [
+    "Sensitivity",
+    " sensitivity",
+    "PRIVACY_CLASS",
+    "privacy_class ",
+    "Source_x",
+    "LINT_x",
+    "Quarantine_x",
+]
+FOLDED_ALLOWED_KEYS = ["Topic", "sourcex", "Note_Kind", "LINTX"]
+
+
+@pytest.mark.parametrize("key", FOLDED_RESERVED_KEYS)
+def test_case_and_whitespace_variants_rejected(key: str) -> None:
+    with pytest.raises(WriteValidationError, match="reserved"):
+        coerce_write_request(_request(extra={key: "self-declared"}))
+    with pytest.raises(WriteValidationError, match="reserved"):
+        coerce_write_request(WriteRequest(**_request(extra={key: "self-declared"})))
+
+
+@pytest.mark.parametrize("key", FOLDED_ALLOWED_KEYS)
+def test_case_variants_outside_list_still_written(key: str) -> None:
+    decision = evaluate_write(_request(extra={key: "synthetic-value"}), context=_context(), now=NOW)
+    assert decision.accepted
+    assert decision.frontmatter[key] == "synthetic-value"

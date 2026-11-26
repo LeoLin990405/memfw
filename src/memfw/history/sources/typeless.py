@@ -122,15 +122,44 @@ def _is_encrypted_mapping(mapping: Mapping[str, Any]) -> bool:
     return "_key" in mapping or "_data" in mapping
 
 
-def _looks_encrypted_text(text: str) -> bool:
-    stripped = text.lstrip()
-    if not stripped.startswith("{"):
-        return False
+_MAX_ENVELOPE_DECODE_DEPTH = 4
+
+
+def _contains_envelope(value: Any, decode_depth: int = 0) -> bool:
+    """Return True when ``value`` holds an encrypted envelope anywhere (070-N18).
+
+    Recurses through dicts and lists, and decodes strings that parse as JSON
+    (object, array, or a re-encoded string) up to ``_MAX_ENVELOPE_DECODE_DEPTH``
+    levels. Exceeding that depth or hitting ``RecursionError`` fails closed.
+    """
+
     try:
-        parsed = json.loads(stripped)
-    except (ValueError, RecursionError):
-        return False
-    return isinstance(parsed, dict) and _is_encrypted_mapping(parsed)
+        if isinstance(value, dict):
+            if _is_encrypted_mapping(value):
+                return True
+            return any(_contains_envelope(item, decode_depth) for item in value.values())
+        if isinstance(value, list):
+            return any(_contains_envelope(item, decode_depth) for item in value)
+        if isinstance(value, str):
+            stripped = value.strip()
+            if not stripped.startswith(("{", "[", '"')):
+                return False
+            try:
+                decoded = json.loads(stripped)
+            except ValueError:
+                return False
+            if not isinstance(decoded, (dict, list, str)):
+                return False
+            if decode_depth >= _MAX_ENVELOPE_DECODE_DEPTH:
+                return True
+            return _contains_envelope(decoded, decode_depth + 1)
+    except RecursionError:
+        return True
+    return False
+
+
+def _looks_encrypted_text(text: str) -> bool:
+    return _contains_envelope(text)
 
 
 def _strip_encrypted(value: Any) -> Any:
@@ -160,7 +189,7 @@ def _strip_encrypted(value: Any) -> Any:
                 continue
             items.append(sub)
         return items
-    if isinstance(value, str) and _looks_encrypted_text(value):
+    if isinstance(value, str) and _contains_envelope(value):
         return None
     return value
 
@@ -187,22 +216,24 @@ def _parse_audio_context(raw: Any) -> tuple[str, str, str]:
         if isinstance(parsed, dict):
             if _is_encrypted_mapping(parsed):
                 return "", "", ""
+            cleaned = _strip_encrypted(parsed)
+            if not isinstance(cleaned, dict):
+                return "", "", ""
             cwd = ""
             for key in _CWD_KEYS:
-                val = parsed.get(key)
+                val = cleaned.get(key)
                 if isinstance(val, str) and val.strip():
                     cwd = _truncate(val.strip(), MAX_FIELD_CHARS)
                     break
             project = ""
             for key in _PROJECT_KEYS:
-                val = parsed.get(key)
+                val = cleaned.get(key)
                 if isinstance(val, str) and val.strip():
                     project = _truncate(val.strip(), MAX_FIELD_CHARS)
                     break
             if not project and cwd and cwd.rstrip("/"):
                 project = _truncate(PurePosixPath(cwd.rstrip("/")).name, MAX_FIELD_CHARS)
-            cleaned = _strip_encrypted(parsed)
-            if not isinstance(cleaned, dict) or not cleaned:
+            if not cleaned:
                 return cwd, project, ""
             summary = _collapse_ws(render(cleaned))
             return cwd, project, _truncate(summary, MAX_AUDIO_CONTEXT_SUMMARY_CHARS)

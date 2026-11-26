@@ -163,8 +163,9 @@ class WriteValidationError(ValueError):
 
 # memory-write-v1 §2.2 (Leo 2026-11-25, 070-N36): key names an agent may not
 # declare through ``extra``; the server or downstream readers own them.
-# Matched literally (the contract does not specify case/whitespace folding);
-# ``_RESERVED_EXTRA_KEYS`` above still applies its own strip+casefold check.
+# Keys are normalised like the ``_RESERVED_EXTRA_KEYS`` check above
+# (str() -> strip() -> casefold()) before whole-name / prefix comparison.
+# Zero-width / other Unicode look-alike variants are not folded (not required).
 _CONTRACT_RESERVED_EXTRA_NAMES: Final[frozenset[str]] = frozenset(
     {
         "privacy",
@@ -192,12 +193,12 @@ def _reject_reserved_extra_keys(extra: Any) -> None:
     if not isinstance(extra, Mapping):
         raise WriteValidationError("extra must be a mapping")
     for key in extra:
-        name = str(key)
-        if name in _CONTRACT_RESERVED_EXTRA_NAMES or name.startswith(
+        folded = str(key).strip().casefold()
+        if folded in _CONTRACT_RESERVED_EXTRA_NAMES or folded.startswith(
             _CONTRACT_RESERVED_EXTRA_PREFIXES
         ):
             raise WriteValidationError(
-                f"extra key {name!r} is reserved for server-managed fields"
+                f"extra key {str(key)!r} is reserved for server-managed fields"
             )
 
 
