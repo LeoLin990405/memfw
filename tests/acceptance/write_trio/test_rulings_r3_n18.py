@@ -473,3 +473,35 @@ def test_n18r3_depth64_plain_kept_up_to_input_cap(tmp_path: Path, inner_kind: st
         pytest.fail(f"构造错误：{layers} 层已超过输入上限（测试自身问题，不是产品问题）")
     out = _run(tmp_path, _encode(inner, layers))
     _assert_plain_visible(out, canary)
+
+
+# --------------------------------------------------------------------------
+# accept070r3（Leo 2026-11-26，typeless-ingest-v1 §4.2「括号嵌套深度」）
+# --------------------------------------------------------------------------
+# 契约：任一层解码出的 JSON 里，数组/对象嵌套超过 512 层时 fail-closed 整条忽略 audio_context
+# （原因码 audio_context_too_deep，limit=nest_depth；公开输出面看不到，不断言）。
+# 「512 层」从哪一层开始计数（顶层对象算不算第 1 层）契约没写，所以避开边界：取 400 层（明显以内）
+# 和 600 层（明显超过）。明文 canary 放在顶层对象的第一个键，保证它在 1024 字符的摘要截断之前。
+
+
+def _nested_arrays(depth: int) -> Any:
+    leaf: Any = "PLAIN-N18R3-NEST-LEAF"
+    for _ in range(depth):
+        leaf = [leaf]
+    return leaf
+
+
+def test_n18r3_nest_400_within_limit_plain_kept(tmp_path: Path) -> None:
+    """括号嵌套 400 层（< 512）：合法明文，顶层 canary 必须出现在摘要。"""
+    ctx = {"a": "PLAIN-N18R3-NEST400", "b": _nested_arrays(400)}
+    out = _run(tmp_path, json.dumps(ctx))
+    _assert_plain_visible(out, "PLAIN-N18R3-NEST400")
+
+
+def test_n18r3_nest_600_over_limit_whole_context_ignored(tmp_path: Path) -> None:
+    """括号嵌套 600 层（> 512）：整条忽略 audio_context，text == refined_text，任何明文都不出现。"""
+    ctx = {"a": "PLAIN-N18R3-NEST600", "b": _nested_arrays(600)}
+    out = _run(tmp_path, json.dumps(ctx))
+    assert len(out.records) == 1, f"期望 1 条记录，实际：{out.rendered_records}"
+    assert out.text == REFINED, f"嵌套超限应整条忽略 audio_context。{_ctx(out)}"
+    assert "PLAIN-N18R3-NEST600" not in out.everything, f"超限内容不应出现在任何输出面。{_ctx(out)}"
