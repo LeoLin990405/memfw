@@ -300,40 +300,22 @@ def test_non_qualifying_prefix_with_unknown_value_is_ignored(catalog, tag: str) 
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason=(
-        "accept070r2：fix070r2/catalog@8621d5b8 对标签的 <class> 做了大小写折叠"
-        "（privacy:PUBLIC→public、privacy:LOCAL-PRIVATE→local-private）。〔判断〕实现偏离契约字面："
-        "catalog-v1 §4 只让前缀不区分大小写，<class> 按表映射，而字段层 normalize_privacy('PUBLIC') "
-        "已被 test_catalog_metadata 钉为 unknown；PUBLIC/Shared 方向是放宽（unknown→可离机）。"
-        "Leo 2026-11-26 已裁定按字面（catalog-v1 §4 Tag class matching），实现待 fix070r3/catalog"
-    ),
-)
 @pytest.mark.parametrize("prefix", PREFIXES)
 @pytest.mark.parametrize("value", ["LOCAL-PRIVATE", "Local-Private", "PUBLIC", "Shared"])
 def test_class_part_is_not_case_folded(catalog, prefix: str, value: str) -> None:
     """〔判断，按字面〕N45 只说 *prefix* 不区分大小写，`<class>` "maps through the
     table above"；表项是小写字面量，大写不在表里 -> "anything else" -> unknown。
-    （与 test_catalog_metadata 已钉的 normalize_privacy("PUBLIC") == "unknown" 一致。）"""
+    （与 test_catalog_metadata 已钉的 normalize_privacy("PUBLIC") == "unknown" 一致。）
+    Leo 2026-11-26 定稿：catalog-v1 §4「Tag class matching」，class 不折叠大小写、不去空白。"""
     assert_class(catalog, obj("public", (f"{prefix}:{value}",)), "unknown")
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason=(
-        "accept070r2：fix070r2/catalog@8621d5b8 把冒号后的空白也去掉了（'privacy: public'→public）。"
-        "〔判断〕实现偏离契约字面：catalog-v1 §4 只修剪整个标签的首尾空白，' public' 不在表里应为 "
-        "unknown；方向是放宽。Leo 2026-11-26 已裁定按字面（catalog-v1 §4 Tag class matching），实现待 fix070r3/catalog"
-    ),
-)
 @pytest.mark.parametrize("prefix", PREFIXES)
 @pytest.mark.parametrize("value", [" local-private", " public", "\tshared"])
 def test_whitespace_inside_after_colon_is_not_trimmed(catalog, prefix: str, value: str) -> None:
     """〔判断，按字面〕只修剪整个标签的 *surrounding* 空白；冒号后的空白属于
-    `<class>`，" public" 不在表里 -> unknown（070-N46 也明确空白不等于空）。"""
+    `<class>`，" public" 不在表里 -> unknown（070-N46 也明确空白不等于空）。
+    Leo 2026-11-26 定稿：catalog-v1 §4「Tag class matching」。"""
     assert_class(catalog, obj("public", (f"{prefix}:{value}",)), "unknown")
 
 
