@@ -663,7 +663,14 @@ def test_audit_signer_key_isolation_ignores_symlinks_safely(
     assert rep_ssh_sym["ok"] is True
     assert rep_ssh_sym["warnings"] == []
 
-    # 2. Symlinked allowed_signers.parent pointing outside (where outside_priv resides)
+    # 2. Symlinked allowed_signers.parent pointing outside (where outside_priv resides).
+    #    write-gate-wiring-v1 §4.5 Option A item 1 (line 161): the trust root must
+    #    never be resolved through a symlink or a symlinked parent; §4.7 (line 213)
+    #    treats a symlinked trust root as fail-closed.  So the audit must not
+    #    certify this configuration as ok.
+    #    Leo 2026-11-25 070-N07: §4.7 now fixes the API behaviour -- a trust root
+    #    reached through a symlink (the file or any parent) raises ValueError; it
+    #    does not return an ok=False report.
     sym_trust_parent = tmp_path / "sym_trust_parent"
     sym_trust_parent.symlink_to(outside_dir)
     ssh_empty = tmp_path / "ssh-empty"
@@ -672,15 +679,13 @@ def test_audit_signer_key_isolation_ignores_symlinks_safely(
     repo_parent_sym = _init_vault(tmp_path / "vault-parent-sym")
     _set_review_config(repo_parent_sym, allowed_signers=sym_trust_parent / "allowed_signers")
 
-    rep_parent_sym = _audit_isolation(
-        repo_parent_sym.root,
-        ssh_dir=ssh_empty,
-        candidate_key_paths=[ssh_dir / "id_ed25519"],
-        check_ssh_agent=False,
-    )
-    assert rep_parent_sym["schema"] == "signer-isolation-audit/1"
-    assert rep_parent_sym["ok"] is True
-    assert rep_parent_sym["warnings"] == []
+    with pytest.raises(ValueError):
+        _audit_isolation(
+            repo_parent_sym.root,
+            ssh_dir=ssh_empty,
+            candidate_key_paths=[ssh_dir / "id_ed25519"],
+            check_ssh_agent=False,
+        )
     assert outside_signers.is_file()
 
 
