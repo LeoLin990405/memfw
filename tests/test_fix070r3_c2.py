@@ -228,7 +228,7 @@ def test_exactly_cap_levels_kept_cap_plus_one_dropped(
     assert PLAIN in _parse_audio_context(_enc(value, CAP))[2]
     assert _limits(caplog) == []
     assert _parse_audio_context(_enc(value, CAP + 1)) == EMPTY
-    assert _limits(caplog) == ["decode_depth"]
+    assert _limits(caplog) == ["decode_layers"]
 
 
 def test_over_cap_nested_field_drops_whole_audio_context(
@@ -243,41 +243,55 @@ def test_over_cap_nested_field_drops_whole_audio_context(
     for value in (PLAIN, {"note": PLAIN}, {"_key": K}):
         raw = json.dumps({"cwd": "/tmp/w/proj", "app": "Notes", "b": _enc(value, CAP)})
         assert _parse_audio_context(raw) == EMPTY  # cwd/project not extracted either
-    assert _limits(caplog) == ["decode_depth"] * 3
+    assert _limits(caplog) == ["decode_layers"] * 3
 
 
-@pytest.mark.parametrize("depth", [300, 5_000, 30_000])
-def test_deep_brackets_bounded_and_consistent(
-    depth: int, caplog: pytest.LogCaptureFixture
-) -> None:
-    # I1: no bracket-nesting cap; envelopes inside are still found and dropped.
+NEST = 512  # _MAX_JSON_BRACKET_DEPTH: one expectation on every interpreter
+
+
+def _nest(depth: int, inner: Any) -> str:
+    return "[" * depth + json.dumps(inner) + "]" * depth
+
+
+def _bracket_forms(depth: int, inner: Any) -> list[str]:
+    deep = _nest(depth, inner)
+    return [
+        deep,  # top-level path
+        json.dumps(deep),  # JSON string path
+        json.dumps({"app": "Notes", "b": deep}),  # string field path
+        json.dumps({"app": "Notes", "b": json.dumps(json.dumps(deep))}),
+    ]
+
+
+def test_bracket_cap_constant() -> None:
+    assert _tl._MAX_JSON_BRACKET_DEPTH == NEST
+    assert _tl._bracket_depth(_nest(NEST, "x")) == NEST
+    assert _tl._bracket_depth(json.dumps(["[[[", {"k": '\\"[[['}])) == 2  # literals skipped
+
+
+@pytest.mark.parametrize("depth", [257, 300, NEST])
+def test_brackets_up_to_cap_kept(depth: int, caplog: pytest.LogCaptureFixture) -> None:
     caplog.set_level(logging.DEBUG, logger=_LOGGER)
-    deep_env = "[" * depth + json.dumps({"_key": K}) + "]" * depth
-    plain_deep = "[" * depth + json.dumps(PLAIN) + "]" * depth
-    t0 = time.perf_counter()
-    for raw in (
-        json.dumps(deep_env),
-        json.dumps(json.dumps(deep_env)),
-        json.dumps({"cwd": "/tmp/w/proj", "blob": deep_env}),
-        json.dumps({"app": "Notes", "blob": json.dumps(json.dumps(deep_env))}),
-    ):
+    for raw in _bracket_forms(depth, PLAIN):
+        assert _parse_audio_context(raw)[2]  # kept on every path
+    # envelope object adds one nesting level itself: depth - 1 brackets + {...} = depth
+    for raw in _bracket_forms(depth - 1, {"_key": K}):
         triple = _parse_audio_context(raw)
         _clean(triple)
-        assert "[[[" not in triple[2]
-    # plaintext deep brackets in a string field / JSON string: kept (any depth)
-    assert _parse_audio_context(json.dumps(plain_deep))[2].startswith("[[[")
-    cwd, _p, summary = _parse_audio_context(json.dumps({"cwd": "/tmp/w/proj", "b": plain_deep}))
-    assert cwd == "/tmp/w/proj" and summary.startswith("cwd: /tmp/w/proj; b:")
-    # raw top-level brackets: kept below the recursion limit, fail closed above it
-    if depth < 1_000:
-        assert _parse_audio_context(plain_deep)[2]
-        _clean(_parse_audio_context(deep_env))
-        assert _limits(caplog) == []
-    else:
-        assert _parse_audio_context(plain_deep) == EMPTY
-        assert _parse_audio_context(deep_env) == EMPTY
-        assert _limits(caplog) == ["recursion", "recursion"]
+        assert "[[[" not in triple[2]  # envelope inside still dropped
+    assert _limits(caplog) == []
+
+
+@pytest.mark.parametrize("depth", [NEST + 1, 5_000, 30_000])
+def test_brackets_over_cap_dropped(depth: int, caplog: pytest.LogCaptureFixture) -> None:
+    caplog.set_level(logging.DEBUG, logger=_LOGGER)
+    forms = _bracket_forms(depth, PLAIN) + _bracket_forms(depth, {"_key": K})
+    t0 = time.perf_counter()
+    for raw in forms:
+        assert _parse_audio_context(raw) == EMPTY  # whole audio_context, every path
     assert time.perf_counter() - t0 < 2.0
+    assert _limits(caplog) == ["nest_depth"] * len(forms)
+    assert _tl._looks_encrypted_text(_nest(depth, PLAIN)) is True  # refined_text too
 
 
 def test_i1_review_repro_257_brackets_kept() -> None:
@@ -287,6 +301,21 @@ def test_i1_review_repro_257_brackets_kept() -> None:
         "app: Notes; b:"
     )
     assert _parse_audio_context(deep)[2]  # top level, same content: also kept
+
+
+def test_decode_layers_64_kept_65_dropped() -> None:
+    # Real input cannot reach 64 encoding layers: each layer at least doubles the
+    # backslashes, so 64 layers need ~2**64 chars (64K input fits ~13). The
+    # ``decodes`` argument says how many loads already happened, so starting at 62
+    # puts the real boundary (load #64 vs load #65) on a tiny input, no monkeypatch.
+    assert _tl._contains_envelope(_enc(PLAIN, 1), 63) is False  # 63 + 1 = 64 loads
+    assert _tl._contains_envelope(_enc(PLAIN, 2), 62) is False  # 62 + 2 = 64 loads
+    with pytest.raises(_tl._DecodeLimitExceeded) as exc:
+        _tl._contains_envelope(_enc(PLAIN, 3), 62)  # 65th load
+    assert exc.value.limit == "decode_layers"
+    with pytest.raises(_tl._DecodeLimitExceeded):
+        _tl._contains_envelope(_enc(PLAIN, 1), 64)
+    assert _tl._contains_envelope('"not closed', 64) is False  # load #65 fails: plain text
 
 
 @pytest.mark.parametrize(
@@ -328,7 +357,7 @@ def test_reader_survives_too_deep_rows(
         "Before.\n[audio_context] app: Mail",
         "Raw brackets.",
         "Raw plain brackets.",
-        "Nested brackets.\n[audio_context] app: Notes",
+        "Nested brackets.",
     ]
     assert texts[4].startswith("After.\n[audio_context] cwd: /tmp/w/proj") and PLAIN in texts[4]
     for marker in (K, D, E):
@@ -336,7 +365,7 @@ def test_reader_survives_too_deep_rows(
     assert '"/tmp/w/proj", "proj"' in blob  # only the After row carries cwd/project
     assert blob.count('"/tmp/w/proj", "proj"') == 1
     limits = _limits(caplog)  # rows may be parsed more than once by the reader
-    assert len(limits) >= 2 and set(limits) == {"recursion"}
+    assert len(limits) >= 3 and set(limits) == {"nest_depth"}
 
 
 def test_refined_text_over_limit_dropped(
@@ -346,7 +375,7 @@ def test_refined_text_over_limit_dropped(
     monkeypatch.setattr(_tl, "_MAX_ENVELOPE_DECODE_DEPTH", CAP)
     assert _tl._looks_encrypted_text(_enc(PLAIN, CAP)) is False
     assert _tl._looks_encrypted_text(_enc(PLAIN, CAP + 1)) is True
-    assert _limits(caplog, "refined_text") == ["decode_depth"]
+    assert _limits(caplog, "refined_text") == ["decode_layers"]
 
 
 # --- self-reference / non-shrinking inputs ----------------------------------

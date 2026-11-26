@@ -135,6 +135,17 @@ AUDIO_CONTEXT_TOO_DEEP = "audio_context_too_deep"
 AUDIO_CONTEXT_UNPARSABLE = "audio_context_unparsable"
 _MAX_ENVELOPE_DECODE_DEPTH = 64  # JSON decodes along one path, counted from raw text
 _MAX_ENVELOPE_SCAN_ITEMS = 262_144  # total items ever pushed on the worklist
+# Bracket nesting cap per JSON text, checked before every ``json.loads`` (fix070r3,
+# cross-version). It is NOT the contract's 64 *encoding* layers (how many times a
+# string was JSON-encoded); it caps ``{``/``[`` nesting inside one JSON text. Why
+# 512: CPython's json scanner and our recursive ``_strip_encrypted``/``render`` hit
+# RecursionError near the default limit of 1000 at interpreter-dependent depths
+# (3.11 fails between ~950 and 5000, 3.14 later), so behaviour differed by version.
+# A fixed 512 sits well below both, keeps the review's 257-level plaintext, and
+# makes the outcome the same everywhere: <= 512 kept, > 512 dropped as
+# ``audio_context_too_deep`` / ``limit=nest_depth``. ``RecursionError`` stays as a
+# backstop (``limit=recursion``) for a lowered ``sys.getrecursionlimit()``.
+_MAX_JSON_BRACKET_DEPTH = 512
 _ENVELOPE_WORK_FACTOR = 16  # decoded chars <= factor * input length + slack
 _ENVELOPE_WORK_SLACK = 4_096
 
@@ -166,6 +177,30 @@ _JSON_START = ("{", "[", '"')
 _ENVELOPE_KEY_TEXT = re.compile(
     r'(?:\\*"|\\+u0022)(?:_key|_data|_encrypted|encrypted)(?:\\*"|\\+u0022)\s*:'
 )
+
+
+_JSON_STRING_LITERAL = re.compile(r'"(?:[^"\\]|\\.)*"?', re.S)
+_NON_BRACKET = re.compile(r"[^\[\]{}]+")
+
+
+def _bracket_depth(text: str) -> int:
+    """Max ``{``/``[`` nesting of ``text`` outside string literals (no recursion)."""
+
+    brackets = _NON_BRACKET.sub("", _JSON_STRING_LITERAL.sub("", text))
+    depth = deepest = 0
+    for ch in brackets:
+        if ch in "[{":
+            depth += 1
+            if depth > deepest:
+                deepest = depth
+        elif depth:
+            depth -= 1
+    return deepest
+
+
+def _check_bracket_depth(text: str) -> None:
+    if text[:1] in "[{" and _bracket_depth(text) > _MAX_JSON_BRACKET_DEPTH:
+        raise _DecodeLimitExceeded("nest_depth")
 
 
 def _strip_text(text: str) -> str:
@@ -202,14 +237,10 @@ def _contains_envelope(value: Any, decodes: int = 0) -> bool:
     one path (``decodes`` = loads already applied by the caller to reach ``value``),
     <= ``_MAX_ENVELOPE_SCAN_ITEMS`` worklist items, and decoded characters <=
     ``_ENVELOPE_WORK_FACTOR`` x input length + ``_ENVELOPE_WORK_SLACK``.
-    ``RecursionError`` is mapped to the same. There is no bracket-nesting cap
-    (fix070r3 I1): the walk uses an explicit stack, so deep but legitimate
-    plaintext is kept whether it sits in a string field or at the top level. The
-    one remaining difference: a *top-level* audio_context nested deeper than the
-    interpreter recursion limit (~1000) makes the recursive ``_strip_encrypted`` /
-    ``render`` raise ``RecursionError``, which ``_parse_audio_context`` maps to a
-    fail-closed drop (``recursion``); the same nesting inside a string field is
-    scanned here without recursion and kept.
+    ``RecursionError`` is mapped to the same. Every JSON text is also capped at
+    ``_MAX_JSON_BRACKET_DEPTH`` bracket nesting before it is parsed, the same cap
+    on the top-level path and inside string fields, so <= 512 levels is kept and
+    deeper is dropped on every interpreter (fix070r3 I1 + 3.11 parity).
 
     A string that looks like JSON (``{``, ``[``, ``"`` after BOM/whitespace) but
     does not parse is plain text, unless it carries an envelope key in JSON key
@@ -245,6 +276,7 @@ def _contains_envelope(value: Any, decodes: int = 0) -> bool:
                 work += len(stripped)
                 if work > budget:
                     raise _DecodeLimitExceeded("work_budget")
+                _check_bracket_depth(stripped)
                 try:
                     decoded = json.loads(stripped)
                 except ValueError:
@@ -252,7 +284,7 @@ def _contains_envelope(value: Any, decodes: int = 0) -> bool:
                         return True  # truncated/unterminated envelope text
                     continue  # not JSON: plain text, decoding stops here
                 if decodes >= _MAX_ENVELOPE_DECODE_DEPTH:
-                    raise _DecodeLimitExceeded("decode_depth")  # this was load #65+
+                    raise _DecodeLimitExceeded("decode_layers")  # this was load #65+
                 if isinstance(decoded, (dict, list, str)):
                     pushed += 1
                     if pushed > _MAX_ENVELOPE_SCAN_ITEMS:
@@ -347,6 +379,7 @@ def _parse_audio_context_unbounded(raw: Any) -> tuple[str, str, str]:
         text = text[:MAX_AUDIO_CONTEXT_INPUT_CHARS]
 
     if text.startswith(("{", "[")):
+        _check_bracket_depth(text)
         try:
             parsed = json.loads(text)
         except ValueError:
