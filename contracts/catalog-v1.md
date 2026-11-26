@@ -112,8 +112,12 @@ case-insensitively; its `<class>` maps through the table above, so
 Tag class matching (Leo 2026-11-26): the `<class>` after the colon is compared
 literally against the table: it is not case-folded and not trimmed, so
 `privacy:PUBLIC`, `privacy:Shared` and `privacy: public` (a space after the
-colon) are `unknown`, the same as the field layer (`normalize_privacy("PUBLIC")`
-is `unknown`). A tag with an empty class (`privacy:` or `sensitivity:`) is
+colon) are `unknown`. This literal rule applies to tags only. The privacy and
+sensitivity fields keep their legacy normalisation (surrounding whitespace
+trimmed, case-insensitive), so a field value `"PUBLIC"` or `" Public "` is
+still `public`; a whitespace-only field value is `unknown` per the rule above
+(correction 2026-11-26: an earlier wording wrongly said the field layer was
+literal too). A tag with an empty class (`privacy:` or `sensitivity:`) is
 `unknown`, not `public`: the empty-is-public row applies only to the privacy
 field, never to a tag.
 
