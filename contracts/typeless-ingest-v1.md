@@ -61,6 +61,7 @@ SQL 查询仅允许读取白名单列（按 `PRAGMA table_info('history_v2')` �
 
 - `None`、空/纯空白、`"{}"`、`"[]"`：忽略，不附加后缀。
 - 加密信封（JSON 对象含 `"_encrypted": true`、`"encrypted": true`，或含 `"_key"`、`"_data"` 任一个）：严格忽略，永不输出密文或密钥到任何字段。（Leo 2026-11-25, 070-N18：只有 `_key` 或只有 `_data` 的对象也按加密信封整体忽略，不当明文 JSON 渲染进摘要。）
+- 解码层数 (Leo 2026-11-26, 070-N18)：被 JSON 字符串多层编码的内容要逐层解开，直到不再是 JSON 字符串为止；每一层都要按上面的加密信封规则检查。最多解 64 层，超过 64 层时按 fail-closed 整条忽略 `audio_context`，并记录原因码 `audio_context_too_deep`，不能当成明文保留。在 64 层以内，合法明文无论出现在第几层都要保留。
 - 损坏 JSON（以 `{` 或 `[` 开头但 `json.loads` 失败）：容错忽略 `audio_context`，保留 `refined_text` 本身，不抛异常。
 - 明文 JSON 对象（`dict`）：
   - `cwd` 取首个非空字符串字段 `cwd` / `workspace` / `workspace_path` / `working_dir`（截断至 `MAX_FIELD_CHARS`）。

@@ -69,7 +69,7 @@
   - `provenance: str | None = None`
   - `previous_causal: str | None = None`
   - `evidence_classes: Mapping[str, EvidenceClass] | None = None`
-  - `extra: Mapping[str, Any] = {}`（保留键 (Leo 2026-11-25, 070-N36)：`extra` 中出现以下任一键名即以 `WriteValidationError` 拒绝，不写盘：`privacy`、`privacy_class`、`sensitivity`、`sensitivity_class`、`authority`、`actor`、`human_decision`、`source_*`、`lint_*`、`quarantine*`、`status`、`lifecycle`、`entry_path`、`created_at`、`recorded_at`。这些键由服务端或下游读取，agent 不能借 `extra` 自行声明）
+  - `extra: Mapping[str, Any] = {}`（保留键 (Leo 2026-11-25, 070-N36)：`extra` 中出现以下任一键名即以 `WriteValidationError` 拒绝，不写盘：`privacy`、`privacy_class`、`sensitivity`、`sensitivity_class`、`authority`、`actor`、`human_decision`、`source_*`、`lint_*`、`quarantine*`、`status`、`lifecycle`、`entry_path`、`created_at`、`recorded_at`。这些键由服务端或下游读取，agent 不能借 `extra` 自行声明。capture 入口原来写的 `extra.source_id` 因此改名为 `extra.capture_source_id`（Leo 2026-11-26），读取方要认这个新键名）
 - 来源与模式字段：**v1.1（Claude 2026-11-22，安全审查）起，`actor`、`human_decision`、`previous_causal`、`provenance`、`source_app` 只认服务端的 `SourceContext`**；`WriteRequest` 里带了这些字段就拒绝（原因码 `request_identity_override`），不能用来覆盖；字段值为 `None` 等于没带，不触发拒绝 (Leo 2026-11-25, 070-N34)，`human_decision` 仍只认 `SourceContext`。理由：agent 自己的请求不能声称「人已经批准」。原文是「可在 `WriteRequest` 显式传入，否则回落到 `SourceContext`」，已作废：
   - `actor: str = "agent"`、`human_decision: bool = False`
   - `source_app: str | None = None`
