@@ -139,11 +139,11 @@ def test_default_arm_records_query_shape_raw(tmp_path: Path, bank: Any, index: K
     question = _question(bank, "ordinary-0001")
     out = tmp_path / "out"
     summary = run_questions([question], [ARM], index, split="all", k=10, results_dir=out)
-    assert summary["arms"]["kernel"]["query_shape"] == "raw"
+    assert "query_shape" not in summary["arms"]["kernel"]  # A219-7: manifest only
     manifest = json.loads((out / "manifest.json").read_text(encoding="utf-8"))
     assert [arm["query_shape"] for arm in manifest["arms"]] == ["raw"]
     written = json.loads((out / "summary.json").read_text(encoding="utf-8"))
-    assert written["arms"]["kernel"]["query_shape"] == "raw"
+    assert "query_shape" not in written["arms"]["kernel"]
 
 
 def test_multihop_canonical_lookups_also_get_the_raw_text(
@@ -270,13 +270,14 @@ def test_legacy_memory_candidates_match_a_direct_old_style_kernel_call(
 # --- Scenario: shape is recorded --------------------------------------------
 
 
-def test_summary_lists_query_shape_for_every_kernel_arm(bank: Any, index: KernelIndex) -> None:
+def test_summary_omits_query_shape_for_every_kernel_arm(bank: Any, index: KernelIndex) -> None:
     """Requirement: Kernel arm query shape. Scenario: shape is recorded."""
 
     question = _question(bank, "ordinary-0001")
     summary = run_questions([question], [ARM, LEGACY], index, split="all", k=10)
-    assert summary["arms"]["kernel"]["query_shape"] == "raw"
-    assert summary["arms"]["kernel-legacy"]["query_shape"] == "quoted_and_tokens"
+    # A219-7: summary.json stays numbers only; the shape is in manifest.json.
+    assert "query_shape" not in summary["arms"]["kernel"]
+    assert "query_shape" not in summary["arms"]["kernel-legacy"]
 
 
 def test_fleet_pair_records_query_shape_on_the_kernel_arm_only(tmp_path: Path, bank: Any) -> None:
@@ -298,7 +299,7 @@ def test_fleet_pair_records_query_shape_on_the_kernel_arm_only(tmp_path: Path, b
         k=10,
         results_dir=out,
     )
-    assert summary["arms"]["kernel"]["query_shape"] == "raw"
+    assert "query_shape" not in summary["arms"]["kernel"]  # A219-7: manifest only
     assert "query_shape" not in summary["arms"]["fleet-recall"]
     manifest = json.loads((out / "manifest.json").read_text(encoding="utf-8"))
     shapes = {arm["name"]: arm.get("query_shape") for arm in manifest["arms"]}
@@ -340,8 +341,8 @@ def test_cli_kernel_run_writes_query_shape(
     )
     assert code == 0
     printed = json.loads(capsys.readouterr().out)
-    assert printed["arms"]["kernel"]["query_shape"] == "raw"
-    assert printed["arms"]["kernel-legacy"]["query_shape"] == "quoted_and_tokens"
+    assert "query_shape" not in printed["arms"]["kernel"]  # A219-7: manifest only
+    assert "query_shape" not in printed["arms"]["kernel-legacy"]
     manifest = json.loads((out / "manifest.json").read_text(encoding="utf-8"))
     assert [arm["query_shape"] for arm in manifest["arms"]] == ["raw", "quoted_and_tokens"]
 
@@ -413,7 +414,7 @@ def test_or_tokens_is_recorded_in_summary_and_manifest(
     summary = run_questions(
         [question], [ARM, LEGACY, OR_ARM], index, split="all", k=10, results_dir=out
     )
-    assert summary["arms"]["kernel-or"]["query_shape"] == "or_tokens"
+    assert "query_shape" not in summary["arms"]["kernel-or"]  # A219-7: manifest only
     manifest = json.loads((out / "manifest.json").read_text(encoding="utf-8"))
     shapes = [arm["query_shape"] for arm in manifest["arms"]]
     assert shapes == ["raw", "quoted_and_tokens", "or_tokens"]

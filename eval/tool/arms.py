@@ -29,6 +29,11 @@ def rotate(names: list[str], index: int) -> list[str]:
 def validate_arm(arm: dict[str, Any]) -> dict[str, Any]:
     """Return a normalised arm or raise ``ValueError`` with a reason code."""
 
+    # Any query_shape outside QUERY_SHAPES is invalid_query_shape on every arm,
+    # fleet arms included, and before any other check (eval-tool-v1 section 2, A219-9).
+    shape = arm.get("query_shape")
+    if "query_shape" in arm and (not isinstance(shape, str) or shape not in QUERY_SHAPES):
+        raise ValueError("invalid_query_shape")
     name = arm.get("name")
     if not isinstance(name, str) or _NAME.fullmatch(name) is None:
         raise ValueError("invalid_arm")
@@ -63,9 +68,6 @@ def validate_arm(arm: dict[str, Any]) -> dict[str, Any]:
     floor = arm.get("memory_floor")
     if floor is not None and (isinstance(floor, bool) or not isinstance(floor, int) or floor < 0):
         raise ValueError("invalid_floor")
-    shape = arm.get("query_shape")
-    if "query_shape" in arm and (not isinstance(shape, str) or shape not in QUERY_SHAPES):
-        raise ValueError("invalid_query_shape")
     normalised = {
         "name": name,
         "memory": flags["memory"],

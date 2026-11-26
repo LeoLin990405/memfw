@@ -111,7 +111,6 @@ def run_questions(
         chosen,
         normalised,
         per_arm,
-        settings,
         split=split,
         k=k,
         bank_version=bank_version,
@@ -169,7 +168,6 @@ def _summary(
     questions: Sequence[Mapping[str, Any]],
     arms: Sequence[Mapping[str, Any]],
     per_arm: Mapping[str, list[dict[str, Any]]],
-    settings: Mapping[str, Mapping[str, str]],
     *,
     split: str,
     k: int,
@@ -177,9 +175,9 @@ def _summary(
     schema: str,
     latency_ratio: float | None,
 ) -> dict[str, Any]:
-    arm_reports = {
-        arm["name"]: {**_arm_report(per_arm[arm["name"]]), **settings[arm["name"]]} for arm in arms
-    }
+    # Settings such as ``query_shape`` go to manifest.json only. The summary
+    # stays counts, rates, +N/-M, p values and timing (eval-tool-v1 section 7).
+    arm_reports = {arm["name"]: _arm_report(per_arm[arm["name"]]) for arm in arms}
     pairs: list[dict[str, Any]] = []
     if arms:
         baseline = arms[0]["name"]

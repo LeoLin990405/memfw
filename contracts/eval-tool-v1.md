@@ -27,7 +27,9 @@
 | `multihop` | bool | 用题库里的别名把问句扩到规范说法 |
 | `fusion` | string | `fill` 或 `rrf` |
 | `weights` | object | 各通道权重，键只能是 `memory`、`bm25s`、`qdrant`，值是大于等于 0 的数 |
-| `rerank` | bool | 没有配置外接 rerank 模型时不调用外部服务。这一段写 0。开关为 true 但没有配置模型时同样不调用，并且写 0 |
+| `rerank` | bool | 可省略，省略等于 false。为 false 时不调用外部服务，`rerank` 段写 0。（Leo 2026-11-25, EVT-2；Leo 明确批准修订此句，这是补规范，不是迁就代码）开关为 true 时必须同时给 `rerank_backend`，否则拒绝，原因码 `rerank_config_missing`；为 false 或省略却带了 `rerank_backend` 块，拒绝，原因码 `rerank_config_unused`。本句取代原句「开关为 true 但没有配置模型时同样不调用，并且写 0」：原句写于 rerank 还只是占位开关时，现在静默写 0 会产出一个和基线臂一样的假对照臂。这对上一版是不兼容收紧，发版说明要写一句 |
+| `rerank_backend` | object | （Leo 2026-11-25, EVT-1）rerank 配置块，只在 `rerank: true` 时给。块里的 `backend` 可省略，省略时按 `rerank-http-v1` §1 第 3 条取 `llama.cpp`。归一化后的块（`backend` 显式写出）记进 `manifest.json` 的该路开关，所以省略 `backend` 和显式写 `llama.cpp` 得到的 manifest 相同。（Leo 2026-11-25, EVT-4/5）`endpoint` 空白敏感：首尾带空白（含 `\t`、`\n`）即拒绝，原因码 `rerank_config_invalid:endpoint`，不先去掉空白再用；校验的字符串就是请求用的地址 |
+| `query_shape` | string | （Leo 2026-11-25, A219-7, A219-9）内核臂交给 `RecallKernel.search` 的 query 形状：`raw`（缺省，问句原文不变）、`quoted_and_tokens`（旧拼法：每个词元加引号，隐式 AND）、`or_tokens`（工具侧 OR，只用于诊断，不进 `relax-fts-all-terms/eval.md` 的 L/R0/R1 组）。记进 `manifest.json` 的该路开关，缺省时写 `raw`。其他值拒绝，原因码 `invalid_query_shape`，拒绝前不检索任何一题 |
 
 三个检索开关至少开一个。`fusion` 不是这两个值就拒绝，原因码 `invalid_fusion`。权重为负拒绝，原因码 `invalid_weight`。
 
