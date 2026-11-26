@@ -15,6 +15,138 @@ projections out of the vault; see the 0.4.0
 [Compatibility / upgrade notes](#compatibility--upgrade-notes) and, for
 `0.1.x` → `0.2.0`, [Compatibility and upgrade](#compatibility-and-upgrade).
 
+## [0.7.0] — 未发布
+
+Candidate on `release/0.7.0-merge` (tested at `1a06a216`). Not merged to
+`main`, not tagged, and not published. The date is left blank until the
+release is cut.
+
+### Added
+
+- **`memfw-catalog-contract` (`0.1.0`) and `memfw-catalog` (`0.1.0`)**:
+  metadata-only shadow catalogue (`catalog-v1`, `catalog-store-v1`),
+  canonical `ObjectRef`, `ObjectRecord`, `Link`, `ProjectionRecord`,
+  `Tombstone`, `authority_content_head`, and unified `admit(obj, profile)`
+  rules; read-only `note-meta/<sha256(path)>.md` and
+  `_candidates/links/*.jsonl` sidecars, body-free `tombstones`, and shadow
+  CLI commands `memfw catalog build`, `memfw catalog status`, and
+  `memfw catalog export` (plus `memfw-catalog`).
+- **`admit-everywhere-v1`**: unified opt-in catalog admission and active
+  tombstone enforcement across FTS5 (`MEMFW_CATALOG_ADMIT_FTS`), hybrid
+  retrieval (`MEMFW_CATALOG_ADMIT_HYBRID`), bm25s (`MEMFW_CATALOG_ADMIT_BM25S`),
+  Qdrant (`MEMFW_CATALOG_ADMIT_QDRANT`), QMD (`MEMFW_CATALOG_ADMIT_QMD`),
+  Obsidian (`MEMFW_CATALOG_ADMIT_OBSIDIAN`), and the recall coordinator
+  (`MEMFW_CATALOG_ADMIT_RECALL`), together with accounted projection
+  registration (`authority_head` and `status` tracking). All admission
+  switches default off (`"1"` enables).
+- **`memory-knowledge-links-v1`**: ontology relation registry v2 (`about`,
+  `promoted_from`, `answered_by`, `explains`), concepts/links/cards graph
+  checks, explicit read-only CLI commands (`memfw graph cited-by`,
+  `memfw lint`, `memfw card-search`, `memfw card-read`), and opt-in
+  MCP/search integration (`MEMFW_KNOWLEDGE_LINKS=1` for `memory_cited_by`
+  and cited-by recall annotations; `MEMFW_KNOWLEDGE_CARDS=1` for
+  `card_read` and the independent `kind: "card"` search lane; explicit
+  `memfw_catalog.ontology_provider:factory` adapter config with
+  `MEMFW_CATALOG_DB`), all default off. Dream knowledge write-back remains
+  disabled and fails closed with `knowledge_usage_unavailable`.
+- **`write-gate-wiring-v1` / `memory-write-v1` / `typeless-ingest-v1`**:
+  unified write gate (`memfw.meta.write_gate` / `memfw.meta.staging`) wired
+  across all six write entry paths (`remember`, `propose`, `import`,
+  `candidates`, `dream`, `conversation-links`) with `off` / `shadow` /
+  `enforce` modes (default `off`, tighten-only resolution, `authority=False`
+  staging only), human-only batch candidate review
+  (`memfw.meta.review_batch` / `candidate-apply`), `memfw-meta-rule/1`
+  metadata rules, Obsidian IDE pre-receive hook evaluator (`audit` mode
+  default), local-private read-only `typeless` `history_v2` reader
+  (`CLOUD_ALLOWED=False`, raising registered conversation readers from 15 to
+  16), linear-time gitleaks v8.30.1 matcher, JSON Schema / `rulesync`
+  audits, and the optional hash-pinned `audit-tools` extra (`detect-secrets`,
+  `check-jsonschema`, `pre-commit`).
+
+### Changed
+
+- **N45 (`catalog-v1` §4 literal tag-class matching)**: after trimming
+  surrounding whitespace and matching the `privacy:` or `sensitivity:` prefix
+  case-insensitively, the `<class>` after the colon is matched literally
+  without case-folding or inner trimming (case variants, space after colon,
+  and empty classes map to `unknown`); privacy and sensitivity fields retain
+  trimmed case-insensitive normalization, the strictest class wins, and a
+  `public`/`shared` tie resolves to `shared` (`x-sensitivity:` does not
+  qualify).
+- **N46 (`catalog-v1` §4, `catalog-store-v1` §5)**: whitespace-only
+  `privacy` maps to `unknown`, and `note-meta` sidecars require a valid
+  non-empty, non-whitespace `privacy` (missing, null, empty, or
+  whitespace-only values fail the build with `invalid_note_sidecar`; absent,
+  null, or empty `ObjectRecord.privacy` stays `public` per C1).
+- **N47 (`catalog-store-v1` §5)**: `note-meta` sidecars require canonical
+  empty `tenant == ""`; missing or non-empty `tenant` fails the build with
+  `invalid_note_sidecar`.
+- **C1 / C5 / N50 (`admit-everywhere-v1` §1)**: `MEMFW_CATALOG_ADMIT_QMD` is
+  strict: only exact `"1"` enables it; unset, `"0"`, `""`, and
+  whitespace-only values stay off, and any other value raises `ValueError` in
+  both projection and QMD provider.
+- **K1 (`catalog-v1` §4 FTS `sensitivity`, `READ_PATH_VERSION` 2 → 3)**: FTS
+  read-path (`read_path.metadata_level` / `readonly.metadata_privacy`)
+  classifies `sensitivity` fields (trimmed, case-insensitive) and
+  `sensitivity:` tags (case-insensitive prefix, literal class after colon)
+  per `catalog-v1` §4, resolving `public`/`shared` ties to `shared`
+  (`{public}` clearance rejects `shared`; `{public, shared}` admits it).
+  `READ_PATH_VERSION` and `readonly.REQUIRED_READ_PATH_VERSION` advance from
+  `2` to `3`, while three-tier reference readers keep `shared`/`fleet`
+  sensitivity fail-closed (`unknown`).
+- **M9 signer precondition**: `write-gate-wiring-v1` v1.2 enforces
+  unreachable signer private-key isolation (rejecting symlinked trust roots
+  with `ValueError`) and adds opt-in key isolation auditing.
+
+### Fixed
+
+- **C2 / N18 (`typeless-ingest-v1` §4.2)**: `audio_context` JSON-string
+  unwrapping now decodes recursively layer by layer up to a 64-decode-layer
+  cap and an interpreter-independent 512-bracket nesting cap across Python
+  3.11 and 3.14; objects containing `_encrypted`/`encrypted: true`, `_key`,
+  or `_data` are dropped as encrypted envelopes at every layer, and deeper
+  payloads fail closed with `audio_context_too_deep`.
+- **C3 / W1 (`memory-write-v1` §2.2)**: `coerce_write_request` rejects
+  explicit `tenant: null` with `WriteValidationError` (absent `tenant`
+  still defaults to `""`), rejects reserved `extra` keys (N36), and enforces
+  timezone-aware `datetime` for `created_at` (N39).
+- **C4 / N09 (`write-gate-wiring-v1` §4.5)**: `MEMFW_ACTOR` /
+  `FLEET_MEMORY_ACTOR` set to any value other than `"human"` (including `""`)
+  fails closed with `request_identity_override` (CLI exit 2).
+- **K2 (`catalog-v1` §4 QMD resolve `sensitivity` & `shared` privacy)**:
+  `joined_record` preserves raw tags in `admission_tags` (empty list on
+  unjoined records; stripped in `filter_resolved` so public `tags` keep
+  removing `sensitivity:*`) and preserves `shared`/`fleet` privacy fields
+  without collapsing them to `none`, ensuring build and resolve agree on
+  `sensitivity:public`, `sensitivity:shared`, `sensitivity:private`, and
+  empty `sensitivity:`.
+- **C1 / C4 catalog alignment & validation fixes**: resolve stage treats
+  absent/null/empty `ObjectRecord.privacy` as `public` while keeping legacy
+  `privacy_class=None` as `unknown` (`filtered_privacy`), FTS admission
+  delegates `privacy:`/`sensitivity:` tags to the contract, non-object
+  candidate sidecar evidence fails with `invalid_candidate_evidence`,
+  tenants on `compat`/`strict`/`resolve` profiles fail closed with
+  `ValueError`, blank lifecycle/join values emit fixed reason codes, and
+  C1/C4 catalog unit tests align with the contract fixtures.
+
+### Upgrade notes
+
+- **No FTS index rebuild for `READ_PATH_VERSION` 2 → 3**:
+  `INDEX_SCHEMA_VERSION` stays `2`, and `READ_PATH_VERSION` is a code
+  constant in `read_path.py` that is not written into FTS index databases.
+  Existing FTS indexes are not marked `index_stale` and do not require
+  `memfw index rebuild`.
+- **Standalone read-only HTTP service deployment**: `readonly.py` bumps
+  `REQUIRED_READ_PATH_VERSION` from `2` to `3`, so standalone read-only
+  HTTP service deployments must deploy `memfw_readonly_service.py`,
+  `readonly.py`, and `read_path.py` together from the same revision. Loading
+  an older `read_path.py` (`< 3` or missing `READ_PATH_VERSION`) fails closed
+  at startup with `ImportError` (`older than the 3`).
+  (`scripts/memfw_readonly_service.py` retains `REQUIRED_READ_PATH_VERSION = 2`,
+  so version `3` passes its check.)
+
+Test results are in `docs/testing/0.7.0.md`.
+
 ## [0.6.0] — 未发布
 
 Candidate on `release/0.6.0-r3` at `b7f1ee5f`, after four review rounds
