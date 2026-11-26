@@ -87,11 +87,18 @@ def test_public_field_loses_to_privacy_local_private_tag() -> None:
 
 
 @pytest.mark.parametrize(
-    "tag",
-    [" Sensitivity:Local-Private ", "SENSITIVITY:local-private", "\tprivacy:LOCAL-PRIVATE\n"],
+    ("tag", "expected"),
+    [
+        # fix070r3 (catalog-v1 §4 Tag class matching, Leo 2026-11-26): the class
+        # is literal, so an upper-case class is unknown; the prefix stays
+        # case-insensitive and the whole tag is still trimmed.
+        (" Sensitivity:Local-Private ", "unknown"),
+        ("SENSITIVITY:local-private", "local-private"),
+        ("\tprivacy:LOCAL-PRIVATE\n", "unknown"),
+    ],
 )
-def test_trimmed_case_insensitive_tag_is_local_private(tag: str) -> None:
-    assert _cls(privacy="public", tags=(tag,)) == "local-private"
+def test_trimmed_case_insensitive_tag_is_local_private(tag: str, expected: str) -> None:
+    assert _cls(privacy="public", tags=(tag,)) == expected
 
 
 @pytest.mark.parametrize("value", ["   ", "\t", " \n "])
@@ -177,7 +184,8 @@ def test_padded_known_values_still_normalise() -> None:
 def test_legacy_sensitivity_private_tag_unchanged() -> None:
     # Existing legacy behaviour (many callers/tests): sensitivity:private is local-private.
     assert _cls(privacy=MISSING, tags=("sensitivity:private",)) == "local-private"
-    assert _cls(privacy="public", tags=("sensitivity:Private",)) == "local-private"
+    # fix070r3 (Leo 2026-11-26): the class is literal; "Private" is unknown.
+    assert _cls(privacy="public", tags=("sensitivity:Private",)) == "unknown"
     assert _cls(tags=("sensitivity:private", "sensitivity:secret")) == "unknown"
     assert _cls(privacy="public", sensitivity_private=True) == "local-private"
 
