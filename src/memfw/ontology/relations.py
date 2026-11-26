@@ -1,9 +1,9 @@
 """The relation-type table (K2): which typed edges exist and their constraints.
 
-The table ships as ``relations.yaml`` next to this module. Version 1 lists only
-relations that already live in vault fields (plus the K1 ``broader`` /
-``narrower`` pair). Nothing on the search or context path reads it; it backs
-lint now and the edge projection later. Loading is strict: an unknown key,
+The table ships as ``relations.yaml`` next to this module. Version 2 adds the
+knowledge-link relations without renaming or removing the version 1 rows.
+Nothing on the search or context path reads it; it backs lint and the edge
+projection. Loading is strict: an unknown key,
 node kind, epistemic type or relation name, or a relation that is not
 filtered by both privacy and tenant, is an error (fail closed).
 """
@@ -24,7 +24,7 @@ from memfw.core.epistemic import EPISTEMIC_VALUES
 from .model import OntologyError
 
 #: The only table version this memfw reads.
-TABLE_VERSION = 1
+TABLE_VERSION = 2
 
 _TOP_KEYS = frozenset({"version", "node_kinds", "relations"})
 _REQUIRED = (

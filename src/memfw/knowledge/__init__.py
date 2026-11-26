@@ -12,6 +12,7 @@ import yaml
 
 from memfw.core.errors import IntegrityError, NotFoundError
 from memfw.core.models import EventKind
+from memfw.ports.refs import normalize_object_ref, parse_object_ref
 from memfw.storage.transactions import _serialized
 
 if TYPE_CHECKING:
@@ -47,7 +48,11 @@ class KnowledgeCard:
 
     @property
     def status(self) -> str:
-        return "missing_sources" if self.missing_source_refs else "complete"
+        if self.missing_source_refs:
+            return "missing_sources"
+        if any(ref.startswith(("kh:", "concept:")) for ref in self.source_refs):
+            return "unverified_sources"
+        return "complete"
 
 
 @dataclass(frozen=True)
@@ -61,6 +66,33 @@ def validate_source_refs(card: KnowledgeCard, available_source_ids: set[str]) ->
     valid = tuple(ref for ref in card.source_refs if ref in available_source_ids)
     missing = tuple(ref for ref in card.source_refs if ref not in available_source_ids)
     return SourceValidation(valid, missing)
+
+
+def _canonical_source_ref(repository: RepositoryHost, source_ref: str) -> str:
+    """Check a memory's existence, or only a non-memory ref's canonical syntax.
+
+    Real note/concept resolution belongs to ``memfw.runtime.cards``. In
+    particular, a syntactically valid kh/concept ref is not reported missing
+    here merely because its high-level target cannot currently be resolved.
+    """
+    if source_ref.startswith(("kh:", "concept:")):
+        expected_kind = "note" if source_ref.startswith("kh:") else "concept"
+        parsed = parse_object_ref(source_ref)
+        canonical = normalize_object_ref(source_ref)
+        if (
+            parsed is None
+            or parsed.kind != expected_kind
+            or canonical != source_ref
+            or str(parsed) != source_ref
+        ):
+            raise ValueError(f"Invalid knowledge source reference: {source_ref}")
+        return canonical
+    try:
+        return repository.get(source_ref).id
+    except NotFoundError as exc:
+        raise ValueError(f"Knowledge source does not exist: {source_ref}") from exc
+    except (OSError, UnicodeError, ValueError) as exc:
+        raise ValueError(f"Invalid knowledge source reference: {source_ref}") from exc
 
 
 class KnowledgeStoreMixin:
@@ -131,7 +163,7 @@ class KnowledgeStoreMixin:
         statement: str,
         source_refs: tuple[str, ...] | list[str],
     ) -> KnowledgeCard:
-        """Create a card only when every cited memory currently exists."""
+        """Create after memory existence and non-memory canonical-syntax checks."""
         self.init()
         identifier = self._check_id(card_id)
         path = KnowledgeStoreMixin._knowledge_card_path(self, identifier)
@@ -144,12 +176,13 @@ class KnowledgeStoreMixin:
             card_kind = KnowledgeKind(kind)
         except ValueError as exc:
             raise ValueError(f"Unknown knowledge-card kind: {kind}") from exc
-        card = KnowledgeCard(card_kind, statement, tuple(source_refs), card_id=identifier)
-        for source_id in card.source_refs:
-            try:
-                self.get(source_id)
-            except NotFoundError as exc:
-                raise ValueError(f"Knowledge source does not exist: {source_id}") from exc
+        unresolved = KnowledgeCard(card_kind, statement, tuple(source_refs), card_id=identifier)
+        card = KnowledgeCard(
+            card_kind,
+            statement,
+            tuple(_canonical_source_ref(self, ref) for ref in unresolved.source_refs),
+            card_id=identifier,
+        )
         raw = KnowledgeStoreMixin._render_knowledge_card(card)
         digest = hashlib.sha256(raw).hexdigest()
         self._atomic_write(path, raw)
@@ -163,7 +196,7 @@ class KnowledgeStoreMixin:
         return card
 
     def knowledge_source_counts(self: RepositoryHost) -> dict[str, int]:
-        """Count valid, nonmissing memory references from persisted cards."""
+        """Count valid, nonmissing bare memory references from persisted cards."""
         directory = self.root / "knowledge" / "cards"
         counts: dict[str, int] = {}
         if not directory.exists():
@@ -171,14 +204,14 @@ class KnowledgeStoreMixin:
         for path in sorted(directory.glob("*.md")):
             card = KnowledgeStoreMixin.get_knowledge_card(self, path.stem)
             missing = set(card.missing_source_refs)
-            for source_id in card.source_refs:
-                if source_id in missing:
+            for source_ref in card.source_refs:
+                if source_ref in missing or source_ref.startswith(("kh:", "concept:")):
                     continue
                 try:
-                    self.get(source_id)
+                    document = self.get(source_ref)
                 except NotFoundError:
                     continue
-                counts[source_id] = counts.get(source_id, 0) + 1
+                counts[document.id] = counts.get(document.id, 0) + 1
         return counts
 
     @_serialized
@@ -193,6 +226,7 @@ class KnowledgeStoreMixin:
 
         Existing refs are replaced in place, duplicates are removed while
         preserving order, and an audit trail remains in each card's frontmatter.
+        Only bare memory ids participate; note and concept refs are opaque here.
         """
         old_id = self._check_id(old_source_id)
         new_id = self._check_id(new_source_id)
@@ -278,33 +312,39 @@ class KnowledgeStoreMixin:
 
     @_serialized
     def validate_knowledge_cards(self: RepositoryHost) -> list[KnowledgeCard]:
-        """Mark cards incomplete when a source was deleted or is no longer readable."""
+        """Check memory existence and non-memory syntax, without runtime resolution."""
         directory = self.root / "knowledge" / "cards"
         cards: list[KnowledgeCard] = []
         if not directory.exists():
             return cards
         for path in sorted(directory.glob("*.md")):
             card = KnowledgeStoreMixin.get_knowledge_card(self, path.stem)
-            valid: list[str] = []
             missing = set(card.missing_source_refs)
-            for source_id in card.source_refs:
-                if source_id in missing:
-                    continue
-                try:
-                    self.get(source_id)
-                    valid.append(source_id)
-                except NotFoundError:
-                    missing.add(source_id)
+            new_refs: list[str] = []
+            for source_ref in card.source_refs:
+                if source_ref in missing:
+                    canonical = source_ref
+                else:
+                    try:
+                        canonical = _canonical_source_ref(self, source_ref)
+                    except ValueError:
+                        missing.add(source_ref)
+                        canonical = source_ref
+                if canonical not in new_refs:
+                    new_refs.append(canonical)
             updated = KnowledgeCard(
                 card.kind,
                 card.statement,
-                card.source_refs,
+                tuple(new_refs),
                 card.card_id,
-                tuple(ref for ref in card.source_refs if ref in missing),
+                tuple(ref for ref in new_refs if ref in missing),
                 card.source_repoint_history,
             )
             cards.append(updated)
-            if updated.missing_source_refs != card.missing_source_refs:
+            if (
+                updated.missing_source_refs != card.missing_source_refs
+                or updated.source_refs != card.source_refs
+            ):
                 before = hashlib.sha256(path.read_bytes()).hexdigest()
                 raw = KnowledgeStoreMixin._render_knowledge_card(updated)
                 after = hashlib.sha256(raw).hexdigest()

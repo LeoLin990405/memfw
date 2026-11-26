@@ -94,7 +94,14 @@ from .core.local_data import (
 )
 from .core.models import MemoryDocument
 from .core.repository import Repository
-from .ontology.model import AliasIndex, Concept, _resolve, load_concepts, project_aliases
+from .ontology.model import (
+    AliasIndex,
+    Concept,
+    _frontmatter,
+    _resolve,
+    load_concepts,
+    project_aliases,
+)
 from .ontology.normalise import normalise
 from .ontology.relations import RelationTable, builtin_relation_table
 from .ontology.taxonomy import broader_of
@@ -121,6 +128,7 @@ from .ports.projection_store import (
     edge_set_version,
     edge_visible,
 )
+from .ports.refs import normalize_object_ref
 from .ports.types import Availability
 
 #: 2: the meta table records the vault identity (``local_data.IDENTITY_KEYS``).
@@ -210,6 +218,13 @@ class _Builder:
         self.memories: dict[str, MemoryDocument] = {
             document.id: document for document in repository.list()
         }
+        # v2 knowledge-link fields are intentionally not MemoryDocument write
+        # fields yet. The read-only projection still collects them from raw
+        # frontmatter; the core parser preserves them as ignored keys.
+        self.relation_fields = {
+            memory_id: _frontmatter(repository.memories_dir / f"{memory_id}.md")
+            for memory_id in self.memories
+        }
         self.edges: dict[tuple[str, str, str], Edge] = {}
 
     # nodes
@@ -246,6 +261,10 @@ class _Builder:
             return text, "attachment", None, None
         if "note" in kinds and lowered.startswith("kh:"):
             return text, "note", None, None
+        if "card" in kinds and lowered.startswith("card:"):
+            canonical = normalize_object_ref(text, context="edge")
+            if canonical is not None and canonical.startswith("card:"):
+                return canonical, "card", None, None
         if "external" in kinds and text:
             return text, "external", None, None
         return "", "", None, None
@@ -265,8 +284,8 @@ class _Builder:
             return
         if source[1] not in row.sources or target[1] not in row.targets:
             return
-        if source[0] == target[0]:
-            return
+        if source[:2] == target[:2]:
+            return  # self-loop: identity is (id, kind), not the bare id
         if source[2] is not None and target[2] is not None and source[2] != target[2]:
             return  # cross-tenant: never built
         try:
@@ -316,6 +335,16 @@ class _Builder:
                     target = (value.strip(), "concept", None, None)
                 self.add(relation, me, target, relation, self.window(document))
         link("superseded_by", document.superseded_by, "superseded_by", ("memory",))
+        extra = self.relation_fields.get(document.id) or {}
+        for relation, kinds in (
+            ("promoted_from", ("note",)),
+            ("answered_by", ("note", "card")),
+            ("explains", ("memory", "note")),
+        ):
+            raw = extra.get(relation)
+            values = [raw] if isinstance(raw, str) else raw if isinstance(raw, list) else []
+            for value in values:
+                link(relation, value, relation, kinds)
         evidence_kinds = ("memory", "concept", "attachment", "note", "external")
         for value in document.evidence:
             link("evidence", value, "evidence", evidence_kinds)

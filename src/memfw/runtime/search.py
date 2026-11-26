@@ -891,6 +891,8 @@ def _attach_scope_rows(
     rows are final, so the counts match what is returned.
     """
 
+    if "recall_metrics" not in payload and doc_scope != "events" and events_round_metrics is None:
+        return
     main_metrics = payload.get("recall_metrics") or {}
     results = list(payload.get("results") or [])
     notes = list(payload.get("notes") or [])
@@ -1360,7 +1362,7 @@ def memory_search(
             _corroborate(repository, two_stage_payload["results"], app=app)
             if two_stage_payload.get("events"):
                 _corroborate(repository, two_stage_payload["events"], app=app)
-        return two_stage_payload
+        return _knowledge_features(runtime, repository, two_stage_payload, query)
 
     main_target = "all" if (doc_scope == "all" and mode == "fts") else (
         "events" if doc_scope == "events" else "memories"
@@ -1453,7 +1455,7 @@ def memory_search(
         payload["ambiguity"] = ambiguities
     if "route" in result:
         payload["route"] = result["route"]
-    return payload
+    return _knowledge_features(runtime, repository, payload, query)
 
 
 def _cleared_rows(
@@ -1658,6 +1660,51 @@ def note_rows(
         for segment in segments
         if segment.source == "notes" and (clearance is None or segment.privacy in clearance)
     ]
+
+
+def _knowledge_features(
+    runtime: Runtime, repository: Repository, payload: dict[str, Any], query: str
+) -> dict[str, Any]:
+    """Opt-in knowledge lanes, kept apart from memory RRF/access/warming.
+
+    With both switches unset this function returns the payload untouched and
+    imports neither the graph nor the card integration.
+    """
+
+    if os.environ.get("MEMFW_KNOWLEDGE_LINKS") == "1":
+        from .graph import GraphError, memory_cited_by
+
+        for row in payload.get("notes") or []:
+            try:
+                cited = memory_cited_by(
+                    repository,
+                    str(row.get("ref") or ""),
+                    tenant=runtime.tenant,
+                    clearance=runtime.clearance,
+                    allowed_sources=runtime.allowed_sources,
+                )
+            except GraphError:
+                row["cited_by"] = []
+                row["cited_by_error"] = "graph_unavailable"
+            else:
+                row["cited_by"] = cited["memory_ids"]
+                if cited["truncated"]:
+                    row["cited_by_truncated"] = True
+    if os.environ.get("MEMFW_KNOWLEDGE_CARDS") == "1":
+        from memfw.ports.privacy import REMOTE_CLEARANCE
+
+        from .cards import search_cards
+
+        payload["cards"] = search_cards(
+            repository,
+            # The card lane is lexical and independent of the memory page/RRF.
+            query,
+            tenant=runtime.tenant,
+            clearance=REMOTE_CLEARANCE if runtime.clearance is None else runtime.clearance,
+            allowed_sources=runtime.allowed_sources,
+            limit=20,
+        )
+    return payload
 
 
 __all__ = [

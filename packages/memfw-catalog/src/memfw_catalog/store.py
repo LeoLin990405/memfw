@@ -260,6 +260,12 @@ def _object_record(row: sqlite3.Row) -> dict[str, object]:
         tenant=row["tenant"],
         privacy=row["privacy"],
     )
+    # rev36 fields are additive only when real concept metadata exists. In
+    # particular, their dataclass defaults must not change legacy export bytes.
+    for name in ("pref_label", "alt_labels", "same_as", "merged_into"):
+        value = item[name]
+        if row["kind"] != "concept" or value is None or value == "" or value in ([], ()):
+            item.pop(name)
     return item
 
 

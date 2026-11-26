@@ -3281,6 +3281,119 @@ def graph_match_command(
     typer.echo(json.dumps(payload, ensure_ascii=False))
 
 
+# --- knowledge links and cards: explicit read-only entries ---------------------
+
+
+def _knowledge_clearance(value: str | None) -> list[str] | None:
+    if value is None:
+        return None
+    if not value.strip() or not clearance_is_valid(value):
+        raise typer.BadParameter("--clearance must list only public, shared, local-private")
+    return [token.strip().lower() for token in value.split(",") if token.strip()]
+
+
+@graph_app.command("cited-by")
+def graph_cited_by_command(
+    kh_ref: Annotated[str, typer.Argument(help="Exact kh:path or kh:path#heading note ref")],
+    root: Annotated[Path, typer.Option("--root", "-r", help="memfw vault (read only)")] = Path("."),
+    limit: Annotated[int, typer.Option("--limit", help="Memories returned (1..100)")] = 20,
+    tenant: Annotated[str, typer.Option("--tenant")] = "",
+    clearance: Annotated[str | None, typer.Option("--clearance")] = None,
+    source: Annotated[
+        list[str] | None,
+        typer.Option("--source", help="Only memories from this source (repeatable)"),
+    ] = None,
+) -> None:
+    """Memories citing exactly one note ref; document refs do not aggregate sections."""
+    from .runtime.graph import memory_cited_by
+
+    try:
+        payload = memory_cited_by(
+            _repo(root),
+            kh_ref,
+            tenant=tenant,
+            clearance=_knowledge_clearance(clearance),
+            allowed_sources=tuple(source or ()),
+            limit=limit,
+        )
+    except (MemfwError, OSError, ValueError) as exc:
+        _projection_fail(exc)
+        return
+    typer.echo(json.dumps(payload, ensure_ascii=False))
+
+
+@app.command("lint")
+def lint_command(
+    root: Annotated[Path, typer.Option("--root", "-r", help="memfw vault (read only)")] = Path("."),
+) -> None:
+    """Report malformed or missing kh: targets without fsck, writes or index rebuilds."""
+    from .runtime.recall_wiring import lint_knowledge_links
+
+    try:
+        issues = lint_knowledge_links(_repo(root))
+    except (MemfwError, OSError, ValueError) as exc:
+        _projection_fail(exc)
+        return
+    typer.echo(json.dumps({"issues": issues}, ensure_ascii=False))
+
+
+def _card_scope(
+    root: Path,
+    tenant: str,
+    clearance: str | None,
+    source: list[str] | None,
+) -> tuple[Repository, dict[str, Any]]:
+    from .ports.privacy import REMOTE_CLEARANCE
+
+    levels = _knowledge_clearance(clearance)
+    return _repo(root), {
+        "tenant": tenant,
+        "clearance": REMOTE_CLEARANCE if levels is None else frozenset(levels),
+        "allowed_sources": tuple(source or ()),
+    }
+
+
+@app.command("card-search")
+def card_search_command(
+    query: Annotated[str, typer.Argument()],
+    root: Annotated[Path, typer.Option("--root", "-r", help="memfw vault (read only)")] = Path("."),
+    limit: Annotated[int, typer.Option("--limit", min=1, max=100)] = 20,
+    tenant: Annotated[str, typer.Option("--tenant")] = "",
+    clearance: Annotated[str | None, typer.Option("--clearance")] = None,
+    source: Annotated[list[str] | None, typer.Option("--source")] = None,
+) -> None:
+    """Search the independent card lane; never changes memory ranking or access state."""
+    from .runtime.cards import search_cards
+
+    try:
+        repository, scope = _card_scope(root, tenant, clearance, source)
+        cards = search_cards(repository, query, limit=limit, **scope)
+    except (MemfwError, OSError, ValueError) as exc:
+        _projection_fail(exc)
+        return
+    typer.echo(json.dumps({"cards": cards}, ensure_ascii=False))
+
+
+@app.command("card-read")
+def card_read_command(
+    card_id: Annotated[str, typer.Argument()],
+    root: Annotated[Path, typer.Option("--root", "-r", help="memfw vault (read only)")] = Path("."),
+    tenant: Annotated[str, typer.Option("--tenant")] = "",
+    clearance: Annotated[str | None, typer.Option("--clearance")] = None,
+    source: Annotated[list[str] | None, typer.Option("--source")] = None,
+) -> None:
+    """Read one card through the shared source-visibility resolver."""
+    from .runtime.cards import card_read
+
+    try:
+        repository, scope = _card_scope(root, tenant, clearance, source)
+        payload = card_read(repository, card_id, **scope)
+    except (MemfwError, OSError, ValueError) as exc:
+        _projection_fail(exc)
+        return
+    typer.echo(json.dumps(payload, ensure_ascii=False))
+
+
 def _cli_runtime(root: Path) -> tuple[Repository, Any, str | None]:
     """Open the vault and build a read-only ``Runtime`` from environment settings."""
     from .runtime import build_runtime, resolve_settings
@@ -3481,6 +3594,8 @@ HELP_PANELS: dict[str, str] = {
     "notes": PANEL_DAILY,
     "attach": PANEL_DAILY,
     "code": PANEL_DAILY,
+    "card-search": PANEL_DAILY,
+    "card-read": PANEL_DAILY,
     # Human decisions: proposals, staged candidates, dream questions.
     "record-proposal": PANEL_APPROVAL,
     "approve-proposal": PANEL_APPROVAL,
@@ -3496,6 +3611,7 @@ HELP_PANELS: dict[str, str] = {
     # Vault health, indexes, budgets, tiers, stores and settings.
     "status": PANEL_OPS,
     "fsck": PANEL_OPS,
+    "lint": PANEL_OPS,
     "recover": PANEL_OPS,
     "index": PANEL_OPS,
     "catalog": PANEL_OPS,

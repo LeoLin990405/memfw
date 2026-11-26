@@ -80,6 +80,26 @@ def _string_tuple(value: Sequence[str], name: str) -> tuple[str, ...]:
     return result
 
 
+def _alt_labels(value: Sequence[object]) -> tuple[str | Mapping[str, str], ...]:
+    """Persist only the label/scope shape understood by the ontology projection."""
+
+    if isinstance(value, (str, bytes, bytearray)) or not isinstance(value, Sequence):
+        raise TypeError("alt_labels must be a sequence of strings or scoped labels")
+    result: list[str | Mapping[str, str]] = []
+    for item in value:
+        if isinstance(item, str):
+            _string(item, "alt_labels", empty=True)
+            result.append(item)
+            continue
+        if not isinstance(item, Mapping) or set(item) - {"label", "scope"}:
+            raise TypeError("alt_labels entries must be strings or label/scope mappings")
+        label = _string(item.get("label"), "alt_labels.label", empty=True)
+        scope = item.get("scope", "")
+        scope = _string(scope, "alt_labels.scope", empty=True)
+        result.append(MappingProxyType({"label": label, "scope": scope}))
+    return tuple(result)
+
+
 @dataclass(frozen=True, slots=True)
 class Tombstone:
     """A metadata-only active tombstone for one canonical object reference."""
@@ -125,6 +145,10 @@ class ObjectRecord:
     epistemic: str | None = None
     causal: str | None = None
     tombstone: Tombstone | None = None
+    pref_label: str = ""
+    alt_labels: tuple[str | Mapping[str, str], ...] = ()
+    same_as: tuple[str, ...] = ()
+    merged_into: str | None = None
 
     def __post_init__(self) -> None:
         ref = _object_ref(self.ref, "ref")
@@ -165,6 +189,11 @@ class ObjectRecord:
             object.__setattr__(self, "tombstone", Tombstone(**dict(self.tombstone)))
         if self.tombstone is not None and not isinstance(self.tombstone, Tombstone):
             raise TypeError("tombstone must be a Tombstone, mapping, or None")
+        _string(self.pref_label, "pref_label", empty=True)
+        object.__setattr__(self, "alt_labels", _alt_labels(self.alt_labels))
+        object.__setattr__(self, "same_as", _string_tuple(self.same_as, "same_as"))
+        merged = _optional_string(self.merged_into, "merged_into")
+        object.__setattr__(self, "merged_into", merged or None)
 
 
 @dataclass(frozen=True, slots=True)

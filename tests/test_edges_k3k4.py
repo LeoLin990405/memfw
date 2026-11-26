@@ -1036,13 +1036,29 @@ def test_existing_outputs_ignore_the_projection(food: Repository) -> None:
     assert outputs() == before
 
 
-def test_mcp_tools_list_is_unchanged() -> None:
-    """K4 has no MCP tool: the server source never names the graph runtime."""
+def test_mcp_tools_list_is_unchanged(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The default MCP tools stay unchanged; knowledge tools are explicit opt-ins."""
 
-    mcp = Path(__file__).resolve().parents[1] / "src" / "memfw" / "mcp"
-    for path in mcp.rglob("*.py"):
-        text = path.read_text(encoding="utf-8")
-        assert "runtime.graph" not in text and "graph_match" not in text, path.name
+    # before→after: banning runtime.graph/graph_match references → checking the actual
+    # tool list: default identity, memory_cited_by with links, and card_read with cards
+    # (the actual TOOLS schema has no card_search). Basis:
+    # contracts/memory-knowledge-links-v1.md §2 "Opt-in surfaces and rollback", §3
+    # "Cited-by and broken-note lint", and §4 "Cards and source refs".
+    from memfw.mcp.schema import TOOLS
+    from memfw.mcp.server import Gateway
+
+    monkeypatch.delenv("MEMFW_KNOWLEDGE_LINKS", raising=False)
+    monkeypatch.delenv("MEMFW_KNOWLEDGE_CARDS", raising=False)
+    gateway = Gateway("/synthetic/not-opened")
+    default_names = [tool["name"] for tool in TOOLS]
+    assert [tool["name"] for tool in gateway.tools()] == default_names
+
+    monkeypatch.setenv("MEMFW_KNOWLEDGE_LINKS", "1")
+    assert [tool["name"] for tool in gateway.tools()] == [*default_names, "memory_cited_by"]
+
+    monkeypatch.delenv("MEMFW_KNOWLEDGE_LINKS")
+    monkeypatch.setenv("MEMFW_KNOWLEDGE_CARDS", "1")
+    assert [tool["name"] for tool in gateway.tools()] == [*default_names, "card_read"]
 
 
 # --- the projection lives outside the vault (budget, fingerprint) ------------------------

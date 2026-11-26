@@ -70,7 +70,10 @@ def _kinds(items: list[dict[str, Any]]) -> list[str]:
 
 def test_builtin_table_loads_and_is_versioned() -> None:
     table = builtin_relation_table()
-    assert table.version == 1
+    # before→after: registry v1 → v2, which adds relations without renaming or removing
+    # existing ones. Basis: contracts/memory-knowledge-links-v1.md §1 "Additive relations
+    # and compatibility".
+    assert table.version == 2
     expected = {
         "about",
         "supersedes",
@@ -126,7 +129,11 @@ def _row(data: dict[str, Any], name: str) -> dict[str, Any]:
 @pytest.mark.parametrize(
     ("mutate", "kind"),
     [
-        (lambda d: d.update(version=2), "relation_table_version"),
+        # before→after: unsupported-version mutation v2 → v3, because v2 is now valid;
+        # v3 must still fail closed rather than leave this case with no failing assertion.
+        # Basis: contracts/memory-knowledge-links-v1.md §1 "Additive relations and
+        # compatibility".
+        (lambda d: d.update(version=3), "relation_table_version"),
         (lambda d: _row(d, "about")["filter"].update(tenant=False), "relation_unfiltered"),
         (lambda d: _row(d, "about")["filter"].update(privacy=False), "relation_unfiltered"),
         (lambda d: _row(d, "about").update(to=["planet"]), "relation_unknown_node_kind"),
@@ -155,7 +162,10 @@ def test_relations_command_prints_the_table() -> None:
     result = CliRunner().invoke(concepts_app, ["relations"])
     assert result.exit_code == 0, result.output
     payload = json.loads(result.output)
-    assert payload["version"] == 1
+    # before→after: CLI relation-table version v1 → v2, while retaining the exact
+    # relation-name comparison. Basis: contracts/memory-knowledge-links-v1.md §1
+    # "Additive relations and compatibility".
+    assert payload["version"] == 2
     assert {row["name"] for row in payload["relations"]} == builtin_relation_table().names()
 
 
@@ -376,7 +386,10 @@ def test_lint_relations_includes_taxonomy_and_cli(tmp_path: Path) -> None:
     result = CliRunner().invoke(concepts_app, ["lint-relations", "--vault", str(tmp_path)])
     assert result.exit_code == 0, result.output
     payload = json.loads(result.output)
-    assert payload["table_version"] == 1
+    # before→after: lint-relations table_version v1 → v2, with the taxonomy review
+    # assertion unchanged. Basis: contracts/memory-knowledge-links-v1.md §1 "Additive
+    # relations and compatibility".
+    assert payload["table_version"] == 2
     assert _kinds(payload["review"]) == ["broader_cycle"]
 
 

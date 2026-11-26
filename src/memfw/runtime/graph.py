@@ -342,9 +342,60 @@ def _match(
     }
 
 
+def memory_cited_by(
+    repository: Repository,
+    kh_ref: str,
+    *,
+    tenant: str = "",
+    clearance: Iterable[str] | None = None,
+    allowed_sources: Iterable[str] = (),
+    limit: int = DEFAULT_LIMIT,
+    store: ProjectionStore | None = None,
+) -> dict[str, Any]:
+    """Return visible memories citing exactly ``kh_ref`` through K4 ``<cites``.
+
+    The ref is canonicalised before the existing graph match. A document-only
+    ``kh:path`` does not aggregate citations to ``kh:path#heading`` sections.
+    This reads the existing projection only: it never rebuilds it or writes an
+    event. The K4 live-vault checks apply tenant, clearance and source filters.
+    """
+
+    from memfw.ports.refs import canonical_ref
+
+    if not isinstance(kh_ref, str) or not kh_ref.strip():
+        raise GraphError("kh_ref is empty")
+    canonical = canonical_ref(kh_ref.strip())
+    if canonical is None or not canonical.startswith("kh:"):
+        raise GraphError("kh_ref must be a valid kh: note ref")
+    found = graph_match(
+        repository,
+        start=canonical,
+        path="<cites",
+        tenant=tenant,
+        clearance=clearance,
+        allowed_sources=allowed_sources,
+        limit=limit,
+        store=store,
+    )
+    memory_ids: set[str] = set()
+    for path in found["paths"]:
+        nodes = path.get("nodes") or []
+        if len(nodes) != 2 or nodes[0].get("id") != canonical:
+            continue
+        target = nodes[-1]
+        if target.get("kind") == "memory" and isinstance(target.get("id"), str):
+            memory_ids.add(target["id"])
+    return {
+        "kh": canonical,
+        "memory_ids": sorted(memory_ids),
+        "truncated": found["truncated"],
+    }
+
+
 __all__ = [
     "DEFAULT_CLEARANCE",
     "GraphError",
     "graph_match",
+    "memory_cited_by",
     "rebuild_edge_projection",
 ]
