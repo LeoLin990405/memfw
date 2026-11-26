@@ -102,10 +102,18 @@ def run_questions(
                 width = max(k, int(arm["rerank_backend"]["candidates"]))
                 wide = fuse_hits(channels, arm, width)
                 fused_done = now()
-                fused, outcome, timed_out = rerank_tool.rerank_hits(
-                    reranker, str(question["query"]), wide, texts, k
-                )
-                rerank_ms = _ms(fused_done, now())
+                if not wide:
+                    # Empty head: the segment does not run. Record 0 and do
+                    # not call the reranker. now() still advances a scripted clock.
+                    fused = []
+                    outcome, timed_out = "empty", False
+                    now()
+                    rerank_ms = 0.0
+                else:
+                    fused, outcome, timed_out = rerank_tool.rerank_hits(
+                        reranker, str(question["query"]), wide, texts, k
+                    )
+                    rerank_ms = _ms(fused_done, now())
             retrieve_ms = _ms(retrieve_started, retrieve_done)
             fuse_ms = _ms(retrieve_done, fused_done)
             record = _score_one(question, fused, k)
@@ -120,10 +128,9 @@ def run_questions(
             }
             item = {"id": question["id"], "arm": name, **_public_item(record)}
             if reranker is not None:
+                # Outcome stays on the summary record. items.jsonl is the §7 whitelist.
                 record["rerank"] = outcome
                 record["rerank_timeout"] = timed_out
-                item["rerank"] = outcome
-                item["rerank_timeout"] = timed_out
             per_arm[name].append(record)
             items.append(item)
 

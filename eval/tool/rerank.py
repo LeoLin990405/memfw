@@ -34,7 +34,6 @@ BACKENDS = ("llama.cpp", "tei")
 DEFAULT_BACKEND = "llama.cpp"
 REQUIRED = ("endpoint", "model", "timeout_seconds", "candidates")
 OPTIONAL = {"backend": DEFAULT_BACKEND, "batch_size": 20, "retries": 1}
-MAX_CANDIDATES = 200
 MAX_TIMEOUT = 600.0
 
 Opener = Callable[[urllib.request.Request, float], bytes]
@@ -82,7 +81,8 @@ def validate_rerank_config(raw: Any) -> dict[str, Any]:
         or not 0 < float(timeout) <= MAX_TIMEOUT
     ):
         raise ValueError("rerank_config_invalid:timeout_seconds")
-    candidates = _int_in(raw["candidates"], 1, MAX_CANDIDATES, "candidates")
+    # eval-tool-v1 §2: any positive int, with no upper bound, stored as that int.
+    candidates = _positive_int(raw["candidates"], "candidates")
     batch_size = _int_in(raw.get("batch_size", OPTIONAL["batch_size"]), 1, 32, "batch_size")
     retries = _int_in(raw.get("retries", OPTIONAL["retries"]), 0, 3, "retries")
     return {
@@ -94,6 +94,14 @@ def validate_rerank_config(raw: Any) -> dict[str, Any]:
         "batch_size": batch_size,
         "retries": retries,
     }
+
+
+def _positive_int(value: Any, key: str) -> int:
+    """A JSON integer greater than 0. Bools, floats, and strings are rejected."""
+
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise ValueError(f"rerank_config_invalid:{key}")
+    return value
 
 
 def _int_in(value: Any, low: int, high: int, key: str) -> int:

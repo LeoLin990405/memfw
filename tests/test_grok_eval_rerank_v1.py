@@ -417,7 +417,6 @@ def test_unknown_keys_report_the_first_sorted() -> None:
         ("timeout_seconds", float("inf")),
         ("timeout_seconds", "5"),
         ("candidates", 0),
-        ("candidates", 201),
         ("candidates", True),
         ("candidates", 4.0),
         ("batch_size", 0),
@@ -455,6 +454,7 @@ def test_value_edges_are_accepted() -> None:
         {"timeout_seconds": 0.2},
         {"candidates": 1},
         {"candidates": 200},
+        {"candidates": 201},
         {"batch_size": 1},
         {"batch_size": 32},
         {"retries": 0},
@@ -604,8 +604,7 @@ def test_rerank_changes_the_order_and_hit_at_k(
     overall = next(row for row in summary["pairs"] if row["source"] == "overall")
     assert (overall["candidate"], overall["plus"], overall["minus"]) == ("rr", 1, 0)
     row = next(item for item in items if item["arm"] == "rr")
-    assert row["rerank"] == "applied"
-    assert row["rerank_timeout"] is False
+    assert "rerank" not in row and "rerank_timeout" not in row
     assert len(fake.requests) == 1
 
 
@@ -678,7 +677,7 @@ def test_one_failed_batch_falls_back_for_the_whole_head(
     assert _final_order(tmp_path, bank, arm, [0, 1, 2, 3, 4]) == [0, 1, 2, 3, 4]
     summary, items = _run(tmp_path / "one", [_question("ordinary-0008", 0)], [arm], bank, k=1)
     code = "reranker_invalid" if failure == "invalid" else "reranker_error"
-    assert items[0]["rerank"] == code
+    assert "rerank" not in items[0] and "rerank_timeout" not in items[0]
     block = summary["arms"]["rr"]["rerank"]
     assert (block["applied"], block["fallback"]) == (0, 1)
     assert block["reasons"] == {code: 1}
@@ -784,8 +783,7 @@ def test_invalid_answers_fall_back_and_are_not_retried(
     # Fallback order == the rerank-off order: d0 first, d3 not in the top 1.
     assert rr["ordinary-0010"]["hit_at_10"] == 1
     assert rr["ordinary-0011"]["hit_at_10"] == 0
-    assert {row["rerank"] for row in rr.values()} == {"reranker_invalid"}
-    assert {row["rerank_timeout"] for row in rr.values()} == {False}
+    assert all("rerank" not in row and "rerank_timeout" not in row for row in rr.values())
     block = summary["arms"]["rr"]["rerank"]
     assert (block["n"], block["applied"], block["fallback"], block["timeout"]) == (2, 0, 2, 0)
     assert block["reasons"] == {"reranker_invalid": 2}
@@ -817,8 +815,7 @@ def test_http_and_json_errors_are_reranker_error(
     by_id = {row["id"]: row for row in items}
     assert by_id["ordinary-0012"]["hit_at_10"] == 1
     assert by_id["ordinary-0013"]["hit_at_10"] == 0
-    assert {row["rerank"] for row in items} == {"reranker_error"}
-    assert {row["rerank_timeout"] for row in items} == {False}
+    assert all("rerank" not in row and "rerank_timeout" not in row for row in items)
     block = summary["arms"]["rr"]["rerank"]
     assert (block["applied"], block["fallback"], block["timeout"]) == (0, 2, 0)
     assert block["reasons"] == {"reranker_error": 2}
@@ -838,8 +835,7 @@ def test_timeout_is_reranker_error_with_the_timeout_flag(
     started = time.monotonic()
     summary, items = _run(tmp_path / "out", [_question("ordinary-0014", 0)], [arm], bank, k=1)
     assert time.monotonic() - started < 0.2 * (retries + 1) + 1.5
-    assert items[0]["rerank"] == "reranker_error"
-    assert items[0]["rerank_timeout"] is True
+    assert "rerank" not in items[0] and "rerank_timeout" not in items[0]
     assert items[0]["hit_at_10"] == 1  # fallback: d0 stays first
     block = summary["arms"]["rr"]["rerank"]
     assert (block["fallback"], block["timeout"]) == (1, 1)
@@ -856,8 +852,8 @@ def test_dropped_connections_are_retried_up_to_retries(
     arm = _on(**_cfg(fake.url("/v1/rerank"), candidates=4, retries=retries))
     summary, items = _run(tmp_path / "out", [_question("ordinary-0015", 0)], [arm], bank, k=1)
     assert len(fake.requests) == retries + 1
-    assert items[0]["rerank"] == "reranker_error"
-    assert items[0]["rerank_timeout"] is False
+    assert "rerank" not in items[0] and "rerank_timeout" not in items[0]
+    assert summary["arms"]["rr"]["rerank"]["fallback"] == 1
     assert summary["arms"]["rr"]["rerank"]["timeout"] == 0
 
 
@@ -868,7 +864,7 @@ def test_a_retry_that_succeeds_is_applied(tmp_path: Path, fake: FakeRerank) -> N
     summary, items = _run(tmp_path / "out", [_question("ordinary-0016", 3)], [arm], bank, k=1)
     assert len(fake.requests) == 2
     assert fake.requests[0]["body"] == fake.requests[1]["body"]
-    assert items[0]["rerank"] == "applied"
+    assert "rerank" not in items[0] and "rerank_timeout" not in items[0]
     assert items[0]["hit_at_10"] == 1
     assert summary["arms"]["rr"]["rerank"]["applied"] == 1
 
@@ -878,8 +874,7 @@ def test_empty_head_sends_nothing(tmp_path: Path, fake: FakeRerank) -> None:
     arm = _on(**_cfg(fake.url("/v1/rerank"), candidates=4))
     summary, items = _run(tmp_path / "out", [_question("ordinary-0017", 0)], [arm], bank, k=1)
     assert fake.requests == []
-    assert items[0]["rerank"] == "empty"
-    assert items[0]["rerank_timeout"] is False
+    assert "rerank" not in items[0] and "rerank_timeout" not in items[0]
     block = summary["arms"]["rr"]["rerank"]
     assert (block["n"], block["applied"], block["fallback"], block["timeout"], block["empty"]) == (
         1,
@@ -940,11 +935,7 @@ def test_summary_items_and_manifest_carry_the_rerank_block(
     }
     assert "rerank" not in summary["arms"]["base"]
     rr = {row["id"]: row for row in items if row["arm"] == "rr"}
-    assert {qid: (row["rerank"], row["rerank_timeout"]) for qid, row in rr.items()} == {
-        applied: ("applied", False),
-        invalid: ("reranker_invalid", False),
-        empty: ("empty", False),
-    }
+    assert all("rerank" not in row and "rerank_timeout" not in row for row in rr.values())
     assert rr[applied]["hit_at_10"] == 1
     assert rr[invalid]["hit_at_10"] == 0
     for row in items:
@@ -1013,7 +1004,7 @@ def test_a_dripping_server_hits_the_hard_deadline(tmp_path: Path, fake: FakeRera
     started = time.monotonic()
     summary, items = _run(tmp_path / "out", [_question("ordinary-0030", 0)], [arm], bank, k=1)
     assert time.monotonic() - started < 2.0
-    assert (items[0]["rerank"], items[0]["rerank_timeout"]) == ("reranker_error", True)
+    assert "rerank" not in items[0] and "rerank_timeout" not in items[0]
     assert items[0]["hit_at_10"] == 1  # fused order kept
     block = summary["arms"]["rr"]["rerank"]
     assert (block["fallback"], block["timeout"], block["complete"]) == (1, 1, False)
@@ -1030,7 +1021,7 @@ def test_a_timeout_on_any_attempt_sets_the_flag(tmp_path: Path, fake: FakeRerank
     arm = _on(**_cfg(fake.url("/v1/rerank"), candidates=4, timeout_seconds=0.2, retries=1))
     summary, items = _run(tmp_path / "out", [_question("ordinary-0031", 0)], [arm], bank, k=1)
     assert len(fake.requests) == 2
-    assert (items[0]["rerank"], items[0]["rerank_timeout"]) == ("reranker_error", True)
+    assert "rerank" not in items[0] and "rerank_timeout" not in items[0]
     assert summary["arms"]["rr"]["rerank"]["timeout"] == 1
 
 
