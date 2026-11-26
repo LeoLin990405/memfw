@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import unicodedata
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field, fields
 from datetime import UTC, date, datetime
 from typing import Literal
@@ -28,8 +28,14 @@ def normalize_privacy(raw: object) -> PrivacyClass:
         return "public"
     if not isinstance(raw, str):
         return "unknown"
+    if raw == "":
+        return "public"
+    # catalog-v1 §4 (Leo 2026-11-25, 070-N46): "empty" is the zero-length
+    # string only; a whitespace-only value is not empty and maps to unknown.
     value = raw.strip().lower()
-    if value in {"", "none", "null", "public"}:
+    if not value:
+        return "unknown"
+    if value in {"none", "null", "public"}:
         return "public"
     if value in {"fleet", "shared"}:
         return "shared"
@@ -95,6 +101,20 @@ class AdmissionProfile:
             raise ValueError("stage/off_host apply only to the projection profile")
         if self.temporal_mode not in (None, "strict", "index"):
             raise ValueError("unknown temporal mode")
+        # catalog-v1 §6: a tenant key the selected stage would ignore is invalid
+        # configuration, never a silently disabled tenant filter.
+        if self.name in {"compat", "strict"} and self.tenants is not None:
+            raise ValueError("tenants applies only to the projection resolve stage; use tenant")
+        if self.name == "projection" and self.stage == "build" and self.tenants is not None:
+            # §6.3: the build chain has no tenant step, so tenants would be ignored.
+            raise ValueError("tenants does not apply to the projection build stage")
+        if (
+            self.name == "projection"
+            and self.stage == "resolve"
+            and isinstance(self.tenant, str)
+            and self.tenant != ""
+        ):
+            raise ValueError("tenant does not apply to the projection resolve stage; use tenants")
 
         def strings(value: object, name: str) -> tuple[str, ...]:
             if isinstance(value, (str, bytes, bytearray)):
@@ -240,30 +260,79 @@ def _clearance(values: frozenset[str] | None, profile: AdmissionProfile) -> froz
     return frozenset(result)
 
 
+_PRIVACY_TAG_PREFIXES = ("privacy:", "sensitivity:")
+
+
+# Comparison-only order: public and shared stay equally strict for clearance
+# and off-host rules (_PRIVACY_ORDER), but on a tie the narrower audience wins
+# so a public field never hides a shared tag (or vice versa).
+_STRICTEST_RANK = {"public": 0, "shared": 1, "local-private": 2, "unknown": 3}
+
+
+def _strictest(classes: Iterable[PrivacyClass]) -> PrivacyClass:
+    """Strictest class; between public and shared, shared wins."""
+
+    result: PrivacyClass = "public"
+    for value in classes:
+        if _STRICTEST_RANK[value] > _STRICTEST_RANK[result]:
+            result = value
+    return result
+
+
+def _privacy_tag_class(tag: object) -> PrivacyClass | None:
+    """Class of one ``privacy:<class>`` / ``sensitivity:<class>`` tag, else None.
+
+    catalog-v1 §4 (Leo 2026-11-25, 070-N45): the tag is recognised after
+    trimming surrounding whitespace, the prefix compared case-insensitively.
+    Tag class matching (Leo 2026-11-26): ``<class>`` is compared literally
+    against the §4 table, not case-folded and not trimmed, so
+    ``privacy:PUBLIC`` and ``privacy: public`` are unknown. An empty class is
+    unknown (the empty-is-public row is a field rule only). ``private`` maps to
+    ``local-private`` in a ``sensitivity:`` tag only.
+    """
+
+    if not isinstance(tag, str):
+        return None
+    text = tag.strip()
+    lowered = text.lower()
+    for prefix in _PRIVACY_TAG_PREFIXES:
+        if lowered.startswith(prefix):
+            value = text[len(prefix) :]
+            if prefix == "sensitivity:" and value == "private":
+                return "local-private"
+            return _TAG_CLASS_TABLE.get(value, "unknown")
+    return None
+
+
+# catalog-v1 §4 table, literal classes a tag may name. "" is absent on purpose:
+# a tag with an empty class is unknown (Leo 2026-11-26).
+_TAG_CLASS_TABLE: dict[str, PrivacyClass] = {
+    "none": "public",
+    "null": "public",
+    "public": "public",
+    "fleet": "shared",
+    "shared": "shared",
+    "local-private": "local-private",
+}
+
+
 def _tag_class(obj: ObjectRecord) -> PrivacyClass:
+    classes: list[PrivacyClass] = []
     if obj.sensitivity_class is not None:
-        tagged = normalize_privacy(obj.sensitivity_class)
-    else:
-        sensitivity = [
-            tag[len("sensitivity:") :].strip().lower()
-            for tag in obj.tags
-            if isinstance(tag, str) and tag.lower().startswith("sensitivity:")
-        ]
-        if not sensitivity:
-            tagged = "local-private" if obj.sensitivity_private else "public"
-        elif all(value == "private" for value in sensitivity):
-            tagged = "local-private"
-        else:
-            tagged = "unknown"
-    if obj.sensitivity_private and _PRIVACY_ORDER[tagged] < _PRIVACY_ORDER["local-private"]:
-        return "local-private"
-    return tagged
+        classes.append(normalize_privacy(obj.sensitivity_class))
+    for tag in obj.tags:
+        tagged = _privacy_tag_class(tag)
+        if tagged is not None:
+            classes.append(tagged)
+    if obj.sensitivity_private:
+        classes.append("local-private")
+    return _strictest(classes)
 
 
 def _privacy(obj: ObjectRecord) -> PrivacyClass:
-    declared = normalize_privacy(obj.privacy)
-    tagged = _tag_class(obj)
-    return declared if _PRIVACY_ORDER[declared] >= _PRIVACY_ORDER[tagged] else tagged
+    """Strictest of the privacy field, the sensitivity field and every tag (§4)."""
+
+    return _strictest((normalize_privacy(obj.privacy), _tag_class(obj)))
 
 
 class _Unparsable(ValueError):
@@ -424,9 +493,10 @@ def _projection_build(obj: ObjectRecord, profile: AdmissionProfile) -> Verdict:
     if obj.tier in profile.exclude_tiers:
         return Verdict("cold")
     if obj.join_status != "ok":
-        return Verdict(obj.join_status or "unjoined")
+        # admit-everywhere-v1 §2: a blank join state has the fixed reason code.
+        return Verdict(obj.join_status if obj.join_status.strip() else "unjoined")
     if isinstance(obj.lifecycle, str) and obj.lifecycle in profile.exclude_lifecycle:
-        return Verdict(obj.lifecycle or "lifecycle")
+        return Verdict(obj.lifecycle if obj.lifecycle.strip() else "lifecycle")
     privacy = _privacy(obj)
     skipped = _clearance(frozenset(profile.skip_privacy), profile)
     if privacy in skipped or (profile.off_host and privacy not in {"public", "shared"}):
@@ -474,8 +544,9 @@ def _projection_resolve(obj: ObjectRecord, profile: AdmissionProfile) -> Verdict
         return Verdict("filtered_unjoined")
     if obj.is_stub or obj.tier == "cold":
         return Verdict("filtered_archived")
-    # Resolved projection records use None for unavailable privacy, not public.
-    privacy = "unknown" if obj.privacy is None else _privacy(obj)
+    # catalog-v1 §4 + §6.4 legacy-value mapping: absent/null/empty privacy is
+    # public here too; a legacy privacy_class=None arrives as "unknown".
+    privacy = _privacy(obj)
     if privacy == "unknown" or privacy not in _clearance(profile.clearance, profile) or (
         profile.off_host and privacy not in {"public", "shared"}
     ):

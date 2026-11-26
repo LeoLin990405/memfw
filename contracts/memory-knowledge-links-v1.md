@@ -45,6 +45,10 @@ old v1 data; rollback code must not delete existing relations or candidates.
 
 `memory_cited_by(kh_ref)` is a thin read-only wrapper over the existing K4
 `<cites` graph match, its SQLite projection and live-vault visibility checks.
+Python entry point (Leo 2026-11-25, 070-N51):
+`memfw.runtime.graph.memory_cited_by(repository, kh_ref, *, tenant="",
+clearance=None, allowed_sources=(), limit=DEFAULT_LIMIT, store=None) -> dict`;
+the MCP tool method `memory_cited_by(kh_ref, limit=20)` delegates to it.
 It canonicalizes the note ref, returns deterministic memory ids plus the
 existing truncation signal, and never rebuilds an index or writes an event.
 A document-only `kh:path` lookup is exact and does not implicitly aggregate

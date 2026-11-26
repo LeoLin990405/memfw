@@ -210,15 +210,21 @@ Human-confirmed note metadata resides at:
 note-meta/<sha256(path)>.md
 ```
 
-`path` is the NFC-normalized, vault-relative POSIX path of the note, without a
-leading `./`, URI prefix, heading or chunk locator. The filename digest is
+`path` is the NFC-normalized POSIX path of the note relative to the notes root
+(Leo 2026-11-25, 070-N03), without a leading `./`, URI prefix, heading or chunk
+locator. It is the same value as the path in the note's `kh:` ref (a note
+exported as `kh:alpha.md` has `path: alpha.md`). The notes root is the
+`notes_root` argument of the builder (CLI `memfw catalog build --notes-root
+PATH`); when not given it is `<vault>/notes`. The `note-meta/` directory itself
+stays under the vault. External notes have no vault-relative path, so the vault
+is not the base. The filename digest is
 lowercase SHA-256 of the UTF-8 bytes of exactly that path. The file contains a
 YAML frontmatter block with this fixed shape:
 
 ```yaml
 ---
 path: relative/note.md
-tenant: default
+tenant: "<canonical tenant>"
 privacy: local-private
 about:
   - concept:example
@@ -229,9 +235,15 @@ about:
   identify the associated note; mismatch, duplicate ownership or an unknown
   path is a build error.
 - `tenant` is required in a confirmed sidecar and uses the vault's canonical
-  tenant value.
+  tenant value (Leo 2026-11-25, 070-N47). The canonical value is the vault's
+  default tenant, the empty string `""`; this release reads no vault
+  configuration key for it, so a single-tenant vault writes `tenant: ""`.
+  `default` is not an alias of `""` and is a tenant mismatch.
 - `privacy` is required and uses the `catalog-v1` canonical class or accepted
-  legacy spelling; invalid/unknown values fail closed.
+  legacy spelling; invalid/unknown values fail closed. Absent, null, empty or
+  whitespace-only privacy is a missing required field and fails the build; the
+  `catalog-v1` §4 "empty → `public`" mapping does not apply to a confirmed
+  sidecar (Leo 2026-11-25, 070-N46).
 - `about` is a list, empty when absent only if the vault profile permits that
   default. Each item is a canonical concept oid. Each item produces an
   `authored` `about` link from the note object to the concept; it is not written
@@ -262,6 +274,9 @@ Required fields are `relation`, `src`, `dst`, `origin`, `weight` and `evidence`.
 `origin` must be the literal string `candidate`; a sidecar cannot inject an
 `authored` or `derived` row. `weight` is a finite JSON number. `evidence` is a
 JSON object containing provenance metadata and no body/excerpt field.
+A sidecar `evidence` that is an array, string, number, boolean or null fails
+the build (Leo 2026-11-25, C4); array evidence stays allowed only for the K3
+imports covered by §3.2.
 `valid_from`, `valid_to` and `epistemic_max` are optional and otherwise null;
 `src_kind` and `dst_kind` are derived from canonical refs, not trusted as
 sidecar overrides. Unknown fields are rejected rather than silently persisted.
@@ -380,6 +395,11 @@ side effects. Build conflicts and accounting failures exit nonzero, emit the
 fixed machine-readable error where specified, and leave the old database in
 place. Normal CLI output and logs contain metadata and hashes only, never L0
 body text.
+
+Empty values (Leo 2026-11-25, 070-N50): where a catalog command accepts
+`--tenant`, `--tenant ''` selects the default tenant (`""`). The
+`MEMFW_CATALOG_ADMIT_QMD` switch is parsed as `admit-everywhere-v1` §1 states:
+only `1` turns it on.
 
 ## 10. Required acceptance properties
 

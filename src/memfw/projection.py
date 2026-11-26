@@ -928,7 +928,18 @@ def _canonical(value: Any) -> str:
 
 
 def _catalog_admit_qmd_enabled() -> bool:
-    return os.environ.get("MEMFW_CATALOG_ADMIT_QMD") == "1"
+    """admit-everywhere-v1 §1 (070-N50): on only for exactly ``"1"``.
+
+    Unset, ``"0"``, ``""`` and whitespace-only are off (legacy path); any other
+    value (``"true"``, ``"1 "`` ...) raises ``ValueError`` here, at the read.
+    """
+
+    value = os.environ.get("MEMFW_CATALOG_ADMIT_QMD")
+    if value is None or value == "0" or not value.strip():
+        return False
+    if value == "1":
+        return True
+    raise ValueError(f"MEMFW_CATALOG_ADMIT_QMD must be unset, '0' or '1', got {value[:20]!r}")
 
 
 def _load_catalog_tombstones() -> dict[str, Any]:
@@ -973,6 +984,16 @@ def _catalog_object_record(
     if not isinstance(join_status, str):
         join_status = ""
     privacy = record.get("privacy_class")
+    if document is not None and isinstance(privacy, str) and "privacy_raw" in record:
+        # fix070r3 C1 (catalog-v1 §4 N45 + "Tag class matching", Leo
+        # 2026-11-26): the legacy class folds in tag_privacy_class, which reads
+        # every sensitivity:<x> but private as unknown. Keep only its field part
+        # and hand the raw tags (below) to the contract, which takes the
+        # strictest. Used only when the record is exactly what joined_record
+        # built; otherwise the stricter legacy class stands.
+        raw = record.get("privacy_raw")
+        if privacy == classify_privacy(raw, tag_class=tag_privacy_class(document.tags))[0]:
+            privacy = classify_privacy(raw)[0]
     tier = record.get("tier")
     if not isinstance(tier, str):
         tier = document.tier.value if document is not None else "hot"
@@ -1701,6 +1722,12 @@ def _legacy_filter_decision(
         **record,
         "tombstone": tombstones.get(f"mem:{record.get('id')}"),
     }
+    if not isinstance(admitted_record.get("privacy_class"), str):
+        # Only collapses a missing/non-string privacy class into "unknown" so
+        # admit() never raises on it; the verdict stays the legacy
+        # filter_decision result (filtered_privacy). C1 (catalog-v1 §4 vs §6.4)
+        # is on HOLD, so absent privacy is deliberately not read as public here.
+        admitted_record["privacy_class"] = "unknown"
     verdict = admit(
         _catalog_object_record(admitted_record),
         AdmissionProfile(

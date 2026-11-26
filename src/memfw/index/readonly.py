@@ -490,10 +490,27 @@ def _catalog_admit_document(
         return False
     try:
         metadata = fold_temporal_aliases(_metadata_from_text(text), strict=False)
-        privacy = metadata_privacy(text, metadata, legacy_privacy)
         from memfw_catalog_contract import admit
 
         from ..core.catalog_admit import compat_profile, object_record_from_metadata
+
+        # fix070r3 C1 (catalog-v1 §4, Leo 2026-11-26 "Tag class matching"):
+        # MM0 resolves only the fields and the legacy default; every
+        # privacy:/sensitivity: tag is classified by the contract alone.
+        raw_tags = metadata.get("tags")
+        mm0_metadata = (
+            {
+                **metadata,
+                "tags": [
+                    tag
+                    for tag in raw_tags
+                    if not str(tag).lower().startswith(("privacy:", "sensitivity:"))
+                ],
+            }
+            if isinstance(raw_tags, list)
+            else metadata
+        )
+        privacy = metadata_privacy(text, mm0_metadata, legacy_privacy)
 
         verdict = admit(
             object_record_from_metadata(
@@ -501,6 +518,7 @@ def _catalog_admit_document(
                 metadata,
                 legacy_privacy=legacy_privacy,
                 effective_privacy=privacy,
+                tags_left_to_contract=True,
                 tombstone=tombstones.get(f"mem:{identifier}"),
             ),
             compat_profile(
