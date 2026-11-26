@@ -110,6 +110,7 @@ layer_alias_app = typer.Typer(help="Layer classification commands")
 okf_app = typer.Typer(help="Export and validate an OKF v0.2 knowledge bundle")
 privacy_app = typer.Typer(help="Privacy levels of memories and the vault's legacy default")
 notes_app = typer.Typer(help="Index and search a Markdown notes tree (derived, rebuildable)")
+catalog_app = typer.Typer(help="Build and inspect the shadow L0 catalogue")
 code_app = typer.Typer(help="Local code retrieval: lexical + optional semantic + structure")
 eval_app = typer.Typer(help="Local evaluation harnesses (no network, no model calls)")
 projection_app = typer.Typer(
@@ -127,6 +128,7 @@ app.add_typer(corroboration_app, name="corroboration")
 app.add_typer(okf_app, name="okf")
 app.add_typer(privacy_app, name="privacy")
 app.add_typer(notes_app, name="notes")
+app.add_typer(catalog_app, name="catalog")
 app.add_typer(code_app, name="code")
 app.add_typer(log_app, name="log")
 app.add_typer(budget_app, name="budget")
@@ -147,6 +149,63 @@ app.add_typer(attach_app, name="attach")
 app.add_typer(graph_app, name="graph")
 app.command("handoff")(handoff_command)
 capture_app.command(name="confirm")(confirm_command)
+
+
+def _catalog_run(arguments: list[str]) -> None:
+    from memfw_catalog.cli import main as catalog_main
+
+    code = catalog_main(arguments)
+    if code:
+        raise typer.Exit(code)
+
+
+@catalog_app.command("build")
+def catalog_build(
+    vault: Annotated[Path, typer.Option("--vault", "--root")] = Path("."),
+    database: Annotated[Path | None, typer.Option("--database", "--db")] = None,
+    notes_root: Annotated[Path | None, typer.Option("--notes-root")] = None,
+    edges_db: Annotated[Path | None, typer.Option("--edges-db")] = None,
+    related_db: Annotated[Path | None, typer.Option("--related-db")] = None,
+    entities_db: Annotated[Path | None, typer.Option("--entities-db")] = None,
+    meta_index: Annotated[Path | None, typer.Option("--meta-index")] = None,
+) -> None:
+    if database is None:
+        database = vault / "catalog.sqlite3"
+    arguments = ["build", "--vault", str(vault), "--database", str(database)]
+    for name, value in (
+        ("--notes-root", notes_root),
+        ("--edges-db", edges_db),
+        ("--related-db", related_db),
+        ("--entities-db", entities_db),
+        ("--meta-index", meta_index),
+    ):
+        if value is not None:
+            arguments.extend((name, str(value)))
+    _catalog_run(arguments)
+
+
+@catalog_app.command("status")
+def catalog_status_command(
+    vault: Annotated[Path, typer.Option("--vault", "--root")] = Path("."),
+    database: Annotated[Path | None, typer.Option("--database", "--db")] = None,
+) -> None:
+    if database is None:
+        database = vault / "catalog.sqlite3"
+    _catalog_run(["status", "--vault", str(vault), "--database", str(database)])
+
+
+@catalog_app.command("export")
+def catalog_export(
+    vault: Annotated[Path, typer.Option("--vault", "--root")] = Path("."),
+    database: Annotated[Path | None, typer.Option("--database", "--db")] = None,
+    out: Annotated[Path | None, typer.Option("--out")] = None,
+) -> None:
+    if database is None:
+        database = vault / "catalog.sqlite3"
+    arguments = ["export", "--vault", str(vault), "--database", str(database)]
+    if out is not None:
+        arguments.extend(("--out", str(out)))
+    _catalog_run(arguments)
 
 
 def _notes_embedder(
@@ -3418,6 +3477,7 @@ HELP_PANELS: dict[str, str] = {
     "fsck": PANEL_OPS,
     "recover": PANEL_OPS,
     "index": PANEL_OPS,
+    "catalog": PANEL_OPS,
     "log": PANEL_OPS,
     "budget": PANEL_OPS,
     "forget": PANEL_OPS,

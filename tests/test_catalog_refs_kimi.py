@@ -446,3 +446,11 @@ def test_unicode_normalization_output_remains_idempotent() -> None:
     assert canonical is not None
     assert normalize_object_ref(canonical) == canonical
     assert parse_object_ref(ObjectRef(value)) == ObjectRef(canonical)
+
+
+def test_attachment_original_is_distinct_from_proxy_segment() -> None:
+    value = "att:att-01a1e931-1818-772b-8713-76e6bea4a716"
+    ref = parse_object_ref(value)
+    assert ref is not None
+    assert ref.kind == "attachment"
+    assert normalize_object_ref(value) == value
