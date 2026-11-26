@@ -389,9 +389,13 @@ def test_legacy_shape_cli_items_equal_previous_tool(tmp_path: Path, prev_tree: P
     _, s_new = _assert_manifest_and_summary_shapes(
         tmp_path / "new", {n: "quoted_and_tokens" for n in LEGACY_BASES}
     )
-    s_old = json.loads((tmp_path / "old" / "summary.json").read_text(encoding="utf-8"))
-    assert sb.strip_timing(s_old) == sb.strip_timing(s_new), (
-        f"summary differs:\nold={s_old!r}\nnew={s_new!r}"
+    s_old = sb.strip_timing(
+        json.loads((tmp_path / "old" / "summary.json").read_text(encoding="utf-8"))
+    )
+    s_new_cmp = sb.strip_timing(s_new)
+    s_new_cmp.pop("by_source", None)
+    assert s_old == s_new_cmp, (
+        f"summary differs:\nold={s_old!r}\nnew={s_new_cmp!r}"
     )
 
 
