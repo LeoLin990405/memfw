@@ -93,8 +93,25 @@ Unknown always fails closed when privacy is checked.
 | --- | --- |
 | absent, empty, `none`, `null`, `public` | `public` |
 | `fleet`, `shared` | `shared` |
-| `local-private`, private sensitivity tag | `local-private` |
-| anything else | `unknown` |
+| `local-private` | `local-private` |
+| anything else, including a whitespace-only value | `unknown` |
+
+"Empty" means the zero-length string. A whitespace-only value is not empty and
+maps to `unknown` (Leo 2026-11-25, 070-N46). This does not change C1 (§6.4):
+absent, null or empty `ObjectRecord` privacy is still `public`.
+
+Fields and tags (Leo 2026-11-25, 070-N45): the privacy field, the
+sensitivity field and every `privacy:<class>` or `sensitivity:<class>` tag all
+take part in classification, and the strictest resulting class wins. A tag is
+recognised after trimming surrounding whitespace, with the prefix compared
+case-insensitively; its `<class>` maps through the table above, so
+`sensitivity:public` is `public` and `privacy:local-private` is
+`local-private`. Other prefixes such as `x-sensitivity:` do not qualify.
+
+Note sidecars are outside this table (Leo 2026-11-25, 070-N46): a
+human-confirmed `note-meta` sidecar must state its privacy, and null, empty or
+whitespace-only privacy there fails the build (`catalog-store-v1` §5). The
+"empty → `public`" row is legacy-memory compatibility only.
 
 `public` and `shared` have equal strictness, below `local-private` and
 `unknown`. Legacy clearance `none` expands to `{public, shared}` so its old
@@ -187,6 +204,13 @@ resolve stages, off-host admission permits only `public` and `shared`;
 
 This is `projection.filter_decision` and preserves its reason codes and labels:
 
+Legacy-value mapping (Leo 2026-11-25, C1): the legacy `privacy_class=None`
+means "class not available" (parse or join failure), not "author wrote no
+privacy". It maps to `unknown` and therefore still yields `filtered_privacy`.
+An `ObjectRecord` whose privacy is absent, null or empty follows §4 and is
+`public` in the resolve stage too. Differential tests against
+`filter_decision` feed a legacy `None` as `privacy="unknown"`.
+
 1. join -> `filtered_unjoined`;
 2. stub/cold -> `filtered_archived`;
 3. privacy -> `filtered_privacy`;
@@ -209,8 +233,15 @@ files sorted by id, then `meta\t<items-hash-or-unavailable>\n`.
 
 `embedder_fingerprint(model, version, dimension, query_instr, doc_instr)` is
 `sha256(model|version|dimension|query_instr|doc_instr)` using UTF-8 and lowercase
-hex. `check_embedder(query, collection)` returns `embedder_mismatch` when the
-fingerprints differ, otherwise `None`.
+hex. Inputs are used as given and never stripped, so whitespace takes part in
+the fingerprint (Leo 2026-11-25, MX18-6).
+
+`check_embedder(query, collection)` fails closed (Leo 2026-11-25, MX18-6): it
+returns `embedder_mismatch` when either side is missing (`None`), empty,
+whitespace-only or not a string, or when the fingerprints differ; otherwise
+`None`. Values are compared as given, never stripped. It is called only on
+paths whose `embedder-fingerprint-v1` §1 switch is on; with every switch off,
+no call is made and legacy behaviour stays byte-identical.
 
 Catalogue rows contain metadata and hashes only. Tombstones contain no body.
 Local-private objects must not enter an off-host projection. Every projection
