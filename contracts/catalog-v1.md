@@ -127,7 +127,9 @@ whitespace-only privacy there fails the build (`catalog-store-v1` §5). The
 "empty → `public`" row is legacy-memory compatibility only.
 
 `public` and `shared` have equal strictness, below `local-private` and
-`unknown`. Legacy clearance `none` expands to `{public, shared}` so its old
+`unknown`. When both appear on one record (for example a `public` field and a
+`privacy:shared` tag), the result is `shared` (Leo 2026-11-26): a caller whose
+clearance is only `{public}` does not receive it. Legacy clearance `none` expands to `{public, shared}` so its old
 behaviour is unchanged. Legacy labels are not emitted: public/shared produce
 no privacy label and local-private produces `privacy:local-private`.
 
