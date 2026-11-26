@@ -21,6 +21,9 @@ if TYPE_CHECKING or "." in (__package__ or ""):
         DEFAULT_FTS_TERM_FALLBACK as DEFAULT_FTS_TERM_FALLBACK,
     )
     from ..ports.fts import (
+        FTS_TERM_FALLBACK_BOOL_ERROR as FTS_TERM_FALLBACK_BOOL_ERROR,
+    )
+    from ..ports.fts import (
         FTS_TERM_FALLBACK_ENV as FTS_TERM_FALLBACK_ENV,
     )
     from ..ports.fts import (
@@ -91,6 +94,9 @@ else:  # the standalone memfw-recall wheel (packages/memfw-recall)
     from memfw_ports.fallback import forced as forced
     from memfw_ports.fts import (
         DEFAULT_FTS_TERM_FALLBACK as DEFAULT_FTS_TERM_FALLBACK,
+    )
+    from memfw_ports.fts import (
+        FTS_TERM_FALLBACK_BOOL_ERROR as FTS_TERM_FALLBACK_BOOL_ERROR,
     )
     from memfw_ports.fts import (
         FTS_TERM_FALLBACK_ENV as FTS_TERM_FALLBACK_ENV,

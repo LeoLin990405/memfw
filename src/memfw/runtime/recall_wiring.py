@@ -159,7 +159,7 @@ def _fts_term_fallback(raw: Any) -> FtsTermFallback | None:
     try:
         return validate_fts_term_fallback(term_fallback)
     except ValueError as exc:
-        raise RecallAdapterError("bad_fts_term_fallback", message=FTS_TERM_FALLBACK_ERROR) from exc
+        raise RecallAdapterError("bad_fts_term_fallback", message=str(exc)) from exc
 
 
 def parse_wiring(config: Mapping[str, Any], *, root: Path) -> RecallWiring:

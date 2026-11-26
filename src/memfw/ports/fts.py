@@ -19,6 +19,9 @@ FTS_TERM_FALLBACK_ENV = "MEMFW_RECALL_FTS_TERM_FALLBACK"
 FTS_TERM_FALLBACK_VALUES: tuple[FtsTermFallback, FtsTermFallback] = ("off", "or")
 DEFAULT_FTS_TERM_FALLBACK: FtsTermFallback = "off"
 FTS_TERM_FALLBACK_ERROR = "recall.fts.term_fallback must be 'off' or 'or'"
+FTS_TERM_FALLBACK_BOOL_ERROR = (
+    "recall.fts.term_fallback must be 'off' or 'or' (value must be a quoted string)"
+)
 
 _MAX_EXPR_DEPTH = 32
 _EXPR_WS = frozenset({" ", "\t", "\r", "\n"})
@@ -276,10 +279,13 @@ def quoted_or_fts_query(query: str, *, min_terms: int = 1) -> str | None:
 def validate_fts_term_fallback(value: object) -> FtsTermFallback:
     """Validate ``recall.fts.term_fallback`` strictly as ``'off'`` or ``'or'``.
 
-    Rejects booleans (such as PyYAML 1.1 unquoted ``off``/``on``), whitespace,
-    empty strings, and wrong casing without echoing the input value or paths.
+    Rejects booleans (such as PyYAML 1.1 unquoted ``off``/``on``) with a
+    quoted-string hint, and rejects whitespace, empty strings, wrong casing,
+    and other non-matching values without echoing the input value or paths.
     """
 
+    if isinstance(value, bool):
+        raise ValueError(FTS_TERM_FALLBACK_BOOL_ERROR)
     if isinstance(value, str):
         if value == "off":
             return "off"
@@ -323,6 +329,7 @@ __all__ = [
     "DEFAULT_FTS_TERM_FALLBACK",
     "FTS_TERM_FALLBACK_ENV",
     "FTS_TERM_FALLBACK_ERROR",
+    "FTS_TERM_FALLBACK_BOOL_ERROR",
     "FTS_TERM_FALLBACK_SETTING",
     "FTS_TERM_FALLBACK_VALUES",
     "FtsTermFallback",
