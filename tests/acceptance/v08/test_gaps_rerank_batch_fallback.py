@@ -670,24 +670,11 @@ def error_steps(backend: str) -> list[tuple[str, Step]]:
     ]
 
 
-#: MX18-5 #5 cases that fail on kimi/rerank @ b7366eb7: a 201/202 answer with
-#: a valid body is used as a success (the reorder is applied, no
-#: reranker_error).  Strict, so the mark goes red as soon as it is fixed.
-_NON_200_2XX_XFAIL = pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "rerank-http-v1 §3.1 item 1 L94: only HTTP 200 is success; observed on "
-        "b7366eb7: 201/202 with a valid body is accepted as a success, no "
-        "reranker_error. 待 gemini/rerank-bge 修 (MX18-5 #5, Leo 2026-11-25)"
-    ),
-)
-_NON_200_2XX_CASES = {"status_201_valid_body", "status_202_valid_body"}
-
+#: MX18-5 #5: the 201/202 cases failed on kimi/rerank @ b7366eb7 and pass on
+#: gemini/rerank-bge @ d5fe36c7 (rev 41, "HTTP 200 only"); the strict xfail
+#: that tracked them was removed on 2026-11-26.
 ERROR_PARAMS = [
-    pytest.param(
-        backend, step, id=f"{backend}-{case}",
-        marks=[_NON_200_2XX_XFAIL] if case in _NON_200_2XX_CASES else [],
-    )
+    pytest.param(backend, step, id=f"{backend}-{case}")
     for backend in BACKENDS
     for case, step in error_steps(backend)
 ]
