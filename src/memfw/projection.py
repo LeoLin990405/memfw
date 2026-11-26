@@ -979,6 +979,19 @@ def _catalog_tombstones_sha256(tombstones: Mapping[str, Any]) -> str:
     )
 
 
+def _field_for_contract(raw: Any) -> str:
+    """Field value for the contract. Keep ``shared`` and ``fleet`` out of ``none``.
+
+    Projection ``classify_privacy`` folds those two into ``none``, and the
+    contract maps ``none`` to ``public``. A shared field would then look public.
+    """
+
+    if isinstance(raw, str) and raw.strip().lower() in {"shared", "fleet"}:
+        return "shared"
+    folded = classify_privacy(raw)[0]
+    return "public" if folded == "none" else folded
+
+
 def _catalog_object_record(
     record: Mapping[str, Any],
     *,
@@ -1006,7 +1019,7 @@ def _catalog_object_record(
         # contract. Resolve has no document, so it uses admission_tags.
         raw = record.get("privacy_raw")
         if privacy == classify_privacy(raw, tag_class=tag_privacy_class(source_tags))[0]:
-            privacy = classify_privacy(raw)[0]
+            privacy = _field_for_contract(raw)
     tier = record.get("tier")
     if not isinstance(tier, str):
         tier = document.tier.value if document is not None else "hot"

@@ -94,6 +94,16 @@ def test_build_and_resolve_admit_together(privacy: str, tags: tuple[str, ...], a
     )
 
 
+@pytest.mark.parametrize("privacy", ["shared", "fleet"])
+def test_shared_field_with_public_tag_needs_shared_clearance(privacy: str) -> None:
+    build_both, resolve_both = _admitted(privacy, ("sensitivity:public",), BOTH, off_host=False)
+    _build_public, resolve_public = _admitted(
+        privacy, ("sensitivity:public",), PUBLIC, off_host=False
+    )
+    assert build_both is True and resolve_both is True
+    assert resolve_public is False
+
+
 def test_public_shared_tie_is_refused_for_public_only() -> None:
     build_both, resolve_both = _admitted("public", ("sensitivity:shared",), BOTH, off_host=False)
     build_public, resolve_public = _admitted(
