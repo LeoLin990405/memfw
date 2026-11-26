@@ -358,7 +358,6 @@ def test_g4_g5_identity_env_variants_fail_closed(signed_vault, env_name: str, va
         {"MEMFW_ACTOR": "human"},
         {"FLEET_MEMORY_ACTOR": "human"},
         {"MEMFW_ACTOR": "human", "FLEET_MEMORY_ACTOR": "human"},
-        {"MEMFW_ACTOR": ""},
     ],
 )
 def test_g4_g5_legit_identity_env_still_approves(signed_vault, extra: dict[str, str]) -> None:

@@ -556,7 +556,7 @@ class CaptureSession:
                 else resolve_default_write_gate_hook(self.repository.root)
             )
             if hook is not None and hook.mode != "off":
-                extra_meta = {"source_id": signal.source_id} if signal.source_id else None
+                extra_meta = {"capture_source_id": signal.source_id} if signal.source_id else None
                 outcome = hook.check_write(
                     self.repository.root,
                     entry_path="candidates",
