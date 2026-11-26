@@ -45,10 +45,8 @@ import inspect
 import json
 import sqlite3
 from pathlib import Path
-from typing import Any
 
 import pytest
-
 from conversations_v3_support import (  # noqa: F401  -- the suite's own fixtures and helpers
     FAKE_AGENT,
     FAKE_SESSION_ID,
@@ -64,7 +62,6 @@ from conversations_v3_support import (  # noqa: F401  -- the suite's own fixture
     register_reader,
     require_module,
     run_cli,
-    synthetic_home,
 )
 
 #: The clause of the contract a test pins down.
@@ -144,14 +141,18 @@ def test_s1_reader_protocol_declares_sessions_and_read() -> None:
 
 
 def test_s1_session_locator_has_the_contract_fields() -> None:
-    """Contract section 1 -- "``SessionLocator`` fixed fields: agent/path/key/session_id/extra/fingerprint"."""
+    """Contract section 1 -- "``SessionLocator`` fixed fields:
+    agent/path/key/session_id/extra/fingerprint".
+    """
     base = require_module("memfw.history.sources.base")
 
     assert tuple(base.SessionLocator.__dataclass_fields__) == LOCATOR_FIELDS
 
 
 def test_s1_conversation_record_has_the_contract_fields() -> None:
-    """Contract section 1 -- "``ConversationRecord`` fixed fields: agent/session_id/offset/turn/role/text/timestamp/tool_calls/cwd/project/model/origin/parent_session"."""
+    """Contract section 1 -- "``ConversationRecord`` fixed fields:
+    agent/session_id/offset/turn/role/text/timestamp/tool_calls/cwd/project/model/origin/parent_session".
+    """
     base = require_module("memfw.history.sources.base")
 
     assert tuple(base.ConversationRecord.__dataclass_fields__) == RECORD_FIELDS
@@ -178,7 +179,9 @@ def test_s1_label_merge_keeps_the_four_origins() -> None:
 
 
 def test_s1_reader_exposes_agent_and_default_roots() -> None:
-    """Contract section 1 -- "attribute ``agent``: canonical app name; attribute ``default_roots``"."""
+    """Contract section 1 -- "attribute ``agent``: canonical app name; attribute
+    ``default_roots``".
+    """
     sources = require_module("memfw.history.sources")
 
     for name, reader in sorted(sources.READERS.items()):
@@ -195,7 +198,9 @@ def test_s1_default_roots_are_relative_to_home() -> None:
             assert not Path(root).is_absolute(), (name, root)
 
 
-def test_s1_new_agent_only_needs_a_reader_and_its_registration(synthetic_home: Conversations) -> None:
+def test_s1_new_agent_only_needs_a_reader_and_its_registration(
+    synthetic_home: Conversations,
+) -> None:
     """Contract section 1 -- "a new agent only needs a new Reader and an entry in ``READERS``"."""
     sources = require_module("memfw.history.sources")
 
@@ -250,7 +255,7 @@ def test_s2_unknown_agent_is_refused() -> None:
     """Contract section 2 -- the registry does not invent readers on demand."""
     sources = require_module("memfw.history.sources")
 
-    with pytest.raises(Exception):
+    with pytest.raises(Exception):  # noqa: B017
         sources.get_reader("no-such-agent")
 
 
@@ -287,7 +292,9 @@ def test_s3_list_sessions_item_is_a_session_info(synthetic_home: Conversations) 
 
 
 def test_s3_search_returns_results_next_offset_notice(synthetic_home: Conversations) -> None:
-    """Contract section 3 -- "``search(...)``: the default mode returns ``results/next_offset/notice``"."""
+    """Contract section 3 -- "``search(...)``: the default mode returns
+    ``results/next_offset/notice``".
+    """
     share = build_share(synthetic_home)
 
     payload = share.search(TERM)
@@ -311,8 +318,12 @@ def test_s3_search_item_carries_the_contract_fields(synthetic_home: Conversation
     assert TERM in hit["snippet"]
 
 
-def test_s3_get_returns_session_turns_truncated_next_start_notice(synthetic_home: Conversations) -> None:
-    """Contract section 3 -- "``get(...)``: returns ``session/turns/truncated/next_start/notice``"."""
+def test_s3_get_returns_session_turns_truncated_next_start_notice(
+    synthetic_home: Conversations,
+) -> None:
+    """Contract section 3 -- "``get(...)``: returns
+    ``session/turns/truncated/next_start/notice``".
+    """
     share = build_share(synthetic_home)
 
     payload = share.get(FAKE_SESSION_ID)
@@ -340,7 +351,9 @@ def test_s3_turn_carries_the_contract_fields(synthetic_home: Conversations) -> N
 def test_s3_two_stage_returns_ranked_sessions_with_degraded_and_windows(
     synthetic_home: Conversations,
 ) -> None:
-    """Contract section 3 -- "two_stage returns ranked sessions, summary, tags, degraded and windows"."""
+    """Contract section 3 -- "two_stage returns ranked sessions, summary, tags, degraded and
+    windows".
+    """
     share = build_share(synthetic_home)
 
     payload = share.search(TERM, mode="two_stage")
@@ -392,7 +405,9 @@ def test_s3_cli_list_adds_the_canonical_as_app(synthetic_home: Conversations) ->
 
 
 def test_s31_non_cjk_query_keeps_the_strict_and() -> None:
-    """Contract section 3.1 -- "a purely non-CJK query keeps the strict AND over whitespace words"."""
+    """Contract section 3.1 -- "a purely non-CJK query keeps the strict AND over whitespace
+    words".
+    """
     conversations = require_module("memfw.conversations")
 
     plan = conversations.plan_conversation_query("zephyr plain")
@@ -425,7 +440,9 @@ def test_s31_stopwords_are_filtered_out() -> None:
 
 
 def test_s31_technical_identifiers_stay_intact() -> None:
-    """Contract section 3.1 -- "technical identifiers such as ``conv-v2`` / ``src/...`` / ``C++`` are kept whole"."""
+    """Contract section 3.1 -- "technical identifiers such as ``conv-v2`` / ``src/...`` / ``C++``
+    are kept whole".
+    """
     conversations = require_module("memfw.conversations")
 
     terms = conversations.conversation_query_terms("conv-v2 src/ C++")
@@ -521,7 +538,9 @@ def test_s32_recall_provider_uses_the_share(synthetic_home: Conversations) -> No
 
 
 def test_s32_recall_provider_results_carry_standard_refs(synthetic_home: Conversations) -> None:
-    """Contract section 3.2 -- "``results`` carry the standard ``ref`` (``app:session_id@offset``)"."""
+    """Contract section 3.2 -- "``results`` carry the standard ``ref``
+    (``app:session_id@offset``)".
+    """
     provider_module = require_module("memfw.recall.conversations_provider")
     ports = require_module("memfw.ports")
     share = build_share(synthetic_home)
@@ -543,7 +562,9 @@ def test_s32_recall_provider_results_carry_standard_refs(synthetic_home: Convers
 def test_s32_recall_provider_does_not_copy_the_snippet_into_the_candidate(
     synthetic_home: Conversations,
 ) -> None:
-    """Contract section 3.2 -- "the session text or ``snippet`` is not copied into the candidate metadata"."""
+    """Contract section 3.2 -- "the session text or ``snippet`` is not copied into the candidate
+    metadata".
+    """
     provider_module = require_module("memfw.recall.conversations_provider")
     ports = require_module("memfw.ports")
     share = build_share(synthetic_home)
@@ -584,7 +605,9 @@ def test_s4_handoff_has_the_contract_top_level_keys(synthetic_home: Conversation
 
 
 def test_s4_handoff_system_has_the_contract_keys(synthetic_home: Conversations) -> None:
-    """Contract section 4 -- "``system`` carries at least ``label/goal/files_touched/decisions/open_questions/recent_turns``"."""
+    """Contract section 4 -- "``system`` carries at least
+    ``label/goal/files_touched/decisions/open_questions/recent_turns``".
+    """
     share = build_share(synthetic_home)
 
     system = share.handoff(FAKE_SESSION_ID)["system"]
@@ -601,7 +624,9 @@ def test_s4_handoff_system_has_the_contract_keys(synthetic_home: Conversations) 
     assert system["label"]
 
 
-def test_s4_handoff_source_carries_turns_read_and_turns_start(synthetic_home: Conversations) -> None:
+def test_s4_handoff_source_carries_turns_read_and_turns_start(
+    synthetic_home: Conversations,
+) -> None:
     """Contract section 4 -- "``source``: a SessionInfo plus ``turns_read/turns_start``"."""
     conversations = require_module("memfw.conversations")
     share = build_share(synthetic_home)
@@ -617,7 +642,9 @@ def test_s4_handoff_source_carries_turns_read_and_turns_start(synthetic_home: Co
 
 
 def test_s4_recent_turns_items_carry_the_contract_fields(synthetic_home: Conversations) -> None:
-    """Contract section 4 -- "each ``recent_turns`` item is fixed at ``ref/role/ts/text/withheld``"."""
+    """Contract section 4 -- "each ``recent_turns`` item is fixed at
+    ``ref/role/ts/text/withheld``".
+    """
     share = build_share(synthetic_home)
 
     recent = share.handoff(FAKE_SESSION_ID)["system"]["recent_turns"]
@@ -645,7 +672,9 @@ def test_s4_handoff_records_the_for_agent_identity(synthetic_home: Conversations
     ),
 )
 def test_s4_handoff_declares_the_three_0_5_1_top_level_keys(synthetic_home: Conversations) -> None:
-    """Contract section 4 -- "0.5.1 adds three more top level keys: ``schema``, ``redaction_policy``, ``omitted_fields``"."""
+    """Contract section 4 -- "0.5.1 adds three more top level keys: ``schema``,
+    ``redaction_policy``, ``omitted_fields``".
+    """
     share = build_share(synthetic_home)
 
     pack = share.handoff(FAKE_SESSION_ID)
@@ -664,7 +693,9 @@ def test_s4_handoff_declares_the_three_0_5_1_top_level_keys(synthetic_home: Conv
     ),
 )
 def test_s4_handoff_system_declares_the_four_0_5_1_keys(synthetic_home: Conversations) -> None:
-    """Contract section 4 -- "0.5.1 also fixes ``files``, ``evidence_refs``, ``next_step``, ``constraints`` in ``system``"."""
+    """Contract section 4 -- "0.5.1 also fixes ``files``, ``evidence_refs``, ``next_step``,
+    ``constraints`` in ``system``".
+    """
     share = build_share(synthetic_home)
 
     system = share.handoff(FAKE_SESSION_ID)["system"]
@@ -689,7 +720,9 @@ def test_s5_task_type_filter_accepts_the_contract_enum(synthetic_home: Conversat
         assert "results" in payload
 
 
-def test_s5_task_type_filter_rejects_a_value_outside_the_enum(synthetic_home: Conversations) -> None:
+def test_s5_task_type_filter_rejects_a_value_outside_the_enum(
+    synthetic_home: Conversations,
+) -> None:
     """Contract section 5 -- a value outside the enum is refused, not silently ignored."""
     share = build_share(synthetic_home)
 
@@ -763,7 +796,7 @@ def test_s6_new_format_serves_list_search_get_and_handoff(synthetic_home: Conver
 
 def test_s6_new_format_keeps_the_fixed_fields(synthetic_home: Conversations) -> None:
     """Contract section 6 -- "the contract test also checks the fixed fields"."""
-    base = require_module("memfw.history.sources.base")
+    require_module("memfw.history.sources.base")
     share = build_share(synthetic_home)
 
     reader = FakeReader()
@@ -782,7 +815,9 @@ def test_s6_new_format_keeps_the_fixed_fields(synthetic_home: Conversations) -> 
 
 
 def test_s6_new_format_reports_counts_and_offsets(synthetic_home: Conversations) -> None:
-    """Contract section 6 -- "the contract test also checks the counts, the offset and the handoff top level keys"."""
+    """Contract section 6 -- "the contract test also checks the counts, the offset and the handoff
+    top level keys".
+    """
     share = build_share(synthetic_home)
 
     session = next(
@@ -996,7 +1031,9 @@ def test_f_list_sessions_next_offset_is_null_when_the_list_is_complete(
     assert payload["next_offset"] is None
 
 
-def test_f_search_next_offset_is_null_when_the_list_is_complete(synthetic_home: Conversations) -> None:
+def test_f_search_next_offset_is_null_when_the_list_is_complete(
+    synthetic_home: Conversations,
+) -> None:
     """Contract section 3 -- ``next_offset`` is present and null when nothing follows."""
     share = build_share(synthetic_home)
 
@@ -1016,7 +1053,9 @@ def test_f_get_next_start_is_null_when_nothing_follows(synthetic_home: Conversat
     assert payload["next_start"] is None
 
 
-def test_f_handoff_for_agent_is_null_when_it_is_not_requested(synthetic_home: Conversations) -> None:
+def test_f_handoff_for_agent_is_null_when_it_is_not_requested(
+    synthetic_home: Conversations,
+) -> None:
     """Contract section 4 -- ``for_agent`` is present and null when no target was named."""
     share = build_share(synthetic_home)
 
@@ -1037,7 +1076,9 @@ def test_f_turn_tool_calls_is_an_empty_list(synthetic_home: Conversations) -> No
 
 
 def test_f_handoff_files_touched_is_an_empty_list(synthetic_home: Conversations) -> None:
-    """Contract section 4 -- ``files_touched`` is present and empty when the session touched none."""
+    """Contract section 4 -- ``files_touched`` is present and empty when the session touched
+    none.
+    """
     share = build_share(synthetic_home)
 
     system = share.handoff(FAKE_SESSION_ID)["system"]

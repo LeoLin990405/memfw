@@ -126,7 +126,6 @@ from __future__ import annotations
 
 import hashlib
 import http.server
-import ipaddress
 import json
 import re
 import socket
@@ -1549,9 +1548,8 @@ def test_contract_l126_the_kernel_refuses_a_config_for_an_unknown_provider(
     vault_dir: Path, fake_http: Any, embedder: Any
 ) -> None:
     """Contract :126 -- a provider config for a provider that is not there is refused."""
-    from memfw.recall.kernel import RecallKernel
-
     from memfw.recall.coordinator import ProviderConfig
+    from memfw.recall.kernel import RecallKernel
 
     provider = _make_provider(vault_dir, fake_http.base_url, embedder)
 

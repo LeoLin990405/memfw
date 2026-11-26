@@ -36,14 +36,12 @@ evaluation set is read, and nothing leaves the machine.
 
 from __future__ import annotations
 
-import json
 import sys
 import unicodedata
 from pathlib import Path
 from typing import Any
 
 import pytest
-
 from searchable_memory_support import (  # noqa: F401  -- the suite's own fixtures and helpers
     ALL_IDS,
     EVENT_IDS,
@@ -58,14 +56,12 @@ from searchable_memory_support import (  # noqa: F401  -- the suite's own fixtur
     CliResult,
     event_ids,
     mcp_tool_call,
-    memory_bytes,
     memory_document,
     recall_json,
     require_module,
     result_ids,
     search_json,
     status_json,
-    synthetic_vault,
     write_document,
 )
 
@@ -104,7 +100,10 @@ def test_s1_predicate_is_false_when_the_prefix_only_appears_mid_string() -> None
     """Contract section 1 -- "a tag merely containing the prefix (not at the start)"."""
     searchable = require_module("memfw.searchable")
 
-    assert searchable.is_change_event({"tags": ["note:fleet_path:feedback-change-event-x"]}) is False
+    assert (
+        searchable.is_change_event({"tags": ["note:fleet_path:feedback-change-event-x"]})
+        is False
+    )
 
 
 def test_s1_predicate_is_false_for_a_title_only_lookalike() -> None:
@@ -169,7 +168,8 @@ def test_s1_fail_open_counts_every_near_miss_as_a_memory() -> None:
 
 
 def test_s1_marker_is_shared_with_the_projection() -> None:
-    """Contract section 1 -- "The projection ... and this predicate read the same ChangeEventMarker"."""
+    """Contract section 1 -- "The projection ... and this predicate read the same
+    ChangeEventMarker"."""
     searchable = require_module("memfw.searchable")
     projection = require_module("memfw.projection")
 
@@ -205,7 +205,8 @@ def test_s1_projection_predicate_agrees_with_the_single_predicate() -> None:
 
 
 def test_s1_predicate_accepts_a_memory_document() -> None:
-    """Contract section 1 -- the predicate reads the memory's tags, whatever shape the memory has."""
+    """Contract section 1 -- the predicate reads the memory's tags, whatever shape the memory
+    has."""
     searchable = require_module("memfw.searchable")
 
     assert searchable.is_change_event(memory_document("doc-event", [f"{TAG_PREFIX}1"])) is True
@@ -226,7 +227,8 @@ def test_s2_default_search_returns_the_memories_and_the_near_misses(synthetic_va
 
 
 def test_s2_default_search_returns_no_change_event(synthetic_vault: Path) -> None:
-    """Contract section 2 -- "Every projection below excludes change events unless the caller opts in"."""
+    """Contract section 2 -- "Every projection below excludes change events unless the caller opts
+    in"."""
     payload = search_json(synthetic_vault).json
 
     returned = set(result_ids(payload))
@@ -347,7 +349,8 @@ def test_s3_recall_fact_leaves_events_empty(synthetic_vault: Path) -> None:
 
 
 def test_s3_invalid_scope_is_rejected_with_invalid_scope(synthetic_vault: Path) -> None:
-    """Contract section 3 -- "Invalid ``scope`` values are rejected with reason ``invalid_scope``"."""
+    """Contract section 3 -- "Invalid ``scope`` values are rejected with reason
+    ``invalid_scope``"."""
     outcome = search_json(synthetic_vault, "--scope", "bogus")
 
     assert outcome.returncode != 0
@@ -427,7 +430,8 @@ def _scope_rows(payload: Any) -> list[dict[str, Any]]:
 
 
 def test_s4_retrieval_health_reports_the_two_counts_separately(synthetic_vault: Path) -> None:
-    """Contract section 4 -- "``retrieval_health`` ... reports ``memory_documents`` and ``change_event_documents`` separately"."""
+    """Contract section 4 -- "``retrieval_health`` ... reports ``memory_documents`` and
+    ``change_event_documents`` separately"."""
     health = search_json(synthetic_vault).json["retrieval_health"]
 
     assert health["memory_documents"] == EXPECTED_MEMORY_DOCUMENTS
@@ -445,7 +449,8 @@ def test_s4_memfw_status_reports_the_same_counts(synthetic_vault: Path) -> None:
 
 
 def test_s4_accounting_invariant_holds(synthetic_vault: Path) -> None:
-    """Contract section 4 -- "``memory_documents + change_event_documents == vault_documents_considered``"."""
+    """Contract section 4 -- "``memory_documents + change_event_documents ==
+    vault_documents_considered``"."""
     status = status_json(synthetic_vault).json
 
     assert (
@@ -483,7 +488,8 @@ def test_s4_verify_searchable_accounting_accepts_matching_counts() -> None:
 
 
 def test_s4_tampered_count_is_rejected_with_searchable_accounting_mismatch() -> None:
-    """Contract section 4 -- "A build that breaks the invariant fails with reason ``searchable_accounting_mismatch``"."""
+    """Contract section 4 -- "A build that breaks the invariant fails with reason
+    ``searchable_accounting_mismatch``"."""
     searchable = require_module("memfw.searchable")
 
     with pytest.raises(searchable.SearchableAccountingError) as excinfo:
@@ -498,19 +504,22 @@ def test_s4_tampered_count_is_rejected_with_searchable_accounting_mismatch() -> 
 
 
 def test_s4_index_build_report_carries_skipped_change_event(tmp_path: Path) -> None:
-    """Contract section 4 -- "Every index build and sync report has ``skipped.change_event: <int>``".
+    """Contract section 4 -- "Every index build and sync report has ``skipped.change_event:
+    <int>``".
 
     The vault used here marks every document private, so the corpus stays
     empty and the build report is produced without the optional ``bm25s``
     dependency -- the report shape is what this test pins down.
     """
-    from memfw_adapter_bm25s import Settings as Bm25sSettings
     from memfw_adapter_bm25s import Bm25sProvider
+    from memfw_adapter_bm25s import Settings as Bm25sSettings
 
     vault = tmp_path / "private-vault"
     (vault / "memories").mkdir(parents=True, exist_ok=True)
     (vault / "vault.yaml").write_text(
-        (tmp_path / "vault.yaml").read_text(encoding="utf-8") if (tmp_path / "vault.yaml").exists() else "",
+        (tmp_path / "vault.yaml").read_text(encoding="utf-8")
+        if (tmp_path / "vault.yaml").exists()
+        else "",
         encoding="utf-8",
     )
     for memory_id in ALL_IDS:
@@ -630,8 +639,8 @@ def test_s6_row3_scope_all_splits_the_two_lists(synthetic_vault: Path) -> None:
 )
 def test_s6_row4_bm25s_build_reports_skipped_change_event(tmp_path: Path) -> None:
     """Contract section 6, row 4 -- "``skipped.change_event == 2``"."""
-    from memfw_adapter_bm25s import Settings as Bm25sSettings
     from memfw_adapter_bm25s import Bm25sProvider
+    from memfw_adapter_bm25s import Settings as Bm25sSettings
 
     vault = tmp_path / "vault"
     (vault / "memories").mkdir(parents=True, exist_ok=True)
@@ -656,13 +665,14 @@ def test_s6_row4_bm25s_build_reports_skipped_change_event(tmp_path: Path) -> Non
     reason=(
         f"{CONTRACT} section 4 / section 6 row 4: Qdrant 同步也要报 "
         "skipped.change_event。公开的 QdrantProvider 只有 available / "
-        "embedder_fingerprint / lexical / search，没有任何一个能拿到同步报告的入口 -- 产品缺陷候选。"
+        "embedder_fingerprint / lexical / search，没有任何一个能拿到同步报告的入口 -- "
+        "产品缺陷候选。"
     ),
 )
 def test_s6_row4_qdrant_sync_reports_skipped_change_event(tmp_path: Path) -> None:
     """Contract section 6, row 4 -- the Qdrant half of the same clause."""
-    from memfw_adapter_qdrant import Settings as QdrantSettings
     from memfw_adapter_qdrant import QdrantProvider
+    from memfw_adapter_qdrant import Settings as QdrantSettings
 
     provider = QdrantProvider(QdrantSettings(vault=tmp_path, url="http://127.0.0.1:1"))
 
@@ -678,7 +688,8 @@ def test_s6_row4_qdrant_sync_reports_skipped_change_event(tmp_path: Path) -> Non
 
 
 def test_s6_row5_recall_progress_fills_events_and_fact_does_not(synthetic_vault: Path) -> None:
-    """Contract section 6, row 5 -- "``events`` non-empty, <= 5; ``intent='fact'`` -> ``events`` empty"."""
+    """Contract section 6, row 5 -- "``events`` non-empty, <= 5; ``intent='fact'`` -> ``events``
+    empty"."""
     progress = recall_json(synthetic_vault, "--policy", "strict", "--intent", "progress").json
     fact = recall_json(synthetic_vault, "--policy", "strict", "--intent", "fact").json
 
@@ -695,7 +706,8 @@ def test_s6_row6_scope_bogus_is_rejected(synthetic_vault: Path) -> None:
 
 
 def test_s6_row7_accounting_sums_up_and_a_tampered_count_is_rejected() -> None:
-    """Contract section 6, row 7 -- "memory + event counts sum to considered; tampered count -> ``searchable_accounting_mismatch``"."""
+    """Contract section 6, row 7 -- "memory + event counts sum to considered; tampered count ->
+    ``searchable_accounting_mismatch``"."""
     searchable = require_module("memfw.searchable")
 
     assert (
@@ -774,7 +786,8 @@ def test_s2_result_row_keeps_epistemic_null(synthetic_vault: Path) -> None:
 
 
 def test_s4_retrieval_health_keeps_an_empty_reasons_list(synthetic_vault: Path) -> None:
-    """Contract section 4 -- the health report keeps ``reasons`` as an empty list when nothing degraded."""
+    """Contract section 4 -- the health report keeps ``reasons`` as an empty list when nothing
+    degraded."""
     health = search_json(synthetic_vault).json["retrieval_health"]
 
     assert "reasons" in health

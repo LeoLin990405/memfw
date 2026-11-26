@@ -26,8 +26,9 @@ import ipaddress
 import json
 import socket
 import threading
+from collections.abc import Callable, Iterator
 from pathlib import Path
-from typing import Any, Callable, Iterator
+from typing import Any
 
 import pytest
 
@@ -118,7 +119,7 @@ class FakeHTTP:
         self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
 
     # -- lifecycle ---------------------------------------------------------
-    def start(self) -> "FakeHTTP":
+    def start(self) -> FakeHTTP:
         self._thread.start()
         return self
 
@@ -139,7 +140,7 @@ class FakeHTTP:
         path: str,
         status: int = 200,
         answer: Any = None,
-    ) -> "FakeHTTP":
+    ) -> FakeHTTP:
         """Answer ``method path`` with ``status`` and ``answer``.
 
         ``answer`` may be a mapping (sent as JSON), a ``bytes`` object (sent

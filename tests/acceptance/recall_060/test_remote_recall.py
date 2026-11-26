@@ -157,9 +157,7 @@ are the *observed* implementation values::
 from __future__ import annotations
 
 import http.server
-import ipaddress
 import json
-import socket
 import sys
 import threading
 import time

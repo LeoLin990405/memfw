@@ -77,7 +77,10 @@ import pytest
 #: the planning inbox, outside the repository: ``MEMFW_INBOX`` names that
 #: directory.  When it is unset the plan is unreachable and the test that
 #: reads it skips, exactly as it does when the file is missing.
-PLAN = Path(os.environ.get("MEMFW_INBOX", "<MEMFW_INBOX unset>")) / "memfw-memory-quality-plan-20261123.md"
+PLAN = (
+    Path(os.environ.get("MEMFW_INBOX", "<MEMFW_INBOX unset>"))
+    / "memfw-memory-quality-plan-20261123.md"
+)
 
 #: The four labels of the M16 clauses, as quoted from the plan.
 PLAN_LINE_ALERT = 22
@@ -235,7 +238,11 @@ def test_m16_repository_ships_only_launchd_templates() -> None:
         pytest.skip("仓库里没有 scripts/launchd/ 目录（本 ref 没有 launchd 资产）")
     assets = [p for p in sorted(launchd_dir.rglob("*")) if p.is_file()]
     assert assets, "scripts/launchd/ 是空的"
-    offenders = [p.relative_to(root).as_posix() for p in assets if not p.name.endswith(".plist.template")]
+    offenders = [
+        p.relative_to(root).as_posix()
+        for p in assets
+        if not p.name.endswith(".plist.template")
+    ]
     assert not offenders, (
         "仓库里有不是 .plist.template 的 launchd 资产："
         f"{offenders} —— 可安装的 .plist 意味着不需要 Leo 批准也能装上。"
@@ -253,7 +260,6 @@ def test_m16_repository_has_no_alert_watch_launchd_asset() -> None:
     if launchd_dir.is_dir():
         for path in sorted(launchd_dir.rglob("*")):
             if path.is_file():
-                lowered = path.name.lower()
                 assert not _is_m16_label(path.name), (
                     f"仓库里出现了 M16 的 launchd 资产：{path.relative_to(root).as_posix()}"
                     " —— 装它要 Leo 先批准（设计稿 :49/:60）。"
@@ -320,7 +326,7 @@ def test_m16_no_m16_launchd_agent_is_installed_on_this_machine() -> None:
     except (OSError, subprocess.SubprocessError):  # pragma: no cover - defensive
         pytest.skip("本机没有 launchctl（不是 macOS 或不在 PATH 上）")
     if listed.returncode != 0:
-        pytest.skip("launchctl list 不可用（退出码 %s）" % listed.returncode)
+        pytest.skip(f"launchctl list 不可用（退出码 {listed.returncode}）")
     loaded = [
         line.split("\t")[0]
         for line in listed.stdout.splitlines()

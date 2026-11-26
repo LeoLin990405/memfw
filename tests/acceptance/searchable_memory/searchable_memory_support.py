@@ -35,7 +35,7 @@ import shutil
 import subprocess
 import sys
 from pathlib import Path
-from typing import Any, Iterator, NamedTuple
+from typing import Any, NamedTuple
 
 import pytest
 
@@ -338,7 +338,7 @@ def memory_document(memory_id: str, tags: list[str]) -> Any:
 
     from memfw.projection import MemoryDocument
 
-    now = datetime.datetime(2026, 1, 1, tzinfo=datetime.timezone.utc)
+    now = datetime.datetime(2026, 1, 1, tzinfo=datetime.UTC)
     return MemoryDocument(
         id=memory_id,
         title=f"合成文档 {memory_id}",

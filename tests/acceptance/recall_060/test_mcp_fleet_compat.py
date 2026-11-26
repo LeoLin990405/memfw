@@ -803,7 +803,10 @@ def _compat_gateway(mcp_server: Any, root: Path) -> Any:
     _rpc(
         gateway,
         "initialize",
-        {"clientInfo": {"name": "acceptance-probe", "version": "1"}, "protocolVersion": "2024-11-05"},
+        {
+            "clientInfo": {"name": "acceptance-probe", "version": "1"},
+            "protocolVersion": "2024-11-05",
+        },
     )
     return gateway
 

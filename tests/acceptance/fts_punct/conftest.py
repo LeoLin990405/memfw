@@ -18,8 +18,9 @@ private evaluation set is read, and nothing leaves the machine.
 from __future__ import annotations
 
 import sqlite3
+from collections.abc import Iterator
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any
 
 import pytest
 

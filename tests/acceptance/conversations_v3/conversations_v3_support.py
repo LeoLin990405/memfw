@@ -35,9 +35,10 @@ import json
 import os
 import shutil
 import subprocess
+from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any
 
 import pytest
 
@@ -251,7 +252,7 @@ def register_reader(reader_class: Any) -> Any:
 
 def ingest(setup: Conversations, reader_class: Any = FakeReader) -> Any:
     """Ingest the invented sessions into a fresh store and return the counts."""
-    sources = require_module("memfw.history.sources")
+    require_module("memfw.history.sources")
     history = require_module("memfw.history.conversations")
     base = require_module("memfw.history.sources.base")
 
@@ -262,10 +263,12 @@ def ingest(setup: Conversations, reader_class: Any = FakeReader) -> Any:
     return counts
 
 
-def build_share(setup: Conversations, caller: str = "acceptance", policy_config: dict | None = None) -> Any:
+def build_share(
+    setup: Conversations, caller: str = "acceptance", policy_config: dict | None = None
+) -> Any:
     """Ingest the invented sessions and open a share over them."""
     conversations = require_module("memfw.conversations")
-    sources = require_module("memfw.history.sources")
+    require_module("memfw.history.sources")
 
     register_reader(FakeReader)
     register_reader(OtherReader)

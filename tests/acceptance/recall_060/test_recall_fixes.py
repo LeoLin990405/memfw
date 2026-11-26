@@ -384,9 +384,8 @@ def test_indicator1_zero_weight_provider_is_never_executed():
 
 def test_indicator1_zero_weight_provider_absent_from_kernel_scope():
     """recall-fixes-v1.md:20, 26-28 — the kernel path behaves the same way."""
-    from memfw.recall.kernel import RecallKernel
-
     from memfw.recall import ProviderConfig
+    from memfw.recall.kernel import RecallKernel
 
     log = CallLog()
     fts = _provider("fts", ["m1", "m2"], log)
@@ -485,10 +484,9 @@ def test_indicator1_fallback_wave_never_invokes_zero_weight_provider():
 
 def test_indicator1_zero_weight_provider_emits_no_health_signal():
     """recall-fixes-v1.md:29 — no ``source_error:``/``source_skipped:`` for it."""
+    from memfw.recall import ProviderConfig
     from memfw.recall.kernel import RecallKernel
     from memfw.retrieval.health import health_for_outcome
-
-    from memfw.recall import ProviderConfig
 
     log = CallLog()
     fts = _provider("fts", ["m1", "m2"], log)
@@ -527,10 +525,9 @@ def test_indicator1_escalation_ignores_zero_weight_source_hint():
     already returned a hit would stop the escalation before the choice and
     make the assertion vacuous.
     """
+    from memfw.recall import ProviderConfig
     from memfw.recall.escalate import SourceHint, search_with_escalation
     from memfw.recall.kernel import RecallKernel
-
-    from memfw.recall import ProviderConfig
 
     log = CallLog()
     fts = _provider("fts", [], log)
