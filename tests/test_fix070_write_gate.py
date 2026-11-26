@@ -333,6 +333,7 @@ def signed_vault(tmp_path: Path) -> tuple[_Vault, Path]:
         ("MEMFW_ACTOR", " human "),
         ("MEMFW_ACTOR", "Human"),
         ("MEMFW_ACTOR", "  "),
+        ("MEMFW_ACTOR", ""),
         ("FLEET_MEMORY_ACTOR", "Human"),
         ("FLEET_MEMORY_ACTOR", "human\n"),
     ],

@@ -123,12 +123,19 @@ def test_w1_tenant_non_string_rejected_by_coerce_and_evaluate(value: Any) -> Non
         evaluate_write(_request(tenant=value), context=_context(), now=NOW)
 
 
-@pytest.mark.parametrize("value", [MISSING, None, ""])
+@pytest.mark.parametrize("value", [MISSING, ""])
 def test_w1_tenant_absent_still_defaults_to_empty(tmp_path: Path, value: Any) -> None:
     vault = tmp_path / "vault"
     vault.mkdir()
     fm = _staged_frontmatter(vault, _request(tenant=value))
     assert fm.get("tenant", "") == ""
+
+
+def test_w1_tenant_explicit_null_rejected(tmp_path: Path) -> None:
+    # fix070r3 C3: explicit null is not a string (memory-write-v1 §2.2).
+    with pytest.raises(WriteValidationError, match="tenant"):
+        coerce_write_request(_request(tenant=None))
+    _assert_rejected_no_write(tmp_path, _request(tenant=None), "tenant")
 
 
 @pytest.mark.parametrize("value", ["tenant-a", "   "])
