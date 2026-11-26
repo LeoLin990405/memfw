@@ -331,9 +331,6 @@ def test_scope_breakdown_bad_counts_raise(field, bad):
     assert str(ei.value) == "scope", f"{field}={bad!r}: message {str(ei.value)!r}"
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError,
-                   reason="缺陷：source-split-report-v1.md §6 第四条 + §5.1 —— 映射里显式携带 hit_count/candidate_count=None "
-                          "不是非负整数，应抛 ValueError(\"scope\")；实测按 0 静默接受")
 @pytest.mark.parametrize("field", ["hit_count", "candidate_count"])
 def test_scope_breakdown_none_count_raises(field):
     """source-split-report-v1.md §6 第四条 / §5.1: explicit key with value None is not a non-negative int → ValueError("scope")."""
@@ -442,9 +439,6 @@ def test_provider_name_invalid_when_malformed_or_question_id(name):
         assert name not in provs and "invalid" in provs, f"name={name!r} providers={provs}"
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError,
-                   reason="缺陷：source-split-report-v1.md §6 第五条 —— 不合正则的通道名应记 invalid；"
-                          "实测空串记成 'unnamed'，None 记成 'None'")
 @pytest.mark.parametrize("name", ["", None], ids=["empty", "None"])
 def test_provider_channel_name_empty_or_none_is_invalid(name):
     """source-split-report-v1.md §6 第五条: channel name "" / None does not match the regex → invalid."""
