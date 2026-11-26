@@ -813,7 +813,11 @@ def joined_record(
         "epistemic": document.epistemic if policy.includes_epistemic else None,
         "causal": document.causal if policy.includes_epistemic else None,
         "updated_at": _iso(document.updated_at),
+        # Public ``tags`` stay stripped. ``admission_tags`` is the raw list the
+        # resolve admit path needs (catalog-v1 §4). No inbox contract freezes
+        # the resolve key set; filtered output drops this key.
         "tags": label_tags(document.tags),
+        "admission_tags": list(document.tags),
     }
 
 
@@ -990,15 +994,18 @@ def _catalog_object_record(
     if not isinstance(join_status, str):
         join_status = ""
     privacy = record.get("privacy_class")
-    if document is not None and isinstance(privacy, str) and "privacy_raw" in record:
-        # fix070r3 C1 (catalog-v1 §4 N45 + "Tag class matching", Leo
-        # 2026-11-26): the legacy class folds in tag_privacy_class, which reads
-        # every sensitivity:<x> but private as unknown. Keep only its field part
-        # and hand the raw tags (below) to the contract, which takes the
-        # strictest. Used only when the record is exactly what joined_record
-        # built; otherwise the stricter legacy class stands.
+    if document is not None:
+        source_tags: tuple[Any, ...] | None = tuple(document.tags)
+    else:
+        extra_tags = record.get("admission_tags")
+        source_tags = tuple(extra_tags) if isinstance(extra_tags, (list, tuple)) else None
+    if source_tags is not None and isinstance(privacy, str) and "privacy_raw" in record:
+        # fix070r3 C1 (catalog-v1 §4): the legacy class folds in
+        # tag_privacy_class, which reads every sensitivity:<x> but private as
+        # unknown. Keep only its field part and hand the raw tags to the
+        # contract. Resolve has no document, so it uses admission_tags.
         raw = record.get("privacy_raw")
-        if privacy == classify_privacy(raw, tag_class=tag_privacy_class(document.tags))[0]:
+        if privacy == classify_privacy(raw, tag_class=tag_privacy_class(source_tags))[0]:
             privacy = classify_privacy(raw)[0]
     tier = record.get("tier")
     if not isinstance(tier, str):
@@ -1046,7 +1053,7 @@ def _catalog_object_record(
         or ("ok" if join_status == "ok" else "unjoined"),
         meta_valid_to=record.get("meta_valid_to"),
         join_status=join_status,
-        tags=tuple(document.tags if document is not None else record.get("tags") or ()),
+        tags=source_tags if source_tags is not None else tuple(record.get("tags") or ()),
         type=record.get("type", document.type if document is not None else None),
         epistemic=record.get("epistemic"),
         causal=record.get("causal"),
@@ -1060,6 +1067,7 @@ def _legacy__skip_reason(
     policy: ProjectionPolicy,
     *,
     tombstones: Mapping[str, Any] | None = None,
+    off_host: bool = False,
 ) -> str | None:
     """First matching exclusion, in a fixed order; ``None`` = project it."""
 
@@ -1084,10 +1092,13 @@ def _legacy__skip_reason(
             skip_privacy=tuple(
                 sorted(set(policy.skip_privacy or ("local-private",)) | {"unknown"})
             ),
-            off_host=False,
+            off_host=off_host,
         ),
     )
-    return verdict.reason
+    reason = verdict.reason
+    if isinstance(reason, str) or reason is None:
+        return reason
+    return None
 
 _skip_reason = _legacy__skip_reason
 
@@ -1552,6 +1563,7 @@ def _withheld_record(memory_id: str, join: JoinResult, hit: str) -> dict[str, An
             "privacy_source_mismatch": False,
             "body_truncated": False,
             "tags": [],
+            "admission_tags": [],
             "hit": hit,
         }
     )
@@ -1707,11 +1719,12 @@ def _expiry(record: Mapping[str, Any]) -> tuple[datetime | None, bool]:
     return (min(stamps) if stamps else None), False
 
 
-def _legacy_filter_decision(
+def _catalog_filter_decision(
     record: Mapping[str, Any],
     settings: FilterSettings,
     *,
     tombstones: Mapping[str, Any] | None = None,
+    off_host: bool = False,
 ) -> tuple[str | None, list[str]]:
     """``(drop_counter, labels)`` for one resolved document (§5.4); ``None`` = keep.
 
@@ -1743,14 +1756,14 @@ def _legacy_filter_decision(
             tenants=settings.tenants,
             include_retired=settings.include_retired,
             now=settings.now,
-            off_host=False,
+            off_host=off_host,
         ),
     )
     reason = "filtered_tombstone" if verdict.reason == "tombstone" else verdict.reason
     return reason, list(verdict.labels)
 
 
-filter_decision = _legacy_filter_decision
+filter_decision = _catalog_filter_decision
 
 
 def _legacy_filter_decision(
@@ -1843,5 +1856,6 @@ def filter_resolved(payload: Mapping[str, Any], settings: FilterSettings) -> dic
             adjust += DISPUTED_RANK_PENALTY
         if "anchor" in labels:
             adjust += ANCHOR_RANK_BONUS
-        kept.append({**record, "labels": labels, "rank_adjust": adjust})
+        public = {key: value for key, value in record.items() if key != "admission_tags"}
+        kept.append({**public, "labels": labels, "rank_adjust": adjust})
     return {"documents": kept, "output_meta": {**counts, "fail_closed": False}}

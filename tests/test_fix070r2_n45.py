@@ -208,7 +208,12 @@ PUBLIC_ONLY = {**RESOLVE, "clearance": frozenset({"public"})}
         ("shared", ("privacy:public",)),
         ("fleet", ("sensitivity:public",)),
     ],
-    ids=["public-field-shared-tag", "empty-field-fleet-tag", "shared-field-public-tag", "fleet-field-public-tag"],
+    ids=[
+        "public-field-shared-tag",
+        "empty-field-fleet-tag",
+        "shared-field-public-tag",
+        "fleet-field-public-tag",
+    ],
 )
 def test_public_shared_tie_is_shared_and_needs_shared_clearance(
     privacy: str, tags: tuple[str, ...]

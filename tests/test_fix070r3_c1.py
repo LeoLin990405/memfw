@@ -22,8 +22,7 @@ from memfw_catalog_contract.admission import _privacy
 
 from memfw.core.catalog_admit import compat_profile, object_record_from_metadata
 from memfw.core.repository import Repository
-from memfw.index import MemoryIndex
-from memfw.index import read_path
+from memfw.index import MemoryIndex, read_path
 from memfw.index.readonly import _catalog_admit_document, search_vault
 
 PUBLIC = frozenset({"public"})
@@ -153,7 +152,13 @@ def test_full_mm0_result_with_tags_counted_stays_strict() -> None:
 
 
 # Leo 2026-11-26 "Tag class matching": literal class, empty class is unknown.
-LITERAL_UNKNOWN = ["privacy:PUBLIC", "privacy:Shared", "privacy: public", "privacy:", "sensitivity:"]
+LITERAL_UNKNOWN = [
+    "privacy:PUBLIC",
+    "privacy:Shared",
+    "privacy: public",
+    "privacy:",
+    "sensitivity:",
+]
 
 
 @pytest.mark.parametrize("tag", LITERAL_UNKNOWN)

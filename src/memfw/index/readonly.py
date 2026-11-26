@@ -467,7 +467,8 @@ def _catalog_admit_document(
         )
     except (ImportError, TypeError, ValueError, UnicodeError, OverflowError):
         return False
-    return verdict.kept
+    kept = verdict.kept
+    return kept if isinstance(kept, bool) else False
 
 
 def _legacy_visible_related(
