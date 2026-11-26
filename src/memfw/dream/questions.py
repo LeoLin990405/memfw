@@ -141,8 +141,12 @@ def is_private(document: MemoryDocument, lifecycle: Lifecycle | None = None) -> 
     # private; public and shared are not (tags below can still make it so).
     if document.privacy is not None and field_level(document.privacy) not in ("public", "shared"):
         return True
-    # A hand-added top-level ``sensitivity`` key only ever restricts.
-    if sensitivity_key_levels(document.top_level_sensitivity):
+    # A hand-added top-level ``sensitivity`` key restricts only when it is not
+    # public or shared. Those two do not make the memory private.
+    if any(
+        level not in {"public", "shared"}
+        for level in sensitivity_key_levels(document.top_level_sensitivity)
+    ):
         return True
     tag_class = tag_privacy_class(document.tags)
     if tag_class != "none":

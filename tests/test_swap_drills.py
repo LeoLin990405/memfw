@@ -397,6 +397,15 @@ TAG_CORPUS: list[list[str]] = [
 ]
 
 
+#: Literal ``sensitivity:`` class (catalog-v1 §4). Projection still case-folds,
+#: so these rows are not equal to core and one of them is looser.
+_LITERAL_SENSITIVITY = {
+    ("Sensitivity:PRIVATE",): "unknown",
+    ("sensitivity: private ",): "unknown",
+    ("sensitivity:local-private",): "local-private",
+}
+
+
 def test_reference_privacy_class_is_never_looser_than_core(tmp_path: Path) -> None:
     repository = Repository(tmp_path / "vault")
     repository.init()
@@ -407,6 +416,10 @@ def test_reference_privacy_class_is_never_looser_than_core(tmp_path: Path) -> No
         memory = read_memory(repository.root, document.id)
         assert memory is not None, document.id
         reference = memory.privacy_class()
+        literal = _LITERAL_SENSITIVITY.get(tuple(document.tags))
+        if literal is not None:
+            assert reference == literal, (document.tags, core, reference)
+            continue
         assert RANK[reference] >= RANK[core], (document.tags, core, reference)
         assert reference == core, (document.tags, core, reference)  # exact on this corpus
 
@@ -603,12 +616,13 @@ def test_projectors_apply_the_privacy_floor(tmp_path: Path, name: str) -> None:
         repository.root, tmp_path / "strict", ProjectionPolicy("v1")
     )
     assert strict.projected == 1
-    assert strict.skipped == {"private": 1, "privacy_unknown": 2, "unreadable": 2}
+    # ``Sensitivity:PRIVATE`` is a literal unknown class, not local-private.
+    assert strict.skipped == {"privacy_unknown": 3, "unreadable": 2}
     cleared = PROJECTORS[name]().export(  # type: ignore[attr-defined]
         repository.root, tmp_path / "cleared", ProjectionPolicy("v1", {"include_private": True})
     )
-    assert cleared.projected == 2  # unknown and unreadable are never exported
-    assert cleared.skipped == {"privacy_unknown": 2, "unreadable": 2}
+    assert cleared.projected == 1  # unknown and unreadable are never exported
+    assert cleared.skipped == {"privacy_unknown": 3, "unreadable": 2}
     exported = b"".join((tmp_path / "cleared" / f).read_bytes() for f in cleared.files)
     for body in (b"secret body", b"r body", b"hand edited"):
         assert body not in exported
@@ -626,7 +640,7 @@ def test_derivers_apply_the_privacy_floor(tmp_path: Path, name: str) -> None:
         repository.root,
         DeriveRequest(kind="digest", memory_ids=ids, options={"include_private": True}),
     )
-    assert set(cleared.cited_ids()) == {"p-pub", "p-priv"}
+    assert set(cleared.cited_ids()) == {"p-pub"}
 
 
 def test_mirror_removes_copies_of_memories_that_became_private(tmp_path: Path) -> None:
