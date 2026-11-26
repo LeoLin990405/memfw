@@ -181,20 +181,20 @@ def test_s1_library_endpoint_path_is_used_verbatim(jina_service: FakeRerankServi
 def test_s1_library_explicit_llama_cpp_and_none_match_the_default(
     jina_service: FakeRerankService, spelling: str
 ) -> None:
-    """S1, §1.4: ``backend="llama.cpp"`` is accepted; ``None`` means "not given".
+    """S1, §1.4: ``backend="llama.cpp"`` is accepted; explicit ``None`` == not given.
 
-    ``None`` is the published signature default of ``backend`` (checked
-    first), so passing it explicitly is the same as not giving it.  Spec gap
-    noted in the report: §1.4 says "non-strings are refused" without
-    excepting ``None``; the signature makes ``None`` the "not given" value.
+    Leo 2026-11-25 MX18-5 #1 closed the former gap: an explicit ``None`` on
+    the library parameter is the same as not writing it and takes the §1.3
+    default (llama.cpp / Jina) -- unconditionally, no longer derived from the
+    signature default.  Other non-strings stay refused (BAD_BACKENDS_PY).
     """
+    # contracts/rerank-http-v1.md §1.4, L12 (Leo 2026-11-25 MX18-5 #1):
+    # 「库参数显式传 None 等同于没写，按第 3 条走默认；其他非字符串照旧拒绝」
+    # before: None accepted only if the signature default is None (precondition assert);
+    # after: None must construct and send the §1.3 default Jina body, whatever the signature says.
     cls = http_reranker_cls()
     require_backend_param(cls)
     value = "llama.cpp" if spelling == "explicit-llama.cpp" else None
-    if value is None:
-        assert backend_default(cls) is None, (
-            f"backend 的签名默认值是 {backend_default(cls)!r} 而不是 None；None 不是『不给』，本条前提不成立"
-        )
     candidates = make_candidates(3)
 
     result = cls(jina_service.url("/v1/rerank"), model="M", backend=value).rerank(QUERY, candidates)
@@ -225,16 +225,25 @@ def test_s1_provider_default_is_jina_at_the_configured_v1_rerank(jina_service: F
 def test_s1_provider_explicit_llama_cpp_and_none_match_the_default(
     jina_service: FakeRerankService, value: Any
 ) -> None:
-    """S1, §1.4 on the notes adapter: ``llama.cpp`` accepted, ``None`` = not given."""
+    """S1, §1.4 on the notes adapter: ``llama.cpp`` accepted, explicit ``None`` == not given.
+
+    Leo 2026-11-25 MX18-5 #1: unconditional (no signature-default precondition);
+    the §1.3 default must really apply, so the order must change too.
+    """
+    # contracts/rerank-http-v1.md §1.4, L12 (Leo 2026-11-25 MX18-5 #1):
+    # 「库参数显式传 None 等同于没写，按第 3 条走默认；其他非字符串照旧拒绝」
+    # before: None accepted only if the signature default is None, order not checked;
+    # after: None must send the §1.3 default Jina body and the result order must change.
     cls = provider_cls()
     require_backend_param(cls)
-    if value is None:
-        assert backend_default(cls) is None, f"provider backend 签名默认值是 {backend_default(cls)!r}"
     hits = make_hits(3)
 
-    cls(jina_service.url("/v1/rerank"), model="M", backend=value).rerank(QUERY, hits, top_k=3)
+    result = cls(jina_service.url("/v1/rerank"), model="M", backend=value).rerank(QUERY, hits, top_k=3)
 
     assert_jina_requests(jina_service, path="/v1/rerank", query=QUERY, batches=[3])
+    got = [h.path for h in result]
+    expected = [h.path for h in sorted(hits, key=lambda h: -weight_of(h.content))]
+    _expect_order_changed(got, [h.path for h in hits], expected, jina_service.dump())
 
 
 def test_s1_cli_default_is_jina_at_the_configured_v1_rerank(tmp_path: Any, jina_service: FakeRerankService) -> None:
