@@ -237,13 +237,60 @@ def _stored_fallback_body(body: str) -> str:
     return " ".join(_fallback_terms(body))
 
 
-def _exec_memory_fts(connection: sqlite3.Connection, match_expr: str, limit: int) -> list[str]:
-    sql = (
-        "SELECT memory_id FROM memfw_boundary_fts WHERE memfw_boundary_fts MATCH ? "
-        "ORDER BY rank LIMIT ?"
-    )
+_MATCH_SQL = (
+    "SELECT memory_id FROM memfw_boundary_fts WHERE memfw_boundary_fts MATCH ? "
+    "ORDER BY rank LIMIT ?"
+)
+
+
+class _MatchBudget:
+    """FTS statements one provider query may still send (spec fix-fts-phrase-060).
+
+    Any query executes at most two FTS statements: the original attempt and,
+    only on a syntax error, one sanitized attempt. Every ``MATCH`` sent to the
+    connection takes one, whatever its outcome, and the count is shared by
+    every helper call made for the same query (AND then OR, the compatibility
+    retry).
+    """
+
+    __slots__ = ("remaining",)
+
+    def __init__(self, statements: int = 2) -> None:
+        self.remaining = statements
+
+    def take(self) -> bool:
+        if self.remaining <= 0:
+            return False
+        self.remaining -= 1
+        return True
+
+
+class _NoRows:
+    """Stands in for a cursor when the budget is spent: nothing is executed."""
+
+    @staticmethod
+    def fetchall() -> list[Any]:
+        return []
+
+
+_NO_ROWS = _NoRows()
+
+
+def _exec_memory_fts(
+    connection: sqlite3.Connection,
+    match_expr: str,
+    limit: int,
+    budget: _MatchBudget | None = None,
+) -> list[str]:
+    spend = _MatchBudget() if budget is None else budget
+
+    def execute(expr: str) -> Any:
+        if not spend.take():
+            return _NO_ROWS
+        return connection.execute(_MATCH_SQL, (expr, limit))
+
     try:
-        cursor = run_fts_match(match_expr, lambda expr: connection.execute(sql, (expr, limit)))
+        cursor = run_fts_match(match_expr, execute)
     except sqlite3.Error as exc:
         raise ProviderUnavailable("fts_query") from exc
     if cursor is None:
@@ -278,39 +325,40 @@ def _guarded_terms(query: str) -> list[str]:
 
 def _exec_terms(
     connection: sqlite3.Connection,
-    primary: Sequence[str],
-    guarded: Sequence[str],
+    first_terms: Sequence[str],
+    retry_terms: Sequence[str],
     joiner: str,
     limit: int,
-) -> list[str]:
-    """Run ``joiner.join(primary)``; only if SQLite rejects it, run the guarded terms.
+    budget: _MatchBudget,
+) -> tuple[list[str], bool]:
+    """Run ``joiner.join(first_terms)``; only if SQLite rejects it, the retry terms.
 
     ``run_fts_match`` decides what counts as a rejection and asks for one
-    retry; the retry runs the guarded term list instead of the generic
-    sanitized string, so the AND / OR shape is kept.
+    retry; the retry runs ``retry_terms`` instead of the generic sanitized
+    string, so the AND / OR shape is kept. Every statement takes one unit of
+    the query's shared ``budget``. Returns ``(ids, rejected)``.
     """
 
-    sql = (
-        "SELECT memory_id FROM memfw_boundary_fts WHERE memfw_boundary_fts MATCH ? "
-        "ORDER BY rank LIMIT ?"
-    )
-    first = joiner.join(primary)
-    retry = joiner.join(guarded)
+    first = joiner.join(first_terms)
+    retry = joiner.join(retry_terms)
+    calls = 0
 
-    def execute(expr: str):
-        if expr == first:
-            return connection.execute(sql, (first, limit))
-        if not retry:
-            return connection.execute("SELECT NULL LIMIT 0")
-        return connection.execute(sql, (retry, limit))
+    def execute(_expr: str) -> Any:
+        nonlocal calls
+        calls += 1
+        expr = first if calls == 1 else retry
+        if not expr or not budget.take():
+            return _NO_ROWS
+        return connection.execute(_MATCH_SQL, (expr, limit))
 
     try:
         cursor = run_fts_match(first, execute)
     except sqlite3.Error as exc:
         raise ProviderUnavailable("fts_query") from exc
+    rejected = calls > 1 or cursor is None
     if cursor is None:
-        return []
-    return [str(row[0]) for row in cursor.fetchall() if row[0]]
+        return [], rejected
+    return [str(row[0]) for row in cursor.fetchall() if row[0]], rejected
 
 
 def _and_then_or(connection: sqlite3.Connection, query: str, limit: int) -> list[str]:
@@ -320,24 +368,47 @@ def _and_then_or(connection: sqlite3.Connection, query: str, limit: int) -> list
     a query that ran before the punctuation fix runs exactly as before), apart
     from the symbol-only cap exception in ``_query_terms``. Only
     when SQLite rejects that expression is the guarded list used instead.
+
+    The whole call shares one two-statement budget. A valid query runs AND
+    and, if that is empty, OR: two statements, as on the baseline. When
+    SQLite rejects the AND, the guarded retry spends the second statement, so
+    OR is not executed and the result so far is returned. With fewer than two
+    guarded terms there is no OR left to try. OR on the guarded terms runs
+    only when the rejected AND sent no retry and a statement is left.
     """
 
     primary = _quoted(_query_terms(query))
     if not primary:
         return []
     guarded = _quoted(_guarded_terms(query))
-    found = _exec_terms(connection, primary, guarded, " AND ", limit)
+    budget = _MatchBudget()
+    found, rejected = _exec_terms(connection, primary, guarded, " AND ", limit, budget)
     if found or len(primary) == 1:
         return found
-    return _exec_terms(connection, primary, guarded, " OR ", limit)
+    if rejected:
+        # The primary terms are known to be rejected: OR uses the guarded list.
+        if len(guarded) < 2:
+            return found
+        return _exec_terms(connection, guarded, (), " OR ", limit, budget)[0]
+    return _exec_terms(connection, primary, guarded, " OR ", limit, budget)[0]
 
 
-def search_memory_fts(connection: sqlite3.Connection, query: str, limit: int) -> list[str]:
-    """Match ``query`` as written. A syntax error is sanitized once inside ``_exec``."""
+def search_memory_fts(
+    connection: sqlite3.Connection,
+    query: str,
+    limit: int,
+    *,
+    budget: _MatchBudget | None = None,
+) -> list[str]:
+    """Match ``query`` as written. A syntax error is sanitized once inside ``_exec``.
+
+    ``budget`` lets several calls for one provider query share one
+    two-statement budget; without it the call has its own.
+    """
 
     if not isinstance(query, str) or not query:
         return []
-    return _exec_memory_fts(connection, query, limit)
+    return _exec_memory_fts(connection, query, limit, budget)
 
 
 class SimpleFtsProvider:
@@ -425,11 +496,15 @@ class SimpleFtsProvider:
                 else []
             )
         else:
+            # One budget for the attempt and the compatibility retry together.
+            # A retry with no statement left would execute nothing, so the
+            # first error stands (status ``unavailable``, as before).
+            statements = _MatchBudget()
             try:
-                ids = search_memory_fts(self.connection, prepared, limit)
+                ids = search_memory_fts(self.connection, prepared, limit, budget=statements)
             except ProviderUnavailable:
-                if reason and not _has_cjk(query):
-                    ids = search_memory_fts(self.connection, query, limit)
+                if reason and not _has_cjk(query) and statements.remaining > 0:
+                    ids = search_memory_fts(self.connection, query, limit, budget=statements)
                 else:
                     raise
         return [
