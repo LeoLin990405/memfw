@@ -10,6 +10,7 @@ from __future__ import annotations
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field, replace
 from datetime import UTC, date, datetime
+from importlib import import_module
 from typing import Final, Literal
 
 #: Privacy classes, from least to most restricted.
@@ -70,7 +71,7 @@ def parse_clearance(value: str | Iterable[str] | None) -> frozenset[str]:
     return frozenset(cleaned)
 
 
-def classify_privacy(raw: str | None) -> PrivacyClass:
+def _legacy_classify_privacy(raw: str | None) -> PrivacyClass:
     """Map a raw privacy value to a class (§3.8). Anything unrecognised is ``unknown``."""
 
     if raw is None:
@@ -81,6 +82,8 @@ def classify_privacy(raw: str | None) -> PrivacyClass:
     if value == "local-private":
         return "local-private"
     return "unknown"
+
+classify_privacy = _legacy_classify_privacy
 
 
 @dataclass(frozen=True, slots=True)
@@ -295,7 +298,7 @@ def _as_datetime(value: TemporalValue) -> datetime | None:
     return parsed
 
 
-def evaluate(meta: MemoryMeta | None, policy: FilterPolicy, *, now: datetime) -> Verdict:
+def _legacy_evaluate(meta: MemoryMeta | None, policy: FilterPolicy, *, now: datetime) -> Verdict:
     """Apply §5.4 to one memory. ``None`` metadata always fails closed."""
 
     if meta is None:
@@ -342,6 +345,101 @@ def evaluate(meta: MemoryMeta | None, policy: FilterPolicy, *, now: datetime) ->
         labels.append("anchor")
     return Verdict(None, tuple(labels), weight, mismatch)
 
+evaluate = _legacy_evaluate
+
+
+def catalog_evaluate(
+    meta: MemoryMeta | None,
+    policy: FilterPolicy,
+    *,
+    now: datetime,
+    tombstone: object = None,
+) -> Verdict:
+    """Evaluate one memory through catalog-v1, preserving the recall ``Verdict``.
+
+    This is the opt-in adapter for the coordinator's final admission check;
+    :func:`evaluate` remains the default and is intentionally unchanged.  The
+    contract owns rule ordering, labels and weight.  ``privacy_mismatch`` is a
+    recall-only metric, so it is derived here with exactly the legacy rule:
+    tenant and pre-recall rejections have no mismatch, and compat does not
+    inspect privacy at all.
+    """
+
+    if meta is None:
+        return Verdict("missing_meta")
+
+    # Imported only when the opt-in adapter is called.  The standalone recall
+    # package and the default runtime therefore keep their old dependencies.
+    admission = import_module("memfw_catalog_contract.admission")
+    models = import_module("memfw_catalog_contract.models")
+    AdmissionProfile = admission.AdmissionProfile
+    admit = admission.admit
+    ObjectRecord = models.ObjectRecord
+
+    try:
+        record = ObjectRecord(
+            ref=f"mem:{meta.memory_id}",
+            kind="memory",
+            tenant=meta.tenant,
+            source=meta.source,
+            privacy=meta.privacy,
+            sensitivity_private=meta.sensitivity_private,
+            sensitivity_class=meta.sensitivity_class,
+            status=meta.status,
+            lifecycle=meta.lifecycle,
+            superseded_by=meta.superseded_by,
+            valid_from=meta.valid_from,
+            valid_to=meta.valid_to,
+            valid_until=meta.valid_until,
+            created_at=meta.created_at,
+            tier=meta.tier,
+            is_stub=meta.is_stub,
+            layer=meta.layer,
+            version=meta.version,
+            lifecycle_join=meta.lifecycle_join,
+            meta_valid_to=meta.meta_valid_to,
+            tombstone=tombstone,
+        )
+    except (TypeError, ValueError, UnicodeError, OverflowError):
+        return Verdict("missing_meta")
+
+    profile = AdmissionProfile(
+        name="compat" if policy.temporal_mode == "index" else "strict",
+        tenant=policy.tenant,
+        clearance=policy.privacy_clearance,
+        allowed_sources=policy.allowed_sources,
+        source=policy.source,
+        as_of=policy.as_of,
+        now=now,
+        include_history=policy.include_history,
+        include_retired=policy.include_retired,
+        excluded_statuses=policy.excluded_statuses,
+        drop_archived=policy.drop_archived,
+        check_privacy=policy.check_privacy,
+        check_status=policy.check_status,
+        temporal_mode=policy.temporal_mode,
+        disputed_weight=policy.disputed_weight,
+        status_weights=policy.status_weights,
+    )
+    verdict = admit(record, profile)
+    mismatch = False
+    if (
+        policy.check_privacy
+        and verdict.reason not in {"tombstone", "change_event", "kind", "tenant"}
+        and isinstance(meta.tenant, str)
+        and meta.tenant == policy.tenant
+    ):
+        _privacy, mismatch = meta.privacy_class()
+    if verdict.reason is None:
+        # searchable-memory-v1 scope: the record above is built as kind="memory"
+        # without tags, so admit() never sees change events; apply the mode here,
+        # after every other rule, exactly where the legacy evaluate applies it.
+        if policy.change_event_mode == "exclude" and meta.is_change_event:
+            return Verdict("change_event", privacy_mismatch=mismatch)
+        if policy.change_event_mode == "only" and not meta.is_change_event:
+            return Verdict("not_change_event", privacy_mismatch=mismatch)
+    return Verdict(verdict.reason, verdict.labels, verdict.weight, mismatch)
+
 
 def _lenient(value: TemporalValue) -> datetime | None:
     try:
@@ -379,7 +477,7 @@ def _index_temporal(meta: MemoryMeta, policy: FilterPolicy) -> str | None:
     return None
 
 
-def _strict_lifecycle(
+def _legacy__strict_lifecycle(
     meta: MemoryMeta, policy: FilterPolicy, now: datetime, labels: list[str]
 ) -> str | None:
     """§5.4: lifecycle, supersession and validity. Unparsable dates fail closed.
@@ -433,6 +531,8 @@ def _strict_lifecycle(
         labels.append("expired")
     return None
 
+_strict_lifecycle = _legacy__strict_lifecycle
+
 
 #: MM0 privacy levels (``memfw.ports.privacy.PRIVACY_LEVELS``) → recall classes.
 #: Anything else is ``unknown`` and never admitted.
@@ -479,6 +579,7 @@ __all__ = [
     "MemoryMeta",
     "PrivacyClass",
     "Verdict",
+    "catalog_evaluate",
     "classify_privacy",
     "evaluate",
     "parse_clearance",

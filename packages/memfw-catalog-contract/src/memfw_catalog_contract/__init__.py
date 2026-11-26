@@ -9,7 +9,12 @@ from .admission import (
     is_change_event,
     normalize_privacy,
 )
-from .fingerprints import authority_content_head, check_embedder, embedder_fingerprint
+from .fingerprints import (
+    authority_content_head,
+    authority_content_head_from_hashes,
+    check_embedder,
+    embedder_fingerprint,
+)
 from .models import Link, ObjectRecord, ProjectionRecord, Tombstone
 from .refs import (
     ObjectRef,
@@ -39,6 +44,7 @@ __all__ = [
     "Verdict",
     "admit",
     "authority_content_head",
+    "authority_content_head_from_hashes",
     "check_embedder",
     "classify_privacy",
     "embedder_fingerprint",

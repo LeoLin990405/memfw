@@ -353,7 +353,9 @@ def _looks_like_id_or_path(text: str) -> bool:
     return bool(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}", text))
 
 
-def _row_visible(row: dict[str, Any], *, include_history: bool, as_of: datetime | None) -> bool:
+def _legacy__row_visible(
+    row: dict[str, Any], *, include_history: bool, as_of: datetime | None
+) -> bool:
     if include_history:
         return True
     if as_of is not None:
@@ -364,6 +366,9 @@ def _row_visible(row: dict[str, Any], *, include_history: bool, as_of: datetime 
         return end is None or end > as_of
     # A superseded memory is history even when no valid_to was written.
     return bool(row["valid_to"] == "" and row["superseded_by"] == "")
+
+
+_row_visible = _legacy__row_visible
 
 
 def _parse_instant(value: str) -> datetime | None:

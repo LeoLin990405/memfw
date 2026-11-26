@@ -192,7 +192,7 @@ class RebuildResult:
         return {"edges": self.edges, "version": self.version}
 
 
-def edge_visible(edge: Edge, scope: EdgeScope) -> bool:
+def _legacy_edge_visible(edge: Edge, scope: EdgeScope) -> bool:
     """Whether ``scope`` may see ``edge`` (see the module docstring). The one rule."""
 
     for tenant in (edge.source_tenant, edge.target_tenant):
@@ -202,6 +202,9 @@ def edge_visible(edge: Edge, scope: EdgeScope) -> bool:
         if level is not None and not admits(scope.clearance, level):
             return False
     return True
+
+
+edge_visible = _legacy_edge_visible
 
 
 def checked_edges(edges: Iterable[object]) -> list[Edge]:

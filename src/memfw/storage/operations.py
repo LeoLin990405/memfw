@@ -47,6 +47,18 @@ from ..storage.transactions import _serialized
 _LOG = logging.getLogger(__name__)
 
 
+def _admission_event_details(document: MemoryDocument) -> dict[str, Any]:
+    """Capture only the scalar metadata needed for catalog admission replay."""
+
+    return {
+        "admission_snapshot": 1,
+        "privacy": document.privacy or "",
+        "lifecycle": getattr(document, "lifecycle", None) or "",
+        "superseded_by": document.superseded_by or "",
+        "valid_to": document.valid_to.isoformat() if document.valid_to is not None else "",
+    }
+
+
 class MemoryOperationsMixin:
     @_serialized
     def add_many(self: RepositoryHost, /, documents: list[dict[str, Any]]) -> list[MemoryDocument]:
@@ -492,7 +504,9 @@ class MemoryOperationsMixin:
             kind = EventKind.ANCHOR_SET
         else:
             kind = EventKind.UPDATE
-        event_details: dict[str, Any] = {}
+        event_details: dict[str, Any] = (
+            _admission_event_details(new_doc) if kind == EventKind.UPDATE else {}
+        )
         if agent_id:
             event_details.update({"agent_id": agent_id, "signature": signature})
         if proposal_id:
@@ -1285,7 +1299,7 @@ class MemoryOperationsMixin:
             if actual_hash == expected_hash:
                 continue
             try:
-                self.parse(raw.decode("utf-8"), expected_id=memory_id)
+                document = self.parse(raw.decode("utf-8"), expected_id=memory_id)
             except (UnicodeDecodeError, IntegrityError) as exc:
                 quarantine.mkdir(exist_ok=True)
                 target = quarantine / f"{memory_id}-{actual_hash}.md"
@@ -1315,6 +1329,7 @@ class MemoryOperationsMixin:
                 actor="mechanism",
                 before_hash=expected_hash,
                 after_hash=actual_hash,
+                details=_admission_event_details(document),
             )
             self._prune_history(memory_id)
             issues.append(
@@ -1333,7 +1348,7 @@ class MemoryOperationsMixin:
                 self._check_id(path.stem)
                 raw = path.read_bytes()
                 markdown = raw.decode("utf-8")
-                self.parse(markdown, expected_id=path.stem)
+                document = self.parse(markdown, expected_id=path.stem)
             except (IntegrityError, UnicodeDecodeError) as exc:
                 raw = path.read_bytes()
                 actual_hash = hashlib.sha256(raw).hexdigest()
@@ -1358,7 +1373,11 @@ class MemoryOperationsMixin:
                 continue
             actual_hash = self._write_version(path.stem, markdown)
             self._append_event(
-                EventKind.EXTERNAL_EDIT, path.stem, actor="mechanism", after_hash=actual_hash
+                EventKind.EXTERNAL_EDIT,
+                path.stem,
+                actor="mechanism",
+                after_hash=actual_hash,
+                details=_admission_event_details(document),
             )
             issues.append(
                 {

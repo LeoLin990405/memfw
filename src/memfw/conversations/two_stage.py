@@ -432,10 +432,12 @@ class _Search:
 
     # -- visibility and filters, applied to every candidate before ranking ----------
 
-    def _visible(self, app: str) -> bool:
+    def _legacy__visible(self, app: str) -> bool:
         if app in self.exclude or (self.include is not None and app not in self.include):
             return False
         return self.share.policy.allowed(self.share.caller, app)
+
+    _visible = _legacy__visible
 
     def _info(self, key: tuple[str, str]) -> SessionInfo | None:
         if key not in self.infos:

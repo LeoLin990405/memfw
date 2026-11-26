@@ -177,7 +177,7 @@ class AttachmentRecord:
             _iso(self.captured_at)
 
     @property
-    def privacy_level(self) -> PrivacyLevel:
+    def _legacy_privacy_level(self) -> PrivacyLevel:
         """The level readers act on (strictest of field, tags and ``sensitivity``)."""
 
         metadata: dict[str, Any] = {"tags": list(self.tags)}
@@ -186,6 +186,8 @@ class AttachmentRecord:
         if self.sensitivity is not None:
             metadata[SENSITIVITY_KEY] = self.sensitivity
         return metadata_level(metadata, legacy=DEFAULT_ATTACHMENT_PRIVACY)
+
+    privacy_level = _legacy_privacy_level
 
     def frontmatter(self) -> dict[str, Any]:
         """The frontmatter mapping in its written key order (optional keys only when set)."""

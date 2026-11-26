@@ -49,12 +49,15 @@ import json
 import math
 import os
 import re
+import sqlite3
 import stat
 import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from importlib import import_module
 from pathlib import Path
 from typing import Any
 
@@ -555,6 +558,59 @@ class _ManifestCache:
             return self._view, self._error
 
 
+@dataclass(frozen=True)
+class _CatalogAdmission:
+    """One search's contract, active-tombstone snapshot and recall profile."""
+
+    contract: Any
+    tombstones: Mapping[str, Any]
+    profile: Any
+
+
+def _catalog_tombstones(contract: Any) -> dict[str, Any]:
+    """Load the newest active marker per ref without creating or writing the catalog."""
+
+    database = os.environ.get("MEMFW_CATALOG_DB")
+    if not database:
+        return {}
+    uri = Path(database).expanduser().resolve().as_uri() + "?mode=ro"
+    try:
+        connection = sqlite3.connect(uri, uri=True, timeout=5)
+        try:
+            connection.execute("PRAGMA query_only=ON")
+            rows = connection.execute("SELECT ref, reason, time FROM tombstones").fetchall()
+        finally:
+            connection.close()
+    except (OSError, sqlite3.Error) as exc:
+        raise ValueError("cannot read catalog tombstones") from exc
+
+    latest: dict[str, Any] = {}
+    for ref, reason, stamp in rows:
+        marker = contract.Tombstone(ref=ref, reason=reason, time=stamp)
+        key = str(marker.ref)
+        previous = latest.get(key)
+        if previous is None or marker.time >= previous.time:
+            latest[key] = marker
+    return latest
+
+
+def _catalog_admission(tenant: str) -> _CatalogAdmission:
+    """Build the opt-in admission view; the legacy path never imports the contract."""
+
+    contract = import_module("memfw_catalog_contract")
+
+    profile = contract.AdmissionProfile(
+        name="compat",
+        tenant=tenant,
+        clearance=frozenset({"none"}),
+        check_privacy=False,
+        check_status=False,
+        drop_archived=False,
+        temporal_mode="index",
+    )
+    return _CatalogAdmission(contract, _catalog_tombstones(contract), profile)
+
+
 class QmdMemoryProvider(_QmdProvider):
     """``qmd``: memfw memory projections in QMD → ``memory_id`` candidates."""
 
@@ -573,6 +629,9 @@ class QmdMemoryProvider(_QmdProvider):
         self._manifest = _ManifestCache(settings.manifest)
         self._clock = clock
         self._view: _ManifestView | None = None
+        self._catalog: ContextVar[_CatalogAdmission | None] = ContextVar(
+            "qmd_catalog_admission", default=None
+        )
 
     def _current(self) -> tuple[_ManifestView | None, str]:
         view, error = self._manifest.get()
@@ -599,6 +658,38 @@ class QmdMemoryProvider(_QmdProvider):
         self.projection_version = view.tree if _version_ok(view.tree) else ""
         return Availability.ok()
 
+    def search(
+        self,
+        query: str,
+        *,
+        limit: int,
+        budget: RecallBudget,
+        tenant: str,
+        as_of: datetime | None,
+    ) -> Sequence[Candidate]:
+        """Apply the same active-tombstone snapshot to every row in this search."""
+
+        catalog = None
+        if os.environ.get("MEMFW_CATALOG_ADMIT_QMD") == "1" and query.strip() and limit >= 1:
+            try:
+                catalog = _catalog_admission(tenant)
+            except (
+                ImportError,
+                OSError,
+                RuntimeError,
+                TypeError,
+                ValueError,
+                UnicodeError,
+                OverflowError,
+                sqlite3.Error,
+            ):
+                raise ProviderUnavailable("catalog_admission_unavailable") from None
+        token = self._catalog.set(catalog)
+        try:
+            return super().search(query, limit=limit, budget=budget, tenant=tenant, as_of=as_of)
+        finally:
+            self._catalog.reset(token)
+
     def _map(self, row: _Row, *, tenant: str) -> tuple[str, str] | None:
         view = self._view
         if view is None:
@@ -613,6 +704,21 @@ class QmdMemoryProvider(_QmdProvider):
             return None
         if entry.valid_until is not None and entry.valid_until <= self._clock():
             return None  # expired, or an unparsable valid_until
+        catalog = self._catalog.get()
+        if catalog is not None:
+            try:
+                obj = catalog.contract.ObjectRecord(
+                    ref=f"mem:{entry.memory_id}",
+                    kind="memory",
+                    tenant=entry.tenant,
+                    privacy=entry.privacy_class,
+                    tombstone=catalog.tombstones.get(f"mem:{entry.memory_id}"),
+                )
+                verdict = catalog.contract.admit(obj, catalog.profile)
+            except (TypeError, ValueError, UnicodeError, OverflowError):
+                return None
+            if not verdict.kept:
+                return None
         return entry.memory_id, "memory_id"
 
 
@@ -733,7 +839,7 @@ def _privacy_view(mapping: dict[str, Any] | None) -> list[Any] | None:
     return [mapping.get(key) for key in _PRIVACY_KEYS]
 
 
-def forced_privacy(*values: Any) -> Any:
+def _legacy_forced_privacy(*values: Any) -> Any:
     """The ``privacy`` an ambiguous close is read with: never looser than any reading.
 
     ``local-private``, unless one of ``values`` (the ``privacy`` of each
@@ -747,6 +853,9 @@ def forced_privacy(*values: Any) -> Any:
         if not isinstance(value, str) or value.strip().lower() not in _KNOWN_LEVELS:
             return value
     return "local-private"
+
+
+forced_privacy = _legacy_forced_privacy
 
 
 def frontmatter_close(lines: Sequence[str]) -> tuple[int | None, bool]:

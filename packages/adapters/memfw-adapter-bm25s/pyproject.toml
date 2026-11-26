@@ -20,6 +20,7 @@ license = "Apache-2.0"
 license-files = ["LICENSE", "NOTICE"]
 dependencies = [
     "memfw-ports==0.4.0",
+    "memfw-catalog-contract==0.1.0",
     # The ranker (MIT). Pinned: the on-disk index format is bm25s's own.
     "bm25s==0.3.16",
     # bm25s's only runtime dependency; pinned to the versions uv.lock resolves.

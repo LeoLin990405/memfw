@@ -26,6 +26,7 @@ from memfw_catalog_contract import (
     AdmissionProfile,
     ObjectRecord,
     ProjectionRecord,
+    Tombstone,
     admit,
     authority_content_head,
     is_change_event,
@@ -193,7 +194,7 @@ class _Link:
 @dataclass(slots=True)
 class _OldState:
     objects: dict[str, sqlite3.Row]
-    tombstones: dict[str, tuple[str, str]]
+    tombstones: set[tuple[str, str, str]]
     projections: list[sqlite3.Row]
     generation: int
     legacy_ids: dict[str, str]
@@ -562,8 +563,9 @@ class CatalogBuilder:
                     if link.relation not in relations:
                         raise CatalogError("unknown_relation")
                 self._check_legacy_conflicts(legacy_ids, old.legacy_ids)
+                meta_items_sha256 = self._meta_items_sha256(meta_index)
                 head = authority_content_head(
-                    sorted(files, key=lambda item: item[0]), self._meta_items_sha256(meta_index)
+                    sorted(files, key=lambda item: item[0]), meta_items_sha256
                 )
                 inserted = sum(
                     ref not in old.objects
@@ -585,6 +587,7 @@ class CatalogBuilder:
                     old=old,
                     generation=generation,
                     authority_head=head,
+                    memory_meta_items_sha256=meta_items_sha256 or "unavailable",
                 )
                 self._validate_snapshot()
                 os.replace(temporary, destination)
@@ -603,7 +606,7 @@ class CatalogBuilder:
         )
 
     def _read_old(self, database: Path) -> _OldState:
-        empty = _OldState({}, {}, [], 0, {}, {})
+        empty = _OldState({}, set(), [], 0, {}, {})
         if not database.exists():
             return empty
         connection = _readonly_connection(database)
@@ -623,7 +626,7 @@ class CatalogBuilder:
                 )
             }
             tombstones = {
-                str(row["ref"]): (str(row["reason"]), str(row["time"]))
+                (str(row["ref"]), str(row["reason"]), str(row["time"]))
                 for row in connection.execute("SELECT ref, reason, time FROM tombstones")
             }
             projections = list(
@@ -1379,12 +1382,25 @@ class CatalogBuilder:
         ordered = sorted(items, key=lambda item: (item["path"], _canonical_json(item)))
         return hashlib.sha256(_canonical_json(ordered).encode("utf-8")).hexdigest()
 
-    def _event_tombstones(self, objects: dict[str, _Object]) -> dict[str, tuple[str, str]]:
+    def _event_tombstones(self, old: _OldState) -> set[tuple[str, str, str]]:
+        tombstones = set(old.tombstones)
+        markers: list[tuple[Tombstone, str, bool]] = []
+        for ref, reason, stamp in sorted(tombstones):
+            markers.append((Tombstone(ref=ref, reason=reason, time=stamp), stamp, False))
+
         path = self.root / "events.jsonl"
         if not path.exists():
-            return {}
+            return tombstones
         raw, _mtime = self._read(path)
-        tombstones: dict[str, tuple[str, str]] = {}
+        privacy_profile = AdmissionProfile(
+            name="projection",
+            stage="build",
+            kind_set=_PROJECTION_KINDS,
+            exclude_stubbed=False,
+            exclude_tiers=(),
+            exclude_lifecycle=(),
+            skip_privacy=frozenset({"local-private", "unknown"}),
+        )
         for line in raw.decode("utf-8").splitlines():
             if not line.strip():
                 continue
@@ -1396,12 +1412,92 @@ class CatalogBuilder:
                 raise CatalogError("invalid_event_log")
             kind = event.get("kind")
             ref = _normalize_ref(event.get("memory_id"), bare_memory=True)
+            stamp = str(event.get("timestamp") or "1970-01-01T00:00:00Z")
             if kind in {"delete", "external_delete", "forget"}:
-                stamp = str(event.get("timestamp") or "1970-01-01T00:00:00Z")
-                tombstones[ref] = ("deleted", stamp)
-            elif kind in {"create", "update", "external_edit", "memory_restore"}:
-                tombstones.pop(ref, None)
-        return {ref: value for ref, value in tombstones.items() if ref not in objects}
+                markers.append((Tombstone(ref=ref, reason="deleted", time=stamp), stamp, False))
+            elif kind == "supersede":
+                markers.append((Tombstone(ref=ref, reason="retired", time=stamp), stamp, False))
+            elif kind in {"update", "external_edit"}:
+                details = event.get("details")
+                after_hash = event.get("after_hash")
+                required = ("privacy", "lifecycle", "superseded_by", "valid_to")
+                if (
+                    not isinstance(details, dict)
+                    or type(details.get("admission_snapshot")) is not int
+                    or details.get("admission_snapshot") != 1
+                    or any(not isinstance(details.get(field), str) for field in required)
+                    or not isinstance(after_hash, str)
+                    or re.fullmatch(r"[0-9a-f]{64}", after_hash) is None
+                ):
+                    continue
+                parsed = parse_object_ref(ref)
+                assert parsed is not None
+                event_time = Tombstone(ref=ref, reason="snapshot", time=stamp).time
+                resolve_profile = AdmissionProfile(
+                    name="projection",
+                    stage="resolve",
+                    kind_set=_PROJECTION_KINDS,
+                    now=event_time,
+                )
+                privacy_record = ObjectRecord(
+                    ref=ref,
+                    kind=parsed.kind,
+                    content_hash=after_hash,
+                    privacy=details["privacy"],
+                    join_status="ok",
+                )
+                lifecycle_record = ObjectRecord(
+                    ref=ref,
+                    kind=parsed.kind,
+                    content_hash=after_hash,
+                    privacy="public",
+                    lifecycle=details["lifecycle"] or "active",
+                    superseded_by=details["superseded_by"],
+                    valid_to="",
+                    join_status="ok",
+                )
+                expiry_record = ObjectRecord(
+                    ref=ref,
+                    kind=parsed.kind,
+                    content_hash=after_hash,
+                    privacy="public",
+                    lifecycle="active",
+                    superseded_by="",
+                    valid_to=details["valid_to"],
+                    join_status="ok",
+                )
+                verdicts = (
+                    admit(privacy_record, privacy_profile),
+                    admit(lifecycle_record, resolve_profile),
+                    admit(expiry_record, resolve_profile),
+                )
+                reasons = {
+                    verdict.reason.removeprefix("filtered_")
+                    for verdict in verdicts
+                    if verdict.reason is not None
+                }
+                if reasons:
+                    for reason in sorted(reasons):
+                        markers.append(
+                            (Tombstone(ref=ref, reason=reason, time=stamp), stamp, False)
+                        )
+                else:
+                    markers.append((Tombstone(ref=ref, reason="restored", time=stamp), stamp, True))
+            elif kind in {"create", "memory_restore"}:
+                markers.append((Tombstone(ref=ref, reason="restored", time=stamp), stamp, True))
+
+        # Fold by event time, not log order. Restores win ties and clear all older history.
+        tombstones.clear()
+        for marker, stamp, restored in sorted(
+            markers,
+            key=lambda item: (item[0].time, item[2], str(item[0].ref), item[0].reason, item[1]),
+        ):
+            ref = str(marker.ref)
+            if restored:
+                tombstones = {row for row in tombstones if row[0] != ref}
+            else:
+                tombstones.add((ref, marker.reason, stamp))
+        return tombstones
 
     def _admission_counts(self, objects: dict[str, _Object]) -> dict[str, object]:
         admitted = 0
@@ -1439,6 +1535,7 @@ class CatalogBuilder:
         old: _OldState,
         generation: int,
         authority_head: str,
+        memory_meta_items_sha256: str,
     ) -> None:
         self._remove_temporary(temporary)
         flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY
@@ -1513,12 +1610,11 @@ class CatalogBuilder:
                 sorted(legacy_ids.items()),
             )
 
-            # Absence alone is not an L0 deletion event; only replayable events
-            # create tombstones, so a fresh rebuild has identical output.
-            tombstones = self._event_tombstones(objects)
+            # Preserve producer history and replay lifecycle events over it.
+            tombstones = self._event_tombstones(old)
             connection.executemany(
                 "INSERT INTO tombstones(ref, reason, time) VALUES (?, ?, ?)",
-                [(ref, reason, stamp) for ref, (reason, stamp) in sorted(tombstones.items())],
+                sorted(tombstones),
             )
 
             for row in old.projections:
@@ -1550,10 +1646,13 @@ class CatalogBuilder:
                     _canonical_json(counts),
                 ),
             )
-            connection.execute(
-                "INSERT INTO meta(key, value) VALUES ('authority_head', ?) "
+            connection.executemany(
+                "INSERT INTO meta(key, value) VALUES (?, ?) "
                 "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                (authority_head,),
+                [
+                    ("authority_head", authority_head),
+                    ("memory_meta_items_sha256", memory_meta_items_sha256),
+                ],
             )
             _validate_accounting(connection, len(objects))
             connection.commit()

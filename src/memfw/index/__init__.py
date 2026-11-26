@@ -228,6 +228,65 @@ def _insert_documents(
     return count
 
 
+def _load_rebuild_tombstones() -> dict[str, Any] | None:
+    """Load one active-tombstone snapshot for an opted-in rebuild, or fail closed."""
+
+    database = os.environ.get("MEMFW_CATALOG_DB")
+    if os.environ.get("MEMFW_CATALOG_ADMIT_FTS") != "1" or not database:
+        return None
+    from ..core.catalog_admit import active_tombstones
+
+    try:
+        return active_tombstones(database)
+    except (ImportError, OSError, sqlite3.Error, TypeError, ValueError, UnicodeError) as exc:
+        raise RuntimeError(f"catalog tombstones unreadable: {database}: {exc}") from exc
+
+
+def _fts_projection_registration(
+    repository: Repository,
+    *,
+    admitted: int,
+    skipped: dict[str, int],
+    tokenizer: str,
+    validate: bool,
+) -> tuple[Path, dict[str, Any]] | None:
+    if not os.environ.get("MEMFW_CATALOG_DB"):
+        return None
+    from memfw_catalog.registration import configured_catalog_database, validate_projection_counts
+
+    database = configured_catalog_database()
+    if database is None:
+        return None
+    counts = {"admitted": admitted, "skipped": skipped}
+    from ..core.catalog_admit import vault_content_head
+
+    authority_head = vault_content_head(repository.root)
+    if validate:
+        validate_projection_counts(
+            database,
+            kind_set=("memory", "event"),
+            counts=counts,
+            authority_head=authority_head,
+        )
+    return database, {
+        "name": "fts",
+        "kind_set": ("memory", "event"),
+        "authority_head": authority_head,
+        "embedder_fingerprint": tokenizer,
+        "counts": counts,
+        "status": "ok",
+    }
+
+
+def _record_fts_projection(registration: tuple[Path, dict[str, Any]] | None) -> None:
+    if registration is None:
+        return
+    from memfw_catalog.registration import record_projection
+
+    database, arguments = registration
+    record_projection(database, **arguments)
+
+
 class MemoryIndex:
     """Search projection. All writes happen in ``rebuild``; ``search`` is read-only."""
 
@@ -266,6 +325,7 @@ class MemoryIndex:
     def rebuild(self, repository: Repository) -> int:
         """Build a complete replacement under the Repository's shared file lock."""
 
+        tombstones = _load_rebuild_tombstones()
         temporary = self.path.with_name(self.path.name + ".tmp")
 
         # Share the vault lock with Repository mutations. list() is read-only and the
@@ -274,6 +334,11 @@ class MemoryIndex:
             self.path.parent.mkdir(parents=True, exist_ok=True)
             temporary.unlink(missing_ok=True)
             documents = repository.list()
+            tombstoned = (
+                sum(f"mem:{document.id}" in tombstones for document in documents)
+                if tombstones is not None
+                else 0
+            )
             memory_documents = 0
             change_event_documents = 0
             for document in documents:
@@ -301,6 +366,13 @@ class MemoryIndex:
                 connection.commit()
                 connection.close()
                 connection = None
+                registration = _fts_projection_registration(
+                    repository,
+                    admitted=count - tombstoned,
+                    skipped={"tombstone": tombstoned} if tombstoned else {},
+                    tokenizer=tokenizer,
+                    validate=True,
+                )
 
                 _verify_searchable_accounting(
                     memory_documents=memory_documents,
@@ -322,6 +394,7 @@ class MemoryIndex:
                 except OSError:
                     # Some filesystems do not support syncing directory handles.
                     pass
+                _record_fts_projection(registration)
                 self.last_build_report = {
                     "skipped": {"change_event": 0},
                     "indexed_documents": count,

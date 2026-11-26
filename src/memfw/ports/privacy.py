@@ -86,7 +86,7 @@ def imported_value(raw: Any) -> str | None:
     return LEGACY_PRIVACY_FALLBACK if level == "unknown" else level
 
 
-def privacy_value(raw: Any) -> str | None:
+def _legacy_privacy_value(raw: Any) -> str | None:
     """A write-side ``privacy`` value in canonical form, or ``None`` when absent.
 
     Accepts the three levels in any case and surrounding space. Raises
@@ -100,6 +100,9 @@ def privacy_value(raw: Any) -> str | None:
         if value in PRIVACY_LEVELS:
             return value
     raise ValueError("privacy must be one of: " + ", ".join(PRIVACY_LEVELS))
+
+
+privacy_value = _legacy_privacy_value
 
 
 def field_level(raw: Any) -> PrivacyLevel:

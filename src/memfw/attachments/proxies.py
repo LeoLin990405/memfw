@@ -192,10 +192,12 @@ class ProxyRecord:
             check_locator(segment.locator, medium=self.medium, dimensions=self.source)
 
     @property
-    def privacy_level(self) -> PrivacyLevel:
+    def _legacy_privacy_level(self) -> PrivacyLevel:
         """The proxy's own level (a missing field reads ``local-private``)."""
 
         return field_level(self.privacy if self.privacy is not None else DEFAULT_PROXY_PRIVACY)
+
+    privacy_level = _legacy_privacy_level
 
     def effective_level(self, attachment: AttachmentRecord | None) -> PrivacyLevel:
         """Strictest of the proxy's and its attachment's level (no attachment: ``unknown``)."""

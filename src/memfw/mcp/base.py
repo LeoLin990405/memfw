@@ -121,7 +121,9 @@ class GatewayBase:
         """
         return self.runtime.open_repository()
 
-    def _visible(self, document: Any) -> bool:
+    def _legacy__visible(self, document: Any) -> bool:
         """In the bound tenant and, when ``MEMFW_ALLOWED_SOURCES`` is set, an allowed source."""
 
         return self.runtime.visible(document)
+
+    _visible = _legacy__visible

@@ -163,7 +163,7 @@ def parse_clearance(value: str | Iterable[str] | None) -> frozenset[str]:
     return frozenset(cleaned)
 
 
-def privacy_level(
+def _legacy_privacy_level(
     document: MemoryDocument, memory: MemoryFile, legacy: str = LEGACY_PRIVACY_FALLBACK
 ) -> str:
     """``public``, ``shared``, ``local-private`` or ``unknown`` (strictest reading wins).
@@ -181,8 +181,10 @@ def privacy_level(
         level = strictest_level([level, file_class])
     return level
 
+privacy_level = _legacy_privacy_level
 
-def vault_legacy_privacy(root: Path) -> str:
+
+def _legacy_vault_legacy_privacy(root: Path) -> str:
     """``legacy_privacy_default`` of the vault at ``root``; unreadable → ``local-private``."""
 
     try:
@@ -190,6 +192,8 @@ def vault_legacy_privacy(root: Path) -> str:
     except (OSError, UnicodeDecodeError, yaml.YAMLError):
         config = None
     return legacy_default_from_config(config)
+
+vault_legacy_privacy = _legacy_vault_legacy_privacy
 
 
 def safe_name(raw: str) -> str:
@@ -235,6 +239,53 @@ class _Entry:
     supersedes: list[str] = field(default_factory=list)
 
 
+def _obsidian_projection_registration(
+    root: Path,
+    *,
+    projected: int,
+    skipped: Mapping[str, int],
+    fingerprint: str,
+    validate: bool,
+) -> tuple[Path, dict[str, Any]] | None:
+    """Prepare opt-in registration and preflight accounting for Obsidian."""
+
+    if not os.environ.get("MEMFW_CATALOG_DB"):
+        return None
+    from memfw_catalog.registration import configured_catalog_database, validate_projection_counts
+
+    database = configured_catalog_database()
+    if database is None:
+        return None
+    from ..core.catalog_admit import vault_content_head
+
+    counts: dict[str, Any] = {"admitted": projected, "skipped": dict(skipped)}
+    authority_head = vault_content_head(root)
+    if validate:
+        validate_projection_counts(
+            database,
+            kind_set=("memory", "event"),
+            counts=counts,
+            authority_head=authority_head,
+        )
+    return database, {
+        "name": "obsidian",
+        "kind_set": ("memory", "event"),
+        "authority_head": authority_head,
+        "embedder_fingerprint": fingerprint,
+        "counts": counts,
+        "status": "ok",
+    }
+
+
+def _record_obsidian_projection(registration: tuple[Path, dict[str, Any]] | None) -> None:
+    if registration is None:
+        return
+    from memfw_catalog.registration import record_projection
+
+    database, arguments = registration
+    record_projection(database, **arguments)
+
+
 class ObsidianProjector:
     """``Projector`` (L0 port): vault → an Obsidian folder. See the module docstring."""
 
@@ -271,12 +322,19 @@ class ObsidianProjector:
         target = _check_out(Path(out).expanduser(), root)
         entries, skipped = self._select(root)
         files = self._render(root, entries)
-        previous = _read_manifest(target)
-        result = _apply(target, files, previous, self._manifest_bytes(policy, files))
         digest = hashlib.sha256()
         for relative in sorted(files):
             digest.update(relative.encode("utf-8") + b"\x00")
             digest.update(hashlib.sha256(files[relative]).digest())
+        registration = _obsidian_projection_registration(
+            root,
+            projected=len(entries),
+            skipped=skipped,
+            fingerprint=digest.hexdigest(),
+            validate=True,
+        )
+        previous = _read_manifest(target)
+        result = _apply(target, files, previous, self._manifest_bytes(policy, files))
         manifest = Manifest(
             projector=self.name,
             policy_version=policy.version,
@@ -286,9 +344,95 @@ class ObsidianProjector:
             generated_at=self.clock.now(),
             files=tuple(sorted(files)),
         )
+        _record_obsidian_projection(registration)
         return ObsidianResult(manifest, *result)
 
     def _select(self, root: Path) -> tuple[dict[str, _Entry], dict[str, int]]:
+        if os.environ.get("MEMFW_CATALOG_ADMIT_OBSIDIAN") != "1":
+            return self._select_legacy(root)
+
+        from memfw_catalog_contract import AdmissionProfile, ObjectRecord, admit
+
+        tombstones = {}
+        if database := os.environ.get("MEMFW_CATALOG_DB"):
+            from ..core.catalog_admit import active_tombstones
+
+            tombstones = active_tombstones(database)
+
+        skipped = {"unreadable": 0, "tenant": 0, "privacy": 0}
+        entries: dict[str, _Entry] = {}
+        legacy = vault_legacy_privacy(root)
+        skip_privacy = tuple(
+            level for level in (*CLEARANCE_LEVELS, "unknown") if level not in self.clearance
+        )
+        profile = AdmissionProfile(
+            name="projection",
+            stage="build",
+            tenant=self.tenant,
+            clearance=self.clearance,
+            include_change_events=True,
+            exclude_stubbed=False,
+            exclude_tiers=(),
+            exclude_lifecycle=(),
+            skip_privacy=skip_privacy,
+            off_host=False,
+        )
+        for memory_id, memory in iter_memories(root):
+            document = _parse(memory_id, memory)
+            if memory is None or document is None:
+                skipped["unreadable"] += 1
+                continue
+            if document.tenant != self.tenant:
+                skipped["tenant"] += 1
+                continue
+            level = privacy_level(document, memory, legacy)
+            change_event = document.type == "change-event" or any(
+                tag.startswith("fleet_path:feedback-change-event-") for tag in document.tags
+            )
+            obj = ObjectRecord(
+                ref=f"mem:{memory_id}",
+                kind="event" if change_event else "memory",
+                content_hash=hashlib.sha256(memory.raw).hexdigest(),
+                tenant=document.tenant,
+                source=document.source,
+                privacy=level,
+                sensitivity_private=False,
+                sensitivity_class=level,
+                status=document.status,
+                lifecycle="active",
+                superseded_by=document.superseded_by,
+                valid_from=document.valid_from,
+                valid_to=document.valid_to,
+                valid_until=None,
+                created_at=document.created_at,
+                tier=document.tier.value,
+                is_stub=document.is_stub,
+                layer=document.layer.value,
+                version=document.version,
+                lifecycle_join="ok",
+                meta_valid_to=None,
+                join_status="ok",
+                tags=tuple(document.tags),
+                type=document.type,
+                epistemic=document.epistemic,
+                causal=document.causal,
+                tombstone=tombstones.get(f"mem:{memory_id}"),
+            )
+            verdict = admit(obj, profile)
+            if verdict.reason is not None:
+                skipped[verdict.reason] = skipped.get(verdict.reason, 0) + 1
+                continue
+            folder = QUESTIONS if document.type == OPEN_QUESTION_TYPE else MEMORIES
+            entries[memory_id] = _Entry(document, level, f"{folder}/{memory_id}")
+        for memory_id, entry in entries.items():
+            successor = entry.document.superseded_by
+            if successor and successor in entries and successor != memory_id:
+                entries[successor].supersedes.append(memory_id)
+        return entries, skipped
+
+    def _select_legacy(self, root: Path) -> tuple[dict[str, _Entry], dict[str, int]]:
+        """The pre-catalog selection path, retained for opt-in comparisons."""
+
         skipped = {"unreadable": 0, "tenant": 0, "privacy": 0}
         entries: dict[str, _Entry] = {}
         legacy = vault_legacy_privacy(root)

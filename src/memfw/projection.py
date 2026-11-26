@@ -35,6 +35,7 @@ import os
 import re
 import secrets
 import shutil
+import sqlite3
 import stat as stat_mode
 import threading
 import time
@@ -424,7 +425,7 @@ def lifecycle_source_from_config(config: Mapping[str, Any], root: Path | str) ->
     return path if path.is_absolute() else Path(root) / path
 
 
-def load_lifecycle(root: Path | str, source: Path | str | None = None) -> Lifecycle:
+def _legacy_load_lifecycle(root: Path | str, source: Path | str | None = None) -> Lifecycle:
     """The lifecycle meta-index: ``source``, else ``<root>/status/memory-meta-index.json``.
 
     The one reader for every caller (recall's ``VaultIdResolver``, the
@@ -462,6 +463,8 @@ def load_lifecycle(root: Path | str, source: Path | str | None = None) -> Lifecy
         return Lifecycle(meta=_cached_meta_index(path, info))
     except (OSError, ProjectionError):
         return Lifecycle(unreadable=True)
+
+load_lifecycle = _legacy_load_lifecycle
 
 
 # ----------------------------------------------------------------------------- join
@@ -512,7 +515,7 @@ def join_meta(memory_id: str, tags: Sequence[str], meta: MetaIndex | None) -> Jo
     return JoinResult("ok", rel, item, "ok")
 
 
-def tag_privacy_class(tags: Iterable[str]) -> PrivacyClass:
+def _legacy_tag_privacy_class(tags: Iterable[str]) -> PrivacyClass:
     """Privacy from vault ``sensitivity:*`` tags (fail closed).
 
     No tag → ``none``; only ``sensitivity:private`` (any case) → ``local-private``;
@@ -530,8 +533,10 @@ def tag_privacy_class(tags: Iterable[str]) -> PrivacyClass:
         return "local-private"
     return "unknown"
 
+tag_privacy_class = _legacy_tag_privacy_class
 
-def classify_privacy(
+
+def _legacy_classify_privacy(
     raw: Any, *, tagged_private: bool = False, tag_class: PrivacyClass | None = None
 ) -> tuple[PrivacyClass, bool]:
     """Return ``(privacy_class, source_mismatch)``; disagreement takes the stricter.
@@ -552,6 +557,8 @@ def classify_privacy(
     if _PRIVACY_STRICTNESS[tag_class] > _PRIVACY_STRICTNESS[meta_class]:
         return tag_class, mismatch
     return meta_class, mismatch
+
+classify_privacy = _legacy_classify_privacy
 
 
 def hit_to_id(hit: str) -> str | None:
@@ -705,7 +712,7 @@ def latest_change(entries: Iterable[VaultEntry]) -> tuple[datetime | None, bool]
     return latest, complete
 
 
-def lifecycle_source_state(
+def _legacy_lifecycle_source_state(
     meta: MetaIndex | None,
     latest_change: datetime | None,
     max_lag_seconds: int,
@@ -728,6 +735,8 @@ def lifecycle_source_state(
         return "ok", 0
     lag = max(0, int((latest_change - generated).total_seconds()))
     return ("stale" if lag > max_lag_seconds else "ok"), lag
+
+lifecycle_source_state = _legacy_lifecycle_source_state
 
 
 # -------------------------------------------------------------------- joined record
@@ -755,8 +764,10 @@ def label_tags(tags: Iterable[str]) -> list[str]:
     ]
 
 
-def is_change_event(document: MemoryDocument, policy: ProjectionPolicy) -> bool:
+def _legacy_is_change_event(document: MemoryDocument, policy: ProjectionPolicy) -> bool:
     return _searchable_is_change_event(document, marker=policy.change_event_marker)
+
+is_change_event = _legacy_is_change_event
 
 
 def joined_record(
@@ -916,10 +927,148 @@ def _canonical(value: Any) -> str:
     return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
 
 
-def _skip_reason(
-    document: MemoryDocument, record: Mapping[str, Any], policy: ProjectionPolicy
+def _catalog_admit_qmd_enabled() -> bool:
+    return os.environ.get("MEMFW_CATALOG_ADMIT_QMD") == "1"
+
+
+def _load_catalog_tombstones() -> dict[str, Any]:
+    """Read one active-tombstone snapshot when QMD catalog admission uses a catalog."""
+
+    database = os.environ.get("MEMFW_CATALOG_DB")
+    if not _catalog_admit_qmd_enabled() or not database:
+        return {}
+    from .core.catalog_admit import active_tombstones
+
+    try:
+        return active_tombstones(database)
+    except (ImportError, OSError, sqlite3.Error, TypeError, ValueError, UnicodeError) as exc:
+        raise ProjectionError(f"catalog tombstones unreadable: {database}: {exc}") from exc
+
+
+def _catalog_tombstones_sha256(tombstones: Mapping[str, Any]) -> str:
+    """A stable cache key for one snapshot, without adding it to the authority head."""
+
+    return _sha256(
+        _canonical(
+            [
+                [ref, marker.reason, _iso(marker.time)]
+                for ref, marker in sorted(tombstones.items())
+            ]
+        )
+    )
+
+
+def _catalog_object_record(
+    record: Mapping[str, Any],
+    *,
+    document: MemoryDocument | None = None,
+    policy: ProjectionPolicy | None = None,
+) -> Any:
+    """Map every contract field without changing the legacy record's shape."""
+
+    from memfw_catalog_contract import ObjectRecord
+
+    memory_id = record.get("id") or (document.id if document is not None else "unknown")
+    join_status = record.get("join_status", "")
+    if not isinstance(join_status, str):
+        join_status = ""
+    privacy = record.get("privacy_class")
+    tier = record.get("tier")
+    if not isinstance(tier, str):
+        tier = document.tier.value if document is not None else "hot"
+    layer = record.get("layer")
+    if not isinstance(layer, str):
+        layer = document.layer.value if document is not None else "current"
+    tenant = record.get("tenant")
+    if not isinstance(tenant, str):
+        tenant = document.tenant if document is not None else ""
+    kind = (
+        "event"
+        if document is not None and policy is not None and is_change_event(document, policy)
+        else "memory"
+    )
+    return ObjectRecord(
+        ref=f"mem:{memory_id}",
+        kind=kind,
+        content_hash=record.get("content_sha256"),
+        tenant=tenant,
+        source=record.get(
+            "source", document.source if document is not None else "manual"
+        ),
+        privacy=privacy,
+        sensitivity_private=False,
+        sensitivity_class=privacy if isinstance(privacy, str) else None,
+        status=record.get(
+            "status", document.status if document is not None else "unconfirmed"
+        ),
+        lifecycle=record.get("lifecycle"),
+        superseded_by=record.get("superseded_by"),
+        valid_from=record.get(
+            "valid_from", document.valid_from if document is not None else None
+        ),
+        valid_to=record.get("valid_to"),
+        valid_until=record.get("valid_until"),
+        created_at=record.get(
+            "created_at", document.created_at if document is not None else None
+        ),
+        tier=tier,
+        is_stub=record.get("is_stub", document.is_stub if document is not None else False),
+        layer=layer,
+        version=record.get("version", document.version if document is not None else None),
+        lifecycle_join=record.get("lifecycle_join")
+        or ("ok" if join_status == "ok" else "unjoined"),
+        meta_valid_to=record.get("meta_valid_to"),
+        join_status=join_status,
+        tags=tuple(document.tags if document is not None else record.get("tags") or ()),
+        type=record.get("type", document.type if document is not None else None),
+        epistemic=record.get("epistemic"),
+        causal=record.get("causal"),
+        tombstone=record.get("tombstone"),
+    )
+
+
+def _legacy__skip_reason(
+    document: MemoryDocument,
+    record: Mapping[str, Any],
+    policy: ProjectionPolicy,
+    *,
+    tombstones: Mapping[str, Any] | None = None,
 ) -> str | None:
     """First matching exclusion, in a fixed order; ``None`` = project it."""
+
+    if not _catalog_admit_qmd_enabled():
+        return _legacy_skip_reason(document, record, policy)
+    from memfw_catalog_contract import AdmissionProfile, admit
+
+    if tombstones is None:
+        tombstones = _load_catalog_tombstones()
+    memory_id = record.get("id") or document.id
+    admitted_record = {**record, "tombstone": tombstones.get(f"mem:{memory_id}")}
+    verdict = admit(
+        _catalog_object_record(admitted_record, document=document, policy=policy),
+        AdmissionProfile(
+            name="projection",
+            stage="build",
+            include_change_events=policy.include_change_events,
+            change_event_prefix=policy.change_event_marker.tag_prefix,
+            exclude_stubbed=policy.exclude_stubbed,
+            exclude_tiers=policy.exclude_tiers,
+            exclude_lifecycle=policy.exclude_lifecycle,
+            skip_privacy=tuple(
+                sorted(set(policy.skip_privacy or ("local-private",)) | {"unknown"})
+            ),
+            off_host=False,
+        ),
+    )
+    return verdict.reason
+
+_skip_reason = _legacy__skip_reason
+
+
+def _legacy_skip_reason(
+    document: MemoryDocument, record: Mapping[str, Any], policy: ProjectionPolicy
+) -> str | None:
+    """The pre-catalog build filter, retained for opt-in comparisons."""
 
     if policy.exclude_stubbed and document.is_stub:
         return "stub"
@@ -984,6 +1133,53 @@ def _write_private(path: Path, data: bytes) -> None:
         os.fsync(stream.fileno())
 
 
+def _qmd_projection_registration(
+    *,
+    authority_head: str,
+    projection_sha256: str,
+    counts: Mapping[str, Any],
+    lifecycle_status: str,
+    validate: bool,
+) -> tuple[Path, dict[str, Any]] | None:
+    """Prepare opt-in QMD registration, optionally checking before generation swap."""
+
+    if not os.environ.get("MEMFW_CATALOG_DB"):
+        return None
+    from memfw_catalog.registration import configured_catalog_database, validate_projection_counts
+
+    database = configured_catalog_database()
+    if database is None:
+        return None
+    registration_counts = {
+        "admitted": counts["projected"],
+        "skipped": counts["skipped"],
+    }
+    if validate:
+        validate_projection_counts(
+            database,
+            kind_set=("memory", "event"),
+            counts=registration_counts,
+            authority_head=authority_head,
+        )
+    return database, {
+        "name": "qmd",
+        "kind_set": ("memory", "event"),
+        "authority_head": authority_head,
+        "embedder_fingerprint": projection_sha256,
+        "counts": registration_counts,
+        "status": "ok" if lifecycle_status == "ok" else "stale",
+    }
+
+
+def _record_qmd_projection(registration: tuple[Path, dict[str, Any]] | None) -> None:
+    if registration is None:
+        return
+    from memfw_catalog.registration import record_projection
+
+    database, arguments = registration
+    record_projection(database, **arguments)
+
+
 def export_projection(
     root: Path,
     out: Path,
@@ -1018,6 +1214,22 @@ def export_projection(
     previous_manifest, previous_sha = _read_previous(
         Path(previous).expanduser() if previous else None
     )
+    catalog_admit = _catalog_admit_qmd_enabled()
+    tombstones = _load_catalog_tombstones()
+    tombstones_sha = (
+        _catalog_tombstones_sha256(tombstones)
+        if catalog_admit and os.environ.get("MEMFW_CATALOG_DB")
+        else None
+    )
+    previous_config = previous_manifest.get("config") if previous_manifest is not None else None
+    previous_catalog_admit = isinstance(previous_config, Mapping) and bool(
+        previous_config.get("catalog_admit")
+    )
+    previous_tombstones_sha = (
+        previous_config.get("catalog_tombstones_sha256")
+        if isinstance(previous_config, Mapping)
+        else None
+    )
 
     if (
         previous_manifest is not None
@@ -1025,7 +1237,17 @@ def export_projection(
         and previous_manifest.get("authority_content_head") == head
         and previous_manifest.get("policy_sha256") == policy.sha256
         and previous_manifest.get("lifecycle_source_status") == status
+        and previous_catalog_admit == catalog_admit
+        and previous_tombstones_sha == tombstones_sha
     ):
+        registration = _qmd_projection_registration(
+            authority_head=head,
+            projection_sha256=str(previous_manifest["projection_sha256"]),
+            counts=previous_manifest["counts"],
+            lifecycle_status=status,
+            validate=False,
+        )
+        _record_qmd_projection(registration)
         return {
             "schema": EXPORT_SCHEMA,
             "status": "no_change_fast_path",
@@ -1049,7 +1271,7 @@ def export_projection(
     }
     for lifecycle in policy.exclude_lifecycle:
         skipped.setdefault(lifecycle, 0)
-    if policy.skip_privacy:
+    if policy.skip_privacy or _catalog_admit_qmd_enabled():
         skipped["privacy"] = 0
     join_counts = {"unjoined": 0, "id_mismatch": 0}
     privacy_counts: dict[str, int] = {}
@@ -1080,7 +1302,7 @@ def export_projection(
             klass = str(record["privacy_class"])
             privacy_counts[klass] = privacy_counts.get(klass, 0) + 1
             privacy_mismatch += int(bool(record["privacy_source_mismatch"]))
-        reason = _skip_reason(document, record, policy)
+        reason = _skip_reason(document, record, policy, tombstones=tombstones)
         if reason is not None:
             skipped[reason] = skipped.get(reason, 0) + 1
             continue
@@ -1159,7 +1381,10 @@ def export_projection(
     }
     # The name covers everything a manifest records about content, so a
     # re-export whose only change is metadata never collides with its parent.
-    generation_sha = _sha256(_canonical([projection_sha, head, status, _canonical(counts)]))
+    generation_inputs = [projection_sha, head, status, _canonical(counts)]
+    if tombstones_sha is not None:
+        generation_inputs.append(tombstones_sha)
+    generation_sha = _sha256(_canonical(generation_inputs))
     tree_name = f"tree-{moment.strftime('%Y%m%dT%H%M%SZ')}-{generation_sha[:8]}"
     manifest = {
         "schema_version": MANIFEST_SCHEMA_VERSION,
@@ -1182,6 +1407,12 @@ def export_projection(
             "exclude_lifecycle": list(policy.exclude_lifecycle),
             "tenant_map": policy.tenant_map,
             "skip_privacy": list(policy.skip_privacy),
+            **({"catalog_admit": True} if catalog_admit else {}),
+            **(
+                {"catalog_tombstones_sha256": tombstones_sha}
+                if tombstones_sha is not None
+                else {}
+            ),
         },
         "counts": counts,
         "projection_sha256": projection_sha,
@@ -1190,6 +1421,13 @@ def export_projection(
         "previous_manifest_sha256": previous_sha,
     }
     manifest_bytes = (json.dumps(manifest, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+    registration = _qmd_projection_registration(
+        authority_head=head,
+        projection_sha256=projection_sha,
+        counts=counts,
+        lifecycle_status=status,
+        validate=True,
+    )
 
     _make_private_dirs(out)
     final = out / tree_name
@@ -1216,6 +1454,7 @@ def export_projection(
     finally:
         if staging.exists():
             shutil.rmtree(staging, ignore_errors=True)
+    _record_qmd_projection(registration)
     return {
         "schema": EXPORT_SCHEMA,
         "status": "exported",
@@ -1441,13 +1680,50 @@ def _expiry(record: Mapping[str, Any]) -> tuple[datetime | None, bool]:
     return (min(stamps) if stamps else None), False
 
 
-def filter_decision(
-    record: Mapping[str, Any], settings: FilterSettings
+def _legacy_filter_decision(
+    record: Mapping[str, Any],
+    settings: FilterSettings,
+    *,
+    tombstones: Mapping[str, Any] | None = None,
 ) -> tuple[str | None, list[str]]:
     """``(drop_counter, labels)`` for one resolved document (§5.4); ``None`` = keep.
 
     Privacy, tenant and join failures are never bypassed by ``include_retired``.
     """
+
+    if not _catalog_admit_qmd_enabled():
+        return _legacy_filter_decision(record, settings)
+    from memfw_catalog_contract import AdmissionProfile, admit
+
+    if tombstones is None:
+        tombstones = _load_catalog_tombstones()
+    admitted_record = {
+        **record,
+        "tombstone": tombstones.get(f"mem:{record.get('id')}"),
+    }
+    verdict = admit(
+        _catalog_object_record(admitted_record),
+        AdmissionProfile(
+            name="projection",
+            stage="resolve",
+            clearance=settings.clearance,
+            tenants=settings.tenants,
+            include_retired=settings.include_retired,
+            now=settings.now,
+            off_host=False,
+        ),
+    )
+    reason = "filtered_tombstone" if verdict.reason == "tombstone" else verdict.reason
+    return reason, list(verdict.labels)
+
+
+filter_decision = _legacy_filter_decision
+
+
+def _legacy_filter_decision(
+    record: Mapping[str, Any], settings: FilterSettings
+) -> tuple[str | None, list[str]]:
+    """The pre-catalog resolve filter, retained for opt-in comparisons."""
 
     labels: list[str] = []
     if record.get("join_status") != "ok":
@@ -1507,9 +1783,25 @@ def filter_resolved(payload: Mapping[str, Any], settings: FilterSettings) -> dic
                 "fallback_reason": f"lifecycle_source_{status or 'unavailable'}",
             },
         }
+    tombstones: Mapping[str, Any] | None = None
+    if _catalog_admit_qmd_enabled():
+        try:
+            tombstones = _load_catalog_tombstones()
+        except ProjectionError:
+            return {
+                "documents": [],
+                "output_meta": {
+                    **counts,
+                    "fail_closed": True,
+                    "fallback_reason": "catalog_admission_unavailable",
+                },
+            }
+        if tombstones:
+            counts["filtered_tombstone"] = 0
+
     kept: list[dict[str, Any]] = []
     for record in payload.get("documents") or []:
-        counter, labels = filter_decision(record, settings)
+        counter, labels = filter_decision(record, settings, tombstones=tombstones)
         if counter is not None:
             counts[counter] += 1
             continue

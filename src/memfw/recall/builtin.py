@@ -102,7 +102,7 @@ _ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$")
 _PRIVACY_RANK = {"none": 0, "local-private": 1, "unknown": 2}
 
 
-def _strictest_privacy(values: Sequence[str]) -> str | None:
+def _legacy__strictest_privacy(values: Sequence[str]) -> str | None:
     """Several ``privacy:`` tags: the strictest wins, never the first one.
 
     Tag order must not decide visibility, so ``privacy:none`` next to
@@ -113,8 +113,10 @@ def _strictest_privacy(values: Sequence[str]) -> str | None:
         return None
     return max(values, key=lambda value: _PRIVACY_RANK[classify_privacy(value)])
 
+_strictest_privacy = _legacy__strictest_privacy
 
-def _strongest_lifecycle(values: Sequence[str]) -> str | None:
+
+def _legacy__strongest_lifecycle(values: Sequence[str]) -> str | None:
     """Several ``lifecycle:`` tags: retired > superseded > any non-active > active."""
 
     if not values:
@@ -131,6 +133,8 @@ def _strongest_lifecycle(values: Sequence[str]) -> str | None:
         return 0
 
     return max(values, key=rank)
+
+_strongest_lifecycle = _legacy__strongest_lifecycle
 
 
 def meta_from_document(document: MemoryDocument) -> MemoryMeta:
@@ -209,7 +213,9 @@ def _declared(value: Any) -> str | None:
     return value if isinstance(value, str) else _UNPARSABLE
 
 
-def join_lifecycle(meta: MemoryMeta, tags: Sequence[str], lifecycle: Lifecycle) -> MemoryMeta:
+def _legacy_join_lifecycle(
+    meta: MemoryMeta, tags: Sequence[str], lifecycle: Lifecycle
+) -> MemoryMeta:
     """``meta`` with the meta-index's lifecycle fields merged in (§3.8, §5.4).
 
     Only a document with a ``fleet_path`` tag is joined, and only when a
@@ -268,6 +274,8 @@ def join_lifecycle(meta: MemoryMeta, tags: Sequence[str], lifecycle: Lifecycle) 
         meta_valid_to=_temporal(item.get("valid_to")),
         lifecycle_join="ok",
     )
+
+join_lifecycle = _legacy_join_lifecycle
 
 
 def document_meta(document: MemoryDocument, lifecycle: Lifecycle | None = None) -> MemoryMeta:
