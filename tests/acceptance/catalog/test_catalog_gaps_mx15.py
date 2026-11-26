@@ -298,10 +298,16 @@ def test_a_whitespace_privacy_is_classified_like_its_normalized_form(value: str)
 @pytest.mark.parametrize("value", [None, "", "   ", "\t", 123, True, b"public"],
                          ids=["null", "empty", "spaces", "tab", "int", "bool", "bytes"])
 def test_normalize_privacy_on_blank_and_non_string_input(value: Any) -> None:
-    """catalog-v1 §4: blank -> public (table), non-string -> unknown (fail closed)."""
+    """catalog-v1 §4: null/empty -> public (table), whitespace-only -> unknown, non-string -> unknown.
+
+    Aligned 2026-11-26 to catalog-v1 :98 and :100-101 (070-N46): "Empty" is
+    the zero-length string; a whitespace-only value is not empty and maps to
+    ``unknown``.  The old expectation (whitespace folds to ``public``) predates
+    that ruling.
+    """
     cat = contract()
     got = cat.normalize_privacy(value)
-    want = "public" if value is None or (isinstance(value, str) and not value.strip()) else "unknown"
+    want = "public" if value is None or value == "" else "unknown"
     assert got == want, f"normalize_privacy({value!r}) = {got!r}，期望 {want!r}"
 
 
@@ -321,6 +327,16 @@ def _assert_local_private(cat: Any, obj: Mapping[str, Any], what: str) -> None:
     )
 
 
+def _assert_classified_like_field(cat: Any, obj: Mapping[str, Any], field_value: str, what: str,
+                                  profiles: Mapping[str, Any] = PRIVACY_PROFILES) -> None:
+    """catalog-v1 §4 :104-106: strictest class wins, so a public record plus one
+    tag of class X behaves exactly like a record whose privacy field is X
+    (``mystery`` stands for ``unknown``)."""
+    got = all_verdicts(cat, obj, profiles)
+    want = all_verdicts(cat, record(privacy=field_value), profiles)
+    assert got == want, f"{what}: {got} vs privacy 字段={field_value!r} {want}"
+
+
 @pytest.mark.parametrize("privacy", [MISSING, None, "public", "shared"], ids=["missing", "null", "public", "shared"])
 def test_the_sensitivity_private_tag_makes_the_object_local_private(privacy: Any) -> None:
     """catalog-v1 §4: "local-private, private sensitivity tag -> local-private".
@@ -333,14 +349,39 @@ def test_the_sensitivity_private_tag_makes_the_object_local_private(privacy: Any
     _assert_local_private(cat, obj, f"sensitivity:private + privacy={show(privacy)}")
 
 
-@pytest.mark.parametrize("tag", ["Sensitivity:private", "SENSITIVITY:PRIVATE", "sensitivity: private"])
-def test_a_case_or_spacing_variant_of_the_sensitivity_tag_still_counts(tag: str) -> None:
-    """catalog-v1 §4; 规范缺口：大小写/冒号后空格未定义。实测按 private 处理（fail closed）。"""
+@pytest.mark.parametrize("tag", ["Sensitivity:private", "SENSITIVITY:private"])
+def test_a_case_variant_of_the_sensitivity_prefix_still_counts(tag: str) -> None:
+    """catalog-v1 §4 :107: the prefix is compared case-insensitively."""
     cat = contract()
     _assert_local_private(cat, record(tags=(tag,)), tag)
 
 
-@pytest.mark.parametrize("tag", ["sensitivity:local-private", "sensitivity:public", "sensitivity:", "sensitivity:mystery"])
+@pytest.mark.parametrize("tag", ["SENSITIVITY:PRIVATE", "sensitivity: private", "sensitivity:Private"])
+def test_a_case_or_spacing_variant_of_the_sensitivity_class_is_unknown(tag: str) -> None:
+    """catalog-v1 §4 :112-115 (Leo 2026-11-26): the ``<class>`` after the colon is
+    compared literally -- not case-folded, not trimmed -- so these are ``unknown``.
+
+    Aligned 2026-11-26: the old test (``..._sensitivity_tag_still_counts``)
+    expected ``local-private`` for these spellings, written before the
+    literal-class ruling.  ``unknown`` still fails closed everywhere.
+    """
+    cat = contract()
+    _assert_classified_like_field(cat, record(tags=(tag,)), "mystery", tag)
+
+
+def test_a_sensitivity_public_tag_is_public() -> None:
+    """catalog-v1 §4 :108-109: "``sensitivity:public`` is ``public``" (070-N45).
+
+    Aligned 2026-11-26: ``sensitivity:public`` used to be a parameter of
+    ``test_any_other_sensitivity_tag_value_fails_closed_off_host`` (expected
+    to be refused off-host); the contract now maps it through the table to
+    ``public``, consistent with ``test_rulings_r2_k2.py``.
+    """
+    cat = contract()
+    _assert_classified_like_field(cat, record(tags=("sensitivity:public",)), "public", "sensitivity:public")
+
+
+@pytest.mark.parametrize("tag", ["sensitivity:local-private", "sensitivity:", "sensitivity:mystery"])
 def test_any_other_sensitivity_tag_value_fails_closed_off_host(tag: str) -> None:
     """catalog-v1 §4 "anything else -> unknown" and §6.3 off-host safeguard.
 
@@ -353,7 +394,19 @@ def test_any_other_sensitivity_tag_value_fails_closed_off_host(tag: str) -> None
     assert got["strict"][0] is not None, f"{tag}: strict 放行 {got}"
 
 
-@pytest.mark.parametrize("tag", [" sensitivity:private", "x-sensitivity:private", "notsensitivity:private"])
+@pytest.mark.parametrize("tag", [" sensitivity:private", "sensitivity:private ", "\tsensitivity:private"])
+def test_surrounding_whitespace_around_the_sensitivity_tag_is_trimmed(tag: str) -> None:
+    """catalog-v1 §4 :106-107: "A tag is recognised after trimming surrounding whitespace".
+
+    Aligned 2026-11-26: ``" sensitivity:private"`` used to be a parameter of
+    the next test (expected: not the prefix, stays public); the 070-N45 text
+    trims the tag first, so it is the sensitivity prefix and ``local-private``.
+    """
+    cat = contract()
+    _assert_local_private(cat, record(privacy="public", tags=(tag,)), repr(tag))
+
+
+@pytest.mark.parametrize("tag", ["x-sensitivity:private", "notsensitivity:private"])
 def test_a_sensitivity_marker_not_at_the_start_of_the_tag_is_not_the_prefix(tag: str) -> None:
     """catalog-v1 §4/§5; 规范缺口：前缀规则只对 change event 写明（前导空白、中段不算）。
 
@@ -367,23 +420,52 @@ def test_a_sensitivity_marker_not_at_the_start_of_the_tag_is_not_the_prefix(tag:
     assert all(v[0] is None for v in got.values()), f"{tag!r}: {got}"
 
 
-@pytest.mark.parametrize("tag", ["privacy:local-private", "privacy:unknown", "privacy:private", "Privacy:Local-Private"])
-def test_a_privacy_prefixed_tag_does_not_override_the_privacy_field(tag: str) -> None:
-    """catalog-v1 §4 (输入表不含 privacy: 标签；privacy:local-private 只作输出标签)。
+@pytest.mark.parametrize(
+    ("tag", "field_value"),
+    [("privacy:local-private", "local-private"), ("Privacy:local-private", "local-private"),
+     ("privacy:unknown", "mystery"), ("privacy:private", "mystery"), ("Privacy:Local-Private", "mystery")],
+)
+def test_a_privacy_prefixed_tag_takes_part_and_the_strictest_wins(tag: str, field_value: str) -> None:
+    """catalog-v1 §4 :104-110 (070-N45) + :112-115 (literal class) + :97 (``private`` only in a sensitivity tag).
 
-    Prefix ``privacy:`` on its own.  规范缺口：契约没说 ``privacy:`` 标签是不是隐私输入。
-    Measured: the privacy *field* decides; with ``privacy: public`` the object
-    is admitted by every privacy profile including off-host.  Pinned so that a
-    change is noticed -- note the risk: an object carrying the tag
-    ``privacy:local-private`` can leave the host.
+    Aligned 2026-11-26: the old test ``..._does_not_override_the_privacy_field``
+    pinned the pre-N45 behaviour (a ``privacy:`` tag is ignored, so
+    ``privacy:local-private`` could leave the host).  Now every
+    ``privacy:<class>`` tag takes part:
+
+    * ``privacy:local-private`` (prefix any case) -> ``local-private``;
+    * ``privacy:unknown`` -> ``unknown`` ("unknown" is not a legacy input, :98);
+    * ``privacy:private`` -> ``unknown`` (``private`` maps only in a
+      ``sensitivity:`` tag, :97);
+    * ``Privacy:Local-Private`` -> ``unknown`` (class compared literally).
     """
     cat = contract()
-    got = all_verdicts(cat, record(privacy="public", tags=(tag,)), PRIVACY_PROFILES)
-    want = all_verdicts(cat, record(privacy="public"), PRIVACY_PROFILES)
-    assert got == want, f"{tag}: {got} vs 无标签 {want}"
+    _assert_classified_like_field(cat, record(privacy="public", tags=(tag,)), field_value, tag)
 
 
-@pytest.mark.parametrize("value", [None, "", "   ", "public"], ids=["null", "empty", "spaces", "public"])
+@pytest.mark.parametrize("tag", ["privacy:public", "privacy:shared", "Privacy:public"])
+def test_a_public_or_shared_privacy_tag_does_not_tighten_a_public_record(tag: str) -> None:
+    """Control for the test above (§4 :106-109): a ``privacy:public``/``privacy:shared`` tag
+    on a public record ends at public/shared, i.e. like the matching field."""
+    cat = contract()
+    want = "shared" if tag.endswith("shared") else "public"
+    _assert_classified_like_field(cat, record(privacy="public", tags=(tag,)), want, tag)
+
+
+@pytest.mark.parametrize("value", ["   ", "\t"], ids=["spaces", "tab"])
+def test_a_whitespace_only_sensitivity_class_is_unknown(value: str) -> None:
+    """catalog-v1 §4 :116-118: the sensitivity field keeps legacy normalisation, and
+    "a whitespace-only field value is ``unknown``" (070-N46).
+
+    Aligned 2026-11-26: ``spaces`` used to be a parameter of the next test
+    (expected: no effect, same as missing).
+    """
+    cat = contract()
+    _assert_classified_like_field(cat, with_field("sensitivity_class", value), "mystery",
+                                  f"sensitivity_class={value!r}", ALL_PROFILES)
+
+
+@pytest.mark.parametrize("value", [None, "", "public"], ids=["null", "empty", "public"])
 def test_a_blank_sensitivity_class_has_no_effect(value: Any) -> None:
     """catalog-v1 §3/§4: a blank sensitivity class is "no sensitivity", same as missing."""
     cat = contract()

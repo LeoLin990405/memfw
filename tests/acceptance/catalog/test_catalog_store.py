@@ -1282,47 +1282,23 @@ def test_a_conversation_store_is_outside_the_rebuild_identity(
 # ===========================================================================
 
 
-def test_the_sidecar_path_is_the_vault_relative_path_the_contract_fixes(
+def test_a_vault_relative_sidecar_path_is_an_unknown_path(
     catalog_cli, tmp_path: Path
 ) -> None:
-    """Section 5: the sidecar path is the *vault-relative* path of the note.
+    """Section 5 (070-N03): the sidecar path is relative to the *notes root*.
 
-    catalog-store-v1 §5 (the 07:18 inbox version) fixes:
+    Aligned 2026-11-26.  This test used to pin the 07:18 wording of §5
+    ("vault-relative POSIX path") and was red on purpose.  The current
+    contract (``catalog-store-v1`` §5, Leo 2026-11-25, 070-N03) fixes ``path``
+    as the NFC-normalized POSIX path relative to the notes root (default
+    ``<vault>/notes``), "the same value as the path in the note's ``kh:``
+    ref", and "an unknown path is a build error".
 
-        ``path`` is the NFC-normalized, vault-relative POSIX path of the note
-        ...
-        The filename digest is lowercase SHA-256 of the UTF-8 bytes of exactly
-        that path.
-
-    so the sidecar of ``notes/alpha.md`` is
-    ``note-meta/<sha256("notes/alpha.md")>.md`` with ``path: notes/alpha.md``.
-
-    Minimal reproduction, black box (``memfw catalog build --vault`` only);
-    the note file is ``notes/alpha.md`` in every row:
-
-    | sidecar file name              | sidecar ``path:`` | build result |
-    | ------------------------------ | ----------------- | ------------ |
-    | -- (no sidecar at all)         | --                | exit 0 |
-    | sha256("alpha.md").md          | alpha.md          | exit 0, notes=kh:alpha.md |
-    | garbage.md                     | alpha.md          | exit 2 unknown_note_sidecar |
-    | garbage.md                     | notes/alpha.md    | exit 2 unknown_note_sidecar |
-    | sha256("notes/alpha.md").md    | alpha.md          | exit 2 unknown_note_sidecar |
-    | sha256("notes/alpha.md").md    | notes/alpha.md    | exit 2 unknown_note_sidecar |
-    | sha256("alpha.md").md          | notes/alpha.md    | exit 2 invalid_note_sidecar |
-
-    So the implementation requires the sidecar file name to be
-    ``sha256(<notes-root-relative path>)`` *and* the frontmatter ``path:`` to
-    carry that same value; the contract asks for ``sha256(<vault-relative
-    path>)`` and ``path: notes/alpha.md``.  Those are two different strings
-    and therefore two different file names -- the sidecar that §5 describes is
-    simply not the sidecar the implementation looks for.
-
-    The implementation resolves the sidecar against the notes root
-    (``<vault>/notes/``) and its exported note ref agrees with that
-    (``kh:alpha.md``).  A vault note without any sidecar is *not* an error, so
-    ``unknown_note_sidecar`` does not mean "the note has no sidecar".
-
-    This test pins the contract and is expected to stay red.
+    So for the note ``notes/alpha.md`` the vault-relative spelling
+    ``path: notes/alpha.md`` (file ``sha256("notes/alpha.md").md``) names a
+    note ``<notes root>/notes/alpha.md`` that does not exist: the build must
+    fail and must not create a catalogue.  The notes-root-relative spelling is
+    exercised by the ``vault`` fixture of every other test in this module.
     """
     v = SyntheticVault(tmp_path / "vault-vault-relative")
     v.add_note(ALPHA_NOTE_FILE, heading=ALPHA_HEADING, body=ALPHA_BODY_MARK)
@@ -1334,10 +1310,11 @@ def test_the_sidecar_path_is_the_vault_relative_path_the_contract_fixes(
         convention=VAULT_RELATIVE_PATH_CONVENTION,
     )
     proc = build(v)
-    assert proc.returncode == 0, (
-        "按契约 §5 放置旁车（note-meta/<sha256('notes/alpha.md')>.md，"
-        "path: notes/alpha.md）时构建失败：\n" + _tail(proc)
+    assert proc.returncode != 0, (
+        "按契约 §5（070-N03）旁车 path 相对笔记根；写成 vault 相对路径 notes/alpha.md "
+        "是未知路径，构建应失败，却成功：\n" + _tail(proc)
     )
+    assert not v.database().exists(), "失败的首次构建留下了 catalog.sqlite3（§7）"
 
 
 def test_the_sidecar_lives_at_the_digest_of_its_path(

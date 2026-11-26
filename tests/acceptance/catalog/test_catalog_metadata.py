@@ -585,7 +585,11 @@ def test_the_contract_folds_case_and_whitespace(catalog) -> None:
     assert catalog.normalize_privacy("PUBLIC") == catalog.normalize_privacy("public")
     assert catalog.normalize_privacy("LOCAL-PRIVATE") == catalog.normalize_privacy("local-private")
     assert catalog.normalize_privacy(" fleet") == catalog.normalize_privacy("fleet")
-    assert catalog.normalize_privacy("  ") == catalog.normalize_privacy("")
+    # Aligned 2026-11-26 to catalog-v1 §4 :98, :100-101 and :116-118 (070-N46):
+    # fields are trimmed and case-folded, but a whitespace-only value is not
+    # "empty" -- it is ``unknown``, while the zero-length string stays public.
+    assert catalog.normalize_privacy("  ") == "unknown"
+    assert catalog.normalize_privacy("") == "public"
 
 
 def test_the_legacy_classifier_folds_case_too(legacy) -> None:
