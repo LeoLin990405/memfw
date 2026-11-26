@@ -52,6 +52,7 @@ from .retrieval import (
     HttpRerankerProvider,
     NotesRetriever,
     RetrievalConfig,
+    parse_rerank_batch_size,
     query_coverage,
 )
 
@@ -504,6 +505,13 @@ def serve(gateway: NotesGateway) -> None:
             sys.stdout.flush()
 
 
+def _parse_mcp_rerank_batch_size(value: str) -> int:
+    try:
+        return parse_rerank_batch_size(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from exc
+
+
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(prog="memfw-notes-mcp")
     parser.add_argument("--root", type=Path, required=True)
@@ -528,7 +536,11 @@ def main(argv: list[str] | None = None) -> None:
         default=None,
         help="older wire-format switch; must agree with --rerank-backend",
     )
-    parser.add_argument("--rerank-batch-size", type=int, default=DEFAULT_RERANK_BATCH_SIZE)
+    parser.add_argument(
+        "--rerank-batch-size",
+        type=_parse_mcp_rerank_batch_size,
+        default=DEFAULT_RERANK_BATCH_SIZE,
+    )
     parser.add_argument(
         "--clearance",
         default=None,

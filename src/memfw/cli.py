@@ -83,6 +83,7 @@ from .notes.retrieval import (
     DEFAULT_RERANK_MODEL,
     RERANK_BACKENDS,
     Mode,
+    parse_rerank_batch_size,
     resolve_rerank_backend,
 )
 from .okf import export_okf, validate_okf_bundle
@@ -245,6 +246,15 @@ def notes_index(
     )
 
 
+def _parse_rerank_batch_size(value: object) -> int:
+    """Strictly parse CLI ``--rerank-batch-size`` as an integer within [1, 32]."""
+
+    try:
+        return parse_rerank_batch_size(value)
+    except ValueError as exc:
+        raise typer.BadParameter(str(exc), param_hint="'--rerank-batch-size'") from exc
+
+
 @notes_app.command("search")
 def notes_search(
     query: Annotated[str, typer.Argument()],
@@ -279,7 +289,12 @@ def notes_search(
         typer.Option("--rerank-format", help="older wire-format switch: jina or tei"),
     ] = None,
     rerank_batch_size: Annotated[
-        int, typer.Option("--rerank-batch-size")
+        int,
+        typer.Option(
+            "--rerank-batch-size",
+            parser=_parse_rerank_batch_size,
+            metavar="INTEGER",
+        ),
     ] = DEFAULT_RERANK_BATCH_SIZE,
     rerank_candidates: Annotated[int, typer.Option("--rerank-candidates")] = 0,
     rerank_timeout: Annotated[float, typer.Option("--rerank-timeout")] = 60.0,
@@ -315,6 +330,7 @@ def notes_search(
 
     if rerank_backend is not None and rerank_backend not in RERANK_BACKENDS:
         raise typer.BadParameter("must be llama.cpp or tei", param_hint="'--rerank-backend'")
+    rerank_batch_size = _parse_rerank_batch_size(rerank_batch_size)
     if rerank_endpoint:
         try:
             resolve_rerank_backend(rerank_backend, rerank_format)

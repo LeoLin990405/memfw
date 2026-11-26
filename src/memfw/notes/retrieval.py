@@ -28,6 +28,25 @@ RERANK_WITHHELD = "rerank_withheld"
 REWRITE_WITHHELD = "rewrite_withheld"
 DEFAULT_RERANK_MODEL = "bge-reranker-v2-m3-Q8_0"
 DEFAULT_RERANK_BATCH_SIZE = 20
+_STRICT_RERANK_BATCH_INT_RE = re.compile(r"^[0-9]+$")
+
+
+def parse_rerank_batch_size(value: object) -> int:
+    """Parse and validate a strict ASCII decimal integer in ``[1, 32]``."""
+
+    if isinstance(value, bool):
+        raise ValueError("batch_size must be an integer within [1, 32]")
+    if isinstance(value, int):
+        parsed = value
+    elif isinstance(value, str) and _STRICT_RERANK_BATCH_INT_RE.fullmatch(value):
+        parsed = int(value, 10)
+    else:
+        raise ValueError("batch_size must be an integer within [1, 32]")
+    if not 1 <= parsed <= 32:
+        raise ValueError("batch_size must be an integer within [1, 32]")
+    return parsed
+
+
 #: Rerank backend used when rerank is enabled and no ``backend`` is configured.
 DEFAULT_RERANK_BACKEND = "llama.cpp"
 #: Backend name -> wire format. llama.cpp ``/v1/rerank`` speaks the Jina/QMD format.
@@ -146,6 +165,13 @@ class HttpRerankerProvider:
                     headers={"Content-Type": "application/json"},
                 )
                 with notes_http.open_http(request, timeout=self.timeout) as response:
+                    status = getattr(response, "status", None)
+                    if status is None and callable(getattr(response, "getcode", None)):
+                        status = response.getcode()
+                    if status is not None and (
+                        isinstance(status, bool) or not isinstance(status, int) or status != 200
+                    ):
+                        raise RuntimeError("reranker_error")
                     body = json.loads(response.read().decode("utf-8"))
                 if self.api_format == "tei":
                     rows = body
