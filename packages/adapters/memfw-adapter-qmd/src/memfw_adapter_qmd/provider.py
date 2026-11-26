@@ -594,6 +594,23 @@ def _catalog_tombstones(contract: Any) -> dict[str, Any]:
     return latest
 
 
+def _catalog_admit_qmd_enabled() -> bool:
+    """admit-everywhere-v1 §1 (070-N50): on only for exactly ``"1"``.
+
+    Same rule as ``memfw.projection._catalog_admit_qmd_enabled`` (this package
+    depends only on memfw-ports, so it keeps its own copy). Unset, ``"0"``,
+    ``""`` and whitespace-only are off; any other value raises ``ValueError``
+    before the QMD query, so a typo never silently runs the legacy path.
+    """
+
+    value = os.environ.get("MEMFW_CATALOG_ADMIT_QMD")
+    if value is None or value == "0" or not value.strip():
+        return False
+    if value == "1":
+        return True
+    raise ValueError(f"MEMFW_CATALOG_ADMIT_QMD must be unset, '0' or '1', got {value[:20]!r}")
+
+
 def _catalog_admission(tenant: str) -> _CatalogAdmission:
     """Build the opt-in admission view; the legacy path never imports the contract."""
 
@@ -670,7 +687,7 @@ class QmdMemoryProvider(_QmdProvider):
         """Apply the same active-tombstone snapshot to every row in this search."""
 
         catalog = None
-        if os.environ.get("MEMFW_CATALOG_ADMIT_QMD") == "1" and query.strip() and limit >= 1:
+        if _catalog_admit_qmd_enabled() and query.strip() and limit >= 1:
             try:
                 catalog = _catalog_admission(tenant)
             except (

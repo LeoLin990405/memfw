@@ -58,10 +58,16 @@ def object_record_from_metadata(
     *,
     legacy_privacy: str = "",
     effective_privacy: str | None = None,
+    tags_left_to_contract: bool = False,
     tombstone: Tombstone | None = None,
     join_status: str = "ok",
 ) -> ObjectRecord:
     """Map readonly metadata, using its resolved MM0 privacy when supplied.
+
+    ``tags_left_to_contract=True`` (fix070r3 C1, catalog-v1 §4 "Tag class
+    matching", Leo 2026-11-26): ``effective_privacy`` was resolved without any
+    ``privacy:``/``sensitivity:`` tag, so every tag stays for the contract and
+    the tag verdict is the contract's alone (strictest still wins).
 
     ``effective_privacy`` already includes missing/empty ``privacy`` handling,
     the vault legacy default and every privacy/sensitivity label. In that mode
@@ -75,7 +81,8 @@ def object_record_from_metadata(
         tags = tuple(
             tag
             for tag in tags
-            if not isinstance(tag, str)
+            if tags_left_to_contract
+            or not isinstance(tag, str)
             # Drop exactly the tags MM0 already counted (read_path tag_levels:
             # no trimming). Others stay for the contract (catalog-v1 §4,
             # 070-N45), which can only make the result stricter.

@@ -934,7 +934,18 @@ def _canonical(value: Any) -> str:
 
 
 def _catalog_admit_qmd_enabled() -> bool:
-    return os.environ.get("MEMFW_CATALOG_ADMIT_QMD") == "1"
+    """admit-everywhere-v1 §1 (070-N50): on only for exactly ``"1"``.
+
+    Unset, ``"0"``, ``""`` and whitespace-only are off (legacy path); any other
+    value (``"true"``, ``"1 "`` ...) raises ``ValueError`` here, at the read.
+    """
+
+    value = os.environ.get("MEMFW_CATALOG_ADMIT_QMD")
+    if value is None or value == "0" or not value.strip():
+        return False
+    if value == "1":
+        return True
+    raise ValueError(f"MEMFW_CATALOG_ADMIT_QMD must be unset, '0' or '1', got {value[:20]!r}")
 
 
 def _load_catalog_tombstones() -> dict[str, Any]:

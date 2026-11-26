@@ -283,27 +283,37 @@ def _privacy_tag_class(tag: object) -> PrivacyClass | None:
     """Class of one ``privacy:<class>`` / ``sensitivity:<class>`` tag, else None.
 
     catalog-v1 §4 (Leo 2026-11-25, 070-N45): the tag is recognised after
-    trimming surrounding whitespace, the prefix compared case-insensitively,
-    and ``<class>`` maps through the §4 table. An empty or whitespace-only
-    ``<class>`` is unknown (070-N46; never relaxed to public). Legacy ``sensitivity:private`` keeps its existing
-    ``local-private`` meaning.
+    trimming surrounding whitespace, the prefix compared case-insensitively.
+    Tag class matching (Leo 2026-11-26): ``<class>`` is compared literally
+    against the §4 table, not case-folded and not trimmed, so
+    ``privacy:PUBLIC`` and ``privacy: public`` are unknown. An empty class is
+    unknown (the empty-is-public row is a field rule only). ``private`` maps to
+    ``local-private`` in a ``sensitivity:`` tag only.
     """
 
     if not isinstance(tag, str):
         return None
-    text = tag.lstrip()
+    text = tag.strip()
     lowered = text.lower()
     for prefix in _PRIVACY_TAG_PREFIXES:
         if lowered.startswith(prefix):
             value = text[len(prefix) :]
-            if not value.strip():
-                # A tag that names no class declares nothing usable; it fails
-                # closed instead of reading as an absent (public) value.
-                return "unknown"
-            if prefix == "sensitivity:" and value.strip().lower() == "private":
+            if prefix == "sensitivity:" and value == "private":
                 return "local-private"
-            return normalize_privacy(value)
+            return _TAG_CLASS_TABLE.get(value, "unknown")
     return None
+
+
+# catalog-v1 §4 table, literal classes a tag may name. "" is absent on purpose:
+# a tag with an empty class is unknown (Leo 2026-11-26).
+_TAG_CLASS_TABLE: dict[str, PrivacyClass] = {
+    "none": "public",
+    "null": "public",
+    "public": "public",
+    "fleet": "shared",
+    "shared": "shared",
+    "local-private": "local-private",
+}
 
 
 def _tag_class(obj: ObjectRecord) -> PrivacyClass:
