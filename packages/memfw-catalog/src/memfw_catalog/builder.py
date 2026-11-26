@@ -1066,7 +1066,13 @@ class CatalogBuilder:
             if declared != relative or "tenant" not in metadata or "privacy" not in metadata:
                 raise CatalogError("invalid_note_sidecar")
             tenant = _tenant(metadata.get("tenant"))
-            privacy = normalize_privacy(metadata.get("privacy"))
+            # catalog-store-v1 §5 (Leo 2026-11-25, 070-N46): a confirmed sidecar's
+            # privacy is required. Null, empty or whitespace-only is a missing
+            # field; catalog-v1 §4 "empty -> public" does not apply here.
+            raw_privacy = metadata.get("privacy")
+            if raw_privacy is None or (isinstance(raw_privacy, str) and not raw_privacy.strip()):
+                raise CatalogError("invalid_note_sidecar")
+            privacy = normalize_privacy(raw_privacy)
             if privacy == "unknown" or (tenant and tenant not in known_tenants):
                 raise CatalogError("invalid_note_sidecar")
             ref = note_paths[relative]

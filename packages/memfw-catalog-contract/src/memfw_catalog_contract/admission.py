@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import unicodedata
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field, fields
 from datetime import UTC, date, datetime
 from typing import Literal
@@ -28,8 +28,14 @@ def normalize_privacy(raw: object) -> PrivacyClass:
         return "public"
     if not isinstance(raw, str):
         return "unknown"
+    if raw == "":
+        return "public"
+    # catalog-v1 §4 (Leo 2026-11-25, 070-N46): "empty" is the zero-length
+    # string only; a whitespace-only value is not empty and maps to unknown.
     value = raw.strip().lower()
-    if value in {"", "none", "null", "public"}:
+    if not value:
+        return "unknown"
+    if value in {"none", "null", "public"}:
         return "public"
     if value in {"fleet", "shared"}:
         return "shared"
@@ -254,30 +260,63 @@ def _clearance(values: frozenset[str] | None, profile: AdmissionProfile) -> froz
     return frozenset(result)
 
 
+_PRIVACY_TAG_PREFIXES = ("privacy:", "sensitivity:")
+
+
+def _strictest(classes: Iterable[PrivacyClass]) -> PrivacyClass:
+    """Strictest class; on equal strictness (public/shared) the first one wins."""
+
+    result: PrivacyClass | None = None
+    for value in classes:
+        if result is None or _PRIVACY_ORDER[value] > _PRIVACY_ORDER[result]:
+            result = value
+    return "public" if result is None else result
+
+
+def _privacy_tag_class(tag: object) -> PrivacyClass | None:
+    """Class of one ``privacy:<class>`` / ``sensitivity:<class>`` tag, else None.
+
+    catalog-v1 §4 (Leo 2026-11-25, 070-N45): the tag is recognised after
+    trimming surrounding whitespace, the prefix compared case-insensitively,
+    and ``<class>`` maps through the §4 table. An empty or whitespace-only
+    ``<class>`` is unknown (070-N46; never relaxed to public). Legacy ``sensitivity:private`` keeps its existing
+    ``local-private`` meaning.
+    """
+
+    if not isinstance(tag, str):
+        return None
+    text = tag.lstrip()
+    lowered = text.lower()
+    for prefix in _PRIVACY_TAG_PREFIXES:
+        if lowered.startswith(prefix):
+            value = text[len(prefix) :]
+            if not value.strip():
+                # A tag that names no class declares nothing usable; it fails
+                # closed instead of reading as an absent (public) value.
+                return "unknown"
+            if prefix == "sensitivity:" and value.strip().lower() == "private":
+                return "local-private"
+            return normalize_privacy(value)
+    return None
+
+
 def _tag_class(obj: ObjectRecord) -> PrivacyClass:
+    classes: list[PrivacyClass] = []
     if obj.sensitivity_class is not None:
-        tagged = normalize_privacy(obj.sensitivity_class)
-    else:
-        sensitivity = [
-            tag[len("sensitivity:") :].strip().lower()
-            for tag in obj.tags
-            if isinstance(tag, str) and tag.lower().startswith("sensitivity:")
-        ]
-        if not sensitivity:
-            tagged = "local-private" if obj.sensitivity_private else "public"
-        elif all(value == "private" for value in sensitivity):
-            tagged = "local-private"
-        else:
-            tagged = "unknown"
-    if obj.sensitivity_private and _PRIVACY_ORDER[tagged] < _PRIVACY_ORDER["local-private"]:
-        return "local-private"
-    return tagged
+        classes.append(normalize_privacy(obj.sensitivity_class))
+    for tag in obj.tags:
+        tagged = _privacy_tag_class(tag)
+        if tagged is not None:
+            classes.append(tagged)
+    if obj.sensitivity_private:
+        classes.append("local-private")
+    return _strictest(classes)
 
 
 def _privacy(obj: ObjectRecord) -> PrivacyClass:
-    declared = normalize_privacy(obj.privacy)
-    tagged = _tag_class(obj)
-    return declared if _PRIVACY_ORDER[declared] >= _PRIVACY_ORDER[tagged] else tagged
+    """Strictest of the privacy field, the sensitivity field and every tag (§4)."""
+
+    return _strictest((normalize_privacy(obj.privacy), _tag_class(obj)))
 
 
 class _Unparsable(ValueError):
