@@ -306,13 +306,10 @@ def test_endpoint_path_used_verbatim(stub):
     assert [r["path"] for r in s.log] == ["/deep/custom/rank?tag=7"], [r["path"] for r in s.log]
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
-    "规范不清：spec.md Requirement: Default rerank backend / Scenario: enabled without backend 与 "
-    "rerank-http-v1 §1.3 规定开启 rerank 但未写 backend 时用 llama.cpp；评测工具接口说明把 backend 列为必填，"
-    "缺失即 rerank_config_missing:backend。按「契约优先」此处按 spec 断言，tip 拒绝该配置。"))
 def test_scenario_enabled_without_backend_defaults_to_llamacpp(stub):
     """spec.md Requirement: Default rerank backend / Scenario: enabled without backend;
-    rerank-http-v1.md §1.3: no backend -> llama.cpp, Jina wire format at /v1/rerank."""
+    rerank-http-v1.md §1.3 (EVT-1, evaluation-tool arm named); eval-tool-v1.md §2 rerank_backend:
+    no backend -> llama.cpp, Jina wire format at /v1/rerank."""
     arms = sb.require("eval.tool.arms")
     R = sb.require("eval.tool.rerank")
     s = stub(jina_by_text({}))
@@ -436,8 +433,9 @@ def test_rerank_timing_segment_zero_when_off(tmp_path, arm_extra):
 
 
 @pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
-    "规范不清：eval-tool-v1 §5 说 rerank「这一段没有运行时也写 0，不记空操作耗时」；head 为空（outcome empty，"
-    "零请求）时 tip 仍按时钟记 rerank 段（计数时钟下为 1000ms）。接口说明第 7 步只说「围绕 rerank 步骤计时」。"))
+    "待修：EVT-3 已裁定 A（改实现，eval-tool-v1 §5「这一段没有运行时也写 0，不记空操作耗时」）；"
+    "fix080/evalrerank @ 854d184e 未做，head 为空（outcome empty，零请求）时仍按时钟记 rerank 段（计数时钟下 1000ms）。"
+    "分类 2，裁定单允许留下一版；修好后本条会 XPASS(strict) 报红，届时摘标记。"))
 def test_rerank_timing_zero_for_empty_head(tmp_path, stub):
     """eval-tool-v1.md §5; interface note runner step 6: empty head -> no request,
     outcome empty; the rerank segment of a no-op is written as 0."""
@@ -475,21 +473,46 @@ def test_rerank_timing_measured_when_run(tmp_path, stub):
     assert t["total"]["p50"] == pytest.approx(sum(t[x]["p50"] for x in ("encode", "retrieve", "fuse", "rerank"))), t
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
-    "规范不清：eval-tool-v1 §2 写「开关为 true 但没有配置模型时同样不调用，并且写 0」（上一版工具接受 "
-    "rerank:true 并写 0）；tip 按接口说明拒绝，退出码 2、stderr=rerank_config_missing。按「契约优先」断言契约。"))
-def test_rerank_true_without_model_runs_and_writes_zero(tmp_path, stub):
-    """eval-tool-v1.md §2 (rerank row) and §5: rerank true with no external model
-    configured -> no call, rerank segment 0, run completes (exit 0)."""
-    sb.require("eval.tool.rerank")  # baseline: clean failure, not an xfail
+def test_rerank_true_without_backend_block_rejected_exit_2(tmp_path, stub):
+    """eval-tool-v1.md §2 rerank row (Leo 2026-11-25, EVT-2, amended): rerank true without
+    rerank_backend -> rejected, reason rerank_config_missing; §8: exit 2, stderr only the
+    reason code; no request is made (not to a stub, not via a proxy)."""
+    sb.require("eval.tool.rerank")  # baseline: clean failure
     trap = stub(lambda body, path, nth: (500, b"{}", 0))
     proxy_env = {v: trap.url("") for v in ("HTTP_PROXY", "http_proxy", "ALL_PROXY")}
     b = order_bank(tmp_path / "bank")
     proc, out = run_cli(tmp_path, b["root"], [arm("a", rerank=True)], extra_env=proxy_env)
-    assert proc.returncode == 0, (proc.returncode, proc.stderr)
-    summary = json.loads((out / "summary.json").read_text())
-    assert summary["arms"]["a"]["timing_ms"]["rerank"]["p50"] == 0, summary["arms"]["a"]["timing_ms"]
+    assert proc.returncode == 2, (proc.returncode, proc.stderr, proc.stdout[:300])
+    assert proc.stderr.strip() == "rerank_config_missing", proc.stderr
     assert trap.log == [], trap.log
+
+
+def test_cli_manifest_same_for_omitted_and_explicit_llamacpp_backend(tmp_path, stub):
+    """eval-tool-v1.md §2 rerank_backend (Leo 2026-11-25, EVT-1): backend omitted -> llama.cpp per
+    rerank-http-v1 §1.3; the normalised block (backend written out) goes into manifest.json, so
+    omitting backend and writing "llama.cpp" explicitly give the same manifest."""
+    s = stub(jina_keyword("teapot"))
+    b = order_bank(tmp_path / "bank")
+    explicit = rr_arm("rr", s.url())
+    assert explicit["rerank_backend"]["backend"] == "llama.cpp", explicit
+    omitted = rr_arm("rr", s.url())
+    del omitted["rerank_backend"]["backend"]
+    p1, o1 = run_cli(tmp_path, b["root"], [arm("base", rerank=False), omitted], out="omitted")
+    n1 = len(s.log)
+    p2, o2 = run_cli(tmp_path, b["root"], [arm("base", rerank=False), explicit], out="explicit")
+    assert p1.returncode == p2.returncode == 0, (p1.returncode, p1.stderr, p2.returncode, p2.stderr)
+    m1, m2 = (o1 / "manifest.json").read_bytes(), (o2 / "manifest.json").read_bytes()
+    assert m1 == m2, _diff(m2, m1)
+    marm = {a["name"]: a for a in json.loads(m1)["arms"]}["rr"]
+    assert marm["rerank_backend"]["backend"] == "llama.cpp", marm
+    # same wire format on both runs (Jina body keys), same number of requests
+    assert n1 > 0 and len(s.log) == 2 * n1, (n1, len(s.log))
+    assert all(set(r["body"]) == {"model", "query", "documents", "top_n"} for r in s.log), \
+        [sorted(r["body"]) for r in s.log]
+    assert [r["path"] for r in s.log[:n1]] == [r["path"] for r in s.log[n1:]], [r["path"] for r in s.log]
+    s1 = sb.strip_timing(json.loads((o1 / "summary.json").read_text()))
+    s2 = sb.strip_timing(json.loads((o2 / "summary.json").read_text()))
+    assert s1 == s2, (s1, s2)
 
 
 # ==========================================================================
@@ -636,13 +659,13 @@ def test_valid_boundary_value_per_key(key, value):
     assert got["rerank_backend"][key] == want, (key, got["rerank_backend"])
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
-    "规范不清：接口说明要求 endpoint 是 http/https 且「原样使用」，CONVENTIONS §6.1 要求测纯空白/带空白；"
-    "tip 接受首尾带空格的 endpoint（normalised 里仍带空格），原样使用的 URL 已不是合法 URL。"))
-@pytest.mark.parametrize("ep", [" http://127.0.0.1:9/v1/rerank", "http://127.0.0.1:9/v1/rerank "],
-                         ids=["leading_space", "trailing_space"])
+@pytest.mark.parametrize("ep", [" http://127.0.0.1:9/v1/rerank", "http://127.0.0.1:9/v1/rerank ",
+                                "\thttp://127.0.0.1:9/v1/rerank", "http://127.0.0.1:9/v1/rerank\n"],
+                         ids=["leading_space", "trailing_space", "leading_tab", "trailing_newline"])
 def test_endpoint_with_surrounding_whitespace_rejected(ep):
-    """Interface note (endpoint: str, http/https, loopback, used verbatim); CONVENTIONS §6.1 whitespace."""
+    """eval-tool-v1.md §2 rerank_backend + rerank-http-v1.md §1.6 (Leo 2026-11-25, EVT-4/5):
+    endpoint is whitespace-sensitive; leading/trailing whitespace (incl. \t, \n) ->
+    rerank_config_invalid:endpoint, not stripped. CONVENTIONS §6.1 whitespace."""
     got = _validate(arm("a", rerank=True, rerank_backend=raw_cfg(endpoint=ep)))
     assert got == "ValueError:rerank_config_invalid:endpoint", (repr(ep), got)
 
