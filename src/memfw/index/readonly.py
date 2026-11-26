@@ -34,7 +34,7 @@ from urllib.parse import quote
 import yaml
 
 #: The ``read_path.READ_PATH_VERSION`` this file needs.
-REQUIRED_READ_PATH_VERSION = 2
+REQUIRED_READ_PATH_VERSION = 3
 
 
 def _check_read_path(module: Any, origin: str) -> Any:
@@ -530,7 +530,8 @@ def _catalog_admit_document(
         )
     except (ImportError, TypeError, ValueError, UnicodeError, OverflowError):
         return False
-    return verdict.kept
+    kept = verdict.kept
+    return kept if isinstance(kept, bool) else False
 
 
 def _legacy_visible_related(

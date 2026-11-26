@@ -115,3 +115,12 @@ ignore_missing_imports = true
 module = ["jieba", "jieba.*", "bm25s", "bm25s.*"]
 ignore_missing_imports = true
 
+[[tool.mypy.overrides]]
+module = [
+    "memfw_catalog",
+    "memfw_catalog.*",
+    "memfw_catalog_contract",
+    "memfw_catalog_contract.*",
+]
+ignore_missing_imports = true
+

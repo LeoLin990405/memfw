@@ -1,10 +1,10 @@
 """fix070r3 C1: FTS catalog admission must not wrongly refuse §4 tags (synthetic data only).
 
 Codex pre-audit, list item 1 (FTS half): with ``MEMFW_CATALOG_ADMIT_FTS`` on,
-MM0 (``read_path.tag_levels``) counts ``sensitivity:public`` as ``unknown`` and
-``object_record_from_metadata`` dropped the tag, so the contract could not
-classify it; the same metadata admitted directly by ``admit()`` was kept.
-catalog-v1 §4: ``sensitivity:public`` is ``public``; strictest class wins.
+``object_record_from_metadata`` used to drop ``sensitivity:`` tags before the
+contract could classify them. The tag is kept, and catalog-v1 §4 (also MM0's
+``read_path.tag_levels``) reads ``sensitivity:public`` as ``public``. Strictest
+class wins.
 
 Not covered here on purpose (awaiting Leo): ``sensitivity:private`` mapping,
 case/whitespace normalisation of the tag class, empty class, public/shared tie.
@@ -22,8 +22,7 @@ from memfw_catalog_contract.admission import _privacy
 
 from memfw.core.catalog_admit import compat_profile, object_record_from_metadata
 from memfw.core.repository import Repository
-from memfw.index import MemoryIndex
-from memfw.index import read_path
+from memfw.index import MemoryIndex, read_path
 from memfw.index.readonly import _catalog_admit_document, search_vault
 
 PUBLIC = frozenset({"public"})
@@ -128,7 +127,7 @@ def test_adapter_chain_matches_direct_admit_for_allowed_tags(
 
 def test_sensitivity_public_record_keeps_the_tag_for_the_contract() -> None:
     metadata = _metadata(["sensitivity:public", "topic:x"])
-    assert read_path.metadata_level(metadata, "public") == "unknown"  # MM0 alone
+    assert read_path.metadata_level(metadata, "public") == "public"  # §4 tag class
     record = object_record_from_metadata(
         "alpha",
         metadata,
@@ -153,7 +152,13 @@ def test_full_mm0_result_with_tags_counted_stays_strict() -> None:
 
 
 # Leo 2026-11-26 "Tag class matching": literal class, empty class is unknown.
-LITERAL_UNKNOWN = ["privacy:PUBLIC", "privacy:Shared", "privacy: public", "privacy:", "sensitivity:"]
+LITERAL_UNKNOWN = [
+    "privacy:PUBLIC",
+    "privacy:Shared",
+    "privacy: public",
+    "privacy:",
+    "sensitivity:",
+]
 
 
 @pytest.mark.parametrize("tag", LITERAL_UNKNOWN)

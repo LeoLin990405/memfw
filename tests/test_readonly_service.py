@@ -2021,12 +2021,12 @@ def test_stale_read_path_beside_readonly_refuses_to_start(tmp_path: Path) -> Non
 
     script = _deploy(tmp_path / "remote", "memfw_readonly_service.py", "readonly.py")
     current = _DEPLOY_FILES["read_path.py"].read_text(encoding="utf-8")
-    stale = current.replace("READ_PATH_VERSION = 2\n", "")
+    stale = current.replace("READ_PATH_VERSION = 3\n", "")
     assert stale != current
     (script.parent / "read_path.py").write_text(stale, encoding="utf-8")
     completed = _run_script(script, "", block=True)
     assert completed.returncode != 0
-    assert "version 1, older than the 2" in completed.stderr
+    assert "version 1, older than the 3" in completed.stderr
     assert "docs/READONLY-SERVICE-UPGRADE.md" in completed.stderr
 
 
@@ -2042,7 +2042,7 @@ def test_script_refuses_a_stale_pair_of_library_files(tmp_path: Path) -> None:
     (script.parent / "readonly.py").write_text(unchecked, encoding="utf-8")
     read_path = _DEPLOY_FILES["read_path.py"].read_text(encoding="utf-8")
     (script.parent / "read_path.py").write_text(
-        read_path.replace("READ_PATH_VERSION = 2\n", ""), encoding="utf-8"
+        read_path.replace("READ_PATH_VERSION = 3\n", ""), encoding="utf-8"
     )
     completed = _run_script(script, "", block=True)
     assert completed.returncode != 0

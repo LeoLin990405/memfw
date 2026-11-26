@@ -365,7 +365,8 @@ class MemoryHybridRetriever:
                     include_history=include_history,
                 ),
             )
-            return verdict.kept
+            kept = verdict.kept
+            return kept if isinstance(kept, bool) else False
         if include_history:
             return True
         if as_of is not None:

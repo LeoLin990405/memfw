@@ -1081,7 +1081,10 @@ def _legacy__skip_reason(
             off_host=False,
         ),
     )
-    return verdict.reason
+    reason = verdict.reason
+    if isinstance(reason, str) or reason is None:
+        return reason
+    return None
 
 _skip_reason = _legacy__skip_reason
 
@@ -1701,7 +1704,7 @@ def _expiry(record: Mapping[str, Any]) -> tuple[datetime | None, bool]:
     return (min(stamps) if stamps else None), False
 
 
-def _legacy_filter_decision(
+def _catalog_filter_decision(
     record: Mapping[str, Any],
     settings: FilterSettings,
     *,
@@ -1744,7 +1747,7 @@ def _legacy_filter_decision(
     return reason, list(verdict.labels)
 
 
-filter_decision = _legacy_filter_decision
+filter_decision = _catalog_filter_decision
 
 
 def _legacy_filter_decision(

@@ -16,10 +16,12 @@ a tab, an anchor, alias or type tag, a nested item, a list item that is
 empty, starts with an indicator character, contains ``": "`` or ends with
 ``:``), is ``None``: the caller counts it as unreadable and skips it, never guesses.
 
-``privacy_class`` mirrors core's rule (``memfw.projection.tag_privacy_class``
-and ``memfw.recall.policy.classify_privacy`` as ``meta_from_document``
-combines them) and may only be stricter: ``tests/test_swap_drills.py``
-cross-checks it against core for a corpus of tag variants.
+``privacy_class`` reads the same keys core does, plus a top-level
+``sensitivity`` field. A ``sensitivity:`` tag uses the literal catalog-v1 §4
+class (not case-folded, not trimmed); that can differ from
+``memfw.projection.tag_privacy_class``, which still case-folds. The
+``privacy:`` tag branch is unchanged. ``tests/test_swap_drills.py``
+cross-checks a corpus of tag variants.
 """
 
 from __future__ import annotations
@@ -62,8 +64,34 @@ def _declared_class(value: str) -> PrivacyClass:
     return "unknown"
 
 
+def _reference_sensitivity(class_text: str) -> PrivacyClass:
+    """Map one literal or already-folded sensitivity class into this reader.
+
+    This reader has no ``shared`` class. ``public`` is ``none`` (visible).
+    ``shared`` and ``fleet`` stay ``unknown`` so a deriver does not export them
+    as unrestricted. ``local-private`` and ``private`` are ``local-private``.
+    """
+
+    if class_text == "public":
+        return "none"
+    if class_text in {"local-private", "private"}:
+        return "local-private"
+    return "unknown"
+
+
 def _sensitivity_class(value: str) -> PrivacyClass:
-    return "local-private" if value.strip().lower() == "private" else "unknown"
+    """Top-level sensitivity field: trim and case-fold, then :func:`_reference_sensitivity`."""
+
+    return _reference_sensitivity(value.strip().lower())
+
+
+def _sensitivity_tag_class(tag: str) -> PrivacyClass:
+    """Literal class of a ``sensitivity:`` tag. The prefix is case-insensitive."""
+
+    prefix = "sensitivity:"
+    if len(tag) < len(prefix) or tag[: len(prefix)].lower() != prefix:
+        return "unknown"
+    return _reference_sensitivity(tag[len(prefix) :])
 
 
 def strictest(classes: Iterable[PrivacyClass]) -> PrivacyClass:
@@ -77,11 +105,16 @@ def strictest(classes: Iterable[PrivacyClass]) -> PrivacyClass:
 
 
 def _legacy_tags_privacy_class(tags: Iterable[str]) -> PrivacyClass:
-    """Class from ``privacy:*`` and ``sensitivity:*`` tags, any case, strictest wins.
+    """Class from ``privacy:*`` and ``sensitivity:*`` tags; the strictest wins.
 
-    ``sensitivity:private`` is ``local-private``, any other ``sensitivity:``
-    value ``unknown``; a ``privacy:`` value is ``none`` for the public values,
+    A ``privacy:`` value is case-folded: ``none`` for the public values,
     ``local-private`` for ``local-private`` and ``unknown`` otherwise.
+    A ``sensitivity:`` class is literal (catalog-v1 §4). ``public`` is
+    ``none``. This reader has no shared class, so ``shared`` and ``fleet``
+    stay ``unknown`` (not exported as unrestricted). ``local-private`` and
+    ``private`` are ``local-private``. Anything else, including ``PUBLIC`` or
+    a space after the colon, is ``unknown``. The prefix is case-insensitive.
+    A leading space does not match it.
     """
 
     classes: list[PrivacyClass] = []
@@ -89,8 +122,8 @@ def _legacy_tags_privacy_class(tags: Iterable[str]) -> PrivacyClass:
         lowered = tag.lower()
         if lowered.startswith("privacy:"):
             classes.append(_declared_class(tag.split(":", 1)[1]))
-        elif lowered.startswith("sensitivity:"):
-            classes.append(_sensitivity_class(tag.split(":", 1)[1]))
+        elif len(tag) >= 12 and tag[:12].lower() == "sensitivity:":
+            classes.append(_sensitivity_tag_class(tag))
     return strictest(classes)
 
 

@@ -147,8 +147,10 @@ def meta_from_document(document: MemoryDocument) -> MemoryMeta:
     (:func:`memfw.projection.tag_privacy_class`): any case, only
     ``sensitivity:private`` is ``local-private``, and any other
     ``sensitivity:`` value is ``unknown`` (fail closed). A hand-added
-    top-level ``sensitivity`` key counts like those tags
-    (:func:`memfw.ports.privacy.sensitivity_key_levels`), strictest wins.
+    top-level ``sensitivity`` key is folded in afterwards
+    (:func:`memfw.ports.privacy.sensitivity_key_levels`): ``unknown`` forces
+    this class to ``unknown``, and ``local-private`` promotes a ``none``
+    class. ``public`` and ``shared`` do not.
     """
 
     privacy_values: list[str] = []
@@ -170,7 +172,7 @@ def meta_from_document(document: MemoryDocument) -> MemoryMeta:
     key_levels = sensitivity_key_levels(document.top_level_sensitivity)
     if "unknown" in key_levels:
         tag_class = "unknown"
-    elif key_levels and tag_class == "none":
+    elif "local-private" in key_levels and tag_class == "none":
         tag_class = "local-private"
     return MemoryMeta(
         memory_id=document.id,

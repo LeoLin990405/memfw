@@ -14,15 +14,19 @@ The level a reader acts on is the strictest of:
   ``fleet`` → shared, ``local-private`` → local-private, the recall "no
   restriction" spellings (``none``, ``null``, empty) add nothing, anything
   else → unknown;
-* every ``sensitivity:<value>`` tag, read like
-  ``memfw.projection.tag_privacy_class``: ``private`` → local-private, any
-  other value → unknown;
-* a top-level ``sensitivity`` key (a hand edit, kept on rewrite), read
-  like the fail-closed reference reader (``memfw.ports.reference._vault``):
-  no value, ``null``, ``""`` or an empty list adds nothing; ``private`` (any
-  case, surrounding space ignored) → local-private; any other value,
-  including a non-string one, → unknown. A list adds one level per item, and
-  there an item that is not ``private`` (``null`` included) is unknown.
+* every ``sensitivity:<value>`` tag (catalog-v1 §4): the prefix is
+  case-insensitive and the ``<class>`` is literal (not trimmed, not
+  case-folded). ``public`` → public, ``shared`` and ``fleet`` → shared,
+  ``local-private`` → local-private, ``private`` → local-private, anything
+  else (including ``PUBLIC``, a space after the colon, or an empty class)
+  → unknown. A leading space does not match the prefix;
+* a top-level ``sensitivity`` key (a hand edit, kept on rewrite): no value,
+  ``null``, ``""`` or an empty list adds nothing. A present string is trimmed
+  and case-folded: ``public`` → public, ``shared`` and ``fleet`` → shared,
+  ``local-private`` → local-private, ``private`` → local-private (kept; §4
+  states that alias for a tag only). Whitespace-only, ``none``, ``null`` and
+  any other value, including a non-string, → unknown. A list adds one level
+  per item.
 
 Tags can only make a memory stricter, never looser. A clearance is the set of
 levels an exit may return. ``None`` means the exit has no clearance configured
@@ -132,7 +136,10 @@ def legacy_default_from_config(config: Mapping[str, Any] | None) -> str:
 
 
 def tag_levels(tags: Iterable[Any]) -> list[PrivacyLevel]:
-    """Levels the ``privacy:*`` and ``sensitivity:*`` tags impose (any case)."""
+    """Levels the ``privacy:*`` and ``sensitivity:*`` tags impose.
+
+    ``privacy:`` values are case-folded. ``sensitivity:`` classes are literal.
+    """
 
     levels: list[PrivacyLevel] = []
     for tag in tags:
@@ -150,15 +157,44 @@ def tag_levels(tags: Iterable[Any]) -> list[PrivacyLevel]:
                 levels.append("local-private")
             else:
                 levels.append("unknown")
-        elif lowered.startswith("sensitivity:"):
-            value = lowered.split(":", 1)[1].strip()
-            levels.append("local-private" if value == "private" else "unknown")
+        elif (
+            len(text) >= len(_SENSITIVITY_PREFIX)
+            and text[: len(_SENSITIVITY_PREFIX)].lower() == _SENSITIVITY_PREFIX
+        ):
+            levels.append(_sensitivity_tag_level(text[len(_SENSITIVITY_PREFIX) :]))
     return levels
 
 
-def _sensitivity_item(value: Any) -> PrivacyLevel:
-    if isinstance(value, str) and value.strip().lower() == "private":
+_SENSITIVITY_PREFIX = "sensitivity:"
+
+
+def _sensitivity_tag_level(class_text: str) -> PrivacyLevel:
+    """Literal ``<class>`` of a ``sensitivity:`` tag (catalog-v1 §4)."""
+
+    if class_text == "public":
+        return "public"
+    if class_text in {"shared", "fleet"}:
+        return "shared"
+    if class_text == "local-private":
         return "local-private"
+    if class_text == "private":
+        return "local-private"
+    return "unknown"
+
+
+def _sensitivity_item(value: Any) -> PrivacyLevel:
+    """Top-level ``sensitivity`` field: trim and case-fold. See the module docstring."""
+
+    if isinstance(value, str):
+        folded = value.strip().lower()
+        if folded == "public":
+            return "public"
+        if folded in {"shared", "fleet"}:
+            return "shared"
+        if folded == "local-private":
+            return "local-private"
+        if folded == "private":
+            return "local-private"
     return "unknown"
 
 

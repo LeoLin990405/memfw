@@ -123,11 +123,11 @@ def _concept(document: MemoryDocument, generated_by: str) -> tuple[str, str, dic
     # Only when the memory sets it, so bundles of older memories are unchanged.
     if document.privacy is not None:
         memfw["privacy"] = document.privacy
-    # A hand-added top-level ``sensitivity`` key only restricts, and it is not
-    # part of the bundle: export its effect instead. Every level it imposes is
-    # ``local-private`` or ``unknown``, so the concept travels as
-    # ``local-private`` (an importer keeps that, never looser).
-    if sensitivity_key_levels(document.top_level_sensitivity):
+    # A hand-added top-level ``sensitivity`` key is not part of the bundle.
+    # Export a restricting effect only: ``local-private`` or ``unknown`` travels
+    # as ``local-private``. ``public`` and ``shared`` do not tighten the export.
+    key_levels = sensitivity_key_levels(document.top_level_sensitivity)
+    if any(level in {"local-private", "unknown"} for level in key_levels):
         memfw["privacy"] = "local-private"
     if document.experience is not None:
         memfw["experience"] = document.experience.model_dump(mode="json")

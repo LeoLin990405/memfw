@@ -83,8 +83,8 @@ def annotate(
 
 #: Bumped whenever the privacy rules here change; ``readonly.py`` refuses to
 #: load an older copy, so a partial deploy fails at startup instead of
-#: serving under the old rules. 2: the top-level ``sensitivity`` key.
-READ_PATH_VERSION = 2
+#: serving under the old rules. 3 is the §4 sensitivity field/tag classification.
+READ_PATH_VERSION = 3
 
 PRIVACY_LEVELS = ("public", "shared", "local-private")
 _PRIVACY_RANK = {"public": 0, "shared": 1, "local-private": 2, "unknown": 3}
@@ -118,7 +118,8 @@ def legacy_default_from_config(config: Mapping[str, Any] | None) -> str:
 def tag_levels(tags: Iterable[Any]) -> list[str]:
     levels: list[str] = []
     for tag in tags:
-        lowered = str(tag).lower()
+        text = str(tag)
+        lowered = text.lower()
         if lowered.startswith("privacy:"):
             value = lowered.split(":", 1)[1].strip()
             if value in _TAG_NO_RESTRICTION:
@@ -131,18 +132,49 @@ def tag_levels(tags: Iterable[Any]) -> list[str]:
                 levels.append("local-private")
             else:
                 levels.append("unknown")
-        elif lowered.startswith("sensitivity:"):
-            value = lowered.split(":", 1)[1].strip()
-            levels.append("local-private" if value == "private" else "unknown")
+        elif (
+            len(text) >= len(_SENSITIVITY_PREFIX)
+            and text[: len(_SENSITIVITY_PREFIX)].lower() == _SENSITIVITY_PREFIX
+        ):
+            levels.append(_sensitivity_tag_level(text[len(_SENSITIVITY_PREFIX) :]))
     return levels
 
 
+_SENSITIVITY_PREFIX = "sensitivity:"
 SENSITIVITY_KEY = "sensitivity"
 
 
-def _sensitivity_item(value: Any) -> str:
-    if isinstance(value, str) and value.strip().lower() == "private":
+def _sensitivity_tag_level(class_text: str) -> str:
+    """Literal ``<class>`` of a ``sensitivity:`` tag (catalog-v1 §4)."""
+
+    if class_text == "public":
+        return "public"
+    if class_text in {"shared", "fleet"}:
+        return "shared"
+    if class_text == "local-private":
         return "local-private"
+    if class_text == "private":
+        return "local-private"
+    return "unknown"
+
+
+def _sensitivity_item(value: Any) -> str:
+    """Top-level ``sensitivity`` field: trim and case-fold.
+
+    ``private`` stays ``local-private`` (existing field mapping; §4 states that
+    alias for a ``sensitivity:`` tag only, so the field is not remapped).
+    """
+
+    if isinstance(value, str):
+        folded = value.strip().lower()
+        if folded == "public":
+            return "public"
+        if folded in {"shared", "fleet"}:
+            return "shared"
+        if folded == "local-private":
+            return "local-private"
+        if folded == "private":
+            return "local-private"
     return "unknown"
 
 
