@@ -276,6 +276,10 @@ class _NoRows:
 _NO_ROWS = _NoRows()
 
 
+class _BudgetSpent(Exception):
+    """A plain helper call needed a statement after the query's budget was used."""
+
+
 def _exec_memory_fts(
     connection: sqlite3.Connection,
     match_expr: str,
@@ -286,11 +290,15 @@ def _exec_memory_fts(
 
     def execute(expr: str) -> Any:
         if not spend.take():
-            return _NO_ROWS
+            raise _BudgetSpent
         return connection.execute(_MATCH_SQL, (expr, limit))
 
     try:
         cursor = run_fts_match(match_expr, execute)
+    except _BudgetSpent as exc:
+        # No statement of this query succeeded and none may run: the query
+        # failed, so it stays unavailable rather than an ok empty result.
+        raise ProviderUnavailable("fts_query") from exc
     except sqlite3.Error as exc:
         raise ProviderUnavailable("fts_query") from exc
     if cursor is None:
@@ -372,9 +380,9 @@ def _and_then_or(connection: sqlite3.Connection, query: str, limit: int) -> list
     The whole call shares one two-statement budget. A valid query runs AND
     and, if that is empty, OR: two statements, as on the baseline. When
     SQLite rejects the AND, the guarded retry spends the second statement, so
-    OR is not executed and the result so far is returned. With fewer than two
-    guarded terms there is no OR left to try. OR on the guarded terms runs
-    only when the rejected AND sent no retry and a statement is left.
+    OR is not executed and the result so far is returned. When the guarded
+    list is empty no retry is sent and OR is not tried either: the primary
+    terms were rejected and nothing else is left to search.
     """
 
     primary = _quoted(_query_terms(query))
@@ -386,10 +394,7 @@ def _and_then_or(connection: sqlite3.Connection, query: str, limit: int) -> list
     if found or len(primary) == 1:
         return found
     if rejected:
-        # The primary terms are known to be rejected: OR uses the guarded list.
-        if len(guarded) < 2:
-            return found
-        return _exec_terms(connection, guarded, (), " OR ", limit, budget)[0]
+        return found
     return _exec_terms(connection, primary, guarded, " OR ", limit, budget)[0]
 
 
