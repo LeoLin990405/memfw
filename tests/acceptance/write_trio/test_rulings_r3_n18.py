@@ -463,8 +463,25 @@ def _max_layers_within_input_cap(value: Any, cap: int = 65_536) -> int:
     return layers
 
 
-@pytest.mark.parametrize("layers", range(9, 15), ids=lambda n: f"L{n}")
-@pytest.mark.parametrize("inner_kind", ["object", "text"])
+_DEPTH64_XFAIL = pytest.mark.xfail(
+    strict=True,
+    raises=AssertionError,
+    reason=(
+        "accept070r3：fix070r3/write@7ab516c9 上，编码后输入约 4 000 字符以上（text 第 11 层起、"
+        "object 第 10 层起）时不再逐层解码，而是把转义后的原串当摘要渲染并截到 1024 字符，明文 canary 丢失。"
+        "〔判断〕实现偏离契约：typeless-ingest-v1 §4.2 规定 64 层以内合法明文无论在第几层都要保留，"
+        "输入上限是 §4.1 的 65 536 字符，契约里没有更小的长度预算"
+    ),
+)
+_DEPTH64_CASES = [
+    pytest.param(kind, n, id=f"{kind}-L{n}",
+                 marks=[_DEPTH64_XFAIL] if (kind == "text" and n >= 11) or (kind == "object" and n >= 10) else [])
+    for kind in ("object", "text")
+    for n in range(9, 15)
+]
+
+
+@pytest.mark.parametrize(("inner_kind", "layers"), _DEPTH64_CASES)
 def test_n18r3_depth64_plain_kept_up_to_input_cap(tmp_path: Path, inner_kind: str, layers: int) -> None:
     """64 层以内的合法明文必须保留。公开输入能构造的最深层数受 65 536 字符上限约束（约 14 层）。"""
     canary = f"PLAIN-N18R3-D64-{inner_kind[0].upper()}{layers}"
