@@ -47,6 +47,7 @@ from tests.conversation_fixtures import (
     turn,
     write_store,
 )
+from tests.real_home_guard import assert_real_home_untouched, guard_provenance
 
 NOW = datetime(2026, 1, 6, 12, 0, tzinfo=UTC)
 
@@ -64,12 +65,14 @@ def real_home_untouched(isolated_home: Path, monkeypatch: pytest.MonkeyPatch) ->
     }
     for name, path in xdg_dirs.items():
         monkeypatch.setenv(name, str(path))
+    before = guard_provenance()
     yield
     assert Path.home() == isolated_home
     assert Path(os.environ["HOME"]) == isolated_home
     for name, path in xdg_dirs.items():
         assert Path(os.environ[name]) == path
         assert path.is_relative_to(isolated_home)
+    assert_real_home_untouched(isolated_home, since=before)
 
 
 class FakeBackend:
