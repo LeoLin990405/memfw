@@ -452,22 +452,38 @@ def test_a_public_or_shared_privacy_tag_does_not_tighten_a_public_record(tag: st
     _assert_classified_like_field(cat, record(privacy="public", tags=(tag,)), want, tag)
 
 
-@pytest.mark.parametrize("value", ["   ", "\t"], ids=["spaces", "tab"])
-def test_a_whitespace_only_sensitivity_class_is_unknown(value: str) -> None:
-    """catalog-v1 §4 :116-118: the sensitivity field keeps legacy normalisation, and
-    "a whitespace-only field value is ``unknown``" (070-N46).
-
-    Aligned 2026-11-26: ``spaces`` used to be a parameter of the next test
-    (expected: no effect, same as missing).
-    """
-    cat = contract()
-    _assert_classified_like_field(cat, with_field("sensitivity_class", value), "mystery",
-                                  f"sensitivity_class={value!r}", ALL_PROFILES)
+_EMPTYSENS_XFAIL = pytest.mark.xfail(
+    strict=True,
+    raises=AssertionError,
+    reason=(
+        "070-K1-emptysens：catalog-v1 §4『Empty sensitivity field』（Leo 2026-11-26）规定纯空白的"
+        "顶层 sensitivity 字段视同缺省、不起作用；实测 release/0.7.0-merge @ 13d9d659 上 admit() "
+        "仍把它判成 unknown（compat+privacy/strict/resolve/off-host 拒绝）。实现偏差"
+    ),
+)
 
 
-@pytest.mark.parametrize("value", [None, "", "public"], ids=["null", "empty", "public"])
+@pytest.mark.parametrize(
+    "value",
+    [
+        None, "",
+        pytest.param("   ", marks=_EMPTYSENS_XFAIL, id="spaces"),
+        pytest.param("\t", marks=_EMPTYSENS_XFAIL, id="tab"),
+        "none", "NULL", " null ", "public",
+    ],
+    ids=["null", "empty", "spaces", "tab", "str-none", "str-NULL", "pad-null", "public"],
+)
 def test_a_blank_sensitivity_class_has_no_effect(value: Any) -> None:
-    """catalog-v1 §3/§4: a blank sensitivity class is "no sensitivity", same as missing."""
+    """catalog-v1 §4 "Empty sensitivity field" (Leo 2026-11-26): empty, whitespace-only,
+    null, or ``none``/``null`` (case-insensitive, trimmed) is treated as absent.
+
+    Aligned 2026-11-26: the previous round (§11 of the acceptance report) split
+    ``spaces`` off into ``test_a_whitespace_only_sensitivity_class_is_unknown``
+    following the general "whitespace-only field is unknown" sentence; the new
+    paragraph is specific to the sensitivity field and takes precedence, so
+    that test is folded back here.  ``public`` stays: it is the least strict
+    class and changes nothing on a public record.
+    """
     cat = contract()
     got = all_verdicts(cat, with_field("sensitivity_class", value))
     want = all_verdicts(cat, with_field("sensitivity_class", MISSING))

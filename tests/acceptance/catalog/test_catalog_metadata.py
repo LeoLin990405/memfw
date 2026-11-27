@@ -750,7 +750,7 @@ def test_local_private_produces_a_privacy_label_in_the_resolve_stage(catalog) ->
     admitted the object when the clearance allowed the class, but dropped the
     ``privacy:local-private`` label (``labels=()``); the label only appeared
     in the compat and strict profiles.  Rev 26 reported it
-    (``/Users/leo/conductor-wt/inbox/reports/minimax-rev26-20261123.md``
+    (``<inbox>/reports/minimax-rev26-20261123.md``
     section 3.2, measured on ``kimi/catalog-contract@7e7ab31f``), and the
     developer fixed it in the same commit as the unknown-privacy fix,
     ``8bc762ba`` ("fix: close catalog admission privacy gaps"), which is an

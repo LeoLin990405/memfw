@@ -187,23 +187,12 @@ def tags_of(sens: str | None, ptag: str | None) -> tuple[str, ...]:
 
 
 #: Strict xfails: (layer, sens id, ptag id) -> reason.  Filled from measurement.
+#: History (2026-11-27): the 12 CLI strict xfails of 070-K2 (s-public, s-shared,
+#: UPPER-shared x no-ptag/p-public/p-shared/p-lp; measured at 5ba8117a as export
+#: admits / resolve filtered_privacy) XPASSed(strict) on grok/resolve-sensitivity
+#: @ e0459d23 (3.14 and 3.11); the markers were removed with the assertions
+#: unchanged.  The dict stays (empty) so a future deviation can be recorded.
 XFAIL: dict[tuple[str, str, str], str] = {}
-_K2_CLI = {
-    "s-public": ("070-K2 CLI: contract §4 `sensitivity:public` is public; measured at 5ba8117a "
-                 "(MEMFW_CATALOG_ADMIT_QMD=1): export admits it, resolve privacy_class=unknown -> "
-                 "filtered_privacy (build/resolve disagree)"),
-    "s-shared": ("070-K2 CLI: contract §4 `sensitivity:shared` is shared; measured: export admits, "
-                 "resolve privacy_class=unknown -> filtered_privacy"),
-    "UPPER-shared": ("070-K2 CLI: contract §4 prefix case-insensitive, `SENSITIVITY:shared` is shared; "
-                     "measured: export admits, resolve unknown -> filtered_privacy"),
-}
-for _sid, _why in _K2_CLI.items():
-    for _pid in ("no-ptag", "p-public", "p-shared", "p-lp"):
-        _extra = ""
-        if _pid == "p-lp":
-            _extra = (" (with privacy:local-private the class is local-private: clearance "
-                      "{public,shared,local-private} must admit; resolve refuses as unknown)")
-        XFAIL[("cli", _sid, _pid)] = _why + _extra
 
 
 def matrix(layer: str) -> list[Any]:

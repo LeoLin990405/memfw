@@ -237,19 +237,11 @@ def test_indicator4_shadow_mode_is_resolved_from_vault_yaml(tmp_path: Path):
     assert resolve_write_gate_mode(off_vault, environ={}) == "off"
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "write-gate-wiring-v1.md:16 names 'off' as one of the three fixed modes, so the "
-        "bare word 'off' has to resolve to the mode 'off'.  The implementation instead "
-        "lets YAML 1.1 coerce the bare word to the boolean False, and the mode parser "
-        "rejects booleans, so it raises ValueError.  That is an implementation "
-        "deviation in the already-merged M3/M9 scope; it is recorded here as an explicit "
-        "expectation instead of being left out of the suite.  strict=True on purpose: "
-        "once the implementation resolves the bare word, this test will XPASS(strict) "
-        "and fail, which forces the deviation to be closed instead of rotting silently."
-    ),
-)
+# History: this test carried a strict xfail (the bare word ``off`` used to be
+# coerced to YAML boolean False and rejected).  On release/0.7.0-merge @
+# 13d9d659 it XPASSes(strict); the marker was removed on 2026-11-26 with the
+# assertions unchanged (write-gate-wiring-v1 §1: ``off`` is one of the three
+# fixed modes).
 def test_indicator4_the_bare_word_off_resolves_to_the_off_mode(tmp_path: Path):
     """write-gate-wiring-v1.md:16 — the bare word ``off`` is one of the three modes."""
     from memfw.meta.wiring import resolve_write_gate_mode

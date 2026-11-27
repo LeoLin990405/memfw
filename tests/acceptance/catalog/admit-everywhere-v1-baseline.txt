@@ -1,0 +1,3 @@
+src/memfw/index/read_path.py::is_change_event
+src/memfw/meta/write_gate.py::WriteGate.evaluate
+src/memfw/ports/searchable.py::is_change_event

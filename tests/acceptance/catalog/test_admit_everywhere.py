@@ -590,7 +590,7 @@ def test_the_resolve_stage_fails_closed_on_unknown_privacy(catalog) -> None:
     stage a clearance that names ``unknown`` admitted an object whose privacy
     class was ``unknown`` -- the verdict came back with ``reason=None``.
     Rev 26 reported it
-    (``/Users/leo/conductor-wt/inbox/reports/minimax-rev26-20261123.md``
+    (``<inbox>/reports/minimax-rev26-20261123.md``
     section 3.1, measured on ``kimi/catalog-contract@7e7ab31f``), and the
     developer fixed it in ``8bc762ba`` ("fix: close catalog admission privacy
     gaps"), which is an ancestor of ``kimi/admit-everywhere`` @ ``eaf3fe7a``.
@@ -1151,7 +1151,7 @@ def test_the_architecture_scan_finds_nothing_after_the_migration(tmp_path) -> No
     **0** -- which is exactly what the old assertion was waiting for.  At
     ``eaf3fe7a`` this was the last remaining failure of the reverse kind (Kimi
     D19 milestone and the rev 35 report; both live under
-    ``/Users/leo/conductor-wt/inbox/`` -- ``milestones/kimi-D19.md`` and
+    ``<inbox>/`` -- ``milestones/kimi-D19.md`` and
     ``reports/kimi-rev35-20261123.md`` -- and neither file is inside this
     repository).
 

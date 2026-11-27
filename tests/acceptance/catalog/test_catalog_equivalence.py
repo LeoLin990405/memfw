@@ -68,15 +68,17 @@ KIND_CASES = frozenset({"type-change-event", "tag-change-event"})
 #:   while ``recall.policy.evaluate`` and ``projection.filter_decision`` have no
 #:   kind rule at all, so a marker-tagged memory is admitted by the product and
 #:   refused by the contract.
-#: * ``catalog-v1`` :110-111 states that the older ``projection.is_change_event``
+#: * ``catalog-v1`` §5 states that the older ``projection.is_change_event``
 #:   also accepted ``type: change-event`` and that this is "a documented
-#:   difference to align when branches merge".
+#:   difference to align when branches merge".  Aligned 2026-11-26: on the
+#:   0.7.0 integration merge (release/0.7.0-merge @ 13d9d659) the legacy build
+#:   no longer accepts the type field, so ``("type-change-event", "build")`` is
+#:   no longer a divergence and was removed from this set.
 DOCUMENTED_DIVERGENCES = frozenset(
     {
         ("tag-change-event", "compat"),
         ("tag-change-event", "strict"),
         ("tag-change-event", "resolve"),
-        ("type-change-event", "build"),
     }
 )
 
@@ -667,18 +669,21 @@ def test_the_kind_rule_precedes_every_profile_chain(catalog, legacy) -> None:
 
 
 def test_the_legacy_type_marker_is_not_a_contract_change_event(catalog, legacy) -> None:
-    """catalog-v1 :110-111 — ``type: change-event`` is a documented difference.
+    """catalog-v1 §5 — ``type: change-event`` is not a change event; the old difference is aligned.
 
     The older ``projection.is_change_event`` also accepted the ``type`` field;
-    the contract follows the ``searchable-memory-v1`` tag-only rule.
+    the contract follows the ``searchable-memory-v1`` tag-only rule and calls
+    this "a documented difference to align when branches merge".  Aligned
+    2026-11-26: after the 0.7.0 integration merge both sides agree, so the
+    test now pins the aligned state (the legacy build no longer skips it).
     """
     case = next(case for case in _case_table() if case.case_id == "type-change-event")
     mapping = _merged(case)
 
     product = build_reason(legacy, mapping)
     contract = contract_verdict(catalog, mapping, profile(name="projection", stage="build"))
-    assert product is not None, _report(
-        "旧侧 _skip_reason 认 type: change-event", case.case_id, mapping, product, contract
+    assert product is None, _report(
+        "旧侧 _skip_reason 仍认 type: change-event（合并后应已对齐）", case.case_id, mapping, product, contract
     )
     assert contract[0] is None, _report(
         "新侧 build 不认 type: change-event", case.case_id, mapping, product, contract
