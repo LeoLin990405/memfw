@@ -17,7 +17,7 @@ projections out of the vault; see the 0.4.0
 
 ## [0.7.0] — 未发布
 
-Candidate on `release/0.7.0-merge` (tested at `13692179`). Not merged to
+Candidate on `release/0.7.0-merge` (tested at `1d0875f8`). Not merged to
 `main`, not tagged, and not published. The date is left blank until the
 release is cut.
 
@@ -85,21 +85,35 @@ release is cut.
   strict: only exact `"1"` enables it; unset, `"0"`, `""`, and
   whitespace-only values stay off, and any other value raises `ValueError` in
   both projection and QMD provider.
-- **K1 (`catalog-v1` §4 FTS `sensitivity`, `READ_PATH_VERSION` 2 → 3)**: FTS
-  read-path (`read_path.metadata_level` / `readonly.metadata_privacy`)
-  classifies `sensitivity` fields (trimmed, case-insensitive) and
-  `sensitivity:` tags (case-insensitive prefix, literal class after colon)
-  per `catalog-v1` §4, resolving `public`/`shared` ties to `shared`
-  (`{public}` clearance rejects `shared`; `{public, shared}` admits it).
-  OKF concept exports and Dream conflict open questions map `shared` /
+- **K1 (`catalog-v1` §4 FTS `sensitivity`, `READ_PATH_VERSION` 2 → 3;
+  `grok/fts-sensitivity` @ `f08c2e3d`)**: FTS read-path
+  (`read_path.metadata_level` / `readonly.metadata_privacy`) classifies
+  `sensitivity` fields (trimmed, case-insensitive) and `sensitivity:` tags
+  (case-insensitive prefix, literal class after colon) per `catalog-v1` §4,
+  resolving `public`/`shared` ties to `shared`; `privacy: fleet` also maps to
+  `shared` on FTS / privacy read paths (admitted under `{public, shared}`,
+  rejected under `{public}`, without adding `fleet` to `PRIVACY_LEVELS`).
+  Top-level `sensitivity` fields that are empty, whitespace-only, YAML null,
+  or `"none"` / `"null"` (trimmed, case-insensitive) are treated as absent per
+  `catalog-v1` §4 "Empty sensitivity field" (tag classes remain literal). OKF
+  concept exports fold stored `privacy` through `field_level()` before checking
+  whether it is public-like, so non-canonical public spellings (`"PUBLIC"`,
+  `" Public "`) or unset privacy are upgraded to `memfw.privacy = "shared"`
+  when top-level `sensitivity` is `shared`/`fleet` (preserving stricter
+  explicit privacy); Dream conflict open questions likewise map `shared` /
   `fleet` top-level `sensitivity` fields to `memfw.privacy = "shared"` when
-  privacy is public or unset (preserving stricter explicit privacy).
-  `READ_PATH_VERSION` and `readonly.REQUIRED_READ_PATH_VERSION` advance from
-  `2` to `3`, while three-tier reference readers keep `shared`/`fleet`
-  sensitivity fail-closed (`unknown`).
+  privacy is public or unset. `READ_PATH_VERSION` and
+  `readonly.REQUIRED_READ_PATH_VERSION` advance from `2` to `3` and stay at `3`
+  (`INDEX_SCHEMA_VERSION` stays `2`), while three-tier reference readers keep
+  `shared`/`fleet` sensitivity fail-closed (`unknown`).
 - **M9 signer precondition**: `write-gate-wiring-v1` v1.2 enforces
   unreachable signer private-key isolation (rejecting symlinked trust roots
   with `ValueError`) and adds opt-in key isolation auditing.
+- **`admit-everywhere-v1` §6 baseline & 0.7.0 test alignment**: recorded
+  `admit-everywhere-v1` §6 Baseline amendment 1 (the 3 post-`5ba8117a` merge
+  definitions in `admit-everywhere-v1-baseline.txt`), aligned legacy
+  developer tests (`gemini2/070-align-devtests` @ `572b8b42`), and aligned
+  acceptance suites (`accept070/r2-cases` @ `26436632`).
 
 ### Fixed
 
@@ -122,7 +136,10 @@ release is cut.
   removing `sensitivity:*`) and preserves `shared`/`fleet` privacy fields
   without collapsing them to `none`, ensuring build and resolve agree on
   `sensitivity:public`, `sensitivity:shared`, `sensitivity:private`, and
-  empty `sensitivity:`.
+  empty `sensitivity:`. Follow-up `grok/resolve-sensitivity` @ `e0459d23`
+  aligns top-level empty, whitespace-only, `none`, and `null` `sensitivity`
+  handling while keeping reference-reader `sensitivity:` tags fail-closed
+  (`unknown` for non-literal, empty, `none`, or `null`).
 - **C1 / C4 catalog alignment & validation fixes**: resolve stage treats
   absent/null/empty `ObjectRecord.privacy` as `public` while keeping legacy
   `privacy_class=None` as `unknown` (`filtered_privacy`), FTS admission
