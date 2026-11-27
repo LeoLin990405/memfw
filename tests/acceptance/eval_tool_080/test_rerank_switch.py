@@ -747,14 +747,6 @@ def test_rerank_timing_segment_zero_when_off(tmp_path, arm_extra):
     ), t
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason=(
-        "eval-tool-v1 §5 (EVT-3): no-op rerank segment (empty head, zero HTTP requests) "
-        "must record 0; fix080/evalrerank @ 854d184e records non-zero timing_ms.rerank"
-    ),
-)
 def test_rerank_timing_zero_for_empty_head(tmp_path, stub):
     """eval-tool-v1.md §5: empty head -> zero HTTP requests, rerank segment is 0."""
     s = stub(jina_by_tag({}))
@@ -1098,30 +1090,8 @@ VALID_CANDIDATES_CASES = [
     pytest.param(5, id="5"),
     pytest.param(20, id="20"),
     pytest.param(100, id="100"),
-    pytest.param(
-        10**9,
-        id="1e9",
-        marks=pytest.mark.xfail(
-            strict=True,
-            raises=AssertionError,
-            reason=(
-                "A1-candidates: eval-tool-v1 §2 allows any positive int, "
-                "but 854d184e rejects 10**9 with rerank_config_invalid:candidates"
-            ),
-        ),
-    ),
-    pytest.param(
-        10**18,
-        id="1e18",
-        marks=pytest.mark.xfail(
-            strict=True,
-            raises=AssertionError,
-            reason=(
-                "A1-candidates: eval-tool-v1 §2 allows any positive int, "
-                "but 854d184e rejects 10**18 with rerank_config_invalid:candidates"
-            ),
-        ),
-    ),
+    pytest.param(10**9, id="1e9"),
+    pytest.param(10**18, id="1e18"),
 ]
 
 
@@ -1779,16 +1749,6 @@ def test_cli_rerank_changes_hits(tmp_path, stub, backend):
         assert any("teapot" in d for d in r["body"]["documents"]), r["body"]
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason=(
-        "eval-tool-v1 §7: items.jsonl row keys MUST ONLY be "
-        "{id, arm, hit_at_10, memory, notes, conversations, remember_correct}; "
-        "fix080/evalrerank @ 854d184e emits extra keys 'rerank' and 'rerank_timeout' "
-        "on rerank-enabled arms"
-    ),
-)
 def test_cli_items_jsonl_key_whitelist(tmp_path, stub):
     """eval-tool-v1.md §7: items.jsonl rows for both disabled and enabled rerank
     arms must contain ONLY the contract-whitelisted 7 keys."""
