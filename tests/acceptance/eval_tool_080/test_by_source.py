@@ -9,22 +9,26 @@ Independent acceptance suite written strictly from the contracts:
 * ``eval-tool-v1.md`` §2 / §6 / §7 / §8 (arm config, degradation, no held-out
   leakage, CLI ``python -m eval.tool run``, stdout == summary.json).
 
-Only contract-named symbols in ``source-split-report-v1.md`` §6
+The only library calls are the public interfaces explicitly named by the
+contracts (``eval-tool-v1.md`` §2 A1r2-I1): ``source-split-report-v1.md`` §6
+names ``eval/tool/sources.py`` and its five exports
 (``EVAL_SOURCE_CATEGORIES``, ``eval_source_category``,
-``gold_source_category``, ``extract_gold_by_source``, ``scope_breakdown``)
-are imported from ``eval.tool.sources``.  All end-to-end aggregation,
-sample-threshold, loose==strict (without ``gt_alternatives``), degradation,
-and zero-leakage scenarios run exclusively through the public CLI and inspect
-``summary.json`` / ``stdout``.
+``gold_source_category``, ``extract_gold_by_source``, ``scope_breakdown``);
+§2/§4.1 name ``memfw.retrieval.health.source_category`` /
+``source_breakdown_from_scope`` for the required cross-module consistency
+check.  No source file is loaded by path and no internal component is replaced.
+All end-to-end aggregation, sample-threshold, loose==strict (without
+``gt_alternatives``), degradation, and zero-leakage scenarios run exclusively
+through the public CLI and inspect ``summary.json`` / ``stdout``.
 """
 
 from __future__ import annotations
 
+import ast
 import json
 import math
 import re
 import subprocess
-import sys
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -196,33 +200,39 @@ def test_contract_eval_source_categories():
     assert tuple(s.EVAL_SOURCE_CATEGORIES) == CATS, s.EVAL_SOURCE_CATEGORIES
 
 
-def test_sources_module_imports_no_memfw_and_no_other_eval_module(tmp_path):
-    """source-split-report-v1.md §6: eval/tool/sources.py 只用标准库, 不导入 memfw/eval."""
+def test_sources_module_imports_no_memfw_and_no_other_eval_module():
+    """source-split-report-v1.md §6: eval/tool/sources.py 只用标准库, 不导入
+    memfw 或其他 eval 模块.
+
+    A1r2-I1 forbids loading the source file by path, and importing
+    ``eval.tool.sources`` executes ``eval/tool/__init__.py`` (which does pull
+    in the rest of the tool on some refs), so this checks the module's own
+    import declarations with ``ast``.  Only import statements are inspected,
+    never implementation logic.
+    """
     path = sb.REPO / "eval" / "tool" / "sources.py"
     if not path.is_file():
         pytest.fail(f"{path} does not exist on this ref")
-    code = (
-        "import importlib.util, sys\n"
-        f"p = {str(path)!r}\n"
-        "before = set(sys.modules)\n"
-        "spec = importlib.util.spec_from_file_location('_standalone_sources', p)\n"
-        "m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)\n"
-        "new = sorted(x for x in set(sys.modules) - before "
-        "if x.split('.')[0] in ('memfw', 'eval'))\n"
-        "print(repr(new))\n"
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    imported: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            imported.update(alias.name for alias in node.names)
+        elif isinstance(node, ast.ImportFrom):
+            if node.level:
+                pytest.fail(f"sources.py uses a relative import at line {node.lineno}")
+            imported.add(node.module or "")
+        elif isinstance(node, ast.Call):
+            func = node.func
+            name = func.attr if isinstance(func, ast.Attribute) else getattr(func, "id", "")
+            if name in ("import_module", "__import__") and node.args:
+                arg = node.args[0]
+                if isinstance(arg, ast.Constant) and isinstance(arg.value, str):
+                    imported.add(arg.value)
+    bad = sorted(
+        m for m in imported if m.split(".")[0] in ("memfw", "eval") or m.startswith(".")
     )
-    env = sb.clean_env(tmp_path)
-    env.pop("PYTHONPATH", None)
-    proc = subprocess.run(
-        [sys.executable, "-I", "-c", code],
-        cwd=str(tmp_path),
-        env=env,
-        capture_output=True,
-        text=True,
-        timeout=60,
-    )
-    assert proc.returncode == 0, f"standalone import failed: {proc.stderr[-400:]}"
-    assert proc.stdout.strip() == "[]", f"sources.py pulled in: {proc.stdout.strip()}"
+    assert not bad, f"sources.py declares non-stdlib imports: {bad!r}"
 
 
 # ==========================================================================
@@ -1092,10 +1102,18 @@ def test_default_output_unchanged_except_new_by_source(tmp_path, prev_tree, this
     assert old.returncode == 0, old.stderr[-400:]
     nf, of = sb.file_bytes(tmp_path / "new"), sb.file_bytes(tmp_path / "old")
     assert sorted(nf) == sorted(of), (sorted(nf), sorted(of))
-    assert nf["manifest.json"] == of["manifest.json"], (
-        nf["manifest.json"][:300],
-        of["manifest.json"][:300],
-    )
+    # eval-tool-v1.md §2 (Leo 2026-11-27): query_shape is one of the recorded arm
+    # switches and defaults to "raw".  PREVIOUS_TOOL predates the field, so the
+    # only permitted manifest difference is that one additive key; pin its value
+    # and require every other pre-existing key to stay byte-for-byte equivalent.
+    nman, oman = json.loads(nf["manifest.json"]), json.loads(of["manifest.json"])
+    for new_arm, old_arm in zip(nman["arms"], oman["arms"], strict=True):
+        assert new_arm["name"] == old_arm["name"], (new_arm, old_arm)
+        assert set(old_arm) - set(new_arm) == set(), (new_arm, old_arm)
+        assert set(new_arm) - set(old_arm) <= {"query_shape"}, (new_arm, old_arm)
+        if "query_shape" in new_arm:
+            assert new_arm.pop("query_shape") == "raw", new_arm
+    assert nman == oman, (nman, oman)
     assert nf["items.jsonl"] == of["items.jsonl"], "items.jsonl differs"
     ns, os_ = json.loads(nf["summary.json"]), json.loads(of["summary.json"])
     assert "by_source" not in os_, "previous tool already had top-level by_source?"

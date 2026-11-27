@@ -32,16 +32,15 @@ Where the contract does not fix something, the test says so: those cases are
 marked ``xfail(strict=False)`` or ``skip`` and the reason names the contract
 line that is missing.
 
-A known divergence, measured rather than hidden
------------------------------------------------
-``catalog-v1.md:212-213`` says ``check_embedder`` returns ``embedder_mismatch``
-"when the fingerprints differ, otherwise None" -- so two *equal* fingerprints
-(including two empty ones) give ``None``.  ``qdrant-recall-v1.md:172`` says
-``check_embedder_fingerprint`` returns ``None`` "if and only if both are
-non-empty strings and equal", so an empty side is a mismatch.  The two
-contracts disagree about the empty case; both behaviours are asserted
-separately and the divergence is asserted on its own
-(``test_the_two_check_helpers_disagree_about_two_empty_fingerprints``).
+The empty case is closed (MX18-6)
+---------------------------------
+``catalog-v1.md`` section 7, lines 259-264 (Leo 2026-11-25, MX18-6) settles the
+old divergence: ``check_embedder`` fails closed and returns
+``embedder_mismatch`` when *either* side is missing, empty, whitespace-only or
+not a string, or when the fingerprints differ; only two non-empty equal
+strings give ``None``.  ``qdrant-recall-v1.md:172`` says the same, so the two
+helpers now agree on the empty case as well
+(``test_the_two_check_helpers_agree_about_two_empty_fingerprints``).
 """
 
 from __future__ import annotations
@@ -388,24 +387,22 @@ def test_contract_check_embedder_returns_embedder_mismatch_when_they_differ() ->
     left = expected_fingerprint("m", "v", 1024, "q", "d")
     right = expected_fingerprint("m", "v", 1024, "q", "other")
     assert check(left, right) == MISMATCH_CODE
-    # An empty side differs from a non-empty fingerprint, so it is a mismatch
-    # too.  Measured on the contract package: ("", "") is the only cell where
-    # the two packages disagree (see
-    # ``test_the_two_check_helpers_disagree_about_two_empty_fingerprints``).
+    # An empty side is a mismatch too: catalog-v1.md §7, lines 259-264
+    # (MX18-6) fails closed for a missing/empty/whitespace-only side.
     assert check(left, "") == MISMATCH_CODE
     assert check("", right) == MISMATCH_CODE
 
 
-def test_contract_check_embedder_treats_two_empty_fingerprints_as_equal() -> None:
-    """catalog-v1.md:212-213 -- the rule is "when the fingerprints differ".
+def test_contract_check_embedder_treats_two_empty_fingerprints_as_a_mismatch() -> None:
+    """catalog-v1.md §7, lines 259-264 (MX18-6) -- the check fails closed.
 
-    Two empty strings do not differ, so the contract's rule gives ``None``.
-    This is the reading that conflicts with qdrant-recall-v1.md:172; the
-    divergence is asserted in
-    ``test_the_two_check_helpers_disagree_about_two_empty_fingerprints``.
+    ``check_embedder`` returns ``embedder_mismatch`` when either side is
+    missing, empty, whitespace-only or not a string, or when the fingerprints
+    differ; ``None`` is only for two non-empty equal strings.  Two empty
+    strings therefore do *not* count as equal.
     """
     check = contract_check()
-    assert check("", "") is None
+    assert check("", "") == MISMATCH_CODE
 
 
 def test_qdrant_check_embedder_fingerprint_returns_none_for_equal_fingerprints() -> None:
@@ -443,48 +440,33 @@ def test_qdrant_check_embedder_fingerprint_treats_an_empty_side_as_a_mismatch(
     assert check(actual, expected) == MISMATCH_CODE
 
 
-@pytest.mark.xfail(
-    strict=False,
-    reason=(
-        "两个包从未共存于同一个 ref，本条在当前任何 ref 上都无法判定："
-        "契约包 memfw_catalog_contract 只在 kimi/catalog* 上存在，"
-        "而带 check_embedder_fingerprint 的 qdrant 适配器只在 gemini/qdrant 上存在"
-        "（实测：kimi/catalog* 的 memfw_adapter_qdrant.embed 里没有这个助手，"
-        "gemini/qdrant 上没有 memfw_catalog_contract）。"
-        "等两者合到同一分支，本条就能真正判定"
-    ),
-)
-def test_the_two_check_helpers_disagree_about_two_empty_fingerprints() -> None:
-    """The two contracts do not say the same thing -- measured, not assumed.
+def test_the_two_check_helpers_agree_about_two_empty_fingerprints() -> None:
+    """The two packages now agree on the empty case -- MX18-6, not assumption.
 
-    * catalog-v1.md:212-213: mismatch "when the fingerprints differ,
-      otherwise None"  -> two empty strings are equal -> ``None``.
+    * catalog-v1.md §7, lines 259-264 (MX18-6): ``check_embedder`` fails closed
+      for a missing, empty, whitespace-only or non-string side -> an empty
+      side is ``embedder_mismatch``.
     * qdrant-recall-v1.md:172: ``None`` only "if and only if both are non-empty
-      strings and equal" -> an empty side -> ``embedder_mismatch``.
+      strings and equal" -> the same.
 
-    The contract texts are inconsistent; this test records which behaviour each
-    package actually has, so that the divergence is visible instead of hidden
-    behind one of the two readings.
-
-    Measured (both packages, one branch each): ``check_embedder("", "")`` is
-    ``None`` and ``check_embedder_fingerprint("", "")`` is
-    ``embedder_mismatch``; the other three cells (``("", "x")``, ``("x", "")``,
-    ``("x", "x")``) agree between the two.  The two helpers cannot be compared
-    on one ref today, so this is an ``xfail`` until they meet.
+    Both packages coexist on the 0.8.0 merge tip, so this is now a real
+    cross-package check rather than a recorded divergence.  The other three
+    cells (``("", "x")``, ``("x", "")``, ``("x", "x")``) are pinned by the
+    tests above.
     """
     contract_result = contract_check()("", "")
     qdrant_result = qdrant_helper("check_embedder_fingerprint")("", "")
-    assert contract_result is None, (
-        f"catalog-v1.md:212-213 读作「不一致才返回 embedder_mismatch」，"
-        f"两个空串应当相等，实际得到 {contract_result!r}"
+    assert contract_result == MISMATCH_CODE, (
+        f"catalog-v1.md §7 的 MX18-6 读法要求空串 fail closed，"
+        f"实际得到 {contract_result!r}"
     )
     assert qdrant_result == MISMATCH_CODE, (
         f"qdrant-recall-v1.md:172 读作「两边都非空且相等才返回 None」，"
         f"空串应当是 embedder_mismatch，实际得到 {qdrant_result!r}"
     )
-    assert contract_result != qdrant_result, (
-        "两份契约在空串上的读法不同，但两个实现现在给出同一个结果；"
-        "契约需要裁定哪一个是对的"
+    assert contract_result == qdrant_result, (
+        "两个包在空串上不一致：契约包给出 "
+        f"{contract_result!r}，qdrant 适配器给出 {qdrant_result!r}"
     )
 
 
