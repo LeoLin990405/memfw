@@ -6,12 +6,29 @@ import argparse
 import json
 import sys
 from pathlib import Path, PurePath
+from typing import Any, NoReturn
 
 from eval.banks.load import load_bank
 from eval.tool.fleet import FleetPair
 from eval.tool.kernel import KernelIndex
 from eval.tool.lexical import LexicalIndex
 from eval.tool.runner import run_questions
+
+
+def _reject_json_constant(_token: str) -> NoReturn:
+    """Reject non-RFC-8259 constants (NaN, Infinity, -Infinity) in config files."""
+
+    raise ValueError("config_invalid_json")
+
+
+def _load_arms_config(path: Path) -> Any:
+    """Parse an arms JSON config strictly per RFC 8259 (eval-tool-v1 §2)."""
+
+    try:
+        text = path.read_text(encoding="utf-8")
+        return json.loads(text, parse_constant=_reject_json_constant)
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        raise ValueError("config_invalid_json") from None
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -40,7 +57,7 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     try:
         bank = load_bank(args.bank)
-        arms = json.loads(args.arms.read_text(encoding="utf-8"))
+        arms = _load_arms_config(args.arms)
         if args.backend == "fleet":
             backend = FleetPair(
                 args.bank,
