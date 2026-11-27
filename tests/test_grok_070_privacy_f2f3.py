@@ -109,6 +109,28 @@ def test_recall_refuses_a_padded_private_tag_and_whitespace_field() -> None:
     assert kept.reason == "privacy"
     declared = meta_from_document(_doc(["privacy:team-only"], privacy="public"))
     assert declared.privacy == "team-only"
+    folded = meta_from_document(_doc(["sensitivity:PRIVATE"]))
+    assert folded.sensitivity_class == "unknown"
+    refused = evaluate(folded, policy, now=datetime(2026, 1, 2, tzinfo=UTC))
+    assert refused.reason == "privacy"
+
+
+def test_dream_join_refuses_whitespace_privacy_and_keeps_empty_public() -> None:
+    from memfw.projection import Lifecycle, MetaIndex
+
+    document = _doc(["fleet_path:notes/a.md"], privacy="public")
+
+    def joined(privacy: str) -> bool:
+        meta = MetaIndex(
+            generated_at=None,
+            items={"notes/a.md": {"path": "notes/a.md", "privacy": privacy}},
+            duplicate_paths=frozenset(),
+            items_sha256="synthetic",
+        )
+        return is_private(document, Lifecycle(meta=meta))
+
+    assert joined("   ") is True
+    assert joined("") is False
 
 
 def test_literal_tags_keep_their_contract_class() -> None:
