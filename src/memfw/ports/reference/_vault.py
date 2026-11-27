@@ -30,7 +30,7 @@ import re
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 from ..types import MEMORY_ID_RE
 
@@ -79,10 +79,21 @@ def _reference_sensitivity(class_text: str) -> PrivacyClass:
     return "unknown"
 
 
-def _sensitivity_class(value: str) -> PrivacyClass:
-    """Top-level sensitivity field: trim and case-fold, then :func:`_reference_sensitivity`."""
+def _sensitivity_class(value: Any) -> PrivacyClass:
+    """Top-level sensitivity field. Blank, ``none`` and ``null`` add nothing.
 
-    return _reference_sensitivity(value.strip().lower())
+    Other strings are trimmed and case-folded, then mapped by
+    :func:`_reference_sensitivity`.
+    """
+
+    if value is None:
+        return "none"
+    if not isinstance(value, str):
+        return "unknown"
+    folded = value.strip().lower()
+    if folded in {"", "none", "null"}:
+        return "none"
+    return _reference_sensitivity(folded)
 
 
 def _sensitivity_tag_class(tag: str) -> PrivacyClass:

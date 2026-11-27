@@ -98,6 +98,8 @@ _TAG_SHARED = frozenset({"shared", "fleet"})
 def field_level(raw: Any) -> str:
     if isinstance(raw, str):
         value = raw.strip().lower()
+        if value == "fleet":
+            return "shared"
         if value in PRIVACY_LEVELS:
             return value
     return "unknown"
@@ -158,6 +160,14 @@ def _sensitivity_tag_level(class_text: str) -> str:
     return "unknown"
 
 
+def _sensitivity_absent(value: Any) -> bool:
+    """Empty, whitespace, YAML null, or ``none`` / ``null`` adds no level."""
+
+    if value is None:
+        return True
+    return isinstance(value, str) and value.strip().lower() in {"", "none", "null"}
+
+
 def _sensitivity_item(value: Any) -> str:
     """Top-level ``sensitivity`` field: trim and case-fold.
 
@@ -179,10 +189,10 @@ def _sensitivity_item(value: Any) -> str:
 
 
 def sensitivity_key_levels(raw: Any) -> list[str]:
-    if raw is None or (isinstance(raw, (str, list, dict)) and len(raw) == 0):
+    if _sensitivity_absent(raw) or (isinstance(raw, (list, dict)) and len(raw) == 0):
         return []
     if isinstance(raw, list):
-        return [_sensitivity_item(item) for item in raw]
+        return [_sensitivity_item(item) for item in raw if not _sensitivity_absent(item)]
     return [_sensitivity_item(raw)]
 
 
