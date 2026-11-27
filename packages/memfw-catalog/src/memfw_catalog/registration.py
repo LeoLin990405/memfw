@@ -2,25 +2,99 @@
 
 from __future__ import annotations
 
+import errno
+import fcntl
 import json
+import math
 import os
 import sqlite3
-from collections.abc import Mapping
+import stat
+import time
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Final
 
 from memfw_catalog_contract import authority_content_head_from_hashes
 
+from .builder import CatalogError
 from .placement import placement_enabled, placement_summary
 from .store import _open_readonly, create_schema
 
 _STATUSES = frozenset({"ok", "stale", "failed"})
+_DEFAULT_LOCK_TIMEOUT_SECONDS: Final[float] = 30.0
+_LOCK_POLL_INTERVAL_SECONDS: Final[float] = 0.02
 _AUTHORITY_META_KEYS = (
     "memory_meta_items_sha256",
     # Older catalogues have only the aggregate head and no per-projection
     # snapshot inputs; retain that conservative compatibility path.
     "authority_head",
 )
+
+
+class CatalogLockTimeoutError(CatalogError, TimeoutError):
+    """Raised when `<db>.lock` cannot be acquired within the configured timeout."""
+
+
+def _checked_lock_timeout(timeout_seconds: float) -> float:
+    if (
+        isinstance(timeout_seconds, bool)
+        or not isinstance(timeout_seconds, (int, float))
+        or not math.isfinite(timeout_seconds)
+        or timeout_seconds < 0.0
+    ):
+        raise ValueError("invalid_lock_timeout")
+    return float(timeout_seconds)
+
+
+@contextmanager
+def _exclusive_catalog_lock(destination: Path, *, timeout_seconds: float) -> Iterator[None]:
+    """Serialize writes to `destination` via the same `<db>.lock` used by `CatalogBuilder`."""
+    if destination.is_symlink():
+        raise CatalogError("catalog_database_symlink")
+    lock_path = destination.with_name(destination.name + ".lock")
+    flags = (
+        os.O_CREAT
+        | os.O_RDWR
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+    )
+    try:
+        descriptor = os.open(lock_path, flags, 0o600)
+    except OSError as exc:
+        if exc.errno in (errno.ELOOP, errno.EISDIR, errno.ENXIO):
+            raise CatalogError("catalog_lock_invalid") from exc
+        raise
+    acquired = False
+    try:
+        if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+            raise CatalogError("catalog_lock_invalid")
+        deadline = time.monotonic() + timeout_seconds
+        while True:
+            try:
+                fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                acquired = True
+                break
+            except OSError as exc:
+                if exc.errno not in (errno.EWOULDBLOCK, errno.EAGAIN, errno.EACCES):
+                    raise
+                remaining = deadline - time.monotonic()
+                if remaining <= 0.0:
+                    raise CatalogLockTimeoutError("catalog_lock_timeout") from exc
+                time.sleep(min(_LOCK_POLL_INTERVAL_SECONDS, remaining))
+        if destination.is_symlink():
+            raise CatalogError("catalog_database_symlink")
+        yield
+    finally:
+        if acquired:
+            try:
+                fcntl.flock(descriptor, fcntl.LOCK_UN)
+            finally:
+                os.close(descriptor)
+        else:
+            os.close(descriptor)
 
 
 def _checked_counts(counts: Mapping[str, object]) -> tuple[int, dict[str, int]]:
@@ -120,49 +194,55 @@ def record_projection(
     counts: Mapping[str, object],
     status: str = "ok",
     built_at: datetime | None = None,
+    lock_timeout_seconds: float = _DEFAULT_LOCK_TIMEOUT_SECONDS,
 ) -> int:
     """Record one successful build after checking its accounting invariant."""
 
     if status not in _STATUSES:
         raise ValueError("invalid_projection_status")
-    path = Path(database)
-    with sqlite3.connect(path) as connection:
-        create_schema(connection)
-        checked = _validate_counts(connection, kind_set, counts)
-        _validate_authority(connection, authority_head)
-        generation_row = connection.execute(
-            "SELECT COALESCE(MAX(generation), 0) + 1 FROM projections"
-        ).fetchone()
-        generation = int(generation_row[0])
-        stamp = (built_at or datetime.now(UTC)).isoformat().replace("+00:00", "Z")
-        connection.execute(
-            """
-            INSERT INTO projections(
-                name, kind_set, generation, built_at, authority_head,
-                embedder_fingerprint, counts, status
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(name) DO UPDATE SET
-                kind_set=excluded.kind_set,
-                generation=excluded.generation,
-                built_at=excluded.built_at,
-                authority_head=excluded.authority_head,
-                embedder_fingerprint=excluded.embedder_fingerprint,
-                counts=excluded.counts,
-                status=excluded.status
-            """,
-            (
-                name,
-                json.dumps(kind_set),
-                generation,
-                stamp,
-                authority_head,
-                embedder_fingerprint,
-                json.dumps(checked, sort_keys=True),
-                status,
-            ),
-        )
-        connection.commit()
-        return generation
+    timeout = _checked_lock_timeout(lock_timeout_seconds)
+    destination = Path(database).absolute()
+    with _exclusive_catalog_lock(destination, timeout_seconds=timeout):
+        connection = sqlite3.connect(destination)
+        try:
+            with connection:
+                create_schema(connection)
+                checked = _validate_counts(connection, kind_set, counts)
+                _validate_authority(connection, authority_head)
+                generation_row = connection.execute(
+                    "SELECT COALESCE(MAX(generation), 0) + 1 FROM projections"
+                ).fetchone()
+                generation = int(generation_row[0])
+                stamp = (built_at or datetime.now(UTC)).isoformat().replace("+00:00", "Z")
+                connection.execute(
+                    """
+                    INSERT INTO projections(
+                        name, kind_set, generation, built_at, authority_head,
+                        embedder_fingerprint, counts, status
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(name) DO UPDATE SET
+                        kind_set=excluded.kind_set,
+                        generation=excluded.generation,
+                        built_at=excluded.built_at,
+                        authority_head=excluded.authority_head,
+                        embedder_fingerprint=excluded.embedder_fingerprint,
+                        counts=excluded.counts,
+                        status=excluded.status
+                    """,
+                    (
+                        name,
+                        json.dumps(kind_set),
+                        generation,
+                        stamp,
+                        authority_head,
+                        embedder_fingerprint,
+                        json.dumps(checked, sort_keys=True),
+                        status,
+                    ),
+                )
+                return generation
+        finally:
+            connection.close()
 
 
 def projection_health(database: str | os.PathLike[str]) -> list[dict[str, object]]:
@@ -230,6 +310,7 @@ def configured_catalog_database() -> Path | None:
 
 
 __all__ = [
+    "CatalogLockTimeoutError",
     "configured_catalog_database",
     "projection_health",
     "record_projection",
