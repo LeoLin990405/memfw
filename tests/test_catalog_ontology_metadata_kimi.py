@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 import yaml
-from memfw_catalog.builder import CatalogBuilder
+from memfw_catalog.builder import CatalogBuilder, CatalogError
 from memfw_catalog.query import CatalogQuery, CatalogQueryError
 from memfw_catalog.store import export_bytes, export_catalog
 from memfw_catalog_contract import ObjectRecord
@@ -52,7 +52,8 @@ def _memory(
     memory_id: str,
     about: list[str],
     *,
-    tenant: str = "tenant-a",
+    # Canonical default tenant "" aligns with catalog-store-v1.md §5 L237-241 (070-N47).
+    tenant: str = "",
     privacy: str = "public",
 ) -> None:
     _markdown(
@@ -77,7 +78,9 @@ def _note(
     relative: str,
     about: list[str],
     *,
-    tenant: str = "tenant-a",
+    # Confirmed note-meta sidecars require canonical tenant "";
+    # see catalog-store-v1.md §5 L237-241 (070-N47).
+    tenant: str = "",
     privacy: str = "shared",
 ) -> None:
     path = root / "notes" / relative
@@ -129,7 +132,8 @@ def _catalog(tmp_path: Path) -> tuple[Path, Path]:
         "SYNTHETIC_CARD_BODY",
     )
     _note(root, "hammer.md", ["concept:tool:old"])
-    _note(root, "other.md", ["concept:tool:hammer"], tenant="tenant-b")
+    # Canonical tenant "" with empty about keeps two sidecars without polluting hammer queries.
+    _note(root, "other.md", [])
 
     candidates = root / "_candidates" / "links"
     candidates.mkdir(parents=True)
@@ -230,7 +234,7 @@ def test_concept_metadata_incremental_input_and_export_have_no_body(tmp_path: Pa
     path = root / "concepts" / "Concept" / "hammer.md"
     path.write_text(path.read_text(encoding="utf-8").replace("- mallet", "- sledge"), "utf-8")
     assert builder.build(database).inserted == 1
-    result = CatalogQuery(database).about("sledge", tenant="tenant-a", limit=10)
+    result = CatalogQuery(database).about("sledge", tenant="", limit=10)
     assert {hit.ref for hit in result.hits} == {"mem:m-hammer", "kh:hammer.md"}
 
 
@@ -271,30 +275,37 @@ def test_about_query_memory_and_note_aliases_merge_dedupe_tenant_and_limit(
     before = database.read_bytes()
     query = CatalogQuery(database)
     for label in ("Hammer", "mallet", "pounder", "Old Hammer"):
-        result = query.about(label, tenant="tenant-a", limit=10)
+        result = query.about(label, tenant="", limit=10)
         assert [(hit.ref, hit.kind) for hit in result.hits] == [
             ("mem:m-hammer", "memory"),
             ("kh:hammer.md", "note"),
         ], label
         assert {hit.concept for hit in result.hits} == {"concept:tool:hammer"}
     other = query.about("mallet", tenant="tenant-b", limit=10)
-    assert {hit.ref for hit in other.hits} == {"mem:m-other-tenant", "kh:other.md"}
-    assert len(query.about("mallet", tenant="tenant-a", limit=1).hits) == 1
+    # note-meta sidecars only allow canonical tenant "" (catalog-store-v1.md §5 L237-241).
+    assert {hit.ref for hit in other.hits} == {"mem:m-other-tenant"}
+    assert len(query.about("mallet", tenant="", limit=1).hits) == 1
     assert database.read_bytes() == before
+
+    mismatch_root = tmp_path / "noncanonical-sidecar-vault"
+    for bad_tenant in ("tenant-b", "default"):
+        _note(mismatch_root, "other.md", ["concept:tool:hammer"], tenant=bad_tenant)
+        with pytest.raises(CatalogError, match="invalid_note_sidecar"):
+            CatalogBuilder(mismatch_root).build(tmp_path / "mismatch.sqlite3")
 
 
 def test_scoped_alias_and_ambiguity_fail_closed(tmp_path: Path) -> None:
     _root, database = _catalog(tmp_path)
     query = CatalogQuery(database)
-    workshop = query.about("forge-tool", tenant="tenant-a", scope="project:workshop", limit=10)
+    workshop = query.about("forge-tool", tenant="", scope="project:workshop", limit=10)
     assert {hit.ref for hit in workshop.hits} == {"mem:m-hammer", "kh:hammer.md"}
-    smithy = query.about("forge-tool", tenant="tenant-a", scope="project:smithy", limit=10)
+    smithy = query.about("forge-tool", tenant="", scope="project:smithy", limit=10)
     assert [hit.ref for hit in smithy.hits] == ["mem:m-wedge"]
-    assert query.about("forge-tool", tenant="tenant-a", limit=10).hits == ()
-    ambiguous = query.about("shared-label", tenant="tenant-a", limit=10)
+    assert query.about("forge-tool", tenant="", limit=10).hits == ()
+    ambiguous = query.about("shared-label", tenant="", limit=10)
     assert ambiguous.hits == ()
     assert ambiguous.ambiguities[0]["oids"] == ["concept:tool:alpha", "concept:tool:beta"]
-    assert query.about("Candidate", tenant="tenant-a", limit=10).hits == ()
+    assert query.about("Candidate", tenant="", limit=10).hits == ()
 
 
 def test_about_never_expands_broader_and_excludes_candidate_and_other_kinds(
@@ -302,9 +313,9 @@ def test_about_never_expands_broader_and_excludes_candidate_and_other_kinds(
 ) -> None:
     _root, database = _catalog(tmp_path)
     query = CatalogQuery(database)
-    parent = query.about("Parent tool", tenant="tenant-a", limit=10)
+    parent = query.about("Parent tool", tenant="", limit=10)
     assert [hit.ref for hit in parent.hits] == ["mem:m-parent"]
-    hammer = query.about("mallet", tenant="tenant-a", limit=10)
+    hammer = query.about("mallet", tenant="", limit=10)
     refs = {hit.ref for hit in hammer.hits}
     assert "m-candidate" not in refs
     assert "card:card-one" not in refs
@@ -317,7 +328,7 @@ def test_stale_catalog_is_refused_without_writing(tmp_path: Path) -> None:
         connection.execute("UPDATE projections SET status='stale' WHERE name='shadow'")
     before = database.read_bytes()
     with pytest.raises(CatalogQueryError) as caught:
-        CatalogQuery(database).about("mallet", tenant="tenant-a", limit=10)
+        CatalogQuery(database).about("mallet", tenant="", limit=10)
     assert caught.value.reason == "stale"
     assert database.read_bytes() == before
 

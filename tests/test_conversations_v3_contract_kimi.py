@@ -50,6 +50,12 @@ class LumenReader:
 
 
 def test_thirteen_agent_formats_have_fifteen_registered_readers() -> None:
+    """Verify the 15 conversations-v3 readers plus typeless (16 total).
+
+    Per conversations-v3.md §1 L13 new agents register a Reader in READERS;
+    per typeless-ingest-v1.md §1 L7, L16 adding typeless raises the count
+    from 15 to 16.
+    """
     expected = {
         "claude",
         "codex",
@@ -67,7 +73,9 @@ def test_thirteen_agent_formats_have_fifteen_registered_readers() -> None:
     }
     assert expected <= set(agent_names())
     assert {"kimi-desktop", "cursor-ide"} <= set(agent_names())
-    assert len(agent_names()) == 15
+    assert "typeless" in set(agent_names())
+    assert set(agent_names()) == expected | {"kimi-desktop", "cursor-ide", "typeless"}
+    assert len(agent_names()) == 16
 
 
 def test_new_agent_reader_flows_through_ingest_query_get_and_handoff(
