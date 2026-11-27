@@ -316,9 +316,23 @@ _TAG_CLASS_TABLE: dict[str, PrivacyClass] = {
 }
 
 
+def _sensitivity_field_absent(value: object) -> bool:
+    """catalog-v1 §4 Empty sensitivity field: the field adds no class.
+
+    Empty, whitespace-only, YAML null, and ``none`` / ``null`` (trimmed,
+    case-insensitive) are absent. ``normalize_privacy`` is not used here:
+    a whitespace privacy field stays ``unknown``, and this exception is the
+    sensitivity field only.
+    """
+
+    if value is None:
+        return True
+    return isinstance(value, str) and value.strip().lower() in {"", "none", "null"}
+
+
 def _tag_class(obj: ObjectRecord) -> PrivacyClass:
     classes: list[PrivacyClass] = []
-    if obj.sensitivity_class is not None:
+    if not _sensitivity_field_absent(obj.sensitivity_class):
         classes.append(normalize_privacy(obj.sensitivity_class))
     for tag in obj.tags:
         tagged = _privacy_tag_class(tag)

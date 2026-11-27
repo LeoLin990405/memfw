@@ -11,7 +11,6 @@ from __future__ import annotations
 from datetime import UTC, datetime
 
 import pytest
-
 from memfw_catalog_contract.admission import admit
 
 NOW = datetime(2026, 1, 1, tzinfo=UTC)
