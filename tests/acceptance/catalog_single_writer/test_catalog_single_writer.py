@@ -186,11 +186,13 @@ def test_sequential_completed_registration_survives_rebuild(tmp_path: Path) -> N
 @pytest.mark.xfail(
     strict=True,
     reason=(
-        "record_projection cannot complete on a builder-produced catalogue "
-        "(projection_authority_mismatch even with the stored authority head and "
-        "matching counts, on both 5ba8117a and the single-writer fix tip; see "
-        "QUESTION-1 in inbox/reports/kimi-20261127-round.md). The serialized "
-        "lock behaviour itself is verified green by "
+        "record_projection cannot complete on a builder-produced catalogue. "
+        "Rev 41 (single-writer fix tip f75fc61f): projection_authority_mismatch "
+        "even with the stored authority head and matching counts (QUESTION-1 in "
+        "inbox/reports/kimi-20261127-round.md). Rev 43 (cursor fix tip "
+        "a5165468): still red, now as projection_accounting_mismatch; see "
+        "inbox/reports/kimi-rev43-20261127.md. The serialized lock behaviour "
+        "itself is verified green by "
         "test_lock_wait_raises_error_not_silent_success; the mid-build "
         "swallow this test protects against was verified red on the baseline."
     ),
