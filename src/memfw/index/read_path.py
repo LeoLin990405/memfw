@@ -139,6 +139,12 @@ def tag_levels(tags: Iterable[Any]) -> list[str]:
 SENSITIVITY_KEY = "sensitivity"
 
 
+def _sensitivity_absent(value: Any) -> bool:
+    if value is None:
+        return True
+    return isinstance(value, str) and value.strip().lower() in {"", "none", "null"}
+
+
 def _sensitivity_item(value: Any) -> str:
     if isinstance(value, str) and value.strip().lower() == "private":
         return "local-private"
@@ -146,10 +152,10 @@ def _sensitivity_item(value: Any) -> str:
 
 
 def sensitivity_key_levels(raw: Any) -> list[str]:
-    if raw is None or (isinstance(raw, (str, list, dict)) and len(raw) == 0):
+    if _sensitivity_absent(raw) or (isinstance(raw, (list, dict)) and len(raw) == 0):
         return []
     if isinstance(raw, list):
-        return [_sensitivity_item(item) for item in raw]
+        return [_sensitivity_item(item) for item in raw if not _sensitivity_absent(item)]
     return [_sensitivity_item(raw)]
 
 

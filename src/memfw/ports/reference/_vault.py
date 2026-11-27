@@ -28,7 +28,7 @@ import re
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 from ..types import MEMORY_ID_RE
 
@@ -62,8 +62,15 @@ def _declared_class(value: str) -> PrivacyClass:
     return "unknown"
 
 
-def _sensitivity_class(value: str) -> PrivacyClass:
-    return "local-private" if value.strip().lower() == "private" else "unknown"
+def _sensitivity_class(value: Any) -> PrivacyClass:
+    if value is None:
+        return "none"
+    if not isinstance(value, str):
+        return "unknown"
+    folded = value.strip().lower()
+    if folded in {"", "none", "null"}:
+        return "none"
+    return "local-private" if folded == "private" else "unknown"
 
 
 def strictest(classes: Iterable[PrivacyClass]) -> PrivacyClass:

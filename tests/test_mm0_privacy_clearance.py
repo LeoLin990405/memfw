@@ -1155,11 +1155,11 @@ KEY_FORMS: list[tuple[str, str | None]] = [
     ('sensitivity: " private "\n', "local-private"),
     ("sensitivity: 'private'\n", "local-private"),
     ("sensitivity: private # hand edit\n", "local-private"),
-    ('sensitivity: "  "\n', "unknown"),
+    ('sensitivity: "  "\n', None),
     ("sensitivity: secret\n", "unknown"),
     ("sensitivity: local-private\n", "unknown"),
     ("sensitivity: public\n", "unknown"),
-    ("sensitivity: none\n", "unknown"),
+    ("sensitivity: none\n", None),
     ("sensitivity: true\n", "unknown"),
     ("sensitivity: 1\n", "unknown"),
     ("sensitivity: 0.5\n", "unknown"),
@@ -1167,13 +1167,13 @@ KEY_FORMS: list[tuple[str, str | None]] = [
     ("sensitivity:\n- private\n", "local-private"),
     ("sensitivity:\n- Private\n- PRIVATE\n", "local-private"),
     ("sensitivity:\n- private\n- secret\n", "unknown"),
-    ("sensitivity:\n- null\n", "unknown"),
+    ("sensitivity:\n- null\n", None),
     ("sensitivity:\n- 1\n", "unknown"),
     # YAML's other null spellings (the reference reader follows SafeLoader).
     ("sensitivity: Null\n", None),
     ("sensitivity: NULL\n", None),
-    ("sensitivity:\n- Null\n", "unknown"),
-    ("sensitivity:\n- NULL\n- private\n", "unknown"),
+    ("sensitivity:\n- Null\n", None),
+    ("sensitivity:\n- NULL\n- private\n", "local-private"),
 ]
 
 

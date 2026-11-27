@@ -156,6 +156,14 @@ def tag_levels(tags: Iterable[Any]) -> list[PrivacyLevel]:
     return levels
 
 
+def _sensitivity_absent(value: Any) -> bool:
+    """Blank, YAML null, or ``none`` / ``null`` adds no sensitivity level."""
+
+    if value is None:
+        return True
+    return isinstance(value, str) and value.strip().lower() in {"", "none", "null"}
+
+
 def _sensitivity_item(value: Any) -> PrivacyLevel:
     if isinstance(value, str) and value.strip().lower() == "private":
         return "local-private"
@@ -165,14 +173,14 @@ def _sensitivity_item(value: Any) -> PrivacyLevel:
 def sensitivity_key_levels(raw: Any) -> list[PrivacyLevel]:
     """Levels a top-level ``sensitivity`` key imposes (see the module docstring).
 
-    ``raw`` is the parsed YAML value; ``None`` (absent, no value or ``null``),
-    ``""`` and an empty list or mapping impose nothing.
+    Absent, YAML null, ``""``, whitespace, ``none`` / ``null``, and an empty
+    list or mapping impose nothing (catalog-v1 §4).
     """
 
-    if raw is None or (isinstance(raw, (str, list, dict)) and len(raw) == 0):
+    if _sensitivity_absent(raw) or (isinstance(raw, (list, dict)) and len(raw) == 0):
         return []
     if isinstance(raw, list):
-        return [_sensitivity_item(item) for item in raw]
+        return [_sensitivity_item(item) for item in raw if not _sensitivity_absent(item)]
     return [_sensitivity_item(raw)]
 
 
