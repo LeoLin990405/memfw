@@ -323,53 +323,13 @@ def describe(privacy: str, sensitivity: Any, tag: str | None) -> str:
 
 #: Measured at code 5ba8117a (both Pythons): every one of these is "contract says
 #: admitted, implementation refuses" -- never the other direction.
-XFAIL_CLI_IDS = frozenset({
-    # sensitivity FIELD with a public/shared-mapped value is refused (the K1 bug proper)
-    "p-public_s-public_notag-pub",
-    "p-public_s-public_notag-pubshared",
-    "p-public_s-public_tag-spublic-pub",
-    "p-public_s-public_tag-spublic-pubshared",
-    "p-public_s-public_tag-sshared-pubshared",
-    "p-public_s-shared_notag-pubshared",
-    "p-public_s-shared_tag-spublic-pubshared",
-    "p-public_s-shared_tag-sshared-pubshared",
-    "p-public_s-pad-public_notag-pub",
-    "p-public_s-pad-public_notag-pubshared",
-    "p-public_s-pad-public_tag-spublic-pub",
-    "p-public_s-pad-public_tag-spublic-pubshared",
-    "p-public_s-pad-public_tag-sshared-pubshared",
-    "p-public_s-upper-PUBLIC_notag-pub",
-    "p-public_s-upper-PUBLIC_notag-pubshared",
-    "p-public_s-upper-PUBLIC_tag-spublic-pub",
-    "p-public_s-upper-PUBLIC_tag-spublic-pubshared",
-    "p-public_s-upper-PUBLIC_tag-sshared-pubshared",
-    "p-public_s-title-Shared_notag-pubshared",
-    "p-public_s-title-Shared_tag-spublic-pubshared",
-    "p-public_s-title-Shared_tag-sshared-pubshared",
-    "p-shared_s-public_notag-pubshared",
-    "p-shared_s-shared_notag-pubshared",
-    "p-shared_s-pad-public_notag-pubshared",
-    "p-shared_s-upper-PUBLIC_notag-pubshared",
-    "p-public_s-fleet_notag-pubshared",
-    # sensitivity TAG alone (no field) with a public/shared class is refused
-    "p-public_s-absent_tag-spublic-pub",
-    "p-public_s-absent_tag-spublic-pubshared",
-    "p-public_s-absent_tag-sshared-pubshared",
-    # privacy FIELD `fleet` (-> shared) is refused under {public, shared}; Leo 2026-11-26: in K1 scope
-    "ctl_p-fleet-pubshared",
-})
-XFAIL_API_IDS = frozenset({
-    "p-public_s-public_notag",
-    "p-public_s-shared_notag",
-    "p-public_s-pad-public_notag",
-    "p-public_s-upper-PUBLIC_notag",
-    "p-public_s-title-Shared_notag",
-    "p-shared_s-public_notag",
-    "p-shared_s-shared_notag",
-    "p-shared_s-pad-public_notag",
-    "p-shared_s-upper-PUBLIC_notag",
-    "p-public_s-fleet_notag",
-})
+#: History (2026-11-27): every K1 strict xfail -- the 40 of 070-K1 (incl.
+#: ``ctl_p-fleet-pubshared``) and the 24 of 070-K1-emptysens -- XPASSed(strict) on
+#: grok/fts-sensitivity @ f08c2e3d (3.14 and 3.11); the markers were removed with
+#: the assertions unchanged.  The sets stay (empty) so a future deviation can be
+#: recorded the same way.
+XFAIL_CLI_IDS: frozenset[str] = frozenset()
+XFAIL_API_IDS: frozenset[str] = frozenset()
 
 
 def _reason(where: str, privacy: str, sensitivity: Any, tag: str | None, granted: set[str]) -> str:
@@ -382,34 +342,8 @@ def _reason(where: str, privacy: str, sensitivity: Any, tag: str | None, granted
 #: field" paragraph and that the implementation under test does not meet yet.
 #: Filled in from the run on the 0.7.0 merge tip (release/0.7.0-merge @ 13d9d659),
 #: never by reading the code.  ``empty`` and ``yaml-null`` already pass there.
-XFAIL_EMPTYSENS_CLI_IDS: frozenset[str] = frozenset({
-    "p-public_s-pad-NULL_notag-pub",
-    "p-public_s-pad-NULL_notag-pubshared",
-    "p-public_s-pad-NULL_tag-spublic-pub",
-    "p-public_s-pad-NULL_tag-spublic-pubshared",
-    "p-public_s-pad-NULL_tag-sshared-pubshared",
-    "p-public_s-str-none_notag-pub",
-    "p-public_s-str-none_notag-pubshared",
-    "p-public_s-str-none_tag-spublic-pub",
-    "p-public_s-str-none_tag-spublic-pubshared",
-    "p-public_s-str-none_tag-sshared-pubshared",
-    "p-public_s-tab-only_notag-pub",
-    "p-public_s-tab-only_notag-pubshared",
-    "p-public_s-tab-only_tag-spublic-pub",
-    "p-public_s-tab-only_tag-spublic-pubshared",
-    "p-public_s-tab-only_tag-sshared-pubshared",
-    "p-public_s-ws-only_notag-pub",
-    "p-public_s-ws-only_notag-pubshared",
-    "p-public_s-ws-only_tag-spublic-pub",
-    "p-public_s-ws-only_tag-spublic-pubshared",
-    "p-public_s-ws-only_tag-sshared-pubshared",
-})
-XFAIL_EMPTYSENS_API_IDS: frozenset[str] = frozenset({
-    "p-public_s-pad-NULL_notag",
-    "p-public_s-str-none_notag",
-    "p-public_s-tab-only_notag",
-    "p-public_s-ws-only_notag",
-})
+XFAIL_EMPTYSENS_CLI_IDS: frozenset[str] = frozenset()
+XFAIL_EMPTYSENS_API_IDS: frozenset[str] = frozenset()
 
 
 def _reason_emptysens(where: str, privacy: str, sensitivity: Any, tag: str | None, granted: set[str]) -> str:
