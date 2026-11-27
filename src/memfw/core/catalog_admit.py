@@ -8,8 +8,16 @@ from importlib import import_module
 from pathlib import Path
 from typing import Any
 
+import memfw_catalog_contract as _contract
 from memfw_catalog_contract import AdmissionProfile, ObjectRecord, Tombstone
 
+from ..ports.privacy import (
+    LEGACY_PRIVACY_FALLBACK,
+    PrivacyLevel,
+    legacy_default,
+    sensitivity_key_levels,
+    strictest,
+)
 from .models import MemoryDocument
 
 
@@ -148,9 +156,102 @@ def active_tombstones(database: str | Path) -> dict[str, Tombstone]:
         marker = Tombstone(ref=ref, reason=reason, time=stamp)
         key = str(marker.ref)
         previous = latest.get(key)
-        if previous is None or marker.time >= previous.time:
+        if previous is None or (
+            isinstance(marker.time, datetime)
+            and isinstance(previous.time, datetime)
+            and marker.time >= previous.time
+        ):
             latest[key] = marker
     return latest
+
+
+def _privacy_object_record(
+    document: MemoryDocument,
+    *,
+    legacy: str = LEGACY_PRIVACY_FALLBACK,
+    extra_level: str | None = None,
+) -> ObjectRecord | None:
+    """Build a minimal ``ObjectRecord`` carrying all privacy inputs for ``admit()``.
+
+    MM0 compatibility bridge: top-level ``sensitivity: private`` is pre-mapped
+    via ``sensitivity_key_levels`` to ``local-private`` so local-only exports
+    with ``clearance="public,shared,local-private"`` keep MM0 round-trip
+    compatibility while still strictly rejecting it under ``public``,
+    ``public,shared``, and ``off_host=True``. All ``privacy:``/``sensitivity:``
+    tags pass through raw for ``catalog-v1`` §4 literal matching inside ``admit()``.
+    """
+
+    privacy = document.privacy if document.privacy is not None else legacy_default(legacy)
+    extra_levels: list[str] = list(sensitivity_key_levels(document.top_level_sensitivity))
+    if extra_level is not None and extra_level != "none":
+        extra_levels.append(extra_level)
+    sensitivity_class: str | None = strictest(extra_levels) if extra_levels else None
+    try:
+        return ObjectRecord(
+            ref=f"mem:{document.id}",
+            kind="memory",
+            tenant=document.tenant,
+            source=document.source,
+            privacy=privacy,
+            sensitivity_private=False,
+            sensitivity_class=sensitivity_class,
+            join_status="ok",
+            tags=tuple(document.tags),
+        )
+    except (TypeError, ValueError):
+        return None
+
+
+def _admit_privacy_clearance(obj: ObjectRecord, clearance: frozenset[str]) -> bool:
+    skip_privacy = tuple(
+        level
+        for level in ("public", "shared", "local-private", "unknown")
+        if level not in clearance
+    )
+    profile = AdmissionProfile(
+        name="projection",
+        stage="build",
+        kind_set=("memory", "event"),
+        include_change_events=True,
+        exclude_stubbed=False,
+        exclude_tiers=(),
+        exclude_lifecycle=(),
+        skip_privacy=skip_privacy,
+        off_host=False,
+    )
+    return _contract.admit(obj, profile).reason is None
+
+
+def admit_document_for_clearance(
+    document: MemoryDocument,
+    clearance: frozenset[str],
+    *,
+    legacy: str = LEGACY_PRIVACY_FALLBACK,
+    extra_level: str | None = None,
+) -> bool:
+    """Decide clearance admission strictly through ``memfw_catalog_contract.admit()``."""
+
+    obj = _privacy_object_record(document, legacy=legacy, extra_level=extra_level)
+    if obj is None:
+        return False
+    return _admit_privacy_clearance(obj, clearance)
+
+
+def document_privacy_class(
+    document: MemoryDocument,
+    *,
+    legacy: str = LEGACY_PRIVACY_FALLBACK,
+    extra_level: str | None = None,
+) -> PrivacyLevel:
+    """Resolve a document's canonical privacy class via ``memfw_catalog_contract.admit()``."""
+
+    obj = _privacy_object_record(document, legacy=legacy, extra_level=extra_level)
+    if obj is None:
+        return "unknown"
+    for level in ("public", "shared", "local-private"):
+        if _admit_privacy_clearance(obj, frozenset({level})):
+            return level
+    return "unknown"
 
 
 def compat_profile(

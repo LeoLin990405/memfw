@@ -194,8 +194,8 @@ def test_clearance_levels(tmp_path: Path) -> None:
     names = set(_tree(private))
     for memory_id in ("m-priv", "m-pkey", "m-mixed"):
         assert f"memories/{memory_id}.md" in names
-    # Literal class: ``SENSITIVITY:Private`` and ``privacy:LOCAL-PRIVATE``
-    # are unknown, so neither clearance projects them.
+    # ``SENSITIVITY:Private`` and ``privacy:LOCAL-PRIVATE`` have non-literal tag
+    # classes (catalog-v1 §4), so both classify as ``unknown``.
     assert "memories/m-upper.md" not in names
     assert "memories/m-ptag.md" not in names
     blob = _blob(private)
