@@ -266,6 +266,19 @@ _ILLEGAL_ENDPOINTS = [
     pytest.param("http://127.0.0.1.example.com/v1/rerank", id="nonloop-suffix-ip"),
     pytest.param("http://localhost.example.com/v1/rerank", id="nonloop-suffix-localhost"),
     pytest.param("http://[::ffff:10.0.0.1]:8099/v1/rerank", id="nonloop-v4mapped-v6"),
+    pytest.param("http://127.1:8099/v1/rerank", id="nonloop-short-ipv4"),
+    pytest.param("http://2130706433:8099/v1/rerank", id="nonloop-decimal-ipv4"),
+    # Malformed / smuggling / port-0 / fragment / interior control chars
+    pytest.param("http://user@127.0.0.1:8099/v1/rerank", id="userinfo-user"),
+    pytest.param("http://@127.0.0.1:8099/v1/rerank", id="userinfo-empty"),
+    pytest.param("http://[::1%25lo0]:8099/v1/rerank", id="ipv6-zone-id"),
+    pytest.param("http://127.0.0.1:0/v1/rerank", id="port-zero"),
+    pytest.param("http://127.0.0.1:65536/v1/rerank", id="port-overflow"),
+    pytest.param("http://127.0.0.1:abc/v1/rerank", id="port-alpha"),
+    pytest.param("http://127.0.0.1:8099/v1/rerank#frag", id="fragment"),
+    pytest.param("http://127.0.0.1:8099/v1/rerank#", id="fragment-empty"),
+    pytest.param("http://127.0.0.1:8099/v1/re\trank", id="interior-tab"),
+    pytest.param("http://127.0.0.1:8099/v1/re\x00rank", id="interior-nul"),
     # Non-string types
     pytest.param(None, id="type-null"),
     pytest.param(8099, id="type-int"),
@@ -409,6 +422,7 @@ def test_cli_nonstandard_constant_takes_precedence_over_illegal_endpoint(
         pytest.param("[{", id="truncated"),
         pytest.param("", id="empty"),
         pytest.param("[1,]", id="trailing-comma"),
+        pytest.param('[{"nested":{"arr":[1,NaN]}}]', id="nested-nan"),
     ],
 )
 def test_cli_malformed_or_top_level_nonstandard_json_returns_config_invalid_json(
@@ -423,6 +437,109 @@ def test_cli_malformed_or_top_level_nonstandard_json_returns_config_invalid_json
     assert captured.out == ""
     assert captured.err.strip() == "config_invalid_json"
     assert not out.exists()
+
+
+def test_cli_invalid_utf8_config_returns_config_invalid_json(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    bank = _write_bank(tmp_path / "bank")
+    arms_path = tmp_path / "arms-bad-utf8.json"
+    arms_path.write_bytes(b"\xff\xfe[]")
+    out = tmp_path / "out-bad-utf8"
+    code = tool_main(
+        ["run", "--bank", str(bank), "--arms", str(arms_path), "--out", str(out)]
+    )
+    captured = capsys.readouterr()
+    assert code == 2
+    assert captured.out == ""
+    assert captured.err.strip() == "config_invalid_json"
+    assert not out.exists()
+
+
+def test_cli_nonstandard_constant_rejected_even_when_bank_is_missing(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    arms_path = tmp_path / "arms-nan.json"
+    arms_path.write_text("[NaN]", encoding="utf-8")
+    out = tmp_path / "out-missing-bank"
+    code = tool_main(
+        [
+            "run",
+            "--bank",
+            str(tmp_path / "no-such-bank"),
+            "--arms",
+            str(arms_path),
+            "--out",
+            str(out),
+        ]
+    )
+    captured = capsys.readouterr()
+    assert code == 2
+    assert captured.out == ""
+    assert captured.err.strip() == "config_invalid_json"
+    assert not out.exists()
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        pytest.param("null", id="null"),
+        pytest.param("42", id="int"),
+        pytest.param("true", id="bool"),
+        pytest.param("{}", id="empty-object"),
+        pytest.param('{"name":"base"}', id="object"),
+        pytest.param('"hello"', id="string"),
+        pytest.param("[123]", id="list-int"),
+        pytest.param("[null]", id="list-null"),
+        pytest.param('["x"]', id="list-str"),
+    ],
+)
+def test_cli_valid_json_with_non_arm_list_shape_returns_invalid_arm(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    raw: str,
+) -> None:
+    bank = _write_bank(tmp_path / "bank")
+    code, out = _run_cli_raw(tmp_path, bank, raw, "bad-shape")
+    captured = capsys.readouterr()
+    assert code == 2
+    assert captured.out == ""
+    assert captured.err.strip() == "invalid_arm"
+    assert not out.exists()
+
+
+@pytest.mark.parametrize(
+    "literal",
+    [pytest.param("1e500", id="float-overflow"), pytest.param("9" * 400, id="int-overflow")],
+)
+def test_cli_overflow_weight_and_timeout_exit_2_without_traceback(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    literal: str,
+) -> None:
+    bank = _write_bank(tmp_path / "bank")
+    raw_weight = (
+        '[{"name":"base","memory":true,"bm25s":false,"qdrant":false,'
+        f'"multihop":false,"fusion":"rrf","weights":{{"memory":{literal}}},"rerank":false}}]'
+    )
+    code_w, out_w = _run_cli_raw(tmp_path, bank, raw_weight, "overflow-weight")
+    cap_w = capsys.readouterr()
+    assert code_w == 2
+    assert cap_w.out == ""
+    assert cap_w.err.strip() == "invalid_weight"
+    assert not out_w.exists()
+
+    arm = _rerank_arm()
+    arm["rerank_backend"]["timeout_seconds"] = "__SENTINEL__"
+    raw_timeout = json.dumps([arm]).replace('"__SENTINEL__"', literal)
+    code_t, out_t = _run_cli_raw(tmp_path, bank, raw_timeout, "overflow-timeout")
+    cap_t = capsys.readouterr()
+    assert code_t == 2
+    assert cap_t.out == ""
+    assert cap_t.err.strip() == "rerank_config_invalid:timeout_seconds"
+    assert not out_t.exists()
 
 
 def test_subprocess_cli_exit_2_and_exact_stderr_for_both_codes(tmp_path: Path) -> None:
@@ -492,9 +609,12 @@ def test_subprocess_cli_exit_2_and_exact_stderr_for_both_codes(tmp_path: Path) -
     [
         "http://127.0.0.1:8099/v1/rerank",
         "https://127.0.0.1:8099/v1/rerank",
+        "http://127.0.0.1/v1/rerank",
+        "https://127.0.0.1/v1/rerank",
         "http://localhost:8099/v1/rerank",
         "https://localhost:8099/rerank",
         "http://[::1]:8099/v1/rerank",
+        "http://[::1]/v1/rerank",
     ],
 )
 def test_valid_loopback_endpoints_remain_accepted(endpoint: str) -> None:

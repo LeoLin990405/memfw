@@ -21,14 +21,17 @@ def _reject_json_constant(_token: str) -> NoReturn:
     raise ValueError("config_invalid_json")
 
 
-def _load_arms_config(path: Path) -> Any:
+def _load_arms_config(path: Path) -> list[dict[str, Any]]:
     """Parse an arms JSON config strictly per RFC 8259 (eval-tool-v1 §2)."""
 
     try:
         text = path.read_text(encoding="utf-8")
-        return json.loads(text, parse_constant=_reject_json_constant)
+        parsed = json.loads(text, parse_constant=_reject_json_constant)
     except (json.JSONDecodeError, UnicodeDecodeError):
         raise ValueError("config_invalid_json") from None
+    if not isinstance(parsed, list) or not all(isinstance(item, dict) for item in parsed):
+        raise ValueError("invalid_arm")
+    return parsed
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -56,8 +59,8 @@ def main(argv: list[str] | None = None) -> int:
         print("fleet_backend", file=sys.stderr)
         return 2
     try:
-        bank = load_bank(args.bank)
         arms = _load_arms_config(args.arms)
+        bank = load_bank(args.bank)
         if args.backend == "fleet":
             backend = FleetPair(
                 args.bank,
