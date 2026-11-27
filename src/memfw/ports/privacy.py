@@ -213,15 +213,13 @@ def sensitivity_key_levels(raw: Any) -> list[PrivacyLevel]:
     """Levels a top-level ``sensitivity`` key imposes (see the module docstring).
 
     ``raw`` is the parsed YAML value. Absent, YAML null, ``""``, whitespace,
-    ``none`` / ``null``, and an empty list or mapping impose nothing.
+    ``none`` / ``null``, and an empty list or mapping impose nothing (catalog-v1 §4).
     """
 
     if _sensitivity_absent(raw) or (isinstance(raw, (list, dict)) and len(raw) == 0):
         return []
     if isinstance(raw, list):
-        return [
-            _sensitivity_item(item) for item in raw if not _sensitivity_absent(item)
-        ]
+        return [_sensitivity_item(item) for item in raw if not _sensitivity_absent(item)]
     return [_sensitivity_item(raw)]
 
 
