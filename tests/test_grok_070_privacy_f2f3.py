@@ -133,6 +133,40 @@ def test_dream_join_refuses_whitespace_privacy_and_keeps_empty_public() -> None:
     assert joined("") is False
 
 
+def test_recall_catalog_sees_a_literal_shared_sensitivity_tag() -> None:
+    """``sensitivity:shared`` / ``fleet`` are shared, not dropped.
+
+    Dropping them left a public field in place, and catalog admission then
+    gave the memory to a caller who only holds ``{public}``. ``{none}`` still
+    expands to public and shared, so those callers keep it.
+    """
+
+    from memfw.recall.builtin import meta_from_document
+    from memfw.recall.policy import FilterPolicy, catalog_evaluate
+
+    now = datetime(2026, 1, 2, tzinfo=UTC)
+    public_only = FilterPolicy.strict(tenant="", privacy_clearance=frozenset({"public"}))
+    legacy_none = FilterPolicy.strict(tenant="", privacy_clearance=frozenset({"none"}))
+    remote = FilterPolicy.strict(tenant="", privacy_clearance=frozenset({"public", "shared"}))
+    for tag in ("sensitivity:shared", "sensitivity:fleet", " sensitivity:shared"):
+        meta = meta_from_document(_doc([tag], privacy="public"))
+        assert meta.privacy == "shared"
+        assert meta.sensitivity_class == "none"
+        assert catalog_evaluate(meta, public_only, now=now).reason == "privacy"
+        assert catalog_evaluate(meta, legacy_none, now=now).reason is None
+        assert catalog_evaluate(meta, remote, now=now).reason is None
+    with_public_tag = meta_from_document(
+        _doc(["privacy:public", "sensitivity:shared"], privacy="public")
+    )
+    assert with_public_tag.privacy == "shared"
+    assert catalog_evaluate(with_public_tag, public_only, now=now).reason == "privacy"
+    public_tag = meta_from_document(_doc(["sensitivity:public"], privacy="public"))
+    assert public_tag.privacy == "public"
+    assert catalog_evaluate(public_tag, public_only, now=now).reason is None
+    stricter = meta_from_document(_doc(["sensitivity:shared"], privacy="local-private"))
+    assert stricter.privacy == "local-private"
+
+
 def test_literal_tags_keep_their_contract_class() -> None:
     assert effective_level("public", ["privacy:shared"]) == "shared"
     assert read_path.effective_level("public", ["privacy:public"]) == "public"
