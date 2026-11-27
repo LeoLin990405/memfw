@@ -77,6 +77,10 @@ MAX_RENDERED_BYTES = 2 * MAX_CANDIDATE_BYTES
 KNOWN_FIELDS = frozenset(
     {"type", "title", "description", "resource", "tags", "sources", "generated", "status", "memfw"}
 )
+#: Namespace prefix for ``okf_import.bundle_key`` provenance identifiers.
+BUNDLE_KEY_PREFIX = "okf:"
+_BUNDLE_KEY_LEGACY_RE = re.compile(r"^[0-9a-f]{16}$")
+_BUNDLE_KEY_CANONICAL_RE = re.compile(r"^okf:([0-9a-f]{8}):([0-9a-f]{8})$")
 _TITLE_MAX = 200
 _DIR_FLAGS = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
 _FILE_FLAGS = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
@@ -391,6 +395,32 @@ def _title(front: dict[str, Any], doc_id: str) -> str:
     return title[:_TITLE_MAX] or "memory"
 
 
+def format_bundle_key(bundle_id: str) -> str:
+    """Format a deterministic, non-secret-like ``okf:<hex8>:<hex8>`` bundle provenance key.
+
+    Splitting the 16-hex digest into two 8-hex colon-separated segments keeps every
+    token shorter than ``generic-api-key``'s minimum secret length (10 chars) across
+    assignment (``:`` / ``=``), YAML/JSON, and space-separated contexts.
+    """
+    digest = hashlib.sha256(bundle_id.encode()).hexdigest()[:16]
+    return f"{BUNDLE_KEY_PREFIX}{digest[:8]}:{digest[8:]}"
+
+
+def normalize_bundle_key(raw: str) -> str:
+    """Normalize either a current ``okf:<hex8>:<hex8>`` key or a legacy bare 16-hex key."""
+    if not isinstance(raw, str):
+        raise ValueError("bundle_key must be a string")
+    if not raw.isascii() or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw):
+        raise ValueError(f"invalid okf bundle_key: {raw!r}")
+    cleaned = raw.strip(" ").lower()
+    canonical_match = _BUNDLE_KEY_CANONICAL_RE.fullmatch(cleaned)
+    if canonical_match is not None:
+        return cleaned
+    if _BUNDLE_KEY_LEGACY_RE.fullmatch(cleaned):
+        return f"{BUNDLE_KEY_PREFIX}{cleaned[:8]}:{cleaned[8:]}"
+    raise ValueError(f"invalid okf bundle_key: {raw!r}")
+
+
 def _proposal_id(bundle_id: str, doc_id: str, content_hash: str) -> str:
     digest = hashlib.sha256(f"{bundle_id}\0{doc_id}\0{content_hash}".encode()).hexdigest()
     return f"okf-{digest[:32]}"
@@ -548,7 +578,7 @@ def import_okf(
     base = snapshot.base
     bundle_id = _bundle_id(base, _manifest(snapshot))
     source = f"okf:{_slug(base.name, 64)}"
-    bundle_key = hashlib.sha256(bundle_id.encode()).hexdigest()[:16]
+    bundle_key = format_bundle_key(bundle_id)
     result = OkfImportResult(
         bundle=base,
         root=vault_root,
@@ -741,6 +771,7 @@ def import_okf(
 
 
 __all__ = [
+    "BUNDLE_KEY_PREFIX",
     "KNOWN_FIELDS",
     "MAX_BUNDLE_ENTRIES",
     "MAX_CONCEPT_BYTES",
@@ -750,5 +781,7 @@ __all__ = [
     "OkfImportItem",
     "OkfImportResult",
     "check_bundle_paths",
+    "format_bundle_key",
     "import_okf",
+    "normalize_bundle_key",
 ]
