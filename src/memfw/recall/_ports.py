@@ -18,16 +18,46 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING or "." in (__package__ or ""):
     from ..ports.fallback import forced as forced
     from ..ports.fts import (
+        DEFAULT_FTS_TERM_FALLBACK as DEFAULT_FTS_TERM_FALLBACK,
+    )
+    from ..ports.fts import (
+        FTS_TERM_FALLBACK_BOOL_ERROR as FTS_TERM_FALLBACK_BOOL_ERROR,
+    )
+    from ..ports.fts import (
+        FTS_TERM_FALLBACK_ENV as FTS_TERM_FALLBACK_ENV,
+    )
+    from ..ports.fts import (
+        FTS_TERM_FALLBACK_ERROR as FTS_TERM_FALLBACK_ERROR,
+    )
+    from ..ports.fts import (
+        FTS_TERM_FALLBACK_SETTING as FTS_TERM_FALLBACK_SETTING,
+    )
+    from ..ports.fts import (
+        FTS_TERM_FALLBACK_VALUES as FTS_TERM_FALLBACK_VALUES,
+    )
+    from ..ports.fts import (
         coerce_safe_fts_expr as coerce_safe_fts_expr,
     )
     from ..ports.fts import (
         fts_safe_tokens as fts_safe_tokens,
     )
     from ..ports.fts import (
+        quoted_or_fts_query as quoted_or_fts_query,
+    )
+    from ..ports.fts import (
+        resolve_fts_term_fallback as resolve_fts_term_fallback,
+    )
+    from ..ports.fts import (
         run_fts_match as run_fts_match,
     )
     from ..ports.fts import (
         sanitize_fts_query as sanitize_fts_query,
+    )
+    from ..ports.fts import (
+        unique_fts_safe_tokens as unique_fts_safe_tokens,
+    )
+    from ..ports.fts import (
+        validate_fts_term_fallback as validate_fts_term_fallback,
     )
     from ..ports.protocols import RecallProvider
     from ..ports.searchable import (
@@ -63,16 +93,46 @@ if TYPE_CHECKING or "." in (__package__ or ""):
 else:  # the standalone memfw-recall wheel (packages/memfw-recall)
     from memfw_ports.fallback import forced as forced
     from memfw_ports.fts import (
+        DEFAULT_FTS_TERM_FALLBACK as DEFAULT_FTS_TERM_FALLBACK,
+    )
+    from memfw_ports.fts import (
+        FTS_TERM_FALLBACK_BOOL_ERROR as FTS_TERM_FALLBACK_BOOL_ERROR,
+    )
+    from memfw_ports.fts import (
+        FTS_TERM_FALLBACK_ENV as FTS_TERM_FALLBACK_ENV,
+    )
+    from memfw_ports.fts import (
+        FTS_TERM_FALLBACK_ERROR as FTS_TERM_FALLBACK_ERROR,
+    )
+    from memfw_ports.fts import (
+        FTS_TERM_FALLBACK_SETTING as FTS_TERM_FALLBACK_SETTING,
+    )
+    from memfw_ports.fts import (
+        FTS_TERM_FALLBACK_VALUES as FTS_TERM_FALLBACK_VALUES,
+    )
+    from memfw_ports.fts import (
         coerce_safe_fts_expr as coerce_safe_fts_expr,
     )
     from memfw_ports.fts import (
         fts_safe_tokens as fts_safe_tokens,
     )
     from memfw_ports.fts import (
+        quoted_or_fts_query as quoted_or_fts_query,
+    )
+    from memfw_ports.fts import (
+        resolve_fts_term_fallback as resolve_fts_term_fallback,
+    )
+    from memfw_ports.fts import (
         run_fts_match as run_fts_match,
     )
     from memfw_ports.fts import (
         sanitize_fts_query as sanitize_fts_query,
+    )
+    from memfw_ports.fts import (
+        unique_fts_safe_tokens as unique_fts_safe_tokens,
+    )
+    from memfw_ports.fts import (
+        validate_fts_term_fallback as validate_fts_term_fallback,
     )
     from memfw_ports.protocols import RecallProvider
     from memfw_ports.searchable import (

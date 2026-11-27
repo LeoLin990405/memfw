@@ -51,6 +51,7 @@ from memfw.core.errors import MemfwError
 from memfw.core.models import MemoryDocument
 from memfw.core.repository import Repository
 from memfw.notes.index import NoteParseError, note_file_inside_root, split_frontmatter
+from memfw.ports.fts import resolve_fts_term_fallback
 from memfw.ports.privacy import (
     LEGACY_PRIVACY_FALLBACK,
     PRIVACY_LEVELS,
@@ -765,7 +766,9 @@ class FtsProvider:
         observe: Observe | None = None,
         change_event_mode: str = "exclude",
         include_change_events: bool = False,
+        term_fallback: str | None = None,
     ) -> None:
+        self.term_fallback = resolve_fts_term_fallback(explicit=term_fallback)
         self.name = name
         self.root = Path(root).expanduser()
         self.source = source
@@ -793,6 +796,7 @@ class FtsProvider:
             prepare=self.prepare,
             observe=self.observe,
             change_event_mode=validated,
+            term_fallback=self.term_fallback,
         )
         updated.projection_version = self.projection_version
         return updated
