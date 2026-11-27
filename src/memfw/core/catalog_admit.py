@@ -171,7 +171,15 @@ def _privacy_object_record(
     legacy: str = LEGACY_PRIVACY_FALLBACK,
     extra_level: str | None = None,
 ) -> ObjectRecord | None:
-    """Build a minimal ``ObjectRecord`` carrying all privacy inputs for ``admit()``."""
+    """Build a minimal ``ObjectRecord`` carrying all privacy inputs for ``admit()``.
+
+    MM0 compatibility bridge: top-level ``sensitivity: private`` is pre-mapped
+    via ``sensitivity_key_levels`` to ``local-private`` so local-only exports
+    with ``clearance="public,shared,local-private"`` keep MM0 round-trip
+    compatibility while still strictly rejecting it under ``public``,
+    ``public,shared``, and ``off_host=True``. All ``privacy:``/``sensitivity:``
+    tags pass through raw for ``catalog-v1`` §4 literal matching inside ``admit()``.
+    """
 
     privacy = document.privacy if document.privacy is not None else legacy_default(legacy)
     extra_levels: list[str] = list(sensitivity_key_levels(document.top_level_sensitivity))

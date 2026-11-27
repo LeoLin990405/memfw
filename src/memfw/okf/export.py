@@ -18,13 +18,13 @@ from pathlib import Path
 from typing import Any
 
 import yaml
+from memfw_catalog_contract import normalize_privacy
 
 from memfw.core.catalog_admit import admit_document_for_clearance
 from memfw.core.epistemic import OPEN_QUESTION_TYPE
 from memfw.core.models import MemoryDocument
 from memfw.core.repository import Repository
 from memfw.ports.privacy import (
-    field_level,
     parse_clearance,
     sensitivity_key_levels,
 )
@@ -129,9 +129,10 @@ def _concept(document: MemoryDocument, generated_by: str) -> tuple[str, str, dic
     # A stricter privacy already on the concept is left as written.
     key_levels = sensitivity_key_levels(document.top_level_sensitivity)
     stored = memfw.get("privacy")
-    # Fold the field before the public check. ``PUBLIC`` and ``" Public "``
-    # are public, so a shared sensitivity key must replace them (catalog-v1 §4).
-    public_like = stored is None or field_level(stored) == "public"
+    # Fold via catalog-v1 §4 so absent, "", "none", "null", "PUBLIC", and
+    # " Public " are public-like and a shared sensitivity key replaces them,
+    # while whitespace-only / unknown / local-private stay untouched.
+    public_like = normalize_privacy(stored) == "public"
     if any(level in {"local-private", "unknown"} for level in key_levels):
         memfw["privacy"] = "local-private"
     elif "shared" in key_levels and public_like:

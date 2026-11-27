@@ -401,3 +401,109 @@ def test_catalog_export_sensitivity_survives_incremental_and_fresh_rebuild(tmp_p
     assert first_hash != fresh_hash
     # Confirm JSON export contains no body secret
     assert BODY_SECRET not in json.dumps(export_catalog(db))
+
+
+def test_catalog_incremental_upgrade_from_pre_rev47_db_recovers_sensitivity(
+    tmp_path: Path,
+) -> None:
+    """Regression C1: pre-rev47 catalog without 'sensitivity' in source_inputs re-reads once."""
+    import sqlite3
+
+    root = tmp_path / "vault"
+    Repository(root).init()
+    _write_memory(root, "m-sens-priv", privacy="public", sensitivity="private")
+
+    db = tmp_path / "catalog.sqlite3"
+    CatalogBuilder(root).build(db)
+    expected_hash = export_hash(db)
+
+    # Simulate a pre-rev47 catalog DB: strip 'sensitivity' from meta input cache and
+    # clear sensitivity_class from the stored objects metadata.
+    with sqlite3.connect(db) as conn:
+        raw_input = conn.execute(
+            "SELECT value FROM meta WHERE key = 'input:mem:m-sens-priv'"
+        ).fetchone()[0]
+        stale_input = json.loads(raw_input)
+        stale_input.pop("sensitivity", None)
+        conn.execute(
+            "UPDATE meta SET value = ? WHERE key = 'input:mem:m-sens-priv'",
+            (json.dumps(stale_input, sort_keys=True),),
+        )
+        raw_meta = conn.execute(
+            "SELECT metadata FROM objects WHERE ref = 'mem:m-sens-priv'"
+        ).fetchone()[0]
+        stale_meta = json.loads(raw_meta)
+        stale_meta["sensitivity_class"] = None
+        conn.execute(
+            "UPDATE objects SET metadata = ? WHERE ref = 'mem:m-sens-priv'",
+            (json.dumps(stale_meta, sort_keys=True),),
+        )
+        conn.commit()
+
+    # Incremental rebuild on the upgraded builder must recover sensitivity_class
+    # and match the fresh delete-and-rebuild canonical export hash.
+    CatalogBuilder(root).build(db)
+    upgraded_row = next(
+        o for o in _exported_objects(db) if o.get("ref") == "mem:m-sens-priv"
+    )
+    assert upgraded_row.get("sensitivity_class") == "unknown"
+    assert export_hash(db) == expected_hash
+
+
+def test_catalog_invalid_sensitivity_class_not_masked_by_sensitivity_field(tmp_path: Path) -> None:
+    """Regression I1: non-string sensitivity_class still fails closed when sensitivity is set."""
+    from memfw_catalog.builder import CatalogError
+
+    root = tmp_path / "vault"
+    Repository(root).init()
+    mem_dir = root / "memories"
+    mem_dir.mkdir(parents=True, exist_ok=True)
+    (mem_dir / "m-bad-sc.md").write_text(
+        "---\n"
+        "id: m-bad-sc\n"
+        "title: bad sc\n"
+        "type: memory\n"
+        "privacy: public\n"
+        "sensitivity: public\n"
+        "sensitivity_class: 123\n"
+        "---\n\nbody\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(CatalogError, match="invalid_object_metadata"):
+        CatalogBuilder(root).build(tmp_path / "catalog.sqlite3")
+
+
+@pytest.mark.parametrize("nested", [[{}], [[]]], ids=["list_of_dict", "list_of_list"])
+def test_catalog_nested_containers_in_sensitivity_list_fail_closed(
+    tmp_path: Path,
+    nested: Any,
+) -> None:
+    """Regression M1: nested containers inside a sensitivity list fail closed to unknown."""
+    root = tmp_path / "vault"
+    Repository(root).init()
+    _write_memory(root, "m-nested-sens", privacy="public", sensitivity=nested)
+
+    db = tmp_path / "catalog.sqlite3"
+    CatalogBuilder(root).build(db)
+    row = next(o for o in _exported_objects(db) if o.get("ref") == "mem:m-nested-sens")
+    assert row.get("sensitivity_class") == "unknown"
+
+
+@pytest.mark.parametrize("privacy_val", ["", "none", "null"], ids=["empty", "none", "null"])
+def test_okf_empty_or_none_privacy_stamped_shared_when_sensitivity_is_shared(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    privacy_val: str,
+) -> None:
+    """Regression I2: OKF stamps memfw.privacy='shared' when privacy is ''/none/null + shared."""
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    root = tmp_path / "vault"
+    Repository(root).init()
+    _write_memory(root, "m-empty-shared", privacy=privacy_val, sensitivity="shared")
+
+    out = tmp_path / f"okf-{privacy_val or 'empty'}"
+    export_okf(root, out, clearance="public,shared", now=NOW)
+    exported = out / "m-empty-shared.md"
+    assert exported.is_file()
+    front = yaml.safe_load(exported.read_text(encoding="utf-8").split("---\n")[1])
+    assert front["memfw"]["privacy"] == "shared", front

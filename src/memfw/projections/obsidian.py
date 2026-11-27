@@ -30,14 +30,15 @@ Links are Obsidian wikilinks: ``about`` → ``[[concepts/<name>]]``,
 ``conflicts`` and ``resolved_by``. A link is written only when its target is
 exported too, so a page never names a memory the clearance hides.
 
-**Privacy.** A memory's class follows the rule every exit uses
-(:mod:`memfw.ports.privacy`, MM0): the strictest of its ``privacy`` field
-(memories without one follow the vault's ``legacy_privacy_default``,
-``local-private`` when unset), its ``privacy:*`` tags and its
-``sensitivity:*`` tags, case-insensitive. The fail-closed front matter reader
-in ``memfw.ports.reference`` (which also reads a top-level ``sensitivity``
-key) can only make it stricter. ``unknown`` (any value memfw does not
-recognise) is never exported, whatever the clearance.
+**Privacy.** A memory's class is resolved through
+:func:`memfw_catalog_contract.admit` (``catalog-v1`` §4): the strictest of its
+``privacy`` field (memories without one follow the vault's
+``legacy_privacy_default``, ``local-private`` when unset), its top-level
+``sensitivity`` key, and its ``privacy:*`` / ``sensitivity:*`` tags (literal
+tag class matching; non-literal spellings such as ``privacy:PUBLIC`` or
+``privacy: public`` classify as ``unknown``). The fail-closed front matter
+reader in ``memfw.ports.reference`` can only make it stricter. ``unknown`` is
+never exported, whatever the clearance.
 The clearance is a set of ``public``, ``shared``, ``local-private``; the
 default is ``public,shared``. Hidden memories leave no trace: no page, no
 link, no backlink, no count, no Bases row, and no concept page that only they

@@ -160,15 +160,8 @@ def _strictest_sensitivity(values: Sequence[str]) -> str:
     return best
 
 
-def _sensitivity_field_class(raw: object) -> str | None:
-    """Map a top-level ``sensitivity`` frontmatter field per ``catalog-v1`` §4.
-
-    Empty string, whitespace-only, YAML null, ``none``/``null`` (trimmed,
-    case-insensitive), or an empty list/mapping have no effect (``None``).
-    Non-empty strings are classified via ``normalize_privacy`` (so field value
-    ``private`` maps to ``unknown``, matching §4); non-strings fail closed to
-    ``unknown``; lists take the strictest non-absent item.
-    """
+def _sensitivity_scalar_class(raw: object) -> str | None:
+    """Classify one scalar ``sensitivity`` item per ``catalog-v1`` §4."""
 
     if raw is None:
         return None
@@ -176,9 +169,27 @@ def _sensitivity_field_class(raw: object) -> str | None:
         if raw.strip().lower() in {"", "none", "null"}:
             return None
         return normalize_privacy(raw)
+    return "unknown"
+
+
+def _sensitivity_field_class(raw: object) -> str | None:
+    """Map a top-level ``sensitivity`` frontmatter field per ``catalog-v1`` §4.
+
+    Empty string, whitespace-only, YAML null, ``none``/``null`` (trimmed,
+    case-insensitive), or an empty list/mapping have no effect (``None``).
+    Non-empty strings are classified via ``normalize_privacy`` (so field value
+    ``private`` maps to ``unknown``, matching §4); non-strings (including nested
+    containers inside a list) fail closed to ``unknown``; flat lists take the
+    strictest non-absent item.
+    """
+
+    if raw is None:
+        return None
+    if isinstance(raw, str):
+        return _sensitivity_scalar_class(raw)
     if isinstance(raw, list):
         levels = [
-            level for item in raw if (level := _sensitivity_field_class(item)) is not None
+            level for item in raw if (level := _sensitivity_scalar_class(item)) is not None
         ]
         return _strictest_sensitivity(levels) if levels else None
     if isinstance(raw, dict) and len(raw) == 0:
@@ -813,12 +824,13 @@ class CatalogBuilder:
             sens_from_field = _sensitivity_field_class(frontmatter.get("sensitivity"))
             if sens_from_field is not None:
                 existing_sens = values.get("sensitivity_class")
-                if isinstance(existing_sens, str):
+                if existing_sens is None:
+                    values["sensitivity_class"] = sens_from_field
+                elif isinstance(existing_sens, str):
                     values["sensitivity_class"] = _strictest_sensitivity(
                         (existing_sens, sens_from_field)
                     )
-                else:
-                    values["sensitivity_class"] = sens_from_field
+                # Leave non-string existing_sens untouched so ObjectRecord fails closed.
         merged = values.get("merged_into")
         if merged not in (None, ""):
             normalized_merged = _normalize_ref(merged)
@@ -838,6 +850,10 @@ class CatalogBuilder:
         except (TypeError, ValueError, OverflowError) as exc:
             raise CatalogError("invalid_object_metadata") from exc
         source_input = self._input_metadata(frontmatter)
+        if kind in {"memory", "event"}:
+            # Explicit key presence marks the rev-47 memory input shape so
+            # pre-rev-47 catalogues re-read once and never drop `sensitivity`.
+            source_input.setdefault("sensitivity", None)
         if kind == "concept":
             # A complete key set marks the rev36 input shape. Older catalogs
             # re-read once; unchanged sparse concepts still reuse afterwards.
@@ -902,6 +918,10 @@ class CatalogBuilder:
                         category != "concept"
                         or {"pref_label", "alt_labels", "same_as", "merged_into"}
                         <= old.source_inputs[str(previous["ref"])].keys()
+                    )
+                    and (
+                        category != "memory"
+                        or "sensitivity" in old.source_inputs[str(previous["ref"])]
                     )
                 )
                 if reused:
