@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import os
 import pwd
 import shutil
@@ -112,7 +113,16 @@ def test_external_writer_mtime_race_does_not_fail_fixture(
 
         fixture_fn = getattr(module, fixture_name)
         raw_fn = getattr(fixture_fn, "__wrapped__", fixture_fn)
-        gen = raw_fn(isolated_home)
+        available: dict[str, Any] = {
+            "isolated_home": isolated_home,
+            "monkeypatch": monkeypatch,
+        }
+        params = inspect.signature(raw_fn).parameters
+        unknown = [name for name in params if name not in available]
+        assert not unknown, (
+            f"{module.__name__}.{fixture_name} requests unsupported fixture args: {unknown}"
+        )
+        gen = raw_fn(**{name: available[name] for name in params})
         next(gen)
         _trigger_and_wait(writer)
         with pytest.raises(StopIteration):
