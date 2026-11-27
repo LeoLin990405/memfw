@@ -93,6 +93,13 @@ _FIELD_CLASS = {
 }
 
 
+def sensitivity_field_is_empty(raw: Any) -> bool:
+    """catalog-v1 §4 "Empty sensitivity field" (Leo 2026-11-26, accept070r2 §10.3-1):
+    empty string, whitespace only, YAML null, or the string ``none``/``null``
+    (case-insensitive, trimmed) is treated as if the field were absent."""
+    return raw is None or (isinstance(raw, str) and raw.strip().lower() in {"", "none", "null"})
+
+
 def field_class(raw: str) -> str:
     """§4 for a privacy/sensitivity FIELD: trimmed, case-insensitive; ``private`` -> unknown."""
     if raw == "":
@@ -114,7 +121,7 @@ def tag_class(tag: str) -> str:
 
 def resulting_class(privacy: str, sensitivity: Any, tag: str | None) -> str:
     classes = {field_class(privacy)}
-    if sensitivity is not ABSENT:
+    if sensitivity is not ABSENT and not sensitivity_field_is_empty(sensitivity):
         classes.add(field_class(sensitivity))
     if tag is not None:
         classes.add(tag_class(tag))
@@ -138,6 +145,12 @@ SENS_VALUES: list[tuple[str, Any]] = [
     ("upper-PUBLIC", "PUBLIC"),
     ("title-Shared", "Shared"),
     ("ws-only", "   "),
+    # catalog-v1 §4 "Empty sensitivity field" (2026-11-26): all of these behave as absent
+    ("empty", ""),
+    ("yaml-null", None),
+    ("tab-only", "\t"),
+    ("str-none", "none"),
+    ("pad-NULL", " NULL "),
 ]
 TAGS: list[tuple[str, str | None]] = [
     ("notag", None),
@@ -342,7 +355,7 @@ XFAIL_CLI_IDS = frozenset({
     "p-public_s-absent_tag-spublic-pub",
     "p-public_s-absent_tag-spublic-pubshared",
     "p-public_s-absent_tag-sshared-pubshared",
-    # privacy FIELD `fleet` (-> shared) is refused under {public, shared}
+    # privacy FIELD `fleet` (-> shared) is refused under {public, shared}; Leo 2026-11-26: in K1 scope
     "ctl_p-fleet-pubshared",
 })
 XFAIL_API_IDS = frozenset({
@@ -365,15 +378,62 @@ def _reason(where: str, privacy: str, sensitivity: Any, tag: str | None, granted
             f"admitted under clearance {sorted(granted)}; measured: refused")
 
 
+#: 070-K1-emptysens: cases whose expectation comes from the "Empty sensitivity
+#: field" paragraph and that the implementation under test does not meet yet.
+#: Filled in from the run on the 0.7.0 merge tip (release/0.7.0-merge @ 13d9d659),
+#: never by reading the code.  ``empty`` and ``yaml-null`` already pass there.
+XFAIL_EMPTYSENS_CLI_IDS: frozenset[str] = frozenset({
+    "p-public_s-pad-NULL_notag-pub",
+    "p-public_s-pad-NULL_notag-pubshared",
+    "p-public_s-pad-NULL_tag-spublic-pub",
+    "p-public_s-pad-NULL_tag-spublic-pubshared",
+    "p-public_s-pad-NULL_tag-sshared-pubshared",
+    "p-public_s-str-none_notag-pub",
+    "p-public_s-str-none_notag-pubshared",
+    "p-public_s-str-none_tag-spublic-pub",
+    "p-public_s-str-none_tag-spublic-pubshared",
+    "p-public_s-str-none_tag-sshared-pubshared",
+    "p-public_s-tab-only_notag-pub",
+    "p-public_s-tab-only_notag-pubshared",
+    "p-public_s-tab-only_tag-spublic-pub",
+    "p-public_s-tab-only_tag-spublic-pubshared",
+    "p-public_s-tab-only_tag-sshared-pubshared",
+    "p-public_s-ws-only_notag-pub",
+    "p-public_s-ws-only_notag-pubshared",
+    "p-public_s-ws-only_tag-spublic-pub",
+    "p-public_s-ws-only_tag-spublic-pubshared",
+    "p-public_s-ws-only_tag-sshared-pubshared",
+})
+XFAIL_EMPTYSENS_API_IDS: frozenset[str] = frozenset({
+    "p-public_s-pad-NULL_notag",
+    "p-public_s-str-none_notag",
+    "p-public_s-tab-only_notag",
+    "p-public_s-ws-only_notag",
+})
+
+
+def _reason_emptysens(where: str, privacy: str, sensitivity: Any, tag: str | None, granted: set[str]) -> str:
+    cls = resulting_class(privacy, sensitivity, tag)
+    return (f"070-K1-emptysens {where}: catalog-v1 §4 'Empty sensitivity field' treats "
+            f"sensitivity={sensitivity!r} as absent, so {describe(privacy, sensitivity, tag)} -> class {cls!r}, "
+            f"admitted under clearance {sorted(granted)}; measured: refused")
+
+
 XFAIL_CLI: dict[tuple[str, str], str] = {}
 XFAIL_API: dict[str, str] = {}
 for _cid, _p, _s, _t in CASES:
     for _cname, (_v, _g) in CLEARANCES.items():
         if f"{_cid}-{_cname}" in XFAIL_CLI_IDS:
             XFAIL_CLI[(_cid, _cname)] = _reason("MCP memory_search mode=fts", _p, _s, _t, _g)
+        elif f"{_cid}-{_cname}" in XFAIL_EMPTYSENS_CLI_IDS:
+            XFAIL_CLI[(_cid, _cname)] = _reason_emptysens("MCP memory_search mode=fts", _p, _s, _t, _g)
     if _cid in XFAIL_API_IDS:
         XFAIL_API[_cid] = _reason("VaultIdResolver+evaluate(clearance none)", _p, _s, _t, {"public", "shared"})
-assert len(XFAIL_CLI) == len(XFAIL_CLI_IDS) and len(XFAIL_API) == len(XFAIL_API_IDS)
+    elif _cid in XFAIL_EMPTYSENS_API_IDS:
+        XFAIL_API[_cid] = _reason_emptysens("VaultIdResolver+evaluate(clearance none)", _p, _s, _t,
+                                            {"public", "shared"})
+assert len(XFAIL_CLI) == len(XFAIL_CLI_IDS) + len(XFAIL_EMPTYSENS_CLI_IDS)
+assert len(XFAIL_API) == len(XFAIL_API_IDS) + len(XFAIL_EMPTYSENS_API_IDS)
 
 
 def _cli_params() -> list[Any]:
@@ -458,7 +518,7 @@ def test_evaluate_with_legacy_clearance_none(vault: Path, cid: str, privacy: str
 # ---------------------------------------------------------------------------
 # 契约未写清（不写断言，只记录）
 # ---------------------------------------------------------------------------
-# 1. 〔歧义〕sensitivity 字段为空串 ``""``（或 YAML null）：§4 表 "absent, empty ... -> public"
+# 1. 〔已裁定 2026-11-26，见 sensitivity_field_is_empty 与 SENS_VALUES 末 5 项；以下为原记录〕sensitivity 字段为空串 ``""``（或 YAML null）：§4 表 "absent, empty ... -> public"
 #    是对字段而言，但 "Tag class matching" 段又说 "the empty-is-public row applies only to the
 #    privacy field, never to a tag"——字面上 "only to the privacy field" 可能把 sensitivity
 #    字段也排除在外（则为 unknown），也可能只是在区分字段与标签。两种读法都说得通，本文件不测。

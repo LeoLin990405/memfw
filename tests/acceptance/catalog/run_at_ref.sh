@@ -15,9 +15,9 @@ set -euo pipefail
 REF="${1:?usage: run_at_ref.sh <ref> [pytest args...]}"
 shift || true
 
-REPO_GIT_DIR="${MEMFW_GIT_DIR:-/Users/leo/Documents/Codex/memfw-core/.git}"
+REPO_GIT_DIR="${MEMFW_GIT_DIR:-$HOME/src/memfw-core/.git}"
 SUITE_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-VENV="${MEMFW_VENV:-/Users/leo/conductor-wt/mw-minimax-catalog-acceptance/.venv311}"
+VENV="${MEMFW_VENV:-$HOME/src/memfw-catalog-acceptance/.venv311}"
 PYTHON="${VENV}/bin/python"
 
 WORKTREE="$(mktemp -d "${TMPDIR:-/tmp}/catalog-accept.XXXXXX")"

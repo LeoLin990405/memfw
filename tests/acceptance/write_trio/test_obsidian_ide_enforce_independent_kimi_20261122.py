@@ -510,12 +510,28 @@ def test_contract_09_intermediate_commit_secret_is_rejected_without_leak(tmp_pat
 
 
 def test_contract_10_protected_mutation_needs_server_verified_approval(tmp_path: Path) -> None:
+    """§5 + v1.1 item 4: under enforce a Decision-Ref is honoured only when the server-side
+    approval manifest binds it to a non-empty scope (paths / refname / commits).
+
+    Aligned 2026-11-26: the test was written before v1.1 and approved the ref
+    through the unscoped ``approved_decision_refs`` list, which v1.1 item 4
+    no longer accepts in enforce mode.  The approved path now uses a scoped
+    manifest entry (format as in ``test_ide_enforce_gaps_mx15.py``); the
+    unscoped form is pinned as refused by the next test.
+    """
     bare, work = init_repositories(tmp_path)
+    manifest = tmp_path / "approval-manifest.json"
+    manifest.write_text(
+        json.dumps(
+            {"decisions": {"decision:synthetic-approved": {"paths": ["meta/approved.md"], "refname": "refs/heads/main"}}}
+        ),
+        encoding="utf-8",
+    )
     config_path = write_config(
         tmp_path,
         mode="enforce",
         force_check=True,
-        approved_decision_refs=["decision:synthetic-approved"],
+        approval_manifest_path=str(manifest),
     )
     install_hook(bare, config_path)
     (work / "meta").mkdir()
@@ -538,6 +554,25 @@ def test_contract_10_protected_mutation_needs_server_verified_approval(tmp_path:
     delete_main = git(work, "push", "origin", ":main", check=False)
     assert delete_main.returncode != 0
     assert git(bare, "rev-parse", "refs/heads/main").stdout.strip() == approved_head
+
+
+def test_contract_10b_unscoped_approved_decision_ref_is_refused_under_enforce(tmp_path: Path) -> None:
+    """v1.1 item 4: an ``approved_decision_refs`` entry without a scope binding does not
+    release a protected mutation in enforce mode (``unapproved_protected_mutation``)."""
+    bare, work = init_repositories(tmp_path)
+    config_path = write_config(
+        tmp_path,
+        mode="enforce",
+        force_check=True,
+        approved_decision_refs=["decision:synthetic-approved"],
+    )
+    install_hook(bare, config_path)
+    (work / "meta").mkdir()
+    (work / "meta" / "approved.md").write_text(valid_meta_rule(), encoding="utf-8")
+    commit_all(work, "unscoped approval\n\nDecision-Ref: decision:synthetic-approved")
+    pushed = git(work, "push", "-u", "origin", "main", check=False)
+    assert pushed.returncode != 0, "enforce 下无范围绑定的 approved_decision_refs 不应放行受保护变更"
+    assert "unapproved_protected_mutation" in pushed.stdout + pushed.stderr, pushed.stderr[-600:]
 
 
 def test_contract_11_json_config_cli_and_stream_exit_codes(tmp_path: Path, capsys: Any) -> None:

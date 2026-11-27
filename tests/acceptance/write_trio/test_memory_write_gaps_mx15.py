@@ -361,10 +361,16 @@ def test_extra_privacy_like_label_does_not_widen_privacy(tmp_path: Path, key: st
 
 
 @pytest.mark.parametrize(
-    "value", [pytest.param(MISSING, id="missing"), pytest.param(None, id="null"), pytest.param("", id="empty")]
+    "value", [pytest.param(MISSING, id="missing"), pytest.param("", id="empty")]
 )
 def test_tenant_absent_defaults_to_empty_string(tmp_path: Path, value: Any) -> None:
-    """memory-write-v1.md §2.2: tenant defaults to ""."""
+    """memory-write-v1.md §2.2: tenant defaults to "".
+
+    Aligned 2026-11-26: ``null`` moved to the non-string test below.  §2.2
+    types the field ``tenant: str = ""`` -- unlike ``title``, ``privacy`` and
+    the other fields it lists as ``str | None = None`` -- so an explicit
+    ``None`` is a non-string value, not "absent".
+    """
     vault = tmp_path / "vault"
     vault.mkdir()
     record = _staged_record(vault, _attempt(vault, _request(tenant=value)), f"tenant={value!r}")
@@ -374,6 +380,7 @@ def test_tenant_absent_defaults_to_empty_string(tmp_path: Path, value: Any) -> N
 @pytest.mark.parametrize(
     "value",
     [
+        pytest.param(None, id="null"),
         pytest.param(7, id="int"),
         pytest.param(True, id="bool"),
         pytest.param(["tenant-a"], id="list"),
