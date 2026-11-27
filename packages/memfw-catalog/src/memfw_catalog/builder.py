@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import fcntl
 import hashlib
 import json
@@ -44,6 +45,8 @@ except ImportError:  # pragma: no cover - depends on the installation
 
 
 _SHADOW_NAME: Final = "shadow"
+_DEFAULT_LOCK_TIMEOUT_SECONDS: Final[float] = 30.0
+_LOCK_POLL_INTERVAL_SECONDS: Final[float] = 0.02
 _PROJECTION_KINDS: Final = (
     "attachment",
     "card",
@@ -529,19 +532,49 @@ class CatalogBuilder:
         for path in paths:
             self._read(path)
 
+    @staticmethod
+    def _lock_timeout_seconds() -> float:
+        raw = os.environ.get("MEMFW_CATALOG_LOCK_TIMEOUT")
+        if raw is None or raw == "":
+            return _DEFAULT_LOCK_TIMEOUT_SECONDS
+        try:
+            value = int(raw, 10)
+        except ValueError as exc:
+            raise CatalogError("invalid_lock_timeout") from exc
+        if value < 0:
+            raise CatalogError("invalid_lock_timeout")
+        return float(value)
+
     @contextmanager
     def _exclusive(self, destination: Path) -> Iterator[None]:
+        """Exclusive ``<db>.lock`` with the same timeout rules as ``record_projection`` (§7)."""
         lock_path = destination.with_name(destination.name + ".lock")
+        timeout_seconds = self._lock_timeout_seconds()
         descriptor = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+        acquired = False
         try:
-            try:
-                fcntl.flock(descriptor, fcntl.LOCK_EX)
-            except BlockingIOError as exc:
-                raise CatalogError("catalog_build_locked") from exc
+            deadline = time.monotonic() + timeout_seconds
+            while True:
+                try:
+                    fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    acquired = True
+                    break
+                except OSError as exc:
+                    if exc.errno not in (errno.EWOULDBLOCK, errno.EAGAIN, errno.EACCES):
+                        raise
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0.0:
+                        raise CatalogError("catalog_lock_timeout") from exc
+                    time.sleep(min(_LOCK_POLL_INTERVAL_SECONDS, remaining))
             yield
         finally:
-            fcntl.flock(descriptor, fcntl.LOCK_UN)
-            os.close(descriptor)
+            if acquired:
+                try:
+                    fcntl.flock(descriptor, fcntl.LOCK_UN)
+                finally:
+                    os.close(descriptor)
+            else:
+                os.close(descriptor)
 
     def build(
         self,
