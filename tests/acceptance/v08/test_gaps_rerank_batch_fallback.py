@@ -437,6 +437,8 @@ def test_control_explicit_backend_valid_answer_reorders_and_logs_nothing(
 # §5.1  batch_size configuration (L123)
 # ---------------------------------------------------------------------------
 
+# True / False: contracts/rerank-http-v1.md §5.1 item 1, L125 (Leo 2026-11-25 MX18-5 #4):
+# 「布尔值不算整数，与 §3.1 第 3 条对 index 的规则一致」 -- already asserted as refused below.
 BAD_BATCH_SIZES = [None, "", "   ", "20", 20.0, 1.5, True, False, 0, -1, 33, "abc"]
 
 
@@ -446,8 +448,8 @@ def test_library_rejects_an_illegal_batch_size_at_construction(backend: str, val
     """L123: batch_size is an integer 1..32; anything else is refused at construction.
 
     null / empty / blank / numeric string / float / bool / 0 / -1 / 33.  A bool
-    is not an integer here, the same reading the contract fixes for ``index``
-    (L94).  Zero requests must have been sent.
+    is not an integer (L125, Leo 2026-11-25 MX18-5 #4; same rule as ``index``,
+    L96).  Zero requests must have been sent.
     """
     api = rerank_api()
     cls = require_attr(api, "HttpReranker", why="契约 rerank-http-v1.md §7 的 HTTP 适配器")
@@ -612,28 +614,23 @@ def test_each_section_3_1_trigger_is_exactly_reranker_invalid(
 
 @pytest.mark.parametrize("backend", BACKENDS)
 @pytest.mark.parametrize("literal", ["NaN", "Infinity", "-Infinity"])
-def test_non_standard_json_literal_scores_fall_back_with_one_short_code(
+def test_non_standard_json_literal_scores_are_exactly_reranker_invalid(
     backend: str, literal: str, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """L96 vs L103: a bare ``NaN`` / ``Infinity`` literal is a contract gap.
+    """L98 (§3.1 item 5): a bare ``NaN`` / ``Infinity`` / ``-Infinity`` literal is a non-finite score.
 
-    L96/L99 file "NaN / +inf / -inf scores" under ``reranker_invalid``; L103
-    files "JSON syntax errors" under ``reranker_error``; a body carrying the
-    non-standard literal is both.  The contract does not say which wins, so
-    only what both lines support is asserted: whole original order, exactly
-    one fixed short code (either), no leak.  (Gap reported for the spec.)
+    Leo 2026-11-25 MX18-5 #3 closed the former gap (L96 vs L103): a token the
+    JSON parser accepts is filed as a non-finite score -> **only**
+    ``reranker_invalid``, never ``reranker_error``.  Whole original order, the
+    same objects, no leak.
     """
+    # contracts/rerank-http-v1.md §3.1 item 5, L98 (Leo 2026-11-25 MX18-5 #3):
+    # 「JSON 解析器接受的裸 NaN/Infinity/-Infinity 记号按非有限分数处理，记 reranker_invalid，不记 reranker_error」
+    # before: exactly one code from {invalid, error}; after: code set == {reranker_invalid}.
     api = rerank_api()
     body = rows_text(backend, _three(backend, {0: row(backend, "0", literal)}))
     with ScriptServer([respond(body)]) as server:
-        candidates = make_candidates(3)
-        result = run_logged(api, caplog, f"q {QUERY_MARK}", candidates,
-                            make_reranker(api, server.url, backend))
-        check_fallback(result, candidates, server.dump())
-        loud = {r.getMessage() for r in caplog.records
-                if r.name.startswith("memfw") and r.levelno >= logging.WARNING}
-        assert len(loud) == 1 and loud <= CODES, f"短码应恰好一个且为固定短码：{loud}{server.dump()}"
-        check_logs(caplog, None, server.dump())
+        assert_code(api, caplog, server, backend, INVALID)
 
 
 # ---------------------------------------------------------------------------
@@ -649,6 +646,12 @@ def error_steps(backend: str) -> list[tuple[str, Step]]:
         ("status_404_valid_body", respond(valid, 404)),
         ("status_500_valid_body", respond(valid, 500)),
         ("status_503_mark_body", respond(json.dumps({"error": RESP_MARK}), 503)),
+        # §3.1 item 1, L94 (Leo 2026-11-25 MX18-5 #5): success means HTTP 200
+        # exactly; any other 2xx -- even with a body that would be valid -- is
+        # §3.2 reranker_error.  Before: no 2xx-but-not-200 case at all.
+        ("status_201_valid_body", respond(valid, 201)),
+        ("status_202_valid_body", respond(valid, 202)),
+        ("status_204_no_body", respond(b"", 204)),
         # L103 read timeout (accepts, never answers) and mid-body stall
         ("read_timeout_no_answer", {"kind": "hang"}),
         ("read_timeout_mid_body", {"kind": "partial", "declared": 400,
@@ -667,6 +670,9 @@ def error_steps(backend: str) -> list[tuple[str, Step]]:
     ]
 
 
+#: MX18-5 #5: the 201/202 cases failed on kimi/rerank @ b7366eb7 and pass on
+#: gemini/rerank-bge @ d5fe36c7 (rev 41, "HTTP 200 only"); the strict xfail
+#: that tracked them was removed on 2026-11-26.
 ERROR_PARAMS = [
     pytest.param(backend, step, id=f"{backend}-{case}")
     for backend in BACKENDS

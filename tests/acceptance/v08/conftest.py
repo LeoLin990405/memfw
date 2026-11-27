@@ -415,3 +415,33 @@ def fake_rerank_server() -> Iterator[FakeRerankServer]:
         yield server
     finally:
         server.stop()
+
+
+# ---------------------------------------------------------------------------
+# superseded cases (Leo 2026-11-25, MX18-1 / MX18-2)
+# ---------------------------------------------------------------------------
+
+
+def _load_superseded() -> Any:
+    """Load ``_superseded.py`` next to this file, whatever the import mode."""
+    path = Path(__file__).with_name("_superseded.py")
+    spec = importlib.util.spec_from_file_location("_v08_superseded", path)
+    if spec is None or spec.loader is None:  # pragma: no cover - file missing
+        raise RuntimeError(f"cannot load {path}")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def pytest_collection_modifyitems(config: Any, items: list[Any]) -> None:
+    """Skip every case the registry lists; the test files stay unchanged."""
+    registry = _load_superseded()
+    here = Path(__file__).resolve().parent
+    for item in items:
+        path = Path(str(item.fspath)).resolve()
+        if path.parent != here:  # only this suite's files
+            continue
+        function_name = getattr(item, "originalname", None) or item.name
+        reason = registry.reason_for(path.name, function_name)
+        if reason is not None:
+            item.add_marker(pytest.mark.skip(reason=reason))
