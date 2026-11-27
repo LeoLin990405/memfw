@@ -348,13 +348,22 @@ class Runtime:
 
         if self.clearance is None:
             return True
-        level = effective_level(
-            document.privacy,
-            document.tags,
-            legacy=self.legacy_privacy(),
-            sensitivity=document.top_level_sensitivity,
+        legacy = self.legacy_privacy()
+        try:
+            from memfw.core.catalog_admit import admit_document_privacy
+        except ImportError:
+            level = effective_level(
+                document.privacy,
+                document.tags,
+                legacy=legacy,
+                sensitivity=document.top_level_sensitivity,
+            )
+            return admits(self.clearance, level)
+        return admit_document_privacy(
+            document,
+            clearance=self.clearance,
+            legacy_privacy=legacy,
         )
-        return admits(self.clearance, level)
 
     # --- runtime options and memory_used (C5, C6) ------------------------------
 

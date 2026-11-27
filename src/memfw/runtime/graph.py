@@ -134,13 +134,21 @@ class _LiveCheck:
             return False
         if self.allowed_sources and document.source not in self.allowed_sources:
             return False
-        level = effective_level(
-            document.privacy,
-            document.tags,
-            legacy=self.legacy,
-            sensitivity=document.top_level_sensitivity,
+        try:
+            from memfw.core.catalog_admit import admit_document_privacy
+        except ImportError:
+            level = effective_level(
+                document.privacy,
+                document.tags,
+                legacy=self.legacy,
+                sensitivity=document.top_level_sensitivity,
+            )
+            return admits(self.clearance, level)
+        return admit_document_privacy(
+            document,
+            clearance=self.clearance,
+            legacy_privacy=self.legacy,
         )
-        return admits(self.clearance, level)
 
     def named(self, node: str) -> bool:
         """Whether a memory the caller may see still names ``node`` in ``about``/``applies_to``.

@@ -177,6 +177,58 @@ def compat_profile(
     )
 
 
+def admit_document_privacy(
+    document: MemoryDocument,
+    *,
+    clearance: frozenset[str] | None,
+    legacy_privacy: str,
+) -> bool:
+    """Judge one memory document's privacy through ``memfw_catalog_contract.admit()``.
+
+    Field-level privacy (including vault ``legacy_privacy_default`` for an
+    absent ``privacy`` field and any top-level ``sensitivity`` key) is resolved
+    without counting tags; every ``privacy:`` / ``sensitivity:`` tag is left to
+    ``catalog-v1`` ``admit()`` so literal tag matching and strictest-wins live
+    in the single contract implementation (§4).
+    """
+
+    if clearance is None:
+        return True
+    from memfw.ports.privacy import effective_level
+
+    field_privacy = effective_level(
+        document.privacy,
+        (),
+        legacy=legacy_privacy,
+        sensitivity=document.top_level_sensitivity,
+    )
+    try:
+        contract = import_module("memfw_catalog_contract")
+        record = ObjectRecord(
+            ref="mem:privacy-check",
+            kind="memory",
+            tenant="",
+            privacy=field_privacy,
+            tags=tuple(document.tags),
+        )
+        profile = AdmissionProfile(
+            name="compat",
+            tenant="",
+            clearance=clearance,
+            include_history=True,
+            include_change_events=True,
+            check_privacy=True,
+            check_status=False,
+            drop_archived=False,
+            temporal_mode="index",
+            disputed_weight=1.0,
+        )
+        verdict = contract.admit(record, profile)
+    except (TypeError, ValueError, UnicodeError, OverflowError):
+        return False
+    return bool(verdict.kept)
+
+
 def vault_content_head(root: Path) -> str:
     """QMD's content-head algorithm over vault memory bytes, without lifecycle metadata."""
 

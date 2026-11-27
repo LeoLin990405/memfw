@@ -1018,7 +1018,11 @@ def _fts_raw(
     fts_errors: list[str] = []
     fts_ambiguity: list[Any] = []
     supports_inc = _supports_kwarg(readonly.search_vault, "include_change_events")
-    fetch_limit = max(page, 50) if fts_scope in ("events", "all") and not supports_inc else page
+    fetch_limit = (
+        max(page, 50)
+        if (fts_scope in ("events", "all") and not supports_inc) or runtime.clearance is not None
+        else page
+    )
     extra_kwargs: dict[str, Any] = {}
     if supports_inc and include_change_events is not None:
         extra_kwargs["include_change_events"] = include_change_events
