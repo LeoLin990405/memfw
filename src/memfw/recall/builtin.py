@@ -197,7 +197,7 @@ def meta_from_document(document: MemoryDocument) -> MemoryMeta:
             privacy_values.append(document.privacy)
     declared = _strictest_privacy(privacy_values)
     lifecycle = _strongest_lifecycle(lifecycle_values)
-    tag_class = "none"
+    tag_class: Literal["none", "local-private", "unknown"] = "none"
     saw_sensitivity = False
     for tag in document.tags:
         text = str(tag).strip()
