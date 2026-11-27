@@ -38,7 +38,7 @@ def _memory(
     memory_id: str,
     about: list[str],
     *,
-    tenant: str = "tenant-a",
+    tenant: str = "",
 ) -> None:
     _markdown(
         root / "memories" / f"{memory_id}.md",
@@ -60,9 +60,10 @@ def _note(root: Path, relative: str, about: list[str]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text("# Synthetic\n", encoding="utf-8")
     digest = hashlib.sha256(relative.encode()).hexdigest()
+    # Canonical vault tenant "" per catalog-store-v1.md §5 L237-241 (070-N47).
     _markdown(
         root / "note-meta" / f"{digest}.md",
-        {"path": relative, "tenant": "tenant-a", "privacy": "shared", "about": about},
+        {"path": relative, "tenant": "", "privacy": "shared", "about": about},
     )
 
 
@@ -146,7 +147,7 @@ def _search(provider: CatalogOntologyProvider, query: str = "mallet", limit: int
         query,
         limit=limit,
         budget=RecallBudget(),
-        tenant="tenant-a",
+        tenant="",
         as_of=None,
     )
 
@@ -178,7 +179,7 @@ class _MemoryResolver:
     def resolve(self, refs: Sequence[str]) -> Mapping[str, Resolution]:
         found: dict[str, Resolution] = {}
         for ref in refs:
-            tenant = "tenant-b" if ref == "m-wrong-tenant" else "tenant-a"
+            tenant = "tenant-b" if ref == "m-wrong-tenant" else ""
             privacy = "local-private" if ref == "m-private" else "public"
             found[ref] = Resolution(
                 ref,
@@ -206,7 +207,7 @@ class _NoteResolver:
                 title="Synthetic",
                 snippet="",
                 privacy="local-private" if path == "private.md" else "shared",
-                tenant="tenant-b" if path == "wrong-tenant.md" else "tenant-a",
+                tenant="tenant-b" if path == "wrong-tenant.md" else "",
             )
         return found
 
@@ -235,7 +236,7 @@ def test_existing_resolver_and_policy_do_final_kind_tenant_privacy_and_tombstone
         "mallet",
         limit=20,
         policy=FilterPolicy(
-            tenant="tenant-a",
+            tenant="",
             privacy_clearance=frozenset({"none"}),
         ),
     )
@@ -337,7 +338,7 @@ def test_stale_provider_leaves_other_recall_lane_answerable(
         resolvers={"memory_id": _MemoryResolver()},
         clock=lambda: NOW,
     )
-    result = coordinator.search("mallet", limit=5, policy=FilterPolicy(tenant="tenant-a"))
+    result = coordinator.search("mallet", limit=5, policy=FilterPolicy(tenant=""))
     assert result.ids == ["m-visible"]
     assert result.labels.providers == ("static",)
     assert result.labels.degraded == {ontology.name: "unavailable:catalog_stale"}
@@ -527,10 +528,10 @@ def test_about_tombstone_exclusion_uses_one_transaction_snapshot(
     monkeypatch.setattr(query_module, "_status", update_after_status)
     query = CatalogQuery(database)
     old_snapshot = query.about(
-        "mallet", tenant="tenant-a", limit=20, exclude_tombstoned=True
+        "mallet", tenant="", limit=20, exclude_tombstoned=True
     )
     assert "mem:m-visible" in {hit.ref for hit in old_snapshot.hits}
     next_snapshot = query.about(
-        "mallet", tenant="tenant-a", limit=20, exclude_tombstoned=True
+        "mallet", tenant="", limit=20, exclude_tombstoned=True
     )
     assert "mem:m-visible" not in {hit.ref for hit in next_snapshot.hits}

@@ -64,8 +64,9 @@ def _vault(root: Path) -> None:
     note_path = "a.md"
     sidecar = root / "note-meta" / f"{hashlib.sha256(note_path.encode()).hexdigest()}.md"
     sidecar.parent.mkdir()
+    # catalog-store-v1.md §5 L237-241 (070-N47): confirmed sidecar requires canonical tenant "".
     sidecar.write_text(
-        "---\npath: a.md\ntenant: tenant-a\nprivacy: shared\nabout: [concept:tool:hammer]\n---\n",
+        '---\npath: a.md\ntenant: ""\nprivacy: shared\nabout: [concept:tool:hammer]\n---\n',
         encoding="utf-8",
     )
     candidates = root / "_candidates" / "links"
@@ -309,7 +310,10 @@ def test_related_evidence_and_sidecar_tenant_cannot_smuggle_body(tmp_path: Path)
     with pytest.raises(CatalogError):
         CatalogBuilder(root).build(tmp_path / "catalog.sqlite3", related_db=related)
     sidecar = root / "note-meta" / f"{hashlib.sha256(b'a.md').hexdigest()}.md"
-    sidecar.write_text(sidecar.read_text().replace("tenant-a", "tenant-a\nsecond-line"))
+    original_sidecar = sidecar.read_text(encoding="utf-8")
+    updated = original_sidecar.replace('tenant: ""', 'tenant: "first-line\\nsecond-line"')
+    assert updated != original_sidecar
+    sidecar.write_text(updated, encoding="utf-8")
     with pytest.raises(CatalogError):
         CatalogBuilder(root).build(tmp_path / "catalog.sqlite3")
 
@@ -348,7 +352,10 @@ def test_snapshot_mixed_generation_is_rejected_and_old_preserved(tmp_path: Path)
         if not changed:
             changed = True
             sidecar = root / "note-meta" / f"{hashlib.sha256(b'a.md').hexdigest()}.md"
-            sidecar.write_text(sidecar.read_text().replace("tenant-a", "tenant-b"))
+            original_sidecar = sidecar.read_text(encoding="utf-8")
+            updated = original_sidecar.replace("privacy: shared", "privacy: public")
+            assert updated != original_sidecar
+            sidecar.write_text(updated, encoding="utf-8")
         return raw, mtime
 
     builder._read = read_and_change  # type: ignore[method-assign]
@@ -542,9 +549,13 @@ def test_provenance_aliases_and_noncanonical_tenant_are_rejected(tmp_path: Path)
     with pytest.raises(CatalogError):
         CatalogBuilder(root).build(tmp_path / "catalog.sqlite3", related_db=related)
     sidecar = root / "note-meta" / f"{hashlib.sha256(b'a.md').hexdigest()}.md"
-    sidecar.write_text(sidecar.read_text().replace("tenant-a", "SYNTHETIC_SECRET"))
-    with pytest.raises(CatalogError):
-        CatalogBuilder(root).build(tmp_path / "catalog.sqlite3")
+    baseline = sidecar.read_text(encoding="utf-8")
+    for noncanonical in ("SYNTHETIC_SECRET", "default", "tenant-a"):
+        updated = baseline.replace('tenant: ""', f'tenant: "{noncanonical}"')
+        assert updated != baseline
+        sidecar.write_text(updated, encoding="utf-8")
+        with pytest.raises(CatalogError, match="invalid_note_sidecar"):
+            CatalogBuilder(root).build(tmp_path / "catalog.sqlite3")
 
 
 def test_absence_without_event_does_not_create_unrebuildable_tombstone(tmp_path: Path) -> None:
