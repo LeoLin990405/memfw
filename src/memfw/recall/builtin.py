@@ -142,11 +142,10 @@ def meta_from_document(document: MemoryDocument) -> MemoryMeta:
     Privacy comes from the ``privacy`` field and tags until the meta-index is
     joined: the field and every ``privacy:<value>`` tag are declared values
     (the strictest wins). A ``sensitivity:`` tag is trimmed, then its class
-    is literal: only ``private`` is ``local-private``; ``public``,
-    ``shared`` and ``fleet`` add no private class; anything else, including
-    a leading space that still leaves ``private``, is ``local-private`` only
-    when the class text is exactly ``private``. Other classes are
-    ``unknown``. A hand-added
+    is literal. ``private`` is ``local-private``. ``shared`` and ``fleet``
+    are recorded as the privacy value ``shared`` when no stricter class
+    already won, so a public field cannot hide them from catalog admission.
+    ``public`` adds nothing. Anything else is ``unknown``. A hand-added
     top-level ``sensitivity`` key is folded in afterwards
     (:func:`memfw.ports.privacy.sensitivity_key_levels`): ``unknown`` forces
     this class to ``unknown``, and ``local-private`` promotes a ``none``
@@ -199,6 +198,7 @@ def meta_from_document(document: MemoryDocument) -> MemoryMeta:
     lifecycle = _strongest_lifecycle(lifecycle_values)
     tag_class: Literal["none", "local-private", "unknown"] = "none"
     saw_sensitivity = False
+    saw_shared_sensitivity = False
     for tag in document.tags:
         text = str(tag).strip()
         if len(text) < 12 or text[:12].lower() != "sensitivity:":
@@ -208,10 +208,27 @@ def meta_from_document(document: MemoryDocument) -> MemoryMeta:
         if sens_class == "private":
             if tag_class == "none":
                 tag_class = "local-private"
-        elif sens_class not in {"public", "shared", "fleet"}:
+        elif sens_class in {"shared", "fleet"}:
+            saw_shared_sensitivity = True
+        elif sens_class != "public":
             tag_class = "unknown"
     if not saw_sensitivity:
         tag_class = "none"
+    # ``_strictest_privacy`` ranks public and shared the same, and keeps the
+    # first. A shared sensitivity tag has to replace a public value here,
+    # including one that was already stored, or catalog admission reads public.
+    if (
+        saw_shared_sensitivity
+        and tag_class != "unknown"
+        and (
+            declared is None
+            or (
+                classify_privacy(declared) == "none"
+                and declared not in {"shared", "fleet"}
+            )
+        )
+    ):
+        declared = "shared"
     key_levels = sensitivity_key_levels(document.top_level_sensitivity)
     if "unknown" in key_levels:
         tag_class = "unknown"

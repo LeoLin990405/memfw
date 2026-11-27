@@ -19,7 +19,7 @@ from memfw.ports.reference._vault import MemoryFile
 from memfw.projection import _field_for_contract
 
 
-def _doc(tags: list[str], privacy: str = "public") -> MemoryDocument:
+def _doc(tags: list[str], privacy: str | None = "public") -> MemoryDocument:
     return MemoryDocument(
         id="m1",
         title="t",
@@ -160,6 +160,9 @@ def test_recall_catalog_sees_a_literal_shared_sensitivity_tag() -> None:
     )
     assert with_public_tag.privacy == "shared"
     assert catalog_evaluate(with_public_tag, public_only, now=now).reason == "privacy"
+    missing = meta_from_document(_doc(["sensitivity:shared"], privacy=None))
+    assert missing.privacy == "shared"
+    assert catalog_evaluate(missing, public_only, now=now).reason == "privacy"
     public_tag = meta_from_document(_doc(["sensitivity:public"], privacy="public"))
     assert public_tag.privacy == "public"
     assert catalog_evaluate(public_tag, public_only, now=now).reason is None
