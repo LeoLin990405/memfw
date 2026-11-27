@@ -17,12 +17,13 @@ The level a reader acts on is the strictest of:
 * every ``sensitivity:<value>`` tag, read like
   ``memfw.projection.tag_privacy_class``: ``private`` → local-private, any
   other value → unknown;
-* a top-level ``sensitivity`` key (a hand edit, kept on rewrite), read
-  like the fail-closed reference reader (``memfw.ports.reference._vault``):
-  no value, ``null``, ``""`` or an empty list adds nothing; ``private`` (any
-  case, surrounding space ignored) → local-private; any other value,
-  including a non-string one, → unknown. A list adds one level per item, and
-  there an item that is not ``private`` (``null`` included) is unknown.
+* a top-level ``sensitivity`` key (a hand edit, kept on rewrite):
+  no value, whitespace, ``none``, ``null`` (any case, surrounding space
+  ignored), ``""`` or an empty list adds nothing; ``private`` →
+  local-private; any other value, including a non-string one, → unknown.
+  A list skips those absent items. This absent rule is the field only.
+  A ``sensitivity:`` tag does not use it (any class other than ``private``
+  stays unknown).
 
 Tags can only make a memory stricter, never looser. A clearance is the set of
 levels an exit may return. ``None`` means the exit has no clearance configured

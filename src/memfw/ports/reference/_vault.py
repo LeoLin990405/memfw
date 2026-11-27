@@ -63,6 +63,12 @@ def _declared_class(value: str) -> PrivacyClass:
 
 
 def _sensitivity_class(value: Any) -> PrivacyClass:
+    """Top-level sensitivity field. Blank, ``none`` and ``null`` add nothing.
+
+    Other strings keep the parent mapping: ``private`` is ``local-private``,
+    everything else is ``unknown``. Tags do not use this function.
+    """
+
     if value is None:
         return "none"
     if not isinstance(value, str):
@@ -71,6 +77,19 @@ def _sensitivity_class(value: Any) -> PrivacyClass:
     if folded in {"", "none", "null"}:
         return "none"
     return "local-private" if folded == "private" else "unknown"
+
+
+def _sensitivity_tag_class(class_text: str) -> PrivacyClass:
+    """Parent tag rule. The empty-field shortcut does not apply here.
+
+    Only a trimmed, case-folded ``private`` is ``local-private``. An empty
+    class, ``none`` / ``null`` in any case, and a space after the colon stay
+    ``unknown``.
+    """
+
+    if class_text.strip().lower() == "private":
+        return "local-private"
+    return "unknown"
 
 
 def strictest(classes: Iterable[PrivacyClass]) -> PrivacyClass:
@@ -97,7 +116,7 @@ def _legacy_tags_privacy_class(tags: Iterable[str]) -> PrivacyClass:
         if lowered.startswith("privacy:"):
             classes.append(_declared_class(tag.split(":", 1)[1]))
         elif lowered.startswith("sensitivity:"):
-            classes.append(_sensitivity_class(tag.split(":", 1)[1]))
+            classes.append(_sensitivity_tag_class(tag.split(":", 1)[1]))
     return strictest(classes)
 
 
