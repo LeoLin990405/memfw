@@ -192,10 +192,12 @@ def test_clearance_levels(tmp_path: Path) -> None:
     private = tmp_path / "private"
     ObsidianProjector(clearance="public,shared,local-private").build(repository.root, private)
     names = set(_tree(private))
-    for memory_id in ("m-priv", "m-ptag", "m-pkey", "m-mixed"):
+    for memory_id in ("m-priv", "m-pkey", "m-mixed"):
         assert f"memories/{memory_id}.md" in names
-    # ``SENSITIVITY:Private`` is literal ``Private``, which is unknown.
+    # ``SENSITIVITY:Private`` and ``privacy:LOCAL-PRIVATE`` have non-literal tag
+    # classes (catalog-v1 §4), so both classify as ``unknown``.
     assert "memories/m-upper.md" not in names
+    assert "memories/m-ptag.md" not in names
     blob = _blob(private)
     # unknown privacy is never projected, whatever the clearance
     assert "m-secret" not in blob and "m-restricted" not in blob
@@ -218,7 +220,7 @@ def test_privacy_strictest_wins(tmp_path: Path) -> None:
         "m-shared": "shared",
         "m-priv": "local-private",
         "m-upper": "unknown",
-        "m-ptag": "local-private",
+        "m-ptag": "unknown",
         "m-pkey": "local-private",
         "m-mixed": "local-private",
         "m-secret": "unknown",

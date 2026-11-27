@@ -143,6 +143,49 @@ _PROVENANCE_KEYS: Final = frozenset(
 _RELATION_NAME = re.compile(r"^[a-z][a-z0-9_]{0,127}$")
 
 
+_PRIVACY_STRICTNESS_RANK: Final[dict[str, int]] = {
+    "public": 0,
+    "shared": 1,
+    "local-private": 2,
+    "unknown": 3,
+}
+
+
+def _strictest_sensitivity(values: Sequence[str]) -> str:
+    best = "public"
+    for item in values:
+        level = normalize_privacy(item)
+        if _PRIVACY_STRICTNESS_RANK[level] > _PRIVACY_STRICTNESS_RANK[best]:
+            best = level
+    return best
+
+
+def _sensitivity_field_class(raw: object) -> str | None:
+    """Map a top-level ``sensitivity`` frontmatter field per ``catalog-v1`` §4.
+
+    Empty string, whitespace-only, YAML null, ``none``/``null`` (trimmed,
+    case-insensitive), or an empty list/mapping have no effect (``None``).
+    Non-empty strings are classified via ``normalize_privacy`` (so field value
+    ``private`` maps to ``unknown``, matching §4); non-strings fail closed to
+    ``unknown``; lists take the strictest non-absent item.
+    """
+
+    if raw is None:
+        return None
+    if isinstance(raw, str):
+        if raw.strip().lower() in {"", "none", "null"}:
+            return None
+        return normalize_privacy(raw)
+    if isinstance(raw, list):
+        levels = [
+            level for item in raw if (level := _sensitivity_field_class(item)) is not None
+        ]
+        return _strictest_sensitivity(levels) if levels else None
+    if isinstance(raw, dict) and len(raw) == 0:
+        return None
+    return "unknown"
+
+
 class CatalogError(Exception):
     """A build failed without changing the previous catalogue."""
 
@@ -728,6 +771,7 @@ class CatalogBuilder:
             "source_refs",
             "tenant",
             "privacy",
+            "sensitivity",
         } | set(_METADATA_FIELDS)
         return {key: _json_value(value) for key, value in metadata.items() if key in allowed}
 
@@ -765,6 +809,16 @@ class CatalogBuilder:
         for name in _METADATA_FIELDS - {"tags", "superseded_by"}:
             if name in frontmatter:
                 values[name] = frontmatter[name]
+        if "sensitivity" in frontmatter:
+            sens_from_field = _sensitivity_field_class(frontmatter.get("sensitivity"))
+            if sens_from_field is not None:
+                existing_sens = values.get("sensitivity_class")
+                if isinstance(existing_sens, str):
+                    values["sensitivity_class"] = _strictest_sensitivity(
+                        (existing_sens, sens_from_field)
+                    )
+                else:
+                    values["sensitivity_class"] = sens_from_field
         merged = values.get("merged_into")
         if merged not in (None, ""):
             normalized_merged = _normalize_ref(merged)

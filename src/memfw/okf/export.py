@@ -19,12 +19,11 @@ from typing import Any
 
 import yaml
 
+from memfw.core.catalog_admit import admit_document_for_clearance
 from memfw.core.epistemic import OPEN_QUESTION_TYPE
 from memfw.core.models import MemoryDocument
 from memfw.core.repository import Repository
 from memfw.ports.privacy import (
-    admits,
-    effective_level,
     field_level,
     parse_clearance,
     sensitivity_key_levels,
@@ -222,15 +221,7 @@ def export_okf(
         kept = [
             document
             for document in documents
-            if admits(
-                cleared,
-                effective_level(
-                    document.privacy,
-                    document.tags,
-                    legacy=legacy,
-                    sensitivity=document.top_level_sensitivity,
-                ),
-            )
+            if admit_document_for_clearance(document, cleared, legacy=legacy)
         ]
         withheld = len(documents) - len(kept)
         documents = kept

@@ -78,6 +78,7 @@ from typing import Any, Final
 
 import yaml
 
+from ..core.catalog_admit import document_privacy_class
 from ..core.epistemic import OPEN_QUESTION_TYPE
 from ..core.errors import IntegrityError
 from ..core.markdown_parse import parse_memory_markdown
@@ -87,10 +88,8 @@ from ..ontology.taxonomy import broader_of, narrower_index
 from ..ports.clock import Clock, SystemClock
 from ..ports.privacy import (
     LEGACY_PRIVACY_FALLBACK,
-    effective_level,
     legacy_default_from_config,
 )
-from ..ports.privacy import strictest as strictest_level
 from ..ports.reference._vault import MemoryFile, iter_memories
 from ..ports.types import Availability, Manifest, ProjectionPolicy
 
@@ -166,20 +165,16 @@ def parse_clearance(value: str | Iterable[str] | None) -> frozenset[str]:
 def _legacy_privacy_level(
     document: MemoryDocument, memory: MemoryFile, legacy: str = LEGACY_PRIVACY_FALLBACK
 ) -> str:
-    """``public``, ``shared``, ``local-private`` or ``unknown`` (strictest reading wins).
+    """``public``, ``shared``, ``local-private`` or ``unknown`` via ``catalog-v1`` ``admit()``.
 
-    The rule every exit uses (``memfw.ports.privacy``, MM0): the ``privacy``
-    field, or ``legacy`` (the vault's ``legacy_privacy_default``) when it is
-    missing, then ``privacy:*`` and ``sensitivity:*`` tags. The fail-closed
-    front matter reader in ``memfw.ports.reference`` (which also reads a
-    top-level ``sensitivity`` key) can only make it stricter.
+    Delegates privacy classification to ``memfw_catalog_contract.admit()``
+    (literal tag matching per ``catalog-v1`` §4, strictest wins, ``unknown``
+    fails closed) while preserving the vault's ``legacy_privacy_default`` when
+    the ``privacy`` field is absent and keeping the fail-closed raw frontmatter
+    reader as a strictest-only floor.
     """
 
-    level = effective_level(document.privacy, document.tags, legacy=legacy)
-    file_class = memory.privacy_class()
-    if file_class != "none":
-        level = strictest_level([level, file_class])
-    return level
+    return document_privacy_class(document, legacy=legacy, extra_level=memory.privacy_class())
 
 privacy_level = _legacy_privacy_level
 
