@@ -172,8 +172,10 @@ def test_c2_the_tenant_keys_each_stage_uses_still_work() -> None:
     resolve = {**RESOLVE, "tenants": ("t1",)}
     assert _v(_record(tenant="t1"), resolve)[0] is None
     assert _v(_record(tenant=""), resolve)[0] == "filtered_tenant"
-    # defaults: resolve without tenants keeps "" and "fleet"; explicit tenant "" is the default
-    assert _v(_record(tenant="fleet"), RESOLVE)[0] is None
+    # defaults (Q10, catalog-store-v1 §5): resolve without tenants keeps only "";
+    # explicit tenants=("", "fleet") keeps fleet; explicit tenant "" is the default
+    assert _v(_record(tenant="fleet"), RESOLVE)[0] == "filtered_tenant"
+    assert _v(_record(tenant="fleet"), {**RESOLVE, "tenants": ("", "fleet")})[0] is None
     assert _v(_record(tenant=""), {**RESOLVE, "tenant": ""})[0] is None
     # build has no tenant step (catalog-v1 §6.3). Rejecting a build-stage `tenant`
     # is on HOLD (an in-repo obsidian caller passes it); pin today's behaviour.

@@ -127,14 +127,23 @@ def stage_remember(
         )
         enforce_outcome_allowed(gate_outcome)
 
-    if (
-        embedder is not None
-        and not embedding_allow_remote
-        and embedder_sends_off_host(embedder)
-        and effective_level(privacy, list(tags or []), legacy=vault_legacy_privacy(repository.root))
-        not in ("public", "shared")
-    ):
-        embedder = None
+    if embedder is not None and not embedding_allow_remote and embedder_sends_off_host(embedder):
+        legacy = vault_legacy_privacy(repository.root)
+        try:
+            from memfw.core.catalog_admit import admit_privacy_values
+        except ImportError:
+            may_embed = (
+                effective_level(privacy, list(tags or []), legacy=legacy) in ("public", "shared")
+            )
+        else:
+            may_embed = admit_privacy_values(
+                privacy,
+                list(tags or []),
+                clearance=frozenset({"public", "shared"}),
+                legacy_privacy=legacy,
+            )
+        if not may_embed:
+            embedder = None
     suggestions = suggest_related(
         repository,
         title,

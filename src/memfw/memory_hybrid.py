@@ -181,13 +181,22 @@ class MemoryHybridRetriever:
             document = self.repository.get(Path(path).stem)
         except Exception:  # noqa: BLE001 - unreadable: never sent
             return False
-        level = effective_level(
-            document.privacy,
-            document.tags,
-            legacy=self._legacy_privacy(),
-            sensitivity=document.top_level_sensitivity,
+        legacy = self._legacy_privacy()
+        try:
+            from .core.catalog_admit import admit_document_privacy
+        except ImportError:
+            level = effective_level(
+                document.privacy,
+                document.tags,
+                legacy=legacy,
+                sensitivity=document.top_level_sensitivity,
+            )
+            return level in _EMBEDDABLE_LEVELS
+        return admit_document_privacy(
+            document,
+            clearance=frozenset(_EMBEDDABLE_LEVELS),
+            legacy_privacy=legacy,
         )
-        return level in _EMBEDDABLE_LEVELS
 
     def _legacy_privacy(self) -> str:
         if self._legacy is None:

@@ -1018,7 +1018,11 @@ def _fts_raw(
     fts_errors: list[str] = []
     fts_ambiguity: list[Any] = []
     supports_inc = _supports_kwarg(readonly.search_vault, "include_change_events")
-    fetch_limit = max(page, 50) if fts_scope in ("events", "all") and not supports_inc else page
+    fetch_limit = (
+        max(page, 50)
+        if (fts_scope in ("events", "all") and not supports_inc) or runtime.clearance is not None
+        else page
+    )
     extra_kwargs: dict[str, Any] = {}
     if supports_inc and include_change_events is not None:
         extra_kwargs["include_change_events"] = include_change_events
@@ -1210,7 +1214,11 @@ def _single_mode_channel(
         )
         result = retriever.search(
             query,
-            limit=50 if (expand or need_oversample) and page else page,
+            limit=(
+                50
+                if (expand or need_oversample or runtime.clearance is not None) and page
+                else page
+            ),
             mode=mode,
             source=source,
             include_history=include_history,
@@ -1531,7 +1539,7 @@ def _search_two_stage(
     outcome = runtime.recall(
         repository,
         query,
-        limit=page,
+        limit=max(page, 50) if runtime.clearance is not None else page,
         policy_name=policy,
         source=source,
         include_history=include_history,

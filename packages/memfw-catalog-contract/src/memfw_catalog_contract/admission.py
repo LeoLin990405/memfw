@@ -551,7 +551,9 @@ def _projection_resolve(obj: ObjectRecord, profile: AdmissionProfile) -> Verdict
         profile.off_host and privacy not in {"public", "shared"}
     ):
         return Verdict("filtered_privacy")
-    tenants = profile.tenants if profile.tenants is not None else frozenset({"", "fleet"})
+    # catalog-store-v1 §5 (Q10): canonical vault tenant is "" only; callers
+    # wanting additional tenants such as "fleet" pass ``tenants`` explicitly.
+    tenants = profile.tenants if profile.tenants is not None else frozenset({""})
     if obj.tenant not in tenants:
         return Verdict("filtered_tenant")
     if obj.lifecycle not in KNOWN_LIFECYCLES:
