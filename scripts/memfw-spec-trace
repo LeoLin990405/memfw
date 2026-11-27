@@ -17,6 +17,8 @@ from typing import NoReturn, TypeGuard
 
 OUTCOMES = ("failed", "xpassed", "xfailed", "skipped", "passed", "missing")
 XPASS_MESSAGE = "xfail-marked test passes unexpectedly"
+# pytest --junitxml with xfail(strict=True) emits XPASS as a <failure>, not <skipped>.
+XPASS_STRICT_PREFIX = "[XPASS(strict)]"
 
 
 def _die(message: str) -> NoReturn:
@@ -180,8 +182,15 @@ def _function_name(file_name: str, raw_name: str, known: set[tuple[str, str]]) -
     return raw_name
 
 
+def _is_xpass_strict(message: str) -> bool:
+    return message.lstrip().startswith(XPASS_STRICT_PREFIX)
+
+
 def _one_outcome(node: ET.Element) -> str:
-    if node.find("failure") is not None:
+    failure = node.find("failure")
+    if failure is not None:
+        if _is_xpass_strict(failure.attrib.get("message", "")):
+            return "xpassed"
         return "failed"
     if node.find("error") is not None:
         return "failed"
@@ -190,6 +199,8 @@ def _one_outcome(node: ET.Element) -> str:
         message = skipped.attrib.get("message", "")
         kind = skipped.attrib.get("type", "")
         if message == XPASS_MESSAGE or message.startswith(XPASS_MESSAGE):
+            return "xpassed"
+        if _is_xpass_strict(message):
             return "xpassed"
         if "xfail" in kind.lower() or "xfail" in message.lower():
             return "xfailed"
