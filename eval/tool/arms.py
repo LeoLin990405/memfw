@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from math import isfinite
 from typing import Any
 
 from eval.tool.rerank import validate_rerank_config
@@ -77,9 +78,13 @@ def validate_arm(arm: dict[str, Any]) -> dict[str, Any]:
     for key, value in raw_weights.items():
         if key not in _CHANNELS or isinstance(value, bool) or not isinstance(value, (int, float)):
             raise ValueError("invalid_weight")
-        if value < 0:
+        try:
+            weight = float(value)
+        except OverflowError:
+            raise ValueError("invalid_weight") from None
+        if not isfinite(weight) or weight < 0:
             raise ValueError("invalid_weight")
-        weights[key] = float(value)
+        weights[key] = weight
     floor = arm.get("memory_floor")
     if floor is not None and (isinstance(floor, bool) or not isinstance(floor, int) or floor < 0):
         raise ValueError("invalid_floor")

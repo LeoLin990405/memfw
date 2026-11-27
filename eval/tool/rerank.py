@@ -74,12 +74,13 @@ def validate_rerank_config(raw: Any) -> dict[str, Any]:
     if not isinstance(model, str) or not model.strip():
         raise ValueError("rerank_config_invalid:model")
     timeout = raw["timeout_seconds"]
-    if (
-        isinstance(timeout, bool)
-        or not isinstance(timeout, (int, float))
-        or not isfinite(float(timeout))
-        or not 0 < float(timeout) <= MAX_TIMEOUT
-    ):
+    if isinstance(timeout, bool) or not isinstance(timeout, (int, float)):
+        raise ValueError("rerank_config_invalid:timeout_seconds")
+    try:
+        timeout_value = float(timeout)
+    except OverflowError:
+        raise ValueError("rerank_config_invalid:timeout_seconds") from None
+    if not isfinite(timeout_value) or not 0 < timeout_value <= MAX_TIMEOUT:
         raise ValueError("rerank_config_invalid:timeout_seconds")
     # eval-tool-v1 §2: any positive int, with no upper bound, stored as that int.
     candidates = _positive_int(raw["candidates"], "candidates")
@@ -89,7 +90,7 @@ def validate_rerank_config(raw: Any) -> dict[str, Any]:
         "endpoint": endpoint,
         "backend": backend,
         "model": model,
-        "timeout_seconds": float(timeout),
+        "timeout_seconds": timeout_value,
         "candidates": candidates,
         "batch_size": batch_size,
         "retries": retries,
@@ -131,13 +132,15 @@ def endpoint_ok(endpoint: Any) -> bool:
 
 
 def _loopback_url(url: str) -> bool:
+    if "#" in url:
+        return False
     try:
         parts = urlsplit(url)
         host = parts.hostname
-        parts.port  # noqa: B018 - raises on a bad port
+        port = parts.port
     except ValueError:
         return False
-    if parts.scheme not in {"http", "https"} or not host:
+    if parts.scheme not in {"http", "https"} or not host or port == 0:
         return False
     # Any userinfo, even an empty one ("http://@127.0.0.1/"), and any percent
     # sign in the authority (an IPv6 zone id) make urllib request a host
