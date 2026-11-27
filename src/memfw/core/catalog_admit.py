@@ -193,4 +193,4 @@ def registered_projection_health(database: str | Path) -> list[dict[str, Any]]:
     """Load registered projection health without coupling the runtime to the catalog package."""
 
     registration = import_module("memfw_catalog.registration")
-    return list(registration.retrieval_health(database))
+    return list(registration.retrieval_health(database, include_placement=False))
