@@ -83,7 +83,14 @@ from .notes.index import (
 from .notes.mcp import NotesGateway
 from .notes.mcp import serve as serve_notes_mcp
 from .notes.path_map import NotePathMap, clean_relative_note_path
-from .notes.retrieval import Mode
+from .notes.retrieval import (
+    DEFAULT_RERANK_BATCH_SIZE,
+    DEFAULT_RERANK_MODEL,
+    RERANK_BACKENDS,
+    Mode,
+    parse_rerank_batch_size,
+    resolve_rerank_backend,
+)
 from .okf import export_okf, validate_okf_bundle
 from .ontology.cli import app as concepts_app
 from .policies import PolicyName
@@ -304,6 +311,15 @@ def notes_index(
     )
 
 
+def _parse_rerank_batch_size(value: object) -> int:
+    """Strictly parse CLI ``--rerank-batch-size`` as an integer within [1, 32]."""
+
+    try:
+        return parse_rerank_batch_size(value)
+    except ValueError as exc:
+        raise typer.BadParameter(str(exc), param_hint="'--rerank-batch-size'") from exc
+
+
 @notes_app.command("search")
 def notes_search(
     query: Annotated[str, typer.Argument()],
@@ -325,7 +341,26 @@ def notes_search(
     rerank_endpoint: Annotated[
         str | None, typer.Option("--rerank-endpoint", help="llama.cpp /v1/rerank URL")
     ] = None,
-    rerank_model: Annotated[str, typer.Option("--rerank-model")] = "reranker",
+    rerank_model: Annotated[str, typer.Option("--rerank-model")] = DEFAULT_RERANK_MODEL,
+    rerank_backend: Annotated[
+        str | None,
+        typer.Option(
+            "--rerank-backend",
+            help="llama.cpp (Jina/QMD wire format, /v1/rerank; default) or tei",
+        ),
+    ] = None,
+    rerank_format: Annotated[
+        str | None,
+        typer.Option("--rerank-format", help="older wire-format switch: jina or tei"),
+    ] = None,
+    rerank_batch_size: Annotated[
+        int,
+        typer.Option(
+            "--rerank-batch-size",
+            parser=_parse_rerank_batch_size,
+            metavar="INTEGER",
+        ),
+    ] = DEFAULT_RERANK_BATCH_SIZE,
     rerank_candidates: Annotated[int, typer.Option("--rerank-candidates")] = 0,
     rerank_timeout: Annotated[float, typer.Option("--rerank-timeout")] = 60.0,
     meta: Annotated[
@@ -358,6 +393,16 @@ def notes_search(
     FTS, with ``semantic_query_withheld`` in ``errors``.
     """
 
+    if rerank_backend is not None and rerank_backend not in RERANK_BACKENDS:
+        raise typer.BadParameter("must be llama.cpp or tei", param_hint="'--rerank-backend'")
+    rerank_batch_size = _parse_rerank_batch_size(rerank_batch_size)
+    if rerank_endpoint:
+        try:
+            resolve_rerank_backend(rerank_backend, rerank_format)
+        except ValueError as exc:
+            raise typer.BadParameter(
+                str(exc), param_hint="'--rerank-backend' / '--rerank-format'"
+            ) from exc
     index = NotesIndex(
         db,
         embedder=_notes_embedder(endpoint, model, dimension, 16),
@@ -369,6 +414,10 @@ def notes_search(
             rerank_endpoint,
             model=rerank_model,
             timeout=rerank_timeout,
+            api_format=rerank_format,  # type: ignore[arg-type]
+            batch_size=rerank_batch_size,
+            backend=rerank_backend,  # type: ignore[arg-type]
+            allow_remote=True if allow_remote else None,
         )
     retriever = NotesRetriever(
         index,
