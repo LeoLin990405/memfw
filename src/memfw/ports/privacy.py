@@ -10,16 +10,12 @@ The level a reader acts on is the strictest of:
   ``legacy_default`` (``local-private`` unless the vault sets
   ``legacy_privacy_default``); a present but unrecognised value is
   ``unknown``;
-* every ``privacy:<value>`` tag: ``public`` → public, ``shared`` and
-  ``fleet`` → shared, ``local-private`` → local-private, the recall "no
-  restriction" spellings (``none``, ``null``, empty) add nothing, anything
-  else → unknown;
-* every ``sensitivity:<value>`` tag (catalog-v1 §4): the prefix is
-  case-insensitive and the ``<class>`` is literal (not trimmed, not
-  case-folded). ``public`` → public, ``shared`` and ``fleet`` → shared,
-  ``local-private`` → local-private, ``private`` → local-private, anything
-  else (including ``PUBLIC``, a space after the colon, or an empty class)
-  → unknown. A leading space does not match the prefix;
+* every ``privacy:<value>`` and ``sensitivity:<value>`` tag (catalog-v1 §4):
+  the whole tag is trimmed, the prefix is case-insensitive, and the class
+  is literal. ``public`` / ``none`` / ``null`` → public; ``shared`` /
+  ``fleet`` → shared; ``local-private`` → local-private; a
+  ``sensitivity:private`` class → local-private. An empty class, a
+  case-variant, or a space after the colon is ``unknown``.
 * a top-level ``sensitivity`` key (a hand edit, kept on rewrite): no value,
   YAML ``null``, ``""``, whitespace only, or the string ``none`` / ``null``
   (trimmed, case-insensitive) adds nothing (catalog-v1 §4, empty sensitivity

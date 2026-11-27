@@ -173,7 +173,10 @@ def is_private(document: MemoryDocument, lifecycle: Lifecycle | None = None) -> 
     if join.status == "id_mismatch":
         return True
     if join.status == "ok" and join.item is not None:
-        privacy, _ = classify_privacy(join.item.get("privacy"), tag_class=tag_class)
+        raw_privacy = join.item.get("privacy")
+        if isinstance(raw_privacy, str) and raw_privacy != "" and not raw_privacy.strip():
+            return True
+        privacy, _ = classify_privacy(raw_privacy, tag_class=tag_class)
         return privacy != "none"
     return False
 

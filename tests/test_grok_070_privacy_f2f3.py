@@ -94,6 +94,23 @@ def test_reference_reader_does_not_export_a_non_literal_tag(tag: str) -> None:
     )
 
 
+def test_recall_refuses_a_padded_private_tag_and_whitespace_field() -> None:
+    from memfw.recall.builtin import meta_from_document
+    from memfw.recall.policy import FilterPolicy, evaluate
+
+    padded = meta_from_document(_doc([" sensitivity:private"]))
+    assert padded.sensitivity_class == "local-private"
+    policy = FilterPolicy.strict(tenant="", privacy_clearance=frozenset({"none"}))
+    verdict = evaluate(padded, policy, now=datetime(2026, 1, 2, tzinfo=UTC))
+    assert verdict.reason == "privacy"
+    blank = meta_from_document(_doc([], privacy="   "))
+    assert blank.privacy_class()[0] == "unknown"
+    kept = evaluate(blank, policy, now=datetime(2026, 1, 2, tzinfo=UTC))
+    assert kept.reason == "privacy"
+    declared = meta_from_document(_doc(["privacy:team-only"], privacy="public"))
+    assert declared.privacy == "team-only"
+
+
 def test_literal_tags_keep_their_contract_class() -> None:
     assert effective_level("public", ["privacy:shared"]) == "shared"
     assert read_path.effective_level("public", ["privacy:public"]) == "public"
