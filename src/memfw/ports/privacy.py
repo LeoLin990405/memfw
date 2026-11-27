@@ -21,12 +21,13 @@ The level a reader acts on is the strictest of:
   else (including ``PUBLIC``, a space after the colon, or an empty class)
   → unknown. A leading space does not match the prefix;
 * a top-level ``sensitivity`` key (a hand edit, kept on rewrite): no value,
-  ``null``, ``""`` or an empty list adds nothing. A present string is trimmed
-  and case-folded: ``public`` → public, ``shared`` and ``fleet`` → shared,
-  ``local-private`` → local-private, ``private`` → local-private (kept; §4
-  states that alias for a tag only). Whitespace-only, ``none``, ``null`` and
-  any other value, including a non-string, → unknown. A list adds one level
-  per item.
+  YAML ``null``, ``""``, whitespace only, or the string ``none`` / ``null``
+  (trimmed, case-insensitive) adds nothing (catalog-v1 §4, empty sensitivity
+  field). A present string is otherwise trimmed and case-folded: ``public``
+  → public, ``shared`` and ``fleet`` → shared, ``local-private`` →
+  local-private, ``private`` → local-private (kept; §4 states that alias for
+  a tag only). Any other value, including a non-string, → unknown. A list
+  adds one level per item and skips absent items.
 
 Tags can only make a memory stricter, never looser. A clearance is the set of
 levels an exit may return. ``None`` means the exit has no clearance configured
@@ -114,6 +115,8 @@ def field_level(raw: Any) -> PrivacyLevel:
 
     if isinstance(raw, str):
         value = raw.strip().lower()
+        if value == "fleet":
+            return "shared"
         if value in PRIVACY_LEVELS:
             return value  # type: ignore[return-value]
     return "unknown"
@@ -182,6 +185,14 @@ def _sensitivity_tag_level(class_text: str) -> PrivacyLevel:
     return "unknown"
 
 
+def _sensitivity_absent(value: Any) -> bool:
+    """True when a sensitivity field value is defined to add no level."""
+
+    if value is None:
+        return True
+    return isinstance(value, str) and value.strip().lower() in {"", "none", "null"}
+
+
 def _sensitivity_item(value: Any) -> PrivacyLevel:
     """Top-level ``sensitivity`` field: trim and case-fold. See the module docstring."""
 
@@ -201,14 +212,16 @@ def _sensitivity_item(value: Any) -> PrivacyLevel:
 def sensitivity_key_levels(raw: Any) -> list[PrivacyLevel]:
     """Levels a top-level ``sensitivity`` key imposes (see the module docstring).
 
-    ``raw`` is the parsed YAML value; ``None`` (absent, no value or ``null``),
-    ``""`` and an empty list or mapping impose nothing.
+    ``raw`` is the parsed YAML value. Absent, YAML null, ``""``, whitespace,
+    ``none`` / ``null``, and an empty list or mapping impose nothing.
     """
 
-    if raw is None or (isinstance(raw, (str, list, dict)) and len(raw) == 0):
+    if _sensitivity_absent(raw) or (isinstance(raw, (list, dict)) and len(raw) == 0):
         return []
     if isinstance(raw, list):
-        return [_sensitivity_item(item) for item in raw]
+        return [
+            _sensitivity_item(item) for item in raw if not _sensitivity_absent(item)
+        ]
     return [_sensitivity_item(raw)]
 
 

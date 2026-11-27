@@ -25,6 +25,7 @@ from memfw.core.repository import Repository
 from memfw.ports.privacy import (
     admits,
     effective_level,
+    field_level,
     parse_clearance,
     sensitivity_key_levels,
 )
@@ -128,9 +129,13 @@ def _concept(document: MemoryDocument, generated_by: str) -> tuple[str, str, dic
     # (including a ``fleet`` field) must not travel as public or be omitted.
     # A stricter privacy already on the concept is left as written.
     key_levels = sensitivity_key_levels(document.top_level_sensitivity)
+    stored = memfw.get("privacy")
+    # Fold the field before the public check. ``PUBLIC`` and ``" Public "``
+    # are public, so a shared sensitivity key must replace them (catalog-v1 §4).
+    public_like = stored is None or field_level(stored) == "public"
     if any(level in {"local-private", "unknown"} for level in key_levels):
         memfw["privacy"] = "local-private"
-    elif "shared" in key_levels and memfw.get("privacy") in {None, "public"}:
+    elif "shared" in key_levels and public_like:
         memfw["privacy"] = "shared"
     if document.experience is not None:
         memfw["experience"] = document.experience.model_dump(mode="json")
