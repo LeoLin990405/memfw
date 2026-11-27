@@ -7,6 +7,8 @@ unknown. public and shared together resolve to shared, and unknown is refused.
 
 from __future__ import annotations
 
+from datetime import UTC, datetime
+
 import pytest
 
 from memfw.core.models import MemoryDocument
@@ -18,7 +20,15 @@ from memfw.projection import _field_for_contract
 
 
 def _doc(tags: list[str], privacy: str = "public") -> MemoryDocument:
-    return MemoryDocument(id="m1", title="t", privacy=privacy, tags=tags)
+    return MemoryDocument(
+        id="m1",
+        title="t",
+        created_at=datetime(2026, 1, 1, tzinfo=UTC),
+        updated_at=datetime(2026, 1, 1, tzinfo=UTC),
+        body="synthetic",
+        privacy=privacy,
+        tags=tags,
+    )
 
 
 def _ref(front: dict[str, object]) -> str:
@@ -69,7 +79,8 @@ _LOOSE_TAGS = [
 
 @pytest.mark.parametrize("tag", _LOOSE_TAGS)
 def test_mm0_does_not_admit_a_non_literal_or_untrimmed_tag(tag: str) -> None:
-    level = "local-private" if tag.strip() in {"sensitivity:private", "privacy:local-private"} else "unknown"
+    tightened = tag.strip() in {"sensitivity:private", "privacy:local-private"}
+    level = "local-private" if tightened else "unknown"
     assert effective_level("public", [tag]) == level
     assert read_path.effective_level("public", [tag]) == level
     assert is_private(_doc([tag])) is True

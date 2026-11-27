@@ -106,7 +106,7 @@ def _legacy__strictest_privacy(values: Sequence[str]) -> str | None:
     """Several ``privacy:`` tags: the strictest wins, never the first one.
 
     Tag order must not decide visibility, so ``privacy:none`` next to
-    ``privacy:local-private`` (in any case) is ``local-private``.
+    ``privacy:local-private`` is ``local-private``. The class is literal.
     """
 
     if not values:
@@ -156,11 +156,20 @@ def meta_from_document(document: MemoryDocument) -> MemoryMeta:
     privacy_values: list[str] = []
     lifecycle_values: list[str] = []
     for tag in document.tags:
-        lowered = tag.lower()
+        text = tag.strip()
+        lowered = text.lower()
         if lowered.startswith("privacy:"):
-            privacy_values.append(tag.split(":", 1)[1])
+            value = text[len("privacy:") :]
+            if value in {"public", "none", "null"}:
+                privacy_values.append("public")
+            elif value in {"shared", "fleet"}:
+                privacy_values.append("shared")
+            elif value == "local-private":
+                privacy_values.append("local-private")
+            else:
+                privacy_values.append("unknown")
         elif lowered.startswith("lifecycle:"):
-            lifecycle_values.append(tag.split(":", 1)[1])
+            lifecycle_values.append(text[len("lifecycle:") :])
     # The ``privacy`` field (MM0) is one more declared value: the strictest of
     # it and the ``privacy:`` tags wins. A missing field adds nothing here, so
     # recall reads older memories exactly as before.

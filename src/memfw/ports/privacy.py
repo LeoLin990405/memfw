@@ -61,10 +61,6 @@ REMOTE_CLEARANCE: Final[frozenset[str]] = frozenset({"public", "shared"})
 #: can never widen access.
 MALFORMED_CLEARANCE: Final[frozenset[str]] = frozenset({"public"})
 
-_TAG_NO_RESTRICTION: Final[frozenset[str]] = frozenset({"", "none", "null"})
-_TAG_SHARED: Final[frozenset[str]] = frozenset({"shared", "fleet"})
-
-
 #: Top-level front matter key read like a ``sensitivity:<value>`` tag.
 SENSITIVITY_KEY: Final[str] = "sensitivity"
 
@@ -141,20 +137,20 @@ def legacy_default_from_config(config: Mapping[str, Any] | None) -> str:
 def tag_levels(tags: Iterable[Any]) -> list[PrivacyLevel]:
     """Levels the ``privacy:*`` and ``sensitivity:*`` tags impose.
 
-    ``privacy:`` values are case-folded. ``sensitivity:`` classes are literal.
+    The whole tag is trimmed and the prefix is case-insensitive. The class
+    after the colon is literal (catalog-v1 §4): not trimmed and not
+    case-folded. An empty class is ``unknown``.
     """
 
     levels: list[PrivacyLevel] = []
     for tag in tags:
-        text = str(tag)
+        text = str(tag).strip()
         lowered = text.lower()
         if lowered.startswith("privacy:"):
-            value = lowered.split(":", 1)[1].strip()
-            if value in _TAG_NO_RESTRICTION:
-                continue
-            if value == "public":
+            value = text[len("privacy:") :]
+            if value == "public" or value in {"none", "null"}:
                 levels.append("public")
-            elif value in _TAG_SHARED:
+            elif value in {"shared", "fleet"}:
                 levels.append("shared")
             elif value == "local-private":
                 levels.append("local-private")

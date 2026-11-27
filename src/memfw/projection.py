@@ -978,8 +978,13 @@ def _field_for_contract(raw: Any) -> str:
 
     Projection ``classify_privacy`` folds those two into ``none``, and the
     contract maps ``none`` to ``public``. A shared field would then look public.
+    A whitespace-only privacy field is ``unknown`` (catalog-v1 §4, 070-N46).
+    ``classify_privacy`` folds that to ``none`` as well, which this function
+    must not turn into ``public``. The empty string stays the legacy public.
     """
 
+    if isinstance(raw, str) and raw != "" and not raw.strip():
+        return "unknown"
     if isinstance(raw, str) and raw.strip().lower() in {"shared", "fleet"}:
         return "shared"
     folded = classify_privacy(raw)[0]

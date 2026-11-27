@@ -83,16 +83,15 @@ def annotate(
 
 #: Bumped whenever the privacy rules here change; ``readonly.py`` refuses to
 #: load an older copy, so a partial deploy fails at startup instead of
-#: serving under the old rules. 3 is the §4 sensitivity field/tag classification.
-READ_PATH_VERSION = 3
+#: serving under the old rules. 4 makes a ``privacy:`` / ``sensitivity:`` tag
+#: class literal and trims the whole tag (catalog-v1 §4).
+READ_PATH_VERSION = 4
 
 PRIVACY_LEVELS = ("public", "shared", "local-private")
 _PRIVACY_RANK = {"public": 0, "shared": 1, "local-private": 2, "unknown": 3}
 LEGACY_PRIVACY_FALLBACK = "local-private"
 LEGACY_PRIVACY_KEY = "legacy_privacy_default"
 MALFORMED_CLEARANCE = frozenset({"public"})
-_TAG_NO_RESTRICTION = frozenset({"", "none", "null"})
-_TAG_SHARED = frozenset({"shared", "fleet"})
 
 
 def field_level(raw: Any) -> str:
@@ -118,17 +117,17 @@ def legacy_default_from_config(config: Mapping[str, Any] | None) -> str:
 
 
 def tag_levels(tags: Iterable[Any]) -> list[str]:
+    """Same rule as ``memfw.ports.privacy.tag_levels`` (stdlib copy)."""
+
     levels: list[str] = []
     for tag in tags:
-        text = str(tag)
+        text = str(tag).strip()
         lowered = text.lower()
         if lowered.startswith("privacy:"):
-            value = lowered.split(":", 1)[1].strip()
-            if value in _TAG_NO_RESTRICTION:
-                continue
-            if value == "public":
+            value = text[len("privacy:") :]
+            if value == "public" or value in {"none", "null"}:
                 levels.append("public")
-            elif value in _TAG_SHARED:
+            elif value in {"shared", "fleet"}:
                 levels.append("shared")
             elif value == "local-private":
                 levels.append("local-private")
