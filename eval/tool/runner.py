@@ -17,6 +17,8 @@ from eval.tool.ablation import ablation_block
 from eval.tool.arms import rotate, validate_arm
 from eval.tool.fleet import pair_block
 from eval.tool.fuse import fuse_hits
+from eval.tool.sources import question_split
+from eval.tool.sources import summarize as source_summary
 from eval.tool.stats import exact_mcnemar, percentile
 
 _SOURCES = (
@@ -97,6 +99,7 @@ def run_questions(
             record = _score_one(question, fused, k)
             record["id"] = str(question["id"])
             record["reasons"] = _reasons(channels)
+            record["source_split"] = question_split(question, channels, fused)
             record["timing_ms"] = {
                 "encode": encode_ms,
                 "retrieve": retrieve_ms,
@@ -191,6 +194,7 @@ def _summary(
         "n": len(questions),
         "arms": arm_reports,
         "pairs": pairs,
+        "by_source": source_summary([arm["name"] for arm in arms], per_arm),
     }
     if schema == "eval-fleet-arm-v1":
         report.update(pair_block(list(arms), dict(per_arm), latency_ratio))

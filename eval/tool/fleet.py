@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any
 
 from eval.tool.kernel import KernelIndex
+from eval.tool.sources import normalize_health_by_source
 
 _COMMANDS = ("recall", "search")
 _LIVE_NAME = "memfw-fleet"
@@ -80,14 +81,18 @@ class FleetPair:
     def retrieve(self, question: dict[str, Any], arm: dict[str, Any]) -> list[dict[str, Any]]:
         command = arm.get("fleet")
         if command in _COMMANDS:
-            hits, reasons = self._call(str(command), str(question["query"]))
+            hits, reasons, by_source = self._call(str(command), str(question["query"]))
             channel: dict[str, Any] = {"name": "memory", "hits": hits}
             if reasons:
                 channel["reasons"] = reasons
+            if by_source is not None:
+                channel["by_source"] = by_source
             return [channel]
         return self.kernel.retrieve(question, arm)
 
-    def _call(self, command: str, query: str) -> tuple[list[dict[str, str]], list[str]]:
+    def _call(
+        self, command: str, query: str
+    ) -> tuple[list[dict[str, str]], list[str], dict[str, dict[str, Any]] | None]:
         argv = [*self.prefix, command, query]
         if command == "recall":
             argv.extend(["--limit", "20"])
@@ -105,16 +110,16 @@ class FleetPair:
                 env=env,
             )
         except (OSError, subprocess.TimeoutExpired):
-            return [], ["fleet_unavailable"]
+            return [], ["fleet_unavailable"], None
         try:
             payload = json.loads(completed.stdout)
         except json.JSONDecodeError:
-            return [], ["fleet_unavailable"]
+            return [], ["fleet_unavailable"], None
         if not isinstance(payload, dict) or payload.get("ok") is False:
-            return [], ["fleet_unavailable"]
+            return [], ["fleet_unavailable"], None
         results = payload.get("results")
         if not isinstance(results, list):
-            return [], ["fleet_unavailable"]
+            return [], ["fleet_unavailable"], None
         hits: list[dict[str, str]] = []
         unmapped = False
         known = set(self.status)
@@ -132,7 +137,13 @@ class FleetPair:
         reasons = _degraded_reasons(payload)
         if unmapped:
             reasons.append("fleet_unmapped")
-        return hits, list(dict.fromkeys(reasons))
+        health = payload.get("retrieval_health")
+        by_source = None
+        if isinstance(health, dict) and "by_source" in health:
+            by_source = normalize_health_by_source(health["by_source"])
+            if by_source is None:
+                reasons.append("fleet_by_source_invalid")
+        return hits, list(dict.fromkeys(reasons)), by_source
 
 
 def pair_block(
