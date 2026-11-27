@@ -472,7 +472,7 @@ Items that fail `validate_candidate` or carry another provider's name are droppe
 as `invalid`. Validating a return value never raises. Labels carry only fixed codes. An
 availability reason is kept only if it already is a code (`[A-Za-z0-9_-]{1,64}`), otherwise
 it becomes `unavailable`. A `projection_version` is kept only if it matches
-`[A-Za-z0-9._:+-]{1,64}`. Exception messages and type names from adapter code are never
+`[A-Za-z0-9._:+-]{1,128}`. Exception messages and type names from adapter code are never
 recorded.
 
 **Fallback wave.** When every routed provider failed and the route left some out, those run

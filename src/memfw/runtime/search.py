@@ -1282,6 +1282,16 @@ def _single_mode_channel(
     return result, rows, ambiguities, alias_note, None
 
 
+def _is_fatal_embedder_mismatch(payload: Mapping[str, Any]) -> bool:
+    recall = payload.get("recall")
+    if not isinstance(recall, Mapping):
+        return False
+    return (
+        bool(recall.get("fail_closed"))
+        and recall.get("fallback_reason") == "embedder_mismatch"
+    )
+
+
 def memory_search(
     runtime: Runtime,
     repository: Repository,
@@ -1330,7 +1340,7 @@ def memory_search(
             client_message=client_message,
             change_event_mode=change_event_mode,
         )
-        if "embedder_mismatch" in two_stage_payload.get("errors", []):
+        if _is_fatal_embedder_mismatch(two_stage_payload):
             _attach_scope_rows(two_stage_payload, doc_scope, None)
             return two_stage_payload
         events_round_metrics: Mapping[str, Any] | None = None
@@ -1352,7 +1362,7 @@ def memory_search(
                 client_message=client_message,
                 change_event_mode="only",
             )
-            if "embedder_mismatch" in events_payload.get("errors", []):
+            if _is_fatal_embedder_mismatch(events_payload):
                 two_stage_payload["results"] = []
                 two_stage_payload["events"] = []
                 two_stage_payload["degraded"] = True

@@ -479,6 +479,10 @@ class QdrantProvider:
     def __repr__(self) -> str:
         return f"QdrantProvider({self.settings.url!r}, collection={self.settings.collection!r})"
 
+    @property
+    def fail_closed_on_embedder_mismatch(self) -> bool:
+        return bool(self.fingerprint_enabled)
+
     def _compute_projection_version(self) -> str:
         if self.embedder is None:
             return ""
