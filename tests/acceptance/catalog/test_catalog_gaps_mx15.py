@@ -452,23 +452,18 @@ def test_a_public_or_shared_privacy_tag_does_not_tighten_a_public_record(tag: st
     _assert_classified_like_field(cat, record(privacy="public", tags=(tag,)), want, tag)
 
 
-_EMPTYSENS_XFAIL = pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason=(
-        "070-K1-emptysens：catalog-v1 §4『Empty sensitivity field』（Leo 2026-11-26）规定纯空白的"
-        "顶层 sensitivity 字段视同缺省、不起作用；实测 release/0.7.0-merge @ 13d9d659 上 admit() "
-        "仍把它判成 unknown（compat+privacy/strict/resolve/off-host 拒绝）。实现偏差"
-    ),
-)
+# History (2026-11-27): ``[spaces]`` and ``[tab]`` below carried a strict xfail
+# (070-K1-emptysens, admit layer); both XPASSed(strict) on grok/fts-sensitivity
+# rev67 @ 7c8d97d4 (3.14 and 3.11) and the markers were removed with the
+# assertions unchanged.
 
 
 @pytest.mark.parametrize(
     "value",
     [
         None, "",
-        pytest.param("   ", marks=_EMPTYSENS_XFAIL, id="spaces"),
-        pytest.param("\t", marks=_EMPTYSENS_XFAIL, id="tab"),
+        pytest.param("   ", id="spaces"),
+        pytest.param("\t", id="tab"),
         "none", "NULL", " null ", "public",
     ],
     ids=["null", "empty", "spaces", "tab", "str-none", "str-NULL", "pad-null", "public"],
