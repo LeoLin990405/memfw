@@ -74,7 +74,6 @@ from memfw.projection import (
     fleet_paths,
     join_meta,
     load_lifecycle,
-    tag_privacy_class,
 )
 
 from .labels import OpenQuestionIndex, open_question_labels
@@ -106,7 +105,7 @@ def _legacy__strictest_privacy(values: Sequence[str]) -> str | None:
     """Several ``privacy:`` tags: the strictest wins, never the first one.
 
     Tag order must not decide visibility, so ``privacy:none`` next to
-    ``privacy:local-private`` (in any case) is ``local-private``.
+    ``privacy:local-private`` is ``local-private``. The class is literal.
     """
 
     if not values:
@@ -142,11 +141,11 @@ def meta_from_document(document: MemoryDocument) -> MemoryMeta:
 
     Privacy comes from the ``privacy`` field and tags until the meta-index is
     joined: the field and every ``privacy:<value>`` tag are declared values
-    (the strictest wins), and ``sensitivity:*``
-    tags are classed exactly like the projection does
-    (:func:`memfw.projection.tag_privacy_class`): any case, only
-    ``sensitivity:private`` is ``local-private``, and any other
-    ``sensitivity:`` value is ``unknown`` (fail closed). A hand-added
+    (the strictest wins). A ``sensitivity:`` tag is trimmed, then its class
+    is literal. ``private`` is ``local-private``. ``shared`` and ``fleet``
+    are recorded as the privacy value ``shared`` when no stricter class
+    already won, so a public field cannot hide them from catalog admission.
+    ``public`` adds nothing. Anything else is ``unknown``. A hand-added
     top-level ``sensitivity`` key is folded in afterwards
     (:func:`memfw.ports.privacy.sensitivity_key_levels`): ``unknown`` forces
     this class to ``unknown``, and ``local-private`` promotes a ``none``
@@ -156,19 +155,80 @@ def meta_from_document(document: MemoryDocument) -> MemoryMeta:
     privacy_values: list[str] = []
     lifecycle_values: list[str] = []
     for tag in document.tags:
-        lowered = tag.lower()
+        text = tag.strip()
+        lowered = text.lower()
         if lowered.startswith("privacy:"):
-            privacy_values.append(tag.split(":", 1)[1])
+            value = text[len("privacy:") :]
+            if value in {"public", "none", "null"}:
+                privacy_values.append("public")
+            elif value in {"shared", "fleet"}:
+                privacy_values.append("shared")
+            elif value == "local-private":
+                privacy_values.append("local-private")
+            elif value.strip().lower() in {
+                "",
+                "public",
+                "none",
+                "null",
+                "shared",
+                "fleet",
+                "local-private",
+            }:
+                # A case or spacing variant must not be folded back into a
+                # real class by ``classify_privacy``.
+                privacy_values.append("unknown")
+            else:
+                privacy_values.append(value)
         elif lowered.startswith("lifecycle:"):
-            lifecycle_values.append(tag.split(":", 1)[1])
+            lifecycle_values.append(text[len("lifecycle:") :])
     # The ``privacy`` field (MM0) is one more declared value: the strictest of
     # it and the ``privacy:`` tags wins. A missing field adds nothing here, so
-    # recall reads older memories exactly as before.
+    # recall reads older memories exactly as before. A whitespace-only field
+    # is unknown (070-N46); the empty string stays public.
     if document.privacy is not None:
-        privacy_values.append(document.privacy)
+        if (
+            isinstance(document.privacy, str)
+            and document.privacy != ""
+            and not document.privacy.strip()
+        ):
+            privacy_values.append("unknown")
+        else:
+            privacy_values.append(document.privacy)
     declared = _strictest_privacy(privacy_values)
     lifecycle = _strongest_lifecycle(lifecycle_values)
-    tag_class = tag_privacy_class(document.tags)
+    tag_class: Literal["none", "local-private", "unknown"] = "none"
+    saw_sensitivity = False
+    saw_shared_sensitivity = False
+    for tag in document.tags:
+        text = str(tag).strip()
+        if len(text) < 12 or text[:12].lower() != "sensitivity:":
+            continue
+        saw_sensitivity = True
+        sens_class = text[12:]
+        if sens_class == "private":
+            if tag_class == "none":
+                tag_class = "local-private"
+        elif sens_class in {"shared", "fleet"}:
+            saw_shared_sensitivity = True
+        elif sens_class != "public":
+            tag_class = "unknown"
+    if not saw_sensitivity:
+        tag_class = "none"
+    # ``_strictest_privacy`` ranks public and shared the same, and keeps the
+    # first. A shared sensitivity tag has to replace a public value here,
+    # including one that was already stored, or catalog admission reads public.
+    if (
+        saw_shared_sensitivity
+        and tag_class != "unknown"
+        and (
+            declared is None
+            or (
+                classify_privacy(declared) == "none"
+                and declared not in {"shared", "fleet"}
+            )
+        )
+    ):
+        declared = "shared"
     key_levels = sensitivity_key_levels(document.top_level_sensitivity)
     if "unknown" in key_levels:
         tag_class = "unknown"

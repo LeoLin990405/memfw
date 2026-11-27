@@ -105,14 +105,14 @@ def test_sensitivity_level(field: str | None, tag: str | None, expected: str) ->
 
 
 def test_read_path_version_contract() -> None:
-    assert read_path.READ_PATH_VERSION == 3
-    assert readonly.REQUIRED_READ_PATH_VERSION == 3
+    assert read_path.READ_PATH_VERSION == 4
+    assert readonly.REQUIRED_READ_PATH_VERSION == 4
     assert readonly.INDEX_SCHEMA_VERSION == 2
 
 
 def test_check_read_path_rejects_older_copy() -> None:
     module = SimpleNamespace(READ_PATH_VERSION=2)
-    with pytest.raises(ImportError, match="older than the 3"):
+    with pytest.raises(ImportError, match="older than the 4"):
         readonly._check_read_path(module, "synthetic-origin")
 
 
@@ -121,8 +121,8 @@ def test_check_read_path_rejects_missing_version() -> None:
         readonly._check_read_path(SimpleNamespace(), "synthetic-origin")
 
 
-def test_check_read_path_accepts_version_3() -> None:
-    module = SimpleNamespace(READ_PATH_VERSION=3)
+def test_check_read_path_accepts_version_4() -> None:
+    module = SimpleNamespace(READ_PATH_VERSION=4)
     assert readonly._check_read_path(module, "synthetic-origin") is module
 
 

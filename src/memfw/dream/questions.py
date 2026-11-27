@@ -73,6 +73,7 @@ from memfw.ports.privacy import (
     field_level,
     sensitivity_key_levels,
     strictest,
+    tag_levels,
 )
 from memfw.projection import (
     DEFAULT_LIFECYCLE_SOURCE,
@@ -151,11 +152,19 @@ def is_private(document: MemoryDocument, lifecycle: Lifecycle | None = None) -> 
     tag_class = tag_privacy_class(document.tags)
     if tag_class != "none":
         return True
+    # The projection helper above does not trim the tag. catalog-v1 §4 does,
+    # so a leading space on ``sensitivity:private`` still counts.
+    if any(level in {"local-private", "unknown"} for level in tag_levels(document.tags)):
+        return True
     for tag in document.tags:
-        if tag.lower().startswith("privacy:"):
-            privacy, _ = classify_privacy(tag.split(":", 1)[1], tag_class="none")
-            if privacy != "none":
-                return True
+        text = tag.strip()
+        if not text.lower().startswith("privacy:"):
+            continue
+        # Literal class. Case-folding ``PUBLIC`` / ``Shared`` or a space after
+        # the colon used to look like public and leave the host.
+        value = text[len("privacy:") :]
+        if value not in {"public", "none", "null", "shared", "fleet"}:
+            return True
     if lifecycle is None or not fleet_paths(document.tags):
         return False
     if lifecycle.unreadable:
@@ -164,7 +173,10 @@ def is_private(document: MemoryDocument, lifecycle: Lifecycle | None = None) -> 
     if join.status == "id_mismatch":
         return True
     if join.status == "ok" and join.item is not None:
-        privacy, _ = classify_privacy(join.item.get("privacy"), tag_class=tag_class)
+        raw_privacy = join.item.get("privacy")
+        if isinstance(raw_privacy, str) and raw_privacy != "" and not raw_privacy.strip():
+            return True
+        privacy, _ = classify_privacy(raw_privacy, tag_class=tag_class)
         return privacy != "none"
     return False
 

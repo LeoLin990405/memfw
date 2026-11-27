@@ -34,7 +34,7 @@ from urllib.parse import quote
 import yaml
 
 #: The ``read_path.READ_PATH_VERSION`` this file needs.
-REQUIRED_READ_PATH_VERSION = 3
+REQUIRED_READ_PATH_VERSION = 4
 
 
 def _check_read_path(module: Any, origin: str) -> Any:

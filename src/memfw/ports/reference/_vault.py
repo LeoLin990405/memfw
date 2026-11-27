@@ -115,26 +115,41 @@ def strictest(classes: Iterable[PrivacyClass]) -> PrivacyClass:
     return found
 
 
+def _privacy_tag_class(class_text: str) -> PrivacyClass:
+    """Literal ``privacy:`` class. This reader has no shared bucket.
+
+    ``public``, ``none``, ``null``, and the literal ``shared`` / ``fleet``
+    are visible (this reader has no shared bucket; those two spellings
+    were already visible before the literal-class fix). ``local-private``
+    stays. An empty class and any other spelling, including ``PUBLIC``,
+    ``Shared`` or a space after the colon, are ``unknown``.
+    """
+
+    if class_text in {"public", "none", "null", "shared", "fleet"}:
+        return "none"
+    if class_text == "local-private":
+        return "local-private"
+    return "unknown"
+
+
 def _legacy_tags_privacy_class(tags: Iterable[str]) -> PrivacyClass:
     """Class from ``privacy:*`` and ``sensitivity:*`` tags; the strictest wins.
 
-    A ``privacy:`` value is case-folded: ``none`` for the public values,
-    ``local-private`` for ``local-private`` and ``unknown`` otherwise.
-    A ``sensitivity:`` class is literal (catalog-v1 §4). ``public`` is
-    ``none``. This reader has no shared class, so ``shared`` and ``fleet``
-    stay ``unknown`` (not exported as unrestricted). ``local-private`` and
-    ``private`` are ``local-private``. Anything else, including ``PUBLIC`` or
-    a space after the colon, is ``unknown``. The prefix is case-insensitive.
-    A leading space does not match it.
+    The whole tag is trimmed and the prefix is case-insensitive. The class
+    is literal (catalog-v1 §4). A ``sensitivity:`` class uses
+    :func:`_reference_sensitivity`: ``public`` is ``none``, ``shared`` and
+    ``fleet`` stay ``unknown``, ``local-private`` and ``private`` are
+    ``local-private``.
     """
 
     classes: list[PrivacyClass] = []
     for tag in tags:
-        lowered = tag.lower()
+        text = tag.strip()
+        lowered = text.lower()
         if lowered.startswith("privacy:"):
-            classes.append(_declared_class(tag.split(":", 1)[1]))
-        elif len(tag) >= 12 and tag[:12].lower() == "sensitivity:":
-            classes.append(_sensitivity_tag_class(tag))
+            classes.append(_privacy_tag_class(text[len("privacy:") :]))
+        elif len(text) >= 12 and text[:12].lower() == "sensitivity:":
+            classes.append(_sensitivity_tag_class(text))
     return strictest(classes)
 
 
@@ -171,12 +186,23 @@ class MemoryFile:
         """
 
         classes = [tags_privacy_class(self.tags())]
-        for key, classify in (("privacy", _declared_class), ("sensitivity", _sensitivity_class)):
-            value = self.front.get(key)
-            if isinstance(value, str):
-                classes.append(classify(value) if value else "none")
-            elif isinstance(value, list):
-                classes.extend(classify(item) for item in value)
+        privacy = self.front.get("privacy")
+        if isinstance(privacy, list):
+            # A list is not a privacy field. Item-wise folding would export
+            # ``public`` as unrestricted and ``local-private`` as merely local.
+            classes.append("unknown")
+        elif isinstance(privacy, str):
+            if privacy == "":
+                classes.append("none")
+            elif not privacy.strip():
+                classes.append("unknown")
+            else:
+                classes.append(_declared_class(privacy))
+        sensitivity = self.front.get("sensitivity")
+        if isinstance(sensitivity, str):
+            classes.append(_sensitivity_class(sensitivity) if sensitivity else "none")
+        elif isinstance(sensitivity, list):
+            classes.extend(_sensitivity_class(item) for item in sensitivity)
         return strictest(classes)
 
 

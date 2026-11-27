@@ -10,16 +10,12 @@ The level a reader acts on is the strictest of:
   ``legacy_default`` (``local-private`` unless the vault sets
   ``legacy_privacy_default``); a present but unrecognised value is
   ``unknown``;
-* every ``privacy:<value>`` tag: ``public`` → public, ``shared`` and
-  ``fleet`` → shared, ``local-private`` → local-private, the recall "no
-  restriction" spellings (``none``, ``null``, empty) add nothing, anything
-  else → unknown;
-* every ``sensitivity:<value>`` tag (catalog-v1 §4): the prefix is
-  case-insensitive and the ``<class>`` is literal (not trimmed, not
-  case-folded). ``public`` → public, ``shared`` and ``fleet`` → shared,
-  ``local-private`` → local-private, ``private`` → local-private, anything
-  else (including ``PUBLIC``, a space after the colon, or an empty class)
-  → unknown. A leading space does not match the prefix;
+* every ``privacy:<value>`` and ``sensitivity:<value>`` tag (catalog-v1 §4):
+  the whole tag is trimmed, the prefix is case-insensitive, and the class
+  is literal. ``public`` / ``none`` / ``null`` → public; ``shared`` /
+  ``fleet`` → shared; ``local-private`` → local-private; a
+  ``sensitivity:private`` class → local-private. An empty class, a
+  case-variant, or a space after the colon is ``unknown``.
 * a top-level ``sensitivity`` key (a hand edit, kept on rewrite): no value,
   YAML ``null``, ``""``, whitespace only, or the string ``none`` / ``null``
   (trimmed, case-insensitive) adds nothing (catalog-v1 §4, empty sensitivity
@@ -60,10 +56,6 @@ REMOTE_CLEARANCE: Final[frozenset[str]] = frozenset({"public", "shared"})
 #: What a malformed clearance becomes: the narrowest non-empty one, so a typo
 #: can never widen access.
 MALFORMED_CLEARANCE: Final[frozenset[str]] = frozenset({"public"})
-
-_TAG_NO_RESTRICTION: Final[frozenset[str]] = frozenset({"", "none", "null"})
-_TAG_SHARED: Final[frozenset[str]] = frozenset({"shared", "fleet"})
-
 
 #: Top-level front matter key read like a ``sensitivity:<value>`` tag.
 SENSITIVITY_KEY: Final[str] = "sensitivity"
@@ -141,20 +133,20 @@ def legacy_default_from_config(config: Mapping[str, Any] | None) -> str:
 def tag_levels(tags: Iterable[Any]) -> list[PrivacyLevel]:
     """Levels the ``privacy:*`` and ``sensitivity:*`` tags impose.
 
-    ``privacy:`` values are case-folded. ``sensitivity:`` classes are literal.
+    The whole tag is trimmed and the prefix is case-insensitive. The class
+    after the colon is literal (catalog-v1 §4): not trimmed and not
+    case-folded. An empty class is ``unknown``.
     """
 
     levels: list[PrivacyLevel] = []
     for tag in tags:
-        text = str(tag)
+        text = str(tag).strip()
         lowered = text.lower()
         if lowered.startswith("privacy:"):
-            value = lowered.split(":", 1)[1].strip()
-            if value in _TAG_NO_RESTRICTION:
-                continue
-            if value == "public":
+            value = text[len("privacy:") :]
+            if value == "public" or value in {"none", "null"}:
                 levels.append("public")
-            elif value in _TAG_SHARED:
+            elif value in {"shared", "fleet"}:
                 levels.append("shared")
             elif value == "local-private":
                 levels.append("local-private")
