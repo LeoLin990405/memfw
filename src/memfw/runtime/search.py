@@ -1219,6 +1219,9 @@ def _single_mode_channel(
             **extra_hr,
         )
 
+    if "embedder_mismatch" in result.get("errors", []):
+        return result, [], [], None, None
+
     why = "lexical" if result["mode"] == "fts" else "semantic"
     rows = _build_rows(repository, result["results"], why=why)
     alias_rows: list[dict[str, Any]] = []
@@ -1327,6 +1330,9 @@ def memory_search(
             client_message=client_message,
             change_event_mode=change_event_mode,
         )
+        if "embedder_mismatch" in two_stage_payload.get("errors", []):
+            _attach_scope_rows(two_stage_payload, doc_scope, None)
+            return two_stage_payload
         events_round_metrics: Mapping[str, Any] | None = None
         if intent is not None and intent != PROGRESS_INTENT:
             two_stage_payload["events"] = []
@@ -1346,6 +1352,17 @@ def memory_search(
                 client_message=client_message,
                 change_event_mode="only",
             )
+            if "embedder_mismatch" in events_payload.get("errors", []):
+                two_stage_payload["results"] = []
+                two_stage_payload["events"] = []
+                two_stage_payload["degraded"] = True
+                two_stage_payload.pop("notes", None)
+                for message in events_payload["errors"]:
+                    if message not in two_stage_payload["errors"]:
+                        two_stage_payload["errors"].append(message)
+                events_round_metrics = events_payload.get("recall_metrics") or {}
+                _attach_scope_rows(two_stage_payload, doc_scope, events_round_metrics)
+                return two_stage_payload
             seen_ids = {str(row["id"]) for row in two_stage_payload["results"]}
             two_stage_payload["events"] = [
                 row
@@ -1383,6 +1400,18 @@ def memory_search(
         include_change_events=main_include,
         client_message=client_message,
     )
+    if "embedder_mismatch" in result.get("errors", []):
+        # A closed semantic projection has no page to supplement. In particular,
+        # ontology aliases and knowledge lanes must not turn it into a success.
+        return {
+            "mode": result["mode"],
+            "degraded": True,
+            "errors": [
+                client_message(str(item), repository.root) for item in result["errors"]
+            ],
+            "model_versions": result["model_versions"],
+            "results": [],
+        }
     rows = _withhold_private_events(runtime, repository, rows)
     if labels and rows:
         # Opt-in (U2): the Runtime computes them with the compat_fts policy
@@ -1438,6 +1467,17 @@ def memory_search(
                 include_change_events=True,
                 client_message=client_message,
             )
+            if "embedder_mismatch" in evt_res.get("errors", []):
+                return {
+                    "mode": evt_res["mode"],
+                    "degraded": True,
+                    "errors": [
+                        client_message(str(item), repository.root)
+                        for item in evt_res["errors"]
+                    ],
+                    "model_versions": evt_res["model_versions"],
+                    "results": [],
+                }
             seen_ids = {str(row["id"]) for row in rows}
             payload["events"] = [
                 row
@@ -1607,6 +1647,10 @@ def _search_two_stage(
         if code not in errors:
             errors.append(code)
     labels = result.labels
+    if any(code == "unavailable:embedder_mismatch" for code in labels.degraded.values()):
+        payload_degraded = True
+        if "embedder_mismatch" not in errors:
+            errors.append("embedder_mismatch")
     payload: dict[str, Any] = {
         "mode": "two_stage",
         "policy": policy,

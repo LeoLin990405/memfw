@@ -51,7 +51,12 @@ from importlib import import_module
 from pathlib import Path
 from typing import Any
 
-from ._ports import SearchableAccountingError, verify_searchable_accounting
+from ._ports import (
+    SearchableAccountingError,
+    note_ref,
+    parse_note_ref,
+    verify_searchable_accounting,
+)
 from .embed import (
     DEFAULT_BATCH_SIZE,
     MAX_BATCH_SIZE,
@@ -61,10 +66,20 @@ from .embed import (
 )
 from .http import QdrantClient, QdrantError, collection_path
 from .provider import QdrantProvider
+from .sources import SourceItem, concept_items, note_items
 from .vault import Outgoing, outgoing
 
 #: Payload fields with a keyword index (filters and the sync diff).
 INDEXED_FIELDS = ("vault", "tenant", "embedder", "memory_id")
+PROJECTION_INDEXED_FIELDS = (
+    "vault",
+    "tenant",
+    "embedder",
+    "kind",
+    "ref",
+    "memory_id",
+    "parent_ref",
+)
 _NAMESPACE = uuid.UUID("0b6f1c8e-6d0a-5c5e-9a43-6d656d66770a")
 UPSERT_BATCH = 64
 SCROLL_PAGE = 256
@@ -138,7 +153,12 @@ def _vector_size(info: Any) -> int | None:
     return size if isinstance(size, int) and not isinstance(size, bool) else None
 
 
-def ensure_collection(client: QdrantClient, collection: str, dimension: int) -> bool:
+def ensure_collection(
+    client: QdrantClient,
+    collection: str,
+    dimension: int,
+    indexed_fields: Sequence[str] = INDEXED_FIELDS,
+) -> bool:
     """Create the collection when missing; True when it was created."""
 
     info = client.call("GET", collection_path(collection), allow_missing=True)
@@ -151,7 +171,7 @@ def ensure_collection(client: QdrantClient, collection: str, dimension: int) -> 
         collection_path(collection),
         {"vectors": {"size": dimension, "distance": "Cosine"}},
     )
-    for name in INDEXED_FIELDS:
+    for name in indexed_fields:
         client.call(
             "PUT",
             collection_path(collection, "/index?wait=true"),
@@ -160,16 +180,25 @@ def ensure_collection(client: QdrantClient, collection: str, dimension: int) -> 
     return True
 
 
-def existing_points(client: QdrantClient, collection: str, vault: str) -> dict[str, dict[str, Any]]:
+def existing_points(
+    client: QdrantClient, collection: str, vault: str, kind: str | None = None
+) -> dict[str, dict[str, Any]]:
     """``{point id: payload}`` of this vault's points (references and hashes only)."""
 
     found: dict[str, dict[str, Any]] = {}
     offset: Any = None
     while True:
+        conditions = [{"key": "vault", "match": {"value": vault}}]
+        if kind is not None:
+            conditions.append({"key": "kind", "match": {"value": kind}})
         body: dict[str, Any] = {
             "limit": SCROLL_PAGE,
-            "filter": {"must": [{"key": "vault", "match": {"value": vault}}]},
-            "with_payload": ["memory_id", "sha", "embedder"],
+            "filter": {"must": conditions},
+            "with_payload": (
+                ["memory_id", "sha", "embedder"]
+                if kind is None
+                else ["kind", "ref", "memory_id", "tenant", "sha", "embedder", "parent_ref"]
+            ),
             "with_vector": False,
         }
         if offset is not None:
@@ -317,6 +346,8 @@ def sync(
 ) -> SyncReport:
     """Bring the collection in line with the vault (see the module docstring)."""
 
+    if provider.fingerprint_enabled:
+        return _sync_memory_projection(provider, max_seconds=max_seconds, clock=clock)
     budget = None if max_seconds is None else check_max_seconds(max_seconds)
     started = clock()
     if provider.embedder is None:
@@ -432,9 +463,250 @@ def sync(
     return report
 
 
+def projection_point_id(vault: str, kind: str, ref: str) -> str:
+    """A deterministic id namespaced by kind, so refs can never collide across kinds."""
+
+    return str(uuid.uuid5(_NAMESPACE, f"{vault}:{kind}:{ref}"))
+
+
+def _projection_point_id(provider: QdrantProvider, item: SourceItem) -> str:
+    if item.kind == "memory" and item.memory_id:
+        return point_id(provider.vault_key, item.memory_id)
+    return projection_point_id(provider.vault_key, item.kind, item.ref)
+
+
+def _tombstoned(item: SourceItem, stones: set[str]) -> bool:
+    if item.kind == "note":
+        return item.parent_ref in stones
+    return item.ref in stones
+
+
+def _projection_tombstones(provider: QdrantProvider, kind: str) -> set[str]:
+    refs: set[str] = set()
+    for stone in provider.tombstones:
+        ref = str(stone.ref)
+        if kind == "memory" and ref.startswith("mem:"):
+            refs.add(ref)
+        elif kind == "concept" and ref.startswith("concept:"):
+            refs.add(ref)
+        elif kind == "note" and ref.startswith("kh:"):
+            parsed = parse_note_ref(ref)
+            if parsed is not None:
+                # A tombstone at any heading withdraws the complete note.
+                refs.add(note_ref(parsed[0]))
+    return refs
+
+
+def _upsert_projection(
+    provider: QdrantProvider,
+    batch: Sequence[SourceItem],
+    fingerprint: str,
+    report: SyncReport,
+) -> None:
+    texts = provider.projection_texts([item.text for item in batch], role="document")
+    provider.require_projection_execution()
+    vectors = provider.embedder.embed(texts, role="document")
+    if len(vectors) != len(batch):
+        raise EmbedderError("embedding_bad_response")
+    report.embedded += len(batch)
+    points = []
+    for item, vector in zip(batch, vectors, strict=True):
+        payload: dict[str, Any] = {
+            "kind": item.kind,
+            "ref": item.ref,
+            "tenant": item.tenant,
+            "vault": provider.vault_key,
+            "embedder": fingerprint,
+            "sha": item.sha,
+        }
+        if item.memory_id:
+            payload["memory_id"] = item.memory_id
+        if item.parent_ref:
+            payload["parent_ref"] = item.parent_ref
+        if item.segment_ref:
+            payload["segment_ref"] = item.segment_ref
+        points.append(
+            {
+                "id": _projection_point_id(provider, item),
+                "vector": [float(value) for value in vector],
+                "payload": payload,
+            }
+        )
+    provider.client.call(
+        "PUT",
+        collection_path(provider.projection_collection, "/points?wait=true"),
+        {"points": points},
+    )
+    report.upserted += len(points)
+
+
+def _sync_projection(
+    provider: QdrantProvider,
+    items: Sequence[SourceItem],
+    *,
+    kind: str,
+    max_seconds: float | None,
+    clock: Callable[[], float],
+) -> SyncReport:
+    """Shared delete/diff/retry engine; its scroll and deletes are kind-scoped."""
+
+    if provider.embedder is None:
+        raise QdrantError("no_embedder")
+    provider.require_projection_embedder()
+    if any(item.kind != kind for item in items):
+        raise ValueError("a projection run cannot mix item kinds")
+    budget = None if max_seconds is None else check_max_seconds(max_seconds)
+    started = clock()
+    fingerprint = provider.canonical_embedder_fingerprint()
+    report = SyncReport()
+    client = provider.client
+    collection = provider.projection_collection
+    report.created_collection = ensure_collection(
+        client,
+        collection,
+        provider.projection_dimension(),
+        PROJECTION_INDEXED_FIELDS,
+    )
+    existing = existing_points(client, collection, provider.vault_key, kind)
+    tombstones = _projection_tombstones(provider, kind)
+    sendable: list[SourceItem] = []
+    for item in items:
+        if _tombstoned(item, tombstones):
+            report.skipped["tombstone"] = report.skipped.get("tombstone", 0) + 1
+        else:
+            sendable.append(item)
+    keep = {_projection_point_id(provider, item) for item in sendable}
+    stale = sorted(set(existing) - keep)
+    for start in range(0, len(stale), UPSERT_BATCH * 4):
+        chunk = stale[start : start + UPSERT_BATCH * 4]
+        client.call(
+            "POST",
+            collection_path(collection, "/points/delete?wait=true"),
+            {"points": chunk},
+        )
+        report.deleted += len(chunk)
+
+    pending: list[SourceItem] = []
+    for item in sendable:
+        current = existing.get(_projection_point_id(provider, item))
+        if (
+            current is not None
+            and current.get("kind") == kind
+            and current.get("ref") == item.ref
+            and current.get("tenant") == item.tenant
+            and current.get("sha") == item.sha
+            and current.get("embedder") == fingerprint
+        ):
+            report.unchanged += 1
+            continue
+        pending.append(item)
+    pending.sort(key=lambda item: (len(item.text), item.ref))
+    size = batch_size_of(provider)
+    queue: deque[list[SourceItem]] = deque(
+        pending[start : start + size] for start in range(0, len(pending), size)
+    )
+    in_a_row = 0
+    while queue:
+        if budget is not None and clock() - started >= budget:
+            report.stopped = "max_seconds"
+            break
+        batch = queue.popleft()
+        try:
+            _upsert_projection(provider, batch, fingerprint, report)
+        except EmbedderError as exc:
+            report.failed_requests += 1
+            report.failures[exc.code] = report.failures.get(exc.code, 0) + 1
+            if exc.code != REJECTED:
+                in_a_row += 1
+            if len(batch) > 1:
+                queue.extendleft([item] for item in reversed(batch))
+            else:
+                report.remaining += 1
+                if exc.code == REJECTED:
+                    report.rejected += 1
+            if in_a_row >= MAX_CONSECUTIVE_FAILURES:
+                report.stopped = "failures"
+                break
+            continue
+        in_a_row = 0
+    report.remaining += sum(len(batch) for batch in queue)
+    return report
+
+
+def _sync_memory_projection(
+    provider: QdrantProvider,
+    *,
+    max_seconds: float | None,
+    clock: Callable[[], float],
+) -> SyncReport:
+    provider.require_projection_embedder()
+    report = SyncReport()
+    candidates = list(outgoing(provider.root, provider.settings.clearance, report.skipped))
+    items = [
+        SourceItem(
+            kind="memory",
+            ref=f"mem:{item.memory_id}",
+            memory_id=item.memory_id,
+            tenant=item.tenant,
+            text=item.text,
+            sha=item.sha,
+        )
+        for item in candidates
+    ]
+    projected = _sync_projection(
+        provider, items, kind="memory", max_seconds=max_seconds, clock=clock
+    )
+    projected.skipped = {**report.skipped, **projected.skipped}
+    return projected
+
+
+def sync_notes(
+    provider: QdrantProvider,
+    *,
+    notes_root: str | os.PathLike[str],
+    max_seconds: float | None = None,
+    clock: Callable[[], float] = time.monotonic,
+) -> SyncReport:
+    """Explicit note-only sync; never registers a recall lane or authority head."""
+
+    if not provider.fingerprint_enabled:
+        raise QdrantError("fingerprint_disabled")
+    provider.require_projection_embedder()
+    report = SyncReport()
+    items = note_items(Path(notes_root), provider.settings.clearance, report.skipped)
+    projected = _sync_projection(
+        provider, items, kind="note", max_seconds=max_seconds, clock=clock
+    )
+    projected.skipped = {**report.skipped, **projected.skipped}
+    return projected
+
+
+def sync_concepts(
+    provider: QdrantProvider,
+    *,
+    max_seconds: float | None = None,
+    clock: Callable[[], float] = time.monotonic,
+) -> SyncReport:
+    """Explicit metadata-only concept sync from ``<vault>/concepts``."""
+
+    if not provider.fingerprint_enabled:
+        raise QdrantError("fingerprint_disabled")
+    provider.require_projection_embedder()
+    report = SyncReport()
+    items = concept_items(
+        provider.root / "concepts", provider.settings.clearance, report.skipped
+    )
+    projected = _sync_projection(
+        provider, items, kind="concept", max_seconds=max_seconds, clock=clock
+    )
+    projected.skipped = {**report.skipped, **projected.skipped}
+    return projected
+
+
 __all__ = [
     "INDEXED_FIELDS",
     "MAX_CONSECUTIVE_FAILURES",
+    "PROJECTION_INDEXED_FIELDS",
     "REJECTED",
     "SyncReport",
     "batch_size_of",
@@ -442,5 +714,8 @@ __all__ = [
     "ensure_collection",
     "existing_points",
     "point_id",
+    "projection_point_id",
     "sync",
+    "sync_concepts",
+    "sync_notes",
 ]

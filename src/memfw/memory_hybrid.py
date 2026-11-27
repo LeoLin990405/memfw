@@ -24,7 +24,11 @@ from .index.readonly import shared_readonly as shared_readonly  # re-export for 
 from .index.readonly import vault_legacy_privacy
 from .notes import HttpEmbeddingProvider, NotesIndex, NotesRetriever, RetrievalConfig
 from .notes.http import embedder_sends_off_host
-from .notes.index import SEMANTIC_QUERY_WITHHELD
+from .notes.index import (
+    CATALOG_EMBEDDER_HYBRID_ENV,
+    SEMANTIC_QUERY_WITHHELD,
+    EmbedderMismatchError,
+)
 from .notes.versioning import (
     IndexCompatibilityError,
     IndexManifest,
@@ -142,6 +146,7 @@ class MemoryHybridRetriever:
             embedder=embedder,
             embed_filter=self._embeddable if self.embedding_gated else None,
             allow_remote=embedding_allow_remote,
+            catalog_embedder_switch=CATALOG_EMBEDDER_HYBRID_ENV,
         )
         self.manifest_path = Path(
             manifest_path or (repository.root / ".memory-hybrid.manifest.json")
@@ -263,7 +268,7 @@ class MemoryHybridRetriever:
             else set()
         )
         skipped = {"tombstone": len(tombstoned)} if tombstoned else {}
-        fingerprint = str(getattr(self.embedder, "fingerprint", "") if self.embedder else "")
+        fingerprint = self.notes_index.current_embedder_fingerprint()
         registration = self._projection_registration(
             admitted=len(documents) - len(tombstoned),
             skipped=skipped,
@@ -298,6 +303,11 @@ class MemoryHybridRetriever:
         if not self.notes_index.db_path.exists():
             self.rebuild()
             return
+        if self.notes_index.catalog_embedder_enabled:
+            # Only an explicit rebuild adopts a canonical fingerprint. Semantic
+            # queries have already passed the closed precheck; pure FTS needs no
+            # manifest-driven vector rebuild.
+            return
         if not self.manifest_path.exists():
             if self.embedding_gated:
                 # An index from before the gate (or without a manifest) may
@@ -307,9 +317,7 @@ class MemoryHybridRetriever:
         try:
             manifest = read_manifest(self.manifest_path)
             verify_manifest(self.notes_index, manifest)
-            current_fingerprint = str(
-                getattr(self.embedder, "fingerprint", "") if self.embedder else ""
-            )
+            current_fingerprint = self.notes_index.current_embedder_fingerprint()
             if manifest.embedding_fingerprint != current_fingerprint:
                 self.rebuild()
             elif manifest.labels.get(EMBEDDING_GATE_LABEL) != self._manifest_labels().get(
@@ -647,6 +655,26 @@ class MemoryHybridRetriever:
         self.repository.init()
         if mode not in {"fts", "hybrid", "vector"}:
             raise ValueError("mode must be fts, hybrid or vector")
+        started = time.perf_counter()
+
+        def mismatch_result() -> dict[str, Any]:
+            model_versions = {}
+            if self.embedder is not None:
+                model_versions["embedding"] = self.notes_index.current_embedder_fingerprint()
+            self.last_metrics = {
+                "elapsed_seconds": max(0.0, time.perf_counter() - started),
+                "result_count": 0,
+            }
+            return {
+                "mode": mode,
+                "degraded": True,
+                "errors": ["embedder_mismatch"],
+                "model_versions": model_versions,
+                "results": [],
+            }
+
+        if mode != "fts" and self.notes_index.embedder_mismatch() is not None:
+            return mismatch_result()
         as_of_dt = self._parse_as_of(as_of)
         tenant_value = self.tenant if tenant is None else tenant
         target_limit = max(1, limit)
@@ -654,7 +682,6 @@ class MemoryHybridRetriever:
         mode_used = "fts"
         degraded = mode != "fts"
         results: list[dict[str, Any]] = []
-        started = time.perf_counter()
         change_event_mode = (
             "only" if only_change_events else ("include" if include_change_events else "exclude")
         )
@@ -734,6 +761,8 @@ class MemoryHybridRetriever:
                 mode_used = notes_result.mode_used
                 degraded = notes_result.degraded
                 errors.extend(notes_result.errors)
+            except EmbedderMismatchError:
+                return mismatch_result()
             except Exception as exc:  # noqa: BLE001 - optional index/model boundary
                 errors.append(f"hybrid unavailable: {exc}")
                 results = []
@@ -808,7 +837,7 @@ class MemoryHybridRetriever:
         model_versions = {}
         if self.embedder is not None:
             model_versions["embedding"] = str(
-                getattr(self.embedder, "fingerprint", "")
+                self.notes_index.current_embedder_fingerprint()
                 or getattr(self.embedder, "model", "")
                 or type(self.embedder).__name__
             )

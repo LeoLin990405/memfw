@@ -75,6 +75,11 @@ from .notes import (
     write_manifest,
     write_pairs,
 )
+from .notes.index import (
+    CATALOG_EMBEDDER_NOTES_ENV,
+    EmbedderMismatchError,
+    catalog_embedding_options,
+)
 from .notes.mcp import NotesGateway
 from .notes.mcp import serve as serve_notes_mcp
 from .notes.path_map import NotePathMap, clean_relative_note_path
@@ -221,6 +226,7 @@ def _notes_embedder(
         model=model,
         dimension=dimension,
         batch_size=batch_size,
+        **catalog_embedding_options(switch=CATALOG_EMBEDDER_NOTES_ENV),
     )
 
 
@@ -386,36 +392,45 @@ def notes_search(
         if not key:
             raise typer.BadParameter("--meta key must not be empty")
         metadata[key] = value
-    result = retriever.search(
-        query,
-        limit=limit,
-        path_prefix=path_prefix,
-        tags=tag or (),
-        course=course,
-        metadata=metadata or None,
-        since=since,
-        until=until,
-        task_id=task_id,
-        tenant=tenant,
-        source=source,
-    )
-    typer.echo(
-        json.dumps(
-            {
-                "mode": result.mode_used,
-                "degraded": result.degraded,
-                "rewrites": result.rewrites,
-                "errors": result.errors,
-                "trace_id": result.trace_id,
-                "task_id": result.task_id,
-                "abstained": result.abstained,
-                "abstain_reason": result.abstain_reason,
-                "results": [hit.as_dict() for hit in result.hits],
-            },
-            ensure_ascii=False,
-            indent=2,
+    try:
+        result = retriever.search(
+            query,
+            limit=limit,
+            path_prefix=path_prefix,
+            tags=tag or (),
+            course=course,
+            metadata=metadata or None,
+            since=since,
+            until=until,
+            task_id=task_id,
+            tenant=tenant,
+            source=source,
         )
-    )
+    except EmbedderMismatchError:
+        payload = {
+            "mode": mode,
+            "degraded": True,
+            "rewrites": [],
+            "errors": ["embedder_mismatch"],
+            "trace_id": "",
+            "task_id": task_id,
+            "abstained": False,
+            "abstain_reason": "",
+            "results": [],
+        }
+    else:
+        payload = {
+            "mode": result.mode_used,
+            "degraded": result.degraded,
+            "rewrites": result.rewrites,
+            "errors": result.errors,
+            "trace_id": result.trace_id,
+            "task_id": result.task_id,
+            "abstained": result.abstained,
+            "abstain_reason": result.abstain_reason,
+            "results": [hit.as_dict() for hit in result.hits],
+        }
+    typer.echo(json.dumps(payload, ensure_ascii=False, indent=2))
 
 
 @notes_app.command("serve")
@@ -722,7 +737,12 @@ def notes_related_build(
     count = index.rebuild_notes(notes_db)
     semantic = 0
     if endpoint:
-        embedder = HttpEmbeddingProvider(endpoint, model=model, dimension=dimension)
+        embedder = HttpEmbeddingProvider(
+            endpoint,
+            model=model,
+            dimension=dimension,
+            **catalog_embedding_options(switch="MEMFW_CATALOG_EMBEDDER_RELATED"),
+        )
         admit = _semantic_admit(embedder, allow_remote, notes_db=notes_db)
         semantic = index.build_semantic(embedder, admit=admit, allow_remote=admit is None)
     typer.echo(
@@ -1491,7 +1511,12 @@ def memory_related_build(
     count = index.rebuild_memory(repository)
     semantic = 0
     if endpoint:
-        embedder = HttpEmbeddingProvider(endpoint, model=model, dimension=dimension)
+        embedder = HttpEmbeddingProvider(
+            endpoint,
+            model=model,
+            dimension=dimension,
+            **catalog_embedding_options(switch="MEMFW_CATALOG_EMBEDDER_RELATED"),
+        )
         admit = _semantic_admit(embedder, allow_remote, repository=repository)
         semantic = index.build_semantic(embedder, admit=admit, allow_remote=admit is None)
     typer.echo(
