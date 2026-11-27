@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sqlite3
+from collections.abc import Mapping
 from datetime import datetime
 from importlib import import_module
 from pathlib import Path
@@ -204,7 +205,11 @@ def admit_privacy_values(
 
     if clearance is None:
         return True
-    if tags is None or isinstance(tags, (str, bytes, bytearray)):
+    if tags is None or isinstance(tags, (str, bytes, bytearray, Mapping)):
+        return False
+    try:
+        frozen_tags = tuple(tags)
+    except TypeError:
         return False
     from memfw.ports.privacy import effective_level
 
@@ -222,7 +227,7 @@ def admit_privacy_values(
             kind="memory",
             tenant="",
             privacy=field_privacy,
-            tags=tuple(tags),
+            tags=frozen_tags,
         )
         profile = AdmissionProfile(
             name="compat",
@@ -269,9 +274,15 @@ def contract_privacy_band(
 ) -> Literal["public", "shared", "local-private", "unknown"]:
     """Derive ``public`` / ``shared`` / ``local-private`` / ``unknown`` solely via ``admit()``."""
 
+    if tags is None or isinstance(tags, (str, bytes, bytearray, Mapping)):
+        return "unknown"
+    try:
+        frozen_tags = tuple(tags)
+    except TypeError:
+        return "unknown"
     if admit_privacy_values(
         privacy,
-        tags,
+        frozen_tags,
         clearance=_PUBLIC_ONLY,
         legacy_privacy=legacy_privacy,
         sensitivity=sensitivity,
@@ -280,7 +291,7 @@ def contract_privacy_band(
         return "public"
     if admit_privacy_values(
         privacy,
-        tags,
+        frozen_tags,
         clearance=_PUBLIC_OR_SHARED,
         legacy_privacy=legacy_privacy,
         sensitivity=sensitivity,
@@ -289,7 +300,7 @@ def contract_privacy_band(
         return "shared"
     if admit_privacy_values(
         privacy,
-        tags,
+        frozen_tags,
         clearance=_ALL_LOCAL,
         legacy_privacy=legacy_privacy,
         sensitivity=sensitivity,

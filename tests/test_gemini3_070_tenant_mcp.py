@@ -291,6 +291,22 @@ def test_admit_privacy_values_rejects_bare_string_tags_and_handles_tag_matrix() 
     assert contract_privacy_band("public", ["privacy:none"], legacy_privacy="public") == "public"
     assert contract_privacy_band("public", ["privacy:null"], legacy_privacy="public") == "public"
     assert contract_privacy_band("public", ["privacy:fleet"], legacy_privacy="public") == "shared"
+    # One-shot generator / iterator tags must not be exhausted across calls (fail-closed).
+    assert (
+        contract_privacy_band(
+            "public", (t for t in ["privacy:PUBLIC"]), legacy_privacy="local-private"
+        )
+        == "unknown"
+    )
+    assert (
+        contract_privacy_band(
+            "public", (t for t in ["privacy:local-private"]), legacy_privacy="local-private"
+        )
+        == "local-private"
+    )
+    assert contract_privacy_band("public", {"privacy:public": 1}, legacy_privacy="public") == (
+        "unknown"
+    )
 
 
 def test_mcp_fleet_compat_rejects_unknown_privacy_tags(tmp_path: Path) -> None:
