@@ -5,6 +5,8 @@ from __future__ import annotations
 import re
 from typing import Any
 
+from eval.tool.rerank import validate_rerank_config
+
 _NAME = re.compile(r"^[a-z][a-z0-9-]{0,40}$")
 _CHANNELS = ("memory", "bm25s", "qdrant")
 _FUSIONS = ("fill", "rrf")
@@ -53,8 +55,21 @@ def validate_arm(arm: dict[str, Any]) -> dict[str, Any]:
     fusion = arm.get("fusion")
     if fusion not in _FUSIONS:
         raise ValueError("invalid_fusion")
-    if not isinstance(arm.get("rerank"), bool):
+    rerank = arm.get("rerank", False)
+    if not isinstance(rerank, bool):
         raise ValueError("invalid_arm")
+    arm = {**arm, "rerank": rerank}
+    rerank_backend = None
+    if rerank:
+        if "rerank_backend" not in arm:
+            raise ValueError("rerank_config_missing")
+        rerank_backend = validate_rerank_config(arm["rerank_backend"])
+        if arm.get("memory_floor") is not None:
+            # A rerank reorders the head and would push reserved memory slots
+            # out of the top k, so the floor would no longer hold.
+            raise ValueError("rerank_floor")
+    elif "rerank_backend" in arm:
+        raise ValueError("rerank_config_unused")
     raw_weights = arm.get("weights", {})
     if not isinstance(raw_weights, dict):
         raise ValueError("invalid_weight")
@@ -78,6 +93,8 @@ def validate_arm(arm: dict[str, Any]) -> dict[str, Any]:
         "weights": weights,
         "rerank": arm["rerank"],
     }
+    if rerank_backend is not None:
+        normalised["rerank_backend"] = rerank_backend
     if floor is not None:
         normalised["memory_floor"] = floor
     if fleet:
