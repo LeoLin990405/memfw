@@ -1214,7 +1214,11 @@ def _single_mode_channel(
         )
         result = retriever.search(
             query,
-            limit=50 if (expand or need_oversample) and page else page,
+            limit=(
+                50
+                if (expand or need_oversample or runtime.clearance is not None) and page
+                else page
+            ),
             mode=mode,
             source=source,
             include_history=include_history,
@@ -1535,7 +1539,7 @@ def _search_two_stage(
     outcome = runtime.recall(
         repository,
         query,
-        limit=page,
+        limit=max(page, 50) if runtime.clearance is not None else page,
         policy_name=policy,
         source=source,
         include_history=include_history,

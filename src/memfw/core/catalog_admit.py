@@ -6,7 +6,7 @@ import sqlite3
 from datetime import datetime
 from importlib import import_module
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from memfw_catalog_contract import AdmissionProfile, ObjectRecord, Tombstone
 
@@ -177,30 +177,43 @@ def compat_profile(
     )
 
 
-def admit_document_privacy(
-    document: MemoryDocument,
+_PUBLIC_ONLY = frozenset({"public"})
+_PUBLIC_OR_SHARED = frozenset({"public", "shared"})
+_ALL_LOCAL = frozenset({"public", "shared", "local-private"})
+
+
+def admit_privacy_values(
+    privacy: Any,
+    tags: Any,
     *,
     clearance: frozenset[str] | None,
     legacy_privacy: str,
+    sensitivity: Any = None,
+    present: bool | None = None,
 ) -> bool:
-    """Judge one memory document's privacy through ``memfw_catalog_contract.admit()``.
+    """Judge privacy through ``memfw_catalog_contract.admit()`` (catalog-v1 §4).
 
     Field-level privacy (including vault ``legacy_privacy_default`` for an
     absent ``privacy`` field and any top-level ``sensitivity`` key) is resolved
     without counting tags; every ``privacy:`` / ``sensitivity:`` tag is left to
     ``catalog-v1`` ``admit()`` so literal tag matching and strictest-wins live
-    in the single contract implementation (§4).
+    in the single contract implementation.  Note: MM0 ``field_level`` treats
+    present ``""`` / ``"none"`` / ``"null"`` privacy fields as ``unknown``
+    (stricter than the §4 field table, matching ``readonly._catalog_admit_document``).
     """
 
     if clearance is None:
         return True
+    if tags is None or isinstance(tags, (str, bytes, bytearray)):
+        return False
     from memfw.ports.privacy import effective_level
 
     field_privacy = effective_level(
-        document.privacy,
+        privacy,
         (),
+        present=present,
         legacy=legacy_privacy,
-        sensitivity=document.top_level_sensitivity,
+        sensitivity=sensitivity,
     )
     try:
         contract = import_module("memfw_catalog_contract")
@@ -209,7 +222,7 @@ def admit_document_privacy(
             kind="memory",
             tenant="",
             privacy=field_privacy,
-            tags=tuple(document.tags),
+            tags=tuple(tags),
         )
         profile = AdmissionProfile(
             name="compat",
@@ -227,6 +240,63 @@ def admit_document_privacy(
     except (TypeError, ValueError, UnicodeError, OverflowError):
         return False
     return bool(verdict.kept)
+
+
+def admit_document_privacy(
+    document: MemoryDocument,
+    *,
+    clearance: frozenset[str] | None,
+    legacy_privacy: str,
+) -> bool:
+    """Judge one memory document's privacy through ``memfw_catalog_contract.admit()``."""
+
+    return admit_privacy_values(
+        document.privacy,
+        document.tags,
+        clearance=clearance,
+        legacy_privacy=legacy_privacy,
+        sensitivity=document.top_level_sensitivity,
+    )
+
+
+def contract_privacy_band(
+    privacy: Any,
+    tags: Any,
+    *,
+    legacy_privacy: str,
+    sensitivity: Any = None,
+    present: bool | None = None,
+) -> Literal["public", "shared", "local-private", "unknown"]:
+    """Derive ``public`` / ``shared`` / ``local-private`` / ``unknown`` solely via ``admit()``."""
+
+    if admit_privacy_values(
+        privacy,
+        tags,
+        clearance=_PUBLIC_ONLY,
+        legacy_privacy=legacy_privacy,
+        sensitivity=sensitivity,
+        present=present,
+    ):
+        return "public"
+    if admit_privacy_values(
+        privacy,
+        tags,
+        clearance=_PUBLIC_OR_SHARED,
+        legacy_privacy=legacy_privacy,
+        sensitivity=sensitivity,
+        present=present,
+    ):
+        return "shared"
+    if admit_privacy_values(
+        privacy,
+        tags,
+        clearance=_ALL_LOCAL,
+        legacy_privacy=legacy_privacy,
+        sensitivity=sensitivity,
+        present=present,
+    ):
+        return "local-private"
+    return "unknown"
 
 
 def vault_content_head(root: Path) -> str:

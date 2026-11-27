@@ -82,12 +82,23 @@ class _CardSourceResolver:
             document = self.repository.get(ref)
         except (NotFoundError, OSError, UnicodeError, ValueError):
             return None
-        level = effective_level(
-            document.privacy,
-            document.tags,
-            legacy=self.repository.legacy_privacy_default(),
-            sensitivity=document.top_level_sensitivity,
-        )
+        legacy = self.repository.legacy_privacy_default()
+        try:
+            from memfw.core.catalog_admit import contract_privacy_band
+        except ImportError:
+            level = effective_level(
+                document.privacy,
+                document.tags,
+                legacy=legacy,
+                sensitivity=document.top_level_sensitivity,
+            )
+        else:
+            level = contract_privacy_band(
+                document.privacy,
+                document.tags,
+                legacy_privacy=legacy,
+                sensitivity=document.top_level_sensitivity,
+            )
         return _ResolvedCardSource(
             canonical_ref=document.id,
             kind="memory",

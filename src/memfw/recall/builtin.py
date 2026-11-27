@@ -410,7 +410,17 @@ class NotesSegmentResolver:
             frontmatter, _body, _offset = split_frontmatter(text)
         except NoteParseError:
             return None
-        return metadata_level(frontmatter, self.legacy_privacy_default)
+        try:
+            from memfw.core.catalog_admit import contract_privacy_band
+        except ImportError:
+            return metadata_level(frontmatter, self.legacy_privacy_default)
+        raw_tags = frontmatter.get("tags")
+        return contract_privacy_band(
+            frontmatter.get("privacy"),
+            raw_tags if isinstance(raw_tags, list) else (),
+            legacy_privacy=self.legacy_privacy_default,
+            sensitivity=frontmatter.get("sensitivity"),
+        )
 
     def _read(self, rel: str) -> tuple[str, str] | None:
         """``(level, content hash)`` of the note at ``rel`` when it may be shown.

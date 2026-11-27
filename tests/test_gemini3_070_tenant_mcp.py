@@ -86,6 +86,15 @@ def test_admit_resolve_explicit_tenants_remain_unaffected() -> None:
     assert admit(_resolve_record("fleet"), fleet_only).reason is None
     assert admit(_resolve_record(""), fleet_only).reason == "filtered_tenant"
 
+    empty_set = AdmissionProfile(
+        name="projection",
+        stage="resolve",
+        tenants=frozenset(),
+        now=_NOW,
+    )
+    assert admit(_resolve_record(""), empty_set).reason == "filtered_tenant"
+    assert admit(_resolve_record("fleet"), empty_set).reason == "filtered_tenant"
+
 
 # ------------------------------------------------------------------ Q2: MCP privacy via admit()
 
@@ -258,3 +267,139 @@ def test_mcp_privacy_admits_delegates_to_contract_admit(
     monkeypatch.setattr(memfw_catalog_contract, "admit", spy)
     assert gateway.runtime.privacy_admits(doc) is False
     assert len(calls) == 1
+
+
+def test_admit_privacy_values_rejects_bare_string_tags_and_handles_tag_matrix() -> None:
+    from types import SimpleNamespace
+
+    from memfw.core.catalog_admit import admit_document_privacy, contract_privacy_band
+
+    bare = SimpleNamespace(
+        privacy="public", tags="privacy:local-private", top_level_sensitivity=None
+    )
+    assert (
+        admit_document_privacy(bare, clearance=frozenset({"public"}), legacy_privacy="public")
+        is False
+    )
+    assert (
+        contract_privacy_band("public", ["privacy:private"], legacy_privacy="public") == "unknown"
+    )
+    assert (
+        contract_privacy_band("public", ["sensitivity:private"], legacy_privacy="public")
+        == "local-private"
+    )
+    assert contract_privacy_band("public", ["privacy:none"], legacy_privacy="public") == "public"
+    assert contract_privacy_band("public", ["privacy:null"], legacy_privacy="public") == "public"
+    assert contract_privacy_band("public", ["privacy:fleet"], legacy_privacy="public") == "shared"
+
+
+def test_mcp_fleet_compat_rejects_unknown_privacy_tags(tmp_path: Path) -> None:
+    root = _build_mcp_vault(tmp_path / "vault")
+    gateway = Gateway(root, entity_enabled=False, clearance="public", fleet_compat=True)
+    handlers = gateway.handlers()
+    found = handlers["memory_search"]({"query": _NEEDLE, "limit": 50})
+    ids = {row["id"] for row in found["results"]}
+    assert "m-pub" in ids
+    assert ids & _UNKNOWN_TAG_IDS == set()
+    for bad_id in ("m-tag-badcase", "m-tag-empty", "m-tag-space", "m-tag-shared-case"):
+        with pytest.raises((FileNotFoundError, NotFoundError)):
+            handlers["memory_get"]({"memory_id": bad_id})
+    status_full = Gateway(
+        root, entity_enabled=False, clearance="public,shared,local-private", fleet_compat=True
+    ).handlers()["memory_search"]({"query": _NEEDLE, "limit": 50})
+    assert {row["id"] for row in status_full["results"]} & _UNKNOWN_TAG_IDS == set()
+
+
+def test_mcp_cards_reject_unknown_tag_source_memory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = _build_mcp_vault(tmp_path / "vault")
+    repo = Repository(root)
+    repo.create_knowledge_card(
+        "card-bad",
+        "insight",
+        f"{_NEEDLE} card statement from unknown tag",
+        ["m-tag-badcase"],
+    )
+    repo.create_knowledge_card(
+        "card-good",
+        "insight",
+        f"{_NEEDLE} card statement from public memory",
+        ["m-pub"],
+    )
+    gateway = Gateway(root, entity_enabled=False, clearance="public")
+    with pytest.raises(NotFoundError):
+        gateway.card_read("card-bad")
+    assert gateway.card_read("card-good")["card_id"] == "card-good"
+    monkeypatch.setenv("MEMFW_KNOWLEDGE_CARDS", "1")
+    search_res = gateway.search(_NEEDLE, limit=50, mode="fts")
+    card_ids = {card["card_id"] for card in search_res.get("cards", [])}
+    assert "card-bad" not in card_ids
+
+
+def test_off_host_embedder_refuses_unknown_privacy_tags(tmp_path: Path) -> None:
+    from memfw.memory_hybrid import MemoryHybridRetriever
+
+    class _FakeOffHostEmbedder:
+        endpoint = "https://api.example.com/v1/embeddings"
+
+        def __init__(self) -> None:
+            self.seen: list[str] = []
+
+        def embed(self, texts: list[str]) -> list[list[float]]:
+            self.seen.extend(texts)
+            return [[1.0, 0.0, 0.0, 0.0] for _ in texts]
+
+    root = _build_mcp_vault(tmp_path / "vault")
+    repo = Repository(root)
+    emb = _FakeOffHostEmbedder()
+    retriever = MemoryHybridRetriever(repo, embedder=emb, embedding_allow_remote=False)
+    for bad_id in ("m-tag-badcase", "m-tag-empty", "m-tag-space", "m-tag-shared-case"):
+        assert retriever._embeddable(root / "memories" / f"{bad_id}.md") is False
+    assert retriever._embeddable(root / "memories" / "m-pub.md") is True
+
+    gateway = Gateway(root, entity_enabled=False, embedder=emb, clearance="public")
+    gateway.remember(
+        f"{_NEEDLE} secret offhost remember",
+        "Remember Bad Tag",
+        tags=["privacy:PUBLIC"],
+        privacy="public",
+    )
+    assert emb.seen == []
+
+
+def test_mcp_two_stage_and_hybrid_small_limit_not_crowded_out(tmp_path: Path) -> None:
+    root = tmp_path / "vault"
+    repo = Repository(root)
+    repo.init()
+    for i in range(4):
+        _write_doc(
+            root,
+            f"m-bad-{i}",
+            privacy="public",
+            tags=("privacy:PUBLIC",),
+            body=f"{_NEEDLE} {_NEEDLE} {_NEEDLE} crowded bad {i}",
+        )
+    for i in range(2):
+        _write_doc(root, f"m-good-{i}", privacy="public", body=f"{_NEEDLE} good {i}")
+    MemoryIndex(repo.index_path).rebuild(repo)
+    gateway = Gateway(root, entity_enabled=False, clearance="public")
+    for mode in ("two_stage", "hybrid"):
+        ids = {row["id"] for row in gateway.search(_NEEDLE, limit=2, mode=mode)["results"]}
+        assert ids == {"m-good-0", "m-good-1"}, mode
+
+
+def test_notes_segment_resolver_rejects_unknown_privacy_tags(tmp_path: Path) -> None:
+    from memfw.recall.builtin import NotesSegmentResolver
+
+    notes_root = tmp_path / "notes"
+    notes_root.mkdir()
+    resolver = NotesSegmentResolver(
+        notes_root,
+        tmp_path / "notes.sqlite3",
+        clearance=frozenset({"public", "shared"}),
+    )
+    bad = "---\nprivacy: public\ntags:\n  - privacy:PUBLIC\n---\n\nbody\n"
+    good = "---\nprivacy: public\ntags:\n  - privacy:public\n---\n\nbody\n"
+    assert resolver._level(bad) == "unknown"
+    assert resolver._level(good) == "public"
