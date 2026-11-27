@@ -297,7 +297,7 @@ def test_catalog_export_preserves_sensitivity_field_for_offhost_admit(tmp_path: 
 
     # m-sens-priv: catalog-v1 §4 classifies sensitivity field `private` as unknown
     priv_row = rows["mem:m-sens-priv"]
-    assert priv_row.get("sensitivity_class") in {"private", "unknown"}, priv_row
+    assert priv_row.get("sensitivity_class") == "unknown", priv_row
     verdict = admit(
         {**priv_row, "join_status": "ok", "lifecycle": "active"},
         AdmissionProfile("projection", stage="build", off_host=True, skip_privacy=()),
@@ -391,7 +391,7 @@ def test_catalog_export_sensitivity_survives_incremental_and_fresh_rebuild(tmp_p
     incremental_row = next(
         o for o in _exported_objects(db) if o.get("ref") == "mem:m-sens-priv"
     )
-    assert incremental_row.get("sensitivity_class") in {"private", "unknown"}
+    assert incremental_row.get("sensitivity_class") == "unknown"
 
     # Delete and rebuild from scratch -> byte-identical export hash
     db.unlink()
@@ -406,47 +406,74 @@ def test_catalog_export_sensitivity_survives_incremental_and_fresh_rebuild(tmp_p
 def test_catalog_incremental_upgrade_from_pre_rev47_db_recovers_sensitivity(
     tmp_path: Path,
 ) -> None:
-    """Regression C1: pre-rev47 catalog without 'sensitivity' in source_inputs re-reads once."""
+    """Regression C1 / R2-I1: pre-rev47 catalog without 'sensitivity' re-reads all kinds once."""
     import sqlite3
 
     root = tmp_path / "vault"
     Repository(root).init()
     _write_memory(root, "m-sens-priv", privacy="public", sensitivity="private")
+    concept_path = root / "concepts" / "Tool" / "hammer.md"
+    concept_path.parent.mkdir(parents=True, exist_ok=True)
+    concept_path.write_text(
+        "---\n"
+        "oid: concept:tool:hammer\n"
+        "class: Tool\n"
+        "pref_label: Hammer\n"
+        "status: active\n"
+        "privacy: public\n"
+        "sensitivity: private\n"
+        "---\n",
+        encoding="utf-8",
+    )
+    card_path = root / "knowledge" / "cards" / "card-one.md"
+    card_path.parent.mkdir(parents=True, exist_ok=True)
+    card_path.write_text(
+        "---\n"
+        "id: card-one\n"
+        "kind: summary\n"
+        "source_refs: [m-sens-priv]\n"
+        "missing_source_refs: []\n"
+        "privacy: public\n"
+        "sensitivity: private\n"
+        "---\n",
+        encoding="utf-8",
+    )
 
     db = tmp_path / "catalog.sqlite3"
     CatalogBuilder(root).build(db)
     expected_hash = export_hash(db)
 
+    refs = ("mem:m-sens-priv", "concept:tool:hammer", "card:card-one")
     # Simulate a pre-rev47 catalog DB: strip 'sensitivity' from meta input cache and
-    # clear sensitivity_class from the stored objects metadata.
+    # clear sensitivity_class from the stored objects metadata for all three kinds.
     with sqlite3.connect(db) as conn:
-        raw_input = conn.execute(
-            "SELECT value FROM meta WHERE key = 'input:mem:m-sens-priv'"
-        ).fetchone()[0]
-        stale_input = json.loads(raw_input)
-        stale_input.pop("sensitivity", None)
-        conn.execute(
-            "UPDATE meta SET value = ? WHERE key = 'input:mem:m-sens-priv'",
-            (json.dumps(stale_input, sort_keys=True),),
-        )
-        raw_meta = conn.execute(
-            "SELECT metadata FROM objects WHERE ref = 'mem:m-sens-priv'"
-        ).fetchone()[0]
-        stale_meta = json.loads(raw_meta)
-        stale_meta["sensitivity_class"] = None
-        conn.execute(
-            "UPDATE objects SET metadata = ? WHERE ref = 'mem:m-sens-priv'",
-            (json.dumps(stale_meta, sort_keys=True),),
-        )
+        for ref in refs:
+            raw_input = conn.execute(
+                "SELECT value FROM meta WHERE key = ?", (f"input:{ref}",)
+            ).fetchone()[0]
+            stale_input = json.loads(raw_input)
+            stale_input.pop("sensitivity", None)
+            conn.execute(
+                "UPDATE meta SET value = ? WHERE key = ?",
+                (json.dumps(stale_input, sort_keys=True), f"input:{ref}"),
+            )
+            raw_meta = conn.execute(
+                "SELECT metadata FROM objects WHERE ref = ?", (ref,)
+            ).fetchone()[0]
+            stale_meta = json.loads(raw_meta)
+            stale_meta["sensitivity_class"] = None
+            conn.execute(
+                "UPDATE objects SET metadata = ? WHERE ref = ?",
+                (json.dumps(stale_meta, sort_keys=True), ref),
+            )
         conn.commit()
 
     # Incremental rebuild on the upgraded builder must recover sensitivity_class
-    # and match the fresh delete-and-rebuild canonical export hash.
+    # across memory, concept, and card and match fresh delete-and-rebuild hash.
     CatalogBuilder(root).build(db)
-    upgraded_row = next(
-        o for o in _exported_objects(db) if o.get("ref") == "mem:m-sens-priv"
-    )
-    assert upgraded_row.get("sensitivity_class") == "unknown"
+    by_ref = {str(o["ref"]): o for o in _exported_objects(db)}
+    for ref in refs:
+        assert by_ref[ref].get("sensitivity_class") == "unknown", (ref, by_ref[ref])
     assert export_hash(db) == expected_hash
 
 

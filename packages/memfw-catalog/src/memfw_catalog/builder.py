@@ -850,10 +850,9 @@ class CatalogBuilder:
         except (TypeError, ValueError, OverflowError) as exc:
             raise CatalogError("invalid_object_metadata") from exc
         source_input = self._input_metadata(frontmatter)
-        if kind in {"memory", "event"}:
-            # Explicit key presence marks the rev-47 memory input shape so
-            # pre-rev-47 catalogues re-read once and never drop `sensitivity`.
-            source_input.setdefault("sensitivity", None)
+        # Explicit key presence marks the rev-47 input shape across all authority
+        # kinds so pre-rev-47 catalogues re-read once and never drop `sensitivity`.
+        source_input.setdefault("sensitivity", None)
         if kind == "concept":
             # A complete key set marks the rev36 input shape. Older catalogs
             # re-read once; unchanged sparse concepts still reuse afterwards.
@@ -919,10 +918,7 @@ class CatalogBuilder:
                         or {"pref_label", "alt_labels", "same_as", "merged_into"}
                         <= old.source_inputs[str(previous["ref"])].keys()
                     )
-                    and (
-                        category != "memory"
-                        or "sensitivity" in old.source_inputs[str(previous["ref"])]
-                    )
+                    and "sensitivity" in old.source_inputs[str(previous["ref"])]
                 )
                 if reused:
                     assert previous is not None
