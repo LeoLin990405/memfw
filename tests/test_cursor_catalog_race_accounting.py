@@ -59,7 +59,7 @@ def _projection_names(database: Path) -> set[str]:
         return {row[0] for row in connection.execute("SELECT name FROM projections")}
 
 
-def _run_build(root: str, database: str, queue: multiprocessing.Queue) -> None:
+def _run_build(root: str, database: str, queue: "multiprocessing.Queue[object]") -> None:
     started = time.time()
     try:
         CatalogBuilder(root).build(database)
@@ -70,7 +70,7 @@ def _run_build(root: str, database: str, queue: multiprocessing.Queue) -> None:
         )
 
 
-def _run_record(database: str, name: str, queue: multiprocessing.Queue) -> None:
+def _run_record(database: str, name: str, queue: "multiprocessing.Queue[object]") -> None:
     started = time.time()
     try:
         record_projection(
@@ -88,14 +88,19 @@ def _run_record(database: str, name: str, queue: multiprocessing.Queue) -> None:
         )
 
 
-def _collect(queue: multiprocessing.Queue, expected: int, deadline: float) -> dict:
-    results: dict = {}
+def _collect(
+    queue: "multiprocessing.Queue[object]", expected: int, deadline: float
+) -> dict[str, tuple[object, ...]]:
+    results: dict[str, tuple[object, ...]] = {}
     while len(results) < expected and time.time() < deadline:
         try:
             item = queue.get(timeout=5)
         except Exception:
             continue
-        results[item[0]] = item[1:]
+        assert isinstance(item, tuple) and len(item) >= 2
+        key = item[0]
+        assert isinstance(key, str)
+        results[key] = tuple(item[1:])
     return results
 
 
@@ -113,7 +118,7 @@ def test_race_registration_during_build_completes_without_accounting_mismatch(
     _make_vault(root, memories=BIG_VAULT_MEMORIES)
     database = tmp_path / "catalog.sqlite3"
     _make_catalogue(database)
-    queue: multiprocessing.Queue = multiprocessing.Queue()
+    queue: multiprocessing.Queue[object] = multiprocessing.Queue()
     build = multiprocessing.Process(
         target=_run_build, args=(str(root), str(database), queue)
     )
