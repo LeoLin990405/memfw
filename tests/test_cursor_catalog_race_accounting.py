@@ -59,7 +59,7 @@ def _projection_names(database: Path) -> set[str]:
         return {row[0] for row in connection.execute("SELECT name FROM projections")}
 
 
-def _run_build(root: str, database: str, queue: "multiprocessing.Queue[object]") -> None:
+def _run_build(root: str, database: str, queue: multiprocessing.Queue[object]) -> None:
     started = time.time()
     try:
         CatalogBuilder(root).build(database)
@@ -70,7 +70,7 @@ def _run_build(root: str, database: str, queue: "multiprocessing.Queue[object]")
         )
 
 
-def _run_record(database: str, name: str, queue: "multiprocessing.Queue[object]") -> None:
+def _run_record(database: str, name: str, queue: multiprocessing.Queue[object]) -> None:
     started = time.time()
     try:
         record_projection(
@@ -89,7 +89,7 @@ def _run_record(database: str, name: str, queue: "multiprocessing.Queue[object]"
 
 
 def _collect(
-    queue: "multiprocessing.Queue[object]", expected: int, deadline: float
+    queue: multiprocessing.Queue[object], expected: int, deadline: float
 ) -> dict[str, tuple[object, ...]]:
     results: dict[str, tuple[object, ...]] = {}
     while len(results) < expected and time.time() < deadline:
