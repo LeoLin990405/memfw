@@ -348,21 +348,7 @@ def _six_outcome_repo(tmp_path_factory: pytest.TempPathFactory) -> tuple[Path, P
             id="skipped",
         ),
         pytest.param("alpha/Result reporting/case four", "test_case_four", "xfailed", id="xfailed"),
-        pytest.param(
-            "alpha/Result reporting/case five",
-            "test_case_five",
-            "xpassed",
-            id="xpassed",
-            marks=pytest.mark.xfail(
-                strict=True,
-                raises=AssertionError,
-                reason=(
-                    "spec-trace-outcome attached: pytest --junitxml emits strict XPASS as "
-                    '<failure message="[XPASS(strict)] ...">, but 18424fbe classifies it as '
-                    "'failed' instead of 'xpassed'"
-                ),
-            ),
-        ),
+        pytest.param("alpha/Result reporting/case five", "test_case_five", "xpassed", id="xpassed"),
         pytest.param("alpha/Result reporting/case six", "test_case_six", "missing", id="missing"),
     ],
 )
