@@ -1,0 +1,90 @@
+"""Arm configuration and per-question rotation."""
+
+from __future__ import annotations
+
+import re
+from typing import Any
+
+_NAME = re.compile(r"^[a-z][a-z0-9-]{0,40}$")
+_CHANNELS = ("memory", "bm25s", "qdrant")
+_FUSIONS = ("fill", "rrf")
+_FLEET = ("recall", "search")
+# How a kernel arm hands the question to the recall kernel. ``raw`` is the
+# question text as a real caller sends it. ``quoted_and_tokens`` is the old
+# shape: every ASCII token quoted, joined with an implicit AND. ``or_tokens``
+# is a tool-side shape outside the spec: the same quoted tokens joined with OR
+# for the FTS source, ranked by FTS. It is only used when an arm names it.
+QUERY_SHAPES = ("raw", "quoted_and_tokens", "or_tokens")
+
+
+def rotate(names: list[str], index: int) -> list[str]:
+    """Rotate a configured arm order left by ``index % len(names)``."""
+
+    if not names:
+        return []
+    shift = index % len(names)
+    return names[shift:] + names[:shift]
+
+
+def validate_arm(arm: dict[str, Any]) -> dict[str, Any]:
+    """Return a normalised arm or raise ``ValueError`` with a reason code."""
+
+    # Any query_shape outside QUERY_SHAPES is invalid_query_shape on every arm,
+    # fleet arms included, and before any other check (eval-tool-v1 section 2, A219-9).
+    shape = arm.get("query_shape")
+    if "query_shape" in arm and (not isinstance(shape, str) or shape not in QUERY_SHAPES):
+        raise ValueError("invalid_query_shape")
+    name = arm.get("name")
+    if not isinstance(name, str) or _NAME.fullmatch(name) is None:
+        raise ValueError("invalid_arm")
+    flags = {}
+    for channel in _CHANNELS:
+        if not isinstance(arm.get(channel), bool):
+            raise ValueError("invalid_arm")
+        flags[channel] = arm[channel]
+    fleet = arm.get("fleet")
+    if fleet is not None and fleet not in _FLEET:
+        raise ValueError("invalid_arm")
+    if fleet:
+        if any(flags.values()) or arm.get("multihop") or "query_shape" in arm:
+            raise ValueError("invalid_arm")
+    elif not any(flags.values()):
+        raise ValueError("invalid_arm")
+    fusion = arm.get("fusion")
+    if fusion not in _FUSIONS:
+        raise ValueError("invalid_fusion")
+    if not isinstance(arm.get("rerank"), bool):
+        raise ValueError("invalid_arm")
+    raw_weights = arm.get("weights", {})
+    if not isinstance(raw_weights, dict):
+        raise ValueError("invalid_weight")
+    weights: dict[str, float] = {}
+    for key, value in raw_weights.items():
+        if key not in _CHANNELS or isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise ValueError("invalid_weight")
+        if value < 0:
+            raise ValueError("invalid_weight")
+        weights[key] = float(value)
+    floor = arm.get("memory_floor")
+    if floor is not None and (isinstance(floor, bool) or not isinstance(floor, int) or floor < 0):
+        raise ValueError("invalid_floor")
+    normalised = {
+        "name": name,
+        "memory": flags["memory"],
+        "bm25s": flags["bm25s"],
+        "qdrant": flags["qdrant"],
+        "multihop": bool(arm.get("multihop")),
+        "fusion": fusion,
+        "weights": weights,
+        "rerank": arm["rerank"],
+    }
+    if floor is not None:
+        normalised["memory_floor"] = floor
+    if fleet:
+        normalised["fleet"] = fleet
+    if "query_shape" in arm:
+        normalised["query_shape"] = shape
+    return normalised
+
+
+__all__ = ["QUERY_SHAPES", "rotate", "validate_arm"]

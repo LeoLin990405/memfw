@@ -294,3 +294,121 @@ memfw eval context /tmp/vault-snapshot \
 The tests (`tests/test_context_eval.py`) check every number on a hand-worked
 synthetic fixture (`tests/context_eval_fixtures.py`) plus invariants on a
 generated one; none of it is real data.
+
+## Public bank tool (`eval-tool-v1`)
+
+This section is the runner for a directory that already follows `eval-bank-v1`.
+It does not replace the context-eval command above. The formula for hit@k and
+for “记得对不对” stays in `stale-conflict-scoring-v1`. The tool only adds arm
+switches, exact McNemar, and segmented timing.
+
+Run it on the fictional bank that ships in the repo:
+
+```sh
+python -m eval.tool run \
+  --bank eval/banks/public-v1 \
+  --arms eval/tool/demo-arms.json \
+  --split dev \
+  --out eval-results/demo
+```
+
+`--split` defaults to `dev`. `held-out` and `all` are reports, not tuning.
+`fit_arm_weights` rejects anything except `dev` before it reads a question, and
+this version does not search for new weights.
+
+`--out` receives three files:
+
+- `summary.json` is counts, rates, `+N/−M`, exact p-values, and p50 timings.
+  It has no question text, question id, gold id, or hit id.
+- `items.jsonl` is the per-question win/loss file. It stays on the machine.
+  `/eval-results/` is gitignored.
+- `manifest.json` records the bank version, the question-file sha256, the
+  memfw version, and each adapter's `projection_version` and
+  `embed_fingerprint`.
+
+How to read a pair: the first arm in the JSON file is the baseline. `plus` is
+how many questions the candidate hit and the baseline missed. `minus` is the
+opposite. `p_exact` is the two-sided binomial sum on those discordant
+questions, not a chi-square. Read the `memory` row when the question is whether
+memory got better. The `overall` row can move because a note hit landed inside
+the global top 10.
+
+A private bank is the same command with a different `--bank` directory. The
+directory must satisfy `eval-bank-v1` (`questions.jsonl`, `manifest.json`,
+`aliases.json`, and the vault / notes / conversations the gold ids point at).
+Do not copy private question text into this document, into `summary.json`, or
+into a commit. The person who is allowed to read that bank runs the command
+locally and keeps `items.jsonl` local.
+
+Qdrant is not contacted. An arm with `"qdrant": true` records
+`qdrant_unavailable` and still returns whatever the other switches produced.
+bm25s is used only when that package imports. There is no external reranker;
+the rerank segment is 0.
+
+## Kernel baseline (`eval-baseline-v1`)
+
+`--backend kernel` keeps the same arms, rotation, exact McNemar and scores,
+and retrieves through `RecallKernel`. The default remains the lexical backend
+above. The kernel memory channel is `SimpleFtsProvider` on
+`memfw_boundary_fts`. The simple extension is declined, so the index is
+unicode61 plus the installed jieba cut on every machine.
+
+Qdrant in this backend is an in-process hashed bag of words. It does not open
+a socket and it does not read a service address. Its `embed_fingerprint` is
+`hashed-bow-v1`. That is not a semantic embedding. bm25s is in-process too.
+If it cannot be imported, the arm records `bm25s_unavailable` and keeps the
+other channels. Multihop searches the canonical phrase from `aliases.json`
+once more and places those hits ahead of the original query. Fusion (`fill`
+or `rrf`) still happens in the tool, after each channel returns.
+
+```sh
+python -m eval.tool run \
+  --backend kernel \
+  --bank eval/banks/public-v1 \
+  --arms eval/tool/baseline-arms.json \
+  --split dev \
+  --out eval-results/baseline-public-v1
+```
+
+The manifest schema is `eval-baseline-v1`. It adds `git_branch`, `git_commit`,
+and each adapter's `projection_version`. Timing segments report p50 and p90.
+`remember_correct` is the rate over stale, conflict and superseded questions,
+also split by those three categories when a category has at least one
+question. A private bank is the same command with a different `--bank`
+directory. Do not copy its question text into this document or into a commit.
+
+## Fleet arm (`eval-fleet-arm-v1`)
+
+`--backend fleet` runs two arms from `eval/tool/fleet-arms.json`. `fleet-recall`
+is a subprocess. `kernel` is the in-process recall kernel from the section
+above. The default lexical backend and `--backend kernel` stay as they were.
+
+The public demonstration must pass the local stand-in. It does not spawn the
+installed fleet client. The stand-in ranks the bank by token overlap and does
+not open a socket. `EVAL_FLEET_BANK` is set to `--bank` for that stand-in only.
+A real client ignores it and uses its own configuration.
+
+```sh
+python -m eval.tool run \
+  --backend fleet \
+  --fleet-arg .venv/bin/python \
+  --fleet-arg=-m \
+  --fleet-arg eval.tool.fake_fleet \
+  --bank eval/banks/public-v1 \
+  --arms eval/tool/fleet-arms.json \
+  --split dev \
+  --out eval-results/fleet-arm-public-v1
+```
+
+A machine that is allowed to call the real client replaces the three
+`--fleet-arg` values with one argument, the client executable name, and adds
+`--fleet-live`. Without `--fleet-live` that name is refused and no process is
+started. Add `--latency-ratio R` only when R was chosen before looking at the
+run. Omit it and the latency gate stays `target_unset`, so the result-3 gate
+is not met. The ratio is not chosen inside this repository from a score.
+
+`summary.json` adds `exclusive` (question ids, not question text) and `gate`.
+`gate.hit_at_10` passes when the kernel hit rate is greater than or equal to
+the fleet hit rate on the questions in this run. Historical counts from
+another bank are not an input. `items.jsonl` stays gitignored. Do not copy
+private question text into this document or into a commit.

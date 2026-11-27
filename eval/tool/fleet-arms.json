@@ -1,0 +1,23 @@
+[
+  {
+    "name": "fleet-recall",
+    "fleet": "recall",
+    "memory": false,
+    "bm25s": false,
+    "qdrant": false,
+    "multihop": false,
+    "fusion": "fill",
+    "weights": {},
+    "rerank": false
+  },
+  {
+    "name": "kernel",
+    "memory": true,
+    "bm25s": false,
+    "qdrant": false,
+    "multihop": false,
+    "fusion": "fill",
+    "weights": {},
+    "rerank": false
+  }
+]

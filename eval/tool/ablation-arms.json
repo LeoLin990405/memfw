@@ -1,0 +1,83 @@
+[
+  {
+    "name": "l0-memory",
+    "memory": true,
+    "bm25s": false,
+    "qdrant": false,
+    "multihop": false,
+    "fusion": "fill",
+    "weights": {},
+    "rerank": false
+  },
+  {
+    "name": "l1-bm25s",
+    "memory": true,
+    "bm25s": true,
+    "qdrant": false,
+    "multihop": false,
+    "fusion": "fill",
+    "weights": {},
+    "rerank": false
+  },
+  {
+    "name": "l2-qdrant",
+    "memory": true,
+    "bm25s": true,
+    "qdrant": true,
+    "multihop": false,
+    "fusion": "fill",
+    "weights": {},
+    "rerank": false
+  },
+  {
+    "name": "l3-multihop",
+    "memory": true,
+    "bm25s": true,
+    "qdrant": true,
+    "multihop": true,
+    "fusion": "fill",
+    "weights": {},
+    "rerank": false
+  },
+  {
+    "name": "l4-all",
+    "memory": true,
+    "bm25s": true,
+    "qdrant": true,
+    "multihop": true,
+    "fusion": "fill",
+    "weights": {},
+    "rerank": false
+  },
+  {
+    "name": "fuse-rrf",
+    "memory": true,
+    "bm25s": true,
+    "qdrant": true,
+    "multihop": true,
+    "fusion": "rrf",
+    "weights": {},
+    "rerank": false
+  },
+  {
+    "name": "fuse-weighted",
+    "memory": true,
+    "bm25s": true,
+    "qdrant": true,
+    "multihop": true,
+    "fusion": "rrf",
+    "weights": {"memory": 2, "bm25s": 1, "qdrant": 1},
+    "rerank": false
+  },
+  {
+    "name": "floor-7",
+    "memory": true,
+    "bm25s": true,
+    "qdrant": true,
+    "multihop": true,
+    "fusion": "fill",
+    "weights": {},
+    "rerank": false,
+    "memory_floor": 7
+  }
+]
