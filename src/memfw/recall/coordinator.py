@@ -79,7 +79,7 @@ DEFAULT_TOTAL_TIMEOUT = 4.0
 MAX_LIMIT = 200
 
 _CODE_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
-_VERSION_RE = re.compile(r"^[A-Za-z0-9._:+-]{1,64}$")
+_VERSION_RE = re.compile(r"^[A-Za-z0-9._:+-]{1,128}$")
 
 
 class Router(Protocol):
@@ -432,9 +432,7 @@ class Coordinator:
             if name in self.providers and self.config(name).weight > 0.0
         )
         outcomes = self._recall(query, routed, limit=limit, policy=policy, deadline=deadline)
-        fatal_mismatch = any(
-            item.report.reason == "embedder_mismatch" for item in outcomes.values()
-        )
+        fatal_mismatch = self._has_fatal_embedder_mismatch(outcomes)
         fallback_reason = ""
         if (
             not fatal_mismatch
@@ -448,7 +446,7 @@ class Coordinator:
                     self._recall(query, rest, limit=limit, policy=policy, deadline=deadline)
                 )
         tried = tuple(name for name in active_order if name in outcomes)
-        if any(item.report.reason == "embedder_mismatch" for item in outcomes.values()):
+        if self._has_fatal_embedder_mismatch(outcomes):
             return self._fatal_embedder_mismatch(
                 decision=decision,
                 outcomes=outcomes,
@@ -620,6 +618,15 @@ class Coordinator:
             except Exception:  # noqa: BLE001 - metrics never break a search
                 _log.warning("recall metrics sink failed")
         return RecallResult(hits=hits, labels=labels, metrics=metrics, segments=segments)
+
+    def _has_fatal_embedder_mismatch(self, outcomes: Mapping[str, _Outcome]) -> bool:
+        return any(
+            item.report.reason == "embedder_mismatch"
+            and bool(
+                getattr(self.providers.get(name), "fail_closed_on_embedder_mismatch", False)
+            )
+            for name, item in outcomes.items()
+        )
 
     def _fatal_embedder_mismatch(
         self,

@@ -37,6 +37,7 @@ from __future__ import annotations
 
 import hashlib
 import importlib.util
+import os
 import re
 import sqlite3
 from collections.abc import Callable, Mapping, Sequence
@@ -50,7 +51,12 @@ from memfw.core.epistemic import OPEN_QUESTION_TYPE
 from memfw.core.errors import MemfwError
 from memfw.core.models import MemoryDocument
 from memfw.core.repository import Repository
-from memfw.notes.index import NoteParseError, note_file_inside_root, split_frontmatter
+from memfw.notes.index import (
+    CATALOG_EMBEDDER_HYBRID_ENV,
+    NoteParseError,
+    note_file_inside_root,
+    split_frontmatter,
+)
 from memfw.ports.fts import resolve_fts_term_fallback
 from memfw.ports.privacy import (
     LEGACY_PRIVACY_FALLBACK,
@@ -902,6 +908,10 @@ class HybridProvider:
             change_event_mode, include_change_events=include_change_events
         )
         self.projection_version = ""
+
+    @property
+    def fail_closed_on_embedder_mismatch(self) -> bool:
+        return os.environ.get(CATALOG_EMBEDDER_HYBRID_ENV) == "1"
 
     def with_change_event_mode(self, mode: str) -> HybridProvider:
         validated = _validate_change_event_mode(mode)
