@@ -10,6 +10,7 @@ path-traversal and symlink guards, no-existence-oracle ``not found`` errors,
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import math
@@ -83,7 +84,44 @@ from memfw.runtime.usage import env_switch
 from memfw.searchable import CHANGE_EVENT_KIND, PROGRESS_INTENT, is_change_event
 
 FLEET_COMPAT_ENV = "MEMFW_MCP_FLEET_COMPAT"
+FLEET_APP_ENV = "FLEET_MEMORY_APP"
 SESSION_ID_ENV = "MEMFW_SESSION_ID"
+
+DEFAULT_LEGACY_PATH_PREFIXES: tuple[str, ...] = (
+    "fleet-memory/",
+    "fleet-memory-legacy/",
+)
+_CANDIDATES_EXCLUDED_DIRS = frozenset({"approved", "rejected"})
+DEFAULT_COMPAT_APP_ALIASES: dict[str, str] = {
+    "claude-code": "claude",
+    "claude-desktop": "claude",
+    "claude-ai": "claude",
+    "claude-cli": "claude",
+    "claude code": "claude",
+    "codex-cli": "codex",
+    "openai-codex": "codex",
+    "cursor-agent": "cursor",
+    "cursor-app": "cursor-ide",
+    "cursor-desktop": "cursor-ide",
+    "kimi-cli": "kimi",
+    "kimi-app": "kimi-desktop",
+    "dsh": "deepseek",
+    "deepseek-cli": "deepseek",
+    "mmx": "minimax",
+    "zcode": "glm",
+    "zhipu": "glm",
+    "step": "stepfun",
+    "stepcode": "stepfun",
+    "gemini-cli": "gemini",
+    "agy": "antigravity",
+    "antigravity-cli": "antigravity",
+    "antigravity-ide": "antigravity",
+    "jetski": "antigravity",
+    "qwen-code": "qwen",
+    "typeless-app": "typeless",
+    "grok-cli": "grok",
+    "opencode-cli": "opencode",
+}
 
 _APP_RE = re.compile(r"^[a-z0-9][a-z0-9_.-]{0,63}$")
 _MEM_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$")
@@ -341,6 +379,160 @@ def validate_compat_app_name(app: str) -> str:
     if not _APP_RE.fullmatch(norm):
         raise ValueError("invalid caller app")
     return norm
+
+
+def load_compat_app_aliases(root: Path) -> dict[str, str]:
+    """Return built-in public client aliases merged with safe ``mcp.app_aliases``."""
+
+    merged = dict(DEFAULT_COMPAT_APP_ALIASES)
+    vault_yaml = Path(root).expanduser() / "vault.yaml"
+    try:
+        raw = _open_regular_under_root(
+            vault_yaml, Path(root).expanduser(), max_bytes=_MAX_VAULT_YAML_BYTES
+        )
+    except (OSError, ValueError):
+        return merged
+    if b"app_aliases" not in raw:
+        return merged
+    try:
+        parsed = yaml.load(raw.decode("utf-8"), Loader=_UniqueSafeLoader)
+    except _HOSTILE_READ_ERRORS:
+        return merged
+    if not isinstance(parsed, Mapping):
+        return merged
+    mcp = parsed.get("mcp")
+    if not isinstance(mcp, Mapping):
+        return merged
+    raw_aliases = mcp.get("app_aliases")
+    if not isinstance(raw_aliases, Mapping):
+        return merged
+    for raw_key, raw_target in raw_aliases.items():
+        if not isinstance(raw_key, str) or not isinstance(raw_target, str):
+            continue
+        if (
+            "\x00" in raw_key
+            or _CTRL_CHARS_RE.search(raw_key)
+            or ".." in raw_key
+            or "/" in raw_key
+            or "\\" in raw_key
+        ):
+            continue
+        if (
+            "\x00" in raw_target
+            or _CTRL_CHARS_RE.search(raw_target)
+            or ".." in raw_target
+            or "/" in raw_target
+            or "\\" in raw_target
+        ):
+            continue
+        key = raw_key.strip().lower()
+        target = raw_target.strip().lower()
+        if not key or key.startswith("-") or key == "operator":
+            continue
+        if (
+            not target
+            or target.startswith("-")
+            or target == "operator"
+            or not _APP_RE.fullmatch(target)
+        ):
+            continue
+        merged[key] = target
+    return merged
+
+
+def normalize_compat_app_name(
+    app: str,
+    *,
+    aliases: Mapping[str, str] | None = None,
+    root: Path | None = None,
+) -> str:
+    """Validate and alias-normalize a Fleet compat caller app name.
+
+    Rejects ``operator`` before and after alias lookup so aliases can never
+    escalate to or bypass ``operator``.
+    """
+
+    if not isinstance(app, str):
+        raise ValueError("caller app must be a string")
+    if "\x00" in app or _CTRL_CHARS_RE.search(app) or ".." in app or "/" in app or "\\" in app:
+        raise ValueError("invalid caller app")
+    norm = app.strip().lower()
+    if not norm:
+        return ""
+    if norm.startswith("-") or norm == "operator":
+        raise ValueError("'operator' and dash-prefixed names are rejected for caller app")
+    alias_map: Mapping[str, str]
+    if aliases is not None:
+        alias_map = aliases
+    elif root is not None:
+        alias_map = load_compat_app_aliases(root)
+    else:
+        alias_map = DEFAULT_COMPAT_APP_ALIASES
+    mapped = alias_map.get(norm, norm)
+    if (
+        not isinstance(mapped, str)
+        or mapped.startswith("-")
+        or mapped == "operator"
+        or not _APP_RE.fullmatch(mapped)
+    ):
+        raise ValueError("invalid caller app")
+    return mapped
+
+
+def resolve_compat_startup_app(
+    explicit: str | None,
+    root: Path,
+    environ: Mapping[str, str] | None = None,
+) -> str:
+    """Resolve startup caller app: ``explicit > MEMFW_APP > FLEET_MEMORY_APP`` with aliases."""
+
+    env = os.environ if environ is None else environ
+    if explicit is not None:
+        raw = explicit
+    else:
+        memfw_app = env.get("MEMFW_APP", "")
+        raw = memfw_app if memfw_app.strip() else env.get(FLEET_APP_ENV, "")
+    return normalize_compat_app_name(raw, root=root)
+
+
+def load_compat_legacy_path_prefixes(root: Path) -> tuple[str, ...]:
+    """Return default legacy collection prefixes merged with ``mcp.legacy_path_prefixes``."""
+
+    prefixes: set[str] = set(DEFAULT_LEGACY_PATH_PREFIXES)
+    vault_yaml = Path(root).expanduser() / "vault.yaml"
+    try:
+        raw = _open_regular_under_root(
+            vault_yaml, Path(root).expanduser(), max_bytes=_MAX_VAULT_YAML_BYTES
+        )
+    except (OSError, ValueError):
+        return tuple(sorted(prefixes, key=lambda p: (-len(p), p)))
+    if b"legacy_path_prefixes" not in raw:
+        return tuple(sorted(prefixes, key=lambda p: (-len(p), p)))
+    try:
+        parsed = yaml.load(raw.decode("utf-8"), Loader=_UniqueSafeLoader)
+    except _HOSTILE_READ_ERRORS:
+        return tuple(sorted(prefixes, key=lambda p: (-len(p), p)))
+    if not isinstance(parsed, Mapping):
+        return tuple(sorted(prefixes, key=lambda p: (-len(p), p)))
+    mcp = parsed.get("mcp")
+    if not isinstance(mcp, Mapping):
+        return tuple(sorted(prefixes, key=lambda p: (-len(p), p)))
+    raw_prefixes = mcp.get("legacy_path_prefixes")
+    if not isinstance(raw_prefixes, (list, tuple)):
+        return tuple(sorted(prefixes, key=lambda p: (-len(p), p)))
+    for item in raw_prefixes:
+        if not isinstance(item, str) or "\x00" in item or _CTRL_CHARS_RE.search(item):
+            continue
+        trimmed = item.strip().rstrip("/")
+        if not trimmed or trimmed == "memories":
+            continue
+        try:
+            cleaned, _ = _check_safe_rel_path(trimmed, allow_fleet_prefix=False)
+        except ValueError:
+            continue
+        if cleaned and cleaned != "memories":
+            prefixes.add(f"{cleaned}/")
+    return tuple(sorted(prefixes, key=lambda p: (-len(p), p)))
 
 
 def _read_vault_yaml_safe(root: Path) -> dict[str, Any] | None:
@@ -908,8 +1100,11 @@ def _find_memory_by_fleet_path(
         tags = loaded.frontmatter.get("tags") or []
         if isinstance(tags, list) and target_tag in [str(t) for t in tags]:
             return loaded
-    except _HOSTILE_READ_ERRORS:
-        pass
+    except FileNotFoundError as exc:
+        if not _is_enoent_error(exc):
+            raise
+    except _HOSTILE_READ_ERRORS as exc:
+        raise FileNotFoundError("not found") from exc
     try:
         entries = sorted(os.scandir(memories_dir), key=lambda e: e.name)
     except OSError:
@@ -936,20 +1131,58 @@ def _find_memory_by_fleet_path(
     return None
 
 
-def _resolve_memory_by_path(
-    raw_path: Any, resolved_root: Path, *, legacy_privacy: str
-) -> _LiveMemory:
-    """Resolve ``memories/<id>.md``, ``<id>.md``, ``fleet_path:<rel>``, or ``<rel>``."""
+def _is_enoent_error(exc: BaseException) -> bool:
+    """True when ``exc`` or any chained ``__cause__`` is an ``ENOENT`` OS error."""
 
-    try:
-        cleaned, had_fleet = _check_safe_rel_path(raw_path, allow_fleet_prefix=True)
-    except ValueError as exc:
-        raise FileNotFoundError("not found") from exc
+    cur: BaseException | None = exc
+    seen: set[int] = set()
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        if getattr(cur, "errno", None) == errno.ENOENT:
+            return True
+        cur = cur.__cause__
+    return False
+
+
+def _filename_dash_underscore_variants(rel: str) -> tuple[str, ...]:
+    """Return safe ``-`` <-> ``_`` filename fallback variants for ``rel``."""
+
+    parts = rel.split("/")
+    fname = parts[-1]
+    if not fname or fname.startswith("-"):
+        return ()
+    parent = "/".join(parts[:-1])
+    raw_names = (
+        fname.replace("-", "_"),
+        fname.replace("_", "-"),
+        fname.translate(str.maketrans("-_", "_-")),
+    )
+    variants: list[str] = []
+    seen: set[str] = {fname}
+    for cand_name in raw_names:
+        if not cand_name or cand_name.startswith("-") or cand_name in seen:
+            continue
+        seen.add(cand_name)
+        joined = f"{parent}/{cand_name}" if parent else cand_name
+        try:
+            safe_joined, _ = _check_safe_rel_path(joined, allow_fleet_prefix=False)
+        except ValueError:
+            continue
+        variants.append(safe_joined)
+    return tuple(variants)
+
+
+def _resolve_single_memory_candidate(
+    cleaned: str,
+    *,
+    had_fleet: bool,
+    resolved_root: Path,
+    legacy_privacy: str,
+) -> _LiveMemory | None:
+    """Resolve one validated relative path without weakening ``O_NOFOLLOW`` or hostile checks."""
+
     if had_fleet:
-        found = _find_memory_by_fleet_path(resolved_root, cleaned, legacy_privacy)
-        if found is None:
-            raise FileNotFoundError("not found")
-        return found
+        return _find_memory_by_fleet_path(resolved_root, cleaned, legacy_privacy)
     memories_dir = resolved_root / "memories"
     mem_id: str | None = None
     if cleaned.startswith("memories/") and cleaned.endswith(".md"):
@@ -961,16 +1194,82 @@ def _resolve_memory_by_path(
         if _MEM_ID_RE.fullmatch(stem):
             mem_id = stem
     if mem_id is not None:
-        return _inspect_live_memory_file(
-            memories_dir / f"{mem_id}.md",
-            resolved_root,
+        try:
+            return _inspect_live_memory_file(
+                memories_dir / f"{mem_id}.md",
+                resolved_root,
+                legacy_privacy=legacy_privacy,
+                expected_id=mem_id,
+            )
+        except FileNotFoundError as exc:
+            if not _is_enoent_error(exc):
+                raise
+    return _find_memory_by_fleet_path(resolved_root, cleaned, legacy_privacy)
+
+
+def _resolve_memory_by_path(
+    raw_path: Any,
+    resolved_root: Path,
+    *,
+    legacy_privacy: str,
+    legacy_prefixes: Sequence[str] | None = None,
+) -> _LiveMemory:
+    """Resolve ``memories/<id>.md``, ``<id>.md``, ``fleet_path:<rel>``, or ``<rel>``.
+
+    Supports stripping configurable legacy collection prefixes (default
+    ``fleet-memory/`` and ``fleet-memory-legacy/``) and ``-`` <-> ``_`` filename
+    fallback on genuine ``ENOENT`` miss only. Never weakens ``O_NOFOLLOW``,
+    traversal rejection, hostile frontmatter rejection, or no-existence-oracle
+    ``not found`` errors.
+    """
+
+    try:
+        cleaned, had_fleet = _check_safe_rel_path(raw_path, allow_fleet_prefix=True)
+    except ValueError as exc:
+        raise FileNotFoundError("not found") from exc
+
+    effective_prefixes = (
+        DEFAULT_LEGACY_PATH_PREFIXES
+        if legacy_prefixes is None
+        else tuple(sorted(set(legacy_prefixes), key=lambda p: (-len(p), p)))
+    )
+    bases: list[tuple[str, bool]] = [(cleaned, had_fleet)]
+    for prefix in effective_prefixes:
+        if prefix and cleaned.startswith(prefix):
+            remainder = cleaned[len(prefix) :]
+            if not remainder:
+                raise FileNotFoundError("not found")
+            try:
+                stripped, _ = _check_safe_rel_path(remainder, allow_fleet_prefix=False)
+            except ValueError as exc:
+                raise FileNotFoundError("not found") from exc
+            if stripped and (stripped, had_fleet) not in bases:
+                bases.append((stripped, had_fleet))
+
+    # 1) Exact match pass (raw, then prefix-stripped)
+    for base, is_fleet in bases:
+        found = _resolve_single_memory_candidate(
+            base,
+            had_fleet=is_fleet,
+            resolved_root=resolved_root,
             legacy_privacy=legacy_privacy,
-            expected_id=mem_id,
         )
-    found = _find_memory_by_fleet_path(resolved_root, cleaned, legacy_privacy)
-    if found is None:
-        raise FileNotFoundError("not found")
-    return found
+        if found is not None:
+            return found
+
+    # 2) Filename `-` <-> `_` fallback pass on genuine miss only
+    for base, is_fleet in bases:
+        for variant in _filename_dash_underscore_variants(base):
+            found = _resolve_single_memory_candidate(
+                variant,
+                had_fleet=is_fleet,
+                resolved_root=resolved_root,
+                legacy_privacy=legacy_privacy,
+            )
+            if found is not None:
+                return found
+
+    raise FileNotFoundError("not found")
 
 
 def _meta_item_for(
@@ -1762,15 +2061,12 @@ class FleetCompatEngine:
                 self._operator_init_rejected = True
                 self._sync_gateway_state()
                 return
-            if (
-                "\x00" not in raw_name
-                and not _CTRL_CHARS_RE.search(raw_name)
-                and ".." not in raw_name
-                and "/" not in raw_name
-                and "\\" not in raw_name
-                and _APP_RE.fullmatch(norm)
-            ):
-                self._locked_caller_app = norm
+            try:
+                mapped = normalize_compat_app_name(raw_name, root=self._root)
+            except ValueError:
+                mapped = ""
+            if mapped:
+                self._locked_caller_app = mapped
                 self._operator_init_rejected = False
                 self._sync_gateway_state()
                 return
@@ -1778,11 +2074,25 @@ class FleetCompatEngine:
         self._operator_init_rejected = False
         self._sync_gateway_state()
 
-    def effective_caller_app(self) -> str:
+    def _bound_caller_app(self) -> str:
+        """Return bound caller app (startup or locked ``clientInfo.name``), else ``""``."""
+
+        if self._operator_init_rejected or getattr(
+            self.gateway, "_operator_init_rejected", False
+        ):
+            return ""
         gw_app = str(getattr(self.gateway, "app", "") or "")
         if gw_app:
             return gw_app
-        return self._locked_caller_app or str(getattr(self.gateway, "_locked_caller_app", "") or "")
+        return self._locked_caller_app or str(
+            getattr(self.gateway, "_locked_caller_app", "") or ""
+        )
+
+    def effective_caller_app(self) -> str:
+        """Caller identity: ``MEMFW_APP > FLEET_MEMORY_APP > clientInfo.name > "unknown"``."""
+
+        bound = self._bound_caller_app()
+        return bound if bound else "unknown"
 
     def _compat_visible_document(self, document: MemoryDocument) -> bool:
         if document.tenant != self._tenant:
@@ -1990,6 +2300,7 @@ class FleetCompatEngine:
                     "truncated": False,
                     "dropped_by_budget": 0,
                     "withheld": {"privacy": 0, "tenant": 0, "retired": 0, "other": 0},
+                    "withheld_total": 0,
                     "live_read_errors": 0,
                 },
                 health.HEALTH_KEY: rh,
@@ -2013,13 +2324,14 @@ class FleetCompatEngine:
                     "truncated": False,
                     "dropped_by_budget": 0,
                     "withheld": {"privacy": 0, "tenant": 0, "retired": 0, "other": 0},
+                    "withheld_total": 0,
                     "live_read_errors": 0,
                 },
                 health.HEALTH_KEY: rh,
             }
 
         fetch_limit = min(50, max(limit, 20))
-        caller_app = self.effective_caller_app() or str(getattr(self.gateway, "app", "") or "")
+        caller_app = self._bound_caller_app()
         base_payload: dict[str, Any] = self._runtime.search(
             query,
             fetch_limit,
@@ -2140,6 +2452,8 @@ class FleetCompatEngine:
                 if allow_missing and not from_probe and policy != "strict":
                     seen_ids.add(mem_id)
                     copied = dict(row)
+                    if _MEM_ID_RE.fullmatch(mem_id):
+                        copied.setdefault("path", f"memories/{mem_id}.md")
                     copied.setdefault(
                         "okf",
                         _okf_block({}, None, effective_lifecycle="active", privacy_level="public"),
@@ -2228,6 +2542,7 @@ class FleetCompatEngine:
 
             seen_ids.add(mem_id)
             copied = dict(row)
+            copied["path"] = live.rel_path
             copied["okf"] = okf
             admitted_rows.append(copied)
 
@@ -2363,6 +2678,7 @@ class FleetCompatEngine:
                 ):
                     continue
                 ev_copy = dict(ev)
+                ev_copy["path"] = live_ev.rel_path
                 ev_copy["okf"] = ev_okf
                 filtered_events.append(ev_copy)
 
@@ -2430,6 +2746,7 @@ class FleetCompatEngine:
                 "retired": withheld_retired,
                 "other": withheld_other,
             },
+            "withheld_total": withheld_total,
             "live_read_errors": live_read_errors,
         }
         out[health.HEALTH_KEY] = rh
@@ -2462,6 +2779,7 @@ class FleetCompatEngine:
         resolved_root = self._resolved_root()
         clearance = self._active_clearance()
         legacy_privacy = self._runtime.legacy_privacy()
+        legacy_prefixes = load_compat_legacy_path_prefixes(resolved_root)
         items: list[dict[str, Any]] = []
         skipped_without_path = 0
         had_read_error = False
@@ -2476,7 +2794,10 @@ class FleetCompatEngine:
             try:
                 if isinstance(raw_path, str) and raw_path.strip():
                     live = _resolve_memory_by_path(
-                        raw_path, resolved_root, legacy_privacy=legacy_privacy
+                        raw_path,
+                        resolved_root,
+                        legacy_privacy=legacy_privacy,
+                        legacy_prefixes=legacy_prefixes,
                     )
                 else:
                     live = _inspect_live_memory_file(
@@ -2587,8 +2908,12 @@ class FleetCompatEngine:
             if not isinstance(raw_path, str):
                 raise FileNotFoundError("not found")
             if raw_path.strip():
+                legacy_prefixes = load_compat_legacy_path_prefixes(resolved_root)
                 live_by_path = _resolve_memory_by_path(
-                    raw_path, resolved_root, legacy_privacy=legacy_privacy
+                    raw_path,
+                    resolved_root,
+                    legacy_privacy=legacy_privacy,
+                    legacy_prefixes=legacy_prefixes,
                 )
 
         if live_by_id is not None and live_by_path is not None:
@@ -2702,7 +3027,11 @@ class FleetCompatEngine:
                 top_entries = []
             visited_dirs = 0
             for top_entry in top_entries:
-                if top_entry.name.startswith(".") or top_entry.is_symlink():
+                if (
+                    top_entry.name.startswith(".")
+                    or top_entry.name.lower() in _CANDIDATES_EXCLUDED_DIRS
+                    or top_entry.is_symlink()
+                ):
                     continue
                 if not top_entry.is_dir(follow_symlinks=False):
                     continue
@@ -2721,6 +3050,8 @@ class FleetCompatEngine:
                         if entry.name.startswith(".") or entry.is_symlink():
                             continue
                         if entry.is_dir(follow_symlinks=False):
+                            if entry.name.lower() in _CANDIDATES_EXCLUDED_DIRS:
+                                continue
                             stack.append(cur_dir / entry.name)
                         elif entry.is_file(follow_symlinks=False) and (
                             entry.name.endswith(".md")
@@ -2737,10 +3068,10 @@ class FleetCompatEngine:
                     by_dir[sub_name] = sub_count
                     pending_total += sub_count
 
-        oldest_pending_days: float | None = None
+        oldest_pending_days: int | None = None
         if oldest_mtime is not None:
-            age_days = max(0.0, (time.time() - oldest_mtime) / 86400.0)
-            oldest_pending_days = round(age_days, 2)
+            age_seconds = max(0.0, time.time() - oldest_mtime)
+            oldest_pending_days = int(age_seconds // 86400)
 
         approved = 0
         rejected = 0
@@ -2992,13 +3323,22 @@ class FleetCompatEngine:
             if not admitted:
                 raise FileNotFoundError("not found")
 
-        target = _resolve_memory_by_path(raw_path, resolved_root, legacy_privacy=legacy_privacy)
+        legacy_prefixes = load_compat_legacy_path_prefixes(resolved_root)
+        target = _resolve_memory_by_path(
+            raw_path,
+            resolved_root,
+            legacy_privacy=legacy_privacy,
+            legacy_prefixes=legacy_prefixes,
+        )
         _ensure_propose_visible(target)
 
         resolved_sup_rel = ""
         if sup_trimmed:
             sup_live = _resolve_memory_by_path(
-                sup_trimmed, resolved_root, legacy_privacy=legacy_privacy
+                sup_trimmed,
+                resolved_root,
+                legacy_privacy=legacy_privacy,
+                legacy_prefixes=legacy_prefixes,
             )
             _ensure_propose_visible(sup_live)
             if (
@@ -3009,7 +3349,7 @@ class FleetCompatEngine:
                 raise ValueError("superseded_by cannot refer to target memory")
             resolved_sup_rel = sup_live.rel_path
 
-        caller = self.effective_caller_app() or "anonymous"
+        caller = self.effective_caller_app()
         proposal_id = f"prop-{uuid.uuid4().hex[:12]}"
         created_at = datetime.now(UTC).isoformat()
         proposal = {
@@ -3746,7 +4086,7 @@ class FleetCompatEngine:
         resolved_root = repository.root
         clearance = self._active_clearance()
         legacy_privacy = self._runtime.legacy_privacy()
-        caller_app = self.effective_caller_app()
+        caller_app = self._bound_caller_app()
         current_session_id = os.environ.get(SESSION_ID_ENV, "").strip()
         weights = _INTENT_WEIGHTS[intent]
 
@@ -4233,17 +4573,26 @@ class FleetCompatEngine:
             self.gateway, "_operator_init_rejected", False
         ):
             raise ValueError("'operator' is reserved; cannot access shared conversations")
-        caller = self.effective_caller_app()
+        caller = self._bound_caller_app()
         if not caller:
             raise ValueError("conversation tools need the calling app")
         if caller.strip().lower() == "operator":
             raise ValueError("'operator' is not permitted")
         return caller, self._runtime.conversation_share(caller)
 
-    @staticmethod
-    def _compat_app_agent_args(args: dict[str, Any]) -> tuple[str | None, str | None]:
-        app_norm = _check_app_name(args.get("app"), "app")
-        agent_norm = _check_app_name(args.get("agent"), "agent")
+    def _normalize_optional_app_arg(self, val: Any, field: str) -> str | None:
+        checked = _check_app_name(val, field)
+        if checked is None:
+            return None
+        try:
+            mapped = normalize_compat_app_name(checked, root=self._root)
+        except ValueError as exc:
+            raise ValueError(f"invalid {field}") from exc
+        return mapped or None
+
+    def _compat_app_agent_args(self, args: dict[str, Any]) -> tuple[str | None, str | None]:
+        app_norm = self._normalize_optional_app_arg(args.get("app"), "app")
+        agent_norm = self._normalize_optional_app_arg(args.get("agent"), "agent")
         if app_norm is not None and agent_norm is not None and app_norm != agent_norm:
             raise ValueError("app and agent name different apps; pass one")
         return app_norm, agent_norm
@@ -4293,9 +4642,11 @@ class FleetCompatEngine:
                 if not isinstance(val, str) or "\x00" in val:
                     raise ValueError(f"invalid {key}")
                 extra[key] = val
-        for key in ("windows", "window_turns", "max_bytes"):
+        for key in ("windows", "window_turns"):
             if args.get(key) is not None:
-                extra[key] = _check_int(args[key], key, minimum=1)
+                extra[key] = _check_int(args[key], key, minimum=0)
+        if args.get("max_bytes") is not None:
+            extra["max_bytes"] = _check_int(args["max_bytes"], "max_bytes", minimum=1)
         for key in ("archived_only", "with_archive_state", "with_session_card"):
             if _flag(args, key, False):
                 extra[key] = True
@@ -4322,7 +4673,7 @@ class FleetCompatEngine:
     def _compat_conversation_get(self, args: dict[str, Any]) -> dict[str, Any]:
         caller, share = self._open_compat_share()
         session_id = _check_session_id(args.get("session_id"), "session_id")
-        app_norm = _check_app_name(args.get("app"), "app")
+        app_norm = self._normalize_optional_app_arg(args.get("app"), "app")
         start = _check_int(args.get("start", 0), "start", default=0, minimum=0)
         end = _check_int(args["end"], "end", minimum=start) if args.get("end") is not None else None
         max_bytes = _check_int(
@@ -4343,9 +4694,9 @@ class FleetCompatEngine:
     def _compat_conversation_handoff(self, args: dict[str, Any]) -> dict[str, Any]:
         caller, share = self._open_compat_share()
         session_id = _check_session_id(args.get("session_id"), "session_id")
-        app_norm = _check_app_name(args.get("app"), "app")
-        for_app = _check_app_name(args.get("for_app"), "for_app")
-        for_agent = _check_app_name(args.get("for_agent"), "for_agent")
+        app_norm = self._normalize_optional_app_arg(args.get("app"), "app")
+        for_app = self._normalize_optional_app_arg(args.get("for_app"), "for_app")
+        for_agent = self._normalize_optional_app_arg(args.get("for_agent"), "for_agent")
         if for_app is not None and for_agent is not None and for_app != for_agent:
             raise ValueError("for_app and for_agent name different apps")
         target = for_agent if for_agent is not None else for_app
@@ -4512,7 +4863,7 @@ class FleetCompatEngine:
         )
         generated_at = str(manifest.get("generated_at") or datetime.now(UTC).isoformat())
         created_at = datetime.now(UTC).isoformat()
-        created_by = self.effective_caller_app() or "anonymous"
+        created_by = self.effective_caller_app()
         approval_id = f"okf-{uuid.uuid4().hex[:12]}"
 
         record: dict[str, Any] = {
@@ -4660,11 +5011,18 @@ def _check_clamped_limit_or_strict(
 
 
 __all__ = [
+    "DEFAULT_COMPAT_APP_ALIASES",
+    "DEFAULT_LEGACY_PATH_PREFIXES",
+    "FLEET_APP_ENV",
     "FLEET_COMPAT_ENV",
     "SESSION_ID_ENV",
     "FleetCompatEngine",
     "compat_clearance_is_valid",
+    "load_compat_app_aliases",
+    "load_compat_legacy_path_prefixes",
+    "normalize_compat_app_name",
     "parse_compat_clearance",
+    "resolve_compat_startup_app",
     "resolve_fleet_compat",
     "validate_compat_app_name",
     "validate_compat_tool_app_args",

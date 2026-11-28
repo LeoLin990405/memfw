@@ -40,8 +40,8 @@ class GatewayBase:
         self.root = Path(root).expanduser()
         from memfw.runtime.fleet_compat import (
             parse_compat_clearance,
+            resolve_compat_startup_app,
             resolve_fleet_compat,
-            validate_compat_app_name,
         )
 
         self._fleet_compat = resolve_fleet_compat(fleet_compat, self.root)
@@ -50,7 +50,9 @@ class GatewayBase:
         self._initialize_seen = False
         self._operator_init_rejected = False
         effective_clearance: str | frozenset[str] | None = clearance
+        effective_app: str | None = app
         if self._fleet_compat:
+            effective_app = resolve_compat_startup_app(app, self.root)
             raw_clearance = (
                 clearance if clearance is not None else os.environ.get("MEMFW_MCP_CLEARANCE")
             )
@@ -61,10 +63,10 @@ class GatewayBase:
             tenant=tenant,
             entity_enabled=entity_enabled,
             allowed_sources=allowed_sources,
-            app=app,
+            app=effective_app,
             clearance=effective_clearance,
         )
-        self.app = validate_compat_app_name(settings.app) if self._fleet_compat else settings.app
+        self.app = settings.app
         # The composition root owns the recall wiring and the index check: one
         # Runtime per Gateway, one InflightRegistry per Runtime. Every
         # ``mode=two_stage`` call shares it, so a hung provider holds at most
