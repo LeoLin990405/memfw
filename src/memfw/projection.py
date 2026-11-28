@@ -111,7 +111,7 @@ PRIVATE_TAG = "sensitivity:private"
 _PRIVACY_NONE_VALUES = frozenset({"", "none", "public", "fleet", "shared"})
 _PRIVACY_STRICTNESS: dict[str, int] = {"none": 0, "local-private": 1, "unknown": 2}
 
-DEFAULT_TENANTS: frozenset[str] = frozenset({"", "fleet"})
+DEFAULT_TENANTS: frozenset[str] = frozenset({""})
 DEFAULT_CLEARANCE: frozenset[str] = frozenset({"none"})
 #: Ranking hints the filter attaches; provisional, tuned by evaluation (§5.4).
 ANCHOR_RANK_BONUS = 0.05
@@ -1765,7 +1765,14 @@ def _catalog_filter_decision(
             name="projection",
             stage="resolve",
             clearance=settings.clearance,
-            tenants=settings.tenants,
+            # _catalog_object_record coerces a missing/non-string tenant to ""
+            # when no document is attached; fail closed at step 4 (filtered_tenant)
+            # just like _legacy_filter_decision rather than admitting tenant=None.
+            tenants=(
+                settings.tenants
+                if isinstance(admitted_record.get("tenant"), str)
+                else frozenset()
+            ),
             include_retired=settings.include_retired,
             now=settings.now,
             off_host=off_host,

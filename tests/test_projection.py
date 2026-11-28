@@ -1268,12 +1268,21 @@ def test_filter_include_retired_never_bypasses_privacy_tenant_unjoined(
     assert _decide(retired_other, include_retired=True)[0] == "filtered_tenant"
 
 
-def test_filter_tenant_default_allows_empty_and_fleet(
+def test_filter_tenant_default_allows_only_empty(
     resolved: dict[str, dict[str, Any]],
 ) -> None:
     assert _decide(_record(tenant=""))[0] is None
-    assert _decide(_record(tenant="fleet"))[0] is None
+    assert _decide(_record(tenant="fleet"))[0] == "filtered_tenant"
     assert _decide(resolved["tenant_other"])[0] == "filtered_tenant"
+
+
+def test_filter_tenant_explicit_empty_and_fleet(
+    resolved: dict[str, dict[str, Any]],
+) -> None:
+    tenants = frozenset({"", "fleet"})
+    assert _decide(_record(tenant=""), tenants=tenants)[0] is None
+    assert _decide(_record(tenant="fleet"), tenants=tenants)[0] is None
+    assert _decide(resolved["tenant_other"], tenants=tenants)[0] == "filtered_tenant"
 
 
 def test_filter_tenant_explicit_set(resolved: dict[str, dict[str, Any]]) -> None:
