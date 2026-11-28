@@ -110,6 +110,15 @@ SENSITIVITY_PREFIX = "sensitivity:"
 PRIVATE_TAG = "sensitivity:private"
 _PRIVACY_NONE_VALUES = frozenset({"", "none", "public", "fleet", "shared"})
 _PRIVACY_STRICTNESS: dict[str, int] = {"none": 0, "local-private": 1, "unknown": 2}
+_CONTRACT_PRIVACY_RANK: dict[str, int] = {
+    "public": 0,
+    "shared": 1,
+    "local-private": 2,
+    "unknown": 3,
+}
+_INTERNAL_ADMISSION_KEYS: frozenset[str] = frozenset(
+    {"admission_tags", "admission_privacy", "admission_sensitivity"}
+)
 
 DEFAULT_TENANTS: frozenset[str] = frozenset({""})
 DEFAULT_CLEARANCE: frozenset[str] = frozenset({"none"})
@@ -770,18 +779,123 @@ def _legacy_is_change_event(document: MemoryDocument, policy: ProjectionPolicy) 
 is_change_event = _legacy_is_change_event
 
 
+def _strictest_contract_class(classes: Iterable[str]) -> str:
+    best = "public"
+    for level in classes:
+        rank = _CONTRACT_PRIVACY_RANK.get(level, _CONTRACT_PRIVACY_RANK["unknown"])
+        if rank > _CONTRACT_PRIVACY_RANK[best]:
+            best = level if level in _CONTRACT_PRIVACY_RANK else "unknown"
+    return best
+
+
+def _contract_to_legacy_class(level: str | None) -> PrivacyClass:
+    if level in (None, "public", "shared"):
+        return "none"
+    if level == "local-private":
+        return "local-private"
+    return "unknown"
+
+
+def _document_privacy_class(raw: Any) -> str | None:
+    """Document ``privacy`` in catalog-v1 §4 vocabulary, or ``None`` when absent/empty."""
+
+    if raw is None or raw == "":
+        return None
+    from memfw_catalog_contract import normalize_privacy
+
+    return normalize_privacy(raw)
+
+
+def _document_sensitivity_scalar(raw: Any) -> str | None:
+    if raw is None:
+        return None
+    if isinstance(raw, str):
+        if raw.strip().lower() in {"", "none", "null"}:
+            return None
+        from memfw_catalog_contract import normalize_privacy
+
+        return normalize_privacy(raw)
+    return "unknown"
+
+
+def _document_sensitivity_class(raw: Any) -> str | None:
+    """Top-level ``sensitivity`` in catalog-v1 §4 vocabulary, or ``None`` when unset."""
+
+    if raw is None:
+        return None
+    if isinstance(raw, str):
+        return _document_sensitivity_scalar(raw)
+    if isinstance(raw, list):
+        levels = [
+            level for item in raw if (level := _document_sensitivity_scalar(item)) is not None
+        ]
+        return _strictest_contract_class(levels) if levels else None
+    if isinstance(raw, dict) and len(raw) == 0:
+        return None
+    return "unknown"
+
+
+def _vault_legacy_class(
+    tags: Iterable[str],
+    doc_privacy_class: str | None,
+    doc_sensitivity_class: str | None,
+) -> PrivacyClass:
+    """Strictest vault-side legacy privacy class across tags, privacy and sensitivity."""
+
+    best: PrivacyClass = tag_privacy_class(tags)
+    for level in (doc_privacy_class, doc_sensitivity_class):
+        candidate = _contract_to_legacy_class(level)
+        if _PRIVACY_STRICTNESS[candidate] > _PRIVACY_STRICTNESS[best]:
+            best = candidate
+    return best
+
+
+def _merge_legacy_privacy(
+    raw_class: Any,
+    doc_privacy: Any,
+    doc_sensitivity: Any,
+) -> str | None:
+    """Merge a legacy ``privacy_class`` with document privacy/sensitivity (fail closed)."""
+
+    effective: str | None
+    if raw_class is None:
+        effective = None
+    elif isinstance(raw_class, str):
+        effective = raw_class if raw_class in _PRIVACY_STRICTNESS else "unknown"
+    else:
+        effective = "unknown"
+
+    for level in (
+        _document_privacy_class(doc_privacy),
+        _document_sensitivity_class(doc_sensitivity),
+    ):
+        if level is None:
+            continue
+        candidate = _contract_to_legacy_class(level)
+        if effective is None:
+            if candidate != "none":
+                effective = candidate
+        elif _PRIVACY_STRICTNESS[candidate] > _PRIVACY_STRICTNESS[effective]:
+            effective = candidate
+    return effective
+
+
 def joined_record(
     document: MemoryDocument, join: JoinResult, policy: ProjectionPolicy
 ) -> dict[str, Any]:
     """The authoritative metadata of one joined document (no body)."""
 
     item = join.item if join.status == "ok" else None
+    doc_privacy_raw = getattr(document, "privacy", None)
+    doc_privacy_class = _document_privacy_class(doc_privacy_raw)
+    doc_sensitivity_class = _document_sensitivity_class(
+        getattr(document, "top_level_sensitivity", None)
+    )
     privacy_class: PrivacyClass | None = None
     mismatch = False
     if item is not None:
-        privacy_class, mismatch = classify_privacy(
-            item.get("privacy"), tag_class=tag_privacy_class(document.tags)
-        )
+        vault_class = _vault_legacy_class(document.tags, doc_privacy_class, doc_sensitivity_class)
+        privacy_class, mismatch = classify_privacy(item.get("privacy"), tag_class=vault_class)
     meta_superseded = item.get("superseded_by") if item is not None else None
     return {
         "id": document.id,
@@ -807,11 +921,14 @@ def joined_record(
         "epistemic": document.epistemic if policy.includes_epistemic else None,
         "causal": document.causal if policy.includes_epistemic else None,
         "updated_at": _iso(document.updated_at),
-        # Public ``tags`` stay stripped. ``admission_tags`` is the raw list the
-        # resolve admit path needs (catalog-v1 §4). No inbox contract freezes
-        # the resolve key set; filtered output drops this key.
+        # Public ``tags`` stay stripped. ``admission_*`` fields carry the
+        # document-level privacy/sensitivity/tag inputs the resolve admit path
+        # needs (catalog-v1 §4). No inbox contract freezes the resolve key set;
+        # filtered output drops these internal keys.
         "tags": label_tags(document.tags),
         "admission_tags": list(document.tags),
+        "admission_privacy": doc_privacy_raw,
+        "admission_sensitivity": doc_sensitivity_class,
     }
 
 
@@ -1008,17 +1125,40 @@ def _catalog_object_record(
     privacy = record.get("privacy_class")
     if document is not None:
         source_tags: tuple[Any, ...] | None = tuple(document.tags)
+        doc_privacy_raw: Any = getattr(document, "privacy", None)
+        doc_sensitivity_class = _document_sensitivity_class(
+            getattr(document, "top_level_sensitivity", None)
+        )
     else:
         extra_tags = record.get("admission_tags")
         source_tags = tuple(extra_tags) if isinstance(extra_tags, (list, tuple)) else None
+        doc_privacy_raw = record.get("admission_privacy")
+        doc_sensitivity_class = _document_sensitivity_class(record.get("admission_sensitivity"))
+    doc_privacy_class = _document_privacy_class(doc_privacy_raw)
     if source_tags is not None and isinstance(privacy, str) and "privacy_raw" in record:
         # fix070r3 C1 (catalog-v1 §4): the legacy class folds in
         # tag_privacy_class, which reads every sensitivity:<x> but private as
         # unknown. Keep only its field part and hand the raw tags to the
         # contract. Resolve has no document, so it uses admission_tags.
         raw = record.get("privacy_raw")
-        if privacy == classify_privacy(raw, tag_class=tag_privacy_class(source_tags))[0]:
+        vault_class = _vault_legacy_class(
+            (tag for tag in source_tags if isinstance(tag, str)),
+            doc_privacy_class,
+            doc_sensitivity_class,
+        )
+        if privacy == classify_privacy(raw, tag_class=vault_class)[0]:
             privacy = _field_for_contract(raw)
+    extra_levels = [
+        level for level in (doc_privacy_class, doc_sensitivity_class) if level is not None
+    ]
+    if extra_levels:
+        candidates: list[str] = []
+        if isinstance(privacy, str):
+            candidates.append(_field_for_contract(privacy))
+        elif privacy is not None:
+            candidates.append("unknown")
+        candidates.extend(extra_levels)
+        privacy = _strictest_contract_class(candidates)
     tier = record.get("tier")
     if not isinstance(tier, str):
         tier = document.tier.value if document is not None else "hot"
@@ -1043,7 +1183,11 @@ def _catalog_object_record(
         ),
         privacy=privacy,
         sensitivity_private=False,
-        sensitivity_class=privacy if isinstance(privacy, str) else None,
+        sensitivity_class=(
+            doc_sensitivity_class
+            if doc_sensitivity_class is not None
+            else (privacy if isinstance(privacy, str) else None)
+        ),
         status=record.get(
             "status", document.status if document is not None else "unconfirmed"
         ),
@@ -1084,6 +1228,8 @@ def _legacy__skip_reason(
     """First matching exclusion, in a fixed order; ``None`` = project it."""
 
     if not _catalog_admit_qmd_enabled():
+        if off_host:
+            return _legacy_skip_reason(document, record, policy, off_host=True)
         return _legacy_skip_reason(document, record, policy)
     from memfw_catalog_contract import AdmissionProfile, admit
 
@@ -1116,7 +1262,11 @@ _skip_reason = _legacy__skip_reason
 
 
 def _legacy_skip_reason(
-    document: MemoryDocument, record: Mapping[str, Any], policy: ProjectionPolicy
+    document: MemoryDocument,
+    record: Mapping[str, Any],
+    policy: ProjectionPolicy,
+    *,
+    off_host: bool = False,
 ) -> str | None:
     """The pre-catalog build filter, retained for opt-in comparisons."""
 
@@ -1129,7 +1279,14 @@ def _legacy_skip_reason(
     lifecycle = record["lifecycle"]
     if isinstance(lifecycle, str) and lifecycle in policy.exclude_lifecycle:
         return lifecycle
-    if record["privacy_class"] in policy.skip_privacy:
+    effective_class = _merge_legacy_privacy(
+        record.get("privacy_class"),
+        getattr(document, "privacy", None),
+        getattr(document, "top_level_sensitivity", None),
+    )
+    if effective_class in policy.skip_privacy:
+        return "privacy"
+    if off_host and effective_class != "none":
         return "privacy"
     if not policy.include_change_events and is_change_event(document, policy):
         return "change_event"
@@ -1238,6 +1395,7 @@ def export_projection(
     lifecycle_source: Path | None = None,
     previous: Path | None = None,
     now: datetime | None = None,
+    off_host: bool = False,
 ) -> dict[str, Any]:
     """Export the projection of ``root`` into a new generation under ``out``.
 
@@ -1275,6 +1433,9 @@ def export_projection(
     previous_catalog_admit = isinstance(previous_config, Mapping) and bool(
         previous_config.get("catalog_admit")
     )
+    previous_off_host = isinstance(previous_config, Mapping) and bool(
+        previous_config.get("off_host")
+    )
     previous_tombstones_sha = (
         previous_config.get("catalog_tombstones_sha256")
         if isinstance(previous_config, Mapping)
@@ -1288,6 +1449,7 @@ def export_projection(
         and previous_manifest.get("policy_sha256") == policy.sha256
         and previous_manifest.get("lifecycle_source_status") == status
         and previous_catalog_admit == catalog_admit
+        and previous_off_host == off_host
         and previous_tombstones_sha == tombstones_sha
     ):
         registration = _qmd_projection_registration(
@@ -1321,7 +1483,7 @@ def export_projection(
     }
     for lifecycle in policy.exclude_lifecycle:
         skipped.setdefault(lifecycle, 0)
-    if policy.skip_privacy or _catalog_admit_qmd_enabled():
+    if policy.skip_privacy or catalog_admit or off_host:
         skipped["privacy"] = 0
     join_counts = {"unjoined": 0, "id_mismatch": 0}
     privacy_counts: dict[str, int] = {}
@@ -1352,7 +1514,7 @@ def export_projection(
             klass = str(record["privacy_class"])
             privacy_counts[klass] = privacy_counts.get(klass, 0) + 1
             privacy_mismatch += int(bool(record["privacy_source_mismatch"]))
-        reason = _skip_reason(document, record, policy, tombstones=tombstones)
+        reason = _skip_reason(document, record, policy, tombstones=tombstones, off_host=off_host)
         if reason is not None:
             skipped[reason] = skipped.get(reason, 0) + 1
             continue
@@ -1432,6 +1594,8 @@ def export_projection(
     # The name covers everything a manifest records about content, so a
     # re-export whose only change is metadata never collides with its parent.
     generation_inputs = [projection_sha, head, status, _canonical(counts)]
+    if off_host:
+        generation_inputs.append("off_host=1")
     if tombstones_sha is not None:
         generation_inputs.append(tombstones_sha)
     generation_sha = _sha256(_canonical(generation_inputs))
@@ -1458,6 +1622,7 @@ def export_projection(
             "tenant_map": policy.tenant_map,
             "skip_privacy": list(policy.skip_privacy),
             **({"catalog_admit": True} if catalog_admit else {}),
+            **({"off_host": True} if off_host else {}),
             **(
                 {"catalog_tombstones_sha256": tombstones_sha}
                 if tombstones_sha is not None
@@ -1576,6 +1741,8 @@ def _withheld_record(memory_id: str, join: JoinResult, hit: str) -> dict[str, An
             "body_truncated": False,
             "tags": [],
             "admission_tags": [],
+            "admission_privacy": None,
+            "admission_sensitivity": None,
             "hit": hit,
         }
     )
@@ -1744,6 +1911,8 @@ def _catalog_filter_decision(
     """
 
     if not _catalog_admit_qmd_enabled():
+        if off_host:
+            return _legacy_filter_decision(record, settings, off_host=True)
         return _legacy_filter_decision(record, settings)
     from memfw_catalog_contract import AdmissionProfile, admit
 
@@ -1786,7 +1955,10 @@ filter_decision = _catalog_filter_decision
 
 
 def _legacy_filter_decision(
-    record: Mapping[str, Any], settings: FilterSettings
+    record: Mapping[str, Any],
+    settings: FilterSettings,
+    *,
+    off_host: bool = False,
 ) -> tuple[str | None, list[str]]:
     """The pre-catalog resolve filter, retained for opt-in comparisons."""
 
@@ -1795,13 +1967,23 @@ def _legacy_filter_decision(
         return "filtered_unjoined", labels
     if record.get("is_stub") or record.get("tier") == "cold":
         return "filtered_archived", labels
-    privacy = record.get("privacy_class")
-    if not isinstance(privacy, str) or privacy not in settings.clearance:
+    privacy = _merge_legacy_privacy(
+        record.get("privacy_class"),
+        record.get("admission_privacy"),
+        record.get("admission_sensitivity"),
+    )
+    if (
+        not isinstance(privacy, str)
+        or privacy == "unknown"
+        or privacy not in settings.clearance
+        or (off_host and privacy != "none")
+    ):
         return "filtered_privacy", labels
-    if record.get("tenant") not in settings.tenants:
+    tenant = record.get("tenant")
+    if not isinstance(tenant, str) or tenant not in settings.tenants:
         return "filtered_tenant", labels
     lifecycle = record.get("lifecycle")
-    if lifecycle not in _KNOWN_LIFECYCLE:
+    if not isinstance(lifecycle, str) or lifecycle not in _KNOWN_LIFECYCLE:
         return "filtered_lifecycle_unknown", labels
     expires, unparsable = _expiry(record)
     if unparsable:
@@ -1821,8 +2003,9 @@ def _legacy_filter_decision(
         labels.append("expired")
     if record.get("status") == "disputed":
         labels.append("disputed")
-    if record.get("layer") in {"anchor", "consolidated"}:
-        labels.append(str(record["layer"]))
+    layer = record.get("layer")
+    if isinstance(layer, str) and layer in {"anchor", "consolidated"}:
+        labels.append(layer)
     if record.get("epistemic"):
         labels.append(f"epistemic:{record['epistemic']}")
     if record.get("causal") not in (None, "none"):
@@ -1875,6 +2058,8 @@ def filter_resolved(payload: Mapping[str, Any], settings: FilterSettings) -> dic
             adjust += DISPUTED_RANK_PENALTY
         if "anchor" in labels:
             adjust += ANCHOR_RANK_BONUS
-        public = {key: value for key, value in record.items() if key != "admission_tags"}
+        public = {
+            key: value for key, value in record.items() if key not in _INTERNAL_ADMISSION_KEYS
+        }
         kept.append({**public, "labels": labels, "rank_adjust": adjust})
     return {"documents": kept, "output_meta": {**counts, "fail_closed": False}}
