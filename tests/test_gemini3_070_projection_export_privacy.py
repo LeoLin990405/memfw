@@ -637,3 +637,224 @@ def test_legacy_filter_decision_unhashable_lifecycle_and_layer_do_not_raise() ->
         None,
         [],
     )
+
+
+# ---------------------------------------------------------------------------
+# 8. B-1: blank / non-string meta_index.privacy under QMD=0 and QMD=1
+# ---------------------------------------------------------------------------
+
+
+def _build_single_meta_vault(
+    tmp_path: Path,
+    *,
+    doc_privacy: str,
+    meta_privacy: Any,
+    include_meta_privacy: bool = True,
+) -> tuple[Path, Path]:
+    root = tmp_path / "vault"
+    repo = Repository(root, clock=lambda: NOW)
+    repo.init()
+    memory_id = "b1-doc"
+    rel = f"synthetic/{memory_id}.md"
+    repo.add(
+        "Synthetic B1 Title",
+        "SECRET_B1_BODY_MARKER",
+        memory_id=memory_id,
+        tags=[f"fleet_path:{rel}"],
+        source="fleet-import",
+        provenance="imported",
+    )
+    path = root / "memories" / f"{memory_id}.md"
+    _, raw_fm, body = path.read_text(encoding="utf-8").split("---\n", 2)
+    fm = yaml.safe_load(raw_fm)
+    fm["privacy"] = doc_privacy
+    path.write_text(
+        "---\n" + yaml.safe_dump(fm, allow_unicode=True, sort_keys=False) + "---\n" + body,
+        encoding="utf-8",
+    )
+    item: dict[str, Any] = {"path": rel, "lifecycle": "active", "scope": "fleet"}
+    if include_meta_privacy:
+        item["privacy"] = meta_privacy
+    meta_path = tmp_path / "memory-meta-index.json"
+    meta_path.write_text(
+        json.dumps({"generated_at": META_TIME, "items": [item]}, indent=2) + "\n",
+        encoding="utf-8",
+    )
+    return root, meta_path
+
+
+_B1_META_VALUES = [
+    pytest.param("   ", id="meta-spaces"),
+    pytest.param("\t", id="meta-tab"),
+    pytest.param("\n", id="meta-newline"),
+    pytest.param(123, id="meta-int"),
+    pytest.param(["public"], id="meta-list"),
+]
+_B1_DOC_PRIVACIES = ["public", "", "shared", "local-private"]
+
+
+@pytest.mark.parametrize("qmd_mode", ["0", "1"])
+@pytest.mark.parametrize("meta_privacy", _B1_META_VALUES)
+@pytest.mark.parametrize("doc_privacy", _B1_DOC_PRIVACIES)
+def test_b1_blank_or_non_string_meta_privacy_blocked_in_skip_and_filter_off_host(
+    monkeypatch: pytest.MonkeyPatch,
+    qmd_mode: str,
+    meta_privacy: Any,
+    doc_privacy: str,
+) -> None:
+    monkeypatch.setenv("MEMFW_CATALOG_ADMIT_QMD", qmd_mode)
+    doc = _make_doc("b1-unit", privacy=doc_privacy)
+    _, rec = _join(doc, meta_privacy)
+
+    assert _skip_reason(doc, rec, ProjectionPolicy(), tombstones={}, off_host=True) == "privacy"
+    wide_clearance = frozenset({"none", "public", "shared", "local-private"})
+    assert filter_decision(
+        rec,
+        FilterSettings(clearance=wide_clearance, now=NOW),
+        tombstones={},
+        off_host=True,
+    ) == ("filtered_privacy", [])
+
+
+@pytest.mark.parametrize("qmd_mode", ["0", "1"])
+@pytest.mark.parametrize("meta_privacy", _B1_META_VALUES)
+@pytest.mark.parametrize("doc_privacy", ["public", "", "shared", "local-private"])
+def test_b1_e2e_export_and_resolve_filter_off_host_block_blank_or_non_string_meta_privacy(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    qmd_mode: str,
+    meta_privacy: Any,
+    doc_privacy: str,
+) -> None:
+    monkeypatch.setenv("MEMFW_CATALOG_ADMIT_QMD", qmd_mode)
+    root, meta = _build_single_meta_vault(
+        tmp_path, doc_privacy=doc_privacy, meta_privacy=meta_privacy
+    )
+
+    exported = export_projection(
+        root,
+        tmp_path / "out",
+        lifecycle_source=meta,
+        now=NOW,
+        off_host=True,
+    )
+    _assert_projection_accounting(exported)
+    assert exported["counts"]["projected"] == 0
+    assert exported["counts"]["skipped"]["privacy"] == 1
+    written = list((Path(exported["tree"]) / "files" / "memories").glob("*.md"))
+    assert written == []
+    manifest = json.loads(Path(exported["manifest_path"]).read_text(encoding="utf-8"))
+    assert manifest["documents"] == []
+
+    payload = resolve(root, ["b1-doc"], lifecycle_source=meta)
+    wide = FilterSettings(
+        clearance=frozenset({"none", "public", "shared", "local-private"}), now=NOW
+    )
+    filtered = filter_resolved(payload, wide, off_host=True)
+    assert filtered["documents"] == []
+    assert filtered["output_meta"]["filtered_privacy"] == 1
+
+
+@pytest.mark.parametrize("qmd_mode", ["0", "1"])
+@pytest.mark.parametrize(
+    ("meta_privacy", "include_key"),
+    [("", True), (None, True), (None, False)],
+    ids=["meta-empty", "meta-null", "meta-absent"],
+)
+def test_b1_control_empty_or_absent_meta_privacy_remains_admitted_off_host(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    qmd_mode: str,
+    meta_privacy: Any,
+    include_key: bool,
+) -> None:
+    monkeypatch.setenv("MEMFW_CATALOG_ADMIT_QMD", qmd_mode)
+    root, meta = _build_single_meta_vault(
+        tmp_path,
+        doc_privacy="public",
+        meta_privacy=meta_privacy,
+        include_meta_privacy=include_key,
+    )
+
+    exported = export_projection(
+        root,
+        tmp_path / "out",
+        lifecycle_source=meta,
+        now=NOW,
+        off_host=True,
+    )
+    _assert_projection_accounting(exported)
+    assert exported["counts"]["projected"] == 1
+    assert exported["counts"]["skipped"]["privacy"] == 0
+    manifest = json.loads(Path(exported["manifest_path"]).read_text(encoding="utf-8"))
+    for doc_entry in manifest["documents"]:
+        for internal_key in ("admission_tags", "admission_privacy", "admission_sensitivity"):
+            assert internal_key not in doc_entry
+            assert internal_key not in doc_entry["meta"]
+
+    payload = resolve(root, ["b1-doc"], lifecycle_source=meta)
+    clearance = frozenset({"public"}) if qmd_mode == "1" else frozenset({"none"})
+    filtered = filter_resolved(payload, FilterSettings(clearance=clearance, now=NOW), off_host=True)
+    assert [doc["id"] for doc in filtered["documents"]] == ["b1-doc"]
+    for doc in filtered["documents"]:
+        assert "admission_tags" not in doc
+        assert "admission_privacy" not in doc
+        assert "admission_sensitivity" not in doc
+
+
+def test_b1_qmd0_off_host_false_preserves_legacy_default_and_honors_explicit_skip_privacy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("MEMFW_CATALOG_ADMIT_QMD", "0")
+    root, meta = _build_single_meta_vault(tmp_path, doc_privacy="public", meta_privacy="   ")
+
+    # Default QMD=0 off_host=False (skip_privacy=()) keeps legacy compatibility.
+    default_res = export_projection(
+        root, tmp_path / "out-default", lifecycle_source=meta, now=NOW, off_host=False
+    )
+    assert default_res["counts"]["projected"] == 1
+    assert "privacy" not in default_res["counts"]["skipped"]
+    manifest = json.loads(Path(default_res["manifest_path"]).read_text(encoding="utf-8"))
+    assert manifest["documents"][0]["meta"]["privacy_class"] == "none"
+
+    # Explicit skip_privacy=("local-private", "unknown") under QMD=0 skips blank meta privacy.
+    explicit_res = export_projection(
+        root,
+        tmp_path / "out-explicit",
+        policy=ProjectionPolicy(skip_privacy=("local-private", "unknown")),
+        lifecycle_source=meta,
+        now=NOW,
+        off_host=False,
+    )
+    _assert_projection_accounting(explicit_res)
+    assert explicit_res["counts"]["projected"] == 0
+    assert explicit_res["counts"]["skipped"]["privacy"] == 1
+
+
+def test_b1_qmd1_manual_record_without_admission_tags_still_blocks_blank_privacy_raw(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("MEMFW_CATALOG_ADMIT_QMD", "1")
+    manual_record: dict[str, Any] = {
+        "id": "manual-b1",
+        "join_status": "ok",
+        "is_stub": False,
+        "tier": "hot",
+        "privacy_class": "none",
+        "privacy_raw": "   ",
+        "tenant": "",
+        "lifecycle": "active",
+        "valid_to": None,
+        "valid_until": None,
+        "superseded_by": None,
+        "status": "unconfirmed",
+        "layer": "current",
+        "epistemic": None,
+        "causal": None,
+    }
+    assert filter_decision(
+        manual_record,
+        FilterSettings(clearance=frozenset({"public", "shared", "local-private"}), now=NOW),
+        tombstones={},
+        off_host=True,
+    ) == ("filtered_privacy", [])

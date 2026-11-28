@@ -854,8 +854,9 @@ def _merge_legacy_privacy(
     raw_class: Any,
     doc_privacy: Any,
     doc_sensitivity: Any,
+    meta_privacy_raw: Any = None,
 ) -> str | None:
-    """Merge a legacy ``privacy_class`` with document privacy/sensitivity (fail closed)."""
+    """Merge a legacy ``privacy_class`` with meta/document privacy & sensitivity (fail closed)."""
 
     effective: str | None
     if raw_class is None:
@@ -866,6 +867,7 @@ def _merge_legacy_privacy(
         effective = "unknown"
 
     for level in (
+        _document_privacy_class(meta_privacy_raw),
         _document_privacy_class(doc_privacy),
         _document_sensitivity_class(doc_sensitivity),
     ):
@@ -1148,8 +1150,11 @@ def _catalog_object_record(
         )
         if privacy == classify_privacy(raw, tag_class=vault_class)[0]:
             privacy = _field_for_contract(raw)
+    meta_privacy_class = _document_privacy_class(record.get("privacy_raw"))
     extra_levels = [
-        level for level in (doc_privacy_class, doc_sensitivity_class) if level is not None
+        level
+        for level in (meta_privacy_class, doc_privacy_class, doc_sensitivity_class)
+        if level is not None
     ]
     if extra_levels:
         candidates: list[str] = []
@@ -1283,6 +1288,7 @@ def _legacy_skip_reason(
         record.get("privacy_class"),
         getattr(document, "privacy", None),
         getattr(document, "top_level_sensitivity", None),
+        record.get("privacy_raw"),
     )
     if effective_class in policy.skip_privacy:
         return "privacy"
@@ -1971,6 +1977,7 @@ def _legacy_filter_decision(
         record.get("privacy_class"),
         record.get("admission_privacy"),
         record.get("admission_sensitivity"),
+        record.get("privacy_raw"),
     )
     if (
         not isinstance(privacy, str)
@@ -2013,7 +2020,12 @@ def _legacy_filter_decision(
     return None, labels
 
 
-def filter_resolved(payload: Mapping[str, Any], settings: FilterSettings) -> dict[str, Any]:
+def filter_resolved(
+    payload: Mapping[str, Any],
+    settings: FilterSettings,
+    *,
+    off_host: bool = False,
+) -> dict[str, Any]:
     """Apply §5.4 to a :func:`resolve` payload; fail closed when the source is not ok."""
 
     counts = dict.fromkeys(FILTER_COUNTERS, 0)
@@ -2049,7 +2061,12 @@ def filter_resolved(payload: Mapping[str, Any], settings: FilterSettings) -> dic
 
     kept: list[dict[str, Any]] = []
     for record in payload.get("documents") or []:
-        counter, labels = filter_decision(record, settings, tombstones=tombstones)
+        if off_host:
+            counter, labels = filter_decision(
+                record, settings, tombstones=tombstones, off_host=True
+            )
+        else:
+            counter, labels = filter_decision(record, settings, tombstones=tombstones)
         if counter is not None:
             counts[counter] += 1
             continue
