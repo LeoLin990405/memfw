@@ -113,17 +113,28 @@ def _legacy__strictest_privacy(values: Sequence[str]) -> str | None:
     ``privacy:local-private`` is ``local-private``, and ``public`` next to
     ``shared`` is ``shared``. The class of a tag is literal and is decided
     before this function sees the value.
+
+    A non-empty whitespace-only value is ``unknown`` (catalog-v1 §4,
+    070-N46). ``classify_privacy`` strips first and would call that ``none``,
+    so the blank is ranked before that fold. The stored token is ``unknown``,
+    which fails closed; the zero-length string is still the legacy public
+    spelling and stays the weakest.
     """
 
     if not values:
         return None
 
     def rank(value: str) -> tuple[int, int]:
+        if isinstance(value, str) and bool(value) and not value.strip():
+            return (_PRIVACY_RANK["unknown"], 0)
         folded = classify_privacy(value)
         shared = 1 if str(value).strip().lower() in _SHARED_TOKENS else 0
         return (_PRIVACY_RANK[folded], shared)
 
-    return max(values, key=rank)
+    winner = max(values, key=rank)
+    if isinstance(winner, str) and bool(winner) and not winner.strip():
+        return "unknown"
+    return winner
 
 _strictest_privacy = _legacy__strictest_privacy
 
@@ -161,8 +172,10 @@ def meta_from_document(document: MemoryDocument) -> MemoryMeta:
     ``public`` adds nothing. Anything else is ``unknown``. A hand-added
     top-level ``sensitivity`` key is folded in afterwards
     (:func:`memfw.ports.privacy.sensitivity_key_levels`): ``unknown`` forces
-    this class to ``unknown``, and ``local-private`` promotes a ``none``
-    class. ``public`` and ``shared`` do not.
+    this class to ``unknown``, ``local-private`` promotes a ``none`` class,
+    and ``shared`` (including a ``fleet`` spelling already normalised to
+    ``shared``) joins ``_strictest_privacy``. ``public`` does not. An empty
+    or whitespace-only sensitivity value adds nothing.
     """
 
     privacy_values: list[str] = []
@@ -244,6 +257,12 @@ def meta_from_document(document: MemoryDocument) -> MemoryMeta:
     ):
         declared = "shared"
     key_levels = sensitivity_key_levels(document.top_level_sensitivity)
+    if "shared" in key_levels:
+        candidates: list[str] = []
+        if declared is not None:
+            candidates.append(declared)
+        candidates.append("shared")
+        declared = _strictest_privacy(candidates)
     if "unknown" in key_levels:
         tag_class = "unknown"
     elif "local-private" in key_levels and tag_class == "none":
