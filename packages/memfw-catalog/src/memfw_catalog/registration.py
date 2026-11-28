@@ -142,6 +142,14 @@ def _authority_heads(connection: sqlite3.Connection) -> frozenset[str]:
         _AUTHORITY_META_KEYS,
     ).fetchall()
     values = {str(key): str(value) for key, value in rows}
+    accepted: set[str] = set()
+    # The catalogue-level inventory head is the rebuild identity (catalog-store-v1 §4).
+    # Registration must accept it even when memory_meta_items_sha256 is present:
+    # recomputing from mem: content_hash rows alone cannot reconstruct the builder's
+    # L0 file snapshot (full refs, notes, sidecars, candidates, …).
+    inventory = values.get("authority_head")
+    if inventory:
+        accepted.add(inventory)
     meta_items_sha256 = values.get("memory_meta_items_sha256")
     if meta_items_sha256:
         files = [
@@ -150,15 +158,9 @@ def _authority_heads(connection: sqlite3.Connection) -> frozenset[str]:
                 "SELECT ref, content_hash FROM objects WHERE ref LIKE 'mem:%'"
             )
         ]
-        return frozenset(
-            {
-                authority_content_head_from_hashes(files, meta_items_sha256),
-                authority_content_head_from_hashes(files, "unavailable"),
-            }
-        )
-    legacy = values.get("authority_head")
-    return frozenset({legacy}) if legacy else frozenset()
-
+        accepted.add(authority_content_head_from_hashes(files, meta_items_sha256))
+        accepted.add(authority_content_head_from_hashes(files, "unavailable"))
+    return frozenset(accepted)
 
 def _validate_authority(connection: sqlite3.Connection, authority_head: str) -> None:
     if authority_head not in _authority_heads(connection):
