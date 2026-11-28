@@ -8,11 +8,12 @@ Normative sources (the only ones used to write these tests):
   §7 (``manifest.json`` / ``summary.json`` / ``items.jsonl`` schemas and no
   question text leakage), §8 (CLI exit codes, stderr = reason code only).
 
-Black box: only the public CLI (``python -m eval.tool run``), its contract
-output files (``manifest.json``, ``summary.json``, ``items.jsonl``), and
-observing the query string handed to ``memfw.recall.kernel.RecallKernel.search``
-(named in ``eval-tool-v1.md`` §2) are used.  No internal ``eval.tool.*`` helpers
-or constants are imported or asserted.  All banks are fabricated.
+Black box: the tests use only the public CLI (``python -m eval.tool run``) and
+its contract output files (``manifest.json``, ``summary.json``,
+``items.jsonl``).  A1r2-I1 forbids loading source files and replacing internal
+components, so the shape of the string handed to ``RecallKernel.search`` is
+observed through its contract-defined retrieval effect on fabricated banks
+instead of monkeypatching the kernel.  All banks are fabricated.
 """
 
 from __future__ import annotations
@@ -21,7 +22,6 @@ import json
 import re
 import shutil
 import subprocess
-import sys
 from pathlib import Path
 from typing import Any
 
@@ -34,10 +34,11 @@ import pytest
 # "stderr is only a reason code" check about jieba instead of the tool.
 QUIET = {"PYTHONWARNINGS": "ignore"}
 
-# Question texts handed to the kernel in the "default arm" scenario.  The
-# `?` and unbalanced-quote cases may make the memory channel unavailable on
-# this base (FTS punctuation limitation); the tests only look at the string
-# handed to the kernel, not at the hits.
+# Question texts that must survive the CLI untouched in the "default arm"
+# scenario.  The `?` and unbalanced-quote cases may make the memory channel
+# unavailable on this base (FTS punctuation limitation); these cases assert
+# acceptance, manifest recording and equality with explicit ``raw`` rather
+# than specific hits.
 RAW_TEXTS = [
     "copper kettle amber tea",
     "Copper KETTLE Amber tea",
@@ -47,33 +48,6 @@ RAW_TEXTS = [
     'the "kettle amber tea',
     "What does the copper kettle do now?",
 ]
-
-CAPTURE_CLI_CODE = """\
-import json
-import runpy
-import sys
-from pathlib import Path
-
-import memfw.recall.kernel as rk
-
-seen = []
-orig = rk.RecallKernel.search
-
-
-def _wrapped(self, query, boundary, *a, **k):
-    seen.append(query)
-    return orig(self, query, boundary, *a, **k)
-
-
-rk.RecallKernel.search = _wrapped
-trace_path = Path(__TRACE_PATH__)
-trace_path.write_text("[]", encoding="utf-8")
-sys.argv = __ARGV__
-try:
-    runpy.run_module("eval.tool", run_name="__main__", alter_sys=True)
-finally:
-    trace_path.write_text(json.dumps(seen, ensure_ascii=False), encoding="utf-8")
-"""
 
 LEGACY_BASES = {
     "mem-fill": {
@@ -172,18 +146,6 @@ def _bank(root: Path) -> dict[str, Any]:
     return b
 
 
-def _single_q_bank(root: Path, qid: str, text: str) -> dict[str, Any]:
-    """Single dev-question fabricated bank for clean per-question observation."""
-    assert sb.split_of(qid) == "dev"
-    q = sb.question(qid, "ordinary", text, gt_memory=["mem:copper-kettle-now-1"])
-    memories = {
-        "mem:copper-kettle-now-1": "The copper kettle brews amber tea on the north balcony.",
-        "mem:tea-room-cjk": "铜壶 在 北 阳台 泡 琥珀茶 。",
-    }
-    sb.write_bank(root, [q], memories=memories)
-    return {"root": root, "questions": [q]}
-
-
 def _prepare_cli_args(
     bank: Path, arms: list[dict[str, Any]], out: Path, split: str
 ) -> list[str]:
@@ -223,33 +185,21 @@ def _cli(
     return sb.run_module_at(tree, "eval.tool", args, home=tmp_path, extra_env=QUIET)
 
 
-def _cli_capture(
-    tmp_path: Path,
-    bank: Path,
-    arms: list[dict[str, Any]],
-    out: Path,
-    *,
-    split: str = "dev",
-    tree: Path | None = None,
-) -> tuple[subprocess.CompletedProcess[str], list[str]]:
-    args = _prepare_cli_args(bank, arms, out, split)
-    trace_path = out.parent / f"{out.name}-queries.json"
-    code = CAPTURE_CLI_CODE.replace("__TRACE_PATH__", repr(str(trace_path))).replace(
-        "__ARGV__", repr(["eval.tool", *args])
-    )
-    if tree is None:
-        proc = subprocess.run(
-            [sys.executable, "-c", code],
-            cwd=str(sb.REPO),
-            env=sb.clean_env(tmp_path, QUIET),
-            capture_output=True,
-            text=True,
-            timeout=300,
-        )
-    else:
-        proc = sb.run_python_at(tree, code, home=tmp_path)
-    seen = json.loads(trace_path.read_text(encoding="utf-8")) if trace_path.exists() else []
-    return proc, seen
+def _memory_hits(out: Path) -> dict[str, float]:
+    """Per-arm memory ``hit_at_10`` read from the public summary.json."""
+    summary = json.loads((out / "summary.json").read_text(encoding="utf-8"))
+    return {
+        name: arm["by_source"]["memory"]["hit_at_10"]
+        for name, arm in summary["arms"].items()
+    }
+
+
+def _items_by_arm(out: Path) -> dict[str, list[dict[str, Any]]]:
+    """items.jsonl rows grouped by arm (the §7 allowlist is checked elsewhere)."""
+    grouped: dict[str, list[dict[str, Any]]] = {}
+    for row in sb.read_jsonl(out / "items.jsonl"):
+        grouped.setdefault(row["arm"], []).append(row)
+    return grouped
 
 
 def _assert_manifest_and_summary_shapes(
@@ -279,92 +229,162 @@ def prev_tree(tmp_path_factory: pytest.TempPathFactory) -> Path:
 
 
 # --------------------------------------------------------------------------
-# Scenario: default arm passes the question text
+# Scenario: shape semantics observed through the public CLI
 # --------------------------------------------------------------------------
 
+# ``raw`` leaves the question text alone, so a kernel FTS ``OR`` operator is
+# seen.  ``quoted_and_tokens`` quotes every token (including ``OR``) and joins
+# them with implicit AND, so the literal token ``OR`` becomes required and the
+# memory below (which has no ``OR`` term) misses.
+OR_QUERY = "kettle OR amber"
+OR_MEMORY = "kettle amber note"
+# With two tokens and a memory that only contains the first, implicit-AND
+# shapes miss and the tool-side ``or_tokens`` shape hits.
+OR_TOKENS_QUERY = "alpha beta"
+OR_TOKENS_MEMORY = "alpha only record"
 
-def test_default_arm_passes_question_text_ordinary_0001(tmp_path: Path) -> None:
-    """eval-tool-v1 §2 & §7: arm without ``query_shape`` runs ``ordinary-0001``
-    via public CLI; the string handed to ``RecallKernel.search`` equals the
-    question text, ``manifest.json`` records ``raw``, and ``summary.json``
-    omits ``query_shape``."""
-    text = "copper kettle amber tea"
-    b = _single_q_bank(tmp_path / "bank", "ordinary-0001", text)
+
+def _single_text_bank(
+    root: Path, text: str, memory_id: str, memory_text: str
+) -> dict[str, Any]:
+    qid = sb.pick_ids("ordinary", 1, "dev")[0]
+    q = sb.question(qid, "ordinary", text, gt_memory=[memory_id])
+    sb.write_bank(root, [q], memories={memory_id: memory_text})
+    return {"root": root, "questions": [q]}
+
+
+def _shape_pair_bank(root: Path) -> dict[str, Any]:
+    """Two dev questions: one sees the raw OR operator, one needs tool-side OR."""
+    ids = sb.pick_ids("ordinary", 2, "dev")
+    q1 = sb.question(ids[0], "ordinary", OR_QUERY, gt_memory=["mem:or-operand"])
+    q2 = sb.question(ids[1], "ordinary", OR_TOKENS_QUERY, gt_memory=["mem:alpha"])
+    memories = {"mem:or-operand": OR_MEMORY, "mem:alpha": OR_TOKENS_MEMORY}
+    sb.write_bank(root, [q1, q2], memories=memories)
+    return {"root": root, "questions": [q1, q2]}
+
+
+def test_default_arm_uses_raw_question_text(tmp_path: Path) -> None:
+    """eval-tool-v1 §2 & §7: without ``query_shape`` the CLI hands the question
+    text through unchanged (visible as the kernel honouring its ``OR``),
+    records ``raw`` in manifest.json and omits ``query_shape`` from summary."""
+    b = _single_text_bank(tmp_path / "bank", OR_QUERY, "mem:or-operand", OR_MEMORY)
     out = tmp_path / "out"
-    r, seen = _cli_capture(tmp_path, b["root"], [_arm("plain")], out)
+    r = _cli(tmp_path, b["root"], [_arm("plain")], out)
     assert r.returncode == 0, f"rc={r.returncode} stderr={r.stderr[-400:]!r}"
-    assert seen, "RecallKernel.search was never called for ordinary-0001"
-    assert all(s == text for s in seen), f"question={text!r} kernel saw={seen!r}"
+    assert _memory_hits(out) == {"plain": 1.0}, (out / "summary.json").read_text()
     _, summary = _assert_manifest_and_summary_shapes(out, {"plain": "raw"})
     assert json.loads(r.stdout) == summary, f"stdout is not summary.json: {r.stdout[:300]!r}"
 
 
 @pytest.mark.parametrize("channels", ["memory", "all"])
 @pytest.mark.parametrize("text", RAW_TEXTS, ids=lambda t: re.sub(r"\W+", "_", t)[:24] or "cjk")
-def test_default_arm_hands_text_unchanged(tmp_path: Path, text: str, channels: str) -> None:
-    """eval-tool-v1 §2: for every text form (mixed case, extra spaces, CJK,
-    quote characters, ``?``) each string handed to ``RecallKernel.search``
-    equals the question text with multihop off, and manifest records ``raw``."""
-    b = _single_q_bank(tmp_path / "bank", "ordinary-0001", text)
+def test_default_arm_accepts_text_forms_and_matches_explicit_raw(
+    tmp_path: Path, text: str, channels: str
+) -> None:
+    """eval-tool-v1 §2: every text form (mixed case, extra spaces, CJK, quote
+    characters, ``?``) runs through the CLI; omitting ``query_shape`` equals
+    explicit ``raw`` in items.jsonl and records ``raw`` in manifest.json."""
+    b = _single_text_bank(
+        tmp_path / "bank", text, "mem:copper-kettle-now-1",
+        "The copper kettle brews amber tea on the north balcony.",
+    )
     arm = _arm("plain") if channels == "memory" else _arm("plain", bm25s=True, qdrant=True)
-    out = tmp_path / "out"
-    r, seen = _cli_capture(tmp_path, b["root"], [arm], out)
+    default_out = tmp_path / "default"
+    r = _cli(tmp_path, b["root"], [arm], default_out)
     assert r.returncode == 0, f"rc={r.returncode} stderr={r.stderr[-400:]!r}"
-    assert seen, f"RecallKernel.search never called for {text!r}"
-    assert all(s == text for s in seen), f"question={text!r} kernel saw={seen!r}"
-    _assert_manifest_and_summary_shapes(out, {"plain": "raw"})
+    explicit_out = tmp_path / "explicit"
+    r2 = _cli(tmp_path, b["root"], [dict(arm, query_shape="raw")], explicit_out)
+    assert r2.returncode == 0, f"rc={r2.returncode} stderr={r2.stderr[-400:]!r}"
+    assert (default_out / "items.jsonl").read_bytes() == (
+        explicit_out / "items.jsonl"
+    ).read_bytes(), f"items differ for {text!r}"
+    _assert_manifest_and_summary_shapes(default_out, {"plain": "raw"})
 
 
-def test_default_arm_multihop_on_still_hands_question_text(tmp_path: Path) -> None:
-    """eval-tool-v1 §2: with multihop enabled and ``query_shape`` omitted, the
-    question text itself still reaches ``RecallKernel.search`` unchanged and
-    manifest records ``raw``."""
+def test_default_arm_multihop_on_still_uses_raw_text(tmp_path: Path) -> None:
+    """eval-tool-v1 §2: with multihop enabled and ``query_shape`` omitted the
+    run is indistinguishable (items.jsonl) from explicit ``raw``, and manifest
+    records ``raw``."""
     b = _bank(tmp_path / "bank")
     alias_dev = [q for q in b["questions"] if q["id"] in b["dev_ids"] and q["category"] == "alias"]
     assert alias_dev
-    out = tmp_path / "out"
-    r, seen = _cli_capture(tmp_path, b["root"], [_arm("mh", multihop=True)], out)
+    default_out = tmp_path / "default"
+    r = _cli(tmp_path, b["root"], [_arm("mh", multihop=True)], default_out)
     assert r.returncode == 0, f"rc={r.returncode} stderr={r.stderr[-400:]!r}"
-    missing = [q["query"] for q in alias_dev if q["query"] not in seen]
-    assert not missing, f"missing alias queries {missing!r} in kernel saw={seen!r}"
-    _assert_manifest_and_summary_shapes(out, {"mh": "raw"})
+    explicit_out = tmp_path / "explicit"
+    r2 = _cli(
+        tmp_path, b["root"], [_arm("mh", multihop=True, query_shape="raw")], explicit_out
+    )
+    assert r2.returncode == 0, f"rc={r2.returncode} stderr={r2.stderr[-400:]!r}"
+    assert (default_out / "items.jsonl").read_bytes() == (
+        explicit_out / "items.jsonl"
+    ).read_bytes()
+    _assert_manifest_and_summary_shapes(default_out, {"mh": "raw"})
 
 
 # --------------------------------------------------------------------------
-# Scenario: legacy shape is reproducible
+# Scenario: each shape's documented transformation is observable
 # --------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("base", list(LEGACY_BASES), ids=list(LEGACY_BASES))
-def test_legacy_shape_kernel_query_matches_previous_tool(
-    tmp_path: Path, prev_tree: Path, base: str
-) -> None:
-    """eval-tool-v1 §2: via CLI, the query strings handed to
-    ``RecallKernel.search`` by ``quoted_and_tokens`` equal what the previous
-    tool version handed the kernel (arm without ``query_shape``)."""
-    b = _bank(tmp_path / "bank")
-    old_arm = dict(_arm(base), **LEGACY_BASES[base])
-    new_arm = dict(old_arm, query_shape="quoted_and_tokens")
-    r_old, old_seen = _cli_capture(
-        tmp_path, b["root"], [old_arm], tmp_path / "old", tree=prev_tree
+def test_raw_keeps_or_operator_while_quoted_and_tokens_quotes_it(tmp_path: Path) -> None:
+    """eval-tool-v1 §2: ``raw`` hands the question through unchanged (kernel
+    sees ``OR``); ``quoted_and_tokens`` quotes every token and uses implicit
+    AND, so the literal ``OR`` term is required and the memory misses."""
+    b = _single_text_bank(tmp_path / "bank", OR_QUERY, "mem:or-operand", OR_MEMORY)
+    out = tmp_path / "out"
+    arms = [_arm("raw"), _arm("quoted", query_shape="quoted_and_tokens")]
+    r = _cli(tmp_path, b["root"], arms, out)
+    assert r.returncode == 0, f"rc={r.returncode} stderr={r.stderr[-400:]!r}"
+    assert _memory_hits(out) == {"raw": 1.0, "quoted": 0.0}, (
+        (out / "summary.json").read_text()
     )
-    r_new, new_seen = _cli_capture(tmp_path, b["root"], [new_arm], tmp_path / "new")
-    assert r_old.returncode == 0, (
-        f"previous tool rc={r_old.returncode} stderr={r_old.stderr[-400:]!r}"
+    _assert_manifest_and_summary_shapes(
+        out, {"raw": "raw", "quoted": "quoted_and_tokens"}
     )
-    assert r_new.returncode == 0, f"tip rc={r_new.returncode} stderr={r_new.stderr[-400:]!r}"
-    assert old_seen == new_seen, (
-        f"kernel query lists differ for {base}: old={old_seen[:6]!r} new={new_seen[:6]!r}"
+
+
+def test_or_tokens_matches_when_only_one_token_is_present(tmp_path: Path) -> None:
+    """eval-tool-v1 §2: ``or_tokens`` is the tool-side OR, so a two-token query
+    hits a memory that contains only one token; both implicit-AND shapes miss."""
+    b = _single_text_bank(tmp_path / "bank", OR_TOKENS_QUERY, "mem:alpha", OR_TOKENS_MEMORY)
+    out = tmp_path / "out"
+    arms = [
+        _arm("raw"),
+        _arm("quoted", query_shape="quoted_and_tokens"),
+        _arm("ors", query_shape="or_tokens"),
+    ]
+    r = _cli(tmp_path, b["root"], arms, out)
+    assert r.returncode == 0, f"rc={r.returncode} stderr={r.stderr[-400:]!r}"
+    assert _memory_hits(out) == {"raw": 0.0, "quoted": 0.0, "ors": 1.0}, (
+        (out / "summary.json").read_text()
     )
-    quoted = re.compile(r'^"[^"]+"( "[^"]+")*$')
-    assert old_seen and all(quoted.match(s) for s in old_seen), (
-        f"previous-version kernel strings: {old_seen[:6]!r}"
+    _assert_manifest_and_summary_shapes(
+        out, {"raw": "raw", "quoted": "quoted_and_tokens", "ors": "or_tokens"}
     )
-    dev_texts = {q["query"] for q in b["questions"] if q["id"] in b["dev_ids"]}
-    assert any(s not in dev_texts for s in old_seen), (
-        f"previous version never changed the text -- check is vacuous: {old_seen[:6]!r}"
-    )
-    _assert_manifest_and_summary_shapes(tmp_path / "new", {base: "quoted_and_tokens"})
+
+
+def test_quoted_and_tokens_alone_requires_the_literal_or_token(tmp_path: Path) -> None:
+    """eval-tool-v1 §2: a single ``quoted_and_tokens`` arm quotes every token
+    and joins with implicit AND, so the memory without the literal ``OR``
+    token misses (while the paired raw run hits)."""
+    b = _single_text_bank(tmp_path / "bank", OR_QUERY, "mem:or-operand", OR_MEMORY)
+    out = tmp_path / "out"
+    r = _cli(tmp_path, b["root"], [_arm("quoted", query_shape="quoted_and_tokens")], out)
+    assert r.returncode == 0, f"rc={r.returncode} stderr={r.stderr[-400:]!r}"
+    assert _memory_hits(out) == {"quoted": 0.0}, (out / "summary.json").read_text()
+    _assert_manifest_and_summary_shapes(out, {"quoted": "quoted_and_tokens"})
+
+
+def test_or_tokens_alone_matches_a_single_token_memory(tmp_path: Path) -> None:
+    """eval-tool-v1 §2: a single ``or_tokens`` arm is the tool-side OR, so a
+    two-token query hits the memory that only contains the first token."""
+    b = _single_text_bank(tmp_path / "bank", OR_TOKENS_QUERY, "mem:alpha", OR_TOKENS_MEMORY)
+    out = tmp_path / "out"
+    r = _cli(tmp_path, b["root"], [_arm("ors", query_shape="or_tokens")], out)
+    assert r.returncode == 0, f"rc={r.returncode} stderr={r.stderr[-400:]!r}"
+    assert _memory_hits(out) == {"ors": 1.0}, (out / "summary.json").read_text()
+    _assert_manifest_and_summary_shapes(out, {"ors": "or_tokens"})
 
 
 def test_legacy_shape_cli_items_equal_previous_tool(tmp_path: Path, prev_tree: Path) -> None:
@@ -470,57 +490,55 @@ def test_explicit_raw_equals_missing_except_timing(tmp_path: Path) -> None:
     "value", [v for _, v in INVALID_SHAPES], ids=[n for n, _ in INVALID_SHAPES]
 )
 def test_cli_rejects_invalid_query_shape(tmp_path: Path, value: Any) -> None:
-    """eval-tool-v1 §2 & §8: invalid ``query_shape`` rejects via CLI with
-    exit 2, stderr ``invalid_query_shape``, zero ``RecallKernel.search``
-    calls (even when an earlier arm is valid), and no question text leaked."""
+    """eval-tool-v1 §2 & §8: invalid ``query_shape`` rejects via CLI with exit 2
+    and stderr exactly ``invalid_query_shape`` even when an earlier arm is
+    valid; the run produces no result artifacts and leaks no question text."""
     b = _bank(tmp_path / "bank")
-    r, seen = _cli_capture(
-        tmp_path, b["root"], [_arm("good"), _arm("bad", query_shape=value)], tmp_path / "out"
-    )
+    out = tmp_path / "out"
+    r = _cli(tmp_path, b["root"], [_arm("good"), _arm("bad", query_shape=value)], out)
     assert r.returncode == 2, (
         f"rc={r.returncode} stderr={r.stderr[-400:]!r} stdout={r.stdout[:200]!r}"
     )
     assert r.stderr.strip() == "invalid_query_shape", f"stderr={r.stderr!r}"
-    assert seen == [], f"RecallKernel.search must not be called on rejection; saw {seen!r}"
+    assert r.stdout.strip() == "", f"rejection must not print a summary: {r.stdout[:200]!r}"
+    produced = [name for name in ("manifest.json", "summary.json", "items.jsonl")
+                if (out / name).exists()]
+    assert produced == [], f"rejection produced result artifacts: {produced!r}"
     leaked = _no_question_text(r.stderr + r.stdout, b["questions"])
     assert not leaked, f"question text leaked: {leaked!r}"
 
 
 def test_mixed_arms_each_use_and_record_their_own_shape(tmp_path: Path) -> None:
-    """eval-tool-v1 §2 & §7: ``raw``, ``quoted_and_tokens``, and ``or_tokens``
-    arms in one CLI run hand ``RecallKernel.search`` the exact same query
-    strings each hands alone, record their own shape in ``manifest.json``,
-    and omit ``query_shape`` from ``summary.json``."""
-    b = _bank(tmp_path / "bank")
+    """eval-tool-v1 §2, §3 & §7: one CLI run with ``raw``,
+    ``quoted_and_tokens`` and ``or_tokens`` arms produces the hit pattern each
+    shape implies -- raw honours the literal ``OR`` (1/2), quoted requires the
+    literal ``OR`` term (0/2), or_tokens matches either token (2/2) -- and each
+    arm's rows equal its single-arm run.  This ties every result to its own arm
+    (the §3 rotation rule) rather than to a shared sorted query list."""
+    b = _shape_pair_bank(tmp_path / "bank")
     raw_arm = _arm("plain")
     q_arm = _arm("legacy", query_shape="quoted_and_tokens")
     or_arm = _arm("ors", query_shape="or_tokens")
-    alone: dict[str, list[str]] = {}
-    for arm in (raw_arm, q_arm, or_arm):
-        r_single, seen_single = _cli_capture(
-            tmp_path, b["root"], [arm], tmp_path / f"out-{arm['name']}"
+    arms = [raw_arm, q_arm, or_arm]
+    alone: dict[str, list[dict[str, Any]]] = {}
+    for one in arms:
+        one_out = tmp_path / f"out-{one['name']}"
+        r_one = _cli(tmp_path, b["root"], [one], one_out)
+        assert r_one.returncode == 0, (
+            f"{one['name']} rc={r_one.returncode} stderr={r_one.stderr[-400:]!r}"
         )
-        assert r_single.returncode == 0, (
-            f"{arm['name']} rc={r_single.returncode} stderr={r_single.stderr[-400:]!r}"
-        )
-        alone[arm["name"]] = seen_single
+        alone[one["name"]] = sb.read_jsonl(one_out / "items.jsonl")
     mixed_out = tmp_path / "out-mixed"
-    r_mix, seen_mixed = _cli_capture(tmp_path, b["root"], [raw_arm, q_arm, or_arm], mixed_out)
+    r_mix = _cli(tmp_path, b["root"], arms, mixed_out)
     assert r_mix.returncode == 0, f"mixed rc={r_mix.returncode} stderr={r_mix.stderr[-400:]!r}"
-    expected_all = alone["plain"] + alone["legacy"] + alone["ors"]
-    assert sorted(seen_mixed) == sorted(expected_all), (
-        f"mixed kernel strings {sorted(seen_mixed)[:6]!r} != separate {sorted(expected_all)[:6]!r}"
+    assert _memory_hits(mixed_out) == {"plain": 0.5, "legacy": 0.0, "ors": 1.0}, (
+        (mixed_out / "summary.json").read_text()
     )
-    texts = {q["query"] for q in b["questions"] if q["id"] in b["dev_ids"]}
-    assert texts <= set(alone["plain"]), (
-        f"raw arm did not hand every dev question: {sorted(texts - set(alone['plain']))!r}"
-    )
-    assert any(s not in texts for s in alone["legacy"]), (
-        f"quoted arm handed only raw texts: {alone['legacy'][:6]!r}"
-    )
-    assert any(s not in texts for s in alone["ors"]), (
-        f"or_tokens arm handed only raw texts: {alone['ors'][:6]!r}"
-    )
+    mixed_items = _items_by_arm(mixed_out)
+    for one in arms:
+        assert mixed_items[one["name"]] == alone[one["name"]], (
+            f"{one['name']} rows changed in a mixed run"
+        )
     _assert_manifest_and_summary_shapes(
         mixed_out,
         {"plain": "raw", "legacy": "quoted_and_tokens", "ors": "or_tokens"},
@@ -582,17 +600,12 @@ def test_empty_dev_split_behaves_the_same_for_every_shape(tmp_path: Path) -> Non
 
 
 def test_or_tokens_is_accepted_and_recorded_in_manifest_only(tmp_path: Path) -> None:
-    """eval-tool-v1 §2 & §7: ``or_tokens`` is accepted (exit 0), transforms
-    multi-word queries into an OR query for ``RecallKernel.search``, records
+    """eval-tool-v1 §2 & §7: ``or_tokens`` is accepted (exit 0), records
     ``or_tokens`` in ``manifest.json``, and omits ``query_shape`` from
-    ``summary.json``."""
-    raw_query = "copper kettle amber tea"
-    b = _single_q_bank(tmp_path / "bank", "ordinary-0001", raw_query)
+    ``summary.json`` and ``items.jsonl``."""
+    b = _shape_pair_bank(tmp_path / "bank")
     out = tmp_path / "out"
-    r, seen = _cli_capture(tmp_path, b["root"], [_arm("ors", query_shape="or_tokens")], out)
+    r = _cli(tmp_path, b["root"], [_arm("ors", query_shape="or_tokens")], out)
     assert r.returncode == 0, f"rc={r.returncode} stderr={r.stderr[-400:]!r}"
-    assert seen, "RecallKernel.search was never called for or_tokens"
-    assert all(s != raw_query and "OR" in s for s in seen), (
-        f"expected OR-shaped query for {raw_query!r}, kernel saw={seen!r}"
-    )
     _assert_manifest_and_summary_shapes(out, {"ors": "or_tokens"})
+    assert "query_shape" not in (out / "items.jsonl").read_text(encoding="utf-8")

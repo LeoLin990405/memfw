@@ -711,10 +711,21 @@ def test_scenario_disabled_unchanged_vs_previous_tool(
 
     new_files, old_files = sb.file_bytes(out_new), sb.file_bytes(out_old)
     assert sorted(new_files) == sorted(old_files), (sorted(new_files), sorted(old_files))
-    for fname in ("manifest.json", "items.jsonl"):
-        assert new_files[fname] == old_files[fname], (
-            fname + " differs:\n" + _diff(old_files[fname], new_files[fname])
-        )
+    # eval-tool-v1.md §2 (Leo 2026-11-27): query_shape is a recorded arm switch,
+    # default "raw".  PREVIOUS_TOOL predates the field, so the only permitted
+    # manifest difference is that additive key; pin its value and compare the rest.
+    nman = json.loads(new_files["manifest.json"])
+    oman = json.loads(old_files["manifest.json"])
+    for new_arm, old_arm in zip(nman["arms"], oman["arms"], strict=True):
+        assert new_arm["name"] == old_arm["name"], (new_arm, old_arm)
+        assert set(old_arm) - set(new_arm) == set(), (new_arm, old_arm)
+        assert set(new_arm) - set(old_arm) <= {"query_shape"}, (new_arm, old_arm)
+        if "query_shape" in new_arm:
+            assert new_arm.pop("query_shape") == "raw", new_arm
+    assert nman == oman, (nman, oman)
+    assert new_files["items.jsonl"] == old_files["items.jsonl"], (
+        "items.jsonl differs:\n" + _diff(old_files["items.jsonl"], new_files["items.jsonl"])
+    )
     s_new = _strip_additive_080(sb.strip_timing(json.loads(new_files["summary.json"])))
     s_old = _strip_additive_080(sb.strip_timing(json.loads(old_files["summary.json"])))
     assert s_new == s_old, (s_new, s_old)
@@ -1015,9 +1026,6 @@ INVALID_CANDIDATES_CASES = [
     pytest.param("bool_false", False, (), id="bool_false"),
     pytest.param("float_1_0", 1.0, ("1.0",), id="float_1_0"),
     pytest.param("float_2_5", 2.5, ("2.5",), id="float_2_5"),
-    pytest.param("float_inf", math.inf, ("Infinity",), id="float_inf"),
-    pytest.param("float_ninf", -math.inf, ("Infinity",), id="float_ninf"),
-    pytest.param("float_nan", math.nan, ("NaN",), id="float_nan"),
     pytest.param("str_empty", "", (), id="str_empty"),
     pytest.param("str_spaces", "   ", (), id="str_spaces"),
     pytest.param("str_20", "20", ("20",), id="str_20"),
@@ -1048,6 +1056,41 @@ def test_candidates_invalid_rejected_exit_2(tmp_path, stub, label, value, forbid
         f"[{label}] value={value!r}: got={code!r} want='rerank_config_invalid:candidates'"
     )
     assert s.log == [], f"[{label}] expected zero HTTP requests, got {s.log}"
+
+
+NONFINITE_JSON_CASES = [
+    pytest.param("NaN", id="nan"),
+    pytest.param("Infinity", id="pos_inf"),
+    pytest.param("-Infinity", id="neg_inf"),
+]
+
+
+@pytest.mark.parametrize("token", NONFINITE_JSON_CASES)
+def test_nonstandard_json_constant_rejected_config_invalid_json(tmp_path, stub, token):
+    """eval-tool-v1.md §2 (A1r2-I3), §8: the arms file must be strict RFC 8259
+    JSON; ``NaN``/``Infinity``/``-Infinity`` reject the whole file before any
+    field validation -> exit 2, stderr exactly ``config_invalid_json``, zero
+    HTTP requests."""
+    s = stub(jina_by_tag({}))
+    b = empty_bank(tmp_path / "bank")
+    arms = [arm("base", rerank=False), rr_arm("rr", s.url(), candidates="__NONFINITE__")]
+    text = json.dumps(arms)
+    needle = '"__NONFINITE__"'
+    assert needle in text, text
+    arms_path = tmp_path / "arms-nonfinite.json"
+    arms_path.write_text(text.replace(needle, token) + "\n", encoding="utf-8")
+    out = tmp_path / "out"
+    proc = sb.run_module(
+        "eval.tool",
+        [
+            "run", "--bank", str(b["root"]), "--arms", str(arms_path),
+            "--backend", "lexical", "--out", str(out),
+        ],
+        home=tmp_path,
+    )
+    assert proc.returncode == 2, (token, proc.returncode, proc.stderr[-400:])
+    assert proc.stderr.strip() == "config_invalid_json", (token, proc.stderr)
+    assert s.log == [], (token, s.log)
 
 
 VALID_BOUNDARY_CASES = [
@@ -1768,7 +1811,12 @@ def test_cli_items_jsonl_key_whitelist(tmp_path, stub):
     ]
     proc, out = run_cli(tmp_path, b["root"], arms)
     assert proc.returncode == 0, (proc.returncode, proc.stderr[-800:])
-    for r in sb.read_jsonl(out / "items.jsonl"):
+    rows = sb.read_jsonl(out / "items.jsonl")
+    expected_arms = {"base", "ok", "bad", "err", "tei"}
+    assert rows, "items.jsonl is empty"
+    assert {r["arm"] for r in rows} == expected_arms, {r["arm"] for r in rows}
+    assert len(rows) == len(b["dev"]) * len(expected_arms), (len(rows), b["dev"])
+    for r in rows:
         assert set(r.keys()) == CONTRACT_ITEM_KEYS, r
 
 
@@ -1804,11 +1852,14 @@ def test_cli_outputs_counts_manifest_privacy_and_held_out(tmp_path, stub):
 
     items = sb.read_jsonl(out / "items.jsonl")
     dev = set(b["dev"])
+    arms_expected = {"base", "ok", "bad", "err", "slow", "tei"}
+    assert items, "items.jsonl is empty"
     assert {r["id"] for r in items} == dev, {r["id"] for r in items}
+    assert {r["arm"] for r in items} == arms_expected, {r["arm"] for r in items}
+    assert len(items) == len(dev) * len(arms_expected), (len(items), dev, arms_expected)
     for r in items:
-        # Strict exact 7-key whitelist equality is verified in test_cli_items_jsonl_key_whitelist
-        # (xfail on 854d184e due to extra 'rerank' / 'rerank_timeout' keys on enabled arms).
-        assert CONTRACT_ITEM_KEYS <= set(r.keys()), r
+        # §7 applies to every arm, including the timeout arm 'slow'.
+        assert set(r.keys()) == CONTRACT_ITEM_KEYS, r
         assert r["hit_at_10"] in (0, 1, None), r
 
     hits_map = {(r["arm"], r["id"]): r["hit_at_10"] for r in items}

@@ -25,6 +25,7 @@ import random
 import re
 import subprocess
 import sys
+import time
 from fractions import Fraction
 from pathlib import Path
 from typing import Any
@@ -2684,40 +2685,85 @@ def test_cli_bad_recommendation_does_not_consume_ledger(tmp_path, bank_a, kind, 
     )
 
 
-DRIVER = """
-import runpy
-import sys
-from memfw.recall.kernel import RecallKernel
+def test_cli_ledger_row_written_before_scoring(tmp_path):
+    """fusion-tuning-v1.md §7/§8: the CLI appends the ledger row before it
+    scores the held-out questions, so a run that dies mid-scoring still
+    consumes the held-out set.
 
-def boom(*args, **kwargs):
-    raise RuntimeError("boom")
-
-RecallKernel.search = boom
-sys.argv = ["eval.tool.tune", *sys.argv[1:]]
-runpy.run_module("eval.tool.tune", run_name="__main__", alter_sys=True)
-"""
-
-
-def test_cli_ledger_row_written_before_scoring(tmp_path, bank_a):
-    """fusion-tuning-v1.md §7/§8: ledger row appended before scoring; crash still consumes."""
-    _rec_a(bank_a)
-    ledger = tmp_path / "ledger.jsonl"
-    rec_path = bank_a["out"] / "recommendation.json"
-    args = [
-        "accept", "--bank", str(bank_a["info"]["root"]), "--recommendation", str(rec_path),
-        "--ledger", str(ledger), "--out", str(tmp_path / "acc"),
+    Black-box observation: a bank with 800 held-out questions makes scoring
+    take long enough that the ledger row can be seen while the process is
+    still running and no acceptance.json exists yet.  The run is then killed
+    mid-scoring; the row survives and a second accept on the same held-out
+    set is refused with ``held_out_used``.
+    """
+    base = tmp_path / "big-bank"
+    dev = sb.pick_ids("ordinary", 5, "dev")
+    held = sb.pick_ids("heldout", 800, "held-out")
+    questions = [
+        sb.question(qid, "ordinary", "alpha beta", gt_memory=["mem:a"]) for qid in dev + held
     ]
-    proc = subprocess.run(
-        [sys.executable, "-c", DRIVER, *args],
+    bank = sb.write_bank(base, questions, memories={"mem:a": "alpha beta record"})
+    arms = sb.write_arms(
+        tmp_path / "arms.json",
+        [arm("l0-memory", bm25s=False), arm("l4-all", bm25s=False)],
+    )
+    grid = tmp_path / "grid.json"
+    grid.write_text(json.dumps({"weights": [1]}), encoding="utf-8")
+    fit = cli(
+        [
+            "fit", "--bank", bank, "--arms", arms, "--base", "l4-all",
+            "--grid", grid, "--out", tmp_path / "fit",
+        ],
+        tmp_path,
+    )
+    assert_ok(fit)
+    rec_path = tmp_path / "fit" / "recommendation.json"
+    ledger = tmp_path / "ledger.jsonl"
+    out_dir = tmp_path / "acc"
+    proc = subprocess.Popen(
+        [
+            sys.executable, "-m", "eval.tool.tune", "accept",
+            "--bank", str(bank), "--recommendation", str(rec_path),
+            "--ledger", str(ledger), "--out", str(out_dir),
+        ],
         cwd=str(sb.REPO),
         env=sb.clean_env(tmp_path, CLI_ENV),
-        capture_output=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
         text=True,
-        timeout=300,
     )
-    assert_fail(proc, "RuntimeError")
-    assert len(sb.read_jsonl(ledger)) == 1, ledger.read_text() if ledger.exists() else "no ledger"
-    again = _accept(bank_a["info"]["root"], rec_path, ledger, tmp_path / "acc2", tmp_path)
+    try:
+        deadline = time.monotonic() + 120
+        while time.monotonic() < deadline:
+            if ledger.exists() and ledger.stat().st_size > 0:
+                break
+            rc = proc.poll()
+            if rc is not None:
+                _, err = proc.communicate()
+                pytest.fail(
+                    f"accept exited rc={rc} before the ledger row was observable: {err[-400:]!r}"
+                )
+            time.sleep(0.005)
+        else:
+            pytest.fail("no ledger row appeared within 120s")
+        assert proc.poll() is None, "process finished; ledger could not be observed mid-run"
+        assert not (out_dir / "acceptance.json").exists(), (
+            "acceptance.json existed while the ledger row was first observable"
+        )
+        proc.kill()
+        proc.wait(timeout=30)
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=30)
+    assert proc.returncode != 0, "the killed run must not report success"
+    rows = sb.read_jsonl(ledger)
+    assert len(rows) == 1, ledger.read_text(encoding="utf-8")
+    questions_sha256 = json.loads((bank / "manifest.json").read_text(encoding="utf-8"))[
+        "questions_sha256"
+    ]
+    assert rows[0]["questions_sha256"] == questions_sha256, rows[0]
+    again = _accept(bank, rec_path, ledger, tmp_path / "acc2", tmp_path)
     assert_fail(again, "held_out_used")
 
 

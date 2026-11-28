@@ -877,13 +877,41 @@ def test_an_unknown_prefix_hit_changes_no_path(scoring: Any) -> None:
 # ---------------------------------------------------------------------------
 
 
+def _tested_repo_root() -> Path:
+    """The checkout (or ``run_at_ref.sh`` worktree) that holds this suite."""
+    return Path(__file__).resolve().parents[3]
+
+
+def _child_pythonpath() -> str:
+    """Put the ref under test on the child interpreter's path.
+
+    ``pyproject.toml`` has ``pythonpath = ["."]``, so a plain ``pytest`` run
+    from the repository root imports ``eval`` in the *parent*; but it does not
+    export ``PYTHONPATH``.  The scoring command runs from ``tmp_path``, where
+    ``python -m eval.scoring`` cannot see the repository, so the child env has
+    to carry the root (and the source trees) itself.  This only changes the
+    child's environment -- never the process-wide one, and never the
+    implementation.
+    """
+    tree = _tested_repo_root()
+    paths = [str(tree), str(tree / "src")]
+    paths += [str(p) for p in sorted((tree / "packages").glob("*/src"))]
+    paths += [str(p) for p in sorted((tree / "packages" / "adapters").glob("*/src"))]
+    inherited = os.environ.get("PYTHONPATH")
+    if inherited:
+        paths.append(inherited)
+    return os.pathsep.join(paths)
+
+
 def run_scoring_cli(args: list[str], *, cwd: Path) -> subprocess.CompletedProcess[str]:
     """Run ``python -m eval.scoring`` the way a user would.
 
-    The child inherits ``PYTHONPATH``, so it runs the code of the ref under
-    test, exactly like ``run_at_ref.sh`` does.
+    The child gets the ref under test on ``PYTHONPATH`` (see
+    :func:`_child_pythonpath`); its working directory stays ``cwd`` so the
+    test also proves the command works from outside the repository.
     """
     env = dict(os.environ)
+    env["PYTHONPATH"] = _child_pythonpath()
     env["PYTHONDONTWRITEBYTECODE"] = "1"
     return subprocess.run(
         [sys.executable, "-m", "eval.scoring", *args],
