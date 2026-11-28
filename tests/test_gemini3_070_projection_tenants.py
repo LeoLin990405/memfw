@@ -88,7 +88,11 @@ def test_parse_tenants_default_and_explicit_values() -> None:
     assert parse_tenants("fleet,other-team") == frozenset({"fleet", "other-team"})
 
 
-@pytest.mark.parametrize("decide", [filter_decision, _legacy_filter_decision], ids=["catalog", "legacy"])
+@pytest.mark.parametrize(
+    "decide",
+    [filter_decision, _legacy_filter_decision],
+    ids=["catalog", "legacy"],
+)
 @pytest.mark.parametrize("include_retired", [False, True], ids=["active-only", "include-retired"])
 def test_default_filter_admits_only_empty_tenant(
     decide: Any,
@@ -100,7 +104,11 @@ def test_default_filter_admits_only_empty_tenant(
         assert decide(_record(tenant=rejected), settings) == ("filtered_tenant", [])
 
 
-@pytest.mark.parametrize("decide", [filter_decision, _legacy_filter_decision], ids=["catalog", "legacy"])
+@pytest.mark.parametrize(
+    "decide",
+    [filter_decision, _legacy_filter_decision],
+    ids=["catalog", "legacy"],
+)
 def test_explicit_tenant_opt_in_is_preserved(decide: Any) -> None:
     both = FilterSettings(tenants=frozenset({"", "fleet"}), now=NOW)
     assert decide(_record(tenant=""), both)[0] is None

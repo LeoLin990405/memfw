@@ -116,7 +116,7 @@ it.
 | everything in the K1 lint | |
 | `relation_unknown_type` | a concept-file key that is neither a core key nor a concept relation in the table |
 | `relation_dangling` | a memory's `about`/`applies_to` names no concept (checked only when `concepts/` exists), or its `superseded_by` names no memory |
-| `relation_cross_tenant` | a memory's `superseded_by`, `evidence`, `experience.evidence`, `related`, `open_question.conflicts` or `open_question.resolved_by` names a memory of another tenant (a `memory:`/`mem:` prefix is read as the projection reads it). The K3 projection never builds such an edge; other exits apply their own tenant rule (the plain-file projection admits `""` and `fleet` together by default), so lint reports it rather than assuming it is hidden |
+| `relation_cross_tenant` | a memory's `superseded_by`, `evidence`, `experience.evidence`, `related`, `open_question.conflicts` or `open_question.resolved_by` names a memory of another tenant (a `memory:`/`mem:` prefix is read as the projection reads it). The K3 projection never builds such an edge; other exits apply their own tenant rule (the plain-file projection admits `""` by default, and callers may explicitly admit multiple tenants together via `FilterSettings.tenants` / `parse_tenants`), so lint reports it rather than assuming it is hidden |
 
 ## K3: the typed-edge projection
 

@@ -215,7 +215,7 @@ def test_parse_clearance_explicit_list() -> None:
 
 
 def test_parse_tenants_default() -> None:
-    assert parse_tenants(None) == frozenset({"", "fleet"})
+    assert parse_tenants(None) == frozenset({""})
     assert parse_tenants(None) == DEFAULT_TENANTS
 
 

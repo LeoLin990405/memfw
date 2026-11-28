@@ -19,9 +19,10 @@ Review kinds:
   way the edge projection strips it). The edge
   projection (``memfw.edges``, K3) drops such an edge when it is built, and
   its query admits one caller tenant at a time. That is not a promise about
-  every exit: each applies its own tenant rule (the plain-file projection,
-  for one, admits the tenants ``""`` and ``fleet`` together by default), so
-  the edge is reported here rather than assumed to be hidden.
+  every exit: each applies its own tenant rule (the plain-file projection
+  admits ``""`` by default, and callers can opt into multiple tenants
+  together via ``FilterSettings.tenants`` / ``parse_tenants``), so the edge
+  is reported here rather than assumed to be hidden.
 """
 
 from __future__ import annotations

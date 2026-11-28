@@ -111,7 +111,7 @@ PRIVATE_TAG = "sensitivity:private"
 _PRIVACY_NONE_VALUES = frozenset({"", "none", "public", "fleet", "shared"})
 _PRIVACY_STRICTNESS: dict[str, int] = {"none": 0, "local-private": 1, "unknown": 2}
 
-DEFAULT_TENANTS: frozenset[str] = frozenset({"", "fleet"})
+DEFAULT_TENANTS: frozenset[str] = frozenset({""})
 DEFAULT_CLEARANCE: frozenset[str] = frozenset({"none"})
 #: Ranking hints the filter attaches; provisional, tuned by evaluation (§5.4).
 ANCHOR_RANK_BONUS = 0.05
