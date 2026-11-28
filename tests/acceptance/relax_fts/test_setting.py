@@ -431,14 +431,6 @@ def test_empty_env_keeps_explicit(monkeypatch: pytest.MonkeyPatch) -> None:
     assert "doc_strands" in _probe("or")
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "开发尖端 gemini/relax-fts-all-terms @ fa3aefd1 上实测：裸 off 被拒绝、类型和无路径都对，"
-        "但信息仍是固定的 \"recall.fts.term_fallback must be 'off' or 'or'\"，"
-        "没有规范 A219-4 要求补的「值必须是带引号的字符串」；修好后 XPASS 会让本条变红，届时删掉此标记"
-    ),
-)
 def test_bare_off_in_vault_yaml_rejected(tmp_path) -> None:
     """Requirement: FTS term fallback setting
     Scenario: bare off in vault.yaml rejected

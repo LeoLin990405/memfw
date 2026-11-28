@@ -357,14 +357,6 @@ def test_summary_lists_query_shape(
     assert arm.get("query_shape") == expected, f"manifest.json 里该路的 query_shape 应为 {expected!r}，实际 {arm!r}"
 
 
-@pytest.mark.xfail(
-    condition=_TOOL_PRESENT,
-    strict=True,
-    reason=(
-        "工具开发尖端 grok/eval-query-shape @ 67f63709 上实测：summary.json 有 arms.kernel.query_shape='raw'，"
-        "与规范 A219-7「summary.json stays numbers only」不符；工具修好后 XPASS 会让本条变红，届时删掉此标记"
-    ),
-)
 def test_summary_has_no_settings(repo_root: Path, tmp_path_factory: pytest.TempPathFactory) -> None:
     """Supplementary to Requirement: Kernel arm query shape (A219-7:
     "``summary.json`` stays numbers only"): ``query_shape`` does not appear in
