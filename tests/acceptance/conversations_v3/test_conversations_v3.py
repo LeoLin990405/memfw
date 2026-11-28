@@ -237,7 +237,9 @@ def test_s2_registry_holds_sixteen_readers() -> None:
 
 
 def test_s2_registry_agent_names_match_the_contract_table() -> None:
-    """Contract section 2 -- the agent names of the contract table, plus ``typeless`` (typeless-ingest-v1 §1)."""
+    """Contract section 2 -- the agent names of the contract table,
+    plus ``typeless`` (typeless-ingest-v1 §1).
+    """
     sources = require_module("memfw.history.sources")
 
     contract_readers = set(sources.READERS) - INVENTED_AGENTS
