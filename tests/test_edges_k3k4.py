@@ -261,7 +261,8 @@ def test_lint_docstring_no_longer_promises_every_exit_hides_cross_tenant() -> No
 
     doc = relations_lint.__doc__ or ""
     assert "would never be returned" not in doc
-    assert '``""`` and ``fleet``' in doc
+    assert '``""`` by default' in doc
+    assert "FilterSettings.tenants" in doc
 
 
 # --- K3: what the projection holds ------------------------------------------------------

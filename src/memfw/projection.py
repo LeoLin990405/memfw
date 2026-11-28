@@ -1765,7 +1765,14 @@ def _catalog_filter_decision(
             name="projection",
             stage="resolve",
             clearance=settings.clearance,
-            tenants=settings.tenants,
+            # _catalog_object_record coerces a missing/non-string tenant to ""
+            # when no document is attached; fail closed at step 4 (filtered_tenant)
+            # just like _legacy_filter_decision rather than admitting tenant=None.
+            tenants=(
+                settings.tenants
+                if isinstance(admitted_record.get("tenant"), str)
+                else frozenset()
+            ),
             include_retired=settings.include_retired,
             now=settings.now,
             off_host=off_host,
