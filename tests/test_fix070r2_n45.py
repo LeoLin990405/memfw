@@ -114,8 +114,15 @@ def test_whitespace_only_tag_class_is_unknown(tag: str) -> None:
     assert _cls(privacy="public", tags=(tag,)) == "unknown"
 
 
-def test_whitespace_only_sensitivity_field_is_unknown() -> None:
-    assert _cls(privacy="public", sensitivity_class="  ") == "unknown"
+def test_whitespace_only_sensitivity_field_is_absent() -> None:
+    """catalog-v1 §4 Empty sensitivity field: whitespace adds no class.
+
+    The privacy field decides. A whitespace privacy field stays unknown
+    (``test_whitespace_only_field_is_unknown``); this exception is the
+    sensitivity field only.
+    """
+
+    assert _cls(privacy="public", sensitivity_class="  ") == "public"
 
 
 def test_sensitivity_field_and_tags_all_take_part() -> None:
