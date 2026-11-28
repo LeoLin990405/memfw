@@ -35,8 +35,6 @@ from pathlib import Path
 from typing import Any
 
 import yaml
-from yaml.events import AliasEvent
-from yaml.nodes import Node
 
 from memfw.core.errors import MemfwError
 from memfw.core.repository import Repository
@@ -63,8 +61,20 @@ from memfw.storage.candidate_staging import (
     unpublish_candidate,
 )
 
-from .export import FRONTMATTER_RE, RESERVED, OkfValidation, validate_okf_bundle
+from .export import RESERVED, OkfValidation, validate_okf_bundle
+from .profile import (
+    FRONTMATTER_RE,
+    MEMFW_CONCEPT_EXTENSION_KEYS,
+    OKF_STANDARD_KEYS,
+    NoAliasLoader,
+    is_absent,
+    is_valid_date_or_offset_datetime,
+)
 
+#: Namespace prefix for ``okf_import.bundle_key`` provenance identifiers.
+BUNDLE_KEY_PREFIX = "okf:"
+_BUNDLE_KEY_LEGACY_RE = re.compile(r"^[0-9a-f]{16}$")
+_BUNDLE_KEY_CANONICAL_RE = re.compile(r"^okf:([0-9a-f]{8}):([0-9a-f]{8})$")
 #: A concept file may not be larger than a candidate body may be.
 MAX_CONCEPT_BYTES = MAX_CANDIDATE_BYTES
 #: ``manifest.json``, ``index.md`` and ``log.md`` grow with the bundle.
@@ -73,14 +83,10 @@ MAX_NAVIGATION_BYTES = 1024 * 1024
 MAX_BUNDLE_ENTRIES = 10_000
 #: Largest rendered candidate file; frontmatter cannot grow past this.
 MAX_RENDERED_BYTES = 2 * MAX_CANDIDATE_BYTES
-#: OKF frontmatter keys the export writes and the importer maps.
+#: OKF frontmatter keys the export writes and the importer maps (v0.2 + v0.3 profile).
 KNOWN_FIELDS = frozenset(
-    {"type", "title", "description", "resource", "tags", "sources", "generated", "status", "memfw"}
+    set(OKF_STANDARD_KEYS) | set(MEMFW_CONCEPT_EXTENSION_KEYS) | {"memfw"}
 )
-#: Namespace prefix for ``okf_import.bundle_key`` provenance identifiers.
-BUNDLE_KEY_PREFIX = "okf:"
-_BUNDLE_KEY_LEGACY_RE = re.compile(r"^[0-9a-f]{16}$")
-_BUNDLE_KEY_CANONICAL_RE = re.compile(r"^okf:([0-9a-f]{8}):([0-9a-f]{8})$")
 _TITLE_MAX = 200
 _DIR_FLAGS = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
 _FILE_FLAGS = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
@@ -166,24 +172,13 @@ class _Snapshot:
         return sorted(
             rel
             for rel in self.files
-            if rel.endswith(".md") and rel.rsplit("/", 1)[-1] not in RESERVED
+            if rel.endswith(".md")
+            and rel.rsplit("/", 1)[-1] not in RESERVED
+            and not any(part.startswith(".") for part in rel.split("/"))
         )
 
 
-class _NoAliasLoader(yaml.SafeLoader):
-    """A safe loader that refuses anchors and aliases before any node is built.
-
-    Without aliases a document cannot expand past its own size (no alias bombs)
-    and cannot refer to itself (no recursive nodes).
-    """
-
-    def compose_node(self, parent: Node | None, index: Any) -> Node | None:
-        if self.check_event(AliasEvent):
-            raise yaml.YAMLError("YAML aliases are not accepted in an imported bundle")
-        event = self.peek_event()  # type: ignore[no-untyped-call]
-        if getattr(event, "anchor", None) is not None:
-            raise yaml.YAMLError("YAML anchors are not accepted in an imported bundle")
-        return super().compose_node(parent, index)
+_NoAliasLoader = NoAliasLoader
 
 
 def _slug(text: str, limit: int = 48) -> str:
@@ -314,15 +309,19 @@ def _parse_concept(rel: str, data: bytes) -> tuple[dict[str, Any], str]:
         raise OkfImportError(f"{rel}: missing YAML frontmatter")
     try:
         front = yaml.load(match.group(1), Loader=_NoAliasLoader) or {}  # noqa: S506
-    except yaml.YAMLError as exc:
+    except (yaml.YAMLError, ValueError) as exc:
         raise OkfImportError(f"{rel}: invalid YAML: {exc}") from exc
     except RecursionError as exc:
         raise OkfImportError(f"{rel}: frontmatter nests too deeply") from exc
     if not isinstance(front, dict):
         raise OkfImportError(f"{rel}: frontmatter is not a mapping")
     concept_type = front.get("type")
-    if not isinstance(concept_type, str) or not concept_type.strip():
+    if is_absent(concept_type) or not isinstance(concept_type, str):
         raise OkfImportError(f"{rel}: missing non-empty type")
+    for dt_key in ("x-memfw-created", "x-memfw-updated"):
+        if dt_key in front and not is_absent(front[dt_key]):
+            if not is_valid_date_or_offset_datetime(front[dt_key]):
+                raise OkfImportError(f"{rel}: okf_datetime_no_offset:{dt_key}")
     return front, text[match.end() :].strip()
 
 
@@ -372,7 +371,13 @@ def _bundle_id(base: Path, manifest: dict[str, Any]) -> str:
 def _tags(front: dict[str, Any], concept_type: str, warnings: list[str], rel: str) -> list[str]:
     raw = front.get("tags")
     tags: list[str] = []
-    if isinstance(raw, list):
+    if is_absent(raw):
+        pass
+    elif isinstance(raw, (str, int, float)) and not isinstance(raw, bool):
+        text = str(raw).strip()
+        if text and "\n" not in text:
+            tags.append(text)
+    elif isinstance(raw, list):
         for item in raw:
             if isinstance(item, (str, int, float)) and not isinstance(item, bool):
                 text = str(item).strip()
@@ -380,7 +385,7 @@ def _tags(front: dict[str, Any], concept_type: str, warnings: list[str], rel: st
                     tags.append(text)
             else:
                 warnings.append(f"{rel}: dropped non-scalar tag")
-    elif raw is not None:
+    else:
         warnings.append(f"{rel}: tags is not a list; ignored")
     # Inverse of the export: OKF ``type`` comes from the first ``type:`` tag,
     # and ``Memory`` is the fallback for a memory that had none.
@@ -472,18 +477,32 @@ class _Planned:
     extra: dict[str, Any] = field(default_factory=dict)
 
 
-def _imported_privacy(raw_memfw: Any) -> str | None:
-    """``memfw.privacy`` of an imported concept (MM0), carried to the candidate.
+_PRIVACY_STRICTNESS = {"public": 0, "shared": 1, "local-private": 2}
 
+
+def _imported_privacy(raw_memfw: Any, front: dict[str, Any] | None = None) -> str | None:
+    """Privacy level of an imported concept (MM0 + okf-profile-v1 §2.2), carried to candidate.
+
+    Reads ``x-memfw-privacy``, top-level ``privacy``, and legacy ``memfw.privacy``.
+    When multiple are present and disagree, takes the more restrictive value (§2.2).
     Absent → ``None`` (the vault's defaults apply when a human applies it).
     Present but not one of the three levels → ``local-private``: an untrusted
     bundle can never loosen what it does not spell correctly.
     """
-
-    if not isinstance(raw_memfw, dict) or "privacy" not in raw_memfw:
+    raw_candidates: list[Any] = []
+    if isinstance(front, dict):
+        if "x-memfw-privacy" in front and not is_absent(front.get("x-memfw-privacy")):
+            raw_candidates.append(front.get("x-memfw-privacy"))
+        if "privacy" in front and not is_absent(front.get("privacy")):
+            raw_candidates.append(front.get("privacy"))
+    if isinstance(raw_memfw, dict) and "privacy" in raw_memfw:
+        raw_candidates.append(raw_memfw.get("privacy"))
+    if not raw_candidates:
         return None
-    value = imported_value(raw_memfw.get("privacy"))
-    return value if value is not None else "local-private"
+    resolved_levels = [
+        imported_value(raw) or "local-private" for raw in raw_candidates
+    ]
+    return max(resolved_levels, key=lambda lvl: _PRIVACY_STRICTNESS.get(lvl, 2))
 
 
 def _render(
@@ -508,9 +527,25 @@ def _render(
         "type": concept_type,
         "untrusted": True,
     }
-    for key in ("description", "resource", "status", "sources", "generated"):
-        if key in front:
+    for key in (
+        "description",
+        "resource",
+        "status",
+        "sources",
+        "generated",
+        "verified",
+        "superseded_by",
+        "stale_after",
+    ):
+        if key in front and not is_absent(front[key]):
             provenance[key] = _json_safe(front[key])
+    ext_values = {
+        key: _json_safe(front[key])
+        for key in sorted(MEMFW_CONCEPT_EXTENSION_KEYS)
+        if key in front and not is_absent(front[key])
+    }
+    if ext_values:
+        provenance["x_memfw"] = ext_values
     raw_memfw = front.get("memfw")
     if isinstance(raw_memfw, dict) and raw_memfw:
         # layer, tier, epistemic, timestamps and the original source travel
@@ -530,7 +565,7 @@ def _render(
         suggestions=[],
         source=source,
         extra=provenance_extra,
-        privacy=_imported_privacy(raw_memfw),
+        privacy=_imported_privacy(raw_memfw, front),
     )
     size = len(document.encode("utf-8"))
     if size > MAX_RENDERED_BYTES:
@@ -599,9 +634,17 @@ def import_okf(
     for rel, (front, body) in parsed.items():
         raw_memfw = front.get("memfw")
         memfw_block: dict[str, Any] = raw_memfw if isinstance(raw_memfw, dict) else {}
-        doc_id = _text(memfw_block.get("id")) or rel.removesuffix(".md")
+        doc_id = (
+            _text(front.get("x-memfw-id"))
+            or _text(memfw_block.get("id"))
+            or rel.removesuffix(".md")
+        )
         concept_type = str(front["type"]).strip()
-        unknown = sorted(str(key) for key in front if key not in KNOWN_FIELDS)
+        unknown = sorted(
+            str(key)
+            for key in front
+            if key not in KNOWN_FIELDS and not is_absent(front[key])
+        )
         item = OkfImportItem(
             concept=rel,
             doc_id=doc_id,
@@ -665,7 +708,7 @@ def import_okf(
                 filename,
                 document,
                 body=body,
-                privacy=_imported_privacy(raw_memfw),
+                privacy=_imported_privacy(raw_memfw, front),
                 tags=concept_tags,
                 extra=extra_payload,
             )

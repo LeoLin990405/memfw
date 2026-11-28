@@ -29,9 +29,24 @@ from memfw.ports.privacy import (
     sensitivity_key_levels,
 )
 
+from .profile import (
+    FRONTMATTER_RE as FRONTMATTER_RE,
+)
+from .profile import (
+    OKF_SPEC_COMMIT,
+    OKF_V03_VERSION,
+    SUPPORTED_OKF_VERSIONS,
+    TYPE_NORMALIZATION_MAP,
+    VALID_TYPES,
+    WikilinkStats,
+    convert_wikilinks,
+    is_absent,
+    parse_frontmatter,
+    walk_bundle_nofollow,
+)
+
 OKF_VERSION = "0.2"
 GENERATOR = "memfw-okf-export/1"
-FRONTMATTER_RE = re.compile(r"^---\n(.*?)\n---\n", re.S)
 RESERVED = {"index.md", "log.md"}
 
 
@@ -51,6 +66,9 @@ class OkfExportResult:
     valid: bool
     manifest: Path
     warnings: list[str] = field(default_factory=list)
+    wikilinks_resolved: int = 0
+    wikilinks_unresolved: int = 0
+    wikilinks_ambiguous: int = 0
 
 
 def _slug_id(value: str) -> str:
@@ -153,10 +171,91 @@ def _render(front: dict[str, Any], body: str) -> str:
     return f"---\n{header}\n---\n\n{body.rstrip()}\n"
 
 
-def _render_index(concepts: list[dict[str, Any]], bundle_title: str) -> str:
+def _v03_type_and_status(document: MemoryDocument) -> tuple[str, str, str]:
+    raw_type, tag_type = _type(document)
+    if tag_type is None:
+        return ("unclassified", "draft", "memory")
+    cleaned = raw_type.strip()
+    if cleaned.lower() == "canonical":
+        return ("unclassified", "stable", "memory")
+    if cleaned in TYPE_NORMALIZATION_MAP:
+        mapped_type, extra = TYPE_NORMALIZATION_MAP[cleaned]
+        status = extra.get("status", "stable")
+        memfw_class = extra.get("x-memfw-class", "memory")
+        return (mapped_type, status, memfw_class)
+    if cleaned in VALID_TYPES:
+        return (cleaned, "stable", "memory")
+    return ("unclassified", "draft", "memory")
+
+
+def _concept_v03(document: MemoryDocument, generated_by: str) -> tuple[str, str, dict[str, Any]]:
+    concept_type, status, memfw_class = _v03_type_and_status(document)
+    concept_id = _slug_id(document.id)
+    front: dict[str, Any] = {
+        "type": concept_type,
+        "title": document.title,
+        "description": _description(document),
+        "resource": f"urn:memfw:{document.id}",
+        "status": status,
+        "sources": [
+            {
+                "id": "memfw",
+                "resource": f"urn:memfw:{document.id}",
+                "title": document.source or "memfw",
+            }
+        ],
+        "generated": {
+            "by": generated_by,
+            "at": document.updated_at.astimezone(UTC).isoformat(),
+        },
+        "x-memfw-class": memfw_class,
+        "x-memfw-id": document.id,
+        "x-memfw-created": document.created_at.astimezone(UTC).isoformat(),
+        "x-memfw-updated": document.updated_at.astimezone(UTC).isoformat(),
+    }
+    if document.tags:
+        front["tags"] = list(document.tags)
+
+    privacy_val: str | None = document.privacy
+    key_levels = sensitivity_key_levels(document.top_level_sensitivity)
+    if privacy_val is not None and is_absent(privacy_val):
+        # Empty/whitespace privacy field means unknown -> fail closed to local-private (MM0).
+        privacy_val = "local-private"
+    public_like = normalize_privacy(privacy_val) == "public"
+    if any(level in {"local-private", "unknown"} for level in key_levels):
+        privacy_val = "local-private"
+    elif "shared" in key_levels and public_like:
+        privacy_val = "shared"
+    if privacy_val is not None:
+        front["x-memfw-privacy"] = privacy_val
+
+    return concept_id, concept_type, front
+
+
+def _render_index(
+    concepts: list[dict[str, Any]],
+    bundle_title: str,
+    *,
+    okf_version: str = OKF_VERSION,
+    bundle_description: str | None = None,
+    license: str | None = None,
+) -> str:
+    description = (
+        bundle_description.strip()
+        if isinstance(bundle_description, str) and bundle_description.strip()
+        else f"OKF bundle exported from {bundle_title}."
+    )
+    index_front: dict[str, Any] = {
+        "okf_version": okf_version,
+        "title": bundle_title,
+        "description": description,
+    }
+    if isinstance(license, str) and license.strip():
+        index_front["license"] = license.strip()
+    header = yaml.safe_dump(index_front, sort_keys=False, allow_unicode=True, width=100).strip()
     lines = [
         "---",
-        f'okf_version: "{OKF_VERSION}"',
+        header,
         "---",
         "",
         f"# {bundle_title}",
@@ -171,9 +270,10 @@ def _render_index(concepts: list[dict[str, Any]], bundle_title: str) -> str:
         lines.append(f"## {concept_type}")
         lines.append("")
         for concept in sorted(by_type[concept_type], key=lambda item: item["concept_id"]):
-            description = concept["front"].get("description") or ""
+            desc = concept["front"].get("description") or ""
+            # OKF v0.3 §6: relative path from containing index.md directory (no leading '/').
             lines.append(
-                f"* [{concept['front']['title']}](/{concept['concept_id']}.md) - {description}"
+                f"* [{concept['front']['title']}]({concept['concept_id']}.md) - {desc}"
             )
         lines.append("")
     return "\n".join(lines).rstrip() + "\n"
@@ -196,8 +296,11 @@ def export_okf(
     now: datetime | None = None,
     bundle_title: str | None = None,
     clearance: frozenset[str] | str | None = None,
+    okf_version: str = OKF_VERSION,
+    bundle_description: str | None = None,
+    license: str | None = None,
 ) -> OkfExportResult:
-    """Export ``root`` (a memfw vault) to ``output`` as an OKF v0.2 bundle.
+    """Export ``root`` (a memfw vault) to ``output`` as an OKF bundle (v0.2 or v0.3).
 
     ``clearance`` (MM0) is the set of privacy levels the bundle may contain
     (``public``, ``shared``, ``local-private``; text is comma separated and
@@ -208,6 +311,9 @@ def export_okf(
     memories outside it are left out and the manifest records the clearance
     and how many were withheld (never which).
     """
+    if okf_version not in SUPPORTED_OKF_VERSIONS:
+        supported = sorted(SUPPORTED_OKF_VERSIONS)
+        raise ValueError(f"unsupported okf_version {okf_version!r}; expected one of {supported}")
     repository = Repository(Path(root))
     # Resolve first: ``Path(".").with_name`` raises, and the safety checks
     # below must compare real locations, not spellings or symlinks.
@@ -241,7 +347,7 @@ def export_okf(
         privacy_note = (
             None if cleared is None else {"clearance": sorted(cleared), "withheld_count": withheld}
         )
-        concepts, validation = _write_bundle(
+        concepts, validation, wikilink_stats = _write_bundle(
             temp_path,
             repository,
             documents,
@@ -249,6 +355,9 @@ def export_okf(
             generated_at,
             bundle_title,
             privacy_note=privacy_note,
+            okf_version=okf_version,
+            bundle_description=bundle_description,
+            license=license,
         )
         if output_path.exists():
             # Re-check: the output may have appeared since the first check.
@@ -272,6 +381,9 @@ def export_okf(
         valid=validation.valid,
         manifest=reported / "manifest.json",
         warnings=validation.warnings,
+        wikilinks_resolved=wikilink_stats.resolved,
+        wikilinks_unresolved=wikilink_stats.unresolved,
+        wikilinks_ambiguous=wikilink_stats.ambiguous,
     )
 
 
@@ -365,29 +477,73 @@ def _write_bundle(
     bundle_title: str | None,
     *,
     privacy_note: dict[str, Any] | None = None,
-) -> tuple[list[dict[str, Any]], OkfValidation]:
+    okf_version: str = OKF_VERSION,
+    bundle_description: str | None = None,
+    license: str | None = None,
+) -> tuple[list[dict[str, Any]], OkfValidation, WikilinkStats]:
     concepts: list[dict[str, Any]] = []
     for document in documents:
-        concept_id, concept_type, front = _concept(document, generated_by)
+        if okf_version == OKF_V03_VERSION:
+            concept_id, concept_type, front = _concept_v03(document, generated_by)
+        else:
+            concept_id, concept_type, front = _concept(document, generated_by)
         concepts.append(
             {
                 "concept_id": concept_id,
                 "concept_type": concept_type,
                 "front": front,
                 "body": document.body,
+                "rel": f"{concept_id}.md",
             }
         )
-        temp_path.joinpath(f"{concept_id}.md").write_text(
-            _render(front, document.body), encoding="utf-8"
+
+    bundle_files = [item["rel"] for item in concepts]
+    title_to_files: dict[str, list[str]] = {}
+    for item in concepts:
+        title_str = str(item["front"].get("title") or "").strip()
+        if title_str:
+            title_to_files.setdefault(title_str, []).append(item["rel"])
+
+    total_resolved = 0
+    total_unresolved = 0
+    total_ambiguous = 0
+    for item in concepts:
+        converted_body, stats = convert_wikilinks(
+            item["body"],
+            item["rel"],
+            bundle_files,
+            title_to_files=title_to_files,
+        )
+        total_resolved += stats.resolved
+        total_unresolved += stats.unresolved
+        total_ambiguous += stats.ambiguous
+        item["body"] = converted_body
+        temp_path.joinpath(item["rel"]).write_text(
+            _render(item["front"], converted_body), encoding="utf-8"
         )
 
+    wikilink_stats = WikilinkStats(
+        resolved=total_resolved,
+        unresolved=total_unresolved,
+        ambiguous=total_ambiguous,
+    )
+
     title = bundle_title or f"{repository.root.name} memory"
-    temp_path.joinpath("index.md").write_text(_render_index(concepts, title), encoding="utf-8")
+    temp_path.joinpath("index.md").write_text(
+        _render_index(
+            concepts,
+            title,
+            okf_version=okf_version,
+            bundle_description=bundle_description,
+            license=license,
+        ),
+        encoding="utf-8",
+    )
     temp_path.joinpath("log.md").write_text(
         _render_log(len(concepts), generated_at), encoding="utf-8"
     )
     manifest: dict[str, Any] = {
-        "okf_version": OKF_VERSION,
+        "okf_version": okf_version,
         "valid": True,
         "concept_count": len(concepts),
         "invalid_count": 0,
@@ -398,7 +554,10 @@ def _write_bundle(
         "generator": GENERATOR,
         "generated_by": generated_by,
         "canonical_source": str(repository.root),
+        "wikilinks": wikilink_stats.as_dict(),
     }
+    if okf_version == OKF_V03_VERSION:
+        manifest["okf_spec_commit"] = OKF_SPEC_COMMIT
     if privacy_note is not None:
         manifest["privacy"] = privacy_note
     temp_path.joinpath("manifest.json").write_text(
@@ -413,62 +572,69 @@ def _write_bundle(
         json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
     )
 
-    return concepts, validation
+    return concepts, validation, wikilink_stats
 
 
 def validate_okf_bundle(path: Path | str) -> OkfValidation:
-    """Validate an OKF v0.2 bundle: frontmatter parseable, required type, index/log rules."""
+    """Validate an OKF v0.2/v0.3 bundle using ``O_NOFOLLOW`` safe reads."""
     bundle = Path(path)
     errors: list[str] = []
     warnings: list[str] = []
     types: Counter[str] = Counter()
-    if not bundle.is_dir():
+    if bundle.is_symlink() or not bundle.is_dir():
         return OkfValidation(False, 0, [f"not a directory: {bundle}"])
+    try:
+        snapshot = walk_bundle_nofollow(bundle)
+    except (OSError, ValueError) as exc:
+        return OkfValidation(False, 0, [str(exc)])
+
     concept_count = 0
-    for file in sorted(bundle.rglob("*.md")):
-        rel = file.relative_to(bundle).as_posix()
-        if file.name in RESERVED:
+    for rel, raw_bytes in sorted(snapshot.items()):
+        if not rel.endswith(".md"):
+            continue
+        name = rel.rsplit("/", 1)[-1]
+        if name in RESERVED:
             continue
         concept_count += 1
         try:
-            text = file.read_text(encoding="utf-8")
-        except OSError as exc:
-            errors.append(f"{rel}: {exc}")
+            text = raw_bytes.decode("utf-8")
+        except UnicodeDecodeError:
+            errors.append(f"{rel}: not valid UTF-8")
             continue
-        match = FRONTMATTER_RE.match(text)
-        if not match:
+        data, _, parse_err = parse_frontmatter(text)
+        if parse_err is not None:
+            errors.append(f"{rel}: {parse_err}")
+            continue
+        if data is None:
             errors.append(f"{rel}: missing YAML frontmatter")
             continue
-        try:
-            data = yaml.safe_load(match.group(1)) or {}
-        except yaml.YAMLError as exc:
-            errors.append(f"{rel}: invalid YAML: {exc}")
-            continue
-        if not isinstance(data, dict):
-            errors.append(f"{rel}: frontmatter is not a mapping")
-            continue
         concept_type = data.get("type")
-        if not isinstance(concept_type, str) or not concept_type.strip():
+        if is_absent(concept_type) or not isinstance(concept_type, str):
             errors.append(f"{rel}: missing non-empty type")
             continue
-        types[concept_type] += 1
-    index = bundle / "index.md"
-    if not index.exists():
+        types[concept_type.strip()] += 1
+    index_bytes = snapshot.get("index.md")
+    if index_bytes is None:
         warnings.append("bundle root has no index.md")
     else:
-        index_text = index.read_text(encoding="utf-8")
-        if not index_text.startswith("---\n"):
-            warnings.append("bundle root index.md has no frontmatter/okf_version")
-        elif (
-            f'okf_version: "{OKF_VERSION}"' not in index_text
-            and f"okf_version: '{OKF_VERSION}'" not in index_text
-        ):
-            warnings.append("bundle root index.md does not declare okf_version 0.2")
-    manifest_path = bundle / "manifest.json"
-    if manifest_path.exists():
         try:
-            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-        except json.JSONDecodeError as exc:
+            index_text = index_bytes.decode("utf-8")
+        except UnicodeDecodeError:
+            warnings.append("bundle root index.md is not valid UTF-8")
+        else:
+            index_front, _, index_err = parse_frontmatter(index_text)
+            if index_err is not None or index_front is None:
+                warnings.append("bundle root index.md has no frontmatter/okf_version")
+            else:
+                raw_ver = index_front.get("okf_version")
+                ver_str = str(raw_ver).strip() if not is_absent(raw_ver) else ""
+                if ver_str not in SUPPORTED_OKF_VERSIONS:
+                    warnings.append("bundle root index.md does not declare okf_version 0.2 or 0.3")
+    manifest_bytes = snapshot.get("manifest.json")
+    if manifest_bytes is not None:
+        try:
+            manifest = json.loads(manifest_bytes.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
             errors.append(f"manifest.json: invalid JSON: {exc}")
         else:
             declared = manifest.get("concept_count")

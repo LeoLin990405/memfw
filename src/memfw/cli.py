@@ -3396,6 +3396,15 @@ def okf_export(
     root: Annotated[Path, typer.Option("--root", "-r")] = Path("."),
     force: Annotated[bool, typer.Option("--force")] = False,
     bundle_title: Annotated[str | None, typer.Option("--title")] = None,
+    bundle_description: Annotated[str | None, typer.Option("--description")] = None,
+    license_id: Annotated[
+        str | None,
+        typer.Option("--license", help="Optional license for public bundles (omit for private)"),
+    ] = None,
+    okf_version: Annotated[
+        str,
+        typer.Option("--okf-version", help="Target OKF version: 0.2 (default) or 0.3"),
+    ] = "0.2",
     clearance: Annotated[
         str | None,
         typer.Option(
@@ -3407,11 +3416,20 @@ def okf_export(
         ),
     ] = None,
 ) -> None:
-    """Export the local vault as an OKF v0.2 bundle (derived, rebuildable)."""
+    """Export the local vault as an OKF bundle (v0.2 or v0.3; derived, rebuildable)."""
     if not clearance_is_valid(clearance):
         raise typer.BadParameter("--clearance must list only public, shared, local-private")
     try:
-        result = export_okf(root, out, force=force, bundle_title=bundle_title, clearance=clearance)
+        result = export_okf(
+            root,
+            out,
+            force=force,
+            bundle_title=bundle_title,
+            bundle_description=bundle_description,
+            license=license_id,
+            okf_version=okf_version,
+            clearance=clearance,
+        )
     except (FileExistsError, ValueError, MemfwError, OSError) as exc:
         raise typer.BadParameter(str(exc)) from exc
     typer.echo(
@@ -3422,6 +3440,11 @@ def okf_export(
                 "valid": result.valid,
                 "manifest": str(result.manifest),
                 "warnings": result.warnings,
+                "wikilinks": {
+                    "resolved": result.wikilinks_resolved,
+                    "unresolved": result.wikilinks_unresolved,
+                    "ambiguous": result.wikilinks_ambiguous,
+                },
             },
             ensure_ascii=False,
             sort_keys=True,
@@ -3579,6 +3602,74 @@ def okf_import(
     typer.echo(f"counts: {counts or 'none'}")
     for warning in result.warnings:
         typer.echo(f"warning: {warning}")
+
+
+@okf_app.command("lint")
+def okf_lint(
+    paths: Annotated[
+        list[Path], typer.Argument(help="OKF bundle directory or one or more concept files")
+    ],
+    bundle_root: Annotated[
+        Path | None,
+        typer.Option("--bundle-root", help="Optional bundle root for relative IDs & ignore list"),
+    ] = None,
+) -> None:
+    """Lint an OKF v0.3 bundle or file list against okf-profile-v1 (JSON output, exit 0/1/2)."""
+    from .okf.lint import OkfLintInputError, lint_okf
+
+    target: Path | list[Path] = paths[0] if len(paths) == 1 else paths
+    try:
+        result = lint_okf(target, bundle_root=bundle_root)
+    except OkfLintInputError as exc:
+        typer.echo(f"error: {exc}", err=True)
+        raise typer.Exit(code=2) from exc
+    typer.echo(json.dumps(result.as_dict(), ensure_ascii=False, sort_keys=True))
+    if not result.ok:
+        raise typer.Exit(code=1)
+
+
+@okf_app.command("normalize")
+def okf_normalize(
+    source: Annotated[Path, typer.Argument(help="Source concept file or bundle directory")],
+    out: Annotated[
+        Path | None,
+        typer.Option("--out", help="Distinct output directory (never overwrites source)"),
+    ] = None,
+    apply: Annotated[
+        bool,
+        typer.Option(
+            "--apply",
+            help="Write normalized copies + reversible unified diff to --out or a new sibling dir",
+        ),
+    ] = False,
+    dry_run: Annotated[
+        bool,
+        typer.Option("--dry-run", help="Compute normalized diff without writing any files"),
+    ] = False,
+    json_output: Annotated[
+        bool,
+        typer.Option("--json", help="Emit structured JSON summary"),
+    ] = False,
+) -> None:
+    """Normalize concept frontmatter to okf-profile-v1; never overwrites originals."""
+    from .okf.normalize import normalize_okf
+
+    effective_dry_run = dry_run or (out is None and not apply)
+    try:
+        result = normalize_okf(source, output=out, dry_run=effective_dry_run)
+    except (ValueError, OSError) as exc:
+        typer.echo(f"error: {exc}", err=True)
+        raise typer.Exit(code=2) from exc
+
+    if json_output:
+        typer.echo(json.dumps(result.as_dict(), ensure_ascii=False, sort_keys=True))
+    else:
+        if result.unified_diff:
+            typer.echo(result.unified_diff, nl=False)
+        for err in result.errors:
+            typer.echo(f"error: {err}", err=True)
+    if not result.ok:
+        raise typer.Exit(code=1)
 
 
 def _projection_fail(exc: Exception) -> None:
