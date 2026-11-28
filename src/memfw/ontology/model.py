@@ -130,10 +130,15 @@ class AliasIndex:
         return self.by_alias.get(key), ()
 
 
-def load_concepts(vault: Path) -> dict[str, Concept]:
+def load_concepts(vault: Path, *, concepts_dir: Path | None = None) -> dict[str, Concept]:
     """Read every concept file. A file that cannot be parsed raises and is not rewritten."""
     root = Path(vault)
-    directory = root / "concepts"
+    if concepts_dir is not None:
+        directory = Path(concepts_dir)
+    else:
+        from memfw.core.ops_config import resolve_concepts_dir
+
+        directory = resolve_concepts_dir(root)
     found: dict[str, Concept] = {}
     if directory.is_symlink() or not directory.is_dir():
         return found

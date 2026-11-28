@@ -947,7 +947,16 @@ def _alias_expansion(
     ``clearance`` drops alias hits the same way as lexical ones.
     """
 
-    directory = base / "concepts"
+    from memfw.core.ops_config import resolve_concepts_dir
+
+    try:
+        directory = resolve_concepts_dir(base)
+    except ValueError as exc:
+        sys.stderr.write(f"memfw alias expansion failed: {exc}\n")
+        del results[limit:]
+        if events is not None:
+            del events[limit:]
+        return [], "alias expansion unavailable: invalid ontology configuration"
     if directory.is_symlink() or not directory.is_dir():
         del results[limit:]
         if events is not None:
@@ -971,7 +980,7 @@ def _alias_expansion(
             as_of=as_of,
             scope=scope,
         )
-    except OntologyError as exc:
+    except (OntologyError, ValueError) as exc:
         # The detail can name a vault file; it goes to the operator log only.
         sys.stderr.write(f"memfw alias expansion failed: {exc}\n")
         del results[limit:]
@@ -1215,8 +1224,14 @@ def search_vault(
         term_note = None
         if tokenizer == "unicode61" and len(needle) > 2:
             term_note = _shared_query_terms()[1]
-        concepts = base / "concepts"
-        pool = MAX_LIMIT if concepts.is_dir() and not concepts.is_symlink() else limit
+        from memfw.core.ops_config import resolve_concepts_dir
+
+        try:
+            concepts = resolve_concepts_dir(base)
+            has_concepts = concepts.is_dir() and not concepts.is_symlink()
+        except ValueError:
+            has_concepts = False
+        pool = MAX_LIMIT if has_concepts else limit
         batch = max(pool, MAX_LIMIT)
         offset = 0
         matched_memories: list[sqlite3.Row] = []

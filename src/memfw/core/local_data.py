@@ -60,6 +60,7 @@ from pathlib import Path
 from typing import Any, Final, Protocol, TypeVar
 
 from .errors import IntegrityError, MemfwError
+from .ops_config import resolve_cache_dir
 
 _T = TypeVar("_T")
 
@@ -75,19 +76,61 @@ def vault_key(root: Path | str) -> str:
     return hashlib.sha256(resolved.encode("utf-8")).hexdigest()[:24]
 
 
-def projection_dir(kind: str, *, home: Path | None = None) -> Path:
-    """``<home>/.local/share/memfw/<kind>``: the directory one kind of projection uses."""
+def cache_root(
+    *,
+    home: Path | None = None,
+    cache_dir: Path | str | None = None,
+    environ: Mapping[str, str] | None = None,
+    vault_root: Path | None = None,
+) -> Path:
+    """Root directory for rebuildable derived caches/projections.
+
+    Explicit ``cache_dir`` wins; else explicit ``home`` keeps ``<home>/.local/share/memfw``;
+    otherwise ``MEMFW_CACHE_DIR`` overrides ``Path.home() / ".local/share/memfw"``.
+    """
+
+    if cache_dir is not None:
+        resolved = resolve_cache_dir(cache_dir, environ={}, vault_root=vault_root)
+        if resolved is not None:
+            return resolved
+    if home is not None:
+        return home / DATA_ROOT
+    env_cache = resolve_cache_dir(environ=environ, vault_root=vault_root)
+    if env_cache is not None:
+        return env_cache
+    return Path.home() / DATA_ROOT
+
+
+def projection_dir(
+    kind: str,
+    *,
+    home: Path | None = None,
+    cache_dir: Path | str | None = None,
+    environ: Mapping[str, str] | None = None,
+) -> Path:
+    """``<cache_root>/<kind>``: the directory one kind of projection uses."""
 
     if not isinstance(kind, str) or not _KIND.fullmatch(kind):
         raise ValueError("projection kind must be a short lower-case name")
-    base = home if home is not None else Path.home()
-    return base / DATA_ROOT / kind
+    return cache_root(home=home, cache_dir=cache_dir, environ=environ) / kind
 
 
-def projection_file(root: Path | str, kind: str, *, home: Path | None = None) -> Path:
-    """Where the vault's ``kind`` projection lives: outside it, under the home directory."""
+def projection_file(
+    root: Path | str,
+    kind: str,
+    *,
+    home: Path | None = None,
+    cache_dir: Path | str | None = None,
+    environ: Mapping[str, str] | None = None,
+) -> Path:
+    """Where the vault's ``kind`` projection lives: outside it, under cache root."""
 
-    return projection_dir(kind, home=home) / f"{vault_key(root)}.sqlite3"
+    if not isinstance(kind, str) or not _KIND.fullmatch(kind):
+        raise ValueError("projection kind must be a short lower-case name")
+    base = cache_root(
+        home=home, cache_dir=cache_dir, environ=environ, vault_root=Path(root)
+    )
+    return base / kind / f"{vault_key(root)}.sqlite3"
 
 
 def ensure_private_dir(path: Path) -> None:
@@ -323,6 +366,7 @@ __all__ = [
     "VaultIdentity",
     "vault_identity",
     "ensure_private_dir",
+    "cache_root",
     "projection_dir",
     "projection_file",
     "vault_key",

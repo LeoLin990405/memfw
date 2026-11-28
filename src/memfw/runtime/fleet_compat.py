@@ -1788,17 +1788,31 @@ def _parse_markdown_explore(body: str) -> dict[str, Any]:
 
 
 def _scan_concepts_safe(resolved_root: Path) -> list[dict[str, Any]]:
-    """Read concept frontmatter under ``concepts/*.md`` and ``concepts/*/*.md`` safely."""
+    """Read concept frontmatter under configured ``concepts_dir`` (default ``concepts/``)."""
 
-    concepts_dir = resolved_root / "concepts"
-    if not _no_symlink_under_root(concepts_dir, resolved_root):
+    from memfw.core.ops_config import resolve_concepts_dir
+
+    default_dir = resolved_root / "concepts"
+    try:
+        concepts_dir = resolve_concepts_dir(resolved_root)
+    except ValueError:
         return []
+    if concepts_dir == default_dir:
+        if not _no_symlink_under_root(concepts_dir, resolved_root):
+            return []
+        scan_dir = concepts_dir
+        anchor_root = resolved_root
+    else:
+        if concepts_dir.is_symlink() or not concepts_dir.is_dir():
+            return []
+        scan_dir = concepts_dir.resolve()
+        anchor_root = scan_dir
     candidates: list[Path] = []
     try:
-        for entry in sorted(os.scandir(concepts_dir), key=lambda e: e.name):
+        for entry in sorted(os.scandir(scan_dir), key=lambda e: e.name):
             if entry.name.startswith(".") or entry.is_symlink():
                 continue
-            full = concepts_dir / entry.name
+            full = scan_dir / entry.name
             if entry.is_file(follow_symlinks=False) and entry.name.endswith(".md"):
                 candidates.append(full)
             elif entry.is_dir(follow_symlinks=False):
@@ -1816,7 +1830,7 @@ def _scan_concepts_safe(resolved_root: Path) -> list[dict[str, Any]]:
     records: list[dict[str, Any]] = []
     for path in candidates:
         try:
-            raw = _open_regular_under_root(path, resolved_root, max_bytes=_MAX_CONCEPT_BYTES)
+            raw = _open_regular_under_root(path, anchor_root, max_bytes=_MAX_CONCEPT_BYTES)
             fm, _ = _parse_live_memory_markdown(raw.decode("utf-8"))
         except _HOSTILE_READ_ERRORS:
             continue
@@ -3112,18 +3126,31 @@ class FleetCompatEngine:
         return self._candidates_stats_raw(repository)
 
     def _compat_memory_status(self, _args: dict[str, Any]) -> dict[str, Any]:
+        from memfw.core.ops_config import (
+            StatusConfig,
+            parse_status_config,
+            read_pipeline_state_summary,
+        )
+
         repository = self._repo()
         base: dict[str, Any] = dict(
             vault_status(repository, visible=self._compat_visible_document)
         )
         candidates = self._candidates_stats_raw(repository)
+        cfg = _read_vault_yaml_safe(repository.root) or {}
 
         issues: list[str] = []
         info: list[str] = []
+        try:
+            status_cfg = parse_status_config(cfg, root=repository.root)
+        except ValueError:
+            status_cfg = StatusConfig()
+            issues.append("status_config_error:bad_config")
+
         if self._embedder is None:
             issues.append("no_embedder")
         oldest_days = candidates.get("oldest_pending_days")
-        if oldest_days is not None and oldest_days >= 7:
+        if oldest_days is not None and oldest_days >= status_cfg.backlog_min_days:
             issues.append(f"candidates_backlog:{candidates['pending_total']}:{int(oldest_days)}d")
 
         if (
@@ -3149,11 +3176,17 @@ class FleetCompatEngine:
                 elif lifecycle.meta is not None and lifecycle.meta.generated_at:
                     gen_dt = _optional_iso_dt(lifecycle.meta.generated_at)
                     if gen_dt is not None:
-                        age_h = max(
-                            0, int((datetime.now(UTC) - gen_dt).total_seconds() // 3600)
-                        )
-                        if age_h >= 24:
-                            issues.append(f"index_stale:meta_index:{age_h}h")
+                        age_hours = max(0.0, (datetime.now(UTC) - gen_dt).total_seconds() / 3600.0)
+                        if age_hours >= status_cfg.stale_after_hours:
+                            issues.append(f"index_stale:meta_index:{int(age_hours)}h")
+
+        if status_cfg.pipeline_state_dir is not None:
+            pipeline_summary = read_pipeline_state_summary(status_cfg.pipeline_state_dir)
+            base["pipeline"] = pipeline_summary
+            if not pipeline_summary.get("available"):
+                issues.append("pipeline_state_unavailable")
+            for stage_name in pipeline_summary.get("unhealthy_stages") or ():
+                issues.append(f"pipeline_stage_unhealthy:{stage_name}")
 
         adapter_summaries: list[dict[str, Any]] = []
         try:
@@ -3188,7 +3221,6 @@ class FleetCompatEngine:
             )
 
         info.append(f"adapters_mode:{'configured' if adapter_summaries else 'off'}")
-        cfg = _read_vault_yaml_safe(repository.root) or {}
         if cfg.get("max_bytes") is None and cfg.get("max_count") is None:
             info.append("decay_all_retain")
 

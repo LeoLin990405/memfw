@@ -64,7 +64,9 @@ def matching_memories(
     """
 
     root = Path(vault)
-    directory = root / "concepts"
+    from memfw.core.ops_config import resolve_concepts_dir
+
+    directory = resolve_concepts_dir(root)
     if directory.is_symlink() or not directory.is_dir():
         return [], []
     concepts, index = _projection(directory)
@@ -230,7 +232,7 @@ def _projection(directory: Path) -> tuple[dict[str, Concept], AliasIndex]:
         and all(_settled(row, cached[1]) for row in stamp)
     ):
         return cached[2]
-    concepts = load_concepts(directory.parent)
+    concepts = load_concepts(directory.parent, concepts_dir=directory)
     loaded = (concepts, project_aliases(concepts))
     with _LOCK:
         _remember(_CONCEPT_CACHE, key, (stamp, built_ns, loaded))

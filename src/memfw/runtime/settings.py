@@ -13,6 +13,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
 
+from memfw.core.ops_config import resolve_actor
 from memfw.ports.fts import (
     FTS_TERM_FALLBACK_ENV,
     FtsTermFallback,
@@ -46,6 +47,8 @@ class RuntimeSettings:
     embedding_allow_remote: bool | None = None
     #: ``MEMFW_RECALL_FTS_TERM_FALLBACK`` (A2.19), or None: ``vault.yaml`` decides.
     fts_term_fallback: FtsTermFallback | None = None
+    #: ``MEMFW_ACTOR`` (K3 P0-5), or None when unset/blank (zero personal default).
+    actor: str | None = None
 
 
 def embedder_from_env(
@@ -71,6 +74,7 @@ def resolve_settings(
     clearance: str | frozenset[str] | None = None,
     embedding_allow_remote: bool | None = None,
     fts_term_fallback: str | None = None,
+    actor: str | None = None,
 ) -> RuntimeSettings:
     """Explicit values, else ``MEMFW_APP``, ``MEMFW_TENANT``, ``MEMFW_ENTITY_ENABLED``,
     ``MEMFW_ALLOWED_SOURCES`` (comma separated), ``MEMFW_EMBEDDING_*``,
@@ -119,6 +123,7 @@ def resolve_settings(
             if raw_fallback is not None and raw_fallback != ""
             else None
         )
+    resolved_actor = resolve_actor(actor, environ=env)
     return RuntimeSettings(
         app=resolved_app,
         tenant=resolved_tenant,
@@ -130,6 +135,7 @@ def resolve_settings(
         clearance=resolved_clearance,
         embedding_allow_remote=embedding_allow_remote,
         fts_term_fallback=resolved_term_fallback,
+        actor=resolved_actor,
     )
 
 

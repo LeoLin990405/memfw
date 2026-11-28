@@ -4,7 +4,8 @@
 runner for the derived artifacts of a memfw deployment: an admitted view, a metadata index, an
 FTS / bm25s / Qdrant index, a projection. A stage implements one small protocol; the runner
 gives every stage the same lock, atomic swap, shrink guard, status file and freshness report.
-memfw never imports it.
+memfw never imports it. For the configuration boundary between portable `vault.yaml` / `MEMFW_*`
+settings and host-local `pipeline.toml` / `ops.toml` files, see `docs/local-ops-config.md`.
 
 | | |
 |---|---|

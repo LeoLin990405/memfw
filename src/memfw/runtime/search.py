@@ -694,7 +694,12 @@ def _alias_candidates(
     directory costs one stat and adds nothing.
     """
 
-    directory = repository.root / "concepts"
+    from memfw.core.ops_config import resolve_concepts_dir
+
+    try:
+        directory = resolve_concepts_dir(repository.root)
+    except ValueError as exc:
+        return [], [], client_message(str(exc), repository.root)
     if directory.is_symlink() or not directory.is_dir():
         return [], [], None
     try:
@@ -712,7 +717,7 @@ def _alias_candidates(
             as_of=as_of,
             scope=scope,
         )
-    except OntologyError as exc:
+    except (OntologyError, ValueError) as exc:
         return [], [], client_message(str(exc), repository.root)
     rows: list[dict[str, Any]] = []
     for memory_id, why in hits:
@@ -1101,8 +1106,13 @@ def _single_mode_channel(
 ) -> tuple[
     dict[str, Any], list[dict[str, Any]], list[Any], str | None, list[dict[str, Any]] | None
 ]:
-    concepts = repository.root / "concepts"
-    expand = concepts.is_dir() and not concepts.is_symlink()
+    from memfw.core.ops_config import resolve_concepts_dir
+
+    try:
+        concepts = resolve_concepts_dir(repository.root)
+        expand = concepts.is_dir() and not concepts.is_symlink()
+    except ValueError:
+        expand = False
     page = _clamped_page(limit, mode=mode)
     if mode == "fts":
         fts_scope = (
