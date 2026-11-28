@@ -99,18 +99,31 @@ _ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$")
 
 
 _PRIVACY_RANK = {"none": 0, "local-private": 1, "unknown": 2}
+# ``classify_privacy`` folds public and shared into ``none``. Shared (and its
+# ``fleet`` spelling) is still the narrower audience: catalog-v1 §4 says it
+# wins when both appear. The extra key keeps that choice independent of order
+# without lifting shared up to local-private.
+_SHARED_TOKENS = frozenset({"shared", "fleet"})
 
 
 def _legacy__strictest_privacy(values: Sequence[str]) -> str | None:
-    """Several ``privacy:`` tags: the strictest wins, never the first one.
+    """Several declared privacy values: the strictest wins, never the first.
 
     Tag order must not decide visibility, so ``privacy:none`` next to
-    ``privacy:local-private`` is ``local-private``. The class is literal.
+    ``privacy:local-private`` is ``local-private``, and ``public`` next to
+    ``shared`` is ``shared``. The class of a tag is literal and is decided
+    before this function sees the value.
     """
 
     if not values:
         return None
-    return max(values, key=lambda value: _PRIVACY_RANK[classify_privacy(value)])
+
+    def rank(value: str) -> tuple[int, int]:
+        folded = classify_privacy(value)
+        shared = 1 if str(value).strip().lower() in _SHARED_TOKENS else 0
+        return (_PRIVACY_RANK[folded], shared)
+
+    return max(values, key=rank)
 
 _strictest_privacy = _legacy__strictest_privacy
 
@@ -214,9 +227,10 @@ def meta_from_document(document: MemoryDocument) -> MemoryMeta:
             tag_class = "unknown"
     if not saw_sensitivity:
         tag_class = "none"
-    # ``_strictest_privacy`` ranks public and shared the same, and keeps the
-    # first. A shared sensitivity tag has to replace a public value here,
-    # including one that was already stored, or catalog admission reads public.
+    # Sensitivity tags are not inputs of ``_strictest_privacy``. A literal
+    # shared or fleet sensitivity tag still has to replace a public value
+    # here, including one that was already stored, or catalog admission
+    # reads public. It must not replace local-private, unknown, or shared.
     if (
         saw_shared_sensitivity
         and tag_class != "unknown"
