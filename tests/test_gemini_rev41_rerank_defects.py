@@ -911,6 +911,7 @@ def test_cli_subprocess_rejects_float_rerank_batch_size(tmp_path: Path) -> None:
     env["XDG_CACHE_HOME"] = str(tmp_path)
     env["COLUMNS"] = "200"
     env["NO_COLOR"] = "1"
+    env["_TYPER_FORCE_DISABLE_TERMINAL"] = "1"
     proc = subprocess.run(
         [str(memfw_bin), "notes", "search", "q", "--rerank-batch-size", "20.0"],
         cwd=tmp_path,
