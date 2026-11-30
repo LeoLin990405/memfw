@@ -48,7 +48,7 @@ from collections.abc import Callable
 from typing import Any
 
 import pytest
-from conftest import cli_text, require_attr, require_module, run_cli
+from v08_support import cli_text, require_attr, require_module, run_cli
 
 INVALID = "reranker_invalid"
 ERROR = "reranker_error"

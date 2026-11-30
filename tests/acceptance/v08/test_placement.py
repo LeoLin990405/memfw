@@ -61,7 +61,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from conftest import require_attr, require_module, run_cli
+from v08_support import require_attr, require_module, run_cli
 
 # ---------------------------------------------------------------------------
 # contract literals

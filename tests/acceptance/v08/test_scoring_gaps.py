@@ -30,7 +30,6 @@ from __future__ import annotations
 
 import hashlib
 import importlib
-import importlib.util
 import json
 import os
 import subprocess
@@ -39,32 +38,11 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from v08_support import require_module
 
 # ---------------------------------------------------------------------------
 # the shared fixtures of this directory (a test tool, not product code)
 # ---------------------------------------------------------------------------
-
-
-def _load_sibling_conftest() -> Any:
-    """Load ``tests/acceptance/v08/conftest.py`` by path.
-
-    pytest's module name for a ``conftest.py`` depends on the import mode, so
-    the file is loaded explicitly and only ``require_module`` is taken from it.
-    """
-    path = Path(__file__).with_name("conftest.py")
-    spec = importlib.util.spec_from_file_location("_acceptance_v08_conftest", path)
-    assert spec is not None and spec.loader is not None
-    module = importlib.util.module_from_spec(spec)
-    # The module has to be in ``sys.modules`` before it runs: the conftest
-    # declares dataclasses, and ``dataclasses`` looks the defining module up
-    # there while it builds them.
-    sys.modules[spec.name] = module
-    spec.loader.exec_module(module)
-    return module
-
-
-_CONFTEST = _load_sibling_conftest()
-require_module = _CONFTEST.require_module
 
 # ---------------------------------------------------------------------------
 # constants copied from the contracts

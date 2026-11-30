@@ -42,7 +42,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
 import pytest
-from conftest import (
+from v08_support import (
     FakeRerankServer,
     cli_text,
     require_attr,
