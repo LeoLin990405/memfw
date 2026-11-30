@@ -689,7 +689,7 @@
     },
     {
       "path": "tests/acceptance/write_gate_070/test_write_gate_gaps_mx15.py",
-      "line": 632,
+      "line": 645,
       "rule": "secret_sk",
       "sha256_prefix": "adf3e3ae4c92",
       "reason": "Synthetic OpenSSH hardware security key entry fixture in write-gate acceptance test"
