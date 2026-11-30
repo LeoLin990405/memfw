@@ -118,7 +118,7 @@ def _check_semantic_evidence(rows: Iterable[Any]) -> None:
         return
     try:
         query = _canonical_embedder_fingerprint(_query_embedder())
-        from memfw_catalog_contract.fingerprints import check_embedder  # type: ignore
+        from memfw_catalog_contract.fingerprints import check_embedder
 
         if _FULL64.fullmatch(query) is None:
             raise EmbedderMismatchError

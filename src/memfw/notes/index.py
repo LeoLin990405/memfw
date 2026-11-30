@@ -29,7 +29,7 @@ from array import array
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Final, Protocol
+from typing import Any, Final, Protocol, TypedDict
 
 import yaml
 
@@ -97,11 +97,17 @@ def catalog_embedder_opt_in(
     return (os.environ if environ is None else environ).get(switch) == "1"
 
 
+class CatalogEmbeddingOptions(TypedDict, total=False):
+    version: str
+    query_instruction: str
+    document_instruction: str
+
+
 def catalog_embedding_options(
     environ: Mapping[str, str] | None = None,
     *,
     switch: str = CATALOG_EMBEDDER_NOTES_ENV,
-) -> dict[str, str]:
+) -> CatalogEmbeddingOptions:
     """New embedder fields only while this projection's switch is enabled."""
 
     env = os.environ if environ is None else environ
@@ -117,12 +123,12 @@ def catalog_embedding_options(
 def canonical_embedder_fingerprint(embedder: EmbeddingProvider) -> str:
     """The contract package's full fingerprint for a configured embedder."""
 
-    from memfw_catalog_contract.fingerprints import embedder_fingerprint  # type: ignore
+    from memfw_catalog_contract.fingerprints import embedder_fingerprint
 
     def text(value: Any) -> str:
         return "" if value is None else str(value)
 
-    return embedder_fingerprint(  # type: ignore[no-any-return]
+    return embedder_fingerprint(
         text(getattr(embedder, "model", "")) or type(embedder).__name__,
         text(getattr(embedder, "version", "")),
         int(getattr(embedder, "dimension", 0) or 0),
@@ -918,7 +924,7 @@ class NotesIndex:
                         "SELECT value FROM meta WHERE key='embedding_fingerprint'"
                     ).fetchone()
                     stored = str(row[0] or "") if row is not None else ""
-        return check_embedder(  # type: ignore[no-any-return]
+        return check_embedder(
             canonical_embedder_fingerprint(self.embedder), stored
         )
 
