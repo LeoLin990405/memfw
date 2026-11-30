@@ -13,11 +13,10 @@ Each candidate carries only the reference, QMD's score and a fixed source label
 QMD is ever returned; the kernel reads bodies from the vault after resolve and
 filter.
 
-Standard library plus PyYAML 6.0.3 (MIT, pinned; notes frontmatter is parsed
-with `yaml.safe_load`, the same reading as memfw's own notes index). Depends on
-`memfw-ports` (the `RecallProvider` contract) and nothing else of memfw; memfw
-never imports this package. Import name
-`memfw_adapter_qmd`.
+The adapter uses PyYAML 6.0.3 (MIT, pinned) to read note frontmatter and
+`memfw-ports` for the `RecallProvider` contract. It also declares
+`memfw-catalog-contract` for the optional catalog-admission path below. memfw
+never imports this package. Import name `memfw_adapter_qmd`.
 
 ## External project
 
@@ -85,6 +84,11 @@ directory, e.g. a `current` symlink; re-read when it changes),
 both; `local-private` is refused), `legacy_privacy` (level of a note without a
 `privacy` field, default `local-private`, which returns nothing until set),
 `rescan_seconds` (default 300). Default collection `knowledge-hub`.
+
+Catalog admission for the `qmd` memory adapter is opt-in. Set
+`MEMFW_CATALOG_ADMIT_QMD=1` to load the catalog contract and apply its active
+tombstones. Unset, `0`, empty and whitespace-only values keep the legacy path;
+other values fail closed. The `qmd-notes` adapter does not use this switch.
 
 ## Fail-closed rules
 
