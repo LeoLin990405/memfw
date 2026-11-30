@@ -180,7 +180,8 @@ VALUE_CASES_BLANK = [
 def test_entry_path_invalid_shapes_rejected_before_touching_disk(
     tmp_path: Path, value: Any
 ) -> None:
-    """memory-write-v1.md §2.1: only the six literal values; others WriteValidationError, no disk."""
+    """memory-write-v1.md §2.1: only the six literal values; others WriteValidationError, no \
+disk."""
     meta = _meta()
     fresh = tmp_path / "fresh"
     fresh.mkdir()
@@ -216,7 +217,8 @@ def test_entry_path_invalid_shapes_rejected_before_touching_disk(
 def test_content_missing_blank_or_non_string_rejected_without_write(
     tmp_path: Path, value: Any
 ) -> None:
-    """memory-write-v1.md §2.2: content is required, non-empty after strip; rejection writes nothing."""
+    """memory-write-v1.md §2.2: content is required, non-empty after strip; rejection writes \
+nothing."""
     vault = _seeded_vault(tmp_path)
     before = _snapshot(vault)
     outcome = _attempt(vault, _request(content=value))
@@ -226,9 +228,12 @@ def test_content_missing_blank_or_non_string_rejected_without_write(
 # --------------------------------------------------------------------------- privacy
 
 
-@pytest.mark.parametrize("value", [pytest.param(MISSING, id="missing"), pytest.param(None, id="null")])
+@pytest.mark.parametrize(
+    "value", [pytest.param(MISSING, id="missing"), pytest.param(None, id="null")]
+)
 def test_privacy_absent_is_fail_closed_local_private(tmp_path: Path, value: Any) -> None:
-    """memory-write-v1.md §2.2 privacy + §6 missing_fields: absent privacy -> local-private, flagged."""
+    """memory-write-v1.md §2.2 privacy + §6 missing_fields: absent privacy -> local-private, \
+flagged."""
     vault = tmp_path / "vault"
     vault.mkdir()
     outcome = _attempt(vault, _request(privacy=value))
@@ -263,7 +268,8 @@ def test_privacy_blank_non_string_or_unknown_rejected_without_write(
 
 @pytest.mark.parametrize("value", ["public", "shared", "local-private"])
 def test_each_legal_privacy_value_is_stored_as_given(tmp_path: Path, value: str) -> None:
-    """memory-write-v1.md §2.2: each legal privacy value is kept; no missing_fields when explicit."""
+    """memory-write-v1.md §2.2: each legal privacy value is kept; no missing_fields when \
+explicit."""
     vault = tmp_path / "vault"
     vault.mkdir()
     record = _staged_record(vault, _attempt(vault, _request(privacy=value)), value)
@@ -281,7 +287,9 @@ def test_privacy_case_or_padding_never_stored_non_canonical(tmp_path: Path, valu
         _assert_clean_reject(outcome, before, vault, f"privacy={value!r}")
         return
     record = _staged_record(vault, outcome, f"privacy={value!r}")
-    assert record.frontmatter["privacy"] in {"public", "shared", "local-private"}, record.frontmatter
+    assert record.frontmatter["privacy"] in {"public", "shared", "local-private"}, (
+        record.frontmatter
+    )
     assert record.frontmatter["privacy"] == value.strip().lower(), record.frontmatter
 
 
@@ -292,11 +300,10 @@ LABEL_PREFIXES = ["privacy", "sensitivity", "privacy_class"]
 
 
 @pytest.mark.parametrize("prefix", LABEL_PREFIXES)
-@pytest.mark.parametrize(
-    "declared", [pytest.param(MISSING, id="privacy-missing"), "local-private"]
-)
+@pytest.mark.parametrize("declared", [pytest.param(MISSING, id="privacy-missing"), "local-private"])
 def test_tag_label_prefix_never_widens_privacy(tmp_path: Path, prefix: str, declared: Any) -> None:
-    """memory-write-v1.md §2.2/§3: a ``<prefix>:public`` tag is data; effective privacy stays local-private."""
+    """memory-write-v1.md §2.2/§3: a ``<prefix>:public`` tag is data; effective privacy stays \
+local-private."""
     vault = tmp_path / "vault"
     vault.mkdir()
     outcome = _attempt(vault, _request(privacy=declared, tags=(f"{prefix}:public",)))
@@ -337,7 +344,8 @@ def test_body_frontmatter_label_never_reaches_frontmatter(tmp_path: Path, prefix
     ],
 )
 def test_extra_cannot_replace_server_managed_field(tmp_path: Path, key: str) -> None:
-    """memory-write-v1.md §3.1/§3.2: server-stamped fields cannot be set via extra; nothing written."""
+    """memory-write-v1.md §3.1/§3.2: server-stamped fields cannot be set via extra; nothing \
+written."""
     vault = _seeded_vault(tmp_path)
     before = _snapshot(vault)
     outcome = _attempt(vault, _request(privacy=MISSING, extra={key: "public"}))
@@ -346,7 +354,8 @@ def test_extra_cannot_replace_server_managed_field(tmp_path: Path, key: str) -> 
 
 @pytest.mark.parametrize("key", ["sensitivity", "privacy_class"])
 def test_extra_privacy_like_label_does_not_widen_privacy(tmp_path: Path, key: str) -> None:
-    """memory-write-v1.md §2.2: even if accepted, an extra privacy-like label leaves privacy local-private."""
+    """memory-write-v1.md §2.2: even if accepted, an extra privacy-like label leaves privacy \
+local-private."""
     vault = _seeded_vault(tmp_path)
     before = _snapshot(vault)
     outcome = _attempt(vault, _request(privacy=MISSING, extra={key: "public"}))
@@ -412,7 +421,8 @@ def test_tenant_non_string_rejected_without_write(tmp_path: Path, value: Any) ->
     ],
 )
 def test_tenant_whitespace_or_path_like_never_routes_outside(tmp_path: Path, value: str) -> None:
-    """memory-write-v1.md §3.2/§7: tenant never affects the staged location; frontmatter stays one block."""
+    """memory-write-v1.md §3.2/§7: tenant never affects the staged location; frontmatter stays one \
+block."""
     vault = _seeded_vault(tmp_path)
     before = _snapshot(vault)
     outcome = _attempt(vault, _request(tenant=value))
@@ -431,7 +441,9 @@ def test_tenant_whitespace_or_path_like_never_routes_outside(tmp_path: Path, val
 # --------------------------------------------------------------------------- proposal_id
 
 
-@pytest.mark.parametrize("value", [pytest.param(MISSING, id="missing"), pytest.param(None, id="null")])
+@pytest.mark.parametrize(
+    "value", [pytest.param(MISSING, id="missing"), pytest.param(None, id="null")]
+)
 def test_proposal_id_absent_is_generated_safe(tmp_path: Path, value: Any) -> None:
     """memory-write-v1.md §2.2: missing proposal_id -> server generates a unique safe id."""
     vault = tmp_path / "vault"
@@ -462,7 +474,8 @@ def test_proposal_id_absent_is_generated_safe(tmp_path: Path, value: Any) -> Non
     ],
 )
 def test_proposal_id_invalid_rejected_without_write(tmp_path: Path, value: Any) -> None:
-    """memory-write-v1.md §2.2: a supplied proposal_id must match the safe-id regex; nothing written."""
+    """memory-write-v1.md §2.2: a supplied proposal_id must match the safe-id regex; nothing \
+written."""
     vault = _seeded_vault(tmp_path)
     before = _snapshot(vault)
     outcome = _attempt(vault, _request(proposal_id=value))
@@ -482,7 +495,11 @@ def test_proposal_id_at_max_length_is_accepted_inside_candidates(tmp_path: Path)
 
 
 def _bare_context(**changes: Any) -> Any:
-    values: dict[str, Any] = {"source_app": "mx15-acceptance", "source_session": None, "source_path": None}
+    values: dict[str, Any] = {
+        "source_app": "mx15-acceptance",
+        "source_session": None,
+        "source_path": None,
+    }
     values.update(changes)
     return _meta().SourceContext(**values)
 
@@ -494,10 +511,12 @@ def _hostname_fragments() -> list[str]:
 
 
 @pytest.mark.parametrize(
-    "value", [pytest.param(MISSING, id="missing"), pytest.param(None, id="null"), *VALUE_CASES_BLANK]
+    "value",
+    [pytest.param(MISSING, id="missing"), pytest.param(None, id="null"), *VALUE_CASES_BLANK],
 )
 def test_request_source_session_absent_gets_safe_local_key(tmp_path: Path, value: Any) -> None:
-    """memory-write-v1.md §3.1: no session -> ``local:<pid>:<timestamp>`` without a real host name."""
+    """memory-write-v1.md §3.1: no session -> ``local:<pid>:<timestamp>`` without a real host \
+name."""
     vault = tmp_path / "vault"
     vault.mkdir()
     outcome = _attempt(vault, _request(source_session=value), context=_bare_context())
@@ -509,7 +528,8 @@ def test_request_source_session_absent_gets_safe_local_key(tmp_path: Path, value
 
 
 @pytest.mark.parametrize(
-    "value", [pytest.param(MISSING, id="missing"), pytest.param(None, id="null"), *VALUE_CASES_BLANK]
+    "value",
+    [pytest.param(MISSING, id="missing"), pytest.param(None, id="null"), *VALUE_CASES_BLANK],
 )
 def test_request_source_path_absent_defaults_to_entry_marker(tmp_path: Path, value: Any) -> None:
     """memory-write-v1.md §3.1: no source_path -> ``entry:<entry_path>``."""
@@ -534,7 +554,8 @@ def test_request_source_path_absent_defaults_to_entry_marker(tmp_path: Path, val
 def test_request_source_fields_non_string_rejected_without_write(
     tmp_path: Path, field: str, value: Any
 ) -> None:
-    """memory-write-v1.md §2.2: source_session/source_path are str | None; others rejected cleanly."""
+    """memory-write-v1.md §2.2: source_session/source_path are str | None; others rejected \
+cleanly."""
     vault = _seeded_vault(tmp_path)
     before = _snapshot(vault)
     outcome = _attempt(vault, _request(**{field: value}))
@@ -546,7 +567,8 @@ def test_request_source_fields_non_string_rejected_without_write(
 def test_request_source_fields_path_like_never_route_outside(
     tmp_path: Path, field: str, value: str
 ) -> None:
-    """memory-write-v1.md §3.2/§7: provenance strings are frontmatter data, never path components."""
+    """memory-write-v1.md §3.2/§7: provenance strings are frontmatter data, never path \
+components."""
     vault = _seeded_vault(tmp_path)
     before = _snapshot(vault)
     outcome = _attempt(vault, _request(**{field: value}))
@@ -566,7 +588,8 @@ def test_request_source_fields_path_like_never_route_outside(
 def test_context_source_session_blank_or_non_string_never_stamped_raw(
     tmp_path: Path, value: Any
 ) -> None:
-    """memory-write-v1.md §3.1: a blank/invalid server session is replaced by a safe local key or rejected."""
+    """memory-write-v1.md §3.1: a blank/invalid server session is replaced by a safe local key or \
+rejected."""
     vault = _seeded_vault(tmp_path)
     before = _snapshot(vault)
     try:
@@ -614,7 +637,8 @@ def test_context_source_app_blank_is_unknown_and_quarantined(tmp_path: Path, val
 def test_context_source_app_unsafe_or_non_string_rejected_without_write(
     tmp_path: Path, value: Any
 ) -> None:
-    """memory-write-v1.md §3.1: source_app with / \\ .. NUL is a WriteValidationError; nothing written."""
+    """memory-write-v1.md §3.1: source_app with / \\ .. NUL is a WriteValidationError; nothing \
+written."""
     meta = _meta()
     vault = _seeded_vault(tmp_path)
     before = _snapshot(vault)
@@ -632,7 +656,8 @@ def test_context_source_app_unsafe_or_non_string_rejected_without_write(
 
 @pytest.mark.parametrize("value", ["unknown", "Unknown", "UNKNOWN", " unknown "])
 def test_context_source_app_literal_unknown_is_quarantined(tmp_path: Path, value: str) -> None:
-    """memory-write-v1.md §5.3: an app named unknown is never reviewable (fail-closed for case/padding)."""
+    """memory-write-v1.md §5.3: an app named unknown is never reviewable (fail-closed for \
+case/padding)."""
     vault = tmp_path / "vault"
     vault.mkdir()
     outcome = _attempt(vault, _request(), context=_context(source_app=value))
@@ -684,7 +709,8 @@ IDENTITY_FIELDS = ["actor", "human_decision", "previous_causal", "provenance", "
 def test_request_identity_field_present_is_rejected_without_write(
     tmp_path: Path, field: str, value: Any
 ) -> None:
-    """memory-write-v1.md §2.2 v1.1: any request-supplied identity field -> request_identity_override."""
+    """memory-write-v1.md §2.2 v1.1: any request-supplied identity field -> \
+request_identity_override."""
     meta = _meta()
     vault = _seeded_vault(tmp_path)
     before = _snapshot(vault)
@@ -702,7 +728,8 @@ def test_request_identity_field_present_is_rejected_without_write(
 
 @pytest.mark.parametrize("field", IDENTITY_FIELDS)
 def test_request_identity_field_null_cannot_override_context(tmp_path: Path, field: str) -> None:
-    """memory-write-v1.md §2.2 v1.1: null identity field is no override; server context is stamped."""
+    """memory-write-v1.md §2.2 v1.1: null identity field is no override; server context is \
+stamped."""
     vault = tmp_path / "vault"
     vault.mkdir()
     before = _snapshot(vault)
@@ -719,7 +746,8 @@ def test_request_identity_field_null_cannot_override_context(tmp_path: Path, fie
 
 @pytest.mark.parametrize("field", IDENTITY_FIELDS)
 def test_write_request_object_identity_field_is_rejected(tmp_path: Path, field: str) -> None:
-    """memory-write-v1.md §2.2 v1.1: the structured WriteRequest path is gated like the mapping path."""
+    """memory-write-v1.md §2.2 v1.1: the structured WriteRequest path is gated like the mapping \
+path."""
     meta = _meta()
     vault = _seeded_vault(tmp_path)
     before = _snapshot(vault)
@@ -735,7 +763,9 @@ def test_write_request_object_identity_field_is_rejected(tmp_path: Path, field: 
     _assert_clean_reject(outcome, before, vault, f"WriteRequest({field}={value!r})")
 
 
-@pytest.mark.parametrize("key", ["for_app", "as_app", "agent", "app", "sensitivity", "privacy_class"])
+@pytest.mark.parametrize(
+    "key", ["for_app", "as_app", "agent", "app", "sensitivity", "privacy_class"]
+)
 def test_unlisted_identity_or_label_key_never_overrides(tmp_path: Path, key: str) -> None:
     """memory-write-v1.md §2.2: keys outside the contract never change source_app or privacy."""
     vault = _seeded_vault(tmp_path)
@@ -774,7 +804,8 @@ def test_request_test_mode_cannot_downgrade_server_test_mode(tmp_path: Path, val
 
 @pytest.mark.parametrize("value", [True, 1, "1", "false", "0", " "])
 def test_request_truthy_test_mode_quarantines(tmp_path: Path, value: Any) -> None:
-    """memory-write-v1.md §2.2: bool(request.test_mode) -- any truthy value is fail-closed test mode."""
+    """memory-write-v1.md §2.2: bool(request.test_mode) -- any truthy value is fail-closed test \
+mode."""
     vault = tmp_path / "vault"
     vault.mkdir()
     outcome = _attempt(vault, _request(test_mode=value), context=_context(test_mode=False))
@@ -784,7 +815,8 @@ def test_request_truthy_test_mode_quarantines(tmp_path: Path, value: Any) -> Non
 
 @pytest.mark.parametrize("value", [MISSING, None, False, "", 0])
 def test_request_falsy_test_mode_stays_reviewable(tmp_path: Path, value: Any) -> None:
-    """memory-write-v1.md §2.2: falsy request test_mode with server test_mode off is not quarantined."""
+    """memory-write-v1.md §2.2: falsy request test_mode with server test_mode off is not \
+quarantined."""
     vault = tmp_path / "vault"
     vault.mkdir()
     outcome = _attempt(vault, _request(test_mode=value), context=_context(test_mode=False))
@@ -798,7 +830,8 @@ def test_request_falsy_test_mode_stays_reviewable(tmp_path: Path, value: Any) ->
 
 @pytest.mark.parametrize("value", ["1", "true", "yes"])
 def test_from_env_each_true_test_mode_value(tmp_path: Path, value: str) -> None:
-    """memory-write-v1.md §2.2 from_env: FLEET_MEMORY_TEST_MODE "1"/"true"/"yes" each -> test mode."""
+    """memory-write-v1.md §2.2 from_env: FLEET_MEMORY_TEST_MODE "1"/"true"/"yes" each -> test \
+mode."""
     meta = _meta()
     context = meta.SourceContext.from_env(
         {"FLEET_MEMORY_APP": "mx15-env-app", "FLEET_MEMORY_TEST_MODE": value}
@@ -822,7 +855,8 @@ def test_from_env_non_true_test_mode_values(value: Any) -> None:
 
 
 def test_from_env_resolution_order_each_step() -> None:
-    """memory-write-v1.md §2.2 from_env: FLEET_MEMORY_APP -> MEMFW_APP -> client_name -> "unknown"."""
+    """memory-write-v1.md §2.2 from_env: FLEET_MEMORY_APP -> MEMFW_APP -> client_name -> \
+"unknown"."""
     from_env = _meta().SourceContext.from_env
     both = {"FLEET_MEMORY_APP": "app-a", "MEMFW_APP": "app-b"}
     observed = {
@@ -842,8 +876,18 @@ def test_from_env_resolution_order_each_step() -> None:
 @pytest.mark.parametrize(
     "environ, client_name, allowed",
     [
-        pytest.param({"FLEET_MEMORY_APP": "", "MEMFW_APP": "app-b"}, None, {"app-b", "unknown"}, id="fleet-empty"),
-        pytest.param({"FLEET_MEMORY_APP": "  ", "MEMFW_APP": "app-b"}, None, {"app-b", "unknown"}, id="fleet-ws"),
+        pytest.param(
+            {"FLEET_MEMORY_APP": "", "MEMFW_APP": "app-b"},
+            None,
+            {"app-b", "unknown"},
+            id="fleet-empty",
+        ),
+        pytest.param(
+            {"FLEET_MEMORY_APP": "  ", "MEMFW_APP": "app-b"},
+            None,
+            {"app-b", "unknown"},
+            id="fleet-ws",
+        ),
         pytest.param({"MEMFW_APP": ""}, "client-c", {"client-c", "unknown"}, id="memfw-empty"),
         pytest.param({"MEMFW_APP": " \t"}, "client-c", {"client-c", "unknown"}, id="memfw-ws"),
         pytest.param({}, "", {"unknown"}, id="client-empty"),
@@ -860,7 +904,8 @@ def test_from_env_blank_values_never_yield_blank_app(
 
 
 def test_from_env_eval_app_and_unsafe_app(tmp_path: Path) -> None:
-    """memory-write-v1.md §3.1/§5.2: env-sourced app names get the same eval / unsafe-path handling."""
+    """memory-write-v1.md §3.1/§5.2: env-sourced app names get the same eval / unsafe-path \
+handling."""
     meta = _meta()
     vault = _seeded_vault(tmp_path)
     eval_ctx = meta.SourceContext.from_env({"FLEET_MEMORY_APP": "EVAL-mx15"})
@@ -875,7 +920,9 @@ def test_from_env_eval_app_and_unsafe_app(tmp_path: Path) -> None:
         assert _snapshot(vault) == before
         return
     outcome = _attempt(vault, _request(proposal_id="mx15-env-unsafe"), context=unsafe)
-    assert outcome[0] == "raised" and isinstance(outcome[1], meta.WriteValidationError), _describe(outcome)
+    assert outcome[0] == "raised" and isinstance(outcome[1], meta.WriteValidationError), _describe(
+        outcome
+    )
     _assert_clean_reject(outcome, before, vault, "env ../mx15")
 
 

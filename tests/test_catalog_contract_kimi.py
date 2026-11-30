@@ -330,7 +330,9 @@ def test_projection_resolve_matches_filter_decision_and_distribution(include_ret
             tenant=old_record["tenant"],
             # catalog-v1 §6.4 Legacy-value mapping: a legacy privacy_class=None means
             # "class not available" and is fed to admit as privacy="unknown".
-            privacy="unknown" if old_record["privacy_class"] is None else old_record["privacy_class"],
+            privacy="unknown"
+            if old_record["privacy_class"] is None
+            else old_record["privacy_class"],
             lifecycle=old_record["lifecycle"],
             join_status=old_record["join_status"],
             is_stub=old_record["is_stub"],

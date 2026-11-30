@@ -105,7 +105,7 @@ def sidecar_path(note_file: str, convention: str = SIDECAR_PATH_CONVENTION) -> s
         return note_file
     if convention == SIDECAR_PATH_CONVENTION:
         prefix = "notes/"
-        return note_file[len(prefix):] if note_file.startswith(prefix) else note_file
+        return note_file[len(prefix) :] if note_file.startswith(prefix) else note_file
     raise ValueError(f"unknown sidecar path convention: {convention!r}")
 
 
@@ -347,7 +347,11 @@ class SyntheticVault:
     ) -> Path:
         tag_block = "".join(f"  - {tag}\n" for tag in tags) if tags else "  []\n"
         text = MEMORY_TEMPLATE.format(
-            mid=mid, title=f"Memory {mid}", tenant_yaml=yaml_tenant(tenant), tags=tag_block, body=body
+            mid=mid,
+            title=f"Memory {mid}",
+            tenant_yaml=yaml_tenant(tenant),
+            tags=tag_block,
+            body=body,
         )
         path = self.root / "memories" / f"{mid}.md"
         path.write_text(text, encoding="utf-8")
@@ -381,7 +385,11 @@ class SyntheticVault:
         digest_input = digest_path if digest_path is not None else spelled
         about_block = "".join(f"  - {item}\n" for item in about) if about else "  []\n"
         text = SIDECAR_TEMPLATE.format(
-            path=spelled, tenant_yaml=yaml_tenant(tenant), privacy=privacy, about=about_block, body=body
+            path=spelled,
+            tenant_yaml=yaml_tenant(tenant),
+            privacy=privacy,
+            about=about_block,
+            body=body,
         )
         digest = sidecar_digest(digest_input)
         path = self.root / "note-meta" / f"{digest}.md"
@@ -566,7 +574,7 @@ def projection_rows(database: Path) -> list[dict[str, Any]]:
 # spy: patch the contract package inside the child process
 # ---------------------------------------------------------------------------
 
-_SPY_SITECUSTOMIZE = '''
+_SPY_SITECUSTOMIZE = """
 import json, os, sys
 
 _target = os.environ.get("CS_SPY_FILE")
@@ -619,7 +627,7 @@ if _target:
                 return _orig_validate(self, *args, **kwargs)
 
             _contract.ProjectionRecord.validate = _validate_spy
-'''
+"""
 
 
 def build_with_spy(
@@ -750,9 +758,7 @@ def test_content_hash_is_the_sha256_of_the_note_file_not_the_sidecar(
         sha256_file(vault.root / ALPHA_NOTE_FILE): ALPHA_NOTE_PATH,
         sha256_file(vault.root / BETA_NOTE_FILE): BETA_NOTE_PATH,
     }
-    sidecar_hashes = {
-        sha256_file(path) for path in (vault.root / "note-meta").glob("*.md")
-    }
+    sidecar_hashes = {sha256_file(path) for path in (vault.root / "note-meta").glob("*.md")}
     note_objects = [
         row
         for row in object_rows(vault.database())
@@ -763,8 +769,7 @@ def test_content_hash_is_the_sha256_of_the_note_file_not_the_sidecar(
         content_hash = str(row.get("content_hash") or "")
         assert HEX64_RE.match(content_hash), f"content_hash 不是 64 位小写 hex：{content_hash!r}"
         assert content_hash in note_hashes, (
-            f"{row.get('ref')} 的 content_hash 既不是笔记文件的哈希，"
-            f"也不是任何旁车文件的哈希"
+            f"{row.get('ref')} 的 content_hash 既不是笔记文件的哈希，也不是任何旁车文件的哈希"
         )
         assert content_hash not in sidecar_hashes, "content_hash 取的是旁车文件而不是笔记"
 
@@ -774,13 +779,13 @@ def test_note_tenant_and_privacy_come_from_the_sidecar(catalog_cli, vault: Synth
     proc = build(vault)
     expect_build_ok(proc)
     rows = [
-        row
-        for row in object_rows(vault.database())
-        if ALPHA_NOTE_PATH in str(row.get("ref", ""))
+        row for row in object_rows(vault.database()) if ALPHA_NOTE_PATH in str(row.get("ref", ""))
     ]
     assert rows, "没有找到 alpha 笔记的对象行"
     for row in rows:
-        assert row.get("tenant") == "", f"tenant 不是旁车里的规范值 ''（070-N47）：{row.get('tenant')!r}"
+        assert row.get("tenant") == "", (
+            f"tenant 不是旁车里的规范值 ''（070-N47）：{row.get('tenant')!r}"
+        )
         assert row.get("privacy") == "shared", f"privacy 不是旁车里的值：{row.get('privacy')!r}"
     for row in object_rows(vault.database()):
         assert row.get("privacy") in (None, "public", "shared", "local-private", "unknown"), (
@@ -803,9 +808,7 @@ def test_note_tenant_and_privacy_come_from_the_sidecar(catalog_cli, vault: Synth
         "两种形状都试过）"
     ),
 )
-def test_a_note_without_a_sidecar_follows_the_vault_defaults(
-    catalog_cli, tmp_path: Path
-) -> None:
+def test_a_note_without_a_sidecar_follows_the_vault_defaults(catalog_cli, tmp_path: Path) -> None:
     """Section 3.1: missing note tenant/privacy follows the vault defaults."""
     v = SyntheticVault(tmp_path / "vault-defaults")
     v.set_vault_defaults("default", "shared")
@@ -818,7 +821,9 @@ def test_a_note_without_a_sidecar_follows_the_vault_defaults(
         # 070-N47 (catalog-store-v1 §5): the vault's default tenant is the fixed
         # canonical "" and "this release reads no vault configuration key for
         # it", so the tenant key written above must not change the note tenant.
-        assert row.get("tenant") == "", f"tenant 不是规范值 ''（070-N47，本版不读 vault 配置键）：{row.get('tenant')!r}"
+        assert row.get("tenant") == "", (
+            f"tenant 不是规范值 ''（070-N47，本版不读 vault 配置键）：{row.get('tenant')!r}"
+        )
         assert row.get("privacy") == "shared", f"privacy 没有走 vault 默认：{row.get('privacy')!r}"
 
 
@@ -829,8 +834,7 @@ def test_the_projection_accounting_invariant_holds(catalog_cli, vault: Synthetic
     projections = projection_rows(vault.database())
     if not projections:
         pytest.skip(
-            "影子构建没有登记任何 projections 行（§3.4 与 §9 相互抵牾，见报告），"
-            "无法观测对账不变量"
+            "影子构建没有登记任何 projections 行（§3.4 与 §9 相互抵牾，见报告），无法观测对账不变量"
         )
     objects = object_rows(vault.database())
     for row in projections:
@@ -953,9 +957,7 @@ def _conflicting_vault(tmp_path: Path, name: str) -> SyntheticVault:
     return v
 
 
-def test_one_legacy_id_pointing_at_two_refs_aborts_the_build(
-    catalog_cli, tmp_path: Path
-) -> None:
+def test_one_legacy_id_pointing_at_two_refs_aborts_the_build(catalog_cli, tmp_path: Path) -> None:
     """Section 3.3: a legacy id claiming two refs is a conflict."""
     v = _conflicting_vault(tmp_path, "vault-conflict")
     proc = build(v)
@@ -972,9 +974,7 @@ def test_two_legacy_ids_for_one_ref_in_one_namespace_aborts_the_build(
     assert proc.returncode != 0, "同一命名空间里两个旧编号指向同一个 ref 时构建必须失败"
 
 
-def test_the_conflict_error_has_exactly_the_documented_shape(
-    catalog_cli, tmp_path: Path
-) -> None:
+def test_the_conflict_error_has_exactly_the_documented_shape(catalog_cli, tmp_path: Path) -> None:
     """Section 3.3: the machine readable failure, no other fields."""
     v = _conflicting_vault(tmp_path, "vault-conflict")
     proc = build(v)
@@ -1190,9 +1190,7 @@ def test_the_export_arrays_use_the_contract_sorting(catalog_cli, vault: Syntheti
     assert links == sorted(links), "links 没有按 (relation, src, dst, origin, …) 排序"
 
 
-def test_absent_optional_values_use_the_fixed_defaults(
-    catalog_cli, vault: SyntheticVault
-) -> None:
+def test_absent_optional_values_use_the_fixed_defaults(catalog_cli, vault: SyntheticVault) -> None:
     """Section 8: structurally absent optional values are not omitted at random."""
     proc = build(vault)
     expect_build_ok(proc)
@@ -1204,9 +1202,7 @@ def test_absent_optional_values_use_the_fixed_defaults(
         assert set(legacy) == {"legacy_id", "ref"}, f"legacy_ids 成员多了字段：{sorted(legacy)}"
 
 
-def test_candidate_file_order_does_not_change_the_link_rows(
-    catalog_cli, tmp_path: Path
-) -> None:
+def test_candidate_file_order_does_not_change_the_link_rows(catalog_cli, tmp_path: Path) -> None:
     """Sections 6 and 8: the filesystem enumeration order is irrelevant."""
     rows = [
         {
@@ -1282,9 +1278,7 @@ def test_a_conversation_store_is_outside_the_rebuild_identity(
 # ===========================================================================
 
 
-def test_a_vault_relative_sidecar_path_is_an_unknown_path(
-    catalog_cli, tmp_path: Path
-) -> None:
+def test_a_vault_relative_sidecar_path_is_an_unknown_path(catalog_cli, tmp_path: Path) -> None:
     """Section 5 (070-N03): the sidecar path is relative to the *notes root*.
 
     Aligned 2026-11-26.  This test used to pin the 07:18 wording of §5
@@ -1317,18 +1311,14 @@ def test_a_vault_relative_sidecar_path_is_an_unknown_path(
     assert not v.database().exists(), "失败的首次构建留下了 catalog.sqlite3（§7）"
 
 
-def test_the_sidecar_lives_at_the_digest_of_its_path(
-    catalog_cli, vault: SyntheticVault
-) -> None:
+def test_the_sidecar_lives_at_the_digest_of_its_path(catalog_cli, vault: SyntheticVault) -> None:
     """Section 5: note-meta/<sha256(path)>.md, the digest of the NFC path."""
     proc = build(vault)
     expect_build_ok(proc)
     expected = vault.root / "note-meta" / f"{sidecar_digest(ALPHA_NOTE_PATH)}.md"
     assert expected.exists(), f"旁车没有放在 note-meta/<sha256(path)>.md：{expected}"
     rows = [
-        row
-        for row in object_rows(vault.database())
-        if ALPHA_NOTE_PATH in str(row.get("ref", ""))
+        row for row in object_rows(vault.database()) if ALPHA_NOTE_PATH in str(row.get("ref", ""))
     ]
     assert rows, "旁车没有被读取（笔记对象不存在）"
 
@@ -1412,9 +1402,7 @@ def test_an_invalid_sidecar_privacy_fails_closed(catalog_cli, tmp_path: Path) ->
     proc = build(v)
     if proc.returncode == 0:
         rows = [
-            row
-            for row in object_rows(v.database())
-            if ALPHA_NOTE_PATH in str(row.get("ref", ""))
+            row for row in object_rows(v.database()) if ALPHA_NOTE_PATH in str(row.get("ref", ""))
         ]
         assert not rows, "非法的隐私值没有 fail closed，笔记仍然进了目录库"
 
@@ -1425,12 +1413,7 @@ def test_about_must_be_a_list(catalog_cli, tmp_path: Path) -> None:
     v.add_note(ALPHA_NOTE_FILE, heading=ALPHA_HEADING, body=ALPHA_BODY_MARK)
     path = v.root / "note-meta" / f"{sidecar_digest(ALPHA_NOTE_PATH)}.md"
     path.write_text(
-        "---\n"
-        f"path: {ALPHA_NOTE_PATH}\n"
-        'tenant: ""\n'
-        "privacy: shared\n"
-        "about: concept:example\n"
-        "---\n",
+        f'---\npath: {ALPHA_NOTE_PATH}\ntenant: ""\nprivacy: shared\nabout: concept:example\n---\n',
         encoding="utf-8",
     )
     proc = build(v)
@@ -1466,16 +1449,12 @@ def test_the_sidecar_body_is_ignored(catalog_cli, vault: SyntheticVault) -> None
     assert SIDECAR_BODY_MARK.encode("ascii") not in blob, "旁车正文被复制进了目录库"
 
 
-def test_a_candidate_link_is_loaded_as_candidate_origin(
-    catalog_cli, vault: SyntheticVault
-) -> None:
+def test_a_candidate_link_is_loaded_as_candidate_origin(catalog_cli, vault: SyntheticVault) -> None:
     """Section 6: candidate rows are loaded with origin=candidate."""
     proc = build(vault)
     expect_build_ok(proc)
     candidates = [
-        row
-        for row in link_rows(vault.database())
-        if str(row.get("origin")) == "candidate"
+        row for row in link_rows(vault.database()) if str(row.get("origin")) == "candidate"
     ]
     assert candidates, "候选边没有以 candidate 来源进入 links"
     row = candidates[0]
@@ -1521,7 +1500,7 @@ def test_a_candidate_weight_must_be_finite(catalog_cli, tmp_path: Path, literal:
         [
             '{"relation":"cites","src":"mem:m-alpha",'
             f'"dst":"kh:{ALPHA_NOTE_PATH}#{ALPHA_HEADING}","origin":"candidate",'
-            f'"weight":{literal},"evidence":{{"producer":"acceptance-test"}}}}' 
+            f'"weight":{literal},"evidence":{{"producer":"acceptance-test"}}}}'
         ],
     )
     proc = build(v)
@@ -1559,9 +1538,7 @@ def test_candidate_optional_fields_default_to_null(catalog_cli, vault: Synthetic
     proc = build(vault)
     expect_build_ok(proc)
     candidates = [
-        row
-        for row in link_rows(vault.database())
-        if str(row.get("origin")) == "candidate"
+        row for row in link_rows(vault.database()) if str(row.get("origin")) == "candidate"
     ]
     assert candidates
     for row in candidates:
@@ -1714,9 +1691,9 @@ def test_loading_candidates_never_approves_them(catalog_cli, tmp_path: Path) -> 
         for row in object_rows(with_cand.database())
     }
     assert before == after, "候选文件改变了对象行（候选被批准了？）"
-    assert any(
-        str(row.get("origin")) == "candidate" for row in link_rows(with_cand.database())
-    ), "候选边没有以 candidate 进入 links"
+    assert any(str(row.get("origin")) == "candidate" for row in link_rows(with_cand.database())), (
+        "候选边没有以 candidate 进入 links"
+    )
 
 
 # ===========================================================================
@@ -1755,9 +1732,7 @@ def test_a_successful_build_leaves_no_temporary_files(catalog_cli, vault: Synthe
         )
 
 
-def test_a_successful_build_leaves_a_complete_catalogue(
-    catalog_cli, vault: SyntheticVault
-) -> None:
+def test_a_successful_build_leaves_a_complete_catalogue(catalog_cli, vault: SyntheticVault) -> None:
     """Sections 7: the commit point installs a complete catalogue."""
     proc = build(vault)
     expect_build_ok(proc)
@@ -1773,25 +1748,32 @@ def _failure_modes() -> list[tuple[str, Any]]:
     """The failure kinds the contract says must preserve the old catalogue."""
     return [
         ("malformed-candidate", lambda v: v.add_candidates("bad.jsonl", ["{not json"])),
-        ("unknown-relation", lambda v: v.add_candidates(
-            "bad.jsonl",
-            [
-                {
-                    "relation": "no-such-relation",
-                    "src": "mem:m-alpha",
-                    "dst": f"kh:{ALPHA_NOTE_PATH}#{ALPHA_HEADING}",
-                    "origin": "candidate",
-                    "weight": 0.5,
-                    "evidence": {"producer": "acceptance-test"},
-                }
-            ],
-        )),
-        ("bad-sidecar-digest", lambda v: v.add_sidecar(
-            ALPHA_NOTE_PATH, tenant="", privacy="shared", about=(), digest_path="other.md"
-        )),
-        ("bad-privacy", lambda v: v.add_sidecar(
-            ALPHA_NOTE_PATH, tenant="", privacy="not-a-class", about=()
-        )),
+        (
+            "unknown-relation",
+            lambda v: v.add_candidates(
+                "bad.jsonl",
+                [
+                    {
+                        "relation": "no-such-relation",
+                        "src": "mem:m-alpha",
+                        "dst": f"kh:{ALPHA_NOTE_PATH}#{ALPHA_HEADING}",
+                        "origin": "candidate",
+                        "weight": 0.5,
+                        "evidence": {"producer": "acceptance-test"},
+                    }
+                ],
+            ),
+        ),
+        (
+            "bad-sidecar-digest",
+            lambda v: v.add_sidecar(
+                ALPHA_NOTE_PATH, tenant="", privacy="shared", about=(), digest_path="other.md"
+            ),
+        ),
+        (
+            "bad-privacy",
+            lambda v: v.add_sidecar(ALPHA_NOTE_PATH, tenant="", privacy="not-a-class", about=()),
+        ),
         ("legacy-conflict", lambda v: v.add_memory("m-gamma", tags=("fleet_path:alpha",))),
     ]
 
@@ -1819,9 +1801,7 @@ def test_a_failed_build_keeps_the_old_catalogue_byte_for_byte(
 
 
 @pytest.mark.parametrize("mode", [name for name, _ in _failure_modes()])
-def test_a_failed_build_leaves_no_partial_catalogue(
-    catalog_cli, tmp_path: Path, mode: str
-) -> None:
+def test_a_failed_build_leaves_no_partial_catalogue(catalog_cli, tmp_path: Path, mode: str) -> None:
     """Section 7: a crashed or cancelled build cannot expose a partial catalogue."""
     v = SyntheticVault(tmp_path / f"vault-partial-{mode}")
     v.add_memory("m-alpha", tags=("fleet_path:alpha",))
@@ -1972,7 +1952,7 @@ def _spy_entries(call: dict[str, Any]) -> list[tuple[str, Any]]:
     entries: list[tuple[str, Any]] = []
     for key, value in call.get("files") or []:
         if isinstance(value, str) and value.startswith("bytes:"):
-            value = bytes.fromhex(value[len("bytes:"):])
+            value = bytes.fromhex(value[len("bytes:") :])
         entries.append((str(key), value))
     return entries
 
@@ -1990,9 +1970,9 @@ def test_the_head_is_computed_by_the_contract_function(
         assert str(call.get("result")) == stored, (
             "存下来的 head 不是契约函数返回的值（被加了前缀/盐/改动过？）"
         )
-        assert contract_package.authority_content_head(
-            _spy_entries(call), call.get("meta")
-        ) == stored, "存下来的 head 不等于契约算法对同一组输入的结果"
+        assert (
+            contract_package.authority_content_head(_spy_entries(call), call.get("meta")) == stored
+        ), "存下来的 head 不等于契约算法对同一组输入的结果"
 
 
 def test_the_head_covers_the_rebuildable_l0_snapshot(catalog_cli, vault, tmp_path) -> None:

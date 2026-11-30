@@ -37,8 +37,9 @@ import os
 import sqlite3
 import subprocess
 import sys
+from collections.abc import Sequence
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any
 
 import pytest
 
@@ -104,7 +105,9 @@ def tail(proc: subprocess.CompletedProcess, n: int = 800) -> str:
 def require_catalog_cli(tmp_path: Path) -> None:
     proc = run_cli(tmp_path, "catalog", "build", "--help")
     if proc.returncode != 0:
-        pytest.fail(f"`memfw catalog build` 不可用（本 ref 未实现 catalog-store-v1）：\n{tail(proc)}")
+        pytest.fail(
+            f"`memfw catalog build` 不可用（本 ref 未实现 catalog-store-v1）：\n{tail(proc)}"
+        )
 
 
 def make_vault(root: Path, memory_tenants: Sequence[str], sidecar_tenant: str) -> Path:
@@ -135,7 +138,7 @@ def note_rows(root: Path) -> list[dict[str, Any]]:
     con = sqlite3.connect(db.resolve().as_uri() + "?mode=ro", uri=True)
     try:
         cols = [r[1] for r in con.execute("PRAGMA table_info(objects)")]
-        out = [dict(zip(cols, row)) for row in con.execute("SELECT * FROM objects")]
+        out = [dict(zip(cols, row, strict=False)) for row in con.execute("SELECT * FROM objects")]
     finally:
         con.close()
     return [r for r in out if r.get("ref") == NOTE_REF]
@@ -167,12 +170,16 @@ def _mismatch_params() -> list[Any]:
 
 
 @pytest.mark.parametrize("memory_tenants", MEMORY_SETS)
-def test_n47_canonical_empty_sidecar_tenant_builds(tmp_path: Path, memory_tenants: Sequence[str]) -> None:
+def test_n47_canonical_empty_sidecar_tenant_builds(
+    tmp_path: Path, memory_tenants: Sequence[str]
+) -> None:
     """§5: ``tenant: ""`` is the canonical value; it builds and the note row keeps ``""``."""
     require_catalog_cli(tmp_path)
     root = make_vault(tmp_path / "v", memory_tenants, "")
     proc = build(tmp_path, root)
-    assert proc.returncode == 0, f"记忆 tenant={list(memory_tenants)!r} + 旁车 tenant \"\" 应构建成功：\n{tail(proc)}"
+    assert proc.returncode == 0, (
+        f'记忆 tenant={list(memory_tenants)!r} + 旁车 tenant "" 应构建成功：\n{tail(proc)}'
+    )
     rows = note_rows(root)
     assert len(rows) == 1, f"笔记对象行数 {len(rows)}：{rows}"
     assert rows[0].get("tenant") == "", f"笔记行 tenant 应为 ''，实际 {rows[0].get('tenant')!r}"
@@ -182,14 +189,16 @@ def test_n47_canonical_empty_sidecar_tenant_builds(tmp_path: Path, memory_tenant
 def test_n47_non_canonical_sidecar_tenant_fails_the_build(
     tmp_path: Path, memory_tenants: Sequence[str], sidecar_tenant: str
 ) -> None:
-    """§5: any sidecar tenant other than ``""`` is a tenant mismatch, whatever the memories carry."""
+    """§5: any sidecar tenant other than ``""`` is a tenant mismatch, whatever the memories \
+carry."""
     require_catalog_cli(tmp_path)
     root = make_vault(tmp_path / "v", memory_tenants, sidecar_tenant)
     proc = build(tmp_path, root)
     db = root / "catalog.sqlite3"
     stored = note_rows(root) if db.exists() else "<无 catalog.sqlite3>"
     assert proc.returncode != 0, (
-        f"记忆 tenant={list(memory_tenants)!r} + 旁车 tenant {sidecar_tenant!r}：契约要求 tenant mismatch "
+        f"记忆 tenant={list(memory_tenants)!r} + 旁车 tenant {sidecar_tenant!r}："
+        f"契约要求 tenant mismatch "
         f"构建失败，却成功；笔记行 {stored}\n{tail(proc)}"
     )
     assert not db.exists(), "失败的首次构建留下了 catalog.sqlite3（§7）"

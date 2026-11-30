@@ -31,11 +31,11 @@ import os
 import sqlite3
 import subprocess
 import sys
+from collections.abc import Mapping
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any
 
 import pytest
-
 from conftest import NOW, record
 
 # ---------------------------------------------------------------------------
@@ -171,7 +171,9 @@ def test_a_missing_or_empty_tenant_does_not_match_a_named_tenant(value: Any, pna
     assert got[0] is not None, f"{pname}: tenant={show(value)} 在 profile tenant=t1 下被放行：{got}"
 
 
-@pytest.mark.parametrize("value", ["   ", "\t", " t1", "t1 "], ids=["spaces", "tab", "lead", "trail"])
+@pytest.mark.parametrize(
+    "value", ["   ", "\t", " t1", "t1 "], ids=["spaces", "tab", "lead", "trail"]
+)
 @pytest.mark.parametrize("pname", sorted(TENANT_PROFILES))
 def test_a_whitespace_tenant_is_not_folded_into_another_tenant(value: str, pname: str) -> None:
     """catalog-v1 §6.1/§6.2/§6.4 tenant rule; 规范缺口：空白 tenant 契约未定义。
@@ -194,9 +196,14 @@ def test_a_whitespace_tenant_is_not_folded_into_another_tenant(value: str, pname
 
 @pytest.mark.parametrize(
     "value",
-    [pytest.param(MISSING, id="missing"), pytest.param("", id="empty"),
-     pytest.param("   ", id="spaces"), pytest.param("\t", id="tab"),
-     pytest.param("t1", id="t1"), pytest.param("other", id="other")],
+    [
+        pytest.param(MISSING, id="missing"),
+        pytest.param("", id="empty"),
+        pytest.param("   ", id="spaces"),
+        pytest.param("\t", id="tab"),
+        pytest.param("t1", id="t1"),
+        pytest.param("other", id="other"),
+    ],
 )
 def test_compat_tenant_handling_matches_the_recall_policy(legacy, value: Any) -> None:
     """catalog-v1 §6.1: compat is exactly ``recall.policy.evaluate`` + ``compat_fts``.
@@ -228,8 +235,12 @@ def test_compat_tenant_handling_matches_the_recall_policy(legacy, value: Any) ->
 
 @pytest.mark.parametrize(
     "value",
-    [pytest.param(MISSING, id="missing"), pytest.param("", id="empty"),
-     pytest.param("   ", id="spaces"), pytest.param("manual", id="manual")],
+    [
+        pytest.param(MISSING, id="missing"),
+        pytest.param("", id="empty"),
+        pytest.param("   ", id="spaces"),
+        pytest.param("manual", id="manual"),
+    ],
 )
 def test_compat_source_handling_matches_the_recall_policy(legacy, value: Any) -> None:
     """catalog-v1 §6.1 step 3: exact source, then allowed sources == ``evaluate``."""
@@ -238,8 +249,15 @@ def test_compat_source_handling_matches_the_recall_policy(legacy, value: Any) ->
 
     rec = with_field("source", value)
     meta = MemoryMeta(
-        memory_id="mem:alpha", tenant="", source=rec.get("source", ""), privacy="public",
-        status="unconfirmed", lifecycle="active", tier="hot", layer="current", lifecycle_join="ok",
+        memory_id="mem:alpha",
+        tenant="",
+        source=rec.get("source", ""),
+        privacy="public",
+        status="unconfirmed",
+        lifecycle="active",
+        tier="hot",
+        layer="current",
+        lifecycle_join="ok",
     )
     for kwargs in ({}, {"source": "manual"}, {"allowed_sources": ("manual",)}):
         import dataclasses
@@ -251,7 +269,9 @@ def test_compat_source_handling_matches_the_recall_policy(legacy, value: Any) ->
         assert old_t == new_t, f"source={show(value)} {kwargs}: 旧 {old_t} 新 {new_t}"
 
 
-@pytest.mark.parametrize("value", [MISSING, None, "   ", "\t"], ids=["missing", "null", "spaces", "tab"])
+@pytest.mark.parametrize(
+    "value", [MISSING, None, "   ", "\t"], ids=["missing", "null", "spaces", "tab"]
+)
 def test_a_blank_source_never_satisfies_a_named_source(value: Any) -> None:
     """catalog-v1 §6.1 step 3: a profile that names a source refuses a blank one."""
     cat = contract()
@@ -295,10 +315,14 @@ def test_a_whitespace_privacy_is_classified_like_its_normalized_form(value: str)
     assert got == want, f"privacy={value!r} (normalize={canonical!r})：admit {got} vs {want}"
 
 
-@pytest.mark.parametrize("value", [None, "", "   ", "\t", 123, True, b"public"],
-                         ids=["null", "empty", "spaces", "tab", "int", "bool", "bytes"])
+@pytest.mark.parametrize(
+    "value",
+    [None, "", "   ", "\t", 123, True, b"public"],
+    ids=["null", "empty", "spaces", "tab", "int", "bool", "bytes"],
+)
 def test_normalize_privacy_on_blank_and_non_string_input(value: Any) -> None:
-    """catalog-v1 §4: null/empty -> public (table), whitespace-only -> unknown, non-string -> unknown.
+    """catalog-v1 §4: null/empty -> public (table), whitespace-only -> unknown, non-string -> \
+unknown.
 
     Aligned 2026-11-26 to catalog-v1 :98 and :100-101 (070-N46): "Empty" is
     the zero-length string; a whitespace-only value is not empty and maps to
@@ -322,13 +346,18 @@ def _assert_local_private(cat: Any, obj: Mapping[str, Any], what: str) -> None:
     assert got["strict"][0] == "privacy", f"{what}: strict {got}"
     assert got["build+off_host"][0] is not None, f"{what}: off-host 放行了 {got}"
     assert got["resolve"][0] == "filtered_privacy", f"{what}: resolve {got}"
-    assert got["compat+privacy"][0] is None and "privacy:local-private" in got["compat+privacy"][1], (
-        f"{what}: compat+privacy 应放行并带 privacy:local-private 标签 {got}"
-    )
+    assert (
+        got["compat+privacy"][0] is None and "privacy:local-private" in got["compat+privacy"][1]
+    ), f"{what}: compat+privacy 应放行并带 privacy:local-private 标签 {got}"
 
 
-def _assert_classified_like_field(cat: Any, obj: Mapping[str, Any], field_value: str, what: str,
-                                  profiles: Mapping[str, Any] = PRIVACY_PROFILES) -> None:
+def _assert_classified_like_field(
+    cat: Any,
+    obj: Mapping[str, Any],
+    field_value: str,
+    what: str,
+    profiles: Mapping[str, Any] = PRIVACY_PROFILES,
+) -> None:
     """catalog-v1 §4 :104-106: strictest class wins, so a public record plus one
     tag of class X behaves exactly like a record whose privacy field is X
     (``mystery`` stands for ``unknown``)."""
@@ -337,7 +366,9 @@ def _assert_classified_like_field(cat: Any, obj: Mapping[str, Any], field_value:
     assert got == want, f"{what}: {got} vs privacy 字段={field_value!r} {want}"
 
 
-@pytest.mark.parametrize("privacy", [MISSING, None, "public", "shared"], ids=["missing", "null", "public", "shared"])
+@pytest.mark.parametrize(
+    "privacy", [MISSING, None, "public", "shared"], ids=["missing", "null", "public", "shared"]
+)
 def test_the_sensitivity_private_tag_makes_the_object_local_private(privacy: Any) -> None:
     """catalog-v1 §4: "local-private, private sensitivity tag -> local-private".
 
@@ -356,7 +387,9 @@ def test_a_case_variant_of_the_sensitivity_prefix_still_counts(tag: str) -> None
     _assert_local_private(cat, record(tags=(tag,)), tag)
 
 
-@pytest.mark.parametrize("tag", ["SENSITIVITY:PRIVATE", "sensitivity: private", "sensitivity:Private"])
+@pytest.mark.parametrize(
+    "tag", ["SENSITIVITY:PRIVATE", "sensitivity: private", "sensitivity:Private"]
+)
 def test_a_case_or_spacing_variant_of_the_sensitivity_class_is_unknown(tag: str) -> None:
     """catalog-v1 §4 :112-115 (Leo 2026-11-26): the ``<class>`` after the colon is
     compared literally -- not case-folded, not trimmed -- so these are ``unknown``.
@@ -378,10 +411,14 @@ def test_a_sensitivity_public_tag_is_public() -> None:
     ``public``, consistent with ``test_rulings_r2_k2.py``.
     """
     cat = contract()
-    _assert_classified_like_field(cat, record(tags=("sensitivity:public",)), "public", "sensitivity:public")
+    _assert_classified_like_field(
+        cat, record(tags=("sensitivity:public",)), "public", "sensitivity:public"
+    )
 
 
-@pytest.mark.parametrize("tag", ["sensitivity:local-private", "sensitivity:", "sensitivity:mystery"])
+@pytest.mark.parametrize(
+    "tag", ["sensitivity:local-private", "sensitivity:", "sensitivity:mystery"]
+)
 def test_any_other_sensitivity_tag_value_fails_closed_off_host(tag: str) -> None:
     """catalog-v1 §4 "anything else -> unknown" and §6.3 off-host safeguard.
 
@@ -394,7 +431,9 @@ def test_any_other_sensitivity_tag_value_fails_closed_off_host(tag: str) -> None
     assert got["strict"][0] is not None, f"{tag}: strict 放行 {got}"
 
 
-@pytest.mark.parametrize("tag", [" sensitivity:private", "sensitivity:private ", "\tsensitivity:private"])
+@pytest.mark.parametrize(
+    "tag", [" sensitivity:private", "sensitivity:private ", "\tsensitivity:private"]
+)
 def test_surrounding_whitespace_around_the_sensitivity_tag_is_trimmed(tag: str) -> None:
     """catalog-v1 §4 :106-107: "A tag is recognised after trimming surrounding whitespace".
 
@@ -422,11 +461,19 @@ def test_a_sensitivity_marker_not_at_the_start_of_the_tag_is_not_the_prefix(tag:
 
 @pytest.mark.parametrize(
     ("tag", "field_value"),
-    [("privacy:local-private", "local-private"), ("Privacy:local-private", "local-private"),
-     ("privacy:unknown", "mystery"), ("privacy:private", "mystery"), ("Privacy:Local-Private", "mystery")],
+    [
+        ("privacy:local-private", "local-private"),
+        ("Privacy:local-private", "local-private"),
+        ("privacy:unknown", "mystery"),
+        ("privacy:private", "mystery"),
+        ("Privacy:Local-Private", "mystery"),
+    ],
 )
-def test_a_privacy_prefixed_tag_takes_part_and_the_strictest_wins(tag: str, field_value: str) -> None:
-    """catalog-v1 §4 :104-110 (070-N45) + :112-115 (literal class) + :97 (``private`` only in a sensitivity tag).
+def test_a_privacy_prefixed_tag_takes_part_and_the_strictest_wins(
+    tag: str, field_value: str
+) -> None:
+    """catalog-v1 §4 :104-110 (070-N45) + :112-115 (literal class) + :97 (``private`` only in a \
+sensitivity tag).
 
     Aligned 2026-11-26: the old test ``..._does_not_override_the_privacy_field``
     pinned the pre-N45 behaviour (a ``privacy:`` tag is ignored, so
@@ -461,10 +508,14 @@ def test_a_public_or_shared_privacy_tag_does_not_tighten_a_public_record(tag: st
 @pytest.mark.parametrize(
     "value",
     [
-        None, "",
+        None,
+        "",
         pytest.param("   ", id="spaces"),
         pytest.param("\t", id="tab"),
-        "none", "NULL", " null ", "public",
+        "none",
+        "NULL",
+        " null ",
+        "public",
     ],
     ids=["null", "empty", "spaces", "tab", "str-none", "str-NULL", "pad-null", "public"],
 )
@@ -522,10 +573,13 @@ def test_a_scalar_profile_key_rejects_null_and_non_strings(key: str, value: Any)
 
 
 @pytest.mark.parametrize(
-    "key", ["tenants", "allowed_sources", "clearance", "skip_privacy", "kind_set", "excluded_statuses"]
+    "key",
+    ["tenants", "allowed_sources", "clearance", "skip_privacy", "kind_set", "excluded_statuses"],
 )
 @pytest.mark.parametrize(
-    "value", ["", "   ", "x", 123, (None,), (123,)], ids=["empty-str", "spaces-str", "str", "int", "null-item", "int-item"]
+    "value",
+    ["", "   ", "x", 123, (None,), (123,)],
+    ids=["empty-str", "spaces-str", "str", "int", "null-item", "int-item"],
 )
 def test_a_sequence_profile_key_rejects_strings_and_non_string_items(key: str, value: Any) -> None:
     """catalog-v1 §6: "String sequences must be real sequences, not strings"."""
@@ -535,7 +589,9 @@ def test_a_sequence_profile_key_rejects_strings_and_non_string_items(key: str, v
         cat.admit(record(), {**base, key: value})
 
 
-@pytest.mark.parametrize("value", [(), ("",), ("   ",), None], ids=["empty", "empty-item", "spaces-item", "null"])
+@pytest.mark.parametrize(
+    "value", [(), ("",), ("   ",), None], ids=["empty", "empty-item", "spaces-item", "null"]
+)
 @pytest.mark.parametrize("privacy", ["local-private", "unknown", "mystery"])
 def test_a_blank_clearance_never_opens_the_stricter_classes(value: Any, privacy: str) -> None:
     """catalog-v1 §4 (unknown always fails closed) and §6.2 (strict default clearance).
@@ -618,9 +674,24 @@ def test_every_stage_honours_the_tenant_key_it_accepts(pname: str, key: str, val
 
 @pytest.mark.parametrize(
     ("field", "value"),
-    [("join_status", MISSING), ("join_status", ""), ("lifecycle", MISSING), ("lifecycle", ""),
-     ("lifecycle", None), ("lifecycle", "   "), ("lifecycle", "\t")],
-    ids=["join-missing", "join-empty", "life-missing", "life-empty", "life-null", "life-spaces", "life-tab"],
+    [
+        ("join_status", MISSING),
+        ("join_status", ""),
+        ("lifecycle", MISSING),
+        ("lifecycle", ""),
+        ("lifecycle", None),
+        ("lifecycle", "   "),
+        ("lifecycle", "\t"),
+    ],
+    ids=[
+        "join-missing",
+        "join-empty",
+        "life-missing",
+        "life-empty",
+        "life-null",
+        "life-spaces",
+        "life-tab",
+    ],
 )
 def test_a_blank_join_or_lifecycle_never_yields_a_blank_reason(field: str, value: Any) -> None:
     """admit-everywhere-v1 §2: "Empty join/lifecycle has fixed reason codes, never an empty string".
@@ -649,14 +720,46 @@ def test_a_whitespace_join_status_has_a_fixed_build_reason(value: str) -> None:
 
 @pytest.mark.parametrize(
     "value",
-    [None, "", "   ", "\t", 123, True, b"mem:a", ["mem:a"], " mem:a", "mem:a ", "mem: a", "mem:", "kh:", "kh:#x"],
-    ids=["null", "empty", "spaces", "tab", "int", "bool", "bytes", "list", "lead", "trail", "inner", "mem-empty",
-         "kh-empty", "kh-heading-only"],
+    [
+        None,
+        "",
+        "   ",
+        "\t",
+        123,
+        True,
+        b"mem:a",
+        ["mem:a"],
+        " mem:a",
+        "mem:a ",
+        "mem: a",
+        "mem:",
+        "kh:",
+        "kh:#x",
+    ],
+    ids=[
+        "null",
+        "empty",
+        "spaces",
+        "tab",
+        "int",
+        "bool",
+        "bytes",
+        "list",
+        "lead",
+        "trail",
+        "inner",
+        "mem-empty",
+        "kh-empty",
+        "kh-heading-only",
+    ],
 )
 def test_a_blank_padded_or_non_string_ref_is_refused(value: Any) -> None:
-    """catalog-v1 §2: malformed/lossy untrusted input -> ``None``; the constructor raises ValueError."""
+    """catalog-v1 §2: malformed/lossy untrusted input -> ``None``; the constructor raises \
+ValueError."""
     cat = contract()
-    assert cat.parse_object_ref(value) is None, f"parse_object_ref({value!r}) = {cat.parse_object_ref(value)!r}"
+    assert cat.parse_object_ref(value) is None, (
+        f"parse_object_ref({value!r}) = {cat.parse_object_ref(value)!r}"
+    )
     assert cat.normalize_object_ref(value) is None, f"normalize_object_ref({value!r})"
     with pytest.raises(ValueError):
         cat.ObjectRef(value)
@@ -672,7 +775,9 @@ def test_a_whitespace_note_path_is_kept_not_collapsed() -> None:
     cat = contract()
     once = cat.normalize_object_ref("kh: ")
     assert once is not None and once != "kh:", f"kh: -> {once!r}"
-    assert cat.normalize_object_ref(once) == once, f"不幂等：{once!r} -> {cat.normalize_object_ref(once)!r}"
+    assert cat.normalize_object_ref(once) == once, (
+        f"不幂等：{once!r} -> {cat.normalize_object_ref(once)!r}"
+    )
 
 
 @pytest.mark.parametrize("value", [None, "", "   ", 123], ids=["null", "empty", "spaces", "int"])
@@ -753,7 +858,9 @@ def child_env(tmp_path: Path, extra: Mapping[str, str] | None = None) -> dict[st
     return env
 
 
-def run_cli(tmp_path: Path, *args: str, env: Mapping[str, str] | None = None) -> subprocess.CompletedProcess:
+def run_cli(
+    tmp_path: Path, *args: str, env: Mapping[str, str] | None = None
+) -> subprocess.CompletedProcess:
     return subprocess.run(
         [sys.executable, "-c", _CLI, *args],
         capture_output=True,
@@ -785,7 +892,9 @@ def make_vault(
     for name in ("memories", "notes", "note-meta", "_candidates/links"):
         (root / name).mkdir(parents=True, exist_ok=True)
     (root / "vault.yaml").write_text(VAULT_YAML, encoding="utf-8")
-    (root / "memories" / "m-a.md").write_text(MEMORY.format(tenant_line=tenant_line), encoding="utf-8")
+    (root / "memories" / "m-a.md").write_text(
+        MEMORY.format(tenant_line=tenant_line), encoding="utf-8"
+    )
     (root / "notes" / NOTE_PATH).write_text("# Alpha\n\nMX15BODYMARK note body\n", encoding="utf-8")
     digest = hashlib.sha256(NOTE_PATH.encode("utf-8")).hexdigest()
     if sidecar_raw is not None:
@@ -811,7 +920,7 @@ def objects(root: Path) -> list[dict[str, Any]]:
     con = sqlite3.connect(db.resolve().as_uri() + "?mode=ro", uri=True)
     try:
         cols = [r[1] for r in con.execute("PRAGMA table_info(objects)")]
-        return [dict(zip(cols, row)) for row in con.execute("SELECT * FROM objects")]
+        return [dict(zip(cols, row, strict=False)) for row in con.execute("SELECT * FROM objects")]
     finally:
         con.close()
 
@@ -824,15 +933,21 @@ def row_for(root: Path, ref: str) -> dict[str, Any]:
 
 def assert_build_refused(tmp_path: Path, root: Path, what: str) -> None:
     proc = build(tmp_path, root)
-    assert proc.returncode != 0, f"{what}：构建应失败，却成功了；对象 {objects(root) if (root / 'catalog.sqlite3').exists() else []}"
+    assert proc.returncode != 0, (
+        f"{what}：构建应失败，却成功了；"
+        f"对象 {objects(root) if (root / 'catalog.sqlite3').exists() else []}"
+    )
     assert not (root / "catalog.sqlite3").exists(), f"{what}：失败的构建留下了 catalog.sqlite3"
     assert "MX15BODYMARK" not in proc.stdout + proc.stderr, f"{what}：错误输出带出了正文"
     assert "Traceback" not in proc.stderr, f"{what}：未处理异常\n{tail(proc)}"
 
 
 @pytest.mark.parametrize("variant", ["missing", *YAML_VALUES])
-def test_a_sidecar_path_that_is_not_a_real_string_fails_the_build(tmp_path: Path, variant: str) -> None:
-    """catalog-store-v1 §5: "path is required and must equal the path used for the filename digest"."""
+def test_a_sidecar_path_that_is_not_a_real_string_fails_the_build(
+    tmp_path: Path, variant: str
+) -> None:
+    """catalog-store-v1 §5: "path is required and must equal the path used for the filename \
+digest"."""
     require_command(tmp_path, "catalog")
     sc = dict(SIDECAR_OK)
     sc["path"] = None if variant == "missing" else YAML_VALUES[variant]
@@ -841,7 +956,9 @@ def test_a_sidecar_path_that_is_not_a_real_string_fails_the_build(tmp_path: Path
 
 
 @pytest.mark.parametrize("variant", ["missing", "null", "spaces", "int", "list", "bool"])
-def test_a_sidecar_tenant_that_is_absent_or_not_a_tenant_fails_the_build(tmp_path: Path, variant: str) -> None:
+def test_a_sidecar_tenant_that_is_absent_or_not_a_tenant_fails_the_build(
+    tmp_path: Path, variant: str
+) -> None:
     """catalog-store-v1 §5: "tenant is required in a confirmed sidecar"."""
     require_command(tmp_path, "catalog")
     sc = dict(SIDECAR_OK)
@@ -851,7 +968,8 @@ def test_a_sidecar_tenant_that_is_absent_or_not_a_tenant_fails_the_build(tmp_pat
 
 
 def test_an_empty_sidecar_tenant_is_the_default_tenant(tmp_path: Path) -> None:
-    """catalog-store-v1 §5 "the vault's canonical tenant value"; 规范缺口：'' 是否算 required 已给出。
+    """catalog-store-v1 §5 "the vault's canonical tenant value"; 规范缺口：'' 是否算 required \
+已给出。
 
     Measured: ``tenant: ''`` builds and the note row has tenant ``""`` (the
     same value a note without a sidecar gets).  Pinned: it is never replaced
@@ -865,7 +983,9 @@ def test_an_empty_sidecar_tenant_is_the_default_tenant(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize("variant", ["missing", "int", "list", "bool"])
-def test_a_sidecar_privacy_that_is_absent_or_not_a_string_fails_the_build(tmp_path: Path, variant: str) -> None:
+def test_a_sidecar_privacy_that_is_absent_or_not_a_string_fails_the_build(
+    tmp_path: Path, variant: str
+) -> None:
     """catalog-store-v1 §5: "privacy is required ... invalid/unknown values fail closed"."""
     require_command(tmp_path, "catalog")
     sc = dict(SIDECAR_OK)
@@ -875,7 +995,9 @@ def test_a_sidecar_privacy_that_is_absent_or_not_a_string_fails_the_build(tmp_pa
 
 
 @pytest.mark.parametrize("variant", ["null", "empty", "spaces"])
-def test_a_blank_sidecar_privacy_follows_the_contract_vocabulary(tmp_path: Path, variant: str) -> None:
+def test_a_blank_sidecar_privacy_follows_the_contract_vocabulary(
+    tmp_path: Path, variant: str
+) -> None:
     """catalog-store-v1 §5 ("canonical class or accepted legacy spelling") + catalog-v1 §4.
 
     规范缺口（有风险）：§5 说 privacy 必填，§4 又把 null/'' 当合法旧写法映射成 public。
@@ -893,7 +1015,9 @@ def test_a_blank_sidecar_privacy_follows_the_contract_vocabulary(tmp_path: Path,
     if proc.returncode != 0:
         return  # failing the build is the stricter, also acceptable reading
     stored = row_for(root, f"kh:{NOTE_PATH}").get("privacy")
-    assert stored == cat.normalize_privacy(raw), f"privacy={variant}: 存为 {stored!r}，契约词表给 {cat.normalize_privacy(raw)!r}"
+    assert stored == cat.normalize_privacy(raw), (
+        f"privacy={variant}: 存为 {stored!r}，契约词表给 {cat.normalize_privacy(raw)!r}"
+    )
 
 
 @pytest.mark.parametrize("variant", ["null", "empty", "spaces", "int"])
@@ -947,8 +1071,11 @@ def test_a_non_string_memory_tenant_fails_the_build(tmp_path: Path) -> None:
 
 @pytest.mark.parametrize("field", ["relation", "src", "dst"])
 @pytest.mark.parametrize("variant", ["missing", "null", "empty", "spaces", "int"])
-def test_a_blank_or_non_string_candidate_endpoint_fails_the_build(tmp_path: Path, field: str, variant: str) -> None:
-    """catalog-store-v1 §6: required fields; "an invalid endpoint or an unknown relation fails the build"."""
+def test_a_blank_or_non_string_candidate_endpoint_fails_the_build(
+    tmp_path: Path, field: str, variant: str
+) -> None:
+    """catalog-store-v1 §6: required fields; "an invalid endpoint or an unknown relation fails the \
+build"."""
     require_command(tmp_path, "catalog")
     row = dict(GOOD_CANDIDATE)
     if variant == "missing":
@@ -961,13 +1088,32 @@ def test_a_blank_or_non_string_candidate_endpoint_fails_the_build(tmp_path: Path
 
 @pytest.mark.parametrize(
     ("field", "value"),
-    [("weight", None), ("weight", "0.5"), ("weight", True), ("evidence", None), ("evidence", "x"),
-     ("evidence", []), ("origin", None), ("origin", ""), ("origin", " candidate")],
-    ids=["weight-null", "weight-str", "weight-bool", "evidence-null", "evidence-str", "evidence-list",
-         "origin-null", "origin-empty", "origin-padded"],
+    [
+        ("weight", None),
+        ("weight", "0.5"),
+        ("weight", True),
+        ("evidence", None),
+        ("evidence", "x"),
+        ("evidence", []),
+        ("origin", None),
+        ("origin", ""),
+        ("origin", " candidate"),
+    ],
+    ids=[
+        "weight-null",
+        "weight-str",
+        "weight-bool",
+        "evidence-null",
+        "evidence-str",
+        "evidence-list",
+        "origin-null",
+        "origin-empty",
+        "origin-padded",
+    ],
 )
 def test_a_mistyped_candidate_field_fails_the_build(tmp_path: Path, field: str, value: Any) -> None:
-    """catalog-store-v1 §6: weight is a finite JSON number, evidence a JSON object, origin literally "candidate"."""
+    """catalog-store-v1 §6: weight is a finite JSON number, evidence a JSON object, origin \
+literally "candidate"."""
     require_command(tmp_path, "catalog")
     row = {**GOOD_CANDIDATE, field: value}
     root = make_vault(tmp_path / "v", candidate=json.dumps(row))
@@ -994,8 +1140,18 @@ def _qmd_vault(tmp_path: Path) -> Path:
     proc = run_cli(tmp_path, "init", str(root))
     assert proc.returncode == 0, tail(proc)
     for privacy in ("public", "shared", "local-private"):
-        proc = run_cli(tmp_path, "add", "--root", str(root), "--title", f"synthetic {privacy}",
-                       "--body", "synthetic body", "--privacy", privacy)
+        proc = run_cli(
+            tmp_path,
+            "add",
+            "--root",
+            str(root),
+            "--title",
+            f"synthetic {privacy}",
+            "--body",
+            "synthetic body",
+            "--privacy",
+            privacy,
+        )
         assert proc.returncode == 0, tail(proc)
     return root
 
@@ -1012,7 +1168,9 @@ def _switch_state(tmp_path: Path, root: Path, value: str | None, tag: str) -> di
     """
     out = tmp_path / f"out-{tag}"
     extra = {} if value is None else {"MEMFW_CATALOG_ADMIT_QMD": value}
-    proc = run_cli(tmp_path, "projection", "export", "--root", str(root), "--out", str(out), env=extra)
+    proc = run_cli(
+        tmp_path, "projection", "export", "--root", str(root), "--out", str(out), env=extra
+    )
     assert proc.returncode == 0, f"MEMFW_CATALOG_ADMIT_QMD={value!r} 导出失败：\n{tail(proc)}"
     doc = json.loads(proc.stdout.strip().splitlines()[-1])
     return doc["counts"]
@@ -1059,11 +1217,19 @@ def mkl_vault(tmp_path: Path) -> Path:
 
 @pytest.mark.parametrize(
     ("value", "why"),
-    [("", "empty"), ("   ", "empty"), ("kh:", "invalid"), ("kh: ", "invalid"), ("123", "invalid"),
-     ("mem:m-a", "invalid")],
+    [
+        ("", "empty"),
+        ("   ", "empty"),
+        ("kh:", "invalid"),
+        ("kh: ", "invalid"),
+        ("123", "invalid"),
+        ("mem:m-a", "invalid"),
+    ],
     ids=["empty", "spaces", "kh-empty", "kh-space", "digits", "memory-ref"],
 )
-def test_cited_by_refuses_a_blank_or_non_note_ref(tmp_path: Path, mkl_vault: Path, value: str, why: str) -> None:
+def test_cited_by_refuses_a_blank_or_non_note_ref(
+    tmp_path: Path, mkl_vault: Path, value: str, why: str
+) -> None:
     """memory-knowledge-links-v1 §3: cited-by takes one note ref and canonicalizes it.
 
     A blank or non-note ref is refused with a nonzero exit and a readable
@@ -1087,16 +1253,20 @@ def test_cited_by_canonicalizes_a_legacy_note_ref(tmp_path: Path, mkl_vault: Pat
     canonical_doc = json.loads(canonical.stdout.strip().splitlines()[-1])
     assert legacy_ref.returncode == 0, f"note:alpha.md 被拒：{tail(legacy_ref)}"
     legacy_doc = json.loads(legacy_ref.stdout.strip().splitlines()[-1])
-    assert legacy_doc == canonical_doc, (
-        f"note: -> {tail(legacy_ref)}\nkh: -> {tail(canonical)}"
-    )
+    assert legacy_doc == canonical_doc, f"note: -> {tail(legacy_ref)}\nkh: -> {tail(canonical)}"
 
 
-@pytest.mark.parametrize("command", [("graph", "cited-by", "kh:alpha.md"), ("card-search", "probe")],
-                         ids=["cited-by", "card-search"])
+@pytest.mark.parametrize(
+    "command",
+    [("graph", "cited-by", "kh:alpha.md"), ("card-search", "probe")],
+    ids=["cited-by", "card-search"],
+)
 @pytest.mark.parametrize("value", ["", "   ", "unknown", "mystery"])
-def test_a_blank_or_unknown_clearance_is_refused(tmp_path: Path, mkl_vault: Path, command: tuple, value: str) -> None:
-    """memory-knowledge-links-v1 §3/§4 (visibility, "unknown ... drops"); catalog-v1 §4 unknown fails closed.
+def test_a_blank_or_unknown_clearance_is_refused(
+    tmp_path: Path, mkl_vault: Path, command: tuple, value: str
+) -> None:
+    """memory-knowledge-links-v1 §3/§4 (visibility, "unknown ... drops"); catalog-v1 §4 unknown \
+fails closed.
 
     A clearance that is blank or names ``unknown`` cannot be used to widen the
     read: the CLI refuses it with a nonzero exit.
@@ -1107,13 +1277,17 @@ def test_a_blank_or_unknown_clearance_is_refused(tmp_path: Path, mkl_vault: Path
     assert "Traceback" not in proc.stderr, tail(proc)
 
 
-@pytest.mark.parametrize("command", [("graph", "cited-by", "kh:alpha.md"), ("card-search", "probe")],
-                         ids=["cited-by", "card-search"])
+@pytest.mark.parametrize(
+    "command",
+    [("graph", "cited-by", "kh:alpha.md"), ("card-search", "probe")],
+    ids=["cited-by", "card-search"],
+)
 @pytest.mark.parametrize("value", ["", "   "], ids=["empty", "spaces"])
 def test_a_blank_tenant_option_does_not_crash_a_read_only_lane(
     tmp_path: Path, mkl_vault: Path, command: tuple, value: str
 ) -> None:
-    """memory-knowledge-links-v1 §3/§4 (read-only, tenants must agree); 规范缺口：空白 --tenant 语义未定义。
+    """memory-knowledge-links-v1 §3/§4 (read-only, tenants must agree); 规范缺口：空白 --tenant \
+语义未定义。
 
     Measured: accepted; on an empty vault the result is empty.  Pinned: no
     crash, valid JSON, nothing returned.  Whether whitespace means "no tenant"
@@ -1134,7 +1308,8 @@ def test_a_blank_tenant_option_does_not_crash_a_read_only_lane(
 
 @pytest.mark.parametrize("value", ["", "   ", "\t"], ids=["empty", "spaces", "tab"])
 def test_a_blank_card_query_returns_no_cards(tmp_path: Path, mkl_vault: Path, value: str) -> None:
-    """memory-knowledge-links-v1 §4: lexical card lane, bounded and stable; a blank query matches nothing."""
+    """memory-knowledge-links-v1 §4: lexical card lane, bounded and stable; a blank query matches \
+nothing."""
     require_command(tmp_path, "card-search")
     proc = run_cli(tmp_path, "card-search", value, "--root", str(mkl_vault))
     assert proc.returncode == 0, tail(proc)

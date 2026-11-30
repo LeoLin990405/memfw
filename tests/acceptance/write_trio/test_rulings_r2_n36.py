@@ -165,13 +165,17 @@ def _assert_n36_reject(
         f"{label}: expected WriteValidationError, got {_describe(outcome)}; disk {disk}"
     )
     assert isinstance(value, ValueError), f"{label}: {_describe(outcome)}"
-    assert after == before, f"{label}: vault changed on rejection; disk {disk}; {_describe(outcome)}"
+    assert after == before, (
+        f"{label}: vault changed on rejection; disk {disk}; {_describe(outcome)}"
+    )
 
 
 def _assert_staged_ok(vault: Path, outcome: tuple[str, Any], label: str) -> None:
     kind, value = outcome
     files = sorted(p.relative_to(vault).as_posix() for p in vault.rglob("*") if p.is_file())
-    assert kind == "result", f"{label}: expected staged result, got {_describe(outcome)}; files={files}"
+    assert kind == "result", (
+        f"{label}: expected staged result, got {_describe(outcome)}; files={files}"
+    )
     assert value.staged is True and value.rejected is False, (
         f"{label}: {_describe(outcome)}; files={files}"
     )
@@ -225,7 +229,8 @@ def test_extra_exact_reserved_key_rejected_without_write(tmp_path: Path, key: st
 
 @pytest.mark.parametrize("key", WILDCARD_RESERVED)
 def test_extra_wildcard_reserved_key_rejected_without_write(tmp_path: Path, key: str) -> None:
-    """§2.2 070-N36: source_* / lint_* / quarantine* in extra -> WriteValidationError, nothing written."""
+    """§2.2 070-N36: source_* / lint_* / quarantine* in extra -> WriteValidationError, nothing \
+written."""
     vault = _seeded_vault(tmp_path)
     before = _snapshot(vault)
     outcome = _attempt(vault, _request(extra={key: "synthetic"}))
@@ -242,7 +247,7 @@ def test_extra_reserved_key_rejected_on_fresh_vault_touches_nothing(tmp_path: Pa
     assert list(fresh.iterdir()) == [], f"fresh vault touched: {list(fresh.rglob('*'))}"
 
 
-# --------------------------------------------------------------------------- negatives: value boundaries
+# -------------------------------------- negatives: value boundaries
 
 VALUE_CASES = [
     pytest.param(None, id="none"),
@@ -258,7 +263,9 @@ VALUE_CASES = [
 
 
 @pytest.mark.parametrize("value", VALUE_CASES)
-@pytest.mark.parametrize("key", ["privacy", "sensitivity_class", "source_app", "lint_flags", "quarantine"])
+@pytest.mark.parametrize(
+    "key", ["privacy", "sensitivity_class", "source_app", "lint_flags", "quarantine"]
+)
 def test_extra_reserved_key_rejected_regardless_of_value(
     tmp_path: Path, key: str, value: Any
 ) -> None:
@@ -269,7 +276,7 @@ def test_extra_reserved_key_rejected_regardless_of_value(
     _assert_n36_reject(outcome, before, vault, f"extra[{key!r}]={value!r}")
 
 
-# --------------------------------------------------------------------------- negatives: combinations
+# -------------------------------------- negatives: combinations
 
 
 @pytest.mark.parametrize(
@@ -285,8 +292,11 @@ def test_extra_reserved_key_rejected_regardless_of_value(
         pytest.param({"topic": "x", "created_at": None}, id="legal-and-reserved-none"),
     ],
 )
-def test_extra_multiple_or_mixed_reserved_keys_rejected(tmp_path: Path, extra: dict[str, Any]) -> None:
-    """§2.2 070-N36: several reserved keys, or reserved mixed with legal keys -> reject, no write."""
+def test_extra_multiple_or_mixed_reserved_keys_rejected(
+    tmp_path: Path, extra: dict[str, Any]
+) -> None:
+    """§2.2 070-N36: several reserved keys, or reserved mixed with legal keys -> reject, no \
+write."""
     vault = _seeded_vault(tmp_path)
     before = _snapshot(vault)
     outcome = _attempt(vault, _request(extra=extra))
@@ -329,8 +339,10 @@ def test_extra_without_reserved_keys_still_stages(tmp_path: Path, extra: Any) ->
 # 〔判断〕3. 通配语义：本文件按 glob 理解 `source_*` 与 `quarantine*`（`*` 可匹配空串），
 #    因此 "source_"、"lint_"、"quarantine" 算命中；契约没有明说 `*` 可否为空。
 # 〔判断〕4. extra 是否写进 frontmatter：契约 §2.2/§3 未规定 extra 的落盘位置与格式
-#    （裁定单只把「原样进 frontmatter」记作现象），故正例只断言暂存成功，不断言键出现在 frontmatter。
-# 〔判断〕5. 非字符串键（如 extra={1: "x"}）或嵌套 dict 里的保留键（extra={"meta": {"privacy": ...}}）
+#    （裁定单只把「原样进 frontmatter」记作现象），故正例只断言暂存成功，不断言
+#    键出现在 frontmatter。
+# 〔判断〕5. 非字符串键（如 extra={1: "x"}）或嵌套 dict 里的保留键
+#    （extra={"meta": {"privacy": ...}}）
 #    是否检查，契约未写，本文件不断言。
 # 〔判断〕6. 拒绝的时机：契约只说 WriteValidationError + 不写盘，未说 coerce_write_request /
 #    WriteRequest 构造时是否就拒；本文件只经 stage_write 验证。

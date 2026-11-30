@@ -82,7 +82,9 @@ def _isolated(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
 # --------------------------------------------------------------------------- helpers
 
 
-def git(cwd: Path, *args: str, env_extra: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+def git(
+    cwd: Path, *args: str, env_extra: dict[str, str] | None = None
+) -> subprocess.CompletedProcess[str]:
     env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
     env.pop("MEMFW_PRERECEIVE_CONFIG", None)
     env.update(
@@ -97,12 +99,19 @@ def git(cwd: Path, *args: str, env_extra: dict[str, str] | None = None) -> subpr
     if env_extra:
         env.update(env_extra)
     return subprocess.run(
-        ["git", "-C", str(cwd), *args], capture_output=True, text=True, env=env, timeout=60, check=False
+        ["git", "-C", str(cwd), *args],
+        capture_output=True,
+        text=True,
+        env=env,
+        timeout=60,
+        check=False,
     )
 
 
 def ok(proc: subprocess.CompletedProcess[str]) -> subprocess.CompletedProcess[str]:
-    assert proc.returncode == 0, f"git failed rc={proc.returncode}\nstdout={proc.stdout}\nstderr={proc.stderr}"
+    assert proc.returncode == 0, (
+        f"git failed rc={proc.returncode}\nstdout={proc.stdout}\nstderr={proc.stderr}"
+    )
     return proc
 
 
@@ -137,7 +146,10 @@ def hook_with_config(bare: Path, cfg: Path) -> None:
 def hook_with_args(bare: Path, *args: str) -> None:
     hook = bare / "hooks" / "pre-receive"
     quoted = " ".join(f"'{a}'" for a in args)
-    hook.write_text(f"#!/bin/sh\nexec '{sys.executable}' -m memfw.meta.ide_prereceive {quoted}\n", encoding="utf-8")
+    hook.write_text(
+        f"#!/bin/sh\nexec '{sys.executable}' -m memfw.meta.ide_prereceive {quoted}\n",
+        encoding="utf-8",
+    )
     hook.chmod(0o755)
 
 
@@ -228,9 +240,14 @@ def preconditions(
     audit = tmp / "audit-window.jsonl"
     audit.write_text("".join(json.dumps(r) + "\n" for r in records), encoding="utf-8")
     inv_path = tmp / "inventory.json"
-    inv_path.write_text(json.dumps(inventory if inventory is not None else inv_doc()), encoding="utf-8")
+    inv_path.write_text(
+        json.dumps(inventory if inventory is not None else inv_doc()), encoding="utf-8"
+    )
     cfg = m.PreReceiveConfig(
-        mode="enforce", audit_log_path=audit, committer_inventory_path=inv_path, leo_approved=leo_approved
+        mode="enforce",
+        audit_log_path=audit,
+        committer_inventory_path=inv_path,
+        leo_approved=leo_approved,
     )
     status = m.check_enforce_preconditions(cfg, as_of=NOW)
     print("precondition status:", status)
@@ -247,7 +264,9 @@ def drop_key(doc: dict[str, Any], key: str) -> dict[str, Any]:
 
 
 @pytest.mark.parametrize("env_value", [None, ""], ids=["env-unset", "env-empty"])
-def test_default_off_hook_without_config_allows_violating_push(tmp_path: Path, env_value: str | None) -> None:
+def test_default_off_hook_without_config_allows_violating_push(
+    tmp_path: Path, env_value: str | None
+) -> None:
     """obsidian-ide-enforce-v1.md §1 默认关闭 + §4.2 audit 恒放行 + §7 MEMFW_PRERECEIVE_CONFIG。
 
     No --config and MEMFW_PRERECEIVE_CONFIG unset/empty: the hook must run in
@@ -273,7 +292,8 @@ def test_default_off_hook_without_config_allows_violating_push(tmp_path: Path, e
 
 
 def test_default_off_json_config_without_switch_keys(tmp_path: Path) -> None:
-    """obsidian-ide-enforce-v1.md §2.1 DEFAULT_MODE / §2.4 PreReceiveConfig.from_json_file 默认值。"""
+    """obsidian-ide-enforce-v1.md §2.1 DEFAULT_MODE / §2.4 PreReceiveConfig.from_json_file \
+默认值。"""
     m = _m()
     for payload in ({}, {"audit_log_path": str(tmp_path / "a.jsonl")}):
         path = tmp_path / "cfg.json"
@@ -311,7 +331,9 @@ def test_invalid_mode_value_never_becomes_enforce(tmp_path: Path, value: Any) ->
         assert direct.mode == "audit"
 
 
-@pytest.mark.parametrize("value", [None, False, 0, "", _DROP], ids=["null", "false", "zero", "empty", "missing"])
+@pytest.mark.parametrize(
+    "value", [None, False, 0, "", _DROP], ids=["null", "false", "zero", "empty", "missing"]
+)
 def test_switch_falsy_json_values_stay_off(tmp_path: Path, value: Any) -> None:
     """obsidian-ide-enforce-v1.md §2.4 leo_approved=False / force_check=False 默认关闭。"""
     m = _m()
@@ -327,7 +349,8 @@ def test_switch_falsy_json_values_stay_off(tmp_path: Path, value: Any) -> None:
 
 
 def test_leo_approved_false_like_strings_do_not_approve(tmp_path: Path) -> None:
-    """obsidian-ide-enforce-v1.md §2.4 leo_approved: bool、§4.1 第 3 项 `config.leo_approved is True`。"""
+    """obsidian-ide-enforce-v1.md §2.4 leo_approved: bool、§4.1 第 3 项 `config.leo_approved is \
+True`。"""
     m = _m()
     wrong = {}
     for value in ("false", "False", "no", "0", "off", " false "):
@@ -361,7 +384,8 @@ def test_force_check_false_like_strings_do_not_enable_bypass(tmp_path: Path) -> 
 
 
 def test_force_check_string_false_does_not_lock_real_push(tmp_path: Path) -> None:
-    """obsidian-ide-enforce-v1.md §4.2「不意外锁死推送」端到端：mode=enforce、无审计历史、force_check="false"。"""
+    """obsidian-ide-enforce-v1.md \
+§4.2「不意外锁死推送」端到端：mode=enforce、无审计历史、force_check="false"。"""
     bare, work = repos(tmp_path)
     hook_with_config(bare, write_cfg(tmp_path, mode="enforce", force_check="false"))
     (work / "bad.md").write_text(BAD_NOTE, encoding="utf-8")
@@ -375,7 +399,8 @@ def test_force_check_string_false_does_not_lock_real_push(tmp_path: Path) -> Non
 
 
 def test_cli_leo_flag_alone_or_without_history_does_not_enforce(tmp_path: Path) -> None:
-    """obsidian-ide-enforce-v1.md §7 CLI --leo-approved / --mode、§4.2 前提未过降级、§8 Checkpoint 2。"""
+    """obsidian-ide-enforce-v1.md §7 CLI --leo-approved / --mode、§4.2 前提未过降级、§8 Checkpoint \
+2。"""
     bare, work = repos(tmp_path)
     audit = tmp_path / "cli-audit.jsonl"
     hook_with_args(bare, "--leo-approved", "--audit-log", str(audit))
@@ -397,7 +422,7 @@ def test_cli_leo_flag_alone_or_without_history_does_not_enforce(tmp_path: Path) 
     assert event["precondition_blocked"] is True and event["precondition_reasons"]
 
 
-# --------------------------------------------------------------------------- preconditions / identity
+# -------------------------------------- preconditions / identity
 
 
 def test_precondition_leo_approved_must_be_literal_true(tmp_path: Path) -> None:
@@ -434,7 +459,8 @@ def test_audit_log_empty_committer_is_not_uninventoried(tmp_path: Path, value: A
 
 @pytest.mark.parametrize("value", ["IDE-AUTHOR-A", "ide-author-b"])
 def test_audit_log_unknown_committer_is_uninventoried(tmp_path: Path, value: str) -> None:
-    """obsidian-ide-enforce-v1.md §3：日志中的非空 committer 不在 committers 中 → uninventoried_committer（大小写变体不算同一人）。"""
+    """obsidian-ide-enforce-v1.md §3：日志中的非空 committer 不在 committers 中 → \
+uninventoried_committer（大小写变体不算同一人）。"""
     status = preconditions(tmp_path, extra_record=audit_rec(NOW, committer=value))
     assert status.allowed is False
     assert "uninventoried_committer" in status.reasons
@@ -451,7 +477,9 @@ def test_audit_log_odd_committer_values_do_not_crash(tmp_path: Path, value: Any)
     assert isinstance(status.allowed, bool)
 
 
-@pytest.mark.parametrize("value", [None, "", "   ", 123, _DROP], ids=["null", "empty", "blank", "int", "missing"])
+@pytest.mark.parametrize(
+    "value", [None, "", "   ", 123, _DROP], ids=["null", "empty", "blank", "int", "missing"]
+)
 def test_inventory_committer_id_invalid_values_rejected(tmp_path: Path, value: Any) -> None:
     """obsidian-ide-enforce-v1.md §3 CommitterInventoryEntry.committer_id；§4.1 第 2 项盘点完备。"""
     doc = inv_doc()
@@ -470,7 +498,9 @@ def test_inventory_committer_id_invalid_values_rejected(tmp_path: Path, value: A
     assert status.inventory_valid is False
 
 
-@pytest.mark.parametrize("value", [None, "", "   ", "root", 5], ids=["null", "empty", "blank", "unknown", "int"])
+@pytest.mark.parametrize(
+    "value", [None, "", "   ", "root", 5], ids=["null", "empty", "blank", "unknown", "int"]
+)
 def test_inventory_role_outside_enum_rejected(tmp_path: Path, value: Any) -> None:
     """obsidian-ide-enforce-v1.md §3 role 枚举 ide_user|service_apply|automation|admin。"""
     doc = inv_doc()
@@ -489,7 +519,8 @@ def test_inventory_role_outside_enum_rejected(tmp_path: Path, value: Any) -> Non
 
 
 def test_inventory_role_key_missing_is_spec_gap(tmp_path: Path) -> None:
-    """obsidian-ide-enforce-v1.md §3（规范缺口：role 键缺失时是否判 invalid 未写明，校验规则清单不含 role）。
+    """obsidian-ide-enforce-v1.md §3（规范缺口：role 键缺失时是否判 invalid \
+未写明，校验规则清单不含 role）。
 
     Observed on 56422e7e: missing ``role`` is accepted while null/""/unknown are
     refused.  Only asserts a status comes back; the value is printed.
@@ -501,7 +532,9 @@ def test_inventory_role_key_missing_is_spec_gap(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize("field", ["verified", "complete"])
-@pytest.mark.parametrize("value", [None, False, "", 0, _DROP], ids=["null", "false", "empty", "zero", "missing"])
+@pytest.mark.parametrize(
+    "value", [None, False, "", 0, _DROP], ids=["null", "false", "empty", "zero", "missing"]
+)
 def test_inventory_flags_falsy_values_rejected(tmp_path: Path, field: str, value: Any) -> None:
     """obsidian-ide-enforce-v1.md §3：`complete is True`、每个 entry `verified is True`。"""
     doc = inv_doc()
@@ -543,7 +576,9 @@ def test_inventory_flags_must_be_literal_true(tmp_path: Path, field: str) -> Non
 
 
 @pytest.mark.parametrize("value", [[""], ["   "], [COMMITTER]], ids=["empty", "blank", "known"])
-def test_inventory_any_unverified_committer_entry_rejected(tmp_path: Path, value: list[str]) -> None:
+def test_inventory_any_unverified_committer_entry_rejected(
+    tmp_path: Path, value: list[str]
+) -> None:
     """obsidian-ide-enforce-v1.md §3：`len(unverified_committers) == 0`（含空串 / 空白项）。"""
     doc = inv_doc()
     doc["unverified_committers"] = value
@@ -551,7 +586,7 @@ def test_inventory_any_unverified_committer_entry_rejected(tmp_path: Path, value
     assert status.allowed is False
 
 
-# --------------------------------------------------------------------------- who may approve ("sign")
+# -------------------------------------- who may approve ("sign")
 
 
 def test_kimi10_replay_unscoped_decision_ref_rejected_only_in_enforce(tmp_path: Path) -> None:
@@ -570,7 +605,12 @@ def test_kimi10_replay_unscoped_decision_ref_rejected_only_in_enforce(tmp_path: 
     bare, work = repos(enforce_dir)
     hook_with_config(
         bare,
-        write_cfg(enforce_dir, mode="enforce", force_check=True, approved_decision_refs=["decision:synthetic-approved"]),
+        write_cfg(
+            enforce_dir,
+            mode="enforce",
+            force_check=True,
+            approved_decision_refs=["decision:synthetic-approved"],
+        ),
     )
     add_meta(work, "approved.md")
     commit(work, message)
@@ -582,7 +622,10 @@ def test_kimi10_replay_unscoped_decision_ref_rejected_only_in_enforce(tmp_path: 
     assert head(bare) is None
 
     bare, work = repos(audit_dir)
-    hook_with_config(bare, write_cfg(audit_dir, mode="audit", approved_decision_refs=["decision:synthetic-approved"]))
+    hook_with_config(
+        bare,
+        write_cfg(audit_dir, mode="audit", approved_decision_refs=["decision:synthetic-approved"]),
+    )
     add_meta(work, "approved.md")
     commit(work, message)
     audit_push = git(work, "push", "-u", "origin", "main")
@@ -595,13 +638,23 @@ def test_kimi10_replay_unscoped_decision_ref_rejected_only_in_enforce(tmp_path: 
     manifest = scoped_dir / "approval-manifest.json"
     manifest.write_text(
         json.dumps(
-            {"decisions": {"decision:synthetic-approved": {"paths": ["meta/approved.md"], "refname": "refs/heads/main"}}}
+            {
+                "decisions": {
+                    "decision:synthetic-approved": {
+                        "paths": ["meta/approved.md"],
+                        "refname": "refs/heads/main",
+                    }
+                }
+            }
         ),
         encoding="utf-8",
     )
     bare, work = repos(scoped_dir)
     hook_with_config(
-        bare, write_cfg(scoped_dir, mode="enforce", force_check=True, approval_manifest_path=str(manifest))
+        bare,
+        write_cfg(
+            scoped_dir, mode="enforce", force_check=True, approval_manifest_path=str(manifest)
+        ),
     )
     add_meta(work, "approved.md")
     local = commit(work, message)
@@ -610,16 +663,26 @@ def test_kimi10_replay_unscoped_decision_ref_rejected_only_in_enforce(tmp_path: 
     assert scoped_push.returncode == 0 and head(bare) == local
 
 
-def _manifest_push(tmp: Path, decision: dict[str, Any], *, via: str, ref: str = "decision:mx15") -> tuple[subprocess.CompletedProcess[str], Path, str]:
+def _manifest_push(
+    tmp: Path, decision: dict[str, Any], *, via: str, ref: str = "decision:mx15"
+) -> tuple[subprocess.CompletedProcess[str], Path, str]:
     manifest = tmp / "approval-manifest.json"
     bare, work = repos(tmp)
-    hook_with_config(bare, write_cfg(tmp, mode="enforce", force_check=True, approval_manifest_path=str(manifest)))
+    hook_with_config(
+        bare, write_cfg(tmp, mode="enforce", force_check=True, approval_manifest_path=str(manifest))
+    )
     add_meta(work, "approved.md")
     msg = "protected change" + (f"\n\nDecision-Ref: {ref}" if via == "trailer" else "")
     sha = commit(work, msg)
     resolved = json.loads(json.dumps(decision).replace("<SHA>", sha))
     manifest.write_text(json.dumps({"decisions": {ref: resolved}}), encoding="utf-8")
-    args = ["push", *(["-o", f"decision_ref={ref}"] if via == "option" else []), "-u", "origin", "main"]
+    args = [
+        "push",
+        *(["-o", f"decision_ref={ref}"] if via == "option" else []),
+        "-u",
+        "origin",
+        "main",
+    ]
     return git(work, *args), bare, sha
 
 
@@ -629,8 +692,11 @@ def _manifest_push(tmp: Path, decision: dict[str, Any], *, via: str, ref: str = 
     [{"paths": ["meta/approved.md"]}, {"refname": "refs/heads/main"}, {"commits": ["<SHA>"]}],
     ids=["paths", "refname", "commits"],
 )
-def test_scoped_manifest_decision_approves_in_enforce(tmp_path: Path, decision: dict[str, Any], via: str) -> None:
-    """obsidian-ide-enforce-v1.md §5.4 decision_ref 经 approval_manifest_path 验证 + v1.1 第 4 条任一非空范围绑定。"""
+def test_scoped_manifest_decision_approves_in_enforce(
+    tmp_path: Path, decision: dict[str, Any], via: str
+) -> None:
+    """obsidian-ide-enforce-v1.md §5.4 decision_ref 经 approval_manifest_path 验证 + v1.1 第 4 \
+条任一非空范围绑定。"""
     pushed, bare, sha = _manifest_push(tmp_path, decision, via=via)
     dump(f"scoped {decision} via {via}", pushed)
     assert pushed.returncode == 0 and head(bare) == sha
@@ -647,7 +713,8 @@ def test_scoped_manifest_decision_approves_in_enforce(tmp_path: Path, decision: 
     ids=["other-path", "other-ref", "other-commit", "path-ok-ref-wrong"],
 )
 def test_mis_scoped_manifest_decision_rejected(tmp_path: Path, decision: dict[str, Any]) -> None:
-    """obsidian-ide-enforce-v1.md §5.4「若 manifest 指定 paths/refname 则同时校验覆盖范围」：错签范围被拒。"""
+    """obsidian-ide-enforce-v1.md §5.4「若 manifest 指定 paths/refname \
+则同时校验覆盖范围」：错签范围被拒。"""
     pushed, bare, _ = _manifest_push(tmp_path, decision, via="trailer")
     dump(f"mis-scoped {decision}", pushed)
     assert pushed.returncode != 0
@@ -671,12 +738,24 @@ def test_mis_scoped_manifest_decision_rejected(tmp_path: Path, decision: dict[st
         {"commits": [""]},
     ],
     ids=[
-        "no-scope", "paths-empty-list", "paths-null", "paths-empty-str", "paths-blank",
-        "refname-empty", "refname-blank", "refname-null", "refname-int", "commits-empty-list", "commits-empty-str",
+        "no-scope",
+        "paths-empty-list",
+        "paths-null",
+        "paths-empty-str",
+        "paths-blank",
+        "refname-empty",
+        "refname-blank",
+        "refname-null",
+        "refname-int",
+        "commits-empty-list",
+        "commits-empty-str",
     ],
 )
-def test_manifest_decision_with_empty_scope_rejected_in_enforce(tmp_path: Path, decision: dict[str, Any]) -> None:
-    """obsidian-ide-enforce-v1.md v1.1 第 4 条：enforce 下 decision_ref 须有「非空」范围绑定（paths/refname/commits 至少一项）。"""
+def test_manifest_decision_with_empty_scope_rejected_in_enforce(
+    tmp_path: Path, decision: dict[str, Any]
+) -> None:
+    """obsidian-ide-enforce-v1.md v1.1 第 4 条：enforce 下 decision_ref \
+须有「非空」范围绑定（paths/refname/commits 至少一项）。"""
     pushed, bare, _ = _manifest_push(tmp_path, decision, via="trailer")
     dump(f"empty scope {decision}", pushed)
     assert pushed.returncode != 0
@@ -694,14 +773,28 @@ def test_manifest_decision_with_empty_scope_rejected_in_enforce(tmp_path: Path, 
         "Decision-Ref: decision:mx1",
         "Decision-Ref: decision:mx15-ok-suffix",
     ],
-    ids=["approved-by", "signed-off-by", "reviewed-by", "cand-apply-unknown", "decision-unknown", "decision-prefix", "decision-suffix"],
+    ids=[
+        "approved-by",
+        "signed-off-by",
+        "reviewed-by",
+        "cand-apply-unknown",
+        "decision-unknown",
+        "decision-prefix",
+        "decision-suffix",
+    ],
 )
 def test_forged_or_self_asserted_trailers_do_not_approve(tmp_path: Path, trailers: str) -> None:
-    """obsidian-ide-enforce-v1.md §5.4「未经服务端验证的自填 trailer 一律不予放行」；设计稿 v2 威胁模型：签名/trailer 只是来源标记。"""
+    """obsidian-ide-enforce-v1.md §5.4「未经服务端验证的自填 trailer 一律不予放行」；设计稿 v2 \
+威胁模型：签名/trailer 只是来源标记。"""
     manifest = tmp_path / "approval-manifest.json"
-    manifest.write_text(json.dumps({"decisions": {"decision:mx15-ok": {"paths": ["meta/"]}}}), encoding="utf-8")
+    manifest.write_text(
+        json.dumps({"decisions": {"decision:mx15-ok": {"paths": ["meta/"]}}}), encoding="utf-8"
+    )
     bare, work = repos(tmp_path)
-    hook_with_config(bare, write_cfg(tmp_path, mode="enforce", force_check=True, approval_manifest_path=str(manifest)))
+    hook_with_config(
+        bare,
+        write_cfg(tmp_path, mode="enforce", force_check=True, approval_manifest_path=str(manifest)),
+    )
     add_meta(work)
     commit(work, f"self asserted\n\n{trailers}")
     pushed = git(work, "push", "-u", "origin", "main")
@@ -716,14 +809,19 @@ def test_forged_or_self_asserted_trailers_do_not_approve(tmp_path: Path, trailer
     ["decision_ref=", "decision_ref=   ", "decision_ref", "decision_ref=decision:other"],
     ids=["empty", "blank", "no-equals", "unknown"],
 )
-def test_empty_or_unknown_push_option_decision_ref_does_not_approve(tmp_path: Path, option: str) -> None:
-    """obsidian-ide-enforce-v1.md §5.4 `git push -o decision_ref=<ref>`：空 / 空白 / 无值 / 未登记的 ref 不放行。
+def test_empty_or_unknown_push_option_decision_ref_does_not_approve(
+    tmp_path: Path, option: str
+) -> None:
+    """obsidian-ide-enforce-v1.md §5.4 `git push -o decision_ref=<ref>`：空 / 空白 / 无值 / \
+未登记的 ref 不放行。
 
     Audit mode with ``approved_decision_refs`` containing "" and "   " so that an
     empty ref can only be refused by the checker itself, not by the scope rule.
     """
     bare, work = repos(tmp_path)
-    hook_with_config(bare, write_cfg(tmp_path, mode="audit", approved_decision_refs=["decision:ok", "", "   "]))
+    hook_with_config(
+        bare, write_cfg(tmp_path, mode="audit", approved_decision_refs=["decision:ok", "", "   "])
+    )
     add_meta(work)
     commit(work, "protected change with empty push option")
     pushed = git(work, "push", "-o", option, "-u", "origin", "main")
@@ -736,11 +834,17 @@ def test_empty_or_unknown_push_option_decision_ref_does_not_approve(tmp_path: Pa
 
 @pytest.mark.parametrize("value", ["", "   "], ids=["empty", "blank"])
 def test_empty_trailer_does_not_match_empty_approved_ref(tmp_path: Path, value: str) -> None:
-    """obsidian-ide-enforce-v1.md §5.4 Decision-Ref trailer：空 / 空白值不是决定号，不能匹配同样为空的登记项。"""
+    """obsidian-ide-enforce-v1.md §5.4 Decision-Ref trailer：空 / \
+空白值不是决定号，不能匹配同样为空的登记项。"""
     bare, work = repos(tmp_path)
     hook_with_config(bare, write_cfg(tmp_path, mode="audit", approved_decision_refs=["", "   "]))
     add_meta(work)
-    commit(work, f"protected change\n\nDecision-Ref: {value}\nCandidate-Apply-Ref: {value}", "-c", "trailer.ifmissing=add")
+    commit(
+        work,
+        f"protected change\n\nDecision-Ref: {value}\nCandidate-Apply-Ref: {value}",
+        "-c",
+        "trailer.ifmissing=add",
+    )
     pushed = git(work, "push", "-u", "origin", "main")
     dump(f"trailer {value!r}", pushed)
     event = last_event(tmp_path)
@@ -749,11 +853,15 @@ def test_empty_trailer_does_not_match_empty_approved_ref(tmp_path: Path, value: 
 
 
 def test_ssh_signed_commit_is_not_an_approval(tmp_path: Path) -> None:
-    """obsidian-ide-enforce-v1.md §5.4 批准只认服务端登记；设计稿 v2 威胁模型第 2 条「本稿不依赖任何签名」。"""
+    """obsidian-ide-enforce-v1.md §5.4 批准只认服务端登记；设计稿 v2 威胁模型第 2 \
+条「本稿不依赖任何签名」。"""
     key = tmp_path / "synthetic-signing-key"
     keygen = subprocess.run(
         ["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "synthetic", "-f", str(key)],
-        capture_output=True, text=True, check=False, timeout=30,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=30,
     )
     assert keygen.returncode == 0, keygen.stderr
     bare, work = repos(tmp_path)
@@ -773,7 +881,8 @@ def test_ssh_signed_commit_is_not_an_approval(tmp_path: Path) -> None:
 
 @pytest.mark.parametrize("which", ["first-only", "empty-string", "short-prefix", "uppercase"])
 def test_approved_commits_cover_only_exact_listed_commit(tmp_path: Path, which: str) -> None:
-    """obsidian-ide-enforce-v1.md §5.4「提交 SHA 在 approved_commits 中」：只放行登记的完整 SHA，不外溢到同次推送的其它提交。"""
+    """obsidian-ide-enforce-v1.md §5.4「提交 SHA 在 approved_commits 中」：只放行登记的完整 \
+SHA，不外溢到同次推送的其它提交。"""
     bare, work = repos(tmp_path)
     cfg = write_cfg(tmp_path, mode="enforce", force_check=True)
     hook_with_config(bare, cfg)
@@ -801,7 +910,8 @@ def test_approved_commits_cover_only_exact_listed_commit(tmp_path: Path, which: 
 
 
 def test_approval_checker_context_and_non_true_results(tmp_path: Path) -> None:
-    """obsidian-ide-enforce-v1.md §2.2 ApprovalChecker(ProtectedChange) -> bool、§5.4「approval_checker 返回 True」。"""
+    """obsidian-ide-enforce-v1.md §2.2 ApprovalChecker(ProtectedChange) -> \
+bool、§5.4「approval_checker 返回 True」。"""
     m = _m()
     bare, work = repos(tmp_path)
     add_meta(work)
@@ -814,7 +924,11 @@ def test_approval_checker_context_and_non_true_results(tmp_path: Path) -> None:
         return True
 
     update = [m.RefUpdate(ZERO, sha, "refs/heads/main")]
-    approved = m.evaluate_prereceive(bare, update, m.PreReceiveConfig(mode="enforce", force_check=True, approval_checker=recording))
+    approved = m.evaluate_prereceive(
+        bare,
+        update,
+        m.PreReceiveConfig(mode="enforce", force_check=True, approval_checker=recording),
+    )
     print("approved:", approved, "seen:", seen)
     assert approved.allowed is True and approved.exit_code == 0
     assert len(seen) == 1
@@ -825,7 +939,11 @@ def test_approval_checker_context_and_non_true_results(tmp_path: Path) -> None:
 
     for result in (False, None, 0, "", []):
         res = m.evaluate_prereceive(
-            bare, update, m.PreReceiveConfig(mode="enforce", force_check=True, approval_checker=lambda c, r=result: r)
+            bare,
+            update,
+            m.PreReceiveConfig(
+                mode="enforce", force_check=True, approval_checker=lambda c, r=result: r
+            ),
         )
         print(repr(result), "->", res.allowed, [f.code for f in res.findings])
         assert res.allowed is False and res.exit_code == 1
@@ -835,7 +953,11 @@ def test_approval_checker_context_and_non_true_results(tmp_path: Path) -> None:
         raise RuntimeError("synthetic checker failure")
 
     try:
-        res = m.evaluate_prereceive(bare, update, m.PreReceiveConfig(mode="enforce", force_check=True, approval_checker=broken))
+        res = m.evaluate_prereceive(
+            bare,
+            update,
+            m.PreReceiveConfig(mode="enforce", force_check=True, approval_checker=broken),
+        )
     except RuntimeError as exc:
         print("checker exception propagated (fail closed for a hook):", exc)
     else:
@@ -844,7 +966,9 @@ def test_approval_checker_context_and_non_true_results(tmp_path: Path) -> None:
 
 
 def test_protected_ref_deletion_needs_approval_per_ref(tmp_path: Path) -> None:
-    """obsidian-ide-enforce-v1.md §5.4 删除 protected_refs 须批准，否则 protected_ref_deletion（error、带 ref 名）。"""
+    """obsidian-ide-enforce-v1.md §5.4 删除 protected_refs 须批准，否则 \
+protected_ref_deletion（error、带 ref \
+名）。"""
     m = _m()
     bare, work = repos(tmp_path)
     (work / "note.md").write_text("---\nid: n1\ntitle: T\n---\nbody\n", encoding="utf-8")
@@ -852,8 +976,12 @@ def test_protected_ref_deletion_needs_approval_per_ref(tmp_path: Path) -> None:
     for ref in ("main", "master", "main-x", "feature/main"):
         ok(git(work, "push", "origin", f"HEAD:refs/heads/{ref}"))
     cfg = m.PreReceiveConfig(mode="enforce", force_check=True)
-    for ref, protected in (("refs/heads/main", True), ("refs/heads/master", True),
-                           ("refs/heads/main-x", False), ("refs/heads/feature/main", False)):
+    for ref, protected in (
+        ("refs/heads/main", True),
+        ("refs/heads/master", True),
+        ("refs/heads/main-x", False),
+        ("refs/heads/feature/main", False),
+    ):
         res = m.evaluate_prereceive(bare, [m.RefUpdate(sha, ZERO, ref)], cfg)
         codes = [(f.code, f.severity, f.path) for f in res.findings]
         print(ref, res.allowed, codes)
@@ -867,14 +995,18 @@ def test_protected_ref_deletion_needs_approval_per_ref(tmp_path: Path) -> None:
     approved = m.evaluate_prereceive(
         bare,
         [m.RefUpdate(sha, ZERO, "refs/heads/main")],
-        m.PreReceiveConfig(mode="enforce", force_check=True, approval_checker=lambda c: (seen.append(c), True)[1]),
+        m.PreReceiveConfig(
+            mode="enforce", force_check=True, approval_checker=lambda c: (seen.append(c), True)[1]
+        ),
     )
     print("checker-approved deletion:", approved, seen)
     assert approved.allowed is True
     assert seen and seen[0].refname == "refs/heads/main"
 
 
-def test_run_hook_from_streams_push_option_reaches_checker(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_run_hook_from_streams_push_option_reaches_checker(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """obsidian-ide-enforce-v1.md §7 读取 GIT_PUSH_OPTION_*；§2.2 ProtectedChange.decision_refs。"""
     m = _m()
     bare, work = repos(tmp_path)
@@ -891,7 +1023,9 @@ def test_run_hook_from_streams_push_option_reaches_checker(tmp_path: Path, monke
 
     stderr = io.StringIO()
     rc = m.run_hook_from_streams(
-        bare, io.StringIO(f"{ZERO} {sha} refs/heads/main\n"), stderr,
+        bare,
+        io.StringIO(f"{ZERO} {sha} refs/heads/main\n"),
+        stderr,
         m.PreReceiveConfig(mode="enforce", force_check=True, approval_checker=refuse),
     )
     print("rc", rc, "stderr", stderr.getvalue(), "seen", seen)

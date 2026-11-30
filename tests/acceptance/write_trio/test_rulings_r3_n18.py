@@ -36,8 +36,14 @@ import pytest
 REFINED = "spoken-n18r3"
 SECRET = "SECRET-N18R3"  # 所有密钥/密文 canary 的公共前缀，任何输出面都不得出现
 PROXY_VARS = (
-    "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
-    "http_proxy", "https_proxy", "all_proxy", "no_proxy",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+    "NO_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "all_proxy",
+    "no_proxy",
 )
 SUMMARY_MARK = "\n[audio_context] "
 
@@ -162,7 +168,9 @@ def _assert_plain_visible(out: SimpleNamespace, *canaries: str) -> None:
     assert "\n" not in out.summary, f"摘要应为单行。{_ctx(out)}"
     for canary in canaries:
         assert canary in out.summary, f"明文 canary {canary!r} 未出现在摘要。{_ctx(out)}"
-        assert canary in out.rendered_candidates, f"明文 canary {canary!r} 未出现在候选。{_ctx(out)}"
+        assert canary in out.rendered_candidates, (
+            f"明文 canary {canary!r} 未出现在候选。{_ctx(out)}"
+        )
         assert canary in out.rendered_store, f"明文 canary {canary!r} 未出现在入库文件。{_ctx(out)}"
 
 
@@ -290,7 +298,9 @@ def test_n18r3_array_02_envelope_member_secret_never_output(tmp_path: Path, form
 
 
 @pytest.mark.parametrize("form", ENVELOPE_FORMS)
-def test_n18r3_array_03_envelope_deep_in_array_secret_never_output(tmp_path: Path, form: str) -> None:
+def test_n18r3_array_03_envelope_deep_in_array_secret_never_output(
+    tmp_path: Path, form: str
+) -> None:
     """反例：信封在数组中多层嵌套（数组→数组→对象→信封）→ 密钥绝不出现。"""
     ctx = [["PLAIN-N18R3-ARR-D", [{"inner": _envelope(form, "ARRD")}]]]
     out = _run(tmp_path, json.dumps(ctx))
@@ -374,7 +384,8 @@ def test_n18r3_double_03_encoded_string_value_inside_object(tmp_path: Path, laye
 def test_n18r3_double_04_encoded_envelope_value_inside_object(
     tmp_path: Path, form: str, layers: int
 ) -> None:
-    """明文对象的值是编码后的信封 JSON 文本：密钥绝不出现（全局约束）；顶层明文是否保留见〔判断〕7。"""
+    """明文对象的值是编码后的信封 JSON \
+文本：密钥绝不出现（全局约束）；顶层明文是否保留见〔判断〕7。"""
     ctx = {"top": "PLAIN-N18R3-VAL-TOP", "blob": _encode(_envelope(form, f"VAL{layers}"), layers)}
     out = _run(tmp_path, json.dumps(ctx))
     _assert_no_secret(out)
@@ -464,14 +475,17 @@ def _max_layers_within_input_cap(value: Any, cap: int = 65_536) -> int:
 
 
 # accept070r3：这 9 个深编码节点（text 第 11–14 层、object 第 10–14 层）在 fix070r3/write@7ab516c9
-# 上偏离契约、曾标 strict xfail；在 d9c1a012 上两个 Python 版本都 XPASS(strict) 后去掉标记，断言未改。
+# 上偏离契约、曾标 strict xfail；在 d9c1a012 上两个 Python 版本都 XPASS(strict)
+# 后去掉标记，断言未改。
 _DEPTH64_CASES = [
     pytest.param(kind, n, id=f"{kind}-L{n}") for kind in ("object", "text") for n in range(9, 15)
 ]
 
 
 @pytest.mark.parametrize(("inner_kind", "layers"), _DEPTH64_CASES)
-def test_n18r3_depth64_plain_kept_up_to_input_cap(tmp_path: Path, inner_kind: str, layers: int) -> None:
+def test_n18r3_depth64_plain_kept_up_to_input_cap(
+    tmp_path: Path, inner_kind: str, layers: int
+) -> None:
     """64 层以内的合法明文必须保留。公开输入能构造的最深层数受 65 536 字符上限约束（约 14 层）。"""
     canary = f"PLAIN-N18R3-D64-{inner_kind[0].upper()}{layers}"
     inner: Any = {"n": canary} if inner_kind == "object" else canary

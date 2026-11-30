@@ -26,7 +26,6 @@ import os
 import re
 import socket
 import sqlite3
-import stat
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -105,12 +104,13 @@ def simple_db(path: Path, rows: list[dict[str, Any]], columns: tuple[str, ...]) 
     """history_v2 with the given (contract-named) columns and rows."""
     ddl = "CREATE TABLE history_v2 (" + ", ".join(f"{c} ANY" for c in columns) + ")"
     stmt = (
-        "INSERT INTO history_v2 (" + ", ".join(columns) + ") VALUES ("
-        + ", ".join("?" for _ in columns) + ")"
+        "INSERT INTO history_v2 ("
+        + ", ".join(columns)
+        + ") VALUES ("
+        + ", ".join("?" for _ in columns)
+        + ")"
     )
-    return make_db(
-        path, ddl, [(stmt, tuple(row.get(c) for c in columns)) for row in rows]
-    )
+    return make_db(path, ddl, [(stmt, tuple(row.get(c) for c in columns)) for row in rows])
 
 
 def snapshot(directory: Path) -> dict[str, tuple[int, int, str]]:
@@ -218,7 +218,9 @@ def test_ro_02_no_sidecar_in_clean_directory(tmp_path: Path, journal_mode: str) 
     assert snapshot(root) == before
 
 
-def _traced(api: SimpleNamespace, monkeypatch: pytest.MonkeyPatch) -> tuple[list[str], list[sqlite3.Connection]]:
+def _traced(
+    api: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+) -> tuple[list[str], list[sqlite3.Connection]]:
     statements: list[str] = []
     connections: list[sqlite3.Connection] = []
     real_open = api.base.open_sqlite_readonly
@@ -239,13 +241,21 @@ def _traced(api: SimpleNamespace, monkeypatch: pytest.MonkeyPatch) -> tuple[list
 def test_ro_03_only_read_sql_and_connections_closed(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """typeless-ingest-v1.md §2: opened only via open_sqlite_readonly, no writes/migrations, closed in finally."""
+    """typeless-ingest-v1.md §2: opened only via open_sqlite_readonly, no writes/migrations, \
+closed in finally."""
     api = _tl()
     statements, connections = _traced(api, monkeypatch)
     root = tmp_path / "src"
     simple_db(
         root / "typeless.db",
-        [{"id": "a", "refined_text": "traced", "created_at": "2026-11-22T01:00:00Z", "status": "completed"}],
+        [
+            {
+                "id": "a",
+                "refined_text": "traced",
+                "created_at": "2026-11-22T01:00:00Z",
+                "status": "completed",
+            }
+        ],
         ("id", "refined_text", "created_at", "status"),
     )
     locators = list(api.READER.sessions(root))
@@ -277,7 +287,8 @@ def test_ro_04_uncommitted_writer_not_seen_and_not_blocked(tmp_path: Path) -> No
     try:
         writer.execute("BEGIN IMMEDIATE")
         writer.execute(
-            "INSERT INTO history_v2 (refined_text, created_at) VALUES ('pending', '2026-11-22T02:00:00Z')"
+            "INSERT INTO history_v2 (refined_text, created_at) "
+            "VALUES ('pending', '2026-11-22T02:00:00Z')"
         )
         got = texts(api, root)
         writer.execute("COMMIT")
@@ -312,7 +323,9 @@ def test_ro_04_uncommitted_writer_not_seen_and_not_blocked(tmp_path: Path) -> No
     ],
     ids=["_encrypted", "encrypted"],
 )
-def test_priv_01_refined_text_envelope_each_marker(tmp_path: Path, envelope: dict[str, Any]) -> None:
+def test_priv_01_refined_text_envelope_each_marker(
+    tmp_path: Path, envelope: dict[str, Any]
+) -> None:
     """typeless-ingest-v1.md §3.3(2): refined_text JSON envelope with each marker is skipped."""
     api = _tl()
     root = tmp_path / "src"
@@ -343,7 +356,8 @@ def test_priv_01_refined_text_envelope_each_marker(tmp_path: Path, envelope: dic
 def test_priv_02_audio_context_envelope_each_marker(
     tmp_path: Path, envelope: dict[str, Any], nested: bool
 ) -> None:
-    """typeless-ingest-v1.md §4.2: each audio_context envelope marker is ignored, top level or nested.
+    """typeless-ingest-v1.md §4.2: each audio_context envelope marker is ignored, top level or \
+nested.
 
     Nested: the sibling plaintext field still renders; ciphertext/key never does."""
     api = _tl()
@@ -351,7 +365,13 @@ def test_priv_02_audio_context_envelope_each_marker(
     root = tmp_path / "src"
     simple_db(
         root / "typeless.db",
-        [{"refined_text": "spoken", "created_at": "2026-11-22T01:00:00Z", "audio_context": json.dumps(value)}],
+        [
+            {
+                "refined_text": "spoken",
+                "created_at": "2026-11-22T01:00:00Z",
+                "audio_context": json.dumps(value),
+            }
+        ],
         ("refined_text", "created_at", "audio_context"),
     )
     records = all_records(api, root)
@@ -370,7 +390,8 @@ def test_priv_02_audio_context_envelope_each_marker(
 def test_priv_03_refined_text_marker_not_true_is_plain_text(
     tmp_path: Path, marker: str, value: Any
 ) -> None:
-    """typeless-ingest-v1.md §3.3(2): only marker == true is an envelope; otherwise plain text kept."""
+    """typeless-ingest-v1.md §3.3(2): only marker == true is an envelope; otherwise plain text \
+kept."""
     api = _tl()
     raw = json.dumps({marker: value, "note": "plain"})
     root = tmp_path / "src"
@@ -402,7 +423,8 @@ def test_priv_03_refined_text_marker_not_true_is_plain_text(
 def test_priv_04_each_deletion_column_alone(
     tmp_path: Path, column: str, value: Any, skipped: bool
 ) -> None:
-    """typeless-ingest-v1.md §3.3(3): each of deleted / is_deleted / deleted_at, alone in its own table."""
+    """typeless-ingest-v1.md §3.3(3): each of deleted / is_deleted / deleted_at, alone in its own \
+table."""
     api = _tl()
     root = tmp_path / "src"
     simple_db(
@@ -421,7 +443,8 @@ def test_priv_04_each_deletion_column_alone(
 @pytest.mark.parametrize("status", SKIP_STATUSES)
 @pytest.mark.parametrize("variant", ["plain", "upper-padded"])
 def test_priv_05_each_skip_status(tmp_path: Path, status: str, variant: str) -> None:
-    """typeless-ingest-v1.md §3.3(4): each skip status separately, also upper-case with whitespace."""
+    """typeless-ingest-v1.md §3.3(4): each skip status separately, also upper-case with \
+whitespace."""
     api = _tl()
     value = status if variant == "plain" else f"  {status.upper()}\t"
     root = tmp_path / "src"
@@ -429,7 +452,11 @@ def test_priv_05_each_skip_status(tmp_path: Path, status: str, variant: str) -> 
         root / "typeless.db",
         [
             {"refined_text": "target", "created_at": "2026-11-22T01:00:00Z", "status": value},
-            {"refined_text": "control", "created_at": "2026-11-22T02:00:00Z", "status": "completed"},
+            {
+                "refined_text": "control",
+                "created_at": "2026-11-22T02:00:00Z",
+                "status": "completed",
+            },
         ],
         ("refined_text", "created_at", "status"),
     )
@@ -443,7 +470,8 @@ def test_priv_05_each_skip_status(tmp_path: Path, status: str, variant: str) -> 
     ids=["null", "empty", "blank", "completed", "pending_upload", "non-string"],
 )
 def test_priv_06_non_skip_status_kept(tmp_path: Path, status: Any) -> None:
-    """typeless-ingest-v1.md §3.3(4): status outside the skip set (null/""/blank/other/non-string) is kept."""
+    """typeless-ingest-v1.md §3.3(4): status outside the skip set (null/""/blank/other/non-string) \
+is kept."""
     api = _tl()
     root = tmp_path / "src"
     simple_db(
@@ -485,7 +513,8 @@ def test_priv_07_database_with_only_invalid_rows_has_no_locator(tmp_path: Path) 
     ids=["missing", "null", "empty", "blank", "int", "float", "offset-tz"],
 )
 def test_id_01_created_at_variants_give_valid_session_id(tmp_path: Path, created_at: Any) -> None:
-    """typeless-ingest-v1.md §5: session_id = typeless:<UTC date from iso_timestamp> or typeless:undated."""
+    """typeless-ingest-v1.md §5: session_id = typeless:<UTC date from iso_timestamp> or \
+typeless:undated."""
     api = _tl()
     root = tmp_path / "src"
     if created_at == "MISSING":
@@ -532,11 +561,16 @@ def test_id_02_utc_normalisation_moves_date(tmp_path: Path) -> None:
     ids=["missing", "null", "empty", "blank", "non-string", "transcript", "command"],
 )
 def test_id_03_mode_variants_model_empty(tmp_path: Path, mode: Any) -> None:
-    """typeless-ingest-v1.md §5: model is "typeless:translation" only for mode == voice_translation, else ""."""
+    """typeless-ingest-v1.md §5: model is "typeless:translation" only for mode == \
+voice_translation, else ""."""
     api = _tl()
     root = tmp_path / "src"
     if mode == "MISSING":
-        simple_db(root / "typeless.db", [{"refined_text": "m", "created_at": "2026-11-22"}], ("refined_text", "created_at"))
+        simple_db(
+            root / "typeless.db",
+            [{"refined_text": "m", "created_at": "2026-11-22"}],
+            ("refined_text", "created_at"),
+        )
     else:
         simple_db(
             root / "typeless.db",
@@ -548,7 +582,8 @@ def test_id_03_mode_variants_model_empty(tmp_path: Path, mode: Any) -> None:
 
 
 def test_id_04_locator_session_id_variants(tmp_path: Path) -> None:
-    """typeless-ingest-v1.md §5 read(): empty/None session_id reads all rows; an unknown one reads none."""
+    """typeless-ingest-v1.md §5 read(): empty/None session_id reads all rows; an unknown one reads \
+none."""
     api = _tl()
     root = tmp_path / "src"
     db = simple_db(
@@ -562,13 +597,17 @@ def test_id_04_locator_session_id_variants(tmp_path: Path) -> None:
     for sid in ("", None):
         loc = api.SessionLocator("typeless", db, "all", session_id=sid)
         got = [(r.session_id, r.text) for r in api.READER.read(loc)]
-        assert got == [("typeless:2026-11-22", "d1"), ("typeless:2026-11-23", "d2")], {"sid": sid, "got": got}
+        assert got == [("typeless:2026-11-22", "d1"), ("typeless:2026-11-23", "d2")], {
+            "sid": sid,
+            "got": got,
+        }
     unknown = api.SessionLocator("typeless", db, "x", session_id="typeless:1999-01-01")
     assert list(api.READER.read(unknown)) == []
 
 
 def test_id_05_fingerprint_tracks_each_field_and_is_per_session(tmp_path: Path) -> None:
-    """typeless-ingest-v1.md §5: fingerprint covers offset,id,created_at,updated_at,text,audio_context,status,mode.
+    """typeless-ingest-v1.md §5: fingerprint covers \
+offset,id,created_at,updated_at,text,audio_context,status,mode.
 
     Changing any one of those on a row changes only that session's fingerprint."""
     api = _tl()
@@ -577,12 +616,24 @@ def test_id_05_fingerprint_tracks_each_field_and_is_per_session(tmp_path: Path) 
     db = simple_db(
         root / "typeless.db",
         [
-            {"id": "a", "refined_text": "day one", "created_at": "2026-11-22T01:00:00Z",
-             "updated_at": "2026-11-22T01:00:00Z", "audio_context": "ctx", "status": "completed",
-             "mode": "voice_transcript"},
-            {"id": "b", "refined_text": "day two", "created_at": "2026-11-23T01:00:00Z",
-             "updated_at": "2026-11-23T01:00:00Z", "audio_context": "ctx", "status": "completed",
-             "mode": "voice_transcript"},
+            {
+                "id": "a",
+                "refined_text": "day one",
+                "created_at": "2026-11-22T01:00:00Z",
+                "updated_at": "2026-11-22T01:00:00Z",
+                "audio_context": "ctx",
+                "status": "completed",
+                "mode": "voice_transcript",
+            },
+            {
+                "id": "b",
+                "refined_text": "day two",
+                "created_at": "2026-11-23T01:00:00Z",
+                "updated_at": "2026-11-23T01:00:00Z",
+                "audio_context": "ctx",
+                "status": "completed",
+                "mode": "voice_transcript",
+            },
         ],
         columns,
     )
@@ -639,7 +690,8 @@ def _ctx_record(api: SimpleNamespace, tmp_path: Path, context: Any) -> Any:
 
 @pytest.mark.parametrize("key", ["cwd", "workspace", "workspace_path", "working_dir"])
 def test_id_06_each_cwd_key_alone(tmp_path: Path, key: str) -> None:
-    """typeless-ingest-v1.md §4.2: each cwd source key alone sets cwd; project falls back to basename."""
+    """typeless-ingest-v1.md §4.2: each cwd source key alone sets cwd; project falls back to \
+basename."""
     api = _tl()
     rec = _ctx_record(api, tmp_path, json.dumps({key: "/synthetic/vault/beta/"}))
     assert (rec.cwd, rec.project) == ("/synthetic/vault/beta/", "beta"), rec
@@ -659,7 +711,8 @@ def test_id_07_each_project_key_alone_beats_basename(tmp_path: Path, key: str) -
     ids=["missing", "null", "empty", "int", "list", "dict"],
 )
 def test_id_08_cwd_first_key_unusable_falls_through(tmp_path: Path, bad: Any) -> None:
-    """typeless-ingest-v1.md §4.2: cwd takes the first *non-empty string*; null/""/non-string fall through."""
+    """typeless-ingest-v1.md §4.2: cwd takes the first *non-empty string*; null/""/non-string fall \
+through."""
     api = _tl()
     ctx: dict[str, Any] = {"working_dir": "/synthetic/delta"}
     if bad != "MISSING":
@@ -700,7 +753,8 @@ def test_id_10_no_identity_keys_gives_empty_cwd_project(tmp_path: Path) -> None:
     ids=["null", "empty", "blank", "empty-object", "empty-array", "non-string"],
 )
 def test_id_11_empty_or_odd_audio_context_no_suffix(tmp_path: Path, context: Any) -> None:
-    """typeless-ingest-v1.md §4.2: None/""/blank/"{}"/"[]" add no suffix; a non-string never crashes."""
+    """typeless-ingest-v1.md §4.2: None/""/blank/"{}"/"[]" add no suffix; a non-string never \
+crashes."""
     api = _tl()
     rec = _ctx_record(api, tmp_path, context)
     if context == 12345:
@@ -721,7 +775,8 @@ def test_id_11_empty_or_odd_audio_context_no_suffix(tmp_path: Path, context: Any
     ids=["upper", "padded", "alias", "empty", "blank", "null", "non-string"],
 )
 def test_cand_01_agent_must_equal_typeless(agent: Any) -> None:
-    """typeless-ingest-v1.md §6.2(1): only record.agent == "typeless" (exact) is accepted, else ValueError."""
+    """typeless-ingest-v1.md §6.2(1): only record.agent == "typeless" (exact) is accepted, else \
+ValueError."""
     api = _tl()
     bad = record(api, agent=agent)
     with pytest.raises(ValueError):
@@ -760,7 +815,8 @@ def test_cand_02_secret_in_each_identity_field_drops_candidate(field: str) -> No
 )
 @pytest.mark.parametrize("field", ["cwd", "project"])
 def test_cand_03_identity_field_odd_values_do_not_crash(field: str, value: Any) -> None:
-    """typeless-ingest-v1.md §6.2(2)(5): odd cwd/project values never raise anything but ValueError; output stays local."""
+    """typeless-ingest-v1.md §6.2(2)(5): odd cwd/project values never raise anything but \
+ValueError; output stays local."""
     api = _tl()
     rec = record(api, **{field: value})
     try:
@@ -780,23 +836,31 @@ def test_cand_03_identity_field_odd_values_do_not_crash(field: str, value: Any) 
     ids=["blank", "ws", "zero", "int", "list", "bool", "unknown", "upper-padded"],
 )
 def test_cand_04_privacy_fail_closed_odd_values(privacy: Any) -> None:
-    """typeless-ingest-v1.md §6.2(4): blank / non-string / unknown privacy fails closed to local-private."""
+    """typeless-ingest-v1.md §6.2(4): blank / non-string / unknown privacy fails closed to \
+local-private."""
     api = _tl()
     payload = api.mod.memory_candidate_payload(record(api), privacy=privacy)
     assert payload is not None
     got = (payload["privacy"], payload["metadata"]["privacy"])
     assert got == ("local-private", "local-private"), {"privacy_in": privacy, "got": got}
     privacy_tags = [t for t in payload["tags"] if str(t).startswith("privacy:")]
-    assert privacy_tags == ["privacy:local-private"], {"privacy_in": privacy, "tags": payload["tags"]}
+    assert privacy_tags == ["privacy:local-private"], {
+        "privacy_in": privacy,
+        "tags": payload["tags"],
+    }
 
 
 def test_cand_05_explicit_local_private_and_missing_kwarg() -> None:
-    """typeless-ingest-v1.md §6.2(4): explicit "local-private" and the default both resolve to local-private."""
+    """typeless-ingest-v1.md §6.2(4): explicit "local-private" and the default both resolve to \
+local-private."""
     api = _tl()
     for kwargs in ({}, {"privacy": "local-private"}):
         payload = api.mod.memory_candidate_payload(record(api), **kwargs)
         assert payload is not None
-        assert payload["privacy"] == payload["metadata"]["privacy"] == "local-private", (kwargs, payload)
+        assert payload["privacy"] == payload["metadata"]["privacy"] == "local-private", (
+            kwargs,
+            payload,
+        )
         assert "privacy:local-private" in payload["tags"], payload["tags"]
 
 
@@ -805,7 +869,8 @@ def test_cand_05_explicit_local_private_and_missing_kwarg() -> None:
     ["privacy:public", "privacy:shared", "privacy:"],
 )
 def test_cand_06_user_privacy_tag_cannot_override(tag: str) -> None:
-    """typeless-ingest-v1.md §6.2(4)(5): a caller tag with the privacy: prefix never leaves a second privacy level."""
+    """typeless-ingest-v1.md §6.2(4)(5): a caller tag with the privacy: prefix never leaves a \
+second privacy level."""
     api = _tl()
     payload = api.mod.memory_candidate_payload(record(api), tags=(tag, "topic:alpha"))
     assert payload is not None
@@ -814,14 +879,20 @@ def test_cand_06_user_privacy_tag_cannot_override(tag: str) -> None:
     assert privacy_tags == ["privacy:local-private"], {"tag_in": tag, "tags": payload["tags"]}
 
 
-@pytest.mark.parametrize("tag", ["authority:true", "schema:memfw-meta-rule/1", "candidate_kind:meta-rule"])
+@pytest.mark.parametrize(
+    "tag", ["authority:true", "schema:memfw-meta-rule/1", "candidate_kind:meta-rule"]
+)
 def test_cand_07_user_tag_prefixes_do_not_change_kind(tag: str) -> None:
-    """typeless-ingest-v1.md §6.2(5): each kind-like tag prefix, alone, cannot turn the payload into a meta rule."""
+    """typeless-ingest-v1.md §6.2(5): each kind-like tag prefix, alone, cannot turn the payload \
+into a meta rule."""
     api = _tl()
     payload = api.mod.memory_candidate_payload(record(api), tags=(tag,))
     assert payload is not None
     got = (payload["schema"], payload["candidate_kind"], payload["type"], payload["authority"])
-    assert got == ("memfw-memory-candidate/1", "memory", "candidate", False), {"tag": tag, "got": got}
+    assert got == ("memfw-memory-candidate/1", "memory", "candidate", False), {
+        "tag": tag,
+        "got": got,
+    }
     assert to_item_ok(api, payload)
 
 
@@ -861,7 +932,8 @@ def test_cand_08b_personal_data_in_body_is_redacted() -> None:
     ids=["undated", "empty", "blank", "null"],
 )
 def test_cand_09_session_id_variants_external_ref(session_id: Any) -> None:
-    """typeless-ingest-v1.md §6.2(5): external_ref/evidence formula; odd session_id only ValueError/None, never a crash."""
+    """typeless-ingest-v1.md §6.2(5): external_ref/evidence formula; odd session_id only \
+ValueError/None, never a crash."""
     api = _tl()
     rec = record(api, session_id=session_id, offset=11)
     try:
@@ -881,24 +953,38 @@ def test_cand_09_session_id_variants_external_ref(session_id: Any) -> None:
     "payload",
     [
         {"schema": "memfw-meta-rule/1", "candidate_kind": "memory", "title": "t", "body": "b"},
-        {"schema": "memfw-memory-candidate/1", "candidate_kind": "meta-rule", "title": "t", "body": "b"},
-        {"schema": "memfw-memory-candidate/1", "candidate_kind": "metacognition", "title": "t", "body": "b"},
+        {
+            "schema": "memfw-memory-candidate/1",
+            "candidate_kind": "meta-rule",
+            "title": "t",
+            "body": "b",
+        },
+        {
+            "schema": "memfw-memory-candidate/1",
+            "candidate_kind": "metacognition",
+            "title": "t",
+            "body": "b",
+        },
     ],
     ids=["schema-meta", "kind-meta-rule", "kind-metacognition"],
 )
 def test_cand_10_to_ingest_item_rejects_each_meta_marker(payload: dict[str, Any]) -> None:
-    """typeless-ingest-v1.md §6.2(5): to_ingest_item never turns any meta-rule marker into an IngestItem."""
+    """typeless-ingest-v1.md §6.2(5): to_ingest_item never turns any meta-rule marker into an \
+IngestItem."""
     api = _tl()
     with pytest.raises(ValueError):
         api.mod.to_ingest_item(payload)
 
 
 def test_cand_11_candidates_pure_no_disk_writes(tmp_path: Path) -> None:
-    """typeless-ingest-v1.md §6.2: candidate builders are pure (no disk side effects under HOME/tmp)."""
+    """typeless-ingest-v1.md §6.2: candidate builders are pure (no disk side effects under \
+HOME/tmp)."""
     api = _tl()
     home = Path(os.environ["HOME"])
     before = snapshot(home)
-    out = api.mod.memory_candidates_from_records([record(api), record(api, offset=4)], cloud_enabled=True)
+    out = api.mod.memory_candidates_from_records(
+        [record(api), record(api, offset=4)], cloud_enabled=True
+    )
     for payload in out:
         api.mod.to_ingest_item(payload)
     assert len(out) == 2 and all(p["metadata"]["cloud_allowed"] is False for p in out), out
