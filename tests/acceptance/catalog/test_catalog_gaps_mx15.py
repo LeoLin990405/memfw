@@ -36,7 +36,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from conftest import NOW, record
+from catalog_support import NOW, record
 
 # ---------------------------------------------------------------------------
 # shared helpers

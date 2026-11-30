@@ -66,7 +66,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from conftest import HASH_A, NOW, PAST, record
+from catalog_support import HASH_A, NOW, PAST, record
 
 UTC = dt.UTC
 

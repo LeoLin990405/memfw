@@ -576,6 +576,8 @@ def _audit_vault(
     tmp_path: Path, signer_key: Path, *, options: str = "", mode: int = 0o644
 ) -> tuple[Path, Path]:
     signers = _signers_file(tmp_path / "trust" / "signers", signer_key, options=options)
+    # Control the directory mode so file-mode assertions do not inherit umask.
+    signers.parent.chmod(0o700)
     signers.chmod(mode)
     vault = _review_vault(tmp_path, str(signers), name="vault-audit")
     return vault, signers
@@ -617,6 +619,17 @@ def test_audit_allowed_signers_writable_by_others(tmp_path: Path, mode: int, exp
     report = audit_signer_key_isolation(vault)
     got = "allowed_signers_writable_by_others" in _codes(report)
     assert got is expect, f"mode={oct(mode)} report={report!r}"
+
+
+def test_audit_allowed_signers_parent_writable_by_others(tmp_path: Path):
+    """The parent directory remains an independent signer-isolation check."""
+    from memfw.meta import audit_signer_key_isolation
+
+    key = _keygen(tmp_path / "elsewhere", "k")
+    vault, signers = _audit_vault(tmp_path, key, mode=0o600)
+    signers.parent.chmod(0o770)
+    report = audit_signer_key_isolation(vault)
+    assert "allowed_signers_writable_by_others" in _codes(report), report
 
 
 @pytest.mark.parametrize("options,expect", [("no-touch-required", True), ("", False)])

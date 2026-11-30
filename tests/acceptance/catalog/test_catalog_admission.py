@@ -14,7 +14,7 @@ from __future__ import annotations
 from datetime import datetime
 
 import pytest
-from conftest import NOW, PAST, profile, record, temporal_record
+from catalog_support import NOW, PAST, profile, record, temporal_record
 
 
 def verdict_of(catalog, obj, prof):
