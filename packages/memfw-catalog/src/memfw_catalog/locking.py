@@ -15,6 +15,26 @@ from pathlib import Path
 from .errors import CatalogError, CatalogLockTimeoutError
 
 _LOCK_POLL_INTERVAL_SECONDS = 0.02
+DEFAULT_CATALOG_LOCK_TIMEOUT_SECONDS = 30.0
+_CATALOG_LOCK_TIMEOUT_ENV = "MEMFW_CATALOG_LOCK_TIMEOUT"
+
+
+def configured_catalog_lock_timeout_seconds() -> float:
+    """Read the shared writer timeout setting, defaulting to the contract's 30 seconds."""
+
+    raw = os.environ.get(_CATALOG_LOCK_TIMEOUT_ENV)
+    if raw is None or raw == "":
+        return DEFAULT_CATALOG_LOCK_TIMEOUT_SECONDS
+    try:
+        if not raw.isascii() or not raw.isdigit():
+            raise ValueError
+        value = int(raw, 10)
+        if value <= 0:
+            raise ValueError
+        timeout = float(value)
+    except (OverflowError, ValueError) as exc:
+        raise CatalogError("invalid_lock_timeout") from exc
+    return timeout
 
 
 def checked_lock_timeout(timeout_seconds: float) -> float:

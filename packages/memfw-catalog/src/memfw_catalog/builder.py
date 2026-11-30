@@ -33,7 +33,7 @@ from memfw_catalog_contract import (
 )
 
 from .errors import CatalogError
-from .locking import exclusive_catalog_lock
+from .locking import configured_catalog_lock_timeout_seconds, exclusive_catalog_lock
 from .store import create_schema
 
 _yaml: ModuleType | None
@@ -44,7 +44,6 @@ except ImportError:  # pragma: no cover - depends on the installation
 
 
 _SHADOW_NAME: Final = "shadow"
-_DEFAULT_LOCK_TIMEOUT_SECONDS: Final[float] = 30.0
 _PROJECTION_KINDS: Final = (
     "attachment",
     "card",
@@ -569,19 +568,6 @@ class CatalogBuilder:
         for path in paths:
             self._read(path)
 
-    @staticmethod
-    def _lock_timeout_seconds() -> float:
-        raw = os.environ.get("MEMFW_CATALOG_LOCK_TIMEOUT")
-        if raw is None or raw == "":
-            return _DEFAULT_LOCK_TIMEOUT_SECONDS
-        try:
-            value = int(raw, 10)
-        except ValueError as exc:
-            raise CatalogError("invalid_lock_timeout") from exc
-        if value < 0:
-            raise CatalogError("invalid_lock_timeout")
-        return float(value)
-
     def build(
         self,
         database: str | os.PathLike[str],
@@ -598,7 +584,7 @@ class CatalogBuilder:
             # The shared writer lock covers the complete read-modify-write, including
             # the authority scan, temporary database validation, and atomic publish.
             with exclusive_catalog_lock(
-                destination, timeout_seconds=self._lock_timeout_seconds()
+                destination, timeout_seconds=configured_catalog_lock_timeout_seconds()
             ):
                 self._snapshot.clear()
                 self._stat_snapshot.clear()

@@ -13,22 +13,30 @@ from typing import Final
 from memfw_catalog_contract import authority_content_head_from_hashes
 
 from .errors import CatalogLockTimeoutError
-from .locking import checked_lock_timeout, exclusive_catalog_lock
+from .locking import (
+    checked_lock_timeout,
+    configured_catalog_lock_timeout_seconds,
+    exclusive_catalog_lock,
+)
 from .placement import placement_enabled, placement_summary
 from .store import _open_readonly, create_schema
 
 _STATUSES = frozenset({"ok", "stale", "failed"})
-_DEFAULT_LOCK_TIMEOUT_SECONDS: Final[float] = 30.0
+
+
+class _UseConfiguredLockTimeout:
+    """Omitted timeout marker, distinct from explicitly invalid ``None``."""
+
+    __slots__ = ()
+
+
+_USE_CONFIGURED_LOCK_TIMEOUT: Final = _UseConfiguredLockTimeout()
 _AUTHORITY_META_KEYS = (
     "memory_meta_items_sha256",
     # Older catalogues have only the aggregate head and no per-projection
     # snapshot inputs; retain that conservative compatibility path.
     "authority_head",
 )
-
-
-def _checked_lock_timeout(timeout_seconds: float) -> float:
-    return checked_lock_timeout(timeout_seconds)
 
 
 def _checked_counts(counts: Mapping[str, object]) -> tuple[int, dict[str, int]]:
@@ -130,13 +138,17 @@ def record_projection(
     counts: Mapping[str, object],
     status: str = "ok",
     built_at: datetime | None = None,
-    lock_timeout_seconds: float = _DEFAULT_LOCK_TIMEOUT_SECONDS,
+    lock_timeout_seconds: float | _UseConfiguredLockTimeout = _USE_CONFIGURED_LOCK_TIMEOUT,
 ) -> int:
     """Record one successful build after checking its accounting invariant."""
 
     if status not in _STATUSES:
         raise ValueError("invalid_projection_status")
-    timeout = _checked_lock_timeout(lock_timeout_seconds)
+    timeout = (
+        configured_catalog_lock_timeout_seconds()
+        if isinstance(lock_timeout_seconds, _UseConfiguredLockTimeout)
+        else checked_lock_timeout(lock_timeout_seconds)
+    )
     destination = Path(database).absolute()
     with exclusive_catalog_lock(destination, timeout_seconds=timeout):
         connection = sqlite3.connect(destination)

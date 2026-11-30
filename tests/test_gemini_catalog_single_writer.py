@@ -17,12 +17,15 @@ import subprocess
 import sys
 import threading
 import time
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
+import memfw_catalog.builder as builder_mod
 import memfw_catalog.registration as registration_mod
 import pytest
 from memfw_catalog.builder import CatalogBuilder, CatalogError
+from memfw_catalog.locking import configured_catalog_lock_timeout_seconds
 from memfw_catalog.registration import projection_health, record_projection
 from memfw_catalog.store import create_schema as real_create_schema
 from memfw_catalog_contract import authority_content_head_from_hashes
@@ -95,6 +98,122 @@ def _seed_catalog(tmp_path: Path) -> tuple[Path, Path, str]:
 
 def _projection_by_name(db: Path) -> dict[str, dict[str, object]]:
     return {str(row["name"]): row for row in projection_health(db)}
+
+
+@pytest.mark.parametrize("raw", [None, ""])
+def test_configured_catalog_lock_timeout_defaults_when_missing_or_empty(
+    monkeypatch: pytest.MonkeyPatch,
+    raw: str | None,
+) -> None:
+    if raw is None:
+        monkeypatch.delenv("MEMFW_CATALOG_LOCK_TIMEOUT", raising=False)
+    else:
+        monkeypatch.setenv("MEMFW_CATALOG_LOCK_TIMEOUT", raw)
+
+    assert configured_catalog_lock_timeout_seconds() == 30.0
+
+
+@pytest.mark.parametrize(
+    "raw", ["0", "-1", "+1", "1.0", " 1", "1_0", "timeout", "9" * 4000]
+)
+def test_configured_catalog_lock_timeout_rejects_invalid_environment(
+    monkeypatch: pytest.MonkeyPatch,
+    raw: str,
+) -> None:
+    monkeypatch.setenv("MEMFW_CATALOG_LOCK_TIMEOUT", raw)
+
+    with pytest.raises(CatalogError, match="invalid_lock_timeout"):
+        configured_catalog_lock_timeout_seconds()
+
+
+def test_configured_catalog_lock_timeout_reaches_both_writers(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    requested: list[float] = []
+    real_lock = builder_mod.exclusive_catalog_lock
+
+    @contextmanager
+    def observed_lock(destination: Path, *, timeout_seconds: float):
+        requested.append(timeout_seconds)
+        with real_lock(destination, timeout_seconds=timeout_seconds):
+            yield
+
+    monkeypatch.setattr(builder_mod, "exclusive_catalog_lock", observed_lock)
+    monkeypatch.setattr(registration_mod, "exclusive_catalog_lock", observed_lock)
+    monkeypatch.setenv("MEMFW_CATALOG_LOCK_TIMEOUT", "7")
+
+    _, db, head = _seed_catalog(tmp_path)
+    assert requested == [7.0]
+    record_projection(
+        db,
+        name="fts",
+        kind_set=("memory",),
+        authority_head=head,
+        embedder_fingerprint="e" * 64,
+        counts={"admitted": 1, "skipped": {}},
+    )
+
+    assert requested == [7.0, 7.0]
+
+
+def test_record_projection_environment_timeout_fails_closed_when_locked(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _, db, head = _seed_catalog(tmp_path)
+    before = db.read_bytes()
+    lock_path = db.with_name(db.name + ".lock")
+    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+    monkeypatch.setenv("MEMFW_CATALOG_LOCK_TIMEOUT", "1")
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        with pytest.raises(CatalogError, match="catalog_lock_timeout"):
+            record_projection(
+                db,
+                name="blocked_env",
+                kind_set=("memory",),
+                authority_head=head,
+                embedder_fingerprint="e" * 64,
+                counts={"admitted": 1, "skipped": {}},
+            )
+    finally:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        os.close(fd)
+
+    assert db.read_bytes() == before
+    assert "blocked_env" not in _projection_by_name(db)
+
+
+def test_record_projection_explicit_timeout_precedes_environment(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _, db, head = _seed_catalog(tmp_path)
+    monkeypatch.setenv("MEMFW_CATALOG_LOCK_TIMEOUT", "invalid")
+
+    generation = record_projection(
+        db,
+        name="explicit_zero",
+        kind_set=("memory",),
+        authority_head=head,
+        embedder_fingerprint="e" * 64,
+        counts={"admitted": 1, "skipped": {}},
+        lock_timeout_seconds=0.0,
+    )
+
+    assert generation == 2
+    with pytest.raises(ValueError, match="invalid_lock_timeout"):
+        record_projection(
+            db,
+            name="explicit_none",
+            kind_set=("memory",),
+            authority_head=head,
+            embedder_fingerprint="e" * 64,
+            counts={"admitted": 1, "skipped": {}},
+            lock_timeout_seconds=None,  # type: ignore[arg-type]
+        )
+    assert "explicit_none" not in _projection_by_name(db)
 
 
 def test_concurrent_build_replace_does_not_lose_record_projection_thread(
