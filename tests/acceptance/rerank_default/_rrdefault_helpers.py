@@ -432,6 +432,9 @@ def child_env(home: Path) -> dict[str, str]:
     env.pop("MEMFW_EMBEDDING_ALLOW_REMOTE", None)
     env.pop("MEMFW_FORCE_FALLBACK", None)
     env["PYTHONWARNINGS"] = "ignore"
+    env["NO_COLOR"] = "1"
+    env["TERM"] = "dumb"
+    env["COLUMNS"] = "80"
     home.mkdir(parents=True, exist_ok=True)
     env["HOME"] = str(home)
     return env
