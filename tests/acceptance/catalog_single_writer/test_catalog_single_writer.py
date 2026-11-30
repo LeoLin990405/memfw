@@ -27,19 +27,16 @@ implementation):
 Fixture notes
 -------------
 
-``record_projection`` is staged against a synthetic catalogue created with
-the public ``create_schema`` plus one ``objects`` row and a ``meta``
-``authority_head``.  Black-box probing at the baseline showed that
-``record_projection`` rejects catalogues produced by ``CatalogBuilder.build``
-(their ``memory_meta_items_sha256`` row makes every authority head fail
-``projection_authority_mismatch``), so the registration side needs this
-fixture; see the round report QUESTION-1.  All fixtures live under
-``tmp_path`` and use synthetic data only.
+All fixtures use synthetic data under ``tmp_path``. The sequential, lock-wait,
+and stale-lock cases use a minimal catalogue created through the public
+``create_schema`` API. The race case uses a catalogue built from its synthetic
+vault, then reads the published shadow projection snapshot before registering.
 """
 
 from __future__ import annotations
 
 import fcntl
+import json
 import multiprocessing
 import sqlite3
 import time
@@ -56,7 +53,7 @@ KIND_SET = ("memory",)
 COUNTS = {"admitted": 1, "skipped": {}}
 
 BIG_VAULT_MEMORIES = 12000
-RACE_RECORD_OFFSET_SECONDS = 2.0
+LOCK_ACQUIRE_DEADLINE_SECONDS = 30.0
 LOCK_WAIT_DEADLINE_SECONDS = 60.0
 
 
@@ -97,7 +94,18 @@ def _quick_check(database: Path) -> str:
         return connection.execute("PRAGMA quick_check").fetchone()[0]
 
 
-def _run_build(root: str, database: str, queue: "multiprocessing.Queue") -> None:
+def _shadow_snapshot(database: Path) -> tuple[str, tuple[str, ...], dict]:
+    """Read the builder's published authority head, kinds, and counts."""
+    with sqlite3.connect(f"file:{database}?mode=ro", uri=True) as connection:
+        row = connection.execute(
+            "SELECT kind_set, authority_head, counts FROM projections WHERE name='shadow'"
+        ).fetchone()
+    assert row is not None, "builder did not publish its shadow projection"
+    kind_set, authority_head, counts = row
+    return authority_head, tuple(json.loads(kind_set)), json.loads(counts)
+
+
+def _run_build(root: str, database: str, queue: multiprocessing.Queue) -> None:
     started = time.time()
     try:
         CatalogBuilder(root).build(database)
@@ -106,16 +114,23 @@ def _run_build(root: str, database: str, queue: "multiprocessing.Queue") -> None
         queue.put(("build", f"error:{type(exc).__name__}:{exc}", round(time.time() - started, 2)))
 
 
-def _run_record(database: str, name: str, queue: "multiprocessing.Queue") -> None:
+def _run_record(
+    database: str,
+    name: str,
+    queue: multiprocessing.Queue,
+    authority_head: str = HEAD,
+    counts: dict = COUNTS,
+    kind_set: tuple[str, ...] = KIND_SET,
+) -> None:
     started = time.time()
     try:
         record_projection(
             database,
             name=name,
-            kind_set=KIND_SET,
-            authority_head=HEAD,
+            kind_set=kind_set,
+            authority_head=authority_head,
             embedder_fingerprint=FINGERPRINT,
-            counts=dict(COUNTS),
+            counts=dict(counts),
         )
         queue.put((name, "ok", round(time.time() - started, 2)))
     except Exception as exc:  # noqa: BLE001 - report exact failure to the parent
@@ -135,7 +150,21 @@ def _hold_lock(
     handle.close()
 
 
-def _collect(queue: "multiprocessing.Queue", expected: int, deadline: float) -> dict:
+def _wait_for_lock_holder(lock_path: Path, deadline: float) -> bool:
+    """Return when a writer holds the lock, without blocking that writer."""
+    while time.time() < deadline:
+        with lock_path.open("a+", encoding="utf-8") as handle:
+            try:
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return True
+            else:
+                fcntl.flock(handle, fcntl.LOCK_UN)
+        time.sleep(0.01)
+    return False
+
+
+def _collect(queue: multiprocessing.Queue, expected: int, deadline: float) -> dict:
     results: dict = {}
     while len(results) < expected and time.time() < deadline:
         try:
@@ -188,30 +217,36 @@ def test_race_registration_during_build_is_not_swallowed(tmp_path: Path) -> None
     Requirement: DDD.md QUESTION-3 / inbox rev41 — catalog SQLite has a
     single writer; record_projection and CatalogBuilder.build running
     concurrently must not lose a completed registration.
-    Scenario: race — a big vault makes CatalogBuilder.build take several
-    seconds; a registration fires 2.0s after the build starts, while the
-    build is still in flight.  At the 5ba8117a baseline the build reads the
-    live projections rows early (records at offsets >= 1.0s are all
-    swallowed), so the probe is lost and this test is red; with a correct
-    single-writer fix the registration is serialised and must succeed and
-    be present.
+    Scenario: race — build a large synthetic catalogue, register against
+    its published authority snapshot, then start a rebuild. The registration
+    process launches after the rebuild holds the single-writer lock. Both
+    operations must complete and the registration must be present afterward.
     """
     root = tmp_path / "vault"
     _make_vault(root, memories=BIG_VAULT_MEMORIES)
     database = tmp_path / "catalog.sqlite3"
-    _make_catalogue(database)
+    # Seed a real catalogue first, then register and rebuild against the same
+    # unchanged synthetic authority. This keeps the registration's head and
+    # accounting valid under the projection contract.
+    CatalogBuilder(root).build(database)
+    authority_head, kind_set, counts = _shadow_snapshot(database)
+    assert counts["admitted"] + sum(counts["skipped"].values()) == BIG_VAULT_MEMORIES
     queue: multiprocessing.Queue = multiprocessing.Queue()
     build = multiprocessing.Process(
         target=_run_build, args=(str(root), str(database), queue)
     )
-    started = time.time()
     build.start()
-    time.sleep(RACE_RECORD_OFFSET_SECONDS)
+    lock_path = tmp_path / f"{database.name}.lock"
+    assert _wait_for_lock_holder(
+        lock_path, time.time() + LOCK_ACQUIRE_DEADLINE_SECONDS
+    ), "catalogue rebuild did not acquire its lock before the deadline"
+    assert build.is_alive(), "catalogue rebuild exited while its lock was held"
     record = multiprocessing.Process(
-        target=_run_record, args=(str(database), "probe-race", queue)
+        target=_run_record,
+        args=(str(database), "probe-race", queue, authority_head, counts, kind_set),
     )
     record.start()
-    results = _collect(queue, expected=2, deadline=started + 120)
+    results = _collect(queue, expected=2, deadline=time.time() + 120)
     build.join(timeout=30)
     record.join(timeout=30)
     _stop(build)
