@@ -7,7 +7,7 @@ Their privacy decision must not be wider than catalog-v1 §4.
 from __future__ import annotations
 
 from _cases import LOCAL_OR_UNKNOWN_TENANT_EMPTY, NOT_PUBLIC_TENANT_EMPTY
-from conftest import obsidian_ids, okf_ids
+from privacy_probe_support import obsidian_ids, okf_ids
 
 
 def test_obsidian_public_clearance_keeps_public(vault, tmp_path):

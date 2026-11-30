@@ -10,7 +10,7 @@ are rejected regardless of skip_privacy.
 from __future__ import annotations
 
 from _cases import BODY_TOKEN, LOCAL_OR_UNKNOWN_TENANT_EMPTY
-from conftest import qmd_export
+from privacy_probe_support import qmd_export
 
 
 def test_qmd_offhost_keeps_public_and_shared(vault, meta_qmd, tmp_path):

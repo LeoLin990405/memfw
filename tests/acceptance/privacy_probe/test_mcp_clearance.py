@@ -11,7 +11,7 @@ from _cases import (
     LOCAL_OR_UNKNOWN_TENANT_EMPTY,
     NOT_PUBLIC_TENANT_EMPTY,
 )
-from conftest import mcp_search_ids
+from privacy_probe_support import mcp_search_ids
 
 
 def test_mcp_public_clearance_returns_only_public(vault):

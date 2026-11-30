@@ -13,7 +13,7 @@ from _cases import (
     LOCAL_OR_UNKNOWN_TENANT_EMPTY,
     RESOLVE_PRIVACY_EXPECTED,
 )
-from conftest import resolve_payload
+from privacy_probe_support import resolve_payload
 
 
 def _documents(payload):

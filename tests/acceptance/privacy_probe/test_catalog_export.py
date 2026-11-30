@@ -12,7 +12,7 @@ from __future__ import annotations
 import json
 
 from _cases import CASES
-from conftest import json_line, run_cli
+from privacy_probe_support import json_line, run_cli
 from memfw_catalog_contract import AdmissionProfile, admit
 
 
