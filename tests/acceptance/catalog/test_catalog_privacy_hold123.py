@@ -42,10 +42,14 @@ How the three groups are observed:
    stricter than ``privacy: public``: it is refused to ``{public}`` and
    admitted to ``{public, shared}``.
 
-Defect assertions that fail on the baseline ``706a5adc`` carry
-``@pytest.mark.xfail(strict=True, reason="070-hold123: ...")``.  Positive
-controls (zero-length privacy, empty/blank sensitivity) stay as hard
-assertions.
+The 0.7.0 target fix turns the Group 1, Group 3 and QMD=1 export defects
+green, so they are hard assertions now (no ``xfail``).  The only remaining
+``strict xfail`` is the two QMD=0 *CLI* cases in
+``test_g2_offhost_export_never_writes_on_host_plaintext[qmd-0-*]``: with
+``MEMFW_CATALOG_ADMIT_QMD=0`` and no ``off_host``/``--skip-privacy``, the
+legacy CLI path is still expected to export every privacy class
+(admit-everywhere-v1 §1/§5).  Positive controls (zero-length privacy,
+empty/blank sensitivity) are hard assertions too.
 """
 
 from __future__ import annotations
@@ -192,15 +196,6 @@ def _assert_admitted(policy: Any, meta: Any, clearance: tuple[str, ...], what: s
 
 @pytest.mark.parametrize("blank", BLANK, ids=["spaces", "tab", "newline"])
 @pytest.mark.parametrize("doc_class", DOC_FIELDS)
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "070-hold123: external meta-index privacy='   ' is folded to public by "
-        "the built-in recall merge, so it does not win over the document's "
-        "public/shared/local-private field and the body is released "
-        "(catalog-v1 §4 070-N45/070-N46)"
-    ),
-)
 def test_g1_blank_meta_privacy_wins_over_a_stronger_document_field(
     blank: str, doc_class: str
 ) -> None:
@@ -275,15 +270,6 @@ def test_g1_empty_or_blank_top_level_sensitivity_is_unset(sensitivity: str) -> N
         pytest.param("", id="empty"),
         pytest.param(ABSENT, id="absent"),
     ],
-)
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "070-hold123: a top-level sensitivity='shared'/'fleet' is dropped by "
-        "the built-in recall merge, so a privacy=public/''/absent document is "
-        "released to a caller whose clearance is only {public} "
-        "(catalog-v1 §4)"
-    ),
 )
 def test_g3_shared_sensitivity_is_stricter_than_public_privacy(
     sensitivity: str, privacy: Any
@@ -384,6 +370,26 @@ G2_PUBLIC = ("g2-pub", "g2-empty", "g2-sens-empty", "g2-sens-ws")
 G2_SHARED = ("g2-shared", "g2-sens-shared", "g2-sens-fleet")
 
 MODES = [pytest.param("1", id="qmd-1"), pytest.param("0", id="qmd-0")]
+
+#: The CLI export leak test: the QMD=1 defect is fixed and hard.  The QMD=0
+#: *CLI* case has no ``off_host``/``--skip-privacy`` and keeps the documented
+#: legacy export (admit-everywhere-v1 §1/§5), so only those two params keep a
+#: strict xfail.
+EXPORT_MODES = [
+    pytest.param("1", id="qmd-1"),
+    pytest.param(
+        "0",
+        id="qmd-0",
+        marks=pytest.mark.xfail(
+            strict=True,
+            reason=(
+                "070-hold123: with MEMFW_CATALOG_ADMIT_QMD=0 and no off_host/"
+                "--skip-privacy the legacy CLI export still writes every "
+                "privacy class (admit-everywhere-v1 §1/§5)"
+            ),
+        ),
+    ),
+]
 META_MODES = [pytest.param("public", id="meta-public"), pytest.param(ABSENT, id="meta-absent")]
 
 
@@ -543,16 +549,7 @@ def _tree_blob(out: Path) -> str:
 
 
 @pytest.mark.parametrize("meta_mode", META_MODES)
-@pytest.mark.parametrize("mode", MODES)
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "070-hold123: projection export ignores the document's own privacy / "
-        "top-level sensitivity, so local-private and unknown documents are "
-        "written into the off-host tree when the meta-index is public or "
-        "absent (admit-everywhere-v1 §2/§5, catalog-v1 §4)"
-    ),
-)
+@pytest.mark.parametrize("mode", EXPORT_MODES)
 def test_g2_offhost_export_never_writes_on_host_plaintext(
     tmp_path: Path, mode: str, meta_mode: Any
 ) -> None:
@@ -637,3 +634,173 @@ def test_g2_public_clearance_filter_drops_local_unknown_shared(
         assert set(G2_PUBLIC) <= ids, f"{name} 漏掉公开文档：{sorted(set(G2_PUBLIC) - ids)}"
         leaked = sorted(ids & forbidden)
         assert not leaked, f"{name} 用 {{public}} 放行了非公开文档：{leaked}"
+
+
+# ---------------------------------------------------------------------------
+# Group 2b: the public export API itself, ``off_host=True`` (catalog-v1 §6.3).
+# The CLI above goes through the same code; these call the public functions
+# directly so the off-host safeguard is pinned independently of the CLI.
+# ---------------------------------------------------------------------------
+
+
+def _one_doc_vault(
+    tmp_path: Path,
+    *,
+    memory_id: str,
+    keys: dict[str, Any],
+    meta_privacy: Any = ABSENT,
+) -> tuple[Path, Path]:
+    """A one-document vault plus a one-item external meta-index."""
+    home = tmp_path / "home"
+    home.mkdir()
+    _TMP_HOME[:] = [home]
+    root = tmp_path / "vault"
+    _run_cli("init", root)
+    (root / "memories").mkdir(parents=True, exist_ok=True)
+    (root / "memories" / f"{memory_id}.md").write_text(
+        _g2_markdown(memory_id, keys), encoding="utf-8"
+    )
+    item: dict[str, Any] = {
+        "path": f"memories/{memory_id}.md",
+        "status": "unconfirmed",
+        "lifecycle": "active",
+        "tenant": "",
+        "updated_at": "2026-01-01T00:00:00Z",
+    }
+    if meta_privacy is not ABSENT:
+        item["privacy"] = meta_privacy
+    meta = tmp_path / "meta-one.json"
+    meta.write_text(
+        json.dumps(
+            {
+                "generated_at": "2026-01-02T00:00:00Z",
+                "root": "hold123",
+                "stats": {},
+                "items": [item],
+            },
+            indent=1,
+        ),
+        encoding="utf-8",
+    )
+    return root, meta
+
+
+def _assert_offhost_filtered(
+    projection: Any, root: Path, meta: Path, memory_id: str, what: str
+) -> None:
+    """``resolve`` + ``filter_resolved(..., off_host=True)`` must release no body."""
+    payload = projection.resolve(root, [memory_id], lifecycle_source=meta)
+    for clearance in (
+        None,
+        ("public", "shared", "local-private"),
+    ):
+        settings = (
+            projection.FilterSettings()
+            if clearance is None
+            else projection.FilterSettings(clearance=frozenset(clearance))
+        )
+        filtered = projection.filter_resolved(payload, settings, off_host=True)
+        assert filtered["documents"] == [], (
+            f"{what}：filter_resolved(off_host=True, clearance={clearance}) "
+            f"仍返回文档 {filtered['documents']!r}"
+        )
+
+
+@pytest.mark.parametrize("mode", MODES)
+@pytest.mark.parametrize("meta_privacy", ["public", ABSENT], ids=["meta-public", "meta-absent"])
+def test_g2_offhost_api_rejects_document_local_private(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str, meta_privacy: Any
+) -> None:
+    """Requirement: catalog-v1 §6.3; ``off_host=True`` rejects local-private in build/resolve.
+
+    Scenario: the document says ``privacy: local-private`` while the external
+    meta-index says ``public`` or is absent.  In both QMD modes the public
+    ``export_projection(..., off_host=True)`` projects zero documents, counts
+    one privacy skip and writes no body plaintext; ``resolve`` +
+    ``filter_resolved(..., off_host=True)`` releases no body.
+    """
+    projection, _, _ = _api()
+    memory_id = "api-local"
+    root, meta = _one_doc_vault(
+        tmp_path,
+        memory_id=memory_id,
+        keys={"privacy": "local-private"},
+        meta_privacy=meta_privacy,
+    )
+    monkeypatch.setenv("MEMFW_CATALOG_ADMIT_QMD", mode)
+    suffix = meta_privacy if meta_privacy is not ABSENT else "absent"
+    out = tmp_path / f"api-local-out-{mode}-{suffix}"
+    result = projection.export_projection(root, out, lifecycle_source=meta, off_host=True)
+    counts = result["counts"]
+    assert counts["projected"] == 0, f"QMD={mode}：off-host 导出了 {counts['projected']} 篇"
+    assert counts["skipped"].get("privacy") == 1, (
+        f"QMD={mode}：privacy skip 计数 {counts['skipped']!r}"
+    )
+    assert f"{BODY}-{memory_id}" not in _tree_blob(out), f"QMD={mode}：导出目录含正文明文"
+    _assert_offhost_filtered(projection, root, meta, memory_id, f"QMD={mode} meta={meta_privacy!r}")
+
+
+@pytest.mark.parametrize("mode", MODES)
+@pytest.mark.parametrize("blank", BLANK, ids=["spaces", "tab", "newline"])
+def test_g2_offhost_api_treats_blank_meta_privacy_as_unknown(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str, blank: str
+) -> None:
+    """Requirement: catalog-v1 §4 070-N46 + §6.3; blank is not empty.
+
+    Scenario: the document is ``privacy: public`` while the external
+    meta-index privacy is a non-empty whitespace-only string.  The merged
+    class is ``unknown``: off-host export projects zero documents, counts one
+    privacy skip and writes no plaintext; the resolve filter releases no body.
+    """
+    projection, _, _ = _api()
+    memory_id = "api-blank"
+    root, meta = _one_doc_vault(
+        tmp_path,
+        memory_id=memory_id,
+        keys={"privacy": "public"},
+        meta_privacy=blank,
+    )
+    monkeypatch.setenv("MEMFW_CATALOG_ADMIT_QMD", mode)
+    out = tmp_path / f"api-blank-out-{mode}-{ord(blank[0])}"
+    result = projection.export_projection(root, out, lifecycle_source=meta, off_host=True)
+    counts = result["counts"]
+    assert counts["projected"] == 0, f"QMD={mode} blank={blank!r}：导出了 {counts['projected']} 篇"
+    assert counts["skipped"].get("privacy") == 1, (
+        f"QMD={mode} blank={blank!r}：privacy skip 计数 {counts['skipped']!r}"
+    )
+    assert f"{BODY}-{memory_id}" not in _tree_blob(out), (
+        f"QMD={mode} blank={blank!r}：导出目录含正文明文"
+    )
+    _assert_offhost_filtered(projection, root, meta, memory_id, f"QMD={mode} blank={blank!r}")
+
+
+@pytest.mark.parametrize("mode", MODES)
+def test_g2_offhost_api_keeps_public(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str
+) -> None:
+    """Requirement: catalog-v1 §6.3 control; off-host still admits public.
+
+    Scenario: ``privacy: public`` with a public meta-index is projected once,
+    its body is present, and ``filter_resolved(..., off_host=True)`` keeps it.
+    """
+    projection, _, _ = _api()
+    memory_id = "api-public"
+    root, meta = _one_doc_vault(
+        tmp_path,
+        memory_id=memory_id,
+        keys={"privacy": "public"},
+        meta_privacy="public",
+    )
+    monkeypatch.setenv("MEMFW_CATALOG_ADMIT_QMD", mode)
+    out = tmp_path / f"api-public-out-{mode}"
+    result = projection.export_projection(root, out, lifecycle_source=meta, off_host=True)
+    counts = result["counts"]
+    assert counts["projected"] == 1, f"QMD={mode}：public 文档被误拦截 {counts!r}"
+    assert f"{BODY}-{memory_id}" in _tree_blob(out), f"QMD={mode}：public 正文没有导出"
+    payload = projection.resolve(root, [memory_id], lifecycle_source=meta)
+    filtered = projection.filter_resolved(
+        payload, projection.FilterSettings(), off_host=True
+    )
+    assert [doc["id"] for doc in filtered["documents"]] == [memory_id], (
+        f"QMD={mode}：public 文档被 filter_resolved(off_host=True) 误拦截"
+    )
