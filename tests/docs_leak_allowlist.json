@@ -906,7 +906,7 @@
     },
     {
       "path": "tests/test_adapter_qmd.py",
-      "line": 993,
+      "line": 997,
       "rule": "home_path",
       "sha256_prefix": "f1149540b0dd",
       "reason": "Negative leak-guard needle tuple verifying QMD fixtures lack personal paths"
