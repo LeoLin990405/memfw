@@ -314,6 +314,61 @@ def test_reverse_order_record_projection_then_build_preserves_registration(
     assert by_name["fts"]["fresh"] is True
 
 
+def test_build_generation_advances_past_registered_projection_generations(
+    tmp_path: Path,
+) -> None:
+    """A rebuild must advance beyond every preserved projection generation."""
+    vault, db, head = _seed_catalog(tmp_path)
+    generations = [
+        record_projection(
+            db,
+            name="fts",
+            kind_set=("memory",),
+            authority_head=head,
+            embedder_fingerprint="b" * 64,
+            counts={"admitted": 1, "skipped": {}},
+        )
+        for _ in range(2)
+    ]
+
+    result = CatalogBuilder(vault).build(db)
+
+    assert generations == [2, 3]
+    assert result.generation == 4
+    by_name = _projection_by_name(db)
+    assert by_name["shadow"]["generation"] == 4
+    assert by_name["fts"]["generation"] == 3
+
+
+def test_build_recovers_zero_byte_catalog_from_interrupted_initial_write(
+    tmp_path: Path,
+) -> None:
+    """A zero-byte placeholder has no catalog state and can be rebuilt from L0."""
+    vault = _make_synthetic_vault(tmp_path / "vault")
+    db = tmp_path / "catalog.sqlite3"
+    db.write_bytes(b"")
+
+    result = CatalogBuilder(vault).build(db)
+
+    assert result.generation == 1
+    with sqlite3.connect(f"{db.absolute().as_uri()}?mode=ro", uri=True) as connection:
+        assert connection.execute("PRAGMA quick_check").fetchone()[0] == "ok"
+
+
+def test_build_rejects_nonempty_invalid_catalog_without_replacing_it(
+    tmp_path: Path,
+) -> None:
+    vault = _make_synthetic_vault(tmp_path / "vault")
+    db = tmp_path / "catalog.sqlite3"
+    invalid_bytes = b"not a sqlite catalog"
+    db.write_bytes(invalid_bytes)
+
+    with pytest.raises(CatalogError, match="invalid_existing_catalog"):
+        CatalogBuilder(vault).build(db)
+
+    assert db.read_bytes() == invalid_bytes
+
+
 def test_concurrent_record_projection_threads_serialize_cleanly(tmp_path: Path) -> None:
     """Two concurrent record_projection calls serialize and assign distinct generations."""
     _, db, head = _seed_catalog(tmp_path)

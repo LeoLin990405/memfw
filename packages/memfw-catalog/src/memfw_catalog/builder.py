@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import errno
-import fcntl
 import hashlib
 import json
 import math
@@ -14,8 +12,7 @@ import tempfile
 import time
 import unicodedata
 from collections import defaultdict
-from collections.abc import Iterator, Mapping, Sequence
-from contextlib import contextmanager
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, fields
 from datetime import UTC, date, datetime
 from pathlib import Path
@@ -35,6 +32,8 @@ from memfw_catalog_contract import (
     parse_object_ref,
 )
 
+from .errors import CatalogError
+from .locking import exclusive_catalog_lock
 from .store import create_schema
 
 _yaml: ModuleType | None
@@ -46,7 +45,6 @@ except ImportError:  # pragma: no cover - depends on the installation
 
 _SHADOW_NAME: Final = "shadow"
 _DEFAULT_LOCK_TIMEOUT_SECONDS: Final[float] = 30.0
-_LOCK_POLL_INTERVAL_SECONDS: Final[float] = 0.02
 _PROJECTION_KINDS: Final = (
     "attachment",
     "card",
@@ -198,10 +196,6 @@ def _sensitivity_field_class(raw: object) -> str | None:
     if isinstance(raw, dict) and len(raw) == 0:
         return None
     return "unknown"
-
-
-class CatalogError(Exception):
-    """A build failed without changing the previous catalogue."""
 
 
 class LegacyConflictError(CatalogError):
@@ -588,37 +582,6 @@ class CatalogBuilder:
             raise CatalogError("invalid_lock_timeout")
         return float(value)
 
-    @contextmanager
-    def _exclusive(self, destination: Path) -> Iterator[None]:
-        """Exclusive ``<db>.lock`` with the same timeout rules as ``record_projection`` (§7)."""
-        lock_path = destination.with_name(destination.name + ".lock")
-        timeout_seconds = self._lock_timeout_seconds()
-        descriptor = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
-        acquired = False
-        try:
-            deadline = time.monotonic() + timeout_seconds
-            while True:
-                try:
-                    fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                    acquired = True
-                    break
-                except OSError as exc:
-                    if exc.errno not in (errno.EWOULDBLOCK, errno.EAGAIN, errno.EACCES):
-                        raise
-                    remaining = deadline - time.monotonic()
-                    if remaining <= 0.0:
-                        raise CatalogError("catalog_lock_timeout") from exc
-                    time.sleep(min(_LOCK_POLL_INTERVAL_SECONDS, remaining))
-            yield
-        finally:
-            if acquired:
-                try:
-                    fcntl.flock(descriptor, fcntl.LOCK_UN)
-                finally:
-                    os.close(descriptor)
-            else:
-                os.close(descriptor)
-
     def build(
         self,
         database: str | os.PathLike[str],
@@ -629,70 +592,56 @@ class CatalogBuilder:
     ) -> BuildResult:
         started = time.perf_counter()
         destination = Path(database).absolute()
-        if destination.is_symlink():
-            raise CatalogError("catalog_database_symlink")
         destination.parent.mkdir(parents=True, exist_ok=True)
         temporary: Path | None = None
         try:
-            # Phase A (locked): snapshot the live catalogue for incremental reuse.
-            # Hold the lock only while reading state we will write back later —
-            # not across the long L0 scan — so a concurrent record_projection can
-            # finish on the live DB before atomic replacement (catalog-store-v1 §7
-            # + "registration during build must not be swallowed / must not error").
-            with self._exclusive(destination):
+            # The shared writer lock covers the complete read-modify-write, including
+            # the authority scan, temporary database validation, and atomic publish.
+            with exclusive_catalog_lock(
+                destination, timeout_seconds=self._lock_timeout_seconds()
+            ):
                 self._snapshot.clear()
                 self._stat_snapshot.clear()
                 old = self._read_old(destination)
-                baseline_generation = old.generation
-
-            # Phase B (unlocked): read L0, build the temporary database.
-            self._preflight(edges_db, related_db, entities_db, meta_index)
-            objects, files, links, legacy_ids = self._scan_authority(old)
-            self._load_candidates(files, links)
-            self._load_k3(files, edges_db, related_db, entities_db, objects, links)
-            relations = self._relations(files)
-            for link in links.values():
-                if link.relation not in relations:
-                    raise CatalogError("unknown_relation")
-            self._check_legacy_conflicts(legacy_ids, old.legacy_ids)
-            meta_items_sha256 = self._meta_items_sha256(meta_index)
-            head = authority_content_head(
-                sorted(files, key=lambda item: item[0]), meta_items_sha256
-            )
-            inserted = sum(
-                ref not in old.objects
-                or (old.objects[ref]["input_hash"] or old.objects[ref]["content_hash"])
-                != item.input_hash
-                for ref, item in objects.items()
-            )
-            generation = old.generation + 1
-            descriptor, temporary_name = tempfile.mkstemp(
-                prefix=destination.name + ".", suffix=".tmp", dir=destination.parent
-            )
-            os.close(descriptor)
-            temporary = Path(temporary_name)
-            self._write_database(
-                temporary=temporary,
-                objects=objects,
-                links=links,
-                legacy_ids=legacy_ids,
-                old=old,
-                generation=generation,
-                authority_head=head,
-                memory_meta_items_sha256=meta_items_sha256 or "unavailable",
-            )
-            self._validate_snapshot()
-
-            # Phase C (locked): re-read live projections (picks up mid-build
-            # registrations), refuse if another build already replaced us, then
-            # install atomically.
-            with self._exclusive(destination):
-                if destination.is_symlink():
-                    raise CatalogError("catalog_database_symlink")
-                live = self._read_old(destination)
-                if live.generation != baseline_generation:
-                    raise CatalogError("catalog_build_conflict")
-                self._refresh_preserved_projections(temporary, live.projections)
+                self._preflight(edges_db, related_db, entities_db, meta_index)
+                objects, files, links, legacy_ids = self._scan_authority(old)
+                self._load_candidates(files, links)
+                self._load_k3(files, edges_db, related_db, entities_db, objects, links)
+                relations = self._relations(files)
+                for link in links.values():
+                    if link.relation not in relations:
+                        raise CatalogError("unknown_relation")
+                self._check_legacy_conflicts(legacy_ids, old.legacy_ids)
+                meta_items_sha256 = self._meta_items_sha256(meta_index)
+                head = authority_content_head(
+                    sorted(files, key=lambda item: item[0]), meta_items_sha256
+                )
+                inserted = sum(
+                    ref not in old.objects
+                    or (old.objects[ref]["input_hash"] or old.objects[ref]["content_hash"])
+                    != item.input_hash
+                    for ref, item in objects.items()
+                )
+                generation = max(
+                    (int(row["generation"]) for row in old.projections),
+                    default=old.generation,
+                ) + 1
+                descriptor, temporary_name = tempfile.mkstemp(
+                    prefix=destination.name + ".", suffix=".tmp", dir=destination.parent
+                )
+                os.close(descriptor)
+                temporary = Path(temporary_name)
+                self._write_database(
+                    temporary=temporary,
+                    objects=objects,
+                    links=links,
+                    legacy_ids=legacy_ids,
+                    old=old,
+                    generation=generation,
+                    authority_head=head,
+                    memory_meta_items_sha256=meta_items_sha256 or "unavailable",
+                )
+                self._validate_snapshot()
                 os.replace(temporary, destination)
                 temporary = None
         except BaseException:
@@ -709,47 +658,18 @@ class CatalogBuilder:
             elapsed_seconds=time.perf_counter() - started,
         )
 
-    @staticmethod
-    def _refresh_preserved_projections(
-        temporary: Path, projections: Sequence[sqlite3.Row]
-    ) -> None:
-        """Replace non-shadow projection rows with the latest live snapshot."""
-
-        connection = sqlite3.connect(temporary)
-        try:
-            with connection:
-                connection.execute(
-                    "DELETE FROM projections WHERE name != ?",
-                    (_SHADOW_NAME,),
-                )
-                for row in projections:
-                    if str(row["name"]) == _SHADOW_NAME:
-                        continue
-                    connection.execute(
-                        """
-                        INSERT INTO projections(
-                            name, kind_set, generation, built_at, authority_head,
-                            embedder_fingerprint, counts, status
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                        """,
-                        (
-                            row["name"],
-                            row["kind_set"],
-                            row["generation"],
-                            row["built_at"],
-                            row["authority_head"],
-                            row["embedder_fingerprint"],
-                            row["counts"],
-                            row["status"],
-                        ),
-                    )
-        finally:
-            connection.close()
-
     def _read_old(self, database: Path) -> _OldState:
         empty = _OldState({}, set(), [], 0, {}, {})
         if not database.exists():
             return empty
+        try:
+            if database.stat(follow_symlinks=False).st_size == 0:
+                # A process can die after SQLite creates the destination file but
+                # before it initializes the schema. There is no prior catalog state
+                # to reuse, so rebuild this empty placeholder from L0.
+                return empty
+        except OSError as exc:
+            raise CatalogError("invalid_existing_catalog") from exc
         connection = _readonly_connection(database)
         try:
             objects = {
@@ -1851,9 +1771,9 @@ class CatalogBuilder:
             connection.commit()
             connection.close()
             connection = None
+            os.chmod(temporary, 0o600)
             with temporary.open("rb") as stream:
                 os.fsync(stream.fileno())
-            os.chmod(temporary, 0o600)
         except BaseException:
             if connection is not None:
                 try:

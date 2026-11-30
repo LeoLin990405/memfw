@@ -2,29 +2,23 @@
 
 from __future__ import annotations
 
-import errno
-import fcntl
 import json
-import math
 import os
 import sqlite3
-import stat
-import time
-from collections.abc import Iterator, Mapping
-from contextlib import contextmanager
+from collections.abc import Mapping
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Final
 
 from memfw_catalog_contract import authority_content_head_from_hashes
 
-from .builder import CatalogError
+from .errors import CatalogLockTimeoutError
+from .locking import checked_lock_timeout, exclusive_catalog_lock
 from .placement import placement_enabled, placement_summary
 from .store import _open_readonly, create_schema
 
 _STATUSES = frozenset({"ok", "stale", "failed"})
 _DEFAULT_LOCK_TIMEOUT_SECONDS: Final[float] = 30.0
-_LOCK_POLL_INTERVAL_SECONDS: Final[float] = 0.02
 _AUTHORITY_META_KEYS = (
     "memory_meta_items_sha256",
     # Older catalogues have only the aggregate head and no per-projection
@@ -33,68 +27,8 @@ _AUTHORITY_META_KEYS = (
 )
 
 
-class CatalogLockTimeoutError(CatalogError, TimeoutError):
-    """Raised when `<db>.lock` cannot be acquired within the configured timeout."""
-
-
 def _checked_lock_timeout(timeout_seconds: float) -> float:
-    if (
-        isinstance(timeout_seconds, bool)
-        or not isinstance(timeout_seconds, (int, float))
-        or not math.isfinite(timeout_seconds)
-        or timeout_seconds < 0.0
-    ):
-        raise ValueError("invalid_lock_timeout")
-    return float(timeout_seconds)
-
-
-@contextmanager
-def _exclusive_catalog_lock(destination: Path, *, timeout_seconds: float) -> Iterator[None]:
-    """Serialize writes to `destination` via the same `<db>.lock` used by `CatalogBuilder`."""
-    if destination.is_symlink():
-        raise CatalogError("catalog_database_symlink")
-    lock_path = destination.with_name(destination.name + ".lock")
-    flags = (
-        os.O_CREAT
-        | os.O_RDWR
-        | getattr(os, "O_NOFOLLOW", 0)
-        | getattr(os, "O_CLOEXEC", 0)
-        | getattr(os, "O_NONBLOCK", 0)
-    )
-    try:
-        descriptor = os.open(lock_path, flags, 0o600)
-    except OSError as exc:
-        if exc.errno in (errno.ELOOP, errno.EISDIR, errno.ENXIO):
-            raise CatalogError("catalog_lock_invalid") from exc
-        raise
-    acquired = False
-    try:
-        if not stat.S_ISREG(os.fstat(descriptor).st_mode):
-            raise CatalogError("catalog_lock_invalid")
-        deadline = time.monotonic() + timeout_seconds
-        while True:
-            try:
-                fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                acquired = True
-                break
-            except OSError as exc:
-                if exc.errno not in (errno.EWOULDBLOCK, errno.EAGAIN, errno.EACCES):
-                    raise
-                remaining = deadline - time.monotonic()
-                if remaining <= 0.0:
-                    raise CatalogLockTimeoutError("catalog_lock_timeout") from exc
-                time.sleep(min(_LOCK_POLL_INTERVAL_SECONDS, remaining))
-        if destination.is_symlink():
-            raise CatalogError("catalog_database_symlink")
-        yield
-    finally:
-        if acquired:
-            try:
-                fcntl.flock(descriptor, fcntl.LOCK_UN)
-            finally:
-                os.close(descriptor)
-        else:
-            os.close(descriptor)
+    return checked_lock_timeout(timeout_seconds)
 
 
 def _checked_counts(counts: Mapping[str, object]) -> tuple[int, dict[str, int]]:
@@ -204,7 +138,7 @@ def record_projection(
         raise ValueError("invalid_projection_status")
     timeout = _checked_lock_timeout(lock_timeout_seconds)
     destination = Path(database).absolute()
-    with _exclusive_catalog_lock(destination, timeout_seconds=timeout):
+    with exclusive_catalog_lock(destination, timeout_seconds=timeout):
         connection = sqlite3.connect(destination)
         try:
             with connection:
