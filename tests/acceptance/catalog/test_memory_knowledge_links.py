@@ -26,15 +26,14 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
 
-REPO_ROOT = Path(__file__).resolve().parents[3]
-#: The CLI binary lives in the venv of the checkout that owns the suite, not in
-#: the throwaway worktree the suite may be copied into, so it is taken from the
-#: environment first.
-MEMFW = Path(os.environ.get("MEMFW_BIN") or (REPO_ROOT / ".venv311" / "bin" / "memfw"))
+#: The at-ref runner supplies ``MEMFW_BIN``; direct pytest uses the CLI beside
+#: its active Python interpreter.
+MEMFW = Path(os.environ.get("MEMFW_BIN") or Path(sys.executable).with_name("memfw"))
 
 
 def run_cli(
