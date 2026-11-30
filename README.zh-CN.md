@@ -19,7 +19,7 @@ Markdown 即真相 · 哈希链 JSONL 事件 · 可重建 FTS5 索引 · 先核�
 <a href="#-可选适配器"><img src="https://img.shields.io/badge/adapters-12_(off_by_default)-64748B?style=flat-square" alt="12 adapters (off by default)"></a>
 <a href="#评估"><img src="https://img.shields.io/badge/evaluation-bounded-D97706?style=flat-square" alt="Bounded evaluation"></a>
 
-<sub>这是一支隔离的 0.7.0 候选分支。历史实测结果见<a href="docs/testing/0.7.0.md">0.7.0 测试记录</a>。最近一次打标签的版本仍是 v0.5.0；这个候选尚未发布。</sub>
+<sub>这是一支隔离的 0.8.0 预览分支。继承的 0.7.0 测试记录见<a href="docs/testing/0.7.0.md">0.7.0 测试记录</a>，当前验证状态见<a href="docs/testing/0.8.0.md">0.8.0 测试记录</a>。最近一次打标签的版本仍是 v0.5.0。这个预览尚未发布。</sub>
 
 </div>
 
