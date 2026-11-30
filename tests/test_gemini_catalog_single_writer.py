@@ -113,9 +113,7 @@ def test_configured_catalog_lock_timeout_defaults_when_missing_or_empty(
     assert configured_catalog_lock_timeout_seconds() == 30.0
 
 
-@pytest.mark.parametrize(
-    "raw", ["0", "-1", "+1", "1.0", " 1", "1_0", "timeout", "9" * 4000]
-)
+@pytest.mark.parametrize("raw", ["0", "-1", "1.0", "timeout", "9" * 4000])
 def test_configured_catalog_lock_timeout_rejects_invalid_environment(
     monkeypatch: pytest.MonkeyPatch,
     raw: str,
@@ -124,6 +122,20 @@ def test_configured_catalog_lock_timeout_rejects_invalid_environment(
 
     with pytest.raises(CatalogError, match="invalid_lock_timeout"):
         configured_catalog_lock_timeout_seconds()
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [("+1", 1.0), (" 1", 1.0), ("1_0", 10.0), ("٧", 7.0)],
+)
+def test_configured_catalog_lock_timeout_preserves_integer_spellings(
+    monkeypatch: pytest.MonkeyPatch,
+    raw: str,
+    expected: float,
+) -> None:
+    monkeypatch.setenv("MEMFW_CATALOG_LOCK_TIMEOUT", raw)
+
+    assert configured_catalog_lock_timeout_seconds() == expected
 
 
 def test_configured_catalog_lock_timeout_reaches_both_writers(

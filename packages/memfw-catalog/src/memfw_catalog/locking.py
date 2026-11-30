@@ -26,8 +26,6 @@ def configured_catalog_lock_timeout_seconds() -> float:
     if raw is None or raw == "":
         return DEFAULT_CATALOG_LOCK_TIMEOUT_SECONDS
     try:
-        if not raw.isascii() or not raw.isdigit():
-            raise ValueError
         value = int(raw, 10)
         if value <= 0:
             raise ValueError
