@@ -127,5 +127,3 @@ RESOLVE_PRIVACY_EXPECTED = {
     for mid in CASES
     if CASES[mid]["_class"] in {"local-private", "unknown"}
 }
-
-
