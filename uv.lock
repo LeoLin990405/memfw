@@ -1718,12 +1718,14 @@ name = "memfw-adapter-qmd"
 version = "0.1.2"
 source = { editable = "packages/adapters/memfw-adapter-qmd" }
 dependencies = [
+    { name = "memfw-catalog-contract" },
     { name = "memfw-ports" },
     { name = "pyyaml" },
 ]
 
 [package.metadata]
 requires-dist = [
+    { name = "memfw-catalog-contract", editable = "packages/memfw-catalog-contract" },
     { name = "memfw-ports", editable = "packages/memfw-ports" },
     { name = "pyyaml", specifier = "==6.0.3" },
 ]

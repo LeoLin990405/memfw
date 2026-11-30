@@ -597,8 +597,8 @@ def _catalog_tombstones(contract: Any) -> dict[str, Any]:
 def _catalog_admit_qmd_enabled() -> bool:
     """admit-everywhere-v1 §1 (070-N50): on only for exactly ``"1"``.
 
-    Same rule as ``memfw.projection._catalog_admit_qmd_enabled`` (this package
-    depends only on memfw-ports, so it keeps its own copy). Unset, ``"0"``,
+    Same rule as ``memfw.projection._catalog_admit_qmd_enabled``. The adapter
+    declares ``memfw-catalog-contract`` for the enabled admission path. Unset, ``"0"``,
     ``""`` and whitespace-only are off; any other value raises ``ValueError``
     before the QMD query, so a typo never silently runs the legacy path.
     """
