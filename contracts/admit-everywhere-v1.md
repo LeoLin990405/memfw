@@ -113,5 +113,24 @@ package and test directories. It must show no new independent classifier after
 migration. Existing legacy functions are temporary compatibility shims and are
 called only when their switch is off or by differential tests.
 
+Baseline (Leo 2026-11-26, 070 architecture-scan HOLD): "existing legacy
+functions" means exactly the judgment definitions the scan finds in a clean
+checkout (tracked files only, no virtualenvs or build output) of
+`fix070r3/catalog` @ `5ba8117aeb291e4af4f0b6a8391b04b3960ac4ea`.
+They are frozen in `admit-everywhere-v1-baseline.txt` next to this contract,
+one `<repo-relative path>::<qualified name>` per line, sorted. The guard fails
+on any definition not in that file. Removing a baseline entry is always
+allowed; adding one needs a contract change. Renaming or moving a baseline
+function counts as a new definition. Baseline entries are retired during the
+post-0.8.0 decoupling / enterprise-architecture work, not in 0.7.0.
+
+Baseline amendment 1 (Leo 2026-11-26, 0.7.0 merge HOLD): the 0.7.0
+integration merge brought three definitions from the write line and K1 that
+postdate `5ba8117a`. They are added to the baseline file and retired with the
+others: `src/memfw/index/read_path.py::is_change_event`,
+`src/memfw/meta/write_gate.py::WriteGate.evaluate`,
+`src/memfw/ports/searchable.py::is_change_event`. Any further addition still
+needs a contract change.
+
 Tests use synthetic data only and prove default-off identity, enabled
 compatibility, tombstone rejection, residue deletion and projection accounting.
