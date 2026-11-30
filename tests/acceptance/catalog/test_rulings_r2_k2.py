@@ -78,7 +78,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from conftest import NOW, record
+from catalog_support import NOW, record
 
 # ---------------------------------------------------------------------------
 # the contract model (§4), written from the text only

@@ -27,7 +27,7 @@ import dataclasses
 import hashlib
 
 import pytest
-from conftest import HASH_A, HASH_B, NOW, record
+from catalog_support import HASH_A, HASH_B, NOW, record
 
 # ---------------------------------------------------------------------------
 # helpers

@@ -37,7 +37,7 @@ from collections.abc import Mapping
 from typing import Any
 
 import pytest
-from conftest import FUTURE, HASH_A, NOW, PAST, profile, record, temporal_record
+from catalog_support import FUTURE, HASH_A, NOW, PAST, profile, record, temporal_record
 
 from memfw.projection import MemoryDocument
 from memfw.recall.policy import MemoryMeta

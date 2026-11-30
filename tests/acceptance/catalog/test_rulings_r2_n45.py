@@ -39,7 +39,7 @@ from __future__ import annotations
 from typing import Any
 
 import pytest
-from conftest import NOW, record
+from catalog_support import NOW, record
 
 STRICT = {"name": "strict", "now": NOW}
 OFF_HOST = {"name": "projection", "stage": "build", "off_host": True}
