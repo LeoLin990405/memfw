@@ -48,9 +48,7 @@ SYNTHETIC_TOKEN = "gh" + "p_" + "A1b2C3d4" * 5
 
 
 @pytest.fixture(autouse=True)
-def isolated_home_and_no_network(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def isolated_home_and_no_network(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     home = tmp_path / "synthetic-home"
     home.mkdir()
     monkeypatch.setenv("HOME", str(home))
@@ -208,19 +206,23 @@ def test_contract_03_skip_empty_encrypted_deleted_failed_and_negative_rowid(
                 (json.dumps({"encrypted": True, "_data": "DO-NOT-EMIT"}), "2026-11-22"),
             ),
             (
-                "INSERT INTO history_v2(rowid, refined_text, created_at, deleted) VALUES (6, ?, ?, ?)",
+                "INSERT INTO history_v2(rowid, refined_text, created_at, "
+                "deleted) VALUES (6, ?, ?, ?)",
                 ("deleted", "2026-11-22", "true"),
             ),
             (
-                "INSERT INTO history_v2(rowid, refined_text, created_at, is_deleted) VALUES (7, ?, ?, 1)",
+                "INSERT INTO history_v2(rowid, refined_text, created_at, "
+                "is_deleted) VALUES (7, ?, ?, 1)",
                 ("also deleted", "2026-11-22"),
             ),
             (
-                "INSERT INTO history_v2(rowid, refined_text, created_at, deleted_at) VALUES (8, ?, ?, ?)",
+                "INSERT INTO history_v2(rowid, refined_text, created_at, "
+                "deleted_at) VALUES (8, ?, ?, ?)",
                 ("deleted at", "2026-11-22", "2026-11-23"),
             ),
             (
-                "INSERT INTO history_v2(rowid, refined_text, created_at, status) VALUES (9, ?, ?, ?)",
+                "INSERT INTO history_v2(rowid, refined_text, created_at, "
+                "status) VALUES (9, ?, ?, ?)",
                 ("failed", "2026-11-22", " FAILED "),
             ),
             (
@@ -326,7 +328,9 @@ def test_contract_06_context_encryption_malformed_input_and_bounds(tmp_path: Pat
                     "4",
                     "nested encryption",
                     "2026-11-22",
-                    json.dumps({"cwd": "/x/" + "p" * 700, "nested": {"encrypted": True, "v": "HIDDEN"}}),
+                    json.dumps(
+                        {"cwd": "/x/" + "p" * 700, "nested": {"encrypted": True, "v": "HIDDEN"}}
+                    ),
                 ),
             ),
             (
@@ -379,7 +383,9 @@ def test_contract_07_sql_allowlist_and_ciphertext_never_leak(
                     "ok",
                     "visible text",
                     "2026-11-22",
-                    json.dumps({"safe": "yes", "private": {"_encrypted": True, "v": "NESTED-CIPHER"}}),
+                    json.dumps(
+                        {"safe": "yes", "private": {"_encrypted": True, "v": "NESTED-CIPHER"}}
+                    ),
                     "DEBUG-CANARY",
                     "MIC-CANARY",
                     "MIC-INFO-CANARY",
@@ -466,9 +472,7 @@ def test_contract_08_memory_candidates_are_local_bounded_and_never_meta() -> Non
         memory_candidate_payload(record)
     ]
     with pytest.raises(ValueError):
-        memory_candidate_payload(
-            ConversationRecord("other", "s", 0, 0, "user", "not typeless")
-        )
+        memory_candidate_payload(ConversationRecord("other", "s", 0, 0, "user", "not typeless"))
     with pytest.raises(ValueError):
         to_ingest_item({"candidate_kind": "meta-rule", "title": "bad", "body": "bad"})
 

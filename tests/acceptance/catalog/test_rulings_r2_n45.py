@@ -39,7 +39,6 @@ from __future__ import annotations
 from typing import Any
 
 import pytest
-
 from conftest import NOW, record
 
 STRICT = {"name": "strict", "now": NOW}
@@ -52,7 +51,14 @@ OFF_HOST_OK = {"public", "shared"}
 
 @pytest.fixture(autouse=True)
 def _no_proxy(monkeypatch: pytest.MonkeyPatch) -> None:
-    for name in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"):
+    for name in (
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+        "http_proxy",
+        "https_proxy",
+        "all_proxy",
+    ):
         monkeypatch.delenv(name, raising=False)
 
 
@@ -103,15 +109,23 @@ PREFIXES = [pytest.param("privacy", id="privacy"), pytest.param("sensitivity", i
 
 @pytest.mark.parametrize(
     "privacy,expected",
-    [("public", "public"), ("", "public"), ("shared", "shared"), ("fleet", "shared"),
-     ("local-private", "local-private"), ("mystery", "unknown")],
+    [
+        ("public", "public"),
+        ("", "public"),
+        ("shared", "shared"),
+        ("fleet", "shared"),
+        ("local-private", "local-private"),
+        ("mystery", "unknown"),
+    ],
 )
 def test_control_privacy_field_only(catalog, privacy: str, expected: str) -> None:
     """§4 table, field only; validates the observation method itself."""
     assert_class(catalog, obj(privacy), expected)
 
 
-@pytest.mark.parametrize("tags", [(), ("topic:fruit",), ("fleet_path:somewhere",)], ids=["none", "topic", "fleet_path"])
+@pytest.mark.parametrize(
+    "tags", [(), ("topic:fruit",), ("fleet_path:somewhere",)], ids=["none", "topic", "fleet_path"]
+)
 def test_control_unrelated_tags_do_not_change_the_class(catalog, tags: tuple[str, ...]) -> None:
     assert_class(catalog, obj("public", tags), "public")
 
@@ -123,19 +137,30 @@ def test_control_unrelated_tags_do_not_change_the_class(catalog, tags: tuple[str
 
 @pytest.mark.parametrize("prefix", PREFIXES)
 @pytest.mark.parametrize("field", ["public", "shared"])
-def test_local_private_tag_tightens_a_public_or_shared_field(catalog, prefix: str, field: str) -> None:
+def test_local_private_tag_tightens_a_public_or_shared_field(
+    catalog, prefix: str, field: str
+) -> None:
     """§4 N45: `<prefix>:local-private` -> local-private; must not leave the host."""
     assert_class(catalog, obj(field, (f"{prefix}:local-private",)), "local-private")
 
 
 def _object_record(catalog, tags: tuple[str, ...]) -> Any:
-    return catalog.ObjectRecord(ref="mem:alpha", kind="memory", privacy="public", lifecycle="active",
-                                lifecycle_join="ok", join_status="ok", tags=tags)
+    return catalog.ObjectRecord(
+        ref="mem:alpha",
+        kind="memory",
+        privacy="public",
+        lifecycle="active",
+        lifecycle_join="ok",
+        join_status="ok",
+        tags=tags,
+    )
 
 
 def test_control_object_record_instance_without_tag(catalog) -> None:
     got = observe(catalog, _object_record(catalog, ()))
-    assert got == {"class": "public", "off_host": None, "resolve": None}, f"ObjectRecord 无标签: {got}"
+    assert got == {"class": "public", "off_host": None, "resolve": None}, (
+        f"ObjectRecord 无标签: {got}"
+    )
 
 
 def test_local_private_tag_on_an_object_record_instance(catalog) -> None:
@@ -207,9 +232,14 @@ def test_unknown_tag_beside_a_public_tag_fails_closed(catalog, prefix: str) -> N
     assert_class(catalog, obj("public", (f"{prefix}:public", f"{prefix}:secret")), "unknown")
 
 
-@pytest.mark.parametrize("tags", [("privacy:local-private", "sensitivity:secret"),
-                                  ("sensitivity:local-private", "privacy:secret")],
-                         ids=["plp+ssecret", "slp+psecret"])
+@pytest.mark.parametrize(
+    "tags",
+    [
+        ("privacy:local-private", "sensitivity:secret"),
+        ("sensitivity:local-private", "privacy:secret"),
+    ],
+    ids=["plp+ssecret", "slp+psecret"],
+)
 def test_local_private_and_unknown_tags_both_stay_on_host(catalog, tags) -> None:
     """〔判断〕契约只说二者都高于 public/shared，没给 local-private 与 unknown 的先后，
     所以只断言结果 ∈ {local-private, unknown} 且不离机。"""
@@ -241,8 +271,11 @@ def test_sensitivity_field_unknown_value_fails_closed(catalog) -> None:
 @pytest.mark.parametrize("prefix", PREFIXES)
 def test_sensitivity_field_and_tag_combine(catalog, prefix: str) -> None:
     """Field public, sensitivity field public, tag local-private -> local-private."""
-    assert_class(catalog, obj("public", (f"{prefix}:local-private",), sensitivity_class="public"),
-                 "local-private")
+    assert_class(
+        catalog,
+        obj("public", (f"{prefix}:local-private",), sensitivity_class="public"),
+        "local-private",
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -251,8 +284,11 @@ def test_sensitivity_field_and_tag_combine(catalog, prefix: str) -> None:
 
 
 @pytest.mark.parametrize("prefix", PREFIXES)
-@pytest.mark.parametrize("pad", [(" ", " "), ("\t", ""), ("", "\n"), ("  ", "\t ")],
-                         ids=["spaces", "lead-tab", "trail-nl", "mixed"])
+@pytest.mark.parametrize(
+    "pad",
+    [(" ", " "), ("\t", ""), ("", "\n"), ("  ", "\t ")],
+    ids=["spaces", "lead-tab", "trail-nl", "mixed"],
+)
 def test_surrounding_whitespace_is_trimmed(catalog, prefix: str, pad) -> None:
     tag = f"{pad[0]}{prefix}:local-private{pad[1]}"
     assert_class(catalog, obj("public", (tag,)), "local-private")
@@ -279,9 +315,18 @@ def test_trimmed_upper_prefix_public_value_is_public(catalog, prefix: str) -> No
 
 @pytest.mark.parametrize(
     "tag",
-    ["x-sensitivity:local-private", "x-privacy:local-private", "mysensitivity:local-private",
-     "myprivacy:local-private", "sensitivity-x:local-private", "privacy_local-private",
-     "privacy", "sensitivity", "privacy local-private", "sensitivity=local-private"],
+    [
+        "x-sensitivity:local-private",
+        "x-privacy:local-private",
+        "mysensitivity:local-private",
+        "myprivacy:local-private",
+        "sensitivity-x:local-private",
+        "privacy_local-private",
+        "privacy",
+        "sensitivity",
+        "privacy local-private",
+        "sensitivity=local-private",
+    ],
 )
 def test_non_qualifying_prefix_does_not_tighten(catalog, tag: str) -> None:
     """§4 N45: "Other prefixes such as `x-sensitivity:` do not qualify"; a tag
@@ -348,7 +393,8 @@ def test_privacy_private_tag_maps_to_unknown(catalog) -> None:
 #    新段只认 `privacy:<class>` / `sensitivity:<class>`，字面看裸标签不参与；但未明确排除，未断言。
 # 3. （已由 Leo 2026-11-26 定稿并写成断言：sensitivity:private -> local-private，
 #    privacy:private -> unknown，见上面两条用例。）
-# 4. local-private 与 unknown 之间谁更严未写（见 test_local_private_and_unknown_tags_both_stay_on_host）。
+# 4. local-private 与 unknown 之间谁更严未写（见
+#    test_local_private_and_unknown_tags_both_stay_on_host）。
 # 5. 字段 public + 标签 shared 的结果是 public 还是 shared：同级，未写取哪个。
 # 6. 前缀与冒号之间有空白（`privacy :local-private`）、全角冒号、非 str 的 tag 元素：未写。
 # 7. 旧路径（recall.policy / projection）是否也按 N45 改：admit-everywhere §2 差分是否要记为

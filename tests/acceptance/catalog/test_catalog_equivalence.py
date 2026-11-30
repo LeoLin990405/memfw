@@ -33,15 +33,14 @@ from __future__ import annotations
 
 import dataclasses
 from collections import Counter
-from typing import Any, Mapping
+from collections.abc import Mapping
+from typing import Any
 
 import pytest
-
 from conftest import FUTURE, HASH_A, NOW, PAST, profile, record, temporal_record
 
 from memfw.projection import MemoryDocument
 from memfw.recall.policy import MemoryMeta
-
 
 # ---------------------------------------------------------------------------
 # the logical input table
@@ -336,7 +335,9 @@ def contract_verdict(catalog: Any, mapping: Mapping[str, Any], profile: Any) -> 
     return (verdict.reason, tuple(verdict.labels), verdict.weight)
 
 
-def _report(what: str, case_id: str, mapping: Mapping[str, Any], product: Any, contract: Any) -> str:
+def _report(
+    what: str, case_id: str, mapping: Mapping[str, Any], product: Any, contract: Any
+) -> str:
     return (
         f"{what} 不一致（case={case_id}）\n"
         f"  旧侧 product : {product!r}\n"
@@ -366,13 +367,13 @@ def test_compat_matches_the_recall_policy(catalog, legacy, case: Case) -> None:
 
 
 @pytest.mark.parametrize("case", _params(_chain_cases()))
-def test_compat_matches_the_recall_policy_under_an_as_of_window(catalog, legacy, case: Case) -> None:
+def test_compat_matches_the_recall_policy_under_an_as_of_window(
+    catalog, legacy, case: Case
+) -> None:
     """catalog-v1 :149-150 — the index temporal rule with an as-of window."""
     mapping = _merged(case)
     product = compat_verdict(legacy, mapping, as_of=NOW)
-    contract = contract_verdict(
-        catalog, mapping, profile(name="compat", now=NOW, as_of=NOW)
-    )
+    contract = contract_verdict(catalog, mapping, profile(name="compat", now=NOW, as_of=NOW))
     assert product == contract, _report(
         "compat 档 (as_of) 与 recall.policy.evaluate", case.case_id, mapping, product, contract
     )
@@ -423,7 +424,9 @@ def test_compat_matches_the_recall_policy_on_the_source_rules(catalog, legacy, c
         ]
     ),
 )
-def test_compat_matches_the_recall_policy_on_the_status_weights(catalog, legacy, case: Case) -> None:
+def test_compat_matches_the_recall_policy_on_the_status_weights(
+    catalog, legacy, case: Case
+) -> None:
     """catalog-v1 :148 — disputed label/weight and the configured status weights."""
     mapping = _merged(case)
     weights = {"confirmed": 0.9}
@@ -661,7 +664,11 @@ def test_the_kind_rule_precedes_every_profile_chain(catalog, legacy) -> None:
         catalog, mapping, profile(name="projection", stage="resolve", now=NOW)
     )
     assert product_resolve[0] is None, _report(
-        "旧侧 filter_decision 不应有 kind 规则", case.case_id, mapping, product_resolve, contract_resolve
+        "旧侧 filter_decision 不应有 kind 规则",
+        case.case_id,
+        mapping,
+        product_resolve,
+        contract_resolve,
     )
     assert contract_resolve[0] is not None, _report(
         "新侧 resolve 应先跑 kind 规则", case.case_id, mapping, product_resolve, contract_resolve
@@ -683,7 +690,11 @@ def test_the_legacy_type_marker_is_not_a_contract_change_event(catalog, legacy) 
     product = build_reason(legacy, mapping)
     contract = contract_verdict(catalog, mapping, profile(name="projection", stage="build"))
     assert product is None, _report(
-        "旧侧 _skip_reason 仍认 type: change-event（合并后应已对齐）", case.case_id, mapping, product, contract
+        "旧侧 _skip_reason 仍认 type: change-event（合并后应已对齐）",
+        case.case_id,
+        mapping,
+        product,
+        contract,
     )
     assert contract[0] is None, _report(
         "新侧 build 不认 type: change-event", case.case_id, mapping, product, contract
@@ -734,12 +745,8 @@ def test_the_equivalence_matrix_has_no_unexpected_divergence(catalog, legacy) ->
         f"  {case_id:24} {stage:8} product={product!r:52} catalog={contract!r}"
         for case_id, stage, product, contract in rows
     )
-    assert not unexpected, (
-        f"出现未记录的差异（{len(unexpected)} 处）：\n{table}"
-    )
+    assert not unexpected, f"出现未记录的差异（{len(unexpected)} 处）：\n{table}"
     documented = sorted(
         (case_id, stage) for case_id, stage, product, contract in rows if product != contract
     )
-    assert documented == sorted(DOCUMENTED_DIVERGENCES), (
-        f"已记录的差异集合变了：\n{table}"
-    )
+    assert documented == sorted(DOCUMENTED_DIVERGENCES), f"已记录的差异集合变了：\n{table}"

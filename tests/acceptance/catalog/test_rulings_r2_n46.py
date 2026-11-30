@@ -37,7 +37,7 @@ import sqlite3
 import subprocess
 import sys
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any
 
 import pytest
 
@@ -119,7 +119,9 @@ def tail(proc: subprocess.CompletedProcess, n: int = 800) -> str:
 def require_catalog_cli(tmp_path: Path) -> None:
     proc = run_cli(tmp_path, "catalog", "build", "--help")
     if proc.returncode != 0:
-        pytest.fail(f"`memfw catalog build` 不可用（本 ref 未实现 catalog-store-v1）：\n{tail(proc)}")
+        pytest.fail(
+            f"`memfw catalog build` 不可用（本 ref 未实现 catalog-store-v1）：\n{tail(proc)}"
+        )
 
 
 def contract() -> Any:
@@ -165,7 +167,7 @@ def rows(root: Path, table: str) -> list[dict[str, Any]]:
     con = sqlite3.connect(db_path(root).resolve().as_uri() + "?mode=ro", uri=True)
     try:
         cols = [r[1] for r in con.execute(f"PRAGMA table_info({table})")]
-        return [dict(zip(cols, row)) for row in con.execute(f"SELECT * FROM {table}")]
+        return [dict(zip(cols, row, strict=False)) for row in con.execute(f"SELECT * FROM {table}")]
     finally:
         con.close()
 
@@ -188,22 +190,31 @@ def assert_no_body_leak(proc: subprocess.CompletedProcess, what: str) -> None:
 
 
 @pytest.mark.parametrize("privacy_line", BLANK_PRIVACY)
-def test_a_blank_sidecar_privacy_fails_a_fresh_build(tmp_path: Path, privacy_line: str | None) -> None:
-    """§5 (070-N46): absent/null/empty/whitespace-only privacy fails the build; no catalogue appears."""
+def test_a_blank_sidecar_privacy_fails_a_fresh_build(
+    tmp_path: Path, privacy_line: str | None
+) -> None:
+    """§5 (070-N46): absent/null/empty/whitespace-only privacy fails the build; no catalogue \
+appears."""
     require_catalog_cli(tmp_path)
     root = make_vault(tmp_path / "v", privacy_line)
     proc = build(tmp_path, root)
     stored = note_rows(root) if db_path(root).exists() else "<无 catalog.sqlite3>"
     assert proc.returncode != 0, (
-        f"privacy 行 {privacy_line!r}：构建应失败（缺必填字段），却成功；笔记行 {stored}\n{tail(proc)}"
+        f"privacy 行 {privacy_line!r}：构建应失败（缺必填字段），却成功；"
+        f"笔记行 {stored}\n{tail(proc)}"
     )
-    assert not db_path(root).exists(), f"privacy 行 {privacy_line!r}：失败的构建留下了 catalog.sqlite3"
+    assert not db_path(root).exists(), (
+        f"privacy 行 {privacy_line!r}：失败的构建留下了 catalog.sqlite3"
+    )
     assert_no_body_leak(proc, f"privacy 行 {privacy_line!r}")
 
 
 @pytest.mark.parametrize("privacy_line", BLANK_PRIVACY)
-def test_a_blank_sidecar_privacy_keeps_the_previous_catalogue(tmp_path: Path, privacy_line: str | None) -> None:
-    """§5 + §7 + catalog-v1 §3: after a good build, a blank-privacy rebuild fails and changes nothing."""
+def test_a_blank_sidecar_privacy_keeps_the_previous_catalogue(
+    tmp_path: Path, privacy_line: str | None
+) -> None:
+    """§5 + §7 + catalog-v1 §3: after a good build, a blank-privacy rebuild fails and changes \
+nothing."""
     require_catalog_cli(tmp_path)
     root = make_vault(tmp_path / "v", "privacy: local-private")
     first = build(tmp_path, root)
@@ -227,7 +238,8 @@ def test_a_blank_sidecar_privacy_keeps_the_previous_catalogue(tmp_path: Path, pr
 
 
 def _assert_fail_closed(tmp_path: Path, root: Path, what: str) -> None:
-    """"invalid/unknown values fail closed": build fails, or the note is never stored above ``unknown``.
+    """"invalid/unknown values fail closed": build fails, or the note is never \
+stored above ``unknown``.
 
     〔判断〕§5 says "fail closed" for invalid/unknown values but "fails the build"
     only for the blank group, so both a failed build and a stored ``unknown``
@@ -241,7 +253,8 @@ def _assert_fail_closed(tmp_path: Path, root: Path, what: str) -> None:
     got = note_rows(root)
     classes = [r.get("privacy") for r in got]
     assert all(c == "unknown" for c in classes), (
-        f"{what}：构建成功且笔记 privacy 存为 {classes!r}（应失败或 fail closed 为 unknown）\n{tail(proc)}"
+        f"{what}：构建成功且笔记 privacy 存为 {classes!r} "
+        f"（应失败或 fail closed 为 unknown）\n{tail(proc)}"
     )
 
 
@@ -261,8 +274,11 @@ def test_an_unknown_sidecar_privacy_fails_closed(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize(("value", "expected"), VALID_PRIVACY)
-def test_a_valid_sidecar_privacy_builds_with_that_class(tmp_path: Path, value: str, expected: str) -> None:
-    """§5 control: a canonical class or accepted legacy spelling builds; explicit ``public`` is allowed."""
+def test_a_valid_sidecar_privacy_builds_with_that_class(
+    tmp_path: Path, value: str, expected: str
+) -> None:
+    """§5 control: a canonical class or accepted legacy spelling builds; explicit ``public`` is \
+allowed."""
     require_catalog_cli(tmp_path)
     root = make_vault(tmp_path / "v", f"privacy: {value}")
     proc = build(tmp_path, root)
@@ -280,7 +296,9 @@ def test_a_valid_sidecar_privacy_builds_with_that_class(tmp_path: Path, value: s
 # ===========================================================================
 
 
-@pytest.mark.parametrize("raw", [" ", "\t", "\n", "  "], ids=["space", "tab", "newline", "two-spaces"])
+@pytest.mark.parametrize(
+    "raw", [" ", "\t", "\n", "  "], ids=["space", "tab", "newline", "two-spaces"]
+)
 def test_normalize_privacy_maps_whitespace_only_to_unknown(raw: str) -> None:
     """catalog-v1 §4: "anything else, including a whitespace-only value -> unknown"."""
     cat = contract()
@@ -302,7 +320,8 @@ def test_normalize_privacy_maps_whitespace_only_to_unknown(raw: str) -> None:
     ],
 )
 def test_normalize_privacy_control_values(raw: Any, expected: str) -> None:
-    """catalog-v1 §4 control: the zero-length string and absent still map to public (C1 unchanged)."""
+    """catalog-v1 §4 control: the zero-length string and absent still map to public (C1 \
+unchanged)."""
     cat = contract()
     got = cat.normalize_privacy(raw)
     assert got == expected, f"normalize_privacy({raw!r}) = {got!r}，期望 {expected!r}"
@@ -342,9 +361,12 @@ def _verdicts(cat: Any, obj: Any) -> dict[str, tuple]:
     return out
 
 
-@pytest.mark.parametrize("raw", [" ", "\t", "\n", "  "], ids=["space", "tab", "newline", "two-spaces"])
+@pytest.mark.parametrize(
+    "raw", [" ", "\t", "\n", "  "], ids=["space", "tab", "newline", "two-spaces"]
+)
 def test_a_whitespace_object_record_privacy_is_unknown_and_refused(raw: str) -> None:
-    """catalog-v1 §4: whitespace-only ObjectRecord privacy is ``unknown`` and fails closed in admission."""
+    """catalog-v1 §4: whitespace-only ObjectRecord privacy is ``unknown`` and fails closed in \
+admission."""
     cat = contract()
     got = _verdicts(cat, _record(raw))
     want = _verdicts(cat, _record("unknown"))
@@ -356,12 +378,17 @@ def test_a_whitespace_object_record_privacy_is_unknown_and_refused(raw: str) -> 
 
 @pytest.mark.parametrize("raw", [" ", "\t"], ids=["space", "tab"])
 def test_a_whitespace_object_record_dataclass_privacy_fails_closed(raw: str) -> None:
-    """Same rule through the ``ObjectRecord`` dataclass: rejected at construction or refused by ``admit``."""
+    """Same rule through the ``ObjectRecord`` dataclass: rejected at construction or refused by \
+``admit``."""
     cat = contract()
     try:
         obj = cat.ObjectRecord(
-            ref="mem:alpha", kind="memory", privacy=raw, lifecycle="active",
-            lifecycle_join="ok", join_status="ok",
+            ref="mem:alpha",
+            kind="memory",
+            privacy=raw,
+            lifecycle="active",
+            lifecycle_join="ok",
+            join_status="ok",
         )
     except (ValueError, TypeError):
         return  # refusing the record at construction is also fail closed
@@ -369,15 +396,15 @@ def test_a_whitespace_object_record_dataclass_privacy_fails_closed(raw: str) -> 
     assert v.reason is not None, f"ObjectRecord(privacy={raw!r}) 在 strict 下被放行：{v}"
 
 
-@pytest.mark.parametrize(
-    "raw", [MISSING, None, ""], ids=["missing", "null", "empty"]
-)
+@pytest.mark.parametrize("raw", [MISSING, None, ""], ids=["missing", "null", "empty"])
 def test_an_absent_or_empty_object_record_privacy_is_still_public(raw: Any) -> None:
     """catalog-v1 §4 / §6.4 C1 control: absent, null or empty ObjectRecord privacy is public."""
     cat = contract()
     got = _verdicts(cat, _record(raw))
     want = _verdicts(cat, _record("public"))
-    assert got == want, f"privacy={'<missing>' if raw is MISSING else repr(raw)} 的准入 {got} 应同 public {want}"
+    assert got == want, (
+        f"privacy={'<missing>' if raw is MISSING else repr(raw)} 的准入 {got} 应同 public {want}"
+    )
 
 
 # ---------------------------------------------------------------------------

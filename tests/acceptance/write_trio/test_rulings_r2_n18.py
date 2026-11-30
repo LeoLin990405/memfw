@@ -35,8 +35,14 @@ KEY_CANARY = "CANARY-N18-KEY-7f3a"
 DATA_CANARY = "CANARY-N18-DATA-9c1e"
 SIB_CANARY = "CANARY-N18-SIB-4b2d"
 PROXY_VARS = (
-    "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
-    "http_proxy", "https_proxy", "all_proxy", "no_proxy",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+    "NO_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "all_proxy",
+    "no_proxy",
 )
 
 
@@ -148,9 +154,7 @@ def _assert_envelope_ignored(out: SimpleNamespace) -> None:
     )
     assert CANARY not in out.rendered_records, f"records 泄露 canary：{out.rendered_records}"
     assert CANARY not in out.rendered_candidates, f"候选泄露 canary：{out.rendered_candidates}"
-    assert CANARY not in out.rendered_store, (
-        f"入库文件泄露 canary；records={out.rendered_records}"
-    )
+    assert CANARY not in out.rendered_store, f"入库文件泄露 canary；records={out.rendered_records}"
 
 
 # --------------------------------------------------------------------------
@@ -244,6 +248,7 @@ def test_n18_neg_04_marker_value_object_holding_canary(tmp_path: Path, marker: s
 # 3. JSON 数组里的信封：`[{"_key": "..."}]` 走「JSON 数组 → 单行摘要」还是逐元素过滤，未写。
 # 4. refined_text 列：§3.3(2) 只把 `_encrypted`/`encrypted` 为 true 的 refined_text 当信封；
 #    只有 `_key` 或 `_data` 的 refined_text JSON 是否跳过，N18 未扩展到 §3.3，未断言。
-# 5. 信封键与 `_encrypted: false` 同时出现（如 `{"_key": "...", "_encrypted": false}`）的优先级未写；
+# 5. 信封键与 `_encrypted: false` 同时出现的优先级未写
+#    （如 `{"_key": "...", "_encrypted": false}`）；
 #    按「含任一个」字面应仍算信封，但属推断，未单独断言。
 # 6. 字符串形式的 JSON（audio_context 为 `"\"{\\\"_key\\\": ...}\""` 二次编码）是否解包检查，未写。

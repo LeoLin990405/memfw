@@ -13,7 +13,7 @@ import socket
 import stat
 import subprocess
 import sys
-from dataclasses import FrozenInstanceError, replace
+from dataclasses import FrozenInstanceError
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -523,7 +523,14 @@ def test_contract_10_protected_mutation_needs_server_verified_approval(tmp_path:
     manifest = tmp_path / "approval-manifest.json"
     manifest.write_text(
         json.dumps(
-            {"decisions": {"decision:synthetic-approved": {"paths": ["meta/approved.md"], "refname": "refs/heads/main"}}}
+            {
+                "decisions": {
+                    "decision:synthetic-approved": {
+                        "paths": ["meta/approved.md"],
+                        "refname": "refs/heads/main",
+                    }
+                }
+            }
         ),
         encoding="utf-8",
     )
@@ -556,7 +563,9 @@ def test_contract_10_protected_mutation_needs_server_verified_approval(tmp_path:
     assert git(bare, "rev-parse", "refs/heads/main").stdout.strip() == approved_head
 
 
-def test_contract_10b_unscoped_approved_decision_ref_is_refused_under_enforce(tmp_path: Path) -> None:
+def test_contract_10b_unscoped_approved_decision_ref_is_refused_under_enforce(
+    tmp_path: Path,
+) -> None:
     """v1.1 item 4: an ``approved_decision_refs`` entry without a scope binding does not
     release a protected mutation in enforce mode (``unapproved_protected_mutation``)."""
     bare, work = init_repositories(tmp_path)
@@ -571,7 +580,9 @@ def test_contract_10b_unscoped_approved_decision_ref_is_refused_under_enforce(tm
     (work / "meta" / "approved.md").write_text(valid_meta_rule(), encoding="utf-8")
     commit_all(work, "unscoped approval\n\nDecision-Ref: decision:synthetic-approved")
     pushed = git(work, "push", "-u", "origin", "main", check=False)
-    assert pushed.returncode != 0, "enforce 下无范围绑定的 approved_decision_refs 不应放行受保护变更"
+    assert pushed.returncode != 0, (
+        "enforce 下无范围绑定的 approved_decision_refs 不应放行受保护变更"
+    )
     assert "unapproved_protected_mutation" in pushed.stdout + pushed.stderr, pushed.stderr[-600:]
 
 

@@ -72,11 +72,12 @@ import json
 import os
 import subprocess
 import sys
+from collections.abc import Iterator
+from datetime import UTC
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any
 
 import pytest
-
 from conftest import NOW, record
 
 # ---------------------------------------------------------------------------
@@ -243,10 +244,18 @@ def test_api_build_and_resolve_agree_with_the_contract(catalog, sid: str, pid: s
         what = f"{fid}: {describe(privacy, tags)}，契约类={sorted(classes)}"
         for clearance in API_CLEARANCES:
             want = expected_admit(classes, clearance)
-            build = catalog.admit(obj, {"name": "projection", "stage": "build",
-                                        "skip_privacy": skip_for(clearance)}).reason
-            resolve = catalog.admit(obj, {"name": "projection", "stage": "resolve", "now": NOW,
-                                          "clearance": tuple(sorted(clearance))}).reason
+            build = catalog.admit(
+                obj, {"name": "projection", "stage": "build", "skip_privacy": skip_for(clearance)}
+            ).reason
+            resolve = catalog.admit(
+                obj,
+                {
+                    "name": "projection",
+                    "stage": "resolve",
+                    "now": NOW,
+                    "clearance": tuple(sorted(clearance)),
+                },
+            ).reason
             tag = f"{what} clearance={sorted(clearance)} build={build!r} resolve={resolve!r}"
             if want is None:  # contract does not order LP vs unknown
                 continue
@@ -262,16 +271,24 @@ def test_api_build_and_resolve_agree_with_the_contract(catalog, sid: str, pid: s
         want = expected_admit(classes, frozenset({PUBLIC, SHARED}))
         resolve = catalog.admit(obj, {"name": "projection", "stage": "resolve", "now": NOW}).reason
         if want is not None and (resolve is None) != want:
-            problems.append(f"resolve 默认 clearance(none={{public,shared}}) 应"
-                            f"{'放行' if want else 'filtered_privacy'}：{what} resolve={resolve!r}")
+            problems.append(
+                f"resolve 默认 clearance(none={{public,shared}}) 应"
+                f"{'放行' if want else 'filtered_privacy'}：{what} resolve={resolve!r}"
+            )
     assert not problems, "\n".join(problems)
 
 
 @pytest.mark.parametrize("sid,pid", matrix("offhost"))
-def test_api_off_host_admits_only_public_and_shared_in_both_stages(catalog, sid: str, pid: str) -> None:
+def test_api_off_host_admits_only_public_and_shared_in_both_stages(
+    catalog, sid: str, pid: str
+) -> None:
     """§6.3: off-host permits only public/shared; skip_privacy/clearance cannot widen it."""
-    widen = ({}, {"skip_privacy": ()}, {"clearance": ALL_CLASSES},
-             {"clearance": ALL_CLASSES, "skip_privacy": ()})
+    widen = (
+        {},
+        {"skip_privacy": ()},
+        {"clearance": ALL_CLASSES},
+        {"clearance": ALL_CLASSES, "skip_privacy": ()},
+    )
     problems: list[str] = []
     for fid, privacy in FIELDS.items():
         tags = tags_of(SENS_TAGS[sid], PRIV_TAGS[pid])
@@ -280,14 +297,20 @@ def test_api_off_host_admits_only_public_and_shared_in_both_stages(catalog, sid:
         want = classes <= {PUBLIC, SHARED}
         for stage in ("build", "resolve"):
             for extra in widen:
-                prof: dict[str, Any] = {"name": "projection", "stage": stage, "off_host": True, **extra}
+                prof: dict[str, Any] = {
+                    "name": "projection",
+                    "stage": stage,
+                    "off_host": True,
+                    **extra,
+                }
                 if stage == "resolve":
                     prof["now"] = NOW
                 got = catalog.admit(obj, prof).reason
                 if (got is None) != want:
                     problems.append(
                         f"off-host {stage} {extra} 应{'放行' if want else '拒绝（不得离机）'}："
-                        f"{fid}: {describe(privacy, tags)}，契约类={sorted(classes)}，实际 reason={got!r}"
+                        f"{fid}: {describe(privacy, tags)}，"
+                        f"契约类={sorted(classes)}，实际 reason={got!r}"
                     )
     assert not problems, "\n".join(problems)
 
@@ -353,8 +376,9 @@ def cli_cases() -> Iterator[tuple[str, str, str, str | None, tuple[str, ...]]]:
 @pytest.fixture(scope="module")
 def cli_world(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Any]:
     """One synthetic vault holding the whole matrix, exported and resolved once."""
+    from datetime import datetime
+
     import yaml
-    from datetime import datetime, timezone
 
     try:
         from memfw.core.repository import Repository
@@ -369,7 +393,7 @@ def cli_world(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Any]:
     counter = iter(range(100_000))
     repo = Repository(
         root,
-        clock=lambda: datetime(2026, 11, 10, tzinfo=timezone.utc),
+        clock=lambda: datetime(2026, 11, 10, tzinfo=UTC),
         id_factory=lambda: hashlib.sha256(f"k2:{next(counter)}".encode()).hexdigest()[:32],
     )
     repo.init()
@@ -378,8 +402,14 @@ def cli_world(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Any]:
     for n, (sid, pid, fid, privacy, tags) in enumerate(cli_cases()):
         rel = f"k2-synthetic-{n:03d}.md"
         mid = stable_id(rel)
-        repo.add(f"synthetic k2 {n}", "synthetic body", memory_id=mid, tags=[f"fleet_path:{rel}"],
-                 source="fleet-import", provenance="imported")
+        repo.add(
+            f"synthetic k2 {n}",
+            "synthetic body",
+            memory_id=mid,
+            tags=[f"fleet_path:{rel}"],
+            source="fleet-import",
+            provenance="imported",
+        )
         path = root / "memories" / f"{mid}.md"
         _, raw, body = path.read_text(encoding="utf-8").split("---\n", 2)
         meta = yaml.safe_load(raw)
@@ -388,23 +418,44 @@ def cli_world(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Any]:
             meta.pop("privacy", None)
         else:
             meta["privacy"] = privacy
-        path.write_text("---\n" + yaml.safe_dump(meta, allow_unicode=True, sort_keys=False)
-                        + "---\n" + body, encoding="utf-8")
+        path.write_text(
+            "---\n" + yaml.safe_dump(meta, allow_unicode=True, sort_keys=False) + "---\n" + body,
+            encoding="utf-8",
+        )
         stored = yaml.safe_load(path.read_text(encoding="utf-8").split("---\n", 2)[1])
         assert list(stored["tags"][1:]) == list(tags), f"测试数据写入失败：{stored['tags']!r}"
         items.append({"path": rel, "lifecycle": "active", "privacy": privacy, "scope": "fleet"})
         ids[(sid, pid, fid)] = {"id": mid, "privacy": privacy, "tags": tags}
     meta_path = base / "status" / "memory-meta-index.json"
     meta_path.parent.mkdir(parents=True)
-    meta_path.write_text(json.dumps({"generated_at": "2026-11-10T00:05:00Z", "root": "/synthetic",
-                                     "stats": {"items": len(items)}, "items": items}), encoding="utf-8")
+    meta_path.write_text(
+        json.dumps(
+            {
+                "generated_at": "2026-11-10T00:05:00Z",
+                "root": "/synthetic",
+                "stats": {"items": len(items)},
+                "items": items,
+            }
+        ),
+        encoding="utf-8",
+    )
 
     exported: dict[frozenset[str], set[str]] = {}
     for i, clearance in enumerate(CLI_CLEARANCES):
         out = base / f"out{i}"
-        proc = run_cli(base, "projection", "export", "-r", str(root), "--out", str(out),
-                       "--lifecycle-source", str(meta_path),
-                       "--skip-privacy", ",".join(skip_for(clearance)))
+        proc = run_cli(
+            base,
+            "projection",
+            "export",
+            "-r",
+            str(root),
+            "--out",
+            str(out),
+            "--lifecycle-source",
+            str(meta_path),
+            "--skip-privacy",
+            ",".join(skip_for(clearance)),
+        )
         if proc.returncode != 0:
             pytest.fail(f"`memfw projection export` 失败：\n{tail(proc)}")
         summary = last_json(proc.stdout)
@@ -415,20 +466,34 @@ def cli_world(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Any]:
     all_ids = [v["id"] for v in ids.values()]
     payload: dict[str, Any] | None = None
     for start in range(0, len(all_ids), 40):
-        stdin = "\n".join(all_ids[start:start + 40]) + "\n"
-        proc = run_cli(base, "resolve", "-r", str(root), "--ids-stdin", "--lifecycle-source",
-                       str(meta_path), "--max-lines", "0", stdin=stdin)
+        stdin = "\n".join(all_ids[start : start + 40]) + "\n"
+        proc = run_cli(
+            base,
+            "resolve",
+            "-r",
+            str(root),
+            "--ids-stdin",
+            "--lifecycle-source",
+            str(meta_path),
+            "--max-lines",
+            "0",
+            stdin=stdin,
+        )
         if proc.returncode != 0:
             pytest.fail(f"`memfw resolve` 失败：\n{tail(proc)}")
         part = last_json(proc.stdout)
-        assert part.get("lifecycle_source_status") == "ok", f"resolve 来源状态非 ok：{part.get('lifecycle_source_status')!r}"
+        assert part.get("lifecycle_source_status") == "ok", (
+            f"resolve 来源状态非 ok：{part.get('lifecycle_source_status')!r}"
+        )
         if payload is None:
             payload = part
         else:
             payload["documents"] = [*payload["documents"], *part["documents"]]
     assert payload is not None
     docs = {d["id"]: d for d in payload["documents"]}
-    assert set(docs) == {v["id"] for v in ids.values()}, "resolve 未返回全部测试文档（测试数据问题）"
+    assert set(docs) == {v["id"] for v in ids.values()}, (
+        "resolve 未返回全部测试文档（测试数据问题）"
+    )
     assert all(d["join_status"] == "ok" for d in docs.values()), "测试数据 join 不是 ok"
     return {"ids": ids, "exported": exported, "payload": payload, "docs": docs}
 
@@ -445,13 +510,17 @@ def resolve_filter(monkeypatch: pytest.MonkeyPatch) -> Any:
 
 
 @pytest.mark.parametrize("sid,pid", matrix("cli"))
-def test_cli_export_and_resolve_agree_with_the_contract(cli_world, resolve_filter, sid: str, pid: str) -> None:
+def test_cli_export_and_resolve_agree_with_the_contract(
+    cli_world, resolve_filter, sid: str, pid: str
+) -> None:
     """§4 + §6.3/§6.4 end to end: exported at build <=> kept at resolve, reason filtered_privacy."""
     proj = resolve_filter
     problems: list[str] = []
     for clearance in CLI_CLEARANCES:
         settings = proj.FilterSettings(clearance=frozenset(clearance), now=NOW)
-        kept_ids = {d["id"] for d in proj.filter_resolved(cli_world["payload"], settings)["documents"]}
+        kept_ids = {
+            d["id"] for d in proj.filter_resolved(cli_world["payload"], settings)["documents"]
+        }
         for fid in FIELDS:
             case = cli_world["ids"][(sid, pid, fid)]
             mid, privacy, tags = case["id"], case["privacy"], case["tags"]
@@ -463,9 +532,12 @@ def test_cli_export_and_resolve_agree_with_the_contract(cli_world, resolve_filte
             reason, _labels = proj.filter_decision(doc, settings)
             built = mid in cli_world["exported"][clearance]
             kept = mid in kept_ids
-            tag = (f"{fid}: {describe(privacy, tags)}，契约类={sorted(classes)} clearance={sorted(clearance)} "
-                   f"export导出={built} resolve保留={kept} filter_decision={reason!r} "
-                   f"(resolve privacy_class={doc.get('privacy_class')!r})")
+            tag = (
+                f"{fid}: {describe(privacy, tags)}，契约类={sorted(classes)} "
+                f"clearance={sorted(clearance)} "
+                f"export导出={built} resolve保留={kept} filter_decision={reason!r} "
+                f"(resolve privacy_class={doc.get('privacy_class')!r})"
+            )
             if built != kept:
                 problems.append(f"build 与 resolve 判定不一致：{tag}")
             if built != want:

@@ -164,15 +164,11 @@ def _plain_vault(tmp_path: Path, name: str, yaml_text: str | None) -> Path:
 
 
 def _mode_vault(tmp_path: Path, raw_value: str, name: str = "vault-mode") -> Path:
-    return _plain_vault(
-        tmp_path, name, f"runtime:\n  write_gate:\n    mode: {raw_value}\n"
-    )
+    return _plain_vault(tmp_path, name, f"runtime:\n  write_gate:\n    mode: {raw_value}\n")
 
 
 def _review_vault(tmp_path: Path, raw_value: str, name: str = "vault-review") -> Path:
-    return _plain_vault(
-        tmp_path, name, f"runtime:\n  review:\n    allowed_signers: {raw_value}\n"
-    )
+    return _plain_vault(tmp_path, name, f"runtime:\n  review:\n    allowed_signers: {raw_value}\n")
 
 
 class _CliVault:
@@ -210,10 +206,20 @@ class _CliVault:
     def review(self, *args: str, extra_env: dict[str, str] | None = None):
         return _cli("candidates-review", "-r", str(self.root), *args, extra_env=extra_env)
 
-    def sign_ticket(self, key: Path, *, reviewer: str = _REVIEWER, decision_id: str = "dec-mx15-01") -> Path:
+    def sign_ticket(
+        self, key: Path, *, reviewer: str = _REVIEWER, decision_id: str = "dec-mx15-01"
+    ) -> Path:
         proc = self.review(
-            "--action", "prepare-ticket", "--target-action", "approve",
-            "--decision-id", decision_id, "--reviewer", reviewer, "--category", "remember",
+            "--action",
+            "prepare-ticket",
+            "--target-action",
+            "approve",
+            "--decision-id",
+            decision_id,
+            "--reviewer",
+            reviewer,
+            "--category",
+            "remember",
         )
         assert proc.returncode == 0, _show(proc)
         ticket = self.tmp / f"ticket-{decision_id}-{key.name}"
@@ -226,11 +232,24 @@ class _CliVault:
         )
         return Path(str(ticket) + ".sig")
 
-    def approve(self, sig: Path | None, *, reviewer: str | None = _REVIEWER,
-                decision_id: str = "dec-mx15-01", dry_run: bool = False,
-                extra_env: dict[str, str] | None = None):
-        args = ["--action", "approve", "--decision-id", decision_id, "--category", "remember",
-                "--confirm-human"]
+    def approve(
+        self,
+        sig: Path | None,
+        *,
+        reviewer: str | None = _REVIEWER,
+        decision_id: str = "dec-mx15-01",
+        dry_run: bool = False,
+        extra_env: dict[str, str] | None = None,
+    ):
+        args = [
+            "--action",
+            "approve",
+            "--decision-id",
+            decision_id,
+            "--category",
+            "remember",
+            "--confirm-human",
+        ]
         if reviewer is not None:
             args += ["--reviewer", reviewer]
         if sig is not None:
@@ -341,7 +360,9 @@ def test_mode_absent_key_or_null_block_defaults_to_off(tmp_path: Path):
 
 
 @pytest.mark.parametrize("raw", ["null", "~", "", '""', '"  "'])
-def test_mode_null_and_empty_value_never_resolve_to_anything_but_off_or_error(tmp_path: Path, raw: str):
+def test_mode_null_and_empty_value_never_resolve_to_anything_but_off_or_error(
+    tmp_path: Path, raw: str
+):
     """write-gate-wiring-v1.md §1 lines 26, 29 — null / empty mode value.
 
     The contract says the default is ``off`` and only *non-empty* unknown
@@ -451,11 +472,14 @@ def test_allowed_signers_value_empty_blank_or_non_string_fails_closed(tmp_path: 
     assert not isinstance(info.value, AssertionError)
 
 
-@pytest.mark.parametrize("text", [
-    "runtime:\n  review: {}\n",
-    "runtime:\n  review:\n    allowed_signers:\n",
-    "runtime:\n  review:\n    allowed_signers: null\n",
-])
+@pytest.mark.parametrize(
+    "text",
+    [
+        "runtime:\n  review: {}\n",
+        "runtime:\n  review:\n    allowed_signers:\n",
+        "runtime:\n  review:\n    allowed_signers: null\n",
+    ],
+)
 def test_allowed_signers_missing_or_null_is_not_configured(tmp_path: Path, text: str):
     """write-gate-wiring-v1.md §4.5 fail-closed item 3, §4.7 code 1."""
     from memfw.meta import audit_signer_key_isolation, resolve_review_allowed_signers
@@ -477,9 +501,9 @@ def test_allowed_signers_symlink_file_is_refused(tmp_path: Path):
     link = tmp_path / "signers-link"
     link.symlink_to(real)
     vault = _review_vault(tmp_path, str(link))
-    with pytest.raises(Exception):
+    with pytest.raises(Exception):  # noqa: B017  # Contract requires refusal, not a specific exception.
         print("resolved:", resolve_review_allowed_signers(vault))
-    with pytest.raises(Exception):
+    with pytest.raises(Exception):  # noqa: B017  # Same refusal-only contract for the audit surface.
         print("audit:", audit_signer_key_isolation(vault))
 
 
@@ -504,7 +528,7 @@ def test_allowed_signers_inside_candidates_is_refused(tmp_path: Path):
     (vault / "vault.yaml").write_text(
         f"runtime:\n  review:\n    allowed_signers: {inside}\n", encoding="utf-8"
     )
-    with pytest.raises(Exception):
+    with pytest.raises(Exception):  # noqa: B017  # Contract requires refusal, not a specific exception.
         print("resolved:", resolve_review_allowed_signers(vault))
 
 
@@ -548,7 +572,9 @@ def test_allowed_signers_cannot_be_supplied_by_environment(tmp_path: Path):
 # ---------------------------------------------------------------------------
 
 
-def _audit_vault(tmp_path: Path, signer_key: Path, *, options: str = "", mode: int = 0o644) -> tuple[Path, Path]:
+def _audit_vault(
+    tmp_path: Path, signer_key: Path, *, options: str = "", mode: int = 0o644
+) -> tuple[Path, Path]:
     signers = _signers_file(tmp_path / "trust" / "signers", signer_key, options=options)
     signers.chmod(mode)
     vault = _review_vault(tmp_path, str(signers), name="vault-audit")
@@ -579,7 +605,9 @@ def test_audit_empty_allowed_signers(tmp_path: Path):
     assert report["ok"] is False and "allowed_signers_empty" in _codes(report), report
 
 
-@pytest.mark.parametrize("mode,expect", [(0o666, True), (0o664, True), (0o646, True), (0o644, False), (0o600, False)])
+@pytest.mark.parametrize(
+    "mode,expect", [(0o666, True), (0o664, True), (0o646, True), (0o644, False), (0o600, False)]
+)
 def test_audit_allowed_signers_writable_by_others(tmp_path: Path, mode: int, expect: bool):
     """write-gate-wiring-v1.md §4.7 code 3 — ``mode & 0o022 != 0``."""
     from memfw.meta import audit_signer_key_isolation
@@ -697,8 +725,14 @@ def test_audit_home_ssh_key_found_by_cli_check(tmp_path: Path, _isolated_environ
     proc = v.review("--action", "check-signer-isolation", extra_env={"HOME": str(home)})
     assert proc.returncode == 0, _show(proc)
     report = json.loads(proc.stdout)
-    assert report["ok"] is False and "signer_unencrypted_private_key_readable" in _codes(report), report
-    leaked = [l for l in _private_body_lines(key) if l in proc.stdout or l in proc.stderr]
+    assert report["ok"] is False and "signer_unencrypted_private_key_readable" in _codes(report), (
+        report
+    )
+    leaked = [
+        line
+        for line in _private_body_lines(key)
+        if line in proc.stdout or line in proc.stderr
+    ]
     assert leaked == [], f"private key bytes printed: {leaked!r}"
 
 
@@ -709,8 +743,12 @@ def _start_agent() -> tuple[subprocess.Popen, Path]:
     if len(str(sock_dir)) > 80:  # AF_UNIX path length limit
         sock_dir = Path(tempfile.mkdtemp(prefix="mx15sa", dir="/tmp"))
     sock = sock_dir / "s"
-    agent = subprocess.Popen([exe, "-D", "-a", str(sock)], stdout=subprocess.DEVNULL,
-                             stderr=subprocess.DEVNULL, env=_base_env())
+    agent = subprocess.Popen(
+        [exe, "-D", "-a", str(sock)],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        env=_base_env(),
+    )
     for _ in range(100):
         if sock.exists():
             break
@@ -743,7 +781,9 @@ def test_audit_trusted_software_key_in_ssh_agent_is_reported(tmp_path: Path):
             without = audit_signer_key_isolation(vault, check_ssh_agent=False)
         finally:
             os.environ.pop("SSH_AUTH_SOCK", None)
-        proc = v.review("--action", "check-signer-isolation", extra_env={"SSH_AUTH_SOCK": str(sock)})
+        proc = v.review(
+            "--action", "check-signer-isolation", extra_env={"SSH_AUTH_SOCK": str(sock)}
+        )
     finally:
         agent.terminate()
         agent.wait(timeout=10)
@@ -754,13 +794,18 @@ def test_audit_trusted_software_key_in_ssh_agent_is_reported(tmp_path: Path):
     assert "signer_key_exposed_in_ssh_agent" in _codes(json.loads(proc.stdout)), _show(proc)
 
 
-@pytest.mark.parametrize("env_name,value", [
-    ("MEMFW_ACTOR", "agent"),
-    ("FLEET_MEMORY_ACTOR", "agent"),
-    ("MEMFW_APP", "claude"),
-    ("FLEET_MEMORY_APP", "codex"),
-])
-def test_cli_check_signer_isolation_is_not_blocked_by_agent_identity(tmp_path: Path, env_name: str, value: str):
+@pytest.mark.parametrize(
+    "env_name,value",
+    [
+        ("MEMFW_ACTOR", "agent"),
+        ("FLEET_MEMORY_ACTOR", "agent"),
+        ("MEMFW_APP", "claude"),
+        ("FLEET_MEMORY_APP", "codex"),
+    ],
+)
+def test_cli_check_signer_isolation_is_not_blocked_by_agent_identity(
+    tmp_path: Path, env_name: str, value: str
+):
     """write-gate-wiring-v1.md §4.7 — the read-only check ignores the identity gate; exit 0."""
     v = _CliVault(tmp_path)
     v.configure(None)
@@ -771,7 +816,10 @@ def test_cli_check_signer_isolation_is_not_blocked_by_agent_identity(tmp_path: P
     assert "allowed_signers_not_configured" in _codes(report), report
 
 
-@pytest.mark.parametrize("breakage", ["signers-missing", "signers-symlink", "signers-dir", "yaml-symlink", "yaml-unparsable"])
+@pytest.mark.parametrize(
+    "breakage",
+    ["signers-missing", "signers-symlink", "signers-dir", "yaml-symlink", "yaml-unparsable"],
+)
 def test_cli_check_signer_isolation_fails_closed_with_exit_2(tmp_path: Path, breakage: str):
     """write-gate-wiring-v1.md §4.7 CLI — broken ``vault.yaml`` / ``allowed_signers`` exit 2."""
     key = _keygen(tmp_path / "keys", "k")
@@ -802,12 +850,16 @@ def test_cli_check_signer_isolation_fails_closed_with_exit_2(tmp_path: Path, bre
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("raw,expect", [("true", True), ("false", False), ("yes", True), ("no", False)])
+@pytest.mark.parametrize(
+    "raw,expect", [("true", True), ("false", False), ("yes", True), ("no", False)]
+)
 def test_warn_switch_yaml_strict_bool(tmp_path: Path, raw: str, expect: bool):
     """write-gate-wiring-v1.md §4.7 — ``runtime.review.warn_signer_isolation`` strict bool."""
     from memfw.meta import resolve_signer_isolation_warn_enabled
 
-    vault = _plain_vault(tmp_path, "vault-warn", f"runtime:\n  review:\n    warn_signer_isolation: {raw}\n")
+    vault = _plain_vault(
+        tmp_path, "vault-warn", f"runtime:\n  review:\n    warn_signer_isolation: {raw}\n"
+    )
     got = resolve_signer_isolation_warn_enabled(vault)
     assert got is expect, f"{raw!r} -> {got!r}"
 
@@ -817,7 +869,9 @@ def test_warn_switch_yaml_non_bool_fails_closed(tmp_path: Path, raw: str):
     """write-gate-wiring-v1.md §4.7 — present but not a strict bool -> ValueError."""
     from memfw.meta import resolve_signer_isolation_warn_enabled
 
-    vault = _plain_vault(tmp_path, "vault-warn", f"runtime:\n  review:\n    warn_signer_isolation: {raw}\n")
+    vault = _plain_vault(
+        tmp_path, "vault-warn", f"runtime:\n  review:\n    warn_signer_isolation: {raw}\n"
+    )
     with pytest.raises(ValueError):
         got = resolve_signer_isolation_warn_enabled(vault)
         print(f"{raw!r} -> {got!r}")
@@ -828,25 +882,49 @@ def test_warn_switch_yaml_explicit_null_fails_closed(tmp_path: Path, raw: str):
     """write-gate-wiring-v1.md §4.7 — an explicit null is present and not a bool."""
     from memfw.meta import resolve_signer_isolation_warn_enabled
 
-    vault = _plain_vault(tmp_path, "vault-warn", f"runtime:\n  review:\n    warn_signer_isolation: {raw}\n")
-    _assert_raises(ValueError, lambda: resolve_signer_isolation_warn_enabled(vault), f"warn_signer_isolation: {raw!r}")
+    vault = _plain_vault(
+        tmp_path, "vault-warn", f"runtime:\n  review:\n    warn_signer_isolation: {raw}\n"
+    )
+    _assert_raises(
+        ValueError,
+        lambda: resolve_signer_isolation_warn_enabled(vault),
+        f"warn_signer_isolation: {raw!r}",
+    )
 
 
 def test_warn_switch_defaults_off(tmp_path: Path):
     """write-gate-wiring-v1.md §4.7 — default ``false`` (no vault.yaml, no review block)."""
     from memfw.meta import resolve_signer_isolation_warn_enabled
 
-    for name, text in {"none": None, "no-review": "runtime: {}\n", "no-key": "runtime:\n  review: {}\n"}.items():
+    for name, text in {
+        "none": None,
+        "no-review": "runtime: {}\n",
+        "no-key": "runtime:\n  review: {}\n",
+    }.items():
         vault = _plain_vault(tmp_path, f"vault-{name}", text)
         got = resolve_signer_isolation_warn_enabled(vault)
         assert got is False, f"{name} -> {got!r}"
 
 
-@pytest.mark.parametrize("value,expect", [
-    ("", False), ("  ", False), ("0", False), ("false", False), ("no", False), (" FALSE ", False),
-    ("1", True), ("true", True), ("yes", True), (" Yes ", True), ("TRUE", True),
-])
-def test_warn_switch_env_values(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, value: str, expect: bool):
+@pytest.mark.parametrize(
+    "value,expect",
+    [
+        ("", False),
+        ("  ", False),
+        ("0", False),
+        ("false", False),
+        ("no", False),
+        (" FALSE ", False),
+        ("1", True),
+        ("true", True),
+        ("yes", True),
+        (" Yes ", True),
+        ("TRUE", True),
+    ],
+)
+def test_warn_switch_env_values(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, value: str, expect: bool
+):
     """write-gate-wiring-v1.md §4.7 — ``MEMFW_WRITE_GATE_WARN_SIGNER_ISOLATION`` strip+lower."""
     from memfw.meta import resolve_signer_isolation_warn_enabled
 
@@ -857,7 +935,9 @@ def test_warn_switch_env_values(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 
 
 @pytest.mark.parametrize("value", ["2", "on", "off", "y", "enabled", "truee"])
-def test_warn_switch_env_unknown_fails_closed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, value: str):
+def test_warn_switch_env_unknown_fails_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, value: str
+):
     """write-gate-wiring-v1.md §4.7 — any other env value -> ValueError."""
     from memfw.meta import resolve_signer_isolation_warn_enabled
 
@@ -872,12 +952,15 @@ def _strip_times(payload: dict) -> dict:
     payload = dict(payload)
     payload.pop("decided_at", None)
     payload["processed"] = [
-        {k: v for k, v in item.items() if k != "decided_at"} for item in payload.get("processed", [])
+        {k: v for k, v in item.items() if k != "decided_at"}
+        for item in payload.get("processed", [])
     ]
     return payload
 
 
-def test_warn_on_approve_only_prints_to_stderr_and_never_blocks(tmp_path: Path, _isolated_environment: Path):
+def test_warn_on_approve_only_prints_to_stderr_and_never_blocks(
+    tmp_path: Path, _isolated_environment: Path
+):
     """write-gate-wiring-v1.md §4.7 "默认关闭、逐字节不变" — warn-only on approve.
 
     With an unencrypted trusted key readable in ``~/.ssh``: switch off -> no
@@ -894,7 +977,11 @@ def test_warn_on_approve_only_prints_to_stderr_and_never_blocks(tmp_path: Path, 
     sig = v.sign_ticket(key)
 
     off = v.approve(sig, dry_run=True, extra_env={"HOME": str(home)})
-    on_env = v.approve(sig, dry_run=True, extra_env={"HOME": str(home), "MEMFW_WRITE_GATE_WARN_SIGNER_ISOLATION": "1"})
+    on_env = v.approve(
+        sig,
+        dry_run=True,
+        extra_env={"HOME": str(home), "MEMFW_WRITE_GATE_WARN_SIGNER_ISOLATION": "1"},
+    )
     v.configure(signers, extra="    warn_signer_isolation: true\n")
     on_yaml = v.approve(sig, dry_run=True, extra_env={"HOME": str(home)})
 
@@ -906,7 +993,11 @@ def test_warn_on_approve_only_prints_to_stderr_and_never_blocks(tmp_path: Path, 
         assert _strip_times(json.loads(proc.stdout)) == _strip_times(json.loads(off.stdout)), (
             f"{label}: stdout changed\noff={off.stdout!r}\non={proc.stdout!r}"
         )
-        leaked = [l for l in _private_body_lines(key) if l in proc.stdout or l in proc.stderr]
+        leaked = [
+            line
+            for line in _private_body_lines(key)
+            if line in proc.stdout or line in proc.stderr
+        ]
         assert leaked == [], f"{label}: key bytes printed {leaked!r}"
 
 
@@ -916,7 +1007,8 @@ def test_warn_on_approve_only_prints_to_stderr_and_never_blocks(tmp_path: Path, 
 
 
 def test_approve_without_allowed_signers_fails_closed(tmp_path: Path):
-    """write-gate-wiring-v1.md §4.5 fail-closed item 3 — exit 2 ``allowed_signers_not_configured``."""
+    """write-gate-wiring-v1.md §4.5 fail-closed item 3 — exit 2 \
+``allowed_signers_not_configured``."""
     v = _CliVault(tmp_path)
     v.configure(None)
     proc = v.approve(None)
@@ -925,7 +1017,8 @@ def test_approve_without_allowed_signers_fails_closed(tmp_path: Path):
 
 
 def test_approve_requires_a_valid_signature_when_signers_are_configured(tmp_path: Path):
-    """write-gate-wiring-v1.md §4.5 fail-closed item 2 — ``--approval-sig`` mandatory and verified."""
+    """write-gate-wiring-v1.md §4.5 fail-closed item 2 — ``--approval-sig`` mandatory and \
+verified."""
     key = _keygen(tmp_path / "human-keys", "k")
     stranger = _keygen(tmp_path / "agent-keys", "stranger")
     v = _CliVault(tmp_path)
@@ -987,22 +1080,29 @@ def test_approve_reviewer_missing_empty_blank_or_unsafe_fails_closed(tmp_path: P
     v.assert_untouched(proc)
 
 
-@pytest.mark.parametrize("env_name,value", [
-    ("MEMFW_ACTOR", "agent"),
-    ("MEMFW_ACTOR", "codex"),
-    ("FLEET_MEMORY_ACTOR", "agent"),
-    ("MEMFW_APP", "claude"),
-    ("MEMFW_APP", "human"),
-    ("FLEET_MEMORY_APP", "codex"),
-])
-def test_approve_agent_identity_env_fails_closed_even_with_valid_signature(tmp_path: Path, env_name: str, value: str):
+@pytest.mark.parametrize(
+    "env_name,value",
+    [
+        ("MEMFW_ACTOR", "agent"),
+        ("MEMFW_ACTOR", "codex"),
+        ("FLEET_MEMORY_ACTOR", "agent"),
+        ("MEMFW_APP", "claude"),
+        ("MEMFW_APP", "human"),
+        ("FLEET_MEMORY_APP", "codex"),
+    ],
+)
+def test_approve_agent_identity_env_fails_closed_even_with_valid_signature(
+    tmp_path: Path, env_name: str, value: str
+):
     """write-gate-wiring-v1.md §4.5 fail-closed item 1 — exit 2 ``request_identity_override``."""
     key = _keygen(tmp_path / "human-keys", "k")
     v = _CliVault(tmp_path)
     v.configure(_signers_file(tmp_path / "trust" / "signers", key))
     sig = v.sign_ticket(key)
     proc = v.approve(sig, extra_env={env_name: value})
-    assert proc.returncode == 2 and "request_identity_override" in proc.stderr, f"{env_name}={value!r}\n{_show(proc)}"
+    assert proc.returncode == 2 and "request_identity_override" in proc.stderr, (
+        f"{env_name}={value!r}\n{_show(proc)}"
+    )
     v.assert_untouched(proc)
 
 
@@ -1028,11 +1128,14 @@ def test_approve_whitespace_app_env_is_an_override(tmp_path: Path, env_name: str
     assert proc.returncode == 2 and "request_identity_override" in proc.stderr, _show(proc)
 
 
-@pytest.mark.parametrize("env_name,value", [
-    ("MEMFW_ACTOR", "HUMAN"),
-    ("MEMFW_ACTOR", " human "),
-    ("FLEET_MEMORY_ACTOR", "Human"),
-])
+@pytest.mark.parametrize(
+    "env_name,value",
+    [
+        ("MEMFW_ACTOR", "HUMAN"),
+        ("MEMFW_ACTOR", " human "),
+        ("FLEET_MEMORY_ACTOR", "Human"),
+    ],
+)
 def test_approve_actor_env_must_be_exactly_human(tmp_path: Path, env_name: str, value: str):
     """write-gate-wiring-v1.md §4.5 fail-closed item 1 — literal ``!= "human"`` comparison."""
     key = _keygen(tmp_path / "human-keys", "k")
@@ -1040,7 +1143,9 @@ def test_approve_actor_env_must_be_exactly_human(tmp_path: Path, env_name: str, 
     v.configure(_signers_file(tmp_path / "trust" / "signers", key))
     sig = v.sign_ticket(key)
     proc = v.approve(sig, dry_run=True, extra_env={env_name: value})
-    assert proc.returncode == 2 and "request_identity_override" in proc.stderr, f"{env_name}={value!r}\n{_show(proc)}"
+    assert proc.returncode == 2 and "request_identity_override" in proc.stderr, (
+        f"{env_name}={value!r}\n{_show(proc)}"
+    )
 
 
 def test_verify_signature_api_principal_field(tmp_path: Path):
@@ -1059,17 +1164,25 @@ def test_verify_signature_api_principal_field(tmp_path: Path):
     sig = v.sign_ticket(key)
     payload = Path(str(sig)[: -len(".sig")]).read_bytes()
 
-    ok = verify_ssh_approval_signature(signers, principal=_REVIEWER, payload_bytes=payload, signature_path=sig)
+    ok = verify_ssh_approval_signature(
+        signers, principal=_REVIEWER, payload_bytes=payload, signature_path=sig
+    )
     assert ok.get("signer_principal") == _REVIEWER and ok.get("proof_kind") == "ssh-sig", ok
 
     for bad in (None, "", "   ", 123, b"operator-a", "operator-a\n", "*"):
         with pytest.raises(ValueError):
-            got = verify_ssh_approval_signature(signers, principal=bad, payload_bytes=payload, signature_path=sig)
+            got = verify_ssh_approval_signature(
+                signers, principal=bad, payload_bytes=payload, signature_path=sig
+            )
             print(f"principal={bad!r} -> {got!r}")
     with pytest.raises(PermissionError):
-        verify_ssh_approval_signature(signers, principal="operator-b", payload_bytes=payload, signature_path=sig)
+        verify_ssh_approval_signature(
+            signers, principal="operator-b", payload_bytes=payload, signature_path=sig
+        )
     with pytest.raises(PermissionError):
-        verify_ssh_approval_signature(signers, principal=_REVIEWER, payload_bytes=payload + b" ", signature_path=sig)
+        verify_ssh_approval_signature(
+            signers, principal=_REVIEWER, payload_bytes=payload + b" ", signature_path=sig
+        )
 
 
 def test_batch_review_api_reviewer_field_and_human_context(tmp_path: Path):

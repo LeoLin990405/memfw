@@ -61,14 +61,14 @@ import json
 import re
 import sqlite3
 import subprocess
+from collections.abc import Mapping
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any
 
 import pytest
-
 from conftest import HASH_A, NOW, PAST, record
 
-UTC = dt.timezone.utc
+UTC = dt.UTC
 
 
 # ---------------------------------------------------------------------------
@@ -164,7 +164,9 @@ LIFECYCLE_JUDGMENT_NAMES: frozenset[str] = frozenset(
 #: Every name the scan looks for, for the report and for the failure message.
 JUDGMENT_NAMES: frozenset[str] = PRIVACY_JUDGMENT_NAMES | LIFECYCLE_JUDGMENT_NAMES
 
-_DEF_RE = re.compile(r"^[ \t]*(?:async[ \t]+)?def[ \t]+([A-Za-z_][A-Za-z0-9_]*)[ \t]*\(", re.MULTILINE)
+_DEF_RE = re.compile(
+    r"^[ \t]*(?:async[ \t]+)?def[ \t]+([A-Za-z_][A-Za-z0-9_]*)[ \t]*\(", re.MULTILINE
+)
 
 #: Directories that hold tests and are therefore exempt from the scan.
 _TEST_DIR_NAMES: frozenset[str] = frozenset({"tests", "test", "testing", "fixtures"})
@@ -309,7 +311,9 @@ def qualified_judgment_definitions(root: Path | None = None) -> list[str]:
             continue
         found = False
 
-        def walk(node: ast.AST, prefix: str) -> None:
+        def walk(
+            node: ast.AST, prefix: str, *, name: str = name, rel: str = rel
+        ) -> None:
             nonlocal found
             for child in ast.iter_child_nodes(node):
                 if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
@@ -486,9 +490,7 @@ def test_a_tombstone_outranks_the_kind_rule(catalog) -> None:
     tombstoned = record(
         ref="kh:catalog/note.md#Heading",
         kind="note",
-        tombstone=catalog.Tombstone(
-            ref="kh:catalog/note.md#Heading", reason="gone", time=NOW
-        ),
+        tombstone=catalog.Tombstone(ref="kh:catalog/note.md#Heading", reason="gone", time=NOW),
     )
     verdict = catalog.admit(tombstoned, {"name": "projection", "stage": "build"})
     assert verdict.reason == "tombstone"
@@ -500,17 +502,13 @@ def test_a_tombstone_outranks_the_off_host_safeguard(catalog) -> None:
         privacy="local-private",
         tombstone=catalog.Tombstone(ref="mem:alpha", reason="deleted", time=NOW),
     )
-    verdict = catalog.admit(
-        tombstoned, {"name": "projection", "stage": "build", "off_host": True}
-    )
+    verdict = catalog.admit(tombstoned, {"name": "projection", "stage": "build", "off_host": True})
     assert verdict.reason == "tombstone"
 
 
 def test_a_kind_outside_the_profile_kind_set_is_refused(catalog) -> None:
     """catalog-v1 :113-115: "any other kind outside kind_set returns kind"."""
-    verdict = catalog.admit(
-        record(ref="kh:catalog/note.md#Heading", kind="note"), "compat"
-    )
+    verdict = catalog.admit(record(ref="kh:catalog/note.md#Heading", kind="note"), "compat")
     assert verdict.reason == "kind"
 
 
@@ -642,7 +640,6 @@ def test_the_build_stage_skips_exactly_the_privacy_classes_it_is_given(
         assert verdict.reason is None, privacy
 
 
-
 def test_public_and_shared_produce_no_privacy_label(catalog) -> None:
     """catalog-v1 :100-102: "public/shared produce no privacy label"."""
     for raw in ("public", "shared"):
@@ -664,14 +661,10 @@ def test_local_private_produces_a_privacy_label(catalog) -> None:
 def test_legacy_clearance_none_expands_to_public_and_shared(catalog) -> None:
     """catalog-v1 :99-101: "Legacy clearance ``none`` expands to {public, shared}"."""
     for raw in ("public", "shared"):
-        verdict = catalog.admit(
-            record(privacy=raw), {"name": "strict", "clearance": ("none",)}
-        )
+        verdict = catalog.admit(record(privacy=raw), {"name": "strict", "clearance": ("none",)})
         assert verdict.reason is None, raw
     for raw in ("local-private", "unknown"):
-        verdict = catalog.admit(
-            record(privacy=raw), {"name": "strict", "clearance": ("none",)}
-        )
+        verdict = catalog.admit(record(privacy=raw), {"name": "strict", "clearance": ("none",)})
         assert verdict.reason is not None, raw
 
 
@@ -719,7 +712,6 @@ def test_the_strict_profile_checks_privacy_and_drops_archived(catalog) -> None:
     # strict temporal parsing
     unparsable = catalog.admit(record(valid_to="not-a-timestamp"), "strict")
     assert unparsable.reason == "expiry_unparsable"
-
 
 
 @pytest.mark.parametrize("stage", ["build", "resolve"])
@@ -908,12 +900,8 @@ def test_the_resolve_stage_matches_the_existing_projection_chain(
     assert case
 
     obj = record(**catalog_overrides)
-    legacy_verdict = legacy.filter_decision(
-        _legacy_view(obj), legacy.FilterSettings()
-    )
-    new_verdict = catalog.admit(
-        obj, {"name": "projection", "stage": "resolve", "now": NOW}
-    )
+    legacy_verdict = legacy.filter_decision(_legacy_view(obj), legacy.FilterSettings())
+    new_verdict = catalog.admit(obj, {"name": "projection", "stage": "resolve", "now": NOW})
 
     assert new_verdict.reason == legacy_verdict[0]
     assert list(new_verdict.labels) == list(legacy_verdict[1])
@@ -934,12 +922,8 @@ def test_the_resolve_stage_widens_the_legacy_none_clearance(catalog, legacy) -> 
     being hidden inside the equivalence corpus above.
     """
     obj = record(privacy="shared")
-    legacy_verdict = legacy.filter_decision(
-        _legacy_view(obj), legacy.FilterSettings()
-    )
-    new_verdict = catalog.admit(
-        obj, {"name": "projection", "stage": "resolve", "now": NOW}
-    )
+    legacy_verdict = legacy.filter_decision(_legacy_view(obj), legacy.FilterSettings())
+    new_verdict = catalog.admit(obj, {"name": "projection", "stage": "resolve", "now": NOW})
 
     assert legacy_verdict[0] == "filtered_privacy"
     assert new_verdict.reason is None
@@ -984,17 +968,13 @@ def test_the_build_stage_matches_the_existing_qmd_export_chain(
         is_stub=obj["is_stub"],
         privacy=obj["privacy"],
     )
-    legacy_skip = legacy.skip_reason(
-        document, _legacy_view(obj), legacy.ProjectionPolicy()
-    )
+    legacy_skip = legacy.skip_reason(document, _legacy_view(obj), legacy.ProjectionPolicy())
     new_verdict = catalog.admit(obj, {"name": "projection", "stage": "build"})
 
     assert new_verdict.reason == legacy_skip
 
 
-def test_the_qmd_export_still_exports_every_privacy_class_by_default(
-    catalog, legacy
-) -> None:
+def test_the_qmd_export_still_exports_every_privacy_class_by_default(catalog, legacy) -> None:
     """Task book line 17: the new default is behind a switch that is off.
 
     "The QMD projection's ``skip_privacy`` default changes to not export
@@ -1057,8 +1037,7 @@ def test_the_new_skip_privacy_default_is_reachable_by_some_documented_switch(
             prof = {"name": "projection", "stage": "build", name: value}
             try:
                 verdicts = [
-                    catalog.admit(record(privacy=raw), prof)
-                    for raw in ("local-private", "unknown")
+                    catalog.admit(record(privacy=raw), prof) for raw in ("local-private", "unknown")
                 ]
             except ValueError:
                 continue  # not a usable value for this key
@@ -1072,10 +1051,7 @@ def test_the_new_skip_privacy_default_is_reachable_by_some_documented_switch(
     )
 
 
-
-def test_importing_the_contract_package_does_not_change_the_legacy_chain(
-    catalog, legacy
-) -> None:
+def test_importing_the_contract_package_does_not_change_the_legacy_chain(catalog, legacy) -> None:
     """catalog-v1 :10-13: "the legacy call paths remain byte-identical".
 
     "Installing or discovering the package does not change an existing search
@@ -1220,9 +1196,9 @@ def test_the_architecture_scan_finds_nothing_after_the_migration(tmp_path) -> No
         "架构扫描在一个确定含判断定义的合成树上什么都没找到："
         "关键字表或定义正则坏了，「扫描为 0」这条断言就成了空断言。"
     )
-    assert qualified_judgment_definitions(synthetic_root) == ["src/memfw/rogue.py::classify_privacy"], (
-        "限定名扫描在合成树上没给出 src/memfw/rogue.py::classify_privacy：基线比对会失明。"
-    )
+    assert qualified_judgment_definitions(synthetic_root) == [
+        "src/memfw/rogue.py::classify_privacy"
+    ], "限定名扫描在合成树上没给出 src/memfw/rogue.py::classify_privacy：基线比对会失明。"
 
 
 # ---------------------------------------------------------------------------
@@ -1248,9 +1224,7 @@ def test_a_tombstone_row_carries_no_body(tmp_path) -> None:
     assert result.exit_code == 0, result.stdout
 
     with sqlite3.connect(f"file:{database}?mode=ro", uri=True) as connection:
-        columns = {
-            row[1] for row in connection.execute("PRAGMA table_info(tombstones)")
-        }
+        columns = {row[1] for row in connection.execute("PRAGMA table_info(tombstones)")}
     assert columns == {"ref", "reason", "time"}
     for forbidden in ("body", "text", "content", "content_hash", "legacy_id"):
         assert forbidden not in columns
@@ -1275,10 +1249,7 @@ def test_several_tombstone_events_for_one_ref_are_permitted(tmp_path) -> None:
         indexes = list(connection.execute("PRAGMA index_list(tombstones)"))
     for index in indexes:
         unique = bool(index[2])
-        columns = [
-            row[2]
-            for row in connection.execute(f"PRAGMA index_info('{index[1]}')")
-        ]
+        columns = [row[2] for row in connection.execute(f"PRAGMA index_info('{index[1]}')")]
         if unique and columns == ["ref"]:
             pytest.fail("tombstones.ref 必须是唯一的：契约允许同一 ref 的多条历史事件")
 
@@ -1309,7 +1280,7 @@ def test_the_deletion_is_processed_in_the_same_transaction(tmp_path) -> None:
     sidecar = vault / "note-meta"
     sidecar.mkdir(parents=True, exist_ok=True)
     (sidecar / f"{'0' * 64}.md").write_text(
-        "---\npath: relative/note.md\ntenant: \"\"\nprivacy: nonsense\n---\n",
+        '---\npath: relative/note.md\ntenant: ""\nprivacy: nonsense\n---\n',
         encoding="utf-8",
     )
 
@@ -1477,9 +1448,7 @@ def test_the_tombstone_record_carries_only_ref_reason_and_time(catalog) -> None:
 
 
 def _residue(app: Any, runner: Any, memory_id: str, vault: Path, *extra: str) -> Any:
-    result = runner.invoke(
-        app, ["forget", "residue", memory_id, "--root", str(vault), *extra]
-    )
+    result = runner.invoke(app, ["forget", "residue", memory_id, "--root", str(vault), *extra])
     return result
 
 
@@ -1517,14 +1486,10 @@ def test_forget_residue_reports_the_documented_exit_codes(tmp_path) -> None:
     related_db = tmp_path / "related.sqlite"
     connection = sqlite3.connect(related_db)
     connection.execute("CREATE TABLE related_edges (memory_id TEXT)")
-    connection.execute(
-        "INSERT INTO related_edges VALUES (?)", ("f0123456789ab",)
-    )
+    connection.execute("INSERT INTO related_edges VALUES (?)", ("f0123456789ab",))
     connection.commit()
     connection.close()
-    residue = _residue(
-        app, runner, "f0123456789ab", vault, "--related-db", str(related_db)
-    )
+    residue = _residue(app, runner, "f0123456789ab", vault, "--related-db", str(related_db))
     assert residue.exit_code == 1
 
 

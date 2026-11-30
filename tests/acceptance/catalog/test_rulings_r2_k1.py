@@ -65,7 +65,7 @@ import json
 import os
 import subprocess
 import sys
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -115,8 +115,14 @@ def tag_class(tag: str) -> str:
     assert prefix.lower() == "sensitivity"
     if cls == "private":
         return "local-private"
-    return {"public": "public", "none": "public", "null": "public", "shared": "shared",
-            "fleet": "shared", "local-private": "local-private"}.get(cls, "unknown")
+    return {
+        "public": "public",
+        "none": "public",
+        "null": "public",
+        "shared": "shared",
+        "fleet": "shared",
+        "local-private": "local-private",
+    }.get(cls, "unknown")
 
 
 def resulting_class(privacy: str, sensitivity: Any, tag: str | None) -> str:
@@ -162,8 +168,11 @@ CASES: list[tuple[str, str, Any, str | None]] = []  # (case id, privacy, sensiti
 for _sid, _sv in SENS_VALUES:
     for _tid, _tv in TAGS:
         CASES.append((f"p-public_s-{_sid}_{_tid}", "public", _sv, _tv))
-for _sid, _sv in [s for s in SENS_VALUES if s[0] in
-                  {"absent", "public", "shared", "pad-public", "upper-PUBLIC", "mystery", "private"}]:
+for _sid, _sv in [
+    s
+    for s in SENS_VALUES
+    if s[0] in {"absent", "public", "shared", "pad-public", "upper-PUBLIC", "mystery", "private"}
+]:
     CASES.append((f"p-shared_s-{_sid}_notag", "shared", _sv, None))
 CASES += [
     ("p-public_s-fleet_notag", "public", "fleet", None),
@@ -208,8 +217,14 @@ def child_env(base: Path, clearance: str | None = None) -> dict[str, str]:
 
 
 def run_cli(base: Path, *args: str) -> subprocess.CompletedProcess:
-    return subprocess.run([sys.executable, "-W", "ignore", "-c", _CLI, *args], capture_output=True,
-                          text=True, env=child_env(base), cwd=str(base), timeout=300)
+    return subprocess.run(
+        [sys.executable, "-W", "ignore", "-c", _CLI, *args],
+        capture_output=True,
+        text=True,
+        env=child_env(base),
+        cwd=str(base),
+        timeout=300,
+    )
 
 
 def tail(proc: subprocess.CompletedProcess, n: int = 800) -> str:
@@ -219,19 +234,38 @@ def tail(proc: subprocess.CompletedProcess, n: int = 800) -> str:
 def mcp_search_all(base: Path, root: Path, clearance: str | None) -> dict[str, list[str]]:
     """One ``memfw-mcp`` stdio session; one ``memory_search mode=fts`` per case token."""
     msgs: list[dict[str, Any]] = [
-        {"jsonrpc": "2.0", "id": 1, "method": "initialize",
-         "params": {"protocolVersion": "2024-11-05", "capabilities": {},
-                    "clientInfo": {"name": "acceptance-k1", "version": "0"}}},
+        {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2024-11-05",
+                "capabilities": {},
+                "clientInfo": {"name": "acceptance-k1", "version": "0"},
+            },
+        },
         {"jsonrpc": "2.0", "method": "notifications/initialized"},
     ]
     for cid, *_rest in CASES:
-        msgs.append({"jsonrpc": "2.0", "id": 100 + CASE_INDEX[cid], "method": "tools/call",
-                     "params": {"name": "memory_search",
-                                "arguments": {"query": token(cid), "mode": "fts", "limit": 10}}})
+        msgs.append(
+            {
+                "jsonrpc": "2.0",
+                "id": 100 + CASE_INDEX[cid],
+                "method": "tools/call",
+                "params": {
+                    "name": "memory_search",
+                    "arguments": {"query": token(cid), "mode": "fts", "limit": 10},
+                },
+            }
+        )
     proc = subprocess.run(
         [sys.executable, "-W", "ignore", "-c", _MCP, "--root", str(root), "--app", "acceptance"],
-        input="\n".join(json.dumps(m) for m in msgs) + "\n", capture_output=True, text=True,
-        env=child_env(base, clearance), cwd=str(base), timeout=600,
+        input="\n".join(json.dumps(m) for m in msgs) + "\n",
+        capture_output=True,
+        text=True,
+        env=child_env(base, clearance),
+        cwd=str(base),
+        timeout=600,
     )
     by_id: dict[int, Any] = {}
     for line in proc.stdout.splitlines():
@@ -248,7 +282,9 @@ def mcp_search_all(base: Path, root: Path, clearance: str | None) -> dict[str, l
     for cid, *_rest in CASES:
         msg = by_id.get(100 + CASE_INDEX[cid])
         if msg is None or "result" not in msg:
-            pytest.fail(f"MCP 会话（clearance={clearance!r}）没有返回 {cid} 的结果：{msg}\n{tail(proc)}")
+            pytest.fail(
+                f"MCP 会话（clearance={clearance!r}）没有返回 {cid} 的结果：{msg}\n{tail(proc)}"
+            )
         res = msg["result"]
         if res.get("isError"):
             pytest.fail(f"memory_search 报错（clearance={clearance!r}, {cid}）：{res}")
@@ -262,7 +298,9 @@ def mcp_search_all(base: Path, root: Path, clearance: str | None) -> dict[str, l
 # ---------------------------------------------------------------------------
 
 
-def write_memory(template: str, path: Path, cid: str, privacy: str, sensitivity: Any, tag: str | None) -> None:
+def write_memory(
+    template: str, path: Path, cid: str, privacy: str, sensitivity: Any, tag: str | None
+) -> None:
     out: list[str] = []
     for line in template.splitlines():
         if line.startswith("id: "):
@@ -289,14 +327,30 @@ def vault(tmp_path_factory: pytest.TempPathFactory) -> Path:
     root = base / "v"
     proc = run_cli(base, "init", str(root))
     assert proc.returncode == 0, f"memfw init 失败\n{tail(proc)}"
-    proc = run_cli(base, "add", "-r", str(root), "--id", "k1tpl", "--title", "Synthetic",
-                   "--body", "TEMPLATEBODY", "--privacy", "public")
+    proc = run_cli(
+        base,
+        "add",
+        "-r",
+        str(root),
+        "--id",
+        "k1tpl",
+        "--title",
+        "Synthetic",
+        "--body",
+        "TEMPLATEBODY",
+        "--privacy",
+        "public",
+    )
     assert proc.returncode == 0, f"memfw add（模板）失败\n{tail(proc)}"
     tpl_path = root / "memories" / "k1tpl.md"
-    assert tpl_path.is_file(), f"模板记忆不在 memories/k1tpl.md：{list((root / 'memories').iterdir())}"
+    assert tpl_path.is_file(), (
+        f"模板记忆不在 memories/k1tpl.md：{list((root / 'memories').iterdir())}"
+    )
     template = tpl_path.read_text(encoding="utf-8")
     for cid, privacy, sensitivity, tag in CASES:
-        write_memory(template, root / "memories" / f"{mem_id(cid)}.md", cid, privacy, sensitivity, tag)
+        write_memory(
+            template, root / "memories" / f"{mem_id(cid)}.md", cid, privacy, sensitivity, tag
+        )
     tpl_path.unlink()
     proc = run_cli(base, "index", "rebuild", "-r", str(root))
     assert proc.returncode == 0, f"memfw index rebuild 失败\n{tail(proc)}"
@@ -334,8 +388,11 @@ XFAIL_API_IDS: frozenset[str] = frozenset()
 
 def _reason(where: str, privacy: str, sensitivity: Any, tag: str | None, granted: set[str]) -> str:
     cls = resulting_class(privacy, sensitivity, tag)
-    return (f"070-K1 {where}: catalog-v1 §4 says {describe(privacy, sensitivity, tag)} -> class {cls!r}, "
-            f"admitted under clearance {sorted(granted)}; measured: refused")
+    return (
+        f"070-K1 {where}: catalog-v1 §4 says "
+        f"{describe(privacy, sensitivity, tag)} -> class {cls!r}, "
+        f"admitted under clearance {sorted(granted)}; measured: refused"
+    )
 
 
 #: 070-K1-emptysens: cases whose expectation comes from the "Empty sensitivity
@@ -346,11 +403,16 @@ XFAIL_EMPTYSENS_CLI_IDS: frozenset[str] = frozenset()
 XFAIL_EMPTYSENS_API_IDS: frozenset[str] = frozenset()
 
 
-def _reason_emptysens(where: str, privacy: str, sensitivity: Any, tag: str | None, granted: set[str]) -> str:
+def _reason_emptysens(
+    where: str, privacy: str, sensitivity: Any, tag: str | None, granted: set[str]
+) -> str:
     cls = resulting_class(privacy, sensitivity, tag)
-    return (f"070-K1-emptysens {where}: catalog-v1 §4 'Empty sensitivity field' treats "
-            f"sensitivity={sensitivity!r} as absent, so {describe(privacy, sensitivity, tag)} -> class {cls!r}, "
-            f"admitted under clearance {sorted(granted)}; measured: refused")
+    return (
+        f"070-K1-emptysens {where}: catalog-v1 §4 'Empty sensitivity field' treats "
+        f"sensitivity={sensitivity!r} as absent, so "
+        f"{describe(privacy, sensitivity, tag)} -> class {cls!r}, "
+        f"admitted under clearance {sorted(granted)}; measured: refused"
+    )
 
 
 XFAIL_CLI: dict[tuple[str, str], str] = {}
@@ -360,12 +422,17 @@ for _cid, _p, _s, _t in CASES:
         if f"{_cid}-{_cname}" in XFAIL_CLI_IDS:
             XFAIL_CLI[(_cid, _cname)] = _reason("MCP memory_search mode=fts", _p, _s, _t, _g)
         elif f"{_cid}-{_cname}" in XFAIL_EMPTYSENS_CLI_IDS:
-            XFAIL_CLI[(_cid, _cname)] = _reason_emptysens("MCP memory_search mode=fts", _p, _s, _t, _g)
+            XFAIL_CLI[(_cid, _cname)] = _reason_emptysens(
+                "MCP memory_search mode=fts", _p, _s, _t, _g
+            )
     if _cid in XFAIL_API_IDS:
-        XFAIL_API[_cid] = _reason("VaultIdResolver+evaluate(clearance none)", _p, _s, _t, {"public", "shared"})
+        XFAIL_API[_cid] = _reason(
+            "VaultIdResolver+evaluate(clearance none)", _p, _s, _t, {"public", "shared"}
+        )
     elif _cid in XFAIL_EMPTYSENS_API_IDS:
-        XFAIL_API[_cid] = _reason_emptysens("VaultIdResolver+evaluate(clearance none)", _p, _s, _t,
-                                            {"public", "shared"})
+        XFAIL_API[_cid] = _reason_emptysens(
+            "VaultIdResolver+evaluate(clearance none)", _p, _s, _t, {"public", "shared"}
+        )
 assert len(XFAIL_CLI) == len(XFAIL_CLI_IDS) + len(XFAIL_EMPTYSENS_CLI_IDS)
 assert len(XFAIL_API) == len(XFAIL_API_IDS) + len(XFAIL_EMPTYSENS_API_IDS)
 
@@ -378,7 +445,11 @@ def _cli_params() -> list[Any]:
             reason = XFAIL_CLI.get((cid, cname))
             if reason:
                 marks.append(pytest.mark.xfail(strict=True, raises=AssertionError, reason=reason))
-            params.append(pytest.param(cid, privacy, sensitivity, tag, cname, id=f"{cid}-{cname}", marks=marks))
+            params.append(
+                pytest.param(
+                    cid, privacy, sensitivity, tag, cname, id=f"{cid}-{cname}", marks=marks
+                )
+            )
     return params
 
 
@@ -389,10 +460,15 @@ def _cli_params() -> list[Any]:
 
 @pytest.mark.parametrize(("cid", "privacy", "sensitivity", "tag", "cname"), _cli_params())
 def test_fts_read_path_admits_iff_strictest_class_is_cleared(
-    observed: dict[str | None, dict[str, list[str]]], cid: str, privacy: str, sensitivity: Any,
-    tag: str | None, cname: str,
+    observed: dict[str | None, dict[str, list[str]]],
+    cid: str,
+    privacy: str,
+    sensitivity: Any,
+    tag: str | None,
+    cname: str,
 ) -> None:
-    """catalog-v1 §4 + §6: admitted iff the strictest class of field/sensitivity/tag is in the clearance."""
+    """catalog-v1 §4 + §6: admitted iff the strictest class of field/sensitivity/tag is in the \
+clearance."""
     mid = mem_id(cid)
     what = describe(privacy, sensitivity, tag)
     # observation precondition: without a clearance the memory is findable at all
@@ -405,7 +481,8 @@ def test_fts_read_path_admits_iff_strictest_class_is_cleared(
     want = cls in granted
     got = mid in observed[value][cid]
     assert got == want, (
-        f"{what}，clearance={sorted(granted)}：契约结果类 {cls!r} → 应{'放行' if want else '拒绝'}，"
+        f"{what}，clearance={sorted(granted)}："
+        f"契约结果类 {cls!r} → 应{'放行' if want else '拒绝'}，"
         f"实际{'放行' if got else '拒绝'}（命中 {observed[value][cid]}）"
     )
 
@@ -429,9 +506,11 @@ def _api_params() -> list[Any]:
 
 
 @pytest.mark.parametrize(("cid", "privacy", "sensitivity", "tag"), _api_params())
-def test_evaluate_with_legacy_clearance_none(vault: Path, cid: str, privacy: str, sensitivity: Any,
-                                             tag: str | None) -> None:
-    """§4 "legacy clearance none expands to {public, shared}" + §6: evaluate on the resolver's meta."""
+def test_evaluate_with_legacy_clearance_none(
+    vault: Path, cid: str, privacy: str, sensitivity: Any, tag: str | None
+) -> None:
+    """§4 "legacy clearance none expands to {public, shared}" + §6: evaluate on the resolver's \
+meta."""
     from memfw.recall.builtin import VaultIdResolver
     from memfw.recall.policy import FilterPolicy, evaluate
 
@@ -439,12 +518,13 @@ def test_evaluate_with_legacy_clearance_none(vault: Path, cid: str, privacy: str
     res = VaultIdResolver(vault).resolve([mid])
     assert mid in res and res[mid].meta is not None, f"VaultIdResolver 读不到 {mid}：{res}"
     policy = FilterPolicy(privacy_clearance=frozenset({"none"}), check_privacy=True)
-    verdict = evaluate(res[mid].meta, policy, now=datetime.now(timezone.utc))
+    verdict = evaluate(res[mid].meta, policy, now=datetime.now(UTC))
     cls = resulting_class(privacy, sensitivity, tag)
     want = cls in {"public", "shared"}
     got = verdict.reason is None
     assert got == want, (
-        f"{describe(privacy, sensitivity, tag)}，clearance=none(={{public, shared}})：契约结果类 {cls!r} → "
+        f"{describe(privacy, sensitivity, tag)}，clearance=none(={{public, shared}})："
+        f"契约结果类 {cls!r} → "
         f"应{'放行' if want else '拒绝'}，实际 verdict={verdict}"
     )
 
@@ -452,7 +532,8 @@ def test_evaluate_with_legacy_clearance_none(vault: Path, cid: str, privacy: str
 # ---------------------------------------------------------------------------
 # 契约未写清（不写断言，只记录）
 # ---------------------------------------------------------------------------
-# 1. 〔已裁定 2026-11-26，见 sensitivity_field_is_empty 与 SENS_VALUES 末 5 项；以下为原记录〕sensitivity 字段为空串 ``""``（或 YAML null）：§4 表 "absent, empty ... -> public"
+# 1. 〔已裁定 2026-11-26，见 sensitivity_field_is_empty 与 SENS_VALUES 末 5 项；以下为原记录〕
+#    sensitivity 字段为空串 ``""``（或 YAML null）：§4 表 "absent, empty ... -> public"
 #    是对字段而言，但 "Tag class matching" 段又说 "the empty-is-public row applies only to the
 #    privacy field, never to a tag"——字面上 "only to the privacy field" 可能把 sensitivity
 #    字段也排除在外（则为 unknown），也可能只是在区分字段与标签。两种读法都说得通，本文件不测。

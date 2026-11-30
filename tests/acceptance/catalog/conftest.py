@@ -15,14 +15,12 @@ evaluation set: every input is synthetic.
 
 from __future__ import annotations
 
-import hashlib
-import json
-from datetime import datetime, timedelta, timezone
-from typing import Any, Iterable, Mapping, Sequence
+from datetime import UTC, datetime, timedelta
+from typing import Any
 
 import pytest
 
-UTC = timezone.utc
+UTC = UTC
 
 #: A fixed instant so that temporal rules are deterministic.
 NOW = datetime(2026, 11, 23, 12, 0, 0, tzinfo=UTC)

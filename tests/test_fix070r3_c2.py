@@ -78,6 +78,7 @@ ENVELOPES: list[Any] = [
 
 # --- counter-examples: legit deep plaintext is kept --------------------------
 
+
 @pytest.mark.parametrize("levels", DEPTHS)
 @pytest.mark.parametrize("value", PLAIN_VALUES, ids=["obj", "str", "list"])
 def test_deep_plaintext_top_level_kept(levels: int, value: Any) -> None:
@@ -102,6 +103,7 @@ def test_deep_plaintext_cwd_kept(levels: int) -> None:
 
 
 # --- safety: envelopes at the same depths are still dropped ------------------
+
 
 @pytest.mark.parametrize("levels", DEPTHS)
 @pytest.mark.parametrize("env", ENVELOPES)
@@ -132,6 +134,7 @@ def test_deep_envelope_beside_plaintext(levels: int) -> None:
 
 # --- end to end: reader + candidates -----------------------------------------
 
+
 def _read(tmp_path: Path, rows: list[tuple[str, Any]]) -> tuple[list[str], str]:
     root = tmp_path / "typeless_root"
     root.mkdir(parents=True, exist_ok=True)
@@ -151,8 +154,7 @@ def _read(tmp_path: Path, rows: list[tuple[str, Any]]) -> tuple[list[str], str]:
         conn.close()
     records = [r for loc in READER.sessions(root) for r in READER.read(loc)]
     blob = json.dumps(
-        [(r.text, r.cwd, r.project) for r in records]
-        + memory_candidates_from_records(records),
+        [(r.text, r.cwd, r.project) for r in records] + memory_candidates_from_records(records),
         ensure_ascii=False,
     )
     return [r.text for r in records], blob
@@ -192,8 +194,7 @@ def _limits(caplog: pytest.LogCaptureFixture, field: str = "audio_context") -> l
     return [
         getattr(r, "limit", "")
         for r in caplog.records
-        if getattr(r, "reason", "") == "audio_context_too_deep"
-        and getattr(r, "field", "") == field
+        if getattr(r, "reason", "") == "audio_context_too_deep" and getattr(r, "field", "") == field
     ]
 
 
@@ -383,6 +384,7 @@ def test_refined_text_over_limit_dropped(
 # escapes never expand), so no input can decode to itself or to an equal-length
 # string. The closest cases are chains that shrink by exactly two each step.
 
+
 @pytest.mark.parametrize(
     ("raw", "expected", "final"),
     [
@@ -410,6 +412,7 @@ def test_shrinking_chain_ending_in_envelope_dropped() -> None:
 
 
 # --- review round: I2 unparsable JSON-looking text, I3 keys, BOM -------------
+
 
 def _unparsable(caplog: pytest.LogCaptureFixture) -> list[str]:
     return [
@@ -451,7 +454,7 @@ def test_i2_nested_unterminated_envelope_text_dropped() -> None:
     "raw",
     [
         "plain text {x",
-        "note: [draft] \"quoted\" words",
+        'note: [draft] "quoted" words',
         "an encrypted backup was made",
         "x" * 70_000,  # oversize plain text: truncated, kept
     ],
@@ -469,7 +472,11 @@ def test_i2_nested_plain_malformed_strings_still_kept() -> None:
 
 
 def test_i3_envelope_in_key_dropped() -> None:
-    for key in (json.dumps({"_key": K}), json.dumps(json.dumps({"_data": D})), json.dumps([{"_key": K}])):
+    for key in (
+        json.dumps({"_key": K}),
+        json.dumps(json.dumps({"_data": D})),
+        json.dumps([{"_key": K}]),
+    ):
         triple = _parse_audio_context(json.dumps({key: "v", "app": "Notes"}))
         _clean(triple)
         assert triple[2] == "app: Notes"
@@ -524,6 +531,7 @@ def test_review_round_end_to_end(tmp_path: Path) -> None:
 # --- acceptance round: unwrap the whole audio_context layer by layer ----------
 # typeless-ingest-v1 §4.2: decode until it is no longer a JSON string (<= 64 layers).
 
+
 def _max_layers(base: Any) -> int:
     value, layers = json.dumps(base), 1
     while len(nxt := json.dumps(value)) <= _tl.MAX_AUDIO_CONTEXT_INPUT_CHARS:
@@ -571,7 +579,9 @@ def test_unwrap_envelope_every_layer_dropped(levels: int, env: Any) -> None:
     assert _tl._contains_envelope(_enc(env, levels)) is True
 
 
-def test_unwrap_layer_limits(monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture) -> None:
+def test_unwrap_layer_limits(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
     caplog.set_level(logging.DEBUG, logger=_LOGGER)
     monkeypatch.setattr(_tl, "_MAX_ENVELOPE_DECODE_DEPTH", CAP)
     assert _parse_audio_context(_enc(TEXT, CAP)) == ("", "", TEXT)

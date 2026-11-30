@@ -14,7 +14,6 @@ from __future__ import annotations
 from datetime import datetime
 
 import pytest
-
 from conftest import NOW, PAST, profile, record, temporal_record
 
 

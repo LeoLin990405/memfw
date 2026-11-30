@@ -185,8 +185,16 @@ class _Vault:
     def sign_ticket(self, action: str, decision_id: str) -> Path:
         # Prepared and signed with a clean environment (no identity variables).
         proc = self.review(
-            "--action", "prepare-ticket", "--target-action", action,
-            "--decision-id", decision_id, "--reviewer", _REVIEWER, "--category", "remember",
+            "--action",
+            "prepare-ticket",
+            "--target-action",
+            action,
+            "--decision-id",
+            decision_id,
+            "--reviewer",
+            _REVIEWER,
+            "--category",
+            "remember",
         )
         assert proc.returncode == 0, f"prepare-ticket ({action})\n{_show(proc)}"
         ticket = self.tmp / f"ticket-{decision_id}"
@@ -199,12 +207,22 @@ class _Vault:
         )
         return Path(str(ticket) + ".sig")
 
-    def decide(self, action: str, extra_env: dict[str, str] | None = None,
-               decision_id: str = "dec-n09-01"):
+    def decide(
+        self, action: str, extra_env: dict[str, str] | None = None, decision_id: str = "dec-n09-01"
+    ):
         sig = self.sign_ticket(action, decision_id)
         return self.review(
-            "--action", action, "--decision-id", decision_id, "--category", "remember",
-            "--reviewer", _REVIEWER, "--confirm-human", "--approval-sig", str(sig),
+            "--action",
+            action,
+            "--decision-id",
+            decision_id,
+            "--category",
+            "remember",
+            "--reviewer",
+            _REVIEWER,
+            "--confirm-human",
+            "--approval-sig",
+            str(sig),
             extra_env=extra_env,
         )
 
@@ -212,7 +230,7 @@ class _Vault:
         audit = self.root / "_candidates" / "review-audit.jsonl"
         if not audit.exists():
             return []
-        return [json.loads(l) for l in audit.read_text().splitlines() if l.strip()]
+        return [json.loads(line) for line in audit.read_text().splitlines() if line.strip()]
 
 
 def _assert_refused_without_writes(v: _Vault, action: str, env: dict[str, str]) -> None:
@@ -220,8 +238,17 @@ def _assert_refused_without_writes(v: _Vault, action: str, env: dict[str, str]) 
     sig = v.sign_ticket(action, sig_decision)
     before = _tree_snapshot(v.root)
     proc = v.review(
-        "--action", action, "--decision-id", sig_decision, "--category", "remember",
-        "--reviewer", _REVIEWER, "--confirm-human", "--approval-sig", str(sig),
+        "--action",
+        action,
+        "--decision-id",
+        sig_decision,
+        "--category",
+        "remember",
+        "--reviewer",
+        _REVIEWER,
+        "--confirm-human",
+        "--approval-sig",
+        str(sig),
         extra_env=env,
     )
     label = f"action={action} env={env!r}"
@@ -233,7 +260,8 @@ def _assert_refused_without_writes(v: _Vault, action: str, env: dict[str, str]) 
     assert after == before, (
         f"{label}: vault changed despite refusal; "
         f"added={sorted(set(after) - set(before))} removed={sorted(set(before) - set(after))} "
-        f"changed={sorted(k for k in set(before) & set(after) if before[k] != after[k])}\n{_show(proc)}"
+        f"changed={sorted(k for k in set(before) & set(after) if before[k] != after[k])}\n"
+        f"{_show(proc)}"
     )
     assert v.staged_path.exists(), f"{label}: candidate moved\n{_show(proc)}"
 
@@ -271,7 +299,9 @@ def test_positive_actor_exactly_human_is_accepted(tmp_path: Path, action: str, e
 
 @pytest.mark.parametrize("action", _ACTIONS)
 def test_positive_both_actor_vars_human_is_accepted(tmp_path: Path, action: str):
-    _assert_accepted(_Vault(tmp_path), action, {"MEMFW_ACTOR": "human", "FLEET_MEMORY_ACTOR": "human"})
+    _assert_accepted(
+        _Vault(tmp_path), action, {"MEMFW_ACTOR": "human", "FLEET_MEMORY_ACTOR": "human"}
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -305,7 +335,9 @@ _NON_HUMAN_VALUES = [" ", "\t", "HUMAN", "Human", " human ", "human\n", "agent"]
 @pytest.mark.parametrize("value", _NON_HUMAN_VALUES, ids=repr)
 @pytest.mark.parametrize("env_name", _ACTOR_VARS)
 @pytest.mark.parametrize("action", _ACTIONS)
-def test_boundary_actor_not_literally_human_fails_closed(tmp_path: Path, action: str, env_name: str, value: str):
+def test_boundary_actor_not_literally_human_fails_closed(
+    tmp_path: Path, action: str, env_name: str, value: str
+):
     """§4.5 item 1 — literal ``!= "human"`` comparison, no strip / casefold."""
     _assert_refused_without_writes(_Vault(tmp_path), action, {env_name: value})
 

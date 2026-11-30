@@ -207,10 +207,14 @@ INJECTIONS = [
 ]
 
 
-@pytest.mark.parametrize("field", ["title", "body", "tags", "related", "source_app", "source_session"])
+@pytest.mark.parametrize(
+    "field", ["title", "body", "tags", "related", "source_app", "source_session"]
+)
 @pytest.mark.parametrize("payload", INJECTIONS, ids=["plain", "newline", "fence", "quote-break"])
 def test_writeback_text_injection_never_promotes_authority(field: str, payload: str) -> None:
-    """meta-rule-v1.md §4.2 + memory-write-v1.md §3.1/§3.2：字符串字段注入 `authority: true` 不得进入 frontmatter。"""
+    """meta-rule-v1.md §4.2 + memory-write-v1.md §3.1/§3.2：字符串字段注入 `authority: true` \
+不得进入 \
+frontmatter。"""
     api = _api()
     value: Any = (payload,) if field in {"tags", "related"} else payload
     try:
@@ -241,7 +245,8 @@ def test_writeback_text_injection_never_promotes_authority(field: str, payload: 
 def test_writeback_non_raw_prefix_never_unlocks_promotion(
     prefix: str, changes: dict[str, Any], reason: str
 ) -> None:
-    """meta-rule-v1.md §4.2：只有 kh: 加非 raw 证据（每种前缀单独测）时不得升到 fact / hypothesis。"""
+    """meta-rule-v1.md §4.2：只有 kh: 加非 raw 证据（每种前缀单独测）时不得升到 fact / \
+hypothesis。"""
     api = _api()
     evidence = (KH_REF, f"{prefix}synthetic-mx15")
     result = _build_wb(api, evidence=evidence, **changes)
@@ -253,7 +258,8 @@ def test_writeback_non_raw_prefix_never_unlocks_promotion(
 
 @pytest.mark.parametrize("prefix", RAW_PREFIXES)
 def test_writeback_each_raw_prefix_allows_fact_but_stays_candidate(prefix: str) -> None:
-    """meta-rule-v1.md §4.2：kh: + raw 证据（每种 raw 前缀单独测）时 fact 才可构建，且仍是 authority=False 候选。"""
+    """meta-rule-v1.md §4.2：kh: + raw 证据（每种 raw 前缀单独测）时 fact 才可构建，且仍是 \
+authority=False 候选。"""
     api = _api()
     result = _build_wb(api, epistemic="fact", evidence=(KH_REF, f"{prefix}synthetic-mx15"))
     print(prefix, result.accepted, result.reason)
@@ -312,7 +318,8 @@ def test_writeback_case_or_padding_cannot_bypass_promotion_guard(
     ],
 )
 def test_writeback_privacy_fails_closed(value: Any) -> None:
-    """meta-rule-v1.md §4.2：privacy 只能是 public/shared；缺省值以外的 null/空/空白/非字符串/非法值一律拒绝。"""
+    """meta-rule-v1.md §4.2：privacy 只能是 public/shared；缺省值以外的 \
+null/空/空白/非字符串/非法值一律拒绝。"""
     api = _api()
     result = _build_wb(api, privacy=value)
     print(repr(value), result.accepted, result.reason)
@@ -323,7 +330,8 @@ def test_writeback_privacy_fails_closed(value: Any) -> None:
 
 @pytest.mark.parametrize("value", ["SHARED", " public ", "Public"])
 def test_writeback_privacy_variants_are_stored_canonically_if_accepted(value: str) -> None:
-    """meta-rule-v1.md §4.2：若大小写/空白变体被接受，落入候选的 privacy 必须是规范值 public/shared。"""
+    """meta-rule-v1.md §4.2：若大小写/空白变体被接受，落入候选的 privacy 必须是规范值 \
+public/shared。"""
     api = _api()
     result = _build_wb(api, privacy=value)
     print(repr(value), result.accepted, result.reason)
@@ -400,7 +408,8 @@ def test_writeback_identity_is_stored_stripped(field: str) -> None:
     ],
 )
 def test_writeback_source_app_path_like_is_rejected(value: str) -> None:
-    """memory-write-v1.md §3.1 + meta-rule-v1.md §4.2：source_app 含路径分隔、.. 或 NUL 时不得构建候选。"""
+    """memory-write-v1.md §3.1 + meta-rule-v1.md §4.2：source_app 含路径分隔、.. 或 NUL \
+时不得构建候选。"""
     api = _api()
     try:
         result = _build_wb(api, source_app=value)
@@ -497,7 +506,8 @@ def test_meta_feedback_rejects_invented_or_empty_evidence_prefix(prefix: str) ->
 @pytest.mark.parametrize("field", ["detail", "rejection_reason", "source_app", "source_session"])
 @pytest.mark.parametrize("payload", INJECTIONS, ids=["plain", "newline", "fence", "quote-break"])
 def test_meta_feedback_injection_never_promotes_authority(field: str, payload: str) -> None:
-    """meta-rule-v1.md §4.3：meta-feedback 恒为 authority=False、YAML 安全转义 ---，注入不得提升。"""
+    """meta-rule-v1.md §4.3：meta-feedback 恒为 authority=False、YAML 安全转义 \
+---，注入不得提升。"""
     api = _api()
     try:
         feedback = _feedback(api, **{field: payload})
@@ -603,7 +613,8 @@ def test_catalog_event_source_app_non_string_leaks_nothing(value: Any) -> None:
 )
 @pytest.mark.parametrize("viewer", ["app-a", "app-b"], ids=["own-app", "cross-app"])
 def test_catalog_event_privacy_fails_closed(value: Any, viewer: str) -> None:
-    """meta-rule-v1.md §4.1：查询词未显式 public/shared 时不出现在目录里（本 app 与跨 app 都测）。"""
+    """meta-rule-v1.md §4.1：查询词未显式 public/shared 时不出现在目录里（本 app 与跨 app \
+都测）。"""
     api = _api()
     share_config = {
         "conversation_share": {"enabled": True, "apps": {"app-b": {"can_read": ["app-a"]}}}
@@ -681,7 +692,8 @@ def _nonstr_agent_params() -> list[Any]:
 
 @pytest.mark.parametrize(("kind", "value"), _nonstr_agent_params())
 def test_renderer_agent_non_string_is_rejected(kind: str, value: Any) -> None:
-    """meta-rule-v1.md §3.2/§3.3/§3.4/§2.3 + CONVENTIONS §6.1：非字符串 agent 拒绝，不得写进可信头或版本哈希。"""
+    """meta-rule-v1.md §3.2/§3.3/§3.4/§2.3 + CONVENTIONS §6.1：非字符串 agent \
+拒绝，不得写进可信头或版本哈希。"""
     api = _api()
     try:
         output = _render_call(api, kind, _rule(api), agent=value)
@@ -703,7 +715,8 @@ def test_renderer_agent_non_string_is_rejected(kind: str, value: Any) -> None:
     ],
 )
 def test_bad_capability_values_never_unlock_capability_rules(value: Any) -> None:
-    """meta-rule-v1.md §3.2：capabilities 中的 null/空/空白/非字符串项不得解锁 capability:<x> 规则。"""
+    """meta-rule-v1.md §3.2：capabilities 中的 null/空/空白/非字符串项不得解锁 capability:<x> \
+规则。"""
     api = _api()
     cap_rule = _rule(api, "mx15-cap", scope="capability:nomcp")
     base_rule = _rule(api, "mx15-base")
@@ -734,7 +747,9 @@ def _visible_ids(api: types.SimpleNamespace, channel: str, rules: list[Any], **k
     if channel == "slot_items":
         items = api.build_meta_slot_items(rules, now=NOW, **kw)
         return {
-            item.id.removeprefix("meta:") for item in items if getattr(item, "kind", "") == "meta_rule"
+            item.id.removeprefix("meta:")
+            for item in items
+            if getattr(item, "kind", "") == "meta_rule"
         }
     raise AssertionError(channel)
 
@@ -756,7 +771,9 @@ def test_scope_base_is_visible_to_every_agent(
 ) -> None:
     """meta-rule-v1.md §1 scope=base + §3.2/§3.3/§3.4：base 规则对任何 agent 与能力组合可见。"""
     api = _api()
-    visible = _visible_ids(api, channel, [_rule(api, "mx15-base")], agent=agent, capabilities=capabilities)
+    visible = _visible_ids(
+        api, channel, [_rule(api, "mx15-base")], agent=agent, capabilities=capabilities
+    )
     print(channel, agent, capabilities, visible)
     assert visible == {"mx15-base"}
 
@@ -776,10 +793,15 @@ def test_scope_base_is_visible_to_every_agent(
 def test_scope_agent_prefix_only_matches_that_agent(
     channel: str, agent: str, capabilities: tuple[str, ...], expected: bool
 ) -> None:
-    """meta-rule-v1.md §1 scope=agent:<name> + §3.3「仅返回调用 agent 自身可见」：只对同名 agent 可见。"""
+    """meta-rule-v1.md §1 scope=agent:<name> + §3.3「仅返回调用 agent 自身可见」：只对同名 agent \
+可见。"""
     api = _api()
     visible = _visible_ids(
-        api, channel, [_rule(api, "mx15-agent", scope="agent:nomcp")], agent=agent, capabilities=capabilities
+        api,
+        channel,
+        [_rule(api, "mx15-agent", scope="agent:nomcp")],
+        agent=agent,
+        capabilities=capabilities,
     )
     print(channel, agent, capabilities, visible)
     assert ("mx15-agent" in visible) is expected
@@ -801,7 +823,8 @@ def test_scope_agent_prefix_only_matches_that_agent(
 def test_scope_capability_prefix_only_matches_that_capability(
     channel: str, agent: str, capabilities: tuple[str, ...], expected: bool
 ) -> None:
-    """meta-rule-v1.md §1 scope=capability:<x> + §3.2「匹配当前 (agent, capabilities)」：只在声明该能力时可见。"""
+    """meta-rule-v1.md §1 scope=capability:<x> + §3.2「匹配当前 (agent, \
+capabilities)」：只在声明该能力时可见。"""
     api = _api()
     visible = _visible_ids(
         api,
@@ -839,7 +862,8 @@ def test_scope_capability_prefix_only_matches_that_capability(
     ],
 )
 def test_scope_invalid_forms_are_rejected_per_prefix(scope: str) -> None:
-    """meta-rule-v1.md §1 scope：每种前缀的非法形态（空目标、大写、超长、非法首字符、未知前缀）单独拒绝。"""
+    """meta-rule-v1.md §1 \
+scope：每种前缀的非法形态（空目标、大写、超长、非法首字符、未知前缀）单独拒绝。"""
     api = _api()
     with pytest.raises(api.MetaRuleError) as caught:
         _rule(api, scope=scope)
@@ -847,7 +871,9 @@ def test_scope_invalid_forms_are_rejected_per_prefix(scope: str) -> None:
     assert caught.value.code == "scope"
 
 
-@pytest.mark.parametrize("scope", ["agent:" + "a" * 64, "capability:" + "a" * 64, "agent:a", "capability:0.x_y-z"])
+@pytest.mark.parametrize(
+    "scope", ["agent:" + "a" * 64, "capability:" + "a" * 64, "agent:a", "capability:0.x_y-z"]
+)
 def test_scope_valid_boundary_forms_are_accepted(scope: str) -> None:
     """meta-rule-v1.md §1 scope：目标名 1..64 字符、允许 [a-z0-9_.-]。"""
     api = _api()
@@ -889,9 +915,12 @@ def test_each_allowed_section_renders_in_meta_doc(section: str) -> None:
     assert doc.as_dict()["authority"] is False
 
 
-@pytest.mark.parametrize("value", [None, "", "  ", "Routing", 3], ids=["null", "empty", "ws", "case", "int"])
+@pytest.mark.parametrize(
+    "value", [None, "", "  ", "Routing", 3], ids=["null", "empty", "ws", "case", "int"]
+)
 def test_section_emptyish_or_wrong_type_is_rejected(value: Any) -> None:
-    """meta-rule-v1.md §1 section + CONVENTIONS §6.1：section 为 null/空/空白/大小写变体/非字符串时拒绝。"""
+    """meta-rule-v1.md §1 section + CONVENTIONS §6.1：section 为 \
+null/空/空白/大小写变体/非字符串时拒绝。"""
     api = _api()
     with pytest.raises(api.MetaRuleError) as caught:
         _rule(api, section=value)
@@ -919,7 +948,8 @@ def test_each_raw_evidence_prefix_satisfies_meta_lint(prefix: str) -> None:
 
 @pytest.mark.parametrize("prefix", NON_RAW_PREFIXES)
 def test_each_non_raw_evidence_prefix_alone_fails_meta_lint(prefix: str) -> None:
-    """meta-rule-v1.md §1 evidence + §2.2：link/observation/chat/generated/引用 前缀每种单独都不算 raw。"""
+    """meta-rule-v1.md §1 evidence + §2.2：link/observation/chat/generated/引用 前缀每种单独都不算 \
+raw。"""
     api = _api()
     pointer = f"{prefix}vault/示例/alpha.md" if prefix == "kh:" else f"{prefix}synthetic-mx15"
     rule = _rule(api, evidence=(pointer,))
@@ -943,17 +973,22 @@ def test_invented_evidence_prefixes_are_rejected_each(pointer: str) -> None:
 
 @pytest.mark.parametrize("value", [None, "", "   ", 7], ids=["null", "empty", "ws", "int"])
 def test_evidence_item_emptyish_or_non_string_is_rejected(value: Any) -> None:
-    """meta-rule-v1.md §1 evidence（非空字符串列表）+ CONVENTIONS §6.1：证据项 null/空/空白/非字符串时拒绝。"""
+    """meta-rule-v1.md §1 evidence（非空字符串列表）+ CONVENTIONS §6.1：证据项 \
+null/空/空白/非字符串时拒绝。"""
     api = _api()
     with pytest.raises(api.MetaRuleError) as caught:
         _rule(api, evidence=("test:mx15-ok", value))
     assert caught.value.code == "evidence"
 
 
-@pytest.mark.parametrize("value", [None, "", "   ", 7, "Shared", "local-private", "unknown"],
-                         ids=["null", "empty", "ws", "int", "case", "local-private", "unknown"])
+@pytest.mark.parametrize(
+    "value",
+    [None, "", "   ", 7, "Shared", "local-private", "unknown"],
+    ids=["null", "empty", "ws", "int", "case", "local-private", "unknown"],
+)
 def test_rule_privacy_fails_closed(value: Any) -> None:
-    """meta-rule-v1.md §1 privacy：规则 privacy 只认 public/shared，其余（含 null/空/空白/非字符串）拒绝。"""
+    """meta-rule-v1.md §1 privacy：规则 privacy 只认 public/shared，其余（含 \
+null/空/空白/非字符串）拒绝。"""
     api = _api()
     try:
         rule = _rule(api, privacy=value)
