@@ -28,9 +28,26 @@ try:
 except ImportError:  # pragma: no cover - non-POSIX fallback
     pwd = None  # type: ignore[assignment]
 
-#: The real HOME's live data (memfw's conversation store and worker state, the
-#: fleet-memory deployment). Read once at import, before any test changes HOME.
-_HOME = os.path.abspath(os.path.expanduser("~"))
+
+def _current_account_home() -> str:
+    """Resolve the account home independently of an isolated process HOME."""
+
+    if pwd is not None:
+        try:
+            account_home = pwd.getpwuid(os.getuid()).pw_dir
+        except (AttributeError, KeyError, OSError, TypeError, ValueError):
+            pass
+        else:
+            if isinstance(account_home, str) and account_home:
+                return os.path.abspath(account_home)
+    return os.path.abspath(os.path.expanduser("~"))
+
+
+#: Read once at import, before tests can change HOME. The passwd database keeps
+#: the protected account identity stable while subprocess tests use isolated HOME.
+_HOME = _current_account_home()
+#: Preserve any custom process HOME that was configured when the guard loaded.
+_STARTUP_HOME = os.path.abspath(os.path.expanduser("~"))
 _DIR_NAMES = ("memfw", "fleet-memory")
 
 
@@ -48,18 +65,30 @@ def _forms(path: str) -> tuple[str, ...]:
     return (plain,) if real == plain else (plain, real)
 
 
-_HOME_FORMS: tuple[str, ...] = _forms(_HOME)
+def _home_roots() -> tuple[str, ...]:
+    """Include the account home and any distinct HOME supplied at startup."""
+
+    return tuple(dict.fromkeys((_HOME, _STARTUP_HOME)))
+
+
+def _home_path_forms(*parts: str) -> tuple[str, ...]:
+    return tuple(
+        dict.fromkeys(form for home in _home_roots() for form in _forms(os.path.join(home, *parts)))
+    )
+
+
+def _home_forms() -> tuple[str, ...]:
+    return tuple(dict.fromkeys(form for home in _home_roots() for form in _forms(home)))
+
+
+_HOME_FORMS: tuple[str, ...] = _home_forms()
 
 #: Each protected data dir (reads, listings, and writes blocked), absolute and resolved.
 PROTECTED_DIRS: tuple[str, ...] = tuple(
-    dict.fromkeys(
-        form for name in _DIR_NAMES for form in _forms(os.path.join(_HOME, ".local", "share", name))
-    )
+    dict.fromkeys(form for name in _DIR_NAMES for form in _home_path_forms(".local", "share", name))
 )
 #: Protected per-user dirs where mutations are blocked while read-only listing remains allowed.
-PROTECTED_WRITE_DIRS: tuple[str, ...] = tuple(
-    dict.fromkeys(_forms(os.path.join(_HOME, "Library", "LaunchAgents")))
-)
+PROTECTED_WRITE_DIRS: tuple[str, ...] = _home_path_forms("Library", "LaunchAgents")
 
 _WRITE_OPEN_FLAGS = os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC | os.O_APPEND
 _READ_PATH_EVENTS = frozenset(

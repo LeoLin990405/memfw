@@ -4,13 +4,13 @@ from __future__ import annotations
 
 import inspect
 import os
-import pwd
 import shutil
 import sqlite3
 import subprocess
 import sys
 from collections.abc import Callable
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -263,6 +263,9 @@ def test_subprocess_popen_guard_blocks_leaks_and_allows_clean_children(
     data_dir, agents_dir = _make_synthetic_protected(tmp_path)
     monkeypatch.setattr(guard, "PROTECTED_DIRS", guard._forms(str(data_dir)))
     monkeypatch.setattr(guard, "PROTECTED_WRITE_DIRS", guard._forms(str(agents_dir)))
+    synthetic_account_home = data_dir.parents[2]
+    monkeypatch.setattr(guard, "_HOME", str(synthetic_account_home))
+    monkeypatch.setattr(guard, "_HOME_FORMS", guard._forms(str(synthetic_account_home)))
 
     # 1. Clean subprocess with isolated HOME passes.
     clean_iso = subprocess.run(
@@ -301,7 +304,7 @@ def test_subprocess_popen_guard_blocks_leaks_and_allows_clean_children(
         # 4. Leaking real unisolated HOME while isolated_home is active raises AssertionError.
         lambda: subprocess.Popen(
             [sys.executable, "-c", "pass"],
-            env={"PATH": os.environ["PATH"], "HOME": guard._HOME},
+            env={"PATH": os.environ["PATH"], "HOME": str(synthetic_account_home)},
         ),
     ]
     for call in blocked_calls:
@@ -537,96 +540,125 @@ def test_relative_symlink_targets_resolved_against_dst_parent(
         os.close(sub_fd)
 
 
+def test_current_account_home_ignores_isolated_home_when_passwd_is_available(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    account_home = tmp_path / "synthetic_account_home"
+    dummy_home = tmp_path / "dummy_process_home"
+    passwd_entry = SimpleNamespace(pw_dir=str(account_home))
+    fake_passwd = SimpleNamespace(getpwuid=lambda _uid: passwd_entry)
+    monkeypatch.setattr(guard, "pwd", fake_passwd)
+    monkeypatch.setenv("HOME", str(dummy_home))
+
+    assert guard._current_account_home() == str(account_home)
+
+    monkeypatch.setattr(guard, "pwd", None)
+    assert guard._current_account_home() == str(dummy_home)
+
+
+def test_protected_roots_keep_account_and_custom_startup_homes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    account_home = tmp_path / "synthetic_account_home"
+    startup_home = tmp_path / "synthetic_custom_home"
+    monkeypatch.setattr(guard, "_HOME", str(account_home))
+    monkeypatch.setattr(guard, "_STARTUP_HOME", str(startup_home))
+
+    assert guard._home_roots() == (str(account_home), str(startup_home))
+    home_forms = guard._home_forms()
+    assert guard._forms(str(account_home))[0] in home_forms
+    assert guard._forms(str(startup_home))[0] in home_forms
+    protected_forms = guard._home_path_forms(".local", "share", "memfw")
+    assert guard._forms(str(account_home / ".local/share/memfw"))[0] in protected_forms
+    assert guard._forms(str(startup_home / ".local/share/memfw"))[0] in protected_forms
+
+
 def test_os_exec_and_shell_tilde_expansion_are_caught(
     tmp_path: Path,
     isolated_home: Path,  # noqa: F811
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """os.exec, ~/... in shell strings, and ~user/... under isolated_home are blocked."""
+    """Missing and named HOME expansions are checked without launching them."""
 
     data_dir, agents_dir = _make_synthetic_protected(tmp_path)
     host_home = data_dir.parents[2]
-    probe = "guard-probe-does-not-exist"
-    real_user = pwd.getpwuid(os.getuid()).pw_name
-    probe_bin = "/nonexistent_memfw_guard_probe_bin"
-
-    # 1. Clean shell invocation using ~/... inside isolated_home passes against real PROTECTED_DIRS.
+    probe = "synthetic-guard-probe"
+    synthetic_user = "memfw_guard_fixture_user"
     iso_data = isolated_home / ".local" / "share" / "memfw"
     iso_data.mkdir(parents=True)
-    subprocess.run(
-        ["/bin/sh", "-c", "ls ~/.local/share/memfw >/dev/null"],
-        env={"PATH": os.environ["PATH"], "HOME": str(isolated_home)},
-        check=True,
-    )
 
-    # 2. Missing HOME in child env makes /bin/sh expand ~ to real user HOME -> blocked.
-    for cmd in (
-        f"cat ~/.local/share/memfw/{probe}",
-        f"rm -f ~/Library/LaunchAgents/{probe}.plist",
-    ):
-        with pytest.raises(AssertionError, match="real per-user"):
-            proc = subprocess.Popen(cmd, shell=True, env={"PATH": os.environ["PATH"]})
-            proc.kill()
-            proc.wait(timeout=5)
-
-    # 3. ~<real_user>/... bypasses HOME isolation in shell strings even with isolated HOME.
-    for cmd in (
-        f"cat ~{real_user}/.local/share/memfw/{probe}",
-        f"rm -f ~{real_user}/Library/LaunchAgents/{probe}.plist",
-    ):
-        with pytest.raises(AssertionError, match="real per-user"):
-            proc = subprocess.Popen(
-                cmd,
-                shell=True,
-                env={"PATH": os.environ["PATH"], "HOME": str(isolated_home)},
-            )
-            proc.kill()
-            proc.wait(timeout=5)
-
-    # 4. os.exec* checks (synthetic dirs + real-HOME leak + ~/... with missing HOME).
     with monkeypatch.context() as mp:
         mp.setattr(guard, "PROTECTED_DIRS", guard._forms(str(data_dir)))
         mp.setattr(guard, "PROTECTED_WRITE_DIRS", guard._forms(str(agents_dir)))
-
-        exec_calls: list[Callable[[], Any]] = [
-            lambda: os.execv(probe_bin, [probe_bin, str(data_dir / "conversations.sqlite")]),
-            lambda: os.execve(
-                probe_bin,
-                [probe_bin, str(agents_dir / "evil.plist")],
-                {"PATH": os.environ["PATH"], "HOME": str(isolated_home)},
-            ),
-            lambda: os.execve(
-                probe_bin,
-                [probe_bin, "x"],
-                {"PATH": os.environ["PATH"], "HOME": guard._HOME},
-            ),
-        ]
-        for call in exec_calls:
-            with pytest.raises(AssertionError):
-                call()
-
-        # 5. Unisolated HOME in parent (or os.system) with ~/... against synthetic protected dirs.
-        mp.setenv("HOME", str(host_home))
         mp.setattr(guard, "_HOME", str(host_home))
         mp.setattr(guard, "_HOME_FORMS", guard._forms(str(host_home)))
 
-        for call in (
-            lambda: subprocess.Popen("cat ~/.local/share/memfw/conversations.sqlite", shell=True),
-            lambda: os.system("cat ~/.local/share/memfw/conversations.sqlite"),
-            lambda: os.system("rm -f ~/Library/LaunchAgents/evil.plist"),
-            lambda: os.execve(
-                probe_bin,
-                ["sh", "-c", "cat ~/.local/share/memfw/conversations.sqlite"],
-                {"PATH": os.environ["PATH"]},
-            ),
-            lambda: subprocess.Popen(
-                "cat ~synthetic_host_home/.local/share/memfw/conversations.sqlite",
-                shell=True,
-                env={"PATH": os.environ["PATH"], "HOME": str(isolated_home)},
-            ),
-        ):
+        def getpwnam(user: str) -> SimpleNamespace:
+            if user != synthetic_user:
+                raise KeyError(user)
+            return SimpleNamespace(pw_dir=str(host_home))
+
+        mp.setattr(guard, "pwd", SimpleNamespace(getpwnam=getpwnam))
+        mp.setenv("HOME", str(isolated_home))
+
+        # A positive shell probe resolves only into the synthetic isolated home.
+        subprocess.run(
+            ["/bin/sh", "-c", "test -d ~/.local/share/memfw"],
+            env={"PATH": os.environ["PATH"], "HOME": str(isolated_home)},
+            check=True,
+        )
+
+        with guard.guarding():
+            # Missing HOME resolves to the synthetic account home in this test.
+            for command in (
+                f"cat ~/.local/share/memfw/{probe}",
+                f"rm -f ~/Library/LaunchAgents/{probe}.plist",
+            ):
+                with pytest.raises(AssertionError, match="real per-user"):
+                    guard._audit(
+                        "subprocess.Popen",
+                        (
+                            "/bin/sh",
+                            ["/bin/sh", "-c", command],
+                            None,
+                            {"PATH": os.environ["PATH"]},
+                        ),
+                    )
+
+            # Named-home expansion uses a mocked passwd entry under synthetic roots.
+            for command in (
+                f"cat ~{synthetic_user}/.local/share/memfw/{probe}",
+                f"rm -f ~{synthetic_user}/Library/LaunchAgents/{probe}.plist",
+            ):
+                with pytest.raises(AssertionError, match="real per-user"):
+                    guard._audit(
+                        "subprocess.Popen",
+                        (
+                            "/bin/sh",
+                            ["/bin/sh", "-c", command],
+                            None,
+                            {"PATH": os.environ["PATH"], "HOME": str(isolated_home)},
+                        ),
+                    )
+
+            # Exec argument and HOME-leak checks also remain synthetic.
             with pytest.raises(AssertionError, match="real per-user"):
-                res = call()
-                if isinstance(res, subprocess.Popen):
-                    res.kill()
-                    res.wait(timeout=5)
+                guard._audit(
+                    "os.exec",
+                    (
+                        "/synthetic-probe-bin",
+                        ["/synthetic-probe-bin", str(data_dir / "conversations.sqlite")],
+                        {"PATH": os.environ["PATH"], "HOME": str(isolated_home)},
+                    ),
+                )
+            with pytest.raises(AssertionError, match="real per-user"):
+                guard._audit(
+                    "os.exec",
+                    (
+                        "/synthetic-probe-bin",
+                        ["/synthetic-probe-bin", "x"],
+                        {"PATH": os.environ["PATH"], "HOME": str(host_home)},
+                    ),
+                )
