@@ -100,11 +100,13 @@ def test_wheel_versions_follow_the_ports_api_version() -> None:
         assert data["project"]["version"] == PORTS_API_VERSION, package
 
 
-#: Workspace members: the two wheels built from memfw's tree, the pipeline
-#: runner, the wiki gate, then the adapters.
+#: Exact workspace inventory: standalone ports and catalog packages, pipeline
+#: runner, wiki gate, then adapters.
 MEMBERS = (
     "memfw-ports",
     "memfw-recall",
+    "memfw-catalog",
+    "memfw-catalog-contract",
     "memfw-pipeline",
     "memfw-wiki-gate",
     "adapters/memfw-adapter-deepseek",
@@ -160,6 +162,7 @@ def test_workspace_lists_both_packages_and_memfw_does_not_depend_on_them() -> No
     assert members == [f"packages/{name}" for name in MEMBERS]
     deps = " ".join(data["project"]["dependencies"])
     assert "memfw-ports" not in deps and "memfw-recall" not in deps  # self-contained
+    assert "memfw-catalog" not in deps and "memfw-catalog-contract" not in deps
     assert "memfw-adapter" not in deps  # memfw never depends on an adapter
 
 
