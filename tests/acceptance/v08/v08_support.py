@@ -110,6 +110,9 @@ def run_cli(
     full_env = dict(os.environ)
     if env:
         full_env.update(env)
+    full_env["NO_COLOR"] = "1"
+    full_env["TERM"] = "dumb"
+    full_env["COLUMNS"] = "80"
     return subprocess.run(
         [sys.executable, "-c", _CLI_BOOTSTRAP, *[str(a) for a in args]],
         cwd=None if cwd is None else str(cwd),
