@@ -7,10 +7,21 @@ sanitization contract without double-escaping.
 
 from __future__ import annotations
 
+import os
 import sqlite3
 import unicodedata
-from collections.abc import Callable
-from typing import TypeVar
+from collections.abc import Callable, Mapping
+from typing import Any, Literal, TypeVar
+
+FtsTermFallback = Literal["off", "or"]
+FTS_TERM_FALLBACK_SETTING = "recall.fts.term_fallback"
+FTS_TERM_FALLBACK_ENV = "MEMFW_RECALL_FTS_TERM_FALLBACK"
+FTS_TERM_FALLBACK_VALUES: tuple[FtsTermFallback, FtsTermFallback] = ("off", "or")
+DEFAULT_FTS_TERM_FALLBACK: FtsTermFallback = "off"
+FTS_TERM_FALLBACK_ERROR = "recall.fts.term_fallback must be 'off' or 'or'"
+FTS_TERM_FALLBACK_BOOL_ERROR = (
+    "recall.fts.term_fallback must be 'off' or 'or' (value must be a quoted string)"
+)
 
 _MAX_EXPR_DEPTH = 32
 _EXPR_WS = frozenset({" ", "\t", "\r", "\n"})
@@ -245,11 +256,94 @@ def coerce_safe_fts_expr(expr: str, fallback_query: str) -> str | None:
     return sanitize_fts_query(fallback_query)
 
 
+def unique_fts_safe_tokens(query: str) -> list[str]:
+    """Return casefold-deduplicated :func:`fts_safe_tokens` preserving first-seen order."""
+
+    seen: set[str] = set()
+    chosen: list[str] = []
+    for token in fts_safe_tokens(query):
+        key = token.casefold()
+        if key in seen:
+            continue
+        seen.add(key)
+        chosen.append(token)
+    return chosen
+
+
+def quoted_or_fts_query(query: str, *, min_terms: int = 1) -> str | None:
+    """Build a quoted FTS5 ``OR`` expression when ``query`` has at least ``min_terms`` terms."""
+
+    tokens = unique_fts_safe_tokens(query)
+    if not tokens or len(tokens) < min_terms:
+        return None
+    return " OR ".join('"' + token.replace('"', '""') + '"' for token in tokens)
+
+
+def validate_fts_term_fallback(value: object) -> FtsTermFallback:
+    """Validate ``recall.fts.term_fallback`` strictly as ``'off'`` or ``'or'``.
+
+    Rejects booleans (such as PyYAML 1.1 unquoted ``off``/``on``) with a
+    quoted-string hint, and rejects whitespace, empty strings, wrong casing,
+    and other non-matching values without echoing the input value or paths.
+    """
+
+    if isinstance(value, bool):
+        raise ValueError(FTS_TERM_FALLBACK_BOOL_ERROR)
+    if isinstance(value, str):
+        if value == "off":
+            return "off"
+        if value == "or":
+            return "or"
+    raise ValueError(FTS_TERM_FALLBACK_ERROR)
+
+
+def resolve_fts_term_fallback(
+    *,
+    explicit: object = None,
+    environ: Mapping[str, str] | None = None,
+    config: Mapping[str, Any] | None = None,
+) -> FtsTermFallback:
+    """Resolve ``recall.fts.term_fallback``: explicit > env > config > ``'off'``."""
+
+    if explicit is not None:
+        return validate_fts_term_fallback(explicit)
+    env = os.environ if environ is None else environ
+    env_val = env.get(FTS_TERM_FALLBACK_ENV)
+    if env_val is not None and env_val != "":
+        return validate_fts_term_fallback(env_val)
+    if config is not None:
+        if not isinstance(config, Mapping):
+            raise ValueError(FTS_TERM_FALLBACK_ERROR)
+        recall_section = config.get("recall")
+        if recall_section is not None:
+            if not isinstance(recall_section, Mapping):
+                raise ValueError(FTS_TERM_FALLBACK_ERROR)
+            fts_section = recall_section.get("fts")
+            if fts_section is not None:
+                if not isinstance(fts_section, Mapping):
+                    raise ValueError(FTS_TERM_FALLBACK_ERROR)
+                raw = fts_section.get("term_fallback")
+                if raw is not None:
+                    return validate_fts_term_fallback(raw)
+    return DEFAULT_FTS_TERM_FALLBACK
+
+
 __all__ = [
+    "DEFAULT_FTS_TERM_FALLBACK",
+    "FTS_TERM_FALLBACK_ENV",
+    "FTS_TERM_FALLBACK_ERROR",
+    "FTS_TERM_FALLBACK_BOOL_ERROR",
+    "FTS_TERM_FALLBACK_SETTING",
+    "FTS_TERM_FALLBACK_VALUES",
+    "FtsTermFallback",
     "coerce_safe_fts_expr",
     "fts_safe_tokens",
     "is_fts_syntax_error",
     "is_valid_fts_boolean_expr",
+    "quoted_or_fts_query",
+    "resolve_fts_term_fallback",
     "run_fts_match",
     "sanitize_fts_query",
+    "unique_fts_safe_tokens",
+    "validate_fts_term_fallback",
 ]

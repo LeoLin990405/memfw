@@ -1,5 +1,6 @@
 # Local environments and generated caches
 .venv/
+.venv311/
 __pycache__/
 *.py[cod]
 *.egg-info/
@@ -19,6 +20,12 @@ htmlcov/
 /vaults/
 **/vault/
 **/vaults/
+# public-synthetic-v1 is fictional and is part of the eval contract.
+!eval/banks/public-v1/vault/
+!eval/banks/public-v1/vault/**
+
+# Per-question eval-tool output. Summaries go in the report, not here.
+/eval-results/
 
 # Model weights, runtime caches, and generated artifacts
 /models/

@@ -4,12 +4,13 @@ Inside a memfw install the names come from ``memfw.ports`` (the same
 ``Candidate`` class the coordinator validates). Without memfw (the standalone
 wheels) they come from the ``memfw-ports`` wheel's ``memfw_ports``. Either way
 only L0 port modules are imported: the value types, the privacy rules, the
-registry spec and the stdlib-only vault reader of ``reference``.
+registry spec, note chunking and the stdlib-only vault reader of ``reference``.
 """
 
 from __future__ import annotations
 
 try:
+    from memfw.ports.note_chunks import chunk_note
     from memfw.ports.privacy import (
         REMOTE_CLEARANCE,
         admits,
@@ -17,6 +18,7 @@ try:
         legacy_default_from_config,
     )
     from memfw.ports.reference._vault import MemoryFile, is_vault, iter_memories
+    from memfw.ports.refs import note_ref, parse_note_ref
     from memfw.ports.registry import AdapterSpec
     from memfw.ports.searchable import (
         SearchableAccountingError,
@@ -32,6 +34,7 @@ try:
         check_name,
     )
 except ModuleNotFoundError:  # the standalone memfw-ports wheel
+    from memfw_ports.note_chunks import chunk_note  # type: ignore[no-redef,unused-ignore]
     from memfw_ports.privacy import (  # type: ignore[no-redef,assignment,unused-ignore]
         REMOTE_CLEARANCE,
         admits,
@@ -43,6 +46,7 @@ except ModuleNotFoundError:  # the standalone memfw-ports wheel
         is_vault,
         iter_memories,
     )
+    from memfw_ports.refs import note_ref, parse_note_ref  # type: ignore[no-redef,unused-ignore]
     from memfw_ports.registry import AdapterSpec  # type: ignore[no-redef,assignment,unused-ignore]
     from memfw_ports.searchable import (  # type: ignore[no-redef,assignment,import-not-found,unused-ignore]
         SearchableAccountingError,
@@ -70,10 +74,13 @@ __all__ = [
     "SearchableAccountingError",
     "admits",
     "check_name",
+    "chunk_note",
     "effective_level",
     "is_change_event",
     "is_vault",
     "iter_memories",
     "legacy_default_from_config",
+    "note_ref",
+    "parse_note_ref",
     "verify_searchable_accounting",
 ]

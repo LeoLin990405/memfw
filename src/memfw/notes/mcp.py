@@ -39,14 +39,26 @@ from ..ports.privacy import (
 from ..related import RelatedIndex
 from .feedback import FeedbackEvent, FeedbackStore
 from .index import (
+    CATALOG_EMBEDDER_NOTES_ENV,
+    EmbedderMismatchError,
     HttpEmbeddingProvider,
     NoteParseError,
     NotesIndex,
+    catalog_embedding_options,
     note_file_inside_root,
     split_frontmatter,
 )
 from .path_map import NotePathMap, clean_relative_note_path, exact_disk_file
-from .retrieval import HttpRerankerProvider, NotesRetriever, RetrievalConfig, query_coverage
+from .retrieval import (
+    DEFAULT_RERANK_BATCH_SIZE,
+    DEFAULT_RERANK_MODEL,
+    RERANK_BACKENDS,
+    HttpRerankerProvider,
+    NotesRetriever,
+    RetrievalConfig,
+    parse_rerank_batch_size,
+    query_coverage,
+)
 
 SERVER_INFO = {"name": "memfw-notes", "version": "0.7.0"}
 CLEARANCE_ENV = "MEMFW_NOTES_CLEARANCE"
@@ -314,10 +326,7 @@ class NotesGateway:
             path = exact_disk_file(self.root, rel)
             if path is None:
                 resolution = NotePathMap.from_root(self.root).resolve(rel)
-                if (
-                    resolution.status not in {"exact", "handelized"}
-                    or resolution.resolved is None
-                ):
+                if resolution.status not in {"exact", "handelized"} or resolution.resolved is None:
                     raise FileNotFoundError(raw_rel)
                 resolved_rel = resolution.resolved
                 path = exact_disk_file(self.root, resolved_rel)
@@ -438,6 +447,8 @@ _CONFIG_ERRORS = frozenset(
 def _client_error_text(exc: Exception) -> str:
     """Safe MCP error text. SQLite and other internal messages stay server-side."""
 
+    if isinstance(exc, EmbedderMismatchError):
+        return str(exc)
     text = str(exc).splitlines()[0].strip() if str(exc) else ""
     lowered = text.lower()
     internal = "like or glob" in lowered or "pattern too complex" in lowered
@@ -518,6 +529,13 @@ def serve(gateway: NotesGateway) -> None:
             sys.stdout.flush()
 
 
+def _parse_mcp_rerank_batch_size(value: str) -> int:
+    try:
+        return parse_rerank_batch_size(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from exc
+
+
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(prog="memfw-notes-mcp")
     parser.add_argument("--root", type=Path, required=True)
@@ -529,7 +547,24 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--feedback-db", type=Path)
     parser.add_argument("--related-db", type=Path)
     parser.add_argument("--rerank-endpoint")
-    parser.add_argument("--rerank-model", default="reranker")
+    parser.add_argument("--rerank-model", default=DEFAULT_RERANK_MODEL)
+    parser.add_argument(
+        "--rerank-backend",
+        choices=tuple(RERANK_BACKENDS),
+        default=None,
+        help="llama.cpp (Jina/QMD wire format, /v1/rerank; default) or tei",
+    )
+    parser.add_argument(
+        "--rerank-format",
+        choices=("tei", "jina"),
+        default=None,
+        help="older wire-format switch; must agree with --rerank-backend",
+    )
+    parser.add_argument(
+        "--rerank-batch-size",
+        type=_parse_mcp_rerank_batch_size,
+        default=DEFAULT_RERANK_BATCH_SIZE,
+    )
     parser.add_argument(
         "--clearance",
         default=None,
@@ -560,10 +595,21 @@ def main(argv: list[str] | None = None) -> None:
             model=args.model,
             dimension=args.dimension,
             batch_size=args.batch_size,
+            **catalog_embedding_options(switch=CATALOG_EMBEDDER_NOTES_ENV),
         )
     reranker = None
     if args.rerank_endpoint:
-        reranker = HttpRerankerProvider(args.rerank_endpoint, model=args.rerank_model)
+        try:
+            reranker = HttpRerankerProvider(
+                args.rerank_endpoint,
+                model=args.rerank_model,
+                api_format=args.rerank_format,
+                batch_size=args.rerank_batch_size,
+                backend=args.rerank_backend,
+                allow_remote=True if args.allow_remote else None,
+            )
+        except ValueError as exc:
+            parser.error(str(exc))
     feedback_store = FeedbackStore(args.feedback_db) if args.feedback_db else None
     serve(
         NotesGateway(

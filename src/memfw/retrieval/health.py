@@ -627,11 +627,13 @@ def source_breakdown_from_scope(
     hit_counts_by_cat: dict[str, int] = {}
     use_dedup_hits = False
     if hits is not None:
+        non_event_hits = 0
         parsed_any_providers = False
         for item in hits:
             extra = _scope_field(item, "extra", None)
             if isinstance(extra, Mapping) and extra.get("kind") == "change-event":
                 continue
+            non_event_hits += 1
             raw_provs = _scope_field(item, "providers", None)
             if isinstance(raw_provs, Sequence) and not isinstance(raw_provs, str | bytes):
                 cats_for_hit = {
@@ -641,7 +643,7 @@ def source_breakdown_from_scope(
                     parsed_any_providers = True
                     for cat in cats_for_hit:
                         hit_counts_by_cat[cat] = hit_counts_by_cat.get(cat, 0) + 1
-        use_dedup_hits = (len(hits) == 0) or parsed_any_providers
+        use_dedup_hits = (non_event_hits == 0) or parsed_any_providers
 
     out: dict[str, dict[str, Any]] = {}
     categories: tuple[str, ...] = SOURCE_CATEGORIES + (

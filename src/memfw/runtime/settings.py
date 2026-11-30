@@ -13,6 +13,11 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
 
+from memfw.ports.fts import (
+    FTS_TERM_FALLBACK_ENV,
+    FtsTermFallback,
+    validate_fts_term_fallback,
+)
 from memfw.ports.privacy import parse_clearance
 
 from .usage import env_switch
@@ -39,22 +44,18 @@ class RuntimeSettings:
     clearance: frozenset[str] | None = None
     #: ``MEMFW_EMBEDDING_ALLOW_REMOTE``, or None: ``runtime.embedding.allow_remote`` decides.
     embedding_allow_remote: bool | None = None
+    #: ``MEMFW_RECALL_FTS_TERM_FALLBACK`` (A2.19), or None: ``vault.yaml`` decides.
+    fts_term_fallback: FtsTermFallback | None = None
 
 
-def embedder_from_env(environ: Mapping[str, str]) -> Any:
-    """``HttpEmbeddingProvider`` from ``MEMFW_EMBEDDING_*``, or None without a URL."""
+def embedder_from_env(
+    environ: Mapping[str, str], *, switch: str = "MEMFW_CATALOG_EMBEDDER_HYBRID"
+) -> Any:
+    """Delegate to the notes-layer embedder configuration for one projection view."""
 
-    endpoint = environ.get("MEMFW_EMBEDDING_URL")
-    if not endpoint:
-        return None
-    # Imported here: only a configured endpoint loads the notes package.
-    from memfw.notes import HttpEmbeddingProvider
+    from memfw.notes.index import embedder_from_env as notes_embedder_from_env
 
-    return HttpEmbeddingProvider(
-        endpoint,
-        model=environ.get("MEMFW_EMBEDDING_MODEL", "embedding-model"),
-        dimension=int(environ.get("MEMFW_EMBEDDING_DIMENSION", "1024")),
-    )
+    return notes_embedder_from_env(environ, switch=switch)
 
 
 def resolve_settings(
@@ -69,6 +70,7 @@ def resolve_settings(
     environ: Mapping[str, str] | None = None,
     clearance: str | frozenset[str] | None = None,
     embedding_allow_remote: bool | None = None,
+    fts_term_fallback: str | None = None,
 ) -> RuntimeSettings:
     """Explicit values, else ``MEMFW_APP``, ``MEMFW_TENANT``, ``MEMFW_ENTITY_ENABLED``,
     ``MEMFW_ALLOWED_SOURCES`` (comma separated), ``MEMFW_EMBEDDING_*``,
@@ -107,6 +109,16 @@ def resolve_settings(
         resolved_clearance = clearance
     else:
         resolved_clearance = parse_clearance(clearance)
+    resolved_term_fallback: FtsTermFallback | None
+    if fts_term_fallback is not None:
+        resolved_term_fallback = validate_fts_term_fallback(fts_term_fallback)
+    else:
+        raw_fallback = env.get(FTS_TERM_FALLBACK_ENV)
+        resolved_term_fallback = (
+            validate_fts_term_fallback(raw_fallback)
+            if raw_fallback is not None and raw_fallback != ""
+            else None
+        )
     return RuntimeSettings(
         app=resolved_app,
         tenant=resolved_tenant,
@@ -117,6 +129,7 @@ def resolve_settings(
         record_access=record_access,
         clearance=resolved_clearance,
         embedding_allow_remote=embedding_allow_remote,
+        fts_term_fallback=resolved_term_fallback,
     )
 
 

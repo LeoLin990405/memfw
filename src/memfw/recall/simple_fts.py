@@ -24,7 +24,10 @@ from ._ports import (
     coerce_safe_fts_expr,
     forced,
     fts_safe_tokens,
+    quoted_or_fts_query,
+    resolve_fts_term_fallback,
     run_fts_match,
+    validate_fts_term_fallback,
 )
 
 SIMPLE_VERSION = "0.7.1"
@@ -429,7 +432,10 @@ class SimpleFtsProvider:
         library_path: str = "",
         loader: Callable[[sqlite3.Connection], None] | None = None,
         segment: Callable[[str], str] | None = None,
+        term_fallback: str | None = None,
     ) -> None:
+        self.term_fallback = resolve_fts_term_fallback(explicit=term_fallback)
+        self._explicit_term_fallback = term_fallback is not None
         self.connection = connection
         # A test loader stands in for the extension and must not also read the env.
         resolved = "" if loader is not None else library_from_env(library_path)
@@ -445,6 +451,23 @@ class SimpleFtsProvider:
         self.segment = chosen
         self.tokenizer_reason = create_memory_fts(connection, library_path=resolved, loader=loader)
         self.tokenizer = "simple" if self.tokenizer_reason == "" else "unicode61"
+
+    def with_term_fallback(self, mode: str) -> SimpleFtsProvider:
+        """Return a clone with validated ``term_fallback`` without re-creating the table."""
+
+        validated = validate_fts_term_fallback(mode)
+        if validated == self.term_fallback and self._explicit_term_fallback:
+            return self
+        updated = SimpleFtsProvider.__new__(SimpleFtsProvider)
+        updated.connection = self.connection
+        updated.segment = self.segment
+        updated.tokenizer_reason = self.tokenizer_reason
+        updated.tokenizer = self.tokenizer
+        updated.name = self.name
+        updated.lexical = self.lexical
+        updated.term_fallback = validated
+        updated._explicit_term_fallback = True
+        return updated
 
     def available(self) -> Availability:
         return Availability.ok()
@@ -480,11 +503,12 @@ class SimpleFtsProvider:
             prepared, reason = prepare_query(query, self.segment)
             if reason:
                 self.tokenizer_reason = reason
-        if (
+        cjk_fallback = (
             self.tokenizer == "unicode61"
             and reason in {"simple_unavailable", "fallback_forced"}
             and _has_cjk(query)
-        ):
+        )
+        if cjk_fallback:
             ids = _and_then_or(self.connection, query, limit)
         elif self.tokenizer == "simple" and reason == "":
             # libsimple output that is already a structured expression is kept.
@@ -512,6 +536,16 @@ class SimpleFtsProvider:
                     ids = search_memory_fts(self.connection, query, limit, budget=statements)
                 else:
                     raise
+        if (
+            not cjk_fallback
+            and self.term_fallback == "or"
+            and not ids
+            and limit > 0
+            and not _has_cjk(query)
+        ):
+            or_expr = quoted_or_fts_query(query, min_terms=2)
+            if or_expr is not None:
+                ids = _exec_memory_fts(self.connection, or_expr, limit)
         return [
             Candidate(
                 ref=memory_id,

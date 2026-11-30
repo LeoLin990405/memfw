@@ -140,3 +140,17 @@ hit_count: int = 0
   ```
 - **同源 alternatives 防串扰**：计算某一源大类 `cat` 的排名指标时，只保留 `gt_alternatives` 中 `gold_source_category(alt) == cat` 的备选条（带已定义前缀）并过滤传给评分函数，严禁用 `note:` 备选命中去掩盖 `memory:` 漏检；
 - **零泄漏保证**：`summary["by_source"]` 严禁写入查询原文、题号 `id`、命中 `id` 或任何文件系统路径。
+
+---
+
+## 6. 评测工具落点（`eval/tool/`，2026-11-24 补）
+
+评测工具主线（`grok/eval-*` 系列）没有 `eval/runner/` 目录，第 5 节在 `eval/tool/` 里这样落地（语义不变，只换文件位置）：
+
+- 归类与汇总：`eval/tool/sources.py`（只用标准库，不导入 `memfw`，也不导入其他 `eval` 模块）提供 `EVAL_SOURCE_CATEGORIES`、`eval_source_category`、`gold_source_category`、`extract_gold_by_source`、`scope_breakdown`（与 `source_breakdown_from_scope(scope)` 在不传 `hits` 时结果相同）；跨模块一致性在测试里校验。
+- `gold_source_category` 在第 5.2 节前缀之外，另认题库 `eval-bank-v1` 的前缀：`mem:` → `memory`、`kh:` → `notes`、`conv:` → `conversations`。
+- 评测工具一次跑多个臂，所以 `summary["by_source"]` 是「先类别、后臂名」：`summary["by_source"][类别][臂名]`，类别键规则不变（始终有三类，出现 `other` 才加）。每项含第 5.2 节全部字段，另加 `availability`：按题计数的可用状态（`not_requested` / `unavailable` / `degraded` / `ok`，判定同第 4.3 节）。
+- 通道没有 scope 行时，按通道名合成行：带降级原因且无命中记 `unavailable`；带原因但有命中仍记 `ok`、列入 `degraded_sources`。评测工具自己的三条通道 `memory`、`bm25s`、`qdrant` 各自检索整个题库，所以对三类都各合成一行，候选数按 id 前缀分到各类；其他通道名按第 2 节归类，只合成一行。
+- 通道带 `scope` 行时按第 4.3 节判定；`hit_count` / `candidate_count` 不是非负整数时抛 `ValueError("scope")`（内核同样输入记 0，评测侧按第 5.1 节拒收）。fleet 臂若返回 `retrieval_health["by_source"]`，只取其中 `status`、`candidate_count`、`hit_count`；格式不对就丢弃并记降级原因 `fleet_by_source_invalid`。
+- `source_statuses` 的 provider 名只保留形如 `^[A-Za-z][A-Za-z0-9_-]{0,31}$`、且不像题号（`^[a-z]+-[0-9]{4}$`）的名字，其余记 `invalid`；状态词不合规也记 `invalid`。
+- 评测命中不带 `providers`，`hit_count_total` 按命中 id 前缀归类（第 5.2 节回退规则）。`hit_at_10_loose` 为同类金标准加同类 `gt_alternatives`；题库没有 `gt_alternatives` 时与 strict 相同。

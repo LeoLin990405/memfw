@@ -75,10 +75,22 @@ from .notes import (
     write_manifest,
     write_pairs,
 )
+from .notes.index import (
+    CATALOG_EMBEDDER_NOTES_ENV,
+    EmbedderMismatchError,
+    catalog_embedding_options,
+)
 from .notes.mcp import NotesGateway
 from .notes.mcp import serve as serve_notes_mcp
 from .notes.path_map import NotePathMap, clean_relative_note_path
-from .notes.retrieval import Mode
+from .notes.retrieval import (
+    DEFAULT_RERANK_BATCH_SIZE,
+    DEFAULT_RERANK_MODEL,
+    RERANK_BACKENDS,
+    Mode,
+    parse_rerank_batch_size,
+    resolve_rerank_backend,
+)
 from .okf import export_okf, validate_okf_bundle
 from .ontology.cli import app as concepts_app
 from .policies import PolicyName
@@ -221,6 +233,7 @@ def _notes_embedder(
         model=model,
         dimension=dimension,
         batch_size=batch_size,
+        **catalog_embedding_options(switch=CATALOG_EMBEDDER_NOTES_ENV),
     )
 
 
@@ -298,6 +311,15 @@ def notes_index(
     )
 
 
+def _parse_rerank_batch_size(value: object) -> int:
+    """Strictly parse CLI ``--rerank-batch-size`` as an integer within [1, 32]."""
+
+    try:
+        return parse_rerank_batch_size(value)
+    except ValueError as exc:
+        raise typer.BadParameter(str(exc), param_hint="'--rerank-batch-size'") from exc
+
+
 @notes_app.command("search")
 def notes_search(
     query: Annotated[str, typer.Argument()],
@@ -319,7 +341,26 @@ def notes_search(
     rerank_endpoint: Annotated[
         str | None, typer.Option("--rerank-endpoint", help="llama.cpp /v1/rerank URL")
     ] = None,
-    rerank_model: Annotated[str, typer.Option("--rerank-model")] = "reranker",
+    rerank_model: Annotated[str, typer.Option("--rerank-model")] = DEFAULT_RERANK_MODEL,
+    rerank_backend: Annotated[
+        str | None,
+        typer.Option(
+            "--rerank-backend",
+            help="llama.cpp (Jina/QMD wire format, /v1/rerank; default) or tei",
+        ),
+    ] = None,
+    rerank_format: Annotated[
+        str | None,
+        typer.Option("--rerank-format", help="older wire-format switch: jina or tei"),
+    ] = None,
+    rerank_batch_size: Annotated[
+        int,
+        typer.Option(
+            "--rerank-batch-size",
+            parser=_parse_rerank_batch_size,
+            metavar="INTEGER",
+        ),
+    ] = DEFAULT_RERANK_BATCH_SIZE,
     rerank_candidates: Annotated[int, typer.Option("--rerank-candidates")] = 0,
     rerank_timeout: Annotated[float, typer.Option("--rerank-timeout")] = 60.0,
     meta: Annotated[
@@ -352,6 +393,16 @@ def notes_search(
     FTS, with ``semantic_query_withheld`` in ``errors``.
     """
 
+    if rerank_backend is not None and rerank_backend not in RERANK_BACKENDS:
+        raise typer.BadParameter("must be llama.cpp or tei", param_hint="'--rerank-backend'")
+    rerank_batch_size = _parse_rerank_batch_size(rerank_batch_size)
+    if rerank_endpoint:
+        try:
+            resolve_rerank_backend(rerank_backend, rerank_format)
+        except ValueError as exc:
+            raise typer.BadParameter(
+                str(exc), param_hint="'--rerank-backend' / '--rerank-format'"
+            ) from exc
     index = NotesIndex(
         db,
         embedder=_notes_embedder(endpoint, model, dimension, 16),
@@ -363,6 +414,10 @@ def notes_search(
             rerank_endpoint,
             model=rerank_model,
             timeout=rerank_timeout,
+            api_format=rerank_format,  # type: ignore[arg-type]
+            batch_size=rerank_batch_size,
+            backend=rerank_backend,  # type: ignore[arg-type]
+            allow_remote=True if allow_remote else None,
         )
     retriever = NotesRetriever(
         index,
@@ -386,36 +441,45 @@ def notes_search(
         if not key:
             raise typer.BadParameter("--meta key must not be empty")
         metadata[key] = value
-    result = retriever.search(
-        query,
-        limit=limit,
-        path_prefix=path_prefix,
-        tags=tag or (),
-        course=course,
-        metadata=metadata or None,
-        since=since,
-        until=until,
-        task_id=task_id,
-        tenant=tenant,
-        source=source,
-    )
-    typer.echo(
-        json.dumps(
-            {
-                "mode": result.mode_used,
-                "degraded": result.degraded,
-                "rewrites": result.rewrites,
-                "errors": result.errors,
-                "trace_id": result.trace_id,
-                "task_id": result.task_id,
-                "abstained": result.abstained,
-                "abstain_reason": result.abstain_reason,
-                "results": [hit.as_dict() for hit in result.hits],
-            },
-            ensure_ascii=False,
-            indent=2,
+    try:
+        result = retriever.search(
+            query,
+            limit=limit,
+            path_prefix=path_prefix,
+            tags=tag or (),
+            course=course,
+            metadata=metadata or None,
+            since=since,
+            until=until,
+            task_id=task_id,
+            tenant=tenant,
+            source=source,
         )
-    )
+    except EmbedderMismatchError:
+        payload = {
+            "mode": mode,
+            "degraded": True,
+            "rewrites": [],
+            "errors": ["embedder_mismatch"],
+            "trace_id": "",
+            "task_id": task_id,
+            "abstained": False,
+            "abstain_reason": "",
+            "results": [],
+        }
+    else:
+        payload = {
+            "mode": result.mode_used,
+            "degraded": result.degraded,
+            "rewrites": result.rewrites,
+            "errors": result.errors,
+            "trace_id": result.trace_id,
+            "task_id": result.task_id,
+            "abstained": result.abstained,
+            "abstain_reason": result.abstain_reason,
+            "results": [hit.as_dict() for hit in result.hits],
+        }
+    typer.echo(json.dumps(payload, ensure_ascii=False, indent=2))
 
 
 @notes_app.command("serve")
@@ -722,7 +786,12 @@ def notes_related_build(
     count = index.rebuild_notes(notes_db)
     semantic = 0
     if endpoint:
-        embedder = HttpEmbeddingProvider(endpoint, model=model, dimension=dimension)
+        embedder = HttpEmbeddingProvider(
+            endpoint,
+            model=model,
+            dimension=dimension,
+            **catalog_embedding_options(switch="MEMFW_CATALOG_EMBEDDER_RELATED"),
+        )
         admit = _semantic_admit(embedder, allow_remote, notes_db=notes_db)
         semantic = index.build_semantic(embedder, admit=admit, allow_remote=admit is None)
     typer.echo(
@@ -1491,7 +1560,12 @@ def memory_related_build(
     count = index.rebuild_memory(repository)
     semantic = 0
     if endpoint:
-        embedder = HttpEmbeddingProvider(endpoint, model=model, dimension=dimension)
+        embedder = HttpEmbeddingProvider(
+            endpoint,
+            model=model,
+            dimension=dimension,
+            **catalog_embedding_options(switch="MEMFW_CATALOG_EMBEDDER_RELATED"),
+        )
         admit = _semantic_admit(embedder, allow_remote, repository=repository)
         semantic = index.build_semantic(embedder, admit=admit, allow_remote=admit is None)
     typer.echo(
@@ -3961,6 +4035,7 @@ def _cli_runtime(root: Path) -> tuple[Repository, Any, str | None]:
         record_access=False,
         clearance=settings.clearance,
         embedding_allow_remote=settings.embedding_allow_remote,
+        fts_term_fallback=settings.fts_term_fallback,
     )
     return repository, runtime, (settings.app or None)
 
@@ -4022,8 +4097,8 @@ def search_command(
     from .ports.searchable import InvalidScopeError
 
     validated_scope = _validate_cli_scope(scope)
-    repository, runtime, caller_app = _cli_runtime(root)
     try:
+        repository, runtime, caller_app = _cli_runtime(root)
         payload = runtime.search(
             query,
             limit,
@@ -4073,8 +4148,8 @@ def recall_command(
     from .ports.searchable import InvalidScopeError
 
     validated_scope = _validate_cli_scope(scope)
-    repository, runtime, caller_app = _cli_runtime(root)
     try:
+        repository, runtime, caller_app = _cli_runtime(root)
         payload = runtime.recall_query(
             query,
             limit=limit,
