@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from _cases import LOCAL_OR_UNKNOWN_TENANT_EMPTY, NOT_PUBLIC_TENANT_EMPTY
 from privacy_probe_support import obsidian_ids, okf_ids
+from privacy_probe_support import vault as vault
 
 
 def test_obsidian_public_clearance_keeps_public(vault, tmp_path):

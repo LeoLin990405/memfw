@@ -13,7 +13,9 @@ from _cases import (
     LOCAL_OR_UNKNOWN_TENANT_EMPTY,
     RESOLVE_PRIVACY_EXPECTED,
 )
+from privacy_probe_support import meta_resolve as meta_resolve
 from privacy_probe_support import resolve_payload
+from privacy_probe_support import vault as vault
 
 
 def _documents(payload):

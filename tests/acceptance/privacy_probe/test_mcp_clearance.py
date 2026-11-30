@@ -12,6 +12,7 @@ from _cases import (
     NOT_PUBLIC_TENANT_EMPTY,
 )
 from privacy_probe_support import mcp_search_ids
+from privacy_probe_support import vault as vault
 
 
 def test_mcp_public_clearance_returns_only_public(vault):

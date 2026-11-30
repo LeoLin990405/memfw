@@ -14,6 +14,7 @@ import json
 from _cases import CASES
 from memfw_catalog_contract import AdmissionProfile, admit
 from privacy_probe_support import json_line, run_cli
+from privacy_probe_support import vault as vault
 
 
 def test_catalog_export_rows_keep_contract_strictness(vault, tmp_path):
