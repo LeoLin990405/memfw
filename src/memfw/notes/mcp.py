@@ -60,7 +60,7 @@ from .retrieval import (
     query_coverage,
 )
 
-SERVER_INFO = {"name": "memfw-notes", "version": "0.7.0"}
+SERVER_INFO = {"name": "memfw-notes", "version": "0.8.0"}
 CLEARANCE_ENV = "MEMFW_NOTES_CLEARANCE"
 PROTOCOL = "2024-11-05"
 
