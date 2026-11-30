@@ -44,7 +44,8 @@ import socket
 import socketserver
 import threading
 import urllib.request
-from typing import Any, Callable
+from collections.abc import Callable
+from typing import Any
 
 import pytest
 from conftest import cli_text, require_attr, require_module, run_cli
@@ -117,8 +118,14 @@ def _gap_loopback_only(monkeypatch: pytest.MonkeyPatch) -> Any:
     monkeypatch.setattr(socket, "getaddrinfo", getaddrinfo)
     monkeypatch.setenv("no_proxy", "*")
     monkeypatch.setenv("NO_PROXY", "*")
-    for name in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy",
-                 "ALL_PROXY", "all_proxy"):
+    for name in (
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "http_proxy",
+        "https_proxy",
+        "ALL_PROXY",
+        "all_proxy",
+    ):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.delenv("MEMFW_EMBEDDING_ALLOW_REMOTE", raising=False)
     monkeypatch.delenv("MEMFW_FORCE_FALLBACK", raising=False)
@@ -170,7 +177,8 @@ class ScriptServer:
 
         self._server = Server(("127.0.0.1", 0), Handler)
         self._thread = threading.Thread(
-            target=self._server.serve_forever, kwargs={"poll_interval": 0.05},
+            target=self._server.serve_forever,
+            kwargs={"poll_interval": 0.05},
             daemon=True,
         )
         self._thread.start()
@@ -186,7 +194,7 @@ class ScriptServer:
         self._server.server_close()
         self._thread.join(timeout=5)
 
-    def __enter__(self) -> "ScriptServer":
+    def __enter__(self) -> ScriptServer:
         return self
 
     def __exit__(self, *exc: Any) -> None:
@@ -228,8 +236,12 @@ class ScriptServer:
             self.requests.append(body)
         step = self._next_step(body)
         with self._lock:
-            self.sent.append({k: (v.decode("utf-8", "replace") if isinstance(v, bytes) else v)
-                              for k, v in step.items()})
+            self.sent.append(
+                {
+                    k: (v.decode("utf-8", "replace") if isinstance(v, bytes) else v)
+                    for k, v in step.items()
+                }
+            )
         kind = step["kind"]
         try:
             if kind == "respond":
@@ -325,7 +337,10 @@ def auto_reverse(backend: str) -> Callable[[Any], Step]:
 def rerank_api() -> Any:
     return require_module(
         "memfw.retrieval.rerank",
-        why="契约 rerank-http-v1.md §7（L139-L152）要求 HTTP rerank 适配器 HttpReranker 与公开管道 rerank_for_tier",
+        why=(
+            "契约 rerank-http-v1.md §7（L139-L152）要求 HTTP rerank 适配器 "
+            "HttpReranker 与公开管道 rerank_for_tier"
+        ),
     )
 
 
@@ -337,7 +352,10 @@ def make_reranker(api: Any, endpoint: str, backend: str, **kwargs: Any) -> Any:
     try:
         return cls(endpoint, backend=backend, **kwargs)
     except TypeError as exc:
-        pytest.fail(f"HttpReranker 不接受 backend=/{sorted(kwargs)}（契约 L11-L12 要求 backend 配置）：{exc}")
+        pytest.fail(
+            f"HttpReranker 不接受 backend=/{sorted(kwargs)}（契约 L11-L12 要求 backend 配置）："
+            f"{exc}"
+        )
 
 
 def pipeline(api: Any, query: Any, candidates: Any, reranker: Any) -> Any:
@@ -353,20 +371,26 @@ def ids(items: Any) -> list[Any]:
     return [item["id"] for item in items]
 
 
-def run_logged(api: Any, caplog: pytest.LogCaptureFixture, query: Any, candidates: Any,
-               reranker: Any) -> Any:
+def run_logged(
+    api: Any, caplog: pytest.LogCaptureFixture, query: Any, candidates: Any, reranker: Any
+) -> Any:
     caplog.clear()
     with caplog.at_level(logging.DEBUG):
         try:
             return pipeline(api, query, candidates, reranker)
         except Exception as exc:  # the boundary must not raise (L111, v1 L14)
-            pytest.fail(f"公开边界 rerank_for_tier 抛出了 {type(exc).__name__}（契约 L111 / v1 L14 不允许）")
+            pytest.fail(
+                f"公开边界 rerank_for_tier 抛出了 {type(exc).__name__}（契约 L111 / v1 L14 不允许）"
+            )
 
 
 def check_logs(caplog: pytest.LogCaptureFixture, expected: str | None, context: str) -> None:
     """L131-L133: WARNING+ memfw records are exactly the expected code; nothing leaks."""
-    loud = [r.getMessage() for r in caplog.records
-            if r.name.startswith("memfw") and r.levelno >= logging.WARNING]
+    loud = [
+        r.getMessage()
+        for r in caplog.records
+        if r.name.startswith("memfw") and r.levelno >= logging.WARNING
+    ]
     if expected is not None:
         assert loud and set(loud) == {expected}, (
             f"期望日志短码恰好为 {{{expected!r}}}，实际 WARNING+ 记录为 {loud!r}{context}"
@@ -391,14 +415,24 @@ def check_fallback(result: Any, candidates: list[dict[str, Any]], context: str) 
         f"回退结果长度不对：{len(result) if hasattr(result, '__len__') else result!r}{context}"
     )
     assert ids(result) == ids(candidates), f"没有回整个原顺序：{ids(result)}{context}"
-    assert all(a is b for a, b in zip(result, candidates)), f"回退结果不是原对象{context}"
+    assert all(a is b for a, b in zip(result, candidates, strict=False)), (
+        f"回退结果不是原对象{context}"
+    )
     assert RESP_MARK not in json.dumps(result, ensure_ascii=False, default=str), (
         f"返回字段混入了服务响应内容{context}"
     )
 
 
-def assert_code(api: Any, caplog: pytest.LogCaptureFixture, server: ScriptServer,
-                backend: str, expected: str, *, count: int = 3, **kwargs: Any) -> None:
+def assert_code(
+    api: Any,
+    caplog: pytest.LogCaptureFixture,
+    server: ScriptServer,
+    backend: str,
+    expected: str,
+    *,
+    count: int = 3,
+    **kwargs: Any,
+) -> None:
     candidates = make_candidates(count)
     reranker = make_reranker(api, server.url, backend, **kwargs)
     result = run_logged(api, caplog, f"query {QUERY_MARK}", candidates, reranker)
@@ -429,8 +463,9 @@ def test_control_explicit_backend_valid_answer_reorders_and_logs_nothing(
         assert set(body) == want, f"backend={backend} 的请求体字段不对{server.dump()}"
         assert ids(result) == ["c1", "c2", "c0"], f"有效响应没有改变顺序{server.dump()}"
         check_logs(caplog, None, server.dump())
-        assert not [r for r in caplog.records if r.levelno >= logging.WARNING
-                    and r.name.startswith("memfw")], f"成功时也记了失败短码{server.dump()}"
+        assert not [
+            r for r in caplog.records if r.levelno >= logging.WARNING and r.name.startswith("memfw")
+        ], f"成功时也记了失败短码{server.dump()}"
 
 
 # ---------------------------------------------------------------------------
@@ -457,8 +492,9 @@ def test_library_rejects_an_illegal_batch_size_at_construction(backend: str, val
         pytest.fail("HttpReranker 没有 backend 参数（契约 L11-L12）")
     with ScriptServer([auto_reverse(backend)]) as server:
         try:
-            reranker = cls(server.url, model="M", backend=backend, timeout=5.0, retries=0,
-                           batch_size=value)
+            reranker = cls(
+                server.url, model="M", backend=backend, timeout=5.0, retries=0, batch_size=value
+            )
         except Exception:
             assert server.requests == [], f"拒绝前已经发了请求{server.dump()}"
             return
@@ -475,7 +511,10 @@ def test_library_rejects_an_illegal_batch_size_at_construction(backend: str, val
 
 @pytest.mark.parametrize("value", BAD_BATCH_SIZES, ids=repr)
 def test_notes_provider_rejects_an_illegal_batch_size_at_construction(value: Any) -> None:
-    """L123 (and L11: the CLI / notes layer share the defaults): same rule on HttpRerankerProvider."""
+    (
+        """L123 (and L11: the CLI / notes layer share the defaults): same rule on """
+        """HttpRerankerProvider."""
+    )
     module = require_module("memfw.notes.retrieval", why="CLI notes search 用的公开 provider")
     cls = require_attr(module, "HttpRerankerProvider", why="notes 层 HTTP rerank provider")
     if "backend" not in inspect.signature(cls.__init__).parameters:
@@ -497,9 +536,13 @@ def test_missing_batch_size_key_defaults_to_twenty(backend: str) -> None:
         sizes = [len(body.get(field, [])) for body in server.requests]
         assert sizes == [20, 5], f"默认批大小不是 20：{sizes}{server.dump()}"
         # local scores: batch0 c0..c19 -> 0..19, batch1 c20..c24 -> 0..4 (global sort)
-        assert ids(result)[:3] == ["c19", "c18", "c17"], f"两批成功后没有全局排序：{ids(result)[:6]}{server.dump()}"
+        assert ids(result)[:3] == ["c19", "c18", "c17"], (
+            f"两批成功后没有全局排序：{ids(result)[:6]}{server.dump()}"
+        )
         # equal scores across batches keep the whole-input order (L116, L127): c4 then c24
-        assert ids(result)[15:17] == ["c4", "c24"], f"跨批同分没有保原序：{ids(result)}{server.dump()}"
+        assert ids(result)[15:17] == ["c4", "c24"], (
+            f"跨批同分没有保原序：{ids(result)}{server.dump()}"
+        )
 
 
 @pytest.mark.parametrize("backend", BACKENDS)
@@ -541,30 +584,55 @@ def invalid_bodies(backend: str) -> list[tuple[str, str]]:
     r = lambda idx, sc: row(backend, idx, sc)  # noqa: E731
     cases: list[tuple[str, str]] = []
     # L96: score not a finite JSON number
-    for name, lit in [("null", "null"), ("empty_string", '""'), ("string_number", '"0.5"'),
-                      ("true", "true"), ("false", "false"), ("list", "[0.5]"),
-                      ("object", '{"v":0.5}'), ("overflow_1e400", "1e400"),
-                      ("neg_overflow", "-1e400")]:
+    for name, lit in [
+        ("null", "null"),
+        ("empty_string", '""'),
+        ("string_number", '"0.5"'),
+        ("true", "true"),
+        ("false", "false"),
+        ("list", "[0.5]"),
+        ("object", '{"v":0.5}'),
+        ("overflow_1e400", "1e400"),
+        ("neg_overflow", "-1e400"),
+    ]:
         cases.append((f"score_{name}", rows_text(backend, _three(backend, {0: r("0", lit)}))))
     cases.append(("score_key_missing", rows_text(backend, _three(backend, {0: r("0", None)}))))
     other = "score" if backend == "llama.cpp" else "relevance_score"
-    cases.append(("score_under_the_other_formats_key",
-                  rows_text(backend, ['{"index":%d,"%s":0.5}' % (i, other) for i in range(3)])))
+    cases.append(
+        (
+            "score_under_the_other_formats_key",
+            rows_text(backend, [f'{{"index":{i},"{other}":0.5}}' for i in range(3)]),
+        )
+    )
     # L94: index not an integer in range (bool is not an integer)
-    for name, lit in [("null", "null"), ("string", '"0"'), ("float_1_0", "1.0"),
-                      ("float_0_5", "0.5"), ("true", "true"), ("false", "false"),
-                      ("negative", "-1"), ("equal_n", "3"), ("list", "[0]")]:
+    for name, lit in [
+        ("null", "null"),
+        ("string", '"0"'),
+        ("float_1_0", "1.0"),
+        ("float_0_5", "0.5"),
+        ("true", "true"),
+        ("false", "false"),
+        ("negative", "-1"),
+        ("equal_n", "3"),
+        ("list", "[0]"),
+    ]:
         slot = 1 if name in {"float_1_0", "true"} else 0
         cases.append((f"index_{name}", rows_text(backend, _three(backend, {slot: r(lit, "0.5")}))))
     cases.append(("index_key_missing", rows_text(backend, _three(backend, {0: r(None, "0.9")}))))
     # L95, L97: exactly once, count equal
-    cases.append(("duplicate_index", rows_text(backend, [r("0", "0.9"), r("0", "0.8"), r("1", "0.1")])))
+    cases.append(
+        ("duplicate_index", rows_text(backend, [r("0", "0.9"), r("0", "0.8"), r("1", "0.1")]))
+    )
     cases.append(("missing_index", rows_text(backend, [r("0", "0.9"), r("1", "0.1")])))
     cases.append(("extra_duplicate_row", rows_text(backend, _three(backend) + [r("2", "0.3")])))
     cases.append(("empty_rows", rows_text(backend, [])))
     # L93: rows must be objects
-    for name, lit in [("null", "null"), ("string", f'"{RESP_MARK}"'), ("number", "1"),
-                      ("list", "[0,0.9]")]:
+    for name, lit in [
+        ("null", "null"),
+        ("string", f'"{RESP_MARK}"'),
+        ("number", "1"),
+        ("list", "[0,0.9]"),
+    ]:
         cases.append((f"row_{name}", rows_text(backend, _three(backend, {2: lit}))))
     # L93: top level shape
     valid_rows = ",".join(_three(backend))
@@ -617,15 +685,19 @@ def test_each_section_3_1_trigger_is_exactly_reranker_invalid(
 def test_non_standard_json_literal_scores_are_exactly_reranker_invalid(
     backend: str, literal: str, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """L98 (§3.1 item 5): a bare ``NaN`` / ``Infinity`` / ``-Infinity`` literal is a non-finite score.
+    (
+        """L98 (§3.1 item 5): a bare ``NaN`` / ``Infinity`` / ``-Infinity`` literal is a """
+        """non-finite score.
 
     Leo 2026-11-25 MX18-5 #3 closed the former gap (L96 vs L103): a token the
     JSON parser accepts is filed as a non-finite score -> **only**
     ``reranker_invalid``, never ``reranker_error``.  Whole original order, the
     same objects, no leak.
     """
+    )
     # contracts/rerank-http-v1.md §3.1 item 5, L98 (Leo 2026-11-25 MX18-5 #3):
-    # 「JSON 解析器接受的裸 NaN/Infinity/-Infinity 记号按非有限分数处理，记 reranker_invalid，不记 reranker_error」
+    # 「JSON 解析器接受的裸 NaN/Infinity/-Infinity 记号按非有限分数处理，
+    # 记 reranker_invalid，不记 reranker_error」
     # before: exactly one code from {invalid, error}; after: code set == {reranker_invalid}.
     api = rerank_api()
     body = rows_text(backend, _three(backend, {0: row(backend, "0", literal)}))
@@ -654,13 +726,22 @@ def error_steps(backend: str) -> list[tuple[str, Step]]:
         ("status_204_no_body", respond(b"", 204)),
         # L103 read timeout (accepts, never answers) and mid-body stall
         ("read_timeout_no_answer", {"kind": "hang"}),
-        ("read_timeout_mid_body", {"kind": "partial", "declared": 400,
-                                   "bytes": b'{"results":[', "then": "hang"}),
+        (
+            "read_timeout_mid_body",
+            {"kind": "partial", "declared": 400, "bytes": b'{"results":[', "then": "hang"},
+        ),
         # L103 HTTP protocol exceptions
         ("closed_without_response", {"kind": "close"}),
         ("garbage_status_line", {"kind": "raw", "bytes": f"NOT-HTTP {RESP_MARK}\r\n\r\n".encode()}),
-        ("truncated_body", {"kind": "partial", "declared": 400,
-                            "bytes": b'{"results":[{"index":0', "then": "close"}),
+        (
+            "truncated_body",
+            {
+                "kind": "partial",
+                "declared": 400,
+                "bytes": b'{"results":[{"index":0',
+                "then": "close",
+            },
+        ),
         # L103 JSON syntax / decode errors
         ("json_syntax_error", respond('{"results": [ ' + RESP_MARK)),
         ("empty_body_200", respond(b"")),
@@ -706,8 +787,9 @@ def test_connection_refused_is_exactly_reranker_error(
     port = probe.getsockname()[1]
     probe.close()
     candidates = make_candidates(3)
-    reranker = make_reranker(api, f"http://127.0.0.1:{port}/v1/rerank", backend,
-                             timeout=FAST_TIMEOUT)
+    reranker = make_reranker(
+        api, f"http://127.0.0.1:{port}/v1/rerank", backend, timeout=FAST_TIMEOUT
+    )
     result = run_logged(api, caplog, f"q {QUERY_MARK}", candidates, reranker)
     check_fallback(result, candidates, f" (port {port})")
     check_logs(caplog, ERROR, f" (port {port})")
@@ -756,13 +838,19 @@ def test_control_all_batches_valid_are_sorted_globally_with_local_indices(
     [0.9, 0.1], batch2 [0.5]; global order c2, c1, c4, c0, c3.
     """
     api = rerank_api()
-    steps = [respond(scored(backend, [0.2, 0.8])), respond(scored(backend, [0.9, 0.1])),
-             respond(scored(backend, [0.5]))]
+    steps = [
+        respond(scored(backend, [0.2, 0.8])),
+        respond(scored(backend, [0.9, 0.1])),
+        respond(scored(backend, [0.5])),
+    ]
     with ScriptServer(steps) as server:
         candidates = make_candidates(5)
-        result = run_logged(api, caplog, "q", candidates,
-                            make_reranker(api, server.url, backend, batch_size=2))
-        assert ids(result) == ["c2", "c1", "c4", "c0", "c3"], f"跨批全局排序不对：{ids(result)}{server.dump()}"
+        result = run_logged(
+            api, caplog, "q", candidates, make_reranker(api, server.url, backend, batch_size=2)
+        )
+        assert ids(result) == ["c2", "c1", "c4", "c0", "c3"], (
+            f"跨批全局排序不对：{ids(result)}{server.dump()}"
+        )
         field = "texts" if backend == "tei" else "documents"
         assert [len(b.get(field, [])) for b in server.requests] == [2, 2, 1], server.dump()
         check_logs(caplog, None, server.dump())
@@ -788,8 +876,9 @@ def test_a_timeout_in_a_later_batch_discards_the_earlier_batches(
     api = rerank_api()
     steps = [respond(scored(backend, [0.1, 0.9])), {"kind": "hang"}]
     with ScriptServer(steps) as server:
-        assert_code(api, caplog, server, backend, ERROR, count=4, batch_size=2,
-                    timeout=FAST_TIMEOUT)
+        assert_code(
+            api, caplog, server, backend, ERROR, count=4, batch_size=2, timeout=FAST_TIMEOUT
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -812,7 +901,9 @@ def test_odd_queries_never_escape_the_public_boundary(
     with ScriptServer([auto_reverse(backend)]) as server:
         candidates = make_candidates(3)
         result = run_logged(api, caplog, query, candidates, make_reranker(api, server.url, backend))
-        assert sorted(map(id, result)) == sorted(map(id, candidates)), f"候选对象被增删或替换{server.dump()}"
+        assert sorted(map(id, result)) == sorted(map(id, candidates)), (
+            f"候选对象被增删或替换{server.dump()}"
+        )
         check_logs(caplog, None, server.dump())
 
 
@@ -821,12 +912,15 @@ def test_odd_queries_never_escape_the_public_boundary(
 def test_odd_candidate_text_never_escapes_the_public_boundary(
     backend: str, text: Any, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """Contract gap: L33 puts the candidate text into the request but does not fix a non string text.
+    (
+        """Contract gap: L33 puts the candidate text into the request but does not fix a """
+        """non string text.
 
     Asserted only: no raise at the boundary (v1 L14, L111), the same objects
     in some order (L117-L118), only fixed short codes in the log, and the
     candidate id is never sent in place of a text (L33).
     """
+    )
     api = rerank_api()
     with ScriptServer([auto_reverse(backend)]) as server:
         candidates = make_candidates(3)
@@ -835,7 +929,9 @@ def test_odd_candidate_text_never_escapes_the_public_boundary(
         else:
             candidates[1]["text"] = text
         result = run_logged(api, caplog, "q", candidates, make_reranker(api, server.url, backend))
-        assert sorted(map(id, result)) == sorted(map(id, candidates)), f"候选对象被增删或替换{server.dump()}"
+        assert sorted(map(id, result)) == sorted(map(id, candidates)), (
+            f"候选对象被增删或替换{server.dump()}"
+        )
         check_logs(caplog, None, server.dump())
         for body in server.requests:
             sent = body.get("documents") or body.get("texts") or []
@@ -848,8 +944,16 @@ def test_odd_candidate_text_never_escapes_the_public_boundary(
 
 
 def _cli_env() -> dict[str, str]:
-    return {"no_proxy": "*", "NO_PROXY": "*", "HTTP_PROXY": "", "HTTPS_PROXY": "",
-            "http_proxy": "", "https_proxy": "", "ALL_PROXY": "", "all_proxy": ""}
+    return {
+        "no_proxy": "*",
+        "NO_PROXY": "*",
+        "HTTP_PROXY": "",
+        "HTTPS_PROXY": "",
+        "http_proxy": "",
+        "https_proxy": "",
+        "ALL_PROXY": "",
+        "all_proxy": "",
+    }
 
 
 def _cli_index(tmp_path: Any, count: int) -> Any:
@@ -865,9 +969,20 @@ def _cli_index(tmp_path: Any, count: int) -> Any:
 
 def _cli_search(db: Any, extra: list[str], limit: int) -> Any:
     return run_cli(
-        ["notes", "search", "gapprobe", "--db", str(db), "--mode", "fts",
-         "--limit", str(limit), *extra],
-        env=_cli_env(), timeout=60,
+        [
+            "notes",
+            "search",
+            "gapprobe",
+            "--db",
+            str(db),
+            "--mode",
+            "fts",
+            "--limit",
+            str(limit),
+            *extra,
+        ],
+        env=_cli_env(),
+        timeout=60,
     )
 
 
@@ -887,27 +1002,47 @@ def test_cli_rejects_an_illegal_batch_size_without_a_request(tmp_path: Any, valu
     # control: the same command with a legal value must run, otherwise a
     # non-zero exit below could come from an unknown option, not from L123.
     with ScriptServer([auto_reverse("llama.cpp")]) as control:
-        ok = _cli_search(db, ["--rerank-endpoint", control.url, *base, "--rerank-batch-size", "20"], 3)
+        ok = _cli_search(
+            db, ["--rerank-endpoint", control.url, *base, "--rerank-batch-size", "20"], 3
+        )
         assert ok.returncode == 0 and control.requests, (
             f"对照组（--rerank-batch-size 20）没有正常运行：{cli_text(ok)}{control.dump()}"
         )
     with ScriptServer([auto_reverse("llama.cpp")]) as server:
-        proc = _cli_search(db, ["--rerank-endpoint", server.url, *base,
-                                "--rerank-batch-size", value], 3)
-        assert proc.returncode != 0, f"--rerank-batch-size {value!r} 被接受了（L123）{server.dump()}"
+        proc = _cli_search(
+            db, ["--rerank-endpoint", server.url, *base, "--rerank-batch-size", value], 3
+        )
+        assert proc.returncode != 0, (
+            f"--rerank-batch-size {value!r} 被接受了（L123）{server.dump()}"
+        )
         assert server.requests == [], f"拒绝前已经发了请求{server.dump()}"
 
 
 @pytest.mark.parametrize("backend", BACKENDS)
-@pytest.mark.parametrize(("extra", "expected"), [([], [20, 5]), (["--rerank-batch-size", "7"], [7, 7, 7, 4])])
+@pytest.mark.parametrize(
+    ("extra", "expected"), [([], [20, 5]), (["--rerank-batch-size", "7"], [7, 7, 7, 4])]
+)
 def test_cli_batch_size_default_and_explicit(
     tmp_path: Any, backend: str, extra: list[str], expected: list[int]
 ) -> None:
     """L123-L125: the CLI default is 20 (option absent) and an explicit value cuts the batches."""
     db = _cli_index(tmp_path, 25)
     with ScriptServer([auto_reverse(backend)]) as server:
-        proc = _cli_search(db, ["--rerank-endpoint", server.url, "--rerank-backend", backend,
-                                "--rerank-candidates", "25", "--rerank-timeout", "5", *extra], 25)
+        proc = _cli_search(
+            db,
+            [
+                "--rerank-endpoint",
+                server.url,
+                "--rerank-backend",
+                backend,
+                "--rerank-candidates",
+                "25",
+                "--rerank-timeout",
+                "5",
+                *extra,
+            ],
+            25,
+        )
         assert proc.returncode == 0, cli_text(proc)
         field = "texts" if backend == "tei" else "documents"
         sizes = [len(b.get(field, [])) for b in server.requests]
@@ -916,7 +1051,9 @@ def test_cli_batch_size_default_and_explicit(
 
 @pytest.mark.parametrize("backend", BACKENDS)
 @pytest.mark.parametrize("kind", ["control", INVALID, ERROR])
-def test_cli_errors_field_carries_only_the_fixed_code(tmp_path: Any, backend: str, kind: str) -> None:
+def test_cli_errors_field_carries_only_the_fixed_code(
+    tmp_path: Any, backend: str, kind: str
+) -> None:
     """L99, L103, L131-L133 through the CLI: original order, ``errors`` == [code], no leak.
 
     The control (valid reversing answer) proves the backend is wired: order
@@ -928,8 +1065,20 @@ def test_cli_errors_field_carries_only_the_fixed_code(tmp_path: Any, backend: st
     plain_paths, _ = _paths(plain)
     step = auto_reverse(backend) if kind == "control" else failing_step(kind, backend)
     with ScriptServer([step]) as server:
-        proc = _cli_search(db, ["--rerank-endpoint", server.url, "--rerank-backend", backend,
-                                "--rerank-candidates", "3", "--rerank-timeout", "1"], 3)
+        proc = _cli_search(
+            db,
+            [
+                "--rerank-endpoint",
+                server.url,
+                "--rerank-backend",
+                backend,
+                "--rerank-candidates",
+                "3",
+                "--rerank-timeout",
+                "1",
+            ],
+            3,
+        )
         assert proc.returncode == 0, cli_text(proc)
         paths, errors = _paths(proc)
         out = (proc.stdout + proc.stderr).decode("utf-8", "replace")

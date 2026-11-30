@@ -48,8 +48,9 @@ import os
 import subprocess
 import sys
 import unicodedata
+from collections.abc import Callable
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 
 import pytest
 from conftest import require_attr, require_module
@@ -90,9 +91,7 @@ REFUSALS: tuple[type[BaseException], ...] = (TypeError, ValueError)
 
 def formula(model: str, version: str, dimension: Any, q: str, d: str) -> str:
     """embedder-fingerprint-v1.md:8-10 / catalog-v1.md:210-211, computed here."""
-    return hashlib.sha256(
-        f"{model}|{version}|{dimension}|{q}|{d}".encode("utf-8")
-    ).hexdigest()
+    return hashlib.sha256(f"{model}|{version}|{dimension}|{q}|{d}".encode()).hexdigest()
 
 
 GOOD_FP = formula(MODEL, "", DIM, "", "")
@@ -121,7 +120,8 @@ def _contract_check() -> Callable[[Any, Any], Any]:
         why="catalog-v1.md:212 / embedder-fingerprint-v1.md:3-4 要求 check_embedder",
     )
     return require_attr(
-        package, "check_embedder",
+        package,
+        "check_embedder",
         why="catalog-v1.md:212-213 规定 check_embedder(query, collection)",
     )
 
@@ -132,7 +132,8 @@ def _contract_fingerprint() -> Callable[..., Any]:
         why="embedder-fingerprint-v1.md:8-10 说契约包是唯一实现",
     )
     return require_attr(
-        package, "embedder_fingerprint",
+        package,
+        "embedder_fingerprint",
         why="embedder-fingerprint-v1.md:8-10 / catalog-v1.md:210",
     )
 
@@ -260,7 +261,7 @@ def test_embedder_fingerprint_hashes_edge_strings_literally(
     ],
 )
 def test_embedder_fingerprint_non_string_fields_refuse_or_stay_64_hex(
-    kwargs: dict[str, Any]
+    kwargs: dict[str, Any],
 ) -> None:
     """Weak property only: no contract defines non-string fields.
 
@@ -270,18 +271,28 @@ def test_embedder_fingerprint_non_string_fields_refuse_or_stay_64_hex(
     """
     fingerprint = _contract_fingerprint()
     args: dict[str, Any] = {
-        "model": MODEL, "version": "", "dimension": DIM, "query_instr": "", "doc_instr": "",
+        "model": MODEL,
+        "version": "",
+        "dimension": DIM,
+        "query_instr": "",
+        "doc_instr": "",
     }
     args.update(kwargs)
     try:
         value = fingerprint(
-            args["model"], args["version"], args["dimension"],
-            args["query_instr"], args["doc_instr"],
+            args["model"],
+            args["version"],
+            args["dimension"],
+            args["query_instr"],
+            args["doc_instr"],
         )
     except REFUSALS:
         return
-    assert isinstance(value, str) and len(value) == 64 and value == value.lower() and all(
-        c in "0123456789abcdef" for c in value
+    assert (
+        isinstance(value, str)
+        and len(value) == 64
+        and value == value.lower()
+        and all(c in "0123456789abcdef" for c in value)
     ), f"embedder_fingerprint(**{kwargs!r}) 返回了非 64 位小写十六进制：{value!r}"
 
 
@@ -293,9 +304,17 @@ def test_embedder_fingerprint_non_string_fields_refuse_or_stay_64_hex(
 def _init_vault(root: Path) -> Path:
     """A real vault made with the public ``memfw init`` (qdrant-recall-v1.md:62)."""
     proc = subprocess.run(
-        [sys.executable, "-W", "ignore", "-c",
-         "import sys; from memfw.cli import app; sys.exit(app())", "init", str(root)],
-        capture_output=True, text=True,
+        [
+            sys.executable,
+            "-W",
+            "ignore",
+            "-c",
+            "import sys; from memfw.cli import app; sys.exit(app())",
+            "init",
+            str(root),
+        ],
+        capture_output=True,
+        text=True,
     )
     if proc.returncode != 0:
         pytest.fail(f"`memfw init` 失败（退出码 {proc.returncode}）：{proc.stderr[-800:]}")
@@ -362,7 +381,9 @@ def _budget() -> Any:
 def _search(provider: Any, *, tenant: Any = "") -> tuple[str, Any]:
     """``("result", hits)`` or ``("raised", exception)``."""
     try:
-        hits = provider.search("synthetic query", limit=5, budget=_budget(), tenant=tenant, as_of=None)
+        hits = provider.search(
+            "synthetic query", limit=5, budget=_budget(), tenant=tenant, as_of=None
+        )
     except Exception as exc:  # noqa: BLE001 - classified by the caller
         return ("raised", exc)
     return ("result", hits)
@@ -454,7 +475,8 @@ def test_qdrant_mismatch_returns_zero_results_through_the_recall_kernel(
     channel = "code" in inspect.signature(unavailable.__init__).parameters
     allowed = {MISMATCH} if channel else {MISMATCH, "unavailable"}
     assert rows[0].reason in allowed, (
-        f"scope 原因码应当是 {sorted(allowed)}（ProviderUnavailable 有 code 通道={channel}）：{shown}"
+        f"scope 原因码应当是 {sorted(allowed)}（ProviderUnavailable 有 code 通道={channel}）："
+        f"{shown}"
     )
     assert embedder.calls == [], f"不一致时不许嵌入查询：{shown}"
 
@@ -463,15 +485,30 @@ def test_qdrant_mismatch_returns_zero_results_through_the_recall_kernel(
     ("env", "collection_fp", "label"),
     [
         pytest.param({}, OTHER_FP, "only the model differs", id="model"),
-        pytest.param({}, formula(MODEL, "", DIM + 1, "", ""), "only the dimension differs", id="dimension"),
+        pytest.param(
+            {}, formula(MODEL, "", DIM + 1, "", ""), "only the dimension differs", id="dimension"
+        ),
         pytest.param({VERSION_ENV: "v2"}, GOOD_FP, "only the model version differs", id="version"),
-        pytest.param({QUERY_INSTR_ENV: "query: "}, GOOD_FP, "only the query instruction differs", id="query-instr"),
-        pytest.param({DOC_INSTR_ENV: "passage: "}, GOOD_FP, "only the document instruction differs", id="doc-instr"),
+        pytest.param(
+            {QUERY_INSTR_ENV: "query: "},
+            GOOD_FP,
+            "only the query instruction differs",
+            id="query-instr",
+        ),
+        pytest.param(
+            {DOC_INSTR_ENV: "passage: "},
+            GOOD_FP,
+            "only the document instruction differs",
+            id="doc-instr",
+        ),
     ],
 )
 def test_qdrant_single_field_mismatch_fails_closed_before_embedding(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-    env: dict[str, str], collection_fp: str, label: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    env: dict[str, str],
+    collection_fp: str,
+    label: str,
 ) -> None:
     """embedder-fingerprint-v1.md:24-29, :36-40, :54-56.
 
@@ -494,14 +531,22 @@ def test_qdrant_single_field_mismatch_fails_closed_before_embedding(
         pytest.param({}, GOOD_FP, id="all-unset"),
         pytest.param({VERSION_ENV: ""}, GOOD_FP, id="version-empty-equals-unset"),
         pytest.param({VERSION_ENV: "v2"}, formula(MODEL, "v2", DIM, "", ""), id="version"),
-        pytest.param({QUERY_INSTR_ENV: "query: "}, formula(MODEL, "", DIM, "query: ", ""), id="query-instr"),
-        pytest.param({DOC_INSTR_ENV: "passage: "}, formula(MODEL, "", DIM, "", "passage: "), id="doc-instr"),
-        pytest.param({QUERY_INSTR_ENV: "", DOC_INSTR_ENV: ""}, GOOD_FP, id="instr-empty-equals-unset"),
+        pytest.param(
+            {QUERY_INSTR_ENV: "query: "}, formula(MODEL, "", DIM, "query: ", ""), id="query-instr"
+        ),
+        pytest.param(
+            {DOC_INSTR_ENV: "passage: "}, formula(MODEL, "", DIM, "", "passage: "), id="doc-instr"
+        ),
+        pytest.param(
+            {QUERY_INSTR_ENV: "", DOC_INSTR_ENV: ""}, GOOD_FP, id="instr-empty-equals-unset"
+        ),
     ],
 )
 def test_qdrant_matching_collection_is_not_a_mismatch(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-    env: dict[str, str], collection_fp: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    env: dict[str, str],
+    collection_fp: str,
 ) -> None:
     """The control arm of the test above: embedder-fingerprint-v1.md:24-27, :54-56.
 
@@ -517,7 +562,9 @@ def test_qdrant_matching_collection_is_not_a_mismatch(
     vault = _init_vault(tmp_path / "vault")
     embedder = _counting_embedder()
     provider = _provider(vault, "memfw-" + collection_fp, embedder)
-    _assert_not_mismatch(_search(provider), embedder, f"环境 {env}，集合 memfw-{collection_fp[:12]}…")
+    _assert_not_mismatch(
+        _search(provider), embedder, f"环境 {env}，集合 memfw-{collection_fp[:12]}…"
+    )
 
 
 @pytest.mark.parametrize(
@@ -562,8 +609,9 @@ def test_qdrant_missing_legacy_or_malformed_collection_fails_closed(
     _assert_mismatch_before_embedding(_search(provider), embedder, f"集合名 {collection!r}")
 
 
-@pytest.mark.parametrize("collection", [None, 123, b"memfw", ["memfw-" + GOOD_FP]],
-                         ids=["None", "int", "bytes", "list"])
+@pytest.mark.parametrize(
+    "collection", [None, 123, b"memfw", ["memfw-" + GOOD_FP]], ids=["None", "int", "bytes", "list"]
+)
 def test_qdrant_non_string_collection_is_refused_without_embedding(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, collection: Any
 ) -> None:
@@ -591,8 +639,9 @@ def test_qdrant_non_string_collection_is_refused_without_embedding(
     )
 
 
-@pytest.mark.parametrize("tenant", [None, "", "   ", 123, "tenant-x"],
-                         ids=["None", "empty", "blank", "int", "named"])
+@pytest.mark.parametrize(
+    "tenant", [None, "", "   ", 123, "tenant-x"], ids=["None", "empty", "blank", "int", "named"]
+)
 def test_qdrant_mismatch_holds_for_every_tenant_value(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, tenant: Any
 ) -> None:
@@ -672,7 +721,8 @@ def test_qdrant_switch_undefined_spellings_never_leak_results(
         assert embedder.calls == [], f"{QDRANT_SWITCH}={value!r}：{_describe(outcome, embedder)}"
     else:
         assert kind == "raised" or list(result) == [], (
-            f"{QDRANT_SWITCH}={value!r}：嵌入器从不应答，不可能有结果：{_describe(outcome, embedder)}"
+            f"{QDRANT_SWITCH}={value!r}：嵌入器从不应答，不可能有结果："
+            f"{_describe(outcome, embedder)}"
         )
 
 
@@ -701,12 +751,14 @@ def test_qdrant_blank_identity_env_values_are_hashed_literally(
     vault = _init_vault(tmp_path / "vault")
     embedder = _counting_embedder()
     _assert_not_mismatch(
-        _search(_provider(vault, "memfw-" + literal_fp, embedder)), embedder,
+        _search(_provider(vault, "memfw-" + literal_fp, embedder)),
+        embedder,
         f"{env_name}='   '，集合用原样空白算的指纹",
     )
     embedder = _counting_embedder()
     _assert_mismatch_before_embedding(
-        _search(_provider(vault, "memfw-" + GOOD_FP, embedder)), embedder,
+        _search(_provider(vault, "memfw-" + GOOD_FP, embedder)),
+        embedder,
         f"{env_name}='   '，集合用空串算的指纹",
     )
 
@@ -718,7 +770,9 @@ def test_qdrant_blank_identity_env_values_are_hashed_literally(
 _CLI = "import sys; from memfw.cli import app; sys.exit(app())"
 
 
-def _memfw(args: list[Any], env: dict[str, str | None] | None = None) -> subprocess.CompletedProcess:
+def _memfw(
+    args: list[Any], env: dict[str, str | None] | None = None
+) -> subprocess.CompletedProcess:
     """Run the public CLI with a controlled ``MEMFW_*`` environment.
 
     ``None`` in ``env`` means "key absent".  Every inherited ``MEMFW_*``
@@ -730,12 +784,18 @@ def _memfw(args: list[Any], env: dict[str, str | None] | None = None) -> subproc
             full[key] = value
     return subprocess.run(
         [sys.executable, "-W", "ignore", "-c", _CLI, *[str(a) for a in args]],
-        capture_output=True, text=True, env=full, timeout=120,
+        capture_output=True,
+        text=True,
+        env=full,
+        timeout=120,
     )
 
 
 def _show(proc: subprocess.CompletedProcess, limit: int = 1500) -> str:
-    return f"退出码 {proc.returncode}\nstdout: {proc.stdout[-limit:]!r}\nstderr: {proc.stderr[-limit:]!r}"
+    return (
+        f"退出码 {proc.returncode}\nstdout: {proc.stdout[-limit:]!r}\n"
+        f"stderr: {proc.stderr[-limit:]!r}"
+    )
 
 
 def _ok(proc: subprocess.CompletedProcess, what: str) -> subprocess.CompletedProcess:
@@ -751,8 +811,19 @@ class Vault:
         _ok(_memfw(["init", root]), "`memfw init`")
         for mid in memories:
             _ok(
-                _memfw(["add", "--title", f"Synthetic {mid}", "--body", f"synthetic body {mid}",
-                        "--id", mid, "--root", root]),
+                _memfw(
+                    [
+                        "add",
+                        "--title",
+                        f"Synthetic {mid}",
+                        "--body",
+                        f"synthetic body {mid}",
+                        "--id",
+                        mid,
+                        "--root",
+                        root,
+                    ]
+                ),
                 f"`memfw add --id {mid}`",
             )
 
@@ -766,8 +837,12 @@ class Vault:
         folder.mkdir(parents=True, exist_ok=True)
         lines = []
         for row in rows:
-            full = {"origin": "candidate", "weight": 0.5,
-                    "evidence": {"producer": "acceptance"}, **row}
+            full = {
+                "origin": "candidate",
+                "weight": 0.5,
+                "evidence": {"producer": "acceptance"},
+                **row,
+            }
             lines.append(json.dumps(full, sort_keys=True))
         (folder / "acceptance.jsonl").write_text("\n".join(lines) + "\n", encoding="utf-8")
 
@@ -804,8 +879,14 @@ def _class_counts(summary: Any) -> dict[str, int]:
 
 def _threshold_values(summary: Any) -> list[int]:
     """Every integer inside the summary's threshold mapping (placement-v1.md:31-32)."""
-    found = [v for v in summary.values() if isinstance(v, dict) and not all(n in v for n in CLASSES)
-             and v and all(isinstance(x, int) for x in v.values())]
+    found = [
+        v
+        for v in summary.values()
+        if isinstance(v, dict)
+        and not all(n in v for n in CLASSES)
+        and v
+        and all(isinstance(x, int) for x in v.values())
+    ]
     assert len(found) == 1, f"placement 摘要里应当恰好有一个阈值映射：{summary!r}"
     return sorted(found[0].values())
 
@@ -843,12 +924,16 @@ def _built(tmp_path: Path) -> Vault:
 
 
 @pytest.mark.parametrize("value", ["", "0", "false", "no"], ids=["empty", "zero", "false", "no"])
-def test_placement_switch_off_values_leave_status_byte_identical(tmp_path: Path, value: str) -> None:
+def test_placement_switch_off_values_leave_status_byte_identical(
+    tmp_path: Path, value: str
+) -> None:
     """placement-v1.md:13-17 -- default off; only ``=1`` enables; off means
     "every existing ... JSON document ... is unchanged"."""
     built = _built(tmp_path)
     unset = _ok(built.status(), "status（开关未设置）").stdout
-    other = _ok(built.status({PLACEMENT_SWITCH: value}), f"status（{PLACEMENT_SWITCH}={value!r}）").stdout
+    other = _ok(
+        built.status({PLACEMENT_SWITCH: value}), f"status（{PLACEMENT_SWITCH}={value!r}）"
+    ).stdout
     assert other == unset, (
         f"{PLACEMENT_SWITCH}={value!r} 与未设置的 status 不逐字节相同：\n未设置 {unset[-600:]!r}\n"
         f"{value!r} {other[-600:]!r}"
@@ -865,7 +950,9 @@ def test_placement_switch_one_adds_exactly_one_top_level_summary(tmp_path: Path)
     built = _built(tmp_path)
     off = _json(built.status(), "status（关）")
     on = _json(built.status({PLACEMENT_SWITCH: "1"}), "status（开）")
-    assert set(on) - set(off) == {"placement"}, f"开关打开后新增的顶层键应当只有 placement：{sorted(on)}"
+    assert set(on) - set(off) == {"placement"}, (
+        f"开关打开后新增的顶层键应当只有 placement：{sorted(on)}"
+    )
     assert {k: v for k, v in on.items() if k != "placement"} == off, (
         f"除 placement 外 status 其余内容必须不变：\n关 {off!r}\n开 {on!r}"
     )
@@ -905,8 +992,19 @@ def test_placement_switch_undefined_spellings_are_off_or_a_valid_summary(
 @pytest.mark.parametrize(
     "bad",
     ["0", "-1", "abc", "3.0", "1e2", "0x3", "", "   ", " 3", "3 ", "zz-marker-77"],
-    ids=["zero", "negative", "word", "float", "exponent", "hex", "empty", "blank",
-         "leading-space", "trailing-space", "marker"],
+    ids=[
+        "zero",
+        "negative",
+        "word",
+        "float",
+        "exponent",
+        "hex",
+        "empty",
+        "blank",
+        "leading-space",
+        "trailing-space",
+        "marker",
+    ],
 )
 def test_placement_invalid_threshold_fails_with_a_fixed_configuration_error(
     tmp_path: Path, variable: str, bad: str
@@ -929,14 +1027,18 @@ def test_placement_invalid_threshold_fails_with_a_fixed_configuration_error(
         assert bad.strip() not in text, f"固定错误不应回显输入值 {bad!r}：{_show(proc)}"
     reference = built.status({**on, variable: "zz-marker-77" if bad != "zz-marker-77" else "-1"})
     assert (proc.returncode, proc.stdout, proc.stderr) == (
-        reference.returncode, reference.stdout, reference.stderr
+        reference.returncode,
+        reference.stdout,
+        reference.stderr,
     ), (
         f"同一变量两个不同的非法值应得到同一个固定错误：\n{bad!r}: {_show(proc)}\n"
         f"参照: {_show(reference)}"
     )
 
 
-@pytest.mark.parametrize("value", ["+3", "03", "٣"], ids=["plus-sign", "leading-zero", "arabic-indic-3"])
+@pytest.mark.parametrize(
+    "value", ["+3", "03", "٣"], ids=["plus-sign", "leading-zero", "arabic-indic-3"]
+)
 def test_placement_ambiguous_threshold_spellings_refuse_or_mean_three(
     tmp_path: Path, value: str
 ) -> None:
@@ -951,21 +1053,26 @@ def test_placement_ambiguous_threshold_spellings_refuse_or_mean_three(
         assert "Traceback" not in proc.stdout + proc.stderr, _show(proc)
         return
     summary = json.loads(proc.stdout)["placement"]
-    assert _threshold_values(summary) == [3, 3], f"{DEGREE_ENV}={value!r} 被接受时应当等于 3：{summary!r}"
+    assert _threshold_values(summary) == [3, 3], (
+        f"{DEGREE_ENV}={value!r} 被接受时应当等于 3：{summary!r}"
+    )
 
 
 def test_placement_thresholds_report_the_actual_values(tmp_path: Path) -> None:
     """placement-v1.md:32 -- "Reports include the actual thresholds"."""
     built = _built(tmp_path)
     summary = _json(
-        built.status({PLACEMENT_SWITCH: "1", DEGREE_ENV: "5", TARGETS_ENV: "7"}), "status（阈值 5/7）"
+        built.status({PLACEMENT_SWITCH: "1", DEGREE_ENV: "5", TARGETS_ENV: "7"}),
+        "status（阈值 5/7）",
     )["placement"]
     _assert_summary(summary, total=2)
     assert _threshold_values(summary) == [5, 7], f"报告的阈值应为 5 与 7：{summary!r}"
 
 
 @pytest.mark.parametrize("bad", ["abc", "0", ""], ids=["word", "zero", "empty"])
-def test_placement_invalid_threshold_is_ignored_while_the_switch_is_off(tmp_path: Path, bad: str) -> None:
+def test_placement_invalid_threshold_is_ignored_while_the_switch_is_off(
+    tmp_path: Path, bad: str
+) -> None:
     """placement-v1.md:15-16 -- with the switch off every existing document is
     unchanged, so an invalid threshold override cannot break ``status``."""
     built = _built(tmp_path)
@@ -990,12 +1097,14 @@ def test_candidate_links_cannot_change_placement(tmp_path: Path) -> None:
     format the listed contracts fix (catalog-store-v1.md:247-266).
     """
     vault = Vault(tmp_path / "vault", ("m-a", "m-b", "m-c"))
-    vault.candidates([
-        {"relation": "cites", "src": "mem:m-a", "dst": "kh:notes/acceptance.md#Heading"},
-        {"relation": "explains", "src": "mem:m-a", "dst": "mem:m-b"},
-        {"relation": "explains", "src": "mem:m-a", "dst": "mem:m-c"},
-        {"relation": "explains", "src": "mem:m-a", "dst": "kh:notes/acceptance.md#Other"},
-    ])
+    vault.candidates(
+        [
+            {"relation": "cites", "src": "mem:m-a", "dst": "kh:notes/acceptance.md#Heading"},
+            {"relation": "explains", "src": "mem:m-a", "dst": "mem:m-b"},
+            {"relation": "explains", "src": "mem:m-a", "dst": "mem:m-c"},
+            {"relation": "explains", "src": "mem:m-a", "dst": "kh:notes/acceptance.md#Other"},
+        ]
+    )
     vault.build()
     status = _json(vault.status({PLACEMENT_SWITCH: "1"}), "status（开）")
     counts = _assert_summary(status.get("placement"), total=3)
@@ -1061,7 +1170,9 @@ def test_enabled_reads_do_not_touch_the_database_or_the_export(tmp_path: Path) -
 
 
 def _retrieval_health(database: Any, monkeypatch: pytest.MonkeyPatch, on: bool) -> tuple[str, Any]:
-    catalog = require_module("memfw_catalog", why="placement-v1.md:14 memfw_catalog.retrieval_health()")
+    catalog = require_module(
+        "memfw_catalog", why="placement-v1.md:14 memfw_catalog.retrieval_health()"
+    )
     health = require_attr(catalog, "retrieval_health", why="placement-v1.md:14, :59")
     if on:
         monkeypatch.setenv(PLACEMENT_SWITCH, "1")
@@ -1088,9 +1199,11 @@ def test_retrieval_health_adds_the_summary_to_the_shadow_row_only(
     )
     shadow_rows = [row for row in on if row.get("name") == "shadow"]
     assert len(shadow_rows) == 1, f"应当恰好有一个 shadow 行：{on!r}"
-    for row_off, row_on in zip(off, on):
+    for row_off, row_on in zip(off, on, strict=False):
         if row_on.get("name") == "shadow":
-            assert set(row_on) - set(row_off) == {"placement"}, f"shadow 行只许新增 placement：{row_on!r}"
+            assert set(row_on) - set(row_off) == {"placement"}, (
+                f"shadow 行只许新增 placement：{row_on!r}"
+            )
             assert {k: v for k, v in row_on.items() if k != "placement"} == row_off, (
                 f"shadow 行其余字段必须不变：\n关 {row_off!r}\n开 {row_on!r}"
             )
@@ -1111,11 +1224,15 @@ def test_retrieval_health_on_a_missing_database_matches_the_legacy_behaviour(
     kind_off, off = _retrieval_health(missing, monkeypatch, on=False)
     kind_on, on = _retrieval_health(missing, monkeypatch, on=True)
     assert not missing.exists(), "读操作不许创建目录库"
-    assert kind_off == kind_on, f"开关改变了缺库时的行为：关 {kind_off} {off!r} / 开 {kind_on} {on!r}"
+    assert kind_off == kind_on, (
+        f"开关改变了缺库时的行为：关 {kind_off} {off!r} / 开 {kind_on} {on!r}"
+    )
     if kind_off == "raised":
         assert type(on) is type(off), f"缺库时异常类型应相同：关 {off!r} / 开 {on!r}"
     else:
-        assert [r.get("name") for r in on] == [r.get("name") for r in off], f"关 {off!r} / 开 {on!r}"
+        assert [r.get("name") for r in on] == [r.get("name") for r in off], (
+            f"关 {off!r} / 开 {on!r}"
+        )
 
 
 @pytest.mark.parametrize("database", [None, "", "   ", 123], ids=["None", "empty", "blank", "int"])
@@ -1142,15 +1259,23 @@ def test_retrieval_health_path_argument_boundaries_do_not_create_or_crash(
 
 
 def _runtime_search(vault: Path, monkeypatch: pytest.MonkeyPatch, on: bool) -> Any:
-    runtime = require_module("memfw.runtime", why="placement-v1.md:16-17, :73-75 要求比较 Runtime 搜索响应")
+    runtime = require_module(
+        "memfw.runtime", why="placement-v1.md:16-17, :73-75 要求比较 Runtime 搜索响应"
+    )
     runtime_class = require_attr(runtime, "Runtime", why="placement-v1.md:16-17")
     if on:
         monkeypatch.setenv(PLACEMENT_SWITCH, "1")
     else:
         monkeypatch.delenv(PLACEMENT_SWITCH, raising=False)
     instance = runtime_class(
-        vault, tenant="", allowed_sources=(), embedder=None, entity_enabled=False,
-        context_cache=False, usage_signal=False, record_access=False,
+        vault,
+        tenant="",
+        allowed_sources=(),
+        embedder=None,
+        entity_enabled=False,
+        context_cache=False,
+        usage_signal=False,
+        record_access=False,
     )
     return json.loads(json.dumps(instance.search("synthetic", 10), sort_keys=True, default=str))
 
@@ -1173,7 +1298,7 @@ def _diff_paths(a: Any, b: Any, path: tuple[Any, ...] = ()) -> set[tuple[Any, ..
         return out
     if isinstance(a, list) and isinstance(b, list) and len(a) == len(b):
         out = set()
-        for i, (x, y) in enumerate(zip(a, b)):
+        for i, (x, y) in enumerate(zip(a, b, strict=False)):
             out |= _diff_paths(x, y, path + (i,))
         return out
     return set() if a == b else {path}
@@ -1199,7 +1324,8 @@ def test_runtime_search_response_is_unchanged_by_the_placement_switch(
     masked_off = _strip(first, noisy)
     masked_on = _strip(on, noisy)
     assert masked_on == masked_off, (
-        f"打开 placement 改变了 Runtime.search 响应（已屏蔽两次关闭运行间本就不同的 {sorted(map(str, noisy))}）："
+        "打开 placement 改变了 Runtime.search 响应（已屏蔽两次关闭运行间本就不同的 "
+        f"{sorted(map(str, noisy))}）："
         f"\n差异路径 {sorted(map(str, _diff_paths(masked_off, masked_on)))}"
         f"\n关 {json.dumps(masked_off, ensure_ascii=False)[:800]}"
         f"\n开 {json.dumps(masked_on, ensure_ascii=False)[:800]}"

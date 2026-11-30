@@ -69,7 +69,9 @@ def test_attribute_none_count_is_absent(field):
 
 
 def test_question_split_attribute_none_count_is_absent():
-    row = SimpleNamespace(source="fts", status="ok", reason="", candidate_count=None, hit_count=None)
+    row = SimpleNamespace(
+        source="fts", status="ok", reason="", candidate_count=None, hit_count=None
+    )
     split = question_split(QUESTION, [{"name": "memory", "hits": [], "scope": [row]}], [])
     assert split["memory"]["providers"] == {"fts": {"ok": 1}}
     assert split["memory"]["candidates"] == 0

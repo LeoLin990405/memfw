@@ -41,10 +41,11 @@ import subprocess
 import sys
 import threading
 import unicodedata
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, Callable, Iterator, Sequence
+from typing import Any
 
 import pytest
 
@@ -79,9 +80,9 @@ def canonical_json(document: Any) -> bytes:
     """The canonical JSON form the contracts fix (sorted keys, no spaces)."""
     import json
 
-    return json.dumps(
-        document, ensure_ascii=False, sort_keys=True, separators=(",", ":")
-    ).encode("utf-8")
+    return json.dumps(document, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode(
+        "utf-8"
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -282,7 +283,7 @@ class FakeRerankServer:
         self._thread: threading.Thread | None = None
 
     # -- lifecycle ---------------------------------------------------------
-    def start(self) -> "FakeRerankServer":
+    def start(self) -> FakeRerankServer:
         outer = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -321,13 +322,15 @@ class FakeRerankServer:
                     return
 
                 if reply.payload is not None:
-                    payload = __import__("json").dumps(
-                        reply.payload, ensure_ascii=False
-                    ).encode("utf-8")
+                    payload = (
+                        __import__("json").dumps(reply.payload, ensure_ascii=False).encode("utf-8")
+                    )
                 else:
-                    payload = __import__("json").dumps(
-                        outer._default_payload(body), ensure_ascii=False
-                    ).encode("utf-8")
+                    payload = (
+                        __import__("json")
+                        .dumps(outer._default_payload(body), ensure_ascii=False)
+                        .encode("utf-8")
+                    )
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(payload)))
@@ -344,7 +347,8 @@ class FakeRerankServer:
 
         self._server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         self._thread = threading.Thread(
-            target=self._server.serve_forever, kwargs={"poll_interval": 0.05},
+            target=self._server.serve_forever,
+            kwargs={"poll_interval": 0.05},
             daemon=True,
         )
         self._thread.start()
@@ -368,22 +372,18 @@ class FakeRerankServer:
         return f"http://{host}:{port}"
 
     def _default_payload(self, body: dict[str, Any]) -> Any:
-        import json
 
         docs = body.get("documents") or body.get("texts") or []
         n = len(docs)
         if self.reply.mode == "wrong_ids":
             results = [
-                {"index": i, "document": {"text": docs[i] if i < n else ""},
-                 "relevance_score": 1.0}
+                {"index": i, "document": {"text": docs[i] if i < n else ""}, "relevance_score": 1.0}
                 for i in range(n + 1)
             ]
         elif self.reply.mode == "duplicate":
             results = [
-                {"index": 0, "document": {"text": docs[0] if n else ""},
-                 "relevance_score": 1.0},
-                {"index": 0, "document": {"text": docs[0] if n else ""},
-                 "relevance_score": 0.9},
+                {"index": 0, "document": {"text": docs[0] if n else ""}, "relevance_score": 1.0},
+                {"index": 0, "document": {"text": docs[0] if n else ""}, "relevance_score": 0.9},
             ]
         elif self.reply.mode == "garbage":
             return {"unexpected": "shape", "results": "not a list"}
@@ -400,10 +400,7 @@ class FakeRerankServer:
                 )
         if self.wire_format == "tei":
             # TEI answers with a bare array of {"index": n, "score": f}.
-            return [
-                {"index": row["index"], "score": row["relevance_score"]}
-                for row in results
-            ]
+            return [{"index": row["index"], "score": row["relevance_score"]} for row in results]
         return {"results": results}
 
 

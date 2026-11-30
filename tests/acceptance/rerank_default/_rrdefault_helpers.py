@@ -26,10 +26,11 @@ import re
 import subprocess
 import sys
 import threading
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any
 
 import pytest
 
@@ -105,7 +106,7 @@ class FakeRerankService:
     _server: ThreadingHTTPServer | None = None
     _thread: threading.Thread | None = None
 
-    def start(self) -> "FakeRerankService":
+    def start(self) -> FakeRerankService:
         outer = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -155,8 +156,7 @@ class FakeRerankService:
                         self._reply(422, {"error": "not a tei body"})
                         return
                     rows = [
-                        {"index": i, "score": float(weight_of(str(d)))}
-                        for i, d in enumerate(docs)
+                        {"index": i, "score": float(weight_of(str(d)))} for i, d in enumerate(docs)
                     ]
                     rows.reverse()
                     self._reply(200, rows)
@@ -211,9 +211,10 @@ def assert_jina_requests(
     """Every request is a Jina body at exactly ``path`` with the given batches."""
     where = service.dump()
     assert [s.path for s in service.seen] == [path] * len(batches), (
-        f"请求路径或次数不对（契约 §1.6 端点原样使用；期望 {len(batches)} 次 POST {path}）：\n{where}"
+        f"请求路径或次数不对（契约 §1.6 端点原样使用；期望 {len(batches)} 次 POST {path}）：\n"
+        f"{where}"
     )
-    for i, (seen, size) in enumerate(zip(service.seen, batches)):
+    for i, (seen, size) in enumerate(zip(service.seen, batches, strict=False)):
         body = seen.body
         assert isinstance(body, dict), f"第 {i} 个请求体不是 JSON 对象：\n{where}"
         assert set(body) == set(JINA_KEYS), (
@@ -244,7 +245,7 @@ def assert_tei_requests(
     assert [s.path for s in service.seen] == [path] * len(batches), (
         f"请求路径或次数不对（契约 §1.6；期望 {len(batches)} 次 POST {path}）：\n{where}"
     )
-    for i, (seen, size) in enumerate(zip(service.seen, batches)):
+    for i, (seen, size) in enumerate(zip(service.seen, batches, strict=False)):
         body = seen.body
         assert isinstance(body, dict), f"第 {i} 个请求体不是 JSON 对象：\n{where}"
         assert set(body) == set(TEI_KEYS), (
@@ -344,10 +345,7 @@ def backend_default(cls: Any) -> Any:
 
 def make_candidates(count: int) -> list[dict[str, Any]]:
     """Synthetic Mapping candidates; weight ``i`` so the rerank reverses them."""
-    return [
-        {"id": f"cand-{i:02d}", "text": f"synthetic passage {i} w={i}"}
-        for i in range(count)
-    ]
+    return [{"id": f"cand-{i:02d}", "text": f"synthetic passage {i} w={i}"} for i in range(count)]
 
 
 def ids(rows: Sequence[Any]) -> list[Any]:
@@ -439,7 +437,9 @@ def child_env(home: Path) -> dict[str, str]:
     return env
 
 
-def run_cli(args: Sequence[str], *, home: Path, cwd: Path, timeout: float = 120.0) -> subprocess.CompletedProcess:
+def run_cli(
+    args: Sequence[str], *, home: Path, cwd: Path, timeout: float = 120.0
+) -> subprocess.CompletedProcess:
     return subprocess.run(
         [sys.executable, "-W", "ignore", "-c", _CLI_BOOTSTRAP, *[str(a) for a in args]],
         cwd=str(cwd),
@@ -483,7 +483,9 @@ def index_notes(tmp_path: Path, count: int = 3) -> NotesFixture:
     root = build_notes(tmp_path, count)
     db = tmp_path / "notes.sqlite"
     home = tmp_path / "home"
-    proc = run_cli(["notes", "index", "--root", str(root), "--db", str(db)], home=home, cwd=tmp_path)
+    proc = run_cli(
+        ["notes", "index", "--root", str(root), "--db", str(db)], home=home, cwd=tmp_path
+    )
     assert proc.returncode == 0, "memfw notes index 失败：\n" + proc_text(proc)
     return NotesFixture(root=root, db=db, home=home, cwd=tmp_path)
 
@@ -511,7 +513,9 @@ def result_paths(stdout: bytes) -> list[str]:
 def require_cli_option(nf: NotesFixture, option: str, *, why: str) -> None:
     text = cli_help(["notes", "search"], home=nf.home, cwd=nf.cwd)
     if option not in text:
-        pytest.fail(f"memfw notes search --help 里没有 {option}：{why}\n--help 末尾：\n{text[-1500:]}")
+        pytest.fail(
+            f"memfw notes search --help 里没有 {option}：{why}\n--help 末尾：\n{text[-1500:]}"
+        )
 
 
 # -- MCP -----------------------------------------------------------------------
@@ -614,6 +618,9 @@ def require_mcp_option(nf: NotesFixture, option: str, *, why: str) -> None:
     )
     text = proc.stdout.decode("utf-8", "replace") + proc.stderr.decode("utf-8", "replace")
     if proc.returncode != 0 or "memfw-notes-mcp" not in text and "usage" not in text.lower():
-        pytest.fail(f"无法以子进程启动 memfw-notes-mcp（python -m memfw.notes.mcp --help）：\n{proc_text(proc)}")
+        pytest.fail(
+            "无法以子进程启动 memfw-notes-mcp（python -m memfw.notes.mcp --help）：\n"
+            f"{proc_text(proc)}"
+        )
     if option not in text:
         pytest.fail(f"memfw-notes-mcp --help 里没有 {option}：{why}\n--help：\n{text[-1500:]}")

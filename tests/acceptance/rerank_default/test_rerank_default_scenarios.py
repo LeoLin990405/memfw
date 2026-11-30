@@ -110,11 +110,16 @@ CONFLICTS = [("tei", "jina"), ("llama.cpp", "tei")]
 AGREEING = [("llama.cpp", "jina", "jina"), ("tei", "tei", "tei")]
 
 
-def _expect_order_changed(result_ids: list[Any], input_ids: list[Any], expected: list[Any], where: str) -> None:
+def _expect_order_changed(
+    result_ids: list[Any], input_ids: list[Any], expected: list[Any], where: str
+) -> None:
     assert result_ids == expected, (
-        f"重排结果不是按假服务分数从高到低（契约 §4.2）：\n实际 {result_ids}\n期望 {expected}\n请求：\n{where}"
+        f"重排结果不是按假服务分数从高到低（契约 §4.2）：\n实际 {result_ids}\n"
+        f"期望 {expected}\n请求：\n{where}"
     )
-    assert result_ids != input_ids, f"顺序没有变化（契约 §7.10 要求至少一条成功用例证明顺序真的变了）：{result_ids}"
+    assert result_ids != input_ids, (
+        f"顺序没有变化（契约 §7.10 要求至少一条成功用例证明顺序真的变了）：{result_ids}"
+    )
 
 
 # ===========================================================================
@@ -122,7 +127,9 @@ def _expect_order_changed(result_ids: list[Any], input_ids: list[Any], expected:
 # ===========================================================================
 
 
-def test_s1_library_default_is_jina_at_the_configured_v1_rerank(jina_service: FakeRerankService) -> None:
+def test_s1_library_default_is_jina_at_the_configured_v1_rerank(
+    jina_service: FakeRerankService,
+) -> None:
     """S1, library constructor (§1.3, §1.6, §2.1.4, §2.3, §7.2, §7.10).
 
     ``HttpReranker(endpoint, model=...)`` with no ``backend`` and no
@@ -139,11 +146,15 @@ def test_s1_library_default_is_jina_at_the_configured_v1_rerank(jina_service: Fa
 
     result = pipeline("balanced", QUERY, candidates, reranker=reranker)
 
-    assert_jina_requests(jina_service, path="/v1/rerank", query=QUERY, batches=[2, 2, 1], model="M-fake-1")
+    assert_jina_requests(
+        jina_service, path="/v1/rerank", query=QUERY, batches=[2, 2, 1], model="M-fake-1"
+    )
     assert sent_documents(jina_service) == [c["text"] for c in candidates], (
         f"documents 没有按输入顺序发送（契约 §2.1.2）：\n{jina_service.dump()}"
     )
-    _expect_order_changed(ids(result), ids(candidates), expected_by_weight(candidates), jina_service.dump())
+    _expect_order_changed(
+        ids(result), ids(candidates), expected_by_weight(candidates), jina_service.dump()
+    )
 
 
 def test_s1_library_default_backend_is_not_tei_in_the_signature() -> None:
@@ -155,7 +166,9 @@ def test_s1_library_default_backend_is_not_tei_in_the_signature() -> None:
     cls = http_reranker_cls()
     require_backend_param(cls)
     default = backend_default(cls)
-    assert default in (None, "llama.cpp"), f"HttpReranker 的 backend 默认值是 {default!r}，契约 §1.3 要求缺省为 llama.cpp"
+    assert default in (None, "llama.cpp"), (
+        f"HttpReranker 的 backend 默认值是 {default!r}，契约 §1.3 要求缺省为 llama.cpp"
+    )
 
 
 def test_s1_library_endpoint_path_is_used_verbatim(jina_service: FakeRerankService) -> None:
@@ -200,10 +213,14 @@ def test_s1_library_explicit_llama_cpp_and_none_match_the_default(
     result = cls(jina_service.url("/v1/rerank"), model="M", backend=value).rerank(QUERY, candidates)
 
     assert_jina_requests(jina_service, path="/v1/rerank", query=QUERY, batches=[3])
-    _expect_order_changed(ids(result), ids(candidates), expected_by_weight(candidates), jina_service.dump())
+    _expect_order_changed(
+        ids(result), ids(candidates), expected_by_weight(candidates), jina_service.dump()
+    )
 
 
-def test_s1_provider_default_is_jina_at_the_configured_v1_rerank(jina_service: FakeRerankService) -> None:
+def test_s1_provider_default_is_jina_at_the_configured_v1_rerank(
+    jina_service: FakeRerankService,
+) -> None:
     """S1, notes-layer / Mapping adapter (§1.3, §2.3, §7.10).
 
     ``HttpRerankerProvider(endpoint, model=...)`` with no ``backend``.
@@ -215,7 +232,9 @@ def test_s1_provider_default_is_jina_at_the_configured_v1_rerank(jina_service: F
 
     result = provider.rerank(QUERY, hits, top_k=len(hits))
 
-    assert_jina_requests(jina_service, path="/v1/rerank", query=QUERY, batches=[3], model="M-fake-2")
+    assert_jina_requests(
+        jina_service, path="/v1/rerank", query=QUERY, batches=[3], model="M-fake-2"
+    )
     got = [h.path for h in result]
     expected = [h.path for h in sorted(hits, key=lambda h: -weight_of(h.content))]
     _expect_order_changed(got, [h.path for h in hits], expected, jina_service.dump())
@@ -238,7 +257,9 @@ def test_s1_provider_explicit_llama_cpp_and_none_match_the_default(
     require_backend_param(cls)
     hits = make_hits(3)
 
-    result = cls(jina_service.url("/v1/rerank"), model="M", backend=value).rerank(QUERY, hits, top_k=3)
+    result = cls(jina_service.url("/v1/rerank"), model="M", backend=value).rerank(
+        QUERY, hits, top_k=3
+    )
 
     assert_jina_requests(jina_service, path="/v1/rerank", query=QUERY, batches=[3])
     got = [h.path for h in result]
@@ -246,7 +267,9 @@ def test_s1_provider_explicit_llama_cpp_and_none_match_the_default(
     _expect_order_changed(got, [h.path for h in hits], expected, jina_service.dump())
 
 
-def test_s1_cli_default_is_jina_at_the_configured_v1_rerank(tmp_path: Any, jina_service: FakeRerankService) -> None:
+def test_s1_cli_default_is_jina_at_the_configured_v1_rerank(
+    tmp_path: Any, jina_service: FakeRerankService
+) -> None:
     """S1, ``memfw notes search`` (§1.3, §1.4, §2.3, §7.2, §7.10).
 
     Rerank enabled (``--rerank-endpoint`` + ``--rerank-candidates``), no
@@ -274,13 +297,20 @@ def test_s1_cli_default_is_jina_at_the_configured_v1_rerank(tmp_path: Any, jina_
     )
     assert proc.returncode == 0, proc_text(proc) + "\n请求：\n" + jina_service.dump()
 
-    assert_jina_requests(jina_service, path="/v1/rerank", query=QUERY_WORD, batches=[3], model="M-fake-cli")
+    assert_jina_requests(
+        jina_service, path="/v1/rerank", query=QUERY_WORD, batches=[3], model="M-fake-cli"
+    )
     _expect_order_changed(
-        result_paths(proc.stdout), result_paths(plain.stdout), ["n2.md", "n1.md", "n0.md"], jina_service.dump()
+        result_paths(proc.stdout),
+        result_paths(plain.stdout),
+        ["n2.md", "n1.md", "n0.md"],
+        jina_service.dump(),
     )
 
 
-def test_s1_mcp_default_is_jina_at_the_configured_v1_rerank(tmp_path: Any, jina_service: FakeRerankService) -> None:
+def test_s1_mcp_default_is_jina_at_the_configured_v1_rerank(
+    tmp_path: Any, jina_service: FakeRerankService
+) -> None:
     """S1, ``memfw-notes-mcp`` over stdio (§1.3, §1.4, §2.3, §7.2).
 
     Driven as a child process speaking newline-delimited JSON-RPC
@@ -303,7 +333,9 @@ def test_s1_mcp_default_is_jina_at_the_configured_v1_rerank(tmp_path: Any, jina_
     plain = mcp_search_payload(run, "call-0")
     reranked = mcp_search_payload(run, "call-1")
 
-    assert_jina_requests(jina_service, path="/v1/rerank", query=QUERY_WORD, batches=[3], model="M-fake-mcp")
+    assert_jina_requests(
+        jina_service, path="/v1/rerank", query=QUERY_WORD, batches=[3], model="M-fake-mcp"
+    )
     _expect_order_changed(
         [r["path"] for r in reranked["results"]],
         [r["path"] for r in plain["results"]],
@@ -338,7 +370,9 @@ def _assert_construction_refused(cls: Any, service: FakeRerankService, **kwargs:
 
 
 @pytest.mark.parametrize("value", BAD_BACKENDS_PY, ids=repr)
-def test_s1_library_rejects_every_other_backend_value(jina_service: FakeRerankService, value: Any) -> None:
+def test_s1_library_rejects_every_other_backend_value(
+    jina_service: FakeRerankService, value: Any
+) -> None:
     """S1/S2 boundary on the library constructor (§1.4, CONVENTIONS §6.1).
 
     Empty, whitespace, padded, case variants, unknown strings (including
@@ -351,7 +385,9 @@ def test_s1_library_rejects_every_other_backend_value(jina_service: FakeRerankSe
 
 
 @pytest.mark.parametrize("value", BAD_BACKENDS_PY, ids=repr)
-def test_s1_provider_rejects_every_other_backend_value(jina_service: FakeRerankService, value: Any) -> None:
+def test_s1_provider_rejects_every_other_backend_value(
+    jina_service: FakeRerankService, value: Any
+) -> None:
     """S1/S2 boundary on the notes adapter (§1.4, CONVENTIONS §6.1)."""
     cls = provider_cls()
     require_backend_param(cls)
@@ -382,7 +418,10 @@ def test_s1_cli_rejects_every_other_backend_value(
         home=nf.home,
         cwd=nf.cwd,
     )
-    assert proc.returncode != 0, f"--rerank-backend {argv_value!r} 没有被拒绝：\n{proc_text(proc)}\n请求：\n{jina_service.dump()}"
+    assert proc.returncode != 0, (
+        f"--rerank-backend {argv_value!r} 没有被拒绝：\n{proc_text(proc)}\n请求：\n"
+        f"{jina_service.dump()}"
+    )
     assert b'"results"' not in proc.stdout, f"被拒绝却仍输出了检索结果：\n{proc_text(proc)}"
     assert jina_service.seen == [], f"被拒绝的配置仍发了请求：\n{jina_service.dump()}"
 
@@ -399,7 +438,9 @@ def test_s1_mcp_rejects_every_other_backend_value_at_startup(
         ["--rerank-endpoint", jina_service.url("/v1/rerank"), "--rerank-backend", argv_value],
         [{"query": QUERY_WORD, "limit": 5, "rerank_candidates": 5}],
     )
-    assert run.proc.returncode != 0, f"MCP 启动时没有拒绝 --rerank-backend {argv_value!r}：\n{run.text()}"
+    assert run.proc.returncode != 0, (
+        f"MCP 启动时没有拒绝 --rerank-backend {argv_value!r}：\n{run.text()}"
+    )
     assert "call-0" not in run.responses, f"被拒绝的配置仍回答了 tools/call：\n{run.text()}"
     assert jina_service.seen == [], f"被拒绝的配置仍发了请求：\n{jina_service.dump()}"
 
@@ -452,7 +493,9 @@ def test_s1_cli_refuses_backend_disagreeing_with_rerank_format(
         home=nf.home,
         cwd=nf.cwd,
     )
-    assert proc.returncode != 0, f"冲突组合 {backend}/{api_format} 没有被拒绝：\n{proc_text(proc)}\n{jina_service.dump()}"
+    assert proc.returncode != 0, (
+        f"冲突组合 {backend}/{api_format} 没有被拒绝：\n{proc_text(proc)}\n{jina_service.dump()}"
+    )
     assert jina_service.seen == [], f"冲突组合仍发了请求：\n{jina_service.dump()}"
 
 
@@ -476,15 +519,21 @@ def test_s1_mcp_refuses_backend_disagreeing_with_rerank_format(
         ],
         [{"query": QUERY_WORD, "limit": 5, "rerank_candidates": 5}],
     )
-    assert run.proc.returncode != 0, f"MCP 启动时没有拒绝冲突组合 {backend}/{api_format}：\n{run.text()}"
+    assert run.proc.returncode != 0, (
+        f"MCP 启动时没有拒绝冲突组合 {backend}/{api_format}：\n{run.text()}"
+    )
     assert jina_service.seen == [], f"冲突组合仍发了请求：\n{jina_service.dump()}"
 
 
-def _service_for(fmt: str, jina: FakeRerankService, tei: FakeRerankService) -> tuple[FakeRerankService, str]:
+def _service_for(
+    fmt: str, jina: FakeRerankService, tei: FakeRerankService
+) -> tuple[FakeRerankService, str]:
     return (jina, "/v1/rerank") if fmt == "jina" else (tei, "/rerank")
 
 
-def _assert_wire(service: FakeRerankService, fmt: str, path: str, query: str, batches: list[int]) -> None:
+def _assert_wire(
+    service: FakeRerankService, fmt: str, path: str, query: str, batches: list[int]
+) -> None:
     if fmt == "jina":
         assert_jina_requests(service, path=path, query=query, batches=batches)
     else:
@@ -493,7 +542,11 @@ def _assert_wire(service: FakeRerankService, fmt: str, path: str, query: str, ba
 
 @pytest.mark.parametrize("backend,api_format,fmt", AGREEING)
 def test_s1_s2_library_accepts_agreeing_backend_and_api_format(
-    jina_service: FakeRerankService, tei_service: FakeRerankService, backend: str, api_format: str, fmt: str
+    jina_service: FakeRerankService,
+    tei_service: FakeRerankService,
+    backend: str,
+    api_format: str,
+    fmt: str,
 ) -> None:
     """§1.5: agreeing ``backend`` + ``api_format`` is accepted and selects that format."""
     cls = http_reranker_cls()
@@ -501,9 +554,13 @@ def test_s1_s2_library_accepts_agreeing_backend_and_api_format(
     require_api_format_param(cls)
     service, path = _service_for(fmt, jina_service, tei_service)
     candidates = make_candidates(3)
-    result = cls(service.url(path), model="M", backend=backend, api_format=api_format).rerank(QUERY, candidates)
+    result = cls(service.url(path), model="M", backend=backend, api_format=api_format).rerank(
+        QUERY, candidates
+    )
     _assert_wire(service, fmt, path, QUERY, [3])
-    _expect_order_changed(ids(result), ids(candidates), expected_by_weight(candidates), service.dump())
+    _expect_order_changed(
+        ids(result), ids(candidates), expected_by_weight(candidates), service.dump()
+    )
 
 
 @pytest.mark.parametrize("api_format", ["jina", "tei"])
@@ -521,14 +578,20 @@ def test_s1_s2_library_api_format_alone_still_selects(
 
 @pytest.mark.parametrize("backend,api_format,fmt", AGREEING)
 def test_s1_s2_provider_accepts_agreeing_backend_and_api_format(
-    jina_service: FakeRerankService, tei_service: FakeRerankService, backend: str, api_format: str, fmt: str
+    jina_service: FakeRerankService,
+    tei_service: FakeRerankService,
+    backend: str,
+    api_format: str,
+    fmt: str,
 ) -> None:
     """§1.5 on the notes adapter."""
     cls = provider_cls()
     require_backend_param(cls)
     require_api_format_param(cls)
     service, path = _service_for(fmt, jina_service, tei_service)
-    cls(service.url(path), model="M", backend=backend, api_format=api_format).rerank(QUERY, make_hits(3), top_k=3)
+    cls(service.url(path), model="M", backend=backend, api_format=api_format).rerank(
+        QUERY, make_hits(3), top_k=3
+    )
     _assert_wire(service, fmt, path, QUERY, [3])
 
 
@@ -570,7 +633,9 @@ def test_s1_s2_cli_accepts_agreeing_backend_and_rerank_format(
 # ===========================================================================
 
 
-def test_s2_library_backend_tei_sends_exactly_query_and_texts(tei_service: FakeRerankService) -> None:
+def test_s2_library_backend_tei_sends_exactly_query_and_texts(
+    tei_service: FakeRerankService,
+) -> None:
     """S2, library constructor (§1.4, §2.2, §2.1.5, §7.2, §7.10).
 
     ``backend="tei"``: the body is exactly ``query``/``texts`` -- no
@@ -587,10 +652,14 @@ def test_s2_library_backend_tei_sends_exactly_query_and_texts(tei_service: FakeR
 
     assert_tei_requests(tei_service, path="/rerank", query=QUERY, batches=[2, 2, 1])
     assert sent_documents(tei_service) == [c["text"] for c in candidates], tei_service.dump()
-    _expect_order_changed(ids(result), ids(candidates), expected_by_weight(candidates), tei_service.dump())
+    _expect_order_changed(
+        ids(result), ids(candidates), expected_by_weight(candidates), tei_service.dump()
+    )
 
 
-def test_s2_provider_backend_tei_sends_exactly_query_and_texts(tei_service: FakeRerankService) -> None:
+def test_s2_provider_backend_tei_sends_exactly_query_and_texts(
+    tei_service: FakeRerankService,
+) -> None:
     """S2, notes adapter (§1.4, §2.2, §7.10)."""
     cls = provider_cls()
     require_backend_param(cls)
@@ -630,7 +699,10 @@ def test_s2_cli_rerank_backend_tei_sends_exactly_query_and_texts(
 
     assert_tei_requests(tei_service, path="/rerank", query=QUERY_WORD, batches=[3])
     _expect_order_changed(
-        result_paths(proc.stdout), result_paths(plain.stdout), ["n2.md", "n1.md", "n0.md"], tei_service.dump()
+        result_paths(proc.stdout),
+        result_paths(plain.stdout),
+        ["n2.md", "n1.md", "n0.md"],
+        tei_service.dump(),
     )
 
 
@@ -687,7 +759,9 @@ def test_s3_pipeline_without_reranker_is_the_identity_and_sends_nothing(
     result = pipeline(tier, QUERY, candidates, reranker=None)
 
     assert list(result) == snapshot, f"未启用 rerank 时管道改变了候选：{list(result)}"
-    assert jina_service.seen == [] and tei_service.seen == [], jina_service.dump() + "\n" + tei_service.dump()
+    assert jina_service.seen == [] and tei_service.seen == [], (
+        jina_service.dump() + "\n" + tei_service.dump()
+    )
 
 
 def test_s3_cli_without_endpoint_is_byte_identical_to_no_rerank_options(
@@ -706,7 +780,9 @@ def test_s3_cli_without_endpoint_is_byte_identical_to_no_rerank_options(
     assert plain.returncode == 0, proc_text(plain)
 
     with_opts = run_cli(
-        search_args(nf, "--rerank-candidates", "5", "--rerank-model", "M-unused", "--rerank-timeout", "5"),
+        search_args(
+            nf, "--rerank-candidates", "5", "--rerank-model", "M-unused", "--rerank-timeout", "5"
+        ),
         home=nf.home,
         cwd=nf.cwd,
     )
