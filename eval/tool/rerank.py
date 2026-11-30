@@ -16,9 +16,11 @@ attempts timed out.
 
 from __future__ import annotations
 
+import http.client
 import ipaddress
 import json
 import socket
+import ssl
 import threading
 import unicodedata
 import urllib.request
@@ -158,25 +160,61 @@ def _loopback_url(url: str) -> bool:
     return address.is_loopback
 
 
-class _NoRedirect(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, *args: Any, **kwargs: Any) -> None:
-        return None
+class _AttemptSocket:
+    """Own the active request socket until the attempt finishes or expires."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._socket: socket.socket | None = None
+        self._cancelled = False
+
+    def register(self, sock: socket.socket) -> None:
+        with self._lock:
+            self._socket = sock
+            cancelled = self._cancelled
+        if cancelled:
+            self._close(sock)
+
+    def cancel(self) -> None:
+        with self._lock:
+            self._cancelled = True
+            sock = self._socket
+            self._socket = None
+        if sock is not None:
+            self._close(sock)
+
+    def release(self) -> None:
+        with self._lock:
+            self._socket = None
+
+    @staticmethod
+    def _close(sock: socket.socket) -> None:
+        try:
+            sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+        try:
+            sock.close()
+        except OSError:
+            pass
 
 
 def _open(request: urllib.request.Request, timeout: float) -> bytes:
     """One request with a hard wall-clock bound of ``timeout`` seconds.
 
-    urllib's ``timeout`` bounds each socket operation, so a server that sends
-    one byte at a time can hold a request far longer. The request runs in a
-    daemon thread; if it is not done by the deadline it is a timeout, and the
-    thread ends on its own socket timeout.
+    The worker keeps the socket registered from connection completion through
+    response reading. On deadline the caller closes that socket to interrupt
+    an in-flight request. Name lookup occurs inside ``connect`` before a
+    socket exists, so the daemon worker can outlive the caller if the platform
+    resolver itself stalls.
     """
 
     box: dict[str, Any] = {}
+    attempt = _AttemptSocket()
 
     def work() -> None:
         try:
-            box["body"] = _open_once(request, timeout)
+            box["body"] = _open_once(request, timeout, attempt=attempt)
         except BaseException as exc:  # noqa: BLE001 - handed to the caller
             box["error"] = exc
 
@@ -184,20 +222,61 @@ def _open(request: urllib.request.Request, timeout: float) -> bytes:
     worker.start()
     worker.join(timeout)
     if worker.is_alive():
+        attempt.cancel()
         raise TimeoutError("reranker_error")
+    attempt.release()
     if "error" in box:
         raise box["error"]
     return bytes(box["body"])
 
 
-def _open_once(request: urllib.request.Request, timeout: float) -> bytes:
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
-    with opener.open(request, timeout=timeout) as response:
-        # rerank-http-v1 section 3.1 item 1 (MX18-5): only 200 is success.
-        # 201, 204 and every other status are reranker_error (section 3.2).
-        if getattr(response, "status", None) != 200:
-            raise OSError("reranker_error")
-        return bytes(response.read())
+def _open_once(
+    request: urllib.request.Request,
+    timeout: float,
+    *,
+    attempt: _AttemptSocket | None = None,
+) -> bytes:
+    if attempt is None:
+        attempt = _AttemptSocket()
+    parts = urlsplit(request.full_url)
+    if parts.scheme not in {"http", "https"} or parts.hostname is None:
+        raise ValueError("reranker_error")
+    port = parts.port if parts.port is not None else (443 if parts.scheme == "https" else 80)
+    raw_socket = socket.create_connection((parts.hostname, port), timeout=timeout)
+    attempt.register(raw_socket)
+    request_socket = raw_socket
+    connection: http.client.HTTPConnection | None = None
+    try:
+        if parts.scheme == "https":
+            tls_socket = ssl.create_default_context().wrap_socket(
+                raw_socket,
+                server_hostname=parts.hostname,
+                do_handshake_on_connect=False,
+            )
+            request_socket = tls_socket
+            attempt.register(tls_socket)
+            tls_socket.do_handshake()
+        connection = http.client.HTTPConnection(parts.hostname, port, timeout=timeout)
+        connection.sock = request_socket
+        headers = dict(request.header_items())
+        headers.setdefault("Connection", "close")
+        connection.request(
+            request.get_method(),
+            request.selector,
+            body=request.data,
+            headers=headers,
+        )
+        with connection.getresponse() as response:
+            # rerank-http-v1 section 3.1 item 1 (MX18-5): only 200 is success.
+            # 201, 204 and every other status are reranker_error (section 3.2).
+            if response.status != 200:
+                raise OSError("reranker_error")
+            return bytes(response.read())
+    finally:
+        if connection is None:
+            request_socket.close()
+        else:
+            connection.close()
 
 
 def _is_timeout(exc: BaseException) -> bool:
