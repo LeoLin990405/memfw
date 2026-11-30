@@ -75,7 +75,7 @@ agent CLIs / apps ──readers──► conversation store (local, redacted)
                                 read-only; they do not write the vault
 ```
 
-**On this branch (0.6.0 candidate), one line each:**
+**On this branch (0.8.0 candidate), one line each:**
 
 - The bounded recall kernel calls only the providers the boundary names. `Runtime.build_recall_kernel()` builds it. Default search stays `hybrid`.
 - `RecallProvider` adapters sit on that kernel. FTS and the conversation store are built in; QMD, bm25s, Qdrant, and remote run only when configured.
@@ -1011,13 +1011,13 @@ Full evidence and limits: [`docs/evaluation.md`](docs/evaluation.md).
 | [`docs/note-chunking.md`](docs/note-chunking.md) | the one note chunker shared by QMD, bm25s, and Qdrant |
 | [`docs/fallback.md`](docs/fallback.md) | the shared fallback switch |
 | [`docs/qmd-query.md`](docs/qmd-query.md) | QMD query keywords |
-| [`docs/testing/0.6.0.md`](docs/testing/0.6.0.md) | measured counts for this candidate |
+| [`docs/testing/0.6.0.md`](docs/testing/0.6.0.md), [`docs/testing/0.7.0.md`](docs/testing/0.7.0.md), [`docs/testing/0.8.0.md`](docs/testing/0.8.0.md) | measured results and current validation status by candidate |
 | [`contracts/conversations-v3.md`](contracts/conversations-v3.md), [`contracts/searchable-memory-v1.md`](contracts/searchable-memory-v1.md), [`contracts/qdrant-recall-v1.md`](contracts/qdrant-recall-v1.md), [`contracts/remote-recall-v1.md`](contracts/remote-recall-v1.md), [`contracts/note-ingest-v1.md`](contracts/note-ingest-v1.md), [`contracts/note-query-keywords-v1.md`](contracts/note-query-keywords-v1.md), [`contracts/fallback-switch-v1.md`](contracts/fallback-switch-v1.md), [`contracts/source-split-report-v1.md`](contracts/source-split-report-v1.md) | 0.6.0 contracts on this branch |
 | [`docs/legacy-design-notes.md`](docs/legacy-design-notes.md) | earlier design notes (historical) |
 
 ## 📍 Status and boundaries
 
-Release status: **0.6.0 candidate** on `release/0.6.0-r3`. Not merged to `main`,
+Release status: **provisional 0.8.0 candidate** on `codex/release-080-preview`. Not merged to `main`,
 not tagged, and not published. The latest tagged release is still **v0.5.0**
 (2026-11-20). Apache-2.0; runs offline on one machine; not published
 to PyPI. Implemented: the vault and hash-linked event log, retention and the `10MB` budget, the
@@ -1026,7 +1026,7 @@ epistemic types, causal grades and reviewed experience points, the layered core 
 ports and the `memfw.runtime` composition root, `two_stage` recall, context packs v2 with
 slots, resources and `if_version`, open questions, recall labels and corroboration, the concept
 taxonomy and relation-type table, privacy levels with opt-in clearance, the MCP servers, the
-notes index and code retrieval, the read-only transcript index, the conversation store with 15
+notes index and code retrieval, the read-only transcript index, the conversation store with 16
 readers, settled ingest, sharing and the worker (with an optional, off-by-default DeepSeek
 tagging adapter), handoff packs, dream (verify, curate, distill, budget, skills, open-question
 candidates), OKF v0.2 export and import, the Obsidian projection and the read-only HTTP service
