@@ -235,34 +235,44 @@ def test_race_registration_during_build_is_not_swallowed(tmp_path: Path) -> None
     build = multiprocessing.Process(
         target=_run_build, args=(str(root), str(database), queue)
     )
-    build.start()
-    lock_path = tmp_path / f"{database.name}.lock"
-    assert _wait_for_lock_holder(
-        lock_path, time.time() + LOCK_ACQUIRE_DEADLINE_SECONDS
-    ), "catalogue rebuild did not acquire its lock before the deadline"
-    assert build.is_alive(), "catalogue rebuild exited while its lock was held"
-    record = multiprocessing.Process(
-        target=_run_record,
-        args=(str(database), "probe-race", queue, authority_head, counts, kind_set),
-    )
-    record.start()
-    results = _collect(queue, expected=2, deadline=time.time() + 120)
-    build.join(timeout=30)
-    record.join(timeout=30)
-    _stop(build)
-    _stop(record)
-    assert "build" in results, f"build did not report within the deadline: {results}"
-    assert results["build"][0] == "ok", f"build failed: {results['build']}"
-    assert "probe-race" in results, f"record did not report within the deadline: {results}"
-    assert results["probe-race"][0] == "ok", (
-        f"registration did not complete: {results['probe-race']}"
-    )
-    names = _projection_names(database)
-    assert "probe-race" in names, (
-        f"registration completed ({results['probe-race']}) but is absent after the "
-        f"build ({sorted(names)}): the build swallowed a completed registration"
-    )
-    assert _quick_check(database) == "ok"
+    record: multiprocessing.Process | None = None
+    try:
+        build.start()
+        lock_path = tmp_path / f"{database.name}.lock"
+        assert _wait_for_lock_holder(
+            lock_path, time.time() + LOCK_ACQUIRE_DEADLINE_SECONDS
+        ), "catalogue rebuild did not acquire its lock before the deadline"
+        assert build.is_alive(), "catalogue rebuild exited while its lock was held"
+        record = multiprocessing.Process(
+            target=_run_record,
+            args=(str(database), "probe-race", queue, authority_head, counts, kind_set),
+        )
+        record.start()
+        results = _collect(queue, expected=2, deadline=time.time() + 120)
+        build.join(timeout=30)
+        record.join(timeout=30)
+        assert "build" in results, f"build did not report within the deadline: {results}"
+        assert results["build"][0] == "ok", f"build failed: {results['build']}"
+        assert "probe-race" in results, (
+            f"record did not report within the deadline: {results}"
+        )
+        assert results["probe-race"][0] == "ok", (
+            f"registration did not complete: {results['probe-race']}"
+        )
+        names = _projection_names(database)
+        assert "probe-race" in names, (
+            f"registration completed ({results['probe-race']}) but is absent after the "
+            f"build ({sorted(names)}): the build swallowed a completed registration"
+        )
+        assert _quick_check(database) == "ok"
+    finally:
+        _stop(build)
+        if build.pid is not None:
+            build.join(timeout=5)
+        if record is not None:
+            _stop(record)
+            if record.pid is not None:
+                record.join(timeout=5)
 
 
 def test_lock_wait_raises_error_not_silent_success(tmp_path: Path) -> None:
