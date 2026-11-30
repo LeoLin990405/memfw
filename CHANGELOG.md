@@ -15,6 +15,45 @@ projections out of the vault; see the 0.4.0
 [Compatibility / upgrade notes](#compatibility--upgrade-notes) and, for
 `0.1.x` → `0.2.0`, [Compatibility and upgrade](#compatibility-and-upgrade).
 
+## [0.8.0] — 未发布
+
+Provisional candidate on `codex/release-080-preview`. This is a local
+integration preview; final release gates are pending. It is not merged to
+`main`, tagged, or published.
+
+### Added
+
+- Optional all-term FTS fallback with bounded query expansion; reranking
+  backends for llama.cpp and TEI; embedder fingerprint checks; source-split
+  reporting; placement reports; and the `eval.tool` run and tuning commands.
+
+### Changed
+
+- Reranking remains disabled by default. Evaluation output now constrains
+  rerank metadata, omits `query_shape` from summaries, and uses the embedder
+  fingerprint contract. `check_embedder` fails closed on a mismatch.
+
+### Fixed
+
+- Corrected FTS fallback behavior and diagnostics, evaluation result handling
+  and `None` counts, and reranker handling of response codes, non-finite
+  scores, and batch sizes.
+
+### Security
+
+- Notes-layer reranking applies a loopback endpoint check. Evaluation HTTP
+  requests do not follow redirects or use proxy environment variables, and
+  logs use short reason codes.
+
+### Known limitations
+
+- The A2.19 public evaluation used `eval/banks/public-v1` development data
+  (105 queries). Its approved low-load p95 comparison measured a 0.328 ms
+  increase; final-candidate reruns remain pending. No private evaluation is
+  included in this record.
+- Full-suite, acceptance, release-gate, and independent review evidence for
+  the integrated candidate is pending. See [the 0.8.0 test record](docs/testing/0.8.0.md).
+
 ## [0.7.0] — 未发布
 
 Candidate on `release/0.7.0-merge` (tested at `1d0875f8`). Not merged to

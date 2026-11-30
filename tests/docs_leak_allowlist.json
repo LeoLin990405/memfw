@@ -3,7 +3,7 @@
   "entries": [
     {
       "path": "CHANGELOG.md",
-      "line": 355,
+      "line": 394,
       "rule": "tailnet_domain",
       "sha256_prefix": "34945e50e15c",
       "reason": "Release notes describing Tailscale MagicDNS domain redaction behavior"
@@ -640,7 +640,7 @@
     },
     {
       "path": "src/memfw/notes/index.py",
-      "line": 232,
+      "line": 238,
       "rule": "secret_bearer",
       "sha256_prefix": "01cbc7519cf0",
       "reason": "Production HTTP Authorization header builder using configured runtime API key"
@@ -654,21 +654,21 @@
     },
     {
       "path": "tests/acceptance/eval_tool_080/test_by_source.py",
-      "line": 1035,
+      "line": 1045,
       "rule": "home_path",
       "sha256_prefix": "dbf36d7a2f63",
       "reason": "Negative leak assertion checking eval output excludes OS home directory prefixes"
     },
     {
       "path": "tests/acceptance/eval_tool_080/test_rerank_switch.py",
-      "line": 855,
+      "line": 866,
       "rule": "private_ipv4",
       "sha256_prefix": "d48281f4e1c9",
       "reason": "Synthetic RFC 1918 endpoint fixture testing non-loopback reranker rejection"
     },
     {
       "path": "tests/acceptance/eval_tool_080/test_rerank_switch.py",
-      "line": 856,
+      "line": 867,
       "rule": "private_ipv4",
       "sha256_prefix": "3f216bfc7bd0",
       "reason": "Synthetic RFC 1918 endpoint fixture testing non-loopback reranker rejection"
@@ -689,7 +689,7 @@
     },
     {
       "path": "tests/acceptance/write_gate_070/test_write_gate_gaps_mx15.py",
-      "line": 604,
+      "line": 632,
       "rule": "secret_sk",
       "sha256_prefix": "adf3e3ae4c92",
       "reason": "Synthetic OpenSSH hardware security key entry fixture in write-gate acceptance test"

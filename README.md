@@ -12,14 +12,14 @@ Markdown is the source of truth · hash-linked JSONL events · rebuildable FTS5 
 
 <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue?style=flat-square" alt="License"></a>
 <a href="https://www.python.org/"><img src="https://img.shields.io/badge/python-3.11%2B-3776AB?style=flat-square&logo=python&logoColor=white" alt="Python 3.11+"></a>
-<a href="#-status-and-boundaries"><img src="https://img.shields.io/badge/candidate-v0.7.0-2563EB?style=flat-square" alt="0.7.0 candidate"></a>
+<a href="#-status-and-boundaries"><img src="https://img.shields.io/badge/candidate-v0.8.0-2563EB?style=flat-square" alt="0.8.0 candidate"></a>
 <a href="#-mcp-tools"><img src="https://img.shields.io/badge/MCP-15_tools_(%2B3_opt--in),_3_resources_(%2B1_opt--in)-8B5CF6?style=flat-square" alt="15 MCP tools (+3 opt-in), 3 resources (+1 opt-in)"></a>
 <a href="#-conversation-store-every-agent-one-place"><img src="https://img.shields.io/badge/agent_readers-16-10B981?style=flat-square" alt="16 agent readers"></a>
 <a href="#-architecture-layers-and-ports"><img src="https://img.shields.io/badge/ports-13-0EA5E9?style=flat-square" alt="13 ports"></a>
 <a href="#-optional-adapters"><img src="https://img.shields.io/badge/adapters-12_(off_by_default)-64748B?style=flat-square" alt="12 adapters (off by default)"></a>
 <a href="#evaluation"><img src="https://img.shields.io/badge/evaluation-bounded-D97706?style=flat-square" alt="Bounded evaluation"></a>
 
-<sub>This isolated branch is a 0.7.0 candidate. Historical measured test results are in <a href="docs/testing/0.7.0.md">the 0.7.0 test record</a>. The latest tagged release remains v0.5.0; this candidate has not been published.</sub>
+<sub>This isolated branch is a provisional 0.8.0 candidate. Measured 0.7.0 results are in <a href="docs/testing/0.7.0.md">the 0.7.0 test record</a>; 0.8.0 validation status is in <a href="docs/testing/0.8.0.md">the 0.8.0 test record</a>. The latest tagged release remains v0.5.0; this candidate has not been published.</sub>
 
 </div>
 
@@ -317,7 +317,7 @@ Raw lines are never copied, and memfw never writes to an agent's own storage.
 `--settled-minutes N` skips sessions active in the last `N` minutes and marks the settled ones
 archived (`memfw conversations list --with-archive-state` / `--archived-only`).
 
-**15 registered readers** (`memfw history agents` lists them and which stores exist on this
+**16 registered readers** (`memfw history agents` lists them and which stores exist on this
 machine, including the isolated homes of orchestrated workers):
 
 | Reader | Agent or app | Default store |

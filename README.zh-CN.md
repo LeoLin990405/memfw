@@ -12,7 +12,7 @@ Markdown 即真相 · 哈希链 JSONL 事件 · 可重建 FTS5 索引 · 先核�
 
 <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue?style=flat-square" alt="License"></a>
 <a href="https://www.python.org/"><img src="https://img.shields.io/badge/python-3.11%2B-3776AB?style=flat-square&logo=python&logoColor=white" alt="Python 3.11+"></a>
-<a href="#-现状与边界"><img src="https://img.shields.io/badge/candidate-v0.7.0-2563EB?style=flat-square" alt="0.7.0 candidate"></a>
+<a href="#-现状与边界"><img src="https://img.shields.io/badge/candidate-v0.8.0-2563EB?style=flat-square" alt="0.8.0 candidate"></a>
 <a href="#-mcp-工具"><img src="https://img.shields.io/badge/MCP-15_tools_(%2B3_opt--in),_3_resources_(%2B1_opt--in)-8B5CF6?style=flat-square" alt="15 MCP tools (+3 opt-in), 3 resources (+1 opt-in)"></a>
 <a href="#-会话库所有-agent-汇到一处"><img src="https://img.shields.io/badge/agent_readers-16-10B981?style=flat-square" alt="16 agent readers"></a>
 <a href="#-架构分层与端口"><img src="https://img.shields.io/badge/ports-13-0EA5E9?style=flat-square" alt="13 ports"></a>
@@ -195,7 +195,7 @@ memfw 0.3.0 的 reader 遇到带 `attach` 事件的 vault 会直接拒绝工作�
 
 `memfw history ingest` 读取各个 agent 自己的会话文件，把规范化后的对话轮次写进同一个本地库（`~/.local/share/memfw/conversations.sqlite`）。它是增量的：没变的会话直接跳过，追加的部分从上次存到的那一轮接着读。每一轮写入前，所有文本字段都要过一遍密钥扫描：一旦命中，整轮扣下不存；其余内容一律脱敏后再写。原始行从不复制，memfw 也从不改动 agent 自己的存储。加上 `--settled-minutes N` 会跳过最近 `N` 分钟内还有动静的会话，并把已经沉淀下来的会话标为已归档（`memfw conversations list --with-archive-state` / `--archived-only` 可以查看）。
 
-**已注册 15 个 reader**（`memfw history agents` 会列出它们，以及本机上实际存在哪些会话目录，包括编排 worker 的隔离 HOME）：
+**已注册 16 个 reader**（`memfw history agents` 会列出它们，以及本机上实际存在哪些会话目录，包括编排 worker 的隔离 HOME）：
 
 | reader | agent 或应用 | 默认会话目录 |
 |---|---|---|
@@ -602,7 +602,7 @@ memfw 用小 PR 推进，每个 PR 只做一件事；截至 2026-11-20，已有 
 
 ## 📍 现状与边界
 
-发版状态：**0.6.0 候选**，在 `release/0.6.0-r3`。还没合进 `main`，没打 tag，也没发布。最近一次打标签的版本仍是 **v0.5.0**（2026-11-20）。Apache-2.0 许可，在单机上离线运行，没有发布到 PyPI。已经实现：vault 与哈希链事件日志、保留策略与 `10MB` 预算、可重建的 FTS5 索引与读路径（按词匹配、概念别名、多跳）、认知类型、因果分级与经人审核的经验点、带十三个端口和 `memfw.runtime` 组装根的分层内核、`two_stage` 召回、带槽位、资源和 `if_version` 的上下文包 v2、待解问题、召回标签与佐证、概念层级与关系类型表、隐私级别与按需开启的 clearance、MCP 服务、notes 索引与代码检索、只读转录索引、带 15 个 reader 的会话库、跳过进行中会话的 settled 导入、共享与 worker（附一个默认关闭的 DeepSeek 打标签适配器）、交接包、dream（核对、整理、提炼、预算、技能、待解问题候选）、OKF v0.2 导出与导入、Obsidian 投影，以及只读 HTTP 服务（`memfw-http/2`）。这个候选另外有可选的召回内核、统一的笔记分块、对话 v3、做梦 v0、searchable memory、Qdrant 召回路径和 remote 适配器。逐条变更见 [`CHANGELOG.md`](CHANGELOG.md)。
+发版状态：**0.8.0 候选（临时）**。还没合进 `main`，没打 tag，也没发布。最近一次打标签的版本仍是 **v0.5.0**。本候选包含 16 个会话 reader；0.7.0 的历史测试记录和 0.8.0 的当前验证状态分别见 [`docs/testing/0.7.0.md`](docs/testing/0.7.0.md) 与 [`docs/testing/0.8.0.md`](docs/testing/0.8.0.md)。逐条变更见 [`CHANGELOG.md`](CHANGELOG.md)。
 
 各版本加了什么、`main` 上已有什么、接下来做什么，见[迭代](#-迭代)。
 
