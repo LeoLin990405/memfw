@@ -58,6 +58,8 @@ artifacts = ["src/memfw/agents/prompts/*.txt", "src/memfw/eval_data/**/*.json"]
 members = [
     "packages/memfw-ports",
     "packages/memfw-recall",
+    "packages/memfw-catalog",
+    "packages/memfw-catalog-contract",
     "packages/memfw-pipeline",
     "packages/memfw-wiki-gate",
     "packages/adapters/memfw-adapter-deepseek",

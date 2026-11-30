@@ -18,5 +18,8 @@ memfw-catalog = "memfw_catalog.cli:main"
 [project.entry-points."memfw.catalog"]
 shadow = "memfw_catalog.builder:CatalogBuilder"
 
+[tool.uv.sources]
+memfw-catalog-contract = { workspace = true }
+
 [tool.hatch.build.targets.wheel]
 packages = ["src/memfw_catalog"]

@@ -41,6 +41,7 @@ bm25s = "memfw_adapter_bm25s:SPEC"
 
 [tool.uv.sources]
 memfw-ports = { workspace = true }
+memfw-catalog-contract = { workspace = true }
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/memfw_adapter_bm25s"]
