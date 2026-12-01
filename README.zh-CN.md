@@ -19,7 +19,7 @@ Markdown 即真相 · 哈希链 JSONL 事件 · 可重建 FTS5 索引 · 先核�
 <a href="#-可选适配器"><img src="https://img.shields.io/badge/adapters-12_(off_by_default)-64748B?style=flat-square" alt="12 adapters (off by default)"></a>
 <a href="#评估"><img src="https://img.shields.io/badge/evaluation-bounded-D97706?style=flat-square" alt="Bounded evaluation"></a>
 
-<sub>这是一支隔离的 0.8.0 预览分支。继承的 0.7.0 测试记录见<a href="docs/testing/0.7.0.md">0.7.0 测试记录</a>，当前验证状态见<a href="docs/testing/0.8.0.md">0.8.0 测试记录</a>。最近一次打标签的版本仍是 v0.5.0。这个预览尚未发布。</sub>
+<sub>这支隔离的 0.8.0 预览仍处于 HOLD。当前本地验证结果见<a href="docs/testing/0.8.0.md">0.8.0 测试记录</a>，继承的 0.7.0 测试记录见<a href="docs/testing/0.7.0.md">0.7.0 测试记录</a>。最近一次打标签的版本仍是 v0.5.0。这个候选尚未发布。</sub>
 
 </div>
 
@@ -602,7 +602,7 @@ memfw 用小 PR 推进，每个 PR 只做一件事；截至 2026-11-20，已有 
 
 ## 📍 现状与边界
 
-发版状态：**0.8.0 候选（临时）**。还没合进 `main`，没打 tag，也没发布。最近一次打标签的版本仍是 **v0.5.0**。本候选包含 16 个会话 reader；0.7.0 的历史测试记录和 0.8.0 的当前验证状态分别见 [`docs/testing/0.7.0.md`](docs/testing/0.7.0.md) 与 [`docs/testing/0.8.0.md`](docs/testing/0.8.0.md)。逐条变更见 [`CHANGELOG.md`](CHANGELOG.md)。
+0.8.0 临时候选 `d1a84860` 目前处于 **HOLD**。Python 3.11 全量只有已登记的 B2 耗时失败。Python 3.14 全量通过。B2 隔离复跑在两版 Python 都通过。Gitea run 305 为 3/6。0.7.0 recheck（run 306）为 4/6。该候选没有私有配对评估或受控 live Fleet 评估的合格回执。候选尚未合进 `main`、打 tag 或发布。最近一次打标签的版本仍是 **v0.5.0**。本候选包含 16 个会话 reader；0.7.0 的历史测试记录和 0.8.0 的当前验证状态分别见 [`docs/testing/0.7.0.md`](docs/testing/0.7.0.md) 与 [`docs/testing/0.8.0.md`](docs/testing/0.8.0.md)。逐条变更见 [`CHANGELOG.md`](CHANGELOG.md)。
 
 各版本加了什么、`main` 上已有什么、接下来做什么，见[迭代](#-迭代)。
 

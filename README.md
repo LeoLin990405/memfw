@@ -19,7 +19,7 @@ Markdown is the source of truth · hash-linked JSONL events · rebuildable FTS5 
 <a href="#-optional-adapters"><img src="https://img.shields.io/badge/adapters-12_(off_by_default)-64748B?style=flat-square" alt="12 adapters (off by default)"></a>
 <a href="#evaluation"><img src="https://img.shields.io/badge/evaluation-bounded-D97706?style=flat-square" alt="Bounded evaluation"></a>
 
-<sub>This isolated branch is a provisional 0.8.0 candidate. Measured 0.7.0 results are in <a href="docs/testing/0.7.0.md">the 0.7.0 test record</a>; 0.8.0 validation status is in <a href="docs/testing/0.8.0.md">the 0.8.0 test record</a>. The latest tagged release remains v0.5.0; this candidate has not been published.</sub>
+<sub>This isolated 0.8.0 preview remains on HOLD. Local validation results are in <a href="docs/testing/0.8.0.md">the 0.8.0 test record</a>. Measured 0.7.0 results are in <a href="docs/testing/0.7.0.md">the 0.7.0 test record</a>. The latest tagged release remains v0.5.0. This candidate has not been published.</sub>
 
 </div>
 
@@ -1017,11 +1017,17 @@ Full evidence and limits: [`docs/evaluation.md`](docs/evaluation.md).
 
 ## 📍 Status and boundaries
 
-Release status: **provisional 0.8.0 candidate** on `codex/release-080-preview`. Not merged to `main`,
-not tagged, and not published. The latest tagged release is still **v0.5.0**
-(2026-11-20). Apache-2.0; runs offline on one machine; not published
-to PyPI. Implemented: the vault and hash-linked event log, retention and the `10MB` budget, the
-disposable FTS5 index and the read path (per-term matching, concept aliases, multi-hop),
+The provisional 0.8.0 candidate on `codex/release-080-preview` remains on
+**HOLD**. The Python 3.11 full run has only the registered B2 timing failure.
+The Python 3.14 full run passed. The exact B2 node passed isolated reruns on
+both Python versions. Gitea run 305 completed 3/6 checks. The 0.7.0 recheck
+(run 306) completed 4/6. No qualifying receipts are available for the private
+paired evaluation or controlled live Fleet evaluation on this candidate.
+This candidate is not merged to `main`, tagged, or published. The latest tagged
+release is still **v0.5.0** (2026-11-20). The license is Apache-2.0. It runs
+offline on one machine. The product includes the vault and hash-linked event
+log, retention and the `10MB` budget, the disposable FTS5 index and the read
+path (per-term matching, concept aliases, multi-hop),
 epistemic types, causal grades and reviewed experience points, the layered core with thirteen
 ports and the `memfw.runtime` composition root, `two_stage` recall, context packs v2 with
 slots, resources and `if_version`, open questions, recall labels and corroboration, the concept
