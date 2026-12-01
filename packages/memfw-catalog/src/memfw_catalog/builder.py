@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import fcntl
 import hashlib
 import json
 import math
@@ -13,8 +12,7 @@ import tempfile
 import time
 import unicodedata
 from collections import defaultdict
-from collections.abc import Iterator, Mapping, Sequence
-from contextlib import contextmanager
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, fields
 from datetime import UTC, date, datetime
 from pathlib import Path
@@ -34,6 +32,8 @@ from memfw_catalog_contract import (
     parse_object_ref,
 )
 
+from .errors import CatalogError
+from .locking import configured_catalog_lock_timeout_seconds, exclusive_catalog_lock
 from .store import create_schema
 
 _yaml: ModuleType | None
@@ -195,10 +195,6 @@ def _sensitivity_field_class(raw: object) -> str | None:
     if isinstance(raw, dict) and len(raw) == 0:
         return None
     return "unknown"
-
-
-class CatalogError(Exception):
-    """A build failed without changing the previous catalogue."""
 
 
 class LegacyConflictError(CatalogError):
@@ -572,20 +568,6 @@ class CatalogBuilder:
         for path in paths:
             self._read(path)
 
-    @contextmanager
-    def _exclusive(self, destination: Path) -> Iterator[None]:
-        lock_path = destination.with_name(destination.name + ".lock")
-        descriptor = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
-        try:
-            try:
-                fcntl.flock(descriptor, fcntl.LOCK_EX)
-            except BlockingIOError as exc:
-                raise CatalogError("catalog_build_locked") from exc
-            yield
-        finally:
-            fcntl.flock(descriptor, fcntl.LOCK_UN)
-            os.close(descriptor)
-
     def build(
         self,
         database: str | os.PathLike[str],
@@ -596,16 +578,18 @@ class CatalogBuilder:
     ) -> BuildResult:
         started = time.perf_counter()
         destination = Path(database).absolute()
-        if destination.is_symlink():
-            raise CatalogError("catalog_database_symlink")
         destination.parent.mkdir(parents=True, exist_ok=True)
         temporary: Path | None = None
         try:
-            with self._exclusive(destination):
+            # The shared writer lock covers the complete read-modify-write, including
+            # the authority scan, temporary database validation, and atomic publish.
+            with exclusive_catalog_lock(
+                destination, timeout_seconds=configured_catalog_lock_timeout_seconds()
+            ):
                 self._snapshot.clear()
                 self._stat_snapshot.clear()
-                self._preflight(edges_db, related_db, entities_db, meta_index)
                 old = self._read_old(destination)
+                self._preflight(edges_db, related_db, entities_db, meta_index)
                 objects, files, links, legacy_ids = self._scan_authority(old)
                 self._load_candidates(files, links)
                 self._load_k3(files, edges_db, related_db, entities_db, objects, links)
@@ -624,7 +608,10 @@ class CatalogBuilder:
                     != item.input_hash
                     for ref, item in objects.items()
                 )
-                generation = old.generation + 1
+                generation = max(
+                    (int(row["generation"]) for row in old.projections),
+                    default=old.generation,
+                ) + 1
                 descriptor, temporary_name = tempfile.mkstemp(
                     prefix=destination.name + ".", suffix=".tmp", dir=destination.parent
                 )
@@ -642,6 +629,7 @@ class CatalogBuilder:
                 )
                 self._validate_snapshot()
                 os.replace(temporary, destination)
+                temporary = None
         except BaseException:
             if temporary is not None:
                 self._remove_temporary(temporary)
@@ -660,6 +648,14 @@ class CatalogBuilder:
         empty = _OldState({}, set(), [], 0, {}, {})
         if not database.exists():
             return empty
+        try:
+            if database.stat(follow_symlinks=False).st_size == 0:
+                # A process can die after SQLite creates the destination file but
+                # before it initializes the schema. There is no prior catalog state
+                # to reuse, so rebuild this empty placeholder from L0.
+                return empty
+        except OSError as exc:
+            raise CatalogError("invalid_existing_catalog") from exc
         connection = _readonly_connection(database)
         try:
             objects = {
@@ -1761,9 +1757,9 @@ class CatalogBuilder:
             connection.commit()
             connection.close()
             connection = None
+            os.chmod(temporary, 0o600)
             with temporary.open("rb") as stream:
                 os.fsync(stream.fileno())
-            os.chmod(temporary, 0o600)
         except BaseException:
             if connection is not None:
                 try:

@@ -45,6 +45,11 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Final
 
+from memfw.ports.fts import (
+    FTS_TERM_FALLBACK_ERROR,
+    FtsTermFallback,
+    validate_fts_term_fallback,
+)
 from memfw.ports.privacy import PRIVACY_LEVELS
 from memfw.projection import ProjectionError, lifecycle_source_from_config
 from memfw.recall.fusion import DEFAULT_FUSION_MODE, FusionConfig
@@ -68,11 +73,12 @@ class NotesWiring:
 
 @dataclass(frozen=True, slots=True)
 class RecallWiring:
-    """The checked ``runtime.recall`` wiring keys (all ``None``: the defaults)."""
+    """The checked ``runtime.recall`` and top-level ``recall`` wiring keys."""
 
     lifecycle_source: Path | None = None
     notes: NotesWiring | None = None
     fusion: FusionConfig | None = None
+    fts_term_fallback: FtsTermFallback | None = None
 
 
 def _path(value: Any, root: Path, code: str) -> Path:
@@ -137,17 +143,37 @@ def _fusion(raw: Any) -> FusionConfig | None:
         raise RecallAdapterError("bad_fusion") from exc
 
 
-def parse_wiring(config: Mapping[str, Any], *, root: Path) -> RecallWiring:
-    """The ``runtime.recall`` wiring of a parsed ``vault.yaml`` (none without the keys)."""
+def _fts_term_fallback(raw: Any) -> FtsTermFallback | None:
+    if raw is None:
+        return None
+    if not isinstance(raw, Mapping):
+        raise RecallAdapterError("bad_fts_term_fallback", message=FTS_TERM_FALLBACK_ERROR)
+    fts = raw.get("fts")
+    if fts is None:
+        return None
+    if not isinstance(fts, Mapping):
+        raise RecallAdapterError("bad_fts_term_fallback", message=FTS_TERM_FALLBACK_ERROR)
+    term_fallback = fts.get("term_fallback")
+    if term_fallback is None:
+        return None
+    try:
+        return validate_fts_term_fallback(term_fallback)
+    except ValueError as exc:
+        raise RecallAdapterError("bad_fts_term_fallback", message=str(exc)) from exc
 
+
+def parse_wiring(config: Mapping[str, Any], *, root: Path) -> RecallWiring:
+    """The ``runtime.recall`` and ``recall.fts`` wiring of a parsed ``vault.yaml``."""
+
+    term_fallback = _fts_term_fallback(config.get("recall"))
     section = config.get("runtime")
     if section is None:
-        return RecallWiring()
+        return RecallWiring(fts_term_fallback=term_fallback)
     if not isinstance(section, Mapping):
         raise RecallAdapterError("bad_config")
     recall = section.get("recall")
     if recall is None:
-        return RecallWiring()
+        return RecallWiring(fts_term_fallback=term_fallback)
     if not isinstance(recall, Mapping):
         raise RecallAdapterError("bad_config")
     try:
@@ -158,6 +184,7 @@ def parse_wiring(config: Mapping[str, Any], *, root: Path) -> RecallWiring:
         lifecycle_source=lifecycle,
         notes=_notes(recall.get("notes"), root),
         fusion=_fusion(recall.get("fusion")),
+        fts_term_fallback=term_fallback,
     )
 
 

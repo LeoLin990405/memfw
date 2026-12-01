@@ -1,0 +1,42 @@
+[
+  {
+    "name": "memory",
+    "memory": true,
+    "bm25s": false,
+    "qdrant": false,
+    "multihop": false,
+    "fusion": "fill",
+    "weights": {},
+    "rerank": false
+  },
+  {
+    "name": "memory-hop",
+    "memory": true,
+    "bm25s": false,
+    "qdrant": false,
+    "multihop": true,
+    "fusion": "fill",
+    "weights": {},
+    "rerank": false
+  },
+  {
+    "name": "memory-bm25s",
+    "memory": true,
+    "bm25s": true,
+    "qdrant": false,
+    "multihop": false,
+    "fusion": "rrf",
+    "weights": {"memory": 1, "bm25s": 1},
+    "rerank": false
+  },
+  {
+    "name": "memory-qdrant",
+    "memory": true,
+    "bm25s": false,
+    "qdrant": true,
+    "multihop": false,
+    "fusion": "fill",
+    "weights": {},
+    "rerank": false
+  }
+]

@@ -12,14 +12,14 @@ Markdown is the source of truth · hash-linked JSONL events · rebuildable FTS5 
 
 <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue?style=flat-square" alt="License"></a>
 <a href="https://www.python.org/"><img src="https://img.shields.io/badge/python-3.11%2B-3776AB?style=flat-square&logo=python&logoColor=white" alt="Python 3.11+"></a>
-<a href="#-status-and-boundaries"><img src="https://img.shields.io/badge/candidate-v0.7.0-2563EB?style=flat-square" alt="0.7.0 candidate"></a>
+<a href="#-status-and-boundaries"><img src="https://img.shields.io/badge/candidate-v0.8.0-2563EB?style=flat-square" alt="0.8.0 candidate"></a>
 <a href="#-mcp-tools"><img src="https://img.shields.io/badge/MCP-15_tools_(%2B3_opt--in),_3_resources_(%2B1_opt--in)-8B5CF6?style=flat-square" alt="15 MCP tools (+3 opt-in), 3 resources (+1 opt-in)"></a>
 <a href="#-conversation-store-every-agent-one-place"><img src="https://img.shields.io/badge/agent_readers-16-10B981?style=flat-square" alt="16 agent readers"></a>
 <a href="#-architecture-layers-and-ports"><img src="https://img.shields.io/badge/ports-13-0EA5E9?style=flat-square" alt="13 ports"></a>
 <a href="#-optional-adapters"><img src="https://img.shields.io/badge/adapters-12_(off_by_default)-64748B?style=flat-square" alt="12 adapters (off by default)"></a>
 <a href="#evaluation"><img src="https://img.shields.io/badge/evaluation-bounded-D97706?style=flat-square" alt="Bounded evaluation"></a>
 
-<sub>This isolated branch is a 0.7.0 candidate. Historical measured test results are in <a href="docs/testing/0.7.0.md">the 0.7.0 test record</a>. The latest tagged release remains v0.5.0; this candidate has not been published.</sub>
+<sub>This isolated 0.8.0 preview remains on HOLD. Local validation results are in <a href="docs/testing/0.8.0.md">the 0.8.0 test record</a>. Measured 0.7.0 results are in <a href="docs/testing/0.7.0.md">the 0.7.0 test record</a>. The latest tagged release remains v0.5.0. This candidate has not been published.</sub>
 
 </div>
 
@@ -75,7 +75,7 @@ agent CLIs / apps ──readers──► conversation store (local, redacted)
                                 read-only; they do not write the vault
 ```
 
-**On this branch (0.6.0 candidate), one line each:**
+**On this branch (0.8.0 candidate), one line each:**
 
 - The bounded recall kernel calls only the providers the boundary names. `Runtime.build_recall_kernel()` builds it. Default search stays `hybrid`.
 - `RecallProvider` adapters sit on that kernel. FTS and the conversation store are built in; QMD, bm25s, Qdrant, and remote run only when configured.
@@ -317,7 +317,7 @@ Raw lines are never copied, and memfw never writes to an agent's own storage.
 `--settled-minutes N` skips sessions active in the last `N` minutes and marks the settled ones
 archived (`memfw conversations list --with-archive-state` / `--archived-only`).
 
-**15 registered readers** (`memfw history agents` lists them and which stores exist on this
+**16 registered readers** (`memfw history agents` lists them and which stores exist on this
 machine, including the isolated homes of orchestrated workers):
 
 | Reader | Agent or app | Default store |
@@ -1011,22 +1011,28 @@ Full evidence and limits: [`docs/evaluation.md`](docs/evaluation.md).
 | [`docs/note-chunking.md`](docs/note-chunking.md) | the one note chunker shared by QMD, bm25s, and Qdrant |
 | [`docs/fallback.md`](docs/fallback.md) | the shared fallback switch |
 | [`docs/qmd-query.md`](docs/qmd-query.md) | QMD query keywords |
-| [`docs/testing/0.6.0.md`](docs/testing/0.6.0.md) | measured counts for this candidate |
+| [`docs/testing/0.6.0.md`](docs/testing/0.6.0.md), [`docs/testing/0.7.0.md`](docs/testing/0.7.0.md), [`docs/testing/0.8.0.md`](docs/testing/0.8.0.md) | measured results and current validation status by candidate |
 | [`contracts/conversations-v3.md`](contracts/conversations-v3.md), [`contracts/searchable-memory-v1.md`](contracts/searchable-memory-v1.md), [`contracts/qdrant-recall-v1.md`](contracts/qdrant-recall-v1.md), [`contracts/remote-recall-v1.md`](contracts/remote-recall-v1.md), [`contracts/note-ingest-v1.md`](contracts/note-ingest-v1.md), [`contracts/note-query-keywords-v1.md`](contracts/note-query-keywords-v1.md), [`contracts/fallback-switch-v1.md`](contracts/fallback-switch-v1.md), [`contracts/source-split-report-v1.md`](contracts/source-split-report-v1.md) | 0.6.0 contracts on this branch |
 | [`docs/legacy-design-notes.md`](docs/legacy-design-notes.md) | earlier design notes (historical) |
 
 ## 📍 Status and boundaries
 
-Release status: **0.6.0 candidate** on `release/0.6.0-r3`. Not merged to `main`,
-not tagged, and not published. The latest tagged release is still **v0.5.0**
-(2026-11-20). Apache-2.0; runs offline on one machine; not published
-to PyPI. Implemented: the vault and hash-linked event log, retention and the `10MB` budget, the
-disposable FTS5 index and the read path (per-term matching, concept aliases, multi-hop),
+The provisional 0.8.0 candidate on `codex/release-080-preview` remains on
+**HOLD**. The Python 3.11 full run has only the registered B2 timing failure.
+The Python 3.14 full run passed. The exact B2 node passed isolated reruns on
+both Python versions. Gitea run 305 completed 3/6 checks. The 0.7.0 recheck
+(run 306) completed 4/6. No qualifying receipts are available for the private
+paired evaluation or controlled live Fleet evaluation on this candidate.
+This candidate is not merged to `main`, tagged, or published. The latest tagged
+release is still **v0.5.0** (2026-11-20). The license is Apache-2.0. It runs
+offline on one machine. The product includes the vault and hash-linked event
+log, retention and the `10MB` budget, the disposable FTS5 index and the read
+path (per-term matching, concept aliases, multi-hop),
 epistemic types, causal grades and reviewed experience points, the layered core with thirteen
 ports and the `memfw.runtime` composition root, `two_stage` recall, context packs v2 with
 slots, resources and `if_version`, open questions, recall labels and corroboration, the concept
 taxonomy and relation-type table, privacy levels with opt-in clearance, the MCP servers, the
-notes index and code retrieval, the read-only transcript index, the conversation store with 15
+notes index and code retrieval, the read-only transcript index, the conversation store with 16
 readers, settled ingest, sharing and the worker (with an optional, off-by-default DeepSeek
 tagging adapter), handoff packs, dream (verify, curate, distill, budget, skills, open-question
 candidates), OKF v0.2 export and import, the Obsidian projection and the read-only HTTP service

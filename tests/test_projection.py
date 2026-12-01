@@ -297,7 +297,8 @@ def _cli_error(result: Any) -> None:
 
 def _cli_has(args: list[str], needle: str) -> bool:
     result = runner.invoke(app, [*args, "--help"])
-    return result.exit_code == 0 and needle in result.stdout
+    plain_stdout = re.sub(r"\x1b\[[0-9;]*m", "", result.stdout)
+    return result.exit_code == 0 and needle in plain_stdout
 
 
 needs_projection_cli = pytest.mark.skipif(

@@ -1,0 +1,1343 @@
+#!/usr/bin/env python3
+"""memfw-red-green: J3 red-green proof gate for newly added acceptance tests.
+
+Usage:
+    scripts/memfw-red-green --base <ref> --tip <ref> \\
+        [--suite tests/acceptance/<name>] [--strict] [--json out.json]
+
+Stdlib-only script (not part of the memfw product package).
+"""
+from __future__ import annotations
+
+import argparse
+import dataclasses
+import json
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+from pathlib import Path, PurePosixPath
+from typing import Any
+
+DEFAULT_SUITE = "tests/acceptance"
+
+CATEGORIES = (
+    "red_green_ok",
+    "green_on_base",
+    "dirty_red",
+    "red_on_tip",
+    "xpass_strict",
+)
+
+PROXY_ENV_VARS = (
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+    "NO_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "all_proxy",
+    "no_proxy",
+)
+
+GIT_OVERRIDE_ENV_VARS = (
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_COMMON_DIR",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+)
+
+MAX_DETAIL_CHARS = 300
+
+PLUGIN_SOURCE = r'''
+import json
+import os
+import sys
+from pathlib import Path
+
+
+def _isolate_sys_path():
+    raw_forbid = os.environ.get("MEMFW_RG_FORBID_ROOTS")
+    wt_raw = os.environ.get("MEMFW_RG_WORKTREE")
+    if not raw_forbid or not wt_raw:
+        return
+    try:
+        forbid_roots = [Path(p).resolve() for p in json.loads(raw_forbid) if p]
+    except Exception:
+        return
+    wt_root = Path(wt_raw).resolve()
+    filtered = []
+    for entry in sys.path:
+        if not entry:
+            filtered.append(entry)
+            continue
+        try:
+            resolved = Path(entry).resolve()
+        except OSError:
+            filtered.append(entry)
+            continue
+        if resolved == wt_root or wt_root in resolved.parents:
+            filtered.append(entry)
+            continue
+        if "site-packages" in resolved.parts or "dist-packages" in resolved.parts:
+            filtered.append(entry)
+            continue
+        if any(resolved == root or root in resolved.parents for root in forbid_roots):
+            continue
+        filtered.append(entry)
+    sys.path[:] = filtered
+
+
+_isolate_sys_path()
+
+import pytest  # noqa: E402
+
+_collected = []
+_collect_errors = {}
+_phase_reports = {}
+
+
+def _bounded_raw_text(value, limit=4000):
+    if value is None:
+        return None
+    text = str(value).strip()
+    if len(text) > limit:
+        text = text[:limit] + "..."
+    return text
+
+
+def _is_exc_name(head):
+    parts = head.split(".")
+    if not parts or not all(part.isidentifier() for part in parts):
+        return False
+    tail = parts[-1]
+    return (
+        tail.endswith("Error")
+        or tail.endswith("Exception")
+        or tail.endswith("Failure")
+        or tail == "Failed"
+    )
+
+
+def _extract_exc_from_longrepr(longrepr):
+    text = str(longrepr or "")
+    for line in reversed(text.splitlines()):
+        stripped = line.strip()
+        if stripped.startswith("E   "):
+            stripped = stripped[4:].strip()
+        if ":" in stripped:
+            head = stripped.split(":", 1)[0].strip()
+            if _is_exc_name(head):
+                return head, _bounded_raw_text(stripped)
+    return None, _bounded_raw_text(text)
+
+
+def pytest_collection_modifyitems(session, config, items):
+    target_path = os.environ.get("MEMFW_RG_TARGETS")
+    if target_path:
+        with open(target_path, encoding="utf-8") as fh:
+            targets = set(json.load(fh))
+        items[:] = [it for it in items if it.nodeid in targets]
+    _collected[:] = [it.nodeid for it in items]
+
+
+def pytest_collectreport(report):
+    if report.failed:
+        err_type, detail = _extract_exc_from_longrepr(report.longrepr)
+        _collect_errors[report.nodeid] = {
+            "nodeid": report.nodeid,
+            "error_type": err_type,
+            "detail": detail,
+        }
+
+
+@pytest.hookimpl(hookwrapper=True)
+def pytest_runtest_makereport(item, call):
+    outcome = yield
+    rep = outcome.get_result()
+    exc_type = None
+    exc_bases = []
+    exc_msg = None
+    if call.excinfo is not None:
+        exc_type = call.excinfo.typename
+        exc_bases = [cls.__name__ for cls in call.excinfo.type.__mro__]
+        exc_msg = _bounded_raw_text(call.excinfo.value)
+    longrepr_str = _bounded_raw_text(rep.longrepr) if rep.longrepr is not None else None
+    _phase_reports.setdefault(rep.nodeid, {})[rep.when] = {
+        "outcome": rep.outcome,
+        "wasxfail": getattr(rep, "wasxfail", None),
+        "exc_type": exc_type,
+        "exc_bases": exc_bases,
+        "exc_msg": exc_msg,
+        "longrepr": longrepr_str,
+    }
+
+
+def pytest_sessionfinish(session, exitstatus):
+    out_path = os.environ.get("MEMFW_RG_OUT")
+    if not out_path:
+        return
+    payload = {
+        "exitstatus": int(exitstatus),
+        "collected": _collected,
+        "collect_errors": _collect_errors,
+        "phases": _phase_reports,
+    }
+    with open(out_path, "w", encoding="utf-8") as fh:
+        json.dump(payload, fh)
+'''
+
+MEMFW_WRAPPER_TEMPLATE = """#!{python_bin}
+import json
+import os
+import sys
+from pathlib import Path
+
+wt_root = Path({wt_root!r}).resolve()
+wt_paths = {wt_paths!r}
+forbid_roots = [Path(p).resolve() for p in {forbid_roots!r} if p]
+
+filtered = []
+for entry in sys.path:
+    if not entry:
+        continue
+    try:
+        resolved = Path(entry).resolve()
+    except OSError:
+        filtered.append(entry)
+        continue
+    if resolved == wt_root or wt_root in resolved.parents:
+        filtered.append(entry)
+        continue
+    if "site-packages" in resolved.parts or "dist-packages" in resolved.parts:
+        filtered.append(entry)
+        continue
+    if any(resolved == root or root in resolved.parents for root in forbid_roots):
+        continue
+    filtered.append(entry)
+
+sys.path[:] = wt_paths + [p for p in filtered if p not in wt_paths]
+
+from memfw.cli import app
+sys.exit(app())
+"""
+
+
+class UsageError(Exception):
+    """Raised on invalid CLI arguments, git refs, repo, or suite paths (exit 2)."""
+
+
+@dataclasses.dataclass(frozen=True)
+class NodeRun:
+    status: str
+    phase: str
+    error_type: str | None = None
+    detail: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "status": self.status,
+            "phase": self.phase,
+            "error_type": self.error_type,
+            "detail": self.detail,
+        }
+
+
+@dataclasses.dataclass(frozen=True)
+class NodeVerdict:
+    nodeid: str
+    file: str
+    category: str
+    base: NodeRun
+    tip: NodeRun
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "nodeid": self.nodeid,
+            "file": self.file,
+            "category": self.category,
+            "base": self.base.to_dict(),
+            "tip": self.tip.to_dict(),
+        }
+
+
+def _clean_env(
+    extra: dict[str, str] | None = None,
+    *,
+    drop_keys: tuple[str, ...] = (),
+) -> dict[str, str]:
+    env = dict(os.environ)
+    for key in PROXY_ENV_VARS:
+        env.pop(key, None)
+    for key in drop_keys:
+        env.pop(key, None)
+    if extra:
+        env.update(extra)
+    return env
+
+
+def _run_git(
+    cwd: Path, *args: str, git_dir: Path | None = None
+) -> subprocess.CompletedProcess[str]:
+    cmd = ["git"]
+    if git_dir is not None:
+        cmd.extend(["--git-dir", str(git_dir)])
+    cmd.extend(args)
+    return subprocess.run(
+        cmd,
+        cwd=cwd,
+        env=_clean_env({"GIT_TERMINAL_PROMPT": "0"}, drop_keys=GIT_OVERRIDE_ENV_VARS),
+        capture_output=True,
+        text=True,
+    )
+
+
+def _discover_repo(cwd: Path) -> tuple[Path, Path]:
+    top = _run_git(cwd, "rev-parse", "--show-toplevel")
+    if top.returncode != 0 or not top.stdout.strip():
+        raise UsageError("not inside a git repository")
+    common = _run_git(cwd, "rev-parse", "--path-format=absolute", "--git-common-dir")
+    if common.returncode != 0 or not common.stdout.strip():
+        raise UsageError("could not resolve git common directory")
+    return Path(top.stdout.strip()).resolve(), Path(common.stdout.strip()).resolve()
+
+
+def _resolve_commit(repo_root: Path, ref: str, label: str) -> str:
+    stripped = ref.strip()
+    if not stripped or stripped != ref or ref.startswith("-"):
+        raise UsageError(f"invalid {label} ref: {ref!r}")
+    proc = _run_git(repo_root, "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}")
+    if proc.returncode != 0 or not proc.stdout.strip():
+        raise UsageError(f"cannot resolve {label} ref: {ref!r}")
+    return proc.stdout.strip()
+
+
+def _normalize_suite(suite: str | None) -> tuple[str, bool]:
+    if suite is None:
+        return DEFAULT_SUITE, False
+    raw = suite.strip()
+    if not raw:
+        raise UsageError("--suite cannot be empty")
+    if raw.startswith("/") or "\\" in raw or raw.startswith("~"):
+        raise UsageError(f"--suite must be a repository-relative POSIX path: {suite!r}")
+    posix = PurePosixPath(raw)
+    if posix.is_absolute() or ".." in posix.parts or any(p == "" for p in posix.parts):
+        raise UsageError(f"invalid --suite path: {suite!r}")
+    normalized = posix.as_posix().rstrip("/")
+    if normalized in ("", ".") or normalized.startswith("-"):
+        raise UsageError(f"invalid --suite path: {suite!r}")
+    return normalized, True
+
+
+def _validate_json_out(json_out: str | None) -> Path | None:
+    if json_out is None:
+        return None
+    if not json_out.strip():
+        raise UsageError("--json path cannot be empty")
+    if json_out.endswith("/") or json_out.endswith("\\"):
+        raise UsageError("--json target must be a file path, not a directory")
+    target = Path(json_out)
+    if target.exists() and target.is_dir():
+        raise UsageError("--json target is a directory")
+    parent = target.parent if str(target.parent) else Path(".")
+    if not parent.exists() or not parent.is_dir():
+        raise UsageError("--json parent directory does not exist")
+    if target.exists():
+        if not os.access(target, os.W_OK):
+            raise UsageError("--json target file is not writable")
+    elif not os.access(parent, os.W_OK):
+        raise UsageError("--json parent directory is not writable")
+    return target
+
+
+def _path_exists_in_commit(repo_root: Path, commit: str, rel_path: str) -> bool:
+    proc = _run_git(repo_root, "cat-file", "-e", f"{commit}:{rel_path}")
+    return proc.returncode == 0
+
+
+def _probe_python(python_bin: Path) -> tuple[bool, list[Path]]:
+    if not (python_bin.is_file() and os.access(python_bin, os.X_OK)):
+        return False, []
+    proc = subprocess.run(
+        [
+            str(python_bin),
+            "-c",
+            "import json, pytest, sys; print(json.dumps([sys.prefix, sys.base_prefix]))",
+        ],
+        env=_clean_env(),
+        capture_output=True,
+        text=True,
+    )
+    if proc.returncode != 0:
+        return False, []
+    try:
+        roots = [Path(p) for p in json.loads(proc.stdout.strip()) if p]
+    except Exception:
+        roots = []
+    return True, roots
+
+
+def _select_python(repo_root: Path) -> tuple[Path, list[Path]]:
+    candidates: list[Path] = []
+    env_venv = os.environ.get("MEMFW_VENV")
+    if env_venv:
+        candidates.append(Path(env_venv) / "bin" / "python")
+    candidates.append(repo_root / ".venv" / "bin" / "python")
+    candidates.append(Path(sys.executable))
+    script_repo = Path(__file__).resolve().parent.parent
+    candidates.append(script_repo / ".venv" / "bin" / "python")
+
+    seen: set[str] = set()
+    for cand in candidates:
+        key = str(cand)
+        if key in seen:
+            continue
+        seen.add(key)
+        ok, extra_roots = _probe_python(cand)
+        if ok:
+            return cand, extra_roots
+    raise UsageError("no python interpreter with pytest found (set MEMFW_VENV or create .venv)")
+
+
+def _worktree_import_paths(worktree: Path) -> list[str]:
+    entries: list[str] = [str(worktree)]
+    src_dir = worktree / "src"
+    if src_dir.is_dir():
+        entries.append(str(src_dir))
+    for pattern in ("packages/*/src", "packages/adapters/*/src"):
+        for pkg_src in sorted(worktree.glob(pattern)):
+            if pkg_src.is_dir():
+                entries.append(str(pkg_src))
+    return entries
+
+
+def _build_pythonpath(worktree: Path, plugin_dir: Path) -> str:
+    return os.pathsep.join([*_worktree_import_paths(worktree), str(plugin_dir)])
+
+
+def _sanitize_text(
+    text: str | None, strip_roots: list[Path], *, max_len: int | None = MAX_DETAIL_CHARS
+) -> str | None:
+    if text is None:
+        return None
+    out = text
+    variants: list[str] = []
+    for root in strip_roots:
+        for cand in (str(root), str(root.resolve())):
+            if cand and cand != "/" and cand not in variants:
+                variants.append(cand)
+    variants.sort(key=len, reverse=True)
+    for prefix in variants:
+        out = out.replace(prefix + "/", "")
+        out = out.replace(prefix, ".")
+    for home_cand in (str(Path.home()), str(Path.home().resolve())):
+        if home_cand and home_cand != "/":
+            out = out.replace(home_cand + "/", "<home>/")
+            out = out.replace(home_cand, "<home>")
+    out = out.strip()
+    if max_len is not None and len(out) > max_len:
+        out = out[:max_len] + "..."
+    return out
+
+
+def _normalize_nodeid(nodeid: str, strip_roots: list[Path]) -> str:
+    """Normalize only the file path segment before '::'; preserve parametrized IDs verbatim."""
+    file_part, sep, rest = nodeid.partition("::")
+    sanitized_file = _sanitize_text(file_part, strip_roots, max_len=None) or file_part
+    sanitized_file = sanitized_file.replace("\\", "/")
+    if sanitized_file.startswith("./"):
+        sanitized_file = sanitized_file[2:]
+    return f"{sanitized_file}{sep}{rest}"
+
+
+def _is_exc_name(head: str) -> bool:
+    parts = head.split(".")
+    if not parts or not all(part.isidentifier() for part in parts):
+        return False
+    tail = parts[-1]
+    return (
+        tail.endswith("Error")
+        or tail.endswith("Exception")
+        or tail.endswith("Failure")
+        or tail == "Failed"
+    )
+
+
+def _extract_error_from_output(
+    output: str, strip_roots: list[Path]
+) -> tuple[str | None, str | None]:
+    text = (output or "").strip()
+    if not text:
+        return None, None
+    err_type: str | None = None
+    detail: str | None = None
+    for line in reversed(text.splitlines()):
+        stripped = line.strip()
+        if stripped.startswith("E   "):
+            stripped = stripped[4:].strip()
+        if ":" in stripped:
+            head = stripped.split(":", 1)[0].strip()
+            if _is_exc_name(head):
+                err_type = head
+                detail = stripped
+                break
+    if detail is None:
+        detail = text.splitlines()[-1].strip()
+    return err_type, _sanitize_text(detail, strip_roots, max_len=MAX_DETAIL_CHARS)
+
+
+def _write_memfw_wrapper(
+    scratch: Path,
+    tag: str,
+    python_bin: Path,
+    worktree: Path,
+    forbid_roots: list[str],
+) -> Path | None:
+    orig_bin = python_bin.parent / "memfw"
+    if not (orig_bin.is_file() and os.access(orig_bin, os.X_OK)):
+        return None
+    bin_dir = scratch / f"bin_{tag}"
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    wrapper = bin_dir / "memfw"
+    wrapper.write_text(
+        MEMFW_WRAPPER_TEMPLATE.format(
+            python_bin=str(python_bin),
+            wt_root=str(worktree.resolve()),
+            wt_paths=_worktree_import_paths(worktree),
+            forbid_roots=forbid_roots,
+        ),
+        encoding="utf-8",
+    )
+    wrapper.chmod(0o755)
+    return wrapper
+
+
+def _run_pytest_plugin(
+    python_bin: Path,
+    worktree: Path,
+    plugin_dir: Path,
+    basetemp_dir: Path,
+    forbid_roots: list[str],
+    memfw_wrapper: Path | None,
+    targets: list[str],
+    out_file: Path,
+    *,
+    collect_only: bool = False,
+    filter_nodeids_file: Path | None = None,
+) -> dict[str, Any]:
+    if out_file.exists():
+        out_file.unlink()
+    extra_env: dict[str, str] = {
+        "PYTHONPATH": _build_pythonpath(worktree, plugin_dir),
+        "PYTHONDONTWRITEBYTECODE": "1",
+        "MEMFW_RG_OUT": str(out_file),
+        "MEMFW_RG_WORKTREE": str(worktree.resolve()),
+        "MEMFW_RG_FORBID_ROOTS": json.dumps(forbid_roots),
+    }
+    if memfw_wrapper is not None:
+        extra_env["MEMFW_BIN"] = str(memfw_wrapper)
+        extra_env["PATH"] = (
+            f"{memfw_wrapper.parent}{os.pathsep}{os.environ.get('PATH', '')}"
+        )
+    if filter_nodeids_file is not None:
+        extra_env["MEMFW_RG_TARGETS"] = str(filter_nodeids_file)
+
+    env = _clean_env(extra_env, drop_keys=("PYTEST_ADDOPTS", "MEMFW_RG_TARGETS"))
+    if filter_nodeids_file is not None:
+        env["MEMFW_RG_TARGETS"] = str(filter_nodeids_file)
+
+    wt_resolved = worktree.resolve()
+    basetemp_resolved = basetemp_dir.resolve()
+    cmd = [
+        str(python_bin),
+        "-m",
+        "pytest",
+        "-q",
+        "--rootdir",
+        str(wt_resolved),
+        "--basetemp",
+        str(basetemp_resolved),
+        "-o",
+        "addopts=",
+        "-p",
+        "no:cacheprovider",
+        "-p",
+        "_memfw_rg_plugin",
+        "--continue-on-collection-errors",
+    ]
+    if collect_only:
+        cmd.append("--collect-only")
+    cmd.append("--")
+    cmd.extend(targets)
+
+    proc = subprocess.run(
+        cmd,
+        cwd=wt_resolved,
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    if not out_file.is_file():
+        return {
+            "wrote_report": False,
+            "exitstatus": proc.returncode,
+            "collected": [],
+            "collect_errors": {},
+            "phases": {},
+            "combined_output": (proc.stderr or "") + "\n" + (proc.stdout or ""),
+        }
+    data = json.loads(out_file.read_text(encoding="utf-8"))
+    data["wrote_report"] = True
+    data["combined_output"] = (proc.stderr or "") + "\n" + (proc.stdout or "")
+    return data
+
+
+def _discover_candidate_test_files(worktree: Path, target_rel: str) -> list[str]:
+    root = worktree / target_rel
+    if root.is_file():
+        return [target_rel]
+    if not root.is_dir():
+        return []
+    found: list[str] = []
+    for path in sorted(root.rglob("*.py")):
+        if "__pycache__" in path.parts or ".pytest_cache" in path.parts:
+            continue
+        name = path.name
+        if name.startswith("test_") or name.endswith("_test.py"):
+            found.append(path.relative_to(worktree).as_posix())
+    return found
+
+
+def _run_pytest_resilient(
+    python_bin: Path,
+    worktree: Path,
+    plugin_dir: Path,
+    basetemp_dir: Path,
+    forbid_roots: list[str],
+    memfw_wrapper: Path | None,
+    targets: list[str],
+    out_file: Path,
+    strip_roots: list[Path],
+    *,
+    collect_only: bool = False,
+    filter_nodeids_file: Path | None = None,
+) -> dict[str, Any]:
+    res = _run_pytest_plugin(
+        python_bin,
+        worktree,
+        plugin_dir,
+        basetemp_dir,
+        forbid_roots,
+        memfw_wrapper,
+        targets,
+        out_file,
+        collect_only=collect_only,
+        filter_nodeids_file=filter_nodeids_file,
+    )
+    if res["wrote_report"]:
+        return res
+
+    # Startup failure (e.g. ConftestImportFailure) aborted pytest before
+    # pytest_sessionfinish. Isolate each test file so a broken conftest in one
+    # directory does not mask sibling suites or files.
+    per_file_targets: list[str] = []
+    for tgt in targets:
+        expanded = _discover_candidate_test_files(worktree, tgt)
+        per_file_targets.extend(expanded if expanded else [tgt])
+    unique_targets = list(dict.fromkeys(per_file_targets))
+
+    merged_collected: list[str] = []
+    merged_collect_errors: dict[str, dict[str, Any]] = {}
+    merged_phases: dict[str, dict[str, Any]] = {}
+    for idx, tgt in enumerate(unique_targets):
+        sub_out = out_file.with_name(f"{out_file.stem}_{idx}.json")
+        sub = _run_pytest_plugin(
+            python_bin,
+            worktree,
+            plugin_dir,
+            basetemp_dir / f"iso_{idx}",
+            forbid_roots,
+            memfw_wrapper,
+            [tgt],
+            sub_out,
+            collect_only=collect_only,
+            filter_nodeids_file=filter_nodeids_file,
+        )
+        if sub["wrote_report"]:
+            merged_collected.extend(sub.get("collected", []))
+            merged_collect_errors.update(sub.get("collect_errors", {}))
+            merged_phases.update(sub.get("phases", {}))
+        else:
+            combined = sub.get("combined_output", "")
+            err_type, detail = _extract_error_from_output(combined, strip_roots)
+            fallback = (
+                "ConftestImportFailure"
+                if "ConftestImportFailure" in combined or "conftest.py" in combined
+                else "PytestStartupError"
+            )
+            merged_collect_errors[tgt] = {
+                "nodeid": tgt,
+                "error_type": err_type or fallback,
+                "detail": detail,
+            }
+    return {
+        "wrote_report": True,
+        "exitstatus": res["exitstatus"],
+        "collected": merged_collected,
+        "collect_errors": merged_collect_errors,
+        "phases": merged_phases,
+    }
+
+
+def _sync_tree_or_file(src_path: Path, dst_path: Path) -> None:
+    if not src_path.exists() and not src_path.is_symlink():
+        if dst_path.is_symlink() or dst_path.is_file():
+            dst_path.unlink()
+        elif dst_path.is_dir():
+            shutil.rmtree(dst_path)
+        return
+
+    if dst_path.is_symlink() or dst_path.is_file():
+        dst_path.unlink()
+    elif dst_path.is_dir():
+        shutil.rmtree(dst_path)
+
+    if src_path.is_dir() and not src_path.is_symlink():
+        shutil.copytree(
+            src_path,
+            dst_path,
+            symlinks=True,
+            ignore=shutil.ignore_patterns("__pycache__", ".pytest_cache", "*.pyc", "*.pyo"),
+        )
+    else:
+        dst_path.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(src_path, dst_path, follow_symlinks=False)
+
+
+def _overlay_suite(tip_wt: Path, base_wt: Path, suite_rel: str) -> None:
+    suite_posix = PurePosixPath(suite_rel)
+    if suite_posix.parts[:2] == ("tests", "acceptance"):
+        # Sync the entire tests/acceptance tree so sibling helpers and intermediate
+        # conftest.py files (and deletions of old ones) match tip, while pytest still
+        # targets only suite_rel.
+        _sync_tree_or_file(
+            tip_wt / "tests" / "acceptance",
+            base_wt / "tests" / "acceptance",
+        )
+        return
+
+    src_path = tip_wt / suite_rel
+    if src_path.is_file():
+        # For a single-file --suite outside tests/acceptance, sync its parent directory
+        # so sibling helpers and conftest.py are available.
+        parent_rel = suite_posix.parent.as_posix()
+        if parent_rel not in ("", "."):
+            _sync_tree_or_file(tip_wt / parent_rel, base_wt / parent_rel)
+        else:
+            _sync_tree_or_file(src_path, base_wt / suite_rel)
+    else:
+        _sync_tree_or_file(src_path, base_wt / suite_rel)
+
+    # Also sync ancestor conftest.py files up to repo root.
+    for parent in suite_posix.parents:
+        parent_str = parent.as_posix()
+        rel_cf = "conftest.py" if parent_str == "." else f"{parent_str}/conftest.py"
+        _sync_tree_or_file(tip_wt / rel_cf, base_wt / rel_cf)
+
+
+def _find_collect_error(
+    nodeid: str, collect_errors: dict[str, dict[str, Any]], strip_roots: list[Path]
+) -> NodeRun | None:
+    candidates: list[str] = [nodeid]
+    if "::" in nodeid:
+        parts = nodeid.split("::")
+        for idx in range(len(parts) - 1, 0, -1):
+            candidates.append("::".join(parts[:idx]))
+    file_part = nodeid.split("::", 1)[0]
+    if file_part not in candidates:
+        candidates.append(file_part)
+    cur = PurePosixPath(file_part)
+    for parent in cur.parents:
+        parent_str = parent.as_posix()
+        if parent_str == ".":
+            candidates.append("conftest.py")
+            candidates.append("")
+        else:
+            candidates.append(f"{parent_str}/conftest.py")
+            candidates.append(parent_str)
+    for cand in candidates:
+        err = collect_errors.get(cand)
+        if err is not None:
+            return NodeRun(
+                status="collection_error",
+                phase="collect",
+                error_type=err.get("error_type"),
+                detail=_sanitize_text(err.get("detail"), strip_roots),
+            )
+    return None
+
+
+def _is_assertion_failure(exc_type: str | None, exc_bases: list[str]) -> bool:
+    return "AssertionError" in exc_bases or (
+        exc_type == "Failed" and "OutcomeException" in exc_bases
+    )
+
+
+def _is_import_failure(exc_bases: list[str]) -> bool:
+    return "ImportError" in exc_bases
+
+
+def _teardown_failed_run(
+    teardown_rep: dict[str, Any] | None, strip_roots: list[Path]
+) -> NodeRun | None:
+    if teardown_rep and teardown_rep.get("outcome") == "failed":
+        td_bases = teardown_rep.get("exc_bases") or []
+        status = "import_error" if _is_import_failure(td_bases) else "teardown_error"
+        return NodeRun(
+            status=status,
+            phase="teardown",
+            error_type=teardown_rep.get("exc_type"),
+            detail=_sanitize_text(
+                teardown_rep.get("exc_msg") or teardown_rep.get("longrepr"),
+                strip_roots,
+            ),
+        )
+    return None
+
+
+def _interpret_node_run(
+    nodeid: str,
+    phases_map: dict[str, dict[str, dict[str, Any]]],
+    collect_errors: dict[str, dict[str, Any]],
+    strip_roots: list[Path],
+) -> NodeRun:
+    phases = phases_map.get(nodeid)
+    if not phases:
+        col_err = _find_collect_error(nodeid, collect_errors, strip_roots)
+        if col_err is not None:
+            return col_err
+        return NodeRun(status="not_collected", phase="collect")
+
+    setup_rep = phases.get("setup")
+    call_rep = phases.get("call")
+    teardown_rep = phases.get("teardown")
+
+    if setup_rep is not None:
+        s_outcome = setup_rep.get("outcome")
+        if s_outcome == "failed":
+            s_bases = setup_rep.get("exc_bases") or []
+            s_type = setup_rep.get("exc_type")
+            s_detail = _sanitize_text(
+                setup_rep.get("exc_msg") or setup_rep.get("longrepr"), strip_roots
+            )
+            status = "import_error" if _is_import_failure(s_bases) else "setup_error"
+            return NodeRun(status=status, phase="setup", error_type=s_type, detail=s_detail)
+        if s_outcome == "skipped" and call_rep is None:
+            return NodeRun(
+                status="skipped",
+                phase="setup",
+                detail=_sanitize_text(setup_rep.get("longrepr"), strip_roots),
+            )
+
+    td_fail = _teardown_failed_run(teardown_rep, strip_roots)
+
+    if call_rep is not None:
+        outcome = call_rep.get("outcome")
+        wasxfail = call_rep.get("wasxfail")
+        exc_type = call_rep.get("exc_type")
+        exc_bases = call_rep.get("exc_bases") or []
+        longrepr_raw = call_rep.get("longrepr") or ""
+        detail = _sanitize_text(call_rep.get("exc_msg") or longrepr_raw or None, strip_roots)
+        if outcome == "passed":
+            if td_fail is not None:
+                return td_fail
+            if wasxfail is not None:
+                return NodeRun(
+                    status="xpass",
+                    phase="call",
+                    detail=_sanitize_text(str(wasxfail), strip_roots),
+                )
+            return NodeRun(status="passed", phase="call")
+        if outcome == "failed":
+            if exc_type is None and str(longrepr_raw).lstrip().startswith("[XPASS(strict)]"):
+                return NodeRun(
+                    status="xpass_strict",
+                    phase="call",
+                    detail=_sanitize_text(str(longrepr_raw), strip_roots),
+                )
+            if _is_import_failure(exc_bases):
+                return NodeRun(
+                    status="import_error", phase="call", error_type=exc_type, detail=detail
+                )
+            if _is_assertion_failure(exc_type, exc_bases):
+                if td_fail is not None:
+                    return td_fail
+                return NodeRun(
+                    status="failed_assertion", phase="call", error_type=exc_type, detail=detail
+                )
+            return NodeRun(
+                status="runtime_error", phase="call", error_type=exc_type, detail=detail
+            )
+        if outcome == "skipped":
+            if wasxfail is not None:
+                if _is_import_failure(exc_bases):
+                    return NodeRun(
+                        status="import_error", phase="call", error_type=exc_type, detail=detail
+                    )
+                if _is_assertion_failure(exc_type, exc_bases):
+                    if td_fail is not None:
+                        return td_fail
+                    return NodeRun(
+                        status="xfail_assertion", phase="call", error_type=exc_type, detail=detail
+                    )
+                return NodeRun(
+                    status="xfail_other", phase="call", error_type=exc_type, detail=detail
+                )
+            return NodeRun(status="skipped", phase="call", detail=detail)
+
+    if td_fail is not None:
+        return td_fail
+    return NodeRun(status="not_collected", phase="collect")
+
+
+def _classify_node(base_run: NodeRun, tip_run: NodeRun) -> str:
+    if tip_run.status == "xpass_strict":
+        return "xpass_strict"
+    if tip_run.status not in ("passed", "xpass"):
+        return "red_on_tip"
+    if base_run.status in ("failed_assertion", "xfail_assertion"):
+        return "red_green_ok"
+    if base_run.status in ("passed", "xpass", "xpass_strict"):
+        return "green_on_base"
+    return "dirty_red"
+
+
+def _escape_md(text: str) -> str:
+    return text.replace("|", "\\|").replace("\n", " ")
+
+
+def _format_run_cell(run: NodeRun) -> str:
+    if run.error_type:
+        return f"`{run.status}` ({_escape_md(run.error_type)})"
+    return f"`{run.status}`"
+
+
+def _render_markdown(report: dict[str, Any]) -> str:
+    counts = report["counts"]
+    lines = [
+        "# Red-Green Gate Report",
+        "",
+        f"- Base: `{report['base']['ref']}` (`{report['base']['commit'][:12]}`)",
+        f"- Tip: `{report['tip']['ref']}` (`{report['tip']['commit'][:12]}`)",
+        f"- Suite: `{report['suite']}`",
+        f"- Mode: `{report['mode']}`",
+        (
+            "- Summary: "
+            f"total_new={counts['total_new']}, "
+            f"red_green_ok={counts['red_green_ok']}, "
+            f"green_on_base={counts['green_on_base']}, "
+            f"dirty_red={counts['dirty_red']}, "
+            f"red_on_tip={counts['red_on_tip']}, "
+            f"xpass_strict={counts['xpass_strict']}"
+        ),
+        "",
+    ]
+    nodes = report["nodes"]
+    if not nodes:
+        lines.append("No new acceptance test nodes found between base and tip.")
+        return "\n".join(lines) + "\n"
+
+    lines.append("| Node | Base | Tip | Category |")
+    lines.append("|---|---|---|---|")
+    for n in nodes:
+        base_r = NodeRun(**n["base"])
+        tip_r = NodeRun(**n["tip"])
+        lines.append(
+            f"| `{_escape_md(n['nodeid'])}` | {_format_run_cell(base_r)} | "
+            f"{_format_run_cell(tip_r)} | `{n['category']}` |"
+        )
+    return "\n".join(lines) + "\n"
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="memfw-red-green",
+        description=(
+            "Verify newly added acceptance test nodes are clean red on base and green on tip."
+        ),
+    )
+    parser.add_argument("--base", required=True, help="Base git ref (commit, branch, or tag).")
+    parser.add_argument("--tip", required=True, help="Tip git ref (commit, branch, or tag).")
+    parser.add_argument(
+        "--suite",
+        default=None,
+        help="Repository-relative suite path (default: tests/acceptance).",
+    )
+    parser.add_argument(
+        "--strict",
+        action="store_true",
+        help="Exit 1 if any newly added node is not red_green_ok (default: warn, exit 0).",
+    )
+    parser.add_argument(
+        "--json",
+        dest="json_out",
+        default=None,
+        help="Write structured JSON report to this path.",
+    )
+    return parser
+
+
+def _add_worktree(common_git_dir: Path, wt_path: Path, commit: str) -> None:
+    proc = _run_git(
+        common_git_dir.parent,
+        "worktree",
+        "add",
+        "--detach",
+        str(wt_path),
+        commit,
+        git_dir=common_git_dir,
+    )
+    if proc.returncode != 0:
+        raise UsageError(f"failed to create detached worktree for {commit[:12]}")
+
+
+def _remove_worktree(common_git_dir: Path, wt_path: Path) -> None:
+    proc = _run_git(
+        common_git_dir.parent,
+        "worktree",
+        "remove",
+        "--force",
+        str(wt_path),
+        git_dir=common_git_dir,
+    )
+    shutil.rmtree(wt_path, ignore_errors=True)
+    if proc.returncode != 0:
+        _run_git(common_git_dir.parent, "worktree", "prune", git_dir=common_git_dir)
+
+
+def run_red_green(
+    *,
+    repo_root: Path,
+    common_git_dir: Path,
+    base_ref: str,
+    base_commit: str,
+    tip_ref: str,
+    tip_commit: str,
+    suite_rel: str,
+    strict: bool,
+    python_bin: Path,
+    python_roots: list[Path],
+) -> dict[str, Any]:
+    scratch = Path(tempfile.mkdtemp(prefix="memfw-rg-")).resolve()
+    plugin_dir = scratch / "plugin"
+    plugin_dir.mkdir()
+    (plugin_dir / "_memfw_rg_plugin.py").write_text(PLUGIN_SOURCE, encoding="utf-8")
+
+    base_wt = scratch / "base_wt"
+    tip_wt = scratch / "tip_wt"
+    created_wts: list[Path] = []
+
+    script_repo = Path(__file__).resolve().parent.parent
+    forbid_roots = list(
+        dict.fromkeys(
+            str(p.resolve())
+            for p in (repo_root, common_git_dir.parent, script_repo)
+            if p.exists()
+        )
+    )
+
+    prev_sigterm = signal.getsignal(signal.SIGTERM)
+
+    def _handle_sigterm(_signum: int, _frame: Any) -> None:
+        raise SystemExit(143)
+
+    signal.signal(signal.SIGTERM, _handle_sigterm)
+    try:
+        # Register worktree paths before git worktree add so partial creation is cleaned up.
+        created_wts.append(base_wt)
+        _add_worktree(common_git_dir, base_wt, base_commit)
+        created_wts.append(tip_wt)
+        _add_worktree(common_git_dir, tip_wt, tip_commit)
+
+        strip_roots = [
+            base_wt,
+            tip_wt,
+            scratch,
+            repo_root,
+            common_git_dir,
+            common_git_dir.parent,
+            script_repo,
+            Path(tempfile.gettempdir()),
+            python_bin.parent.parent,
+            Path(sys.prefix),
+            Path(sys.base_prefix),
+            *python_roots,
+        ]
+
+        base_memfw = _write_memfw_wrapper(scratch, "base", python_bin, base_wt, forbid_roots)
+        tip_memfw = _write_memfw_wrapper(scratch, "tip", python_bin, tip_wt, forbid_roots)
+
+        base_existing_nodes: set[str] = set()
+        base_existing_collect_errors: set[str] = set()
+        if (base_wt / suite_rel).exists():
+            base_col = _run_pytest_resilient(
+                python_bin,
+                base_wt,
+                plugin_dir,
+                scratch / "tmp_base_collect",
+                forbid_roots,
+                base_memfw,
+                [suite_rel],
+                scratch / "base_collect.json",
+                strip_roots,
+                collect_only=True,
+            )
+            base_existing_nodes = {
+                _normalize_nodeid(nid, strip_roots) for nid in base_col.get("collected", [])
+            }
+            base_existing_collect_errors = {
+                _normalize_nodeid(k, strip_roots) or suite_rel
+                for k in base_col.get("collect_errors", {})
+            }
+
+        tip_nodes_raw: list[tuple[str, str]] = []
+        tip_initial_collect_errors: dict[str, dict[str, Any]] = {}
+        tip_col_exitstatus = 0
+        if (tip_wt / suite_rel).exists():
+            tip_col = _run_pytest_resilient(
+                python_bin,
+                tip_wt,
+                plugin_dir,
+                scratch / "tmp_tip_collect",
+                forbid_roots,
+                tip_memfw,
+                [suite_rel],
+                scratch / "tip_collect.json",
+                strip_roots,
+                collect_only=True,
+            )
+            tip_col_exitstatus = int(tip_col.get("exitstatus", 0))
+            tip_nodes_raw = [
+                (_normalize_nodeid(nid, strip_roots), nid)
+                for nid in tip_col.get("collected", [])
+            ]
+            for raw_k, err in tip_col.get("collect_errors", {}).items():
+                norm_k = _normalize_nodeid(raw_k, strip_roots) or suite_rel
+                tip_initial_collect_errors[norm_k] = err
+
+        new_pairs = [
+            (norm_nid, raw_nid)
+            for norm_nid, raw_nid in tip_nodes_raw
+            if norm_nid not in base_existing_nodes
+        ]
+        new_nodes = [norm_nid for norm_nid, _ in new_pairs]
+        new_raw_nodes = [raw_nid for _, raw_nid in new_pairs]
+
+        new_tip_collect_error_ids = sorted(
+            nid
+            for nid in tip_initial_collect_errors
+            if nid not in base_existing_collect_errors
+        )
+
+        verdicts: list[NodeVerdict] = []
+        overlaid = False
+        if new_nodes:
+            target_files = sorted({nid.split("::", 1)[0] for nid in new_nodes})
+            targets_file = scratch / "targets.json"
+            targets_file.write_text(json.dumps(new_raw_nodes), encoding="utf-8")
+
+            _overlay_suite(tip_wt, base_wt, suite_rel)
+            overlaid = True
+
+            base_res = _run_pytest_resilient(
+                python_bin,
+                base_wt,
+                plugin_dir,
+                scratch / "tmp_base_run",
+                forbid_roots,
+                base_memfw,
+                target_files,
+                scratch / "base_run.json",
+                strip_roots,
+                filter_nodeids_file=targets_file,
+            )
+            tip_res = _run_pytest_resilient(
+                python_bin,
+                tip_wt,
+                plugin_dir,
+                scratch / "tmp_tip_run",
+                forbid_roots,
+                tip_memfw,
+                target_files,
+                scratch / "tip_run.json",
+                strip_roots,
+                filter_nodeids_file=targets_file,
+            )
+
+            base_phases = {
+                _normalize_nodeid(k, strip_roots): v
+                for k, v in base_res.get("phases", {}).items()
+            }
+            tip_phases = {
+                _normalize_nodeid(k, strip_roots): v
+                for k, v in tip_res.get("phases", {}).items()
+            }
+            base_collect_errors = {
+                _normalize_nodeid(k, strip_roots): v
+                for k, v in base_res.get("collect_errors", {}).items()
+            }
+            tip_collect_errors = {
+                _normalize_nodeid(k, strip_roots): v
+                for k, v in tip_res.get("collect_errors", {}).items()
+            }
+
+            for nid in new_nodes:
+                b_run = _interpret_node_run(nid, base_phases, base_collect_errors, strip_roots)
+                t_run = _interpret_node_run(nid, tip_phases, tip_collect_errors, strip_roots)
+                category = _classify_node(b_run, t_run)
+                verdicts.append(
+                    NodeVerdict(
+                        nodeid=nid,
+                        file=nid.split("::", 1)[0],
+                        category=category,
+                        base=b_run,
+                        tip=t_run,
+                    )
+                )
+
+        if new_tip_collect_error_ids:
+            if not overlaid:
+                _overlay_suite(tip_wt, base_wt, suite_rel)
+                overlaid = True
+            base_err_col = _run_pytest_resilient(
+                python_bin,
+                base_wt,
+                plugin_dir,
+                scratch / "tmp_base_err_collect",
+                forbid_roots,
+                base_memfw,
+                new_tip_collect_error_ids,
+                scratch / "base_err_collect.json",
+                strip_roots,
+                collect_only=True,
+            )
+            base_err_map = {
+                _normalize_nodeid(k, strip_roots): v
+                for k, v in base_err_col.get("collect_errors", {}).items()
+            }
+            for err_nid in new_tip_collect_error_ids:
+                tip_err = tip_initial_collect_errors[err_nid]
+                t_run = NodeRun(
+                    status="collection_error",
+                    phase="collect",
+                    error_type=tip_err.get("error_type"),
+                    detail=_sanitize_text(tip_err.get("detail"), strip_roots),
+                )
+                b_run = _find_collect_error(err_nid, base_err_map, strip_roots) or NodeRun(
+                    status="not_collected", phase="collect"
+                )
+                verdicts.append(
+                    NodeVerdict(
+                        nodeid=err_nid,
+                        file=err_nid.split("::", 1)[0],
+                        category=_classify_node(b_run, t_run),
+                        base=b_run,
+                        tip=t_run,
+                    )
+                )
+        elif (
+            not verdicts
+            and (tip_wt / suite_rel).exists()
+            and tip_col_exitstatus not in (0, 5)
+        ):
+            # Fail closed: pytest collection on tip returned an unexpected non-zero
+            # exit code (neither OK=0 nor NO_TESTS_COLLECTED=5) without emitting items.
+            t_run = NodeRun(
+                status="collection_error",
+                phase="collect",
+                error_type="PytestCollectionError",
+                detail=f"pytest collection exited with status {tip_col_exitstatus}",
+            )
+            b_run = NodeRun(status="not_collected", phase="collect")
+            verdicts.append(
+                NodeVerdict(
+                    nodeid=suite_rel,
+                    file=suite_rel,
+                    category=_classify_node(b_run, t_run),
+                    base=b_run,
+                    tip=t_run,
+                )
+            )
+
+        counts = {"total_new": len(verdicts), **{cat: 0 for cat in CATEGORIES}}
+        for v in verdicts:
+            if v.category in counts:
+                counts[v.category] += 1
+        ok = all(v.category == "red_green_ok" for v in verdicts)
+
+        return {
+            "schema_version": 1,
+            "base": {"ref": base_ref, "commit": base_commit},
+            "tip": {"ref": tip_ref, "commit": tip_commit},
+            "suite": suite_rel,
+            "mode": "strict" if strict else "warn",
+            "counts": counts,
+            "ok": ok,
+            "nodes": [v.to_dict() for v in verdicts],
+        }
+    finally:
+        signal.signal(signal.SIGTERM, prev_sigterm)
+        for wt in reversed(created_wts):
+            _remove_worktree(common_git_dir, wt)
+        shutil.rmtree(scratch, ignore_errors=True)
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = _build_parser()
+    args = parser.parse_args(argv)
+    try:
+        repo_root, common_git_dir = _discover_repo(Path.cwd())
+        base_commit = _resolve_commit(repo_root, args.base, "--base")
+        tip_commit = _resolve_commit(repo_root, args.tip, "--tip")
+        suite_rel, explicit_suite = _normalize_suite(args.suite)
+        json_out = _validate_json_out(args.json_out)
+        if explicit_suite and not _path_exists_in_commit(repo_root, tip_commit, suite_rel):
+            raise UsageError(f"--suite path does not exist in tip: {suite_rel}")
+        python_bin, python_roots = _select_python(repo_root)
+        report = run_red_green(
+            repo_root=repo_root,
+            common_git_dir=common_git_dir,
+            base_ref=args.base,
+            base_commit=base_commit,
+            tip_ref=args.tip,
+            tip_commit=tip_commit,
+            suite_rel=suite_rel,
+            strict=args.strict,
+            python_bin=python_bin,
+            python_roots=python_roots,
+        )
+        if json_out is not None:
+            try:
+                json_out.write_text(
+                    json.dumps(report, indent=2, ensure_ascii=False) + "\n",
+                    encoding="utf-8",
+                )
+            except OSError as exc:
+                reason = exc.strerror or type(exc).__name__
+                raise UsageError(f"cannot write --json output: {reason}") from exc
+    except UsageError as exc:
+        print(f"memfw-red-green: error: {exc}", file=sys.stderr)
+        return 2
+
+    sys.stdout.write(_render_markdown(report))
+    if args.strict and not report["ok"]:
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

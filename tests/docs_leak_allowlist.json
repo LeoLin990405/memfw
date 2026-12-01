@@ -1,0 +1,2259 @@
+{
+  "version": 1,
+  "entries": [
+    {
+      "path": "CHANGELOG.md",
+      "line": 394,
+      "rule": "tailnet_domain",
+      "sha256_prefix": "34945e50e15c",
+      "reason": "Release notes describing Tailscale MagicDNS domain redaction behavior"
+    },
+    {
+      "path": "contracts/remote-recall-v1.md",
+      "line": 8,
+      "rule": "private_ipv4",
+      "sha256_prefix": "26a5dd2b404a",
+      "reason": "Normative contract documenting Tailscale CGNAT CIDR allowance"
+    },
+    {
+      "path": "contracts/remote-recall-v1.md",
+      "line": 8,
+      "rule": "tailnet_domain",
+      "sha256_prefix": "26a5dd2b404a",
+      "reason": "Normative contract citing RFC 2606 example Tailscale domain and wildcard suffix"
+    },
+    {
+      "path": "contracts/remote-recall-v1.md",
+      "line": 78,
+      "rule": "tailnet_domain",
+      "sha256_prefix": "ee0a8452542f",
+      "reason": "Normative contract citing RFC 2606 example Tailscale domain and wildcard suffix"
+    },
+    {
+      "path": "contracts/remote-recall-v1.md",
+      "line": 79,
+      "rule": "private_ipv4",
+      "sha256_prefix": "c9f1694665b5",
+      "reason": "Normative contract documenting Tailscale CGNAT CIDR allowance"
+    },
+    {
+      "path": "contracts/remote-recall-v1.md",
+      "line": 84,
+      "rule": "tailnet_domain",
+      "sha256_prefix": "ec855c90e1e9",
+      "reason": "Normative contract citing RFC 2606 example Tailscale domain and wildcard suffix"
+    },
+    {
+      "path": "contracts/remote-recall-v1.md",
+      "line": 373,
+      "rule": "private_ipv4",
+      "sha256_prefix": "e157defcd21e",
+      "reason": "Normative contract documenting Tailscale CGNAT CIDR allowance"
+    },
+    {
+      "path": "contracts/write-gate-wiring-v1.md",
+      "line": 180,
+      "rule": "secret_sk",
+      "sha256_prefix": "f77d313daca6",
+      "reason": "Normative contract documenting OpenSSH hardware security key types and touch enforcement"
+    },
+    {
+      "path": "contracts/write-gate-wiring-v1.md",
+      "line": 226,
+      "rule": "secret_sk",
+      "sha256_prefix": "468fc507ad0f",
+      "reason": "Normative contract documenting OpenSSH hardware security key types and touch enforcement"
+    },
+    {
+      "path": "docs/adapter-tailnet.md",
+      "line": 188,
+      "rule": "tailnet_domain",
+      "sha256_prefix": "c0339120cd7e",
+      "reason": "Adapter documentation showing placeholder Tailscale MagicDNS name shape"
+    },
+    {
+      "path": "docs/attachments.md",
+      "line": 386,
+      "rule": "private_tmp",
+      "sha256_prefix": "04bb97b23866",
+      "reason": "Documentation explaining macOS symlink resolution of system temp directory"
+    },
+    {
+      "path": "docs/history.md",
+      "line": 156,
+      "rule": "secret_private_key",
+      "sha256_prefix": "8aec15f570b5",
+      "reason": "Documentation describing PEM private-key header redaction"
+    },
+    {
+      "path": "docs/history.md",
+      "line": 161,
+      "rule": "secret_sk",
+      "sha256_prefix": "21fdf6470c97",
+      "reason": "Documentation describing API key prefix redaction rules"
+    },
+    {
+      "path": "docs/history.md",
+      "line": 163,
+      "rule": "secret_sk",
+      "sha256_prefix": "7deda02be425",
+      "reason": "Documentation describing API key prefix redaction rules"
+    },
+    {
+      "path": "docs/history.md",
+      "line": 198,
+      "rule": "tailnet_domain",
+      "sha256_prefix": "4920fb3a3ae8",
+      "reason": "Documentation describing Tailscale MagicDNS label redaction rules"
+    },
+    {
+      "path": "docs/history.md",
+      "line": 199,
+      "rule": "tailnet_domain",
+      "sha256_prefix": "ef4a4176d170",
+      "reason": "Documentation describing Tailscale MagicDNS label redaction rules"
+    },
+    {
+      "path": "docs/history.md",
+      "line": 201,
+      "rule": "home_path",
+      "sha256_prefix": "41d62eb456a4",
+      "reason": "Documentation describing user home path redaction rules"
+    },
+    {
+      "path": "docs/history.md",
+      "line": 202,
+      "rule": "home_path",
+      "sha256_prefix": "2aec0f9d634d",
+      "reason": "Documentation describing user home path redaction rules"
+    },
+    {
+      "path": "docs/history.md",
+      "line": 236,
+      "rule": "tailnet_domain",
+      "sha256_prefix": "fb703dbc82a7",
+      "reason": "Documentation describing Tailscale MagicDNS label redaction rules"
+    },
+    {
+      "path": "packages/adapters/memfw-adapter-deepseek/src/memfw_adapter_deepseek/backend.py",
+      "line": 181,
+      "rule": "secret_bearer",
+      "sha256_prefix": "86e7cc88cfba",
+      "reason": "Production HTTP Authorization header builder formatting runtime token"
+    },
+    {
+      "path": "packages/adapters/memfw-adapter-remote/README.md",
+      "line": 18,
+      "rule": "private_ipv4",
+      "sha256_prefix": "a1152830a732",
+      "reason": "Adapter README documenting Tailscale CGNAT CIDR range"
+    },
+    {
+      "path": "packages/adapters/memfw-adapter-remote/README.md",
+      "line": 18,
+      "rule": "tailnet_domain",
+      "sha256_prefix": "a1152830a732",
+      "reason": "Adapter README showing RFC 2606 example Tailscale endpoint and wildcard suffix"
+    },
+    {
+      "path": "packages/adapters/memfw-adapter-remote/README.md",
+      "line": 57,
+      "rule": "tailnet_domain",
+      "sha256_prefix": "5c04f0022801",
+      "reason": "Adapter README showing RFC 2606 example Tailscale endpoint and wildcard suffix"
+    },
+    {
+      "path": "packages/adapters/memfw-adapter-remote/src/memfw_adapter_remote/config.py",
+      "line": 96,
+      "rule": "private_ipv4",
+      "sha256_prefix": "6a9193ece646",
+      "reason": "Production config constant defining Tailscale CGNAT IPv4 network"
+    },
+    {
+      "path": "packages/adapters/memfw-adapter-tailnet/src/memfw_adapter_tailnet/status.py",
+      "line": 105,
+      "rule": "tailnet_domain",
+      "sha256_prefix": "fc4073212731",
+      "reason": "Docstring explaining Tailscale MagicDNS suffix format"
+    },
+    {
+      "path": "reports/day4_report.md",
+      "line": 85,
+      "rule": "private_tmp",
+      "sha256_prefix": "e9e10141193a",
+      "reason": "Historical benchmark/verification report or JSON receipt recording ephemeral macOS scratch directory path"
+    },
+    {
+      "path": "reports/day5_policy_matrix_prepack_failure.json",
+      "line": 61,
+      "rule": "private_tmp",
+      "sha256_prefix": "d0b9c4450348",
+      "reason": "Historical benchmark/verification report or JSON receipt recording ephemeral macOS scratch directory path"
+    },
+    {
+      "path": "reports/day5_policy_matrix_prepack_failure.json",
+      "line": 62,
+      "rule": "private_tmp",
+      "sha256_prefix": "fe161c33e2bd",
+      "reason": "Historical benchmark/verification report or JSON receipt recording ephemeral macOS scratch directory path"
+    },
+    {
+      "path": "reports/day5_report.md",
+      "line": 196,
+      "rule": "private_tmp",
+      "sha256_prefix": "f63d870cec1e",
+      "reason": "Historical benchmark/verification report or JSON receipt recording ephemeral macOS scratch directory path"
+    },
+    {
+      "path": "reports/day5_report.md",
+      "line": 218,
+      "rule": "private_tmp",
+      "sha256_prefix": "9aacd72c6cc8",
+      "reason": "Historical benchmark/verification report or JSON receipt recording ephemeral macOS scratch directory path"
+    },
+    {
+      "path": "reports/day6_perf_100k_job.json",
+      "line": 4,
+      "rule": "private_tmp",
+      "sha256_prefix": "d64f19109ba0",
+      "reason": "Historical benchmark/verification report or JSON receipt recording ephemeral macOS scratch directory path"
+    },
+    {
+      "path": "reports/day6_perf_jobs.json",
+      "line": 10,
+      "rule": "private_tmp",
+      "sha256_prefix": "ab3637c3f776",
+      "reason": "Historical benchmark/verification report or JSON receipt recording ephemeral macOS scratch directory path"
+    },
+    {
+      "path": "reports/day6_perf_jobs.json",
+      "line": 16,
+      "rule": "private_tmp",
+      "sha256_prefix": "a73f0f32ffb3",
+      "reason": "Historical benchmark/verification report or JSON receipt recording ephemeral macOS scratch directory path"
+    },
+    {
+      "path": "reports/day6_perf_jobs.json",
+      "line": 28,
+      "rule": "private_tmp",
+      "sha256_prefix": "40fe6d7dcda2",
+      "reason": "Historical benchmark/verification report or JSON receipt recording ephemeral macOS scratch directory path"
+    },
+    {
+      "path": "reports/day6_perf_jobs.json",
+      "line": 34,
+      "rule": "private_tmp",
+      "sha256_prefix": "a73f0f32ffb3",
+      "reason": "Historical benchmark/verification report or JSON receipt recording ephemeral macOS scratch directory path"
+    },
+    {
+      "path": "reports/day6_perf_jobs.json",
+      "line": 46,
+      "rule": "private_tmp",
+      "sha256_prefix": "7dd721088a93",
+      "reason": "Historical benchmark/verification report or JSON receipt recording ephemeral macOS scratch directory path"
+    },
+    {
+      "path": "reports/day6_perf_jobs.json",
+      "line": 61,
+      "rule": "private_tmp",
+      "sha256_prefix": "f6d3e2b4470b",
+      "reason": "Historical benchmark/verification report or JSON receipt recording ephemeral macOS scratch directory path"
+    },
+    {
+      "path": "reports/day6_report.md",
+      "line": 199,
+      "rule": "private_tmp",
+      "sha256_prefix": "907bcd01bf46",
+      "reason": "Historical benchmark/verification report or JSON receipt recording ephemeral macOS scratch directory path"
+    },
+    {
+      "path": "reports/day6_total_guard_control.json",
+      "line": 8,
+      "rule": "private_tmp",
+      "sha256_prefix": "003dd15619a8",
+      "reason": "Historical benchmark/verification report or JSON receipt recording ephemeral macOS scratch directory path"
+    },
+    {
+      "path": "reports/day6_total_guard_control.json",
+      "line": 17,
+      "rule": "private_tmp",
+      "sha256_prefix": "a527c6061892",
+      "reason": "Historical benchmark/verification report or JSON receipt recording ephemeral macOS scratch directory path"
+    },
+    {
+      "path": "reports/day6_total_guard_control.json",
+      "line": 20,
+      "rule": "private_tmp",
+      "sha256_prefix": "065f0e3a029b",
+      "reason": "Historical benchmark/verification report or JSON receipt recording ephemeral macOS scratch directory path"
+    },
+    {
+      "path": "reports/day6_total_guard_control.json",
+      "line": 82,
+      "rule": "private_tmp",
+      "sha256_prefix": "d808085a0ca5",
+      "reason": "Historical benchmark/verification report or JSON receipt recording ephemeral macOS scratch directory path"
+    },
+    {
+      "path": "reports/day6_total_guard_control.json",
+      "line": 116,
+      "rule": "private_tmp",
+      "sha256_prefix": "20500114e9c0",
+      "reason": "Historical benchmark/verification report or JSON receipt recording ephemeral macOS scratch directory path"
+    },
+    {
+      "path": "reports/day6_total_guard_control.json",
+      "line": 129,
+      "rule": "private_tmp",
+      "sha256_prefix": "13403fad1c44",
+      "reason": "Historical benchmark/verification report or JSON receipt recording ephemeral macOS scratch directory path"
+    },
+    {
+      "path": "reports/day7_current_100k_v2.json",
+      "line": 1,
+      "rule": "private_tmp",
+      "sha256_prefix": "17c325b91587",
+      "reason": "Historical benchmark/verification report or JSON receipt recording ephemeral macOS scratch directory path"
+    },
+    {
+      "path": "reports/day7_day6_baseline_100k.json",
+      "line": 1,
+      "rule": "private_tmp",
+      "sha256_prefix": "0dc2c9ca9f56",
+      "reason": "Historical benchmark/verification report or JSON receipt recording ephemeral macOS scratch directory path"
+    },
+    {
+      "path": "reports/day7_day6_baseline_100k_v2.json",
+      "line": 1,
+      "rule": "private_tmp",
+      "sha256_prefix": "deeb3ef1bd99",
+      "reason": "Historical benchmark/verification report or JSON receipt recording ephemeral macOS scratch directory path"
+    },
+    {
+      "path": "reports/day7_day6_source_100k.json",
+      "line": 1,
+      "rule": "private_tmp",
+      "sha256_prefix": "f1a112da0a5e",
+      "reason": "Historical benchmark/verification report or JSON receipt recording ephemeral macOS scratch directory path"
+    },
+    {
+      "path": "reports/day7_report.md",
+      "line": 246,
+      "rule": "private_tmp",
+      "sha256_prefix": "600d78ab091e",
+      "reason": "Historical benchmark/verification report or JSON receipt recording ephemeral macOS scratch directory path"
+    },
+    {
+      "path": "reports/day7_report.md",
+      "line": 247,
+      "rule": "private_tmp",
+      "sha256_prefix": "5795a546e1e4",
+      "reason": "Historical benchmark/verification report or JSON receipt recording ephemeral macOS scratch directory path"
+    },
+    {
+      "path": "reports/day7_report.md",
+      "line": 248,
+      "rule": "private_tmp",
+      "sha256_prefix": "30f311c32a35",
+      "reason": "Historical benchmark/verification report or JSON receipt recording ephemeral macOS scratch directory path"
+    },
+    {
+      "path": "reports/day7_report.md",
+      "line": 249,
+      "rule": "private_tmp",
+      "sha256_prefix": "9a4ee6d66249",
+      "reason": "Historical benchmark/verification report or JSON receipt recording ephemeral macOS scratch directory path"
+    },
+    {
+      "path": "reports/day7_report.md",
+      "line": 253,
+      "rule": "private_tmp",
+      "sha256_prefix": "1601505d6112",
+      "reason": "Historical benchmark/verification report or JSON receipt recording ephemeral macOS scratch directory path"
+    },
+    {
+      "path": "scripts/day11_baseline_comparison.py",
+      "line": 409,
+      "rule": "private_tmp",
+      "sha256_prefix": "84320e6cfbb3",
+      "reason": "Benchmark harness script referencing ephemeral macOS scratch directory"
+    },
+    {
+      "path": "scripts/day11_baseline_comparison.py",
+      "line": 410,
+      "rule": "private_tmp",
+      "sha256_prefix": "d9a6c6cb2231",
+      "reason": "Benchmark harness script referencing ephemeral macOS scratch directory"
+    },
+    {
+      "path": "scripts/day4_storage_matrix.py",
+      "line": 25,
+      "rule": "private_tmp",
+      "sha256_prefix": "224fb383aa2d",
+      "reason": "Benchmark harness script referencing ephemeral macOS scratch directory"
+    },
+    {
+      "path": "scripts/run_day6_jobs.py",
+      "line": 27,
+      "rule": "private_tmp",
+      "sha256_prefix": "a855281893aa",
+      "reason": "Benchmark harness script referencing ephemeral macOS scratch directory"
+    },
+    {
+      "path": "src/memfw/attachments/locations.py",
+      "line": 187,
+      "rule": "private_tmp",
+      "sha256_prefix": "230c7dac38a9",
+      "reason": "Docstring explaining macOS temp directory symlink resolution"
+    },
+    {
+      "path": "src/memfw/dream/skills/run.py",
+      "line": 58,
+      "rule": "home_path",
+      "sha256_prefix": "07ef76666eb6",
+      "reason": "Production path-sanitization pattern tuple matching OS home prefixes"
+    },
+    {
+      "path": "src/memfw/history/gitleaks_v8_30_1.json",
+      "line": 53,
+      "rule": "home_path",
+      "sha256_prefix": "6929ad41e437",
+      "reason": "Vendored gitleaks v8.30.1 allowlist path regex definition"
+    },
+    {
+      "path": "src/memfw/history/gitleaks_v8_30_1.json",
+      "line": 159,
+      "rule": "secret_sk",
+      "sha256_prefix": "1dcd188d51f5",
+      "reason": "Vendored gitleaks v8.30.1 API key detection rule regex or keyword"
+    },
+    {
+      "path": "src/memfw/history/gitleaks_v8_30_1.json",
+      "line": 161,
+      "rule": "secret_sk",
+      "sha256_prefix": "951369ae4118",
+      "reason": "Vendored gitleaks v8.30.1 API key detection rule regex or keyword"
+    },
+    {
+      "path": "src/memfw/history/gitleaks_v8_30_1.json",
+      "line": 167,
+      "rule": "secret_sk",
+      "sha256_prefix": "5cae570c0cbd",
+      "reason": "Vendored gitleaks v8.30.1 API key detection rule regex or keyword"
+    },
+    {
+      "path": "src/memfw/history/gitleaks_v8_30_1.json",
+      "line": 169,
+      "rule": "secret_sk",
+      "sha256_prefix": "9d5bd8807680",
+      "reason": "Vendored gitleaks v8.30.1 API key detection rule regex or keyword"
+    },
+    {
+      "path": "src/memfw/history/gitleaks_v8_30_1.json",
+      "line": 2317,
+      "rule": "secret_ghp",
+      "sha256_prefix": "79fd598814db",
+      "reason": "Vendored gitleaks v8.30.1 GitHub PAT detection rule regex or keyword"
+    },
+    {
+      "path": "src/memfw/history/gitleaks_v8_30_1.json",
+      "line": 2320,
+      "rule": "secret_ghp",
+      "sha256_prefix": "21de1cd2db88",
+      "reason": "Vendored gitleaks v8.30.1 GitHub PAT detection rule regex or keyword"
+    },
+    {
+      "path": "src/memfw/history/gitleaks_v8_30_1.json",
+      "line": 2984,
+      "rule": "secret_sk",
+      "sha256_prefix": "c80f0724785d",
+      "reason": "Vendored gitleaks v8.30.1 API key detection rule regex or keyword"
+    },
+    {
+      "path": "src/memfw/history/gitleaks_v8_30_1.json",
+      "line": 3087,
+      "rule": "secret_private_key",
+      "sha256_prefix": "88b61d657f36",
+      "reason": "Vendored gitleaks v8.30.1 PEM private-key detection rule regex"
+    },
+    {
+      "path": "src/memfw/history/gitleaks_v8_30_1.json",
+      "line": 3535,
+      "rule": "secret_bearer",
+      "sha256_prefix": "0a5ee794a1c5",
+      "reason": "Vendored gitleaks v8.30.1 HTTP token detection rule description"
+    },
+    {
+      "path": "src/memfw/history/redact.py",
+      "line": 10,
+      "rule": "tailnet_domain",
+      "sha256_prefix": "64cc002b54ba",
+      "reason": "Production redaction docstring/comment explaining Tailscale domain masking"
+    },
+    {
+      "path": "src/memfw/history/redact.py",
+      "line": 16,
+      "rule": "tailnet_domain",
+      "sha256_prefix": "8a9a89d90ea3",
+      "reason": "Production redaction docstring/comment explaining Tailscale domain masking"
+    },
+    {
+      "path": "src/memfw/history/redact.py",
+      "line": 107,
+      "rule": "secret_private_key",
+      "sha256_prefix": "c5f7f6a47fdd",
+      "reason": "Production redaction regex matching PEM private-key headers"
+    },
+    {
+      "path": "src/memfw/history/redact.py",
+      "line": 111,
+      "rule": "secret_private_key",
+      "sha256_prefix": "88bcf82f05e5",
+      "reason": "Production redaction regex matching PEM private-key headers"
+    },
+    {
+      "path": "src/memfw/history/redact.py",
+      "line": 123,
+      "rule": "secret_sk",
+      "sha256_prefix": "d0af45ee64ff",
+      "reason": "Production redaction regex matching API key prefixes"
+    },
+    {
+      "path": "src/memfw/history/redact.py",
+      "line": 172,
+      "rule": "tailnet_domain",
+      "sha256_prefix": "4b062a25ec5b",
+      "reason": "Production redaction docstring/comment explaining Tailscale domain masking"
+    },
+    {
+      "path": "src/memfw/history/redact.py",
+      "line": 249,
+      "rule": "home_path",
+      "sha256_prefix": "6beb107daeb7",
+      "reason": "Production redaction regex matching user home directory prefixes"
+    },
+    {
+      "path": "src/memfw/history/redact.py",
+      "line": 615,
+      "rule": "tailnet_domain",
+      "sha256_prefix": "7282c053f4fc",
+      "reason": "Production redaction docstring/comment explaining Tailscale domain masking"
+    },
+    {
+      "path": "src/memfw/meta/review_batch.py",
+      "line": 63,
+      "rule": "secret_private_key",
+      "sha256_prefix": "6ed90d35fa06",
+      "reason": "Production signer verification checking PEM and OpenSSH private-key markers"
+    },
+    {
+      "path": "src/memfw/meta/review_batch.py",
+      "line": 82,
+      "rule": "secret_sk",
+      "sha256_prefix": "ca1c47330db4",
+      "reason": "Production signer verification handling OpenSSH hardware security key types"
+    },
+    {
+      "path": "src/memfw/meta/review_batch.py",
+      "line": 83,
+      "rule": "secret_sk",
+      "sha256_prefix": "bc20f6598ed8",
+      "reason": "Production signer verification handling OpenSSH hardware security key types"
+    },
+    {
+      "path": "src/memfw/meta/review_batch.py",
+      "line": 84,
+      "rule": "secret_sk",
+      "sha256_prefix": "7bdf470b7105",
+      "reason": "Production signer verification handling OpenSSH hardware security key types"
+    },
+    {
+      "path": "src/memfw/meta/review_batch.py",
+      "line": 85,
+      "rule": "secret_sk",
+      "sha256_prefix": "df8b315d06ef",
+      "reason": "Production signer verification handling OpenSSH hardware security key types"
+    },
+    {
+      "path": "src/memfw/meta/review_batch.py",
+      "line": 585,
+      "rule": "secret_sk",
+      "sha256_prefix": "64c8d3af15bf",
+      "reason": "Production signer verification handling OpenSSH hardware security key types"
+    },
+    {
+      "path": "src/memfw/meta/review_batch.py",
+      "line": 606,
+      "rule": "secret_sk",
+      "sha256_prefix": "e04988b7c371",
+      "reason": "Production signer verification handling OpenSSH hardware security key types"
+    },
+    {
+      "path": "src/memfw/meta/review_batch.py",
+      "line": 647,
+      "rule": "secret_private_key",
+      "sha256_prefix": "b4407e50e9d2",
+      "reason": "Production signer verification checking PEM and OpenSSH private-key markers"
+    },
+    {
+      "path": "src/memfw/meta/review_batch.py",
+      "line": 684,
+      "rule": "secret_private_key",
+      "sha256_prefix": "d546b417dfbc",
+      "reason": "Production signer verification checking PEM and OpenSSH private-key markers"
+    },
+    {
+      "path": "src/memfw/meta/review_batch.py",
+      "line": 686,
+      "rule": "secret_private_key",
+      "sha256_prefix": "021030a69a00",
+      "reason": "Production signer verification checking PEM and OpenSSH private-key markers"
+    },
+    {
+      "path": "src/memfw/meta/review_batch.py",
+      "line": 953,
+      "rule": "secret_sk",
+      "sha256_prefix": "640e2b4ec1b9",
+      "reason": "Production signer verification handling OpenSSH hardware security key types"
+    },
+    {
+      "path": "src/memfw/meta/review_batch.py",
+      "line": 1116,
+      "rule": "secret_sk",
+      "sha256_prefix": "fe8a00263489",
+      "reason": "Production signer verification handling OpenSSH hardware security key types"
+    },
+    {
+      "path": "src/memfw/meta/write_gate.py",
+      "line": 94,
+      "rule": "home_path",
+      "sha256_prefix": "de185ce149eb",
+      "reason": "Production write-gate leak regex matching OS user home directory prefixes"
+    },
+    {
+      "path": "src/memfw/notes/ai_annotation.py",
+      "line": 81,
+      "rule": "secret_bearer",
+      "sha256_prefix": "01cbc7519cf0",
+      "reason": "Production HTTP Authorization header builder using configured runtime API key"
+    },
+    {
+      "path": "src/memfw/notes/index.py",
+      "line": 238,
+      "rule": "secret_bearer",
+      "sha256_prefix": "01cbc7519cf0",
+      "reason": "Production HTTP Authorization header builder using configured runtime API key"
+    },
+    {
+      "path": "src/memfw/notes/language_model.py",
+      "line": 127,
+      "rule": "secret_bearer",
+      "sha256_prefix": "01cbc7519cf0",
+      "reason": "Production HTTP Authorization header builder using configured runtime API key"
+    },
+    {
+      "path": "tests/acceptance/eval_tool_080/test_by_source.py",
+      "line": 1045,
+      "rule": "home_path",
+      "sha256_prefix": "dbf36d7a2f63",
+      "reason": "Negative leak assertion checking eval output excludes OS home directory prefixes"
+    },
+    {
+      "path": "tests/acceptance/eval_tool_080/test_rerank_switch.py",
+      "line": 866,
+      "rule": "private_ipv4",
+      "sha256_prefix": "d48281f4e1c9",
+      "reason": "Synthetic RFC 1918 endpoint fixture testing non-loopback reranker rejection"
+    },
+    {
+      "path": "tests/acceptance/eval_tool_080/test_rerank_switch.py",
+      "line": 867,
+      "rule": "private_ipv4",
+      "sha256_prefix": "3f216bfc7bd0",
+      "reason": "Synthetic RFC 1918 endpoint fixture testing non-loopback reranker rejection"
+    },
+    {
+      "path": "tests/acceptance/spec_trace/_helpers.py",
+      "line": 234,
+      "rule": "home_path",
+      "sha256_prefix": "606a2d125a32",
+      "reason": "Negative leak assertion list checking spec-trace output excludes OS home prefixes"
+    },
+    {
+      "path": "tests/acceptance/spec_trace/_helpers.py",
+      "line": 234,
+      "rule": "private_tmp",
+      "sha256_prefix": "606a2d125a32",
+      "reason": "Negative leak assertion list checking spec-trace output excludes macOS temp prefixes"
+    },
+    {
+      "path": "tests/acceptance/write_gate_070/test_write_gate_gaps_mx15.py",
+      "line": 645,
+      "rule": "secret_sk",
+      "sha256_prefix": "adf3e3ae4c92",
+      "reason": "Synthetic OpenSSH hardware security key entry fixture in write-gate acceptance test"
+    },
+    {
+      "path": "tests/fixtures/tailnet/status_recent.json",
+      "line": 7,
+      "rule": "private_ipv4",
+      "sha256_prefix": "b12918633f8f",
+      "reason": "Synthetic Tailscale status JSON fixture using CGNAT test IPs"
+    },
+    {
+      "path": "tests/fixtures/tailnet/status_recent.json",
+      "line": 14,
+      "rule": "tailnet_domain",
+      "sha256_prefix": "f726ca5c8f9a",
+      "reason": "Synthetic Tailscale status JSON fixture using example tailnet domains"
+    },
+    {
+      "path": "tests/fixtures/tailnet/status_recent.json",
+      "line": 18,
+      "rule": "private_ipv4",
+      "sha256_prefix": "b12918633f8f",
+      "reason": "Synthetic Tailscale status JSON fixture using CGNAT test IPs"
+    },
+    {
+      "path": "tests/fixtures/tailnet/status_recent.json",
+      "line": 39,
+      "rule": "tailnet_domain",
+      "sha256_prefix": "c2011944b8db",
+      "reason": "Synthetic Tailscale status JSON fixture using example tailnet domains"
+    },
+    {
+      "path": "tests/fixtures/tailnet/status_recent.json",
+      "line": 44,
+      "rule": "private_ipv4",
+      "sha256_prefix": "3f5a50740984",
+      "reason": "Synthetic Tailscale status JSON fixture using CGNAT test IPs"
+    },
+    {
+      "path": "tests/fixtures/tailnet/status_recent.json",
+      "line": 63,
+      "rule": "private_ipv4",
+      "sha256_prefix": "ab70503dae19",
+      "reason": "Synthetic Tailscale status JSON fixture using CGNAT test IPs"
+    },
+    {
+      "path": "tests/fixtures/tailnet/status_recent.json",
+      "line": 66,
+      "rule": "private_ipv4",
+      "sha256_prefix": "b3f62a07b7f2",
+      "reason": "Synthetic Tailscale status JSON fixture using CGNAT test IPs"
+    },
+    {
+      "path": "tests/fixtures/tailnet/status_recent.json",
+      "line": 77,
+      "rule": "tailnet_domain",
+      "sha256_prefix": "8fadbb348e3f",
+      "reason": "Synthetic Tailscale status JSON fixture using example tailnet domains"
+    },
+    {
+      "path": "tests/fixtures/tailnet/status_recent.json",
+      "line": 81,
+      "rule": "private_ipv4",
+      "sha256_prefix": "61c2e5138241",
+      "reason": "Synthetic Tailscale status JSON fixture using CGNAT test IPs"
+    },
+    {
+      "path": "tests/fixtures/tailnet/status_recent.json",
+      "line": 90,
+      "rule": "tailnet_domain",
+      "sha256_prefix": "5929cbbe00f8",
+      "reason": "Synthetic Tailscale status JSON fixture using example tailnet domains"
+    },
+    {
+      "path": "tests/fixtures/tailnet/status_recent.json",
+      "line": 94,
+      "rule": "private_ipv4",
+      "sha256_prefix": "3fbb9e1f9515",
+      "reason": "Synthetic Tailscale status JSON fixture using CGNAT test IPs"
+    },
+    {
+      "path": "tests/fixtures/tailnet/status_recent.json",
+      "line": 103,
+      "rule": "tailnet_domain",
+      "sha256_prefix": "911c5f89edcd",
+      "reason": "Synthetic Tailscale status JSON fixture using example tailnet domains"
+    },
+    {
+      "path": "tests/fixtures/tailnet/status_recent.json",
+      "line": 106,
+      "rule": "private_ipv4",
+      "sha256_prefix": "41887c75cd2d",
+      "reason": "Synthetic Tailscale status JSON fixture using CGNAT test IPs"
+    },
+    {
+      "path": "tests/fixtures/tailnet/status_recent.json",
+      "line": 139,
+      "rule": "tailnet_domain",
+      "sha256_prefix": "c5e020cb1d3e",
+      "reason": "Synthetic Tailscale status JSON fixture using example tailnet domains"
+    },
+    {
+      "path": "tests/fixtures/tailnet/status_recent.json",
+      "line": 142,
+      "rule": "tailnet_domain",
+      "sha256_prefix": "c5e020cb1d3e",
+      "reason": "Synthetic Tailscale status JSON fixture using example tailnet domains"
+    },
+    {
+      "path": "tests/fixtures/tailnet/status_recent.json",
+      "line": 144,
+      "rule": "tailnet_domain",
+      "sha256_prefix": "5f748f9daaf5",
+      "reason": "Synthetic Tailscale status JSON fixture using example tailnet domains"
+    },
+    {
+      "path": "tests/fixtures/tailnet/status_recent.json",
+      "line": 148,
+      "rule": "tailnet_domain",
+      "sha256_prefix": "99320ef32b8c",
+      "reason": "Synthetic Tailscale status JSON fixture using example tailnet domains"
+    },
+    {
+      "path": "tests/fixtures/tailnet/status_recent.json",
+      "line": 149,
+      "rule": "private_ipv4",
+      "sha256_prefix": "67e273f84940",
+      "reason": "Synthetic Tailscale status JSON fixture using CGNAT test IPs"
+    },
+    {
+      "path": "tests/standalone/wheel_smoke.py",
+      "line": 764,
+      "rule": "tailnet_domain",
+      "sha256_prefix": "f726ca5c8f9a",
+      "reason": "Synthetic example Tailscale domain fixture in standalone wheel smoke test"
+    },
+    {
+      "path": "tests/standalone/wheel_smoke.py",
+      "line": 765,
+      "rule": "private_ipv4",
+      "sha256_prefix": "faf123277687",
+      "reason": "Synthetic CGNAT test IP fixture in standalone wheel smoke test"
+    },
+    {
+      "path": "tests/test_adapter_deepseek.py",
+      "line": 79,
+      "rule": "secret_sk",
+      "sha256_prefix": "924c49eb0fac",
+      "reason": "Synthetic dummy API key fixture in DeepSeek adapter unit test"
+    },
+    {
+      "path": "tests/test_adapter_deepseek.py",
+      "line": 231,
+      "rule": "secret_bearer",
+      "sha256_prefix": "7a98197980a3",
+      "reason": "Synthetic Authorization header assertion in DeepSeek adapter unit test"
+    },
+    {
+      "path": "tests/test_adapter_deepseek.py",
+      "line": 458,
+      "rule": "secret_private_key",
+      "sha256_prefix": "b163473f877e",
+      "reason": "Synthetic PEM header fixture in DeepSeek adapter unit test"
+    },
+    {
+      "path": "tests/test_adapter_deepseek.py",
+      "line": 479,
+      "rule": "home_path",
+      "sha256_prefix": "734264e5d240",
+      "reason": "Synthetic fake home path fixture in DeepSeek adapter unit test"
+    },
+    {
+      "path": "tests/test_adapter_deepseek.py",
+      "line": 571,
+      "rule": "home_path",
+      "sha256_prefix": "5e5b67cfcf98",
+      "reason": "Synthetic fake home path fixture in DeepSeek adapter unit test"
+    },
+    {
+      "path": "tests/test_adapter_graphrag.py",
+      "line": 158,
+      "rule": "home_path",
+      "sha256_prefix": "f7b1ec9ea0f9",
+      "reason": "Synthetic fake HOME env var in GraphRAG adapter unit test"
+    },
+    {
+      "path": "tests/test_adapter_graphrag.py",
+      "line": 385,
+      "rule": "home_path",
+      "sha256_prefix": "f7b1ec9ea0f9",
+      "reason": "Synthetic fake HOME env var in GraphRAG adapter unit test"
+    },
+    {
+      "path": "tests/test_adapter_langextract.py",
+      "line": 510,
+      "rule": "private_ipv4",
+      "sha256_prefix": "981052650110",
+      "reason": "Synthetic RFC 1918 off-host URL rejection test fixture"
+    },
+    {
+      "path": "tests/test_adapter_ocr.py",
+      "line": 175,
+      "rule": "home_path",
+      "sha256_prefix": "4ce2e2688f7b",
+      "reason": "Negative leak-guard marker tuple in OCR adapter test"
+    },
+    {
+      "path": "tests/test_adapter_qdrant.py",
+      "line": 444,
+      "rule": "private_ipv4",
+      "sha256_prefix": "93d3a9b25df8",
+      "reason": "Synthetic RFC 1918 non-loopback rejection test fixture in Qdrant adapter test"
+    },
+    {
+      "path": "tests/test_adapter_qmd.py",
+      "line": 997,
+      "rule": "home_path",
+      "sha256_prefix": "f1149540b0dd",
+      "reason": "Negative leak-guard needle tuple verifying QMD fixtures lack personal paths"
+    },
+    {
+      "path": "tests/test_adapter_tailnet.py",
+      "line": 75,
+      "rule": "private_ipv4",
+      "sha256_prefix": "07c171857fcb",
+      "reason": "Synthetic CGNAT IP test fixture in Tailnet adapter unit test"
+    },
+    {
+      "path": "tests/test_adapter_tailnet.py",
+      "line": 201,
+      "rule": "home_path",
+      "sha256_prefix": "4ce2e2688f7b",
+      "reason": "Negative leak-guard marker tuple in Tailnet adapter test"
+    },
+    {
+      "path": "tests/test_adapter_tailnet.py",
+      "line": 252,
+      "rule": "private_ipv4",
+      "sha256_prefix": "5de0f4192b32",
+      "reason": "Synthetic CGNAT IP test fixture in Tailnet adapter unit test"
+    },
+    {
+      "path": "tests/test_adapter_tailnet.py",
+      "line": 254,
+      "rule": "tailnet_domain",
+      "sha256_prefix": "b5c3c9b68ea4",
+      "reason": "Synthetic example tailnet domain fixture in Tailnet adapter unit test"
+    },
+    {
+      "path": "tests/test_adapter_tailnet.py",
+      "line": 273,
+      "rule": "private_ipv4",
+      "sha256_prefix": "414e0ed37634",
+      "reason": "Synthetic CGNAT IP test fixture in Tailnet adapter unit test"
+    },
+    {
+      "path": "tests/test_adapter_tailnet.py",
+      "line": 285,
+      "rule": "private_ipv4",
+      "sha256_prefix": "faf123277687",
+      "reason": "Synthetic CGNAT IP test fixture in Tailnet adapter unit test"
+    },
+    {
+      "path": "tests/test_adapter_tailnet.py",
+      "line": 288,
+      "rule": "private_ipv4",
+      "sha256_prefix": "5226c8180d48",
+      "reason": "Synthetic CGNAT IP test fixture in Tailnet adapter unit test"
+    },
+    {
+      "path": "tests/test_adapter_tailnet.py",
+      "line": 289,
+      "rule": "tailnet_domain",
+      "sha256_prefix": "4097e78a2251",
+      "reason": "Synthetic example tailnet domain fixture in Tailnet adapter unit test"
+    },
+    {
+      "path": "tests/test_adapter_tailnet.py",
+      "line": 305,
+      "rule": "private_ipv4",
+      "sha256_prefix": "910a27de6da0",
+      "reason": "Synthetic CGNAT IP test fixture in Tailnet adapter unit test"
+    },
+    {
+      "path": "tests/test_adapter_tailnet.py",
+      "line": 316,
+      "rule": "private_ipv4",
+      "sha256_prefix": "a60fa88db257",
+      "reason": "Synthetic CGNAT IP test fixture in Tailnet adapter unit test"
+    },
+    {
+      "path": "tests/test_adapter_tailnet.py",
+      "line": 320,
+      "rule": "private_ipv4",
+      "sha256_prefix": "a60fa88db257",
+      "reason": "Synthetic CGNAT IP test fixture in Tailnet adapter unit test"
+    },
+    {
+      "path": "tests/test_adapter_tailnet.py",
+      "line": 344,
+      "rule": "private_ipv4",
+      "sha256_prefix": "7a1801308322",
+      "reason": "Synthetic CGNAT IP test fixture in Tailnet adapter unit test"
+    },
+    {
+      "path": "tests/test_adapter_tailnet.py",
+      "line": 385,
+      "rule": "tailnet_domain",
+      "sha256_prefix": "b4ada0c864a9",
+      "reason": "Synthetic example tailnet domain fixture in Tailnet adapter unit test"
+    },
+    {
+      "path": "tests/test_adapter_tailnet.py",
+      "line": 476,
+      "rule": "tailnet_domain",
+      "sha256_prefix": "bc27b4bc1561",
+      "reason": "Synthetic example tailnet domain fixture in Tailnet adapter unit test"
+    },
+    {
+      "path": "tests/test_adapter_tailnet.py",
+      "line": 477,
+      "rule": "private_ipv4",
+      "sha256_prefix": "9d0878499211",
+      "reason": "Synthetic CGNAT IP test fixture in Tailnet adapter unit test"
+    },
+    {
+      "path": "tests/test_adapter_tailnet.py",
+      "line": 515,
+      "rule": "private_ipv4",
+      "sha256_prefix": "f733fa48a8f5",
+      "reason": "Synthetic CGNAT IP test fixture in Tailnet adapter unit test"
+    },
+    {
+      "path": "tests/test_adapter_tailnet.py",
+      "line": 516,
+      "rule": "tailnet_domain",
+      "sha256_prefix": "addad258d875",
+      "reason": "Synthetic example tailnet domain fixture in Tailnet adapter unit test"
+    },
+    {
+      "path": "tests/test_adapter_tailnet.py",
+      "line": 522,
+      "rule": "private_ipv4",
+      "sha256_prefix": "66405b5860fd",
+      "reason": "Synthetic CGNAT IP test fixture in Tailnet adapter unit test"
+    },
+    {
+      "path": "tests/test_adapter_tailnet.py",
+      "line": 538,
+      "rule": "private_ipv4",
+      "sha256_prefix": "a36386cd6564",
+      "reason": "Synthetic CGNAT IP test fixture in Tailnet adapter unit test"
+    },
+    {
+      "path": "tests/test_adapter_tailnet.py",
+      "line": 542,
+      "rule": "private_ipv4",
+      "sha256_prefix": "b621ad8517c5",
+      "reason": "Synthetic CGNAT IP test fixture in Tailnet adapter unit test"
+    },
+    {
+      "path": "tests/test_adapter_tailnet.py",
+      "line": 563,
+      "rule": "private_ipv4",
+      "sha256_prefix": "91b200f7f5f5",
+      "reason": "Synthetic CGNAT IP test fixture in Tailnet adapter unit test"
+    },
+    {
+      "path": "tests/test_adapter_tailnet.py",
+      "line": 568,
+      "rule": "private_ipv4",
+      "sha256_prefix": "7d485e888fdf",
+      "reason": "Synthetic CGNAT IP test fixture in Tailnet adapter unit test"
+    },
+    {
+      "path": "tests/test_adapter_tailnet.py",
+      "line": 805,
+      "rule": "tailnet_domain",
+      "sha256_prefix": "8725d349c396",
+      "reason": "Synthetic example tailnet domain fixture in Tailnet adapter unit test"
+    },
+    {
+      "path": "tests/test_adapter_tailnet.py",
+      "line": 836,
+      "rule": "tailnet_domain",
+      "sha256_prefix": "3d226caaf053",
+      "reason": "Synthetic example tailnet domain fixture in Tailnet adapter unit test"
+    },
+    {
+      "path": "tests/test_adapter_tailnet.py",
+      "line": 863,
+      "rule": "tailnet_domain",
+      "sha256_prefix": "4b362299d963",
+      "reason": "Synthetic example tailnet domain fixture in Tailnet adapter unit test"
+    },
+    {
+      "path": "tests/test_adapter_tailnet.py",
+      "line": 869,
+      "rule": "tailnet_domain",
+      "sha256_prefix": "e47f536bac01",
+      "reason": "Synthetic example tailnet domain fixture in Tailnet adapter unit test"
+    },
+    {
+      "path": "tests/test_adapter_tailnet.py",
+      "line": 883,
+      "rule": "tailnet_domain",
+      "sha256_prefix": "73ad29f77033",
+      "reason": "Synthetic example tailnet domain fixture in Tailnet adapter unit test"
+    },
+    {
+      "path": "tests/test_adapter_tailnet.py",
+      "line": 884,
+      "rule": "tailnet_domain",
+      "sha256_prefix": "9a0056ae48f5",
+      "reason": "Synthetic example tailnet domain fixture in Tailnet adapter unit test"
+    },
+    {
+      "path": "tests/test_adapter_tailnet.py",
+      "line": 886,
+      "rule": "tailnet_domain",
+      "sha256_prefix": "89505045ed7a",
+      "reason": "Synthetic example tailnet domain fixture in Tailnet adapter unit test"
+    },
+    {
+      "path": "tests/test_adapter_tailnet.py",
+      "line": 898,
+      "rule": "tailnet_domain",
+      "sha256_prefix": "73ad29f77033",
+      "reason": "Synthetic example tailnet domain fixture in Tailnet adapter unit test"
+    },
+    {
+      "path": "tests/test_adapter_tailnet.py",
+      "line": 900,
+      "rule": "tailnet_domain",
+      "sha256_prefix": "d14b8010bc94",
+      "reason": "Synthetic example tailnet domain fixture in Tailnet adapter unit test"
+    },
+    {
+      "path": "tests/test_b2_gitleaks_differential.py",
+      "line": 168,
+      "rule": "secret_sk",
+      "sha256_prefix": "37d020d158f4",
+      "reason": "Synthetic API key fixture in gitleaks differential redaction test"
+    },
+    {
+      "path": "tests/test_b2_gitleaks_differential.py",
+      "line": 169,
+      "rule": "secret_sk",
+      "sha256_prefix": "df26a961734d",
+      "reason": "Synthetic API key fixture in gitleaks differential redaction test"
+    },
+    {
+      "path": "tests/test_b2_gitleaks_differential.py",
+      "line": 173,
+      "rule": "secret_sk",
+      "sha256_prefix": "10f04f2b61a0",
+      "reason": "Synthetic API key fixture in gitleaks differential redaction test"
+    },
+    {
+      "path": "tests/test_b2_gitleaks_differential.py",
+      "line": 174,
+      "rule": "secret_sk",
+      "sha256_prefix": "96499453848e",
+      "reason": "Synthetic API key fixture in gitleaks differential redaction test"
+    },
+    {
+      "path": "tests/test_b2_gitleaks_differential.py",
+      "line": 276,
+      "rule": "secret_bearer",
+      "sha256_prefix": "a93f87b8aa2c",
+      "reason": "Synthetic HTTP Authorization header fixture in gitleaks differential redaction test"
+    },
+    {
+      "path": "tests/test_b2_gitleaks_differential.py",
+      "line": 425,
+      "rule": "secret_ghp",
+      "sha256_prefix": "6d43a9ed5bc5",
+      "reason": "Synthetic GitHub PAT fixture in gitleaks differential redaction test"
+    },
+    {
+      "path": "tests/test_b2_gitleaks_differential.py",
+      "line": 733,
+      "rule": "secret_sk",
+      "sha256_prefix": "8d826535d779",
+      "reason": "Synthetic API key fixture in gitleaks differential redaction test"
+    },
+    {
+      "path": "tests/test_b2_gitleaks_differential.py",
+      "line": 1251,
+      "rule": "secret_ghp",
+      "sha256_prefix": "2a285d4047ab",
+      "reason": "Synthetic GitHub PAT fixture in gitleaks differential redaction test"
+    },
+    {
+      "path": "tests/test_b2_gitleaks_differential.py",
+      "line": 1260,
+      "rule": "secret_ghp",
+      "sha256_prefix": "e7f91b06e2b3",
+      "reason": "Synthetic GitHub PAT fixture in gitleaks differential redaction test"
+    },
+    {
+      "path": "tests/test_b2_gitleaks_differential.py",
+      "line": 1497,
+      "rule": "secret_ghp",
+      "sha256_prefix": "5f075a9c4a7c",
+      "reason": "Synthetic GitHub PAT fixture in gitleaks differential redaction test"
+    },
+    {
+      "path": "tests/test_b2_gitleaks_differential.py",
+      "line": 1527,
+      "rule": "secret_bearer",
+      "sha256_prefix": "e3d1858cbf59",
+      "reason": "Synthetic HTTP Authorization header fixture in gitleaks differential redaction test"
+    },
+    {
+      "path": "tests/test_b2_gitleaks_differential.py",
+      "line": 1528,
+      "rule": "secret_bearer",
+      "sha256_prefix": "b0ef1efd4aa7",
+      "reason": "Synthetic HTTP Authorization header fixture in gitleaks differential redaction test"
+    },
+    {
+      "path": "tests/test_b2_gitleaks_differential.py",
+      "line": 1531,
+      "rule": "secret_bearer",
+      "sha256_prefix": "3ad50add72d9",
+      "reason": "Synthetic HTTP Authorization header fixture in gitleaks differential redaction test"
+    },
+    {
+      "path": "tests/test_b2_gitleaks_differential.py",
+      "line": 1532,
+      "rule": "secret_bearer",
+      "sha256_prefix": "c1f6f7d37cbf",
+      "reason": "Synthetic HTTP Authorization header fixture in gitleaks differential redaction test"
+    },
+    {
+      "path": "tests/test_b2_gitleaks_differential.py",
+      "line": 1535,
+      "rule": "secret_bearer",
+      "sha256_prefix": "89ee7f48caf8",
+      "reason": "Synthetic HTTP Authorization header fixture in gitleaks differential redaction test"
+    },
+    {
+      "path": "tests/test_b2_gitleaks_differential.py",
+      "line": 1536,
+      "rule": "secret_bearer",
+      "sha256_prefix": "695535f62e16",
+      "reason": "Synthetic HTTP Authorization header fixture in gitleaks differential redaction test"
+    },
+    {
+      "path": "tests/test_b2_gitleaks_differential.py",
+      "line": 1555,
+      "rule": "secret_bearer",
+      "sha256_prefix": "d83c4e2a51eb",
+      "reason": "Synthetic HTTP Authorization header fixture in gitleaks differential redaction test"
+    },
+    {
+      "path": "tests/test_b2_gitleaks_differential.py",
+      "line": 1556,
+      "rule": "secret_bearer",
+      "sha256_prefix": "304ee5905706",
+      "reason": "Synthetic HTTP Authorization header fixture in gitleaks differential redaction test"
+    },
+    {
+      "path": "tests/test_b2_gitleaks_differential.py",
+      "line": 1588,
+      "rule": "secret_bearer",
+      "sha256_prefix": "09323b9276c0",
+      "reason": "Synthetic HTTP Authorization header fixture in gitleaks differential redaction test"
+    },
+    {
+      "path": "tests/test_b2_gitleaks_differential.py",
+      "line": 1591,
+      "rule": "secret_bearer",
+      "sha256_prefix": "5567606f6af1",
+      "reason": "Synthetic HTTP Authorization header fixture in gitleaks differential redaction test"
+    },
+    {
+      "path": "tests/test_b2_gitleaks_differential.py",
+      "line": 1612,
+      "rule": "secret_bearer",
+      "sha256_prefix": "249c294a7e68",
+      "reason": "Synthetic HTTP Authorization header fixture in gitleaks differential redaction test"
+    },
+    {
+      "path": "tests/test_b2_gitleaks_differential.py",
+      "line": 1614,
+      "rule": "secret_bearer",
+      "sha256_prefix": "63e1d3286b86",
+      "reason": "Synthetic HTTP Authorization header fixture in gitleaks differential redaction test"
+    },
+    {
+      "path": "tests/test_b2_gitleaks_differential.py",
+      "line": 1617,
+      "rule": "secret_bearer",
+      "sha256_prefix": "4ee5c4612149",
+      "reason": "Synthetic HTTP Authorization header fixture in gitleaks differential redaction test"
+    },
+    {
+      "path": "tests/test_b2_gitleaks_differential.py",
+      "line": 1618,
+      "rule": "secret_bearer",
+      "sha256_prefix": "1241459a0c42",
+      "reason": "Synthetic HTTP Authorization header fixture in gitleaks differential redaction test"
+    },
+    {
+      "path": "tests/test_b2_gitleaks_differential.py",
+      "line": 1619,
+      "rule": "secret_bearer",
+      "sha256_prefix": "9d24990ef528",
+      "reason": "Synthetic HTTP Authorization header fixture in gitleaks differential redaction test"
+    },
+    {
+      "path": "tests/test_b2_gitleaks_differential.py",
+      "line": 1620,
+      "rule": "secret_bearer",
+      "sha256_prefix": "ee5b6746d904",
+      "reason": "Synthetic HTTP Authorization header fixture in gitleaks differential redaction test"
+    },
+    {
+      "path": "tests/test_b2_gitleaks_differential.py",
+      "line": 1623,
+      "rule": "secret_bearer",
+      "sha256_prefix": "fc47470370d8",
+      "reason": "Synthetic HTTP Authorization header fixture in gitleaks differential redaction test"
+    },
+    {
+      "path": "tests/test_b2_gitleaks_differential.py",
+      "line": 1624,
+      "rule": "secret_bearer",
+      "sha256_prefix": "9b70f43258d4",
+      "reason": "Synthetic HTTP Authorization header fixture in gitleaks differential redaction test"
+    },
+    {
+      "path": "tests/test_b2_gitleaks_differential.py",
+      "line": 1628,
+      "rule": "secret_bearer",
+      "sha256_prefix": "d030a5dd716e",
+      "reason": "Synthetic HTTP Authorization header fixture in gitleaks differential redaction test"
+    },
+    {
+      "path": "tests/test_b2_gitleaks_differential.py",
+      "line": 1632,
+      "rule": "secret_bearer",
+      "sha256_prefix": "1aca2e13c43b",
+      "reason": "Synthetic HTTP Authorization header fixture in gitleaks differential redaction test"
+    },
+    {
+      "path": "tests/test_b2_gitleaks_differential.py",
+      "line": 1636,
+      "rule": "secret_bearer",
+      "sha256_prefix": "1aca2e13c43b",
+      "reason": "Synthetic HTTP Authorization header fixture in gitleaks differential redaction test"
+    },
+    {
+      "path": "tests/test_b2_gitleaks_differential.py",
+      "line": 1645,
+      "rule": "secret_bearer",
+      "sha256_prefix": "625b0c517b50",
+      "reason": "Synthetic HTTP Authorization header fixture in gitleaks differential redaction test"
+    },
+    {
+      "path": "tests/test_b2_gitleaks_differential.py",
+      "line": 1653,
+      "rule": "secret_bearer",
+      "sha256_prefix": "397fb744f3a0",
+      "reason": "Synthetic HTTP Authorization header fixture in gitleaks differential redaction test"
+    },
+    {
+      "path": "tests/test_b2_gitleaks_differential.py",
+      "line": 1666,
+      "rule": "secret_bearer",
+      "sha256_prefix": "11cb709850db",
+      "reason": "Synthetic HTTP Authorization header fixture in gitleaks differential redaction test"
+    },
+    {
+      "path": "tests/test_b2_gitleaks_differential.py",
+      "line": 1667,
+      "rule": "secret_bearer",
+      "sha256_prefix": "e11fb15146a7",
+      "reason": "Synthetic HTTP Authorization header fixture in gitleaks differential redaction test"
+    },
+    {
+      "path": "tests/test_conv_v2_independent_20261121.py",
+      "line": 51,
+      "rule": "secret_sk",
+      "sha256_prefix": "6f27d56d88b2",
+      "reason": "Synthetic dummy API key fixture in conversation worker test"
+    },
+    {
+      "path": "tests/test_conv_v2_independent_20261121.py",
+      "line": 581,
+      "rule": "secret_sk",
+      "sha256_prefix": "0713c912813e",
+      "reason": "Synthetic dummy API key fixture in conversation worker test"
+    },
+    {
+      "path": "tests/test_conversation_links_hardening.py",
+      "line": 49,
+      "rule": "secret_sk",
+      "sha256_prefix": "8af8d0c350a4",
+      "reason": "Synthetic dummy API key fixture in conversation link hardening test"
+    },
+    {
+      "path": "tests/test_conversation_links_hardening.py",
+      "line": 50,
+      "rule": "secret_ghp",
+      "sha256_prefix": "be12f6f1e5b9",
+      "reason": "Synthetic dummy GitHub token fixture in conversation link hardening test"
+    },
+    {
+      "path": "tests/test_conversation_links_hardening.py",
+      "line": 135,
+      "rule": "home_path",
+      "sha256_prefix": "53a0f35865c6",
+      "reason": "Synthetic path rejection test fixture in conversation link hardening test"
+    },
+    {
+      "path": "tests/test_conversation_links_hardening.py",
+      "line": 136,
+      "rule": "home_path",
+      "sha256_prefix": "c83071771250",
+      "reason": "Synthetic path rejection test fixture in conversation link hardening test"
+    },
+    {
+      "path": "tests/test_conversation_links_hardening.py",
+      "line": 147,
+      "rule": "home_path",
+      "sha256_prefix": "d0f6449315f6",
+      "reason": "Synthetic path rejection test fixture in conversation link hardening test"
+    },
+    {
+      "path": "tests/test_conversation_links_hardening.py",
+      "line": 148,
+      "rule": "home_path",
+      "sha256_prefix": "b1754424b25e",
+      "reason": "Synthetic path rejection test fixture in conversation link hardening test"
+    },
+    {
+      "path": "tests/test_conversation_links_hardening.py",
+      "line": 254,
+      "rule": "home_path",
+      "sha256_prefix": "53a0f35865c6",
+      "reason": "Synthetic path rejection test fixture in conversation link hardening test"
+    },
+    {
+      "path": "tests/test_conversation_links_hardening.py",
+      "line": 255,
+      "rule": "home_path",
+      "sha256_prefix": "c83071771250",
+      "reason": "Synthetic path rejection test fixture in conversation link hardening test"
+    },
+    {
+      "path": "tests/test_conversation_links_hardening.py",
+      "line": 263,
+      "rule": "secret_sk",
+      "sha256_prefix": "c8cd98e4ccfc",
+      "reason": "Synthetic dummy API key fixture in conversation link hardening test"
+    },
+    {
+      "path": "tests/test_conversations_k2_chinese_search.py",
+      "line": 736,
+      "rule": "secret_sk",
+      "sha256_prefix": "ed34e30ff43e",
+      "reason": "Synthetic dummy API key fixture in conversation search test"
+    },
+    {
+      "path": "tests/test_conversations_reredact.py",
+      "line": 100,
+      "rule": "tailnet_domain",
+      "sha256_prefix": "afef8aafa68b",
+      "reason": "Synthetic Tailscale domain fixture in re-redaction unit test"
+    },
+    {
+      "path": "tests/test_conversations_two_stage.py",
+      "line": 387,
+      "rule": "private_ipv4",
+      "sha256_prefix": "7183579607bd",
+      "reason": "Synthetic IPv6-mapped RFC 1918 non-local embedder test fixture"
+    },
+    {
+      "path": "tests/test_dream_distill.py",
+      "line": 223,
+      "rule": "secret_ghp",
+      "sha256_prefix": "c2ba824fd796",
+      "reason": "Synthetic dummy GitHub token fixture in dream distillation redaction test"
+    },
+    {
+      "path": "tests/test_dream_skills.py",
+      "line": 111,
+      "rule": "home_path",
+      "sha256_prefix": "1fec3b60d76e",
+      "reason": "Synthetic fake home path fixture/assertion in dream skill sanitization test"
+    },
+    {
+      "path": "tests/test_dream_skills.py",
+      "line": 265,
+      "rule": "home_path",
+      "sha256_prefix": "7f2900ab975a",
+      "reason": "Synthetic fake home path fixture/assertion in dream skill sanitization test"
+    },
+    {
+      "path": "tests/test_dream_skills.py",
+      "line": 266,
+      "rule": "home_path",
+      "sha256_prefix": "2654d27fe094",
+      "reason": "Synthetic fake home path fixture/assertion in dream skill sanitization test"
+    },
+    {
+      "path": "tests/test_dream_skills.py",
+      "line": 487,
+      "rule": "home_path",
+      "sha256_prefix": "b11820f15e20",
+      "reason": "Synthetic fake home path fixture/assertion in dream skill sanitization test"
+    },
+    {
+      "path": "tests/test_dream_skills.py",
+      "line": 534,
+      "rule": "home_path",
+      "sha256_prefix": "e6ef7f90682d",
+      "reason": "Synthetic fake home path fixture/assertion in dream skill sanitization test"
+    },
+    {
+      "path": "tests/test_gemini3_evaltool_a1r2.py",
+      "line": 257,
+      "rule": "private_ipv4",
+      "sha256_prefix": "5594fbf4ca14",
+      "reason": "Synthetic RFC 1918 or IPv4-mapped endpoint fixture testing non-loopback rejection"
+    },
+    {
+      "path": "tests/test_gemini3_evaltool_a1r2.py",
+      "line": 258,
+      "rule": "private_ipv4",
+      "sha256_prefix": "fd975063939b",
+      "reason": "Synthetic RFC 1918 or IPv4-mapped endpoint fixture testing non-loopback rejection"
+    },
+    {
+      "path": "tests/test_gemini3_evaltool_a1r2.py",
+      "line": 259,
+      "rule": "private_ipv4",
+      "sha256_prefix": "d5d32bfba03b",
+      "reason": "Synthetic RFC 1918 or IPv4-mapped endpoint fixture testing non-loopback rejection"
+    },
+    {
+      "path": "tests/test_gemini3_evaltool_a1r2.py",
+      "line": 268,
+      "rule": "private_ipv4",
+      "sha256_prefix": "eb9fe5bbd196",
+      "reason": "Synthetic RFC 1918 or IPv4-mapped endpoint fixture testing non-loopback rejection"
+    },
+    {
+      "path": "tests/test_gemini3_evaltool_a1r2.py",
+      "line": 579,
+      "rule": "private_ipv4",
+      "sha256_prefix": "9b9ba63ab15b",
+      "reason": "Synthetic RFC 1918 or IPv4-mapped endpoint fixture testing non-loopback rejection"
+    },
+    {
+      "path": "tests/test_gemini4_red_green.py",
+      "line": 572,
+      "rule": "private_tmp",
+      "sha256_prefix": "4fd66745f564",
+      "reason": "Negative leak assertion verifying output excludes macOS temp directory prefix"
+    },
+    {
+      "path": "tests/test_grok_eval_fleet_arm_v1.py",
+      "line": 136,
+      "rule": "home_path",
+      "sha256_prefix": "3277fc86daaa",
+      "reason": "Negative leak assertion verifying adapter manifest excludes OS home directory prefix"
+    },
+    {
+      "path": "tests/test_grok_eval_rerank_v1.py",
+      "line": 393,
+      "rule": "private_ipv4",
+      "sha256_prefix": "3228946d0b09",
+      "reason": "Synthetic RFC 1918 endpoint fixture testing non-loopback reranker rejection"
+    },
+    {
+      "path": "tests/test_grok_eval_rerank_v1.py",
+      "line": 394,
+      "rule": "private_ipv4",
+      "sha256_prefix": "a6b25d20963a",
+      "reason": "Synthetic RFC 1918 endpoint fixture testing non-loopback reranker rejection"
+    },
+    {
+      "path": "tests/test_handoff_regressions.py",
+      "line": 34,
+      "rule": "home_path",
+      "sha256_prefix": "476e75bb2714",
+      "reason": "Redacted home path placeholder fixture in handoff regression test"
+    },
+    {
+      "path": "tests/test_history.py",
+      "line": 31,
+      "rule": "secret_private_key",
+      "sha256_prefix": "081b1fc7535b",
+      "reason": "Synthetic PEM label fixture in history redaction test"
+    },
+    {
+      "path": "tests/test_history.py",
+      "line": 202,
+      "rule": "home_path",
+      "sha256_prefix": "0eaabeb76897",
+      "reason": "Redacted home path output assertion in history redaction test"
+    },
+    {
+      "path": "tests/test_history_hardening.py",
+      "line": 33,
+      "rule": "secret_sk",
+      "sha256_prefix": "673d8404f86a",
+      "reason": "Synthetic dummy API key fixture in history redaction hardening test"
+    },
+    {
+      "path": "tests/test_history_hardening.py",
+      "line": 399,
+      "rule": "secret_sk",
+      "sha256_prefix": "50330981dd4b",
+      "reason": "Synthetic dummy API key fixture in history redaction hardening test"
+    },
+    {
+      "path": "tests/test_history_robustness.py",
+      "line": 25,
+      "rule": "secret_sk",
+      "sha256_prefix": "673d8404f86a",
+      "reason": "Synthetic dummy API key fixture in history redaction robustness test"
+    },
+    {
+      "path": "tests/test_history_round3.py",
+      "line": 24,
+      "rule": "secret_sk",
+      "sha256_prefix": "673d8404f86a",
+      "reason": "Synthetic dummy API key fixture in history redaction round3 test"
+    },
+    {
+      "path": "tests/test_history_round4.py",
+      "line": 113,
+      "rule": "secret_sk",
+      "sha256_prefix": "22933afc3945",
+      "reason": "Synthetic dummy API key fixture in history redaction round4 test"
+    },
+    {
+      "path": "tests/test_http_loopback_proxy.py",
+      "line": 138,
+      "rule": "private_ipv4",
+      "sha256_prefix": "2797fa5eec9d",
+      "reason": "Synthetic RFC 1918 non-loopback bypass test fixture"
+    },
+    {
+      "path": "tests/test_m1_security_hardening.py",
+      "line": 823,
+      "rule": "secret_ghp",
+      "sha256_prefix": "fc813ec694ef",
+      "reason": "Synthetic GitHub PAT fixture and regression comment in security hardening test"
+    },
+    {
+      "path": "tests/test_m1_security_hardening.py",
+      "line": 824,
+      "rule": "secret_ghp",
+      "sha256_prefix": "b9bf2aee8dda",
+      "reason": "Synthetic GitHub PAT fixture and regression comment in security hardening test"
+    },
+    {
+      "path": "tests/test_m3_optional_cli_parity.py",
+      "line": 373,
+      "rule": "secret_ghp",
+      "sha256_prefix": "f5c6275e7191",
+      "reason": "Synthetic GitHub PAT canary fixture in optional CLI parity test"
+    },
+    {
+      "path": "tests/test_m9_security_fixes.py",
+      "line": 536,
+      "rule": "secret_ghp",
+      "sha256_prefix": "64ad84d94b2e",
+      "reason": "Synthetic GitHub PAT redaction fixture in M9 security test"
+    },
+    {
+      "path": "tests/test_m9_security_fixes.py",
+      "line": 1044,
+      "rule": "secret_ghp",
+      "sha256_prefix": "b5323697fa02",
+      "reason": "Synthetic GitHub PAT redaction fixture in M9 security test"
+    },
+    {
+      "path": "tests/test_m9_security_fixes.py",
+      "line": 1235,
+      "rule": "secret_ghp",
+      "sha256_prefix": "919a2d32d65b",
+      "reason": "Synthetic GitHub PAT redaction fixture in M9 security test"
+    },
+    {
+      "path": "tests/test_m9_security_fixes.py",
+      "line": 1440,
+      "rule": "secret_ghp",
+      "sha256_prefix": "d39bd835d9f0",
+      "reason": "Synthetic GitHub PAT redaction fixture in M9 security test"
+    },
+    {
+      "path": "tests/test_m9_security_fixes.py",
+      "line": 1555,
+      "rule": "secret_ghp",
+      "sha256_prefix": "9f6e1b016306",
+      "reason": "Synthetic GitHub PAT redaction fixture in M9 security test"
+    },
+    {
+      "path": "tests/test_m9_security_fixes.py",
+      "line": 1564,
+      "rule": "secret_ghp",
+      "sha256_prefix": "28786515d396",
+      "reason": "Synthetic GitHub PAT redaction fixture in M9 security test"
+    },
+    {
+      "path": "tests/test_m9_security_fixes.py",
+      "line": 1576,
+      "rule": "secret_ghp",
+      "sha256_prefix": "7ac2e4a34241",
+      "reason": "Synthetic GitHub PAT redaction fixture in M9 security test"
+    },
+    {
+      "path": "tests/test_m9_security_fixes.py",
+      "line": 1614,
+      "rule": "secret_ghp",
+      "sha256_prefix": "9addc3b1a18d",
+      "reason": "Synthetic GitHub PAT redaction fixture in M9 security test"
+    },
+    {
+      "path": "tests/test_m9_signer_precondition.py",
+      "line": 110,
+      "rule": "secret_sk",
+      "sha256_prefix": "f9d344d91bd9",
+      "reason": "Synthetic OpenSSH hardware security key fixture in signer precondition test"
+    },
+    {
+      "path": "tests/test_m9_signer_precondition.py",
+      "line": 114,
+      "rule": "secret_sk",
+      "sha256_prefix": "4d6950cc6e11",
+      "reason": "Synthetic OpenSSH hardware security key fixture in signer precondition test"
+    },
+    {
+      "path": "tests/test_m9_signer_precondition.py",
+      "line": 137,
+      "rule": "secret_private_key",
+      "sha256_prefix": "f25d6d561a5c",
+      "reason": "Negative assertion verifying serialized signer evidence excludes PEM private-key headers"
+    },
+    {
+      "path": "tests/test_m9_signer_precondition.py",
+      "line": 138,
+      "rule": "secret_private_key",
+      "sha256_prefix": "e7f8126376c9",
+      "reason": "Negative assertion verifying serialized signer evidence excludes PEM private-key headers"
+    },
+    {
+      "path": "tests/test_m9_signer_precondition.py",
+      "line": 139,
+      "rule": "secret_private_key",
+      "sha256_prefix": "e54fbfe0f162",
+      "reason": "Negative assertion verifying serialized signer evidence excludes PEM private-key headers"
+    },
+    {
+      "path": "tests/test_m9_signer_precondition.py",
+      "line": 140,
+      "rule": "secret_private_key",
+      "sha256_prefix": "443d20d4770e",
+      "reason": "Negative assertion verifying serialized signer evidence excludes PEM private-key headers"
+    },
+    {
+      "path": "tests/test_m9_signer_precondition.py",
+      "line": 456,
+      "rule": "secret_sk",
+      "sha256_prefix": "ffc57c387b81",
+      "reason": "Synthetic OpenSSH hardware security key fixture in signer precondition test"
+    },
+    {
+      "path": "tests/test_m9_signer_precondition.py",
+      "line": 744,
+      "rule": "secret_sk",
+      "sha256_prefix": "0b3e1df67d3f",
+      "reason": "Synthetic OpenSSH hardware security key fixture in signer precondition test"
+    },
+    {
+      "path": "tests/test_memory_embedding_gate.py",
+      "line": 128,
+      "rule": "private_ipv4",
+      "sha256_prefix": "ef71a746a317",
+      "reason": "Synthetic RFC 1918 off-host embedder rejection test fixture"
+    },
+    {
+      "path": "tests/test_notes_security.py",
+      "line": 171,
+      "rule": "secret_bearer",
+      "sha256_prefix": "16e93bc0a648",
+      "reason": "Synthetic Authorization header redaction test fixture"
+    },
+    {
+      "path": "tests/test_notes_security.py",
+      "line": 172,
+      "rule": "secret_bearer",
+      "sha256_prefix": "6be686a0a781",
+      "reason": "Synthetic Authorization header redaction test fixture"
+    },
+    {
+      "path": "tests/test_notes_security.py",
+      "line": 174,
+      "rule": "secret_bearer",
+      "sha256_prefix": "21f88d3f10bb",
+      "reason": "Synthetic Authorization header redaction test fixture"
+    },
+    {
+      "path": "tests/test_parse_reply_main_oracle_20261121.py",
+      "line": 58,
+      "rule": "secret_sk",
+      "sha256_prefix": "83c7cde19df1",
+      "reason": "Synthetic dummy API key oracle test input"
+    },
+    {
+      "path": "tests/test_readonly_service.py",
+      "line": 1848,
+      "rule": "home_path",
+      "sha256_prefix": "3c153faf36e6",
+      "reason": "Negative leak-assertion marker tuple verifying absence of home prefixes in readonly API"
+    },
+    {
+      "path": "tests/test_readonly_service.py",
+      "line": 1849,
+      "rule": "home_path",
+      "sha256_prefix": "790647eaf3ad",
+      "reason": "Negative leak-assertion marker tuple verifying absence of home prefixes in readonly API"
+    },
+    {
+      "path": "tests/test_readonly_service_v3.py",
+      "line": 320,
+      "rule": "home_path",
+      "sha256_prefix": "96136b299d99",
+      "reason": "Negative leak-assertion marker tuple verifying absence of home prefixes in readonly API v3"
+    },
+    {
+      "path": "tests/test_readonly_service_v3.py",
+      "line": 1463,
+      "rule": "home_path",
+      "sha256_prefix": "93bbc56ed1db",
+      "reason": "Negative leak-assertion marker tuple verifying absence of home prefixes in readonly API v3"
+    },
+    {
+      "path": "tests/test_readonly_service_v3.py",
+      "line": 1464,
+      "rule": "home_path",
+      "sha256_prefix": "88c2aab02177",
+      "reason": "Negative leak-assertion marker tuple verifying absence of home prefixes in readonly API v3"
+    },
+    {
+      "path": "tests/test_redaction_gaps.py",
+      "line": 34,
+      "rule": "private_ipv4",
+      "sha256_prefix": "7a04c7db6cd3",
+      "reason": "Synthetic RFC 1918 / CGNAT IP test fixture in redaction gap test"
+    },
+    {
+      "path": "tests/test_redaction_gaps.py",
+      "line": 74,
+      "rule": "tailnet_domain",
+      "sha256_prefix": "55544eec0fa1",
+      "reason": "Synthetic example Tailscale domain fixture in redaction gap test"
+    },
+    {
+      "path": "tests/test_redaction_gaps.py",
+      "line": 75,
+      "rule": "tailnet_domain",
+      "sha256_prefix": "e0fae7644a64",
+      "reason": "Synthetic example Tailscale domain fixture in redaction gap test"
+    },
+    {
+      "path": "tests/test_redaction_gaps.py",
+      "line": 79,
+      "rule": "private_ipv4",
+      "sha256_prefix": "719c3155a4dd",
+      "reason": "Synthetic RFC 1918 / CGNAT IP test fixture in redaction gap test"
+    },
+    {
+      "path": "tests/test_redaction_gaps.py",
+      "line": 91,
+      "rule": "tailnet_domain",
+      "sha256_prefix": "9120979a4ef8",
+      "reason": "Synthetic example Tailscale domain fixture in redaction gap test"
+    },
+    {
+      "path": "tests/test_redaction_gaps.py",
+      "line": 94,
+      "rule": "tailnet_domain",
+      "sha256_prefix": "3148256b3a5f",
+      "reason": "Synthetic example Tailscale domain fixture in redaction gap test"
+    },
+    {
+      "path": "tests/test_redaction_gaps.py",
+      "line": 97,
+      "rule": "tailnet_domain",
+      "sha256_prefix": "d92b89a15c9f",
+      "reason": "Synthetic example Tailscale domain fixture in redaction gap test"
+    },
+    {
+      "path": "tests/test_redaction_gaps.py",
+      "line": 99,
+      "rule": "tailnet_domain",
+      "sha256_prefix": "00ac67c9cd23",
+      "reason": "Synthetic example Tailscale domain fixture in redaction gap test"
+    },
+    {
+      "path": "tests/test_redaction_gaps.py",
+      "line": 100,
+      "rule": "tailnet_domain",
+      "sha256_prefix": "2a1d742e20c8",
+      "reason": "Synthetic example Tailscale domain fixture in redaction gap test"
+    },
+    {
+      "path": "tests/test_redaction_gaps.py",
+      "line": 169,
+      "rule": "tailnet_domain",
+      "sha256_prefix": "019dd8de655d",
+      "reason": "Synthetic example Tailscale domain fixture in redaction gap test"
+    },
+    {
+      "path": "tests/test_redaction_gaps.py",
+      "line": 170,
+      "rule": "private_ipv4",
+      "sha256_prefix": "90c95f260528",
+      "reason": "Synthetic RFC 1918 / CGNAT IP test fixture in redaction gap test"
+    },
+    {
+      "path": "tests/test_redaction_gaps.py",
+      "line": 177,
+      "rule": "private_ipv4",
+      "sha256_prefix": "224d6c93585d",
+      "reason": "Synthetic RFC 1918 / CGNAT IP test fixture in redaction gap test"
+    },
+    {
+      "path": "tests/test_redaction_gaps.py",
+      "line": 184,
+      "rule": "home_path",
+      "sha256_prefix": "2693580088a7",
+      "reason": "Redacted home path output assertion in redaction gap test"
+    },
+    {
+      "path": "tests/test_redaction_gaps.py",
+      "line": 220,
+      "rule": "home_path",
+      "sha256_prefix": "46b364464365",
+      "reason": "Redacted home path output assertion in redaction gap test"
+    },
+    {
+      "path": "tests/test_redaction_gaps.py",
+      "line": 361,
+      "rule": "tailnet_domain",
+      "sha256_prefix": "50f237de4743",
+      "reason": "Synthetic example Tailscale domain fixture in redaction gap test"
+    },
+    {
+      "path": "tests/test_redaction_gaps.py",
+      "line": 446,
+      "rule": "tailnet_domain",
+      "sha256_prefix": "5a73b8998b26",
+      "reason": "Synthetic example Tailscale domain fixture in redaction gap test"
+    },
+    {
+      "path": "tests/test_remote_isolation_060.py",
+      "line": 295,
+      "rule": "tailnet_domain",
+      "sha256_prefix": "949b94e69640",
+      "reason": "Synthetic example Tailscale domain fixture in remote isolation test"
+    },
+    {
+      "path": "tests/test_remote_isolation_060.py",
+      "line": 385,
+      "rule": "tailnet_domain",
+      "sha256_prefix": "949b94e69640",
+      "reason": "Synthetic example Tailscale domain fixture in remote isolation test"
+    },
+    {
+      "path": "tests/test_remote_isolation_060.py",
+      "line": 461,
+      "rule": "tailnet_domain",
+      "sha256_prefix": "949b94e69640",
+      "reason": "Synthetic example Tailscale domain fixture in remote isolation test"
+    },
+    {
+      "path": "tests/test_remote_isolation_060.py",
+      "line": 515,
+      "rule": "tailnet_domain",
+      "sha256_prefix": "d58f7226eaf9",
+      "reason": "Synthetic example Tailscale domain fixture in remote isolation test"
+    },
+    {
+      "path": "tests/test_remote_isolation_060.py",
+      "line": 516,
+      "rule": "tailnet_domain",
+      "sha256_prefix": "e0beae2552a7",
+      "reason": "Synthetic example Tailscale domain fixture in remote isolation test"
+    },
+    {
+      "path": "tests/test_remote_isolation_060.py",
+      "line": 530,
+      "rule": "tailnet_domain",
+      "sha256_prefix": "04b3d65cbbff",
+      "reason": "Synthetic example Tailscale domain fixture in remote isolation test"
+    },
+    {
+      "path": "tests/test_remote_isolation_060.py",
+      "line": 593,
+      "rule": "tailnet_domain",
+      "sha256_prefix": "949b94e69640",
+      "reason": "Synthetic example Tailscale domain fixture in remote isolation test"
+    },
+    {
+      "path": "tests/test_remote_isolation_060.py",
+      "line": 681,
+      "rule": "tailnet_domain",
+      "sha256_prefix": "ac807b8934c5",
+      "reason": "Synthetic example Tailscale domain fixture in remote isolation test"
+    },
+    {
+      "path": "tests/test_remote_isolation_060.py",
+      "line": 685,
+      "rule": "tailnet_domain",
+      "sha256_prefix": "27213107b3e8",
+      "reason": "Synthetic example Tailscale domain fixture in remote isolation test"
+    },
+    {
+      "path": "tests/test_remote_isolation_060.py",
+      "line": 686,
+      "rule": "tailnet_domain",
+      "sha256_prefix": "ca4f19873d06",
+      "reason": "Synthetic example Tailscale domain fixture in remote isolation test"
+    },
+    {
+      "path": "tests/test_remote_isolation_060.py",
+      "line": 689,
+      "rule": "tailnet_domain",
+      "sha256_prefix": "f5dba20d8da2",
+      "reason": "Synthetic example Tailscale domain fixture in remote isolation test"
+    },
+    {
+      "path": "tests/test_remote_isolation_060.py",
+      "line": 690,
+      "rule": "tailnet_domain",
+      "sha256_prefix": "3f7677e1bf12",
+      "reason": "Synthetic example Tailscale domain fixture in remote isolation test"
+    },
+    {
+      "path": "tests/test_remote_isolation_060.py",
+      "line": 703,
+      "rule": "tailnet_domain",
+      "sha256_prefix": "c59fa41993da",
+      "reason": "Synthetic example Tailscale domain fixture in remote isolation test"
+    },
+    {
+      "path": "tests/test_remote_isolation_060.py",
+      "line": 710,
+      "rule": "tailnet_domain",
+      "sha256_prefix": "7b6ea4882c76",
+      "reason": "Synthetic example Tailscale domain fixture in remote isolation test"
+    },
+    {
+      "path": "tests/test_remote_isolation_060.py",
+      "line": 767,
+      "rule": "tailnet_domain",
+      "sha256_prefix": "949b94e69640",
+      "reason": "Synthetic example Tailscale domain fixture in remote isolation test"
+    },
+    {
+      "path": "tests/test_remote_isolation_060.py",
+      "line": 863,
+      "rule": "tailnet_domain",
+      "sha256_prefix": "949b94e69640",
+      "reason": "Synthetic example Tailscale domain fixture in remote isolation test"
+    },
+    {
+      "path": "tests/test_remote_isolation_060.py",
+      "line": 886,
+      "rule": "tailnet_domain",
+      "sha256_prefix": "6f67f7937ede",
+      "reason": "Synthetic example Tailscale domain fixture in remote isolation test"
+    },
+    {
+      "path": "tests/test_remote_isolation_060.py",
+      "line": 887,
+      "rule": "tailnet_domain",
+      "sha256_prefix": "7a06039d9eb2",
+      "reason": "Synthetic example Tailscale domain fixture in remote isolation test"
+    },
+    {
+      "path": "tests/test_remote_isolation_060.py",
+      "line": 888,
+      "rule": "tailnet_domain",
+      "sha256_prefix": "da80a346fcea",
+      "reason": "Synthetic example Tailscale domain fixture in remote isolation test"
+    },
+    {
+      "path": "tests/test_remote_isolation_060.py",
+      "line": 901,
+      "rule": "tailnet_domain",
+      "sha256_prefix": "1238e03199eb",
+      "reason": "Synthetic example Tailscale domain fixture in remote isolation test"
+    },
+    {
+      "path": "tests/test_remote_recall_v1.py",
+      "line": 925,
+      "rule": "tailnet_domain",
+      "sha256_prefix": "2b1430105bfe",
+      "reason": "Synthetic RFC 2606 Tailscale domain fixture in remote recall v1 test"
+    },
+    {
+      "path": "tests/test_remote_recall_v1.py",
+      "line": 931,
+      "rule": "tailnet_domain",
+      "sha256_prefix": "2b1430105bfe",
+      "reason": "Synthetic RFC 2606 Tailscale domain fixture in remote recall v1 test"
+    },
+    {
+      "path": "tests/test_remote_recall_v1.py",
+      "line": 932,
+      "rule": "tailnet_domain",
+      "sha256_prefix": "db7b24bcb9d1",
+      "reason": "Synthetic RFC 2606 Tailscale domain fixture in remote recall v1 test"
+    },
+    {
+      "path": "tests/test_remote_recall_v1.py",
+      "line": 933,
+      "rule": "private_ipv4",
+      "sha256_prefix": "b12918633f8f",
+      "reason": "Synthetic CGNAT IP fixture in remote recall v1 test"
+    },
+    {
+      "path": "tests/test_remote_recall_v1.py",
+      "line": 934,
+      "rule": "private_ipv4",
+      "sha256_prefix": "86e73c74f450",
+      "reason": "Synthetic CGNAT IP fixture in remote recall v1 test"
+    },
+    {
+      "path": "tests/test_remote_recall_v1.py",
+      "line": 954,
+      "rule": "tailnet_domain",
+      "sha256_prefix": "f8f89f8fe602",
+      "reason": "Synthetic RFC 2606 Tailscale domain fixture in remote recall v1 test"
+    },
+    {
+      "path": "tests/test_remote_recall_v1.py",
+      "line": 973,
+      "rule": "tailnet_domain",
+      "sha256_prefix": "329f1444b619",
+      "reason": "Synthetic RFC 2606 Tailscale domain fixture in remote recall v1 test"
+    },
+    {
+      "path": "tests/test_remote_recall_v1.py",
+      "line": 980,
+      "rule": "private_ipv4",
+      "sha256_prefix": "91b503e78a0a",
+      "reason": "Synthetic CGNAT IP fixture in remote recall v1 test"
+    },
+    {
+      "path": "tests/test_remote_recall_v1.py",
+      "line": 980,
+      "rule": "tailnet_domain",
+      "sha256_prefix": "91b503e78a0a",
+      "reason": "Synthetic RFC 2606 Tailscale domain fixture in remote recall v1 test"
+    },
+    {
+      "path": "tests/test_remote_recall_v1.py",
+      "line": 983,
+      "rule": "tailnet_domain",
+      "sha256_prefix": "cba1ded8ec0f",
+      "reason": "Synthetic RFC 2606 Tailscale domain fixture in remote recall v1 test"
+    },
+    {
+      "path": "tests/test_remote_recall_v1.py",
+      "line": 984,
+      "rule": "private_ipv4",
+      "sha256_prefix": "0d5fe34014ae",
+      "reason": "Synthetic CGNAT IP fixture in remote recall v1 test"
+    },
+    {
+      "path": "tests/test_remote_recall_v1.py",
+      "line": 993,
+      "rule": "tailnet_domain",
+      "sha256_prefix": "63b554741cd0",
+      "reason": "Synthetic RFC 2606 Tailscale domain fixture in remote recall v1 test"
+    },
+    {
+      "path": "tests/test_remote_recall_v1.py",
+      "line": 1003,
+      "rule": "tailnet_domain",
+      "sha256_prefix": "cba1ded8ec0f",
+      "reason": "Synthetic RFC 2606 Tailscale domain fixture in remote recall v1 test"
+    },
+    {
+      "path": "tests/test_remote_recall_v1.py",
+      "line": 1004,
+      "rule": "private_ipv4",
+      "sha256_prefix": "0d5fe34014ae",
+      "reason": "Synthetic CGNAT IP fixture in remote recall v1 test"
+    },
+    {
+      "path": "tests/test_remote_recall_v1.py",
+      "line": 1669,
+      "rule": "tailnet_domain",
+      "sha256_prefix": "949b94e69640",
+      "reason": "Synthetic RFC 2606 Tailscale domain fixture in remote recall v1 test"
+    },
+    {
+      "path": "tests/test_remote_recall_v1.py",
+      "line": 1693,
+      "rule": "tailnet_domain",
+      "sha256_prefix": "949b94e69640",
+      "reason": "Synthetic RFC 2606 Tailscale domain fixture in remote recall v1 test"
+    },
+    {
+      "path": "tests/test_remote_recall_v1.py",
+      "line": 1708,
+      "rule": "tailnet_domain",
+      "sha256_prefix": "949b94e69640",
+      "reason": "Synthetic RFC 2606 Tailscale domain fixture in remote recall v1 test"
+    },
+    {
+      "path": "tests/test_remote_recall_v1.py",
+      "line": 2256,
+      "rule": "tailnet_domain",
+      "sha256_prefix": "949b94e69640",
+      "reason": "Synthetic RFC 2606 Tailscale domain fixture in remote recall v1 test"
+    },
+    {
+      "path": "tests/test_remote_recall_v1.py",
+      "line": 2289,
+      "rule": "tailnet_domain",
+      "sha256_prefix": "949b94e69640",
+      "reason": "Synthetic RFC 2606 Tailscale domain fixture in remote recall v1 test"
+    },
+    {
+      "path": "tests/test_remote_recall_v1.py",
+      "line": 2298,
+      "rule": "tailnet_domain",
+      "sha256_prefix": "949b94e69640",
+      "reason": "Synthetic RFC 2606 Tailscale domain fixture in remote recall v1 test"
+    },
+    {
+      "path": "tests/test_remote_recall_v1.py",
+      "line": 2539,
+      "rule": "tailnet_domain",
+      "sha256_prefix": "949b94e69640",
+      "reason": "Synthetic RFC 2606 Tailscale domain fixture in remote recall v1 test"
+    },
+    {
+      "path": "tests/test_remote_recall_v1.py",
+      "line": 2755,
+      "rule": "tailnet_domain",
+      "sha256_prefix": "949b94e69640",
+      "reason": "Synthetic RFC 2606 Tailscale domain fixture in remote recall v1 test"
+    },
+    {
+      "path": "tests/test_remote_recall_v1.py",
+      "line": 2884,
+      "rule": "tailnet_domain",
+      "sha256_prefix": "949b94e69640",
+      "reason": "Synthetic RFC 2606 Tailscale domain fixture in remote recall v1 test"
+    }
+  ]
+}

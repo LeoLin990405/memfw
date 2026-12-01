@@ -56,8 +56,8 @@ _ENTRY_KEYS: Final = frozenset({"factory", "options", "weight", "timeout_seconds
 class RecallAdapterError(ValueError):
     """A recall adapter setting that cannot be used; ``code`` is a fixed reason."""
 
-    def __init__(self, code: str) -> None:
-        super().__init__(f"recall adapter: {code}")
+    def __init__(self, code: str, *, message: str | None = None) -> None:
+        super().__init__(message if message is not None else f"recall adapter: {code}")
         self.code = code
 
 

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import os
 import plistlib
 from pathlib import Path
 from typing import Any
@@ -28,31 +27,14 @@ from tests.conversation_fixtures import (
     turn,
     write_store,
 )
-from tests.real_home_guard import inspecting_real_home
-
-REAL_HOME = Path(os.path.expanduser("~"))
-REAL_DATA = REAL_HOME / ".local" / "share" / "memfw"
-REAL_AGENTS = REAL_HOME / "Library" / "LaunchAgents"
-
-
-def _snapshot() -> tuple[Any, ...]:
-    def state(path: Path) -> Any:
-        try:
-            return sorted(entry.name for entry in path.iterdir())
-        except OSError:
-            return None
-
-    return state(REAL_DATA), state(REAL_AGENTS)
+from tests.real_home_guard import assert_real_home_untouched, guard_provenance
 
 
 @pytest.fixture(autouse=True)
 def real_home_untouched(isolated_home: Path) -> Any:  # noqa: F811
-    with inspecting_real_home():
-        before = _snapshot()
+    before = guard_provenance()
     yield
-    assert Path.home() == isolated_home
-    with inspecting_real_home():
-        assert _snapshot() == before
+    assert_real_home_untouched(isolated_home, since=before)
 
 
 SHARE_ON = {"conversation_share": {"enabled": True}}

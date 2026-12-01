@@ -9,10 +9,13 @@ verified embedding fingerprint.
 from __future__ import annotations
 
 import json
+import os
 import re
 import sqlite3
 from collections import defaultdict
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -54,6 +57,80 @@ def _tokens(text: str) -> set[str]:
 
 _Pair = tuple[str, str]
 _MethodMap = dict[str, tuple[float, dict[str, Any]]]
+_RELATED_SWITCH = "MEMFW_CATALOG_EMBEDDER_RELATED"
+_FULL64 = re.compile(r"[0-9a-f]{64}")
+_UNSET = object()
+_QUERY_EMBEDDER: ContextVar[Any] = ContextVar("related_query_embedder", default=_UNSET)
+
+
+class EmbedderMismatchError(ValueError):
+    """The semantic projection cannot be read by the current query embedder."""
+
+    code = "embedder_mismatch"
+
+    def __init__(self) -> None:
+        super().__init__(self.code)
+
+
+@contextmanager
+def related_query_embedder(embedder: Any) -> Iterator[None]:
+    """Bind one caller's embedder without changing the ``RelatedIndex`` call shape."""
+
+    token = _QUERY_EMBEDDER.set(embedder)
+    try:
+        yield
+    finally:
+        _QUERY_EMBEDDER.reset(token)
+
+
+def _canonical_embedder_fingerprint(embedder: Any) -> str:
+    from .notes.index import canonical_embedder_fingerprint
+
+    return canonical_embedder_fingerprint(embedder)
+
+
+def _query_embedder() -> Any:
+    configured = _QUERY_EMBEDDER.get()
+    if configured is not _UNSET:
+        return configured
+    # This branch is reached only for a direct RelatedIndex read with semantic
+    # edges; the notes layer owns projection-gated embedder configuration.
+    from .notes.index import embedder_from_env
+
+    return embedder_from_env(os.environ, switch=_RELATED_SWITCH)
+
+
+def _check_semantic_evidence(rows: Iterable[Any]) -> None:
+    """Fail closed before any semantic or mixed-method row is returned."""
+
+    if os.environ.get(_RELATED_SWITCH) != "1":
+        return
+    stored: list[Any] = []
+    for row in rows:
+        if str(row["method"]) != "semantic":
+            continue
+        try:
+            evidence = json.loads(str(row["evidence"] or "{}"))
+        except (TypeError, ValueError):
+            evidence = None
+        stored.append(evidence.get("model") if isinstance(evidence, dict) else None)
+    if not stored:
+        return
+    try:
+        query = _canonical_embedder_fingerprint(_query_embedder())
+        from memfw_catalog_contract.fingerprints import check_embedder
+
+        if _FULL64.fullmatch(query) is None:
+            raise EmbedderMismatchError
+        for projection in stored:
+            if not isinstance(projection, str) or _FULL64.fullmatch(projection) is None:
+                raise EmbedderMismatchError
+            if check_embedder(query, projection) == EmbedderMismatchError.code:
+                raise EmbedderMismatchError
+    except EmbedderMismatchError:
+        raise
+    except Exception:  # noqa: BLE001 - malformed query configuration fails closed
+        raise EmbedderMismatchError from None
 
 
 def _bucket(neighbors: dict[_Pair, _MethodMap], key: _Pair) -> _MethodMap:
@@ -523,9 +600,12 @@ class RelatedIndex:
                     "INSERT INTO related_vectors(rowid,embedding) VALUES (?,?)",
                     (int(row["rowid"]), json.dumps(vector)),
                 )
-            fingerprint = str(
-                getattr(embedder, "fingerprint", "") or getattr(embedder, "model", "")
-            )
+            if os.environ.get(_RELATED_SWITCH) == "1":
+                fingerprint = _canonical_embedder_fingerprint(embedder)
+            else:
+                fingerprint = str(
+                    getattr(embedder, "fingerprint", "") or getattr(embedder, "model", "")
+                )
             count = 0
             for row, query_vector in zip(rows, vectors, strict=False):
                 neighbors = connection.execute(
@@ -617,6 +697,7 @@ class RelatedIndex:
             [source, identifier, *params],
         ).fetchall()
         connection.close()
+        _check_semantic_evidence([*outgoing, *incoming])
         merged: dict[tuple[str, str], dict[str, Any]] = {}
         for row, direction in [(row, "outgoing") for row in outgoing] + [
             (row, "incoming") for row in incoming

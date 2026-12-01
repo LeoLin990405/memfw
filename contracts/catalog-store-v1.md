@@ -319,6 +319,16 @@ by swapping WAL files separately. Readers open the database read-only. A second
 builder cannot race the lock and overwrite a generation based on another input
 snapshot.
 
+Single-writer lock (Leo 2026-11-27, QUESTION-3 / Kimi Q2): every writer of the
+catalog database — `CatalogBuilder.build` and `record_projection` alike — takes
+an exclusive `flock` on `<db>.lock` (the database path plus `.lock`) before it
+reads state it will write back, and holds it until its write (for build, the
+atomic replacement) is durable. A writer that cannot get the lock within 30
+seconds fails with reason code `catalog_lock_timeout` and writes nothing; the
+wait can be changed with the environment variable `MEMFW_CATALOG_LOCK_TIMEOUT`
+(seconds, positive integer). A lock file left behind by a dead process must not
+block later writers (flock is released when the holder exits).
+
 ## 8. Canonical export and rebuild identity
 
 `export` emits a UTF-8 canonical JSON document with exactly this top-level

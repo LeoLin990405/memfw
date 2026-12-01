@@ -37,6 +37,7 @@ from __future__ import annotations
 
 import hashlib
 import importlib.util
+import os
 import re
 import sqlite3
 from collections.abc import Callable, Mapping, Sequence
@@ -50,7 +51,13 @@ from memfw.core.epistemic import OPEN_QUESTION_TYPE
 from memfw.core.errors import MemfwError
 from memfw.core.models import MemoryDocument
 from memfw.core.repository import Repository
-from memfw.notes.index import NoteParseError, note_file_inside_root, split_frontmatter
+from memfw.notes.index import (
+    CATALOG_EMBEDDER_HYBRID_ENV,
+    NoteParseError,
+    note_file_inside_root,
+    split_frontmatter,
+)
+from memfw.ports.fts import resolve_fts_term_fallback
 from memfw.ports.privacy import (
     LEGACY_PRIVACY_FALLBACK,
     PRIVACY_LEVELS,
@@ -868,7 +875,9 @@ class FtsProvider:
         observe: Observe | None = None,
         change_event_mode: str = "exclude",
         include_change_events: bool = False,
+        term_fallback: str | None = None,
     ) -> None:
+        self.term_fallback = resolve_fts_term_fallback(explicit=term_fallback)
         self.name = name
         self.root = Path(root).expanduser()
         self.source = source
@@ -896,6 +905,7 @@ class FtsProvider:
             prepare=self.prepare,
             observe=self.observe,
             change_event_mode=validated,
+            term_fallback=self.term_fallback,
         )
         updated.projection_version = self.projection_version
         return updated
@@ -1002,6 +1012,10 @@ class HybridProvider:
         )
         self.projection_version = ""
 
+    @property
+    def fail_closed_on_embedder_mismatch(self) -> bool:
+        return os.environ.get(CATALOG_EMBEDDER_HYBRID_ENV) == "1"
+
     def with_change_event_mode(self, mode: str) -> HybridProvider:
         validated = _validate_change_event_mode(mode)
         if validated == self.change_event_mode:
@@ -1070,6 +1084,8 @@ class HybridProvider:
             include_change_events=(self.change_event_mode == "include"),
             only_change_events=(self.change_event_mode == "only"),
         )
+        if "embedder_mismatch" in result.get("errors", []):
+            raise ProviderUnavailable("embedder_mismatch")
         if result.get("mode") != self.mode:
             # The retriever answered from FTS. That is the FTS provider's job.
             raise ProviderUnavailable("fell_back_to_fts")

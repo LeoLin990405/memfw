@@ -12,6 +12,8 @@ from typing import Final
 
 from memfw_catalog_contract import ObjectRecord
 
+from .placement import placement_enabled, placement_summary
+
 SCHEMA_VERSION: Final = 3
 
 __all__ = [
@@ -188,8 +190,12 @@ def _empty_status() -> dict[str, object]:
 def catalog_status(path: str | os.PathLike[str]) -> dict[str, object]:
     """Return catalogue version, generation, counts, and projection freshness."""
     catalog_path = _catalog_path(path)
+    enabled = placement_enabled()
     if not catalog_path.exists():
-        return _empty_status()
+        status = _empty_status()
+        if enabled:
+            status["placement"] = placement_summary(None)
+        return status
 
     connection = _open_readonly(catalog_path)
     try:
@@ -209,7 +215,7 @@ def catalog_status(path: str | os.PathLike[str]) -> dict[str, object]:
             item = _row_dict(projection_row)
             item["counts"] = _decode_json(item["counts"])
             projections.append(item)
-        return {
+        status = {
             "exists": True,
             "schema_version": int(raw_version) if raw_version is not None else None,
             "authority_head": _meta_value(connection, "authority_head"),
@@ -217,6 +223,9 @@ def catalog_status(path: str | os.PathLike[str]) -> dict[str, object]:
             "counts": {table: _table_count(connection, table) for table in _COUNTS_TABLES},
             "projections": projections,
         }
+        if enabled:
+            status["placement"] = placement_summary(connection)
+        return status
     finally:
         connection.close()
 

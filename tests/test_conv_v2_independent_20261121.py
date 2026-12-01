@@ -45,6 +45,7 @@ from tests.conversation_fixtures import (
     turn,
     write_store,
 )
+from tests.real_home_guard import assert_real_home_untouched, guard_provenance
 
 SPEC = "memfw_adapter_deepseek:factory"
 TEST_KEY = "sk-test-independent-0000000000000000"
@@ -104,9 +105,11 @@ def _real_home_untouched(
         )
 
     before = snapshot()
+    provenance = guard_provenance()
     yield
     assert Path.home() == isolated_home
     assert snapshot() == before
+    assert_real_home_untouched(isolated_home, since=provenance)
 
 
 @pytest.fixture
