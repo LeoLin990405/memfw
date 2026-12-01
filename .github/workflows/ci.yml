@@ -17,7 +17,7 @@ jobs:
         with:
           python-version: '3.11'
       - run: pip install -e '.[dev]' ./packages/memfw-catalog-contract ./packages/memfw-catalog
-      - run: pytest
+      - run: python .github/scripts/run-pytest.py
       - run: ruff check src/memfw tests packages/adapters packages/memfw-pipeline packages/memfw-wiki-gate
       - run: mypy src
       - run: mypy packages/memfw-pipeline/src
