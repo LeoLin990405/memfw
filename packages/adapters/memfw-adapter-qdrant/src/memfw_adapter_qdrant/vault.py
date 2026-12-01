@@ -12,10 +12,12 @@ clearance (``public``/``shared``, never ``local-private``) are sent.
 from __future__ import annotations
 
 import hashlib
+import os
 import re
 import uuid
 from collections.abc import Iterator
 from dataclasses import dataclass
+from importlib import import_module
 from pathlib import Path
 from typing import Any
 
@@ -85,7 +87,7 @@ def points_key(vault: Path | str, vault_id: str = "") -> str:
     return vault_key(vault)
 
 
-def legacy_privacy(vault: Path) -> str:
+def _legacy_legacy_privacy(vault: Path) -> str:
     """The vault's ``legacy_privacy_default``, read exactly as memfw reads it.
 
     As ``memfw.index.readonly.vault_legacy_privacy``: ``yaml.safe_load`` and
@@ -95,7 +97,10 @@ def legacy_privacy(vault: Path) -> str:
     return str(legacy_default_from_config(read_config(vault)))
 
 
-def privacy_level(memory: MemoryFile, legacy: str) -> str:
+legacy_privacy = _legacy_legacy_privacy
+
+
+def _legacy_privacy_level(memory: MemoryFile, legacy: str) -> str:
     """The level an exit acts on; a present but empty ``privacy`` is ``unknown``."""
 
     raw = memory.front.get("privacy")
@@ -109,6 +114,9 @@ def privacy_level(memory: MemoryFile, legacy: str) -> str:
     )
 
 
+privacy_level = _legacy_privacy_level
+
+
 @dataclass(frozen=True, slots=True)
 class Outgoing:
     """One memory that may be sent: id, tenant, the text to embed and its hash."""
@@ -117,6 +125,41 @@ class Outgoing:
     tenant: str
     text: str
     sha: str
+
+
+def _catalog_admit_enabled() -> bool:
+    """The catalog contract is an explicit rollout, never a default behavior change."""
+
+    return os.environ.get("MEMFW_CATALOG_ADMIT_QDRANT") == "1"
+
+
+def _catalog_profile(
+    contract: Any, clearance: frozenset[str], *, include_change_events: bool = False
+) -> Any:
+    # Projection/build deliberately uses skip_privacy, not resolve-time clearance.
+    return contract.AdmissionProfile(
+        name="projection",
+        stage="build",
+        off_host=True,
+        skip_privacy=tuple(sorted(REMOTE_CLEARANCE - clearance)),
+        include_change_events=include_change_events,
+    )
+
+
+def _catalog_record(
+    contract: Any, memory_id: str, memory: MemoryFile, tenant: str, level: str
+) -> Any:
+    return contract.ObjectRecord(
+        ref=f"mem:{memory_id}",
+        kind="memory",
+        tenant=tenant,
+        privacy=level,
+        lifecycle=memory.text("lifecycle") or "active",
+        tier=memory.text("tier") or "hot",
+        is_stub=memory.text("is_stub").strip().lower() in {"1", "true", "yes"},
+        join_status="ok",
+        tags=tuple(memory.tags()),
+    )
 
 
 def outgoing(
@@ -130,11 +173,18 @@ def outgoing(
     """The memories ``clearance`` admits, in id order; counts the rest in ``skipped``.
 
     ``clearance`` must be within ``public``/``shared``: anything wider raises,
-    so no caller can widen what leaves the machine.
+    so no caller can widen what leaves the machine. The opt-in catalog path uses
+    the projection/build/off-host contract; the legacy predicate stays unchanged.
     """
 
     if not clearance or not clearance <= REMOTE_CLEARANCE:
         raise ValueError("only public and shared memories are ever sent")
+    contract = import_module("memfw_catalog_contract") if _catalog_admit_enabled() else None
+    profile = (
+        _catalog_profile(contract, clearance, include_change_events=include_change_events)
+        if contract is not None
+        else None
+    )
     legacy = legacy_privacy(vault)
     memory_documents = 0
     change_event_documents = 0
@@ -149,7 +199,22 @@ def outgoing(
         if change_event:
             saw_change_event = True
         level = privacy_level(memory, legacy)
-        if level == "local-private" or not admits(clearance, level):
+        tenant = memory.text("tenant")
+        if contract is not None and profile is not None:
+            record = _catalog_record(contract, memory_id, memory, tenant, level)
+            verdict = contract.admit(record, profile)
+            if not verdict.kept:
+                reason = verdict.reason or "missing_meta"
+                if reason == "change_event":
+                    # catalog-v1 judges kind right after tombstones, so the
+                    # contract's own verdict decides; only the accounting is kept.
+                    vault_documents_considered += 1
+                    change_event_documents += 1
+                    skipped_ce += 1
+                    continue
+                skipped[reason] = skipped.get(reason, 0) + 1
+                continue
+        elif level == "local-private" or not admits(clearance, level):
             skipped["privacy"] = skipped.get("privacy", 0) + 1
             continue
         vault_documents_considered += 1
@@ -160,7 +225,6 @@ def outgoing(
                 continue
         else:
             memory_documents += 1
-        tenant = memory.text("tenant")
         text = f"{memory.text('title')}\n{memory.body}"
         digest = hashlib.sha256(f"{tenant}\0{text}".encode()).hexdigest()[:32]
         yield Outgoing(memory_id, tenant, text, digest)

@@ -11,6 +11,7 @@ import typer
 
 from ..core.errors import MemfwError
 from ..history import HistoryError
+from ..meta import MetaWriteGateHook
 from .questions import accept_question, reject_question
 from .run import MAX_SESSIONS, DreamOptions, run_dream
 from .skills.run import MAX_SESSIONS as SKILL_MAX_SESSIONS
@@ -107,7 +108,14 @@ def dream_run(
         lifecycle_source=lifecycle_source,
     )
     try:
-        result = run_dream(root, now=_now(now), dry_run=dry_run, options=options)
+        gate_hook = None if dry_run else MetaWriteGateHook(root)
+        result = run_dream(
+            root,
+            now=_now(now),
+            dry_run=dry_run,
+            options=options,
+            write_gate_hook=gate_hook,
+        )
     except (
         DreamExistsError,
         DreamStageError,
@@ -287,7 +295,12 @@ def dream_skills(
 
             feed = WorkerEpisodeFeed()
         result = run_skills(
-            root, now=_now(now), dry_run=dry_run, options=options, episode_feed=feed
+            root,
+            now=_now(now),
+            dry_run=dry_run,
+            options=options,
+            episode_feed=feed,
+            write_gate_hook=(None if dry_run else MetaWriteGateHook(root)),
         )
     except (DreamStageError, HistoryError, MemfwError, ValueError, ImportError, OSError) as exc:
         typer.echo(f"error: {exc}", err=True)

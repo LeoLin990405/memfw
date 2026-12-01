@@ -139,6 +139,7 @@ def test_registry_covers_every_worker_cli() -> None:
         "gemini",
         "antigravity",
         "qwen",
+        "typeless",
     }
     assert set(agent_names()) == expected
     for name, reader in READERS.items():
@@ -148,6 +149,7 @@ def test_registry_covers_every_worker_cli() -> None:
     assert get_reader("zcode") is READERS["glm"]
     assert get_reader("DSH") is READERS["deepseek"]
     assert get_reader("kimi-app") is READERS["kimi-desktop"]
+    assert get_reader("typeless-app") is READERS["typeless"]
     with pytest.raises(UnknownAgent):
         get_reader("nope")
 

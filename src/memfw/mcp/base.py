@@ -79,6 +79,7 @@ class GatewayBase:
             record_access=settings.record_access,
             clearance=settings.clearance,
             embedding_allow_remote=settings.embedding_allow_remote,
+            source_app=settings.app or None,
         )
         self.dream_clock: Callable[[], datetime] = lambda: datetime.now(UTC)
         self._last_staged: float | None = None
@@ -121,7 +122,9 @@ class GatewayBase:
         """
         return self.runtime.open_repository()
 
-    def _visible(self, document: Any) -> bool:
+    def _legacy__visible(self, document: Any) -> bool:
         """In the bound tenant and, when ``MEMFW_ALLOWED_SOURCES`` is set, an allowed source."""
 
         return self.runtime.visible(document)
+
+    _visible = _legacy__visible

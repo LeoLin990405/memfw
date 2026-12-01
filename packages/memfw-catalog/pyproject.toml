@@ -1,0 +1,25 @@
+[build-system]
+requires = ["hatchling==1.33.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "memfw-catalog"
+version = "0.1.0"
+description = "Shadow SQLite catalogue rebuilt from L0 metadata and content hashes"
+readme = "README.md"
+requires-python = ">=3.11"
+license = "Apache-2.0"
+license-files = ["LICENSE", "NOTICE"]
+dependencies = ["memfw-catalog-contract==0.1.0"]
+
+[project.scripts]
+memfw-catalog = "memfw_catalog.cli:main"
+
+[project.entry-points."memfw.catalog"]
+shadow = "memfw_catalog.builder:CatalogBuilder"
+
+[tool.uv.sources]
+memfw-catalog-contract = { workspace = true }
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/memfw_catalog"]

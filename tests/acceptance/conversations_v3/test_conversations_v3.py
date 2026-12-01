@@ -21,7 +21,8 @@ assertion is never weakened to make the suite green.
 Coverage map
 ------------
 * section 1 -- the reader interface and its fixed fields;
-* section 2 -- the format inventory (15 readers);
+* section 2 -- the format inventory (15 readers in conversations-v3; 16 once
+  ``typeless`` is registered, typeless-ingest-v1 §1);
 * section 3 -- the unified query interface, 3.1 the Chinese segmentation
   and the ``simple`` FTS5 extension, 3.2 the public exports and the recall
   provider;
@@ -84,6 +85,9 @@ CONTRACT_AGENTS: tuple[str, ...] = (
     "gemini",
     "antigravity",
     "qwen",
+    # typeless-ingest-v1 §1 (0.7.0): ``READERS["typeless"]`` is registered and
+    # "the registered Reader count goes from 15 to 16".
+    "typeless",
 )
 
 #: The agents this suite invents and registers; they are not part of the
@@ -217,19 +221,25 @@ def test_s1_new_agent_only_needs_a_reader_and_its_registration(
 # ---------------------------------------------------------------------------
 
 
-def test_s2_registry_holds_fifteen_readers() -> None:
-    """Contract section 2 -- "the registry holds 15 Readers"."""
+def test_s2_registry_holds_sixteen_readers() -> None:
+    """Contract section 2 ("the registry holds 15 Readers") + typeless-ingest-v1 §1.
+
+    Aligned 2026-11-27: typeless-ingest-v1 §1 registers ``typeless`` and states
+    the registered Reader count goes from 15 to 16, so the 0.7.0 count is 16.
+    """
     sources = require_module("memfw.history.sources")
 
     # The suite registers its own invented readers, so the registry is
-    # counted without them: the contract readers must be exactly fifteen.
+    # counted without them: the contract readers must be exactly sixteen.
     contract_readers = set(sources.READERS) - INVENTED_AGENTS
 
-    assert len(contract_readers) == 15
+    assert len(contract_readers) == 16
 
 
 def test_s2_registry_agent_names_match_the_contract_table() -> None:
-    """Contract section 2 -- the fifteen agent names of the contract table."""
+    """Contract section 2 -- the agent names of the contract table,
+    plus ``typeless`` (typeless-ingest-v1 §1).
+    """
     sources = require_module("memfw.history.sources")
 
     contract_readers = set(sources.READERS) - INVENTED_AGENTS
@@ -237,7 +247,7 @@ def test_s2_registry_agent_names_match_the_contract_table() -> None:
 
     assert sorted(contract_readers) == sorted(CONTRACT_AGENTS)
     # ``agent_names()`` is the live agent list; the readers this suite
-    # registers at runtime are not part of the contract's fifteen.
+    # registers at runtime are not part of the contract's sixteen.
     assert sorted(names - set(INVENTED_AGENTS)) == sorted(CONTRACT_AGENTS)
     assert set(CONTRACT_AGENTS) <= names
 

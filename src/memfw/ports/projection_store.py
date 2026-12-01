@@ -27,7 +27,7 @@ The contract (``memfw.ports.testing.check_projection_store``):
 
 **Visibility (fail closed).** Every edge carries the tenant and privacy level
 of both endpoints. A memory endpoint has a tenant and a level; a concept
-endpoint has a level only when its file states one; attachments, notes,
+endpoint has a level only when its file states one; attachments, notes, cards,
 external references and tasks have neither (``None``, *neutral*): they are
 only ever reached through the memory or concept that names them. An edge is
 visible to a scope only when every endpoint tenant that is set equals the
@@ -59,6 +59,7 @@ NODE_KINDS: Final[tuple[str, ...]] = (
     "note",
     "external",
     "task",
+    "card",
 )
 #: Levels an endpoint may carry; ``None`` (neutral) is allowed too.
 ENDPOINT_LEVELS: Final[frozenset[str]] = frozenset({*PRIVACY_LEVELS, "unknown"})
@@ -192,7 +193,7 @@ class RebuildResult:
         return {"edges": self.edges, "version": self.version}
 
 
-def edge_visible(edge: Edge, scope: EdgeScope) -> bool:
+def _legacy_edge_visible(edge: Edge, scope: EdgeScope) -> bool:
     """Whether ``scope`` may see ``edge`` (see the module docstring). The one rule."""
 
     for tenant in (edge.source_tenant, edge.target_tenant):
@@ -202,6 +203,9 @@ def edge_visible(edge: Edge, scope: EdgeScope) -> bool:
         if level is not None and not admits(scope.clearance, level):
             return False
     return True
+
+
+edge_visible = _legacy_edge_visible
 
 
 def checked_edges(edges: Iterable[object]) -> list[Edge]:

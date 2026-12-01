@@ -38,11 +38,13 @@ import json
 import os
 import re
 import shutil
+import sqlite3
 import stat
 import tempfile
 import unicodedata
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field
+from importlib import import_module
 from pathlib import Path
 from typing import Any, Final
 
@@ -112,7 +114,7 @@ def vault_key(root: Path | str) -> str:
     return hashlib.sha256(resolved.encode("utf-8")).hexdigest()[:24]
 
 
-def legacy_privacy(vault: Path) -> str:
+def _legacy_legacy_privacy(vault: Path) -> str:
     """The vault's ``legacy_privacy_default``, read as memfw reads it.
 
     ``yaml.safe_load`` of ``vault.yaml`` and the L0 rule
@@ -129,8 +131,10 @@ def legacy_privacy(vault: Path) -> str:
         config = None
     return str(legacy_default_from_config(config))
 
+legacy_privacy = _legacy_legacy_privacy
 
-def privacy_level(memory: MemoryFile, legacy: str) -> str:
+
+def _legacy_privacy_level(memory: MemoryFile, legacy: str) -> str:
     """The level an exit acts on (L0 rules); a present empty ``privacy`` is ``unknown``."""
 
     raw = memory.front.get("privacy")
@@ -142,6 +146,8 @@ def privacy_level(memory: MemoryFile, legacy: str) -> str:
         legacy=legacy,
         sensitivity=memory.front.get("sensitivity"),
     )
+
+privacy_level = _legacy_privacy_level
 
 
 def fingerprint(vault: Path, *, settings: Sequence[str]) -> str:
@@ -166,6 +172,20 @@ def fingerprint(vault: Path, *, settings: Sequence[str]) -> str:
     return digest.hexdigest()[:32]
 
 
+def registration_authority_head(vault: Path) -> str:
+    """The catalog content head when registration is opted in, else an empty marker."""
+
+    if not os.environ.get("MEMFW_CATALOG_DB"):
+        return ""
+    contract = import_module("memfw_catalog_contract")
+    files = [
+        (path.stem, path.read_bytes())
+        for path in sorted((vault / "memories").glob("*.md"))
+        if path.is_file()
+    ]
+    return str(contract.authority_content_head(files, "unavailable"))
+
+
 @dataclass(frozen=True, slots=True)
 class Corpus:
     """What one build indexes: ids, tenants and hashed tokens, plus what it left out."""
@@ -174,9 +194,197 @@ class Corpus:
     tenants: tuple[str, ...]
     tokens: tuple[list[str], ...]
     skipped: dict[str, int] = field(default_factory=dict)
-    memory_documents: int = 0
-    change_event_documents: int = 0
-    vault_documents_considered: int = 0
+    # Derived accounting (searchable-memory-v1 §4); equality stays on the content.
+    memory_documents: int = field(default=0, compare=False)
+    change_event_documents: int = field(default=0, compare=False)
+    vault_documents_considered: int = field(default=0, compare=False)
+
+
+def _front_bool(value: object) -> object:
+    """Convert the reference reader's scalar booleans; leave bad values fail-closed."""
+
+    if isinstance(value, str):
+        normalized = value.strip().lower()
+        if normalized in {"", "0", "false", "no"}:
+            return False
+        if normalized in {"1", "true", "yes"}:
+            return True
+    return value
+
+
+def _catalog_values(
+    memory_id: str, memory: MemoryFile, legacy: str = "local-private"
+) -> dict[str, object]:
+    """Map L0 front matter and its effective privacy level for catalogue admission."""
+
+    front = memory.front
+    sensitivity = front.get("sensitivity")
+    sensitivity_values = sensitivity if isinstance(sensitivity, list) else [sensitivity]
+    sensitivity_private = any(
+        isinstance(value, str) and value.strip().lower() == "private"
+        for value in sensitivity_values
+    )
+    sensitivity_class = front.get("sensitivity_class")
+    if sensitivity_class is None and not sensitivity_private:
+        sensitivity_class = sensitivity
+    return {
+        "ref": f"mem:{memory_id}",
+        "kind": "memory",
+        "content_hash": hashlib.sha256(memory.raw).hexdigest(),
+        "tenant": memory.text("tenant"),
+        "source": memory.text("source"),
+        "privacy": privacy_level(memory, legacy),
+        "sensitivity_private": sensitivity_private,
+        "sensitivity_class": sensitivity_class,
+        "status": front.get("status", "unconfirmed"),
+        "lifecycle": front.get("lifecycle"),
+        "superseded_by": front.get("superseded_by"),
+        "valid_from": front.get("valid_from"),
+        "valid_to": front.get("valid_to"),
+        "valid_until": front.get("valid_until"),
+        "created_at": front.get("created_at"),
+        "tier": front.get("tier", "hot"),
+        "is_stub": _front_bool(front.get("is_stub", False)),
+        "layer": front.get("layer", "current"),
+        "version": memory.version(),
+        "lifecycle_join": front.get("lifecycle_join", ""),
+        "meta_valid_to": front.get("meta_valid_to"),
+        # Direct L0 memories have no separate manifest join to fail.
+        "join_status": front.get("join_status", "ok"),
+        "tags": tuple(memory.tags()),
+        "type": front.get("type"),
+        "epistemic": front.get("epistemic"),
+        "causal": front.get("causal"),
+    }
+
+
+def _catalog_tombstones(catalog: Any) -> dict[str, Any]:
+    """Load the newest active marker per ref without creating or writing the catalog."""
+
+    database = os.environ.get("MEMFW_CATALOG_DB")
+    if not database:
+        return {}
+    uri = Path(database).expanduser().resolve().as_uri() + "?mode=ro"
+    try:
+        connection = sqlite3.connect(uri, uri=True, timeout=5)
+        try:
+            connection.execute("PRAGMA query_only=ON")
+            rows = connection.execute("SELECT ref, reason, time FROM tombstones").fetchall()
+        finally:
+            connection.close()
+    except (OSError, sqlite3.Error) as exc:
+        raise ValueError("cannot read catalog tombstones") from exc
+
+    latest: dict[str, Any] = {}
+    for ref, reason, stamp in rows:
+        marker = catalog.Tombstone(ref=ref, reason=reason, time=stamp)
+        key = str(marker.ref)
+        previous = latest.get(key)
+        if previous is None or marker.time >= previous.time:
+            latest[key] = marker
+    return latest
+
+
+def catalog_tombstones_sha256() -> str:
+    """A canonical hash of the active tombstone snapshot used for admission."""
+
+    catalog = import_module("memfw_catalog_contract")
+    tombstones = _catalog_tombstones(catalog)
+    canonical = json.dumps(
+        [
+            [ref, marker.reason, marker.time.isoformat().replace("+00:00", "Z")]
+            for ref, marker in sorted(tombstones.items())
+        ],
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def _read_corpus_catalog(
+    vault: Path, clearance: frozenset[str], *, include_change_events: bool = False
+) -> Corpus:
+    """Build the local corpus using only catalogue projection admission."""
+
+    import memfw_catalog_contract as catalog
+
+    tombstones = _catalog_tombstones(catalog)
+    skip_privacy = tuple(
+        sorted(({"public", "shared", "local-private"} - set(clearance)) | {"unknown"})
+    )
+    profile = catalog.AdmissionProfile(
+        name="projection",
+        stage="build",
+        skip_privacy=skip_privacy,
+        off_host=True,
+        include_change_events=include_change_events,
+    )
+    ids: list[str] = []
+    tenants: list[str] = []
+    tokens: list[list[str]] = []
+    skipped = {"unreadable": 0, "privacy": 0}
+    memory_documents = 0
+    change_event_documents = 0
+    vault_documents_considered = 0
+    skipped_change_events = 0
+    saw_change_event = False
+    legacy: str | None = None
+    for memory_id, memory in iter_memories(vault):
+        if memory is None:
+            skipped["unreadable"] += 1
+            continue
+        change_event = is_change_event(memory)
+        if change_event:
+            saw_change_event = True
+        if legacy is None and "privacy" not in memory.front:
+            legacy = legacy_privacy(vault)
+        values = _catalog_values(memory_id, memory, legacy or "local-private")
+        values["tombstone"] = tombstones.get(f"mem:{memory_id}")
+        try:
+            obj: object = catalog.ObjectRecord(**values)  # type: ignore[arg-type]
+        except (TypeError, ValueError, UnicodeError, OverflowError):
+            # Let the contract return its fail-closed missing_meta verdict.
+            obj = values
+        verdict = catalog.admit(obj, profile)  # type: ignore[arg-type]
+        if not verdict.kept:
+            reason = verdict.reason or "unknown"
+            if reason == "change_event":
+                # catalog-v1 judges kind right after tombstones, so the
+                # contract's own verdict decides; only the accounting is kept.
+                vault_documents_considered += 1
+                change_event_documents += 1
+                skipped_change_events += 1
+                continue
+            skipped[reason] = skipped.get(reason, 0) + 1
+            continue
+        vault_documents_considered += 1
+        if change_event:
+            change_event_documents += 1
+            if not include_change_events:
+                skipped_change_events += 1
+                continue
+        else:
+            memory_documents += 1
+        ids.append(memory_id)
+        tenants.append(memory.text("tenant"))
+        tokens.append(hashed(tokenize(f"{memory.text('title')}\n{memory.body}")))
+    if change_event_documents > 0 or saw_change_event or include_change_events:
+        skipped["change_event"] = skipped_change_events
+    verify_searchable_accounting(
+        memory_documents=memory_documents,
+        change_event_documents=change_event_documents,
+        vault_documents_considered=vault_documents_considered,
+    )
+    return Corpus(
+        tuple(ids),
+        tuple(tenants),
+        tuple(tokens),
+        skipped,
+        memory_documents=memory_documents,
+        change_event_documents=change_event_documents,
+        vault_documents_considered=vault_documents_considered,
+    )
 
 
 def read_corpus(
@@ -187,6 +395,8 @@ def read_corpus(
 ) -> Corpus:
     """Every readable memory the clearance admits (title + body), in id order."""
 
+    if os.environ.get("MEMFW_CATALOG_ADMIT_BM25S") == "1":
+        return _read_corpus_catalog(vault, clearance, include_change_events=include_change_events)
     legacy = legacy_privacy(vault)
     ids: list[str] = []
     tenants: list[str] = []
@@ -287,6 +497,7 @@ class Built:
     memory_documents: int = 0
     change_event_documents: int = 0
     vault_documents_considered: int = 0
+    authority_head: str = ""
 
     def mask(self, tenant: str) -> Any:
         """1.0 for this tenant's documents, 0.0 for the others (exact match), cached."""
@@ -304,7 +515,14 @@ def _model_params(k1: float, b: float) -> dict[str, Any]:
     return {"k1": k1, "b": b, "method": "lucene"}
 
 
-def build(corpus: Corpus, *, k1: float, b: float, fingerprint_value: str) -> Built:
+def build(
+    corpus: Corpus,
+    *,
+    k1: float,
+    b: float,
+    fingerprint_value: str,
+    authority_head: str = "",
+) -> Built:
     """Index ``corpus`` in memory with bm25s (numpy backend, no progress bars)."""
 
     verify_searchable_accounting(
@@ -327,7 +545,41 @@ def build(corpus: Corpus, *, k1: float, b: float, fingerprint_value: str) -> Bui
         memory_documents=corpus.memory_documents,
         change_event_documents=corpus.change_event_documents,
         vault_documents_considered=corpus.vault_documents_considered,
+        authority_head=authority_head,
     )
+
+
+def _projection_registration(built: Built) -> tuple[Path, dict[str, Any]] | None:
+    if not os.environ.get("MEMFW_CATALOG_DB"):
+        return None
+    if not built.authority_head:
+        raise ValueError("projection_authority_head_missing")
+    registration = import_module("memfw_catalog.registration")
+    database = registration.configured_catalog_database()
+    if database is None:
+        return None
+    counts = {"admitted": len(built.ids), "skipped": dict(built.skipped)}
+    registration.validate_projection_counts(
+        database,
+        kind_set=("memory", "event"),
+        counts=counts,
+        authority_head=built.authority_head,
+    )
+    return database, {
+        "name": "bm25s",
+        "kind_set": ("memory", "event"),
+        "authority_head": built.authority_head,
+        "embedder_fingerprint": built.fingerprint,
+        "counts": counts,
+        "status": "ok",
+    }
+
+
+def _record_projection(registration: tuple[Path, dict[str, Any]] | None) -> None:
+    if registration is None:
+        return
+    database, arguments = registration
+    import_module("memfw_catalog.registration").record_projection(database, **arguments)
 
 
 def save(built: Built, directory: Path, *, bm25s_version: str) -> Path:
@@ -342,10 +594,12 @@ def save(built: Built, directory: Path, *, bm25s_version: str) -> Path:
         change_event_documents=built.change_event_documents,
         vault_documents_considered=built.vault_documents_considered,
     )
+    registration = _projection_registration(built)
     private_dir(directory.parent)
     private_dir(directory)
     final = directory / f"idx-{built.fingerprint}"
     if (final / MANIFEST).is_file():
+        _record_projection(registration)
         return final
     temporary = Path(tempfile.mkdtemp(prefix=".tmp-", dir=directory))
     try:
@@ -380,6 +634,7 @@ def save(built: Built, directory: Path, *, bm25s_version: str) -> Path:
     for stale in directory.glob("idx-*"):
         if stale != final and not stale.is_symlink() and stale.is_dir():
             shutil.rmtree(stale, ignore_errors=True)
+    _record_projection(registration)
     return final
 
 

@@ -358,8 +358,10 @@ def test_builtin_providers_pass_the_full_contract_for_each_tenant(tmp_path: Path
     [
         ([], "none"),
         (["sensitivity:private"], "local-private"),
-        (["Sensitivity:Private"], "local-private"),
-        (["SENSITIVITY:PRIVATE "], "local-private"),
+        # Class is literal (catalog-v1 §4). Legacy tag_privacy_class still
+        # case-folds these two to local-private; recall must not.
+        (["Sensitivity:Private"], "unknown"),
+        (["SENSITIVITY:PRIVATE "], "unknown"),
         (["sensitivity:local-private"], "unknown"),
         (["sensitivity:secret"], "unknown"),
         (["sensitivity:private", "sensitivity:secret"], "unknown"),
@@ -385,7 +387,18 @@ def test_meta_from_document_classes_sensitivity_like_the_projection(
     meta = meta_from_document(document)
     assert meta.privacy_class()[0] == expected
     if not any(tag.lower().startswith("privacy:") for tag in tags):
-        assert tag_privacy_class(tags) == expected
+        legacy = tag_privacy_class(tags)
+        classes = [
+            tag.strip()[len("sensitivity:") :]
+            for tag in tags
+            if tag.strip().lower().startswith("sensitivity:")
+        ]
+        folded_private = bool(classes) and all(item.lower() == "private" for item in classes)
+        if folded_private and not all(item == "private" for item in classes):
+            assert legacy == "local-private"
+            assert expected == "unknown"
+        else:
+            assert legacy == expected
     verdict = evaluate(meta, FilterPolicy(), now=datetime.now(UTC))
     assert (verdict.reason == "privacy") == (expected != "none")
 

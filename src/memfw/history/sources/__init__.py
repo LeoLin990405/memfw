@@ -27,6 +27,7 @@ from . import (
     opencode,
     qwen,
     stepfun,
+    typeless,
 )
 from .base import ConversationRecord, Reader, SessionLocator, StoreRoot, ToolCall
 
@@ -48,6 +49,7 @@ READERS: dict[str, Reader] = {
         gemini,
         antigravity,
         qwen,
+        typeless,
     )
 }
 ALIASES = {
@@ -67,6 +69,7 @@ ALIASES = {
     "antigravity-ide": "antigravity",
     "jetski": "antigravity",
     "qwen-code": "qwen",
+    "typeless-app": "typeless",
 }
 
 

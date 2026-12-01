@@ -324,7 +324,7 @@ live vault.
 `filter_resolved(payload, FilterSettings)` is a library function for the
 two-stage consumer (PR-2a). Its settings: `clearance` (default `{none}`;
 `parse_clearance` turns an unset, empty or malformed comma list into
-`{none}`), `tenants` (default `{"", "fleet"}`; `parse_tenants`, an empty item
+`{none}`), `tenants` (default `{""}`; `parse_tenants`, an empty item
 allows `""`), `include_retired` (default off), `now`.
 
 If `lifecycle_source_status` is not `ok`, it **fails closed**: no documents,

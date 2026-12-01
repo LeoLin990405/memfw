@@ -8,17 +8,23 @@ same record twice returns the same candidate id without writing again.
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import os
 import re
 import secrets
+import stat
 from collections.abc import Callable, Sequence
+from datetime import UTC, datetime
 from pathlib import Path
 
 from .types import DerivedView, IngestItem, StageResult, check_name
+from .write_gate import WriteGateHook, enforce_outcome_allowed, resolve_default_write_gate_hook
 
 CANDIDATES_DIR = "_candidates"
+TRASH_DIR = "_trash"
+_DIR_FLAGS = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
 
 _PROPOSAL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
 _SOURCE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$")
@@ -80,6 +86,150 @@ def check_ingest_args(proposal_id: str, source: str) -> None:
         raise StagingError("source required")
 
 
+def _item_proposal_id(proposal_id: str, identifier: str) -> str:
+    if len(proposal_id) <= 80:
+        return f"{proposal_id}:{identifier}"
+    digest = hashlib.sha256(proposal_id.encode("utf-8")).hexdigest()[:12]
+    return f"{proposal_id[:67]}-{digest}:{identifier}"
+
+
+def _open_dir_nofollow(parent_fd: int, name: str, *, create: bool = False) -> int:
+    if create:
+        try:
+            os.mkdir(name, 0o700, dir_fd=parent_fd)
+        except FileExistsError:
+            pass
+    try:
+        return os.open(name, _DIR_FLAGS, dir_fd=parent_fd)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise StagingError(f"{name} must not be a symlink") from None
+        raise StagingError(f"cannot open directory {name}: {exc.strerror}") from exc
+
+
+def trash_staged_file(vault: Path | str, target: Path | str) -> Path | None:
+    """Safely move a staged file inside ``_candidates/`` to ``_candidates/_trash/``."""
+
+    vault_dir = Path(vault).expanduser()
+    resolved_vault = vault_dir.resolve()
+    raw_target = Path(target).expanduser()
+    candidate_path = raw_target if raw_target.is_absolute() else (vault_dir / raw_target)
+    if candidate_path.is_symlink():
+        return None
+    try:
+        rel = candidate_path.relative_to(vault_dir)
+    except ValueError:
+        try:
+            rel = candidate_path.relative_to(resolved_vault)
+        except ValueError:
+            try:
+                rel = candidate_path.resolve().relative_to(resolved_vault)
+            except ValueError:
+                return None
+    parts = rel.parts
+    if len(parts) < 3 or parts[0] != CANDIDATES_DIR:
+        return None
+
+    cursor = vault_dir
+    for part in parts:
+        cursor = cursor / part
+        if cursor.is_symlink():
+            return None
+
+    opened: list[int] = []
+    try:
+        root_fd = os.open(resolved_vault, _DIR_FLAGS & ~getattr(os, "O_NOFOLLOW", 0))
+        opened.append(root_fd)
+        cand_fd = _open_dir_nofollow(root_fd, CANDIDATES_DIR, create=False)
+        opened.append(cand_fd)
+        src_fd = cand_fd
+        for part in parts[1:-1]:
+            src_fd = _open_dir_nofollow(src_fd, part, create=False)
+            opened.append(src_fd)
+        filename = parts[-1]
+        try:
+            st = os.stat(filename, dir_fd=src_fd, follow_symlinks=False)
+        except FileNotFoundError:
+            return None
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+            return None
+        trash_fd = _open_dir_nofollow(cand_fd, TRASH_DIR, create=True)
+        opened.append(trash_fd)
+        stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
+        dest_name = f"{stamp}-{secrets.token_hex(6)}-{filename}"
+        os.link(filename, dest_name, src_dir_fd=src_fd, dst_dir_fd=trash_fd)
+        os.unlink(filename, dir_fd=src_fd)
+        return Path(CANDIDATES_DIR) / TRASH_DIR / dest_name
+    except (OSError, StagingError):
+        return None
+    finally:
+        for fd in reversed(opened):
+            os.close(fd)
+
+
+def run_write_gate_for_items(
+    vault: Path,
+    *,
+    proposal_id: str,
+    prepared: Sequence[tuple[str, IngestItem]],
+    source: str | None = None,
+    write_gate_hook: WriteGateHook | None = None,
+) -> tuple[set[str], list[Path]]:
+    """Shared two-phase preflight + quarantine runner for stdlib ingestors (M9 #5, Nit #8)."""
+
+    hook = (
+        write_gate_hook
+        if write_gate_hook is not None
+        else resolve_default_write_gate_hook(vault)
+    )
+    if hook is None or hook.mode == "off":
+        return set(), []
+    if hook.mode == "enforce":
+        for identifier, item in prepared:
+            extra_meta = {"item_metadata": dict(item.metadata)} if item.metadata else None
+            preflight = hook.check_write(
+                vault,
+                entry_path="candidates",
+                content=item.body,
+                title=item.title,
+                proposal_id=_item_proposal_id(proposal_id, identifier),
+                source_path=item.external_ref,
+                source=source,
+                extra=extra_meta,
+                stage_on_quarantine=False,
+            )
+            enforce_outcome_allowed(preflight)
+
+    quarantined_ids: set[str] = set()
+    quarantined_paths: list[Path] = []
+    vault_root = Path(vault).expanduser()
+    try:
+        for identifier, item in prepared:
+            extra_meta = {"item_metadata": dict(item.metadata)} if item.metadata else None
+            outcome = hook.check_write(
+                vault,
+                entry_path="candidates",
+                content=item.body,
+                title=item.title,
+                proposal_id=_item_proposal_id(proposal_id, identifier),
+                source_path=item.external_ref,
+                source=source,
+                extra=extra_meta,
+                stage_on_quarantine=(hook.mode == "enforce"),
+            )
+            if hook.mode == "enforce":
+                enforce_outcome_allowed(outcome)
+            if outcome.quarantined:
+                quarantined_ids.add(identifier)
+                if outcome.staged_path and not outcome.idempotent_reuse:
+                    quarantined_paths.append(vault_root / outcome.staged_path)
+    except Exception:
+        for q_path in quarantined_paths:
+            trash_staged_file(vault_root, q_path)
+        raise
+    return quarantined_ids, quarantined_paths
+
+
 def stage_candidates(
     vault: Path,
     ingestor: str,
@@ -87,6 +237,7 @@ def stage_candidates(
     *,
     proposal_id: str,
     source: str,
+    write_gate_hook: WriteGateHook | None = None,
 ) -> StageResult:
     """Write one JSON candidate per item; identical existing candidates are reused.
 
@@ -99,7 +250,7 @@ def stage_candidates(
 
     check_ingest_args(proposal_id, source)
     check_name(ingestor, what="ingestor")
-    prepared: list[tuple[str, str, bytes]] = []
+    prepared: list[tuple[str, str, bytes, IngestItem]] = []
     batch: set[str] = set()
     duplicates: list[str] = []
     for item in items:
@@ -129,17 +280,34 @@ def stage_candidates(
             duplicates.append(identifier)
             continue
         batch.add(identifier)
-        prepared.append((identifier, digest, data + b"\n"))
-    directory = candidate_directory(vault, ingestor)
+        prepared.append((identifier, digest, data + b"\n", item))
+
+    quarantined_ids, quarantined_paths = run_write_gate_for_items(
+        vault,
+        proposal_id=proposal_id,
+        prepared=[(identifier, item) for identifier, _digest, _data, item in prepared],
+        source=source,
+        write_gate_hook=write_gate_hook,
+    )
+
     staged: list[str] = []
-    for identifier, digest, data in prepared:
-        if _write_new(directory, identifier, data):
-            staged.append(identifier)
-            continue
-        if _existing_digest(directory / f"{identifier}.json") != digest:
-            raise StagingError("a different candidate already uses this id")
-        duplicates.append(identifier)
-    return StageResult(staged=tuple(staged), duplicates=tuple(duplicates))
+    vault_root = Path(vault).expanduser()
+    try:
+        directory = candidate_directory(vault, ingestor)
+        for identifier, digest, data, _item in prepared:
+            if identifier in quarantined_ids:
+                continue
+            if _write_new(directory, identifier, data):
+                staged.append(identifier)
+                continue
+            if _existing_digest(directory / f"{identifier}.json") != digest:
+                raise StagingError("a different candidate already uses this id")
+            duplicates.append(identifier)
+        return StageResult(staged=tuple(staged), duplicates=tuple(duplicates))
+    except Exception:
+        for q_path in quarantined_paths:
+            trash_staged_file(vault_root, q_path)
+        raise
 
 
 def _write_new(directory: Path, identifier: str, data: bytes) -> bool:
@@ -202,6 +370,7 @@ def check_view_citations(view: DerivedView, exists: Callable[[str], bool]) -> De
 
 __all__ = [
     "CANDIDATES_DIR",
+    "TRASH_DIR",
     "StagingError",
     "candidate_directory",
     "candidate_id",
@@ -209,5 +378,7 @@ __all__ = [
     "content_sha256",
     "create_exclusive",
     "check_view_citations",
+    "run_write_gate_for_items",
     "stage_candidates",
+    "trash_staged_file",
 ]

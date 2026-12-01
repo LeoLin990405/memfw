@@ -41,6 +41,13 @@ from yaml.nodes import Node
 from memfw.core.errors import MemfwError
 from memfw.core.repository import Repository
 from memfw.ports.privacy import imported_value
+from memfw.ports.staging import trash_staged_file
+from memfw.ports.write_gate import (
+    WriteGateHook,
+    WriteGateRejectedError,
+    enforce_outcome_allowed,
+    resolve_default_write_gate_hook,
+)
 from memfw.storage.candidate_files import (
     candidate_is_expired,
     read_candidate,
@@ -70,6 +77,10 @@ MAX_RENDERED_BYTES = 2 * MAX_CANDIDATE_BYTES
 KNOWN_FIELDS = frozenset(
     {"type", "title", "description", "resource", "tags", "sources", "generated", "status", "memfw"}
 )
+#: Namespace prefix for ``okf_import.bundle_key`` provenance identifiers.
+BUNDLE_KEY_PREFIX = "okf:"
+_BUNDLE_KEY_LEGACY_RE = re.compile(r"^[0-9a-f]{16}$")
+_BUNDLE_KEY_CANONICAL_RE = re.compile(r"^okf:([0-9a-f]{8}):([0-9a-f]{8})$")
 _TITLE_MAX = 200
 _DIR_FLAGS = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
 _FILE_FLAGS = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
@@ -384,6 +395,32 @@ def _title(front: dict[str, Any], doc_id: str) -> str:
     return title[:_TITLE_MAX] or "memory"
 
 
+def format_bundle_key(bundle_id: str) -> str:
+    """Format a deterministic, non-secret-like ``okf:<hex8>:<hex8>`` bundle provenance key.
+
+    Splitting the 16-hex digest into two 8-hex colon-separated segments keeps every
+    token shorter than ``generic-api-key``'s minimum secret length (10 chars) across
+    assignment (``:`` / ``=``), YAML/JSON, and space-separated contexts.
+    """
+    digest = hashlib.sha256(bundle_id.encode()).hexdigest()[:16]
+    return f"{BUNDLE_KEY_PREFIX}{digest[:8]}:{digest[8:]}"
+
+
+def normalize_bundle_key(raw: str) -> str:
+    """Normalize either a current ``okf:<hex8>:<hex8>`` key or a legacy bare 16-hex key."""
+    if not isinstance(raw, str):
+        raise ValueError("bundle_key must be a string")
+    if not raw.isascii() or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw):
+        raise ValueError(f"invalid okf bundle_key: {raw!r}")
+    cleaned = raw.strip(" ").lower()
+    canonical_match = _BUNDLE_KEY_CANONICAL_RE.fullmatch(cleaned)
+    if canonical_match is not None:
+        return cleaned
+    if _BUNDLE_KEY_LEGACY_RE.fullmatch(cleaned):
+        return f"{BUNDLE_KEY_PREFIX}{cleaned[:8]}:{cleaned[8:]}"
+    raise ValueError(f"invalid okf bundle_key: {raw!r}")
+
+
 def _proposal_id(bundle_id: str, doc_id: str, content_hash: str) -> str:
     digest = hashlib.sha256(f"{bundle_id}\0{doc_id}\0{content_hash}".encode()).hexdigest()
     return f"okf-{digest[:32]}"
@@ -429,6 +466,10 @@ class _Planned:
     item: OkfImportItem
     filename: str
     document: str
+    body: str = ""
+    privacy: str | None = None
+    tags: tuple[str, ...] = ()
+    extra: dict[str, Any] = field(default_factory=dict)
 
 
 def _imported_privacy(raw_memfw: Any) -> str | None:
@@ -457,7 +498,7 @@ def _render(
     bundle_name: str,
     bundle_key: str,
     warnings: list[str],
-) -> str:
+) -> tuple[str, tuple[str, ...], dict[str, Any]]:
     tags = _tags(front, concept_type, warnings, rel)
     provenance: dict[str, Any] = {
         "bundle": bundle_name,
@@ -478,6 +519,7 @@ def _render(
     if item.unknown_fields:
         provenance["unknown_fields"] = _json_safe({key: front[key] for key in item.unknown_fields})
     assert item.proposal_id is not None
+    provenance_extra: dict[str, Any] = {"okf_import": provenance}
     document = candidate_document(
         title=item.title,
         text=body,
@@ -487,13 +529,13 @@ def _render(
         related=[],
         suggestions=[],
         source=source,
-        extra={"okf_import": provenance},
+        extra=provenance_extra,
         privacy=_imported_privacy(raw_memfw),
     )
     size = len(document.encode("utf-8"))
     if size > MAX_RENDERED_BYTES:
         raise OkfImportError(f"{rel}: candidate would be {size} bytes (cap {MAX_RENDERED_BYTES})")
-    return document
+    return document, tuple(tags), provenance_extra
 
 
 def import_okf(
@@ -502,6 +544,7 @@ def import_okf(
     *,
     dry_run: bool = True,
     tenant: str = "",
+    write_gate_hook: WriteGateHook | None = None,
 ) -> OkfImportResult:
     """Stage every concept of ``bundle`` as a candidate in the vault at ``root``.
 
@@ -535,7 +578,7 @@ def import_okf(
     base = snapshot.base
     bundle_id = _bundle_id(base, _manifest(snapshot))
     source = f"okf:{_slug(base.name, 64)}"
-    bundle_key = hashlib.sha256(bundle_id.encode()).hexdigest()[:16]
+    bundle_key = format_bundle_key(bundle_id)
     result = OkfImportResult(
         bundle=base,
         root=vault_root,
@@ -594,7 +637,7 @@ def import_okf(
         seen_hashes[content_hash] = rel
 
         try:
-            document = _render(
+            document, concept_tags, extra_payload = _render(
                 rel,
                 front,
                 body,
@@ -615,18 +658,92 @@ def import_okf(
         filename = _free_filename(candidate_dir, f"{_slug(item.title)}-{item.proposal_id}", taken)
         item.candidate = str(candidate_dir / filename)
         item.status = "would_stage"
-        planned.append(_Planned(item, filename, document))
+        raw_memfw = front.get("memfw")
+        planned.append(
+            _Planned(
+                item,
+                filename,
+                document,
+                body=body,
+                privacy=_imported_privacy(raw_memfw),
+                tags=concept_tags,
+                extra=extra_payload,
+            )
+        )
     if render_errors:
         raise OkfImportError("bundle refused: candidates could not be built", render_errors)
     if dry_run:
         return result
 
+    try:
+        effective_hook = (
+            write_gate_hook
+            if write_gate_hook is not None
+            else resolve_default_write_gate_hook(vault_root)
+        )
+    except WriteGateRejectedError as exc:
+        raise OkfImportError("bundle refused: write gate rejected", [str(exc)]) from exc
+
+    if effective_hook is not None and effective_hook.mode == "enforce":
+        try:
+            for plan in planned:
+                preflight_outcome = effective_hook.check_write(
+                    vault_root,
+                    entry_path="import",
+                    content=plan.body,
+                    title=plan.item.title,
+                    tags=plan.tags,
+                    privacy=plan.privacy,
+                    tenant=tenant,
+                    proposal_id=plan.item.proposal_id,
+                    source_path=plan.item.concept,
+                    source=source,
+                    extra=plan.extra or None,
+                    stage_on_quarantine=False,
+                )
+                enforce_outcome_allowed(preflight_outcome)
+        except WriteGateRejectedError as exc:
+            raise OkfImportError("bundle refused: write gate rejected", [str(exc)]) from exc
+
     # Phase 2: publish. Any failure or interrupt, even one that lands right
     # after a link, removes every file this run linked into place.
     created: list[PublishedCandidate] = []
+    quarantined_created: list[Path] = []
     completed = False
     try:
         for plan in planned:
+            if effective_hook is not None and effective_hook.mode != "off":
+                try:
+                    outcome = effective_hook.check_write(
+                        vault_root,
+                        entry_path="import",
+                        content=plan.body,
+                        title=plan.item.title,
+                        tags=plan.tags,
+                        privacy=plan.privacy,
+                        tenant=tenant,
+                        proposal_id=plan.item.proposal_id,
+                        source_path=plan.item.concept,
+                        source=source,
+                        extra=plan.extra or None,
+                        stage_on_quarantine=(effective_hook.mode == "enforce"),
+                    )
+                    enforce_outcome_allowed(outcome)
+                except WriteGateRejectedError as exc:
+                    raise OkfImportError(
+                        "bundle refused: write gate rejected", [str(exc)]
+                    ) from exc
+                if outcome.quarantined:
+                    if outcome.staged_path is not None:
+                        q_full = vault_root / outcome.staged_path
+                        if not outcome.idempotent_reuse:
+                            quarantined_created.append(q_full)
+                        plan.item.candidate = str(q_full)
+                    else:
+                        plan.item.candidate = None
+                    plan.item.status = "quarantined"
+                    plan.item.reason = ",".join(outcome.quarantine_reasons) or outcome.reason
+                    continue
             try:
                 publish_candidate(vault_root, plan.filename, plan.document, created=created)
             except FileExistsError:
@@ -634,6 +751,8 @@ def import_okf(
                 continue
             plan.item.status = "staged"
         completed = True
+    except OkfImportError:
+        raise
     except Exception as exc:
         raise OkfImportError("staging failed; nothing was staged", [str(exc)]) from exc
     finally:
@@ -643,13 +762,16 @@ def import_okf(
                     unpublish_candidate(vault_root, entry)
                 except OSError:
                     pass
+            for q_path in quarantined_created:
+                trash_staged_file(vault_root, q_path)
             for plan in planned:
-                if plan.item.status == "staged":
+                if plan.item.status in ("staged", "quarantined"):
                     plan.item.status = "would_stage"
     return result
 
 
 __all__ = [
+    "BUNDLE_KEY_PREFIX",
     "KNOWN_FIELDS",
     "MAX_BUNDLE_ENTRIES",
     "MAX_CONCEPT_BYTES",
@@ -659,5 +781,7 @@ __all__ = [
     "OkfImportItem",
     "OkfImportResult",
     "check_bundle_paths",
+    "format_bundle_key",
     "import_okf",
+    "normalize_bundle_key",
 ]

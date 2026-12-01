@@ -18,13 +18,13 @@ from pathlib import Path
 from typing import Any
 
 import yaml
+from memfw_catalog_contract import normalize_privacy
 
+from memfw.core.catalog_admit import admit_document_for_clearance
 from memfw.core.epistemic import OPEN_QUESTION_TYPE
 from memfw.core.models import MemoryDocument
 from memfw.core.repository import Repository
 from memfw.ports.privacy import (
-    admits,
-    effective_level,
     parse_clearance,
     sensitivity_key_levels,
 )
@@ -123,12 +123,20 @@ def _concept(document: MemoryDocument, generated_by: str) -> tuple[str, str, dic
     # Only when the memory sets it, so bundles of older memories are unchanged.
     if document.privacy is not None:
         memfw["privacy"] = document.privacy
-    # A hand-added top-level ``sensitivity`` key only restricts, and it is not
-    # part of the bundle: export its effect instead. Every level it imposes is
-    # ``local-private`` or ``unknown``, so the concept travels as
-    # ``local-private`` (an importer keeps that, never looser).
-    if sensitivity_key_levels(document.top_level_sensitivity):
+    # A hand-added top-level ``sensitivity`` key is not part of the bundle.
+    # ``local-private`` or ``unknown`` travels as ``local-private``. ``shared``
+    # (including a ``fleet`` field) must not travel as public or be omitted.
+    # A stricter privacy already on the concept is left as written.
+    key_levels = sensitivity_key_levels(document.top_level_sensitivity)
+    stored = memfw.get("privacy")
+    # Fold via catalog-v1 §4 so absent, "", "none", "null", "PUBLIC", and
+    # " Public " are public-like and a shared sensitivity key replaces them,
+    # while whitespace-only / unknown / local-private stay untouched.
+    public_like = normalize_privacy(stored) == "public"
+    if any(level in {"local-private", "unknown"} for level in key_levels):
         memfw["privacy"] = "local-private"
+    elif "shared" in key_levels and public_like:
+        memfw["privacy"] = "shared"
     if document.experience is not None:
         memfw["experience"] = document.experience.model_dump(mode="json")
     # An open question says what is unknown; a consumer must not read it as a
@@ -214,15 +222,7 @@ def export_okf(
         kept = [
             document
             for document in documents
-            if admits(
-                cleared,
-                effective_level(
-                    document.privacy,
-                    document.tags,
-                    legacy=legacy,
-                    sensitivity=document.top_level_sensitivity,
-                ),
-            )
+            if admit_document_for_clearance(document, cleared, legacy=legacy)
         ]
         withheld = len(documents) - len(kept)
         documents = kept

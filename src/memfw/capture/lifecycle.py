@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import errno
 import os
-import tempfile
+import secrets
+import stat
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -20,54 +22,122 @@ from .review import (
     candidate_inside_vault,
     candidate_is_expired,
     candidate_provenance,
+    parse_candidate_bytes,
     parse_candidate_provenance,
     read_candidate,
     staged_candidate_paths,
     validate_candidate_hash,
 )
 
+_DIR_FLAGS = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+_O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 
-def _candidate_raw_body(candidate: Candidate) -> str:
+
+def _read_candidate_nofollow(
+    path: Path, *, expected_stat: tuple[int, int] | None = None
+) -> tuple[bytes, tuple[int, int]]:
+    if path.is_symlink():
+        raise IntegrityError(f"Candidate must not be a symlink: {path}")
     try:
-        text = candidate.path.read_bytes().decode("utf-8")
+        dir_fd = os.open(path.parent, _DIR_FLAGS)
+    except OSError as exc:
+        raise IntegrityError(f"Invalid candidate directory: {path.parent}") from exc
+    try:
+        raw_fd: int | None = None
+        try:
+            raw_fd = os.open(path.name, os.O_RDONLY | _O_NOFOLLOW, dir_fd=dir_fd)
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                raise IntegrityError(f"Candidate must not be a symlink: {path}") from None
+            raise IntegrityError(f"Cannot open candidate: {path}") from exc
+        try:
+            info = os.fstat(raw_fd)
+            if not stat.S_ISREG(info.st_mode):
+                raise IntegrityError(f"Candidate is not a regular file: {path}")
+            actual_stat = (info.st_dev, info.st_ino)
+            if expected_stat is not None and actual_stat != expected_stat:
+                raise IntegrityError("Candidate changed on disk before marking applied")
+            owned = raw_fd
+            raw_fd = None
+            with os.fdopen(owned, "rb") as handle:
+                return handle.read(), actual_stat
+        finally:
+            if raw_fd is not None:
+                os.close(raw_fd)
+    finally:
+        os.close(dir_fd)
+
+
+def _candidate_raw_body_from_bytes(raw_bytes: bytes, path: Path) -> str:
+    try:
+        text = raw_bytes.decode("utf-8")
     except UnicodeDecodeError as exc:
-        raise IntegrityError(f"Invalid candidate: {candidate.path}") from exc
+        raise IntegrityError(f"Invalid candidate: {path}") from exc
     pieces = text.split("---\n", 2)
     if len(pieces) != 3 or pieces[0]:
-        raise IntegrityError(f"Invalid candidate: {candidate.path}")
+        raise IntegrityError(f"Invalid candidate: {path}")
     return pieces[2]
 
 
-def _replace_candidate(candidate: Candidate, frontmatter: dict[str, Any], raw_body: str) -> None:
-    """Rewrite the frontmatter atomically. The body bytes are kept as they are."""
+def _replace_candidate(
+    candidate: Candidate,
+    frontmatter: dict[str, Any],
+    raw_body: str,
+    *,
+    expected_stat: tuple[int, int] | None = None,
+) -> None:
+    """Rewrite frontmatter atomically via ``dir_fd`` with ``O_NOFOLLOW``; keep body intact."""
 
     header = yaml.safe_dump(frontmatter, allow_unicode=True, sort_keys=False)
     updated = f"---\n{header}---\n{raw_body}".encode()
 
-    descriptor, temporary_name = tempfile.mkstemp(
-        dir=candidate.path.parent,
-        prefix=f".{candidate.path.name}.",
-        suffix=".tmp",
-    )
-    temporary = candidate.path.parent / temporary_name
+    parent = candidate.path.parent
     try:
-        with os.fdopen(descriptor, "wb") as stream:
-            stream.write(updated)
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.replace(temporary, candidate.path)
-    except BaseException:
-        temporary.unlink(missing_ok=True)
-        raise
+        dir_fd = os.open(parent, _DIR_FLAGS)
+    except OSError as exc:
+        raise IntegrityError(f"Refusing symlinked candidate directory: {parent}") from exc
+    temporary_name = f".{candidate.path.name}.{secrets.token_hex(6)}.tmp"
+    try:
+        if expected_stat is not None:
+            st = os.stat(candidate.path.name, dir_fd=dir_fd, follow_symlinks=False)
+            if stat.S_ISLNK(st.st_mode) or (st.st_dev, st.st_ino) != expected_stat:
+                raise IntegrityError("Candidate changed on disk before atomic replace")
+        descriptor = os.open(
+            temporary_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | _O_NOFOLLOW, 0o600, dir_fd=dir_fd
+        )
+        try:
+            with os.fdopen(descriptor, "wb") as stream:
+                stream.write(updated)
+                stream.flush()
+                os.fsync(stream.fileno())
+            if expected_stat is not None:
+                st2 = os.stat(candidate.path.name, dir_fd=dir_fd, follow_symlinks=False)
+                if stat.S_ISLNK(st2.st_mode) or (st2.st_dev, st2.st_ino) != expected_stat:
+                    raise IntegrityError("Candidate changed concurrently on disk")
+            os.replace(temporary_name, candidate.path.name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+        except BaseException:
+            try:
+                os.unlink(temporary_name, dir_fd=dir_fd)
+            except OSError:
+                pass
+            raise
+    finally:
+        os.close(dir_fd)
 
 
-def mark_candidate_applied(candidate: Candidate, memory_id: str) -> None:
+def mark_candidate_applied(
+    candidate: Candidate,
+    memory_id: str,
+    *,
+    expected_stat: tuple[int, int] | None = None,
+) -> None:
     validate_candidate_hash(candidate)
-    current = read_candidate(candidate.path)
+    raw_bytes, verified_stat = _read_candidate_nofollow(candidate.path, expected_stat=expected_stat)
+    current = parse_candidate_bytes(candidate.path, raw_bytes)
     validate_candidate_hash(current)
     if current.body != candidate.body:
         raise IntegrityError("hash_mismatch")
-    raw_body = _candidate_raw_body(candidate)
+    raw_body = _candidate_raw_body_from_bytes(raw_bytes, candidate.path)
 
     frontmatter = dict(current.frontmatter)
     # Applying an expired candidate lifts the expiry; ``expired_at`` stays as history.
@@ -85,7 +155,7 @@ def mark_candidate_applied(candidate: Candidate, memory_id: str) -> None:
             "status": "applied",
         }
     )
-    _replace_candidate(candidate, frontmatter, raw_body)
+    _replace_candidate(candidate, frontmatter, raw_body, expected_stat=verified_stat)
 
     candidate.frontmatter = frontmatter
     candidate.status = "applied"
@@ -208,6 +278,7 @@ __all__ = [
     "find_applied_memory_id",
     "mark_candidate_applied",
     "mark_expired_candidates",
+    "parse_candidate_bytes",
     "parse_candidate_provenance",
     "read_candidate",
     "validate_candidate_hash",

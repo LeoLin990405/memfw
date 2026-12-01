@@ -194,22 +194,30 @@ class Bm25sProvider:
 
     def _fingerprint(self) -> str:
         settings = self.settings
-        return store.fingerprint(
-            self.root,
-            settings=[
-                BM25S_VERSION,
-                repr(settings.k1),
-                repr(settings.b),
-                ",".join(sorted(settings.clearance)),
-                str(int(settings.include_change_events)),
-            ],
-        )
+        values = [
+            BM25S_VERSION,
+            repr(settings.k1),
+            repr(settings.b),
+            ",".join(sorted(settings.clearance)),
+        ]
+        if settings.include_change_events:
+            # Only the opt-in adds a value, so the default fingerprint is unchanged.
+            values.append("include-change-events")
+        if os.environ.get("MEMFW_CATALOG_ADMIT_BM25S") == "1":
+            values.append("catalog-admission-v1")
+            if os.environ.get("MEMFW_CATALOG_DB"):
+                # Read before either cache fast-path: an unavailable catalog must
+                # fail closed, and a new snapshot must select another disk build.
+                values.append(store.catalog_tombstones_sha256())
+        return store.fingerprint(self.root, settings=values)
 
     def refresh(self) -> store.Built:
         """The current build: the loaded one, the saved one, or a new one (saved).
 
-        A vault that changed while it was read is indexed for this call but not
-        saved; the next call reads it again.
+        Legacy admission keeps the original race behavior: a changed build is
+        returned for this call but not saved. Catalog admission discards that
+        build and retries once; if the input keeps changing, it returns no
+        candidates without saving, and the next call reads it again.
         """
 
         with self._lock:
@@ -220,18 +228,33 @@ class Bm25sProvider:
             directory = self.index_dir()
             built = store.load(directory, before)
             if built is None:
-                corpus = store.read_corpus(
-                    self.root,
-                    self.settings.clearance,
-                    include_change_events=self.settings.include_change_events,
-                )
-                built = store.build(
-                    corpus, k1=self.settings.k1, b=self.settings.b, fingerprint_value=before
-                )
-                if self._fingerprint() == before:
-                    store.save(built, directory, bm25s_version=BM25S_VERSION)
-                else:
+                catalog_admission = os.environ.get("MEMFW_CATALOG_ADMIT_BM25S") == "1"
+                for attempt in range(2 if catalog_admission else 1):
+                    corpus = store.read_corpus(
+                        self.root,
+                        self.settings.clearance,
+                        include_change_events=self.settings.include_change_events,
+                    )
+                    built = store.build(
+                        corpus,
+                        k1=self.settings.k1,
+                        b=self.settings.b,
+                        fingerprint_value=before,
+                        authority_head=store.registration_authority_head(self.root),
+                    )
+                    after = self._fingerprint()
+                    if after == before:
+                        store.save(built, directory, bm25s_version=BM25S_VERSION)
+                        break
                     built.fingerprint = ""
+                    if not catalog_admission:
+                        break
+                    if attempt == 0:
+                        before = after
+                    else:
+                        # A still-changing input has no coherent safe candidate set.
+                        built = store.Built("", None, (), (), {})
+                assert built is not None
             self._built = built
             self.projection_version = f"bm25s-{built.fingerprint[:16]}" if built.fingerprint else ""
             return built

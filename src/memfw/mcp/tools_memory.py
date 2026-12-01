@@ -53,5 +53,35 @@ class MemoryTools(GatewayBase):
     def related(self, memory_id: str, limit: int = 10) -> dict[str, Any]:
         return self.runtime.related(self._repo(), memory_id, limit)
 
+    def memory_cited_by(self, kh_ref: str, limit: int = 20) -> dict[str, Any]:
+        """Read the exact-note reverse citation lane; never rebuild its projection."""
+
+        from memfw.runtime.graph import memory_cited_by as cited_by
+
+        return cited_by(
+            self._repo(),
+            kh_ref,
+            tenant=self.tenant,
+            clearance=self.runtime.clearance,
+            allowed_sources=self.allowed_sources,
+            limit=limit,
+        )
+
+    def card_read(self, card_id: str) -> dict[str, Any]:
+        """Read one card through the shared, permission-checking card interface."""
+
+        from memfw.ports.privacy import REMOTE_CLEARANCE
+        from memfw.runtime.cards import card_read
+
+        return card_read(
+            self._repo(),
+            card_id,
+            tenant=self.tenant,
+            clearance=(
+                REMOTE_CLEARANCE if self.runtime.clearance is None else self.runtime.clearance
+            ),
+            allowed_sources=self.allowed_sources,
+        )
+
     def status(self) -> dict[str, Any]:
         return self.runtime.status(self._repo())

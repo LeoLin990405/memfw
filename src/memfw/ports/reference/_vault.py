@@ -16,10 +16,12 @@ a tab, an anchor, alias or type tag, a nested item, a list item that is
 empty, starts with an indicator character, contains ``": "`` or ends with
 ``:``), is ``None``: the caller counts it as unreadable and skips it, never guesses.
 
-``privacy_class`` mirrors core's rule (``memfw.projection.tag_privacy_class``
-and ``memfw.recall.policy.classify_privacy`` as ``meta_from_document``
-combines them) and may only be stricter: ``tests/test_swap_drills.py``
-cross-checks it against core for a corpus of tag variants.
+``privacy_class`` reads the same keys core does, plus a top-level
+``sensitivity`` field. A ``sensitivity:`` tag uses the literal catalog-v1 §4
+class (not case-folded, not trimmed); that can differ from
+``memfw.projection.tag_privacy_class``, which still case-folds. The
+``privacy:`` tag branch is unchanged. ``tests/test_swap_drills.py``
+cross-checks a corpus of tag variants.
 """
 
 from __future__ import annotations
@@ -28,7 +30,7 @@ import re
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 from ..types import MEMORY_ID_RE
 
@@ -62,8 +64,45 @@ def _declared_class(value: str) -> PrivacyClass:
     return "unknown"
 
 
-def _sensitivity_class(value: str) -> PrivacyClass:
-    return "local-private" if value.strip().lower() == "private" else "unknown"
+def _reference_sensitivity(class_text: str) -> PrivacyClass:
+    """Map one literal or already-folded sensitivity class into this reader.
+
+    This reader has no ``shared`` class. ``public`` is ``none`` (visible).
+    ``shared`` and ``fleet`` stay ``unknown`` so a deriver does not export them
+    as unrestricted. ``local-private`` and ``private`` are ``local-private``.
+    """
+
+    if class_text == "public":
+        return "none"
+    if class_text in {"local-private", "private"}:
+        return "local-private"
+    return "unknown"
+
+
+def _sensitivity_class(value: Any) -> PrivacyClass:
+    """Top-level sensitivity field. Blank, ``none`` and ``null`` add nothing.
+
+    Other strings are trimmed and case-folded, then mapped by
+    :func:`_reference_sensitivity`.
+    """
+
+    if value is None:
+        return "none"
+    if not isinstance(value, str):
+        return "unknown"
+    folded = value.strip().lower()
+    if folded in {"", "none", "null"}:
+        return "none"
+    return _reference_sensitivity(folded)
+
+
+def _sensitivity_tag_class(tag: str) -> PrivacyClass:
+    """Literal class of a ``sensitivity:`` tag. The prefix is case-insensitive."""
+
+    prefix = "sensitivity:"
+    if len(tag) < len(prefix) or tag[: len(prefix)].lower() != prefix:
+        return "unknown"
+    return _reference_sensitivity(tag[len(prefix) :])
 
 
 def strictest(classes: Iterable[PrivacyClass]) -> PrivacyClass:
@@ -76,22 +115,45 @@ def strictest(classes: Iterable[PrivacyClass]) -> PrivacyClass:
     return found
 
 
-def tags_privacy_class(tags: Iterable[str]) -> PrivacyClass:
-    """Class from ``privacy:*`` and ``sensitivity:*`` tags, any case, strictest wins.
+def _privacy_tag_class(class_text: str) -> PrivacyClass:
+    """Literal ``privacy:`` class. This reader has no shared bucket.
 
-    ``sensitivity:private`` is ``local-private``, any other ``sensitivity:``
-    value ``unknown``; a ``privacy:`` value is ``none`` for the public values,
-    ``local-private`` for ``local-private`` and ``unknown`` otherwise.
+    ``public``, ``none``, ``null``, and the literal ``shared`` / ``fleet``
+    are visible (this reader has no shared bucket; those two spellings
+    were already visible before the literal-class fix). ``local-private``
+    stays. An empty class and any other spelling, including ``PUBLIC``,
+    ``Shared`` or a space after the colon, are ``unknown``.
+    """
+
+    if class_text in {"public", "none", "null", "shared", "fleet"}:
+        return "none"
+    if class_text == "local-private":
+        return "local-private"
+    return "unknown"
+
+
+def _legacy_tags_privacy_class(tags: Iterable[str]) -> PrivacyClass:
+    """Class from ``privacy:*`` and ``sensitivity:*`` tags; the strictest wins.
+
+    The whole tag is trimmed and the prefix is case-insensitive. The class
+    is literal (catalog-v1 §4). A ``sensitivity:`` class uses
+    :func:`_reference_sensitivity`: ``public`` is ``none``, ``shared`` and
+    ``fleet`` stay ``unknown``, ``local-private`` and ``private`` are
+    ``local-private``.
     """
 
     classes: list[PrivacyClass] = []
     for tag in tags:
-        lowered = tag.lower()
+        text = tag.strip()
+        lowered = text.lower()
         if lowered.startswith("privacy:"):
-            classes.append(_declared_class(tag.split(":", 1)[1]))
-        elif lowered.startswith("sensitivity:"):
-            classes.append(_sensitivity_class(tag.split(":", 1)[1]))
+            classes.append(_privacy_tag_class(text[len("privacy:") :]))
+        elif len(text) >= 12 and text[:12].lower() == "sensitivity:":
+            classes.append(_sensitivity_tag_class(text))
     return strictest(classes)
+
+
+tags_privacy_class = _legacy_tags_privacy_class
 
 
 @dataclass(frozen=True, slots=True)
@@ -124,12 +186,23 @@ class MemoryFile:
         """
 
         classes = [tags_privacy_class(self.tags())]
-        for key, classify in (("privacy", _declared_class), ("sensitivity", _sensitivity_class)):
-            value = self.front.get(key)
-            if isinstance(value, str):
-                classes.append(classify(value) if value else "none")
-            elif isinstance(value, list):
-                classes.extend(classify(item) for item in value)
+        privacy = self.front.get("privacy")
+        if isinstance(privacy, list):
+            # A list is not a privacy field. Item-wise folding would export
+            # ``public`` as unrestricted and ``local-private`` as merely local.
+            classes.append("unknown")
+        elif isinstance(privacy, str):
+            if privacy == "":
+                classes.append("none")
+            elif not privacy.strip():
+                classes.append("unknown")
+            else:
+                classes.append(_declared_class(privacy))
+        sensitivity = self.front.get("sensitivity")
+        if isinstance(sensitivity, str):
+            classes.append(_sensitivity_class(sensitivity) if sensitivity else "none")
+        elif isinstance(sensitivity, list):
+            classes.extend(_sensitivity_class(item) for item in sensitivity)
         return strictest(classes)
 
 

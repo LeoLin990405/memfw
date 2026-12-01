@@ -45,6 +45,23 @@ PIN_ROW = re.compile(r"^\| `([a-z0-9-]+)` \| ([0-9.]+) \| ([0-9.]+) \| [^|]+ \|$
 #: Packages that use no port, only ports value types / formats: they pin the
 #: ports API version (``memfw-ports==PORTS_API_VERSION``) instead.
 API_PINNED = {"memfw-wiki-gate"}
+CATALOG_PACKAGES = {
+    "memfw-catalog": {"memfw-catalog-contract==0.1.0"},
+    "memfw-catalog-contract": set(),
+}
+CATALOG_ROW = re.compile(r"^\| `([a-z0-9-]+)` \| ([0-9.]+) \| (.*?) \|$")
+
+
+def _catalog_packages() -> list[tuple[str, str, str]]:
+    text = DOC.read_text(encoding="utf-8")
+    body = text.split("<!-- catalog-packages:start -->", 1)[1]
+    body = body.split("<!-- catalog-packages:end -->")[0]
+    rows = []
+    for line in body.strip().splitlines()[2:]:
+        match = CATALOG_ROW.match(line.strip())
+        assert match, line
+        rows.append((match[1], match[2], match[3]))
+    return rows
 
 
 def _pins() -> list[tuple[str, str, str]]:
@@ -104,8 +121,22 @@ def test_every_table_package_is_a_workspace_member() -> None:
     members = {Path(m).name for m in data["tool"]["uv"]["workspace"]["members"]}
     in_port_table = {row[0] for row in _table()}
     pinned = {row[0] for row in _pins()}
+    catalog = {row[0] for row in _catalog_packages()}
     assert not in_port_table & pinned
-    assert in_port_table | pinned == members
+    assert not (in_port_table | pinned) & catalog
+    assert in_port_table | pinned | catalog == members
+
+
+def test_standalone_catalog_packages_match_metadata_and_documented_boundary() -> None:
+    rows = _catalog_packages()
+    assert {package for package, _, _ in rows} == set(CATALOG_PACKAGES)
+    for package, version, dependencies in rows:
+        assert version == _version(package), package
+        expected = CATALOG_PACKAGES[package]
+        documented = {item.strip("`") for item in dependencies.split(", ") if item != "none"}
+        assert documented == expected, package
+        assert set(_dependencies(package)) == expected, package
+        assert not any(dependency.startswith("memfw-ports") for dependency in expected)
 
 
 def test_api_pinned_packages_pin_the_ports_api_version() -> None:

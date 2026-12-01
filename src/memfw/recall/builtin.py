@@ -74,7 +74,6 @@ from memfw.projection import (
     fleet_paths,
     join_meta,
     load_lifecycle,
-    tag_privacy_class,
 )
 
 from .labels import OpenQuestionIndex, open_question_labels
@@ -100,21 +99,47 @@ _ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$")
 
 
 _PRIVACY_RANK = {"none": 0, "local-private": 1, "unknown": 2}
+# ``classify_privacy`` folds public and shared into ``none``. Shared (and its
+# ``fleet`` spelling) is still the narrower audience: catalog-v1 §4 says it
+# wins when both appear. The extra key keeps that choice independent of order
+# without lifting shared up to local-private.
+_SHARED_TOKENS = frozenset({"shared", "fleet"})
 
 
-def _strictest_privacy(values: Sequence[str]) -> str | None:
-    """Several ``privacy:`` tags: the strictest wins, never the first one.
+def _legacy__strictest_privacy(values: Sequence[str]) -> str | None:
+    """Several declared privacy values: the strictest wins, never the first.
 
     Tag order must not decide visibility, so ``privacy:none`` next to
-    ``privacy:local-private`` (in any case) is ``local-private``.
+    ``privacy:local-private`` is ``local-private``, and ``public`` next to
+    ``shared`` is ``shared``. The class of a tag is literal and is decided
+    before this function sees the value.
+
+    A non-empty whitespace-only value is ``unknown`` (catalog-v1 §4,
+    070-N46). ``classify_privacy`` strips first and would call that ``none``,
+    so the blank is ranked before that fold. The stored token is ``unknown``,
+    which fails closed; the zero-length string is still the legacy public
+    spelling and stays the weakest.
     """
 
     if not values:
         return None
-    return max(values, key=lambda value: _PRIVACY_RANK[classify_privacy(value)])
+
+    def rank(value: str) -> tuple[int, int]:
+        if isinstance(value, str) and bool(value) and not value.strip():
+            return (_PRIVACY_RANK["unknown"], 0)
+        folded = classify_privacy(value)
+        shared = 1 if str(value).strip().lower() in _SHARED_TOKENS else 0
+        return (_PRIVACY_RANK[folded], shared)
+
+    winner = max(values, key=rank)
+    if isinstance(winner, str) and bool(winner) and not winner.strip():
+        return "unknown"
+    return winner
+
+_strictest_privacy = _legacy__strictest_privacy
 
 
-def _strongest_lifecycle(values: Sequence[str]) -> str | None:
+def _legacy__strongest_lifecycle(values: Sequence[str]) -> str | None:
     """Several ``lifecycle:`` tags: retired > superseded > any non-active > active."""
 
     if not values:
@@ -132,41 +157,115 @@ def _strongest_lifecycle(values: Sequence[str]) -> str | None:
 
     return max(values, key=rank)
 
+_strongest_lifecycle = _legacy__strongest_lifecycle
+
 
 def meta_from_document(document: MemoryDocument) -> MemoryMeta:
     """Filter metadata from a parsed vault document.
 
     Privacy comes from the ``privacy`` field and tags until the meta-index is
     joined: the field and every ``privacy:<value>`` tag are declared values
-    (the strictest wins), and ``sensitivity:*``
-    tags are classed exactly like the projection does
-    (:func:`memfw.projection.tag_privacy_class`): any case, only
-    ``sensitivity:private`` is ``local-private``, and any other
-    ``sensitivity:`` value is ``unknown`` (fail closed). A hand-added
-    top-level ``sensitivity`` key counts like those tags
-    (:func:`memfw.ports.privacy.sensitivity_key_levels`), strictest wins.
+    (the strictest wins). A ``sensitivity:`` tag is trimmed, then its class
+    is literal. ``private`` is ``local-private``. ``shared`` and ``fleet``
+    are recorded as the privacy value ``shared`` when no stricter class
+    already won, so a public field cannot hide them from catalog admission.
+    ``public`` adds nothing. Anything else is ``unknown``. A hand-added
+    top-level ``sensitivity`` key is folded in afterwards
+    (:func:`memfw.ports.privacy.sensitivity_key_levels`): ``unknown`` forces
+    this class to ``unknown``, ``local-private`` promotes a ``none`` class,
+    and ``shared`` (including a ``fleet`` spelling already normalised to
+    ``shared``) joins ``_strictest_privacy``. ``public`` does not. An empty
+    or whitespace-only sensitivity value adds nothing.
     """
 
     privacy_values: list[str] = []
     lifecycle_values: list[str] = []
     for tag in document.tags:
-        lowered = tag.lower()
+        text = tag.strip()
+        lowered = text.lower()
         if lowered.startswith("privacy:"):
-            privacy_values.append(tag.split(":", 1)[1])
+            value = text[len("privacy:") :]
+            if value in {"public", "none", "null"}:
+                privacy_values.append("public")
+            elif value in {"shared", "fleet"}:
+                privacy_values.append("shared")
+            elif value == "local-private":
+                privacy_values.append("local-private")
+            elif value.strip().lower() in {
+                "",
+                "public",
+                "none",
+                "null",
+                "shared",
+                "fleet",
+                "local-private",
+            }:
+                # A case or spacing variant must not be folded back into a
+                # real class by ``classify_privacy``.
+                privacy_values.append("unknown")
+            else:
+                privacy_values.append(value)
         elif lowered.startswith("lifecycle:"):
-            lifecycle_values.append(tag.split(":", 1)[1])
+            lifecycle_values.append(text[len("lifecycle:") :])
     # The ``privacy`` field (MM0) is one more declared value: the strictest of
     # it and the ``privacy:`` tags wins. A missing field adds nothing here, so
-    # recall reads older memories exactly as before.
+    # recall reads older memories exactly as before. A whitespace-only field
+    # is unknown (070-N46); the empty string stays public.
     if document.privacy is not None:
-        privacy_values.append(document.privacy)
+        if (
+            isinstance(document.privacy, str)
+            and document.privacy != ""
+            and not document.privacy.strip()
+        ):
+            privacy_values.append("unknown")
+        else:
+            privacy_values.append(document.privacy)
     declared = _strictest_privacy(privacy_values)
     lifecycle = _strongest_lifecycle(lifecycle_values)
-    tag_class = tag_privacy_class(document.tags)
+    tag_class: Literal["none", "local-private", "unknown"] = "none"
+    saw_sensitivity = False
+    saw_shared_sensitivity = False
+    for tag in document.tags:
+        text = str(tag).strip()
+        if len(text) < 12 or text[:12].lower() != "sensitivity:":
+            continue
+        saw_sensitivity = True
+        sens_class = text[12:]
+        if sens_class == "private":
+            if tag_class == "none":
+                tag_class = "local-private"
+        elif sens_class in {"shared", "fleet"}:
+            saw_shared_sensitivity = True
+        elif sens_class != "public":
+            tag_class = "unknown"
+    if not saw_sensitivity:
+        tag_class = "none"
+    # Sensitivity tags are not inputs of ``_strictest_privacy``. A literal
+    # shared or fleet sensitivity tag still has to replace a public value
+    # here, including one that was already stored, or catalog admission
+    # reads public. It must not replace local-private, unknown, or shared.
+    if (
+        saw_shared_sensitivity
+        and tag_class != "unknown"
+        and (
+            declared is None
+            or (
+                classify_privacy(declared) == "none"
+                and declared not in {"shared", "fleet"}
+            )
+        )
+    ):
+        declared = "shared"
     key_levels = sensitivity_key_levels(document.top_level_sensitivity)
+    if "shared" in key_levels:
+        candidates: list[str] = []
+        if declared is not None:
+            candidates.append(declared)
+        candidates.append("shared")
+        declared = _strictest_privacy(candidates)
     if "unknown" in key_levels:
         tag_class = "unknown"
-    elif key_levels and tag_class == "none":
+    elif "local-private" in key_levels and tag_class == "none":
         tag_class = "local-private"
     return MemoryMeta(
         memory_id=document.id,
@@ -209,7 +308,9 @@ def _declared(value: Any) -> str | None:
     return value if isinstance(value, str) else _UNPARSABLE
 
 
-def join_lifecycle(meta: MemoryMeta, tags: Sequence[str], lifecycle: Lifecycle) -> MemoryMeta:
+def _legacy_join_lifecycle(
+    meta: MemoryMeta, tags: Sequence[str], lifecycle: Lifecycle
+) -> MemoryMeta:
     """``meta`` with the meta-index's lifecycle fields merged in (§3.8, §5.4).
 
     Only a document with a ``fleet_path`` tag is joined, and only when a
@@ -268,6 +369,8 @@ def join_lifecycle(meta: MemoryMeta, tags: Sequence[str], lifecycle: Lifecycle) 
         meta_valid_to=_temporal(item.get("valid_to")),
         lifecycle_join="ok",
     )
+
+join_lifecycle = _legacy_join_lifecycle
 
 
 def document_meta(document: MemoryDocument, lifecycle: Lifecycle | None = None) -> MemoryMeta:
@@ -400,7 +503,17 @@ class NotesSegmentResolver:
             frontmatter, _body, _offset = split_frontmatter(text)
         except NoteParseError:
             return None
-        return metadata_level(frontmatter, self.legacy_privacy_default)
+        try:
+            from memfw.core.catalog_admit import contract_privacy_band
+        except ImportError:
+            return metadata_level(frontmatter, self.legacy_privacy_default)
+        raw_tags = frontmatter.get("tags")
+        return contract_privacy_band(
+            frontmatter.get("privacy"),
+            raw_tags if isinstance(raw_tags, list) else (),
+            legacy_privacy=self.legacy_privacy_default,
+            sensitivity=frontmatter.get("sensitivity"),
+        )
 
     def _read(self, rel: str) -> tuple[str, str] | None:
         """``(level, content hash)`` of the note at ``rel`` when it may be shown.

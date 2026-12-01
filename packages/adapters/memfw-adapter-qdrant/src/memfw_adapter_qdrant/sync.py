@@ -41,11 +41,14 @@ idempotent. The returned counts carry no id or text.
 from __future__ import annotations
 
 import math
+import os
 import time
 import uuid
 from collections import deque
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
+from importlib import import_module
+from pathlib import Path
 from typing import Any
 
 from ._ports import SearchableAccountingError, verify_searchable_accounting
@@ -232,6 +235,80 @@ def check_max_seconds(value: Any) -> float:
     return float(value)
 
 
+def _projection_registration(
+    root: Path,
+    *,
+    fingerprint: str,
+    admitted: int,
+    skipped: dict[str, int],
+    validate: bool,
+) -> tuple[Path, dict[str, Any]] | None:
+    if not os.environ.get("MEMFW_CATALOG_DB"):
+        return None
+    registration = import_module("memfw_catalog.registration")
+    database = registration.configured_catalog_database()
+    if database is None:
+        return None
+    contract = import_module("memfw_catalog_contract")
+    files = [
+        (path.stem, path.read_bytes())
+        for path in sorted((root / "memories").glob("*.md"))
+        if path.is_file()
+    ]
+    counts: dict[str, Any] = {"admitted": admitted, "skipped": dict(skipped)}
+    authority_head = str(contract.authority_content_head(files, "unavailable"))
+    if validate:
+        registration.validate_projection_counts(
+            database,
+            kind_set=("memory", "event"),
+            counts=counts,
+            authority_head=authority_head,
+        )
+    return database, {
+        "name": "qdrant",
+        "kind_set": ("memory", "event"),
+        "authority_head": authority_head,
+        "embedder_fingerprint": fingerprint,
+        "counts": counts,
+        "status": "ok",
+    }
+
+
+def _accounted_outgoing(
+    root: Path,
+    clearance: frozenset[str],
+    skipped: dict[str, int],
+    include_change_events: bool,
+) -> tuple[list[Outgoing], dict[str, int]]:
+    """``outgoing`` plus its searchable-memory accounting (verified by the caller).
+
+    With change events excluded (the default) every sent item is a memory and
+    every considered event is counted in ``skipped["change_event"]``, so the
+    accounting follows from those two numbers and ``outgoing`` keeps its
+    three-argument call; the opt-in asks ``outgoing`` for the split.
+    """
+
+    if include_change_events:
+        accounting: dict[str, int] = {}
+        items = list(
+            outgoing(
+                root,
+                clearance,
+                skipped,
+                include_change_events=True,
+                accounting=accounting,
+            )
+        )
+        return items, accounting
+    items = list(outgoing(root, clearance, skipped))
+    events = skipped.get("change_event", 0)
+    return items, {
+        "memory_documents": len(items),
+        "change_event_documents": events,
+        "vault_documents_considered": len(items) + events,
+    }
+
+
 def sync(
     provider: QdrantProvider,
     *,
@@ -249,18 +326,11 @@ def sync(
     dimension = dimension_of(provider.embedder)
     fingerprint = provider.embedder_fingerprint() or fingerprint_of(provider.embedder)
     report = SyncReport()
-    accounting: dict[str, int] = {}
     # Decide what may stay and verify accounting before touching Qdrant or
     # embedding anything, so an accounting failure leaves the collection
     # untouched; then delete withdrawn points before anything is embedded/sent.
-    sendable = list(
-        outgoing(
-            provider.root,
-            settings.clearance,
-            report.skipped,
-            include_change_events=settings.include_change_events,
-            accounting=accounting,
-        )
+    sendable, accounting = _accounted_outgoing(
+        provider.root, settings.clearance, report.skipped, settings.include_change_events
     )
     try:
         verify_searchable_accounting(**accounting)
@@ -271,8 +341,33 @@ def sync(
     report.vault_documents_considered = accounting["vault_documents_considered"]
     report.created_collection = ensure_collection(client, settings.collection, dimension)
     existing = existing_points(client, settings.collection, provider.vault_key)
+    # Tombstoned memories are withheld here (after the accounting above, which
+    # counts what the vault holds) and their points deleted below, before
+    # anything is embedded or sent.
+    tombstoned = {
+        str(stone.ref)[4:].split("@v", 1)[0]
+        for stone in provider.tombstones
+        if str(stone.ref).startswith("mem:")
+    }
+    candidates = sendable
+    sendable = []
+    for item in candidates:
+        if item.memory_id in tombstoned:
+            report.skipped["tombstone"] = report.skipped.get("tombstone", 0) + 1
+        else:
+            sendable.append(item)
+    registration = _projection_registration(
+        provider.root,
+        fingerprint=fingerprint,
+        admitted=len(sendable),
+        skipped=report.skipped,
+        validate=True,
+    )
     keep = {point_id(provider.vault_key, item.memory_id) for item in sendable}
-    stale = sorted(set(existing) - keep)
+    tombstone_points = {point_id(provider.vault_key, memory_id) for memory_id in tombstoned}
+    # Tombstones are deleted even when the object remains in the vault. They are
+    # also excluded above, so no later failure or retry can add the point back.
+    stale = sorted((set(existing) - keep) | tombstone_points)
     for start in range(0, len(stale), UPSERT_BATCH * 4):
         chunk = stale[start : start + UPSERT_BATCH * 4]
         client.call(
@@ -327,6 +422,13 @@ def sync(
             continue
         in_a_row = 0
     report.remaining += sum(len(batch) for batch in queue)
+    if report.complete and registration is not None:
+        database, arguments = registration
+        arguments["counts"] = {
+            "admitted": report.upserted + report.unchanged,
+            "skipped": dict(report.skipped),
+        }
+        import_module("memfw_catalog.registration").record_projection(database, **arguments)
     return report
 
 

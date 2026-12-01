@@ -327,6 +327,7 @@ class Coordinator:
         timer: Callable[[], float] = time.monotonic,
         metrics_sink: Callable[[RecallMetrics], None] | None = None,
         inflight: InflightRegistry | None = None,
+        admission: Callable[[MemoryMeta | None, FilterPolicy, datetime], Verdict] | None = None,
     ) -> None:
         names: list[str] = []
         for provider in providers:
@@ -354,6 +355,7 @@ class Coordinator:
         self.clock = clock
         self.timer = timer
         self.metrics_sink = metrics_sink
+        self.admission = admission
         self.last_metrics: RecallMetrics | None = None
         registry = inflight if inflight is not None else InflightRegistry()
         self._lock = registry.lock
@@ -607,11 +609,12 @@ class Coordinator:
 
     # -- steps ---------------------------------------------------------
 
-    @staticmethod
-    def _verdict(resolution: Resolution, policy: FilterPolicy, now: datetime) -> Verdict:
+    def _verdict(self, resolution: Resolution, policy: FilterPolicy, now: datetime) -> Verdict:
         meta = resolution.meta
         if meta is not None and meta.memory_id != resolution.memory_id:
             return Verdict("id_mismatch")
+        if self.admission is not None:
+            return self.admission(meta, policy, now)
         return evaluate(meta, policy, now=now)
 
     def _recall(

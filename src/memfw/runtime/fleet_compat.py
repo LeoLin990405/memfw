@@ -766,14 +766,24 @@ def _compat_privacy_level(
         norm_tags = tags
     else:
         norm_tags = ()
-    return str(
-        effective_level(
-            mapped_privacy,
-            norm_tags,
-            present=present,
-            legacy=legacy,
-            sensitivity=sensitivity,
+    try:
+        from memfw.core.catalog_admit import contract_privacy_band
+    except ImportError:
+        return str(
+            effective_level(
+                mapped_privacy,
+                norm_tags,
+                present=present,
+                legacy=legacy,
+                sensitivity=sensitivity,
+            )
         )
+    return contract_privacy_band(
+        mapped_privacy,
+        norm_tags,
+        legacy_privacy=legacy,
+        sensitivity=sensitivity,
+        present=present,
     )
 
 

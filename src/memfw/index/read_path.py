@@ -83,21 +83,22 @@ def annotate(
 
 #: Bumped whenever the privacy rules here change; ``readonly.py`` refuses to
 #: load an older copy, so a partial deploy fails at startup instead of
-#: serving under the old rules. 2: the top-level ``sensitivity`` key.
-READ_PATH_VERSION = 2
+#: serving under the old rules. 4 makes a ``privacy:`` / ``sensitivity:`` tag
+#: class literal and trims the whole tag (catalog-v1 §4).
+READ_PATH_VERSION = 4
 
 PRIVACY_LEVELS = ("public", "shared", "local-private")
 _PRIVACY_RANK = {"public": 0, "shared": 1, "local-private": 2, "unknown": 3}
 LEGACY_PRIVACY_FALLBACK = "local-private"
 LEGACY_PRIVACY_KEY = "legacy_privacy_default"
 MALFORMED_CLEARANCE = frozenset({"public"})
-_TAG_NO_RESTRICTION = frozenset({"", "none", "null"})
-_TAG_SHARED = frozenset({"shared", "fleet"})
 
 
 def field_level(raw: Any) -> str:
     if isinstance(raw, str):
         value = raw.strip().lower()
+        if value == "fleet":
+            return "shared"
         if value in PRIVACY_LEVELS:
             return value
     return "unknown"
@@ -116,41 +117,81 @@ def legacy_default_from_config(config: Mapping[str, Any] | None) -> str:
 
 
 def tag_levels(tags: Iterable[Any]) -> list[str]:
+    """Same rule as ``memfw.ports.privacy.tag_levels`` (stdlib copy)."""
+
     levels: list[str] = []
     for tag in tags:
-        lowered = str(tag).lower()
+        text = str(tag).strip()
+        lowered = text.lower()
         if lowered.startswith("privacy:"):
-            value = lowered.split(":", 1)[1].strip()
-            if value in _TAG_NO_RESTRICTION:
-                continue
-            if value == "public":
+            value = text[len("privacy:") :]
+            if value == "public" or value in {"none", "null"}:
                 levels.append("public")
-            elif value in _TAG_SHARED:
+            elif value in {"shared", "fleet"}:
                 levels.append("shared")
             elif value == "local-private":
                 levels.append("local-private")
             else:
                 levels.append("unknown")
-        elif lowered.startswith("sensitivity:"):
-            value = lowered.split(":", 1)[1].strip()
-            levels.append("local-private" if value == "private" else "unknown")
+        elif (
+            len(text) >= len(_SENSITIVITY_PREFIX)
+            and text[: len(_SENSITIVITY_PREFIX)].lower() == _SENSITIVITY_PREFIX
+        ):
+            levels.append(_sensitivity_tag_level(text[len(_SENSITIVITY_PREFIX) :]))
     return levels
 
 
+_SENSITIVITY_PREFIX = "sensitivity:"
 SENSITIVITY_KEY = "sensitivity"
 
 
-def _sensitivity_item(value: Any) -> str:
-    if isinstance(value, str) and value.strip().lower() == "private":
+def _sensitivity_tag_level(class_text: str) -> str:
+    """Literal ``<class>`` of a ``sensitivity:`` tag (catalog-v1 §4)."""
+
+    if class_text == "public":
+        return "public"
+    if class_text in {"shared", "fleet"}:
+        return "shared"
+    if class_text == "local-private":
+        return "local-private"
+    if class_text == "private":
         return "local-private"
     return "unknown"
 
 
+def _sensitivity_absent(value: Any) -> bool:
+    """Empty, whitespace, YAML null, or ``none`` / ``null`` adds no level."""
+
+    if value is None:
+        return True
+    return isinstance(value, str) and value.strip().lower() in {"", "none", "null"}
+
+
+def _sensitivity_item(value: Any) -> str:
+    """Top-level ``sensitivity`` field: trim and case-fold.
+
+    ``private`` stays ``local-private`` (existing field mapping; §4 states that
+    alias for a ``sensitivity:`` tag only, so the field is not remapped).
+    """
+
+    if isinstance(value, str):
+        folded = value.strip().lower()
+        if folded == "public":
+            return "public"
+        if folded in {"shared", "fleet"}:
+            return "shared"
+        if folded == "local-private":
+            return "local-private"
+        if folded == "private":
+            return "local-private"
+    return "unknown"
+
+
 def sensitivity_key_levels(raw: Any) -> list[str]:
-    if raw is None or (isinstance(raw, (str, list, dict)) and len(raw) == 0):
+    if _sensitivity_absent(raw) or (isinstance(raw, (list, dict)) and len(raw) == 0):
         return []
     if isinstance(raw, list):
-        return [_sensitivity_item(item) for item in raw]
+        return [_sensitivity_item(item) for item in raw if not _sensitivity_absent(item)]
     return [_sensitivity_item(raw)]
 
 

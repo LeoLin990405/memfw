@@ -41,7 +41,15 @@ import yaml  # noqa: F401
 
 from memfw.mcp.fleet_schema import compat_tools
 from memfw.mcp.protocol import ProtocolMixin, _flag, _rpc_error, client_endpoint_fields
-from memfw.mcp.schema import INSTRUCTIONS, PROTOCOL, SEARCH_POLICIES, SERVER_INFO, TOOLS
+from memfw.mcp.schema import (
+    CARD_READ_TOOL,
+    INSTRUCTIONS,
+    MEMORY_CITED_BY_TOOL,
+    PROTOCOL,
+    SEARCH_POLICIES,
+    SERVER_INFO,
+    TOOLS,
+)
 from memfw.mcp.tools_attachments import ATTACHMENT_TOOLS, AttachmentTools
 from memfw.mcp.tools_context import ContextTools
 from memfw.mcp.tools_conversations import ConversationTools, conversation_search_options
@@ -154,6 +162,10 @@ class Gateway(
         listed: list[dict[str, Any]] = super().tools()
         if self.attachment_tools_enabled():
             listed = [*listed, *ATTACHMENT_TOOLS]
+        if os.environ.get("MEMFW_KNOWLEDGE_LINKS") == "1":
+            listed = [*listed, MEMORY_CITED_BY_TOOL]
+        if os.environ.get("MEMFW_KNOWLEDGE_CARDS") == "1":
+            listed = [*listed, CARD_READ_TOOL]
         if self.fleet_compat_enabled():
             return compat_tools(listed)
         return listed
@@ -170,6 +182,12 @@ class Gateway(
 
     def handlers(self) -> dict[str, Callable[[dict[str, Any]], Any]]:
         table = self._handlers()
+        if os.environ.get("MEMFW_KNOWLEDGE_LINKS") == "1":
+            table["memory_cited_by"] = lambda args: self.memory_cited_by(
+                str(args.get("kh_ref") or ""), int(args.get("limit") or 20)
+            )
+        if os.environ.get("MEMFW_KNOWLEDGE_CARDS") == "1":
+            table["card_read"] = lambda args: self.card_read(str(args.get("card_id") or ""))
         if self.usage_enabled():
             table["memory_used"] = lambda args: self.memory_used(
                 args.get("ids"), args.get("session_ref")

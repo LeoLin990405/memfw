@@ -59,11 +59,13 @@ import hashlib
 import math
 import os
 import re
+import sqlite3
 import threading
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
+from importlib import import_module
 from pathlib import Path
 from typing import Any, Final
 from urllib.parse import urlsplit
@@ -111,6 +113,7 @@ KNOWN: Final = frozenset(
     {
         "vault",
         "embedder",
+        "tombstones",
         "url",
         "collection",
         "api_key_env",
@@ -291,16 +294,121 @@ def _collection_vector_size(info: Any) -> int | None:
     return size if isinstance(size, int) and not isinstance(size, bool) else None
 
 
+TOMBSTONE_REASONS: Final = frozenset({"deleted", "forgotten", "private", "retired"})
+
+
+def _checked_tombstones(values: Iterable[Any] | None) -> tuple[Any, ...]:
+    if values is None:
+        return ()
+    items = tuple(values)
+    if not items:
+        return ()
+    Tombstone = import_module("memfw_catalog_contract").Tombstone
+    checked = []
+    for value in items:
+        try:
+            stone = value if isinstance(value, Tombstone) else Tombstone(**dict(value))
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"invalid tombstone: {exc}") from exc
+        if stone.reason not in TOMBSTONE_REASONS:
+            allowed = ", ".join(sorted(TOMBSTONE_REASONS))
+            raise ValueError(f"tombstone reason must be one of: {allowed}")
+        if not str(stone.ref).startswith("mem:"):
+            raise ValueError("tombstone ref must be a memory ref")
+        checked.append(stone)
+    return tuple(checked)
+
+
+def _read_catalog_tombstones() -> tuple[dict[str, Any], ...]:
+    """Read every active tombstone without creating or modifying the catalogue."""
+
+    database = os.environ.get("MEMFW_CATALOG_DB")
+    if not database:
+        return ()
+    path = Path(database).expanduser().absolute()
+    if path.is_symlink():
+        raise ValueError("cannot read catalog tombstones: database is a symlink")
+    try:
+        connection = sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True)
+        try:
+            rows = connection.execute(
+                "SELECT ref, reason, time FROM tombstones ORDER BY ref, time, reason"
+            ).fetchall()
+        finally:
+            connection.close()
+    except (OSError, sqlite3.Error) as exc:
+        raise ValueError("cannot read catalog tombstones") from exc
+    return tuple({"ref": ref, "reason": reason, "time": stamp} for ref, reason, stamp in rows)
+
+
+def _factory_tombstones(settings: Mapping[str, Any]) -> Iterable[Any] | None:
+    configured = settings.get("tombstones")
+    if (
+        not os.environ.get("MEMFW_CATALOG_DB")
+        or os.environ.get("MEMFW_CATALOG_ADMIT_QDRANT") != "1"
+    ):
+        return configured
+    catalog = _read_catalog_tombstones()
+    if configured is None:
+        return catalog
+    return (*tuple(configured), *catalog)
+
+
+@dataclass(frozen=True)
+class _CatalogAdmission:
+    """One search's contract, latest active tombstones and recall profile."""
+
+    contract: Any
+    tombstones: Mapping[str, Any]
+    profile: Any
+
+
+def _catalog_tombstones(contract: Any) -> dict[str, Any]:
+    """Load the newest active marker per ref without creating or writing the catalog."""
+
+    latest: dict[str, Any] = {}
+    for values in _read_catalog_tombstones():
+        marker = contract.Tombstone(**values)
+        key = str(marker.ref)
+        previous = latest.get(key)
+        if previous is None or marker.time >= previous.time:
+            latest[key] = marker
+    return latest
+
+
+def _catalog_admission(tenant: str) -> _CatalogAdmission:
+    """Build the opt-in admission view; the legacy path never imports the contract."""
+
+    contract = import_module("memfw_catalog_contract")
+    profile = contract.AdmissionProfile(
+        name="compat",
+        tenant=tenant,
+        clearance=frozenset({"none"}),
+        check_privacy=False,
+        check_status=False,
+        drop_archived=False,
+        temporal_mode="index",
+    )
+    return _CatalogAdmission(contract, _catalog_tombstones(contract), profile)
+
+
 class QdrantProvider:
     """Semantic recall from Qdrant over the memories ``sync`` wrote there."""
 
     lexical = False
 
-    def __init__(self, settings: Settings, *, embedder: Any = None) -> None:
+    def __init__(
+        self,
+        settings: Settings,
+        *,
+        embedder: Any = None,
+        tombstones: Iterable[Any] | None = None,
+    ) -> None:
         self.settings = settings
         self.name = settings.name
         self.root = settings.vault
         self.embedder = embedder
+        self.tombstones = _checked_tombstones(tombstones)
         self.vault_key = points_key(self.root, settings.vault_id)
         key = os.environ.get(settings.api_key_env) if settings.api_key_env else None
         self.client = QdrantClient(
@@ -464,6 +572,23 @@ class QdrantProvider:
         ):
             self.invalidate_availability_cache()
             raise _unavailable("embedder_mismatch")
+        catalog: _CatalogAdmission | None = None
+        if os.environ.get("MEMFW_CATALOG_ADMIT_QDRANT") == "1" and os.environ.get(
+            "MEMFW_CATALOG_DB"
+        ):
+            try:
+                catalog = _catalog_admission(tenant)
+            except (
+                ImportError,
+                OSError,
+                RuntimeError,
+                TypeError,
+                ValueError,
+                UnicodeError,
+                OverflowError,
+                sqlite3.Error,
+            ):
+                raise ProviderUnavailable("catalog_admission_unavailable") from None
         started = time.monotonic()
         try:
             if isinstance(self.embedder, EnvEmbedder):
@@ -549,6 +674,20 @@ class QdrantProvider:
                 continue  # never trust the service with isolation
             if not isinstance(score, (int, float)) or not math.isfinite(score):
                 continue
+            if catalog is not None:
+                try:
+                    obj = catalog.contract.ObjectRecord(
+                        ref=f"mem:{memory_id}",
+                        kind="memory",
+                        tenant=tenant,
+                        privacy="none",
+                        tombstone=catalog.tombstones.get(f"mem:{memory_id}"),
+                    )
+                    verdict = catalog.contract.admit(obj, catalog.profile)
+                except (TypeError, ValueError, UnicodeError, OverflowError):
+                    continue
+                if not verdict.kept:
+                    continue
             seen.add(memory_id)
             out.append(
                 Candidate(
@@ -577,6 +716,7 @@ def factory(settings: Mapping[str, Any] | None = None) -> QdrantProvider:
     values = dict(settings or {})
     embedder = values.get("embedder")
     checked = Settings.from_mapping(values)
+    tombstones = _factory_tombstones(values)
     if embedder is None:
         raw_version = values.get("embedder_version")
         embedder = embedder_from_env(
@@ -584,7 +724,11 @@ def factory(settings: Mapping[str, Any] | None = None) -> QdrantProvider:
             batch_size=checked.embedding_batch_size,
             model_version=None if raw_version is None else checked.embedder_version,
         )
-    return QdrantProvider(checked, embedder=embedder)
+    return QdrantProvider(
+        checked,
+        embedder=embedder,
+        tombstones=tombstones,
+    )
 
 
 SPEC = AdapterSpec(

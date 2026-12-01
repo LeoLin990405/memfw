@@ -16,6 +16,11 @@ from typing import Any
 import yaml
 
 from ..core.errors import IntegrityError
+from ..ports.write_gate import (
+    WriteGateHook,
+    enforce_outcome_allowed,
+    resolve_default_write_gate_hook,
+)
 from .model import DraftDocument, candidate_filename
 
 CANDIDATE_DIR = Path("_candidates") / "experience"
@@ -61,6 +66,7 @@ def stage_candidate(
     draft: DraftDocument,
     *,
     now: datetime | None = None,
+    write_gate_hook: WriteGateHook | None = None,
 ) -> Path:
     """Write one candidate file; return its path relative to ``root``.
 
@@ -69,6 +75,34 @@ def stage_candidate(
     """
 
     base = Path(root).expanduser()
+    effective_hook = (
+        write_gate_hook if write_gate_hook is not None else resolve_default_write_gate_hook(base)
+    )
+    if effective_hook is not None and effective_hook.mode != "off":
+        exp_obj = draft.values.get("experience")
+        exp_payload = (
+            exp_obj.model_dump(mode="json")
+            if exp_obj is not None and hasattr(exp_obj, "model_dump")
+            else None
+        )
+        outcome = effective_hook.check_write(
+            base,
+            entry_path="propose",
+            content=draft.body,
+            title=draft.title,
+            memory_type=str(draft.values.get("type") or "experience-point"),
+            epistemic="experience",
+            causal="none",
+            tags=[str(item) for item in draft.values.get("tags") or ()],
+            evidence=[str(item) for item in draft.values.get("evidence") or ()],
+            experience=exp_payload,
+            stage_on_quarantine=(effective_hook.mode == "enforce"),
+        )
+        enforce_outcome_allowed(outcome)
+        if outcome.quarantined:
+            if outcome.staged_path is not None:
+                return Path(outcome.staged_path)
+            raise IntegrityError("experience draft quarantined without staged_path")
     directory = base / CANDIDATE_DIR
     directory.mkdir(parents=True, exist_ok=True)
     if directory.is_symlink():
@@ -135,10 +169,34 @@ def stage_invalidation(
     reason: str,
     experience: Any,
     now: datetime | None = None,
+    write_gate_hook: WriteGateHook | None = None,
 ) -> Path:
     """Write one invalidation proposal and return its path relative to ``root``."""
 
     base = Path(root).expanduser()
+    effective_hook = (
+        write_gate_hook if write_gate_hook is not None else resolve_default_write_gate_hook(base)
+    )
+    if effective_hook is not None and effective_hook.mode != "off":
+        exp_payload = (
+            experience.model_dump(mode="json") if hasattr(experience, "model_dump") else None
+        )
+        outcome = effective_hook.check_write(
+            base,
+            entry_path="propose",
+            content=reason,
+            title=title,
+            memory_type="experience-invalidation",
+            epistemic="experience",
+            causal="none",
+            extra={"experience_record": exp_payload} if exp_payload is not None else None,
+            stage_on_quarantine=(effective_hook.mode == "enforce"),
+        )
+        enforce_outcome_allowed(outcome)
+        if outcome.quarantined:
+            if outcome.staged_path is not None:
+                return Path(outcome.staged_path)
+            raise IntegrityError("experience invalidation quarantined without staged_path")
     directory = base / CANDIDATE_DIR
     directory.mkdir(parents=True, exist_ok=True)
     if directory.is_symlink():

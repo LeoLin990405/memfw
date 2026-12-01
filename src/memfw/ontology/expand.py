@@ -89,7 +89,7 @@ def matching_memories(
     return hits, ambiguities
 
 
-def temporally_visible(
+def _legacy_temporally_visible(
     meta: dict[str, Any],
     *,
     include_history: bool,
@@ -116,6 +116,9 @@ def temporally_visible(
     if end is not None and end <= point:
         return False
     return True
+
+
+temporally_visible = _legacy_temporally_visible
 
 
 def fuse_rows(

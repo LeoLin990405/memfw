@@ -81,7 +81,9 @@ do not contain `memfw/__init__.py`, so this does not affect them.
   `memfw.ports.PORT_VERSIONS`) of every port it ships or builds on. An adapter checked
   against a port's version stays compatible while that number is unchanged.
   `tests/test_port_versions.py` checks this table against `PORT_VERSIONS` and the package
-  metadata; update both together.
+  metadata; update both together. The standalone catalog packages do not implement or
+  consume a `memfw.ports` protocol. Their package versions and direct package dependency
+  boundary are listed separately below and checked against metadata by the same test.
 
 <!-- port-versions:start -->
 | Package | Version | Port | PORT_VERSION |
@@ -129,6 +131,15 @@ scores come from the caller's own checker).
 |---|---|---|---|
 | `memfw-wiki-gate` | 0.1.0 | 0.4.0 | `memfw.ports.wiki` formats, `Citation`, privacy levels |
 <!-- ports-api-pins:end -->
+
+Standalone catalog packages (these are not ports API consumers):
+
+<!-- catalog-packages:start -->
+| Package | Version | Direct dependencies |
+|---|---|---|
+| `memfw-catalog` | 0.1.0 | `memfw-catalog-contract==0.1.0` |
+| `memfw-catalog-contract` | 0.1.0 | none |
+<!-- catalog-packages:end -->
 
 - **Wheels only.** `uv build --wheel --package memfw-ports` (and `memfw-recall`). An sdist is
   not supported because the sources live outside the package directory. Editable installs of

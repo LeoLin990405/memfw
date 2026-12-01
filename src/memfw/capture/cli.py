@@ -14,6 +14,7 @@ from pydantic import BaseModel, ConfigDict, ValidationError
 from ..core import invocation
 from ..core.models import CaptureState
 from ..core.repository import Repository
+from ..meta import MetaWriteGateHook
 from . import CaptureEvent, CaptureSession, TimedSignal
 
 app = typer.Typer(help="Replay capture state streams.")
@@ -153,9 +154,11 @@ def simulate(
         repository: Repository | None = None
         config_repository = Repository(vault) if vault is not None else None
         capture_config = _capture_config(config_repository)
+        gate_hook: MetaWriteGateHook | None = None
         if not dry_run:
             if config_repository is None:
                 raise ValueError("--vault is required unless --dry-run is set")
+            gate_hook = MetaWriteGateHook(config_repository.root)
             # Reuse the root CLI's injected seed when present. Otherwise derive event
             # IDs from the stream and current event count so replay is still stable.
             if invocation.injected_id_seed() is not None:
@@ -189,6 +192,7 @@ def simulate(
             standby_seconds=capture_config["standby_seconds"],
             dormant_seconds=capture_config["dormant_seconds"],
             ring_seconds=capture_config["ring_seconds"],
+            write_gate_hook=gate_hook,
         )
         for signal in signals:
             session.feed(signal)

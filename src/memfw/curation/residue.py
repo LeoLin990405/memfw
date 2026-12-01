@@ -52,6 +52,7 @@ candidates under ``<vault>/_candidates/forget/``; it never applies one.
 from __future__ import annotations
 
 import hashlib
+import json
 import re
 import shutil
 import sqlite3
@@ -86,6 +87,10 @@ REMEDIES: Final = {
     "corroboration_legacy": "delete corroboration.sqlite3 at the vault root (no longer used)",
     "usage": "reset the usage projection (it holds signals only)",
     "entities": "rebuild the entity projection",
+    "catalog": "memfw catalog build",
+    "bm25s": "rebuild the bm25s projection",
+    "qdrant": "run the Qdrant tombstone sync",
+    "qmd": "rebuild the QMD projection",
     "vault": "memfw fsck",
 }
 
@@ -255,6 +260,79 @@ def memory_state(repository: Repository, memory_id: str) -> str:
     return "deleted" if deleted else "absent"
 
 
+def _catalog_check(path: Path, memory_id: str, gone: bool) -> StoreCheck:
+    check = StoreCheck(store="catalog", present=path.is_file())
+    if not check.present:
+        return check
+    ref = f"mem:{memory_id}"
+
+    def read(connection: sqlite3.Connection) -> dict[str, int]:
+        objects = _tables(connection)
+        rows = {"objects": 0, "links": 0, "tombstones": 0}
+        if "objects" in objects:
+            rows["objects"] = int(
+                connection.execute(
+                    "SELECT COUNT(*) FROM objects WHERE ref = ?", (ref,)
+                ).fetchone()[0]
+            )
+        if "links" in objects:
+            rows["links"] = int(
+                connection.execute(
+                    "SELECT COUNT(*) FROM links WHERE src = ? OR dst = ?", (ref, ref)
+                ).fetchone()[0]
+            )
+        if "tombstones" in objects:
+            rows["tombstones"] = int(
+                connection.execute(
+                    "SELECT COUNT(*) FROM tombstones WHERE ref = ?", (ref,)
+                ).fetchone()[0]
+            )
+        return rows
+
+    try:
+        check.rows = _read_stable(path, read)
+    except (sqlite3.Error, OSError):
+        check.error = "unreadable"
+    if check.error is None and gone:
+        # A tombstone records the withdrawal event; it does not prove that the
+        # exported object or its links were removed from the catalogue.
+        check.residue = any(check.rows.get(name, 0) for name in ("objects", "links"))
+    return check
+
+
+def _json_check(path: Path, memory_id: str, store: str, gone: bool) -> StoreCheck:
+    check = StoreCheck(store=store, present=path.is_file())
+    if not check.present:
+        return check
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        check.error = "unreadable"
+        return check
+
+    found = 0
+
+    def visit(value: object) -> None:
+        nonlocal found
+        if isinstance(value, str) and value in {memory_id, f"mem:{memory_id}"}:
+            found += 1
+        elif isinstance(value, dict):
+            for key, child in value.items():
+                if key in {"memory_id", "id", "ref"} and child in {memory_id, f"mem:{memory_id}"}:
+                    found += 1
+                else:
+                    visit(child)
+        elif isinstance(value, list):
+            for child in value:
+                visit(child)
+
+    visit(payload)
+    check.rows = {"memory_id": found}
+    if gone:
+        check.residue = found > 0
+    return check
+
+
 def projection_residue(
     root: Path | str,
     memory_id: str,
@@ -262,6 +340,10 @@ def projection_residue(
     related_db: Path | str | None = None,
     entities_db: Path | str | None = None,
     home: Path | None = None,
+    catalog_db: Path | str | None = None,
+    bm25s_manifest: Path | str | None = None,
+    qdrant_manifest: Path | str | None = None,
+    qmd_manifest: Path | str | None = None,
 ) -> dict[str, Any]:
     """The residue report for ``memory_id`` (read-only; see the module docstring).
 
@@ -357,6 +439,18 @@ def projection_residue(
             elif state == "closed":
                 entities.retained = any(entities.rows.values())
         checks.append(entities)
+
+    if catalog_db is not None:
+        checks.append(_catalog_check(Path(catalog_db), memory_id, gone)
+        )
+    for store, manifest in (
+        ("bm25s", bm25s_manifest),
+        ("qdrant", qdrant_manifest),
+        ("qmd", qmd_manifest),
+    ):
+        if manifest is not None:
+            checks.append(_json_check(Path(manifest), memory_id, store, gone)
+            )
 
     vault = StoreCheck(store="vault", present=True)
     history = repository.history_dir / memory_id

@@ -417,3 +417,30 @@ build share the same embedder/fingerprint. The current QMD coverage uses the
 local memfw notes index; remote-only QMD hits are not included until they have a
 local vector projection. Semantic scores remain a separate method
 and never replace explicit links.
+
+
+## Optional IDE rules sync and secret rulesets
+
+- **IDE rules sync (`memfw.meta.rulesync_bridge`):** compiles `memfw-meta-rule/1`
+  rules into a temporary `.rulesync/rules/*.md` + `rulesync.jsonc` workspace for
+  comparison against `rulesync` (v43.11.0 spec). `rulesync` is invoked only as
+  an external, user-installed CLI binary (package downloaders such as `npx` are
+  refused and network/update checks are disabled) and is **not bundled or
+  redistributed with `memfw`**.
+- **Secret rulesets (`memfw.history.gitleaks_engine` and `memfw.history.second_pass_scan`):**
+  `src/memfw/history/gitleaks_engine.py` evaluates the normalized gitleaks
+  v8.30.1 default ruleset (`src/memfw/history/gitleaks_v8_30_1.json`, 222 rules)
+  in pure Python with zero external `gitleaks` calls and a fail-closed per-call
+  timeout budget (`GitleaksTimeoutError`). Upstream MIT attribution and full
+  license text are in `NOTICE` and `licenses/gitleaks-LICENSE` (included in
+  wheels at `memfw/licenses/gitleaks-LICENSE`). Intentional security divergence
+  from upstream v8.30.1: the global allowlist regex is grouped as
+  `(?i)\A(?:true|false|null)\Z` (upstream `(?i)^true|false|null$` matches any
+  token containing substring `false`), and nested lazy prefix quantifiers are
+  flattened + keyword-windowed at load time to eliminate backtracking CPU DoS.
+  Callers scanning conversation text or candidate payloads must omit `path`
+  (`path=None`), because `path` allowlists (`*.png`, `node_modules/`, etc.) are
+  for trusted repository paths only. Optional second-pass line scanning via
+  `detect-secrets` whitelists recognized detector types (unknown names map to
+  `unknown_detector`), fails closed when unavailable, and is not bundled with
+  `memfw`.

@@ -1,0 +1,110 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://memfw.local/schemas/vault_note_frontmatter.schema.json",
+  "title": "Vault Note Frontmatter",
+  "description": "YAML frontmatter contract for Obsidian IDE and fleet-memory vault Markdown notes.",
+  "type": "object",
+  "additionalProperties": true,
+  "required": [
+    "id",
+    "title"
+  ],
+  "$defs": {
+    "nonEmptyString": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "\\S"
+    },
+    "nullableIsoTemporal": {
+      "anyOf": [
+        {
+          "type": "null"
+        },
+        {
+          "type": "string",
+          "format": "date",
+          "pattern": "^\\d{4}-\\d{2}-\\d{2}$"
+        },
+        {
+          "type": "string",
+          "format": "date-time",
+          "pattern": "^\\d{4}-\\d{2}-\\d{2}[Tt ]\\d{2}:\\d{2}:\\d{2}(?:\\.\\d+)?(?:[Zz]|[+-]\\d{2}:\\d{2})$"
+        }
+      ]
+    }
+  },
+  "properties": {
+    "id": {
+      "$ref": "#/$defs/nonEmptyString"
+    },
+    "title": {
+      "$ref": "#/$defs/nonEmptyString"
+    },
+    "privacy": {
+      "anyOf": [
+        {
+          "type": "null"
+        },
+        {
+          "type": "string",
+          "enum": [
+            "public",
+            "shared",
+            "local-private"
+          ]
+        },
+        {
+          "type": "string",
+          "pattern": "^(?:[pP][uU][bB][lL][iI][cC]|[sS][hH][aA][rR][eE][dD]|[lL][oO][cC][aA][lL]-[pP][rR][iI][vV][aA][tT][eE])$"
+        }
+      ]
+    },
+    "epistemic": {
+      "anyOf": [
+        {
+          "type": "null"
+        },
+        {
+          "type": "string",
+          "enum": [
+            "experience",
+            "fact",
+            "judgment",
+            "inference"
+          ]
+        }
+      ]
+    },
+    "causal": {
+      "anyOf": [
+        {
+          "type": "null"
+        },
+        {
+          "type": "string",
+          "enum": [
+            "none",
+            "association",
+            "hypothesis",
+            "verified"
+          ]
+        }
+      ]
+    },
+    "created_at": {
+      "$ref": "#/$defs/nullableIsoTemporal"
+    },
+    "updated_at": {
+      "$ref": "#/$defs/nullableIsoTemporal"
+    },
+    "valid_from": {
+      "$ref": "#/$defs/nullableIsoTemporal"
+    },
+    "valid_to": {
+      "$ref": "#/$defs/nullableIsoTemporal"
+    },
+    "expires": {
+      "$ref": "#/$defs/nullableIsoTemporal"
+    }
+  }
+}

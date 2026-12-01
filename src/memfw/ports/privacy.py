@@ -10,19 +10,20 @@ The level a reader acts on is the strictest of:
   ``legacy_default`` (``local-private`` unless the vault sets
   ``legacy_privacy_default``); a present but unrecognised value is
   ``unknown``;
-* every ``privacy:<value>`` tag: ``public`` → public, ``shared`` and
-  ``fleet`` → shared, ``local-private`` → local-private, the recall "no
-  restriction" spellings (``none``, ``null``, empty) add nothing, anything
-  else → unknown;
-* every ``sensitivity:<value>`` tag, read like
-  ``memfw.projection.tag_privacy_class``: ``private`` → local-private, any
-  other value → unknown;
-* a top-level ``sensitivity`` key (a hand edit, kept on rewrite), read
-  like the fail-closed reference reader (``memfw.ports.reference._vault``):
-  no value, ``null``, ``""`` or an empty list adds nothing; ``private`` (any
-  case, surrounding space ignored) → local-private; any other value,
-  including a non-string one, → unknown. A list adds one level per item, and
-  there an item that is not ``private`` (``null`` included) is unknown.
+* every ``privacy:<value>`` and ``sensitivity:<value>`` tag (catalog-v1 §4):
+  the whole tag is trimmed, the prefix is case-insensitive, and the class
+  is literal. ``public`` / ``none`` / ``null`` → public; ``shared`` /
+  ``fleet`` → shared; ``local-private`` → local-private; a
+  ``sensitivity:private`` class → local-private. An empty class, a
+  case-variant, or a space after the colon is ``unknown``.
+* a top-level ``sensitivity`` key (a hand edit, kept on rewrite): no value,
+  YAML ``null``, ``""``, whitespace only, or the string ``none`` / ``null``
+  (trimmed, case-insensitive) adds nothing (catalog-v1 §4, empty sensitivity
+  field). A present string is otherwise trimmed and case-folded: ``public``
+  → public, ``shared`` and ``fleet`` → shared, ``local-private`` →
+  local-private, ``private`` → local-private (kept; §4 states that alias for
+  a tag only). Any other value, including a non-string, → unknown. A list
+  adds one level per item and skips absent items.
 
 Tags can only make a memory stricter, never looser. A clearance is the set of
 levels an exit may return. ``None`` means the exit has no clearance configured
@@ -56,10 +57,6 @@ REMOTE_CLEARANCE: Final[frozenset[str]] = frozenset({"public", "shared"})
 #: can never widen access.
 MALFORMED_CLEARANCE: Final[frozenset[str]] = frozenset({"public"})
 
-_TAG_NO_RESTRICTION: Final[frozenset[str]] = frozenset({"", "none", "null"})
-_TAG_SHARED: Final[frozenset[str]] = frozenset({"shared", "fleet"})
-
-
 #: Top-level front matter key read like a ``sensitivity:<value>`` tag.
 SENSITIVITY_KEY: Final[str] = "sensitivity"
 
@@ -86,7 +83,7 @@ def imported_value(raw: Any) -> str | None:
     return LEGACY_PRIVACY_FALLBACK if level == "unknown" else level
 
 
-def privacy_value(raw: Any) -> str | None:
+def _legacy_privacy_value(raw: Any) -> str | None:
     """A write-side ``privacy`` value in canonical form, or ``None`` when absent.
 
     Accepts the three levels in any case and surrounding space. Raises
@@ -102,11 +99,16 @@ def privacy_value(raw: Any) -> str | None:
     raise ValueError("privacy must be one of: " + ", ".join(PRIVACY_LEVELS))
 
 
+privacy_value = _legacy_privacy_value
+
+
 def field_level(raw: Any) -> PrivacyLevel:
     """Level of a present ``privacy`` field value. Unrecognised is ``unknown``."""
 
     if isinstance(raw, str):
         value = raw.strip().lower()
+        if value == "fleet":
+            return "shared"
         if value in PRIVACY_LEVELS:
             return value  # type: ignore[return-value]
     return "unknown"
@@ -129,47 +131,87 @@ def legacy_default_from_config(config: Mapping[str, Any] | None) -> str:
 
 
 def tag_levels(tags: Iterable[Any]) -> list[PrivacyLevel]:
-    """Levels the ``privacy:*`` and ``sensitivity:*`` tags impose (any case)."""
+    """Levels the ``privacy:*`` and ``sensitivity:*`` tags impose.
+
+    The whole tag is trimmed and the prefix is case-insensitive. The class
+    after the colon is literal (catalog-v1 §4): not trimmed and not
+    case-folded. An empty class is ``unknown``.
+    """
 
     levels: list[PrivacyLevel] = []
     for tag in tags:
-        text = str(tag)
+        text = str(tag).strip()
         lowered = text.lower()
         if lowered.startswith("privacy:"):
-            value = lowered.split(":", 1)[1].strip()
-            if value in _TAG_NO_RESTRICTION:
-                continue
-            if value == "public":
+            value = text[len("privacy:") :]
+            if value == "public" or value in {"none", "null"}:
                 levels.append("public")
-            elif value in _TAG_SHARED:
+            elif value in {"shared", "fleet"}:
                 levels.append("shared")
             elif value == "local-private":
                 levels.append("local-private")
             else:
                 levels.append("unknown")
-        elif lowered.startswith("sensitivity:"):
-            value = lowered.split(":", 1)[1].strip()
-            levels.append("local-private" if value == "private" else "unknown")
+        elif (
+            len(text) >= len(_SENSITIVITY_PREFIX)
+            and text[: len(_SENSITIVITY_PREFIX)].lower() == _SENSITIVITY_PREFIX
+        ):
+            levels.append(_sensitivity_tag_level(text[len(_SENSITIVITY_PREFIX) :]))
     return levels
 
 
-def _sensitivity_item(value: Any) -> PrivacyLevel:
-    if isinstance(value, str) and value.strip().lower() == "private":
+_SENSITIVITY_PREFIX = "sensitivity:"
+
+
+def _sensitivity_tag_level(class_text: str) -> PrivacyLevel:
+    """Literal ``<class>`` of a ``sensitivity:`` tag (catalog-v1 §4)."""
+
+    if class_text == "public":
+        return "public"
+    if class_text in {"shared", "fleet"}:
+        return "shared"
+    if class_text == "local-private":
         return "local-private"
+    if class_text == "private":
+        return "local-private"
+    return "unknown"
+
+
+def _sensitivity_absent(value: Any) -> bool:
+    """True when a sensitivity field value is defined to add no level."""
+
+    if value is None:
+        return True
+    return isinstance(value, str) and value.strip().lower() in {"", "none", "null"}
+
+
+def _sensitivity_item(value: Any) -> PrivacyLevel:
+    """Top-level ``sensitivity`` field: trim and case-fold. See the module docstring."""
+
+    if isinstance(value, str):
+        folded = value.strip().lower()
+        if folded == "public":
+            return "public"
+        if folded in {"shared", "fleet"}:
+            return "shared"
+        if folded == "local-private":
+            return "local-private"
+        if folded == "private":
+            return "local-private"
     return "unknown"
 
 
 def sensitivity_key_levels(raw: Any) -> list[PrivacyLevel]:
     """Levels a top-level ``sensitivity`` key imposes (see the module docstring).
 
-    ``raw`` is the parsed YAML value; ``None`` (absent, no value or ``null``),
-    ``""`` and an empty list or mapping impose nothing.
+    ``raw`` is the parsed YAML value. Absent, YAML null, ``""``, whitespace,
+    ``none`` / ``null``, and an empty list or mapping impose nothing (catalog-v1 §4).
     """
 
-    if raw is None or (isinstance(raw, (str, list, dict)) and len(raw) == 0):
+    if _sensitivity_absent(raw) or (isinstance(raw, (list, dict)) and len(raw) == 0):
         return []
     if isinstance(raw, list):
-        return [_sensitivity_item(item) for item in raw]
+        return [_sensitivity_item(item) for item in raw if not _sensitivity_absent(item)]
     return [_sensitivity_item(raw)]
 
 

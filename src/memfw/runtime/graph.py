@@ -134,13 +134,21 @@ class _LiveCheck:
             return False
         if self.allowed_sources and document.source not in self.allowed_sources:
             return False
-        level = effective_level(
-            document.privacy,
-            document.tags,
-            legacy=self.legacy,
-            sensitivity=document.top_level_sensitivity,
+        try:
+            from memfw.core.catalog_admit import admit_document_privacy
+        except ImportError:
+            level = effective_level(
+                document.privacy,
+                document.tags,
+                legacy=self.legacy,
+                sensitivity=document.top_level_sensitivity,
+            )
+            return admits(self.clearance, level)
+        return admit_document_privacy(
+            document,
+            clearance=self.clearance,
+            legacy_privacy=self.legacy,
         )
-        return admits(self.clearance, level)
 
     def named(self, node: str) -> bool:
         """Whether a memory the caller may see still names ``node`` in ``about``/``applies_to``.
@@ -342,9 +350,63 @@ def _match(
     }
 
 
+def memory_cited_by(
+    repository: Repository,
+    kh_ref: str,
+    *,
+    tenant: str = "",
+    clearance: Iterable[str] | None = None,
+    allowed_sources: Iterable[str] = (),
+    limit: int = DEFAULT_LIMIT,
+    store: ProjectionStore | None = None,
+) -> dict[str, Any]:
+    """Return visible memories citing exactly ``kh_ref`` through K4 ``<cites``.
+
+    The ref is canonicalised before the existing graph match. A document-only
+    ``kh:path`` does not aggregate citations to ``kh:path#heading`` sections.
+    This reads the existing projection only: it never rebuilds it or writes an
+    event. The K4 live-vault checks apply tenant, clearance and source filters.
+    """
+
+    from memfw.ports.refs import canonical_ref, normalize_object_ref
+
+    if not isinstance(kh_ref, str) or not kh_ref.strip():
+        raise GraphError("kh_ref is empty")
+    text = kh_ref.strip()
+    # catalog-v1 §2: the legacy note:<path>[#heading] spelling becomes kh:; a
+    # note:<path>#<heading>#<part> chunk ref stays note: and is refused below.
+    canonical = normalize_object_ref(text) if text.startswith("note:") else canonical_ref(text)
+    if canonical is None or not canonical.startswith("kh:"):
+        raise GraphError("kh_ref must be a valid kh: note ref")
+    found = graph_match(
+        repository,
+        start=canonical,
+        path="<cites",
+        tenant=tenant,
+        clearance=clearance,
+        allowed_sources=allowed_sources,
+        limit=limit,
+        store=store,
+    )
+    memory_ids: set[str] = set()
+    for path in found["paths"]:
+        nodes = path.get("nodes") or []
+        if len(nodes) != 2 or nodes[0].get("id") != canonical:
+            continue
+        target = nodes[-1]
+        if target.get("kind") == "memory" and isinstance(target.get("id"), str):
+            memory_ids.add(target["id"])
+    return {
+        "kh": canonical,
+        "memory_ids": sorted(memory_ids),
+        "truncated": found["truncated"],
+    }
+
+
 __all__ = [
     "DEFAULT_CLEARANCE",
     "GraphError",
     "graph_match",
+    "memory_cited_by",
     "rebuild_edge_projection",
 ]

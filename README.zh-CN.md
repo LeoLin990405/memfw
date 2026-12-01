@@ -12,14 +12,14 @@ Markdown 即真相 · 哈希链 JSONL 事件 · 可重建 FTS5 索引 · 先核�
 
 <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue?style=flat-square" alt="License"></a>
 <a href="https://www.python.org/"><img src="https://img.shields.io/badge/python-3.11%2B-3776AB?style=flat-square&logo=python&logoColor=white" alt="Python 3.11+"></a>
-<a href="#-现状与边界"><img src="https://img.shields.io/badge/candidate-v0.6.0-2563EB?style=flat-square" alt="0.6.0 candidate"></a>
+<a href="#-现状与边界"><img src="https://img.shields.io/badge/candidate-v0.7.0-2563EB?style=flat-square" alt="0.7.0 candidate"></a>
 <a href="#-mcp-工具"><img src="https://img.shields.io/badge/MCP-15_tools_(%2B3_opt--in),_3_resources_(%2B1_opt--in)-8B5CF6?style=flat-square" alt="15 MCP tools (+3 opt-in), 3 resources (+1 opt-in)"></a>
-<a href="#-会话库所有-agent-汇到一处"><img src="https://img.shields.io/badge/agent_readers-15-10B981?style=flat-square" alt="15 agent readers"></a>
+<a href="#-会话库所有-agent-汇到一处"><img src="https://img.shields.io/badge/agent_readers-16-10B981?style=flat-square" alt="16 agent readers"></a>
 <a href="#-架构分层与端口"><img src="https://img.shields.io/badge/ports-13-0EA5E9?style=flat-square" alt="13 ports"></a>
 <a href="#-可选适配器"><img src="https://img.shields.io/badge/adapters-12_(off_by_default)-64748B?style=flat-square" alt="12 adapters (off by default)"></a>
 <a href="#评估"><img src="https://img.shields.io/badge/evaluation-bounded-D97706?style=flat-square" alt="Bounded evaluation"></a>
 
-<sub>这支是 0.6.0 候选，在 <code>release/0.6.0-r3</code>，经过四轮复审（Codex 第四轮 MERGE）。最近一次打标签的版本仍是 v0.5.0。还没有合进 <code>main</code>。</sub>
+<sub>这是一支隔离的 0.7.0 候选分支。历史实测结果见<a href="docs/testing/0.7.0.md">0.7.0 测试记录</a>。最近一次打标签的版本仍是 v0.5.0；这个候选尚未发布。</sub>
 
 </div>
 

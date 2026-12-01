@@ -157,35 +157,65 @@ class MemoryHybridRetriever:
         )
         self.last_metrics: dict[str, Any] = {}
         self._legacy: str | None = None
+        #: One read-only catalog snapshot, installed only for an opted-in rebuild.
+        self._rebuild_tombstones: Mapping[str, Any] | None = None
         #: The ``memory_access`` operation of the path that answered the last
         #: ``search`` (``hybrid_retrieve``, ``fts_retrieve`` or ``retrieve``),
         #: for a caller that records access itself for the hits it keeps.
         self.last_access_operation = ""
 
     def _embeddable(self, path: str, _frontmatter: Mapping[str, Any] | None = None) -> bool:
-        """Under the gate: whether the memory at ``path`` (``<id>.md``) may be embedded.
+        """Whether the memory at ``path`` (``<id>.md``) may be embedded.
 
-        Only a readable memory whose effective MM0 level is ``public`` or
-        ``shared``; anything else (``local-private``, ``unknown``, unreadable)
-        stays on this machine.
+        An opted-in rebuild first rejects active catalog tombstones. The locality
+        gate then retains its legacy rule: only a readable memory whose effective
+        MM0 level is ``public`` or ``shared`` may leave this machine.
         """
 
+        if self._rebuild_tombstones is not None:
+            if f"mem:{Path(path).stem}" in self._rebuild_tombstones:
+                return False
+            if not self.embedding_gated:
+                return True
         try:
             document = self.repository.get(Path(path).stem)
         except Exception:  # noqa: BLE001 - unreadable: never sent
             return False
-        level = effective_level(
-            document.privacy,
-            document.tags,
-            legacy=self._legacy_privacy(),
-            sensitivity=document.top_level_sensitivity,
+        legacy = self._legacy_privacy()
+        try:
+            from .core.catalog_admit import admit_document_privacy
+        except ImportError:
+            level = effective_level(
+                document.privacy,
+                document.tags,
+                legacy=legacy,
+                sensitivity=document.top_level_sensitivity,
+            )
+            return level in _EMBEDDABLE_LEVELS
+        return admit_document_privacy(
+            document,
+            clearance=frozenset(_EMBEDDABLE_LEVELS),
+            legacy_privacy=legacy,
         )
-        return level in _EMBEDDABLE_LEVELS
 
     def _legacy_privacy(self) -> str:
         if self._legacy is None:
             self._legacy = vault_legacy_privacy(self.repository.root)
         return self._legacy
+
+    @staticmethod
+    def _load_rebuild_tombstones() -> dict[str, Any] | None:
+        """Load one active-tombstone snapshot for an opted-in rebuild, or fail closed."""
+
+        database = os.environ.get("MEMFW_CATALOG_DB")
+        if os.environ.get("MEMFW_CATALOG_ADMIT_HYBRID") != "1" or not database:
+            return None
+        from .core.catalog_admit import active_tombstones
+
+        try:
+            return active_tombstones(database)
+        except (ImportError, OSError, sqlite3.Error, TypeError, ValueError, UnicodeError) as exc:
+            raise RuntimeError(f"catalog tombstones unreadable: {database}: {exc}") from exc
 
     def _manifest_labels(self) -> dict[str, str]:
         labels = {"kind": "memory-vault"}
@@ -193,14 +223,84 @@ class MemoryHybridRetriever:
             labels[EMBEDDING_GATE_LABEL] = EMBEDDING_GATE_VALUE
         return labels
 
+    def _projection_registration(
+        self,
+        *,
+        admitted: int,
+        skipped: Mapping[str, int],
+        fingerprint: str,
+        validate: bool,
+    ) -> tuple[Path, dict[str, Any]] | None:
+        if not os.environ.get("MEMFW_CATALOG_DB"):
+            return None
+        from memfw_catalog.registration import (
+            configured_catalog_database,
+            validate_projection_counts,
+        )
+
+        database = configured_catalog_database()
+        if database is None:
+            return None
+        counts = {"admitted": admitted, "skipped": dict(skipped)}
+        from .core.catalog_admit import vault_content_head
+
+        authority_head = vault_content_head(self.repository.root)
+        if validate:
+            validate_projection_counts(
+                database,
+                kind_set=("memory", "event"),
+                counts=counts,
+                authority_head=authority_head,
+            )
+        return database, {
+            "name": "hybrid",
+            "kind_set": ("memory", "event"),
+            "authority_head": authority_head,
+            "embedder_fingerprint": fingerprint,
+            "counts": counts,
+            "status": "ok",
+        }
+
     def rebuild(self) -> dict[str, Any]:
         self.repository.init()
         self._legacy = None
-        counts = self.notes_index.index(self.repository.memories_dir)
+        tombstones = self._load_rebuild_tombstones()
+        documents = self.repository.list() if os.environ.get("MEMFW_CATALOG_DB") else []
+        tombstoned = (
+            {document.id for document in documents if f"mem:{document.id}" in tombstones}
+            if tombstones is not None
+            else set()
+        )
+        skipped = {"tombstone": len(tombstoned)} if tombstoned else {}
+        fingerprint = str(getattr(self.embedder, "fingerprint", "") if self.embedder else "")
+        registration = self._projection_registration(
+            admitted=len(documents) - len(tombstoned),
+            skipped=skipped,
+            fingerprint=fingerprint,
+            validate=True,
+        )
+        original_filter = self.notes_index.embed_filter
+        self._rebuild_tombstones = tombstones
+        if tombstones is not None:
+            self.notes_index.embed_filter = self._embeddable
+        try:
+            counts = self.notes_index.index(self.repository.memories_dir)
+        finally:
+            self.notes_index.embed_filter = original_filter
+            self._rebuild_tombstones = None
         if self.entity_enabled:
             counts["entities"] = self.entity_index.rebuild(self.repository)
         manifest = build_manifest(self.notes_index, labels=self._manifest_labels())
         write_manifest(self.manifest_path, manifest)
+        if registration is not None:
+            from memfw_catalog.registration import record_projection
+
+            database, arguments = registration
+            arguments["counts"] = {
+                "admitted": counts["files"] - len(tombstoned),
+                "skipped": skipped,
+            }
+            record_projection(database, **arguments)
         return {**counts, "manifest": manifest.as_dict()}
 
     def _ensure_index(self) -> None:
@@ -244,12 +344,38 @@ class MemoryHybridRetriever:
         return {"epistemic": document.epistemic, "causal": document.causal}
 
     @staticmethod
-    def _visible(
+    def _legacy__visible(
         document: MemoryDocument,
         *,
         include_history: bool,
         as_of: datetime | None,
     ) -> bool:
+        if os.environ.get("MEMFW_CATALOG_ADMIT_HYBRID") == "1":
+            from memfw_catalog_contract import admit
+
+            from .core.catalog_admit import compat_profile, object_record_from_document
+
+            tombstone = None
+            database = os.environ.get("MEMFW_CATALOG_DB")
+            if database:
+                try:
+                    from .core.catalog_admit import active_tombstones
+
+                    tombstones = active_tombstones(database)
+                except (ImportError, OSError, sqlite3.Error, TypeError, ValueError, UnicodeError):
+                    return False
+                tombstone = tombstones.get(f"mem:{document.id}")
+            verdict = admit(
+                object_record_from_document(document, tombstone=tombstone),
+                compat_profile(
+                    tenant=document.tenant,
+                    clearance=frozenset({"none", "local-private"}),
+                    as_of=as_of,
+                    include_history=include_history,
+                ),
+            )
+            kept = verdict.kept
+            return kept if isinstance(kept, bool) else False
         if include_history:
             return True
         if as_of is not None:
@@ -258,6 +384,8 @@ class MemoryHybridRetriever:
             return start <= as_of and (end is None or end > as_of)
         # A superseded memory is history even when no valid_to was written.
         return document.valid_to is None and not document.superseded_by
+
+    _visible = _legacy__visible
 
     def _source_allowed(self, source: str, requested: str) -> bool:
         if requested and source != requested:

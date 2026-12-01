@@ -23,7 +23,9 @@ _SOURCES = [
 ]
 _ADAPTERS = _ROOT / "packages" / "adapters"
 if _ADAPTERS.is_dir():
-    _SOURCES.extend(path / "src" for path in _ADAPTERS.iterdir() if (path / "src").is_dir())
+    _SOURCES.extend(
+        sorted(path / "src" for path in _ADAPTERS.iterdir() if (path / "src").is_dir())
+    )
 for _source in _SOURCES:
     _text = str(_source)
     if _source.is_dir() and _text not in sys.path:

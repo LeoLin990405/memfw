@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sqlite3
 import threading
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
@@ -35,6 +36,7 @@ from memfw.index.readonly import vault_legacy_privacy
 from memfw.ports.context import ContextPack, ContextSlotProvider, SlotRequest
 from memfw.ports.privacy import admits, effective_level, privacy_value
 from memfw.ports.usage import UsageSignal, UsageSink
+from memfw.ports.write_gate import WriteGateHook, WriteGateMode
 from memfw.recall.coordinator import InflightRegistry
 from memfw.retrieval.health import HEALTH_KEY, from_context_pack, from_memory_search
 from memfw.searchable import (
@@ -87,6 +89,47 @@ CONTEXT_SLOT_TIMEOUTS: dict[str, float] = {
 #: What one provider's ``observe`` hook recorded: its raw index rows keyed by
 #: memory id, and its raw page payloads.
 Observed = tuple[dict[str, dict[str, Any]], list[Any]]
+
+
+class _CatalogTombstones:
+    """Active catalog tombstones, read through one ``mode=ro`` connection per recall."""
+
+    def __init__(self, database: str) -> None:
+        self._connection: sqlite3.Connection | None = None
+        try:
+            uri = f"{Path(database).absolute().as_uri()}?mode=ro"
+            self._connection = sqlite3.connect(uri, uri=True, timeout=5)
+        except (OSError, sqlite3.Error, ValueError):
+            # The admission callback turns the unavailable reader into a closed verdict.
+            self._connection = None
+
+    def get(self, memory_id: str) -> dict[str, object] | None:
+        """Return the newest active marker for ``mem:<id>``; never create the database."""
+
+        if self._connection is None:
+            raise ValueError("catalog tombstones unavailable")
+        try:
+            row = self._connection.execute(
+                """
+                SELECT ref, reason, time FROM tombstones
+                WHERE ref = ? ORDER BY time DESC LIMIT 1
+                """,
+                (f"mem:{memory_id}",),
+            ).fetchone()
+        except (OSError, sqlite3.Error, ValueError):
+            self.close()
+            raise ValueError("catalog tombstones unavailable") from None
+        if row is None:
+            return None
+        return {"ref": row[0], "reason": row[1], "time": row[2]}
+
+    def close(self) -> None:
+        connection, self._connection = self._connection, None
+        if connection is not None:
+            try:
+                connection.close()
+            except sqlite3.Error:
+                pass
 
 
 @dataclass(frozen=True, slots=True)
@@ -183,6 +226,9 @@ class Runtime:
         context_current: bool | None = None,
         embedding_allow_remote: bool | None = None,
         lifecycle_source: Path | None = None,
+        write_gate_mode: WriteGateMode | None = None,
+        write_gate_hook: WriteGateHook | None = None,
+        source_app: str | None = None,
     ) -> None:
         self.root = root
         #: Replaces ``runtime.recall.lifecycle_source`` when set (the C4
@@ -190,6 +236,9 @@ class Runtime:
         self._lifecycle_source_override = lifecycle_source
         #: ``MEMFW_EMBEDDING_ALLOW_REMOTE``; ``None``: ``runtime.embedding.allow_remote``.
         self._embedding_allow_remote = embedding_allow_remote
+        self._write_gate_mode = write_gate_mode
+        self._write_gate_hook = write_gate_hook
+        self._source_app = source_app
         self.tenant = tenant
         #: Privacy levels this interface may return (MM0). ``None`` filters
         #: nothing, the behaviour before MM0.
@@ -271,7 +320,7 @@ class Runtime:
         if not self._visible(document):
             raise ValueError("memory is not visible in this tenant")
 
-    def legacy_privacy(self) -> str:
+    def _legacy_legacy_privacy(self) -> str:
         """The vault's ``legacy_privacy_default``, re-read when ``vault.yaml`` changes."""
 
         path = self.root / "vault.yaml"
@@ -287,6 +336,8 @@ class Runtime:
         self._legacy_privacy_cache = (key, value)
         return value
 
+    legacy_privacy = _legacy_legacy_privacy
+
     def _question_keep(self) -> Callable[[MemoryDocument], bool] | None:
         """Which open questions may label a hit: ``None`` (all) without a clearance."""
 
@@ -297,13 +348,22 @@ class Runtime:
 
         if self.clearance is None:
             return True
-        level = effective_level(
-            document.privacy,
-            document.tags,
-            legacy=self.legacy_privacy(),
-            sensitivity=document.top_level_sensitivity,
+        legacy = self.legacy_privacy()
+        try:
+            from memfw.core.catalog_admit import admit_document_privacy
+        except ImportError:
+            level = effective_level(
+                document.privacy,
+                document.tags,
+                legacy=legacy,
+                sensitivity=document.top_level_sensitivity,
+            )
+            return admits(self.clearance, level)
+        return admit_document_privacy(
+            document,
+            clearance=self.clearance,
+            legacy_privacy=legacy,
         )
-        return admits(self.clearance, level)
 
     # --- runtime options and memory_used (C5, C6) ------------------------------
 
@@ -532,12 +592,38 @@ class Runtime:
         ):
             health_kwargs = accounting
         # Read from the payload's own signals only; nothing above changes.
-        payload[HEALTH_KEY] = from_memory_search(
+        health = from_memory_search(
             payload,
             requested_mode=mode,
             semantic_configured=self.embedder is not None,
             **health_kwargs,
         )
+        import os
+
+        catalog_database = os.environ.get("MEMFW_CATALOG_DB")
+        if catalog_database:
+            import sqlite3
+
+            from memfw.core.catalog_admit import registered_projection_health
+
+            try:
+                projections = registered_projection_health(catalog_database)
+            except (OSError, sqlite3.Error, TypeError, ValueError):
+                projections = None
+            health["projections"] = projections or []
+            unavailable = {"catalog"} if projections is None else {
+                str(row["name"]) for row in projections if not row["fresh"]
+            }
+            if unavailable:
+                health["reasons"] = sorted(
+                    set(health["reasons"])
+                    | {f"source_unavailable:{name}" for name in sorted(unavailable)}
+                )
+                if health["mode"] == "full":
+                    health["mode"] = "degraded"
+                    health["confidence"] = "medium"
+                    health["note"] = "部分投影不是最新或其来源不可用。"
+        payload[HEALTH_KEY] = health
         return payload
 
     def recall_query(
@@ -616,6 +702,9 @@ class Runtime:
             # never names a memory this caller could not read.
             visible=self._visible,
             record_access=self.record_access(),
+            write_gate_hook=self._write_gate_hook,
+            write_gate_mode=self._write_gate_mode,
+            source_app=self._source_app,
         )
 
     def related(self, repository: Repository, memory_id: str, limit: int) -> dict[str, Any]:
@@ -715,6 +804,9 @@ class Runtime:
             until=until,
             stale_days=stale_days,
             min_events=min_events,
+            write_gate_hook=self._write_gate_hook,
+            write_gate_mode=self._write_gate_mode,
+            source_app=self._source_app,
         )
 
     def staged_dreams(self, repository: Repository) -> tuple[list[dict[str, Any]], list[str]]:
@@ -1052,6 +1144,27 @@ class Runtime:
         wiring = self.recall_wiring(repository)
         # One meta-index snapshot judges the whole call (resolve and labels).
         lifecycle = self.configured_lifecycle(repository)
+        import os
+
+        catalog_enabled = os.environ.get("MEMFW_CATALOG_ADMIT_RECALL") == "1"
+        catalog_database = os.environ.get("MEMFW_CATALOG_DB") if catalog_enabled else None
+        catalog_tombstones = _CatalogTombstones(catalog_database) if catalog_database else None
+        catalog_admission: Callable[[Any, Any, datetime], Any] | None = None
+        if catalog_enabled:
+            from memfw.recall.policy import Verdict, catalog_evaluate
+
+            def admit_with_tombstone(meta: Any, policy: Any, now: datetime) -> Any:
+                tombstone = None
+                if meta is not None and catalog_tombstones is not None:
+                    try:
+                        tombstone = catalog_tombstones.get(meta.memory_id)
+                    except ValueError:
+                        return Verdict("missing_meta")
+                return catalog_evaluate(meta, policy, now=now, tombstone=tombstone)
+
+            # Without a configured database the coordinator keeps its previous
+            # flag-on path; with one, catalog admission also guards the first pass.
+            catalog_admission = admit_with_tombstone
         coordinator = Coordinator(
             providers,
             # ``lifecycle_source`` unset: the vault's default meta-index, as
@@ -1069,8 +1182,48 @@ class Runtime:
             # One instant for the whole call: the coordinator's filter and the
             # open-question labels judge validity at the same ``now``.
             clock=lambda: moment,
+            admission=catalog_admission if catalog_database else None,
         )
-        result = coordinator.search(query, limit=limit, policy=filter_policy)
+        try:
+            result = coordinator.search(query, limit=limit, policy=filter_policy)
+            if catalog_enabled:
+                # Recheck the vault document with the same active tombstone view.
+                from dataclasses import replace
+
+                from memfw.recall.builtin import document_meta
+
+                assert catalog_admission is not None
+                kept_hits = []
+                dropped = dict(result.metrics.dropped)
+                recheck_dropped = False
+                for hit in result.hits:
+                    try:
+                        document = repository.get(hit.memory_id)
+                        meta = document_meta(document, lifecycle)
+                    except (MemfwError, OSError, ValueError):
+                        dropped["missing_meta"] = dropped.get("missing_meta", 0) + 1
+                        recheck_dropped = True
+                        continue
+                    verdict = catalog_admission(meta, filter_policy, moment)
+                    if verdict.kept:
+                        kept_hits.append(hit)
+                        continue
+                    reason = verdict.reason or "missing_meta"
+                    dropped[reason] = dropped.get(reason, 0) + 1
+                    recheck_dropped = True
+                if recheck_dropped:
+                    result = replace(
+                        result,
+                        hits=tuple(kept_hits),
+                        metrics=replace(
+                            result.metrics,
+                            returned=len(kept_hits),
+                            dropped=dropped,
+                        ),
+                    )
+        finally:
+            if catalog_tombstones is not None:
+                catalog_tombstones.close()
         result = _with_open_question_labels(
             repository,
             result,
@@ -1330,7 +1483,7 @@ class Runtime:
                 documents.append(document)
         return documents
 
-    def _visible(self, document: MemoryDocument) -> bool:
+    def _legacy__visible(self, document: MemoryDocument) -> bool:
         """v1's rule: the bound tenant and, when set, an allowed source."""
 
         if document.tenant != self.tenant:
@@ -1338,6 +1491,8 @@ class Runtime:
         if self.allowed_sources and document.source not in self.allowed_sources:
             return False
         return self.privacy_admits(document)
+
+    _visible = _legacy__visible
 
     def _context_visible(self, document: MemoryDocument) -> bool:
         """Context visibility excludes change events in addition to ``self._visible``."""
@@ -1584,6 +1739,9 @@ def build_runtime(
     context_current: bool | None = None,
     embedding_allow_remote: bool | None = None,
     lifecycle_source: Path | None = None,
+    write_gate_mode: WriteGateMode | None = None,
+    write_gate_hook: WriteGateHook | None = None,
+    source_app: str | None = None,
 ) -> Runtime:
     """The default assembly: today's behaviour unless a switch is set.
 
@@ -1612,6 +1770,9 @@ def build_runtime(
         context_current=context_current,
         embedding_allow_remote=embedding_allow_remote,
         lifecycle_source=lifecycle_source,
+        write_gate_mode=write_gate_mode,
+        write_gate_hook=write_gate_hook,
+        source_app=source_app,
     )
 
 

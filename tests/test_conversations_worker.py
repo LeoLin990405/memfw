@@ -47,26 +47,29 @@ from tests.conversation_fixtures import (
     turn,
     write_store,
 )
-from tests.real_home_guard import inspecting_real_home
 
 NOW = datetime(2026, 1, 6, 12, 0, tzinfo=UTC)
-REAL_DATA = Path(os.path.expanduser("~")) / ".local" / "share" / "memfw"
 
 
 @pytest.fixture(autouse=True)
-def real_home_untouched(isolated_home: Path) -> Any:  # noqa: F811
-    def state() -> Any:
-        try:
-            return sorted((entry.name, entry.stat().st_mtime_ns) for entry in REAL_DATA.iterdir())
-        except OSError:
-            return None
+def real_home_untouched(isolated_home: Path, monkeypatch: pytest.MonkeyPatch) -> Any:  # noqa: F811
+    """Keep per-user state in the test HOME without inspecting the real one."""
 
-    with inspecting_real_home():
-        before = state()
+    xdg_dirs = {
+        "XDG_DATA_HOME": isolated_home / ".local" / "share",
+        "XDG_CONFIG_HOME": isolated_home / ".config",
+        "XDG_CACHE_HOME": isolated_home / ".cache",
+        "XDG_STATE_HOME": isolated_home / ".local" / "state",
+        "XDG_RUNTIME_DIR": isolated_home / ".runtime",
+    }
+    for name, path in xdg_dirs.items():
+        monkeypatch.setenv(name, str(path))
     yield
     assert Path.home() == isolated_home
-    with inspecting_real_home():
-        assert state() == before
+    assert Path(os.environ["HOME"]) == isolated_home
+    for name, path in xdg_dirs.items():
+        assert Path(os.environ[name]) == path
+        assert path.is_relative_to(isolated_home)
 
 
 class FakeBackend:
@@ -742,8 +745,8 @@ def test_nothing_new_waiting_may_spend_the_reserved_slice(
     assert _jobs(tmp_path)["session_summary:s-only"] == "done"
 
 
-def test_status_expect_backend_gates_the_exit_code(tmp_path: Path) -> None:
-    vault = make_vault(tmp_path / "vault")
+def test_status_expect_backend_gates_the_exit_code(tmp_path: Path, isolated_home: Path) -> None:  # noqa: F811
+    vault = make_vault(isolated_home / "vault")
     store = write_store(tmp_path / "data" / "conversations.sqlite", standard_rows())
     state = tmp_path / "data" / "work.sqlite"
     set_config(

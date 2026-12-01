@@ -49,12 +49,13 @@ from .current import CURRENT_SLOT
 
 HANDOFF_SLOT = "handoff"
 TOPICS_SLOT = "topics"
+META_SLOT = "meta"
 #: Every slot ``memory_context`` knows, in the order ``resources/list`` shows them.
 SLOT_NAMES: tuple[str, ...] = (CORE_SLOT, HANDOFF_SLOT, TOPICS_SLOT)
 DEFAULT_SLOTS: tuple[str, ...] = (CORE_SLOT,)
-#: Slots that exist only when the vault enables them (U6: ``runtime.context.current``).
-#: Off, they are unknown exactly as before: not accepted, not listed.
-OPTIONAL_SLOTS: tuple[str, ...] = (CURRENT_SLOT,)
+#: Slots that exist only when explicitly opted in (U6: ``runtime.context.current``,
+#: W1: ``meta``). Off, they are unknown exactly as before: not accepted, not listed.
+OPTIONAL_SLOTS: tuple[str, ...] = (CURRENT_SLOT, META_SLOT)
 
 #: Reason codes of a degraded slot.
 DEGRADED_TIMEOUT = "timeout"
@@ -331,6 +332,21 @@ def _counts(document: MemoryDocument, keep: Keep) -> bool:
     return document.valid_to is None and keep(document)
 
 
+#: ``request -> metacognition items`` for the opt-in ``meta`` slot (``OPTIONAL_SLOTS``).
+MetaFeed = Callable[[SlotRequest], Sequence[ContextItem]]
+
+
+@dataclass(frozen=True, slots=True)
+class MetaSlotProvider:
+    """The opt-in ``meta`` slot (W1): policy-narrowing metacognition data via injected feed."""
+
+    feed: MetaFeed
+    name: str = META_SLOT
+
+    def build(self, request: SlotRequest) -> ContextSlot:
+        return cut_items(self.name, self.feed(request), request.limit_tokens)
+
+
 # --- assembly ----------------------------------------------------------------
 
 
@@ -450,11 +466,14 @@ __all__ = [
     "DEGRADED_UNAVAILABLE",
     "DEGRADED_VAULT_ERROR",
     "HANDOFF_SLOT",
+    "META_SLOT",
     "OPTIONAL_SLOTS",
     "SLOT_NAMES",
     "TOPICS_SLOT",
     "CoreSlotProvider",
     "HandoffSlotProvider",
+    "MetaFeed",
+    "MetaSlotProvider",
     "SessionFeed",
     "SessionSummary",
     "SlotDegraded",
