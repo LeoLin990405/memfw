@@ -37,6 +37,7 @@ from memfw.index.fts_terms import (
     short_terms_clause,
     split_short_terms,
 )
+from memfw.ports.fts import run_fts_match
 
 from .parse import Record, parse_line
 from .redact import MAX_SCAN_CHARS, has_secret, redact, secret_continues
@@ -1200,14 +1201,18 @@ class TranscriptIndex:
             rows: list[sqlite3.Row] = []
             if match is not None:
                 try:
-                    rows = connection.execute(
+                    sql = (
                         "SELECT e.*, f.fid AS fid, bm25(entries_fts) AS score FROM entries_fts"
                         " JOIN entries e ON e.id = entries_fts.rowid"
                         " JOIN files f USING (source, path)"
                         f" WHERE entries_fts MATCH ? AND {where}"
-                        " ORDER BY score, e.ts DESC LIMIT ?",
-                        (match, *args, bounded),
-                    ).fetchall()
+                        " ORDER BY score, e.ts DESC LIMIT ?"
+                    )
+                    cursor = run_fts_match(
+                        match,
+                        lambda expr: connection.execute(sql, (expr, *args, bounded)),
+                    )
+                    rows = [] if cursor is None else cursor.fetchall()
                 except sqlite3.OperationalError:
                     rows = []
             if short_terms and len(rows) < bounded:

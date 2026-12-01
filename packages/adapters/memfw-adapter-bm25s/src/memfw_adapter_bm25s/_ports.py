@@ -18,6 +18,11 @@ try:
     )
     from memfw.ports.reference._vault import MemoryFile, is_vault, iter_memories, memory_ids
     from memfw.ports.registry import AdapterSpec
+    from memfw.ports.searchable import (
+        SearchableAccountingError,
+        is_change_event,
+        verify_searchable_accounting,
+    )
     from memfw.ports.types import (
         Availability,
         Candidate,
@@ -39,6 +44,11 @@ except ModuleNotFoundError:  # the standalone memfw-ports wheel
         memory_ids,
     )
     from memfw_ports.registry import AdapterSpec  # type: ignore[no-redef,assignment,unused-ignore]
+    from memfw_ports.searchable import (  # type: ignore[no-redef,assignment,import-not-found,unused-ignore]
+        SearchableAccountingError,
+        is_change_event,
+        verify_searchable_accounting,
+    )
     from memfw_ports.types import (  # type: ignore[no-redef,assignment,unused-ignore]
         Availability,
         Candidate,
@@ -54,12 +64,15 @@ __all__ = [
     "MemoryFile",
     "ProviderUnavailable",
     "RecallBudget",
+    "SearchableAccountingError",
     "admits",
     "check_name",
     "effective_level",
+    "is_change_event",
     "is_vault",
     "iter_memories",
     "legacy_default_from_config",
     "memory_ids",
     "parse_clearance",
+    "verify_searchable_accounting",
 ]

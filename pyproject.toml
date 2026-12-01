@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "memfw"
-version = "0.5.0"
+version = "0.6.0"
 description = "A local-first, event-backed Markdown memory vault for long-lived AI agents"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -18,8 +18,17 @@ dev = [
     "mypy>=1.11",
     "types-PyYAML>=6.0",
     "sqlite-vec>=0.1.9",
+    # The gate runs ``pip install -e '.[dev]'`` and does not install the
+    # ``test`` extra. These pins keep the bm25s and ranx tests from skipping.
+    "bm25s==0.3.16",
+    "ranx==0.3.21",
 ]
 notes = ["sqlite-vec>=0.1.9"]
+# Same pins as dev. Tests importorskip when these are absent.
+# The gate installs ``.[dev]`` only, not this extra.
+# numpy stays unpinned here; the lock resolves it from bm25s.
+test = ["bm25s==0.3.16", "ranx==0.3.21"]
+ranx = ["ranx==0.3.21"]
 
 [project.scripts]
 memfw = "memfw.cli:app"
@@ -89,5 +98,13 @@ module = [
     "memos",
     "memos.*",
 ]
+ignore_missing_imports = true
+
+[[tool.mypy.overrides]]
+module = ["ranx", "ranx.*"]
+ignore_missing_imports = true
+
+[[tool.mypy.overrides]]
+module = ["jieba", "jieba.*", "bm25s", "bm25s.*"]
 ignore_missing_imports = true
 

@@ -61,7 +61,7 @@ CARD_KEYS = (
 
 def test_default_search_session_card_uses_labels_not_turn_text(tmp_path: Path) -> None:
     share = two_stage_share(tmp_path)
-    found = share.search("uploader")
+    found = share.search("uploader", with_session_card=True)
     assert found["redaction_policy"] == REDACTION_POLICY
     assert found["omitted_fields"] == []
     cards = [item["session_card"] for item in found["results"]]
@@ -76,7 +76,7 @@ def test_default_search_session_card_uses_labels_not_turn_text(tmp_path: Path) -
     assert "snippet" not in card
     assert alpha["snippet"] not in json.dumps(card)
     # s-beta has no worker summary: null, not a sentence made up from the turn.
-    beta = share.search("Contact")["results"][0]["session_card"]
+    beta = share.search("Contact", with_session_card=True)["results"][0]["session_card"]
     assert beta["session_id"] == "s-beta"
     assert beta["summary"] is None and beta["intent"] is None and beta["outcome"] is None
     assert beta["tags"] is None
@@ -108,7 +108,7 @@ def test_gapped_offsets_suggested_start_is_the_hit_offset_not_the_index(tmp_path
     ]
     store = write_store(tmp_path / "data" / "c.sqlite", rows)
     share = open_share(vault, "claude", store=store)
-    hit = share.search("uploader at 30")["results"][0]
+    hit = share.search("uploader at 30", with_session_card=True)["results"][0]
     assert hit["offset"] == 30
     assert hit["session_card"]["suggested_start"] == 30
     # suggested_start is the store offset, not the 0-based turn index (1).
@@ -132,7 +132,7 @@ def test_search_card_suggested_start_feeds_get_around(tmp_path: Path) -> None:
     ]
     store = write_store(tmp_path / "data" / "c.sqlite", rows)
     share = open_share(vault, "claude", store=store)
-    hit = share.search("needle 2051")["results"][0]
+    hit = share.search("needle 2051", with_session_card=True)["results"][0]
     suggested = hit["session_card"]["suggested_start"]
     assert suggested == 2051 == hit["offset"]
     window = share.get("s-gap", around=suggested, radius=1)
@@ -147,7 +147,9 @@ def test_search_card_suggested_start_feeds_get_around(tmp_path: Path) -> None:
 
     runner = CliRunner()
     base = ["--root", str(vault), "--store", str(store)]
-    searched = runner.invoke(cli_app, ["conversations", "search", "needle 2051", *base])
+    searched = runner.invoke(
+        cli_app, ["conversations", "search", "needle 2051", "--with-session-card", *base]
+    )
     assert searched.exit_code == 0, searched.output
     card_start = json.loads(searched.output)["results"][0]["session_card"]["suggested_start"]
     assert card_start == 2051
@@ -251,8 +253,8 @@ def test_withheld_row_text_is_empty_and_withheld_is_true(tmp_path: Path) -> None
     got = open_share(vault, "claude", store=store).get("s-hold")
     shown = [item for item in got["turns"] if item["withheld"]]
     assert len(shown) == 1
-    assert shown[0]["text"] == "" and shown[0]["withheld"] is True
-    assert WITHHELD not in json.dumps(got)
+    assert shown[0]["text"] == WITHHELD and shown[0]["withheld"] is True
+    assert json.dumps(got).count(WITHHELD) == 1
     assert len(got["turns"]) == 2
 
 
@@ -260,7 +262,7 @@ def test_get_withheld_text_is_empty_and_named_in_omitted_fields(tmp_path: Path) 
     vault, store = _setup(tmp_path)
     got = open_share(vault, "claude", store=store).get("s-beta")
     secret = [turn for turn in got["turns"] if turn["withheld"]]
-    assert secret and secret[0]["text"] == "" and secret[0]["withheld"] is True
+    assert secret and secret[0]["text"] == WITHHELD and secret[0]["withheld"] is True
     assert "text" in got["omitted_fields"]
     assert SECRET not in json.dumps(got)
     assert got["redaction_policy"] == REDACTION_POLICY
@@ -399,7 +401,7 @@ def test_search_omits_a_secret_summary_instead_of_inventing_one(tmp_path: Path) 
             " '2026-01-02T00:00:00+00:00', NULL)",
             (f"The secret is {SECRET}",),
         )
-    found = open_share(vault, "claude", store=store).search("uploader")
+    found = open_share(vault, "claude", store=store).search("uploader", with_session_card=True)
     card = found["results"][0]["session_card"]
     assert card["summary"] is None
     assert "summary" in found["omitted_fields"]
@@ -413,5 +415,5 @@ def test_share_without_labels_leaves_summary_null(tmp_path: Path) -> None:
         open_share(vault, "claude", store=store).policy,
         "claude",
     )
-    card = bare.search("uploader")["results"][0]["session_card"]
+    card = bare.search("uploader", with_session_card=True)["results"][0]["session_card"]
     assert card["summary"] is None and card["tags"] is None and card["intent"] is None

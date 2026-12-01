@@ -122,6 +122,38 @@ def dream_run(
     typer.echo(json.dumps(result.as_dict(), ensure_ascii=False, indent=2))
 
 
+@app.command("v0")
+def dream_v0(
+    retrieval_log: Annotated[Path, typer.Option("--retrieval-log", help="Synthetic/local JSONL")],
+    memories: Annotated[Path, typer.Option("--memories", help="Memory JSON list or JSONL")],
+    root: Annotated[Path, typer.Option("--root", "-r", help="memfw vault root")] = Path("."),
+    dry_run: Annotated[
+        bool, typer.Option("--dry-run", help="Print candidates; write nothing")
+    ] = False,
+    dream_id: Annotated[str, typer.Option("--dream-id")] = "dream-v0",
+    max_seconds: Annotated[float, typer.Option("--max-seconds", min=0)] = 30.0,
+    now: Annotated[str | None, typer.Option("--now", help="Inject an ISO-8601 UTC time")] = None,
+) -> None:
+    """Manual dream v0: experience, dedup and conflict candidates only."""
+
+    from .v0 import run_dream_v0
+
+    try:
+        result = run_dream_v0(
+            root,
+            retrieval_log=retrieval_log,
+            memories=memories,
+            dream_id=dream_id,
+            max_seconds=max_seconds,
+            dry_run=dry_run,
+            created_at=_now(now).isoformat(),
+        )
+    except (OSError, ValueError, DreamStageError) as exc:
+        typer.echo(f"error: {exc}", err=True)
+        raise typer.Exit(2) from exc
+    typer.echo(json.dumps(result, ensure_ascii=False, indent=2))
+
+
 @app.command("accept-question")
 def dream_accept_question(
     dream_id: Annotated[str, typer.Argument(help="staged dream id")],

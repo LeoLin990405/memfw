@@ -12,7 +12,7 @@ __all__ = ["ConversationTools", "conversation_search_options"]
 #: Optional ``conversations_search`` arguments (M3c); an absent one is not passed.
 _TEXT_OPTIONS = ("mode", "task_type", "outcome", "project", "component", "intent_like")
 _INT_OPTIONS = ("windows", "window_turns", "max_bytes")
-_FLAG_OPTIONS = ("archived_only", "with_archive_state")
+_FLAG_OPTIONS = ("archived_only", "with_archive_state", "with_session_card")
 
 
 def conversation_search_options(args: dict[str, Any]) -> dict[str, Any]:
@@ -37,4 +37,4 @@ class ConversationTools(GatewayBase):
     def _conversations(self) -> Any:
         """The shared conversation store as this server's app sees it (``Runtime``)."""
 
-        return self.runtime.conversation_share(self.app)
+        return self.runtime.conversation_share(self._effective_caller_app())

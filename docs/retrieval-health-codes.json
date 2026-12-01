@@ -26,6 +26,10 @@
       "affects_mode": "empty",
       "meaning": "every source failed: an empty answer proves nothing"
     },
+    "embedder_mismatch:<name>": {
+      "affects_mode": "yes",
+      "meaning": "source <name> embedder fingerprint does not match the collection"
+    },
     "empty_degraded": {
       "affects_mode": "empty",
       "meaning": "nothing came back while a path was degraded or fell back: not proof of absence"
@@ -33,6 +37,10 @@
     "expansion_empty": {
       "affects_mode": "yes",
       "meaning": "multihop expansion added no hit; first-hop results only"
+    },
+    "fallback_forced:<name>": {
+      "affects_mode": "yes",
+      "meaning": "source <name> was forced onto its fallback; the external component was not used"
     },
     "fts_fallback": {
       "affects_mode": "fallback",
@@ -97,6 +105,10 @@
     "source_fallback:<name>": {
       "affects_mode": "yes",
       "meaning": "in a multi-source answer, source <name> answered from its own fallback"
+    },
+    "source_skipped:<name>": {
+      "affects_mode": "yes",
+      "meaning": "source <name> was not called; this is not an empty success"
     },
     "source_timeout:<name>": {
       "affects_mode": "yes",

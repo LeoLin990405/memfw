@@ -16,6 +16,7 @@ See :mod:`memfw_adapter_qdrant.provider` for the settings and the rules,
 
 from __future__ import annotations
 
+from .embed import check_embedder_fingerprint, unified_embedder_fingerprint
 from .provider import (
     DEFAULT_CLEARANCE,
     DEFAULT_COLLECTION,
@@ -41,5 +42,7 @@ __all__ = [
     "QdrantProvider",
     "Settings",
     "__version__",
+    "check_embedder_fingerprint",
     "factory",
+    "unified_embedder_fingerprint",
 ]

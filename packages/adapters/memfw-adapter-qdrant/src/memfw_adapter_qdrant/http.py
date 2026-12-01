@@ -183,7 +183,13 @@ class QdrantClient:
             if 300 <= exc.code < 400:
                 raise QdrantError("redirect_refused", status=exc.code) from None
             raise QdrantError(f"http_{exc.code}", status=exc.code) from None
-        except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError):
+        except TimeoutError:
+            raise QdrantError("timeout") from None
+        except urllib.error.URLError as exc:
+            if isinstance(exc.reason, TimeoutError):
+                raise QdrantError("timeout") from None
+            raise QdrantError("unreachable") from None
+        except (http.client.HTTPException, OSError):
             # HTTPException: a broken answer (IncompleteRead on a malformed chunked
             # body, a bad status line) is a transport failure, not a crash.
             raise QdrantError("unreachable") from None

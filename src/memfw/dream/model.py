@@ -12,7 +12,7 @@ from typing import Any, Literal
 
 from memfw.core.models import MemoryDocument
 
-Operation = Literal["verify", "curate", "distill", "promote"]
+Operation = Literal["verify", "curate", "distill", "promote", "link"]
 """① verify, ② curate (duplicates, conflicts, stale, open questions), ③ distill, ④ promote."""
 
 Action = Literal[
@@ -28,6 +28,9 @@ Action = Literal[
     # ③ / ④ (proposal-only)
     "distill",
     "demote",
+    # conversation ↔ memory/note/project links (proposal-only)
+    "cite",
+    "relate",
 ]
 
 Polarity = Literal["support", "contradict", "neutral"]

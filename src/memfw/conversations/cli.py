@@ -19,7 +19,7 @@ import typer
 from ..core.errors import MemfwError
 from .adapter import checked_location, store_path
 from .backends import PROMPT_VERSION, backend_status, expect_backend, gated_loader
-from .policy import OPERATOR
+from .policy import OPERATOR, SharePolicy
 from .schedule import DEFAULT_INTERVAL, default_log_dir, render
 from .service import open_share, open_worker, read_config
 from .share import render_markdown
@@ -99,6 +99,13 @@ def search(
     max_bytes: Annotated[
         int | None, typer.Option("--max-bytes", help="two_stage: output size cap")
     ] = None,
+    with_session_card: Annotated[
+        bool,
+        typer.Option(
+            "--with-session-card",
+            help="default mode: add a session_card (summary, tags, suggested_start) per item",
+        ),
+    ] = False,
 ) -> None:
     """Redacted snippets of turns matching every query term (QUERY may be '' with
     --mode two_stage and a tag filter)."""
@@ -131,6 +138,7 @@ def search(
                     windows=windows,
                     window_turns=window_turns,
                     max_bytes=max_bytes,
+                    with_session_card=with_session_card,
                 )
             )
         )
@@ -154,18 +162,15 @@ def list_sessions(
 
     try:
         share = open_share(root, as_app, store=store)
-        typer.echo(
-            _dump(
-                share.list_sessions(
-                    app=app_name,
-                    since=since,
-                    limit=limit,
-                    offset=offset,
-                    with_archive_state=with_archive_state,
-                    archived_only=archived_only,
-                )
-            )
+        payload = share.list_sessions(
+            app=app_name,
+            since=since,
+            limit=limit,
+            offset=offset,
+            with_archive_state=with_archive_state,
+            archived_only=archived_only,
         )
+        typer.echo(_dump({**payload, "as_app": share.caller}))
     except (ConversationError, MemfwError) as exc:
         raise _fail(exc) from exc
 
@@ -184,8 +189,8 @@ def get(
         typer.Option(
             "--around",
             help=(
-                "Center on this store offset (the number after @ in a turn ref, "
-                "and session_card.suggested_start). Not a turn index. "
+                "Center on this store offset (a search item's offset, the number after @ in a ref, "
+                "or session_card.suggested_start). Not a turn index. "
                 "Ignores --start and --end. Unknown offset exits 2."
             ),
         ),
@@ -480,9 +485,7 @@ def status(
 
     try:
         config, vault = read_config(root)
-        result = WorkState(state_path(config, vault=vault)).status(
-            now=datetime.now(UTC), runs=runs
-        )
+        result = WorkState(state_path(config, vault=vault)).status(now=datetime.now(UTC), runs=runs)
         configured = backend_status(config)
         if configured is not None:  # only when vault.yaml names a backend
             result["backend"] = configured
@@ -499,8 +502,76 @@ def status(
         typer.echo(_dump(result))
     except (ConversationError, MemfwError) as exc:
         raise _fail(exc) from exc
-    if result.get("degraded") == "backend_not_in_use":
+    if result.get("degraded") == "backend_not_in_use" or result.get("worker_starved"):
         raise typer.Exit(1)
+
+
+@app.command("backfill")
+def backfill(
+    root: RootOption = None,
+    store: StoreOption = None,
+    state: Annotated[Path | None, typer.Option("--state")] = None,
+    checkpoint: Annotated[Path, typer.Option("--checkpoint")] = Path("backfill-checkpoint.json"),
+    batch_size: Annotated[int, typer.Option("--batch-size", min=1)] = 50,
+    max_batches: Annotated[int, typer.Option("--max-batches", min=1)] = 1,
+    project: Annotated[str, typer.Option("--project")] = "",
+    since: Annotated[str, typer.Option("--since")] = "",
+    until: Annotated[str, typer.Option("--until")] = "",
+    daily_usd: Annotated[float, typer.Option("--daily-usd", min=0)] = 1.0,
+    price_per_million: Annotated[float, typer.Option("--price-per-million", min=0)] = 0.45,
+    backend: Annotated[str, typer.Option("--backend")] = "extractive",
+    allow_cloud: Annotated[bool, typer.Option("--allow-cloud")] = False,
+    apply: Annotated[
+        bool, typer.Option("--apply", help="Actually process; default is dry-run")
+    ] = False,
+) -> None:
+    """Estimate or explicitly run a bounded, resumable backfill."""
+
+    from .adapter import SqliteStoreSource
+    from .backfill import BackfillOptions, run_backfill
+
+    try:
+        config, vault = read_config(root)
+        db = (
+            checked_location(store, config, vault=vault)
+            if store
+            else store_path(config, vault=vault)
+        )
+        policy = SharePolicy.from_config(config)
+        options = BackfillOptions(
+            batch_size=batch_size,
+            max_batches=max_batches,
+            project=project,
+            since=since,
+            until=until,
+            daily_usd=daily_usd,
+            price_per_million=price_per_million,
+            dry_run=not apply,
+        )
+        if not apply:
+            result = run_backfill(
+                SqliteStoreSource(db),
+                options=options,
+                policy=policy,
+            )
+        else:
+            state_file = (
+                checked_location(state, config, vault=vault)
+                if state
+                else state_path(config, vault=vault)
+            )
+            model = gated_loader(config)(backend, allow_cloud=allow_cloud)
+            result = run_backfill(
+                SqliteStoreSource(db),
+                WorkState(state_file),
+                backend=model,
+                checkpoint_path=checkpoint,
+                options=options,
+                policy=policy,
+            )
+    except (ConversationError, MemfwError, OSError, ValueError) as exc:
+        raise _fail(exc) from exc
+    typer.echo(_dump(result))
 
 
 @app.command("schedule")

@@ -122,9 +122,10 @@ def check_proxy_id(value: str) -> str:
     return value
 
 
-#: ``vault.yaml`` ``mcp:`` switches (MM2b, ``memfw.runtime.attachments``); both default off.
+#: ``vault.yaml`` ``mcp:`` boolean switches (default off).
 MCP_KEY: Final = "mcp"
-MCP_SWITCHES: Final = ("attachments", "local_originals")
+MCP_SWITCHES: Final = ("attachments", "local_originals", "fleet_compat", "notes_allow_local")
+NOTES_AUTO_SOURCES: Final = ("memfw", "qmd", "local")
 
 
 def validate_proxy_config(raw: dict[str, Any]) -> None:
@@ -137,6 +138,14 @@ def validate_proxy_config(raw: dict[str, Any]) -> None:
         for key in MCP_SWITCHES:
             if key in section and not isinstance(section[key], bool):
                 raise IntegrityError(f"mcp.{key} must be true or false")
+        if "notes_auto_source" in section:
+            auto_source = section["notes_auto_source"]
+            if auto_source is not None:
+                if not isinstance(auto_source, str):
+                    raise IntegrityError("mcp.notes_auto_source must be memfw, qmd or local")
+                normalized = auto_source.strip().lower()
+                if normalized and normalized not in NOTES_AUTO_SOURCES:
+                    raise IntegrityError("mcp.notes_auto_source must be memfw, qmd or local")
 
     value = raw.get(PROXY_MAX_BYTES_KEY)
     if PROXY_MAX_BYTES_KEY in raw and (

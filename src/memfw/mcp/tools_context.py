@@ -55,6 +55,7 @@ class ContextTools(GatewayBase):
         version, policy_name = self.runtime.context_request(v, policy)
         names = self.runtime.context_slots_request(version, slots)
         expected = self.runtime.context_if_version_request(version, if_version)
+        caller_app = self._effective_caller_app()
         repository = self._repo()
         if version == 1:
             return self.runtime.context_v1(repository, limit_tokens=limit_tokens)
@@ -63,7 +64,7 @@ class ContextTools(GatewayBase):
             policy_name=policy_name,
             limit_tokens=int(limit_tokens),
             slots=names,
-            app=self.app,
+            app=caller_app,
         )
         if expected is not None and pack.pack_version == expected:
             return {

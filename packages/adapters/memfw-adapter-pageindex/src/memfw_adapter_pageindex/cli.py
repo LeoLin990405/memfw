@@ -26,6 +26,7 @@ from typing import Any
 from .tree import (
     MAX_TREE_BYTES,
     TreeError,
+    _nesting_exceeds,
     build_markdown_tree,
     import_pageindex_tree,
     iter_nodes,
@@ -85,7 +86,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         else:
             if args.tree.stat().st_size > MAX_TREE_BYTES:
                 raise TreeError("too_large")
-            data = json.loads(args.tree.read_text(encoding="utf-8"))
+            text = args.tree.read_text(encoding="utf-8")
+            if _nesting_exceeds(text):
+                raise ValueError("nested too deeply")
+            data = json.loads(text)
             tree = import_pageindex_tree(
                 data,
                 args.source,

@@ -51,6 +51,7 @@ from datetime import UTC, datetime
 from typing import Any, Literal, Protocol
 
 from ._ports import (
+    CHANGE_EVENT_KIND,
     MEMORY_ID_RE,
     Availability,
     Candidate,
@@ -62,7 +63,10 @@ from ._ports import (
     check_name,
     validate_candidate,
 )
-from .fusion import DEFAULT_RRF_K, FusedHit, rrf_fuse
+from ._ports import (
+    PATH_REF_RE as PATH_REF_RE,
+)
+from .fusion import DEFAULT_RRF_K, FusedHit, FusionConfig, fill_fuse, rrf_fuse
 from .policy import FilterPolicy, MemoryMeta, Verdict, evaluate, segment_verdict
 from .resolve import AnyResolution, Resolution, Resolver, SegmentResolution, valid_segment
 from .routing import DefaultRouter, RouteDecision
@@ -318,6 +322,7 @@ class Coordinator:
         router: Router | None = None,
         total_timeout: float = DEFAULT_TOTAL_TIMEOUT,
         rrf_k: int = DEFAULT_RRF_K,
+        fusion: FusionConfig | None = None,
         clock: Callable[[], datetime] = lambda: datetime.now(UTC),
         timer: Callable[[], float] = time.monotonic,
         metrics_sink: Callable[[RecallMetrics], None] | None = None,
@@ -333,6 +338,8 @@ class Coordinator:
             raise ValueError("total_timeout must be a finite number")
         if not total_timeout > 0:
             raise ValueError("total_timeout must be positive")
+        if fusion is not None and not isinstance(fusion, FusionConfig):
+            raise ValueError("fusion must be a FusionConfig")
         self.providers: dict[str, RecallProvider] = {p.name: p for p in providers}
         self.order: tuple[str, ...] = tuple(names)
         self.resolvers = dict(resolvers)
@@ -343,6 +350,7 @@ class Coordinator:
         self.router: Router = router or DefaultRouter()
         self.total_timeout = float(total_timeout)
         self.rrf_k = rrf_k
+        self.fusion: FusionConfig = fusion if fusion is not None else FusionConfig()
         self.clock = clock
         self.timer = timer
         self.metrics_sink = metrics_sink
@@ -413,18 +421,24 @@ class Coordinator:
         limit = min(limit, MAX_LIMIT)
         started = self.timer()
         deadline = started + self.total_timeout
-        decision = self.router.route(query, self.order, lexical=self.lexical())
-        routed = tuple(name for name in decision.providers if name in self.providers)
+        active_order = tuple(name for name in self.order if self.config(name).weight > 0.0)
+        active_lexical = frozenset(name for name in self.lexical() if name in active_order)
+        decision = self.router.route(query, active_order, lexical=active_lexical)
+        routed = tuple(
+            name
+            for name in decision.providers
+            if name in self.providers and self.config(name).weight > 0.0
+        )
         outcomes = self._recall(query, routed, limit=limit, policy=policy, deadline=deadline)
         fallback_reason = ""
         if routed and not any(item.report.status == "ok" for item in outcomes.values()):
-            rest = tuple(name for name in self.order if name not in routed)
+            rest = tuple(name for name in active_order if name not in routed)
             if rest and self.timer() < deadline:
                 fallback_reason = "routed_providers_failed"
                 outcomes.update(
                     self._recall(query, rest, limit=limit, policy=policy, deadline=deadline)
                 )
-        tried = tuple(name for name in self.order if name in outcomes)
+        tried = tuple(name for name in active_order if name in outcomes)
         ok = [name for name in tried if outcomes[name].report.status == "ok"]
         resolutions, resolver_degraded = self._resolve(
             [candidate for name in ok for candidate in outcomes[name].candidates],
@@ -432,6 +446,7 @@ class Coordinator:
         )
         now = self.clock()
         verdicts: dict[str, Verdict] = {}
+        change_event_ids: set[str] = set()
         unresolved_refs: set[tuple[str, str]] = set()
         lists: list[tuple[str, list[str]]] = []
         first_candidate: dict[str, Candidate] = {}
@@ -466,6 +481,12 @@ class Coordinator:
                 if verdict is None:
                     verdict = self._verdict(resolution, policy, now)
                     verdicts[memory_id] = verdict
+                    if (
+                        verdict.kept
+                        and resolution.meta is not None
+                        and resolution.meta.is_change_event
+                    ):
+                        change_event_ids.add(memory_id)
                 if not verdict.kept:
                     continue
                 if memory_id not in kept:
@@ -491,9 +512,20 @@ class Coordinator:
                 dropped[verdict.reason] = dropped.get(verdict.reason, 0) + 1
         weights = {name: self.config(name).weight for name in ok}
         item_weights = {mid: verdict.weight for mid, verdict in verdicts.items() if verdict.kept}
-        fused = rrf_fuse(
-            lists, weights=weights, item_weights=item_weights, k=self.rrf_k, limit=limit
-        )
+        if self.fusion.mode == "fill":
+            fused = fill_fuse(
+                lists,
+                primary_providers=self.fusion.primary_providers,
+                memory_reserved_slots=self.fusion.memory_reserved_slots,
+                weights=weights,
+                item_weights=item_weights,
+                k=self.rrf_k,
+                limit=limit,
+            )
+        else:
+            fused = rrf_fuse(
+                lists, weights=weights, item_weights=item_weights, k=self.rrf_k, limit=limit
+            )
         scores_by_id: dict[str, dict[str, float]] = {}
         for name in ok:
             for candidate in outcomes[name].candidates:
@@ -525,7 +557,10 @@ class Coordinator:
                     ranks=item.ranks,
                     provider_scores=dict(scores_by_id.get(item.memory_id, {})),
                     labels=verdicts[item.memory_id].labels,
-                    extra=dict(first_candidate[item.memory_id].extra),
+                    extra=_hit_extra(
+                        first_candidate[item.memory_id],
+                        is_event=item.memory_id in change_event_ids,
+                    ),
                 )
                 for item in fused
             )
@@ -614,7 +649,8 @@ class Coordinator:
             latency = max(0.0, slot.finished_at - began) * 1000.0
             if slot.error is not None:
                 if isinstance(slot.error, ProviderUnavailable):
-                    report = ProviderReport(name, "unavailable", "unavailable", latency)
+                    reason = _code(getattr(slot.error, "code", None), "unavailable")
+                    report = ProviderReport(name, "unavailable", reason, latency)
                 else:
                     report = ProviderReport(name, "error", "exception", latency)
                 outcomes[name] = _Outcome(report, [])
@@ -738,6 +774,13 @@ def _resolver_call(resolver: Resolver, refs: list[str]) -> Callable[[], object]:
         return resolver.resolve(refs)
 
     return call
+
+
+def _hit_extra(candidate: Candidate, *, is_event: bool) -> dict[str, ExtraValue]:
+    extra = dict(candidate.extra)
+    if is_event:
+        extra["kind"] = CHANGE_EVENT_KIND
+    return extra
 
 
 def _segment_hit(

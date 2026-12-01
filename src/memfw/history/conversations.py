@@ -85,7 +85,7 @@ import re
 import sqlite3
 import stat
 import time
-from collections.abc import Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from contextlib import closing, contextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
@@ -95,6 +95,7 @@ from typing import Any
 from .index import HistoryError
 from .injected import has_content, strip_structural
 from .redact import has_secret, redact
+from .simple_fts import simple_fts_path, simple_library_path, sync_simple_fts
 from .sources.base import (
     ConversationRecord,
     Reader,
@@ -307,9 +308,18 @@ class IngestCounts:
 class ConversationStore:
     """SQLite store of redacted conversation turns (local derived data)."""
 
-    def __init__(self, db: Path | str, *, optout: OptOut | None = None) -> None:
+    def __init__(
+        self,
+        db: Path | str,
+        *,
+        optout: OptOut | None = None,
+        simple_path: str | None = None,
+        simple_loader: Callable[[sqlite3.Connection], None] | None = None,
+    ) -> None:
         self.db = Path(db)
         self.optout = optout or OptOut()
+        self._simple_path = simple_path
+        self._simple_loader = simple_loader
         self._force = False
         self._settled: datetime | None = None
         self._now = datetime.now(UTC)
@@ -613,6 +623,17 @@ class ConversationStore:
                     (len(prefix), prefix),
                 )
                 counts.extra["opted_out"] = True
+                if (
+                    counts.records_dropped
+                    and (self._simple_loader is not None or simple_library_path(self._simple_path))
+                    and simple_fts_path(self.db).exists()
+                ):
+                    sync_simple_fts(
+                        self.db,
+                        connection,
+                        simple_path=self._simple_path,
+                        simple_loader=self._simple_loader,
+                    )
                 return counts
             self._force = self._optout_changed(connection, reader.agent)
             relabel = self._labels_changed(connection, reader.agent)
@@ -639,6 +660,17 @@ class ConversationStore:
                 # and is re-read once it settles, so it does not keep the pass open.
                 self._save_labels_version(connection, reader.agent)
             counts.extra["relabelled"] = relabel
+            if self._simple_loader is not None or simple_library_path(self._simple_path):
+                changed = bool(
+                    counts.records_new or counts.records_updated or counts.records_dropped
+                )
+                if changed or not simple_fts_path(self.db).exists():
+                    sync_simple_fts(
+                        self.db,
+                        connection,
+                        simple_path=self._simple_path,
+                        simple_loader=self._simple_loader,
+                    )
         return counts
 
     def _guarded(

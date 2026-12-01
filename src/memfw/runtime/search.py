@@ -11,9 +11,10 @@ what the server built before.
 from __future__ import annotations
 
 import hashlib
+import inspect
 import os
 import threading
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -24,6 +25,14 @@ from memfw.core.repository import Repository
 from memfw.index import readonly
 from memfw.memory_hybrid import MemoryHybridRetriever
 from memfw.retrieval.multihop import search_multihop
+from memfw.searchable import (
+    CHANGE_EVENT_KIND,
+    PROGRESS_EVENTS_LIMIT,
+    PROGRESS_INTENT,
+    SEARCHABLE_SCOPES,
+    is_change_event,
+    validate_searchable_scope,
+)
 
 if TYPE_CHECKING:
     from .runtime import Runtime
@@ -72,6 +81,321 @@ def _recorded_at_of(path: Path) -> str | None:
     return result
 
 
+_YAML_DOUBLE_ESCAPES: dict[str, str] = {
+    "0": "\x00",
+    "a": "\x07",
+    "b": "\x08",
+    "t": "\t",
+    "\t": "\t",
+    "n": "\n",
+    "v": "\x0b",
+    "f": "\x0c",
+    "r": "\r",
+    "e": "\x1b",
+    " ": " ",
+    '"': '"',
+    "/": "/",
+    "\\": "\\",
+    "N": "\u0085",
+    "_": "\u00a0",
+    "L": "\u2028",
+    "P": "\u2029",
+}
+
+
+def _strip_yaml_comment(line: str) -> str:
+    """Strip an unquoted YAML ``# comment`` from ``line``."""
+
+    in_single = False
+    in_double = False
+    escaped = False
+    i = 0
+    n = len(line)
+    while i < n:
+        ch = line[i]
+        if in_single:
+            if ch == "'":
+                if i + 1 < n and line[i + 1] == "'":
+                    i += 2
+                    continue
+                in_single = False
+        elif in_double:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_double = False
+        else:
+            prev = line[i - 1] if i > 0 else ""
+            if ch == "'" and (i == 0 or prev in (" ", "\t", "[", ",", ":", "-", "{")):
+                in_single = True
+            elif ch == '"' and (i == 0 or prev in (" ", "\t", "[", ",", ":", "-", "{")):
+                in_double = True
+            elif ch == "#" and (i == 0 or prev in (" ", "\t", "'", '"', "]", "}")):
+                return line[:i]
+        i += 1
+    return line
+
+
+def _unquote_yaml_scalar(token: str) -> str | None:
+    """Decode one YAML single-quoted, double-quoted, or plain scalar; ``None`` if invalid/null."""
+
+    s = token.strip()
+    if not s:
+        return None
+    if s[0] == "'":
+        out: list[str] = []
+        i = 1
+        n = len(s)
+        closed = False
+        while i < n:
+            ch = s[i]
+            if ch == "'":
+                if i + 1 < n and s[i + 1] == "'":
+                    out.append("'")
+                    i += 2
+                    continue
+                closed = True
+                i += 1
+                break
+            out.append(ch)
+            i += 1
+        if not closed or i != n:
+            return None
+        return "".join(out)
+    if s[0] == '"':
+        out = []
+        i = 1
+        n = len(s)
+        closed = False
+        while i < n:
+            ch = s[i]
+            if ch == '"':
+                closed = True
+                i += 1
+                break
+            if ch == "\\":
+                i += 1
+                if i >= n:
+                    return None
+                esc = s[i]
+                if esc in _YAML_DOUBLE_ESCAPES:
+                    out.append(_YAML_DOUBLE_ESCAPES[esc])
+                    i += 1
+                elif esc in ("x", "u", "U"):
+                    width = 2 if esc == "x" else (4 if esc == "u" else 8)
+                    hex_part = s[i + 1 : i + 1 + width]
+                    if len(hex_part) != width:
+                        return None
+                    try:
+                        code = int(hex_part, 16)
+                    except ValueError:
+                        return None
+                    if code > 0x10FFFF or 0xD800 <= code <= 0xDFFF:
+                        return None
+                    out.append(chr(code))
+                    i += 1 + width
+                else:
+                    return None
+                continue
+            out.append(ch)
+            i += 1
+        if not closed or i != n:
+            return None
+        return "".join(out)
+    if s in {"null", "Null", "NULL", "~"} or s.startswith(("[", "{", "]", "}")):
+        return None
+    return s
+
+
+def _scan_flow(text: str) -> tuple[list[str], int | None, bool, bool]:
+    """Tokenize a YAML flow list ``[...]`` at quote/bracket depth 0.
+
+    Returns ``(tokens, closed_at, has_error, unclosed_quote)``.
+    """
+
+    s = text.strip()
+    if not s.startswith("["):
+        return [], None, True, False
+    n = len(s)
+    depth = 1
+    brace_depth = 0
+    in_single = False
+    in_double = False
+    escaped = False
+    token_start = 1
+    tokens: list[str] = []
+    closed_at: int | None = None
+    i = 1
+    while i < n:
+        ch = s[i]
+        if in_single:
+            if ch == "'":
+                if i + 1 < n and s[i + 1] == "'":
+                    i += 2
+                    continue
+                in_single = False
+        elif in_double:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_double = False
+        else:
+            prev = s[i - 1]
+            if ch == "'" and prev in (" ", "\t", "\n", "[", ",", "{"):
+                in_single = True
+            elif ch == '"' and prev in (" ", "\t", "\n", "[", ",", "{"):
+                in_double = True
+            elif ch == "[":
+                depth += 1
+            elif ch == "{":
+                brace_depth += 1
+            elif ch == "}":
+                brace_depth -= 1
+                if brace_depth < 0:
+                    return [], None, True, False
+            elif ch == "]":
+                depth -= 1
+                if depth == 0:
+                    if brace_depth != 0:
+                        return [], None, True, False
+                    tokens.append(s[token_start:i])
+                    closed_at = i
+                    break
+                if depth < 0:
+                    return [], None, True, False
+            elif ch == "," and depth == 1 and brace_depth == 0:
+                tokens.append(s[token_start:i])
+                token_start = i + 1
+        i += 1
+    unclosed_quote = in_single or in_double or escaped
+    if closed_at is None or unclosed_quote:
+        return [], closed_at, True, unclosed_quote
+    if s[closed_at + 1 :].strip():
+        return [], closed_at, True, False
+    return tokens, closed_at, False, False
+
+
+def _parse_flow_list(text: str) -> list[str]:
+    """Parse an inline YAML flow list ``[...]``; fail open to ``[]`` on malformed syntax."""
+
+    tokens, _closed_at, has_error, _unclosed_quote = _scan_flow(text)
+    if has_error:
+        return []
+    tags: list[str] = []
+    for idx, raw_token in enumerate(tokens):
+        cleaned = raw_token.strip()
+        if not cleaned:
+            if idx == len(tokens) - 1:
+                continue
+            return []
+        value = _unquote_yaml_scalar(cleaned)
+        if value is None:
+            if cleaned.startswith(('"', "'")):
+                return []
+            continue
+        if value:
+            tags.append(value)
+    return tags
+
+
+def _parse_flow_from_lines(first: str, lines: list[str], start: int) -> list[str]:
+    """Parse an inline or multi-line YAML flow list starting with ``first`` at ``lines[start]``."""
+
+    _, closed_at, _, unclosed_quote = _scan_flow(first)
+    if unclosed_quote:
+        return []
+    if closed_at is not None:
+        return _parse_flow_list(first)
+    parts = [first]
+    for line in lines[start + 1 :]:
+        nxt = _strip_yaml_comment(line).strip()
+        if not nxt:
+            continue
+        if not line.startswith((" ", "\t")) and not nxt.startswith(("]", ",", '"', "'")):
+            return []
+        parts.append(nxt)
+        combined = " ".join(parts)
+        _, combined_closed, _, combined_unclosed = _scan_flow(combined)
+        if combined_unclosed:
+            return []
+        if combined_closed is not None:
+            return _parse_flow_list(combined)
+    return []
+
+
+def _frontmatter_tags(raw: bytes) -> list[str]:
+    """Extract top-level ``tags:`` strings from raw frontmatter without YAML parsing."""
+
+    text = raw.replace(b"\r\n", b"\n")
+    if not text.startswith(b"---\n"):
+        return []
+    end = text.find(b"\n---\n", 3)
+    if end < 0 and text.endswith(b"\n---"):
+        end = len(text) - 4
+    block = text[4:] if end < 0 else text[4:end]
+    lines = block.decode("utf-8", "replace").splitlines()
+    tags: list[str] = []
+    in_tags = False
+    for idx, line in enumerate(lines):
+        if not in_tags:
+            if not line.startswith("tags:"):
+                continue
+            rest = _strip_yaml_comment(line[5:]).strip()
+            if not rest:
+                in_tags = True
+                continue
+            if rest.startswith("["):
+                return _parse_flow_from_lines(rest, lines, idx)
+            return tags
+        stripped_raw = line.strip()
+        if not stripped_raw or stripped_raw.startswith("#"):
+            continue
+        if not line.startswith((" ", "\t", "-")):
+            break
+        if stripped_raw == "---":
+            break
+        if stripped_raw == "-":
+            continue
+        if stripped_raw.startswith("-") and stripped_raw[1] in (" ", "\t"):
+            item_text = _strip_yaml_comment(stripped_raw[1:]).strip()
+            if not item_text:
+                continue
+            value = _unquote_yaml_scalar(item_text)
+            if value is None:
+                if item_text.startswith(('"', "'")):
+                    return []
+                continue
+            if value:
+                tags.append(value)
+            continue
+        if not tags and stripped_raw.startswith("[") and line.startswith((" ", "\t")):
+            return _parse_flow_from_lines(stripped_raw, lines, idx)
+        break
+    return tags
+
+
+def _frontmatter_epistemic(raw: bytes) -> tuple[str | None, str]:
+    return (
+        _frontmatter_scalar(raw, "epistemic") or None,
+        _frontmatter_scalar(raw, "causal") or "none",
+    )
+
+
+def _frontmatter_scan(path: Path) -> tuple[str | None, str, list[str]]:
+    """Read ``(epistemic, causal, tags)`` from one memory file without YAML parsing."""
+
+    try:
+        with path.open("rb") as handle:
+            raw = handle.read(_FRONTMATTER_SCAN_BYTES)
+    except OSError:
+        return None, "none", []
+    return (*_frontmatter_epistemic(raw), _frontmatter_tags(raw))
+
+
 def _epistemic_labels_of(path: Path) -> tuple[str | None, str]:
     """``(epistemic, causal)`` from one memory file's frontmatter.
 
@@ -86,9 +410,7 @@ def _epistemic_labels_of(path: Path) -> tuple[str | None, str]:
             raw = handle.read(_FRONTMATTER_SCAN_BYTES)
     except OSError:
         return None, "none"
-    return _frontmatter_scalar(raw, "epistemic") or None, (
-        _frontmatter_scalar(raw, "causal") or "none"
-    )
+    return _frontmatter_epistemic(raw)
 
 
 def _content_hash(path: Path) -> str:
@@ -262,9 +584,17 @@ def _index_row(
     }
     # The two labels an answering agent must see. An old file has no
     # epistemic type; ``causal`` defaults to ``none``.
-    epistemic_label, causal_label = _epistemic_labels_of(memory_path)
+    if "tags" in item:
+        epistemic_label, causal_label = _epistemic_labels_of(memory_path)
+        scanned_tags: list[str] = []
+    else:
+        epistemic_label, causal_label, scanned_tags = _frontmatter_scan(memory_path)
     row["epistemic"] = epistemic_label
     row["causal"] = causal_label
+    if item.get("kind") == CHANGE_EVENT_KIND or (
+        is_change_event(item) if "tags" in item else is_change_event({"tags": scanned_tags})
+    ):
+        row["kind"] = CHANGE_EVENT_KIND
     readonly.read_path.annotate(
         row,
         provenance=str(item.get("provenance") or ""),
@@ -314,6 +644,8 @@ def _document_row(
         or _content_hash(repository.root / "memories" / f"{document.id}.md"),
     }
     _annotate_hit(row, document, item, why=str(item.get("why") or why))
+    if is_change_event(document) or item.get("kind") == CHANGE_EVENT_KIND:
+        row["kind"] = CHANGE_EVENT_KIND
     return row
 
 
@@ -329,6 +661,20 @@ def checked_scope(scope: object) -> str:
     if len(scope) > _MAX_SCOPE_CHARS:
         raise ValueError("scope too long")
     return scope.strip()
+
+
+def resolve_scopes(scope: object, search_scope: str | None) -> tuple[str, str]:
+    """Resolve ``(doc_scope, ontology_scope)`` from ``scope`` and ``search_scope``."""
+
+    if search_scope is not None:
+        doc_scope = validate_searchable_scope(search_scope, allow_empty=False)
+        cleaned = checked_scope(scope)
+        ontology_scope = "" if cleaned in SEARCHABLE_SCOPES or cleaned == "" else cleaned
+        return doc_scope, ontology_scope
+    cleaned = checked_scope(scope)
+    if cleaned in SEARCHABLE_SCOPES:
+        return cleaned, ""
+    return "memories", cleaned
 
 
 def _alias_candidates(
@@ -405,6 +751,8 @@ def _alias_candidates(
             sot_version=version,
             why=why,
         )
+        if is_change_event(meta):
+            row["kind"] = CHANGE_EVENT_KIND
         rows.append(row)
     return rows, ambiguities, None
 
@@ -436,6 +784,499 @@ def _corroborate(repository: Repository, rows: list[dict[str, Any]], *, app: str
     rows_corroboration(repository, rows, app=app)
 
 
+def _supports_kwarg(target: Any, name: str) -> bool:
+    """Return True if ``target`` accepts keyword argument ``name`` or ``**kwargs``."""
+
+    try:
+        params = inspect.signature(target).parameters
+    except (TypeError, ValueError):
+        return False
+    return name in params or any(
+        param.kind is inspect.Parameter.VAR_KEYWORD for param in params.values()
+    )
+
+
+def _is_change_event_row(row: Mapping[str, Any]) -> bool:
+    return row.get("kind") == CHANGE_EVENT_KIND
+
+
+#: Source name of the change-event channel's scope row (``memfw.recall.kernel``).
+EVENTS_SCOPE_SOURCE = "events"
+
+
+def _provider_scope_rows(
+    recall_metrics: Mapping[str, Any],
+    hits: Sequence[Mapping[str, Any]] | None,
+    notes: Sequence[Mapping[str, Any]] = (),
+) -> list[dict[str, Any]]:
+    """One scope row per provider of a ``two_stage`` round (searchable-memory-v1 §3).
+
+    The same fields as the recall kernel's ``SourceScope`` minus timings
+    (``recall_metrics`` keeps those), so the row is stable between calls.
+    ``hits`` credits ``hit_count`` with the final rows that name the provider;
+    ``None`` is the events round, whose hits stay on the events row.
+    ``notes`` are the note sections returned in ``payload["notes"]``: the
+    notes channel's own hits, counted in every round, events open or not.
+    This differs on purpose from the kernel's ``SourceScope.hit_count``, which
+    leaves ``result.segments`` out (source-split-report-v1 §3 item 6):
+    searchable-memory-v1 §3 has every channel count its own returned hits.
+    Rows are per provider, so a provider that answers both memory and note
+    refs counts both. A provider that did not answer ``ok`` counts no hit, as
+    in the kernel.
+    """
+
+    out: list[dict[str, Any]] = []
+    for report in recall_metrics.get("providers") or ():
+        name = str(report.get("name") or "")
+        status = str(report.get("status") or "error")
+        ok = status == "ok"
+        count = 0
+        if ok:
+            own = [*(hits or ()), *notes]
+            count = sum(1 for hit in own if name in (hit.get("providers") or ()))
+        out.append(
+            {
+                "source": name,
+                "status": status,
+                "reason": "" if ok else str(report.get("reason") or status),
+                "candidate_count": int(report.get("candidates") or 0),
+                "hit_count": count,
+            }
+        )
+    return out
+
+
+def _events_scope_row(event_rows: Sequence[Mapping[str, Any]], hit_count: int) -> dict[str, Any]:
+    """The one extra scope row for the events round (``source: events``).
+
+    Status and reason are the first provider's that was not ``ok``; then
+    ``hit_count`` is 0, as ``memfw.recall.kernel._events_channel_row`` does.
+    """
+
+    status = "ok"
+    reason = ""
+    candidates = 0
+    for row in event_rows:
+        candidates += int(row.get("candidate_count") or 0)
+        if status == "ok" and row.get("status") != "ok":
+            status = str(row.get("status") or "error")
+            reason = str(row.get("reason") or "")
+    return {
+        "source": EVENTS_SCOPE_SOURCE,
+        "status": status,
+        "reason": reason,
+        "candidate_count": candidates,
+        "hit_count": hit_count if status == "ok" else 0,
+    }
+
+
+def _attach_scope_rows(
+    payload: dict[str, Any],
+    doc_scope: str,
+    events_round_metrics: Mapping[str, Any] | None,
+) -> None:
+    """Set ``payload["scopes"]`` for a ``two_stage`` answer (searchable-memory-v1 §3).
+
+    Each row counts its own channel only. Note sections sit in
+    ``payload["notes"]``, apart from ``results``, so the notes provider's row
+    counts them in every case below; a memory provider's row counts the
+    memory rows in ``results``.
+
+    ``scope="events"``: the only round is the events round, so memory
+    provider rows count no hit and the events row counts ``results``. A second
+    events round (``scope="all"`` or ``intent="progress"``;
+    ``events_round_metrics`` is its ``recall_metrics``): provider rows count
+    ``results`` and ``notes`` only, and the events row counts ``events``.
+    Otherwise events are off and there is no events row. Call it after the
+    rows are final, so the counts match what is returned.
+    """
+
+    main_metrics = payload.get("recall_metrics") or {}
+    results = list(payload.get("results") or [])
+    notes = list(payload.get("notes") or [])
+    if doc_scope == "events":
+        rows = _provider_scope_rows(main_metrics, None, notes)
+        rows.append(_events_scope_row(rows, len(results)))
+    else:
+        rows = _provider_scope_rows(main_metrics, results, notes)
+        if events_round_metrics is not None:
+            event_rows = _provider_scope_rows(events_round_metrics, None)
+            rows.append(_events_scope_row(event_rows, len(payload.get("events") or [])))
+    payload["scopes"] = rows
+
+
+def _withhold_private_events(
+    runtime: Runtime, repository: Repository, rows: list[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    """Drop the change-event rows the strict recall policy withholds for privacy.
+
+    searchable-memory-v1 §5/§6 row 2: a change event is returned only under
+    the existing privacy rules. ``policy=strict`` already drops a private
+    event (``recall_metrics.dropped.privacy``); the other paths (``mode=fts``
+    and the other modes, ``policy=compat_fts``) apply no privacy rule without
+    a Runtime clearance. Every change-event row is therefore judged here
+    exactly as the strict filter judges it: the vault document's privacy
+    class (the ``privacy`` field, ``privacy:`` tags and ``sensitivity:``
+    tags/key, strictest wins, plus the lifecycle meta-index's ``privacy``
+    when the event joins it, as ``VaultIdResolver`` reads it; see
+    ``memfw.recall.builtin.document_meta``) must be in the strict policy's
+    default clearance. An event that cannot be read, or whose meta-index
+    cannot be read, is dropped (fail closed). Ordinary memories are returned
+    unchanged, so the compatibility behaviour of memory rows does not move.
+    """
+
+    if not any(_is_change_event_row(row) for row in rows):
+        return rows
+    from memfw.projection import Lifecycle, load_lifecycle
+    from memfw.recall.builtin import document_meta
+    from memfw.recall.policy import DEFAULT_CLEARANCE
+
+    # The same meta-index the strict resolver reads: the operator's
+    # ``lifecycle_source``, else the vault's default file.
+    try:
+        source = runtime.recall_wiring(repository).lifecycle_source
+        lifecycle = load_lifecycle(repository.root, source)
+    except Exception:  # noqa: BLE001 - a bad wiring must not widen access
+        lifecycle = Lifecycle(unreadable=True)
+
+    kept: list[dict[str, Any]] = []
+    for row in rows:
+        if not _is_change_event_row(row):
+            kept.append(row)
+            continue
+        try:
+            document = repository.get(str(row.get("id") or ""))
+        except (MemfwError, OSError, ValueError):
+            continue
+        meta = document_meta(document, lifecycle)
+        if lifecycle.unreadable and meta.lifecycle_join == "unjoined":
+            continue  # the meta-index's privacy cannot be read
+        privacy, _mismatch = meta.privacy_class()
+        if privacy != "unknown" and privacy in DEFAULT_CLEARANCE:
+            kept.append(row)
+    return kept
+
+
+def _withhold_private_events_in(
+    runtime: Runtime, repository: Repository, payload: dict[str, Any]
+) -> None:
+    """``_withhold_private_events`` on ``results`` and, when present, ``events``."""
+
+    payload["results"] = _withhold_private_events(
+        runtime, repository, list(payload.get("results") or [])
+    )
+    if payload.get("events"):
+        payload["events"] = _withhold_private_events(runtime, repository, list(payload["events"]))
+
+
+def _filter_rows(
+    rows: list[dict[str, Any]], *, only_events: bool, include_events: bool
+) -> list[dict[str, Any]]:
+    if only_events:
+        return [row for row in rows if _is_change_event_row(row)]
+    if include_events:
+        return rows
+    return [row for row in rows if not _is_change_event_row(row)]
+
+
+def _build_rows(
+    repository: Repository, items: Sequence[dict[str, Any]], *, why: str
+) -> list[dict[str, Any]]:
+    rows: list[dict[str, Any]] = []
+    for offset, item in enumerate(items):
+        if "memory_type" in item:
+            rows.append(_index_row(repository, item, offset, why=why))
+            continue
+        document = repository.get(item["id"])
+        rows.append(_document_row(repository, document, item, why=why))
+    return rows
+
+
+def _fts_raw(
+    runtime: Runtime,
+    repository: Repository,
+    query: str,
+    page: int,
+    *,
+    source: str,
+    include_history: bool,
+    as_of: str | None,
+    fts_scope: str,
+    include_change_events: bool | None,
+    client_message: ClientMessage,
+) -> dict[str, Any]:
+    runtime.ensure_index(repository)
+    # With an allow-list and no explicit source, ask the shared reader
+    # once per allowed source so the SQL filters by source before the
+    # page cap: filtering one capped page afterwards could return
+    # fewer than ``limit`` hits, or none, while allowed hits exist.
+    sources = [source] if source or not runtime.allowed_sources else runtime.allowed_sources
+    merged: list[dict[str, Any]] = []
+    merged_events: list[dict[str, Any]] | None = None
+    fts_errors: list[str] = []
+    fts_ambiguity: list[Any] = []
+    supports_inc = _supports_kwarg(readonly.search_vault, "include_change_events")
+    fetch_limit = max(page, 50) if fts_scope in ("events", "all") and not supports_inc else page
+    extra_kwargs: dict[str, Any] = {}
+    if supports_inc and include_change_events is not None:
+        extra_kwargs["include_change_events"] = include_change_events
+    for each in dict.fromkeys(sources):
+        payload = readonly.search_vault(
+            repository.root,
+            query,
+            limit=fetch_limit,
+            source=each,
+            tenant=runtime.tenant,
+            include_history=include_history,
+            as_of=as_of,
+            scope=fts_scope,
+            clearance=runtime.clearance,
+            **extra_kwargs,
+        )
+        merged.extend(
+            item
+            for item in payload["results"]
+            if not runtime.allowed_sources or item["source"] in runtime.allowed_sources
+        )
+        if "events" in payload:
+            if merged_events is None:
+                merged_events = []
+            merged_events.extend(
+                item
+                for item in payload["events"]
+                if not runtime.allowed_sources or item["source"] in runtime.allowed_sources
+            )
+        for message in payload.get("errors") or []:
+            text = client_message(str(message), repository.root)
+            if text not in fts_errors:
+                fts_errors.append(text)
+        for entry in payload.get("ambiguity") or []:
+            if entry not in fts_ambiguity:
+                fts_ambiguity.append(entry)
+    if len(sources) > 1:
+        merged.sort(key=lambda item: -float(item.get("score") or 0.0))
+        if merged_events is not None:
+            merged_events.sort(key=lambda item: -float(item.get("score") or 0.0))
+    out: dict[str, Any] = {
+        "mode": "fts",
+        "degraded": False,
+        "errors": fts_errors,
+        "model_versions": {},
+        "results": merged[:fetch_limit],
+    }
+    if merged_events is not None:
+        out["events"] = merged_events[:fetch_limit]
+    if fts_ambiguity:
+        out["ambiguity"] = fts_ambiguity
+    return out
+
+
+def _clamped_page(limit: int, *, mode: str) -> int:
+    raw = int(limit)
+    floor = 0 if mode in ("hybrid", "vector") else 1
+    return max(floor, min(raw, 50))
+
+
+def _single_mode_channel(
+    runtime: Runtime,
+    repository: Repository,
+    query: str,
+    limit: int,
+    *,
+    mode: str,
+    source: str,
+    include_history: bool,
+    as_of: str | None,
+    rounds: int | None,
+    ontology_scope: str,
+    target_scope: str,
+    include_change_events: bool,
+    client_message: ClientMessage,
+) -> tuple[
+    dict[str, Any], list[dict[str, Any]], list[Any], str | None, list[dict[str, Any]] | None
+]:
+    concepts = repository.root / "concepts"
+    expand = concepts.is_dir() and not concepts.is_symlink()
+    page = _clamped_page(limit, mode=mode)
+    if mode == "fts":
+        fts_scope = (
+            "events"
+            if target_scope == "events"
+            else ("all" if target_scope == "all" and not ontology_scope else ontology_scope)
+        )
+        include_arg = (
+            include_change_events
+            if target_scope == "memories" and include_change_events
+            else None
+        )
+        result = _fts_raw(
+            runtime,
+            repository,
+            query,
+            page,
+            source=source,
+            include_history=include_history,
+            as_of=as_of,
+            fts_scope=fts_scope,
+            include_change_events=include_arg,
+            client_message=client_message,
+        )
+        rows = _build_rows(repository, result["results"], why="lexical")
+        rows = _cleared_rows(runtime, repository, rows)
+        rows = _filter_rows(
+            rows,
+            only_events=(target_scope == "events"),
+            include_events=(target_scope == "memories" and include_change_events),
+        )[:page]
+        event_rows: list[dict[str, Any]] | None = None
+        if target_scope == "all":
+            if "events" in result:
+                raw_events = result["events"]
+            else:
+                raw_events = _fts_raw(
+                    runtime,
+                    repository,
+                    query,
+                    page,
+                    source=source,
+                    include_history=include_history,
+                    as_of=as_of,
+                    fts_scope="events",
+                    include_change_events=None,
+                    client_message=client_message,
+                )["results"]
+            built_events = _build_rows(repository, raw_events, why="lexical")
+            cleared_events = _cleared_rows(runtime, repository, built_events)
+            seen_ids = {str(row["id"]) for row in rows}
+            event_rows = [
+                row
+                for row in _filter_rows(cleared_events, only_events=True, include_events=True)
+                if str(row["id"]) not in seen_ids
+            ][:page]
+        return result, rows, list(result.get("ambiguity") or []), None, event_rows
+
+    if mode == "multihop":
+        runtime.ensure_index(repository)
+        parsed_as_of = None
+        if as_of:
+            parsed_as_of = datetime.fromisoformat(as_of)
+            if parsed_as_of.tzinfo is None or parsed_as_of.utcoffset() is None:
+                raise ValueError("as_of must include a timezone")
+        extra_mh: dict[str, Any] = {}
+        if target_scope == "events":
+            if _supports_kwarg(search_multihop, "only_change_events"):
+                extra_mh["only_change_events"] = True
+            elif _supports_kwarg(search_multihop, "include_change_events"):
+                extra_mh["include_change_events"] = True
+        elif include_change_events and _supports_kwarg(search_multihop, "include_change_events"):
+            extra_mh["include_change_events"] = True
+        need_oversample = (
+            target_scope == "events" and "only_change_events" not in extra_mh
+        ) or (
+            target_scope == "memories"
+            and not include_change_events
+            and not _supports_kwarg(search_multihop, "include_change_events")
+        )
+        result = search_multihop(
+            repository,
+            query,
+            limit=50 if (expand or need_oversample) else page,
+            tenant=runtime.tenant,
+            source=source,
+            allowed_sources=runtime.allowed_sources,
+            include_history=include_history,
+            as_of=parsed_as_of,
+            rounds=rounds,
+            **extra_mh,
+        )
+    else:
+        retriever = _retriever(runtime, repository)
+        extra_hr: dict[str, Any] = {}
+        if target_scope == "events":
+            if _supports_kwarg(retriever.search, "only_change_events"):
+                extra_hr["only_change_events"] = True
+            elif _supports_kwarg(retriever.search, "include_change_events"):
+                extra_hr["include_change_events"] = True
+        elif include_change_events and _supports_kwarg(retriever.search, "include_change_events"):
+            extra_hr["include_change_events"] = True
+        need_oversample = (
+            target_scope == "events" and "only_change_events" not in extra_hr
+        ) or (
+            target_scope == "memories"
+            and not include_change_events
+            and not _supports_kwarg(retriever.search, "include_change_events")
+        )
+        result = retriever.search(
+            query,
+            limit=50 if (expand or need_oversample) and page else page,
+            mode=mode,
+            source=source,
+            include_history=include_history,
+            as_of=as_of,
+            tenant=runtime.tenant,
+            **extra_hr,
+        )
+
+    why = "lexical" if result["mode"] == "fts" else "semantic"
+    rows = _build_rows(repository, result["results"], why=why)
+    alias_rows: list[dict[str, Any]] = []
+    ambiguities: list[Any] = []
+    alias_note: str | None = None
+    if expand and page:
+        alias_rows, ambiguities, alias_note = _alias_candidates(
+            runtime,
+            repository,
+            query,
+            source=source,
+            include_history=include_history,
+            as_of=as_of,
+            scope=ontology_scope,
+            client_message=client_message,
+        )
+        if alias_rows:
+            alias_rows = _cleared_rows(runtime, repository, alias_rows)
+            alias_rows = _filter_rows(
+                alias_rows,
+                only_events=(target_scope == "events"),
+                include_events=(target_scope == "memories" and include_change_events),
+            )
+    if alias_rows:
+        from memfw.ontology.expand import fuse_rows
+
+        rows = fuse_rows(rows, alias_rows, limit=max(page, 50))
+    rows = _cleared_rows(runtime, repository, rows)
+    rows = _filter_rows(
+        rows,
+        only_events=(target_scope == "events"),
+        include_events=(target_scope == "memories" and include_change_events),
+    )
+    if (
+        target_scope == "events"
+        and mode in ("hybrid", "vector")
+        and not rows
+        and page > 0
+        and (runtime.embedder is None or result["mode"] == "fts")
+    ):
+        fts_events = _fts_raw(
+            runtime,
+            repository,
+            query,
+            page,
+            source=source,
+            include_history=include_history,
+            as_of=as_of,
+            fts_scope="events",
+            include_change_events=None,
+            client_message=client_message,
+        )
+        rows = _build_rows(repository, fts_events["results"], why="lexical")
+        rows = _cleared_rows(runtime, repository, rows)
+        rows = _filter_rows(rows, only_events=True, include_events=True)
+    if len(rows) > page:
+        rows = rows[:page]
+    return result, rows, ambiguities, alias_note, None
+
+
 def memory_search(
     runtime: Runtime,
     repository: Repository,
@@ -452,6 +1293,9 @@ def memory_search(
     labels: bool,
     client_message: ClientMessage,
     app: str | None = None,
+    include_change_events: bool = False,
+    intent: str | None = None,
+    search_scope: str | None = None,
 ) -> dict[str, Any]:
     """One ``memory_search`` call on the caller's open vault.
 
@@ -461,8 +1305,14 @@ def memory_search(
     ``corroboration`` field to every row, in every mode, as ``app`` sees it.
     """
 
+    doc_scope, ontology_scope = resolve_scopes(scope, search_scope)
     if mode == "two_stage":
-        payload = _search_two_stage(
+        change_event_mode = (
+            "only"
+            if doc_scope == "events"
+            else ("include" if doc_scope == "memories" and include_change_events else "exclude")
+        )
+        two_stage_payload = _search_two_stage(
             runtime,
             repository,
             query,
@@ -470,125 +1320,68 @@ def memory_search(
             source=source,
             include_history=include_history,
             as_of=as_of,
-            scope=scope,
+            scope=ontology_scope,
             policy=policy,
             client_message=client_message,
+            change_event_mode=change_event_mode,
         )
-        if labels:
-            _corroborate(repository, payload["results"], app=app)
-        return payload
-    concepts = repository.root / "concepts"
-    expand = concepts.is_dir() and not concepts.is_symlink()
-    if mode == "multihop":
-        page = max(1, min(limit, 50))
-        runtime.ensure_index(repository)
-        parsed_as_of = None
-        if as_of:
-            parsed_as_of = datetime.fromisoformat(as_of)
-            if parsed_as_of.tzinfo is None or parsed_as_of.utcoffset() is None:
-                raise ValueError("as_of must include a timezone")
-        result = search_multihop(
-            repository,
-            query,
-            limit=50 if expand else page,
-            tenant=runtime.tenant,
-            source=source,
-            allowed_sources=runtime.allowed_sources,
-            include_history=include_history,
-            as_of=parsed_as_of,
-            rounds=rounds,
-        )
-    elif mode == "fts":
-        page = max(1, min(int(limit), 50))
-        runtime.ensure_index(repository)
-        # With an allow-list and no explicit source, ask the shared reader
-        # once per allowed source so the SQL filters by source before the
-        # page cap: filtering one capped page afterwards could return
-        # fewer than ``limit`` hits, or none, while allowed hits exist.
-        sources = [source] if source or not runtime.allowed_sources else runtime.allowed_sources
-        merged: list[dict[str, Any]] = []
-        fts_errors: list[str] = []
-        fts_ambiguity: list[Any] = []
-        for each in dict.fromkeys(sources):
-            payload = readonly.search_vault(
-                repository.root,
-                query,
-                limit=page,
-                source=each,
-                tenant=runtime.tenant,
-                include_history=include_history,
-                as_of=as_of,
-                scope=scope,
-                clearance=runtime.clearance,
-            )
-            merged.extend(
-                item
-                for item in payload["results"]
-                if not runtime.allowed_sources or item["source"] in runtime.allowed_sources
-            )
-            for message in payload.get("errors") or []:
-                text = client_message(str(message), repository.root)
-                if text not in fts_errors:
-                    fts_errors.append(text)
-            for entry in payload.get("ambiguity") or []:
-                if entry not in fts_ambiguity:
-                    fts_ambiguity.append(entry)
-        if len(sources) > 1:
-            merged.sort(key=lambda item: -float(item.get("score") or 0.0))
-        result = {
-            "mode": "fts",
-            "degraded": False,
-            "errors": fts_errors,
-            "model_versions": {},
-            "results": merged[:page],
-        }
-        if fts_ambiguity:
-            result["ambiguity"] = fts_ambiguity
-    else:
-        page = max(0, min(limit, 50))
-        retriever = _retriever(runtime, repository)
-        result = retriever.search(
-            query,
-            limit=50 if expand and page else page,
-            mode=mode,
-            source=source,
-            include_history=include_history,
-            as_of=as_of,
-            tenant=runtime.tenant,
-        )
-    why = "lexical" if result["mode"] == "fts" else "semantic"
-    rows = []
-    for offset, item in enumerate(result["results"]):
-        if "memory_type" in item:
-            rows.append(_index_row(repository, item, offset, why=why))
-            continue
-        document = repository.get(item["id"])
-        rows.append(_document_row(repository, document, item, why=why))
-    if mode == "fts":
-        ambiguities = list(result.get("ambiguity") or [])
-        alias_note = None
-    else:
-        alias_rows: list[dict[str, Any]] = []
-        ambiguities = []
-        alias_note = None
-        if expand and page:
-            alias_rows, ambiguities, alias_note = _alias_candidates(
+        events_round_metrics: Mapping[str, Any] | None = None
+        if intent is not None and intent != PROGRESS_INTENT:
+            two_stage_payload["events"] = []
+        elif doc_scope == "all" or (doc_scope == "memories" and intent == PROGRESS_INTENT):
+            page = _clamped_page(limit, mode="two_stage")
+            events_limit = page if doc_scope == "all" else min(page, PROGRESS_EVENTS_LIMIT)
+            events_payload = _search_two_stage(
                 runtime,
                 repository,
                 query,
+                events_limit,
                 source=source,
                 include_history=include_history,
                 as_of=as_of,
-                scope=scope,
+                scope=ontology_scope,
+                policy=policy,
                 client_message=client_message,
+                change_event_mode="only",
             )
-        if alias_rows:
-            from memfw.ontology.expand import fuse_rows
+            seen_ids = {str(row["id"]) for row in two_stage_payload["results"]}
+            two_stage_payload["events"] = [
+                row
+                for row in events_payload["results"]
+                if _is_change_event_row(row) and str(row["id"]) not in seen_ids
+            ][:events_limit]
+            for message in events_payload["errors"]:
+                if message not in two_stage_payload["errors"]:
+                    two_stage_payload["errors"].append(message)
+            events_round_metrics = events_payload.get("recall_metrics") or {}
+        _withhold_private_events_in(runtime, repository, two_stage_payload)
+        _attach_scope_rows(two_stage_payload, doc_scope, events_round_metrics)
+        if labels:
+            _corroborate(repository, two_stage_payload["results"], app=app)
+            if two_stage_payload.get("events"):
+                _corroborate(repository, two_stage_payload["events"], app=app)
+        return two_stage_payload
 
-            rows = fuse_rows(rows, alias_rows, limit=page)
-        elif len(rows) > page:
-            rows = rows[:page]
-    rows = _cleared_rows(runtime, repository, rows)
+    main_target = "all" if (doc_scope == "all" and mode == "fts") else (
+        "events" if doc_scope == "events" else "memories"
+    )
+    main_include = doc_scope == "memories" and include_change_events
+    result, rows, ambiguities, alias_note, fts_events = _single_mode_channel(
+        runtime,
+        repository,
+        query,
+        limit,
+        mode=mode,
+        source=source,
+        include_history=include_history,
+        as_of=as_of,
+        rounds=rounds,
+        ontology_scope=ontology_scope,
+        target_scope=main_target,
+        include_change_events=main_include,
+        client_message=client_message,
+    )
+    rows = _withhold_private_events(runtime, repository, rows)
     if labels and rows:
         # Opt-in (U2): the Runtime computes them with the compat_fts policy
         # these modes filter by; without the flag rows are unchanged.
@@ -603,7 +1396,7 @@ def memory_search(
                 if as_of is not None
                 else None
             ),
-            scope=scope,
+            scope=ontology_scope,
         )
         for row in rows:
             row["recall_labels"] = list(found.get(str(row["id"]), ()))
@@ -611,13 +1404,51 @@ def memory_search(
     errors = [client_message(str(item), repository.root) for item in result["errors"]]
     if alias_note:
         errors.append(alias_note)
-    payload = {
+    payload: dict[str, Any] = {
         "mode": result["mode"],
         "degraded": result["degraded"],
         "errors": errors,
         "model_versions": result["model_versions"],
         "results": rows,
     }
+    if intent is not None and intent != PROGRESS_INTENT:
+        payload["events"] = []
+    elif doc_scope == "all" or (doc_scope == "memories" and intent == PROGRESS_INTENT):
+        page = _clamped_page(limit, mode=mode)
+        events_limit = page if doc_scope == "all" else min(page, PROGRESS_EVENTS_LIMIT)
+        if events_limit <= 0:
+            payload["events"] = []
+        elif fts_events is not None:
+            payload["events"] = fts_events[:events_limit]
+        else:
+            evt_res, evt_rows, _amb, evt_alias_note, _ = _single_mode_channel(
+                runtime,
+                repository,
+                query,
+                events_limit,
+                mode=mode,
+                source=source,
+                include_history=include_history,
+                as_of=as_of,
+                rounds=rounds,
+                ontology_scope=ontology_scope,
+                target_scope="events",
+                include_change_events=True,
+                client_message=client_message,
+            )
+            seen_ids = {str(row["id"]) for row in rows}
+            payload["events"] = [
+                row
+                for row in evt_rows
+                if _is_change_event_row(row) and str(row["id"]) not in seen_ids
+            ][:events_limit]
+            for message in evt_res["errors"]:
+                text = client_message(str(message), repository.root)
+                if text not in payload["errors"]:
+                    payload["errors"].append(text)
+            if evt_alias_note and evt_alias_note not in payload["errors"]:
+                payload["errors"].append(evt_alias_note)
+    _withhold_private_events_in(runtime, repository, payload)
     if ambiguities:
         payload["ambiguity"] = ambiguities
     if "route" in result:
@@ -661,6 +1492,7 @@ def _search_two_stage(
     scope: str,
     policy: str,
     client_message: ClientMessage,
+    change_event_mode: str = "exclude",
 ) -> dict[str, Any]:
     """``mode=two_stage``: recall through the coordinator, then build rows.
 
@@ -684,13 +1516,16 @@ def _search_two_stage(
     # errors, before any provider runs.
     needle = query.strip()
     readonly.check_query_text(needle)
-    page = max(1, min(int(limit), 50))
+    page = _clamped_page(limit, mode="two_stage")
     # Like ``mode=fts``: a timestamp without a timezone is read as UTC.
     parsed_as_of = (
         datetime.fromisoformat(readonly.normalise_as_of(as_of)) if as_of is not None else None
     )
     # Before the coordinator starts its deadline: a rebuild may take a while.
     runtime.ensure_index(repository)
+    recall_kwargs: dict[str, Any] = {}
+    if _supports_kwarg(runtime.recall, "change_event_mode"):
+        recall_kwargs["change_event_mode"] = change_event_mode
     outcome = runtime.recall(
         repository,
         query,
@@ -700,6 +1535,7 @@ def _search_two_stage(
         include_history=include_history,
         as_of=parsed_as_of,
         scope=scope,
+        **recall_kwargs,
     )
     result = outcome.result
     seen = outcome.observed
@@ -732,11 +1568,18 @@ def _search_two_stage(
                 base["why"] = extra_why
             base["score"] = hit.score
             row = _document_row(repository, document, base, why=why)
+        if hit.extra.get("kind") == CHANGE_EVENT_KIND:
+            row["kind"] = CHANGE_EVENT_KIND
         row["score"] = hit.score
         row["providers"] = list(hit.providers)
         row["recall_labels"] = list(hit.labels)
         rows.append(row)
     rows = _cleared_rows(runtime, repository, rows)
+    rows = _filter_rows(
+        rows,
+        only_events=(change_event_mode == "only"),
+        include_events=(change_event_mode == "include"),
+    )[:page]
     errors: list[str] = []
     ambiguities: list[Any] = []
     payload_degraded = False
@@ -826,4 +1669,5 @@ __all__ = [
     "frontmatter_version",
     "memory_search",
     "note_rows",
+    "resolve_scopes",
 ]

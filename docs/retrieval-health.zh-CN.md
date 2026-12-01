@@ -98,7 +98,10 @@ fleet-memory 在升级到 memfw >= 0.5.0 之前自带一份码表副本；升级
 | `source_busy:<name>` | `yes` | 来源 `<name>` 忙（达到并发上限），被跳过 | two_stage recall、memory_context |
 | `source_error:<name>` | `yes` | 来源 `<name>` 失败或返回了无效输出 | memory_search、two_stage recall、memory_context、conversations_search（two_stage） |
 | `source_unavailable:<name>` | `yes` | 来源 `<name>` 报告自己不可用 | memory_search（fts 的 `index_stale`）、two_stage recall、memory_context |
+| `embedder_mismatch:<name>` | `yes` | 来源 `<name>` 的嵌入指纹与集合不匹配 | two_stage recall（`unavailable:embedder_mismatch`）、有界召回 |
+| `source_skipped:<name>` | `yes` | 来源 `<name>` 这次没有调用；这不是一次空成功 | 有界召回 |
 | `source_fallback:<name>` | `yes` | 多源输出中，来源 `<name>` 自己走了回退 | memory_search two_stage（来自 `degraded_sources`）；其余由客户端给 |
+| `fallback_forced:<name>` | `yes` | 来源 `<name>` 被开关强制走了后备，外部组件这次没有调用 | 有界召回（范围行的 reason 是 `fallback_forced`） |
 | `resolver_error:<name>` | `yes` | `<name>` 解析器失败，它的候选被丢弃 | two_stage recall |
 | `adapters_timeout` | `yes` | 至少一个召回适配器超时 | two_stage recall |
 | `adapters_busy` | `yes` | 至少一个召回适配器忙 | two_stage recall |
@@ -174,6 +177,8 @@ fleet-memory 在升级到 memfw >= 0.5.0 之前自带一份码表副本；升级
 | 协调器 `recall.degraded` | `timeout` | `source_timeout:<name>` |
 | | `busy` | `source_busy:<name>` |
 | | `unavailable` | `source_unavailable:<name>` |
+| | `unavailable:embedder_mismatch` | `source_unavailable:<name>` + `embedder_mismatch:<name>` |
+| | `skipped` | `source_skipped:<name>` |
 | | `error`、`invalid` 及其他 | `source_error:<name>` |
 | | 非内置 provider（内置是 `fts`、`hybrid`）超时/忙 | 另加 `adapters_timeout` / `adapters_busy` |
 | | `resolvers_degraded` | `resolver_error:<name>` |

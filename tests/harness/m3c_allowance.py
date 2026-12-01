@@ -1,8 +1,9 @@
 """The one MCP surface change M3c makes, for byte-identical probes against an older ref.
 
 M3c adds optional ``conversations_search`` properties, extends its description
-and gives ``query`` a description. A probe comparing ``tools/list`` with a base
-ref from before M3c applies :func:`expect_m3c_search` (or
+and gives ``query`` a description; 0.6.0 r3 adds ``with_session_card``. A probe
+comparing ``tools/list`` with a base ref from before either applies
+:func:`expect_m3c_search` (or
 :func:`with_m3c_tools_list` on JSON-lines output) to the base ref's output: it
 checks the base differs only there and rewrites that one entry to the current
 one. Idempotent on a base ref that already has M3c.
@@ -30,6 +31,10 @@ M3C_SEARCH_PROPERTIES = frozenset(
         "max_bytes",
     }
 )
+#: The one optional ``conversations_search`` property 0.6.0 r3 adds on top of M3c
+#: (Leo ruling, plan-060-fix-r3 G3; contract mcp-fleet-compat-v1 ``with_session_card``,
+#: boolean, default false). Nothing else is allowed through with it.
+R3_SEARCH_PROPERTIES = frozenset({"with_session_card"})
 #: The ``conversations_search`` description before M3c (kept as its first part).
 _PRE_M3C_SEARCH_DESCRIPTION = (
     "Search the shared local conversation store (every agent app on this machine) "
@@ -47,7 +52,10 @@ def expect_m3c_search(old: dict[str, Any], current: dict[str, Any]) -> None:
     assert set(old_schema) == set(new_schema) == {"type", "properties", "required"}
     old_props, new_props = old_schema["properties"], new_schema["properties"]
     added = set(new_props) - set(old_props)
-    assert added in (set(), M3C_SEARCH_PROPERTIES), added
+    assert added - R3_SEARCH_PROPERTIES in (set(), M3C_SEARCH_PROPERTIES), added
+    for name in added & R3_SEARCH_PROPERTIES:
+        assert new_props[name].get("type") == "boolean", (name, new_props[name])
+        assert new_props[name].get("default", False) is False, (name, new_props[name])
     assert set(old_props) <= set(new_props)
     for name, value in old_props.items():
         expected = dict(new_props[name])

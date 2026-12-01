@@ -33,7 +33,12 @@ bypass-selection = true
 [tool.hatch.build.targets.wheel.force-include]
 "../../src/memfw/recall/__init__.py" = "memfw_recall/__init__.py"
 "../../src/memfw/recall/_ports.py" = "memfw_recall/_ports.py"
+"../../src/memfw/recall/boundary.py" = "memfw_recall/boundary.py"
+"../../src/memfw/recall/conversations_provider.py" = "memfw_recall/conversations_provider.py"
 "../../src/memfw/recall/coordinator.py" = "memfw_recall/coordinator.py"
+"../../src/memfw/recall/escalate.py" = "memfw_recall/escalate.py"
+"../../src/memfw/recall/kernel.py" = "memfw_recall/kernel.py"
+"../../src/memfw/recall/simple_fts.py" = "memfw_recall/simple_fts.py"
 "../../src/memfw/recall/fusion.py" = "memfw_recall/fusion.py"
 "../../src/memfw/recall/labels.py" = "memfw_recall/labels.py"
 "../../src/memfw/recall/policy.py" = "memfw_recall/policy.py"

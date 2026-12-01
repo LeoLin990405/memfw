@@ -10,7 +10,7 @@ asynchronous worker that summarises sessions.
 | MCP tool | CLI | What it returns |
 |---|---|---|
 | `conversations_search(query, app?, agent?, since?, limit, offset, mode?, task_type?, outcome?, project?, component?, intent_like?, archived_only?, ...)` | `memfw conversations search QUERY` | redacted snippets with refs `app:session@offset`; `mode=two_stage`: ranked sessions (see [Two-stage conversation search](#two-stage-conversation-search)) |
-| `conversations_list(app?, since?, limit, offset)` | `memfw conversations list` | sessions, newest first |
+| `conversations_list(app?, since?, limit, offset)` | `memfw conversations list` | sessions, newest first (CLI JSON also includes `as_app`) |
 | `conversations_get(session_id, app?, start, end, max_bytes)` | `memfw conversations get SESSION` | a range of turns (`start`/`end` are turn indexes); follow `next_start`. CLI `--around OFFSET --radius R` centers on a store offset (the number after `@` in a ref, and `session_card.suggested_start`), then returns that turn plus R neighbors in order. The reply names `center_offset` and the 0-based `center_index`. An unknown offset exits 2. MCP has no `--around`. |
 | `conversations_handoff(session_id, app?, for_agent?, max_bytes)` | `memfw conversations handoff SESSION --for APP` | continuation pack: goal, decisions, open questions, files touched, recent turns, worker summary (labelled) |
 
@@ -389,6 +389,17 @@ Summaries and tags are model output: the response's `notice` and
 out like every turn. A hidden or opted-out app's sessions are never candidates,
 never counted in `candidates`, and their summaries never reach the embedder.
 Nothing is written. Without `--mode` and the filters the output is unchanged.
+
+## Pure-Chinese queries, SQLite `simple` extension, and `AND -> OR-ranked` matching
+
+`SqliteStoreSource.search` (used by both default `search` and `mode="two_stage"`, even with `embedder=None`) supports pure-Chinese natural-language queries alongside exact ASCII keyword queries:
+
+- **SQLite `simple` v0.7.1 (`MEMFW_SIMPLE_PATH`)**: when `MEMFW_SIMPLE_PATH` points to a loadable `simple` extension library and `MEMFW_USE_SIMPLE` is not disabled (`0`/`false`/`no`/`off`), `load_simple` transiently calls `enable_load_extension(True)` / `load_extension(path)` / `enable_load_extension(False)` and queries with `simple_query(?)` and FTS5 `tokenize = 'simple'`. When `ConversationStore.ingest` runs with `simple` active, it maintains a disposable `<store>.simple-fts` (`0600`) sidecar over non-withheld turns (removed by `reredact --apply` whenever `conversation_turns` is rewritten); read-only fixture stores without a sidecar use a bounded `:memory:` `simple` FTS5 table.
+- **`jieba` offline fallback (`simple_unavailable`)**: when `libsimple` is absent or cannot load, contiguous CJK spans are segmented with `jieba` while preserving non-CJK technical identifiers intact (e.g. `conv-v2`, `DeepSeek`, `src/...`). Punctuation, high-noise Chinese interrogatives/particles/conversational framing words (`上次`, `那次`, `什么`, `为什么`, `怎么`, `时候`, `的`, `对话`, `讨论`, `了`, ...), and single-character CJK particles are filtered, with a safe fallback to remaining tokens if everything would be dropped.
+- **Ranking (`全部命中优先、按覆盖度重排（AND -> OR-ranked）`)**:
+  - Non-CJK queries preserve strict all-terms `AND` matching (and literal `%`/`_` escaping).
+  - CJK-containing queries check all-terms `AND` first across the scoped turns; if at least one turn matches every content term, only full-coverage turns are returned. If all-terms `AND` matches zero turns and there are multiple content terms, search falls back to `OR` ranked by matched-term coverage descending, then timestamp descending (`memfw_ts_key(ts) DESC, agent, session_id, offset`). Unrelated queries still return `[]`.
+- **Public integration helpers for `ConversationRecallProvider`**: `memfw.conversations` exports `SIMPLE_VERSION` (`"0.7.1"`), `SimpleUnavailable`, `load_simple`, `segment_with_library`, `prepare_query`, `plan_conversation_query`, `conversation_query_terms`, and `ConversationQueryPlan`. `ConversationRecallProvider` calls `prepare_query(query, segment)` (falling back with `"simple_unavailable"` to the raw `query`) and passes the result to `ConversationShare.search(prepared, limit=limit)`, reading only `results[i]["ref"]` (`app:session_id@offset`) to construct `Candidate(ref=..., ref_kind="path", extra={"kind": "conversation"})`.
 
 ## Scheduling
 

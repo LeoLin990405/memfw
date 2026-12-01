@@ -27,6 +27,7 @@ from memfw.index.readonly import vault_legacy_privacy
 from memfw.notes.http import embedder_sends_off_host
 from memfw.ports.privacy import effective_level
 from memfw.related import RelatedIndex
+from memfw.searchable import count_vault_searchable
 
 #: The largest ``memory_remember`` content, in UTF-8 bytes (64 KiB).
 REMEMBER_MAX_BYTES = MAX_CANDIDATE_BYTES
@@ -160,6 +161,7 @@ def vault_status(repository: Repository, *, visible: Any) -> dict[str, Any]:
     documents: list[MemoryDocument] = [
         document for document in repository.list() if visible(document)
     ]
+    accounting = count_vault_searchable(documents)
     layers = {layer.value: 0 for layer in Layer}
     tiers = {tier.value: 0 for tier in Tier}
     for document in documents:
@@ -168,6 +170,9 @@ def vault_status(repository: Repository, *, visible: Any) -> dict[str, Any]:
     events = repository.events()
     return {
         "memories": len(documents),
+        "memory_documents": accounting["memory_documents"],
+        "change_event_documents": accounting["change_event_documents"],
+        "vault_documents_considered": accounting["vault_documents_considered"],
         "layers": layers,
         "tiers": tiers,
         "index_exists": repository.index_path.exists(),

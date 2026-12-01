@@ -56,6 +56,9 @@ class SearchTools(GatewayBase):
         scope: str = "",
         policy: str = "compat_fts",
         labels: bool = False,
+        include_change_events: bool = False,
+        intent: str | None = None,
+        search_scope: str | None = None,
     ) -> dict[str, Any]:
         # This delivery does not score hits. An injected judge is ignored.
         del judge
@@ -72,6 +75,9 @@ class SearchTools(GatewayBase):
             policy=policy,
             labels=labels,
             client_message=_client_message,
-            app=self.app,
+            app=self._effective_caller_app(),
+            include_change_events=include_change_events,
+            intent=intent,
+            search_scope=search_scope,
         )
         return result

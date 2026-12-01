@@ -1,0 +1,294 @@
+"""One-step escalation from a source catalog. No network and no experience data.
+
+``next_source`` reads only the catalog the caller passes. An experience list
+is accepted and ignored. ``expand_query`` returns nothing, so a paraphrase
+is not invented here. ``max_steps`` above 2 is rejected before any search.
+"""
+
+from __future__ import annotations
+
+import time
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass, replace
+
+from ._ports import PROGRESS_EVENTS_LIMIT, PROGRESS_INTENT, validate_searchable_scope
+from .boundary import RecallBoundary, bounded_limit
+from .coordinator import RecallHit
+from .fusion import FusionConfig, fill_fuse, rrf_fuse
+from .kernel import (
+    EVENTS_SCOPE_SOURCE,
+    RecallKernel,
+    RecallOutcome,
+    SourceScope,
+    count_provider_hits,
+)
+
+MAX_ESCALATION_STEPS = 2
+CATALOG_KINDS = frozenset({"project", "task_type", "folder", "category"})
+
+
+@dataclass(frozen=True, slots=True)
+class SourceHint:
+    """One cheap place to look. ``benefit / cost`` is the only rank."""
+
+    source: str
+    kind: str
+    benefit: float
+    cost: float
+
+
+def expand_query(query: str) -> tuple[str, ...]:
+    """No ontology expansion in this version. The query is not rewritten."""
+
+    del query
+    return ()
+
+
+def next_source(
+    scope: Sequence[SourceScope],
+    catalog: Sequence[SourceHint],
+    experience: Sequence[str] | None = None,
+) -> str | None:
+    """The single next source, or ``None`` when the catalog has nothing new."""
+
+    del experience
+    seen = {row.source for row in scope}
+    best_score = None
+    best_name = None
+    for hint in catalog:
+        if hint.kind not in CATALOG_KINDS or hint.source in seen:
+            continue
+        if hint.cost <= 0 or hint.benefit < 0:
+            continue
+        score = hint.benefit / hint.cost
+        if best_score is None or score > best_score or (
+            score == best_score and (best_name is None or hint.source < best_name)
+        ):
+            best_score = score
+            best_name = hint.source
+    return best_name
+
+
+def _enough(outcome: RecallOutcome) -> bool:
+    """Stop only when a hit came back and every requested source is ok.
+
+    ``found`` false is not a stop. A catalog source can still be added,
+    one level at a time, until ``max_steps`` or the deadline.
+    """
+
+    return outcome.found and not outcome.partial
+
+
+def _unsent(outcome: RecallOutcome, source: str) -> RecallOutcome:
+    scope = outcome.scope + (SourceScope(source, "skipped", "deadline", 0, 0),)
+    return RecallOutcome(
+        found=outcome.found,
+        hits=outcome.hits,
+        partial=True,
+        scope=scope,
+        events=outcome.events,
+    )
+
+
+def _ranked_lists(hits: Sequence[RecallHit]) -> list[tuple[str, list[str]]]:
+    """Rebuild each source's id list from the ranks already on the hits."""
+
+    buckets: dict[str, list[tuple[int, str]]] = {}
+    order: list[str] = []
+    for hit in hits:
+        pairs = hit.ranks.items() or (("", len(buckets.get("", ())) + 1),)
+        for provider, rank in pairs:
+            if provider not in buckets:
+                order.append(provider)
+                buckets[provider] = []
+            buckets[provider].append((int(rank), hit.memory_id))
+    lists: list[tuple[str, list[str]]] = []
+    for provider in order:
+        ranked = [memory_id for _rank, memory_id in sorted(buckets[provider])]
+        lists.append((provider or "prior", ranked))
+    return lists
+
+
+def _fuse_hit_list(
+    previous_hits: Sequence[RecallHit],
+    added_hits: Sequence[RecallHit],
+    source: str,
+    limit: int,
+    *,
+    excluded_ids: frozenset[str] = frozenset(),
+    fusion: FusionConfig | None = None,
+) -> tuple[RecallHit, ...]:
+    filtered_prev = [hit for hit in previous_hits if hit.memory_id not in excluded_ids]
+    filtered_added = [hit for hit in added_hits if hit.memory_id not in excluded_ids]
+    if not filtered_prev and not filtered_added:
+        return ()
+    lists = _ranked_lists(filtered_prev)
+    if source:
+        lists.append((source, [hit.memory_id for hit in filtered_added]))
+    if not lists:
+        fused = []
+    elif fusion is not None and fusion.mode == "fill":
+        fused = fill_fuse(
+            lists,
+            primary_providers=fusion.primary_providers,
+            memory_reserved_slots=fusion.memory_reserved_slots,
+            limit=limit,
+        )
+    else:
+        fused = rrf_fuse(lists, limit=limit)
+    carried: dict[str, RecallHit] = {}
+    for hit in (*filtered_prev, *filtered_added):
+        prior = carried.get(hit.memory_id)
+        if prior is None:
+            carried[hit.memory_id] = hit
+            continue
+        scores = dict(prior.provider_scores)
+        scores.update(hit.provider_scores)
+        carried[hit.memory_id] = replace(prior, provider_scores=scores)
+    return tuple(
+        RecallHit(
+            memory_id=item.memory_id,
+            score=item.score,
+            providers=item.providers,
+            ranks=dict(item.ranks),
+            provider_scores=dict(carried[item.memory_id].provider_scores)
+            if item.memory_id in carried
+            else {},
+            labels=carried[item.memory_id].labels if item.memory_id in carried else (),
+            extra=dict(carried[item.memory_id].extra) if item.memory_id in carried else {},
+        )
+        for item in fused
+    )
+
+
+def _recount_scope(
+    scope: Sequence[SourceScope],
+    hits: Sequence[RecallHit],
+    events: Sequence[RecallHit],
+) -> tuple[SourceScope, ...]:
+    """Credit memory hits to provider rows and events hits only to the events row."""
+
+    hit_counts = count_provider_hits(hits)
+    provider_rows: list[SourceScope] = []
+    event_rows: list[SourceScope] = []
+    for row in scope:
+        if row.source == EVENTS_SCOPE_SOURCE:
+            event_rows.append(row)
+            continue
+        provider_rows.append(
+            replace(
+                row,
+                hit_count=hit_counts.get(row.source, 0) if row.status == "ok" else 0,
+            )
+        )
+    if not event_rows:
+        return tuple(provider_rows)
+    if events:
+        status, reason, hit_count = "ok", "", len(events)
+    else:
+        bad = next((row for row in event_rows if row.status != "ok"), None)
+        if bad is None:
+            status, reason, hit_count = "ok", "", 0
+        else:
+            status, reason, hit_count = bad.status, bad.reason, 0
+    provider_rows.append(
+        SourceScope(
+            EVENTS_SCOPE_SOURCE,
+            status,
+            reason,
+            sum(row.candidate_count for row in event_rows),
+            sum(row.elapsed_ms for row in event_rows),
+            hit_count,
+        )
+    )
+    return tuple(provider_rows)
+
+
+def _fuse(
+    previous: RecallOutcome,
+    added: RecallOutcome,
+    limit: int,
+    *,
+    event_limit: int | None = None,
+    fusion: FusionConfig | None = None,
+) -> RecallOutcome:
+    """Keep the first hit list and fuse it with the one new source. No re-search."""
+
+    provider_rows = [row for row in added.scope if row.source != EVENTS_SCOPE_SOURCE]
+    source = provider_rows[0].source if provider_rows else ""
+    hits = _fuse_hit_list(previous.hits, added.hits, source, limit, fusion=fusion)
+    effective_event_limit = limit if event_limit is None else event_limit
+    events = _fuse_hit_list(
+        previous.events,
+        added.events,
+        source,
+        effective_event_limit,
+        excluded_ids=frozenset(hit.memory_id for hit in hits),
+    )
+    scope = _recount_scope((*previous.scope, *added.scope), hits, events)
+    return RecallOutcome(
+        found=bool(hits or events),
+        hits=hits,
+        partial=any(row.status != "ok" and row.source != EVENTS_SCOPE_SOURCE for row in scope),
+        scope=scope,
+        events=events,
+    )
+
+
+def search_with_escalation(
+    kernel: RecallKernel,
+    query: str,
+    boundary: RecallBoundary,
+    catalog: Sequence[SourceHint],
+    *,
+    max_steps: int = 1,
+    timer: Callable[[], float] | None = None,
+) -> RecallOutcome:
+    """Search once, then add catalog sources one at a time without searching again.
+
+    Each added step calls only the new source. Its hits are fused with the
+    hits already in hand. Sources from the first search are not called again.
+    """
+
+    if isinstance(max_steps, bool) or not isinstance(max_steps, int) or not 0 <= max_steps:
+        raise ValueError("max_steps")
+    if max_steps > MAX_ESCALATION_STEPS:
+        raise ValueError("max_steps")
+    disabled = frozenset(
+        name for name, cfg in kernel.provider_configs.items() if cfg.weight <= 0.0
+    )
+    active_catalog = [hint for hint in catalog if hint.source not in disabled]
+    clock = timer or time.monotonic
+    started = clock()
+    deadline = started + boundary.total_timeout_seconds
+    outcome = kernel.search(query, boundary)
+    searchable_scope = validate_searchable_scope(boundary.scope, allow_empty=False)
+    limit = bounded_limit(boundary)
+    event_limit = (
+        min(limit, PROGRESS_EVENTS_LIMIT)
+        if searchable_scope == "memories" and boundary.intent == PROGRESS_INTENT
+        else limit
+    )
+    steps = 0
+    while steps < max_steps and not _enough(outcome):
+        name = next_source(outcome.scope, active_catalog)
+        if name is None:
+            break
+        if clock() >= deadline:
+            return _unsent(outcome, name)
+        remaining = deadline - clock()
+        if remaining <= 0:
+            return _unsent(outcome, name)
+        added = kernel.search(
+            query,
+            replace(boundary, sources=(name,), total_timeout_seconds=remaining),
+        )
+        outcome = _fuse(
+            outcome,
+            added,
+            limit,
+            event_limit=event_limit,
+            fusion=kernel.fusion,
+        )
+        steps += 1
+    return outcome

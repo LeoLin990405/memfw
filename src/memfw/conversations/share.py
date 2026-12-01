@@ -28,12 +28,14 @@ from memfw.handoff.schema import (
     REDACTION_POLICY,
     listed_omissions,
 )
+from memfw.history.simple_fts import conversation_query_terms
 from memfw.retrieval.health import HEALTH_KEY, from_conversation_search
 
 from .policy import SharePolicy
 from .store import (
     DATA_NOTICE,
     GOAL_SCAN_TURNS,
+    WITHHELD,
     ConversationError,
     ConversationSource,
     SessionInfo,
@@ -316,7 +318,15 @@ class ConversationShare:
         windows: int | None = None,
         window_turns: int | None = None,
         max_bytes: int | None = None,
+        with_session_card: bool = False,
     ) -> dict[str, Any]:
+        """Default mode: each item is exactly ``ref/app/session_id/offset/role/ts/snippet``
+        (contract conversations-v3 §3), plus ``archived`` with ``with_archive_state``.
+
+        ``with_session_card=True`` adds a ``session_card`` per item (worker summary,
+        tags, ``suggested_start`` == the item ``offset``). It is opt-in so the
+        contract shape stays exact; ``mode="two_stage"`` always carries cards.
+        """
         self._ready()
         query = str(query or "").strip()[:500]
         mode = mode or "default"
@@ -349,12 +359,13 @@ class ConversationShare:
             )
         if windows is not None or window_turns is not None or max_bytes is not None:
             raise ConversationError("windows, window_turns and max_bytes need mode=two_stage")
+        with_session_card = bool(with_session_card)
         if not query:
             raise ConversationError("query is required")
         limit = _clamp(limit, 1, MAX_LIMIT)
         offset = max(0, int(offset))
         include, exclude = self.policy.narrow(self.caller, self._requested(app, agent))
-        terms = query.split()
+        terms = conversation_query_terms(query) or query.split()
         states: dict[tuple[str, str], bool] = {}
         tracked = with_archive_state or archived_only
 
@@ -397,7 +408,12 @@ class ConversationShare:
         if not hits:
             next_offset = None  # an empty page never hints at filtered matches
         omitted: set[str] = set()
-        keys = list(dict.fromkeys((hit.app, hit.session_id) for hit in hits))
+        # Labels and session rows feed only the opt-in session card.
+        keys = (
+            list(dict.fromkeys((hit.app, hit.session_id) for hit in hits))
+            if with_session_card
+            else []
+        )
         label_rows: dict[tuple[str, str], dict[str, Any]] = {}
         if keys and self.labels is not None:
             rows = self.labels.session_labels(keys=keys, limit=len(keys))
@@ -411,34 +427,34 @@ class ConversationShare:
         results = []
         for hit in hits:
             text, _ = safe_text(hit.text)
-            key = (hit.app, hit.session_id)
-            info = infos.get(key)
-            summary, tags = _label_summary_tags(label_rows.get(key), omitted)
-            if summary is None and key not in label_rows and self.summaries is not None:
-                raw = self.summaries(*key)
-                if raw:
-                    summary, tags = _label_summary_tags({"summary": raw, "tags": None}, omitted)
-            results.append(
-                {
-                    "ref": hit.ref,
-                    "app": hit.app,
-                    "session_id": hit.session_id,
-                    "offset": hit.offset,
-                    "role": hit.role,
-                    "ts": hit.ts,
-                    "snippet": _snippet(text, terms),
-                    "session_card": session_card(
-                        app=hit.app,
-                        session_id=hit.session_id,
-                        started_at=None if info is None else info.started_at,
-                        updated_at=None if info is None else info.updated_at,
-                        turns=None if info is None else info.turns,
-                        summary=summary,
-                        tags=tags,
-                        suggested_start=hit.offset,
-                    ),
-                }
-            )
+            item: dict[str, Any] = {
+                "ref": hit.ref,
+                "app": hit.app,
+                "session_id": hit.session_id,
+                "offset": hit.offset,
+                "role": hit.role,
+                "ts": hit.ts,
+                "snippet": _snippet(text, terms),
+            }
+            if with_session_card:
+                key = (hit.app, hit.session_id)
+                info = infos.get(key)
+                summary, tags = _label_summary_tags(label_rows.get(key), omitted)
+                if summary is None and key not in label_rows and self.summaries is not None:
+                    raw = self.summaries(*key)
+                    if raw:
+                        summary, tags = _label_summary_tags({"summary": raw, "tags": None}, omitted)
+                item["session_card"] = session_card(
+                    app=hit.app,
+                    session_id=hit.session_id,
+                    started_at=None if info is None else info.started_at,
+                    updated_at=None if info is None else info.updated_at,
+                    turns=None if info is None else info.turns,
+                    summary=summary,
+                    tags=tags,
+                    suggested_start=hit.offset,
+                )
+            results.append(item)
             if with_archive_state:
                 results[-1]["archived"] = states.get((hit.app, hit.session_id), False)
         payload: dict[str, Any] = {
@@ -520,7 +536,8 @@ class ConversationShare:
             full, withheld = safe_text(turn.text)
             withheld = withheld or turn.withheld
             if withheld:
-                text = ""
+                # Contract conversations-v3 privacy: the fixed placeholder, never content.
+                text = WITHHELD
                 omitted.add("text")
                 calls: list[dict[str, str]] = []
                 if turn.tool_calls:
@@ -551,7 +568,7 @@ class ConversationShare:
                 item["text"] = ""
                 omitted.add("text")
                 room = cap - used - _size(item) - 8
-                source_text = "" if withheld else full
+                source_text = WITHHELD if withheld else full
                 while room > 0:
                     item["text"] = _trim_bytes(source_text, room)
                     size = _size(item) + 2

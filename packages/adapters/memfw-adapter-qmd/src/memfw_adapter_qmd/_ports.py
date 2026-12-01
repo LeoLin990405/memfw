@@ -10,6 +10,7 @@ memfw.
 from __future__ import annotations
 
 try:
+    from memfw.ports.fallback import forced as forced
     from memfw.ports.privacy import PRIVACY_LEVELS, admits, metadata_level, strictest
     from memfw.ports.registry import AdapterSpec
     from memfw.ports.types import (
@@ -22,6 +23,7 @@ try:
         RecallBudget,
     )
 except ModuleNotFoundError:  # the standalone memfw-ports wheel
+    from memfw_ports.fallback import forced as forced  # type: ignore[no-redef]
     from memfw_ports.privacy import (  # type: ignore[no-redef]
         PRIVACY_LEVELS,
         admits,

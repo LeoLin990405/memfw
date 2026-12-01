@@ -29,7 +29,9 @@ class HistoryTools(GatewayBase):
         filtered per query.
         """
         return self.runtime.history_scoped(
-            self._repo(), self.app, refresh_seconds=self.history_refresh_seconds
+            self._repo(),
+            self._effective_caller_app(),
+            refresh_seconds=self.history_refresh_seconds,
         )
 
     @staticmethod

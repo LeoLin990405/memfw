@@ -31,12 +31,27 @@ from pathlib import Path
 from typing import Any, Protocol
 from urllib.parse import urlparse
 
-# Loopback model endpoints must bypass any macOS system proxy picked up by httpx
-# (mem0's Ollama client). Keep this before any model client is constructed.
-for _proxy_var in ("NO_PROXY", "no_proxy"):
-    _existing = os.environ.get(_proxy_var, "")
-    _loopback = "127.0.0.1,localhost,::1"
-    os.environ[_proxy_var] = f"{_existing},{_loopback}" if _existing else _loopback
+_LOOPBACK_NO_PROXY = "127.0.0.1,localhost,::1"
+
+
+def ensure_loopback_no_proxy() -> None:
+    """Make loopback model endpoints bypass any system proxy picked up by httpx.
+
+    mem0's Ollama client reads ``NO_PROXY`` / ``no_proxy``. ``main`` calls this
+    first, and the runner's own model traffic (``_post_json``, ``_get_json``,
+    ``Mem0System``) calls it again so sibling scripts that import these pieces
+    without ``main`` keep the loopback bypass. Importing the module changes no
+    environment variable; calling this twice does not append the entries again.
+    """
+
+    for proxy_var in ("NO_PROXY", "no_proxy"):
+        existing = os.environ.get(proxy_var, "")
+        if _LOOPBACK_NO_PROXY in existing:
+            continue
+        os.environ[proxy_var] = (
+            f"{existing},{_LOOPBACK_NO_PROXY}" if existing else _LOOPBACK_NO_PROXY
+        )
+
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS_DIR = REPO_ROOT / "scripts"
@@ -117,6 +132,7 @@ def require_loopback(url: str) -> str:
 def _post_json(
     url: str, payload: dict[str, Any], *, timeout: float = REQUEST_TIMEOUT_SECONDS
 ) -> Any:
+    ensure_loopback_no_proxy()
     last: Exception | None = None
     for _attempt in range(3):
         request = urllib.request.Request(
@@ -135,6 +151,7 @@ def _post_json(
 
 
 def _get_json(url: str, *, timeout: float = 30.0) -> Any:
+    ensure_loopback_no_proxy()
     with urllib.request.urlopen(url, timeout=timeout) as response:  # noqa: S310
         return json.loads(response.read().decode("utf-8"))
 
@@ -551,6 +568,7 @@ class Mem0System:
         num_ctx: int | None = None,
     ) -> None:
         os.environ["MEM0_TELEMETRY"] = "False"
+        ensure_loopback_no_proxy()
         from mem0 import Memory
 
         llm = config["llm"]
@@ -1235,6 +1253,7 @@ def execute(
 
 
 def main(argv: Sequence[str] | None = None) -> int:
+    ensure_loopback_no_proxy()
     parser = argparse.ArgumentParser(description="Step G formal memfw vs Mem0 runner")
     parser.add_argument("--config", type=Path, default=_default_config())
     parser.add_argument("--stage", choices=["subset", "check", "run"], default="run")
