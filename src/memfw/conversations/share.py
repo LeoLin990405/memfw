@@ -765,13 +765,20 @@ class ConversationShare:
 
     @staticmethod
     def _redact_working_text(text: str) -> tuple[str, bool]:
-        cleaned, withheld = safe_text(text)
+        home = Path.home()
+        bases = sorted(
+            {b for b in (str(home), str(home.resolve())) if b and b != "/"},
+            key=len,
+            reverse=True,
+        )
+        pre = text
+        for base in bases:
+            pre = pre.replace(base, "[REDACTED:home]")
+        cleaned, withheld = safe_text(pre)
         if withheld:
             return "", True
-        home = Path.home()
-        for base in {str(home), str(home.resolve())}:
-            if base and base != "/":
-                cleaned = cleaned.replace(base, "[REDACTED:home]")
+        for base in bases:
+            cleaned = cleaned.replace(base, "[REDACTED:home]")
         return cleaned, False
 
     @classmethod
@@ -810,6 +817,7 @@ class ConversationShare:
         all_ids = [item["id"] for item in redacted_nodes]
         carried: list[dict[str, Any]] = []
         truncated_ids: list[str] = []
+        was_truncated = False
         for idx, item in enumerate(redacted_nodes):
             candidate = {
                 "schema": WORKING_GRAPH_SCHEMA,
@@ -821,7 +829,8 @@ class ConversationShare:
             if _size(candidate) <= budget:
                 carried.append(item)
             else:
-                truncated_ids = all_ids[idx:]
+                truncated_ids = list(all_ids[idx:])
+                was_truncated = True
                 break
         wg_obj = {
             "schema": WORKING_GRAPH_SCHEMA,
@@ -830,7 +839,10 @@ class ConversationShare:
             "nodes": carried,
             "truncated_ids": truncated_ids,
         }
-        return wg_obj, bool(truncated_ids)
+        while truncated_ids and _size(wg_obj) > budget:
+            truncated_ids.pop()
+            was_truncated = True
+        return wg_obj, was_truncated
 
     # -- handoff parts ----------------------------------------------------------
 
@@ -918,6 +930,18 @@ class ConversationShare:
                 system["goal"] = shortened
                 omitted.add("goal")
             truncated = True
+        if _size(pack) > cap and "working_graph" in pack:
+            wg = pack["working_graph"]
+            while _size(pack) > cap and wg["nodes"]:
+                dropped = wg["nodes"].pop()
+                wg["truncated_ids"].insert(0, dropped["id"])
+                truncated = True
+            while _size(pack) > cap and wg["truncated_ids"]:
+                wg["truncated_ids"].pop()
+                truncated = True
+            if _size(pack) > cap:
+                del pack["working_graph"]
+                truncated = True
         return truncated
 
 

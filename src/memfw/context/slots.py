@@ -39,6 +39,7 @@ from memfw.ports.context import (
     SlotRequest,
 )
 from memfw.ports.types import PATH_REF_RE, check_name
+from memfw.ports.working import WORKING_SLOT_NAME, WORKING_SLOT_TIMEOUT_S
 
 from .core import (
     CORE_SLOT,
@@ -55,6 +56,7 @@ TOPICS_SLOT = "topics"
 META_SLOT = "meta"
 TASK_SLOT = "task"
 RECALL_SLOT = "recall"
+WORKING_SLOT = WORKING_SLOT_NAME
 #: Valid values for the ``phase`` argument when ``runtime.context.extended`` is on.
 CONTEXT_PHASES: Final[tuple[str, ...]] = ("start", "query", "closing")
 #: Phases that assemble slots (``closing`` assembles no slots).
@@ -112,6 +114,14 @@ OPTIONAL_SLOT_SPECS: Final[Mapping[str, OptionalSlotSpec]] = MappingProxyType(
             enabled=lambda opts: bool(
                 getattr(opts, "context_extended", False)
                 and getattr(opts, "context_recall", False)
+            ),
+        ),
+        WORKING_SLOT: OptionalSlotSpec(
+            name=WORKING_SLOT,
+            phases=("start",),
+            timeout_s=WORKING_SLOT_TIMEOUT_S,
+            enabled=lambda opts: bool(
+                getattr(opts, "context_extended", False) and getattr(opts, "working_enabled", False)
             ),
         ),
     }
@@ -549,6 +559,7 @@ __all__ = [
     "TASK_SLOT",
     "TOPICS_SLOT",
     "VALID_SLOT_PHASES",
+    "WORKING_SLOT",
     "CoreSlotProvider",
     "HandoffSlotProvider",
     "MetaFeed",

@@ -20,6 +20,7 @@ from memfw.context import (
     RECALL_SLOT,
     SLOT_NAMES,
     TOPICS_SLOT,
+    WORKING_SLOT,
     OptionalSlotSpec,
     context_request,
     if_version_request,
@@ -208,6 +209,8 @@ def validate_context_call(
             if len(set(slots)) != len(slots):
                 raise ValueError("invalid_argument:slots:phase_mismatch")
             for item in slots:
+                if item in optional_slot_specs and item not in known_slots:
+                    continue
                 allowed = _slot_allowed_in_phase(item, "query", optional_slot_specs)
                 if allowed is False:
                     raise ValueError("invalid_argument:slots:phase_mismatch")
@@ -228,7 +231,9 @@ def validate_context_call(
         else:
             if isinstance(slots, list):
                 for item in slots:
-                    if isinstance(item, str):
+                    if isinstance(item, str) and not (
+                        item in optional_slot_specs and item not in known_slots
+                    ):
                         allowed = _slot_allowed_in_phase(item, "start", optional_slot_specs)
                         if allowed is False:
                             raise ValueError("invalid_argument:slots:phase_mismatch")
@@ -249,6 +254,9 @@ def validate_context_call(
         else:
             _validate_forbidden_query(query)
             query_val = None
+
+    if WORKING_SLOT in names and session_ref_val is None:
+        raise ValueError("invalid_argument:session_ref:required")
 
     expected = if_version_request(version, if_version)
     return ValidatedContextRequest(

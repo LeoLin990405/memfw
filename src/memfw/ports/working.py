@@ -191,6 +191,8 @@ class WorkingGraphStore(Protocol):
         self, *, app: str, session_ref: object, include_removed: object = False
     ) -> dict[str, Any]: ...
 
+    def read_for_context(self, *, app: str, session_ref: str) -> list[dict[str, Any]]: ...
+
 
 __all__ = [
     "CORE_NODE_TYPES",

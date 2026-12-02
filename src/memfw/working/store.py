@@ -36,6 +36,7 @@ from memfw.ports.working import (
     WORKING_MAX_AGE_DAYS,
     WORKING_MIN_AGE_DAYS,
     WORKING_MIN_MAX_ROWS,
+    WorkingRequestError,
     WorkingStoreError,
     validate_app_identity,
     validate_include_removed,
@@ -231,14 +232,28 @@ class SqliteWorkingGraphStore:
         if self.vault_root is None:
             return
         try:
-            vault_resolved = self.vault_root.expanduser().resolve()
-            store_parent = self.path.parent.expanduser()
-            # Never resolve through a potentially symlinked store leaf; check logical + parent.
-            if store_parent == vault_resolved or vault_resolved in store_parent.parents:
-                raise WorkingStoreError("store_unavailable")
+            vault_abs = self.vault_root.expanduser().absolute()
+            vault_resolved = vault_abs.resolve()
+            store_parent_abs = self.path.parent.expanduser().absolute()
+            base_home = (
+                (self.home if self.home is not None else Path.home()).expanduser().absolute()
+            )
+            try:
+                rel = store_parent_abs.relative_to(base_home)
+                resolved_parent = base_home.resolve() / rel
+            except ValueError:
+                resolved_parent = store_parent_abs.parent.resolve() / store_parent_abs.name
+            fully_resolved_parent = store_parent_abs.resolve()
+            for candidate, target in (
+                (store_parent_abs, vault_abs),
+                (resolved_parent, vault_resolved),
+                (fully_resolved_parent, vault_resolved),
+            ):
+                if candidate == target or target in candidate.parents:
+                    raise WorkingStoreError("store_unavailable")
         except WorkingStoreError:
             raise
-        except OSError as exc:
+        except (OSError, RuntimeError) as exc:
             raise WorkingStoreError("store_unavailable") from exc
 
     def _open_working_dir_fd(self, *, create: bool) -> int | None:
@@ -348,8 +363,46 @@ class SqliteWorkingGraphStore:
             raise WorkingStoreError("store_unavailable") from exc
 
     @staticmethod
-    def _verify_same_regular_file(dir_fd: int, filename: str, expected_id: tuple[int, int]) -> None:
-        """Re-check ``filename`` inside ``dir_fd`` has not been swapped (symlink/inode)."""
+    def _check_no_bad_sidecars(dir_fd: int, filename: str) -> None:
+        """Ensure no SQLite sidecar (-journal, -wal, -shm) is a symlink or non-regular file."""
+
+        for suffix in ("-journal", "-wal", "-shm"):
+            try:
+                st = os.stat(f"{filename}{suffix}", dir_fd=dir_fd, follow_symlinks=False)
+            except FileNotFoundError:
+                continue
+            except OSError as exc:
+                raise WorkingStoreError("store_unavailable") from exc
+            if not stat.S_ISREG(st.st_mode):
+                raise WorkingStoreError("store_unavailable")
+
+    @staticmethod
+    def _verify_meta_rows(conn: sqlite3.Connection) -> None:
+        rows = dict(
+            conn.execute(
+                "SELECT key, value FROM meta WHERE key IN ('kind', 'schema_version')"
+            ).fetchall()
+        )
+        if rows.get("kind") != META_KIND or rows.get("schema_version") != str(SCHEMA_VERSION):
+            raise WorkingStoreError("store_unavailable")
+
+    def _verify_same_regular_file(
+        self, dir_fd: int, filename: str, expected_id: tuple[int, int]
+    ) -> None:
+        """Re-walk parent dir and verify ``filename`` + sidecars have not been swapped."""
+
+        fresh_dir_fd = self._open_working_dir_fd(create=False)
+        if fresh_dir_fd is None:
+            raise WorkingStoreError("store_unavailable")
+        try:
+            orig_dir_st = os.fstat(dir_fd)
+            fresh_dir_st = os.fstat(fresh_dir_fd)
+        except OSError as exc:
+            raise WorkingStoreError("store_unavailable") from exc
+        finally:
+            os.close(fresh_dir_fd)
+        if (orig_dir_st.st_dev, orig_dir_st.st_ino) != (fresh_dir_st.st_dev, fresh_dir_st.st_ino):
+            raise WorkingStoreError("store_unavailable")
 
         try:
             st = os.stat(filename, dir_fd=dir_fd, follow_symlinks=False)
@@ -357,6 +410,7 @@ class SqliteWorkingGraphStore:
             raise WorkingStoreError("store_unavailable") from exc
         if not stat.S_ISREG(st.st_mode) or (st.st_dev, st.st_ino) != expected_id:
             raise WorkingStoreError("store_unavailable")
+        self._check_no_bad_sidecars(dir_fd, filename)
 
     def _open_and_check_existing_fd(
         self, dir_fd: int, filename: str, *, writable: bool
@@ -404,11 +458,9 @@ class SqliteWorkingGraphStore:
         try:
             with closing(sqlite3.connect(uri, uri=True, timeout=5.0)) as conn:
                 self._verify_same_regular_file(dir_fd, filename, expected_id)
-                row = conn.execute("SELECT value FROM meta WHERE key = 'kind'").fetchone()
+                self._verify_meta_rows(conn)
         except (sqlite3.Error, OSError, WorkingStoreError) as exc:
             raise WorkingStoreError("store_unavailable") from exc
-        if row is None or row[0] != META_KIND:
-            raise WorkingStoreError("store_unavailable")
 
     def _initialize_new_store(self, dir_fd: int, filename: str) -> tuple[int, tuple[int, int]]:
         """Create a brand-new 0600 SQLite store atomically via temp file + ``os.link``."""
@@ -427,7 +479,9 @@ class SqliteWorkingGraphStore:
             os.close(tmp_fd)
             tmp_fd = None
 
-            with closing(sqlite3.connect(tmp_path, timeout=5.0)) as conn:
+            self._check_no_bad_sidecars(dir_fd, tmp_name)
+            tmp_uri = f"{tmp_path.absolute().as_uri()}?mode=rw"
+            with closing(sqlite3.connect(tmp_uri, uri=True, timeout=5.0)) as conn:
                 conn.execute("PRAGMA journal_mode = DELETE")
                 with conn:
                     for stmt in _SCHEMA:
@@ -450,7 +504,7 @@ class SqliteWorkingGraphStore:
         finally:
             if tmp_fd is not None:
                 os.close(tmp_fd)
-            for suffix in ("", "-journal"):
+            for suffix in ("", "-journal", "-wal", "-shm"):
                 try:
                     os.unlink(f"{tmp_name}{suffix}", dir_fd=dir_fd)
                 except OSError:
@@ -512,9 +566,7 @@ class SqliteWorkingGraphStore:
             try:
                 with closing(sqlite3.connect(uri, uri=True, timeout=5.0)) as conn:
                     self._verify_same_regular_file(dir_fd, self.path.name, file_id)
-                    meta_row = conn.execute("SELECT value FROM meta WHERE key = 'kind'").fetchone()
-                    if meta_row is None or meta_row[0] != META_KIND:
-                        raise WorkingStoreError("store_unavailable")
+                    self._verify_meta_rows(conn)
                     rows = conn.execute(
                         "SELECT id, type, text, status, parents_json, source_json,"
                         " removed, created_at, updated_at"
@@ -554,8 +606,10 @@ class SqliteWorkingGraphStore:
             try:
                 parents = json.loads(parents_json)
                 source = json.loads(source_json)
-            except ValueError as exc:
+            except (ValueError, TypeError) as exc:
                 raise WorkingStoreError("store_unavailable") from exc
+            if not isinstance(parents, list) or not isinstance(source, list):
+                raise WorkingStoreError("store_unavailable")
             entry: dict[str, Any] = {
                 "id": str(node_id),
                 "type": str(node_type),
@@ -576,6 +630,85 @@ class SqliteWorkingGraphStore:
             "visible_nodes": visible_count,
             "removed_nodes": removed_count,
         }
+
+    def read_for_context(self, *, app: str, session_ref: str) -> list[dict[str, Any]]:
+        """Read visible nodes for context/closing without creating any files.
+
+        Always validates store integrity (symlink, file identity, SQLite header,
+        ``meta.kind``) before short-circuiting on invalid ``app`` / ``session_ref``
+        so tampered or unreadable stores surface as ``WorkingStoreError``.
+        """
+
+        dir_fd = self._open_working_dir_fd(create=False)
+        if dir_fd is None:
+            return []
+        file_fd: int | None = None
+        try:
+            opened = self._open_and_check_existing_fd(dir_fd, self.path.name, writable=False)
+            if opened is None:
+                return []
+            file_fd, file_id = opened
+            if self.before_connect_hook is not None:
+                self.before_connect_hook()
+            self._verify_same_regular_file(dir_fd, self.path.name, file_id)
+            uri = f"{self.path.absolute().as_uri()}?mode=ro"
+            try:
+                with closing(sqlite3.connect(uri, uri=True, timeout=5.0)) as conn:
+                    self._verify_same_regular_file(dir_fd, self.path.name, file_id)
+                    self._verify_meta_rows(conn)
+                    try:
+                        norm_app = validate_app_identity(app)
+                        ref = validate_session_ref(session_ref)
+                    except WorkingRequestError:
+                        return []
+                    rows = conn.execute(
+                        "SELECT id, type, text, status, parents_json, source_json,"
+                        " created_at, updated_at"
+                        " FROM nodes"
+                        " WHERE app = ? AND session_ref = ? AND removed = 0"
+                        " ORDER BY seq ASC",
+                        (norm_app, ref),
+                    ).fetchall()
+            except WorkingStoreError:
+                raise
+            except (sqlite3.Error, OSError) as exc:
+                raise WorkingStoreError("store_unavailable") from exc
+        finally:
+            if file_fd is not None:
+                os.close(file_fd)
+            os.close(dir_fd)
+
+        nodes_out: list[dict[str, Any]] = []
+        for (
+            node_id,
+            node_type,
+            text,
+            status,
+            parents_json,
+            source_json,
+            created_at,
+            updated_at,
+        ) in rows:
+            try:
+                parents = json.loads(parents_json)
+                source = json.loads(source_json)
+            except (ValueError, TypeError) as exc:
+                raise WorkingStoreError("store_unavailable") from exc
+            if not isinstance(parents, list) or not isinstance(source, list):
+                raise WorkingStoreError("store_unavailable")
+            nodes_out.append(
+                {
+                    "id": str(node_id),
+                    "type": str(node_type),
+                    "text": str(text),
+                    "status": str(status),
+                    "parents": list(parents),
+                    "source": list(source),
+                    "created_at": str(created_at),
+                    "updated_at": str(updated_at),
+                }
+            )
+        return nodes_out
 
     def update(
         self,
@@ -632,8 +765,12 @@ class SqliteWorkingGraphStore:
         now_epoch = moment.timestamp()
         cutoff_epoch = (moment - timedelta(days=self.max_age_days)).timestamp()
 
+        if self.before_connect_hook is not None:
+            self.before_connect_hook()
+        self._verify_same_regular_file(dir_fd, self.path.name, file_id)
+        uri = f"{self.path.absolute().as_uri()}?mode=rw"
         try:
-            conn = sqlite3.connect(self.path, timeout=5.0, isolation_level=None)
+            conn = sqlite3.connect(uri, uri=True, timeout=5.0, isolation_level=None)
         except sqlite3.Error as exc:
             raise WorkingStoreError("store_unavailable") from exc
 
@@ -642,9 +779,7 @@ class SqliteWorkingGraphStore:
             conn.execute("PRAGMA journal_mode = DELETE")
             conn.execute("BEGIN IMMEDIATE")
             try:
-                meta_row = conn.execute("SELECT value FROM meta WHERE key = 'kind'").fetchone()
-                if meta_row is None or meta_row[0] != META_KIND:
-                    raise WorkingStoreError("store_unavailable")
+                self._verify_meta_rows(conn)
 
                 rows = conn.execute(
                     "SELECT seq, id, type, text, status, parents_json, source_json,"
@@ -665,14 +800,18 @@ class SqliteWorkingGraphStore:
                     created_at,
                     updated_at,
                 ) in rows:
+                    parents_val = json.loads(parents_json)
+                    source_val = json.loads(source_json)
+                    if not isinstance(parents_val, list) or not isinstance(source_val, list):
+                        raise WorkingStoreError("store_unavailable")
                     nodes[str(node_id)] = _NodeState(
                         seq=int(seq),
                         id=str(node_id),
                         type=str(node_type),
                         text=str(text),
                         status=str(status),
-                        parents=list(json.loads(parents_json)),
-                        source=list(json.loads(source_json)),
+                        parents=list(parents_val),
+                        source=list(source_val),
                         removed=bool(removed_int),
                         created_at=str(created_at),
                         updated_at=str(updated_at),
@@ -727,7 +866,7 @@ class SqliteWorkingGraphStore:
                             ),
                         )
 
-                if any_succeeded or nodes:
+                if any_succeeded:
                     conn.execute(
                         "INSERT INTO sessions"
                         " (app, session_ref, last_written_at, last_written_epoch)"
@@ -751,7 +890,7 @@ class SqliteWorkingGraphStore:
                 raise
         except WorkingStoreError:
             raise
-        except (sqlite3.Error, OSError, ValueError) as exc:
+        except (sqlite3.Error, OSError, ValueError, TypeError) as exc:
             raise WorkingStoreError("store_unavailable") from exc
         finally:
             try:
@@ -983,6 +1122,8 @@ class SqliteWorkingGraphStore:
         raw_parents = op.get("parents")
         if type(raw_parents) is not list:
             return "invalid_op"
+        if len(raw_parents) > MAX_PARENTS:
+            return "too_many_parents"
 
         to_add: list[str] = []
         for raw_pid in raw_parents:

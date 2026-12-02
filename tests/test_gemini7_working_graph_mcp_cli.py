@@ -410,3 +410,34 @@ def test_cli_closed_and_open_parity_and_exit_codes(
     assert store_err.exit_code == 1
     assert "store_unavailable" in store_err.output
     assert str(home) not in store_err.output
+
+
+def test_cli_update_rejects_non_utf8_ops_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """MEDIUM #6: non-UTF-8 --ops file exits cleanly with code 2, no traceback/path leak."""
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.delenv("MEMFW_WORKING_GRAPH", raising=False)
+    repo = _init_vault(tmp_path, runtime_cfg={"working": {"enabled": True}})
+
+    bad_file = tmp_path / "binary_ops.json"
+    bad_file.write_bytes(b"\xff\xfe\x00\x01")
+    res = runner.invoke(
+        cli_app,
+        [
+            "working",
+            "update",
+            "--root",
+            str(repo.root),
+            "--session-ref",
+            "s-bin",
+            "--ops",
+            str(bad_file),
+        ],
+    )
+    assert res.exit_code == 2
+    assert res.exception is None or isinstance(res.exception, SystemExit)
+    assert "unable to read ops input" in res.output
+    assert str(bad_file) not in res.output

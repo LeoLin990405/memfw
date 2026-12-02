@@ -73,7 +73,7 @@ def _load_ops(ops_arg: str) -> Any:
             raw = sys.stdin.read()
         else:
             raw = Path(ops_arg).read_text(encoding="utf-8")
-    except OSError as exc:
+    except (OSError, UnicodeDecodeError) as exc:
         typer.echo("error: unable to read ops input", err=True)
         raise typer.Exit(2) from exc
     try:

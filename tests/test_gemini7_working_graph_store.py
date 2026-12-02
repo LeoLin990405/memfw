@@ -684,3 +684,208 @@ def test_order_nodes_for_context_priority() -> None:
     ]
     ordered = order_nodes_for_context(nodes)
     assert [n["id"] for n in ordered] == ["g1", "a1", "s1", "d1", "f1", "c1", "s2", "h1"]
+
+
+@pytest.mark.parametrize("suffix", ["-journal", "-wal", "-shm"])
+def test_store_rejects_sidecar_symlinks(tmp_path: Path, suffix: str) -> None:
+    """CRITICAL #2: pre-planted SQLite sidecar symlink is rejected before connect."""
+    _home, _vault, store = _make_store(tmp_path)
+    store.update(
+        app="appx",
+        session_ref="s1",
+        ops=[{"op": "add", "id": "g1", "type": "goal", "text": "seed"}],
+    )
+    victim = tmp_path / f"victim{suffix}.txt"
+    victim.write_text("do-not-clobber", encoding="utf-8")
+    sidecar = store.path.parent / f"{store.path.name}{suffix}"
+    os.symlink(victim, sidecar)
+
+    with pytest.raises(WorkingStoreError, match="store_unavailable"):
+        store.read(app="appx", session_ref="s1")
+
+    with pytest.raises(WorkingStoreError, match="store_unavailable"):
+        store.update(
+            app="appx",
+            session_ref="s1",
+            ops=[{"op": "add", "id": "f1", "type": "finding", "text": "nope"}],
+        )
+    assert victim.read_text(encoding="utf-8") == "do-not-clobber"
+
+
+def test_store_rejects_parent_dir_swap_toctou(tmp_path: Path) -> None:
+    """CRITICAL #2: swapping parent working/ dir to symlink before connect is rejected."""
+    _home, _vault, seed_store = _make_store(tmp_path)
+    seed_store.update(
+        app="appx",
+        session_ref="s1",
+        ops=[{"op": "add", "id": "g1", "type": "goal", "text": "seed"}],
+    )
+    working_dir = seed_store.path.parent
+    backup_dir = working_dir.parent / "working.real"
+    evil_dir = tmp_path / "evil_dir"
+    evil_dir.mkdir()
+    swapped = False
+
+    def swap_parent() -> None:
+        nonlocal swapped
+        if not swapped:
+            swapped = True
+            working_dir.rename(backup_dir)
+            os.symlink(evil_dir, working_dir)
+
+    _home2, _vault2, store = _make_store(tmp_path, before_connect_hook=swap_parent)
+    with pytest.raises(WorkingStoreError, match="store_unavailable"):
+        store.read(app="appx", session_ref="s1")
+    assert list(evil_dir.iterdir()) == []
+
+    # Restore and test update path too.
+    working_dir.unlink()
+    backup_dir.rename(working_dir)
+    swapped = False
+    with pytest.raises(WorkingStoreError, match="store_unavailable"):
+        store.update(
+            app="appx",
+            session_ref="s1",
+            ops=[{"op": "add", "id": "f1", "type": "finding", "text": "nope"}],
+        )
+    assert list(evil_dir.iterdir()) == []
+
+
+def test_store_rejects_dangling_symlink_swap_on_update(tmp_path: Path) -> None:
+    """CRITICAL #2: swapping DB to dangling symlink right before RW connect never creates target."""
+    _home, _vault, seed_store = _make_store(tmp_path)
+    seed_store.update(
+        app="appx",
+        session_ref="s1",
+        ops=[{"op": "add", "id": "g1", "type": "goal", "text": "seed"}],
+    )
+    victim = tmp_path / "should_never_exist.db"
+    calls = 0
+
+    def swap_on_rw() -> None:
+        nonlocal calls
+        calls += 1
+        # Call 1 is _verify_meta_kind_ro; call 2 is right before RW connect in _execute_update_tx.
+        if calls == 2:
+            seed_store.path.unlink()
+            os.symlink(victim, seed_store.path)
+
+    _home2, _vault2, store = _make_store(tmp_path, before_connect_hook=swap_on_rw)
+    with pytest.raises(WorkingStoreError, match="store_unavailable"):
+        store.update(
+            app="appx",
+            session_ref="s1",
+            ops=[{"op": "add", "id": "f1", "type": "finding", "text": "nope"}],
+        )
+    assert not victim.exists()
+
+
+def test_store_rejects_vault_inside_symlinked_home(tmp_path: Path) -> None:
+    """CRITICAL #3: _assert_outside_vault catches symlinked HOME / vault alias."""
+    real_home = tmp_path / "real_home"
+    real_home.mkdir()
+    link_home = tmp_path / "link_home"
+    os.symlink(real_home, link_home)
+
+    # Vault is the real_home directory; store uses link_home so logical paths differ
+    # while resolved parent sits inside the vault!
+    store = SqliteWorkingGraphStore(
+        working_store_path(real_home, home=link_home),
+        vault_root=real_home,
+        home=link_home,
+    )
+    with pytest.raises(WorkingStoreError, match="store_unavailable"):
+        store.update(
+            app="appx",
+            session_ref="s1",
+            ops=[{"op": "add", "id": "g1", "type": "goal", "text": "must fail"}],
+        )
+    assert not (real_home / ".local").exists()
+
+
+def test_store_rejects_corrupted_json_and_wrong_schema_version(tmp_path: Path) -> None:
+    """MEDIUM #4 & LOW #1: corrupted non-list JSON and wrong schema_version -> store_unavailable."""
+    _home, _vault, store = _make_store(tmp_path)
+    store.update(
+        app="appx",
+        session_ref="s1",
+        ops=[{"op": "add", "id": "g1", "type": "goal", "text": "seed"}],
+    )
+
+    # Corrupt parents_json to non-list JSON ("null").
+    with sqlite3.connect(store.path) as conn:
+        conn.execute("UPDATE nodes SET parents_json = 'null' WHERE id = 'g1'")
+        conn.commit()
+    with pytest.raises(WorkingStoreError, match="store_unavailable"):
+        store.read(app="appx", session_ref="s1")
+    with pytest.raises(WorkingStoreError, match="store_unavailable"):
+        store.update(
+            app="appx",
+            session_ref="s1",
+            ops=[{"op": "add", "id": "f1", "type": "finding", "text": "more"}],
+        )
+
+    # Restore parents_json, corrupt schema_version.
+    with sqlite3.connect(store.path) as conn:
+        conn.execute("UPDATE nodes SET parents_json = '[]' WHERE id = 'g1'")
+        conn.execute("UPDATE meta SET value = '99' WHERE key = 'schema_version'")
+        conn.commit()
+    with pytest.raises(WorkingStoreError, match="store_unavailable"):
+        store.read(app="appx", session_ref="s1")
+    with pytest.raises(WorkingStoreError, match="store_unavailable"):
+        store.read_for_context(app="appx", session_ref="s1")
+    with pytest.raises(WorkingStoreError, match="store_unavailable"):
+        store.update(
+            app="appx",
+            session_ref="s1",
+            ops=[{"op": "add", "id": "f1", "type": "finding", "text": "more"}],
+        )
+
+
+def test_op_link_rejects_more_than_max_parents_even_with_duplicates(tmp_path: Path) -> None:
+    """MEDIUM #5: link rejects len(parents) > MAX_PARENTS before iterating duplicates."""
+    _home, _vault, store = _make_store(tmp_path)
+    store.update(
+        app="appx",
+        session_ref="s1",
+        ops=[
+            {"op": "add", "id": "g1", "type": "goal", "text": "root"},
+            {"op": "add", "id": "f1", "type": "finding", "text": "child"},
+        ],
+    )
+    res = store.update(
+        app="appx",
+        session_ref="s1",
+        ops=[{"op": "link", "id": "f1", "parents": ["g1"] * 25}],
+    )
+    assert res["results"] == [{"index": 0, "ok": False, "error": "too_many_parents"}]
+
+
+def test_failed_only_update_does_not_refresh_session_ttl(tmp_path: Path) -> None:
+    """LOW #2: an update where every op fails does not extend the session TTL."""
+    current = [NOW]
+    _home, _vault, store = _make_store(tmp_path, max_age_days=30, clock=lambda: current[0])
+    store.update(
+        app="appx",
+        session_ref="old-sess",
+        ops=[{"op": "add", "id": "g1", "type": "goal", "text": "seed"}],
+    )
+
+    # At day 20, perform a failed-only update against old-sess.
+    current[0] = NOW + timedelta(days=20)
+    res = store.update(
+        app="appx",
+        session_ref="old-sess",
+        ops=[{"op": "edit", "id": "missing", "status": "done"}],
+    )
+    assert res["results"] == [{"index": 0, "ok": False, "error": "not_found"}]
+
+    # At day 31, write to another session; old-sess should be pruned (age 31 > 30, not 11).
+    current[0] = NOW + timedelta(days=31)
+    store.update(
+        app="appx",
+        session_ref="fresh-sess",
+        ops=[{"op": "add", "id": "g2", "type": "goal", "text": "fresh"}],
+    )
+    old_read = store.read(app="appx", session_ref="old-sess")
+    assert old_read["nodes"] == []

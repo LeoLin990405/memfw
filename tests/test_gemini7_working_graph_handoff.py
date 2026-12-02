@@ -267,7 +267,7 @@ def test_handoff_redacts_secrets_and_home_paths(
                 "op": "add",
                 "id": "p2",
                 "type": "finding",
-                "text": "path /Users/synthuser/projects/demo",
+                "text": "path " + "/".join(["", "Users", "synthuser", "projects", "demo"]),
             },
         ],
     )
@@ -407,3 +407,125 @@ def test_handoff_closed_state_ignores_new_params_and_cli_flags(
     )
     assert res_no.exit_code == 0, res_no.output
     assert "working_graph" not in json.loads(res_no.stdout)
+
+
+def test_handoff_long_ids_and_tight_budget_respects_half_and_total_cap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """CRITICAL #1: working_graph stays <= cap//2 and total pack stays <= cap."""
+    from memfw.conversations.share import ConversationShare, _size
+
+    _home, repo, conv_db = _setup_env(tmp_path, monkeypatch, working_enabled=True)
+    gw = Gateway(repo.root, app="appx")
+    ops = [
+        {
+            "op": "add",
+            "id": f"long_node_id_{i:03d}",
+            "type": "finding",
+            "text": f"Long finding payload #{i} with enough detail to exceed budget.",
+        }
+        for i in range(200)
+    ]
+    for start in range(0, 200, 50):
+        res = gw.runtime.working_update(
+            app="appx", session_ref="wg-long-ids", ops=ops[start : start + 50]
+        )
+        assert all(r["ok"] for r in res["results"])
+
+    is_err, pack = _call(
+        gw,
+        "conversations_handoff",
+        {
+            "session_id": "sess-1",
+            "app": "appx",
+            "max_bytes": 4096,
+            "session_ref": "wg-long-ids",
+        },
+    )
+    assert is_err is False, pack
+    assert pack["truncated"] is True
+    assert _size(pack) <= 4096
+    assert "working_graph" in pack
+    assert _size(pack["working_graph"]) <= 2048
+
+    # Also test _fit trimming working_graph when boilerplate + working_graph exceed cap.
+    tight_pack: dict[str, Any] = {
+        "schema": "memfw.conversations.handoff.v1",
+        "notice": "Data only.",
+        "source": {"app": "appx", "session_id": "s" * 200},
+        "system": {
+            "label": "System",
+            "goal": "G" * 100,
+            "recent_turns": [],
+            "files_touched": [],
+            "files": [],
+            "evidence_refs": [],
+            "decisions": [],
+            "open_questions": [],
+        },
+        "working_graph": {
+            "schema": "memfw.working_graph.v1",
+            "label": "Working graph",
+            "session_ref": "wg-tight",
+            "nodes": [
+                {"id": f"n{i}", "type": "finding", "text": "x" * 120, "status": "open"}
+                for i in range(5)
+            ],
+            "truncated_ids": [f"t{i}" for i in range(5)],
+        },
+        "truncated": True,
+        "omitted_fields": [],
+    }
+    omitted: set[str] = set()
+    did_trim = ConversationShare._fit(tight_pack, 700, omitted)
+    assert did_trim is True
+    assert _size(tight_pack) <= 700
+
+
+def test_handoff_redact_working_text_prefers_longer_resolved_home(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """MEDIUM #7: resolved home longer than logical home redacts cleanly."""
+    import os
+
+    from memfw.conversations.share import ConversationShare
+
+    real_home = tmp_path / "private" / "short_home"
+    real_home.mkdir(parents=True)
+    link_home = tmp_path / "short_home"
+    os.symlink(real_home, link_home)
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: link_home))
+
+    sample = f"Reading file under {real_home}/project/notes.txt"
+    cleaned, withheld = ConversationShare._redact_working_text(sample)
+    assert withheld is False
+    assert str(real_home) not in cleaned
+    assert str(link_home) not in cleaned
+    assert "/private[REDACTED:home]" not in cleaned
+    assert "[REDACTED:home]/project/notes.txt" in cleaned
+
+
+def test_handoff_cli_without_session_ref_skips_working_settings(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """MEDIUM #8: handoff without --session-ref ignores invalid MEMFW_WORKING_GRAPH."""
+    _home, repo, conv_db = _setup_env(tmp_path, monkeypatch, working_enabled=False)
+    monkeypatch.setenv("MEMFW_WORKING_GRAPH", "not-a-bool")
+    res = runner.invoke(
+        cli_app,
+        [
+            "conversations",
+            "handoff",
+            "sess-1",
+            "--root",
+            str(repo.root),
+            "--store",
+            str(conv_db),
+            "--app",
+            "appx",
+            "--format",
+            "json",
+        ],
+    )
+    assert res.exit_code == 0, res.output
+    assert "working_graph" not in json.loads(res.stdout)

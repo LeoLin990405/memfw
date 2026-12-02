@@ -23,6 +23,7 @@ from memfw.context import (
     SLOT_NAMES,
     TASK_SLOT,
     TOPICS_SLOT,
+    WORKING_SLOT,
     WRITEBACK_GENERATORS,
     CoreSlotProvider,
     CurrentSlotProvider,
@@ -33,6 +34,7 @@ from memfw.context import (
     SlotInflight,
     TaskSlotProvider,
     TopicsSlotProvider,
+    WorkingSlotProvider,
     WritebackContext,
     WritebackGenerator,
     assemble_pack,
@@ -1806,7 +1808,14 @@ class Runtime:
         return if_version_request(v, if_version)
 
     def context_slot_provider(
-        self, name: str, repository: Repository, *, keep: Keep, app: str, policy_name: str = ""
+        self,
+        name: str,
+        repository: Repository,
+        *,
+        keep: Keep,
+        app: str,
+        policy_name: str = "",
+        session_ref: str | None = None,
     ) -> ContextSlotProvider:
         """The provider of slot ``name`` for one call (a seam for tests).
 
@@ -1860,6 +1869,15 @@ class Runtime:
             if not (self.options().context_extended and self.options().context_recall):
                 raise ValueError("unknown slot")
             return RecallSlotProvider(recall_feed(self, Repository(root), app=app))
+        if name == WORKING_SLOT:
+            if not (self.options().context_extended and self.working_enabled()):
+                raise ValueError("unknown slot")
+            store = self.working_store(Repository(root))
+            norm_app = signal_app(app)
+            ref = session_ref or ""
+            return WorkingSlotProvider(
+                lambda: store.read_for_context(app=norm_app, session_ref=ref)
+            )
         raise ValueError("unknown slot")
 
     def context_pack(
@@ -1873,6 +1891,7 @@ class Runtime:
         app: str = "",
         slot_budgets: Mapping[str, int] | None = None,
         query: str | None = None,
+        session_ref: str | None = None,
     ) -> ContextPack:
         """The ``memory_context`` v2 pack for the caller's open vault."""
 
@@ -1884,7 +1903,12 @@ class Runtime:
             raise ValueError("unknown slot")
         providers = [
             self.context_slot_provider(
-                name, repository, keep=keep, app=app, policy_name=policy_name
+                name,
+                repository,
+                keep=keep,
+                app=app,
+                policy_name=policy_name,
+                session_ref=session_ref,
             )
             for name in names
         ]
@@ -2004,6 +2028,16 @@ class Runtime:
                 used_ids = ()
                 cited_basis = "unavailable"
 
+        working_on = bool(self.options().context_extended and self.working_enabled())
+        working_reader = (
+            (
+                lambda: self.working_store(repository).read_for_context(
+                    app=normalized_app, session_ref=session_ref
+                )
+            )
+            if working_on and session_ref is not None
+            else None
+        )
         ctx = WritebackContext(
             session_ref=session_ref,
             app=normalized_app,
@@ -2011,6 +2045,8 @@ class Runtime:
             used_ids=used_ids,
             cited_basis=cited_basis,
             now=now,
+            working_enabled=working_on,
+            working_nodes_reader=working_reader,
         )
         writeback = build_writeback(ctx, self.writeback_generators)
         if self.context_metering_enabled():
@@ -2090,6 +2126,7 @@ class Runtime:
             app=app,
             slot_budgets=checked.slot_budgets,
             query=checked.query,
+            session_ref=checked.session_ref,
         )
         self._record_context_metering(
             repository,

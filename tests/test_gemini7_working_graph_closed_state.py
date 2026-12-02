@@ -154,8 +154,152 @@ def test_closed_state_surface_and_no_working_dir(
     )["result"]["content"][0]["text"]
     assert hc_extra == hc_plain
 
-    # 5. CLI --help contains 'working' line; working/ directory never created
+    # 5. CLI --help contains 'working'; working CLI exits 2 when closed; working/ dir never created
     help_res = runner.invoke(cli_app, ["--help"])
     assert help_res.exit_code == 0
     assert "working" in ANSI.sub("", help_res.stdout)
+    upd_closed = runner.invoke(
+        cli_app,
+        ["working", "update", "-r", str(repo.root), "--as-app", "appx", "--session-ref", "s1"],
+        input='{"ops":[]}',
+    )
+    assert upd_closed.exit_code == 2
+    read_closed = runner.invoke(
+        cli_app,
+        ["working", "read", "-r", str(repo.root), "--as-app", "appx", "--session-ref", "s1"],
+    )
+    assert read_closed.exit_code == 2
+    assert not (home / ".local" / "share" / "memfw" / "working").exists()
+
+
+def test_closed_state_post_l3_combinations(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Post-L3 closed-state matrix:
+    (a) extended=True, working=False: working slot & closing generator completely invisible;
+        slots=['working'] matches slots=['nope'] byte-for-byte in all phases.
+    (b) extended=False, working=True: working MCP tools exist, but memory_context stays in
+        closed v0.8.0 mode (slots=['working'] matches slots=['nope'], phase/session_ref ignored).
+    """
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.delenv("MEMFW_WORKING_GRAPH", raising=False)
+    monkeypatch.delenv("MEMFW_CONTEXT_EXTENDED", raising=False)
+
+    # Case (a): context.extended=True, working.enabled=False
+    repo_a = Repository(tmp_path / "vault_a")
+    repo_a.init()
+    cfg_a = repo_a.read_config()
+    cfg_a["runtime"] = {"context": {"extended": True}, "working": {"enabled": False}}
+    repo_a.config_path.write_text(yaml.safe_dump(cfg_a, sort_keys=False), encoding="utf-8")
+    repo_a.add("anchor note", "synthetic anchor body", anchor="rule-a")
+
+    gw_a = Gateway(repo_a.root, app="appx")
+    tool_names_a = [t["name"] for t in _rpc(gw_a, "tools/list")["result"]["tools"]]
+    assert "working_update" not in tool_names_a
+    assert "working_read" not in tool_names_a
+
+    # slots=['working'] vs slots=['nope'] identical across omitted phase, start, query
+    for extra in (
+        {},
+        {"phase": "start", "session_ref": "wg-1"},
+        {"phase": "query", "query": "synthetic", "session_ref": "wg-1"},
+    ):
+        err_w = _rpc(
+            gw_a,
+            "tools/call",
+            {"name": "memory_context", "arguments": {"v": 2, "slots": ["working"], **extra}},
+        )["result"]
+        err_n = _rpc(
+            gw_a,
+            "tools/call",
+            {"name": "memory_context", "arguments": {"v": 2, "slots": ["nope"], **extra}},
+        )["result"]
+        assert err_w["isError"] is True
+        assert err_w == err_n
+
+    # slot_budgets={'working': 200} vs slot_budgets={'nope': 200} identical
+    err_bw = _rpc(
+        gw_a,
+        "tools/call",
+        {
+            "name": "memory_context",
+            "arguments": {"v": 2, "slots": ["core"], "slot_budgets": {"working": 200}},
+        },
+    )["result"]
+    err_bn = _rpc(
+        gw_a,
+        "tools/call",
+        {
+            "name": "memory_context",
+            "arguments": {"v": 2, "slots": ["core"], "slot_budgets": {"nope": 200}},
+        },
+    )["result"]
+    assert err_bw["isError"] is True
+    assert err_bw == err_bn
+
+    # phase=closing uses 'free' generator (not 'working') when working.enabled=False
+    closing_res = _rpc(
+        gw_a,
+        "tools/call",
+        {
+            "name": "memory_context",
+            "arguments": {"v": 2, "phase": "closing", "session_ref": "wg-1"},
+        },
+    )["result"]
+    assert closing_res["isError"] is False
+    closing_payload = json.loads(closing_res["content"][0]["text"])
+    assert closing_payload["writeback"]["generator"] == "free"
+    assert not (home / ".local" / "share" / "memfw" / "working").exists()
+
+    # Case (b): context.extended=False, working.enabled=True
+    repo_b = Repository(tmp_path / "vault_b")
+    repo_b.init()
+    cfg_b = repo_b.read_config()
+    cfg_b["runtime"] = {"context": {"extended": False}, "working": {"enabled": True}}
+    repo_b.config_path.write_text(yaml.safe_dump(cfg_b, sort_keys=False), encoding="utf-8")
+    repo_b.add("anchor note", "synthetic anchor body", anchor="rule-b")
+
+    gw_b = Gateway(repo_b.root, app="appx")
+    # memory_context stays in closed v0.8.0 mode: slots=['working'] == slots=['nope']
+    err_b_w = _rpc(
+        gw_b,
+        "tools/call",
+        {"name": "memory_context", "arguments": {"v": 2, "slots": ["working"]}},
+    )["result"]
+    err_b_n = _rpc(
+        gw_b,
+        "tools/call",
+        {"name": "memory_context", "arguments": {"v": 2, "slots": ["nope"]}},
+    )["result"]
+    assert err_b_w["isError"] is True
+    assert err_b_w == err_b_n
+
+    # phase/session_ref/slot_budgets ignored in closed v0.8.0 mode
+    plain_b = json.loads(
+        _rpc(
+            gw_b,
+            "tools/call",
+            {"name": "memory_context", "arguments": {"v": 2, "slots": ["core"]}},
+        )["result"]["content"][0]["text"]
+    )
+    extra_b = json.loads(
+        _rpc(
+            gw_b,
+            "tools/call",
+            {
+                "name": "memory_context",
+                "arguments": {
+                    "v": 2,
+                    "slots": ["core"],
+                    "phase": "closing",
+                    "session_ref": "wg-1",
+                    "slot_budgets": {"core": 100},
+                },
+            },
+        )["result"]["content"][0]["text"]
+    )
+    assert list(extra_b.keys()) == list(plain_b.keys())
+    assert isinstance(plain_b.pop("generated_at"), str)
+    assert isinstance(extra_b.pop("generated_at"), str)
+    assert extra_b == plain_b
     assert not (home / ".local" / "share" / "memfw" / "working").exists()
