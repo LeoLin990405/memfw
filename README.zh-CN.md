@@ -42,7 +42,7 @@
 memfw 给 AI agent 一份长期记忆，以普通文件的形式放在你自己的机器上。它做三件事：
 
 1. **记忆就是文件。** 每条记忆是 vault 目录里的一个 Markdown 文件。每次改动都追加进一条哈希链事件日志；检索用的索引随时可以删掉重建。
-2. **收集 agent 说过的话。** 它读取 16 个 agent CLI 和应用的会话记录，汇进一个本地、脱敏的会话库。任何 agent 都能搜索、阅读、接着做另一个 agent 的工作。
+2. **收集 agent 说过的话。** 它读取 16 个 agent CLI 和应用的会话记录，汇进一个本地、脱敏的会话库。共享规则允许的 agent 可以搜索、阅读、接着做另一个 agent 的工作。
 3. **谨慎地把这些变成更好的记忆。** 「做梦」（dream）拿记忆和对话记录核对，提出确认、更正、合并、经验和技能草稿。这些都只是候选，进不进 vault 由人决定。
 
 agent 通过本地 MCP 服务（`memfw-mcp`）使用 memfw；人用 `memfw` 命令行。
@@ -71,7 +71,7 @@ agent CLI / 应用 ──读取器──► 会话库（本地、脱敏）
 - **先核对再写入。** agent 只提交候选，写入闸门做检查，最后由人应用。模型推断出的内容始终标为推断。
 - **所有 agent 共用一个会话库。** 16 个读取器，进出两道脱敏，按应用设置共享规则，也可以退出。
 - **交接。** 生成一个交接包，让另一个 agent 接着做。
-- **降级看得见。** 每个检索和上下文响应都带 `retrieval_health`，结果为空或不完整时会说明原因。
+- **降级看得见。** 检索响应和完整的上下文包都带 `retrieval_health`，结果为空或不完整时会说明原因。
 - **上下文包。** `memory_context` 返回一个有 token 预算、按槽位组织、带版本键和溢出 id 的上下文包。
 - **目录与准入。** 一个 SQLite 目录、一套准入规则，统一管隐私、租户和生命周期，选择接入的读取路径都共用它。
 - **附件作为证据。** PDF、图片、音视频的原件放在 vault 外，vault 只存记录；一张截图最多只算「观察」。
@@ -91,7 +91,8 @@ agent CLI / 应用 ──读取器──► 会话库（本地、脱敏）
 
 **v0.8.0 的已知问题**
 
-- **trigram FTS 路径上的中文问句。** 当 SQLite 用 `trigram` 分词器建索引时，`memfw search` 和 MCP 的 `memory_search`（`fts` 模式，以及没有 embedder 的 `hybrid`）不会对中文问句分词，所以中文问题的命中率低于用 jieba 分词的 `memfw index search`。这个问题在 0.8.0 之前就存在，0.8.0 没有改变它，计划在 0.8.1 修复。在那之前，中文内容用 `memfw index search` 或接了 embedder 的 `hybrid` 检索效果更好。
+- **trigram FTS 路径上的中文问句。** 当 SQLite 用 `trigram` 分词器建索引时，`memfw search` 和 MCP 的 `memory_search`（`fts` 模式，以及没有 embedder 的 `hybrid`）不会对中文问句分词，所以中文问题的命中率低于用 jieba 分词的 `memfw index search`。这个问题在 0.8.0 之前就存在，0.8.0 没有改变它，计划在 0.8.1 修复。在那之前，中文内容请用 `memfw index search`。接了 embedder 的 `hybrid` 检索不走 trigram 路径，但它不在发版对比的范围内，效果未经测量。
+- **有两个本地包要手动装。** 根包没有把 `memfw-catalog-contract` 和 `memfw-catalog` 声明为依赖，但命令行启动时就会导入它们；不装的话 `memfw --version` 会报 `ModuleNotFoundError`。下面的安装步骤会和 CI 一样把这两个包装上。
 - **对时间敏感的测试。** 有少数测试断言耗时上限，在慢或繁忙的机器上可能失败，但不代表代码有缺陷。CI 恰好排除了 10 个这样的测试节点，另外单独跑。
 - **评测范围。** 发版门禁不包括对生产记忆服务的在线评测，见[测试与评测](#测试与评测)。
 
@@ -104,15 +105,16 @@ git clone https://github.com/LeoLin990405/memfw.git
 cd memfw
 git checkout v0.8.0
 uv venv .venv && uv sync --frozen --extra dev
+uv pip install -e ./packages/memfw-catalog-contract -e ./packages/memfw-catalog
 . .venv/bin/activate
 memfw --version          # memfw 0.8.0
 ```
 
-不用 uv：`python -m venv .venv && . .venv/bin/activate && pip install -e '.[dev]'`。
+不用 uv：`python -m venv .venv && . .venv/bin/activate && pip install -e '.[dev]' ./packages/memfw-catalog-contract ./packages/memfw-catalog`（和 CI 用的命令相同）。
 
 装好后有两个命令：`memfw`（命令行）和 `memfw-mcp`（stdio MCP 服务）。`memfw --help` 把命令分成日常、审批、运维、导出四组。
 
-可选适配器和独立包是 `packages/` 下单独的 wheel，用 `uv build --wheel --package 包名` 构建，见[可选适配器](#可选适配器)。
+可选适配器和独立包是 `packages/` 下单独的 wheel，用 `uv build --wheel --package 包名` 构建。`memfw-adapter-remote` 不是工作区成员，要按路径构建：`uv build --wheel ./packages/adapters/memfw-adapter-remote`。见[可选适配器](#可选适配器)。
 
 ## 快速上手
 
@@ -140,7 +142,7 @@ memfw log verify --root ./demo-vault
 }
 ```
 
-Claude Code：`claude mcp add memfw -- memfw-mcp --root /path/to/vault --app claude`。Codex、Cursor、Gemini、Kimi、Grok、OpenCode 等用同样的命令，换成各自的 `--app` 名，见 [`docs/conversations-share.md`](docs/conversations-share.md)。
+Claude Code：`claude mcp add memfw -- memfw-mcp --root /path/to/vault --app claude`。Codex、Cursor、Gemini、Kimi、Grok、OpenCode 等运行同一个服务命令和参数，换成各自的 `--app` 名；各客户端注册服务的方式不同，见 [`docs/conversations-share.md`](docs/conversations-share.md)。
 
 ## 核心概念
 
@@ -162,7 +164,7 @@ Claude Code：`claude mcp add memfw -- memfw-mcp --root /path/to/vault --app cla
 
 ## MCP 接口
 
-`memfw-mcp --root VAULT --app NAME` 通过 stdio 提供一个 vault。它没有直接写 vault 的工具，`memory_remember` 只生成候选。
+`memfw-mcp --root VAULT --app NAME` 通过 stdio 提供一个 vault。没有任何工具会改动正式记忆：`memory_remember` 只把候选暂存到 `_candidates/remember/`，由人来应用。
 
 **默认工具（15 个）**
 
@@ -184,7 +186,7 @@ Claude Code：`claude mcp add memfw -- memfw-mcp --root /path/to/vault --app cla
 
 **资源：** `memfw://context/core`、`memfw://context/handoff`、`memfw://context/topics`；打开 `runtime.context.current: true` 后另有 `memfw://context/current`。
 
-每个 `memory_search`、`memory_context`（v=2）和 `conversations_search` 的响应都带 `retrieval_health`，原因码见 [`docs/retrieval-health.zh-CN.md`](docs/retrieval-health.zh-CN.md)。工具参数见[使用指南](docs/user-guide.zh-CN.md#-mcp-工具)。
+每个 `memory_search` 响应、每个完整的 `memory_context` v=2 上下文包和每个 `conversations_search` 响应都带 `retrieval_health`；`v=1` 响应和 v=2 的 `unchanged: true` 简短响应不带。原因码见 [`docs/retrieval-health.zh-CN.md`](docs/retrieval-health.zh-CN.md)。工具参数见[使用指南](docs/user-guide.zh-CN.md#-mcp-工具)。
 
 ## 配置
 
@@ -198,11 +200,11 @@ memfw 读取 vault 根目录下的 `vault.yaml`，以及少量环境变量。所
 | `runtime.embedding.allow_remote` | 允许使用非回环地址的嵌入服务 |
 | `mcp.attachments` | 列出附件工具 |
 | `conversation_share`、`conversation_optout` | 哪些应用可以读哪些对话 |
-| `conversations.cloud` | 允许非本地的会话后端（还需要 `--allow-cloud`） |
+| `conversations.cloud` | 允许使用 `vault.yaml` 里指定的非本地会话后端；在命令行用 `--backend` 指定非本地后端时，还需要 `--allow-cloud` |
 | `MEMFW_APP` | 调用方的应用名（等同于 `--app`） |
 | `MEMFW_MCP_CLEARANCE` | 把 MCP 读取限制在指定隐私级别，例如 `public,shared` |
 | `MEMFW_EMBEDDING_URL` | `hybrid` 和 `vector` 检索用的嵌入服务地址 |
-| `MEMFW_RECORD_ACCESS=0` | 让会话不往 vault 写任何东西 |
+| `MEMFW_RECORD_ACCESS=0` | 关掉检索的副作用（访问事件和命中预热）；`memory_remember` 等工具仍会暂存候选 |
 
 其余设置见[使用指南](docs/user-guide.zh-CN.md)和 [`docs/ports-and-recall.md`](docs/ports-and-recall.md)。
 
@@ -221,13 +223,13 @@ memfw 按层划分，只允许向下依赖，由 CI 强制检查。
 
 - `tests/test_architecture_layers.py` 发现向上依赖、循环依赖或未归类的模块时，构建直接失败。
 - `memfw.ports.PORT_VERSIONS` 列出 13 个端口。多数端口有两个以上的实现，并且都通过同一套契约检查（`tests/test_swap_drills.py`）。
-- `packages/` 下的包（`memfw-ports`、`memfw-recall`、`memfw-catalog`、`memfw-catalog-contract`、`memfw-pipeline`、`memfw-wiki-gate` 和各个适配器）都能单独构建成 wheel，并且在没有源码树的环境里做冒烟测试。
+- `packages/` 下的包（`memfw-ports`、`memfw-recall`、`memfw-catalog`、`memfw-catalog-contract`、`memfw-pipeline`、`memfw-wiki-gate` 和各个适配器）都能单独构建成 wheel。CI 在源码树之外构建并冒烟测试其中 17 个：上面 6 个，加上 12 个适配器中的 11 个（`memfw-adapter-remote` 不在这个任务里）。
 
 更多内容见 [`docs/architecture.md`](docs/architecture.md) 和[使用指南](docs/user-guide.zh-CN.md#-架构分层与端口)。
 
 ## 可选适配器
 
-适配器是 `packages/adapters/` 下的独立包。memfw 从不导入它们，配置之前都不启用。召回适配器宕机或变慢时会标为降级，FTS 照常返回结果。派生类适配器的产出只能以候选的形式、经过审核后进入 vault。
+适配器是 `packages/adapters/` 下的独立包。memfw 对它们没有硬依赖：只有配置了某个适配器才会导入它，配置之前都不启用。召回适配器宕机或变慢时会标为降级，FTS 照常返回结果。派生类适配器的产出只能以候选的形式、经过审核后进入 vault。
 
 | 适配器 | 端口 | 用途 |
 |---|---|---|
@@ -251,7 +253,8 @@ memfw 按层划分，只允许向下依赖，由 CI 强制检查。
 - **默认只在本机。** vault、索引和会话库都在你自己的机器上；模型和云端相关的钩子不显式打开就不启用。
 - **隐私级别。** 每条记忆可以是 `public`、`shared` 或 `local-private`。读取时取字段、隐私标签和 `sensitivity` 里最严格的一个；无法识别的值一律不放行。每个出口（MCP、HTTP、OKF 导出、笔记）都可以选择设置 clearance。
 - **脱敏。** 对话记录进库时脱敏一次，每次读取、交接、生成候选时再脱敏一次。看起来含有秘密的整轮对话直接不存正文。
-- **私有存储。** 本地数据默认放在 `~/.local/share/memfw/`，目录权限 `0700`、文件权限 `0600`。如果位置在 git 工作树、vault 或同步文件夹里，会被拒绝。
+- **模型端点。** 不是 loopback 地址的嵌入服务只会收到 `public` / `shared` 的记忆和笔记，收不到任何查询文本，所以 `hybrid` / `vector` 检索改由 FTS 回答（`semantic_query_withheld`）；不是 loopback 的笔记重排服务或查询改写器会被跳过。用 `MEMFW_EMBEDDING_ALLOW_REMOTE=1`、`runtime.embedding.allow_remote: true` 或 `--allow-remote` 明确放开。**例外：** `code index` / `code search --embedding-url` 会把源代码和查询按原样发过去，只把它指向 loopback 服务。
+- **私有存储。** 会话库、worker 状态和交接存储默认放在 `~/.local/share/memfw/`，目录权限 `0700`、文件权限 `0600`。这几类存储的位置如果在 git 工作树、vault 或同步文件夹里，会被拒绝。
 - **人工把关。** 默认 `permissions: propose_then_confirm`：agent 提议，人来应用。
 - **出错即拒绝。** 在 `strict` 策略下，未知或互相冲突的隐私标签不会放宽访问。
 
@@ -265,16 +268,16 @@ memfw 按层划分，只允许向下依赖，由 CI 强制检查。
 |---|---|
 | GitHub Actions `checks`，在 `f6d5a6a5` 上的 PR 运行（Ubuntu，CPython 3.11.18） | 17,009 通过、73 跳过、28 xfail、15 xpass、0 失败。CI 排除了 10 个对时间敏感的测试节点，单独运行 |
 | 同一次运行里的静态检查 | `ruff` 全部通过；`mypy` 在 `src`（304 个文件）、`memfw-pipeline`（10 个）、`memfw-wiki-gate`（7 个）上都没有问题 |
-| GitHub Actions `standalone-wheels` | 通过：每个包都单独构建成 wheel，并在源码树之外做冒烟测试 |
+| GitHub Actions `standalone-wheels` | 通过：17 个包（6 个核心包和 11 个适配器）各自构建成 wheel，并在源码树之外做冒烟测试；`memfw-adapter-remote` 不在这个任务里 |
 | 同一提交上的 push 工作流 | 只重跑失败的任务后通过。第一次运行撞上一个耗时阈值（1.034 秒，上限 1.0 秒），阈值没有修改 |
-| 自托管预检（Linux 分片、macOS、Windows 冒烟） | 最后一次运行六个任务全部通过。第一次 macOS 运行报告的 FTS 和耗时不一致，在不改动的情况下重跑通过 |
-| 验收测试 | [`tests/acceptance/`](tests/acceptance) 下 14 个套件，每个都有文件清单，由不写代码的测试者编写 |
+| 自托管 Gitea 预检，run ID 316（三个 Linux 分片、quality、standalone、macOS） | 最后一次运行六个任务全部通过。第一次 macOS 运行报告的 FTS 和耗时不一致，在不改动的情况下重跑通过。没有跑 Windows 任务 |
+| 验收测试 | [`tests/acceptance/`](tests/acceptance) 下 14 个套件，每个都有文件清单。作者独立性按 change 逐个审计；0.8.0 的评测工具套件（`eval_tool_080`）没有通过独立性审计，记为缺口 |
 
 ### 评测
 
-- **私有题库配对对比**（发版后补跑，只公开汇总数字，不公开题目和逐题结果）。在 36 道私有题上，v0.8.0 的 `memfw index search` 与 v0.5.0 逐题排序完全相同（hit@10 34/36，MRR@10 0.795）。`memfw search` 的 `fts` 模式是 28/36，原因就是[已知问题](#项目状态)里的中文问句问题。没有对生产记忆服务做在线评测。
+- **私有题库配对对比**（发版后补跑，只公开汇总数字，不公开题目和逐题结果）。在 36 道私有题上，v0.8.0 的 `memfw index search` 与 v0.5.0 每道题的倒数排名都相同（hit@10 34/36，MRR@10 0.795）。`memfw search` 的 `fts` 模式是 28/36，原因就是[已知问题](#项目状态)里的中文问句问题。没有对生产记忆服务做在线评测。
 - **公开题库。** `eval/banks/public-v1`（105 道开发集题）是开发期间使用的公开基准。早期的测量结果和局限见 [`docs/testing/`](docs/testing) 和 [`docs/evaluation.md`](docs/evaluation.md)。
-- **有界的研究结论。** 在 LoCoMo 上做的保留和整理策略研究，各策略之间没有显著差异。这些结果按「有界的负结果」报告，不作为质量结论，见 [`docs/evaluation.md`](docs/evaluation.md)。
+- **有界的研究结论。** 在 LoCoMo 上做的保留和整理策略研究，各策略之间总体上没有显著差异（另有一个探索性的分类别结果单独报告）。这些结果按「有界的负结果」报告，不作为质量结论，见 [`docs/evaluation.md`](docs/evaluation.md)。
 
 自己运行测试套件的方法见[开发](#开发)。
 
@@ -286,7 +289,7 @@ memfw 按层划分，只允许向下依赖，由 CI 强制检查。
 | 0.7.0 | 2026-12-01 | 目录契约和目录包、统一准入、记忆与知识的关联、写入闸门接线、听写历史导入 |
 | 0.6.0 | 2026-12-01 | 有界召回内核、统一召回适配器、笔记分块、会话 v3、做梦 v0、可检索记忆、Qdrant 和远程召回 |
 | 0.5.1 | 2026-11-22 | 会话卡片、交接续接键、`conversations get --around`（未打 tag） |
-| 0.5.0 | 2026-11-20 | Stage 流水线、LLM Wiki 契约、每个响应都带 `retrieval_health` |
+| 0.5.0 | 2026-11-20 | Stage 流水线、LLM Wiki 契约、检索和上下文响应带 `retrieval_health` |
 | 0.4.0 | 2026-11-18 | 附件、类型化边图、`memfw-http/3`、第一批适配器 |
 | 0.3.0 | 2026-11-17 | 带端口的分层内核、上下文包 v2、隐私级别 |
 | 0.2.0 | 2026-11-15 | 笔记、会话记录索引、会话库、交接、做梦、OKF 导出 |
@@ -319,6 +322,7 @@ memfw 按层划分，只允许向下依赖，由 CI 强制检查。
 
 ```sh
 uv sync --frozen --extra dev
+uv pip install -e ./packages/memfw-catalog-contract -e ./packages/memfw-catalog
 .venv/bin/python -m pytest -q
 .venv/bin/python -m ruff check src/memfw tests
 .venv/bin/python -m mypy src

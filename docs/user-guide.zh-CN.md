@@ -93,6 +93,7 @@ memfw 0.3.0 的 reader 遇到带 `attach` 事件的 vault 会直接拒绝工作�
 | `minimax` | MiniMax Agent CLI | `~/.minimax/v2/sessions` |
 | `stepfun` | 阶跃星辰 `stepcode` | `~/.stepcode/agent/sessions` |
 | `qwen` | Qwen Code CLI | `~/.qwen/projects` |
+| `typeless` | Typeless 听写历史（macOS） | `~/Library/Application Support/Typeless`；默认 `local-private` |
 
 无法读取：TRAE SOLO 把 agent 会话存在一个不是普通 SQLite 的数据库文件里（看起来是加密的），因此没有 reader。
 
@@ -218,7 +219,7 @@ memfw dream skills --root /path/to/vault --from-queue          # 用 worker 排�
 
 ## 🤖 MCP 工具
 
-`memfw-mcp --root VAULT --app NAME` 通过 stdio 服务一个 vault，不提供直接写 vault 的工具。默认列出 15 个工具；另有三个只有开启后才出现：`memory_used`，以及 `attachment_search` / `attachment_get`。
+`memfw-mcp --root VAULT --app NAME` 通过 stdio 服务一个 vault，没有任何工具会改动正式记忆，`memory_remember` 只暂存候选。默认列出 15 个工具；另有五个只有开启后才出现：`memory_used`、`attachment_search` / `attachment_get`、`memory_cited_by` 和 `card_read`。
 
 | 工具 | 用途 |
 |---|---|
@@ -235,12 +236,14 @@ memfw dream skills --root /path/to/vault --from-queue          # 用 worker 排�
 | `dream_list` | 当前租户已暂存的 dream，按时间倒序 |
 | `memory_used`（需开启） | 记录一次会话用到了哪些记忆；只有设置 `runtime: {usage: {enabled: true}}` 或 `MEMFW_USAGE_SIGNAL=1` 时才列出；写在 vault 之外的单独存储里，从不写 vault |
 | `attachment_search`、`attachment_get`（需开启） | 搜索附件的文本代理；读取一个附件的元数据和代理片段（可限定在某个定位范围内）；只有设置 `mcp.attachments: true` 时才列出；原件还要 `mcp.local_originals: true` |
+| `memory_cited_by`（需开启） | 根据记忆与知识的关联，列出引用某条记忆的笔记和记忆；只有设置 `MEMFW_KNOWLEDGE_LINKS=1` 时才列出 |
+| `card_read`（需开启） | 读取一张知识卡片；只有设置 `MEMFW_KNOWLEDGE_CARDS=1` 时才列出 |
 
 它还提供三个 **MCP 资源**：`memfw://context/core`、`memfw://context/handoff` 和 `memfw://context/topics`（可带 `?policy=` 和 `?if_version=`），内容就是调用方应用在该槽位上的 v=2 上下文包。某个槽位出错或超时，会返回空槽位并注明 `degraded` 原因，不影响其他槽位。`pack_version` 只由 id、版本号和哈希算出，从不包含正文。详见 [`docs/ports-and-recall.md`](ports-and-recall.md) 第 4 节。
 
 第四个资源 `memfw://context/current` 和 `memory_context` 的 `current` 槽位，只有在 `vault.yaml` 里设置 `runtime.context.current: true` 后才出现。这个槽位放短期上下文（正在处理的工单、一场会议、当前任务）：打了 `current` 标签、此刻有效的记忆（看 `valid_from` / `valid_to`，没有就从 `created_at` 起算 `runtime.context.current_ttl_days` 天，默认 7 天），未被取代，按时间倒序。它从不缓存，所以过期的记忆永远不会被送出。关闭时，`tools/list`、`resources/list` 和每个上下文包都逐字节不变。
 
-设置 `MEMFW_MCP_CLEARANCE=public,shared` 后，所有读取工具和资源只返回这些隐私级别的记忆（不设置就不过滤）。`runtime: {search: {record_access: false}}`（或 `MEMFW_RECORD_ACCESS=0`）能让一次会话完全不写 vault。
+设置 `MEMFW_MCP_CLEARANCE=public,shared` 后，所有读取工具和资源只返回这些隐私级别的记忆（不设置就不过滤）。`runtime: {search: {record_access: false}}`（或 `MEMFW_RECORD_ACCESS=0`）会关掉检索的副作用（访问事件和命中预热）；`memory_remember` 仍会暂存候选。
 
 每个 `memory_search` 回复（所有模式）、每个 `memory_context` `v=2` 上下文包和每个 `conversations_search` 回复都带一个 `retrieval_health`（`retrieval-health/1`）：`mode`（`full`，或降级、回退、空结果几类）、`confidence`、固定的 `reasons` 代码、`score_kind` 和一句简短的 `note`，全部只从回复里已有的字段推出（结果、顺序和分数都不变）。空结果会说明是哪一种空（`no_match`、`empty_degraded`、`withheld_only` 等）。29 个代码见 [`docs/retrieval-health.zh-CN.md`](retrieval-health.zh-CN.md)，数据形式见 [`docs/retrieval-health-codes.json`](retrieval-health-codes.json)。
 
@@ -323,7 +326,7 @@ memfw 分成若干层，只允许向下依赖，并由 CI 强制检查：
 
 ## 🧩 可选适配器
 
-适配器是 `packages/adapters/` 下的独立包，各自构建成 wheel（`uv build --wheel --package NAME`），**没有发布到 PyPI**。memfw 从不导入它们。每个适配器只依赖 `memfw-ports` wheel 和最多几个锁定版本的库，并锁定录制契约测试时用的上游版本；CI 从来不需要上游服务。**所有适配器默认关闭：** 召回提供方只有写进 `runtime.recall.adapters` 才会运行；派生器（deriver）和代理生成器只有运维主动调用时才运行，它们的输出只能以暂存候选或显式的 `attach proxy import` 进入 vault。
+适配器是 `packages/adapters/` 下的独立包，各自构建成 wheel（`uv build --wheel --package NAME`；`memfw-adapter-remote` 不是工作区成员，用 `uv build --wheel ./packages/adapters/memfw-adapter-remote`），**没有发布到 PyPI**。memfw 对它们没有硬依赖：只有配置了某个适配器才会导入它。每个适配器只依赖 `memfw-ports` wheel 和最多几个锁定版本的库，并锁定录制契约测试时用的上游版本；CI 从来不需要上游服务。**所有适配器默认关闭：** 召回提供方只有写进 `runtime.recall.adapters` 才会运行；派生器（deriver）和代理生成器只有运维主动调用时才运行，它们的输出只能以暂存候选或显式的 `attach proxy import` 进入 vault。
 
 | 适配器（wheel 版本） | 端口 | 作用 | 状态 |
 |---|---|---|---|
@@ -338,6 +341,6 @@ memfw 分成若干层，只允许向下依赖，并由 CI 强制检查：
 | `memfw-adapter-graphrag`（0.1.1） | `Deriver`（`graph`、`reports`） | 把 GraphRAG 3.3.0 当作离线批处理，输入是一代 `memfw projection export`（只取 `public` / `shared`）；`graphrag index` 只在被调用时运行，是一个本地子进程，除非 `cloud: true`，只连 loopback 的模型端点 | 已合并 |
 | `memfw-adapter-tailnet`（0.1.0） | `Ingestor` | 读 `tailscale status --json`（导出的文件，或一次有界的 CLI 调用），为新出现、重新上线、消失或有变化的机器生成只含身份字段的 `host-fact` 候选，默认 `local-private`；主机 id 是哈希，不读用户、密钥和端点信息；另出一份不含名字的白名单报告 | 已合并 |
 | `memfw-adapter-wikigen`（0.1.0） | `Deriver`（`wiki_page`） | 通过 loopback Ollama（或 stub）`ModelBackend`，把一个 `memfw-wiki-job/1` 工作包变成一个 `memfw-wiki-page/1` 页面候选；每句话都必须引用工作包里的来源，否则丢掉；页面隐私取来源里最严格的级别 | 已合并 |
-| `memfw-adapter-remote`（0.1.0） | `RecallProvider` | 只返回引用，走配好的端点（标准库传输）；memfw 不导入它；CI 的 wheel 清单里没有它 | 在这支上 |
+| `memfw-adapter-remote`（0.1.0） | `RecallProvider` | 只返回引用，走配好的端点（标准库传输）；只有配置后才导入；CI 的 wheel 清单里没有它 | 0.6.0 起发布 |
 
 派生器的输出最高只到 `epistemic: inference`，必须经过审核才能成为记忆。召回适配器挂了或太慢时会被标成降级，FTS 照常回答。各适配器的细节见 [`docs/COMPONENTS.zh-CN.md`](COMPONENTS.zh-CN.md)、[`docs/adapter-bm25s.md`](adapter-bm25s.md)、[`docs/adapter-qdrant.md`](adapter-qdrant.md)、[`docs/adapter-langextract.md`](adapter-langextract.md)、[`docs/adapter-lightrag.md`](adapter-lightrag.md)、[`docs/adapter-graphrag.md`](adapter-graphrag.md)、[`docs/adapter-tailnet.md`](adapter-tailnet.md)、[`docs/adapter-wikigen.md`](adapter-wikigen.md)、[`docs/qmd-projection.md`](qmd-projection.md) 以及各包自己的 `README.md`。

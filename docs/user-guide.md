@@ -177,6 +177,7 @@ machine, including the isolated homes of orchestrated workers):
 | `minimax` | MiniMax Agent CLI | `~/.minimax/v2/sessions` |
 | `stepfun` | StepFun `stepcode` | `~/.stepcode/agent/sessions` |
 | `qwen` | Qwen Code CLI | `~/.qwen/projects` |
+| `typeless` | Typeless dictation history (macOS) | `~/Library/Application Support/Typeless`; `local-private` by default |
 
 Not readable: TRAE SOLO keeps its agent conversations in a database file that is not plain SQLite (it appears encrypted), so it has no reader.
 
@@ -370,9 +371,10 @@ evidence. See [`docs/dream.md`](dream.md).
 
 ## 🤖 MCP tools
 
-`memfw-mcp --root VAULT --app NAME` serves one vault over stdio. It has no write tool for the
-vault itself. It lists 15 tools; three more appear only when switched on: `memory_used`, and
-`attachment_search` / `attachment_get`.
+`memfw-mcp --root VAULT --app NAME` serves one vault over stdio. No tool changes an
+authoritative memory; `memory_remember` only stages a candidate. It lists 15 tools; five more
+appear only when switched on: `memory_used`, `attachment_search` / `attachment_get`,
+`memory_cited_by` and `card_read`.
 
 | Tool | Purpose |
 |---|---|
@@ -389,6 +391,8 @@ vault itself. It lists 15 tools; three more appear only when switched on: `memor
 | `dream_list` | this tenant's staged dreams, newest first |
 | `memory_used` (opt-in) | record which memories a session used; listed only with `runtime: {usage: {enabled: true}}` or `MEMFW_USAGE_SIGNAL=1`; writes a store outside the vault, never the vault |
 | `attachment_search`, `attachment_get` (opt-in) | search attachment text proxies; read one attachment's metadata and proxy segments (optionally within a locator); listed only with `mcp.attachments: true`; originals only with `mcp.local_originals: true` |
+| `memory_cited_by` (opt-in) | the notes and memories that cite one memory, from the memory–knowledge links; listed only with `MEMFW_KNOWLEDGE_LINKS=1` |
+| `card_read` (opt-in) | read one knowledge card; listed only with `MEMFW_KNOWLEDGE_CARDS=1` |
 
 It also serves three **MCP resources**, `memfw://context/core`, `memfw://context/handoff` and
 `memfw://context/topics` (`?policy=` and `?if_version=` accepted): each is that slot's v=2
@@ -405,7 +409,8 @@ served. Switched off, `tools/list`, `resources/list` and every pack are byte-ide
 
 `MEMFW_MCP_CLEARANCE=public,shared` limits every read tool and resource to those privacy levels
 (unset: no filtering). `runtime: {search: {record_access: false}}` (or `MEMFW_RECORD_ACCESS=0`)
-makes a session write nothing to the vault.
+turns off retrieval side effects (access events and hit warming); `memory_remember` still stages
+candidates.
 
 Every `memory_search` reply (all modes), every `memory_context` `v=2` pack and every
 `conversations_search` reply carries `retrieval_health` (`retrieval-health/1`): `mode`
@@ -651,7 +656,9 @@ Details: [`docs/architecture.md`](architecture.md) and
 ## 🧩 Optional adapters
 
 Adapters are separate packages under `packages/adapters/`, each built as its own wheel
-(`uv build --wheel --package NAME`) and **not published to PyPI**. memfw never imports them.
+(`uv build --wheel --package NAME`; `memfw-adapter-remote` is not a workspace member, so
+`uv build --wheel ./packages/adapters/memfw-adapter-remote`) and **not published to PyPI**.
+memfw has no hard dependency on them: an adapter is imported only when it is configured.
 Each depends on the `memfw-ports` wheel plus at most a few pinned libraries, and pins the
 upstream release its contract tests were recorded against; CI never needs the upstream
 service. **Every adapter is off by default:** a recall provider runs only when it is listed
@@ -671,7 +678,7 @@ only as staged candidates or an explicit `attach proxy import`.
 | `memfw-adapter-graphrag` (0.1.1) | `Deriver` (`graph`, `reports`) | GraphRAG 3.3.0 as an offline batch over a `memfw projection export` generation (`public` / `shared` only); `graphrag index` runs only when called, as a local subprocess against loopback model endpoints unless `cloud: true` | merged |
 | `memfw-adapter-tailnet` (0.1.0) | `Ingestor` | `tailscale status --json` (a file or one bounded CLI run) → identity-only `host-fact` candidates for new, returned, gone or changed machines, `local-private` by default; hashed host ids, no user, key or endpoint data; a names-free allowlist report | merged |
 | `memfw-adapter-wikigen` (0.1.0) | `Deriver` (`wiki_page`) | one `memfw-wiki-job/1` package → one `memfw-wiki-page/1` page candidate through a loopback Ollama (or stub) `ModelBackend`; every sentence must cite a job ref or is dropped; page privacy is the strictest source level | merged |
-| `memfw-adapter-remote` (0.1.0) | `RecallProvider` | references only, over a configured endpoint (stdlib transports); memfw does not import it; not in the CI wheel list | on this branch |
+| `memfw-adapter-remote` (0.1.0) | `RecallProvider` | references only, over a configured endpoint (stdlib transports); imported only when configured; not in the CI wheel list | released in 0.6.0 |
 
 Deriver outputs are capped at `epistemic: inference` and become memory only through review. A recall
 adapter that is down or slow is reported degraded and FTS still answers. Per-adapter details:

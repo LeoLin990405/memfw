@@ -46,8 +46,8 @@ three jobs:
    is appended to a hash-linked event log, and search runs on an index you can delete and
    rebuild at any time.
 2. **Collects what agents said.** It reads the session stores of 16 agent CLIs and apps into one
-   local, redacted conversation store, so any agent can search, read and continue another
-   agent's work.
+   local, redacted conversation store, so an agent that the sharing rules allow can search, read
+   and continue another agent's work.
 3. **Turns that into better memory, carefully.** "Dream" passes check memories against the
    transcripts and propose confirmations, corrections, merges, lessons and skill drafts. They
    only stage candidates; a person decides what enters the vault.
@@ -82,8 +82,8 @@ agent CLIs / apps ──readers──► conversation store (local, redacted)
 - **One conversation store for every agent.** Readers for 16 agents, redaction on the way in and
   out, per-app sharing rules and opt-out.
 - **Handoff.** A pack that lets another agent continue a session.
-- **Recall that degrades visibly.** Every search and context reply carries `retrieval_health`,
-  so an empty or partial answer says why.
+- **Recall that degrades visibly.** Search replies and full context packs carry
+  `retrieval_health`, so an empty or partial answer says why.
 - **Context packs.** `memory_context` returns a token-budgeted pack with slots, a version key and
   overflow ids.
 - **Catalog and admission.** One admission rule set for privacy, tenant and lifecycle, shared by
@@ -112,8 +112,13 @@ agent CLIs / apps ──readers──► conversation store (local, redacted)
   tokenizer, `memfw search` and MCP `memory_search` (`fts`, and `hybrid` without an embedder)
   do not segment Chinese query text. Chinese questions therefore match less often than on
   `memfw index search`, which segments with jieba. This behaviour predates 0.8.0 and is
-  unchanged by it. A fix is planned for 0.8.1. Until then, `memfw index search` or an
-  embedder-backed `hybrid` search gives better recall for Chinese text.
+  unchanged by it. A fix is planned for 0.8.1. Until then, use `memfw index search` for Chinese
+  text. An embedder-backed `hybrid` search avoids the trigram path, but it was not part of the
+  release comparison.
+- **Two local packages must be installed by hand.** The root package does not declare
+  `memfw-catalog-contract` and `memfw-catalog` as dependencies, but the CLI imports them at
+  start-up. Without them `memfw --version` fails with `ModuleNotFoundError`. The installation
+  steps below install both, as CI does.
 - **Timing-sensitive tests.** A few tests assert wall-clock limits. On slow or busy machines they
   can fail without a code defect. CI deselects exactly ten such nodes, and they are run on their
   own.
@@ -129,17 +134,21 @@ git clone https://github.com/LeoLin990405/memfw.git
 cd memfw
 git checkout v0.8.0
 uv venv .venv && uv sync --frozen --extra dev
+uv pip install -e ./packages/memfw-catalog-contract -e ./packages/memfw-catalog
 . .venv/bin/activate
 memfw --version          # memfw 0.8.0
 ```
 
-Without uv: `python -m venv .venv && . .venv/bin/activate && pip install -e '.[dev]'`.
+Without uv: `python -m venv .venv && . .venv/bin/activate && pip install -e '.[dev]'
+./packages/memfw-catalog-contract ./packages/memfw-catalog` (the same command CI uses).
 
 This installs two commands: `memfw` (the CLI) and `memfw-mcp` (the stdio MCP server).
 `memfw --help` groups the commands into Daily, Approval, Ops and Export panels.
 
 Optional adapters and the standalone packages are separate wheels under `packages/`. Build one
-with `uv build --wheel --package NAME`; see [Optional adapters](#optional-adapters).
+with `uv build --wheel --package NAME`. `memfw-adapter-remote` is not a workspace member, so build
+it by path: `uv build --wheel ./packages/adapters/memfw-adapter-remote`. See
+[Optional adapters](#optional-adapters).
 
 ## Quick start
 
@@ -169,8 +178,9 @@ rules apply to it:
 ```
 
 For Claude Code: `claude mcp add memfw -- memfw-mcp --root /path/to/vault --app claude`. Codex,
-Cursor, Gemini, Kimi, Grok, OpenCode and others take the same command with their own `--app`
-name; see [`docs/conversations-share.md`](docs/conversations-share.md).
+Cursor, Gemini, Kimi, Grok, OpenCode and others run the same server command and arguments with
+their own `--app` name; how to register it differs per client. See
+[`docs/conversations-share.md`](docs/conversations-share.md).
 
 ## Core concepts
 
@@ -192,8 +202,9 @@ The full walkthrough of commands and options is in the [user guide](docs/user-gu
 
 ## MCP interface
 
-`memfw-mcp --root VAULT --app NAME` serves one vault over stdio. It has no tool that writes the
-vault directly; `memory_remember` only stages a candidate.
+`memfw-mcp --root VAULT --app NAME` serves one vault over stdio. No tool changes an authoritative
+memory: `memory_remember` only stages a candidate under `_candidates/remember/`, and a person
+applies it.
 
 **Default tools (15)**
 
@@ -216,8 +227,9 @@ vault directly; `memory_remember` only stages a candidate.
 **Resources:** `memfw://context/core`, `memfw://context/handoff` and `memfw://context/topics`,
 plus `memfw://context/current` with `runtime.context.current: true`.
 
-Every `memory_search`, `memory_context` (v=2) and `conversations_search` reply carries a
-`retrieval_health` object; its reason codes are listed in
+Every `memory_search` reply, every full `memory_context` v=2 pack and every
+`conversations_search` reply carries a `retrieval_health` object. The `v=1` reply and the short
+v=2 `unchanged: true` reply do not. Reason codes are listed in
 [`docs/retrieval-health.md`](docs/retrieval-health.md). Tool parameters are described in the
 [user guide](docs/user-guide.md#-mcp-tools).
 
@@ -234,11 +246,11 @@ optional is off by default.
 | `runtime.embedding.allow_remote` | Allows a non-loopback embedding endpoint |
 | `mcp.attachments` | Lists the attachment tools |
 | `conversation_share`, `conversation_optout` | Which apps may read which conversations |
-| `conversations.cloud` | Allows a non-local conversation backend (also needs `--allow-cloud`) |
+| `conversations.cloud` | Allows the non-local conversation backend named in `vault.yaml`. A non-local `--backend` given on the command line also needs `--allow-cloud` |
 | `MEMFW_APP` | The calling app's name (same as `--app`) |
 | `MEMFW_MCP_CLEARANCE` | Limits MCP reads to the given privacy levels, e.g. `public,shared` |
 | `MEMFW_EMBEDDING_URL` | Embedding endpoint for `hybrid` and `vector` search |
-| `MEMFW_RECORD_ACCESS=0` | Makes a session write nothing to the vault |
+| `MEMFW_RECORD_ACCESS=0` | Turns off retrieval side effects (access events and hit warming). Tools such as `memory_remember` still stage candidates |
 
 Details and the remaining keys: [user guide](docs/user-guide.md) and
 [`docs/ports-and-recall.md`](docs/ports-and-recall.md).
@@ -262,15 +274,16 @@ memfw is split into layers that may only depend downward. CI enforces the rule.
   same contract check (`tests/test_swap_drills.py`).
 - Packages under `packages/` (`memfw-ports`, `memfw-recall`, `memfw-catalog`,
   `memfw-catalog-contract`, `memfw-pipeline`, `memfw-wiki-gate` and the adapters) build as
-  standalone wheels and are smoke-tested without the source tree.
+  standalone wheels. CI builds and smoke-tests 17 of them outside the source tree: the six above
+  and 11 of the 12 adapters (`memfw-adapter-remote` is not in that job).
 
 More: [`docs/architecture.md`](docs/architecture.md) and the
 [user guide](docs/user-guide.md#-architecture-layers-and-ports).
 
 ## Optional adapters
 
-Adapters are separate packages under `packages/adapters/`. memfw never imports them, and each
-one is off until it is configured. A recall adapter that is down or slow is reported as degraded,
+Adapters are separate packages under `packages/adapters/`. memfw has no hard dependency on them:
+an adapter is imported only when it is configured, and each one is off until then. A recall adapter that is down or slow is reported as degraded,
 and FTS still answers. Deriver outputs reach the vault only as reviewed candidates.
 
 | Adapter | Port | Purpose |
@@ -300,8 +313,15 @@ Versions, privacy rules and setup: [user guide](docs/user-guide.md#-optional-ada
   Clearances are opt-in on every exit (MCP, HTTP, OKF export, notes).
 - **Redaction.** Transcripts are redacted on the way in and again on every read, handoff and
   candidate. A turn that looks like it holds a secret is withheld, never stored as text.
-- **Private storage.** Local data defaults to `~/.local/share/memfw/` with `0700` directories and
-  `0600` files. Locations inside a git work tree, the vault or a synced folder are refused.
+- **Model endpoints.** A non-loopback embedding endpoint receives only `public` / `shared`
+  memories and notes and no query text, so `hybrid` / `vector` search answers from FTS
+  (`semantic_query_withheld`). A non-loopback notes reranker or query rewriter is skipped. Opt in
+  with `MEMFW_EMBEDDING_ALLOW_REMOTE=1`, `runtime.embedding.allow_remote: true` or
+  `--allow-remote`. **Exception:** `code index` / `code search --embedding-url` send source code
+  and queries as given; point them only at a loopback service.
+- **Private storage.** The conversation store, worker state and handoff store default to
+  `~/.local/share/memfw/` with `0700` directories and `0600` files. For these stores, locations
+  inside a git work tree, the vault or a synced folder are refused.
 - **Human gate.** `permissions: propose_then_confirm` is the default: agents propose, a person
   applies.
 - **Fail closed.** Under the `strict` policy, unknown or conflicting privacy tags never widen
@@ -318,16 +338,16 @@ problem, open a GitHub issue without exploit details and ask for a private conta
 |---|---|
 | GitHub Actions `checks`, pull request run on `f6d5a6a5` (Ubuntu, CPython 3.11.18) | 17,009 passed, 73 skipped, 28 xfailed, 15 xpassed, 0 failed. Ten timing-sensitive nodes are deselected in CI and run separately. |
 | Static checks in the same run | `ruff`: all checks passed. `mypy`: no issues in `src` (304 files), `memfw-pipeline` (10) and `memfw-wiki-gate` (7). |
-| GitHub Actions `standalone-wheels` | Passed: every package is built as its own wheel and smoke-tested outside the source tree. |
+| GitHub Actions `standalone-wheels` | Passed: 17 packages (six core packages and 11 adapters) are built as their own wheels and smoke-tested outside the source tree. `memfw-adapter-remote` is not in this job. |
 | Push workflow on the same commit | Passed on a failed-job-only retry. The first attempt hit one timing threshold (1.034 s against 1.0 s); thresholds were not changed. |
-| Self-hosted preflight (Linux shards, macOS, Windows smoke) | Passed all six jobs on the latest attempt. The first macOS attempt reported FTS and timing mismatches that passed on an unchanged retry. |
-| Acceptance suites | 14 suites under [`tests/acceptance/`](tests/acceptance), each with a manifest of its files, written by testers who did not write the code. |
+| Self-hosted Gitea preflight, run ID 316 (three Linux shards, quality, standalone, macOS) | Passed all six jobs on the latest attempt. The first macOS attempt reported FTS and timing mismatches that passed on an unchanged retry. No Windows job ran. |
+| Acceptance suites | 14 suites under [`tests/acceptance/`](tests/acceptance), each with a manifest of its files. Authorship is audited per change; the 0.8.0 eval-tool suite (`eval_tool_080`) did not pass its independence audit and is recorded as a gap. |
 
 ### Evaluation
 
 - **Private paired comparison** (run after release; aggregate numbers only, no questions or
   per-question results are published). On a 36-question private bank, `memfw index search` on
-  v0.8.0 returned exactly the same ranking as on v0.5.0 for every question (hit@10 34/36,
+  v0.8.0 had the same reciprocal rank as v0.5.0 on every question (hit@10 34/36,
   MRR@10 0.795). `memfw search` in `fts` mode reached 28/36, which is the Chinese-query issue
   listed under [Known issues](#project-status). Live evaluation against a production memory
   service was not run.
@@ -335,7 +355,8 @@ problem, open a GitHub issue without exploit details and ask for a private conta
   during development. Earlier measurements and their limits are in
   [`docs/testing/`](docs/testing) and [`docs/evaluation.md`](docs/evaluation.md).
 - **Bounded research results.** The retention and consolidation studies on LoCoMo found no
-  significant differences between policies. They are reported as bounded negative results, not
+  significant overall differences between policies (one exploratory per-category result is
+  reported separately). They are reported as bounded negative results, not
   as quality claims; see [`docs/evaluation.md`](docs/evaluation.md).
 
 How to run the suite yourself is under [Development](#development).
@@ -348,7 +369,7 @@ How to run the suite yourself is under [Development](#development).
 | 0.7.0 | 2026-12-01 | Catalog contract and catalog packages, one admission path, memory–knowledge links, write-gate wiring, dictation-history ingest |
 | 0.6.0 | 2026-12-01 | Bounded recall kernel, unified recall adapters, note chunking, conversations v3, dream v0, searchable memory, Qdrant and remote recall |
 | 0.5.1 | 2026-11-22 | Session cards, handoff continuation keys, `conversations get --around` (not tagged) |
-| 0.5.0 | 2026-11-20 | Stage pipeline, LLM Wiki contracts, `retrieval_health` on every reply |
+| 0.5.0 | 2026-11-20 | Stage pipeline, LLM Wiki contracts, `retrieval_health` on search and context replies |
 | 0.4.0 | 2026-11-18 | Attachments, typed-edge graph, `memfw-http/3`, the first adapters |
 | 0.3.0 | 2026-11-17 | Layered core with ports, context packs v2, privacy levels |
 | 0.2.0 | 2026-11-15 | Notes, transcript index, conversation store, handoff, dream, OKF export |
@@ -386,6 +407,7 @@ per release are in [`docs/testing/`](docs/testing).
 
 ```sh
 uv sync --frozen --extra dev
+uv pip install -e ./packages/memfw-catalog-contract -e ./packages/memfw-catalog
 .venv/bin/python -m pytest -q
 .venv/bin/python -m ruff check src/memfw tests
 .venv/bin/python -m mypy src
