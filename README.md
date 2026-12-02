@@ -113,8 +113,9 @@ agent CLIs / apps ──readers──► conversation store (local, redacted)
   do not segment Chinese query text. Chinese questions therefore match less often than on
   `memfw index search`, which segments with jieba. This behaviour predates 0.8.0 and is
   unchanged by it. A fix is planned for 0.8.1. Until then, use `memfw index search` for Chinese
-  text. An embedder-backed `hybrid` search was not part of the release comparison, and it falls
-  back to the same FTS path when the embedding gate, an error or an empty result stops it.
+  text. An embedder-backed `hybrid` search was not part of the release comparison. It falls back
+  to the same FTS path when the embedding gate, a recoverable error or an empty result stops it;
+  an embedder fingerprint mismatch (`embedder_mismatch`) stops the search with no FTS fallback.
 - **Two local packages must be installed by hand.** The root package does not declare
   `memfw-catalog-contract` and `memfw-catalog` as dependencies. The CLI imports
   `memfw_catalog_contract` at start-up, so without it `memfw --version` fails with

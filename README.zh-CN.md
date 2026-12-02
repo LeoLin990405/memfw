@@ -91,7 +91,7 @@ agent CLI / 应用 ──读取器──► 会话库（本地、脱敏）
 
 **v0.8.0 的已知问题**
 
-- **trigram FTS 路径上的中文问句。** 当 SQLite 用 `trigram` 分词器建索引时，`memfw search` 和 MCP 的 `memory_search`（`fts` 模式，以及没有 embedder 的 `hybrid`）不会对中文问句分词，所以中文问题的命中率低于用 jieba 分词的 `memfw index search`。这个问题在 0.8.0 之前就存在，0.8.0 没有改变它，计划在 0.8.1 修复。在那之前，中文内容请用 `memfw index search`。接了 embedder 的 `hybrid` 检索不在发版对比的范围内；遇到嵌入门控、出错或没有结果时，它会退回同一条 FTS 路径。
+- **trigram FTS 路径上的中文问句。** 当 SQLite 用 `trigram` 分词器建索引时，`memfw search` 和 MCP 的 `memory_search`（`fts` 模式，以及没有 embedder 的 `hybrid`）不会对中文问句分词，所以中文问题的命中率低于用 jieba 分词的 `memfw index search`。这个问题在 0.8.0 之前就存在，0.8.0 没有改变它，计划在 0.8.1 修复。在那之前，中文内容请用 `memfw index search`。接了 embedder 的 `hybrid` 检索不在发版对比的范围内；遇到嵌入门控、可恢复的错误或没有结果时，它会退回同一条 FTS 路径；嵌入指纹不匹配（`embedder_mismatch`）时检索直接停止，不回退到 FTS。
 - **有两个本地包要手动装。** 根包没有把 `memfw-catalog-contract` 和 `memfw-catalog` 声明为依赖。命令行启动时就会导入 `memfw_catalog_contract`，不装的话 `memfw --version` 会报 `ModuleNotFoundError`；目录相关命令运行时才导入 `memfw_catalog`。下面的安装步骤会和 CI 一样把这两个包装上。
 - **对时间敏感的测试。** 有少数测试断言耗时上限，在慢或繁忙的机器上可能失败，但不代表代码有缺陷。CI 恰好排除了 10 个这样的测试节点，另外单独跑。
 - **评测范围。** 发版门禁不包括对生产记忆服务的在线评测，见[测试与评测](#测试与评测)。
