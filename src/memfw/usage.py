@@ -64,6 +64,9 @@ _SCHEMA = (
     "CREATE INDEX IF NOT EXISTS used_memory ON used (memory_id)",
     # Added after schema 1 shipped; IF NOT EXISTS adds it to an existing file.
     "CREATE INDEX IF NOT EXISTS used_at ON used (at_epoch)",
+)
+
+_CONTEXT_SCHEMA = (
     # ADR-engine-02: v=2 context assembly metering (ids and numbers only, never text).
     "CREATE TABLE IF NOT EXISTS context_assemblies ("
     " at TEXT NOT NULL, at_epoch REAL NOT NULL, app TEXT NOT NULL,"
@@ -152,16 +155,19 @@ class SqliteUsageSink:
         self.max_rows = max_rows
         self.max_age_days = max_age_days
 
+    def _prune_table(self, connection: sqlite3.Connection, table: str, cutoff: float) -> None:
+        connection.execute(f"DELETE FROM {table} WHERE at_epoch < ?", (cutoff,))
+        connection.execute(
+            f"DELETE FROM {table} WHERE rowid <="
+            f" (SELECT rowid FROM {table} ORDER BY rowid DESC LIMIT 1 OFFSET ?)",
+            (self.max_rows,),
+        )
+
     def _prune_locked(self, connection: sqlite3.Connection, cutoff: float) -> None:
         """Apply age and row-count retention uniformly across all usage tables."""
 
         for table in _RETENTION_TABLES:
-            connection.execute(f"DELETE FROM {table} WHERE at_epoch < ?", (cutoff,))
-            connection.execute(
-                f"DELETE FROM {table} WHERE rowid <="
-                f" (SELECT rowid FROM {table} ORDER BY rowid DESC LIMIT 1 OFFSET ?)",
-                (self.max_rows,),
-            )
+            self._prune_table(connection, table, cutoff)
 
     def _init_schema(self, connection: sqlite3.Connection) -> None:
         for statement in _SCHEMA:
@@ -170,6 +176,11 @@ class SqliteUsageSink:
             "INSERT OR IGNORE INTO meta (key, value) VALUES ('schema_version', ?)",
             (str(SCHEMA_VERSION),),
         )
+
+    def _init_context_schema(self, connection: sqlite3.Connection) -> None:
+        self._init_schema(connection)
+        for statement in _CONTEXT_SCHEMA:
+            connection.execute(statement)
 
     def record(self, signal: UsageSignal) -> None:
         if not isinstance(signal, UsageSignal):
@@ -193,7 +204,7 @@ class SqliteUsageSink:
                         " VALUES (?, ?, ?, ?, ?)",
                         rows,
                     )
-                    self._prune_locked(connection, cutoff)
+                    self._prune_table(connection, "used", cutoff)
         except sqlite3.Error as exc:
             raise UsageStoreError(f"usage projection not written: {exc}") from exc
         os.chmod(self.path, 0o600)
@@ -242,7 +253,7 @@ class SqliteUsageSink:
             with closing(sqlite3.connect(self.path, timeout=5.0)) as connection:
                 connection.execute("PRAGMA journal_mode = DELETE")
                 with connection:
-                    self._init_schema(connection)
+                    self._init_context_schema(connection)
                     connection.executemany(
                         "INSERT INTO context_assemblies ("
                         " at, at_epoch, app, session_ref, phase, pack_version, slot,"
@@ -277,7 +288,7 @@ class SqliteUsageSink:
             with closing(sqlite3.connect(self.path, timeout=5.0)) as connection:
                 connection.execute("PRAGMA journal_mode = DELETE")
                 with connection:
-                    self._init_schema(connection)
+                    self._init_context_schema(connection)
                     connection.execute(
                         "INSERT INTO context_assemblies ("
                         " at, at_epoch, app, session_ref, phase, pack_version, slot,"
@@ -329,7 +340,7 @@ class SqliteUsageSink:
             with closing(sqlite3.connect(self.path, timeout=5.0)) as connection:
                 connection.execute("PRAGMA journal_mode = DELETE")
                 with connection:
-                    self._init_schema(connection)
+                    self._init_context_schema(connection)
                     connection.executemany(
                         "INSERT INTO used_items (item_id, session_ref, app, at, at_epoch)"
                         " VALUES (?, ?, ?, ?, ?)",
