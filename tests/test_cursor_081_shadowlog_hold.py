@@ -137,6 +137,36 @@ def test_blocker4_refuses_ancestor_symlink_before_mkdir(tmp_path: Path) -> None:
     assert not (real_target / "sub" / "shadow.jsonl").exists()
 
 
+def test_blocker4_allows_write_under_existing_dir_reached_via_symlink(
+    tmp_path: Path,
+) -> None:
+    """Darwin ``/var``→``/private/var`` style: existing real dir behind a symlink."""
+
+    vault = tmp_path / "vault"
+    vault.mkdir()
+    real_root = tmp_path / "private-var"
+    real_root.mkdir()
+    existing = real_root / "tmp"
+    existing.mkdir(mode=0o755)
+    var_link = tmp_path / "var"
+    var_link.symlink_to(real_root)
+    path = var_link / "tmp" / "shadow.jsonl"
+    append_recall_shadow(
+        path,
+        vault=vault,
+        query_sha256=DIGEST,
+        mode="on",
+        adapter="",
+        source="memory",
+        ids=("m-ok",),
+        elapsed_ms=1,
+        degraded=False,
+        reason="",
+    )
+    assert (existing / "shadow.jsonl").is_file()
+    assert stat.S_IMODE(existing.stat().st_mode) == 0o755
+
+
 def test_blocker4_does_not_chmod_existing_parent(tmp_path: Path) -> None:
     vault = tmp_path / "vault"
     vault.mkdir()

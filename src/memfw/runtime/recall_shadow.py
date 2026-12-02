@@ -64,33 +64,39 @@ def _outside_vault(path: Path, vault: Path) -> Path:
 
 
 def _ensure_parent(parent: Path) -> None:
-    """Create missing parents at 0700; never follow or chmod existing dirs.
+    """Create missing parents at 0700; never mkdir through a symlink.
 
-    Walks ``parent`` from the root down with ``lstat`` first. An ancestor
-    symlink is refused before any ``mkdir``. Existing directories keep their
-    mode (including ``0755``); only newly created components use ``0700``.
+    Walks from ``parent`` upward with ``lstat``. Creating a new component
+    whose existing parent is a symlink is refused (the
+    ``link/sub/file`` → ``real/sub/file`` escape). An intermediate system
+    symlink such as Darwin ``/var`` → ``/private/var`` is fine when the
+    mkdir parent itself is already a real directory (e.g. ``/var/tmp``).
+    Existing directories keep their mode; only new components use ``0700``.
     """
 
     if not parent.is_absolute():
         raise RecallAdapterError("bad_shadow_log")
-    chain: list[Path] = []
+    to_create: list[Path] = []
     cursor = parent
     while True:
-        chain.append(cursor)
-        if cursor.parent == cursor:
-            break
-        cursor = cursor.parent
-    missing: list[Path] = []
-    for path in reversed(chain):
         try:
-            info = os.lstat(path)
+            info = os.lstat(cursor)
         except FileNotFoundError:
-            missing.append(path)
+            to_create.append(cursor)
+            if cursor.parent == cursor:
+                raise RecallAdapterError("bad_shadow_log") from None
+            cursor = cursor.parent
             continue
-        if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+        if stat.S_ISLNK(info.st_mode):
+            # Would mkdir (or treat as parent) through a symlink.
             raise RecallAdapterError("bad_shadow_log")
-        # Existing directory: leave its mode alone.
-    for path in missing:
+        if not stat.S_ISDIR(info.st_mode):
+            raise RecallAdapterError("bad_shadow_log")
+        break
+    for path in reversed(to_create):
+        parent_info = os.lstat(path.parent)
+        if stat.S_ISLNK(parent_info.st_mode) or not stat.S_ISDIR(parent_info.st_mode):
+            raise RecallAdapterError("bad_shadow_log")
         try:
             os.mkdir(path, 0o700)
         except FileExistsError:
