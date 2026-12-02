@@ -91,8 +91,8 @@ agent CLI / 应用 ──读取器──► 会话库（本地、脱敏）
 
 **v0.8.0 的已知问题**
 
-- **trigram FTS 路径上的中文问句。** 当 SQLite 用 `trigram` 分词器建索引时，`memfw search` 和 MCP 的 `memory_search`（`fts` 模式，以及没有 embedder 的 `hybrid`）不会对中文问句分词，所以中文问题的命中率低于用 jieba 分词的 `memfw index search`。这个问题在 0.8.0 之前就存在，0.8.0 没有改变它，计划在 0.8.1 修复。在那之前，中文内容请用 `memfw index search`。接了 embedder 的 `hybrid` 检索不走 trigram 路径，但它不在发版对比的范围内，效果未经测量。
-- **有两个本地包要手动装。** 根包没有把 `memfw-catalog-contract` 和 `memfw-catalog` 声明为依赖，但命令行启动时就会导入它们；不装的话 `memfw --version` 会报 `ModuleNotFoundError`。下面的安装步骤会和 CI 一样把这两个包装上。
+- **trigram FTS 路径上的中文问句。** 当 SQLite 用 `trigram` 分词器建索引时，`memfw search` 和 MCP 的 `memory_search`（`fts` 模式，以及没有 embedder 的 `hybrid`）不会对中文问句分词，所以中文问题的命中率低于用 jieba 分词的 `memfw index search`。这个问题在 0.8.0 之前就存在，0.8.0 没有改变它，计划在 0.8.1 修复。在那之前，中文内容请用 `memfw index search`。接了 embedder 的 `hybrid` 检索不在发版对比的范围内；遇到嵌入门控、出错或没有结果时，它会退回同一条 FTS 路径。
+- **有两个本地包要手动装。** 根包没有把 `memfw-catalog-contract` 和 `memfw-catalog` 声明为依赖。命令行启动时就会导入 `memfw_catalog_contract`，不装的话 `memfw --version` 会报 `ModuleNotFoundError`；目录相关命令运行时才导入 `memfw_catalog`。下面的安装步骤会和 CI 一样把这两个包装上。
 - **对时间敏感的测试。** 有少数测试断言耗时上限，在慢或繁忙的机器上可能失败，但不代表代码有缺陷。CI 恰好排除了 10 个这样的测试节点，另外单独跑。
 - **评测范围。** 发版门禁不包括对生产记忆服务的在线评测，见[测试与评测](#测试与评测)。
 
@@ -164,7 +164,7 @@ Claude Code：`claude mcp add memfw -- memfw-mcp --root /path/to/vault --app cla
 
 ## MCP 接口
 
-`memfw-mcp --root VAULT --app NAME` 通过 stdio 提供一个 vault。没有任何工具会改动正式记忆：`memory_remember` 只把候选暂存到 `_candidates/remember/`，由人来应用。
+`memfw-mcp --root VAULT --app NAME` 通过 stdio 提供一个 vault。agent 不能新增或修改记忆内容：`memory_remember` 只把候选暂存到 `_candidates/remember/`，由人来应用。检索默认有机械性的副作用：`memory_search`（`hybrid`、`vector`、`two_stage` 模式）命中冷记忆或占位记忆时会把它预热（重写这条记忆文件里的 tier，并追加一条 tier 事件），还会记录访问事件。`MEMFW_RECORD_ACCESS=0` 会把这两样都关掉。
 
 **默认工具（15 个）**
 
@@ -223,7 +223,7 @@ memfw 按层划分，只允许向下依赖，由 CI 强制检查。
 
 - `tests/test_architecture_layers.py` 发现向上依赖、循环依赖或未归类的模块时，构建直接失败。
 - `memfw.ports.PORT_VERSIONS` 列出 13 个端口。多数端口有两个以上的实现，并且都通过同一套契约检查（`tests/test_swap_drills.py`）。
-- `packages/` 下的包（`memfw-ports`、`memfw-recall`、`memfw-catalog`、`memfw-catalog-contract`、`memfw-pipeline`、`memfw-wiki-gate` 和各个适配器）都能单独构建成 wheel。CI 在源码树之外构建并冒烟测试其中 17 个：上面 6 个，加上 12 个适配器中的 11 个（`memfw-adapter-remote` 不在这个任务里）。
+- `packages/` 下的包（`memfw-ports`、`memfw-recall`、`memfw-catalog`、`memfw-catalog-contract`、`memfw-pipeline`、`memfw-wiki-gate` 和各个适配器）都能单独构建成 wheel。CI 在源码树之外构建并安装其中 17 个（上面 6 个，加上 12 个适配器中的 11 个），对其中 15 个跑冒烟测试；`memfw-catalog` 和 `memfw-catalog-contract` 只安装、没有冒烟入口。`memfw-adapter-remote` 不在这个任务里。
 
 更多内容见 [`docs/architecture.md`](docs/architecture.md) 和[使用指南](docs/user-guide.zh-CN.md#-架构分层与端口)。
 
@@ -268,7 +268,7 @@ memfw 按层划分，只允许向下依赖，由 CI 强制检查。
 |---|---|
 | GitHub Actions `checks`，在 `f6d5a6a5` 上的 PR 运行（Ubuntu，CPython 3.11.18） | 17,009 通过、73 跳过、28 xfail、15 xpass、0 失败。CI 排除了 10 个对时间敏感的测试节点，单独运行 |
 | 同一次运行里的静态检查 | `ruff` 全部通过；`mypy` 在 `src`（304 个文件）、`memfw-pipeline`（10 个）、`memfw-wiki-gate`（7 个）上都没有问题 |
-| GitHub Actions `standalone-wheels` | 通过：17 个包（6 个核心包和 11 个适配器）各自构建成 wheel，并在源码树之外做冒烟测试；`memfw-adapter-remote` 不在这个任务里 |
+| GitHub Actions `standalone-wheels` | 通过：17 个包（6 个核心包和 11 个适配器）各自构建成 wheel 并在源码树之外安装，其中 15 个跑了冒烟测试（两个 catalog 包只安装）；`memfw-adapter-remote` 不在这个任务里 |
 | 同一提交上的 push 工作流 | 只重跑失败的任务后通过。第一次运行撞上一个耗时阈值（1.034 秒，上限 1.0 秒），阈值没有修改 |
 | 自托管 Gitea 预检，run ID 316（三个 Linux 分片、quality、standalone、macOS） | 最后一次运行六个任务全部通过。第一次 macOS 运行报告的 FTS 和耗时不一致，在不改动的情况下重跑通过。没有跑 Windows 任务 |
 | 验收测试 | [`tests/acceptance/`](tests/acceptance) 下 14 个套件，每个都有文件清单。作者独立性按 change 逐个审计；0.8.0 的评测工具套件（`eval_tool_080`）没有通过独立性审计，记为缺口 |

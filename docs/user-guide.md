@@ -371,8 +371,10 @@ evidence. See [`docs/dream.md`](dream.md).
 
 ## 🤖 MCP tools
 
-`memfw-mcp --root VAULT --app NAME` serves one vault over stdio. No tool changes an
-authoritative memory; `memory_remember` only stages a candidate. It lists 15 tools; five more
+`memfw-mcp --root VAULT --app NAME` serves one vault over stdio. Agents cannot add or edit memory
+content; `memory_remember` only stages a candidate. By default a `memory_search` hit (`hybrid`, `vector` or `two_stage` mode) on a cold or
+stub memory warms it (the file's tier is rewritten and a tier event appended);
+`MEMFW_RECORD_ACCESS=0` turns that off. It lists 15 tools; five more
 appear only when switched on: `memory_used`, `attachment_search` / `attachment_get`,
 `memory_cited_by` and `card_read`.
 
@@ -391,8 +393,8 @@ appear only when switched on: `memory_used`, `attachment_search` / `attachment_g
 | `dream_list` | this tenant's staged dreams, newest first |
 | `memory_used` (opt-in) | record which memories a session used; listed only with `runtime: {usage: {enabled: true}}` or `MEMFW_USAGE_SIGNAL=1`; writes a store outside the vault, never the vault |
 | `attachment_search`, `attachment_get` (opt-in) | search attachment text proxies; read one attachment's metadata and proxy segments (optionally within a locator); listed only with `mcp.attachments: true`; originals only with `mcp.local_originals: true` |
-| `memory_cited_by` (opt-in) | the notes and memories that cite one memory, from the memory–knowledge links; listed only with `MEMFW_KNOWLEDGE_LINKS=1` |
-| `card_read` (opt-in) | read one knowledge card; listed only with `MEMFW_KNOWLEDGE_CARDS=1` |
+| `memory_cited_by` (opt-in) | `kh_ref` (required: one canonical `kh:` note or section ref), `limit` (default 20, 1–100): the visible memory ids that cite that note, read from the existing edge projection; a document-only `kh:path` does not include its `#heading` section refs; listed only with `MEMFW_KNOWLEDGE_LINKS=1` |
+| `card_read` (opt-in) | `card_id` (required): read one knowledge card, only when every source is visible; listed only with `MEMFW_KNOWLEDGE_CARDS=1` |
 
 It also serves three **MCP resources**, `memfw://context/core`, `memfw://context/handoff` and
 `memfw://context/topics` (`?policy=` and `?if_version=` accepted): each is that slot's v=2

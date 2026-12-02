@@ -219,7 +219,7 @@ memfw dream skills --root /path/to/vault --from-queue          # 用 worker 排�
 
 ## 🤖 MCP 工具
 
-`memfw-mcp --root VAULT --app NAME` 通过 stdio 服务一个 vault，没有任何工具会改动正式记忆，`memory_remember` 只暂存候选。默认列出 15 个工具；另有五个只有开启后才出现：`memory_used`、`attachment_search` / `attachment_get`、`memory_cited_by` 和 `card_read`。
+`memfw-mcp --root VAULT --app NAME` 通过 stdio 服务一个 vault，agent 不能新增或修改记忆内容，`memory_remember` 只暂存候选。默认情况下 `memory_search`（`hybrid`、`vector`、`two_stage` 模式）命中冷记忆或占位记忆时会把它预热（重写文件里的 tier，并追加一条 tier 事件）；`MEMFW_RECORD_ACCESS=0` 可以关掉。默认列出 15 个工具；另有五个只有开启后才出现：`memory_used`、`attachment_search` / `attachment_get`、`memory_cited_by` 和 `card_read`。
 
 | 工具 | 用途 |
 |---|---|
@@ -236,8 +236,8 @@ memfw dream skills --root /path/to/vault --from-queue          # 用 worker 排�
 | `dream_list` | 当前租户已暂存的 dream，按时间倒序 |
 | `memory_used`（需开启） | 记录一次会话用到了哪些记忆；只有设置 `runtime: {usage: {enabled: true}}` 或 `MEMFW_USAGE_SIGNAL=1` 时才列出；写在 vault 之外的单独存储里，从不写 vault |
 | `attachment_search`、`attachment_get`（需开启） | 搜索附件的文本代理；读取一个附件的元数据和代理片段（可限定在某个定位范围内）；只有设置 `mcp.attachments: true` 时才列出；原件还要 `mcp.local_originals: true` |
-| `memory_cited_by`（需开启） | 根据记忆与知识的关联，列出引用某条记忆的笔记和记忆；只有设置 `MEMFW_KNOWLEDGE_LINKS=1` 时才列出 |
-| `card_read`（需开启） | 读取一张知识卡片；只有设置 `MEMFW_KNOWLEDGE_CARDS=1` 时才列出 |
+| `memory_cited_by`（需开启） | `kh_ref`（必填，一条规范的 `kh:` 笔记或章节引用）、`limit`（默认 20，范围 1–100）：从现有的边投影里读出引用这条笔记的可见记忆 id；只写文档的 `kh:path` 不包含它下面的 `#标题` 章节引用；只有设置 `MEMFW_KNOWLEDGE_LINKS=1` 时才列出 |
+| `card_read`（需开启） | `card_id`（必填）：读取一张知识卡片，只有它的所有来源都可见时才返回；只有设置 `MEMFW_KNOWLEDGE_CARDS=1` 时才列出 |
 
 它还提供三个 **MCP 资源**：`memfw://context/core`、`memfw://context/handoff` 和 `memfw://context/topics`（可带 `?policy=` 和 `?if_version=`），内容就是调用方应用在该槽位上的 v=2 上下文包。某个槽位出错或超时，会返回空槽位并注明 `degraded` 原因，不影响其他槽位。`pack_version` 只由 id、版本号和哈希算出，从不包含正文。详见 [`docs/ports-and-recall.md`](ports-and-recall.md) 第 4 节。
 

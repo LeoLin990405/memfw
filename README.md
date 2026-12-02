@@ -113,12 +113,13 @@ agent CLIs / apps ──readers──► conversation store (local, redacted)
   do not segment Chinese query text. Chinese questions therefore match less often than on
   `memfw index search`, which segments with jieba. This behaviour predates 0.8.0 and is
   unchanged by it. A fix is planned for 0.8.1. Until then, use `memfw index search` for Chinese
-  text. An embedder-backed `hybrid` search avoids the trigram path, but it was not part of the
-  release comparison.
+  text. An embedder-backed `hybrid` search was not part of the release comparison, and it falls
+  back to the same FTS path when the embedding gate, an error or an empty result stops it.
 - **Two local packages must be installed by hand.** The root package does not declare
-  `memfw-catalog-contract` and `memfw-catalog` as dependencies, but the CLI imports them at
-  start-up. Without them `memfw --version` fails with `ModuleNotFoundError`. The installation
-  steps below install both, as CI does.
+  `memfw-catalog-contract` and `memfw-catalog` as dependencies. The CLI imports
+  `memfw_catalog_contract` at start-up, so without it `memfw --version` fails with
+  `ModuleNotFoundError`; the catalog commands import `memfw_catalog` when they run. The
+  installation steps below install both, as CI does.
 - **Timing-sensitive tests.** A few tests assert wall-clock limits. On slow or busy machines they
   can fail without a code defect. CI deselects exactly ten such nodes, and they are run on their
   own.
@@ -202,9 +203,11 @@ The full walkthrough of commands and options is in the [user guide](docs/user-gu
 
 ## MCP interface
 
-`memfw-mcp --root VAULT --app NAME` serves one vault over stdio. No tool changes an authoritative
-memory: `memory_remember` only stages a candidate under `_candidates/remember/`, and a person
-applies it.
+`memfw-mcp --root VAULT --app NAME` serves one vault over stdio. Agents cannot add or edit memory
+content: `memory_remember` only stages a candidate under `_candidates/remember/`, and a person
+applies it. Retrieval has mechanical side effects by default: a `memory_search` hit (`hybrid`, `vector` or `two_stage` mode) on a cold or
+stub memory warms it (the memory file's tier is rewritten and a tier event is appended), and
+access events are logged. `MEMFW_RECORD_ACCESS=0` turns both off.
 
 **Default tools (15)**
 
@@ -274,8 +277,10 @@ memfw is split into layers that may only depend downward. CI enforces the rule.
   same contract check (`tests/test_swap_drills.py`).
 - Packages under `packages/` (`memfw-ports`, `memfw-recall`, `memfw-catalog`,
   `memfw-catalog-contract`, `memfw-pipeline`, `memfw-wiki-gate` and the adapters) build as
-  standalone wheels. CI builds and smoke-tests 17 of them outside the source tree: the six above
-  and 11 of the 12 adapters (`memfw-adapter-remote` is not in that job).
+  standalone wheels. CI builds and installs 17 of them outside the source tree (the six above and
+  11 of the 12 adapters) and runs a smoke test on 15; `memfw-catalog` and
+  `memfw-catalog-contract` are installed but have no smoke entry. `memfw-adapter-remote` is not
+  in that job.
 
 More: [`docs/architecture.md`](docs/architecture.md) and the
 [user guide](docs/user-guide.md#-architecture-layers-and-ports).
@@ -338,7 +343,7 @@ problem, open a GitHub issue without exploit details and ask for a private conta
 |---|---|
 | GitHub Actions `checks`, pull request run on `f6d5a6a5` (Ubuntu, CPython 3.11.18) | 17,009 passed, 73 skipped, 28 xfailed, 15 xpassed, 0 failed. Ten timing-sensitive nodes are deselected in CI and run separately. |
 | Static checks in the same run | `ruff`: all checks passed. `mypy`: no issues in `src` (304 files), `memfw-pipeline` (10) and `memfw-wiki-gate` (7). |
-| GitHub Actions `standalone-wheels` | Passed: 17 packages (six core packages and 11 adapters) are built as their own wheels and smoke-tested outside the source tree. `memfw-adapter-remote` is not in this job. |
+| GitHub Actions `standalone-wheels` | Passed: 17 packages (six core packages and 11 adapters) are built and installed as their own wheels outside the source tree; 15 of them run a smoke test (the two catalog packages are installed only). `memfw-adapter-remote` is not in this job. |
 | Push workflow on the same commit | Passed on a failed-job-only retry. The first attempt hit one timing threshold (1.034 s against 1.0 s); thresholds were not changed. |
 | Self-hosted Gitea preflight, run ID 316 (three Linux shards, quality, standalone, macOS) | Passed all six jobs on the latest attempt. The first macOS attempt reported FTS and timing mismatches that passed on an unchanged retry. No Windows job ran. |
 | Acceptance suites | 14 suites under [`tests/acceptance/`](tests/acceptance), each with a manifest of its files. Authorship is audited per change; the 0.8.0 eval-tool suite (`eval_tool_080`) did not pass its independence audit and is recorded as a gap. |
