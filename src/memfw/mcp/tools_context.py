@@ -19,7 +19,7 @@ from memfw.mcp.schema import (
     CURRENT_RESOURCE_POLICY,
     RESOURCE_POLICIES,
     RESOURCES,
-    memory_context_tool_with_current,
+    memory_context_tool_extended,
 )
 
 
@@ -38,49 +38,33 @@ class ContextTools(GatewayBase):
         policy: str | None = "compat_fts",
         slots: Any = None,
         if_version: Any = None,
+        slot_budgets: Any = None,
+        phase: Any = None,
+        query: Any = None,
+        session_ref: Any = None,
     ) -> dict[str, Any]:
         """``memory_context``. v1 (default): the original payload, unchanged.
 
-        ``v=2`` returns a ``ContextPack`` filtered with ``policy``
-        (``compat_fts`` default, or ``strict``) with the requested ``slots``
-        (default ``["core"]``, in the given order); the Runtime builds it.
-
-        ``if_version`` (v=2 only, C3): the ``pack_version`` the client already
-        holds. The pack is still built from the vault; when its version is the
-        same the reply is the pack's header with ``unchanged: true`` and no
-        slots, otherwise the full pack with ``unchanged: false``. Without
-        ``if_version`` the reply has no ``unchanged`` key.
+        ``v=2`` returns a ``ContextPack`` (or advisory ``writeback`` for
+        ``phase="closing"``) built by the Runtime. When ``runtime.context.extended``
+        is off, ``slot_budgets``, ``phase``, ``query`` and ``session_ref`` are
+        ignored without error and output is byte-identical to 0.8.0.
         """
 
-        version, policy_name = self.runtime.context_request(v, policy)
-        names = self.runtime.context_slots_request(version, slots)
-        expected = self.runtime.context_if_version_request(version, if_version)
         caller_app = self._effective_caller_app()
-        repository = self._repo()
-        if version == 1:
-            return self.runtime.context_v1(repository, limit_tokens=limit_tokens)
-        pack = self.runtime.context_pack(
-            repository,
-            policy_name=policy_name,
-            limit_tokens=int(limit_tokens),
-            slots=names,
+        return self.runtime.memory_context(
+            limit_tokens,
+            v=v,
+            policy=policy,
+            slots=slots,
+            if_version=if_version,
+            slot_budgets=slot_budgets,
+            phase=phase,
+            query=query,
+            session_ref=session_ref,
             app=caller_app,
+            repository_factory=self._repo,
         )
-        if expected is not None and pack.pack_version == expected:
-            return {
-                "v": 2,
-                "limit_tokens": limit_tokens,
-                "pack_version": pack.pack_version,
-                "policy": pack.policy,
-                "generated_at": pack.generated_at.isoformat(),
-                "unchanged": True,
-            }
-        payload = {"v": 2, "limit_tokens": limit_tokens, **pack.as_dict()}
-        if expected is not None:
-            payload["unchanged"] = False
-        # From the slots' own degraded codes; the pack is unchanged.
-        payload["retrieval_health"] = self.runtime.context_health(payload)
-        return payload
 
     def context_current_enabled(self) -> bool:
         """The ``current`` slot exists (U6; the Runtime decides, default off)."""
@@ -88,13 +72,19 @@ class ContextTools(GatewayBase):
         return self.runtime.context_current_enabled()
 
     def tools(self) -> list[dict[str, Any]]:
-        """``tools/list``: unchanged unless ``current`` is enabled, which adds it to ``slots``."""
+        """``tools/list``: unchanged unless optional slots or ``extended`` are enabled."""
 
         tools: list[dict[str, Any]] = super().tools()  # type: ignore[misc]
-        if not self.context_current_enabled():
+        slot_names = self.runtime.context_slot_names()
+        extended = self.runtime.context_extended_enabled()
+        if slot_names == CONTEXT_SLOTS and not extended:
             return tools
         return [
-            memory_context_tool_with_current(tool) if tool["name"] == "memory_context" else tool
+            (
+                memory_context_tool_extended(tool, slot_names=slot_names, extended=extended)
+                if tool["name"] == "memory_context"
+                else tool
+            )
             for tool in tools
         ]
 

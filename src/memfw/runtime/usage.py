@@ -38,11 +38,14 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 from memfw.context import DEFAULT_CURRENT_TTL_DAYS, MAX_CURRENT_TTL_DAYS
 from memfw.core.errors import MemfwError
 from memfw.core.repository import Repository
+from memfw.ports.context import DEFAULT_TASK_MAX_ITEMS
+from memfw.ports.privacy import LEGACY_PRIVACY_FALLBACK, PRIVACY_LEVELS
 from memfw.ports.usage import APP_RULE, MAX_USAGE_IDS, MEMORY_ID_RULE, SESSION_REF_RULE, UsageSignal
 from memfw.ports.working import (
     WORKING_DEFAULT_MAX_AGE_DAYS,
@@ -70,6 +73,15 @@ def env_switch(environ: Mapping[str, str], name: str) -> bool | None:
 
 
 @dataclass(frozen=True, slots=True)
+class TaskSlotConfig:
+    """Validated ``runtime.context.task`` configuration (ADR-engine-02)."""
+
+    view_file: str
+    max_items: int = DEFAULT_TASK_MAX_ITEMS
+    privacy: str = LEGACY_PRIVACY_FALLBACK
+
+
+@dataclass(frozen=True, slots=True)
 class RuntimeOptions:
     """The resolved switches (see the module docstring)."""
 
@@ -85,6 +97,16 @@ class RuntimeOptions:
     working_max_age_days: int = WORKING_DEFAULT_MAX_AGE_DAYS
     #: L3b: working graph total node row limit (>= 1000, default 50000).
     working_max_rows: int = WORKING_DEFAULT_MAX_ROWS
+    #: ADR-engine-02: recognize ``slot_budgets``, ``phase``, ``query``, ``session_ref``.
+    context_extended: bool = False
+    #: ADR-engine-02: optional ``task`` slot configuration, or None when absent/invalid.
+    context_task: TaskSlotConfig | None = None
+    #: ADR-engine-02: optional ``recall`` slot active (requires ``context_extended``).
+    context_recall: bool = False
+    #: ADR-engine-02: v=2 assembly metering active (requires ``usage_enabled``).
+    context_metering: bool = False
+    #: Raw YAML boolean ``runtime.context.metering is True`` (before combining with usage_enabled).
+    context_metering_flag: bool = False
 
 
 def _switch(section: Any, group: str, key: str, default: bool, closed: bool) -> bool:
@@ -96,7 +118,33 @@ def _switch(section: Any, group: str, key: str, default: bool, closed: bool) -> 
     if not isinstance(part, Mapping):
         return closed
     value = part.get(key, default)
-    return value if isinstance(value, bool) else closed
+    return value if type(value) is bool else closed
+
+
+def _task_config(section: Any) -> TaskSlotConfig | None:
+    """Parse ``runtime.context.task``; invalid or incomplete fails closed to ``None``."""
+
+    if not isinstance(section, Mapping):
+        return None
+    context = section.get("context")
+    if not isinstance(context, Mapping):
+        return None
+    raw = context.get("task")
+    if not isinstance(raw, Mapping):
+        return None
+    view_file = raw.get("view_file")
+    if type(view_file) is not str or not view_file.strip() or "\x00" in view_file:
+        return None
+    raw_max = raw.get("max_items", DEFAULT_TASK_MAX_ITEMS)
+    max_items = (
+        raw_max if type(raw_max) is int and raw_max >= 1 else DEFAULT_TASK_MAX_ITEMS
+    )
+    raw_privacy = raw.get("privacy")
+    if type(raw_privacy) is str and raw_privacy.strip().lower() in PRIVACY_LEVELS:
+        privacy = raw_privacy.strip().lower()
+    else:
+        privacy = LEGACY_PRIVACY_FALLBACK
+    return TaskSlotConfig(view_file=view_file.strip(), max_items=max_items, privacy=privacy)
 
 
 def _ttl_days(section: Any) -> int:
@@ -132,14 +180,23 @@ def options_from_config(config: Mapping[str, Any]) -> RuntimeOptions:
     """``RuntimeOptions`` from a ``vault.yaml`` mapping (no ``runtime:``: the defaults)."""
 
     section = config.get("runtime")
+    usage_enabled = _switch(section, "usage", "enabled", False, False)
+    context_extended = _switch(section, "context", "extended", False, False)
+    raw_recall = _switch(section, "context", "recall", False, False)
+    raw_metering = _switch(section, "context", "metering", False, False)
     return RuntimeOptions(
-        usage_enabled=_switch(section, "usage", "enabled", False, False),
+        usage_enabled=usage_enabled,
         record_access=_switch(section, "search", "record_access", True, False),
         context_current=_switch(section, "context", "current", False, False),
         current_ttl_days=_ttl_days(section),
         working_enabled=_switch(section, "working", "enabled", False, False),
         working_max_age_days=_working_max_age_days(section),
         working_max_rows=_working_max_rows(section),
+        context_extended=context_extended,
+        context_task=_task_config(section),
+        context_recall=bool(context_extended and raw_recall),
+        context_metering=bool(usage_enabled and raw_metering),
+        context_metering_flag=raw_metering,
     )
 
 
@@ -162,6 +219,14 @@ def read_options(repository: Repository | None) -> tuple[RuntimeOptions, bool]:
     except (MemfwError, OSError, ValueError):
         return CLOSED, False
     return options_from_config(config), True
+
+
+def read_options_from_root(root: Path) -> tuple[RuntimeOptions, bool]:
+    """Read ``vault.yaml`` options from ``root`` without calling ``open_repository``."""
+
+    if not root.is_dir() or not (root / "vault.yaml").is_file():
+        return CLOSED, False
+    return read_options(Repository(root))
 
 
 def checked_used_request(ids: object, session_ref: object) -> tuple[tuple[str, ...], str]:
@@ -213,11 +278,13 @@ def readable_ids(repository: Repository, wanted: tuple[str, ...], visible: Any) 
 __all__ = [
     "CLOSED",
     "RuntimeOptions",
+    "TaskSlotConfig",
     "UsageSignal",
     "checked_used_request",
     "env_switch",
     "options_from_config",
     "read_options",
+    "read_options_from_root",
     "readable_ids",
     "signal_app",
 ]

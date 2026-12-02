@@ -2,10 +2,17 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from typing import Any
 
+from memfw.ports.context import (
+    MAX_QUERY_CHARS,
+    MAX_SLOT_BUDGET_TOKENS,
+    MIN_SLOT_BUDGET_TOKENS,
+)
 from memfw.ports.models import TAG_OUTCOMES, TASK_TYPES
 from memfw.ports.searchable import SEARCHABLE_SCOPES
+from memfw.ports.usage import SESSION_REF_RULE
 
 SERVER_INFO = {"name": "memfw", "version": "0.8.0"}
 PROTOCOL = "2024-11-05"
@@ -683,5 +690,72 @@ def memory_context_tool_with_current(tool: dict[str, Any]) -> dict[str, Any]:
                     ),
                 },
             },
+        },
+    }
+
+
+def memory_context_tool_extended(
+    tool: dict[str, Any],
+    *,
+    slot_names: Sequence[str],
+    extended: bool,
+) -> dict[str, Any]:
+    """Return ``memory_context`` tool definition with enabled slots and optional extended params.
+
+    When ``slot_names == CONTEXT_SLOTS`` and ``not extended``, returns ``tool``
+    unchanged. When only ``current`` is enabled and ``not extended``, delegates
+    to ``memory_context_tool_with_current`` so U6 output is byte-identical.
+    """
+
+    names = tuple(slot_names)
+    if names == CONTEXT_SLOTS and not extended:
+        return tool
+    if names == (*CONTEXT_SLOTS, CURRENT_CONTEXT_SLOT) and not extended:
+        return memory_context_tool_with_current(tool)
+
+    base_slots = tool["inputSchema"]["properties"]["slots"]
+    description = base_slots["description"]
+    if CURRENT_CONTEXT_SLOT in names:
+        description = description + (
+            " current (enabled in this vault): memories tagged current that are "
+            "valid now, newest first."
+        )
+    properties: dict[str, Any] = {
+        **tool["inputSchema"]["properties"],
+        "slots": {
+            **base_slots,
+            "items": {
+                **base_slots["items"],
+                "enum": list(names),
+            },
+            "description": description,
+        },
+    }
+    if extended:
+        properties["slot_budgets"] = {
+            "type": "object",
+            "additionalProperties": {
+                "type": "integer",
+                "minimum": MIN_SLOT_BUDGET_TOKENS,
+                "maximum": MAX_SLOT_BUDGET_TOKENS,
+            },
+        }
+        properties["phase"] = {
+            "type": "string",
+            "enum": ["start", "query", "closing"],
+        }
+        properties["query"] = {
+            "type": "string",
+            "maxLength": MAX_QUERY_CHARS,
+        }
+        properties["session_ref"] = {
+            "type": "string",
+            "pattern": SESSION_REF_RULE.pattern,
+        }
+    return {
+        **tool,
+        "inputSchema": {
+            **tool["inputSchema"],
+            "properties": properties,
         },
     }

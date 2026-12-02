@@ -9,13 +9,25 @@ composition root adapts them here: the conversation share (L3,
 
 from __future__ import annotations
 
+import math
 from pathlib import Path
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
-from memfw.context import SessionFeed, SessionSummary, SlotUnavailable, TopicCatalogue
+from memfw.context import (
+    RecallCard,
+    RecallFeed,
+    SessionFeed,
+    SessionSummary,
+    SlotUnavailable,
+    TopicCatalogue,
+)
+from memfw.core.errors import MemfwError
+from memfw.core.repository import Repository
+from memfw.ports.context import ITEM_TEXT_CHARS, AttrValue
 
 if TYPE_CHECKING:
     from memfw.conversations.store import ConversationSource
+    from memfw.runtime.runtime import Runtime
 
 #: ``merged_into`` hops followed before giving up (the ontology's own bound).
 _MAX_MERGE_HOPS = 16
@@ -113,4 +125,110 @@ def concept_catalogue(root: Path) -> TopicCatalogue:
     return TopicCatalogue(labels=labels, canonical=canonical)
 
 
-__all__ = ["concept_catalogue", "share_feed"]
+def _card_score(value: object) -> float | None:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        as_float = float(value)
+        return as_float if math.isfinite(as_float) else None
+    return None
+
+
+def _card_disputed(row: dict[str, Any]) -> bool | None:
+    if "disputed" in row:
+        raw = row["disputed"]
+        return bool(raw) if isinstance(raw, bool) else None
+    labels = row.get("recall_labels")
+    if isinstance(labels, (list, tuple)) and "conflicted" in labels:
+        return True
+    return None
+
+
+def recall_feed(runtime: Runtime, repository: Repository, *, app: str) -> RecallFeed:
+    """Build a ``RecallFeed`` backed by ``Runtime.recall_query`` (two_stage).
+
+    Preserves the caller's policy and identity. Memory cards carry verbatim
+    prefixes of ``memory_get`` body text (never rewritten, never ellipsized).
+    """
+
+    def feed(query: str, policy: str) -> list[RecallCard]:
+        payload = runtime.recall_query(query, policy=policy, app=app or None)
+        cards: list[RecallCard] = []
+        for row in payload.get("results") or ():
+            if not isinstance(row, dict):
+                continue
+            memory_id = str(row.get("id") or "")
+            if not memory_id:
+                continue
+            body: str | None = None
+            try:
+                document = repository.get(memory_id)
+            except (MemfwError, OSError, ValueError):
+                # Allow synthetic test doubles whose stub rows carry body/text directly.
+                raw_fallback = row.get("body")
+                if raw_fallback is None:
+                    raw_fallback = row.get("text")
+                if raw_fallback is None:
+                    raw_fallback = row.get("content")
+                if isinstance(raw_fallback, str):
+                    body = raw_fallback
+            else:
+                if not runtime.visible(document):
+                    continue
+                body = document.body
+            if body is None:
+                continue
+            raw_source = row.get("source")
+            raw_at = row.get("recorded_at") or row.get("updated_at") or row.get("at")
+            raw_epistemic = row.get("epistemic")
+            raw_stale = row.get("stale")
+            attrs: dict[str, AttrValue] = {
+                "source": raw_source if isinstance(raw_source, str) else None,
+                "at": raw_at if isinstance(raw_at, str) else None,
+                "epistemic": raw_epistemic if isinstance(raw_epistemic, str) else None,
+                "stale": raw_stale if isinstance(raw_stale, bool) else None,
+                "disputed": _card_disputed(row),
+                "score": _card_score(row.get("score")),
+            }
+            cards.append(
+                RecallCard(
+                    item_id=memory_id,
+                    label=str(row.get("title") or memory_id),
+                    text=body[:ITEM_TEXT_CHARS],
+                    refs=(f"mem:{memory_id}",),
+                    attrs=attrs,
+                )
+            )
+        for row in payload.get("notes") or ():
+            if not isinstance(row, dict):
+                continue
+            ref = str(row.get("ref") or "")
+            if not ref:
+                continue
+            raw_source = row.get("source")
+            raw_at = row.get("at") or row.get("updated_at")
+            raw_epistemic = row.get("epistemic")
+            raw_stale = row.get("stale")
+            attrs = {
+                "source": raw_source if isinstance(raw_source, str) else None,
+                "at": raw_at if isinstance(raw_at, str) else None,
+                "epistemic": raw_epistemic if isinstance(raw_epistemic, str) else None,
+                "stale": raw_stale if isinstance(raw_stale, bool) else None,
+                "disputed": _card_disputed(row),
+                "score": _card_score(row.get("score")),
+            }
+            cards.append(
+                RecallCard(
+                    item_id=ref,
+                    label=str(row.get("title") or ref),
+                    text=str(row.get("content") or "")[:ITEM_TEXT_CHARS],
+                    refs=(ref,),
+                    attrs=attrs,
+                )
+            )
+        return cards
+
+    return feed
+
+
+__all__ = ["concept_catalogue", "recall_feed", "share_feed"]

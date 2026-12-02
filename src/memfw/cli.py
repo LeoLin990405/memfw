@@ -3392,6 +3392,39 @@ def eval_context(
     typer.echo(payload if json_output else markdown, nl=False)
 
 
+@eval_app.command("context-usage")
+def eval_context_usage(
+    vault: Annotated[
+        Path, typer.Option("--vault", help="Vault root whose usage store to summarize (read-only)")
+    ],
+    days: Annotated[
+        int, typer.Option("--days", min=1, max=90, help="Lookback window in days (1-90)")
+    ] = 7,
+    json_output: Annotated[bool, typer.Option("--json", help="Print the JSON summary")] = False,
+) -> None:
+    """Summarize v=2 context assembly metering and item use rate (read-only)."""
+
+    from .usage import SqliteUsageSink, UsageStoreError, projection_path
+
+    store_path = projection_path(vault)
+    if not store_path.is_file() or store_path.is_symlink():
+        typer.echo(json.dumps({"exists": False}, ensure_ascii=False))
+        raise typer.Exit(code=3)
+    try:
+        summary = SqliteUsageSink(store_path).summarize_context_usage(days=days)
+    except (UsageStoreError, OSError) as exc:
+        raise typer.BadParameter("unreadable usage projection") from exc
+    if json_output:
+        typer.echo(json.dumps(summary, ensure_ascii=False, indent=2, sort_keys=True))
+    else:
+        rate = "n/a" if summary["use_rate"] is None else f"{summary['use_rate']:.4f}"
+        typer.echo(
+            f"days={summary['days']} returned={summary['returned_items']} "
+            f"reported={summary['reported_items']} use_rate={rate} "
+            f"closing_calls={summary['closing']['calls']}"
+        )
+
+
 @okf_app.command("export")
 def okf_export(
     out: Annotated[Path, typer.Argument(help="Output directory for the OKF bundle")],
