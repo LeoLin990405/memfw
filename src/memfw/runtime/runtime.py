@@ -5,10 +5,12 @@ from __future__ import annotations
 import os
 import sqlite3
 import threading
-from collections.abc import Callable, Sequence
+import uuid
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Any
 
 from memfw.context import (
@@ -16,15 +18,25 @@ from memfw.context import (
     CURRENT_SLOT,
     DEFAULT_SLOTS,
     HANDOFF_SLOT,
+    OPTIONAL_SLOT_SPECS,
+    RECALL_SLOT,
     SLOT_NAMES,
+    TASK_SLOT,
     TOPICS_SLOT,
+    WRITEBACK_GENERATORS,
     CoreSlotProvider,
     CurrentSlotProvider,
     HandoffSlotProvider,
     Keep,
+    OptionalSlotSpec,
+    RecallSlotProvider,
     SlotInflight,
+    TaskSlotProvider,
     TopicsSlotProvider,
+    WritebackContext,
+    WritebackGenerator,
     assemble_pack,
+    build_writeback,
     context_request,
     core_context_v1,
     if_version_request,
@@ -34,15 +46,22 @@ from memfw.core.errors import MemfwError, NotFoundError
 from memfw.core.models import EventKind, MemoryDocument, Tier
 from memfw.core.repository import Repository
 from memfw.index.readonly import vault_legacy_privacy
-from memfw.ports.context import ContextPack, ContextSlotProvider, SlotRequest
+from memfw.ports.context import (
+    MAX_CLOSING_CITED_IDS,
+    MAX_METERING_SLOT_IDS,
+    ContextPack,
+    ContextSlotProvider,
+    SlotRequest,
+)
 from memfw.ports.fts import (
     DEFAULT_FTS_TERM_FALLBACK,
     FTS_TERM_FALLBACK_ENV,
     FtsTermFallback,
     validate_fts_term_fallback,
 )
-from memfw.ports.privacy import admits, effective_level, privacy_value
-from memfw.ports.usage import UsageSignal, UsageSink
+from memfw.ports.privacy import REMOTE_CLEARANCE, admits, effective_level, privacy_value
+from memfw.ports.types import PATH_REF_RE
+from memfw.ports.usage import MEMORY_ID_RULE, UsageSignal, UsageSink
 from memfw.ports.write_gate import WriteGateHook, WriteGateMode
 from memfw.recall.coordinator import InflightRegistry
 from memfw.retrieval.health import HEALTH_KEY, from_context_pack, from_memory_search
@@ -54,14 +73,15 @@ from memfw.searchable import (
 )
 
 from .context_cache import ContextCache, cached_core_candidates
-from .context_sources import concept_catalogue, share_feed
+from .context_sources import concept_catalogue, recall_feed, share_feed
+from .context_validation import validate_context_call
 from .index import ensure_search_index
 from .recall_adapters import LoadedAdapter, RecallAdapterError, load_adapters, parse_entries
 from .recall_wiring import RecallWiring, parse_wiring
 from .usage import (
     RuntimeOptions,
     checked_used_request,
-    read_options,
+    read_options_from_root,
     readable_ids,
     signal_app,
 )
@@ -91,6 +111,7 @@ CONTEXT_SLOT_TIMEOUTS: dict[str, float] = {
     HANDOFF_SLOT: 3.0,
     TOPICS_SLOT: 3.0,
     CURRENT_SLOT: 10.0,
+    **{name: spec.timeout_s for name, spec in OPTIONAL_SLOT_SPECS.items()},
 }
 
 #: What one provider's ``observe`` hook recorded: its raw index rows keyed by
@@ -237,6 +258,9 @@ class Runtime:
         write_gate_hook: WriteGateHook | None = None,
         source_app: str | None = None,
         fts_term_fallback: str | None = None,
+        optional_slot_specs: Mapping[str, OptionalSlotSpec] | None = None,
+        slot_providers: Mapping[str, ContextSlotProvider] | None = None,
+        writeback_generators: Mapping[str, WritebackGenerator] | None = None,
     ) -> None:
         resolved_term_fallback: FtsTermFallback | None = None
         if fts_term_fallback is not None:
@@ -268,7 +292,25 @@ class Runtime:
         self.recall_inflight = InflightRegistry()
         #: Slot builds still running after their deadline, per slot name (C2).
         self.context_inflight = SlotInflight()
-        self.context_slot_timeouts = dict(CONTEXT_SLOT_TIMEOUTS)
+        self.optional_slot_specs: Mapping[str, OptionalSlotSpec] = (
+            MappingProxyType(dict(optional_slot_specs))
+            if optional_slot_specs is not None
+            else OPTIONAL_SLOT_SPECS
+        )
+        self._slot_providers: Mapping[str, ContextSlotProvider] = (
+            MappingProxyType(dict(slot_providers))
+            if slot_providers is not None
+            else MappingProxyType({})
+        )
+        self.writeback_generators: Mapping[str, WritebackGenerator] = (
+            MappingProxyType(dict(writeback_generators))
+            if writeback_generators is not None
+            else WRITEBACK_GENERATORS
+        )
+        self.context_slot_timeouts = {
+            **CONTEXT_SLOT_TIMEOUTS,
+            **{name: spec.timeout_s for name, spec in self.optional_slot_specs.items()},
+        }
         #: The ``core`` slot's id cache (C3), or None when disabled.
         self.context_cache: ContextCache | None = _context_cache(context_cache)
         # C5/C6 switches: an explicit value (MEMFW_*) wins; otherwise vault.yaml
@@ -399,22 +441,12 @@ class Runtime:
         with self._options_lock:
             if self._options is not None:
                 return self._options
-            from_vault, cacheable = RuntimeOptions(), True
-            # ``current_ttl_days`` has no override: an enabled slot needs the vault's.
-            if (
-                self._usage_signal is None
-                or self._record_access is None
-                or self._context_current is not False
-            ):
-                try:
-                    repository: Repository | None = self.open_repository()
-                except (MemfwError, OSError, ValueError):
-                    repository = None
-                from_vault, cacheable = read_options(repository)
+            from_vault, cacheable = read_options_from_root(self.root)
+            usage_enabled = (
+                from_vault.usage_enabled if self._usage_signal is None else self._usage_signal
+            )
             options = RuntimeOptions(
-                usage_enabled=(
-                    from_vault.usage_enabled if self._usage_signal is None else self._usage_signal
-                ),
+                usage_enabled=usage_enabled,
                 record_access=(
                     from_vault.record_access if self._record_access is None else self._record_access
                 ),
@@ -424,6 +456,11 @@ class Runtime:
                     else self._context_current
                 ),
                 current_ttl_days=from_vault.current_ttl_days,
+                context_extended=from_vault.context_extended,
+                context_task=from_vault.context_task,
+                context_recall=from_vault.context_recall,
+                context_metering=bool(usage_enabled and from_vault.context_metering_flag),
+                context_metering_flag=from_vault.context_metering_flag,
             )
             if cacheable:
                 self._options = options
@@ -502,14 +539,47 @@ class Runtime:
         wanted, ref = checked_used_request(ids, session_ref)
         repository = self.open_repository()
         kept = readable_ids(repository, wanted, self._visible)
+        now = self.usage_clock()
+        normalized_app = signal_app(app)
         if kept:
             signal = UsageSignal(
-                memory_ids=kept, session_ref=ref, app=signal_app(app), at=self.usage_clock()
+                memory_ids=kept, session_ref=ref, app=normalized_app, at=now
             )
             try:
                 self.usage_sink(repository).record(signal)
-            except (OSError, ValueError):
-                pass  # best effort; the answer must not depend on it
+            except Exception:  # noqa: BLE001 - best effort; the answer must not depend on it
+                pass
+        if self.context_metering_enabled() and isinstance(ids, list):
+            item_candidates = tuple(
+                dict.fromkeys(
+                    item
+                    for item in ids
+                    if isinstance(item, str)
+                    and not MEMORY_ID_RULE.fullmatch(item)
+                    and PATH_REF_RE.fullmatch(item)
+                )
+            )
+            if item_candidates:
+                try:
+                    sink = self.usage_sink(repository)
+                    returned_fn = getattr(sink, "returned_item_ids", None)
+                    record_items_fn = getattr(sink, "record_used_items", None)
+                    if callable(returned_fn) and callable(record_items_fn):
+                        returned = set(
+                            returned_fn(session_ref=ref, app=normalized_app, now=now)
+                        )
+                        kept_items = tuple(
+                            item for item in item_candidates if item in returned
+                        )
+                        if kept_items:
+                            record_items_fn(
+                                kept_items,
+                                session_ref=ref,
+                                app=normalized_app,
+                                at=now,
+                            )
+                except Exception:  # noqa: BLE001 - best effort; never alters the answer
+                    pass
         return {"ok": True}
 
     # --- memory_search (A3b) ----------------------------------------------------
@@ -1610,12 +1680,27 @@ class Runtime:
 
         return self.options().context_current
 
-    def context_slot_names(self) -> tuple[str, ...]:
-        """The slots ``memory_context`` knows: ``SLOT_NAMES``, plus ``current`` when enabled."""
+    def context_extended_enabled(self) -> bool:
+        """Whether ``runtime.context.extended`` is enabled (default off)."""
 
-        if self.context_current_enabled():
-            return (*SLOT_NAMES, CURRENT_SLOT)
-        return SLOT_NAMES
+        return self.options().context_extended
+
+    def context_metering_enabled(self) -> bool:
+        """Whether ``runtime.context.metering`` is effective (requires ``usage_enabled``)."""
+
+        return self.options().context_metering
+
+    def context_slot_names(self) -> tuple[str, ...]:
+        """The slots ``memory_context`` knows: ``SLOT_NAMES``, ``current``, and enabled specs."""
+
+        opts = self.options()
+        names: list[str] = list(SLOT_NAMES)
+        if opts.context_current:
+            names.append(CURRENT_SLOT)
+        for name, spec in self.optional_slot_specs.items():
+            if spec.enabled(opts) and name not in names:
+                names.append(name)
+        return tuple(names)
 
     def context_slots_request(self, v: int, slots: object) -> tuple[str, ...]:
         """Validate ``memory_context`` ``slots`` for version ``v`` (see ``memfw.context``).
@@ -1653,6 +1738,8 @@ class Runtime:
         """
 
         root = repository.root
+        if name in self._slot_providers:
+            return self._slot_providers[name]
         if name == CORE_SLOT:
             if self.context_cache is None or not policy_name:
                 return CoreSlotProvider(repository, keep)
@@ -1672,6 +1759,23 @@ class Runtime:
             return CurrentSlotProvider(
                 Repository(root), keep, ttl_days=self.options().current_ttl_days
             )
+        if name == TASK_SLOT:
+            task_cfg = self.options().context_task
+            if task_cfg is None:
+                raise ValueError("unknown slot")
+            raw_path = Path(task_cfg.view_file).expanduser()
+            view_path = raw_path if raw_path.is_absolute() else root / raw_path
+            effective_clearance = REMOTE_CLEARANCE if self.clearance is None else self.clearance
+            return TaskSlotProvider(
+                view_file=view_path,
+                max_items=task_cfg.max_items,
+                privacy=task_cfg.privacy,
+                clearance=effective_clearance,
+            )
+        if name == RECALL_SLOT:
+            if not (self.options().context_extended and self.options().context_recall):
+                raise ValueError("unknown slot")
+            return RecallSlotProvider(recall_feed(self, Repository(root), app=app))
         raise ValueError("unknown slot")
 
     def context_pack(
@@ -1683,20 +1787,10 @@ class Runtime:
         now: datetime | None = None,
         slots: Sequence[str] = DEFAULT_SLOTS,
         app: str = "",
+        slot_budgets: Mapping[str, int] | None = None,
+        query: str | None = None,
     ) -> ContextPack:
-        """The ``memory_context`` v2 pack for the caller's open vault.
-
-        ``repository`` is the caller's per-call ``Repository`` (never one opened
-        from ``self.root``). ``policy_name`` is ``compat_fts`` or ``strict``;
-        anything else raises ``ValueError`` before the vault is read, and so
-        does an unknown slot name. ``slots`` (default ``("core",)``) are built
-        in parallel and returned in this order; each has its deadline in
-        ``context_slot_timeouts``, and one that raises, misses it or is still
-        busy from an earlier call is returned ``degraded`` (the rest are not
-        affected). The default ``("core",)`` alone runs inline with C1's error
-        behaviour: a vault error raises. ``app`` is the calling app, for ``handoff``.
-        ``current`` is known only while ``context_current_enabled()``.
-        """
+        """The ``memory_context`` v2 pack for the caller's open vault."""
 
         moment = now if now is not None else datetime.now(UTC)
         keep = self.context_keep(policy_name, now=moment, repository=repository)
@@ -1710,13 +1804,25 @@ class Runtime:
             )
             for name in names
         ]
-        request = SlotRequest(limit_tokens=int(limit_tokens), policy=policy_name, now=moment)
+        request = SlotRequest(
+            limit_tokens=int(limit_tokens), policy=policy_name, now=moment, query=query
+        )
         if names == DEFAULT_SLOTS:
             # The default request keeps C1's semantics exactly: core runs in the
             # caller's thread and a vault error (a pending transaction, say)
             # propagates as the tool error it always was, never a degraded slot.
             core = providers[0]
-            slot = core.build_raw(request) if isinstance(core, CoreSlotProvider) else None
+            core_request = (
+                SlotRequest(
+                    limit_tokens=slot_budgets[CORE_SLOT],
+                    policy=policy_name,
+                    now=moment,
+                    query=query,
+                )
+                if slot_budgets is not None and CORE_SLOT in slot_budgets
+                else request
+            )
+            slot = core.build_raw(core_request) if isinstance(core, CoreSlotProvider) else None
             if slot is not None:
                 return ContextPack.build((slot,), policy=policy_name, generated_at=moment)
         return assemble_pack(
@@ -1725,7 +1831,215 @@ class Runtime:
             timeouts=self.context_slot_timeouts,
             default_timeout=max(self.context_slot_timeouts.values(), default=3.0),
             inflight=self.context_inflight,
+            slot_budgets=slot_budgets,
         )
+
+    def _record_context_metering(
+        self,
+        repository: Repository,
+        *,
+        pack: ContextPack,
+        limit_tokens: int,
+        slot_budgets: Mapping[str, int] | None,
+        phase: str | None,
+        session_ref: str | None,
+        app: str,
+        at: datetime,
+    ) -> None:
+        if not self.context_metering_enabled():
+            return
+        try:
+            sink = self.usage_sink(repository)
+            record_fn = getattr(sink, "record_context_assembly", None)
+            if not callable(record_fn):
+                return
+            slot_rows: list[tuple[str, int, int, str, int, tuple[str, ...]]] = []
+            for slot in pack.slots:
+                budget = (
+                    slot_budgets[slot.name]
+                    if slot_budgets is not None and slot.name in slot_budgets
+                    else int(limit_tokens)
+                )
+                entry_ids = tuple(entry.id for entry in slot.entries)[:MAX_METERING_SLOT_IDS]
+                slot_rows.append(
+                    (
+                        slot.name,
+                        slot.used_tokens_est,
+                        slot.overflow,
+                        slot.degraded or "",
+                        budget,
+                        entry_ids,
+                    )
+                )
+            record_fn(
+                at=at,
+                app=signal_app(app),
+                session_ref=session_ref or "",
+                phase=phase or "",
+                pack_version=pack.pack_version,
+                call_id=uuid.uuid4().hex,
+                slots=slot_rows,
+            )
+        except Exception:  # noqa: BLE001 - best effort; metering failure never changes response
+            pass
+
+    def context_closing(
+        self,
+        repository: Repository,
+        *,
+        session_ref: str | None,
+        app: str,
+        now: datetime,
+    ) -> dict[str, Any]:
+        """Build the advisory ``phase="closing"`` writeback response (never writes vault)."""
+
+        normalized_app = signal_app(app)
+        cited_ids: tuple[str, ...] = ()
+        used_ids: tuple[str, ...] = ()
+        cited_basis = "unavailable"
+        if self.context_metering_enabled() and session_ref:
+            try:
+                sink = self.usage_sink(repository)
+                returned_fn = getattr(sink, "returned_item_ids", None)
+                used_fn = getattr(sink, "session_used_ids", None)
+                if callable(returned_fn) and callable(used_fn):
+                    cited_ids = tuple(
+                        returned_fn(
+                            session_ref=session_ref,
+                            app=normalized_app,
+                            now=now,
+                            limit=MAX_CLOSING_CITED_IDS,
+                        )
+                    )
+                    used_ids = tuple(
+                        used_fn(session_ref=session_ref, app=normalized_app, now=now)
+                    )
+                    cited_basis = "metering"
+            except Exception:  # noqa: BLE001 - unreadable usage store degrades cleanly
+                cited_ids = ()
+                used_ids = ()
+                cited_basis = "unavailable"
+
+        ctx = WritebackContext(
+            session_ref=session_ref,
+            app=normalized_app,
+            cited_ids=cited_ids,
+            used_ids=used_ids,
+            cited_basis=cited_basis,
+            now=now,
+        )
+        writeback = build_writeback(ctx, self.writeback_generators)
+        if self.context_metering_enabled():
+            try:
+                sink = self.usage_sink(repository)
+                record_closing = getattr(sink, "record_context_closing", None)
+                if callable(record_closing):
+                    record_closing(
+                        at=now,
+                        app=normalized_app,
+                        session_ref=session_ref or "",
+                        call_id=uuid.uuid4().hex,
+                        cited_count=len(writeback["cited_ids"]),
+                        suggestion_count=len(writeback["suggestions"]),
+                    )
+            except Exception:  # noqa: BLE001 - best effort; never alters closing response
+                pass
+        return {
+            "v": 2,
+            "phase": "closing",
+            "generated_at": now.isoformat(),
+            "writeback": writeback,
+        }
+
+    def memory_context(
+        self,
+        limit_tokens: int = 2000,
+        *,
+        v: Any = 1,
+        policy: Any = "compat_fts",
+        slots: Any = None,
+        if_version: Any = None,
+        slot_budgets: Any = None,
+        phase: Any = None,
+        query: Any = None,
+        session_ref: Any = None,
+        app: str = "",
+        now: datetime | None = None,
+        repository_factory: Callable[[], Repository] | None = None,
+    ) -> dict[str, Any]:
+        """Full ``memory_context`` entrypoint: validate first, then open vault and assemble."""
+
+        extended = self.context_extended_enabled()
+        known = self.context_slot_names() if extended or slots is not None else SLOT_NAMES
+        checked = validate_context_call(
+            v=v,
+            policy=policy,
+            slots=slots,
+            if_version=if_version,
+            slot_budgets=slot_budgets,
+            phase=phase,
+            query=query,
+            session_ref=session_ref,
+            extended=extended,
+            known_slots=known,
+            optional_slot_specs=self.optional_slot_specs,
+        )
+        open_repo = repository_factory if repository_factory is not None else self.open_repository
+        repository = open_repo()
+        if checked.version == 1:
+            return self.context_v1(repository, limit_tokens=limit_tokens)
+        moment = now if now is not None else datetime.now(UTC)
+        metering_now = now if now is not None else self.usage_clock()
+        if checked.phase == "closing":
+            return self.context_closing(
+                repository,
+                session_ref=checked.session_ref,
+                app=app,
+                now=metering_now,
+            )
+        pack = self.context_pack(
+            repository,
+            policy_name=checked.policy_name,
+            limit_tokens=int(limit_tokens),
+            now=moment,
+            slots=checked.slots,
+            app=app,
+            slot_budgets=checked.slot_budgets,
+            query=checked.query,
+        )
+        self._record_context_metering(
+            repository,
+            pack=pack,
+            limit_tokens=int(limit_tokens),
+            slot_budgets=checked.slot_budgets,
+            phase=checked.phase,
+            session_ref=checked.session_ref,
+            app=app,
+            at=metering_now,
+        )
+        if checked.if_version is not None and pack.pack_version == checked.if_version:
+            payload: dict[str, Any] = {
+                "v": 2,
+                "limit_tokens": limit_tokens,
+                "pack_version": pack.pack_version,
+                "policy": pack.policy,
+                "generated_at": pack.generated_at.isoformat(),
+                "unchanged": True,
+            }
+            if checked.phase is not None:
+                payload["phase"] = checked.phase
+            if checked.slot_budgets is not None:
+                payload["slot_budgets"] = dict(checked.slot_budgets)
+            return payload
+        payload = {"v": 2, "limit_tokens": limit_tokens, **pack.as_dict()}
+        if checked.if_version is not None:
+            payload["unchanged"] = False
+        if checked.phase is not None:
+            payload["phase"] = checked.phase
+        if checked.slot_budgets is not None:
+            payload["slot_budgets"] = dict(checked.slot_budgets)
+        payload["retrieval_health"] = self.context_health(payload)
+        return payload
 
 
 def _context_cache(value: ContextCache | bool | None) -> ContextCache | None:
@@ -1800,6 +2114,9 @@ def build_runtime(
     write_gate_hook: WriteGateHook | None = None,
     source_app: str | None = None,
     fts_term_fallback: str | None = None,
+    optional_slot_specs: Mapping[str, OptionalSlotSpec] | None = None,
+    slot_providers: Mapping[str, ContextSlotProvider] | None = None,
+    writeback_generators: Mapping[str, WritebackGenerator] | None = None,
 ) -> Runtime:
     """The default assembly: today's behaviour unless a switch is set.
 
@@ -1832,6 +2149,9 @@ def build_runtime(
         write_gate_hook=write_gate_hook,
         source_app=source_app,
         fts_term_fallback=fts_term_fallback,
+        optional_slot_specs=optional_slot_specs,
+        slot_providers=slot_providers,
+        writeback_generators=writeback_generators,
     )
 
 

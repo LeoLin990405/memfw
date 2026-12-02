@@ -20,7 +20,8 @@ import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any
+from types import MappingProxyType
+from typing import Any, Final
 
 from memfw.core.errors import IntegrityError, MemfwError, NotFoundError
 from memfw.core.models import MemoryDocument
@@ -29,13 +30,15 @@ from memfw.ports.context import (
     ITEM_LABEL_CHARS,
     ITEM_MAX_REFS,
     ITEM_TEXT_CHARS,
+    RECALL_SLOT_TIMEOUT_S,
+    TASK_SLOT_TIMEOUT_S,
     ContextItem,
     ContextPack,
     ContextSlot,
     ContextSlotProvider,
     SlotRequest,
 )
-from memfw.ports.types import PATH_REF_RE
+from memfw.ports.types import PATH_REF_RE, check_name
 
 from .core import (
     CORE_SLOT,
@@ -50,12 +53,74 @@ from .current import CURRENT_SLOT
 HANDOFF_SLOT = "handoff"
 TOPICS_SLOT = "topics"
 META_SLOT = "meta"
+TASK_SLOT = "task"
+RECALL_SLOT = "recall"
+#: Valid values for the ``phase`` argument when ``runtime.context.extended`` is on.
+CONTEXT_PHASES: Final[tuple[str, ...]] = ("start", "query", "closing")
+#: Phases that assemble slots (``closing`` assembles no slots).
+VALID_SLOT_PHASES: Final[frozenset[str]] = frozenset({"start", "query"})
 #: Every slot ``memory_context`` knows, in the order ``resources/list`` shows them.
 SLOT_NAMES: tuple[str, ...] = (CORE_SLOT, HANDOFF_SLOT, TOPICS_SLOT)
 DEFAULT_SLOTS: tuple[str, ...] = (CORE_SLOT,)
+
+
+@dataclass(frozen=True, slots=True)
+class OptionalSlotSpec:
+    """Registration entry for an opt-in context slot (ADR-engine-02).
+
+    ``phases`` is a non-empty subset of ``("start", "query")``; ``timeout_s``
+    is the default slot deadline in seconds; ``enabled`` takes ``RuntimeOptions``
+    and returns whether this slot exists for the vault.
+    """
+
+    name: str
+    phases: tuple[str, ...]
+    timeout_s: float
+    enabled: Callable[[Any], bool]
+
+    def __post_init__(self) -> None:
+        check_name(self.name, what="slot name")
+        phases = tuple(self.phases)
+        object.__setattr__(self, "phases", phases)
+        if not phases or any(phase not in VALID_SLOT_PHASES for phase in phases):
+            raise ValueError("phases must be a non-empty subset of ('start', 'query')")
+        if (
+            isinstance(self.timeout_s, bool)
+            or not isinstance(self.timeout_s, (int, float))
+            or self.timeout_s <= 0
+        ):
+            raise ValueError("timeout_s must be a positive number")
+        if not callable(self.enabled):
+            raise TypeError("enabled must be callable")
+
+
+#: Read-only registry of optional slots whose enum entry, phase check and timeout
+#: are derived automatically. Follow-up changes (e.g. ``add-session-working-graph``)
+#: register new optional slots here.
+OPTIONAL_SLOT_SPECS: Final[Mapping[str, OptionalSlotSpec]] = MappingProxyType(
+    {
+        TASK_SLOT: OptionalSlotSpec(
+            name=TASK_SLOT,
+            phases=("start",),
+            timeout_s=TASK_SLOT_TIMEOUT_S,
+            enabled=lambda opts: getattr(opts, "context_task", None) is not None,
+        ),
+        RECALL_SLOT: OptionalSlotSpec(
+            name=RECALL_SLOT,
+            phases=("query",),
+            timeout_s=RECALL_SLOT_TIMEOUT_S,
+            enabled=lambda opts: bool(
+                getattr(opts, "context_extended", False)
+                and getattr(opts, "context_recall", False)
+            ),
+        ),
+    }
+)
+
 #: Slots that exist only when explicitly opted in (U6: ``runtime.context.current``,
-#: W1: ``meta``). Off, they are unknown exactly as before: not accepted, not listed.
-OPTIONAL_SLOTS: tuple[str, ...] = (CURRENT_SLOT, META_SLOT)
+#: W1: ``meta``, ADR-engine-02: ``OPTIONAL_SLOT_SPECS``). Off, they are unknown
+#: exactly as before: not accepted, not listed.
+OPTIONAL_SLOTS: tuple[str, ...] = (CURRENT_SLOT, META_SLOT, *OPTIONAL_SLOT_SPECS.keys())
 
 #: Reason codes of a degraded slot.
 DEGRADED_TIMEOUT = "timeout"
@@ -386,6 +451,7 @@ def assemble_pack(
     timeouts: Mapping[str, float],
     default_timeout: float,
     inflight: SlotInflight | None = None,
+    slot_budgets: Mapping[str, int] | None = None,
 ) -> ContextPack:
     """One pack from ``providers``, in their order; a failing slot is degraded, not fatal."""
 
@@ -398,8 +464,16 @@ def assemble_pack(
     started = time.monotonic()
 
     def run(provider: ContextSlotProvider, finished: threading.Event) -> None:
+        slot_request = request
+        if slot_budgets is not None and provider.name in slot_budgets:
+            slot_request = SlotRequest(
+                limit_tokens=slot_budgets[provider.name],
+                policy=request.policy,
+                now=request.now,
+                query=request.query,
+            )
         try:
-            results[provider.name] = provider.build(request)
+            results[provider.name] = provider.build(slot_request)
         except Exception as exc:  # noqa: BLE001 - any failure degrades this slot only
             reason = degraded_reason(exc)
             # The class name only: a message can carry vault paths or content.
@@ -455,6 +529,7 @@ def assemble_pack(
 
 
 __all__ = [
+    "CONTEXT_PHASES",
     "DEFAULT_SLOTS",
     "DEGRADED_BUSY",
     "DEGRADED_ERROR",
@@ -468,12 +543,17 @@ __all__ = [
     "HANDOFF_SLOT",
     "META_SLOT",
     "OPTIONAL_SLOTS",
+    "OPTIONAL_SLOT_SPECS",
+    "RECALL_SLOT",
     "SLOT_NAMES",
+    "TASK_SLOT",
     "TOPICS_SLOT",
+    "VALID_SLOT_PHASES",
     "CoreSlotProvider",
     "HandoffSlotProvider",
     "MetaFeed",
     "MetaSlotProvider",
+    "OptionalSlotSpec",
     "SessionFeed",
     "SessionSummary",
     "SlotDegraded",

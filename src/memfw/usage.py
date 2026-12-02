@@ -34,16 +34,19 @@ this bounds the file.
 
 from __future__ import annotations
 
+import json
+import math
 import os
 import sqlite3
 import stat
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from contextlib import closing
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Final
 
 from memfw.core import local_data
+from memfw.ports.context import MAX_METERING_SLOT_IDS
 from memfw.ports.usage import UsageSignal
 
 SCHEMA_VERSION: Final = 1
@@ -61,7 +64,27 @@ _SCHEMA = (
     "CREATE INDEX IF NOT EXISTS used_memory ON used (memory_id)",
     # Added after schema 1 shipped; IF NOT EXISTS adds it to an existing file.
     "CREATE INDEX IF NOT EXISTS used_at ON used (at_epoch)",
+    # ADR-engine-02: v=2 context assembly metering (ids and numbers only, never text).
+    "CREATE TABLE IF NOT EXISTS context_assemblies ("
+    " at TEXT NOT NULL, at_epoch REAL NOT NULL, app TEXT NOT NULL,"
+    " session_ref TEXT NOT NULL, phase TEXT NOT NULL, pack_version TEXT NOT NULL,"
+    " slot TEXT NOT NULL, used_tokens_est INTEGER NOT NULL, overflow INTEGER NOT NULL,"
+    " degraded TEXT NOT NULL, budget_tokens INTEGER NOT NULL, item_ids_json TEXT NOT NULL,"
+    " cited_count INTEGER NOT NULL DEFAULT 0, suggestion_count INTEGER NOT NULL DEFAULT 0,"
+    " call_id TEXT NOT NULL DEFAULT '')",
+    "CREATE INDEX IF NOT EXISTS context_assemblies_at ON context_assemblies (at_epoch)",
+    "CREATE INDEX IF NOT EXISTS context_assemblies_session"
+    " ON context_assemblies (session_ref, app, at_epoch)",
+    # ADR-engine-02: non-memory item ids reported via memory_used (scoped by session & app).
+    "CREATE TABLE IF NOT EXISTS used_items ("
+    " item_id TEXT NOT NULL, session_ref TEXT NOT NULL, app TEXT NOT NULL, at TEXT NOT NULL,"
+    " at_epoch REAL NOT NULL)",
+    "CREATE INDEX IF NOT EXISTS used_items_item ON used_items (item_id)",
+    "CREATE INDEX IF NOT EXISTS used_items_at ON used_items (at_epoch)",
+    "CREATE INDEX IF NOT EXISTS used_items_session ON used_items (session_ref, app, at_epoch)",
 )
+
+_RETENTION_TABLES: Final[tuple[str, ...]] = ("used", "context_assemblies", "used_items")
 
 
 class UsageStoreError(OSError):
@@ -129,6 +152,25 @@ class SqliteUsageSink:
         self.max_rows = max_rows
         self.max_age_days = max_age_days
 
+    def _prune_locked(self, connection: sqlite3.Connection, cutoff: float) -> None:
+        """Apply age and row-count retention uniformly across all usage tables."""
+
+        for table in _RETENTION_TABLES:
+            connection.execute(f"DELETE FROM {table} WHERE at_epoch < ?", (cutoff,))
+            connection.execute(
+                f"DELETE FROM {table} WHERE rowid <="
+                f" (SELECT rowid FROM {table} ORDER BY rowid DESC LIMIT 1 OFFSET ?)",
+                (self.max_rows,),
+            )
+
+    def _init_schema(self, connection: sqlite3.Connection) -> None:
+        for statement in _SCHEMA:
+            connection.execute(statement)
+        connection.execute(
+            "INSERT OR IGNORE INTO meta (key, value) VALUES ('schema_version', ?)",
+            (str(SCHEMA_VERSION),),
+        )
+
     def record(self, signal: UsageSignal) -> None:
         if not isinstance(signal, UsageSignal):
             raise TypeError("record() takes a UsageSignal")
@@ -145,39 +187,364 @@ class SqliteUsageSink:
             with closing(sqlite3.connect(self.path, timeout=5.0)) as connection:
                 connection.execute("PRAGMA journal_mode = DELETE")
                 with connection:
-                    for statement in _SCHEMA:
-                        connection.execute(statement)
-                    connection.execute(
-                        "INSERT OR IGNORE INTO meta (key, value) VALUES ('schema_version', ?)",
-                        (str(SCHEMA_VERSION),),
-                    )
+                    self._init_schema(connection)
                     connection.executemany(
                         "INSERT INTO used (memory_id, session_ref, app, at, at_epoch)"
                         " VALUES (?, ?, ?, ?, ?)",
                         rows,
                     )
-                    # Retention: by age, then by count (oldest rows first).
-                    connection.execute("DELETE FROM used WHERE at_epoch < ?", (cutoff,))
-                    # The same rows as "keep the newest max_rows by rowid", without
-                    # a sort: walk back max_rows on the rowid b-tree, drop the rest.
-                    connection.execute(
-                        "DELETE FROM used WHERE rowid <="
-                        " (SELECT rowid FROM used ORDER BY rowid DESC LIMIT 1 OFFSET ?)",
-                        (self.max_rows,),
-                    )
+                    self._prune_locked(connection, cutoff)
         except sqlite3.Error as exc:
             raise UsageStoreError(f"usage projection not written: {exc}") from exc
         os.chmod(self.path, 0o600)
+
+    def record_context_assembly(
+        self,
+        *,
+        at: datetime,
+        app: str,
+        session_ref: str,
+        phase: str,
+        pack_version: str,
+        call_id: str,
+        slots: Sequence[tuple[str, int, int, str, int, Sequence[str]]],
+    ) -> None:
+        """Record one v=2 context assembly (one row per slot; ids and numbers only)."""
+
+        if not slots:
+            return
+        _private_dir(self.path.parent)
+        _private_file(self.path)
+        at_iso = at.isoformat()
+        epoch = at.timestamp()
+        cutoff = (at - timedelta(days=self.max_age_days)).timestamp()
+        rows = [
+            (
+                at_iso,
+                epoch,
+                app,
+                session_ref,
+                phase,
+                pack_version,
+                slot_name,
+                int(used_tokens_est),
+                int(overflow),
+                degraded,
+                int(budget_tokens),
+                json.dumps(list(item_ids)[:MAX_METERING_SLOT_IDS], ensure_ascii=True),
+                0,
+                0,
+                call_id,
+            )
+            for slot_name, used_tokens_est, overflow, degraded, budget_tokens, item_ids in slots
+        ]
+        try:
+            with closing(sqlite3.connect(self.path, timeout=5.0)) as connection:
+                connection.execute("PRAGMA journal_mode = DELETE")
+                with connection:
+                    self._init_schema(connection)
+                    connection.executemany(
+                        "INSERT INTO context_assemblies ("
+                        " at, at_epoch, app, session_ref, phase, pack_version, slot,"
+                        " used_tokens_est, overflow, degraded, budget_tokens, item_ids_json,"
+                        " cited_count, suggestion_count, call_id"
+                        ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                        rows,
+                    )
+                    self._prune_locked(connection, cutoff)
+        except sqlite3.Error as exc:
+            raise UsageStoreError(f"usage projection not written: {exc}") from exc
+        os.chmod(self.path, 0o600)
+
+    def record_context_closing(
+        self,
+        *,
+        at: datetime,
+        app: str,
+        session_ref: str,
+        call_id: str,
+        cited_count: int,
+        suggestion_count: int,
+    ) -> None:
+        """Record one ``phase="closing"`` call (single row with ``slot="closing"``)."""
+
+        _private_dir(self.path.parent)
+        _private_file(self.path)
+        at_iso = at.isoformat()
+        epoch = at.timestamp()
+        cutoff = (at - timedelta(days=self.max_age_days)).timestamp()
+        try:
+            with closing(sqlite3.connect(self.path, timeout=5.0)) as connection:
+                connection.execute("PRAGMA journal_mode = DELETE")
+                with connection:
+                    self._init_schema(connection)
+                    connection.execute(
+                        "INSERT INTO context_assemblies ("
+                        " at, at_epoch, app, session_ref, phase, pack_version, slot,"
+                        " used_tokens_est, overflow, degraded, budget_tokens, item_ids_json,"
+                        " cited_count, suggestion_count, call_id"
+                        ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                        (
+                            at_iso,
+                            epoch,
+                            app,
+                            session_ref,
+                            "closing",
+                            "",
+                            "closing",
+                            0,
+                            0,
+                            "",
+                            0,
+                            "[]",
+                            int(cited_count),
+                            int(suggestion_count),
+                            call_id,
+                        ),
+                    )
+                    self._prune_locked(connection, cutoff)
+        except sqlite3.Error as exc:
+            raise UsageStoreError(f"usage projection not written: {exc}") from exc
+        os.chmod(self.path, 0o600)
+
+    def record_used_items(
+        self,
+        item_ids: Sequence[str],
+        *,
+        session_ref: str,
+        app: str,
+        at: datetime,
+    ) -> None:
+        """Record non-memory item ids reported by ``memory_used``."""
+
+        if not item_ids:
+            return
+        _private_dir(self.path.parent)
+        _private_file(self.path)
+        at_iso = at.isoformat()
+        epoch = at.timestamp()
+        cutoff = (at - timedelta(days=self.max_age_days)).timestamp()
+        rows = [(item_id, session_ref, app, at_iso, epoch) for item_id in item_ids]
+        try:
+            with closing(sqlite3.connect(self.path, timeout=5.0)) as connection:
+                connection.execute("PRAGMA journal_mode = DELETE")
+                with connection:
+                    self._init_schema(connection)
+                    connection.executemany(
+                        "INSERT INTO used_items (item_id, session_ref, app, at, at_epoch)"
+                        " VALUES (?, ?, ?, ?, ?)",
+                        rows,
+                    )
+                    self._prune_locked(connection, cutoff)
+        except sqlite3.Error as exc:
+            raise UsageStoreError(f"usage projection not written: {exc}") from exc
+        os.chmod(self.path, 0o600)
+
+    def _read_optional(self, sql: str, parameters: Iterable[Any] = ()) -> list[tuple[Any, ...]]:
+        """Read-only query that returns ``[]`` when the store or table does not exist yet."""
+
+        if not self.path.is_file() or self.path.is_symlink():
+            return []
+        uri = f"{self.path.resolve().as_uri()}?mode=ro"
+        try:
+            with closing(sqlite3.connect(uri, uri=True)) as connection:
+                return connection.execute(sql, tuple(parameters)).fetchall()
+        except sqlite3.OperationalError as exc:
+            if "no such table" in str(exc).lower():
+                return []
+            raise UsageStoreError("unreadable usage projection") from None
+        except (sqlite3.Error, OSError):
+            raise UsageStoreError("unreadable usage projection") from None
+
+    def returned_item_ids(
+        self,
+        *,
+        session_ref: str,
+        app: str,
+        now: datetime | None = None,
+        limit: int | None = None,
+    ) -> tuple[str, ...]:
+        """Distinct item ids returned by ``memory_context`` for ``(session_ref, app)`` in window.
+
+        Ordered by first returned time (earliest ``at_epoch``, then ``rowid``).
+        """
+
+        if not session_ref:
+            return ()
+        moment = now if now is not None else datetime.now(UTC)
+        cutoff = (moment - timedelta(days=self.max_age_days)).timestamp()
+        rows = self._read_optional(
+            "SELECT item_ids_json FROM context_assemblies"
+            " WHERE session_ref = ? AND app = ? AND slot != 'closing' AND at_epoch >= ?"
+            " ORDER BY at_epoch ASC, rowid ASC",
+            (session_ref, app, cutoff),
+        )
+        seen: set[str] = set()
+        ordered: list[str] = []
+        for (raw_json,) in rows:
+            try:
+                items = json.loads(raw_json)
+            except (TypeError, ValueError):
+                continue
+            if not isinstance(items, list):
+                continue
+            for item in items:
+                if isinstance(item, str) and item and item not in seen:
+                    seen.add(item)
+                    ordered.append(item)
+                    if limit is not None and len(ordered) >= limit:
+                        return tuple(ordered)
+        return tuple(ordered)
+
+    def session_used_ids(
+        self,
+        *,
+        session_ref: str,
+        app: str,
+        now: datetime | None = None,
+    ) -> tuple[str, ...]:
+        """Distinct memory + item ids reported via ``memory_used`` for ``(session_ref, app)``."""
+
+        if not session_ref:
+            return ()
+        moment = now if now is not None else datetime.now(UTC)
+        cutoff = (moment - timedelta(days=self.max_age_days)).timestamp()
+        seen: set[str] = set()
+        ordered: list[str] = []
+        for table, column in (("used", "memory_id"), ("used_items", "item_id")):
+            rows = self._read_optional(
+                f"SELECT {column} FROM {table}"
+                " WHERE session_ref = ? AND app = ? AND at_epoch >= ?"
+                " ORDER BY at_epoch ASC, rowid ASC",
+                (session_ref, app, cutoff),
+            )
+            for (item_id,) in rows:
+                if isinstance(item_id, str) and item_id not in seen:
+                    seen.add(item_id)
+                    ordered.append(item_id)
+        return tuple(ordered)
+
+    def summarize_context_usage(
+        self, *, days: int = 7, now: datetime | None = None
+    ) -> dict[str, Any]:
+        """Read-only summary for ``memfw eval context-usage`` (never leaks ids/sessions/apps)."""
+
+        moment = now if now is not None else datetime.now(UTC)
+        cutoff = (moment - timedelta(days=days)).timestamp()
+        assembly_rows = self._read_optional(
+            "SELECT at, app, session_ref, phase, pack_version, slot, used_tokens_est,"
+            " item_ids_json, suggestion_count, call_id"
+            " FROM context_assemblies WHERE at_epoch >= ? ORDER BY rowid ASC",
+            (cutoff,),
+        )
+        used_mem_rows = self._read_optional(
+            "SELECT memory_id, session_ref, app FROM used WHERE at_epoch >= ?",
+            (cutoff,),
+        )
+        used_item_rows = self._read_optional(
+            "SELECT item_id, session_ref, app FROM used_items WHERE at_epoch >= ?",
+            (cutoff,),
+        )
+
+        phase_calls: dict[str, set[tuple[str, ...]]] = {}
+        slot_tokens: dict[str, list[int]] = {}
+        slot_capped: dict[str, int] = {}
+        returned_by_session: dict[tuple[str, str], set[str]] = {}
+        closing_calls = 0
+        closing_suggestions = 0
+
+        for (
+            at_iso,
+            app_name,
+            session_ref,
+            phase,
+            pack_version,
+            slot_name,
+            used_tokens_est,
+            raw_ids_json,
+            suggestion_count,
+            call_id,
+        ) in assembly_rows:
+            phase_key = str(phase) if phase else "none"
+            call_key = (
+                (str(call_id),)
+                if call_id
+                else (str(at_iso), str(session_ref), str(app_name), phase_key, str(pack_version))
+            )
+            phase_calls.setdefault(phase_key, set()).add(call_key)
+            if slot_name == "closing":
+                closing_calls += 1
+                closing_suggestions += int(suggestion_count or 0)
+                continue
+            slot_str = str(slot_name)
+            slot_tokens.setdefault(slot_str, []).append(int(used_tokens_est or 0))
+            try:
+                parsed_ids = json.loads(raw_ids_json)
+            except (TypeError, ValueError):
+                parsed_ids = []
+            if isinstance(parsed_ids, list):
+                if len(parsed_ids) >= MAX_METERING_SLOT_IDS:
+                    slot_capped[slot_str] = slot_capped.get(slot_str, 0) + 1
+                bucket = returned_by_session.setdefault((str(session_ref), str(app_name)), set())
+                for item_id in parsed_ids:
+                    if isinstance(item_id, str) and item_id:
+                        bucket.add(item_id)
+
+        reported_by_session: dict[tuple[str, str], set[str]] = {}
+        for item_id, session_ref, app_name in (*used_mem_rows, *used_item_rows):
+            if isinstance(item_id, str) and item_id and session_ref:
+                reported_by_session.setdefault((str(session_ref), str(app_name)), set()).add(
+                    item_id
+                )
+
+        returned_total = 0
+        reported_total = 0
+        for session_key, returned_set in returned_by_session.items():
+            returned_total += len(returned_set)
+            if session_key[0]:
+                reported_total += len(returned_set & reported_by_session.get(session_key, set()))
+
+        use_rate = round(reported_total / returned_total, 6) if returned_total else None
+
+        def _pct(values: Sequence[int], p: float) -> float | None:
+            if not values:
+                return None
+            ordered = sorted(values)
+            rank = max(1, math.ceil(p / 100.0 * len(ordered)))
+            return float(ordered[rank - 1])
+
+        slots_summary = {
+            name: {
+                "calls": len(samples),
+                "used_tokens_p50": _pct(samples, 50.0),
+                "used_tokens_p95": _pct(samples, 95.0),
+                "capped_id_lists": slot_capped.get(name, 0),
+            }
+            for name, samples in sorted(slot_tokens.items())
+        }
+        return {
+            "exists": True,
+            "days": days,
+            "calls_by_phase": {k: len(v) for k, v in sorted(phase_calls.items())},
+            "slots": slots_summary,
+            "returned_items": returned_total,
+            "reported_items": reported_total,
+            "use_rate": use_rate,
+            "closing": {
+                "calls": closing_calls,
+                "suggestions": closing_suggestions,
+            },
+        }
 
     def _read(self, sql: str, parameters: Iterable[Any] = ()) -> list[tuple[Any, ...]]:
         if not self.path.is_file() or self.path.is_symlink():
             return []
         uri = f"{self.path.resolve().as_uri()}?mode=ro"
-        with closing(sqlite3.connect(uri, uri=True)) as connection:
-            try:
+        try:
+            with closing(sqlite3.connect(uri, uri=True)) as connection:
                 return connection.execute(sql, tuple(parameters)).fetchall()
-            except sqlite3.DatabaseError as exc:
-                raise UsageStoreError(f"unreadable usage projection: {exc}") from exc
+        except (sqlite3.Error, OSError):
+            raise UsageStoreError("unreadable usage projection") from None
 
     def rows(self) -> list[dict[str, str]]:
         """Every row, in insertion order (a missing file has none)."""

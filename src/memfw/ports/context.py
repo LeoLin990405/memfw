@@ -27,11 +27,13 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import re
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Any, Protocol, runtime_checkable
+from types import MappingProxyType
+from typing import Any, Final, Protocol, runtime_checkable
 
 from .types import CAUSAL_VALUES, EPISTEMIC_VALUES, MEMORY_ID_RE, PATH_REF_RE, check_name
 
@@ -41,6 +43,21 @@ CONTENT_HASH_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 PACK_VERSION_RE = re.compile(r"^[0-9a-f]{64}$")
 #: Bumped when the canonical encoding below changes.
 PACK_ENCODING = "memfw-context-pack/1"
+
+#: Centralized initial bounds/timeouts for ``extend-memory-context`` (ADR-engine-02),
+#: awaiting calibration by evaluation and metering.
+TASK_SLOT_TIMEOUT_S: Final[float] = 3.0
+RECALL_SLOT_TIMEOUT_S: Final[float] = 5.0
+DEFAULT_TASK_MAX_ITEMS: Final[int] = 5
+MAX_QUERY_CHARS: Final[int] = 512
+MIN_SLOT_BUDGET_TOKENS: Final[int] = 1
+MAX_SLOT_BUDGET_TOKENS: Final[int] = 100_000
+MAX_CLOSING_CITED_IDS: Final[int] = 100
+MAX_METERING_SLOT_IDS: Final[int] = 200
+
+#: Valid scalar value types inside ``ContextItem.attrs``.
+AttrValue = str | int | float | bool | None
+_EMPTY_ATTRS: Final[Mapping[str, AttrValue]] = MappingProxyType({})
 
 
 @dataclass(frozen=True, slots=True)
@@ -101,27 +118,63 @@ ITEM_TEXT_CHARS = 1000
 ITEM_MAX_REFS = 20
 
 
-def item_content_hash(
-    kind: str, item_id: str, label: str, text: str, count: int | None, refs: Sequence[str]
-) -> str:
-    """``sha256:<hex>`` over an item's content (canonical JSON). Only the hash is versioned."""
+def _validate_attrs(raw: object) -> Mapping[str, AttrValue]:
+    """Validate and freeze ``ContextItem.attrs`` into a read-only mapping."""
 
-    document = [kind, item_id, label, text, count, list(refs)]
+    if raw is None:
+        return _EMPTY_ATTRS
+    if not isinstance(raw, Mapping):
+        raise ValueError("item attrs must be a mapping")
+    if not raw:
+        return _EMPTY_ATTRS
+    cleaned: dict[str, AttrValue] = {}
+    for key, value in raw.items():
+        if type(key) is not str:
+            raise ValueError("item attrs keys must be strings")
+        if value is None or type(value) in (str, bool, int):
+            cleaned[key] = value
+        elif type(value) is float:
+            if not math.isfinite(value):
+                raise ValueError("item attrs float values must be finite")
+            cleaned[key] = value
+        else:
+            raise ValueError("item attrs values must be str, int, float, bool or None")
+    return MappingProxyType(cleaned)
+
+
+def item_content_hash(
+    kind: str,
+    item_id: str,
+    label: str,
+    text: str,
+    count: int | None,
+    refs: Sequence[str],
+    attrs: Mapping[str, AttrValue] | None = None,
+) -> str:
+    """``sha256:<hex>`` over an item's content (canonical JSON). Only the hash is versioned.
+
+    When ``attrs`` is empty or omitted, the hashed document is identical to 0.8.0.
+    """
+
+    document: list[Any] = [kind, item_id, label, text, count, list(refs)]
+    if attrs:
+        checked = _validate_attrs(attrs)
+        document.append(dict(sorted(checked.items())))
     data = json.dumps(document, ensure_ascii=True, separators=(",", ":")).encode("ascii")
     return "sha256:" + hashlib.sha256(data).hexdigest()
 
 
 @dataclass(frozen=True, slots=True)
 class ContextItem:
-    """One non-memory entry of a slot: a handoff summary or a topic.
+    """One non-memory entry of a slot: a handoff summary, topic, task or recall card.
 
     ``id`` is a stable reference (``conversation:<app>/<session_id>``, a
-    concept oid such as ``concept:service-port``); ``label`` and ``text`` are
-    short (``text`` is empty for a topic); ``count`` is what the item counts
-    (turns of a session, visible memories of a topic) or ``None``; ``refs``
-    point to where the full content is (turn refs for ``conversations_get``).
-    ``content_hash`` must be ``item_content_hash`` of the other fields, so a
-    changed label, text, count or ref changes ``pack_version``. Build one with
+    concept oid such as ``concept:service-port``, ``task:<id>``, or a memory/ref);
+    ``label`` and ``text`` are short (``text`` is empty for a topic); ``count``
+    is what the item counts (turns of a session, visible memories of a topic)
+    or ``None``; ``refs`` point to where the full content is. Optional ``attrs``
+    carries scalar metadata for new slots; when empty, ``as_dict()`` omits it
+    and ``content_hash`` matches 0.8.0 byte for byte. Build one with
     ``ContextItem.build``.
     """
 
@@ -132,10 +185,13 @@ class ContextItem:
     count: int | None
     refs: tuple[str, ...]
     content_hash: str
+    attrs: Mapping[str, AttrValue] = _EMPTY_ATTRS
 
     def __post_init__(self) -> None:
         check_name(self.kind, what="item kind")
         object.__setattr__(self, "refs", tuple(self.refs))
+        checked_attrs = _validate_attrs(self.attrs)
+        object.__setattr__(self, "attrs", checked_attrs)
         if type(self.id) is not str or not PATH_REF_RE.fullmatch(self.id):
             raise ValueError("item id must be a reference (no whitespace or quotes)")
         if not isinstance(self.label, str) or len(self.label) > ITEM_LABEL_CHARS:
@@ -149,10 +205,24 @@ class ContextItem:
         ):
             raise ValueError(f"item refs must be at most {ITEM_MAX_REFS} references")
         expected = item_content_hash(
-            self.kind, self.id, self.label, self.text, self.count, self.refs
+            self.kind, self.id, self.label, self.text, self.count, self.refs, checked_attrs
         )
         if self.content_hash != expected:
             raise ValueError("item content_hash does not match the item")
+
+    def __hash__(self) -> int:
+        return hash(
+            (
+                self.kind,
+                self.id,
+                self.label,
+                self.text,
+                self.count,
+                self.refs,
+                self.content_hash,
+                tuple(sorted(self.attrs.items())),
+            )
+        )
 
     @classmethod
     def build(
@@ -164,13 +234,15 @@ class ContextItem:
         text: str = "",
         count: int | None = None,
         refs: Sequence[str] = (),
+        attrs: Mapping[str, AttrValue] | None = None,
     ) -> ContextItem:
         refs = tuple(refs)
-        digest = item_content_hash(kind, item_id, label, text, count, refs)
-        return cls(kind, item_id, label, text, count, refs, digest)
+        checked_attrs = _validate_attrs(attrs)
+        digest = item_content_hash(kind, item_id, label, text, count, refs, checked_attrs)
+        return cls(kind, item_id, label, text, count, refs, digest, checked_attrs)
 
     def as_dict(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "kind": self.kind,
             "id": self.id,
             "label": self.label,
@@ -179,6 +251,9 @@ class ContextItem:
             "refs": list(self.refs),
             "content_hash": self.content_hash,
         }
+        if self.attrs:
+            out["attrs"] = dict(self.attrs)
+        return out
 
 
 #: What a slot can carry: memories (``core``) or items (``handoff``, ``topics``).
@@ -379,6 +454,7 @@ class SlotRequest:
     limit_tokens: int
     policy: str
     now: datetime
+    query: str | None = None
 
     def __post_init__(self) -> None:
         if type(self.limit_tokens) is not int:
@@ -386,6 +462,8 @@ class SlotRequest:
         check_name(self.policy, what="policy")
         if not isinstance(self.now, datetime) or self.now.tzinfo is None:
             raise ValueError("now must include a timezone")
+        if self.query is not None and type(self.query) is not str:
+            raise ValueError("query must be a string or None")
 
 
 @runtime_checkable
@@ -408,10 +486,19 @@ class ContextSlotProvider(Protocol):
 
 __all__ = [
     "CONTENT_HASH_RE",
+    "DEFAULT_TASK_MAX_ITEMS",
     "ITEM_LABEL_CHARS",
     "ITEM_MAX_REFS",
     "ITEM_TEXT_CHARS",
+    "MAX_CLOSING_CITED_IDS",
+    "MAX_METERING_SLOT_IDS",
+    "MAX_QUERY_CHARS",
+    "MAX_SLOT_BUDGET_TOKENS",
+    "MIN_SLOT_BUDGET_TOKENS",
     "PACK_ENCODING",
+    "RECALL_SLOT_TIMEOUT_S",
+    "TASK_SLOT_TIMEOUT_S",
+    "AttrValue",
     "ContextEntry",
     "ContextItem",
     "ContextPack",
