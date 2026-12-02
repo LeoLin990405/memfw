@@ -40,6 +40,8 @@ mapping), so the call fails instead of silently running without it.
 
 from __future__ import annotations
 
+import math
+import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -59,6 +61,12 @@ from .recall_adapters import RecallAdapterError
 _NOTES_KEYS: Final = frozenset({"root", "index", "legacy_privacy", "tenant"})
 _FUSION_KEYS: Final = frozenset({"mode", "memory_reserved_slots", "primary_providers"})
 _MAX_PATH = 4096
+#: Same numbers as ``TWO_STAGE_PROVIDER_TIMEOUT`` / ``TWO_STAGE_TOTAL_TIMEOUT``.
+_DEFAULT_PROVIDER_TIMEOUT = 3.0
+_DEFAULT_TOTAL_TIMEOUT = 4.0
+_ADAPTER_MODES: Final = frozenset({"off", "shadow", "on"})
+_SOURCE_NAME = re.compile(r"^[A-Za-z0-9_.:-]{1,64}$")
+_MEMORY_PROVIDERS: Final = frozenset({"fts", "hybrid"})
 
 
 @dataclass(frozen=True, slots=True)
@@ -79,6 +87,97 @@ class RecallWiring:
     notes: NotesWiring | None = None
     fusion: FusionConfig | None = None
     fts_term_fallback: FtsTermFallback | None = None
+    #: Defaults match the hardcoded two-stage waits. Flags stay false until
+    #: ``vault.yaml`` sets the key, so an absent ``runtime.recall`` is unchanged.
+    provider_timeout_seconds: float = _DEFAULT_PROVIDER_TIMEOUT
+    total_timeout_seconds: float = _DEFAULT_TOTAL_TIMEOUT
+    source_timeouts: tuple[tuple[str, float], ...] = ()
+    max_inflight: int = 1
+    adapter_mode: str = "off"
+    shadow_log: Path | None = None
+    provider_timeout_set: bool = False
+    total_timeout_set: bool = False
+    max_inflight_set: bool = False
+
+    def timeout_for(self, name: str, default: float) -> float:
+        """Per-source wait, else ``memory`` for the built-in providers, else ``default``."""
+
+        table = dict(self.source_timeouts)
+        if name in table:
+            return table[name]
+        if name in _MEMORY_PROVIDERS and "memory" in table:
+            return table["memory"]
+        return default
+
+
+def _finite_positive(value: Any, code: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise RecallAdapterError(code)
+    number = float(value)
+    if not math.isfinite(number) or number <= 0:
+        raise RecallAdapterError(code)
+    return number
+
+
+def _source_timeouts(raw: Any) -> tuple[tuple[str, float], ...]:
+    if not isinstance(raw, Mapping):
+        raise RecallAdapterError("bad_source_timeouts")
+    items: list[tuple[str, float]] = []
+    for key, value in raw.items():
+        if not isinstance(key, str) or _SOURCE_NAME.fullmatch(key) is None:
+            raise RecallAdapterError("bad_source_timeouts")
+        items.append((key, _finite_positive(value, "bad_source_timeouts")))
+    return tuple(items)
+
+
+def _shadow_log(raw: Any, root: Path) -> Path:
+    if not isinstance(raw, str) or not raw.strip() or "\x00" in raw or len(raw) > _MAX_PATH:
+        raise RecallAdapterError("bad_shadow_log")
+    path = Path(raw.strip()).expanduser()
+    if not path.is_absolute():
+        raise RecallAdapterError("bad_shadow_log")
+    try:
+        if path.is_symlink():
+            raise RecallAdapterError("bad_shadow_log")
+        resolved = path.resolve()
+        vault = Path(root).expanduser().resolve()
+    except OSError:
+        raise RecallAdapterError("bad_shadow_log") from None
+    if resolved == vault or vault in resolved.parents:
+        raise RecallAdapterError("bad_shadow_log")
+    return path
+
+
+def _optional_limits(recall: Mapping[str, Any], root: Path) -> dict[str, Any]:
+    """Keys absent stay at the baseline defaults. Bad values fail closed."""
+
+    out: dict[str, Any] = {}
+    if "provider_timeout_seconds" in recall:
+        out["provider_timeout_seconds"] = _finite_positive(
+            recall["provider_timeout_seconds"], "bad_provider_timeout"
+        )
+        out["provider_timeout_set"] = True
+    if "total_timeout_seconds" in recall:
+        out["total_timeout_seconds"] = _finite_positive(
+            recall["total_timeout_seconds"], "bad_total_timeout"
+        )
+        out["total_timeout_set"] = True
+    if "source_timeouts" in recall:
+        out["source_timeouts"] = _source_timeouts(recall["source_timeouts"])
+    if "max_inflight" in recall:
+        raw = recall["max_inflight"]
+        if isinstance(raw, bool) or not isinstance(raw, int) or raw <= 0:
+            raise RecallAdapterError("bad_max_inflight")
+        out["max_inflight"] = raw
+        out["max_inflight_set"] = True
+    if "adapter_mode" in recall:
+        mode = recall["adapter_mode"]
+        if not isinstance(mode, str) or mode not in _ADAPTER_MODES:
+            raise RecallAdapterError("bad_adapter_mode")
+        out["adapter_mode"] = mode
+    if "shadow_log" in recall and recall["shadow_log"] is not None:
+        out["shadow_log"] = _shadow_log(recall["shadow_log"], root)
+    return out
 
 
 def _path(value: Any, root: Path, code: str) -> Path:
@@ -185,6 +284,7 @@ def parse_wiring(config: Mapping[str, Any], *, root: Path) -> RecallWiring:
         notes=_notes(recall.get("notes"), root),
         fusion=_fusion(recall.get("fusion")),
         fts_term_fallback=term_fallback,
+        **_optional_limits(recall, root),
     )
 
 

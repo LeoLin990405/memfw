@@ -328,6 +328,7 @@ class Coordinator:
         metrics_sink: Callable[[RecallMetrics], None] | None = None,
         inflight: InflightRegistry | None = None,
         admission: Callable[[MemoryMeta | None, FilterPolicy, datetime], Verdict] | None = None,
+        fanout_limit: int | None = None,
     ) -> None:
         names: list[str] = []
         for provider in providers:
@@ -341,6 +342,10 @@ class Coordinator:
             raise ValueError("total_timeout must be positive")
         if fusion is not None and not isinstance(fusion, FusionConfig):
             raise ValueError("fusion must be a FusionConfig")
+        if fanout_limit is not None and (
+            isinstance(fanout_limit, bool) or not isinstance(fanout_limit, int) or fanout_limit < 1
+        ):
+            raise ValueError("fanout_limit must be a positive integer")
         self.providers: dict[str, RecallProvider] = {p.name: p for p in providers}
         self.order: tuple[str, ...] = tuple(names)
         self.resolvers = dict(resolvers)
@@ -356,6 +361,7 @@ class Coordinator:
         self.timer = timer
         self.metrics_sink = metrics_sink
         self.admission = admission
+        self.fanout_limit = fanout_limit
         self.last_metrics: RecallMetrics | None = None
         registry = inflight if inflight is not None else InflightRegistry()
         self._lock = registry.lock
@@ -688,47 +694,54 @@ class Coordinator:
         deadline: float,
     ) -> dict[str, _Outcome]:
         outcomes: dict[str, _Outcome] = {}
-        running: list[tuple[str, _Slot, float, float, int]] = []
-        for name in names:
-            provider = self.providers[name]
-            config = self.config(name)
-            began = self.timer()
-            fetch = min(limit * config.overfetch, config.budget.max_candidates)
-            slot = self._spawn(
-                f"provider:{name}",
-                config.max_inflight,
-                _provider_call(provider, query, fetch, config.budget, policy),
-            )
-            if slot is None:
-                outcomes[name] = _Outcome(ProviderReport(name, "busy", "busy"), [])
-                continue
-            running.append((name, slot, began, began + config.budget.timeout_seconds, fetch))
-        for name, slot, began, own_deadline, fetch in running:
-            wait = min(own_deadline, deadline) - self.timer()
-            if not slot.done.wait(timeout=max(0.0, wait)):
-                outcomes[name] = _Outcome(
-                    ProviderReport(name, "timeout", "timeout", self._ms(began)), []
+        ordered = list(names)
+        if self.fanout_limit is None:
+            waves: list[list[str]] = [ordered]
+        else:
+            size = self.fanout_limit
+            waves = [ordered[index : index + size] for index in range(0, len(ordered), size)]
+        for wave in waves:
+            running: list[tuple[str, _Slot, float, float, int]] = []
+            for name in wave:
+                provider = self.providers[name]
+                config = self.config(name)
+                began = self.timer()
+                fetch = min(limit * config.overfetch, config.budget.max_candidates)
+                slot = self._spawn(
+                    f"provider:{name}",
+                    config.max_inflight,
+                    _provider_call(provider, query, fetch, config.budget, policy),
                 )
-                continue
-            latency = max(0.0, slot.finished_at - began) * 1000.0
-            if slot.error is not None:
-                if isinstance(slot.error, ProviderUnavailable):
-                    fallback_code = (
-                        "embedder_mismatch"
-                        if str(slot.error) == "embedder_mismatch"
-                        else "unavailable"
+                if slot is None:
+                    outcomes[name] = _Outcome(ProviderReport(name, "busy", "busy"), [])
+                    continue
+                running.append((name, slot, began, began + config.budget.timeout_seconds, fetch))
+            for name, slot, began, own_deadline, fetch in running:
+                wait = min(own_deadline, deadline) - self.timer()
+                if not slot.done.wait(timeout=max(0.0, wait)):
+                    outcomes[name] = _Outcome(
+                        ProviderReport(name, "timeout", "timeout", self._ms(began)), []
                     )
-                    reason = _code(getattr(slot.error, "code", None), fallback_code)
-                    report = ProviderReport(name, "unavailable", reason, latency)
-                else:
-                    report = ProviderReport(name, "error", "exception", latency)
-                outcomes[name] = _Outcome(report, [])
-                continue
-            if isinstance(slot.value, _Unavailable):
-                report = ProviderReport(name, "unavailable", slot.value.reason, latency)
-                outcomes[name] = _Outcome(report, [])
-                continue
-            outcomes[name] = self._validated(name, slot.value, latency, fetch)
+                    continue
+                latency = max(0.0, slot.finished_at - began) * 1000.0
+                if slot.error is not None:
+                    if isinstance(slot.error, ProviderUnavailable):
+                        fallback_code = (
+                            "embedder_mismatch"
+                            if str(slot.error) == "embedder_mismatch"
+                            else "unavailable"
+                        )
+                        reason = _code(getattr(slot.error, "code", None), fallback_code)
+                        report = ProviderReport(name, "unavailable", reason, latency)
+                    else:
+                        report = ProviderReport(name, "error", "exception", latency)
+                    outcomes[name] = _Outcome(report, [])
+                    continue
+                if isinstance(slot.value, _Unavailable):
+                    report = ProviderReport(name, "unavailable", slot.value.reason, latency)
+                    outcomes[name] = _Outcome(report, [])
+                    continue
+                outcomes[name] = self._validated(name, slot.value, latency, fetch)
         return outcomes
 
     def _validated(self, name: str, value: object, latency: float, fetch: int) -> _Outcome:

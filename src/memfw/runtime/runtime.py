@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import hashlib
 import os
 import sqlite3
 import threading
+import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -846,6 +848,21 @@ class Runtime:
 
         return staged_dreams(repository, tenant=self.tenant)
 
+    def _resolved_recall_limits(
+        self, repository: Repository
+    ) -> tuple[float, float, dict[str, float], int, int | None, RecallWiring]:
+        """Vault overrides when set; otherwise this Runtime's baseline waits."""
+
+        wiring = self.recall_wiring(repository)
+        if wiring.provider_timeout_set:
+            provider = wiring.provider_timeout_seconds
+        else:
+            provider = self.provider_timeout
+        total = wiring.total_timeout_seconds if wiring.total_timeout_set else self.total_timeout
+        cap = wiring.max_inflight if wiring.max_inflight_set else 1
+        fanout = wiring.max_inflight if wiring.max_inflight_set else None
+        return provider, total, dict(wiring.source_timeouts), cap, fanout, wiring
+
     def _two_stage_providers(
         self,
         root: Path,
@@ -856,6 +873,9 @@ class Runtime:
         observe: Callable[[str], Any],
         change_event_mode: str = "exclude",
         term_fallback: str | None = None,
+        provider_timeout: float | None = None,
+        source_timeouts: dict[str, float] | None = None,
+        max_inflight: int = 1,
     ) -> tuple[list[Any], dict[str, Any]]:
         """The ``two_stage`` providers and their configs for one call.
 
@@ -870,7 +890,17 @@ class Runtime:
         from .search import _supports_kwarg
 
         allowed = tuple(self.allowed_sources)
-        budget = RecallBudget(timeout_seconds=self.provider_timeout)
+        base_timeout = self.provider_timeout if provider_timeout is None else provider_timeout
+        table = source_timeouts or {}
+
+        def timeout_of(name: str) -> float:
+            if name in table:
+                return table[name]
+            if name in {"fts", "hybrid"} and "memory" in table:
+                return table["memory"]
+            return base_timeout
+
+        budget = RecallBudget(timeout_seconds=timeout_of("fts"))
         fts_kwargs: dict[str, Any] = {}
         fts_scope = scope
         if _supports_kwarg(FtsProvider, "change_event_mode"):
@@ -897,7 +927,9 @@ class Runtime:
                 **fts_kwargs,
             )
         ]
-        configs: dict[str, Any] = {"fts": ProviderConfig(budget=budget)}
+        configs: dict[str, Any] = {
+            "fts": ProviderConfig(budget=budget, max_inflight=max_inflight)
+        }
         if self.embedder:
             hybrid_kwargs: dict[str, Any] = {}
             if _supports_kwarg(HybridProvider, "change_event_mode"):
@@ -921,7 +953,10 @@ class Runtime:
                     **hybrid_kwargs,
                 )
             )
-            configs["hybrid"] = ProviderConfig(budget=budget)
+            configs["hybrid"] = ProviderConfig(
+                budget=RecallBudget(timeout_seconds=timeout_of("hybrid")),
+                max_inflight=max_inflight,
+            )
         return providers, configs
 
     def recall_adapters(
@@ -1144,6 +1179,10 @@ class Runtime:
         from .search import _supports_kwarg
 
         resolved_term_fallback = self.fts_term_fallback(repository)
+        provider_timeout, total_timeout, source_timeouts, inflight_cap, fanout_limit, wiring = (
+            self._resolved_recall_limits(repository)
+        )
+        started = time.monotonic()
         provider_kwargs: dict[str, Any] = {}
         if _supports_kwarg(self._two_stage_providers, "change_event_mode"):
             provider_kwargs["change_event_mode"] = change_event_mode
@@ -1157,6 +1196,9 @@ class Runtime:
             include_history=include_history,
             scope=scope,
             observe=observe,
+            provider_timeout=provider_timeout,
+            source_timeouts=source_timeouts,
+            max_inflight=inflight_cap,
             **provider_kwargs,
         )
         adapters = self.recall_adapters(
@@ -1171,9 +1213,14 @@ class Runtime:
                 if name in configs or any(getattr(p, "name", None) == name for p in providers):
                     raise RecallAdapterError("duplicate_name")
                 providers.append(adapter.provider)
-                timeout = adapter.timeout_seconds or self.provider_timeout
+                if name in source_timeouts:
+                    timeout = source_timeouts[name]
+                else:
+                    timeout = adapter.timeout_seconds or provider_timeout
                 configs[name] = ProviderConfig(
-                    weight=adapter.weight, budget=RecallBudget(timeout_seconds=timeout)
+                    weight=adapter.weight,
+                    budget=RecallBudget(timeout_seconds=timeout),
+                    max_inflight=inflight_cap,
                 )
         filter_policy = self._filter_policy(
             policy_name,
@@ -1190,7 +1237,6 @@ class Runtime:
                 name: replace(cfg, overfetch=max(cfg.overfetch, event_overfetch))
                 for name, cfg in configs.items()
             }
-        wiring = self.recall_wiring(repository)
         # One meta-index snapshot judges the whole call (resolve and labels).
         lifecycle = self.configured_lifecycle(repository)
         import os
@@ -1226,7 +1272,8 @@ class Runtime:
             ),
             configs=configs,
             inflight=self.recall_inflight,
-            total_timeout=self.total_timeout,
+            total_timeout=total_timeout,
+            fanout_limit=fanout_limit,
             fusion=wiring.fusion,
             # One instant for the whole call: the coordinator's filter and the
             # open-question labels judge validity at the same ``now``.
@@ -1281,15 +1328,92 @@ class Runtime:
             keep=self._question_keep(),
             lifecycle=lifecycle,
         )
+        if wiring.adapter_mode == "shadow":
+            from dataclasses import replace
+
+            primary = {"fts", "hybrid"}
+            kept = tuple(
+                hit for hit in result.hits if any(name in primary for name in hit.providers)
+            )
+            if len(kept) != len(result.hits):
+                result = replace(
+                    result,
+                    hits=kept,
+                    metrics=replace(result.metrics, returned=len(kept)),
+                )
         errors: tuple[str, ...] = ()
         if self.record_access():
             # The rows are cleared later (``_cleared_rows``); a hit the
             # clearance withholds must not feed access or tier signals either.
             keep = self._access_keep(change_event_mode)
             errors = _touch_returned(repository, [hit.memory_id for hit in result.hits], keep)
+        if wiring.shadow_log is not None and wiring.adapter_mode in {"shadow", "on"}:
+            errors = self._append_recall_shadow(
+                wiring,
+                repository,
+                query,
+                source,
+                result,
+                started,
+                errors,
+            )
         answered = set(result.labels.providers)
         seen = {name: captured[name] for name in list(captured) if name in answered}
         return RecallOutcome(result=result, observed=seen, errors=errors)
+
+    def _append_recall_shadow(
+        self,
+        wiring: RecallWiring,
+        repository: Repository,
+        query: str,
+        source: str,
+        result: Any,
+        started: float,
+        errors: tuple[str, ...],
+    ) -> tuple[str, ...]:
+        """Best-effort zero-body line. A write failure does not drop hits."""
+
+        from .recall_shadow import append_recall_shadow
+
+        if source == "" or (
+            source.isascii()
+            and len(source) <= 64
+            and all(ch.isalnum() or ch in "_-" for ch in source)
+        ):
+            safe_source = source
+        else:
+            safe_source = ""
+        reason = ""
+        degraded = bool(result.labels.degraded)
+        if degraded:
+            raw_reason = next(iter(result.labels.degraded.values()), "")
+            if isinstance(raw_reason, str) and raw_reason.isascii() and all(
+                ch.isalnum() or ch in "_-" for ch in raw_reason
+            ):
+                reason = raw_reason[:64]
+        ids = tuple(
+            hit.memory_id
+            for hit in result.hits
+            if isinstance(hit.memory_id, str)
+            and hit.memory_id.isascii()
+            and all(ch.isalnum() or ch in "_.:-" for ch in hit.memory_id)
+        )
+        try:
+            append_recall_shadow(
+                wiring.shadow_log,  # type: ignore[arg-type]
+                vault=repository.root,
+                query_sha256=hashlib.sha256(query.encode("utf-8")).hexdigest(),
+                mode=wiring.adapter_mode,
+                adapter="",
+                source=safe_source,
+                ids=ids,
+                elapsed_ms=(time.monotonic() - started) * 1000.0,
+                degraded=degraded,
+                reason=reason,
+            )
+        except (OSError, RecallAdapterError, ValueError):
+            return (*errors, "shadow_log_failed")
+        return errors
 
     def build_recall_kernel(
         self,
@@ -1315,6 +1439,9 @@ class Runtime:
         from .search import _supports_kwarg
 
         resolved_term_fallback = self.fts_term_fallback(repository)
+        provider_timeout, _total, source_timeouts, inflight_cap, _fanout, wiring = (
+            self._resolved_recall_limits(repository)
+        )
         providers: list[Any]
         configs: dict[str, Any]
         if include_builtin:
@@ -1327,6 +1454,9 @@ class Runtime:
                 include_history=include_history,
                 scope=scope,
                 observe=lambda _name: None,
+                provider_timeout=provider_timeout,
+                source_timeouts=source_timeouts,
+                max_inflight=inflight_cap,
                 **provider_kwargs,
             )
         else:
@@ -1340,12 +1470,15 @@ class Runtime:
             if name in configs or any(getattr(p, "name", None) == name for p in providers):
                 raise RecallAdapterError("duplicate_name")
             providers.append(adapter.provider)
-            timeout = adapter.timeout_seconds or self.provider_timeout
+            if name in source_timeouts:
+                timeout = source_timeouts[name]
+            else:
+                timeout = adapter.timeout_seconds or provider_timeout
             configs[name] = ProviderConfig(
-                weight=adapter.weight, budget=RecallBudget(timeout_seconds=timeout)
+                weight=adapter.weight,
+                budget=RecallBudget(timeout_seconds=timeout),
+                max_inflight=inflight_cap,
             )
-
-        wiring = self.recall_wiring(repository)
         lifecycle = self.configured_lifecycle(repository)
         resolvers = default_resolvers(
             root,
