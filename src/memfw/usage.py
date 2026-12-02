@@ -76,6 +76,7 @@ _CONTEXT_SCHEMA = (
     " cited_count INTEGER NOT NULL DEFAULT 0, suggestion_count INTEGER NOT NULL DEFAULT 0,"
     " call_id TEXT NOT NULL DEFAULT '')",
     "CREATE INDEX IF NOT EXISTS context_assemblies_at ON context_assemblies (at_epoch)",
+    "CREATE INDEX IF NOT EXISTS context_assemblies_at_text ON context_assemblies (at)",
     "CREATE INDEX IF NOT EXISTS context_assemblies_session"
     " ON context_assemblies (session_ref, app, at_epoch)",
     # ADR-engine-02: non-memory item ids reported via memory_used (scoped by session & app).
@@ -84,10 +85,46 @@ _CONTEXT_SCHEMA = (
     " at_epoch REAL NOT NULL)",
     "CREATE INDEX IF NOT EXISTS used_items_item ON used_items (item_id)",
     "CREATE INDEX IF NOT EXISTS used_items_at ON used_items (at_epoch)",
+    "CREATE INDEX IF NOT EXISTS used_items_at_text ON used_items (at)",
     "CREATE INDEX IF NOT EXISTS used_items_session ON used_items (session_ref, app, at_epoch)",
 )
 
+_CONTEXT_AT_TEXT_INDEXES: Final[dict[str, str]] = {
+    "context_assemblies": (
+        "CREATE INDEX IF NOT EXISTS context_assemblies_at_text ON context_assemblies (at)"
+    ),
+    "used_items": "CREATE INDEX IF NOT EXISTS used_items_at_text ON used_items (at)",
+}
+
 _RETENTION_TABLES: Final[tuple[str, ...]] = ("used", "context_assemblies", "used_items")
+
+
+def _require_utc(moment: datetime, *, name: str = "at") -> datetime:
+    """Validate ``moment`` is a timezone-aware datetime and normalize it to UTC."""
+
+    if not isinstance(moment, datetime):
+        raise TypeError(f"{name} must be a datetime")
+    if moment.tzinfo is None or moment.utcoffset() is None:
+        raise ValueError(f"{name} must be timezone-aware")
+    return moment.astimezone(UTC)
+
+
+def _cutoff_bounds(at: datetime, max_age_days: int) -> tuple[float, str, str]:
+    """Return ``(cutoff_epoch, cutoff_utc_iso, cutoff_bound_iso)`` for age retention.
+
+    ``cutoff_bound_iso`` adds a 24-hour upper slack so an indexed range scan on
+    ``at < ?`` covers every valid ISO-8601 timezone offset (``-12:00`` ..
+    ``+14:00``), ``Z``, space-separated UTC timestamps, and date-only strings
+    before ``julianday(at) < julianday(cutoff_utc_iso)`` filters exact age.
+    """
+
+    at_utc = _require_utc(at)
+    cutoff_utc = at_utc - timedelta(days=max_age_days)
+    return (
+        cutoff_utc.timestamp(),
+        cutoff_utc.isoformat(),
+        (cutoff_utc + timedelta(hours=24)).isoformat(),
+    )
 
 
 class UsageStoreError(OSError):
@@ -155,19 +192,37 @@ class SqliteUsageSink:
         self.max_rows = max_rows
         self.max_age_days = max_age_days
 
-    def _prune_table(self, connection: sqlite3.Connection, table: str, cutoff: float) -> None:
-        connection.execute(f"DELETE FROM {table} WHERE at_epoch < ?", (cutoff,))
+    def _prune_table(
+        self,
+        connection: sqlite3.Connection,
+        table: str,
+        cutoff_epoch: float,
+        cutoff_utc_iso: str,
+        cutoff_bound_iso: str,
+    ) -> None:
+        connection.execute(f"DELETE FROM {table} WHERE at_epoch < ?", (cutoff_epoch,))
+        if table != "used":
+            connection.execute(
+                f"DELETE FROM {table} WHERE at < ? AND julianday(at) < julianday(?)",
+                (cutoff_bound_iso, cutoff_utc_iso),
+            )
         connection.execute(
             f"DELETE FROM {table} WHERE rowid <="
             f" (SELECT rowid FROM {table} ORDER BY rowid DESC LIMIT 1 OFFSET ?)",
             (self.max_rows,),
         )
 
-    def _prune_locked(self, connection: sqlite3.Connection, cutoff: float) -> None:
+    def _prune_locked(
+        self,
+        connection: sqlite3.Connection,
+        cutoff_epoch: float,
+        cutoff_utc_iso: str,
+        cutoff_bound_iso: str,
+    ) -> None:
         """Apply age and row-count retention uniformly across all usage tables."""
 
         for table in _RETENTION_TABLES:
-            self._prune_table(connection, table, cutoff)
+            self._prune_table(connection, table, cutoff_epoch, cutoff_utc_iso, cutoff_bound_iso)
 
     def _init_schema(self, connection: sqlite3.Connection) -> None:
         for statement in _SCHEMA:
@@ -188,7 +243,9 @@ class SqliteUsageSink:
         _private_dir(self.path.parent)
         _private_file(self.path)
         at = signal.at.isoformat()
-        cutoff = (signal.at - timedelta(days=self.max_age_days)).timestamp()
+        cutoff_epoch, cutoff_utc_iso, cutoff_bound_iso = _cutoff_bounds(
+            signal.at, self.max_age_days
+        )
         epoch = signal.at.timestamp()
         rows = [
             (memory_id, signal.session_ref, signal.app, at, epoch)
@@ -204,7 +261,22 @@ class SqliteUsageSink:
                         " VALUES (?, ?, ?, ?, ?)",
                         rows,
                     )
-                    self._prune_table(connection, "used", cutoff)
+                    self._prune_table(
+                        connection, "used", cutoff_epoch, cutoff_utc_iso, cutoff_bound_iso
+                    )
+                    existing_context = {
+                        row[0]
+                        for row in connection.execute(
+                            "SELECT name FROM sqlite_master WHERE type = 'table'"
+                            " AND name IN ('context_assemblies', 'used_items')"
+                        ).fetchall()
+                    }
+                    for table in ("context_assemblies", "used_items"):
+                        if table in existing_context:
+                            connection.execute(_CONTEXT_AT_TEXT_INDEXES[table])
+                            self._prune_table(
+                                connection, table, cutoff_epoch, cutoff_utc_iso, cutoff_bound_iso
+                            )
         except sqlite3.Error as exc:
             raise UsageStoreError(f"usage projection not written: {exc}") from exc
         os.chmod(self.path, 0o600)
@@ -222,13 +294,14 @@ class SqliteUsageSink:
     ) -> None:
         """Record one v=2 context assembly (one row per slot; ids and numbers only)."""
 
+        at_utc = _require_utc(at)
         if not slots:
             return
         _private_dir(self.path.parent)
         _private_file(self.path)
         at_iso = at.isoformat()
-        epoch = at.timestamp()
-        cutoff = (at - timedelta(days=self.max_age_days)).timestamp()
+        epoch = at_utc.timestamp()
+        cutoff_epoch, cutoff_utc_iso, cutoff_bound_iso = _cutoff_bounds(at_utc, self.max_age_days)
         rows = [
             (
                 at_iso,
@@ -262,7 +335,7 @@ class SqliteUsageSink:
                         ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                         rows,
                     )
-                    self._prune_locked(connection, cutoff)
+                    self._prune_locked(connection, cutoff_epoch, cutoff_utc_iso, cutoff_bound_iso)
         except sqlite3.Error as exc:
             raise UsageStoreError(f"usage projection not written: {exc}") from exc
         os.chmod(self.path, 0o600)
@@ -279,11 +352,12 @@ class SqliteUsageSink:
     ) -> None:
         """Record one ``phase="closing"`` call (single row with ``slot="closing"``)."""
 
+        at_utc = _require_utc(at)
         _private_dir(self.path.parent)
         _private_file(self.path)
         at_iso = at.isoformat()
-        epoch = at.timestamp()
-        cutoff = (at - timedelta(days=self.max_age_days)).timestamp()
+        epoch = at_utc.timestamp()
+        cutoff_epoch, cutoff_utc_iso, cutoff_bound_iso = _cutoff_bounds(at_utc, self.max_age_days)
         try:
             with closing(sqlite3.connect(self.path, timeout=5.0)) as connection:
                 connection.execute("PRAGMA journal_mode = DELETE")
@@ -313,7 +387,7 @@ class SqliteUsageSink:
                             call_id,
                         ),
                     )
-                    self._prune_locked(connection, cutoff)
+                    self._prune_locked(connection, cutoff_epoch, cutoff_utc_iso, cutoff_bound_iso)
         except sqlite3.Error as exc:
             raise UsageStoreError(f"usage projection not written: {exc}") from exc
         os.chmod(self.path, 0o600)
@@ -328,13 +402,14 @@ class SqliteUsageSink:
     ) -> None:
         """Record non-memory item ids reported by ``memory_used``."""
 
+        at_utc = _require_utc(at)
         if not item_ids:
             return
         _private_dir(self.path.parent)
         _private_file(self.path)
         at_iso = at.isoformat()
-        epoch = at.timestamp()
-        cutoff = (at - timedelta(days=self.max_age_days)).timestamp()
+        epoch = at_utc.timestamp()
+        cutoff_epoch, cutoff_utc_iso, cutoff_bound_iso = _cutoff_bounds(at_utc, self.max_age_days)
         rows = [(item_id, session_ref, app, at_iso, epoch) for item_id in item_ids]
         try:
             with closing(sqlite3.connect(self.path, timeout=5.0)) as connection:
@@ -346,7 +421,7 @@ class SqliteUsageSink:
                         " VALUES (?, ?, ?, ?, ?)",
                         rows,
                     )
-                    self._prune_locked(connection, cutoff)
+                    self._prune_locked(connection, cutoff_epoch, cutoff_utc_iso, cutoff_bound_iso)
         except sqlite3.Error as exc:
             raise UsageStoreError(f"usage projection not written: {exc}") from exc
         os.chmod(self.path, 0o600)
@@ -380,15 +455,17 @@ class SqliteUsageSink:
         Ordered by first returned time (earliest ``at_epoch``, then ``rowid``).
         """
 
+        moment = _require_utc(now, name="now") if now is not None else datetime.now(UTC)
         if not session_ref:
             return ()
-        moment = now if now is not None else datetime.now(UTC)
-        cutoff = (moment - timedelta(days=self.max_age_days)).timestamp()
+        cutoff_epoch, cutoff_utc_iso, _ = _cutoff_bounds(moment, self.max_age_days)
         rows = self._read_optional(
             "SELECT item_ids_json FROM context_assemblies"
-            " WHERE session_ref = ? AND app = ? AND slot != 'closing' AND at_epoch >= ?"
+            " WHERE session_ref = ? AND app = ? AND slot != 'closing'"
+            " AND at_epoch >= ?"
+            " AND (julianday(at) IS NULL OR julianday(at) >= julianday(?))"
             " ORDER BY at_epoch ASC, rowid ASC",
-            (session_ref, app, cutoff),
+            (session_ref, app, cutoff_epoch, cutoff_utc_iso),
         )
         seen: set[str] = set()
         ordered: list[str] = []
@@ -416,18 +493,19 @@ class SqliteUsageSink:
     ) -> tuple[str, ...]:
         """Distinct memory + item ids reported via ``memory_used`` for ``(session_ref, app)``."""
 
+        moment = _require_utc(now, name="now") if now is not None else datetime.now(UTC)
         if not session_ref:
             return ()
-        moment = now if now is not None else datetime.now(UTC)
-        cutoff = (moment - timedelta(days=self.max_age_days)).timestamp()
+        cutoff_epoch, cutoff_utc_iso, _ = _cutoff_bounds(moment, self.max_age_days)
         seen: set[str] = set()
         ordered: list[str] = []
         for table, column in (("used", "memory_id"), ("used_items", "item_id")):
             rows = self._read_optional(
                 f"SELECT {column} FROM {table}"
                 " WHERE session_ref = ? AND app = ? AND at_epoch >= ?"
+                " AND (julianday(at) IS NULL OR julianday(at) >= julianday(?))"
                 " ORDER BY at_epoch ASC, rowid ASC",
-                (session_ref, app, cutoff),
+                (session_ref, app, cutoff_epoch, cutoff_utc_iso),
             )
             for (item_id,) in rows:
                 if isinstance(item_id, str) and item_id not in seen:
@@ -440,21 +518,28 @@ class SqliteUsageSink:
     ) -> dict[str, Any]:
         """Read-only summary for ``memfw eval context-usage`` (never leaks ids/sessions/apps)."""
 
-        moment = now if now is not None else datetime.now(UTC)
-        cutoff = (moment - timedelta(days=days)).timestamp()
+        moment = _require_utc(now, name="now") if now is not None else datetime.now(UTC)
+        cutoff_epoch, cutoff_utc_iso, _ = _cutoff_bounds(moment, days)
         assembly_rows = self._read_optional(
             "SELECT at, app, session_ref, phase, pack_version, slot, used_tokens_est,"
             " item_ids_json, suggestion_count, call_id"
-            " FROM context_assemblies WHERE at_epoch >= ? ORDER BY rowid ASC",
-            (cutoff,),
+            " FROM context_assemblies"
+            " WHERE at_epoch >= ?"
+            " AND (julianday(at) IS NULL OR julianday(at) >= julianday(?))"
+            " ORDER BY rowid ASC",
+            (cutoff_epoch, cutoff_utc_iso),
         )
         used_mem_rows = self._read_optional(
-            "SELECT memory_id, session_ref, app FROM used WHERE at_epoch >= ?",
-            (cutoff,),
+            "SELECT memory_id, session_ref, app FROM used"
+            " WHERE at_epoch >= ?"
+            " AND (julianday(at) IS NULL OR julianday(at) >= julianday(?))",
+            (cutoff_epoch, cutoff_utc_iso),
         )
         used_item_rows = self._read_optional(
-            "SELECT item_id, session_ref, app FROM used_items WHERE at_epoch >= ?",
-            (cutoff,),
+            "SELECT item_id, session_ref, app FROM used_items"
+            " WHERE at_epoch >= ?"
+            " AND (julianday(at) IS NULL OR julianday(at) >= julianday(?))",
+            (cutoff_epoch, cutoff_utc_iso),
         )
 
         phase_calls: dict[str, set[tuple[str, ...]]] = {}

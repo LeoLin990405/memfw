@@ -30,7 +30,7 @@ import json
 import math
 import re
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from types import MappingProxyType
 from typing import Any, Final, Protocol, runtime_checkable
@@ -58,6 +58,10 @@ MAX_METERING_SLOT_IDS: Final[int] = 200
 #: Valid scalar value types inside ``ContextItem.attrs``.
 AttrValue = str | int | float | bool | None
 _EMPTY_ATTRS: Final[Mapping[str, AttrValue]] = MappingProxyType({})
+
+
+def _empty_attrs() -> Mapping[str, AttrValue]:
+    return _EMPTY_ATTRS
 
 
 @dataclass(frozen=True, slots=True)
@@ -185,7 +189,7 @@ class ContextItem:
     count: int | None
     refs: tuple[str, ...]
     content_hash: str
-    attrs: Mapping[str, AttrValue] = _EMPTY_ATTRS
+    attrs: Mapping[str, AttrValue] = field(default_factory=_empty_attrs)
 
     def __post_init__(self) -> None:
         check_name(self.kind, what="item kind")
