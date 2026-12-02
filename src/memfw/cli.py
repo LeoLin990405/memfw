@@ -110,6 +110,7 @@ from .stats import measure_runtime
 from .storage.evidence import gate_evidence_classes
 from .storage.operations import lookup_current
 from .tiers import BudgetAwareTierPolicy
+from .working.cli import app as working_app
 
 app = typer.Typer(help="Local-first Markdown memory vault", no_args_is_help=True)
 index_app = typer.Typer(help="Manage the disposable trigram FTS5 index")
@@ -159,6 +160,7 @@ app.add_typer(conversations_app, name="conversations")
 app.add_typer(project_app, name="project")
 app.add_typer(attach_app, name="attach")
 app.add_typer(graph_app, name="graph")
+app.add_typer(working_app, name="working")
 app.command("handoff")(handoff_command)
 capture_app.command(name="confirm")(confirm_command)
 
@@ -4252,6 +4254,7 @@ HELP_PANELS: dict[str, str] = {
     "memory-related-build": PANEL_OPS,
     "history": PANEL_OPS,
     "conversations": PANEL_OPS,
+    "working": PANEL_OPS,
     "privacy": PANEL_OPS,
     "eval": PANEL_OPS,
     # Read-only exits to other tools.

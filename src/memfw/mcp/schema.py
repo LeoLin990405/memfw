@@ -520,6 +520,93 @@ MEMORY_USED_TOOL: dict[str, Any] = {
     },
 }
 
+#: L3b: working graph tools. Not in ``TOOLS``: appended only when
+#: ``runtime.working.enabled`` (or ``MEMFW_WORKING_GRAPH``) is enabled, so with
+#: the switch off ``tools/list`` is byte-identical to baseline.
+WORKING_UPDATE_TOOL: dict[str, Any] = {
+    "name": "working_update",
+    "description": (
+        "Update the local-only session working graph stored outside the vault. "
+        "Entries expire automatically (default 30 days), are disposable and never "
+        "authoritative, and never write to the vault. Isolated by (calling app, "
+        "session_ref). remove only hides nodes (never deletes them). Each op is "
+        "validated independently in order inside one transaction."
+    ),
+    "inputSchema": {
+        "type": "object",
+        "properties": {
+            "session_ref": {
+                "type": "string",
+                "description": (
+                    "Opaque session token (1-200 characters: letters, digits and "
+                    "_ . : @ + = -, no spaces)."
+                ),
+            },
+            "ops": {
+                "type": "array",
+                "minItems": 1,
+                "maxItems": 50,
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "op": {
+                            "type": "string",
+                            "enum": ["add", "edit", "link", "remove"],
+                        },
+                        "id": {"type": "string"},
+                        "type": {"type": "string"},
+                        "text": {"type": "string"},
+                        "status": {
+                            "type": "string",
+                            "enum": ["open", "done", "blocked"],
+                        },
+                        "parents": {
+                            "type": "array",
+                            "items": {"type": "string"},
+                            "maxItems": 20,
+                        },
+                        "source": {
+                            "type": "array",
+                            "items": {"type": "string"},
+                            "maxItems": 5,
+                        },
+                    },
+                    "required": ["op"],
+                },
+            },
+        },
+        "required": ["session_ref", "ops"],
+    },
+}
+
+WORKING_READ_TOOL: dict[str, Any] = {
+    "name": "working_read",
+    "description": (
+        "Read the local-only session working graph stored outside the vault. "
+        "Entries expire automatically, are disposable and never authoritative. "
+        "Isolated by (calling app, session_ref). Nodes hidden by remove are "
+        "omitted unless include_removed is true."
+    ),
+    "inputSchema": {
+        "type": "object",
+        "properties": {
+            "session_ref": {
+                "type": "string",
+                "description": (
+                    "Opaque session token (1-200 characters: letters, digits and "
+                    "_ . : @ + = -, no spaces)."
+                ),
+            },
+            "include_removed": {
+                "type": "boolean",
+                "default": False,
+                "description": "Include nodes hidden by remove (each with removed: true).",
+            },
+        },
+        "required": ["session_ref"],
+    },
+}
+
 #: The ``memory_context`` slots, also served as MCP resources (``memfw.context.SLOT_NAMES``).
 CONTEXT_SLOTS: tuple[str, ...] = ("core", "handoff", "topics")
 CONTEXT_RESOURCE_PREFIX = "memfw://context/"

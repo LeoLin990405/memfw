@@ -43,6 +43,13 @@ from memfw.ports.fts import (
 )
 from memfw.ports.privacy import admits, effective_level, privacy_value
 from memfw.ports.usage import UsageSignal, UsageSink
+from memfw.ports.working import (
+    WorkingGraphStore,
+    validate_app_identity,
+    validate_include_removed,
+    validate_ops_container,
+    validate_session_ref,
+)
 from memfw.ports.write_gate import WriteGateHook, WriteGateMode
 from memfw.recall.coordinator import InflightRegistry
 from memfw.retrieval.health import HEALTH_KEY, from_context_pack, from_memory_search
@@ -237,6 +244,8 @@ class Runtime:
         write_gate_hook: WriteGateHook | None = None,
         source_app: str | None = None,
         fts_term_fallback: str | None = None,
+        working_graph: bool | None = None,
+        working_store: WorkingGraphStore | None = None,
     ) -> None:
         resolved_term_fallback: FtsTermFallback | None = None
         if fts_term_fallback is not None:
@@ -276,7 +285,9 @@ class Runtime:
         self._usage_signal = usage_signal
         self._record_access = record_access
         self._context_current = context_current
+        self._working_graph = working_graph
         self._usage_sink = usage_sink
+        self._working_store = working_store
         self._options: RuntimeOptions | None = None
         self._options_lock = threading.Lock()
         #: ``runtime.recall.adapters`` (built once, on the first ``recall``).
@@ -286,6 +297,8 @@ class Runtime:
         self._recall_wiring: RecallWiring | None = None
         #: The time a usage signal is stamped with (a seam for tests).
         self.usage_clock: Callable[[], datetime] = lambda: datetime.now(UTC)
+        #: The time a working graph write is stamped with (a seam for tests).
+        self.working_clock: Callable[[], datetime] = lambda: datetime.now(UTC)
 
     def ensure_index(self, repository: Repository | None = None) -> None:
         """Rebuild the memory index when it is stale (see ``ensure_search_index``).
@@ -405,6 +418,7 @@ class Runtime:
                 self._usage_signal is None
                 or self._record_access is None
                 or self._context_current is not False
+                or self._working_graph is not False
             ):
                 try:
                     repository: Repository | None = self.open_repository()
@@ -424,6 +438,13 @@ class Runtime:
                     else self._context_current
                 ),
                 current_ttl_days=from_vault.current_ttl_days,
+                working_enabled=(
+                    from_vault.working_enabled
+                    if self._working_graph is None
+                    else self._working_graph
+                ),
+                working_max_age_days=from_vault.working_max_age_days,
+                working_max_rows=from_vault.working_max_rows,
             )
             if cacheable:
                 self._options = options
@@ -465,6 +486,59 @@ class Runtime:
         """Whether ``memory_used`` is registered (default off)."""
 
         return self.options().usage_enabled
+
+    def working_enabled(self) -> bool:
+        """Whether the session working graph is enabled (L3b, default off)."""
+
+        return self.options().working_enabled
+
+    def working_store(self, repository: Repository) -> WorkingGraphStore:
+        """The working graph store for ``repository`` (never inside the vault)."""
+
+        if self._working_store is not None:
+            return self._working_store
+        from memfw.working.store import SqliteWorkingGraphStore, working_store_path
+
+        opts = self.options()
+        return SqliteWorkingGraphStore(
+            working_store_path(repository.root),
+            vault_root=repository.root,
+            max_age_days=opts.working_max_age_days,
+            max_rows=opts.working_max_rows,
+            clock=self.working_clock,
+        )
+
+    def working_update(
+        self,
+        *,
+        session_ref: object,
+        ops: object,
+        app: str,
+    ) -> dict[str, Any]:
+        """Validate and apply working graph ops for ``(app, session_ref)``."""
+
+        norm_app = validate_app_identity(signal_app(app))
+        ref = validate_session_ref(session_ref)
+        op_list = validate_ops_container(ops)
+        repository = self.open_repository()
+        return self.working_store(repository).update(app=norm_app, session_ref=ref, ops=op_list)
+
+    def working_read(
+        self,
+        *,
+        session_ref: object,
+        include_removed: object = False,
+        app: str,
+    ) -> dict[str, Any]:
+        """Read working graph nodes for ``(app, session_ref)`` without creating storage."""
+
+        norm_app = validate_app_identity(signal_app(app))
+        ref = validate_session_ref(session_ref)
+        show_removed = validate_include_removed(include_removed)
+        repository = self.open_repository()
+        return self.working_store(repository).read(
+            app=norm_app, session_ref=ref, include_removed=show_removed
+        )
 
     def record_access(self) -> bool:
         """Whether search modes append ``memory_access`` events and warm hits (default on)."""
@@ -627,9 +701,11 @@ class Runtime:
             except (OSError, sqlite3.Error, TypeError, ValueError):
                 projections = None
             health["projections"] = projections or []
-            unavailable = {"catalog"} if projections is None else {
-                str(row["name"]) for row in projections if not row["fresh"]
-            }
+            unavailable = (
+                {"catalog"}
+                if projections is None
+                else {str(row["name"]) for row in projections if not row["fresh"]}
+            )
             if unavailable:
                 health["reasons"] = sorted(
                     set(health["reasons"])
@@ -734,13 +810,10 @@ class Runtime:
         from .settings import embedder_from_env
 
         embedder = self.embedder
-        if (
-            os.environ.get("MEMFW_CATALOG_EMBEDDER_RELATED") == "1"
-            and os.environ.get("MEMFW_EMBEDDING_URL")
+        if os.environ.get("MEMFW_CATALOG_EMBEDDER_RELATED") == "1" and os.environ.get(
+            "MEMFW_EMBEDDING_URL"
         ):
-            embedder = embedder_from_env(
-                os.environ, switch="MEMFW_CATALOG_EMBEDDER_RELATED"
-            )
+            embedder = embedder_from_env(os.environ, switch="MEMFW_CATALOG_EMBEDDER_RELATED")
         with related_query_embedder(embedder):
             return related_memories(
                 self.root,
@@ -761,6 +834,17 @@ class Runtime:
 
     # --- conversations and history (A3b) ----------------------------------------
 
+    def _working_graph_reader(
+        self, repository: Repository
+    ) -> Callable[[str, str], list[dict[str, Any]]]:
+        store = self.working_store(repository)
+
+        def _read(owner_app: str, session_ref: str) -> list[dict[str, Any]]:
+            result = store.read(app=owner_app, session_ref=session_ref, include_removed=False)
+            return list(result["nodes"])
+
+        return _read
+
     def conversation_share(self, app: str) -> ConversationShare:
         """The shared conversation store as ``app`` sees it.
 
@@ -771,9 +855,10 @@ class Runtime:
         from .sharing import check_conversation_app, open_share
 
         check_conversation_app(app)
-        self.open_repository()
+        repository = self.open_repository()
+        working_reader = self._working_graph_reader(repository) if self.working_enabled() else None
         # The embedder serves only ``conversations_search(mode=two_stage)``.
-        return open_share(self.root, app, embedder=self.embedder)
+        return open_share(self.root, app, embedder=self.embedder, working_graph=working_reader)
 
     def history_scoped(
         self, repository: Repository, app: str, *, refresh_seconds: float
@@ -1800,6 +1885,8 @@ def build_runtime(
     write_gate_hook: WriteGateHook | None = None,
     source_app: str | None = None,
     fts_term_fallback: str | None = None,
+    working_graph: bool | None = None,
+    working_store: WorkingGraphStore | None = None,
 ) -> Runtime:
     """The default assembly: today's behaviour unless a switch is set.
 
@@ -1832,6 +1919,8 @@ def build_runtime(
         write_gate_hook=write_gate_hook,
         source_app=source_app,
         fts_term_fallback=fts_term_fallback,
+        working_graph=working_graph,
+        working_store=working_store,
     )
 
 

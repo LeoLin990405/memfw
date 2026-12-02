@@ -81,6 +81,7 @@ class GatewayBase:
             embedding_allow_remote=settings.embedding_allow_remote,
             source_app=settings.app or None,
             fts_term_fallback=settings.fts_term_fallback,
+            working_graph=settings.working_graph,
         )
         self.dream_clock: Callable[[], datetime] = lambda: datetime.now(UTC)
         self._last_staged: float | None = None

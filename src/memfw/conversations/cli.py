@@ -248,15 +248,48 @@ def handoff(
     for_agent: Annotated[str | None, typer.Option("--for", help="App that continues")] = None,
     max_bytes: Annotated[int, typer.Option("--max-bytes")] = 16 * 1024,
     output: Annotated[str, typer.Option("--format", help="md or json")] = "md",
+    session_ref: Annotated[
+        str | None,
+        typer.Option("--session-ref", help="Attach working graph for this session_ref"),
+    ] = None,
+    no_working: Annotated[
+        bool,
+        typer.Option("--no-working", help="Do not attach working graph even with --session-ref"),
+    ] = False,
 ) -> None:
     """A continuation pack for another agent (printed; nothing is written)."""
 
     if output not in {"md", "json"}:
         raise _fail(ConversationError("--format must be md or json"))
     try:
-        share = open_share(root, as_app, store=store)
-        pack = share.handoff(session_id, app=app_name, for_agent=for_agent, max_bytes=max_bytes)
-    except (ConversationError, MemfwError) as exc:
+        working_reader = None
+        if root is not None:
+            from memfw.runtime import build_runtime, resolve_settings
+
+            settings = resolve_settings()
+            rt = build_runtime(root, working_graph=settings.working_graph)
+            if rt.working_enabled():
+                repo = rt.open_repository()
+                wg_store = rt.working_store(repo)
+
+                def _wg_read(owner_app: str, ref: str) -> list[dict[str, Any]]:
+                    return list(
+                        wg_store.read(app=owner_app, session_ref=ref, include_removed=False)[
+                            "nodes"
+                        ]
+                    )
+
+                working_reader = _wg_read
+        share = open_share(root, as_app, store=store, working_graph=working_reader)
+        extra_wg: dict[str, Any] = {}
+        if session_ref is not None:
+            extra_wg["session_ref"] = session_ref
+        if no_working:
+            extra_wg["include_working"] = False
+        pack = share.handoff(
+            session_id, app=app_name, for_agent=for_agent, max_bytes=max_bytes, **extra_wg
+        )
+    except (ConversationError, MemfwError, ValueError) as exc:
         raise _fail(exc) from exc
     typer.echo(_dump(pack) if output == "json" else render_markdown(pack))
 

@@ -44,6 +44,13 @@ from memfw.context import DEFAULT_CURRENT_TTL_DAYS, MAX_CURRENT_TTL_DAYS
 from memfw.core.errors import MemfwError
 from memfw.core.repository import Repository
 from memfw.ports.usage import APP_RULE, MAX_USAGE_IDS, MEMORY_ID_RULE, SESSION_REF_RULE, UsageSignal
+from memfw.ports.working import (
+    WORKING_DEFAULT_MAX_AGE_DAYS,
+    WORKING_DEFAULT_MAX_ROWS,
+    WORKING_MAX_AGE_DAYS,
+    WORKING_MIN_AGE_DAYS,
+    WORKING_MIN_MAX_ROWS,
+)
 
 _TRUE = frozenset({"1", "true", "yes", "on"})
 _FALSE = frozenset({"0", "false", "no", "off"})
@@ -72,6 +79,12 @@ class RuntimeOptions:
     context_current: bool = False
     #: U6: lifetime in days of a ``current`` memory without ``valid_to``.
     current_ttl_days: int = DEFAULT_CURRENT_TTL_DAYS
+    #: L3b: session working graph enabled (``runtime.working.enabled``).
+    working_enabled: bool = False
+    #: L3b: working graph retention age in days (1..365, default 30).
+    working_max_age_days: int = WORKING_DEFAULT_MAX_AGE_DAYS
+    #: L3b: working graph total node row limit (>= 1000, default 50000).
+    working_max_rows: int = WORKING_DEFAULT_MAX_ROWS
 
 
 def _switch(section: Any, group: str, key: str, default: bool, closed: bool) -> bool:
@@ -97,6 +110,24 @@ def _ttl_days(section: Any) -> int:
     return value
 
 
+def _working_max_age_days(section: Any) -> int:
+    if not isinstance(section, Mapping) or not isinstance(section.get("working"), Mapping):
+        return WORKING_DEFAULT_MAX_AGE_DAYS
+    value = section["working"].get("max_age_days", WORKING_DEFAULT_MAX_AGE_DAYS)
+    if type(value) is not int or not WORKING_MIN_AGE_DAYS <= value <= WORKING_MAX_AGE_DAYS:
+        return WORKING_DEFAULT_MAX_AGE_DAYS
+    return value
+
+
+def _working_max_rows(section: Any) -> int:
+    if not isinstance(section, Mapping) or not isinstance(section.get("working"), Mapping):
+        return WORKING_DEFAULT_MAX_ROWS
+    value = section["working"].get("max_rows", WORKING_DEFAULT_MAX_ROWS)
+    if type(value) is not int or value < WORKING_MIN_MAX_ROWS:
+        return WORKING_DEFAULT_MAX_ROWS
+    return value
+
+
 def options_from_config(config: Mapping[str, Any]) -> RuntimeOptions:
     """``RuntimeOptions`` from a ``vault.yaml`` mapping (no ``runtime:``: the defaults)."""
 
@@ -106,6 +137,9 @@ def options_from_config(config: Mapping[str, Any]) -> RuntimeOptions:
         record_access=_switch(section, "search", "record_access", True, False),
         context_current=_switch(section, "context", "current", False, False),
         current_ttl_days=_ttl_days(section),
+        working_enabled=_switch(section, "working", "enabled", False, False),
+        working_max_age_days=_working_max_age_days(section),
+        working_max_rows=_working_max_rows(section),
     )
 
 

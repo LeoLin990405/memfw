@@ -19,7 +19,8 @@ from __future__ import annotations
 
 import json
 import re
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
+from pathlib import Path
 from typing import Any, TypeVar
 
 from memfw.handoff.schema import (
@@ -29,6 +30,13 @@ from memfw.handoff.schema import (
     listed_omissions,
 )
 from memfw.history.simple_fts import conversation_query_terms
+from memfw.ports.usage import SESSION_REF_RULE
+from memfw.ports.working import (
+    WORKING_GRAPH_LABEL,
+    WORKING_GRAPH_SCHEMA,
+    WorkingStoreError,
+    order_nodes_for_context,
+)
 from memfw.retrieval.health import HEALTH_KEY, from_conversation_search
 
 from .policy import SharePolicy
@@ -72,6 +80,10 @@ MAX_FILES = 50
 
 SummaryLookup = Callable[[str, str], "str | None"]
 """``(app, session_id) -> session summary`` from the worker, if there is one."""
+WorkingGraphLookup = Callable[[str, str], Sequence[Mapping[str, Any]]]
+"""``(owner_app, session_ref) -> visible working graph nodes`` (read-only)."""
+_UNSET: Any = object()
+_WG_OMITTED_KEY = "working_graph.text"
 
 _EDIT_TOOL = re.compile(r"(?i)edit|write|patch|str_replace|create_file|multiedit|apply")
 _PATHLIKE = re.compile(r"(?:~|\.{0,2}/)?(?:[\w@+.-]+/)*[\w@+-][\w@+.-]*\.[A-Za-z0-9]{1,8}\b")
@@ -194,6 +206,7 @@ class ConversationShare:
         labels: LabelLookup | None = None,
         embedder: Any = None,
         embed_cloud: bool = False,
+        working_graph: WorkingGraphLookup | None = None,
     ) -> None:
         self.source = source
         self.policy = policy
@@ -205,6 +218,8 @@ class ConversationShare:
         self.embedder = embedder
         #: ``conversations.cloud``: a non-loopback embedder may receive summaries.
         self.embed_cloud = embed_cloud
+        #: Working graph reader (L3b); ``None`` when working graph is disabled.
+        self.working_graph = working_graph
 
     # -- helpers ----------------------------------------------------------------
 
@@ -630,7 +645,24 @@ class ConversationShare:
         for_agent: str | None = None,
         max_bytes: int = DEFAULT_BYTES,
         recent: int = 12,
+        session_ref: Any = _UNSET,
+        include_working: Any = _UNSET,
     ) -> dict[str, Any]:
+        wg_ref: str | None = None
+        attach_working = False
+        if self.working_graph is not None:
+            if include_working is _UNSET:
+                attach_flag = True
+            elif type(include_working) is bool:
+                attach_flag = include_working
+            else:
+                raise ConversationError("invalid_argument:include_working:not_boolean")
+            if session_ref is not _UNSET:
+                if type(session_ref) is not str or not SESSION_REF_RULE.fullmatch(session_ref):
+                    raise ConversationError("invalid_argument:session_ref:invalid")
+                wg_ref = session_ref
+                attach_working = attach_flag
+
         self._ready()
         info = self._resolve(session_id, app)
         target = check_app(for_agent) if for_agent else None
@@ -712,10 +744,93 @@ class ConversationShare:
                     "label": "[model_summarized: not verified]",
                     "summary": text,
                 }
+        wg_truncated = False
+        if attach_working and wg_ref is not None and self.working_graph is not None:
+            try:
+                raw_nodes = self.working_graph(info.app, wg_ref)
+            except WorkingStoreError as exc:
+                raise ConversationError("store_unavailable") from exc
+            wg_obj, wg_truncated = self._build_working_graph(wg_ref, raw_nodes, cap // 2, omitted)
+            pack["working_graph"] = wg_obj
+            if _WG_OMITTED_KEY in omitted:
+                pack["omitted_fields"] = [*OMITTED_FIELD_NAMES, _WG_OMITTED_KEY]
         pack["truncated"] = True  # sized with the flag present
-        pack["truncated"] = self._fit(pack, cap, omitted)
-        pack["omitted_fields"] = listed_omissions(omitted)
+        fit_truncated = self._fit(pack, cap, omitted)
+        pack["truncated"] = bool(fit_truncated or wg_truncated)
+        omitted_list = listed_omissions(omitted)
+        if _WG_OMITTED_KEY in omitted:
+            omitted_list.append(_WG_OMITTED_KEY)
+        pack["omitted_fields"] = omitted_list
         return pack
+
+    @staticmethod
+    def _redact_working_text(text: str) -> tuple[str, bool]:
+        cleaned, withheld = safe_text(text)
+        if withheld:
+            return "", True
+        home = Path.home()
+        for base in {str(home), str(home.resolve())}:
+            if base and base != "/":
+                cleaned = cleaned.replace(base, "[REDACTED:home]")
+        return cleaned, False
+
+    @classmethod
+    def _build_working_graph(
+        cls,
+        session_ref: str,
+        raw_nodes: Sequence[Mapping[str, Any]],
+        budget: int,
+        omitted: set[str],
+    ) -> tuple[dict[str, Any], bool]:
+        ordered = order_nodes_for_context(raw_nodes)
+        redacted_nodes: list[dict[str, Any]] = []
+        for node in ordered:
+            text, text_withheld = cls._redact_working_text(str(node.get("text") or ""))
+            if text_withheld:
+                omitted.add(_WG_OMITTED_KEY)
+            clean_sources: list[str] = []
+            for src in node.get("source") or ():
+                cleaned_src, src_withheld = cls._redact_working_text(str(src))
+                if src_withheld:
+                    omitted.add(_WG_OMITTED_KEY)
+                else:
+                    clean_sources.append(cleaned_src)
+            entry: dict[str, Any] = {
+                "id": str(node.get("id") or ""),
+                "type": str(node.get("type") or ""),
+                "text": text,
+                "status": str(node.get("status") or "open"),
+                "parents": [str(p) for p in (node.get("parents") or ())],
+                "source": clean_sources,
+            }
+            if text_withheld:
+                entry["withheld"] = True
+            redacted_nodes.append(entry)
+
+        all_ids = [item["id"] for item in redacted_nodes]
+        carried: list[dict[str, Any]] = []
+        truncated_ids: list[str] = []
+        for idx, item in enumerate(redacted_nodes):
+            candidate = {
+                "schema": WORKING_GRAPH_SCHEMA,
+                "label": WORKING_GRAPH_LABEL,
+                "session_ref": session_ref,
+                "nodes": [*carried, item],
+                "truncated_ids": all_ids[idx + 1 :],
+            }
+            if _size(candidate) <= budget:
+                carried.append(item)
+            else:
+                truncated_ids = all_ids[idx:]
+                break
+        wg_obj = {
+            "schema": WORKING_GRAPH_SCHEMA,
+            "label": WORKING_GRAPH_LABEL,
+            "session_ref": session_ref,
+            "nodes": carried,
+            "truncated_ids": truncated_ids,
+        }
+        return wg_obj, bool(truncated_ids)
 
     # -- handoff parts ----------------------------------------------------------
 
@@ -836,6 +951,13 @@ def render_markdown(pack: dict[str, Any]) -> str:
     lines += ["## Recent turns", ""]
     for turn in system["recent_turns"]:
         lines += [f"**{turn['role']}** `{turn['ref']}`", "", turn["text"], ""]
+    if "working_graph" in pack:
+        wg = pack["working_graph"]
+        lines += ["## Working graph", "", wg["label"], ""]
+        for node in wg.get("nodes") or ():
+            status_part = f" ({node['status']})" if node.get("status") != "open" else ""
+            lines.append(f"- [{node['type']}{status_part}] `{node['id']}`: {node['text']}")
+        lines.append("")
     if pack.get("truncated"):
         lines.append("_(truncated to the size cap)_")
     return "\n".join(lines).rstrip() + "\n"
