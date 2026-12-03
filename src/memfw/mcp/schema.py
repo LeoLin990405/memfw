@@ -4,10 +4,11 @@ from __future__ import annotations
 
 from typing import Any
 
+from memfw import __version__
 from memfw.ports.models import TAG_OUTCOMES, TASK_TYPES
 from memfw.ports.searchable import SEARCHABLE_SCOPES
 
-SERVER_INFO = {"name": "memfw", "version": "0.8.0"}
+SERVER_INFO = {"name": "memfw", "version": __version__}
 PROTOCOL = "2024-11-05"
 INSTRUCTIONS = (
     "memfw exposes a local Markdown memory vault. Use memory_search before answering "
