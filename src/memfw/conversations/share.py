@@ -75,6 +75,9 @@ LONGEST_WORKING_OMITTED_REASON = "session_mismatch"
 WORKING_OMITTED_RESERVE_BYTES = len(
     f', "working_omitted": "{LONGEST_WORKING_OMITTED_REASON}"'.encode()
 )
+# Drop the project label before the more actionable working directory.
+HANDOFF_SOURCE_BUDGET_ORDER = ("project", "cwd")
+HANDOFF_BUDGET_ERROR = "invalid_argument:max_bytes:handoff_budget"
 MAX_RANGE = 200
 HANDOFF_MAX_TURNS = 5000
 GOAL_CHARS = 2048
@@ -763,8 +766,8 @@ class ConversationShare:
                     "summary": text,
                 }
         pack["truncated"] = True  # sized with the flag present
+        sizer = output_sizer if output_sizer is not None else _size
         if self.working_graph is not None:
-            sizer = output_sizer if output_sizer is not None else _size
             reserve = working_omitted_reserve_bytes(sizer, sample=pack)
             base_cap = max(0, cap - reserve)
 
@@ -777,6 +780,17 @@ class ConversationShare:
             fit_truncated = self._fit(pack, cap, omitted)
         pack["truncated"] = bool(fit_truncated)
         pack["omitted_fields"] = listed_omissions(omitted)
+        if self.working_graph is not None and _worst_truncated_sizer(pack) > base_cap:
+            pack["truncated"] = fit_truncated = True
+            for key in HANDOFF_SOURCE_BUDGET_ORDER:
+                del pack["source"][key]
+                pack.setdefault("source_omissions", {})[key] = "budget"
+                omitted.add(key)
+                pack["omitted_fields"] = listed_omissions(omitted)
+                if _worst_truncated_sizer(pack) <= base_cap:
+                    break
+            else:
+                raise ConversationError(HANDOFF_BUDGET_ERROR)
 
         if wg_ref is not None and self.working_graph is not None:
             if include_working_explicit is not None:
@@ -816,6 +830,8 @@ class ConversationShare:
                             omitted_list = listed_omissions(omitted)
                             omitted_list.append(_WG_OMITTED_KEY)
                             pack["omitted_fields"] = omitted_list
+        if self.working_graph is not None and sizer(pack) > cap:
+            raise ConversationError(HANDOFF_BUDGET_ERROR)
         return pack
 
     @staticmethod
@@ -855,6 +871,7 @@ class ConversationShare:
         priority order; remaining nodes get full (never truncated) IDs in ``truncated_ids``;
         any IDs that still do not fit are counted in ``omitted_count``. Returns
         ``(None, False, False)`` when remaining budget cannot fit even the minimal shell.
+        A custom ``section_sizer`` measures the graph within a candidate final pack.
         """
 
         ordered = order_nodes_for_context(raw_nodes)
@@ -904,16 +921,13 @@ class ConversationShare:
             }
 
         def fits(wg_candidate: dict[str, Any], had_withheld: bool) -> bool:
-            if _size(wg_candidate) > WORKING_GRAPH_MAX_BYTES:
-                return False
-            if section_sizer is not None and section_sizer(wg_candidate) > WORKING_GRAPH_MAX_BYTES:
-                return False
             trial = dict(pack)
             trial["working_graph"] = wg_candidate
             trial["truncated"] = bool(fit_truncated or wg_candidate["truncated"])
             if had_withheld:
                 trial["omitted_fields"] = [*base_omitted, _WG_OMITTED_KEY]
-            return sizer(trial) <= cap
+            section_bytes = _size(wg_candidate) if section_sizer is None else section_sizer(trial)
+            return section_bytes <= WORKING_GRAPH_MAX_BYTES and sizer(trial) <= cap
 
         if sizer(pack) >= cap:
             return None, False, False
@@ -1061,7 +1075,21 @@ class ConversationShare:
         return truncated
 
 
-def render_markdown(pack: dict[str, Any]) -> str:
+def render_working_graph_markdown(graph: Mapping[str, Any], *, followed_by_footer: bool) -> str:
+    lines = ["## Working graph", "", graph["label"], ""]
+    for node in graph["nodes"]:
+        status_part = f" ({node['status']})" if node["status"] != "open" else ""
+        lines.append(f"- [{node['type']}{status_part}] `{node['id']}`: {node['text']}")
+    if graph["truncated"]:
+        if graph["truncated_ids"]:
+            ids = ", ".join(f"`{node_id}`" for node_id in graph["truncated_ids"])
+            lines.append(f"Truncated IDs: {ids}")
+        lines.append(f"Omitted count: {graph['omitted_count']}")
+    body = "\n".join(lines).rstrip()
+    return body + ("\n\n" if followed_by_footer else "\n")
+
+
+def render_markdown(pack: Mapping[str, Any]) -> str:
     """A handoff pack as Markdown to paste into another agent."""
 
     system = pack["system"]
@@ -1077,6 +1105,10 @@ def render_markdown(pack: dict[str, Any]) -> str:
     ]
     if source.get("cwd"):
         lines.append(f"- cwd: {source['cwd']}")
+    for field, reason in pack.get("source_omissions", {}).items():
+        lines.append(f"- Source omitted: {field} ({reason})")
+    if "working_omitted" in pack:
+        lines.append(f"- Working graph omitted: {pack['working_omitted']}")
     lines += ["", "## Goal", "", system["goal"] or "(no user message)", ""]
     for title, key in (
         ("Files touched", "files_touched"),
@@ -1091,13 +1123,10 @@ def render_markdown(pack: dict[str, Any]) -> str:
     lines += ["## Recent turns", ""]
     for turn in system["recent_turns"]:
         lines += [f"**{turn['role']}** `{turn['ref']}`", "", turn["text"], ""]
+    truncated = bool(pack.get("truncated"))
     if "working_graph" in pack:
-        wg = pack["working_graph"]
-        lines += ["## Working graph", "", wg["label"], ""]
-        for node in wg.get("nodes") or ():
-            status_part = f" ({node['status']})" if node.get("status") != "open" else ""
-            lines.append(f"- [{node['type']}{status_part}] `{node['id']}`: {node['text']}")
-        lines.append("")
-    if pack.get("truncated"):
+        graph = render_working_graph_markdown(pack["working_graph"], followed_by_footer=truncated)
+        lines.append(graph.removesuffix("\n"))
+    if truncated:
         lines.append("_(truncated to the size cap)_")
     return "\n".join(lines).rstrip() + "\n"

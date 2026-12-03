@@ -23,7 +23,7 @@ from .backends import PROMPT_VERSION, backend_status, expect_backend, gated_load
 from .policy import OPERATOR, SharePolicy
 from .schedule import DEFAULT_INTERVAL, default_log_dir, render
 from .service import open_share, open_worker, read_config
-from .share import render_markdown
+from .share import render_markdown, render_working_graph_markdown
 from .store import ConversationError
 from .worker import LOCK_NAME, WorkState, run_lock, state_path
 
@@ -309,23 +309,24 @@ def handoff(
         elif no_working:
             extra_wg["include_working"] = False
 
-        def _cli_sizer(candidate: Any) -> int:
-            rendered = _dump(candidate) if output == "json" else render_markdown(candidate)
-            return len((rendered + "\n").encode("utf-8"))
+        render_output = _dump if output == "json" else render_markdown
 
-        def _cli_section_sizer(wg: Any) -> int:
+        def _cli_sizer(candidate: Any) -> int:
+            return len((render_output(candidate) + "\n").encode("utf-8"))
+
+        def _cli_section_sizer(candidate: Any) -> int:
+            graph = candidate["working_graph"]
             if output == "json":
-                dumped = _dump(wg)
-                nested = "\n".join(
-                    line if idx == 0 else f"  {line}" for idx, line in enumerate(dumped.split("\n"))
+                dumped = render_output({"working_graph": graph})
+                section = dumped.removeprefix('{\n  "working_graph": ').removesuffix("\n}")
+            else:
+                followed_by_footer = candidate["truncated"]
+                section = render_working_graph_markdown(
+                    graph, followed_by_footer=followed_by_footer
                 )
-                return len(nested.encode("utf-8"))
-            lines = ["## Working graph", "", str(wg["label"]), ""]
-            for node in wg.get("nodes") or ():
-                status_part = f" ({node['status']})" if node.get("status") != "open" else ""
-                lines.append(f"- [{node['type']}{status_part}] `{node['id']}`: {node['text']}")
-            lines.append("")
-            return len(("\n".join(lines) + "\n").encode("utf-8"))
+                if not followed_by_footer:
+                    section += "\n"  # typer.echo's final newline follows this section.
+            return len(section.encode("utf-8"))
 
         pack = share.handoff(
             session_id,
@@ -338,7 +339,7 @@ def handoff(
         )
     except (ConversationError, MemfwError, ValueError) as exc:
         raise _fail(exc) from exc
-    typer.echo(_dump(pack) if output == "json" else render_markdown(pack))
+    typer.echo(render_output(pack))
 
 
 @app.command("worker")
