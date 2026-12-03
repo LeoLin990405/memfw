@@ -162,6 +162,8 @@ UNITS: Final[dict[str, str]] = {
     "memfw.context": "L3-capability",
     # Metacognition rules, write gate, staging, and IDE pre-receive hook (W0/W1/W3).
     "memfw.meta": "L3-capability",
+    # Read-only graph health reporting over projections.
+    "memfw.graph_health": "L3-capability",
     # --- L4 runtime: the composition root (A3a: recall wiring; A3b: every MCP tool).
     "memfw.runtime": "L4-runtime",
     # --- L5 interfaces: protocol translation only.
