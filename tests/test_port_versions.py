@@ -49,7 +49,23 @@ CATALOG_PACKAGES = {
     "memfw-catalog": {"memfw-catalog-contract==0.1.0"},
     "memfw-catalog-contract": set(),
 }
+STANDALONE_PACKAGES = {
+    "memfw-mcp-stdio": set(),
+    "memfw-adapter-ocr-ingest": {"memfw-mcp-stdio==0.1.0", "PyYAML==6.0.3"},
+}
 CATALOG_ROW = re.compile(r"^\| `([a-z0-9-]+)` \| ([0-9.]+) \| (.*?) \|$")
+
+
+def _standalone_packages() -> list[tuple[str, str, str]]:
+    text = DOC.read_text(encoding="utf-8")
+    body = text.split("<!-- standalone-packages:start -->", 1)[1]
+    body = body.split("<!-- standalone-packages:end -->")[0]
+    rows = []
+    for line in body.strip().splitlines()[2:]:
+        match = CATALOG_ROW.match(line.strip())
+        assert match, line
+        rows.append((match[1], match[2], match[3]))
+    return rows
 
 
 def _catalog_packages() -> list[tuple[str, str, str]]:
@@ -122,9 +138,23 @@ def test_every_table_package_is_a_workspace_member() -> None:
     in_port_table = {row[0] for row in _table()}
     pinned = {row[0] for row in _pins()}
     catalog = {row[0] for row in _catalog_packages()}
+    standalone = {row[0] for row in _standalone_packages()}
     assert not in_port_table & pinned
     assert not (in_port_table | pinned) & catalog
-    assert in_port_table | pinned | catalog == members
+    assert not (in_port_table | pinned | catalog) & standalone
+    assert in_port_table | pinned | catalog | standalone == members
+
+
+def test_standalone_non_port_packages_match_metadata_and_documented_boundary() -> None:
+    rows = _standalone_packages()
+    assert {package for package, _, _ in rows} == set(STANDALONE_PACKAGES)
+    for package, version, dependencies in rows:
+        assert version == _version(package), package
+        expected = STANDALONE_PACKAGES[package]
+        documented = {item.strip("`") for item in dependencies.split(", ") if item != "none"}
+        assert documented == expected, package
+        assert set(_dependencies(package)) == expected, package
+        assert not any(dependency.startswith("memfw-ports") for dependency in expected)
 
 
 def test_standalone_catalog_packages_match_metadata_and_documented_boundary() -> None:

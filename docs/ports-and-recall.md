@@ -141,6 +141,15 @@ Standalone catalog packages (these are not ports API consumers):
 | `memfw-catalog-contract` | 0.1.0 | none |
 <!-- catalog-packages:end -->
 
+Standalone MCP stdio & staged OCR ingest packages (these are not ports API consumers):
+
+<!-- standalone-packages:start -->
+| Package | Version | Direct dependencies |
+|---|---|---|
+| `memfw-mcp-stdio` | 0.1.0 | none |
+| `memfw-adapter-ocr-ingest` | 0.1.0 | `memfw-mcp-stdio==0.1.0`, `PyYAML==6.0.3` |
+<!-- standalone-packages:end -->
+
 - **Wheels only.** `uv build --wheel --package memfw-ports` (and `memfw-recall`). An sdist is
   not supported because the sources live outside the package directory. Editable installs of
   the members are not supported either; `uv sync` installs memfw alone, as before.
