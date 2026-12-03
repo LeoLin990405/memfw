@@ -785,3 +785,141 @@ def test_i7_unresolvable_task_view_path_degrades_only_task_slot(tmp_path: Path) 
     assert [e["id"] for e in by_name["core"]["entries"]] == ["a-core"]
     assert by_name["task"]["degraded"] == "unavailable"
     assert by_name["task"]["entries"] == []
+
+
+# --- I1: per-slot monotonic deadline independent of slot ordering -------------
+
+
+def test_i1_slot_timeout_independent_of_request_slot_order() -> None:
+    """Short-deadline slot finishing late times out regardless of slot order."""
+
+    from memfw.context import SlotInflight, assemble_pack
+    from memfw.ports.context import ContextSlot, SlotRequest
+
+    class DelayedSlot:
+        def __init__(self, name: str, delay_s: float) -> None:
+            self.name = name
+            self.delay_s = delay_s
+            self.finished = threading.Event()
+
+        def build(self, request: SlotRequest) -> ContextSlot:
+            del request
+            time.sleep(self.delay_s)
+            self.finished.set()
+            return ContextSlot(name=self.name, entries=(), used_tokens_est=0)
+
+    req = SlotRequest(limit_tokens=1000, policy="compat_fts", now=NOW)
+    timeouts = {"recall": 0.03, "task": 0.50}
+
+    for order in (("task", "recall"), ("recall", "task")):
+        inflight = SlotInflight()
+        providers = [
+            DelayedSlot("task", 0.14) if name == "task" else DelayedSlot("recall", 0.07)
+            for name in order
+        ]
+        pack = assemble_pack(
+            providers, req, timeouts=timeouts, default_timeout=0.50, inflight=inflight
+        )
+        assert tuple(s.name for s in pack.slots) == order
+        by_name = {s.name: s for s in pack.slots}
+        assert by_name["task"].degraded is None
+        assert by_name["recall"].degraded == "timeout"
+        for provider in providers:
+            assert provider.finished.wait(timeout=2.0)
+        # Allow finally block to release inflight count.
+        deadline = time.monotonic() + 2.0
+        while (inflight.running("task") or inflight.running("recall")) and (
+            time.monotonic() < deadline
+        ):
+            time.sleep(0.01)
+        assert inflight.running("task") == 0
+        assert inflight.running("recall") == 0
+
+
+# --- I2: invalid provider return values degrade only that slot to invalid -----
+
+
+@pytest.mark.parametrize(
+    ("bad_return", "expected_degraded"),
+    [
+        ("arbitrary_reason", "invalid"),
+        ("bad reason with spaces", "invalid"),
+        (12345, "invalid"),
+        (None, "invalid"),
+    ],
+)
+def test_i2_provider_non_slot_return_degrades_slot_to_invalid_never_raises(
+    bad_return: Any, expected_degraded: str
+) -> None:
+    """Returning strings/ints/None degrades only that slot to invalid without crashing pack."""
+
+    from memfw.context import assemble_pack
+    from memfw.ports.context import ContextSlot, SlotRequest
+
+    class GoodCore:
+        name = "core"
+
+        def build(self, request: SlotRequest) -> ContextSlot:
+            del request
+            return ContextSlot(name="core", entries=(), used_tokens_est=0)
+
+    class BadRecall:
+        name = "recall"
+
+        def build(self, request: SlotRequest) -> Any:
+            del request
+            return bad_return
+
+    req = SlotRequest(limit_tokens=1000, policy="compat_fts", now=NOW)
+    pack = assemble_pack([GoodCore(), BadRecall()], req, timeouts={}, default_timeout=1.0)
+    by_name = {s.name: s for s in pack.slots}
+    assert by_name["core"].degraded is None
+    assert by_name["recall"].degraded == expected_degraded
+
+
+def test_i2_provider_wrong_slot_name_and_bad_exception_degrade_safely() -> None:
+    """Wrong slot name, malformed SlotDegraded reason, and RuntimeError never crash pack."""
+
+    from memfw.context import SlotDegraded, assemble_pack
+    from memfw.ports.context import ContextSlot, SlotRequest
+
+    class GoodCore:
+        name = "core"
+
+        def build(self, request: SlotRequest) -> ContextSlot:
+            del request
+            return ContextSlot(name="core", entries=(), used_tokens_est=0)
+
+    class WrongNameSlot:
+        name = "recall"
+
+        def build(self, request: SlotRequest) -> ContextSlot:
+            del request
+            return ContextSlot(name="task", entries=(), used_tokens_est=0)
+
+    class BadReasonExcSlot:
+        name = "task"
+
+        def build(self, request: SlotRequest) -> ContextSlot:
+            del request
+            raise SlotDegraded("invalid reason with spaces")
+
+    class BoomSlot:
+        name = "topics"
+
+        def build(self, request: SlotRequest) -> ContextSlot:
+            del request
+            raise RuntimeError("boom")
+
+    req = SlotRequest(limit_tokens=1000, policy="compat_fts", now=NOW)
+    pack = assemble_pack(
+        [GoodCore(), WrongNameSlot(), BadReasonExcSlot(), BoomSlot()],
+        req,
+        timeouts={},
+        default_timeout=1.0,
+    )
+    by_name = {s.name: s for s in pack.slots}
+    assert by_name["core"].degraded is None
+    assert by_name["recall"].degraded == "invalid"
+    assert by_name["task"].degraded == "invalid"
+    assert by_name["topics"].degraded == "error"

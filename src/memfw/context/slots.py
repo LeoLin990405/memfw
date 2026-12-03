@@ -469,6 +469,15 @@ class SlotInflight:
             return self._running.get(name, 0)
 
 
+@dataclass(frozen=True, slots=True)
+class _SlotOutcome:
+    """Typed worker outcome separating a valid ``ContextSlot`` from a degraded reason."""
+
+    slot: ContextSlot | None = None
+    degraded: str | None = None
+    completed_at: float = 0.0
+
+
 def assemble_pack(
     providers: Sequence[ContextSlotProvider],
     request: SlotRequest,
@@ -484,7 +493,7 @@ def assemble_pack(
     if len(set(names)) != len(names):
         raise ValueError("slot providers must have unique names")
     inflight = inflight if inflight is not None else SlotInflight()
-    results: dict[str, Any] = {}
+    outcomes: dict[str, _SlotOutcome] = {}
     done: dict[str, threading.Event] = {}
     started = time.monotonic()
 
@@ -498,14 +507,27 @@ def assemble_pack(
                 query=request.query,
             )
         try:
-            results[provider.name] = provider.build(slot_request)
+            value = provider.build(slot_request)
+            completed_at = time.monotonic()
+            if type(value) is ContextSlot and value.name == provider.name:
+                outcomes[provider.name] = _SlotOutcome(slot=value, completed_at=completed_at)
+            else:
+                _log.warning("context slot %s degraded: %s", provider.name, DEGRADED_INVALID)
+                outcomes[provider.name] = _SlotOutcome(
+                    degraded=DEGRADED_INVALID, completed_at=completed_at
+                )
         except Exception as exc:  # noqa: BLE001 - any failure degrades this slot only
+            completed_at = time.monotonic()
             reason = degraded_reason(exc)
+            try:
+                check_name(reason, what="degraded reason")
+            except ValueError:
+                reason = DEGRADED_INVALID
             # The class name only: a message can carry vault paths or content.
             _log.warning(
                 "context slot %s degraded: %s (%s)", provider.name, reason, type(exc).__name__
             )
-            results[provider.name] = reason
+            outcomes[provider.name] = _SlotOutcome(degraded=reason, completed_at=completed_at)
         finally:
             inflight.release(provider.name)
             finished.set()
@@ -513,7 +535,7 @@ def assemble_pack(
     for provider in providers:
         if not inflight.acquire(provider.name):
             _log.warning("context slot %s degraded: %s", provider.name, DEGRADED_BUSY)
-            results[provider.name] = DEGRADED_BUSY
+            outcomes[provider.name] = _SlotOutcome(degraded=DEGRADED_BUSY, completed_at=started)
             continue
         finished = threading.Event()
         worker = threading.Thread(
@@ -529,7 +551,7 @@ def assemble_pack(
                 DEGRADED_ERROR,
                 type(exc).__name__,
             )
-            results[provider.name] = DEGRADED_ERROR
+            outcomes[provider.name] = _SlotOutcome(degraded=DEGRADED_ERROR, completed_at=started)
             continue
         done[provider.name] = finished
 
@@ -542,14 +564,20 @@ def assemble_pack(
                 _log.warning("context slot %s degraded: %s", name, DEGRADED_TIMEOUT)
                 slots.append(ContextSlot.degraded_slot(name, DEGRADED_TIMEOUT))
                 continue
-        outcome = results.get(name, DEGRADED_ERROR)
-        if isinstance(outcome, str):
-            slots.append(ContextSlot.degraded_slot(name, outcome))
-        elif type(outcome) is not ContextSlot or outcome.name != name:
-            _log.warning("context slot %s degraded: %s", name, DEGRADED_INVALID)
-            slots.append(ContextSlot.degraded_slot(name, DEGRADED_INVALID))
+            outcome = outcomes.get(name)
+            if outcome is None or outcome.completed_at > deadline:
+                _log.warning("context slot %s degraded: %s", name, DEGRADED_TIMEOUT)
+                slots.append(ContextSlot.degraded_slot(name, DEGRADED_TIMEOUT))
+                continue
         else:
-            slots.append(outcome)
+            outcome = outcomes.get(
+                name, _SlotOutcome(degraded=DEGRADED_ERROR, completed_at=started)
+            )
+        if outcome.slot is not None:
+            slots.append(outcome.slot)
+        else:
+            reason = outcome.degraded or DEGRADED_ERROR
+            slots.append(ContextSlot.degraded_slot(name, reason))
     return ContextPack.build(slots, policy=request.policy, generated_at=request.now)
 
 
