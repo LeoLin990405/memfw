@@ -2150,9 +2150,20 @@ class Runtime:
             with state_lock:
                 if decision[0] is not None or cancel.is_set():
                     return False
+                # Atomically claim the commit gate BEFORE releasing state_lock so
+                # the main response thread never blocks on an already-started COMMIT
+                # (L3 Round-21 Ruling 1 / D19-R3).
+                decision[0] = "committing"
+            try:
                 do_commit()
+            except BaseException:
+                with state_lock:
+                    if decision[0] == "committing":
+                        decision[0] = None
+                raise
+            with state_lock:
                 decision[0] = "committed"
-                return True
+            return True
 
         try:
             params = list(inspect.signature(write_op_factory).parameters.values())
@@ -2189,7 +2200,7 @@ class Runtime:
         finished = done.wait(max_wait)
         should_drop = False
         with state_lock:
-            if decision[0] != "committed" and (not finished or timed_out[0]):
+            if decision[0] is None and (not finished or timed_out[0]):
                 decision[0] = "dropped"
                 cancel.set()
                 should_drop = True

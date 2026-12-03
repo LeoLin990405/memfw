@@ -379,14 +379,15 @@ class SqliteUsageSink:
                         else:
                             time.sleep(hold_s)
 
+                    remaining_s = deadline - time.monotonic()
+                    if (cancel is not None and cancel.is_set()) or remaining_s <= 0:
+                        raise UsageStoreTimeoutError("usage projection timed out")
+                    connection.set_progress_handler(None, 0)
+                    connection.execute(
+                        f"PRAGMA busy_timeout = {max(1, int(remaining_s * 1000))}"
+                    )
+
                     def _do_commit() -> None:
-                        remaining_s = deadline - time.monotonic()
-                        if (cancel is not None and cancel.is_set()) or remaining_s <= 0:
-                            raise UsageStoreTimeoutError("usage projection timed out")
-                        connection.set_progress_handler(None, 0)
-                        connection.execute(
-                            f"PRAGMA busy_timeout = {max(1, int(remaining_s * 1000))}"
-                        )
                         connection.execute("COMMIT")
 
                     if commit_tx is not None:
