@@ -17,7 +17,7 @@ from pathlib import Path
 from types import FrameType
 from typing import TextIO
 
-from .hook_state import HookFailure, enqueue, record_degraded
+from .hook_state import HookFailure, enqueue, is_agent_path, record_degraded
 from .ports.usage import SESSION_REF_RULE, validate_compat_app_name
 
 _OPTIONS = frozenset(
@@ -137,7 +137,7 @@ def _bounds(options: dict[str, str]) -> tuple[int, frozenset[str]]:
 
 
 def _read_stdin(key: str, until: float) -> object:
-    if not key.strip() or sys.stdin.isatty():
+    if sys.stdin.isatty():
         return None
     try:
         fd = sys.stdin.fileno()
@@ -163,8 +163,9 @@ def _session(options: dict[str, str], until: float) -> str | None:
     if direct is not None and key is not None:
         raise HookFailure("bad_args")
     if key is not None:
-        # Leave room for unwinding inside the command's own deadline.
-        direct = _read_stdin(key, min(until - 0.001, time.monotonic() + 0.2))
+        # A stalled pipe is optional input. Reserve half the remaining time for the hook.
+        now = time.monotonic()
+        direct = _read_stdin(key, now + min(0.2, (until - now) / 2))
     if isinstance(direct, str) and SESSION_REF_RULE.fullmatch(direct):
         return direct
     return None
@@ -186,6 +187,8 @@ def _root(options: dict[str, str]) -> Path | None:
 def _check_vault(root: Path | None) -> Path:
     if root is None:
         raise HookFailure("no_vault")
+    if is_agent_path(root.absolute()):
+        raise HookFailure("vault_unreadable")
     try:
         mode = (root / "vault.yaml").lstat().st_mode
     except (FileNotFoundError, NotADirectoryError):
@@ -231,6 +234,17 @@ def _emit(stream: TextIO, text: str) -> None:
         remaining = memoryview(text.encode("utf-8"))
         while remaining:
             remaining = remaining[os.write(fd, remaining) :]
+
+
+def _bounded_emit(stream: TextIO, text: str, final_deadline: float) -> str | None:
+    try:
+        with _deadline(min(final_deadline, time.monotonic() + 0.10)):
+            _emit(stream, text)
+    except _DeadlineExpired:
+        return "timeout"
+    except (Exception, KeyboardInterrupt):
+        return "internal"
+    return None
 
 
 def run(command: str, args: list[str], started: float) -> None:
@@ -292,19 +306,20 @@ def run(command: str, args: list[str], started: float) -> None:
         reason = "internal"
 
     final_deadline = started + timeout + 0.93
-    if reason is not None:
-        result = _NOTICE[command] if on_fail != "silent" else ""
-        with suppress(Exception, _DeadlineExpired):
-            with _deadline(min(final_deadline, time.monotonic() + 0.10)):
-                _emit(sys.stderr, f"memfw-hook: degraded {reason}\n")
+    if reason is None:
+        # If the receiver stops reading, output may already have reached the
+        # pipe. Report the failure without appending a notice to that stream.
+        reason = _bounded_emit(sys.stdout, result, final_deadline)
+        if reason is None:
+            return
+    elif on_fail != "silent":
+        _bounded_emit(sys.stdout, _NOTICE[command], final_deadline)
+
+    _bounded_emit(sys.stderr, f"memfw-hook: degraded {reason}\n", final_deadline)
     with suppress(Exception, _DeadlineExpired):
         with _deadline(min(final_deadline, time.monotonic() + 0.10)):
-            _emit(sys.stdout, result)
-    if reason is not None:
-        with suppress(Exception, _DeadlineExpired):
-            with _deadline(min(final_deadline, time.monotonic() + 0.10)):
-                # Even a malformed invocation must not write beneath its known vault.
-                with suppress(HookFailure):
-                    root = root or _root(options)
-                elapsed_ms = max(0, int((time.monotonic() - started) * 1000))
-                record_degraded(_state_dir(options), root, command, agent, reason, elapsed_ms)
+            # Even a malformed invocation must not write beneath its known vault.
+            with suppress(HookFailure):
+                root = root or _root(options)
+            elapsed_ms = max(0, int((time.monotonic() - started) * 1000))
+            record_degraded(_state_dir(options), root, command, agent, reason, elapsed_ms)

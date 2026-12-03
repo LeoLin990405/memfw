@@ -194,7 +194,8 @@ def test_invalid_stdin_is_optional(isolated: tuple[Path, Path], payload: bytes) 
     assert not state.exists()
 
 
-def test_stalled_stdin_returns_without_eof(isolated: tuple[Path, Path]) -> None:
+@pytest.mark.parametrize("timeout", ["0.2", "2.0"])
+def test_stalled_stdin_returns_without_eof(isolated: tuple[Path, Path], timeout: str) -> None:
     vault, _ = isolated
     command = [
         BIN,
@@ -206,6 +207,8 @@ def test_stalled_stdin_returns_without_eof(isolated: tuple[Path, Path]) -> None:
         str(vault),
         "--session-from-stdin",
         "session_id",
+        "--timeout",
+        timeout,
     ]
     with subprocess.Popen(
         command,
@@ -395,3 +398,79 @@ main()
         b"",
         b"error: adapter_missing\n",
     )
+
+
+@pytest.mark.parametrize("key", ["", "  "])
+def test_stdin_uses_the_exact_explicit_json_key(isolated: tuple[Path, Path], key: str) -> None:
+    _, state = isolated
+    result = _run(
+        "ingest-conversation",
+        "--agent",
+        "test-agent",
+        "--session-from-stdin",
+        key,
+        stdin=json.dumps({key: "synthetic-session-3"}).encode(),
+    )
+    assert (result.returncode, result.stdout, result.stderr) == (0, b"", b"")
+    (queued,) = (state / "ingest-queue").iterdir()
+    assert json.loads(queued.read_text())["session_ref"] == "synthetic-session-3"
+
+
+def test_stdout_backpressure_reports_timeout(isolated: tuple[Path, Path]) -> None:
+    vault, state = isolated
+    repo = Repository(vault)
+    for index in range(5):
+        repo.add(
+            f"Fixture {index}",
+            "synthetic transport payload " * 200,
+            memory_id=f"m-{index:04}",
+            layer=Layer.ANCHOR,
+            privacy="shared",
+        )
+    args = [
+        BIN,
+        "hook",
+        "session-start",
+        "--agent",
+        "test-agent",
+        "--root",
+        str(vault),
+        "--max-bytes",
+        "65536",
+    ]
+    receiver, sender = socket.socketpair()
+    with receiver, sender:
+        sender.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4096)
+        with subprocess.Popen(
+            args,
+            stdin=subprocess.DEVNULL,
+            stdout=sender,
+            stderr=subprocess.PIPE,
+        ) as proc:
+            sender.close()
+            _, failure = proc.communicate(timeout=5)
+        assert proc.returncode == 0
+        assert failure == b"memfw-hook: degraded timeout\n"
+    row = json.loads((state / "degraded.jsonl").read_text())
+    assert row["reason"] == "timeout"
+
+
+@pytest.mark.parametrize("agent_root", [".claude", ".CoDeX", ".gemini", ".agents"])
+def test_state_path_cannot_be_inside_native_agent_root(
+    isolated: tuple[Path, Path],
+    agent_root: str,
+) -> None:
+    _, fallback = isolated
+    native_path = Path.home() / agent_root / "skills"
+    result = _run(
+        "ingest-conversation",
+        "--agent",
+        "test-agent",
+        "--session-ref",
+        "synthetic-session",
+        "--state-dir",
+        str(native_path),
+    )
+    _error(result, "internal", b"")
+    assert not native_path.parent.exists()
+    assert not fallback.exists()

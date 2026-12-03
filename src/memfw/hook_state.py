@@ -44,6 +44,7 @@ _QUEUE_CAP = 200
 _REQUEST_NAME = re.compile(r"[0-9a-f]{16}\.json")
 _REQUEST_SCHEMA = "memfw-hook-ingest-request/1"
 _REQUEST_BYTES = 1024
+_AGENT_CONFIG_ROOTS = frozenset({".agents", ".claude", ".codex", ".gemini"})
 
 
 class HookFailure(Exception):
@@ -52,6 +53,11 @@ class HookFailure(Exception):
     def __init__(self, reason: str) -> None:
         self.reason = reason if reason in _REASONS else "internal"
         super().__init__(self.reason)
+
+
+def is_agent_path(path: Path) -> bool:
+    """Protect conventional native config roots, including shared agent skills."""
+    return any(part.casefold() in _AGENT_CONFIG_ROOTS for part in path.parts)
 
 
 def _inode(info: os.stat_result) -> tuple[int, int]:
@@ -81,7 +87,12 @@ def _state_directory(
     state: Path, vault: Path | None, output: str
 ) -> Iterator[tuple[int, tuple[int, int] | None]]:
     target = state.absolute()
-    if target.anchor != "/" or len(target.parts) < 2 or ".." in target.parts:
+    if (
+        target.anchor != "/"
+        or len(target.parts) < 2
+        or ".." in target.parts
+        or is_agent_path(target)
+    ):
         raise HookFailure("internal")
     if (
         sys.platform == "darwin"
@@ -271,7 +282,7 @@ def _request_time(
         requests = 0
         with os.scandir(queue) as entries:
             for entry in entries:
-                if _REQUEST_NAME.fullmatch(entry.name):
+                if _REQUEST_NAME.fullmatch(entry.name) and entry.is_file(follow_symlinks=False):
                     requests += 1
                     if requests >= _QUEUE_CAP:
                         raise HookFailure("queue_full")

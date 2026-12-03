@@ -248,3 +248,13 @@ def test_interrupted_queue_replace_keeps_old_request(
     assert list(queue.iterdir()) == [request]
     assert request.read_bytes() == original
     enqueue(state, None, "test-agent", session)
+
+
+def test_hash_named_directories_do_not_fill_request_slots(tmp_path: Path) -> None:
+    state = tmp_path / "state"
+    queue = state / "ingest-queue"
+    queue.mkdir(parents=True, mode=0o700)
+    for index in range(200):
+        (queue / f"{index:016x}.json").mkdir()
+    enqueue(state, None, "test-agent", "synthetic-session")
+    assert sum(path.is_file() for path in queue.iterdir()) == 1

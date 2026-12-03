@@ -17,7 +17,7 @@ from .context.writeback import WRITEBACK_SCHEMA
 from .core.errors import MemfwError
 from .core.models import MemoryDocument
 from .core.repository import Repository
-from .hook_state import HookFailure
+from .hook_state import HookFailure, is_agent_path
 from .ports.context import PACK_VERSION_RE
 from .ports.privacy import legacy_default_from_config
 from .ports.types import MEMORY_ID_RE, PATH_REF_RE, check_name
@@ -42,8 +42,9 @@ def _open_directory(path: Path | str, *, parent: int | None = None) -> Iterator[
 
 def _read_regular(directory: int, name: str) -> bytes:
     with os.fdopen(os.open(name, _FILE_FLAGS, dir_fd=directory), "rb") as stream:
-        if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
-            raise OSError("not a regular file")
+        info = os.fstat(stream.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise OSError("not a standalone regular file")
         return stream.read()
 
 
@@ -52,7 +53,7 @@ class _HookRepository(Repository):
 
     def read_vault_file(self, path: Path) -> bytes:
         relative = path.relative_to(self.root)
-        if not relative.name or ".." in relative.parts:
+        if not relative.name or ".." in relative.parts or is_agent_path(relative):
             raise ValueError("invalid vault-relative path")
         with ExitStack() as stack:
             directory = stack.enter_context(_open_directory(self.root))
@@ -116,7 +117,9 @@ class _HookRuntime(Runtime):
             embedder=None,
             entity_enabled=False,
             context_cache=False,
-            usage_sink=SqliteUsageSink(projection_path(repository.root), immutable_reads=True),
+            usage_sink=SqliteUsageSink(
+                projection_path(repository.root, home=Path.home().resolve()), snapshot_reads=True
+            ),
         )
 
     def options(self) -> RuntimeOptions:
@@ -124,6 +127,11 @@ class _HookRuntime(Runtime):
 
     def legacy_privacy(self) -> str:
         return self._hook_legacy_privacy
+
+    def privacy_admits(self, document: MemoryDocument) -> bool:
+        if document.privacy is None and "privacy" in document.model_fields_set:
+            return False
+        return super().privacy_admits(document)
 
     def configured_lifecycle(self, repository: Repository | None = None) -> Lifecycle | None:
         source = self._hook_lifecycle_source
@@ -242,6 +250,8 @@ def build_context(
 
     try:
         repository = _HookRepository(root)
+        if is_agent_path(repository.root):
+            raise HookFailure("vault_unreadable")
         config = repository.read_config()
     except (MemfwError, OSError, TypeError, ValueError, yaml.YAMLError):
         raise HookFailure("vault_unreadable") from None

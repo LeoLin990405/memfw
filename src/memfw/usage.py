@@ -43,7 +43,7 @@ import stat
 import threading
 import time
 from collections.abc import Callable, Iterable, Sequence
-from contextlib import closing
+from contextlib import ExitStack, closing
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Final
@@ -199,10 +199,64 @@ def _private_file(path: Path) -> None:
     os.chmod(path, 0o600)
 
 
+_SNAPSHOT_MAX_BYTES: Final = 64 * 1024 * 1024
+
+
+def _require_no_sqlite_sidecars(directory: int, filename: str) -> None:
+    for suffix in ("-wal", "-shm", "-journal"):
+        try:
+            os.stat(filename + suffix, dir_fd=directory, follow_symlinks=False)
+        except FileNotFoundError:
+            continue
+        raise UsageStoreError("usage projection has active sidecars")
+
+
+def _snapshot_usage(path: Path) -> bytes:
+    """Read a stable, standalone usage file without following any path links."""
+    if not path.is_absolute() or ".." in path.parts:
+        raise UsageStoreError("invalid usage projection path")
+    directory_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    file_flags = os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW
+    with ExitStack() as stack:
+        directory = os.open(path.anchor, directory_flags)
+        stack.callback(os.close, directory)
+        for component in path.parts[1:-1]:
+            directory = os.open(component, directory_flags, dir_fd=directory)
+            stack.callback(os.close, directory)
+        _require_no_sqlite_sidecars(directory, path.name)
+        fd = os.open(path.name, file_flags, dir_fd=directory)
+        with os.fdopen(fd, "rb") as stream:
+            before = os.fstat(stream.fileno())
+            if (
+                not stat.S_ISREG(before.st_mode)
+                or before.st_nlink != 1
+                or before.st_uid != os.geteuid()
+                or before.st_size > _SNAPSHOT_MAX_BYTES
+            ):
+                raise UsageStoreError("unsafe usage projection")
+            snapshot = stream.read(before.st_size + 1)
+            after = os.fstat(stream.fileno())
+        _require_no_sqlite_sidecars(directory, path.name)
+        if (
+            len(snapshot) != before.st_size
+            or after.st_nlink != 1
+            or (after.st_mtime_ns, after.st_ctime_ns) != (before.st_mtime_ns, before.st_ctime_ns)
+        ):
+            raise UsageStoreError("usage projection changed during snapshot")
+
+    if not snapshot.startswith(b"SQLite format 3\0"):
+        raise UsageStoreError("invalid usage projection header")
+    if snapshot[18:20] == b"\x02\x02":
+        # SQLite cannot deserialize a WAL-format database. With no sidecars,
+        # mark only the in-memory copy as rollback format before loading it.
+        snapshot = snapshot[:18] + b"\x01\x01" + snapshot[20:]
+    return snapshot
+
+
 class SqliteUsageSink:
     """``UsageSink`` over ``usage.sqlite3`` (one row per signal and id).
 
-    ``immutable_reads`` keeps closing-history reads from creating SQLite sidecars.
+    ``snapshot_reads`` keeps closing-history reads from creating SQLite sidecars.
     Existing sidecars make history unavailable in this mode.
     """
 
@@ -214,7 +268,7 @@ class SqliteUsageSink:
         *,
         max_rows: int = DEFAULT_MAX_ROWS,
         max_age_days: int = DEFAULT_MAX_AGE_DAYS,
-        immutable_reads: bool = False,
+        snapshot_reads: bool = False,
     ) -> None:
         if type(max_rows) is not int or max_rows < 1:
             raise ValueError("max_rows must be a positive integer")
@@ -223,7 +277,7 @@ class SqliteUsageSink:
         self.path = Path(path)
         self.max_rows = max_rows
         self.max_age_days = max_age_days
-        self._immutable_reads = immutable_reads
+        self._snapshot_reads = snapshot_reads
 
     def _prune_table(
         self,
@@ -271,8 +325,7 @@ class SqliteUsageSink:
             connection.execute(statement)
         for table in ("context_assemblies", "used_items"):
             columns = {
-                str(row[1])
-                for row in connection.execute(f"PRAGMA table_info({table})").fetchall()
+                str(row[1]) for row in connection.execute(f"PRAGMA table_info({table})").fetchall()
             }
             if "scope_hash" not in columns:
                 connection.execute(
@@ -581,16 +634,12 @@ class SqliteUsageSink:
     ) -> list[tuple[Any, ...]]:
         """Read-only query that returns ``[]`` when the store or table does not exist yet."""
 
-        if not self.path.is_file() or self.path.is_symlink():
+        if not self._snapshot_reads and (not self.path.is_file() or self.path.is_symlink()):
             return []
-        uri = f"{self.path.resolve().as_uri()}?mode=ro"
-        if self._immutable_reads:
-            if any(
-                os.path.lexists(f"{self.path}{suffix}") for suffix in ("-wal", "-shm", "-journal")
-            ):
-                raise UsageStoreError("usage projection has active sidecars")
-            uri += "&immutable=1"
+        uri = f"{self.path.resolve().as_uri()}?mode=ro" if not self._snapshot_reads else ""
         try:
+            if self._snapshot_reads:
+                return self._read_snapshot(sql, parameters, timeout)
             if timeout is not None:
                 bounded = max(0.001, float(timeout))
                 deadline = time.monotonic() + bounded
@@ -612,6 +661,25 @@ class SqliteUsageSink:
             raise UsageStoreError("unreadable usage projection") from None
         except (sqlite3.Error, OSError):
             raise UsageStoreError("unreadable usage projection") from None
+
+    def _read_snapshot(
+        self, sql: str, parameters: Iterable[Any], timeout: float | None
+    ) -> list[tuple[Any, ...]]:
+        deadline = time.monotonic() + timeout if timeout is not None else None
+        try:
+            snapshot = _snapshot_usage(self.path)
+        except FileNotFoundError:
+            return []
+        with closing(sqlite3.connect(":memory:")) as connection:
+            connection.execute("PRAGMA temp_store = MEMORY")
+            connection.execute("PRAGMA trusted_schema = OFF")
+            connection.deserialize(snapshot)
+            connection.execute("PRAGMA query_only = ON")
+            if deadline is not None:
+                if time.monotonic() >= deadline:
+                    raise UsageStoreTimeoutError("usage projection timed out")
+                connection.set_progress_handler(lambda: int(time.monotonic() > deadline), 500)
+            return connection.execute(sql, tuple(parameters)).fetchall()
 
     def returned_item_ids(
         self,

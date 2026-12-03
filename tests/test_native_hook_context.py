@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import sqlite3
 from contextlib import closing
 from pathlib import Path
@@ -210,3 +211,69 @@ def test_invalid_and_remote_config_fail_before_assembly(repository: Repository) 
     repository.config_path.write_text("runtime: {context: {extended: false}}\n")
     with pytest.raises(HookFailure, match="^context_unavailable$"):
         _render(repository)
+
+
+def test_hook_does_not_read_instruction_hardlinks(repository: Repository) -> None:
+    home = Path.home()
+    instruction = home / ".claude/CLAUDE.md"
+    instruction.parent.mkdir()
+    repository.add(
+        "Synthetic",
+        "synthetic-hardlink-marker",
+        memory_id="m-0010",
+        layer=Layer.ANCHOR,
+        privacy="shared",
+    )
+    source = repository.memories_dir / "m-0010.md"
+    source.rename(instruction)
+    os.link(instruction, source)
+    assert source.samefile(instruction)
+    assert "synthetic-hardlink-marker" not in _render(repository)
+
+
+@pytest.mark.parametrize("use_hardlink", [True, False])
+def test_closing_excludes_usage_paths_linked_to_settings(
+    repository: Repository,
+    use_hardlink: bool,
+) -> None:
+    repository.add("First", "body", memory_id="m-0001", layer=Layer.ANCHOR, privacy="shared")
+    runtime = build_runtime(repository.root)
+    ref = "synthetic-session"
+    runtime.memory_context(v=2, phase="start", session_ref=ref, app="test-agent")
+    runtime.memory_used(["m-0001"], ref, app="test-agent")
+    path = projection_path(repository.root)
+    settings = Path.home() / ".codex"
+    if use_hardlink:
+        settings.mkdir()
+        target = settings / "config.toml"
+        path.rename(target)
+        os.link(target, path)
+    else:
+        path.parent.rename(settings)
+        path.parent.symlink_to(settings, target_is_directory=True)
+    assert "evidence: mem:m-0001" not in _render(repository, "closing", session_ref=ref)
+
+
+def test_explicit_null_privacy_is_unknown_even_with_shared_legacy(repository: Repository) -> None:
+    cfg = repository.read_config()
+    cfg["legacy_privacy_default"] = "shared"
+    repository.configure(cfg)
+    identifier = "m-0001"
+    repository.add(
+        "Synthetic",
+        "synthetic-null-marker",
+        memory_id=identifier,
+        layer=Layer.ANCHOR,
+        privacy="shared",
+    )
+    runtime = build_runtime(repository.root)
+    ref = "synthetic-legacy"
+    runtime.memory_context(v=2, phase="start", session_ref=ref, app="test-agent")
+    runtime.memory_used([identifier], ref, app="test-agent")
+    assert "evidence: mem:m-0001" in _render(repository, "closing", session_ref=ref)
+    file = repository.memories_dir / f"{identifier}.md"
+    text = file.read_text()
+    assert "privacy: shared" in text
+    file.write_text(text.replace("privacy: shared", "privacy: null"))
+    assert "synthetic-null-marker" not in _render(repository)
+    assert _render(repository, "closing", session_ref=ref).count("evidence: (none)") == 3
