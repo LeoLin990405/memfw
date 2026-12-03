@@ -1185,7 +1185,7 @@ def test_n6_out_of_range_utc_row_timestamp_maps_to_store_unavailable_and_context
 
 
 def test_n6_clock_utc_upper_and_lower_bounds_in_store(tmp_path: Path) -> None:
-    """N6: store handles UTC upper bound (+1us clamp) and lower bound (prune clamp)."""
+    """A saturated UTC timestamp rejects edits; the lower retention bound still clamps."""
     utc_max = datetime(9999, 12, 31, 23, 59, 59, 999999, tzinfo=UTC)
     _h1, _v1, store_hi = _make_store(tmp_path / "hi", clock=lambda: utc_max)
     store_hi.update(
@@ -1193,13 +1193,14 @@ def test_n6_clock_utc_upper_and_lower_bounds_in_store(tmp_path: Path) -> None:
         session_ref="s1",
         ops=[{"op": "add", "id": "g1", "type": "goal", "text": "v1"}],
     )
-    store_hi.update(
+    edited = store_hi.update(
         app="appx",
         session_ref="s1",
         ops=[{"op": "edit", "id": "g1", "text": "v2"}],
     )
+    assert edited["results"] == [{"index": 0, "ok": False, "error": "timestamp_exhausted"}]
     snap = store_hi.read(app="appx", session_ref="s1")
-    assert snap["nodes"][0]["text"] == "v2"
+    assert snap["nodes"][0]["text"] == "v1"
     assert snap["nodes"][0]["updated_at"] == "9999-12-31T23:59:59.999999+00:00"
 
     utc_min = datetime(1, 1, 1, 0, 0, 0, tzinfo=UTC)
@@ -1249,7 +1250,7 @@ def test_n6_cli_now_utc_bounds_and_overflow_rejection(
         assert "Traceback" not in combined
         assert "OverflowError" not in combined
 
-    # Upper bound UTC: add + same-instant edit both succeed (exit 0).
+    # Upper bound UTC: creation succeeds; edit reports a per-op error (exit 0).
     res_add_hi = _CLI_RUNNER.invoke(
         cli_app,
         [
@@ -1288,6 +1289,9 @@ def test_n6_cli_now_utc_bounds_and_overflow_rejection(
         input=json.dumps([{"op": "edit", "id": "g1", "text": "v2"}]),
     )
     assert res_edit_hi.exit_code == 0, res_edit_hi.output
+    assert json.loads(res_edit_hi.stdout)["results"] == [
+        {"index": 0, "ok": False, "error": "timestamp_exhausted"},
+    ]
     res_read_hi = _CLI_RUNNER.invoke(
         cli_app,
         [
@@ -1304,7 +1308,7 @@ def test_n6_cli_now_utc_bounds_and_overflow_rejection(
         ],
     )
     assert res_read_hi.exit_code == 0, res_read_hi.output
-    assert json.loads(res_read_hi.stdout)["nodes"][0]["text"] == "v2"
+    assert json.loads(res_read_hi.stdout)["nodes"][0]["text"] == "v1"
 
     # Lower bound UTC: add + pruning succeeds (exit 0).
     res_add_lo = _CLI_RUNNER.invoke(
