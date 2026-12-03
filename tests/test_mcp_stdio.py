@@ -583,7 +583,7 @@ def test_scrub_child_env_strips_proxies_and_credentials(
     monkeypatch.setenv("https_proxy", "http://127.0.0.1:9999")
     monkeypatch.setenv("ALL_PROXY", "socks5://127.0.0.1:9999")
     monkeypatch.setenv("NO_PROXY", "localhost")
-    monkeypatch.setenv("OPENAI_API_KEY", "sk-dummy-value")
+    monkeypatch.setenv("OPENAI_API_KEY", "key-dummy-value")
     monkeypatch.setenv("AUTH_TOKEN", "tok-dummy-value")
     monkeypatch.setenv("CLIENT_SECRET", "sec-dummy-value")
     monkeypatch.setenv("DB_PASSWORD", "pw-dummy-value")
