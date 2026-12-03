@@ -11,7 +11,7 @@ from typing import Any, Final, Literal
 
 from memfw.core.catalog_admit import admit_document_privacy
 from memfw.core.errors import MemfwError
-from memfw.core.local_data import vault_identity
+from memfw.core.local_data import IDENTITY_KEYS, vault_identity
 from memfw.core.models import MemoryDocument
 from memfw.core.repository import Repository
 from memfw.core.sqlite_snapshot import open_sqlite_snapshot
@@ -165,7 +165,12 @@ def load_typed_projection(
             if not isinstance(key, str) or not isinstance(val, str):
                 return ProjectionStatus("unavailable", None, "typed_projection_unreadable"), None
             meta[key] = val
-        if meta.get("schema_version") != str(SCHEMA_VERSION) or not meta.get("version"):
+        if (
+            meta.get("schema_version") != str(SCHEMA_VERSION)
+            or not meta.get("version")
+            or not meta.get("vault_path")
+            or any(key not in meta for key in IDENTITY_KEYS)
+        ):
             return ProjectionStatus("unavailable", None, "typed_projection_unreadable"), None
         identity_mismatch = vault_identity(repository).mismatch(meta) is not None
         edge_rows = conn.execute(

@@ -491,6 +491,25 @@ class TestMissingAndUnreadableProjections:
         assert status.reason is None
         assert edges == set()
 
+    @pytest.mark.parametrize("missing_key", ["vault_path", "vault_id", "vault_genesis"])
+    def test_typed_missing_identity_metadata_is_unreadable(
+        self, tmp_path: Path, missing_key: str
+    ) -> None:
+        repo, home, _ = _make_known_vault(tmp_path)
+        path = _build_typed(repo, home)
+        conn = sqlite3.connect(path)
+        try:
+            conn.execute("DELETE FROM meta WHERE key = ?", (missing_key,))
+            conn.commit()
+        finally:
+            conn.close()
+
+        status, edges = load_typed_projection(repo, home=home)
+        assert status.status == "unavailable"
+        assert status.reason == "typed_projection_unreadable"
+        assert status.projected_at is None
+        assert edges is None
+
     def test_symlinked_and_directory_dbs_unreadable(self, tmp_path: Path) -> None:
         repo, home, related_db = _make_known_vault(tmp_path)
         real_rel = tmp_path / "real_related.sqlite"

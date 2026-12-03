@@ -350,7 +350,7 @@ When at least one projection is available, stdout is a JSON object with:
     file does not exist; `related_projection_unreadable` /
     `typed_projection_unreadable` when the file is unreadable as a valid
     projection (corrupt bytes, symlink or non-regular file, missing expected
-    tables/columns, or wrong `schema_version`).
+    tables/columns, wrong `schema_version`, or missing typed identity metadata).
   - `stale` means the projection is readable but out of sync with the current
     vault: for `related`, the `(id, hash)` set for `source = 'memory'` differs
     from live memories with `valid_to is None` (`str(doc.updated_at)`); for
@@ -361,6 +361,10 @@ When at least one projection is available, stdout is a JSON object with:
     identity differs. On an identity mismatch, including the first event in a
     previously empty vault, the report retains the projection timestamp and
     counts current nodes without using the old typed edges.
+  - Related stores memory IDs and revision hashes without vault identity
+    metadata. A stale related projection still contributes edges whose IDs
+    match current visible memories. Retain a related projection only for the
+    vault that built it, including when a vault is replaced at the same path.
   - The typed projection stores an edge version and no node fingerprint.
     The mtime check is approximate. If an isolated memory changes without
     advancing the timestamps beyond the projection's timestamp, and its edge
