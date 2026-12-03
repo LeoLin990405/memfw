@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import sqlite3
+import sys
 import threading
 import uuid
 from collections.abc import Callable, Mapping, Sequence
@@ -330,6 +331,17 @@ class Runtime:
         self._recall_wiring: RecallWiring | None = None
         #: The time a usage signal is stamped with (a seam for tests).
         self.usage_clock: Callable[[], datetime] = lambda: datetime.now(UTC)
+        #: Bounded synchronous wait (seconds) for context metering writes (I6: 50 ms max).
+        self.context_metering_timeout_s: float = 0.05
+        self._context_metering_dropped: int = 0
+        self._metering_lock = threading.Lock()
+
+    @property
+    def context_metering_dropped(self) -> int:
+        """Number of context metering rows dropped after exceeding the 50 ms wait cap."""
+
+        with self._metering_lock:
+            return self._context_metering_dropped
 
     def ensure_index(self, repository: Repository | None = None) -> None:
         """Rebuild the memory index when it is stale (see ``ensure_search_index``).
@@ -461,7 +473,9 @@ class Runtime:
                 context_extended=from_vault.context_extended,
                 context_task=from_vault.context_task,
                 context_recall=from_vault.context_recall,
-                context_metering=bool(usage_enabled and from_vault.context_metering_flag),
+                context_metering=bool(
+                    from_vault.usage_enabled and from_vault.context_metering_flag and usage_enabled
+                ),
                 context_metering_flag=from_vault.context_metering_flag,
             )
             if cacheable:
@@ -1906,6 +1920,42 @@ class Runtime:
             kept.append(item_id)
         return tuple(kept)
 
+    def _run_context_metering(self, write_op: Callable[[], None]) -> None:
+        """Run one context metering write with a hard bounded sync wait (default 50 ms).
+
+        On timeout or SQLite lock timeout, drop the row, log ``context_metering_dropped``
+        to stderr, and increment ``context_metering_dropped``. Non-timeout failures are
+        swallowed silently without changing the response.
+        """
+
+        from memfw.usage import UsageStoreTimeoutError
+
+        max_wait = max(0.001, float(self.context_metering_timeout_s))
+        done = threading.Event()
+        timed_out = [False]
+
+        def runner() -> None:
+            try:
+                write_op()
+            except UsageStoreTimeoutError:
+                timed_out[0] = True
+            except Exception:  # noqa: BLE001 - best effort; metering failure never changes response
+                pass
+            finally:
+                done.set()
+
+        worker = threading.Thread(target=runner, name="memfw-context-metering", daemon=True)
+        try:
+            worker.start()
+        except Exception:  # noqa: BLE001 - thread exhaustion drops silently
+            return
+        finished = done.wait(max_wait)
+        if not finished or timed_out[0]:
+            with self._metering_lock:
+                self._context_metering_dropped += 1
+            sys.stderr.write("context_metering_dropped\n")
+            sys.stderr.flush()
+
     def _record_context_metering(
         self,
         repository: Repository,
@@ -1956,7 +2006,9 @@ class Runtime:
             }
             if _supports_kwarg(record_fn, "scope_hash"):
                 record_kwargs["scope_hash"] = self._context_scope_hash()
-            record_fn(**record_kwargs)
+            if _supports_kwarg(record_fn, "timeout"):
+                record_kwargs["timeout"] = min(0.04, max(0.001, self.context_metering_timeout_s))
+            self._run_context_metering(lambda: record_fn(**record_kwargs))
         except Exception:  # noqa: BLE001 - best effort; metering failure never changes response
             pass
 
@@ -2037,7 +2089,11 @@ class Runtime:
                     }
                     if _supports_kwarg(record_closing, "scope_hash"):
                         closing_kwargs["scope_hash"] = scope_hash
-                    record_closing(**closing_kwargs)
+                    if _supports_kwarg(record_closing, "timeout"):
+                        closing_kwargs["timeout"] = min(
+                            0.04, max(0.001, self.context_metering_timeout_s)
+                        )
+                    self._run_context_metering(lambda: record_closing(**closing_kwargs))
             except Exception:  # noqa: BLE001 - best effort; never alters closing response
                 pass
         return {

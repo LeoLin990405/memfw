@@ -39,6 +39,7 @@ import math
 import os
 import sqlite3
 import stat
+import time
 from collections.abc import Iterable, Sequence
 from contextlib import closing
 from datetime import UTC, datetime, timedelta
@@ -55,6 +56,7 @@ FILENAME: Final = "usage.sqlite3"
 DATA_DIR: Final = local_data.DATA_ROOT / "usage"
 DEFAULT_MAX_ROWS: Final = 100_000
 DEFAULT_MAX_AGE_DAYS: Final = 90
+CONTEXT_METERING_TIMEOUT_S: Final[float] = 0.05
 
 _SCHEMA = (
     "CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)",
@@ -129,6 +131,10 @@ def _cutoff_bounds(at: datetime, max_age_days: int) -> tuple[float, str, str]:
 
 class UsageStoreError(OSError):
     """The usage file is not a private regular file, or not a usage projection."""
+
+
+class UsageStoreTimeoutError(UsageStoreError):
+    """The usage projection could not be written within its bounded sync wait."""
 
 
 def vault_key(root: Path | str) -> str:
@@ -301,6 +307,7 @@ class SqliteUsageSink:
         call_id: str,
         slots: Sequence[tuple[str, int, int, str, int, Sequence[str]]],
         scope_hash: str = "",
+        timeout: float = CONTEXT_METERING_TIMEOUT_S,
     ) -> None:
         """Record one v=2 context assembly (one row per slot; ids and numbers only)."""
 
@@ -333,9 +340,19 @@ class SqliteUsageSink:
             )
             for slot_name, used_tokens_est, overflow, degraded, budget_tokens, item_ids in slots
         ]
+        bounded = max(0.001, float(timeout))
+        deadline = time.monotonic() + bounded
         try:
-            with closing(sqlite3.connect(self.path, timeout=5.0)) as connection:
-                connection.execute("PRAGMA journal_mode = DELETE")
+            with closing(sqlite3.connect(self.path, timeout=bounded)) as connection:
+                remaining_ms = max(1, int((deadline - time.monotonic()) * 1000))
+                connection.execute(f"PRAGMA busy_timeout = {remaining_ms}")
+                mode_row = connection.execute("PRAGMA journal_mode").fetchone()
+                if not mode_row or str(mode_row[0]).lower() != "delete":
+                    connection.execute("PRAGMA journal_mode = DELETE")
+                remaining_ms = int((deadline - time.monotonic()) * 1000)
+                if remaining_ms <= 0:
+                    raise UsageStoreTimeoutError("usage projection timed out")
+                connection.execute(f"PRAGMA busy_timeout = {remaining_ms}")
                 with connection:
                     self._init_context_schema(connection)
                     connection.executemany(
@@ -347,6 +364,11 @@ class SqliteUsageSink:
                         rows,
                     )
                     self._prune_locked(connection, cutoff_epoch, cutoff_utc_iso, cutoff_bound_iso)
+        except sqlite3.OperationalError as exc:
+            lowered = str(exc).lower()
+            if "locked" in lowered or "busy" in lowered:
+                raise UsageStoreTimeoutError(f"usage projection timed out: {exc}") from exc
+            raise UsageStoreError(f"usage projection not written: {exc}") from exc
         except sqlite3.Error as exc:
             raise UsageStoreError(f"usage projection not written: {exc}") from exc
         os.chmod(self.path, 0o600)
@@ -361,6 +383,7 @@ class SqliteUsageSink:
         cited_count: int,
         suggestion_count: int,
         scope_hash: str = "",
+        timeout: float = CONTEXT_METERING_TIMEOUT_S,
     ) -> None:
         """Record one ``phase="closing"`` call (single row with ``slot="closing"``)."""
 
@@ -370,9 +393,19 @@ class SqliteUsageSink:
         at_iso = at.isoformat()
         epoch = at_utc.timestamp()
         cutoff_epoch, cutoff_utc_iso, cutoff_bound_iso = _cutoff_bounds(at_utc, self.max_age_days)
+        bounded = max(0.001, float(timeout))
+        deadline = time.monotonic() + bounded
         try:
-            with closing(sqlite3.connect(self.path, timeout=5.0)) as connection:
-                connection.execute("PRAGMA journal_mode = DELETE")
+            with closing(sqlite3.connect(self.path, timeout=bounded)) as connection:
+                remaining_ms = max(1, int((deadline - time.monotonic()) * 1000))
+                connection.execute(f"PRAGMA busy_timeout = {remaining_ms}")
+                mode_row = connection.execute("PRAGMA journal_mode").fetchone()
+                if not mode_row or str(mode_row[0]).lower() != "delete":
+                    connection.execute("PRAGMA journal_mode = DELETE")
+                remaining_ms = int((deadline - time.monotonic()) * 1000)
+                if remaining_ms <= 0:
+                    raise UsageStoreTimeoutError("usage projection timed out")
+                connection.execute(f"PRAGMA busy_timeout = {remaining_ms}")
                 with connection:
                     self._init_context_schema(connection)
                     connection.execute(
@@ -401,6 +434,11 @@ class SqliteUsageSink:
                         ),
                     )
                     self._prune_locked(connection, cutoff_epoch, cutoff_utc_iso, cutoff_bound_iso)
+        except sqlite3.OperationalError as exc:
+            lowered = str(exc).lower()
+            if "locked" in lowered or "busy" in lowered:
+                raise UsageStoreTimeoutError(f"usage projection timed out: {exc}") from exc
+            raise UsageStoreError(f"usage projection not written: {exc}") from exc
         except sqlite3.Error as exc:
             raise UsageStoreError(f"usage projection not written: {exc}") from exc
         os.chmod(self.path, 0o600)
@@ -708,6 +746,7 @@ class SqliteUsageSink:
 
 
 __all__ = [
+    "CONTEXT_METERING_TIMEOUT_S",
     "DATA_DIR",
     "DEFAULT_MAX_AGE_DAYS",
     "DEFAULT_MAX_ROWS",
@@ -715,6 +754,7 @@ __all__ = [
     "SCHEMA_VERSION",
     "SqliteUsageSink",
     "UsageStoreError",
+    "UsageStoreTimeoutError",
     "projection_path",
     "vault_key",
 ]

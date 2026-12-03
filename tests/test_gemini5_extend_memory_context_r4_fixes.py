@@ -923,3 +923,181 @@ def test_i2_provider_wrong_slot_name_and_bad_exception_degrade_safely() -> None:
     assert by_name["recall"].degraded == "invalid"
     assert by_name["task"].degraded == "invalid"
     assert by_name["topics"].degraded == "error"
+
+
+# --- I4: metering requires BOTH YAML usage.enabled and context.metering -------
+
+
+def test_i4_metering_requires_yaml_usage_enabled_env_override_cannot_enable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """MEMFW_USAGE_SIGNAL=1 keeps memory_used working but cannot enable context metering."""
+
+    import sqlite3
+
+    from memfw.usage import projection_path
+
+    repo = _make_vault(
+        tmp_path,
+        extended=True,
+        metering=True,
+        usage_enabled=False,
+        record_access=False,
+    )
+    repo.add("Sample", "Synthetic sample body", memory_id="m-i4", privacy="shared")
+
+    # Env override turns usage_signal ON, but YAML runtime.usage.enabled is False.
+    from memfw.runtime.settings import resolve_settings
+
+    monkeypatch.setenv("MEMFW_USAGE_SIGNAL", "1")
+    settings_on = resolve_settings(environ=os.environ)
+    assert settings_on.usage_signal is True
+    rt_env_on = build_runtime(
+        repo.root, usage_signal=settings_on.usage_signal, record_access=False
+    )
+    rt_env_on.usage_clock = lambda: NOW
+    assert rt_env_on.usage_enabled() is True
+    assert rt_env_on.context_metering_enabled() is False
+
+    store = projection_path(repo.root)
+    rt_env_on.memory_context(v=2, slots=["core"], session_ref="s-i4", app="alpha", now=NOW)
+    assert not store.exists()
+
+    # Existing memory_used override behavior is preserved.
+    assert rt_env_on.memory_used(["m-i4"], "s-i4", app="alpha") == {"ok": True}
+    assert store.is_file()
+    with sqlite3.connect(store) as conn:
+        used_rows = conn.execute("SELECT memory_id FROM used").fetchall()
+        tables = {
+            r[0]
+            for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'").fetchall()
+        }
+    assert used_rows == [("m-i4",)]
+    assert "context_assemblies" not in tables
+
+    # Reverse combination: YAML usage=True & metering=True, env MEMFW_USAGE_SIGNAL=0 -> both OFF.
+    repo2 = _make_vault(
+        tmp_path / "r2",
+        extended=True,
+        metering=True,
+        usage_enabled=True,
+        record_access=False,
+    )
+    monkeypatch.setenv("MEMFW_USAGE_SIGNAL", "0")
+    settings_off = resolve_settings(environ=os.environ)
+    assert settings_off.usage_signal is False
+    rt_env_off = build_runtime(
+        repo2.root, usage_signal=settings_off.usage_signal, record_access=False
+    )
+    assert rt_env_off.usage_enabled() is False
+    assert rt_env_off.context_metering_enabled() is False
+    rt_env_off.memory_context(v=2, slots=["core"], session_ref="s-i4b", app="alpha", now=NOW)
+    assert not projection_path(repo2.root).exists()
+
+    # Both YAML switches True (no disabling override) -> context metering ON.
+    monkeypatch.delenv("MEMFW_USAGE_SIGNAL", raising=False)
+    settings_none = resolve_settings(environ=os.environ)
+    assert settings_none.usage_signal is None
+    rt_both_on = build_runtime(
+        repo2.root, usage_signal=settings_none.usage_signal, record_access=False
+    )
+    rt_both_on.usage_clock = lambda: NOW
+    assert rt_both_on.context_metering_enabled() is True
+    rt_both_on.memory_context(v=2, slots=["core"], session_ref="s-i4c", app="alpha", now=NOW)
+    assert projection_path(repo2.root).is_file()
+
+
+# --- I6: metering sync wait <= 50ms, drops row + logs stderr + increments -----
+
+
+def test_i6_metering_sqlite_lock_timeout_drops_row_and_bounds_latency(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """When usage SQLite is write-locked, metering drops within 50ms cap and logs stderr."""
+
+    import sqlite3
+
+    from memfw.usage import projection_path
+
+    repo = _make_vault(
+        tmp_path,
+        extended=True,
+        metering=True,
+        usage_enabled=True,
+        record_access=False,
+    )
+    rt = build_runtime(repo.root, record_access=False)
+    rt.usage_clock = lambda: NOW
+
+    # Seed the usage database with one clean call first.
+    first = rt.memory_context(v=2, slots=["core"], session_ref="s-seed", app="alpha", now=NOW)
+    assert first["v"] == 2
+    assert rt.context_metering_dropped == 0
+    store = projection_path(repo.root)
+    assert store.is_file()
+
+    # Hold an exclusive write transaction from a second connection.
+    locker = sqlite3.connect(store, isolation_level=None)
+    try:
+        locker.execute("BEGIN EXCLUSIVE")
+        capsys.readouterr()
+        t0 = time.monotonic()
+        second = rt.memory_context(
+            v=2, slots=["core"], session_ref="s-locked", app="alpha", now=NOW
+        )
+        elapsed = time.monotonic() - t0
+    finally:
+        locker.execute("ROLLBACK")
+        locker.close()
+
+    # Response is unaffected and did NOT wait 5 seconds.
+    assert second["v"] == 2
+    assert second["pack_version"] == first["pack_version"]
+    assert elapsed < 0.25
+    err = capsys.readouterr().err
+    assert "context_metering_dropped" in err
+    assert rt.context_metering_dropped == 1
+
+    # Confirm the dropped row was NOT written even after lock release.
+    time.sleep(0.05)
+    with sqlite3.connect(store) as conn:
+        sessions = {
+            r[0] for r in conn.execute("SELECT session_ref FROM context_assemblies").fetchall()
+        }
+    assert sessions == {"s-seed"}
+
+
+def test_i6_metering_slow_custom_sink_drops_at_50ms_cap(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A slow custom usage sink cannot delay response past the 50ms cap."""
+
+    repo = _make_vault(
+        tmp_path,
+        extended=True,
+        metering=True,
+        usage_enabled=True,
+        record_access=False,
+    )
+    release = threading.Event()
+
+    class SlowSink:
+        def record(self, signal: Any) -> None:
+            del signal
+
+        def record_context_assembly(self, **kwargs: Any) -> None:
+            del kwargs
+            release.wait(timeout=2.0)
+
+    rt = build_runtime(repo.root, record_access=False, usage_sink=SlowSink())
+    rt.usage_clock = lambda: NOW
+    capsys.readouterr()
+    t0 = time.monotonic()
+    res = rt.memory_context(v=2, slots=["core"], session_ref="s-slow", app="alpha", now=NOW)
+    elapsed = time.monotonic() - t0
+    release.set()
+
+    assert res["v"] == 2
+    assert elapsed < 0.25
+    assert "context_metering_dropped" in capsys.readouterr().err
+    assert rt.context_metering_dropped == 1
