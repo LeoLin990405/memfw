@@ -5,16 +5,21 @@ from __future__ import annotations
 import contextlib
 import io
 import json
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+import memfw_adapter_notebook_catalog.snapshot as snapshot_mod
 import pytest
 from memfw_adapter_notebook_catalog import NotebookCatalogProvider, factory
 from memfw_adapter_notebook_catalog.config import parse_config
 from memfw_adapter_notebook_catalog.snapshot import (
     NotebookRecord,
+    SnapshotError,
+    SnapshotMeta,
     SourceRecord,
+    read_snapshot_meta_and_stat_key,
     write_snapshot_atomic,
 )
 
@@ -595,3 +600,302 @@ def test_limit_caps_results_and_tenant_isolation_fails_closed(tmp_path: Path) ->
         as_of=None,
     )
     assert other_tenant == ()
+
+
+def test_read_snapshot_meta_and_stat_key_retries_once_on_atomic_rotation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    snap_dir = tmp_path / "snap-rot-ok"
+    gen1_notebooks = [
+        NotebookRecord(name="notebooks/gen1", display_name="Synthetic Gen1", sources=())
+    ]
+    gen2_notebooks = [
+        NotebookRecord(
+            name="notebooks/gen2",
+            display_name="Synthetic Gen2",
+            sources=(SourceRecord(name="notebooks/gen2/sources/s1", display_name="Gen2 Source"),),
+        )
+    ]
+    meta1 = write_snapshot_atomic(
+        snap_dir, gen1_notebooks, synced_at="2026-12-03T05:00:00Z", truncated=False
+    )
+
+    real_read_meta: Callable[[Path], SnapshotMeta] = snapshot_mod.read_snapshot_meta
+    real_stat_key: Callable[[Path, SnapshotMeta], tuple[int, int, int, int, int, int]] = (
+        snapshot_mod.snapshot_stat_key
+    )
+    read_calls = 0
+    stat_calls = 0
+    in_writer = False
+    meta2_holder: list[SnapshotMeta] = []
+
+    def _spy_read_meta(path: Path) -> SnapshotMeta:
+        nonlocal read_calls
+        if not in_writer:
+            read_calls += 1
+        return real_read_meta(path)
+
+    def _rotating_stat_key(
+        path: Path, meta: SnapshotMeta
+    ) -> tuple[int, int, int, int, int, int]:
+        nonlocal stat_calls, in_writer
+        stat_calls += 1
+        if stat_calls == 1:
+            assert meta == meta1
+            in_writer = True
+            try:
+                meta2 = write_snapshot_atomic(
+                    snap_dir,
+                    gen2_notebooks,
+                    synced_at="2026-12-03T05:05:00Z",
+                    truncated=False,
+                )
+            finally:
+                in_writer = False
+            meta2_holder.append(meta2)
+            assert meta2.data_file != meta1.data_file
+            assert not (snap_dir / meta1.data_file).exists()
+        return real_stat_key(path, meta)
+
+    monkeypatch.setattr(snapshot_mod, "read_snapshot_meta", _spy_read_meta)
+    monkeypatch.setattr(snapshot_mod, "snapshot_stat_key", _rotating_stat_key)
+
+    got_meta, got_key = read_snapshot_meta_and_stat_key(snap_dir)
+    assert read_calls == 2
+    assert stat_calls == 2
+    assert len(meta2_holder) == 1
+    assert got_meta == meta2_holder[0]
+    assert got_key == real_stat_key(snap_dir, meta2_holder[0])
+
+
+def test_read_snapshot_meta_and_stat_key_fails_closed_when_data_file_did_not_rotate(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    snap_dir = tmp_path / "snap-no-rot"
+    meta1 = write_snapshot_atomic(
+        snap_dir,
+        [NotebookRecord(name="notebooks/gen1", display_name="Synthetic Gen1", sources=())],
+        synced_at="2026-12-03T05:00:00Z",
+        truncated=False,
+    )
+    (snap_dir / meta1.data_file).unlink()
+
+    real_read_meta: Callable[[Path], SnapshotMeta] = snapshot_mod.read_snapshot_meta
+    real_stat_key: Callable[[Path, SnapshotMeta], tuple[int, int, int, int, int, int]] = (
+        snapshot_mod.snapshot_stat_key
+    )
+    read_calls = 0
+    stat_calls = 0
+
+    def _spy_read_meta(path: Path) -> SnapshotMeta:
+        nonlocal read_calls
+        read_calls += 1
+        return real_read_meta(path)
+
+    def _spy_stat_key(
+        path: Path, meta: SnapshotMeta
+    ) -> tuple[int, int, int, int, int, int]:
+        nonlocal stat_calls
+        stat_calls += 1
+        return real_stat_key(path, meta)
+
+    monkeypatch.setattr(snapshot_mod, "read_snapshot_meta", _spy_read_meta)
+    monkeypatch.setattr(snapshot_mod, "snapshot_stat_key", _spy_stat_key)
+
+    with pytest.raises(SnapshotError) as exc_info:
+        read_snapshot_meta_and_stat_key(snap_dir)
+    assert exc_info.value.code == "invalid_snapshot"
+    assert read_calls == 2
+    assert stat_calls == 1
+
+
+def test_read_snapshot_meta_and_stat_key_fails_closed_on_second_stat_failure_no_loop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    snap_dir = tmp_path / "snap-double-rot"
+    write_snapshot_atomic(
+        snap_dir,
+        [NotebookRecord(name="notebooks/gen1", display_name="Synthetic Gen1", sources=())],
+        synced_at="2026-12-03T05:00:00Z",
+        truncated=False,
+    )
+
+    real_read_meta: Callable[[Path], SnapshotMeta] = snapshot_mod.read_snapshot_meta
+    real_stat_key: Callable[[Path, SnapshotMeta], tuple[int, int, int, int, int, int]] = (
+        snapshot_mod.snapshot_stat_key
+    )
+    read_calls = 0
+    stat_calls = 0
+    in_writer = False
+
+    def _spy_read_meta(path: Path) -> SnapshotMeta:
+        nonlocal read_calls
+        if not in_writer:
+            read_calls += 1
+        return real_read_meta(path)
+
+    def _double_rotating_stat_key(
+        path: Path, meta: SnapshotMeta
+    ) -> tuple[int, int, int, int, int, int]:
+        nonlocal stat_calls, in_writer
+        stat_calls += 1
+        next_gen = stat_calls + 1
+        in_writer = True
+        try:
+            write_snapshot_atomic(
+                snap_dir,
+                [
+                    NotebookRecord(
+                        name=f"notebooks/gen{next_gen}",
+                        display_name=f"Synthetic Gen{next_gen}",
+                        sources=(),
+                    )
+                ],
+                synced_at=f"2026-12-03T05:0{next_gen}:00Z",
+                truncated=False,
+            )
+        finally:
+            in_writer = False
+        return real_stat_key(path, meta)
+
+    monkeypatch.setattr(snapshot_mod, "read_snapshot_meta", _spy_read_meta)
+    monkeypatch.setattr(snapshot_mod, "snapshot_stat_key", _double_rotating_stat_key)
+
+    with pytest.raises(SnapshotError) as exc_info:
+        read_snapshot_meta_and_stat_key(snap_dir)
+    assert exc_info.value.code == "invalid_snapshot"
+    assert read_calls == 2
+    assert stat_calls == 2
+
+
+def test_provider_available_and_search_succeed_across_atomic_generation_rotation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    snap_dir = tmp_path / "snap-provider-rot"
+    now = datetime(2026, 12, 3, 6, 0, tzinfo=UTC)
+    write_snapshot_atomic(
+        snap_dir,
+        [
+            NotebookRecord(
+                name="notebooks/gen1",
+                display_name="Synthetic Alpha Orbit",
+                sources=(),
+            )
+        ],
+        synced_at="2026-12-03T05:00:00Z",
+        truncated=False,
+    )
+
+    provider = NotebookCatalogProvider(
+        parse_config({"snapshot_dir": str(snap_dir), "privacy": "shared"}),
+        clock=lambda: now,
+    )
+    # Warm the provider cache on gen-1 first.
+    warm = provider.search(
+        "alpha",
+        limit=5,
+        budget=RecallBudget(timeout_seconds=2.0),
+        tenant="",
+        as_of=None,
+    )
+    assert [c.ref for c in warm] == ["notebooks/gen1"]
+
+    real_stat_key: Callable[[Path, SnapshotMeta], tuple[int, int, int, int, int, int]] = (
+        snapshot_mod.snapshot_stat_key
+    )
+
+    def _rotate_once_on_first_stat(
+        next_records: list[NotebookRecord], next_synced_at: str
+    ) -> list[int]:
+        calls = [0]
+
+        def _wrapped(
+            path: Path, meta: SnapshotMeta
+        ) -> tuple[int, int, int, int, int, int]:
+            calls[0] += 1
+            if calls[0] == 1:
+                write_snapshot_atomic(
+                    snap_dir,
+                    next_records,
+                    synced_at=next_synced_at,
+                    truncated=False,
+                )
+            return real_stat_key(path, meta)
+
+        monkeypatch.setattr(snapshot_mod, "snapshot_stat_key", _wrapped)
+        return calls
+
+    # 1) available() succeeds transparently across gen-1 -> gen-2 rotation.
+    avail_calls = _rotate_once_on_first_stat(
+        [
+            NotebookRecord(
+                name="notebooks/gen2",
+                display_name="Synthetic Nebula Optics",
+                sources=(
+                    SourceRecord(
+                        name="notebooks/gen2/sources/s1",
+                        display_name="Synthetic Prism Calibration",
+                    ),
+                ),
+            )
+        ],
+        "2026-12-03T05:10:00Z",
+    )
+    avail = provider.available()
+    assert avail.available is True
+    assert avail.reason == ""
+    assert avail_calls[0] == 2
+
+    # 2) search() (via _read_fresh_snapshot) succeeds transparently across gen-2 -> gen-3 rotation.
+    search_calls = _rotate_once_on_first_stat(
+        [
+            NotebookRecord(
+                name="notebooks/gen3",
+                display_name="Synthetic Pulsar Atlas",
+                sources=(
+                    SourceRecord(
+                        name="notebooks/gen3/sources/s1",
+                        display_name="Synthetic Radio Timing",
+                    ),
+                ),
+            )
+        ],
+        "2026-12-03T05:20:00Z",
+    )
+    candidates = provider.search(
+        "pulsar",
+        limit=5,
+        budget=RecallBudget(timeout_seconds=2.0),
+        tenant="",
+        as_of=None,
+    )
+    assert search_calls[0] == 2
+    assert [c.ref for c in candidates] == ["notebooks/gen3"]
+
+    # 3) search_pointers() also returns gen-4 rows transparently across gen-3 -> gen-4 rotation.
+    ptr_calls = _rotate_once_on_first_stat(
+        [
+            NotebookRecord(
+                name="notebooks/gen4",
+                display_name="Synthetic Quasar Catalog",
+                sources=(
+                    SourceRecord(
+                        name="notebooks/gen4/sources/s1",
+                        display_name="Synthetic Redshift Survey",
+                    ),
+                ),
+            )
+        ],
+        "2026-12-03T05:30:00Z",
+    )
+    rows = provider.search_pointers(
+        "quasar",
+        limit=5,
+        budget=RecallBudget(timeout_seconds=2.0),
+        tenant="",
+        as_of=None,
+    )
+    assert ptr_calls[0] == 2
+    assert len(rows) == 1
+    assert rows[0]["title"] == "Synthetic Quasar Catalog"
+    assert rows[0]["synced_at"] == "2026-12-03T05:30:00Z"

@@ -13,6 +13,7 @@ import stat
 import sys
 import threading
 import time
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -48,6 +49,7 @@ from memfw_adapter_notebook_catalog.sync import (
     EXIT_OK,
     EXIT_TEMPFAIL,
     RateLimiter,
+    _has_top_level_json_flag,
     format_status,
     main,
     parse_argv,
@@ -1337,3 +1339,169 @@ def test_parse_argv_variants_and_bad_args(
 
     assert main(["--snapshot-dir", str(tmp_path)]) == EXIT_BAD_ARGS
     assert capsys.readouterr().err == "error: bad_args\n"
+
+
+def test_format_status_succeeds_across_atomic_generation_rotation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    snap_dir = tmp_path / "status_rot_snap"
+    gen1_records = [
+        NotebookRecord(
+            name="notebooks/gen1",
+            display_name="Synthetic Gen1",
+            sources=(SourceRecord(name="notebooks/gen1/sources/s1", display_name="Gen1 Src1"),),
+        )
+    ]
+    gen2_records = [
+        NotebookRecord(
+            name="notebooks/gen2-a",
+            display_name="Synthetic Gen2 A",
+            sources=(
+                SourceRecord(name="notebooks/gen2-a/sources/s1", display_name="Gen2 Src1"),
+                SourceRecord(name="notebooks/gen2-a/sources/s2", display_name="Gen2 Src2"),
+            ),
+        ),
+        NotebookRecord(
+            name="notebooks/gen2-b",
+            display_name="Synthetic Gen2 B",
+            sources=(SourceRecord(name="notebooks/gen2-b/sources/s1", display_name="Gen2 Src3"),),
+        ),
+    ]
+    meta1 = write_snapshot_atomic(
+        snap_dir, gen1_records, synced_at="2026-05-01T10:00:00Z", truncated=False
+    )
+
+    real_stat_key: Callable[[Path, SnapshotMeta], tuple[int, int, int, int, int, int]] = (
+        snapshot_mod.snapshot_stat_key
+    )
+    stat_calls = 0
+
+    def _rotating_stat_key(
+        path: Path, meta: SnapshotMeta
+    ) -> tuple[int, int, int, int, int, int]:
+        nonlocal stat_calls
+        stat_calls += 1
+        if stat_calls == 1:
+            assert meta == meta1
+            meta2 = write_snapshot_atomic(
+                snap_dir,
+                gen2_records,
+                synced_at="2026-05-01T12:00:00Z",
+                truncated=True,
+            )
+            assert meta2.data_file != meta1.data_file
+            assert not (snap_dir / meta1.data_file).exists()
+        return real_stat_key(path, meta)
+
+    monkeypatch.setattr(snapshot_mod, "snapshot_stat_key", _rotating_stat_key)
+
+    code, payload = format_status(
+        snap_dir, now_fn=lambda: datetime(2026, 5, 1, 14, 0, 0, tzinfo=UTC)
+    )
+    assert stat_calls == 2
+    assert code == EXIT_OK
+    assert payload == {
+        "exists": True,
+        "schema_version": SCHEMA_VERSION,
+        "synced_at": "2026-05-01T12:00:00Z",
+        "notebook_count": 2,
+        "source_count": 3,
+        "truncated": True,
+        "age_hours": 2.0,
+    }
+
+
+@pytest.mark.parametrize(
+    ("argv", "expected"),
+    [
+        (["--json"], True),
+        (["--status", "--json"], True),
+        (["--snapshot-dir", "/tmp/snap", "--json"], True),
+        (["--snapshot-dir=/tmp/snap", "--json"], True),
+        (["--snapshot-dir", "--json"], False),
+        (["--call-timeout", "--json"], False),
+        (["--now", "--json"], False),
+        (["--max-rpm", "--json"], False),
+        (["--max-notebooks", "--json"], False),
+        (["--json=true"], False),
+        (["--server-command", "fake-mcp", "--json"], True),
+        (["--server-command=fake-mcp", "--json"], True),
+        (["--server-command", "--", "fake-mcp", "--json"], False),
+        (["--", "--json"], False),
+        (["--json", "--", "fake-mcp"], True),
+        (["--server-command", "fake-mcp", "--snapshot-dir", "--json"], False),
+        (["--unknown-flag", "--json"], True),
+    ],
+)
+def test_has_top_level_json_flag_edge_cases(argv: list[str], expected: bool) -> None:
+    assert _has_top_level_json_flag(argv) is expected
+
+
+@pytest.mark.parametrize(
+    ("argv", "expected"),
+    [
+        (["--snapshot-dir", "/tmp/snap", "--status"], False),
+        (["--snapshot-dir", "/tmp/snap", "--status", "--json"], True),
+        (["--snapshot-dir=/tmp/snap", "--status", "--json"], True),
+        (["--snapshot-dir", "--json", "--status"], False),
+        (["--snapshot-dir", "/tmp/snap", "--server-command", "fake-mcp", "--json"], True),
+        (["--snapshot-dir", "/tmp/snap", "--server-command=fake-mcp", "--json"], True),
+        (
+            ["--snapshot-dir", "/tmp/snap", "--server-command", "--", "fake-mcp", "--json"],
+            False,
+        ),
+        (["--snapshot-dir", "/tmp/snap", "--", "fake-mcp", "--json"], False),
+        (["--snapshot-dir", "/tmp/snap", "--json", "--", "fake-mcp"], True),
+        (
+            ["--snapshot-dir", "/tmp/snap", "--call-timeout", "5", "--status", "--json"],
+            True,
+        ),
+        (
+            ["--snapshot-dir", "/tmp/snap", "--max-rpm=10", "--max-notebooks=20", "--status"],
+            False,
+        ),
+        (["--server-command", "fake-mcp", "--snapshot-dir", "--json"], False),
+    ],
+)
+def test_has_top_level_json_flag_matches_parse_argv_parity(
+    argv: list[str], expected: bool
+) -> None:
+    parsed = parse_argv(argv)
+    assert parsed.as_json is expected
+    assert _has_top_level_json_flag(argv) == parsed.as_json
+
+
+@pytest.mark.parametrize(
+    ("argv_template", "expect_json"),
+    [
+        (["--snapshot-dir", "--json", "--unknown-flag"], False),
+        (["--call-timeout", "--json", "--snapshot-dir", "{snap}", "--status"], False),
+        (["--server-command", "--", "fake", "--json", "--bad"], False),
+        (["--", "fake", "--json"], False),
+        (["--json", "--unknown-flag"], True),
+        (["--json", "--", "fake-mcp"], True),
+        (
+            ["--snapshot-dir", "{snap}", "--server-command", "fake", "--json", "--unknown-flag"],
+            True,
+        ),
+    ],
+)
+def test_main_error_envelope_matches_top_level_json_flag(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    argv_template: list[str],
+    expect_json: bool,
+) -> None:
+    argv = [token.replace("{snap}", str(tmp_path)) for token in argv_template]
+    assert _has_top_level_json_flag(argv) is expect_json
+
+    exit_code = main(argv)
+    captured = capsys.readouterr()
+
+    assert exit_code == EXIT_BAD_ARGS
+    if expect_json:
+        assert captured.err == ""
+        assert json.loads(captured.out) == {"ok": False, "reason": "bad_args"}
+    else:
+        assert captured.out == ""
+        assert captured.err == "error: bad_args\n"
