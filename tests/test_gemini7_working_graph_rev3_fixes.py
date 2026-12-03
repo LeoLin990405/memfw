@@ -305,3 +305,118 @@ def test_i4_regular_wal_or_shm_sidecar_rejected(tmp_path: Path) -> None:
             assert sidecar.read_bytes() == b"preexisting-sidecar"
         finally:
             sidecar.unlink()
+
+
+# ---------------------------------------------------------------------------
+# Step 2: C2 (case-insensitive alias & hardlinked DB / sidecar vault boundary)
+# ---------------------------------------------------------------------------
+
+
+def test_c2_case_insensitive_alias_rejected_without_touching_vault(tmp_path: Path) -> None:
+    """C2: WORKING (vault) vs working (store dir) on case-insensitive FS fails closed."""
+    home = tmp_path / "home"
+    home.mkdir()
+    vault = home / ".local" / "share" / "memfw" / "WORKING"
+    vault.mkdir(parents=True)
+    os.chmod(vault, 0o755)
+    marker = vault / "vault-marker.txt"
+    marker.write_bytes(b"vault-bytes-unchanged")
+    os.chmod(marker, 0o644)
+
+    working_alias_dir = home / ".local" / "share" / "memfw" / "working"
+    if not working_alias_dir.exists() or not os.path.samefile(vault, working_alias_dir):
+        pytest.skip("filesystem is case-sensitive")
+
+    vault_files_before = sorted(p.name for p in vault.iterdir())
+    vault_mode_before = os.stat(vault).st_mode & 0o777
+    marker_bytes_before = marker.read_bytes()
+    marker_mode_before = os.stat(marker).st_mode & 0o777
+
+    store = SqliteWorkingGraphStore(
+        working_alias_dir / "alias.sqlite3",
+        vault_root=vault,
+        home=home,
+        clock=lambda: NOW,
+    )
+    with pytest.raises(WorkingStoreError, match="store_unavailable"):
+        store.update(
+            app="appx",
+            session_ref="s1",
+            ops=[{"op": "add", "id": "g1", "type": "goal", "text": "must fail"}],
+        )
+    with pytest.raises(WorkingStoreError, match="store_unavailable"):
+        store.read(app="appx", session_ref="s1")
+
+    assert sorted(p.name for p in vault.iterdir()) == vault_files_before
+    assert (os.stat(vault).st_mode & 0o777) == vault_mode_before
+    assert marker.read_bytes() == marker_bytes_before
+    assert (os.stat(marker).st_mode & 0o777) == marker_mode_before
+
+
+def test_c2_hardlinked_main_db_into_vault_rejected_without_modifying_vault(
+    tmp_path: Path,
+) -> None:
+    """C2: hardlinking a valid working DB inside vault rejects read/update and preserves vault."""
+    home, vault, store = _make_store(tmp_path)
+    store.update(
+        app="appx",
+        session_ref="s1",
+        ops=[{"op": "add", "id": "g0", "type": "goal", "text": "seed"}],
+    )
+    os.chmod(store.path, 0o644)
+
+    vault_alias = vault / "hardlinked-in-vault.sqlite3"
+    os.link(store.path, vault_alias)
+    vault_files_before = sorted(p.name for p in vault.iterdir())
+    bytes_before = vault_alias.read_bytes()
+    mode_before = os.stat(vault_alias).st_mode & 0o777
+
+    with pytest.raises(WorkingStoreError, match="store_unavailable"):
+        store.read(app="appx", session_ref="s1")
+    with pytest.raises(WorkingStoreError, match="store_unavailable"):
+        store.read_for_context(app="appx", session_ref="s1")
+    with pytest.raises(WorkingStoreError, match="store_unavailable"):
+        store.update(
+            app="appx",
+            session_ref="s1",
+            ops=[{"op": "add", "id": "g1", "type": "finding", "text": "must fail"}],
+        )
+
+    assert sorted(p.name for p in vault.iterdir()) == vault_files_before
+    assert vault_alias.read_bytes() == bytes_before
+    assert (os.stat(vault_alias).st_mode & 0o777) == mode_before
+
+
+def test_c2_hardlinked_journal_sidecar_rejected_without_modifying_vault(
+    tmp_path: Path,
+) -> None:
+    """C2: hardlinked -journal sidecar pointing into vault is rejected before SQLite opens."""
+    home, vault, store = _make_store(tmp_path)
+    store.update(
+        app="appx",
+        session_ref="s1",
+        ops=[{"op": "add", "id": "g0", "type": "goal", "text": "seed"}],
+    )
+
+    vault_file = vault / "sidecar-target.bin"
+    vault_file.write_bytes(b"vault-sidecar-bytes")
+    os.chmod(vault_file, 0o644)
+    journal_path = Path(f"{store.path}-journal")
+    os.link(vault_file, journal_path)
+
+    vault_files_before = sorted(p.name for p in vault.iterdir())
+    bytes_before = vault_file.read_bytes()
+    mode_before = os.stat(vault_file).st_mode & 0o777
+
+    with pytest.raises(WorkingStoreError, match="store_unavailable"):
+        store.read(app="appx", session_ref="s1")
+    with pytest.raises(WorkingStoreError, match="store_unavailable"):
+        store.update(
+            app="appx",
+            session_ref="s1",
+            ops=[{"op": "add", "id": "g1", "type": "finding", "text": "must fail"}],
+        )
+
+    assert sorted(p.name for p in vault.iterdir()) == vault_files_before
+    assert vault_file.read_bytes() == bytes_before
+    assert (os.stat(vault_file).st_mode & 0o777) == mode_before

@@ -230,6 +230,85 @@ class SqliteWorkingGraphStore:
 
     # --- path / fd security helpers ------------------------------------------
 
+    def _vault_dev_ino_and_ancestors(
+        self,
+    ) -> tuple[tuple[int, int], set[tuple[int, int]]] | None:
+        """Return ``(vault_id, strict_ancestor_ids)`` when ``self.vault_root`` exists."""
+
+        if self.vault_root is None:
+            return None
+        try:
+            vault_st = os.stat(self.vault_root)
+        except FileNotFoundError:
+            return None
+        except OSError as exc:
+            raise WorkingStoreError("store_unavailable") from exc
+        vault_id = (vault_st.st_dev, vault_st.st_ino)
+        ancestors: set[tuple[int, int]] = set()
+        try:
+            resolved = self.vault_root.expanduser().resolve()
+            for anc in resolved.parents:
+                try:
+                    a_st = os.stat(anc)
+                except OSError:
+                    break
+                a_id = (a_st.st_dev, a_st.st_ino)
+                if a_id != vault_id:
+                    ancestors.add(a_id)
+        except OSError:
+            pass
+        return vault_id, ancestors
+
+    def _assert_dir_fd_outside_vault(self, dir_fd: int) -> None:
+        """Verify ``dir_fd`` and its ancestor chain are distinct from ``vault_root`` by (dev, ino).
+
+        Defeats case-insensitive filesystem aliases (e.g. ``WORKING`` vs ``working``),
+        bind mounts, and symlinked prefixes before any ``mkdir`` or ``fchmod`` runs (C2).
+        """
+
+        vault_info = self._vault_dev_ino_and_ancestors()
+        if vault_info is None:
+            return
+        vault_id, vault_ancestors = vault_info
+        try:
+            cur_st = os.fstat(dir_fd)
+        except OSError as exc:
+            raise WorkingStoreError("store_unavailable") from exc
+        cur_id = (cur_st.st_dev, cur_st.st_ino)
+        if cur_id == vault_id:
+            raise WorkingStoreError("store_unavailable")
+        if cur_id in vault_ancestors:
+            return
+
+        # Walk up via opened directory descriptors ("..") until we either:
+        # - hit vault_id -> reject (dir_fd is inside vault_root),
+        # - hit a strict ancestor of vault_root -> proven disjoint (directory tree),
+        # - or reach filesystem root.
+        walk_fd: int | None = None
+        dir_flags = os.O_RDONLY | _O_DIRECTORY
+        try:
+            step_fd = dir_fd
+            while True:
+                p_st = os.stat("..", dir_fd=step_fd)
+                p_id = (p_st.st_dev, p_st.st_ino)
+                if p_id == vault_id:
+                    raise WorkingStoreError("store_unavailable")
+                if p_id == cur_id or p_id in vault_ancestors:
+                    break
+                cur_id = p_id
+                next_fd = os.open("..", dir_flags, dir_fd=step_fd)
+                if walk_fd is not None:
+                    os.close(walk_fd)
+                walk_fd = next_fd
+                step_fd = walk_fd
+        except WorkingStoreError:
+            raise
+        except OSError as exc:
+            raise WorkingStoreError("store_unavailable") from exc
+        finally:
+            if walk_fd is not None:
+                os.close(walk_fd)
+
     def _assert_outside_vault(self) -> None:
         if self.vault_root is None:
             return
@@ -253,6 +332,19 @@ class SqliteWorkingGraphStore:
             ):
                 if candidate == target or target in candidate.parents:
                     raise WorkingStoreError("store_unavailable")
+
+            # Also check every existing ancestor of store_parent_abs by (st_dev, st_ino)
+            # to catch case-insensitive filesystem aliases before any mkdir/chmod occurs.
+            vault_info = self._vault_dev_ino_and_ancestors()
+            if vault_info is not None:
+                vault_id, _ = vault_info
+                for anc in (store_parent_abs, *store_parent_abs.parents):
+                    try:
+                        st = os.stat(anc)
+                    except OSError:
+                        continue
+                    if (st.st_dev, st.st_ino) == vault_id:
+                        raise WorkingStoreError("store_unavailable")
         except WorkingStoreError:
             raise
         except (OSError, RuntimeError) as exc:
@@ -300,6 +392,11 @@ class SqliteWorkingGraphStore:
         for idx, part in enumerate(parts):
             is_leaf = idx == len(parts) - 1
             try:
+                self._assert_dir_fd_outside_vault(cur_fd)
+            except WorkingStoreError:
+                os.close(cur_fd)
+                raise
+            try:
                 next_fd = os.open(part, nofollow_flags, dir_fd=cur_fd)
             except FileNotFoundError:
                 if not create:
@@ -322,8 +419,17 @@ class SqliteWorkingGraphStore:
                 raise WorkingStoreError("store_unavailable") from exc
             os.close(cur_fd)
             cur_fd = next_fd
+            try:
+                self._assert_dir_fd_outside_vault(cur_fd)
+            except WorkingStoreError:
+                os.close(cur_fd)
+                raise
             if is_leaf and create:
-                self._tighten_dir_fd(cur_fd)
+                try:
+                    self._tighten_dir_fd(cur_fd)
+                except WorkingStoreError:
+                    os.close(cur_fd)
+                    raise
         return cur_fd
 
     def _open_leaf_dir_fd(self, directory: Path, *, create: bool) -> int | None:
@@ -334,6 +440,7 @@ class SqliteWorkingGraphStore:
             if not create:
                 return None
             try:
+                self._assert_outside_vault()
                 directory.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
                 os.mkdir(directory, 0o700)
             except FileExistsError:
@@ -346,8 +453,13 @@ class SqliteWorkingGraphStore:
                 raise WorkingStoreError("store_unavailable") from exc
         except OSError as exc:
             raise WorkingStoreError("store_unavailable") from exc
-        if create:
-            self._tighten_dir_fd(dir_fd)
+        try:
+            self._assert_dir_fd_outside_vault(dir_fd)
+            if create:
+                self._tighten_dir_fd(dir_fd)
+        except WorkingStoreError:
+            os.close(dir_fd)
+            raise
         return dir_fd
 
     @staticmethod
@@ -387,7 +499,7 @@ class SqliteWorkingGraphStore:
             return
         except OSError as exc:
             raise WorkingStoreError("store_unavailable") from exc
-        if not stat.S_ISREG(st.st_mode):
+        if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
             raise WorkingStoreError("store_unavailable")
 
     @staticmethod
@@ -422,7 +534,11 @@ class SqliteWorkingGraphStore:
             st = os.stat(filename, dir_fd=dir_fd, follow_symlinks=False)
         except OSError as exc:
             raise WorkingStoreError("store_unavailable") from exc
-        if not stat.S_ISREG(st.st_mode) or (st.st_dev, st.st_ino) != expected_id:
+        if (
+            not stat.S_ISREG(st.st_mode)
+            or st.st_nlink != 1
+            or (st.st_dev, st.st_ino) != expected_id
+        ):
             raise WorkingStoreError("store_unavailable")
         self._check_no_bad_sidecars(dir_fd, filename)
 
@@ -478,7 +594,7 @@ class SqliteWorkingGraphStore:
         except OSError as exc:
             raise WorkingStoreError("store_unavailable") from exc
 
-        if not stat.S_ISREG(st.st_mode) or st.st_size < _SQLITE_HEADER_SIZE:
+        if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1 or st.st_size < _SQLITE_HEADER_SIZE:
             raise WorkingStoreError("store_unavailable")
         file_id = (st.st_dev, st.st_ino)
         self._check_no_bad_sidecars(dir_fd, filename)
@@ -492,7 +608,11 @@ class SqliteWorkingGraphStore:
 
         try:
             st = os.stat(filename, dir_fd=dir_fd, follow_symlinks=False)
-            if not stat.S_ISREG(st.st_mode) or (st.st_dev, st.st_ino) != expected_id:
+            if (
+                not stat.S_ISREG(st.st_mode)
+                or st.st_nlink != 1
+                or (st.st_dev, st.st_ino) != expected_id
+            ):
                 raise WorkingStoreError("store_unavailable")
             getuid = getattr(os, "getuid", None)
             if stat.S_IMODE(st.st_mode) != 0o600 and (getuid is None or st.st_uid == getuid()):
@@ -528,6 +648,7 @@ class SqliteWorkingGraphStore:
         tmp_name = f".tmp-working-{os.getpid()}-{secrets.token_hex(8)}.sqlite3"
         tmp_path = self.path.parent / tmp_name
         tmp_fd: int | None = None
+        raced = False
         try:
             tmp_fd = os.open(
                 tmp_name,
@@ -558,7 +679,7 @@ class SqliteWorkingGraphStore:
                 os.link(tmp_name, filename, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
             except FileExistsError:
                 # Race: another writer or pre-planted entry appeared; fall through to verify it.
-                pass
+                raced = True
         except (sqlite3.Error, OSError) as exc:
             raise WorkingStoreError("store_unavailable") from exc
         finally:
@@ -570,7 +691,16 @@ class SqliteWorkingGraphStore:
                 except OSError:
                     pass
 
-        file_id = self._stat_and_verify_existing_db(dir_fd, filename)
+        file_id: tuple[int, int] | None = None
+        attempts = 5 if raced else 1
+        for attempt in range(attempts):
+            try:
+                file_id = self._stat_and_verify_existing_db(dir_fd, filename)
+                break
+            except WorkingStoreError:
+                if attempt + 1 >= attempts:
+                    raise
+                time.sleep(0.002)
         if file_id is None:
             raise WorkingStoreError("store_unavailable")
         self._verify_meta_kind_ro(dir_fd, filename, file_id)
