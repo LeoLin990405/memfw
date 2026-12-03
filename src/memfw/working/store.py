@@ -2,13 +2,15 @@
 
 Stored at ``<home>/.local/share/memfw/working/<vault_key>.sqlite3``, isolated by
 ``(app, session_ref)``. Hardened against symlink and TOCTOU attacks via
-``dir_fd`` + ``O_NOFOLLOW`` + atomic ``os.link`` initialization + ``(dev, ino)``
+``dir_fd`` + ``O_NOFOLLOW`` + exclusive rename initialization + ``(dev, ino)``
 re-verification. Never writes the vault and never leaks filesystem or SQLite
 details in client-facing errors.
 """
 
 from __future__ import annotations
 
+import ctypes
+import errno
 import json
 import os
 import secrets
@@ -100,6 +102,27 @@ def _dir_lock(dir_fd: int, *, exclusive: bool) -> Iterator[None]:
             fcntl.flock(dir_fd, fcntl.LOCK_UN)
         except OSError:
             pass
+
+
+def _publish_new_store(dir_fd: int, temp_name: str, filename: str) -> None:
+    """Rename within the directory without overwriting a competing destination."""
+
+    libc = ctypes.CDLL(None, use_errno=True)
+    if sys.platform == "darwin":
+        rename = getattr(libc, "renameatx_np", None)
+        flag = 0x00000004  # RENAME_EXCL
+    elif sys.platform.startswith("linux"):
+        rename = getattr(libc, "renameat2", None)
+        flag = 1  # RENAME_NOREPLACE
+    else:
+        rename = None
+    if rename is None:
+        raise OSError(errno.ENOTSUP, "exclusive rename unavailable")
+    rename.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+    rename.restype = ctypes.c_int
+    if rename(dir_fd, os.fsencode(temp_name), dir_fd, os.fsencode(filename), flag) != 0:
+        error = ctypes.get_errno()
+        raise OSError(error, os.strerror(error))
 
 
 _SCHEMA: Final[tuple[str, ...]] = (
@@ -837,11 +860,12 @@ class SqliteWorkingGraphStore:
             raise WorkingStoreError("store_unavailable") from exc
 
     def _initialize_new_store(self, dir_fd: int, filename: str) -> tuple[int, int]:
-        """Create a brand-new 0600 SQLite store atomically via temp file + ``os.link``."""
+        """Build the 0600 SQLite store privately, then exclusively publish it."""
 
         tmp_name = f".tmp-working-{os.getpid()}-{secrets.token_hex(8)}.sqlite3"
         tmp_path = self.path.parent / tmp_name
         tmp_fd: int | None = None
+        temp_id: tuple[int, int] | None = None
         try:
             tmp_fd = os.open(
                 tmp_name,
@@ -849,13 +873,16 @@ class SqliteWorkingGraphStore:
                 0o600,
                 dir_fd=dir_fd,
             )
+            temp_stat = os.fstat(tmp_fd)
+            temp_id = (temp_stat.st_dev, temp_stat.st_ino)
             os.fchmod(tmp_fd, 0o600)
             os.close(tmp_fd)
             tmp_fd = None
 
-            self._check_no_bad_sidecars(dir_fd, tmp_name)
+            self._verify_same_regular_file(dir_fd, tmp_name, temp_id)
             tmp_uri = f"{tmp_path.absolute().as_uri()}?mode=rw"
             with closing(sqlite3.connect(tmp_uri, uri=True, timeout=5.0)) as conn:
+                self._verify_same_regular_file(dir_fd, tmp_name, temp_id)
                 conn.execute("PRAGMA journal_mode = DELETE")
                 with conn:
                     for stmt in _SCHEMA:
@@ -868,29 +895,26 @@ class SqliteWorkingGraphStore:
                         "INSERT OR REPLACE INTO meta (key, value) VALUES ('schema_version', ?)",
                         (str(SCHEMA_VERSION),),
                     )
-            # Hold LOCK_EX across link + temp-name unlink so no concurrent reader or
-            # writer ever observes the transient st_nlink == 2 publication window (N4).
             with _dir_lock(dir_fd, exclusive=True):
+                self._verify_same_regular_file(dir_fd, tmp_name, temp_id)
                 try:
-                    os.link(tmp_name, filename, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+                    _publish_new_store(dir_fd, tmp_name, filename)
                 except FileExistsError:
-                    # Race: another writer or pre-planted entry appeared; verify below.
+                    # A concurrent initializer may have published its database.
                     pass
-                finally:
-                    try:
-                        os.unlink(tmp_name, dir_fd=dir_fd)
-                    except OSError:
-                        pass
+                else:
+                    self._verify_same_regular_file(dir_fd, filename, temp_id)
         except (sqlite3.Error, OSError) as exc:
             raise WorkingStoreError("store_unavailable") from exc
         finally:
             if tmp_fd is not None:
                 os.close(tmp_fd)
-            for suffix in ("", "-journal", "-wal", "-shm"):
-                try:
-                    os.unlink(f"{tmp_name}{suffix}", dir_fd=dir_fd)
-                except OSError:
-                    pass
+            if temp_id is not None:
+                for suffix in ("", "-journal", "-wal", "-shm"):
+                    try:
+                        os.unlink(f"{tmp_name}{suffix}", dir_fd=dir_fd)
+                    except OSError:
+                        pass
 
         with _dir_lock(dir_fd, exclusive=False):
             file_id = self._stat_and_verify_existing_db(dir_fd, filename)
