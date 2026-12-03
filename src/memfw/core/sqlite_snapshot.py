@@ -21,6 +21,7 @@ import sys
 from pathlib import Path
 
 _WAL_MAGIC = (0x377F0682, 0x377F0683)
+_WAL_VERSION = 3007000
 _WAL_HEADER = 32
 _WAL_FRAME_HEADER = 24
 _SQLITE_HEADER = b"SQLite format 3\x00"
@@ -44,7 +45,7 @@ def _apply_wal(database: bytes, wal: bytes) -> bytes:
     magic, version, page_size, _sequence, salt1, salt2, check1, check2 = struct.unpack_from(
         ">8I", wal
     )
-    if magic not in _WAL_MAGIC or version != 3007000:
+    if magic not in _WAL_MAGIC:
         return database
     if page_size < 512 or page_size > 65536 or page_size & (page_size - 1):
         return database
@@ -52,6 +53,8 @@ def _apply_wal(database: bytes, wal: bytes) -> bytes:
     s0, s1 = _wal_checksum(wal[:24], big_endian, 0, 0)
     if (s0, s1) != (check1, check2):
         return database
+    if version != _WAL_VERSION:
+        raise sqlite3.OperationalError("unsupported WAL format")
     if database:
         database_page_size = int.from_bytes(database[16:18], "big")
         if page_size != (65536 if database_page_size == 1 else database_page_size):
@@ -139,8 +142,9 @@ def _read_verified_file(
         return b"", None
     if _NOFOLLOW is None or _NONBLOCK is None:
         raise sqlite3.OperationalError("safe snapshot file opening is not supported")
+    flags = os.O_RDONLY | _NOFOLLOW | _NONBLOCK
     try:
-        descriptor = os.open(path, os.O_RDONLY | _NOFOLLOW | _NONBLOCK, dir_fd=dir_fd)
+        descriptor = os.open(path, flags) if dir_fd is None else os.open(path, flags, dir_fd=dir_fd)
     except FileNotFoundError as exc:
         raise _SnapshotChanged from exc
     with os.fdopen(descriptor, "rb") as handle:
