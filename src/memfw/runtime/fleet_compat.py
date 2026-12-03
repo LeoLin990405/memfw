@@ -3025,8 +3025,16 @@ class FleetCompatEngine:
 
     # --- (4) & (14) candidates_stats + memory_status ------------------------
 
-    def _candidates_stats_raw(self, repository: Repository) -> dict[str, Any]:
-        """Metadata-only scan of ``_candidates/`` and proposal decision events."""
+    def _candidates_stats_with_age(
+        self, repository: Repository
+    ) -> tuple[dict[str, Any], float | None]:
+        """Metadata-only scan of ``_candidates/`` and proposal decision events.
+
+        Returns ``(public_stats, oldest_pending_age_days)`` where
+        ``public_stats["oldest_pending_days"]`` is ``int | None`` (floor days for
+        fleet-memory parity) while ``oldest_pending_age_days`` keeps fractional
+        days so fractional ``backlog_min_days`` thresholds take effect.
+        """
 
         resolved_root = repository.root
         candidates_root = resolved_root / "_candidates"
@@ -3082,10 +3090,12 @@ class FleetCompatEngine:
                     by_dir[sub_name] = sub_count
                     pending_total += sub_count
 
+        oldest_pending_age_days: float | None = None
         oldest_pending_days: int | None = None
         if oldest_mtime is not None:
             age_seconds = max(0.0, time.time() - oldest_mtime)
-            oldest_pending_days = int(age_seconds // 86400)
+            oldest_pending_age_days = age_seconds / 86400.0
+            oldest_pending_days = int(oldest_pending_age_days)
 
         approved = 0
         rejected = 0
@@ -3113,13 +3123,21 @@ class FleetCompatEngine:
         except (MemfwError, OSError, ValueError):
             pass
 
-        return {
-            "pending_total": pending_total,
-            "by_dir": by_dir,
-            "oldest_pending_days": oldest_pending_days,
-            "approved": approved,
-            "rejected": rejected,
-        }
+        return (
+            {
+                "pending_total": pending_total,
+                "by_dir": by_dir,
+                "oldest_pending_days": oldest_pending_days,
+                "approved": approved,
+                "rejected": rejected,
+            },
+            oldest_pending_age_days,
+        )
+
+    def _candidates_stats_raw(self, repository: Repository) -> dict[str, Any]:
+        """Metadata-only scan of ``_candidates/`` and proposal decision events."""
+        stats, _ = self._candidates_stats_with_age(repository)
+        return stats
 
     def _compat_candidates_stats(self, _args: dict[str, Any]) -> dict[str, Any]:
         repository = self._repo()
@@ -3136,7 +3154,7 @@ class FleetCompatEngine:
         base: dict[str, Any] = dict(
             vault_status(repository, visible=self._compat_visible_document)
         )
-        candidates = self._candidates_stats_raw(repository)
+        candidates, oldest_age_days = self._candidates_stats_with_age(repository)
         cfg = _read_vault_yaml_safe(repository.root) or {}
 
         issues: list[str] = []
@@ -3149,9 +3167,10 @@ class FleetCompatEngine:
 
         if self._embedder is None:
             issues.append("no_embedder")
-        oldest_days = candidates.get("oldest_pending_days")
-        if oldest_days is not None and oldest_days >= status_cfg.backlog_min_days:
-            issues.append(f"candidates_backlog:{candidates['pending_total']}:{int(oldest_days)}d")
+        if oldest_age_days is not None and oldest_age_days >= status_cfg.backlog_min_days:
+            issues.append(
+                f"candidates_backlog:{candidates['pending_total']}:{int(oldest_age_days)}d"
+            )
 
         if (
             not repository.index_path.is_file()

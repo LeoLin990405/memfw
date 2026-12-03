@@ -10,14 +10,18 @@ from __future__ import annotations
 import importlib.abc
 import importlib.util
 import json
+import os
 import sys
+import time
 from pathlib import Path
 from typing import Any
 
 import pytest
+import yaml
 
 from memfw.core.repository import Repository
 from memfw.index import MemoryIndex
+from memfw.mcp.server import Gateway
 from memfw.okf.importer import _imported_privacy, import_okf
 from memfw.okf.lint import OkfLintInputError, lint_concept_text, lint_okf
 from memfw.okf.normalize import normalize_concept_text
@@ -327,3 +331,65 @@ def test_blocker3_standalone_readonly_search_vault_works_without_memfw_package(
         sys.modules.pop("standalone_readonly_blocker3", None)
         sys.modules.pop("memfw_read_path", None)
         sys.modules.update(saved_memfw)
+
+
+def test_concern5_fractional_backlog_min_days_triggers_accurately(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    vault = tmp_path / "vault"
+    repo = Repository(vault)
+    repo.init()
+    MemoryIndex(vault / "index.sqlite3").rebuild(repo)
+
+    cand = vault / "_candidates" / "remember" / "pending-fractional.md"
+    cand.parent.mkdir(parents=True, exist_ok=True)
+    cand.write_text("# pending candidate\n", encoding="utf-8")
+
+    gateway = Gateway(vault, fleet_compat=True)
+
+    def _call_status() -> dict[str, Any]:
+        gateway.handle(
+            {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {"name": "memory_status", "arguments": {}},
+            }
+        )
+        raw_out = capsys.readouterr().out.strip().splitlines()[-1]
+        resp = json.loads(raw_out)
+        return json.loads(resp["result"]["content"][0]["text"])
+
+    def _set_backlog_min_days(days: float) -> None:
+        cfg = yaml.safe_load(repo.config_path.read_text(encoding="utf-8")) or {}
+        cfg["runtime"] = {"status": {"backlog_min_days": days}}
+        repo.config_path.write_text(yaml.safe_dump(cfg, sort_keys=False), encoding="utf-8")
+
+    # Threshold 0.5d (12h): 0.25d (6h) does not trigger, 0.75d (18h) DOES trigger.
+    _set_backlog_min_days(0.5)
+    t_6h = time.time() - (0.25 * 86400)
+    os.utime(cand, (t_6h, t_6h))
+    st_6h = _call_status()
+    assert not any(i.startswith("candidates_backlog:") for i in st_6h["issues"])
+    assert type(st_6h["candidates"]["oldest_pending_days"]) is int
+    assert st_6h["candidates"]["oldest_pending_days"] == 0
+
+    t_18h = time.time() - (0.75 * 86400)
+    os.utime(cand, (t_18h, t_18h))
+    st_18h = _call_status()
+    assert any(i.startswith("candidates_backlog:") for i in st_18h["issues"])
+    assert type(st_18h["candidates"]["oldest_pending_days"]) is int
+    assert st_18h["candidates"]["oldest_pending_days"] == 0
+
+    # Threshold 1.5d (36h): 1.25d (30h) does not trigger, 1.75d (42h) DOES trigger.
+    _set_backlog_min_days(1.5)
+    t_30h = time.time() - (1.25 * 86400)
+    os.utime(cand, (t_30h, t_30h))
+    st_30h = _call_status()
+    assert not any(i.startswith("candidates_backlog:") for i in st_30h["issues"])
+
+    t_42h = time.time() - (1.75 * 86400)
+    os.utime(cand, (t_42h, t_42h))
+    st_42h = _call_status()
+    assert any(i.startswith("candidates_backlog:") for i in st_42h["issues"])
+    assert st_42h["candidates"]["oldest_pending_days"] == 1
