@@ -13,6 +13,8 @@ from memfw.core.errors import IntegrityError
 from memfw.core.models import EventKind, Layer, Tier
 from memfw.policies import PolicyCandidate
 
+from .table import TierTable
+
 
 def _utc(value: datetime | str) -> datetime:
     if isinstance(value, str):
@@ -49,13 +51,25 @@ class TierPlan:
 class BudgetAwareTierPolicy:
     """Cool idle, weak memories first, then cool eligible memories under pressure."""
 
-    def __init__(self, *, idle_days: float = 30.0, strength_threshold: float = 0.25) -> None:
+    def __init__(
+        self,
+        *,
+        idle_days: float = 30.0,
+        strength_threshold: float = 0.25,
+        table: TierTable | None = None,
+        use_table: bool = False,
+    ) -> None:
         if idle_days < 0:
             raise ValueError("idle_days must be non-negative")
         if not 0.0 <= strength_threshold <= 1.0:
             raise ValueError("strength_threshold must be between 0 and 1")
         self.idle_days = idle_days
         self.strength_threshold = strength_threshold
+        # Off unless the caller both parsed a table and asked to apply it.
+        # ``tiers run`` sets use_table only when enabled is true. ``tiers plan``
+        # sets it whenever a table is present, ignoring enabled.
+        self.table = table
+        self.use_table = bool(use_table) and table is not None
 
     def choose_tier(
         self,
@@ -110,9 +124,17 @@ class BudgetAwareTierPolicy:
             # rehearsal model is available. Callers may supply measured strengths.
             candidate = PolicyCandidate.from_document(doc)
             strength = (strengths or {}).get(doc.id, candidate.strength)
-            if age >= self.idle_days:
+            idle_limit = self.idle_days
+            strength_limit = self.strength_threshold
+            if self.use_table and self.table is not None:
+                _bucket, params = self.table.resolve(doc)
+                if params.idle_days is not None:
+                    idle_limit = params.idle_days
+                if params.strength_threshold is not None:
+                    strength_limit = params.strength_threshold
+            if age >= idle_limit:
                 reason = "idle_threshold"
-            elif strength <= self.strength_threshold:
+            elif strength <= strength_limit:
                 reason = "low_strength"
             else:
                 reason = ""
