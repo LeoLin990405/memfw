@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import sys
 import time
 from collections.abc import Mapping, Sequence
@@ -27,6 +28,7 @@ from typing import Any, TextIO
 
 PROTOCOL_VERSION = "2025-06-18"
 SERVER_INFO: dict[str, str] = {"name": "fake-notebook-mcp", "version": "0.1.0"}
+MAX_PAGE_SIZE = 100
 READ_TOOL_NAMES: tuple[str, ...] = (
     "list_notebooks",
     "list_sources",
@@ -42,6 +44,9 @@ BAD_SCHEMA_MODES: frozenset[str] = frozenset(
     {"missing_notebooks", "missing_name", "missing_sources", "loop_token"}
 )
 RATE_LIMIT_ERROR_TEXT = "RESOURCE_EXHAUSTED (HTTP 429)"
+RATE_LIMIT_RPC_CODE = -32000
+RATE_LIMIT_RPC_MESSAGE = "RESOURCE_EXHAUSTED"
+RATE_LIMIT_RPC_DATA = 429
 _LOOP_TOKEN = "loop-page-token"
 
 _TOOL_SCHEMAS: dict[str, dict[str, Any]] = {
@@ -51,6 +56,8 @@ _TOOL_SCHEMAS: dict[str, dict[str, Any]] = {
         "inputSchema": {
             "type": "object",
             "properties": {
+                "filter": {"type": "string"},
+                "pageSize": {"type": "integer", "minimum": 1, "maximum": MAX_PAGE_SIZE},
                 "pageToken": {"type": "string"},
                 "page_token": {"type": "string"},
             },
@@ -61,13 +68,15 @@ _TOOL_SCHEMAS: dict[str, dict[str, Any]] = {
         "description": "List synthetic sources belonging to a notebook.",
         "inputSchema": {
             "type": "object",
+            "required": ["parent"],
             "properties": {
-                "notebook": {"type": "string"},
-                "name": {"type": "string"},
                 "parent": {"type": "string"},
-                "notebook_name": {"type": "string"},
+                "pageSize": {"type": "integer", "minimum": 1, "maximum": MAX_PAGE_SIZE},
                 "pageToken": {"type": "string"},
                 "page_token": {"type": "string"},
+                "notebook": {"type": "string"},
+                "name": {"type": "string"},
+                "notebook_name": {"type": "string"},
             },
         },
     },
@@ -131,9 +140,12 @@ def _check_non_negative_int(value: Any, field_name: str) -> int:
 
 
 def _check_non_negative_float(value: Any, field_name: str) -> float:
-    if isinstance(value, bool) or not isinstance(value, int | float) or float(value) < 0.0:
-        raise ValueError(f"{field_name} must be a number >= 0.0")
-    return float(value)
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        raise ValueError(f"{field_name} must be a finite number >= 0.0")
+    as_float = float(value)
+    if not math.isfinite(as_float) or as_float < 0.0:
+        raise ValueError(f"{field_name} must be a finite number >= 0.0")
+    return as_float
 
 
 def make_synthetic_fixture(
@@ -145,8 +157,12 @@ def make_synthetic_fixture(
     fail_list_sources_on: int | None = None,
     fail_error_message: str = "synthetic error",
     rate_limit_calls: Mapping[str, Any] | None = None,
+    rate_limit_as_rpc_error: bool = False,
     bad_schema_mode: str | None = None,
     delay_seconds: float = 0.0,
+    stderr_text: str = "",
+    exit_code: int = 0,
+    fail_on_startup: bool = False,
 ) -> dict[str, Any]:
     """Build a synthetic fixture mapping suitable for tests and CLI ``--fixture``.
 
@@ -159,10 +175,17 @@ def make_synthetic_fixture(
     nb_page_size = _check_positive_int(notebook_page_size, "notebook_page_size")
     src_page_size = _check_positive_int(source_page_size, "source_page_size")
     delay = _check_non_negative_float(delay_seconds, "delay_seconds")
+    code = _check_non_negative_int(exit_code, "exit_code")
     if fail_list_sources_on is not None:
         _check_positive_int(fail_list_sources_on, "fail_list_sources_on")
+    if not isinstance(rate_limit_as_rpc_error, bool):
+        raise ValueError("rate_limit_as_rpc_error must be a boolean")
     if bad_schema_mode is not None and bad_schema_mode not in BAD_SCHEMA_MODES:
         raise ValueError(f"unsupported bad_schema_mode: {bad_schema_mode!r}")
+    if not isinstance(stderr_text, str):
+        raise ValueError("stderr_text must be a string")
+    if not isinstance(fail_on_startup, bool):
+        raise ValueError("fail_on_startup must be a boolean")
 
     notebooks: list[dict[str, Any]] = []
     for idx in range(1, count + 1):
@@ -198,8 +221,12 @@ def make_synthetic_fixture(
         "fail_list_sources_on": fail_list_sources_on,
         "fail_error_message": fail_error_message,
         "rate_limit_calls": dict(rate_limit_calls) if rate_limit_calls is not None else {},
+        "rate_limit_as_rpc_error": rate_limit_as_rpc_error,
         "bad_schema_mode": bad_schema_mode,
         "delay_seconds": delay,
+        "stderr_text": stderr_text,
+        "exit_code": code,
+        "fail_on_startup": fail_on_startup,
     }
 
 
@@ -272,19 +299,32 @@ class FakeFixture:
     fail_list_sources_on: int | None = None
     fail_error_message: str = "synthetic error"
     rate_limit_calls: dict[str, Any] = field(default_factory=dict)
+    rate_limit_as_rpc_error: bool = False
     bad_schema_mode: str | None = None
     delay_seconds: float = 0.0
+    stderr_text: str = ""
+    exit_code: int = 0
+    fail_on_startup: bool = False
 
     def __post_init__(self) -> None:
         _check_positive_int(self.notebook_page_size, "notebook_page_size")
         _check_positive_int(self.source_page_size, "source_page_size")
+        if not isinstance(self.advertise_write_tools, bool):
+            raise ValueError("advertise_write_tools must be a boolean")
         if self.fail_list_sources_on is not None:
             _check_positive_int(self.fail_list_sources_on, "fail_list_sources_on")
         if not isinstance(self.fail_error_message, str):
             raise ValueError("fail_error_message must be a string")
+        if not isinstance(self.rate_limit_as_rpc_error, bool):
+            raise ValueError("rate_limit_as_rpc_error must be a boolean")
         if self.bad_schema_mode is not None and self.bad_schema_mode not in BAD_SCHEMA_MODES:
             raise ValueError(f"unsupported bad_schema_mode: {self.bad_schema_mode!r}")
         _check_non_negative_float(self.delay_seconds, "delay_seconds")
+        if not isinstance(self.stderr_text, str):
+            raise ValueError("stderr_text must be a string")
+        _check_non_negative_int(self.exit_code, "exit_code")
+        if not isinstance(self.fail_on_startup, bool):
+            raise ValueError("fail_on_startup must be a boolean")
         _parse_rate_limit_rules(self.rate_limit_calls)
 
     @classmethod
@@ -316,6 +356,22 @@ class FakeFixture:
         if not isinstance(raw_adv, bool):
             raise ValueError("advertise_write_tools must be a boolean")
 
+        raw_rl_rpc = data.get("rate_limit_as_rpc_error", False)
+        if not isinstance(raw_rl_rpc, bool):
+            raise ValueError("rate_limit_as_rpc_error must be a boolean")
+
+        raw_stderr = data.get("stderr_text", "")
+        if raw_stderr is None:
+            stderr_text = ""
+        elif isinstance(raw_stderr, str):
+            stderr_text = raw_stderr
+        else:
+            raise ValueError("stderr_text must be a string")
+
+        raw_fail_startup = data.get("fail_on_startup", False)
+        if not isinstance(raw_fail_startup, bool):
+            raise ValueError("fail_on_startup must be a boolean")
+
         return cls(
             notebooks=tuple(notebooks),
             notebook_page_size=_check_positive_int(
@@ -336,12 +392,16 @@ class FakeFixture:
                 else str(data["fail_error_message"])
             ),
             rate_limit_calls=rl_dict,
+            rate_limit_as_rpc_error=raw_rl_rpc,
             bad_schema_mode=(
                 None if data.get("bad_schema_mode") is None else str(data.get("bad_schema_mode"))
             ),
             delay_seconds=_check_non_negative_float(
                 data.get("delay_seconds", 0.0), "delay_seconds"
             ),
+            stderr_text=stderr_text,
+            exit_code=_check_non_negative_int(data.get("exit_code", 0), "exit_code"),
+            fail_on_startup=raw_fail_startup,
         )
 
     @classmethod
@@ -362,8 +422,12 @@ class FakeFixture:
         fail_list_sources_on: int | None = None,
         fail_error_message: str | None = None,
         extra_rate_limit_calls: Mapping[str, Any] | None = None,
+        rate_limit_as_rpc_error: bool | None = None,
         bad_schema_mode: str | None = None,
         delay_seconds: float | None = None,
+        stderr_text: str | None = None,
+        exit_code: int | None = None,
+        fail_on_startup: bool | None = None,
     ) -> FakeFixture:
         """Return a new :class:`FakeFixture` with non-``None`` fields overridden."""
 
@@ -390,10 +454,20 @@ class FakeFixture:
                 self.fail_error_message if fail_error_message is None else fail_error_message
             ),
             rate_limit_calls=merged_rl,
+            rate_limit_as_rpc_error=(
+                self.rate_limit_as_rpc_error
+                if rate_limit_as_rpc_error is None
+                else rate_limit_as_rpc_error
+            ),
             bad_schema_mode=(
                 self.bad_schema_mode if bad_schema_mode is None else bad_schema_mode
             ),
             delay_seconds=self.delay_seconds if delay_seconds is None else delay_seconds,
+            stderr_text=self.stderr_text if stderr_text is None else stderr_text,
+            exit_code=self.exit_code if exit_code is None else exit_code,
+            fail_on_startup=(
+                self.fail_on_startup if fail_on_startup is None else fail_on_startup
+            ),
         )
 
 
@@ -401,8 +475,11 @@ def _rpc_ok(req_id: Any, result: dict[str, Any]) -> dict[str, Any]:
     return {"jsonrpc": "2.0", "id": req_id, "result": result}
 
 
-def _rpc_error(req_id: Any, code: int, message: str) -> dict[str, Any]:
-    return {"jsonrpc": "2.0", "id": req_id, "error": {"code": code, "message": message}}
+def _rpc_error(req_id: Any, code: int, message: str, *, data: Any = None) -> dict[str, Any]:
+    error_obj: dict[str, Any] = {"code": code, "message": message}
+    if data is not None:
+        error_obj["data"] = data
+    return {"jsonrpc": "2.0", "id": req_id, "error": error_obj}
 
 
 def _tool_ok(payload: dict[str, Any]) -> dict[str, Any]:
@@ -440,6 +517,20 @@ def _parse_page_offset(raw_token: Any, *, allow_loop_token: bool) -> int | None:
     if not token.isdigit():
         return None
     return int(token)
+
+
+def _parse_page_size(args: Mapping[str, Any], default_size: int) -> int | None:
+    if "pageSize" not in args:
+        return default_size
+    raw_size = args["pageSize"]
+    if (
+        isinstance(raw_size, bool)
+        or not isinstance(raw_size, int)
+        or raw_size < 1
+        or raw_size > MAX_PAGE_SIZE
+    ):
+        return None
+    return min(default_size, raw_size)
 
 
 class FakeNotebookMcpServer:
@@ -537,13 +628,19 @@ class FakeNotebookMcpServer:
         return None
 
     def _handle_list_notebooks(self, args: Mapping[str, Any]) -> dict[str, Any]:
+        if "filter" in args and args["filter"] is not None and not isinstance(args["filter"], str):
+            return _tool_error("invalid_filter")
+
+        page_size = _parse_page_size(args, self._fixture.notebook_page_size)
+        if page_size is None:
+            return _tool_error("invalid_page_size")
+
         raw_token = args.get("pageToken") if "pageToken" in args else args.get("page_token")
         bad_mode = self._fixture.bad_schema_mode
         offset = _parse_page_offset(raw_token, allow_loop_token=(bad_mode == "loop_token"))
         if offset is None:
             return _tool_error("invalid_page_token")
 
-        page_size = self._fixture.notebook_page_size
         end = offset + page_size
         page_items = [_notebook_metadata(nb) for nb in self._fixture.notebooks[offset:end]]
 
@@ -573,14 +670,18 @@ class FakeNotebookMcpServer:
             return _tool_error(self._fixture.fail_error_message)
 
         nb_key = (
-            args.get("notebook")
+            args.get("parent")
+            or args.get("notebook")
             or args.get("name")
-            or args.get("parent")
             or args.get("notebook_name")
         )
         notebook = self._lookup_notebook(nb_key)
         if notebook is None:
             return _tool_error("notebook_not_found")
+
+        page_size = _parse_page_size(args, self._fixture.source_page_size)
+        if page_size is None:
+            return _tool_error("invalid_page_size")
 
         raw_token = args.get("pageToken") if "pageToken" in args else args.get("page_token")
         bad_mode = self._fixture.bad_schema_mode
@@ -590,7 +691,6 @@ class FakeNotebookMcpServer:
 
         raw_sources = notebook.get("sources")
         sources = raw_sources if isinstance(raw_sources, list) else []
-        page_size = self._fixture.source_page_size
         end = offset + page_size
         page_items = [dict(src) if isinstance(src, Mapping) else src for src in sources[offset:end]]
 
@@ -614,19 +714,23 @@ class FakeNotebookMcpServer:
 
     def _handle_get_source(self, args: Mapping[str, Any]) -> dict[str, Any]:
         src_key = args.get("name") or args.get("source") or args.get("source_name")
-        nb_key = args.get("notebook") or args.get("parent") or args.get("notebook_name")
+        nb_key = args.get("parent") or args.get("notebook") or args.get("notebook_name")
         source = self._lookup_source(src_key, notebook_key=nb_key)
         if source is None:
             return _tool_error("source_not_found")
         return _tool_ok(dict(source))
 
-    def _handle_tool_call(self, tool_name: str, args: Mapping[str, Any]) -> dict[str, Any]:
+    def _consume_rate_limit(self, tool_name: str) -> bool:
         logical_idx = self._logical_call_index.get(tool_name, 1)
         rl_key = (tool_name, logical_idx)
         remaining = self._rate_limit_remaining.get(rl_key, 0)
         if remaining > 0:
             self._rate_limit_remaining[rl_key] = remaining - 1
-            return _tool_error(RATE_LIMIT_ERROR_TEXT)
+            return True
+        return False
+
+    def _handle_tool_call(self, tool_name: str, args: Mapping[str, Any]) -> dict[str, Any]:
+        logical_idx = self._logical_call_index.get(tool_name, 1)
         self._logical_call_index[tool_name] = logical_idx + 1
 
         if tool_name in WRITE_TOOL_NAMES:
@@ -701,6 +805,17 @@ class FakeNotebookMcpServer:
             self._record_call(tool_name, args)
             if self._fixture.delay_seconds > 0.0:
                 time.sleep(self._fixture.delay_seconds)
+            if self._consume_rate_limit(tool_name):
+                if not has_id:
+                    return None
+                if self._fixture.rate_limit_as_rpc_error:
+                    return _rpc_error(
+                        req_id,
+                        RATE_LIMIT_RPC_CODE,
+                        RATE_LIMIT_RPC_MESSAGE,
+                        data=RATE_LIMIT_RPC_DATA,
+                    )
+                return _rpc_ok(req_id, _tool_error(RATE_LIMIT_ERROR_TEXT))
             result = self._handle_tool_call(tool_name, args)
             return _rpc_ok(req_id, result) if has_id else None
 
@@ -708,11 +823,26 @@ class FakeNotebookMcpServer:
             return None
         return _rpc_error(req_id, -32601, f"method not found: {method}")
 
-    def serve(self, stdin: TextIO | None = None, stdout: TextIO | None = None) -> int:
+    def serve(
+        self,
+        stdin: TextIO | None = None,
+        stdout: TextIO | None = None,
+        stderr: TextIO | None = None,
+    ) -> int:
         """Serve NDJSON JSON-RPC 2.0 requests from ``stdin`` to ``stdout`` until EOF."""
 
         in_stream = sys.stdin if stdin is None else stdin
         out_stream = sys.stdout if stdout is None else stdout
+        err_stream = sys.stderr if stderr is None else stderr
+
+        if self._fixture.stderr_text:
+            err_stream.write(self._fixture.stderr_text)
+            err_stream.flush()
+
+        if self._fixture.fail_on_startup:
+            return self._fixture.exit_code if self._fixture.exit_code != 0 else 1
+        if self._fixture.stderr_text and self._fixture.exit_code != 0:
+            return self._fixture.exit_code
 
         for raw_line in in_stream:
             stripped = raw_line.strip()
@@ -729,7 +859,7 @@ class FakeNotebookMcpServer:
             response = self.handle_message(parsed)
             if response is not None:
                 self._write_line(out_stream, response)
-        return 0
+        return self._fixture.exit_code
 
     @staticmethod
     def _write_line(out_stream: TextIO, payload: Mapping[str, Any]) -> None:
@@ -822,6 +952,12 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Inject HTTP 429 on a specific call (<tool>:<call_index>:<times>). Repeatable.",
     )
     parser.add_argument(
+        "--rate-limit-rpc-error",
+        action="store_true",
+        default=None,
+        help="Emit rate-limit errors as JSON-RPC errors instead of isError tool results.",
+    )
+    parser.add_argument(
         "--bad-schema",
         type=str,
         choices=sorted(BAD_SCHEMA_MODES),
@@ -833,6 +969,24 @@ def _build_parser() -> argparse.ArgumentParser:
         type=float,
         default=None,
         help="Optional per-tool-call delay in seconds.",
+    )
+    parser.add_argument(
+        "--stderr-text",
+        type=str,
+        default=None,
+        help="Write synthetic text to stderr when serving.",
+    )
+    parser.add_argument(
+        "--exit-code",
+        type=int,
+        default=None,
+        help="Process exit code returned by the fake server.",
+    )
+    parser.add_argument(
+        "--fail-on-startup",
+        action="store_true",
+        default=None,
+        help="Exit immediately on startup after writing --stderr-text if set.",
     )
     return parser
 
@@ -867,8 +1021,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         fail_list_sources_on=args.fail_list_sources_on,
         fail_error_message=args.fail_error_message,
         extra_rate_limit_calls=extra_rl or None,
+        rate_limit_as_rpc_error=True if args.rate_limit_rpc_error is True else None,
         bad_schema_mode=args.bad_schema,
         delay_seconds=args.delay_seconds,
+        stderr_text=args.stderr_text,
+        exit_code=args.exit_code,
+        fail_on_startup=True if args.fail_on_startup is True else None,
     )
 
     server = FakeNotebookMcpServer(fixture, call_log_path=args.call_log)
@@ -877,8 +1035,12 @@ def main(argv: Sequence[str] | None = None) -> int:
 
 __all__ = [
     "BAD_SCHEMA_MODES",
+    "MAX_PAGE_SIZE",
     "PROTOCOL_VERSION",
     "RATE_LIMIT_ERROR_TEXT",
+    "RATE_LIMIT_RPC_CODE",
+    "RATE_LIMIT_RPC_DATA",
+    "RATE_LIMIT_RPC_MESSAGE",
     "READ_TOOL_NAMES",
     "SERVER_INFO",
     "WRITE_TOOL_NAMES",

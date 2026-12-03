@@ -15,11 +15,12 @@ from types import TracebackType
 from typing import Any
 
 PROTOCOL_VERSION = "2025-06-18"
-ALLOWED_READ_TOOLS = frozenset({"list_notebooks", "list_sources", "get_notebook", "get_source"})
+ALLOWED_READ_TOOLS = frozenset({"list_notebooks", "list_sources"})
 MAX_LINE_BYTES = 8 * 1024 * 1024
 _WRITE_QUEUE_SIZE = 64
 _MAX_SERVER_REQUESTS = 64
-_RATE_LIMIT_TOKENS = ("429", "resource_exhausted", "rate_limit", "rate limit")
+_STDERR_CHUNK_BYTES = 4096
+_RATE_LIMIT_TOKENS = ("429", "resource_exhausted")
 
 
 class McpSyncError(RuntimeError):
@@ -31,21 +32,19 @@ class McpSyncError(RuntimeError):
 
 
 def _is_rate_limit_signal(payload: Any, _depth: int = 0) -> bool:
-    """Return True if an MCP error payload signals HTTP 429 / rate limiting.
+    """Return True if an MCP error payload signals HTTP 429 or RESOURCE_EXHAUSTED.
 
     Inspects the payload in-place without storing or returning raw server text.
     """
 
     if _depth > 6:
         return False
+    if isinstance(payload, int) and not isinstance(payload, bool):
+        return payload == 429
     if isinstance(payload, str):
         lowered = payload.lower()
         return any(token in lowered for token in _RATE_LIMIT_TOKENS)
     if isinstance(payload, Mapping):
-        for key in ("code", "status", "statusCode", "httpStatus"):
-            val = payload.get(key)
-            if isinstance(val, int) and not isinstance(val, bool) and val == 429:
-                return True
         return any(_is_rate_limit_signal(val, _depth + 1) for val in payload.values())
     if isinstance(payload, list | tuple):
         return any(_is_rate_limit_signal(item, _depth + 1) for item in payload)
@@ -82,6 +81,9 @@ class McpStdioClient:
         self._fatal_code: str | None = None
         self._reader: threading.Thread | None = None
         self._writer: threading.Thread | None = None
+        self._stderr_reader: threading.Thread | None = None
+        self._stderr_bytes = 0
+        self._exit_code: int | None = None
         self._next_id = 0
         self._server_requests = 0
 
@@ -100,6 +102,20 @@ class McpStdioClient:
     ) -> None:
         self.close()
 
+    @property
+    def stderr_bytes(self) -> int:
+        """Return total byte count drained from server stderr (content is never stored)."""
+
+        with self._lock:
+            return self._stderr_bytes
+
+    @property
+    def exit_code(self) -> int | None:
+        """Return the child server exit code once terminated, or ``None`` if unavailable."""
+
+        with self._lock:
+            return self._exit_code
+
     def start(self) -> None:
         """Spawn the configured MCP stdio server and start I/O threads."""
 
@@ -107,15 +123,18 @@ class McpStdioClient:
             return
         self._closed.clear()
         self._write_failed.clear()
-        self._fatal_code = None
+        with self._lock:
+            self._fatal_code = None
+            self._stderr_bytes = 0
+            self._exit_code = None
         self._server_requests = 0
         self._out = queue.Queue(maxsize=_WRITE_QUEUE_SIZE)
         try:
-            self._proc = subprocess.Popen(  # noqa: S603 - operator-configured command
+            proc = subprocess.Popen(  # noqa: S603 - operator-configured command
                 list(self._command),
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
-                stderr=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
                 shell=False,
                 start_new_session=True,
             )
@@ -123,10 +142,13 @@ class McpStdioClient:
             self._proc = None
             raise McpSyncError("process_error") from None
 
-        self._reader = threading.Thread(target=self._read_loop, daemon=True)
-        self._writer = threading.Thread(target=self._write_loop, daemon=True)
+        self._proc = proc
+        self._reader = threading.Thread(target=self._read_loop, args=(proc,), daemon=True)
+        self._writer = threading.Thread(target=self._write_loop, args=(proc,), daemon=True)
+        self._stderr_reader = threading.Thread(target=self._drain_stderr, args=(proc,), daemon=True)
         self._reader.start()
         self._writer.start()
+        self._stderr_reader.start()
 
     def _fail_all_pending(self, code: str) -> None:
         with self._lock:
@@ -150,9 +172,8 @@ class McpStdioClient:
         except queue.Full:
             raise McpSyncError("timeout") from None
 
-    def _write_loop(self) -> None:
-        proc = self._proc
-        if proc is None or proc.stdin is None:
+    def _write_loop(self, proc: subprocess.Popen[bytes]) -> None:
+        if proc.stdin is None:
             return
         stdin = proc.stdin
         while True:
@@ -166,6 +187,22 @@ class McpStdioClient:
                 self._write_failed.set()
                 self._fail_all_pending("process_error")
                 return
+
+    def _drain_stderr(self, proc: subprocess.Popen[bytes]) -> None:
+        """Drain child stderr and count bytes only; never decode, store, or forward content."""
+
+        if proc.stderr is None:
+            return
+        stderr = proc.stderr
+        try:
+            while True:
+                chunk = stderr.read(_STDERR_CHUNK_BYTES)
+                if not chunk:
+                    break
+                with self._lock:
+                    self._stderr_bytes += len(chunk)
+        except (OSError, ValueError):
+            pass
 
     def _answer_server_request(self, message: Mapping[str, Any]) -> None:
         self._server_requests += 1
@@ -186,9 +223,8 @@ class McpStdioClient:
         except McpSyncError:
             pass
 
-    def _read_loop(self) -> None:
-        proc = self._proc
-        if proc is None or proc.stdout is None:
+    def _read_loop(self, proc: subprocess.Popen[bytes]) -> None:
+        if proc.stdout is None:
             return
         stdout = proc.stdout
         try:
@@ -343,7 +379,7 @@ class McpStdioClient:
             time.sleep(0.02)
 
     def close(self) -> None:
-        """Close pipes, terminate the child process group, and reap the process."""
+        """Close pipes, terminate the child process group, and finalize stderr/exit stats."""
 
         self._closed.set()
         proc = self._proc
@@ -376,6 +412,17 @@ class McpStdioClient:
             proc.wait(timeout=1.0)
         except subprocess.TimeoutExpired:
             pass
+
+        with self._lock:
+            self._exit_code = proc.returncode
+
+        if self._stderr_reader is not None:
+            self._stderr_reader.join(timeout=0.5)
+        if proc.stderr is not None:
+            try:
+                proc.stderr.close()
+            except OSError:
+                pass
 
         if proc.stdout is not None:
             try:

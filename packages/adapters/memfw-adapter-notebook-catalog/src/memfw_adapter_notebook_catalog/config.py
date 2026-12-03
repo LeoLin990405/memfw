@@ -1,24 +1,27 @@
-"""Configuration value object and fail-closed validation for notebook catalog recall.
+"""Configuration value object, fail-closed validation, and shared testing clock.
 
-Standard library + L0 ports only (``._ports``). Validates all settings fail-closed
-at construction before any filesystem snapshot is read.
+Standard library only. Validates adapter settings fail-closed before any
+filesystem snapshot is read, while allowing invalid ``snapshot_dir`` values to
+load as ``None`` so recall degrades cleanly at query time.
 """
 
 from __future__ import annotations
 
 import math
-from collections.abc import Mapping
+import os
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Final
 from urllib.parse import quote
-
-from ._ports import check_name
 
 DEFAULT_NAME: Final[str] = "notebooks"
 DEFAULT_PRIVACY: Final[str] = "local-private"
 DEFAULT_STALE_AFTER_HOURS: Final[float] = 48.0
 DEFAULT_MAX_AGE_HOURS: Final[float] = 168.0
+TESTING_GATE_ENV: Final[str] = "MEMFW_TESTING"
+TEST_NOW_ENV: Final[str] = "MEMFW_TEST_NOW"
 
 ALLOWED_PRIVACY_VALUES: Final[frozenset[str]] = frozenset({"public", "shared", "local-private"})
 IGNORED_INJECTED_KEYS: Final[frozenset[str]] = frozenset({"vault", "embedder"})
@@ -29,13 +32,61 @@ ALLOWED_OPTION_KEYS: Final[frozenset[str]] = frozenset(
         "stale_after_hours",
         "max_age_hours",
         "link_template",
-        "name",
     }
 )
 
 
+def parse_iso_utc_strict(value: str) -> datetime:
+    """Parse an ISO-8601 UTC or offset timestamp strictly into a UTC ``datetime``."""
+
+    if not isinstance(value, str) or not value or value.strip() != value:
+        raise ValueError("bad_timestamp")
+    if "T" not in value and "t" not in value and " " not in value:
+        raise ValueError("bad_timestamp")
+    normalized = value[:-1] + "+00:00" if value.endswith(("Z", "z")) else value
+    try:
+        parsed = datetime.fromisoformat(normalized)
+    except ValueError:
+        raise ValueError("bad_timestamp") from None
+    if parsed.tzinfo is None or parsed.utcoffset() is None:
+        raise ValueError("bad_timestamp")
+    return parsed.astimezone(UTC)
+
+
+def resolve_testing_now(
+    *,
+    cli_now: str | None = None,
+    env_var: str | None = None,
+    env: Mapping[str, str] | None = None,
+    system_now: Callable[[], datetime] | None = None,
+) -> datetime:
+    """Resolve current UTC time, activating a test timestamp only when ``MEMFW_TESTING=1``.
+
+    When ``MEMFW_TESTING == "1"`` in ``env`` (defaulting to ``os.environ``):
+    - a non-empty ``cli_now`` is parsed strictly and returned;
+    - otherwise, if ``env_var`` is set to a non-empty string in ``env``, it is
+      parsed strictly and returned.
+
+    In all other cases test timestamps are ignored and ``system_now()``
+    (defaulting to ``datetime.now(UTC)``) is returned.
+    """
+
+    active_env: Mapping[str, str] = os.environ if env is None else env
+    if active_env.get(TESTING_GATE_ENV) == "1":
+        if cli_now is not None and cli_now != "":
+            return parse_iso_utc_strict(cli_now)
+        if env_var is not None:
+            raw = active_env.get(env_var)
+            if isinstance(raw, str) and raw != "":
+                return parse_iso_utc_strict(raw)
+    now = datetime.now(UTC) if system_now is None else system_now()
+    if now.tzinfo is None or now.utcoffset() is None:
+        return now.replace(tzinfo=UTC)
+    return now.astimezone(UTC)
+
+
 def resolve_configured_privacy(raw: Any) -> str:
-    """Return ``raw`` when it is an exact allowed privacy token, else ``local-private``."""
+    """Return ``raw`` only when it is an exact allowed privacy token, else ``local-private``."""
 
     if type(raw) is str and raw in ALLOWED_PRIVACY_VALUES:
         return raw
@@ -85,33 +136,30 @@ def _positive_finite_hours(raw: Any, error_code: str) -> float:
     return value
 
 
-def _validate_snapshot_dir(raw: Any) -> Path:
-    if isinstance(raw, str):
+def _normalize_snapshot_dir(raw: Any) -> Path | None:
+    if type(raw) is str:
         if not raw.strip() or "\x00" in raw:
-            raise ValueError("missing_snapshot_dir")
-        return Path(raw).expanduser()
+            return None
+        try:
+            return Path(raw).expanduser()
+        except RuntimeError:
+            return None
     if isinstance(raw, Path):
         text = str(raw)
         if not text.strip() or "\x00" in text:
-            raise ValueError("missing_snapshot_dir")
-        return raw.expanduser()
-    raise ValueError("missing_snapshot_dir")
-
-
-def _validate_name(raw: Any) -> str:
-    if not isinstance(raw, str):
-        raise ValueError("bad_name")
-    try:
-        return check_name(raw, what="name")
-    except ValueError:
-        raise ValueError("bad_name") from None
+            return None
+        try:
+            return raw.expanduser()
+        except RuntimeError:
+            return None
+    return None
 
 
 @dataclass(frozen=True, slots=True)
 class NotebookCatalogConfig:
     """Validated immutable configuration for ``NotebookCatalogProvider``."""
 
-    snapshot_dir: Path
+    snapshot_dir: Path | None = None
     name: str = DEFAULT_NAME
     privacy: str = DEFAULT_PRIVACY
     stale_after_hours: float = DEFAULT_STALE_AFTER_HOURS
@@ -119,8 +167,9 @@ class NotebookCatalogConfig:
     link_template: str | None = None
 
     def __post_init__(self) -> None:
-        object.__setattr__(self, "snapshot_dir", _validate_snapshot_dir(self.snapshot_dir))
-        object.__setattr__(self, "name", _validate_name(self.name))
+        object.__setattr__(self, "snapshot_dir", _normalize_snapshot_dir(self.snapshot_dir))
+        if type(self.name) is not str or self.name != DEFAULT_NAME:
+            raise ValueError("bad_name")
         object.__setattr__(self, "privacy", resolve_configured_privacy(self.privacy))
         object.__setattr__(
             self,
@@ -139,7 +188,7 @@ def parse_config(settings: Mapping[str, Any] | None) -> NotebookCatalogConfig:
     """Parse and fail-closed validate an adapter settings mapping."""
 
     if settings is None:
-        raise ValueError("missing_snapshot_dir")
+        return NotebookCatalogConfig(snapshot_dir=None)
     if not isinstance(settings, Mapping):
         raise ValueError("bad_settings")
     for key in settings:
@@ -148,8 +197,7 @@ def parse_config(settings: Mapping[str, Any] | None) -> NotebookCatalogConfig:
         ):
             raise ValueError("unknown_option")
 
-    snapshot_dir = _validate_snapshot_dir(settings.get("snapshot_dir"))
-    name = _validate_name(settings["name"]) if "name" in settings else DEFAULT_NAME
+    snapshot_dir = _normalize_snapshot_dir(settings.get("snapshot_dir"))
     privacy = resolve_configured_privacy(settings.get("privacy"))
     stale_after_hours = (
         _positive_finite_hours(settings["stale_after_hours"], "bad_stale_after_hours")
@@ -165,7 +213,7 @@ def parse_config(settings: Mapping[str, Any] | None) -> NotebookCatalogConfig:
 
     return NotebookCatalogConfig(
         snapshot_dir=snapshot_dir,
-        name=name,
+        name=DEFAULT_NAME,
         privacy=privacy,
         stale_after_hours=stale_after_hours,
         max_age_hours=max_age_hours,
@@ -181,10 +229,14 @@ __all__ = [
     "DEFAULT_PRIVACY",
     "DEFAULT_STALE_AFTER_HOURS",
     "IGNORED_INJECTED_KEYS",
+    "TESTING_GATE_ENV",
+    "TEST_NOW_ENV",
     "NotebookCatalogConfig",
     "build_notebook_url",
     "extract_notebook_id",
     "parse_config",
+    "parse_iso_utc_strict",
     "resolve_configured_privacy",
+    "resolve_testing_now",
     "validate_link_template",
 ]

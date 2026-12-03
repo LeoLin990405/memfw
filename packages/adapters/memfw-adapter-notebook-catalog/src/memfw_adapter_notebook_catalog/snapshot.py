@@ -103,6 +103,8 @@ def parse_iso_utc(value: str) -> datetime:
 def _validate_data_filename(name: Any) -> str:
     if not isinstance(name, str) or not name or name in (".", ".."):
         raise SnapshotError("invalid_snapshot")
+    if name in (META_FILENAME, LOCK_FILENAME) or name.startswith("."):
+        raise SnapshotError("invalid_snapshot")
     if "/" in name or "\\" in name or ".." in name or "\x00" in name:
         raise SnapshotError("invalid_snapshot")
     if any(ord(ch) < 32 or ord(ch) == 127 for ch in name):
@@ -118,28 +120,50 @@ def _require_non_negative_int(value: Any) -> int:
     return value
 
 
+def _classify_dir_open_error(snapshot_dir: Path, exc: OSError) -> SnapshotError:
+    if exc.errno == errno.ELOOP:
+        return SnapshotError("symlink_forbidden")
+    if exc.errno == errno.ENOTDIR:
+        try:
+            if stat.S_ISLNK(os.lstat(snapshot_dir).st_mode):
+                return SnapshotError("symlink_forbidden")
+        except OSError:
+            pass
+    return SnapshotError("io_error")
+
+
 def ensure_snapshot_dir(snapshot_dir: Path) -> None:
     """Create ``snapshot_dir`` if absent, reject symlinks, and enforce mode ``0700``."""
 
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
     try:
-        info = os.lstat(snapshot_dir)
+        dir_fd = os.open(snapshot_dir, flags)
     except FileNotFoundError:
         try:
             snapshot_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-            info = os.lstat(snapshot_dir)
         except OSError:
             raise SnapshotError("io_error") from None
-    except OSError:
-        raise SnapshotError("io_error") from None
+        try:
+            dir_fd = os.open(snapshot_dir, flags)
+        except OSError as exc:
+            raise _classify_dir_open_error(snapshot_dir, exc) from None
+    except OSError as exc:
+        raise _classify_dir_open_error(snapshot_dir, exc) from None
 
-    if stat.S_ISLNK(info.st_mode):
-        raise SnapshotError("symlink_forbidden")
-    if not stat.S_ISDIR(info.st_mode):
-        raise SnapshotError("io_error")
     try:
-        os.chmod(snapshot_dir, 0o700)
+        info = os.fstat(dir_fd)
+        if not stat.S_ISDIR(info.st_mode):
+            raise SnapshotError("io_error")
+        os.fchmod(dir_fd, 0o700)
+    except SnapshotError:
+        raise
     except OSError:
         raise SnapshotError("io_error") from None
+    finally:
+        try:
+            os.close(dir_fd)
+        except OSError:
+            pass
 
 
 @contextmanager
@@ -486,6 +510,65 @@ def snapshot_stat_key(
     )
 
 
+def _read_snapshot_data_once(
+    snapshot_dir: Path, meta: SnapshotMeta
+) -> tuple[tuple[int, int, int, int, int, int], bytes]:
+    """Stat ``meta.json`` and open/read ``meta.data_file`` once.
+
+    Lets ``FileNotFoundError`` on ``meta.data_file`` propagate so ``load_snapshot``
+    can retry once across a concurrent atomic generation rotation.
+    """
+
+    data_file = _validate_data_filename(meta.data_file)
+    try:
+        meta_stat = os.lstat(snapshot_dir / META_FILENAME)
+    except FileNotFoundError:
+        raise SnapshotError("missing") from None
+    except OSError:
+        raise SnapshotError("invalid_snapshot") from None
+    if stat.S_ISLNK(meta_stat.st_mode) or not stat.S_ISREG(meta_stat.st_mode):
+        raise SnapshotError("invalid_snapshot")
+
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(snapshot_dir / data_file, flags)
+    except FileNotFoundError:
+        raise
+    except OSError:
+        raise SnapshotError("invalid_snapshot") from None
+
+    try:
+        data_stat = os.fstat(fd)
+        if not stat.S_ISREG(data_stat.st_mode):
+            raise SnapshotError("invalid_snapshot")
+        if data_stat.st_size > MAX_SNAPSHOT_BYTES:
+            raise SnapshotError("invalid_snapshot")
+        with os.fdopen(fd, "rb", closefd=False) as handle:
+            data = handle.read(MAX_SNAPSHOT_BYTES + 1)
+    except SnapshotError:
+        raise
+    except OSError:
+        raise SnapshotError("invalid_snapshot") from None
+    finally:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+    if len(data) > MAX_SNAPSHOT_BYTES:
+        raise SnapshotError("invalid_snapshot")
+
+    stat_key = (
+        meta_stat.st_mtime_ns,
+        meta_stat.st_size,
+        meta_stat.st_ino,
+        data_stat.st_mtime_ns,
+        data_stat.st_size,
+        data_stat.st_ino,
+    )
+    return stat_key, data
+
+
 def _opt_str(mapping: Mapping[str, Any], key: str) -> str:
     value = mapping.get(key)
     if value is None:
@@ -531,9 +614,20 @@ def _parse_notebook_record(raw: Any) -> NotebookRecord:
 def load_snapshot(snapshot_dir: Path) -> LoadedSnapshot:
     """Load and validate both ``meta.json`` and its JSONL notebook catalog."""
 
-    meta = read_snapshot_meta(snapshot_dir)
-    stat_key = snapshot_stat_key(snapshot_dir, meta)
-    raw = _read_regular_file(snapshot_dir / meta.data_file, missing_code="invalid_snapshot")
+    meta: SnapshotMeta | None = None
+    stat_key: tuple[int, int, int, int, int, int] | None = None
+    raw: bytes | None = None
+    for attempt in range(2):
+        meta = read_snapshot_meta(snapshot_dir)
+        try:
+            stat_key, raw = _read_snapshot_data_once(snapshot_dir, meta)
+            break
+        except FileNotFoundError:
+            if attempt == 0:
+                continue
+            raise SnapshotError("invalid_snapshot") from None
+
+    assert meta is not None and stat_key is not None and raw is not None
     try:
         text = raw.decode("utf-8")
     except UnicodeDecodeError:
@@ -550,6 +644,8 @@ def load_snapshot(snapshot_dir: Path) -> LoadedSnapshot:
         notebooks.append(_parse_notebook_record(obj))
 
     if len(notebooks) != meta.notebook_count:
+        raise SnapshotError("invalid_snapshot")
+    if sum(len(nb.sources) for nb in notebooks) != meta.source_count:
         raise SnapshotError("invalid_snapshot")
 
     return LoadedSnapshot(meta=meta, notebooks=tuple(notebooks), stat_key=stat_key)

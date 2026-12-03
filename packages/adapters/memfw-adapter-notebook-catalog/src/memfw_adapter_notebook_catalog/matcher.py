@@ -1,13 +1,15 @@
 """Deterministic Latin and CJK lexical matching over a notebook catalog snapshot.
 
 Reuses ``memfw.ports.reference.recall.tokenize`` (NFKC + casefold) with CJK
-bigrams and query-side question-framing stopword stripping. Pure in-memory;
-zero network calls and zero external dependencies.
+bigrams, boundary-preserving segmentation, single-character CJK/Latin support,
+and query-side question-framing stopword stripping. Pure in-memory; zero
+network calls and zero external dependencies.
 """
 
 from __future__ import annotations
 
 import math
+import re
 import unicodedata
 from collections import Counter
 from collections.abc import Sequence
@@ -15,6 +17,9 @@ from dataclasses import dataclass
 
 from ._ports import ports_tokenize
 from .snapshot import NotebookRecord
+
+_SEGMENT_RE = re.compile(r"\w+", re.UNICODE)
+_EMPTY_TERMS: frozenset[str] = frozenset()
 
 _CJK_MULTI_FRAMING: tuple[str, ...] = (
     "我之前",
@@ -95,8 +100,43 @@ def _is_cjk_char(ch: str) -> bool:
     return len(ch) == 1 and unicodedata.east_asian_width(ch) in {"W", "F"} and ch.isalpha()
 
 
+def _tokenize_segments(text: str) -> tuple[list[str], list[str]]:
+    """Split normalized text on non-word boundaries, then delegate to ``ports_tokenize``.
+
+    Preserves whitespace and punctuation boundaries between CJK runs so adjacent
+    runs separated by punctuation (e.g. ``图、表``) are never concatenated.
+    """
+
+    normalized = unicodedata.normalize("NFKC", text).casefold()
+    latin_tokens: list[str] = []
+    cjk_runs: list[str] = []
+
+    for segment in _SEGMENT_RE.findall(normalized):
+        cjk_buf: list[str] = []
+        for tok in ports_tokenize(segment):
+            if _is_cjk_char(tok):
+                cjk_buf.append(tok)
+                continue
+            if cjk_buf:
+                cjk_runs.append("".join(cjk_buf))
+                cjk_buf.clear()
+            for part in tok.split("_"):
+                if part and part.isalnum():
+                    latin_tokens.append(part)
+        if cjk_buf:
+            cjk_runs.append("".join(cjk_buf))
+
+    return latin_tokens, cjk_runs
+
+
 def _strip_cjk_framing(run: str) -> list[str]:
-    """Strip Chinese question-framing phrases and particles from one CJK run."""
+    """Strip Chinese question-framing phrases and particles from one CJK run.
+
+    Pure framing runs return ``[]`` so mixed queries stay clean (and pure-framing
+    queries fall back to unstripped terms in ``extract_terms``). Short runs
+    (length <= 3) and runs whose stripped remnants are all length-1 are kept
+    intact so compound words like ``资料库`` or ``笔记法`` are never degraded.
+    """
 
     text = run
     for phrase in _CJK_MULTI_FRAMING:
@@ -115,7 +155,14 @@ def _strip_cjk_framing(run: str) -> list[str]:
             seg = seg[:-1]
         if seg:
             segments.append(seg)
-    return segments
+    if not segments:
+        return []
+    if len(run) <= 3:
+        return [run]
+    long_segments = [seg for seg in segments if len(seg) >= 2]
+    if long_segments:
+        return long_segments
+    return [run]
 
 
 def _cjk_terms_from_runs(runs: Sequence[str]) -> set[str]:
@@ -145,63 +192,40 @@ def _expand_latin_token(token: str) -> tuple[str, ...]:
     return (token,)
 
 
-def _build_terms(
-    latin: Sequence[str],
-    single_latin: Sequence[str],
-    runs: Sequence[str],
-) -> frozenset[str]:
+def _build_terms(latin: Sequence[str], runs: Sequence[str]) -> frozenset[str]:
     terms: set[str] = set()
     for tok in latin:
         terms.update(_expand_latin_token(tok))
     terms.update(_cjk_terms_from_runs(runs))
-    if not terms and single_latin:
-        terms.update(single_latin)
     return frozenset(terms)
+
+
+def _index_text(text: str) -> tuple[frozenset[str], frozenset[str]]:
+    latin_tokens, cjk_runs = _tokenize_segments(text)
+    terms = _build_terms(latin_tokens, cjk_runs)
+    cjk_chars = frozenset(ch for run in cjk_runs for ch in run)
+    return terms, cjk_chars
 
 
 def extract_terms(text: str, *, strip_query_framing: bool = False) -> frozenset[str]:
     """Extract normalized Latin and CJK index/query terms via ``ports_tokenize``."""
 
-    raw_tokens = ports_tokenize(text)
-    if not raw_tokens:
-        return frozenset()
-
-    latin_tokens: list[str] = []
-    single_latin_tokens: list[str] = []
-    cjk_runs: list[str] = []
-    cjk_buf: list[str] = []
-
-    for tok in raw_tokens:
-        if _is_cjk_char(tok):
-            cjk_buf.append(tok)
-            continue
-        if cjk_buf:
-            cjk_runs.append("".join(cjk_buf))
-            cjk_buf.clear()
-        for part in tok.split("_"):
-            if not part:
-                continue
-            if len(part) >= 2 or part.isdigit():
-                latin_tokens.append(part)
-            elif part.isalnum():
-                single_latin_tokens.append(part)
-
-    if cjk_buf:
-        cjk_runs.append("".join(cjk_buf))
+    latin_tokens, cjk_runs = _tokenize_segments(text)
+    if not latin_tokens and not cjk_runs:
+        return _EMPTY_TERMS
 
     if not strip_query_framing:
-        return _build_terms(latin_tokens, single_latin_tokens, cjk_runs)
+        return _build_terms(latin_tokens, cjk_runs)
 
     kept_latin = [tok for tok in latin_tokens if tok not in _LATIN_STOPWORDS]
-    kept_single_latin = [tok for tok in single_latin_tokens if tok not in _LATIN_STOPWORDS]
     kept_cjk_runs: list[str] = []
     for run in cjk_runs:
         kept_cjk_runs.extend(_strip_cjk_framing(run))
 
-    stripped = _build_terms(kept_latin, kept_single_latin, kept_cjk_runs)
+    stripped = _build_terms(kept_latin, kept_cjk_runs)
     if stripped:
         return stripped
-    return _build_terms(latin_tokens, single_latin_tokens, cjk_runs)
+    return _build_terms(latin_tokens, cjk_runs)
 
 
 @dataclass(frozen=True, slots=True)
@@ -219,12 +243,14 @@ class _IndexedSource:
     index: int
     label: str
     terms: frozenset[str]
+    cjk_chars: frozenset[str]
 
 
 @dataclass(frozen=True, slots=True)
 class _IndexedNotebook:
     notebook: NotebookRecord
     title_terms: frozenset[str]
+    title_cjk_chars: frozenset[str]
     sources: tuple[_IndexedSource, ...]
 
 
@@ -234,27 +260,34 @@ class CatalogIndex:
     def __init__(self, notebooks: Sequence[NotebookRecord]) -> None:
         indexed: list[_IndexedNotebook] = []
         df: Counter[str] = Counter()
+        cjk_char_df: Counter[str] = Counter()
 
         for nb in notebooks:
-            title_terms = extract_terms(nb.display_name, strip_query_framing=False)
+            title_terms, title_cjk_chars = _index_text(nb.display_name)
             doc_terms: set[str] = set(title_terms)
+            doc_cjk_chars: set[str] = set(title_cjk_chars)
             src_entries: list[_IndexedSource] = []
             for idx, src in enumerate(nb.sources):
-                src_terms = extract_terms(src.display_name, strip_query_framing=False)
+                src_terms, src_cjk_chars = _index_text(src.display_name)
                 doc_terms.update(src_terms)
+                doc_cjk_chars.update(src_cjk_chars)
                 src_entries.append(
                     _IndexedSource(
                         index=idx,
                         label=src.display_name or src.name,
                         terms=src_terms,
+                        cjk_chars=src_cjk_chars,
                     )
                 )
             for term in doc_terms:
                 df[term] += 1
+            for ch in doc_cjk_chars:
+                cjk_char_df[ch] += 1
             indexed.append(
                 _IndexedNotebook(
                     notebook=nb,
                     title_terms=title_terms,
+                    title_cjk_chars=title_cjk_chars,
                     sources=tuple(src_entries),
                 )
             )
@@ -263,6 +296,9 @@ class CatalogIndex:
         self._entries: tuple[_IndexedNotebook, ...] = tuple(indexed)
         self._idf: dict[str, float] = {
             term: math.log((total + 1.0) / (count + 1.0)) + 1.0 for term, count in df.items()
+        }
+        self._cjk_char_idf: dict[str, float] = {
+            ch: math.log((total + 1.0) / (count + 1.0)) + 1.0 for ch, count in cjk_char_df.items()
         }
 
     def __len__(self) -> int:
@@ -277,30 +313,42 @@ class CatalogIndex:
         if not q_terms:
             return []
 
+        q_single_cjk = frozenset(t for t in q_terms if _is_cjk_char(t))
+        q_regular = q_terms - q_single_cjk if q_single_cjk else q_terms
+
         idf = self._idf
+        cjk_char_idf = self._cjk_char_idf
         matches: list[MatchedNotebook] = []
 
         for entry in self._entries:
-            title_hits = q_terms & entry.title_terms
+            title_reg_hits = q_regular & entry.title_terms if q_regular else _EMPTY_TERMS
+            title_cjk_hits = q_single_cjk & entry.title_cjk_chars if q_single_cjk else _EMPTY_TERMS
+            all_reg_hits: set[str] = set(title_reg_hits)
+            all_cjk_hits: set[str] = set(title_cjk_hits)
             src_matches: list[tuple[float, int, str]] = []
-            all_hits: set[str] = set(title_hits)
             best_src_w = 0.0
 
             for src in entry.sources:
-                src_hits = q_terms & src.terms
-                if not src_hits:
+                src_reg_hits = q_regular & src.terms if q_regular else _EMPTY_TERMS
+                src_cjk_hits = q_single_cjk & src.cjk_chars if q_single_cjk else _EMPTY_TERMS
+                if not src_reg_hits and not src_cjk_hits:
                     continue
-                src_w = sum(idf[t] for t in src_hits)
+                src_w = sum(idf[t] for t in src_reg_hits) + sum(
+                    cjk_char_idf[c] for c in src_cjk_hits
+                )
                 if src_w > best_src_w:
                     best_src_w = src_w
                 src_matches.append((src_w, src.index, src.label))
-                all_hits.update(src_hits)
+                all_reg_hits.update(src_reg_hits)
+                all_cjk_hits.update(src_cjk_hits)
 
-            if not all_hits:
+            if not all_reg_hits and not all_cjk_hits:
                 continue
 
-            title_w = sum(idf[t] for t in title_hits)
-            cov_w = sum(idf[t] for t in all_hits)
+            title_w = sum(idf[t] for t in title_reg_hits) + sum(
+                cjk_char_idf[c] for c in title_cjk_hits
+            )
+            cov_w = sum(idf[t] for t in all_reg_hits) + sum(cjk_char_idf[c] for c in all_cjk_hits)
             multi_bonus = 0.05 * min(len(src_matches), 5)
             score = round(2.0 * title_w + 1.0 * best_src_w + 0.5 * cov_w + multi_bonus, 6)
 
@@ -311,7 +359,7 @@ class CatalogIndex:
                     notebook=entry.notebook,
                     matched_sources=matched_sources,
                     score=score,
-                    title_matched=bool(title_hits),
+                    title_matched=bool(title_reg_hits or title_cjk_hits),
                 )
             )
 

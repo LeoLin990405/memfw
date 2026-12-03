@@ -19,6 +19,7 @@ from .config import (
     NotebookCatalogConfig,
     build_notebook_url,
     parse_config,
+    resolve_testing_now,
 )
 from .matcher import CatalogIndex, MatchedNotebook
 from .snapshot import (
@@ -32,8 +33,8 @@ from .snapshot import (
 )
 
 
-def _utc_now() -> datetime:
-    return datetime.now(UTC)
+def _default_clock() -> datetime:
+    return resolve_testing_now(env_var="MEMFW_TEST_NOW")
 
 
 class NotebookCatalogProvider:
@@ -47,7 +48,7 @@ class NotebookCatalogProvider:
     ) -> None:
         self.config = config
         self.name = config.name
-        self._clock: Callable[[], datetime] = clock if clock is not None else _utc_now
+        self._clock: Callable[[], datetime] = clock if clock is not None else _default_clock
         self._lock = threading.Lock()
         self._cached_key: tuple[int, int, int, int, int, int] | None = None
         self._cached_snapshot: LoadedSnapshot | None = None
@@ -65,9 +66,13 @@ class NotebookCatalogProvider:
     def _read_fresh_snapshot(self) -> tuple[LoadedSnapshot, CatalogIndex, bool]:
         """Load or reuse cached snapshot and verify freshness against ``max_age_hours``."""
 
+        snapshot_dir = self.config.snapshot_dir
+        if snapshot_dir is None:
+            raise ProviderUnavailable("unavailable", code="unavailable")
+
         try:
-            meta = read_snapshot_meta(self.config.snapshot_dir)
-            stat_key = snapshot_stat_key(self.config.snapshot_dir, meta)
+            meta = read_snapshot_meta(snapshot_dir)
+            stat_key = snapshot_stat_key(snapshot_dir, meta)
             age_hours = self._age_hours(meta)
         except SnapshotError:
             raise ProviderUnavailable("unavailable", code="unavailable") from None
@@ -81,12 +86,13 @@ class NotebookCatalogProvider:
             if (
                 self._cached_key == stat_key
                 and self._cached_snapshot is not None
+                and self._cached_snapshot.meta == meta
                 and self._cached_index is not None
             ):
                 return self._cached_snapshot, self._cached_index, is_stale
 
         try:
-            loaded = load_snapshot(self.config.snapshot_dir)
+            loaded = load_snapshot(snapshot_dir)
         except SnapshotError:
             raise ProviderUnavailable("unavailable", code="unavailable") from None
 
@@ -109,9 +115,13 @@ class NotebookCatalogProvider:
     def available(self) -> Availability:
         """Report whether a readable, non-expired snapshot is present."""
 
+        snapshot_dir = self.config.snapshot_dir
+        if snapshot_dir is None:
+            return Availability.missing("unavailable")
+
         try:
-            meta = read_snapshot_meta(self.config.snapshot_dir)
-            snapshot_stat_key(self.config.snapshot_dir, meta)
+            meta = read_snapshot_meta(snapshot_dir)
+            snapshot_stat_key(snapshot_dir, meta)
             age_hours = self._age_hours(meta)
         except SnapshotError:
             return Availability.missing("unavailable")
@@ -181,11 +191,10 @@ class NotebookCatalogProvider:
                 "title": nb.display_name or nb.name,
                 "matched_sources": list(match.matched_sources),
                 "synced_at": synced_at,
+                "stale": bool(is_stale),
                 "score": match.score,
-                "privacy": self.config.privacy,
+                "okf": {"privacy": self.config.privacy},
             }
-            if is_stale:
-                row["stale"] = True
             url = build_notebook_url(self.config.link_template, nb.name)
             if url is not None:
                 row["url"] = url

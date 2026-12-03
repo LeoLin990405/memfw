@@ -1,8 +1,9 @@
-"""Unit tests for ``memfw-adapter-notebook-catalog`` config and adapter wiring."""
+"""Unit tests for ``memfw-adapter-notebook-catalog`` config and shared testing clock."""
 
 from __future__ import annotations
 
 import math
+from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -15,30 +16,23 @@ from memfw_adapter_notebook_catalog.config import (
     DEFAULT_PRIVACY,
     DEFAULT_STALE_AFTER_HOURS,
     IGNORED_INJECTED_KEYS,
+    TEST_NOW_ENV,
+    TESTING_GATE_ENV,
     NotebookCatalogConfig,
     build_notebook_url,
     extract_notebook_id,
     parse_config,
+    parse_iso_utc_strict,
     resolve_configured_privacy,
+    resolve_testing_now,
     validate_link_template,
 )
 
-from memfw.core.repository import Repository
 from memfw.ports.protocols import RecallProvider
-from memfw.runtime.recall_adapters import (
-    AdapterEntry,
-    RecallAdapterError,
-    load_adapters,
-    parse_entries,
-)
-
-STUB = "tests.recall_adapter_stub:factory"
 
 
-def _vault(tmp_path: Path) -> Repository:
-    repository = Repository(tmp_path / "vault")
-    repository.init()
-    return repository
+class _StrSubclass(str):
+    pass
 
 
 def test_spec_and_factory_contract(tmp_path: Path) -> None:
@@ -54,10 +48,20 @@ def test_spec_and_factory_contract(tmp_path: Path) -> None:
     default_provider = factory({"snapshot_dir": str(snap)})
     assert isinstance(default_provider, RecallProvider)
     assert default_provider.name == "notebooks"
+    assert default_provider.config.snapshot_dir == snap
 
-    custom_provider = factory({"snapshot_dir": str(snap), "name": "custom_nb"})
-    assert isinstance(custom_provider, RecallProvider)
-    assert custom_provider.name == "custom_nb"
+    no_settings_provider = factory()
+    assert isinstance(no_settings_provider, RecallProvider)
+    assert no_settings_provider.name == "notebooks"
+    assert no_settings_provider.config.snapshot_dir is None
+
+    invalid_dir_provider = factory({"snapshot_dir": "   "})
+    assert isinstance(invalid_dir_provider, RecallProvider)
+    assert invalid_dir_provider.name == "notebooks"
+    assert invalid_dir_provider.config.snapshot_dir is None
+
+    with pytest.raises(ValueError, match="unknown_option"):
+        factory({"snapshot_dir": str(snap), "name": "custom_nb"})
 
     with pytest.raises(ValueError, match="bad_link_template"):
         factory({"snapshot_dir": str(snap), "link_template": "https://example.invalid/nb/"})
@@ -68,10 +72,12 @@ def test_config_defaults_and_constants(tmp_path: Path) -> None:
     assert DEFAULT_PRIVACY == "local-private"
     assert DEFAULT_STALE_AFTER_HOURS == 48.0
     assert DEFAULT_MAX_AGE_HOURS == 168.0
+    assert TESTING_GATE_ENV == "MEMFW_TESTING"
+    assert TEST_NOW_ENV == "MEMFW_TEST_NOW"
     assert ALLOWED_PRIVACY_VALUES == frozenset({"public", "shared", "local-private"})
     assert IGNORED_INJECTED_KEYS == frozenset({"vault", "embedder"})
     assert ALLOWED_OPTION_KEYS == frozenset(
-        {"snapshot_dir", "privacy", "stale_after_hours", "max_age_hours", "link_template", "name"}
+        {"snapshot_dir", "privacy", "stale_after_hours", "max_age_hours", "link_template"}
     )
 
     snap = tmp_path / "snap"
@@ -91,7 +97,6 @@ def test_parse_config_accepts_path_and_all_valid_options(tmp_path: Path) -> None
     cfg = parse_config(
         {
             "snapshot_dir": snap,
-            "name": "custom_nb",
             "privacy": "shared",
             "stale_after_hours": 12,
             "max_age_hours": 72.5,
@@ -101,11 +106,67 @@ def test_parse_config_accepts_path_and_all_valid_options(tmp_path: Path) -> None
         }
     )
     assert cfg.snapshot_dir == snap
-    assert cfg.name == "custom_nb"
+    assert cfg.name == "notebooks"
     assert cfg.privacy == "shared"
     assert cfg.stale_after_hours == 12.0
     assert cfg.max_age_hours == 72.5
     assert cfg.link_template == "https://example.invalid/nb/{id}"
+
+
+def test_parse_config_none_and_missing_snapshot_dir_load_as_none() -> None:
+    cfg_none = parse_config(None)
+    assert cfg_none == NotebookCatalogConfig(
+        snapshot_dir=None,
+        name="notebooks",
+        privacy="local-private",
+        stale_after_hours=48.0,
+        max_age_hours=168.0,
+        link_template=None,
+    )
+
+    cfg_empty = parse_config({})
+    assert cfg_empty.snapshot_dir is None
+    assert cfg_empty.name == "notebooks"
+
+
+@pytest.mark.parametrize(
+    "bad_dir",
+    [
+        None,
+        "",
+        "   ",
+        "\t\n",
+        "a\x00b",
+        Path("   "),
+        Path("a\x00b"),
+        5,
+        True,
+        False,
+        [],
+        {},
+        _StrSubclass("/synthetic/subpath"),
+    ],
+)
+def test_invalid_snapshot_dir_does_not_raise_and_stores_none(bad_dir: Any) -> None:
+    cfg = parse_config({"snapshot_dir": bad_dir})
+    assert cfg.snapshot_dir is None
+    assert cfg.name == "notebooks"
+    assert cfg.privacy == "local-private"
+
+    direct = NotebookCatalogConfig(snapshot_dir=bad_dir)
+    assert direct.snapshot_dir is None
+
+
+def test_fixed_name_cannot_be_overridden(tmp_path: Path) -> None:
+    snap = tmp_path / "snap"
+    for candidate in ("custom_nb", "notebooks", "", None, 42):
+        with pytest.raises(ValueError, match="unknown_option"):
+            parse_config({"snapshot_dir": str(snap), "name": candidate})
+
+    assert NotebookCatalogConfig(snapshot_dir=snap, name="notebooks").name == "notebooks"
+    for bad_name in ("custom_nb", "", "NOTEBOOKS", _StrSubclass("notebooks"), None, 42):
+        with pytest.raises(ValueError, match="bad_name"):
+            NotebookCatalogConfig(snapshot_dir=snap, name=bad_name)  # type: ignore[arg-type]
 
 
 @pytest.mark.parametrize("raw", [None, "https://example.invalid/nb/{id}"])
@@ -165,7 +226,23 @@ def test_privacy_valid_values_preserved(tmp_path: Path, privacy: str) -> None:
 
 @pytest.mark.parametrize(
     "raw_privacy",
-    [None, "", "   ", 5, True, ["shared"], "weird", "SHARED", " public "],
+    [
+        None,
+        "",
+        "  ",
+        "   ",
+        5,
+        True,
+        ["shared"],
+        "weird",
+        "SHARED",
+        "\tshared\n",
+        " public",
+        " public ",
+        "fleet",
+        _StrSubclass("shared"),
+        _StrSubclass("public"),
+    ],
 )
 def test_privacy_invalid_values_fail_closed_to_local_private(
     tmp_path: Path, raw_privacy: Any
@@ -192,96 +269,174 @@ def test_hours_validation_rejects_invalid(tmp_path: Path, bad_hours: Any) -> Non
         parse_config({"snapshot_dir": snap, "max_age_hours": bad_hours})
 
 
-def test_parse_config_rejects_missing_snapshot_dir_unknown_option_and_bad_name(
-    tmp_path: Path,
-) -> None:
-    with pytest.raises(ValueError, match="missing_snapshot_dir"):
-        parse_config(None)
+def test_parse_config_rejects_non_mapping_and_unknown_options(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="bad_settings"):
         parse_config(["not-a-mapping"])  # type: ignore[arg-type]
-    for bad_dir in (None, "", "   ", "a\x00b", 123):
-        with pytest.raises(ValueError, match="missing_snapshot_dir"):
-            parse_config({"snapshot_dir": bad_dir})
 
     snap = str(tmp_path / "snap")
     with pytest.raises(ValueError, match="unknown_option"):
         parse_config({"snapshot_dir": snap, "unexpected": 1})
-
-    for bad_name in (None, "", "BadName", "1abc", "a b", 42):
-        with pytest.raises(ValueError, match="bad_name"):
-            parse_config({"snapshot_dir": snap, "name": bad_name})
+    with pytest.raises(ValueError, match="unknown_option"):
+        parse_config({"snapshot_dir": snap, 123: "bad"})  # type: ignore[dict-item]
 
 
-def test_recall_adapters_item_level_name_override(tmp_path: Path) -> None:
-    entries = parse_entries(
-        {
-            "runtime": {
-                "recall": {
-                    "adapters": [
-                        {
-                            "factory": STUB,
-                            "name": "custom_nb",
-                            "weight": 0.75,
-                            "timeout_seconds": 2.0,
-                        }
-                    ]
-                }
-            }
-        }
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("2026-01-01T00:00:00Z", datetime(2026, 1, 1, 0, 0, 0, tzinfo=UTC)),
+        ("2026-01-01T00:00:00z", datetime(2026, 1, 1, 0, 0, 0, tzinfo=UTC)),
+        ("2026-01-01T02:30:00+02:30", datetime(2026, 1, 1, 0, 0, 0, tzinfo=UTC)),
+        ("2026-01-01T00:00:00.500000-01:00", datetime(2026, 1, 1, 1, 0, 0, 500000, tzinfo=UTC)),
+        ("2026-01-01 00:00:00+00:00", datetime(2026, 1, 1, 0, 0, 0, tzinfo=UTC)),
+    ],
+)
+def test_parse_iso_utc_strict_valid(raw: str, expected: datetime) -> None:
+    parsed = parse_iso_utc_strict(raw)
+    assert parsed == expected
+    assert parsed.tzinfo == UTC
+
+
+@pytest.mark.parametrize(
+    "bad_timestamp",
+    [
+        "",
+        "   ",
+        "2026-01-01",
+        "2026-01-01T00:00:00",
+        " 2026-01-01T00:00:00Z",
+        "2026-01-01T00:00:00Z ",
+        "2026-01-01T00:00:00+00:00Z",
+        "not-a-timestamp",
+        None,
+        123,
+        True,
+        datetime(2026, 1, 1, tzinfo=UTC),
+    ],
+)
+def test_parse_iso_utc_strict_rejects_invalid(bad_timestamp: Any) -> None:
+    with pytest.raises(ValueError, match="bad_timestamp"):
+        parse_iso_utc_strict(bad_timestamp)
+
+
+def test_resolve_testing_now_gate_and_precedence(monkeypatch: pytest.MonkeyPatch) -> None:
+    sys_time = datetime(2026, 6, 15, 12, 0, 0, tzinfo=UTC)
+    cli_str = "2026-01-01T00:00:00Z"
+    env_str = "2026-02-02T03:00:00+03:00"
+    cli_dt = datetime(2026, 1, 1, 0, 0, 0, tzinfo=UTC)
+    env_dt = datetime(2026, 2, 2, 0, 0, 0, tzinfo=UTC)
+
+    # Gate unset: both cli_now and MEMFW_TEST_NOW (even malformed) are ignored.
+    assert (
+        resolve_testing_now(
+            cli_now=cli_str,
+            env_var=TEST_NOW_ENV,
+            env={TEST_NOW_ENV: env_str},
+            system_now=lambda: sys_time,
+        )
+        == sys_time
     )
-    assert entries == (AdapterEntry(STUB, {}, 0.75, 2.0, "custom_nb"),)
-
-    repository = _vault(tmp_path)
-    loaded = load_adapters(entries, root=repository.root, embedder=None, taken=["fts"])
-    assert len(loaded) == 1
-    assert loaded[0].provider.name == "custom_nb"
-    assert loaded[0].weight == 0.75
-    assert loaded[0].timeout_seconds == 2.0
-
-
-@pytest.mark.parametrize("bad_name", [None, "", "BadName", "1bad", "bad name", 123])
-def test_recall_adapters_rejects_invalid_item_name(bad_name: Any) -> None:
-    with pytest.raises(RecallAdapterError) as caught:
-        parse_entries({"runtime": {"recall": {"adapters": [{"factory": STUB, "name": bad_name}]}}})
-    assert caught.value.code == "bad_name"
-
-
-def test_recall_adapters_rejects_conflicting_or_unhonoured_item_name(tmp_path: Path) -> None:
-    repository = _vault(tmp_path)
-
-    conflicting = parse_entries(
-        {
-            "runtime": {
-                "recall": {
-                    "adapters": [
-                        {"factory": STUB, "name": "custom_nb", "options": {"name": "other"}}
-                    ]
-                }
-            }
-        }
+    assert (
+        resolve_testing_now(
+            cli_now="not-a-timestamp",
+            env_var=TEST_NOW_ENV,
+            env={TEST_NOW_ENV: "also-bad"},
+            system_now=lambda: sys_time,
+        )
+        == sys_time
     )
-    with pytest.raises(RecallAdapterError) as caught:
-        load_adapters(conflicting, root=repository.root, embedder=None, taken=["fts"])
-    assert caught.value.code == "bad_name"
 
-    unhonoured = parse_entries(
-        {
-            "runtime": {
-                "recall": {
-                    "adapters": [
-                        {"factory": "tests.recall_adapter_stub:down_factory", "name": "custom_nb"}
-                    ]
-                }
-            }
-        }
-    )
-    with pytest.raises(RecallAdapterError) as caught_unhonoured:
-        load_adapters(unhonoured, root=repository.root, embedder=None, taken=["fts"])
-    assert caught_unhonoured.value.code == "bad_name"
+    # Gate set to non-"1" values: ignored.
+    for non_one in ("0", "", "true", " 1 ", "yes"):
+        assert (
+            resolve_testing_now(
+                cli_now=cli_str,
+                env_var=TEST_NOW_ENV,
+                env={TESTING_GATE_ENV: non_one, TEST_NOW_ENV: env_str},
+                system_now=lambda: sys_time,
+            )
+            == sys_time
+        )
 
-    duplicate = parse_entries(
-        {"runtime": {"recall": {"adapters": [{"factory": STUB, "name": "fts"}]}}}
+    # Gate == "1" with neither cli_now nor env_var value: falls back to system_now.
+    assert (
+        resolve_testing_now(
+            cli_now=None,
+            env_var=TEST_NOW_ENV,
+            env={TESTING_GATE_ENV: "1"},
+            system_now=lambda: sys_time,
+        )
+        == sys_time
     )
-    with pytest.raises(RecallAdapterError) as caught_dup:
-        load_adapters(duplicate, root=repository.root, embedder=None, taken=["fts"])
-    assert caught_dup.value.code == "duplicate_name"
+    assert (
+        resolve_testing_now(
+            cli_now="",
+            env_var=TEST_NOW_ENV,
+            env={TESTING_GATE_ENV: "1", TEST_NOW_ENV: ""},
+            system_now=lambda: sys_time,
+        )
+        == sys_time
+    )
+
+    # Gate == "1" with cli_now takes precedence over env_var.
+    assert (
+        resolve_testing_now(
+            cli_now=cli_str,
+            env_var=TEST_NOW_ENV,
+            env={TESTING_GATE_ENV: "1", TEST_NOW_ENV: env_str},
+            system_now=lambda: sys_time,
+        )
+        == cli_dt
+    )
+
+    # Gate == "1" with empty/None cli_now uses env_var.
+    assert (
+        resolve_testing_now(
+            cli_now=None,
+            env_var=TEST_NOW_ENV,
+            env={TESTING_GATE_ENV: "1", TEST_NOW_ENV: env_str},
+            system_now=lambda: sys_time,
+        )
+        == env_dt
+    )
+    assert (
+        resolve_testing_now(
+            cli_now="",
+            env_var=TEST_NOW_ENV,
+            env={TESTING_GATE_ENV: "1", TEST_NOW_ENV: env_str},
+            system_now=lambda: sys_time,
+        )
+        == env_dt
+    )
+
+    # Gate == "1" with malformed cli_now or env_var raises ValueError("bad_timestamp").
+    with pytest.raises(ValueError, match="bad_timestamp"):
+        resolve_testing_now(
+            cli_now="2026-01-01T00:00:00",
+            env={TESTING_GATE_ENV: "1"},
+            system_now=lambda: sys_time,
+        )
+    with pytest.raises(ValueError, match="bad_timestamp"):
+        resolve_testing_now(
+            env_var=TEST_NOW_ENV,
+            env={TESTING_GATE_ENV: "1", TEST_NOW_ENV: "malformed"},
+            system_now=lambda: sys_time,
+        )
+
+    # Non-UTC / naive system_now is normalized to UTC.
+    offset_tz = timezone(timedelta(hours=2))
+    assert resolve_testing_now(
+        env={},
+        system_now=lambda: datetime(2026, 6, 15, 14, 0, 0, tzinfo=offset_tz),
+    ) == datetime(2026, 6, 15, 12, 0, 0, tzinfo=UTC)
+
+    # Default env reads os.environ, default system_now reads real UTC clock.
+    monkeypatch.setenv(TESTING_GATE_ENV, "1")
+    monkeypatch.setenv(TEST_NOW_ENV, cli_str)
+    assert resolve_testing_now(env_var=TEST_NOW_ENV) == cli_dt
+
+    monkeypatch.delenv(TESTING_GATE_ENV, raising=False)
+    live_before = datetime.now(UTC)
+    live = resolve_testing_now(cli_now=cli_str, env_var=TEST_NOW_ENV)
+    live_after = datetime.now(UTC)
+    assert live.tzinfo == UTC
+    assert live_before <= live <= live_after
