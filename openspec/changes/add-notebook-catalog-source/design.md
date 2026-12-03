@@ -86,7 +86,7 @@ packages/adapters/memfw-adapter-notebook-catalog/
 
 ### 3.3 读端一致性与缓存
 
-- 读端先用 `O_NOFOLLOW` 读取并校验 `meta.json`，再读取 `meta["data_file"]`；拒绝符号链接与超大文件（单文件上限 32 MiB）。
+- 读端先用 `O_NOFOLLOW` 读取并校验 `meta.json`，再读取 `meta["data_file"]`；拒绝符号链接与超大文件（单文件上限 32 MiB）。在同步器原子切换世代（`os.replace(tmp_meta, meta.json)` + 清理旧 `catalog.<old_gen>.jsonl`）的并发窗口内，读端通过 `read_snapshot_meta_and_stat_key` 检测到 `data_file` 缺失（`FileNotFoundError`）或世代变更时执行**单次重试**（重新读取最新 `meta.json` 与对应 `data_file`），避免无谓的瞬态 `unavailable`。
 - `NotebookCatalogProvider` 按 `(meta_stat.st_mtime_ns, meta_stat.st_size, meta_stat.st_ino, data_stat.st_mtime_ns, data_stat.st_size, data_stat.st_ino)` 缓存解析并预分词后的快照；每次查询均实时以 `now - synced_at` 计算 `age_hours`（不看文件 mtime，绝不缓存新鲜度判定）。
 
 ---
@@ -185,9 +185,9 @@ packages/adapters/memfw-adapter-notebook-catalog/
 
 | 文件 | 涉及函数 / 符号 | 所属核心改动 | 职责与边界 |
 |---|---|---|---|
-| `src/memfw/runtime/recall_adapters.py` | `_ENTRY_KEYS`（支持 `timeout_s`）、`FailedAdapter`、`load_adapters_isolated` | 核心改动 (b) + 配置对齐 | `_ENTRY_KEYS` 接受每源超时字段 `timeout_s`（正有限数，未填时回退至默认每源超时）；新增不可变数据结构 `FailedAdapter` 与逐项隔离加载函数 `load_adapters_isolated`，单条适配器导入失败或 `factory()` 抛错时仅记录为 `FailedAdapter`，绝不中断其余健康适配器与 `memory` 加载。 |
-| `src/memfw/runtime/runtime.py` | `_sanitize_pointer_row`、`_start_pointer_adapter`、`recall_adapters_isolated`、`build_recall_kernel`、`recall` | 核心改动 (a) + (b) | `_sanitize_pointer_row` 强制校验指引行精确字段白名单并剥离/禁止全部正文字段；`_start_pointer_adapter` 以有界并发线程并行执行指引类外部来源并受每源超时约束，将不可用/超时/运行时报错收敛为每源降级；`recall_adapters_isolated` 缓存隔离加载结果；`build_recall_kernel` 将指引类与失败适配器排除出记忆 `RecallKernel`；`recall` 汇总记忆行、指引行与每源降级。 |
-| `src/memfw/runtime/fleet_compat.py` | `_compat_recall` | 核心改动 (a) + (b) | 兼容 `recall` 将记忆来源、笔记外部来源与指引类外部来源并行查询、按每源超时回收；指引行按 `okf.privacy` 走既有 clearance 过滤后直接进入 `results`，**不走 ref 路径、不计入 `output_meta.withheld`**；任何外部来源加载失败、不可用、超时或运行时报错只记入 `degraded` 与 `retrieval_health.reasons`，记忆行与其他健康来源照常返回，不回显任何配置值，无异常逸出。 |
+| `src/memfw/runtime/recall_adapters.py` | `_ENTRY_KEYS`（支持 `timeout_s`）、`FailedAdapter`、`parse_entries_isolated`、`load_adapters_isolated` | 核心改动 (b) + 配置对齐 | `_ENTRY_KEYS` 接受每源超时字段 `timeout_s`（正有限数，未填时回退至默认每源超时）；新增不可变数据结构 `FailedAdapter`、逐项解析函数 `parse_entries_isolated` 与逐项隔离加载函数 `load_adapters_isolated`，单条适配器配置非法、导入失败、重名/保留名冲突或 `factory()` 抛错时仅记录为 `FailedAdapter`，绝不中断其余健康适配器与 `memory` 加载。 |
+| `src/memfw/runtime/runtime.py` | `_sanitize_pointer_row`、`_start_pointer_adapter`、`_collect_pointer_adapter`、`recall_adapters_isolated`、`build_recall_kernel`、`recall` | 核心改动 (a) + (b) | `_sanitize_pointer_row` 强制校验指引行精确字段白名单并剥离/禁止全部正文字段；`_start_pointer_adapter` / `_collect_pointer_adapter` 复用 `0.8.1` 的 `BoundedGatewayRunner` 有界并发与 `wiring.timeout_for` 每源超时预算并行执行指引类外部来源，将不可用/饱和（`source_busy:`）/超时/运行时报错收敛为每源降级；`recall_adapters_isolated` 缓存隔离加载结果；`build_recall_kernel` 将指引类与失败适配器排除出记忆 `RecallKernel`；`recall` 汇总记忆行、指引行与每源降级。 |
+| `src/memfw/runtime/fleet_compat.py` | `_compat_recall` | 核心改动 (a) + (b) | 兼容 `recall` 走 `release/0.8.1` 的外部来源并行路径：在 `ensure_index` 之前即通过 `BoundedGatewayRunner` 与 `wiring.timeout_for` 启动笔记与指引类外部来源，遵守 `wiring.adapter_mode` 与规范的 `scope_rows` 顺序（`memory -> notes -> conversations -> pointer/failed adapters`）；指引行按 `okf.privacy` 走既有 clearance 过滤后直接进入 `results`，**不走 ref 路径、不计入 `output_meta.withheld`**；任何外部来源加载失败、饱和、不可用、超时或运行时报错只记入 `degraded` 与 `retrieval_health.reasons`，记忆行与其他健康来源照常返回，不回显任何配置值，无异常逸出。 |
 | `src/memfw/runtime/search.py` | `_search_two_stage` | 核心改动 (a) 保守兜底（见 §7.6） | 对无记忆 `id` 键的指引行加 `KeyError: 'id'` 防护，避免两阶段搜索后处理崩溃。 |
 | `src/memfw/cli.py` | `_echo_search_results` | 核心改动 (a) 保守兜底（见 §7.6） | CLI 展示结果时对无 `id` 键的指引行使用 `id` 回退展示，避免终端输出崩溃。 |
 
@@ -213,8 +213,8 @@ packages/adapters/memfw-adapter-notebook-catalog/
 
 当外部适配器配置项在加载阶段失败时，隔离机制按能否导入模块分两种情况决定 `degraded` 字典的键名：
 
-1. **模块可导入（能读到 `SPEC.name`，例如 `factory()` 抛 `ValueError("bad_link_template")`）**：键名取模块导出的 `SPEC.name`（对本适配器即 `"notebooks"`）。
-2. **模块无法导入（读不到 `SPEC.name`，例如 `factory` 指向不存在的模块）**：**钉死键名为 `adapter_<index>`**（`<index>` 为该项在 `runtime.recall.adapters` 列表中的 0-based 下标，例如 `adapter_0`、`adapter_1`），**绝不回显模块名、工厂字符串或任何配置项值**。
+1. **模块可导入（能读到 `SPEC.name`，例如 `factory()` 抛 `ValueError("bad_link_template")`）**：键名取模块导出的 `SPEC.name`（对本适配器即 `"notebooks"`）；若该名称与保留内置源（`memory` / `notes` / `conversations`）或先前已加载/已记录的适配器重名，则退回 `adapter_<index>`，避免污染既有来源键。
+2. **模块无法导入或配置项格式非法（读不到合法 `SPEC.name`，例如 `factory` 指向不存在的模块）**：**钉死键名为 `adapter_<index>`**（`<index>` 为该项在 `runtime.recall.adapters` 列表中的 0-based 下标，例如 `adapter_0`、`adapter_1`），**绝不回显模块名、工厂字符串或任何配置项值**。
 
 完整的 `notebooks` 降级码表（与包 `README.md` 逐项一致，不新增 0.8.1 之外的 `retrieval_health` 原因码类型）：
 
@@ -222,10 +222,11 @@ packages/adapters/memfw-adapter-notebook-catalog/
 |---|---|---|---|
 | `snapshot_dir` 无效（缺省/`null`/空串/纯空白/非字符串）或快照缺失/不可读/损坏 | `degraded["notebooks"] = "source_unavailable:notebooks"`（或 `"unavailable"` 映射） | `source_unavailable:notebooks` | 加载不抛错；召回返回记忆行，无 `notebooks` 行，不回显配置值 |
 | 快照太旧（`age_hours > max_age_hours`） | `degraded["notebooks"] = "unavailable:index_stale"` | `source_unavailable:notebooks` | 返回记忆行，无 `notebooks` 行 |
-| 每源超时（超过 `timeout_s` / 默认超时） | `degraded["notebooks"] = "source_timeout:notebooks"` | `source_unavailable:notebooks`、`source_timeout:notebooks` | 返回记忆行，无 `notebooks` 行 |
+| 有界并发执行器饱和（`BoundedGatewayRunner` 队列满） | `degraded["notebooks"] = "source_busy:notebooks"` | `source_unavailable:notebooks`、`source_busy:notebooks` | 返回记忆行，无 `notebooks` 行 |
+| 每源超时（超过 `timeout_s` / `wiring.timeout_for` 默认超时） | `degraded["notebooks"] = "source_timeout:notebooks"` | `source_unavailable:notebooks`、`source_timeout:notebooks` | 返回记忆行，无 `notebooks` 行 |
 | Provider 运行时异常 | `degraded["notebooks"] = "source_error:notebooks"` | `source_unavailable:notebooks`、`source_error:notebooks` | 返回记忆行，无 `notebooks` 行，无异常逸出 |
 | 加载失败且模块可导入（如 `bad_link_template`） | `degraded["notebooks"] = "source_error:notebooks"` | `source_unavailable:notebooks`、`source_error:notebooks` | 返回记忆行，无 `notebooks` 行，不回显模板或配置值 |
-| 模块无法导入（`SPEC.name` 不可读） | `degraded["adapter_<index>"] = "source_error:adapter_<index>"`（例如 `adapter_0`） | `source_unavailable:adapter_<index>`、`source_error:adapter_<index>` | 返回记忆行，无 `notebooks` 行，不回显模块名或配置值 |
+| 模块无法导入、配置项非法或名称冲突（`SPEC.name` 不可用） | `degraded["adapter_<index>"] = "source_error:adapter_<index>"`（例如 `adapter_0`） | `source_unavailable:adapter_<index>`、`source_error:adapter_<index>` | 返回记忆行，无 `notebooks` 行，不回显模块名或配置值 |
 | 快照变旧但未过期（`stale_after_hours < age_hours <= max_age_hours`） | 不进入 `degraded` | 不含 `source_unavailable:notebooks` | 正常返回匹配指引行且每行标 `stale: true` |
 
 ### 7.4 为什么未配置外部来源的 vault 逐字节不变
@@ -247,8 +248,8 @@ packages/adapters/memfw-adapter-notebook-catalog/
 - **超出 (a)(b) 最小补丁的保守兜底（偏离）**：
   - `src/memfw/runtime/search.py`（`_search_two_stage`）与 `src/memfw/cli.py`（`_echo_search_results`）在原有代码路径中假定每条检索结果都有记忆 `id` 键；由于指引行按规格严格不包含 `id`，必须补充只读 `KeyError: 'id'` 防护与展示回退。两处修改均仅在结果行缺少 `id` 时生效，对普通记忆行与未配置适配器的 vault 零影响。
   - `src/memfw/runtime/recall_adapters.py` 的 `_ENTRY_KEYS` 保留既有 `timeout_seconds` 的同时接受规格要求的 `timeout_s`，以同时兼容既有配置与 `specs/recall/spec.md`。
-- **`release/0.8.1` 基线对齐**：
-  - `proposal.md` 与 `tasks.md` 规定本 change 以 `release/0.8.1`（含 `wire-fleet-notes-gateway`）为基线。当前开发分支先在 `v0.8.0` 基础上完成了适配器包与核心改动 (a)/(b) 的实现；待 `release/0.8.1` 集成完成后，将干净合并 `release/0.8.1`，使 `notebooks` 复用 0.8.1 笔记外部来源的默认每源超时与并行外部来源调度路径，并在实际基于的 `release/0.8.1` 提交上重录 T2/T5 关闭态金样。
+- **`release/0.8.1` 基线对齐（已完成）**：
+  - 已通过 `git merge --no-ff ffa201ea`（提交 `bd82450e`）干净合入 `release/0.8.1`（含 `wire-fleet-notes-gateway`）；三处冲突（`recall_adapters.py`、`fleet_compat.py`、`runtime.py`）均以 0.8.1 笔记网关路径为准解决，并随后在 `43c93aa6` 将指引类外部来源完整接入 0.8.1 的 `BoundedGatewayRunner`、`wiring.adapter_mode`、`wiring.timeout_for` 与规范 `scope_rows` 顺序，且通过 0.8.1 全部 13 份关闭态金样（及 2 份 notes 扩展金样）逐字节比对。
 
 ---
 
@@ -293,5 +294,5 @@ packages/adapters/memfw-adapter-notebook-catalog/
    - 适配器加载失败（`bad_link_template` 或模块不可导入）→ 由核心改动 (b) 隔离降级（分别记为 `notebooks` 或 `adapter_<index>`），`memory` 与其余健康适配器照常返回，不回显配置值。
 5. **用什么测试来验证？结果能证明什么？还有什么没验证？**
    - 单元测试与包装/架构/脱敏扫描测试覆盖配置校验与精确 3 值隐私边界、`snapshot_dir` 无效容错、共用测试时钟、MCP stdio 分页/双工具硬白名单/`isError: true`/先锁后启与并发退出 75/原子保留/`schema_mismatch` 与 `--json` 错误输出/限速 6 次尝试/上限截断/服务端 stderr 1 行摘要与零日志文件、Latin+CJK 匹配排序/新鲜度与降级码/深链接、核心改动 (a)/(b) 隔离与关闭态不变、回环假服务 `fake.py`。
-   - 已验证：在回环假 MCP stdio 服务与合成快照下的全套协议、并发、安全与核心隔离行为。
-   - 未验证：合并 `release/0.8.1` 后的跨分支集成测试与关闭态金样重录（T5）、独立评测题集跑分（E1–E3）以及真实只读中转程序与远端 Notebook API 的本机上线检查（R2/R3）。
+   - 已验证：在合并 `release/0.8.1`（`ffa201ea`）后的完整树上，通过回环假 MCP stdio 服务与合成快照验证了全套协议、世代切换重试、并发、安全与核心隔离行为（含 `BoundedGatewayRunner`、`wiring.adapter_mode`、`wiring.timeout_for` 与保留/重名回退），以及 `ruff`、`mypy`、Py3.14 全量、Py3.11 导入/专项和 13 份关闭态金样逐字节比对。
+   - 未验证：独立评测题集跑分（E1–E3）以及真实只读中转程序与远端 Notebook API 的本机上线检查（R2/R3）。

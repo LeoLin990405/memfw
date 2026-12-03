@@ -141,10 +141,11 @@ memfw-notebook-sync --snapshot-dir <snapshot-dir> --status --json
 |---|---|---|---|
 | `snapshot_dir` 无效（缺省、`null`、空串、纯空白、非字符串）或快照缺失 / 不可读 / 损坏 | `degraded["notebooks"]`（`source_unavailable:notebooks`） | `source_unavailable:notebooks` | 加载阶段不抛错，仅在召回时降级并隐藏配置值。 |
 | 快照过旧（`age_hours > max_age_hours`，默认 `> 168h`） | `degraded["notebooks"] = "unavailable:index_stale"` | `source_unavailable:notebooks` | 拒绝返回过期快照行；刷新快照后自动恢复。 |
-| 单源查询超时（超过 `timeout_s` 或默认每源超时） | `degraded["notebooks"] = "source_timeout:notebooks"` | `source_unavailable:notebooks`、`source_timeout:notebooks` | 沿用 0.8.1 外部来源超时约定，不阻塞记忆或其他外部来源。 |
+| 单源查询超时（超过 `timeout_s` 或 `wiring.timeout_for` 默认超时） | `degraded["notebooks"] = "source_timeout:notebooks"` | `source_unavailable:notebooks`、`source_timeout:notebooks` | 沿用 0.8.1 外部来源超时约定，不阻塞记忆或其他外部来源。 |
+| 并发满载（`BoundedGatewayRunner` 在途请求达上限） | `degraded["notebooks"] = "source_busy:notebooks"` | `source_unavailable:notebooks`、`source_busy:notebooks` | 沿用 0.8.1 有界并发约定，立即返回记忆行与其他健康来源，不阻塞请求。 |
 | Provider 运行时异常 | `degraded["notebooks"] = "source_error:notebooks"` | `source_unavailable:notebooks`、`source_error:notebooks` | 异常被隔离并折叠为固定短码，不向外抛错。 |
 | 加载失败且模块可导入（例如 `link_template` 非法抛 `ValueError("bad_link_template")`） | `degraded["notebooks"] = "source_error:notebooks"` | `source_unavailable:notebooks`、`source_error:notebooks` | 能从模块读取 `SPEC.name == "notebooks"`，按核心改动 (b) 仅降级 `notebooks`，不回显模板字符串。 |
-| 模块无法导入（`SPEC.name` 不可读，如 `factory` 指向不存在的模块） | `degraded["adapter_<index>"] = "source_error:adapter_<index>"`（例如 `adapter_0`） | `source_unavailable:adapter_<index>`、`source_error:adapter_<index>` | `<index>` 为该项在 `runtime.recall.adapters` 中的 0-based 下标（以 `design.md` 为准）；绝不回显模块名或配置项。 |
+| 模块无法导入、配置非法或与保留名/已有来源重名 | `degraded["adapter_<index>"] = "source_error:adapter_<index>"`（例如 `adapter_0`） | `source_unavailable:adapter_<index>`、`source_error:adapter_<index>` | `<index>` 为该项在 `runtime.recall.adapters` 中的 0-based 下标（以 `design.md` 为准）；不覆盖内建来源，绝不回显模块名或配置项。 |
 | 快照变旧但未过期（`stale_after_hours < age_hours <= max_age_hours`，默认 `48h..168h`） | **不进入 `degraded`** | 不含 `source_unavailable:notebooks` | 仍正常返回匹配指引行，每行标 `stale: true`。 |
 
 ---

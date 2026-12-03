@@ -40,10 +40,13 @@ projections out of the vault; see the 0.4.0
 
 ### Changed
 
-- Core Change (b): per-adapter failure isolation (`load_adapters_isolated`) in
-  `runtime.recall.adapters`. When any external adapter fails at load time or
-  runtime, only that source is recorded in `degraded` and
-  `retrieval_health.reasons`.
+- Core Change (b): per-adapter failure isolation (`parse_entries_isolated` and
+  `load_adapters_isolated`) in `runtime.recall.adapters`, aligned with the
+  `release/0.8.1` parallel external-source gateway path (`BoundedGatewayRunner`
+  concurrency capping with `source_busy:`, `wiring.adapter_mode`,
+  `wiring.timeout_for`, and canonical `scope_rows` ordering). When any external
+  adapter fails at config/load time or runtime, only that source is recorded in
+  `degraded` and `retrieval_health.reasons`.
 
 ### Upgrade Notes
 
