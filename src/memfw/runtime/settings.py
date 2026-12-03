@@ -13,6 +13,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
 
+from memfw import __version__
 from memfw.core.ops_config import resolve_actor
 from memfw.ports.fts import (
     FTS_TERM_FALLBACK_ENV,
@@ -25,6 +26,7 @@ from .usage import env_switch
 
 #: Privacy clearance of the MCP server (MM0): comma separated levels.
 CLEARANCE_ENV = "MEMFW_MCP_CLEARANCE"
+RELEASE_VERSION = __version__
 
 
 @dataclass(frozen=True, slots=True)
