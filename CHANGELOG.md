@@ -15,6 +15,12 @@ projections out of the vault; see the 0.4.0
 [Compatibility / upgrade notes](#compatibility--upgrade-notes) and, for
 `0.1.x` → `0.2.0`, [Compatibility and upgrade](#compatibility-and-upgrade).
 
+## [Unreleased]
+
+### Added
+
+- Optional `vault.yaml` key `tier_decay` (default off) selects per-type and per-epistemic idle, strength, half-life, and score thresholds for `memfw tiers run` and `forget_policy: decay`. New read-only `memfw tiers plan --json`. The sample table is not a default, and unconfigured output is unchanged.
+
 ## [0.8.1] — 2026-12-03
 
 ### Fixed
