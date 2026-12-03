@@ -26,7 +26,7 @@ READ_QUEUE = 16
 WRITE_QUEUE = 64
 MAX_SERVER_REQUESTS = 32
 
-#: Minimal inherited environment variables kept for child processes.
+#: Minimal inherited environment variables kept when ``strict_allowlist=True``.
 _SAFE_INHERITED_ENV = frozenset(
     {"PATH", "HOME", "LANG", "LC_ALL", "PYTHONPATH", "VIRTUAL_ENV", "SYSTEMROOT"}
 )
@@ -34,7 +34,13 @@ _SAFE_INHERITED_ENV = frozenset(
 FIXED_ENV = frozenset({"PATH", "HOME", "TMPDIR"})
 #: Variables stripped from both inherited and caller-supplied child environments.
 _DROP_ENV = re.compile(
-    r"(?i)^(.*_proxy|all_proxy|no_proxy|.*_key|.*_token|.*_secret|.*password.*)$"
+    r"(?i)^("
+    r".*_proxy|all_proxy|no_proxy"
+    r"|.*_key|.*_token|.*_secret|.*password.*|.*passwd.*"
+    r"|.*_auth.*|.*_credential.*|.*_cookie.*|.*_private.*"
+    r"|deepseek_.*|openai_.*|anthropic_.*|gemini_.*|google_api_.*"
+    r"|aws_.*|azure_.*|gcp_.*|gh_.*|github_.*|gitlab_.*|pypi_.*|ssh_.*|gpg_.*|netrc"
+    r")$"
 )
 _SAFE_NAME_RE = re.compile(r"[^0-9A-Za-z._+-]")
 
@@ -49,18 +55,26 @@ def _validate_positive_timeout(value: Any) -> float:
 
 
 def scrub_child_env(
-    extra: Mapping[str, str] | None = None, *, tmpdir: Path | None = None
+    extra: Mapping[str, str] | None = None,
+    *,
+    tmpdir: Path | None = None,
+    strict_allowlist: bool = False,
 ) -> dict[str, str]:
-    """Build a minimal, scrubbed environment for a child MCP server process.
+    """Build a scrubbed environment for a child MCP server process.
 
-    Retains only safe baseline variables (``PATH``, ``HOME``, ``LANG``,
-    ``LC_ALL``, ``PYTHONPATH``, ``VIRTUAL_ENV``, ``SYSTEMROOT`` if present),
-    applies ``extra`` (refusing overrides of ``PATH``, ``HOME``, and
-    ``TMPDIR``), optionally sets ``TMPDIR``, and strips all proxy and
-    credential-like variables from both inherited and extra entries.
+    By default inherits non-sensitive environment variables (allowing local
+    runtime caches and non-secret test server settings) while stripping all
+    proxy, credential, secret, auth, and cloud/provider variables from both
+    inherited and caller-supplied entries. When ``strict_allowlist=True``,
+    retains only baseline variables (``PATH``, ``HOME``, ``LANG``, ``LC_ALL``,
+    ``PYTHONPATH``, ``VIRTUAL_ENV``, ``SYSTEMROOT``) before applying ``extra``.
+    ``extra`` can never override ``PATH``, ``HOME``, or ``TMPDIR``.
     """
 
-    env = {k: v for k, v in os.environ.items() if k in _SAFE_INHERITED_ENV}
+    if strict_allowlist:
+        env = {k: v for k, v in os.environ.items() if k in _SAFE_INHERITED_ENV}
+    else:
+        env = {k: v for k, v in os.environ.items() if not _DROP_ENV.match(k)}
     if tmpdir is not None:
         env["TMPDIR"] = str(tmpdir)
     for key, value in (extra or {}).items():

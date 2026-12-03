@@ -588,7 +588,10 @@ def test_scrub_child_env_strips_proxies_and_credentials(
     monkeypatch.setenv("CLIENT_SECRET", "sec-dummy-value")
     monkeypatch.setenv("DB_PASSWORD", "pw-dummy-value")
     monkeypatch.setenv("PASSWORD_HASH", "pwh-dummy-value")
-    monkeypatch.setenv("UNRELATED_INHERITED", "should-not-pass")
+    monkeypatch.setenv("AWS_ACCESS_KEY_ID", "dummy-aws")
+    monkeypatch.setenv("DEEPSEEK_BASE_URL", "http://example.invalid")
+    monkeypatch.setenv("MEMFW_FAKE_OCR_MODE", "scanned-pdf")
+    monkeypatch.setenv("UNRELATED_INHERITED", "passes-default-blocked-strict")
     monkeypatch.setenv("PYTHONPATH", "/sample/pythonpath")
 
     work = tmp_path / "work"
@@ -613,6 +616,7 @@ def test_scrub_child_env_strips_proxies_and_credentials(
     assert scrubbed["SAFE_CUSTOM"] == "ok"
     assert scrubbed["TMPDIR"] == str(work)
     assert scrubbed["PYTHONPATH"] == "/sample/pythonpath"
+    assert scrubbed["MEMFW_FAKE_OCR_MODE"] == "scanned-pdf"
     assert scrubbed.get("PATH") != "/evil/path"
     assert scrubbed.get("HOME") != "/evil/home"
     for forbidden in (
@@ -631,10 +635,16 @@ def test_scrub_child_env_strips_proxies_and_credentials(
         "DB_PASSWORD",
         "PASSWORD_HASH",
         "MY_PASSWORD_VALUE",
-        "UNRELATED_INHERITED",
+        "AWS_ACCESS_KEY_ID",
+        "DEEPSEEK_BASE_URL",
         "tmpdir",
     ):
         assert forbidden not in scrubbed
+
+    strict_scrubbed = scrub_child_env(tmpdir=work, strict_allowlist=True)
+    assert "UNRELATED_INHERITED" not in strict_scrubbed
+    assert "MEMFW_FAKE_OCR_MODE" not in strict_scrubbed
+    assert strict_scrubbed["PYTHONPATH"] == "/sample/pythonpath"
 
 
 def test_child_process_receives_scrubbed_env(

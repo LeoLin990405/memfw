@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from typing import Final
 
+from memfw_mcp_stdio import ERROR_CODES as _MCP_ERROR_CODES
+
 UNSUPPORTED_TYPE: Final[str] = "unsupported_type"
 INVALID_PRIVACY: Final[str] = "invalid_privacy"
 INVALID_CONFIG: Final[str] = "invalid_config"
@@ -19,6 +21,7 @@ JOB_TIMEOUT: Final[str] = "job_timeout"
 LOCK_TIMEOUT: Final[str] = "lock_timeout"
 INVALID_LEDGER: Final[str] = "invalid_ledger"
 NOT_IMPLEMENTED: Final[str] = "not_implemented"
+INTERNAL_ERROR: Final[str] = "internal_error"
 
 REASON_EXIT_CODES: Final[dict[str, int]] = {
     UNSUPPORTED_TYPE: 2,
@@ -36,6 +39,8 @@ REASON_EXIT_CODES: Final[dict[str, int]] = {
     LOCK_TIMEOUT: 1,
     INVALID_LEDGER: 1,
     NOT_IMPLEMENTED: 2,
+    INTERNAL_ERROR: 1,
+    **{code: 1 for code in _MCP_ERROR_CODES},
 }
 
 CLOSED_REASON_CODES: Final[frozenset[str]] = frozenset(REASON_EXIT_CODES)
@@ -48,8 +53,9 @@ class OcrIngestError(RuntimeError):
     """
 
     def __init__(self, code: str, exit_code: int = 1) -> None:
-        super().__init__(code)
-        self.code = code
+        safe_code = code if code in CLOSED_REASON_CODES else INTERNAL_ERROR
+        super().__init__(safe_code)
+        self.code = safe_code
         self.exit_code = exit_code
 
 
@@ -57,6 +63,7 @@ __all__ = [
     "CANDIDATE_NOT_FOUND",
     "CLOSED_REASON_CODES",
     "FILE_NOT_FOUND",
+    "INTERNAL_ERROR",
     "INVALID_CANDIDATE",
     "INVALID_CANDIDATE_ID",
     "INVALID_CONFIG",

@@ -552,3 +552,195 @@ def test_end_to_end_cli_lifecycle_with_loopback_fake(
     assert (notes_root / approved["path"]).is_file()
     assert (vault / approved["sidecar"]).is_file()
     assert not (cdir / cid).exists()
+
+
+def test_review_hardening_i1_to_i5_and_m1_to_m6(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Regression coverage for adversarial review findings I1-I5 and M1-M6."""
+
+    from memfw_adapter_ocr_ingest import cli as ocr_cli
+    from memfw_adapter_ocr_ingest.approve import approve_candidate
+    from memfw_adapter_ocr_ingest.errors import CLOSED_REASON_CODES, OcrIngestError
+    from memfw_mcp_stdio import ERROR_CODES, extract_tool_payload
+
+    pythonpath_entries = [
+        str(ROOT / "packages" / "memfw-mcp-stdio" / "src"),
+        str(ROOT / "packages" / "adapters" / "memfw-adapter-ocr-ingest" / "src"),
+    ]
+    existing_pp = os.environ.get("PYTHONPATH", "")
+    monkeypatch.setenv(
+        "PYTHONPATH",
+        os.pathsep.join(pythonpath_entries + ([existing_pp] if existing_pp else [])),
+    )
+
+    # I1: structuredContent string result + multi-block content preservation
+    r_str = extract_tool_payload({"structuredContent": {"result": "# Heading\nBody"}})
+    assert r_str.is_json is False
+    assert r_str.payload == "# Heading\nBody"
+    r_multi_key = extract_tool_payload(
+        {"structuredContent": {"result": "ok", "engine": "mineru"}}
+    )
+    assert r_multi_key.is_json is True
+    assert r_multi_key.payload == {"result": "ok", "engine": "mineru"}
+    r_blocks = extract_tool_payload(
+        {
+            "content": [
+                {"type": "text", "text": '{"a": 1}'},
+                {"type": "text", "text": "second block"},
+            ]
+        }
+    )
+    assert r_blocks.is_json is False
+    assert r_blocks.payload == '{"a": 1}\nsecond block'
+
+    # I2: non-secret MEMFW_FAKE_OCR_* env vars pass through to child fake server
+    cdir = tmp_path / "cands"
+    call_log = tmp_path / "env_calls.jsonl"
+    sample_pdf = tmp_path / "env-test.pdf"
+    sample_pdf.write_bytes(b"%PDF-1.4\n% env test\n")
+    monkeypatch.setenv("MEMFW_FAKE_OCR_MODE", "scanned-pdf")
+    monkeypatch.setenv("MEMFW_FAKE_OCR_CALL_LOG", str(call_log))
+    monkeypatch.setenv("MEMFW_FAKE_OCR_TEXT", "Scanned via env " * 25)
+    rc_env = ocr_cli.main(
+        [
+            "add",
+            str(sample_pdf),
+            "--candidates-dir",
+            str(cdir),
+            "--server-command",
+            sys.executable,
+            "-m",
+            "memfw_adapter_ocr_ingest.fake",
+        ]
+    )
+    assert rc_env == 0
+    env_added = json.loads(capsys.readouterr().out)
+    assert env_added["engine"] == "paddle"
+    assert [e["tool"] for e in read_call_log(call_log) if e.get("method") == "tools/call"] == [
+        "pdf_info",
+        "ocr_pdf",
+    ]
+    monkeypatch.delenv("MEMFW_FAKE_OCR_MODE")
+    monkeypatch.delenv("MEMFW_FAKE_OCR_CALL_LOG")
+    monkeypatch.delenv("MEMFW_FAKE_OCR_TEXT")
+
+    # I3: unexpected exception in dispatch emits closed reason JSON without traceback
+    def _boom(_ns: Any) -> int:
+        raise RuntimeError("/secret/physical/path/leak")
+
+    monkeypatch.setattr(ocr_cli, "_dispatch", _boom)
+    rc_boom = ocr_cli.main(["list", "--candidates-dir", str(cdir)])
+    captured_boom = capsys.readouterr()
+    assert rc_boom == 1
+    assert json.loads(captured_boom.err) == {"reason": "internal_error"}
+    assert "/secret/physical/path/leak" not in captured_boom.err
+    monkeypatch.undo()
+    monkeypatch.setenv(
+        "PYTHONPATH",
+        os.pathsep.join(pythonpath_entries + ([existing_pp] if existing_pp else [])),
+    )
+
+    # I4: empty/whitespace path args rejected (never coerced to Path("."))
+    for bad_argv, expected_reason in (
+        (["add", "doc.pdf", "--candidates-dir", ""], "invalid_config"),
+        (["list", "--candidates-dir", "   "], "invalid_config"),
+        (
+            [
+                "approve",
+                "0123456789abcdef",
+                "--candidates-dir",
+                str(cdir),
+                "--notes-root",
+                "",
+                "--vault",
+                str(tmp_path),
+                "--dest",
+                "sub",
+            ],
+            "unsafe_dest",
+        ),
+        (
+            [
+                "approve",
+                "0123456789abcdef",
+                "--candidates-dir",
+                str(cdir),
+                "--notes-root",
+                str(tmp_path),
+                "--vault",
+                "   ",
+                "--dest",
+                "sub",
+            ],
+            "unsafe_dest",
+        ),
+    ):
+        rc_empty = ocr_cli.main(bad_argv)
+        err_empty = capsys.readouterr().err
+        assert rc_empty == 2
+        assert json.loads(err_empty) == {"reason": expected_reason}
+
+    # I5: fake.py --mode file-output works with ocr_image (uses TMPDIR fallback)
+    img = tmp_path / "scan.png"
+    img.write_bytes(b"\x89PNG\r\n\x1a\nfake-image-bytes")
+    img_cmd = server_command(mode="file-output", text="Image file output body " * 20)
+    rc_img = ocr_cli.main(
+        [
+            "add",
+            str(img),
+            "--candidates-dir",
+            str(cdir),
+            "--server-command",
+            *img_cmd,
+        ]
+    )
+    assert rc_img == 0
+    img_added = json.loads(capsys.readouterr().out)
+    assert img_added["engine"] == "image"
+
+    # M1: microsecond created_at precision present in candidate.json
+    cand_meta = json.loads((cdir / img_added["id"] / "candidate.json").read_text(encoding="utf-8"))
+    assert "." in cand_meta["created_at"] and cand_meta["created_at"].endswith("Z")
+
+    # M4: add --help documents --server-command
+    help_text = ocr_cli.build_parser().format_help()
+    assert "add" in help_text
+    rc_help = ocr_cli.main(["add", "--help"])
+    assert rc_help == 0
+    assert "--server-command" in capsys.readouterr().out
+
+    # M5: approve rejects malformed source_sha256 (non-64-hex) fail-closed
+    bad_cid = "fedcba9876543210"
+    bad_dir = cdir / bad_cid
+    bad_dir.mkdir(mode=0o700)
+    (bad_dir / "note.md").write_text(
+        "---\n"
+        "title: BadSha\n"
+        "source_sha256: not-a-sha\n"
+        "source_name: m.pdf\n"
+        "engine: paddle\n"
+        "pages: 1\n"
+        "created_at: '2026-12-03T06:00:00Z'\n"
+        "quality: ok\n"
+        "privacy: local-private\n"
+        "ingest: ocr-v1\n"
+        "---\nbody\n",
+        encoding="utf-8",
+    )
+    notes_root = tmp_path / "notes"
+    vault = tmp_path / "vault"
+    notes_root.mkdir()
+    vault.mkdir()
+    with pytest.raises(OcrIngestError) as exc_m5:
+        approve_candidate(
+            bad_cid,
+            candidates_dir=cdir,
+            notes_root=notes_root,
+            vault=vault,
+            dest="sub",
+        )
+    assert exc_m5.value.code == "invalid_candidate"
+
+    # M6: CLOSED_REASON_CODES includes all MCP error codes
+    assert ERROR_CODES <= CLOSED_REASON_CODES

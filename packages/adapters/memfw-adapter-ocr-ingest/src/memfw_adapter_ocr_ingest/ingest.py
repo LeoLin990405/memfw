@@ -236,7 +236,11 @@ def _has_pending_candidate(candidates_dir: Path, source_sha256: str, candidate_i
     try:
         with os.scandir(candidates_dir) as entries:
             for entry in entries:
-                if entry.name.startswith(".") or entry.name == candidate_id:
+                if (
+                    entry.name.startswith(".")
+                    or entry.name.startswith("_")
+                    or entry.name == candidate_id
+                ):
                     continue
                 try:
                     if not entry.is_dir(follow_symlinks=False):
@@ -344,7 +348,7 @@ def _extract_body_from_tool_result(
 ) -> str:
     """Extract document body text from an MCP ``ToolResult``."""
 
-    if not res.is_json:
+    if not res.is_json or isinstance(res.payload, str):
         return str(res.payload)
 
     if not isinstance(res.payload, Mapping):
@@ -484,15 +488,19 @@ def _run_ocr_via_mcp(
 ) -> tuple[str, str, int]:
     """Invoke the local MCP stdio OCR server and return ``(body, engine, pages)``."""
 
-    raw_workdir = tempfile.mkdtemp(prefix="memfw-ocr-work-")
-    os.chmod(raw_workdir, CANDIDATE_DIR_MODE)
-    workdir = Path(raw_workdir).resolve(strict=True)
+    try:
+        raw_workdir = tempfile.mkdtemp(prefix="memfw-ocr-work-")
+        os.chmod(raw_workdir, CANDIDATE_DIR_MODE)
+        workdir = Path(raw_workdir).resolve(strict=True)
+    except OSError:
+        raise OcrIngestError(UNREADABLE_FILE, exit_code=1) from None
 
     try:
         start_monotonic = time.monotonic()
         deadline = start_monotonic + cfg.job_timeout
         mcp_cfg = McpStdioConfig(
             command=cfg.server_command,
+            env=cfg.server_env,
             tmpdir=workdir,
             initialize_timeout=min(30.0, cfg.job_timeout),
             default_timeout=cfg.job_timeout,
@@ -596,6 +604,8 @@ def _run_ocr_via_mcp(
                 return body, engine, pages_val
         except McpStdioError as exc:
             raise OcrIngestError(exc.code, exit_code=1) from None
+        except OSError:
+            raise OcrIngestError(UNREADABLE_FILE, exit_code=1) from None
     finally:
         shutil.rmtree(workdir, ignore_errors=True)
 
@@ -771,7 +781,7 @@ def run_cli(ns: argparse.Namespace) -> int:
         if force and approved_record is not None:
             supersedes = _extract_supersedes_path(approved_record)
 
-        created_at = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+        created_at = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
         frontmatter: dict[str, Any] = {
             "title": title,
             "source_sha256": source_sha256,

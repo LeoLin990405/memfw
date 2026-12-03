@@ -510,7 +510,8 @@ class FakeOcrServer:
                 {"output_file": _ESCAPE_OUTPUT_PATH, "engine": engine},
             )
         if self._config.mode == "file-output":
-            out_file = self._write_output_file(arguments.get("out_dir"), "ocr.md", text)
+            out_dir = arguments.get("out_dir") or os.environ.get("TMPDIR")
+            out_file = self._write_output_file(out_dir, "ocr.md", text)
             if out_file is None:
                 return self._tool_error_result(req_id, "missing out_dir")
             return self._wrap_payload(

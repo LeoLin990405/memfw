@@ -8,7 +8,7 @@ import re
 import stat
 import unicodedata
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Final, Literal
 
@@ -143,6 +143,7 @@ class IngestConfig:
     job_timeout: float = 7200.0
     min_chars_per_page: int = 200
     privacy: str = DEFAULT_PRIVACY
+    server_env: Mapping[str, str] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         if not isinstance(self.candidates_dir, Path):
@@ -156,6 +157,13 @@ class IngestConfig:
         _validate_positive_finite(self.job_timeout)
         _validate_int_min(self.min_chars_per_page, 0)
         require_canonical_privacy(self.privacy)
+        if not isinstance(self.server_env, Mapping):
+            raise OcrIngestError(INVALID_CONFIG, exit_code=2)
+        for key, val in self.server_env.items():
+            if not isinstance(key, str) or not key or not isinstance(val, str):
+                raise OcrIngestError(INVALID_CONFIG, exit_code=2)
+            if "\x00" in key or "\x00" in val:
+                raise OcrIngestError(INVALID_CONFIG, exit_code=2)
 
     @classmethod
     def from_mapping(
@@ -211,6 +219,16 @@ class IngestConfig:
         resolved_privacy: object = (
             privacy if privacy is not None else data.get("privacy", DEFAULT_PRIVACY)
         )
+        raw_env = data.get("server_env", {})
+        if raw_env is None:
+            raw_env = {}
+        if not isinstance(raw_env, Mapping):
+            raise OcrIngestError(INVALID_CONFIG, exit_code=2)
+        resolved_env: dict[str, str] = {}
+        for k, v in raw_env.items():
+            if not isinstance(k, str) or not k or not isinstance(v, str):
+                raise OcrIngestError(INVALID_CONFIG, exit_code=2)
+            resolved_env[k] = v
 
         return cls(
             candidates_dir=resolved_dir,
@@ -220,6 +238,7 @@ class IngestConfig:
             job_timeout=_validate_positive_finite(resolved_timeout),
             min_chars_per_page=_validate_int_min(resolved_min_chars, 0),
             privacy=require_canonical_privacy(resolved_privacy),
+            server_env=resolved_env,
         )
 
 

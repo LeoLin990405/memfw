@@ -184,11 +184,15 @@ def list_candidates(candidates_dir: Path) -> list[dict[str, Any]]:
 
     items: list[dict[str, Any]] = []
     try:
-        info = os.fstat(root_fd)
-        if not stat.S_ISDIR(info.st_mode):
-            raise OcrIngestError(INVALID_CONFIG, exit_code=2)
-
-        names = os.listdir(root_fd)
+        try:
+            info = os.fstat(root_fd)
+            if not stat.S_ISDIR(info.st_mode):
+                raise OcrIngestError(INVALID_CONFIG, exit_code=2)
+            names = os.listdir(root_fd)
+        except OcrIngestError:
+            raise
+        except OSError:
+            raise OcrIngestError(INVALID_CONFIG, exit_code=2) from None
         for name in names:
             if name.startswith(".") or name.startswith("_"):
                 continue

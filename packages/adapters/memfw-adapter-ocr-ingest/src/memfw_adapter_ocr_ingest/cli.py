@@ -7,11 +7,13 @@ import importlib
 import json
 import shlex
 import sys
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Final
 
-from .errors import INVALID_CONFIG, NOT_IMPLEMENTED, OcrIngestError
+from memfw_mcp_stdio import McpStdioError
+
+from .errors import INTERNAL_ERROR, INVALID_CONFIG, NOT_IMPLEMENTED, UNSAFE_DEST, OcrIngestError
 
 KNOWN_ADD_OPTIONS: Final[frozenset[str]] = frozenset(
     {
@@ -110,6 +112,15 @@ def extract_server_command(tokens: Sequence[str]) -> tuple[list[str], tuple[str,
     return remaining, flattened
 
 
+def _non_empty_path(error_code: str) -> Callable[[str], Path]:
+    def _parse(raw: str) -> Path:
+        if not raw or not raw.strip() or "\x00" in raw:
+            raise OcrIngestError(error_code, exit_code=2)
+        return Path(raw)
+
+    return _parse
+
+
 def build_parser() -> argparse.ArgumentParser:
     """Build the ``memfw-ocr-ingest`` CLI parser for all four subcommands."""
 
@@ -117,9 +128,22 @@ def build_parser() -> argparse.ArgumentParser:
     subparsers = parser.add_subparsers(dest="command", required=True)
 
     add_parser = subparsers.add_parser("add", help="stage a local PDF or image via OCR")
-    add_parser.add_argument("source", type=Path, help="local PDF or image file to ingest")
-    add_parser.add_argument("--candidates-dir", type=Path, default=None)
-    add_parser.add_argument("--config", type=Path, default=None)
+    add_parser.add_argument(
+        "source",
+        type=_non_empty_path(INVALID_CONFIG),
+        help="local PDF or image file to ingest",
+    )
+    add_parser.add_argument(
+        "--candidates-dir", type=_non_empty_path(INVALID_CONFIG), default=None
+    )
+    add_parser.add_argument(
+        "--server-command",
+        nargs="+",
+        default=None,
+        metavar="ARGV",
+        help="local MCP stdio OCR server command and arguments",
+    )
+    add_parser.add_argument("--config", type=_non_empty_path(INVALID_CONFIG), default=None)
     add_parser.add_argument("--privacy", default=None)
     add_parser.add_argument("--title", default=None)
     add_parser.add_argument("--async-pages", type=int, default=None)
@@ -130,23 +154,29 @@ def build_parser() -> argparse.ArgumentParser:
     add_parser.add_argument("--json", dest="as_json", action="store_true", default=False)
 
     list_parser = subparsers.add_parser("list", help="list pending candidates")
-    list_parser.add_argument("--candidates-dir", type=Path, default=None)
-    list_parser.add_argument("--config", type=Path, default=None)
+    list_parser.add_argument(
+        "--candidates-dir", type=_non_empty_path(INVALID_CONFIG), default=None
+    )
+    list_parser.add_argument("--config", type=_non_empty_path(INVALID_CONFIG), default=None)
     list_parser.add_argument("--json", dest="as_json", action="store_true", default=False)
 
     approve_parser = subparsers.add_parser("approve", help="approve one pending candidate")
     approve_parser.add_argument("candidate_id", help="16-char lowercase hex candidate id")
-    approve_parser.add_argument("--candidates-dir", type=Path, default=None)
-    approve_parser.add_argument("--notes-root", type=Path, default=None)
-    approve_parser.add_argument("--vault", type=Path, default=None)
+    approve_parser.add_argument(
+        "--candidates-dir", type=_non_empty_path(INVALID_CONFIG), default=None
+    )
+    approve_parser.add_argument("--notes-root", type=_non_empty_path(UNSAFE_DEST), default=None)
+    approve_parser.add_argument("--vault", type=_non_empty_path(UNSAFE_DEST), default=None)
     approve_parser.add_argument("--dest", default=None, help="relative destination subdirectory")
-    approve_parser.add_argument("--config", type=Path, default=None)
+    approve_parser.add_argument("--config", type=_non_empty_path(INVALID_CONFIG), default=None)
     approve_parser.add_argument("--json", dest="as_json", action="store_true", default=False)
 
     reject_parser = subparsers.add_parser("reject", help="reject one pending candidate")
     reject_parser.add_argument("candidate_id", help="16-char lowercase hex candidate id")
-    reject_parser.add_argument("--candidates-dir", type=Path, default=None)
-    reject_parser.add_argument("--config", type=Path, default=None)
+    reject_parser.add_argument(
+        "--candidates-dir", type=_non_empty_path(INVALID_CONFIG), default=None
+    )
+    reject_parser.add_argument("--config", type=_non_empty_path(INVALID_CONFIG), default=None)
     reject_parser.add_argument("--json", dest="as_json", action="store_true", default=False)
 
     return parser
@@ -199,9 +229,15 @@ def main(argv: Sequence[str] | None = None) -> int:
     except OcrIngestError as exc:
         print(json.dumps({"reason": exc.code}), file=sys.stderr)
         return exc.exit_code
+    except McpStdioError as exc:
+        print(json.dumps({"reason": exc.code}), file=sys.stderr)
+        return 1
     except SystemExit as exc:
         if isinstance(exc.code, int):
             return exc.code
+        return 1
+    except Exception:
+        print(json.dumps({"reason": INTERNAL_ERROR}), file=sys.stderr)
         return 1
 
 

@@ -26,6 +26,7 @@ from .config import (
 )
 from .errors import (
     CANDIDATE_NOT_FOUND,
+    INTERNAL_ERROR,
     INVALID_CANDIDATE,
     INVALID_CONFIG,
     INVALID_PRIVACY,
@@ -479,7 +480,10 @@ def approve_candidate(
                     error_code=INVALID_CANDIDATE,
                     missing_code=CANDIDATE_NOT_FOUND,
                 )
-                cand_dir_stat = os.fstat(cand_dir_fd)
+                try:
+                    cand_dir_stat = os.fstat(cand_dir_fd)
+                except OSError:
+                    raise OcrIngestError(INVALID_CANDIDATE, exit_code=2) from None
 
                 raw_note_bytes, privacy, title, source_sha256 = _read_and_validate_candidate(
                     cand_dir_fd
@@ -496,10 +500,16 @@ def approve_candidate(
                 prev_approved = latest_approved_for_path(ledger, rel)
                 expected_sha256 = _extract_expected_note_sha256(prev_approved)
 
+                target_existed_before = False
                 existing_dest_fd = _verify_existing_dest_prefix(notes_root_fd, dest_segments)
                 if existing_dest_fd is not None:
                     try:
                         _check_existing_target(existing_dest_fd, note_filename, expected_sha256)
+                        try:
+                            os.lstat(note_filename, dir_fd=existing_dest_fd)
+                            target_existed_before = True
+                        except OSError:
+                            target_existed_before = False
                     finally:
                         os.close(existing_dest_fd)
 
@@ -519,21 +529,22 @@ def approve_candidate(
 
                 if before_replace_hook is not None:
                     before_replace_hook()
-                    _verify_dir_chain_identity(
-                        notes_root_path,
-                        dest_segments,
-                        notes_root_fd,
-                        dest_dir_fd,
-                    )
-                    _verify_dir_chain_identity(
-                        vault_path,
-                        (_NOTE_META_DIRNAME,),
-                        vault_fd,
-                        meta_dir_fd,
-                    )
-                    _check_existing_target(dest_dir_fd, note_filename, expected_sha256)
-                    _check_existing_sidecar(meta_dir_fd, sidecar_filename)
+                _verify_dir_chain_identity(
+                    notes_root_path,
+                    dest_segments,
+                    notes_root_fd,
+                    dest_dir_fd,
+                )
+                _verify_dir_chain_identity(
+                    vault_path,
+                    (_NOTE_META_DIRNAME,),
+                    vault_fd,
+                    meta_dir_fd,
+                )
+                _check_existing_target(dest_dir_fd, note_filename, expected_sha256)
+                _check_existing_sidecar(meta_dir_fd, sidecar_filename)
 
+                note_installed = False
                 try:
                     os.replace(
                         tmp_note_name,
@@ -542,6 +553,7 @@ def approve_candidate(
                         dst_dir_fd=dest_dir_fd,
                     )
                     tmp_note_name = None
+                    note_installed = True
                     _fsync_dir(dest_dir_fd)
 
                     os.replace(
@@ -553,8 +565,18 @@ def approve_candidate(
                     tmp_meta_name = None
                     _fsync_dir(meta_dir_fd)
                 except OcrIngestError:
+                    if note_installed and not target_existed_before:
+                        try:
+                            os.unlink(note_filename, dir_fd=dest_dir_fd)
+                        except OSError:
+                            pass
                     raise
                 except OSError:
+                    if note_installed and not target_existed_before:
+                        try:
+                            os.unlink(note_filename, dir_fd=dest_dir_fd)
+                        except OSError:
+                            pass
                     raise OcrIngestError(UNSAFE_DEST, exit_code=2) from None
 
                 utc_iso = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -571,14 +593,17 @@ def approve_candidate(
                 )
 
                 cand_path = candidates_path / cid
-                live_cand_st = os.lstat(cand_path)
-                if (
-                    not stat.S_ISLNK(live_cand_st.st_mode)
-                    and stat.S_ISDIR(live_cand_st.st_mode)
-                    and (live_cand_st.st_dev, live_cand_st.st_ino)
-                    == (cand_dir_stat.st_dev, cand_dir_stat.st_ino)
-                ):
-                    shutil.rmtree(cand_path)
+                try:
+                    live_cand_st = os.lstat(cand_path)
+                    if (
+                        not stat.S_ISLNK(live_cand_st.st_mode)
+                        and stat.S_ISDIR(live_cand_st.st_mode)
+                        and (live_cand_st.st_dev, live_cand_st.st_ino)
+                        == (cand_dir_stat.st_dev, cand_dir_stat.st_ino)
+                    ):
+                        shutil.rmtree(cand_path)
+                except OSError:
+                    raise OcrIngestError(INTERNAL_ERROR, exit_code=1) from None
 
                 return {
                     "status": "approved",

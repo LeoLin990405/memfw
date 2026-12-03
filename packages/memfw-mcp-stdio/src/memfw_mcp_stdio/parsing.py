@@ -118,10 +118,12 @@ def extract_tool_payload(result: Any) -> ToolResult:
 
     structured = result.get("structuredContent")
     if isinstance(structured, Mapping):
-        if "result" in structured and structured["result"] is not None:
+        if len(structured) == 1 and "result" in structured and structured["result"] is not None:
             payload: Any = structured["result"]
         else:
             payload = dict(structured)
+        if isinstance(payload, str):
+            return ToolResult(payload=payload, raw_text=payload, is_json=False)
         return ToolResult(payload=payload, raw_text=None, is_json=True)
 
     content = result.get("content")
@@ -138,14 +140,15 @@ def extract_tool_payload(result: Any) -> ToolResult:
     if not text_items:
         raise McpStdioError("mcp_bad_result")
 
-    first_text = text_items[0]
-    parsed_json = _try_parse_json_container(first_text)
-    if parsed_json is not None:
-        return ToolResult(payload=parsed_json, raw_text=first_text, is_json=True)
+    if len(text_items) == 1:
+        first_text = text_items[0]
+        parsed_json = _try_parse_json_container(first_text)
+        if parsed_json is not None:
+            return ToolResult(payload=parsed_json, raw_text=first_text, is_json=True)
 
-    sse_json = _try_parse_sse_json(first_text)
-    if sse_json is not None:
-        return ToolResult(payload=sse_json, raw_text=first_text, is_json=True)
+        sse_json = _try_parse_sse_json(first_text)
+        if sse_json is not None:
+            return ToolResult(payload=sse_json, raw_text=first_text, is_json=True)
 
     joined_text = "\n".join(text_items)
     return ToolResult(payload=joined_text, raw_text=joined_text, is_json=False)
