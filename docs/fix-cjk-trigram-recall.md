@@ -19,7 +19,13 @@ without a rebuild.
 Short terms that cannot match a trigram contribute to the substring score.
 Rank substring-only hits by descending relevance, breaking ties by ascending ID.
 Return a numeric `raw_score` for those hits with the same lower-is-better sign
-convention as SQLite BM25. FTS matches keep their existing relative order.
+convention as SQLite BM25. When a query also has FTS terms, FTS matches come
+first in SQLite BM25 order.
+
+Both branches score against the index projections of live objects admitted for
+the caller and search scope. For substring scores, this applies to corpus size,
+average document length, and each term's document frequency. Adding an object
+that the caller cannot read leaves the caller's scores and order unchanged.
 
 For a two-term query, if A matches both terms and B matches one, A's relevance
 must be at least B's when the additional term's inverse document frequency

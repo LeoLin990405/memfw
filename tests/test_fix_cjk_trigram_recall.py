@@ -11,19 +11,23 @@ from typing import Any
 import pytest
 
 from memfw.core.repository import Repository
-from memfw.index import MemoryIndex
+from memfw.index import MemoryIndex, readonly
 from memfw.index.fts_terms import query_terms
 from memfw.index.readonly import _connect_index, fts_query, fts_query_terms, search_vault
 from memfw.retrieval.health import _error_reasons
 
 
-def _build_trigram_vault(tmp_path: Path, docs: list[tuple[str, str, str, list[str]]]) -> Path:
+def _build_trigram_vault(
+    tmp_path: Path, docs: list[tuple[str, str, str, list[str]]], *, privacy: str | None = None
+) -> Path:
     """Create a synthetic vault and verify its index uses the trigram tokenizer."""
 
     repo = Repository(tmp_path / "vault")
     repo.init()
     for memory_id, title, body, tags in docs:
-        repo.add(title, body, memory_id=memory_id, tags=tags, tenant="synth-tenant")
+        repo.add(
+            title, body, memory_id=memory_id, tags=tags, tenant="synth-tenant", privacy=privacy
+        )
     MemoryIndex(repo.index_path).rebuild(repo)
     with sqlite3.connect(repo.index_path) as conn:
         schema = conn.execute(
@@ -67,15 +71,14 @@ def test_d2_chinese_clause_is_segmented_and_not_sent_unsegmented_to_sqlite(
     query = "现在负责备份迁移的是哪台机器？"
     full_clause = "现在负责备份迁移的是哪台机器"
 
-    traced_sql: list[str] = []
-    real_connect = _connect_index
+    matches: list[str] = []
+    real_fts_cursor = readonly._fts_cursor
 
-    def tracing_connect(base: Path) -> sqlite3.Connection:
-        conn = real_connect(base)
-        conn.set_trace_callback(traced_sql.append)
-        return conn
+    def tracing_fts_cursor(connection: sqlite3.Connection, sql: str, match: str, bind: Any) -> Any:
+        matches.append(match)
+        return real_fts_cursor(connection, sql, match, bind)
 
-    monkeypatch.setattr("memfw.index.readonly._connect_index", tracing_connect)
+    monkeypatch.setattr(readonly, "_fts_cursor", tracing_fts_cursor)
 
     payload = search_vault(root, query, limit=10, tenant="synth-tenant")
     ids = [item["id"] for item in payload["results"]]
@@ -85,9 +88,9 @@ def test_d2_chinese_clause_is_segmented_and_not_sent_unsegmented_to_sqlite(
     assert payload["errors"] == []
 
     # No FTS MATCH statement handed to SQLite may contain the whole unsegmented clause.
-    fts_statements = [stmt for stmt in traced_sql if "MATCH" in stmt.upper()]
-    for stmt in fts_statements:
-        assert full_clause not in stmt
+    search_vault(root, f"{query} NAS", limit=10, tenant="synth-tenant")
+    assert matches
+    assert all(full_clause not in match for match in matches)
     assert full_clause not in fts_query_terms(query, "trigram")
     assert query_terms("备份迁移", "unicode61") == ["备份", "迁移"]
 
@@ -499,5 +502,59 @@ def test_short_cjk_ranking_reports_native_score_with_skewed_idf(tmp_path: Path) 
     ]
     root = _build_trigram_vault(tmp_path, docs)
     rows = search_vault(root, "备份迁移", tenant="synth-tenant")["results"]
-    assert {"both", "one"} <= {row["id"] for row in rows}
-    assert all(row["raw_score"] is not None for row in rows)
+    assert [row["id"] for row in rows[:2]] == ["one", "both"]
+    assert all(isinstance(row["raw_score"], float) and row["raw_score"] < 0 for row in rows)
+    assert rows[0]["raw_score"] < rows[1]["raw_score"]
+
+
+@pytest.mark.parametrize("query", ["迁移", "备份迁移", "NAS 备份迁移"])
+def test_short_cjk_public_scores_and_order_ignore_denied_index_rows(
+    tmp_path: Path, query: str
+) -> None:
+    root = _build_trigram_vault(
+        tmp_path,
+        [
+            ("both", "甲", "备份迁移" + "普通正文" * 100, []),
+            ("one", "乙", "迁移" * 50, []),
+            ("fts", "NAS primary", "NAS storage node", []),
+            ("fts-alt", "NAS fallback", "general inventory for the storage rack", []),
+            *((f"extra-{i}", "丙", "备份", []) for i in range(6)),
+        ],
+        privacy="public",
+    )
+    repo = Repository(root)
+
+    def visible_scores() -> list[tuple[str, float, float]]:
+        rows = search_vault(root, query, tenant="synth-tenant", clearance="public")["results"]
+        return [(row["id"], row["score"], row["raw_score"]) for row in rows]
+
+    before = visible_scores()
+    assert {"one", "both"} <= {identifier for identifier, _, _ in before}
+    if "NAS" in query:
+        assert [identifier for identifier, _, _ in before[:2]] == ["fts", "fts-alt"]
+    for i in range(8):
+        repo.add(
+            "内部 NAS",
+            "内部迁移" * 100,
+            memory_id=f"private-{i}",
+            tenant="synth-tenant",
+            privacy="local-private",
+        )
+    repo.add("旧 NAS", "旧迁移", memory_id="stale", tenant="synth-tenant", privacy="public")
+    repo.add(
+        "背景资料",
+        "内部参考" * 600,
+        memory_id="nonmatch",
+        tenant="synth-tenant",
+        privacy="local-private",
+    )
+    MemoryIndex(repo.index_path).rebuild(repo)
+    # An indexed public row may lose its Markdown after the index was built.
+    (root / "memories" / "stale.md").unlink()
+    after = visible_scores()
+    assert {identifier for identifier, _, _ in before} == {identifier for identifier, _, _ in after}
+    assert after == before
+    wider = search_vault(
+        root, query, tenant="synth-tenant", clearance=frozenset({"public", "local-private"})
+    )["results"]
+    assert any(row["id"].startswith("private-") for row in wider)

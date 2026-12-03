@@ -835,26 +835,6 @@ _SHORT_BM25_K1 = 1.2
 _SHORT_BM25_B = 0.75
 
 
-def _corpus_stats(
-    connection: sqlite3.Connection,
-    filters: list[str],
-    filter_params: list[Any],
-) -> tuple[int, float]:
-    """Return ``(corpus_size, avg_char_length)`` for rows matching ``filters``."""
-
-    sql = (
-        "SELECT COUNT(*), "
-        "AVG(LENGTH(COALESCE(r.title, '')) + LENGTH(COALESCE(r.search_body, '')) "
-        "+ LENGTH(COALESCE(r.summary, '')) + LENGTH(COALESCE(r.tags, ''))) "
-        "FROM memory_rows r JOIN memory_access a ON a.id = r.id WHERE "
-        + " AND ".join(filters)
-    )
-    row = connection.execute(sql, filter_params).fetchone()
-    count = int(row[0] or 0) if row is not None else 0
-    avg_len = float(row[1] or 0.0) if row is not None else 0.0
-    return count, avg_len
-
-
 def _rank_short_rows(
     rows: list[sqlite3.Row],
     short_terms: list[str],
@@ -865,10 +845,10 @@ def _rank_short_rows(
 
     Each matched short term contributes ``idf(t) * (1 + tf / (tf + dl_norm))``
     (in ``(idf(t), 2 * idf(t))``) with ``k1 = 1.2`` and ``b = 0.75`` (matching
-    ``BM25Scorer``). The ``+ 1`` presence floor guarantees that matching an
-    additional equally-or-more-informative short term cannot be inverted by
-    document length differences or single-term repetition, while TF and length
-    normalization still differentiate rows that match the same term set.
+    ``BM25Scorer``). In a two-term query the ``+ 1`` presence floor ensures a
+    match on both terms ranks above a match on one when the additional term's
+    IDF is at least the shared term's. TF and length normalization still
+    differentiate rows that match the same term set.
     Ordering is descending by score with ``id`` ascending as tie-breaker.
     """
 
@@ -917,91 +897,86 @@ def _rank_short_rows(
     return [entry[2] for entry in scored]
 
 
-def _search_cjk_short_batch(
+def _admitted_trigram_hits(
+    connection: sqlite3.Connection,
+    match: str,
+    admitted: dict[str, sqlite3.Row],
+) -> list[dict[str, Any]]:
+    # FTS5's BM25 always uses table-wide statistics, even with a WHERE filter
+    # on IDs. Reuse the tokenizer on a request-local corpus so denied rows
+    # cannot change either the FTS order or the score floor for short hits.
+    projections = connection.execute("SELECT id, title, body, summary, tags FROM memory_fts")
+    corpus = sqlite3.connect(":memory:")
+    try:
+        corpus.execute(
+            "CREATE VIRTUAL TABLE memory_fts USING fts5("
+            "id UNINDEXED, title, body, summary, tags, tokenize='trigram')"
+        )
+        corpus.executemany(
+            "INSERT INTO memory_fts (id, title, body, summary, tags) VALUES (?, ?, ?, ?, ?)",
+            (row for row in projections if row["id"] in admitted),
+        )
+        cursor = _fts_cursor(
+            corpus,
+            "SELECT id, bm25(memory_fts) AS raw_score FROM memory_fts "
+            "WHERE memory_fts MATCH ? ORDER BY raw_score, id",
+            match,
+            lambda expression: [expression],
+        )
+        return [
+            {**admitted[identifier], "raw_score": raw_score}
+            for identifier, raw_score in cursor.fetchall()
+        ]
+    finally:
+        corpus.close()
+
+
+def _search_cjk_short(
     connection: sqlite3.Connection,
     *,
-    fts_select: str,
-    match: str | None,
+    long_terms: list[str],
     short_terms: list[str],
     filters: list[str],
     filter_params: list[Any],
-    limit: int,
-    offset: int,
-    short_cache: dict[str, Any] | None = None,
-) -> list[Any]:
-    """Fetch FTS hits in bm25 order followed by BM25-ranked short-term CJK hits."""
-
-    fts_rows: list[Any] = []
-    effective_match: str | None = (
-        short_cache.get("effective_match") if short_cache is not None else None
+    admit_payload: Callable[[str], dict[str, Any] | None],
+) -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]]]:
+    clause, clause_params = _short_terms_clause(_SUBSTRING_COLUMNS, short_terms)
+    sql = (
+        f"SELECT {_ROW_COLUMNS}, r.tags AS tags, NULL AS raw_score, {clause} AS short_match, "
+        "LENGTH(COALESCE(r.title, '')) + LENGTH(COALESCE(r.search_body, '')) "
+        "+ LENGTH(COALESCE(r.summary, '')) + LENGTH(COALESCE(r.tags, '')) AS char_length "
+        "FROM memory_rows r JOIN memory_access a ON a.id = r.id WHERE "
+        + " AND ".join(filters)
     )
-    if match is not None:
-        fts_sql = fts_select + " ORDER BY raw_score, r.id LIMIT ? OFFSET ?"
-        used_expr: list[str] = []
+    admitted: dict[str, sqlite3.Row] = {}
+    payloads: dict[str, dict[str, Any]] = {}
+    short_rows: list[sqlite3.Row] = []
+    total_length = 0
+    corpus_size = 0
+    for row in connection.execute(sql, [*clause_params, *filter_params]):
+        identifier = str(row["id"])
+        payload = admit_payload(identifier)
+        if payload is None:
+            continue
+        corpus_size += 1
+        total_length += row["char_length"]
+        if long_terms:
+            admitted[identifier] = row
+        if row["short_match"]:
+            short_rows.append(row)
+        if long_terms or row["short_match"]:
+            payloads[identifier] = payload
+    if not corpus_size:
+        return [], payloads
 
-        def _run_fts(expr: str) -> sqlite3.Cursor:
-            cur = connection.execute(fts_sql, [expr, *filter_params, limit, offset])
-            used_expr.append(expr)
-            return cur
-
-        fts_cursor = _fts_cursor_exec(connection, match, _run_fts)
-        if fts_cursor is not None:
-            fts_rows = list(fts_cursor.fetchall())
-        if used_expr:
-            effective_match = used_expr[-1]
-            if short_cache is not None:
-                short_cache["effective_match"] = effective_match
-        if len(fts_rows) >= limit:
-            return fts_rows[:limit]
-
-    remaining = limit - len(fts_rows)
-    if fts_rows:
-        sub_offset = 0
-    elif effective_match is not None and offset > 0:
-        if short_cache is not None and "fts_total" in short_cache:
-            fts_total = int(short_cache["fts_total"])
-        else:
-            fts_count_sql = (
-                "SELECT COUNT(*) FROM memory_fts JOIN memory_rows r ON r.id = memory_fts.id "
-                "JOIN memory_access a ON a.id = r.id WHERE "
-                + " AND ".join(["memory_fts MATCH ?", *filters])
-            )
-            fts_total = int(
-                connection.execute(fts_count_sql, [effective_match, *filter_params]).fetchone()[0]
-            )
-            if short_cache is not None:
-                short_cache["fts_total"] = fts_total
-        sub_offset = max(0, offset - fts_total)
-    else:
-        sub_offset = offset
-
-    if short_cache is not None and "ranked_sub" in short_cache:
-        ranked_sub: list[dict[str, Any]] = short_cache["ranked_sub"]
-    else:
-        clause, clause_params = _short_terms_clause(_SUBSTRING_COLUMNS, short_terms)
-        sub_where = [clause, *filters]
-        sub_params: list[Any] = [*clause_params, *filter_params]
-        if effective_match is not None:
-            sub_where.append(
-                "r.id NOT IN (SELECT memory_fts.id FROM memory_fts WHERE memory_fts MATCH ?)"
-            )
-            sub_params.append(effective_match)
-        sub_sql = (
-            f"SELECT {_ROW_COLUMNS}, r.tags AS tags, NULL AS raw_score, 1 AS branch "
-            "FROM memory_rows r JOIN memory_access a ON a.id = r.id WHERE "
-            + " AND ".join(sub_where)
-        )
-        sub_rows = list(connection.execute(sub_sql, sub_params).fetchall())
-        if sub_rows:
-            corpus_size, corpus_avg_length = _corpus_stats(connection, filters, filter_params)
-            ranked_sub = _rank_short_rows(sub_rows, short_terms, corpus_size, corpus_avg_length)
-        else:
-            ranked_sub = []
-        if short_cache is not None:
-            short_cache["ranked_sub"] = ranked_sub
-    if not ranked_sub:
-        return fts_rows
-    return [*fts_rows, *ranked_sub[sub_offset : sub_offset + remaining]]
+    match = quoted_or(long_terms)
+    fts_rows = _admitted_trigram_hits(connection, match, admitted) if match else []
+    fts_ids = {row["id"] for row in fts_rows}
+    # FTS hits still count toward a short term's document frequency.
+    ranked_short = _rank_short_rows(
+        short_rows, short_terms, corpus_size, total_length / corpus_size
+    )
+    return [*fts_rows, *(row for row in ranked_short if row["id"] not in fts_ids)], payloads
 
 
 def _row_filters(
@@ -1030,7 +1005,6 @@ def _search_batch(
     offset: int,
     tokenizer: str = "trigram",
     resolved_terms: list[str] | None = None,
-    short_cache: dict[str, Any] | None = None,
 ) -> list[Any]:
     filters, filter_params = _row_filters(
         source=source, tenant=tenant, temporal_sql=temporal_sql, temporal_params=temporal_params
@@ -1045,31 +1019,6 @@ def _search_batch(
             *filters,
         ]
         params: list[Any] = [folded, folded, folded, folded, *filter_params]
-        if tokenizer == "trigram" and _has_cjk(needle):
-            if short_cache is not None and "ranked_sub" in short_cache:
-                ranked_short: list[dict[str, Any]] = short_cache["ranked_sub"]
-            else:
-                select_cjk = (
-                    f"SELECT {_ROW_COLUMNS}, r.tags AS tags, NULL AS raw_score FROM memory_rows r "
-                    "JOIN memory_access a ON a.id = r.id"
-                )
-                sub_rows = list(
-                    connection.execute(
-                        f"{select_cjk} WHERE " + " AND ".join(where), params
-                    ).fetchall()
-                )
-                if sub_rows:
-                    corpus_size, corpus_avg_length = _corpus_stats(
-                        connection, filters, filter_params
-                    )
-                    ranked_short = _rank_short_rows(
-                        sub_rows, [needle], corpus_size, corpus_avg_length
-                    )
-                else:
-                    ranked_short = []
-                if short_cache is not None:
-                    short_cache["ranked_sub"] = ranked_short
-            return ranked_short[offset : offset + limit]
         select = (
             f"SELECT {_ROW_COLUMNS}, NULL AS raw_score FROM memory_rows r "
             "JOIN memory_access a ON a.id = r.id"
@@ -1098,24 +1047,7 @@ def _search_batch(
         if cursor is None:
             return []
         return list(cursor.fetchall())
-    # A trigram index cannot match a term under three characters, so those
-    # terms are a substring OR over the same fields. When the query contains
-    # CJK, rank substring-only hits by short-term BM25 (id only as tie-breaker)
-    # while keeping FTS-matched rows first in their exact bm25 order. Queries
-    # without CJK keep the exact pre-change SQL and ordering.
-    if _has_cjk(needle):
-        return _search_cjk_short_batch(
-            connection,
-            fts_select=fts_select,
-            match=match,
-            short_terms=short_terms,
-            filters=filters,
-            filter_params=filter_params,
-            limit=limit,
-            offset=offset,
-            short_cache=short_cache,
-        )
-
+    # A trigram index cannot match a term under three characters.
     clause, clause_params = _short_terms_clause(_SUBSTRING_COLUMNS, short_terms)
     substring_where = [clause, *filters]
     substring_params: list[Any] = [*clause_params, *filter_params]
@@ -1494,6 +1426,29 @@ def search_vault(
                 **({"events": []} if doc_scope == "all" else {}),
             }
 
+    def admit_payload(identifier: str) -> dict[str, Any] | None:
+        payload = document_payload(base, identifier, legacy_privacy=legacy_privacy)
+        if payload is None:
+            return None
+        if catalog_enabled:
+            if not _catalog_admit_document(
+                base,
+                identifier,
+                tenant=tenant,
+                clearance=cleared,
+                legacy_privacy=legacy_privacy,
+                tombstones=tombstones,
+            ):
+                return None
+        elif payload["tenant"] != tenant or not read_path.admits(cleared, payload["privacy"]):
+            return None
+        event = is_change_event(payload)
+        if doc_scope == "memories" and not include_change_events and event:
+            return None
+        if doc_scope == "events" and not event:
+            return None
+        return payload
+
     connection = _connect_index(base)
     try:
         if not _index_is_current(connection):
@@ -1517,6 +1472,29 @@ def search_vault(
         term_note = None
         if len(needle) > 2 or (tokenizer == "trigram" and _has_cjk(needle)):
             resolved_terms, term_note = _resolve_query_terms(needle, tokenizer)
+        ranked_cjk: list[dict[str, Any]] | None = None
+        admitted_payloads: dict[str, dict[str, Any]] = {}
+        if tokenizer == "trigram" and _has_cjk(needle):
+            long_terms: list[str]
+            if len(needle) <= 2:
+                long_terms, short_terms = [], [needle.lower()]
+            else:
+                long_terms, short_terms = _split_short_terms(resolved_terms or [], tokenizer)
+            if short_terms:
+                filters, filter_params = _row_filters(
+                    source=source,
+                    tenant=tenant,
+                    temporal_sql=temporal_sql,
+                    temporal_params=temporal_params,
+                )
+                ranked_cjk, admitted_payloads = _search_cjk_short(
+                    connection,
+                    long_terms=long_terms,
+                    short_terms=short_terms,
+                    filters=filters,
+                    filter_params=filter_params,
+                    admit_payload=admit_payload,
+                )
         try:
             concepts = _resolve_concepts_dir(base)
             has_concepts = concepts.is_dir() and not concepts.is_symlink()
@@ -1529,60 +1507,46 @@ def search_vault(
         memory_payloads: list[dict[str, Any]] = []
         matched_events: list[Any] = []
         event_payloads: list[dict[str, Any]] = []
-        short_cache: dict[str, Any] = {}
         while True:
-            rows = _search_batch(
-                connection,
-                needle=needle,
-                source=source,
-                tenant=tenant,
-                temporal_sql=temporal_sql,
-                temporal_params=temporal_params,
-                limit=batch,
-                offset=offset,
-                tokenizer=tokenizer,
-                resolved_terms=resolved_terms,
-                short_cache=short_cache,
-            )
+            if ranked_cjk is not None:
+                rows = ranked_cjk[offset : offset + batch]
+            else:
+                rows = _search_batch(
+                    connection,
+                    needle=needle,
+                    source=source,
+                    tenant=tenant,
+                    temporal_sql=temporal_sql,
+                    temporal_params=temporal_params,
+                    limit=batch,
+                    offset=offset,
+                    tokenizer=tokenizer,
+                    resolved_terms=resolved_terms,
+                )
             if not rows:
                 break
             offset += len(rows)
             for row in rows:
-                payload = document_payload(base, str(row["id"]), legacy_privacy=legacy_privacy)
+                identifier = str(row["id"])
+                payload = (
+                    admitted_payloads[identifier]
+                    if ranked_cjk is not None
+                    else admit_payload(identifier)
+                )
                 if payload is None:
                     continue
-                if catalog_enabled:
-                    if not _catalog_admit_document(
-                        base,
-                        str(row["id"]),
-                        tenant=tenant,
-                        clearance=cleared,
-                        legacy_privacy=legacy_privacy,
-                        tombstones=tombstones,
-                    ):
-                        continue
-                else:
-                    if payload["tenant"] != tenant:
-                        continue
-                    if not read_path.admits(cleared, payload["privacy"]):
-                        continue
-                event = is_change_event(payload)
                 if doc_scope == "memories":
-                    if not include_change_events and event:
-                        continue
                     matched_memories.append(row)
                     memory_payloads.append(payload)
                     if len(matched_memories) >= pool:
                         break
                 elif doc_scope == "events":
-                    if not event:
-                        continue
                     matched_events.append(row)
                     event_payloads.append(payload)
                     if len(matched_events) >= pool:
                         break
                 else:
-                    if event:
+                    if is_change_event(payload):
                         if len(matched_events) < pool:
                             matched_events.append(row)
                             event_payloads.append(payload)
