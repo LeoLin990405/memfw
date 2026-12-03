@@ -2031,28 +2031,29 @@ class Runtime:
         cited_basis = "unavailable"
         if self.context_metering_enabled() and session_ref:
             try:
-                from .search import _supports_kwarg
-
                 sink = self.usage_sink(repository)
                 returned_fn = getattr(sink, "returned_item_ids", None)
                 used_fn = getattr(sink, "session_used_ids", None)
                 if callable(returned_fn) and callable(used_fn):
-                    returned_kwargs: dict[str, Any] = {
-                        "session_ref": session_ref,
-                        "app": normalized_app,
-                        "now": now,
-                    }
-                    if _supports_kwarg(returned_fn, "scope_hash"):
-                        returned_kwargs["scope_hash"] = scope_hash
-                    used_kwargs: dict[str, Any] = {
-                        "session_ref": session_ref,
-                        "app": normalized_app,
-                        "now": now,
-                    }
-                    if _supports_kwarg(used_fn, "scope_hash"):
-                        used_kwargs["scope_hash"] = scope_hash
-                    raw_cited = tuple(returned_fn(**returned_kwargs))
-                    raw_used = tuple(used_fn(**used_kwargs))
+                    # Correlate history strictly by (session_ref, app, now); do not
+                    # filter SQL by scope_hash so narrowing clearance or sources
+                    # retains still-visible memories. Visibility is re-verified per
+                    # id against the current caller's (tenant, allowed_sources,
+                    # clearance, policy) before truncating to MAX_CLOSING_CITED_IDS.
+                    raw_cited = tuple(
+                        returned_fn(
+                            session_ref=session_ref,
+                            app=normalized_app,
+                            now=now,
+                        )
+                    )
+                    raw_used = tuple(
+                        used_fn(
+                            session_ref=session_ref,
+                            app=normalized_app,
+                            now=now,
+                        )
+                    )
                     cited_ids = self._reverify_history_ids(repository, raw_cited, keep)[
                         :MAX_CLOSING_CITED_IDS
                     ]

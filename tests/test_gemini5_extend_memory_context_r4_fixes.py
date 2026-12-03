@@ -322,7 +322,7 @@ def test_c2_closing_and_reporting_reverify_clearance_revocation(tmp_path: Path) 
     )
     rt_remote.usage_clock = lambda: NOW + timedelta(minutes=1)
 
-    # Strict closing must not leak m-priv or task:priv-1 or evidence for m-priv.
+    # Strict closing must not leak m-priv or task:priv-1, while retaining still-visible m-shared.
     closing_strict = rt_remote.memory_context(
         v=2,
         phase="closing",
@@ -332,12 +332,12 @@ def test_c2_closing_and_reporting_reverify_clearance_revocation(tmp_path: Path) 
         now=NOW + timedelta(minutes=1),
     )
     wb_strict = closing_strict["writeback"]
-    assert "m-priv" not in wb_strict["cited_ids"]
-    assert "task:priv-1" not in wb_strict["cited_ids"]
+    assert wb_strict["cited_ids"] == ["m-shared"]
+    assert wb_strict["suggestions"]
     for suggestion in wb_strict["suggestions"]:
-        assert "mem:m-priv" not in suggestion["evidence"]
+        assert suggestion["evidence"] == ["mem:m-shared"]
 
-    # Even compat_fts closing under revoked clearance must drop m-priv and task:priv-1.
+    # compat_fts closing under revoked clearance drops m-priv/task:priv-1 and keeps m-shared.
     closing_compat = rt_remote.memory_context(
         v=2,
         phase="closing",
@@ -346,8 +346,9 @@ def test_c2_closing_and_reporting_reverify_clearance_revocation(tmp_path: Path) 
         app="alpha",
         now=NOW + timedelta(minutes=2),
     )
-    assert "m-priv" not in closing_compat["writeback"]["cited_ids"]
-    assert "task:priv-1" not in closing_compat["writeback"]["cited_ids"]
+    assert closing_compat["writeback"]["cited_ids"] == ["m-shared"]
+    for suggestion in closing_compat["writeback"]["suggestions"]:
+        assert suggestion["evidence"] == ["mem:m-shared"]
 
     # Remote caller attempting to report private task id must NOT write it to used_items.
     store = projection_path(repo.root)
@@ -459,7 +460,9 @@ def test_c2_closing_reverify_tenant_source_policy_and_legacy_rows(tmp_path: Path
     )
     assert closing_src["writeback"]["cited_ids"] == []
 
-    # 4) Legacy projection rows (empty scope_hash) and unverifiable external refs fail closed.
+    # 4) Legacy projection rows (empty scope_hash): closing re-verifies each id per caller scope
+    # and policy (dropping unauthorized memories and all unverifiable non-memory refs), while
+    # memory_used still refuses non-memory item reporting against empty-scope_hash rows.
     store = projection_path(repo.root)
     with sqlite3.connect(store) as conn:
         conn.execute(
@@ -468,20 +471,38 @@ def test_c2_closing_reverify_tenant_source_policy_and_legacy_rows(tmp_path: Path
             " used_tokens_est, overflow, degraded, budget_tokens, item_ids_json,"
             " cited_count, suggestion_count, call_id, scope_hash"
             ") VALUES (?, ?, 'alpha', 'sess-legacy', 'start', ?, 'recall',"
-            " 10, 0, '', 2000, '[\"m-ax\", \"task:t-1\", \"kh:note/1\", \"sess-handoff-1\"]',"
+            " 10, 0, '', 2000,"
+            " '[\"m-ax\", \"m-apriv\", \"task:t-1\", \"kh:note/1\", \"sess-handoff-1\"]',"
             " 0, 0, 'legacy-call', '')",
             (NOW.isoformat(), NOW.timestamp(), "0" * 64),
         )
         conn.commit()
 
-    closing_legacy = rt_a.memory_context(
+    closing_legacy_a = rt_a.memory_context(
         v=2,
         phase="closing",
+        policy="strict",
         session_ref="sess-legacy",
         app="alpha",
         now=NOW + timedelta(seconds=40),
     )
-    assert closing_legacy["writeback"]["cited_ids"] == []
+    assert closing_legacy_a["writeback"]["cited_ids"] == ["m-ax"]
+
+    closing_legacy_b = rt_b.memory_context(
+        v=2,
+        phase="closing",
+        session_ref="sess-legacy",
+        app="alpha",
+        now=NOW + timedelta(seconds=45),
+    )
+    assert closing_legacy_b["writeback"]["cited_ids"] == []
+
+    with sqlite3.connect(store) as conn:
+        before_used_items = conn.execute("SELECT COUNT(*) FROM used_items").fetchone()[0]
+    rt_a.memory_used(["task:t-1"], "sess-legacy", app="alpha")
+    with sqlite3.connect(store) as conn:
+        after_used_items = conn.execute("SELECT COUNT(*) FROM used_items").fetchone()[0]
+    assert after_used_items == before_used_items
 
     # Even if an external ref or task id was stored with matching scope_hash, closing drops it.
     with sqlite3.connect(store) as conn:
@@ -493,6 +514,7 @@ def test_c2_closing_reverify_tenant_source_policy_and_legacy_rows(tmp_path: Path
     closing_verified = rt_a.memory_context(
         v=2,
         phase="closing",
+        policy="strict",
         session_ref="sess-legacy",
         app="alpha",
         now=NOW + timedelta(seconds=50),
