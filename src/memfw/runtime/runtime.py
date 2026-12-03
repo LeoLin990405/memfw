@@ -131,16 +131,30 @@ Observed = tuple[dict[str, dict[str, Any]], list[Any]]
 class _CatalogTombstones:
     """Active catalog tombstones, read through one ``mode=ro`` connection per recall."""
 
-    def __init__(self, database: str) -> None:
+    def __init__(self, database: str, *, strict_readonly: bool = False) -> None:
         self._connection: sqlite3.Connection | None = None
         connection: sqlite3.Connection | None = None
         try:
-            db_path = Path(database).absolute()
-            has_sidecar = (
-                Path(f"{db_path}-wal").exists() or Path(f"{db_path}-journal").exists()
-            )
-            query = "mode=ro" if has_sidecar else "mode=ro&immutable=1"
-            uri = f"{db_path.as_uri()}?{query}"
+            raw_path = Path(database).expanduser()
+            if strict_readonly:
+                if raw_path.is_symlink() or not raw_path.is_file():
+                    return
+                db_path = raw_path.resolve()
+                for base in (raw_path, db_path):
+                    for suffix in ("-wal", "-journal"):
+                        sidecar = Path(f"{base}{suffix}")
+                        if sidecar.is_symlink() or (
+                            sidecar.exists() and sidecar.stat().st_size > 0
+                        ):
+                            return
+                uri = f"{db_path.as_uri()}?mode=ro&immutable=1"
+            else:
+                db_path = raw_path.absolute()
+                has_sidecar = (
+                    Path(f"{db_path}-wal").exists() or Path(f"{db_path}-journal").exists()
+                )
+                query = "mode=ro" if has_sidecar else "mode=ro&immutable=1"
+                uri = f"{db_path.as_uri()}?{query}"
             connection = sqlite3.connect(uri, uri=True, timeout=5)
             connection.execute("PRAGMA query_only = ON")
             self._connection = connection
@@ -744,7 +758,9 @@ class Runtime:
             from memfw.core.catalog_admit import registered_projection_health
 
             try:
-                projections = registered_projection_health(catalog_database)
+                projections = registered_projection_health(
+                    catalog_database, strict_readonly=read_only
+                )
             except (OSError, sqlite3.Error, TypeError, ValueError):
                 projections = None
             health["projections"] = projections or []
@@ -1335,7 +1351,11 @@ class Runtime:
 
         catalog_enabled = os.environ.get("MEMFW_CATALOG_ADMIT_RECALL") == "1"
         catalog_database = os.environ.get("MEMFW_CATALOG_DB") if catalog_enabled else None
-        catalog_tombstones = _CatalogTombstones(catalog_database) if catalog_database else None
+        catalog_tombstones = (
+            _CatalogTombstones(catalog_database, strict_readonly=read_only)
+            if catalog_database
+            else None
+        )
         catalog_admission: Callable[[Any, Any, datetime], Any] | None = None
         if catalog_enabled:
             from memfw.recall.policy import Verdict, catalog_evaluate
@@ -1418,6 +1438,7 @@ class Runtime:
             now=moment,
             keep=self._question_keep(),
             lifecycle=lifecycle,
+            strict_readonly=read_only,
         )
         errors: tuple[str, ...] = ()
         if not read_only and self.record_access():
@@ -1544,6 +1565,7 @@ class Runtime:
         as_of: datetime | None,
         scope: str = "",
         now: datetime | None = None,
+        strict_readonly: bool = False,
     ) -> dict[str, tuple[str, ...]]:
         """U2 labels for hits of the other ``memory_search`` modes (``labels: true``).
 
@@ -1571,7 +1593,8 @@ class Runtime:
         policy = self._filter_policy(
             policy_name, source=source, include_history=include_history, as_of=as_of
         )
-        self.ensure_index(repository)
+        if not strict_readonly:
+            self.ensure_index(repository)
         moment = now if now is not None else datetime.now(UTC)
         return open_question_labels_for(
             repository,
@@ -1580,6 +1603,7 @@ class Runtime:
             now=moment,
             keep=self._question_keep(),
             lifecycle=self.configured_lifecycle(repository),
+            strict_readonly=strict_readonly,
         )
 
     def open_question_queue(
@@ -2552,6 +2576,7 @@ def _with_open_question_labels(
     now: datetime,
     keep: Callable[[MemoryDocument], bool] | None = None,
     lifecycle: Lifecycle | None = None,
+    strict_readonly: bool = False,
 ) -> RecallResult:
     """``result`` with each hit's open-question labels appended to its ``labels``."""
 
@@ -2568,6 +2593,7 @@ def _with_open_question_labels(
         now=now,
         keep=keep,
         lifecycle=lifecycle,
+        strict_readonly=strict_readonly,
     )
     if not extra:
         return result

@@ -648,7 +648,9 @@ def default_resolvers(
     return resolvers
 
 
-def _indexed_question_ids(repository: Repository, tenant: str) -> list[str] | None:
+def _indexed_question_ids(
+    repository: Repository, tenant: str, *, strict_readonly: bool = False
+) -> list[str] | None:
     """Ids the search index lists as ``open-question`` in ``tenant``; None if unreadable.
 
     The index only narrows which files are read: each one is still parsed
@@ -657,10 +659,21 @@ def _indexed_question_ids(repository: Repository, tenant: str) -> list[str] | No
     """
 
     path = repository.index_path
-    if path.is_symlink() or not path.is_file() or _has_active_sqlite_sidecar(path):
-        return None
     try:
-        uri = f"{path.resolve().as_uri()}?mode=ro&immutable=1"
+        if strict_readonly:
+            if path.is_symlink() or not path.is_file() or _has_active_sqlite_sidecar(path):
+                return None
+            resolved = path.resolve()
+            if _has_active_sqlite_sidecar(resolved):
+                return None
+            uri = f"{resolved.as_uri()}?mode=ro&immutable=1"
+        else:
+            if not path.is_file():
+                return None
+            resolved = path.resolve()
+            has_sidecar = _has_active_sqlite_sidecar(path) or _has_active_sqlite_sidecar(resolved)
+            suffix = "?mode=ro" if has_sidecar else "?mode=ro&immutable=1"
+            uri = f"{resolved.as_uri()}{suffix}"
         with closing(sqlite3.connect(uri, uri=True, timeout=5)) as connection:
             connection.execute("PRAGMA query_only = ON")
             rows = connection.execute(
@@ -720,6 +733,7 @@ def open_questions(
     *,
     now: datetime,
     lifecycle: Lifecycle | None = None,
+    strict_readonly: bool = False,
 ) -> list[MemoryDocument]:
     """The unresolved open questions ``policy`` lets this caller see, by id.
 
@@ -736,7 +750,7 @@ def open_questions(
     reads the vault alone.
     """
 
-    ids = _indexed_question_ids(repository, policy.tenant)
+    ids = _indexed_question_ids(repository, policy.tenant, strict_readonly=strict_readonly)
     if ids is None:
         ids = _scanned_question_ids(repository)
     found: list[MemoryDocument] = []
@@ -763,6 +777,7 @@ def open_question_index(
     now: datetime,
     keep: Callable[[MemoryDocument], bool] | None = None,
     lifecycle: Lifecycle | None = None,
+    strict_readonly: bool = False,
 ) -> OpenQuestionIndex:
     """The open questions ``policy`` lets this caller see, keyed for labelling.
 
@@ -774,7 +789,13 @@ def open_question_index(
 
     return OpenQuestionIndex.build(
         (document.id, list(document.about), list(document.open_question.conflicts))
-        for document in open_questions(repository, policy, now=now, lifecycle=lifecycle)
+        for document in open_questions(
+            repository,
+            policy,
+            now=now,
+            lifecycle=lifecycle,
+            strict_readonly=strict_readonly,
+        )
         if document.open_question is not None and (keep is None or keep(document))
     )
 
@@ -787,6 +808,7 @@ def open_question_labels_for(
     now: datetime,
     keep: Callable[[MemoryDocument], bool] | None = None,
     lifecycle: Lifecycle | None = None,
+    strict_readonly: bool = False,
 ) -> dict[str, tuple[str, ...]]:
     """Open-question labels for each hit id that has any (others are absent).
 
@@ -800,7 +822,14 @@ def open_question_labels_for(
 
     if not memory_ids:
         return {}
-    index = open_question_index(repository, policy, now=now, keep=keep, lifecycle=lifecycle)
+    index = open_question_index(
+        repository,
+        policy,
+        now=now,
+        keep=keep,
+        lifecycle=lifecycle,
+        strict_readonly=strict_readonly,
+    )
     if not index:
         return {}
     out: dict[str, tuple[str, ...]] = {}

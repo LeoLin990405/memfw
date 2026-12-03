@@ -388,6 +388,7 @@ class MemoryHybridRetriever:
         *,
         include_history: bool,
         as_of: datetime | None,
+        strict_readonly: bool = False,
     ) -> bool:
         if os.environ.get("MEMFW_CATALOG_ADMIT_HYBRID") == "1":
             from memfw_catalog_contract import admit
@@ -400,7 +401,7 @@ class MemoryHybridRetriever:
                 try:
                     from .core.catalog_admit import active_tombstones
 
-                    tombstones = active_tombstones(database)
+                    tombstones = active_tombstones(database, strict_readonly=strict_readonly)
                 except (ImportError, OSError, sqlite3.Error, TypeError, ValueError, UnicodeError):
                     return False
                 tombstone = tombstones.get(f"mem:{document.id}")
@@ -425,6 +426,33 @@ class MemoryHybridRetriever:
         return document.valid_to is None and not document.superseded_by
 
     _visible = _legacy__visible
+
+    def _is_document_visible(
+        self,
+        document: MemoryDocument,
+        *,
+        include_history: bool,
+        as_of: datetime | None,
+    ) -> bool:
+        if self.read_only:
+            try:
+                sig = inspect.signature(self._visible)
+            except (TypeError, ValueError):
+                sig = None
+            if sig is not None and (
+                "strict_readonly" in sig.parameters
+                or any(
+                    param.kind is inspect.Parameter.VAR_KEYWORD
+                    for param in sig.parameters.values()
+                )
+            ):
+                return self._visible(
+                    document,
+                    include_history=include_history,
+                    as_of=as_of,
+                    strict_readonly=True,
+                )
+        return self._visible(document, include_history=include_history, as_of=as_of)
 
     def _source_allowed(self, source: str, requested: str) -> bool:
         if requested and source != requested:
@@ -589,7 +617,9 @@ class MemoryHybridRetriever:
                     continue
                 if document.tenant != tenant:
                     continue
-                if not self._visible(document, include_history=include_history, as_of=as_of):
+                if not self._is_document_visible(
+                    document, include_history=include_history, as_of=as_of
+                ):
                     continue
                 if not self._source_allowed(document.source, source):
                     continue
@@ -640,7 +670,9 @@ class MemoryHybridRetriever:
                 return False
             if not (
                 document.tenant == tenant
-                and self._visible(document, include_history=include_history, as_of=as_of)
+                and self._is_document_visible(
+                    document, include_history=include_history, as_of=as_of
+                )
                 and self._source_allowed(document.source, source)
             ):
                 return False
@@ -674,7 +706,9 @@ class MemoryHybridRetriever:
             document = self.repository.get(memory_id)
             if document.tenant != tenant:
                 continue
-            if not self._visible(document, include_history=include_history, as_of=as_of):
+            if not self._is_document_visible(
+                document, include_history=include_history, as_of=as_of
+            ):
                 continue
             if not self._source_allowed(document.source, source):
                 continue
@@ -786,7 +820,9 @@ class MemoryHybridRetriever:
                         continue
                     if not self._source_allowed(document.source, source):
                         continue
-                    if not self._visible(document, include_history=include_history, as_of=as_of_dt):
+                    if not self._is_document_visible(
+                        document, include_history=include_history, as_of=as_of_dt
+                    ):
                         continue
                     admitted = self._admitted(document)
                     if not self._matches_event_scope(
@@ -874,7 +910,9 @@ class MemoryHybridRetriever:
                         continue
                     if document.tenant != tenant_value:
                         continue
-                    if not self._visible(document, include_history=include_history, as_of=as_of_dt):
+                    if not self._is_document_visible(
+                        document, include_history=include_history, as_of=as_of_dt
+                    ):
                         continue
                     if not self._source_allowed(document.source, source):
                         continue

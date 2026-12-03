@@ -470,13 +470,13 @@ def _catalog_admission_enabled() -> bool:
     return os.environ.get("MEMFW_CATALOG_ADMIT_FTS") == "1"
 
 
-def _load_catalog_tombstones() -> dict[str, Any]:
+def _load_catalog_tombstones(*, strict_readonly: bool = False) -> dict[str, Any]:
     database = os.environ.get("MEMFW_CATALOG_DB")
     if not database:
         return {}
     from ..core.catalog_admit import active_tombstones
 
-    return active_tombstones(database)
+    return active_tombstones(database, strict_readonly=strict_readonly)
 
 
 def _catalog_admit_document(
@@ -1209,7 +1209,7 @@ def search_vault(
     tombstones: dict[str, Any] = {}
     if catalog_enabled:
         try:
-            tombstones = _load_catalog_tombstones()
+            tombstones = _load_catalog_tombstones(strict_readonly=immutable)
         except (ImportError, OSError, sqlite3.Error, TypeError, ValueError, UnicodeError):
             return {
                 "contract": CONTRACT,

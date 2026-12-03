@@ -193,25 +193,86 @@ def record_projection(
             connection.close()
 
 
-def projection_health(database: str | os.PathLike[str]) -> list[dict[str, object]]:
+def _strict_readonly_refused(path: Path) -> bool:
+    """Return True when ``path`` cannot be safely opened with ``immutable=1``."""
+
+    try:
+        if path.is_symlink() or not path.is_file():
+            return True
+        candidates = [path]
+        resolved = path.resolve()
+        if resolved != path:
+            candidates.append(resolved)
+        for base in candidates:
+            for suffix in ("-wal", "-journal"):
+                sidecar = Path(f"{base}{suffix}")
+                if sidecar.is_symlink() or (sidecar.exists() and sidecar.stat().st_size > 0):
+                    return True
+    except OSError:
+        return True
+    return False
+
+
+def projection_health(
+    database: str | os.PathLike[str], *, strict_readonly: bool = False
+) -> list[dict[str, object]]:
     """Read registered health against the catalogue's current authority snapshot."""
 
     path = Path(database)
-    if not path.exists():
-        raise FileNotFoundError(path)
-    uri = f"{path.absolute().as_uri()}?mode=ro"
-    with sqlite3.connect(uri, uri=True) as connection:
-        rows = connection.execute(
-            """
-            SELECT name, kind_set, generation, built_at, authority_head,
-                   embedder_fingerprint, counts, status
-            FROM projections ORDER BY name
-            """
-        ).fetchall()
-        authority_heads = _authority_heads(connection)
-        catalog_row = connection.execute(
-            "SELECT value FROM meta WHERE key = 'authority_head'"
-        ).fetchone()
+    if strict_readonly:
+        if _strict_readonly_refused(path):
+            return [
+                {
+                    "name": "catalog",
+                    "fresh": False,
+                    "healthy": False,
+                    "status": "unavailable",
+                }
+            ]
+        uri = f"{path.absolute().as_uri()}?mode=ro&immutable=1"
+        connection: sqlite3.Connection | None = None
+        try:
+            connection = sqlite3.connect(uri, uri=True)
+            connection.execute("PRAGMA query_only = ON")
+            rows = connection.execute(
+                """
+                SELECT name, kind_set, generation, built_at, authority_head,
+                       embedder_fingerprint, counts, status
+                FROM projections ORDER BY name
+                """
+            ).fetchall()
+            authority_heads = _authority_heads(connection)
+            catalog_row = connection.execute(
+                "SELECT value FROM meta WHERE key = 'authority_head'"
+            ).fetchone()
+        except (OSError, sqlite3.Error):
+            return [
+                {
+                    "name": "catalog",
+                    "fresh": False,
+                    "healthy": False,
+                    "status": "unavailable",
+                }
+            ]
+        finally:
+            if connection is not None:
+                connection.close()
+    else:
+        if not path.exists():
+            raise FileNotFoundError(path)
+        uri = f"{path.absolute().as_uri()}?mode=ro"
+        with sqlite3.connect(uri, uri=True) as connection:
+            rows = connection.execute(
+                """
+                SELECT name, kind_set, generation, built_at, authority_head,
+                       embedder_fingerprint, counts, status
+                FROM projections ORDER BY name
+                """
+            ).fetchall()
+            authority_heads = _authority_heads(connection)
+            catalog_row = connection.execute(
+                "SELECT value FROM meta WHERE key = 'authority_head'"
+            ).fetchone()
     catalog_head = str(catalog_row[0]) if catalog_row is not None else None
     return [
         {
@@ -231,21 +292,40 @@ def projection_health(database: str | os.PathLike[str]) -> list[dict[str, object
 
 
 def retrieval_health(
-    database: str | os.PathLike[str], *, include_placement: bool = True
+    database: str | os.PathLike[str],
+    *,
+    include_placement: bool = True,
+    strict_readonly: bool = False,
 ) -> list[dict[str, object]]:
     """The retrieval-health view, with placement only on direct shadow reports."""
 
-    rows = projection_health(database)
+    rows = projection_health(database, strict_readonly=strict_readonly)
     if not include_placement or not placement_enabled():
         return rows
     shadow = next((row for row in rows if row["name"] == "shadow"), None)
     if shadow is None:
         return rows
-    connection = _open_readonly(database)
-    try:
-        summary = placement_summary(connection)
-    finally:
-        connection.close()
+    if strict_readonly:
+        path = Path(database)
+        if _strict_readonly_refused(path):
+            return rows
+        connection: sqlite3.Connection | None = None
+        try:
+            uri = f"{path.absolute().as_uri()}?mode=ro&immutable=1"
+            connection = sqlite3.connect(uri, uri=True)
+            connection.execute("PRAGMA query_only = ON")
+            summary = placement_summary(connection)
+        except (OSError, sqlite3.Error):
+            return rows
+        finally:
+            if connection is not None:
+                connection.close()
+    else:
+        connection = _open_readonly(database)
+        try:
+            summary = placement_summary(connection)
+        finally:
+            connection.close()
     shadow["placement"] = summary
     return rows
 
