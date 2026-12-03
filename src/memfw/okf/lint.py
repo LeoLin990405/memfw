@@ -209,11 +209,19 @@ def lint_concept_text(
 
     # 3. Key conflicts & unprefixed memfw key warnings (§2.2, §8)
     for alias in sorted(UNPREFIXED_TO_MEMFW):
-        if alias in front and not is_absent(front[alias]):
+        if alias in front and (alias == "privacy" or not is_absent(front[alias])):
             _warn(f"okf_unprefixed_memfw_key:{alias}")
 
     for suffix, aliases in sorted(CONFLICT_SUFFIX_ALIASES.items()):
         prefixed_key = f"{MEMFW_PREFIX}{suffix}"
+        if suffix == "privacy":
+            has_blank_privacy = (
+                (prefixed_key in front and is_absent(front[prefixed_key]))
+                or any(alias in front and is_absent(front[alias]) for alias in aliases)
+            )
+            if has_blank_privacy:
+                _err("okf_key_conflict:privacy")
+                continue
         present_values: list[tuple[str, Any]] = []
         if prefixed_key in front and not is_absent(front[prefixed_key]):
             present_values.append(canonical_compare_value(front[prefixed_key]))

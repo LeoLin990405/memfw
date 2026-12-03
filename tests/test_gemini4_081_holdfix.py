@@ -15,6 +15,8 @@ import pytest
 
 from memfw.core.repository import Repository
 from memfw.okf.importer import _imported_privacy, import_okf
+from memfw.okf.lint import lint_concept_text
+from memfw.okf.normalize import normalize_concept_text
 from memfw.storage.candidate_files import read_candidate
 
 
@@ -164,3 +166,38 @@ def test_blocker1_import_okf_stages_local_private_on_blank_or_sensitive(
     assert res_sens.items[0].status == "staged"
     assert res_sens.items[0].candidate is not None
     assert read_candidate(Path(res_sens.items[0].candidate)).privacy == "local-private"
+
+
+@pytest.mark.parametrize(
+    "frontmatter_lines",
+    [
+        'privacy: "   "',
+        'x-memfw-privacy: "   "',
+        'x-memfw-privacy: "   "\nprivacy: public',
+        'x-memfw-privacy: public\nprivacy: "   "',
+        'privacy: ""',
+        'x-memfw-privacy: ""\nprivacy: public',
+        "x-memfw-privacy: []\nprivacy: public",
+        "x-memfw-privacy: null\nprivacy: public",
+    ],
+)
+def test_concern1_blank_privacy_reports_conflict_and_never_drops_or_rewrites(
+    frontmatter_lines: str,
+) -> None:
+    text = (
+        "---\n"
+        "type: note\n"
+        "title: Blank Privacy\n"
+        "description: Blank privacy conflict check\n"
+        "status: stable\n"
+        f"{frontmatter_lines}\n"
+        "---\n\n"
+        "Body.\n"
+    )
+    rendered, item, norm_errors = normalize_concept_text("c.md", text)
+    assert rendered is None
+    assert item is None
+    assert "c.md: okf_key_conflict:privacy" in norm_errors
+
+    lint_errors, _ = lint_concept_text("c.md", text)
+    assert any(err.code == "okf_key_conflict:privacy" for err in lint_errors)
