@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gc
 import hashlib
 import io
 import json
@@ -2176,6 +2177,8 @@ def test_r1_okf_status_redacts_abs_bundle_ref_and_open_dir_chain_no_fd_leak(
 
     fd_dir = Path("/dev/fd")
     assert fd_dir.is_dir()
+    # Clear unreachable setup objects before measuring the proposal paths.
+    gc.collect()
     before_fds = len(os.listdir(fd_dir))
     for _ in range(50):
         _tool_err_text(
