@@ -103,7 +103,7 @@ class McpStdioConfig:
             not isinstance(self.command, Sequence)
             or isinstance(self.command, str | bytes)
             or not self.command
-            or not all(isinstance(part, str) and part for part in self.command)
+            or not all(isinstance(part, str) and "\x00" not in part for part in self.command)
             or not self.command[0].strip()
         ):
             raise McpStdioError("bad_mcp_command")

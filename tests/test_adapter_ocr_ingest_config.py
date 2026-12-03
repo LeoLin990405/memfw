@@ -683,10 +683,44 @@ def test_cli_server_command_remainder_and_subcommand_flags(tmp_path: Path) -> No
     assert ns_reject.candidate_id == "0123456789abcdef"
     assert ns_reject.notes_roots == [Path(notes_a)]
 
-    # Empty --server-command or blank token rejected with invalid_config (exit 2)
+    # Empty --server-command or blank executable rejected with invalid_config (exit 2),
+    # while empty/whitespace trailing arguments (e.g., --text "" or --text "   \t\n")
+    # MUST be preserved verbatim!
+    ns_empty_arg = parse_args(
+        [
+            "add",
+            "doc.pdf",
+            "--candidates-dir",
+            cdir,
+            "--server-command",
+            "python3",
+            "-m",
+            "memfw_adapter_ocr_ingest.fake",
+            "--text",
+            "",
+            "--extra",
+            "   \t\n",
+        ]
+    )
+    assert ns_empty_arg.server_command == (
+        "python3",
+        "-m",
+        "memfw_adapter_ocr_ingest.fake",
+        "--text",
+        "",
+        "--extra",
+        "   \t\n",
+    )
+    cfg_empty_arg = IngestConfig(
+        candidates_dir=tmp_path / "c",
+        server_command=ns_empty_arg.server_command,
+    )
+    assert cfg_empty_arg.server_command == ns_empty_arg.server_command
+
     for bad_argv in (
         ["add", "doc.pdf", "--candidates-dir", cdir, "--server-command"],
         ["add", "doc.pdf", "--candidates-dir", cdir, "--server-command", "   "],
+        ["add", "doc.pdf", "--candidates-dir", cdir, "--server-command", "python3", "bad\x00arg"],
     ):
         with pytest.raises(OcrIngestError) as exc_info:
             parse_args(bad_argv)

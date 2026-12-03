@@ -25,6 +25,7 @@ members = [
     "memfw-adapter-langextract",
     "memfw-adapter-lightrag",
     "memfw-adapter-ocr",
+    "memfw-adapter-ocr-ingest",
     "memfw-adapter-pageindex",
     "memfw-adapter-qdrant",
     "memfw-adapter-qmd",
@@ -32,6 +33,7 @@ members = [
     "memfw-adapter-wikigen",
     "memfw-catalog",
     "memfw-catalog-contract",
+    "memfw-mcp-stdio",
     "memfw-pipeline",
     "memfw-ports",
     "memfw-recall",
@@ -1682,6 +1684,21 @@ dependencies = [
 requires-dist = [{ name = "memfw-ports", editable = "packages/memfw-ports" }]
 
 [[package]]
+name = "memfw-adapter-ocr-ingest"
+version = "0.1.0"
+source = { editable = "packages/adapters/memfw-adapter-ocr-ingest" }
+dependencies = [
+    { name = "memfw-mcp-stdio" },
+    { name = "pyyaml" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "memfw-mcp-stdio", editable = "packages/memfw-mcp-stdio" },
+    { name = "pyyaml", specifier = "==6.0.3" },
+]
+
+[[package]]
 name = "memfw-adapter-pageindex"
 version = "0.1.2"
 source = { editable = "packages/adapters/memfw-adapter-pageindex" }
@@ -1767,6 +1784,11 @@ requires-dist = [{ name = "memfw-catalog-contract", editable = "packages/memfw-c
 name = "memfw-catalog-contract"
 version = "0.1.0"
 source = { editable = "packages/memfw-catalog-contract" }
+
+[[package]]
+name = "memfw-mcp-stdio"
+version = "0.1.0"
+source = { editable = "packages/memfw-mcp-stdio" }
 
 [[package]]
 name = "memfw-pipeline"

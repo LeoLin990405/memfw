@@ -374,11 +374,16 @@ def reject_candidate(
     with candidates_lock(candidates_dir):
         recovered = recover_pending_trash(candidates_dir)
         if valid_id in recovered:
-            return {
-                "status": "rejected",
-                "id": valid_id,
-                "trash_dir": recovered[valid_id],
-            }
+            try:
+                os.lstat(candidate_dir)
+            except FileNotFoundError:
+                return {
+                    "status": "rejected",
+                    "id": valid_id,
+                    "trash_dir": recovered[valid_id],
+                }
+            except OSError:
+                raise OcrIngestError(UNSAFE_CANDIDATE, exit_code=1) from None
 
         source_sha256 = _read_candidate_source_sha_readonly(candidate_dir)
         trash_root = _ensure_trash_dir(candidates_dir)

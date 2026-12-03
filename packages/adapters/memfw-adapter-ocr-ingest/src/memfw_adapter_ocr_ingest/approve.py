@@ -1456,6 +1456,8 @@ def run_cli(ns: argparse.Namespace) -> int:
     dest = getattr(ns, "dest", None)
     if dest is None:
         dest = config_data.get("dest")
+    if dest is None:
+        raise OcrIngestError(INVALID_CONFIG, exit_code=2)
     allow_supersede = bool(getattr(ns, "allow_supersede", False))
 
     result = approve_candidate(

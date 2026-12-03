@@ -130,8 +130,10 @@ def _validate_int_min(value: object, minimum: int) -> int:
 def _validate_server_command(command: object) -> tuple[str, ...]:
     if not isinstance(command, tuple) or not command:
         raise OcrIngestError(INVALID_CONFIG, exit_code=2)
-    for token in command:
-        if not isinstance(token, str) or not token or "\x00" in token:
+    if not isinstance(command[0], str) or not command[0].strip() or "\x00" in command[0]:
+        raise OcrIngestError(INVALID_CONFIG, exit_code=2)
+    for token in command[1:]:
+        if not isinstance(token, str) or "\x00" in token:
             raise OcrIngestError(INVALID_CONFIG, exit_code=2)
     return command
 

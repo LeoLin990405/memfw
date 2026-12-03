@@ -146,9 +146,11 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
             ns.server_command = ()
         else:
             tokens = list(raw_cmd)
-            if not tokens or any(
-                not isinstance(tok, str) or not tok or not tok.strip() or "\x00" in tok
-                for tok in tokens
+            if (
+                not tokens
+                or not isinstance(tokens[0], str)
+                or not tokens[0].strip()
+                or any(not isinstance(tok, str) or "\x00" in tok for tok in tokens)
             ):
                 raise OcrIngestError(INVALID_CONFIG, exit_code=2)
             ns.server_command = tuple(tokens)

@@ -41,6 +41,7 @@ from .config import (
 from .errors import (
     BAD_TOOL_RESULT,
     FILE_NOT_FOUND,
+    INTERNAL_ERROR,
     INVALID_CANDIDATE,
     INVALID_CONFIG,
     INVALID_LEDGER,
@@ -495,7 +496,7 @@ def _run_ocr_via_mcp(
         os.chmod(raw_workdir, CANDIDATE_DIR_MODE)
         workdir = Path(raw_workdir).resolve(strict=True)
     except OSError:
-        raise OcrIngestError(UNREADABLE_FILE, exit_code=1) from None
+        raise OcrIngestError(INTERNAL_ERROR, exit_code=1) from None
 
     try:
         # Leave total_timeout=None so initialize/pdf_info/ocr_submit do not consume
@@ -656,7 +657,7 @@ def _run_ocr_via_mcp(
         except OcrIngestError:
             raise
         except OSError:
-            raise OcrIngestError(UNREADABLE_FILE, exit_code=1) from None
+            raise OcrIngestError(INTERNAL_ERROR, exit_code=1) from None
     finally:
         shutil.rmtree(workdir, ignore_errors=True)
 

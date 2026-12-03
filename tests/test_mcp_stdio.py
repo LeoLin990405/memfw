@@ -806,10 +806,14 @@ def test_child_process_receives_scrubbed_env(
 
 
 def test_config_validation() -> None:
-    for bad_cmd in ((), "", "python", b"python", ("",), ("python", ""), ("   ",)):
+    for bad_cmd in ((), "", "python", b"python", ("",), ("   ",), ("python", "bad\x00arg")):
         with pytest.raises(McpStdioError) as exc_info:
             McpStdioConfig(command=bad_cmd)  # type: ignore[arg-type]
         assert exc_info.value.code == "bad_mcp_command"
+
+    # Empty or whitespace-only trailing argv arguments are valid POSIX arguments
+    cfg_empty_args = McpStdioConfig(command=("python", "--text", "", "--sep", "   \t\n"))
+    assert cfg_empty_args.command == ("python", "--text", "", "--sep", "   \t\n")
 
     for bad_timeout in (0, -1, -0.5, float("nan"), float("inf"), float("-inf"), True, "10"):
         with pytest.raises(McpStdioError) as exc_info:

@@ -1843,3 +1843,53 @@ def test_i8_cross_queue_concurrent_approve_same_target_exactly_one_wins(tmp_path
     loser_q = queue_b if winner == "a" else queue_a
     loser_cid = SAMPLE_CID_2 if winner == "a" else SAMPLE_CID_1
     assert (loser_q / loser_cid / "note.md").is_file()
+
+
+def test_approve_cli_omitting_dest_exits_2_invalid_config_while_empty_dest_exits_1(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Omitting --dest is a usage/config error (exit 2); --dest '' is unsafe_dest (exit 1)."""
+
+    candidates_dir = tmp_path / "candidates"
+    notes_root = tmp_path / "notes"
+    vault = tmp_path / "vault"
+    notes_root.mkdir()
+    vault.mkdir()
+    _stage_candidate(candidates_dir, SAMPLE_CID_1)
+
+    rc_omit = main(
+        [
+            "approve",
+            SAMPLE_CID_1,
+            "--candidates-dir",
+            str(candidates_dir),
+            "--notes-root",
+            str(notes_root),
+            "--vault",
+            str(vault),
+        ]
+    )
+    cap_omit = capsys.readouterr()
+    assert rc_omit == 2
+    assert cap_omit.out == ""
+    assert cap_omit.err == "error: invalid_config\n"
+
+    rc_empty = main(
+        [
+            "approve",
+            SAMPLE_CID_1,
+            "--candidates-dir",
+            str(candidates_dir),
+            "--notes-root",
+            str(notes_root),
+            "--vault",
+            str(vault),
+            "--dest",
+            "",
+        ]
+    )
+    cap_empty = capsys.readouterr()
+    assert rc_empty == 1
+    assert cap_empty.out == ""
+    assert cap_empty.err == "error: unsafe_dest\n"

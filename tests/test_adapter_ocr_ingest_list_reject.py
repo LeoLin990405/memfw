@@ -637,3 +637,36 @@ def test_decision2_list_and_reject_check_queue_notes_overlap(
     assert cap_reject.out == ""
     assert cap_reject.err == "error: queue_overlaps_notes\n"
     assert not (bad_queue / LOCK_FILENAME).exists()
+
+
+def test_reject_recovery_does_not_skip_newly_restaged_same_id(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Recovery after after_ledger failure must not skip a newly re-staged same-ID candidate."""
+
+    cdir = tmp_path / "candidates"
+    cid = "9999aaaabbbbcccc"
+    _, note_old = _write_candidate(cdir, cid, title="Old Copy", body_text="OLD_BODY")
+
+    monkeypatch.setenv("MEMFW_TESTING", "1")
+    monkeypatch.setenv("MEMFW_TEST_FAIL_OCR_REJECT", "after_ledger")
+    assert main(["reject", cid, "--candidates-dir", str(cdir)]) == 1
+    capsys.readouterr()
+
+    # Re-stage same cid before recovery runs
+    _, note_new = _write_candidate(cdir, cid, title="New Copy", body_text="NEW_BODY")
+    monkeypatch.delenv("MEMFW_TEST_FAIL_OCR_REJECT", raising=False)
+
+    rc = main(["reject", cid, "--candidates-dir", str(cdir)])
+    captured = capsys.readouterr()
+    assert rc == 0
+    assert captured.err == ""
+    payload = json.loads(captured.out)
+    assert not (cdir / cid).exists()
+    assert (cdir / payload["trash_dir"] / "note.md").read_bytes() == note_new
+    records = read_ledger(cdir)
+    assert len(records) == 2
+    assert (cdir / records[0]["trash_dir"] / "note.md").read_bytes() == note_old
+    assert (cdir / records[1]["trash_dir"] / "note.md").read_bytes() == note_new
