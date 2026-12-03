@@ -19,7 +19,7 @@ import stat
 import subprocess
 import sys
 from collections.abc import Callable, Iterator
-from contextlib import closing, contextmanager
+from contextlib import ExitStack, closing, contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -31,6 +31,7 @@ except ImportError:  # pragma: no cover - non-POSIX fallback
     fcntl = None  # type: ignore[assignment]
 
 from memfw.core import local_data
+from memfw.core.sqlite_snapshot import open_sqlite_snapshot
 from memfw.ports.refs import is_valid_evidence_ref
 from memfw.ports.working import (
     CUSTOM_TYPE_RULE,
@@ -653,33 +654,27 @@ class SqliteWorkingGraphStore:
             raise WorkingStoreError("store_unavailable") from exc
 
     @staticmethod
-    def _check_no_bad_sidecars(dir_fd: int, filename: str) -> None:
-        """Reject any WAL sidecars (-wal/-shm) and any non-regular -journal sidecar.
+    def _check_sidecars(dir_fd: int, filename: str, *, allow_wal: bool = False) -> bool:
+        """Validate existing sidecars and report whether WAL artifacts are present."""
 
-        Only DELETE journal mode is supported so read-only calls never create
-        ``-wal`` or ``-shm`` sidecar files (I4).
-        """
-
-        for suffix in ("-wal", "-shm"):
+        has_wal_sidecars = False
+        for suffix in ("-wal", "-shm", "-journal"):
             try:
-                os.stat(f"{filename}{suffix}", dir_fd=dir_fd, follow_symlinks=False)
+                st = os.stat(f"{filename}{suffix}", dir_fd=dir_fd, follow_symlinks=False)
             except FileNotFoundError:
                 continue
             except OSError as exc:
                 raise WorkingStoreError("store_unavailable") from exc
-            raise WorkingStoreError("store_unavailable")
-
-        try:
-            st = os.stat(f"{filename}-journal", dir_fd=dir_fd, follow_symlinks=False)
-        except FileNotFoundError:
-            return
-        except OSError as exc:
-            raise WorkingStoreError("store_unavailable") from exc
-        if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
-            raise WorkingStoreError("store_unavailable")
-        getuid = getattr(os, "getuid", None)
-        if getuid is not None and (st.st_uid != getuid() or (st.st_mode & 0o077) != 0):
-            raise WorkingStoreError("store_unavailable")
+            if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+                raise WorkingStoreError("store_unavailable")
+            getuid = getattr(os, "getuid", None)
+            if getuid is not None and (st.st_uid != getuid() or (st.st_mode & 0o077) != 0):
+                raise WorkingStoreError("store_unavailable")
+            if suffix != "-journal":
+                if not allow_wal:
+                    raise WorkingStoreError("store_unavailable")
+                has_wal_sidecars = True
+        return has_wal_sidecars
 
     @staticmethod
     def _has_journal_sidecar(dir_fd: int, filename: str) -> bool:
@@ -719,8 +714,8 @@ class SqliteWorkingGraphStore:
             raise WorkingStoreError("store_unavailable")
 
     def _verify_same_regular_file(
-        self, dir_fd: int, filename: str, expected_id: tuple[int, int]
-    ) -> None:
+        self, dir_fd: int, filename: str, expected_id: tuple[int, int], *, allow_wal: bool = False
+    ) -> bool:
         """Re-walk parent dir and verify ``filename`` + sidecars have not been swapped."""
 
         fresh_dir_fd = self._open_working_dir_fd(create=False)
@@ -743,7 +738,7 @@ class SqliteWorkingGraphStore:
         self._verify_existing_file_stat(st)
         if (st.st_dev, st.st_ino) != expected_id:
             raise WorkingStoreError("store_unavailable")
-        self._check_no_bad_sidecars(dir_fd, filename)
+        return self._check_sidecars(dir_fd, filename, allow_wal=allow_wal)
 
     def _probe_header_legacy_delete_subprocess(
         self, dir_fd: int, filename: str, expected_id: tuple[int, int]
@@ -787,12 +782,14 @@ class SqliteWorkingGraphStore:
         ):
             raise WorkingStoreError("store_unavailable")
 
-    def _stat_and_verify_existing_db(self, dir_fd: int, filename: str) -> tuple[int, int] | None:
+    def _stat_and_verify_existing_db(
+        self, dir_fd: int, filename: str, *, allow_wal: bool = False
+    ) -> tuple[int, int] | None:
         """Inspect existing ``filename`` via ``fstatat`` and sidecar checks (O(1) memory).
 
         Never calls ``os.open``/``os.close`` on the database inode so in-process SQLite
-        POSIX ``fcntl`` locks are never disturbed (C1). SQLite header / WAL / schema
-        validation happens via ``mode=ro&nolock=1`` without ``conn.serialize()`` (N3/N7).
+        POSIX ``fcntl`` locks are never disturbed (C1). SQLite format and schema
+        validation happen when selecting the read connection.
         Returns ``None`` if the file does not exist.
         """
 
@@ -807,7 +804,7 @@ class SqliteWorkingGraphStore:
         if st.st_size < _SQLITE_HEADER_SIZE:
             raise WorkingStoreError("store_unavailable")
         file_id = (st.st_dev, st.st_ino)
-        self._check_no_bad_sidecars(dir_fd, filename)
+        self._check_sidecars(dir_fd, filename, allow_wal=allow_wal)
         return file_id
 
     def _verify_meta_kind_ro(
@@ -922,6 +919,45 @@ class SqliteWorkingGraphStore:
             raise WorkingStoreError("store_unavailable")
         return file_id
 
+    @contextmanager
+    def _read_connection(
+        self, dir_fd: int, file_id: tuple[int, int]
+    ) -> Iterator[sqlite3.Connection]:
+        filename = self.path.name
+        if self.before_connect_hook is not None:
+            self.before_connect_hook()
+        with _dir_lock(dir_fd, exclusive=False), ExitStack() as stack:
+            use_snapshot = self._verify_same_regular_file(dir_fd, filename, file_id, allow_wal=True)
+            try:
+                if not use_snapshot:
+                    # The default rollback-mode VFS streams queries. nolock
+                    # also prevents any WAL sidecar opens if the mode changed.
+                    uri = f"{self.path.absolute().as_uri()}?mode=ro&nolock=1"
+                    try:
+                        conn = stack.enter_context(
+                            closing(sqlite3.connect(uri, uri=True, timeout=5.0))
+                        )
+                        use_snapshot = self._verify_same_regular_file(
+                            dir_fd, filename, file_id, allow_wal=True
+                        )
+                        if not use_snapshot:
+                            self._verify_meta_rows(conn)
+                    except sqlite3.OperationalError as exc:
+                        if getattr(exc, "sqlite_errorcode", None) != sqlite3.SQLITE_CANTOPEN:
+                            raise
+                        # Cleanly checkpointed WAL also has no sidecars.
+                        use_snapshot = True
+                if use_snapshot:
+                    conn, _info = open_sqlite_snapshot(
+                        Path(filename), dir_fd=dir_fd, expected_id=file_id
+                    )
+                    stack.enter_context(closing(conn))
+                    self._verify_same_regular_file(dir_fd, filename, file_id, allow_wal=True)
+                    self._verify_meta_rows(conn)
+                yield conn
+            except (sqlite3.Error, OSError) as exc:
+                raise WorkingStoreError("store_unavailable") from exc
+
     # --- public API ----------------------------------------------------------
 
     def read(
@@ -948,7 +984,9 @@ class SqliteWorkingGraphStore:
                 }
             try:
                 with _dir_lock(dir_fd, exclusive=False):
-                    file_id = self._stat_and_verify_existing_db(dir_fd, self.path.name)
+                    file_id = self._stat_and_verify_existing_db(
+                        dir_fd, self.path.name, allow_wal=True
+                    )
                 if file_id is None:
                     return {
                         "session_ref": ref,
@@ -956,25 +994,13 @@ class SqliteWorkingGraphStore:
                         "visible_nodes": 0,
                         "removed_nodes": 0,
                     }
-                if self.before_connect_hook is not None:
-                    self.before_connect_hook()
-                uri = f"{self.path.absolute().as_uri()}?mode=ro&nolock=1"
-                with _dir_lock(dir_fd, exclusive=False):
-                    self._verify_same_regular_file(dir_fd, self.path.name, file_id)
-                    try:
-                        with closing(sqlite3.connect(uri, uri=True, timeout=5.0)) as conn:
-                            self._verify_same_regular_file(dir_fd, self.path.name, file_id)
-                            self._verify_meta_rows(conn)
-                            rows = conn.execute(
-                                "SELECT id, type, text, status, parents_json, source_json,"
-                                " removed, created_at, updated_at"
-                                " FROM nodes WHERE app = ? AND session_ref = ? ORDER BY seq ASC",
-                                (norm_app, ref),
-                            ).fetchall()
-                    except WorkingStoreError:
-                        raise
-                    except (sqlite3.Error, OSError) as exc:
-                        raise WorkingStoreError("store_unavailable") from exc
+                with self._read_connection(dir_fd, file_id) as conn:
+                    rows = conn.execute(
+                        "SELECT id, type, text, status, parents_json, source_json,"
+                        " removed, created_at, updated_at"
+                        " FROM nodes WHERE app = ? AND session_ref = ? ORDER BY seq ASC",
+                        (norm_app, ref),
+                    ).fetchall()
             finally:
                 os.close(dir_fd)
         except WorkingStoreError:
@@ -1049,35 +1075,25 @@ class SqliteWorkingGraphStore:
                 return []
             try:
                 with _dir_lock(dir_fd, exclusive=False):
-                    file_id = self._stat_and_verify_existing_db(dir_fd, self.path.name)
+                    file_id = self._stat_and_verify_existing_db(
+                        dir_fd, self.path.name, allow_wal=True
+                    )
                 if file_id is None:
                     return []
-                if self.before_connect_hook is not None:
-                    self.before_connect_hook()
-                uri = f"{self.path.absolute().as_uri()}?mode=ro&nolock=1"
-                with _dir_lock(dir_fd, exclusive=False):
-                    self._verify_same_regular_file(dir_fd, self.path.name, file_id)
+                with self._read_connection(dir_fd, file_id) as conn:
                     try:
-                        with closing(sqlite3.connect(uri, uri=True, timeout=5.0)) as conn:
-                            self._verify_same_regular_file(dir_fd, self.path.name, file_id)
-                            self._verify_meta_rows(conn)
-                            try:
-                                norm_app = validate_app_identity(app)
-                                ref = validate_session_ref(session_ref)
-                            except WorkingRequestError:
-                                return []
-                            rows = conn.execute(
-                                "SELECT id, type, text, status, parents_json, source_json,"
-                                " removed, created_at, updated_at"
-                                " FROM nodes"
-                                " WHERE app = ? AND session_ref = ?"
-                                " ORDER BY seq ASC",
-                                (norm_app, ref),
-                            ).fetchall()
-                    except WorkingStoreError:
-                        raise
-                    except (sqlite3.Error, OSError) as exc:
-                        raise WorkingStoreError("store_unavailable") from exc
+                        norm_app = validate_app_identity(app)
+                        ref = validate_session_ref(session_ref)
+                    except WorkingRequestError:
+                        return []
+                    rows = conn.execute(
+                        "SELECT id, type, text, status, parents_json, source_json,"
+                        " removed, created_at, updated_at"
+                        " FROM nodes"
+                        " WHERE app = ? AND session_ref = ?"
+                        " ORDER BY seq ASC",
+                        (norm_app, ref),
+                    ).fetchall()
             finally:
                 os.close(dir_fd)
         except WorkingStoreError:
