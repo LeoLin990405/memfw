@@ -14,6 +14,7 @@ import os
 import secrets
 import sqlite3
 import stat
+import time
 from collections.abc import Callable
 from contextlib import closing
 from dataclasses import dataclass
@@ -47,9 +48,10 @@ from memfw.ports.working import (
 SCHEMA_VERSION: Final = 1
 META_KIND: Final = "working"
 _SQLITE_HEADER: Final = b"SQLite format 3\x00"
+_SQLITE_HEADER_SIZE: Final = 100
+_SQLITE_LEGACY_FORMAT_VERSION: Final = 1
 _O_NOFOLLOW: Final = getattr(os, "O_NOFOLLOW", 0)
 _O_DIRECTORY: Final = getattr(os, "O_DIRECTORY", 0)
-_O_NONBLOCK: Final = getattr(os, "O_NONBLOCK", 0)
 
 _SCHEMA: Final[tuple[str, ...]] = (
     "CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)",
@@ -364,17 +366,29 @@ class SqliteWorkingGraphStore:
 
     @staticmethod
     def _check_no_bad_sidecars(dir_fd: int, filename: str) -> None:
-        """Ensure no SQLite sidecar (-journal, -wal, -shm) is a symlink or non-regular file."""
+        """Reject any WAL sidecars (-wal/-shm) and any non-regular -journal sidecar.
 
-        for suffix in ("-journal", "-wal", "-shm"):
+        Only DELETE journal mode is supported so read-only calls never create
+        ``-wal`` or ``-shm`` sidecar files (I4).
+        """
+
+        for suffix in ("-wal", "-shm"):
             try:
-                st = os.stat(f"{filename}{suffix}", dir_fd=dir_fd, follow_symlinks=False)
+                os.stat(f"{filename}{suffix}", dir_fd=dir_fd, follow_symlinks=False)
             except FileNotFoundError:
                 continue
             except OSError as exc:
                 raise WorkingStoreError("store_unavailable") from exc
-            if not stat.S_ISREG(st.st_mode):
-                raise WorkingStoreError("store_unavailable")
+            raise WorkingStoreError("store_unavailable")
+
+        try:
+            st = os.stat(f"{filename}-journal", dir_fd=dir_fd, follow_symlinks=False)
+        except FileNotFoundError:
+            return
+        except OSError as exc:
+            raise WorkingStoreError("store_unavailable") from exc
+        if not stat.S_ISREG(st.st_mode):
+            raise WorkingStoreError("store_unavailable")
 
     @staticmethod
     def _verify_meta_rows(conn: sqlite3.Connection) -> None:
@@ -412,38 +426,84 @@ class SqliteWorkingGraphStore:
             raise WorkingStoreError("store_unavailable")
         self._check_no_bad_sidecars(dir_fd, filename)
 
-    def _open_and_check_existing_fd(
-        self, dir_fd: int, filename: str, *, writable: bool
-    ) -> tuple[int, tuple[int, int]] | None:
-        """Open existing ``filename`` via ``O_NOFOLLOW``, verify regular + SQLite header.
+    def _verify_header_and_journal_mode_immutable(
+        self, dir_fd: int, filename: str, expected_id: tuple[int, int]
+    ) -> None:
+        """Verify SQLite header magic and legacy DELETE journal mode without raw fds or sidecars.
 
-        Returns ``None`` if the file does not exist; raises ``WorkingStoreError`` on
-        symlink, non-regular file, empty/non-SQLite file, or OS error.
+        Opens via SQLite's own Unix VFS with ``mode=ro&immutable=1`` so:
+        1. Closing the connection NEVER releases POSIX ``fcntl`` locks held by another
+           SQLite connection in the same process (C1).
+        2. SQLite NEVER creates ``-wal`` or ``-shm`` sidecar files even when inspecting
+           a pre-existing WAL-mode database (I4).
         """
 
-        flags = (os.O_RDWR if writable else os.O_RDONLY) | _O_NOFOLLOW | _O_NONBLOCK
+        uri = f"{self.path.absolute().as_uri()}?mode=ro&immutable=1"
+        raw: bytes | None = None
+        for attempt in range(3):
+            self._verify_same_regular_file(dir_fd, filename, expected_id)
+            try:
+                with closing(sqlite3.connect(uri, uri=True, timeout=5.0)) as conn:
+                    self._verify_same_regular_file(dir_fd, filename, expected_id)
+                    raw = conn.serialize()
+                break
+            except WorkingStoreError:
+                raise
+            except (sqlite3.Error, OSError) as exc:
+                if attempt == 2:
+                    raise WorkingStoreError("store_unavailable") from exc
+                time.sleep(0.005)
+
+        if (
+            raw is None
+            or len(raw) < _SQLITE_HEADER_SIZE
+            or raw[: len(_SQLITE_HEADER)] != _SQLITE_HEADER
+            or raw[18] != _SQLITE_LEGACY_FORMAT_VERSION
+            or raw[19] != _SQLITE_LEGACY_FORMAT_VERSION
+        ):
+            raise WorkingStoreError("store_unavailable")
+
+    def _stat_and_verify_existing_db(self, dir_fd: int, filename: str) -> tuple[int, int] | None:
+        """Inspect existing ``filename`` via ``fstatat`` + immutable SQLite header check.
+
+        Never calls ``os.open``/``os.close`` on the database inode so in-process SQLite
+        POSIX ``fcntl`` locks are never disturbed (C1). Returns ``None`` if the file does
+        not exist.
+        """
+
         try:
-            fd = os.open(filename, flags, dir_fd=dir_fd)
+            st = os.stat(filename, dir_fd=dir_fd, follow_symlinks=False)
         except FileNotFoundError:
             return None
         except OSError as exc:
             raise WorkingStoreError("store_unavailable") from exc
 
+        if not stat.S_ISREG(st.st_mode) or st.st_size < _SQLITE_HEADER_SIZE:
+            raise WorkingStoreError("store_unavailable")
+        file_id = (st.st_dev, st.st_ino)
+        self._check_no_bad_sidecars(dir_fd, filename)
+        self._verify_header_and_journal_mode_immutable(dir_fd, filename, file_id)
+        return file_id
+
+    def _tighten_file_permissions(
+        self, dir_fd: int, filename: str, expected_id: tuple[int, int]
+    ) -> None:
+        """Tighten database file permissions to 0600 without opening/closing a raw fd."""
+
         try:
-            st = os.fstat(fd)
-            if not stat.S_ISREG(st.st_mode):
+            st = os.stat(filename, dir_fd=dir_fd, follow_symlinks=False)
+            if not stat.S_ISREG(st.st_mode) or (st.st_dev, st.st_ino) != expected_id:
                 raise WorkingStoreError("store_unavailable")
-            if st.st_size < len(_SQLITE_HEADER):
-                raise WorkingStoreError("store_unavailable")
-            header = os.pread(fd, len(_SQLITE_HEADER), 0)
-            if header != _SQLITE_HEADER:
-                raise WorkingStoreError("store_unavailable")
-            return fd, (st.st_dev, st.st_ino)
+            getuid = getattr(os, "getuid", None)
+            if stat.S_IMODE(st.st_mode) != 0o600 and (getuid is None or st.st_uid == getuid()):
+                try:
+                    os.chmod(filename, 0o600, dir_fd=dir_fd, follow_symlinks=False)
+                except NotImplementedError:
+                    self._verify_same_regular_file(dir_fd, filename, expected_id)
+                    os.chmod(filename, 0o600, dir_fd=dir_fd)
         except WorkingStoreError:
-            os.close(fd)
             raise
         except OSError as exc:
-            os.close(fd)
             raise WorkingStoreError("store_unavailable") from exc
 
     def _verify_meta_kind_ro(
@@ -462,7 +522,7 @@ class SqliteWorkingGraphStore:
         except (sqlite3.Error, OSError, WorkingStoreError) as exc:
             raise WorkingStoreError("store_unavailable") from exc
 
-    def _initialize_new_store(self, dir_fd: int, filename: str) -> tuple[int, tuple[int, int]]:
+    def _initialize_new_store(self, dir_fd: int, filename: str) -> tuple[int, int]:
         """Create a brand-new 0600 SQLite store atomically via temp file + ``os.link``."""
 
         tmp_name = f".tmp-working-{os.getpid()}-{secrets.token_hex(8)}.sqlite3"
@@ -510,20 +570,12 @@ class SqliteWorkingGraphStore:
                 except OSError:
                     pass
 
-        opened = self._open_and_check_existing_fd(dir_fd, filename, writable=True)
-        if opened is None:
+        file_id = self._stat_and_verify_existing_db(dir_fd, filename)
+        if file_id is None:
             raise WorkingStoreError("store_unavailable")
-        fd, file_id = opened
-        try:
-            self._verify_meta_kind_ro(dir_fd, filename, file_id)
-            getuid = getattr(os, "getuid", None)
-            st = os.fstat(fd)
-            if stat.S_IMODE(st.st_mode) != 0o600 and (getuid is None or st.st_uid == getuid()):
-                os.fchmod(fd, 0o600)
-        except Exception:
-            os.close(fd)
-            raise
-        return fd, file_id
+        self._verify_meta_kind_ro(dir_fd, filename, file_id)
+        self._tighten_file_permissions(dir_fd, filename, file_id)
+        return file_id
 
     # --- public API ----------------------------------------------------------
 
@@ -548,17 +600,15 @@ class SqliteWorkingGraphStore:
                 "visible_nodes": 0,
                 "removed_nodes": 0,
             }
-        file_fd: int | None = None
         try:
-            opened = self._open_and_check_existing_fd(dir_fd, self.path.name, writable=False)
-            if opened is None:
+            file_id = self._stat_and_verify_existing_db(dir_fd, self.path.name)
+            if file_id is None:
                 return {
                     "session_ref": ref,
                     "nodes": [],
                     "visible_nodes": 0,
                     "removed_nodes": 0,
                 }
-            file_fd, file_id = opened
             if self.before_connect_hook is not None:
                 self.before_connect_hook()
             self._verify_same_regular_file(dir_fd, self.path.name, file_id)
@@ -578,8 +628,6 @@ class SqliteWorkingGraphStore:
             except (sqlite3.Error, OSError) as exc:
                 raise WorkingStoreError("store_unavailable") from exc
         finally:
-            if file_fd is not None:
-                os.close(file_fd)
             os.close(dir_fd)
 
         nodes_out: list[dict[str, Any]] = []
@@ -642,12 +690,10 @@ class SqliteWorkingGraphStore:
         dir_fd = self._open_working_dir_fd(create=False)
         if dir_fd is None:
             return []
-        file_fd: int | None = None
         try:
-            opened = self._open_and_check_existing_fd(dir_fd, self.path.name, writable=False)
-            if opened is None:
+            file_id = self._stat_and_verify_existing_db(dir_fd, self.path.name)
+            if file_id is None:
                 return []
-            file_fd, file_id = opened
             if self.before_connect_hook is not None:
                 self.before_connect_hook()
             self._verify_same_regular_file(dir_fd, self.path.name, file_id)
@@ -674,8 +720,6 @@ class SqliteWorkingGraphStore:
             except (sqlite3.Error, OSError) as exc:
                 raise WorkingStoreError("store_unavailable") from exc
         finally:
-            if file_fd is not None:
-                os.close(file_fd)
             os.close(dir_fd)
 
         nodes_out: list[dict[str, Any]] = []
@@ -725,18 +769,13 @@ class SqliteWorkingGraphStore:
 
         dir_fd = self._open_working_dir_fd(create=True)
         assert dir_fd is not None
-        file_fd: int | None = None
         try:
-            opened = self._open_and_check_existing_fd(dir_fd, self.path.name, writable=True)
-            if opened is None:
-                file_fd, file_id = self._initialize_new_store(dir_fd, self.path.name)
+            file_id = self._stat_and_verify_existing_db(dir_fd, self.path.name)
+            if file_id is None:
+                file_id = self._initialize_new_store(dir_fd, self.path.name)
             else:
-                file_fd, file_id = opened
                 self._verify_meta_kind_ro(dir_fd, self.path.name, file_id)
-                getuid = getattr(os, "getuid", None)
-                st = os.fstat(file_fd)
-                if stat.S_IMODE(st.st_mode) != 0o600 and (getuid is None or st.st_uid == getuid()):
-                    os.fchmod(file_fd, 0o600)
+                self._tighten_file_permissions(dir_fd, self.path.name, file_id)
 
             self._verify_same_regular_file(dir_fd, self.path.name, file_id)
             return self._execute_update_tx(
@@ -747,8 +786,6 @@ class SqliteWorkingGraphStore:
                 op_list=op_list,
             )
         finally:
-            if file_fd is not None:
-                os.close(file_fd)
             os.close(dir_fd)
 
     def _execute_update_tx(
