@@ -11,6 +11,7 @@ import re
 import secrets
 import shutil
 import stat
+import unicodedata
 from collections.abc import Callable, Mapping, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
@@ -19,41 +20,69 @@ from typing import Any, Final
 import yaml
 
 from .config import (
+    CANONICAL_PRIVACY_CLASSES,
+    MAX_CONFIG_BYTES,
     load_config_file,
-    require_canonical_privacy,
     validate_candidate_id,
     validate_dest_subdir,
 )
 from .errors import (
-    CANDIDATE_NOT_FOUND,
     INTERNAL_ERROR,
     INVALID_CANDIDATE,
     INVALID_CONFIG,
-    INVALID_PRIVACY,
+    INVALID_LEDGER,
+    NOT_FOUND,
+    PUBLISH_CONFLICT,
+    TARGET_EXISTS,
     TARGET_MODIFIED,
+    UNSAFE_CANDIDATE,
     UNSAFE_DEST,
+    UNSAFE_VAULT,
     OcrIngestError,
 )
 from .ledger import (
+    CANDIDATE_DIR_MODE,
     CANDIDATE_FILE_MODE,
+    PUBLISH_MARKER_PREFIX,
+    PUBLISH_MARKER_SUFFIX,
     append_ledger,
     candidates_lock,
+    has_any_pending_trash,
     latest_approved_for_path,
     parse_frontmatter,
     read_ledger,
+    recover_pending_trash,
 )
 from .slug import make_slug, note_rel_path
 
 _SHA256_HEX_RE: Final[re.Pattern[str]] = re.compile(r"\A[0-9a-f]{64}\Z")
+_DRIVE_RE: Final[re.Pattern[str]] = re.compile(r"^[A-Za-z]:")
 _DIR_OPEN_FLAGS: Final[int] = (
     os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
 )
-_FILE_READ_FLAGS: Final[int] = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+_FILE_READ_FLAGS: Final[int] = (
+    os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+)
 _TEMP_CREATE_FLAGS: Final[int] = (
     os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
 )
 _DEST_DIR_MODE: Final[int] = 0o755
 _NOTE_META_DIRNAME: Final[str] = "note-meta"
+_CANDIDATE_JSON_FILENAME: Final[str] = "candidate.json"
+
+
+def _publish_marker_name(candidate_id: str) -> str:
+    return f"{PUBLISH_MARKER_PREFIX}{candidate_id}{PUBLISH_MARKER_SUFFIX}"
+
+
+def _maybe_fail_approve(stage: str) -> None:
+    """Test-only failpoint hook gated on both ``MEMFW_TESTING=1`` and stage match."""
+
+    if (
+        os.environ.get("MEMFW_TESTING") == "1"
+        and os.environ.get("MEMFW_TEST_FAIL_OCR_APPROVE") == stage
+    ):
+        raise OcrIngestError(INTERNAL_ERROR, exit_code=1)
 
 
 def _open_dir_nofollow(
@@ -62,26 +91,27 @@ def _open_dir_nofollow(
     dir_fd: int | None = None,
     error_code: str = UNSAFE_DEST,
     missing_code: str | None = None,
+    exit_code: int = 1,
 ) -> int:
     """Open an existing directory without following symlinks and verify ``S_ISDIR``."""
 
     try:
         fd = os.open(path, _DIR_OPEN_FLAGS, dir_fd=dir_fd)
     except FileNotFoundError:
-        raise OcrIngestError(missing_code or error_code, exit_code=2) from None
+        raise OcrIngestError(missing_code or error_code, exit_code=exit_code) from None
     except OSError:
-        raise OcrIngestError(error_code, exit_code=2) from None
+        raise OcrIngestError(error_code, exit_code=exit_code) from None
 
     try:
         info = os.fstat(fd)
         if not stat.S_ISDIR(info.st_mode):
-            raise OcrIngestError(error_code, exit_code=2)
+            raise OcrIngestError(error_code, exit_code=exit_code)
     except OcrIngestError:
         os.close(fd)
         raise
     except OSError:
         os.close(fd)
-        raise OcrIngestError(error_code, exit_code=2) from None
+        raise OcrIngestError(error_code, exit_code=exit_code) from None
 
     return fd
 
@@ -89,13 +119,10 @@ def _open_dir_nofollow(
 def _verify_existing_dest_prefix(
     root_fd: int,
     segments: Sequence[str],
+    *,
+    error_code: str = UNSAFE_DEST,
 ) -> int | None:
-    """Walk existing ``segments`` under ``root_fd`` using ``O_NOFOLLOW`` without creating dirs.
-
-    Returns an open fd for the final directory if every segment already exists,
-    or ``None`` as soon as a missing segment is encountered. Any symlink or
-    non-directory segment fails closed with ``UNSAFE_DEST``.
-    """
+    """Walk existing ``segments`` under ``root_fd`` using ``O_NOFOLLOW`` without creating dirs."""
 
     cur_fd = root_fd
     owns_cur = False
@@ -108,18 +135,18 @@ def _verify_existing_dest_prefix(
             except FileNotFoundError:
                 return None
             except OSError:
-                raise OcrIngestError(UNSAFE_DEST, exit_code=2) from None
+                raise OcrIngestError(error_code, exit_code=1) from None
 
             try:
                 info = os.fstat(nxt_fd)
                 if not stat.S_ISDIR(info.st_mode):
                     os.close(nxt_fd)
-                    raise OcrIngestError(UNSAFE_DEST, exit_code=2)
+                    raise OcrIngestError(error_code, exit_code=1)
             except OcrIngestError:
                 raise
             except OSError:
                 os.close(nxt_fd)
-                raise OcrIngestError(UNSAFE_DEST, exit_code=2) from None
+                raise OcrIngestError(error_code, exit_code=1) from None
 
             if owns_cur:
                 os.close(cur_fd)
@@ -134,39 +161,50 @@ def _verify_existing_dest_prefix(
             os.close(cur_fd)
 
 
-def _ensure_dir_chain_nofollow(root_fd: int, segments: Sequence[str]) -> int:
+def _ensure_dir_chain_nofollow(
+    root_fd: int,
+    segments: Sequence[str],
+    *,
+    dir_mode: int = _DEST_DIR_MODE,
+    enforce_mode_on_create: bool = False,
+    error_code: str = UNSAFE_DEST,
+) -> int:
     """Walk and create ``segments`` under ``root_fd`` using ``dir_fd`` + ``O_NOFOLLOW``."""
 
     cur_fd = root_fd
     owns_cur = False
     try:
         for seg in segments:
+            created = False
             try:
                 nxt_fd = os.open(seg, _DIR_OPEN_FLAGS, dir_fd=cur_fd)
             except FileNotFoundError:
                 try:
-                    os.mkdir(seg, _DEST_DIR_MODE, dir_fd=cur_fd)
+                    os.mkdir(seg, dir_mode, dir_fd=cur_fd)
+                    created = True
                 except FileExistsError:
                     pass
                 except OSError:
-                    raise OcrIngestError(UNSAFE_DEST, exit_code=2) from None
+                    raise OcrIngestError(error_code, exit_code=1) from None
                 try:
                     nxt_fd = os.open(seg, _DIR_OPEN_FLAGS, dir_fd=cur_fd)
                 except OSError:
-                    raise OcrIngestError(UNSAFE_DEST, exit_code=2) from None
+                    raise OcrIngestError(error_code, exit_code=1) from None
             except OSError:
-                raise OcrIngestError(UNSAFE_DEST, exit_code=2) from None
+                raise OcrIngestError(error_code, exit_code=1) from None
 
             try:
                 info = os.fstat(nxt_fd)
                 if not stat.S_ISDIR(info.st_mode):
                     os.close(nxt_fd)
-                    raise OcrIngestError(UNSAFE_DEST, exit_code=2)
+                    raise OcrIngestError(error_code, exit_code=1)
+                if created and enforce_mode_on_create:
+                    os.fchmod(nxt_fd, dir_mode)
             except OcrIngestError:
                 raise
             except OSError:
                 os.close(nxt_fd)
-                raise OcrIngestError(UNSAFE_DEST, exit_code=2) from None
+                raise OcrIngestError(error_code, exit_code=1) from None
 
             if owns_cur:
                 os.close(cur_fd)
@@ -185,88 +223,279 @@ def _read_regular_file_nofollow(
     name: str,
     *,
     dir_fd: int,
+    missing_code: str,
+    symlink_code: str,
     error_code: str,
+    max_bytes: int | None = None,
 ) -> bytes:
-    """Read all bytes from a regular file under ``dir_fd`` without following symlinks."""
+    """Read bytes from an existing regular file under ``dir_fd`` without following symlinks."""
+
+    try:
+        lst = os.lstat(name, dir_fd=dir_fd)
+    except FileNotFoundError:
+        raise OcrIngestError(missing_code, exit_code=1) from None
+    except OSError:
+        raise OcrIngestError(error_code, exit_code=1) from None
+
+    if stat.S_ISLNK(lst.st_mode) or not stat.S_ISREG(lst.st_mode):
+        raise OcrIngestError(symlink_code, exit_code=1)
 
     try:
         fd = os.open(name, _FILE_READ_FLAGS, dir_fd=dir_fd)
-    except OSError:
-        raise OcrIngestError(error_code, exit_code=2) from None
+    except FileNotFoundError:
+        raise OcrIngestError(missing_code, exit_code=1) from None
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise OcrIngestError(symlink_code, exit_code=1) from None
+        raise OcrIngestError(error_code, exit_code=1) from None
 
     try:
         info = os.fstat(fd)
         if not stat.S_ISREG(info.st_mode):
-            raise OcrIngestError(error_code, exit_code=2)
+            raise OcrIngestError(symlink_code, exit_code=1)
+        if max_bytes is not None and info.st_size > max_bytes:
+            raise OcrIngestError(error_code, exit_code=1)
         with os.fdopen(fd, "rb") as handle:
             fd = -1
+            if max_bytes is not None:
+                data = handle.read(max_bytes + 1)
+                if len(data) > max_bytes:
+                    raise OcrIngestError(error_code, exit_code=1)
+                return data
             return handle.read()
     except OcrIngestError:
         raise
     except OSError:
-        raise OcrIngestError(error_code, exit_code=2) from None
+        raise OcrIngestError(error_code, exit_code=1) from None
     finally:
         if fd >= 0:
             os.close(fd)
 
 
-def _check_existing_target(
-    dest_dir_fd: int,
-    note_filename: str,
-    expected_sha256: str | None,
-) -> None:
-    """Verify target note in ``dest_dir_fd`` is absent or an unedited earlier ingest."""
+def _read_optional_regular_file_nofollow(
+    name: str,
+    *,
+    dir_fd: int,
+    unsafe_code: str,
+    max_bytes: int | None = None,
+) -> bytes | None:
+    """Read an optional regular file under ``dir_fd``, returning ``None`` if absent.
+
+    Fails closed with ``unsafe_code`` (exit 1) if symlink, FIFO, device, or directory.
+    """
 
     try:
-        fd = os.open(note_filename, _FILE_READ_FLAGS, dir_fd=dest_dir_fd)
+        lst = os.lstat(name, dir_fd=dir_fd)
     except FileNotFoundError:
-        return
+        return None
     except OSError:
-        raise OcrIngestError(UNSAFE_DEST, exit_code=2) from None
+        raise OcrIngestError(unsafe_code, exit_code=1) from None
+
+    if stat.S_ISLNK(lst.st_mode) or not stat.S_ISREG(lst.st_mode):
+        raise OcrIngestError(unsafe_code, exit_code=1)
+
+    try:
+        fd = os.open(name, _FILE_READ_FLAGS, dir_fd=dir_fd)
+    except FileNotFoundError:
+        return None
+    except OSError:
+        raise OcrIngestError(unsafe_code, exit_code=1) from None
 
     try:
         info = os.fstat(fd)
         if not stat.S_ISREG(info.st_mode):
-            raise OcrIngestError(UNSAFE_DEST, exit_code=2)
+            raise OcrIngestError(unsafe_code, exit_code=1)
+        if max_bytes is not None and info.st_size > max_bytes:
+            raise OcrIngestError(unsafe_code, exit_code=1)
         with os.fdopen(fd, "rb") as handle:
             fd = -1
-            existing_bytes = handle.read()
+            if max_bytes is not None:
+                data = handle.read(max_bytes + 1)
+                if len(data) > max_bytes:
+                    raise OcrIngestError(unsafe_code, exit_code=1)
+                return data
+            return handle.read()
     except OcrIngestError:
         raise
     except OSError:
-        raise OcrIngestError(UNSAFE_DEST, exit_code=2) from None
+        raise OcrIngestError(unsafe_code, exit_code=1) from None
     finally:
         if fd >= 0:
             os.close(fd)
 
-    existing_sha256 = hashlib.sha256(existing_bytes).hexdigest()
-    if expected_sha256 is None or existing_sha256 != expected_sha256:
+
+def _validate_supersedes_value(raw: object) -> str:
+    """Validate and NFC-normalize a relative POSIX ``supersedes`` path from ``candidate.json``."""
+
+    if not isinstance(raw, str) or not raw or raw != raw.strip():
+        raise OcrIngestError(INVALID_CANDIDATE, exit_code=1)
+    if (
+        raw.startswith("/")
+        or "\x00" in raw
+        or "\\" in raw
+        or "//" in raw
+        or _DRIVE_RE.match(raw)
+    ):
+        raise OcrIngestError(INVALID_CANDIDATE, exit_code=1)
+    for seg in raw.split("/"):
+        if seg in ("", ".", "..") or not seg.strip():
+            raise OcrIngestError(INVALID_CANDIDATE, exit_code=1)
+        if any(unicodedata.category(ch)[0] == "C" for ch in seg):
+            raise OcrIngestError(INVALID_CANDIDATE, exit_code=1)
+    normalized = unicodedata.normalize("NFC", raw)
+    if normalized.startswith("/") or "\x00" in normalized or "\\" in normalized:
+        raise OcrIngestError(INVALID_CANDIDATE, exit_code=1)
+    return normalized
+
+
+def _read_and_validate_candidate(
+    cand_dir_fd: int,
+    cid: str,
+) -> tuple[bytes, str, str, str, str | None]:
+    """Read and validate ``note.md`` and optional ``candidate.json`` from ``cand_dir_fd``.
+
+    Returns ``(raw_note_bytes, privacy, title, source_sha256, supersedes)``.
+    """
+
+    raw_note_bytes = _read_regular_file_nofollow(
+        "note.md",
+        dir_fd=cand_dir_fd,
+        missing_code=INVALID_CANDIDATE,
+        symlink_code=UNSAFE_CANDIDATE,
+        error_code=INVALID_CANDIDATE,
+    )
+    meta, _body = parse_frontmatter(raw_note_bytes)
+
+    raw_privacy = meta.get("privacy")
+    if (
+        not isinstance(raw_privacy, str)
+        or not raw_privacy
+        or raw_privacy != raw_privacy.strip()
+        or raw_privacy not in CANONICAL_PRIVACY_CLASSES
+    ):
+        raise OcrIngestError(INVALID_CANDIDATE, exit_code=1)
+
+    raw_title = meta.get("title")
+    if (
+        not isinstance(raw_title, str)
+        or not raw_title.strip()
+        or "\x00" in raw_title
+        or "\n" in raw_title
+        or "\r" in raw_title
+    ):
+        raise OcrIngestError(INVALID_CANDIDATE, exit_code=1)
+
+    raw_source_sha = meta.get("source_sha256")
+    if not isinstance(raw_source_sha, str) or not _SHA256_HEX_RE.match(raw_source_sha.lower()):
+        raise OcrIngestError(INVALID_CANDIDATE, exit_code=1)
+    source_sha256 = raw_source_sha.lower()
+
+    supersedes: str | None = None
+    raw_json = _read_optional_regular_file_nofollow(
+        _CANDIDATE_JSON_FILENAME,
+        dir_fd=cand_dir_fd,
+        unsafe_code=UNSAFE_CANDIDATE,
+        max_bytes=MAX_CONFIG_BYTES,
+    )
+    if raw_json is not None:
+        try:
+            parsed_json = json.loads(raw_json.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            raise OcrIngestError(INVALID_CANDIDATE, exit_code=1) from None
+        if not isinstance(parsed_json, dict):
+            raise OcrIngestError(INVALID_CANDIDATE, exit_code=1)
+
+        json_id = parsed_json.get("id")
+        if json_id is not None and json_id != cid:
+            raise OcrIngestError(INVALID_CANDIDATE, exit_code=1)
+
+        json_sha = parsed_json.get("source_sha256")
+        if json_sha is not None:
+            if not isinstance(json_sha, str) or not _SHA256_HEX_RE.match(json_sha.lower()):
+                raise OcrIngestError(INVALID_CANDIDATE, exit_code=1)
+            if json_sha.lower() != source_sha256:
+                raise OcrIngestError(INVALID_CANDIDATE, exit_code=1)
+
+        raw_supersedes = parsed_json.get("supersedes")
+        if raw_supersedes is not None:
+            supersedes = _validate_supersedes_value(raw_supersedes)
+
+    return raw_note_bytes, raw_privacy, raw_title, source_sha256, supersedes
+
+
+def _extract_expected_note_sha256(prev_approved: Mapping[str, Any]) -> str:
+    raw = prev_approved.get("note_sha256")
+    if not isinstance(raw, str):
+        raw = prev_approved.get("target_sha256")
+    if isinstance(raw, str) and _SHA256_HEX_RE.match(raw.lower()):
+        return raw.lower()
+    raise OcrIngestError(INVALID_LEDGER, exit_code=1)
+
+
+def _extract_expected_source_sha256(prev_approved: Mapping[str, Any]) -> str:
+    raw = prev_approved.get("source_sha256")
+    if isinstance(raw, str) and _SHA256_HEX_RE.match(raw.lower()):
+        return raw.lower()
+    raise OcrIngestError(INVALID_LEDGER, exit_code=1)
+
+
+def _check_target_for_publish(
+    dest_dir_fd: int,
+    note_filename: str,
+    *,
+    rel: str,
+    prev_approved: Mapping[str, Any] | None,
+    source_sha256: str,
+    supersedes: str | None,
+    allow_supersede: bool,
+) -> tuple[bool, bytes | None]:
+    """Apply the O2 C1 decision order for an existing target note.
+
+    Returns ``(target_existed, old_note_bytes)``.
+    """
+
+    existing_bytes = _read_optional_regular_file_nofollow(
+        note_filename,
+        dir_fd=dest_dir_fd,
+        unsafe_code=UNSAFE_DEST,
+    )
+    if existing_bytes is None:
+        return False, None
+
+    # 1. Ledger has no approved record for this path -> cannot prove ownership
+    if prev_approved is None:
         raise OcrIngestError(TARGET_MODIFIED, exit_code=1)
 
+    # 2. Source identity check: compare both ledger & candidate source_sha256 + supersedes
+    prev_source_sha = _extract_expected_source_sha256(prev_approved)
+    same_source = prev_source_sha == source_sha256
+    supersedes_matches = supersedes is not None and supersedes == rel
 
-def _check_existing_sidecar(meta_dir_fd: int, sidecar_filename: str) -> None:
-    """Verify an existing sidecar file under ``meta_dir_fd`` is a regular file, not a symlink."""
+    if not same_source:
+        if not (supersedes_matches and allow_supersede):
+            raise OcrIngestError(
+                TARGET_EXISTS,
+                exit_code=1,
+                replaces=rel if supersedes_matches else None,
+            )
 
-    try:
-        fd = os.open(sidecar_filename, _FILE_READ_FLAGS, dir_fd=meta_dir_fd)
-    except FileNotFoundError:
-        return
-    except OSError:
-        raise OcrIngestError(UNSAFE_DEST, exit_code=2) from None
+    # 3. Human-edit check: existing target SHA-256 must match latest approved note_sha256
+    expected_note_sha = _extract_expected_note_sha256(prev_approved)
+    actual_note_sha = hashlib.sha256(existing_bytes).hexdigest()
+    if actual_note_sha != expected_note_sha:
+        raise OcrIngestError(TARGET_MODIFIED, exit_code=1)
 
-    try:
-        info = os.fstat(fd)
-        if not stat.S_ISREG(info.st_mode):
-            raise OcrIngestError(UNSAFE_DEST, exit_code=2)
-    except OcrIngestError:
-        raise
-    except OSError:
-        raise OcrIngestError(UNSAFE_DEST, exit_code=2) from None
-    finally:
-        os.close(fd)
+    # 4. Same source (or human-authorized supersede) and unmodified -> safe to replace
+    return True, existing_bytes
 
 
-def _stage_temp_file(dir_fd: int, prefix: str, payload: bytes) -> str:
+def _stage_temp_file(
+    dir_fd: int,
+    prefix: str,
+    payload: bytes,
+    *,
+    error_code: str = UNSAFE_DEST,
+) -> str:
     """Create a ``0600`` temp file under ``dir_fd``, write ``payload``, and ``fsync``."""
 
     for _ in range(8):
@@ -276,7 +505,7 @@ def _stage_temp_file(dir_fd: int, prefix: str, payload: bytes) -> str:
         except FileExistsError:
             continue
         except OSError:
-            raise OcrIngestError(UNSAFE_DEST, exit_code=2) from None
+            raise OcrIngestError(error_code, exit_code=1) from None
 
         try:
             os.fchmod(fd, CANDIDATE_FILE_MODE)
@@ -285,7 +514,7 @@ def _stage_temp_file(dir_fd: int, prefix: str, payload: bytes) -> str:
             while written < len(payload):
                 count = os.write(fd, view[written:])
                 if count <= 0:
-                    raise OcrIngestError(UNSAFE_DEST, exit_code=2)
+                    raise OcrIngestError(error_code, exit_code=1)
                 written += count
             os.fsync(fd)
         except OcrIngestError:
@@ -301,22 +530,106 @@ def _stage_temp_file(dir_fd: int, prefix: str, payload: bytes) -> str:
                 os.unlink(name, dir_fd=dir_fd)
             except OSError:
                 pass
-            raise OcrIngestError(UNSAFE_DEST, exit_code=2) from None
+            raise OcrIngestError(error_code, exit_code=1) from None
         else:
             os.close(fd)
             return name
 
-    raise OcrIngestError(UNSAFE_DEST, exit_code=2)
+    raise OcrIngestError(error_code, exit_code=1)
 
 
-def _fsync_dir(dir_fd: int) -> None:
+def _fsync_dir(dir_fd: int, *, error_code: str = UNSAFE_DEST) -> None:
     """Fsync a directory fd, tolerating ``EINVAL`` on filesystems that disallow dir fsync."""
 
     try:
         os.fsync(dir_fd)
     except OSError as exc:
         if exc.errno != errno.EINVAL:
-            raise OcrIngestError(UNSAFE_DEST, exit_code=2) from None
+            raise OcrIngestError(error_code, exit_code=1) from None
+
+
+def _restore_file_atomically(dir_fd: int, filename: str, payload: bytes) -> None:
+    """Best-effort atomic restoration of ``filename`` inside ``dir_fd`` during rollback."""
+
+    tmp_name: str | None = None
+    try:
+        tmp_name = _stage_temp_file(dir_fd, ".tmp-restore-", payload, error_code=INTERNAL_ERROR)
+        os.replace(tmp_name, filename, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+        tmp_name = None
+        try:
+            os.fsync(dir_fd)
+        except OSError:
+            pass
+    except OcrIngestError:
+        pass
+    except OSError:
+        pass
+    finally:
+        if tmp_name is not None:
+            try:
+                os.unlink(tmp_name, dir_fd=dir_fd)
+            except OSError:
+                pass
+
+
+def _write_publish_marker(candidates_dir_fd: int, cid: str, data: Mapping[str, Any]) -> None:
+    payload = (json.dumps(dict(data), ensure_ascii=False, separators=(",", ":")) + "\n").encode(
+        "utf-8"
+    )
+    marker_name = _publish_marker_name(cid)
+    tmp_name = _stage_temp_file(
+        candidates_dir_fd,
+        ".tmp-publish-",
+        payload,
+        error_code=INTERNAL_ERROR,
+    )
+    try:
+        os.replace(
+            tmp_name,
+            marker_name,
+            src_dir_fd=candidates_dir_fd,
+            dst_dir_fd=candidates_dir_fd,
+        )
+        _fsync_dir(candidates_dir_fd, error_code=INTERNAL_ERROR)
+    except OSError:
+        try:
+            os.unlink(tmp_name, dir_fd=candidates_dir_fd)
+        except OSError:
+            pass
+        raise OcrIngestError(INTERNAL_ERROR, exit_code=1) from None
+
+
+def _read_publish_marker(candidates_dir_fd: int, cid: str) -> dict[str, Any] | None:
+    marker_name = _publish_marker_name(cid)
+    raw = _read_optional_regular_file_nofollow(
+        marker_name,
+        dir_fd=candidates_dir_fd,
+        unsafe_code=PUBLISH_CONFLICT,
+        max_bytes=MAX_CONFIG_BYTES,
+    )
+    if raw is None:
+        return None
+    try:
+        parsed = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        raise OcrIngestError(PUBLISH_CONFLICT, exit_code=1) from None
+    if not isinstance(parsed, dict):
+        raise OcrIngestError(PUBLISH_CONFLICT, exit_code=1)
+    return parsed
+
+
+def _unlink_publish_marker(candidates_dir_fd: int, cid: str) -> None:
+    marker_name = _publish_marker_name(cid)
+    try:
+        os.unlink(marker_name, dir_fd=candidates_dir_fd)
+    except FileNotFoundError:
+        return
+    except OSError:
+        return
+    try:
+        os.fsync(candidates_dir_fd)
+    except OSError:
+        pass
 
 
 def _verify_dir_chain_identity(
@@ -324,29 +637,33 @@ def _verify_dir_chain_identity(
     segments: Sequence[str],
     expected_root_fd: int,
     expected_leaf_fd: int,
+    *,
+    error_code: str = UNSAFE_DEST,
 ) -> None:
     """Re-walk ``root_path/segments`` with ``O_NOFOLLOW`` and confirm inode identity."""
 
-    fresh_root_fd = _open_dir_nofollow(root_path, error_code=UNSAFE_DEST)
+    fresh_root_fd = _open_dir_nofollow(root_path, error_code=error_code, exit_code=1)
     fresh_leaf_fd: int | None = None
     try:
         old_root_st = os.fstat(expected_root_fd)
         new_root_st = os.fstat(fresh_root_fd)
         if (old_root_st.st_dev, old_root_st.st_ino) != (new_root_st.st_dev, new_root_st.st_ino):
-            raise OcrIngestError(UNSAFE_DEST, exit_code=2)
+            raise OcrIngestError(error_code, exit_code=1)
 
-        fresh_leaf_fd = _verify_existing_dest_prefix(fresh_root_fd, segments)
+        fresh_leaf_fd = _verify_existing_dest_prefix(
+            fresh_root_fd, segments, error_code=error_code
+        )
         if fresh_leaf_fd is None:
-            raise OcrIngestError(UNSAFE_DEST, exit_code=2)
+            raise OcrIngestError(error_code, exit_code=1)
 
         old_leaf_st = os.fstat(expected_leaf_fd)
         new_leaf_st = os.fstat(fresh_leaf_fd)
         if (old_leaf_st.st_dev, old_leaf_st.st_ino) != (new_leaf_st.st_dev, new_leaf_st.st_ino):
-            raise OcrIngestError(UNSAFE_DEST, exit_code=2)
+            raise OcrIngestError(error_code, exit_code=1)
     except OcrIngestError:
         raise
     except OSError:
-        raise OcrIngestError(UNSAFE_DEST, exit_code=2) from None
+        raise OcrIngestError(error_code, exit_code=1) from None
     finally:
         if fresh_leaf_fd is not None:
             os.close(fresh_leaf_fd)
@@ -370,54 +687,70 @@ def _render_sidecar(rel_path: str, privacy: str) -> bytes:
     return f"---\n{dumped}---\n".encode()
 
 
-def _extract_expected_note_sha256(prev_approved: Mapping[str, Any] | None) -> str | None:
-    if prev_approved is None:
-        return None
-    raw = prev_approved.get("note_sha256")
-    if not isinstance(raw, str):
-        raw = prev_approved.get("target_sha256")
-    if isinstance(raw, str) and _SHA256_HEX_RE.match(raw.lower()):
-        return raw.lower()
-    return None
-
-
-def _read_and_validate_candidate(
-    cand_dir_fd: int,
-) -> tuple[bytes, str, str, str]:
-    """Read ``note.md`` from ``cand_dir_fd`` and validate frontmatter fields.
-
-    Returns ``(raw_note_bytes, privacy, title, source_sha256)``.
-    """
-
-    raw_note_bytes = _read_regular_file_nofollow(
-        "note.md",
-        dir_fd=cand_dir_fd,
-        error_code=INVALID_CANDIDATE,
-    )
-    meta, _body = parse_frontmatter(raw_note_bytes)
-
-    if "privacy" not in meta:
-        raise OcrIngestError(INVALID_PRIVACY, exit_code=2)
-    privacy = require_canonical_privacy(meta["privacy"])
-
-    raw_title = meta.get("title")
-    if not isinstance(raw_title, str) or not raw_title.strip():
-        raise OcrIngestError(INVALID_CANDIDATE, exit_code=2)
-
-    raw_source_sha = meta.get("source_sha256")
-    if not isinstance(raw_source_sha, str) or not _SHA256_HEX_RE.match(raw_source_sha):
-        raise OcrIngestError(INVALID_CANDIDATE, exit_code=2)
-
-    return raw_note_bytes, privacy, raw_title, raw_source_sha
-
-
-def _validate_path_arg(value: object, *, error_code: str) -> Path:
+def _validate_path_arg(value: object, *, error_code: str, exit_code: int) -> Path:
     if not isinstance(value, Path):
-        raise OcrIngestError(error_code, exit_code=2)
+        raise OcrIngestError(error_code, exit_code=exit_code)
     raw = str(value)
     if not raw or "\x00" in raw:
-        raise OcrIngestError(error_code, exit_code=2)
+        raise OcrIngestError(error_code, exit_code=exit_code)
     return value
+
+
+def _marker_exists_readonly(candidates_path: Path, cid: str) -> bool:
+    try:
+        os.lstat(candidates_path / _publish_marker_name(cid))
+        return True
+    except OSError:
+        return False
+
+
+def _remove_candidate_dir(
+    candidates_path: Path,
+    cid: str,
+    expected_stat: os.stat_result | None,
+) -> None:
+    cand_path = candidates_path / cid
+    try:
+        live_cand_st = os.lstat(cand_path)
+    except FileNotFoundError:
+        return
+    except OSError:
+        raise OcrIngestError(INTERNAL_ERROR, exit_code=1) from None
+
+    if stat.S_ISLNK(live_cand_st.st_mode) or not stat.S_ISDIR(live_cand_st.st_mode):
+        raise OcrIngestError(UNSAFE_CANDIDATE, exit_code=1)
+    if expected_stat is not None and (live_cand_st.st_dev, live_cand_st.st_ino) != (
+        expected_stat.st_dev,
+        expected_stat.st_ino,
+    ):
+        raise OcrIngestError(UNSAFE_CANDIDATE, exit_code=1)
+
+    try:
+        shutil.rmtree(cand_path)
+    except OSError:
+        raise OcrIngestError(INTERNAL_ERROR, exit_code=1) from None
+
+
+def _build_approve_result(
+    *,
+    cid: str,
+    rel: str,
+    sidecar_filename: str,
+    note_sha256: str,
+    privacy: str,
+    replaces: str | None,
+) -> dict[str, Any]:
+    result: dict[str, Any] = {
+        "status": "approved",
+        "id": cid,
+        "path": rel,
+        "sidecar": f"{_NOTE_META_DIRNAME}/{sidecar_filename}",
+        "note_sha256": note_sha256,
+        "privacy": privacy,
+    }
+    if replaces is not None:
+        result["replaces"] = replaces
+    return result
 
 
 def approve_candidate(
@@ -427,46 +760,126 @@ def approve_candidate(
     notes_root: Path,
     vault: Path,
     dest: str | None,
+    allow_supersede: bool = False,
     before_replace_hook: Callable[[], None] | None = None,
 ) -> dict[str, Any]:
     """Approve one pending candidate into ``notes_root/<dest>`` and ``vault/note-meta``.
 
-    Fail-closed on all path, privacy, candidate, and human-edit checks; writes
-    nothing outside ``candidates_dir`` on error.
+    Fail-closed on all path, privacy, candidate, source-identity, and human-edit checks;
+    uses ``ledger.jsonl`` ``approved`` record as the single commit point and leaves
+    the entire workspace byte-identical on any pre-commit refusal.
     """
 
     cid = validate_candidate_id(candidate_id)
     dest_segments = validate_dest_subdir(dest)
-    candidates_path = _validate_path_arg(candidates_dir, error_code=INVALID_CONFIG)
-    notes_root_path = _validate_path_arg(notes_root, error_code=UNSAFE_DEST)
-    vault_path = _validate_path_arg(vault, error_code=UNSAFE_DEST)
+    candidates_path = _validate_path_arg(candidates_dir, error_code=INVALID_CONFIG, exit_code=2)
+    notes_root_path = _validate_path_arg(notes_root, error_code=UNSAFE_DEST, exit_code=1)
+    vault_path = _validate_path_arg(vault, error_code=UNSAFE_VAULT, exit_code=1)
 
-    notes_root_fd = _open_dir_nofollow(notes_root_path, error_code=UNSAFE_DEST)
+    notes_root_fd = _open_dir_nofollow(notes_root_path, error_code=UNSAFE_DEST, exit_code=1)
     vault_fd = -1
     try:
-        preflight_dest_fd = _verify_existing_dest_prefix(notes_root_fd, dest_segments)
+        preflight_dest_fd = _verify_existing_dest_prefix(
+            notes_root_fd, dest_segments, error_code=UNSAFE_DEST
+        )
         if preflight_dest_fd is not None:
             os.close(preflight_dest_fd)
 
-        vault_fd = _open_dir_nofollow(vault_path, error_code=UNSAFE_DEST)
-        preflight_meta_fd = _verify_existing_dest_prefix(vault_fd, (_NOTE_META_DIRNAME,))
+        vault_fd = _open_dir_nofollow(vault_path, error_code=UNSAFE_VAULT, exit_code=1)
+        preflight_meta_fd = _verify_existing_dest_prefix(
+            vault_fd, (_NOTE_META_DIRNAME,), error_code=UNSAFE_VAULT
+        )
         if preflight_meta_fd is not None:
             os.close(preflight_meta_fd)
 
+        # Pre-lock read-only validation: never create .ledger.lock or touch files on error.
         try:
             cand_root_st = os.lstat(candidates_path)
         except FileNotFoundError:
-            raise OcrIngestError(CANDIDATE_NOT_FOUND, exit_code=2) from None
+            raise OcrIngestError(NOT_FOUND, exit_code=1) from None
         except OSError:
             raise OcrIngestError(INVALID_CONFIG, exit_code=2) from None
         if stat.S_ISLNK(cand_root_st.st_mode) or not stat.S_ISDIR(cand_root_st.st_mode):
             raise OcrIngestError(INVALID_CONFIG, exit_code=2)
 
+        cand_path_pre = candidates_path / cid
+        has_marker_pre = _marker_exists_readonly(candidates_path, cid)
+        has_pending_trash_pre = has_any_pending_trash(candidates_path)
+
+        try:
+            cand_st_pre = os.lstat(cand_path_pre)
+        except FileNotFoundError:
+            cand_st_pre = None
+        except OSError:
+            raise OcrIngestError(UNSAFE_CANDIDATE, exit_code=1) from None
+
+        if cand_st_pre is not None:
+            if stat.S_ISLNK(cand_st_pre.st_mode) or not stat.S_ISDIR(cand_st_pre.st_mode):
+                raise OcrIngestError(UNSAFE_CANDIDATE, exit_code=1)
+        elif not has_marker_pre and not has_pending_trash_pre:
+            raise OcrIngestError(NOT_FOUND, exit_code=1)
+
+        # Read-only preflight check when no recovery is pending so refusals never touch lock.
+        if cand_st_pre is not None and not has_marker_pre and not has_pending_trash_pre:
+            pre_cand_fd = _open_dir_nofollow(
+                cand_path_pre,
+                error_code=UNSAFE_CANDIDATE,
+                missing_code=NOT_FOUND,
+                exit_code=1,
+            )
+            try:
+                pre_note, _pre_priv, pre_title, pre_src_sha, pre_supersedes = (
+                    _read_and_validate_candidate(pre_cand_fd, cid)
+                )
+            finally:
+                os.close(pre_cand_fd)
+            del pre_note
+            pre_slug = make_slug(pre_title, cid)
+            pre_note_name = f"{pre_slug}.md"
+            pre_rel = note_rel_path(dest_segments, pre_slug)
+            pre_rel_sha = hashlib.sha256(pre_rel.encode("utf-8")).hexdigest()
+            pre_sidecar_name = f"{pre_rel_sha}.md"
+            pre_ledger = read_ledger(candidates_path)
+            pre_prev = latest_approved_for_path(pre_ledger, pre_rel)
+
+            pre_dest_fd = _verify_existing_dest_prefix(
+                notes_root_fd, dest_segments, error_code=UNSAFE_DEST
+            )
+            if pre_dest_fd is not None:
+                try:
+                    _check_target_for_publish(
+                        pre_dest_fd,
+                        pre_note_name,
+                        rel=pre_rel,
+                        prev_approved=pre_prev,
+                        source_sha256=pre_src_sha,
+                        supersedes=pre_supersedes,
+                        allow_supersede=allow_supersede,
+                    )
+                finally:
+                    os.close(pre_dest_fd)
+
+            pre_meta_fd = _verify_existing_dest_prefix(
+                vault_fd, (_NOTE_META_DIRNAME,), error_code=UNSAFE_VAULT
+            )
+            if pre_meta_fd is not None:
+                try:
+                    _read_optional_regular_file_nofollow(
+                        pre_sidecar_name,
+                        dir_fd=pre_meta_fd,
+                        unsafe_code=UNSAFE_VAULT,
+                    )
+                finally:
+                    os.close(pre_meta_fd)
+
         with candidates_lock(candidates_path):
+            recover_pending_trash(candidates_path)
+
             candidates_dir_fd = _open_dir_nofollow(
                 candidates_path,
                 error_code=INVALID_CONFIG,
-                missing_code=CANDIDATE_NOT_FOUND,
+                missing_code=NOT_FOUND,
+                exit_code=1,
             )
             cand_dir_fd = -1
             dest_dir_fd = -1
@@ -474,19 +887,140 @@ def approve_candidate(
             tmp_note_name: str | None = None
             tmp_meta_name: str | None = None
             try:
-                cand_dir_fd = _open_dir_nofollow(
-                    cid,
-                    dir_fd=candidates_dir_fd,
-                    error_code=INVALID_CANDIDATE,
-                    missing_code=CANDIDATE_NOT_FOUND,
-                )
-                try:
-                    cand_dir_stat = os.fstat(cand_dir_fd)
-                except OSError:
-                    raise OcrIngestError(INVALID_CANDIDATE, exit_code=2) from None
+                marker = _read_publish_marker(candidates_dir_fd, cid)
 
-                raw_note_bytes, privacy, title, source_sha256 = _read_and_validate_candidate(
-                    cand_dir_fd
+                # Validate candidate directory (must exist unless marker recovery after removal)
+                cand_dir_stat: os.stat_result | None = None
+                try:
+                    raw_cand_st = os.lstat(cid, dir_fd=candidates_dir_fd)
+                except FileNotFoundError:
+                    raw_cand_st = None
+                except OSError:
+                    raise OcrIngestError(UNSAFE_CANDIDATE, exit_code=1) from None
+
+                if raw_cand_st is not None:
+                    if stat.S_ISLNK(raw_cand_st.st_mode) or not stat.S_ISDIR(raw_cand_st.st_mode):
+                        raise OcrIngestError(UNSAFE_CANDIDATE, exit_code=1)
+                    cand_dir_fd = _open_dir_nofollow(
+                        cid,
+                        dir_fd=candidates_dir_fd,
+                        error_code=UNSAFE_CANDIDATE,
+                        missing_code=NOT_FOUND,
+                        exit_code=1,
+                    )
+                    try:
+                        cand_dir_stat = os.fstat(cand_dir_fd)
+                    except OSError:
+                        raise OcrIngestError(UNSAFE_CANDIDATE, exit_code=1) from None
+                elif marker is None:
+                    raise OcrIngestError(NOT_FOUND, exit_code=1)
+
+                # Recovery path when an interrupted publish marker exists
+                if marker is not None:
+                    if cand_dir_fd < 0:
+                        raise OcrIngestError(PUBLISH_CONFLICT, exit_code=1)
+
+                    raw_note_bytes, privacy, title, source_sha256, supersedes = (
+                        _read_and_validate_candidate(cand_dir_fd, cid)
+                    )
+                    slug = make_slug(title, cid)
+                    note_filename = f"{slug}.md"
+                    rel = note_rel_path(dest_segments, slug)
+                    rel_sha256 = hashlib.sha256(rel.encode("utf-8")).hexdigest()
+                    sidecar_filename = f"{rel_sha256}.md"
+                    note_sha256 = hashlib.sha256(raw_note_bytes).hexdigest()
+                    sidecar_bytes = _render_sidecar(rel, privacy)
+                    sidecar_sha256 = hashlib.sha256(sidecar_bytes).hexdigest()
+
+                    if (
+                        marker.get("id") != cid
+                        or marker.get("path") != rel
+                        or marker.get("note_sha256") != note_sha256
+                        or marker.get("sidecar_sha256") != sidecar_sha256
+                        or marker.get("source_sha256") != source_sha256
+                    ):
+                        raise OcrIngestError(PUBLISH_CONFLICT, exit_code=1)
+
+                    rec_dest_fd = _verify_existing_dest_prefix(
+                        notes_root_fd, dest_segments, error_code=UNSAFE_DEST
+                    )
+                    rec_meta_fd = _verify_existing_dest_prefix(
+                        vault_fd, (_NOTE_META_DIRNAME,), error_code=UNSAFE_VAULT
+                    )
+                    try:
+                        if rec_dest_fd is None or rec_meta_fd is None:
+                            raise OcrIngestError(PUBLISH_CONFLICT, exit_code=1)
+                        disk_note = _read_optional_regular_file_nofollow(
+                            note_filename,
+                            dir_fd=rec_dest_fd,
+                            unsafe_code=UNSAFE_DEST,
+                        )
+                        disk_sidecar = _read_optional_regular_file_nofollow(
+                            sidecar_filename,
+                            dir_fd=rec_meta_fd,
+                            unsafe_code=UNSAFE_VAULT,
+                        )
+                    finally:
+                        if rec_meta_fd is not None:
+                            os.close(rec_meta_fd)
+                        if rec_dest_fd is not None:
+                            os.close(rec_dest_fd)
+
+                    if disk_note is None or disk_sidecar is None:
+                        raise OcrIngestError(PUBLISH_CONFLICT, exit_code=1)
+                    if hashlib.sha256(disk_note).hexdigest() != note_sha256:
+                        raise OcrIngestError(PUBLISH_CONFLICT, exit_code=1)
+                    if hashlib.sha256(disk_sidecar).hexdigest() != sidecar_sha256:
+                        raise OcrIngestError(PUBLISH_CONFLICT, exit_code=1)
+
+                    ledger = read_ledger(candidates_path)
+                    count_before = marker.get("ledger_count_before")
+                    if isinstance(count_before, bool) or not isinstance(count_before, int):
+                        count_before = 0
+                    already_committed = any(
+                        rec.get("event") == "approved"
+                        and rec.get("id") == cid
+                        and rec.get("path") == rel
+                        and rec.get("note_sha256") == note_sha256
+                        and rec.get("source_sha256") == source_sha256
+                        for rec in ledger[max(0, count_before) :]
+                    )
+
+                    if not already_committed:
+                        _maybe_fail_approve("before_ledger")
+                        utc_iso = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+                        append_ledger(
+                            candidates_path,
+                            {
+                                "event": "approved",
+                                "id": cid,
+                                "source_sha256": source_sha256,
+                                "path": rel,
+                                "note_sha256": note_sha256,
+                                "at": utc_iso,
+                            },
+                        )
+                        _maybe_fail_approve("after_ledger")
+
+                    _remove_candidate_dir(candidates_path, cid, cand_dir_stat)
+                    _unlink_publish_marker(candidates_dir_fd, cid)
+
+                    marker_replaces = marker.get("replaces")
+                    replaces_out = (
+                        marker_replaces if isinstance(marker_replaces, str) else None
+                    )
+                    return _build_approve_result(
+                        cid=cid,
+                        rel=rel,
+                        sidecar_filename=sidecar_filename,
+                        note_sha256=note_sha256,
+                        privacy=privacy,
+                        replaces=replaces_out,
+                    )
+
+                # Normal publish path
+                raw_note_bytes, privacy, title, source_sha256, supersedes = (
+                    _read_and_validate_candidate(cand_dir_fd, cid)
                 )
 
                 slug = make_slug(title, cid)
@@ -495,57 +1029,125 @@ def approve_candidate(
                 rel_sha256 = hashlib.sha256(rel.encode("utf-8")).hexdigest()
                 sidecar_filename = f"{rel_sha256}.md"
                 note_sha256 = hashlib.sha256(raw_note_bytes).hexdigest()
+                sidecar_bytes = _render_sidecar(rel, privacy)
+                sidecar_sha256 = hashlib.sha256(sidecar_bytes).hexdigest()
 
                 ledger = read_ledger(candidates_path)
                 prev_approved = latest_approved_for_path(ledger, rel)
-                expected_sha256 = _extract_expected_note_sha256(prev_approved)
 
                 target_existed_before = False
-                existing_dest_fd = _verify_existing_dest_prefix(notes_root_fd, dest_segments)
+                old_note_bytes: bytes | None = None
+                existing_dest_fd = _verify_existing_dest_prefix(
+                    notes_root_fd, dest_segments, error_code=UNSAFE_DEST
+                )
                 if existing_dest_fd is not None:
                     try:
-                        _check_existing_target(existing_dest_fd, note_filename, expected_sha256)
-                        try:
-                            os.lstat(note_filename, dir_fd=existing_dest_fd)
-                            target_existed_before = True
-                        except OSError:
-                            target_existed_before = False
+                        target_existed_before, old_note_bytes = _check_target_for_publish(
+                            existing_dest_fd,
+                            note_filename,
+                            rel=rel,
+                            prev_approved=prev_approved,
+                            source_sha256=source_sha256,
+                            supersedes=supersedes,
+                            allow_supersede=allow_supersede,
+                        )
                     finally:
                         os.close(existing_dest_fd)
 
-                existing_meta_fd = _verify_existing_dest_prefix(vault_fd, (_NOTE_META_DIRNAME,))
+                old_sidecar_bytes: bytes | None = None
+                existing_meta_fd = _verify_existing_dest_prefix(
+                    vault_fd, (_NOTE_META_DIRNAME,), error_code=UNSAFE_VAULT
+                )
                 if existing_meta_fd is not None:
                     try:
-                        _check_existing_sidecar(existing_meta_fd, sidecar_filename)
+                        old_sidecar_bytes = _read_optional_regular_file_nofollow(
+                            sidecar_filename,
+                            dir_fd=existing_meta_fd,
+                            unsafe_code=UNSAFE_VAULT,
+                        )
                     finally:
                         os.close(existing_meta_fd)
 
-                dest_dir_fd = _ensure_dir_chain_nofollow(notes_root_fd, dest_segments)
-                meta_dir_fd = _ensure_dir_chain_nofollow(vault_fd, (_NOTE_META_DIRNAME,))
+                dest_dir_fd = _ensure_dir_chain_nofollow(
+                    notes_root_fd,
+                    dest_segments,
+                    dir_mode=_DEST_DIR_MODE,
+                    enforce_mode_on_create=False,
+                    error_code=UNSAFE_DEST,
+                )
+                meta_dir_fd = _ensure_dir_chain_nofollow(
+                    vault_fd,
+                    (_NOTE_META_DIRNAME,),
+                    dir_mode=CANDIDATE_DIR_MODE,
+                    enforce_mode_on_create=True,
+                    error_code=UNSAFE_VAULT,
+                )
 
-                sidecar_bytes = _render_sidecar(rel, privacy)
-                tmp_note_name = _stage_temp_file(dest_dir_fd, ".tmp-note-", raw_note_bytes)
-                tmp_meta_name = _stage_temp_file(meta_dir_fd, ".tmp-meta-", sidecar_bytes)
+                tmp_note_name = _stage_temp_file(
+                    dest_dir_fd, ".tmp-note-", raw_note_bytes, error_code=UNSAFE_DEST
+                )
+                tmp_meta_name = _stage_temp_file(
+                    meta_dir_fd, ".tmp-meta-", sidecar_bytes, error_code=UNSAFE_VAULT
+                )
 
                 if before_replace_hook is not None:
                     before_replace_hook()
+
                 _verify_dir_chain_identity(
                     notes_root_path,
                     dest_segments,
                     notes_root_fd,
                     dest_dir_fd,
+                    error_code=UNSAFE_DEST,
                 )
                 _verify_dir_chain_identity(
                     vault_path,
                     (_NOTE_META_DIRNAME,),
                     vault_fd,
                     meta_dir_fd,
+                    error_code=UNSAFE_VAULT,
                 )
-                _check_existing_target(dest_dir_fd, note_filename, expected_sha256)
-                _check_existing_sidecar(meta_dir_fd, sidecar_filename)
+                target_existed_now, current_old_note_bytes = _check_target_for_publish(
+                    dest_dir_fd,
+                    note_filename,
+                    rel=rel,
+                    prev_approved=prev_approved,
+                    source_sha256=source_sha256,
+                    supersedes=supersedes,
+                    allow_supersede=allow_supersede,
+                )
+                if target_existed_now:
+                    target_existed_before = True
+                    old_note_bytes = current_old_note_bytes
+                old_sidecar_bytes = _read_optional_regular_file_nofollow(
+                    sidecar_filename,
+                    dir_fd=meta_dir_fd,
+                    unsafe_code=UNSAFE_VAULT,
+                )
+
+                replaces_rel = rel if (target_existed_before and supersedes == rel) else None
+
+                _write_publish_marker(
+                    candidates_dir_fd,
+                    cid,
+                    {
+                        "id": cid,
+                        "path": rel,
+                        "note_sha256": note_sha256,
+                        "sidecar_sha256": sidecar_sha256,
+                        "source_sha256": source_sha256,
+                        "target_existed_before": target_existed_before,
+                        "replaces": replaces_rel,
+                        "ledger_count_before": len(ledger),
+                    },
+                )
 
                 note_installed = False
+                meta_installed = False
+                ledger_committed = False
                 try:
+                    _maybe_fail_approve("before_note_rename")
+
                     os.replace(
                         tmp_note_name,
                         note_filename,
@@ -554,7 +1156,9 @@ def approve_candidate(
                     )
                     tmp_note_name = None
                     note_installed = True
-                    _fsync_dir(dest_dir_fd)
+                    _fsync_dir(dest_dir_fd, error_code=UNSAFE_DEST)
+
+                    _maybe_fail_approve("after_note_rename")
 
                     os.replace(
                         tmp_meta_name,
@@ -563,56 +1167,71 @@ def approve_candidate(
                         dst_dir_fd=meta_dir_fd,
                     )
                     tmp_meta_name = None
-                    _fsync_dir(meta_dir_fd)
-                except OcrIngestError:
-                    if note_installed and not target_existed_before:
-                        try:
-                            os.unlink(note_filename, dir_fd=dest_dir_fd)
-                        except OSError:
-                            pass
+                    meta_installed = True
+                    _fsync_dir(meta_dir_fd, error_code=UNSAFE_VAULT)
+
+                    _maybe_fail_approve("before_ledger")
+
+                    utc_iso = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+                    append_ledger(
+                        candidates_path,
+                        {
+                            "event": "approved",
+                            "id": cid,
+                            "source_sha256": source_sha256,
+                            "path": rel,
+                            "note_sha256": note_sha256,
+                            "at": utc_iso,
+                        },
+                    )
+                    ledger_committed = True
+
+                    _maybe_fail_approve("after_ledger")
+
+                    _remove_candidate_dir(candidates_path, cid, cand_dir_stat)
+                    _unlink_publish_marker(candidates_dir_fd, cid)
+                except BaseException as exc:
+                    if not ledger_committed:
+                        if target_existed_before:
+                            if note_installed and old_note_bytes is not None:
+                                _restore_file_atomically(dest_dir_fd, note_filename, old_note_bytes)
+                            if meta_installed:
+                                if old_sidecar_bytes is not None:
+                                    _restore_file_atomically(
+                                        meta_dir_fd, sidecar_filename, old_sidecar_bytes
+                                    )
+                                else:
+                                    try:
+                                        os.unlink(sidecar_filename, dir_fd=meta_dir_fd)
+                                        os.fsync(meta_dir_fd)
+                                    except OSError:
+                                        pass
+                            _unlink_publish_marker(candidates_dir_fd, cid)
+                        elif not (note_installed and meta_installed):
+                            if note_installed:
+                                try:
+                                    os.unlink(note_filename, dir_fd=dest_dir_fd)
+                                    os.fsync(dest_dir_fd)
+                                except OSError:
+                                    pass
+                            _unlink_publish_marker(candidates_dir_fd, cid)
+                        # else: new target with both note & sidecar installed and failure at/before
+                        # ledger commit -> keep note, sidecar, and .publish-<cid>.json intact for
+                        # list warning and retry recovery.
+                    if isinstance(exc, OcrIngestError):
+                        raise
+                    if isinstance(exc, OSError):
+                        raise OcrIngestError(UNSAFE_DEST, exit_code=1) from None
                     raise
-                except OSError:
-                    if note_installed and not target_existed_before:
-                        try:
-                            os.unlink(note_filename, dir_fd=dest_dir_fd)
-                        except OSError:
-                            pass
-                    raise OcrIngestError(UNSAFE_DEST, exit_code=2) from None
 
-                utc_iso = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
-                append_ledger(
-                    candidates_path,
-                    {
-                        "event": "approved",
-                        "id": cid,
-                        "source_sha256": source_sha256,
-                        "path": rel,
-                        "note_sha256": note_sha256,
-                        "at": utc_iso,
-                    },
+                return _build_approve_result(
+                    cid=cid,
+                    rel=rel,
+                    sidecar_filename=sidecar_filename,
+                    note_sha256=note_sha256,
+                    privacy=privacy,
+                    replaces=replaces_rel,
                 )
-
-                cand_path = candidates_path / cid
-                try:
-                    live_cand_st = os.lstat(cand_path)
-                    if (
-                        not stat.S_ISLNK(live_cand_st.st_mode)
-                        and stat.S_ISDIR(live_cand_st.st_mode)
-                        and (live_cand_st.st_dev, live_cand_st.st_ino)
-                        == (cand_dir_stat.st_dev, cand_dir_stat.st_ino)
-                    ):
-                        shutil.rmtree(cand_path)
-                except OSError:
-                    raise OcrIngestError(INTERNAL_ERROR, exit_code=1) from None
-
-                return {
-                    "status": "approved",
-                    "id": cid,
-                    "path": rel,
-                    "sidecar": f"{_NOTE_META_DIRNAME}/{sidecar_filename}",
-                    "note_sha256": note_sha256,
-                    "privacy": privacy,
-                }
             finally:
                 if tmp_note_name is not None and dest_dir_fd >= 0:
                     try:
@@ -678,6 +1297,7 @@ def run_cli(ns: argparse.Namespace) -> int:
     dest = getattr(ns, "dest", None)
     if dest is None:
         dest = config_data.get("dest")
+    allow_supersede = bool(getattr(ns, "allow_supersede", False))
 
     result = approve_candidate(
         getattr(ns, "candidate_id", ""),
@@ -685,6 +1305,7 @@ def run_cli(ns: argparse.Namespace) -> int:
         notes_root=notes_root,
         vault=vault,
         dest=dest,
+        allow_supersede=allow_supersede,
     )
     print(json.dumps(result, ensure_ascii=False))
     return 0

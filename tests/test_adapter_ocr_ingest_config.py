@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import ast
 import fcntl
-import json
 import math
 import os
 import stat
@@ -216,7 +215,7 @@ def test_validate_candidate_id() -> None:
     ):
         with pytest.raises(OcrIngestError) as exc_info:
             validate_candidate_id(bad)
-        assert exc_info.value.code == "invalid_candidate_id"
+        assert exc_info.value.code == "invalid_id"
         assert exc_info.value.exit_code == 2
 
 
@@ -266,7 +265,7 @@ def test_validate_dest_subdir_invalid(bad_dest: object) -> None:
     with pytest.raises(OcrIngestError) as exc_info:
         validate_dest_subdir(bad_dest)
     assert exc_info.value.code == "unsafe_dest"
-    assert exc_info.value.exit_code == 2
+    assert exc_info.value.exit_code == 1
 
 
 def test_ingest_config_validation_and_yaml_loading(tmp_path: Path) -> None:
@@ -556,7 +555,7 @@ def test_parse_frontmatter_strict() -> None:
         with pytest.raises(OcrIngestError) as exc_info:
             parse_frontmatter(bad_raw)
         assert exc_info.value.code == "invalid_candidate"
-        assert exc_info.value.exit_code == 2
+        assert exc_info.value.exit_code == 1
 
 
 def test_cli_server_command_six_invocation_shapes(tmp_path: Path) -> None:
@@ -722,9 +721,9 @@ def test_cli_server_command_six_invocation_shapes(tmp_path: Path) -> None:
         assert exc_info.value.exit_code == 2
 
 
-def test_cli_error_json_format(capsys: pytest.CaptureFixture[str]) -> None:
+def test_cli_error_plain_text_format(capsys: pytest.CaptureFixture[str]) -> None:
     rc_bad = main(["add", "doc.pdf", "--candidates-dir", "/tmp/c", "--server-command"])
     captured_bad = capsys.readouterr()
     assert rc_bad == 2
     assert captured_bad.out == ""
-    assert json.loads(captured_bad.err) == {"reason": "invalid_config"}
+    assert captured_bad.err == "error: invalid_config\n"

@@ -509,7 +509,8 @@ def test_end_to_end_cli_lifecycle_with_loopback_fake(
     assert cli_main(["reject", cid, "--candidates-dir", str(cdir)]) == 0
     rejected = json.loads(capsys.readouterr().out)
     assert rejected["status"] == "rejected"
-    assert (cdir / "_trash" / rejected["trash_dir"] / "note.md").is_file()
+    assert rejected["trash_dir"].startswith("_trash/")
+    assert (cdir / rejected["trash_dir"] / "note.md").is_file()
 
     # 4. re-add after reject succeeds
     assert (
@@ -633,7 +634,7 @@ def test_review_hardening_i1_to_i5_and_m1_to_m6(
     rc_boom = ocr_cli.main(["list", "--candidates-dir", str(cdir)])
     captured_boom = capsys.readouterr()
     assert rc_boom == 1
-    assert json.loads(captured_boom.err) == {"reason": "internal_error"}
+    assert captured_boom.err == "error: internal_error\n"
     assert "/secret/physical/path/leak" not in captured_boom.err
     monkeypatch.undo()
     monkeypatch.setenv(
@@ -642,9 +643,9 @@ def test_review_hardening_i1_to_i5_and_m1_to_m6(
     )
 
     # I4: empty/whitespace path args rejected (never coerced to Path("."))
-    for bad_argv, expected_reason in (
-        (["add", "doc.pdf", "--candidates-dir", ""], "invalid_config"),
-        (["list", "--candidates-dir", "   "], "invalid_config"),
+    for bad_argv, expected_reason, expected_rc in (
+        (["add", "doc.pdf", "--candidates-dir", ""], "invalid_config", 2),
+        (["list", "--candidates-dir", "   "], "invalid_config", 2),
         (
             [
                 "approve",
@@ -659,6 +660,7 @@ def test_review_hardening_i1_to_i5_and_m1_to_m6(
                 "sub",
             ],
             "unsafe_dest",
+            1,
         ),
         (
             [
@@ -673,13 +675,14 @@ def test_review_hardening_i1_to_i5_and_m1_to_m6(
                 "--dest",
                 "sub",
             ],
-            "unsafe_dest",
+            "unsafe_vault",
+            1,
         ),
     ):
         rc_empty = ocr_cli.main(bad_argv)
         err_empty = capsys.readouterr().err
-        assert rc_empty == 2
-        assert json.loads(err_empty) == {"reason": expected_reason}
+        assert rc_empty == expected_rc
+        assert err_empty == f"error: {expected_reason}\n"
 
     # I5: fake.py --mode file-output works with ocr_image (uses TMPDIR fallback)
     img = tmp_path / "scan.png"

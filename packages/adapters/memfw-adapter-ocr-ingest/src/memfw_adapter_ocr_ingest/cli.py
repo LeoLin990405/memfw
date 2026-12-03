@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import argparse
 import importlib
-import json
 import shlex
 import sys
 from collections.abc import Callable, Sequence
@@ -13,7 +12,15 @@ from typing import Final
 
 from memfw_mcp_stdio import McpStdioError
 
-from .errors import INTERNAL_ERROR, INVALID_CONFIG, NOT_IMPLEMENTED, UNSAFE_DEST, OcrIngestError
+from .errors import (
+    INTERNAL_ERROR,
+    INVALID_CONFIG,
+    NOT_IMPLEMENTED,
+    REASON_EXIT_CODES,
+    UNSAFE_DEST,
+    UNSAFE_VAULT,
+    OcrIngestError,
+)
 
 KNOWN_ADD_OPTIONS: Final[frozenset[str]] = frozenset(
     {
@@ -113,9 +120,11 @@ def extract_server_command(tokens: Sequence[str]) -> tuple[list[str], tuple[str,
 
 
 def _non_empty_path(error_code: str) -> Callable[[str], Path]:
+    exit_code = REASON_EXIT_CODES.get(error_code, 2)
+
     def _parse(raw: str) -> Path:
         if not raw or not raw.strip() or "\x00" in raw:
-            raise OcrIngestError(error_code, exit_code=2)
+            raise OcrIngestError(error_code, exit_code=exit_code)
         return Path(raw)
 
     return _parse
@@ -166,8 +175,14 @@ def build_parser() -> argparse.ArgumentParser:
         "--candidates-dir", type=_non_empty_path(INVALID_CONFIG), default=None
     )
     approve_parser.add_argument("--notes-root", type=_non_empty_path(UNSAFE_DEST), default=None)
-    approve_parser.add_argument("--vault", type=_non_empty_path(UNSAFE_DEST), default=None)
+    approve_parser.add_argument("--vault", type=_non_empty_path(UNSAFE_VAULT), default=None)
     approve_parser.add_argument("--dest", default=None, help="relative destination subdirectory")
+    approve_parser.add_argument(
+        "--allow-supersede",
+        action="store_true",
+        default=False,
+        help="allow replacing an existing note from a different source when supersedes matches",
+    )
     approve_parser.add_argument("--config", type=_non_empty_path(INVALID_CONFIG), default=None)
     approve_parser.add_argument("--json", dest="as_json", action="store_true", default=False)
 
@@ -227,17 +242,23 @@ def main(argv: Sequence[str] | None = None) -> int:
         ns = parse_args(argv)
         return _dispatch(ns)
     except OcrIngestError as exc:
-        print(json.dumps({"reason": exc.code}), file=sys.stderr)
+        print(exc.format_stderr_line(), file=sys.stderr)
         return exc.exit_code
     except McpStdioError as exc:
-        print(json.dumps({"reason": exc.code}), file=sys.stderr)
+        wrapped = OcrIngestError(
+            exc.code,
+            exit_code=1,
+            tool=getattr(exc, "tool", None),
+            rpc_code=getattr(exc, "rpc_code", None),
+        )
+        print(wrapped.format_stderr_line(), file=sys.stderr)
         return 1
     except SystemExit as exc:
         if isinstance(exc.code, int):
             return exc.code
         return 1
     except Exception:
-        print(json.dumps({"reason": INTERNAL_ERROR}), file=sys.stderr)
+        print(f"error: {INTERNAL_ERROR}", file=sys.stderr)
         return 1
 
 

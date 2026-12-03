@@ -15,8 +15,8 @@ from typing import Any, Final, Literal
 import yaml
 
 from .errors import (
-    INVALID_CANDIDATE_ID,
     INVALID_CONFIG,
+    INVALID_ID,
     INVALID_PRIVACY,
     UNSAFE_DEST,
     UNSUPPORTED_TYPE,
@@ -67,7 +67,7 @@ def validate_candidate_id(candidate_id: object) -> str:
     """Validate that ``candidate_id`` is a 16-character lowercase hex string."""
 
     if not isinstance(candidate_id, str) or not _CANDIDATE_ID_RE.match(candidate_id):
-        raise OcrIngestError(INVALID_CANDIDATE_ID, exit_code=2)
+        raise OcrIngestError(INVALID_ID, exit_code=2)
     return candidate_id
 
 
@@ -75,24 +75,24 @@ def validate_dest_subdir(dest: object) -> tuple[str, ...]:
     """Syntactically validate ``--dest`` relative subdirectory and return NFC segments."""
 
     if not isinstance(dest, str):
-        raise OcrIngestError(UNSAFE_DEST, exit_code=2)
+        raise OcrIngestError(UNSAFE_DEST, exit_code=1)
     if not dest or dest != dest.strip():
-        raise OcrIngestError(UNSAFE_DEST, exit_code=2)
+        raise OcrIngestError(UNSAFE_DEST, exit_code=1)
     if "\x00" in dest or "\\" in dest or dest.startswith("/") or _DRIVE_RE.match(dest):
-        raise OcrIngestError(UNSAFE_DEST, exit_code=2)
+        raise OcrIngestError(UNSAFE_DEST, exit_code=1)
     if "//" in dest:
-        raise OcrIngestError(UNSAFE_DEST, exit_code=2)
+        raise OcrIngestError(UNSAFE_DEST, exit_code=1)
 
     cleaned = dest[:-1] if dest.endswith("/") else dest
     if not cleaned:
-        raise OcrIngestError(UNSAFE_DEST, exit_code=2)
+        raise OcrIngestError(UNSAFE_DEST, exit_code=1)
 
     segments: list[str] = []
     for raw_seg in cleaned.split("/"):
         if raw_seg in ("", ".", "..") or not raw_seg.strip():
-            raise OcrIngestError(UNSAFE_DEST, exit_code=2)
+            raise OcrIngestError(UNSAFE_DEST, exit_code=1)
         if any(unicodedata.category(ch)[0] == "C" for ch in raw_seg):
-            raise OcrIngestError(UNSAFE_DEST, exit_code=2)
+            raise OcrIngestError(UNSAFE_DEST, exit_code=1)
         normalized = unicodedata.normalize("NFC", raw_seg)
         if (
             normalized in ("", ".", "..")
@@ -101,7 +101,7 @@ def validate_dest_subdir(dest: object) -> tuple[str, ...]:
             or "\\" in normalized
             or "\x00" in normalized
         ):
-            raise OcrIngestError(UNSAFE_DEST, exit_code=2)
+            raise OcrIngestError(UNSAFE_DEST, exit_code=1)
         segments.append(normalized)
     return tuple(segments)
 

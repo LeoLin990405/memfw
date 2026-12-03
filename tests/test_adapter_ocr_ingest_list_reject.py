@@ -275,7 +275,7 @@ def test_list_fail_closed_on_symlink_or_non_dir_and_config_loading(
     rc = main(["list", "--candidates-dir", str(link_dir), "--json"])
     captured = capsys.readouterr()
     assert rc == 2
-    assert json.loads(captured.err) == {"reason": "invalid_config"}
+    assert captured.err == "error: invalid_config\n"
 
     file_as_dir = tmp_path / "not_a_dir"
     file_as_dir.write_text("x", encoding="utf-8")
@@ -288,7 +288,7 @@ def test_list_fail_closed_on_symlink_or_non_dir_and_config_loading(
     rc_missing = main(["list", "--json"])
     captured_missing = capsys.readouterr()
     assert rc_missing == 2
-    assert json.loads(captured_missing.err) == {"reason": "invalid_config"}
+    assert captured_missing.err == "error: invalid_config\n"
 
     # Config file resolution works
     _write_candidate(real_dir, "2222222222222222", title="Via Config")
@@ -299,7 +299,7 @@ def test_list_fail_closed_on_symlink_or_non_dir_and_config_loading(
     assert rc_cfg == 0
     assert [item["id"] for item in json.loads(captured_cfg.out)] == ["2222222222222222"]
 
-    # Symlinked candidate.json inside a candidate dir fails closed
+    # Symlinked candidate.json inside a candidate dir fails closed (exit 1)
     tampered = real_dir / "3333333333333333"
     tampered.mkdir()
     target_json = tmp_path / "outside.json"
@@ -308,7 +308,7 @@ def test_list_fail_closed_on_symlink_or_non_dir_and_config_loading(
     with pytest.raises(OcrIngestError) as exc_tampered:
         list_candidates(real_dir)
     assert exc_tampered.value.code == "invalid_candidate"
-    assert exc_tampered.value.exit_code == 2
+    assert exc_tampered.value.exit_code == 1
 
 
 def test_reject_moves_intact_to_trash_updates_ledger_and_allows_readd(
@@ -334,9 +334,9 @@ def test_reject_moves_intact_to_trash_updates_ledger_and_allows_readd(
     payload = json.loads(captured.out)
     assert payload["status"] == "rejected"
     assert payload["id"] == cid
-    trash_dir_name = payload["trash_dir"]
-    assert re.fullmatch(rf"{cid}-\d{{8}}T\d{{6}}Z", trash_dir_name)
-    assert not trash_dir_name.startswith("/")
+    trash_dir_rel = payload["trash_dir"]
+    assert re.fullmatch(rf"_trash/{cid}-\d{{8}}T\d{{6}}Z", trash_dir_rel)
+    assert not trash_dir_rel.startswith("/")
     assert str(tmp_path) not in captured.out
 
     # Original candidate dir is gone from pending list
@@ -346,7 +346,7 @@ def test_reject_moves_intact_to_trash_updates_ledger_and_allows_readd(
     # _trash exists with 0700 mode and candidate files are preserved byte-for-byte
     trash_root = cdir / TRASH_DIRNAME
     assert stat.S_IMODE(os.lstat(trash_root).st_mode) == CANDIDATE_DIR_MODE
-    trashed = trash_root / trash_dir_name
+    trashed = cdir / trash_dir_rel
     assert trashed.is_dir()
     assert (trashed / "candidate.json").read_bytes() == orig_json
     assert (trashed / "note.md").read_bytes() == orig_note
@@ -360,7 +360,7 @@ def test_reject_moves_intact_to_trash_updates_ledger_and_allows_readd(
     assert rec["event"] == "rejected"
     assert rec["id"] == cid
     assert rec["source_sha256"] == source_sha
-    assert rec["trash_dir"] == trash_dir_name
+    assert rec["trash_dir"] == trash_dir_rel
     assert not str(rec["trash_dir"]).startswith("/")
     assert re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z", rec["at"])
 
@@ -382,7 +382,8 @@ def test_reject_falls_back_to_note_frontmatter_for_source_sha256(tmp_path: Path)
 
     result = reject_candidate(cdir, cid)
     assert result["status"] == "rejected"
-    assert (cdir / TRASH_DIRNAME / result["trash_dir"] / "note.md").read_bytes() == orig_note
+    assert result["trash_dir"].startswith("_trash/")
+    assert (cdir / result["trash_dir"] / "note.md").read_bytes() == orig_note
 
     records = read_ledger(cdir)
     assert len(records) == 1
@@ -414,38 +415,41 @@ def test_reject_error_cases_and_symlink_protection(
     cdir = tmp_path / "candidates"
     cdir.mkdir()
 
-    # Missing candidate -> candidate_not_found (exit 2)
+    # Missing candidate -> not_found (exit 1), no lock file created
     rc_missing = main(["reject", "0123456789abcdef", "--candidates-dir", str(cdir)])
     captured_missing = capsys.readouterr()
-    assert rc_missing == 2
-    assert json.loads(captured_missing.err) == {"reason": "candidate_not_found"}
+    assert rc_missing == 1
+    assert captured_missing.err == "error: not_found\n"
+    assert not (cdir / LOCK_FILENAME).exists()
 
-    # Missing candidates_dir -> candidate_not_found (exit 2), does not create dir
+    # Missing candidates_dir -> not_found (exit 1), does not create dir
     nonexistent_dir = tmp_path / "never_created"
     with pytest.raises(OcrIngestError) as exc_nonexistent:
         reject_candidate(nonexistent_dir, "0123456789abcdef")
-    assert exc_nonexistent.value.code == "candidate_not_found"
-    assert exc_nonexistent.value.exit_code == 2
+    assert exc_nonexistent.value.code == "not_found"
+    assert exc_nonexistent.value.exit_code == 1
     assert not nonexistent_dir.exists()
 
-    # Invalid candidate id -> invalid_candidate_id (exit 2)
-    for bad_id in ("../escape", "0123", "0123456789ABCDEF", "a/b", ""):
+    # Invalid candidate id -> invalid_id (exit 2), no lock file created
+    for bad_id in ("../escape", "0123", "0123456789ABCDEF", "a/b", "", "_trash", ".."):
         rc_bad = main(["reject", bad_id, "--candidates-dir", str(cdir)])
         captured_bad = capsys.readouterr()
         assert rc_bad == 2
-        assert json.loads(captured_bad.err) == {"reason": "invalid_candidate_id"}
+        assert captured_bad.err == "error: invalid_id\n"
+    assert not (cdir / LOCK_FILENAME).exists()
 
-    # Symlinked candidate dir -> invalid_candidate (exit 2)
+    # Symlinked candidate dir -> unsafe_candidate (exit 1), no lock file created
     external = tmp_path / "external_cand"
     external.mkdir()
     os.symlink(external, cdir / "4444444444444444")
     with pytest.raises(OcrIngestError) as exc_sym_cand:
         reject_candidate(cdir, "4444444444444444")
-    assert exc_sym_cand.value.code == "invalid_candidate"
-    assert exc_sym_cand.value.exit_code == 2
+    assert exc_sym_cand.value.code == "unsafe_candidate"
+    assert exc_sym_cand.value.exit_code == 1
     assert external.is_dir()
+    assert not (cdir / LOCK_FILENAME).exists()
 
-    # Symlinked _trash -> fails closed (invalid_config, exit 2), candidate untouched
+    # Symlinked _trash -> fails closed (invalid_config, exit 2), candidate untouched, no lock
     cid = "5555555555555555"
     orig_json, orig_note = _write_candidate(cdir, cid, title="Protected Candidate")
     outside_trash = tmp_path / "outside_trash"
@@ -459,6 +463,7 @@ def test_reject_error_cases_and_symlink_protection(
     assert (cdir / cid / "candidate.json").read_bytes() == orig_json
     assert (cdir / cid / "note.md").read_bytes() == orig_note
     assert list(outside_trash.iterdir()) == []
+    assert not (cdir / LOCK_FILENAME).exists()
 
 
 def test_reject_rapid_collision_suffixes_without_overwriting(
@@ -489,20 +494,19 @@ def test_reject_rapid_collision_suffixes_without_overwriting(
 
     _, note_1 = _write_candidate(cdir, cid, title="First Copy", body_text="BODY_ONE")
     res_1 = reject_candidate(cdir, cid)
-    assert res_1["trash_dir"] == f"{cid}-20261203T061500Z"
+    assert res_1["trash_dir"] == f"_trash/{cid}-20261203T061500Z"
 
     _, note_2 = _write_candidate(cdir, cid, title="Second Copy", body_text="BODY_TWO")
     res_2 = reject_candidate(cdir, cid)
-    assert res_2["trash_dir"] == f"{cid}-20261203T061500Z-1"
+    assert res_2["trash_dir"] == f"_trash/{cid}-20261203T061500Z-2"
 
     _, note_3 = _write_candidate(cdir, cid, title="Third Copy", body_text="BODY_THREE")
     res_3 = reject_candidate(cdir, cid)
-    assert res_3["trash_dir"] == f"{cid}-20261203T061500Z-2"
+    assert res_3["trash_dir"] == f"_trash/{cid}-20261203T061500Z-3"
 
-    trash_root = cdir / TRASH_DIRNAME
-    assert (trash_root / res_1["trash_dir"] / "note.md").read_bytes() == note_1
-    assert (trash_root / res_2["trash_dir"] / "note.md").read_bytes() == note_2
-    assert (trash_root / res_3["trash_dir"] / "note.md").read_bytes() == note_3
+    assert (cdir / res_1["trash_dir"] / "note.md").read_bytes() == note_1
+    assert (cdir / res_2["trash_dir"] / "note.md").read_bytes() == note_2
+    assert (cdir / res_3["trash_dir"] / "note.md").read_bytes() == note_3
 
     records = read_ledger(cdir)
     assert len(records) == 3
@@ -511,3 +515,91 @@ def test_reject_rapid_collision_suffixes_without_overwriting(
         res_2["trash_dir"],
         res_3["trash_dir"],
     ]
+
+
+def test_reject_two_phase_commit_point_recovery_and_testing_gate(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cdir = tmp_path / "candidates"
+    cid_a = "aaaa1111bbbb2222"
+    cid_b = "cccc3333dddd4444"
+    cid_c = "eeee5555ffff6666"
+    _, note_a = _write_candidate(cdir, cid_a, title="Note A", source_sha256="1" * 64)
+    _, note_b = _write_candidate(cdir, cid_b, title="Note B", source_sha256="2" * 64)
+    _, note_c = _write_candidate(cdir, cid_c, title="Note C", source_sha256="3" * 64)
+
+    # Without MEMFW_TESTING=1, failpoint env var MUST be ignored.
+    monkeypatch.delenv("MEMFW_TESTING", raising=False)
+    monkeypatch.setenv("MEMFW_TEST_FAIL_OCR_REJECT", "before_ledger")
+    rc_ignored = main(["reject", cid_c, "--candidates-dir", str(cdir)])
+    assert rc_ignored == 0
+    res_c = json.loads(capsys.readouterr().out)
+    assert (cdir / res_c["trash_dir"] / "note.md").read_bytes() == note_c
+
+    # Reject A fails after_ledger (ledger committed, pending dir not renamed yet).
+    monkeypatch.setenv("MEMFW_TESTING", "1")
+    monkeypatch.setenv("MEMFW_TEST_FAIL_OCR_REJECT", "after_ledger")
+    rc_a = main(["reject", cid_a, "--candidates-dir", str(cdir)])
+    captured_a = capsys.readouterr()
+    assert rc_a == 1
+    assert captured_a.out == ""
+    assert captured_a.err == "error: internal_error\n"
+    assert not (cdir / cid_a).exists()
+    pending_a = [p.name for p in (cdir / TRASH_DIRNAME).iterdir() if p.name.startswith(".pending-")]
+    assert len(pending_a) == 1 and cid_a in pending_a[0]
+
+    # Reject B fails before_ledger (moved to pending dir, no ledger record).
+    monkeypatch.setenv("MEMFW_TEST_FAIL_OCR_REJECT", "before_ledger")
+    rc_b = main(["reject", cid_b, "--candidates-dir", str(cdir)])
+    captured_b = capsys.readouterr()
+    assert rc_b == 1
+    assert captured_b.out == ""
+    assert captured_b.err == "error: internal_error\n"
+    assert not (cdir / cid_b).exists()
+
+    # Clear failpoint; running reject on a fourth candidate D (or re-running reject) recovers all!
+    cid_d = "1111222233334444"
+    _, note_d = _write_candidate(cdir, cid_d, title="Note D", source_sha256="4" * 64)
+    monkeypatch.delenv("MEMFW_TEST_FAIL_OCR_REJECT", raising=False)
+    rc_recover = main(["reject", cid_d, "--candidates-dir", str(cdir)])
+    captured_recover = capsys.readouterr()
+    assert rc_recover == 0
+    assert captured_recover.err == ""
+    recovered_d = json.loads(captured_recover.out)
+    assert recovered_d["id"] == cid_d
+    assert (cdir / recovered_d["trash_dir"] / "note.md").read_bytes() == note_d
+
+    # No .pending-* left in _trash
+    leftover = [p.name for p in (cdir / TRASH_DIRNAME).iterdir() if p.name.startswith(".pending-")]
+    assert leftover == []
+
+    # A is finalized in _trash matching its ledger record
+    records = read_ledger(cdir)
+    rec_a = [r for r in records if r.get("id") == cid_a and r.get("event") == "rejected"]
+    assert len(rec_a) == 1
+    assert (cdir / rec_a[0]["trash_dir"] / "note.md").read_bytes() == note_a
+
+    # B is back in <candidates-dir>/<cid_b> byte-identical, with no rejected ledger entry
+    assert (cdir / cid_b / "note.md").read_bytes() == note_b
+    assert not any(r.get("id") == cid_b and r.get("event") == "rejected" for r in records)
+
+    # list --json lists B normally
+    rc_list = main(["list", "--candidates-dir", str(cdir), "--json"])
+    assert rc_list == 0
+    listed = json.loads(capsys.readouterr().out)
+    assert [item["id"] for item in listed] == [cid_b]
+
+
+def test_list_invalid_candidate_privacy_exits_1(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    cdir = tmp_path / "candidates"
+    _write_candidate(cdir, "1234567890abcdef", title="Bad Priv", privacy="secret")
+    rc = main(["list", "--candidates-dir", str(cdir), "--json"])
+    captured = capsys.readouterr()
+    assert rc == 1
+    assert captured.out == ""
+    assert captured.err == "error: invalid_candidate\n"

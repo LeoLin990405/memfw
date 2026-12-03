@@ -599,7 +599,7 @@ def test_add_unsupported_extension_exits_2_without_calling_server(
     assert rc == 2
     captured = capsys.readouterr()
     assert captured.out == ""
-    assert json.loads(captured.err) == {"reason": "unsupported_type"}
+    assert captured.err == "error: unsupported_type\n"
     assert not log_file.exists()
     assert not candidates.exists()
 
@@ -678,8 +678,9 @@ def test_add_failure_modes_leave_no_candidate_and_leak_no_secrets_or_body(
     assert rc != 0
     captured = capsys.readouterr()
     assert captured.out == ""
-    err_obj = json.loads(captured.err)
-    assert isinstance(err_obj.get("reason"), str) and err_obj["reason"]
+    err_lines = captured.err.splitlines()
+    assert len(err_lines) == 1
+    assert err_lines[0].startswith("error: ")
     assert secret_marker not in captured.out
     assert secret_marker not in captured.err
     assert body_marker not in captured.out
@@ -735,7 +736,7 @@ def test_add_rejects_output_file_escape_and_leaves_no_candidate(
     assert rc == 1
     captured = capsys.readouterr()
     assert captured.out == ""
-    assert json.loads(captured.err) == {"reason": "mcp_bad_result"}
+    assert captured.err == "error: mcp_bad_result\n"
     assert "SYNTH_OUTSIDE_CONTENT_7731" not in captured.err
     expected_id = _sha256_of(source)[:16]
     assert not (candidates / expected_id).exists()
@@ -950,7 +951,7 @@ def test_add_config_file_merge_and_input_validation_guards(
     # Reject rooted --title before calling server.
     rc_bad_title = main(["add", str(source), "--config", str(cfg_path), "--title", "/etc/passwd"])
     assert rc_bad_title == 2
-    assert json.loads(capsys.readouterr().err) == {"reason": "invalid_config"}
+    assert capsys.readouterr().err == "error: invalid_config\n"
     assert not log_file.exists()
 
     # Reject missing file before calling server.
@@ -958,7 +959,7 @@ def test_add_config_file_merge_and_input_validation_guards(
         ["add", str(tmp_path / "missing.pdf"), "--config", str(cfg_path)]
     )
     assert rc_missing == 2
-    assert json.loads(capsys.readouterr().err) == {"reason": "file_not_found"}
+    assert capsys.readouterr().err == "error: file_not_found\n"
     assert not log_file.exists()
 
     # Valid run via --config with CLI override for --privacy.

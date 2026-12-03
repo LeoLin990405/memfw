@@ -13,23 +13,41 @@ from typing import Any, Final
 
 from .config import MAX_CONFIG_BYTES, load_config_file, validate_candidate_id
 from .errors import (
-    CANDIDATE_NOT_FOUND,
+    INTERNAL_ERROR,
     INVALID_CANDIDATE,
     INVALID_CONFIG,
+    NOT_FOUND,
+    UNSAFE_CANDIDATE,
     OcrIngestError,
 )
 from .ledger import (
     CANDIDATE_DIR_MODE,
+    PENDING_TRASH_PREFIX,
+    TRASH_DIRNAME,
     append_ledger,
     candidates_lock,
+    has_any_pending_trash,
     parse_frontmatter,
+    recover_pending_trash,
 )
 
 CANDIDATE_JSON_FILENAME: Final[str] = "candidate.json"
 NOTE_FILENAME: Final[str] = "note.md"
-TRASH_DIRNAME: Final[str] = "_trash"
 MAX_METADATA_BYTES: Final[int] = MAX_CONFIG_BYTES
 _MAX_TRASH_SUFFIX_ATTEMPTS: Final[int] = 10000
+_FILE_READ_FLAGS: Final[int] = (
+    os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+)
+
+
+def _maybe_fail_reject(stage: str) -> None:
+    """Test-only failpoint hook gated on both ``MEMFW_TESTING=1`` and stage match."""
+
+    if (
+        os.environ.get("MEMFW_TESTING") == "1"
+        and os.environ.get("MEMFW_TEST_FAIL_OCR_REJECT") == stage
+    ):
+        raise OcrIngestError(INTERNAL_ERROR, exit_code=1)
 
 
 def _resolve_candidates_dir(ns: argparse.Namespace) -> Path:
@@ -62,60 +80,84 @@ def _resolve_candidates_dir(ns: argparse.Namespace) -> Path:
 def _read_regular_file_at(dir_fd: int, filename: str, max_bytes: int) -> bytes | None:
     """Open ``filename`` relative to ``dir_fd`` with ``O_NOFOLLOW`` and bounded read."""
 
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
     try:
-        fd = os.open(filename, flags, dir_fd=dir_fd)
+        lst = os.lstat(filename, dir_fd=dir_fd)
     except FileNotFoundError:
         return None
     except OSError:
-        raise OcrIngestError(INVALID_CANDIDATE, exit_code=2) from None
+        raise OcrIngestError(INVALID_CANDIDATE, exit_code=1) from None
+
+    if stat.S_ISLNK(lst.st_mode) or not stat.S_ISREG(lst.st_mode):
+        raise OcrIngestError(UNSAFE_CANDIDATE, exit_code=1)
+
+    try:
+        fd = os.open(filename, _FILE_READ_FLAGS, dir_fd=dir_fd)
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise OcrIngestError(UNSAFE_CANDIDATE, exit_code=1) from None
+        raise OcrIngestError(INVALID_CANDIDATE, exit_code=1) from None
 
     try:
         info = os.fstat(fd)
-        if not stat.S_ISREG(info.st_mode) or info.st_size > max_bytes:
-            raise OcrIngestError(INVALID_CANDIDATE, exit_code=2)
+        if not stat.S_ISREG(info.st_mode):
+            raise OcrIngestError(UNSAFE_CANDIDATE, exit_code=1)
+        if info.st_size > max_bytes:
+            raise OcrIngestError(INVALID_CANDIDATE, exit_code=1)
         with os.fdopen(fd, "rb") as handle:
             fd = -1
             raw = handle.read(max_bytes + 1)
     except OcrIngestError:
         raise
     except OSError:
-        raise OcrIngestError(INVALID_CANDIDATE, exit_code=2) from None
+        raise OcrIngestError(INVALID_CANDIDATE, exit_code=1) from None
     finally:
         if fd >= 0:
             os.close(fd)
 
     if len(raw) > max_bytes:
-        raise OcrIngestError(INVALID_CANDIDATE, exit_code=2)
+        raise OcrIngestError(INVALID_CANDIDATE, exit_code=1)
     return raw
 
 
 def _read_frontmatter_bytes_at(dir_fd: int, filename: str, max_bytes: int) -> bytes | None:
     """Read only the leading YAML frontmatter block from ``filename`` (``O_NOFOLLOW``)."""
 
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
     try:
-        fd = os.open(filename, flags, dir_fd=dir_fd)
+        lst = os.lstat(filename, dir_fd=dir_fd)
     except FileNotFoundError:
         return None
     except OSError:
-        raise OcrIngestError(INVALID_CANDIDATE, exit_code=2) from None
+        raise OcrIngestError(INVALID_CANDIDATE, exit_code=1) from None
+
+    if stat.S_ISLNK(lst.st_mode) or not stat.S_ISREG(lst.st_mode):
+        raise OcrIngestError(UNSAFE_CANDIDATE, exit_code=1)
+
+    try:
+        fd = os.open(filename, _FILE_READ_FLAGS, dir_fd=dir_fd)
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise OcrIngestError(UNSAFE_CANDIDATE, exit_code=1) from None
+        raise OcrIngestError(INVALID_CANDIDATE, exit_code=1) from None
 
     chunks: list[bytes] = []
     total = 0
     try:
         info = os.fstat(fd)
         if not stat.S_ISREG(info.st_mode):
-            raise OcrIngestError(INVALID_CANDIDATE, exit_code=2)
+            raise OcrIngestError(UNSAFE_CANDIDATE, exit_code=1)
         with os.fdopen(fd, "rb") as handle:
             fd = -1
             first = handle.readline(max_bytes + 1)
             if not first:
-                raise OcrIngestError(INVALID_CANDIDATE, exit_code=2)
+                raise OcrIngestError(INVALID_CANDIDATE, exit_code=1)
             chunks.append(first)
             total += len(first)
             if total > max_bytes:
-                raise OcrIngestError(INVALID_CANDIDATE, exit_code=2)
+                raise OcrIngestError(INVALID_CANDIDATE, exit_code=1)
             while True:
                 line = handle.readline(max_bytes - total + 1)
                 if not line:
@@ -123,14 +165,14 @@ def _read_frontmatter_bytes_at(dir_fd: int, filename: str, max_bytes: int) -> by
                 chunks.append(line)
                 total += len(line)
                 if total > max_bytes:
-                    raise OcrIngestError(INVALID_CANDIDATE, exit_code=2)
+                    raise OcrIngestError(INVALID_CANDIDATE, exit_code=1)
                 stripped = line.rstrip(b"\r\n")
                 if stripped == b"---":
                     break
     except OcrIngestError:
         raise
     except OSError:
-        raise OcrIngestError(INVALID_CANDIDATE, exit_code=2) from None
+        raise OcrIngestError(INVALID_CANDIDATE, exit_code=1) from None
     finally:
         if fd >= 0:
             os.close(fd)
@@ -159,7 +201,21 @@ def _extract_source_sha256(cand_dir_fd: int) -> str:
         if isinstance(sha, str) and sha.strip():
             return sha.strip()
 
-    raise OcrIngestError(INVALID_CANDIDATE, exit_code=2)
+    raise OcrIngestError(INVALID_CANDIDATE, exit_code=1)
+
+
+def _fsync_dir(path: Path) -> None:
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError:
+        return
+    try:
+        os.fsync(fd)
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
 
 
 def _ensure_trash_dir(candidates_dir: Path) -> Path:
@@ -202,30 +258,58 @@ def _ensure_trash_dir(candidates_dir: Path) -> Path:
     return trash_root
 
 
-def _move_to_trash(candidate_dir: Path, trash_root: Path, base_name: str) -> str:
-    """Atomically rename ``candidate_dir`` into ``trash_root`` without overwriting."""
+def _pick_trash_name(trash_root: Path, base_name: str) -> str:
+    """Choose a non-colliding trash directory name: ``base``, ``base-2``, ``base-3``, ..."""
 
-    for suffix in range(_MAX_TRASH_SUFFIX_ATTEMPTS):
-        trash_name = base_name if suffix == 0 else f"{base_name}-{suffix}"
-        dest_path = trash_root / trash_name
-        try:
-            os.lstat(dest_path)
-        except FileNotFoundError:
-            try:
-                os.rename(candidate_dir, dest_path)
-            except OSError as exc:
-                if exc.errno in (errno.EEXIST, errno.ENOTEMPTY):
-                    continue
-                raise OcrIngestError(INVALID_CONFIG, exit_code=2) from None
-            return trash_name
-        except OSError:
-            raise OcrIngestError(INVALID_CONFIG, exit_code=2) from None
+    try:
+        existing_names = set(os.listdir(trash_root))
+    except OSError:
+        raise OcrIngestError(INVALID_CONFIG, exit_code=2) from None
+
+    # Also treat any pending entry targeting `name` as reserved.
+    reserved: set[str] = set(existing_names)
+    for name in existing_names:
+        if name.startswith(PENDING_TRASH_PREFIX) and "--" in name:
+            reserved.add(name.split("--", 1)[1])
+
+    for attempt in range(_MAX_TRASH_SUFFIX_ATTEMPTS):
+        candidate_name = base_name if attempt == 0 else f"{base_name}-{attempt + 1}"
+        if candidate_name not in reserved:
+            return candidate_name
 
     raise OcrIngestError(INVALID_CONFIG, exit_code=2)
 
 
+def _read_candidate_source_sha_readonly(candidate_dir: Path) -> str:
+    try:
+        cand_st = os.lstat(candidate_dir)
+    except FileNotFoundError:
+        raise OcrIngestError(NOT_FOUND, exit_code=1) from None
+    except OSError:
+        raise OcrIngestError(UNSAFE_CANDIDATE, exit_code=1) from None
+
+    if stat.S_ISLNK(cand_st.st_mode) or not stat.S_ISDIR(cand_st.st_mode):
+        raise OcrIngestError(UNSAFE_CANDIDATE, exit_code=1)
+
+    dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        cand_fd = os.open(candidate_dir, dir_flags)
+    except FileNotFoundError:
+        raise OcrIngestError(NOT_FOUND, exit_code=1) from None
+    except OSError:
+        raise OcrIngestError(UNSAFE_CANDIDATE, exit_code=1) from None
+
+    try:
+        cand_info = os.fstat(cand_fd)
+        if not stat.S_ISDIR(cand_info.st_mode):
+            raise OcrIngestError(UNSAFE_CANDIDATE, exit_code=1)
+        return _extract_source_sha256(cand_fd)
+    finally:
+        os.close(cand_fd)
+
+
 def reject_candidate(candidates_dir: Path, candidate_id: str) -> dict[str, Any]:
-    """Move ``candidate_id`` to ``_trash/<id>-<UTC>/`` and append a ``rejected`` ledger entry."""
+    """Move ``candidate_id`` to ``_trash/<id>-<UTC>/`` with ledger commit point."""
 
     valid_id = validate_candidate_id(candidate_id)
 
@@ -236,41 +320,52 @@ def reject_candidate(candidates_dir: Path, candidate_id: str) -> dict[str, Any]:
     try:
         root_st = os.lstat(candidates_dir)
     except FileNotFoundError:
-        raise OcrIngestError(CANDIDATE_NOT_FOUND, exit_code=2) from None
+        raise OcrIngestError(NOT_FOUND, exit_code=1) from None
     except OSError:
         raise OcrIngestError(INVALID_CONFIG, exit_code=2) from None
 
     if stat.S_ISLNK(root_st.st_mode) or not stat.S_ISDIR(root_st.st_mode):
         raise OcrIngestError(INVALID_CONFIG, exit_code=2)
 
+    # Pre-lock check on _trash if present (reject symlink before creating lock)
+    trash_pre = candidates_dir / TRASH_DIRNAME
+    try:
+        trash_pre_st = os.lstat(trash_pre)
+    except FileNotFoundError:
+        trash_pre_st = None
+    except OSError:
+        raise OcrIngestError(INVALID_CONFIG, exit_code=2) from None
+    if trash_pre_st is not None and (
+        stat.S_ISLNK(trash_pre_st.st_mode) or not stat.S_ISDIR(trash_pre_st.st_mode)
+    ):
+        raise OcrIngestError(INVALID_CONFIG, exit_code=2)
+
+    # Pre-lock validation of candidate so missing/unsafe/invalid candidate creates no lock
+    candidate_dir = candidates_dir / valid_id
+    pending_trash_pre = has_any_pending_trash(candidates_dir)
+    try:
+        os.lstat(candidate_dir)
+        cand_present_pre = True
+    except FileNotFoundError:
+        cand_present_pre = False
+    except OSError:
+        raise OcrIngestError(UNSAFE_CANDIDATE, exit_code=1) from None
+
+    if cand_present_pre:
+        _read_candidate_source_sha_readonly(candidate_dir)
+    elif not pending_trash_pre:
+        raise OcrIngestError(NOT_FOUND, exit_code=1)
+
     with candidates_lock(candidates_dir):
-        candidate_dir = candidates_dir / valid_id
-        try:
-            cand_st = os.lstat(candidate_dir)
-        except FileNotFoundError:
-            raise OcrIngestError(CANDIDATE_NOT_FOUND, exit_code=2) from None
-        except OSError:
-            raise OcrIngestError(INVALID_CANDIDATE, exit_code=2) from None
+        recovered = recover_pending_trash(candidates_dir)
+        if valid_id in recovered:
+            return {
+                "status": "rejected",
+                "id": valid_id,
+                "trash_dir": recovered[valid_id],
+            }
 
-        if stat.S_ISLNK(cand_st.st_mode) or not stat.S_ISDIR(cand_st.st_mode):
-            raise OcrIngestError(INVALID_CANDIDATE, exit_code=2)
-
-        dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
-        try:
-            cand_fd = os.open(candidate_dir, dir_flags)
-        except FileNotFoundError:
-            raise OcrIngestError(CANDIDATE_NOT_FOUND, exit_code=2) from None
-        except OSError:
-            raise OcrIngestError(INVALID_CANDIDATE, exit_code=2) from None
-
-        try:
-            cand_info = os.fstat(cand_fd)
-            if not stat.S_ISDIR(cand_info.st_mode):
-                raise OcrIngestError(INVALID_CANDIDATE, exit_code=2)
-            source_sha256 = _extract_source_sha256(cand_fd)
-        finally:
-            os.close(cand_fd)
-
+        source_sha256 = _read_candidate_source_sha_readonly(candidate_dir)
         trash_root = _ensure_trash_dir(candidates_dir)
 
         now = datetime.now(UTC)
@@ -278,23 +373,46 @@ def reject_candidate(candidates_dir: Path, candidate_id: str) -> dict[str, Any]:
         stamp = now.strftime("%Y%m%dT%H%M%SZ")
         base_name = f"{valid_id}-{stamp}"
 
-        trash_name = _move_to_trash(candidate_dir, trash_root, base_name)
+        final_name = _pick_trash_name(trash_root, base_name)
+        trash_rel = f"{TRASH_DIRNAME}/{final_name}"
+        pending_path = trash_root / f"{PENDING_TRASH_PREFIX}{valid_id}--{final_name}"
+        final_path = trash_root / final_name
 
+        # Step 1: Move candidate into _trash/.pending-<id>--<final_name>
+        try:
+            os.rename(candidate_dir, pending_path)
+        except OSError:
+            raise OcrIngestError(INTERNAL_ERROR, exit_code=1) from None
+        _fsync_dir(trash_root)
+        _fsync_dir(candidates_dir)
+
+        _maybe_fail_reject("before_ledger")
+
+        # Step 2 (COMMIT POINT): Append rejected record to ledger.jsonl
         append_ledger(
             candidates_dir,
             {
                 "event": "rejected",
                 "id": valid_id,
                 "source_sha256": source_sha256,
-                "trash_dir": trash_name,
+                "trash_dir": trash_rel,
                 "at": utc_iso,
             },
         )
 
+        _maybe_fail_reject("after_ledger")
+
+        # Step 3: Rename _trash/.pending-<id>--<final_name> -> _trash/<final_name>
+        try:
+            os.rename(pending_path, final_path)
+        except OSError:
+            raise OcrIngestError(INTERNAL_ERROR, exit_code=1) from None
+        _fsync_dir(trash_root)
+
     return {
         "status": "rejected",
         "id": valid_id,
-        "trash_dir": trash_name,
+        "trash_dir": trash_rel,
     }
 
 

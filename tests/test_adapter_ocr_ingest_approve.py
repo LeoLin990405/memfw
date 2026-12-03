@@ -26,15 +26,18 @@ for _src in (
 from memfw_adapter_ocr_ingest.approve import approve_candidate  # noqa: E402
 from memfw_adapter_ocr_ingest.cli import main  # noqa: E402
 from memfw_adapter_ocr_ingest.errors import (  # noqa: E402
-    CANDIDATE_NOT_FOUND,
     INVALID_CANDIDATE,
-    INVALID_CANDIDATE_ID,
-    INVALID_PRIVACY,
+    INVALID_ID,
+    NOT_FOUND,
+    PUBLISH_CONFLICT,
+    TARGET_EXISTS,
     TARGET_MODIFIED,
+    UNSAFE_CANDIDATE,
     UNSAFE_DEST,
+    UNSAFE_VAULT,
     OcrIngestError,
 )
-from memfw_adapter_ocr_ingest.ledger import LEDGER_FILENAME, read_ledger  # noqa: E402
+from memfw_adapter_ocr_ingest.ledger import LEDGER_FILENAME, LOCK_FILENAME, read_ledger  # noqa: E402
 from memfw_adapter_ocr_ingest.slug import make_slug, note_rel_path  # noqa: E402
 
 PKG_SRC = (
@@ -100,6 +103,8 @@ def _stage_candidate(
     source_sha256: str = SAMPLE_SOURCE_SHA_1,
     body: str = "\n# Synthetic Sample Note\n\nPlaceholder paragraph one.\n",
     raw_frontmatter_override: str | None = None,
+    supersedes: str | None = None,
+    write_candidate_json: bool = False,
 ) -> bytes:
     """Create a synthetic candidate directory containing ``note.md`` and return its bytes."""
 
@@ -122,6 +127,24 @@ def _stage_candidate(
 
     raw_bytes = raw_text.encode("utf-8")
     (cand_dir / "note.md").write_bytes(raw_bytes)
+    if write_candidate_json or supersedes is not None:
+        cmeta: dict[str, Any] = {
+            "id": cid,
+            "title": title,
+            "source_sha256": source_sha256,
+            "source_name": "sample.pdf",
+            "engine": "paddle",
+            "pages": 1,
+            "quality": "ok",
+            "privacy": privacy if isinstance(privacy, str) else "local-private",
+            "created_at": "2026-12-03T06:00:00Z",
+        }
+        if supersedes is not None:
+            cmeta["supersedes"] = supersedes
+        (cand_dir / "candidate.json").write_text(
+            json.dumps(cmeta, ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
+        )
     return raw_bytes
 
 
@@ -530,7 +553,7 @@ def test_human_edited_target_rejected_and_preserved(
     captured = capsys.readouterr()
     assert rc == 1
     assert captured.out == ""
-    assert json.loads(captured.err) == {"reason": TARGET_MODIFIED}
+    assert captured.err == f"error: {TARGET_MODIFIED}\n"
 
     # Nothing modified anywhere
     assert target_file.read_bytes() == human_edited
@@ -614,10 +637,11 @@ def test_unsafe_dest_syntactic_matrix_writes_nothing(
             dest=bad_dest,
         )
     assert exc_info.value.code == UNSAFE_DEST
-    assert exc_info.value.exit_code == 2
+    assert exc_info.value.exit_code == 1
     assert _snapshot_tree(notes_root) == notes_before
     assert _snapshot_tree(vault) == vault_before
     assert (candidates_dir / SAMPLE_CID_1 / "note.md").is_file()
+    assert not (candidates_dir / LOCK_FILENAME).exists()
     assert read_ledger(candidates_dir) == []
 
 
@@ -642,10 +666,11 @@ def test_unsafe_dest_symlinked_subdirectory_writes_nothing(tmp_path: Path) -> No
             dest="escape/nested",
         )
     assert exc_info.value.code == UNSAFE_DEST
-    assert exc_info.value.exit_code == 2
+    assert exc_info.value.exit_code == 1
     assert list(outside.iterdir()) == []
     assert list(vault.iterdir()) == []
     assert (candidates_dir / SAMPLE_CID_1 / "note.md").is_file()
+    assert not (candidates_dir / LOCK_FILENAME).exists()
 
 
 def test_unsafe_dest_symlinked_notes_root_writes_nothing(tmp_path: Path) -> None:
@@ -668,7 +693,7 @@ def test_unsafe_dest_symlinked_notes_root_writes_nothing(tmp_path: Path) -> None
             dest="courses",
         )
     assert exc_info.value.code == UNSAFE_DEST
-    assert exc_info.value.exit_code == 2
+    assert exc_info.value.exit_code == 1
     assert list(real_notes.iterdir()) == []
     assert list(vault.iterdir()) == []
 
@@ -697,10 +722,11 @@ def test_unsafe_dest_symlinked_target_file_writes_nothing(tmp_path: Path) -> Non
             dest="sub",
         )
     assert exc_info.value.code == UNSAFE_DEST
-    assert exc_info.value.exit_code == 2
+    assert exc_info.value.exit_code == 1
     assert outside_target.read_bytes() == b"original victim content\n"
     assert not (vault / "note-meta").exists()
     assert (candidates_dir / SAMPLE_CID_1 / "note.md").is_file()
+    assert not (candidates_dir / LOCK_FILENAME).exists()
 
 
 def test_unsafe_dest_symlinked_vault_and_note_meta_writes_nothing(tmp_path: Path) -> None:
@@ -723,11 +749,12 @@ def test_unsafe_dest_symlinked_vault_and_note_meta_writes_nothing(tmp_path: Path
             vault=vault,
             dest="courses",
         )
-    assert exc_info.value.code == UNSAFE_DEST
-    assert exc_info.value.exit_code == 2
+    assert exc_info.value.code == UNSAFE_VAULT
+    assert exc_info.value.exit_code == 1
     assert list(notes_root.iterdir()) == []
     assert list(outside_meta.iterdir()) == []
     assert (candidates_dir / SAMPLE_CID_1 / "note.md").is_file()
+    assert not (candidates_dir / LOCK_FILENAME).exists()
 
     # Also check symlinked vault root itself
     vault_link = tmp_path / "vault_link"
@@ -743,8 +770,8 @@ def test_unsafe_dest_symlinked_vault_and_note_meta_writes_nothing(tmp_path: Path
             vault=vault_link,
             dest="courses",
         )
-    assert exc_info2.value.code == UNSAFE_DEST
-    assert exc_info2.value.exit_code == 2
+    assert exc_info2.value.code == UNSAFE_VAULT
+    assert exc_info2.value.exit_code == 1
     assert list(notes_root.iterdir()) == []
     assert list(real_vault.iterdir()) == []
 
@@ -774,7 +801,7 @@ def test_toctou_hook_catches_symlink_swap_on_target(tmp_path: Path) -> None:
             before_replace_hook=swap_target_to_symlink,
         )
     assert exc_info.value.code == UNSAFE_DEST
-    assert exc_info.value.exit_code == 2
+    assert exc_info.value.exit_code == 1
     assert victim.read_bytes() == b"victim untouched\n"
     # No lingering temp files in dest or note-meta
     assert [p.name for p in (notes_root / "racy").iterdir()] == [f"{slug}.md"]
@@ -842,7 +869,7 @@ def test_toctou_hook_catches_dest_dir_symlink_swap(tmp_path: Path) -> None:
             before_replace_hook=swap_dest_dir,
         )
     assert exc_info.value.code == UNSAFE_DEST
-    assert exc_info.value.exit_code == 2
+    assert exc_info.value.exit_code == 1
     assert list(outside.iterdir()) == []
     assert list((vault / "note-meta").iterdir()) == []
     assert (candidates_dir / SAMPLE_CID_1 / "note.md").is_file()
@@ -924,13 +951,14 @@ def test_invalid_candidate_privacy_matrix_fails_closed(
         ]
     )
     captured = capsys.readouterr()
-    assert rc == 2
+    assert rc == 1
     assert captured.out == ""
-    assert json.loads(captured.err) == {"reason": INVALID_PRIVACY}
+    assert captured.err == f"error: {INVALID_CANDIDATE}\n"
 
-    # Nothing written outside candidates_dir
+    # Nothing written anywhere (including no .ledger.lock)
     assert list(notes_root.iterdir()) == []
     assert list(vault.iterdir()) == []
+    assert not (candidates_dir / LOCK_FILENAME).exists()
     assert (candidates_dir / SAMPLE_CID_1 / "note.md").is_file()
     assert read_ledger(candidates_dir) == []
 
@@ -942,7 +970,7 @@ def test_invalid_candidate_id_missing_and_malformed_candidate(tmp_path: Path) ->
     notes_root.mkdir()
     vault.mkdir()
 
-    # Invalid candidate ID
+    # Invalid candidate ID -> invalid_id (exit 2)
     with pytest.raises(OcrIngestError) as exc_bad_id:
         approve_candidate(
             "../bad-id",
@@ -951,11 +979,11 @@ def test_invalid_candidate_id_missing_and_malformed_candidate(tmp_path: Path) ->
             vault=vault,
             dest="courses",
         )
-    assert exc_bad_id.value.code == INVALID_CANDIDATE_ID
+    assert exc_bad_id.value.code == INVALID_ID
     assert exc_bad_id.value.exit_code == 2
     assert not candidates_dir.exists()
 
-    # Missing candidate (and missing candidates_dir does not get created)
+    # Missing candidate (and missing candidates_dir does not get created) -> not_found (exit 1)
     with pytest.raises(OcrIngestError) as exc_missing:
         approve_candidate(
             SAMPLE_CID_1,
@@ -964,11 +992,44 @@ def test_invalid_candidate_id_missing_and_malformed_candidate(tmp_path: Path) ->
             vault=vault,
             dest="courses",
         )
-    assert exc_missing.value.code == CANDIDATE_NOT_FOUND
-    assert exc_missing.value.exit_code == 2
+    assert exc_missing.value.code == NOT_FOUND
+    assert exc_missing.value.exit_code == 1
     assert not candidates_dir.exists()
 
-    # Candidate missing source_sha256
+    # Existing candidates_dir but missing cid -> not_found (exit 1), no lock file created
+    candidates_dir.mkdir()
+    with pytest.raises(OcrIngestError) as exc_missing2:
+        approve_candidate(
+            SAMPLE_CID_1,
+            candidates_dir=candidates_dir,
+            notes_root=notes_root,
+            vault=vault,
+            dest="courses",
+        )
+    assert exc_missing2.value.code == NOT_FOUND
+    assert exc_missing2.value.exit_code == 1
+    assert not (candidates_dir / LOCK_FILENAME).exists()
+
+    # Symlinked candidate directory -> unsafe_candidate (exit 1), no lock file created
+    forged = tmp_path / "forged_cand"
+    forged.mkdir()
+    (forged / "note.md").write_text("---\ntitle: Forged\n---\nBody\n", encoding="utf-8")
+    (candidates_dir / SAMPLE_CID_2).symlink_to(forged)
+    with pytest.raises(OcrIngestError) as exc_sym_cand:
+        approve_candidate(
+            SAMPLE_CID_2,
+            candidates_dir=candidates_dir,
+            notes_root=notes_root,
+            vault=vault,
+            dest="courses",
+        )
+    assert exc_sym_cand.value.code == UNSAFE_CANDIDATE
+    assert exc_sym_cand.value.exit_code == 1
+    assert list(notes_root.iterdir()) == []
+    assert list(vault.iterdir()) == []
+    assert not (candidates_dir / LOCK_FILENAME).exists()
+
+    # Candidate missing source_sha256 -> invalid_candidate (exit 1)
     _stage_candidate(
         candidates_dir,
         SAMPLE_CID_1,
@@ -983,6 +1044,432 @@ def test_invalid_candidate_id_missing_and_malformed_candidate(tmp_path: Path) ->
             dest="courses",
         )
     assert exc_bad_cand.value.code == INVALID_CANDIDATE
-    assert exc_bad_cand.value.exit_code == 2
+    assert exc_bad_cand.value.exit_code == 1
     assert list(notes_root.iterdir()) == []
     assert list(vault.iterdir()) == []
+    assert not (candidates_dir / LOCK_FILENAME).exists()
+
+
+def test_c1_same_title_different_source_and_supersedes_authorization(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """C1: source identity requires matching source_sha256 or --allow-supersede + supersedes."""
+
+    candidates_dir = tmp_path / "candidates"
+    notes_root = tmp_path / "notes"
+    vault = tmp_path / "vault"
+    notes_root.mkdir()
+    vault.mkdir()
+
+    # 1. Approve X to dest a
+    raw_x = _stage_candidate(
+        candidates_dir,
+        SAMPLE_CID_1,
+        title="Collision Study Note",
+        privacy="local-private",
+        source_sha256=SAMPLE_SOURCE_SHA_1,
+        body="\nOriginal X body.\n",
+        write_candidate_json=True,
+    )
+    res_x = approve_candidate(
+        SAMPLE_CID_1,
+        candidates_dir=candidates_dir,
+        notes_root=notes_root,
+        vault=vault,
+        dest="a",
+    )
+    rel_p = res_x["path"]
+    assert "replaces" not in res_x
+    note_p = notes_root / rel_p
+    sidecar_p = vault / res_x["sidecar"]
+    sidecar_x_before = sidecar_p.read_bytes()
+    ledger_before = (candidates_dir / LEDGER_FILENAME).read_bytes()
+
+    # 2. Different source Y with same title, no supersedes -> target_exists (exit 1, no replaces=)
+    _stage_candidate(
+        candidates_dir,
+        SAMPLE_CID_2,
+        title="Collision Study Note",
+        privacy="shared",
+        source_sha256=SAMPLE_SOURCE_SHA_2,
+        body="\nDifferent source Y body.\n",
+        write_candidate_json=True,
+    )
+    rc_diff = main(
+        [
+            "approve",
+            SAMPLE_CID_2,
+            "--candidates-dir",
+            str(candidates_dir),
+            "--notes-root",
+            str(notes_root),
+            "--vault",
+            str(vault),
+            "--dest",
+            "a",
+        ]
+    )
+    cap_diff = capsys.readouterr()
+    assert rc_diff == 1
+    assert cap_diff.out == ""
+    assert cap_diff.err == f"error: {TARGET_EXISTS}\n"
+    assert note_p.read_bytes() == raw_x
+    assert sidecar_p.read_bytes() == sidecar_x_before
+    assert (candidates_dir / LEDGER_FILENAME).read_bytes() == ledger_before
+    assert (candidates_dir / SAMPLE_CID_2 / "note.md").is_file()
+
+    # 3. Same candidate Y with tampered supersedes=P, WITHOUT --allow-supersede ->
+    #    target_exists with replaces=<P>
+    cmeta_y = json.loads((candidates_dir / SAMPLE_CID_2 / "candidate.json").read_text())
+    cmeta_y["supersedes"] = rel_p
+    (candidates_dir / SAMPLE_CID_2 / "candidate.json").write_text(
+        json.dumps(cmeta_y, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
+    rc_tampered = main(
+        [
+            "approve",
+            SAMPLE_CID_2,
+            "--candidates-dir",
+            str(candidates_dir),
+            "--notes-root",
+            str(notes_root),
+            "--vault",
+            str(vault),
+            "--dest",
+            "a",
+        ]
+    )
+    cap_tampered = capsys.readouterr()
+    assert rc_tampered == 1
+    assert cap_tampered.out == ""
+    assert cap_tampered.err == f"error: {TARGET_EXISTS} replaces={rel_p}\n"
+    assert note_p.read_bytes() == raw_x
+    assert sidecar_p.read_bytes() == sidecar_x_before
+    assert (candidates_dir / LEDGER_FILENAME).read_bytes() == ledger_before
+
+    # 4. Same candidate Y WITH --allow-supersede -> replaces P, stdout includes replaces: P
+    rc_allow = main(
+        [
+            "approve",
+            SAMPLE_CID_2,
+            "--candidates-dir",
+            str(candidates_dir),
+            "--notes-root",
+            str(notes_root),
+            "--vault",
+            str(vault),
+            "--dest",
+            "a",
+            "--allow-supersede",
+        ]
+    )
+    cap_allow = capsys.readouterr()
+    assert rc_allow == 0
+    assert cap_allow.err == ""
+    out_allow = json.loads(cap_allow.out)
+    assert out_allow["replaces"] == rel_p
+    assert out_allow["path"] == rel_p
+    assert out_allow["privacy"] == "shared"
+    records = read_ledger(candidates_dir)
+    assert records[-1]["source_sha256"] == SAMPLE_SOURCE_SHA_2
+
+    # 5. Same-source --force WITH supersedes=P succeeds without --allow-supersede and emits replaces
+    raw_y2 = _stage_candidate(
+        candidates_dir,
+        SAMPLE_CID_3,
+        title="Collision Study Note",
+        privacy="public",
+        source_sha256=SAMPLE_SOURCE_SHA_2,
+        body="\nSame source Y v2 body.\n",
+        supersedes=rel_p,
+        write_candidate_json=True,
+    )
+    res_y2 = approve_candidate(
+        SAMPLE_CID_3,
+        candidates_dir=candidates_dir,
+        notes_root=notes_root,
+        vault=vault,
+        dest="a",
+    )
+    assert res_y2["replaces"] == rel_p
+    assert note_p.read_bytes() == raw_y2
+
+    # 6. Same-source --force WITHOUT supersedes in candidate.json still replaces P
+    raw_y3 = _stage_candidate(
+        candidates_dir,
+        SAMPLE_CID_3,
+        title="Collision Study Note",
+        privacy="local-private",
+        source_sha256=SAMPLE_SOURCE_SHA_2,
+        body="\nSame source Y v3 body (no supersedes).\n",
+        write_candidate_json=True,
+    )
+    res_y3 = approve_candidate(
+        SAMPLE_CID_3,
+        candidates_dir=candidates_dir,
+        notes_root=notes_root,
+        vault=vault,
+        dest="a",
+    )
+    assert "replaces" not in res_y3
+    assert note_p.read_bytes() == raw_y3
+
+
+def test_c2_before_ledger_recovery_list_warning_and_publish_conflict(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """C2 + Decision 1: before_ledger interruption -> list warns (ro) -> retry or conflict."""
+
+    candidates_dir = tmp_path / "candidates"
+    notes_root = tmp_path / "notes"
+    vault = tmp_path / "vault"
+    notes_root.mkdir()
+    vault.mkdir()
+
+    raw_note = _stage_candidate(
+        candidates_dir,
+        SAMPLE_CID_1,
+        title="Crash Recovery Note",
+        privacy="shared",
+        source_sha256=SAMPLE_SOURCE_SHA_1,
+        body="\nSynthetic recovery body.\n",
+        write_candidate_json=True,
+    )
+
+    # Trigger before_ledger failpoint (only active with MEMFW_TESTING=1)
+    monkeypatch.setenv("MEMFW_TESTING", "1")
+    monkeypatch.setenv("MEMFW_TEST_FAIL_OCR_APPROVE", "before_ledger")
+    rc_fail = main(
+        [
+            "approve",
+            SAMPLE_CID_1,
+            "--candidates-dir",
+            str(candidates_dir),
+            "--notes-root",
+            str(notes_root),
+            "--vault",
+            str(vault),
+            "--dest",
+            "recover",
+        ]
+    )
+    cap_fail = capsys.readouterr()
+    assert rc_fail == 1
+    assert cap_fail.out == ""
+    assert cap_fail.err == "error: internal_error\n"
+    assert read_ledger(candidates_dir) == []
+    assert (candidates_dir / SAMPLE_CID_1 / "note.md").is_file()
+
+    # Clear failpoint; list --json warns publish_incomplete and modifies NOTHING
+    monkeypatch.delenv("MEMFW_TEST_FAIL_OCR_APPROVE", raising=False)
+    before_list_cands = _snapshot_tree(candidates_dir)
+    before_list_notes = _snapshot_tree(notes_root)
+    before_list_vault = _snapshot_tree(vault)
+
+    rc_list = main(["list", "--candidates-dir", str(candidates_dir), "--json"])
+    cap_list = capsys.readouterr()
+    assert rc_list == 0
+    assert cap_list.err == f"warning: publish_incomplete {SAMPLE_CID_1}\n"
+    assert [item["id"] for item in json.loads(cap_list.out)] == [SAMPLE_CID_1]
+    assert _snapshot_tree(candidates_dir) == before_list_cands
+    assert _snapshot_tree(notes_root) == before_list_notes
+    assert _snapshot_tree(vault) == before_list_vault
+
+    # Tamper with target note -> approve MUST stop with publish_conflict and touch nothing
+    slug = make_slug("Crash Recovery Note", SAMPLE_CID_1)
+    target_note = notes_root / "recover" / f"{slug}.md"
+    original_disk_note = target_note.read_bytes()
+    assert original_disk_note == raw_note
+    target_note.write_bytes(original_disk_note + b"\nManual edit during crash window.\n")
+    snap_conflict_cands = _snapshot_tree(candidates_dir)
+    snap_conflict_notes = _snapshot_tree(notes_root)
+    snap_conflict_vault = _snapshot_tree(vault)
+
+    rc_conflict = main(
+        [
+            "approve",
+            SAMPLE_CID_1,
+            "--candidates-dir",
+            str(candidates_dir),
+            "--notes-root",
+            str(notes_root),
+            "--vault",
+            str(vault),
+            "--dest",
+            "recover",
+        ]
+    )
+    cap_conflict = capsys.readouterr()
+    assert rc_conflict == 1
+    assert cap_conflict.out == ""
+    assert cap_conflict.err == f"error: {PUBLISH_CONFLICT}\n"
+    assert _snapshot_tree(candidates_dir) == snap_conflict_cands
+    assert _snapshot_tree(notes_root) == snap_conflict_notes
+    assert _snapshot_tree(vault) == snap_conflict_vault
+
+    # Restore exact note bytes -> retry approve completes, backfills 1 ledger record, removes cand
+    target_note.write_bytes(original_disk_note)
+    rc_ok = main(
+        [
+            "approve",
+            SAMPLE_CID_1,
+            "--candidates-dir",
+            str(candidates_dir),
+            "--notes-root",
+            str(notes_root),
+            "--vault",
+            str(vault),
+            "--dest",
+            "recover",
+        ]
+    )
+    cap_ok = capsys.readouterr()
+    assert rc_ok == 0
+    assert cap_ok.err == ""
+    res_ok = json.loads(cap_ok.out)
+    assert res_ok["status"] == "approved"
+    assert not (candidates_dir / SAMPLE_CID_1).exists()
+    assert not (candidates_dir / f".publish-{SAMPLE_CID_1}.json").exists()
+    records = read_ledger(candidates_dir)
+    assert len(records) == 1
+    assert records[0]["id"] == SAMPLE_CID_1
+
+    # Catalog reflects candidate privacy
+    catalog_builder_cls, export_bytes = _load_catalog_api()
+    db = vault / "catalog.sqlite3"
+    catalog_builder_cls(vault, notes_root=notes_root).build(db)
+    exported = json.loads(export_bytes(db).decode("utf-8"))
+    by_ref = {obj["ref"]: obj for obj in exported["objects"]}
+    assert by_ref[f"kh:{res_ok['path']}"]["privacy"] == "shared"
+
+
+def test_c2_replace_failure_restores_old_note_and_sidecar_and_after_ledger_dedups(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """C2: replace failure before commit restores old note + sidecar; after_ledger retry dedups."""
+
+    candidates_dir = tmp_path / "candidates"
+    notes_root = tmp_path / "notes"
+    vault = tmp_path / "vault"
+    notes_root.mkdir()
+    vault.mkdir()
+
+    # Initial approve with privacy=public
+    raw_v1 = _stage_candidate(
+        candidates_dir,
+        SAMPLE_CID_1,
+        title="Rollback Test Note",
+        privacy="public",
+        source_sha256=SAMPLE_SOURCE_SHA_1,
+        body="\nOld public body.\n",
+        write_candidate_json=True,
+    )
+    res_v1 = approve_candidate(
+        SAMPLE_CID_1,
+        candidates_dir=candidates_dir,
+        notes_root=notes_root,
+        vault=vault,
+        dest="roll",
+    )
+    note_file = notes_root / res_v1["path"]
+    sidecar_file = vault / res_v1["sidecar"]
+    old_sidecar_bytes = sidecar_file.read_bytes()
+    ledger_v1 = (candidates_dir / LEDGER_FILENAME).read_bytes()
+
+    # Stage same-source v2 with privacy=local-private
+    raw_v2 = _stage_candidate(
+        candidates_dir,
+        SAMPLE_CID_1,
+        title="Rollback Test Note",
+        privacy="local-private",
+        source_sha256=SAMPLE_SOURCE_SHA_1,
+        body="\nNew local-private body.\n",
+        supersedes=res_v1["path"],
+        write_candidate_json=True,
+    )
+
+    # Test both after_note_rename and before_ledger rollback on replace
+    monkeypatch.setenv("MEMFW_TESTING", "1")
+    for stage in ("after_note_rename", "before_ledger"):
+        monkeypatch.setenv("MEMFW_TEST_FAIL_OCR_APPROVE", stage)
+        rc_fail = main(
+            [
+                "approve",
+                SAMPLE_CID_1,
+                "--candidates-dir",
+                str(candidates_dir),
+                "--notes-root",
+                str(notes_root),
+                "--vault",
+                str(vault),
+                "--dest",
+                "roll",
+            ]
+        )
+        cap_fail = capsys.readouterr()
+        assert rc_fail == 1
+        assert cap_fail.err == "error: internal_error\n"
+        assert note_file.read_bytes() == raw_v1
+        assert sidecar_file.read_bytes() == old_sidecar_bytes
+        assert (candidates_dir / LEDGER_FILENAME).read_bytes() == ledger_v1
+        assert (candidates_dir / SAMPLE_CID_1 / "note.md").is_file()
+        assert not (candidates_dir / f".publish-{SAMPLE_CID_1}.json").exists()
+
+    # Catalog STILL lists old note as public
+    catalog_builder_cls, export_bytes = _load_catalog_api()
+    db_before = vault / "catalog-before.sqlite3"
+    catalog_builder_cls(vault, notes_root=notes_root).build(db_before)
+    exported_before = json.loads(export_bytes(db_before).decode("utf-8"))
+    by_ref_before = {obj["ref"]: obj for obj in exported_before["objects"]}
+    assert by_ref_before[f"kh:{res_v1['path']}"]["privacy"] == "public"
+
+    # Fail after_ledger -> retry must clean up without duplicating ledger record
+    monkeypatch.setenv("MEMFW_TEST_FAIL_OCR_APPROVE", "after_ledger")
+    rc_after = main(
+        [
+            "approve",
+            SAMPLE_CID_1,
+            "--candidates-dir",
+            str(candidates_dir),
+            "--notes-root",
+            str(notes_root),
+            "--vault",
+            str(vault),
+            "--dest",
+            "roll",
+        ]
+    )
+    assert rc_after == 1
+    capsys.readouterr()
+    assert len(read_ledger(candidates_dir)) == 2
+    assert (candidates_dir / SAMPLE_CID_1 / "note.md").is_file()
+
+    # Without MEMFW_TESTING=1, failpoint env var is ignored and retry finishes cleanly
+    monkeypatch.delenv("MEMFW_TESTING", raising=False)
+    rc_finish = main(
+        [
+            "approve",
+            SAMPLE_CID_1,
+            "--candidates-dir",
+            str(candidates_dir),
+            "--notes-root",
+            str(notes_root),
+            "--vault",
+            str(vault),
+            "--dest",
+            "roll",
+        ]
+    )
+    cap_finish = capsys.readouterr()
+    assert rc_finish == 0
+    assert cap_finish.err == ""
+    assert json.loads(cap_finish.out)["replaces"] == res_v1["path"]
+    assert note_file.read_bytes() == raw_v2
+    assert not (candidates_dir / SAMPLE_CID_1).exists()
+    assert len(read_ledger(candidates_dir)) == 2
