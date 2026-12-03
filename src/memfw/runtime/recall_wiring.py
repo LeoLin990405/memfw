@@ -100,6 +100,13 @@ class RecallWiring:
     max_inflight_set: bool = False
     adapter_mode_set: bool = False
 
+    @property
+    def adapters_in_primary(self) -> bool:
+        """Preserve pre-mode adapters when the vault has no explicit mode."""
+        return self.adapter_mode == "on" or (
+            self.adapter_mode == "off" and not self.adapter_mode_set
+        )
+
     def timeout_for(self, name: str, default: float) -> float:
         """Per-source wait, else ``memory`` for the built-in providers, else ``default``."""
 

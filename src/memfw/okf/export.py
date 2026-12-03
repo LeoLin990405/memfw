@@ -39,6 +39,7 @@ from .profile import (
     TYPE_NORMALIZATION_MAP,
     VALID_TYPES,
     WikilinkStats,
+    bundle_index_issues,
     convert_wikilinks,
     is_absent,
     parse_frontmatter,
@@ -252,7 +253,10 @@ def _render_index(
     }
     if isinstance(license, str) and license.strip():
         index_front["license"] = license.strip()
-    header = yaml.safe_dump(index_front, sort_keys=False, allow_unicode=True, width=100).strip()
+    header = (
+        yaml.safe_dump(index_front, sort_keys=False, allow_unicode=True, width=100).strip()
+        if okf_version == OKF_V03_VERSION else f'okf_version: "{OKF_VERSION}"'
+    )
     lines = [
         "---",
         header,
@@ -271,9 +275,9 @@ def _render_index(
         lines.append("")
         for concept in sorted(by_type[concept_type], key=lambda item: item["concept_id"]):
             desc = concept["front"].get("description") or ""
-            # OKF v0.3 §6: relative path from containing index.md directory (no leading '/').
+            prefix = "" if okf_version == OKF_V03_VERSION else "/"
             lines.append(
-                f"* [{concept['front']['title']}]({concept['concept_id']}.md) - {desc}"
+                f"* [{concept['front']['title']}]({prefix}{concept['concept_id']}.md) - {desc}"
             )
         lines.append("")
     return "\n".join(lines).rstrip() + "\n"
@@ -497,29 +501,26 @@ def _write_bundle(
             }
         )
 
-    bundle_files = [item["rel"] for item in concepts]
-    title_to_files: dict[str, list[str]] = {}
-    for item in concepts:
-        title_str = str(item["front"].get("title") or "").strip()
-        if title_str:
-            title_to_files.setdefault(title_str, []).append(item["rel"])
-
     total_resolved = 0
     total_unresolved = 0
     total_ambiguous = 0
+    if okf_version == OKF_V03_VERSION:
+        bundle_files = [item["rel"] for item in concepts]
+        title_to_files: dict[str, list[str]] = {}
+        for item in concepts:
+            title_str = str(item["front"].get("title") or "").strip()
+            if title_str:
+                title_to_files.setdefault(title_str, []).append(item["rel"])
+        for item in concepts:
+            item["body"], stats = convert_wikilinks(
+                item["body"], item["rel"], bundle_files, title_to_files=title_to_files,
+            )
+            total_resolved += stats.resolved
+            total_unresolved += stats.unresolved
+            total_ambiguous += stats.ambiguous
     for item in concepts:
-        converted_body, stats = convert_wikilinks(
-            item["body"],
-            item["rel"],
-            bundle_files,
-            title_to_files=title_to_files,
-        )
-        total_resolved += stats.resolved
-        total_unresolved += stats.unresolved
-        total_ambiguous += stats.ambiguous
-        item["body"] = converted_body
         temp_path.joinpath(item["rel"]).write_text(
-            _render(item["front"], converted_body), encoding="utf-8"
+            _render(item["front"], item["body"]), encoding="utf-8"
         )
 
     wikilink_stats = WikilinkStats(
@@ -554,9 +555,9 @@ def _write_bundle(
         "generator": GENERATOR,
         "generated_by": generated_by,
         "canonical_source": str(repository.root),
-        "wikilinks": wikilink_stats.as_dict(),
     }
     if okf_version == OKF_V03_VERSION:
+        manifest["wikilinks"] = wikilink_stats.as_dict()
         manifest["okf_spec_commit"] = OKF_SPEC_COMMIT
     if privacy_note is not None:
         manifest["privacy"] = privacy_note
@@ -577,6 +578,10 @@ def _write_bundle(
 
 def validate_okf_bundle(path: Path | str) -> OkfValidation:
     """Validate an OKF v0.2/v0.3 bundle using ``O_NOFOLLOW`` safe reads."""
+    return _validate_bundle(path, require_index=True)
+
+
+def _validate_bundle(path: Path | str, *, require_index: bool) -> OkfValidation:
     bundle = Path(path)
     errors: list[str] = []
     warnings: list[str] = []
@@ -613,23 +618,10 @@ def validate_okf_bundle(path: Path | str) -> OkfValidation:
             errors.append(f"{rel}: missing non-empty type")
             continue
         types[concept_type.strip()] += 1
-    index_bytes = snapshot.get("index.md")
-    if index_bytes is None:
-        warnings.append("bundle root has no index.md")
-    else:
-        try:
-            index_text = index_bytes.decode("utf-8")
-        except UnicodeDecodeError:
-            warnings.append("bundle root index.md is not valid UTF-8")
-        else:
-            index_front, _, index_err = parse_frontmatter(index_text)
-            if index_err is not None or index_front is None:
-                warnings.append("bundle root index.md has no frontmatter/okf_version")
-            else:
-                raw_ver = index_front.get("okf_version")
-                ver_str = str(raw_ver).strip() if not is_absent(raw_ver) else ""
-                if ver_str not in SUPPORTED_OKF_VERSIONS:
-                    warnings.append("bundle root index.md does not declare okf_version 0.2 or 0.3")
+    index_findings = [
+        f"index.md: {issue}" for issue in bundle_index_issues(snapshot.get("index.md"))
+    ]
+    (errors if require_index else warnings).extend(index_findings)
     manifest_bytes = snapshot.get("manifest.json")
     if manifest_bytes is not None:
         try:
@@ -637,9 +629,12 @@ def validate_okf_bundle(path: Path | str) -> OkfValidation:
         except (UnicodeDecodeError, json.JSONDecodeError) as exc:
             errors.append(f"manifest.json: invalid JSON: {exc}")
         else:
-            declared = manifest.get("concept_count")
-            if declared is not None and declared != concept_count:
-                errors.append(f"manifest.json: concept_count {declared} != {concept_count}")
+            if not isinstance(manifest, dict):
+                errors.append("manifest.json: expected an object")
+            else:
+                declared = manifest.get("concept_count")
+                if declared is not None and declared != concept_count:
+                    errors.append(f"manifest.json: concept_count {declared} != {concept_count}")
     return OkfValidation(
         valid=not errors,
         concept_count=concept_count,

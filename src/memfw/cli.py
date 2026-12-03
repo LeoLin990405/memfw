@@ -3432,24 +3432,20 @@ def okf_export(
         )
     except (FileExistsError, ValueError, MemfwError, OSError) as exc:
         raise typer.BadParameter(str(exc)) from exc
-    typer.echo(
-        json.dumps(
-            {
-                "bundle": str(result.bundle),
-                "concepts": result.concepts,
-                "valid": result.valid,
-                "manifest": str(result.manifest),
-                "warnings": result.warnings,
-                "wikilinks": {
-                    "resolved": result.wikilinks_resolved,
-                    "unresolved": result.wikilinks_unresolved,
-                    "ambiguous": result.wikilinks_ambiguous,
-                },
-            },
-            ensure_ascii=False,
-            sort_keys=True,
-        )
-    )
+    payload: dict[str, Any] = {
+        "bundle": str(result.bundle),
+        "concepts": result.concepts,
+        "valid": result.valid,
+        "manifest": str(result.manifest),
+        "warnings": result.warnings,
+    }
+    if okf_version == "0.3":
+        payload["wikilinks"] = {
+            "resolved": result.wikilinks_resolved,
+            "unresolved": result.wikilinks_unresolved,
+            "ambiguous": result.wikilinks_ambiguous,
+        }
+    typer.echo(json.dumps(payload, ensure_ascii=False, sort_keys=True))
 
 
 def _privacy_setting(root: Path, key: str, level: str | None, current: str | None) -> None:
@@ -3666,6 +3662,8 @@ def okf_normalize(
     else:
         if result.unified_diff:
             typer.echo(result.unified_diff, nl=False)
+        for warning in result.warnings:
+            typer.echo(f"warning: {warning}", err=True)
         for err in result.errors:
             typer.echo(f"error: {err}", err=True)
     if not result.ok:

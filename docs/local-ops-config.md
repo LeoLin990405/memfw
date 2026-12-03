@@ -23,8 +23,10 @@ No personal username, email, hostname, or absolute path is ever hardcoded as a d
 
 - `MEMFW_ACTOR`: Optional operator/actor identifier override. Empty or whitespace-only
   values are treated as unset (`None`). Control characters are rejected.
-  (Note: `memfw candidates-review` enforces its own literal fail-closed rule per
-  `write-gate-wiring-v1` §4.5 where any set non-`"human"` value blocks agent overrides.)
+  Runtime settings parse and expose this value for consumers. In 0.8.1,
+  ordinary runtime writes do not use it to select an actor. `memfw candidates-review`
+  reads the environment separately and blocks overrides when the value is set
+  to anything other than literal `"human"`.
 - `MEMFW_CACHE_DIR`: Optional absolute directory overriding the root of rebuildable
   per-vault derived projections/caches (default when unset or blank:
   `<home>/.local/share/memfw`). Relative paths, `..` traversal segments, symlinks,
@@ -54,6 +56,40 @@ capture:
     author_email: null
 ```
 
+In 0.8.1, `capture.git` is available to callers of the configuration parser and
+`capture_git_env`. The shipped capture path does not set Git author identity
+from these keys.
+
+### Recall and notes gateway
+
+- `runtime.recall.adapter_mode` accepts quoted YAML values `"off"`, `"on"` and
+  `"shadow"`. Explicit off disables adapter calls. On includes configured
+  adapters in primary recall. Shadow runs adapters separately and leaves
+  primary results and health independent. An absent mode preserves legacy
+  configured adapters in primary recall.
+- `runtime.recall.shadow_log` takes a dedicated absolute file path outside the
+  vault. Its zero-body JSONL contains a query hash and up to 20 admitted IDs,
+  along with timing and safe reason codes. Existing parent modes are retained.
+  Symlinks, hard links and non-regular files are refused.
+- `runtime.recall.provider_timeout_seconds` and `source_timeouts` set provider
+  waits. `total_timeout_seconds` covers the recall round and reserves a short
+  interval for resolving hits. `max_inflight` limits actual workers across
+  overlapping requests, even after a timeout. Shadow has its own total
+  budget. A shadow job for a busy runtime is skipped. A worker that cannot
+  be interrupted holds its slot until it exits.
+- With Fleet compatibility enabled, `mcp.notes_gateway` takes
+  `factory: module:callable`, `options`, and optional `timeout_seconds`
+  above zero and at most 300 seconds. The factory accepts one options
+  mapping and provides `search(query, limit)` and `read(path)`.
+  The gateway defaults to public/shared clearance, intersected with the
+  server clearance. A `notes_search` coverage threshold applies to the
+  fraction of query terms found in each hit's visible title and snippet.
+- Check new gateway wiring with `tools/list`, `notes_search`, `notes_explore`
+  and `recall` using a synthetic public note. Check the server log for
+  `shadow_log_failed` and inspect the shadow file separately. Remove the
+  gateway stanza and restart MCP to restore default routing. Set
+  `adapter_mode: "off"` to stop evaluating adapters.
+
 ## 3. Security & Privacy Invariants
 
 1. **Zero personal defaults**: Leaving all keys unset preserves existing behavior and
@@ -65,4 +101,5 @@ capture:
 3. **Redacted pipeline status**: When `runtime.status.pipeline_state_dir` is set,
    `memory_status` reads `<state_dir>/<stage>/status.json` using `O_NOFOLLOW` with a
    64 KiB cap and emits only allowlisted status codes, timestamps, booleans, and
-   integer counts—never raw filesystem paths or arbitrary strings.
+   integer `items` and `skipped` counts. Unrecognized warning and error
+   values use fixed redaction codes. Invalid numeric fields degrade the stage.

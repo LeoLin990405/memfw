@@ -474,11 +474,11 @@ def test_conversation_search_allows_zero_windows_and_window_turns_and_rejects_ba
     env = _build_vault(tmp_path, with_conversations=True)
     gw = Gateway(env["vault"], fleet_compat=True, app="codex")
 
-    # Schema exposes minimum: 0 for conversation_search (retained conversations_search unchanged)
+    # The Fleet alias keeps the v0.8.0 schema. Runtime still accepts zero.
     listed = {tool["name"]: tool for tool in compat_tools(TOOLS)}
     conv_props = listed["conversation_search"]["inputSchema"]["properties"]
-    assert conv_props["windows"]["minimum"] == 0
-    assert conv_props["window_turns"]["minimum"] == 0
+    assert "minimum" not in conv_props["windows"]
+    assert "minimum" not in conv_props["window_turns"]
 
     for tool_name in ("conversation_search", "conversations_search"):
         res = _tool_ok(
@@ -731,4 +731,3 @@ def test_review_hardening_hostile_fleet_slot_post_prefix_dash_and_degraded_withh
     assert degraded["degraded"] is True
     assert degraded["output_meta"]["withheld_total"] == 0
     assert type(degraded["output_meta"]["withheld_total"]) is int
-

@@ -15,6 +15,56 @@ projections out of the vault; see the 0.4.0
 [Compatibility / upgrade notes](#compatibility--upgrade-notes) and, for
 `0.1.x` → `0.2.0`, [Compatibility and upgrade](#compatibility-and-upgrade).
 
+## [0.8.1] — 2026-12-03
+
+### Fixed
+
+- Fleet compatibility keeps the v0.8.0 MCP tool listing byte-for-byte when
+  `mcp.notes_gateway` is absent. Conversation window sizes accept zero and reject
+  negative values at call time.
+- Fleet and two-stage recall apply explicit adapter modes, enforce completion
+  deadlines, and count running workers against configured concurrency limits.
+  Under an explicit clearance, two-stage metrics count visible results.
+- Configured notes gateways use `search` and `read`. QMD coverage filters
+  admitted hits. Invalid gateway timeouts produce `config_error`.
+- Trigram search ranks CJK short words by bounded BM25 relevance, returns
+  numeric raw scores, and reports fallback when the segmenter is unavailable.
+- OKF v0.3 bundle lint and validation check root index metadata. Wikilink conversion protects fenced, inline and indented code. Normalization
+  preserves the original status text. Reimport flags a changed pending classification for
+  review.
+- Pipeline summaries restrict codes and count keys to the documented vocabulary.
+  Shadow logs refuse symlinks, hard links and non-regular destinations.
+
+### Upgrade notes
+
+- Keep the current `fleet_compat` setting. With notes gateway configuration
+  absent, legacy routing stays in effect. To opt in, configure the factory,
+  review its clearance, and set a finite timeout above zero and at most 300
+  seconds. Remove the gateway stanza and restart MCP to roll back its routing.
+- Default OKF exports stay byte-compatible with v0.8.0. Choose
+  `--okf-version 0.3` explicitly. Review both new imports and existing staged
+  candidates under the stricter classification rules before approval.
+- Configure recall budgets and a dedicated shadow log using the
+  [local operations guide](docs/local-ops-config.md). Shadow evaluation runs
+  separately with its own total timeout. A busy shadow slot drops the next
+  evaluation. A log failure is recorded in server logs.
+- Reuse existing CJK indexes. Install the runtime distribution for shared
+  segmentation and alias expansion, or expect visible fallback. Deploy the
+  three readonly files together and check the health and search routes.
+  [Readonly service upgrade](docs/READONLY-SERVICE-UPGRADE.md)
+- For a local rollback, restore the previous binary or three-file readonly
+  deployment and its configuration. The release adds no vault migration.
+
+### Known issues
+
+- The standalone readonly deployment without the memfw package can return
+  literal matches while alias expansion reports unavailable.
+- Shadow rows record up to 20 admitted IDs across primary and shadow results.
+  OKF import reports can include absolute paths to local bundles and candidates.
+  Review paths before sharing those reports.
+- Explicitly empty OKF privacy or sensitivity is treated conservatively on
+  import. Normalization reports the conflict for manual review.
+
 ## [0.8.0] — 未发布
 
 Provisional candidate on `codex/release-080-preview`. This is a local

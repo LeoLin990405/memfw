@@ -1372,7 +1372,7 @@ def _build_search_results(
             score = fts_floor * norm if fts_floor is not None else norm
             if previous_score is not None:
                 score = min(score, previous_score)
-            raw_score = None
+            raw_score = -rel  # Match SQLite BM25's lower-is-better convention.
         else:
             score, raw_score, _used_bm25 = _score_from_raw(None, rank)
             if previous_score is not None:
@@ -1515,7 +1515,7 @@ def search_vault(
         tokenizer = _index_tokenizer(connection)
         resolved_terms: list[str] | None = None
         term_note = None
-        if len(needle) > 2:
+        if len(needle) > 2 or (tokenizer == "trigram" and _has_cjk(needle)):
             resolved_terms, term_note = _resolve_query_terms(needle, tokenizer)
         try:
             concepts = _resolve_concepts_dir(base)

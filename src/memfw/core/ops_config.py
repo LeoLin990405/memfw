@@ -47,7 +47,6 @@ _MAX_VAULT_YAML_BYTES: Final = 262_144
 _MAX_PIPELINE_STAGES: Final = 64
 
 _STAGE_NAME_RE: Final = re.compile(r"^[a-z][a-z0-9_-]{0,63}$")
-_SAFE_CODE_RE: Final = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}$")
 _SAFE_TIME_RE: Final = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z$")
 _EMAIL_RE: Final = re.compile(
     r"^[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+"
@@ -57,6 +56,17 @@ _EMAIL_RE: Final = re.compile(
 _CONTROL_RE: Final = re.compile(r"[\x00-\x1f\x7f]")
 _HEALTHY_RESULTS: Final = frozenset({"ok", "published", "unchanged", "skipped", "busy"})
 _UNHEALTHY_STATUSES: Final = frozenset({"failed", "error", "unhealthy", "degraded"})
+_STAGE_STATES: Final = _HEALTHY_RESULTS | _UNHEALTHY_STATUSES | {
+    "running", "publishing", "ready", "never_run",
+}
+_STAGE_FAILURES: Final = frozenset({
+    "setup_error", "inputs_unavailable", "build_failed", "verify_failed", "shrink_refused",
+    "publish_failed", "post_publish_failed", "status_unreadable", "unreadable_status",
+})
+_STAGE_WARNINGS: Final = frozenset({
+    "status_unreadable", "previous_artifact_restored", "freshness_unavailable", "extra_rejected",
+})
+_STAGE_COUNT_KEYS: Final = frozenset({"items", "skipped"})
 
 
 @dataclass(frozen=True, slots=True)
@@ -516,24 +526,43 @@ def _read_regular_json(path: Path, *, dir_fd: int | None = None) -> Mapping[str,
     return parsed if isinstance(parsed, Mapping) else None
 
 
+def _safe_stage_number(value: Any) -> bool:
+    # Check the integer range before any float conversion.
+    if isinstance(value, bool):
+        return False
+    if isinstance(value, int):
+        return -(2**63) <= value <= 2**63 - 1
+    return isinstance(value, float) and math.isfinite(value)
+
+
 def _sanitize_stage_summary(
     stage_name: str, payload: Mapping[str, Any]
 ) -> tuple[dict[str, Any], bool]:
     """Keep only safe summary scalars/codes from one pipeline stage ``status.json``."""
 
     summary: dict[str, Any] = {"stage": stage_name}
-    for key in ("kind", "status", "state", "result"):
+    # The stage already identifies itself through its configured directory.
+    # Free-form kind, extension count keys and adapter error details stay local.
+    invalid_status = False
+    for key in ("status", "state", "result"):
         val = payload.get(key)
-        if isinstance(val, str) and _SAFE_CODE_RE.fullmatch(val):
+        if isinstance(val, str) and val in (_STAGE_STATES | _STAGE_FAILURES):
             summary[key] = val
+        elif key in payload:
+            invalid_status = True
+            summary[key] = "unknown"
     for key in ("ok", "stale"):
         val = payload.get(key)
         if isinstance(val, bool):
             summary[key] = val
+    invalid_number = False
     for key in ("exit_code", "lag_seconds"):
-        val = payload.get(key)
-        if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val):
-            summary[key] = val
+        if key in payload:
+            val = payload[key]
+            if _safe_stage_number(val):
+                summary[key] = val
+            else:
+                invalid_number = True
     for key in ("updated_at", "finished_at", "published_at", "source_as_of"):
         val = payload.get(key)
         if isinstance(val, str) and _SAFE_TIME_RE.fullmatch(val):
@@ -545,13 +574,11 @@ def _sanitize_stage_summary(
         if isinstance(f_stale, bool):
             summary["stale"] = summary.get("stale", False) or f_stale
         f_lag = freshness.get("lag_seconds")
-        if (
-            "lag_seconds" not in summary
-            and isinstance(f_lag, (int, float))
-            and not isinstance(f_lag, bool)
-            and math.isfinite(f_lag)
-        ):
-            summary["lag_seconds"] = f_lag
+        if "lag_seconds" not in summary and "lag_seconds" in freshness:
+            if _safe_stage_number(f_lag):
+                summary["lag_seconds"] = f_lag
+            else:
+                invalid_number = True
         f_as_of = freshness.get("source_as_of")
         if (
             "source_as_of" not in summary
@@ -564,11 +591,10 @@ def _sanitize_stage_summary(
         safe_counts = {
             k: v
             for k, v in raw_counts.items()
-            if isinstance(k, str)
-            and _SAFE_CODE_RE.fullmatch(k)
+            if k in _STAGE_COUNT_KEYS
             and isinstance(v, int)
             and not isinstance(v, bool)
-            and v >= 0
+            and 0 <= v <= 2**63 - 1
         }
         if safe_counts:
             summary["counts"] = safe_counts
@@ -578,14 +604,14 @@ def _sanitize_stage_summary(
         if isinstance(raw_list, list):
             if key == "errors" and len(raw_list) > 0:
                 had_raw_errors = True
-            safe_codes = [
-                item
+            allowed = _STAGE_FAILURES if key == "errors" else _STAGE_WARNINGS
+            fallback = "redacted_error" if key == "errors" else "redacted_warning"
+            summary[key] = list(dict.fromkeys(
+                item if isinstance(item, str) and item in allowed else fallback
                 for item in raw_list[:16]
-                if isinstance(item, str) and _SAFE_CODE_RE.fullmatch(item)
-            ]
-            if key == "errors" and had_raw_errors and not safe_codes:
-                safe_codes = ["redacted_error"]
-            summary[key] = safe_codes
+            ))
+    if invalid_number:
+        summary.setdefault("errors", []).append("invalid_number")
 
     status_lower = str(summary.get("status") or "").lower()
     state_lower = str(summary.get("state") or "").lower()
@@ -594,9 +620,10 @@ def _sanitize_stage_summary(
         summary.get("ok") is False
         or summary.get("stale") is True
         or (isinstance(summary.get("exit_code"), (int, float)) and summary["exit_code"] != 0)
-        or status_lower in _UNHEALTHY_STATUSES
-        or state_lower in _UNHEALTHY_STATUSES
-        or (bool(result_lower) and result_lower not in _HEALTHY_RESULTS)
+        or invalid_status
+        or status_lower in (_UNHEALTHY_STATUSES | _STAGE_FAILURES)
+        or state_lower in (_UNHEALTHY_STATUSES | _STAGE_FAILURES)
+        or result_lower in (_UNHEALTHY_STATUSES | _STAGE_FAILURES | {"never_run"})
         or had_raw_errors
         or bool(summary.get("errors"))
     )

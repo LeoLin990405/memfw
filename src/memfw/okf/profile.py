@@ -221,6 +221,33 @@ def parse_frontmatter(text: str) -> tuple[dict[str, Any] | None, str, str | None
     return loaded, text[match.end() :], None
 
 
+def bundle_index_issues(data: bytes | None) -> list[str]:
+    """Validate the root index, preserving the v0.2 version-only frontmatter."""
+    if data is None:
+        return ["okf_missing_index"]
+    try:
+        front, _, error = parse_frontmatter(data.decode("utf-8"))
+    except UnicodeDecodeError:
+        return ["okf_invalid_index"]
+    if front is None or error is not None:
+        return ["okf_invalid_index"]
+    version = front.get("okf_version")
+    if str(version) == "0.2":
+        return []
+    if str(version) != OKF_V03_VERSION:
+        return ["okf_index_field:okf_version"]
+    return [
+        f"okf_index_field:{key}" for key in ("title", "description")
+        if not isinstance(front.get(key), str) or not front[key].strip()
+    ] + (
+        ["okf_index_field:license"]
+        if "license" in front and (
+            not isinstance(front["license"], str) or not front["license"].strip()
+        )
+        else []
+    )
+
+
 def normalize_tags_value(raw: Any) -> list[str]:
     """Normalize OKF ``tags`` (§2.1: list of strings or scalar as one-item list)."""
     if is_absent(raw):
@@ -466,8 +493,8 @@ class WikilinkStats:
         }
 
 
-def _iter_line_segments_outside_inline_code(line: str) -> list[tuple[bool, str]]:
-    """Split ``line`` into ``(is_code, segment)`` using CommonMark backtick matching."""
+def _inline_code_segments(line: str) -> list[tuple[bool, str]]:
+    """Split a paragraph into prose and exact-run backtick code spans."""
     segments: list[tuple[bool, str]] = []
     n = len(line)
     pos = 0
@@ -478,6 +505,9 @@ def _iter_line_segments_outside_inline_code(line: str) -> list[tuple[bool, str]]
             while tick_end < n and line[tick_end] == "`":
                 tick_end += 1
             tick_len = tick_end - pos
+            if _is_escaped(line, pos):
+                pos += 1
+                continue
             # Search for matching exact-length closing backtick run.
             search = tick_end
             close_pos = -1
@@ -519,33 +549,53 @@ def _is_closing_fence(stripped_line: str, fence_char: str, fence_len: int) -> bo
     return s[run:].strip(" \t") == ""
 
 
-def _strip_code_spans(body: str) -> str:
-    """Return ``body`` with fenced code blocks and inline code spans blanked out."""
-    out_lines: list[str] = []
+def _markdown_segments(body: str) -> list[tuple[bool, str]]:
+    """Split Markdown into code and prose, keeping source bytes in order."""
+    segments: list[tuple[bool, str]] = []
+    prose: list[str] = []
     fence_char: str | None = None
     fence_len = 0
-    for line in body.splitlines():
+
+    def flush_prose() -> None:
+        if prose:
+            segments.extend(_inline_code_segments("".join(prose)))
+            prose.clear()
+
+    for line in body.splitlines(keepends=True):
+        stripped = line.rstrip("\r\n")
         if fence_char is not None:
-            if _is_closing_fence(line, fence_char, fence_len):
+            if _is_closing_fence(stripped, fence_char, fence_len):
                 fence_char = None
-                fence_len = 0
-            out_lines.append("")
+            segments.append((True, line))
             continue
-        m = _FENCE_OPEN_RE.match(line)
-        if m:
-            marker = m.group(1)
-            info_str = m.group(2)
-            # CommonMark: backtick fence info string may not contain backticks.
-            if marker[0] == "~" or "`" not in info_str:
-                fence_char = marker[0]
-                fence_len = len(marker)
-                out_lines.append("")
+        if not stripped.strip():
+            flush_prose()
+            segments.append((False, line))
+            continue
+
+        if not prose and (line.startswith("    ") or line.startswith("\t")):
+            segments.append((True, line))
+            continue
+        match = _FENCE_OPEN_RE.match(stripped)
+        if match:
+            marker, info = match.groups()
+            if marker[0] == "~" or "`" not in info:
+                flush_prose()
+                fence_char, fence_len = marker[0], len(marker)
+                segments.append((True, line))
                 continue
-        non_code = "".join(
-            seg for is_code, seg in _iter_line_segments_outside_inline_code(line) if not is_code
-        )
-        out_lines.append(non_code)
-    return "\n".join(out_lines)
+        prose.append(line)
+
+    flush_prose()
+    return segments
+
+
+def _strip_code_spans(body: str) -> str:
+    """Blank out code while preserving line breaks for prose checks."""
+    return "".join(
+        "".join(char for char in segment if char in "\r\n") if is_code else segment
+        for is_code, segment in _markdown_segments(body)
+    )
 
 
 def _is_escaped(text: str, pos: int) -> bool:
@@ -689,34 +739,11 @@ def convert_wikilinks(
 
         return _WIKILINK_RE.sub(_sub, segment)
 
-    out_lines: list[str] = []
-    fence_char: str | None = None
-    fence_len = 0
-    for line in body.splitlines(keepends=True):
-        stripped_line = line.rstrip("\r\n")
-        if fence_char is not None:
-            if _is_closing_fence(stripped_line, fence_char, fence_len):
-                fence_char = None
-                fence_len = 0
-            out_lines.append(line)
-            continue
-        m = _FENCE_OPEN_RE.match(stripped_line)
-        if m:
-            marker = m.group(1)
-            info_str = m.group(2)
-            if marker[0] == "~" or "`" not in info_str:
-                fence_char = marker[0]
-                fence_len = len(marker)
-                out_lines.append(line)
-                continue
-        eol = line[len(stripped_line) :]
-        rebuilt = "".join(
-            seg if is_code else _replace_plain_segment(seg)
-            for is_code, seg in _iter_line_segments_outside_inline_code(stripped_line)
-        )
-        out_lines.append(rebuilt + eol)
-
-    return "".join(out_lines), WikilinkStats(
+    converted = "".join(
+        segment if is_code else _replace_plain_segment(segment)
+        for is_code, segment in _markdown_segments(body)
+    )
+    return converted, WikilinkStats(
         resolved=resolved,
         unresolved=unresolved,
         ambiguous=ambiguous,

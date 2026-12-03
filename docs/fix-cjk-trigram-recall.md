@@ -1,0 +1,29 @@
+# Trigram recall for CJK queries
+
+The read-only search used by the CLI, HTTP service and MCP segments CJK runs
+with the same query-term builder as the unicode61 library search. It retains
+the existing trigram rules for non-CJK runs. Existing trigram indexes work
+without a rebuild.
+
+## Regression scenarios
+
+- A query for `现在负责备份迁移的是哪台机器？` retrieves records containing
+  `备份` and `迁移` without handing the full clause to SQLite as a single term.
+- Non-CJK queries retain their IDs, order and scores on the same index.
+- If the shared segmenter cannot load, any CJK query, including one- and
+  two-character queries, continues through fallback matching and reports
+  `degraded: true` with a query-terms error.
+
+## Short-word relevance
+
+Short terms that cannot match a trigram contribute to the substring score.
+Rank substring-only hits by descending relevance, breaking ties by ascending ID.
+Return a numeric `raw_score` for those hits with the same lower-is-better sign
+convention as SQLite BM25. FTS matches keep their existing relative order.
+
+For a two-term query, if A matches both terms and B matches one, A's relevance
+must be at least B's when the additional term's inverse document frequency
+(IDF) is at least that of the shared term. For example, when `备份` is at least as
+rare as `迁移`, a record matching `备份迁移` must score at least as high as one
+matching only `迁移`. A frequently occurring additional term can contribute
+less than repeated hits on a rare term.

@@ -874,3 +874,54 @@ def test_adversarial_i3_i4_i5_m1_m3_normalize_import_wikilinks_and_paths(
     assert resolve_okf_path("notes/a.md", "https://example.com/b.md") is None
     assert resolve_okf_path("notes/a.md", "urn:memfw:123") is None
 
+
+
+@pytest.mark.parametrize("index_front", [None, {"okf_version": "0.3"}])
+def test_bundle_entry_points_report_missing_root_fields(tmp_path: Path, index_front) -> None:
+    bundle = tmp_path / "bundle"
+    _write_md(bundle / "note.md", _valid_concept(), "body")
+    if index_front is not None:
+        _write_md(bundle / "index.md", index_front, "index")
+    assert not lint_okf(bundle).ok
+    assert not validate_okf_bundle(bundle).valid
+    assert any("index.md" in error for error in normalize_okf(bundle, dry_run=True).warnings)
+
+
+def test_reimport_reports_pending_classification_change(tmp_path: Path) -> None:
+    repository = Repository(tmp_path / "vault")
+    repository.init()
+    bundle = tmp_path / "bundle"
+    note = bundle / "note.md"
+    _write_md(note, _valid_concept(**{"x-memfw-privacy": "public"}), "body")
+    original = import_okf(bundle, repository.root, dry_run=False)
+    assert original.items[0].status == "staged"
+    _write_md(note, _valid_concept(**{"x-memfw-privacy": "local-private"}), "body")
+    reimport = import_okf(bundle, repository.root)
+    assert reimport.items[0].status == "classification_changed"
+
+
+def test_markdown_multiline_code_and_indented_code_are_preserved() -> None:
+    body = "`start\n[[target]] end`\n\n    [[target]]\n\n[[target]]\n"
+    converted, stats = convert_wikilinks(body, "note.md", ["note.md", "target.md"])
+    assert converted == body.removesuffix("[[target]]\n") + "[target](target.md)\n"
+    assert stats.resolved == 1
+
+
+def test_normalize_keeps_exact_original_status() -> None:
+    text = "---\ntype: note\nstatus: '  Active  '\n---\nBody\n"
+    rendered, _, errors = normalize_concept_text("note.md", text)
+    assert not errors
+    assert rendered is not None
+    assert yaml.safe_load(rendered.split("---")[1])["x-memfw-status-original"] == "  Active  "
+
+
+def test_default_export_retains_v02_bytes(tmp_path: Path) -> None:
+    repository = Repository(tmp_path / "vault")
+    repository.init()
+    repository.add("One", "[[two]]", memory_id="one")
+    repository.add("Two", "body", memory_id="two")
+    out = tmp_path / "export"
+    export_okf(repository.root, out, now=FROZEN_NOW)
+    assert "(/one.md)" in (out / "index.md").read_text()
+    assert "[[two]]" in (out / "one.md").read_text()
+    assert "wikilinks" not in json.loads((out / "manifest.json").read_text())

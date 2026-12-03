@@ -30,6 +30,7 @@ from .profile import (
     UNPREFIXED_TO_MEMFW,
     VALID_STATUSES,
     VALID_TYPES,
+    bundle_index_issues,
     canonical_compare_value,
     is_absent,
     normalize_tags_value,
@@ -68,6 +69,7 @@ class OkfNormalizeResult:
     items: list[OkfNormalizeItem] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
     unified_diff: str = ""
+    warnings: list[str] = field(default_factory=list)
 
     @property
     def ok(self) -> bool:
@@ -84,6 +86,7 @@ class OkfNormalizeResult:
             "diff_path": str(self.diff_path) if self.diff_path is not None else None,
             "items": [item.as_dict() for item in self.items],
             "errors": list(self.errors),
+            **({"warnings": list(self.warnings)} if self.warnings else {}),
         }
 
 
@@ -306,8 +309,8 @@ def normalize_concept_text(
             unmapped_status = True
         if forced_status is not None:
             final_status = forced_status
-        if raw_status_str != final_status or raw_status_str not in VALID_STATUSES:
-            memfw_keys.setdefault("x-memfw-status-original", raw_status_str)
+        if raw_status_val != final_status or raw_status_str not in VALID_STATUSES:
+            memfw_keys.setdefault("x-memfw-status-original", raw_status_val)
     else:
         final_status = forced_status or "draft"
 
@@ -415,6 +418,10 @@ def normalize_okf(
 
     planned_outputs: list[tuple[str, str, OkfNormalizeItem]] = []
     errors: list[str] = []
+    warnings = (
+        [f"index.md: {issue}" for issue in bundle_index_issues(file_entries.get("index.md"))]
+        if stat.S_ISDIR(src_st.st_mode) else []
+    )
     for rel, raw_bytes in sorted(file_entries.items()):
         name = Path(rel).name
         if not rel.endswith(".md") or name in RESERVED_FILES:
@@ -440,6 +447,7 @@ def normalize_okf(
             items=[item for _, _, item in planned_outputs],
             errors=errors,
             unified_diff=combined_diff,
+            warnings=warnings,
         )
 
     out_resolved = out_path.expanduser().resolve()
@@ -484,6 +492,7 @@ def normalize_okf(
         items=written_items,
         errors=[],
         unified_diff=combined_diff,
+        warnings=warnings,
     )
 
 

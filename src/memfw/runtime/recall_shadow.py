@@ -154,7 +154,8 @@ def append_recall_shadow(
         with _open_parent(target) as parent_fd:
             descriptor = os.open(target.name, flags, 0o600, dir_fd=parent_fd)
             try:
-                if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+                metadata = os.fstat(descriptor)
+                if not stat.S_ISREG(metadata.st_mode) or metadata.st_nlink != 1:
                     raise RecallAdapterError("bad_shadow_log")
                 os.fchmod(descriptor, 0o600)
                 os.write(descriptor, payload)

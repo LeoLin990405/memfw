@@ -394,7 +394,10 @@ class Coordinator:
         """Start ``call`` in a daemon thread unless ``key`` is at its in-flight limit."""
 
         with self._lock:
-            if self._inflight.get(key, 0) >= limit:
+            if self._inflight.get(key, 0) >= limit or (
+                self.fanout_limit is not None
+                and sum(self._inflight.values()) >= self.fanout_limit
+            ):
                 return None
             self._inflight[key] = self._inflight.get(key, 0) + 1
         slot = _Slot()
@@ -429,6 +432,9 @@ class Coordinator:
         limit = min(limit, MAX_LIMIT)
         started = self.timer()
         deadline = started + self.total_timeout
+        # The total budget pays for resolution as well as retrieval. Reserve
+        # a short final window so a hung source cannot discard healthy hits.
+        provider_deadline = deadline - min(0.05, self.total_timeout / 10)
         active_order = tuple(name for name in self.order if self.config(name).weight > 0.0)
         active_lexical = frozenset(name for name in self.lexical() if name in active_order)
         decision = self.router.route(query, active_order, lexical=active_lexical)
@@ -437,7 +443,9 @@ class Coordinator:
             for name in decision.providers
             if name in self.providers and self.config(name).weight > 0.0
         )
-        outcomes = self._recall(query, routed, limit=limit, policy=policy, deadline=deadline)
+        outcomes = self._recall(
+            query, routed, limit=limit, policy=policy, deadline=provider_deadline,
+        )
         fatal_mismatch = self._has_fatal_embedder_mismatch(outcomes)
         fallback_reason = ""
         if (
@@ -446,10 +454,12 @@ class Coordinator:
             and not any(item.report.status == "ok" for item in outcomes.values())
         ):
             rest = tuple(name for name in active_order if name not in routed)
-            if rest and self.timer() < deadline:
+            if rest and self.timer() < provider_deadline:
                 fallback_reason = "routed_providers_failed"
                 outcomes.update(
-                    self._recall(query, rest, limit=limit, policy=policy, deadline=deadline)
+                    self._recall(
+                        query, rest, limit=limit, policy=policy, deadline=provider_deadline,
+                    )
                 )
         tried = tuple(name for name in active_order if name in outcomes)
         if self._has_fatal_embedder_mismatch(outcomes):
@@ -706,6 +716,9 @@ class Coordinator:
                 provider = self.providers[name]
                 config = self.config(name)
                 began = self.timer()
+                if began >= deadline:
+                    outcomes[name] = _Outcome(ProviderReport(name, "timeout", "timeout"), [])
+                    continue
                 fetch = min(limit * config.overfetch, config.budget.max_candidates)
                 slot = self._spawn(
                     f"provider:{name}",
@@ -717,8 +730,11 @@ class Coordinator:
                     continue
                 running.append((name, slot, began, began + config.budget.timeout_seconds, fetch))
             for name, slot, began, own_deadline, fetch in running:
-                wait = min(own_deadline, deadline) - self.timer()
-                if not slot.done.wait(timeout=max(0.0, wait)):
+                cutoff = min(own_deadline, deadline)
+                if (
+                    not slot.done.wait(timeout=max(0.0, cutoff - self.timer()))
+                    or slot.finished_at > cutoff
+                ):
                     outcomes[name] = _Outcome(
                         ProviderReport(name, "timeout", "timeout", self._ms(began)), []
                     )
@@ -789,6 +805,9 @@ class Coordinator:
             resolver = self.resolvers.get(kind)  # type: ignore[call-overload]
             if resolver is None:
                 continue
+            if self.timer() >= deadline:
+                degraded[kind] = "timeout"
+                continue
             refs = sorted(by_kind[kind])
             slot = self._spawn(f"resolver:{kind}", 1, _resolver_call(resolver, refs))
             if slot is None:
@@ -796,7 +815,10 @@ class Coordinator:
                 continue
             running.append((kind, refs, slot))
         for kind, refs, slot in running:
-            if not slot.done.wait(timeout=max(0.0, deadline - self.timer())):
+            if (
+                not slot.done.wait(timeout=max(0.0, deadline - self.timer()))
+                or slot.finished_at > deadline
+            ):
                 degraded[kind] = "timeout"
                 continue
             if slot.error is not None:

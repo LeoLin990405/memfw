@@ -667,3 +667,20 @@ def test_search_vault_uses_configured_concepts_dir_when_default_missing(tmp_path
     found = search_vault(root, "gizmo")
     assert len(found["results"]) == 1
 
+
+
+@pytest.mark.parametrize("lag", [10**400, float("inf")], ids=["huge", "infinite"])
+def test_pipeline_status_rejects_unbounded_values_and_unknown_codes(tmp_path: Path, lag):
+    stage = tmp_path / "stage"
+    stage.mkdir()
+    (stage / "status.json").write_text(json.dumps({
+        "ok": True, "result": "published", "lag_seconds": lag,
+        "counts": {"items": 2, "SYNTH_ARBITRARY_LABEL": 1},
+        "warnings": ["extra_rejected", "SYNTH_ARBITRARY_LABEL"],
+    }))
+    summary = read_pipeline_state_summary(tmp_path)
+    payload = summary["stages"]["stage"]
+    assert payload["counts"] == {"items": 2}
+    assert payload["warnings"] == ["extra_rejected", "redacted_warning"]
+    assert "lag_seconds" not in payload
+    assert summary["unhealthy_stages"] == ["stage"]

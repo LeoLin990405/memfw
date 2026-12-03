@@ -1679,6 +1679,21 @@ def _search_two_stage(
         payload_degraded = True
         if "embedder_mismatch" not in errors:
             errors.append("embedder_mismatch")
+    metrics = result.metrics.as_dict()
+    notes = note_rows(result.segments, clearance=runtime.clearance)
+    if runtime.clearance is not None:
+        # Pre-clearance candidate totals can reveal even hits beyond the page.
+        # Preserve detailed metrics for callers without a clearance boundary.
+        metrics.update(
+            returned=len(rows), resolved=len(rows), dropped={},
+            privacy_source_mismatch=0, resolver_errors=0,
+        )
+        for report in metrics["providers"]:
+            kept = sum(report["name"] in row["providers"] for row in rows)
+            report.update(candidates=kept, invalid=0, kept=kept)
+        metrics.pop("segments", None)
+        if notes:
+            metrics["segments"] = len(notes)
     payload: dict[str, Any] = {
         "mode": "two_stage",
         "policy": policy,
@@ -1692,14 +1707,13 @@ def _search_two_stage(
         "model_versions": {},
         "results": rows,
         "recall": labels.as_dict(),
-        "recall_metrics": result.metrics.as_dict(),
+        "recall_metrics": metrics,
     }
     if ambiguities:
         payload["ambiguity"] = ambiguities
     if degraded_sources:
         # Only when a provider's page was degraded: otherwise the shape is unchanged.
         payload["degraded_sources"] = sorted(degraded_sources)
-    notes = note_rows(result.segments, clearance=runtime.clearance)
     if notes:
         # Only when a notes resolver answered: memory-only output is unchanged.
         payload["notes"] = notes

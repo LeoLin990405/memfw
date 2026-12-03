@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import hashlib
+import logging
 import os
 import sqlite3
 import threading
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -269,6 +270,7 @@ class Runtime:
         self.total_timeout = total_timeout
         self.recall_inflight = InflightRegistry()
         self._shadow_recall_inflight = InflightRegistry()
+        self._shadow_recall_job = threading.Lock()
         #: Slot builds still running after their deadline, per slot name (C2).
         self.context_inflight = SlotInflight()
         self.context_slot_timeouts = dict(CONTEXT_SLOT_TIMEOUTS)
@@ -1160,8 +1162,7 @@ class Runtime:
         root = repository.root
 
         # Imported here so callers that never recall never load them.
-        from memfw.ports import RecallBudget
-        from memfw.recall import Coordinator, ProviderConfig
+        from memfw.recall import Coordinator
         from memfw.recall.builtin import default_resolvers
 
         moment = datetime.now(UTC)
@@ -1203,29 +1204,11 @@ class Runtime:
             max_inflight=inflight_cap,
             **provider_kwargs,
         )
-        taken = {str(getattr(provider, "name", "")) for provider in providers} | configs.keys()
-
-        def adapter_providers() -> tuple[list[Any], dict[str, Any]]:
-            selected: list[Any] = []
-            configured: dict[str, Any] = {}
-            for adapter in self.recall_adapters(repository, taken=tuple(taken)):
-                name = adapter.provider.name
-                if name in taken or name in configured:
-                    raise RecallAdapterError("duplicate_name")
-                selected.append(adapter.provider)
-                timeout = source_timeouts.get(name, adapter.timeout_seconds or provider_timeout)
-                configured[name] = ProviderConfig(
-                    weight=adapter.weight,
-                    budget=RecallBudget(timeout_seconds=timeout),
-                    max_inflight=inflight_cap,
-                )
-            return selected, configured
-
-        # Vaults with legacy adapter entries have no explicit mode and still fuse them.
-        if wiring.adapter_mode == "on" or (
-            wiring.adapter_mode == "off" and not wiring.adapter_mode_set
-        ):
-            active_adapters, adapter_configs = adapter_providers()
+        taken = tuple(str(provider.name) for provider in providers)
+        if wiring.adapters_in_primary:
+            active_adapters, adapter_configs = self._adapter_providers(
+                repository, taken, provider_timeout, source_timeouts, inflight_cap,
+            )
             providers.extend(active_adapters)
             configs.update(adapter_configs)
         filter_policy = self._filter_policy(
@@ -1241,26 +1224,28 @@ class Runtime:
 
         catalog_enabled = os.environ.get("MEMFW_CATALOG_ADMIT_RECALL") == "1"
         catalog_database = os.environ.get("MEMFW_CATALOG_DB") if catalog_enabled else None
-        catalog_tombstones = _CatalogTombstones(catalog_database) if catalog_database else None
-        catalog_admission: Callable[[Any, Any, datetime], Any] | None = None
-        if catalog_enabled:
+        def catalog_admission_for(
+            tombstones: _CatalogTombstones | None,
+        ) -> Callable[[Any, Any, datetime], Any] | None:
+            if not catalog_enabled:
+                return None
+
             from memfw.recall.policy import Verdict, catalog_evaluate
 
             def admit_with_tombstone(meta: Any, policy: Any, now: datetime) -> Any:
                 tombstone = None
-                if meta is not None and catalog_tombstones is not None:
+                if meta is not None and tombstones is not None:
                     try:
-                        tombstone = catalog_tombstones.get(meta.memory_id)
+                        tombstone = tombstones.get(meta.memory_id)
                     except ValueError:
                         return Verdict("missing_meta")
                 return catalog_evaluate(meta, policy, now=now, tombstone=tombstone)
 
-            # Without a configured database the coordinator keeps its previous
-            # flag-on path; with one, catalog admission also guards the first pass.
-            catalog_admission = admit_with_tombstone
+            return admit_with_tombstone
 
         def make_coordinator(
             selected: list[Any], configured: dict[str, Any], inflight: InflightRegistry,
+            timeout: float, admission: Callable[[Any, Any, datetime], Any] | None,
         ) -> Coordinator:
             if change_event_mode == "only":
                 event_overfetch = max(1, (50 + limit - 1) // max(1, limit))
@@ -1278,15 +1263,17 @@ class Runtime:
                 ),
                 configs=configured,
                 inflight=inflight,
-                total_timeout=total_timeout,
+                total_timeout=timeout,
                 fanout_limit=fanout_limit,
                 fusion=wiring.fusion,
                 # The filter and open-question labels use the same instant.
                 clock=lambda: moment,
-                admission=catalog_admission if catalog_database else None,
+                admission=admission if catalog_database else None,
             )
 
-        def recheck_catalog(result: RecallResult) -> RecallResult:
+        def recheck_catalog(
+            result: RecallResult, catalog_admission: Callable[[Any, Any, datetime], Any] | None,
+        ) -> RecallResult:
             if catalog_admission is None:
                 return result
             # Recheck the vault document with the same active tombstone view.
@@ -1315,85 +1302,146 @@ class Runtime:
                 metrics=replace(result.metrics, returned=len(kept_hits), dropped=dropped),
             )
 
-        try:
-            coordinator = make_coordinator(providers, configs, self.recall_inflight)
-            result = recheck_catalog(coordinator.search(query, limit=limit, policy=filter_policy))
-            result = _with_open_question_labels(
-                repository,
-                result,
-                filter_policy,
-                now=moment,
-                keep=self._question_keep(),
-                lifecycle=lifecycle,
+        def search_providers(
+            selected: list[Any], configured: dict[str, Any], inflight: InflightRegistry,
+            timeout: float, result_limit: int,
+        ) -> RecallResult:
+            tombstones = _CatalogTombstones(catalog_database) if catalog_database else None
+            admission = catalog_admission_for(tombstones)
+            try:
+                coordinator = make_coordinator(selected, configured, inflight, timeout, admission)
+                return recheck_catalog(
+                    coordinator.search(query, limit=result_limit, policy=filter_policy), admission,
+                )
+            finally:
+                if tombstones is not None:
+                    tombstones.close()
+
+        result = search_providers(providers, configs, self.recall_inflight, total_timeout, limit)
+        result = _with_open_question_labels(
+            repository,
+            result,
+            filter_policy,
+            now=moment,
+            keep=self._question_keep(),
+            lifecycle=lifecycle,
+        )
+        errors: tuple[str, ...] = ()
+        if self.record_access():
+            keep = self._access_keep(change_event_mode)
+            errors = _touch_returned(repository, [hit.memory_id for hit in result.hits], keep)
+
+        def evaluate_shadow(deadline: float) -> tuple[list[str], dict[str, str]]:
+            selected, configured = self._adapter_providers(
+                repository, taken, provider_timeout, source_timeouts, inflight_cap,
             )
-            errors: tuple[str, ...] = ()
-            if self.record_access():
-                # A hit withheld by clearance must not feed access or tier signals.
-                keep = self._access_keep(change_event_mode)
-                errors = _touch_returned(repository, [hit.memory_id for hit in result.hits], keep)
-            log_result = result
-            if wiring.adapter_mode == "shadow" and wiring.shadow_log is not None:
-                # Primary recall is complete. Shadow evaluation owns its deadline,
-                # inflight slots (including resolvers), ranking and hit window.
-                try:
-                    shadow_providers, shadow_configs = adapter_providers()
-                    if shadow_providers:
-                        shadow = make_coordinator(
-                            shadow_providers, shadow_configs, self._shadow_recall_inflight,
-                        ).search(
-                            query,
-                            limit=min(MAX_LIMIT, max(limit * 3, limit + 16)),
-                            policy=filter_policy,
-                        )
-                        shadow = recheck_catalog(shadow)
-                        log_result = replace(
-                            result,
-                            hits=(*result.hits, *shadow.hits),
-                            labels=replace(
-                                result.labels,
-                                degraded={**result.labels.degraded, **shadow.labels.degraded},
-                            ),
-                        )
-                except Exception:  # noqa: BLE001 - optional adapter setup/evaluation is best effort
-                    log_result = replace(
-                        result,
-                        labels=replace(
-                            result.labels,
-                            degraded={**result.labels.degraded, "shadow": "shadow_adapter_error"},
-                        ),
-                    )
-        finally:
-            if catalog_tombstones is not None:
-                catalog_tombstones.close()
-        if wiring.shadow_log is not None and wiring.adapter_mode in {"shadow", "on"}:
-            errors = self._append_recall_shadow(
-                wiring,
-                repository,
-                query,
-                source,
-                log_result,
-                started,
-                errors,
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return [], {"shadow": "timeout"}
+            if not selected:
+                return [], {}
+            shadow = search_providers(
+                selected, configured, self._shadow_recall_inflight,
+                remaining, min(MAX_LIMIT, max(limit * 3, limit + 16)),
             )
+            return [hit.memory_id for hit in shadow.hits], dict(shadow.labels.degraded)
+
+        self.record_recall_shadow(
+            wiring, repository, query, source, [hit.memory_id for hit in result.hits],
+            result.labels.degraded, started=started, timeout=total_timeout,
+            evaluate=evaluate_shadow,
+        )
         answered = set(result.labels.providers)
         seen = {name: captured[name] for name in list(captured) if name in answered}
         return RecallOutcome(result=result, observed=seen, errors=errors)
 
-    def _append_recall_shadow(
+    def record_recall_shadow(
         self,
         wiring: RecallWiring,
         repository: Repository,
         query: str,
         source: str,
-        result: RecallResult,
+        ids: Sequence[str],
+        degraded: Mapping[str, str],
+        *,
         started: float,
-        errors: tuple[str, ...],
-    ) -> tuple[str, ...]:
-        """Best-effort zero-body line. A write failure does not drop hits.
+        timeout: float,
+        evaluate: Callable[[float], tuple[list[str], dict[str, str]]],
+        keep: Callable[[MemoryDocument], bool] | None = None,
+    ) -> None:
+        """Write an on-mode trace or start one bounded, isolated shadow job."""
+        if wiring.shadow_log is None or wiring.adapter_mode == "off":
+            return
+        if wiring.adapter_mode == "on":
+            self._write_recall_shadow(
+                wiring, repository, query, source, ids, degraded, started, keep,
+            )
+            return
+        if not self._shadow_recall_job.acquire(blocking=False):
+            return
+        deadline = time.monotonic() + timeout
 
-        Only clearance-admitted ids are written (BLOCKER-2); overlong or
-        malformed ids are dropped one-by-one so they cannot fail the row.
-        """
+        evaluation_done = threading.Event()
+        logging_done = threading.Event()
+        completed: tuple[float, list[str], dict[str, str]] | None = None
+
+        def run_evaluation() -> None:
+            nonlocal completed
+            try:
+                try:
+                    shadow_ids, failures = evaluate(deadline)
+                except Exception:  # noqa: BLE001 - adapter setup is optional
+                    shadow_ids, failures = [], {"shadow": "shadow_adapter_error"}
+                completed = (time.monotonic(), shadow_ids, failures)
+            finally:
+                evaluation_done.set()
+                # A timed-out factory keeps its slot until it really exits.
+                logging_done.wait()
+                self._shadow_recall_job.release()
+
+        def publish() -> None:
+            try:
+                worker = threading.Thread(
+                    target=run_evaluation, name="memfw-recall-shadow-evaluate", daemon=True,
+                )
+                try:
+                    worker.start()
+                except RuntimeError:
+                    self._shadow_recall_job.release()
+                    logging.getLogger(__name__).warning("shadow_worker_unavailable")
+                    return
+                evaluation_done.wait(max(0.0, deadline - time.monotonic()))
+                result = completed
+                if result is None or result[0] > deadline:
+                    shadow_ids: list[str] = []
+                    shadow_degraded = {"shadow": "timeout"}
+                else:
+                    _, shadow_ids, shadow_degraded = result
+                self._write_recall_shadow(
+                    wiring, repository, query, source, (*ids, *shadow_ids),
+                    {**degraded, **shadow_degraded}, started, keep,
+                )
+            finally:
+                logging_done.set()
+
+        try:
+            threading.Thread(target=publish, name="memfw-recall-shadow", daemon=True).start()
+        except RuntimeError:
+            self._shadow_recall_job.release()
+            logging.getLogger(__name__).warning("shadow_worker_unavailable")
+
+    def _write_recall_shadow(
+        self,
+        wiring: RecallWiring,
+        repository: Repository,
+        query: str,
+        source: str,
+        ids: Sequence[str],
+        failures: Mapping[str, str],
+        started: float,
+        keep: Callable[[MemoryDocument], bool] | None,
+    ) -> None:
+        """Best-effort zero-body line with only clearance-admitted ids."""
 
         from .recall_shadow import append_recall_shadow
 
@@ -1406,16 +1454,15 @@ class Runtime:
         else:
             safe_source = ""
         reason = ""
-        degraded = bool(result.labels.degraded)
+        degraded = bool(failures)
         if degraded:
-            raw_reason = next(iter(result.labels.degraded.values()), "")
+            raw_reason = next(iter(failures.values()), "")
             if isinstance(raw_reason, str) and raw_reason.isascii() and all(
                 ch.isalnum() or ch in "_-:." for ch in raw_reason
             ):
                 reason = raw_reason[:64]
         clean_ids: list[str] = []
-        for hit in result.hits:
-            memory_id = hit.memory_id
+        for memory_id in ids:
             if not isinstance(memory_id, str) or not memory_id.isascii():
                 continue
             if not 1 <= len(memory_id) <= 128:
@@ -1426,7 +1473,10 @@ class Runtime:
                 document = repository.get(memory_id)
             except (MemfwError, OSError, ValueError):
                 continue
-            if self.clearance is not None and not self.privacy_admits(document):
+            try:
+                if not self.privacy_admits(document) or (keep is not None and not keep(document)):
+                    continue
+            except (MemfwError, OSError, ValueError):
                 continue
             clean_ids.append(memory_id)
         ids = tuple(dict.fromkeys(clean_ids))
@@ -1444,8 +1494,33 @@ class Runtime:
                 reason=reason,
             )
         except (OSError, RecallAdapterError, ValueError):
-            return (*errors, "shadow_log_failed")
-        return errors
+            logging.getLogger(__name__).warning("shadow_log_failed")
+
+    def _adapter_providers(
+        self,
+        repository: Repository,
+        taken: Sequence[str],
+        provider_timeout: float,
+        source_timeouts: Mapping[str, float],
+        inflight_cap: int,
+    ) -> tuple[list[Any], dict[str, Any]]:
+        from memfw.ports import RecallBudget
+        from memfw.recall import ProviderConfig
+
+        providers: list[Any] = []
+        configs: dict[str, Any] = {}
+        for adapter in self.recall_adapters(repository, taken=taken):
+            name = adapter.provider.name
+            if name in taken or name in configs:
+                raise RecallAdapterError("duplicate_name")
+            providers.append(adapter.provider)
+            timeout = source_timeouts.get(name, adapter.timeout_seconds or provider_timeout)
+            configs[name] = ProviderConfig(
+                weight=adapter.weight,
+                budget=RecallBudget(timeout_seconds=timeout),
+                max_inflight=inflight_cap,
+            )
+        return providers, configs
 
     def build_recall_kernel(
         self,
@@ -1455,6 +1530,7 @@ class Runtime:
         include_history: bool = False,
         scope: str = "",
         include_builtin: bool = True,
+        shadow: bool = False,
         timer: Callable[[], float] | None = None,
     ) -> RecallKernel:
         """Assemble an opt-in ``RecallKernel`` with built-in and configured adapters."""
@@ -1463,15 +1539,13 @@ class Runtime:
             repository = self.open_repository()
         root = repository.root
 
-        from memfw.ports import RecallBudget
-        from memfw.recall import ProviderConfig
         from memfw.recall.builtin import default_resolvers
         from memfw.recall.kernel import RecallKernel
 
         from .search import _supports_kwarg
 
         resolved_term_fallback = self.fts_term_fallback(repository)
-        provider_timeout, _total, source_timeouts, inflight_cap, _fanout, wiring = (
+        provider_timeout, total, source_timeouts, inflight_cap, fanout, wiring = (
             self._resolved_recall_limits(repository)
         )
         providers: list[Any]
@@ -1494,23 +1568,15 @@ class Runtime:
         else:
             providers, configs = [], {}
 
-        adapters = self.recall_adapters(
-            repository, taken=[str(getattr(p, "name", "")) for p in providers]
-        )
-        for adapter in adapters:
-            name = adapter.provider.name
-            if name in configs or any(getattr(p, "name", None) == name for p in providers):
-                raise RecallAdapterError("duplicate_name")
-            providers.append(adapter.provider)
-            if name in source_timeouts:
-                timeout = source_timeouts[name]
-            else:
-                timeout = adapter.timeout_seconds or provider_timeout
-            configs[name] = ProviderConfig(
-                weight=adapter.weight,
-                budget=RecallBudget(timeout_seconds=timeout),
-                max_inflight=inflight_cap,
+        if wiring.adapters_in_primary or shadow:
+            taken = tuple(str(provider.name) for provider in providers)
+            if shadow:
+                taken = (*taken, "fts", "hybrid")
+            active_adapters, adapter_configs = self._adapter_providers(
+                repository, taken, provider_timeout, source_timeouts, inflight_cap,
             )
+            providers.extend(active_adapters)
+            configs.update(adapter_configs)
         lifecycle = self.configured_lifecycle(repository)
         resolvers = default_resolvers(
             root,
@@ -1523,7 +1589,9 @@ class Runtime:
             resolvers=resolvers,
             timer=timer,
             provider_configs=configs,
-            inflight=self.recall_inflight,
+            inflight=self._shadow_recall_inflight if shadow else self.recall_inflight,
+            total_timeout=total if wiring.total_timeout_set else None,
+            fanout_limit=fanout,
             fusion=wiring.fusion,
             fts_term_fallback=resolved_term_fallback,
         )

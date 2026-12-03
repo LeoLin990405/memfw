@@ -104,6 +104,9 @@ def test_blocker2_shadow_log_omits_clearance_withheld_ids(tmp_path: Path) -> Non
     payload = runtime.search(QUERY, limit=5, mode="two_stage")
     returned = [row["id"] for row in payload["results"]]
     assert "mem-secret-medical-record" not in returned
+    metrics = payload["recall_metrics"]
+    assert metrics["returned"] == metrics["resolved"] == 0
+    assert all(report["kept"] == 0 for report in metrics["providers"])
     assert log.is_file()
     rows = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines() if line]
     assert rows
@@ -304,8 +307,8 @@ def test_blocker4_log_path_failure_preserves_search(
     )
 
     assert [row["id"] for row in payload["results"]] == ["m-ok"]
-    assert payload["degraded"] is True
-    assert "shadow_log_failed" in payload["errors"]
+    assert payload["degraded"] is False
+    assert "shadow_log_failed" not in payload["errors"]
     assert list(existing.iterdir()) == []
     if unsafe_component == "file":
         assert blocked.read_text(encoding="utf-8") == "sentinel"
@@ -347,7 +350,7 @@ def test_concern3_shadow_matches_off_results_and_logs_adapter_hits(
     assert shadow_payload["results"] == off_payload["results"]
     assert all(row["id"].startswith("m-primary-") for row in off_payload["results"])
     assert shadow_payload["recall"] == off_payload["recall"]
-    row = json.loads(log.read_text(encoding="utf-8"))
+    row = _read_shadow_row(log)
     assert set(adapter_ids[:18]) <= set(row["ids"])
     assert {hit["id"] for hit in off_payload["results"]} <= set(row["ids"])
 
@@ -375,7 +378,7 @@ def test_concern3_shadow_factory_failure_is_logged_without_affecting_primary(
     assert before["results"] and shadow["results"] == before["results"]
     assert shadow["recall"] == before["recall"]
     assert shadow["errors"] == before["errors"]
-    row = json.loads(log.read_text(encoding="utf-8"))
+    row = _read_shadow_row(log)
     assert row["degraded"] is True
     assert row["reason"] == "shadow_adapter_error"
 
@@ -427,23 +430,175 @@ def test_concern4_overlong_id_is_dropped_not_failing_the_row(tmp_path: Path) -> 
     hits = list(outcome.result.hits)
     assert hits
     bogus = replace(hits[0], memory_id=long_id)
-    outcome_with_bogus = replace(
-        outcome,
-        result=replace(outcome.result, hits=tuple([*hits, bogus])),
-    )
-    errors = runtime._append_recall_shadow(  # noqa: SLF001
+    runtime._write_recall_shadow(  # noqa: SLF001
         runtime.recall_wiring(repository),
         repository,
         QUERY,
         "",
-        outcome_with_bogus.result,
+        [hit.memory_id for hit in (*hits, bogus)],
+        outcome.result.labels.degraded,
         time.monotonic(),
-        (),
+        None,
     )
-    assert "shadow_log_failed" not in errors
     rows = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines() if line]
     assert rows
     row = rows[-1]
     assert long_id not in row["ids"]
     assert "m-ok" in row["ids"]
     assert row["count"] == len(row["ids"])
+
+
+def test_shadow_log_rejects_hard_link_without_mutating_inode(tmp_path: Path) -> None:
+    root = tmp_path.resolve()
+    vault = root / "vault"
+    vault.mkdir()
+    victim = root / "untouched.md"
+    victim.write_text("sentinel", encoding="utf-8")
+    victim.chmod(0o644)
+    link = root / "shadow.jsonl"
+    link.hardlink_to(victim)
+    with pytest.raises(RecallAdapterError, match="bad_shadow_log"):
+        append_recall_shadow(
+            link, vault=vault, query_sha256=DIGEST, mode="shadow", adapter="",
+            source="", ids=(), elapsed_ms=0, degraded=False, reason="",
+        )
+    assert victim.read_text(encoding="utf-8") == "sentinel"
+    assert victim.stat().st_mode & 0o777 == 0o644
+
+
+_FLEET_ADAPTER_CALLED = threading.Event()
+_FLEET_ADAPTER_RELEASE = threading.Event()
+
+
+class _FleetOnlyIdsProvider(OnlyIdsProvider):
+    def search(self, query: str, *, limit: int, **kwargs: Any) -> list[Candidate]:
+        _FLEET_ADAPTER_CALLED.set()
+        if not _FLEET_ADAPTER_RELEASE.wait(1):
+            raise RuntimeError("test adapter not released")
+        return super().search(query, limit=limit, **kwargs)
+
+
+def fleet_adapter_factory(options: Mapping[str, Any]) -> OnlyIdsProvider:
+    return _FleetOnlyIdsProvider("only-ids", ["m-adapter"])
+
+
+@pytest.mark.parametrize("mode", ["off", "shadow", "on", None])
+def test_fleet_rpc_uses_configured_adapter_mode(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], mode: str | None
+) -> None:
+    from memfw.mcp.server import Gateway
+
+    root = tmp_path.resolve()
+    repo = _base_vault(root)
+    repo.add(TITLE, QUERY, memory_id="m-primary", privacy="public")
+    repo.add("adapter-only", "unrelated material", memory_id="m-adapter", privacy="public")
+    log = root / "shadow.jsonl"
+    recall = {"shadow_log": str(log), "adapters": [{
+        "factory": f"{__name__}:fleet_adapter_factory", "weight": 50,
+    }]}
+    if mode is not None:
+        recall["adapter_mode"] = mode
+    _write_recall(repo, recall)
+    gw = Gateway(repo.root, fleet_compat=True)
+    _FLEET_ADAPTER_CALLED.clear()
+    _FLEET_ADAPTER_RELEASE.clear()
+    if mode != "shadow":
+        _FLEET_ADAPTER_RELEASE.set()
+    try:
+        gw.handle({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
+            "name": "recall", "arguments": {"query": QUERY, "limit": 2},
+        }})
+        response = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+        assert not response["result"].get("isError")
+        payload = json.loads(response["result"]["content"][0]["text"])
+        ids = {row["id"] for row in payload["results"] if row["source"] == "memory"}
+        assert "m-primary" in ids
+        assert ("m-adapter" in ids) is (mode in ("on", None))
+        if mode == "off":
+            assert not _FLEET_ADAPTER_CALLED.is_set()
+        else:
+            assert _FLEET_ADAPTER_CALLED.wait(1)
+        if mode == "shadow":
+            assert not log.exists(), "main result must precede the blocked shadow provider"
+    finally:
+        _FLEET_ADAPTER_RELEASE.set()
+    if mode in ("on", "shadow"):
+        row = _read_shadow_row(log)
+        assert set(row["ids"]) == {"m-primary", "m-adapter"}
+    else:
+        assert not log.exists()
+
+
+def _read_shadow_row(log: Path) -> dict[str, Any]:
+    deadline = time.monotonic() + 2
+    while time.monotonic() < deadline:
+        if log.is_file():
+            raw = log.read_text(encoding="utf-8")
+            if raw.endswith("\n"):
+                return json.loads(raw.splitlines()[-1])
+        time.sleep(0.005)
+    pytest.fail("shadow log row was not published")
+
+
+def test_shadow_factory_that_hangs_is_abandoned_at_background_deadline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from memfw.runtime.runtime import Runtime
+
+    root = tmp_path.resolve()
+    repo = _base_vault(root)
+    repo.add(TITLE, QUERY, memory_id="m-primary")
+    log = root / "shadow.jsonl"
+    _write_recall(repo, {
+        "adapter_mode": "shadow", "shadow_log": str(log), "total_timeout_seconds": 0.2,
+    })
+    entered = threading.Event()
+    release = threading.Event()
+
+    def blocked_factory(*args: Any, **kwargs: Any) -> list[Any]:
+        entered.set()
+        assert release.wait(4)
+        return []
+
+    monkeypatch.setattr(Runtime, "recall_adapters", blocked_factory)
+    runtime = build_runtime(repo.root, record_access=False)
+    try:
+        payload = runtime.search(QUERY, limit=2, mode="two_stage")
+        assert entered.wait(1)
+        assert [row["id"] for row in payload["results"]] == ["m-primary"]
+        assert _read_shadow_row(log)["reason"] == "timeout"
+    finally:
+        release.set()
+
+
+def test_fleet_recall_uses_configured_total_timeout(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str],
+) -> None:
+    from memfw.mcp.server import Gateway
+
+    root = tmp_path.resolve()
+    repo = _base_vault(root)
+    repo.add(TITLE, QUERY, memory_id="m-primary", privacy="public")
+    repo.add("adapter-only", "unrelated material", memory_id="m-adapter", privacy="public")
+    _write_recall(repo, {
+        "adapter_mode": "on", "total_timeout_seconds": 0.08,
+        "adapters": [{"factory": f"{__name__}:fleet_adapter_factory"}],
+    })
+    gw = Gateway(repo.root, fleet_compat=True)
+    _FLEET_ADAPTER_CALLED.clear()
+    _FLEET_ADAPTER_RELEASE.clear()
+    release = threading.Timer(0.3, _FLEET_ADAPTER_RELEASE.set)
+    release.start()
+    try:
+        gw.handle({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
+            "name": "recall", "arguments": {"query": QUERY},
+        }})
+        response = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+        payload = json.loads(response["result"]["content"][0]["text"])
+        assert _FLEET_ADAPTER_CALLED.is_set()
+        assert payload["degraded"]["only-ids"] == "timeout"
+        assert any(row.get("id") == "m-primary" for row in payload["results"])
+        assert not any(row.get("id") == "m-adapter" for row in payload["results"])
+    finally:
+        release.cancel()
+        _FLEET_ADAPTER_RELEASE.set()

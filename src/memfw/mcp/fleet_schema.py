@@ -42,14 +42,7 @@ def _base_tool_schema(name: str) -> dict[str, Any]:
 
 
 def _conversation_search_schema() -> dict[str, Any]:
-    schema = _base_tool_schema("conversations_search")
-    props = schema.setdefault("properties", {})
-    if isinstance(props, dict):
-        for key in ("windows", "window_turns"):
-            field = props.get(key)
-            if isinstance(field, dict):
-                field["minimum"] = 0
-    return schema
+    return _base_tool_schema("conversations_search")
 
 
 def _conversation_handoff_schema() -> dict[str, Any]:

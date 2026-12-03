@@ -753,3 +753,37 @@ def test_malformed_resolver_output_fails_closed() -> None:
 def test_provider_weight_must_be_finite_and_non_negative(weight: float) -> None:
     with pytest.raises(ValueError, match="weight"):
         ProviderConfig(weight=weight)
+
+
+def test_collector_rejects_already_finished_late_provider() -> None:
+    first = FakeProvider("fts", ["a"], delay=0.12)
+    late = FakeProvider("late", ["b"], delay=0.06)
+    coordinator = _coordinator(
+        [first, late],
+        configs={"late": ProviderConfig(budget=RecallBudget(timeout_seconds=0.02))},
+    )
+    result = coordinator.search("memory design notes", policy=POLICY)
+    assert len(late.calls) == 1
+    assert result.ids == ["a"]
+    assert result.labels.degraded == {"late": "timeout"}
+
+
+def test_timed_out_worker_holds_shared_fanout_permit() -> None:
+    from memfw.recall.coordinator import InflightRegistry
+
+    release = threading.Event()
+    hung = FakeProvider("fts", ["a"], block=release)
+    next_source = FakeProvider("next", ["b"])
+    registry = InflightRegistry()
+    coordinator = _coordinator(
+        [hung, next_source], fanout_limit=1, inflight=registry,
+        configs={"fts": ProviderConfig(budget=RecallBudget(timeout_seconds=0.02))},
+        total_timeout=0.2,
+    )
+    overlapping = _coordinator([next_source], fanout_limit=1, inflight=registry)
+    try:
+        coordinator.search("memory design notes", policy=POLICY)
+        overlapping.search("memory design notes", policy=POLICY)
+        assert not next_source.calls
+    finally:
+        release.set()

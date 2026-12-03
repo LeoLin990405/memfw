@@ -1677,3 +1677,86 @@ def test_d5_r2_cross_collection_read_malformed_tags_and_clearance_narrowing(
     )
     Gateway(vault_narrow)
     assert _FACTORY_CALL_LOG[-1]["clearance"] == "public"
+
+
+class _DualProtocolGateway(_SyntheticNotesGateway):
+    def call(self, *args: Any) -> None:
+        raise AssertionError("configured gateway must use search")
+
+
+def make_dual_protocol_gateway(options: Mapping[str, Any]) -> _DualProtocolGateway:
+    return _DualProtocolGateway(options)
+
+
+@pytest.mark.parametrize("timeout", [31, 300, 301, 10**400, float("inf"), 0, -1])
+def test_gateway_timeout_limits(tmp_path: Path, capsys: pytest.CaptureFixture[str], timeout: Any):
+    root = _init_vault(tmp_path / "vault", {
+        "mcp": {"fleet_compat": True, "notes_gateway": {
+            "factory": f"{__name__}:make_dual_protocol_gateway",
+            "timeout_seconds": timeout,
+        }},
+    })
+    payload, _ = _call_tool(
+        Gateway(root), "notes_search", {"query": "calibration", "source": "qmd"}, capsys=capsys,
+    )
+    accepted = 0 < timeout <= 300
+    assert payload["ok"] == accepted
+    if not accepted:
+        assert payload["reason_code"] == "config_error"
+
+
+def test_qmd_query_coverage(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    root = _init_vault(tmp_path / "vault", {
+        "mcp": {"fleet_compat": True, "notes_gateway": {
+            "factory": f"{__name__}:make_dual_protocol_gateway",
+        }},
+    })
+    gateway = Gateway(root)
+    for threshold, expected in ((0.5, 1), (1.0, 0)):
+        payload, is_error = _call_tool(
+            gateway, "notes_search", {
+                "query": "calibration nonexistent", "source": "qmd",
+                "min_query_coverage": threshold,
+            }, capsys=capsys,
+        )
+        assert not is_error
+        assert len(payload["results"]) == expected
+
+
+def test_gateway_worker_completion_is_checked_at_collection() -> None:
+    from memfw.runtime.notes_gateway_loader import BoundedGatewayRunner
+
+    runner = BoundedGatewayRunner()
+    pending = runner.submit(lambda: time.sleep(0.03))
+    deadline = pending.started_monotonic + 0.01
+    assert pending._done.wait(1)
+    assert pending.wait(deadline)[0] == "timeout"
+
+
+def test_fleet_recall_discards_notes_finished_late_before_collection(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from memfw.runtime.runtime import Runtime
+
+    vault = _init_vault_with_memory(tmp_path / "vault", {
+        "mcp": {"fleet_compat": True, "notes_gateway": {
+            "factory": f"{__name__}:make_slow_or_error_gateway",
+            "options": {"mode": "sleep", "delay_seconds": 0.12},
+            "timeout_seconds": 0.03,
+        }},
+    })
+    gw = Gateway(vault)
+    build_kernel = Runtime.build_recall_kernel
+
+    def delayed_kernel(*args: Any, **kwargs: Any) -> Any:
+        time.sleep(0.25)
+        return build_kernel(*args, **kwargs)
+
+    monkeypatch.setattr(Runtime, "build_recall_kernel", delayed_kernel)
+    payload, is_error = _call_tool(
+        gw, "recall", {"query": "calibration", "limit": 10}, capsys=capsys,
+    )
+    assert not is_error
+    assert any(row["source"] == "memory" for row in payload["results"])
+    assert not any(row["source"] == "notes" for row in payload["results"])
+    assert payload["degraded"]["notes"] == "source_timeout:notes"

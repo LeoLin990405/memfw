@@ -25,6 +25,7 @@ from .profile import (
     UNPREFIXED_TO_MEMFW,
     VALID_STATUSES,
     VALID_TYPES,
+    bundle_index_issues,
     canonical_compare_value,
     has_wikilinks_only,
     is_absent,
@@ -353,7 +354,12 @@ def lint_okf(
                 raise OkfLintInputError(f"cannot read bundle: {_safe_os_reason(exc)}") from exc
             except ValueError as exc:
                 raise OkfLintInputError(f"cannot read bundle: {exc}") from exc
-            ignore_patterns = _extract_ignore_patterns(snapshot.get("index.md"))
+            index_bytes = snapshot.get("index.md")
+            errors.extend(
+                OkfLintFinding(file="index.md", code=issue)
+                for issue in bundle_index_issues(index_bytes)
+            )
+            ignore_patterns = _extract_ignore_patterns(index_bytes)
             for rel, data in sorted(snapshot.items()):
                 if _is_reserved_or_metadata(rel) or _is_ignored(rel, ignore_patterns):
                     continue

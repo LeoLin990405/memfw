@@ -26,7 +26,6 @@ Contract:
 
 from __future__ import annotations
 
-import math
 import os
 import re
 import stat
@@ -47,7 +46,7 @@ from memfw.ports.privacy import (
 from memfw.runtime.recall_adapters import import_factory
 
 DEFAULT_NOTES_GATEWAY_TIMEOUT_SECONDS: Final[float] = 5.0
-MAX_NOTES_GATEWAY_TIMEOUT_SECONDS: Final[float] = 30.0
+MAX_NOTES_GATEWAY_TIMEOUT_SECONDS: Final[float] = 300.0
 DEFAULT_NOTES_GATEWAY_MAX_INFLIGHT: Final[int] = 8
 
 _MAX_VAULT_YAML_BYTES: Final[int] = 256 * 1024
@@ -244,16 +243,14 @@ def _build_notes_gateway_from_mapping(
         options_dict = dict(raw_opts)
 
     raw_timeout = raw_ng.get("timeout_seconds")
-    if raw_timeout is None:
+    if "timeout_seconds" not in raw_ng:
         timeout_seconds = DEFAULT_NOTES_GATEWAY_TIMEOUT_SECONDS
     else:
         if isinstance(raw_timeout, bool) or not isinstance(raw_timeout, (int, float)):
             return _config_error()
-        timeout_seconds = float(raw_timeout)
-        if not math.isfinite(timeout_seconds) or not (
-            0.0 < timeout_seconds <= MAX_NOTES_GATEWAY_TIMEOUT_SECONDS
-        ):
+        if not 0 < raw_timeout <= MAX_NOTES_GATEWAY_TIMEOUT_SECONDS:
             return _config_error()
+        timeout_seconds = float(raw_timeout)
 
     if "clearance" not in options_dict:
         injected_set = active_clearance & REMOTE_CLEARANCE
@@ -290,7 +287,13 @@ def _build_notes_gateway_from_mapping(
     except Exception:  # noqa: BLE001 - never leak option values or factory errors
         return _config_error()
 
-    if gateway is None or not callable(getattr(gateway, "search", None)):
+    if not all(callable(getattr(gateway, method, None)) for method in ("search", "read")):
+        close = getattr(gateway, "close", None)
+        if callable(close):
+            try:
+                close()
+            except Exception:  # noqa: BLE001 - preserve the configuration error
+                pass
         return _config_error()
 
     return NotesGatewayState(
@@ -313,26 +316,31 @@ class PendingGatewayCall(Generic[T]):
         self._value: Any = None
         self._error: BaseException | None = None
         self.started_monotonic = time.monotonic()
+        self._finished_monotonic = 0.0
         if busy:
             self._done.set()
 
     def _finish_ok(self, value: T) -> None:
         self._ok = True
         self._value = value
+        self._finished_monotonic = time.monotonic()
         self._done.set()
 
     def _finish_error(self, exc: BaseException) -> None:
         self._ok = False
         self._error = exc
+        self._finished_monotonic = time.monotonic()
         self._done.set()
 
-    def wait(self, timeout_seconds: float) -> tuple[Literal["ok", "timeout", "error", "busy"], Any]:
-        """Wait up to ``timeout_seconds`` without blocking past the deadline."""
+    def wait(
+        self, deadline: float,
+    ) -> tuple[Literal["ok", "timeout", "error", "busy"], Any]:
+        """Accept only a completion at or before the absolute deadline."""
 
         if self._busy:
             return "busy", None
-        finished = self._done.wait(timeout=max(0.0, float(timeout_seconds)))
-        if not finished:
+        finished = self._done.wait(timeout=max(0.0, deadline - time.monotonic()))
+        if not finished or self._finished_monotonic > deadline:
             return "timeout", None
         if self._ok:
             return "ok", self._value
@@ -376,7 +384,7 @@ class BoundedGatewayRunner:
         self, fn: Callable[[], T], timeout_seconds: float
     ) -> tuple[Literal["ok", "timeout", "error", "busy"], Any]:
         pending = self.submit(fn)
-        return pending.wait(timeout_seconds)
+        return pending.wait(pending.started_monotonic + timeout_seconds)
 
 
 __all__ = [

@@ -194,6 +194,8 @@ class RecallKernel:
         inflight: InflightRegistry | None = None,
         fusion: FusionConfig | None = None,
         fts_term_fallback: str | None = None,
+        total_timeout: float | None = None,
+        fanout_limit: int | None = None,
     ) -> None:
         resolved_fallback = resolve_fts_term_fallback(explicit=fts_term_fallback)
         env_set = bool(os.environ.get(FTS_TERM_FALLBACK_ENV))
@@ -213,6 +215,8 @@ class RecallKernel:
         self.timer = timer
         self.provider_configs = dict(provider_configs or {})
         self.inflight = inflight
+        self.total_timeout = total_timeout
+        self.fanout_limit = fanout_limit
         self.fusion: FusionConfig = fusion if fusion is not None else FusionConfig()
         self.fts_term_fallback = resolved_fallback
 
@@ -222,6 +226,12 @@ class RecallKernel:
 
     def search(self, query: str, boundary: RecallBoundary) -> RecallOutcome:
         reject_before_search(boundary)
+        if self.total_timeout is not None:
+            boundary = replace(
+                boundary, total_timeout_seconds=min(
+                    self.total_timeout, boundary.total_timeout_seconds
+                ),
+            )
         if not isinstance(query, str) or not query.strip():
             raise ValueError("query required")
         searchable_scope = validate_searchable_scope(boundary.scope, allow_empty=False)
@@ -434,6 +444,7 @@ class RecallKernel:
             "router": AllProvidersRouter(),
             "configs": configs,
             "total_timeout": float(boundary.total_timeout_seconds),
+            "fanout_limit": self.fanout_limit,
             "fusion": None if boundary.filters.change_event_mode == "only" else self.fusion,
         }
         if self.timer is not None:

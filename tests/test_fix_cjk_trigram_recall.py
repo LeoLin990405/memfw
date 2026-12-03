@@ -257,11 +257,11 @@ def test_d2_segmenter_unavailable_via_import_hook_is_visible(
     ("id_both", "id_one"),
     [("mem-z-both", "mem-a-one"), ("mem-a-both", "mem-z-one")],
 )
-def test_d3_more_matching_short_terms_rank_higher_regardless_of_id(
+def test_d3_added_short_term_with_at_least_equal_idf_ranks_at_least_as_high(
     tmp_path: Path, id_both: str, id_one: str
 ) -> None:
     """Requirement: Relevance order for short CJK terms
-    Scenario: more matching short terms rank higher
+    Scenario: added short term with at least equal IDF ranks at least as high
     """
 
     root = _build_trigram_vault(
@@ -274,8 +274,7 @@ def test_d3_more_matching_short_terms_rank_higher_regardless_of_id(
     payload = search_vault(root, "备份迁移", limit=10, tenant="synth-tenant")
     results = payload["results"]
     assert [item["id"] for item in results] == [id_both, id_one]
-    assert results[0]["raw_score"] is None
-    assert results[1]["raw_score"] is None
+    assert results[0]["raw_score"] < results[1]["raw_score"] < 0
     assert 0.0 < results[1]["score"] < results[0]["score"] <= 1.0
 
 
@@ -359,8 +358,7 @@ def test_d3_fts_matched_rows_keep_relative_order_and_outscore_substring_hits(
     for item, ref in zip(combined[:2], fts_only, strict=True):
         assert item["raw_score"] == ref["raw_score"]
         assert item["score"] == ref["score"]
-    assert combined[2]["raw_score"] is None
-    assert combined[3]["raw_score"] is None
+    assert combined[2]["raw_score"] < combined[3]["raw_score"] < 0
     assert combined[1]["score"] >= combined[2]["score"] > combined[3]["score"] > 0.0
 
 
@@ -443,8 +441,7 @@ def test_d3_two_char_cjk_query_ranks_by_relevance_not_id_alone(tmp_path: Path) -
     payload = search_vault(root, "备份", limit=10, tenant="synth-tenant")
     results = payload["results"]
     assert [item["id"] for item in results] == ["mem-z-strong", "mem-a-weak"]
-    assert results[0]["raw_score"] is None
-    assert results[1]["raw_score"] is None
+    assert results[0]["raw_score"] < results[1]["raw_score"] < 0
     assert results[0]["score"] > results[1]["score"] > 0.0
 
 
@@ -481,3 +478,26 @@ def test_d3_multi_batch_pagination_caches_short_ranking_query(
     assert [item["id"] for item in payload["results"]] == ["pub-both"]
     sub_scans = [stmt for stmt in traced_sql if "instr(lower(" in stmt.lower()]
     assert len(sub_scans) == 1
+
+
+@pytest.mark.parametrize("query", ["迁", "迁移"])
+def test_short_cjk_missing_segmenter_is_visible(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, query: str
+) -> None:
+    root = _build_trigram_vault(tmp_path, [("doc-1", "迁移", "测试迁移", [])])
+    monkeypatch.setitem(sys.modules, "memfw.index.fts_terms", None)
+    payload = search_vault(root, query, tenant="synth-tenant")
+    assert payload["degraded"]
+    assert "source_error:query_terms" in _error_reasons(payload["errors"])
+
+
+def test_short_cjk_ranking_reports_native_score_with_skewed_idf(tmp_path: Path) -> None:
+    docs = [
+        ("both", "甲", "备份迁移" + "普通正文" * 100, []),
+        ("one", "乙", "迁移" * 50, []),
+        *((f"extra-{n}", "丙", "备份", []) for n in range(6)),
+    ]
+    root = _build_trigram_vault(tmp_path, docs)
+    rows = search_vault(root, "备份迁移", tenant="synth-tenant")["results"]
+    assert {"both", "one"} <= {row["id"] for row in rows}
+    assert all(row["raw_score"] is not None for row in rows)

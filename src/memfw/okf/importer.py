@@ -61,7 +61,7 @@ from memfw.storage.candidate_staging import (
     unpublish_candidate,
 )
 
-from .export import RESERVED, OkfValidation, validate_okf_bundle
+from .export import RESERVED, OkfValidation, _validate_bundle
 from .profile import (
     FRONTMATTER_RE,
     MEMFW_CONCEPT_EXTENSION_KEYS,
@@ -335,7 +335,7 @@ def _validate_snapshot(snapshot: _Snapshot) -> OkfValidation:
             target = copy_root / rel
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_bytes(data)
-        return validate_okf_bundle(copy_root)
+        return _validate_bundle(copy_root, require_index=False)
 
 
 def _json_safe(value: Any) -> Any:
@@ -455,6 +455,25 @@ def _live_staged(root: Path) -> tuple[dict[str, Path], dict[str, Path]]:
         if candidate.content_hash:
             by_hash.setdefault(candidate.content_hash, path)
     return by_proposal, by_hash
+
+
+def _classify_staged_match(
+    item: OkfImportItem, path: Path, proposed_privacy: str | None, same_proposal: bool,
+) -> None:
+    item.candidate = str(path)
+    try:
+        existing = read_candidate(path)
+    except (MemfwError, OSError, ValueError):
+        item.status = "classification_changed"
+        item.reason = "cannot verify privacy; review required"
+        return
+    if existing.privacy != proposed_privacy:
+        item.status = "classification_changed"
+        item.reason = "candidate privacy changed; review required"
+    elif same_proposal:
+        item.status, item.reason = "already_staged", "proposal_id already staged"
+    else:
+        item.status, item.reason = "duplicate", "same content hash as a pending candidate"
 
 
 def _free_filename(directory: Path, stem: str, taken: set[str]) -> str:
@@ -703,13 +722,11 @@ def import_okf(
             item.status, item.reason = "duplicate", "same content hash as a vault memory"
             item.memory_id = vault_hashes[content_hash]
             continue
-        if item.proposal_id in staged_proposals:
-            item.status, item.reason = "already_staged", "proposal_id already staged"
-            item.candidate = str(staged_proposals[item.proposal_id])
-            continue
-        if content_hash in staged_hashes:
-            item.status, item.reason = "duplicate", "same content hash as a pending candidate"
-            item.candidate = str(staged_hashes[content_hash])
+        proposed_privacy = _imported_privacy(raw_memfw, front)
+        staged_proposal = staged_proposals.get(item.proposal_id)
+        staged_match = staged_proposal or staged_hashes.get(content_hash)
+        if staged_match is not None:
+            _classify_staged_match(item, staged_match, proposed_privacy, bool(staged_proposal))
             continue
         if content_hash in seen_hashes:
             item.status = "duplicate"
@@ -739,14 +756,13 @@ def import_okf(
         filename = _free_filename(candidate_dir, f"{_slug(item.title)}-{item.proposal_id}", taken)
         item.candidate = str(candidate_dir / filename)
         item.status = "would_stage"
-        raw_memfw = front.get("memfw")
         planned.append(
             _Planned(
                 item,
                 filename,
                 document,
                 body=body,
-                privacy=_imported_privacy(raw_memfw, front),
+                privacy=proposed_privacy,
                 tags=concept_tags,
                 extra=extra_payload,
             )
@@ -828,7 +844,9 @@ def import_okf(
             try:
                 publish_candidate(vault_root, plan.filename, plan.document, created=created)
             except FileExistsError:
-                plan.item.status, plan.item.reason = "already_staged", "candidate file exists"
+                _classify_staged_match(
+                    plan.item, candidate_dir / plan.filename, plan.privacy, True,
+                )
                 continue
             plan.item.status = "staged"
         completed = True

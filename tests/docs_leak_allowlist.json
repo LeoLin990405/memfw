@@ -3,7 +3,7 @@
   "entries": [
     {
       "path": "CHANGELOG.md",
-      "line": 394,
+      "line": 444,
       "rule": "tailnet_domain",
       "sha256_prefix": "34945e50e15c",
       "reason": "Release notes describing Tailscale MagicDNS domain redaction behavior"
@@ -654,7 +654,7 @@
     },
     {
       "path": "src/memfw/okf/lint.py",
-      "line": 295,
+      "line": 296,
       "rule": "private_tmp",
       "sha256_prefix": "dbea8ff5feff",
       "reason": "Docstring explains the generic macOS temporary directory alias for OKF bundles"
