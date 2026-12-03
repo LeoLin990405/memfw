@@ -3223,9 +3223,21 @@ class FleetCompatEngine:
     def _gateway_hit_privacy_level(
         item: Mapping[str, Any], legacy_privacy: str
     ) -> str:
+        raw_tags = item.get("tags")
+        if "tags" in item and raw_tags is not None:
+            if isinstance(raw_tags, (list, tuple)):
+                if not all(isinstance(t, str) for t in raw_tags):
+                    return "unknown"
+                norm_tags: Any = raw_tags
+            elif isinstance(raw_tags, str):
+                norm_tags = raw_tags
+            else:
+                return "unknown"
+        else:
+            norm_tags = ()
         level = _compat_privacy_level(
             item.get("privacy"),
-            item.get("tags") or (),
+            norm_tags,
             present=("privacy" in item),
             legacy=legacy_privacy,
             sensitivity=item.get(SENSITIVITY_KEY),
@@ -3279,15 +3291,15 @@ class FleetCompatEngine:
             "snippet": snippet_val,
         }
         if "privacy" in item and isinstance(item["privacy"], str):
-            normalized["privacy"] = item["privacy"]
+            normalized["privacy"] = item["privacy"].strip()[:64]
         if "privacy_class" in item and isinstance(item["privacy_class"], str):
-            normalized["privacy_class"] = item["privacy_class"]
+            normalized["privacy_class"] = item["privacy_class"].strip()[:64]
         if SENSITIVITY_KEY in item and isinstance(item[SENSITIVITY_KEY], str):
-            normalized[SENSITIVITY_KEY] = item[SENSITIVITY_KEY]
+            normalized[SENSITIVITY_KEY] = item[SENSITIVITY_KEY].strip()[:64]
         if "tags" in item:
             raw_tags = item["tags"]
-            if isinstance(raw_tags, list) and all(isinstance(t, str) for t in raw_tags):
-                normalized["tags"] = list(raw_tags)
+            if isinstance(raw_tags, (list, tuple)) and all(isinstance(t, str) for t in raw_tags):
+                normalized["tags"] = [t.strip()[:128] for t in list(raw_tags)[:64]]
         return normalized, None
 
     def _invoke_gateway_search(
@@ -3351,8 +3363,14 @@ class FleetCompatEngine:
         if hit_level not in PRIVACY_LEVELS or not admits(clearance, hit_level):
             raise FileNotFoundError("not found")
 
-        stripped_bom = raw_text[1:] if raw_text.startswith("\ufeff") else raw_text
-        head_text = stripped_bom[:_MAX_NOTE_HEADER_BYTES].replace("\r\n", "\n")
+        stripped_bom = raw_text.lstrip("\ufeff")
+        head_text = (
+            stripped_bom[:_MAX_NOTE_HEADER_BYTES]
+            .replace("\r\n", "\n")
+            .replace("\r", "\n")
+            .replace("\u2028", "\n")
+            .replace("\u2029", "\n")
+        )
         head_lines = head_text.split("\n")
         first_line = head_lines[0] if head_lines else ""
         has_fm = False
@@ -3429,7 +3447,13 @@ class FleetCompatEngine:
             return stripped_bom
 
         assert closing_idx is not None
-        full_lines = stripped_bom.replace("\r\n", "\n").split("\n")
+        full_lines = (
+            stripped_bom.replace("\r\n", "\n")
+            .replace("\r", "\n")
+            .replace("\u2028", "\n")
+            .replace("\u2029", "\n")
+            .split("\n")
+        )
         return "\n".join(full_lines[closing_idx + 1 :])
 
     def _compat_notes_search(

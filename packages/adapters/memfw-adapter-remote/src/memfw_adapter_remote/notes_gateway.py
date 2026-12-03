@@ -62,6 +62,40 @@ _PRIVACY_KEYS: Final = ("privacy", "privacy_class", "sensitivity")
 _VALID_LEGACY_PRIVACY: Final = frozenset({"public", "shared", "local-private"})
 
 
+class _UniqueSafeLoader(yaml.SafeLoader):
+    """YAML safe loader rejecting duplicate mapping keys."""
+
+
+def _construct_unique_mapping(
+    loader: yaml.SafeLoader, node: yaml.nodes.MappingNode, deep: bool = False
+) -> dict[Any, Any]:
+    mapping: dict[Any, Any] = {}
+    for key_node, value_node in node.value:
+        key = loader.construct_object(key_node, deep=deep)
+        if not isinstance(key, (str, int, float)) or isinstance(key, bool):
+            raise yaml.constructor.ConstructorError(
+                "while constructing a mapping",
+                node.start_mark,
+                "unsupported mapping key type",
+                key_node.start_mark,
+            )
+        if key in mapping:
+            raise yaml.constructor.ConstructorError(
+                "while constructing a mapping",
+                node.start_mark,
+                f"duplicate key {key!r}",
+                key_node.start_mark,
+            )
+        mapping[key] = loader.construct_object(value_node, deep=deep)
+    return mapping
+
+
+_UniqueSafeLoader.add_constructor(
+    yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG,
+    _construct_unique_mapping,
+)
+
+
 def _parse_legacy_privacy(raw: Any) -> str:
     if raw is None:
         return "local-private"
@@ -103,8 +137,15 @@ def _check_note_header_privacy(
 ) -> None:
     """Fail-closed header privacy check before enforcing 300 KiB cap."""
 
-    stripped_bom = text[1:] if text.startswith("\ufeff") else text
-    head_lines = stripped_bom[:_MAX_NOTE_HEADER_BYTES].replace("\r\n", "\n").split("\n")
+    stripped_bom = text.lstrip("\ufeff")
+    head_lines = (
+        stripped_bom[:_MAX_NOTE_HEADER_BYTES]
+        .replace("\r\n", "\n")
+        .replace("\r", "\n")
+        .replace("\u2028", "\n")
+        .replace("\u2029", "\n")
+        .split("\n")
+    )
     if not head_lines:
         return
     if head_lines[0] != "---":
@@ -123,12 +164,12 @@ def _check_note_header_privacy(
         for token in yaml.scan(fm_text):
             if isinstance(token, (yaml.AliasToken, yaml.AnchorToken)):
                 raise FileNotFoundError("not found")
-        node = yaml.compose(fm_text, Loader=yaml.SafeLoader) if fm_text.strip() else None
+        node = yaml.compose(fm_text, Loader=_UniqueSafeLoader) if fm_text.strip() else None
         if node is None:
             return
         if not isinstance(node, yaml.MappingNode) or node.flow_style:
             raise FileNotFoundError("not found")
-        parsed = yaml.safe_load(fm_text)
+        parsed = yaml.load(fm_text, Loader=_UniqueSafeLoader)
     except FileNotFoundError:
         raise
     except Exception as exc:  # noqa: BLE001
@@ -527,6 +568,16 @@ class RemoteNotesGateway:
                         src, self.settings.collection
                     ):
                         raise RuntimeError("notes_read_failed:forbidden_collection")
+                    if self.settings.collection:
+                        if "file" in src and (
+                            _strip_qmd_collection(src["file"], self.settings.collection) is None
+                        ):
+                            raise RuntimeError("notes_read_failed:collection_mismatch")
+                        if "path" in src and (
+                            _safe_relative_path(src["path"], collection=self.settings.collection)
+                            is None
+                        ):
+                            raise RuntimeError("notes_read_failed:collection_mismatch")
                     if not _row_admitted(
                         src, tenant="", clearance=self.settings.clearance
                     ):
@@ -556,6 +607,15 @@ class RemoteNotesGateway:
                 resp, self.settings.collection
             ):
                 raise RuntimeError("notes_read_failed:forbidden_collection")
+            if self.settings.collection:
+                if "file" in resp and (
+                    _strip_qmd_collection(resp["file"], self.settings.collection) is None
+                ):
+                    raise RuntimeError("notes_read_failed:collection_mismatch")
+                if "path" in resp and (
+                    _safe_relative_path(resp["path"], collection=self.settings.collection) is None
+                ):
+                    raise RuntimeError("notes_read_failed:collection_mismatch")
             if not _row_admitted(resp, tenant="", clearance=self.settings.clearance):
                 raise FileNotFoundError("not found")
             text = resp["content"]

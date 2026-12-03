@@ -1550,6 +1550,21 @@ def test_d5_i3_i4_remote_notes_gateway_oversize_private_and_response_collection(
         "qmd://notes-col/guides/big-priv.md": (
             "---\nprivacy: local-private\n---\n" + ("P" * (301 * 1024))
         ),
+        "qmd://notes-col/guides/dup-priv.md": (
+            "---\nprivacy: local-private\nprivacy: public\n---\n# Secret Dup\n"
+        ),
+        "qmd://notes-col/guides/dup-big-priv.md": (
+            "---\nprivacy: local-private\nprivacy: public\n---\n" + ("D" * (301 * 1024))
+        ),
+        "qmd://notes-col/guides/cr-priv.md": (
+            "---\rprivacy: local-private\r---\r# Secret CR\r"
+        ),
+        "qmd://notes-col/guides/bom2-priv.md": (
+            "\ufeff\ufeff---\nprivacy: local-private\n---\n# Secret BOM2\n"
+        ),
+        "qmd://notes-col/guides/ls-priv.md": (
+            "---\u2028privacy: local-private\u2028---\u2028# Secret LS\n"
+        ),
     }
     with FakeQmdMcp(results=[], documents=fake_docs) as fake_qmd:
         gw = notes_gateway_factory(
@@ -1561,7 +1576,104 @@ def test_d5_i3_i4_remote_notes_gateway_oversize_private_and_response_collection(
             }
         )
         try:
-            with pytest.raises(FileNotFoundError, match="not found"):
-                gw.read("guides/big-priv.md")
+            for rel in (
+                "guides/big-priv.md",
+                "guides/dup-priv.md",
+                "guides/dup-big-priv.md",
+                "guides/cr-priv.md",
+                "guides/bom2-priv.md",
+                "guides/ls-priv.md",
+            ):
+                with pytest.raises(FileNotFoundError, match="not found"):
+                    gw.read(rel)
         finally:
             gw.close()
+
+
+def test_d5_r2_cross_collection_read_malformed_tags_and_clearance_narrowing(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from memfw_adapter_remote import notes_gateway_factory
+
+    # 1) Cross-collection response `file` on ssh-stdin-json read() fails closed
+    cross_script = tmp_path / "cross_col_read.py"
+    cross_script.write_text(
+        "import json, sys\n"
+        "_ = json.loads(sys.stdin.read())\n"
+        "print(json.dumps({\n"
+        "    'ok': True,\n"
+        "    'file': 'qmd://other-collection/secret.md',\n"
+        "    'content': '# Wrong Collection\\n',\n"
+        "}))\n",
+        encoding="utf-8",
+    )
+    gw_cross = notes_gateway_factory(
+        {
+            "backend": "ssh-stdin-json",
+            "transport": "ssh-stdin-json",
+            "ssh_command": [sys.executable, str(cross_script)],
+            "collection": "notes-col",
+        }
+    )
+    with pytest.raises(RuntimeError, match="collection_mismatch"):
+        gw_cross.read("guides/ok.md")
+
+    # 2) Malformed non-list/non-string tags (dict/int) in search hit fail closed
+    class _MalformedTagsGw:
+        def search(self, query: str, limit: int) -> list[dict[str, Any]]:
+            del query, limit
+            return [
+                {
+                    "path": "guides/dict-tags.md",
+                    "title": "Dict Tags",
+                    "score": 0.9,
+                    "snippet": "s",
+                    "privacy": "public",
+                    "tags": {"privacy:local-private": True},
+                },
+                {
+                    "path": "guides/int-tags.md",
+                    "title": "Int Tags",
+                    "score": 0.8,
+                    "snippet": "s",
+                    "privacy": "public",
+                    "tags": 123,
+                },
+                {
+                    "path": "guides/clean.md",
+                    "title": "Clean",
+                    "score": 0.7,
+                    "snippet": "s",
+                    "privacy": "public",
+                    "tags": ["topic:ok"],
+                },
+            ]
+
+    monkeypatch.delenv("MEMFW_MCP_CLEARANCE", raising=False)
+    monkeypatch.delenv("MEMFW_MCP_FLEET_COMPAT", raising=False)
+    vault_mt = _init_vault(tmp_path / "vault-mt", {"mcp": {"fleet_compat": True}})
+    gw_mt = Gateway(vault_mt, notes_gateway=_MalformedTagsGw())
+    s_payload, s_err = _call_tool(
+        gw_mt, "notes_search", {"query": "test", "source": "qmd"}, capsys=capsys
+    )
+    assert s_err is False
+    assert [r["path"] for r in s_payload["results"]] == ["guides/clean.md"]
+    assert "withheld:privacy:2" in s_payload["retrieval_health"]["reasons"]
+
+    # 3) Explicit options.clearance narrowed by MEMFW_MCP_CLEARANCE before calling factory
+    _FACTORY_CALL_LOG.clear()
+    monkeypatch.setenv("MEMFW_MCP_CLEARANCE", "public")
+    vault_narrow = _init_vault(
+        tmp_path / "vault-narrow",
+        {
+            "mcp": {
+                "fleet_compat": True,
+                "notes_gateway": {
+                    "factory": f"{__name__}:make_synthetic_gateway",
+                    "options": {"mode": "two_public", "clearance": "public,shared"},
+                },
+            }
+        },
+    )
+    Gateway(vault_narrow)
+    assert _FACTORY_CALL_LOG[-1]["clearance"] == "public"

@@ -265,8 +265,12 @@ def _build_notes_gateway_from_mapping(
         parsed_clr = _parse_gateway_clearance(options_dict["clearance"])
         if parsed_clr is None:
             return _config_error()
-        options_dict["clearance"] = _format_clearance(parsed_clr)
+        if "local-private" in parsed_clr and "local-private" not in active_clearance:
+            return _config_error()
         effective_clearance = active_clearance & parsed_clr
+        if not effective_clearance:
+            return _config_error()
+        options_dict["clearance"] = _format_clearance(effective_clearance)
 
     if "legacy_privacy" not in options_dict:
         legacy_privacy = LEGACY_PRIVACY_FALLBACK
