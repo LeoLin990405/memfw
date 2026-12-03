@@ -128,6 +128,7 @@ class TaskSlotProvider:
     clearance: frozenset[str] = REMOTE_CLEARANCE
     name: str = TASK_SLOT
     base_dir: Path | None = None
+    max_items_cap: int | None = MAX_METERING_SLOT_IDS
 
     def build(self, request: SlotRequest) -> ContextSlot:
         privacy = (
@@ -193,7 +194,7 @@ class TaskSlotProvider:
             if len(items) >= limit:
                 break
         return cut_items(
-            self.name, items, request.limit_tokens, max_items=MAX_METERING_SLOT_IDS
+            self.name, items, request.limit_tokens, max_items=self.max_items_cap
         )
 
 

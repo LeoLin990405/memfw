@@ -182,7 +182,7 @@ def validate_context_call(
         _validate_forbidden_query(query)
         if slot_budgets is not None:
             raise ValueError("invalid_argument:slot_budgets:not_allowed")
-        if if_version is not None and if_version != "":
+        if if_version is not None:
             raise ValueError("invalid_argument:if_version:not_allowed")
         return ValidatedContextRequest(
             version=version,
