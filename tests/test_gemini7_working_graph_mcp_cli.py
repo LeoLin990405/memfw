@@ -148,7 +148,14 @@ def test_enabled_tools_list_schema_normal_and_compat(
 
     gw = Gateway(repo.root, app="appx")
     listed = _rpc(gw, "tools/list")["result"]["tools"]
-    assert json.dumps(listed[:-2], sort_keys=True) == json.dumps(TOOLS, sort_keys=True)
+    assert [t["name"] for t in listed[:-2]] == [t["name"] for t in TOOLS]
+    for got, base in zip(listed[:-2], TOOLS, strict=True):
+        if base["name"] == "conversations_handoff":
+            got_props = got["inputSchema"]["properties"]
+            base_props = base["inputSchema"]["properties"]
+            assert set(got_props) == set(base_props) | {"session_ref", "include_working"}
+        else:
+            assert json.dumps(got, sort_keys=True) == json.dumps(base, sort_keys=True)
     upd, rd = listed[-2], listed[-1]
     assert upd["name"] == "working_update"
     assert rd["name"] == "working_read"
@@ -168,13 +175,19 @@ def test_enabled_tools_list_schema_normal_and_compat(
     res_list = _rpc(gw, "resources/list")["result"]["resources"]
     assert json.dumps(res_list, sort_keys=True) == json.dumps(RESOURCES, sort_keys=True)
 
-    # Fleet compat also appends the two tools.
+    # Fleet compat also appends the two tools and exposes handoff params per Ruling 1.
     gw_compat = Gateway(repo.root, app="appx", fleet_compat=True)
     compat_listed = _rpc(gw_compat, "tools/list")["result"]["tools"]
     assert [t["name"] for t in compat_listed[-2:]] == ["working_update", "working_read"]
-    assert json.dumps(compat_listed[:-2], sort_keys=True) == json.dumps(
-        compat_tools(TOOLS), sort_keys=True
-    )
+    base_compat = compat_tools(TOOLS)
+    assert [t["name"] for t in compat_listed[:-2]] == [t["name"] for t in base_compat]
+    for got, base in zip(compat_listed[:-2], base_compat, strict=True):
+        if base["name"] in ("conversations_handoff", "conversation_handoff"):
+            got_props = got["inputSchema"]["properties"]
+            base_props = base["inputSchema"]["properties"]
+            assert set(got_props) == set(base_props) | {"session_ref", "include_working"}
+        else:
+            assert json.dumps(got, sort_keys=True) == json.dumps(base, sort_keys=True)
 
 
 # --- D4: App isolation, error shapes, vault invariance -----------------------

@@ -759,3 +759,31 @@ def memory_context_tool_extended(
             "properties": properties,
         },
     }
+
+
+def conversations_handoff_tool_with_working(tool: dict[str, Any]) -> dict[str, Any]:
+    """Expose ``session_ref`` and ``include_working`` on handoff tool only when working is on."""
+
+    return {
+        **tool,
+        "inputSchema": {
+            **tool["inputSchema"],
+            "properties": {
+                **tool["inputSchema"]["properties"],
+                "session_ref": {
+                    "type": "string",
+                    "description": (
+                        "Optional opaque session token (must match source session_id) "
+                        "to attach the session working graph."
+                    ),
+                },
+                "include_working": {
+                    "type": "boolean",
+                    "description": (
+                        "Whether to attach the working graph when session_ref is given "
+                        "(defaults to true for same-app handoff, false for cross-vendor)."
+                    ),
+                },
+            },
+        },
+    }

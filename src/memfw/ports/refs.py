@@ -487,7 +487,7 @@ def parse_conversation_turn_ref(ref: object) -> tuple[str, str, int | None] | No
         if not frag.startswith("t"):
             return None
         raw_index = frag[1:]
-        if not _valid_decimal(raw_index, positive=False):
+        if not raw_index or not raw_index.isascii() or not raw_index.isdigit():
             return None
         turn_index: int | None = int(raw_index)
     else:

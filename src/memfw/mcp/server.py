@@ -51,6 +51,7 @@ from memfw.mcp.schema import (
     TOOLS,
     WORKING_READ_TOOL,
     WORKING_UPDATE_TOOL,
+    conversations_handoff_tool_with_working,
 )
 from memfw.mcp.tools_attachments import ATTACHMENT_TOOLS, AttachmentTools
 from memfw.mcp.tools_context import ContextTools
@@ -173,6 +174,14 @@ class Gateway(
         if self.fleet_compat_enabled():
             listed = compat_tools(listed)
         if self.working_enabled():
+            listed = [
+                (
+                    conversations_handoff_tool_with_working(tool)
+                    if tool["name"] in ("conversations_handoff", "conversation_handoff")
+                    else tool
+                )
+                for tool in listed
+            ]
             listed = [*listed, WORKING_UPDATE_TOOL, WORKING_READ_TOOL]
         return listed
 

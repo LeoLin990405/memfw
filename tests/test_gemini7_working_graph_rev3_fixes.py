@@ -1352,3 +1352,259 @@ def test_i6_permission_chmod_failure_normalized_without_path_leak(
     assert res.exit_code == 1
     assert "store_unavailable" in res.output
     assert "synthetic-only-path" not in res.output
+
+
+# ---------------------------------------------------------------------------
+# Step 7: Ruling 1 (schema), Ruling 4 (read-only + metering), M1, M2
+# ---------------------------------------------------------------------------
+
+
+def test_ruling1_tools_schema_rules_across_switch_combinations(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Ruling 1: handoff params exposed only when working on; memory_context only when both on."""
+    from memfw.mcp.server import Gateway
+
+    _home, repo, _db = _setup_handoff_env(tmp_path, monkeypatch, working_enabled=False)
+
+    def _set_flags(*, extended: bool, working: bool) -> None:
+        cfg = repo.read_config()
+        cfg["runtime"] = {
+            "context": {"extended": extended, "recall": False, "metering": False},
+            "working": {"enabled": working},
+        }
+        repo.config_path.write_text(yaml.safe_dump(cfg, sort_keys=False), encoding="utf-8")
+
+    # Closed state (normal and fleet)
+    _set_flags(extended=False, working=False)
+    base_normal = {t["name"]: t for t in Gateway(repo.root, app="appx").tools()}
+    base_fleet = {t["name"]: t for t in Gateway(repo.root, app="appx", fleet_compat=True).tools()}
+    assert "session_ref" not in base_normal["conversations_handoff"]["inputSchema"]["properties"]
+    assert (
+        "include_working" not in base_normal["conversations_handoff"]["inputSchema"]["properties"]
+    )
+    assert "session_ref" not in base_fleet["conversation_handoff"]["inputSchema"]["properties"]
+    assert "working_update" not in base_normal and "working_read" not in base_normal
+
+    # Working ON, extended OFF: handoff exposes 2 new params; memory_context untouched.
+    _set_flags(extended=False, working=True)
+    wg_only_list = Gateway(repo.root, app="appx").tools()
+    wg_only = {t["name"]: t for t in wg_only_list}
+    assert [t["name"] for t in wg_only_list[-2:]] == ["working_update", "working_read"]
+    assert wg_only["memory_context"] == base_normal["memory_context"]
+    handoff_props = wg_only["conversations_handoff"]["inputSchema"]["properties"]
+    assert "session_ref" in handoff_props and "include_working" in handoff_props
+    for name, tool in base_normal.items():
+        if name != "conversations_handoff":
+            assert wg_only[name] == tool
+
+    # Fleet with working ON, extended OFF: conversation_handoff exposes 2 new params.
+    wg_fleet_list = Gateway(repo.root, app="appx", fleet_compat=True).tools()
+    wg_fleet = {t["name"]: t for t in wg_fleet_list}
+    assert [t["name"] for t in wg_fleet_list[-2:]] == ["working_update", "working_read"]
+    fleet_h_props = wg_fleet["conversation_handoff"]["inputSchema"]["properties"]
+    assert "session_ref" in fleet_h_props and "include_working" in fleet_h_props
+
+    # Both ON: memory_context adds working to slots enum; handoff exposes 2 params; resources same.
+    _set_flags(extended=True, working=True)
+    gw_both = Gateway(repo.root, app="appx")
+    both = {t["name"]: t for t in gw_both.tools()}
+    enum = both["memory_context"]["inputSchema"]["properties"]["slots"]["items"]["enum"]
+    assert enum[-1] == "working"
+    assert "session_ref" in both["conversations_handoff"]["inputSchema"]["properties"]
+    assert gw_both.resources() == Gateway(repo.root, app="appx").resources()
+
+
+def test_ruling4_readonly_guarantee_and_metering_id_count_only_exception(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Ruling 4: read/slot/closing never write vault/working DB; metering logs IDs/counts only."""
+    import hashlib
+
+    home = tmp_path / "home"
+    home.mkdir()
+    vault = tmp_path / "vault"
+    repo = Repository(vault)
+    repo.init()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.delenv("MEMFW_WORKING_GRAPH", raising=False)
+
+    cfg = repo.read_config()
+    cfg["runtime"] = {
+        "usage": {"enabled": True},
+        "context": {"extended": True, "recall": False, "metering": True},
+        "working": {"enabled": True},
+    }
+    repo.config_path.write_text(yaml.safe_dump(cfg, sort_keys=False), encoding="utf-8")
+
+    secret_body = "unique-node-body-never-in-usage-db-ruling4"
+    rt = build_runtime(vault)
+    rt.working_update(
+        app="appx",
+        session_ref="s-ro",
+        ops=[
+            {"op": "add", "id": "g1", "type": "goal", "text": "goal text"},
+            {"op": "add", "id": "f1", "type": "finding", "text": secret_body},
+        ],
+    )
+
+    def _snap(root: Path) -> dict[str, str]:
+        return {
+            p.relative_to(root).as_posix(): hashlib.sha256(p.read_bytes()).hexdigest()
+            for p in sorted(root.rglob("*"))
+            if p.is_file()
+        }
+
+    wg_path = working_store_path(vault, home=home)
+    vault_before = _snap(vault)
+    wg_dir_before = _snap(wg_path.parent)
+
+    # Execute all three read-only entrypoints with L3 metering enabled.
+    rt.working_read(app="appx", session_ref="s-ro")
+    ctx = rt.memory_context(v=2, phase="start", slots=["working"], session_ref="s-ro", app="appx")
+    assert len(ctx["slots"][0]["entries"]) == 2
+    closing_out = rt.memory_context(v=2, phase="closing", session_ref="s-ro", app="appx")
+    assert len(closing_out["writeback"]["suggestions"]) == 1
+
+    # Vault and working store directory MUST be 100% byte-identical.
+    assert _snap(vault) == vault_before
+    assert _snap(wg_path.parent) == wg_dir_before
+
+    # L3 usage DB may contain working entry IDs and closing suggestion_count, NEVER node text.
+    usage_dir = home / ".local" / "share" / "memfw" / "usage"
+    usage_dbs = list(usage_dir.glob("*.sqlite3")) if usage_dir.exists() else []
+    assert usage_dbs
+    raw_usage = b"".join(p.read_bytes() for p in usage_dbs)
+    assert secret_body.encode("utf-8") not in raw_usage
+    assert b"working:f1" in raw_usage
+
+
+def test_m1_cli_no_working_validates_session_ref_when_enabled(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """M1: CLI --no-working still validates --session-ref when working graph is enabled."""
+    import json
+
+    from typer.testing import CliRunner
+
+    from memfw.cli import app as cli_app
+
+    home, repo, _db = _setup_handoff_env(tmp_path, monkeypatch, working_enabled=True)
+    cli_runner = CliRunner(env={"NO_COLOR": "1", "TERM": "dumb"})
+
+    # Invalid session_ref with --no-working MUST fail with exit 2 (same as MCP).
+    bad = cli_runner.invoke(
+        cli_app,
+        [
+            "conversations",
+            "handoff",
+            "sess-1",
+            "--root",
+            str(repo.root),
+            "--as-app",
+            "appx",
+            "--app",
+            "appx",
+            "--no-working",
+            "--session-ref",
+            "../x",
+            "--format",
+            "json",
+        ],
+    )
+    assert bad.exit_code == 2
+    assert "invalid_argument:session_ref:invalid" in bad.output
+
+    # Valid session_ref with --no-working succeeds, omits working_graph, creates no store.
+    ok = cli_runner.invoke(
+        cli_app,
+        [
+            "conversations",
+            "handoff",
+            "sess-1",
+            "--root",
+            str(repo.root),
+            "--as-app",
+            "appx",
+            "--app",
+            "appx",
+            "--no-working",
+            "--session-ref",
+            "sess-1",
+            "--format",
+            "json",
+        ],
+    )
+    assert ok.exit_code == 0, ok.output
+    assert "working_graph" not in json.loads(ok.stdout)
+    assert not (home / ".local" / "share" / "memfw" / "working").exists()
+
+    # When working graph is disabled, --no-working --session-ref ../x is ignored (closed state).
+    cfg = repo.read_config()
+    cfg["runtime"] = {"working": {"enabled": False}}
+    repo.config_path.write_text(yaml.safe_dump(cfg, sort_keys=False), encoding="utf-8")
+    closed = cli_runner.invoke(
+        cli_app,
+        [
+            "conversations",
+            "handoff",
+            "sess-1",
+            "--root",
+            str(repo.root),
+            "--as-app",
+            "appx",
+            "--app",
+            "appx",
+            "--no-working",
+            "--session-ref",
+            "../x",
+            "--format",
+            "json",
+        ],
+    )
+    assert closed.exit_code == 0, closed.output
+    assert "working_graph" not in json.loads(closed.stdout)
+
+
+def test_m2_conversation_turn_ref_accepts_any_non_negative_ascii_int(tmp_path: Path) -> None:
+    """M2: conversation:<app>/<sess>#t<n> accepts #t0, #t01, #t007, and large non-negative ints."""
+    from memfw.ports.refs import parse_conversation_turn_ref
+
+    assert parse_conversation_turn_ref("conversation:appx/sess-1#t0") == ("appx", "sess-1", 0)
+    assert parse_conversation_turn_ref("conversation:appx/sess-1#t01") == ("appx", "sess-1", 1)
+    assert parse_conversation_turn_ref("conversation:appx/sess-1#t007") == ("appx", "sess-1", 7)
+    big = "12345678901234567890"
+    assert parse_conversation_turn_ref(f"conversation:appx/sess-1#t{big}") == (
+        "appx",
+        "sess-1",
+        int(big),
+    )
+
+    for bad in (
+        "conversation:appx/sess-1#t",
+        "conversation:appx/sess-1#t-1",
+        "conversation:appx/sess-1#t+1",
+        "conversation:appx/sess-1#t1.5",
+        "conversation:appx/sess-1#t²",
+        "conversation:appx/sess-1#t" + ("9" * 500),
+    ):
+        assert parse_conversation_turn_ref(bad) is None, bad
+
+    # Verify round-trip verbatim storage in working store.
+    _home, _vault, store = _make_store(tmp_path)
+    res = store.update(
+        app="appx",
+        session_ref="s1",
+        ops=[
+            {
+                "op": "add",
+                "id": "f1",
+                "type": "finding",
+                "text": "from turn 01",
+                "source": ["conversation:appx/sess-1#t01"],
+            }
+        ],
+    )
+    assert res["results"] == [{"index": 0, "ok": True}]
+    nodes = store.read(app="appx", session_ref="s1")["nodes"]
+    assert nodes[0]["source"] == ["conversation:appx/sess-1#t01"]

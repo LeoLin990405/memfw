@@ -264,7 +264,7 @@ def handoff(
         raise _fail(ConversationError("--format must be md or json"))
     try:
         working_reader = None
-        if root is not None and session_ref is not None and not no_working:
+        if root is not None and session_ref is not None:
             from memfw.runtime import build_runtime, resolve_settings
 
             settings = resolve_settings()
