@@ -302,7 +302,12 @@ def test_tools_and_runtime_do_not_touch_settings(
     for command in ("session-start", "closing"):
         rv = _run(command, "--agent", "claude-code", "--root", str(vault))
         assert rv.returncode == 0 and not rv.stderr
-    pytest.importorskip("memfw_adapter_agent_native")
+    # This optional distribution sits outside the main uv workspace. Give the
+    # real CLI subprocess the same source path that conftest gives pytest.
+    adapter_src = (
+        Path(__file__).resolve().parents[1] / "packages/adapters/memfw-adapter-agent-native/src"
+    )
+    monkeypatch.setenv("PYTHONPATH", str(adapter_src), prepend=os.pathsep)
     assert _run("capabilities", "--json").returncode == 0
     for agent in ("claude-code", "codex", "gemini-cli"):
         for example in ("snippet", "merge"):
