@@ -297,3 +297,142 @@ def test_cli_now_respects_custom_max_age_days_boundary(
     assert _cli_read(repo.root, "s-expired", now=base.isoformat())["nodes"] == []
     assert len(_cli_read(repo.root, "s-boundary", now=base.isoformat())["nodes"]) == 1
     assert len(_cli_read(repo.root, "s-current", now=base.isoformat())["nodes"]) == 1
+
+
+def test_spec_scenario_retention_30_days_via_cli_now(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Spec scenario 「30 天」 using ``memfw --now`` as the clock."""
+    home = _setup_env(tmp_path, monkeypatch)
+    repo = _init_vault(tmp_path)
+
+    base = datetime(2026, 7, 15, 12, 0, 0, tzinfo=UTC)
+    t_old = (base - timedelta(days=31)).isoformat()
+    t_mid = (base - timedelta(days=29)).isoformat()
+    t_now = base.isoformat()
+
+    _cli_update(
+        repo.root,
+        "old",
+        [{"op": "add", "id": "n-old", "type": "finding", "text": "older than 30 days"}],
+        now=t_old,
+    )
+    _cli_update(
+        repo.root,
+        "mid",
+        [{"op": "add", "id": "n-mid", "type": "finding", "text": "within 30 days"}],
+        now=t_mid,
+    )
+    _cli_update(
+        repo.root,
+        "new",
+        [{"op": "add", "id": "n-new", "type": "finding", "text": "triggers prune"}],
+        now=t_now,
+    )
+
+    assert _cli_read(repo.root, "old", now=t_now)["nodes"] == []
+    mid_nodes = _cli_read(repo.root, "mid", now=t_now)["nodes"]
+    assert len(mid_nodes) == 1
+    assert mid_nodes[0]["id"] == "n-mid"
+    assert mid_nodes[0]["text"] == "within 30 days"
+    new_nodes = _cli_read(repo.root, "new", now=t_now)["nodes"]
+    assert len(new_nodes) == 1
+    assert new_nodes[0]["id"] == "n-new"
+
+    db_path = working_store_path(repo.root, home=home)
+    with sqlite3.connect(db_path) as conn:
+        old_nodes_cnt = conn.execute(
+            "SELECT COUNT(*) FROM nodes WHERE session_ref = ?", ("old",)
+        ).fetchone()[0]
+        old_sess_cnt = conn.execute(
+            "SELECT COUNT(*) FROM sessions WHERE session_ref = ?", ("old",)
+        ).fetchone()[0]
+    assert old_nodes_cnt == 0
+    assert old_sess_cnt == 0
+
+
+def test_spec_scenario_read_does_not_prune_via_cli_now(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Spec scenario 「读不清理」 using ``memfw --now`` as the clock."""
+    home = _setup_env(tmp_path, monkeypatch)
+    repo = _init_vault(tmp_path)
+
+    base = datetime(2026, 7, 15, 12, 0, 0, tzinfo=UTC)
+    t_old = (base - timedelta(days=31)).isoformat()
+    t_now = base.isoformat()
+
+    _cli_update(
+        repo.root,
+        "old",
+        [{"op": "add", "id": "n-old", "type": "finding", "text": "expired but unread"}],
+        now=t_old,
+    )
+
+    out = _cli_read(repo.root, "old", now=t_now)
+    assert len(out["nodes"]) == 1
+    assert out["nodes"][0]["id"] == "n-old"
+    assert out["nodes"][0]["text"] == "expired but unread"
+
+    db_path = working_store_path(repo.root, home=home)
+    with sqlite3.connect(db_path) as conn:
+        cnt = conn.execute(
+            "SELECT COUNT(*) FROM nodes WHERE session_ref = ?", ("old",)
+        ).fetchone()[0]
+    assert cnt == 1
+
+
+def test_spec_scenario_max_rows_limit_via_cli_now(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Spec scenario 「总行数上限」 using ``memfw --now`` with strictly increasing times."""
+    home = _setup_env(tmp_path, monkeypatch)
+    repo = _init_vault(tmp_path, working_cfg={"max_rows": 1000})
+
+    base = datetime(2026, 8, 1, 0, 0, 0, tzinfo=UTC)
+
+    for s_idx in range(1, 7):
+        session_ref = f"s{s_idx}"
+        ts = (base + timedelta(hours=s_idx)).isoformat()
+        for batch in range(4):
+            ops = [
+                {
+                    "op": "add",
+                    "id": f"n{batch * 50 + idx}",
+                    "type": "finding",
+                    "text": f"{session_ref} item {batch * 50 + idx}",
+                }
+                for idx in range(50)
+            ]
+            _cli_update(repo.root, session_ref, ops, now=ts)
+
+    t_s7 = (base + timedelta(hours=7)).isoformat()
+    _cli_update(
+        repo.root,
+        "s7",
+        [{"op": "add", "id": "n-s7", "type": "finding", "text": "seventh session"}],
+        now=t_s7,
+    )
+
+    # Oldest sessions deleted whole until total rows <= 1000:
+    # s1 (200) evicted during s6's first batch; s2 (200) evicted when s7 adds 1 -> 801 rows left.
+    assert _cli_read(repo.root, "s1", now=t_s7)["nodes"] == []
+    assert _cli_read(repo.root, "s2", now=t_s7)["nodes"] == []
+    for kept in ("s3", "s4", "s5", "s6"):
+        assert len(_cli_read(repo.root, kept, now=t_s7)["nodes"]) == 200
+    s7_nodes = _cli_read(repo.root, "s7", now=t_s7)["nodes"]
+    assert len(s7_nodes) == 1
+    assert s7_nodes[0]["id"] == "n-s7"
+
+    db_path = working_store_path(repo.root, home=home)
+    with sqlite3.connect(db_path) as conn:
+        total_rows = conn.execute("SELECT COUNT(*) FROM nodes").fetchone()[0]
+        remaining_sessions = [
+            row[0]
+            for row in conn.execute(
+                "SELECT session_ref FROM sessions ORDER BY last_written_epoch ASC"
+            ).fetchall()
+        ]
+    assert total_rows == 801
+    assert total_rows <= 1000
+    assert remaining_sessions == ["s3", "s4", "s5", "s6", "s7"]
