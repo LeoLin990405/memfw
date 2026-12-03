@@ -498,3 +498,290 @@ def test_c2_closing_reverify_tenant_source_policy_and_legacy_rows(tmp_path: Path
         now=NOW + timedelta(seconds=50),
     )
     assert closing_verified["writeback"]["cited_ids"] == ["m-ax"]
+
+
+# --- I3: max 200 items per extended slot + no_session_ref excluded from rate --
+
+
+def test_i3_extended_slots_capped_at_200_and_all_returned_reportable(tmp_path: Path) -> None:
+    """Task and recall slots return at most 200 items, matching metering so every id reports."""
+
+    import json
+    import sqlite3
+    from datetime import timedelta
+
+    from memfw.context import RecallCard, RecallSlotProvider
+    from memfw.ports.context import MAX_METERING_SLOT_IDS, SlotRequest
+    from memfw.usage import projection_path
+
+    # 201 short tasks in view; max_items=250.
+    tasks = [
+        {
+            "id": f"t-{i:03d}",
+            "title": "A",
+            "status": "open",
+            "next_step": "B",
+            "updated_at": (NOW - timedelta(seconds=i)).isoformat(),
+        }
+        for i in range(201)
+    ]
+    task_file = tmp_path / "many-tasks.json"
+    task_file.write_text(
+        json.dumps(
+            {"schema": "memfw-task-view/1", "generated_at": NOW.isoformat(), "tasks": tasks}
+        ),
+        encoding="utf-8",
+    )
+    repo = _make_vault(
+        tmp_path,
+        extended=True,
+        metering=True,
+        usage_enabled=True,
+        record_access=False,
+        task_cfg={"view_file": str(task_file), "privacy": "shared", "max_items": 250},
+    )
+    rt = build_runtime(repo.root, clearance=frozenset({"public", "shared"}), record_access=False)
+    rt.usage_clock = lambda: NOW
+
+    pack = rt.memory_context(
+        v=2,
+        limit_tokens=64000,
+        phase="start",
+        slots=["task"],
+        slot_budgets={"task": 16000},
+        session_ref="sess-201",
+        app="alpha",
+        now=NOW,
+    )
+    task_slot = pack["slots"][0]
+    assert len(task_slot["entries"]) == MAX_METERING_SLOT_IDS == 200
+    assert task_slot["overflow"] == 1
+    assert task_slot["truncated_ids"] == ["task:t-200"]
+
+    first_id = task_slot["entries"][0]["id"]
+    last_returned_id = task_slot["entries"][-1]["id"]
+    overflow_id = "task:t-200"
+    assert first_id == "task:t-000"
+    assert last_returned_id == "task:t-199"
+
+    # Both first and 200th returned ids are reportable; overflowed 201st is not.
+    rt.memory_used([first_id, last_returned_id, overflow_id], "sess-201", app="alpha")
+    with sqlite3.connect(projection_path(repo.root)) as conn:
+        recorded = {r[0] for r in conn.execute("SELECT item_id FROM used_items").fetchall()}
+    assert recorded == {first_id, last_returned_id}
+
+    # Recall slot also caps at 200 items.
+    cards = [
+        RecallCard(
+            item_id=f"m-{i:03d}",
+            label="L",
+            text="T",
+            refs=(f"mem:m-{i:03d}",),
+            attrs={
+                "source": "s",
+                "at": None,
+                "epistemic": None,
+                "stale": False,
+                "disputed": None,
+                "score": 1.0,
+            },
+        )
+        for i in range(205)
+    ]
+    recall_slot = RecallSlotProvider(lambda _q, _p: cards).build(
+        SlotRequest(limit_tokens=16000, policy="compat_fts", now=NOW, query="q")
+    )
+    assert len(recall_slot.entries) == 200
+    assert recall_slot.overflow == 5
+
+
+def test_i3_no_session_ref_excluded_from_use_rate_denominator(tmp_path: Path) -> None:
+    """Calls without session_ref are excluded from use_rate denominator and counted separately."""
+
+    from memfw.ports.usage import UsageSignal
+    from memfw.usage import SqliteUsageSink
+
+    sink = SqliteUsageSink(tmp_path / "usage.sqlite3")
+    # Two calls without session_ref returning items.
+    sink.record_context_assembly(
+        at=NOW,
+        app="alpha",
+        session_ref="",
+        phase="start",
+        pack_version="a" * 64,
+        call_id="nosess-1",
+        slots=[
+            ("core", 50, 0, "", 2000, ("m-ns-1", "m-ns-2")),
+            ("task", 20, 0, "", 1000, ("task:ns-1",)),
+        ],
+    )
+    sink.record_context_assembly(
+        at=NOW,
+        app="alpha",
+        session_ref="",
+        phase="query",
+        pack_version="b" * 64,
+        call_id="nosess-2",
+        slots=[("recall", 30, 0, "", 2000, ("m-ns-3",))],
+    )
+    # One call with session_ref returning 2 items, 1 reported -> use_rate == 0.5.
+    sink.record_context_assembly(
+        at=NOW,
+        app="alpha",
+        session_ref="sess-ok",
+        phase="start",
+        pack_version="c" * 64,
+        call_id="withsess-1",
+        slots=[("core", 50, 0, "", 2000, ("m-ok-1", "m-ok-2"))],
+    )
+    sink.record(UsageSignal(("m-ok-1",), "sess-ok", "alpha", NOW))
+
+    summary = sink.summarize_context_usage(days=7, now=NOW)
+    assert summary["no_session_ref"] == 2
+    assert summary["returned_items"] == 2
+    assert summary["reported_items"] == 1
+    assert summary["use_rate"] == pytest.approx(0.5)
+
+
+# --- I5: metadata string cap (1024 chars + ellipsis) & budget accounting ------
+
+
+def test_i5_overlong_task_and_recall_metadata_truncated_and_budgeted(tmp_path: Path) -> None:
+    """Overlong string attrs in task and recall are capped at 1024 chars and counted in budget."""
+
+    import json
+
+    from memfw.context import RecallCard, RecallSlotProvider
+    from memfw.ports.context import ITEM_ATTR_STR_CHARS, ContextItem, SlotRequest
+
+    huge_branch = "B" * 131072
+    task_file = tmp_path / "huge-branch.json"
+    task_file.write_text(
+        json.dumps(
+            {
+                "schema": "memfw-task-view/1",
+                "generated_at": NOW.isoformat(),
+                "tasks": [
+                    {
+                        "id": "t-huge",
+                        "title": "X",
+                        "status": "open",
+                        "next_step": "Y",
+                        "updated_at": NOW.isoformat(),
+                        "branch": huge_branch,
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    repo = _make_vault(
+        tmp_path,
+        extended=True,
+        record_access=False,
+        task_cfg={"view_file": str(task_file), "privacy": "shared"},
+    )
+    rt = build_runtime(repo.root, clearance=frozenset({"public", "shared"}), record_access=False)
+
+    # Tight budget (1 token -> 100 chars): truncated 1024-char branch must NOT fit!
+    tight = rt.memory_context(
+        v=2,
+        limit_tokens=1,
+        phase="start",
+        slots=["task"],
+        now=NOW,
+    )
+    tight_slot = tight["slots"][0]
+    assert tight_slot["entries"] == []
+    assert tight_slot["overflow"] == 1
+    assert tight_slot["truncated_ids"] == ["task:t-huge"]
+    assert tight_slot["used_tokens_est"] == 0
+
+    # Generous budget: included, truncated to 1024 chars ending with ellipsis, counted in tokens.
+    wide = rt.memory_context(
+        v=2,
+        limit_tokens=1000,
+        phase="start",
+        slots=["task"],
+        now=NOW,
+    )
+    wide_slot = wide["slots"][0]
+    assert len(wide_slot["entries"]) == 1
+    branch_out = wide_slot["entries"][0]["attrs"]["branch"]
+    assert len(branch_out) == ITEM_ATTR_STR_CHARS == 1024
+    assert branch_out.endswith("…")
+    assert wide_slot["used_tokens_est"] >= 256
+
+    # Recall string metadata also capped at 1024 chars and counted in budget.
+    cards = [
+        RecallCard(
+            item_id="m-long-attr",
+            label="A",
+            text="B",
+            refs=("mem:m-long-attr",),
+            attrs={
+                "source": "S" * 5000,
+                "at": "T" * 2000,
+                "epistemic": "E" * 1500,
+                "stale": False,
+                "disputed": None,
+                "score": 0.9,
+            },
+        )
+    ]
+    recall_tight = RecallSlotProvider(lambda _q, _p: cards).build(
+        SlotRequest(limit_tokens=1, policy="compat_fts", now=NOW, query="q")
+    )
+    assert recall_tight.entries == ()
+    assert recall_tight.overflow == 1
+
+    recall_wide = RecallSlotProvider(lambda _q, _p: cards).build(
+        SlotRequest(limit_tokens=2000, policy="compat_fts", now=NOW, query="q")
+    )
+    assert len(recall_wide.entries) == 1
+    out_attrs = recall_wide.entries[0].attrs
+    for key in ("source", "at", "epistemic"):
+        val = out_attrs[key]
+        assert isinstance(val, str)
+        assert len(val) == 1024
+        assert val.endswith("…")
+    assert recall_wide.used_tokens_est >= 768
+
+    # Direct ContextItem rejects overlong string attrs (> 1024 chars).
+    with pytest.raises(ValueError, match="1024"):
+        ContextItem.build("card", "m-x", label="l", text="t", attrs={"source": "Z" * 1025})
+
+
+# --- I7: task view path resolution failure degrades only task slot ------------
+
+
+def test_i7_unresolvable_task_view_path_degrades_only_task_slot(tmp_path: Path) -> None:
+    """Path.expanduser() RuntimeError degrades task slot to unavailable; core still returns."""
+
+    from memfw.core.models import Layer
+
+    repo = _make_vault(
+        tmp_path,
+        extended=True,
+        record_access=False,
+        task_cfg={
+            "view_file": "~nonexistent_user_for_memfw_i7_test/tasks.json",
+            "privacy": "shared",
+        },
+    )
+    repo.add(
+        "Core Rule",
+        "Always verify core survives.",
+        memory_id="a-core",
+        layer=Layer.ANCHOR,
+        privacy="shared",
+    )
+    rt = build_runtime(repo.root, clearance=frozenset({"public", "shared"}), record_access=False)
+
+    pack = rt.memory_context(v=2, phase="start", slots=["core", "task"], now=NOW)
+    by_name = {slot["name"]: slot for slot in pack["slots"]}
+    assert set(by_name) == {"core", "task"}
+    assert by_name["core"].get("degraded") is None
+    assert [e["id"] for e in by_name["core"]["entries"]] == ["a-core"]
+    assert by_name["task"]["degraded"] == "unavailable"
+    assert by_name["task"]["entries"] == []

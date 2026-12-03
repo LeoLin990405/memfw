@@ -27,6 +27,7 @@ from memfw.core.errors import IntegrityError, MemfwError, NotFoundError
 from memfw.core.models import MemoryDocument
 from memfw.core.repository import Repository
 from memfw.ports.context import (
+    ITEM_ATTR_STR_CHARS,
     ITEM_LABEL_CHARS,
     ITEM_MAX_REFS,
     ITEM_TEXT_CHARS,
@@ -240,13 +241,31 @@ class CoreSlotProvider:
         )
 
 
-def cut_items(name: str, items: Sequence[ContextItem], limit_tokens: int) -> ContextSlot:
+def truncate_attr_str(value: str, limit: int = ITEM_ATTR_STR_CHARS) -> str:
+    """Cap one string metadata value to ``limit`` chars (ellipsis when truncated)."""
+
+    if limit <= 0:
+        return ""
+    if len(value) <= limit:
+        return value
+    return value[: limit - 1] + "…"
+
+
+def cut_items(
+    name: str,
+    items: Sequence[ContextItem],
+    limit_tokens: int,
+    *,
+    max_items: int | None = None,
+) -> ContextSlot:
     """An item slot: whole items in order until the character budget runs out.
 
     An item is never cut part-way (its text is already short); each one that
     no longer fits, and every one after it, is overflow. An item's size is its
-    label plus its text. The budget is ``memory_context``'s own
-    (``limit_tokens * 4`` characters, at least 100).
+    label plus its text plus the lengths of string values in ``attrs``. The
+    budget is ``memory_context``'s own (``limit_tokens * 4`` characters, at
+    least 100). When ``max_items`` is given, items beyond that count are also
+    reported in ``truncated_ids`` / ``overflow``.
     """
 
     budget = limit_chars(limit_tokens)
@@ -254,8 +273,13 @@ def cut_items(name: str, items: Sequence[ContextItem], limit_tokens: int) -> Con
     truncated: list[str] = []
     used = 0
     for item in items:
-        size = len(item.label) + len(item.text)
-        if truncated or used + size > budget:
+        attrs_size = sum(len(value) for value in item.attrs.values() if isinstance(value, str))
+        size = len(item.label) + len(item.text) + attrs_size
+        if (
+            truncated
+            or (max_items is not None and len(carried) >= max_items)
+            or used + size > budget
+        ):
             truncated.append(item.id)
             continue
         carried.append(item)
@@ -567,4 +591,5 @@ __all__ = [
     "cut_items",
     "degraded_reason",
     "slots_request",
+    "truncate_attr_str",
 ]

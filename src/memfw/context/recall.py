@@ -14,6 +14,7 @@ from memfw.ports.context import (
     ITEM_LABEL_CHARS,
     ITEM_MAX_REFS,
     ITEM_TEXT_CHARS,
+    MAX_METERING_SLOT_IDS,
     AttrValue,
     ContextItem,
     ContextSlot,
@@ -21,7 +22,7 @@ from memfw.ports.context import (
 )
 from memfw.ports.types import PATH_REF_RE
 
-from .slots import RECALL_SLOT, cut_items
+from .slots import RECALL_SLOT, cut_items, truncate_attr_str
 
 #: Canonical keys required in every recall card's ``attrs`` mapping.
 RECALL_CARD_ATTR_KEYS: tuple[str, ...] = (
@@ -70,9 +71,10 @@ class RecallSlotProvider:
             refs = tuple(
                 ref for ref in card.refs if isinstance(ref, str) and PATH_REF_RE.fullmatch(ref)
             )[:ITEM_MAX_REFS]
-            attrs: dict[str, AttrValue] = {
-                key: card.attrs.get(key) for key in RECALL_CARD_ATTR_KEYS
-            }
+            attrs: dict[str, AttrValue] = {}
+            for key in RECALL_CARD_ATTR_KEYS:
+                val = card.attrs.get(key)
+                attrs[key] = truncate_attr_str(val) if isinstance(val, str) else val
             items.append(
                 ContextItem.build(
                     "card",
@@ -84,7 +86,9 @@ class RecallSlotProvider:
                     attrs=attrs,
                 )
             )
-        return cut_items(self.name, items, request.limit_tokens)
+        return cut_items(
+            self.name, items, request.limit_tokens, max_items=MAX_METERING_SLOT_IDS
+        )
 
 
 __all__ = [

@@ -69,6 +69,7 @@ from .slots import (
     assemble_pack,
     cut_items,
     slots_request,
+    truncate_attr_str,
 )
 from .task import (
     TASK_ID_RE,
@@ -150,4 +151,5 @@ __all__ = [
     "select_current",
     "slots_request",
     "to_evidence_ref",
+    "truncate_attr_str",
 ]

@@ -1787,14 +1787,13 @@ class Runtime:
             task_cfg = self.options().context_task
             if task_cfg is None:
                 raise ValueError("unknown slot")
-            raw_path = Path(task_cfg.view_file).expanduser()
-            view_path = raw_path if raw_path.is_absolute() else root / raw_path
             effective_clearance = REMOTE_CLEARANCE if self.clearance is None else self.clearance
             return TaskSlotProvider(
-                view_file=view_path,
+                view_file=task_cfg.view_file,
                 max_items=task_cfg.max_items,
                 privacy=task_cfg.privacy,
                 clearance=effective_clearance,
+                base_dir=root,
             )
         if name == RECALL_SLOT:
             if not (self.options().context_extended and self.options().context_recall):

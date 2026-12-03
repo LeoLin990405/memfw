@@ -579,6 +579,7 @@ class SqliteUsageSink:
         slot_tokens: dict[str, list[int]] = {}
         slot_capped: dict[str, int] = {}
         returned_by_session: dict[tuple[str, str], set[str]] = {}
+        no_session_ref_calls: set[tuple[str, ...]] = set()
         closing_calls = 0
         closing_suggestions = 0
 
@@ -611,13 +612,17 @@ class SqliteUsageSink:
                 parsed_ids = json.loads(raw_ids_json)
             except (TypeError, ValueError):
                 parsed_ids = []
+            session_str = str(session_ref or "")
+            if not session_str:
+                no_session_ref_calls.add(call_key)
             if isinstance(parsed_ids, list):
                 if len(parsed_ids) >= MAX_METERING_SLOT_IDS:
                     slot_capped[slot_str] = slot_capped.get(slot_str, 0) + 1
-                bucket = returned_by_session.setdefault((str(session_ref), str(app_name)), set())
-                for item_id in parsed_ids:
-                    if isinstance(item_id, str) and item_id:
-                        bucket.add(item_id)
+                if session_str:
+                    bucket = returned_by_session.setdefault((session_str, str(app_name)), set())
+                    for item_id in parsed_ids:
+                        if isinstance(item_id, str) and item_id:
+                            bucket.add(item_id)
 
         reported_by_session: dict[tuple[str, str], set[str]] = {}
         for item_id, session_ref, app_name in (*used_mem_rows, *used_item_rows):
@@ -658,6 +663,7 @@ class SqliteUsageSink:
             "slots": slots_summary,
             "returned_items": returned_total,
             "reported_items": reported_total,
+            "no_session_ref": len(no_session_ref_calls),
             "use_rate": use_rate,
             "closing": {
                 "calls": closing_calls,

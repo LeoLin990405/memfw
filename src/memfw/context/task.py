@@ -19,6 +19,7 @@ from memfw.ports.context import (
     DEFAULT_TASK_MAX_ITEMS,
     ITEM_LABEL_CHARS,
     ITEM_TEXT_CHARS,
+    MAX_METERING_SLOT_IDS,
     ContextItem,
     ContextSlot,
     SlotRequest,
@@ -31,6 +32,7 @@ from .slots import (
     SlotDegraded,
     SlotUnavailable,
     cut_items,
+    truncate_attr_str,
 )
 
 TASK_VIEW_SCHEMA: Final[str] = "memfw-task-view/1"
@@ -99,15 +101,25 @@ def _parse_task_view(raw_text: str) -> list[tuple[datetime, str, str, str, str, 
     return parsed_rows
 
 
+def resolve_task_view_path(view_file: Path | str, base_dir: Path | None = None) -> Path:
+    """Resolve ``view_file`` lazily; callers catch ``(RuntimeError, OSError, ValueError)``."""
+
+    raw = Path(view_file).expanduser()
+    if not raw.is_absolute() and base_dir is not None:
+        return base_dir / raw
+    return raw
+
+
 @dataclass(frozen=True, slots=True)
 class TaskSlotProvider:
     """The optional ``task`` slot provider (``ContextSlotProvider``)."""
 
-    view_file: Path
+    view_file: Path | str
     max_items: int = DEFAULT_TASK_MAX_ITEMS
     privacy: str = LEGACY_PRIVACY_FALLBACK
     clearance: frozenset[str] = REMOTE_CLEARANCE
     name: str = TASK_SLOT
+    base_dir: Path | None = None
 
     def build(self, request: SlotRequest) -> ContextSlot:
         privacy = (
@@ -118,10 +130,14 @@ class TaskSlotProvider:
         if not admits(self.clearance, privacy):
             return ContextSlot(name=self.name, entries=(), used_tokens_est=0)
         try:
-            raw_text = self.view_file.read_text(encoding="utf-8")
+            resolved = resolve_task_view_path(self.view_file, self.base_dir)
+        except (RuntimeError, OSError, ValueError):
+            raise SlotUnavailable("task view unavailable") from None
+        try:
+            raw_text = resolved.read_text(encoding="utf-8")
         except FileNotFoundError:
             raise SlotUnavailable("task view unavailable") from None
-        except (OSError, UnicodeDecodeError):
+        except (OSError, UnicodeDecodeError, ValueError):
             raise SlotDegraded(DEGRADED_ERROR, "task view unreadable") from None
 
         rows = _parse_task_view(raw_text)
@@ -150,15 +166,19 @@ class TaskSlotProvider:
                     count=None,
                     refs=(),
                     attrs={
-                        "status": status,
-                        "updated_at": updated_at,
-                        "branch": branch,
+                        "status": truncate_attr_str(status),
+                        "updated_at": truncate_attr_str(updated_at),
+                        "branch": (
+                            truncate_attr_str(branch) if isinstance(branch, str) else branch
+                        ),
                     },
                 )
             )
             if len(items) >= limit:
                 break
-        return cut_items(self.name, items, request.limit_tokens)
+        return cut_items(
+            self.name, items, request.limit_tokens, max_items=MAX_METERING_SLOT_IDS
+        )
 
 
 __all__ = [
@@ -166,4 +186,5 @@ __all__ = [
     "TASK_STATUSES",
     "TASK_VIEW_SCHEMA",
     "TaskSlotProvider",
+    "resolve_task_view_path",
 ]
