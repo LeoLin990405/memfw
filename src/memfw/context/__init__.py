@@ -47,6 +47,7 @@ from .recall import (
 from .slots import (
     CONTEXT_PHASES,
     DEFAULT_SLOTS,
+    DEGRADED_INDEX_UNAVAILABLE,
     HANDOFF_SLOT,
     OPTIONAL_SLOT_SPECS,
     OPTIONAL_SLOTS,
@@ -69,6 +70,7 @@ from .slots import (
     assemble_pack,
     cut_items,
     slots_request,
+    truncate_attr_str,
 )
 from .task import (
     TASK_ID_RE,
@@ -103,6 +105,7 @@ __all__ = [
     "CURRENT_TAG",
     "DEFAULT_CURRENT_TTL_DAYS",
     "DEFAULT_SLOTS",
+    "DEGRADED_INDEX_UNAVAILABLE",
     "FREE_GENERATOR_NAME",
     "HANDOFF_SLOT",
     "MAX_CURRENT_TTL_DAYS",
@@ -160,4 +163,5 @@ __all__ = [
     "select_current",
     "slots_request",
     "to_evidence_ref",
+    "truncate_attr_str",
 ]

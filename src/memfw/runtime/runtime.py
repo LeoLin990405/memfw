@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import os
 import sqlite3
+import sys
 import threading
 import uuid
 from collections.abc import Callable, Mapping, Sequence
@@ -347,6 +350,17 @@ class Runtime:
         self.working_clock: Callable[[], datetime] = (
             working_clock if working_clock is not None else (lambda: datetime.now(UTC))
         )
+        #: Bounded synchronous wait (seconds) for context metering writes (I6: 50 ms max).
+        self.context_metering_timeout_s: float = 0.05
+        self._context_metering_dropped: int = 0
+        self._metering_lock = threading.Lock()
+
+    @property
+    def context_metering_dropped(self) -> int:
+        """Number of context metering rows dropped after exceeding the 50 ms wait cap."""
+
+        with self._metering_lock:
+            return self._context_metering_dropped
 
     def ensure_index(self, repository: Repository | None = None) -> None:
         """Rebuild the memory index when it is stale (see ``ensure_search_index``).
@@ -485,7 +499,9 @@ class Runtime:
                 context_extended=from_vault.context_extended,
                 context_task=from_vault.context_task,
                 context_recall=from_vault.context_recall,
-                context_metering=bool(usage_enabled and from_vault.context_metering_flag),
+                context_metering=bool(
+                    from_vault.usage_enabled and from_vault.context_metering_flag and usage_enabled
+                ),
                 context_metering_flag=from_vault.context_metering_flag,
             )
             if cacheable:
@@ -644,19 +660,31 @@ class Runtime:
                     returned_fn = getattr(sink, "returned_item_ids", None)
                     record_items_fn = getattr(sink, "record_used_items", None)
                     if callable(returned_fn) and callable(record_items_fn):
-                        returned = set(
-                            returned_fn(session_ref=ref, app=normalized_app, now=now)
-                        )
+                        from .search import _supports_kwarg
+
+                        scope_hash = self._context_scope_hash()
+                        returned_kwargs: dict[str, Any] = {
+                            "session_ref": ref,
+                            "app": normalized_app,
+                            "now": now,
+                        }
+                        if _supports_kwarg(returned_fn, "scope_hash"):
+                            returned_kwargs["scope_hash"] = scope_hash
+                        returned = set(returned_fn(**returned_kwargs))
                         kept_items = tuple(
-                            item for item in item_candidates if item in returned
+                            item
+                            for item in item_candidates
+                            if item in returned and self._item_report_visible(item)
                         )
                         if kept_items:
-                            record_items_fn(
-                                kept_items,
-                                session_ref=ref,
-                                app=normalized_app,
-                                at=now,
-                            )
+                            record_kwargs: dict[str, Any] = {
+                                "session_ref": ref,
+                                "app": normalized_app,
+                                "at": now,
+                            }
+                            if _supports_kwarg(record_items_fn, "scope_hash"):
+                                record_kwargs["scope_hash"] = scope_hash
+                            record_items_fn(kept_items, **record_kwargs)
                 except Exception:  # noqa: BLE001 - best effort; never alters the answer
                     pass
         return {"ok": True}
@@ -681,6 +709,7 @@ class Runtime:
         include_change_events: bool = False,
         intent: str | None = None,
         search_scope: str | None = None,
+        read_only: bool = False,
     ) -> dict[str, Any]:
         """``memory_search``: check the arguments, open the vault, run ``mode``.
 
@@ -745,6 +774,7 @@ class Runtime:
             include_change_events=include_change_events,
             intent=intent,
             search_scope=search_scope,
+            read_only=read_only,
         )
         accounting = count_vault_searchable(self._visible_vault_documents(repository))
         health_kwargs: dict[str, Any] = {}
@@ -806,6 +836,7 @@ class Runtime:
         as_of: str | None = None,
         include_change_events: bool = False,
         app: str | None = None,
+        read_only: bool = False,
     ) -> dict[str, Any]:
         """Two-stage recall entry point with strict searchable-scope and intent handling."""
 
@@ -822,6 +853,7 @@ class Runtime:
             intent=intent,
             search_scope=validated_scope,
             app=app,
+            read_only=read_only,
         )
         if intent is not None and intent != PROGRESS_INTENT:
             payload["events"] = []
@@ -1016,6 +1048,7 @@ class Runtime:
         observe: Callable[[str], Any],
         change_event_mode: str = "exclude",
         term_fallback: str | None = None,
+        read_only: bool = False,
     ) -> tuple[list[Any], dict[str, Any]]:
         """The ``two_stage`` providers and their configs for one call.
 
@@ -1068,6 +1101,8 @@ class Runtime:
             elif change_event_mode == "include":
                 if _supports_kwarg(HybridProvider, "include_change_events"):
                     hybrid_kwargs["include_change_events"] = True
+            if read_only and _supports_kwarg(HybridProvider, "read_only"):
+                hybrid_kwargs["read_only"] = True
             providers.append(
                 HybridProvider(
                     root,
@@ -1240,6 +1275,7 @@ class Runtime:
         as_of: datetime | None,
         scope: str,
         change_event_mode: str = "exclude",
+        read_only: bool = False,
     ) -> RecallOutcome:
         """Run the ``two_stage`` providers through the coordinator.
 
@@ -1311,6 +1347,8 @@ class Runtime:
             provider_kwargs["change_event_mode"] = change_event_mode
         if _supports_kwarg(self._two_stage_providers, "term_fallback"):
             provider_kwargs["term_fallback"] = resolved_term_fallback
+        if read_only and _supports_kwarg(self._two_stage_providers, "read_only"):
+            provider_kwargs["read_only"] = True
         providers, configs = self._two_stage_providers(
             root,
             source=source,
@@ -1442,7 +1480,7 @@ class Runtime:
             lifecycle=lifecycle,
         )
         errors: tuple[str, ...] = ()
-        if self.record_access():
+        if not read_only and self.record_access():
             # The rows are cleared later (``_cleared_rows``); a hit the
             # clearance withholds must not feed access or tier signals either.
             keep = self._access_keep(change_event_mode)
@@ -1860,14 +1898,13 @@ class Runtime:
             task_cfg = self.options().context_task
             if task_cfg is None:
                 raise ValueError("unknown slot")
-            raw_path = Path(task_cfg.view_file).expanduser()
-            view_path = raw_path if raw_path.is_absolute() else root / raw_path
             effective_clearance = REMOTE_CLEARANCE if self.clearance is None else self.clearance
             return TaskSlotProvider(
-                view_file=view_path,
+                view_file=task_cfg.view_file,
                 max_items=task_cfg.max_items,
                 privacy=task_cfg.privacy,
                 clearance=effective_clearance,
+                base_dir=root,
             )
         if name == RECALL_SLOT:
             if not (self.options().context_extended and self.options().context_recall):
@@ -1946,6 +1983,91 @@ class Runtime:
             slot_budgets=slot_budgets,
         )
 
+    def _context_scope_hash(self) -> str:
+        """Opaque hash binding metering history rows to the caller's authorization scope."""
+
+        payload = {
+            "tenant": self.tenant,
+            "allowed_sources": sorted(set(self.allowed_sources)),
+            "clearance": None if self.clearance is None else sorted(self.clearance),
+        }
+        encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        return hashlib.sha256(encoded).hexdigest()
+
+    def _item_report_visible(self, item_id: str) -> bool:
+        """Re-verify current visibility for a non-memory item id reported via ``memory_used``."""
+
+        if item_id.startswith("task:"):
+            task_cfg = self.options().context_task
+            if task_cfg is None:
+                return False
+            effective_clearance = REMOTE_CLEARANCE if self.clearance is None else self.clearance
+            return admits(effective_clearance, task_cfg.privacy)
+        return True
+
+    @staticmethod
+    def _reverify_history_ids(
+        repository: Repository, item_ids: Sequence[str], keep: Keep
+    ) -> tuple[str, ...]:
+        """Re-verify historical ids against the current caller's vault scope and policy.
+
+        Unverifiable non-memory references (task, session, topic, external refs)
+        and deleted or unauthorized memories are dropped (fail closed).
+        """
+
+        kept: list[str] = []
+        seen: set[str] = set()
+        for item_id in item_ids:
+            if not isinstance(item_id, str) or item_id in seen:
+                continue
+            if not MEMORY_ID_RULE.fullmatch(item_id):
+                continue
+            try:
+                document = repository.get(item_id)
+            except (MemfwError, OSError, UnicodeDecodeError, ValueError):
+                continue
+            if not keep(document):
+                continue
+            seen.add(item_id)
+            kept.append(item_id)
+        return tuple(kept)
+
+    def _run_context_metering(self, write_op: Callable[[], None]) -> None:
+        """Run one context metering write with a hard bounded sync wait (default 50 ms).
+
+        On timeout or SQLite lock timeout, drop the row, log ``context_metering_dropped``
+        to stderr, and increment ``context_metering_dropped``. Non-timeout failures are
+        swallowed silently without changing the response.
+        """
+
+        from memfw.usage import UsageStoreTimeoutError
+
+        max_wait = max(0.001, float(self.context_metering_timeout_s))
+        done = threading.Event()
+        timed_out = [False]
+
+        def runner() -> None:
+            try:
+                write_op()
+            except UsageStoreTimeoutError:
+                timed_out[0] = True
+            except Exception:  # noqa: BLE001 - best effort; metering failure never changes response
+                pass
+            finally:
+                done.set()
+
+        worker = threading.Thread(target=runner, name="memfw-context-metering", daemon=True)
+        try:
+            worker.start()
+        except Exception:  # noqa: BLE001 - thread exhaustion drops silently
+            return
+        finished = done.wait(max_wait)
+        if not finished or timed_out[0]:
+            with self._metering_lock:
+                self._context_metering_dropped += 1
+            sys.stderr.write("context_metering_dropped\n")
+            sys.stderr.flush()
+
     def _record_context_metering(
         self,
         repository: Repository,
@@ -1983,15 +2105,22 @@ class Runtime:
                         entry_ids,
                     )
                 )
-            record_fn(
-                at=at,
-                app=signal_app(app),
-                session_ref=session_ref or "",
-                phase=phase or "",
-                pack_version=pack.pack_version,
-                call_id=uuid.uuid4().hex,
-                slots=slot_rows,
-            )
+            from .search import _supports_kwarg
+
+            record_kwargs: dict[str, Any] = {
+                "at": at,
+                "app": signal_app(app),
+                "session_ref": session_ref or "",
+                "phase": phase or "",
+                "pack_version": pack.pack_version,
+                "call_id": uuid.uuid4().hex,
+                "slots": slot_rows,
+            }
+            if _supports_kwarg(record_fn, "scope_hash"):
+                record_kwargs["scope_hash"] = self._context_scope_hash()
+            if _supports_kwarg(record_fn, "timeout"):
+                record_kwargs["timeout"] = min(0.04, max(0.001, self.context_metering_timeout_s))
+            self._run_context_metering(lambda: record_fn(**record_kwargs))
         except Exception:  # noqa: BLE001 - best effort; metering failure never changes response
             pass
 
@@ -2002,30 +2131,44 @@ class Runtime:
         session_ref: str | None,
         app: str,
         now: datetime,
+        policy_name: str = "compat_fts",
     ) -> dict[str, Any]:
         """Build the advisory ``phase="closing"`` writeback response (never writes vault)."""
 
         normalized_app = signal_app(app)
+        scope_hash = self._context_scope_hash()
+        keep = self.context_keep(policy_name, now=now, repository=repository)
         cited_ids: tuple[str, ...] = ()
         used_ids: tuple[str, ...] = ()
         cited_basis = "unavailable"
         if self.context_metering_enabled() and session_ref:
             try:
+                from .search import _supports_kwarg
+
                 sink = self.usage_sink(repository)
                 returned_fn = getattr(sink, "returned_item_ids", None)
                 used_fn = getattr(sink, "session_used_ids", None)
                 if callable(returned_fn) and callable(used_fn):
-                    cited_ids = tuple(
-                        returned_fn(
-                            session_ref=session_ref,
-                            app=normalized_app,
-                            now=now,
-                            limit=MAX_CLOSING_CITED_IDS,
-                        )
-                    )
-                    used_ids = tuple(
-                        used_fn(session_ref=session_ref, app=normalized_app, now=now)
-                    )
+                    returned_kwargs: dict[str, Any] = {
+                        "session_ref": session_ref,
+                        "app": normalized_app,
+                        "now": now,
+                    }
+                    if _supports_kwarg(returned_fn, "scope_hash"):
+                        returned_kwargs["scope_hash"] = scope_hash
+                    used_kwargs: dict[str, Any] = {
+                        "session_ref": session_ref,
+                        "app": normalized_app,
+                        "now": now,
+                    }
+                    if _supports_kwarg(used_fn, "scope_hash"):
+                        used_kwargs["scope_hash"] = scope_hash
+                    raw_cited = tuple(returned_fn(**returned_kwargs))
+                    raw_used = tuple(used_fn(**used_kwargs))
+                    cited_ids = self._reverify_history_ids(repository, raw_cited, keep)[
+                        :MAX_CLOSING_CITED_IDS
+                    ]
+                    used_ids = self._reverify_history_ids(repository, raw_used, keep)
                     cited_basis = "metering"
             except Exception:  # noqa: BLE001 - unreadable usage store degrades cleanly
                 cited_ids = ()
@@ -2055,17 +2198,26 @@ class Runtime:
         writeback = build_writeback(ctx, self.writeback_generators)
         if self.context_metering_enabled():
             try:
+                from .search import _supports_kwarg
+
                 sink = self.usage_sink(repository)
                 record_closing = getattr(sink, "record_context_closing", None)
                 if callable(record_closing):
-                    record_closing(
-                        at=now,
-                        app=normalized_app,
-                        session_ref=session_ref or "",
-                        call_id=uuid.uuid4().hex,
-                        cited_count=len(writeback["cited_ids"]),
-                        suggestion_count=len(writeback["suggestions"]),
-                    )
+                    closing_kwargs: dict[str, Any] = {
+                        "at": now,
+                        "app": normalized_app,
+                        "session_ref": session_ref or "",
+                        "call_id": uuid.uuid4().hex,
+                        "cited_count": len(writeback["cited_ids"]),
+                        "suggestion_count": len(writeback["suggestions"]),
+                    }
+                    if _supports_kwarg(record_closing, "scope_hash"):
+                        closing_kwargs["scope_hash"] = scope_hash
+                    if _supports_kwarg(record_closing, "timeout"):
+                        closing_kwargs["timeout"] = min(
+                            0.04, max(0.001, self.context_metering_timeout_s)
+                        )
+                    self._run_context_metering(lambda: record_closing(**closing_kwargs))
             except Exception:  # noqa: BLE001 - best effort; never alters closing response
                 pass
         return {
@@ -2120,6 +2272,7 @@ class Runtime:
                 session_ref=checked.session_ref,
                 app=app,
                 now=metering_now,
+                policy_name=checked.policy_name,
             )
         pack = self.context_pack(
             repository,

@@ -30,7 +30,7 @@ import json
 import math
 import re
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from types import MappingProxyType
 from typing import Any, Final, Protocol, runtime_checkable
@@ -58,6 +58,10 @@ MAX_METERING_SLOT_IDS: Final[int] = 200
 #: Valid scalar value types inside ``ContextItem.attrs``.
 AttrValue = str | int | float | bool | None
 _EMPTY_ATTRS: Final[Mapping[str, AttrValue]] = MappingProxyType({})
+
+
+def _empty_attrs() -> Mapping[str, AttrValue]:
+    return _EMPTY_ATTRS
 
 
 @dataclass(frozen=True, slots=True)
@@ -116,6 +120,7 @@ class ContextEntry:
 ITEM_LABEL_CHARS = 200
 ITEM_TEXT_CHARS = 1000
 ITEM_MAX_REFS = 20
+ITEM_ATTR_STR_CHARS: Final[int] = 1024
 
 
 def _validate_attrs(raw: object) -> Mapping[str, AttrValue]:
@@ -131,7 +136,13 @@ def _validate_attrs(raw: object) -> Mapping[str, AttrValue]:
     for key, value in raw.items():
         if type(key) is not str:
             raise ValueError("item attrs keys must be strings")
-        if value is None or type(value) in (str, bool, int):
+        if type(value) is str:
+            if len(value) > ITEM_ATTR_STR_CHARS:
+                raise ValueError(
+                    f"item attrs string values must be at most {ITEM_ATTR_STR_CHARS} chars"
+                )
+            cleaned[key] = value
+        elif value is None or type(value) in (bool, int):
             cleaned[key] = value
         elif type(value) is float:
             if not math.isfinite(value):
@@ -185,7 +196,7 @@ class ContextItem:
     count: int | None
     refs: tuple[str, ...]
     content_hash: str
-    attrs: Mapping[str, AttrValue] = _EMPTY_ATTRS
+    attrs: Mapping[str, AttrValue] = field(default_factory=_empty_attrs)
 
     def __post_init__(self) -> None:
         check_name(self.kind, what="item kind")
@@ -487,6 +498,7 @@ class ContextSlotProvider(Protocol):
 __all__ = [
     "CONTENT_HASH_RE",
     "DEFAULT_TASK_MAX_ITEMS",
+    "ITEM_ATTR_STR_CHARS",
     "ITEM_LABEL_CHARS",
     "ITEM_MAX_REFS",
     "ITEM_TEXT_CHARS",

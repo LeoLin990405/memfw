@@ -9,19 +9,22 @@ composition root adapts them here: the conversation share (L3,
 
 from __future__ import annotations
 
+import inspect
 import math
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
 from memfw.context import (
+    DEGRADED_INDEX_UNAVAILABLE,
     RecallCard,
     RecallFeed,
     SessionFeed,
     SessionSummary,
+    SlotDegraded,
     SlotUnavailable,
     TopicCatalogue,
 )
-from memfw.core.errors import MemfwError
+from memfw.core.errors import MemfwError, SearchIndexUnavailableError
 from memfw.core.repository import Repository
 from memfw.ports.context import ITEM_TEXT_CHARS, AttrValue
 
@@ -144,6 +147,16 @@ def _card_disputed(row: dict[str, Any]) -> bool | None:
     return None
 
 
+def _supports_kwarg(fn: Any, name: str) -> bool:
+    try:
+        parameters = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+    if name in parameters:
+        return True
+    return any(param.kind is inspect.Parameter.VAR_KEYWORD for param in parameters.values())
+
+
 def recall_feed(runtime: Runtime, repository: Repository, *, app: str) -> RecallFeed:
     """Build a ``RecallFeed`` backed by ``Runtime.recall_query`` (two_stage).
 
@@ -152,9 +165,25 @@ def recall_feed(runtime: Runtime, repository: Repository, *, app: str) -> Recall
     """
 
     def feed(query: str, policy: str) -> list[RecallCard]:
-        payload = runtime.recall_query(query, policy=policy, app=app or None)
+        recall_kwargs: dict[str, Any] = {"policy": policy, "app": app or None}
+        if _supports_kwarg(runtime.recall_query, "read_only"):
+            recall_kwargs["read_only"] = True
+        try:
+            payload = runtime.recall_query(query, **recall_kwargs)
+        except SearchIndexUnavailableError as exc:
+            raise SlotDegraded(DEGRADED_INDEX_UNAVAILABLE) from exc
+        results = payload.get("results") or ()
+        notes = payload.get("notes") or ()
+        if not results and not notes:
+            degraded = (payload.get("recall") or {}).get("degraded") or {}
+            fts_status = degraded.get("fts")
+            if isinstance(fts_status, str) and fts_status in {
+                "missing:no_index",
+                "unavailable:index_unavailable",
+            }:
+                raise SlotDegraded(DEGRADED_INDEX_UNAVAILABLE)
         cards: list[RecallCard] = []
-        for row in payload.get("results") or ():
+        for row in results:
             if not isinstance(row, dict):
                 continue
             memory_id = str(row.get("id") or "")
@@ -199,7 +228,7 @@ def recall_feed(runtime: Runtime, repository: Repository, *, app: str) -> Recall
                     attrs=attrs,
                 )
             )
-        for row in payload.get("notes") or ():
+        for row in notes:
             if not isinstance(row, dict):
                 continue
             ref = str(row.get("ref") or "")

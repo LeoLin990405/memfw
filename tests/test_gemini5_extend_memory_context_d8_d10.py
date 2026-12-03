@@ -7,9 +7,11 @@ import os
 import sqlite3
 import stat
 from collections.abc import Mapping, Sequence
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any
+from zoneinfo import ZoneInfo
 
 import pytest
 from typer.testing import CliRunner
@@ -19,7 +21,9 @@ from memfw.context import TASK_SLOT
 from memfw.context.writeback import WRITEBACK_GENERATORS, WritebackContext
 from memfw.core.models import Layer
 from memfw.core.repository import Repository
+from memfw.ports.context import ContextItem, item_content_hash
 from memfw.ports.testing import tree_digest
+from memfw.ports.usage import UsageSignal
 from memfw.runtime import build_runtime
 from memfw.usage import SqliteUsageSink, projection_path
 
@@ -168,7 +172,8 @@ def test_d8_closing_with_metering_cited_ids_and_evidence_excludes_task(tmp_path:
     )
     wb = closing["writeback"]
     assert wb["cited_basis"] == "metering"
-    assert wb["cited_ids"] == ["m-0001", "m-0002", "p-0001", "task:t-1"]
+    # C2: unverifiable non-memory ids (task:t-1) are dropped on closing output.
+    assert wb["cited_ids"] == ["m-0001", "m-0002", "p-0001"]
     for s in wb["suggestions"]:
         assert "text" not in s
         # task:t-1 is excluded from evidence; memory ids are rewritten as mem:<id>.
@@ -226,6 +231,7 @@ def test_d9_metering_stores_no_text_and_respects_off_and_v1(tmp_path: Path) -> N
     repo = _make_vault(tmp_path, extended=True, recall=True, metering=True, usage_enabled=True)
     repo.add(f"Title {marker}", f"Body with {marker} content", memory_id="m-mark", privacy="shared")
     rt = build_runtime(repo.root, record_access=False)
+    rt.ensure_index()
     rt.usage_clock = lambda: NOW
 
     # v=1 must not create or write usage store.
@@ -274,6 +280,395 @@ def test_d9_metering_retention_and_permissions(tmp_path: Path) -> None:
     assert "new-sess" in sessions
     assert stat.S_IMODE(os.lstat(store_path).st_mode) == 0o600
     assert stat.S_IMODE(os.lstat(store_path.parent).st_mode) == 0o700
+
+
+def test_context_item_default_attrs_is_immutable_and_matches_build() -> None:
+    digest = item_content_hash("task", "task:t-1", "Label", "Body", None, ())
+    direct = ContextItem(
+        kind="task",
+        id="task:t-1",
+        label="Label",
+        text="Body",
+        count=None,
+        refs=(),
+        content_hash=digest,
+    )
+    built = ContextItem.build("task", "task:t-1", label="Label", text="Body")
+    assert direct == built
+    assert isinstance(direct.attrs, MappingProxyType)
+    assert dict(direct.attrs) == {}
+    with pytest.raises(TypeError):
+        direct.attrs["x"] = 1  # type: ignore[index]
+
+
+def test_d9_metering_retention_prunes_context_assemblies_and_used_items_by_age_and_at_text(
+    tmp_path: Path,
+) -> None:
+    store_path = tmp_path / "usage.sqlite3"
+    sink = SqliteUsageSink(store_path, max_age_days=90)
+    recent_time = NOW - timedelta(days=1)
+    old_time = NOW - timedelta(days=91)
+    keep_89d = NOW - timedelta(days=89)
+
+    # Seed recent rows in both context_assemblies and used_items.
+    sink.record_context_assembly(
+        at=recent_time,
+        app="alpha",
+        session_ref="seed-sess",
+        phase="start",
+        pack_version="0" * 64,
+        call_id="seed-call",
+        slots=[("core", 10, 0, "", 2000, ("m-0001",))],
+    )
+    sink.record_used_items(["task:seed"], session_ref="seed-sess", app="alpha", at=recent_time)
+
+    # Insert edge-case rows directly to simulate both natural aging and at-column backdating
+    # across ISO-8601 offsets (+00:00, Z, space-separated, +09:00, -06:00, +14:00, -12:00).
+    old_epoch = old_time.timestamp()
+    recent_epoch = recent_time.timestamp()
+    keep_89d_minus12 = keep_89d.astimezone(timezone(timedelta(hours=-12))).isoformat()
+    old_boundary_p14_dt = NOW - timedelta(days=90, minutes=1)
+    old_boundary_p14 = old_boundary_p14_dt.astimezone(timezone(timedelta(hours=14))).isoformat()
+    keep_boundary_m12_dt = NOW - timedelta(days=89, hours=23, minutes=59)
+    keep_boundary_m12 = keep_boundary_m12_dt.astimezone(timezone(timedelta(hours=-12))).isoformat()
+    old_plus14 = old_time.astimezone(timezone(timedelta(hours=14))).isoformat()
+    old_plus09 = old_time.astimezone(timezone(timedelta(hours=9))).isoformat()
+    old_minus06 = old_time.astimezone(timezone(timedelta(hours=-6))).isoformat()
+    old_z = old_time.strftime("%Y-%m-%dT%H:%M:%SZ")
+    old_space = old_time.strftime("%Y-%m-%d %H:%M:%S")
+
+    with sqlite3.connect(store_path) as conn:
+        for sess, at_text, at_ep in [
+            ("old-both", old_time.isoformat(), old_epoch),
+            ("old-at-utc", old_time.isoformat(), recent_epoch),
+            ("old-at-z", old_z, recent_epoch),
+            ("old-at-space", old_space, recent_epoch),
+            ("old-at-p09", old_plus09, recent_epoch),
+            ("old-at-m06", old_minus06, recent_epoch),
+            ("old-at-p14", old_plus14, recent_epoch),
+            ("old-boundary-p14", old_boundary_p14, recent_epoch),
+            ("old-epoch-only", recent_time.isoformat(), old_epoch),
+            ("keep-89d-m12", keep_89d_minus12, keep_89d.timestamp()),
+            ("keep-boundary-m12", keep_boundary_m12, keep_boundary_m12_dt.timestamp()),
+        ]:
+            conn.execute(
+                "INSERT INTO context_assemblies ("
+                " at, at_epoch, app, session_ref, phase, pack_version, slot,"
+                " used_tokens_est, overflow, degraded, budget_tokens, item_ids_json,"
+                " cited_count, suggestion_count, call_id"
+                ") VALUES (?, ?, 'alpha', ?, 'start', ?, 'core', 10, 0, '', 2000, '[]', 0, 0, 'c')",
+                (at_text, at_ep, sess, "0" * 64),
+            )
+            conn.execute(
+                "INSERT INTO used_items (item_id, session_ref, app, at, at_epoch)"
+                " VALUES (?, ?, 'alpha', ?, ?)",
+                (f"task:{sess}", sess, at_text, at_ep),
+            )
+        conn.commit()
+
+    # Trigger retention via record_context_assembly at NOW.
+    sink.record_context_assembly(
+        at=NOW,
+        app="alpha",
+        session_ref="fresh-sess",
+        phase="start",
+        pack_version="0" * 64,
+        call_id="fresh-call",
+        slots=[("core", 10, 0, "", 2000, ("m-0001",))],
+    )
+
+    with sqlite3.connect(store_path) as conn:
+        ca_sessions = {
+            r[0] for r in conn.execute("SELECT session_ref FROM context_assemblies").fetchall()
+        }
+        ui_sessions = {r[0] for r in conn.execute("SELECT session_ref FROM used_items").fetchall()}
+
+    expected_kept = {"seed-sess", "keep-89d-m12", "keep-boundary-m12", "fresh-sess"}
+    assert ca_sessions == expected_kept
+    assert ui_sessions == {"seed-sess", "keep-89d-m12", "keep-boundary-m12"}
+
+
+def test_d9_metering_retention_row_cap_and_cross_table_record_pruning(tmp_path: Path) -> None:
+    store_path = tmp_path / "usage.sqlite3"
+    sink = SqliteUsageSink(store_path, max_rows=5, max_age_days=90)
+
+    # Exceed max_rows on both context_assemblies and used_items.
+    for i in range(8):
+        ts = NOW - timedelta(minutes=8 - i)
+        sink.record_context_assembly(
+            at=ts,
+            app="alpha",
+            session_ref=f"ca-{i}",
+            phase="start",
+            pack_version="0" * 64,
+            call_id=f"call-{i}",
+            slots=[("core", 10, 0, "", 2000, ("m-0001",))],
+        )
+        sink.record_used_items([f"task:ui-{i}"], session_ref=f"ui-{i}", app="alpha", at=ts)
+
+    with sqlite3.connect(store_path) as conn:
+        ca_rows = [
+            r[0]
+            for r in conn.execute(
+                "SELECT session_ref FROM context_assemblies ORDER BY rowid"
+            ).fetchall()
+        ]
+        ui_rows = [
+            r[0] for r in conn.execute("SELECT item_id FROM used_items ORDER BY rowid").fetchall()
+        ]
+    assert ca_rows == ["ca-3", "ca-4", "ca-5", "ca-6", "ca-7"]
+    assert ui_rows == ["task:ui-3", "task:ui-4", "task:ui-5", "task:ui-6", "task:ui-7"]
+
+    # Insert an aged row and an excess row, then verify plain record() prunes both tables too.
+    old_time = NOW - timedelta(days=91)
+    with sqlite3.connect(store_path) as conn:
+        conn.execute(
+            "INSERT INTO context_assemblies ("
+            " at, at_epoch, app, session_ref, phase, pack_version, slot,"
+            " used_tokens_est, overflow, degraded, budget_tokens, item_ids_json,"
+            " cited_count, suggestion_count, call_id"
+            ") VALUES ("
+            "?, ?, 'alpha', 'ca-aged', 'start', ?, 'core', 10, 0, '', 2000, '[]', 0, 0, 'c'"
+            ")",
+            (old_time.isoformat(), NOW.timestamp(), "0" * 64),
+        )
+        conn.execute(
+            "INSERT INTO used_items (item_id, session_ref, app, at, at_epoch)"
+            " VALUES ('task:ui-aged', 'ui-aged', 'alpha', ?, ?)",
+            (old_time.isoformat(), NOW.timestamp()),
+        )
+        conn.commit()
+
+    # Also test max_rows pruning triggered by record() alone with a tighter cap.
+    tight = SqliteUsageSink(store_path, max_rows=3, max_age_days=90)
+    tight.record(UsageSignal(memory_ids=("m-0001",), session_ref="s-u", app="alpha", at=NOW))
+
+    with sqlite3.connect(store_path) as conn:
+        ca_after = [
+            r[0]
+            for r in conn.execute(
+                "SELECT session_ref FROM context_assemblies ORDER BY rowid"
+            ).fetchall()
+        ]
+        ui_after = [
+            r[0] for r in conn.execute("SELECT item_id FROM used_items ORDER BY rowid").fetchall()
+        ]
+    assert ca_after == ["ca-5", "ca-6", "ca-7"]
+    assert ui_after == ["task:ui-5", "task:ui-6", "task:ui-7"]
+
+
+def test_d9_metering_retention_query_plan_legacy_upgrade_and_used_only_isolation(
+    tmp_path: Path,
+) -> None:
+    # 1) A used-only DB must not create context_assemblies or used_items on record().
+    used_only_path = tmp_path / "used_only.sqlite3"
+    used_sink = SqliteUsageSink(used_only_path)
+    used_sink.record(UsageSignal(memory_ids=("m-0001",), session_ref="s1", app="alpha", at=NOW))
+    with sqlite3.connect(used_only_path) as conn:
+        tables = {
+            r[0]
+            for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'").fetchall()
+        }
+    assert "used" in tables
+    assert "context_assemblies" not in tables
+    assert "used_items" not in tables
+
+    # 2) Legacy DB created without *_at_text indexes gets upgraded and pruned on record().
+    legacy_path = tmp_path / "legacy.sqlite3"
+    legacy_sink = SqliteUsageSink(legacy_path)
+    legacy_sink.record_context_assembly(
+        at=NOW,
+        app="alpha",
+        session_ref="keep-sess",
+        phase="start",
+        pack_version="0" * 64,
+        call_id="c1",
+        slots=[("core", 10, 0, "", 2000, ("m-0001",))],
+    )
+    old_iso = (NOW - timedelta(days=91)).isoformat()
+    with sqlite3.connect(legacy_path) as conn:
+        conn.execute("DROP INDEX context_assemblies_at_text")
+        conn.execute("DROP INDEX used_items_at_text")
+        conn.execute(
+            "INSERT INTO context_assemblies ("
+            " at, at_epoch, app, session_ref, phase, pack_version, slot,"
+            " used_tokens_est, overflow, degraded, budget_tokens, item_ids_json,"
+            " cited_count, suggestion_count, call_id"
+            ") VALUES ("
+            "?, ?, 'alpha', 'legacy-old', 'start', ?, 'core', 10, 0, '', 2000, '[]', 0, 0, 'c'"
+            ")",
+            (old_iso, NOW.timestamp(), "0" * 64),
+        )
+        conn.commit()
+
+    legacy_sink.record(UsageSignal(memory_ids=("m-0001",), session_ref="s2", app="alpha", at=NOW))
+
+    with sqlite3.connect(legacy_path) as conn:
+        indexes = {
+            r[0]
+            for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'index'").fetchall()
+        }
+        sessions = {
+            r[0] for r in conn.execute("SELECT session_ref FROM context_assemblies").fetchall()
+        }
+        ca_plan = " ".join(
+            row[3]
+            for row in conn.execute(
+                "EXPLAIN QUERY PLAN DELETE FROM context_assemblies"
+                " WHERE at < ? AND julianday(at) < julianday(?)",
+                (NOW.isoformat(), NOW.isoformat()),
+            ).fetchall()
+        )
+        ui_plan = " ".join(
+            row[3]
+            for row in conn.execute(
+                "EXPLAIN QUERY PLAN DELETE FROM used_items"
+                " WHERE at < ? AND julianday(at) < julianday(?)",
+                (NOW.isoformat(), NOW.isoformat()),
+            ).fetchall()
+        )
+    assert "context_assemblies_at_text" in indexes
+    assert "used_items_at_text" in indexes
+    assert sessions == {"keep-sess"}
+    assert "USING INDEX context_assemblies_at_text" in ca_plan
+    assert "SCAN" not in ca_plan and "TEMP B-TREE" not in ca_plan
+    assert "USING INDEX used_items_at_text" in ui_plan
+    assert "SCAN" not in ui_plan and "TEMP B-TREE" not in ui_plan
+
+
+def test_d9_metering_retention_closing_used_items_naive_dst_and_read_consistency(
+    tmp_path: Path,
+) -> None:
+    store_path = tmp_path / "usage.sqlite3"
+    sink = SqliteUsageSink(store_path, max_rows=3, max_age_days=90)
+
+    # 1) Naive datetime rejected on all context write & read methods.
+    naive = datetime(2026, 11, 20, 12, 0)
+    with pytest.raises(ValueError, match="timezone-aware"):
+        sink.record_context_assembly(
+            at=naive,
+            app="alpha",
+            session_ref="s",
+            phase="start",
+            pack_version="0" * 64,
+            call_id="c",
+            slots=[("core", 10, 0, "", 2000, ("m-1",))],
+        )
+    with pytest.raises(ValueError, match="timezone-aware"):
+        sink.record_context_closing(
+            at=naive, app="alpha", session_ref="s", call_id="c", cited_count=1, suggestion_count=0
+        )
+    with pytest.raises(ValueError, match="timezone-aware"):
+        sink.record_used_items(["task:1"], session_ref="s", app="alpha", at=naive)
+    with pytest.raises(ValueError, match="timezone-aware"):
+        sink.returned_item_ids(session_ref="s", app="alpha", now=naive)
+    with pytest.raises(ValueError, match="timezone-aware"):
+        sink.session_used_ids(session_ref="s", app="alpha", now=naive)
+    with pytest.raises(ValueError, match="timezone-aware"):
+        sink.summarize_context_usage(days=7, now=naive)
+
+    # 2) record_context_closing prunes aged + excess rows on context_assemblies directly.
+    old_at = NOW - timedelta(days=91)
+    sink.record_context_closing(
+        at=old_at,
+        app="alpha",
+        session_ref="close-old",
+        call_id="c0",
+        cited_count=1,
+        suggestion_count=0,
+    )
+    for i in range(4):
+        sink.record_context_closing(
+            at=NOW - timedelta(minutes=4 - i),
+            app="alpha",
+            session_ref=f"close-{i}",
+            call_id=f"c{i + 1}",
+            cited_count=1,
+            suggestion_count=0,
+        )
+    with sqlite3.connect(store_path) as conn:
+        ca_sessions = [
+            r[0]
+            for r in conn.execute(
+                "SELECT session_ref FROM context_assemblies ORDER BY rowid"
+            ).fetchall()
+        ]
+    assert ca_sessions == ["close-1", "close-2", "close-3"]
+
+    # 3) record_used_items prunes aged + excess rows on used_items directly.
+    sink.record_used_items(["task:old"], session_ref="u-old", app="alpha", at=old_at)
+    for i in range(4):
+        sink.record_used_items(
+            [f"task:u-{i}"],
+            session_ref=f"u-{i}",
+            app="alpha",
+            at=NOW - timedelta(minutes=4 - i),
+        )
+    with sqlite3.connect(store_path) as conn:
+        ui_items = [
+            r[0] for r in conn.execute("SELECT item_id FROM used_items ORDER BY rowid").fetchall()
+        ]
+    assert ui_items == ["task:u-1", "task:u-2", "task:u-3"]
+
+    # 4) DST crossing (America/New_York EDT -> EST): cutoff is strictly 90 * 86400s in UTC.
+    dst_path = tmp_path / "dst.sqlite3"
+    dst_sink = SqliteUsageSink(dst_path, max_age_days=90)
+    dst_now = datetime(2026, 6, 1, 12, 0, tzinfo=ZoneInfo("America/New_York"))
+    # dst_now in UTC is 2026-06-01T16:00:00+00:00 -> 90d cutoff is 2026-03-03T16:00:00+00:00.
+    keep_dst = datetime(2026, 3, 3, 16, 30, tzinfo=UTC)
+    drop_dst = datetime(2026, 3, 3, 15, 30, tzinfo=UTC)
+    for sess, ts in (("dst-keep", keep_dst), ("dst-drop", drop_dst)):
+        dst_sink.record_context_assembly(
+            at=ts,
+            app="alpha",
+            session_ref=sess,
+            phase="start",
+            pack_version="0" * 64,
+            call_id=sess,
+            slots=[("core", 10, 0, "", 2000, ("m-1",))],
+        )
+    dst_sink.record_context_assembly(
+        at=dst_now,
+        app="alpha",
+        session_ref="dst-now",
+        phase="start",
+        pack_version="0" * 64,
+        call_id="dst-now",
+        slots=[("core", 10, 0, "", 2000, ("m-1",))],
+    )
+    with sqlite3.connect(dst_path) as conn:
+        dst_sessions = {
+            r[0] for r in conn.execute("SELECT session_ref FROM context_assemblies").fetchall()
+        }
+    assert dst_sessions == {"dst-keep", "dst-now"}
+
+    # 5) Read-side consistency: backdating `at` text alone hides rows BEFORE any pruning write.
+    read_path = tmp_path / "read_consistency.sqlite3"
+    read_sink = SqliteUsageSink(read_path, max_age_days=90)
+    read_sink.record_context_assembly(
+        at=NOW - timedelta(hours=1),
+        app="alpha",
+        session_ref="rs-1",
+        phase="start",
+        pack_version="0" * 64,
+        call_id="rc-1",
+        slots=[("core", 10, 0, "", 2000, ("task:backdated",))],
+    )
+    read_sink.record_used_items(
+        ["task:backdated"], session_ref="rs-1", app="alpha", at=NOW - timedelta(hours=1)
+    )
+    # Backdate ONLY `at` text past the 90-day retention window (leaving at_epoch recent).
+    stale_iso = (NOW - timedelta(days=91)).isoformat()
+    with sqlite3.connect(read_path) as conn:
+        conn.execute("UPDATE context_assemblies SET at = ?", (stale_iso,))
+        conn.execute("UPDATE used_items SET at = ?", (stale_iso,))
+        conn.commit()
+    assert read_sink.returned_item_ids(session_ref="rs-1", app="alpha", now=NOW) == ()
+    assert read_sink.session_used_ids(session_ref="rs-1", app="alpha", now=NOW) == ()
+    summary = read_sink.summarize_context_usage(days=7, now=NOW)
+    assert summary["returned_items"] == 0
+    assert summary["reported_items"] == 0
+    assert summary["calls_by_phase"] == {}
 
 
 def test_d9_metering_write_failure_swallowed_byte_identical(tmp_path: Path) -> None:
@@ -369,8 +764,6 @@ def test_d10_cli_context_usage_summary_privacy_and_mtime_unchanged(tmp_path: Pat
         cited_count=6,
         suggestion_count=3,
     )
-    from memfw.ports.usage import UsageSignal
-
     sink.record(UsageSignal(("m-id-1",), "secret-sess-one", "secretapp-alpha", recent))
     sink.record_used_items(
         ("task:t-1",), session_ref="secret-sess-one", app="secretapp-alpha", at=recent
