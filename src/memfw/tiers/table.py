@@ -55,6 +55,8 @@ def parse_tier_table(raw: Any, *, prefix: str = "tier_decay") -> TierTable:
 
     if not isinstance(raw, dict):
         raise IntegrityError(f"{prefix} must be a mapping")
+    if any(not isinstance(key, str) for key in raw):
+        raise IntegrityError(f"{prefix} key must be a string")
     unknown = sorted(set(raw) - _TOP_KEYS)
     if unknown:
         raise IntegrityError(f"{prefix}.{unknown[0]} is not a tier_decay field")

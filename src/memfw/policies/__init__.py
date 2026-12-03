@@ -436,8 +436,10 @@ class DecayPolicy(_BasePolicy):
         now: datetime,
         protected_history_ids: Collection[str] = (),
     ) -> PolicyPlan:
+        # A generator can be read only once. Materialize before both passes.
+        rows = _normalize(candidates) if self._decay_lookup is not None else candidates
         planned = super().plan(
-            candidates,
+            rows,
             budget,
             now=now,
             protected_history_ids=protected_history_ids,
@@ -448,7 +450,7 @@ class DecayPolicy(_BasePolicy):
             return planned
         ranked_scores = {
             item.id: score
-            for item, _reason, score in self._rank(_normalize(candidates), _utc(now))
+            for item, _reason, score in self._rank(_normalize(rows), _utc(now))
         }
         decisions = tuple(
             Decision(

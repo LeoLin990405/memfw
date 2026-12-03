@@ -36,6 +36,11 @@ def _assert_rejected(raw: object, expected: str, *hidden: str) -> None:
         assert token not in message
 
 
+def test_non_string_top_level_key_is_rejected_without_echoing_it() -> None:
+    raw = {12345: {"idle_days": 1}, "default": {}}
+    _assert_rejected(raw, "tier_decay key must be a string", "12345")
+
+
 def _typed_table() -> object:
     return parse_tier_table(
         {

@@ -4,12 +4,16 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
+import subprocess
+import sys
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from typer.testing import CliRunner
 
 from memfw.cli import app
+from memfw.core.errors import IntegrityError
 from memfw.core.models import Layer, Tier
 from memfw.core.repository import Repository
 
@@ -355,3 +359,98 @@ def test_plan_table_enabled_must_be_bool(tmp_path: Path) -> None:
     assert "tier_decay.enabled" in text
     assert TITLE_MARKER not in text
     assert BODY_MARKER not in text
+
+
+def _plan_process(vault: Path, table: Path) -> subprocess.CompletedProcess[str]:
+    code = (
+        "import sys\n"
+        "from memfw.cli import app\n"
+        "sys.argv = ['memfw', '--now', '2026-06-01T00:00:00+00:00', 'tiers', 'plan', "
+        "'--json', '--root', sys.argv[1], '--table', sys.argv[2]]\n"
+        "app()\n"
+    )
+    env = os.environ.copy()
+    for key in (
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+        "NO_PROXY",
+        "http_proxy",
+        "https_proxy",
+        "all_proxy",
+        "no_proxy",
+    ):
+        env.pop(key, None)
+    return subprocess.run(
+        [sys.executable, "-c", code, str(vault), str(table)],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
+def test_plan_unreadable_table_process_names_no_path(tmp_path: Path) -> None:
+    vault = tmp_path / "vault"
+    _populate(vault)
+    missing = tmp_path / "missing-table.yaml"
+    bad_yaml = _write_table(tmp_path / "broken.yaml", "enabled: [\n")
+    binary = tmp_path / "binary.yaml"
+    binary.write_bytes(b"\xff\xfe not yaml")
+    for path, expected in (
+        (missing, "tier_decay table is missing or unreadable"),
+        (bad_yaml, "tier_decay table is not valid YAML"),
+        (binary, "tier_decay table is missing or unreadable"),
+    ):
+        result = _plan_process(vault, path)
+        combined = result.stdout + result.stderr
+        assert result.returncode == 1
+        assert result.stdout.strip() == ""
+        assert expected in result.stderr
+        assert path.name not in combined
+        assert str(path) not in combined
+        assert str(vault) not in combined
+
+
+def test_tiers_run_enabled_false_matches_absent_stdout(tmp_path: Path) -> None:
+    vault = tmp_path / "vault"
+    _populate(vault)
+    home = tmp_path / "home"
+    home.mkdir()
+    env = {
+        "HOME": str(home),
+        "XDG_CACHE_HOME": str(home),
+        "XDG_CONFIG_HOME": str(home),
+        "XDG_DATA_HOME": str(home),
+    }
+    args = [
+        "--now",
+        NOW_ISO,
+        "--id-seed",
+        "closed",
+        "tiers",
+        "run",
+        "--dry-run",
+        "--root",
+        str(vault),
+    ]
+    absent = _RUNNER.invoke(app, args, env=env)
+    _install_vault_table(vault)
+    disabled = _RUNNER.invoke(app, args, env=env)
+
+    assert absent.exit_code == 0
+    assert disabled.exit_code == 0
+    assert absent.stdout == disabled.stdout
+    assert absent.exception is None and disabled.exception is None
+
+
+def test_plan_cli_runner_does_not_chain_the_os_error(tmp_path: Path) -> None:
+    vault = tmp_path / "vault"
+    _populate(vault)
+    missing = tmp_path / "missing-table.yaml"
+    result = _invoke(vault, tmp_path / "home", table=missing)
+
+    assert result.exit_code == 1
+    assert isinstance(result.exception, IntegrityError)
+    assert result.exception.__cause__ is None
+    assert "missing-table" not in str(result.exception)

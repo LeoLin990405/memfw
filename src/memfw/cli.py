@@ -1829,12 +1829,12 @@ def _table_file(path: Path) -> TierTable:
 
     try:
         text = path.read_text(encoding="utf-8")
-    except OSError as exc:
-        raise IntegrityError("tier_decay table is missing or unreadable") from exc
+    except (OSError, UnicodeError):
+        raise IntegrityError("tier_decay table is missing or unreadable") from None
     try:
         raw = yaml.safe_load(text)
-    except yaml.YAMLError as exc:
-        raise IntegrityError("tier_decay table is not valid YAML") from exc
+    except yaml.YAMLError:
+        raise IntegrityError("tier_decay table is not valid YAML") from None
     return parse_tier_table(raw)
 
 
