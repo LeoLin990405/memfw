@@ -876,6 +876,7 @@ class FtsProvider:
         change_event_mode: str = "exclude",
         include_change_events: bool = False,
         term_fallback: str | None = None,
+        cjk_short_clearance: frozenset[str] | None = None,
     ) -> None:
         self.term_fallback = resolve_fts_term_fallback(explicit=term_fallback)
         self.name = name
@@ -884,6 +885,7 @@ class FtsProvider:
         self.include_history = include_history
         self.scope = scope
         self.allowed_sources = tuple(allowed_sources)
+        self.cjk_short_clearance = cjk_short_clearance
         self.prepare = prepare
         self.observe = observe
         self.change_event_mode = _normalise_change_event_mode(
@@ -906,6 +908,7 @@ class FtsProvider:
             observe=self.observe,
             change_event_mode=validated,
             term_fallback=self.term_fallback,
+            cjk_short_clearance=self.cjk_short_clearance,
         )
         updated.projection_version = self.projection_version
         return updated
@@ -958,6 +961,7 @@ class FtsProvider:
                 include_history=self.include_history,
                 as_of=as_of.isoformat() if as_of is not None else None,
                 scope=search_scope,
+                cjk_short_clearance=self.cjk_short_clearance,
                 include_change_events=include_events,
             )
             payloads.append(payload)

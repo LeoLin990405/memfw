@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import importlib.abc
+import json
+import os
+import signal
 import sqlite3
 import sys
 from pathlib import Path
@@ -558,3 +561,104 @@ def test_short_cjk_public_scores_and_order_ignore_denied_index_rows(
         root, query, tenant="synth-tenant", clearance=frozenset({"public", "local-private"})
     )["results"]
     assert any(row["id"].startswith("private-") for row in wider)
+
+
+@pytest.mark.parametrize("catalog_admission", [False, True])
+@pytest.mark.parametrize("replacement", ["fifo", "symlink"])
+def test_short_cjk_ignores_nonregular_markdown_in_admission_scan(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    catalog_admission: bool,
+    replacement: str,
+) -> None:
+    root = _build_trigram_vault(
+        tmp_path,
+        [("hit", "公开笔记", "迁移", []), ("nonmatch", "背景资料", "普通记录", [])],
+        privacy="public",
+    )
+    monkeypatch.setenv("MEMFW_CATALOG_ADMIT_FTS", "1" if catalog_admission else "0")
+    monkeypatch.delenv("MEMFW_CATALOG_DB", raising=False)
+    indexed_path = root / "memories" / "nonmatch.md"
+    outside_path = tmp_path / "outside.md"
+    indexed_path.rename(outside_path)
+
+    def search() -> list[dict[str, Any]]:
+        return search_vault(root, "迁移", tenant="synth-tenant", clearance="public")["results"]
+
+    expected = search()
+    assert [row["id"] for row in expected] == ["hit"]
+    if replacement == "symlink":
+        indexed_path.symlink_to(outside_path)
+        assert search() == expected
+        return
+
+    if not hasattr(os, "mkfifo") or not hasattr(signal, "setitimer"):
+        pytest.skip("FIFO regression needs POSIX signals and named pipes")
+    os.mkfifo(indexed_path)
+
+    def deadline(_signum: int, _frame: Any) -> None:
+        pytest.fail("short CJK search blocked opening a FIFO")
+
+    # No process opens the FIFO for writing. SIGALRM bounds the old blocking open.
+    previous_handler = signal.signal(signal.SIGALRM, deadline)
+    try:
+        signal.setitimer(signal.ITIMER_REAL, 2)
+        assert search() == expected
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, previous_handler)
+
+
+@pytest.mark.parametrize(
+    ("fleet_compat", "tool", "arguments"),
+    [
+        (False, "memory_search", {"mode": "two_stage"}),
+        (True, "memory_search", {"mode": "two_stage"}),
+        (True, "recall", {}),
+    ],
+)
+def test_public_mcp_ranking_ignores_denied_short_cjk_rows(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    fleet_compat: bool,
+    tool: str,
+    arguments: dict[str, str],
+) -> None:
+    from memfw.mcp.server import Gateway
+
+    root = _build_trigram_vault(
+        tmp_path,
+        [("both", "甲", "备份迁移" + "普通正文" * 100, []), ("one", "乙", "迁移" * 50, [])],
+        privacy="public",
+    )
+    repo = Repository(root)
+
+    def results() -> list[tuple[str, float, float | None]]:
+        gateway = Gateway(root, tenant="synth-tenant", clearance="public", fleet_compat=fleet_compat)
+        gateway.handle(
+            {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {"name": tool, "arguments": {"query": "备份迁移", **arguments}},
+            }
+        )
+        response = json.loads(capsys.readouterr().out.splitlines()[-1])["result"]
+        assert not response.get("isError", False)
+        payload = json.loads(response["content"][0]["text"])
+        return [(row["id"], row["score"], row.get("raw_score")) for row in payload["results"]]
+
+    before = results()
+    assert [identifier for identifier, _, _ in before] == ["both", "one"]
+    for i in range(6):
+        repo.add(
+            "内部",
+            "备份",
+            memory_id=f"private-{i}",
+            tenant="synth-tenant",
+            privacy="local-private",
+        )
+    MemoryIndex(repo.index_path).rebuild(repo)
+    after = results()
+    assert {identifier for identifier, _, _ in after} == {"both", "one"}
+    assert after == before

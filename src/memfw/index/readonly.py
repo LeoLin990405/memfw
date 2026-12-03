@@ -24,6 +24,7 @@ import math
 import os
 import re
 import sqlite3
+import stat
 import sys
 import unicodedata
 from collections.abc import Callable, Iterable, Mapping, Sequence
@@ -292,9 +293,44 @@ def _legacy_metadata_privacy(raw: str, metadata: dict[str, Any], legacy: str) ->
 metadata_privacy = _legacy_metadata_privacy
 
 
+def _open_regular_markdown(path: str, flags: int) -> int:
+    """Open an authoritative file without following links or blocking on a FIFO."""
+
+    candidate = Path(path)
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    nonblock = getattr(os, "O_NONBLOCK", 0)
+    flags |= nofollow | nonblock
+    expected: os.stat_result | None = None
+    if nofollow and os.open in os.supports_dir_fd:
+        parent = os.open(
+            candidate.parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | nofollow | nonblock
+        )
+        try:
+            descriptor = os.open(candidate.name, flags, dir_fd=parent)
+        finally:
+            os.close(parent)
+    else:
+        expected = candidate.lstat()
+        if not stat.S_ISREG(expected.st_mode) or candidate.parent.is_symlink():
+            raise OSError("not an authoritative Markdown file")
+        descriptor = os.open(candidate, flags)
+
+    try:
+        opened = os.fstat(descriptor)
+        if not stat.S_ISREG(opened.st_mode) or (
+            expected is not None and not os.path.samestat(expected, opened)
+        ):
+            raise OSError("not an authoritative Markdown file")
+        return descriptor
+    except BaseException:
+        os.close(descriptor)
+        raise
+
+
 def read_metadata(path: Path) -> dict[str, Any]:
     try:
-        return _metadata_from_text(path.read_text(encoding="utf-8"))
+        with open(path, encoding="utf-8", opener=_open_regular_markdown) as stream:
+            return _metadata_from_text(stream.read())
     except (OSError, UnicodeDecodeError):
         return {}
 
@@ -428,7 +464,8 @@ def document_payload(
         return None
     path = root / "memories" / f"{identifier}.md"
     try:
-        raw = path.read_bytes()
+        with open(path, "rb", opener=_open_regular_markdown) as stream:
+            raw = stream.read()
     except OSError:
         return None
     text = raw.decode("utf-8", errors="replace")
@@ -487,7 +524,10 @@ def _catalog_admit_document(
     if not identifier or "/" in identifier or ".." in identifier or "\\" in identifier:
         return False
     try:
-        text = (root / "memories" / f"{identifier}.md").read_text(encoding="utf-8")
+        with open(
+            root / "memories" / f"{identifier}.md", encoding="utf-8", opener=_open_regular_markdown
+        ) as stream:
+            text = stream.read()
     except (OSError, UnicodeDecodeError):
         return False
     if not header_is_mapping(text):
@@ -1363,6 +1403,7 @@ def search_vault(
     as_of: str | None = None,
     scope: str = "",
     clearance: frozenset[str] | str | None = None,
+    cjk_short_clearance: frozenset[str] | None = None,
     include_change_events: bool = False,
 ) -> dict[str, Any]:
     """FTS search over the vault index; Markdown decides tenant and privacy.
@@ -1372,6 +1413,10 @@ def search_vault(
     whose level (see ``document_payload``) is not in it is skipped before it
     is ranked into the page, like a hit of another tenant; a malformed text
     clearance becomes ``{"public"}``.
+
+    ``cjk_short_clearance`` lets recall apply caller admission before scoring
+    queries that use trigram substring matching for CJK. It can only narrow
+    the clearance for that query branch.
     """
 
     base = Path(root).expanduser().resolve()
@@ -1481,6 +1526,10 @@ def search_vault(
             else:
                 long_terms, short_terms = _split_short_terms(resolved_terms or [], tokenizer)
             if short_terms:
+                if cjk_short_clearance is not None:
+                    cleared = (
+                        cjk_short_clearance if cleared is None else cleared & cjk_short_clearance
+                    )
                 filters, filter_params = _row_filters(
                     source=source,
                     tenant=tenant,

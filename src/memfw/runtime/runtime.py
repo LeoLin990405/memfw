@@ -921,6 +921,8 @@ class Runtime:
                 fts_kwargs["include_change_events"] = True
         if term_fallback is not None and _supports_kwarg(FtsProvider, "term_fallback"):
             fts_kwargs["term_fallback"] = term_fallback
+        if self.clearance is not None and _supports_kwarg(FtsProvider, "cjk_short_clearance"):
+            fts_kwargs["cjk_short_clearance"] = self.clearance
 
         providers: list[Any] = [
             FtsProvider(
