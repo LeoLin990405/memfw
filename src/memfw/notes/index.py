@@ -27,7 +27,6 @@ import time
 import urllib.request
 from array import array
 from collections.abc import Callable, Mapping, Sequence
-from contextlib import closing
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Final, Protocol, TypedDict
@@ -740,6 +739,21 @@ def _has_active_sqlite_sidecar(path: Path) -> bool:
     return False
 
 
+class _closing_connection:
+    """Minimal closing context manager for SQLite connections (avoids shifting line numbers)."""
+
+    __slots__ = ("_conn",)
+
+    def __init__(self, conn: sqlite3.Connection) -> None:
+        self._conn = conn
+
+    def __enter__(self) -> sqlite3.Connection:
+        return self._conn
+
+    def __exit__(self, *_exc: object) -> None:
+        self._conn.close()
+
+
 class NotesIndex:
     """SQLite-backed section index. All writes are explicit; search is read-only."""
 
@@ -944,7 +958,7 @@ class NotesIndex:
         stored = ""
         if self.read_only:
             try:
-                with closing(self._connect()) as connection:
+                with _closing_connection(self._connect()) as connection:
                     if self._has_table(connection, "meta"):
                         row = connection.execute(
                             "SELECT value FROM meta WHERE key='embedding_fingerprint'"
@@ -953,7 +967,7 @@ class NotesIndex:
             except FileNotFoundError:
                 return None
         elif self.db_path.is_file():
-            with closing(self._connect()) as connection:
+            with _closing_connection(self._connect()) as connection:
                 if self._has_table(connection, "meta"):
                     row = connection.execute(
                         "SELECT value FROM meta WHERE key='embedding_fingerprint'"
@@ -1162,7 +1176,7 @@ class NotesIndex:
     def status(self) -> dict[str, Any]:
         if not self.db_path.exists():
             return {"exists": False, "notes": 0, "sections": 0, "vectors": 0}
-        with closing(self._connect()) as connection:
+        with _closing_connection(self._connect()) as connection:
             self._load_vec(connection)
             self._use_stored_tokenizer(connection)
             notes = connection.execute("SELECT COUNT(*) FROM notes").fetchone()[0]
@@ -1468,7 +1482,7 @@ class NotesIndex:
             self.db_path.is_symlink() or _has_active_sqlite_sidecar(self.db_path)
         ):
             return 0
-        with closing(self._connect()) as connection:
+        with _closing_connection(self._connect()) as connection:
             self._load_vec(connection)
             table = "vec_sections" if self.vec_enabled else "section_vectors"
             if not self._has_table(connection, table):
@@ -1685,7 +1699,7 @@ class NotesIndex:
         if candidates is not None and candidates < 1:
             raise ValueError("candidates must be positive")
         candidate_limit = candidates or max(limit * 8, 50)
-        with closing(self._connect()) as connection:
+        with _closing_connection(self._connect()) as connection:
             self._load_vec(connection)
             self._use_stored_tokenizer(connection)
             filters = self._filters(
@@ -1739,7 +1753,7 @@ class NotesIndex:
         if not fused:
             return []
         suffix, filter_parameters = _where(filters)
-        with closing(self._connect()) as connection:
+        with _closing_connection(self._connect()) as connection:
             rows = connection.execute(
                 "SELECT s.id AS section_id, s.heading, s.content, s.ordinal, "
                 "s.hash AS section_hash, n.path, n.title, n.tags, n.course, "
