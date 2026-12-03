@@ -314,21 +314,24 @@ def serve(
     notes_gateway: Any = None,
 ) -> int:
     gateway = Gateway(root, app=app, fleet_compat=fleet_compat, notes_gateway=notes_gateway)
-    sys.stderr.write("memfw MCP server ready\n")
-    sys.stderr.flush()
-    for line in sys.stdin:
-        text = line.strip()
-        if not text:
-            continue
-        try:
-            message = json.loads(text)
-        except json.JSONDecodeError:
-            gateway.respond(_rpc_error(None, -32700, "parse error"))
-            continue
-        try:
-            gateway.handle(message)
-        except Exception:
-            gateway.respond(_rpc_error(None, -32603, "internal error"))
+    try:
+        sys.stderr.write("memfw MCP server ready\n")
+        sys.stderr.flush()
+        for line in sys.stdin:
+            text = line.strip()
+            if not text:
+                continue
+            try:
+                message = json.loads(text)
+            except json.JSONDecodeError:
+                gateway.respond(_rpc_error(None, -32700, "parse error"))
+                continue
+            try:
+                gateway.handle(message)
+            except Exception:
+                gateway.respond(_rpc_error(None, -32603, "internal error"))
+    finally:
+        gateway.close_notes_gateway()
     return 0
 
 

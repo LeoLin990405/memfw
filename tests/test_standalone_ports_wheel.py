@@ -113,6 +113,7 @@ MEMBERS = (
     "adapters/memfw-adapter-bm25s",
     "adapters/memfw-adapter-qdrant",
     "adapters/memfw-adapter-qmd",
+    "adapters/memfw-adapter-remote",
     "adapters/memfw-adapter-ocr",
     "adapters/memfw-adapter-pageindex",
     "adapters/memfw-adapter-langextract",
