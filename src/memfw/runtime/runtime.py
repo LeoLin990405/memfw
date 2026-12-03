@@ -46,7 +46,7 @@ from memfw.ports.fts import (
 from memfw.ports.privacy import admits, effective_level, privacy_value
 from memfw.ports.usage import UsageSignal, UsageSink
 from memfw.ports.write_gate import WriteGateHook, WriteGateMode
-from memfw.recall.coordinator import InflightRegistry
+from memfw.recall.coordinator import MAX_LIMIT, InflightRegistry
 from memfw.retrieval.health import HEALTH_KEY, from_context_pack, from_memory_search
 from memfw.searchable import (
     PROGRESS_INTENT,
@@ -1280,8 +1280,15 @@ class Runtime:
             clock=lambda: moment,
             admission=catalog_admission if catalog_database else None,
         )
+        # Shadow mode still runs adapters for evaluation, but must not let
+        # adapter-only rows shrink the primary return below ``limit``. Over-fetch
+        # so primary hits remain after the post-filter, and so the shadow log
+        # still sees the adapter hits that competed in the fused window.
+        search_limit = limit
+        if wiring.adapter_mode == "shadow" and adapters:
+            search_limit = min(MAX_LIMIT, max(limit * 3, limit + 16))
         try:
-            result = coordinator.search(query, limit=limit, policy=filter_policy)
+            result = coordinator.search(query, limit=search_limit, policy=filter_policy)
             if catalog_enabled:
                 # Recheck the vault document with the same active tombstone view.
                 from dataclasses import replace
@@ -1328,14 +1335,19 @@ class Runtime:
             keep=self._question_keep(),
             lifecycle=lifecycle,
         )
+        # Capture the fused window (incl. adapter-only) before shadow stripping
+        # so the zero-body log can still record what the adapters returned.
+        shadow_hits: tuple[Any, ...] = tuple(result.hits)
         if wiring.adapter_mode == "shadow":
             from dataclasses import replace
 
             primary = {"fts", "hybrid"}
             kept = tuple(
-                hit for hit in result.hits if any(name in primary for name in hit.providers)
-            )
-            if len(kept) != len(result.hits):
+                hit
+                for hit in result.hits
+                if any(name in primary for name in hit.providers)
+            )[:limit]
+            if kept != result.hits:
                 result = replace(
                     result,
                     hits=kept,
@@ -1356,6 +1368,7 @@ class Runtime:
                 result,
                 started,
                 errors,
+                hits=shadow_hits,
             )
         answered = set(result.labels.providers)
         seen = {name: captured[name] for name in list(captured) if name in answered}
@@ -1370,8 +1383,16 @@ class Runtime:
         result: Any,
         started: float,
         errors: tuple[str, ...],
+        *,
+        hits: Sequence[Any] | None = None,
     ) -> tuple[str, ...]:
-        """Best-effort zero-body line. A write failure does not drop hits."""
+        """Best-effort zero-body line. A write failure does not drop hits.
+
+        ``hits`` defaults to ``result.hits``. Callers in shadow mode pass the
+        pre-strip fused window so adapter-only rows still land in the log.
+        Only clearance-admitted ids are written (BLOCKER-2); overlong or
+        malformed ids are dropped one-by-one so they cannot fail the row.
+        """
 
         from .recall_shadow import append_recall_shadow
 
@@ -1388,16 +1409,27 @@ class Runtime:
         if degraded:
             raw_reason = next(iter(result.labels.degraded.values()), "")
             if isinstance(raw_reason, str) and raw_reason.isascii() and all(
-                ch.isalnum() or ch in "_-" for ch in raw_reason
+                ch.isalnum() or ch in "_-:." for ch in raw_reason
             ):
                 reason = raw_reason[:64]
-        ids = tuple(
-            hit.memory_id
-            for hit in result.hits
-            if isinstance(hit.memory_id, str)
-            and hit.memory_id.isascii()
-            and all(ch.isalnum() or ch in "_.:-" for ch in hit.memory_id)
-        )
+        source_hits = hits if hits is not None else result.hits
+        clean_ids: list[str] = []
+        for hit in source_hits:
+            memory_id = hit.memory_id
+            if not isinstance(memory_id, str) or not memory_id.isascii():
+                continue
+            if not 1 <= len(memory_id) <= 128:
+                continue
+            if not all(ch.isalnum() or ch in "_.:-" for ch in memory_id):
+                continue
+            try:
+                document = repository.get(memory_id)
+            except (MemfwError, OSError, ValueError):
+                continue
+            if self.clearance is not None and not self.privacy_admits(document):
+                continue
+            clean_ids.append(memory_id)
+        ids = tuple(dict.fromkeys(clean_ids))
         try:
             append_recall_shadow(
                 wiring.shadow_log,  # type: ignore[arg-type]

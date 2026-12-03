@@ -23,10 +23,13 @@ from .recall_adapters import RecallAdapterError
 
 _HEX = re.compile(r"^[0-9a-f]{64}$")
 _CODE = re.compile(r"^[A-Za-z0-9_-]{0,64}$")
+#: Reason codes may keep a colon (e.g. ``unavailable:embedder_mismatch``).
+_REASON = re.compile(r"^[A-Za-z0-9_.:-]{0,64}$")
 _ID = re.compile(r"^[A-Za-z0-9_.:-]{1,128}$")
 _TS = re.compile(r"^\d{4}-\d{2}-\d{2}T[0-9:.]+Z$")
 _WRITE_MODES = frozenset({"shadow", "on"})
 _NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+_NONBLOCK = getattr(os, "O_NONBLOCK", 0)
 
 
 @dataclass(frozen=True, slots=True)
@@ -48,6 +51,8 @@ def _utc(now: datetime | None = None) -> str:
 
 def _outside_vault(path: Path, vault: Path) -> Path:
     expanded = path.expanduser()
+    if not expanded.is_absolute():
+        raise RecallAdapterError("bad_shadow_log")
     try:
         resolved = expanded.resolve()
         root = vault.expanduser().resolve()
@@ -59,13 +64,47 @@ def _outside_vault(path: Path, vault: Path) -> Path:
 
 
 def _ensure_parent(parent: Path) -> None:
-    parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    info = os.lstat(parent)
-    if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+    """Create missing parents at 0700; never mkdir through a symlink.
+
+    Walks from ``parent`` upward with ``lstat``. Creating a new component
+    whose existing parent is a symlink is refused (the
+    ``link/sub/file`` → ``real/sub/file`` escape). An intermediate system
+    symlink such as Darwin ``/var`` → ``/private/var`` is fine when the
+    mkdir parent itself is already a real directory (e.g. ``/var/tmp``).
+    Existing directories keep their mode; only new components use ``0700``.
+    """
+
+    if not parent.is_absolute():
         raise RecallAdapterError("bad_shadow_log")
-    mode = stat.S_IMODE(info.st_mode)
-    if mode not in (0o700, 0o750):
-        os.chmod(parent, 0o700)
+    to_create: list[Path] = []
+    cursor = parent
+    while True:
+        try:
+            info = os.lstat(cursor)
+        except FileNotFoundError:
+            to_create.append(cursor)
+            if cursor.parent == cursor:
+                raise RecallAdapterError("bad_shadow_log") from None
+            cursor = cursor.parent
+            continue
+        if stat.S_ISLNK(info.st_mode):
+            # Would mkdir (or treat as parent) through a symlink.
+            raise RecallAdapterError("bad_shadow_log")
+        if not stat.S_ISDIR(info.st_mode):
+            raise RecallAdapterError("bad_shadow_log")
+        break
+    for path in reversed(to_create):
+        parent_info = os.lstat(path.parent)
+        if stat.S_ISLNK(parent_info.st_mode) or not stat.S_ISDIR(parent_info.st_mode):
+            raise RecallAdapterError("bad_shadow_log")
+        try:
+            os.mkdir(path, 0o700)
+        except FileExistsError:
+            info = os.lstat(path)
+            if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+                raise RecallAdapterError("bad_shadow_log") from None
+        except OSError as exc:
+            raise RecallAdapterError("bad_shadow_log") from exc
 
 
 def append_recall_shadow(
@@ -94,7 +133,7 @@ def append_recall_shadow(
         raise RecallAdapterError("bad_shadow_log")
     if not isinstance(degraded, bool):
         raise RecallAdapterError("bad_shadow_log")
-    if not isinstance(reason, str) or _CODE.fullmatch(reason) is None:
+    if not isinstance(reason, str) or _REASON.fullmatch(reason) is None:
         raise RecallAdapterError("bad_shadow_log")
     if isinstance(elapsed_ms, bool) or not isinstance(elapsed_ms, (int, float)):
         raise RecallAdapterError("bad_shadow_log")
@@ -110,6 +149,8 @@ def append_recall_shadow(
     if not isinstance(stamp, str) or _TS.fullmatch(stamp) is None:
         raise RecallAdapterError("bad_shadow_log")
     target = _outside_vault(Path(path), vault)
+    if target.is_symlink():
+        raise RecallAdapterError("bad_shadow_log")
     _ensure_parent(target.parent)
     row: dict[str, Any] = {
         "adapter": adapter,
@@ -124,12 +165,15 @@ def append_recall_shadow(
         "ts": stamp,
     }
     payload = (json.dumps(row, ensure_ascii=True, sort_keys=True) + "\n").encode("utf-8")
-    flags = os.O_CREAT | os.O_APPEND | os.O_WRONLY | _NOFOLLOW
+    flags = os.O_CREAT | os.O_APPEND | os.O_WRONLY | _NOFOLLOW | _NONBLOCK
     try:
         descriptor = os.open(target, flags, 0o600)
     except OSError as exc:
         raise RecallAdapterError("bad_shadow_log") from exc
     try:
+        info = os.fstat(descriptor)
+        if not stat.S_ISREG(info.st_mode):
+            raise RecallAdapterError("bad_shadow_log")
         os.fchmod(descriptor, 0o600)
         os.write(descriptor, payload)
     finally:
