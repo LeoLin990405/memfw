@@ -1,0 +1,564 @@
+"""Shared read-only authorization metadata reader for memory visibility checks (D19-R1).
+
+Used by all three visibility re-verification paths:
+- ``Runtime.context_closing`` (closing writeback re-verification),
+- ``Runtime.memory_used`` (memory id usage reporting),
+- ``Runtime.context_usage_item_visible`` (CLI ``memfw eval context-usage``).
+
+Reads ONLY the YAML frontmatter block up to the closing ``---`` delimiter via
+unbuffered ``os.read(fd, 1)`` calls so ZERO bytes of the Markdown body are ever
+read from the OS kernel or placed into any Python buffer. The ``title`` key is
+never materialized, retained, returned, or logged. Missing optional fields use
+the existing ``MemoryDocument`` defaults; any unreadable, symlinked, non-regular,
+duplicate-key, malformed, deleted, or invalid-privacy document fails closed.
+"""
+
+from __future__ import annotations
+
+import os
+import stat
+from collections.abc import Sequence
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, Final, Literal
+
+import yaml
+
+from memfw.core.models import fold_temporal_aliases
+from memfw.ports.privacy import admits, effective_level, sensitivity_key_levels
+from memfw.ports.usage import MEMORY_ID_RULE
+from memfw.searchable import is_change_event
+
+if TYPE_CHECKING:
+    from memfw.projection import Lifecycle
+    from memfw.recall.policy import MemoryMeta
+
+_MAX_FRONTMATTER_BYTES: Final[int] = 65_536
+_VALID_STATUSES: Final[frozenset[str]] = frozenset({"confirmed", "unconfirmed", "disputed"})
+_ALLOWED_AUTH_KEYS: Final[frozenset[str]] = frozenset(
+    {
+        "id",
+        "tenant",
+        "source",
+        "source_app",
+        "privacy",
+        "sensitivity",
+        "tags",
+        "kind",
+        "type",
+        "status",
+        "lifecycle",
+        "superseded_by",
+        "superseded",
+        "valid_from",
+        "valid_to",
+        "valid_until",
+        "created_at",
+        "tier",
+        "is_stub",
+        "layer",
+        "version",
+        "deleted",
+    }
+)
+
+
+@dataclass(frozen=True, slots=True)
+class MemoryAuthMeta:
+    """Minimal read-only authorization & lifecycle metadata for one memory file.
+
+    Deliberately excludes ``title`` and ``body`` so neither can ever be retained
+    or leaked by visibility checks.
+    """
+
+    memory_id: str
+    tenant: str = ""
+    source: str = "manual"
+    privacy: str | None = None
+    top_level_sensitivity: Any = None
+    tags: tuple[str, ...] = ()
+    kind: str | None = None
+    memory_type: str | None = None
+    status: str = "unconfirmed"
+    lifecycle: str | None = None
+    superseded_by: str | None = None
+    valid_from: Any = None
+    valid_to: Any = None
+    created_at: Any = None
+    tier: str = "hot"
+    is_stub: bool = False
+    layer: str = "current"
+    version: int | None = 1
+    deleted: bool = False
+
+
+class _AuthFrontmatterLoader(yaml.SafeLoader):
+    """YAML SafeLoader that rejects duplicate keys and drops non-auth root keys (incl. title)."""
+
+    def __init__(self, stream: str) -> None:
+        super().__init__(stream)
+        self._root_mapping_seen = False
+
+
+def _construct_auth_mapping(
+    loader: yaml.SafeLoader, node: yaml.nodes.MappingNode, deep: bool = False
+) -> dict[Any, Any]:
+    is_root = isinstance(loader, _AuthFrontmatterLoader) and not loader._root_mapping_seen
+    if is_root and isinstance(loader, _AuthFrontmatterLoader):
+        loader._root_mapping_seen = True
+    seen: set[Any] = set()
+    mapping: dict[Any, Any] = {}
+    for key_node, value_node in node.value:
+        key = loader.construct_object(key_node, deep=deep)
+        if key in seen:
+            raise ValueError(f"duplicate frontmatter key: {key}")
+        seen.add(key)
+        # Never materialize or retain ``title`` (or any non-auth top-level field).
+        if is_root and (key == "title" or key not in _ALLOWED_AUTH_KEYS):
+            continue
+        mapping[key] = loader.construct_object(value_node, deep=deep)
+    return mapping
+
+
+_AuthFrontmatterLoader.add_constructor(
+    yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG, _construct_auth_mapping
+)
+
+
+def _read_line_unbuffered(fd: int, remaining: int) -> bytes | None:
+    """Read a single line (up to and including ``\\n``) via raw ``os.read(fd, 1)``.
+
+    Never reads a single byte past ``\\n`` and never buffers ahead. Returns
+    ``b""`` on immediate EOF, or ``None`` if the line exceeds ``remaining`` bytes.
+    """
+
+    buf = bytearray()
+    while True:
+        chunk = os.read(fd, 1)
+        if not chunk:
+            return bytes(buf)
+        buf.extend(chunk)
+        if chunk == b"\n":
+            return bytes(buf)
+        if len(buf) > remaining:
+            return None
+
+
+def _read_frontmatter_bytes_unbuffered(path: Path) -> bytes | None:
+    """Read ONLY the YAML frontmatter bytes between opening and closing ``---`` lines.
+
+    Refuses symlinks and non-regular files via ``O_NOFOLLOW`` + ``fstat``. Stops
+    immediately after the closing delimiter line so ZERO body bytes are ever read
+    from the OS kernel.
+    """
+
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError:
+        return None
+    try:
+        try:
+            mode = os.fstat(fd).st_mode
+        except OSError:
+            return None
+        if not stat.S_ISREG(mode):
+            return None
+
+        first = _read_line_unbuffered(fd, 16)
+        if first is None or first.rstrip(b"\r\n") != b"---":
+            return None
+
+        chunks: list[bytes] = []
+        total = 0
+        while total <= _MAX_FRONTMATTER_BYTES:
+            limit = _MAX_FRONTMATTER_BYTES - total + 16
+            line = _read_line_unbuffered(fd, limit)
+            if line is None or not line:
+                return None
+            if line.rstrip(b"\r\n") == b"---":
+                return b"".join(chunks)
+            chunks.append(line)
+            total += len(line)
+        return None
+    except OSError:
+        return None
+    finally:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+
+def _parse_optional_timestamp(value: Any) -> Any:
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        if value.tzinfo is None or value.utcoffset() is None:
+            return value
+        return value.astimezone(UTC)
+    if isinstance(value, str):
+        return value
+    return "unparsable"
+
+
+def read_memory_auth_meta(
+    path: Path, *, expected_id: str | None = None
+) -> MemoryAuthMeta | None:
+    """Read and validate authorization metadata from ``path`` without reading body or title."""
+
+    raw_bytes = _read_frontmatter_bytes_unbuffered(path)
+    if raw_bytes is None:
+        return None
+    try:
+        raw_text = raw_bytes.decode("utf-8")
+        parsed = yaml.load(raw_text, Loader=_AuthFrontmatterLoader)
+    except (UnicodeDecodeError, ValueError, yaml.YAMLError):
+        return None
+    if not isinstance(parsed, dict):
+        return None
+    try:
+        folded = fold_temporal_aliases(parsed, strict=True)
+    except ValueError:
+        return None
+
+    raw_id = folded.get("id")
+    if type(raw_id) is not str or not MEMORY_ID_RULE.fullmatch(raw_id):
+        return None
+    if expected_id is not None and raw_id != expected_id:
+        return None
+
+    if "tenant" in folded:
+        raw_tenant = folded["tenant"]
+        if type(raw_tenant) is not str:
+            return None
+        tenant = raw_tenant
+    else:
+        tenant = ""
+
+    if "source" in folded:
+        raw_source = folded["source"]
+        if type(raw_source) is not str:
+            return None
+        source = raw_source
+    elif "source_app" in folded:
+        raw_source_app = folded["source_app"]
+        if type(raw_source_app) is not str:
+            return None
+        source = raw_source_app
+    else:
+        source = "manual"
+
+    if "tags" in folded:
+        raw_tags = folded["tags"]
+        if not isinstance(raw_tags, list) or not all(isinstance(t, str) for t in raw_tags):
+            return None
+        tags = tuple(raw_tags)
+    else:
+        tags = ()
+
+    raw_privacy = folded.get("privacy")
+    if raw_privacy is None or isinstance(raw_privacy, str):
+        privacy: str | None = raw_privacy
+    else:
+        # Match MemoryDocument.privacy_is_text: non-string becomes text -> unknown -> fail closed.
+        privacy = str(raw_privacy)
+
+    raw_kind = folded.get("kind")
+    if raw_kind is not None and type(raw_kind) is not str:
+        return None
+
+    raw_type = folded.get("type")
+    if raw_type is not None and type(raw_type) is not str:
+        return None
+
+    if "status" in folded:
+        raw_status = folded["status"]
+        if type(raw_status) is not str or raw_status not in _VALID_STATUSES:
+            return None
+        status = raw_status
+    else:
+        status = "unconfirmed"
+
+    raw_lifecycle = folded.get("lifecycle")
+    if raw_lifecycle is not None and type(raw_lifecycle) is not str:
+        return None
+
+    raw_superseded = folded.get("superseded_by")
+    if raw_superseded is not None and type(raw_superseded) is not str:
+        return None
+
+    if "tier" in folded:
+        raw_tier = folded["tier"]
+        if type(raw_tier) is not str:
+            return None
+        tier = raw_tier
+    else:
+        tier = "hot"
+
+    if "layer" in folded:
+        raw_layer = folded["layer"]
+        if type(raw_layer) is not str:
+            return None
+        layer = raw_layer
+    else:
+        layer = "current"
+
+    if "is_stub" in folded:
+        raw_stub = folded["is_stub"]
+        if type(raw_stub) is not bool:
+            return None
+        is_stub = raw_stub
+    else:
+        is_stub = False
+
+    if "version" in folded:
+        raw_version = folded["version"]
+        if type(raw_version) is not int:
+            return None
+        version: int | None = raw_version
+    else:
+        version = 1
+
+    if "deleted" in folded:
+        raw_deleted = folded["deleted"]
+        if raw_deleted is None:
+            deleted = False
+        elif type(raw_deleted) is bool:
+            deleted = raw_deleted
+        else:
+            return None
+    else:
+        deleted = False
+
+    return MemoryAuthMeta(
+        memory_id=raw_id,
+        tenant=tenant,
+        source=source,
+        privacy=privacy,
+        top_level_sensitivity=folded.get("sensitivity"),
+        tags=tags,
+        kind=raw_kind,
+        memory_type=raw_type,
+        status=status,
+        lifecycle=raw_lifecycle,
+        superseded_by=raw_superseded,
+        valid_from=_parse_optional_timestamp(folded.get("valid_from")),
+        valid_to=_parse_optional_timestamp(folded.get("valid_to")),
+        created_at=_parse_optional_timestamp(folded.get("created_at")),
+        tier=tier,
+        is_stub=is_stub,
+        layer=layer,
+        version=version,
+        deleted=deleted,
+    )
+
+
+def read_vault_memory_auth_meta(vault_root: Path, memory_id: str) -> MemoryAuthMeta | None:
+    """Resolve ``vault_root / 'memories' / '<memory_id>.md'`` safely and read auth metadata."""
+
+    if type(memory_id) is not str or not MEMORY_ID_RULE.fullmatch(memory_id):
+        return None
+    memories_dir = vault_root / "memories"
+    try:
+        if memories_dir.is_symlink() or not memories_dir.is_dir():
+            return None
+        resolved_dir = memories_dir.resolve()
+        file_path = memories_dir / f"{memory_id}.md"
+        if file_path.is_symlink() or file_path.resolve().parent != resolved_dir:
+            return None
+    except OSError:
+        return None
+    return read_memory_auth_meta(file_path, expected_id=memory_id)
+
+
+def _is_auth_meta_change_event(meta: MemoryAuthMeta) -> bool:
+    if meta.kind in ("change_event", "change-event"):
+        return True
+    if meta.memory_type in ("change_event", "change-event"):
+        return True
+    return is_change_event({"tags": list(meta.tags)})
+
+
+def auth_meta_to_memory_meta(
+    meta: MemoryAuthMeta, lifecycle: Lifecycle | None = None
+) -> MemoryMeta:
+    """Convert ``MemoryAuthMeta`` into recall ``MemoryMeta`` with identical policy rules."""
+
+    from memfw.projection import fleet_paths
+    from memfw.recall.builtin import (
+        _strictest_privacy,
+        _strongest_lifecycle,
+        join_lifecycle,
+    )
+    from memfw.recall.policy import MemoryMeta, classify_privacy
+
+    privacy_values: list[str] = []
+    lifecycle_values: list[str] = []
+    if meta.lifecycle is not None:
+        lifecycle_values.append(meta.lifecycle)
+    for tag in meta.tags:
+        text = tag.strip()
+        lowered = text.lower()
+        if lowered.startswith("privacy:"):
+            value = text[len("privacy:") :]
+            if value in {"public", "none", "null"}:
+                privacy_values.append("public")
+            elif value in {"shared", "fleet"}:
+                privacy_values.append("shared")
+            elif value == "local-private":
+                privacy_values.append("local-private")
+            elif value.strip().lower() in {
+                "",
+                "public",
+                "none",
+                "null",
+                "shared",
+                "fleet",
+                "local-private",
+            }:
+                privacy_values.append("unknown")
+            else:
+                privacy_values.append(value)
+        elif lowered.startswith("lifecycle:"):
+            lifecycle_values.append(text[len("lifecycle:") :])
+    if meta.privacy is not None:
+        if meta.privacy != "" and not meta.privacy.strip():
+            privacy_values.append("unknown")
+        else:
+            privacy_values.append(meta.privacy)
+    declared = _strictest_privacy(privacy_values)
+    resolved_lifecycle = _strongest_lifecycle(lifecycle_values)
+    tag_class: Literal["none", "local-private", "unknown"] = "none"
+    saw_sensitivity = False
+    saw_shared_sensitivity = False
+    for tag in meta.tags:
+        text = tag.strip()
+        if len(text) < 12 or text[:12].lower() != "sensitivity:":
+            continue
+        saw_sensitivity = True
+        sens_class = text[12:]
+        if sens_class == "private":
+            if tag_class == "none":
+                tag_class = "local-private"
+        elif sens_class in {"shared", "fleet"}:
+            saw_shared_sensitivity = True
+        elif sens_class != "public":
+            tag_class = "unknown"
+    if not saw_sensitivity:
+        tag_class = "none"
+    if (
+        saw_shared_sensitivity
+        and tag_class != "unknown"
+        and (
+            declared is None
+            or (classify_privacy(declared) == "none" and declared not in {"shared", "fleet"})
+        )
+    ):
+        declared = "shared"
+    key_levels = sensitivity_key_levels(meta.top_level_sensitivity)
+    if "shared" in key_levels:
+        candidates: list[str] = []
+        if declared is not None:
+            candidates.append(declared)
+        candidates.append("shared")
+        declared = _strictest_privacy(candidates)
+    if "unknown" in key_levels:
+        tag_class = "unknown"
+    elif "local-private" in key_levels and tag_class == "none":
+        tag_class = "local-private"
+
+    mem_meta = MemoryMeta(
+        memory_id=meta.memory_id,
+        tenant=meta.tenant,
+        source=meta.source,
+        privacy=declared,
+        sensitivity_private=tag_class == "local-private",
+        sensitivity_class=tag_class,
+        status=meta.status,
+        lifecycle=resolved_lifecycle,
+        superseded_by=meta.superseded_by,
+        valid_from=meta.valid_from,
+        valid_to=meta.valid_to,
+        valid_until=None,
+        created_at=meta.created_at,
+        tier=meta.tier,
+        is_stub=meta.is_stub,
+        layer=meta.layer,
+        version=meta.version,
+        is_change_event=_is_auth_meta_change_event(meta),
+    )
+    if lifecycle is not None and fleet_paths(meta.tags):
+        mem_meta = join_lifecycle(mem_meta, meta.tags, lifecycle)
+    return mem_meta
+
+
+def is_memory_auth_visible(
+    meta: MemoryAuthMeta,
+    *,
+    tenant: str,
+    allowed_sources: Sequence[str],
+    clearance: frozenset[str] | None,
+    legacy_privacy: str,
+    policy_name: str = "compat_fts",
+    now: datetime | None = None,
+    lifecycle: Lifecycle | None = None,
+    exclude_change_events: bool = True,
+) -> bool:
+    """Judge visibility strictly from ``MemoryAuthMeta`` without reading body or title."""
+
+    if meta.deleted:
+        return False
+    if meta.tenant != tenant:
+        return False
+    if allowed_sources and meta.source not in allowed_sources:
+        return False
+    if exclude_change_events and _is_auth_meta_change_event(meta):
+        return False
+
+    # Always validate privacy values fail-closed, even when clearance is None
+    # (local operator CLI), so an invalid privacy field is never treated as visible.
+    level = effective_level(
+        meta.privacy,
+        meta.tags,
+        legacy=legacy_privacy,
+        sensitivity=meta.top_level_sensitivity,
+    )
+    if level == "unknown":
+        return False
+    if clearance is not None:
+        try:
+            from memfw.core.catalog_admit import admit_privacy_values
+        except ImportError:
+            if not admits(clearance, level):
+                return False
+        else:
+            if not admit_privacy_values(
+                meta.privacy,
+                meta.tags,
+                clearance=clearance,
+                legacy_privacy=legacy_privacy,
+                sensitivity=meta.top_level_sensitivity,
+            ):
+                return False
+
+    if policy_name == "strict":
+        from memfw.recall import FilterPolicy, evaluate
+
+        rules = FilterPolicy(tenant=tenant, allowed_sources=tuple(allowed_sources))
+        moment = now if now is not None else datetime.now(UTC)
+        mem_meta = auth_meta_to_memory_meta(meta, lifecycle=lifecycle)
+        return evaluate(mem_meta, rules, now=moment).kept
+    if policy_name != "compat_fts":
+        return False
+    return True
+
+
+__all__ = [
+    "MemoryAuthMeta",
+    "auth_meta_to_memory_meta",
+    "is_memory_auth_visible",
+    "read_memory_auth_meta",
+    "read_vault_memory_auth_meta",
+]

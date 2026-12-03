@@ -7,7 +7,6 @@ import inspect
 import json
 import os
 import sqlite3
-import stat
 import sys
 import threading
 import time
@@ -18,8 +17,6 @@ from datetime import UTC, datetime
 from pathlib import Path
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any
-
-import yaml
 
 from memfw.context import (
     CORE_SLOT,
@@ -81,6 +78,7 @@ from memfw.searchable import (
     validate_searchable_scope,
 )
 
+from .auth_meta import is_memory_auth_visible, read_vault_memory_auth_meta
 from .context_cache import ContextCache, cached_core_candidates
 from .context_sources import concept_catalogue, recall_feed, share_feed
 from .context_validation import validate_context_call
@@ -91,7 +89,6 @@ from .usage import (
     RuntimeOptions,
     checked_used_request,
     read_options_from_root,
-    readable_ids,
     signal_app,
 )
 
@@ -589,7 +586,23 @@ class Runtime:
 
         wanted, ref = checked_used_request(ids, session_ref)
         repository = self.open_repository()
-        kept = readable_ids(repository, wanted, self._visible)
+        legacy = vault_legacy_privacy(repository.root)
+        kept_list: list[str] = []
+        for memory_id in wanted:
+            meta = read_vault_memory_auth_meta(repository.root, memory_id)
+            if meta is None:
+                continue
+            if is_memory_auth_visible(
+                meta,
+                tenant=self.tenant,
+                allowed_sources=self.allowed_sources,
+                clearance=self.clearance,
+                legacy_privacy=legacy,
+                policy_name="compat_fts",
+                exclude_change_events=False,
+            ):
+                kept_list.append(memory_id)
+        kept = tuple(kept_list)
         now = self.usage_clock()
         normalized_app = signal_app(app)
         if kept:
@@ -1954,17 +1967,16 @@ class Runtime:
     def context_usage_item_visible(
         self, repository: Repository | None = None
     ) -> Callable[[str], bool]:
-        """Read-only visibility predicate using ONLY minimal memory frontmatter metadata.
+        """Read-only visibility predicate using ONLY shared ``auth_meta`` frontmatter metadata.
 
-        Checks ``id``, ``tenant``, ``privacy``, ``source``, ``tags``, ``kind`` and
-        ``sensitivity`` directly from ``memories/<id>.md`` frontmatter without reading
-        the Markdown body or title, without opening any index, and without writing to
-        the vault or index. Non-memory ids (``task:*``, ``kh:*``, etc.), deleted files,
-        symlinks, and malformed frontmatter return ``False`` (fail closed).
+        Checks authorization, lifecycle, and privacy fields directly from
+        ``memories/<id>.md`` frontmatter via the unbuffered ``auth_meta`` reader
+        without reading any body bytes or retaining ``title``, without opening any
+        index, and without writing to the vault or index. Deleted files, symlinks,
+        invalid privacy values, and malformed frontmatter fail closed.
         """
 
         vault_root = repository.root if repository is not None else self.root
-        memories_dir = vault_root / "memories"
         legacy = self.legacy_privacy() if repository is None else vault_legacy_privacy(vault_root)
         tenant = self.tenant
         allowed_sources = self.allowed_sources
@@ -1973,84 +1985,68 @@ class Runtime:
         def _check(item_id: str) -> bool:
             if type(item_id) is not str or not MEMORY_ID_RULE.fullmatch(item_id):
                 return False
-            if memories_dir.is_symlink() or not memories_dir.is_dir():
-                return False
-            try:
-                resolved_dir = memories_dir.resolve()
-                file_path = memories_dir / f"{item_id}.md"
-                if file_path.is_symlink() or file_path.resolve().parent != resolved_dir:
-                    return False
-            except OSError:
-                return False
-            meta = _read_minimal_memory_frontmatter(file_path)
+            meta = read_vault_memory_auth_meta(vault_root, item_id)
             if meta is None:
                 return False
-            if meta.get("id") != item_id:
-                return False
-            if "tenant" in meta:
-                raw_tenant = meta["tenant"]
-                if not isinstance(raw_tenant, str):
-                    return False
-            else:
-                raw_tenant = ""
-            if raw_tenant != tenant:
-                return False
-            if "source" in meta:
-                raw_source = meta["source"]
-                if not isinstance(raw_source, str):
-                    return False
-            else:
-                raw_source = "manual"
-            if allowed_sources and raw_source not in allowed_sources:
-                return False
-            if "tags" in meta:
-                raw_tags = meta["tags"]
-                if not isinstance(raw_tags, list):
-                    return False
-            else:
-                raw_tags = []
-            raw_kind = meta.get("kind")
-            if isinstance(raw_kind, str) and raw_kind in ("change_event", "change-event"):
-                return False
-            if is_change_event({"tags": raw_tags}):
-                return False
-            if clearance is None:
-                return True
-            raw_privacy = meta.get("privacy")
-            raw_sensitivity = meta.get("sensitivity")
-            try:
-                from memfw.core.catalog_admit import admit_privacy_values
-            except ImportError:
-                level = effective_level(
-                    raw_privacy,
-                    raw_tags,
-                    legacy=legacy,
-                    sensitivity=raw_sensitivity,
-                )
-                return admits(clearance, level)
-            return admit_privacy_values(
-                raw_privacy,
-                raw_tags,
+            return is_memory_auth_visible(
+                meta,
+                tenant=tenant,
+                allowed_sources=allowed_sources,
                 clearance=clearance,
                 legacy_privacy=legacy,
-                sensitivity=raw_sensitivity,
+                policy_name="compat_fts",
+                exclude_change_events=True,
             )
 
         return _check
 
-    @staticmethod
+    def _memory_id_visible_for_closing(
+        self,
+        vault_root: Path,
+        memory_id: str,
+        *,
+        policy_name: str,
+        now: datetime,
+        legacy_privacy: str,
+        lifecycle: Lifecycle | None,
+        clearance: frozenset[str] | None,
+        cache: dict[str, bool],
+    ) -> bool:
+        cached = cache.get(memory_id)
+        if cached is not None:
+            return cached
+        meta = read_vault_memory_auth_meta(vault_root, memory_id)
+        visible = (
+            meta is not None
+            and is_memory_auth_visible(
+                meta,
+                tenant=self.tenant,
+                allowed_sources=self.allowed_sources,
+                clearance=clearance,
+                legacy_privacy=legacy_privacy,
+                policy_name=policy_name,
+                now=now,
+                lifecycle=lifecycle,
+                exclude_change_events=True,
+            )
+        )
+        cache[memory_id] = visible
+        return visible
+
     def _reverify_history_ids(
+        self,
         repository: Repository,
         item_ids: Sequence[str],
-        keep: Keep,
         *,
+        policy_name: str,
+        now: datetime,
+        legacy_privacy: str,
+        lifecycle: Lifecycle | None,
+        clearance: frozenset[str] | None,
+        cache: dict[str, bool],
         limit: int | None = None,
     ) -> tuple[str, ...]:
-        """Re-verify historical ids against the current caller's vault scope and policy.
-
-        Unverifiable non-memory references (task, session, topic, external refs)
-        and deleted or unauthorized memories are dropped (fail closed).
-        """
+        """Re-verify historical ids against the current caller's vault scope and policy."""
 
         kept: list[str] = []
         seen: set[str] = set()
@@ -2061,11 +2057,16 @@ class Runtime:
                 continue
             if not MEMORY_ID_RULE.fullmatch(item_id):
                 continue
-            try:
-                document = repository.get(item_id)
-            except (MemfwError, OSError, UnicodeDecodeError, ValueError):
-                continue
-            if not keep(document):
+            if not self._memory_id_visible_for_closing(
+                repository.root,
+                item_id,
+                policy_name=policy_name,
+                now=now,
+                legacy_privacy=legacy_privacy,
+                lifecycle=lifecycle,
+                clearance=clearance,
+                cache=cache,
+            ):
                 continue
             seen.add(item_id)
             kept.append(item_id)
@@ -2250,7 +2251,13 @@ class Runtime:
         read_deadline = time.monotonic() + read_timeout
         normalized_app = signal_app(app)
         scope_hash = self._context_scope_hash()
-        keep = self.context_keep(policy_name, now=now, repository=repository)
+        if policy_name not in RECALL_POLICIES:
+            raise ValueError("unknown policy")
+        closing_legacy_privacy = vault_legacy_privacy(repository.root)
+        closing_lifecycle = (
+            self.configured_lifecycle(repository) if policy_name == "strict" else None
+        )
+        closing_cache: dict[str, bool] = {}
         cited_ids: tuple[str, ...] = ()
         used_ids: tuple[str, ...] = ()
         cited_basis = "unavailable"
@@ -2313,9 +2320,26 @@ class Runtime:
                         if read_done.wait(max(0.001, remaining)) and read_result[0] is not None:
                             raw_cited, raw_used = read_result[0]
                             cited_ids = self._reverify_history_ids(
-                                repository, raw_cited, keep, limit=MAX_CLOSING_CITED_IDS
+                                repository,
+                                raw_cited,
+                                policy_name=policy_name,
+                                now=now,
+                                legacy_privacy=closing_legacy_privacy,
+                                lifecycle=closing_lifecycle,
+                                clearance=self.clearance,
+                                cache=closing_cache,
+                                limit=MAX_CLOSING_CITED_IDS,
                             )
-                            used_ids = self._reverify_history_ids(repository, raw_used, keep)
+                            used_ids = self._reverify_history_ids(
+                                repository,
+                                raw_used,
+                                policy_name=policy_name,
+                                now=now,
+                                legacy_privacy=closing_legacy_privacy,
+                                lifecycle=closing_lifecycle,
+                                clearance=self.clearance,
+                                cache=closing_cache,
+                            )
                             cited_basis = "metering"
             except Exception:  # noqa: BLE001 - unreadable usage store degrades cleanly
                 cited_ids = ()
@@ -2463,92 +2487,6 @@ class Runtime:
             payload["slot_budgets"] = dict(checked.slot_budgets)
         payload["retrieval_health"] = self.context_health(payload)
         return payload
-
-
-_MINIMAL_AUTH_KEYS: tuple[str, ...] = (
-    "id",
-    "tenant",
-    "privacy",
-    "source",
-    "tags",
-    "kind",
-    "sensitivity",
-)
-_MAX_FRONTMATTER_BYTES = 65_536
-
-
-class _UniqueKeySafeLoader(yaml.SafeLoader):
-    """YAML SafeLoader that rejects duplicate mapping keys (fail closed)."""
-
-
-def _construct_unique_mapping(
-    loader: yaml.SafeLoader, node: yaml.nodes.MappingNode, deep: bool = False
-) -> dict[Any, Any]:
-    mapping: dict[Any, Any] = {}
-    for key_node, value_node in node.value:
-        key = loader.construct_object(key_node, deep=deep)
-        if key in mapping:
-            raise ValueError(f"duplicate frontmatter key: {key}")
-        mapping[key] = loader.construct_object(value_node, deep=deep)
-    return mapping
-
-
-_UniqueKeySafeLoader.add_constructor(
-    yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG, _construct_unique_mapping
-)
-
-
-def _read_minimal_memory_frontmatter(path: Path) -> dict[str, Any] | None:
-    """Read ONLY YAML frontmatter header lines and return minimal authorization fields.
-
-    Stops at the closing ``---`` delimiter without reading or decoding the Markdown
-    body, refuses symlinks and non-regular files, and rejects duplicate YAML keys.
-    """
-
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
-    try:
-        fd = os.open(path, flags)
-    except OSError:
-        return None
-    opened_handle = False
-    try:
-        if not stat.S_ISREG(os.fstat(fd).st_mode):
-            return None
-        opened_handle = True
-        with os.fdopen(fd, "rb") as handle:
-            first = handle.readline(16)
-            if first.rstrip(b"\r\n") != b"---":
-                return None
-            chunks: list[bytes] = []
-            total = 0
-            closed = False
-            while total <= _MAX_FRONTMATTER_BYTES:
-                line = handle.readline(_MAX_FRONTMATTER_BYTES - total + 16)
-                if not line:
-                    break
-                if line.rstrip(b"\r\n") == b"---":
-                    closed = True
-                    break
-                chunks.append(line)
-                total += len(line)
-            if not closed or total > _MAX_FRONTMATTER_BYTES:
-                return None
-    except OSError:
-        return None
-    finally:
-        if not opened_handle:
-            try:
-                os.close(fd)
-            except OSError:
-                pass
-    try:
-        raw_text = b"".join(chunks).decode("utf-8")
-        parsed = yaml.load(raw_text, Loader=_UniqueKeySafeLoader)
-    except (UnicodeDecodeError, ValueError, yaml.YAMLError):
-        return None
-    if not isinstance(parsed, dict):
-        return None
-    return {key: parsed[key] for key in _MINIMAL_AUTH_KEYS if key in parsed}
 
 
 def _context_cache(value: ContextCache | bool | None) -> ContextCache | None:
