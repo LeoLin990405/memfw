@@ -330,6 +330,9 @@ def serve(
                 gateway.handle(message)
             except Exception:
                 gateway.respond(_rpc_error(None, -32603, "internal error"))
+        if not gateway.runtime.drain_recall_shadow():
+            sys.stderr.write("shadow_log_failed\n")
+            sys.stderr.flush()
     finally:
         gateway.close_notes_gateway()
     return 0

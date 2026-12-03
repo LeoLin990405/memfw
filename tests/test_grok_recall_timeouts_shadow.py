@@ -258,7 +258,7 @@ def test_max_inflight_bounds_overlap() -> None:
 def _vault(tmp_path: Path, recall: dict[str, Any] | None) -> Repository:
     repository = Repository(tmp_path / "vault")
     repository.init()
-    repository.add(TITLE, f"{BODY} {QUERY}", memory_id="m-hold")
+    repository.add(TITLE, f"{BODY} {QUERY}", memory_id="m-hold", privacy="public")
     MemoryIndex(repository.index_path).rebuild(repository)
     if recall is not None:
         path = repository.root / "vault.yaml"
@@ -314,9 +314,103 @@ def test_cli_recall_shadow_writes_one_line_per_process(
         assert row["ids"] == ["m-hold"]
 
 
+def _short_process_call(repository: Repository, entry: str) -> tuple[list[str], bytes | None]:
+    if entry == "recall":
+        return [*_cli_recall(repository), "--json"], None
+    if entry == "search":
+        return [str(Path(sys.executable).with_name("memfw")), "search", QUERY,
+                "--mode", "two_stage", "--root", str(repository.root), "--json"], None
+    argv = [str(Path(sys.executable).with_name("memfw-mcp")), "--root", str(repository.root)]
+    arguments: dict[str, Any] = {"query": QUERY}
+    if entry == "fleet-mcp":
+        argv.append("--fleet-compat")
+        tool = "recall"
+    else:
+        tool = "memory_search"
+        arguments["mode"] = "two_stage"
+    request = {"id": 1, "jsonrpc": "2.0", "method": "tools/call",
+               "params": {"name": tool, "arguments": arguments}}
+    return argv, (json.dumps(request) + "\n").encode()
+
+
+def _short_process_response(entry: str, response: bytes) -> dict[str, Any]:
+    payload = json.loads(response)
+    if entry.endswith("mcp"):
+        assert not payload["result"].get("isError")
+        payload = json.loads(payload["result"]["content"][0]["text"])
+    return payload
+
+
+@pytest.mark.parametrize("entry", ["recall", "search", "native-mcp", "fleet-mcp"])
+def test_short_process_drains_slow_shadow_adapter(
+    tmp_path: Path, isolated_cli_env: dict[str, str], entry: str,
+) -> None:
+    tmp_path = tmp_path.resolve()
+    (tmp_path / "r6_shadow_adapter.py").write_text(
+        "import time\n"
+        "from memfw.ports import Availability, Candidate\n"
+        "class Adapter:\n"
+        "    name = 'audit-adapter'\n"
+        "    projection_version = ''\n"
+        "    lexical = False\n"
+        "    def available(self):\n"
+        "        return Availability.ok()\n"
+        "    def search(self, query, *, limit, **kwargs):\n"
+        "        time.sleep(0.35)\n"
+        "        return [Candidate(ref='m-adapter', ref_kind='memory_id', score=1,\n"
+        "                          provider=self.name, rank=1)]\n"
+        "def factory(options):\n"
+        "    return Adapter()\n",
+        encoding="utf-8",
+    )
+    isolated_cli_env["PYTHONPATH"] = os.pathsep.join(
+        (str(tmp_path), isolated_cli_env["PYTHONPATH"]),
+    )
+    log = tmp_path / "outside" / "recall.jsonl"
+    repository = _vault(tmp_path, {
+        "adapter_mode": "shadow", "shadow_log": str(log),
+        "adapters": [{"factory": "r6_shadow_adapter:factory"}],
+    })
+    repository.add("Adapter hit", "Other material", memory_id="m-adapter", privacy="public")
+    MemoryIndex(repository.index_path).rebuild(repository)
+    argv, request = _short_process_call(repository, entry)
+    proc = subprocess.run(
+        argv, input=request, env=isolated_cli_env, capture_output=True, timeout=15, check=False,
+    )
+    assert proc.returncode == 0, proc.stderr.decode()
+    expected_stderr = b"memfw MCP server ready\n" if entry.endswith("mcp") else b""
+    assert proc.stderr == expected_stderr
+    payload = _short_process_response(entry, proc.stdout)
+    assert [row["id"] for row in payload["results"]] == ["m-hold"]
+    row = json.loads(log.read_text(encoding="utf-8"))
+    assert row["ids"] == ["m-hold", "m-adapter"]
+    assert row["count"] == 2
+
+
+def test_on_shadow_log_caps_ids_without_truncating_recall(tmp_path: Path) -> None:
+    tmp_path = tmp_path.resolve()
+    log = tmp_path / "outside" / "recall.jsonl"
+    repository = _vault(tmp_path, {"adapter_mode": "on", "shadow_log": str(log)})
+    for number in range(27):
+        repository.add(f"Public record {number}", QUERY, memory_id=f"m-row-{number:02d}")
+    MemoryIndex(repository.index_path).rebuild(repository)
+    response = build_runtime(repository.root, record_access=False).search(
+        QUERY, limit=28, mode="two_stage",
+    )
+    ids = [row["id"] for row in response["results"]]
+    assert len(ids) == 28
+    raw = log.read_text(encoding="utf-8")
+    assert QUERY not in raw
+    row = json.loads(raw)
+    assert row["ids"] == ids[:20]
+    assert row["count"] == 20
+
+
 @pytest.mark.parametrize(("timeout", "budget", "as_json"), [(0.75, 0.75, True), (5, 2, False)])
-def test_cli_recall_flushes_then_drops_blocked_shadow_log(
+@pytest.mark.parametrize("entry", ["recall", "native-mcp", "fleet-mcp"])
+def test_short_process_drops_blocked_shadow_log_after_response(
     tmp_path: Path, isolated_cli_env: dict[str, str], timeout: float, budget: float, as_json: bool,
+    entry: str,
 ) -> None:
     tmp_path = tmp_path.resolve()
     log = tmp_path / "outside" / "recall.jsonl"
@@ -351,19 +445,24 @@ def test_cli_recall_flushes_then_drops_blocked_shadow_log(
     isolated_cli_env["PYTHONPATH"] = os.pathsep.join(
         (str(tmp_path), isolated_cli_env["PYTHONPATH"]),
     )
-    argv = _cli_recall(repository)
-    if as_json:
-        argv.append("--json")
+    argv, request = _short_process_call(repository, entry)
+    if entry == "recall" and not as_json:
+        argv.remove("--json")
     with stdout.open("wb") as stream:
         proc = subprocess.run(
-            argv, env=isolated_cli_env, stdout=stream, stderr=subprocess.PIPE,
-            timeout=15, check=True,
+            argv, input=request, env=isolated_cli_env, stdout=stream, stderr=subprocess.PIPE,
+            timeout=15, check=False,
         )
-    assert proc.stderr == b"shadow_log_failed\n"
+    assert proc.returncode == 0, proc.stderr.decode()
+    ready = b"memfw MCP server ready\n" if entry.endswith("mcp") else b""
+    assert proc.stderr == ready + b"shadow_log_failed\n"
     response = stdout.read_bytes()
-    assert observed.read_bytes() == response
-    if as_json:
-        assert [row["id"] for row in json.loads(response)["results"]] == ["m-hold"]
+    if entry == "recall":
+        assert observed.read_bytes() == response
+    if as_json or entry.endswith("mcp"):
+        assert [row["id"] for row in _short_process_response(entry, response)["results"]] == [
+            "m-hold",
+        ]
     else:
         assert response == f"m-hold\t{TITLE}\n".encode()
     assert budget - 0.4 <= float(waited.read_text(encoding="utf-8")) < budget + 1.0

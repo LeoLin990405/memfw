@@ -9,9 +9,12 @@ import time
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Annotated, Any, Literal, NoReturn
+from typing import TYPE_CHECKING, Annotated, Any, Literal, NoReturn
 
 import typer
+
+if TYPE_CHECKING:
+    from .runtime import Runtime
 
 from . import __version__
 from .attachments.cli import app as attach_app
@@ -4109,7 +4112,7 @@ def card_read_command(
     typer.echo(json.dumps(payload, ensure_ascii=False))
 
 
-def _cli_runtime(root: Path) -> tuple[Repository, Any, str | None]:
+def _cli_runtime(root: Path) -> tuple[Repository, Runtime, str | None]:
     """Open the vault and build a read-only ``Runtime`` from environment settings."""
     from .runtime import build_runtime, resolve_settings
 
@@ -4152,6 +4155,15 @@ def _echo_search_results(payload: dict[str, Any]) -> None:
             typer.echo(f"  {row['id']}\t{row.get('title', '')}")
 
 
+def _echo_recall_response(runtime: Runtime, payload: dict[str, Any], as_json: bool) -> None:
+    if as_json:
+        typer.echo(json.dumps(payload, ensure_ascii=False))
+    else:
+        _echo_search_results(payload)
+    if not runtime.finish_recall_shadow(sys.stdout.flush):
+        typer.echo("shadow_log_failed", err=True)
+
+
 @app.command("search")
 def search_command(
     query: Annotated[str, typer.Argument(help="Search query")],
@@ -4189,6 +4201,7 @@ def search_command(
     validated_scope = _validate_cli_scope(scope)
     try:
         repository, runtime, caller_app = _cli_runtime(root)
+        runtime.defer_recall_shadow = True
         payload = runtime.search(
             query,
             limit,
@@ -4204,10 +4217,7 @@ def search_command(
     except (InvalidScopeError, MemfwError, OSError, ServiceError, ValueError) as exc:
         _projection_fail(exc)
         return
-    if as_json:
-        typer.echo(json.dumps(payload, ensure_ascii=False))
-        return
-    _echo_search_results(payload)
+    _echo_recall_response(runtime, payload, as_json)
 
 
 @app.command("recall")
@@ -4255,12 +4265,7 @@ def recall_command(
     except (InvalidScopeError, MemfwError, OSError, ServiceError, ValueError) as exc:
         _projection_fail(exc)
         return
-    if as_json:
-        typer.echo(json.dumps(payload, ensure_ascii=False))
-    else:
-        _echo_search_results(payload)
-    if not runtime.finish_recall_shadow(sys.stdout.flush):
-        typer.echo("shadow_log_failed", err=True)
+    _echo_recall_response(runtime, payload, as_json)
 
 
 @app.command("status")

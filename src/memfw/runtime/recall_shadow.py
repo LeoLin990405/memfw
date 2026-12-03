@@ -29,6 +29,7 @@ _REASON = re.compile(r"^[A-Za-z0-9_.:-]{0,64}$")
 _ID = re.compile(r"^[A-Za-z0-9_.:-]{1,128}$")
 _TS = re.compile(r"^\d{4}-\d{2}-\d{2}T[0-9:.]+Z$")
 _WRITE_MODES = frozenset({"shadow", "on"})
+_SHADOW_ID_LIMIT = 20
 _DIRECTORY = getattr(os, "O_DIRECTORY", 0)
 _NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 _NONBLOCK = getattr(os, "O_NONBLOCK", 0)
@@ -105,7 +106,7 @@ def append_recall_shadow(
     degraded: bool,
     reason: str,
     ts: str | None = None,
-    deadline: float | None = None,
+    may_append: Callable[[], bool] | None = None,
 ) -> None:
     """Append one JSON line outside ``vault``. Refuse a symlink. Mode ``0600``."""
 
@@ -131,6 +132,7 @@ def append_recall_shadow(
         if not isinstance(item, str) or _ID.fullmatch(item) is None:
             raise RecallAdapterError("bad_shadow_log")
         clean_ids.append(item)
+    clean_ids = clean_ids[:_SHADOW_ID_LIMIT]
     stamp = _utc() if ts is None else ts
     if not isinstance(stamp, str) or _TS.fullmatch(stamp) is None:
         raise RecallAdapterError("bad_shadow_log")
@@ -151,7 +153,7 @@ def append_recall_shadow(
     }
     payload = (json.dumps(row, ensure_ascii=True, sort_keys=True) + "\n").encode("utf-8")
     flags = os.O_CREAT | os.O_APPEND | os.O_WRONLY | _NOFOLLOW | _NONBLOCK
-    if deadline is not None and time.monotonic() >= deadline:
+    if may_append is not None and not may_append():
         raise RecallAdapterError("shadow_log_failed")
     try:
         with _open_parent(target) as parent_fd:
@@ -161,7 +163,7 @@ def append_recall_shadow(
                 if not stat.S_ISREG(metadata.st_mode) or metadata.st_nlink != 1:
                     raise RecallAdapterError("bad_shadow_log")
                 os.fchmod(descriptor, 0o600)
-                if deadline is not None and time.monotonic() >= deadline:
+                if may_append is not None and not may_append():
                     raise RecallAdapterError("shadow_log_failed")
                 os.write(descriptor, payload)
             finally:

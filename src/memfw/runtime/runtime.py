@@ -273,6 +273,7 @@ class Runtime:
         self._shadow_recall_job = threading.Lock()
         self.defer_recall_shadow = False
         self._deferred_recall_shadow: Callable[[], bool] | None = None
+        self._drain_recall_shadow: Callable[[], bool] | None = None
         #: Slot builds still running after their deadline, per slot name (C2).
         self.context_inflight = SlotInflight()
         self.context_slot_timeouts = dict(CONTEXT_SLOT_TIMEOUTS)
@@ -1366,6 +1367,11 @@ class Runtime:
         flush_response()
         return publish()
 
+    def drain_recall_shadow(self) -> bool:
+        """Finish an active stdio shadow job at normal EOF after the responses."""
+        drain = self._drain_recall_shadow
+        return drain is None or drain()
+
     def record_recall_shadow(
         self,
         wiring: RecallWiring,
@@ -1396,7 +1402,21 @@ class Runtime:
         evaluation_done = threading.Event()
         logging_done = threading.Event()
         completed: tuple[float, list[str], dict[str, str]] | None = None
-        written_in_time = False
+        write_deadline: float | None = None
+        finish_lock = threading.Lock()
+        discarded = False
+
+        def may_append() -> bool:
+            expires = write_deadline
+            return expires is None or time.monotonic() < expires
+
+        def report_failure(code: str) -> None:
+            nonlocal discarded
+            with finish_lock:
+                if write_deadline is None:
+                    logging.getLogger(__name__).warning(code)
+                else:
+                    discarded = True
 
         def run_evaluation() -> None:
             nonlocal completed
@@ -1413,20 +1433,20 @@ class Runtime:
                 self._shadow_recall_job.release()
 
         def publish() -> None:
-            nonlocal written_in_time
+            worker_started = False
             try:
-                worker = threading.Thread(
-                    target=run_evaluation, name="memfw-recall-shadow-evaluate", daemon=True,
-                )
                 try:
+                    worker = threading.Thread(
+                        target=run_evaluation, name="memfw-recall-shadow-evaluate", daemon=True,
+                    )
                     worker.start()
+                    worker_started = True
                 except RuntimeError:
-                    self._shadow_recall_job.release()
-                    if not deferred:
-                        logging.getLogger(__name__).warning("shadow_worker_unavailable")
+                    report_failure("shadow_worker_unavailable")
                     return
                 evaluation_done.wait(max(0.0, deadline - time.monotonic()))
-                if deferred and time.monotonic() >= deadline:
+                if not may_append():
+                    report_failure("shadow_log_failed")
                     return
                 result = completed
                 if result is None or result[0] > deadline:
@@ -1437,31 +1457,45 @@ class Runtime:
                 written = self._write_recall_shadow(
                     wiring, repository, query, source, (*ids, *shadow_ids),
                     {**degraded, **shadow_degraded}, started, keep,
-                    deadline=deadline if deferred else None,
+                    may_append=may_append,
                 )
-                if deferred:
-                    written_in_time = written and time.monotonic() < deadline
+                if not written:
+                    report_failure("shadow_log_failed")
             finally:
+                if not deferred:
+                    self._drain_recall_shadow = None
                 logging_done.set()
+                if not worker_started:
+                    self._shadow_recall_job.release()
+
+        def drain() -> bool:
+            nonlocal write_deadline
+            with finish_lock:
+                write_deadline = min(deadline, time.monotonic() + min(timeout, 2.0))
+                remaining = max(0.0, write_deadline - time.monotonic())
+            return logging_done.wait(remaining) and not discarded
 
         def start() -> bool:
-            nonlocal deadline
-            if deferred:
-                deadline = time.monotonic() + min(timeout, 2.0)
             try:
                 threading.Thread(target=publish, name="memfw-recall-shadow", daemon=True).start()
             except RuntimeError:
-                self._shadow_recall_job.release()
                 if not deferred:
-                    logging.getLogger(__name__).warning("shadow_worker_unavailable")
+                    self._drain_recall_shadow = None
+                report_failure("shadow_worker_unavailable")
+                self._shadow_recall_job.release()
                 return False
-            if not deferred:
-                return True
-            return logging_done.wait(max(0.0, deadline - time.monotonic())) and written_in_time
+            return True
+
+        def start_and_drain() -> bool:
+            nonlocal deadline, write_deadline
+            deadline = time.monotonic() + min(timeout, 2.0)
+            write_deadline = deadline
+            return start() and drain()
 
         if deferred:
-            self._deferred_recall_shadow = start
+            self._deferred_recall_shadow = start_and_drain
         else:
+            self._drain_recall_shadow = drain
             start()
 
     def _write_recall_shadow(
@@ -1475,7 +1509,7 @@ class Runtime:
         started: float,
         keep: Callable[[MemoryDocument], bool] | None,
         *,
-        deadline: float | None = None,
+        may_append: Callable[[], bool] | None = None,
     ) -> bool:
         """Best-effort zero-body line with only clearance-admitted ids."""
 
@@ -1528,10 +1562,10 @@ class Runtime:
                 elapsed_ms=(time.monotonic() - started) * 1000.0,
                 degraded=degraded,
                 reason=reason,
-                deadline=deadline,
+                may_append=may_append,
             )
         except (OSError, RecallAdapterError, ValueError):
-            if deadline is None:
+            if may_append is None:
                 logging.getLogger(__name__).warning("shadow_log_failed")
             return False
         return True
