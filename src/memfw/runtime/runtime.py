@@ -269,6 +269,7 @@ class Runtime:
         fts_term_fallback: str | None = None,
         working_graph: bool | None = None,
         working_store: WorkingGraphStore | None = None,
+        working_clock: Callable[[], datetime] | None = None,
         optional_slot_specs: Mapping[str, OptionalSlotSpec] | None = None,
         slot_providers: Mapping[str, ContextSlotProvider] | None = None,
         writeback_generators: Mapping[str, WritebackGenerator] | None = None,
@@ -341,8 +342,11 @@ class Runtime:
         self._recall_wiring: RecallWiring | None = None
         #: The time a usage signal is stamped with (a seam for tests).
         self.usage_clock: Callable[[], datetime] = lambda: datetime.now(UTC)
-        #: The time a working graph write is stamped with (a seam for tests).
-        self.working_clock: Callable[[], datetime] = lambda: datetime.now(UTC)
+        #: The time a working graph write is stamped with (CLI passes
+        #: ``invocation.clock()`` via ``working_clock``; otherwise UTC wall clock).
+        self.working_clock: Callable[[], datetime] = (
+            working_clock if working_clock is not None else (lambda: datetime.now(UTC))
+        )
 
     def ensure_index(self, repository: Repository | None = None) -> None:
         """Rebuild the memory index when it is stale (see ``ensure_search_index``).
@@ -2237,6 +2241,7 @@ def build_runtime(
     fts_term_fallback: str | None = None,
     working_graph: bool | None = None,
     working_store: WorkingGraphStore | None = None,
+    working_clock: Callable[[], datetime] | None = None,
     optional_slot_specs: Mapping[str, OptionalSlotSpec] | None = None,
     slot_providers: Mapping[str, ContextSlotProvider] | None = None,
     writeback_generators: Mapping[str, WritebackGenerator] | None = None,
@@ -2274,6 +2279,7 @@ def build_runtime(
         fts_term_fallback=fts_term_fallback,
         working_graph=working_graph,
         working_store=working_store,
+        working_clock=working_clock,
         optional_slot_specs=optional_slot_specs,
         slot_providers=slot_providers,
         writeback_generators=writeback_generators,

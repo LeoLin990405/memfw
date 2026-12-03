@@ -11,6 +11,7 @@ from typing import Annotated, Any
 import typer
 
 from memfw.conversations.policy import OPERATOR
+from memfw.core import invocation
 from memfw.ports.working import WorkingRequestError, WorkingStoreError
 from memfw.runtime import build_runtime, resolve_settings
 
@@ -64,6 +65,7 @@ def _open_runtime(root: Path) -> Any:
         embedding_allow_remote=settings.embedding_allow_remote,
         fts_term_fallback=settings.fts_term_fallback,
         working_graph=settings.working_graph,
+        working_clock=invocation.clock(),
     )
 
 

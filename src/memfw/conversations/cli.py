@@ -16,6 +16,7 @@ from typing import Annotated, Any
 
 import typer
 
+from ..core import invocation
 from ..core.errors import MemfwError
 from .adapter import checked_location, store_path
 from .backends import PROMPT_VERSION, backend_status, expect_backend, gated_loader
@@ -267,7 +268,11 @@ def handoff(
             from memfw.runtime import build_runtime, resolve_settings
 
             settings = resolve_settings()
-            rt = build_runtime(root, working_graph=settings.working_graph)
+            rt = build_runtime(
+                root,
+                working_graph=settings.working_graph,
+                working_clock=invocation.clock(),
+            )
             if rt.working_enabled():
                 repo = rt.open_repository()
                 wg_store = rt.working_store(repo)
