@@ -1473,3 +1473,79 @@ def test_c2_replace_failure_restores_old_note_and_sidecar_and_after_ledger_dedup
     assert note_file.read_bytes() == raw_v2
     assert not (candidates_dir / SAMPLE_CID_1).exists()
     assert len(read_ledger(candidates_dir)) == 2
+
+
+def test_i7_prelock_refusals_preserve_empty_0755_candidates_dir_and_leave_no_lock(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """I7: refusals on existing 0755 candidates_dir leave mode untouched and create no lock."""
+
+    import stat as stat_mod
+
+    cdir = tmp_path / "candidates"
+    notes_root = tmp_path / "notes"
+    vault = tmp_path / "vault"
+    cdir.mkdir()
+    os.chmod(cdir, 0o755)
+    notes_root.mkdir()
+    vault.mkdir()
+
+    mode_before = stat_mod.S_IMODE(os.lstat(cdir).st_mode)
+    assert mode_before == 0o755
+    snap_before = _snapshot_tree(tmp_path)
+
+    # 1. approve missing cid
+    rc1 = main(
+        [
+            "approve",
+            SAMPLE_CID_1,
+            "--candidates-dir",
+            str(cdir),
+            "--notes-root",
+            str(notes_root),
+            "--vault",
+            str(vault),
+            "--dest",
+            "sub",
+        ]
+    )
+    cap1 = capsys.readouterr()
+    assert rc1 == 1 and cap1.err == "error: not_found\n"
+    assert stat_mod.S_IMODE(os.lstat(cdir).st_mode) == 0o755
+    assert _snapshot_tree(tmp_path) == snap_before
+
+    # 2. reject missing cid
+    rc2 = main(["reject", SAMPLE_CID_1, "--candidates-dir", str(cdir)])
+    cap2 = capsys.readouterr()
+    assert rc2 == 1 and cap2.err == "error: not_found\n"
+    assert stat_mod.S_IMODE(os.lstat(cdir).st_mode) == 0o755
+    assert _snapshot_tree(tmp_path) == snap_before
+
+    # 3. approve invalid id
+    rc3 = main(
+        [
+            "approve",
+            "_trash",
+            "--candidates-dir",
+            str(cdir),
+            "--notes-root",
+            str(notes_root),
+            "--vault",
+            str(vault),
+            "--dest",
+            "sub",
+        ]
+    )
+    cap3 = capsys.readouterr()
+    assert rc3 == 2 and cap3.err == "error: invalid_id\n"
+    assert stat_mod.S_IMODE(os.lstat(cdir).st_mode) == 0o755
+    assert _snapshot_tree(tmp_path) == snap_before
+
+    # 4. reject invalid id
+    rc4 = main(["reject", "../forged", "--candidates-dir", str(cdir)])
+    cap4 = capsys.readouterr()
+    assert rc4 == 2 and cap4.err == "error: invalid_id\n"
+    assert stat_mod.S_IMODE(os.lstat(cdir).st_mode) == 0o755
+    assert _snapshot_tree(tmp_path) == snap_before
+    assert not (cdir / LOCK_FILENAME).exists()

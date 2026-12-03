@@ -970,6 +970,33 @@ def test_add_dedup_pending_approved_and_force_supersedes(
     pending_dirs = [p for p in candidates.iterdir() if p.is_dir() and not p.name.startswith(".")]
     assert len(pending_dirs) == 1
 
+    # Second run WITH --force against pending candidate: STILL duplicate, NO server call,
+    # and existing pending candidate MUST remain byte-identical (I3).
+    orig_note_bytes = (candidates / out1["id"] / "note.md").read_bytes()
+    orig_json_bytes = (candidates / out1["id"] / "candidate.json").read_bytes()
+    cmd2f, log2f = _setup_fake_server(tmp_path, {"tools": {}}, name="srv2f.py")
+    rc2f = main(
+        [
+            "add",
+            str(source),
+            "--candidates-dir",
+            str(candidates),
+            "--force",
+            "--server-command",
+            *cmd2f,
+        ]
+    )
+    assert rc2f == 0
+    out2f = json.loads(capsys.readouterr().out)
+    assert out2f == {
+        "status": "duplicate",
+        "id": out1["id"],
+        "source_sha256": _sha256_of(source),
+    }
+    assert not log2f.exists()
+    assert (candidates / out1["id"] / "note.md").read_bytes() == orig_note_bytes
+    assert (candidates / out1["id"] / "candidate.json").read_bytes() == orig_json_bytes
+
     # Simulate approval: remove pending dir and append approved record to ledger.
     for child in (candidates / out1["id"]).iterdir():
         child.unlink()
@@ -983,6 +1010,18 @@ def test_add_dedup_pending_approved_and_force_supersedes(
             "path": "notes/dedup-sample.md",
             "note_sha256": "0" * 64,
             "at": "2026-01-01T00:00:00Z",
+        },
+    )
+    # Also append a later rejected record for the same source: without --force it MUST still
+    # be duplicate because an approved record exists in the ledger (Q-DR4).
+    append_ledger(
+        candidates,
+        {
+            "event": "rejected",
+            "id": out1["id"],
+            "source_sha256": _sha256_of(source),
+            "trash_dir": "_trash/dummy",
+            "at": "2026-01-02T00:00:00Z",
         },
     )
 
@@ -1007,7 +1046,8 @@ def test_add_dedup_pending_approved_and_force_supersedes(
     }
     assert not log3.exists()
 
-    # Fourth run WITH --force: runs OCR and writes supersedes into frontmatter + candidate.json.
+    # Fourth run WITH --force: runs OCR, writes supersedes ONLY into candidate.json (I3),
+    # and keeps note.md frontmatter strictly at the 9 canonical keys.
     body_v2 = _long_text(350) + " updated"
     cmd4, log4 = _setup_fake_server(
         tmp_path,
@@ -1029,9 +1069,9 @@ def test_add_dedup_pending_approved_and_force_supersedes(
             str(source),
             "--candidates-dir",
             str(candidates),
+            "--force",
             "--server-command",
             *cmd4,
-            "--force",
         ]
     )
     assert rc4 == 0
@@ -1040,8 +1080,8 @@ def test_add_dedup_pending_approved_and_force_supersedes(
     assert _tool_names(log4) == ["pdf_info", "pdf_text"]
 
     fm4, parsed_body4 = parse_frontmatter((candidates / out4["id"] / "note.md").read_bytes())
-    assert list(fm4.keys()) == [*EXACT_FRONTMATTER_KEYS, "supersedes"]
-    assert fm4["supersedes"] == "notes/dedup-sample.md"
+    assert list(fm4.keys()) == EXACT_FRONTMATTER_KEYS
+    assert "supersedes" not in fm4
     assert parsed_body4 == body_v2
     _assert_no_rooted_paths_in_mapping(fm4)
 

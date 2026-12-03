@@ -629,9 +629,11 @@ def _stage_and_install_candidate(
     candidate_id: str,
     note_bytes: bytes,
     candidate_json_bytes: bytes,
-    force: bool,
 ) -> None:
-    """Atomically stage and install ``<candidates_dir>/<candidate_id>``."""
+    """Atomically stage and install ``<candidates_dir>/<candidate_id>``.
+
+    Never deletes or overwrites an existing pending candidate directory.
+    """
 
     stage_dir = candidates_dir / f".tmp-{candidate_id}-{secrets.token_hex(6)}"
     target_dir = candidates_dir / candidate_id
@@ -651,25 +653,11 @@ def _stage_and_install_candidate(
         except FileNotFoundError:
             target_exists = False
 
-        if not target_exists:
-            os.rename(stage_dir, target_dir)
-            staged = False
-        else:
-            if not force:
-                raise OcrIngestError(INVALID_CANDIDATE, exit_code=2)
-            old_dir = candidates_dir / f".old-{candidate_id}-{secrets.token_hex(6)}"
-            os.rename(target_dir, old_dir)
-            try:
-                os.rename(stage_dir, target_dir)
-                staged = False
-            except BaseException:
-                try:
-                    os.rename(old_dir, target_dir)
-                except OSError:
-                    pass
-                raise
-            shutil.rmtree(old_dir, ignore_errors=True)
+        if target_exists:
+            raise OcrIngestError(INVALID_CANDIDATE, exit_code=1)
 
+        os.rename(stage_dir, target_dir)
+        staged = False
         _fsync_dir(candidates_dir)
     except OcrIngestError:
         if staged:
@@ -720,7 +708,7 @@ def run_cli(ns: argparse.Namespace) -> int:
         pending_exists = _has_pending_candidate(cfg.candidates_dir, source_sha256, candidate_id)
         records = read_ledger(cfg.candidates_dir)
         approved_record = latest_approved_for_source(records, source_sha256)
-        if (pending_exists or approved_record is not None) and not force:
+        if pending_exists or (approved_record is not None and not force):
             print(
                 json.dumps(
                     {
@@ -742,7 +730,7 @@ def run_cli(ns: argparse.Namespace) -> int:
         pending_exists = _has_pending_candidate(cfg.candidates_dir, source_sha256, candidate_id)
         records = read_ledger(cfg.candidates_dir)
         approved_record = latest_approved_for_source(records, source_sha256)
-        if (pending_exists or approved_record is not None) and not force:
+        if pending_exists or (approved_record is not None and not force):
             print(
                 json.dumps(
                     {
@@ -769,8 +757,6 @@ def run_cli(ns: argparse.Namespace) -> int:
             "privacy": canonical_privacy,
             "ingest": _INGEST_VERSION,
         }
-        if supersedes is not None:
-            frontmatter["supersedes"] = supersedes
 
         _assert_no_rooted_metadata(frontmatter)
 
@@ -785,6 +771,8 @@ def run_cli(ns: argparse.Namespace) -> int:
         note_bytes = f"---\n{fm_yaml}---\n{body}".encode()
 
         candidate_meta: dict[str, Any] = {"id": candidate_id, **frontmatter}
+        if supersedes is not None:
+            candidate_meta["supersedes"] = supersedes
         _assert_no_rooted_metadata(candidate_meta)
         candidate_json_bytes = (
             json.dumps(candidate_meta, ensure_ascii=False, indent=2) + "\n"
@@ -795,7 +783,6 @@ def run_cli(ns: argparse.Namespace) -> int:
             candidate_id=candidate_id,
             note_bytes=note_bytes,
             candidate_json_bytes=candidate_json_bytes,
-            force=force,
         )
 
     print(
