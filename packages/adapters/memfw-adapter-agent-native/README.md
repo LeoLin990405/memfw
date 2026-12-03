@@ -5,6 +5,12 @@ to use `memfw hook capabilities` and `memfw hook print-config`. The adapter
 validates capability declarations and prints configuration examples. It never
 reads or changes an agent's settings.
 
+To build the optional wheel from a source checkout, run
+
+```sh
+uv build --wheel ./packages/adapters/memfw-adapter-agent-native
+```
+
 ```sh
 memfw hook capabilities --json
 memfw hook print-config --agent claude-code --root '/path/to/vault' --example merge
