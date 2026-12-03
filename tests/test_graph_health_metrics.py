@@ -256,9 +256,7 @@ def test_single_isolated_node() -> None:
     assert metrics["edges"] == 0
     assert metrics["isolated"] == {"count": 1, "ratio": 1.0}
     assert metrics["components"] == {"count": 1, "largest": 1, "largest_ratio": 1.0}
-    assert metrics["type_coverage"] == [
-        {"type": NONE_TYPE, "nodes": 1, "with_edges": 0, "ratio": 0.0}
-    ]
+    assert metrics["type_coverage"] == [{"type": "  ", "nodes": 1, "with_edges": 0, "ratio": 0.0}]
     assert compute_observational([0]) == {
         "note": OBSERVATIONAL_NOTE,
         "degree_entropy_I": 0.0,
@@ -266,19 +264,36 @@ def test_single_isolated_node() -> None:
     }
 
 
-def test_type_coverage_normalization_and_sorting() -> None:
+def test_type_coverage_preserves_stored_strings_and_sorts() -> None:
     nodes = [
-        MemoryNode(id="m-1", memory_type="  decision "),
+        MemoryNode(id="m-1", memory_type=" lesson "),
         MemoryNode(id="m-2", memory_type=""),
-        MemoryNode(id="m-3", memory_type="   "),
-        MemoryNode(id="m-4", memory_type=None),
-        MemoryNode(id="m-5", memory_type="alpha"),
+        MemoryNode(id="m-3", memory_type="  "),
+        MemoryNode(id="m-4"),
+        MemoryNode(id="m-5", memory_type="lesson"),
+        MemoryNode(id="m-6", memory_type="lesson"),
     ]
-    coverage = compute_type_coverage(nodes, {"m-1": 2, "m-2": 1, "m-5": 0})
+    coverage = compute_type_coverage(nodes, {"m-1": 2, "m-2": 1, "m-5": 1})
     assert coverage == [
-        {"type": NONE_TYPE, "nodes": 3, "with_edges": 1, "ratio": 0.333333},
-        {"type": "alpha", "nodes": 1, "with_edges": 0, "ratio": 0.0},
-        {"type": "decision", "nodes": 1, "with_edges": 1, "ratio": 1.0},
+        {"type": "", "nodes": 1, "with_edges": 1, "ratio": 1.0},
+        {"type": "  ", "nodes": 1, "with_edges": 0, "ratio": 0.0},
+        {"type": " lesson ", "nodes": 1, "with_edges": 1, "ratio": 1.0},
+        {"type": NONE_TYPE, "nodes": 1, "with_edges": 0, "ratio": 0.0},
+        {"type": "lesson", "nodes": 2, "with_edges": 1, "ratio": 0.5},
+    ]
+
+
+def test_type_coverage_keeps_explicit_null_and_literal_none_separate() -> None:
+    nodes = [
+        MemoryNode(id="m-literal", memory_type="(none)"),
+        MemoryNode(id="m-null", explicit_null_type=True),
+        MemoryNode(id="m-missing"),
+    ]
+    coverage = compute_type_coverage(nodes, {"m-literal": 1, "m-null": 1})
+    assert coverage == [
+        {"type": None, "nodes": 1, "with_edges": 1, "ratio": 1.0},
+        {"type": NONE_TYPE, "nodes": 1, "with_edges": 0, "ratio": 0.0},
+        {"type": "(none)", "nodes": 1, "with_edges": 1, "ratio": 1.0},
     ]
 
 

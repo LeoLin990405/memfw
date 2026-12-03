@@ -871,3 +871,38 @@ def test_unrelated_malformed_env_var_does_not_crash_graph_health(tmp_path: Path)
     assert res.exit_code == 0, res.stderr
     payload = json.loads(res.stdout)
     assert payload["graphs"]["merged"]["nodes"] == 6
+
+
+def test_type_coverage_reads_exact_stored_frontmatter(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    vault = tmp_path / "vault"
+    repo = _build_known_answer_vault(vault)
+    # Newly written defaults omit the type key. Model existing files which
+    # explicitly stored YAML null or an empty string.
+    for memory_id, type_line in (("m-c", "type: null\n"), ("m-f", "type: ''\n")):
+        path = repo.memories_dir / f"{memory_id}.md"
+        markdown = path.read_text(encoding="utf-8")
+        assert "\ntype:" not in markdown
+        path.write_text(markdown.replace("---\n", f"---\n{type_line}", 1), encoding="utf-8")
+    path = repo.memories_dir / "m-b.md"
+    markdown = path.read_text(encoding="utf-8")
+    assert "\ntype: lesson\n" in markdown
+    padded = markdown.replace("\ntype: lesson\n", "\ntype: ' lesson '\n", 1)
+    path.write_text(padded, encoding="utf-8")
+
+    rebuilt = _invoke(["graph", "rebuild", "--root", str(vault)], home=home)
+    assert rebuilt.exit_code == 0, rebuilt.output
+    missing_related = tmp_path / "absent.sqlite"
+    result = _invoke(
+        ["graph", "health", "--json", "--root", str(vault), "--related-db", str(missing_related)],
+        home=home,
+    )
+    assert result.exit_code == 0, result.output
+    assert result.stderr == ""
+    assert json.loads(result.stdout)["graphs"]["merged"]["type_coverage"] == [
+        {"type": None, "nodes": 1, "with_edges": 1, "ratio": 1.0},
+        {"type": "", "nodes": 1, "with_edges": 0, "ratio": 0.0},
+        {"type": " lesson ", "nodes": 1, "with_edges": 1, "ratio": 1.0},
+        {"type": "(none)", "nodes": 2, "with_edges": 2, "ratio": 1.0},
+        {"type": "lesson", "nodes": 1, "with_edges": 1, "ratio": 1.0},
+    ]

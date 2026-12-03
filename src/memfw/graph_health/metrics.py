@@ -40,6 +40,7 @@ class MemoryNode:
 
     id: str
     memory_type: str | None = None
+    explicit_null_type: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -157,13 +158,6 @@ def connected_components(
     }
 
 
-def _normalize_type(memory_type: str | None) -> str:
-    if memory_type is None:
-        return NONE_TYPE
-    stripped = memory_type.strip()
-    return stripped if stripped else NONE_TYPE
-
-
 def compute_type_coverage(
     nodes: Sequence[MemoryNode],
     degree_by_id: Mapping[str, int],
@@ -173,27 +167,29 @@ def compute_type_coverage(
         return []
 
     seen: set[str] = set()
-    totals: dict[str, int] = {}
-    with_edges: dict[str, int] = {}
+    totals: dict[tuple[str | None, bool], int] = {}
+    with_edges: dict[tuple[str | None, bool], int] = {}
     for node in nodes:
         if node.id in seen:
             continue
         seen.add(node.id)
-        mem_type = _normalize_type(node.memory_type)
-        totals[mem_type] = totals.get(mem_type, 0) + 1
+        missing = node.memory_type is None and not node.explicit_null_type
+        # A literal "(none)" has the same output label as the missing bucket.
+        bucket = (NONE_TYPE if missing else node.memory_type, missing)
+        totals[bucket] = totals.get(bucket, 0) + 1
+        with_edges.setdefault(bucket, 0)
         if degree_by_id.get(node.id, 0) >= 1:
-            with_edges[mem_type] = with_edges.get(mem_type, 0) + 1
-        elif mem_type not in with_edges:
-            with_edges[mem_type] = 0
+            with_edges[bucket] += 1
 
+    # Sort JSON null first and use missing-before-literal to break equal labels.
     return [
         {
-            "type": mem_type,
-            "nodes": totals[mem_type],
-            "with_edges": with_edges[mem_type],
-            "ratio": round(with_edges[mem_type] / totals[mem_type], 6),
+            "type": bucket[0],
+            "nodes": totals[bucket],
+            "with_edges": with_edges[bucket],
+            "ratio": round(with_edges[bucket] / totals[bucket], 6),
         }
-        for mem_type in sorted(totals)
+        for bucket in sorted(totals, key=lambda key: (key[0] is not None, key[0] or "", not key[1]))
     ]
 
 

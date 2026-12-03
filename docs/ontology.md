@@ -385,7 +385,7 @@ tasks are excluded, as are out-of-scope memories and any edges touching them):
 | `in_degree`, `out_degree` | Each has `{"p50", "p90", "p99", "max", "histogram"}`. Quantiles use the **nearest-rank** method: sort the `N` values ascending and take index `ceil(q * N)` (1-based; `null` when `N == 0`). `histogram` always emits all 8 fixed bins (`0`, `1`, `2`, `3-4`, `5-8`, `9-16`, `17-32`, `33+`), with `0` counts included. |
 | `top_in_degree` | List of `{"id", "in_degree"}` restricted to nodes with `in_degree >= 1`, sorted by `(-in_degree, id)`, truncated to `--top` (default 10, range 1–100). |
 | `components` | `{"count", "largest", "largest_ratio"}` computed as undirected weakly connected components; each isolated node is a 1-node component. `largest_ratio` is rounded to 6 decimal places (`count = 0`, `largest = 0`, `largest_ratio = null` when `N == 0`). |
-| `type_coverage` | List of `{"type", "nodes", "with_edges", "ratio"}` sorted ascending by `type`. Memories with missing or blank `type` are grouped under `"(none)"`. `with_edges` counts nodes with total degree `in + out >= 1`; `ratio` is rounded to 6 decimal places. |
+| `type_coverage` | List of `{"type", "nodes", "with_edges", "ratio"}` grouped by the stored `type` value, including empty strings and whitespace. An explicit `null` sorts first, followed by strings in ascending order. A missing field uses `"(none)"` and sorts before a literal `"(none)"` group with the same label. `with_edges` counts nodes with total degree `in + out >= 1`. The ratio is rounded to 6 decimal places. |
 
 ### Observational metrics
 

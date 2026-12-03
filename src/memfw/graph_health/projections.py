@@ -79,7 +79,11 @@ def load_scoped_memory_nodes(
     all_docs = repository.list()
     legacy_default = repository.legacy_privacy_default()
     scoped = [
-        MemoryNode(id=doc.id, memory_type=doc.type)
+        MemoryNode(
+            id=doc.id,
+            memory_type=doc.type,
+            explicit_null_type=doc.type is None and "type" in doc.model_fields_set,
+        )
         for doc in all_docs
         if not doc.is_stub
         and doc.tenant == tenant
