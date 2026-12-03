@@ -15,6 +15,51 @@ projections out of the vault; see the 0.4.0
 [Compatibility / upgrade notes](#compatibility--upgrade-notes) and, for
 `0.1.x` → `0.2.0`, [Compatibility and upgrade](#compatibility-and-upgrade).
 
+## [Unreleased]
+
+### Added
+
+- `add-notebook-catalog-source`: optional, off-by-default external adapter
+  package `memfw-adapter-notebook-catalog` providing:
+  - `memfw-notebook-sync`: read-only MCP stdio catalog sync restricted to the
+    `list_notebooks` / `list_sources` allowlist (no `get_notebook`,
+    `get_source`, or write tools), pre-spawn single-writer lock (exit `75` on
+    contention), `0700`/`0600` atomic snapshots, 60-second sliding-window rate
+    limiting with jittered exponential backoff, `--status --json`, `--json`
+    error output (`{"ok": false, "reason": "<code>"}`), zero log files, and a
+    1-line server stderr summary (`server_stderr: bytes=<N> exit_code=<rc>`).
+  - `notebooks` external recall source via `vault.yaml`
+    `runtime.recall.adapters` (fixed source name, exact 3-value fail-closed
+    `privacy`, `timeout_s`, freshness thresholds `stale_after_hours` /
+    `max_age_hours`, optional `{id}` `link_template`, and shared
+    `MEMFW_TESTING=1`-gated testing clock).
+  - Core Change (a): generic pointer-row support in recall (`source`, `title`,
+    `matched_sources`, `synced_at`, `stale`, `score`, `okf.privacy`, optional
+    `url`; zero body fields; bypasses the ref path and is not counted in
+    `output_meta.withheld`).
+
+### Changed
+
+- Core Change (b): per-adapter failure isolation (`load_adapters_isolated`) in
+  `runtime.recall.adapters`. When any external adapter fails at load time or
+  runtime, only that source is recorded in `degraded` and
+  `retrieval_health.reasons`.
+
+### Upgrade Notes
+
+- **Core Change (b) — external adapter load-failure isolation**: For vaults
+  that configure another external adapter in `runtime.recall.adapters` whose
+  load fails, previously a single broken external adapter degraded `memory` as
+  a whole (returning `0` memory rows and listing `memory` in `degraded`). Now
+  only the failed adapter is recorded in `degraded` (under its `SPEC.name` when
+  importable, or `adapter_<index>` — e.g. `adapter_0` — when the module cannot
+  be imported, never echoing config values), while `memory` and all other
+  healthy adapters return normally with no unhandled exceptions. Vaults without
+  `runtime.recall.adapters` are unaffected and remain byte-for-byte identical
+  to `release/0.8.1`. See
+  `packages/adapters/memfw-adapter-notebook-catalog/README.md` for the full
+  `notebooks` degraded-code table.
+
 ## [0.8.1] — 2026-12-03
 
 ### Fixed

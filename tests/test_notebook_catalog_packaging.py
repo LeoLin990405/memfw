@@ -101,6 +101,49 @@ def test_readme_documents_config_sync_launchd_and_readonly_relay() -> None:
     assert "只读" in text
 
 
+def test_readme_documents_degraded_codes_upgrade_note_and_readonly_allowlist() -> None:
+    readme = ADAPTER / "README.md"
+    assert readme.is_file(), f"missing {readme}"
+    text = readme.read_text(encoding="utf-8")
+
+    # Degraded code table (D9)
+    assert "adapter_<index>" in text
+    assert "adapter_0" in text
+    assert "index_stale" in text
+    assert "source_timeout:notebooks" in text
+    assert "source_error:notebooks" in text
+    assert "source_unavailable:notebooks" in text
+
+    # Upgrade note for Core Change (b) (D9)
+    assert "升级说明" in text
+    assert "Core Change" in text or "核心改动 (b)" in text
+    assert "degraded" in text
+    assert "memory" in text
+
+    # Strict read-only allowlist & timeout_s config
+    assert "list_notebooks" in text
+    assert "list_sources" in text
+    assert "timeout_s" in text
+
+
+def test_changelog_documents_core_change_b_upgrade_note() -> None:
+    changelog = ROOT / "CHANGELOG.md"
+    assert changelog.is_file(), f"missing {changelog}"
+    text = changelog.read_text(encoding="utf-8")
+
+    unreleased_marker = "## [Unreleased]"
+    assert unreleased_marker in text
+    start = text.index(unreleased_marker)
+    next_heading = text.find("\n## [", start + len(unreleased_marker))
+    unreleased_section = text[start:] if next_heading == -1 else text[start:next_heading]
+
+    assert "add-notebook-catalog-source" in unreleased_section
+    assert "runtime.recall.adapters" in unreleased_section
+    assert "degraded" in unreleased_section
+    assert "memory" in unreleased_section
+    assert "adapter_<index>" in unreleased_section
+
+
 def test_adapter_src_ast_import_isolation() -> None:
     py_files = sorted(ADAPTER_SRC.rglob("*.py"))
     assert py_files, f"expected .py files under {ADAPTER_SRC}"
