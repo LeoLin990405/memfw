@@ -1566,31 +1566,32 @@ def test_m1_cli_no_working_validates_session_ref_when_enabled(
     assert "working_graph" not in json.loads(closed.stdout)
 
 
-def test_m2_conversation_turn_ref_accepts_any_non_negative_ascii_int(tmp_path: Path) -> None:
-    """M2: conversation:<app>/<sess>#t<n> accepts #t0, #t01, #t007, and large non-negative ints."""
-    from memfw.ports.refs import parse_conversation_turn_ref
+def test_m2_conversation_turn_ref_canonical_decimal_matches_offset_and_turn(
+    tmp_path: Path,
+) -> None:
+    """M2 (landed spec r19): #t<n> accepts canonical decimal (#t0, #t7), rejects #t01."""
+    from memfw.ports.refs import is_valid_evidence_ref, parse_conversation_turn_ref
 
     assert parse_conversation_turn_ref("conversation:appx/sess-1#t0") == ("appx", "sess-1", 0)
-    assert parse_conversation_turn_ref("conversation:appx/sess-1#t01") == ("appx", "sess-1", 1)
-    assert parse_conversation_turn_ref("conversation:appx/sess-1#t007") == ("appx", "sess-1", 7)
-    big = "12345678901234567890"
-    assert parse_conversation_turn_ref(f"conversation:appx/sess-1#t{big}") == (
-        "appx",
-        "sess-1",
-        int(big),
-    )
+    assert parse_conversation_turn_ref("conversation:appx/sess-1#t7") == ("appx", "sess-1", 7)
+    assert is_valid_evidence_ref("appx:sess-1@0", allow_working_graph=False) is True
+    assert is_valid_evidence_ref("appx:sess-1@01", allow_working_graph=False) is False
+    assert is_valid_evidence_ref("conv:appx:sess-1#turn1", allow_working_graph=False) is True
+    assert is_valid_evidence_ref("conv:appx:sess-1#turn01", allow_working_graph=False) is False
 
     for bad in (
+        "conversation:appx/sess-1#t01",
+        "conversation:appx/sess-1#t007",
         "conversation:appx/sess-1#t",
         "conversation:appx/sess-1#t-1",
         "conversation:appx/sess-1#t+1",
         "conversation:appx/sess-1#t1.5",
         "conversation:appx/sess-1#t²",
-        "conversation:appx/sess-1#t" + ("9" * 500),
+        "conversation:appx/sess-1#t" + ("9" * 19),
     ):
         assert parse_conversation_turn_ref(bad) is None, bad
 
-    # Verify round-trip verbatim storage in working store.
+    # Verify #t0 accepted verbatim and #t01 rejected with invalid_source (no node created).
     _home, _vault, store = _make_store(tmp_path)
     res = store.update(
         app="appx",
@@ -1598,13 +1599,24 @@ def test_m2_conversation_turn_ref_accepts_any_non_negative_ascii_int(tmp_path: P
         ops=[
             {
                 "op": "add",
-                "id": "f1",
+                "id": "f0",
                 "type": "finding",
-                "text": "from turn 01",
+                "text": "from turn 0",
+                "source": ["conversation:appx/sess-1#t0"],
+            },
+            {
+                "op": "add",
+                "id": "f01",
+                "type": "finding",
+                "text": "leading zero rejected",
                 "source": ["conversation:appx/sess-1#t01"],
-            }
+            },
         ],
     )
-    assert res["results"] == [{"index": 0, "ok": True}]
+    assert res["results"] == [
+        {"index": 0, "ok": True},
+        {"index": 1, "ok": False, "error": "invalid_source"},
+    ]
     nodes = store.read(app="appx", session_ref="s1")["nodes"]
-    assert nodes[0]["source"] == ["conversation:appx/sess-1#t01"]
+    assert [n["id"] for n in nodes] == ["f0"]
+    assert nodes[0]["source"] == ["conversation:appx/sess-1#t0"]

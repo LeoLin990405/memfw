@@ -69,7 +69,7 @@ def test_parse_conversation_turn_ref_and_wg_ref() -> None:
     assert parse_conversation_turn_ref("conversation:appx/sess-9#t7") == ("appx", "sess-9", 7)
     assert parse_conversation_turn_ref("conversation:appx/sess-9#t0") == ("appx", "sess-9", 0)
     assert parse_conversation_turn_ref("conversation:appx/sess-9") == ("appx", "sess-9", None)
-    assert parse_conversation_turn_ref("conversation:appx/sess-9#t07") == ("appx", "sess-9", 7)
+    assert parse_conversation_turn_ref("conversation:appx/sess-9#t07") is None
     assert parse_conversation_turn_ref("conversation:appx/sess-9#7") is None
     assert parse_conversation_turn_ref("conversation:appx/sess-9#t-1") is None
     assert parse_conversation_turn_ref("conversation:APPX/sess-9#t1") is None
