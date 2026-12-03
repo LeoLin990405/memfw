@@ -16,8 +16,9 @@ duplicate-key, malformed, deleted, or invalid-privacy document fails closed.
 from __future__ import annotations
 
 import os
+import re
 import stat
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -25,8 +26,11 @@ from typing import TYPE_CHECKING, Any, Final, Literal
 
 import yaml
 
+from memfw.context.writeback import to_evidence_ref
 from memfw.core.models import fold_temporal_aliases
 from memfw.ports.privacy import admits, effective_level, sensitivity_key_levels
+from memfw.ports.refs import parse_memory_ref
+from memfw.ports.types import PATH_REF_RE
 from memfw.ports.usage import MEMORY_ID_RULE
 from memfw.searchable import is_change_event
 
@@ -35,6 +39,16 @@ if TYPE_CHECKING:
     from memfw.recall.policy import MemoryMeta
 
 _MAX_FRONTMATTER_BYTES: Final[int] = 65_536
+_TASK_REF_RE: Final[re.Pattern[str]] = re.compile(r"^task:[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$")
+_TEXT_TASK_MENTION_RE: Final[re.Pattern[str]] = re.compile(
+    r"(?<![A-Za-z0-9_.-])(task:[A-Za-z0-9][A-Za-z0-9_.:-]{0,127})(?![A-Za-z0-9_.:-])"
+)
+_TEXT_MEM_PREFIX_RE: Final[re.Pattern[str]] = re.compile(
+    r"(?<![A-Za-z0-9_.-])mem:([A-Za-z0-9][A-Za-z0-9_-]{0,127})(?![A-Za-z0-9_-])"
+)
+_TEXT_TOKEN_RE: Final[re.Pattern[str]] = re.compile(
+    r"(?<![A-Za-z0-9_-])([A-Za-z0-9][A-Za-z0-9_-]{0,127})(?![A-Za-z0-9_-])"
+)
 _VALID_STATUSES: Final[frozenset[str]] = frozenset({"confirmed", "unconfirmed", "disputed"})
 _ALLOWED_AUTH_KEYS: Final[frozenset[str]] = frozenset(
     {
@@ -555,10 +569,184 @@ def is_memory_auth_visible(
     return True
 
 
+def classify_context_item_id(
+    item_id: Any,
+) -> tuple[Literal["mem", "task", "external", "invalid"], str]:
+    """Classify an item/evidence id into ``mem``, ``task``, ``external``, or ``invalid``."""
+
+    if type(item_id) is not str:
+        return ("invalid", "")
+    text = item_id.strip()
+    if not text or text != item_id:
+        return ("invalid", "")
+    if text.startswith("mem:"):
+        parsed = parse_memory_ref(text)
+        if parsed is None:
+            return ("invalid", text)
+        return ("mem", parsed[0])
+    if MEMORY_ID_RULE.fullmatch(text):
+        return ("mem", text)
+    if text.startswith("task:"):
+        if _TASK_REF_RE.fullmatch(text):
+            return ("task", text)
+        return ("invalid", text)
+    if (
+        PATH_REF_RE.fullmatch(text)
+        or to_evidence_ref(text) is not None
+        or (":" in text and not any(ch.isspace() for ch in text))
+    ):
+        return ("external", text)
+    return ("invalid", text)
+
+
+def _text_mentions_invisible(
+    field_value: Any,
+    *,
+    memories_dir: Path,
+    memory_visible: Callable[[str], bool],
+    task_visible: Callable[[str], bool],
+    invisible_mem_ids: set[str],
+    invisible_task_ids: set[str],
+) -> bool:
+    """Return True if ``field_value`` mentions any memory or task id invisible to the caller."""
+
+    if not isinstance(field_value, str) or not field_value:
+        return False
+    for match in _TEXT_TASK_MENTION_RE.finditer(field_value):
+        task_id = match.group(1)
+        if task_id in invisible_task_ids or not task_visible(task_id):
+            invisible_task_ids.add(task_id)
+            return True
+    for match in _TEXT_MEM_PREFIX_RE.finditer(field_value):
+        bare = match.group(1)
+        if bare in invisible_mem_ids or not memory_visible(bare):
+            invisible_mem_ids.add(bare)
+            return True
+    for match in _TEXT_TOKEN_RE.finditer(field_value):
+        tok = match.group(1)
+        if tok in invisible_mem_ids:
+            return True
+        if MEMORY_ID_RULE.fullmatch(tok):
+            try:
+                exists = os.path.lexists(memories_dir / f"{tok}.md")
+            except OSError:
+                exists = False
+            if exists and not memory_visible(tok):
+                invisible_mem_ids.add(tok)
+                return True
+    return False
+
+
+def verify_writeback_outer(
+    writeback: dict[str, Any],
+    *,
+    vault_root: Path,
+    memory_visible: Callable[[str], bool],
+    task_visible: Callable[[str], bool],
+    invisible_mem_ids: set[str],
+    invisible_task_ids: set[str],
+    max_cited_ids: int,
+) -> dict[str, Any]:
+    """Outer-layer live visibility verification across ALL closing writeback generators.
+
+    - Re-verifies ``cited_ids`` (``mem:`` via auth_meta, ``task:`` via task.privacy,
+      other external refs preserved untouched).
+    - Re-verifies every suggestion's ``evidence`` (strips invisible ``mem:`` and all
+      ``task:`` refs; keeps external refs untouched; keeps the suggestion even if its
+      ``evidence`` becomes empty).
+    - Inspects every suggestion's ``text`` and ``hint``: if either mentions any
+      invisible ``mem:`` or ``task:`` id, drops the ENTIRE suggestion without text
+      replacement.
+    """
+
+    memories_dir = vault_root / "memories"
+
+    raw_cited = writeback.get("cited_ids")
+    filtered_cited: list[str] = []
+    seen_cited: set[str] = set()
+    if isinstance(raw_cited, Sequence) and not isinstance(raw_cited, (str, bytes)):
+        for item in raw_cited:
+            if len(filtered_cited) >= max_cited_ids:
+                break
+            if type(item) is not str or item in seen_cited:
+                continue
+            kind, target = classify_context_item_id(item)
+            if kind == "mem":
+                if memory_visible(target):
+                    seen_cited.add(item)
+                    filtered_cited.append(item)
+                else:
+                    invisible_mem_ids.add(target)
+            elif kind == "task":
+                if task_visible(target):
+                    seen_cited.add(item)
+                    filtered_cited.append(item)
+                else:
+                    invisible_task_ids.add(target)
+            elif kind == "external":
+                seen_cited.add(item)
+                filtered_cited.append(item)
+
+    raw_suggestions = writeback.get("suggestions")
+    filtered_suggestions: list[dict[str, Any]] = []
+    if isinstance(raw_suggestions, Sequence) and not isinstance(raw_suggestions, (str, bytes)):
+        for raw_entry in raw_suggestions:
+            if not isinstance(raw_entry, dict):
+                continue
+            entry = dict(raw_entry)
+            raw_evidence = entry.get("evidence")
+            filtered_ev: list[str] = []
+            seen_ev: set[str] = set()
+            if isinstance(raw_evidence, Sequence) and not isinstance(raw_evidence, (str, bytes)):
+                for ev in raw_evidence:
+                    if type(ev) is not str or ev in seen_ev:
+                        continue
+                    kind, target = classify_context_item_id(ev)
+                    if kind == "mem":
+                        if memory_visible(target):
+                            seen_ev.add(ev)
+                            filtered_ev.append(ev)
+                        else:
+                            invisible_mem_ids.add(target)
+                    elif kind == "task":
+                        if not task_visible(target):
+                            invisible_task_ids.add(target)
+                        # task: items never enter evidence (free rule / spec.md:385).
+                    elif kind == "external":
+                        seen_ev.add(ev)
+                        filtered_ev.append(ev)
+            entry["evidence"] = filtered_ev
+
+            if _text_mentions_invisible(
+                entry.get("text"),
+                memories_dir=memories_dir,
+                memory_visible=memory_visible,
+                task_visible=task_visible,
+                invisible_mem_ids=invisible_mem_ids,
+                invisible_task_ids=invisible_task_ids,
+            ) or _text_mentions_invisible(
+                entry.get("hint"),
+                memories_dir=memories_dir,
+                memory_visible=memory_visible,
+                task_visible=task_visible,
+                invisible_mem_ids=invisible_mem_ids,
+                invisible_task_ids=invisible_task_ids,
+            ):
+                continue
+            filtered_suggestions.append(entry)
+
+    out = dict(writeback)
+    out["cited_ids"] = filtered_cited
+    out["suggestions"] = filtered_suggestions
+    return out
+
+
 __all__ = [
     "MemoryAuthMeta",
     "auth_meta_to_memory_meta",
+    "classify_context_item_id",
     "is_memory_auth_visible",
     "read_memory_auth_meta",
     "read_vault_memory_auth_meta",
+    "verify_writeback_outer",
 ]

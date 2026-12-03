@@ -486,7 +486,8 @@ def test_c2_closing_reverify_tenant_source_policy_and_legacy_rows(tmp_path: Path
         app="alpha",
         now=NOW + timedelta(seconds=40),
     )
-    assert closing_legacy_a["writeback"]["cited_ids"] == ["m-ax"]
+    # Round 21: m-apriv/task:t-1/sess-handoff-1 dropped; external kh:note/1 preserved as-is.
+    assert closing_legacy_a["writeback"]["cited_ids"] == ["m-ax", "kh:note/1"]
 
     closing_legacy_b = rt_b.memory_context(
         v=2,
@@ -495,7 +496,7 @@ def test_c2_closing_reverify_tenant_source_policy_and_legacy_rows(tmp_path: Path
         app="alpha",
         now=NOW + timedelta(seconds=45),
     )
-    assert closing_legacy_b["writeback"]["cited_ids"] == []
+    assert closing_legacy_b["writeback"]["cited_ids"] == ["kh:note/1"]
 
     with sqlite3.connect(store) as conn:
         before_used_items = conn.execute("SELECT COUNT(*) FROM used_items").fetchone()[0]
@@ -504,7 +505,7 @@ def test_c2_closing_reverify_tenant_source_policy_and_legacy_rows(tmp_path: Path
         after_used_items = conn.execute("SELECT COUNT(*) FROM used_items").fetchone()[0]
     assert after_used_items == before_used_items
 
-    # Even if an external ref or task id was stored with matching scope_hash, closing drops it.
+    # With matching scope_hash, private memory & unconfigured task stay dropped; kh:note/1 stays.
     with sqlite3.connect(store) as conn:
         conn.execute(
             "UPDATE context_assemblies SET scope_hash = ? WHERE session_ref = 'sess-legacy'",
@@ -519,7 +520,7 @@ def test_c2_closing_reverify_tenant_source_policy_and_legacy_rows(tmp_path: Path
         app="alpha",
         now=NOW + timedelta(seconds=50),
     )
-    assert closing_verified["writeback"]["cited_ids"] == ["m-ax"]
+    assert closing_verified["writeback"]["cited_ids"] == ["m-ax", "kh:note/1"]
 
 
 # --- I3: max 200 items per extended slot + no_session_ref excluded from rate --

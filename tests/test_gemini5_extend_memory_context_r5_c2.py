@@ -218,7 +218,9 @@ def test_c2_revocation_drops_private_and_all_tasks_keeps_shared(tmp_path: Path) 
     )
     wb = closing["writeback"]
     assert wb["cited_basis"] == "metering"
-    assert wb["cited_ids"] == ["m-s1"]
+    # Round 21: m-p1 is dropped; task.privacy is 'shared' so task:* stays in cited_ids
+    # but is excluded from suggestions[].evidence under the free rule.
+    assert wb["cited_ids"] == ["m-s1", "task:shared-1", "task:priv-1"]
     assert wb["suggestions"]
     for suggestion in wb["suggestions"]:
         assert suggestion["evidence"] == ["mem:m-s1"]
@@ -519,7 +521,8 @@ def test_c2_legacy_empty_scope_hash_row_reverifies_per_id_while_memory_used_reje
         )
         conn.commit()
 
-    # Under public,shared in tenant-a: closing re-verifies each id and keeps only m-s1.
+    # Under public,shared in tenant-a: m-p1 and sess-handoff-1 dropped; m-s1, visible task:t-1,
+    # and external kh:note/1 kept (Round 21 Batch 2 Supp. Ruling #1).
     closing_a = rt_a_public.memory_context(
         v=2,
         phase="closing",
@@ -528,9 +531,9 @@ def test_c2_legacy_empty_scope_hash_row_reverifies_per_id_while_memory_used_reje
         now=NOW + timedelta(seconds=30),
     )
     assert closing_a["writeback"]["cited_basis"] == "metering"
-    assert closing_a["writeback"]["cited_ids"] == ["m-s1"]
+    assert closing_a["writeback"]["cited_ids"] == ["m-s1", "task:t-1", "kh:note/1"]
 
-    # Under tenant-b: closing returns [].
+    # Under tenant-b: tenant-a memories (m-s1, m-p1) are dropped; visible task & external ref kept.
     rt_b = build_runtime(
         repo.root,
         tenant="tenant-b",
@@ -546,7 +549,7 @@ def test_c2_legacy_empty_scope_hash_row_reverifies_per_id_while_memory_used_reje
         now=NOW + timedelta(seconds=40),
     )
     assert closing_b["writeback"]["cited_basis"] == "metering"
-    assert closing_b["writeback"]["cited_ids"] == []
+    assert closing_b["writeback"]["cited_ids"] == ["task:t-1", "kh:note/1"]
 
     # Meanwhile memory_used still refuses non-memory task:t-1 against empty-scope_hash legacy rows.
     with sqlite3.connect(store) as conn:

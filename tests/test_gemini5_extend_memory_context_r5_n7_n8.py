@@ -365,8 +365,8 @@ def test_r5_n2_context_usage_item_visible_filters_without_reading_body(tmp_path:
         suggestion_count=3,
     )
 
-    # Local operator (clearance=None): sees m-shared, m-priv, m-binbody (3); excludes deleted,
-    # other tenant, change event, and non-memory items.
+    # Local operator (clearance=None): sees m-shared, m-priv, m-binbody + external kh: ref (4);
+    # excludes deleted, other tenant, change event, and unconfigured task:t-1.
     rt_local = build_runtime(repo.root)
     vis_local = rt_local.context_usage_item_visible()
     assert vis_local("m-shared") is True
@@ -376,16 +376,16 @@ def test_r5_n2_context_usage_item_visible_filters_without_reading_body(tmp_path:
     assert vis_local("m-tenant") is False
     assert vis_local("m-event") is False
     assert vis_local("task:t-1") is False
-    assert vis_local("kh:notes/a.md#top") is False
+    assert vis_local("kh:notes/a.md#top") is True
 
     summary_local = sink.summarize_context_usage(days=7, now=NOW, item_visible=vis_local)
-    assert summary_local["returned_items"] == 3
+    assert summary_local["returned_items"] == 4
     assert summary_local["reported_items"] == 3
-    assert summary_local["use_rate"] == 1.0
+    assert summary_local["use_rate"] == pytest.approx(0.75)
     assert summary_local["calls_by_phase"] == {"closing": 1, "start": 1}
     assert summary_local["closing"] == {"calls": 1, "suggestions": 3}
 
-    # Remote clearance (public, shared): also excludes m-priv -> 2 visible.
+    # Remote clearance (public, shared): also excludes m-priv -> 3 visible (2 mem + 1 external).
     rt_remote = build_runtime(repo.root, clearance=REMOTE_CLEARANCE)
     vis_remote = rt_remote.context_usage_item_visible()
     assert vis_remote("m-priv") is False
@@ -393,7 +393,7 @@ def test_r5_n2_context_usage_item_visible_filters_without_reading_body(tmp_path:
     assert vis_remote("m-binbody") is True
 
     summary_remote = sink.summarize_context_usage(days=7, now=NOW, item_visible=vis_remote)
-    assert summary_remote["returned_items"] == 2
+    assert summary_remote["returned_items"] == 3
     assert summary_remote["reported_items"] == 2
-    assert summary_remote["use_rate"] == 1.0
+    assert summary_remote["use_rate"] == pytest.approx(2 / 3)
     assert summary_remote["calls_by_phase"] == {"closing": 1, "start": 1}

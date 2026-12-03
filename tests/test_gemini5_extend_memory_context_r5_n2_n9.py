@@ -153,7 +153,7 @@ def test_d18_n2_n9_cli_counts_closing_in_no_session_ref_and_drops_unverifiable_i
                 2000,
                 tuple(f"m-sum-{i:02d}" for i in range(1, 11)),
             ),
-            ("task", 30, 0, "", 2000, ("task:t-1", "kh:note/1")),
+            ("task", 30, 0, "", 2000, ("task:t-1", "m-missing-99")),
         ],
     )
     sink.record(

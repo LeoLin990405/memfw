@@ -172,8 +172,9 @@ def test_d8_closing_with_metering_cited_ids_and_evidence_excludes_task(tmp_path:
     )
     wb = closing["writeback"]
     assert wb["cited_basis"] == "metering"
-    # C2: unverifiable non-memory ids (task:t-1) are dropped on closing output.
-    assert wb["cited_ids"] == ["m-0001", "m-0002", "p-0001"]
+    # Round 21 Supp. Ruling Batch 2 #1: task:t-1 stays in cited_ids when task.privacy is visible,
+    # while still excluded from suggestions[].evidence under the free generator rule.
+    assert wb["cited_ids"] == ["m-0001", "m-0002", "p-0001", "task:t-1"]
     for s in wb["suggestions"]:
         assert "text" not in s
         # task:t-1 is excluded from evidence; memory ids are rewritten as mem:<id>.

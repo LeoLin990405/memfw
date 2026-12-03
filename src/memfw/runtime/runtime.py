@@ -78,7 +78,12 @@ from memfw.searchable import (
     validate_searchable_scope,
 )
 
-from .auth_meta import is_memory_auth_visible, read_vault_memory_auth_meta
+from .auth_meta import (
+    classify_context_item_id,
+    is_memory_auth_visible,
+    read_vault_memory_auth_meta,
+    verify_writeback_outer,
+)
 from .context_cache import ContextCache, cached_core_candidates
 from .context_sources import concept_catalogue, recall_feed, share_feed
 from .context_validation import validate_context_call
@@ -1953,27 +1958,37 @@ class Runtime:
         encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
         return hashlib.sha256(encoded).hexdigest()
 
+    def _task_item_visible(
+        self, task_id: str, *, clearance: frozenset[str] | None
+    ) -> bool:
+        """Check ``task:<id>`` visibility against ``runtime.context.task.privacy``."""
+
+        kind, _ = classify_context_item_id(task_id)
+        if kind != "task":
+            return False
+        task_cfg = self.options().context_task
+        if task_cfg is None:
+            return False
+        return admits(clearance, task_cfg.privacy)
+
     def _item_report_visible(self, item_id: str) -> bool:
         """Re-verify current visibility for a non-memory item id reported via ``memory_used``."""
 
         if item_id.startswith("task:"):
-            task_cfg = self.options().context_task
-            if task_cfg is None:
-                return False
             effective_clearance = REMOTE_CLEARANCE if self.clearance is None else self.clearance
-            return admits(effective_clearance, task_cfg.privacy)
+            return self._task_item_visible(item_id, clearance=effective_clearance)
         return True
 
     def context_usage_item_visible(
         self, repository: Repository | None = None
     ) -> Callable[[str], bool]:
-        """Read-only visibility predicate using ONLY shared ``auth_meta`` frontmatter metadata.
+        """Read-only visibility predicate using ONLY shared ``auth_meta`` & task privacy rules.
 
-        Checks authorization, lifecycle, and privacy fields directly from
-        ``memories/<id>.md`` frontmatter via the unbuffered ``auth_meta`` reader
-        without reading any body bytes or retaining ``title``, without opening any
-        index, and without writing to the vault or index. Deleted files, symlinks,
-        invalid privacy values, and malformed frontmatter fail closed.
+        - Memory ids (``MEMORY_ID_RULE`` / ``mem:<id>``): re-verified via the unbuffered
+          ``auth_meta`` reader without reading body bytes or retaining ``title``.
+        - ``task:<id>`` items: re-verified against ``runtime.context.task.privacy`` using
+          this caller's clearance (local operator for CLI ``eval context-usage``).
+        - Other external refs (e.g. ``kh:...``): preserved as-is.
         """
 
         vault_root = repository.root if repository is not None else self.root
@@ -1983,20 +1998,25 @@ class Runtime:
         clearance = self.clearance
 
         def _check(item_id: str) -> bool:
-            if type(item_id) is not str or not MEMORY_ID_RULE.fullmatch(item_id):
-                return False
-            meta = read_vault_memory_auth_meta(vault_root, item_id)
-            if meta is None:
-                return False
-            return is_memory_auth_visible(
-                meta,
-                tenant=tenant,
-                allowed_sources=allowed_sources,
-                clearance=clearance,
-                legacy_privacy=legacy,
-                policy_name="compat_fts",
-                exclude_change_events=True,
-            )
+            kind, target = classify_context_item_id(item_id)
+            if kind == "mem":
+                meta = read_vault_memory_auth_meta(vault_root, target)
+                if meta is None:
+                    return False
+                return is_memory_auth_visible(
+                    meta,
+                    tenant=tenant,
+                    allowed_sources=allowed_sources,
+                    clearance=clearance,
+                    legacy_privacy=legacy,
+                    policy_name="compat_fts",
+                    exclude_change_events=True,
+                )
+            if kind == "task":
+                return self._task_item_visible(target, clearance=clearance)
+            if kind == "external":
+                return True
+            return False
 
         return _check
 
@@ -2044,6 +2064,8 @@ class Runtime:
         lifecycle: Lifecycle | None,
         clearance: frozenset[str] | None,
         cache: dict[str, bool],
+        invisible_mem_ids: set[str],
+        invisible_task_ids: set[str],
         limit: int | None = None,
     ) -> tuple[str, ...]:
         """Re-verify historical ids against the current caller's vault scope and policy."""
@@ -2053,23 +2075,33 @@ class Runtime:
         for item_id in item_ids:
             if limit is not None and len(kept) >= limit:
                 break
-            if not isinstance(item_id, str) or item_id in seen:
+            if type(item_id) is not str or item_id in seen:
                 continue
-            if not MEMORY_ID_RULE.fullmatch(item_id):
-                continue
-            if not self._memory_id_visible_for_closing(
-                repository.root,
-                item_id,
-                policy_name=policy_name,
-                now=now,
-                legacy_privacy=legacy_privacy,
-                lifecycle=lifecycle,
-                clearance=clearance,
-                cache=cache,
-            ):
-                continue
-            seen.add(item_id)
-            kept.append(item_id)
+            kind, target = classify_context_item_id(item_id)
+            if kind == "mem":
+                if not self._memory_id_visible_for_closing(
+                    repository.root,
+                    target,
+                    policy_name=policy_name,
+                    now=now,
+                    legacy_privacy=legacy_privacy,
+                    lifecycle=lifecycle,
+                    clearance=clearance,
+                    cache=cache,
+                ):
+                    invisible_mem_ids.add(target)
+                    continue
+                seen.add(item_id)
+                kept.append(item_id)
+            elif kind == "task":
+                if not self._task_item_visible(target, clearance=clearance):
+                    invisible_task_ids.add(target)
+                    continue
+                seen.add(item_id)
+                kept.append(item_id)
+            elif kind == "external":
+                seen.add(item_id)
+                kept.append(item_id)
         return tuple(kept)
 
     @staticmethod
@@ -2257,7 +2289,10 @@ class Runtime:
         closing_lifecycle = (
             self.configured_lifecycle(repository) if policy_name == "strict" else None
         )
+        closing_clearance = REMOTE_CLEARANCE if self.clearance is None else self.clearance
         closing_cache: dict[str, bool] = {}
+        invisible_mem_ids: set[str] = set()
+        invisible_task_ids: set[str] = set()
         cited_ids: tuple[str, ...] = ()
         used_ids: tuple[str, ...] = ()
         cited_basis = "unavailable"
@@ -2326,8 +2361,10 @@ class Runtime:
                                 now=now,
                                 legacy_privacy=closing_legacy_privacy,
                                 lifecycle=closing_lifecycle,
-                                clearance=self.clearance,
+                                clearance=closing_clearance,
                                 cache=closing_cache,
+                                invisible_mem_ids=invisible_mem_ids,
+                                invisible_task_ids=invisible_task_ids,
                                 limit=MAX_CLOSING_CITED_IDS,
                             )
                             used_ids = self._reverify_history_ids(
@@ -2337,8 +2374,10 @@ class Runtime:
                                 now=now,
                                 legacy_privacy=closing_legacy_privacy,
                                 lifecycle=closing_lifecycle,
-                                clearance=self.clearance,
+                                clearance=closing_clearance,
                                 cache=closing_cache,
+                                invisible_mem_ids=invisible_mem_ids,
+                                invisible_task_ids=invisible_task_ids,
                             )
                             cited_basis = "metering"
             except Exception:  # noqa: BLE001 - unreadable usage store degrades cleanly
@@ -2354,7 +2393,25 @@ class Runtime:
             cited_basis=cited_basis,
             now=now,
         )
-        writeback = build_writeback(ctx, self.writeback_generators)
+        raw_writeback = build_writeback(ctx, self.writeback_generators)
+        writeback = verify_writeback_outer(
+            raw_writeback,
+            vault_root=repository.root,
+            memory_visible=lambda mid: self._memory_id_visible_for_closing(
+                repository.root,
+                mid,
+                policy_name=policy_name,
+                now=now,
+                legacy_privacy=closing_legacy_privacy,
+                lifecycle=closing_lifecycle,
+                clearance=closing_clearance,
+                cache=closing_cache,
+            ),
+            task_visible=lambda tid: self._task_item_visible(tid, clearance=closing_clearance),
+            invisible_mem_ids=invisible_mem_ids,
+            invisible_task_ids=invisible_task_ids,
+            max_cited_ids=MAX_CLOSING_CITED_IDS,
+        )
         if self.context_metering_enabled():
             try:
                 sink = self.usage_sink(repository)
