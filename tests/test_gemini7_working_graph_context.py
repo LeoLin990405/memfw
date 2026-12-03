@@ -726,6 +726,90 @@ def test_closing_writeback_empty_graph_disabled_and_missing_session_ref(tmp_path
     assert str(tmp_path) not in json.dumps(degraded_resp, ensure_ascii=False)
 
 
+def _rpc(gateway: Gateway, method: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
+    replies: list[dict[str, Any]] = []
+    gateway.respond = replies.append  # type: ignore[method-assign]
+    msg: dict[str, Any] = {"jsonrpc": "2.0", "id": 1, "method": method}
+    if params is not None:
+        msg["params"] = params
+    gateway.handle(msg)
+    assert len(replies) == 1
+    return replies[0]
+
+
+def _call_tool(gateway: Gateway, name: str, arguments: dict[str, Any]) -> tuple[bool, Any]:
+    reply = _rpc(gateway, "tools/call", {"name": name, "arguments": arguments})
+    assert "result" in reply, reply
+    res = reply["result"]
+    text = res["content"][0]["text"]
+    if res.get("isError"):
+        return True, text
+    return False, json.loads(text)
+
+
+def test_closing_explicit_null_session_ref_matches_omitted_runtime_and_mcp(
+    tmp_path: Path,
+) -> None:
+    """Round-15 contract: closing with explicit session_ref=None matches omitting it.
+
+    Meanwhile, slots=['working'] with session_ref=None must still fail with
+    invalid_argument:session_ref:required across both Runtime and MCP.
+    """
+    vault, working_db = _write_vault(tmp_path, extended=True, working=True)
+    store = SqliteWorkingGraphStore(working_db, vault_root=vault)
+    store.update(
+        app="claude-code",
+        session_ref="wg-other",
+        ops=[
+            {
+                "op": "add",
+                "id": "f1",
+                "type": "finding",
+                "text": "Unrelated session finding must not leak into session_ref=None closing",
+            }
+        ],
+    )
+
+    rt = _make_runtime(vault)
+    now = _fixed_now()
+
+    omitted = rt.memory_context(v=2, phase="closing", app="claude-code", now=now)
+    explicit_null = rt.memory_context(
+        v=2, phase="closing", session_ref=None, app="claude-code", now=now
+    )
+    assert explicit_null["writeback"]["generator"] == "free"
+    assert _json_bytes(explicit_null) == _json_bytes(omitted)
+
+    gw = _make_gateway(vault, app="claude-code")
+    err_omitted, mcp_omitted = _call_tool(gw, "memory_context", {"v": 2, "phase": "closing"})
+    err_null, mcp_null = _call_tool(
+        gw, "memory_context", {"v": 2, "phase": "closing", "session_ref": None}
+    )
+    assert not err_omitted, mcp_omitted
+    assert not err_null, mcp_null
+    assert mcp_null["v"] == 2
+    assert mcp_null["phase"] == "closing"
+    assert mcp_null["writeback"]["generator"] == "free"
+    assert set(mcp_null.keys()) == set(mcp_omitted.keys())
+    assert _json_bytes(mcp_null["writeback"]) == _json_bytes(mcp_omitted["writeback"])
+
+    # Contrast: working slot with explicit null session_ref still fails required check.
+    with pytest.raises(ValueError, match=r"^invalid_argument:session_ref:required$"):
+        rt.memory_context(
+            v=2,
+            slots=["working"],
+            session_ref=None,
+            app="claude-code",
+            now=now,
+        )
+
+    err_working_null, working_null_msg = _call_tool(
+        gw, "memory_context", {"v": 2, "slots": ["working"], "session_ref": None}
+    )
+    assert err_working_null
+    assert "invalid_argument:session_ref:required" in str(working_null_msg)
+
+
 @pytest.mark.xfail(strict=True, reason="add-remember-router not merged yet")
 def test_closing_suggestion_accepted_by_remember_router(tmp_path: Path) -> None:
     """Spec scenario: 建议能原样交给 remember (strict xfail until add-remember-router lands)."""
