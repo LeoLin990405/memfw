@@ -321,45 +321,50 @@ def load_adapters_isolated(
     names = set(taken)
     loaded: list[LoadedAdapter] = []
     failed: list[FailedAdapter] = []
+
+    def _record_failure(failed_name: str, code: str) -> None:
+        names.add(failed_name)
+        failed.append(FailedAdapter(name=failed_name, code=code))
+
     for pos, entry in enumerate(entries):
         orig_idx = indices[pos] if indices is not None else pos
         fallback_name = f"adapter_{orig_idx}"
         if not isinstance(entry.factory, str) or not _SPEC.fullmatch(entry.factory):
-            failed.append(FailedAdapter(name=fallback_name, code="bad_factory"))
+            _record_failure(fallback_name, "bad_factory")
             continue
         module_name, _, attribute = entry.factory.partition(":")
         try:
             module = _import_adapter_module(module_name)
         except RecallAdapterError as exc:
-            failed.append(FailedAdapter(name=fallback_name, code=exc.code))
+            _record_failure(fallback_name, exc.code)
             continue
         except Exception:  # noqa: BLE001 - isolate bad/missing external modules
-            failed.append(FailedAdapter(name=fallback_name, code="not_importable"))
+            _record_failure(fallback_name, "not_importable")
             continue
         known_name = _spec_name_or_fallback(module, orig_idx, taken=names)
         try:
             factory = getattr(module, attribute)
         except AttributeError:
-            failed.append(FailedAdapter(name=known_name, code="not_importable"))
+            _record_failure(known_name, "not_importable")
             continue
         if not callable(factory):
-            failed.append(FailedAdapter(name=known_name, code="not_importable"))
+            _record_failure(known_name, "not_importable")
             continue
         settings = {**entry.options, "vault": str(root), "embedder": embedder}
         try:
             provider = factory(settings)
         except RecallAdapterError as exc:
-            failed.append(FailedAdapter(name=known_name, code=exc.code))
+            _record_failure(known_name, exc.code)
             continue
         except Exception:  # noqa: BLE001 - an adapter's message never reaches the caller
-            failed.append(FailedAdapter(name=known_name, code="factory_error"))
+            _record_failure(known_name, "factory_error")
             continue
         if not isinstance(provider, RecallProvider):
-            failed.append(FailedAdapter(name=known_name, code="not_a_provider"))
+            _record_failure(known_name, "not_a_provider")
             continue
         name = getattr(provider, "name", None)
         if not isinstance(name, str) or name in names:
-            failed.append(FailedAdapter(name=fallback_name, code="duplicate_name"))
+            _record_failure(fallback_name, "duplicate_name")
             continue
         names.add(name)
         if name == "qmd-notes":

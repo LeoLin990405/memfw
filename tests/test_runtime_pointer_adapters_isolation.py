@@ -1142,3 +1142,202 @@ def test_recall_pointer_failure_modes_emit_only_allowed_health_reason_prefixes(
     non_semantic_reasons = [r for r in reasons if r != "semantic_unavailable"]
     assert non_semantic_reasons
     assert all(r.startswith(_ALLOWED_SOURCE_REASON_PREFIXES) for r in non_semantic_reasons)
+
+
+def test_load_adapters_isolated_reserves_failed_names_against_later_collision(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A failed adapter's recorded key must stay reserved so later entries cannot collide."""
+
+    def _boom_factory(_settings: Mapping[str, Any]) -> Any:
+        raise RuntimeError("init failed")
+
+    healthy_dup = _FakePointerProvider(
+        name="dup_src",
+        rows=[
+            {
+                "source": "dup_src",
+                "title": "Should Not Load",
+                "matched_sources": [],
+                "synced_at": "2026-01-08T12:00:00Z",
+                "stale": False,
+                "score": 0.9,
+                "okf": {"privacy": "public"},
+            }
+        ],
+    )
+    _register_module(
+        monkeypatch,
+        "fake_dup_fail_mod",
+        SPEC=types.SimpleNamespace(name="dup_src"),
+        factory=_boom_factory,
+    )
+    _register_module(
+        monkeypatch,
+        "fake_dup_ok_mod",
+        SPEC=types.SimpleNamespace(name="dup_src"),
+        factory=lambda _settings: healthy_dup,
+    )
+    _register_module(
+        monkeypatch,
+        "fake_dup_fail2_mod",
+        SPEC=types.SimpleNamespace(name="dup_src"),
+        factory=_boom_factory,
+    )
+
+    loaded, failed = load_adapters_isolated(
+        (
+            AdapterEntry(factory="fake_dup_fail_mod:factory", weight=1.0, options={}),
+            AdapterEntry(factory="fake_dup_ok_mod:factory", weight=1.0, options={}),
+            AdapterEntry(factory="fake_dup_fail2_mod:factory", weight=1.0, options={}),
+        ),
+        root=tmp_path,
+        embedder=None,
+    )
+    assert loaded == ()
+    assert failed == (
+        FailedAdapter(name="dup_src", code="factory_error"),
+        FailedAdapter(name="adapter_1", code="duplicate_name"),
+        FailedAdapter(name="adapter_2", code="factory_error"),
+    )
+
+    repo = _init_vault(
+        tmp_path / "vault-dup-collision",
+        {
+            "runtime": {
+                "recall": {
+                    "adapters": [
+                        {"factory": "fake_dup_fail_mod:factory"},
+                        {"factory": "fake_dup_ok_mod:factory"},
+                    ]
+                }
+            }
+        },
+    )
+    captured = _capture_scope_rows(monkeypatch)
+    engine = _make_engine(repo.root)
+    payload = _call_recall(engine)
+
+    assert payload["ok"] is True
+    assert any(row["source"] == "memory" for row in payload["results"])
+    assert not any(row["source"] == "dup_src" for row in payload["results"])
+    assert payload["degraded"] == {
+        "dup_src": "source_error:dup_src",
+        "adapter_1": "source_error:adapter_1",
+    }
+    scope_names = [row.source for row in captured]
+    assert len(scope_names) == len(set(scope_names))
+    assert healthy_dup.pointer_calls == 0
+
+
+@pytest.mark.parametrize(
+    ("recall_cfg", "expected_code"),
+    [
+        ({"adapter_mode": "bogus"}, "bad_adapter_mode"),
+        ({"adapter_mode": "off", "source_timeouts": {"ext_closed": -1}}, "bad_source_timeouts"),
+    ],
+)
+def test_compat_recall_fails_closed_on_malformed_wiring(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    recall_cfg: dict[str, Any],
+    expected_code: str,
+) -> None:
+    """Malformed runtime.recall wiring must fail closed and never execute adapters."""
+
+    factory_calls = 0
+    provider = _FakePointerProvider(
+        name="ext_closed",
+        rows=[
+            {
+                "source": "ext_closed",
+                "title": "Must Not Execute",
+                "matched_sources": [],
+                "synced_at": "2026-01-08T12:00:00Z",
+                "stale": False,
+                "score": 0.9,
+                "okf": {"privacy": "public"},
+            }
+        ],
+    )
+
+    def _counting_factory(_settings: Mapping[str, Any]) -> _FakePointerProvider:
+        nonlocal factory_calls
+        factory_calls += 1
+        return provider
+
+    _register_module(
+        monkeypatch,
+        "fake_closed_wiring_mod",
+        SPEC=types.SimpleNamespace(name="ext_closed"),
+        factory=_counting_factory,
+    )
+
+    repo = _init_vault(
+        tmp_path / "vault-bad-wiring",
+        {
+            "runtime": {
+                "recall": {
+                    **recall_cfg,
+                    "adapters": [{"factory": "fake_closed_wiring_mod:factory"}],
+                }
+            }
+        },
+    )
+    captured = _capture_scope_rows(monkeypatch)
+    engine = _make_engine(repo.root)
+    payload = _call_recall(engine)
+
+    assert payload["ok"] is True
+    assert not any(row["source"] == "ext_closed" for row in payload["results"])
+    assert not any(row.source == "ext_closed" for row in captured)
+    assert any(
+        row.source == "memory" and row.status == "error" and row.reason == expected_code
+        for row in captured
+    )
+    assert factory_calls == 0
+    assert provider.pointer_calls == 0
+
+
+def test_compat_recall_classifies_direct_timeout_error_as_source_timeout(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A provider raising TimeoutError directly must map to source_timeout, not source_error."""
+
+    timeout_provider = _FakePointerProvider(
+        name="ext_timeout",
+        error=TimeoutError("provider read timed out"),
+    )
+    _register_module(
+        monkeypatch,
+        "fake_direct_timeout_mod",
+        SPEC=types.SimpleNamespace(name="ext_timeout"),
+        factory=lambda _settings: timeout_provider,
+    )
+
+    repo = _init_vault(
+        tmp_path / "vault-direct-timeout",
+        {
+            "runtime": {
+                "recall": {
+                    "adapters": [{"factory": "fake_direct_timeout_mod:factory"}],
+                }
+            }
+        },
+    )
+    captured = _capture_scope_rows(monkeypatch)
+    engine = _make_engine(repo.root)
+    payload = _call_recall(engine)
+
+    assert payload["ok"] is True
+    assert any(row["source"] == "memory" for row in payload["results"])
+    assert payload["degraded"] == {"ext_timeout": "source_timeout:ext_timeout"}
+    reasons = set(payload["retrieval_health"]["reasons"])
+    assert "source_timeout:ext_timeout" in reasons
+    assert "source_unavailable:ext_timeout" in reasons
+    assert "source_error:ext_timeout" not in reasons
+    ext_scopes = [row for row in captured if row.source == "ext_timeout"]
+    assert len(ext_scopes) == 1
+    assert ext_scopes[0].status == "timeout"
