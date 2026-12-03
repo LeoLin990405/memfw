@@ -256,13 +256,16 @@ def _build_notes_gateway_from_mapping(
             return _config_error()
 
     if "clearance" not in options_dict:
-        injected_set = (active_clearance & REMOTE_CLEARANCE) or frozenset({"public"})
+        injected_set = active_clearance & REMOTE_CLEARANCE
+        if not injected_set:
+            return _config_error()
         options_dict["clearance"] = _format_clearance(injected_set)
         effective_clearance = injected_set
     else:
         parsed_clr = _parse_gateway_clearance(options_dict["clearance"])
         if parsed_clr is None:
             return _config_error()
+        options_dict["clearance"] = _format_clearance(parsed_clr)
         effective_clearance = active_clearance & parsed_clr
 
     if "legacy_privacy" not in options_dict:
@@ -358,7 +361,11 @@ class BoundedGatewayRunner:
             name="memfw-notes-gateway",
             daemon=True,
         )
-        thread.start()
+        try:
+            thread.start()
+        except BaseException:
+            self._sem.release()
+            raise
         return pending
 
     def run(

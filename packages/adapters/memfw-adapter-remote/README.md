@@ -76,6 +76,7 @@ mcp:
       transport: "ssh-tunnel"
       endpoint: "http://127.0.0.1:8181/mcp"
       collection: "<notes-collection>"
+      timeout_seconds: 5.0
       # clearance defaults to "public,shared" (injected by memfw-mcp when omitted)
       # legacy_privacy defaults to "local-private"
     timeout_seconds: 5.0

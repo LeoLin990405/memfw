@@ -3268,17 +3268,26 @@ class FleetCompatEngine:
         else:
             score_val = 0.0
         raw_title = item.get("title")
-        title_val = raw_title if isinstance(raw_title, str) else ""
+        title_val = raw_title[:512] if isinstance(raw_title, str) else ""
         raw_snippet = item.get("snippet")
-        snippet_val = raw_snippet if isinstance(raw_snippet, str) else ""
-        normalized = {
-            **dict(item),
+        snippet_val = raw_snippet[:4000] if isinstance(raw_snippet, str) else ""
+        normalized: dict[str, Any] = {
             "source": source_name,
             "path": cleaned_path,
             "title": title_val,
             "score": score_val,
             "snippet": snippet_val,
         }
+        if "privacy" in item and isinstance(item["privacy"], str):
+            normalized["privacy"] = item["privacy"]
+        if "privacy_class" in item and isinstance(item["privacy_class"], str):
+            normalized["privacy_class"] = item["privacy_class"]
+        if SENSITIVITY_KEY in item and isinstance(item[SENSITIVITY_KEY], str):
+            normalized[SENSITIVITY_KEY] = item[SENSITIVITY_KEY]
+        if "tags" in item:
+            raw_tags = item["tags"]
+            if isinstance(raw_tags, list) and all(isinstance(t, str) for t in raw_tags):
+                normalized["tags"] = list(raw_tags)
         return normalized, None
 
     def _invoke_gateway_search(
@@ -3287,14 +3296,22 @@ class FleetCompatEngine:
         if hasattr(injected, "call"):
             raw = injected.call("notes_search", {**args, "query": query, "limit": limit})
             if isinstance(raw, Mapping):
-                return dict(raw)
+                out = dict(raw)
+                res_field = out.get("results")
+                if res_field is not None and not isinstance(res_field, (list, tuple)):
+                    raise TypeError("invalid notes gateway search result")
+                return out
         search_fn = getattr(injected, "search", None)
         if callable(search_fn):
             raw = search_fn(query, limit)
             if isinstance(raw, (list, tuple)):
                 return {"ok": True, "results": list(raw)}
             if isinstance(raw, Mapping):
-                return dict(raw)
+                out = dict(raw)
+                res_field = out.get("results")
+                if res_field is not None and not isinstance(res_field, (list, tuple)):
+                    raise TypeError("invalid notes gateway search result")
+                return out
             raise TypeError("invalid notes gateway search result")
         return None
 
@@ -3328,56 +3345,92 @@ class FleetCompatEngine:
         clearance: frozenset[str],
         legacy_privacy: str,
     ) -> str:
-        raw_bytes = raw_text.encode("utf-8")
-        if len(raw_bytes) > _MAX_NOTE_EXPLORE_BYTES:
-            raise ValueError("file exceeds maximum size")
+        # Enforce privacy BEFORE enforcing the 300 KiB size cap to prevent an
+        # existence/size oracle on oversized private notes.
         hit_level = self._gateway_hit_privacy_level(hit, legacy_privacy)
         if hit_level not in PRIVACY_LEVELS or not admits(clearance, hit_level):
             raise FileNotFoundError("not found")
 
-        normalized = raw_text.replace("\r\n", "\n")
-        lines = normalized.split("\n")
-        if not lines or lines[0].strip() != "---":
-            return raw_text
+        stripped_bom = raw_text[1:] if raw_text.startswith("\ufeff") else raw_text
+        head_text = stripped_bom[:_MAX_NOTE_HEADER_BYTES].replace("\r\n", "\n")
+        head_lines = head_text.split("\n")
+        first_line = head_lines[0] if head_lines else ""
+        has_fm = False
+        if first_line == "---":
+            has_fm = True
+        elif first_line.strip() == "---":
+            # Reject indented or trailing-whitespace frontmatter opener fail-closed.
+            raise FileNotFoundError("not found")
 
-        scan_limit = min(len(lines), _MAX_FM_LINES + 2)
         closing_idx: int | None = None
-        for idx in range(1, scan_limit):
-            if lines[idx].strip() == "---":
-                closing_idx = idx
-                break
-        if closing_idx is None:
-            raise FileNotFoundError("not found")
-        fm_lines = lines[1:closing_idx]
-        if len(fm_lines) > _MAX_FM_LINES:
-            raise FileNotFoundError("not found")
-        fm_text = "\n".join(fm_lines)
-        if "{" in fm_text:
-            raise FileNotFoundError("not found")
-        try:
-            parsed = yaml.load(fm_text, Loader=_UniqueSafeLoader) if fm_text.strip() else {}
-        except (yaml.YAMLError, RecursionError, ValueError) as exc:
-            raise FileNotFoundError("not found") from exc
-        if parsed is None:
-            parsed = {}
-        if not isinstance(parsed, Mapping):
-            raise FileNotFoundError("not found")
-
-        if any(k in parsed for k in ("privacy", "privacy_class", SENSITIVITY_KEY)):
-            fm_level = self._gateway_hit_privacy_level(parsed, legacy_privacy)
-            if fm_level not in PRIVACY_LEVELS or not admits(clearance, fm_level):
+        if has_fm:
+            scan_limit = min(len(head_lines), _MAX_FM_LINES + 2)
+            for idx in range(1, scan_limit):
+                if head_lines[idx] == "---":
+                    closing_idx = idx
+                    break
+            if closing_idx is None:
                 raise FileNotFoundError("not found")
-        if "tags" in parsed:
-            tag_level = _compat_privacy_level(
-                "public",
-                parsed.get("tags") or (),
-                present=True,
-                legacy=legacy_privacy,
-            )
-            if tag_level not in PRIVACY_LEVELS or not admits(clearance, tag_level):
+            fm_lines = head_lines[1:closing_idx]
+            if len(fm_lines) > _MAX_FM_LINES:
                 raise FileNotFoundError("not found")
+            fm_text = "\n".join(fm_lines)
+            try:
+                for token in yaml.scan(fm_text):
+                    if isinstance(token, (yaml.AliasToken, yaml.AnchorToken)):
+                        raise FileNotFoundError("not found")
+                node = (
+                    yaml.compose(fm_text, Loader=_UniqueSafeLoader)
+                    if fm_text.strip()
+                    else None
+                )
+            except FileNotFoundError:
+                raise
+            except (yaml.YAMLError, RecursionError, ValueError) as exc:
+                raise FileNotFoundError("not found") from exc
 
-        return "\n".join(lines[closing_idx + 1 :])
+            if node is not None:
+                if not isinstance(node, yaml.MappingNode) or node.flow_style:
+                    raise FileNotFoundError("not found")
+                try:
+                    parsed = yaml.load(fm_text, Loader=_UniqueSafeLoader)
+                except (yaml.YAMLError, RecursionError, ValueError) as exc:
+                    raise FileNotFoundError("not found") from exc
+                if not isinstance(parsed, Mapping):
+                    raise FileNotFoundError("not found")
+            else:
+                parsed = {}
+
+            if any(k in parsed for k in ("privacy", "privacy_class", SENSITIVITY_KEY)):
+                fm_level = self._gateway_hit_privacy_level(parsed, legacy_privacy)
+                if fm_level not in PRIVACY_LEVELS or not admits(clearance, fm_level):
+                    raise FileNotFoundError("not found")
+            if "tags" in parsed and parsed["tags"] is not None:
+                raw_fm_tags = parsed["tags"]
+                if isinstance(raw_fm_tags, list):
+                    if not all(isinstance(t, str) for t in raw_fm_tags):
+                        raise FileNotFoundError("not found")
+                elif not isinstance(raw_fm_tags, str):
+                    raise FileNotFoundError("not found")
+                tag_level = _compat_privacy_level(
+                    "public",
+                    raw_fm_tags,
+                    present=True,
+                    legacy=legacy_privacy,
+                )
+                if tag_level not in PRIVACY_LEVELS or not admits(clearance, tag_level):
+                    raise FileNotFoundError("not found")
+
+        raw_bytes = raw_text.encode("utf-8")
+        if len(raw_bytes) > _MAX_NOTE_EXPLORE_BYTES:
+            raise ValueError("file exceeds maximum size")
+
+        if not has_fm:
+            return stripped_bom
+
+        assert closing_idx is not None
+        full_lines = stripped_bom.replace("\r\n", "\n").split("\n")
+        return "\n".join(full_lines[closing_idx + 1 :])
 
     def _compat_notes_search(
         self,
@@ -3483,8 +3536,8 @@ class FleetCompatEngine:
                         failed=True,
                     ),
                 }
-            except Exception as exc:
-                err_text = _sanitize_err(str(exc), self._root, exc=exc)
+            except Exception:
+                err_text = "notes gateway error"
                 return {
                     "query": query,
                     "ok": False,
@@ -3550,11 +3603,28 @@ class FleetCompatEngine:
                     fail_payload["reason_code"] = qmd_raw["reason_code"]
                 return fail_payload
 
+            raw_results_field = qmd_raw.get("results")
+            if raw_results_field is not None and not isinstance(raw_results_field, (list, tuple)):
+                return {
+                    "query": query,
+                    "ok": False,
+                    "sources": ["qmd"],
+                    "results": [],
+                    "errors": ["notes gateway returned invalid results"],
+                    "error": "notes gateway returned invalid results",
+                    "source_count": 0,
+                    health.HEALTH_KEY: health.derive(
+                        result_count=0,
+                        reasons=["source_error:qmd"],
+                        score_kind="none",
+                        failed=True,
+                    ),
+                }
             clearance = self._notes_gateway_clearance()
             legacy_privacy = self._qmd_legacy_privacy()
             filtered_hits: list[dict[str, Any]] = []
             withheld_qmd_paths: set[str] = set()
-            for item in list(qmd_raw.get("results") or []):
+            for item in list(raw_results_field or []):
                 normalized_hit, withheld_path = self._normalize_gateway_hit(
                     item,
                     source_name="qmd",
@@ -3828,6 +3898,8 @@ class FleetCompatEngine:
 
         for hit in list(search_payload.get("results") or []):
             item = dict(hit)
+            for spoof_key in ("read_error", "headings", "sections", "links", "content_chars"):
+                item.pop(spoof_key, None)
             raw_rel = str(item.get("path") or "")
             try:
                 cleaned = _clean_safe_note_rel(raw_rel)
@@ -3909,11 +3981,17 @@ class FleetCompatEngine:
                         item["graph"] = neighbors
             except Exception as exc:
                 had_read_error = True
-                safe_msg = (
-                    "not found"
-                    if isinstance(exc, FileNotFoundError)
-                    else _sanitize_err(str(exc), self._root, notes_root, exc=exc)
-                )
+                if isinstance(exc, FileNotFoundError):
+                    safe_msg = "not found"
+                elif use_gateway_read:
+                    if isinstance(exc, TimeoutError):
+                        safe_msg = "notes gateway read timed out"
+                    elif isinstance(exc, ValueError) and str(exc) == "file exceeds maximum size":
+                        safe_msg = "file exceeds maximum size"
+                    else:
+                        safe_msg = "notes gateway read failed"
+                else:
+                    safe_msg = _sanitize_err(str(exc), self._root, notes_root, exc=exc)
                 item["read_error"] = safe_msg
                 errors.append(safe_msg)
             explored.append(item)
@@ -4372,7 +4450,7 @@ class FleetCompatEngine:
             remaining = max(0.0, notes_gw_deadline - time.monotonic())
             n_status, n_val = notes_pending.wait(remaining)
             elapsed_notes_ms = int((time.monotonic() - notes_pending.started_monotonic) * 1000)
-            if n_status == "timeout":
+            if n_status == "timeout" or (n_status == "error" and isinstance(n_val, TimeoutError)):
                 notes_scope_row = SourceScope(
                     "notes", "timeout", "source_timeout:notes", 0, elapsed_notes_ms, 0
                 )
@@ -4380,6 +4458,10 @@ class FleetCompatEngine:
                 n_status != "ok"
                 or not isinstance(n_val, Mapping)
                 or n_val.get("ok") is False
+                or (
+                    n_val.get("results") is not None
+                    and not isinstance(n_val.get("results"), (list, tuple))
+                )
             ):
                 notes_scope_row = SourceScope(
                     "notes", "error", "source_error:notes", 0, elapsed_notes_ms, 0

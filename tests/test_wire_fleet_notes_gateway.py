@@ -1250,5 +1250,318 @@ def test_d4_remote_notes_factory_direct_validation_and_read_guards(
                 gw.read("../etc/passwd")
             with pytest.raises(ValueError):
                 gw.read("fleet-memory/secret.md")
+            with pytest.raises(ValueError):
+                gw.read("%2e%2e/%2e%2e/etc/passwd")
+            with pytest.raises(ValueError):
+                gw.read("fleet-memory:secret.md")
+            with pytest.raises(ValueError):
+                gw.read("guides/ok.md?x=1#frag")
+            with pytest.raises(ValueError):
+                gw.read("guides/ok.md;p=1")
+        finally:
+            gw.close()
+
+
+# ---------------------------------------------------------------------------
+# D5 Adversarial Review Hardening Regressions (C1, C2, I1–I4, Minors)
+# ---------------------------------------------------------------------------
+
+
+class _HostileGateway:
+    """Adversarial gateway exercising C1, C2, I1, I2, I4 edge cases."""
+
+    def __init__(self, options: Mapping[str, Any]) -> None:
+        self.options = dict(options)
+
+    def search(self, query: str, limit: int) -> Any:
+        del query, limit
+        mode = str(self.options.get("mode") or "")
+        if mode == "raise_timeout":
+            raise TimeoutError("internal gateway timeout")
+        if mode == "bad_results_int":
+            return {"ok": True, "results": 42}
+        if mode == "bad_results_str":
+            return {"ok": True, "results": "abcdef"}
+        if mode == "spoof_and_unserializable":
+            return [
+                {
+                    "path": "guides/safe.md",
+                    "title": "Safe Title",
+                    "score": float("nan"),
+                    "snippet": "Safe snippet",
+                    "privacy": "public",
+                    "bad_obj": object(),
+                    "extra_nan": float("nan"),
+                    "read_error": "spoofed error",
+                    "headings": [{"level": 1, "text": "spoofed"}],
+                }
+            ]
+        if mode == "hostile_reads":
+            return [
+                {
+                    "path": f"guides/{name}.md",
+                    "title": name,
+                    "score": 0.9,
+                    "snippet": "s",
+                    "privacy": "public",
+                }
+                for name in (
+                    "indented-dash",
+                    "bom-private",
+                    "alias-bomb",
+                    "bad-tags",
+                    "oversized-private",
+                    "braces-ok",
+                )
+            ]
+        return []
+
+    def read(self, path: str) -> str:
+        if path == "guides/safe.md":
+            return "# Real Heading\n\nBody text.\n"
+        if path == "guides/indented-dash.md":
+            return "---\nsummary: |\n  ---\nprivacy: local-private\n---\n# Secret Indented\n"
+        if path == "guides/bom-private.md":
+            return "\ufeff---\nprivacy: local-private\n---\n# Secret BOM\n"
+        if path == "guides/alias-bomb.md":
+            return "---\na: &x [1, 2]\nb: *x\n---\n# Alias\n"
+        if path == "guides/bad-tags.md":
+            return "---\ntags: 123\n---\n# Bad Tags\n"
+        if path == "guides/oversized-private.md":
+            return "---\nprivacy: local-private\n---\n" + ("S" * (301 * 1024))
+        if path == "guides/braces-ok.md":
+            return '---\ntitle: "Set {a, b}"\nprivacy: public\n---\n# Braces OK\n\nValid body.\n'
+        raise FileNotFoundError(path)
+
+
+def make_hostile_gateway(options: Mapping[str, Any]) -> _HostileGateway:
+    return _HostileGateway(options)
+
+
+def test_d5_c1_i4_frontmatter_hardening_and_no_oversize_private_oracle(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("MEMFW_MCP_CLEARANCE", raising=False)
+    monkeypatch.delenv("MEMFW_MCP_FLEET_COMPAT", raising=False)
+
+    vault = _init_vault(
+        tmp_path / "vault-c1",
+        {
+            "mcp": {
+                "fleet_compat": True,
+                "notes_gateway": {
+                    "factory": f"{__name__}:make_hostile_gateway",
+                    "options": {"mode": "hostile_reads"},
+                },
+            }
+        },
+    )
+    gw = Gateway(vault)
+    payload, is_error = _call_tool(
+        gw, "notes_explore", {"query": "test", "source": "qmd", "limit": 10}, capsys=capsys
+    )
+    assert is_error is False
+    by_path = {row["path"]: row for row in payload["results"]}
+
+    # C1: indented ---, BOM private, YAML alias, non-iterable tags all fail closed
+    for blocked in (
+        "guides/indented-dash.md",
+        "guides/bom-private.md",
+        "guides/alias-bomb.md",
+        "guides/bad-tags.md",
+    ):
+        assert by_path[blocked]["read_error"] == "not found"
+        assert "headings" not in by_path[blocked]
+
+    # I4: oversized private note returns "not found", NOT "file exceeds maximum size"
+    assert by_path["guides/oversized-private.md"]["read_error"] == "not found"
+
+    # Valid note with quoted "{a, b}" in YAML scalar passes cleanly
+    assert "read_error" not in by_path["guides/braces-ok.md"]
+    assert by_path["guides/braces-ok.md"]["headings"][0]["text"] == "Braces OK"
+
+    serialized = json.dumps(payload)
+    assert "Secret Indented" not in serialized
+    assert "Secret BOM" not in serialized
+    assert "exceeds maximum size" not in serialized
+
+
+def test_d5_c2_recall_classifies_gateway_raised_timeout_as_source_timeout_notes(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("MEMFW_MCP_CLEARANCE", raising=False)
+    monkeypatch.delenv("MEMFW_MCP_FLEET_COMPAT", raising=False)
+
+    vault = _init_vault_with_memory(
+        tmp_path / "vault-c2",
+        {
+            "mcp": {
+                "fleet_compat": True,
+                "notes_gateway": {
+                    "factory": f"{__name__}:make_hostile_gateway",
+                    "options": {"mode": "raise_timeout"},
+                    "timeout_seconds": 5.0,
+                },
+            }
+        },
+    )
+    gw = Gateway(vault)
+    payload, is_error = _call_tool(
+        gw, "recall", {"query": "calibration", "limit": 10}, capsys=capsys
+    )
+    assert is_error is False
+    assert payload["ok"] is True
+    assert any(row["source"] == "memory" for row in payload["results"])
+    assert payload["degraded"].get("notes") == "source_timeout:notes"
+    assert "source_timeout:notes" in payload["retrieval_health"]["reasons"]
+
+
+@pytest.mark.parametrize("bad_mode", ["bad_results_int", "bad_results_str"])
+def test_d5_i1_non_list_results_never_crash_notes_search_or_recall(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    bad_mode: str,
+) -> None:
+    monkeypatch.delenv("MEMFW_MCP_CLEARANCE", raising=False)
+    monkeypatch.delenv("MEMFW_MCP_FLEET_COMPAT", raising=False)
+
+    vault = _init_vault_with_memory(
+        tmp_path / f"vault-i1-{bad_mode}",
+        {
+            "mcp": {
+                "fleet_compat": True,
+                "notes_gateway": {
+                    "factory": f"{__name__}:make_hostile_gateway",
+                    "options": {"mode": bad_mode},
+                },
+            }
+        },
+    )
+    gw = Gateway(vault)
+    s_payload, s_err = _call_tool(
+        gw, "notes_search", {"query": "calibration", "source": "qmd"}, capsys=capsys
+    )
+    assert s_err is True
+    assert s_payload["ok"] is False
+    assert "source_error:qmd" in s_payload["retrieval_health"]["reasons"]
+
+    r_payload, r_err = _call_tool(
+        gw, "recall", {"query": "calibration", "limit": 10}, capsys=capsys
+    )
+    assert r_err is False
+    assert r_payload["ok"] is True
+    assert any(row["source"] == "memory" for row in r_payload["results"])
+    assert r_payload["degraded"].get("notes") == "source_error:notes"
+
+
+def test_d5_i2_allowlist_strips_unserializable_and_spoofed_fields(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("MEMFW_MCP_CLEARANCE", raising=False)
+    monkeypatch.delenv("MEMFW_MCP_FLEET_COMPAT", raising=False)
+
+    vault = _init_vault(
+        tmp_path / "vault-i2",
+        {
+            "mcp": {
+                "fleet_compat": True,
+                "notes_gateway": {
+                    "factory": f"{__name__}:make_hostile_gateway",
+                    "options": {"mode": "spoof_and_unserializable"},
+                },
+            }
+        },
+    )
+    gw = Gateway(vault)
+    s_payload, s_err = _call_tool(
+        gw, "notes_search", {"query": "safe", "source": "qmd"}, capsys=capsys
+    )
+    assert s_err is False
+    row = s_payload["results"][0]
+    assert row["score"] == 0.0
+    assert "bad_obj" not in row
+    assert "extra_nan" not in row
+    assert "read_error" not in row
+    assert "headings" not in row
+
+    e_payload, e_err = _call_tool(
+        gw, "notes_explore", {"query": "safe", "source": "qmd"}, capsys=capsys
+    )
+    assert e_err is False
+    erow = e_payload["results"][0]
+    assert "read_error" not in erow
+    assert erow["headings"][0]["text"] == "Real Heading"
+
+
+def test_d5_minors_fleet_clearance_normalized_and_local_private_only_fails_closed(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("MEMFW_MCP_FLEET_COMPAT", raising=False)
+    _FACTORY_CALL_LOG.clear()
+
+    # Minor 2: "public,fleet" normalized to "public,shared" before calling factory
+    monkeypatch.delenv("MEMFW_MCP_CLEARANCE", raising=False)
+    vault_fleet = _init_vault(
+        tmp_path / "vault-m2",
+        {
+            "mcp": {
+                "fleet_compat": True,
+                "notes_gateway": {
+                    "factory": f"{__name__}:make_synthetic_gateway",
+                    "options": {"mode": "two_public", "clearance": "public,fleet"},
+                },
+            }
+        },
+    )
+    Gateway(vault_fleet)
+    assert _FACTORY_CALL_LOG[-1]["clearance"] == "public,shared"
+
+    # Minor 1: MEMFW_MCP_CLEARANCE="local-private" without options.clearance fails closed
+    monkeypatch.setenv("MEMFW_MCP_CLEARANCE", "local-private")
+    vault_lp = _init_vault(
+        tmp_path / "vault-m1",
+        {
+            "mcp": {
+                "fleet_compat": True,
+                "notes_gateway": {
+                    "factory": f"{__name__}:make_synthetic_gateway",
+                    "options": {"mode": "two_public"},
+                },
+            }
+        },
+    )
+    gw_lp = Gateway(vault_lp)
+    payload_lp, is_err_lp = _call_tool(
+        gw_lp, "notes_search", {"query": "calibration", "source": "qmd"}, capsys=capsys
+    )
+    assert is_err_lp is True
+    assert payload_lp["reason_code"] == "config_error"
+
+
+def test_d5_i3_i4_remote_notes_gateway_oversize_private_and_response_collection(
+    tmp_path: Path,
+) -> None:
+    from memfw_adapter_remote import notes_gateway_factory
+    from memfw_adapter_remote.fake import FakeQmdMcp
+
+    del tmp_path
+    fake_docs = {
+        "qmd://notes-col/guides/big-priv.md": (
+            "---\nprivacy: local-private\n---\n" + ("P" * (301 * 1024))
+        ),
+    }
+    with FakeQmdMcp(results=[], documents=fake_docs) as fake_qmd:
+        gw = notes_gateway_factory(
+            {
+                "backend": "qmd-http",
+                "transport": "ssh-tunnel",
+                "endpoint": fake_qmd.url,
+                "collection": "notes-col",
+            }
+        )
+        try:
+            with pytest.raises(FileNotFoundError, match="not found"):
+                gw.read("guides/big-priv.md")
         finally:
             gw.close()

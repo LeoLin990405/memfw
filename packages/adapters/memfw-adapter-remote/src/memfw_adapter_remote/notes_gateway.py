@@ -31,6 +31,8 @@ import time
 from collections.abc import Mapping
 from typing import Any, Final
 
+import yaml
+
 from ._ports import admits
 from .config import VERSION, Settings, is_forbidden_collection, normalized_endpoint
 from .provider import (
@@ -40,16 +42,21 @@ from .provider import (
     _decode_mcp_result,
     _finite_score,
     _has_control_chars,
+    _has_unsafe_row_path,
     _mcp_path_for,
     _row_admitted,
     _row_collection_ok,
     _row_forbidden,
     _safe_relative_path,
+    _scheme_names_forbidden_collection,
     _strip_qmd_collection,
 )
 from .transport import PersistentHttpTransport, RemoteTransportError, SubprocessJsonTransport
 
 _MAX_NOTE_READ_BYTES: Final[int] = 300 * 1024
+_MAX_NOTE_HEADER_BYTES: Final[int] = 64 * 1024
+_MAX_FM_LINES: Final[int] = 200
+_FORBIDDEN_PATH_CHARS: Final = ("?", "#", ";", "%", ":")
 _ALLOWED_NOTES_BACKENDS: Final = frozenset({"qmd-http", "ssh-stdin-json"})
 _PRIVACY_KEYS: Final = ("privacy", "privacy_class", "sensitivity")
 _VALID_LEGACY_PRIVACY: Final = frozenset({"public", "shared", "local-private"})
@@ -72,16 +79,65 @@ def _validate_read_path(path: Any, *, collection: str) -> str:
     if not isinstance(path, str):
         raise ValueError("invalid note path")
     stripped = path.strip()
-    if not stripped or stripped.startswith(("/", "~", "-")) or _has_control_chars(stripped):
+    if (
+        not stripped
+        or stripped.startswith(("/", "~", "-"))
+        or _has_control_chars(stripped)
+        or any(ch in stripped for ch in _FORBIDDEN_PATH_CHARS)
+        or _has_unsafe_row_path(stripped)
+        or _scheme_names_forbidden_collection(stripped)
+    ):
         raise ValueError("invalid note path")
     if is_forbidden_collection(stripped):
         raise ValueError("forbidden_collection")
     rel = _safe_relative_path(stripped, collection=collection)
-    if rel is None:
+    if rel is None or any(ch in rel for ch in _FORBIDDEN_PATH_CHARS):
         raise ValueError("invalid note path")
     if is_forbidden_collection(rel):
         raise ValueError("forbidden_collection")
     return rel
+
+
+def _check_note_header_privacy(
+    text: str, *, clearance: frozenset[str]
+) -> None:
+    """Fail-closed header privacy check before enforcing 300 KiB cap."""
+
+    stripped_bom = text[1:] if text.startswith("\ufeff") else text
+    head_lines = stripped_bom[:_MAX_NOTE_HEADER_BYTES].replace("\r\n", "\n").split("\n")
+    if not head_lines:
+        return
+    if head_lines[0] != "---":
+        if head_lines[0].strip() == "---":
+            raise FileNotFoundError("not found")
+        return
+    closing_idx: int | None = None
+    for idx in range(1, min(len(head_lines), _MAX_FM_LINES + 2)):
+        if head_lines[idx] == "---":
+            closing_idx = idx
+            break
+    if closing_idx is None:
+        raise FileNotFoundError("not found")
+    fm_text = "\n".join(head_lines[1:closing_idx])
+    try:
+        for token in yaml.scan(fm_text):
+            if isinstance(token, (yaml.AliasToken, yaml.AnchorToken)):
+                raise FileNotFoundError("not found")
+        node = yaml.compose(fm_text, Loader=yaml.SafeLoader) if fm_text.strip() else None
+        if node is None:
+            return
+        if not isinstance(node, yaml.MappingNode) or node.flow_style:
+            raise FileNotFoundError("not found")
+        parsed = yaml.safe_load(fm_text)
+    except FileNotFoundError:
+        raise
+    except Exception as exc:  # noqa: BLE001
+        raise FileNotFoundError("not found") from exc
+    if not isinstance(parsed, Mapping):
+        raise FileNotFoundError("not found")
+    if any(k in parsed for k in (*_PRIVACY_KEYS, "tags")):
+        if not _row_admitted(parsed, tenant="", clearance=clearance):
+            raise FileNotFoundError("not found")
 
 
 def _extract_mcp_note_text(result: Mapping[str, Any]) -> str:
@@ -459,6 +515,22 @@ class RemoteNotesGateway:
                 raise RuntimeError(f"notes_read_failed:{exc.code}") from None
             finally:
                 self._lock.release()
+            sc = result.get("structuredContent")
+            for src in (sc, result):
+                if isinstance(src, Mapping):
+                    col_err = _check_response_collection(
+                        src, configured_collection=self.settings.collection
+                    )
+                    if col_err is not None:
+                        raise RuntimeError(f"notes_read_failed:{col_err}")
+                    if _row_forbidden(src) or not _row_collection_ok(
+                        src, self.settings.collection
+                    ):
+                        raise RuntimeError("notes_read_failed:forbidden_collection")
+                    if not _row_admitted(
+                        src, tenant="", clearance=self.settings.clearance
+                    ):
+                        raise FileNotFoundError("not found")
             text = _extract_mcp_note_text(result)
         else:
             assert self._subprocess is not None
@@ -477,8 +549,18 @@ class RemoteNotesGateway:
                 raise RuntimeError(f"notes_read_failed:{exc.code}") from None
             if resp.get("ok") is False or not isinstance(resp.get("content"), str):
                 raise RuntimeError("notes_read_failed")
+            col_err = _check_response_collection(
+                resp, configured_collection=self.settings.collection
+            )
+            if col_err is not None or _row_forbidden(resp) or not _row_collection_ok(
+                resp, self.settings.collection
+            ):
+                raise RuntimeError("notes_read_failed:forbidden_collection")
+            if not _row_admitted(resp, tenant="", clearance=self.settings.clearance):
+                raise FileNotFoundError("not found")
             text = resp["content"]
 
+        _check_note_header_privacy(text, clearance=self.settings.clearance)
         if len(text.encode("utf-8")) > _MAX_NOTE_READ_BYTES:
             raise ValueError("file exceeds maximum size")
         return text
