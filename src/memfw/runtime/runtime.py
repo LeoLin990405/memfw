@@ -1387,14 +1387,18 @@ class Runtime:
         timeout: float,
         evaluate: Callable[[float], tuple[list[str], dict[str, str]]],
         keep: Callable[[MemoryDocument], bool] | None = None,
+        may_append: Callable[[], bool] | None = None,
     ) -> None:
         """Write an on-mode trace or start one bounded, isolated shadow job."""
         if wiring.shadow_log is None or wiring.adapter_mode == "off":
             return
         if wiring.adapter_mode == "on":
-            self._write_recall_shadow(
+            written = self._write_recall_shadow(
                 wiring, repository, query, source, ids, degraded, started, keep,
+                may_append=may_append,
             )
+            if not written and may_append is not None and may_append():
+                logging.getLogger(__name__).warning("shadow_log_failed")
             return
         if not self._shadow_recall_job.acquire(blocking=False):
             return
@@ -1408,7 +1412,7 @@ class Runtime:
         finish_lock = threading.Lock()
         discarded = False
 
-        def may_append() -> bool:
+        def may_append_shadow() -> bool:
             expires = write_deadline
             return expires is None or time.monotonic() < expires
 
@@ -1447,7 +1451,7 @@ class Runtime:
                     report_failure("shadow_worker_unavailable")
                     return
                 evaluation_done.wait(max(0.0, deadline - time.monotonic()))
-                if not may_append():
+                if not may_append_shadow():
                     report_failure("shadow_log_failed")
                     return
                 result = completed
@@ -1459,7 +1463,7 @@ class Runtime:
                 written = self._write_recall_shadow(
                     wiring, repository, query, source, (*ids, *shadow_ids),
                     {**degraded, **shadow_degraded}, started, keep,
-                    may_append=may_append,
+                    may_append=may_append_shadow,
                 )
                 if not written:
                     report_failure("shadow_log_failed")

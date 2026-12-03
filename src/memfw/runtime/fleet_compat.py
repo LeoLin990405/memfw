@@ -3655,7 +3655,13 @@ class FleetCompatEngine:
             if state.search is None:
                 return None
             raw = state.search(query, limit)
-            if not isinstance(raw, list) or not all(isinstance(row, dict) for row in raw):
+            if not isinstance(raw, list) or not all(
+                isinstance(row, dict)
+                and all(isinstance(row.get(field), str) for field in ("path", "title", "snippet"))
+                and isinstance(row.get("score"), (int, float))
+                and not isinstance(row.get("score"), bool)
+                for row in raw
+            ):
                 raise TypeError("invalid notes gateway search result")
             return {"ok": True, "results": [dict(row) for row in raw]}
 
@@ -4446,7 +4452,7 @@ class FleetCompatEngine:
         repository = self._repo()
         resolved_root = repository.root
         clearance = self._active_clearance()
-        legacy_privacy = self._runtime.legacy_privacy()
+        legacy_privacy = LEGACY_PRIVACY_FALLBACK
         caller_app = self._bound_caller_app()
         current_session_id = os.environ.get(SESSION_ID_ENV, "").strip()
         weights = _INTENT_WEIGHTS[intent]
@@ -4486,7 +4492,7 @@ class FleetCompatEngine:
             elapsed = int((time.monotonic() - began) * 1000)
             if status == "ok":
                 return SourceScope(source, "ok", "", 0, elapsed, 0), value
-            if status == "timeout":
+            if status == "timeout" or (status == "error" and isinstance(value, TimeoutError)):
                 reason = f"source_timeout:{source}"
                 return SourceScope(source, "timeout", reason, 0, elapsed, 0), None
             if status == "busy":
@@ -4511,12 +4517,55 @@ class FleetCompatEngine:
         has_gw_config_error = gw_state is not None and gw_state.status == "config_error"
         use_remote_notes_gw = self._has_remote_notes_gateway()
         notes_limit = min(20, max(limit * 2, 10))
-        notes_pending: PendingGatewayCall[dict[str, Any] | None] | None = None
+        notes_pending: PendingGatewayCall[
+            tuple[list[dict[str, Any]], set[str], int, bool]
+        ] | None = None
         notes_deadline: float | None = None
+
+        def search_remote_notes() -> tuple[list[dict[str, Any]], set[str], int, bool]:
+            assert notes_deadline is not None
+            cutoff = notes_deadline
+            raw = self._invoke_gateway_search(
+                injected_gw, query, notes_limit,
+                {"query": query, "limit": notes_limit, "source": "qmd"},
+            )
+            if not isinstance(raw, Mapping) or raw.get("ok") is False:
+                raise TypeError("invalid notes gateway response")
+            raw_items = raw.get("results")
+            if raw_items is not None and not isinstance(raw_items, (list, tuple)):
+                raise TypeError("invalid notes gateway results")
+            if time.monotonic() >= cutoff:
+                raise TimeoutError
+            gw_clearance = self._notes_gateway_clearance()
+            gw_legacy = self._qmd_legacy_privacy()
+            hits: list[dict[str, Any]] = []
+            withheld: set[str] = set()
+            for item in raw_items or ():
+                if time.monotonic() >= cutoff:
+                    raise TimeoutError
+                norm_hit, withheld_path = self._normalize_gateway_hit(
+                    item, source_name="notes", clearance=gw_clearance, legacy_privacy=gw_legacy,
+                )
+                if withheld_path is not None:
+                    withheld.add(withheld_path)
+                elif norm_hit is not None:
+                    hits.append({
+                        "source": "notes",
+                        "path": norm_hit["path"],
+                        "title": norm_hit["title"],
+                        "snippet": norm_hit["snippet"][:400],
+                        "providers": ["notes"],
+                    })
+            raw_errors = raw.get("errors")
+            has_errors = bool(raw.get("degraded")) or (
+                isinstance(raw_errors, (list, tuple))
+                and any(str(error).strip() for error in raw_errors)
+            )
+            return hits, withheld, len(raw_items or ()), has_errors
 
         def start_remote_notes(
             *, wait_for_slot: bool = False,
-        ) -> PendingGatewayCall[dict[str, Any] | None] | None:
+        ) -> PendingGatewayCall[tuple[list[dict[str, Any]], set[str], int, bool]] | None:
             nonlocal notes_deadline
             if not use_remote_notes_gw or wiring_error is not None:
                 return None
@@ -4529,19 +4578,8 @@ class FleetCompatEngine:
                 )
             if submitted >= notes_deadline:
                 return None
-            notes_gw_args = {
-                "query": query,
-                "limit": notes_limit,
-                "source": "qmd",
-            }
             return self._notes_gateway_runner.submit(
-                functools.partial(
-                    self._invoke_gateway_search,
-                    injected_gw,
-                    query,
-                    notes_limit,
-                    notes_gw_args,
-                ),
+                search_remote_notes,
                 registry=self._runtime.recall_inflight,
                 total_limit=total_cap,
                 reservation_deadline=notes_deadline if wait_for_slot else None,
@@ -4555,7 +4593,10 @@ class FleetCompatEngine:
         memory_hits_list: list[dict[str, Any]] = []
         progress_events: list[dict[str, Any]] = []
 
-        def prepare_memory_recall() -> tuple[dict[str, Any], Lifecycle | None, bool, Any]:
+        def prepare_memory_recall() -> tuple[dict[str, Any], Lifecycle | None, bool, str, Any]:
+            legacy = self._runtime.legacy_privacy()
+            if time.monotonic() >= recall_deadline:
+                raise TimeoutError
             ontology = _expand_ontology_terms(resolved_root, query)
             loaded, wiring_failed = self._load_lifecycle_strict(repository)
             if time.monotonic() >= recall_deadline:
@@ -4566,7 +4607,7 @@ class FleetCompatEngine:
             kernel = self._runtime.build_recall_kernel(
                 repository, include_history=False, include_builtin=True,
             )
-            return ontology, loaded, wiring_failed, kernel
+            return ontology, loaded, wiring_failed, legacy, kernel
 
         shadow_boundary: RecallBoundary | None = None
         preparation_status = "ok"
@@ -4588,7 +4629,7 @@ class FleetCompatEngine:
                 if isinstance(prepared, Exception):
                     raise prepared
                 raise RuntimeError("memory recall setup failed")
-            ontology_info, lifecycle, wiring_failed, kernel = prepared
+            ontology_info, lifecycle, wiring_failed, legacy_privacy, kernel = prepared
             meta_index_stale = wiring_failed or bool(lifecycle is not None and lifecycle.unreadable)
             boundary = RecallBoundary(
                 tier="fast",
@@ -4636,164 +4677,194 @@ class FleetCompatEngine:
                 except Exception:
                     pass
 
-            for hit in cand_hits:
-                if time.monotonic() >= recall_deadline:
-                    raise TimeoutError
-                mem_path = resolved_root / "memories" / f"{hit.memory_id}.md"
-                try:
-                    live = _inspect_live_memory_file(
-                        mem_path,
-                        resolved_root,
-                        legacy_privacy=legacy_privacy,
-                        expected_id=hit.memory_id,
-                    )
-                except FileNotFoundError:
-                    withheld_other_ids.add(hit.memory_id)
-                    continue
-                fm = live.frontmatter
-                if str(fm.get("tenant") or "") != self._tenant:
-                    withheld_tenant_ids.add(live.memory_id)
-                    continue
-                live_source = str(fm.get("source") or "") if "source" in fm else "manual"
-                if self._allowed_sources and live_source not in self._allowed_sources:
-                    withheld_other_ids.add(live.memory_id)
-                    continue
-                if not admits(clearance, live.privacy_level):
-                    withheld_privacy_ids.add(live.memory_id)
-                    continue
-                tags_raw = fm.get("tags") or []
-                tags_list = [str(t) for t in tags_raw] if isinstance(tags_raw, list) else []
-                meta_item, join_failed = _meta_item_for(live.memory_id, tags_list, lifecycle)
-                eff_privacy = live.privacy_level
-                if (
-                    meta_item is not None
-                    and "privacy" in meta_item
-                    and meta_item.get("privacy") is not None
-                ):
-                    meta_priv = _compat_privacy_level(
-                        meta_item.get("privacy"), (), present=True, legacy=legacy_privacy
-                    )
-                    eff_privacy = str(strictest([eff_privacy, meta_priv]))
-                if not admits(clearance, eff_privacy):
-                    withheld_privacy_ids.add(live.memory_id)
-                    continue
-                if join_failed:
-                    withheld_other_ids.add(live.memory_id)
-                    continue
-                eff_lc, sup_by, retired = _evaluate_doc_lifecycle(
-                    fm,
-                    meta_item,
-                    now=now,
-                    as_of=None,
-                    include_history=False,
-                    raw_valid_until=live.raw_valid_until,
-                )
-                if retired:
-                    withheld_retired_ids.add(live.memory_id)
-                    continue
-                doc_ts = (
-                    _optional_iso_dt(fm.get("recorded_at"))
-                    or _optional_iso_dt(fm.get("updated_at"))
-                    or _optional_iso_dt(fm.get("created_at"))
-                )
-                if since_dt is not None and doc_ts is not None and doc_ts < since_dt:
-                    continue
-                raw_about = fm.get("about")
-                about_list = (
-                    [raw_about.strip()]
-                    if isinstance(raw_about, str) and raw_about.strip()
-                    else (
-                        [str(a).strip() for a in raw_about if str(a).strip()]
-                        if isinstance(raw_about, list)
-                        else []
-                    )
-                )
-                memory_hits_list.append(
-                    {
-                        "source": "memory",
-                        "id": live.memory_id,
-                        "title": str(fm.get("title") or ""),
-                        "snippet": " ".join(live.body.split())[:400],
-                        "providers": list(hit.providers),
-                        "recall_labels": list(hit.labels),
-                        "recorded_at": readonly.recorded_at_text(fm),
-                        "updated_at": readonly.iso_string(fm.get("updated_at")),
-                        "about": about_list,
-                        "superseded_by": sup_by,
-                        "_ts": doc_ts,
-                        "okf": _okf_block(
-                            fm,
-                            meta_item,
-                            effective_lifecycle=eff_lc,
-                            privacy_level=eff_privacy,
-                        ),
-                    }
-                )
+            def collect_live_hits() -> tuple[
+                list[dict[str, Any]], list[dict[str, Any]], set[str], set[str], set[str], set[str],
+            ]:
+                memory_hits_list: list[dict[str, Any]] = []
+                progress_events: list[dict[str, Any]] = []
+                withheld_privacy_ids: set[str] = set()
+                withheld_tenant_ids: set[str] = set()
+                withheld_retired_ids: set[str] = set()
+                withheld_other_ids: set[str] = set()
 
-            if intent == PROGRESS_INTENT:
-                seen_prog_ev: set[str] = set()
-                for ev in outcome.events:
+                for hit in cand_hits:
                     if time.monotonic() >= recall_deadline:
                         raise TimeoutError
-                    if not ev.memory_id or ev.memory_id in seen_prog_ev:
-                        continue
-                    seen_prog_ev.add(ev.memory_id)
+                    mem_path = resolved_root / "memories" / f"{hit.memory_id}.md"
                     try:
-                        live_ev = _inspect_live_memory_file(
-                            resolved_root / "memories" / f"{ev.memory_id}.md",
+                        live = _inspect_live_memory_file(
+                            mem_path,
                             resolved_root,
                             legacy_privacy=legacy_privacy,
-                            expected_id=ev.memory_id,
+                            expected_id=hit.memory_id,
                         )
                     except FileNotFoundError:
+                        withheld_other_ids.add(hit.memory_id)
                         continue
-                    ev_fm = live_ev.frontmatter
-                    if str(ev_fm.get("tenant") or "") != self._tenant:
+                    if time.monotonic() >= recall_deadline:
+                        raise TimeoutError
+                    fm = live.frontmatter
+                    if str(fm.get("tenant") or "") != self._tenant:
+                        withheld_tenant_ids.add(live.memory_id)
                         continue
-                    ev_source = str(ev_fm.get("source") or "") if "source" in ev_fm else "manual"
-                    if self._allowed_sources and ev_source not in self._allowed_sources:
+                    live_source = str(fm.get("source") or "") if "source" in fm else "manual"
+                    if self._allowed_sources and live_source not in self._allowed_sources:
+                        withheld_other_ids.add(live.memory_id)
                         continue
-                    if not admits(clearance, live_ev.privacy_level):
+                    if not admits(clearance, live.privacy_level):
+                        withheld_privacy_ids.add(live.memory_id)
                         continue
-                    ev_tags_raw = ev_fm.get("tags") or []
-                    ev_tags = (
-                        [str(t) for t in ev_tags_raw] if isinstance(ev_tags_raw, list) else []
-                    )
-                    ev_meta_item, ev_join_failed = _meta_item_for(
-                        live_ev.memory_id, ev_tags, lifecycle
-                    )
-                    if ev_join_failed:
-                        continue
-                    ev_privacy = live_ev.privacy_level
+                    tags_raw = fm.get("tags") or []
+                    tags_list = [str(t) for t in tags_raw] if isinstance(tags_raw, list) else []
+                    meta_item, join_failed = _meta_item_for(live.memory_id, tags_list, lifecycle)
+                    eff_privacy = live.privacy_level
                     if (
-                        ev_meta_item is not None
-                        and "privacy" in ev_meta_item
-                        and ev_meta_item.get("privacy") is not None
+                        meta_item is not None
+                        and "privacy" in meta_item
+                        and meta_item.get("privacy") is not None
                     ):
-                        ev_meta_priv = _compat_privacy_level(
-                            ev_meta_item.get("privacy"), (), present=True, legacy=legacy_privacy
+                        meta_priv = _compat_privacy_level(
+                            meta_item.get("privacy"), (), present=True, legacy=legacy_privacy
                         )
-                        ev_privacy = str(strictest([ev_privacy, ev_meta_priv]))
-                    if not admits(clearance, ev_privacy):
+                        eff_privacy = str(strictest([eff_privacy, meta_priv]))
+                    if not admits(clearance, eff_privacy):
+                        withheld_privacy_ids.add(live.memory_id)
                         continue
-                    _ev_lc, _ev_sup, ev_retired = _evaluate_doc_lifecycle(
-                        ev_fm,
-                        ev_meta_item,
+                    if join_failed:
+                        withheld_other_ids.add(live.memory_id)
+                        continue
+                    eff_lc, sup_by, retired = _evaluate_doc_lifecycle(
+                        fm,
+                        meta_item,
                         now=now,
                         as_of=None,
                         include_history=False,
-                        raw_valid_until=live_ev.raw_valid_until,
+                        raw_valid_until=live.raw_valid_until,
                     )
-                    if ev_retired:
+                    if retired:
+                        withheld_retired_ids.add(live.memory_id)
                         continue
-                    progress_events.append(
+                    doc_ts = (
+                        _optional_iso_dt(fm.get("recorded_at"))
+                        or _optional_iso_dt(fm.get("updated_at"))
+                        or _optional_iso_dt(fm.get("created_at"))
+                    )
+                    if since_dt is not None and doc_ts is not None and doc_ts < since_dt:
+                        continue
+                    raw_about = fm.get("about")
+                    about_list = (
+                        [raw_about.strip()]
+                        if isinstance(raw_about, str) and raw_about.strip()
+                        else (
+                            [str(a).strip() for a in raw_about if str(a).strip()]
+                            if isinstance(raw_about, list)
+                            else []
+                        )
+                    )
+                    memory_hits_list.append(
                         {
-                            "id": live_ev.memory_id,
-                            "title": str(ev_fm.get("title") or ""),
-                            "kind": CHANGE_EVENT_KIND,
-                            "recorded_at": readonly.recorded_at_text(ev_fm),
+                            "source": "memory",
+                            "id": live.memory_id,
+                            "title": str(fm.get("title") or ""),
+                            "snippet": " ".join(live.body.split())[:400],
+                            "providers": list(hit.providers),
+                            "recall_labels": list(hit.labels),
+                            "recorded_at": readonly.recorded_at_text(fm),
+                            "updated_at": readonly.iso_string(fm.get("updated_at")),
+                            "about": about_list,
+                            "superseded_by": sup_by,
+                            "_ts": doc_ts,
+                            "okf": _okf_block(
+                                fm,
+                                meta_item,
+                                effective_lifecycle=eff_lc,
+                                privacy_level=eff_privacy,
+                            ),
                         }
                     )
+
+                if intent == PROGRESS_INTENT:
+                    seen_prog_ev: set[str] = set()
+                    for ev in outcome.events:
+                        if time.monotonic() >= recall_deadline:
+                            raise TimeoutError
+                        if not ev.memory_id or ev.memory_id in seen_prog_ev:
+                            continue
+                        seen_prog_ev.add(ev.memory_id)
+                        try:
+                            live_ev = _inspect_live_memory_file(
+                                resolved_root / "memories" / f"{ev.memory_id}.md",
+                                resolved_root,
+                                legacy_privacy=legacy_privacy,
+                                expected_id=ev.memory_id,
+                            )
+                        except FileNotFoundError:
+                            continue
+                        if time.monotonic() >= recall_deadline:
+                            raise TimeoutError
+                        ev_fm = live_ev.frontmatter
+                        if str(ev_fm.get("tenant") or "") != self._tenant:
+                            continue
+                        ev_source = (
+                            str(ev_fm.get("source") or "") if "source" in ev_fm else "manual"
+                        )
+                        if self._allowed_sources and ev_source not in self._allowed_sources:
+                            continue
+                        if not admits(clearance, live_ev.privacy_level):
+                            continue
+                        ev_tags_raw = ev_fm.get("tags") or []
+                        ev_tags = (
+                            [str(t) for t in ev_tags_raw] if isinstance(ev_tags_raw, list) else []
+                        )
+                        ev_meta_item, ev_join_failed = _meta_item_for(
+                            live_ev.memory_id, ev_tags, lifecycle
+                        )
+                        if ev_join_failed:
+                            continue
+                        ev_privacy = live_ev.privacy_level
+                        if (
+                            ev_meta_item is not None
+                            and "privacy" in ev_meta_item
+                            and ev_meta_item.get("privacy") is not None
+                        ):
+                            ev_meta_priv = _compat_privacy_level(
+                                ev_meta_item.get("privacy"), (), present=True, legacy=legacy_privacy
+                            )
+                            ev_privacy = str(strictest([ev_privacy, ev_meta_priv]))
+                        if not admits(clearance, ev_privacy):
+                            continue
+                        _ev_lc, _ev_sup, ev_retired = _evaluate_doc_lifecycle(
+                            ev_fm,
+                            ev_meta_item,
+                            now=now,
+                            as_of=None,
+                            include_history=False,
+                            raw_valid_until=live_ev.raw_valid_until,
+                        )
+                        if ev_retired:
+                            continue
+                        progress_events.append(
+                            {
+                                "id": live_ev.memory_id,
+                                "title": str(ev_fm.get("title") or ""),
+                                "kind": CHANGE_EVENT_KIND,
+                                "recorded_at": readonly.recorded_at_text(ev_fm),
+                            }
+                        )
+                return (
+                    memory_hits_list, progress_events, withheld_privacy_ids, withheld_tenant_ids,
+                    withheld_retired_ids, withheld_other_ids,
+                )
+
+            if cand_hits or outcome.events:
+                live_scope, live_result = run_source("memory", collect_live_hits)
+                if live_result is None:
+                    scope_rows.append(live_scope)
+                else:
+                    (
+                        memory_hits_list, progress_events, withheld_privacy_ids,
+                        withheld_tenant_ids, withheld_retired_ids, withheld_other_ids,
+                    ) = live_result
         except RecallAdapterError as exc:
             scope_rows.append(SourceScope("memory", "error", exc.code, 0, 0, 0))
         except TimeoutError:
@@ -4866,52 +4937,64 @@ class FleetCompatEngine:
 
         conv_hits_list: list[dict[str, Any]] = []
         conv_scope_row: SourceScope | None = None
-        cfg = _read_vault_yaml_safe(resolved_root) or {}
-        if cfg.get("conversation_store"):
-            if (
-                not caller_app
-                or caller_app.strip().lower() == "operator"
-                or self._operator_init_rejected
-                or getattr(self.gateway, "_operator_init_rejected", False)
-            ):
-                conv_scope_row = SourceScope(
-                    "conversations", "unavailable", "no_caller_app", 0, 0, 0
-                )
-            else:
-                def search_conversations() -> list[dict[str, Any]]:
-                    share = self._runtime.conversation_share(caller_app)
-                    result = share.search(
-                        query, since=since_iso, limit=min(50, max(limit * 3, 20)), offset=0,
-                    )
-                    return list(result.get("results") or [])
+        caller_ready = bool(
+            caller_app
+            and caller_app.strip().lower() != "operator"
+            and not self._operator_init_rejected
+            and not getattr(self.gateway, "_operator_init_rejected", False)
+        )
 
-                conv_scope_row, conv_result = run_source(
-                    "conversations", search_conversations,
-                    error_status="unavailable", error_reason="conversations_unavailable",
-                )
-                if conv_result is not None:
-                    for item in conv_result:
-                        sid = str(item.get("session_id") or "")
-                        if current_session_id and sid == current_session_id:
-                            own_session_excluded += 1
-                            continue
-                        conv_hits_list.append(
-                            {
-                                "source": "conversations",
-                                "app": item.get("app"),
-                                "session_id": sid,
-                                "ref": item.get("ref"),
-                                "role": item.get("role"),
-                                "ts": item.get("ts"),
-                                "snippet": item.get("snippet"),
-                                "providers": ["conversations"],
-                            }
-                        )
+        def search_conversations() -> tuple[list[dict[str, Any]], int, int] | None:
+            cfg = _read_vault_yaml_safe(resolved_root) or {}
+            if not cfg.get("conversation_store"):
+                return None
+            cutoff = min(
+                recall_deadline, started_mono + limits.timeout_for("conversations", math.inf),
+            )
+            if time.monotonic() >= cutoff:
+                raise TimeoutError
+            if not caller_ready:
+                return [], 0, 0
+            share = self._runtime.conversation_share(caller_app)
+            result = share.search(
+                query, since=since_iso, limit=min(50, max(limit * 3, 20)), offset=0,
+            )
+            raw_items = list(result.get("results") or [])
+            hits = []
+            excluded = 0
+            for item in raw_items:
+                if current_session_id and str(item.get("session_id") or "") == current_session_id:
+                    excluded += 1
+                    continue
+                hits.append({
+                    "source": "conversations",
+                    "app": item.get("app"),
+                    "session_id": item.get("session_id"),
+                    "ref": item.get("ref"),
+                    "role": item.get("role"),
+                    "ts": item.get("ts"),
+                    "snippet": item.get("snippet"),
+                    "providers": ["conversations"],
+                })
+            return hits, excluded, len(raw_items)
+
+        if wiring_error is None and time.monotonic() < recall_deadline:
+            conv_scope_row, conv_result = run_source(
+                "conversations", search_conversations,
+                error_status="unavailable", error_reason="conversations_unavailable",
+            )
+            if conv_result is not None:
+                conv_hits_list, own_session_excluded, candidates = conv_result
+                if caller_ready:
                     conv_scope_row = replace(
-                        conv_scope_row,
-                        candidate_count=len(conv_result),
-                        hit_count=len(conv_hits_list),
+                        conv_scope_row, candidate_count=candidates, hit_count=len(conv_hits_list),
                     )
+                else:
+                    conv_scope_row = SourceScope(
+                        "conversations", "unavailable", "no_caller_app", 0, 0, 0,
+                    )
+            elif conv_scope_row.status in {"ok", "busy"}:
+                conv_scope_row = None
 
         # Make one bounded reservation attempt after the other sources if the first was busy.
         if use_remote_notes_gw and (notes_pending is None or notes_pending.busy):
@@ -4935,66 +5018,20 @@ class FleetCompatEngine:
                 notes_scope_row = SourceScope(
                     "notes", "timeout", "source_timeout:notes", 0, elapsed_notes_ms, 0
                 )
-            elif (
-                n_status != "ok"
-                or not isinstance(n_val, Mapping)
-                or n_val.get("ok") is False
-                or (
-                    n_val.get("results") is not None
-                    and not isinstance(n_val.get("results"), (list, tuple))
-                )
-            ):
+            elif n_status != "ok":
                 notes_scope_row = SourceScope(
                     "notes", "error", "source_error:notes", 0, elapsed_notes_ms, 0
                 )
             else:
-                gw_clearance = self._notes_gateway_clearance()
-                gw_legacy = self._qmd_legacy_privacy()
-                raw_gw_items = list(n_val.get("results") or [])
-                for raw_item in raw_gw_items:
-                    norm_hit, withheld_path = self._normalize_gateway_hit(
-                        raw_item,
-                        source_name="notes",
-                        clearance=gw_clearance,
-                        legacy_privacy=gw_legacy,
-                    )
-                    if withheld_path is not None:
-                        withheld_note_paths.add(withheld_path)
-                        continue
-                    if norm_hit is None:
-                        continue
-                    note_hits_list.append(
-                        {
-                            "source": "notes",
-                            "path": norm_hit["path"],
-                            "title": norm_hit["title"],
-                            "snippet": norm_hit["snippet"][:400],
-                            "providers": ["notes"],
-                        }
-                    )
-                raw_gw_errors = n_val.get("errors")
-                has_gw_errors = bool(n_val.get("degraded")) or (
-                    isinstance(raw_gw_errors, (list, tuple))
-                    and any(str(e).strip() for e in raw_gw_errors)
+                note_hits_list, withheld_note_paths, candidates, has_errors = n_val
+                notes_scope_row = SourceScope(
+                    "notes",
+                    "error" if has_errors else "ok",
+                    "source_error:notes" if has_errors else "",
+                    candidates,
+                    elapsed_notes_ms,
+                    len(note_hits_list),
                 )
-                if has_gw_errors:
-                    notes_scope_row = SourceScope(
-                        "notes",
-                        "error",
-                        "source_error:notes",
-                        len(raw_gw_items),
-                        elapsed_notes_ms,
-                        len(note_hits_list),
-                    )
-                else:
-                    notes_scope_row = SourceScope(
-                        "notes",
-                        "ok",
-                        "",
-                        len(raw_gw_items),
-                        elapsed_notes_ms,
-                        len(note_hits_list),
-                    )
 
         if notes_scope_row is not None:
             scope_rows.append(notes_scope_row)
@@ -5138,10 +5175,21 @@ class FleetCompatEngine:
         if intent == PROGRESS_INTENT:
             payload["events"] = progress_events[:5]
         if shadow_boundary is not None and recall_wiring is not None:
-            self._record_compat_recall_shadow(
+            record_shadow = functools.partial(
+                self._record_compat_recall_shadow,
                 repository, recall_wiring, shadow_boundary, query, memory_hits_list,
                 degraded_map, started_mono, clearance, legacy_privacy, lifecycle,
             )
+            if limits.total_timeout_set and limits.adapter_mode == "on":
+                if limits.shadow_log is not None:
+                    run_source(
+                        "shadow", functools.partial(
+                            record_shadow, may_append=lambda: time.monotonic() < recall_deadline,
+                        ),
+                    )
+                    payload["elapsed_ms"] = int((time.monotonic() - started_mono) * 1000)
+            else:
+                record_shadow()
         return payload
 
     def _record_compat_recall_shadow(
@@ -5156,6 +5204,8 @@ class FleetCompatEngine:
         clearance: frozenset[str],
         legacy_privacy: str,
         lifecycle: Lifecycle | None,
+        *,
+        may_append: Callable[[], bool] | None = None,
     ) -> None:
         if wiring.shadow_log is None or wiring.adapter_mode == "off":
             return
@@ -5199,6 +5249,7 @@ class FleetCompatEngine:
             wiring, repository, query, "memory", [str(row["id"]) for row in memory_rows],
             degraded, started=started, timeout=boundary.total_timeout_seconds,
             evaluate=evaluate_adapters, keep=keep,
+            **({"may_append": may_append} if may_append is not None else {}),
         )
 
     # --- (10)-(13) conversation_* + conversations_* -------------------------

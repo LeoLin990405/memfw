@@ -1767,6 +1767,8 @@ def test_fleet_recall_discards_notes_finished_late_before_collection(
     [
         ("mapping", "source_error:qmd"),
         ("tuple", "source_error:qmd"),
+        ("missing-hit-fields", "source_error:qmd"),
+        ("invalid-hit-types", "source_error:qmd"),
         ("factory", "config_error"),
         ("factory-exit", "config_error"),
         ("search-property", "config_error"),
@@ -1800,6 +1802,13 @@ def factory(options):
         def search(self, query, limit):
             if mode == "mapping":
                 return {"ok": False, "error": marker, "errors": [marker], "reason_code": marker}
+            if mode == "missing-hit-fields":
+                return [{"path": "synthetic.md", "privacy": "public", "reason_code": marker}]
+            if mode == "invalid-hit-types":
+                return [{
+                    "path": "synthetic.md", "title": marker, "score": "bad", "snippet": "",
+                    "privacy": "public",
+                }]
             return () if mode == "tuple" else []
 
         def read(self, path):
@@ -1832,6 +1841,9 @@ def factory(options):
             "query": "synthetic",
         }}},
         {"id": 3, "method": "tools/list"},
+        {"id": 4, "method": "tools/call", "params": {"name": "recall", "arguments": {
+            "query": "synthetic",
+        }}},
     ]
     run = subprocess.run(
         [str(Path(sys.executable).parent / "memfw-mcp"), "--root", str(vault)],
@@ -1853,6 +1865,10 @@ def factory(options):
     assert notes.get("reason_code") == reason
     assert responses[2]["isError"] is False
     assert "memory_search" in {tool["name"] for tool in responses[3]["tools"]}
+    recall = json.loads(responses[4]["content"][0]["text"])
+    assert responses[4]["isError"] is False
+    if reason is not None:
+        assert recall["degraded"]["notes"] == "source_error:notes"
 
 
 def test_legacy_injected_search_envelope_is_preserved(
@@ -2050,3 +2066,130 @@ def test_fleet_recall_gateway_timeout_starts_at_its_first_slot_attempt(
     assert not failed
     assert {item["source"] for item in payload["results"]} == {"memory", "notes"}
     assert payload["degraded"] == {}
+
+
+@pytest.mark.parametrize(
+    ("stage", "sources", "timeout_source"),
+    [
+        ("memory", {"notes"}, "memory"),
+        ("progress", {"notes"}, "memory"),
+        ("notes", {"memory"}, "notes"),
+        ("config", {"memory", "notes"}, "conversations"),
+    ],
+)
+def test_fleet_recall_deadline_covers_live_processing(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    stage: str,
+    sources: set[str],
+    timeout_source: str,
+) -> None:
+    from memfw.runtime import fleet_compat
+
+    vault = _init_vault_with_memory(tmp_path / "vault", {
+        "legacy_privacy_default": "public",
+        "mcp": {"fleet_compat": True, "notes_gateway": {
+            "factory": f"{__name__}:make_slow_or_error_gateway",
+            "options": {"mode": "parallel"},
+        }},
+        "runtime": {"recall": {"total_timeout_seconds": 0.20, "max_inflight": 2}},
+    })
+    gateway = Gateway(vault)
+    gateway.runtime.ensure_index(Repository(vault))
+    entered, release, returned = threading.Event(), threading.Event(), threading.Event()
+
+    def stall(original: Any) -> Any:
+        def wrapped(*args: Any, **kwargs: Any) -> Any:
+            entered.set()
+            release.wait(1)
+            try:
+                return original(*args, **kwargs)
+            finally:
+                returned.set()
+
+        return wrapped
+
+    arguments = {"query": "calibration"}
+    if stage == "progress":
+        from types import SimpleNamespace
+
+        event = SimpleNamespace(memory_id="mem-cal-01")
+        kernel = SimpleNamespace(
+            providers={"fts": None},
+            search=lambda *_args: SimpleNamespace(scope=(), hits=(), events=(event,)),
+        )
+        monkeypatch.setattr(gateway.runtime, "build_recall_kernel", lambda *_a, **_kw: kernel)
+        arguments["intent"] = "progress"
+
+    if stage in {"memory", "progress"}:
+        name = "_inspect_live_memory_file"
+        monkeypatch.setattr(fleet_compat, name, stall(getattr(fleet_compat, name)))
+    elif stage == "notes":
+        name = "_normalize_gateway_hit"
+        monkeypatch.setattr(
+            fleet_compat.FleetCompatEngine, name,
+            stall(getattr(fleet_compat.FleetCompatEngine, name)),
+        )
+    else:
+        name = "_read_vault_yaml_safe"
+        monkeypatch.setattr(fleet_compat, name, stall(getattr(fleet_compat, name)))
+
+    try:
+        payload, failed = _call_tool(gateway, "recall", arguments, capsys=capsys)
+        assert not failed
+        assert entered.is_set() and not returned.is_set()
+        registry = gateway.runtime.recall_inflight
+        with registry.lock:
+            assert registry.counts[f"source:{timeout_source}"] == 1
+        assert {item["source"] for item in payload["results"]} == sources
+        assert payload["degraded"][timeout_source] == f"source_timeout:{timeout_source}"
+        assert payload["output_meta"]["withheld"] == {
+            "privacy": 0, "tenant": 0, "retired": 0, "other": 0,
+        }
+        if stage == "progress":
+            assert payload["events"] == []
+    finally:
+        release.set()
+        assert returned.wait(2)
+
+
+def test_fleet_recall_total_deadline_prevents_late_on_log(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from memfw.runtime import recall_shadow
+
+    log = tmp_path.resolve() / "outside" / "recall.jsonl"
+    vault = _init_vault_with_memory(tmp_path / "vault", {
+        "legacy_privacy_default": "public",
+        "mcp": {"fleet_compat": True},
+        "runtime": {"recall": {
+            "adapter_mode": "on", "shadow_log": str(log), "total_timeout_seconds": 0.20,
+            "max_inflight": 1,
+        }},
+    })
+    gateway = Gateway(vault)
+    gateway.runtime.ensure_index(Repository(vault))
+    entered, release, returned = threading.Event(), threading.Event(), threading.Event()
+    append = recall_shadow.append_recall_shadow
+
+    def blocked_append(*args: Any, **kwargs: Any) -> Any:
+        entered.set()
+        release.wait(1)
+        try:
+            return append(*args, **kwargs)
+        finally:
+            returned.set()
+
+    monkeypatch.setattr(recall_shadow, "append_recall_shadow", blocked_append)
+    try:
+        payload, failed = _call_tool(gateway, "recall", {"query": "calibration"}, capsys=capsys)
+        assert not failed and entered.is_set() and not returned.is_set()
+        registry = gateway.runtime.recall_inflight
+        with registry.lock:
+            assert registry.counts["source:shadow"] == 1
+        assert [item["id"] for item in payload["results"]] == ["mem-cal-01"]
+    finally:
+        release.set()
+        assert returned.wait(2)
+    assert not log.exists() or log.read_bytes() == b""
