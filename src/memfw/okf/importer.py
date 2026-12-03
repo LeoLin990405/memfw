@@ -38,7 +38,7 @@ import yaml
 
 from memfw.core.errors import MemfwError
 from memfw.core.repository import Repository
-from memfw.ports.privacy import imported_value
+from memfw.ports.privacy import imported_value, tag_levels
 from memfw.ports.staging import trash_staged_file
 from memfw.ports.write_gate import (
     WriteGateHook,
@@ -69,6 +69,7 @@ from .profile import (
     NoAliasLoader,
     is_absent,
     is_valid_date_or_offset_datetime,
+    normalize_tags_value,
 )
 
 #: Namespace prefix for ``okf_import.bundle_key`` provenance identifiers.
@@ -480,28 +481,65 @@ class _Planned:
 _PRIVACY_STRICTNESS = {"public": 0, "shared": 1, "local-private": 2}
 
 
-def _imported_privacy(raw_memfw: Any, front: dict[str, Any] | None = None) -> str | None:
-    """Privacy level of an imported concept (MM0 + okf-profile-v1 §2.2), carried to candidate.
+def _imported_sensitivity_scalar(raw: Any) -> str:
+    """Resolve one present sensitivity scalar; anything unrecognised fails closed."""
+    if isinstance(raw, str):
+        folded = raw.strip().lower()
+        if folded == "public":
+            return "public"
+        if folded in {"shared", "fleet"}:
+            return "shared"
+        if folded in {"local-private", "private"}:
+            return "local-private"
+    return "local-private"
 
-    Reads ``x-memfw-privacy``, top-level ``privacy``, and legacy ``memfw.privacy``.
-    When multiple are present and disagree, takes the more restrictive value (§2.2).
-    Absent → ``None`` (the vault's defaults apply when a human applies it).
-    Present but not one of the three levels → ``local-private``: an untrusted
-    bundle can never loosen what it does not spell correctly.
+
+def _imported_sensitivity_values(raw: Any) -> list[str]:
+    """Resolve a present ``x-memfw-sensitivity`` / ``sensitivity`` value (fail closed)."""
+    if isinstance(raw, list):
+        if not raw:
+            return ["local-private"]
+        return [_imported_sensitivity_scalar(item) for item in raw]
+    return [_imported_sensitivity_scalar(raw)]
+
+
+def _imported_privacy(raw_memfw: Any, front: dict[str, Any] | None = None) -> str | None:
+    """Privacy level of an imported concept (MM0 + okf-profile-v1 §2.2 + catalog-v1 §4).
+
+    Reads ``x-memfw-privacy``, top-level ``privacy``, legacy ``memfw.privacy``,
+    ``x-memfw-sensitivity``, top-level ``sensitivity``, and legacy ``memfw.sensitivity``.
+    When multiple are present, takes the strictest resulting level.
+    Absent everywhere → ``None`` (the vault's defaults apply when a human applies it).
+    Present with blank/empty/null/empty-collection or unrecognised value →
+    ``local-private`` (fail closed: an untrusted bundle can never loosen what it
+    does not spell correctly).
     """
-    raw_candidates: list[Any] = []
+    resolved_levels: list[str] = []
     if isinstance(front, dict):
-        if "x-memfw-privacy" in front and not is_absent(front.get("x-memfw-privacy")):
-            raw_candidates.append(front.get("x-memfw-privacy"))
-        if "privacy" in front and not is_absent(front.get("privacy")):
-            raw_candidates.append(front.get("privacy"))
-    if isinstance(raw_memfw, dict) and "privacy" in raw_memfw:
-        raw_candidates.append(raw_memfw.get("privacy"))
-    if not raw_candidates:
+        if "x-memfw-privacy" in front:
+            resolved_levels.append(
+                imported_value(front.get("x-memfw-privacy")) or "local-private"
+            )
+        if "privacy" in front:
+            resolved_levels.append(imported_value(front.get("privacy")) or "local-private")
+        if "x-memfw-sensitivity" in front:
+            resolved_levels.extend(
+                _imported_sensitivity_values(front.get("x-memfw-sensitivity"))
+            )
+        if "sensitivity" in front:
+            resolved_levels.extend(_imported_sensitivity_values(front.get("sensitivity")))
+        if "tags" in front:
+            for tag_level in tag_levels(normalize_tags_value(front.get("tags"))):
+                resolved_levels.append(
+                    "local-private" if tag_level == "unknown" else tag_level
+                )
+    if isinstance(raw_memfw, dict):
+        if "privacy" in raw_memfw:
+            resolved_levels.append(imported_value(raw_memfw.get("privacy")) or "local-private")
+        if "sensitivity" in raw_memfw:
+            resolved_levels.extend(_imported_sensitivity_values(raw_memfw.get("sensitivity")))
+    if not resolved_levels:
         return None
-    resolved_levels = [
-        imported_value(raw) or "local-private" for raw in raw_candidates
-    ]
     return max(resolved_levels, key=lambda lvl: _PRIVACY_STRICTNESS.get(lvl, 2))
 
 
