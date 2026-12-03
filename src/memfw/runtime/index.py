@@ -14,11 +14,35 @@ from memfw.index import MemoryIndex
 def _indexed_ids(path: Path) -> set[str] | None:
     """Memory ids in the index, or None when it cannot be read."""
 
+    if path.is_symlink() or not path.is_file():
+        return None
     try:
         with closing(sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True)) as db:
+            db.execute("PRAGMA query_only = ON")
             return {str(row[0]) for row in db.execute("SELECT id FROM memory_rows")}
     except (OSError, sqlite3.Error):
         return None
+
+
+def is_search_index_fresh(repository: Repository) -> bool:
+    """Return True when the disposable search index exists and matches memories/."""
+
+    path = repository.index_path
+    if path.is_symlink() or not path.is_file() or not MemoryIndex(path).schema_is_current():
+        return False
+    if repository.memories_dir.is_dir():
+        indexed_at = path.stat().st_mtime
+        stems: set[str] = set()
+        with os.scandir(repository.memories_dir) as entries:
+            for item in entries:
+                if not item.name.endswith(".md"):
+                    continue
+                stems.add(item.name[: -len(".md")])
+                if item.stat(follow_symlinks=False).st_mtime > indexed_at:
+                    return False
+        if repository.memories_dir.stat().st_mtime > indexed_at:
+            return _indexed_ids(path) == stems
+    return True
 
 
 def ensure_search_index(repository: Repository) -> None:
@@ -35,24 +59,9 @@ def ensure_search_index(repository: Repository) -> None:
     triggers one rebuild per directory change, never one per search.
     """
 
-    path = repository.index_path
-    stale = not path.is_file() or not MemoryIndex(path).schema_is_current()
-    if not stale and repository.memories_dir.is_dir():
-        indexed_at = path.stat().st_mtime
-        stems: set[str] = set()
-        with os.scandir(repository.memories_dir) as entries:
-            for item in entries:
-                if not item.name.endswith(".md"):
-                    continue
-                stems.add(item.name[: -len(".md")])
-                if item.stat(follow_symlinks=False).st_mtime > indexed_at:
-                    stale = True
-                    break
-        if not stale and repository.memories_dir.stat().st_mtime > indexed_at:
-            stale = _indexed_ids(path) != stems
-    if stale:
+    if not is_search_index_fresh(repository):
         repository.init()
-        MemoryIndex(path).rebuild(repository)
+        MemoryIndex(repository.index_path).rebuild(repository)
 
 
-__all__ = ["ensure_search_index"]
+__all__ = ["ensure_search_index", "is_search_index_fresh"]

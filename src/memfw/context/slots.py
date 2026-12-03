@@ -128,6 +128,7 @@ DEGRADED_ERROR = "error"
 DEGRADED_BUSY = "busy"
 DEGRADED_INVALID = "invalid"
 DEGRADED_UNAVAILABLE = "unavailable"
+DEGRADED_INDEX_UNAVAILABLE = "index_unavailable"
 #: The vault has a pending transaction (``memfw recover`` first).
 DEGRADED_PENDING_RECOVERY = "pending_recovery"
 #: Other vault errors (``memfw.core.errors``), by class.
@@ -533,6 +534,7 @@ __all__ = [
     "DEFAULT_SLOTS",
     "DEGRADED_BUSY",
     "DEGRADED_ERROR",
+    "DEGRADED_INDEX_UNAVAILABLE",
     "DEGRADED_INTEGRITY",
     "DEGRADED_INVALID",
     "DEGRADED_NOT_FOUND",

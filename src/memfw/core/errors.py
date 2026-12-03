@@ -12,3 +12,7 @@ class NotFoundError(MemfwError):
 
 class DeletedContentUnavailable(MemfwError):
     pass
+
+
+class SearchIndexUnavailableError(MemfwError):
+    pass
