@@ -1271,6 +1271,21 @@ def _meta_privacy_admitted(
     return bool(admits(clearance, eff_privacy)), eff_privacy
 
 
+def _cjk_short_meta_admission(
+    lifecycle: Lifecycle | None, clearance: frozenset[str], legacy_privacy: str
+) -> readonly.CjkShortAdmission | None:
+    if lifecycle is None or (lifecycle.meta is None and not lifecycle.unreadable):
+        return None
+
+    def keep(memory_id: str, payload: Mapping[str, Any]) -> bool:
+        item, join_failed = _meta_item_for(memory_id, payload["tags"], lifecycle)
+        return not join_failed and _meta_privacy_admitted(
+            payload["privacy"], item, clearance, legacy_privacy
+        )[0]
+
+    return keep
+
+
 def _strongest_lifecycle_value(lifecycles: Sequence[str]) -> str | None:
     if not lifecycles:
         return None
@@ -2331,6 +2346,10 @@ class FleetCompatEngine:
 
         fetch_limit = min(50, max(limit, 20))
         caller_app = self._bound_caller_app()
+        cjk_short_admission = _cjk_short_meta_admission(lifecycle, clearance, legacy_privacy)
+        search_admission = (
+            {"cjk_short_admission": cjk_short_admission} if cjk_short_admission is not None else {}
+        )
         base_payload: dict[str, Any] = self._runtime.search(
             query,
             fetch_limit,
@@ -2347,6 +2366,7 @@ class FleetCompatEngine:
             include_change_events=include_change_events,
             intent=intent_raw,
             search_scope=search_scope,
+            **search_admission,
         )
 
         withheld_privacy = 0
@@ -2399,6 +2419,8 @@ class FleetCompatEngine:
                     as_of=as_of,
                     scope=probe_scope,
                     clearance=None,
+                    cjk_short_clearance=clearance,
+                    cjk_short_admission=cjk_short_admission,
                     include_change_events=include_change_events,
                 )
                 probe_results = list(probe_payload.get("results") or [])
@@ -4612,8 +4634,15 @@ class FleetCompatEngine:
             self._runtime.ensure_index(repository)
             if time.monotonic() >= memory_deadline:
                 raise TimeoutError
+            cjk_short_admission = _cjk_short_meta_admission(loaded, clearance, legacy)
+            search_admission = (
+                {"cjk_short_admission": cjk_short_admission}
+                if cjk_short_admission is not None
+                else {}
+            )
             kernel = self._runtime.build_recall_kernel(
                 repository, include_history=False, include_builtin=True,
+                **search_admission,
             )
             return ontology, loaded, wiring_failed, legacy, kernel
 

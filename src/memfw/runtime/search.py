@@ -1011,6 +1011,7 @@ def _fts_raw(
     fts_scope: str,
     include_change_events: bool | None,
     client_message: ClientMessage,
+    cjk_short_admission: readonly.CjkShortAdmission | None = None,
 ) -> dict[str, Any]:
     runtime.ensure_index(repository)
     # With an allow-list and no explicit source, ask the shared reader
@@ -1031,6 +1032,8 @@ def _fts_raw(
     extra_kwargs: dict[str, Any] = {}
     if supports_inc and include_change_events is not None:
         extra_kwargs["include_change_events"] = include_change_events
+    if cjk_short_admission is not None:
+        extra_kwargs["cjk_short_admission"] = cjk_short_admission
     for each in dict.fromkeys(sources):
         payload = readonly.search_vault(
             repository.root,
@@ -1103,6 +1106,7 @@ def _single_mode_channel(
     target_scope: str,
     include_change_events: bool,
     client_message: ClientMessage,
+    cjk_short_admission: readonly.CjkShortAdmission | None = None,
 ) -> tuple[
     dict[str, Any], list[dict[str, Any]], list[Any], str | None, list[dict[str, Any]] | None
 ]:
@@ -1136,6 +1140,7 @@ def _single_mode_channel(
             fts_scope=fts_scope,
             include_change_events=include_arg,
             client_message=client_message,
+            cjk_short_admission=cjk_short_admission,
         )
         rows = _build_rows(repository, result["results"], why="lexical")
         rows = _cleared_rows(runtime, repository, rows)
@@ -1160,6 +1165,7 @@ def _single_mode_channel(
                     fts_scope="events",
                     include_change_events=None,
                     client_message=client_message,
+                    cjk_short_admission=cjk_short_admission,
                 )["results"]
             built_events = _build_rows(repository, raw_events, why="lexical")
             cleared_events = _cleared_rows(runtime, repository, built_events)
@@ -1291,6 +1297,7 @@ def _single_mode_channel(
             fts_scope="events",
             include_change_events=None,
             client_message=client_message,
+            cjk_short_admission=cjk_short_admission,
         )
         rows = _build_rows(repository, fts_events["results"], why="lexical")
         rows = _cleared_rows(runtime, repository, rows)
@@ -1329,6 +1336,7 @@ def memory_search(
     include_change_events: bool = False,
     intent: str | None = None,
     search_scope: str | None = None,
+    cjk_short_admission: readonly.CjkShortAdmission | None = None,
 ) -> dict[str, Any]:
     """One ``memory_search`` call on the caller's open vault.
 
@@ -1357,6 +1365,7 @@ def memory_search(
             policy=policy,
             client_message=client_message,
             change_event_mode=change_event_mode,
+            cjk_short_admission=cjk_short_admission,
         )
         if _is_fatal_embedder_mismatch(two_stage_payload):
             _attach_scope_rows(two_stage_payload, doc_scope, None)
@@ -1379,6 +1388,7 @@ def memory_search(
                 policy=policy,
                 client_message=client_message,
                 change_event_mode="only",
+                cjk_short_admission=cjk_short_admission,
             )
             if _is_fatal_embedder_mismatch(events_payload):
                 two_stage_payload["results"] = []
@@ -1427,6 +1437,7 @@ def memory_search(
         target_scope=main_target,
         include_change_events=main_include,
         client_message=client_message,
+        cjk_short_admission=cjk_short_admission,
     )
     if "embedder_mismatch" in result.get("errors", []):
         # A closed semantic projection has no page to supplement. In particular,
@@ -1494,6 +1505,7 @@ def memory_search(
                 target_scope="events",
                 include_change_events=True,
                 client_message=client_message,
+                cjk_short_admission=cjk_short_admission,
             )
             if "embedder_mismatch" in evt_res.get("errors", []):
                 return {
@@ -1563,6 +1575,7 @@ def _search_two_stage(
     policy: str,
     client_message: ClientMessage,
     change_event_mode: str = "exclude",
+    cjk_short_admission: readonly.CjkShortAdmission | None = None,
 ) -> dict[str, Any]:
     """``mode=two_stage``: recall through the coordinator, then build rows.
 
@@ -1596,6 +1609,8 @@ def _search_two_stage(
     recall_kwargs: dict[str, Any] = {}
     if _supports_kwarg(runtime.recall, "change_event_mode"):
         recall_kwargs["change_event_mode"] = change_event_mode
+    if cjk_short_admission is not None:
+        recall_kwargs["cjk_short_admission"] = cjk_short_admission
     outcome = runtime.recall(
         repository,
         query,

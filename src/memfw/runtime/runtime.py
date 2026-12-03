@@ -36,7 +36,7 @@ from memfw.context import (
 from memfw.core.errors import MemfwError, NotFoundError
 from memfw.core.models import EventKind, MemoryDocument, Tier
 from memfw.core.repository import Repository
-from memfw.index.readonly import vault_legacy_privacy
+from memfw.index.readonly import CjkShortAdmission, vault_legacy_privacy
 from memfw.ports.context import ContextPack, ContextSlotProvider, SlotRequest
 from memfw.ports.fts import (
     DEFAULT_FTS_TERM_FALLBACK,
@@ -540,6 +540,7 @@ class Runtime:
         include_change_events: bool = False,
         intent: str | None = None,
         search_scope: str | None = None,
+        cjk_short_admission: CjkShortAdmission | None = None,
     ) -> dict[str, Any]:
         """``memory_search``: check the arguments, open the vault, run ``mode``.
 
@@ -604,6 +605,7 @@ class Runtime:
             include_change_events=include_change_events,
             intent=intent,
             search_scope=search_scope,
+            cjk_short_admission=cjk_short_admission,
         )
         accounting = count_vault_searchable(self._visible_vault_documents(repository))
         health_kwargs: dict[str, Any] = {}
@@ -882,6 +884,7 @@ class Runtime:
         provider_timeout: float | None = None,
         source_timeouts: dict[str, float] | None = None,
         max_inflight: int = 1,
+        cjk_short_admission: CjkShortAdmission | None = None,
     ) -> tuple[list[Any], dict[str, Any]]:
         """The ``two_stage`` providers and their configs for one call.
 
@@ -923,6 +926,8 @@ class Runtime:
             fts_kwargs["term_fallback"] = term_fallback
         if self.clearance is not None and _supports_kwarg(FtsProvider, "cjk_short_clearance"):
             fts_kwargs["cjk_short_clearance"] = self.clearance
+        if cjk_short_admission is not None and _supports_kwarg(FtsProvider, "cjk_short_admission"):
+            fts_kwargs["cjk_short_admission"] = cjk_short_admission
 
         providers: list[Any] = [
             FtsProvider(
@@ -1123,6 +1128,7 @@ class Runtime:
         as_of: datetime | None,
         scope: str,
         change_event_mode: str = "exclude",
+        cjk_short_admission: CjkShortAdmission | None = None,
     ) -> RecallOutcome:
         """Run the ``two_stage`` providers through the coordinator.
 
@@ -1198,6 +1204,8 @@ class Runtime:
             provider_kwargs["change_event_mode"] = change_event_mode
         if _supports_kwarg(self._two_stage_providers, "term_fallback"):
             provider_kwargs["term_fallback"] = resolved_term_fallback
+        if cjk_short_admission is not None:
+            provider_kwargs["cjk_short_admission"] = cjk_short_admission
         providers, configs = self._two_stage_providers(
             root,
             source=source,
@@ -1612,6 +1620,7 @@ class Runtime:
         include_builtin: bool = True,
         shadow: bool = False,
         timer: Callable[[], float] | None = None,
+        cjk_short_admission: CjkShortAdmission | None = None,
     ) -> RecallKernel:
         """Assemble an opt-in ``RecallKernel`` with built-in and configured adapters."""
 
@@ -1634,6 +1643,8 @@ class Runtime:
             provider_kwargs: dict[str, Any] = {}
             if _supports_kwarg(self._two_stage_providers, "term_fallback"):
                 provider_kwargs["term_fallback"] = resolved_term_fallback
+            if cjk_short_admission is not None:
+                provider_kwargs["cjk_short_admission"] = cjk_short_admission
             providers, configs = self._two_stage_providers(
                 root,
                 source=source,

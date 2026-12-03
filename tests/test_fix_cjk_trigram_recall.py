@@ -610,11 +610,15 @@ def test_short_cjk_ignores_nonregular_markdown_in_admission_scan(
 
 
 @pytest.mark.parametrize(
-    ("fleet_compat", "tool", "arguments"),
+    ("fleet_compat", "tool", "arguments", "sidecar_private"),
     [
-        (False, "memory_search", {"mode": "two_stage"}),
-        (True, "memory_search", {"mode": "two_stage"}),
-        (True, "recall", {}),
+        (False, "memory_search", {"mode": "two_stage"}, False),
+        (True, "memory_search", {"mode": "two_stage"}, False),
+        (True, "recall", {}, False),
+        (True, "memory_search", {"mode": "fts"}, True),
+        (True, "memory_search", {"mode": "fts", "status": "confirmed"}, True),
+        (True, "memory_search", {"mode": "two_stage"}, True),
+        (True, "recall", {}, True),
     ],
 )
 def test_public_mcp_ranking_ignores_denied_short_cjk_rows(
@@ -623,6 +627,7 @@ def test_public_mcp_ranking_ignores_denied_short_cjk_rows(
     fleet_compat: bool,
     tool: str,
     arguments: dict[str, str],
+    sidecar_private: bool,
 ) -> None:
     from memfw.mcp.server import Gateway
 
@@ -632,6 +637,35 @@ def test_public_mcp_ranking_ignores_denied_short_cjk_rows(
         privacy="public",
     )
     repo = Repository(root)
+    metadata = []
+
+    def write_sidecar() -> None:
+        status = root / "status"
+        status.mkdir(exist_ok=True)
+        (status / "memory-meta-index.json").write_text(
+            json.dumps({"items": metadata}), encoding="utf-8"
+        )
+
+    if "status" in arguments:
+        # Twenty higher-scoring rows fill the base page. The compatible FTS
+        # probe supplies the two lower-scoring rows after the status filter.
+        for identifier in ("both", "one"):
+            relative = f"{identifier}.md"
+            repo.update(identifier, tags=[f"fleet_path:{relative}"])
+            metadata.append({"path": relative, "okf_status": "confirmed"})
+        for i in range(20):
+            repo.add(
+                "备份迁移",
+                "备份迁移" * 30,
+                memory_id=f"decoy-{i:02}",
+                tenant="synth-tenant",
+                privacy="public",
+            )
+        write_sidecar()
+        MemoryIndex(repo.index_path).rebuild(repo)
+        base = search_vault(root, "备份迁移", tenant="synth-tenant", limit=20)
+        assert len(base["results"]) == 20
+        assert all(row["id"].startswith("decoy-") for row in base["results"])
 
     def results() -> list[tuple[str, float, float | None]]:
         gateway = Gateway(
@@ -653,13 +687,18 @@ def test_public_mcp_ranking_ignores_denied_short_cjk_rows(
     before = results()
     assert [identifier for identifier, _, _ in before] == ["both", "one"]
     for i in range(6):
+        relative = f"synthetic-{i}.md"
         repo.add(
             "内部",
             "备份",
             memory_id=f"private-{i}",
             tenant="synth-tenant",
-            privacy="local-private",
+            privacy="public" if sidecar_private else "local-private",
+            tags=[f"fleet_path:{relative}"] if sidecar_private else [],
         )
+        metadata.append({"path": relative, "privacy": "local-private"})
+    if sidecar_private:
+        write_sidecar()
     MemoryIndex(repo.index_path).rebuild(repo)
     after = results()
     assert {identifier for identifier, _, _ in after} == {"both", "one"}

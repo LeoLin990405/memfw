@@ -82,6 +82,7 @@ def _load_read_path() -> Any:
 read_path = _load_read_path()
 
 _SEARCHABLE_DOC_SCOPES = frozenset({"memories", "events", "all"})
+CjkShortAdmission = Callable[[str, Mapping[str, Any]], bool]
 
 
 def _load_searchable() -> tuple[str, str, Callable[[Any], bool]]:
@@ -1193,6 +1194,7 @@ def _alias_expansion(
     doc_scope: str = "memories",
     include_change_events: bool = False,
     events: list[dict[str, Any]] | None = None,
+    extra_admission: CjkShortAdmission | None = None,
 ) -> tuple[list[dict[str, Any]], str | None]:
     """Fuse alias hits into ``results``. No ``concepts/`` directory costs one stat.
 
@@ -1260,6 +1262,8 @@ def _alias_expansion(
                 continue
             if not read_path.admits(clearance, payload["privacy"]):
                 continue
+        if extra_admission is not None and not extra_admission(memory_id, payload):
+            continue
         meta = read_metadata(base / "memories" / f"{memory_id}.md")
         if source and str(meta.get("source") or "") != source:
             continue
@@ -1404,6 +1408,7 @@ def search_vault(
     scope: str = "",
     clearance: frozenset[str] | str | None = None,
     cjk_short_clearance: frozenset[str] | None = None,
+    cjk_short_admission: CjkShortAdmission | None = None,
     include_change_events: bool = False,
 ) -> dict[str, Any]:
     """FTS search over the vault index; Markdown decides tenant and privacy.
@@ -1416,7 +1421,8 @@ def search_vault(
 
     ``cjk_short_clearance`` lets recall apply caller admission before scoring
     queries that use trigram substring matching for CJK. It can only narrow
-    the clearance for that query branch.
+    the clearance for that query branch. ``cjk_short_admission`` applies
+    additional caller admission to the same query branch before scoring.
     """
 
     base = Path(root).expanduser().resolve()
@@ -1455,6 +1461,7 @@ def search_vault(
         doc_scope = "memories"
         ontology_scope = cleaned_scope
     cleared = checked_clearance(clearance)
+    extra_admission: CjkShortAdmission | None = None
     legacy_privacy = vault_legacy_privacy(base)
     catalog_enabled = _catalog_admission_enabled()
     tombstones: dict[str, Any] = {}
@@ -1486,6 +1493,8 @@ def search_vault(
             ):
                 return None
         elif payload["tenant"] != tenant or not read_path.admits(cleared, payload["privacy"]):
+            return None
+        if extra_admission is not None and not extra_admission(identifier, payload):
             return None
         event = is_change_event(payload)
         if doc_scope == "memories" and not include_change_events and event:
@@ -1526,6 +1535,7 @@ def search_vault(
             else:
                 long_terms, short_terms = _split_short_terms(resolved_terms or [], tokenizer)
             if short_terms:
+                extra_admission = cjk_short_admission
                 if cjk_short_clearance is not None:
                     cleared = (
                         cjk_short_clearance if cleared is None else cleared & cjk_short_clearance
@@ -1686,6 +1696,7 @@ def search_vault(
         doc_scope=doc_scope,
         include_change_events=include_change_events,
         events=events_list if doc_scope == "all" else None,
+        extra_admission=extra_admission,
     )
     errors: list[str] = []
     if term_note:

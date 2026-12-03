@@ -45,7 +45,10 @@ from contextlib import closing
 from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
+
+if TYPE_CHECKING:
+    from memfw.index.readonly import CjkShortAdmission
 
 from memfw.core.epistemic import OPEN_QUESTION_TYPE
 from memfw.core.errors import MemfwError
@@ -877,6 +880,7 @@ class FtsProvider:
         include_change_events: bool = False,
         term_fallback: str | None = None,
         cjk_short_clearance: frozenset[str] | None = None,
+        cjk_short_admission: CjkShortAdmission | None = None,
     ) -> None:
         self.term_fallback = resolve_fts_term_fallback(explicit=term_fallback)
         self.name = name
@@ -886,6 +890,7 @@ class FtsProvider:
         self.scope = scope
         self.allowed_sources = tuple(allowed_sources)
         self.cjk_short_clearance = cjk_short_clearance
+        self.cjk_short_admission = cjk_short_admission
         self.prepare = prepare
         self.observe = observe
         self.change_event_mode = _normalise_change_event_mode(
@@ -909,6 +914,7 @@ class FtsProvider:
             change_event_mode=validated,
             term_fallback=self.term_fallback,
             cjk_short_clearance=self.cjk_short_clearance,
+            cjk_short_admission=self.cjk_short_admission,
         )
         updated.projection_version = self.projection_version
         return updated
@@ -962,6 +968,7 @@ class FtsProvider:
                 as_of=as_of.isoformat() if as_of is not None else None,
                 scope=search_scope,
                 cjk_short_clearance=self.cjk_short_clearance,
+                cjk_short_admission=self.cjk_short_admission,
                 include_change_events=include_events,
             )
             payloads.append(payload)
