@@ -212,12 +212,19 @@ def test_d3_recall_requires_extended_and_metering_requires_usage() -> None:
         {"view_file": ""},
         {"view_file": "   "},
         {"view_file": 5},
-        {"view_file": "a\x00b"},
     ],
 )
 def test_d3_invalid_task_config_disables_task_slot(bad_task: Any) -> None:
     opts = options_from_config({"runtime": {"context": {"task": bad_task}}})
     assert opts.context_task is None
+
+
+def test_d3_nul_view_file_keeps_task_slot_configured_for_runtime_degradation() -> None:
+    # NUL path is a non-empty string; task slot stays configured so runtime
+    # path resolution degrades it to ``unavailable`` instead of ``unknown slot``.
+    opts = options_from_config({"runtime": {"context": {"task": {"view_file": "a\x00b"}}}})
+    assert opts.context_task is not None
+    assert opts.context_task.view_file == "a\x00b"
 
 
 @pytest.mark.parametrize("bad_privacy", ["", "  ", None, 5, "weird", True])
