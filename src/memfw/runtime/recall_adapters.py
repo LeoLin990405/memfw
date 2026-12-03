@@ -8,7 +8,6 @@ With it, each entry names an adapter's ``module:factory`` and its options::
       recall:
         adapters:
           - factory: "memfw_adapter_bm25s:factory"
-            name: "bm25s"          # optional provider name override
             options: {clearance: "public,shared"}
             weight: 1.0            # RRF weight (default 1.0)
             timeout_seconds: 3.0   # per-provider wait (default: the runtime's)
@@ -16,9 +15,7 @@ With it, each entry names an adapter's ``module:factory`` and its options::
 The factory is called with one mapping: the entry's ``options`` plus two keys
 the runtime fills in, ``vault`` (the vault root, a string) and ``embedder``
 (the runtime's embedding provider, the ``MEMFW_EMBEDDING_*`` one, or
-``None``). ``options`` may not set them. When an entry sets an optional
-``name``, it is validated and passed through to the factory (and checked
-against the returned provider's ``name``). It must return a ``RecallProvider``
+``None``). ``options`` may not set them. It must return a ``RecallProvider``
 whose name is not taken. A factory should be cheap (check settings, build
 objects): it runs on the first ``two_stage`` call, possibly more than once
 when calls race, and network or heavy I/O belongs in ``available()`` and
@@ -58,7 +55,7 @@ MAX_ADAPTERS: Final = 8
 #: Longest accepted ``timeout_seconds``.
 MAX_TIMEOUT_SECONDS: Final = 30.0
 _SPEC = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)*:[A-Za-z_][A-Za-z0-9_]*$")
-_ENTRY_KEYS: Final = frozenset({"factory", "name", "options", "weight", "timeout_seconds"})
+_ENTRY_KEYS: Final = frozenset({"factory", "options", "weight", "timeout_seconds", "timeout_s"})
 
 
 class RecallAdapterError(ValueError):
@@ -112,7 +109,6 @@ class AdapterEntry:
     options: Mapping[str, Any] = field(default_factory=dict)
     weight: float = 1.0
     timeout_seconds: float | None = None
-    name: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -122,6 +118,14 @@ class LoadedAdapter:
     provider: RecallProvider
     weight: float
     timeout_seconds: float | None
+
+
+@dataclass(frozen=True, slots=True)
+class FailedAdapter:
+    """A recall adapter entry that failed to load without aborting sibling sources."""
+
+    name: str
+    code: str
 
 
 def _number(value: Any, code: str) -> float:
@@ -136,13 +140,15 @@ def _number(value: Any, code: str) -> float:
     return number
 
 
-def _validated_entry_name(raw_name: Any) -> str:
-    if not isinstance(raw_name, str):
-        raise RecallAdapterError("bad_name")
-    try:
-        return check_name(raw_name, what="name")
-    except ValueError:
-        raise RecallAdapterError("bad_name") from None
+def _spec_name_or_fallback(module: Any, idx: int) -> str:
+    spec_obj = getattr(module, "SPEC", None)
+    raw = getattr(spec_obj, "name", None)
+    if isinstance(raw, str):
+        try:
+            return check_name(raw, what="name")
+        except ValueError:
+            pass
+    return f"adapter_{idx}"
 
 
 def parse_entries(config: Mapping[str, Any]) -> tuple[AdapterEntry, ...]:
@@ -170,9 +176,6 @@ def parse_entries(config: Mapping[str, Any]) -> tuple[AdapterEntry, ...]:
         spec = item.get("factory")
         if not isinstance(spec, str) or not _SPEC.fullmatch(spec):
             raise RecallAdapterError("bad_factory")
-        entry_name: str | None = None
-        if "name" in item:
-            entry_name = _validated_entry_name(item["name"])
         options = item.get("options", {})
         if not isinstance(options, Mapping) or not all(isinstance(k, str) for k in options):
             raise RecallConfigError("bad_options")
@@ -181,7 +184,11 @@ def parse_entries(config: Mapping[str, Any]) -> tuple[AdapterEntry, ...]:
         weight = _number(item.get("weight", 1.0), "bad_weight")
         if weight < 0:
             raise RecallConfigError("bad_weight")
-        raw_timeout = item.get("timeout_seconds")
+        raw_timeout_seconds = item.get("timeout_seconds")
+        raw_timeout_s = item.get("timeout_s")
+        if raw_timeout_seconds is not None and raw_timeout_s is not None:
+            raise RecallConfigError("bad_timeout")
+        raw_timeout = raw_timeout_seconds if raw_timeout_seconds is not None else raw_timeout_s
         timeout: float | None = None
         if raw_timeout is not None:
             if (
@@ -191,8 +198,12 @@ def parse_entries(config: Mapping[str, Any]) -> tuple[AdapterEntry, ...]:
             ):
                 raise RecallConfigError("bad_timeout")
             timeout = float(raw_timeout)
-        entries.append(AdapterEntry(spec, dict(options), weight, timeout, entry_name))
+        entries.append(AdapterEntry(spec, dict(options), weight, timeout))
     return tuple(entries)
+
+
+def _import_adapter_module(module_name: str) -> Any:
+    return importlib.import_module(module_name)
 
 
 def import_factory(spec: str) -> Callable[..., Any]:
@@ -202,7 +213,7 @@ def import_factory(spec: str) -> Callable[..., Any]:
         raise RecallAdapterError("bad_factory")
     module_name, _, attribute = spec.partition(":")
     try:
-        factory = getattr(importlib.import_module(module_name), attribute)
+        factory = getattr(_import_adapter_module(module_name), attribute)
     except (KeyboardInterrupt, SystemExit):
         raise
     except Exception:  # noqa: BLE001 - import text and tracebacks stay off public exits
@@ -227,14 +238,8 @@ def load_adapters(
     loaded: list[LoadedAdapter] = []
     for entry in entries:
         factory = import_factory(entry.factory)
-        expected_name: str | None = None
         # Factories may normalize nested values that YAML shares with other sections.
         settings = {**deepcopy(entry.options), "vault": str(root), "embedder": embedder}
-        if entry.name is not None:
-            expected_name = _validated_entry_name(entry.name)
-            if "name" in entry.options and entry.options["name"] != expected_name:
-                raise RecallAdapterError("bad_name")
-            settings["name"] = expected_name
         try:
             if vault_config is not None and getattr(factory, "accepts_vault_config", False) is True:
                 provider = factory(settings, vault_config=vault_config)
@@ -256,8 +261,6 @@ def load_adapters(
             raise
         except Exception:  # noqa: BLE001 - provider text stays off the public exit
             raise RecallAdapterError("not_a_provider") from None
-        if expected_name is not None and name != expected_name:
-            raise RecallAdapterError("bad_name")
         if not isinstance(name, str) or name in names:
             raise RecallAdapterError("duplicate_name")
         names.add(name)
@@ -267,13 +270,64 @@ def load_adapters(
     return tuple(loaded)
 
 
+def load_adapters_isolated(
+    entries: Sequence[AdapterEntry],
+    *,
+    root: Path,
+    embedder: Any,
+    taken: Sequence[str] = (),
+) -> tuple[tuple[LoadedAdapter, ...], tuple[FailedAdapter, ...]]:
+    """Load each entry independently so one failed adapter never blocks sibling sources."""
+
+    names = set(taken)
+    loaded: list[LoadedAdapter] = []
+    failed: list[FailedAdapter] = []
+    for idx, entry in enumerate(entries):
+        module_name, _, attribute = entry.factory.partition(":")
+        fallback_name = f"adapter_{idx}"
+        try:
+            module = _import_adapter_module(module_name)
+        except Exception:  # noqa: BLE001 - isolate bad/missing external modules
+            failed.append(FailedAdapter(name=fallback_name, code="not_importable"))
+            continue
+        known_name = _spec_name_or_fallback(module, idx)
+        try:
+            factory = getattr(module, attribute)
+        except AttributeError:
+            failed.append(FailedAdapter(name=known_name, code="not_importable"))
+            continue
+        if not callable(factory):
+            failed.append(FailedAdapter(name=known_name, code="not_importable"))
+            continue
+        settings = {**entry.options, "vault": str(root), "embedder": embedder}
+        try:
+            provider = factory(settings)
+        except Exception:  # noqa: BLE001 - an adapter's message never reaches the caller
+            failed.append(FailedAdapter(name=known_name, code="factory_error"))
+            continue
+        if not isinstance(provider, RecallProvider):
+            failed.append(FailedAdapter(name=known_name, code="not_a_provider"))
+            continue
+        name = getattr(provider, "name", None)
+        if not isinstance(name, str) or name in names:
+            failed.append(FailedAdapter(name=known_name, code="duplicate_name"))
+            continue
+        names.add(name)
+        if name == "qmd-notes":
+            provider = NoteKeywordProvider(provider)
+        loaded.append(LoadedAdapter(provider, entry.weight, entry.timeout_seconds))
+    return tuple(loaded), tuple(failed)
+
+
 __all__ = [
     "INJECTED_KEYS",
     "MAX_ADAPTERS",
     "AdapterEntry",
+    "FailedAdapter",
     "LoadedAdapter",
     "RecallAdapterError",
     "import_factory",
     "load_adapters",
+    "load_adapters_isolated",
     "parse_entries",
 ]

@@ -1,4 +1,4 @@
-"""Unit and integration tests for D4: notebook catalog recall provider & runtime wiring."""
+"""Unit and integration tests for D4/D8: notebook catalog provider & N1 core changes."""
 
 from __future__ import annotations
 
@@ -24,6 +24,11 @@ from memfw.mcp.server import Gateway
 from memfw.ports.types import ProviderUnavailable, RecallBudget
 from memfw.runtime import build_runtime
 
+_POINTER_BASE_KEYS = frozenset(
+    {"source", "title", "matched_sources", "synced_at", "stale", "score", "okf"}
+)
+_BODY_KEYS = frozenset({"snippet", "body", "text", "content", "full_text", "excerpt"})
+
 
 @pytest.fixture(autouse=True)
 def _isolated_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -31,6 +36,8 @@ def _isolated_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     home.mkdir()
     monkeypatch.setenv("HOME", str(home))
     monkeypatch.delenv("MEMFW_MCP_CLEARANCE", raising=False)
+    monkeypatch.delenv("MEMFW_TESTING", raising=False)
+    monkeypatch.delenv("MEMFW_TEST_NOW", raising=False)
 
 
 def _make_vault(tmp_path: Path, *, fleet_compat: bool = True) -> Repository:
@@ -58,28 +65,32 @@ def _make_vault(tmp_path: Path, *, fleet_compat: bool = True) -> Repository:
     return repo
 
 
+def _configure_adapters(repo: Repository, entries: list[dict[str, Any]]) -> None:
+    v_yaml = repo.root / "vault.yaml"
+    v_yaml.write_text(
+        v_yaml.read_text(encoding="utf-8")
+        + "runtime:\n  recall:\n    adapters: "
+        + json.dumps(entries)
+        + "\n",
+        encoding="utf-8",
+    )
+
+
 def _configure_adapter(
     repo: Repository,
     options: dict[str, Any],
     *,
-    name: str | None = None,
     weight: float = 1.0,
+    timeout_s: float | None = None,
 ) -> None:
     entry: dict[str, Any] = {
         "factory": "memfw_adapter_notebook_catalog:factory",
         "options": options,
         "weight": weight,
     }
-    if name is not None:
-        entry["name"] = name
-    v_yaml = repo.root / "vault.yaml"
-    v_yaml.write_text(
-        v_yaml.read_text(encoding="utf-8")
-        + "runtime:\n  recall:\n    adapters: "
-        + json.dumps([entry])
-        + "\n",
-        encoding="utf-8",
-    )
+    if timeout_s is not None:
+        entry["timeout_s"] = timeout_s
+    _configure_adapters(repo, [entry])
 
 
 def _write_sample_snapshot(
@@ -130,6 +141,19 @@ def _write_sample_snapshot(
                     SourceRecord(
                         name="notebooks/zh-source/sources/s1",
                         display_name="合成示例：机器学习入门",
+                        mime_type="text/plain",
+                        state="ACTIVE",
+                    ),
+                ),
+            ),
+            NotebookRecord(
+                name="notebooks/zh-lib",
+                display_name="合成示例：资料库管理与茶道",
+                create_time="2026-01-04T00:00:00Z",
+                sources=(
+                    SourceRecord(
+                        name="notebooks/zh-lib/sources/s1",
+                        display_name="Synthetic C Programming Notes",
                         mime_type="text/plain",
                         state="ACTIVE",
                     ),
@@ -200,28 +224,62 @@ def test_unconfigured_recall_and_tools_list_are_byte_identical_to_baseline(tmp_p
     assert "notebooks" not in r1["sources"]
 
 
-def test_configured_source_contributes_pointer_rows_without_body(tmp_path: Path) -> None:
-    repo = _make_vault(tmp_path)
+def test_configured_source_pointer_row_exact_keys_and_withheld_unchanged(tmp_path: Path) -> None:
+    base_dir = tmp_path / "base"
+    base_dir.mkdir()
+    base_repo = _make_vault(base_dir)
+    base_payload = _mcp_call(base_repo.root, "recall", {"query": "qubits", "limit": 10})
+
+    conf_dir = tmp_path / "conf"
+    conf_dir.mkdir()
+    repo = _make_vault(conf_dir)
     snap_dir = tmp_path / "snap"
     now_iso = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
-    _write_sample_snapshot(snap_dir, synced_at=now_iso)
-    _configure_adapter(repo, {"snapshot_dir": str(snap_dir), "privacy": "shared"})
+    _write_sample_snapshot(
+        snap_dir,
+        synced_at=now_iso,
+        notebooks=[
+            NotebookRecord(
+                name="notebooks/abc123",
+                display_name="Synthetic Qubits Reading",
+                sources=(
+                    SourceRecord(
+                        name="notebooks/abc123/sources/s1",
+                        display_name="Intro to qubits (synthetic)",
+                    ),
+                    SourceRecord(
+                        name="notebooks/abc123/sources/s2",
+                        display_name="Advanced qubits lab (synthetic)",
+                    ),
+                ),
+            )
+        ],
+    )
+    _configure_adapter(
+        repo, {"snapshot_dir": str(snap_dir), "privacy": "shared"}, timeout_s=4.0
+    )
 
     payload = _mcp_call(repo.root, "recall", {"query": "qubits", "limit": 10})
     nb_rows = [row for row in payload["results"] if row.get("source") == "notebooks"]
     assert len(nb_rows) == 1
     row = nb_rows[0]
-    assert row["title"] == "Synthetic Quantum Reading"
-    assert row["matched_sources"] == ["Intro to qubits (synthetic)"]
+    assert set(row.keys()) == _POINTER_BASE_KEYS
+    assert row["title"] == "Synthetic Qubits Reading"
+    assert set(row["matched_sources"]) == {
+        "Intro to qubits (synthetic)",
+        "Advanced qubits lab (synthetic)",
+    }
     assert row["synced_at"] == now_iso
+    assert row["stale"] is False
     assert isinstance(row["score"], float) and row["score"] > 0
-    assert row["privacy"] == "shared"
-    for forbidden in ("body", "content", "snippet", "text", "url"):
-        assert forbidden not in row
+    assert row["okf"] == {"privacy": "shared"}
+    assert not (_BODY_KEYS & set(row.keys()))
+    assert "url" not in row
     assert "notebooks" not in payload["degraded"]
+    assert payload["output_meta"]["withheld"] == base_payload["output_meta"]["withheld"]
 
 
-def test_cjk_query_ranks_title_match_above_source_only_match(tmp_path: Path) -> None:
+def test_cjk_query_single_char_and_framing_safety_ranking(tmp_path: Path) -> None:
     snap_dir = tmp_path / "snap"
     now = datetime(2026, 12, 3, 6, 0, tzinfo=UTC)
     _write_sample_snapshot(snap_dir, synced_at="2026-12-03T05:00:00Z")
@@ -242,7 +300,7 @@ def test_cjk_query_ranks_title_match_above_source_only_match(tmp_path: Path) -> 
     assert rows[1]["matched_sources"] == ["合成示例：机器学习入门"]
     assert rows[0]["score"] > rows[1]["score"]
 
-    # Natural-language Chinese question should also hit both with title ranked first.
+    # Natural-language Chinese question keeps title match ranked first.
     nat_rows = provider.search_pointers(
         "我之前收集过关于机器学习的资料吗",
         limit=10,
@@ -254,6 +312,17 @@ def test_cjk_query_ranks_title_match_above_source_only_match(tmp_path: Path) -> 
         "合成示例：机器学习读书笔记",
         "合成示例：通用资料箱",
     ]
+
+    # Framing-word prefix ("资料库"), 1-char CJK ("茶"), and 1-char Latin ("C") all match.
+    for q in ("资料库", "茶", "C"):
+        found = provider.search_pointers(
+            q,
+            limit=10,
+            budget=RecallBudget(timeout_seconds=2.0),
+            tenant="",
+            as_of=None,
+        )
+        assert any(r["title"] == "合成示例：资料库管理与茶道" for r in found), f"missed {q!r}"
 
 
 def test_no_match_returns_zero_rows_and_not_degraded(tmp_path: Path) -> None:
@@ -269,30 +338,45 @@ def test_no_match_returns_zero_rows_and_not_degraded(tmp_path: Path) -> None:
     assert "source_unavailable:notebooks" not in payload["retrieval_health"]["reasons"]
 
 
-def test_default_privacy_and_invalid_privacy_hide_all_rows_under_default_clearance(
+@pytest.mark.parametrize(
+    "opts_patch",
+    [
+        {},
+        {"privacy": ""},
+        {"privacy": "  "},
+        {"privacy": None},
+        {"privacy": 5},
+        {"privacy": "weird"},
+        {"privacy": "SHARED"},
+        {"privacy": "\tshared\n"},
+        {"privacy": " public"},
+        {"privacy": "fleet"},
+    ],
+)
+def test_privacy_exact_match_hides_under_default_and_shows_under_local_private_clearance(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    opts_patch: dict[str, Any],
 ) -> None:
     snap_dir = tmp_path / "snap"
     now_iso = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
     _write_sample_snapshot(snap_dir, synced_at=now_iso)
 
-    cases: list[dict[str, Any]] = [
-        {"snapshot_dir": str(snap_dir)},  # omitted privacy -> local-private
-        {"snapshot_dir": str(snap_dir), "privacy": ""},
-        {"snapshot_dir": str(snap_dir), "privacy": "   "},
-        {"snapshot_dir": str(snap_dir), "privacy": None},
-        {"snapshot_dir": str(snap_dir), "privacy": 5},
-        {"snapshot_dir": str(snap_dir), "privacy": "weird"},
-    ]
-    for idx, opts in enumerate(cases):
-        case_dir = tmp_path / f"case-{idx}"
-        case_dir.mkdir()
-        repo = _make_vault(case_dir)
-        _configure_adapter(repo, opts)
-        payload = _mcp_call(repo.root, "recall", {"query": "qubits", "limit": 10})
-        nb_rows = [row for row in payload["results"] if row.get("source") == "notebooks"]
-        assert nb_rows == [], f"failed for opts={opts!r}"
-        assert payload["output_meta"]["withheld"]["privacy"] >= 1
+    repo = _make_vault(tmp_path)
+    _configure_adapter(repo, {"snapshot_dir": str(snap_dir), **opts_patch})
+
+    # Default clearance (public,shared) hides all rows and does not alter output_meta.withheld.
+    monkeypatch.delenv("MEMFW_MCP_CLEARANCE", raising=False)
+    default_payload = _mcp_call(repo.root, "recall", {"query": "qubits", "limit": 10})
+    assert [r for r in default_payload["results"] if r.get("source") == "notebooks"] == []
+    assert default_payload["output_meta"]["withheld"]["privacy"] == 0
+
+    # Clearance allowing local-private surfaces the rows with okf.privacy == "local-private".
+    monkeypatch.setenv("MEMFW_MCP_CLEARANCE", "public,shared,local-private")
+    priv_payload = _mcp_call(repo.root, "recall", {"query": "qubits", "limit": 10})
+    nb_rows = [r for r in priv_payload["results"] if r.get("source") == "notebooks"]
+    assert len(nb_rows) == 1
+    assert nb_rows[0]["okf"] == {"privacy": "local-private"}
 
 
 def test_missing_snapshot_degrades_cleanly_while_memories_return(tmp_path: Path) -> None:
@@ -304,31 +388,68 @@ def test_missing_snapshot_degrades_cleanly_while_memories_return(tmp_path: Path)
     payload = _mcp_call(repo.root, "recall", {"query": "qubits", "limit": 10})
     assert any(row.get("source") == "memory" for row in payload["results"])
     assert all(row.get("source") != "notebooks" for row in payload["results"])
-    assert payload["degraded"].get("notebooks") == "source_unavailable:notebooks"
+    assert "notebooks" in payload["degraded"]
+    assert "memory" not in payload["degraded"]
     assert "source_unavailable:notebooks" in payload["retrieval_health"]["reasons"]
 
 
-def test_stale_72h_returns_stale_true_and_not_degraded(tmp_path: Path) -> None:
+@pytest.mark.parametrize("bad_snap", ["<OMIT>", None, "", "   ", 5])
+def test_invalid_snapshot_dir_does_not_raise_at_load_and_degrades_at_recall(
+    tmp_path: Path, bad_snap: Any
+) -> None:
     repo = _make_vault(tmp_path)
-    snap_dir = tmp_path / "snap-stale"
-    old_iso = (datetime.now(UTC) - timedelta(hours=72)).strftime("%Y-%m-%dT%H:%M:%SZ")
-    _write_sample_snapshot(snap_dir, synced_at=old_iso)
+    opts: dict[str, Any] = {"privacy": "shared"}
+    if bad_snap != "<OMIT>":
+        opts["snapshot_dir"] = bad_snap
+    # Loading directly via factory must NOT raise.
+    prov = factory(opts)
+    assert not prov.available().available
+
+    _configure_adapter(repo, opts)
+    payload = _mcp_call(repo.root, "recall", {"query": "qubits", "limit": 10})
+    assert payload["ok"] is True
+    assert any(row.get("source") == "memory" for row in payload["results"])
+    assert all(row.get("source") != "notebooks" for row in payload["results"])
+    assert "notebooks" in payload["degraded"]
+    assert "memory" not in payload["degraded"]
+    assert "source_unavailable:notebooks" in payload["retrieval_health"]["reasons"]
+
+
+def test_testing_clock_stale_72h_expired_200h_and_ungated_ignored(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = _make_vault(tmp_path)
+    snap_dir = tmp_path / "snap-clock"
+    synced_dt = datetime.now(UTC) - timedelta(minutes=10)
+    synced_iso = synced_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+    _write_sample_snapshot(snap_dir, synced_at=synced_iso)
     _configure_adapter(repo, {"snapshot_dir": str(snap_dir), "privacy": "shared"})
 
-    payload = _mcp_call(repo.root, "recall", {"query": "qubits", "limit": 10})
-    nb_rows = [row for row in payload["results"] if row.get("source") == "notebooks"]
-    assert len(nb_rows) == 1
-    assert nb_rows[0]["stale"] is True
-    assert "notebooks" not in payload["degraded"]
-    assert "source_unavailable:notebooks" not in payload["retrieval_health"]["reasons"]
+    # 1) Only MEMFW_TEST_NOW set (+200h) without MEMFW_TESTING=1 -> ignored, fresh (stale=False).
+    monkeypatch.delenv("MEMFW_TESTING", raising=False)
+    monkeypatch.setenv(
+        "MEMFW_TEST_NOW", (synced_dt + timedelta(hours=200)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    )
+    ungated = _mcp_call(repo.root, "recall", {"query": "qubits", "limit": 10})
+    nb_rows = [row for row in ungated["results"] if row.get("source") == "notebooks"]
+    assert len(nb_rows) == 1 and nb_rows[0]["stale"] is False
+    assert "notebooks" not in ungated["degraded"]
 
+    # 2) MEMFW_TESTING=1 + MEMFW_TEST_NOW (+72h) -> stale=True, not degraded.
+    monkeypatch.setenv("MEMFW_TESTING", "1")
+    monkeypatch.setenv(
+        "MEMFW_TEST_NOW", (synced_dt + timedelta(hours=72)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    )
+    stale_payload = _mcp_call(repo.root, "recall", {"query": "qubits", "limit": 10})
+    stale_rows = [row for row in stale_payload["results"] if row.get("source") == "notebooks"]
+    assert len(stale_rows) == 1 and stale_rows[0]["stale"] is True
+    assert "notebooks" not in stale_payload["degraded"]
+    assert "source_unavailable:notebooks" not in stale_payload["retrieval_health"]["reasons"]
 
-def test_too_old_200h_reports_index_stale_and_source_unavailable(tmp_path: Path) -> None:
-    repo = _make_vault(tmp_path)
-    snap_dir = tmp_path / "snap-expired"
-    expired_iso = (datetime.now(UTC) - timedelta(hours=200)).strftime("%Y-%m-%dT%H:%M:%SZ")
-    _write_sample_snapshot(snap_dir, synced_at=expired_iso)
-
+    # 3) MEMFW_TESTING=1 + MEMFW_TEST_NOW (+200h) -> unavailable:index_stale.
+    monkeypatch.setenv(
+        "MEMFW_TEST_NOW", (synced_dt + timedelta(hours=200)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    )
     provider = factory({"snapshot_dir": str(snap_dir), "privacy": "shared"})
     avail = provider.available()
     assert not avail.available and avail.reason == "index_stale"
@@ -342,15 +463,75 @@ def test_too_old_200h_reports_index_stale_and_source_unavailable(tmp_path: Path)
         )
     assert caught.value.code == "index_stale"
 
-    _configure_adapter(repo, {"snapshot_dir": str(snap_dir), "privacy": "shared"})
-    payload = _mcp_call(repo.root, "recall", {"query": "qubits", "limit": 10})
-    assert all(row.get("source") != "notebooks" for row in payload["results"])
-    assert payload["degraded"].get("notebooks") == "source_unavailable:notebooks"
-    assert "source_unavailable:notebooks" in payload["retrieval_health"]["reasons"]
+    expired = _mcp_call(repo.root, "recall", {"query": "qubits", "limit": 10})
+    assert all(row.get("source") != "notebooks" for row in expired["results"])
+    assert "index_stale" in expired["degraded"].get("notebooks", "")
+    assert "source_unavailable:notebooks" in expired["retrieval_health"]["reasons"]
 
 
-def test_link_template_builds_url_and_custom_source_name_override(tmp_path: Path) -> None:
-    repo = _make_vault(tmp_path)
+def test_core_change_b_isolates_sibling_and_self_load_failures(tmp_path: Path) -> None:
+    snap_dir = tmp_path / "snap-iso"
+    now_iso = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+    _write_sample_snapshot(snap_dir, synced_at=now_iso)
+
+    # Case 1: valid notebooks + broken sibling adapter -> memory AND notebooks both return.
+    d1 = tmp_path / "case1"
+    d1.mkdir()
+    r1 = _make_vault(d1)
+    _configure_adapters(
+        r1,
+        [
+            {
+                "factory": "memfw_adapter_notebook_catalog:factory",
+                "options": {"snapshot_dir": str(snap_dir), "privacy": "shared"},
+            },
+            {"factory": "nonexistent_sibling_adapter_xyz:factory"},
+        ],
+    )
+    p1 = _mcp_call(r1.root, "recall", {"query": "qubits", "limit": 10})
+    assert any(row.get("source") == "memory" for row in p1["results"])
+    assert any(row.get("source") == "notebooks" for row in p1["results"])
+    assert "memory" not in p1["degraded"]
+    assert "notebooks" not in p1["degraded"]
+    assert "adapter_1" in p1["degraded"]
+
+    # Case 2: notebooks bad_link_template -> only notebooks degrades, memory returns, no leak.
+    d2 = tmp_path / "case2"
+    d2.mkdir()
+    r2 = _make_vault(d2)
+    bad_tpl = "https://example.invalid/nb/no-placeholder-secret-marker"
+    _configure_adapter(
+        r2,
+        {
+            "snapshot_dir": str(snap_dir),
+            "privacy": "shared",
+            "link_template": bad_tpl,
+        },
+    )
+    p2 = _mcp_call(r2.root, "recall", {"query": "qubits", "limit": 10})
+    assert p2["ok"] is True
+    assert any(row.get("source") == "memory" for row in p2["results"])
+    assert all(row.get("source") != "notebooks" for row in p2["results"])
+    assert "notebooks" in p2["degraded"]
+    assert "memory" not in p2["degraded"]
+    assert "source_unavailable:notebooks" in p2["retrieval_health"]["reasons"]
+    assert bad_tpl not in json.dumps(p2)
+
+    # Case 3: unimportable adapter entry -> degraded has pinned adapter_0, memory returns.
+    d3 = tmp_path / "case3"
+    d3.mkdir()
+    r3 = _make_vault(d3)
+    _configure_adapters(r3, [{"factory": "nonexistent_notebooks_mod_xyz:factory"}])
+    p3 = _mcp_call(r3.root, "recall", {"query": "qubits", "limit": 10})
+    assert p3["ok"] is True
+    assert any(row.get("source") == "memory" for row in p3["results"])
+    assert "memory" not in p3["degraded"]
+    assert "adapter_0" in p3["degraded"]
+    assert "nonexistent_notebooks_mod_xyz" not in json.dumps(p3)
+
+
+def test_link_template_builds_url_and_two_stage_scope_all_labels_safe(tmp_path: Path) -> None:
+    repo = _make_vault(tmp_path, fleet_compat=True)
     snap_dir = tmp_path / "snap-link"
     now_iso = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
     _write_sample_snapshot(snap_dir, synced_at=now_iso)
@@ -361,37 +542,20 @@ def test_link_template_builds_url_and_custom_source_name_override(tmp_path: Path
             "privacy": "shared",
             "link_template": "https://example.invalid/nb/{id}",
         },
-        name="my_catalog",
     )
 
     payload = _mcp_call(repo.root, "recall", {"query": "qubits", "limit": 10})
-    nb_rows = [row for row in payload["results"] if row.get("source") == "my_catalog"]
-    assert len(nb_rows) == 1
-    assert nb_rows[0]["url"] == "https://example.invalid/nb/abc123"
-
-
-def test_two_stage_runtime_recall_also_supports_pointer_adapter_and_clearance(
-    tmp_path: Path,
-) -> None:
-    repo = _make_vault(tmp_path, fleet_compat=False)
-    snap_dir = tmp_path / "snap-twostage"
-    now_iso = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
-    _write_sample_snapshot(snap_dir, synced_at=now_iso)
-    _configure_adapter(
-        repo,
-        {
-            "snapshot_dir": str(snap_dir),
-            "privacy": "shared",
-            "link_template": "https://example.invalid/nb/{id}",
-        },
-    )
-
-    rt = build_runtime(repo.root, record_access=False)
-    payload = rt.recall_query("qubits", limit=10)
     nb_rows = [row for row in payload["results"] if row.get("source") == "notebooks"]
     assert len(nb_rows) == 1
+    assert set(nb_rows[0].keys()) == _POINTER_BASE_KEYS | {"url"}
     assert nb_rows[0]["url"] == "https://example.invalid/nb/abc123"
-    assert "body" not in nb_rows[0]
+
+    # Two-stage with scope="all", intent="progress", labels=True must not crash with KeyError('id').
+    rt = build_runtime(repo.root, record_access=False)
+    ts_all = rt.search("qubits", limit=10, mode="two_stage", search_scope="all", labels=True)
+    assert any(row.get("source") == "notebooks" for row in ts_all["results"])
+    ts_events = rt.search("qubits", limit=10, mode="two_stage", search_scope="events")
+    assert all(row.get("source") != "notebooks" for row in ts_events["results"])
 
 
 def test_limit_caps_results_and_tenant_isolation_fails_closed(tmp_path: Path) -> None:
