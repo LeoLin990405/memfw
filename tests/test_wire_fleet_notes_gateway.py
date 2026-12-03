@@ -1760,3 +1760,293 @@ def test_fleet_recall_discards_notes_finished_late_before_collection(
     assert any(row["source"] == "memory" for row in payload["results"])
     assert not any(row["source"] == "notes" for row in payload["results"])
     assert payload["degraded"]["notes"] == "source_timeout:notes"
+
+
+@pytest.mark.parametrize(
+    ("mode", "reason"),
+    [
+        ("mapping", "source_error:qmd"),
+        ("tuple", "source_error:qmd"),
+        ("factory", "config_error"),
+        ("factory-exit", "config_error"),
+        ("search-property", "config_error"),
+        ("read-property", "config_error"),
+        ("close-property", "config_error"),
+        ("close-call", None),
+    ],
+)
+def test_configured_gateway_failure_keeps_stdio_ready(
+    tmp_path: Path, mode: str, reason: str | None,
+) -> None:
+    import os
+    import subprocess
+
+    (tmp_path / "synthetic_gateway.py").write_text(
+        """
+def factory(options):
+    marker = options["marker"]
+    mode = options["mode"]
+    if mode == "factory":
+        raise RuntimeError(marker)
+    if mode == "factory-exit":
+        raise SystemExit(marker)
+
+    class Gateway:
+        def __getattribute__(self, name):
+            if mode == name + "-property":
+                raise RuntimeError(marker)
+            return object.__getattribute__(self, name)
+
+        def search(self, query, limit):
+            if mode == "mapping":
+                return {"ok": False, "error": marker, "errors": [marker], "reason_code": marker}
+            return () if mode == "tuple" else []
+
+        def read(self, path):
+            return ""
+
+        def close(self):
+            if mode == "close-call":
+                raise RuntimeError(marker)
+
+    return Gateway()
+""",
+        encoding="utf-8",
+    )
+    marker = "SYNTHETIC_GATEWAY_TEST_VALUE"
+    vault = _init_vault(tmp_path / "vault", {
+        "mcp": {"fleet_compat": True, "notes_gateway": {
+            "factory": "synthetic_gateway:factory",
+            "options": {"mode": mode, "marker": marker},
+        }},
+    })
+    requests = [
+        {"id": 0, "method": "initialize", "params": {
+            "protocolVersion": "2025-03-26", "capabilities": {},
+            "clientInfo": {"name": "synthetic-client", "version": "1"},
+        }},
+        {"id": 1, "method": "tools/call", "params": {"name": "notes_search", "arguments": {
+            "query": "synthetic", "source": "qmd",
+        }}},
+        {"id": 2, "method": "tools/call", "params": {"name": "memory_search", "arguments": {
+            "query": "synthetic",
+        }}},
+        {"id": 3, "method": "tools/list"},
+    ]
+    run = subprocess.run(
+        [str(Path(sys.executable).parent / "memfw-mcp"), "--root", str(vault)],
+        input="".join(json.dumps({"jsonrpc": "2.0", **request}) + "\n" for request in requests),
+        env={**os.environ, "PYTHONPATH": str(tmp_path), "MEMFW_MCP_FLEET_COMPAT": "1"},
+        text=True,
+        capture_output=True,
+        timeout=10,
+        check=False,
+    )
+    assert run.returncode == 0
+    assert marker not in run.stdout + run.stderr
+    assert "Traceback" not in run.stderr
+    assert "memfw MCP server ready" in run.stderr
+    responses = {row["id"]: row["result"] for row in map(json.loads, run.stdout.splitlines())}
+    assert "serverInfo" in responses[0]
+    notes = json.loads(responses[1]["content"][0]["text"])
+    assert responses[1]["isError"] == (reason is not None)
+    assert notes.get("reason_code") == reason
+    assert responses[2]["isError"] is False
+    assert "memory_search" in {tool["name"] for tool in responses[3]["tools"]}
+
+
+def test_legacy_injected_search_envelope_is_preserved(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str],
+) -> None:
+    class Injected:
+        def call(self, tool: str, args: dict[str, Any]) -> dict[str, Any]:
+            assert tool == "notes_search"
+            return {"ok": False, "reason_code": "legacy_reason", "error": "legacy error"}
+
+    vault = _init_vault(tmp_path / "vault", {"mcp": {"fleet_compat": True}})
+    payload, failed = _call_tool(
+        Gateway(vault, notes_gateway=Injected()),
+        "notes_search",
+        {"query": "synthetic", "source": "qmd"},
+        capsys=capsys,
+    )
+    assert failed
+    assert payload["reason_code"] == "legacy_reason"
+
+
+def test_fleet_config_consumes_decoded_yaml_keys(tmp_path: Path) -> None:
+    from memfw.runtime.fleet_compat import load_compat_app_aliases, load_compat_legacy_path_prefixes
+
+    vault = _init_vault(tmp_path / "vault")
+    (vault / "vault.yaml").write_text(
+        r'''
+schema_version: 1
+mcp:
+  "fleet_\u0063ompat": true
+  "app_\u0061liases":
+    synthetic-agent: synthetic-app
+  "legacy_path_\u0070refixes":
+    - synthetic-path
+  "notes_\u0067ateway":
+    factory: ''' + __name__ + ''':make_synthetic_gateway
+''',
+        encoding="utf-8",
+    )
+    gateway = Gateway(vault)
+    assert gateway._fleet_compat
+    assert gateway._notes_gateway_state.status == "ready"
+    assert load_compat_app_aliases(vault)["synthetic-agent"] == "synthetic-app"
+    assert "synthetic-path/" in load_compat_legacy_path_prefixes(vault)
+
+
+@pytest.mark.parametrize(
+    ("total", "source", "gateway_timeout"),
+    [(0.075, 0.03, 0.75), (0.05, 0.75, 0.75), (2.0, 0.75, 0.05), (None, None, 0.05)],
+)
+def test_fleet_recall_gateway_observes_source_and_total_limits(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    total: float | None,
+    source: float | None,
+    gateway_timeout: float,
+) -> None:
+    wiring: dict[str, Any] = {}
+    if total is not None:
+        wiring["total_timeout_seconds"] = total
+    if source is not None:
+        wiring["source_timeouts"] = {"notes": source}
+    vault = _init_vault_with_memory(tmp_path / "vault", {
+        "mcp": {"fleet_compat": True, "notes_gateway": {
+            "factory": f"{__name__}:make_slow_or_error_gateway",
+            "options": {"mode": "sleep", "delay_seconds": 0.3},
+            "timeout_seconds": gateway_timeout,
+        }},
+        "runtime": {"recall": wiring},
+    })
+    gateway = Gateway(vault)
+    payload, failed = _call_tool(gateway, "recall", {"query": "calibration"}, capsys=capsys)
+    assert not failed
+    assert "source_timeout:notes" == payload["degraded"]["notes"]
+    assert any(row["source"] == "memory" for row in payload["results"])
+    assert not any(row["source"] == "notes" for row in payload["results"])
+
+
+@pytest.mark.parametrize("slot_frees", [False, True])
+def test_fleet_recall_gateway_shares_waiting_worker_reservations(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], slot_frees: bool,
+) -> None:
+    from memfw.recall.coordinator import Coordinator
+
+    vault = _init_vault_with_memory(tmp_path / "vault", {
+        "mcp": {"fleet_compat": True, "notes_gateway": {
+            "factory": f"{__name__}:make_slow_or_error_gateway",
+            "options": {"mode": "parallel"},
+            "timeout_seconds": 0.12,
+        }},
+        "runtime": {"recall": {"max_inflight": 1}},
+    })
+    gateway = Gateway(vault)
+    running = threading.Event()
+    release = threading.Event()
+    coordinator = Coordinator([], resolvers={}, inflight=gateway.runtime.recall_inflight)
+    slot = coordinator._spawn("provider:fts", 1, lambda: (running.set(), release.wait(3)))
+    assert slot is not None
+    assert running.wait(1)
+    timer = threading.Timer(0.025, release.set)
+    if slot_frees:
+        timer.start()
+    try:
+        payload, failed = _call_tool(gateway, "recall", {"query": "calibration"}, capsys=capsys)
+        assert not failed
+        assert gateway._notes_gateway.started_event.is_set() == slot_frees
+        if slot_frees:
+            assert any(row["source"] == "notes" for row in payload["results"])
+        else:
+            assert "source_timeout:notes" == payload["degraded"]["notes"]
+    finally:
+        timer.cancel()
+        release.set()
+        assert slot.done.wait(1)
+
+
+@pytest.mark.parametrize("value", [10**400, 1e40], ids=["oversize-int", "oversize-float"])
+@pytest.mark.parametrize(
+    ("field", "code"),
+    [
+        ("provider_timeout_seconds", "bad_provider_timeout"),
+        ("total_timeout_seconds", "bad_total_timeout"),
+        ("source_timeouts", "bad_source_timeouts"),
+    ],
+)
+def test_recall_timeout_range_before_float_conversion(
+    tmp_path: Path, field: str, code: str, value: int | float,
+) -> None:
+    from memfw.runtime import build_runtime
+    from memfw.runtime.recall_adapters import RecallAdapterError
+
+    setting = {"notes": value} if field == "source_timeouts" else value
+    vault = _init_vault_with_memory(
+        tmp_path / "vault", {"runtime": {"recall": {field: setting}}},
+    )
+    with pytest.raises(RecallAdapterError) as caught:
+        build_runtime(vault).search("calibration", mode="two_stage")
+    assert caught.value.code == code
+
+
+def test_fleet_recall_total_deadline_bounds_index_preparation(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    vault = _init_vault_with_memory(tmp_path / "vault", {
+        "mcp": {"fleet_compat": True, "notes_gateway": {
+            "factory": f"{__name__}:make_slow_or_error_gateway",
+            "options": {"mode": "parallel"},
+        }},
+        "runtime": {"recall": {"total_timeout_seconds": 0.1}},
+    })
+    gateway = Gateway(vault)
+    started = threading.Event()
+    release = threading.Event()
+
+    def blocked_index(_repository: Repository) -> None:
+        started.set()
+        release.wait(3)
+
+    monkeypatch.setattr(gateway.runtime, "ensure_index", blocked_index)
+    began = time.monotonic()
+    try:
+        payload, failed = _call_tool(gateway, "recall", {"query": "calibration"}, capsys=capsys)
+        assert not failed and started.is_set()
+        assert time.monotonic() - began < 1
+        assert payload["degraded"]["memory"] == "source_timeout:memory"
+        assert any(row["source"] == "notes" for row in payload["results"])
+    finally:
+        release.set()
+
+
+def test_fleet_recall_gateway_timeout_starts_at_its_first_slot_attempt(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    vault = _init_vault_with_memory(tmp_path / "vault", {
+        "mcp": {"fleet_compat": True, "notes_gateway": {
+            "factory": f"{__name__}:make_slow_or_error_gateway",
+            "options": {"mode": "parallel"},
+            "timeout_seconds": 0.035,
+        }},
+        "runtime": {"recall": {
+            "total_timeout_seconds": 0.6,
+            "source_timeouts": {"notes": 0.5},
+            "max_inflight": 1,
+        }},
+    })
+    gateway = Gateway(vault)
+    ensure_index = gateway.runtime.ensure_index
+
+    def slow_index(repository: Repository) -> None:
+        time.sleep(0.09)
+        ensure_index(repository)
+
+    monkeypatch.setattr(gateway.runtime, "ensure_index", slow_index)
+    payload, failed = _call_tool(gateway, "recall", {"query": "calibration"}, capsys=capsys)
+    assert not failed
+    assert {item["source"] for item in payload["results"]} == {"memory", "notes"}
+    assert payload["degraded"] == {}

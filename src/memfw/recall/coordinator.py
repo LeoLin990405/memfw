@@ -76,6 +76,8 @@ _log = logging.getLogger(__name__)
 ProviderStatus = Literal["ok", "unavailable", "timeout", "error", "invalid", "busy"]
 
 DEFAULT_TOTAL_TIMEOUT = 4.0
+# Leave headroom for the platform's rounding when converting to its clock units.
+MAX_WAIT_SECONDS = threading.TIMEOUT_MAX / 2
 MAX_LIMIT = 200
 
 _CODE_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
@@ -303,11 +305,40 @@ class InflightRegistry:
     registry to all of them.
     """
 
-    __slots__ = ("counts", "lock")
+    __slots__ = ("counts", "lock", "_changed")
 
     def __init__(self) -> None:
         self.lock = threading.Lock()
         self.counts: dict[str, int] = {}
+        self._changed = threading.Condition(self.lock)
+
+    def reserve(
+        self,
+        key: str,
+        limit: int,
+        total_limit: int | None = None,
+        *,
+        deadline: float | None = None,
+    ) -> bool:
+        with self._changed:
+            while self.counts.get(key, 0) >= limit or (
+                total_limit is not None and sum(self.counts.values()) >= total_limit
+            ):
+                if deadline is None:
+                    return False
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return False
+                self._changed.wait(min(remaining, MAX_WAIT_SECONDS))
+            if deadline is not None and time.monotonic() >= deadline:
+                return False
+            self.counts[key] = self.counts.get(key, 0) + 1
+            return True
+
+    def release(self, key: str) -> None:
+        with self._changed:
+            self.counts[key] -= 1
+            self._changed.notify_all()
 
 
 class Coordinator:
@@ -329,6 +360,8 @@ class Coordinator:
         inflight: InflightRegistry | None = None,
         admission: Callable[[MemoryMeta | None, FilterPolicy, datetime], Verdict] | None = None,
         fanout_limit: int | None = None,
+        deadline_monotonic: float | None = None,
+        source_deadlines: Mapping[str, float] | None = None,
     ) -> None:
         names: list[str] = []
         for provider in providers:
@@ -336,10 +369,12 @@ class Coordinator:
             if provider.name in names:
                 raise ValueError(f"duplicate provider {provider.name!r}")
             names.append(provider.name)
-        if not (isinstance(total_timeout, int | float) and math.isfinite(total_timeout)):
-            raise ValueError("total_timeout must be a finite number")
-        if not total_timeout > 0:
-            raise ValueError("total_timeout must be positive")
+        if (
+            isinstance(total_timeout, bool)
+            or not isinstance(total_timeout, int | float)
+            or not 0 < total_timeout <= MAX_WAIT_SECONDS
+        ):
+            raise ValueError("total_timeout must be positive and within the platform wait limit")
         if fusion is not None and not isinstance(fusion, FusionConfig):
             raise ValueError("fusion must be a FusionConfig")
         if fanout_limit is not None and (
@@ -355,6 +390,8 @@ class Coordinator:
             raise ValueError("config for unknown provider(s)")
         self.router: Router = router or DefaultRouter()
         self.total_timeout = float(total_timeout)
+        self.deadline_monotonic = deadline_monotonic
+        self.source_deadlines = dict(source_deadlines or {})
         self.rrf_k = rrf_k
         self.fusion: FusionConfig = fusion if fusion is not None else FusionConfig()
         self.clock = clock
@@ -363,9 +400,7 @@ class Coordinator:
         self.admission = admission
         self.fanout_limit = fanout_limit
         self.last_metrics: RecallMetrics | None = None
-        registry = inflight if inflight is not None else InflightRegistry()
-        self._lock = registry.lock
-        self._inflight: dict[str, int] = registry.counts
+        self._registry = inflight if inflight is not None else InflightRegistry()
 
     # -- configuration -------------------------------------------------
 
@@ -385,21 +420,16 @@ class Coordinator:
     def inflight(self, key: str) -> int:
         """Running workers for ``provider:<name>`` or ``resolver:<kind>``."""
 
-        with self._lock:
-            return self._inflight.get(key, 0)
+        with self._registry.lock:
+            return self._registry.counts.get(key, 0)
 
     # -- workers -------------------------------------------------------
 
     def _spawn(self, key: str, limit: int, call: Callable[[], object]) -> _Slot | None:
         """Start ``call`` in a daemon thread unless ``key`` is at its in-flight limit."""
 
-        with self._lock:
-            if self._inflight.get(key, 0) >= limit or (
-                self.fanout_limit is not None
-                and sum(self._inflight.values()) >= self.fanout_limit
-            ):
-                return None
-            self._inflight[key] = self._inflight.get(key, 0) + 1
+        if not self._registry.reserve(key, limit, self.fanout_limit):
+            return None
         slot = _Slot()
 
         def run() -> None:
@@ -409,16 +439,14 @@ class Coordinator:
                 slot.error = exc
             finally:
                 slot.finished_at = self.timer()
-                with self._lock:
-                    self._inflight[key] -= 1
+                self._registry.release(key)
                 slot.done.set()
 
         thread = threading.Thread(target=run, name=f"memfw-recall-{key}", daemon=True)
         try:
             thread.start()
         except BaseException:
-            with self._lock:
-                self._inflight[key] -= 1
+            self._registry.release(key)
             raise
         return slot
 
@@ -432,9 +460,11 @@ class Coordinator:
         limit = min(limit, MAX_LIMIT)
         started = self.timer()
         deadline = started + self.total_timeout
+        if self.deadline_monotonic is not None:
+            deadline = min(deadline, self.deadline_monotonic)
         # The total budget pays for resolution as well as retrieval. Reserve
         # a short final window so a hung source cannot discard healthy hits.
-        provider_deadline = deadline - min(0.05, self.total_timeout / 10)
+        provider_deadline = deadline - min(0.05, max(0.0, deadline - started) / 10)
         active_order = tuple(name for name in self.order if self.config(name).weight > 0.0)
         active_lexical = frozenset(name for name in self.lexical() if name in active_order)
         decision = self.router.route(query, active_order, lexical=active_lexical)
@@ -716,7 +746,8 @@ class Coordinator:
                 provider = self.providers[name]
                 config = self.config(name)
                 began = self.timer()
-                if began >= deadline:
+                source_deadline = self.source_deadlines.get(name, deadline)
+                if began >= min(deadline, source_deadline):
                     outcomes[name] = _Outcome(ProviderReport(name, "timeout", "timeout"), [])
                     continue
                 fetch = min(limit * config.overfetch, config.budget.max_candidates)
@@ -728,13 +759,13 @@ class Coordinator:
                 if slot is None:
                     outcomes[name] = _Outcome(ProviderReport(name, "busy", "busy"), [])
                     continue
-                running.append((name, slot, began, began + config.budget.timeout_seconds, fetch))
+                own_timeout = min(config.budget.timeout_seconds, MAX_WAIT_SECONDS)
+                cutoff = min(source_deadline, began + own_timeout)
+                running.append((name, slot, began, cutoff, fetch))
             for name, slot, began, own_deadline, fetch in running:
                 cutoff = min(own_deadline, deadline)
-                if (
-                    not slot.done.wait(timeout=max(0.0, cutoff - self.timer()))
-                    or slot.finished_at > cutoff
-                ):
+                wait_seconds = min(MAX_WAIT_SECONDS, max(0.0, cutoff - self.timer()))
+                if not slot.done.wait(timeout=wait_seconds) or slot.finished_at > cutoff:
                     outcomes[name] = _Outcome(
                         ProviderReport(name, "timeout", "timeout", self._ms(began)), []
                     )
@@ -816,7 +847,7 @@ class Coordinator:
             running.append((kind, refs, slot))
         for kind, refs, slot in running:
             if (
-                not slot.done.wait(timeout=max(0.0, deadline - self.timer()))
+                not slot.done.wait(timeout=min(MAX_WAIT_SECONDS, max(0.0, deadline - self.timer())))
                 or slot.finished_at > deadline
             ):
                 degraded[kind] = "timeout"

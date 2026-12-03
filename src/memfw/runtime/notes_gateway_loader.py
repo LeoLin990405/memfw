@@ -43,6 +43,7 @@ from memfw.ports.privacy import (
     PRIVACY_LEVELS,
     REMOTE_CLEARANCE,
 )
+from memfw.recall.coordinator import MAX_WAIT_SECONDS, InflightRegistry
 from memfw.runtime.recall_adapters import import_factory
 
 DEFAULT_NOTES_GATEWAY_TIMEOUT_SECONDS: Final[float] = 5.0
@@ -104,6 +105,9 @@ class NotesGatewayState:
     clearance: frozenset[str] = REMOTE_CLEARANCE
     legacy_privacy: str = LEGACY_PRIVACY_FALLBACK
     error_code: str = ""
+    search: Callable[[str, int], object] | None = None
+    read: Callable[[str], object] | None = None
+    close: Callable[[], object] | None = None
 
 
 def _config_error() -> NotesGatewayState:
@@ -194,9 +198,6 @@ def load_notes_gateway_from_vault(
         return NotesGatewayState(status="unconfigured")
     if raw_bytes is None:
         return NotesGatewayState(status="unconfigured")
-    if b"notes_gateway" not in raw_bytes:
-        return NotesGatewayState(status="unconfigured")
-
     try:
         parsed = yaml.load(raw_bytes.decode("utf-8"), Loader=_UniqueSafeLoader)
     except (UnicodeDecodeError, yaml.YAMLError, RecursionError, ValueError):
@@ -277,23 +278,20 @@ def _build_notes_gateway_from_mapping(
             return _config_error()
         legacy_privacy = parsed_legacy
 
+    close = None
     try:
-        factory_fn = import_factory(factory_spec)
-    except Exception:  # noqa: BLE001 - never leak import/module details
-        return _config_error()
-
-    try:
-        gateway = factory_fn(dict(options_dict))
-    except Exception:  # noqa: BLE001 - never leak option values or factory errors
-        return _config_error()
-
-    if not all(callable(getattr(gateway, method, None)) for method in ("search", "read")):
+        gateway = import_factory(factory_spec)(dict(options_dict))
         close = getattr(gateway, "close", None)
-        if callable(close):
-            try:
-                close()
-            except Exception:  # noqa: BLE001 - preserve the configuration error
-                pass
+        search = getattr(gateway, "search", None)
+        read = getattr(gateway, "read", None)
+        if (
+            not callable(search)
+            or not callable(read)
+            or (close is not None and not callable(close))
+        ):
+            raise TypeError("invalid notes gateway protocol")
+    except (Exception, SystemExit):  # noqa: BLE001 - keep plugin failures inside startup
+        close_notes_gateway(close)
         return _config_error()
 
     return NotesGatewayState(
@@ -302,8 +300,18 @@ def _build_notes_gateway_from_mapping(
         timeout_seconds=timeout_seconds,
         clearance=effective_clearance,
         legacy_privacy=legacy_privacy,
-        error_code="",
+        search=search,
+        read=read,
+        close=close,
     )
+
+
+def close_notes_gateway(close: object) -> None:
+    if callable(close):
+        try:
+            close()
+        except (Exception, SystemExit):  # noqa: BLE001 - keep plugin failures inside shutdown
+            pass
 
 
 class PendingGatewayCall(Generic[T]):
@@ -324,13 +332,15 @@ class PendingGatewayCall(Generic[T]):
         self._ok = True
         self._value = value
         self._finished_monotonic = time.monotonic()
-        self._done.set()
 
     def _finish_error(self, exc: BaseException) -> None:
         self._ok = False
         self._error = exc
         self._finished_monotonic = time.monotonic()
-        self._done.set()
+
+    @property
+    def busy(self) -> bool:
+        return self._busy
 
     def wait(
         self, deadline: float,
@@ -339,7 +349,9 @@ class PendingGatewayCall(Generic[T]):
 
         if self._busy:
             return "busy", None
-        finished = self._done.wait(timeout=max(0.0, deadline - time.monotonic()))
+        finished = self._done.wait(
+            timeout=min(MAX_WAIT_SECONDS, max(0.0, deadline - time.monotonic()))
+        )
         if not finished or self._finished_monotonic > deadline:
             return "timeout", None
         if self._ok:
@@ -351,10 +363,21 @@ class BoundedGatewayRunner:
     """Runs notes-gateway calls on bounded daemon threads with non-blocking timeouts."""
 
     def __init__(self, max_inflight: int = DEFAULT_NOTES_GATEWAY_MAX_INFLIGHT) -> None:
-        self._sem = threading.Semaphore(max(1, int(max_inflight)))
+        self._inflight = InflightRegistry()
+        self._max_inflight = max(1, int(max_inflight))
 
-    def submit(self, fn: Callable[[], T]) -> PendingGatewayCall[T]:
-        if not self._sem.acquire(blocking=False):
+    def submit(
+        self,
+        fn: Callable[[], T],
+        *,
+        registry: InflightRegistry | None = None,
+        key: str = "source:notes",
+        total_limit: int | None = None,
+        reservation_deadline: float | None = None,
+    ) -> PendingGatewayCall[T]:
+        registry = self._inflight if registry is None else registry
+        limit = self._max_inflight if total_limit is None else total_limit
+        if not registry.reserve(key, limit, total_limit, deadline=reservation_deadline):
             return PendingGatewayCall(busy=True)
         pending: PendingGatewayCall[T] = PendingGatewayCall()
 
@@ -366,7 +389,8 @@ class BoundedGatewayRunner:
             else:
                 pending._finish_ok(result)
             finally:
-                self._sem.release()
+                registry.release(key)
+                pending._done.set()
 
         thread = threading.Thread(
             target=_worker,
@@ -375,9 +399,10 @@ class BoundedGatewayRunner:
         )
         try:
             thread.start()
-        except BaseException:
-            self._sem.release()
-            raise
+        except Exception as exc:
+            registry.release(key)
+            pending._finish_error(exc)
+            pending._done.set()
         return pending
 
     def run(
@@ -394,5 +419,6 @@ __all__ = [
     "BoundedGatewayRunner",
     "NotesGatewayState",
     "PendingGatewayCall",
+    "close_notes_gateway",
     "load_notes_gateway_from_vault",
 ]

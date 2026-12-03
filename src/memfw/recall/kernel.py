@@ -410,6 +410,9 @@ class RecallKernel:
         return out
 
     def _past_deadline(self, boundary: RecallBoundary) -> bool:
+        if boundary.deadline_monotonic is not None:
+            clock = self.timer or time.monotonic
+            return clock() >= boundary.deadline_monotonic
         if self.timer is None:
             return False
         started = self.timer()
@@ -451,6 +454,10 @@ class RecallKernel:
             kwargs["timer"] = self.timer
         if self.inflight is not None:
             kwargs["inflight"] = self.inflight
+        if boundary.deadline_monotonic is not None:
+            kwargs["deadline_monotonic"] = boundary.deadline_monotonic
+        if boundary.source_deadlines:
+            kwargs["source_deadlines"] = dict(boundary.source_deadlines)
         providers = _adapt_providers_for_mode(
             [self.providers[name] for name in names],
             boundary.filters.change_event_mode,

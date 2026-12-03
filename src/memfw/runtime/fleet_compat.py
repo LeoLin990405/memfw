@@ -27,7 +27,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from datetime import UTC, date, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import yaml
 
@@ -393,25 +393,7 @@ def load_compat_app_aliases(root: Path) -> dict[str, str]:
     """Return built-in public client aliases merged with safe ``mcp.app_aliases``."""
 
     merged = dict(DEFAULT_COMPAT_APP_ALIASES)
-    vault_yaml = Path(root).expanduser() / "vault.yaml"
-    try:
-        raw = _open_regular_under_root(
-            vault_yaml, Path(root).expanduser(), max_bytes=_MAX_VAULT_YAML_BYTES
-        )
-    except (OSError, ValueError):
-        return merged
-    if b"app_aliases" not in raw:
-        return merged
-    try:
-        parsed = yaml.load(raw.decode("utf-8"), Loader=_UniqueSafeLoader)
-    except _HOSTILE_READ_ERRORS:
-        return merged
-    if not isinstance(parsed, Mapping):
-        return merged
-    mcp = parsed.get("mcp")
-    if not isinstance(mcp, Mapping):
-        return merged
-    raw_aliases = mcp.get("app_aliases")
+    raw_aliases = _read_mcp_config(root).get("app_aliases")
     if not isinstance(raw_aliases, Mapping):
         return merged
     for raw_key, raw_target in raw_aliases.items():
@@ -507,25 +489,7 @@ def load_compat_legacy_path_prefixes(root: Path) -> tuple[str, ...]:
     """Return default legacy collection prefixes merged with ``mcp.legacy_path_prefixes``."""
 
     prefixes: set[str] = set(DEFAULT_LEGACY_PATH_PREFIXES)
-    vault_yaml = Path(root).expanduser() / "vault.yaml"
-    try:
-        raw = _open_regular_under_root(
-            vault_yaml, Path(root).expanduser(), max_bytes=_MAX_VAULT_YAML_BYTES
-        )
-    except (OSError, ValueError):
-        return tuple(sorted(prefixes, key=lambda p: (-len(p), p)))
-    if b"legacy_path_prefixes" not in raw:
-        return tuple(sorted(prefixes, key=lambda p: (-len(p), p)))
-    try:
-        parsed = yaml.load(raw.decode("utf-8"), Loader=_UniqueSafeLoader)
-    except _HOSTILE_READ_ERRORS:
-        return tuple(sorted(prefixes, key=lambda p: (-len(p), p)))
-    if not isinstance(parsed, Mapping):
-        return tuple(sorted(prefixes, key=lambda p: (-len(p), p)))
-    mcp = parsed.get("mcp")
-    if not isinstance(mcp, Mapping):
-        return tuple(sorted(prefixes, key=lambda p: (-len(p), p)))
-    raw_prefixes = mcp.get("legacy_path_prefixes")
+    raw_prefixes = _read_mcp_config(root).get("legacy_path_prefixes")
     if not isinstance(raw_prefixes, (list, tuple)):
         return tuple(sorted(prefixes, key=lambda p: (-len(p), p)))
     for item in raw_prefixes:
@@ -557,16 +521,18 @@ def _read_vault_yaml_safe(root: Path) -> dict[str, Any] | None:
     return dict(parsed) if isinstance(parsed, Mapping) else None
 
 
+def _read_mcp_config(root: Path) -> Mapping[str, Any]:
+    parsed = _read_vault_yaml_safe(root)
+    mcp = parsed.get("mcp") if parsed is not None else None
+    return mcp if isinstance(mcp, Mapping) else {}
+
+
 def resolve_fleet_compat(
     explicit: bool | None,
     root: Path,
     environ: Mapping[str, str] | None = None,
 ) -> bool:
-    """Resolve ``fleet_compat`` using ``explicit > MEMFW_MCP_FLEET_COMPAT > vault.yaml > False``.
-
-    Never triggers any YAML loader on default vaults where ``fleet_compat`` does
-    not appear in ``<root>/vault.yaml``.
-    """
+    """Resolve ``fleet_compat`` using ``explicit > MEMFW_MCP_FLEET_COMPAT > vault.yaml > False``."""
 
     if explicit is not None:
         return bool(explicit)
@@ -574,25 +540,7 @@ def resolve_fleet_compat(
     env_val = env_switch(env, FLEET_COMPAT_ENV)
     if env_val is not None:
         return env_val
-    vault_yaml = Path(root).expanduser() / "vault.yaml"
-    try:
-        raw = _open_regular_under_root(
-            vault_yaml, Path(root).expanduser(), max_bytes=_MAX_VAULT_YAML_BYTES
-        )
-    except (OSError, ValueError):
-        return False
-    if b"fleet_compat" not in raw:
-        return False
-    try:
-        parsed = yaml.load(raw.decode("utf-8"), Loader=_UniqueSafeLoader)
-    except _HOSTILE_READ_ERRORS:
-        return False
-    if not isinstance(parsed, Mapping):
-        return False
-    mcp = parsed.get("mcp")
-    if not isinstance(mcp, Mapping):
-        return False
-    return mcp.get("fleet_compat") is True
+    return _read_mcp_config(root).get("fleet_compat") is True
 
 
 # ---------------------------------------------------------------------------
@@ -3702,9 +3650,16 @@ class FleetCompatEngine:
     def _invoke_gateway_search(
         self, injected: Any, query: str, limit: int, args: dict[str, Any]
     ) -> dict[str, Any] | None:
-        # The configured port uses search/read. Legacy programmatic injection
-        # still supports the pre-existing tool-call interface.
-        if self._notes_gateway_state is None and hasattr(injected, "call"):
+        state = self._notes_gateway_state
+        if state is not None:
+            if state.search is None:
+                return None
+            raw = state.search(query, limit)
+            if not isinstance(raw, list) or not all(isinstance(row, dict) for row in raw):
+                raise TypeError("invalid notes gateway search result")
+            return {"ok": True, "results": [dict(row) for row in raw]}
+
+        if hasattr(injected, "call"):
             raw = injected.call("notes_search", {**args, "query": query, "limit": limit})
             if isinstance(raw, Mapping):
                 out = dict(raw)
@@ -3947,6 +3902,7 @@ class FleetCompatEngine:
                 return {
                     "query": query,
                     "ok": False,
+                    **({"reason_code": "source_timeout:qmd"} if gw_state is not None else {}),
                     "sources": ["qmd"],
                     "results": [],
                     "errors": ["notes gateway timed out"],
@@ -3964,6 +3920,7 @@ class FleetCompatEngine:
                 return {
                     "query": query,
                     "ok": False,
+                    **({"reason_code": "source_error:qmd"} if gw_state is not None else {}),
                     "sources": ["qmd"],
                     "results": [],
                     "errors": [err_text],
@@ -4283,14 +4240,10 @@ class FleetCompatEngine:
             return search_payload
 
         injected_gw = self._notes_gateway
-        gw_read_fn = (
-            getattr(injected_gw, "read", None)
-            if (
-                search_payload.get("sources") == ["qmd"]
-                and self._has_remote_notes_gateway()
-            )
-            else None
-        )
+        gw_read_fn = None
+        if search_payload.get("sources") == ["qmd"] and self._has_remote_notes_gateway():
+            state = self._notes_gateway_state
+            gw_read_fn = state.read if state is not None else getattr(injected_gw, "read", None)
         use_gateway_read = callable(gw_read_fn)
 
         repository = self._repo()
@@ -4498,9 +4451,52 @@ class FleetCompatEngine:
         current_session_id = os.environ.get(SESSION_ID_ENV, "").strip()
         weights = _INTENT_WEIGHTS[intent]
 
-        ontology_info = _expand_ontology_terms(resolved_root, query)
-        lifecycle, wiring_failed = self._load_lifecycle_strict(repository)
-        meta_index_stale = wiring_failed or bool(lifecycle is not None and lifecycle.unreadable)
+        recall_wiring: RecallWiring | None = None
+        wiring_error: RecallAdapterError | None = None
+        try:
+            recall_wiring = self._runtime.recall_wiring(repository)
+        except RecallAdapterError as exc:
+            wiring_error = exc
+        limits = recall_wiring or RecallWiring()
+        total_cap = limits.max_inflight if limits.max_inflight_set else None
+        recall_deadline = (
+            started_mono + limits.total_timeout_seconds if limits.total_timeout_set else math.inf
+        )
+
+        def run_source(
+            source: str,
+            search: Callable[[], Any],
+            *,
+            error_status: Literal["error", "unavailable"] = "error",
+            error_reason: str = "",
+        ) -> tuple[SourceScope, Any]:
+            if wiring_error is not None:
+                return SourceScope(source, "error", wiring_error.code, 0, 0, 0), None
+            began = time.monotonic()
+            cutoff = min(recall_deadline, started_mono + limits.timeout_for(source, math.inf))
+            if began >= cutoff:
+                return SourceScope(source, "timeout", f"source_timeout:{source}", 0, 0, 0), None
+            pending = self._notes_gateway_runner.submit(
+                search,
+                registry=self._runtime.recall_inflight,
+                key=f"source:{source}",
+                total_limit=total_cap,
+            )
+            status, value = pending.wait(cutoff)
+            elapsed = int((time.monotonic() - began) * 1000)
+            if status == "ok":
+                return SourceScope(source, "ok", "", 0, elapsed, 0), value
+            if status == "timeout":
+                reason = f"source_timeout:{source}"
+                return SourceScope(source, "timeout", reason, 0, elapsed, 0), None
+            if status == "busy":
+                return SourceScope(source, "busy", f"source_busy:{source}", 0, elapsed, 0), None
+            reason = error_reason or f"source_error:{source}"
+            return SourceScope(source, error_status, reason, 0, elapsed, 0), None
+
+        ontology_info: dict[str, Any] = {"expanded": [], "matched_oids": []}
+        lifecycle: Lifecycle | None = None
+        meta_index_stale = wiring_error is not None
 
         withheld_privacy_ids: set[str] = set()
         withheld_tenant_ids: set[str] = set()
@@ -4509,44 +4505,91 @@ class FleetCompatEngine:
         withheld_note_paths: set[str] = set()
         own_session_excluded = 0
 
-        # Kick off configured/injected notes gateway search in parallel with memory & conversations
+        # Remote notes can overlap memory unless the request has a single worker slot.
         gw_state = self._notes_gateway_state
         injected_gw = self._notes_gateway
         has_gw_config_error = gw_state is not None and gw_state.status == "config_error"
         use_remote_notes_gw = self._has_remote_notes_gateway()
         notes_limit = min(20, max(limit * 2, 10))
         notes_pending: PendingGatewayCall[dict[str, Any] | None] | None = None
-        if use_remote_notes_gw:
-            notes_gw_args: dict[str, Any] = {
+        notes_deadline: float | None = None
+
+        def start_remote_notes(
+            *, wait_for_slot: bool = False,
+        ) -> PendingGatewayCall[dict[str, Any] | None] | None:
+            nonlocal notes_deadline
+            if not use_remote_notes_gw or wiring_error is not None:
+                return None
+            submitted = time.monotonic()
+            if notes_deadline is None:
+                notes_deadline = min(
+                    recall_deadline,
+                    started_mono + limits.timeout_for("notes", math.inf),
+                    submitted + self._notes_gateway_timeout(),
+                )
+            if submitted >= notes_deadline:
+                return None
+            notes_gw_args = {
                 "query": query,
                 "limit": notes_limit,
                 "source": "qmd",
             }
-            notes_pending = self._notes_gateway_runner.submit(
+            return self._notes_gateway_runner.submit(
                 functools.partial(
                     self._invoke_gateway_search,
                     injected_gw,
                     query,
                     notes_limit,
                     notes_gw_args,
-                )
+                ),
+                registry=self._runtime.recall_inflight,
+                total_limit=total_cap,
+                reservation_deadline=notes_deadline if wait_for_slot else None,
             )
 
+        if total_cap != 1:
+            notes_pending = start_remote_notes()
+
         # 1) Memory source via RecallKernel (+ ontology-expanded fallback query)
-        self._runtime.ensure_index(repository)
         scope_rows: list[SourceScope] = []
         memory_hits_list: list[dict[str, Any]] = []
         progress_events: list[dict[str, Any]] = []
 
-        shadow_boundary: RecallBoundary | None = None
-        recall_wiring = None
-        try:
-            recall_wiring = self._runtime.recall_wiring(repository)
+        def prepare_memory_recall() -> tuple[dict[str, Any], Lifecycle | None, bool, Any]:
+            ontology = _expand_ontology_terms(resolved_root, query)
+            loaded, wiring_failed = self._load_lifecycle_strict(repository)
+            if time.monotonic() >= recall_deadline:
+                raise TimeoutError
+            self._runtime.ensure_index(repository)
+            if time.monotonic() >= recall_deadline:
+                raise TimeoutError
             kernel = self._runtime.build_recall_kernel(
-                repository,
-                include_history=False,
-                include_builtin=True,
+                repository, include_history=False, include_builtin=True,
             )
+            return ontology, loaded, wiring_failed, kernel
+
+        shadow_boundary: RecallBoundary | None = None
+        preparation_status = "ok"
+        try:
+            if wiring_error is not None:
+                raise wiring_error
+            if time.monotonic() >= recall_deadline:
+                raise TimeoutError
+            preparation = self._notes_gateway_runner.submit(
+                prepare_memory_recall,
+                registry=self._runtime.recall_inflight,
+                key="source:memory_setup",
+                total_limit=total_cap,
+            )
+            preparation_status, prepared = preparation.wait(recall_deadline)
+            if preparation_status in ("timeout", "busy"):
+                raise TimeoutError
+            if preparation_status == "error":
+                if isinstance(prepared, Exception):
+                    raise prepared
+                raise RuntimeError("memory recall setup failed")
+            ontology_info, lifecycle, wiring_failed, kernel = prepared
+            meta_index_stale = wiring_failed or bool(lifecycle is not None and lifecycle.unreadable)
             boundary = RecallBoundary(
                 tier="fast",
                 filters=FilterPolicy(
@@ -4563,15 +4606,17 @@ class FleetCompatEngine:
                 sources=tuple(kernel.providers.keys()),
                 scope="memories",
                 intent=intent,
+                total_timeout_seconds=limits.total_timeout_seconds,
+                deadline_monotonic=recall_deadline if limits.total_timeout_set else None,
+                source_deadlines=tuple(
+                    (name, started_mono + limits.timeout_for(name, math.inf))
+                    for name in kernel.providers if limits.timeout_for(name, math.inf) < math.inf
+                ),
             )
-            if recall_wiring.total_timeout_set:
-                boundary = replace(
-                    boundary, total_timeout_seconds=recall_wiring.total_timeout_seconds,
-                )
-            if recall_wiring.provider_timeout_set or recall_wiring.source_timeouts:
+            if limits.provider_timeout_set or limits.source_timeouts:
                 boundary = replace(boundary, timeout_seconds=max(
-                    recall_wiring.provider_timeout_seconds,
-                    *(seconds for _, seconds in recall_wiring.source_timeouts),
+                    limits.provider_timeout_seconds,
+                    *(seconds for _, seconds in limits.source_timeouts),
                     0.0,
                 ))
             outcome = kernel.search(query, boundary)
@@ -4579,7 +4624,7 @@ class FleetCompatEngine:
             scope_rows.extend(row for row in outcome.scope if row.source != "events")
             cand_hits = list(outcome.hits)
 
-            if ontology_info["expanded"]:
+            if ontology_info["expanded"] and time.monotonic() < recall_deadline:
                 exp_query = " ".join([query, *ontology_info["expanded"][:5]])[:500]
                 try:
                     exp_outcome = kernel.search(exp_query, boundary)
@@ -4592,6 +4637,8 @@ class FleetCompatEngine:
                     pass
 
             for hit in cand_hits:
+                if time.monotonic() >= recall_deadline:
+                    raise TimeoutError
                 mem_path = resolved_root / "memories" / f"{hit.memory_id}.md"
                 try:
                     live = _inspect_live_memory_file(
@@ -4686,6 +4733,8 @@ class FleetCompatEngine:
             if intent == PROGRESS_INTENT:
                 seen_prog_ev: set[str] = set()
                 for ev in outcome.events:
+                    if time.monotonic() >= recall_deadline:
+                        raise TimeoutError
                     if not ev.memory_id or ev.memory_id in seen_prog_ev:
                         continue
                     seen_prog_ev.add(ev.memory_id)
@@ -4747,84 +4796,76 @@ class FleetCompatEngine:
                     )
         except RecallAdapterError as exc:
             scope_rows.append(SourceScope("memory", "error", exc.code, 0, 0, 0))
+        except TimeoutError:
+            if preparation_status == "busy":
+                scope_rows.append(SourceScope("memory", "busy", "source_busy:memory", 0, 0, 0))
+            else:
+                scope_rows.append(SourceScope(
+                    "memory", "timeout", "source_timeout:memory", 0, 0, 0,
+                ))
         except Exception:
             scope_rows.append(SourceScope("memory", "error", "error", 0, 0, 0))
 
-        # 2) Local notes backend (only when no remote notes gateway is active)
+        # Local notes and conversations also spend the remaining request budget.
         note_hits_list: list[dict[str, Any]] = []
         notes_fallback_used = False
         notes_scope_row: SourceScope | None = None
-        if not has_gw_config_error and not use_remote_notes_gw:
-            notes_t0 = time.monotonic()
-            notes_backend = self._notes_backend(repository)
-            if notes_backend is not None:
-                notes_root, notes_index, notes_legacy, _ = notes_backend
-                try:
-                    def admit_recall_note(nhit: NoteHit) -> bool:
-                        if _compat_note_admitted(notes_root, nhit.path, clearance, notes_legacy):
-                            return True
-                        withheld_note_paths.add(nhit.path)
-                        return False
+        if not has_gw_config_error and not use_remote_notes_gw and (
+            limits.notes is not None or _is_local_notes_gateway(injected_gw)
+        ):
+            def search_local_notes() -> tuple[list[dict[str, Any]], set[str], bool, int] | None:
+                backend = self._notes_backend(repository)
+                if backend is None:
+                    return None
+                notes_root, notes_index, notes_legacy, _ = backend
+                withheld: set[str] = set()
 
-                    notes_ret = NotesRetriever(
-                        notes_index,
-                        config=RetrievalConfig(
-                            mode="hybrid",
-                            candidates=50,
-                            final_k=notes_limit,
-                        ),
-                        allow_remote=self._runtime.embedding_allow_remote(repository),
-                        admit=admit_recall_note,
-                    )
-                    n_res = notes_ret.search(
-                        query,
-                        limit=notes_limit,
-                        since=since_dt.timestamp() if since_dt is not None else None,
-                    )
-                    if (
-                        n_res.degraded
-                        and n_res.mode_used == "fts"
-                        and notes_index.embedder is not None
-                    ):
-                        notes_fallback_used = True
-                    for nhit in n_res.hits:
-                        if not _compat_note_admitted(
-                            notes_root, nhit.path, clearance, notes_legacy
-                        ):
-                            withheld_note_paths.add(nhit.path)
-                            continue
-                        note_hits_list.append(
-                            {
-                                "source": "notes",
-                                "path": nhit.path,
-                                "title": nhit.title,
-                                "heading": nhit.heading,
-                                "snippet": nhit.content[:400],
-                                "providers": ["notes"],
-                            }
-                        )
-                    notes_scope_row = SourceScope(
-                        "notes",
-                        "ok",
-                        "",
-                        n_res.candidates,
-                        int((time.monotonic() - notes_t0) * 1000),
-                        len(note_hits_list),
-                    )
-                except Exception:
-                    notes_scope_row = SourceScope(
-                        "notes",
-                        "error",
-                        "source_error:notes",
-                        0,
-                        int((time.monotonic() - notes_t0) * 1000),
-                        0,
-                    )
+                def admit_recall_note(nhit: NoteHit) -> bool:
+                    if _compat_note_admitted(notes_root, nhit.path, clearance, notes_legacy):
+                        return True
+                    withheld.add(nhit.path)
+                    return False
 
-        # 3) Conversations source (when conversation_store is configured)
+                notes_ret = NotesRetriever(
+                    notes_index,
+                    config=RetrievalConfig(mode="hybrid", candidates=50, final_k=notes_limit),
+                    allow_remote=self._runtime.embedding_allow_remote(repository),
+                    admit=admit_recall_note,
+                )
+                result = notes_ret.search(
+                    query,
+                    limit=notes_limit,
+                    since=since_dt.timestamp() if since_dt is not None else None,
+                )
+                hits = [
+                    {
+                        "source": "notes",
+                        "path": hit.path,
+                        "title": hit.title,
+                        "heading": hit.heading,
+                        "snippet": hit.content[:400],
+                        "providers": ["notes"],
+                    }
+                    for hit in result.hits if admit_recall_note(hit)
+                ]
+                fallback = bool(
+                    result.degraded
+                    and result.mode_used == "fts"
+                    and notes_index.embedder is not None
+                )
+                return hits, withheld, fallback, result.candidates
+
+            notes_scope_row, local_result = run_source("notes", search_local_notes)
+            if local_result is not None:
+                note_hits_list, withheld_note_paths, notes_fallback_used, candidates = local_result
+                notes_scope_row = replace(
+                    notes_scope_row, candidate_count=candidates, hit_count=len(note_hits_list),
+                )
+            elif notes_scope_row.status == "ok":
+                notes_scope_row = None
+
         conv_hits_list: list[dict[str, Any]] = []
         conv_scope_row: SourceScope | None = None
-        conv_t0 = time.monotonic()
         cfg = _read_vault_yaml_safe(resolved_root) or {}
         if cfg.get("conversation_store"):
             if (
@@ -4837,16 +4878,19 @@ class FleetCompatEngine:
                     "conversations", "unavailable", "no_caller_app", 0, 0, 0
                 )
             else:
-                try:
+                def search_conversations() -> list[dict[str, Any]]:
                     share = self._runtime.conversation_share(caller_app)
-                    conv_res = share.search(
-                        query,
-                        since=since_iso,
-                        limit=min(50, max(limit * 3, 20)),
-                        offset=0,
+                    result = share.search(
+                        query, since=since_iso, limit=min(50, max(limit * 3, 20)), offset=0,
                     )
-                    raw_conv = list(conv_res.get("results") or [])
-                    for item in raw_conv:
+                    return list(result.get("results") or [])
+
+                conv_scope_row, conv_result = run_source(
+                    "conversations", search_conversations,
+                    error_status="unavailable", error_reason="conversations_unavailable",
+                )
+                if conv_result is not None:
+                    for item in conv_result:
                         sid = str(item.get("session_id") or "")
                         if current_session_id and sid == current_session_id:
                             own_session_excluded += 1
@@ -4863,32 +4907,31 @@ class FleetCompatEngine:
                                 "providers": ["conversations"],
                             }
                         )
-                    conv_scope_row = SourceScope(
-                        "conversations",
-                        "ok",
-                        "",
-                        len(raw_conv),
-                        int((time.monotonic() - conv_t0) * 1000),
-                        len(conv_hits_list),
+                    conv_scope_row = replace(
+                        conv_scope_row,
+                        candidate_count=len(conv_result),
+                        hit_count=len(conv_hits_list),
                     )
-                except Exception:
-                    conv_scope_row = SourceScope(
-                        "conversations",
-                        "unavailable",
-                        "conversations_unavailable",
-                        0,
-                        int((time.monotonic() - conv_t0) * 1000),
-                        0,
-                    )
+
+        # Make one bounded reservation attempt after the other sources if the first was busy.
+        if use_remote_notes_gw and (notes_pending is None or notes_pending.busy):
+            notes_pending = start_remote_notes(wait_for_slot=True)
 
         # Collect parallel remote notes gateway result (bounded by source timeout)
         if has_gw_config_error:
             notes_scope_row = SourceScope("notes", "error", "source_error:notes", 0, 0, 0)
+        elif use_remote_notes_gw and notes_pending is None:
+            if wiring_error is not None:
+                notes_scope_row = SourceScope("notes", "error", "source_error:notes", 0, 0, 0)
+            else:
+                notes_scope_row = SourceScope("notes", "timeout", "source_timeout:notes", 0, 0, 0)
         elif notes_pending is not None:
-            deadline = notes_pending.started_monotonic + self._notes_gateway_timeout()
-            n_status, n_val = notes_pending.wait(deadline)
+            assert notes_deadline is not None
+            n_status, n_val = notes_pending.wait(notes_deadline)
             elapsed_notes_ms = int((time.monotonic() - notes_pending.started_monotonic) * 1000)
-            if n_status == "timeout" or (n_status == "error" and isinstance(n_val, TimeoutError)):
+            if n_status in ("busy", "timeout") or (
+                n_status == "error" and isinstance(n_val, TimeoutError)
+            ):
                 notes_scope_row = SourceScope(
                     "notes", "timeout", "source_timeout:notes", 0, elapsed_notes_ms, 0
                 )
@@ -4975,15 +5018,22 @@ class FleetCompatEngine:
         # Stale concept tagging (visible non-retired memories only)
         has_memory_hits = any(r.get("source") == "memory" for r in final_results)
         if has_memory_hits:
-            latest_by_concept, _ = _collect_visible_concept_latest(
-                resolved_root,
-                tenant=self._tenant,
-                allowed_sources=self._allowed_sources,
-                clearance=clearance,
-                legacy_privacy=legacy_privacy,
-                lifecycle=lifecycle,
-                now=now,
+            concept_scope, latest = run_source(
+                "memory_metadata",
+                functools.partial(
+                    _collect_visible_concept_latest,
+                    resolved_root,
+                    tenant=self._tenant,
+                    allowed_sources=self._allowed_sources,
+                    clearance=clearance,
+                    legacy_privacy=legacy_privacy,
+                    lifecycle=lifecycle,
+                    now=now,
+                ),
             )
+            if latest is None:
+                scope_rows.append(concept_scope)
+            latest_by_concept = latest[0] if latest is not None else {}
             for row in final_results:
                 if row.get("source") != "memory":
                     continue
@@ -5119,7 +5169,7 @@ class FleetCompatEngine:
                 return [], {"shadow": "timeout"}
             shadow_boundary = replace(
                 boundary, sources=tuple(kernel.providers), intent=None,
-                total_timeout_seconds=remaining,
+                total_timeout_seconds=remaining, deadline_monotonic=deadline, source_deadlines=(),
             )
             outcome = kernel.search(query, shadow_boundary)
             return outcome.ids, {

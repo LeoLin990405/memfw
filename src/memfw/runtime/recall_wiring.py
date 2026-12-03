@@ -40,7 +40,6 @@ mapping), so the call fails instead of silently running without it.
 
 from __future__ import annotations
 
-import math
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -54,6 +53,7 @@ from memfw.ports.fts import (
 )
 from memfw.ports.privacy import PRIVACY_LEVELS
 from memfw.projection import ProjectionError, lifecycle_source_from_config
+from memfw.recall.coordinator import MAX_WAIT_SECONDS
 from memfw.recall.fusion import DEFAULT_FUSION_MODE, FusionConfig
 
 from .recall_adapters import RecallAdapterError
@@ -119,12 +119,13 @@ class RecallWiring:
 
 
 def _finite_positive(value: Any, code: str) -> float:
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, (int, float))
+        or not 0 < value <= MAX_WAIT_SECONDS
+    ):
         raise RecallAdapterError(code)
-    number = float(value)
-    if not math.isfinite(number) or number <= 0:
-        raise RecallAdapterError(code)
-    return number
+    return float(value)
 
 
 def _source_timeouts(raw: Any) -> tuple[tuple[str, float], ...]:

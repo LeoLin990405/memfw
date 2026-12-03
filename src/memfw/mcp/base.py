@@ -106,16 +106,12 @@ class GatewayBase:
     def close_notes_gateway(self) -> None:
         """Close the notes gateway constructed from ``vault.yaml``, if any."""
 
-        if not getattr(self, "_notes_gateway_owned", False):
-            return
-        gw = getattr(self, "_notes_gateway", None)
-        self._notes_gateway_owned = False
-        close_fn = getattr(gw, "close", None)
-        if callable(close_fn):
-            try:
-                close_fn()
-            except Exception:  # noqa: BLE001
-                pass
+        from memfw.runtime.notes_gateway_loader import close_notes_gateway
+
+        state = self._notes_gateway_state
+        if self._notes_gateway_owned and state is not None:
+            self._notes_gateway_owned = False
+            close_notes_gateway(state.close)
 
     def _effective_caller_app(self) -> str:
         """Return effective caller app, honoring compat-locked ``clientInfo.name``."""
