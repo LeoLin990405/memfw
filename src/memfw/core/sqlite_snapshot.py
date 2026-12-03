@@ -19,6 +19,7 @@ import struct
 from pathlib import Path
 
 _WAL_MAGIC = (0x377F0682, 0x377F0683)
+_WAL_VERSION = 3007000
 _WAL_HEADER = 32
 _WAL_FRAME_HEADER = 24
 _SQLITE_HEADER = b"SQLite format 3\x00"
@@ -42,7 +43,7 @@ def _apply_wal(database: bytes, wal: bytes) -> bytes:
     magic, version, page_size, _sequence, salt1, salt2, check1, check2 = struct.unpack_from(
         ">8I", wal
     )
-    if magic not in _WAL_MAGIC or version != 3007000:
+    if magic not in _WAL_MAGIC:
         return database
     if page_size < 512 or page_size > 65536 or page_size & (page_size - 1):
         return database
@@ -50,6 +51,8 @@ def _apply_wal(database: bytes, wal: bytes) -> bytes:
     s0, s1 = _wal_checksum(wal[:24], big_endian, 0, 0)
     if (s0, s1) != (check1, check2):
         return database
+    if version != _WAL_VERSION:
+        raise sqlite3.OperationalError("unsupported WAL format")
     if database:
         database_page_size = int.from_bytes(database[16:18], "big")
         if page_size != (65536 if database_page_size == 1 else database_page_size):

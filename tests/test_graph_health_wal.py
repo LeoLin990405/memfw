@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import sqlite3
+import struct
 from contextlib import closing
 from datetime import UTC, datetime
 from hashlib import sha256
@@ -148,6 +149,46 @@ def test_snapshot_rejects_symlinked_wal(tmp_path: Path) -> None:
     _sidecar(database, "wal").symlink_to(target)
     before = _fingerprint(tmp_path)
 
+    snapshot = open_projection_sqlite_readonly(database)
+    if snapshot is not None:
+        snapshot.close()
+    assert snapshot is None
+    assert _fingerprint(tmp_path) == before
+
+
+def test_snapshot_refuses_checksummed_unsupported_wal_version(tmp_path: Path) -> None:
+    database = tmp_path / "projection.sqlite"
+    wal = _sidecar(database, "wal")
+    with closing(sqlite3.connect(database)) as writer:
+        writer.execute("CREATE TABLE row_values (value TEXT)")
+        writer.execute("PRAGMA journal_mode=WAL")
+        writer.execute("PRAGMA wal_autocheckpoint=0")
+        with writer:
+            writer.execute("INSERT INTO row_values VALUES ('committed')")
+        base_image = database.read_bytes()
+        wal_image = bytearray(wal.read_bytes())
+
+    # Keep a valid WAL header checksum with a version SQLite cannot read.
+    # Recovery must reject it, even though the base image opens by itself.
+    struct.pack_into(">I", wal_image, 4, 3007001)
+    checksum_order = ">" if wal_image[3] & 1 else "<"
+    first, second = 0, 0
+    for left, right in struct.iter_unpack(f"{checksum_order}2I", wal_image[:24]):
+        first = (first + left + second) & 0xFFFFFFFF
+        second = (second + right + first) & 0xFFFFFFFF
+    struct.pack_into(">2I", wal_image, 24, first, second)
+
+    reference = tmp_path / "reference"
+    reference.mkdir()
+    native = reference / database.name
+    native.write_bytes(base_image)
+    _sidecar(native, "wal").write_bytes(wal_image)
+    with closing(sqlite3.connect(native)) as reader, pytest.raises(sqlite3.OperationalError):
+        reader.execute("SELECT value FROM row_values").fetchall()
+
+    database.write_bytes(base_image)
+    wal.write_bytes(wal_image)
+    before = _fingerprint(tmp_path)
     snapshot = open_projection_sqlite_readonly(database)
     if snapshot is not None:
         snapshot.close()
