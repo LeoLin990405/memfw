@@ -65,10 +65,11 @@ Normalizes frontmatter to `okf-profile-v1`:
 - Prefixes §2.2 memfw keys (`x-memfw-*`), preserves §2.3 domain keys verbatim, drops empty/null/empty-list values (§2.1), and refuses illegal `x-memfw-*` domain keys or conflicting prefixed/unprefixed keys.
 - Maps §3 types (writing `type: unclassified` + `status: draft` when undecidable, never guessing; `canonical` as type becomes `status: stable`).
 - Maps §4 statuses to `draft | stable | deprecated`, preserving the verbatim pre-normalization value in `x-memfw-status-original` and recording `x-memfw-progress` for progress-like statuses (`read` / `unread`).
-- **Migration draft**: directory normalization creates or repairs the v0.3
-  root index, preserves existing navigation, and updates the version in an
-  existing manifest. A successful draft passes `memfw okf validate`. Review
-  the warnings and run bundle lint before integrating the draft.
+- **Migration draft**: normalizing a bundle or a single concept creates or
+  repairs the v0.3 root index, preserves existing navigation, and updates the
+  version in an existing manifest. A successful draft passes
+  `memfw okf validate`. Review the warnings and run bundle lint before
+  integrating the draft.
 - **Never overwrites originals**: writes normalized files and a reversible `normalize.diff` unified diff to a distinct `--out` directory (or a new sibling `.normalized` directory under `--apply`), refusing any overlapping output path.
 
 ## Import (`memfw okf import`)

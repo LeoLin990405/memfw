@@ -24,6 +24,7 @@ import yaml
 
 from .export import _validate_bundle_snapshot
 from .profile import (
+    BUNDLE_METADATA_FILES,
     CONFLICT_SUFFIX_ALIASES,
     MAX_BUNDLE_ENTRIES,
     MAX_BUNDLE_FILE_BYTES,
@@ -420,7 +421,7 @@ def normalize_okf(
     output: Path | str | None = None,
     dry_run: bool = False,
 ) -> OkfNormalizeResult:
-    """Normalize a concept or prepare a v0.3 bundle migration draft with a unified diff.
+    """Prepare a v0.3 migration draft from a concept, an index, or a bundle directory.
 
     **Never overwrites ``source`` in place.** Refuses any overlapping path
     (including case-insensitive macOS aliases), refuses symlinked or non-empty
@@ -465,7 +466,17 @@ def normalize_okf(
     if source_is_bundle:
         file_entries = walk_bundle_nofollow(src_resolved)
     else:
-        file_entries = {src_resolved.name: read_regular_file_nofollow(src_resolved)}
+        name = src_resolved.name
+        source_error = None
+        if name != "index.md" and name.casefold() in RESERVED_FILES | BUNDLE_METADATA_FILES:
+            source_error = "okf_reserved_source"
+        elif name.startswith(".") or not name.endswith(".md"):
+            source_error = "okf_not_concept_source"
+        if source_error is not None:
+            return OkfNormalizeResult(
+                dry_run=dry_run, output_dir=None, diff_path=None, errors=[f"{name}: {source_error}"]
+            )
+        file_entries = {name: read_regular_file_nofollow(src_resolved)}
 
     planned_outputs: list[tuple[str, str, OkfNormalizeItem]] = []
     errors: list[str] = []
@@ -492,42 +503,46 @@ def normalize_okf(
         draft_files = {**file_entries, **draft_files}
         draft_files.pop("normalize.diff", None)
 
-        raw_manifest = file_entries.get("manifest.json")
-        manifest: dict[str, Any] = {}
-        try:
-            manifest = parse_bundle_manifest(raw_manifest)
-        except (ValueError, RecursionError):
-            errors.append("manifest.json: okf_invalid_manifest")
+    raw_manifest = file_entries.get("manifest.json")
+    manifest: dict[str, Any] = {}
+    try:
+        manifest = parse_bundle_manifest(raw_manifest)
+    except (ValueError, RecursionError):
+        errors.append("manifest.json: okf_invalid_manifest")
 
-        raw_index = file_entries.get("index.md")
+    raw_index = file_entries.get("index.md")
+    if source_is_bundle or raw_index is not None:
         index_check = check_bundle_index(raw_index, manifest.get("okf_version"))
         warnings.extend(f"index.md: {issue}" for issue in index_check.issues)
-        try:
-            old_index = raw_index.decode("utf-8") if raw_index is not None else None
-            new_index = _normalize_root_index(old_index, src_resolved.name)
-        except ValueError:
-            errors.append("index.md: okf_invalid_index")
-        else:
-            draft_files["index.md"] = new_index.encode("utf-8")
-            diffs.append(_make_reversible_unified_diff("index.md", old_index, new_index))
+    bundle_name = src_resolved.name if source_is_bundle else src_resolved.stem
+    if not source_is_bundle and raw_index is not None:
+        bundle_name = src_resolved.parent.name
+    try:
+        old_index = raw_index.decode("utf-8") if raw_index is not None else None
+        new_index = _normalize_root_index(old_index, bundle_name)
+    except ValueError:
+        errors.append("index.md: okf_invalid_index")
+    else:
+        draft_files["index.md"] = new_index.encode("utf-8")
+        diffs.append(_make_reversible_unified_diff("index.md", old_index, new_index))
 
-        if raw_manifest is not None and not errors:
-            manifest["okf_version"] = OKF_V03_VERSION
-            manifest["concept_count"] = len(planned_outputs)
-            if "type_counts" in manifest:
-                manifest["type_counts"] = dict(
-                    Counter(item.type_after for _, _, item in planned_outputs)
-                )
-            for key in ("valid", "invalid_count", "errors", "warnings", "wikilinks"):
-                manifest.pop(key, None)
-            old_manifest = raw_manifest.decode("utf-8")
-            new_manifest = json.dumps(manifest, ensure_ascii=True, indent=2) + "\n"
-            draft_files["manifest.json"] = new_manifest.encode("utf-8")
-            diffs.append(_make_reversible_unified_diff("manifest.json", old_manifest, new_manifest))
+    if raw_manifest is not None and not errors:
+        manifest["okf_version"] = OKF_V03_VERSION
+        manifest["concept_count"] = len(planned_outputs)
+        if "type_counts" in manifest:
+            manifest["type_counts"] = dict(
+                Counter(item.type_after for _, _, item in planned_outputs)
+            )
+        for key in ("valid", "invalid_count", "errors", "warnings", "wikilinks"):
+            manifest.pop(key, None)
+        old_manifest = raw_manifest.decode("utf-8")
+        new_manifest = json.dumps(manifest, ensure_ascii=True, indent=2) + "\n"
+        draft_files["manifest.json"] = new_manifest.encode("utf-8")
+        diffs.append(_make_reversible_unified_diff("manifest.json", old_manifest, new_manifest))
 
     combined_diff = "".join(diffs)
     draft_files["normalize.diff"] = combined_diff.encode("utf-8")
-    if source_is_bundle and not errors:
+    if not errors:
         errors.extend(_validate_draft(draft_files))
 
     if dry_run or out_path is None or errors:

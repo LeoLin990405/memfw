@@ -95,6 +95,59 @@ def test_normalize_creates_index_and_validates_draft(tmp_path: Path) -> None:
     assert (source / "note.md").read_text(encoding="utf-8") == CONCEPT
 
 
+def test_normalize_single_concept_produces_valid_bundle(tmp_path: Path) -> None:
+    source = tmp_path / "note.md"
+    original = CONCEPT.replace("status: stable", "status: active").encode()
+    source.write_bytes(original)
+    output = tmp_path / "draft"
+    runner = CliRunner()
+
+    dry_run = normalize_okf(source, output=output, dry_run=True)
+    assert dry_run.ok
+    assert not output.exists()
+    normal = runner.invoke(app, ["okf", "normalize", str(source), "--out", str(output)])
+    assert normal.exit_code == 0, normal.output
+    validated = runner.invoke(app, ["okf", "validate", str(output)])
+
+    assert validated.exit_code == 0, validated.output
+    assert json.loads(validated.output)["concept_count"] == 1
+    assert "status: stable" in (output / "note.md").read_text(encoding="utf-8")
+    assert (output / "normalize.diff").read_text(encoding="utf-8") == dry_run.unified_diff
+    assert "--- /dev/null\n+++ b/index.md" in dry_run.unified_diff
+    assert "--- a/note.md\n+++ b/note.md" in dry_run.unified_diff
+    assert source.read_bytes() == original
+
+
+def test_normalize_standalone_root_index_preserves_body(tmp_path: Path) -> None:
+    source = tmp_path / "index.md"
+    body = "\r\n# Existing navigation  \r\n"
+    original = ('---\r\nokf_version: "0.2"\r\n---\r\n' + body).encode()
+    source.write_bytes(original)
+    output = tmp_path / "draft"
+
+    result = normalize_okf(source, output=output)
+
+    assert result.ok
+    assert validate_okf_bundle(output).valid
+    front, output_body, error = parse_frontmatter((output / "index.md").read_bytes().decode())
+    assert error is None and front is not None and front["okf_version"] == "0.3"
+    assert output_body == body
+    assert "--- a/index.md\n+++ b/index.md" in result.unified_diff
+    assert source.read_bytes() == original
+
+
+@pytest.mark.parametrize("name", ["log.md", "manifest.json", "normalize.diff"])
+def test_normalize_refuses_standalone_non_index_metadata(tmp_path: Path, name: str) -> None:
+    source = tmp_path / name
+    source.write_text("Standalone metadata.\n", encoding="utf-8")
+    output = tmp_path / "draft"
+
+    result = normalize_okf(source, output=output)
+
+    assert result.errors == [f"{name}: okf_reserved_source"]
+    assert not output.exists()
+
+
 def test_normalize_refuses_draft_with_oversize_diff(tmp_path: Path) -> None:
     source = tmp_path / "source"
     source.mkdir()
