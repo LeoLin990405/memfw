@@ -1684,12 +1684,17 @@ def _search_two_stage(
     if runtime.clearance is not None:
         # Pre-clearance candidate totals can reveal even hits beyond the page.
         # Preserve detailed metrics for callers without a clearance boundary.
+        # Unresolved refs preserve the broken-link diagnostic. A missing or
+        # withheld ref gives the same resolution outcome.
+        unresolved = result.metrics.dropped.get("unresolved")
         metrics.update(
-            returned=len(rows), resolved=len(rows), dropped={},
-            privacy_source_mismatch=0, resolver_errors=0,
+            returned=len(rows), resolved=len(rows),
+            dropped={"unresolved": unresolved} if unresolved else {},
+            privacy_source_mismatch=0,
         )
+        visible = [*rows, *notes]
         for report in metrics["providers"]:
-            kept = sum(report["name"] in row["providers"] for row in rows)
+            kept = sum(report["name"] in row["providers"] for row in visible)
             report.update(candidates=kept, invalid=0, kept=kept)
         metrics.pop("segments", None)
         if notes:
