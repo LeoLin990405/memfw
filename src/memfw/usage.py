@@ -158,6 +158,10 @@ class UsageStoreTimeoutError(UsageStoreError):
     """The usage projection could not be written within its bounded sync wait."""
 
 
+class UsageStoreSnapshotUnavailableError(UsageStoreError):
+    """Strict read-only snapshot is unavailable (symlink, non-regular file, or active sidecar)."""
+
+
 def vault_key(root: Path | str) -> str:
     """The first 24 hex digits of sha256 of the vault's resolved path."""
 
@@ -566,23 +570,77 @@ class SqliteUsageSink:
             raise UsageStoreError(f"usage projection not written: {exc}") from exc
         os.chmod(self.path, 0o600)
 
+    def _validate_strict_readonly_store(self) -> bool:
+        """Validate ``self.path`` for strict read-only immutable reads before ``sqlite3.connect``.
+
+        Returns ``False`` when ``self.path`` does not exist (and is not a symlink).
+        Returns ``True`` when ``self.path`` is a regular file with no active
+        ``-wal`` or ``-journal`` sidecars.
+        Raises :class:`UsageStoreSnapshotUnavailableError` on symlinks, non-regular
+        files, unreadable sidecar metadata, or non-empty/symlinked ``-wal``/``-journal``.
+        """
+
+        try:
+            st = os.lstat(self.path)
+        except FileNotFoundError:
+            return False
+        except OSError:
+            raise UsageStoreSnapshotUnavailableError(
+                "usage store unavailable in strict readonly mode"
+            ) from None
+        if stat.S_ISLNK(st.st_mode):
+            raise UsageStoreSnapshotUnavailableError(
+                "usage store symlink unavailable in strict readonly mode"
+            )
+        if not stat.S_ISREG(st.st_mode):
+            raise UsageStoreSnapshotUnavailableError(
+                "usage store is not a regular file in strict readonly mode"
+            )
+        for suffix in ("-wal", "-journal"):
+            sidecar = Path(f"{self.path}{suffix}")
+            try:
+                sidecar_st = os.lstat(sidecar)
+            except FileNotFoundError:
+                continue
+            except OSError:
+                raise UsageStoreSnapshotUnavailableError(
+                    "usage store sidecar unavailable in strict readonly mode"
+                ) from None
+            if (
+                stat.S_ISLNK(sidecar_st.st_mode)
+                or not stat.S_ISREG(sidecar_st.st_mode)
+                or sidecar_st.st_size > 0
+            ):
+                raise UsageStoreSnapshotUnavailableError(
+                    "usage store has active sidecar in strict readonly mode"
+                )
+        return True
+
     def _read_optional(
         self,
         sql: str,
         parameters: Iterable[Any] = (),
         *,
         timeout: float | None = None,
+        strict_readonly: bool = False,
     ) -> list[tuple[Any, ...]]:
         """Read-only query that returns ``[]`` when the store or table does not exist yet."""
 
-        if not self.path.is_file() or self.path.is_symlink():
-            return []
-        uri = f"{self.path.resolve().as_uri()}?mode=ro"
+        if strict_readonly:
+            if not self._validate_strict_readonly_store():
+                return []
+            uri = f"{self.path.resolve().as_uri()}?mode=ro&immutable=1"
+        else:
+            if not self.path.is_file() or self.path.is_symlink():
+                return []
+            uri = f"{self.path.resolve().as_uri()}?mode=ro"
         try:
             if timeout is not None:
                 bounded = max(0.001, float(timeout))
                 deadline = time.monotonic() + bounded
                 with closing(sqlite3.connect(uri, uri=True, timeout=bounded)) as connection:
+                    if strict_readonly:
+                        connection.execute("PRAGMA query_only = ON")
                     connection.execute(f"PRAGMA busy_timeout = {max(1, int(bounded * 1000))}")
                     connection.set_progress_handler(
                         lambda: 1 if time.monotonic() > deadline else 0,
@@ -590,6 +648,8 @@ class SqliteUsageSink:
                     )
                     return connection.execute(sql, tuple(parameters)).fetchall()
             with closing(sqlite3.connect(uri, uri=True)) as connection:
+                if strict_readonly:
+                    connection.execute("PRAGMA query_only = ON")
                 return connection.execute(sql, tuple(parameters)).fetchall()
         except sqlite3.OperationalError as exc:
             lowered = str(exc).lower()
@@ -706,10 +766,13 @@ class SqliteUsageSink:
         days: int = 7,
         now: datetime | None = None,
         item_visible: Callable[[str], bool] | None = None,
+        strict_readonly: bool = True,
     ) -> dict[str, Any]:
         """Read-only summary for ``memfw eval context-usage`` (never leaks ids/sessions/apps)."""
 
         moment = _require_utc(now, name="now") if now is not None else datetime.now(UTC)
+        if strict_readonly and not self._validate_strict_readonly_store():
+            return {"exists": False}
         cutoff_epoch, cutoff_utc_iso, _ = _cutoff_bounds(moment, days)
         assembly_rows = self._read_optional(
             "SELECT at, app, session_ref, phase, pack_version, slot, used_tokens_est,"
@@ -719,18 +782,21 @@ class SqliteUsageSink:
             " AND (julianday(at) IS NULL OR julianday(at) >= julianday(?))"
             " ORDER BY rowid ASC",
             (cutoff_epoch, cutoff_utc_iso),
+            strict_readonly=strict_readonly,
         )
         used_mem_rows = self._read_optional(
             "SELECT memory_id, session_ref, app FROM used"
             " WHERE at_epoch >= ?"
             " AND (julianday(at) IS NULL OR julianday(at) >= julianday(?))",
             (cutoff_epoch, cutoff_utc_iso),
+            strict_readonly=strict_readonly,
         )
         used_item_rows = self._read_optional(
             "SELECT item_id, session_ref, app FROM used_items"
             " WHERE at_epoch >= ?"
             " AND (julianday(at) IS NULL OR julianday(at) >= julianday(?))",
             (cutoff_epoch, cutoff_utc_iso),
+            strict_readonly=strict_readonly,
         )
 
         phase_calls: dict[str, set[tuple[str, ...]]] = {}
@@ -888,6 +954,7 @@ __all__ = [
     "SCHEMA_VERSION",
     "SqliteUsageSink",
     "UsageStoreError",
+    "UsageStoreSnapshotUnavailableError",
     "UsageStoreTimeoutError",
     "projection_path",
     "vault_key",
