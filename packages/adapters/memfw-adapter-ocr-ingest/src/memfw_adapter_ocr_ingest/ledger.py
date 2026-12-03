@@ -48,20 +48,54 @@ _PENDING_TRASH_RE: Final[re.Pattern[str]] = re.compile(
 
 
 def ensure_candidates_dir(candidates_dir: Path) -> None:
-    """Create ``candidates_dir`` if missing, reject symlinks/files, enforce ``0700``."""
+    """Create ``candidates_dir`` and any missing ancestors with ``0700``, rejecting symlinks."""
 
-    try:
-        st = os.lstat(candidates_dir)
-    except FileNotFoundError:
+    # Collect missing tail segments without modifying any pre-existing ancestors.
+    missing: list[Path] = []
+    probe = candidates_dir
+    while True:
         try:
-            candidates_dir.mkdir(parents=True, exist_ok=True, mode=CANDIDATE_DIR_MODE)
+            st = os.lstat(probe)
+            break
+        except FileNotFoundError:
+            missing.append(probe)
+            parent = probe.parent
+            if parent == probe:
+                raise OcrIngestError(INVALID_CONFIG, exit_code=2) from None
+            probe = parent
         except OSError:
             raise OcrIngestError(INVALID_CONFIG, exit_code=2) from None
-    except OSError:
-        raise OcrIngestError(INVALID_CONFIG, exit_code=2) from None
-    else:
+
+    if not missing:
         if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
             raise OcrIngestError(INVALID_CONFIG, exit_code=2)
+    else:
+        for seg_path in reversed(missing):
+            try:
+                os.mkdir(seg_path, CANDIDATE_DIR_MODE)
+            except FileExistsError:
+                pass
+            except OSError:
+                raise OcrIngestError(INVALID_CONFIG, exit_code=2) from None
+
+            seg_flags = (
+                os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+            )
+            try:
+                seg_fd = os.open(seg_path, seg_flags)
+            except OSError:
+                raise OcrIngestError(INVALID_CONFIG, exit_code=2) from None
+            try:
+                seg_info = os.fstat(seg_fd)
+                if not stat.S_ISDIR(seg_info.st_mode):
+                    raise OcrIngestError(INVALID_CONFIG, exit_code=2)
+                os.fchmod(seg_fd, CANDIDATE_DIR_MODE)
+            except OcrIngestError:
+                raise
+            except OSError:
+                raise OcrIngestError(INVALID_CONFIG, exit_code=2) from None
+            finally:
+                os.close(seg_fd)
 
     flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
     try:
@@ -141,7 +175,7 @@ def read_ledger(candidates_dir: Path) -> list[dict[str, Any]]:
     """Read all JSON object lines from ``candidates_dir/ledger.jsonl`` (fail closed)."""
 
     ledger_path = candidates_dir / LEDGER_FILENAME
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     try:
         fd = os.open(ledger_path, flags)
     except FileNotFoundError:

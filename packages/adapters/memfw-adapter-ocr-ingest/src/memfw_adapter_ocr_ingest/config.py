@@ -281,7 +281,7 @@ class IngestConfig:
 def load_config_file(path: Path) -> dict[str, Any]:
     """Read and validate an optional YAML config file (max 1 MiB, mapping root)."""
 
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     try:
         fd = os.open(path, flags)
     except OSError:

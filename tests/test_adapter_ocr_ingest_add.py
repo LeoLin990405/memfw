@@ -167,6 +167,19 @@ _FAKE_SERVER_SOURCE = textwrap.dedent(
             })
             return
 
+        if "replace_out_dir_with_symlink" in spec:
+            out_dir = Path(arguments["out_dir"])
+            moved = out_dir.parent / (out_dir.name + "-moved")
+            os.rename(out_dir, moved)
+            os.symlink(spec["replace_out_dir_with_symlink"], out_dir)
+            payload = {"output_file": str(out_dir / "ocr.md"), "engine": "paddle"}
+            send({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {"content": [{"type": "text", "text": json.dumps(payload)}]},
+            })
+            return
+
         if "create_symlink_escape" in spec:
             out_dir = Path(arguments["out_dir"])
             link = out_dir / "escape.md"
@@ -1210,3 +1223,42 @@ def test_add_rejects_non_spec_aliases_and_inline_payloads(
     assert rc == 1
     assert captured.out == ""
     assert captured.err == f"error: bad_tool_result tool={expected_tool}\n"
+
+
+def test_i9_pinned_out_dir_rejects_server_swapping_out_dir_to_symlink(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """I9: if server replaces out_dir with a symlink to outside dir, add rejects bad_tool_result."""
+
+    source = _make_sample_file(tmp_path, "swap.pdf", b"%PDF-1.4 swap-out-dir\n")
+    outside_dir = tmp_path / "outside_dir"
+    outside_dir.mkdir()
+    (outside_dir / "ocr.md").write_text("SYNTH_OUTSIDE_SWAP_SECRET_9911\n", encoding="utf-8")
+    candidates = tmp_path / "candidates"
+
+    cmd, _ = _setup_fake_server(
+        tmp_path,
+        {
+            "tools": {
+                "pdf_info": {"json": {"pages": 1, "words_per_page": 0}},
+                "ocr_pdf": {"replace_out_dir_with_symlink": str(outside_dir)},
+            }
+        },
+    )
+    rc = main(
+        [
+            "add",
+            str(source),
+            "--candidates-dir",
+            str(candidates),
+            "--server-command",
+            *cmd,
+        ]
+    )
+    captured = capsys.readouterr()
+    assert rc == 1
+    assert captured.out == ""
+    assert captured.err == "error: bad_tool_result tool=ocr_pdf\n"
+    assert "SYNTH_OUTSIDE_SWAP_SECRET_9911" not in captured.err
+    assert not (candidates / _sha256_of(source)[:16]).exists()

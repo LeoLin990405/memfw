@@ -1,4 +1,4 @@
-"""Deterministic, QMD-handelize-stable slug and note relative path helpers."""
+"""Deterministic Unicode slug and NFC note relative path helpers."""
 
 from __future__ import annotations
 
@@ -7,26 +7,26 @@ from collections.abc import Sequence
 from typing import Final
 
 MAX_SLUG_LENGTH: Final[int] = 80
+FALLBACK_ID_PREFIX_LENGTH: Final[int] = 8
 
 
 def make_slug(title: str, fallback_id: str) -> str:
-    """Turn ``title`` into a deterministic slug that is a fixed point of ``handelize``.
+    """Turn ``title`` into a deterministic slug per O2 spec.
 
     Rules:
-    - NFC-normalize ``title``.
-    - Keep characters whose Unicode category starts with ``L`` or ``N``; lowercase
-      ASCII letters while preserving non-ASCII case.
-    - Collapse any run of non-kept characters into a single ``-``.
-    - Strip outer ``-``, truncate to ``MAX_SLUG_LENGTH``, and strip trailing ``-``.
-    - Fall back to ``f"note-{fallback_id}"`` when empty.
+    - NFKC-normalize ``title`` and apply full Unicode lowercase.
+    - Replace any non-alphanumeric character with ``-`` and collapse runs of ``-``.
+    - Strip leading and trailing ``-``.
+    - Truncate to ``MAX_SLUG_LENGTH`` (80) characters and strip leading/trailing ``-`` again.
+    - Fall back to ``f"note-{fallback_id[:8]}"`` when empty.
     """
 
-    normalized = unicodedata.normalize("NFC", title)
+    normalized = unicodedata.normalize("NFC", unicodedata.normalize("NFKC", title).lower())
     out: list[str] = []
     in_sep = False
     for ch in normalized:
-        if unicodedata.category(ch)[0] in ("L", "N"):
-            out.append(ch.lower() if ch.isascii() else ch)
+        if ch.isalnum():
+            out.append(ch)
             in_sep = False
         elif not in_sep:
             out.append("-")
@@ -34,10 +34,10 @@ def make_slug(title: str, fallback_id: str) -> str:
 
     slug = "".join(out).strip("-")
     if len(slug) > MAX_SLUG_LENGTH:
-        slug = slug[:MAX_SLUG_LENGTH].rstrip("-")
+        slug = slug[:MAX_SLUG_LENGTH].strip("-")
     if not slug:
-        return f"note-{fallback_id}"
-    return slug
+        return f"note-{fallback_id[:FALLBACK_ID_PREFIX_LENGTH]}"
+    return unicodedata.normalize("NFC", slug)
 
 
 def note_rel_path(dest_segments: Sequence[str], slug: str) -> str:
@@ -47,6 +47,7 @@ def note_rel_path(dest_segments: Sequence[str], slug: str) -> str:
 
 
 __all__ = [
+    "FALLBACK_ID_PREFIX_LENGTH",
     "MAX_SLUG_LENGTH",
     "make_slug",
     "note_rel_path",

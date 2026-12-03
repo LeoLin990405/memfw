@@ -14,7 +14,8 @@ import stat
 import tempfile
 import time
 import unicodedata
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Final
@@ -169,7 +170,7 @@ def _extract_supersedes_path(record: Mapping[str, Any]) -> str:
 
 
 def _read_regular_file_limited(path: Path, max_bytes: int) -> bytes | None:
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     try:
         fd = os.open(path, flags)
     except OSError:
@@ -250,38 +251,57 @@ def _has_pending_candidate(candidates_dir: Path, source_sha256: str, candidate_i
     return False
 
 
-def _make_private_subdir(parent: Path, name: str) -> Path:
+@contextmanager
+def _pinned_private_subdir(parent: Path, name: str) -> Iterator[tuple[Path, int, tuple[int, int]]]:
+    """Create a ``0700`` private subdir and keep its ``dir_fd`` and ``(dev, ino)`` pinned."""
+
     sub = parent / name
     os.mkdir(sub, CANDIDATE_DIR_MODE)
-    os.chmod(sub, CANDIDATE_DIR_MODE)
-    return sub
+    dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    dir_fd = os.open(sub, dir_flags)
+    try:
+        os.fchmod(dir_fd, CANDIDATE_DIR_MODE)
+        info = os.fstat(dir_fd)
+        if not stat.S_ISDIR(info.st_mode):
+            raise OSError("not a directory")
+        identity = (info.st_dev, info.st_ino)
+        yield sub.resolve(strict=True), dir_fd, identity
+    finally:
+        os.close(dir_fd)
 
 
-def _read_output_file_confined(raw_path: str, allowed_dir: Path, *, tool: str) -> str:
-    """Safely read a server-written UTF-8 file confined strictly inside ``allowed_dir``."""
+def _read_output_file_confined(
+    raw_path: str,
+    allowed_dir: Path,
+    *,
+    allowed_dir_fd: int,
+    expected_identity: tuple[int, int],
+    tool: str,
+) -> str:
+    """Safely read a server-written UTF-8 file confined inside a pinned ``allowed_dir_fd``."""
 
     if not raw_path or "\x00" in raw_path:
         raise OcrIngestError(BAD_TOOL_RESULT, exit_code=1, tool=tool)
 
+    # Confirm the path on disk still refers to the exact pinned directory (never replaced).
     try:
-        allowed_root = allowed_dir.resolve(strict=True)
+        live_st = os.lstat(allowed_dir)
     except OSError:
         raise OcrIngestError(BAD_TOOL_RESULT, exit_code=1, tool=tool) from None
+    if stat.S_ISLNK(live_st.st_mode) or not stat.S_ISDIR(live_st.st_mode):
+        raise OcrIngestError(BAD_TOOL_RESULT, exit_code=1, tool=tool)
+    if (live_st.st_dev, live_st.st_ino) != expected_identity:
+        raise OcrIngestError(BAD_TOOL_RESULT, exit_code=1, tool=tool)
 
     candidate = Path(raw_path)
     if ".." in candidate.parts:
         raise OcrIngestError(BAD_TOOL_RESULT, exit_code=1, tool=tool)
 
     if candidate.is_absolute():
-        rel: Path | None = None
-        for base in (allowed_root, allowed_dir):
-            try:
-                rel = candidate.relative_to(base)
-                break
-            except ValueError:
-                continue
-        if rel is None:
-            raise OcrIngestError(BAD_TOOL_RESULT, exit_code=1, tool=tool)
+        try:
+            rel = candidate.relative_to(allowed_dir)
+        except ValueError:
+            raise OcrIngestError(BAD_TOOL_RESULT, exit_code=1, tool=tool) from None
         rel_parts = rel.parts
     else:
         rel_parts = candidate.parts
@@ -295,14 +315,16 @@ def _read_output_file_confined(raw_path: str, allowed_dir: Path, *, tool: str) -
     dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
     file_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
 
-    cur_fd = -1
+    cur_fd = allowed_dir_fd
+    owns_cur = False
     file_fd = -1
     try:
-        cur_fd = os.open(allowed_root, dir_flags)
         for seg in rel_parts[:-1]:
             next_fd = os.open(seg, dir_flags, dir_fd=cur_fd)
-            os.close(cur_fd)
+            if owns_cur:
+                os.close(cur_fd)
             cur_fd = next_fd
+            owns_cur = True
 
         file_fd = os.open(rel_parts[-1], file_flags, dir_fd=cur_fd)
         info = os.fstat(file_fd)
@@ -323,7 +345,7 @@ def _read_output_file_confined(raw_path: str, allowed_dir: Path, *, tool: str) -
     finally:
         if file_fd >= 0:
             os.close(file_fd)
-        if cur_fd >= 0:
+        if owns_cur:
             os.close(cur_fd)
 
     if len(raw) > MAX_OUTPUT_FILE_BYTES:
@@ -491,24 +513,73 @@ def _run_ocr_via_mcp(
                 pages_val, has_text_layer = _parse_pdf_info(info_res)
 
                 if has_text_layer:
-                    out_dir = _make_private_subdir(workdir, "pdf_text")
-                    text_res = _call_tool_checked(
-                        client,
-                        "pdf_text",
-                        {"path": str(resolved_source), "out_dir": str(out_dir)},
-                    )
-                    text_payload = _require_json_mapping(text_res, tool="pdf_text")
-                    raw_text_path = text_payload.get("text_path")
-                    if not isinstance(raw_text_path, str) or not raw_text_path.strip():
-                        raise OcrIngestError(BAD_TOOL_RESULT, exit_code=1, tool="pdf_text")
-                    body = _read_output_file_confined(raw_text_path, out_dir, tool="pdf_text")
-                    return body, "pdftotext", pages_val
+                    with _pinned_private_subdir(workdir, "pdf_text") as (
+                        out_dir,
+                        out_dir_fd,
+                        out_dir_id,
+                    ):
+                        text_res = _call_tool_checked(
+                            client,
+                            "pdf_text",
+                            {"path": str(resolved_source), "out_dir": str(out_dir)},
+                        )
+                        text_payload = _require_json_mapping(text_res, tool="pdf_text")
+                        raw_text_path = text_payload.get("text_path")
+                        if not isinstance(raw_text_path, str) or not raw_text_path.strip():
+                            raise OcrIngestError(BAD_TOOL_RESULT, exit_code=1, tool="pdf_text")
+                        body = _read_output_file_confined(
+                            raw_text_path,
+                            out_dir,
+                            allowed_dir_fd=out_dir_fd,
+                            expected_identity=out_dir_id,
+                            tool="pdf_text",
+                        )
+                        return body, "pdftotext", pages_val
 
                 if pages_val <= cfg.async_pages:
-                    out_dir = _make_private_subdir(workdir, "ocr")
-                    ocr_res = _call_tool_checked(
+                    with _pinned_private_subdir(workdir, "ocr") as (
+                        out_dir,
+                        out_dir_fd,
+                        out_dir_id,
+                    ):
+                        ocr_res = _call_tool_checked(
+                            client,
+                            "ocr_pdf",
+                            {
+                                "path": str(resolved_source),
+                                "engine": cfg.ocr_engine,
+                                "dpi": _OCR_DPI,
+                                "lang": cfg.ocr_lang,
+                                "out_dir": str(out_dir),
+                            },
+                        )
+                        ocr_payload = _require_json_mapping(ocr_res, tool="ocr_pdf")
+                        raw_engine = ocr_payload.get("engine")
+                        if (
+                            not isinstance(raw_engine, str)
+                            or raw_engine not in _ALLOWED_PDF_OCR_ENGINES
+                        ):
+                            raise OcrIngestError(BAD_TOOL_RESULT, exit_code=1, tool="ocr_pdf")
+                        raw_out_file = ocr_payload.get("output_file")
+                        if not isinstance(raw_out_file, str) or not raw_out_file.strip():
+                            raise OcrIngestError(BAD_TOOL_RESULT, exit_code=1, tool="ocr_pdf")
+                        body = _read_output_file_confined(
+                            raw_out_file,
+                            out_dir,
+                            allowed_dir_fd=out_dir_fd,
+                            expected_identity=out_dir_id,
+                            tool="ocr_pdf",
+                        )
+                        return body, raw_engine, pages_val
+
+                with _pinned_private_subdir(workdir, "ocr") as (
+                    out_dir,
+                    out_dir_fd,
+                    out_dir_id,
+                ):
+                    submit_res = _call_tool_checked(
                         client,
-                        "ocr_pdf",
+                        "ocr_submit",
                         {
                             "path": str(resolved_source),
                             "engine": cfg.ocr_engine,
@@ -517,63 +588,49 @@ def _run_ocr_via_mcp(
                             "out_dir": str(out_dir),
                         },
                     )
-                    ocr_payload = _require_json_mapping(ocr_res, tool="ocr_pdf")
-                    raw_engine = ocr_payload.get("engine")
+                    submit_payload = _require_json_mapping(submit_res, tool="ocr_submit")
+                    raw_job_id = submit_payload.get("job_id")
+                    if not isinstance(raw_job_id, str) or not raw_job_id.strip():
+                        raise OcrIngestError(BAD_TOOL_RESULT, exit_code=1, tool="ocr_submit")
+
+                    # Polling budget starts strictly AFTER ocr_submit returns.
+                    poll_deadline = time.monotonic() + cfg.job_timeout
+                    _poll_async_job(
+                        client,
+                        raw_job_id,
+                        poll_seconds=cfg.poll_seconds,
+                        deadline=poll_deadline,
+                    )
+
+                    result_res = _call_tool_checked(
+                        client,
+                        "ocr_job_result",
+                        {"job_id": raw_job_id, "max_chars": _JOB_RESULT_MAX_CHARS},
+                        timeout=max(5.0, cfg.job_timeout),
+                    )
+                    result_payload = _require_json_mapping(result_res, tool="ocr_job_result")
                     if (
-                        not isinstance(raw_engine, str)
-                        or raw_engine not in _ALLOWED_PDF_OCR_ENGINES
+                        "output_file" in result_payload
+                        and result_payload["output_file"] is not None
                     ):
-                        raise OcrIngestError(BAD_TOOL_RESULT, exit_code=1, tool="ocr_pdf")
-                    raw_out_file = ocr_payload.get("output_file")
-                    if not isinstance(raw_out_file, str) or not raw_out_file.strip():
-                        raise OcrIngestError(BAD_TOOL_RESULT, exit_code=1, tool="ocr_pdf")
-                    body = _read_output_file_confined(raw_out_file, out_dir, tool="ocr_pdf")
-                    return body, raw_engine, pages_val
+                        raw_out = result_payload["output_file"]
+                        if not isinstance(raw_out, str) or not raw_out.strip():
+                            raise OcrIngestError(
+                                BAD_TOOL_RESULT, exit_code=1, tool="ocr_job_result"
+                            )
+                        body = _read_output_file_confined(
+                            raw_out,
+                            out_dir,
+                            allowed_dir_fd=out_dir_fd,
+                            expected_identity=out_dir_id,
+                            tool="ocr_job_result",
+                        )
+                        return body, cfg.ocr_engine, pages_val
 
-                out_dir = _make_private_subdir(workdir, "ocr")
-                submit_res = _call_tool_checked(
-                    client,
-                    "ocr_submit",
-                    {
-                        "path": str(resolved_source),
-                        "engine": cfg.ocr_engine,
-                        "dpi": _OCR_DPI,
-                        "lang": cfg.ocr_lang,
-                        "out_dir": str(out_dir),
-                    },
-                )
-                submit_payload = _require_json_mapping(submit_res, tool="ocr_submit")
-                raw_job_id = submit_payload.get("job_id")
-                if not isinstance(raw_job_id, str) or not raw_job_id.strip():
-                    raise OcrIngestError(BAD_TOOL_RESULT, exit_code=1, tool="ocr_submit")
+                    if result_payload.get("status") == "no output yet":
+                        raise OcrIngestError(OCR_FAILED, exit_code=1, tool="ocr_job_result")
 
-                # Polling budget starts strictly AFTER ocr_submit returns.
-                poll_deadline = time.monotonic() + cfg.job_timeout
-                _poll_async_job(
-                    client,
-                    raw_job_id,
-                    poll_seconds=cfg.poll_seconds,
-                    deadline=poll_deadline,
-                )
-
-                result_res = _call_tool_checked(
-                    client,
-                    "ocr_job_result",
-                    {"job_id": raw_job_id, "max_chars": _JOB_RESULT_MAX_CHARS},
-                    timeout=max(5.0, cfg.job_timeout),
-                )
-                result_payload = _require_json_mapping(result_res, tool="ocr_job_result")
-                if "output_file" in result_payload and result_payload["output_file"] is not None:
-                    raw_out = result_payload["output_file"]
-                    if not isinstance(raw_out, str) or not raw_out.strip():
-                        raise OcrIngestError(BAD_TOOL_RESULT, exit_code=1, tool="ocr_job_result")
-                    body = _read_output_file_confined(raw_out, out_dir, tool="ocr_job_result")
-                    return body, cfg.ocr_engine, pages_val
-
-                if result_payload.get("status") == "no output yet":
-                    raise OcrIngestError(OCR_FAILED, exit_code=1, tool="ocr_job_result")
-
-                raise OcrIngestError(BAD_TOOL_RESULT, exit_code=1, tool="ocr_job_result")
+                    raise OcrIngestError(BAD_TOOL_RESULT, exit_code=1, tool="ocr_job_result")
         except McpStdioError as exc:
             raise _map_mcp_error(exc, fallback_tool=None) from None
         except OcrIngestError:

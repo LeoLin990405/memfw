@@ -1549,3 +1549,100 @@ def test_i7_prelock_refusals_preserve_empty_0755_candidates_dir_and_leave_no_loc
     assert stat_mod.S_IMODE(os.lstat(cdir).st_mode) == 0o755
     assert _snapshot_tree(tmp_path) == snap_before
     assert not (cdir / LOCK_FILENAME).exists()
+
+
+def test_i4_approve_creates_note_meta_0700_and_sidecar_0600_under_umask(tmp_path: Path) -> None:
+    """I4: vault/note-meta is created 0700 and sidecar 0600 even with umask 0022."""
+
+    import stat as stat_mod
+
+    candidates_dir = tmp_path / "candidates"
+    notes_root = tmp_path / "notes"
+    vault = tmp_path / "vault"
+    notes_root.mkdir()
+    vault.mkdir()
+    os.chmod(vault, 0o755)
+
+    _stage_candidate(candidates_dir, SAMPLE_CID_1, title="Perm Note")
+    old_umask = os.umask(0o022)
+    try:
+        res = approve_candidate(
+            SAMPLE_CID_1,
+            candidates_dir=candidates_dir,
+            notes_root=notes_root,
+            vault=vault,
+            dest="sec",
+        )
+    finally:
+        os.umask(old_umask)
+
+    assert stat_mod.S_IMODE(os.lstat(vault).st_mode) == 0o755
+    assert stat_mod.S_IMODE(os.lstat(vault / "note-meta").st_mode) == 0o700
+    assert stat_mod.S_IMODE(os.lstat(vault / res["sidecar"]).st_mode) == 0o600
+
+
+def test_i9_writerless_fifo_targets_fail_immediately_without_blocking(tmp_path: Path) -> None:
+    """I9: writerless FIFOs at target note, sidecar, or candidate fail nonblocking."""
+
+    import time
+
+    candidates_dir = tmp_path / "candidates"
+    notes_root = tmp_path / "notes"
+    vault = tmp_path / "vault"
+    notes_root.mkdir()
+    vault.mkdir()
+
+    # 1. FIFO at target note path -> unsafe_dest immediately
+    _stage_candidate(candidates_dir, SAMPLE_CID_1, title="Fifo Note")
+    slug = make_slug("Fifo Note", SAMPLE_CID_1)
+    (notes_root / "pipe").mkdir()
+    os.mkfifo(notes_root / "pipe" / f"{slug}.md")
+
+    t0 = time.monotonic()
+    with pytest.raises(OcrIngestError) as exc1:
+        approve_candidate(
+            SAMPLE_CID_1,
+            candidates_dir=candidates_dir,
+            notes_root=notes_root,
+            vault=vault,
+            dest="pipe",
+        )
+    assert time.monotonic() - t0 < 1.0
+    assert exc1.value.code == UNSAFE_DEST
+    assert exc1.value.exit_code == 1
+
+    # 2. FIFO at sidecar path -> unsafe_vault immediately
+    rel = note_rel_path(("pipe2",), slug)
+    rel_sha = hashlib.sha256(rel.encode("utf-8")).hexdigest()
+    (vault / "note-meta").mkdir(mode=0o700)
+    os.mkfifo(vault / "note-meta" / f"{rel_sha}.md")
+
+    t1 = time.monotonic()
+    with pytest.raises(OcrIngestError) as exc2:
+        approve_candidate(
+            SAMPLE_CID_1,
+            candidates_dir=candidates_dir,
+            notes_root=notes_root,
+            vault=vault,
+            dest="pipe2",
+        )
+    assert time.monotonic() - t1 < 1.0
+    assert exc2.value.code == UNSAFE_VAULT
+    assert exc2.value.exit_code == 1
+
+    # 3. FIFO at candidate note.md -> unsafe_candidate immediately
+    fifo_cand = candidates_dir / SAMPLE_CID_2
+    fifo_cand.mkdir(mode=0o700)
+    os.mkfifo(fifo_cand / "note.md")
+    t2 = time.monotonic()
+    with pytest.raises(OcrIngestError) as exc3:
+        approve_candidate(
+            SAMPLE_CID_2,
+            candidates_dir=candidates_dir,
+            notes_root=notes_root,
+            vault=vault,
+            dest="pipe3",
+        )
+    assert time.monotonic() - t2 < 1.0
+    assert exc3.value.code == UNSAFE_CANDIDATE
+    assert exc3.value.exit_code == 1

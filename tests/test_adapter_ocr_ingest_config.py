@@ -387,11 +387,15 @@ def test_ingest_config_validation_and_yaml_loading(tmp_path: Path) -> None:
         ("Week 01___Lecture/Notes.v2", "week-01-lecture-notes-v2"),
         ("语料库语言学 导论 (2026)", "语料库语言学-导论-2026"),
         ("Mixed 中英 Title: Part_3", "mixed-中英-title-part-3"),
+        ("合成 Example：Ｔitle  v2", "合成-example-title-v2"),
+        ("École", "école"),
         ("🚀 Launch ✨ Plan!", "launch-plan"),
         ("Cafe\u0301 Re\u0301sume\u0301", "caf\u00e9-r\u00e9sum\u00e9"),
         ("Caf\u00e9 R\u00e9sum\u00e9", "caf\u00e9-r\u00e9sum\u00e9"),
-        ("!!! --- ___ 🚀✨", "note-0123456789abcdef"),
-        ("", "note-0123456789abcdef"),
+        ("!!! --- ___ 🚀✨", "note-01234567"),
+        ("！！！", "note-01234567"),
+        ("", "note-01234567"),
+        ("a" * 79 + " b", "a" * 79),
         ("a" * 100, "a" * MAX_SLUG_LENGTH),
         ("word-" * 20, ("word-" * 20)[:MAX_SLUG_LENGTH].rstrip("-")),
     ],
@@ -412,6 +416,28 @@ def test_make_slug_and_handelize_fixed_point(title: str, expected: str) -> None:
     rel = note_rel_path(("inbox", "ocr"), slug)
     assert rel == f"inbox/ocr/{slug}.md"
     assert handelize(rel) == rel
+
+
+def test_ensure_candidates_dir_sets_0700_on_every_new_ancestor_under_umask(
+    tmp_path: Path,
+) -> None:
+    """I4: every newly created ancestor gets 0700 while pre-existing parents stay untouched."""
+
+    existing_parent = tmp_path / "existing"
+    existing_parent.mkdir()
+    os.chmod(existing_parent, 0o755)
+    nested = existing_parent / "new_lvl1" / "new_lvl2" / "candidates"
+
+    old_umask = os.umask(0o022)
+    try:
+        ensure_candidates_dir(nested)
+    finally:
+        os.umask(old_umask)
+
+    assert stat.S_IMODE(os.lstat(existing_parent).st_mode) == 0o755
+    assert stat.S_IMODE(os.lstat(existing_parent / "new_lvl1").st_mode) == 0o700
+    assert stat.S_IMODE(os.lstat(existing_parent / "new_lvl1" / "new_lvl2").st_mode) == 0o700
+    assert stat.S_IMODE(os.lstat(nested).st_mode) == 0o700
 
 
 def test_make_slug_nfc_nfd_identical() -> None:
