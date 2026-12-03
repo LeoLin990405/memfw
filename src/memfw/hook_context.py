@@ -107,13 +107,14 @@ class _HookRuntime(Runtime):
     ) -> None:
         self._hook_repository = repository
         self._hook_options = options_from_config(config)
-        self._hook_legacy_privacy = legacy_default_from_config(config)
         self._hook_lifecycle_source = lifecycle_source_from_config(config, repository.root)
         super().__init__(
             repository.root,
             tenant="",
             allowed_sources=(),
             clearance=clearance,
+            legacy_privacy_snapshot=legacy_default_from_config(config),
+            preserve_privacy_presence=True,
             embedder=None,
             entity_enabled=False,
             context_cache=False,
@@ -124,14 +125,6 @@ class _HookRuntime(Runtime):
 
     def options(self) -> RuntimeOptions:
         return self._hook_options
-
-    def legacy_privacy(self) -> str:
-        return self._hook_legacy_privacy
-
-    def privacy_admits(self, document: MemoryDocument) -> bool:
-        if document.privacy is None and "privacy" in document.model_fields_set:
-            return False
-        return super().privacy_admits(document)
 
     def configured_lifecycle(self, repository: Repository | None = None) -> Lifecycle | None:
         source = self._hook_lifecycle_source

@@ -366,6 +366,7 @@ def admit_document_privacy(
     *,
     clearance: frozenset[str] | None,
     legacy_privacy: str,
+    present: bool | None = None,
 ) -> bool:
     """Judge one memory document's privacy through ``memfw_catalog_contract.admit()``."""
 
@@ -375,6 +376,7 @@ def admit_document_privacy(
         clearance=clearance,
         legacy_privacy=legacy_privacy,
         sensitivity=document.top_level_sensitivity,
+        present=present,
     )
 
 

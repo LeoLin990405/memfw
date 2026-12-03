@@ -13,7 +13,7 @@ agent hook -> memfw hook -> 校验参数与解析会话标识
 ```
 
 - CLI 用与 Fleet MCP 相同的 app 校验函数。clearance 固定从 `public,shared` 收窄，且始终传 `policy="strict"`。会话引用按原始字符串和 `SESSION_REF_RULE` 校验。可选 stdin 读取有独立时间上限和长度上限。stdin 最多用掉剩余操作预算的一半，超时或非法输入按缺失处理。
-- `session-start`、`closing` 读一份本机 `vault.yaml` 快照，经内部 `Runtime.memory_context(v=2, phase=…, record_metering=False)` 组装。MCP 和其他现有 Runtime 调用保留默认 `True`，保留原有组装入口与参数。
+- `session-start`、`closing` 读一份本机 `vault.yaml` 快照，经内部 `Runtime.memory_context(v=2, phase=…, record_metering=False)` 组装。MCP 和其他现有 Runtime 调用保留默认 `True`，保留原有组装入口与参数。配置快照和隐私字段是否存在经 Runtime 的已有准入入口传给 catalog 契约。
 - 钩子构造只读 Repository。文件经目录描述符和 `O_NOFOLLOW` 打开，只读取没有其他硬链接的常规文件。钩子不用可写的 vault 打开流程、MCP 设置解析、召回外部服务、索引重建或缓存写入。外部 lifecycle 索引按不可读处理。收尾可读取已提交的 SQLite usage 证据。usage 文件经无链接的描述符路径读取，最多保留 64 MiB 的 SQLite 内存快照。使用内存连接避免建 WAL/SHM。存在活动侧文件、文件过大或读取时发生变更时省略证据。已 checkpoint 的 WAL 格式只在内存副本中转换格式字节。读取历史信号与写入本次调用的计量独立。
 - 开场用 phase 的默认槽。渲染转义正文的注释分隔符，过滤控制字符，用 UTF-8 字节计量，同时预留结束与截断标记。预算不足时删掉尾部整项。收尾只读 writeback 的公开字段。
 - 写入只涉及状态目录。degraded JSONL 的逻辑追加和裁剪在共享文件锁内完成。入队在同一锁内核对容量和现有请求，通过同目录临时文件和原子替换提交。队列最多 200 个请求，重复请求使用相同文件名，只刷新时间。JSONL 保留最近 1000 行。队列与状态目录的写者为三个运行时钩子命令，消费者留给 `wire-hook-ingest-queue`。

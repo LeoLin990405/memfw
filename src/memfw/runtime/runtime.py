@@ -273,6 +273,8 @@ class Runtime:
         record_access: bool | None = None,
         usage_sink: UsageSink | None = None,
         clearance: frozenset[str] | None = None,
+        legacy_privacy_snapshot: str | None = None,
+        preserve_privacy_presence: bool = False,
         context_current: bool | None = None,
         embedding_allow_remote: bool | None = None,
         lifecycle_source: Path | None = None,
@@ -305,6 +307,8 @@ class Runtime:
         #: Privacy levels this interface may return (MM0). ``None`` filters
         #: nothing, the behaviour before MM0.
         self.clearance = clearance
+        self._legacy_privacy_snapshot = legacy_privacy_snapshot
+        self._preserve_privacy_presence = preserve_privacy_presence
         self._legacy_privacy_cache: tuple[tuple[int, int] | None, str] | None = None
         self.allowed_sources = allowed_sources
         self.embedder = embedder
@@ -414,8 +418,10 @@ class Runtime:
             raise ValueError("memory is not visible in this tenant")
 
     def _legacy_legacy_privacy(self) -> str:
-        """The vault's ``legacy_privacy_default``, re-read when ``vault.yaml`` changes."""
+        """Use the supplied snapshot, otherwise re-read the default when vault.yaml changes."""
 
+        if self._legacy_privacy_snapshot is not None:
+            return self._legacy_privacy_snapshot
         path = self.root / "vault.yaml"
         try:
             stat = path.stat()
@@ -442,12 +448,16 @@ class Runtime:
         if self.clearance is None:
             return True
         legacy = self.legacy_privacy()
+        present = (
+            "privacy" in document.model_fields_set if self._preserve_privacy_presence else None
+        )
         try:
             from memfw.core.catalog_admit import admit_document_privacy
         except ImportError:
             level = effective_level(
                 document.privacy,
                 document.tags,
+                present=present,
                 legacy=legacy,
                 sensitivity=document.top_level_sensitivity,
             )
@@ -456,6 +466,7 @@ class Runtime:
             document,
             clearance=self.clearance,
             legacy_privacy=legacy,
+            present=present,
         )
 
     # --- runtime options and memory_used (C5, C6) ------------------------------
