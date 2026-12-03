@@ -873,3 +873,22 @@ class TestScopeFiltering:
             repo, tenant="", clearance=frozenset({"public", "shared"})
         )
         assert "m-legacy-shared" in {node.id for node in nodes}
+
+
+def test_null_cells_in_corrupt_related_db_marked_unreadable(tmp_path: Path) -> None:
+    from memfw.graph_health.metrics import ProjectionStatus
+
+    db = tmp_path / "null_related.sqlite"
+    conn = sqlite3.connect(db)
+    conn.execute("CREATE TABLE related_items (source TEXT, id TEXT, hash TEXT)")
+    conn.execute(
+        "CREATE TABLE related_edges (src_source TEXT, src_id TEXT, dst_source TEXT, dst_id TEXT)"
+    )
+    conn.execute("INSERT INTO related_items VALUES ('memory', 'm-a', 'h')")
+    conn.execute("INSERT INTO related_edges VALUES ('memory', NULL, 'memory', 'm-a')")
+    conn.commit()
+    conn.close()
+
+    status, edges = load_related_projection(db, [])
+    assert status == ProjectionStatus("unavailable", None, "related_projection_unreadable")
+    assert edges is None

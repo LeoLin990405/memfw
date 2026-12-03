@@ -384,3 +384,27 @@ def test_build_health_report_merged_union_deduplicates_overlapping_edges() -> No
         "largest": 3,
         "largest_ratio": 0.5,
     }
+
+
+def test_observational_uniform_multi_degree_has_no_negative_zero() -> None:
+    obs = compute_observational([0, 1, 2, 3, 4])
+    assert obs["degree_entropy_I"] == 1.0
+    assert obs["complexity_4I1mI"] == 0.0
+    assert str(obs["complexity_4I1mI"]) == "0.0"
+
+
+def test_top_less_than_one_rejected() -> None:
+    nodes = [MemoryNode(id="m-a")]
+    with pytest.raises(ValueError, match="top"):
+        compute_graph_metrics(nodes, [], top=0)
+    with pytest.raises(ValueError, match="top"):
+        build_health_report(
+            tenant="",
+            clearance=None,
+            nodes=nodes,
+            related_status=ProjectionStatus("unavailable", None, "related_projection_missing"),
+            related_edges=None,
+            typed_status=ProjectionStatus("unavailable", None, "typed_projection_missing"),
+            typed_edges=None,
+            top=-1,
+        )

@@ -101,11 +101,11 @@
 
 ## 偏离
 
-1. **已有 `-wal` 附属文件时的 SQLite 只读打开方式（较草稿 §0 严格加固）**：
-   - 草稿假设直接调用 `history/sources/base.py:open_sqlite_readonly` 即可避免生成 `-shm`。实测 `v0.8.0`（SQLite 3.54.1）发现：`open_sqlite_readonly` 在目录已存在 `-wal` 时会退回裸 `?mode=ro`（去掉 `immutable=1`），从而在投影目录中新建 `<db>-shm`，直接违背 spec「SHALL NOT 在 vault、投影所在目录或其他任何位置新建文件（含 `-wal`、`-shm`、`-journal`）」。
-   - **保守做法**：无附属文件时照常调用 `open_sqlite_readonly`（即 `mode=ro&immutable=1`）并追加 `PRAGMA query_only=ON`；存在 `-wal`/`-shm`/`-journal` 时仍强制以 `?mode=ro&immutable=1` + `PRAGMA query_only=ON` 打开（绝不退回裸 `mode=ro`，也不在临时目录复制文件），保证全路径零写入、零附属文件。因 `memfw memory-related-build` 与 `memfw graph rebuild` 均以 `DELETE` 日志模式建库，主文件始终包含完整投影数据。
-2. **类型化边投影 `stale` 判定补充 `memories/` mtime 检查（较草稿 §2 补充）**：
+1. **已有 `-wal` 附属文件时的 SQLite 只读打开方式与防 TOCTOU（较草稿 §0 严格加固）**：
+   - 草稿假设直接调用 `history/sources/base.py:open_sqlite_readonly` 即可避免生成 `-shm`。实测 `v0.8.0`（SQLite 3.54.1）发现：`open_sqlite_readonly` 在目录已存在 `-wal` 时会退回裸 `?mode=ro`（去掉 `immutable=1`），从而在投影目录中新建 `<db>-shm`，且在“先查有无 sidecar 再调用 `open_sqlite_readonly`”之间仍存在竞态窗口。
+   - **保守做法**：不经 `open_sqlite_readonly` 退化路径，始终先通过 `os.lstat` + `os.open(..., O_RDONLY | O_NOFOLLOW | O_NONBLOCK)` + `os.fstat` 核对常规文件与 `(st_dev, st_ino)` 一致性，再直接以 `?mode=ro&immutable=1` + `PRAGMA query_only=ON` 只读打开并在连接后复核 `(st_dev, st_ino)`，彻底消除 `-shm` 生成与 `has_sidecar` 竞态，也不额外依赖 `memfw.history`。因 `memfw memory-related-build` 与 `memfw graph rebuild` 均以 `DELETE` 日志模式建库，主文件始终包含完整投影数据。
+2. **类型化边投影 `stale` 判定补充 `memories/` mtime 检查与已知边界（较草稿 §2 补充）**：
    - 草稿仅以 `edge_set_version(collect_edges(repo)) != meta["version"]` 判 `stale`。但在 spec「Scenario: 过期」中，构建投影后若新增一条**无任何边**的孤立记忆，`collect_edges(repo)` 返回的边集合完全不变，`edge_set_version` 仍等于 `meta["version"]`，会误判为 `ok`。
-   - **保守做法**：`typed` 投影的 `stale` 条件取 `version_changed OR latest_memories_mtime_ns > typed_mtime_ns`（仅检查 `memories/` 目录及 `memories/*.md` 的 `st_mtime_ns`，不检查 `events.jsonl` 以免 `memfw search` 等操作误报）。既覆盖边集合变化（含回拨 mtime 的人工文件），也覆盖新增/删改孤立记忆。
+   - **保守做法**：`typed` 投影的 `stale` 条件取 `version_changed OR latest_memories_mtime_ns > typed_mtime_ns`（仅检查 `memories/` 目录及 `memories/*.md` 的 `st_mtime_ns`，不检查 `events.jsonl` 以免 `memfw search` 等操作误报）。已知边界：(a) 在粗粒度文件系统时钟同一 tick 内追加零边孤立记忆可能无法通过 mtime 区分；(b) 空库（0 事件且无 `vault_id`）建 `typed` 后再写首条记忆会按既有 `VaultIdentity.mismatch` 契约判 `typed_projection_unreadable`；(c) `related` 投影按 `related_items.hash = str(doc.updated_at)` 比对，手工改文件正文但未改 `updated_at` 时不会触发 `stale`。
 3. **两份投影均不可用时的 JSON 键集**：
    - spec 第 77、88 行明确要求两份投影均不可用时 stdout **正好**为 `{"status": "unavailable", "reason": "graph_projections_missing"}`（或 `graph_projections_unreadable`），不含 `schema` 键（不同于 `handoff --format json` 额外带 `schema`）。实现严格遵守 spec 精确双键格式。

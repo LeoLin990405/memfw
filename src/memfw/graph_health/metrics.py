@@ -220,12 +220,12 @@ def compute_observational(total_degrees: Sequence[int]) -> dict[str, Any]:
         }
 
     entropy_h = -sum((count / n) * math.log(count / n) for count in counts.values())
-    entropy_i = entropy_h / math.log(k)
-    complexity = 4.0 * entropy_i * (1.0 - entropy_i)
+    entropy_i = min(1.0, max(0.0, entropy_h / math.log(k)))
+    complexity = max(0.0, 4.0 * entropy_i * (1.0 - entropy_i))
     return {
         "note": OBSERVATIONAL_NOTE,
-        "degree_entropy_I": round(entropy_i, 4),
-        "complexity_4I1mI": round(complexity, 4),
+        "degree_entropy_I": round(entropy_i, 4) + 0.0,
+        "complexity_4I1mI": round(complexity, 4) + 0.0,
     }
 
 
@@ -259,6 +259,8 @@ def compute_graph_metrics(
     top: int = 10,
 ) -> dict[str, Any]:
     """Compute full health metrics for a single directed memory graph."""
+    if top < 1:
+        raise ValueError("top must be >= 1")
     ordered_ids, unique_nodes, node_set = _dedupe_nodes(nodes)
     filtered_edges = _filter_edges(edges, node_set)
 
@@ -318,6 +320,8 @@ def build_health_report(
     top: int = 10,
 ) -> tuple[int, dict[str, Any]]:
     """Assemble the complete graph-health JSON payload and exit code."""
+    if top < 1:
+        raise ValueError("top must be >= 1")
     if related_status.status == "unavailable" and typed_status.status == "unavailable":
         if (
             related_status.reason == "related_projection_missing"

@@ -3920,21 +3920,25 @@ def graph_health_command(
     ] = 10,
 ) -> None:
     """Read-only health report of the memory graph across related and typed-edge projections."""
+    import os
+
     from .graph_health.projections import run_graph_health
-    from .runtime.settings import resolve_settings
+    from .ports.privacy import parse_clearance
+    from .runtime.settings import CLEARANCE_ENV
 
     del as_json
-    repository = _repo(root)
-    settings = resolve_settings()
     try:
+        repository = _repo(root)
+        tenant = os.environ.get("MEMFW_TENANT", "")
+        clearance = parse_clearance(os.environ.get(CLEARANCE_ENV))
         exit_code, payload = run_graph_health(
             repository,
-            tenant=settings.tenant,
-            clearance=settings.clearance,
+            tenant=tenant,
+            clearance=clearance,
             related_db=related_db,
             top=top,
         )
-    except (MemfwError, OSError, ValueError):
+    except (typer.BadParameter, MemfwError, OSError, ValueError):
         typer.echo("error: graph_health_failed", err=True)
         raise typer.Exit(code=2) from None
     typer.echo(json.dumps(payload, ensure_ascii=False))

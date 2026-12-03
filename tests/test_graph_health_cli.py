@@ -831,3 +831,43 @@ def test_invalid_top_exits_2(tmp_path: Path, bad_top: str) -> None:
         home=home,
     )
     assert res.exit_code == 2
+
+
+# 14. Invalid --root leaks no vault path on stderr; unrelated env vars do not crash
+def test_invalid_root_does_not_leak_path_on_stderr(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    missing_vault = tmp_path / "nonexistent-secret-vault-name"
+
+    res = _invoke(
+        ["graph", "health", "--json", "--root", str(missing_vault)],
+        home=home,
+    )
+    assert res.exit_code == 2
+    assert "nonexistent-secret-vault-name" not in res.stdout
+    assert "nonexistent-secret-vault-name" not in res.stderr
+    assert str(missing_vault) not in res.stderr
+
+
+def test_unrelated_malformed_env_var_does_not_crash_graph_health(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    vault = tmp_path / "vault"
+    related_db = tmp_path / "related.sqlite"
+    _build_known_answer_vault(vault)
+    _build_both_projections(vault, related_db, home=home)
+
+    res = _invoke(
+        [
+            "graph",
+            "health",
+            "--json",
+            "--root",
+            str(vault),
+            "--related-db",
+            str(related_db),
+        ],
+        home=home,
+        env={"MEMFW_EMBEDDING_DIMENSION": "not-an-int"},
+    )
+    assert res.exit_code == 0, res.stderr
+    payload = json.loads(res.stdout)
+    assert payload["graphs"]["merged"]["nodes"] == 6

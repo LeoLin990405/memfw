@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import sqlite3
+import stat
 from collections.abc import Sequence
 from datetime import UTC, datetime
 from pathlib import Path
@@ -16,12 +17,13 @@ from memfw.core.models import MemoryDocument
 from memfw.core.repository import Repository
 from memfw.edges import SCHEMA_VERSION, collect_edges, projection_path
 from memfw.graph_health.metrics import MemoryNode, ProjectionStatus, build_health_report
-from memfw.history.sources.base import open_sqlite_readonly
 from memfw.ontology.model import OntologyError
 from memfw.ports.projection_store import edge_set_version
 
 DEFAULT_RELATED_DB: Final[Path] = Path(".memfw-related.sqlite")
-_SQLITE_SIDECARS: Final[tuple[str, ...]] = ("-wal", "-shm", "-journal")
+_OPEN_FLAGS: Final[int] = (
+    os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+)
 
 __all__ = [
     "DEFAULT_RELATED_DB",
@@ -33,35 +35,30 @@ __all__ = [
 ]
 
 
-def open_projection_sqlite_readonly(path: Path) -> sqlite3.Connection | None:
-    """Open a projection SQLite file strictly read-only without creating sidecars.
-
-    Rejects symlinks and non-regular files. Always enforces ``immutable=1`` and
-    ``PRAGMA query_only=ON`` (even when ``-wal``/``-shm``/``-journal`` sidecars
-    already exist next to the database) so SQLite never creates ``-shm`` or any
-    other file on disk.
-    """
+def _open_verified_sqlite_readonly(
+    path: Path,
+) -> tuple[sqlite3.Connection, os.stat_result] | None:
+    """Verify ``path`` is a regular non-symlink file via O_NOFOLLOW and open immutable."""
     try:
-        if path.is_symlink() or not path.is_file():
-            return None
-        resolved = path.resolve()
-        has_sidecar = any(os.path.lexists(f"{resolved}{suffix}") for suffix in _SQLITE_SIDECARS)
+        linfo = os.lstat(path)
+    except OSError:
+        return None
+    if not stat.S_ISREG(linfo.st_mode):
+        return None
+
+    try:
+        fd = os.open(path, _OPEN_FLAGS)
     except OSError:
         return None
 
-    if not has_sidecar:
-        conn = open_sqlite_readonly(path)
-        if conn is None:
-            return None
-        try:
-            conn.execute("PRAGMA query_only=ON")
-        except sqlite3.Error:
-            conn.close()
-            return None
-        return conn
-
-    conn = None
+    conn: sqlite3.Connection | None = None
     try:
+        finfo = os.fstat(fd)
+        if not stat.S_ISREG(finfo.st_mode):
+            return None
+        if (finfo.st_dev, finfo.st_ino) != (linfo.st_dev, linfo.st_ino):
+            return None
+        resolved = path.resolve()
         conn = sqlite3.connect(
             f"{resolved.as_uri()}?mode=ro&immutable=1",
             uri=True,
@@ -70,11 +67,34 @@ def open_projection_sqlite_readonly(path: Path) -> sqlite3.Connection | None:
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA query_only=ON")
         conn.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchall()
+        post_linfo = os.lstat(path)
+        if not stat.S_ISREG(post_linfo.st_mode) or (
+            post_linfo.st_dev,
+            post_linfo.st_ino,
+        ) != (finfo.st_dev, finfo.st_ino):
+            conn.close()
+            return None
     except (sqlite3.Error, OSError):
         if conn is not None:
             conn.close()
         return None
-    return conn
+    finally:
+        os.close(fd)
+    return conn, finfo
+
+
+def open_projection_sqlite_readonly(path: Path) -> sqlite3.Connection | None:
+    """Open a projection SQLite file strictly read-only without creating sidecars.
+
+    Rejects symlinks and non-regular files via ``O_NOFOLLOW`` + ``fstat`` inode
+    verification, and always enforces ``?mode=ro&immutable=1`` with
+    ``PRAGMA query_only=ON`` so SQLite never creates ``-shm`` or any other file
+    on disk (even when ``-wal``/``-shm``/``-journal`` sidecars already exist).
+    """
+    opened = _open_verified_sqlite_readonly(path)
+    if opened is None:
+        return None
+    return opened[0]
 
 
 def _mtime_utc_iso(st: os.stat_result) -> str:
@@ -126,16 +146,11 @@ def load_related_projection(
     """Read memory-to-memory edges and freshness from the related SQLite projection."""
     if not os.path.lexists(path):
         return ProjectionStatus("unavailable", None, "related_projection_missing"), None
-    try:
-        if path.is_symlink() or not path.is_file():
-            return ProjectionStatus("unavailable", None, "related_projection_unreadable"), None
-        st = path.stat()
-    except OSError:
-        return ProjectionStatus("unavailable", None, "related_projection_unreadable"), None
 
-    conn = open_projection_sqlite_readonly(path)
-    if conn is None:
+    opened = _open_verified_sqlite_readonly(path)
+    if opened is None:
         return ProjectionStatus("unavailable", None, "related_projection_unreadable"), None
+    conn, st = opened
 
     try:
         item_rows = conn.execute(
@@ -150,10 +165,22 @@ def load_related_projection(
     finally:
         conn.close()
 
-    proj_items = {(str(row["id"]), str(row["hash"])) for row in item_rows}
+    proj_items: set[tuple[str, str]] = set()
+    for row in item_rows:
+        item_id, item_hash = row["id"], row["hash"]
+        if not isinstance(item_id, str) or not isinstance(item_hash, str):
+            return ProjectionStatus("unavailable", None, "related_projection_unreadable"), None
+        proj_items.add((item_id, item_hash))
+
+    edges: set[tuple[str, str]] = set()
+    for row in edge_rows:
+        src_id, dst_id = row["src_id"], row["dst_id"]
+        if not isinstance(src_id, str) or not isinstance(dst_id, str):
+            return ProjectionStatus("unavailable", None, "related_projection_unreadable"), None
+        edges.add((src_id, dst_id))
+
     vault_items = {(doc.id, str(doc.updated_at)) for doc in all_docs if doc.valid_to is None}
     status: Literal["ok", "stale"] = "stale" if proj_items != vault_items else "ok"
-    edges = {(str(row["src_id"]), str(row["dst_id"])) for row in edge_rows}
     return ProjectionStatus(status, _mtime_utc_iso(st), None), edges
 
 
@@ -166,22 +193,20 @@ def load_typed_projection(
     path = projection_path(repository.root, home=home)
     if not os.path.lexists(path):
         return ProjectionStatus("unavailable", None, "typed_projection_missing"), None
-    try:
-        if path.is_symlink() or not path.is_file():
-            return ProjectionStatus("unavailable", None, "typed_projection_unreadable"), None
-        st = path.stat()
-    except OSError:
-        return ProjectionStatus("unavailable", None, "typed_projection_unreadable"), None
 
-    conn = open_projection_sqlite_readonly(path)
-    if conn is None:
+    opened = _open_verified_sqlite_readonly(path)
+    if opened is None:
         return ProjectionStatus("unavailable", None, "typed_projection_unreadable"), None
+    conn, st = opened
 
     try:
-        meta = {
-            str(row["key"]): str(row["value"])
-            for row in conn.execute("SELECT key, value FROM meta").fetchall()
-        }
+        meta_rows = conn.execute("SELECT key, value FROM meta").fetchall()
+        meta: dict[str, str] = {}
+        for row in meta_rows:
+            key, val = row["key"], row["value"]
+            if not isinstance(key, str) or not isinstance(val, str):
+                return ProjectionStatus("unavailable", None, "typed_projection_unreadable"), None
+            meta[key] = val
         if meta.get("schema_version") != str(SCHEMA_VERSION) or not meta.get("version"):
             return ProjectionStatus("unavailable", None, "typed_projection_unreadable"), None
         if vault_identity(repository).mismatch(meta) is not None:
@@ -195,6 +220,13 @@ def load_typed_projection(
     finally:
         conn.close()
 
+    edges: set[tuple[str, str]] = set()
+    for row in edge_rows:
+        src, dst = row["source"], row["target"]
+        if not isinstance(src, str) or not isinstance(dst, str):
+            return ProjectionStatus("unavailable", None, "typed_projection_unreadable"), None
+        edges.add((src, dst))
+
     try:
         version_stale = edge_set_version(collect_edges(repository)) != meta["version"]
     except (OntologyError, MemfwError, OSError, ValueError):
@@ -202,7 +234,6 @@ def load_typed_projection(
 
     mtime_stale = _memories_newer_than(repository.memories_dir, st.st_mtime_ns)
     status: Literal["ok", "stale"] = "stale" if (version_stale or mtime_stale) else "ok"
-    edges = {(str(row["source"]), str(row["target"])) for row in edge_rows}
     return ProjectionStatus(status, _mtime_utc_iso(st), None), edges
 
 
