@@ -217,6 +217,11 @@ class Repository(
             return legacy_default_from_config(None)
         return legacy_default_from_config(self.read_config())
 
+    def read_context_bytes(self, memory_id: str) -> bytes:
+        """Read the current Markdown snapshot used by the core context pack."""
+
+        return (self.memories_dir / f"{memory_id}.md").read_bytes()
+
     def new_privacy_default(self) -> str | None:
         """Level stamped on new memories that set none (``new_privacy_default``).
 

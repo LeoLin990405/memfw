@@ -2216,6 +2216,7 @@ class Runtime:
         app: str,
         now: datetime,
         policy_name: str = "compat_fts",
+        record_metering: bool = True,
     ) -> dict[str, Any]:
         """Build the advisory ``phase="closing"`` writeback response (never writes vault)."""
 
@@ -2307,7 +2308,7 @@ class Runtime:
             now=now,
         )
         writeback = build_writeback(ctx, self.writeback_generators)
-        if self.context_metering_enabled():
+        if record_metering and self.context_metering_enabled():
             try:
                 sink = self.usage_sink(repository)
                 record_closing = getattr(sink, "record_context_closing", None)
@@ -2364,8 +2365,9 @@ class Runtime:
         app: str = "",
         now: datetime | None = None,
         repository_factory: Callable[[], Repository] | None = None,
+        record_metering: bool = True,
     ) -> dict[str, Any]:
-        """Full ``memory_context`` entrypoint: validate first, then open vault and assemble."""
+        """Validate, open the vault and assemble. Hooks may disable metering writes."""
 
         extended = self.context_extended_enabled()
         known = self.context_slot_names() if extended or slots is not None else SLOT_NAMES
@@ -2395,6 +2397,7 @@ class Runtime:
                 app=app,
                 now=metering_now,
                 policy_name=checked.policy_name,
+                record_metering=record_metering,
             )
         pack = self.context_pack(
             repository,
@@ -2406,16 +2409,17 @@ class Runtime:
             slot_budgets=checked.slot_budgets,
             query=checked.query,
         )
-        self._record_context_metering(
-            repository,
-            pack=pack,
-            limit_tokens=int(limit_tokens),
-            slot_budgets=checked.slot_budgets,
-            phase=checked.phase,
-            session_ref=checked.session_ref,
-            app=app,
-            at=metering_now,
-        )
+        if record_metering:
+            self._record_context_metering(
+                repository,
+                pack=pack,
+                limit_tokens=int(limit_tokens),
+                slot_budgets=checked.slot_budgets,
+                phase=checked.phase,
+                session_ref=checked.session_ref,
+                app=app,
+                at=metering_now,
+            )
         if checked.if_version is not None and pack.pack_version == checked.if_version:
             payload: dict[str, Any] = {
                 "v": 2,

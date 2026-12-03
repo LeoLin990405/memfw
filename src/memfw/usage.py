@@ -200,7 +200,11 @@ def _private_file(path: Path) -> None:
 
 
 class SqliteUsageSink:
-    """``UsageSink`` over ``usage.sqlite3`` (one row per signal and id)."""
+    """``UsageSink`` over ``usage.sqlite3`` (one row per signal and id).
+
+    ``immutable_reads`` keeps closing-history reads from creating SQLite sidecars.
+    Existing sidecars make history unavailable in this mode.
+    """
 
     name = "sqlite"
 
@@ -210,6 +214,7 @@ class SqliteUsageSink:
         *,
         max_rows: int = DEFAULT_MAX_ROWS,
         max_age_days: int = DEFAULT_MAX_AGE_DAYS,
+        immutable_reads: bool = False,
     ) -> None:
         if type(max_rows) is not int or max_rows < 1:
             raise ValueError("max_rows must be a positive integer")
@@ -218,6 +223,7 @@ class SqliteUsageSink:
         self.path = Path(path)
         self.max_rows = max_rows
         self.max_age_days = max_age_days
+        self._immutable_reads = immutable_reads
 
     def _prune_table(
         self,
@@ -578,6 +584,12 @@ class SqliteUsageSink:
         if not self.path.is_file() or self.path.is_symlink():
             return []
         uri = f"{self.path.resolve().as_uri()}?mode=ro"
+        if self._immutable_reads:
+            if any(
+                os.path.lexists(f"{self.path}{suffix}") for suffix in ("-wal", "-shm", "-journal")
+            ):
+                raise UsageStoreError("usage projection has active sidecars")
+            uri += "&immutable=1"
         try:
             if timeout is not None:
                 bounded = max(0.001, float(timeout))

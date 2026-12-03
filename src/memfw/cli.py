@@ -47,6 +47,7 @@ from .dream.cli import app as dream_app
 from .experience.cli import experience_app
 from .handoff.cli import handoff as handoff_command
 from .history.cli import app as history_app
+from .hook_cli import app as hook_app
 from .index import MemoryIndex
 from .notes import (
     FeedbackStore,
@@ -136,6 +137,7 @@ graph_app = typer.Typer(
     help="Typed-edge projection (K3) and bounded path patterns over it (K4); read only"
 )
 app.add_typer(index_app, name="index")
+app.add_typer(hook_app, name="hook")
 app.add_typer(corroboration_app, name="corroboration")
 app.add_typer(okf_app, name="okf")
 app.add_typer(privacy_app, name="privacy")
@@ -4279,6 +4281,7 @@ HELP_PANELS: dict[str, str] = {
     "recover": PANEL_OPS,
     "index": PANEL_OPS,
     "catalog": PANEL_OPS,
+    "hook": PANEL_OPS,
     "log": PANEL_OPS,
     "budget": PANEL_OPS,
     "forget": PANEL_OPS,

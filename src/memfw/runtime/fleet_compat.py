@@ -57,6 +57,7 @@ from memfw.ports.privacy import (
     legacy_default,
     strictest,
 )
+from memfw.ports.usage import validate_compat_app_name
 from memfw.projection import (
     DEFAULT_LIFECYCLE_SOURCE,
     FLEET_PATH_PREFIX,
@@ -319,28 +320,6 @@ def compat_clearance_is_valid(raw: str | None) -> bool:
         return False
     tokens = {part.strip().lower() for part in raw.split(",") if part.strip()}
     return bool(tokens) and tokens <= _VALID_COMPAT_CLEARANCE
-
-
-def validate_compat_app_name(app: str) -> str:
-    """Validate and normalize a Fleet compat caller app name.
-
-    Returns ``""`` when ``app`` is blank after stripping whitespace; rejects
-    ``operator``, dash-prefixed names, control characters, NUL bytes, ``..``,
-    path separators, and names outside ``^[a-z0-9][a-z0-9_.-]{0,63}$``.
-    """
-
-    if not isinstance(app, str):
-        raise ValueError("caller app must be a string")
-    if "\x00" in app or _CTRL_CHARS_RE.search(app) or ".." in app or "/" in app or "\\" in app:
-        raise ValueError("invalid caller app")
-    norm = app.strip().lower()
-    if not norm:
-        return ""
-    if norm.startswith("-") or norm == "operator":
-        raise ValueError("'operator' and dash-prefixed names are rejected for caller app")
-    if not _APP_RE.fullmatch(norm):
-        raise ValueError("invalid caller app")
-    return norm
 
 
 def _read_vault_yaml_safe(root: Path) -> dict[str, Any] | None:

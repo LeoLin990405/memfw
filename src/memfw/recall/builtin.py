@@ -51,12 +51,6 @@ from memfw.core.epistemic import OPEN_QUESTION_TYPE
 from memfw.core.errors import MemfwError
 from memfw.core.models import MemoryDocument
 from memfw.core.repository import Repository
-from memfw.notes.index import (
-    CATALOG_EMBEDDER_HYBRID_ENV,
-    NoteParseError,
-    note_file_inside_root,
-    split_frontmatter,
-)
 from memfw.ports.fts import resolve_fts_term_fallback
 from memfw.ports.privacy import (
     LEGACY_PRIVACY_FALLBACK,
@@ -520,6 +514,8 @@ class NotesSegmentResolver:
         self.read_only = read_only
 
     def _level(self, text: str) -> str | None:
+        from memfw.notes.index import NoteParseError, split_frontmatter
+
         try:
             frontmatter, _body, _offset = split_frontmatter(text)
         except NoteParseError:
@@ -542,6 +538,8 @@ class NotesSegmentResolver:
         The hash is the one the notes index stores (``sha256`` of the text as
         ``parse_markdown`` reads it). ``None`` when the note may not be shown.
         """
+
+        from memfw.notes.index import note_file_inside_root
 
         path = self.root / rel
         if not note_file_inside_root(path, self.root):
@@ -1054,6 +1052,8 @@ class HybridProvider:
 
     @property
     def fail_closed_on_embedder_mismatch(self) -> bool:
+        from memfw.notes.index import CATALOG_EMBEDDER_HYBRID_ENV
+
         return os.environ.get(CATALOG_EMBEDDER_HYBRID_ENV) == "1"
 
     def with_change_event_mode(self, mode: str) -> HybridProvider:
