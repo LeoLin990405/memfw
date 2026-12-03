@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import os
 import sqlite3
-import stat
 from collections.abc import Sequence
 from datetime import UTC, datetime
 from pathlib import Path
@@ -15,16 +14,13 @@ from memfw.core.errors import MemfwError
 from memfw.core.local_data import vault_identity
 from memfw.core.models import MemoryDocument
 from memfw.core.repository import Repository
+from memfw.core.sqlite_snapshot import open_sqlite_snapshot
 from memfw.edges import SCHEMA_VERSION, collect_edges, projection_path
 from memfw.graph_health.metrics import MemoryNode, ProjectionStatus, build_health_report
 from memfw.ontology.model import OntologyError
 from memfw.ports.projection_store import edge_set_version
 
 DEFAULT_RELATED_DB: Final[Path] = Path(".memfw-related.sqlite")
-_OPEN_FLAGS: Final[int] = (
-    os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
-)
-
 __all__ = [
     "DEFAULT_RELATED_DB",
     "load_related_projection",
@@ -38,59 +34,15 @@ __all__ = [
 def _open_verified_sqlite_readonly(
     path: Path,
 ) -> tuple[sqlite3.Connection, os.stat_result] | None:
-    """Verify ``path`` is a regular non-symlink file via O_NOFOLLOW and open immutable."""
+    """Open a committed snapshot, mapping inaccessible projections to unavailable."""
     try:
-        linfo = os.lstat(path)
-    except OSError:
-        return None
-    if not stat.S_ISREG(linfo.st_mode):
-        return None
-
-    try:
-        fd = os.open(path, _OPEN_FLAGS)
-    except OSError:
-        return None
-
-    conn: sqlite3.Connection | None = None
-    try:
-        finfo = os.fstat(fd)
-        if not stat.S_ISREG(finfo.st_mode):
-            return None
-        if (finfo.st_dev, finfo.st_ino) != (linfo.st_dev, linfo.st_ino):
-            return None
-        resolved = path.resolve()
-        conn = sqlite3.connect(
-            f"{resolved.as_uri()}?mode=ro&immutable=1",
-            uri=True,
-            timeout=5,
-        )
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA query_only=ON")
-        conn.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchall()
-        post_linfo = os.lstat(path)
-        if not stat.S_ISREG(post_linfo.st_mode) or (
-            post_linfo.st_dev,
-            post_linfo.st_ino,
-        ) != (finfo.st_dev, finfo.st_ino):
-            conn.close()
-            return None
+        return open_sqlite_snapshot(path)
     except (sqlite3.Error, OSError):
-        if conn is not None:
-            conn.close()
         return None
-    finally:
-        os.close(fd)
-    return conn, finfo
 
 
 def open_projection_sqlite_readonly(path: Path) -> sqlite3.Connection | None:
-    """Open a projection SQLite file strictly read-only without creating sidecars.
-
-    Rejects symlinks and non-regular files via ``O_NOFOLLOW`` + ``fstat`` inode
-    verification, and always enforces ``?mode=ro&immutable=1`` with
-    ``PRAGMA query_only=ON`` so SQLite never creates ``-shm`` or any other file
-    on disk (even when ``-wal``/``-shm``/``-journal`` sidecars already exist).
-    """
+    """Open a query-only projection snapshot without creating SQLite sidecars."""
     opened = _open_verified_sqlite_readonly(path)
     if opened is None:
         return None

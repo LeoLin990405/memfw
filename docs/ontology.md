@@ -321,15 +321,17 @@ $ memfw graph health --json [--root <vault>] [--related-db <file>] [--top N]
 `10` (range `1`–`100`), and `--json` prints a single JSON object (default;
 accepted for consistency with `projection export` and `resolve`).
 
-**Strictly read-only and non-leaking.** `memfw graph health` does not enter
-recall, never writes the vault, never touches `.memfw.lock`, never rebuilds
-projections, and never creates any file anywhere — including SQLite sidecar
-files (`-wal`, `-shm`, `-journal`). Projection files are opened with
-`mode=ro&immutable=1` and `PRAGMA query_only=ON`; symlinks and non-regular
-files are refused. Neither stdout nor stderr ever includes memory titles,
-bodies, vault or projection paths, or raw SQLite error text — output contains
-only memory IDs, `type` values, fixed status/reason codes, and numbers.
+**Read-only application data.** `memfw graph health` reads each projection
+through verified regular-file descriptors and replays its committed WAL
+transactions into a private, query-only SQLite image in memory. It retries
+when the files change during the read. Symlinks, unstable snapshots, and
+rollback journals that may need recovery make the projection unavailable.
+The command leaves vault files, locks, projections, and SQLite sidecars
+untouched. Python may populate its ordinary bytecode cache. Report output
+includes memory IDs, `type` values, scope, timestamps, status codes, and
+statistics. Projection failures report fixed codes.
 CLI-only (no MCP tool; `tools/list` is unchanged).
+`memfw graph --help` lists the `health` subcommand.
 
 ### Output schema (`memfw-graph-health/1`)
 
