@@ -1571,7 +1571,7 @@
     },
     {
       "path": "tests/test_gemini4_081_holdfix.py",
-      "line": 235,
+      "line": 236,
       "rule": "private_tmp",
       "sha256_prefix": "a5b2c98a031a",
       "reason": "Comment describes the generic macOS alias modeled by a synthetic temporary fixture"
