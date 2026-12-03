@@ -14,9 +14,18 @@ from typing import Any
 
 import pytest
 import yaml
-from memfw_adapter_ocr_ingest.approve import approve_candidate
-from memfw_adapter_ocr_ingest.cli import main
-from memfw_adapter_ocr_ingest.errors import (
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+for _src in (
+    REPO_ROOT / "packages" / "memfw-mcp-stdio" / "src",
+    REPO_ROOT / "packages" / "adapters" / "memfw-adapter-ocr-ingest" / "src",
+):
+    if str(_src) not in sys.path:
+        sys.path.insert(0, str(_src))
+
+from memfw_adapter_ocr_ingest.approve import approve_candidate  # noqa: E402
+from memfw_adapter_ocr_ingest.cli import main  # noqa: E402
+from memfw_adapter_ocr_ingest.errors import (  # noqa: E402
     CANDIDATE_NOT_FOUND,
     INVALID_CANDIDATE,
     INVALID_CANDIDATE_ID,
@@ -25,10 +34,9 @@ from memfw_adapter_ocr_ingest.errors import (
     UNSAFE_DEST,
     OcrIngestError,
 )
-from memfw_adapter_ocr_ingest.ledger import LEDGER_FILENAME, read_ledger
-from memfw_adapter_ocr_ingest.slug import make_slug, note_rel_path
+from memfw_adapter_ocr_ingest.ledger import LEDGER_FILENAME, read_ledger  # noqa: E402
+from memfw_adapter_ocr_ingest.slug import make_slug, note_rel_path  # noqa: E402
 
-REPO_ROOT = Path(__file__).resolve().parents[1]
 PKG_SRC = (
     REPO_ROOT / "packages" / "adapters" / "memfw-adapter-ocr-ingest" / "src"
 )

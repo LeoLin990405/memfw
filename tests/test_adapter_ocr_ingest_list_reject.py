@@ -6,12 +6,22 @@ import json
 import os
 import re
 import stat
+import sys
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 import pytest
-from memfw_adapter_ocr_ingest import (
+
+_ROOT = Path(__file__).resolve().parents[1]
+for _src in (
+    _ROOT / "packages" / "memfw-mcp-stdio" / "src",
+    _ROOT / "packages" / "adapters" / "memfw-adapter-ocr-ingest" / "src",
+):
+    if str(_src) not in sys.path:
+        sys.path.insert(0, str(_src))
+
+from memfw_adapter_ocr_ingest import (  # noqa: E402
     CANDIDATE_DIR_MODE,
     LEDGER_FILENAME,
     LOCK_FILENAME,
@@ -20,8 +30,8 @@ from memfw_adapter_ocr_ingest import (
     main,
     read_ledger,
 )
-from memfw_adapter_ocr_ingest.listing import LIST_ITEM_KEYS, list_candidates
-from memfw_adapter_ocr_ingest.reject import TRASH_DIRNAME, reject_candidate
+from memfw_adapter_ocr_ingest.listing import LIST_ITEM_KEYS, list_candidates  # noqa: E402
+from memfw_adapter_ocr_ingest.reject import TRASH_DIRNAME, reject_candidate  # noqa: E402
 
 
 def _write_candidate(

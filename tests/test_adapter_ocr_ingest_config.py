@@ -8,12 +8,22 @@ import json
 import math
 import os
 import stat
+import sys
 import tomllib
 import unicodedata
 from pathlib import Path
 
 import pytest
-from memfw_adapter_ocr_ingest import (
+
+_ROOT = Path(__file__).resolve().parents[1]
+for _src in (
+    _ROOT / "packages" / "memfw-mcp-stdio" / "src",
+    _ROOT / "packages" / "adapters" / "memfw-adapter-ocr-ingest" / "src",
+):
+    if str(_src) not in sys.path:
+        sys.path.insert(0, str(_src))
+
+from memfw_adapter_ocr_ingest import (  # noqa: E402
     CANDIDATE_DIR_MODE,
     CANDIDATE_FILE_MODE,
     DEFAULT_PRIVACY,
@@ -42,7 +52,7 @@ from memfw_adapter_ocr_ingest import (
     validate_dest_subdir,
 )
 
-from memfw.notes.path_map import handelize
+from memfw.notes.path_map import handelize  # noqa: E402
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 PKG_ROOT = REPO_ROOT / "packages" / "adapters" / "memfw-adapter-ocr-ingest"

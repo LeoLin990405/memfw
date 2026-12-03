@@ -14,7 +14,16 @@ from typing import Any
 
 import pytest
 import yaml
-from memfw_adapter_ocr_ingest import (
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+for _src in (
+    REPO_ROOT / "packages" / "memfw-mcp-stdio" / "src",
+    REPO_ROOT / "packages" / "adapters" / "memfw-adapter-ocr-ingest" / "src",
+):
+    if str(_src) not in sys.path:
+        sys.path.insert(0, str(_src))
+
+from memfw_adapter_ocr_ingest import (  # noqa: E402
     CANDIDATE_DIR_MODE,
     CANDIDATE_FILE_MODE,
     append_ledger,
@@ -22,7 +31,6 @@ from memfw_adapter_ocr_ingest import (
     parse_frontmatter,
 )
 
-REPO_ROOT = Path(__file__).resolve().parents[1]
 INGEST_PY = (
     REPO_ROOT
     / "packages"
