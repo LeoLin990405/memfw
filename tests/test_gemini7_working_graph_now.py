@@ -178,9 +178,7 @@ def test_cli_now_controls_node_and_session_timestamps_for_all_ops(
         [{"op": "remove", "id": "f2"}],
         now=t4,
     )
-    all_nodes = {
-        n["id"]: n for n in _cli_read(repo.root, "s-ts", include_removed=True)["nodes"]
-    }
+    all_nodes = {n["id"]: n for n in _cli_read(repo.root, "s-ts", include_removed=True)["nodes"]}
     assert all_nodes["f2"]["created_at"] == t1_fmt
     assert all_nodes["f2"]["updated_at"] == t4_fmt
 
@@ -199,7 +197,7 @@ def test_cli_now_controls_node_and_session_timestamps_for_all_ops(
 def test_cli_now_does_not_leak_when_omitted(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """An earlier ``--now`` invocation must not leak into a subsequent invocation without ``--now``."""
+    """Earlier ``--now`` calls must not leak into a later call without ``--now``."""
     _setup_env(tmp_path, monkeypatch)
     repo = _init_vault(tmp_path)
 
@@ -376,9 +374,9 @@ def test_spec_scenario_read_does_not_prune_via_cli_now(
 
     db_path = working_store_path(repo.root, home=home)
     with sqlite3.connect(db_path) as conn:
-        cnt = conn.execute(
-            "SELECT COUNT(*) FROM nodes WHERE session_ref = ?", ("old",)
-        ).fetchone()[0]
+        cnt = conn.execute("SELECT COUNT(*) FROM nodes WHERE session_ref = ?", ("old",)).fetchone()[
+            0
+        ]
     assert cnt == 1
 
 
