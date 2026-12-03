@@ -9,6 +9,9 @@ from typing import Any
 
 from memfw.core.errors import IntegrityError
 
+# Integers at or past this magnitude overflow float() (binary64 ties-to-even).
+_FINITE_FLOAT_INT_LIMIT = (1 << 1024) - (1 << 970)
+
 _TOP_KEYS = frozenset({"enabled", "by_type", "by_epistemic"})
 _PARAM_KEYS = frozenset(
     {"half_life_days", "idle_days", "score_threshold", "strength_threshold"}
@@ -89,6 +92,9 @@ def _parse_named_map(raw: Any, prefix: str, *, epistemic: bool) -> dict[str, Tie
 def _parse_params(raw: Any, prefix: str) -> TierParams:
     if not isinstance(raw, dict):
         raise IntegrityError(f"{prefix} must be a mapping")
+    for key in raw:
+        if not isinstance(key, str):
+            raise IntegrityError(f"{prefix} key must be a string")
     unknown = sorted(set(raw) - _PARAM_KEYS)
     if unknown:
         raise IntegrityError(f"{prefix}.{unknown[0]} is not a tier_decay field")
@@ -138,6 +144,8 @@ def _require_unit(value: Any, path: str) -> float:
 
 def _is_finite_number(value: Any) -> bool:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    if isinstance(value, int) and not -_FINITE_FLOAT_INT_LIMIT < value < _FINITE_FLOAT_INT_LIMIT:
         return False
     return math.isfinite(value)
 
