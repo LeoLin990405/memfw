@@ -116,7 +116,7 @@ from .retrieval.note_chunk_dry_run import dry_run_note_chunks
 from .stats import measure_runtime
 from .storage.evidence import gate_evidence_classes
 from .storage.operations import lookup_current
-from .tiers import BudgetAwareTierPolicy
+from .tiers import BudgetAwareTierPolicy, load_tier_snapshot
 from .tiers.table import TierTable, parse_tier_table
 
 
@@ -3140,6 +3140,34 @@ def _id_set(ids: list[str] | tuple[str, ...]) -> dict[str, Any]:
     return {"count": len(ordered), "ids": ordered}
 
 
+def _plan_open_error(message: str) -> typer.BadParameter:
+    """Path-free opener for ``tiers plan``. Other commands keep ``_repo``."""
+
+    if message.startswith("Vault has a pending transaction"):
+        return typer.BadParameter("Vault has a pending transaction; run `memfw recover` first")
+    return typer.BadParameter("Not a memfw vault; run `memfw init` first")
+
+
+def _plan_repository(root: Path) -> Repository:
+    return open_vault(
+        root,
+        clock=invocation.clock(),
+        id_factory=invocation.id_factory(root),
+        error=_plan_open_error,
+    )
+
+
+def _vault_tier_table(repository: Repository) -> TierTable | None:
+    """Vault table for ``tiers plan``. YAML faults do not echo the parser text."""
+
+    try:
+        return _configured_tier_table(repository)
+    except IntegrityError as exc:
+        if str(exc).startswith("Invalid vault configuration"):
+            raise IntegrityError("Invalid vault configuration") from None
+        raise
+
+
 def _tier_plan_payload(
     repository: Repository,
     *,
@@ -3149,16 +3177,19 @@ def _tier_plan_payload(
     table_source: str,
 ) -> dict[str, Any]:
     limits = _limits(repository)
+    documents, access = load_tier_snapshot(repository)
     baseline = BudgetAwareTierPolicy(idle_days=idle_days).plan(
-        repository, now=now, limits=limits
+        repository, now=now, limits=limits, documents=documents, access=access
     )
     if table is None:
         current = baseline
     else:
         current = BudgetAwareTierPolicy(
             idle_days=idle_days, table=table, use_table=True
-        ).plan(repository, now=now, limits=limits)
-    hot = [doc for doc in repository.list() if doc.tier == Tier.HOT and not doc.is_stub]
+        ).plan(
+            repository, now=now, limits=limits, documents=documents, access=access
+        )
+    hot = [doc for doc in documents if doc.tier == Tier.HOT and not doc.is_stub]
     anchors = sorted(
         doc.id for doc in hot if doc.layer == Layer.ANCHOR or bool(doc.anchor)
     )
@@ -3218,12 +3249,12 @@ def tier_plan(
     del json_output  # Always JSON. The flag is the spec's command shape.
     if idle_days < 0:
         raise typer.BadParameter("--idle-days must be >= 0")
-    repository = _repo(root)
+    repository = _plan_repository(root)
     if table is not None:
         selected: TierTable | None = _table_file(table)
         source = "file"
     else:
-        selected = _configured_tier_table(repository)
+        selected = _vault_tier_table(repository)
         source = "vault" if selected is not None else "none"
     payload = _tier_plan_payload(
         repository,

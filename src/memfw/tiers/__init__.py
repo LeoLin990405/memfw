@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from hashlib import sha256
@@ -46,6 +46,41 @@ class TierPlan:
     @property
     def cooled_ids(self) -> tuple[str, ...]:
         return tuple(row.memory_id for row in self.decisions if row.after == Tier.COLD)
+
+
+def _access_index(events: Sequence[Any]) -> dict[str, tuple[datetime | None, int]]:
+    access: dict[str, tuple[datetime | None, int]] = {}
+    for event in events:
+        if event.kind == EventKind.MEMORY_ACCESS:
+            _previous, count = access.get(event.memory_id, (None, 0))
+            access[event.memory_id] = (event.timestamp, count + 1)
+    return access
+
+
+def _log_fingerprint(repository: Any) -> tuple[int | None, int | None, bool]:
+    """Size and mtime of the event log, plus whether a pending transaction exists."""
+
+    path = repository.events_path
+    if path.exists():
+        stat = path.stat()
+        size, mtime_ns = stat.st_size, stat.st_mtime_ns
+    else:
+        size, mtime_ns = None, None
+    return (size, mtime_ns, repository.pending_path.exists())
+
+
+def load_tier_snapshot(
+    repository: Any,
+) -> tuple[list[Any], dict[str, tuple[datetime | None, int]]]:
+    """Read documents and access events once. Retry if the log moves; do not write."""
+
+    for _attempt in range(3):
+        before = _log_fingerprint(repository)
+        events = repository.events()
+        documents = list(repository.list())
+        if before == _log_fingerprint(repository):
+            return documents, _access_index(events)
+    raise IntegrityError("tier plan snapshot changed while reading")
 
 
 class BudgetAwareTierPolicy:
@@ -102,15 +137,14 @@ class BudgetAwareTierPolicy:
         now: datetime | None = None,
         limits: BudgetLimits | None = None,
         strengths: Mapping[str, float] | None = None,
+        documents: Sequence[Any] | None = None,
+        access: Mapping[str, tuple[datetime | None, int]] | None = None,
     ) -> TierPlan:
         point = _utc(now or repository._now())
-        access: dict[str, tuple[datetime | None, int]] = {}
-        for event in repository.events():
-            if event.kind == EventKind.MEMORY_ACCESS:
-                previous, count = access.get(event.memory_id, (None, 0))
-                access[event.memory_id] = (event.timestamp, count + 1)
-
-        docs = [doc for doc in repository.list() if not doc.is_stub]
+        if documents is None or access is None:
+            access = _access_index(repository.events())
+            documents = list(repository.list())
+        docs = [doc for doc in documents if not doc.is_stub]
         hot_docs = [doc for doc in docs if doc.tier == Tier.HOT]
         usage_before = (len(hot_docs), sum(len(doc.body.encode("utf-8")) for doc in hot_docs))
         eligible: list[tuple[Any, float, float, str]] = []
@@ -216,4 +250,11 @@ class DefaultTierPolicy(BudgetAwareTierPolicy):
 
 TierPolicy = BudgetAwareTierPolicy
 
-__all__ = ["BudgetAwareTierPolicy", "DefaultTierPolicy", "TierDecision", "TierPlan", "TierPolicy"]
+__all__ = [
+    "BudgetAwareTierPolicy",
+    "DefaultTierPolicy",
+    "TierDecision",
+    "TierPlan",
+    "TierPolicy",
+    "load_tier_snapshot",
+]
