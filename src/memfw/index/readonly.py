@@ -922,6 +922,15 @@ def _score_from_raw(raw_score: Any, rank: int) -> tuple[float, float | None, boo
     return x / (1.0 + x), raw, True
 
 
+def _resolve_concepts_dir(base: Path) -> Path:
+    """Resolve ``concepts/`` via ``ops_config``, or fall back to ``base / 'concepts'``."""
+    try:
+        from memfw.core.ops_config import resolve_concepts_dir
+    except ImportError:
+        return base / "concepts"
+    return resolve_concepts_dir(base)
+
+
 def _alias_expansion(
     base: Path,
     query: str,
@@ -947,10 +956,8 @@ def _alias_expansion(
     ``clearance`` drops alias hits the same way as lexical ones.
     """
 
-    from memfw.core.ops_config import resolve_concepts_dir
-
     try:
-        directory = resolve_concepts_dir(base)
+        directory = _resolve_concepts_dir(base)
     except ValueError as exc:
         sys.stderr.write(f"memfw alias expansion failed: {exc}\n")
         del results[limit:]
@@ -1224,10 +1231,8 @@ def search_vault(
         term_note = None
         if tokenizer == "unicode61" and len(needle) > 2:
             term_note = _shared_query_terms()[1]
-        from memfw.core.ops_config import resolve_concepts_dir
-
         try:
-            concepts = resolve_concepts_dir(base)
+            concepts = _resolve_concepts_dir(base)
             has_concepts = concepts.is_dir() and not concepts.is_symlink()
         except ValueError:
             has_concepts = False

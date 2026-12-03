@@ -7,13 +7,17 @@ Covers:
 
 from __future__ import annotations
 
+import importlib.abc
+import importlib.util
 import json
+import sys
 from pathlib import Path
 from typing import Any
 
 import pytest
 
 from memfw.core.repository import Repository
+from memfw.index import MemoryIndex
 from memfw.okf.importer import _imported_privacy, import_okf
 from memfw.okf.lint import OkfLintInputError, lint_concept_text, lint_okf
 from memfw.okf.normalize import normalize_concept_text
@@ -262,3 +266,64 @@ def test_concern2_lint_file_list_rejects_in_bundle_symlinks_without_resolve_fall
     # Traversal component inside bundle pointing to symlink MUST be rejected.
     with pytest.raises(OkfLintInputError):
         lint_okf([bundle / "sub" / ".." / "link.md"], bundle_root=bundle)
+
+
+class _RejectMemfwFinder(importlib.abc.MetaPathFinder):
+    def find_spec(
+        self,
+        fullname: str,
+        path: Any = None,
+        target: Any = None,
+    ) -> Any:
+        if fullname == "memfw" or fullname.startswith("memfw."):
+            raise ModuleNotFoundError(f"No module named '{fullname}'")
+        return None
+
+
+def test_blocker3_standalone_readonly_search_vault_works_without_memfw_package(
+    tmp_path: Path,
+) -> None:
+    vault = tmp_path / "vault"
+    repo = Repository(vault)
+    repo.init()
+    repo.add(
+        title="Standalone Probe",
+        body="Body containing standaloneprobe98765 token.",
+        privacy="local-private",
+    )
+    MemoryIndex(vault / "index.sqlite3").rebuild(repo)
+
+    readonly_src = Path(__file__).resolve().parents[1] / "src" / "memfw" / "index" / "readonly.py"
+    spec = importlib.util.spec_from_file_location("standalone_readonly_blocker3", readonly_src)
+    assert spec is not None and spec.loader is not None
+    standalone_mod = importlib.util.module_from_spec(spec)
+
+    saved_memfw = {
+        k: sys.modules.pop(k)
+        for k in list(sys.modules)
+        if k == "memfw" or k.startswith("memfw.")
+    }
+    finder = _RejectMemfwFinder()
+    sys.meta_path.insert(0, finder)
+    try:
+        spec.loader.exec_module(standalone_mod)
+        # 1. Without concepts/ directory
+        res_plain = standalone_mod.search_vault(
+            vault, "standaloneprobe98765", clearance="local-private"
+        )
+        assert res_plain["degraded"] is False
+        assert len(res_plain["results"]) == 1
+        assert res_plain["results"][0]["title"] == "Standalone Probe"
+
+        # 2. With concepts/ directory present -> degrades alias expansion cleanly
+        (vault / "concepts").mkdir()
+        res_with_concepts = standalone_mod.search_vault(
+            vault, "standaloneprobe98765", clearance="local-private"
+        )
+        assert len(res_with_concepts["results"]) == 1
+        assert res_with_concepts["results"][0]["title"] == "Standalone Probe"
+    finally:
+        sys.meta_path.remove(finder)
+        sys.modules.pop("standalone_readonly_blocker3", None)
+        sys.modules.pop("memfw_read_path", None)
+        sys.modules.update(saved_memfw)
