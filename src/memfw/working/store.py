@@ -14,7 +14,8 @@ import os
 import secrets
 import sqlite3
 import stat
-import time
+import subprocess
+import sys
 from collections.abc import Callable, Iterator
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
@@ -55,8 +56,22 @@ META_KIND: Final = "working"
 _SQLITE_HEADER: Final = b"SQLite format 3\x00"
 _SQLITE_HEADER_SIZE: Final = 100
 _SQLITE_LEGACY_FORMAT_VERSION: Final = 1
+_SQLITE_READONLY_ROLLBACK: Final = 776
 _O_NOFOLLOW: Final = getattr(os, "O_NOFOLLOW", 0)
 _O_DIRECTORY: Final = getattr(os, "O_DIRECTORY", 0)
+_HEADER_PROBE_SCRIPT: Final = (
+    "import os, sys\n"
+    "dir_fd = int(sys.argv[1])\n"
+    "name = sys.argv[2]\n"
+    "flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0)\n"
+    "fd = os.open(name, flags, dir_fd=dir_fd)\n"
+    "try:\n"
+    "    st = os.fstat(fd)\n"
+    "    hdr = os.read(fd, 100)\n"
+    "finally:\n"
+    "    os.close(fd)\n"
+    "sys.stdout.write(f'{st.st_dev} {st.st_ino} {hdr.hex()}')\n"
+)
 
 
 @contextmanager
@@ -78,6 +93,7 @@ def _dir_lock(dir_fd: int, *, exclusive: bool) -> Iterator[None]:
             fcntl.flock(dir_fd, fcntl.LOCK_UN)
         except OSError:
             pass
+
 
 _SCHEMA: Final[tuple[str, ...]] = (
     "CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)",
@@ -629,6 +645,26 @@ class SqliteWorkingGraphStore:
             raise WorkingStoreError("store_unavailable") from exc
         if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
             raise WorkingStoreError("store_unavailable")
+        getuid = getattr(os, "getuid", None)
+        if getuid is not None and (st.st_uid != getuid() or (st.st_mode & 0o077) != 0):
+            raise WorkingStoreError("store_unavailable")
+
+    @staticmethod
+    def _has_journal_sidecar(dir_fd: int, filename: str) -> bool:
+        try:
+            os.stat(f"{filename}-journal", dir_fd=dir_fd, follow_symlinks=False)
+        except FileNotFoundError:
+            return False
+        except OSError as exc:
+            raise WorkingStoreError("store_unavailable") from exc
+        return True
+
+    @staticmethod
+    def _is_hot_journal_error(exc: sqlite3.OperationalError) -> bool:
+        return (
+            getattr(exc, "sqlite_errorcode", None) == _SQLITE_READONLY_ROLLBACK
+            or getattr(exc, "sqlite_errorname", "") == "SQLITE_READONLY_ROLLBACK"
+        )
 
     @staticmethod
     def _verify_meta_rows(conn: sqlite3.Connection) -> None:
@@ -677,49 +713,55 @@ class SqliteWorkingGraphStore:
             raise WorkingStoreError("store_unavailable")
         self._check_no_bad_sidecars(dir_fd, filename)
 
-    def _verify_header_and_journal_mode_immutable(
+    def _probe_header_legacy_delete_subprocess(
         self, dir_fd: int, filename: str, expected_id: tuple[int, int]
     ) -> None:
-        """Verify SQLite header magic and legacy DELETE journal mode without raw fds or sidecars.
+        """Read the 100-byte SQLite header in a short-lived child process (O(1) memory).
 
-        Opens via SQLite's own Unix VFS with ``mode=ro&immutable=1`` so:
-        1. Closing the connection NEVER releases POSIX ``fcntl`` locks held by another
-           SQLite connection in the same process (C1).
-        2. SQLite NEVER creates ``-wal`` or ``-shm`` sidecar files even when inspecting
-           a pre-existing WAL-mode database (I4).
+        Used only on the rare hot-journal recovery path before opening ``mode=rw``.
+        Opening and closing the database file in a child process never disturbs POSIX
+        ``fcntl`` locks held by SQLite connections in the parent process (C1/N7/N8).
         """
 
-        uri = f"{self.path.absolute().as_uri()}?mode=ro&immutable=1"
-        raw: bytes | None = None
-        for attempt in range(3):
-            self._verify_same_regular_file(dir_fd, filename, expected_id)
-            try:
-                with closing(sqlite3.connect(uri, uri=True, timeout=5.0)) as conn:
-                    self._verify_same_regular_file(dir_fd, filename, expected_id)
-                    raw = conn.serialize()
-                break
-            except WorkingStoreError:
-                raise
-            except (sqlite3.Error, OSError) as exc:
-                if attempt == 2:
-                    raise WorkingStoreError("store_unavailable") from exc
-                time.sleep(0.005)
-
+        try:
+            proc = subprocess.run(
+                [sys.executable, "-S", "-c", _HEADER_PROBE_SCRIPT, str(dir_fd), filename],
+                pass_fds=(dir_fd,),
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=5.0,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise WorkingStoreError("store_unavailable") from exc
+        if proc.returncode != 0:
+            raise WorkingStoreError("store_unavailable")
+        parts = proc.stdout.split()
+        if len(parts) != 3:
+            raise WorkingStoreError("store_unavailable")
+        try:
+            dev = int(parts[0])
+            ino = int(parts[1])
+            hdr = bytes.fromhex(parts[2])
+        except ValueError as exc:
+            raise WorkingStoreError("store_unavailable") from exc
         if (
-            raw is None
-            or len(raw) < _SQLITE_HEADER_SIZE
-            or raw[: len(_SQLITE_HEADER)] != _SQLITE_HEADER
-            or raw[18] != _SQLITE_LEGACY_FORMAT_VERSION
-            or raw[19] != _SQLITE_LEGACY_FORMAT_VERSION
+            (dev, ino) != expected_id
+            or len(hdr) != _SQLITE_HEADER_SIZE
+            or hdr[: len(_SQLITE_HEADER)] != _SQLITE_HEADER
+            or hdr[18] != _SQLITE_LEGACY_FORMAT_VERSION
+            or hdr[19] != _SQLITE_LEGACY_FORMAT_VERSION
         ):
             raise WorkingStoreError("store_unavailable")
 
     def _stat_and_verify_existing_db(self, dir_fd: int, filename: str) -> tuple[int, int] | None:
-        """Inspect existing ``filename`` via ``fstatat`` + immutable SQLite header check.
+        """Inspect existing ``filename`` via ``fstatat`` and sidecar checks (O(1) memory).
 
         Never calls ``os.open``/``os.close`` on the database inode so in-process SQLite
-        POSIX ``fcntl`` locks are never disturbed (C1). Returns ``None`` if the file does
-        not exist.
+        POSIX ``fcntl`` locks are never disturbed (C1). SQLite header / WAL / schema
+        validation happens via ``mode=ro&nolock=1`` without ``conn.serialize()`` (N3/N7).
+        Returns ``None`` if the file does not exist.
         """
 
         try:
@@ -734,7 +776,6 @@ class SqliteWorkingGraphStore:
             raise WorkingStoreError("store_unavailable")
         file_id = (st.st_dev, st.st_ino)
         self._check_no_bad_sidecars(dir_fd, filename)
-        self._verify_header_and_journal_mode_immutable(dir_fd, filename, file_id)
         return file_id
 
     def _verify_meta_kind_ro(
@@ -744,12 +785,18 @@ class SqliteWorkingGraphStore:
         expected_id: tuple[int, int],
         *,
         invoke_hook: bool = True,
+        allow_hot_journal: bool = False,
     ) -> None:
         """Verify ``meta.kind == 'working'`` read-only via ``mode=ro&nolock=1``.
 
         ``mode=ro&nolock=1`` refuses WAL-mode databases without creating ``-wal`` or
         ``-shm`` sidecars and refuses hot-journal writes, while using the default Unix
-        VFS so in-process SQLite POSIX ``fcntl`` locks remain intact (C1/N3).
+        VFS so in-process SQLite POSIX ``fcntl`` locks remain intact (C1/N3/N7).
+
+        When ``allow_hot_journal`` is True (write paths only) and SQLite reports
+        ``SQLITE_READONLY_ROLLBACK`` with a verified ``-journal`` sidecar present,
+        verify the 100-byte legacy DELETE header in a child process and inspect
+        ``meta`` via ``mode=ro&immutable=1`` before permitting ``mode=rw`` rollback (N8).
         """
 
         if invoke_hook and self.before_connect_hook is not None:
@@ -759,6 +806,26 @@ class SqliteWorkingGraphStore:
             self._verify_same_regular_file(dir_fd, filename, expected_id)
             try:
                 with closing(sqlite3.connect(uri, uri=True, timeout=5.0)) as conn:
+                    self._verify_same_regular_file(dir_fd, filename, expected_id)
+                    self._verify_meta_rows(conn)
+                return
+            except sqlite3.OperationalError as exc:
+                if not (
+                    allow_hot_journal
+                    and self._is_hot_journal_error(exc)
+                    and self._has_journal_sidecar(dir_fd, filename)
+                ):
+                    raise WorkingStoreError("store_unavailable") from exc
+            except (sqlite3.Error, OSError, WorkingStoreError) as exc:
+                raise WorkingStoreError("store_unavailable") from exc
+
+            # Hot-journal recovery pre-check on write paths only (N8):
+            # prove the DB is legacy DELETE (1, 1) and kind == 'working' before mode=rw.
+            self._verify_same_regular_file(dir_fd, filename, expected_id)
+            self._probe_header_legacy_delete_subprocess(dir_fd, filename, expected_id)
+            imm_uri = f"{self.path.absolute().as_uri()}?mode=ro&immutable=1"
+            try:
+                with closing(sqlite3.connect(imm_uri, uri=True, timeout=5.0)) as conn:
                     self._verify_same_regular_file(dir_fd, filename, expected_id)
                     self._verify_meta_rows(conn)
             except (sqlite3.Error, OSError, WorkingStoreError) as exc:
@@ -824,7 +891,7 @@ class SqliteWorkingGraphStore:
             file_id = self._stat_and_verify_existing_db(dir_fd, filename)
         if file_id is None:
             raise WorkingStoreError("store_unavailable")
-        self._verify_meta_kind_ro(dir_fd, filename, file_id)
+        self._verify_meta_kind_ro(dir_fd, filename, file_id, allow_hot_journal=True)
         return file_id
 
     # --- public API ----------------------------------------------------------
@@ -1052,7 +1119,9 @@ class SqliteWorkingGraphStore:
                 if file_id is None:
                     file_id = self._initialize_new_store(dir_fd, self.path.name)
                 else:
-                    self._verify_meta_kind_ro(dir_fd, self.path.name, file_id)
+                    self._verify_meta_kind_ro(
+                        dir_fd, self.path.name, file_id, allow_hot_journal=True
+                    )
 
                 self._verify_same_regular_file(dir_fd, self.path.name, file_id)
                 return self._execute_update_tx(
@@ -1080,7 +1149,9 @@ class SqliteWorkingGraphStore:
     ) -> dict[str, Any]:
         if self.before_connect_hook is not None:
             self.before_connect_hook()
-        self._verify_meta_kind_ro(dir_fd, self.path.name, file_id, invoke_hook=False)
+        self._verify_meta_kind_ro(
+            dir_fd, self.path.name, file_id, invoke_hook=False, allow_hot_journal=True
+        )
         uri = f"{self.path.absolute().as_uri()}?mode=rw"
         try:
             conn = sqlite3.connect(uri, uri=True, timeout=5.0, isolation_level=None)

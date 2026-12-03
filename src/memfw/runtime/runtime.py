@@ -2225,6 +2225,52 @@ class Runtime:
             "writeback": writeback,
         }
 
+    def check_working_context_unpinned(
+        self,
+        *,
+        v: Any = 1,
+        policy: Any = "compat_fts",
+        slots: Any = None,
+        if_version: Any = None,
+        slot_budgets: Any = None,
+        phase: Any = None,
+        query: Any = None,
+        session_ref: Any = None,
+    ) -> None:
+        """Raise ``WorkingRequestError('app_unpinned')`` if a context call targets working graph.
+
+        Used before generic fleet ``'operator'`` rejection so working-graph requests
+        surface the dedicated ``app_unpinned`` code while non-working or invalid calls
+        fall through unchanged (N9).
+        """
+
+        if not self.working_enabled():
+            return
+        extended = self.context_extended_enabled()
+        known = self.context_slot_names() if extended or slots is not None else SLOT_NAMES
+        try:
+            checked = validate_context_call(
+                v=v,
+                policy=policy,
+                slots=slots,
+                if_version=if_version,
+                slot_budgets=slot_budgets,
+                phase=phase,
+                query=query,
+                session_ref=session_ref,
+                extended=extended,
+                known_slots=known,
+                optional_slot_specs=self.optional_slot_specs,
+            )
+        except ValueError:
+            return
+        from memfw.ports.working import WORKING_SLOT_NAME, WorkingRequestError
+
+        if WORKING_SLOT_NAME in (checked.slots or ()):
+            raise WorkingRequestError("app_unpinned")
+        if checked.phase == "closing" and checked.session_ref is not None and extended:
+            raise WorkingRequestError("app_unpinned")
+
     def memory_context(
         self,
         limit_tokens: int = 2000,

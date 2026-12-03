@@ -51,6 +51,21 @@ class ContextTools(GatewayBase):
         ignored without error and output is byte-identical to 0.8.0.
         """
 
+        if (
+            self._is_fleet_app_unpinned()
+            and getattr(self, "_operator_init_rejected", False)
+            and self.runtime.working_enabled()
+        ):
+            self.runtime.check_working_context_unpinned(
+                v=v,
+                policy=policy,
+                slots=slots,
+                if_version=if_version,
+                slot_budgets=slot_budgets,
+                phase=phase,
+                query=query,
+                session_ref=session_ref,
+            )
         caller_app = self._effective_caller_app()
         return self.runtime.memory_context(
             limit_tokens,

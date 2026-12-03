@@ -2,15 +2,18 @@
 
 from __future__ import annotations
 
+import ast
 import copy
 import json
 import os
+import shutil
 import sqlite3
 import stat
 import subprocess
 import sys
 import threading
 import time
+import tracemalloc
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -1339,7 +1342,7 @@ def _setup_ruling3_repo(
     extended_enabled: bool = False,
 ) -> tuple[Path, Repository, Path]:
     home = tmp_path / "home"
-    home.mkdir(exist_ok=True)
+    home.mkdir(parents=True, exist_ok=True)
     monkeypatch.setenv("HOME", str(home))
     monkeypatch.delenv("MEMFW_WORKING_GRAPH", raising=False)
     monkeypatch.delenv("MEMFW_CONTEXT_EXTENDED", raising=False)
@@ -1453,9 +1456,7 @@ def test_ruling1_tools_list_exact_byte_diff_across_all_flag_combinations(
         return stripped
 
     stripped_on_off = _strip_working_additions(open_on_off, expect_slot=False)
-    assert json.dumps(stripped_on_off, sort_keys=False) == json.dumps(
-        base_off_off, sort_keys=False
-    )
+    assert json.dumps(stripped_on_off, sort_keys=False) == json.dumps(base_off_off, sort_keys=False)
 
     stripped_on_on = _strip_working_additions(open_on_on, expect_slot=True)
     assert json.dumps(stripped_on_on, sort_keys=False) == json.dumps(base_off_on, sort_keys=False)
@@ -1721,3 +1722,444 @@ def test_ruling3_cli_include_working_and_mutual_exclusion(
     assert res_both_closed.exit_code == 2
     assert res_both_closed.stdout == ""
 
+
+# ---------------------------------------------------------------------------
+# Commit 5: N7 (O(1) header check), N8 (safe hot-journal recovery),
+#           N9 (unpinned fleet 'operator' -> app_unpinned on working calls)
+# ---------------------------------------------------------------------------
+
+
+def _bloat_working_db_with_padding(db_path: Path, *, target_bytes: int = 5 * 1024 * 1024) -> int:
+    """Grow a valid working DB to >= target_bytes without changing meta or nodes."""
+    conn = sqlite3.connect(str(db_path))
+    try:
+        conn.execute("CREATE TABLE IF NOT EXISTS _pad (id INTEGER PRIMARY KEY, blob BLOB)")
+        chunk = b"X" * (256 * 1024)
+        rows = (target_bytes // len(chunk)) + 2
+        with conn:
+            conn.executemany("INSERT INTO _pad (blob) VALUES (?)", [(chunk,) for _ in range(rows)])
+    finally:
+        conn.close()
+    os.chmod(db_path, 0o600)
+    size = db_path.stat().st_size
+    assert size >= target_bytes
+    return size
+
+
+def _make_hot_journal_db_pair(
+    source_db: Path,
+    stage_dir: Path,
+    *,
+    uncommitted_sql: str,
+) -> tuple[bytes, bytes]:
+    """Produce a real SQLite DELETE-mode DB + non-empty hot rollback -journal snapshot."""
+    stage_db = stage_dir / "stage.sqlite3"
+    shutil.copyfile(source_db, stage_db)
+    os.chmod(stage_db, 0o600)
+
+    conn = sqlite3.connect(str(stage_db), isolation_level=None)
+    try:
+        mode = conn.execute("PRAGMA journal_mode = DELETE").fetchone()[0]
+        assert str(mode).lower() == "delete"
+        conn.execute("PRAGMA cache_size = 2")
+        conn.execute("BEGIN IMMEDIATE")
+        conn.execute(uncommitted_sql)
+        # Spill enough dirty pages so SQLite flushes a real rollback journal to disk
+        # while the transaction is still open (simulating a sudden process crash).
+        conn.execute("CREATE TABLE IF NOT EXISTS _spill (id INTEGER PRIMARY KEY, pad BLOB)")
+        big_blob = b"J" * 32_768
+        for _ in range(12):
+            conn.execute("INSERT INTO _spill (pad) VALUES (?)", (big_blob,))
+
+        journal_path = Path(f"{stage_db}-journal")
+        assert journal_path.is_file(), "Expected SQLite to materialize a hot -journal file"
+        assert journal_path.stat().st_size > 0
+        db_bytes = stage_db.read_bytes()
+        journal_bytes = journal_path.read_bytes()
+        conn.execute("ROLLBACK")
+    finally:
+        conn.close()
+    return db_bytes, journal_bytes
+
+
+def test_n7_store_has_no_serialize_calls() -> None:
+    """N7: SqliteWorkingGraphStore must never call conn.serialize()."""
+    store_src = (
+        Path(__file__).resolve().parent.parent / "src" / "memfw" / "working" / "store.py"
+    ).read_text(encoding="utf-8")
+    tree = ast.parse(store_src)
+    serialize_calls = [
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr == "serialize"
+    ]
+    assert not serialize_calls
+
+
+def test_n7_o1_memory_on_multimegabyte_db_and_concurrent_reads(tmp_path: Path) -> None:
+    """N7: read / read_for_context / update stay O(1) memory on a multi-MB working DB."""
+    _home, _vault, store = _make_store(tmp_path)
+    store.update(
+        app="appx",
+        session_ref="s1",
+        ops=[{"op": "add", "id": "g1", "type": "goal", "text": "keep memory bounded"}],
+    )
+    db_size = _bloat_working_db_with_padding(store.path, target_bytes=6 * 1024 * 1024)
+
+    # Single-threaded read, read_for_context, and update should use << db_size peak memory.
+    tracemalloc.start()
+    try:
+        tracemalloc.reset_peak()
+        res_read = store.read(app="appx", session_ref="s1")
+        _, peak_read = tracemalloc.get_traced_memory()
+
+        tracemalloc.reset_peak()
+        res_ctx = store.read_for_context(app="appx", session_ref="s1")
+        _, peak_ctx = tracemalloc.get_traced_memory()
+
+        tracemalloc.reset_peak()
+        store.update(
+            app="appx",
+            session_ref="s1",
+            ops=[{"op": "add", "id": "f1", "type": "finding", "text": "still O(1)"}],
+        )
+        _, peak_upd = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+
+    assert [n["id"] for n in res_read["nodes"]] == ["g1"]
+    assert [n["id"] for n in res_ctx] == ["g1"]
+    # Previously conn.serialize() allocated >= db_size (>= 6 MB) per call; O(1) stays < 1 MB.
+    assert peak_read < 1_500_000 < db_size
+    assert peak_ctx < 1_500_000 < db_size
+    assert peak_upd < 1_500_000 < db_size
+
+    # Concurrent readers also stay O(1) without multiplying memory by thread count.
+    errors: list[BaseException] = []
+    results: list[int] = []
+
+    def _reader() -> None:
+        try:
+            r = store.read(app="appx", session_ref="s1")
+            results.append(len(r["nodes"]))
+        except BaseException as exc:  # pragma: no cover - assertion target
+            errors.append(exc)
+
+    tracemalloc.start()
+    try:
+        tracemalloc.reset_peak()
+        threads = [threading.Thread(target=_reader) for _ in range(6)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        _, peak_conc = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+
+    assert not errors
+    assert results == [2] * 6
+    assert peak_conc < 2_000_000 < db_size
+
+
+def test_n7_cleanly_checkpointed_wal_rejected_without_sidecars(tmp_path: Path) -> None:
+    """N7: cleanly checkpointed WAL (2, 2) DB with no sidecars is rejected with zero sidecars."""
+    _home, _vault, store = _make_store(tmp_path)
+    store.update(
+        app="appx",
+        session_ref="s1",
+        ops=[{"op": "add", "id": "g1", "type": "goal", "text": "seed"}],
+    )
+    wal_bytes = _flip_db_to_wal(store.path)
+
+    for call in (
+        lambda: store.read(app="appx", session_ref="s1"),
+        lambda: store.read_for_context(app="appx", session_ref="s1"),
+        lambda: store.update(
+            app="appx",
+            session_ref="s1",
+            ops=[{"op": "add", "id": "g2", "type": "finding", "text": "nope"}],
+        ),
+    ):
+        with pytest.raises(WorkingStoreError, match="store_unavailable"):
+            call()
+
+    assert sorted(os.listdir(store.path.parent)) == [store.path.name]
+    assert store.path.read_bytes() == wal_bytes
+
+
+def test_n8_hot_journal_reads_refuse_without_writing_and_update_recovers(tmp_path: Path) -> None:
+    """N8: real hot -journal fails read-only paths cleanly and recovers on next update()."""
+    _home, _vault, store = _make_store(tmp_path)
+    store.update(
+        app="appx",
+        session_ref="s1",
+        ops=[{"op": "add", "id": "g_kept", "type": "goal", "text": "committed before crash"}],
+    )
+
+    stage = tmp_path / "stage"
+    stage.mkdir()
+    uncommitted_sql = (
+        "INSERT INTO nodes (app, session_ref, id, type, text, status, parents_json,"
+        " source_json, removed, created_at, updated_at)"
+        " VALUES ('appx', 's1', 'g_crashed', 'finding', 'uncommitted crash row',"
+        " 'open', '[]', '[]', 0, '2026-12-03T12:00:00Z', '2026-12-03T12:00:00Z')"
+    )
+    db_bytes, journal_bytes = _make_hot_journal_db_pair(
+        store.path, stage, uncommitted_sql=uncommitted_sql
+    )
+
+    journal_path = Path(f"{store.path}-journal")
+    store.path.write_bytes(db_bytes)
+    os.chmod(store.path, 0o600)
+    journal_path.write_bytes(journal_bytes)
+    os.chmod(journal_path, 0o600)
+
+    # Read paths must refuse without touching DB or -journal bytes.
+    with pytest.raises(WorkingStoreError, match="store_unavailable"):
+        store.read(app="appx", session_ref="s1")
+    with pytest.raises(WorkingStoreError, match="store_unavailable"):
+        store.read_for_context(app="appx", session_ref="s1")
+    assert store.path.read_bytes() == db_bytes
+    assert journal_path.is_file()
+    assert journal_path.read_bytes() == journal_bytes
+
+    # Write path recovers cleanly via SQLite rollback and applies the new op.
+    res = store.update(
+        app="appx",
+        session_ref="s1",
+        ops=[{"op": "add", "id": "f_after", "type": "finding", "text": "post-recovery"}],
+    )
+    assert len(res["results"]) == 1
+    assert res["results"][0]["ok"] is True
+    assert res["visible_nodes"] == 2
+    assert not journal_path.exists()
+
+    after = store.read(app="appx", session_ref="s1")
+    ids = [n["id"] for n in after["nodes"]]
+    assert ids == ["g_kept", "f_after"]
+    assert "g_crashed" not in ids
+
+
+def test_n8_hot_journal_rejects_wal_non_working_and_unsafe_sidecars(tmp_path: Path) -> None:
+    """N8: write recovery refuses WAL DBs, non-working DBs, and unsafe -journal sidecars."""
+    # Case 1: WAL (2, 2) DB + planted 0600 -journal must be refused without touching DB/sidecars.
+    sub_wal = tmp_path / "wal_case"
+    sub_wal.mkdir()
+    _h1, _v1, store_wal = _make_store(sub_wal)
+    store_wal.update(
+        app="appx",
+        session_ref="s1",
+        ops=[{"op": "add", "id": "g1", "type": "goal", "text": "seed"}],
+    )
+    wal_bytes = _flip_db_to_wal(store_wal.path)
+    wal_journal = Path(f"{store_wal.path}-journal")
+    wal_journal.write_bytes(b"\xd9\xd5\x05\xf9\x20\xa1\x63\xd7" + b"\x00" * 512)
+    os.chmod(wal_journal, 0o600)
+
+    with pytest.raises(WorkingStoreError, match="store_unavailable"):
+        store_wal.update(
+            app="appx",
+            session_ref="s1",
+            ops=[{"op": "add", "id": "g2", "type": "finding", "text": "blocked"}],
+        )
+    assert store_wal.path.read_bytes() == wal_bytes
+    assert not Path(f"{store_wal.path}-wal").exists()
+    assert not Path(f"{store_wal.path}-shm").exists()
+
+    # Case 2: Non-working SQLite DB (meta.kind != 'working') + real hot 0600 -journal.
+    sub_other = tmp_path / "non_working_case"
+    sub_other.mkdir()
+    _h2, _v2, store_other = _make_store(sub_other)
+    store_other.path.parent.mkdir(parents=True, exist_ok=True)
+    seed_other = sub_other / "other_seed.sqlite3"
+    conn = sqlite3.connect(str(seed_other))
+    try:
+        conn.execute("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+        conn.execute("INSERT INTO meta (key, value) VALUES ('kind', 'conversations')")
+        conn.execute("INSERT INTO meta (key, value) VALUES ('schema_version', '1')")
+        conn.commit()
+    finally:
+        conn.close()
+    stage_other = sub_other / "stage"
+    stage_other.mkdir()
+    other_db_bytes, other_journal_bytes = _make_hot_journal_db_pair(
+        seed_other,
+        stage_other,
+        uncommitted_sql="INSERT INTO meta (key, value) VALUES ('temp', '1')",
+    )
+    store_other.path.write_bytes(other_db_bytes)
+    os.chmod(store_other.path, 0o600)
+    other_journal = Path(f"{store_other.path}-journal")
+    other_journal.write_bytes(other_journal_bytes)
+    os.chmod(other_journal, 0o600)
+
+    with pytest.raises(WorkingStoreError, match="store_unavailable"):
+        store_other.update(
+            app="appx",
+            session_ref="s1",
+            ops=[{"op": "add", "id": "g1", "type": "goal", "text": "must not touch"}],
+        )
+    assert store_other.path.read_bytes() == other_db_bytes
+    assert other_journal.read_bytes() == other_journal_bytes
+
+    # Case 3: Loose permissions (0644) and symlink -journal sidecars are refused.
+    sub_perm = tmp_path / "perm_case"
+    sub_perm.mkdir()
+    _h3, _v3, store_perm = _make_store(sub_perm)
+    store_perm.update(
+        app="appx",
+        session_ref="s1",
+        ops=[{"op": "add", "id": "g1", "type": "goal", "text": "seed"}],
+    )
+    stage_perm = sub_perm / "stage"
+    stage_perm.mkdir()
+    perm_db_bytes, perm_journal_bytes = _make_hot_journal_db_pair(
+        store_perm.path,
+        stage_perm,
+        uncommitted_sql=(
+            "INSERT INTO nodes (app, session_ref, id, type, text, status, parents_json,"
+            " source_json, removed, created_at, updated_at)"
+            " VALUES ('appx', 's1', 'g_tmp', 'finding', 'tmp',"
+            " 'open', '[]', '[]', 0, '2026-12-03T12:00:00Z', '2026-12-03T12:00:00Z')"
+        ),
+    )
+    store_perm.path.write_bytes(perm_db_bytes)
+    os.chmod(store_perm.path, 0o600)
+    perm_journal = Path(f"{store_perm.path}-journal")
+    perm_journal.write_bytes(perm_journal_bytes)
+    os.chmod(perm_journal, 0o644)
+
+    with pytest.raises(WorkingStoreError, match="store_unavailable"):
+        store_perm.update(
+            app="appx",
+            session_ref="s1",
+            ops=[{"op": "add", "id": "g2", "type": "finding", "text": "blocked"}],
+        )
+    assert store_perm.path.read_bytes() == perm_db_bytes
+    assert stat.S_IMODE(perm_journal.stat().st_mode) == 0o644
+
+    # Replace with symlink -journal -> also rejected.
+    target_j = sub_perm / "target.journal"
+    target_j.write_bytes(perm_journal_bytes)
+    os.chmod(target_j, 0o600)
+    perm_journal.unlink()
+    os.symlink(target_j, perm_journal)
+    with pytest.raises(WorkingStoreError, match="store_unavailable"):
+        store_perm.update(
+            app="appx",
+            session_ref="s1",
+            ops=[{"op": "add", "id": "g2", "type": "finding", "text": "blocked"}],
+        )
+    assert store_perm.path.read_bytes() == perm_db_bytes
+    assert perm_journal.is_symlink()
+
+
+def test_n9_fleet_operator_init_returns_app_unpinned_on_working_context_only(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """N9: unpinned fleet clientInfo='operator' maps working calls to app_unpinned."""
+    _home, repo, _db = _setup_ruling3_repo(
+        tmp_path / "open",
+        monkeypatch,
+        working_enabled=True,
+        extended_enabled=True,
+    )
+
+    def _new_gw(root: Path, client_name: str) -> Gateway:
+        gw_inst = Gateway(root, fleet_compat=True)
+        _rpc_call_full(
+            gw_inst,
+            "initialize",
+            {
+                "protocolVersion": "2024-11-05",
+                "clientInfo": {"name": client_name, "version": "1.0"},
+                "capabilities": {},
+            },
+        )
+        return gw_inst
+
+    gw = _new_gw(repo.root, "operator")
+    gw_normal = _new_gw(repo.root, "normal-unpinned")
+
+    def _call(gw_inst: Gateway, name: str, arguments: dict[str, Any]) -> tuple[bool, str]:
+        resp = _rpc_call_full(gw_inst, "tools/call", {"name": name, "arguments": arguments})
+        result = resp["result"]
+        return bool(result.get("isError")), result["content"][0]["text"]
+
+    # Valid working-graph calls return app_unpinned for both operator and normal unpinned.
+    working_calls = (
+        ("working_read", {"session_ref": "s1"}),
+        (
+            "working_update",
+            {"session_ref": "s1", "ops": [{"op": "add", "id": "g1", "type": "goal", "text": "x"}]},
+        ),
+        ("memory_context", {"v": 2, "slots": ["working"], "session_ref": "s1"}),
+        ("memory_context", {"v": 2, "slots": ["core", "working"], "session_ref": "s1"}),
+        ("memory_context", {"v": 2, "phase": "closing", "session_ref": "s1"}),
+    )
+    for tool_name, args in working_calls:
+        is_err_op, text_op = _call(gw, tool_name, args)
+        is_err_norm, text_norm = _call(gw_normal, tool_name, args)
+        assert is_err_op and is_err_norm, f"{tool_name}({args}) expected isError=True"
+        assert "app_unpinned" in text_op, f"operator {tool_name}({args}) got {text_op!r}"
+        assert "app_unpinned" in text_norm, f"normal {tool_name}({args}) got {text_norm!r}"
+        assert text_op == text_norm
+
+    # Non-working calls and conversations handoff keep existing reserved-'operator' rejection.
+    for tool_name, args in (
+        ("memory_context", {"v": 2, "slots": ["core"]}),
+        ("memory_context", {"v": 1}),
+        ("memory_context", {"v": 2, "phase": "closing"}),
+        ("memory_context", {"v": 2, "phase": "closing", "session_ref": None}),
+        ("conversation_handoff", {"session_id": "sess-1", "session_ref": "sess-1"}),
+    ):
+        is_err, text = _call(gw, tool_name, args)
+        assert is_err, f"{tool_name}({args}) expected isError=True"
+        assert "'operator' is reserved" in text, f"{tool_name}({args}) got {text!r}"
+        assert "app_unpinned" not in text
+
+    # Working enabled without extended: memory_context stays baseline ('operator' is reserved).
+    _h_noext, repo_noext, _db_noext = _setup_ruling3_repo(
+        tmp_path / "open-noext",
+        monkeypatch,
+        working_enabled=True,
+        extended_enabled=False,
+    )
+    gw_noext = _new_gw(repo_noext.root, "operator")
+    for args in (
+        {"v": 2, "slots": ["working"], "session_ref": "s1"},
+        {"v": 2, "phase": "closing", "session_ref": "s1"},
+    ):
+        is_err, text = _call(gw_noext, "memory_context", args)
+        assert is_err
+        assert "'operator' is reserved" in text
+        assert "app_unpinned" not in text
+
+    # Closed state (working_enabled=False): operator rejection unchanged across all calls.
+    _h2, repo_closed, _db2 = _setup_ruling3_repo(
+        tmp_path / "closed",
+        monkeypatch,
+        working_enabled=False,
+        extended_enabled=True,
+    )
+    gw_closed = _new_gw(repo_closed.root, "operator")
+    for args in (
+        {"v": 2, "slots": ["core"]},
+        {"v": 2, "slots": ["working"]},
+        {"v": 2, "slots": ["working"], "session_ref": "s1"},
+        {"v": 2, "phase": "closing", "session_ref": "s1"},
+    ):
+        resp = _rpc_call_full(
+            gw_closed,
+            "tools/call",
+            {"name": "memory_context", "arguments": args},
+        )
+        result = resp["result"]
+        assert result.get("isError") is True
+        text = result["content"][0]["text"]
+        assert "'operator' is reserved" in text
+        assert "app_unpinned" not in text
