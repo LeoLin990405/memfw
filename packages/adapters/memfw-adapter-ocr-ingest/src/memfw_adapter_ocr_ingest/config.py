@@ -35,6 +35,9 @@ CANONICAL_PRIVACY_CLASSES: Final[frozenset[str]] = frozenset(
     {"public", "shared", "local-private"}
 )
 DEFAULT_PRIVACY: Final[str] = "local-private"
+VALID_OCR_ENGINES: Final[frozenset[str]] = frozenset({"paddle", "mineru"})
+DEFAULT_OCR_ENGINE: Final[str] = "paddle"
+DEFAULT_OCR_LANG: Final[str] = "en"
 
 MAX_CONFIG_BYTES: Final[int] = 1 << 20
 
@@ -132,6 +135,25 @@ def _validate_server_command(command: object) -> tuple[str, ...]:
     return command
 
 
+def _validate_ocr_engine(value: object) -> str:
+    if not isinstance(value, str) or value not in VALID_OCR_ENGINES:
+        raise OcrIngestError(INVALID_CONFIG, exit_code=2)
+    return value
+
+
+def _validate_ocr_lang(value: object) -> str:
+    if (
+        not isinstance(value, str)
+        or not value
+        or value != value.strip()
+        or "\x00" in value
+        or "\n" in value
+        or "\r" in value
+    ):
+        raise OcrIngestError(INVALID_CONFIG, exit_code=2)
+    return value
+
+
 @dataclass(frozen=True, slots=True)
 class IngestConfig:
     """Validated runtime configuration for OCR ingestion."""
@@ -143,6 +165,8 @@ class IngestConfig:
     job_timeout: float = 7200.0
     min_chars_per_page: int = 200
     privacy: str = DEFAULT_PRIVACY
+    ocr_engine: str = DEFAULT_OCR_ENGINE
+    ocr_lang: str = DEFAULT_OCR_LANG
     server_env: Mapping[str, str] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
@@ -157,6 +181,8 @@ class IngestConfig:
         _validate_positive_finite(self.job_timeout)
         _validate_int_min(self.min_chars_per_page, 0)
         require_canonical_privacy(self.privacy)
+        _validate_ocr_engine(self.ocr_engine)
+        _validate_ocr_lang(self.ocr_lang)
         if not isinstance(self.server_env, Mapping):
             raise OcrIngestError(INVALID_CONFIG, exit_code=2)
         for key, val in self.server_env.items():
@@ -177,6 +203,8 @@ class IngestConfig:
         job_timeout: float | None = None,
         min_chars_per_page: int | None = None,
         privacy: object = None,
+        ocr_engine: object = None,
+        ocr_lang: object = None,
     ) -> IngestConfig:
         """Build a validated ``IngestConfig`` from a mapping with optional CLI overrides."""
 
@@ -219,6 +247,12 @@ class IngestConfig:
         resolved_privacy: object = (
             privacy if privacy is not None else data.get("privacy", DEFAULT_PRIVACY)
         )
+        resolved_engine: object = (
+            ocr_engine if ocr_engine is not None else data.get("ocr_engine", DEFAULT_OCR_ENGINE)
+        )
+        resolved_lang: object = (
+            ocr_lang if ocr_lang is not None else data.get("ocr_lang", DEFAULT_OCR_LANG)
+        )
         raw_env = data.get("server_env", {})
         if raw_env is None:
             raw_env = {}
@@ -238,6 +272,8 @@ class IngestConfig:
             job_timeout=_validate_positive_finite(resolved_timeout),
             min_chars_per_page=_validate_int_min(resolved_min_chars, 0),
             privacy=require_canonical_privacy(resolved_privacy),
+            ocr_engine=_validate_ocr_engine(resolved_engine),
+            ocr_lang=_validate_ocr_lang(resolved_lang),
             server_env=resolved_env,
         )
 
@@ -287,11 +323,14 @@ def load_config_file(path: Path) -> dict[str, Any]:
 
 __all__ = [
     "CANONICAL_PRIVACY_CLASSES",
+    "DEFAULT_OCR_ENGINE",
+    "DEFAULT_OCR_LANG",
     "DEFAULT_PRIVACY",
     "IMAGE_EXTENSIONS",
     "MAX_CONFIG_BYTES",
     "PDF_EXTENSIONS",
     "SUPPORTED_EXTENSIONS",
+    "VALID_OCR_ENGINES",
     "IngestConfig",
     "MediaKind",
     "detect_media_kind",

@@ -32,6 +32,8 @@ KNOWN_ADD_OPTIONS: Final[frozenset[str]] = frozenset(
         "--poll-seconds",
         "--job-timeout",
         "--min-chars-per-page",
+        "--ocr-engine",
+        "--ocr-lang",
         "--force",
         "--json",
         "--server-command",
@@ -159,6 +161,8 @@ def build_parser() -> argparse.ArgumentParser:
     add_parser.add_argument("--poll-seconds", type=float, default=None)
     add_parser.add_argument("--job-timeout", type=float, default=None)
     add_parser.add_argument("--min-chars-per-page", type=int, default=None)
+    add_parser.add_argument("--ocr-engine", default=None)
+    add_parser.add_argument("--ocr-lang", default=None)
     add_parser.add_argument("--force", action="store_true", default=False)
     add_parser.add_argument("--json", dest="as_json", action="store_true", default=False)
 

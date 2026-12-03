@@ -36,12 +36,14 @@ from .config import (
     require_canonical_privacy,
 )
 from .errors import (
+    BAD_TOOL_RESULT,
     FILE_NOT_FOUND,
     INVALID_CANDIDATE,
     INVALID_CONFIG,
     INVALID_LEDGER,
-    JOB_FAILED,
     JOB_TIMEOUT,
+    OCR_FAILED,
+    TOOL_ERROR,
     UNREADABLE_FILE,
     OcrIngestError,
 )
@@ -58,15 +60,8 @@ MAX_OUTPUT_FILE_BYTES: Final[int] = 64 << 20
 _HASH_CHUNK_SIZE: Final[int] = 65536
 _INGEST_VERSION: Final[str] = "ocr-v1"
 _ALLOWED_PDF_OCR_ENGINES: Final[frozenset[str]] = frozenset({"paddle", "mineru"})
-_FAILED_STATUSES: Final[frozenset[str]] = frozenset(
-    {"failed", "error", "errored", "cancelled", "canceled", "killed"}
-)
-_DONE_STATUSES: Final[frozenset[str]] = frozenset(
-    {"done", "finished", "completed", "complete", "success", "succeeded"}
-)
-_RUNNING_STATUSES: Final[frozenset[str]] = frozenset(
-    {"running", "pending", "queued", "in_progress", "processing"}
-)
+_OCR_DPI: Final[int] = 200
+_JOB_RESULT_MAX_CHARS: Final[int] = 200
 _DRIVE_RE: Final[re.Pattern[str]] = re.compile(r"^[A-Za-z]:")
 
 
@@ -262,20 +257,20 @@ def _make_private_subdir(parent: Path, name: str) -> Path:
     return sub
 
 
-def _read_output_file_confined(raw_path: str, allowed_dir: Path) -> str:
+def _read_output_file_confined(raw_path: str, allowed_dir: Path, *, tool: str) -> str:
     """Safely read a server-written UTF-8 file confined strictly inside ``allowed_dir``."""
 
     if not raw_path or "\x00" in raw_path:
-        raise OcrIngestError("mcp_bad_result", exit_code=1)
+        raise OcrIngestError(BAD_TOOL_RESULT, exit_code=1, tool=tool)
 
     try:
         allowed_root = allowed_dir.resolve(strict=True)
     except OSError:
-        raise OcrIngestError("mcp_bad_result", exit_code=1) from None
+        raise OcrIngestError(BAD_TOOL_RESULT, exit_code=1, tool=tool) from None
 
     candidate = Path(raw_path)
     if ".." in candidate.parts:
-        raise OcrIngestError("mcp_bad_result", exit_code=1)
+        raise OcrIngestError(BAD_TOOL_RESULT, exit_code=1, tool=tool)
 
     if candidate.is_absolute():
         rel: Path | None = None
@@ -286,16 +281,16 @@ def _read_output_file_confined(raw_path: str, allowed_dir: Path) -> str:
             except ValueError:
                 continue
         if rel is None:
-            raise OcrIngestError("mcp_bad_result", exit_code=1)
+            raise OcrIngestError(BAD_TOOL_RESULT, exit_code=1, tool=tool)
         rel_parts = rel.parts
     else:
         rel_parts = candidate.parts
 
     if not rel_parts:
-        raise OcrIngestError("mcp_bad_result", exit_code=1)
+        raise OcrIngestError(BAD_TOOL_RESULT, exit_code=1, tool=tool)
     for part in rel_parts:
         if part in ("", ".", "..") or "/" in part or "\\" in part or "\x00" in part:
-            raise OcrIngestError("mcp_bad_result", exit_code=1)
+            raise OcrIngestError(BAD_TOOL_RESULT, exit_code=1, tool=tool)
 
     dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
     file_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
@@ -312,11 +307,11 @@ def _read_output_file_confined(raw_path: str, allowed_dir: Path) -> str:
         file_fd = os.open(rel_parts[-1], file_flags, dir_fd=cur_fd)
         info = os.fstat(file_fd)
         if not stat.S_ISREG(info.st_mode):
-            raise OcrIngestError("mcp_bad_result", exit_code=1)
+            raise OcrIngestError(BAD_TOOL_RESULT, exit_code=1, tool=tool)
         if info.st_nlink != 1:
-            raise OcrIngestError("mcp_bad_result", exit_code=1)
+            raise OcrIngestError(BAD_TOOL_RESULT, exit_code=1, tool=tool)
         if info.st_size > MAX_OUTPUT_FILE_BYTES:
-            raise OcrIngestError("mcp_bad_result", exit_code=1)
+            raise OcrIngestError(BAD_TOOL_RESULT, exit_code=1, tool=tool)
 
         with os.fdopen(file_fd, "rb") as handle:
             file_fd = -1
@@ -324,7 +319,7 @@ def _read_output_file_confined(raw_path: str, allowed_dir: Path) -> str:
     except OcrIngestError:
         raise
     except OSError:
-        raise OcrIngestError("mcp_bad_result", exit_code=1) from None
+        raise OcrIngestError(BAD_TOOL_RESULT, exit_code=1, tool=tool) from None
     finally:
         if file_fd >= 0:
             os.close(file_fd)
@@ -332,96 +327,76 @@ def _read_output_file_confined(raw_path: str, allowed_dir: Path) -> str:
             os.close(cur_fd)
 
     if len(raw) > MAX_OUTPUT_FILE_BYTES:
-        raise OcrIngestError("mcp_bad_result", exit_code=1)
+        raise OcrIngestError(BAD_TOOL_RESULT, exit_code=1, tool=tool)
 
     try:
         return raw.decode("utf-8")
     except UnicodeDecodeError:
-        raise OcrIngestError("mcp_bad_result", exit_code=1) from None
+        raise OcrIngestError(BAD_TOOL_RESULT, exit_code=1, tool=tool) from None
 
 
-def _extract_body_from_tool_result(
-    res: ToolResult,
+def _require_json_mapping(res: ToolResult, *, tool: str) -> Mapping[str, Any]:
+    if not res.is_json or not isinstance(res.payload, Mapping):
+        raise OcrIngestError(BAD_TOOL_RESULT, exit_code=1, tool=tool)
+    return res.payload
+
+
+def _map_mcp_error(exc: McpStdioError, *, fallback_tool: str | None) -> OcrIngestError:
+    err_tool = exc.tool or fallback_tool
+    if exc.code in ("mcp_tool_error", "mcp_error"):
+        return OcrIngestError(TOOL_ERROR, exit_code=1, tool=err_tool, rpc_code=exc.rpc_code)
+    if exc.code == "mcp_timeout":
+        return OcrIngestError(JOB_TIMEOUT, exit_code=1, tool=err_tool)
+    if exc.code in ("mcp_bad_result", "mcp_message_too_large", "mcp_flood"):
+        return OcrIngestError(BAD_TOOL_RESULT, exit_code=1, tool=err_tool)
+    return OcrIngestError(TOOL_ERROR, exit_code=1, tool=err_tool, rpc_code=exc.rpc_code)
+
+
+def _call_tool_checked(
+    client: McpStdioClient,
+    tool_name: str,
+    arguments: Mapping[str, Any],
     *,
-    allowed_dir: Path,
-    path_keys: tuple[str, ...],
-) -> str:
-    """Extract document body text from an MCP ``ToolResult``."""
-
-    if not res.is_json or isinstance(res.payload, str):
-        return str(res.payload)
-
-    if not isinstance(res.payload, Mapping):
-        raise OcrIngestError("mcp_bad_result", exit_code=1)
-
-    payload = res.payload
-    saw_empty_inline = False
-
-    for key in ("markdown", "text", "content"):
-        val = payload.get(key)
-        if isinstance(val, str):
-            if val:
-                return val
-            saw_empty_inline = True
-
-    texts = payload.get("texts")
-    if isinstance(texts, list) and all(isinstance(item, str) for item in texts):
-        joined = "\n".join(item for item in texts if item)
-        if joined:
-            return joined
-        saw_empty_inline = True
-
-    for key in path_keys:
-        if key in payload and payload[key] is not None:
-            raw_path = payload[key]
-            if not isinstance(raw_path, str) or not raw_path.strip():
-                raise OcrIngestError("mcp_bad_result", exit_code=1)
-            return _read_output_file_confined(raw_path, allowed_dir)
-
-    if saw_empty_inline:
-        return ""
-
-    raise OcrIngestError("mcp_bad_result", exit_code=1)
+    timeout: float | None = None,
+) -> ToolResult:
+    try:
+        return client.call_tool(tool_name, arguments, timeout=timeout)
+    except McpStdioError as exc:
+        raise _map_mcp_error(exc, fallback_tool=tool_name) from None
 
 
-def _extract_positive_int(payload: Mapping[str, Any], keys: tuple[str, ...]) -> int | None:
-    for key in keys:
-        val = payload.get(key)
-        if not isinstance(val, bool) and isinstance(val, int) and val > 0:
-            return val
-    return None
+def _parse_pdf_info(res: ToolResult) -> tuple[int, bool]:
+    """Strictly parse ``pdf_info`` per O2 spec: ``pages`` and ``words_per_page >= 50``."""
 
+    payload = _require_json_mapping(res, tool="pdf_info")
 
-def _detect_pdf_text_layer(payload: Mapping[str, Any]) -> bool:
-    for key in ("has_text_layer", "text_layer", "has_text"):
-        val = payload.get(key)
-        if isinstance(val, bool):
-            return val
+    raw_pages = payload.get("pages")
+    if isinstance(raw_pages, bool) or not isinstance(raw_pages, int) or raw_pages < 1:
+        raise OcrIngestError(BAD_TOOL_RESULT, exit_code=1, tool="pdf_info")
 
-    rec = payload.get("recommendation")
-    if isinstance(rec, str):
-        norm = rec.strip().lower()
-        if norm.startswith("pdf_text"):
-            return True
-        if norm.startswith("ocr_pdf"):
-            return False
+    has_wpp = "words_per_page" in payload and payload["words_per_page"] is not None
+    has_rec = "recommendation" in payload and payload["recommendation"] is not None
+    if not has_wpp and not has_rec:
+        raise OcrIngestError(BAD_TOOL_RESULT, exit_code=1, tool="pdf_info")
 
-    for key in ("text_layer_words", "words_per_page"):
-        val = payload.get(key)
-        if not isinstance(val, bool) and isinstance(val, int | float):
-            as_float = float(val)
-            if math.isfinite(as_float):
-                return as_float > 0.0
+    if has_rec and not isinstance(payload["recommendation"], str):
+        raise OcrIngestError(BAD_TOOL_RESULT, exit_code=1, tool="pdf_info")
 
-    return False
+    if has_wpp:
+        raw_wpp = payload["words_per_page"]
+        if isinstance(raw_wpp, bool) or not isinstance(raw_wpp, int | float):
+            raise OcrIngestError(BAD_TOOL_RESULT, exit_code=1, tool="pdf_info")
+        wpp_val = float(raw_wpp)
+        if not math.isfinite(wpp_val) or wpp_val < 0.0:
+            raise OcrIngestError(BAD_TOOL_RESULT, exit_code=1, tool="pdf_info")
+        return raw_pages, wpp_val >= 50.0
 
-
-def _extract_ocr_engine(payload: Any, fallback: str) -> str:
-    if isinstance(payload, Mapping):
-        eng = payload.get("engine")
-        if isinstance(eng, str) and eng in _ALLOWED_PDF_OCR_ENGINES:
-            return eng
-    return fallback
+    rec_val = str(payload["recommendation"])
+    if rec_val == "pdf_text":
+        return raw_pages, True
+    if rec_val in ("ocr_pdf", "ocr_submit"):
+        return raw_pages, False
+    raise OcrIngestError(BAD_TOOL_RESULT, exit_code=1, tool="pdf_info")
 
 
 def _poll_async_job(
@@ -430,55 +405,35 @@ def _poll_async_job(
     *,
     poll_seconds: float,
     deadline: float,
-) -> str | None:
-    """Poll ``ocr_job_status`` until completion, failure, or timeout."""
+) -> None:
+    """Poll ``ocr_job_status`` strictly using boolean ``running`` until ``False`` or timeout."""
 
-    observed_engine: str | None = None
     while True:
         remaining = deadline - time.monotonic()
         if remaining <= 0.0:
-            raise OcrIngestError(JOB_TIMEOUT, exit_code=1)
+            raise OcrIngestError(JOB_TIMEOUT, exit_code=1, tool="ocr_job_status")
 
-        status_res = client.call_tool(
+        status_res = _call_tool_checked(
+            client,
             "ocr_job_status",
             {"job_id": job_id},
             timeout=remaining,
         )
-        if not status_res.is_json or not isinstance(status_res.payload, Mapping):
-            raise OcrIngestError("mcp_bad_result", exit_code=1)
+        status_payload = _require_json_mapping(status_res, tool="ocr_job_status")
 
-        status_payload = status_res.payload
-        if observed_engine is None:
-            eng = _extract_ocr_engine(status_payload, fallback="")
-            if eng:
-                observed_engine = eng
+        running = status_payload.get("running")
+        if not isinstance(running, bool):
+            raise OcrIngestError(BAD_TOOL_RESULT, exit_code=1, tool="ocr_job_status")
 
-        raw_status = status_payload.get("status", status_payload.get("state", ""))
-        if raw_status is None:
-            status_val = ""
-        elif isinstance(raw_status, str):
-            status_val = raw_status.strip().lower()
-        else:
-            raise OcrIngestError("mcp_bad_result", exit_code=1)
+        if running is False:
+            return
 
-        if status_val in _FAILED_STATUSES:
-            raise OcrIngestError(JOB_FAILED, exit_code=1)
-
-        if status_val in _DONE_STATUSES or (
-            status_val == "" and status_payload.get("running") is False
-        ):
-            return observed_engine
-
-        if status_val in _RUNNING_STATUSES or status_payload.get("running") is True:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0.0:
-                raise OcrIngestError(JOB_TIMEOUT, exit_code=1)
-            time.sleep(min(poll_seconds, remaining))
-            if time.monotonic() >= deadline:
-                raise OcrIngestError(JOB_TIMEOUT, exit_code=1)
-            continue
-
-        raise OcrIngestError("mcp_bad_result", exit_code=1)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0.0:
+            raise OcrIngestError(JOB_TIMEOUT, exit_code=1, tool="ocr_job_status")
+        time.sleep(min(poll_seconds, remaining))
+        if time.monotonic() >= deadline:
+            raise OcrIngestError(JOB_TIMEOUT, exit_code=1, tool="ocr_job_status")
 
 
 def _run_ocr_via_mcp(
@@ -489,6 +444,11 @@ def _run_ocr_via_mcp(
     """Invoke the local MCP stdio OCR server and return ``(body, engine, pages)``."""
 
     try:
+        resolved_source = source.resolve(strict=True)
+    except OSError:
+        raise OcrIngestError(UNREADABLE_FILE, exit_code=1) from None
+
+    try:
         raw_workdir = tempfile.mkdtemp(prefix="memfw-ocr-work-")
         os.chmod(raw_workdir, CANDIDATE_DIR_MODE)
         workdir = Path(raw_workdir).resolve(strict=True)
@@ -496,114 +456,128 @@ def _run_ocr_via_mcp(
         raise OcrIngestError(UNREADABLE_FILE, exit_code=1) from None
 
     try:
-        start_monotonic = time.monotonic()
-        deadline = start_monotonic + cfg.job_timeout
+        # Leave total_timeout=None so initialize/pdf_info/ocr_submit do not consume
+        # the async polling --job-timeout budget (which starts after ocr_submit returns).
         mcp_cfg = McpStdioConfig(
             command=cfg.server_command,
             env=cfg.server_env,
             tmpdir=workdir,
-            initialize_timeout=min(30.0, cfg.job_timeout),
-            default_timeout=cfg.job_timeout,
-            total_timeout=cfg.job_timeout,
+            initialize_timeout=30.0,
+            default_timeout=max(30.0, cfg.job_timeout),
+            total_timeout=None,
         )
         try:
             with create_mcp_client(mcp_cfg) as client:
                 if media == "image":
-                    res = client.call_tool("ocr_image", {"path": str(source)})
-                    body = _extract_body_from_tool_result(
-                        res,
-                        allowed_dir=workdir,
-                        path_keys=("output_file", "markdown_path", "text_path"),
+                    res = _call_tool_checked(
+                        client,
+                        "ocr_image",
+                        {"path": str(resolved_source), "lang": cfg.ocr_lang},
                     )
-                    pages = 1
-                    if res.is_json and isinstance(res.payload, Mapping):
-                        maybe_pages = _extract_positive_int(
-                            res.payload, ("pages", "page_count", "num_pages")
-                        )
-                        if maybe_pages is not None:
-                            pages = maybe_pages
-                    return body, "image", pages
+                    img_payload = _require_json_mapping(res, tool="ocr_image")
+                    texts = img_payload.get("texts")
+                    if not isinstance(texts, list) or not all(
+                        isinstance(item, str) for item in texts
+                    ):
+                        raise OcrIngestError(BAD_TOOL_RESULT, exit_code=1, tool="ocr_image")
+                    body = "\n".join(texts)
+                    return body, "image", 1
 
-                info_res = client.call_tool("pdf_info", {"path": str(source)})
-                if not info_res.is_json or not isinstance(info_res.payload, Mapping):
-                    raise OcrIngestError("mcp_bad_result", exit_code=1)
-
-                pages_val = _extract_positive_int(
-                    info_res.payload, ("pages", "page_count", "num_pages")
+                info_res = _call_tool_checked(
+                    client,
+                    "pdf_info",
+                    {"path": str(resolved_source)},
                 )
-                if pages_val is None:
-                    raise OcrIngestError("mcp_bad_result", exit_code=1)
+                pages_val, has_text_layer = _parse_pdf_info(info_res)
 
-                if _detect_pdf_text_layer(info_res.payload):
+                if has_text_layer:
                     out_dir = _make_private_subdir(workdir, "pdf_text")
-                    text_res = client.call_tool(
+                    text_res = _call_tool_checked(
+                        client,
                         "pdf_text",
-                        {"path": str(source), "out_dir": str(out_dir)},
+                        {"path": str(resolved_source), "out_dir": str(out_dir)},
                     )
-                    body = _extract_body_from_tool_result(
-                        text_res,
-                        allowed_dir=out_dir,
-                        path_keys=("text_path", "output_file", "markdown_path"),
-                    )
+                    text_payload = _require_json_mapping(text_res, tool="pdf_text")
+                    raw_text_path = text_payload.get("text_path")
+                    if not isinstance(raw_text_path, str) or not raw_text_path.strip():
+                        raise OcrIngestError(BAD_TOOL_RESULT, exit_code=1, tool="pdf_text")
+                    body = _read_output_file_confined(raw_text_path, out_dir, tool="pdf_text")
                     return body, "pdftotext", pages_val
 
                 if pages_val <= cfg.async_pages:
                     out_dir = _make_private_subdir(workdir, "ocr")
-                    ocr_res = client.call_tool(
+                    ocr_res = _call_tool_checked(
+                        client,
                         "ocr_pdf",
-                        {"path": str(source), "out_dir": str(out_dir)},
+                        {
+                            "path": str(resolved_source),
+                            "engine": cfg.ocr_engine,
+                            "dpi": _OCR_DPI,
+                            "lang": cfg.ocr_lang,
+                            "out_dir": str(out_dir),
+                        },
                     )
-                    body = _extract_body_from_tool_result(
-                        ocr_res,
-                        allowed_dir=out_dir,
-                        path_keys=("output_file", "markdown_path", "text_path"),
-                    )
-                    engine = _extract_ocr_engine(
-                        ocr_res.payload if ocr_res.is_json else None,
-                        fallback="paddle",
-                    )
-                    return body, engine, pages_val
+                    ocr_payload = _require_json_mapping(ocr_res, tool="ocr_pdf")
+                    raw_engine = ocr_payload.get("engine")
+                    if (
+                        not isinstance(raw_engine, str)
+                        or raw_engine not in _ALLOWED_PDF_OCR_ENGINES
+                    ):
+                        raise OcrIngestError(BAD_TOOL_RESULT, exit_code=1, tool="ocr_pdf")
+                    raw_out_file = ocr_payload.get("output_file")
+                    if not isinstance(raw_out_file, str) or not raw_out_file.strip():
+                        raise OcrIngestError(BAD_TOOL_RESULT, exit_code=1, tool="ocr_pdf")
+                    body = _read_output_file_confined(raw_out_file, out_dir, tool="ocr_pdf")
+                    return body, raw_engine, pages_val
 
                 out_dir = _make_private_subdir(workdir, "ocr")
-                submit_res = client.call_tool(
+                submit_res = _call_tool_checked(
+                    client,
                     "ocr_submit",
-                    {"path": str(source), "out_dir": str(out_dir)},
+                    {
+                        "path": str(resolved_source),
+                        "engine": cfg.ocr_engine,
+                        "dpi": _OCR_DPI,
+                        "lang": cfg.ocr_lang,
+                        "out_dir": str(out_dir),
+                    },
                 )
-                if not submit_res.is_json or not isinstance(submit_res.payload, Mapping):
-                    raise OcrIngestError("mcp_bad_result", exit_code=1)
-
-                raw_job_id = submit_res.payload.get("job_id")
-                if raw_job_id is None:
-                    raw_job_id = submit_res.payload.get("id")
+                submit_payload = _require_json_mapping(submit_res, tool="ocr_submit")
+                raw_job_id = submit_payload.get("job_id")
                 if not isinstance(raw_job_id, str) or not raw_job_id.strip():
-                    raise OcrIngestError("mcp_bad_result", exit_code=1)
+                    raise OcrIngestError(BAD_TOOL_RESULT, exit_code=1, tool="ocr_submit")
 
-                submitted_engine = _extract_ocr_engine(submit_res.payload, fallback="") or None
-                polled_engine = _poll_async_job(
+                # Polling budget starts strictly AFTER ocr_submit returns.
+                poll_deadline = time.monotonic() + cfg.job_timeout
+                _poll_async_job(
                     client,
                     raw_job_id,
                     poll_seconds=cfg.poll_seconds,
-                    deadline=deadline,
+                    deadline=poll_deadline,
                 )
 
-                result_timeout = max(0.1, deadline - time.monotonic())
-                result_res = client.call_tool(
+                result_res = _call_tool_checked(
+                    client,
                     "ocr_job_result",
-                    {"job_id": raw_job_id},
-                    timeout=result_timeout,
+                    {"job_id": raw_job_id, "max_chars": _JOB_RESULT_MAX_CHARS},
+                    timeout=max(5.0, cfg.job_timeout),
                 )
-                body = _extract_body_from_tool_result(
-                    result_res,
-                    allowed_dir=out_dir,
-                    path_keys=("output_file", "markdown_path", "text_path"),
-                )
-                engine = _extract_ocr_engine(
-                    result_res.payload if result_res.is_json else None,
-                    fallback=submitted_engine or polled_engine or "paddle",
-                )
-                return body, engine, pages_val
+                result_payload = _require_json_mapping(result_res, tool="ocr_job_result")
+                if "output_file" in result_payload and result_payload["output_file"] is not None:
+                    raw_out = result_payload["output_file"]
+                    if not isinstance(raw_out, str) or not raw_out.strip():
+                        raise OcrIngestError(BAD_TOOL_RESULT, exit_code=1, tool="ocr_job_result")
+                    body = _read_output_file_confined(raw_out, out_dir, tool="ocr_job_result")
+                    return body, cfg.ocr_engine, pages_val
+
+                if result_payload.get("status") == "no output yet":
+                    raise OcrIngestError(OCR_FAILED, exit_code=1, tool="ocr_job_result")
+
+                raise OcrIngestError(BAD_TOOL_RESULT, exit_code=1, tool="ocr_job_result")
         except McpStdioError as exc:
-            raise OcrIngestError(exc.code, exit_code=1) from None
+            raise _map_mcp_error(exc, fallback_tool=None) from None
+        except OcrIngestError:
+            raise
         except OSError:
             raise OcrIngestError(UNREADABLE_FILE, exit_code=1) from None
     finally:
@@ -730,6 +704,8 @@ def run_cli(ns: argparse.Namespace) -> int:
         job_timeout=ns.job_timeout,
         min_chars_per_page=ns.min_chars_per_page,
         privacy=ns.privacy,
+        ocr_engine=getattr(ns, "ocr_engine", None),
+        ocr_lang=getattr(ns, "ocr_lang", None),
     )
     canonical_privacy = require_canonical_privacy(cfg.privacy)
 

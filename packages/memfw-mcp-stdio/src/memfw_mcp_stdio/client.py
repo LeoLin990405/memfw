@@ -251,11 +251,11 @@ class McpStdioClient:
         """Invoke ``tools/call`` and return a normalized :class:`ToolResult`."""
 
         if not self._was_started:
-            raise McpStdioError("mcp_not_started")
+            raise McpStdioError("mcp_not_started", tool=name)
         if self._closed.is_set():
-            raise McpStdioError("mcp_closed")
+            raise McpStdioError("mcp_closed", tool=name)
         if not self._ready:
-            raise McpStdioError("mcp_not_started")
+            raise McpStdioError("mcp_not_started", tool=name)
 
         effective_timeout = (
             self._config.default_timeout
@@ -266,8 +266,9 @@ class McpStdioClient:
             "tools/call",
             {"name": name, "arguments": dict(arguments or {})},
             timeout=effective_timeout,
+            tool=name,
         )
-        return extract_tool_payload(raw)
+        return extract_tool_payload(raw, tool=name)
 
     # -- internals -----------------------------------------------------------------
 
@@ -338,19 +339,25 @@ class McpStdioClient:
             until = min(until, self._deadline)
         return until
 
-    def _send(self, message: Mapping[str, Any], *, until: float) -> None:
+    def _send(
+        self,
+        message: Mapping[str, Any],
+        *,
+        until: float,
+        tool: str | None = None,
+    ) -> None:
         if self._timed_out.is_set():
-            raise McpStdioError("mcp_timeout")
+            raise McpStdioError("mcp_timeout", tool=tool)
         if self._write_failed.is_set():
-            raise McpStdioError(self._gone())
+            raise McpStdioError(self._gone(), tool=tool)
         data = json.dumps(message, ensure_ascii=False).encode("utf-8") + b"\n"
         left = until - time.monotonic()
         if left <= 0:
-            raise McpStdioError("mcp_timeout")
+            raise McpStdioError("mcp_timeout", tool=tool)
         try:
             self._out.put(data, timeout=left)
         except queue.Full:
-            raise McpStdioError("mcp_timeout") from None
+            raise McpStdioError("mcp_timeout", tool=tool) from None
 
     def _notify(
         self,
@@ -364,9 +371,19 @@ class McpStdioClient:
             message["params"] = dict(params)
         self._send(message, until=self._compute_until(timeout))
 
-    def _answer(self, message: Mapping[str, Any], *, until: float) -> None:
+    def _answer(
+        self,
+        message: Mapping[str, Any],
+        *,
+        until: float,
+        tool: str | None = None,
+    ) -> None:
         if message.get("method") == "ping":
-            self._send({"jsonrpc": "2.0", "id": message["id"], "result": {}}, until=until)
+            self._send(
+                {"jsonrpc": "2.0", "id": message["id"], "result": {}},
+                until=until,
+                tool=tool,
+            )
         else:
             self._send(
                 {
@@ -375,10 +392,16 @@ class McpStdioClient:
                     "error": {"code": -32601, "message": "method not found"},
                 },
                 until=until,
+                tool=tool,
             )
 
     def _request(
-        self, method: str, params: Mapping[str, Any], *, timeout: float
+        self,
+        method: str,
+        params: Mapping[str, Any],
+        *,
+        timeout: float,
+        tool: str | None = None,
     ) -> Any:
         self._next_id += 1
         ident = self._next_id
@@ -386,33 +409,37 @@ class McpStdioClient:
         self._send(
             {"jsonrpc": "2.0", "id": ident, "method": method, "params": dict(params)},
             until=until,
+            tool=tool,
         )
         answered = 0
         while True:
             left = until - time.monotonic()
             if left <= 0:
-                raise McpStdioError("mcp_timeout")
+                raise McpStdioError("mcp_timeout", tool=tool)
             try:
                 line = self._lines.get(timeout=left)
             except queue.Empty:
-                raise McpStdioError("mcp_timeout") from None
+                raise McpStdioError("mcp_timeout", tool=tool) from None
             if line is None:
-                raise McpStdioError(self._gone())
+                raise McpStdioError(self._gone(), tool=tool)
             if len(line) > MAX_LINE_BYTES:
-                raise McpStdioError("mcp_message_too_large")
+                raise McpStdioError("mcp_message_too_large", tool=tool)
             message = parse_stdio_frame(line)
             if message is None:
                 continue
             if "method" in message and "id" in message:
                 answered += 1
                 if answered > MAX_SERVER_REQUESTS:
-                    raise McpStdioError("mcp_flood")
-                self._answer(message, until=until)
+                    raise McpStdioError("mcp_flood", tool=tool)
+                self._answer(message, until=until, tool=tool)
                 continue
             if message.get("id") != ident:
                 continue
             if "error" in message:
-                raise McpStdioError("mcp_error")
+                err_obj = message.get("error")
+                raw_code = err_obj.get("code") if isinstance(err_obj, Mapping) else None
+                rpc_code: int | None = raw_code if type(raw_code) is int else None
+                raise McpStdioError("mcp_error", tool=tool, rpc_code=rpc_code)
             return message.get("result")
 
     def _group_alive(self) -> bool:

@@ -87,15 +87,18 @@ def test_text_pdf_mode_and_call_log(tmp_path: Path) -> None:
 
         info = client.call_tool("pdf_info", {"path": str(tmp_path / "doc.pdf")})
         assert info.is_json is True
-        assert info.payload["has_text_layer"] is True
+        assert info.payload["words_per_page"] >= 50
+        assert info.payload["recommendation"] == "pdf_text"
         assert info.payload["pages"] == 3
-        assert info.payload["chars_per_page"] >= 200
 
-        extracted = client.call_tool("pdf_text", {"path": str(tmp_path / "doc.pdf")})
+        out_dir = tmp_path / "out_text"
+        extracted = client.call_tool(
+            "pdf_text", {"path": str(tmp_path / "doc.pdf"), "out_dir": str(out_dir)}
+        )
         assert extracted.is_json is True
-        assert "## Page 1" in extracted.payload["text"]
-        assert "## Page 3" in extracted.payload["markdown"]
-        assert extracted.payload["pages"] == 3
+        body = Path(extracted.payload["text_path"]).read_text(encoding="utf-8")
+        assert "## Page 1" in body
+        assert "## Page 3" in body
 
     entries = read_call_log(log_path)
     methods = [entry["method"] for entry in entries]
@@ -109,31 +112,37 @@ def test_text_pdf_custom_text_and_text_file(tmp_path: Path) -> None:
     custom_md = "# Synthetic Notes\n\nParagraph from text-file."
     text_file = tmp_path / "fixture.md"
     text_file.write_text(custom_md, encoding="utf-8")
+    out_dir = tmp_path / "out"
 
     cmd_inline = server_command(mode="text-pdf", pages=5, text="Inline synthetic body")
     with create_mcp_client(_make_config(cmd_inline)) as client:
         info = client.call_tool("pdf_info", {"path": "sample.pdf"})
         assert info.payload["pages"] == 5
-        extracted = client.call_tool("pdf_text", {"path": "sample.pdf"})
-        assert extracted.payload["text"] == "Inline synthetic body"
+        extracted = client.call_tool("pdf_text", {"path": "sample.pdf", "out_dir": str(out_dir)})
+        assert Path(extracted.payload["text_path"]).read_text(encoding="utf-8") == (
+            "Inline synthetic body"
+        )
 
     cmd_file = server_command(mode="text-pdf", text_file=text_file)
     with create_mcp_client(_make_config(cmd_file)) as client:
-        extracted = client.call_tool("pdf_text", {"path": "sample.pdf"})
-        assert extracted.payload["text"] == custom_md
+        extracted = client.call_tool("pdf_text", {"path": "sample.pdf", "out_dir": str(out_dir)})
+        assert Path(extracted.payload["text_path"]).read_text(encoding="utf-8") == custom_md
 
 
 def test_scanned_pdf_mode_engines(tmp_path: Path) -> None:
+    out_dir = tmp_path / "ocr_out"
     cmd_default = server_command(mode="scanned-pdf")
     with create_mcp_client(_make_config(cmd_default)) as client:
         info = client.call_tool("pdf_info", {"path": str(tmp_path / "scan.pdf")})
-        assert info.payload["has_text_layer"] is False
+        assert info.payload["words_per_page"] < 50
+        assert info.payload["recommendation"] == "ocr_pdf"
         assert info.payload["pages"] == 10
 
-        ocr = client.call_tool("ocr_pdf", {"path": str(tmp_path / "scan.pdf")})
+        ocr = client.call_tool(
+            "ocr_pdf", {"path": str(tmp_path / "scan.pdf"), "out_dir": str(out_dir)}
+        )
         assert ocr.payload["engine"] == "paddle"
-        assert ocr.payload["pages"] == 10
-        assert "## Page 10" in ocr.payload["text"]
+        assert "## Page 10" in Path(ocr.payload["output_file"]).read_text(encoding="utf-8")
 
     cmd_mineru = server_command(
         mode="scanned-pdf",
@@ -144,15 +153,18 @@ def test_scanned_pdf_mode_engines(tmp_path: Path) -> None:
     with create_mcp_client(_make_config(cmd_mineru)) as client:
         info = client.call_tool("pdf_info", {"path": "scan.pdf"})
         assert info.payload["pages"] == 4
-        assert info.payload["has_text_layer"] is False
+        assert info.payload["words_per_page"] < 50
 
-        ocr = client.call_tool("ocr_pdf", {"path": "scan.pdf"})
+        ocr = client.call_tool("ocr_pdf", {"path": "scan.pdf", "out_dir": str(out_dir)})
         assert ocr.payload["engine"] == "mineru"
-        assert ocr.payload["text"] == "Recognized by mineru"
+        assert Path(ocr.payload["output_file"]).read_text(encoding="utf-8") == (
+            "Recognized by mineru"
+        )
 
 
 def test_async_pdf_mode_done_failed_and_hang(tmp_path: Path) -> None:
     log_path = tmp_path / "async-calls.jsonl"
+    out_dir = tmp_path / "async_out"
     cmd_done = server_command(
         mode="async-pdf",
         engine="mineru",
@@ -162,25 +174,25 @@ def test_async_pdf_mode_done_failed_and_hang(tmp_path: Path) -> None:
     )
     with create_mcp_client(_make_config(cmd_done)) as client:
         info = client.call_tool("pdf_info", {"path": "big.pdf"})
-        assert info.payload["has_text_layer"] is False
+        assert info.payload["words_per_page"] < 50
         assert info.payload["pages"] == 120
 
-        submitted = client.call_tool("ocr_submit", {"path": "big.pdf"})
+        submitted = client.call_tool("ocr_submit", {"path": "big.pdf", "out_dir": str(out_dir)})
         job_id = submitted.payload["job_id"]
         assert isinstance(job_id, str) and job_id
 
         st1 = client.call_tool("ocr_job_status", {"job_id": job_id})
         st2 = client.call_tool("ocr_job_status", {"job_id": job_id})
         st3 = client.call_tool("ocr_job_status", {"job_id": job_id})
-        assert st1.payload["status"] == "running"
-        assert st2.payload["status"] == "running"
-        assert st3.payload["status"] == "done"
+        assert st1.payload["running"] is True
+        assert st2.payload["running"] is True
         assert st3.payload["running"] is False
 
-        res = client.call_tool("ocr_job_result", {"job_id": job_id})
+        res = client.call_tool("ocr_job_result", {"job_id": job_id, "max_chars": 200})
         assert res.payload["job_id"] == job_id
-        assert res.payload["engine"] == "mineru"
-        assert res.payload["text"] == "# Async Result\n\nCompleted text."
+        assert Path(res.payload["output_file"]).read_text(encoding="utf-8") == (
+            "# Async Result\n\nCompleted text."
+        )
 
     logged_tools = [e["tool"] for e in read_call_log(log_path) if e["method"] == "tools/call"]
     assert logged_tools == [
@@ -200,31 +212,28 @@ def test_async_pdf_mode_done_failed_and_hang(tmp_path: Path) -> None:
     )
     with create_mcp_client(_make_config(cmd_failed)) as client:
         job_id = client.call_tool("ocr_submit", {"path": "big.pdf"}).payload["job_id"]
-        assert client.call_tool("ocr_job_status", {"job_id": job_id}).payload["status"] == "running"
+        assert client.call_tool("ocr_job_status", {"job_id": job_id}).payload["running"] is True
         st_fail = client.call_tool("ocr_job_status", {"job_id": job_id})
-        assert st_fail.payload["status"] == "failed"
         assert st_fail.payload["running"] is False
-        with pytest.raises(McpStdioError) as exc_info:
-            client.call_tool("ocr_job_result", {"job_id": job_id})
-        assert exc_info.value.code == "mcp_tool_error"
+        res_fail = client.call_tool("ocr_job_result", {"job_id": job_id, "max_chars": 200})
+        assert res_fail.payload["status"] == "no output yet"
+        assert "output_file" not in res_fail.payload
 
     cmd_hang = server_command(mode="async-pdf", running_polls=1, job_outcome="hang")
     with create_mcp_client(_make_config(cmd_hang)) as client:
         job_id = client.call_tool("ocr_submit", {"path": "big.pdf"}).payload["job_id"]
         for _ in range(4):
             st = client.call_tool("ocr_job_status", {"job_id": job_id})
-            assert st.payload["status"] == "running"
             assert st.payload["running"] is True
 
 
 def test_image_mode() -> None:
-    cmd = server_command(mode="image", text="Line A\nLine B", engine="paddle")
+    cmd = server_command(mode="image", text="Line A\n\nLine B", engine="paddle")
     with create_mcp_client(_make_config(cmd)) as client:
-        res = client.call_tool("ocr_image", {"path": "photo.png"})
+        res = client.call_tool("ocr_image", {"path": "photo.png", "lang": "en"})
         assert res.is_json is True
-        assert res.payload["markdown"] == "Line A\nLine B"
-        assert res.payload["texts"] == ["Line A", "Line B"]
-        assert res.payload["engine"] == "paddle"
+        assert res.payload["texts"] == ["Line A", "", "Line B"]
+        assert len(res.payload["scores"]) == 3
 
 
 def test_file_output_and_escape_output_modes(tmp_path: Path) -> None:
@@ -250,39 +259,40 @@ def test_file_output_and_escape_output_modes(tmp_path: Path) -> None:
         client.call_tool("ocr_job_status", {"job_id": job_id})
         client.call_tool("ocr_job_status", {"job_id": job_id})
         done_status = client.call_tool("ocr_job_status", {"job_id": job_id})
-        assert done_status.payload["status"] == "done"
-        async_file = Path(done_status.payload["output_file"])
-        assert async_file == async_out / "ocr.md"
-        assert async_file.read_text(encoding="utf-8") == "# Written Markdown\n\nBody."
+        assert done_status.payload["running"] is False
 
-        job_res = client.call_tool("ocr_job_result", {"job_id": job_id})
+        job_res = client.call_tool("ocr_job_result", {"job_id": job_id, "max_chars": 200})
         assert Path(job_res.payload["output_file"]) == async_out / "ocr.md"
+        assert Path(job_res.payload["output_file"]).read_text(encoding="utf-8") == (
+            "# Written Markdown\n\nBody."
+        )
 
     cmd_escape = server_command(mode="escape-output")
     with create_mcp_client(_make_config(cmd_escape)) as client:
         assert client.call_tool("ocr_pdf", {"path": "x.pdf"}).payload["output_file"] == "/etc/hosts"
         assert (
-            client.call_tool("pdf_text", {"path": "x.pdf"}).payload["output_file"] == "/etc/hosts"
+            client.call_tool("pdf_text", {"path": "x.pdf"}).payload["text_path"] == "/etc/hosts"
         )
         assert (
             client.call_tool("ocr_image", {"path": "x.png"}).payload["output_file"] == "/etc/hosts"
         )
 
 
-def test_sse_and_structured_content_modes() -> None:
+def test_sse_and_structured_content_modes(tmp_path: Path) -> None:
+    out_dir = tmp_path / "sse_out"
     cmd_sse = server_command(mode="text-pdf", sse=True, text="SSE payload text")
     with create_mcp_client(_make_config(cmd_sse)) as client:
-        res = client.call_tool("pdf_text", {"path": "doc.pdf"})
+        res = client.call_tool("pdf_text", {"path": "doc.pdf", "out_dir": str(out_dir)})
         assert res.is_json is True
         assert res.raw_text is not None
-        assert res.payload["text"] == "SSE payload text"
+        assert Path(res.payload["text_path"]).read_text(encoding="utf-8") == "SSE payload text"
 
     cmd_structured = server_command(mode="scanned-pdf", structured=True, text="Structured OCR")
     with create_mcp_client(_make_config(cmd_structured)) as client:
-        res = client.call_tool("ocr_pdf", {"path": "scan.pdf"})
+        res = client.call_tool("ocr_pdf", {"path": "scan.pdf", "out_dir": str(out_dir)})
         assert res.is_json is True
         assert res.raw_text is None
-        assert res.payload["text"] == "Structured OCR"
+        assert Path(res.payload["output_file"]).read_text(encoding="utf-8") == "Structured OCR"
         assert res.payload["engine"] == "paddle"
 
     cmd_both = server_command(mode="image", sse=True, structured=True, text="Both SSE + Structured")
@@ -290,7 +300,7 @@ def test_sse_and_structured_content_modes() -> None:
         res = client.call_tool("ocr_image", {"path": "img.png"})
         assert res.is_json is True
         assert res.raw_text is None
-        assert res.payload["markdown"] == "Both SSE + Structured"
+        assert res.payload["texts"] == ["Both SSE + Structured"]
 
 
 def test_error_and_rpc_error_modes_zero_leakage() -> None:
@@ -372,7 +382,7 @@ def test_scenario_file_overrides_and_cli_precedence(tmp_path: Path) -> None:
         info = client.call_tool("pdf_info", {"path": "doc.pdf"})
         assert info.raw_text is None
         assert info.payload["pages"] == 17
-        assert info.payload["has_text_layer"] is True
+        assert info.payload["words_per_page"] >= 50
 
         txt = client.call_tool("pdf_text", {"path": "doc.pdf"})
         assert txt.payload == {"text": "From scenario override", "custom": 42}

@@ -209,6 +209,17 @@ FAKE_SERVER_SCRIPT = textwrap.dedent(
                         },
                     }
                 )
+            elif tool == "rpc_error_custom":
+                if args.get("non_mapping"):
+                    err_body = f"raw {SECRET_MARKER} {BODY_MARKER}"
+                else:
+                    err_body = {
+                        "message": f"boom {SECRET_MARKER} {BODY_MARKER}",
+                        "data": {"secret": SECRET_MARKER, "body": BODY_MARKER},
+                    }
+                    if "code" in args:
+                        err_body["code"] = args["code"]
+                emit({"jsonrpc": "2.0", "id": ident, "error": err_body})
             elif tool == "tool_error_secret":
                 emit(
                     {
@@ -460,8 +471,22 @@ def test_extract_tool_payload_edge_cases() -> None:
     )
     for bad in bad_results:
         with pytest.raises(McpStdioError) as exc_info:
-            extract_tool_payload(bad)
+            extract_tool_payload(bad, tool="probe_tool")
         assert exc_info.value.code == "mcp_bad_result"
+        assert exc_info.value.tool == "probe_tool"
+        assert exc_info.value.rpc_code is None
+
+    with pytest.raises(McpStdioError) as err_info:
+        extract_tool_payload(
+            {"isError": True, "content": [{"type": "text", "text": "SECRET_TEXT"}]},
+            tool="probe_tool",
+        )
+    assert err_info.value.code == "mcp_tool_error"
+    assert err_info.value.tool == "probe_tool"
+    assert err_info.value.rpc_code is None
+    assert str(err_info.value) == "mcp_tool_error"
+    assert "SECRET_TEXT" not in str(err_info.value)
+    assert "SECRET_TEXT" not in repr(err_info.value)
 
 
 # -- Error handling & NO leakage -----------------------------------------------
@@ -476,28 +501,98 @@ def test_errors_never_leak_server_messages_secrets_or_stderr(tmp_path: Path) -> 
         with pytest.raises(McpStdioError) as rpc_exc:
             client.call_tool("rpc_error_secret")
         assert rpc_exc.value.code == "mcp_error"
+        assert rpc_exc.value.tool == "rpc_error_secret"
+        assert rpc_exc.value.rpc_code == -32000
         assert str(rpc_exc.value) == "mcp_error"
         assert secret not in str(rpc_exc.value)
         assert body not in str(rpc_exc.value)
+        assert secret not in repr(rpc_exc.value)
+        assert body not in repr(rpc_exc.value)
 
         with pytest.raises(McpStdioError) as tool_exc:
             client.call_tool("tool_error_secret")
         assert tool_exc.value.code == "mcp_tool_error"
+        assert tool_exc.value.tool == "tool_error_secret"
+        assert tool_exc.value.rpc_code is None
         assert str(tool_exc.value) == "mcp_tool_error"
         assert secret not in str(tool_exc.value)
         assert body not in str(tool_exc.value)
+        assert secret not in repr(tool_exc.value)
+        assert body not in repr(tool_exc.value)
 
         with pytest.raises(McpStdioError) as bad_exc:
             client.call_tool("bad_result")
         assert bad_exc.value.code == "mcp_bad_result"
+        assert bad_exc.value.tool == "bad_result"
+        assert bad_exc.value.rpc_code is None
         assert str(bad_exc.value) == "mcp_bad_result"
+
+
+def test_rpc_error_codes_and_non_int_codes_ignored(tmp_path: Path) -> None:
+    secret = "SYNTHETIC_SECRET_TOKEN_DO_NOT_LEAK"
+    body = "SYNTHETIC_DOC_BODY_DO_NOT_LEAK"
+
+    cfg, _ = _make_config(tmp_path)
+    with create_mcp_client(cfg) as client:
+        for expected_code in (-32602, -32001, 0):
+            with pytest.raises(McpStdioError) as exc_info:
+                client.call_tool("rpc_error_custom", {"code": expected_code})
+            err = exc_info.value
+            assert err.code == "mcp_error"
+            assert str(err) == "mcp_error"
+            assert err.tool == "rpc_error_custom"
+            assert err.rpc_code == expected_code
+            assert secret not in str(err)
+            assert body not in str(err)
+            assert secret not in repr(err)
+            assert body not in repr(err)
+
+        invalid_cases: tuple[dict[str, Any], ...] = (
+            {"code": "bad"},
+            {"code": True},
+            {"code": False},
+            {"code": 1.5},
+            {},
+            {"non_mapping": True},
+        )
+        for arguments in invalid_cases:
+            with pytest.raises(McpStdioError) as exc_info:
+                client.call_tool("rpc_error_custom", arguments)
+            err = exc_info.value
+            assert err.code == "mcp_error"
+            assert str(err) == "mcp_error"
+            assert err.tool == "rpc_error_custom"
+            assert err.rpc_code is None
+            assert secret not in str(err)
+            assert body not in str(err)
+            assert secret not in repr(err)
+            assert body not in repr(err)
 
 
 def test_error_class_enforces_closed_vocabulary() -> None:
     for code in ERROR_CODES:
         err = McpStdioError(code)
         assert err.code == code
+        assert err.tool is None
+        assert err.rpc_code is None
         assert str(err) == code
+
+    rich = McpStdioError("mcp_error", tool="ocr_pdf", rpc_code=-32602)
+    assert rich.code == "mcp_error"
+    assert rich.tool == "ocr_pdf"
+    assert rich.rpc_code == -32602
+    assert str(rich) == "mcp_error"
+
+    sanitized = McpStdioError(
+        "mcp_error",
+        tool="",
+        rpc_code=True,
+    )
+    assert sanitized.tool is None
+    assert sanitized.rpc_code is None
+    assert McpStdioError("mcp_error", rpc_code=False).rpc_code is None
+    assert McpStdioError("mcp_error", rpc_code="bad").rpc_code is None  # type: ignore[arg-type]
+
     with pytest.raises(ValueError) as exc_info:
         McpStdioError("raw server error with SECRET_123")
     assert "SECRET_123" not in str(exc_info.value)
@@ -509,12 +604,16 @@ def test_server_early_exit_and_oversized_frame(tmp_path: Path) -> None:
         with pytest.raises(McpStdioError) as exc_info:
             client.call_tool("exit_early")
         assert exc_info.value.code == "mcp_closed"
+        assert exc_info.value.tool == "exit_early"
+        assert exc_info.value.rpc_code is None
 
     cfg2, _ = _make_config(tmp_path)
     with create_mcp_client(cfg2) as client:
         with pytest.raises(McpStdioError) as exc_info:
             client.call_tool("oversized", {"bytes": MAX_LINE_BYTES + 128})
         assert exc_info.value.code == "mcp_message_too_large"
+        assert exc_info.value.tool == "oversized"
+        assert exc_info.value.rpc_code is None
 
 
 # -- Timeouts, anti-flood, and process-group cleanup ---------------------------
@@ -526,6 +625,8 @@ def test_request_timeout(tmp_path: Path) -> None:
         with pytest.raises(McpStdioError) as exc_info:
             client.call_tool("sleep", {"seconds": 5.0}, timeout=0.15)
         assert exc_info.value.code == "mcp_timeout"
+        assert exc_info.value.tool == "sleep"
+        assert exc_info.value.rpc_code is None
 
 
 def test_total_timeout_watchdog(tmp_path: Path) -> None:
@@ -534,6 +635,27 @@ def test_total_timeout_watchdog(tmp_path: Path) -> None:
         with pytest.raises(McpStdioError) as exc_info:
             client.call_tool("sleep", {"seconds": 5.0})
         assert exc_info.value.code == "mcp_timeout"
+        assert exc_info.value.tool == "sleep"
+        assert exc_info.value.rpc_code is None
+
+
+def test_total_timeout_none_allows_sequential_calls_beyond_default_timeout(
+    tmp_path: Path,
+) -> None:
+    cfg, _ = _make_config(tmp_path, total_timeout=None, default_timeout=0.4)
+    with create_mcp_client(cfg) as client:
+        start = time.monotonic()
+        for _ in range(3):
+            res = client.call_tool("sleep", {"seconds": 0.18})
+            assert res.payload == "woke"
+        elapsed = time.monotonic() - start
+        assert elapsed > 0.4
+
+        with pytest.raises(McpStdioError) as exc_info:
+            client.call_tool("sleep", {"seconds": 2.0}, timeout=0.12)
+        assert exc_info.value.code == "mcp_timeout"
+        assert exc_info.value.tool == "sleep"
+        assert exc_info.value.rpc_code is None
 
 
 def test_process_group_cleanup_kills_sigterm_immune_grandchild(tmp_path: Path) -> None:
@@ -571,6 +693,8 @@ def test_anti_flood_rejects_excess_server_requests(tmp_path: Path) -> None:
         with pytest.raises(McpStdioError) as exc_info:
             client.call_tool("flood", {"count": MAX_SERVER_REQUESTS + 1})
         assert exc_info.value.code == "mcp_flood"
+        assert exc_info.value.tool == "flood"
+        assert exc_info.value.rpc_code is None
 
 
 # -- Environment scrubbing -----------------------------------------------------

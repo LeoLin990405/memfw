@@ -430,7 +430,7 @@ class FakeOcrServer:
         self, req_id: Any, tool_name: str, arguments: Mapping[str, Any]
     ) -> dict[str, Any]:
         if tool_name == "pdf_info":
-            return self._wrap_payload(req_id, self._tool_pdf_info())
+            return self._wrap_payload(req_id, self._tool_pdf_info(arguments))
         if tool_name == "pdf_text":
             return self._tool_pdf_text(req_id, arguments)
         if tool_name == "ocr_pdf":
@@ -445,14 +445,17 @@ class FakeOcrServer:
             return self._tool_ocr_job_result(req_id, arguments)
         return self._tool_error_result(req_id, f"unknown tool: {tool_name}")
 
-    def _tool_pdf_info(self) -> dict[str, Any]:
+    def _tool_pdf_info(self, arguments: Mapping[str, Any]) -> dict[str, Any]:
         pages = self._config.effective_pages
         has_text = self._config.effective_has_text_layer
+        wpp = 100.0 if has_text else 0.0
         return {
+            "path": str(arguments.get("path") or ""),
             "pages": pages,
-            "has_text_layer": has_text,
-            "text_layer_words": pages * 100 if has_text else 0,
-            "chars_per_page": 500 if has_text else 0,
+            "text_layer_words": int(pages * wpp),
+            "words_per_page": wpp,
+            "recommendation": "pdf_text" if has_text else "ocr_pdf",
+            "preview": "FAKE_PREVIEW_NOT_BODY",
         }
 
     def _write_output_file(self, out_dir: Any, filename: str, content: str) -> Path | None:
@@ -465,75 +468,83 @@ class FakeOcrServer:
         return out_file
 
     def _tool_pdf_text(self, req_id: Any, arguments: Mapping[str, Any]) -> dict[str, Any]:
-        pages = self._config.effective_pages
         text = self._config.resolved_text()
         if self._config.mode == "escape-output":
             return self._wrap_payload(
                 req_id,
-                {"text_path": _ESCAPE_OUTPUT_PATH, "output_file": _ESCAPE_OUTPUT_PATH},
+                {"text_path": _ESCAPE_OUTPUT_PATH, "words": 0, "preview": ""},
             )
-        if self._config.mode == "file-output":
-            out_file = self._write_output_file(arguments.get("out_dir"), "text.txt", text)
-            if out_file is None:
-                return self._tool_error_result(req_id, "missing out_dir")
-            return self._wrap_payload(req_id, {"text_path": str(out_file), "pages": pages})
-        return self._wrap_payload(req_id, {"text": text, "markdown": text, "pages": pages})
+        out_dir = arguments.get("out_dir") or os.environ.get("TMPDIR") or "/tmp"
+        out_file = self._write_output_file(out_dir, "text.txt", text)
+        if out_file is None:
+            return self._tool_error_result(req_id, "missing out_dir")
+        return self._wrap_payload(
+            req_id,
+            {
+                "text_path": str(out_file),
+                "words": len(text.split()),
+                "preview": "FAKE_PREVIEW_NOT_BODY",
+            },
+        )
 
     def _tool_ocr_pdf(self, req_id: Any, arguments: Mapping[str, Any]) -> dict[str, Any]:
-        pages = self._config.effective_pages
         text = self._config.resolved_text()
         engine = self._resolve_engine(arguments)
         if self._config.mode == "escape-output":
             return self._wrap_payload(
                 req_id,
-                {"output_file": _ESCAPE_OUTPUT_PATH, "engine": engine},
+                {
+                    "engine": engine,
+                    "output_dir": "/etc",
+                    "output_file": _ESCAPE_OUTPUT_PATH,
+                    "elapsed_sec": 0.01,
+                    "preview": "",
+                },
             )
-        if self._config.mode == "file-output":
-            out_file = self._write_output_file(arguments.get("out_dir"), "ocr.md", text)
-            if out_file is None:
-                return self._tool_error_result(req_id, "missing out_dir")
-            return self._wrap_payload(
-                req_id,
-                {"output_file": str(out_file), "engine": engine, "pages": pages},
-            )
+        out_dir = arguments.get("out_dir") or os.environ.get("TMPDIR") or "/tmp"
+        out_file = self._write_output_file(out_dir, "ocr.md", text)
+        if out_file is None:
+            return self._tool_error_result(req_id, "missing out_dir")
         return self._wrap_payload(
             req_id,
-            {"text": text, "markdown": text, "engine": engine, "pages": pages},
+            {
+                "engine": engine,
+                "output_dir": str(out_file.parent),
+                "output_file": str(out_file),
+                "elapsed_sec": 0.01,
+                "preview": "FAKE_PREVIEW_NOT_BODY",
+            },
         )
 
     def _tool_ocr_image(self, req_id: Any, arguments: Mapping[str, Any]) -> dict[str, Any]:
+        del arguments
         text = self._config.resolved_text()
-        engine = self._resolve_engine(arguments)
         if self._config.mode == "escape-output":
             return self._wrap_payload(
                 req_id,
-                {"output_file": _ESCAPE_OUTPUT_PATH, "engine": engine},
+                {"output_file": _ESCAPE_OUTPUT_PATH},
             )
-        if self._config.mode == "file-output":
-            out_dir = arguments.get("out_dir") or os.environ.get("TMPDIR")
-            out_file = self._write_output_file(out_dir, "ocr.md", text)
-            if out_file is None:
-                return self._tool_error_result(req_id, "missing out_dir")
-            return self._wrap_payload(
-                req_id,
-                {"output_file": str(out_file), "engine": engine},
-            )
-        lines = [line for line in text.splitlines() if line.strip()]
+        lines = text.split("\n")
         return self._wrap_payload(
             req_id,
-            {"text": text, "markdown": text, "texts": lines, "engine": engine},
+            {"texts": lines, "scores": [0.99] * len(lines)},
         )
 
     def _tool_ocr_submit(self, arguments: Mapping[str, Any]) -> dict[str, Any]:
         self._job_counter += 1
         job_id = f"fake-job-{self._job_counter}"
+        out_dir = arguments.get("out_dir")
         self._jobs[job_id] = {
             "polls": 0,
-            "out_dir": arguments.get("out_dir"),
+            "out_dir": out_dir,
             "engine": self._resolve_engine(arguments),
             "output_file": None,
         }
-        return {"job_id": job_id, "status": "queued"}
+        return {
+            "job_id": job_id,
+            "pid": os.getpid(),
+            "out_dir": str(out_dir or ""),
+        }
 
     def _tool_ocr_job_status(self, arguments: Mapping[str, Any]) -> dict[str, Any]:
         job_id = str(arguments.get("job_id") or "fake-job-1")
@@ -552,76 +563,74 @@ class FakeOcrServer:
         if self._config.job_outcome == "hang" or polls <= self._config.running_polls:
             return {
                 "job_id": job_id,
-                "status": "running",
                 "running": True,
-                "poll": polls,
             }
 
         if self._config.job_outcome == "failed":
             return {
                 "job_id": job_id,
-                "status": "failed",
                 "running": False,
-                "error": self._config.error_text,
             }
 
-        result: dict[str, Any] = {
-            "job_id": job_id,
-            "status": "done",
-            "running": False,
-            "engine": state["engine"],
-        }
-        if self._config.mode == "escape-output":
-            result["output_file"] = _ESCAPE_OUTPUT_PATH
-        elif self._config.mode == "file-output" and state.get("out_dir"):
+        if self._config.mode != "escape-output" and state.get("out_dir"):
             out_file = self._write_output_file(
                 state["out_dir"], "ocr.md", self._config.resolved_text()
             )
             if out_file is not None:
                 state["output_file"] = str(out_file)
-                result["output_file"] = str(out_file)
-        return result
+        return {
+            "job_id": job_id,
+            "running": False,
+        }
 
     def _tool_ocr_job_result(self, req_id: Any, arguments: Mapping[str, Any]) -> dict[str, Any]:
         job_id = str(arguments.get("job_id") or "fake-job-1")
         state = self._jobs.get(job_id) or {}
-        engine = str(state.get("engine") or self._config.engine)
-        pages = self._config.effective_pages
         text = self._config.resolved_text()
+        out_dir = (
+            arguments.get("out_dir")
+            or state.get("out_dir")
+            or os.environ.get("TMPDIR")
+            or "/tmp"
+        )
 
         if self._config.job_outcome == "failed":
-            return self._tool_error_result(req_id, self._config.error_text)
+            return self._wrap_payload(
+                req_id,
+                {
+                    "job_id": job_id,
+                    "status": "no output yet",
+                    "out_dir": str(out_dir),
+                },
+            )
 
         if self._config.mode == "escape-output":
             return self._wrap_payload(
                 req_id,
-                {"job_id": job_id, "output_file": _ESCAPE_OUTPUT_PATH, "engine": engine},
+                {
+                    "job_id": job_id,
+                    "output_file": _ESCAPE_OUTPUT_PATH,
+                    "chars": 0,
+                    "preview": "",
+                },
             )
 
-        if self._config.mode == "file-output":
-            out_dir = arguments.get("out_dir") or state.get("out_dir")
-            existing = state.get("output_file")
-            if isinstance(existing, str) and existing:
-                return self._wrap_payload(
-                    req_id,
-                    {"job_id": job_id, "output_file": existing, "engine": engine, "pages": pages},
-                )
-            out_file = self._write_output_file(out_dir, "ocr.md", text)
-            if out_file is None:
+        existing = state.get("output_file")
+        if isinstance(existing, str) and existing:
+            out_path = Path(existing)
+        else:
+            written = self._write_output_file(out_dir, "ocr.md", text)
+            if written is None:
                 return self._tool_error_result(req_id, "missing out_dir")
-            return self._wrap_payload(
-                req_id,
-                {"job_id": job_id, "output_file": str(out_file), "engine": engine, "pages": pages},
-            )
+            out_path = written
 
         return self._wrap_payload(
             req_id,
             {
                 "job_id": job_id,
-                "text": text,
-                "markdown": text,
-                "engine": engine,
-                "pages": pages,
+                "output_file": str(out_path),
+                "chars": len(text),
+                "preview": "FAKE_PREVIEW_NOT_BODY",
             },
         )
 

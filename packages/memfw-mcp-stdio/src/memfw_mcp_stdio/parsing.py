@@ -101,7 +101,7 @@ def _try_parse_sse_json(text: str) -> dict[str, Any] | list[Any] | None:
     return None
 
 
-def extract_tool_payload(result: Any) -> ToolResult:
+def extract_tool_payload(result: Any, *, tool: str | None = None) -> ToolResult:
     """Extract a :class:`ToolResult` from a raw MCP ``tools/call`` result object.
 
     Raises:
@@ -112,9 +112,9 @@ def extract_tool_payload(result: Any) -> ToolResult:
     """
 
     if not isinstance(result, Mapping):
-        raise McpStdioError("mcp_bad_result")
+        raise McpStdioError("mcp_bad_result", tool=tool)
     if result.get("isError") is True:
-        raise McpStdioError("mcp_tool_error")
+        raise McpStdioError("mcp_tool_error", tool=tool)
 
     structured = result.get("structuredContent")
     if isinstance(structured, Mapping):
@@ -138,7 +138,7 @@ def extract_tool_payload(result: Any) -> ToolResult:
                 text_items.append(item["text"])
 
     if not text_items:
-        raise McpStdioError("mcp_bad_result")
+        raise McpStdioError("mcp_bad_result", tool=tool)
 
     if len(text_items) == 1:
         first_text = text_items[0]
