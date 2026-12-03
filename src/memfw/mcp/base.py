@@ -43,9 +43,15 @@ class GatewayBase:
             resolve_fleet_compat,
             validate_compat_app_name,
         )
+        from memfw.runtime.notes_gateway_loader import (
+            NotesGatewayState,
+            load_notes_gateway_from_vault,
+        )
 
         self._fleet_compat = resolve_fleet_compat(fleet_compat, self.root)
         self._notes_gateway = notes_gateway
+        self._notes_gateway_state: NotesGatewayState | None = None
+        self._notes_gateway_owned = False
         self._locked_caller_app = ""
         self._initialize_seen = False
         self._operator_init_rejected = False
@@ -56,6 +62,15 @@ class GatewayBase:
             )
             parsed_compat = parse_compat_clearance(raw_clearance)
             effective_clearance = REMOTE_CLEARANCE if parsed_compat is None else parsed_compat
+            if notes_gateway is None:
+                gw_state = load_notes_gateway_from_vault(
+                    self.root,
+                    active_clearance=effective_clearance,
+                )
+                self._notes_gateway_state = gw_state
+                if gw_state.status == "ready":
+                    self._notes_gateway = gw_state.gateway
+                    self._notes_gateway_owned = True
         settings = resolve_settings(
             embedder=embedder,
             tenant=tenant,
@@ -85,6 +100,20 @@ class GatewayBase:
         self.dream_clock: Callable[[], datetime] = lambda: datetime.now(UTC)
         self._last_staged: float | None = None
         self.history_refresh_seconds = history_refresh_seconds()
+
+    def close_notes_gateway(self) -> None:
+        """Close the notes gateway constructed from ``vault.yaml``, if any."""
+
+        if not getattr(self, "_notes_gateway_owned", False):
+            return
+        gw = getattr(self, "_notes_gateway", None)
+        self._notes_gateway_owned = False
+        close_fn = getattr(gw, "close", None)
+        if callable(close_fn):
+            try:
+                close_fn()
+            except Exception:  # noqa: BLE001
+                pass
 
     def _effective_caller_app(self) -> str:
         """Return effective caller app, honoring compat-locked ``clientInfo.name``."""

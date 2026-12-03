@@ -10,6 +10,7 @@ path-traversal and symlink guards, no-existence-oracle ``not found`` errors,
 
 from __future__ import annotations
 
+import functools
 import hashlib
 import json
 import math
@@ -78,6 +79,11 @@ from memfw.recall.policy import (
 from memfw.related import RelatedIndex
 from memfw.retrieval import health
 from memfw.runtime.memories import vault_status
+from memfw.runtime.notes_gateway_loader import (
+    DEFAULT_NOTES_GATEWAY_TIMEOUT_SECONDS,
+    BoundedGatewayRunner,
+    NotesGatewayState,
+)
 from memfw.runtime.recall_adapters import RecallAdapterError
 from memfw.runtime.usage import env_switch
 from memfw.searchable import CHANGE_EVENT_KIND, PROGRESS_INTENT, is_change_event
@@ -1680,6 +1686,7 @@ class FleetCompatEngine:
         self._operator_init_rejected: bool = bool(
             getattr(gateway, "_operator_init_rejected", False)
         )
+        self._notes_gateway_runner = BoundedGatewayRunner()
 
     def _sync_gateway_state(self) -> None:
         for attr, val in (
@@ -1727,6 +1734,24 @@ class FleetCompatEngine:
     @property
     def _notes_gateway(self) -> Any:
         return getattr(self.gateway, "_notes_gateway", None)
+
+    @property
+    def _notes_gateway_state(self) -> NotesGatewayState | None:
+        raw = getattr(self.gateway, "_notes_gateway_state", None)
+        return raw if isinstance(raw, NotesGatewayState) else None
+
+    def _notes_gateway_timeout(self) -> float:
+        state = self._notes_gateway_state
+        if state is not None:
+            return state.timeout_seconds
+        return DEFAULT_NOTES_GATEWAY_TIMEOUT_SECONDS
+
+    def _notes_gateway_clearance(self) -> frozenset[str]:
+        active = self._active_clearance()
+        state = self._notes_gateway_state
+        if state is not None and state.status == "ready":
+            return active & state.clearance
+        return active
 
     def _repo(self) -> Repository:
         repo_fn = getattr(self.gateway, "_repo", None)
@@ -3175,6 +3200,9 @@ class FleetCompatEngine:
         return notes_root, index, wiring.notes.legacy_privacy, None
 
     def _qmd_legacy_privacy(self) -> str:
+        state = self._notes_gateway_state
+        if state is not None and state.status == "ready":
+            return state.legacy_privacy
         injected = self._notes_gateway
         raw_legacy = getattr(injected, "legacy_privacy_default", None) or getattr(
             injected, "legacy_privacy", None
@@ -3190,23 +3218,165 @@ class FleetCompatEngine:
             pass
         return LEGACY_PRIVACY_FALLBACK
 
-    def _run_qmd_notes(
-        self, query: str, limit: int, args: dict[str, Any]
-    ) -> dict[str, Any] | None:
-        """Query an injected QMD gateway if one is configured; else ``None``."""
+    @staticmethod
+    def _gateway_hit_privacy_level(
+        item: Mapping[str, Any], legacy_privacy: str
+    ) -> str:
+        level = _compat_privacy_level(
+            item.get("privacy"),
+            item.get("tags") or (),
+            present=("privacy" in item),
+            legacy=legacy_privacy,
+            sensitivity=item.get(SENSITIVITY_KEY),
+        )
+        if "privacy_class" in item:
+            cls_level = _compat_privacy_level(
+                item.get("privacy_class"),
+                (),
+                present=True,
+                legacy=legacy_privacy,
+            )
+            if cls_level not in PRIVACY_LEVELS or level not in PRIVACY_LEVELS:
+                return "unknown"
+            return str(strictest([level, cls_level]))
+        return level
 
-        injected = self._notes_gateway
-        if injected is None or _is_local_notes_gateway(injected):
-            return None
+    def _normalize_gateway_hit(
+        self,
+        item: Any,
+        *,
+        source_name: str,
+        clearance: frozenset[str],
+        legacy_privacy: str,
+    ) -> tuple[dict[str, Any] | None, str | None]:
+        if not isinstance(item, Mapping):
+            return None, None
+        cleaned_path = _clean_safe_note_rel(item.get("path"))
+        if cleaned_path is None:
+            return None, None
+        item_level = self._gateway_hit_privacy_level(item, legacy_privacy)
+        if item_level not in PRIVACY_LEVELS or not admits(clearance, item_level):
+            return None, cleaned_path
+        raw_score = item.get("score")
+        if (
+            isinstance(raw_score, (int, float))
+            and not isinstance(raw_score, bool)
+            and math.isfinite(float(raw_score))
+        ):
+            score_val = float(raw_score)
+        else:
+            score_val = 0.0
+        raw_title = item.get("title")
+        title_val = raw_title if isinstance(raw_title, str) else ""
+        raw_snippet = item.get("snippet")
+        snippet_val = raw_snippet if isinstance(raw_snippet, str) else ""
+        normalized = {
+            **dict(item),
+            "source": source_name,
+            "path": cleaned_path,
+            "title": title_val,
+            "score": score_val,
+            "snippet": snippet_val,
+        }
+        return normalized, None
+
+    def _invoke_gateway_search(
+        self, injected: Any, query: str, limit: int, args: dict[str, Any]
+    ) -> dict[str, Any] | None:
         if hasattr(injected, "call"):
             raw = injected.call("notes_search", {**args, "query": query, "limit": limit})
             if isinstance(raw, Mapping):
                 return dict(raw)
-        if hasattr(injected, "search"):
-            raw = injected.search(query, limit=limit)
+        search_fn = getattr(injected, "search", None)
+        if callable(search_fn):
+            raw = search_fn(query, limit)
+            if isinstance(raw, (list, tuple)):
+                return {"ok": True, "results": list(raw)}
             if isinstance(raw, Mapping):
                 return dict(raw)
+            raise TypeError("invalid notes gateway search result")
         return None
+
+    def _run_qmd_notes(
+        self, query: str, limit: int, args: dict[str, Any]
+    ) -> dict[str, Any] | None:
+        """Query a configured or injected QMD gateway bounded by timeout; else ``None``."""
+
+        injected = self._notes_gateway
+        if injected is None or _is_local_notes_gateway(injected):
+            return None
+        status, value = self._notes_gateway_runner.run(
+            lambda: self._invoke_gateway_search(injected, query, limit, args),
+            self._notes_gateway_timeout(),
+        )
+        if status == "ok":
+            return value if isinstance(value, dict) else None
+        if status == "timeout":
+            raise TimeoutError("notes gateway timed out")
+        if status == "busy":
+            raise RuntimeError("notes gateway busy")
+        if isinstance(value, Exception):
+            raise value
+        raise RuntimeError("notes gateway failed")
+
+    def _extract_gateway_note_body(
+        self,
+        raw_text: str,
+        *,
+        hit: Mapping[str, Any],
+        clearance: frozenset[str],
+        legacy_privacy: str,
+    ) -> str:
+        raw_bytes = raw_text.encode("utf-8")
+        if len(raw_bytes) > _MAX_NOTE_EXPLORE_BYTES:
+            raise ValueError("file exceeds maximum size")
+        hit_level = self._gateway_hit_privacy_level(hit, legacy_privacy)
+        if hit_level not in PRIVACY_LEVELS or not admits(clearance, hit_level):
+            raise FileNotFoundError("not found")
+
+        normalized = raw_text.replace("\r\n", "\n")
+        lines = normalized.split("\n")
+        if not lines or lines[0].strip() != "---":
+            return raw_text
+
+        scan_limit = min(len(lines), _MAX_FM_LINES + 2)
+        closing_idx: int | None = None
+        for idx in range(1, scan_limit):
+            if lines[idx].strip() == "---":
+                closing_idx = idx
+                break
+        if closing_idx is None:
+            raise FileNotFoundError("not found")
+        fm_lines = lines[1:closing_idx]
+        if len(fm_lines) > _MAX_FM_LINES:
+            raise FileNotFoundError("not found")
+        fm_text = "\n".join(fm_lines)
+        if "{" in fm_text:
+            raise FileNotFoundError("not found")
+        try:
+            parsed = yaml.load(fm_text, Loader=_UniqueSafeLoader) if fm_text.strip() else {}
+        except (yaml.YAMLError, RecursionError, ValueError) as exc:
+            raise FileNotFoundError("not found") from exc
+        if parsed is None:
+            parsed = {}
+        if not isinstance(parsed, Mapping):
+            raise FileNotFoundError("not found")
+
+        if any(k in parsed for k in ("privacy", "privacy_class", SENSITIVITY_KEY)):
+            fm_level = self._gateway_hit_privacy_level(parsed, legacy_privacy)
+            if fm_level not in PRIVACY_LEVELS or not admits(clearance, fm_level):
+                raise FileNotFoundError("not found")
+        if "tags" in parsed:
+            tag_level = _compat_privacy_level(
+                "public",
+                parsed.get("tags") or (),
+                present=True,
+                legacy=legacy_privacy,
+            )
+            if tag_level not in PRIVACY_LEVELS or not admits(clearance, tag_level):
+                raise FileNotFoundError("not found")
+
+        return "\n".join(lines[closing_idx + 1 :])
 
     def _compat_notes_search(
         self,
@@ -3281,8 +3451,37 @@ class FleetCompatEngine:
             return route_err
 
         if target == "qmd":
+            gw_state = self._notes_gateway_state
+            if gw_state is not None and gw_state.status == "config_error":
+                return {
+                    "ok": False,
+                    "reason_code": "config_error",
+                    "error": "notes gateway configuration is invalid",
+                    health.HEALTH_KEY: health.derive(
+                        result_count=0,
+                        reasons=["source_error:qmd"],
+                        score_kind="none",
+                        failed=True,
+                    ),
+                }
             try:
                 qmd_raw = self._run_qmd_notes(query, limit, args)
+            except TimeoutError:
+                return {
+                    "query": query,
+                    "ok": False,
+                    "sources": ["qmd"],
+                    "results": [],
+                    "errors": ["notes gateway timed out"],
+                    "error": "notes gateway timed out",
+                    "source_count": 0,
+                    health.HEALTH_KEY: health.derive(
+                        result_count=0,
+                        reasons=["source_timeout:qmd"],
+                        score_kind="none",
+                        failed=True,
+                    ),
+                }
             except Exception as exc:
                 err_text = _sanitize_err(str(exc), self._root, exc=exc)
                 return {
@@ -3350,27 +3549,22 @@ class FleetCompatEngine:
                     fail_payload["reason_code"] = qmd_raw["reason_code"]
                 return fail_payload
 
-            clearance = self._active_clearance()
+            clearance = self._notes_gateway_clearance()
             legacy_privacy = self._qmd_legacy_privacy()
             filtered_hits: list[dict[str, Any]] = []
             withheld_qmd_paths: set[str] = set()
             for item in list(qmd_raw.get("results") or []):
-                if not isinstance(item, Mapping):
-                    continue
-                cleaned_path = _clean_safe_note_rel(item.get("path"))
-                if cleaned_path is None:
-                    continue
-                item_level = _compat_privacy_level(
-                    item.get("privacy"),
-                    item.get("tags") or (),
-                    present=("privacy" in item),
-                    legacy=legacy_privacy,
-                    sensitivity=item.get("sensitivity"),
+                normalized_hit, withheld_path = self._normalize_gateway_hit(
+                    item,
+                    source_name="qmd",
+                    clearance=clearance,
+                    legacy_privacy=legacy_privacy,
                 )
-                if item_level not in PRIVACY_LEVELS or not admits(clearance, item_level):
-                    withheld_qmd_paths.add(cleaned_path)
+                if withheld_path is not None:
+                    withheld_qmd_paths.add(withheld_path)
                     continue
-                filtered_hits.append({**dict(item), "source": "qmd", "path": cleaned_path})
+                if normalized_hit is not None:
+                    filtered_hits.append(normalized_hit)
 
             qmd_degraded = bool(qmd_raw.get("degraded")) or bool(sanitized_qmd_errors)
             qmd_reasons: set[str] = set()
@@ -3589,12 +3783,30 @@ class FleetCompatEngine:
         if search_payload.get("ok") is False:
             return search_payload
 
+        injected_gw = self._notes_gateway
+        gw_read_fn = (
+            getattr(injected_gw, "read", None)
+            if (
+                search_payload.get("sources") == ["qmd"]
+                and injected_gw is not None
+                and not _is_local_notes_gateway(injected_gw)
+            )
+            else None
+        )
+        use_gateway_read = callable(gw_read_fn)
+
         repository = self._repo()
-        backend = self._notes_backend(repository)
+        backend = None if use_gateway_read else self._notes_backend(repository)
         notes_root = backend[0] if backend is not None else self._root
-        legacy_privacy = backend[2] if backend is not None else LEGACY_PRIVACY_FALLBACK
+        legacy_privacy = (
+            self._qmd_legacy_privacy()
+            if use_gateway_read
+            else (backend[2] if backend is not None else LEGACY_PRIVACY_FALLBACK)
+        )
         related_idx: RelatedIndex | None = backend[3] if backend is not None else None
-        clearance = self._active_clearance()
+        clearance = (
+            self._notes_gateway_clearance() if use_gateway_read else self._active_clearance()
+        )
 
         resolved_root: Path | None = (
             notes_root.expanduser().resolve() if backend is not None else None
@@ -3611,59 +3823,89 @@ class FleetCompatEngine:
         explored: list[dict[str, Any]] = []
         errors: list[str] = list(search_payload.get("errors") or [])
         had_read_error = False
+        gw_timeout = self._notes_gateway_timeout()
 
         for hit in list(search_payload.get("results") or []):
             item = dict(hit)
             raw_rel = str(item.get("path") or "")
             try:
-                if backend is None or resolved_root is None:
-                    raise FileNotFoundError("not found")
                 cleaned = _clean_safe_note_rel(raw_rel)
                 if cleaned is None:
                     raise FileNotFoundError("not found")
-                rel = cleaned
-                disk = exact_disk_file(resolved_root, rel)
-                if disk is None:
-                    resolution = get_path_map().resolve(cleaned)
-                    if (
-                        resolution.status not in {"exact", "handelized"}
-                        or resolution.resolved is None
-                    ):
+                if use_gateway_read:
+                    assert callable(gw_read_fn)
+                    r_status, r_val = self._notes_gateway_runner.run(
+                        functools.partial(gw_read_fn, cleaned),
+                        gw_timeout,
+                    )
+                    if r_status == "timeout":
+                        raise TimeoutError("notes gateway read timed out")
+                    if r_status == "busy":
+                        raise RuntimeError("notes gateway busy")
+                    if r_status == "error":
+                        if isinstance(r_val, Exception):
+                            raise r_val
+                        raise RuntimeError("notes gateway read failed")
+                    if not isinstance(r_val, str):
+                        raise ValueError("invalid note content")
+                    body = self._extract_gateway_note_body(
+                        r_val,
+                        hit=hit,
+                        clearance=clearance,
+                        legacy_privacy=legacy_privacy,
+                    )
+                    parsed = _parse_markdown_explore(body)
+                    item["path"] = cleaned
+                    item["headings"] = parsed["headings"]
+                    item["sections"] = parsed["sections"]
+                    item["links"] = parsed["links"]
+                    item["content_chars"] = parsed["content_chars"]
+                else:
+                    if backend is None or resolved_root is None:
                         raise FileNotFoundError("not found")
-                    rel = resolution.resolved
+                    rel = cleaned
                     disk = exact_disk_file(resolved_root, rel)
-                if disk is None or not note_file_inside_root(disk, resolved_root):
-                    raise FileNotFoundError("not found")
+                    if disk is None:
+                        resolution = get_path_map().resolve(cleaned)
+                        if (
+                            resolution.status not in {"exact", "handelized"}
+                            or resolution.resolved is None
+                        ):
+                            raise FileNotFoundError("not found")
+                        rel = resolution.resolved
+                        disk = exact_disk_file(resolved_root, rel)
+                    if disk is None or not note_file_inside_root(disk, resolved_root):
+                        raise FileNotFoundError("not found")
 
-                _fm, body = self._explore_read_note(
-                    disk, clearance, legacy_privacy, root=resolved_root
-                )
-                parsed = _parse_markdown_explore(body)
-                item["path"] = rel
-                item["headings"] = parsed["headings"]
-                item["sections"] = parsed["sections"]
-                item["links"] = parsed["links"]
-                item["content_chars"] = parsed["content_chars"]
-                if related_idx is not None:
-                    neighbors: list[dict[str, Any]] = []
-                    for n in related_idx.related("notes", rel, limit=10):
-                        if not isinstance(n, Mapping) or n.get("source") not in (
-                            "notes",
-                            "notes_sections",
-                        ):
-                            continue
-                        n_path = n.get("path") or (
-                            n.get("id") if n.get("source") == "notes" else None
-                        )
-                        if n_path and _compat_note_admitted(
-                            resolved_root,
-                            str(n_path),
-                            clearance,
-                            legacy_privacy,
-                            get_path_map=get_path_map,
-                        ):
-                            neighbors.append(dict(n))
-                    item["graph"] = neighbors
+                    _fm, body = self._explore_read_note(
+                        disk, clearance, legacy_privacy, root=resolved_root
+                    )
+                    parsed = _parse_markdown_explore(body)
+                    item["path"] = rel
+                    item["headings"] = parsed["headings"]
+                    item["sections"] = parsed["sections"]
+                    item["links"] = parsed["links"]
+                    item["content_chars"] = parsed["content_chars"]
+                    if related_idx is not None:
+                        neighbors: list[dict[str, Any]] = []
+                        for n in related_idx.related("notes", rel, limit=10):
+                            if not isinstance(n, Mapping) or n.get("source") not in (
+                                "notes",
+                                "notes_sections",
+                            ):
+                                continue
+                            n_path = n.get("path") or (
+                                n.get("id") if n.get("source") == "notes" else None
+                            )
+                            if n_path and _compat_note_admitted(
+                                resolved_root,
+                                str(n_path),
+                                clearance,
+                                legacy_privacy,
+                                get_path_map=get_path_map,
+                            ):
+                                neighbors.append(dict(n))
+                        item["graph"] = neighbors
             except Exception as exc:
                 had_read_error = True
                 safe_msg = (

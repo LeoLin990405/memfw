@@ -35,7 +35,7 @@ from __future__ import annotations
 import importlib
 import math
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Final
@@ -133,6 +133,22 @@ def parse_entries(config: Mapping[str, Any]) -> tuple[AdapterEntry, ...]:
     return tuple(entries)
 
 
+def import_factory(spec: str) -> Callable[..., Any]:
+    """Validate and import an operator-configured ``module:callable`` factory."""
+
+    if not isinstance(spec, str) or not _SPEC.fullmatch(spec):
+        raise RecallAdapterError("bad_factory")
+    module_name, _, attribute = spec.partition(":")
+    try:
+        factory = getattr(importlib.import_module(module_name), attribute)
+    except (ImportError, AttributeError):
+        raise RecallAdapterError("not_importable") from None
+    if not callable(factory):
+        raise RecallAdapterError("not_importable")
+    result: Callable[..., Any] = factory
+    return result
+
+
 def load_adapters(
     entries: Sequence[AdapterEntry],
     *,
@@ -145,13 +161,7 @@ def load_adapters(
     names = set(taken)
     loaded: list[LoadedAdapter] = []
     for entry in entries:
-        module_name, _, attribute = entry.factory.partition(":")
-        try:
-            factory = getattr(importlib.import_module(module_name), attribute)
-        except (ImportError, AttributeError):
-            raise RecallAdapterError("not_importable") from None
-        if not callable(factory):
-            raise RecallAdapterError("not_importable")
+        factory = import_factory(entry.factory)
         settings = {**entry.options, "vault": str(root), "embedder": embedder}
         try:
             provider = factory(settings)
@@ -175,6 +185,7 @@ __all__ = [
     "AdapterEntry",
     "LoadedAdapter",
     "RecallAdapterError",
+    "import_factory",
     "load_adapters",
     "parse_entries",
 ]
