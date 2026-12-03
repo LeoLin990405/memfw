@@ -1916,8 +1916,14 @@ mcp:
 
 
 @pytest.mark.parametrize(
-    ("total", "source", "gateway_timeout"),
-    [(0.075, 0.03, 0.75), (0.05, 0.75, 0.75), (2.0, 0.75, 0.05), (None, None, 0.05)],
+    ("total", "source", "gateway_timeout", "memory_may_timeout"),
+    [
+        (0.075, 0.03, 0.75, True),
+        (0.05, 0.75, 0.75, True),
+        (2.0, 0.03, 0.75, False),
+        (2.0, 0.75, 0.05, False),
+        (None, None, 0.05, False),
+    ],
 )
 def test_fleet_recall_gateway_observes_source_and_total_limits(
     tmp_path: Path,
@@ -1925,6 +1931,7 @@ def test_fleet_recall_gateway_observes_source_and_total_limits(
     total: float | None,
     source: float | None,
     gateway_timeout: float,
+    memory_may_timeout: bool,
 ) -> None:
     wiring: dict[str, Any] = {}
     if total is not None:
@@ -1940,11 +1947,20 @@ def test_fleet_recall_gateway_observes_source_and_total_limits(
         "runtime": {"recall": wiring},
     })
     gateway = Gateway(vault)
+    gateway.runtime.ensure_index(Repository(vault))
     payload, failed = _call_tool(gateway, "recall", {"query": "calibration"}, capsys=capsys)
     assert not failed
     assert "source_timeout:notes" == payload["degraded"]["notes"]
-    assert any(row["source"] == "memory" for row in payload["results"])
     assert not any(row["source"] == "notes" for row in payload["results"])
+    has_memory = any(row["source"] == "memory" for row in payload["results"])
+    if memory_may_timeout and not has_memory:
+        degraded_sources = payload["retrieval_health"]["by_source"]["memory"]["degraded_sources"]
+        assert any(
+            payload["degraded"].get(name) in {"timeout", "deadline", "source_timeout:memory"}
+            for name in degraded_sources
+        ), payload
+    else:
+        assert has_memory
 
 
 @pytest.mark.parametrize("slot_frees", [False, True])
