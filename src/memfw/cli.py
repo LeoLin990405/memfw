@@ -3402,14 +3402,18 @@ def eval_context_usage(
 ) -> None:
     """Summarize v=2 context assembly metering and item use rate (read-only)."""
 
+    from .runtime import build_runtime
     from .usage import SqliteUsageSink, UsageStoreError, projection_path
 
     store_path = projection_path(vault)
     if not store_path.is_file() or store_path.is_symlink():
         typer.echo(json.dumps({"exists": False}, ensure_ascii=False))
         raise typer.Exit(code=3)
+    item_visible = build_runtime(vault).context_usage_item_visible()
     try:
-        summary = SqliteUsageSink(store_path).summarize_context_usage(days=days)
+        summary = SqliteUsageSink(store_path).summarize_context_usage(
+            days=days, item_visible=item_visible
+        )
     except (UsageStoreError, OSError) as exc:
         raise typer.BadParameter("unreadable usage projection") from exc
     if json_output:

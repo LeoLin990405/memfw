@@ -37,6 +37,7 @@ from __future__ import annotations
 import json
 import math
 import os
+import re
 import sqlite3
 import stat
 import threading
@@ -100,6 +101,25 @@ _CONTEXT_AT_TEXT_INDEXES: Final[dict[str, str]] = {
 }
 
 _RETENTION_TABLES: Final[tuple[str, ...]] = ("used", "context_assemblies", "used_items")
+_HOLD_METERING_COMMIT_RE: Final[re.Pattern[str]] = re.compile(r"[0-9]+")
+
+
+def _test_hold_metering_commit_s() -> float:
+    """Test-only hold (seconds) between INSERT and COMMIT in context metering.
+
+    Active only when ``MEMFW_TESTING=1`` and ``MEMFW_TEST_HOLD_METERING_COMMIT``
+    is a strict decimal integer in ``1..5000`` (milliseconds); otherwise ``0.0``.
+    """
+
+    if os.environ.get("MEMFW_TESTING") != "1":
+        return 0.0
+    raw = os.environ.get("MEMFW_TEST_HOLD_METERING_COMMIT", "")
+    if not _HOLD_METERING_COMMIT_RE.fullmatch(raw):
+        return 0.0
+    ms = int(raw)
+    if ms < 1 or ms > 5000:
+        return 0.0
+    return ms / 1000.0
 
 
 def _require_utc(moment: datetime, *, name: str = "at") -> datetime:
@@ -348,6 +368,12 @@ class SqliteUsageSink:
                     connection.execute("BEGIN IMMEDIATE")
                     self._init_context_schema(connection)
                     body(connection)
+                    hold_s = _test_hold_metering_commit_s()
+                    if hold_s > 0.0:
+                        if cancel is not None:
+                            cancel.wait(hold_s)
+                        else:
+                            time.sleep(hold_s)
 
                     def _do_commit() -> None:
                         remaining_s = deadline - time.monotonic()
@@ -675,7 +701,11 @@ class SqliteUsageSink:
         return tuple(ordered)
 
     def summarize_context_usage(
-        self, *, days: int = 7, now: datetime | None = None
+        self,
+        *,
+        days: int = 7,
+        now: datetime | None = None,
+        item_visible: Callable[[str], bool] | None = None,
     ) -> dict[str, Any]:
         """Read-only summary for ``memfw eval context-usage`` (never leaks ids/sessions/apps)."""
 
@@ -710,6 +740,20 @@ class SqliteUsageSink:
         no_session_ref_calls: set[tuple[str, ...]] = set()
         closing_calls = 0
         closing_suggestions = 0
+        vis_cache: dict[str, bool] = {}
+
+        def _is_visible(item_id: str) -> bool:
+            if item_visible is None:
+                return True
+            cached = vis_cache.get(item_id)
+            if cached is not None:
+                return cached
+            try:
+                allowed = bool(item_visible(item_id))
+            except Exception:  # noqa: BLE001 - fail closed
+                allowed = False
+            vis_cache[item_id] = allowed
+            return allowed
 
         for (
             at_iso,
@@ -730,6 +774,9 @@ class SqliteUsageSink:
                 else (str(at_iso), str(session_ref), str(app_name), phase_key, str(pack_version))
             )
             phase_calls.setdefault(phase_key, set()).add(call_key)
+            session_str = str(session_ref or "")
+            if not session_str:
+                no_session_ref_calls.add(call_key)
             if slot_name == "closing":
                 closing_calls += 1
                 closing_suggestions += int(suggestion_count or 0)
@@ -740,21 +787,18 @@ class SqliteUsageSink:
                 parsed_ids = json.loads(raw_ids_json)
             except (TypeError, ValueError):
                 parsed_ids = []
-            session_str = str(session_ref or "")
-            if not session_str:
-                no_session_ref_calls.add(call_key)
             if isinstance(parsed_ids, list):
                 if len(parsed_ids) >= MAX_METERING_SLOT_IDS:
                     slot_capped[slot_str] = slot_capped.get(slot_str, 0) + 1
                 if session_str:
                     bucket = returned_by_session.setdefault((session_str, str(app_name)), set())
                     for item_id in parsed_ids:
-                        if isinstance(item_id, str) and item_id:
+                        if isinstance(item_id, str) and item_id and _is_visible(item_id):
                             bucket.add(item_id)
 
         reported_by_session: dict[tuple[str, str], set[str]] = {}
         for item_id, session_ref, app_name in (*used_mem_rows, *used_item_rows):
-            if isinstance(item_id, str) and item_id and session_ref:
+            if isinstance(item_id, str) and item_id and session_ref and _is_visible(item_id):
                 reported_by_session.setdefault((str(session_ref), str(app_name)), set()).add(
                     item_id
                 )

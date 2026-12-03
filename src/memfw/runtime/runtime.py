@@ -7,6 +7,7 @@ import inspect
 import json
 import os
 import sqlite3
+import stat
 import sys
 import threading
 import time
@@ -17,6 +18,8 @@ from datetime import UTC, datetime
 from pathlib import Path
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any
+
+import yaml
 
 from memfw.context import (
     CORE_SLOT,
@@ -52,6 +55,7 @@ from memfw.core.models import EventKind, MemoryDocument, Tier
 from memfw.core.repository import Repository
 from memfw.index.readonly import vault_legacy_privacy
 from memfw.ports.context import (
+    CLOSING_READ_TIMEOUT_S,
     MAX_CLOSING_CITED_IDS,
     MAX_METERING_SLOT_IDS,
     ContextPack,
@@ -129,10 +133,23 @@ class _CatalogTombstones:
 
     def __init__(self, database: str) -> None:
         self._connection: sqlite3.Connection | None = None
+        connection: sqlite3.Connection | None = None
         try:
-            uri = f"{Path(database).absolute().as_uri()}?mode=ro"
-            self._connection = sqlite3.connect(uri, uri=True, timeout=5)
+            db_path = Path(database).absolute()
+            has_sidecar = (
+                Path(f"{db_path}-wal").exists() or Path(f"{db_path}-journal").exists()
+            )
+            query = "mode=ro" if has_sidecar else "mode=ro&immutable=1"
+            uri = f"{db_path.as_uri()}?{query}"
+            connection = sqlite3.connect(uri, uri=True, timeout=5)
+            connection.execute("PRAGMA query_only = ON")
+            self._connection = connection
         except (OSError, sqlite3.Error, ValueError):
+            if connection is not None:
+                try:
+                    connection.close()
+                except sqlite3.Error:
+                    pass
             # The admission callback turns the unavailable reader into a closed verdict.
             self._connection = None
 
@@ -335,6 +352,8 @@ class Runtime:
         self.usage_clock: Callable[[], datetime] = lambda: datetime.now(UTC)
         #: Bounded synchronous wait (seconds) for context metering writes (I6: 50 ms max).
         self.context_metering_timeout_s: float = 0.05
+        #: Closing history read deadline (seconds, capped by ``context_slot_timeouts["closing"]``).
+        self.closing_read_timeout_s: float = CLOSING_READ_TIMEOUT_S
         self._context_metering_dropped: int = 0
         self._metering_lock = threading.Lock()
 
@@ -1139,7 +1158,9 @@ class Runtime:
         root = repository.root if repository is not None else self.root
         return load_lifecycle(root, source)
 
-    def _notes_schemes(self, repository: Repository) -> dict[str, Resolver] | None:
+    def _notes_schemes(
+        self, repository: Repository, *, read_only: bool = False
+    ) -> dict[str, Resolver] | None:
         """``{"kh": NotesSegmentResolver}`` when ``runtime.recall.notes`` is set, else ``None``.
 
         The resolver's clearance is this Runtime's (``MEMFW_MCP_CLEARANCE``),
@@ -1154,13 +1175,18 @@ class Runtime:
         from memfw.recall.builtin import NotesSegmentResolver
 
         clearance = REMOTE_CLEARANCE if self.clearance is None else self.clearance
+        resolver_kwargs: dict[str, Any] = {
+            "clearance": clearance,
+            "legacy_privacy_default": notes.legacy_privacy,
+            "tenant": notes.tenant,
+        }
+        if read_only and self._kwarg_supported(NotesSegmentResolver, "read_only"):
+            resolver_kwargs["read_only"] = True
         return {
             "kh": NotesSegmentResolver(
                 notes.root,
                 notes.index,
-                clearance=clearance,
-                legacy_privacy_default=notes.legacy_privacy,
-                tenant=notes.tenant,
+                **resolver_kwargs,
             )
         }
 
@@ -1333,7 +1359,7 @@ class Runtime:
             resolvers=default_resolvers(
                 root,
                 lifecycle_source=wiring.lifecycle_source,
-                schemes=self._notes_schemes(repository),
+                schemes=self._notes_schemes(repository, read_only=read_only),
                 lifecycle=lifecycle,
             ),
             configs=configs,
@@ -1815,9 +1841,7 @@ class Runtime:
                 "base_dir": root,
             }
             if "max_items_cap" in TaskSlotProvider.__dataclass_fields__:
-                task_kwargs["max_items_cap"] = (
-                    MAX_METERING_SLOT_IDS if opts.context_extended else None
-                )
+                task_kwargs["max_items_cap"] = MAX_METERING_SLOT_IDS
             return TaskSlotProvider(**task_kwargs)
         if name == RECALL_SLOT:
             if not (self.options().context_extended and self.options().context_recall):
@@ -1903,9 +1927,100 @@ class Runtime:
             return admits(effective_clearance, task_cfg.privacy)
         return True
 
+    def context_usage_item_visible(
+        self, repository: Repository | None = None
+    ) -> Callable[[str], bool]:
+        """Read-only visibility predicate using ONLY minimal memory frontmatter metadata.
+
+        Checks ``id``, ``tenant``, ``privacy``, ``source``, ``tags``, ``kind`` and
+        ``sensitivity`` directly from ``memories/<id>.md`` frontmatter without reading
+        the Markdown body or title, without opening any index, and without writing to
+        the vault or index. Non-memory ids (``task:*``, ``kh:*``, etc.), deleted files,
+        symlinks, and malformed frontmatter return ``False`` (fail closed).
+        """
+
+        vault_root = repository.root if repository is not None else self.root
+        memories_dir = vault_root / "memories"
+        legacy = self.legacy_privacy() if repository is None else vault_legacy_privacy(vault_root)
+        tenant = self.tenant
+        allowed_sources = self.allowed_sources
+        clearance = self.clearance
+
+        def _check(item_id: str) -> bool:
+            if type(item_id) is not str or not MEMORY_ID_RULE.fullmatch(item_id):
+                return False
+            if memories_dir.is_symlink() or not memories_dir.is_dir():
+                return False
+            try:
+                resolved_dir = memories_dir.resolve()
+                file_path = memories_dir / f"{item_id}.md"
+                if file_path.is_symlink() or file_path.resolve().parent != resolved_dir:
+                    return False
+            except OSError:
+                return False
+            meta = _read_minimal_memory_frontmatter(file_path)
+            if meta is None:
+                return False
+            if meta.get("id") != item_id:
+                return False
+            if "tenant" in meta:
+                raw_tenant = meta["tenant"]
+                if not isinstance(raw_tenant, str):
+                    return False
+            else:
+                raw_tenant = ""
+            if raw_tenant != tenant:
+                return False
+            if "source" in meta:
+                raw_source = meta["source"]
+                if not isinstance(raw_source, str):
+                    return False
+            else:
+                raw_source = "manual"
+            if allowed_sources and raw_source not in allowed_sources:
+                return False
+            if "tags" in meta:
+                raw_tags = meta["tags"]
+                if not isinstance(raw_tags, list):
+                    return False
+            else:
+                raw_tags = []
+            raw_kind = meta.get("kind")
+            if isinstance(raw_kind, str) and raw_kind in ("change_event", "change-event"):
+                return False
+            if is_change_event({"tags": raw_tags}):
+                return False
+            if clearance is None:
+                return True
+            raw_privacy = meta.get("privacy")
+            raw_sensitivity = meta.get("sensitivity")
+            try:
+                from memfw.core.catalog_admit import admit_privacy_values
+            except ImportError:
+                level = effective_level(
+                    raw_privacy,
+                    raw_tags,
+                    legacy=legacy,
+                    sensitivity=raw_sensitivity,
+                )
+                return admits(clearance, level)
+            return admit_privacy_values(
+                raw_privacy,
+                raw_tags,
+                clearance=clearance,
+                legacy_privacy=legacy,
+                sensitivity=raw_sensitivity,
+            )
+
+        return _check
+
     @staticmethod
     def _reverify_history_ids(
-        repository: Repository, item_ids: Sequence[str], keep: Keep
+        repository: Repository,
+        item_ids: Sequence[str],
+        keep: Keep,
+        *,
+        limit: int | None = None,
     ) -> tuple[str, ...]:
         """Re-verify historical ids against the current caller's vault scope and policy.
 
@@ -1916,6 +2031,8 @@ class Runtime:
         kept: list[str] = []
         seen: set[str] = set()
         for item_id in item_ids:
+            if limit is not None and len(kept) >= limit:
+                break
             if not isinstance(item_id, str) or item_id in seen:
                 continue
             if not MEMORY_ID_RULE.fullmatch(item_id):
@@ -2102,10 +2219,14 @@ class Runtime:
     ) -> dict[str, Any]:
         """Build the advisory ``phase="closing"`` writeback response (never writes vault)."""
 
+        closing_slot_timeout = float(
+            self.context_slot_timeouts.get("closing", self.closing_read_timeout_s)
+        )
+        read_timeout = max(0.001, min(float(self.closing_read_timeout_s), closing_slot_timeout))
+        read_deadline = time.monotonic() + read_timeout
         normalized_app = signal_app(app)
         scope_hash = self._context_scope_hash()
         keep = self.context_keep(policy_name, now=now, repository=repository)
-        budget_deadline = time.monotonic() + max(0.001, float(self.context_metering_timeout_s))
         cited_ids: tuple[str, ...] = ()
         used_ids: tuple[str, ...] = ()
         cited_basis = "unavailable"
@@ -2117,10 +2238,11 @@ class Runtime:
                 if callable(returned_fn) and callable(used_fn):
                     # Correlate history strictly by (session_ref, app, now); do not
                     # filter SQL by scope_hash so narrowing clearance or sources
-                    # retains still-visible memories. Visibility is re-verified per
-                    # id against the current caller's (tenant, allowed_sources,
-                    # clearance, policy) before truncating to MAX_CLOSING_CITED_IDS.
-                    remaining = budget_deadline - time.monotonic()
+                    # retains still-visible memories. History reads have their own
+                    # monotonic deadline (min(CLOSING_READ_TIMEOUT_S, closing slot
+                    # timeout)), independent of vault re-verification and the 50 ms
+                    # metering write budget.
+                    remaining = read_deadline - time.monotonic()
                     if remaining > 0:
                         ret_supports_timeout = self._kwarg_supported(returned_fn, "timeout")
                         used_supports_timeout = self._kwarg_supported(used_fn, "timeout")
@@ -2129,7 +2251,7 @@ class Runtime:
 
                         def _read_history() -> None:
                             try:
-                                r_rem = budget_deadline - time.monotonic()
+                                r_rem = read_deadline - time.monotonic()
                                 if r_rem <= 0:
                                     return
                                 ret_kwargs: dict[str, Any] = {
@@ -2138,10 +2260,10 @@ class Runtime:
                                     "now": now,
                                 }
                                 if ret_supports_timeout:
-                                    ret_kwargs["timeout"] = min(0.03, max(0.001, r_rem))
+                                    ret_kwargs["timeout"] = max(0.001, r_rem)
                                 raw_cited = tuple(returned_fn(**ret_kwargs))
 
-                                u_rem = budget_deadline - time.monotonic()
+                                u_rem = read_deadline - time.monotonic()
                                 if u_rem <= 0:
                                     return
                                 used_kwargs: dict[str, Any] = {
@@ -2150,7 +2272,7 @@ class Runtime:
                                     "now": now,
                                 }
                                 if used_supports_timeout:
-                                    used_kwargs["timeout"] = min(0.03, max(0.001, u_rem))
+                                    used_kwargs["timeout"] = max(0.001, u_rem)
                                 raw_used = tuple(used_fn(**used_kwargs))
                                 read_result[0] = (raw_cited, raw_used)
                             except Exception:  # noqa: BLE001 - unreadable/timed-out usage store
@@ -2166,9 +2288,9 @@ class Runtime:
                         reader.start()
                         if read_done.wait(max(0.001, remaining)) and read_result[0] is not None:
                             raw_cited, raw_used = read_result[0]
-                            cited_ids = self._reverify_history_ids(repository, raw_cited, keep)[
-                                :MAX_CLOSING_CITED_IDS
-                            ]
+                            cited_ids = self._reverify_history_ids(
+                                repository, raw_cited, keep, limit=MAX_CLOSING_CITED_IDS
+                            )
                             used_ids = self._reverify_history_ids(repository, raw_used, keep)
                             cited_basis = "metering"
             except Exception:  # noqa: BLE001 - unreadable usage store degrades cleanly
@@ -2190,37 +2312,34 @@ class Runtime:
                 sink = self.usage_sink(repository)
                 record_closing = getattr(sink, "record_context_closing", None)
                 if callable(record_closing):
-                    remaining = budget_deadline - time.monotonic()
-                    if remaining <= 0:
-                        self._record_metering_drop()
-                    else:
-                        closing_kwargs: dict[str, Any] = {
-                            "at": now,
-                            "app": normalized_app,
-                            "session_ref": session_ref or "",
-                            "call_id": uuid.uuid4().hex,
-                            "cited_count": len(writeback["cited_ids"]),
-                            "suggestion_count": len(writeback["suggestions"]),
-                        }
-                        if self._kwarg_supported(record_closing, "scope_hash"):
-                            closing_kwargs["scope_hash"] = scope_hash
-                        if self._kwarg_supported(record_closing, "timeout"):
-                            closing_kwargs["timeout"] = min(0.04, max(0.001, remaining))
-                        supports_cancel = self._kwarg_supported(record_closing, "cancel")
-                        supports_commit_tx = self._kwarg_supported(record_closing, "commit_tx")
+                    max_wait = max(0.001, float(self.context_metering_timeout_s))
+                    closing_kwargs: dict[str, Any] = {
+                        "at": now,
+                        "app": normalized_app,
+                        "session_ref": session_ref or "",
+                        "call_id": uuid.uuid4().hex,
+                        "cited_count": len(writeback["cited_ids"]),
+                        "suggestion_count": len(writeback["suggestions"]),
+                    }
+                    if self._kwarg_supported(record_closing, "scope_hash"):
+                        closing_kwargs["scope_hash"] = scope_hash
+                    if self._kwarg_supported(record_closing, "timeout"):
+                        closing_kwargs["timeout"] = min(0.04, max_wait)
+                    supports_cancel = self._kwarg_supported(record_closing, "cancel")
+                    supports_commit_tx = self._kwarg_supported(record_closing, "commit_tx")
 
-                        def _write_closing(
-                            cancel: threading.Event,
-                            commit_tx: Callable[[Callable[[], None]], bool],
-                        ) -> None:
-                            kwargs = dict(closing_kwargs)
-                            if supports_cancel:
-                                kwargs["cancel"] = cancel
-                            if supports_commit_tx:
-                                kwargs["commit_tx"] = commit_tx
-                            record_closing(**kwargs)
+                    def _write_closing(
+                        cancel: threading.Event,
+                        commit_tx: Callable[[Callable[[], None]], bool],
+                    ) -> None:
+                        kwargs = dict(closing_kwargs)
+                        if supports_cancel:
+                            kwargs["cancel"] = cancel
+                        if supports_commit_tx:
+                            kwargs["commit_tx"] = commit_tx
+                        record_closing(**kwargs)
 
-                        self._run_context_metering(_write_closing, timeout_s=remaining)
+                    self._run_context_metering(_write_closing, timeout_s=max_wait)
             except Exception:  # noqa: BLE001 - best effort; never alters closing response
                 pass
         return {
@@ -2320,6 +2439,92 @@ class Runtime:
             payload["slot_budgets"] = dict(checked.slot_budgets)
         payload["retrieval_health"] = self.context_health(payload)
         return payload
+
+
+_MINIMAL_AUTH_KEYS: tuple[str, ...] = (
+    "id",
+    "tenant",
+    "privacy",
+    "source",
+    "tags",
+    "kind",
+    "sensitivity",
+)
+_MAX_FRONTMATTER_BYTES = 65_536
+
+
+class _UniqueKeySafeLoader(yaml.SafeLoader):
+    """YAML SafeLoader that rejects duplicate mapping keys (fail closed)."""
+
+
+def _construct_unique_mapping(
+    loader: yaml.SafeLoader, node: yaml.nodes.MappingNode, deep: bool = False
+) -> dict[Any, Any]:
+    mapping: dict[Any, Any] = {}
+    for key_node, value_node in node.value:
+        key = loader.construct_object(key_node, deep=deep)
+        if key in mapping:
+            raise ValueError(f"duplicate frontmatter key: {key}")
+        mapping[key] = loader.construct_object(value_node, deep=deep)
+    return mapping
+
+
+_UniqueKeySafeLoader.add_constructor(
+    yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG, _construct_unique_mapping
+)
+
+
+def _read_minimal_memory_frontmatter(path: Path) -> dict[str, Any] | None:
+    """Read ONLY YAML frontmatter header lines and return minimal authorization fields.
+
+    Stops at the closing ``---`` delimiter without reading or decoding the Markdown
+    body, refuses symlinks and non-regular files, and rejects duplicate YAML keys.
+    """
+
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError:
+        return None
+    opened_handle = False
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return None
+        opened_handle = True
+        with os.fdopen(fd, "rb") as handle:
+            first = handle.readline(16)
+            if first.rstrip(b"\r\n") != b"---":
+                return None
+            chunks: list[bytes] = []
+            total = 0
+            closed = False
+            while total <= _MAX_FRONTMATTER_BYTES:
+                line = handle.readline(_MAX_FRONTMATTER_BYTES - total + 16)
+                if not line:
+                    break
+                if line.rstrip(b"\r\n") == b"---":
+                    closed = True
+                    break
+                chunks.append(line)
+                total += len(line)
+            if not closed or total > _MAX_FRONTMATTER_BYTES:
+                return None
+    except OSError:
+        return None
+    finally:
+        if not opened_handle:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+    try:
+        raw_text = b"".join(chunks).decode("utf-8")
+        parsed = yaml.load(raw_text, Loader=_UniqueKeySafeLoader)
+    except (UnicodeDecodeError, ValueError, yaml.YAMLError):
+        return None
+    if not isinstance(parsed, dict):
+        return None
+    return {key: parsed[key] for key in _MINIMAL_AUTH_KEYS if key in parsed}
 
 
 def _context_cache(value: ContextCache | bool | None) -> ContextCache | None:

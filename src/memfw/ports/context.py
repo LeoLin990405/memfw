@@ -48,6 +48,7 @@ PACK_ENCODING = "memfw-context-pack/1"
 #: awaiting calibration by evaluation and metering.
 TASK_SLOT_TIMEOUT_S: Final[float] = 3.0
 RECALL_SLOT_TIMEOUT_S: Final[float] = 5.0
+CLOSING_READ_TIMEOUT_S: Final[float] = 1.0
 DEFAULT_TASK_MAX_ITEMS: Final[int] = 5
 MAX_QUERY_CHARS: Final[int] = 512
 MIN_SLOT_BUDGET_TOKENS: Final[int] = 1
@@ -496,6 +497,7 @@ class ContextSlotProvider(Protocol):
 
 
 __all__ = [
+    "CLOSING_READ_TIMEOUT_S",
     "CONTENT_HASH_RE",
     "DEFAULT_TASK_MAX_ITEMS",
     "ITEM_ATTR_STR_CHARS",

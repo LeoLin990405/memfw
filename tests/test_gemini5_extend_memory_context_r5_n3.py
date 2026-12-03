@@ -1,4 +1,4 @@
-"""TDD regression tests for rev5 Codex re-audit N3 (metering rollback & bounded closing read)."""
+"""TDD regression tests for rev5 Codex re-audit N3 (metering rollback, hook & closing read cap)."""
 
 from __future__ import annotations
 
@@ -11,8 +11,10 @@ from typing import Any
 
 import pytest
 
+from memfw.context import CLOSING_READ_TIMEOUT_S as CONTEXT_CLOSING_READ_TIMEOUT_S
 from memfw.core.models import Layer
 from memfw.core.repository import Repository
+from memfw.ports.context import CLOSING_READ_TIMEOUT_S
 from memfw.runtime import build_runtime
 from memfw.usage import SqliteUsageSink, UsageStoreTimeoutError, projection_path
 
@@ -23,6 +25,8 @@ NOW = datetime(2026, 12, 3, 7, 0, tzinfo=UTC)
 def _isolate_home(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
     monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "xdg"))
+    monkeypatch.delenv("MEMFW_TESTING", raising=False)
+    monkeypatch.delenv("MEMFW_TEST_HOLD_METERING_COMMIT", raising=False)
 
 
 def _make_vault(tmp_path: Path) -> Repository:
@@ -60,6 +64,13 @@ def _count_rows(store: Path, sql: str, params: tuple[Any, ...] = ()) -> int:
                 return 0
             raise
     return int(row[0]) if row is not None else 0
+
+
+def test_n3_closing_read_timeout_constant_exported() -> None:
+    """CLOSING_READ_TIMEOUT_S == 1.0 is centralized in ports.context and re-exported in context."""
+
+    assert CLOSING_READ_TIMEOUT_S == 1.0
+    assert CONTEXT_CLOSING_READ_TIMEOUT_S == CLOSING_READ_TIMEOUT_S
 
 
 def test_n3_start_metering_paused_after_insert_rolls_back_and_never_commits(
@@ -190,11 +201,116 @@ def test_n3_closing_metering_paused_after_insert_rolls_back_and_never_commits(
     assert _count_rows(store, "SELECT COUNT(*) FROM context_assemblies WHERE slot = 'closing'") == 0
 
 
+def test_n3_test_hook_hold_metering_commit_rolls_back_when_testing_enabled(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """MEMFW_TESTING=1 + MEMFW_TEST_HOLD_METERING_COMMIT=500 drops & rolls back start + closing."""
+
+    repo = _make_vault(tmp_path)
+    rt = build_runtime(repo.root, record_access=False)
+    rt.usage_clock = lambda: NOW
+
+    monkeypatch.setenv("MEMFW_TESTING", "1")
+    monkeypatch.setenv("MEMFW_TEST_HOLD_METERING_COMMIT", "500")
+
+    capsys.readouterr()
+    t0 = time.monotonic()
+    start_res = rt.memory_context(
+        v=2,
+        phase="start",
+        slots=["core"],
+        session_ref="sess-n3-hook",
+        app="alpha",
+        now=NOW,
+    )
+    start_elapsed = time.monotonic() - t0
+    assert start_res["v"] == 2
+    assert start_elapsed < 0.25
+    assert capsys.readouterr().err.count("context_metering_dropped") == 1
+    assert rt.context_metering_dropped == 1
+
+    t1 = time.monotonic()
+    closing_res = rt.memory_context(
+        v=2,
+        phase="closing",
+        session_ref="sess-n3-hook",
+        app="alpha",
+        now=NOW + timedelta(seconds=5),
+    )
+    closing_elapsed = time.monotonic() - t1
+    assert closing_res["phase"] == "closing"
+    assert closing_elapsed < 0.25
+    assert capsys.readouterr().err.count("context_metering_dropped") == 1
+    assert rt.context_metering_dropped == 2
+
+    # Wait 1.0s (well past the 500ms hold) and confirm neither transaction committed late.
+    time.sleep(1.0)
+    store = projection_path(repo.root)
+    assert _count_rows(store, "SELECT COUNT(*) FROM context_assemblies") == 0
+
+
+@pytest.mark.parametrize(
+    ("testing_env", "hold_env"),
+    [
+        (None, "500"),
+        ("0", "500"),
+        ("1", "0"),
+        ("1", "5001"),
+        ("1", "-1"),
+        ("1", "abc"),
+        ("1", " 500"),
+    ],
+)
+def test_n3_test_hook_ignored_without_testing_or_with_invalid_values(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    testing_env: str | None,
+    hold_env: str,
+) -> None:
+    """Hold hook does not activate unless MEMFW_TESTING=1 and hold is decimal 1..5000."""
+
+    repo = _make_vault(tmp_path)
+    rt = build_runtime(repo.root, record_access=False)
+    rt.usage_clock = lambda: NOW
+
+    if testing_env is None:
+        monkeypatch.delenv("MEMFW_TESTING", raising=False)
+    else:
+        monkeypatch.setenv("MEMFW_TESTING", testing_env)
+    monkeypatch.setenv("MEMFW_TEST_HOLD_METERING_COMMIT", hold_env)
+
+    capsys.readouterr()
+    rt.memory_context(
+        v=2,
+        phase="start",
+        slots=["core"],
+        session_ref="sess-n3-nohook",
+        app="alpha",
+        now=NOW,
+    )
+    rt.memory_context(
+        v=2,
+        phase="closing",
+        session_ref="sess-n3-nohook",
+        app="alpha",
+        now=NOW + timedelta(seconds=5),
+    )
+
+    assert capsys.readouterr().err == ""
+    assert rt.context_metering_dropped == 0
+    store = projection_path(repo.root)
+    assert _count_rows(store, "SELECT COUNT(*) FROM context_assemblies WHERE slot = 'core'") == 1
+    assert _count_rows(store, "SELECT COUNT(*) FROM context_assemblies WHERE slot = 'closing'") == 1
+
+
 def test_n3_closing_under_exclusive_sqlite_lock_degrades_within_budget_without_committing(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """Under BEGIN EXCLUSIVE, closing returns < 0.25s, degrades cleanly, drops once, writes 0."""
+    """Under BEGIN EXCLUSIVE, closing returns within CLOSING_READ_TIMEOUT_S + 50ms + margin."""
 
     repo = _make_vault(tmp_path)
     rt = build_runtime(repo.root, record_access=False)
@@ -230,7 +346,11 @@ def test_n3_closing_under_exclusive_sqlite_lock_degrades_within_budget_without_c
         locker.execute("ROLLBACK")
         locker.close()
 
-    assert elapsed < 0.25, f"closing waited {elapsed:.3f}s under BEGIN EXCLUSIVE"
+    # Read budget is CLOSING_READ_TIMEOUT_S (1.0s) + independent 50ms write budget + margin (<< 5s).
+    assert elapsed < CLOSING_READ_TIMEOUT_S + 0.05 + 1.0, (
+        f"closing waited {elapsed:.3f}s under BEGIN EXCLUSIVE"
+    )
+    assert elapsed >= 0.8, f"expected ~1.0s closing read budget, got {elapsed:.3f}s"
     wb = closing_res["writeback"]
     assert wb["cited_basis"] == "unavailable"
     assert wb["cited_ids"] == []
@@ -247,17 +367,112 @@ def test_n3_closing_under_exclusive_sqlite_lock_degrades_within_budget_without_c
     assert _count_rows(store, "SELECT COUNT(*) FROM context_assemblies WHERE slot = 'closing'") == 0
 
 
-def test_n3_closing_slow_custom_read_sink_drops_immediately_when_budget_exhausted(
+def test_n3_closing_read_timeout_uses_min_with_closing_slot_timeout(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """If history read exhausts the 50ms budget, closing drops immediately without waiting again."""
+    """Closing history read uses min(CLOSING_READ_TIMEOUT_S, context_slot_timeouts['closing'])."""
+
+    repo = _make_vault(tmp_path)
+    rt = build_runtime(repo.root, record_access=False)
+    rt.usage_clock = lambda: NOW
+
+    rt.memory_context(
+        v=2,
+        phase="start",
+        slots=["core"],
+        session_ref="sess-n3-cap",
+        app="alpha",
+        now=NOW,
+    )
+    store = projection_path(repo.root)
+
+    # Tighter closing slot timeout (120ms < 1.0s) wins.
+    rt.context_slot_timeouts["closing"] = 0.12
+    locker = sqlite3.connect(store, isolation_level=None)
+    try:
+        locker.execute("BEGIN EXCLUSIVE")
+        capsys.readouterr()
+        t0 = time.monotonic()
+        res = rt.memory_context(
+            v=2,
+            phase="closing",
+            session_ref="sess-n3-cap",
+            app="alpha",
+            now=NOW + timedelta(seconds=5),
+        )
+        elapsed = time.monotonic() - t0
+    finally:
+        locker.execute("ROLLBACK")
+        locker.close()
+
+    assert elapsed < 0.45, f"expected ~0.17s with closing slot timeout 0.12s, got {elapsed:.3f}s"
+    assert res["writeback"]["cited_basis"] == "unavailable"
+    assert res["writeback"]["cited_ids"] == []
+    assert capsys.readouterr().err.count("context_metering_dropped") == 1
+
+
+def test_n3_closing_slow_reverify_does_not_starve_write_budget(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Vault re-verification > 50ms must NOT diminish closing's independent 50ms write budget."""
+
+    repo = _make_vault(tmp_path)
+    rt = build_runtime(repo.root, record_access=False)
+    rt.usage_clock = lambda: NOW
+
+    rt.memory_context(
+        v=2,
+        phase="start",
+        slots=["core"],
+        session_ref="sess-n3-reverify",
+        app="alpha",
+        now=NOW,
+    )
+    rt.memory_used(["m-n3-1"], "sess-n3-reverify", app="alpha")
+
+    orig_reverify = rt._reverify_history_ids
+
+    def slow_reverify(*args: Any, **kwargs: Any) -> tuple[str, ...]:
+        time.sleep(0.08)
+        return orig_reverify(*args, **kwargs)
+
+    monkeypatch.setattr(rt, "_reverify_history_ids", slow_reverify)
+
+    capsys.readouterr()
+    closing_res = rt.memory_context(
+        v=2,
+        phase="closing",
+        session_ref="sess-n3-reverify",
+        app="alpha",
+        now=NOW + timedelta(seconds=10),
+    )
+
+    wb = closing_res["writeback"]
+    assert wb["cited_basis"] == "metering"
+    assert wb["cited_ids"] == ["m-n3-1"]
+    assert capsys.readouterr().err == ""
+    assert rt.context_metering_dropped == 0
+
+    store = projection_path(repo.root)
+    assert _count_rows(store, "SELECT COUNT(*) FROM context_assemblies WHERE slot = 'closing'") == 1
+
+
+def test_n3_closing_slow_read_timeout_still_gives_write_independent_budget(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """When history read times out, closing write still runs with its own independent 50ms cap."""
 
     repo = _make_vault(tmp_path)
     release = threading.Event()
     write_called = threading.Event()
 
-    class SlowReadSink:
+    class SlowReadFastWriteSink:
+        name = "slow-read-fast-write"
+
         def record(self, signal: Any) -> None:
             del signal
 
@@ -273,10 +488,10 @@ def test_n3_closing_slow_custom_read_sink_drops_immediately_when_budget_exhauste
         def record_context_closing(self, **kwargs: Any) -> None:
             del kwargs
             write_called.set()
-            release.wait(timeout=2.0)
 
-    rt = build_runtime(repo.root, record_access=False, usage_sink=SlowReadSink())
+    rt = build_runtime(repo.root, record_access=False, usage_sink=SlowReadFastWriteSink())
     rt.usage_clock = lambda: NOW
+    rt.closing_read_timeout_s = 0.08
     capsys.readouterr()
     t0 = time.monotonic()
     closing_res = rt.memory_context(
@@ -289,15 +504,15 @@ def test_n3_closing_slow_custom_read_sink_drops_immediately_when_budget_exhauste
     elapsed = time.monotonic() - t0
     release.set()
 
-    assert elapsed < 0.15
-    assert not write_called.is_set()
+    assert elapsed < 0.35
+    assert write_called.is_set()
     wb = closing_res["writeback"]
     assert wb["cited_basis"] == "unavailable"
     assert wb["cited_ids"] == []
     for suggestion in wb["suggestions"]:
         assert suggestion["evidence"] == []
-    assert capsys.readouterr().err.count("context_metering_dropped") == 1
-    assert rt.context_metering_dropped == 1
+    assert capsys.readouterr().err == ""
+    assert rt.context_metering_dropped == 0
 
 
 def test_n3_normal_unlocked_start_used_closing_commits_synchronously(
