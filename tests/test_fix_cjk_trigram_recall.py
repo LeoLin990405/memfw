@@ -252,3 +252,168 @@ def test_d2_segmenter_unavailable_via_import_hook_is_visible(
     assert payload["errors"]
     assert "source_error:query_terms" in _error_reasons(payload["errors"])
     assert isinstance(payload["results"], list)
+
+
+# ---------------------------------------------------------------------------
+# D3: Relevance order for short CJK terms
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("id_both", "id_one"),
+    [("mem-z-both", "mem-a-one"), ("mem-a-both", "mem-z-one")],
+)
+def test_d3_more_matching_short_terms_rank_higher_regardless_of_id(
+    tmp_path: Path, id_both: str, id_one: str
+) -> None:
+    """Requirement: Relevance order for short CJK terms
+    Scenario: more matching short terms rank higher
+    """
+
+    root = _build_trigram_vault(
+        tmp_path,
+        [
+            (id_both, "记录甲", "负责每日备份以及冷备迁移流程", []),
+            (id_one, "记录乙", "仅记录一次普通迁移流程", []),
+        ],
+    )
+    payload = search_vault(root, "备份迁移", limit=10, tenant="synth-tenant")
+    results = payload["results"]
+    assert [item["id"] for item in results] == [id_both, id_one]
+    assert results[0]["raw_score"] is None
+    assert results[1]["raw_score"] is None
+    assert 0.0 < results[1]["score"] < results[0]["score"] <= 1.0
+
+
+def test_d3_idf_prefers_rarer_content_terms_over_common_filler_terms(tmp_path: Path) -> None:
+    """Without a stopword list, IDF ranks rarer content words above frequent question words."""
+
+    docs: list[tuple[str, str, str, list[str]]] = [
+        (f"mem-a-noise-{i:02d}", "日常说明", "现在由值班人员负责巡检工作", []) for i in range(6)
+    ]
+    docs.append(("mem-z-gold", "主机记录", "存储备份与跨盘迁移方案", []))
+    docs.append(("mem-m-partial", "部分记录", "单盘备份清单", []))
+    root = _build_trigram_vault(tmp_path, docs)
+
+    payload = search_vault(root, "现在负责备份迁移的是哪台机器？", limit=10, tenant="synth-tenant")
+    results = payload["results"]
+    ids = [item["id"] for item in results]
+    assert ids[0] == "mem-z-gold"
+    assert ids.index("mem-z-gold") < ids.index("mem-m-partial")
+    scores = [item["score"] for item in results]
+    assert scores == sorted(scores, reverse=True)
+
+
+def test_d3_tags_only_short_term_match_receives_positive_score(tmp_path: Path) -> None:
+    """Short terms matched only in tags contribute to relevance score."""
+
+    root = _build_trigram_vault(
+        tmp_path,
+        [
+            ("mem-z-tags", "普通标题", "正文不含关键词", ["备份", "迁移"]),
+            ("mem-a-body", "普通标题", "正文只包含迁移", []),
+        ],
+    )
+    payload = search_vault(root, "备份迁移", limit=10, tenant="synth-tenant")
+    results = payload["results"]
+    assert [item["id"] for item in results] == ["mem-z-tags", "mem-a-body"]
+    assert results[0]["score"] > results[1]["score"] > 0.0
+
+
+def test_d3_equal_relevance_breaks_ties_deterministically_by_id(tmp_path: Path) -> None:
+    """Equal short-term relevance breaks ties by memory id ascending."""
+
+    root = _build_trigram_vault(
+        tmp_path,
+        [
+            ("mem-b", "说明", "执行备份与迁移", []),
+            ("mem-a", "说明", "执行备份与迁移", []),
+        ],
+    )
+    payload = search_vault(root, "备份迁移", limit=10, tenant="synth-tenant")
+    results = payload["results"]
+    assert [item["id"] for item in results] == ["mem-a", "mem-b"]
+    assert results[0]["score"] == results[1]["score"] > 0.0
+
+
+def test_d3_fts_matched_rows_keep_relative_order_and_outscore_substring_hits(
+    tmp_path: Path,
+) -> None:
+    """Requirement: Relevance order for short CJK terms
+    Scenario: FTS-matched rows keep their relative order
+    """
+
+    root = _build_trigram_vault(
+        tmp_path,
+        [
+            ("fts-1", "Alpha NAS", "NAS storage node NAS primary NAS rack", []),
+            ("fts-2", "Beta NAS", "general inventory mentioning NAS once in a long paragraph", []),
+            ("sub-z-both", "本地记录", "负责备份以及迁移任务", []),
+            ("sub-a-one", "其他记录", "仅提及迁移", []),
+        ],
+    )
+    fts_only = search_vault(root, "NAS", limit=10, tenant="synth-tenant")["results"]
+    fts_only_ids = [item["id"] for item in fts_only]
+    assert set(fts_only_ids) == {"fts-1", "fts-2"}
+
+    combined = search_vault(root, "NAS 备份迁移", limit=10, tenant="synth-tenant")["results"]
+    combined_ids = [item["id"] for item in combined]
+    assert combined_ids[:2] == fts_only_ids
+    assert combined_ids[2:] == ["sub-z-both", "sub-a-one"]
+
+    # FTS rows retain exact raw_score and score; substring rows stay below FTS and ordered.
+    for item, ref in zip(combined[:2], fts_only, strict=True):
+        assert item["raw_score"] == ref["raw_score"]
+        assert item["score"] == ref["score"]
+    assert combined[2]["raw_score"] is None
+    assert combined[3]["raw_score"] is None
+    assert combined[1]["score"] >= combined[2]["score"] > combined[3]["score"] > 0.0
+
+
+def test_d3_pagination_across_batches_with_privacy_filtering_has_no_dupes_or_gaps(
+    tmp_path: Path,
+) -> None:
+    """Multi-batch pagination when privacy filters drop rows has no duplicates or missing hits."""
+
+    repo = Repository(tmp_path / "vault")
+    repo.init()
+    # 55 private docs matching short terms (fills > 1 batch of MAX_LIMIT=50)
+    for i in range(55):
+        repo.add(
+            f"私密记录 {i}",
+            "私密备份以及私密迁移流程",
+            memory_id=f"priv-{i:03d}",
+            tenant="synth-tenant",
+            privacy="local-private",
+        )
+    # 1 public FTS doc + 2 public short-term docs
+    repo.add(
+        "公开NAS",
+        "NAS 公共节点",
+        memory_id="pub-fts",
+        tenant="synth-tenant",
+        privacy="public",
+    )
+    repo.add(
+        "公开双词",
+        "公开备份和迁移指引",
+        memory_id="pub-z-both",
+        tenant="synth-tenant",
+        privacy="public",
+    )
+    repo.add(
+        "公开单词",
+        "公开迁移指引",
+        memory_id="pub-a-one",
+        tenant="synth-tenant",
+        privacy="public",
+    )
+    MemoryIndex(repo.index_path).rebuild(repo)
+
+    payload = search_vault(
+        repo.root, "NAS 备份迁移", limit=10, tenant="synth-tenant", clearance="public"
+    )
+    ids = [item["id"] for item in payload["results"]]
+    assert ids == ["pub-fts", "pub-z-both", "pub-a-one"]
+    assert len(ids) == len(set(ids))
+

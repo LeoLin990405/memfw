@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import hashlib
 import importlib.util
+import math
 import os
 import re
 import sqlite3
@@ -815,6 +816,135 @@ _ROW_COLUMNS = (
     "r.layer AS layer, r.provenance AS provenance, r.version AS version"
 )
 _SUBSTRING_COLUMNS = ["r.title", "r.search_body", "r.summary", "r.tags"]
+_SHORT_BM25_K1 = 1.2
+_SHORT_BM25_B = 0.75
+
+
+def _rank_short_rows(
+    rows: list[sqlite3.Row],
+    short_terms: list[str],
+    corpus_size: int,
+) -> list[dict[str, Any]]:
+    """Rank short-term substring hits with BM25 (same k1/b/IDF as ``BM25Scorer``).
+
+    Ordering is descending by relevance score with ``id`` ascending as the
+    deterministic tie-breaker. Pure stdlib; no per-document jieba pass.
+    """
+
+    if not rows:
+        return []
+    lowered_terms = [term.lower() for term in short_terms]
+    lengths: list[int] = []
+    all_tfs: list[list[int]] = []
+    for row in rows:
+        fields = (
+            str(row["title"] or "").lower(),
+            str(row["search_body"] or "").lower(),
+            str(row["summary"] or "").lower(),
+            str(row["tags"] or "").lower(),
+        )
+        lengths.append(max(1, sum(len(field) for field in fields)))
+        all_tfs.append([sum(field.count(term) for field in fields) for term in lowered_terms])
+
+    n_docs = max(corpus_size, len(rows))
+    avg_length = sum(lengths) / len(lengths)
+    dfs = [
+        sum(1 for tfs in all_tfs if tfs[idx] > 0)
+        for idx in range(len(lowered_terms))
+    ]
+    idfs = [
+        math.log(1.0 + (n_docs - df + 0.5) / (df + 0.5)) if df > 0 else 0.0
+        for df in dfs
+    ]
+
+    scored: list[tuple[float, str, dict[str, Any]]] = []
+    for row, length, tfs in zip(rows, lengths, all_tfs, strict=True):
+        dl_norm = _SHORT_BM25_K1 * (
+            1.0 - _SHORT_BM25_B + _SHORT_BM25_B * (length / avg_length)
+        )
+        bm25 = 0.0
+        for tf, idf in zip(tfs, idfs, strict=True):
+            if tf > 0 and idf > 0.0:
+                bm25 += idf * (tf * (_SHORT_BM25_K1 + 1.0)) / (tf + dl_norm)
+        item = dict(row)
+        item["short_score"] = bm25
+        scored.append((bm25, str(row["id"]), item))
+
+    scored.sort(key=lambda entry: (-entry[0], entry[1]))
+    return [entry[2] for entry in scored]
+
+
+def _search_cjk_short_batch(
+    connection: sqlite3.Connection,
+    *,
+    fts_select: str,
+    match: str | None,
+    short_terms: list[str],
+    filters: list[str],
+    filter_params: list[Any],
+    limit: int,
+    offset: int,
+) -> list[Any]:
+    """Fetch FTS hits in bm25 order followed by BM25-ranked short-term CJK hits."""
+
+    fts_rows: list[Any] = []
+    effective_match: str | None = None
+    if match is not None:
+        fts_sql = fts_select + " ORDER BY raw_score, r.id LIMIT ? OFFSET ?"
+        used_expr: list[str] = []
+
+        def _run_fts(expr: str) -> sqlite3.Cursor:
+            cur = connection.execute(fts_sql, [expr, *filter_params, limit, offset])
+            used_expr.append(expr)
+            return cur
+
+        fts_cursor = _fts_cursor_exec(connection, match, _run_fts)
+        if fts_cursor is not None:
+            fts_rows = list(fts_cursor.fetchall())
+        if used_expr:
+            effective_match = used_expr[-1]
+        if len(fts_rows) >= limit:
+            return fts_rows[:limit]
+
+    remaining = limit - len(fts_rows)
+    if fts_rows:
+        sub_offset = 0
+    elif effective_match is not None and offset > 0:
+        fts_count_sql = (
+            "SELECT COUNT(*) FROM memory_fts JOIN memory_rows r ON r.id = memory_fts.id "
+            "JOIN memory_access a ON a.id = r.id WHERE "
+            + " AND ".join(["memory_fts MATCH ?", *filters])
+        )
+        fts_total = int(
+            connection.execute(fts_count_sql, [effective_match, *filter_params]).fetchone()[0]
+        )
+        sub_offset = max(0, offset - fts_total)
+    else:
+        sub_offset = offset
+
+    clause, clause_params = _short_terms_clause(_SUBSTRING_COLUMNS, short_terms)
+    sub_where = [clause, *filters]
+    sub_params: list[Any] = [*clause_params, *filter_params]
+    if effective_match is not None:
+        sub_where.append(
+            "r.id NOT IN (SELECT memory_fts.id FROM memory_fts WHERE memory_fts MATCH ?)"
+        )
+        sub_params.append(effective_match)
+    sub_sql = (
+        f"SELECT {_ROW_COLUMNS}, r.tags AS tags, NULL AS raw_score, 1 AS branch "
+        "FROM memory_rows r JOIN memory_access a ON a.id = r.id WHERE "
+        + " AND ".join(sub_where)
+    )
+    sub_rows = list(connection.execute(sub_sql, sub_params).fetchall())
+    if not sub_rows:
+        return fts_rows
+    corpus_count_sql = (
+        "SELECT COUNT(*) FROM memory_rows r JOIN memory_access a ON a.id = r.id WHERE "
+        + " AND ".join(filters)
+    )
+    corpus_size = int(connection.execute(corpus_count_sql, filter_params).fetchone()[0])
+    ranked_sub = _rank_short_rows(sub_rows, short_terms, corpus_size)
+    return [*fts_rows, *ranked_sub[sub_offset : sub_offset + remaining]]
 
 
 def _row_filters(
@@ -843,7 +973,7 @@ def _search_batch(
     offset: int,
     tokenizer: str = "trigram",
     resolved_terms: list[str] | None = None,
-) -> list[sqlite3.Row]:
+) -> list[Any]:
     filters, filter_params = _row_filters(
         source=source, tenant=tenant, temporal_sql=temporal_sql, temporal_params=temporal_params
     )
@@ -886,8 +1016,22 @@ def _search_batch(
             return []
         return list(cursor.fetchall())
     # A trigram index cannot match a term under three characters, so those
-    # terms are a substring OR over the same fields. FTS hits come first in
-    # rank order, then the substring-only hits by id; one row appears once.
+    # terms are a substring OR over the same fields. When the query contains
+    # CJK, rank substring-only hits by short-term BM25 (id only as tie-breaker)
+    # while keeping FTS-matched rows first in their exact bm25 order. Queries
+    # without CJK keep the exact pre-change SQL and ordering.
+    if _has_cjk(needle):
+        return _search_cjk_short_batch(
+            connection,
+            fts_select=fts_select,
+            match=match,
+            short_terms=short_terms,
+            filters=filters,
+            filter_params=filter_params,
+            limit=limit,
+            offset=offset,
+        )
+
     clause, clause_params = _short_terms_clause(_SUBSTRING_COLUMNS, short_terms)
     substring_where = [clause, *filters]
     substring_params: list[Any] = [*clause_params, *filter_params]
@@ -923,6 +1067,21 @@ class _FtsRowsCursor(Protocol):
     def fetchall(self) -> list[sqlite3.Row]: ...
 
 
+def _fts_cursor_exec(
+    connection: sqlite3.Connection,
+    match: str,
+    run: Callable[[str], sqlite3.Cursor],
+) -> _FtsRowsCursor | None:
+    """Run one FTS statement via ``run_fts_match`` when ``memfw`` is importable."""
+
+    _ = connection
+    try:
+        from memfw.ports.fts import run_fts_match
+    except ModuleNotFoundError:
+        return run(match)
+    return run_fts_match(match, run)
+
+
 def _fts_cursor(
     connection: sqlite3.Connection,
     sql: str,
@@ -931,11 +1090,7 @@ def _fts_cursor(
 ) -> _FtsRowsCursor:
     """Run one FTS statement. A standalone copy has no ``memfw`` and executes once."""
 
-    try:
-        from memfw.ports.fts import run_fts_match
-    except ModuleNotFoundError:
-        return connection.execute(sql, bind(match))
-    cursor = run_fts_match(match, lambda expr: connection.execute(sql, bind(expr)))
+    cursor = _fts_cursor_exec(connection, match, lambda expr: connection.execute(sql, bind(expr)))
     if cursor is not None:
         return cursor
 
@@ -1092,7 +1247,7 @@ def _alias_expansion(
 
 
 def _build_search_results(
-    matched: list[sqlite3.Row],
+    matched: Sequence[Any],
     payloads: list[dict[str, Any]],
     *,
     base: Path,
@@ -1105,11 +1260,24 @@ def _build_search_results(
 ) -> list[dict[str, Any]]:
     items: list[dict[str, Any]] = []
     previous_score: float | None = None
+    fts_floor: float | None = None
     for rank, (row, payload) in enumerate(zip(matched, payloads, strict=True)):
-        score, raw_score, _used_bm25 = _score_from_raw(row["raw_score"], rank)
-        if raw_score is None and previous_score is not None:
-            # A substring hit ranked after bm25 hits never outscores them.
-            score = min(score, previous_score)
+        short_score = row["short_score"] if "short_score" in row.keys() else None
+        if row["raw_score"] is not None:
+            score, raw_score, _used_bm25 = _score_from_raw(row["raw_score"], rank)
+            fts_floor = score
+        elif short_score is not None:
+            rel = max(0.0, float(short_score))
+            norm = rel / (1.0 + rel)
+            score = fts_floor * norm if fts_floor is not None else norm
+            if previous_score is not None:
+                score = min(score, previous_score)
+            raw_score = None
+        else:
+            score, raw_score, _used_bm25 = _score_from_raw(None, rank)
+            if previous_score is not None:
+                # A substring hit ranked after bm25 hits never outscores them.
+                score = min(score, previous_score)
         previous_score = score
         summary = _collapsed(
             str(row["summary"] or "") or str(row["search_body"] or ""), MAX_SUMMARY_CHARS
@@ -1253,9 +1421,9 @@ def search_vault(
         pool = MAX_LIMIT if concepts.is_dir() and not concepts.is_symlink() else limit
         batch = max(pool, MAX_LIMIT)
         offset = 0
-        matched_memories: list[sqlite3.Row] = []
+        matched_memories: list[Any] = []
         memory_payloads: list[dict[str, Any]] = []
-        matched_events: list[sqlite3.Row] = []
+        matched_events: list[Any] = []
         event_payloads: list[dict[str, Any]] = []
         while True:
             rows = _search_batch(
