@@ -6,6 +6,7 @@ Target spec: Open Knowledge Format v0.3 pinned to commit
 
 from __future__ import annotations
 
+import json
 import os
 import posixpath
 import re
@@ -23,9 +24,11 @@ from yaml.nodes import Node
 
 OKF_V03_VERSION = "0.3"
 OKF_SPEC_COMMIT = "527e81aff55992be21507e97004286789126f88c"
+MAX_BUNDLE_ENTRIES = 10_000
+MAX_BUNDLE_FILE_BYTES = 2 * 1024 * 1024
 SUPPORTED_OKF_VERSIONS = frozenset({"0.2", "0.3"})
 RESERVED_FILES = frozenset({"index.md", "log.md"})
-BUNDLE_METADATA_FILES = frozenset({"manifest.json"})
+BUNDLE_METADATA_FILES = frozenset({"manifest.json", "normalize.diff"})
 MEMFW_PREFIX = "x-memfw-"
 
 FRONTMATTER_RE = re.compile(r"\A---\r?\n(.*?)\r?\n---(?:\r?\n|\Z)", re.S)
@@ -221,31 +224,54 @@ def parse_frontmatter(text: str) -> tuple[dict[str, Any] | None, str, str | None
     return loaded, text[match.end() :], None
 
 
-def bundle_index_issues(data: bytes | None) -> list[str]:
-    """Validate the root index, preserving the v0.2 version-only frontmatter."""
+def parse_bundle_manifest(data: bytes | None) -> dict[str, Any]:
     if data is None:
-        return ["okf_missing_index"]
+        return {}
+    manifest = json.loads(data.decode("utf-8"))
+    if not isinstance(manifest, dict):
+        raise ValueError("expected an object")
+    return manifest
+
+
+@dataclass(frozen=True, slots=True)
+class BundleIndexCheck:
+    issues: list[str]
+    required_on_import: bool
+
+
+def check_bundle_index(data: bytes | None, manifest_version: object = None) -> BundleIndexCheck:
+    """Check root metadata and version agreement, including the legacy import exception."""
+    front = None
     try:
-        front, _, error = parse_frontmatter(data.decode("utf-8"))
+        if data is not None:
+            front, _, _ = parse_frontmatter(data.decode("utf-8"))
     except UnicodeDecodeError:
-        return ["okf_invalid_index"]
-    if front is None or error is not None:
-        return ["okf_invalid_index"]
-    version = front.get("okf_version")
-    if str(version) == "0.2":
-        return []
-    if str(version) != OKF_V03_VERSION:
-        return ["okf_index_field:okf_version"]
-    return [
-        f"okf_index_field:{key}" for key in ("title", "description")
-        if not isinstance(front.get(key), str) or not front[key].strip()
-    ] + (
-        ["okf_index_field:license"]
-        if "license" in front and (
-            not isinstance(front["license"], str) or not front["license"].strip()
-        )
-        else []
+        pass
+    index_version = front.get("okf_version") if front is not None else None
+    manifest_v03 = str(manifest_version) == OKF_V03_VERSION
+    index_v03 = str(index_version) == OKF_V03_VERSION
+    mismatch = (
+        manifest_version is not None and index_version is not None
+        and str(manifest_version) != str(index_version)
     )
+    issues: list[str] = []
+    if mismatch:
+        issues.append("okf_version_mismatch")
+    if data is None:
+        issues.append("okf_missing_index")
+    elif front is None:
+        issues.append("okf_invalid_index")
+    elif index_v03:
+        fields = ["title", "description"]
+        if "license" in front:
+            fields.append("license")
+        issues.extend(
+            f"okf_index_field:{key}" for key in fields
+            if not isinstance(front.get(key), str) or not front[key].strip()
+        )
+    elif str(index_version) != "0.2":
+        issues.append("okf_index_field:okf_version")
+    return BundleIndexCheck(issues, manifest_v03 or index_v03 or mismatch)
 
 
 def normalize_tags_value(raw: Any) -> list[str]:
@@ -427,8 +453,8 @@ def read_relative_file_nofollow(
 def walk_bundle_nofollow(
     root: Path,
     *,
-    max_entries: int = 10_000,
-    max_file_bytes: int = 2 * 1024 * 1024,
+    max_entries: int = MAX_BUNDLE_ENTRIES,
+    max_file_bytes: int = MAX_BUNDLE_FILE_BYTES,
 ) -> dict[str, bytes]:
     """Read every regular file under ``root`` using ``dir_fd`` + ``O_NOFOLLOW``.
 

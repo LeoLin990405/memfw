@@ -1,4 +1,4 @@
-"""Import an OKF v0.2 bundle as staged memory candidates (an Ingestor).
+"""Import an OKF v0.2 or v0.3 bundle as staged memory candidates (an Ingestor).
 
 The importer is the inverse of :mod:`memfw.okf.export`, with one rule the
 export does not need: **it never writes the authoritative vault.** Every
@@ -12,8 +12,8 @@ in-memory snapshot; nothing is read through a path again. The snapshot is
 refused as a whole if it has a symlink that leaves the bundle, a symlinked
 concept or manifest, a non-regular file, invalid UTF-8, a file over its size
 cap, or frontmatter with YAML anchors or aliases (alias bombs, recursive
-nodes). It is then checked by :func:`validate_okf_bundle` on a private copy of
-those same bytes. Staging is all-or-nothing: every candidate document is built
+nodes). The bundle validator checks those same bytes. Staging is all-or-nothing:
+every candidate document is built
 before the first one is published, and a failure while publishing removes the
 files this run already wrote.
 
@@ -29,7 +29,6 @@ import json
 import os
 import re
 import stat
-import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -61,9 +60,10 @@ from memfw.storage.candidate_staging import (
     unpublish_candidate,
 )
 
-from .export import RESERVED, OkfValidation, _validate_bundle
+from .export import RESERVED, OkfValidation, _validate_bundle_snapshot
 from .profile import (
     FRONTMATTER_RE,
+    MAX_BUNDLE_ENTRIES,
     MEMFW_CONCEPT_EXTENSION_KEYS,
     OKF_STANDARD_KEYS,
     NoAliasLoader,
@@ -80,8 +80,6 @@ _BUNDLE_KEY_CANONICAL_RE = re.compile(r"^okf:([0-9a-f]{8}):([0-9a-f]{8})$")
 MAX_CONCEPT_BYTES = MAX_CANDIDATE_BYTES
 #: ``manifest.json``, ``index.md`` and ``log.md`` grow with the bundle.
 MAX_NAVIGATION_BYTES = 1024 * 1024
-#: Entries (files and directories) one bundle may hold.
-MAX_BUNDLE_ENTRIES = 10_000
 #: Largest rendered candidate file; frontmatter cannot grow past this.
 MAX_RENDERED_BYTES = 2 * MAX_CANDIDATE_BYTES
 #: OKF frontmatter keys the export writes and the importer maps (v0.2 + v0.3 profile).
@@ -326,18 +324,6 @@ def _parse_concept(rel: str, data: bytes) -> tuple[dict[str, Any], str]:
     return front, text[match.end() :].strip()
 
 
-def _validate_snapshot(snapshot: _Snapshot) -> OkfValidation:
-    """Run the OKF validator over a private copy of exactly the bytes read."""
-    with tempfile.TemporaryDirectory(prefix="memfw-okf-import-") as scratch:
-        copy_root = Path(scratch) / "bundle"
-        copy_root.mkdir()
-        for rel, data in snapshot.files.items():
-            target = copy_root / rel
-            target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_bytes(data)
-        return _validate_bundle(copy_root, require_index=False)
-
-
 def _json_safe(value: Any) -> Any:
     """Plain JSON data, so YAML scalars (dates, odd keys) render safely."""
     return json.loads(json.dumps(value, ensure_ascii=False, default=str))
@@ -347,17 +333,6 @@ def _text(value: Any) -> str | None:
     if isinstance(value, str) and value.strip():
         return value
     return None
-
-
-def _manifest(snapshot: _Snapshot) -> dict[str, Any]:
-    data = snapshot.files.get("manifest.json")
-    if data is None:
-        return {}
-    try:
-        parsed = json.loads(data.decode("utf-8"))
-    except (ValueError, RecursionError) as exc:
-        raise OkfImportError("bundle refused: unreadable manifest.json", [str(exc)]) from exc
-    return parsed if isinstance(parsed, dict) else {}
 
 
 def _bundle_id(base: Path, manifest: dict[str, Any]) -> str:
@@ -657,7 +632,7 @@ def import_okf(
             parse_errors.append(str(exc))
     if parse_errors:
         raise OkfImportError("bundle refused: OKF validation failed", parse_errors)
-    validation = _validate_snapshot(snapshot)
+    validation, manifest = _validate_bundle_snapshot(snapshot.files, require_index=False)
     if not validation.valid:
         raise OkfImportError("bundle refused: OKF validation failed", validation.errors)
 
@@ -668,7 +643,7 @@ def import_okf(
     candidate_dir = vault_root / CANDIDATE_DIR
 
     base = snapshot.base
-    bundle_id = _bundle_id(base, _manifest(snapshot))
+    bundle_id = _bundle_id(base, manifest)
     source = f"okf:{_slug(base.name, 64)}"
     bundle_key = format_bundle_key(bundle_id)
     result = OkfImportResult(

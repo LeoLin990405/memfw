@@ -38,9 +38,10 @@ from .profile import (
     TYPE_NORMALIZATION_MAP,
     VALID_TYPES,
     WikilinkStats,
-    bundle_index_issues,
+    check_bundle_index,
     convert_wikilinks,
     is_absent,
+    parse_bundle_manifest,
     parse_frontmatter,
     walk_bundle_nofollow,
 )
@@ -577,24 +578,27 @@ def _write_bundle(
 
 def validate_okf_bundle(path: Path | str) -> OkfValidation:
     """Validate an OKF v0.2/v0.3 bundle using ``O_NOFOLLOW`` safe reads."""
-    return _validate_bundle(path, require_index=True)
-
-
-def _validate_bundle(path: Path | str, *, require_index: bool) -> OkfValidation:
     bundle = Path(path)
-    errors: list[str] = []
-    warnings: list[str] = []
-    types: Counter[str] = Counter()
     if bundle.is_symlink() or not bundle.is_dir():
         return OkfValidation(False, 0, [f"not a directory: {bundle}"])
     try:
         snapshot = walk_bundle_nofollow(bundle)
     except (OSError, ValueError) as exc:
         return OkfValidation(False, 0, [str(exc)])
+    validation, _ = _validate_bundle_snapshot(snapshot, require_index=True)
+    return validation
 
+
+def _validate_bundle_snapshot(
+    snapshot: dict[str, bytes], *, require_index: bool,
+) -> tuple[OkfValidation, dict[str, Any]]:
+    """Validate already-read bundle bytes and return the manifest used for validation."""
+    errors: list[str] = []
+    warnings: list[str] = []
+    types: Counter[str] = Counter()
     concept_count = 0
     for rel, raw_bytes in sorted(snapshot.items()):
-        if not rel.endswith(".md"):
+        if not rel.endswith(".md") or any(part.startswith(".") for part in rel.split("/")):
             continue
         name = rel.rsplit("/", 1)[-1]
         if name in RESERVED:
@@ -617,27 +621,24 @@ def _validate_bundle(path: Path | str, *, require_index: bool) -> OkfValidation:
             errors.append(f"{rel}: missing non-empty type")
             continue
         types[concept_type.strip()] += 1
-    index_findings = [
-        f"index.md: {issue}" for issue in bundle_index_issues(snapshot.get("index.md"))
-    ]
-    (errors if require_index else warnings).extend(index_findings)
-    manifest_bytes = snapshot.get("manifest.json")
-    if manifest_bytes is not None:
-        try:
-            manifest = json.loads(manifest_bytes.decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-            errors.append(f"manifest.json: invalid JSON: {exc}")
-        else:
-            if not isinstance(manifest, dict):
-                errors.append("manifest.json: expected an object")
-            else:
-                declared = manifest.get("concept_count")
-                if declared is not None and declared != concept_count:
-                    errors.append(f"manifest.json: concept_count {declared} != {concept_count}")
+    manifest: dict[str, Any] = {}
+    try:
+        manifest = parse_bundle_manifest(snapshot.get("manifest.json"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        errors.append(f"manifest.json: invalid JSON: {exc}")
+    except (ValueError, RecursionError) as exc:
+        errors.append(f"manifest.json: {exc}")
+    declared = manifest.get("concept_count")
+    if declared is not None and declared != concept_count:
+        errors.append(f"manifest.json: concept_count {declared} != {concept_count}")
+
+    index_check = check_bundle_index(snapshot.get("index.md"), manifest.get("okf_version"))
+    index_findings = [f"index.md: {issue}" for issue in index_check.issues]
+    (errors if require_index or index_check.required_on_import else warnings).extend(index_findings)
     return OkfValidation(
         valid=not errors,
         concept_count=concept_count,
         errors=errors,
         warnings=warnings,
         type_counts=dict(types),
-    )
+    ), manifest

@@ -41,7 +41,8 @@ def _write_min_bundle(bundle: Path, concept_text: str) -> None:
         encoding="utf-8",
     )
     (bundle / "index.md").write_text(
-        "---\ntype: index\ntitle: Index\ndescription: Index\n---\n\n- [c](c.md)\n",
+        '---\nokf_version: "0.3"\ntype: index\ntitle: Index\ndescription: Index\n---\n'
+        "\n- [c](c.md)\n",
         encoding="utf-8",
     )
     (bundle / "log.md").write_text("# Log\n", encoding="utf-8")

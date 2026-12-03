@@ -25,12 +25,13 @@ from .profile import (
     UNPREFIXED_TO_MEMFW,
     VALID_STATUSES,
     VALID_TYPES,
-    bundle_index_issues,
     canonical_compare_value,
+    check_bundle_index,
     has_wikilinks_only,
     is_absent,
     is_valid_date_or_offset_datetime,
     normalize_tags_value,
+    parse_bundle_manifest,
     parse_frontmatter,
     read_regular_file_nofollow,
     read_relative_file_nofollow,
@@ -355,9 +356,15 @@ def lint_okf(
             except ValueError as exc:
                 raise OkfLintInputError(f"cannot read bundle: {exc}") from exc
             index_bytes = snapshot.get("index.md")
+            try:
+                manifest = parse_bundle_manifest(snapshot.get("manifest.json"))
+            except (ValueError, RecursionError):
+                errors.append(OkfLintFinding(file="manifest.json", code="okf_invalid_manifest"))
+                manifest = {}
+            index_check = check_bundle_index(index_bytes, manifest.get("okf_version"))
             errors.extend(
                 OkfLintFinding(file="index.md", code=issue)
-                for issue in bundle_index_issues(index_bytes)
+                for issue in index_check.issues
             )
             ignore_patterns = _extract_ignore_patterns(index_bytes)
             for rel, data in sorted(snapshot.items()):

@@ -10,30 +10,37 @@ unified diff (``normalize.diff``).
 from __future__ import annotations
 
 import difflib
+import json
 import os
 import shutil
 import stat
 import tempfile
-from dataclasses import dataclass, field
-from pathlib import Path
+from collections import Counter
+from dataclasses import dataclass, field, replace
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 import yaml
 
+from .export import _validate_bundle_snapshot
 from .profile import (
     CONFLICT_SUFFIX_ALIASES,
+    MAX_BUNDLE_ENTRIES,
+    MAX_BUNDLE_FILE_BYTES,
     MEMFW_CONCEPT_EXTENSION_KEYS,
     MEMFW_PREFIX,
+    OKF_V03_VERSION,
     RESERVED_FILES,
     STATUS_NORMALIZATION_MAP,
     TYPE_NORMALIZATION_MAP,
     UNPREFIXED_TO_MEMFW,
     VALID_STATUSES,
     VALID_TYPES,
-    bundle_index_issues,
     canonical_compare_value,
+    check_bundle_index,
     is_absent,
     normalize_tags_value,
+    parse_bundle_manifest,
     parse_frontmatter,
     read_regular_file_nofollow,
     walk_bundle_nofollow,
@@ -137,13 +144,13 @@ def _render_frontmatter_and_body(front: dict[str, Any], body: str, original_text
     return f"---{eol}{header}{eol}---"
 
 
-def _make_reversible_unified_diff(rel: str, old_text: str, new_text: str) -> str:
+def _make_reversible_unified_diff(rel: str, old_text: str | None, new_text: str) -> str:
     """Emit a POSIX/GNU-patch-compatible unified diff (handles missing final newline)."""
     raw_lines = list(
         difflib.unified_diff(
-            old_text.splitlines(keepends=True),
+            (old_text or "").splitlines(keepends=True),
             new_text.splitlines(keepends=True),
-            fromfile=f"a/{rel}",
+            fromfile=f"a/{rel}" if old_text is not None else "/dev/null",
             tofile=f"b/{rel}",
         )
     )
@@ -156,19 +163,63 @@ def _make_reversible_unified_diff(rel: str, old_text: str, new_text: str) -> str
     return "".join(out)
 
 
-def _write_new_file_nofollow(path: Path, text: str) -> None:
-    """Write ``text`` to a brand-new file using ``O_NOFOLLOW | O_CREAT | O_EXCL``."""
+def _write_new_file_nofollow(path: Path, data: bytes) -> None:
+    """Write bytes to a brand-new file using ``O_NOFOLLOW | O_CREAT | O_EXCL``."""
     flags = (
         os.O_WRONLY
         | os.O_CREAT
         | os.O_EXCL
         | getattr(os, "O_NOFOLLOW", 0)
     )
-    fd = os.open(path, flags, 0o644)
-    try:
-        os.write(fd, text.encode("utf-8"))
-    finally:
-        os.close(fd)
+    with os.fdopen(os.open(path, flags, 0o644), "wb") as output:
+        output.write(data)
+
+
+def _normalize_root_index(text: str | None, bundle_name: str) -> str:
+    front, body, error = parse_frontmatter(text or "")
+    if error is not None:
+        raise ValueError("okf_invalid_index")
+    if text is not None and front is not None and front.get("okf_version") == OKF_V03_VERSION:
+        if not check_bundle_index(text.encode("utf-8")).issues:
+            return text
+
+    front = front or {}
+    front["okf_version"] = OKF_V03_VERSION
+    if not isinstance(front.get("title"), str) or not front["title"].strip():
+        front["title"] = bundle_name.strip() or "OKF bundle"
+    if not isinstance(front.get("description"), str) or not front["description"].strip():
+        front["description"] = "OKF migration draft."
+    if not isinstance(front.get("license"), str) or not front["license"].strip():
+        front.pop("license", None)
+
+    eol = "\r\n" if text and "\r\n" in text else "\n"
+    header = yaml.safe_dump(front, sort_keys=False, allow_unicode=True, width=100).strip()
+    header = header.replace("\n", eol)
+    if text is None:
+        body = f"{eol}# {front['title']}{eol}"
+    return f"---{eol}{header}{eol}---{eol}{body}"
+
+
+def _validate_draft(files: dict[str, bytes]) -> list[str]:
+    """Apply directory validation to the exact files prepared for publication."""
+    parents = {
+        parent.as_posix()
+        for rel in files
+        for parent in PurePosixPath(rel).parents
+        if parent.parts
+    }
+    if parents.intersection(files):
+        return ["okf_draft_path_conflict"]
+    if len(files) + len(parents) > MAX_BUNDLE_ENTRIES:
+        return ["okf_draft_too_many_entries"]
+    errors = [
+        f"{rel}: okf_draft_file_too_large"
+        for rel, data in sorted(files.items()) if len(data) > MAX_BUNDLE_FILE_BYTES
+    ]
+    if errors:
+        return errors
+    validation, _ = _validate_bundle_snapshot(files, require_index=True)
+    return [] if validation.valid else ["okf_invalid_migration_draft"]
 
 
 def normalize_concept_text(
@@ -369,7 +420,7 @@ def normalize_okf(
     output: Path | str | None = None,
     dry_run: bool = False,
 ) -> OkfNormalizeResult:
-    """Normalize a Markdown file or bundle directory into a brand-new ``output`` + unified diff.
+    """Normalize a concept or prepare a v0.3 bundle migration draft with a unified diff.
 
     **Never overwrites ``source`` in place.** Refuses any overlapping path
     (including case-insensitive macOS aliases), refuses symlinked or non-empty
@@ -410,18 +461,15 @@ def normalize_okf(
                 f"default sibling output already exists: {out_path.name}; pass explicit --out"
             )
 
-    file_entries: dict[str, bytes]
-    if stat.S_ISDIR(src_st.st_mode):
+    source_is_bundle = stat.S_ISDIR(src_st.st_mode)
+    if source_is_bundle:
         file_entries = walk_bundle_nofollow(src_resolved)
     else:
         file_entries = {src_resolved.name: read_regular_file_nofollow(src_resolved)}
 
     planned_outputs: list[tuple[str, str, OkfNormalizeItem]] = []
     errors: list[str] = []
-    warnings = (
-        [f"index.md: {issue}" for issue in bundle_index_issues(file_entries.get("index.md"))]
-        if stat.S_ISDIR(src_st.st_mode) else []
-    )
+    warnings: list[str] = []
     for rel, raw_bytes in sorted(file_entries.items()):
         name = Path(rel).name
         if not rel.endswith(".md") or name in RESERVED_FILES:
@@ -437,7 +485,50 @@ def normalize_okf(
             continue
         planned_outputs.append((rel, rendered, item))
 
-    combined_diff = "".join(item.diff for _, _, item in planned_outputs if item.diff)
+    draft_files = {rel: rendered.encode("utf-8") for rel, rendered, _ in planned_outputs}
+    diffs = [item.diff for _, _, item in planned_outputs if item.diff]
+    if source_is_bundle:
+        # Preserve navigation and attached files at the same relative paths.
+        draft_files = {**file_entries, **draft_files}
+        draft_files.pop("normalize.diff", None)
+
+        raw_manifest = file_entries.get("manifest.json")
+        manifest: dict[str, Any] = {}
+        try:
+            manifest = parse_bundle_manifest(raw_manifest)
+        except (ValueError, RecursionError):
+            errors.append("manifest.json: okf_invalid_manifest")
+
+        raw_index = file_entries.get("index.md")
+        index_check = check_bundle_index(raw_index, manifest.get("okf_version"))
+        warnings.extend(f"index.md: {issue}" for issue in index_check.issues)
+        try:
+            old_index = raw_index.decode("utf-8") if raw_index is not None else None
+            new_index = _normalize_root_index(old_index, src_resolved.name)
+        except ValueError:
+            errors.append("index.md: okf_invalid_index")
+        else:
+            draft_files["index.md"] = new_index.encode("utf-8")
+            diffs.append(_make_reversible_unified_diff("index.md", old_index, new_index))
+
+        if raw_manifest is not None and not errors:
+            manifest["okf_version"] = OKF_V03_VERSION
+            manifest["concept_count"] = len(planned_outputs)
+            if "type_counts" in manifest:
+                manifest["type_counts"] = dict(
+                    Counter(item.type_after for _, _, item in planned_outputs)
+                )
+            for key in ("valid", "invalid_count", "errors", "warnings", "wikilinks"):
+                manifest.pop(key, None)
+            old_manifest = raw_manifest.decode("utf-8")
+            new_manifest = json.dumps(manifest, ensure_ascii=True, indent=2) + "\n"
+            draft_files["manifest.json"] = new_manifest.encode("utf-8")
+            diffs.append(_make_reversible_unified_diff("manifest.json", old_manifest, new_manifest))
+
+    combined_diff = "".join(diffs)
+    draft_files["normalize.diff"] = combined_diff.encode("utf-8")
+    if source_is_bundle and not errors:
+        errors.extend(_validate_draft(draft_files))
 
     if dry_run or out_path is None or errors:
         return OkfNormalizeResult(
@@ -446,7 +537,7 @@ def normalize_okf(
             diff_path=None,
             items=[item for _, _, item in planned_outputs],
             errors=errors,
-            unified_diff=combined_diff,
+            unified_diff="" if errors else combined_diff,
             warnings=warnings,
         )
 
@@ -454,24 +545,10 @@ def normalize_okf(
     out_resolved.parent.mkdir(parents=True, exist_ok=True)
     stage_dir = Path(tempfile.mkdtemp(prefix=f".{out_resolved.name}.tmp-", dir=out_resolved.parent))
     try:
-        written_items: list[OkfNormalizeItem] = []
-        for rel, rendered, item in planned_outputs:
+        for rel, data in draft_files.items():
             target_file = stage_dir / rel
             target_file.parent.mkdir(parents=True, exist_ok=True)
-            _write_new_file_nofollow(target_file, rendered)
-            written_items.append(
-                OkfNormalizeItem(
-                    file=item.file,
-                    changed=item.changed,
-                    type_after=item.type_after,
-                    status_after=item.status_after,
-                    unmapped_status=item.unmapped_status,
-                    diff=item.diff,
-                    output_file=rel,
-                )
-            )
-        _write_new_file_nofollow(stage_dir / "normalize.diff", combined_diff)
-
+            _write_new_file_nofollow(target_file, data)
         # Re-check overlap and publish atomically.
         if _same_or_overlapping(src_resolved, out_resolved):
             raise ValueError("refusing overlapping output path")
@@ -489,7 +566,7 @@ def normalize_okf(
         dry_run=False,
         output_dir=out_path,
         diff_path=diff_file,
-        items=written_items,
+        items=[replace(item, output_file=rel) for rel, _, item in planned_outputs],
         errors=[],
         unified_diff=combined_diff,
         warnings=warnings,
