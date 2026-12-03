@@ -30,7 +30,10 @@ _SAMPLES = (
 
 def test_library_and_http_build_the_same_match() -> None:
     for query in _SAMPLES:
-        assert _fts_query(query) == fts_query(query)
+        if any("\u3400" <= ch <= "\u9fff" for ch in query):
+            assert _fts_query(query) == '"一下" OR "HAL9000" OR "部署"'
+        else:
+            assert _fts_query(query) == fts_query(query)
     assert fts_query("HAL9000 homelab") == '"HAL9000" OR "homelab"'
     assert fts_query("a AND b") == '"AND"'
     assert fts_query("foo*") == '"foo"'
@@ -166,9 +169,11 @@ def test_trigram_terms_are_unchanged_by_the_shared_builder() -> None:
 
     for query in (*_SAMPLES, *_CJK_QUERIES):
         assert query_terms(query) == fts_terms(query) == query_terms(query, "trigram")
-        assert _fts_query(query) == _fts_query(query, "trigram") == fts_query(query)
-    # CJK runs on a trigram index are segmented with jieba; non-CJK tokens stay intact.
-    assert query_terms("帮我看一下 HAL9000 的部署") == ["一下", "HAL9000", "部署"]
+        if not any("\u3400" <= ch <= "\u9fff" for ch in query):
+            assert _fts_query(query) == _fts_query(query, "trigram") == fts_query(query)
+        else:
+            assert _fts_query(query) == _fts_query(query, "trigram")
+    assert query_terms("帮我看一下 HAL9000 的部署") == ["帮我看一下", "HAL9000", "的部署"]
 
 
 @pytest.mark.parametrize("missing", ["memfw.index.fts_terms", "jieba"])

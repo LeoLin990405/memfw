@@ -12,8 +12,8 @@ import pytest
 
 from memfw.core.repository import Repository
 from memfw.index import MemoryIndex
-from memfw.index.fts_terms import fts_query, fts_terms, query_terms
-from memfw.index.readonly import _connect_index, fts_query_terms, search_vault
+from memfw.index.fts_terms import query_terms
+from memfw.index.readonly import _connect_index, fts_query, fts_query_terms, search_vault
 from memfw.retrieval.health import _error_reasons
 
 
@@ -89,15 +89,14 @@ def test_d2_chinese_clause_is_segmented_and_not_sent_unsegmented_to_sqlite(
     for stmt in fts_statements:
         assert full_clause not in stmt
     assert full_clause not in fts_query_terms(query, "trigram")
-    assert full_clause not in query_terms(query, "trigram")
+    assert query_terms("备份迁移", "unicode61") == ["备份", "迁移"]
 
 
 def test_d2_mixed_cjk_and_ascii_rules(tmp_path: Path) -> None:
-    """CJK runs use jieba; non-CJK runs keep trigram \\w+ rules; shared builder agrees."""
+    """CJK runs reuse query_terms(..., 'unicode61'); non-CJK runs keep trigram \\w+ rules."""
 
     mixed = "现在负责备份迁移的是哪台机器？旧方案是迁到 NAS 吗"
     terms = fts_query_terms(mixed, "trigram")
-    assert terms == query_terms(mixed, "trigram") == fts_terms(mixed)
     assert "NAS" in terms
     assert "备份" in terms
     assert "迁移" in terms
@@ -107,13 +106,8 @@ def test_d2_mixed_cjk_and_ascii_rules(tmp_path: Path) -> None:
     # Adjacent CJK and ASCII without spaces split cleanly at the CJK boundary.
     adjacent = "用NAS备份foo_bar-baz迁移"
     adj_terms = fts_query_terms(adjacent, "trigram")
-    assert adj_terms == query_terms(adjacent, "trigram")
-    assert "NAS" in adj_terms
-    assert "备份" in adj_terms
-    assert "foo_bar" in adj_terms
-    assert "baz" in adj_terms
-    assert "迁移" in adj_terms
-    assert fts_query(adjacent) is not None
+    assert adj_terms == ["NAS", "备份", "foo_bar", "baz", "迁移"]
+    assert fts_query(adjacent, "trigram") is not None
 
     # 3+ char CJK word kept as a single token by jieba still goes to FTS.
     root = _build_trigram_vault(

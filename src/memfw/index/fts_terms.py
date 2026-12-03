@@ -14,25 +14,17 @@ import re
 from collections.abc import Callable
 
 _TERM = re.compile(r"\w+", re.UNICODE)
-_CJK_CHAR = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]")
-_CJK_SPLIT = re.compile(r"([\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]+)")
 MAX_TERMS = 16
 
 
-def has_cjk(text: str) -> bool:
-    """Whether ``text`` contains any CJK Unified Ideograph character."""
-
-    return _CJK_CHAR.search(text) is not None
-
-
 def jieba_segmenter() -> Callable[[str], list[str]]:
-    """Segmenter used to store and to query a unicode61 index (and CJK runs on trigram)."""
+    """Segmenter used to store and to query a unicode61 index."""
 
     try:
         import jieba
     except ImportError as exc:
         raise RuntimeError(
-            "jieba is required for CJK query segmentation and the unicode61 fallback; "
+            "SQLite FTS5 trigram is unavailable and jieba is required for the unicode61 fallback; "
             "install the declared jieba dependency"
         ) from exc
     return lambda text: [token for token in jieba.lcut(text, cut_all=False) if token.strip()]
@@ -41,28 +33,15 @@ def jieba_segmenter() -> Callable[[str], list[str]]:
 def query_terms(query: str, tokenizer: str = "trigram") -> list[str]:
     """Terms ``fts_query_from_terms`` would quote for an index of ``tokenizer``.
 
-    A unicode61 index stores jieba segments, so the whole query is segmented
-    the same way. A trigram index keeps the ``\\w+`` regex rules on non-CJK
-    runs and segments each CJK run with ``jieba_segmenter()`` so a Chinese
-    clause is not passed to FTS5 as a single unsegmented term. Queries without
-    CJK never load jieba and produce the exact same terms as before. Both then
-    use the same length, casefold-dedupe and ``MAX_TERMS`` rules.
+    A trigram index stores raw text, so terms are the ``\\w+`` regex tokens.
+    A unicode61 index stores jieba segments, so the query is segmented the
+    same way. Both then use the same length, casefold-dedupe and
+    ``MAX_TERMS`` rules.
     """
 
     if tokenizer == "unicode61":
         return _choose(jieba_segmenter()(query))
-    if not has_cjk(query):
-        return _choose(_TERM.findall(query))
-    segment = jieba_segmenter()
-    tokens: list[str] = []
-    for piece in _CJK_SPLIT.split(query):
-        if not piece:
-            continue
-        if _CJK_CHAR.search(piece):
-            tokens.extend(segment(piece))
-        else:
-            tokens.extend(_TERM.findall(piece))
-    return _choose(tokens)
+    return _choose(_TERM.findall(query))
 
 
 def fts_match(query: str, tokenizer: str = "trigram") -> str | None:
@@ -116,9 +95,9 @@ def fts_terms(query: str) -> list[str]:
 
 
 def fts_query(query: str) -> str | None:
-    """Build the match string for a trigram index."""
+    """Build the match string from regex tokens. No CJK word segmentation."""
 
-    return fts_query_from_terms(query_terms(query, "trigram"))
+    return fts_query_from_terms(_TERM.findall(query))
 
 
 def split_short_terms(terms: list[str], tokenizer: str = "trigram") -> tuple[list[str], list[str]]:

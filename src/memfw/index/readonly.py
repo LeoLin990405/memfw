@@ -141,6 +141,7 @@ MAX_LIMIT = 50
 MAX_TERMS = 16
 _TERM = re.compile(r"\w+", re.UNICODE)
 _CJK_CHAR = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]")
+_CJK_SPLIT = re.compile(r"([\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]+)")
 MAX_SUMMARY_CHARS = 500
 INTERNAL_MESSAGE = "internal error"
 ERROR_CODES = {
@@ -594,12 +595,10 @@ visible_related = _legacy_visible_related
 # ---------------------------------------------------------------------------
 
 
-def _fts_terms(query: str) -> list[str]:
-    """Stdlib copy of the trigram rules in ``memfw.index.fts_terms.query_terms``."""
-
+def _choose_terms(tokens: Iterable[str]) -> list[str]:
     seen: set[str] = set()
     out: list[str] = []
-    for token in _TERM.findall(query):
+    for token in tokens:
         key = token.casefold()
         if len(token) < 2 or key in seen:
             continue
@@ -608,6 +607,12 @@ def _fts_terms(query: str) -> list[str]:
         if len(out) == MAX_TERMS:
             break
     return out
+
+
+def _fts_terms(query: str) -> list[str]:
+    """Stdlib copy of the trigram rules in ``memfw.index.fts_terms.query_terms``."""
+
+    return _choose_terms(_TERM.findall(query))
 
 
 def _has_cjk(text: str) -> bool:
@@ -644,8 +649,18 @@ def _resolve_query_terms(query: str, tokenizer: str = "trigram") -> tuple[list[s
         builder, note = _shared_query_terms(tokenizer)
         if builder is not None:
             try:
-                terms: list[str] = builder(query, tokenizer)
-                return terms, None
+                if tokenizer == "unicode61":
+                    terms: list[str] = builder(query, tokenizer)
+                    return terms, None
+                tokens: list[str] = []
+                for piece in _CJK_SPLIT.split(query):
+                    if not piece:
+                        continue
+                    if _CJK_CHAR.search(piece):
+                        tokens.extend(builder(piece, "unicode61"))
+                    else:
+                        tokens.extend(_TERM.findall(piece))
+                return _choose_terms(tokens), None
             except (ImportError, RuntimeError):
                 prefix = (
                     "unicode61 query terms unavailable"
