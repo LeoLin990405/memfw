@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import io
 import json
+import socket
+import sys
 import threading
 import time
 from collections.abc import Mapping
@@ -15,6 +17,37 @@ import yaml
 
 from memfw.core.repository import Repository
 from memfw.mcp.server import Gateway, main, serve
+
+_CONNECT = socket.socket.connect
+_CONNECT_EX = socket.socket.connect_ex
+_CREATE = socket.create_connection
+_GETADDRINFO = socket.getaddrinfo
+_LOOPBACK = frozenset({"127.0.0.1", "::1", "localhost"})
+
+
+@pytest.fixture(autouse=True)
+def _loopback_only(disable_network: None, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Narrow the suite's no-network guard to loopback fakes only."""
+
+    del disable_network
+
+    def host_of(address: Any) -> str:
+        return str(address[0]) if isinstance(address, tuple) and address else str(address)
+
+    def guard(real: Any, address_index: int) -> Any:
+        def call(*args: Any, **kwargs: Any) -> Any:
+            if host_of(args[address_index]) not in _LOOPBACK:
+                raise AssertionError("Tests must not open network sockets")
+            return real(*args, **kwargs)
+
+        return call
+
+    monkeypatch.setattr(socket.socket, "connect", guard(_CONNECT, 1))
+    monkeypatch.setattr(socket.socket, "connect_ex", guard(_CONNECT_EX, 1))
+    monkeypatch.setattr(socket, "create_connection", guard(_CREATE, 0))
+    monkeypatch.setattr(
+        socket, "getaddrinfo", lambda host, *a, **k: guard(_GETADDRINFO, 0)(host, *a, **k)
+    )
 
 # ---------------------------------------------------------------------------
 # Synthetic test factories (imported via ``module:callable`` from vault.yaml)
@@ -895,3 +928,327 @@ def test_d3_recall_runs_notes_gateway_in_parallel_with_memory(
     assert observed_started_during_memory["yes"] is True
     assert any(row["source"] == "notes" for row in payload["results"])
     assert any(row["source"] == "memory" for row in payload["results"])
+
+
+# ---------------------------------------------------------------------------
+# D4: SSH-reachable QMD factory (memfw_adapter_remote:notes_gateway_factory)
+# ---------------------------------------------------------------------------
+
+
+def test_d4_qmd_http_over_ssh_tunnel_end_to_end_notes_search_explore_recall(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from memfw_adapter_remote.fake import FakeQmdMcp
+
+    monkeypatch.delenv("MEMFW_MCP_CLEARANCE", raising=False)
+    monkeypatch.delenv("MEMFW_MCP_FLEET_COMPAT", raising=False)
+
+    fake_rows = [
+        {
+            "file": "qmd://notes-col/guides/pump-overview.md",
+            "title": "Pump Overview",
+            "score": 0.94,
+            "snippet": "Synthetic pump overview via loopback QMD.",
+            "privacy": "public",
+            "collection": "notes-col",
+        },
+        {
+            "file": "qmd://notes-col/guides/valve-specs.md",
+            "title": "Valve Specs",
+            "score": 0.82,
+            "snippet": "Synthetic valve specs via loopback QMD.",
+            "privacy": "shared",
+            "collection": "notes-col",
+        },
+        {
+            "file": "qmd://notes-col/private/local-only.md",
+            "title": "Private Note",
+            "score": 0.99,
+            "snippet": "Must be filtered by clearance.",
+            "privacy": "local-private",
+            "collection": "notes-col",
+        },
+        {
+            "file": "qmd://notes-col/legacy/no-privacy.md",
+            "title": "Unmarked Legacy Note",
+            "score": 0.91,
+            "snippet": "Missing privacy defaults to local-private.",
+            "collection": "notes-col",
+        },
+        {
+            "file": "qmd://fleet-memory/poison.md",
+            "title": "Forbidden Collection",
+            "score": 0.98,
+            "snippet": "Forbidden collection must never pass.",
+            "privacy": "public",
+            "collection": "fleet-memory",
+        },
+    ]
+    fake_docs = {
+        "qmd://notes-col/guides/pump-overview.md": (
+            "# Pump Overview\n\nDetails linking to [[guides/valve-specs]].\n\n"
+            "## Maintenance\n\nInspect seals.\n"
+        ),
+    }
+
+    with FakeQmdMcp(results=fake_rows, documents=fake_docs) as fake_qmd:
+        vault = _init_vault_with_memory(
+            tmp_path / "vault-d4-qmd",
+            {
+                "mcp": {
+                    "fleet_compat": True,
+                    "notes_gateway": {
+                        "factory": "memfw_adapter_remote:notes_gateway_factory",
+                        "options": {
+                            "backend": "qmd-http",
+                            "transport": "ssh-tunnel",
+                            "endpoint": fake_qmd.url,
+                            "collection": "notes-col",
+                        },
+                        "timeout_seconds": 5.0,
+                    },
+                }
+            },
+        )
+        gw = Gateway(vault)
+        try:
+            # 1) notes_search via source="qmd" and source="auto"
+            s_payload, s_err = _call_tool(
+                gw, "notes_search", {"query": "pump", "source": "qmd"}, capsys=capsys
+            )
+            assert s_err is False
+            assert s_payload["ok"] is True
+            assert [r["path"] for r in s_payload["results"]] == [
+                "guides/pump-overview.md",
+                "guides/valve-specs.md",
+            ]
+            assert s_payload["results"][0]["title"] == "Pump Overview"
+            assert "Synthetic pump overview" in s_payload["results"][0]["snippet"]
+
+            # 2) notes_explore: item 1 has doc, item 2 missing -> partial read_error, not isError
+            e_payload, e_err = _call_tool(
+                gw, "notes_explore", {"query": "pump", "source": "auto", "limit": 2}, capsys=capsys
+            )
+            assert e_err is False
+            assert e_payload["ok"] is True
+            assert e_payload["results"][0]["headings"]
+            assert e_payload["results"][0]["links"] == ["guides/valve-specs"]
+            assert "read_error" in e_payload["results"][1]
+            assert "source_error:notes_get" in e_payload["retrieval_health"]["reasons"]
+
+            # 3) recall includes source="notes" alongside memory
+            r_payload, r_err = _call_tool(
+                gw, "recall", {"query": "calibration", "limit": 10}, capsys=capsys
+            )
+            assert r_err is False
+            assert r_payload["ok"] is True
+            assert any(row["source"] == "memory" for row in r_payload["results"])
+            assert any(
+                row["source"] == "notes" and row["path"] == "guides/pump-overview.md"
+                for row in r_payload["results"]
+            )
+        finally:
+            gw.close_notes_gateway()
+
+
+def test_d4_ssh_stdin_json_notes_gateway_end_to_end(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("MEMFW_MCP_CLEARANCE", raising=False)
+    monkeypatch.delenv("MEMFW_MCP_FLEET_COMPAT", raising=False)
+
+    stub_script = tmp_path / "fake_ssh_notes.py"
+    stub_script.write_text(
+        "import json, sys\n"
+        "req = json.loads(sys.stdin.read())\n"
+        "op = req.get('op')\n"
+        "if op == 'notes_search':\n"
+        "    print(json.dumps({\n"
+        "        'ok': True,\n"
+        "        'collection': 'notes-col',\n"
+        "        'results': [\n"
+        "            {\n"
+        "                'path': 'guides/ssh-note.md',\n"
+        "                'title': 'SSH Synthetic Note',\n"
+        "                'score': 0.88,\n"
+        "                'snippet': 'Found over ssh-stdin-json.',\n"
+        "                'privacy': 'public',\n"
+        "                'collection': 'notes-col',\n"
+        "            },\n"
+        "            {\n"
+        "                'path': 'private/hidden.md',\n"
+        "                'title': 'Hidden',\n"
+        "                'score': 0.99,\n"
+        "                'snippet': 'Secret.',\n"
+        "                'privacy': 'local-private',\n"
+        "                'collection': 'notes-col',\n"
+        "            },\n"
+        "        ],\n"
+        "    }))\n"
+        "elif op == 'notes_read':\n"
+        "    if req.get('path') == 'guides/ssh-note.md':\n"
+        "        print(json.dumps({'ok': True, 'content': '# SSH Heading\\n\\nLink [[other]].'}))\n"
+        "    else:\n"
+        "        print(json.dumps({'ok': False, 'error_code': 'not_found'}))\n",
+        encoding="utf-8",
+    )
+
+    vault = _init_vault_with_memory(
+        tmp_path / "vault-d4-ssh",
+        {
+            "mcp": {
+                "fleet_compat": True,
+                "notes_gateway": {
+                    "factory": "memfw_adapter_remote:notes_gateway_factory",
+                    "options": {
+                        "backend": "ssh-stdin-json",
+                        "transport": "ssh-stdin-json",
+                        "ssh_command": [sys.executable, str(stub_script)],
+                        "collection": "notes-col",
+                    },
+                    "timeout_seconds": 5.0,
+                },
+            }
+        },
+    )
+    gw = Gateway(vault)
+    s_payload, s_err = _call_tool(
+        gw, "notes_search", {"query": "ssh", "source": "qmd"}, capsys=capsys
+    )
+    assert s_err is False
+    assert [r["path"] for r in s_payload["results"]] == ["guides/ssh-note.md"]
+
+    e_payload, e_err = _call_tool(
+        gw, "notes_explore", {"query": "ssh", "source": "qmd", "limit": 2}, capsys=capsys
+    )
+    assert e_err is False
+    assert e_payload["results"][0]["headings"][0]["text"] == "SSH Heading"
+    assert e_payload["results"][0]["links"] == ["other"]
+
+
+@pytest.mark.parametrize(
+    "bad_opts,canary",
+    [
+        (
+            {
+                "backend": "qmd-http",
+                "transport": "ssh-tunnel",
+                "endpoint": "http://192.0.2.10:8181/mcp",
+                "collection": "notes-col",
+            },
+            "192.0.2.10",
+        ),
+        (
+            {
+                "backend": "qmd-http",
+                "transport": "ssh-tunnel",
+                "endpoint": "http://127.0.0.1:8181/mcp",
+                "collection": "fleet-memory",
+            },
+            "fleet-memory",
+        ),
+        (
+            {
+                "backend": "qmd-http",
+                "transport": "ssh-tunnel",
+                "endpoint": "http://127.0.0.1:8181/mcp",
+                "collection": "notes-col",
+                "clearance": "public,local-private",
+            },
+            "local-private",
+        ),
+    ],
+)
+def test_d4_remote_notes_factory_rejects_unsafe_options_fail_closed(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    bad_opts: dict[str, Any],
+    canary: str,
+) -> None:
+    monkeypatch.delenv("MEMFW_MCP_CLEARANCE", raising=False)
+    monkeypatch.delenv("MEMFW_MCP_FLEET_COMPAT", raising=False)
+    vault = _init_vault(
+        tmp_path / "vault-d4-bad",
+        {
+            "mcp": {
+                "fleet_compat": True,
+                "notes_gateway": {
+                    "factory": "memfw_adapter_remote:notes_gateway_factory",
+                    "options": bad_opts,
+                },
+            }
+        },
+    )
+    gw = Gateway(vault)
+    payload, is_error = _call_tool(
+        gw, "notes_search", {"query": "pump", "source": "qmd"}, capsys=capsys
+    )
+    assert is_error is True
+    assert payload["ok"] is False
+    assert payload["reason_code"] == "config_error"
+    assert canary not in json.dumps(payload)
+
+
+def test_d4_remote_notes_factory_direct_validation_and_read_guards(
+    tmp_path: Path,
+) -> None:
+    from memfw_adapter_remote import notes_gateway_factory
+    from memfw_adapter_remote.fake import FakeQmdMcp
+
+    del tmp_path
+    with pytest.raises(ValueError):
+        notes_gateway_factory(
+            {
+                "backend": "qmd-http",
+                "transport": "ssh-tunnel",
+                "endpoint": "http://192.0.2.10:8181/mcp",
+            }
+        )
+    with pytest.raises(ValueError):
+        notes_gateway_factory(
+            {
+                "backend": "qmd-http",
+                "transport": "ssh-tunnel",
+                "endpoint": "http://127.0.0.1:8181/mcp",
+                "collection": "fleet-memory",
+            }
+        )
+    with pytest.raises(ValueError):
+        notes_gateway_factory(
+            {
+                "backend": "qmd-http",
+                "transport": "ssh-tunnel",
+                "endpoint": "http://127.0.0.1:8181/mcp",
+                "clearance": "public,local-private",
+            }
+        )
+
+    fake_docs = {
+        "qmd://notes-col/guides/ok.md": "# Ok\n\nBody.",
+        "qmd://notes-col/guides/huge.md": "a" * (301 * 1024),
+    }
+    with FakeQmdMcp(results=[], documents=fake_docs) as fake_qmd:
+        gw = notes_gateway_factory(
+            {
+                "backend": "qmd-http",
+                "transport": "ssh-tunnel",
+                "endpoint": fake_qmd.url,
+                "collection": "notes-col",
+            }
+        )
+        try:
+            assert gw.read("guides/ok.md") == "# Ok\n\nBody."
+            # Restart server -> 404 triggers automatic session re-handshake
+            fake_qmd.restart()
+            assert gw.read("guides/ok.md") == "# Ok\n\nBody."
+            # Over 300 KiB rejected
+            with pytest.raises(ValueError, match="maximum size"):
+                gw.read("guides/huge.md")
+            # Path traversal and forbidden collection rejected before network
+            with pytest.raises(ValueError):
+                gw.read("../etc/passwd")
+            with pytest.raises(ValueError):
+                gw.read("fleet-memory/secret.md")
+        finally:
+            gw.close()
