@@ -172,7 +172,8 @@ def test_d8_closing_with_metering_cited_ids_and_evidence_excludes_task(tmp_path:
     )
     wb = closing["writeback"]
     assert wb["cited_basis"] == "metering"
-    assert wb["cited_ids"] == ["m-0001", "m-0002", "p-0001", "task:t-1"]
+    # C2: unverifiable non-memory ids (task:t-1) are dropped on closing output.
+    assert wb["cited_ids"] == ["m-0001", "m-0002", "p-0001"]
     for s in wb["suggestions"]:
         assert "text" not in s
         # task:t-1 is excluded from evidence; memory ids are rewritten as mem:<id>.

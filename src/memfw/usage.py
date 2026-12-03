@@ -74,7 +74,7 @@ _CONTEXT_SCHEMA = (
     " slot TEXT NOT NULL, used_tokens_est INTEGER NOT NULL, overflow INTEGER NOT NULL,"
     " degraded TEXT NOT NULL, budget_tokens INTEGER NOT NULL, item_ids_json TEXT NOT NULL,"
     " cited_count INTEGER NOT NULL DEFAULT 0, suggestion_count INTEGER NOT NULL DEFAULT 0,"
-    " call_id TEXT NOT NULL DEFAULT '')",
+    " call_id TEXT NOT NULL DEFAULT '', scope_hash TEXT NOT NULL DEFAULT '')",
     "CREATE INDEX IF NOT EXISTS context_assemblies_at ON context_assemblies (at_epoch)",
     "CREATE INDEX IF NOT EXISTS context_assemblies_at_text ON context_assemblies (at)",
     "CREATE INDEX IF NOT EXISTS context_assemblies_session"
@@ -82,7 +82,7 @@ _CONTEXT_SCHEMA = (
     # ADR-engine-02: non-memory item ids reported via memory_used (scoped by session & app).
     "CREATE TABLE IF NOT EXISTS used_items ("
     " item_id TEXT NOT NULL, session_ref TEXT NOT NULL, app TEXT NOT NULL, at TEXT NOT NULL,"
-    " at_epoch REAL NOT NULL)",
+    " at_epoch REAL NOT NULL, scope_hash TEXT NOT NULL DEFAULT '')",
     "CREATE INDEX IF NOT EXISTS used_items_item ON used_items (item_id)",
     "CREATE INDEX IF NOT EXISTS used_items_at ON used_items (at_epoch)",
     "CREATE INDEX IF NOT EXISTS used_items_at_text ON used_items (at)",
@@ -236,6 +236,15 @@ class SqliteUsageSink:
         self._init_schema(connection)
         for statement in _CONTEXT_SCHEMA:
             connection.execute(statement)
+        for table in ("context_assemblies", "used_items"):
+            columns = {
+                str(row[1])
+                for row in connection.execute(f"PRAGMA table_info({table})").fetchall()
+            }
+            if "scope_hash" not in columns:
+                connection.execute(
+                    f"ALTER TABLE {table} ADD COLUMN scope_hash TEXT NOT NULL DEFAULT ''"
+                )
 
     def record(self, signal: UsageSignal) -> None:
         if not isinstance(signal, UsageSignal):
@@ -291,6 +300,7 @@ class SqliteUsageSink:
         pack_version: str,
         call_id: str,
         slots: Sequence[tuple[str, int, int, str, int, Sequence[str]]],
+        scope_hash: str = "",
     ) -> None:
         """Record one v=2 context assembly (one row per slot; ids and numbers only)."""
 
@@ -319,6 +329,7 @@ class SqliteUsageSink:
                 0,
                 0,
                 call_id,
+                scope_hash,
             )
             for slot_name, used_tokens_est, overflow, degraded, budget_tokens, item_ids in slots
         ]
@@ -331,8 +342,8 @@ class SqliteUsageSink:
                         "INSERT INTO context_assemblies ("
                         " at, at_epoch, app, session_ref, phase, pack_version, slot,"
                         " used_tokens_est, overflow, degraded, budget_tokens, item_ids_json,"
-                        " cited_count, suggestion_count, call_id"
-                        ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                        " cited_count, suggestion_count, call_id, scope_hash"
+                        ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                         rows,
                     )
                     self._prune_locked(connection, cutoff_epoch, cutoff_utc_iso, cutoff_bound_iso)
@@ -349,6 +360,7 @@ class SqliteUsageSink:
         call_id: str,
         cited_count: int,
         suggestion_count: int,
+        scope_hash: str = "",
     ) -> None:
         """Record one ``phase="closing"`` call (single row with ``slot="closing"``)."""
 
@@ -367,8 +379,8 @@ class SqliteUsageSink:
                         "INSERT INTO context_assemblies ("
                         " at, at_epoch, app, session_ref, phase, pack_version, slot,"
                         " used_tokens_est, overflow, degraded, budget_tokens, item_ids_json,"
-                        " cited_count, suggestion_count, call_id"
-                        ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                        " cited_count, suggestion_count, call_id, scope_hash"
+                        ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                         (
                             at_iso,
                             epoch,
@@ -385,6 +397,7 @@ class SqliteUsageSink:
                             int(cited_count),
                             int(suggestion_count),
                             call_id,
+                            scope_hash,
                         ),
                     )
                     self._prune_locked(connection, cutoff_epoch, cutoff_utc_iso, cutoff_bound_iso)
@@ -399,6 +412,7 @@ class SqliteUsageSink:
         session_ref: str,
         app: str,
         at: datetime,
+        scope_hash: str = "",
     ) -> None:
         """Record non-memory item ids reported by ``memory_used``."""
 
@@ -410,15 +424,16 @@ class SqliteUsageSink:
         at_iso = at.isoformat()
         epoch = at_utc.timestamp()
         cutoff_epoch, cutoff_utc_iso, cutoff_bound_iso = _cutoff_bounds(at_utc, self.max_age_days)
-        rows = [(item_id, session_ref, app, at_iso, epoch) for item_id in item_ids]
+        rows = [(item_id, session_ref, app, at_iso, epoch, scope_hash) for item_id in item_ids]
         try:
             with closing(sqlite3.connect(self.path, timeout=5.0)) as connection:
                 connection.execute("PRAGMA journal_mode = DELETE")
                 with connection:
                     self._init_context_schema(connection)
                     connection.executemany(
-                        "INSERT INTO used_items (item_id, session_ref, app, at, at_epoch)"
-                        " VALUES (?, ?, ?, ?, ?)",
+                        "INSERT INTO used_items"
+                        " (item_id, session_ref, app, at, at_epoch, scope_hash)"
+                        " VALUES (?, ?, ?, ?, ?, ?)",
                         rows,
                     )
                     self._prune_locked(connection, cutoff_epoch, cutoff_utc_iso, cutoff_bound_iso)
@@ -436,7 +451,8 @@ class SqliteUsageSink:
             with closing(sqlite3.connect(uri, uri=True)) as connection:
                 return connection.execute(sql, tuple(parameters)).fetchall()
         except sqlite3.OperationalError as exc:
-            if "no such table" in str(exc).lower():
+            lowered = str(exc).lower()
+            if "no such table" in lowered or "no such column" in lowered:
                 return []
             raise UsageStoreError("unreadable usage projection") from None
         except (sqlite3.Error, OSError):
@@ -449,24 +465,34 @@ class SqliteUsageSink:
         app: str,
         now: datetime | None = None,
         limit: int | None = None,
+        scope_hash: str | None = None,
     ) -> tuple[str, ...]:
         """Distinct item ids returned by ``memory_context`` for ``(session_ref, app)`` in window.
 
         Ordered by first returned time (earliest ``at_epoch``, then ``rowid``).
+        When ``scope_hash`` is provided, only rows matching that non-empty caller
+        authorization scope are returned (legacy rows with empty ``scope_hash``
+        fail closed).
         """
 
         moment = _require_utc(now, name="now") if now is not None else datetime.now(UTC)
         if not session_ref:
             return ()
+        if scope_hash is not None and not scope_hash:
+            return ()
         cutoff_epoch, cutoff_utc_iso, _ = _cutoff_bounds(moment, self.max_age_days)
-        rows = self._read_optional(
+        sql = (
             "SELECT item_ids_json FROM context_assemblies"
             " WHERE session_ref = ? AND app = ? AND slot != 'closing'"
             " AND at_epoch >= ?"
             " AND (julianday(at) IS NULL OR julianday(at) >= julianday(?))"
-            " ORDER BY at_epoch ASC, rowid ASC",
-            (session_ref, app, cutoff_epoch, cutoff_utc_iso),
         )
+        params: list[Any] = [session_ref, app, cutoff_epoch, cutoff_utc_iso]
+        if scope_hash is not None:
+            sql += " AND scope_hash = ?"
+            params.append(scope_hash)
+        sql += " ORDER BY at_epoch ASC, rowid ASC"
+        rows = self._read_optional(sql, params)
         seen: set[str] = set()
         ordered: list[str] = []
         for (raw_json,) in rows:
@@ -490,6 +516,7 @@ class SqliteUsageSink:
         session_ref: str,
         app: str,
         now: datetime | None = None,
+        scope_hash: str | None = None,
     ) -> tuple[str, ...]:
         """Distinct memory + item ids reported via ``memory_used`` for ``(session_ref, app)``."""
 
@@ -500,13 +527,19 @@ class SqliteUsageSink:
         seen: set[str] = set()
         ordered: list[str] = []
         for table, column in (("used", "memory_id"), ("used_items", "item_id")):
-            rows = self._read_optional(
+            if table == "used_items" and scope_hash is not None and not scope_hash:
+                continue
+            sql = (
                 f"SELECT {column} FROM {table}"
                 " WHERE session_ref = ? AND app = ? AND at_epoch >= ?"
                 " AND (julianday(at) IS NULL OR julianday(at) >= julianday(?))"
-                " ORDER BY at_epoch ASC, rowid ASC",
-                (session_ref, app, cutoff_epoch, cutoff_utc_iso),
             )
+            params: list[Any] = [session_ref, app, cutoff_epoch, cutoff_utc_iso]
+            if table == "used_items" and scope_hash is not None:
+                sql += " AND scope_hash = ?"
+                params.append(scope_hash)
+            sql += " ORDER BY at_epoch ASC, rowid ASC"
+            rows = self._read_optional(sql, params)
             for (item_id,) in rows:
                 if isinstance(item_id, str) and item_id not in seen:
                     seen.add(item_id)

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import os
 import sqlite3
 import threading
@@ -565,19 +567,31 @@ class Runtime:
                     returned_fn = getattr(sink, "returned_item_ids", None)
                     record_items_fn = getattr(sink, "record_used_items", None)
                     if callable(returned_fn) and callable(record_items_fn):
-                        returned = set(
-                            returned_fn(session_ref=ref, app=normalized_app, now=now)
-                        )
+                        from .search import _supports_kwarg
+
+                        scope_hash = self._context_scope_hash()
+                        returned_kwargs: dict[str, Any] = {
+                            "session_ref": ref,
+                            "app": normalized_app,
+                            "now": now,
+                        }
+                        if _supports_kwarg(returned_fn, "scope_hash"):
+                            returned_kwargs["scope_hash"] = scope_hash
+                        returned = set(returned_fn(**returned_kwargs))
                         kept_items = tuple(
-                            item for item in item_candidates if item in returned
+                            item
+                            for item in item_candidates
+                            if item in returned and self._item_report_visible(item)
                         )
                         if kept_items:
-                            record_items_fn(
-                                kept_items,
-                                session_ref=ref,
-                                app=normalized_app,
-                                at=now,
-                            )
+                            record_kwargs: dict[str, Any] = {
+                                "session_ref": ref,
+                                "app": normalized_app,
+                                "at": now,
+                            }
+                            if _supports_kwarg(record_items_fn, "scope_hash"):
+                                record_kwargs["scope_hash"] = scope_hash
+                            record_items_fn(kept_items, **record_kwargs)
                 except Exception:  # noqa: BLE001 - best effort; never alters the answer
                     pass
         return {"ok": True}
@@ -1844,6 +1858,55 @@ class Runtime:
             slot_budgets=slot_budgets,
         )
 
+    def _context_scope_hash(self) -> str:
+        """Opaque hash binding metering history rows to the caller's authorization scope."""
+
+        payload = {
+            "tenant": self.tenant,
+            "allowed_sources": sorted(set(self.allowed_sources)),
+            "clearance": None if self.clearance is None else sorted(self.clearance),
+        }
+        encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        return hashlib.sha256(encoded).hexdigest()
+
+    def _item_report_visible(self, item_id: str) -> bool:
+        """Re-verify current visibility for a non-memory item id reported via ``memory_used``."""
+
+        if item_id.startswith("task:"):
+            task_cfg = self.options().context_task
+            if task_cfg is None:
+                return False
+            effective_clearance = REMOTE_CLEARANCE if self.clearance is None else self.clearance
+            return admits(effective_clearance, task_cfg.privacy)
+        return True
+
+    @staticmethod
+    def _reverify_history_ids(
+        repository: Repository, item_ids: Sequence[str], keep: Keep
+    ) -> tuple[str, ...]:
+        """Re-verify historical ids against the current caller's vault scope and policy.
+
+        Unverifiable non-memory references (task, session, topic, external refs)
+        and deleted or unauthorized memories are dropped (fail closed).
+        """
+
+        kept: list[str] = []
+        seen: set[str] = set()
+        for item_id in item_ids:
+            if not isinstance(item_id, str) or item_id in seen:
+                continue
+            if not MEMORY_ID_RULE.fullmatch(item_id):
+                continue
+            try:
+                document = repository.get(item_id)
+            except (MemfwError, OSError, UnicodeDecodeError, ValueError):
+                continue
+            if not keep(document):
+                continue
+            seen.add(item_id)
+            kept.append(item_id)
+        return tuple(kept)
+
     def _record_context_metering(
         self,
         repository: Repository,
@@ -1881,15 +1944,20 @@ class Runtime:
                         entry_ids,
                     )
                 )
-            record_fn(
-                at=at,
-                app=signal_app(app),
-                session_ref=session_ref or "",
-                phase=phase or "",
-                pack_version=pack.pack_version,
-                call_id=uuid.uuid4().hex,
-                slots=slot_rows,
-            )
+            from .search import _supports_kwarg
+
+            record_kwargs: dict[str, Any] = {
+                "at": at,
+                "app": signal_app(app),
+                "session_ref": session_ref or "",
+                "phase": phase or "",
+                "pack_version": pack.pack_version,
+                "call_id": uuid.uuid4().hex,
+                "slots": slot_rows,
+            }
+            if _supports_kwarg(record_fn, "scope_hash"):
+                record_kwargs["scope_hash"] = self._context_scope_hash()
+            record_fn(**record_kwargs)
         except Exception:  # noqa: BLE001 - best effort; metering failure never changes response
             pass
 
@@ -1900,30 +1968,44 @@ class Runtime:
         session_ref: str | None,
         app: str,
         now: datetime,
+        policy_name: str = "compat_fts",
     ) -> dict[str, Any]:
         """Build the advisory ``phase="closing"`` writeback response (never writes vault)."""
 
         normalized_app = signal_app(app)
+        scope_hash = self._context_scope_hash()
+        keep = self.context_keep(policy_name, now=now, repository=repository)
         cited_ids: tuple[str, ...] = ()
         used_ids: tuple[str, ...] = ()
         cited_basis = "unavailable"
         if self.context_metering_enabled() and session_ref:
             try:
+                from .search import _supports_kwarg
+
                 sink = self.usage_sink(repository)
                 returned_fn = getattr(sink, "returned_item_ids", None)
                 used_fn = getattr(sink, "session_used_ids", None)
                 if callable(returned_fn) and callable(used_fn):
-                    cited_ids = tuple(
-                        returned_fn(
-                            session_ref=session_ref,
-                            app=normalized_app,
-                            now=now,
-                            limit=MAX_CLOSING_CITED_IDS,
-                        )
-                    )
-                    used_ids = tuple(
-                        used_fn(session_ref=session_ref, app=normalized_app, now=now)
-                    )
+                    returned_kwargs: dict[str, Any] = {
+                        "session_ref": session_ref,
+                        "app": normalized_app,
+                        "now": now,
+                    }
+                    if _supports_kwarg(returned_fn, "scope_hash"):
+                        returned_kwargs["scope_hash"] = scope_hash
+                    used_kwargs: dict[str, Any] = {
+                        "session_ref": session_ref,
+                        "app": normalized_app,
+                        "now": now,
+                    }
+                    if _supports_kwarg(used_fn, "scope_hash"):
+                        used_kwargs["scope_hash"] = scope_hash
+                    raw_cited = tuple(returned_fn(**returned_kwargs))
+                    raw_used = tuple(used_fn(**used_kwargs))
+                    cited_ids = self._reverify_history_ids(repository, raw_cited, keep)[
+                        :MAX_CLOSING_CITED_IDS
+                    ]
+                    used_ids = self._reverify_history_ids(repository, raw_used, keep)
                     cited_basis = "metering"
             except Exception:  # noqa: BLE001 - unreadable usage store degrades cleanly
                 cited_ids = ()
@@ -1941,17 +2023,22 @@ class Runtime:
         writeback = build_writeback(ctx, self.writeback_generators)
         if self.context_metering_enabled():
             try:
+                from .search import _supports_kwarg
+
                 sink = self.usage_sink(repository)
                 record_closing = getattr(sink, "record_context_closing", None)
                 if callable(record_closing):
-                    record_closing(
-                        at=now,
-                        app=normalized_app,
-                        session_ref=session_ref or "",
-                        call_id=uuid.uuid4().hex,
-                        cited_count=len(writeback["cited_ids"]),
-                        suggestion_count=len(writeback["suggestions"]),
-                    )
+                    closing_kwargs: dict[str, Any] = {
+                        "at": now,
+                        "app": normalized_app,
+                        "session_ref": session_ref or "",
+                        "call_id": uuid.uuid4().hex,
+                        "cited_count": len(writeback["cited_ids"]),
+                        "suggestion_count": len(writeback["suggestions"]),
+                    }
+                    if _supports_kwarg(record_closing, "scope_hash"):
+                        closing_kwargs["scope_hash"] = scope_hash
+                    record_closing(**closing_kwargs)
             except Exception:  # noqa: BLE001 - best effort; never alters closing response
                 pass
         return {
@@ -2006,6 +2093,7 @@ class Runtime:
                 session_ref=checked.session_ref,
                 app=app,
                 now=metering_now,
+                policy_name=checked.policy_name,
             )
         pack = self.context_pack(
             repository,
