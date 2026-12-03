@@ -39,8 +39,9 @@ import math
 import os
 import sqlite3
 import stat
+import threading
 import time
-from collections.abc import Iterable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from contextlib import closing
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -296,6 +297,90 @@ class SqliteUsageSink:
             raise UsageStoreError(f"usage projection not written: {exc}") from exc
         os.chmod(self.path, 0o600)
 
+    def _run_context_write_tx(
+        self,
+        *,
+        timeout: float,
+        cancel: threading.Event | None,
+        commit_tx: Callable[[Callable[[], None]], bool] | None,
+        body: Callable[[sqlite3.Connection], None],
+    ) -> None:
+        """Execute a manual ``BEGIN IMMEDIATE`` metering write with cancellable commit/rollback."""
+
+        bounded = max(0.001, float(timeout))
+        deadline = time.monotonic() + bounded
+        committed = False
+        try:
+            with closing(
+                sqlite3.connect(self.path, timeout=bounded, isolation_level=None)
+            ) as connection:
+
+                def _rollback() -> None:
+                    try:
+                        connection.set_progress_handler(None, 0)
+                    except sqlite3.Error:
+                        pass
+                    if connection.in_transaction:
+                        try:
+                            connection.execute("ROLLBACK")
+                        except sqlite3.Error:
+                            pass
+
+                try:
+                    connection.set_progress_handler(
+                        lambda: (
+                            1
+                            if (cancel is not None and cancel.is_set())
+                            or time.monotonic() > deadline
+                            else 0
+                        ),
+                        500,
+                    )
+                    remaining_ms = max(1, int((deadline - time.monotonic()) * 1000))
+                    connection.execute(f"PRAGMA busy_timeout = {remaining_ms}")
+                    mode_row = connection.execute("PRAGMA journal_mode").fetchone()
+                    if not mode_row or str(mode_row[0]).lower() != "delete":
+                        connection.execute("PRAGMA journal_mode = DELETE")
+                    remaining_ms = int((deadline - time.monotonic()) * 1000)
+                    if (cancel is not None and cancel.is_set()) or remaining_ms <= 0:
+                        raise UsageStoreTimeoutError("usage projection timed out")
+                    connection.execute(f"PRAGMA busy_timeout = {remaining_ms}")
+                    connection.execute("BEGIN IMMEDIATE")
+                    self._init_context_schema(connection)
+                    body(connection)
+
+                    def _do_commit() -> None:
+                        remaining_s = deadline - time.monotonic()
+                        if (cancel is not None and cancel.is_set()) or remaining_s <= 0:
+                            raise UsageStoreTimeoutError("usage projection timed out")
+                        connection.set_progress_handler(None, 0)
+                        connection.execute(
+                            f"PRAGMA busy_timeout = {max(1, int(remaining_s * 1000))}"
+                        )
+                        connection.execute("COMMIT")
+
+                    if commit_tx is not None:
+                        if not commit_tx(_do_commit):
+                            _rollback()
+                            raise UsageStoreTimeoutError("usage projection timed out")
+                    else:
+                        _do_commit()
+                    committed = True
+                except BaseException:
+                    _rollback()
+                    raise
+        except UsageStoreTimeoutError:
+            raise
+        except sqlite3.OperationalError as exc:
+            lowered = str(exc).lower()
+            if "locked" in lowered or "busy" in lowered or "interrupted" in lowered:
+                raise UsageStoreTimeoutError(f"usage projection timed out: {exc}") from exc
+            raise UsageStoreError(f"usage projection not written: {exc}") from exc
+        except sqlite3.Error as exc:
+            raise UsageStoreError(f"usage projection not written: {exc}") from exc
+        if committed:
+            os.chmod(self.path, 0o600)
+
     def record_context_assembly(
         self,
         *,
@@ -308,6 +393,8 @@ class SqliteUsageSink:
         slots: Sequence[tuple[str, int, int, str, int, Sequence[str]]],
         scope_hash: str = "",
         timeout: float = CONTEXT_METERING_TIMEOUT_S,
+        cancel: threading.Event | None = None,
+        commit_tx: Callable[[Callable[[], None]], bool] | None = None,
     ) -> None:
         """Record one v=2 context assembly (one row per slot; ids and numbers only)."""
 
@@ -340,38 +427,24 @@ class SqliteUsageSink:
             )
             for slot_name, used_tokens_est, overflow, degraded, budget_tokens, item_ids in slots
         ]
-        bounded = max(0.001, float(timeout))
-        deadline = time.monotonic() + bounded
-        try:
-            with closing(sqlite3.connect(self.path, timeout=bounded)) as connection:
-                remaining_ms = max(1, int((deadline - time.monotonic()) * 1000))
-                connection.execute(f"PRAGMA busy_timeout = {remaining_ms}")
-                mode_row = connection.execute("PRAGMA journal_mode").fetchone()
-                if not mode_row or str(mode_row[0]).lower() != "delete":
-                    connection.execute("PRAGMA journal_mode = DELETE")
-                remaining_ms = int((deadline - time.monotonic()) * 1000)
-                if remaining_ms <= 0:
-                    raise UsageStoreTimeoutError("usage projection timed out")
-                connection.execute(f"PRAGMA busy_timeout = {remaining_ms}")
-                with connection:
-                    self._init_context_schema(connection)
-                    connection.executemany(
-                        "INSERT INTO context_assemblies ("
-                        " at, at_epoch, app, session_ref, phase, pack_version, slot,"
-                        " used_tokens_est, overflow, degraded, budget_tokens, item_ids_json,"
-                        " cited_count, suggestion_count, call_id, scope_hash"
-                        ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                        rows,
-                    )
-                    self._prune_locked(connection, cutoff_epoch, cutoff_utc_iso, cutoff_bound_iso)
-        except sqlite3.OperationalError as exc:
-            lowered = str(exc).lower()
-            if "locked" in lowered or "busy" in lowered:
-                raise UsageStoreTimeoutError(f"usage projection timed out: {exc}") from exc
-            raise UsageStoreError(f"usage projection not written: {exc}") from exc
-        except sqlite3.Error as exc:
-            raise UsageStoreError(f"usage projection not written: {exc}") from exc
-        os.chmod(self.path, 0o600)
+
+        def _write(connection: sqlite3.Connection) -> None:
+            connection.executemany(
+                "INSERT INTO context_assemblies ("
+                " at, at_epoch, app, session_ref, phase, pack_version, slot,"
+                " used_tokens_est, overflow, degraded, budget_tokens, item_ids_json,"
+                " cited_count, suggestion_count, call_id, scope_hash"
+                ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                rows,
+            )
+            self._prune_locked(connection, cutoff_epoch, cutoff_utc_iso, cutoff_bound_iso)
+
+        self._run_context_write_tx(
+            timeout=timeout,
+            cancel=cancel,
+            commit_tx=commit_tx,
+            body=_write,
+        )
 
     def record_context_closing(
         self,
@@ -384,6 +457,8 @@ class SqliteUsageSink:
         suggestion_count: int,
         scope_hash: str = "",
         timeout: float = CONTEXT_METERING_TIMEOUT_S,
+        cancel: threading.Event | None = None,
+        commit_tx: Callable[[Callable[[], None]], bool] | None = None,
     ) -> None:
         """Record one ``phase="closing"`` call (single row with ``slot="closing"``)."""
 
@@ -393,55 +468,41 @@ class SqliteUsageSink:
         at_iso = at.isoformat()
         epoch = at_utc.timestamp()
         cutoff_epoch, cutoff_utc_iso, cutoff_bound_iso = _cutoff_bounds(at_utc, self.max_age_days)
-        bounded = max(0.001, float(timeout))
-        deadline = time.monotonic() + bounded
-        try:
-            with closing(sqlite3.connect(self.path, timeout=bounded)) as connection:
-                remaining_ms = max(1, int((deadline - time.monotonic()) * 1000))
-                connection.execute(f"PRAGMA busy_timeout = {remaining_ms}")
-                mode_row = connection.execute("PRAGMA journal_mode").fetchone()
-                if not mode_row or str(mode_row[0]).lower() != "delete":
-                    connection.execute("PRAGMA journal_mode = DELETE")
-                remaining_ms = int((deadline - time.monotonic()) * 1000)
-                if remaining_ms <= 0:
-                    raise UsageStoreTimeoutError("usage projection timed out")
-                connection.execute(f"PRAGMA busy_timeout = {remaining_ms}")
-                with connection:
-                    self._init_context_schema(connection)
-                    connection.execute(
-                        "INSERT INTO context_assemblies ("
-                        " at, at_epoch, app, session_ref, phase, pack_version, slot,"
-                        " used_tokens_est, overflow, degraded, budget_tokens, item_ids_json,"
-                        " cited_count, suggestion_count, call_id, scope_hash"
-                        ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                        (
-                            at_iso,
-                            epoch,
-                            app,
-                            session_ref,
-                            "closing",
-                            "",
-                            "closing",
-                            0,
-                            0,
-                            "",
-                            0,
-                            "[]",
-                            int(cited_count),
-                            int(suggestion_count),
-                            call_id,
-                            scope_hash,
-                        ),
-                    )
-                    self._prune_locked(connection, cutoff_epoch, cutoff_utc_iso, cutoff_bound_iso)
-        except sqlite3.OperationalError as exc:
-            lowered = str(exc).lower()
-            if "locked" in lowered or "busy" in lowered:
-                raise UsageStoreTimeoutError(f"usage projection timed out: {exc}") from exc
-            raise UsageStoreError(f"usage projection not written: {exc}") from exc
-        except sqlite3.Error as exc:
-            raise UsageStoreError(f"usage projection not written: {exc}") from exc
-        os.chmod(self.path, 0o600)
+
+        def _write(connection: sqlite3.Connection) -> None:
+            connection.execute(
+                "INSERT INTO context_assemblies ("
+                " at, at_epoch, app, session_ref, phase, pack_version, slot,"
+                " used_tokens_est, overflow, degraded, budget_tokens, item_ids_json,"
+                " cited_count, suggestion_count, call_id, scope_hash"
+                ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    at_iso,
+                    epoch,
+                    app,
+                    session_ref,
+                    "closing",
+                    "",
+                    "closing",
+                    0,
+                    0,
+                    "",
+                    0,
+                    "[]",
+                    int(cited_count),
+                    int(suggestion_count),
+                    call_id,
+                    scope_hash,
+                ),
+            )
+            self._prune_locked(connection, cutoff_epoch, cutoff_utc_iso, cutoff_bound_iso)
+
+        self._run_context_write_tx(
+            timeout=timeout,
+            cancel=cancel,
+            commit_tx=commit_tx,
+            body=_write,
+        )
 
     def record_used_items(
         self,
@@ -479,19 +540,37 @@ class SqliteUsageSink:
             raise UsageStoreError(f"usage projection not written: {exc}") from exc
         os.chmod(self.path, 0o600)
 
-    def _read_optional(self, sql: str, parameters: Iterable[Any] = ()) -> list[tuple[Any, ...]]:
+    def _read_optional(
+        self,
+        sql: str,
+        parameters: Iterable[Any] = (),
+        *,
+        timeout: float | None = None,
+    ) -> list[tuple[Any, ...]]:
         """Read-only query that returns ``[]`` when the store or table does not exist yet."""
 
         if not self.path.is_file() or self.path.is_symlink():
             return []
         uri = f"{self.path.resolve().as_uri()}?mode=ro"
         try:
+            if timeout is not None:
+                bounded = max(0.001, float(timeout))
+                deadline = time.monotonic() + bounded
+                with closing(sqlite3.connect(uri, uri=True, timeout=bounded)) as connection:
+                    connection.execute(f"PRAGMA busy_timeout = {max(1, int(bounded * 1000))}")
+                    connection.set_progress_handler(
+                        lambda: 1 if time.monotonic() > deadline else 0,
+                        500,
+                    )
+                    return connection.execute(sql, tuple(parameters)).fetchall()
             with closing(sqlite3.connect(uri, uri=True)) as connection:
                 return connection.execute(sql, tuple(parameters)).fetchall()
         except sqlite3.OperationalError as exc:
             lowered = str(exc).lower()
             if "no such table" in lowered or "no such column" in lowered:
                 return []
+            if "locked" in lowered or "busy" in lowered or "interrupted" in lowered:
+                raise UsageStoreTimeoutError("usage projection timed out") from None
             raise UsageStoreError("unreadable usage projection") from None
         except (sqlite3.Error, OSError):
             raise UsageStoreError("unreadable usage projection") from None
@@ -504,6 +583,7 @@ class SqliteUsageSink:
         now: datetime | None = None,
         limit: int | None = None,
         scope_hash: str | None = None,
+        timeout: float | None = None,
     ) -> tuple[str, ...]:
         """Distinct item ids returned by ``memory_context`` for ``(session_ref, app)`` in window.
 
@@ -530,7 +610,7 @@ class SqliteUsageSink:
             sql += " AND scope_hash = ?"
             params.append(scope_hash)
         sql += " ORDER BY at_epoch ASC, rowid ASC"
-        rows = self._read_optional(sql, params)
+        rows = self._read_optional(sql, params, timeout=timeout)
         seen: set[str] = set()
         ordered: list[str] = []
         for (raw_json,) in rows:
@@ -555,6 +635,7 @@ class SqliteUsageSink:
         app: str,
         now: datetime | None = None,
         scope_hash: str | None = None,
+        timeout: float | None = None,
     ) -> tuple[str, ...]:
         """Distinct memory + item ids reported via ``memory_used`` for ``(session_ref, app)``."""
 
@@ -562,11 +643,20 @@ class SqliteUsageSink:
         if not session_ref:
             return ()
         cutoff_epoch, cutoff_utc_iso, _ = _cutoff_bounds(moment, self.max_age_days)
+        read_deadline = (
+            time.monotonic() + max(0.001, float(timeout)) if timeout is not None else None
+        )
         seen: set[str] = set()
         ordered: list[str] = []
         for table, column in (("used", "memory_id"), ("used_items", "item_id")):
             if table == "used_items" and scope_hash is not None and not scope_hash:
                 continue
+            step_timeout: float | None = None
+            if read_deadline is not None:
+                remaining = read_deadline - time.monotonic()
+                if remaining <= 0:
+                    raise UsageStoreTimeoutError("usage projection timed out")
+                step_timeout = remaining
             sql = (
                 f"SELECT {column} FROM {table}"
                 " WHERE session_ref = ? AND app = ? AND at_epoch >= ?"
@@ -577,7 +667,7 @@ class SqliteUsageSink:
                 sql += " AND scope_hash = ?"
                 params.append(scope_hash)
             sql += " ORDER BY at_epoch ASC, rowid ASC"
-            rows = self._read_optional(sql, params)
+            rows = self._read_optional(sql, params, timeout=step_timeout)
             for (item_id,) in rows:
                 if isinstance(item_id, str) and item_id not in seen:
                     seen.add(item_id)

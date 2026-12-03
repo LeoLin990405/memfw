@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import hashlib
+import inspect
 import json
 import os
 import sqlite3
 import sys
 import threading
+import time
 import uuid
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -988,6 +990,8 @@ class Runtime:
                 fts_kwargs["include_change_events"] = True
         if term_fallback is not None and _supports_kwarg(FtsProvider, "term_fallback"):
             fts_kwargs["term_fallback"] = term_fallback
+        if read_only and _supports_kwarg(FtsProvider, "read_only"):
+            fts_kwargs["read_only"] = True
 
         providers: list[Any] = [
             FtsProvider(
@@ -1798,17 +1802,23 @@ class Runtime:
                 Repository(root), keep, ttl_days=self.options().current_ttl_days
             )
         if name == TASK_SLOT:
-            task_cfg = self.options().context_task
+            opts = self.options()
+            task_cfg = opts.context_task
             if task_cfg is None:
                 raise ValueError("unknown slot")
             effective_clearance = REMOTE_CLEARANCE if self.clearance is None else self.clearance
-            return TaskSlotProvider(
-                view_file=task_cfg.view_file,
-                max_items=task_cfg.max_items,
-                privacy=task_cfg.privacy,
-                clearance=effective_clearance,
-                base_dir=root,
-            )
+            task_kwargs: dict[str, Any] = {
+                "view_file": task_cfg.view_file,
+                "max_items": task_cfg.max_items,
+                "privacy": task_cfg.privacy,
+                "clearance": effective_clearance,
+                "base_dir": root,
+            }
+            if "max_items_cap" in TaskSlotProvider.__dataclass_fields__:
+                task_kwargs["max_items_cap"] = (
+                    MAX_METERING_SLOT_IDS if opts.context_extended else None
+                )
+            return TaskSlotProvider(**task_kwargs)
         if name == RECALL_SLOT:
             if not (self.options().context_extended and self.options().context_recall):
                 raise ValueError("unknown slot")
@@ -1920,23 +1930,76 @@ class Runtime:
             kept.append(item_id)
         return tuple(kept)
 
-    def _run_context_metering(self, write_op: Callable[[], None]) -> None:
+    @staticmethod
+    def _kwarg_supported(target: Any, name: str) -> bool:
+        """Return True if ``target`` accepts keyword argument ``name`` or ``**kwargs``."""
+
+        try:
+            params = inspect.signature(target).parameters
+        except (TypeError, ValueError):
+            return False
+        return name in params or any(
+            param.kind is inspect.Parameter.VAR_KEYWORD for param in params.values()
+        )
+
+    def _record_metering_drop(self) -> None:
+        with self._metering_lock:
+            self._context_metering_dropped += 1
+        sys.stderr.write("context_metering_dropped\n")
+        sys.stderr.flush()
+
+    def _run_context_metering(
+        self,
+        write_op_factory: Callable[..., None],
+        *,
+        timeout_s: float | None = None,
+    ) -> None:
         """Run one context metering write with a hard bounded sync wait (default 50 ms).
 
-        On timeout or SQLite lock timeout, drop the row, log ``context_metering_dropped``
-        to stderr, and increment ``context_metering_dropped``. Non-timeout failures are
-        swallowed silently without changing the response.
+        Coordinates commit/drop atomically via ``(cancel, commit_tx)`` so a write
+        that times out can never commit late after ``context_metering_dropped``
+        has been recorded. Non-timeout failures are swallowed silently without
+        changing the response.
         """
 
         from memfw.usage import UsageStoreTimeoutError
 
-        max_wait = max(0.001, float(self.context_metering_timeout_s))
+        raw_timeout = self.context_metering_timeout_s if timeout_s is None else timeout_s
+        max_wait = max(0.001, float(raw_timeout))
         done = threading.Event()
+        cancel = threading.Event()
+        state_lock = threading.Lock()
+        decision: list[str | None] = [None]
         timed_out = [False]
+
+        def commit_tx(do_commit: Callable[[], None]) -> bool:
+            with state_lock:
+                if decision[0] is not None or cancel.is_set():
+                    return False
+                do_commit()
+                decision[0] = "committed"
+                return True
+
+        try:
+            params = list(inspect.signature(write_op_factory).parameters.values())
+            positional = [
+                p
+                for p in params
+                if p.kind
+                in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+            ]
+            accepts_two = len(positional) >= 2 or any(
+                p.kind is inspect.Parameter.VAR_POSITIONAL for p in params
+            )
+        except (TypeError, ValueError):
+            accepts_two = False
 
         def runner() -> None:
             try:
-                write_op()
+                if accepts_two:
+                    write_op_factory(cancel, commit_tx)
+                else:
+                    write_op_factory()
             except UsageStoreTimeoutError:
                 timed_out[0] = True
             except Exception:  # noqa: BLE001 - best effort; metering failure never changes response
@@ -1950,11 +2013,14 @@ class Runtime:
         except Exception:  # noqa: BLE001 - thread exhaustion drops silently
             return
         finished = done.wait(max_wait)
-        if not finished or timed_out[0]:
-            with self._metering_lock:
-                self._context_metering_dropped += 1
-            sys.stderr.write("context_metering_dropped\n")
-            sys.stderr.flush()
+        should_drop = False
+        with state_lock:
+            if decision[0] != "committed" and (not finished or timed_out[0]):
+                decision[0] = "dropped"
+                cancel.set()
+                should_drop = True
+        if should_drop:
+            self._record_metering_drop()
 
     def _record_context_metering(
         self,
@@ -1993,9 +2059,8 @@ class Runtime:
                         entry_ids,
                     )
                 )
-            from .search import _supports_kwarg
-
-            record_kwargs: dict[str, Any] = {
+            max_wait = max(0.001, float(self.context_metering_timeout_s))
+            base_kwargs: dict[str, Any] = {
                 "at": at,
                 "app": signal_app(app),
                 "session_ref": session_ref or "",
@@ -2004,11 +2069,25 @@ class Runtime:
                 "call_id": uuid.uuid4().hex,
                 "slots": slot_rows,
             }
-            if _supports_kwarg(record_fn, "scope_hash"):
-                record_kwargs["scope_hash"] = self._context_scope_hash()
-            if _supports_kwarg(record_fn, "timeout"):
-                record_kwargs["timeout"] = min(0.04, max(0.001, self.context_metering_timeout_s))
-            self._run_context_metering(lambda: record_fn(**record_kwargs))
+            if self._kwarg_supported(record_fn, "scope_hash"):
+                base_kwargs["scope_hash"] = self._context_scope_hash()
+            if self._kwarg_supported(record_fn, "timeout"):
+                base_kwargs["timeout"] = min(0.04, max_wait)
+            supports_cancel = self._kwarg_supported(record_fn, "cancel")
+            supports_commit_tx = self._kwarg_supported(record_fn, "commit_tx")
+
+            def _write_op(
+                cancel: threading.Event,
+                commit_tx: Callable[[Callable[[], None]], bool],
+            ) -> None:
+                kwargs = dict(base_kwargs)
+                if supports_cancel:
+                    kwargs["cancel"] = cancel
+                if supports_commit_tx:
+                    kwargs["commit_tx"] = commit_tx
+                record_fn(**kwargs)
+
+            self._run_context_metering(_write_op, timeout_s=max_wait)
         except Exception:  # noqa: BLE001 - best effort; metering failure never changes response
             pass
 
@@ -2026,6 +2105,7 @@ class Runtime:
         normalized_app = signal_app(app)
         scope_hash = self._context_scope_hash()
         keep = self.context_keep(policy_name, now=now, repository=repository)
+        budget_deadline = time.monotonic() + max(0.001, float(self.context_metering_timeout_s))
         cited_ids: tuple[str, ...] = ()
         used_ids: tuple[str, ...] = ()
         cited_basis = "unavailable"
@@ -2040,25 +2120,57 @@ class Runtime:
                     # retains still-visible memories. Visibility is re-verified per
                     # id against the current caller's (tenant, allowed_sources,
                     # clearance, policy) before truncating to MAX_CLOSING_CITED_IDS.
-                    raw_cited = tuple(
-                        returned_fn(
-                            session_ref=session_ref,
-                            app=normalized_app,
-                            now=now,
+                    remaining = budget_deadline - time.monotonic()
+                    if remaining > 0:
+                        ret_supports_timeout = self._kwarg_supported(returned_fn, "timeout")
+                        used_supports_timeout = self._kwarg_supported(used_fn, "timeout")
+                        read_done = threading.Event()
+                        read_result: list[tuple[tuple[str, ...], tuple[str, ...]] | None] = [None]
+
+                        def _read_history() -> None:
+                            try:
+                                r_rem = budget_deadline - time.monotonic()
+                                if r_rem <= 0:
+                                    return
+                                ret_kwargs: dict[str, Any] = {
+                                    "session_ref": session_ref,
+                                    "app": normalized_app,
+                                    "now": now,
+                                }
+                                if ret_supports_timeout:
+                                    ret_kwargs["timeout"] = min(0.03, max(0.001, r_rem))
+                                raw_cited = tuple(returned_fn(**ret_kwargs))
+
+                                u_rem = budget_deadline - time.monotonic()
+                                if u_rem <= 0:
+                                    return
+                                used_kwargs: dict[str, Any] = {
+                                    "session_ref": session_ref,
+                                    "app": normalized_app,
+                                    "now": now,
+                                }
+                                if used_supports_timeout:
+                                    used_kwargs["timeout"] = min(0.03, max(0.001, u_rem))
+                                raw_used = tuple(used_fn(**used_kwargs))
+                                read_result[0] = (raw_cited, raw_used)
+                            except Exception:  # noqa: BLE001 - unreadable/timed-out usage store
+                                pass
+                            finally:
+                                read_done.set()
+
+                        reader = threading.Thread(
+                            target=_read_history,
+                            name="memfw-context-closing-read",
+                            daemon=True,
                         )
-                    )
-                    raw_used = tuple(
-                        used_fn(
-                            session_ref=session_ref,
-                            app=normalized_app,
-                            now=now,
-                        )
-                    )
-                    cited_ids = self._reverify_history_ids(repository, raw_cited, keep)[
-                        :MAX_CLOSING_CITED_IDS
-                    ]
-                    used_ids = self._reverify_history_ids(repository, raw_used, keep)
-                    cited_basis = "metering"
+                        reader.start()
+                        if read_done.wait(max(0.001, remaining)) and read_result[0] is not None:
+                            raw_cited, raw_used = read_result[0]
+                            cited_ids = self._reverify_history_ids(repository, raw_cited, keep)[
+                                :MAX_CLOSING_CITED_IDS
+                            ]
+                            used_ids = self._reverify_history_ids(repository, raw_used, keep)
+                            cited_basis = "metering"
             except Exception:  # noqa: BLE001 - unreadable usage store degrades cleanly
                 cited_ids = ()
                 used_ids = ()
@@ -2075,26 +2187,40 @@ class Runtime:
         writeback = build_writeback(ctx, self.writeback_generators)
         if self.context_metering_enabled():
             try:
-                from .search import _supports_kwarg
-
                 sink = self.usage_sink(repository)
                 record_closing = getattr(sink, "record_context_closing", None)
                 if callable(record_closing):
-                    closing_kwargs: dict[str, Any] = {
-                        "at": now,
-                        "app": normalized_app,
-                        "session_ref": session_ref or "",
-                        "call_id": uuid.uuid4().hex,
-                        "cited_count": len(writeback["cited_ids"]),
-                        "suggestion_count": len(writeback["suggestions"]),
-                    }
-                    if _supports_kwarg(record_closing, "scope_hash"):
-                        closing_kwargs["scope_hash"] = scope_hash
-                    if _supports_kwarg(record_closing, "timeout"):
-                        closing_kwargs["timeout"] = min(
-                            0.04, max(0.001, self.context_metering_timeout_s)
-                        )
-                    self._run_context_metering(lambda: record_closing(**closing_kwargs))
+                    remaining = budget_deadline - time.monotonic()
+                    if remaining <= 0:
+                        self._record_metering_drop()
+                    else:
+                        closing_kwargs: dict[str, Any] = {
+                            "at": now,
+                            "app": normalized_app,
+                            "session_ref": session_ref or "",
+                            "call_id": uuid.uuid4().hex,
+                            "cited_count": len(writeback["cited_ids"]),
+                            "suggestion_count": len(writeback["suggestions"]),
+                        }
+                        if self._kwarg_supported(record_closing, "scope_hash"):
+                            closing_kwargs["scope_hash"] = scope_hash
+                        if self._kwarg_supported(record_closing, "timeout"):
+                            closing_kwargs["timeout"] = min(0.04, max(0.001, remaining))
+                        supports_cancel = self._kwarg_supported(record_closing, "cancel")
+                        supports_commit_tx = self._kwarg_supported(record_closing, "commit_tx")
+
+                        def _write_closing(
+                            cancel: threading.Event,
+                            commit_tx: Callable[[Callable[[], None]], bool],
+                        ) -> None:
+                            kwargs = dict(closing_kwargs)
+                            if supports_cancel:
+                                kwargs["cancel"] = cancel
+                            if supports_commit_tx:
+                                kwargs["commit_tx"] = commit_tx
+                            record_closing(**kwargs)
+
+                        self._run_context_metering(_write_closing, timeout_s=remaining)
             except Exception:  # noqa: BLE001 - best effort; never alters closing response
                 pass
         return {
