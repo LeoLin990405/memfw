@@ -2009,15 +2009,27 @@ def test_recall_timeout_range_before_float_conversion(
     assert caught.value.code == code
 
 
-def test_fleet_recall_total_deadline_bounds_index_preparation(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize(
+    "recall_config",
+    [
+        {"total_timeout_seconds": 0.20},
+        {"source_timeouts": {"memory": 0.20}},
+        {"total_timeout_seconds": 0.90, "source_timeouts": {"memory": 0.20}},
+    ],
+    ids=["total", "memory-only", "memory-before-total"],
+)
+def test_fleet_recall_deadline_bounds_index_preparation(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    recall_config: dict[str, Any],
 ) -> None:
     vault = _init_vault_with_memory(tmp_path / "vault", {
         "mcp": {"fleet_compat": True, "notes_gateway": {
             "factory": f"{__name__}:make_slow_or_error_gateway",
             "options": {"mode": "parallel"},
         }},
-        "runtime": {"recall": {"total_timeout_seconds": 0.1}},
+        "runtime": {"recall": recall_config},
     })
     gateway = Gateway(vault)
     started = threading.Event()
@@ -2025,18 +2037,62 @@ def test_fleet_recall_total_deadline_bounds_index_preparation(
 
     def blocked_index(_repository: Repository) -> None:
         started.set()
-        release.wait(3)
+        release.wait(0.65)
 
     monkeypatch.setattr(gateway.runtime, "ensure_index", blocked_index)
     began = time.monotonic()
     try:
         payload, failed = _call_tool(gateway, "recall", {"query": "calibration"}, capsys=capsys)
         assert not failed and started.is_set()
-        assert time.monotonic() - began < 1
+        assert time.monotonic() - began < 0.55
         assert payload["degraded"]["memory"] == "source_timeout:memory"
         assert any(row["source"] == "notes" for row in payload["results"])
     finally:
         release.set()
+
+
+def test_fleet_recall_memory_deadline_is_shared_by_both_kernel_searches(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from memfw.recall.boundary import RecallBoundary
+    from memfw.runtime import fleet_compat
+
+    vault = _init_vault_with_memory(tmp_path / "vault", {
+        "legacy_privacy_default": "public",
+        "mcp": {"fleet_compat": True},
+        "runtime": {"recall": {"source_timeouts": {"memory": 0.6, "fts": 1.0}}},
+    })
+    gateway = Gateway(vault)
+    gateway.runtime.ensure_index(Repository(vault))
+    real_build = gateway.runtime.build_recall_kernel
+    boundaries: list[RecallBoundary] = []
+
+    def build_kernel(*args: Any, **kwargs: Any) -> Any:
+        kernel = real_build(*args, **kwargs)
+        search = kernel.search
+
+        def capture(query: str, boundary: RecallBoundary) -> Any:
+            boundaries.append(boundary)
+            return search(query, boundary)
+
+        kernel.search = capture
+        return kernel
+
+    monkeypatch.setattr(gateway.runtime, "build_recall_kernel", build_kernel)
+    monkeypatch.setattr(
+        fleet_compat, "_expand_ontology_terms",
+        lambda *_: {"expanded": ["pump"], "matched_oids": []},
+    )
+    began = time.monotonic()
+    payload, failed = _call_tool(gateway, "recall", {"query": "calibration"}, capsys=capsys)
+    assert not failed and [item["id"] for item in payload["results"]] == ["mem-cal-01"]
+    assert len(boundaries) == 2
+    deadline = boundaries[0].deadline_monotonic
+    assert deadline is not None
+    assert began + 0.60 <= deadline <= time.monotonic() + 0.60
+    for boundary in boundaries:
+        assert boundary.deadline_monotonic == deadline
+        assert dict(boundary.source_deadlines)["fts"] > deadline
 
 
 def test_fleet_recall_gateway_timeout_starts_at_its_first_slot_attempt(
@@ -2075,6 +2131,7 @@ def test_fleet_recall_gateway_timeout_starts_at_its_first_slot_attempt(
         ("progress", {"notes"}, "memory"),
         ("notes", {"memory"}, "notes"),
         ("config", {"memory", "notes"}, "conversations"),
+        ("memory_metadata", {"memory", "notes"}, "memory_metadata"),
     ],
 )
 def test_fleet_recall_deadline_covers_live_processing(
@@ -2087,13 +2144,16 @@ def test_fleet_recall_deadline_covers_live_processing(
 ) -> None:
     from memfw.runtime import fleet_compat
 
+    recall_config: dict[str, Any] = {"total_timeout_seconds": 0.20, "max_inflight": 2}
+    if stage == "memory_metadata":
+        recall_config = {"source_timeouts": {"memory": 0.20}, "max_inflight": 2}
     vault = _init_vault_with_memory(tmp_path / "vault", {
         "legacy_privacy_default": "public",
         "mcp": {"fleet_compat": True, "notes_gateway": {
             "factory": f"{__name__}:make_slow_or_error_gateway",
             "options": {"mode": "parallel"},
         }},
-        "runtime": {"recall": {"total_timeout_seconds": 0.20, "max_inflight": 2}},
+        "runtime": {"recall": recall_config},
     })
     gateway = Gateway(vault)
     gateway.runtime.ensure_index(Repository(vault))
@@ -2124,6 +2184,9 @@ def test_fleet_recall_deadline_covers_live_processing(
 
     if stage in {"memory", "progress"}:
         name = "_inspect_live_memory_file"
+        monkeypatch.setattr(fleet_compat, name, stall(getattr(fleet_compat, name)))
+    elif stage == "memory_metadata":
+        name = "_collect_visible_concept_latest"
         monkeypatch.setattr(fleet_compat, name, stall(getattr(fleet_compat, name)))
     elif stage == "notes":
         name = "_normalize_gateway_hit"

@@ -4468,6 +4468,9 @@ class FleetCompatEngine:
         recall_deadline = (
             started_mono + limits.total_timeout_seconds if limits.total_timeout_set else math.inf
         )
+        memory_deadline = min(
+            recall_deadline, started_mono + limits.timeout_for("memory", math.inf),
+        )
 
         def run_source(
             source: str,
@@ -4475,11 +4478,14 @@ class FleetCompatEngine:
             *,
             error_status: Literal["error", "unavailable"] = "error",
             error_reason: str = "",
+            deadline: float = math.inf,
         ) -> tuple[SourceScope, Any]:
             if wiring_error is not None:
                 return SourceScope(source, "error", wiring_error.code, 0, 0, 0), None
             began = time.monotonic()
-            cutoff = min(recall_deadline, started_mono + limits.timeout_for(source, math.inf))
+            cutoff = min(
+                recall_deadline, deadline, started_mono + limits.timeout_for(source, math.inf),
+            )
             if began >= cutoff:
                 return SourceScope(source, "timeout", f"source_timeout:{source}", 0, 0, 0), None
             pending = self._notes_gateway_runner.submit(
@@ -4595,14 +4601,16 @@ class FleetCompatEngine:
 
         def prepare_memory_recall() -> tuple[dict[str, Any], Lifecycle | None, bool, str, Any]:
             legacy = self._runtime.legacy_privacy()
-            if time.monotonic() >= recall_deadline:
+            if time.monotonic() >= memory_deadline:
                 raise TimeoutError
             ontology = _expand_ontology_terms(resolved_root, query)
+            if time.monotonic() >= memory_deadline:
+                raise TimeoutError
             loaded, wiring_failed = self._load_lifecycle_strict(repository)
-            if time.monotonic() >= recall_deadline:
+            if time.monotonic() >= memory_deadline:
                 raise TimeoutError
             self._runtime.ensure_index(repository)
-            if time.monotonic() >= recall_deadline:
+            if time.monotonic() >= memory_deadline:
                 raise TimeoutError
             kernel = self._runtime.build_recall_kernel(
                 repository, include_history=False, include_builtin=True,
@@ -4614,7 +4622,7 @@ class FleetCompatEngine:
         try:
             if wiring_error is not None:
                 raise wiring_error
-            if time.monotonic() >= recall_deadline:
+            if time.monotonic() >= memory_deadline:
                 raise TimeoutError
             preparation = self._notes_gateway_runner.submit(
                 prepare_memory_recall,
@@ -4622,7 +4630,7 @@ class FleetCompatEngine:
                 key="source:memory_setup",
                 total_limit=total_cap,
             )
-            preparation_status, prepared = preparation.wait(recall_deadline)
+            preparation_status, prepared = preparation.wait(memory_deadline)
             if preparation_status in ("timeout", "busy"):
                 raise TimeoutError
             if preparation_status == "error":
@@ -4648,7 +4656,7 @@ class FleetCompatEngine:
                 scope="memories",
                 intent=intent,
                 total_timeout_seconds=limits.total_timeout_seconds,
-                deadline_monotonic=recall_deadline if limits.total_timeout_set else None,
+                deadline_monotonic=memory_deadline if math.isfinite(memory_deadline) else None,
                 source_deadlines=tuple(
                     (name, started_mono + limits.timeout_for(name, math.inf))
                     for name in kernel.providers if limits.timeout_for(name, math.inf) < math.inf
@@ -4665,7 +4673,7 @@ class FleetCompatEngine:
             scope_rows.extend(row for row in outcome.scope if row.source != "events")
             cand_hits = list(outcome.hits)
 
-            if ontology_info["expanded"] and time.monotonic() < recall_deadline:
+            if ontology_info["expanded"] and time.monotonic() < memory_deadline:
                 exp_query = " ".join([query, *ontology_info["expanded"][:5]])[:500]
                 try:
                     exp_outcome = kernel.search(exp_query, boundary)
@@ -4676,6 +4684,9 @@ class FleetCompatEngine:
                             seen_mem.add(h.memory_id)
                 except Exception:
                     pass
+
+            if time.monotonic() >= memory_deadline:
+                raise TimeoutError
 
             def collect_live_hits() -> tuple[
                 list[dict[str, Any]], list[dict[str, Any]], set[str], set[str], set[str], set[str],
@@ -4688,7 +4699,7 @@ class FleetCompatEngine:
                 withheld_other_ids: set[str] = set()
 
                 for hit in cand_hits:
-                    if time.monotonic() >= recall_deadline:
+                    if time.monotonic() >= memory_deadline:
                         raise TimeoutError
                     mem_path = resolved_root / "memories" / f"{hit.memory_id}.md"
                     try:
@@ -4701,7 +4712,7 @@ class FleetCompatEngine:
                     except FileNotFoundError:
                         withheld_other_ids.add(hit.memory_id)
                         continue
-                    if time.monotonic() >= recall_deadline:
+                    if time.monotonic() >= memory_deadline:
                         raise TimeoutError
                     fm = live.frontmatter
                     if str(fm.get("tenant") or "") != self._tenant:
@@ -4786,7 +4797,7 @@ class FleetCompatEngine:
                 if intent == PROGRESS_INTENT:
                     seen_prog_ev: set[str] = set()
                     for ev in outcome.events:
-                        if time.monotonic() >= recall_deadline:
+                        if time.monotonic() >= memory_deadline:
                             raise TimeoutError
                         if not ev.memory_id or ev.memory_id in seen_prog_ev:
                             continue
@@ -4800,7 +4811,7 @@ class FleetCompatEngine:
                             )
                         except FileNotFoundError:
                             continue
-                        if time.monotonic() >= recall_deadline:
+                        if time.monotonic() >= memory_deadline:
                             raise TimeoutError
                         ev_fm = live_ev.frontmatter
                         if str(ev_fm.get("tenant") or "") != self._tenant:
@@ -4857,7 +4868,9 @@ class FleetCompatEngine:
                 )
 
             if cand_hits or outcome.events:
-                live_scope, live_result = run_source("memory", collect_live_hits)
+                live_scope, live_result = run_source(
+                    "memory", collect_live_hits, deadline=memory_deadline,
+                )
                 if live_result is None:
                     scope_rows.append(live_scope)
                 else:
@@ -5067,6 +5080,7 @@ class FleetCompatEngine:
                     lifecycle=lifecycle,
                     now=now,
                 ),
+                deadline=memory_deadline,
             )
             if latest is None:
                 scope_rows.append(concept_scope)
