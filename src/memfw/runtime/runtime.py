@@ -2246,6 +2246,8 @@ class Runtime:
 
         if not self.working_enabled():
             return
+        from memfw.ports.working import WORKING_SLOT_NAME, WorkingRequestError
+
         extended = self.context_extended_enabled()
         known = self.context_slot_names() if extended or slots is not None else SLOT_NAMES
         try:
@@ -2262,9 +2264,17 @@ class Runtime:
                 known_slots=known,
                 optional_slot_specs=self.optional_slot_specs,
             )
-        except ValueError:
+        except ValueError as exc:
+            targets_working = (isinstance(slots, list) and WORKING_SLOT_NAME in slots) or (
+                phase == "closing" and session_ref is not None
+            )
+            if (
+                extended
+                and targets_working
+                and str(exc).startswith("invalid_argument:session_ref:")
+            ):
+                raise
             return
-        from memfw.ports.working import WORKING_SLOT_NAME, WorkingRequestError
 
         if WORKING_SLOT_NAME in (checked.slots or ()):
             raise WorkingRequestError("app_unpinned")

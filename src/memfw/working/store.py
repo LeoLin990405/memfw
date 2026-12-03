@@ -60,13 +60,20 @@ _SQLITE_READONLY_ROLLBACK: Final = 776
 _O_NOFOLLOW: Final = getattr(os, "O_NOFOLLOW", 0)
 _O_DIRECTORY: Final = getattr(os, "O_DIRECTORY", 0)
 _HEADER_PROBE_SCRIPT: Final = (
-    "import os, sys\n"
+    "import os, stat, sys\n"
     "dir_fd = int(sys.argv[1])\n"
     "name = sys.argv[2]\n"
     "flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0)\n"
     "fd = os.open(name, flags, dir_fd=dir_fd)\n"
     "try:\n"
     "    st = os.fstat(fd)\n"
+    "    if (\n"
+    "        not stat.S_ISREG(st.st_mode)\n"
+    "        or st.st_nlink != 1\n"
+    "        or st.st_uid != os.getuid()\n"
+    "        or stat.S_IMODE(st.st_mode) != 0o600\n"
+    "    ):\n"
+    "        sys.exit(2)\n"
     "    hdr = os.read(fd, 100)\n"
     "finally:\n"
     "    os.close(fd)\n"
@@ -725,7 +732,7 @@ class SqliteWorkingGraphStore:
 
         try:
             proc = subprocess.run(
-                [sys.executable, "-S", "-c", _HEADER_PROBE_SCRIPT, str(dir_fd), filename],
+                [sys.executable, "-I", "-S", "-c", _HEADER_PROBE_SCRIPT, str(dir_fd), filename],
                 pass_fds=(dir_fd,),
                 stdin=subprocess.DEVNULL,
                 capture_output=True,

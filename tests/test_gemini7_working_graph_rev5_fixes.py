@@ -270,6 +270,26 @@ def test_n3_concurrent_reader_writer_stress_with_dir_lock(tmp_path: Path) -> Non
     assert sorted(os.listdir(store.path.parent)) == [store.path.name]
 
 
+def test_n3_readonly_directory_permits_read_and_read_for_context(tmp_path: Path) -> None:
+    """N3: read() and read_for_context() succeed when parent dir is 0o500 (read-only)."""
+    _home, _vault, store = _make_store(tmp_path)
+    store.update(
+        app="appx",
+        session_ref="s1",
+        ops=[{"op": "add", "id": "g1", "type": "goal", "text": "readonly dir test"}],
+    )
+    parent = store.path.parent
+    os.chmod(parent, 0o500)
+    try:
+        res = store.read(app="appx", session_ref="s1")
+        assert [n["id"] for n in res["nodes"]] == ["g1"]
+        ctx = store.read_for_context(app="appx", session_ref="s1")
+        assert [n["id"] for n in ctx] == ["g1"]
+        assert stat.S_IMODE(parent.stat().st_mode) == 0o500
+    finally:
+        os.chmod(parent, 0o700)
+
+
 # ---------------------------------------------------------------------------
 # Commit 2: N2 (handoff exact serialization cap + section cap) + Ruling 2
 # ---------------------------------------------------------------------------
@@ -2056,6 +2076,119 @@ def test_n8_hot_journal_rejects_wal_non_working_and_unsafe_sidecars(tmp_path: Pa
     assert store_perm.path.read_bytes() == perm_db_bytes
     assert perm_journal.is_symlink()
 
+    # Replace with FIFO -journal (0600) -> rejected without touching DB.
+    perm_journal.unlink()
+    os.mkfifo(perm_journal, 0o600)
+    os.chmod(perm_journal, 0o600)
+    with pytest.raises(WorkingStoreError, match="store_unavailable"):
+        store_perm.update(
+            app="appx",
+            session_ref="s1",
+            ops=[{"op": "add", "id": "g2", "type": "finding", "text": "blocked"}],
+        )
+    assert store_perm.path.read_bytes() == perm_db_bytes
+    assert stat.S_ISFIFO(perm_journal.lstat().st_mode)
+
+    # Replace with hardlinked -journal (st_nlink == 2, 0600) -> rejected without touching DB.
+    perm_journal.unlink()
+    hardlink_src = sub_perm / "hardlink.journal"
+    hardlink_src.write_bytes(perm_journal_bytes)
+    os.chmod(hardlink_src, 0o600)
+    os.link(hardlink_src, perm_journal)
+    assert perm_journal.lstat().st_nlink == 2
+    with pytest.raises(WorkingStoreError, match="store_unavailable"):
+        store_perm.update(
+            app="appx",
+            session_ref="s1",
+            ops=[{"op": "add", "id": "g2", "type": "finding", "text": "blocked"}],
+        )
+    assert store_perm.path.read_bytes() == perm_db_bytes
+    assert perm_journal.lstat().st_nlink == 2
+
+
+def test_n8_hot_journal_header_probe_failures_and_corrupt_header_refused(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """N8: subprocess probe timeout/nonzero and short/corrupt DB headers refuse cleanly."""
+    # Case A: real hot-journal DB, but subprocess probe fails (timeout or nonzero rc).
+    sub_probe = tmp_path / "probe_fail"
+    sub_probe.mkdir()
+    _h1, _v1, store_probe = _make_store(sub_probe)
+    store_probe.update(
+        app="appx",
+        session_ref="s1",
+        ops=[{"op": "add", "id": "g1", "type": "goal", "text": "seed"}],
+    )
+    stage_probe = sub_probe / "stage"
+    stage_probe.mkdir()
+    db_bytes, journal_bytes = _make_hot_journal_db_pair(
+        store_probe.path,
+        stage_probe,
+        uncommitted_sql=(
+            "INSERT INTO nodes (app, session_ref, id, type, text, status, parents_json,"
+            " source_json, removed, created_at, updated_at)"
+            " VALUES ('appx', 's1', 'g_tmp', 'finding', 'tmp',"
+            " 'open', '[]', '[]', 0, '2026-12-03T12:00:00Z', '2026-12-03T12:00:00Z')"
+        ),
+    )
+    store_probe.path.write_bytes(db_bytes)
+    os.chmod(store_probe.path, 0o600)
+    probe_journal = Path(f"{store_probe.path}-journal")
+    probe_journal.write_bytes(journal_bytes)
+    os.chmod(probe_journal, 0o600)
+
+    def _raise_timeout(*_args: Any, **_kwargs: Any) -> Any:
+        raise subprocess.TimeoutExpired(cmd=["python"], timeout=5.0)
+
+    monkeypatch.setattr("memfw.working.store.subprocess.run", _raise_timeout)
+    with pytest.raises(WorkingStoreError, match="store_unavailable"):
+        store_probe.update(
+            app="appx",
+            session_ref="s1",
+            ops=[{"op": "add", "id": "g2", "type": "finding", "text": "blocked"}],
+        )
+    assert store_probe.path.read_bytes() == db_bytes
+    assert probe_journal.read_bytes() == journal_bytes
+
+    def _return_nonzero(*_args: Any, **_kwargs: Any) -> Any:
+        return subprocess.CompletedProcess(args=["python"], returncode=2, stdout="", stderr="")
+
+    monkeypatch.setattr("memfw.working.store.subprocess.run", _return_nonzero)
+    with pytest.raises(WorkingStoreError, match="store_unavailable"):
+        store_probe.update(
+            app="appx",
+            session_ref="s1",
+            ops=[{"op": "add", "id": "g2", "type": "finding", "text": "blocked"}],
+        )
+    assert store_probe.path.read_bytes() == db_bytes
+    assert probe_journal.read_bytes() == journal_bytes
+    monkeypatch.undo()
+
+    # Case B: short (<100 B) and corrupt (non-SQLite magic) DB files with 0600 -journal.
+    for label, payload in (
+        ("short_db", b"SQLite format 3\x00short"),
+        ("corrupt_magic", b"NOT_SQLITE_MAGIC" + b"\x00" * 200),
+    ):
+        sub_bad = tmp_path / label
+        sub_bad.mkdir()
+        _hb, _vb, store_bad = _make_store(sub_bad)
+        store_bad.path.parent.mkdir(parents=True, exist_ok=True)
+        store_bad.path.write_bytes(payload)
+        os.chmod(store_bad.path, 0o600)
+        bad_journal = Path(f"{store_bad.path}-journal")
+        bad_journal.write_bytes(journal_bytes)
+        os.chmod(bad_journal, 0o600)
+
+        with pytest.raises(WorkingStoreError, match="store_unavailable"):
+            store_bad.update(
+                app="appx",
+                session_ref="s1",
+                ops=[{"op": "add", "id": "g1", "type": "goal", "text": "blocked"}],
+            )
+        assert store_bad.path.read_bytes() == payload
+        assert bad_journal.read_bytes() == journal_bytes
+
 
 def test_n9_fleet_operator_init_returns_app_unpinned_on_working_context_only(
     tmp_path: Path,
@@ -2109,9 +2242,32 @@ def test_n9_fleet_operator_init_returns_app_unpinned_on_working_context_only(
         assert "app_unpinned" in text_norm, f"normal {tool_name}({args}) got {text_norm!r}"
         assert text_op == text_norm
 
+    # Working-graph calls with missing/null/invalid session_ref match normal-unpinned errors.
+    for args, expected_code in (
+        ({"v": 2, "slots": ["working"]}, "invalid_argument:session_ref:required"),
+        (
+            {"v": 2, "slots": ["working"], "session_ref": None},
+            "invalid_argument:session_ref:required",
+        ),
+        (
+            {"v": 2, "slots": ["working"], "session_ref": "bad ref"},
+            "invalid_argument:session_ref:invalid",
+        ),
+        (
+            {"v": 2, "phase": "closing", "session_ref": "bad ref"},
+            "invalid_argument:session_ref:invalid",
+        ),
+    ):
+        is_err_op, text_op = _call(gw, "memory_context", args)
+        is_err_norm, text_norm = _call(gw_normal, "memory_context", args)
+        assert is_err_op and is_err_norm, f"memory_context({args}) expected isError=True"
+        assert expected_code in text_op, f"operator memory_context({args}) got {text_op!r}"
+        assert text_op == text_norm
+
     # Non-working calls and conversations handoff keep existing reserved-'operator' rejection.
     for tool_name, args in (
         ("memory_context", {"v": 2, "slots": ["core"]}),
+        ("memory_context", {"v": 2, "slots": ["core"], "session_ref": "bad ref"}),
         ("memory_context", {"v": 1}),
         ("memory_context", {"v": 2, "phase": "closing"}),
         ("memory_context", {"v": 2, "phase": "closing", "session_ref": None}),

@@ -317,8 +317,7 @@ def handoff(
             if output == "json":
                 dumped = _dump(wg)
                 nested = "\n".join(
-                    line if idx == 0 else f"  {line}"
-                    for idx, line in enumerate(dumped.splitlines())
+                    line if idx == 0 else f"  {line}" for idx, line in enumerate(dumped.split("\n"))
                 )
                 return len(nested.encode("utf-8"))
             lines = ["## Working graph", "", str(wg["label"]), ""]
