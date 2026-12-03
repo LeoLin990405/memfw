@@ -3157,15 +3157,21 @@ def _plan_repository(root: Path) -> Repository:
     )
 
 
+def _plan_config_error(exc: IntegrityError) -> NoReturn:
+    """Drop parser text from a vault.yaml fault. Field errors propagate unchanged."""
+
+    if str(exc).startswith("Invalid vault configuration"):
+        raise IntegrityError("Invalid vault configuration") from None
+    raise exc
+
+
 def _vault_tier_table(repository: Repository) -> TierTable | None:
     """Vault table for ``tiers plan``. YAML faults do not echo the parser text."""
 
     try:
         return _configured_tier_table(repository)
     except IntegrityError as exc:
-        if str(exc).startswith("Invalid vault configuration"):
-            raise IntegrityError("Invalid vault configuration") from None
-        raise
+        _plan_config_error(exc)
 
 
 def _tier_plan_payload(
@@ -3176,7 +3182,10 @@ def _tier_plan_payload(
     table: TierTable | None,
     table_source: str,
 ) -> dict[str, Any]:
-    limits = _limits(repository)
+    try:
+        limits = _limits(repository)
+    except IntegrityError as exc:
+        _plan_config_error(exc)
     documents, access = load_tier_snapshot(repository)
     baseline = BudgetAwareTierPolicy(idle_days=idle_days).plan(
         repository, now=now, limits=limits, documents=documents, access=access

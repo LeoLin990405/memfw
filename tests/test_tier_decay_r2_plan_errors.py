@@ -116,3 +116,28 @@ def test_plan_negative_idle_days_names_key_not_value(tmp_path: Path) -> None:
     assert "tier_decay.by_type.preference.idle_days" in completed.stderr
     assert "-1" not in completed.stderr
     assert str(root) not in _collapsed(completed)
+
+
+def test_plan_table_flag_still_hides_a_broken_vault_yaml(tmp_path: Path) -> None:
+    """``--table`` still reads vault.yaml for budgets, and must not echo it."""
+
+    root = tmp_path / "vault"
+    Repository(root).init()
+    config = root / "vault.yaml"
+    config.write_text(
+        config.read_text(encoding="utf-8") + _BROKEN_TIER_DECAY,
+        encoding="utf-8",
+    )
+    table = tmp_path / "table.yaml"
+    table.write_text(
+        "enabled: false\nby_type:\n  preference:\n    idle_days: 150\n",
+        encoding="utf-8",
+    )
+    completed = _plan_process(root, "--json", "--table", str(table))
+    assert completed.returncode == 1
+    assert completed.stdout == ""
+    assert "IntegrityError:" in completed.stderr
+    assert "Invalid vault configuration" in completed.stderr
+    assert "SYNTH_CONFIG_YAML_MARKER" not in completed.stderr
+    assert str(root) not in _collapsed(completed)
+    assert str(table) not in _collapsed(completed)
