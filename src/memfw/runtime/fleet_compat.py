@@ -4319,6 +4319,7 @@ class FleetCompatEngine:
                 for_agent=target,
                 max_bytes=max_bytes,
                 output_sizer=_fleet_sizer,
+                working_app_unpinned=not bool(getattr(self.gateway, "app", "")),
                 **extra_wg,
             )
         )

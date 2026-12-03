@@ -63,6 +63,7 @@ class ContextTools(GatewayBase):
             query=query,
             session_ref=session_ref,
             app=caller_app,
+            working_app_unpinned=self._is_fleet_app_unpinned(),
             repository_factory=self._repo,
         )
 

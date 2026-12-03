@@ -245,6 +245,7 @@ class Gateway(
                 app=str(args["app"]) if args.get("app") else None,
                 for_agent=str(args["for_agent"]) if args.get("for_agent") else None,
                 max_bytes=int(args.get("max_bytes") or 16384),
+                working_app_unpinned=self._is_fleet_app_unpinned(),
                 **({"session_ref": args["session_ref"]} if "session_ref" in args else {}),
                 **(
                     {"include_working": args["include_working"]}

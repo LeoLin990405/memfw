@@ -649,21 +649,19 @@ class ConversationShare:
         session_ref: Any = _UNSET,
         include_working: Any = _UNSET,
         output_sizer: Callable[[Mapping[str, Any]], int] | None = None,
+        working_app_unpinned: bool = False,
     ) -> dict[str, Any]:
         wg_ref: str | None = None
-        attach_working = False
+        include_working_explicit: bool | None = None
         if self.working_graph is not None:
-            if include_working is _UNSET:
-                attach_flag = True
-            elif type(include_working) is bool:
-                attach_flag = include_working
-            else:
-                raise ConversationError("invalid_argument:include_working:not_boolean")
+            if include_working is not _UNSET:
+                if type(include_working) is not bool:
+                    raise ConversationError("invalid_argument:include_working:not_boolean")
+                include_working_explicit = include_working
             if session_ref is not _UNSET:
                 if type(session_ref) is not str or not SESSION_REF_RULE.fullmatch(session_ref):
                     raise ConversationError("invalid_argument:session_ref:invalid")
                 wg_ref = session_ref
-                attach_working = attach_flag
 
         self._ready()
         info = self._resolve(session_id, app)
@@ -751,31 +749,44 @@ class ConversationShare:
         pack["truncated"] = bool(fit_truncated)
         pack["omitted_fields"] = listed_omissions(omitted)
 
-        if attach_working and wg_ref is not None and self.working_graph is not None:
-            try:
-                raw_nodes = self.working_graph(info.app, wg_ref)
-            except WorkingStoreError as exc:
-                raise ConversationError("store_unavailable") from exc
-            sizer = output_sizer if output_sizer is not None else _size
-            wg_obj, wg_truncated, wg_had_withheld = self._build_working_graph(
-                pack=pack,
-                session_ref=wg_ref,
-                raw_nodes=raw_nodes,
-                cap=cap,
-                fit_truncated=fit_truncated,
-                omitted=omitted,
-                sizer=sizer,
-            )
-            if wg_obj is None:
-                pack["working_omitted"] = "budget"
+        if wg_ref is not None and self.working_graph is not None:
+            if include_working_explicit is not None:
+                wants_working = include_working_explicit
             else:
-                pack["working_graph"] = wg_obj
-                pack["truncated"] = bool(fit_truncated or wg_truncated)
-                if wg_had_withheld:
-                    omitted.add(_WG_OMITTED_KEY)
-                    omitted_list = listed_omissions(omitted)
-                    omitted_list.append(_WG_OMITTED_KEY)
-                    pack["omitted_fields"] = omitted_list
+                # Cross-vendor handoff defaults to NOT attaching working graph unless explicit.
+                is_cross_vendor = target is not None and target != info.app
+                wants_working = not is_cross_vendor
+
+            if wants_working:
+                if working_app_unpinned:
+                    pack["working_omitted"] = "app_unpinned"
+                elif wg_ref != info.session_id:
+                    pack["working_omitted"] = "session_mismatch"
+                else:
+                    try:
+                        raw_nodes = self.working_graph(info.app, wg_ref)
+                    except WorkingStoreError as exc:
+                        raise ConversationError("store_unavailable") from exc
+                    sizer = output_sizer if output_sizer is not None else _size
+                    wg_obj, wg_truncated, wg_had_withheld = self._build_working_graph(
+                        pack=pack,
+                        session_ref=wg_ref,
+                        raw_nodes=raw_nodes,
+                        cap=cap,
+                        fit_truncated=fit_truncated,
+                        omitted=omitted,
+                        sizer=sizer,
+                    )
+                    if wg_obj is None:
+                        pack["working_omitted"] = "budget"
+                    else:
+                        pack["working_graph"] = wg_obj
+                        pack["truncated"] = bool(fit_truncated or wg_truncated)
+                        if wg_had_withheld:
+                            omitted.add(_WG_OMITTED_KEY)
+                            omitted_list = listed_omissions(omitted)
+                            omitted_list.append(_WG_OMITTED_KEY)
+                            pack["omitted_fields"] = omitted_list
         return pack
 
     @staticmethod

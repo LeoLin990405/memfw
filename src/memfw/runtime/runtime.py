@@ -637,9 +637,7 @@ class Runtime:
         now = self.usage_clock()
         normalized_app = signal_app(app)
         if kept:
-            signal = UsageSignal(
-                memory_ids=kept, session_ref=ref, app=normalized_app, at=now
-            )
+            signal = UsageSignal(memory_ids=kept, session_ref=ref, app=normalized_app, at=now)
             try:
                 self.usage_sink(repository).record(signal)
             except Exception:  # noqa: BLE001 - best effort; the answer must not depend on it
@@ -2240,6 +2238,7 @@ class Runtime:
         query: Any = None,
         session_ref: Any = None,
         app: str = "",
+        working_app_unpinned: bool = False,
         now: datetime | None = None,
         repository_factory: Callable[[], Repository] | None = None,
     ) -> dict[str, Any]:
@@ -2260,6 +2259,18 @@ class Runtime:
             known_slots=known,
             optional_slot_specs=self.optional_slot_specs,
         )
+        if working_app_unpinned:
+            from memfw.ports.working import WORKING_SLOT_NAME, WorkingRequestError
+
+            if WORKING_SLOT_NAME in (checked.slots or ()):
+                raise WorkingRequestError("app_unpinned")
+            if (
+                checked.phase == "closing"
+                and checked.session_ref is not None
+                and extended
+                and self.working_enabled()
+            ):
+                raise WorkingRequestError("app_unpinned")
         open_repo = repository_factory if repository_factory is not None else self.open_repository
         repository = open_repo()
         if checked.version == 1:

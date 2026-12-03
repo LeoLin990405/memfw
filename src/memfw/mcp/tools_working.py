@@ -26,7 +26,7 @@ class WorkingTools(GatewayBase):
         return self.runtime.working_update(
             session_ref=args.get("session_ref"),
             ops=args.get("ops"),
-            app=self._effective_caller_app(),
+            app=self._working_caller_app(),
         )
 
     def working_read_call(self, args: dict[str, Any]) -> dict[str, Any]:
@@ -38,5 +38,5 @@ class WorkingTools(GatewayBase):
         return self.runtime.working_read(
             session_ref=args.get("session_ref"),
             include_removed=include_removed,
-            app=self._effective_caller_app(),
+            app=self._working_caller_app(),
         )

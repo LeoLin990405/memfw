@@ -937,3 +937,222 @@ def test_i3_cli_and_fleet_final_utf8_bytes_respect_max_bytes(
     assert fleet_pack["as_app"] == "appx"
     assert fleet_pack["for_app"] == "appx"
     assert len(json.dumps(fleet_pack, ensure_ascii=False).encode("utf-8")) <= 4096
+
+
+# ---------------------------------------------------------------------------
+# Step 5: Ruling 2 + I8 (session_mismatch, cross-vendor default, app_unpinned)
+# ---------------------------------------------------------------------------
+
+
+def test_ruling2_handoff_session_mismatch_omits_working_graph(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Ruling 2: handoff attaches working_graph only when session_ref == source session_id."""
+    from memfw.mcp.server import Gateway
+
+    _home, repo, _db = _setup_handoff_env(tmp_path, monkeypatch)
+    gw = Gateway(repo.root, app="appx")
+    gw.runtime.working_update(
+        app="appx",
+        session_ref="wg-other",
+        ops=[{"op": "add", "id": "g1", "type": "goal", "text": "other graph"}],
+    )
+    gw.runtime.working_update(
+        app="appx",
+        session_ref="sess-1",
+        ops=[{"op": "add", "id": "g2", "type": "goal", "text": "matching graph"}],
+    )
+
+    _, base = _mcp_call(gw, "conversations_handoff", {"session_id": "sess-1", "app": "appx"})
+    is_err, mismatch = _mcp_call(
+        gw,
+        "conversations_handoff",
+        {"session_id": "sess-1", "app": "appx", "session_ref": "wg-other"},
+    )
+    assert is_err is False
+    assert "working_graph" not in mismatch
+    assert mismatch["working_omitted"] == "session_mismatch"
+    assert mismatch["system"] == base["system"]
+
+    # Opt-out with include_working=False omits both working_graph and working_omitted.
+    is_err, opt_out = _mcp_call(
+        gw,
+        "conversations_handoff",
+        {
+            "session_id": "sess-1",
+            "app": "appx",
+            "session_ref": "wg-other",
+            "include_working": False,
+        },
+    )
+    assert is_err is False
+    assert opt_out == base
+
+    # Exact match attaches working_graph.
+    is_err, matched = _mcp_call(
+        gw,
+        "conversations_handoff",
+        {"session_id": "sess-1", "app": "appx", "session_ref": "sess-1"},
+    )
+    assert is_err is False
+    assert "working_omitted" not in matched
+    assert [n["id"] for n in matched["working_graph"]["nodes"]] == ["g2"]
+
+
+def test_ruling2_cross_vendor_handoff_defaults_off_and_explicit_opt_in_attaches(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Ruling 2: cross-vendor (for_agent != owner app) omits working_graph unless explicit."""
+    from memfw.mcp.server import Gateway
+
+    _home, repo, _db = _setup_handoff_env(tmp_path, monkeypatch)
+    gw = Gateway(repo.root, app="appx")
+    gw.runtime.working_update(
+        app="appx",
+        session_ref="sess-1",
+        ops=[{"op": "add", "id": "g1", "type": "goal", "text": "session goal"}],
+    )
+
+    # Cross-vendor without include_working -> default False (no working_graph).
+    is_err, cross_default = _mcp_call(
+        gw,
+        "conversations_handoff",
+        {"session_id": "sess-1", "app": "appx", "session_ref": "sess-1", "for_agent": "appz"},
+    )
+    assert is_err is False
+    assert "working_graph" not in cross_default
+    assert "working_omitted" not in cross_default
+
+    # Cross-vendor WITH explicit include_working=True -> attaches working_graph.
+    is_err, cross_explicit = _mcp_call(
+        gw,
+        "conversations_handoff",
+        {
+            "session_id": "sess-1",
+            "app": "appx",
+            "session_ref": "sess-1",
+            "for_agent": "appz",
+            "include_working": True,
+        },
+    )
+    assert is_err is False
+    assert [n["id"] for n in cross_explicit["working_graph"]["nodes"]] == ["g1"]
+
+    # Same-vendor (for_agent == owner app) without include_working -> default True.
+    is_err, same_vendor = _mcp_call(
+        gw,
+        "conversations_handoff",
+        {"session_id": "sess-1", "app": "appx", "session_ref": "sess-1", "for_agent": "appx"},
+    )
+    assert is_err is False
+    assert [n["id"] for n in same_vendor["working_graph"]["nodes"]] == ["g1"]
+
+
+def test_i8_ruling2_fleet_unpinned_app_fails_closed_everywhere(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """I8 + Ruling 2: unpinned fleet mode rejects working tools/slot/closing & omits handoff wg."""
+    from memfw.mcp.server import Gateway
+
+    _home, repo, _db = _setup_handoff_env(tmp_path, monkeypatch)
+    cfg = repo.read_config()
+    cfg["runtime"] = {
+        "context": {"extended": True, "recall": False, "metering": False},
+        "working": {"enabled": True},
+    }
+    repo.config_path.write_text(yaml.safe_dump(cfg, sort_keys=False), encoding="utf-8")
+
+    # Pinned appx writes a node.
+    gw_pinned = Gateway(repo.root, app="appx", fleet_compat=True)
+    is_err, _ = _mcp_call(
+        gw_pinned,
+        "working_update",
+        {
+            "session_ref": "sess-1",
+            "ops": [{"op": "add", "id": "g1", "type": "goal", "text": "appx private"}],
+        },
+    )
+    assert is_err is False
+
+    # Unpinned fleet gateway (no server-side app configured).
+    gw_unpinned = Gateway(repo.root, fleet_compat=True)
+    replies: list[dict[str, Any]] = []
+    gw_unpinned.respond = replies.append  # type: ignore[method-assign]
+
+    # Before initialize: working_read / working_update fail closed with app_unpinned.
+    is_err, text = _mcp_call(gw_unpinned, "working_read", {"session_ref": "sess-1"})
+    assert is_err is True and text == "app_unpinned"
+    is_err, text = _mcp_call(
+        gw_unpinned,
+        "working_update",
+        {"session_ref": "sess-1", "ops": [{"op": "add", "id": "x", "type": "goal", "text": "hi"}]},
+    )
+    assert is_err is True and text == "app_unpinned"
+
+    # Client self-declares clientInfo.name="appx" via initialize.
+    gw_unpinned.handle(
+        {
+            "jsonrpc": "2.0",
+            "id": 99,
+            "method": "initialize",
+            "params": {"clientInfo": {"name": "appx", "version": "1.0"}},
+        }
+    )
+
+    # Working tools STILL fail closed with app_unpinned (cannot hijack appx's namespace!).
+    is_err, text = _mcp_call(gw_unpinned, "working_read", {"session_ref": "sess-1"})
+    assert is_err is True and text == "app_unpinned"
+    is_err, text = _mcp_call(
+        gw_unpinned,
+        "working_update",
+        {"session_ref": "sess-1", "ops": [{"op": "add", "id": "x", "type": "goal", "text": "hi"}]},
+    )
+    assert is_err is True and text == "app_unpinned"
+
+    # memory_context working slot and closing with session_ref fail closed with app_unpinned.
+    is_err, text = _mcp_call(
+        gw_unpinned,
+        "memory_context",
+        {"v": 2, "phase": "start", "slots": ["working"], "session_ref": "sess-1"},
+    )
+    assert is_err is True and text == "app_unpinned"
+
+    is_err, text = _mcp_call(
+        gw_unpinned,
+        "memory_context",
+        {"v": 2, "phase": "closing", "session_ref": "sess-1"},
+    )
+    assert is_err is True and text == "app_unpinned"
+
+    # Non-working memory_context still works normally.
+    is_err, core_ctx = _mcp_call(
+        gw_unpinned,
+        "memory_context",
+        {"v": 2, "phase": "start", "slots": ["core"]},
+    )
+    assert is_err is False
+    assert core_ctx["v"] == 2
+
+    # Fleet conversation_handoff omits working_graph with working_omitted="app_unpinned".
+    is_err, handoff = _mcp_call(
+        gw_unpinned,
+        "conversation_handoff",
+        {"session_id": "sess-1", "app": "appx", "session_ref": "sess-1"},
+    )
+    assert is_err is False
+    assert "working_graph" not in handoff
+    assert handoff["working_omitted"] == "app_unpinned"
+
+    # Reserved clientInfo.name="operator" also gets clean app_unpinned (not legacy text).
+    gw_op = Gateway(repo.root, fleet_compat=True)
+    gw_op.respond = lambda _msg: None  # type: ignore[method-assign]
+    gw_op.handle(
+        {
+            "jsonrpc": "2.0",
+            "id": 100,
+            "method": "initialize",
+            "params": {"clientInfo": {"name": "operator", "version": "1.0"}},
+        }
+    )
+    is_err, text = _mcp_call(gw_op, "working_read", {"session_ref": "sess-1"})
+    assert is_err is True and text == "app_unpinned"

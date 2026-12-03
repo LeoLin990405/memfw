@@ -109,7 +109,7 @@ def test_handoff_attaches_visible_nodes_in_priority_order(
     gw_x = Gateway(repo.root, app="appx")
     gw_x.runtime.working_update(
         app="appx",
-        session_ref="wg-1",
+        session_ref="sess-1",
         ops=[
             {"op": "add", "id": "d1", "type": "dead_end", "text": "Tried approach A; failed"},
             {"op": "add", "id": "g1", "type": "goal", "text": "Finish synthetic migration"},
@@ -121,13 +121,13 @@ def test_handoff_attaches_visible_nodes_in_priority_order(
     is_err, pack = _call(
         gw_x,
         "conversations_handoff",
-        {"session_id": "sess-1", "app": "appx", "session_ref": "wg-1"},
+        {"session_id": "sess-1", "app": "appx", "session_ref": "sess-1"},
     )
     assert is_err is False
     wg = pack["working_graph"]
     assert wg["schema"] == "memfw.working.graph/v1"
     assert wg["label"] == "[agent_written: not verified]"
-    assert wg["session_ref"] == "wg-1"
+    assert wg["session_ref"] == "sess-1"
     assert [n["id"] for n in wg["nodes"]] == ["g1", "d1"]
     assert wg["truncated_ids"] == []
     assert set(wg["nodes"][0]) == {"id", "type", "text", "status", "parents", "source"}
@@ -140,24 +140,29 @@ def test_handoff_uses_conversation_owner_app_not_caller_app(
     gw_x = Gateway(repo.root, app="appx")
     gw_x.runtime.working_update(
         app="appx",
-        session_ref="wg-1",
+        session_ref="sess-2",
         ops=[{"op": "add", "id": "g1", "type": "goal", "text": "appx private goal"}],
     )
-    # appx requests handoff for appy/sess-2 -> attaches appy's wg-1 (empty!), NOT appx's!
+    gw_x.runtime.working_update(
+        app="appx",
+        session_ref="sess-1",
+        ops=[{"op": "add", "id": "g1", "type": "goal", "text": "appx sess-1 goal"}],
+    )
+    # appx requests handoff for appy/sess-2 -> attaches appy's sess-2 (empty!), NOT appx's!
     is_err, pack = _call(
         gw_x,
         "conversations_handoff",
-        {"session_id": "sess-2", "app": "appy", "session_ref": "wg-1"},
+        {"session_id": "sess-2", "app": "appy", "session_ref": "sess-2"},
     )
     assert is_err is False
     assert pack["working_graph"]["nodes"] == []
 
-    # appz (allowed to read appx) requests handoff for appx/sess-1 -> attaches appx's wg-1!
+    # appz (allowed to read appx) requests handoff for appx/sess-1 -> attaches appx's sess-1!
     gw_z = Gateway(repo.root, app="appz")
     is_err2, pack2 = _call(
         gw_z,
         "conversations_handoff",
-        {"session_id": "sess-1", "app": "appx", "session_ref": "wg-1"},
+        {"session_id": "sess-1", "app": "appx", "session_ref": "sess-1"},
     )
     assert is_err2 is False
     assert [n["id"] for n in pack2["working_graph"]["nodes"]] == ["g1"]
@@ -201,11 +206,11 @@ def test_handoff_include_working_false_and_empty_and_invalid_args(
     home, repo, _db = _setup_env(tmp_path, monkeypatch, working_enabled=True)
     gw_x = Gateway(repo.root, app="appx")
 
-    # Unknown session_ref returns empty nodes and does NOT create store file.
+    # Unknown/empty matching session_ref returns empty nodes and does NOT create store file.
     is_err, pack_empty = _call(
         gw_x,
         "conversations_handoff",
-        {"session_id": "sess-1", "app": "appx", "session_ref": "wg-empty"},
+        {"session_id": "sess-1", "app": "appx", "session_ref": "sess-1"},
     )
     assert is_err is False
     assert pack_empty["working_graph"]["nodes"] == []
@@ -214,7 +219,7 @@ def test_handoff_include_working_false_and_empty_and_invalid_args(
     # Add a node, then verify include_working=False is byte-identical to omitting session_ref.
     gw_x.runtime.working_update(
         app="appx",
-        session_ref="wg-1",
+        session_ref="sess-1",
         ops=[{"op": "add", "id": "g1", "type": "goal", "text": "goal text"}],
     )
     _, base_pack = _call(
@@ -229,7 +234,7 @@ def test_handoff_include_working_false_and_empty_and_invalid_args(
             "session_id": "sess-1",
             "app": "appx",
             "for_agent": "appy",
-            "session_ref": "wg-1",
+            "session_ref": "sess-1",
             "include_working": False,
         },
     )
@@ -259,7 +264,7 @@ def test_handoff_redacts_secrets_and_home_paths(
     gw_x = Gateway(repo.root, app="appx")
     gw_x.runtime.working_update(
         app="appx",
-        session_ref="wg-sec",
+        session_ref="sess-1",
         ops=[
             {"op": "add", "id": "s1", "type": "finding", "text": f"token is {SYNTHETIC_SECRET}"},
             {"op": "add", "id": "p1", "type": "finding", "text": f"path at {home}/projects/demo"},
@@ -274,7 +279,7 @@ def test_handoff_redacts_secrets_and_home_paths(
     is_err, pack = _call(
         gw_x,
         "conversations_handoff",
-        {"session_id": "sess-1", "app": "appx", "session_ref": "wg-sec"},
+        {"session_id": "sess-1", "app": "appx", "session_ref": "sess-1"},
     )
     assert is_err is False
     raw = json.dumps(pack, ensure_ascii=False)
@@ -296,7 +301,7 @@ def test_handoff_respects_max_bytes_half_budget_and_preserves_system(
     # Small graph with large max_bytes -> system is byte-identical.
     gw_x.runtime.working_update(
         app="appx",
-        session_ref="wg-sys",
+        session_ref="sess-1",
         ops=[
             {"op": "add", "id": "a1", "type": "answer", "text": "Synthetic final answer"},
             {"op": "add", "id": "s1", "type": "subgoal", "text": "Synthetic subgoal"},
@@ -308,24 +313,24 @@ def test_handoff_respects_max_bytes_half_budget_and_preserves_system(
     _, pack_with_wg = _call(
         gw_x,
         "conversations_handoff",
-        {"session_id": "sess-1", "app": "appx", "max_bytes": 16384, "session_ref": "wg-sys"},
+        {"session_id": "sess-1", "app": "appx", "max_bytes": 16384, "session_ref": "sess-1"},
     )
     assert json.dumps(pack_with_wg["system"], sort_keys=True) == json.dumps(
         pack_no_wg["system"], sort_keys=True
     )
 
-    # Large graph (200 nodes x 400 chars) with max_bytes=4096.
+    # Large graph (200 nodes x 400 chars) on appy/sess-2 with max_bytes=4096.
     for batch in range(4):
         ops = [
             {"op": "add", "id": f"n{batch * 50 + j:03d}", "type": "finding", "text": "z" * 400}
             for j in range(50)
         ]
-        gw_x.runtime.working_update(app="appx", session_ref="wg-big", ops=ops)
+        gw_x.runtime.working_update(app="appy", session_ref="sess-2", ops=ops)
 
     is_err, big_pack = _call(
         gw_x,
         "conversations_handoff",
-        {"session_id": "sess-1", "app": "appx", "max_bytes": 4096, "session_ref": "wg-big"},
+        {"session_id": "sess-2", "app": "appy", "max_bytes": 4096, "session_ref": "sess-2"},
     )
     assert is_err is False
     total_bytes = len(json.dumps(big_pack, ensure_ascii=False).encode("utf-8"))
@@ -366,7 +371,7 @@ def test_handoff_closed_state_ignores_new_params_and_cli_flags(
     gw_open = Gateway(repo.root, app="appx")
     gw_open.runtime.working_update(
         app="appx",
-        session_ref="wg-cli",
+        session_ref="sess-1",
         ops=[{"op": "add", "id": "g1", "type": "goal", "text": "CLI attached goal"}],
     )
     res_with = runner.invoke(
@@ -382,7 +387,7 @@ def test_handoff_closed_state_ignores_new_params_and_cli_flags(
             "--format",
             "json",
             "--session-ref",
-            "wg-cli",
+            "sess-1",
         ],
     )
     assert res_with.exit_code == 0, res_with.output
@@ -402,7 +407,7 @@ def test_handoff_closed_state_ignores_new_params_and_cli_flags(
             "--format",
             "json",
             "--session-ref",
-            "wg-cli",
+            "sess-1",
             "--no-working",
         ],
     )
@@ -429,7 +434,7 @@ def test_handoff_long_ids_and_tight_budget_respects_half_and_total_cap(
     ]
     for start in range(0, 200, 50):
         res = gw.runtime.working_update(
-            app="appx", session_ref="wg-long-ids", ops=ops[start : start + 50]
+            app="appx", session_ref="sess-1", ops=ops[start : start + 50]
         )
         assert all(r["ok"] for r in res["results"])
 
@@ -440,7 +445,7 @@ def test_handoff_long_ids_and_tight_budget_respects_half_and_total_cap(
             "session_id": "sess-1",
             "app": "appx",
             "max_bytes": 4096,
-            "session_ref": "wg-long-ids",
+            "session_ref": "sess-1",
         },
     )
     assert is_err is False, pack
