@@ -401,7 +401,11 @@ class MemoryHybridRetriever:
                 try:
                     from .core.catalog_admit import active_tombstones
 
-                    tombstones = active_tombstones(database, strict_readonly=strict_readonly)
+                    tombstones = (
+                        active_tombstones(database, strict_readonly=True)
+                        if strict_readonly
+                        else active_tombstones(database)
+                    )
                 except (ImportError, OSError, sqlite3.Error, TypeError, ValueError, UnicodeError):
                     return False
                 tombstone = tombstones.get(f"mem:{document.id}")

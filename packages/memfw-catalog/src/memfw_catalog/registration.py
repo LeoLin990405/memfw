@@ -299,7 +299,11 @@ def retrieval_health(
 ) -> list[dict[str, object]]:
     """The retrieval-health view, with placement only on direct shadow reports."""
 
-    rows = projection_health(database, strict_readonly=strict_readonly)
+    rows = (
+        projection_health(database, strict_readonly=True)
+        if strict_readonly
+        else projection_health(database)
+    )
     if not include_placement or not placement_enabled():
         return rows
     shadow = next((row for row in rows if row["name"] == "shadow"), None)

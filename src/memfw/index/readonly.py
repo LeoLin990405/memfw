@@ -476,7 +476,11 @@ def _load_catalog_tombstones(*, strict_readonly: bool = False) -> dict[str, Any]
         return {}
     from ..core.catalog_admit import active_tombstones
 
-    return active_tombstones(database, strict_readonly=strict_readonly)
+    return (
+        active_tombstones(database, strict_readonly=True)
+        if strict_readonly
+        else active_tombstones(database)
+    )
 
 
 def _catalog_admit_document(
