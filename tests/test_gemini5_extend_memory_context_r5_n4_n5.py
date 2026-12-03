@@ -12,9 +12,18 @@ from pathlib import Path
 import pytest
 
 from memfw.context import DEGRADED_INDEX_UNAVAILABLE
+from memfw.core.catalog_admit import active_tombstones
 from memfw.core.repository import Repository
+from memfw.index import readonly
 from memfw.memory_hybrid import MemoryHybridRetriever
-from memfw.notes.index import HashEmbeddingProvider
+from memfw.notes.index import (
+    CATALOG_EMBEDDER_HYBRID_ENV,
+    HashEmbeddingProvider,
+    NotesIndex,
+)
+from memfw.ports.types import ProviderUnavailable, RecallBudget
+from memfw.recall.builtin import FtsProvider, NotesSegmentResolver
+from memfw.recall.resolve import SegmentResolution
 from memfw.runtime import build_runtime
 
 
@@ -139,7 +148,11 @@ def test_n4_wal_hybrid_and_entities_index_no_sidecar_or_dir_mtime_change(tmp_pat
         privacy="shared",
     )
     embedder = HashEmbeddingProvider(dimension=32)
-    hybrid = MemoryHybridRetriever(repo, embedder=embedder, entity_enabled=True)
+    hybrid = MemoryHybridRetriever(
+        repo,
+        embedder=embedder,  # type: ignore[arg-type]
+        entity_enabled=True,
+    )
     hybrid.rebuild()
 
     rt = build_runtime(
@@ -256,7 +269,11 @@ def test_n4_active_wal_hybrid_degrades_hybrid_without_shm_or_vault_lock(tmp_path
         privacy="shared",
     )
     embedder = HashEmbeddingProvider(dimension=32)
-    hybrid = MemoryHybridRetriever(repo, embedder=embedder, entity_enabled=True)
+    hybrid = MemoryHybridRetriever(
+        repo,
+        embedder=embedder,  # type: ignore[arg-type]
+        entity_enabled=True,
+    )
     hybrid.rebuild()
 
     rt = build_runtime(
@@ -322,7 +339,11 @@ def test_n4_delete_mode_indexes_return_cards_with_zero_side_effects(tmp_path: Pa
         privacy="shared",
     )
     embedder = HashEmbeddingProvider(dimension=32)
-    hybrid = MemoryHybridRetriever(repo, embedder=embedder, entity_enabled=True)
+    hybrid = MemoryHybridRetriever(
+        repo,
+        embedder=embedder,  # type: ignore[arg-type]
+        entity_enabled=True,
+    )
     hybrid.rebuild()
 
     rt = build_runtime(
@@ -424,3 +445,178 @@ def test_n5_symlink_index_preserved_by_normal_recall_and_degraded_by_context_rec
     assert repo.index_path.is_symlink()
     assert os.readlink(repo.index_path) == str(external_index)
     assert hashlib.sha256(external_index.read_bytes()).hexdigest() == target_digest_before
+
+
+# --- N4 remaining SQLite edge cases (d18) ------------------------------------
+
+
+def test_n4_notes_segment_resolver_read_only_wal_clean_and_active_sidecar(
+    tmp_path: Path,
+) -> None:
+    """NotesSegmentResolver(read_only=True) reads clean WAL and skips active -wal cleanly."""
+
+    notes_root = tmp_path / "notes"
+    notes_root.mkdir()
+    note_file = notes_root / "guide.md"
+    note_file.write_text(
+        "---\nprivacy: shared\ntitle: Guide\n---\n\n## Overview\n\nSynthetic notes body.\n",
+        encoding="utf-8",
+    )
+    notes_db = tmp_path / "notes.sqlite"
+    NotesIndex(notes_db).index(notes_root)
+    _switch_to_clean_wal(notes_db)
+
+    resolver = NotesSegmentResolver(
+        notes_root,
+        notes_db,
+        clearance=frozenset({"public", "shared"}),
+        read_only=True,
+    )
+    resolved = resolver.resolve(["kh:guide.md#Overview"])
+    assert "kh:guide.md#Overview" in resolved
+    item = resolved["kh:guide.md#Overview"]
+    assert isinstance(item, SegmentResolution)
+    assert "Synthetic notes body." in item.snippet
+    assert not Path(f"{notes_db}-wal").exists()
+    assert not Path(f"{notes_db}-shm").exists()
+
+    # Produce a real non-empty -wal file with no -shm present.
+    conn = sqlite3.connect(notes_db)
+    try:
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA wal_autocheckpoint=0")
+        conn.execute("UPDATE notes SET title = 'Guide Uncheckpointed'")
+        conn.commit()
+        wal_path = Path(f"{notes_db}-wal")
+        assert wal_path.is_file()
+        wal_bytes = wal_path.read_bytes()
+        assert len(wal_bytes) > 0
+    finally:
+        conn.close()
+
+    shm_path = Path(f"{notes_db}-shm")
+    assert not shm_path.exists()
+    wal_path.write_bytes(wal_bytes)
+    assert wal_path.stat().st_size > 0
+
+    assert resolver.resolve(["kh:guide.md#Overview"]) == {}
+    assert not shm_path.exists()
+
+
+def test_n4_active_tombstones_clean_wal_creates_no_sidecars(tmp_path: Path) -> None:
+    """active_tombstones reads a cleanly-closed WAL catalog DB with zero -wal/-shm sidecars."""
+
+    catalog_db = tmp_path / "catalog.sqlite"
+    conn = sqlite3.connect(catalog_db)
+    try:
+        conn.execute(
+            "CREATE TABLE tombstones (ref TEXT NOT NULL, reason TEXT NOT NULL, time TEXT NOT NULL)"
+        )
+        conn.execute(
+            "INSERT INTO tombstones(ref, reason, time) VALUES (?, ?, ?)",
+            ("mem:m-tomb", "deleted", "2026-12-03T06:00:00Z"),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    _switch_to_clean_wal(catalog_db)
+    tombstones = active_tombstones(catalog_db)
+    assert "mem:m-tomb" in tombstones
+    assert tombstones["mem:m-tomb"].reason == "deleted"
+    assert not Path(f"{catalog_db}-wal").exists()
+    assert not Path(f"{catalog_db}-shm").exists()
+
+
+def test_n4_readonly_search_vault_immutable_missing_index_raises_file_not_found(
+    tmp_path: Path,
+) -> None:
+    """readonly.search_vault(..., immutable=True) raises FileNotFoundError on missing index."""
+
+    repo = _make_vault(tmp_path, extended=True, recall=True, metering=False, record_access=False)
+    repo.add("Missing Index Entry", "synthetic-missing-idx", memory_id="m-miss", privacy="shared")
+    repo.index_path.unlink(missing_ok=True)
+
+    with pytest.raises(FileNotFoundError):
+        readonly.search_vault(repo.root, "synthetic-missing-idx", immutable=True)
+
+    provider = FtsProvider(repo.root, read_only=True)
+    with pytest.raises(ProviderUnavailable, match="^index_unavailable$"):
+        provider.search(
+            "synthetic-missing-idx",
+            limit=5,
+            budget=RecallBudget(),
+            tenant="",
+            as_of=None,
+        )
+
+
+def test_n4_hybrid_embedder_mismatch_read_only_active_wal_degrades_to_fts(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Under MEMFW_CATALOG_EMBEDDER_HYBRID=1, active hybrid -wal degrades hybrid cleanly to FTS."""
+
+    monkeypatch.setenv(CATALOG_EMBEDDER_HYBRID_ENV, "1")
+    repo = _make_vault(tmp_path, extended=True, recall=True, metering=False, record_access=True)
+    repo.add(
+        "Catalog Embedder Active Wal",
+        "synthetic-n4-cat-emb-wal shared content",
+        memory_id="m-n4-cat-emb",
+        privacy="shared",
+    )
+    embedder = HashEmbeddingProvider(dimension=32)
+    hybrid = MemoryHybridRetriever(
+        repo,
+        embedder=embedder,  # type: ignore[arg-type]
+        entity_enabled=True,
+    )
+    hybrid.rebuild()
+
+    rt = build_runtime(
+        repo.root,
+        embedder=embedder,
+        entity_enabled=True,
+        clearance=frozenset({"public", "shared"}),
+    )
+    rt.ensure_index()
+
+    hybrid_db = repo.root / ".memory-hybrid.sqlite"
+    conn = sqlite3.connect(hybrid_db)
+    try:
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA wal_autocheckpoint=0")
+        conn.execute("UPDATE notes SET title = 'changed-in-wal'")
+        conn.commit()
+        wal_path = Path(f"{hybrid_db}-wal")
+        assert wal_path.is_file()
+        wal_bytes = wal_path.read_bytes()
+        assert len(wal_bytes) > 0
+    finally:
+        conn.close()
+
+    shm_path = Path(f"{hybrid_db}-shm")
+    assert not shm_path.exists()
+    wal_path.write_bytes(wal_bytes)
+    assert wal_path.stat().st_size > 0
+
+    ro_index = NotesIndex(
+        hybrid_db,
+        embedder=embedder,
+        catalog_embedder_switch=CATALOG_EMBEDDER_HYBRID_ENV,
+        read_only=True,
+    )
+    assert ro_index.embedder_mismatch() is None
+    assert not shm_path.exists()
+
+    payload = rt.memory_context(
+        v=2,
+        phase="query",
+        query="synthetic-n4-cat-emb-wal",
+        now=NOW,
+    )
+    slot = payload["slots"][0]
+    assert slot["name"] == "recall"
+    assert slot.get("degraded") is None
+    assert [entry["id"] for entry in slot["entries"]] == ["m-n4-cat-emb"]
+    assert not shm_path.exists()

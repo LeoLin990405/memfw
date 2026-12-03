@@ -137,6 +137,17 @@ def object_record_from_metadata(
     )
 
 
+def _has_active_sqlite_sidecar(path: Path) -> bool:
+    for suffix in ("-wal", "-journal"):
+        sidecar = Path(f"{path}{suffix}")
+        try:
+            if sidecar.is_symlink() or (sidecar.exists() and sidecar.stat().st_size > 0):
+                return True
+        except OSError:
+            return True
+    return False
+
+
 def active_tombstones(database: str | Path) -> dict[str, Tombstone]:
     """Read the catalog's active tombstones without opening a writable database.
 
@@ -145,7 +156,9 @@ def active_tombstones(database: str | Path) -> dict[str, Tombstone]:
     error is propagated so the caller can fail closed.
     """
 
-    uri = Path(database).expanduser().resolve().as_uri() + "?mode=ro"
+    db_path = Path(database).expanduser().resolve()
+    suffix = "?mode=ro&immutable=1" if not _has_active_sqlite_sidecar(db_path) else "?mode=ro"
+    uri = f"{db_path.as_uri()}{suffix}"
     connection = sqlite3.connect(uri, uri=True, timeout=5)
     try:
         connection.execute("PRAGMA query_only=ON")

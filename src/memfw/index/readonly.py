@@ -1159,7 +1159,17 @@ def search_vault(
     """
 
     base = Path(root).expanduser().resolve()
-    if not (base / "vault.yaml").is_file() or not (base / "index.sqlite3").is_file():
+    index_path = base / "index.sqlite3"
+    if not (base / "vault.yaml").is_file():
+        raise internal_error()
+    if immutable:
+        if (
+            index_path.is_symlink()
+            or not index_path.is_file()
+            or _has_active_sqlite_sidecar(index_path)
+        ):
+            raise FileNotFoundError(index_path)
+    elif not index_path.is_file():
         raise internal_error()
     if not isinstance(query, str):
         raise bad_request("query must be 1..512 characters")

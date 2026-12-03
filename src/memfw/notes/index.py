@@ -942,10 +942,17 @@ class NotesIndex:
         from memfw_catalog_contract.fingerprints import check_embedder
 
         stored = ""
-        if self.db_path.is_file() and not (
-            self.read_only
-            and (self.db_path.is_symlink() or _has_active_sqlite_sidecar(self.db_path))
-        ):
+        if self.read_only:
+            try:
+                with closing(self._connect()) as connection:
+                    if self._has_table(connection, "meta"):
+                        row = connection.execute(
+                            "SELECT value FROM meta WHERE key='embedding_fingerprint'"
+                        ).fetchone()
+                        stored = str(row[0] or "") if row is not None else ""
+            except FileNotFoundError:
+                return None
+        elif self.db_path.is_file():
             with closing(self._connect()) as connection:
                 if self._has_table(connection, "meta"):
                     row = connection.execute(

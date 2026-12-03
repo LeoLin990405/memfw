@@ -505,6 +505,7 @@ class NotesSegmentResolver:
         clearance: frozenset[str] = REMOTE_CLEARANCE,
         legacy_privacy_default: str = LEGACY_PRIVACY_FALLBACK,
         tenant: str = "",
+        read_only: bool = False,
     ) -> None:
         cleared = frozenset(clearance)
         if not cleared <= set(PRIVACY_LEVELS):
@@ -516,6 +517,7 @@ class NotesSegmentResolver:
         self.clearance = cleared
         self.legacy_privacy_default = legacy_default(legacy_privacy_default)
         self.tenant = tenant
+        self.read_only = read_only
 
     def _level(self, text: str) -> str | None:
         try:
@@ -561,11 +563,12 @@ class NotesSegmentResolver:
                 wanted[ref] = parsed
         if not wanted or self.db.is_symlink() or not self.db.is_file():
             return {}
+        has_sidecar = _has_active_sqlite_sidecar(self.db)
+        if self.read_only and has_sidecar:
+            return {}
         out: dict[str, AnyResolution] = {}
         try:
-            suffix = (
-                "?mode=ro&immutable=1" if not _has_active_sqlite_sidecar(self.db) else "?mode=ro"
-            )
+            suffix = "?mode=ro&immutable=1" if not has_sidecar else "?mode=ro"
             uri = f"{self.db.resolve().as_uri()}{suffix}"
             with closing(sqlite3.connect(uri, uri=True, timeout=5)) as connection:
                 connection.execute("PRAGMA query_only = ON")
