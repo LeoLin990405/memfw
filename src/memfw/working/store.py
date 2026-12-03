@@ -152,11 +152,13 @@ def _parse_ts(value: str) -> datetime:
     return _to_utc(dt)
 
 
-def _next_updated_ts(moment: datetime, previous: str) -> str:
+def _next_updated_ts(moment: datetime, previous: str) -> str | None:
     prev_dt = _parse_ts(previous)
+    if prev_dt == _UTC_MAX:
+        return None
     cur_dt = _to_utc(moment)
     if cur_dt <= prev_dt:
-        cur_dt = _UTC_MAX if prev_dt >= _UTC_MAX else prev_dt + timedelta(microseconds=1)
+        cur_dt = prev_dt + timedelta(microseconds=1)
     return _format_ts(cur_dt)
 
 
@@ -1500,11 +1502,14 @@ class SqliteWorkingGraphStore:
                 return src_err or "invalid_source"
             new_source = sources
 
+        updated_at = _next_updated_ts(moment, target.updated_at)
+        if updated_at is None:
+            return "timestamp_exhausted"
         target.text = new_text
         target.type = new_type
         target.status = new_status
         target.source = new_source
-        target.updated_at = _next_updated_ts(moment, target.updated_at)
+        target.updated_at = updated_at
         target.dirty = True
         return None
 
@@ -1549,8 +1554,11 @@ class SqliteWorkingGraphStore:
         if _has_cycle(node_id, to_add, nodes):
             return "cycle"
 
+        updated_at = _next_updated_ts(moment, target.updated_at)
+        if updated_at is None:
+            return "timestamp_exhausted"
         target.parents = merged
-        target.updated_at = _next_updated_ts(moment, target.updated_at)
+        target.updated_at = updated_at
         target.dirty = True
         return None
 
@@ -1568,8 +1576,11 @@ class SqliteWorkingGraphStore:
             return "not_found"
         if target.removed:
             return "removed"
+        updated_at = _next_updated_ts(moment, target.updated_at)
+        if updated_at is None:
+            return "timestamp_exhausted"
         target.removed = True
-        target.updated_at = _next_updated_ts(moment, target.updated_at)
+        target.updated_at = updated_at
         target.dirty = True
         return None
 

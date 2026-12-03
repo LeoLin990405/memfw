@@ -112,16 +112,20 @@ def validate_ops_container(ops: object) -> list[Any]:
     return ops
 
 
-def _timestamp_key(value: Any) -> float:
+_UTC_EPOCH: Final = datetime(1970, 1, 1, tzinfo=UTC)
+
+
+def _timestamp_key(value: Any) -> int:
     if not isinstance(value, str) or not value:
-        return 0.0
+        return 0
     try:
         dt = datetime.fromisoformat(value)
         if dt.tzinfo is None:
             dt = dt.replace(tzinfo=UTC)
-        return dt.astimezone(UTC).timestamp()
+        elapsed = dt.astimezone(UTC) - _UTC_EPOCH
     except (ValueError, OverflowError):
-        return 0.0
+        return 0
+    return (elapsed.days * 86_400 + elapsed.seconds) * 1_000_000 + elapsed.microseconds
 
 
 def _context_priority(node: Mapping[str, Any]) -> int:
