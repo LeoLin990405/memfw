@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import io
 import json
+import threading
+import time
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
@@ -182,6 +184,49 @@ def make_invalid_object_gateway(options: Mapping[str, Any]) -> Any:
 
 
 NOT_CALLABLE_FACTORY = "plain-string"
+
+
+class _SlowOrErrorNotesGateway:
+    """Synthetic gateway for D3 timeout, error, and parallelism tests."""
+
+    def __init__(self, options: Mapping[str, Any]) -> None:
+        self.options = dict(options)
+        self.started_event = threading.Event()
+
+    def search(self, query: str, limit: int) -> list[dict[str, Any]]:
+        del query, limit
+        self.started_event.set()
+        mode = str(self.options.get("mode") or "sleep")
+        if mode == "sleep":
+            delay = float(self.options.get("delay_seconds", 2.0))
+            time.sleep(delay)
+            return [
+                {
+                    "path": "guides/late-note.md",
+                    "title": "Late Synthetic Note",
+                    "score": 0.9,
+                    "snippet": "Arrived too late.",
+                    "privacy": "public",
+                }
+            ]
+        if mode == "error":
+            raise RuntimeError(str(self.options.get("error_msg") or "gateway boom"))
+        return [
+            {
+                "path": "guides/parallel-note.md",
+                "title": "Parallel Synthetic Note",
+                "score": 0.91,
+                "snippet": "Returned in parallel with memory.",
+                "privacy": "public",
+            }
+        ]
+
+    def read(self, path: str) -> str:
+        raise FileNotFoundError(path)
+
+
+def make_slow_or_error_gateway(options: Mapping[str, Any]) -> _SlowOrErrorNotesGateway:
+    return _SlowOrErrorNotesGateway(options)
 
 
 # ---------------------------------------------------------------------------
@@ -658,3 +703,195 @@ def test_d2_serve_and_main_wire_gateway_and_close_on_exit(
     rc2 = serve(vault)
     assert rc2 == 0
     assert "cli-close-check" in _CLOSED_GATEWAYS
+
+
+# ---------------------------------------------------------------------------
+# D3: recall notes source (parallel, bounded timeout, privacy, degradation)
+# ---------------------------------------------------------------------------
+
+
+def _init_vault_with_memory(root: Path, vault_cfg: dict[str, Any]) -> Path:
+    root.mkdir(parents=True, exist_ok=True)
+    repo = Repository(root)
+    repo.init()
+    repo.add(
+        "Calibration Memory Anchor",
+        "Synthetic calibration checklist for memory recall verification.",
+        memory_id="mem-cal-01",
+        privacy="public",
+    )
+    (root / "vault.yaml").write_text(
+        yaml.safe_dump(vault_cfg, sort_keys=False), encoding="utf-8"
+    )
+    return root
+
+
+def test_d3_recall_includes_notes_gateway_results_and_filters_privacy(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("MEMFW_MCP_CLEARANCE", raising=False)
+    monkeypatch.delenv("MEMFW_MCP_FLEET_COMPAT", raising=False)
+
+    vault = _init_vault_with_memory(
+        tmp_path / "vault-recall-ok",
+        {
+            "mcp": {
+                "fleet_compat": True,
+                "notes_gateway": {
+                    "factory": f"{__name__}:make_synthetic_gateway",
+                    "options": {"mode": "mixed_privacy"},
+                    "timeout_seconds": 5.0,
+                },
+            }
+        },
+    )
+    gw = Gateway(vault)
+    payload, is_error = _call_tool(
+        gw, "recall", {"query": "calibration", "limit": 10}, capsys=capsys
+    )
+    assert is_error is False
+    assert payload["ok"] is True
+    sources = {row["source"] for row in payload["results"]}
+    assert "memory" in sources
+    assert "notes" in sources
+    note_paths = [row["path"] for row in payload["results"] if row["source"] == "notes"]
+    assert set(note_paths) == {"guides/alpha-notes.md", "guides/beta-notes.md"}
+    assert "private/secret-journal.md" not in note_paths
+    assert "legacy/unmarked-note.md" not in note_paths
+    assert "withheld:privacy:2" in payload["retrieval_health"]["reasons"]
+    assert payload["degraded"] == {}
+    assert "notes" in payload["sources"]
+    assert payload["retrieval_health"]["by_source"]["notes"]["status"] == "ok"
+
+
+def test_d3_recall_degrades_on_notes_gateway_timeout_without_blocking_memory(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("MEMFW_MCP_CLEARANCE", raising=False)
+    monkeypatch.delenv("MEMFW_MCP_FLEET_COMPAT", raising=False)
+
+    vault = _init_vault_with_memory(
+        tmp_path / "vault-recall-timeout",
+        {
+            "mcp": {
+                "fleet_compat": True,
+                "notes_gateway": {
+                    "factory": f"{__name__}:make_slow_or_error_gateway",
+                    "options": {"mode": "sleep", "delay_seconds": 3.0},
+                    "timeout_seconds": 0.15,
+                },
+            }
+        },
+    )
+    gw = Gateway(vault)
+    t0 = time.monotonic()
+    payload, is_error = _call_tool(
+        gw, "recall", {"query": "calibration", "limit": 10}, capsys=capsys
+    )
+    elapsed = time.monotonic() - t0
+    assert elapsed < 1.5, f"recall blocked past notes timeout: {elapsed:.2f}s"
+    assert is_error is False
+    assert payload["ok"] is True
+    assert any(row["source"] == "memory" for row in payload["results"])
+    assert not any(row["source"] == "notes" for row in payload["results"])
+    assert payload["degraded"].get("notes") == "source_timeout:notes"
+    assert "source_timeout:notes" in payload["retrieval_health"]["reasons"]
+
+
+def test_d3_recall_degrades_on_notes_gateway_error_and_config_error(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("MEMFW_MCP_CLEARANCE", raising=False)
+    monkeypatch.delenv("MEMFW_MCP_FLEET_COMPAT", raising=False)
+
+    # 1) Runtime gateway error
+    vault_err = _init_vault_with_memory(
+        tmp_path / "vault-recall-err",
+        {
+            "mcp": {
+                "fleet_compat": True,
+                "notes_gateway": {
+                    "factory": f"{__name__}:make_slow_or_error_gateway",
+                    "options": {"mode": "error", "error_msg": "CANARY_RUNTIME_SECRET_88"},
+                    "timeout_seconds": 2.0,
+                },
+            }
+        },
+    )
+    gw_err = Gateway(vault_err)
+    payload_err, is_error_err = _call_tool(
+        gw_err, "recall", {"query": "calibration", "limit": 10}, capsys=capsys
+    )
+    assert is_error_err is False
+    assert payload_err["ok"] is True
+    assert any(row["source"] == "memory" for row in payload_err["results"])
+    assert payload_err["degraded"].get("notes") == "source_error:notes"
+    assert "source_error:notes" in payload_err["retrieval_health"]["reasons"]
+    assert "CANARY_RUNTIME_SECRET_88" not in json.dumps(payload_err)
+
+    # 2) Bad config -> recall still serves memory and degrades notes
+    vault_cfg = _init_vault_with_memory(
+        tmp_path / "vault-recall-cfgerr",
+        {
+            "mcp": {
+                "fleet_compat": True,
+                "notes_gateway": {
+                    "factory": "missing_module_recall_999:make",
+                    "options": {"secret": "CANARY_RECALL_CFG_77"},
+                },
+            }
+        },
+    )
+    gw_cfg = Gateway(vault_cfg)
+    payload_cfg, is_error_cfg = _call_tool(
+        gw_cfg, "recall", {"query": "calibration", "limit": 10}, capsys=capsys
+    )
+    assert is_error_cfg is False
+    assert payload_cfg["ok"] is True
+    assert any(row["source"] == "memory" for row in payload_cfg["results"])
+    assert payload_cfg["degraded"].get("notes") == "source_error:notes"
+    assert "source_error:notes" in payload_cfg["retrieval_health"]["reasons"]
+    assert "CANARY_RECALL_CFG_77" not in json.dumps(payload_cfg)
+
+
+def test_d3_recall_runs_notes_gateway_in_parallel_with_memory(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("MEMFW_MCP_CLEARANCE", raising=False)
+    monkeypatch.delenv("MEMFW_MCP_FLEET_COMPAT", raising=False)
+
+    vault = _init_vault_with_memory(
+        tmp_path / "vault-recall-parallel",
+        {
+            "mcp": {
+                "fleet_compat": True,
+                "notes_gateway": {
+                    "factory": f"{__name__}:make_slow_or_error_gateway",
+                    "options": {"mode": "parallel"},
+                    "timeout_seconds": 3.0,
+                },
+            }
+        },
+    )
+    gw = Gateway(vault)
+    notes_gw = gw._notes_gateway
+    assert isinstance(notes_gw, _SlowOrErrorNotesGateway)
+
+    observed_started_during_memory = {"yes": False}
+    orig_build_kernel = gw.runtime.build_recall_kernel
+
+    def _wrapped_build_kernel(*args: Any, **kwargs: Any) -> Any:
+        # Wait briefly for the background notes thread to signal it has already started
+        if notes_gw.started_event.wait(timeout=1.0):
+            observed_started_during_memory["yes"] = True
+        return orig_build_kernel(*args, **kwargs)
+
+    monkeypatch.setattr(gw.runtime, "build_recall_kernel", _wrapped_build_kernel)
+    payload, is_error = _call_tool(
+        gw, "recall", {"query": "calibration", "limit": 10}, capsys=capsys
+    )
+    assert is_error is False
+    assert payload["ok"] is True
+    assert observed_started_during_memory["yes"] is True
+    assert any(row["source"] == "notes" for row in payload["results"])
+    assert any(row["source"] == "memory" for row in payload["results"])

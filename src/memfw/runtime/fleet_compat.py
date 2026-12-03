@@ -83,6 +83,7 @@ from memfw.runtime.notes_gateway_loader import (
     DEFAULT_NOTES_GATEWAY_TIMEOUT_SECONDS,
     BoundedGatewayRunner,
     NotesGatewayState,
+    PendingGatewayCall,
 )
 from memfw.runtime.recall_adapters import RecallAdapterError
 from memfw.runtime.usage import env_switch
@@ -4003,6 +4004,32 @@ class FleetCompatEngine:
         withheld_note_paths: set[str] = set()
         own_session_excluded = 0
 
+        # Kick off configured/injected notes gateway search in parallel with memory & conversations
+        gw_state = self._notes_gateway_state
+        injected_gw = self._notes_gateway
+        has_gw_config_error = gw_state is not None and gw_state.status == "config_error"
+        use_remote_notes_gw = injected_gw is not None and not _is_local_notes_gateway(injected_gw)
+        notes_limit = min(20, max(limit * 2, 10))
+        notes_pending: PendingGatewayCall[dict[str, Any] | None] | None = None
+        notes_gw_deadline = 0.0
+        if use_remote_notes_gw:
+            notes_gw_timeout = self._notes_gateway_timeout()
+            notes_gw_deadline = time.monotonic() + notes_gw_timeout
+            notes_gw_args: dict[str, Any] = {
+                "query": query,
+                "limit": notes_limit,
+                "source": "qmd",
+            }
+            notes_pending = self._notes_gateway_runner.submit(
+                functools.partial(
+                    self._invoke_gateway_search,
+                    injected_gw,
+                    query,
+                    notes_limit,
+                    notes_gw_args,
+                )
+            )
+
         # 1) Memory source via RecallKernel (+ ontology-expanded fallback query)
         self._runtime.ensure_index(repository)
         scope_rows: list[SourceScope] = []
@@ -4207,53 +4234,60 @@ class FleetCompatEngine:
         except Exception:
             scope_rows.append(SourceScope("memory", "error", "error", 0, 0, 0))
 
-        # 2) Notes source (when configured or injected)
+        # 2) Local notes backend (only when no remote notes gateway is active)
         note_hits_list: list[dict[str, Any]] = []
-        notes_t0 = time.monotonic()
-        notes_backend = self._notes_backend(repository)
         notes_fallback_used = False
-        if notes_backend is not None:
-            notes_root, notes_index, notes_legacy, _ = notes_backend
-            try:
-                def admit_recall_note(nhit: NoteHit) -> bool:
-                    if _compat_note_admitted(notes_root, nhit.path, clearance, notes_legacy):
-                        return True
-                    withheld_note_paths.add(nhit.path)
-                    return False
-
-                notes_ret = NotesRetriever(
-                    notes_index,
-                    config=RetrievalConfig(
-                        mode="hybrid",
-                        candidates=50,
-                        final_k=min(20, max(limit * 2, 10)),
-                    ),
-                    allow_remote=self._runtime.embedding_allow_remote(repository),
-                    admit=admit_recall_note,
-                )
-                n_res = notes_ret.search(
-                    query,
-                    limit=min(20, max(limit * 2, 10)),
-                    since=since_dt.timestamp() if since_dt is not None else None,
-                )
-                if n_res.degraded and n_res.mode_used == "fts" and notes_index.embedder is not None:
-                    notes_fallback_used = True
-                for nhit in n_res.hits:
-                    if not _compat_note_admitted(notes_root, nhit.path, clearance, notes_legacy):
+        notes_scope_row: SourceScope | None = None
+        if not has_gw_config_error and not use_remote_notes_gw:
+            notes_t0 = time.monotonic()
+            notes_backend = self._notes_backend(repository)
+            if notes_backend is not None:
+                notes_root, notes_index, notes_legacy, _ = notes_backend
+                try:
+                    def admit_recall_note(nhit: NoteHit) -> bool:
+                        if _compat_note_admitted(notes_root, nhit.path, clearance, notes_legacy):
+                            return True
                         withheld_note_paths.add(nhit.path)
-                        continue
-                    note_hits_list.append(
-                        {
-                            "source": "notes",
-                            "path": nhit.path,
-                            "title": nhit.title,
-                            "heading": nhit.heading,
-                            "snippet": nhit.content[:400],
-                            "providers": ["notes"],
-                        }
+                        return False
+
+                    notes_ret = NotesRetriever(
+                        notes_index,
+                        config=RetrievalConfig(
+                            mode="hybrid",
+                            candidates=50,
+                            final_k=notes_limit,
+                        ),
+                        allow_remote=self._runtime.embedding_allow_remote(repository),
+                        admit=admit_recall_note,
                     )
-                scope_rows.append(
-                    SourceScope(
+                    n_res = notes_ret.search(
+                        query,
+                        limit=notes_limit,
+                        since=since_dt.timestamp() if since_dt is not None else None,
+                    )
+                    if (
+                        n_res.degraded
+                        and n_res.mode_used == "fts"
+                        and notes_index.embedder is not None
+                    ):
+                        notes_fallback_used = True
+                    for nhit in n_res.hits:
+                        if not _compat_note_admitted(
+                            notes_root, nhit.path, clearance, notes_legacy
+                        ):
+                            withheld_note_paths.add(nhit.path)
+                            continue
+                        note_hits_list.append(
+                            {
+                                "source": "notes",
+                                "path": nhit.path,
+                                "title": nhit.title,
+                                "heading": nhit.heading,
+                                "snippet": nhit.content[:400],
+                                "providers": ["notes"],
+                            }
+                        )
+                    notes_scope_row = SourceScope(
                         "notes",
                         "ok",
                         "",
@@ -4261,21 +4295,19 @@ class FleetCompatEngine:
                         int((time.monotonic() - notes_t0) * 1000),
                         len(note_hits_list),
                     )
-                )
-            except Exception:
-                scope_rows.append(
-                    SourceScope(
+                except Exception:
+                    notes_scope_row = SourceScope(
                         "notes",
                         "error",
-                        "error",
+                        "source_error:notes",
                         0,
                         int((time.monotonic() - notes_t0) * 1000),
                         0,
                     )
-                )
 
         # 3) Conversations source (when conversation_store is configured)
         conv_hits_list: list[dict[str, Any]] = []
+        conv_scope_row: SourceScope | None = None
         conv_t0 = time.monotonic()
         cfg = _read_vault_yaml_safe(resolved_root) or {}
         if cfg.get("conversation_store"):
@@ -4285,8 +4317,8 @@ class FleetCompatEngine:
                 or self._operator_init_rejected
                 or getattr(self.gateway, "_operator_init_rejected", False)
             ):
-                scope_rows.append(
-                    SourceScope("conversations", "unavailable", "no_caller_app", 0, 0, 0)
+                conv_scope_row = SourceScope(
+                    "conversations", "unavailable", "no_caller_app", 0, 0, 0
                 )
             else:
                 try:
@@ -4315,27 +4347,96 @@ class FleetCompatEngine:
                                 "providers": ["conversations"],
                             }
                         )
-                    scope_rows.append(
-                        SourceScope(
-                            "conversations",
-                            "ok",
-                            "",
-                            len(raw_conv),
-                            int((time.monotonic() - conv_t0) * 1000),
-                            len(conv_hits_list),
-                        )
+                    conv_scope_row = SourceScope(
+                        "conversations",
+                        "ok",
+                        "",
+                        len(raw_conv),
+                        int((time.monotonic() - conv_t0) * 1000),
+                        len(conv_hits_list),
                     )
                 except Exception:
-                    scope_rows.append(
-                        SourceScope(
-                            "conversations",
-                            "unavailable",
-                            "conversations_unavailable",
-                            0,
-                            int((time.monotonic() - conv_t0) * 1000),
-                            0,
-                        )
+                    conv_scope_row = SourceScope(
+                        "conversations",
+                        "unavailable",
+                        "conversations_unavailable",
+                        0,
+                        int((time.monotonic() - conv_t0) * 1000),
+                        0,
                     )
+
+        # Collect parallel remote notes gateway result (bounded by source timeout)
+        if has_gw_config_error:
+            notes_scope_row = SourceScope("notes", "error", "source_error:notes", 0, 0, 0)
+        elif notes_pending is not None:
+            remaining = max(0.0, notes_gw_deadline - time.monotonic())
+            n_status, n_val = notes_pending.wait(remaining)
+            elapsed_notes_ms = int((time.monotonic() - notes_pending.started_monotonic) * 1000)
+            if n_status == "timeout":
+                notes_scope_row = SourceScope(
+                    "notes", "timeout", "source_timeout:notes", 0, elapsed_notes_ms, 0
+                )
+            elif (
+                n_status != "ok"
+                or not isinstance(n_val, Mapping)
+                or n_val.get("ok") is False
+            ):
+                notes_scope_row = SourceScope(
+                    "notes", "error", "source_error:notes", 0, elapsed_notes_ms, 0
+                )
+            else:
+                gw_clearance = self._notes_gateway_clearance()
+                gw_legacy = self._qmd_legacy_privacy()
+                raw_gw_items = list(n_val.get("results") or [])
+                for raw_item in raw_gw_items:
+                    norm_hit, withheld_path = self._normalize_gateway_hit(
+                        raw_item,
+                        source_name="notes",
+                        clearance=gw_clearance,
+                        legacy_privacy=gw_legacy,
+                    )
+                    if withheld_path is not None:
+                        withheld_note_paths.add(withheld_path)
+                        continue
+                    if norm_hit is None:
+                        continue
+                    note_hits_list.append(
+                        {
+                            "source": "notes",
+                            "path": norm_hit["path"],
+                            "title": norm_hit["title"],
+                            "snippet": norm_hit["snippet"][:400],
+                            "providers": ["notes"],
+                        }
+                    )
+                raw_gw_errors = n_val.get("errors")
+                has_gw_errors = bool(n_val.get("degraded")) or (
+                    isinstance(raw_gw_errors, (list, tuple))
+                    and any(str(e).strip() for e in raw_gw_errors)
+                )
+                if has_gw_errors:
+                    notes_scope_row = SourceScope(
+                        "notes",
+                        "error",
+                        "source_error:notes",
+                        len(raw_gw_items),
+                        elapsed_notes_ms,
+                        len(note_hits_list),
+                    )
+                else:
+                    notes_scope_row = SourceScope(
+                        "notes",
+                        "ok",
+                        "",
+                        len(raw_gw_items),
+                        elapsed_notes_ms,
+                        len(note_hits_list),
+                    )
+
+        if notes_scope_row is not None:
+            scope_rows.append(notes_scope_row)
+        if conv_scope_row is not None:
+            scope_rows.append(conv_scope_row)
 
         # RRF fusion across sources using intent weights
         fused_entries: list[tuple[float, int, str, dict[str, Any]]] = []
