@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import json
 import os
 import sqlite3
@@ -1302,4 +1303,421 @@ def test_n6_cli_now_utc_bounds_and_overflow_rejection(
         input=json.dumps([{"op": "add", "id": "g1", "type": "goal", "text": "lo"}]),
     )
     assert res_add_lo.exit_code == 0, res_add_lo.output
+
+
+# ---------------------------------------------------------------------------
+# Commit 4: Round 25 Ruling 1 (tools/list schema gate) & Ruling 3 (cross-vendor handoff)
+# ---------------------------------------------------------------------------
+
+
+def _rpc_list(gw: Gateway) -> list[dict[str, Any]]:
+    replies: list[dict[str, Any]] = []
+    gw.respond = replies.append  # type: ignore[method-assign]
+    gw.handle({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
+    return list(replies[0]["result"]["tools"])
+
+
+def _rpc_call_full(
+    gw: Gateway,
+    method: str,
+    params: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    replies: list[dict[str, Any]] = []
+    gw.respond = replies.append  # type: ignore[method-assign]
+    msg: dict[str, Any] = {"jsonrpc": "2.0", "id": 1, "method": method}
+    if params is not None:
+        msg["params"] = params
+    gw.handle(msg)
+    return replies[0]
+
+
+def _setup_ruling3_repo(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    working_enabled: bool = True,
+    extended_enabled: bool = False,
+) -> tuple[Path, Repository, Path]:
+    home = tmp_path / "home"
+    home.mkdir(exist_ok=True)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.delenv("MEMFW_WORKING_GRAPH", raising=False)
+    monkeypatch.delenv("MEMFW_CONTEXT_EXTENDED", raising=False)
+
+    conv_db = tmp_path / "conversations.sqlite3"
+    write_store(
+        conv_db,
+        [
+            turn(
+                "appx",
+                "sess-1",
+                0,
+                "user",
+                "Goal: prepare synthetic ruling3 migration checklist.",
+                "2026-12-03T10:00:00Z",
+            ),
+            turn(
+                "appx",
+                "sess-1",
+                1,
+                "assistant",
+                "Decided to run dry-run validation first.",
+                "2026-12-03T10:01:00Z",
+            ),
+        ],
+    )
+    repo = Repository(tmp_path / "vault")
+    repo.init()
+    cfg = repo.read_config()
+    cfg["conversation_store"] = {"path": str(conv_db)}
+    cfg["conversation_share"] = {"enabled": True}
+    runtime_cfg: dict[str, Any] = {}
+    if working_enabled:
+        runtime_cfg["working"] = {"enabled": True}
+    if extended_enabled:
+        runtime_cfg["context"] = {"extended": True}
+    if runtime_cfg:
+        cfg["runtime"] = runtime_cfg
+    repo.config_path.write_text(yaml.safe_dump(cfg, sort_keys=False), encoding="utf-8")
+    return home, repo, conv_db
+
+
+@pytest.mark.parametrize("fleet_compat", [False, True])
+def test_ruling1_tools_list_exact_byte_diff_across_all_flag_combinations(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    fleet_compat: bool,
+) -> None:
+    """Round 25 Ruling 1: exact tools/list contract across 2x2 (working x extended) flags."""
+    handoff_names = (
+        ("conversations_handoff", "conversation_handoff")
+        if fleet_compat
+        else ("conversations_handoff",)
+    )
+
+    def _get_tools(working: bool, extended: bool, name: str) -> list[dict[str, Any]]:
+        sub = tmp_path / f"{name}_{int(fleet_compat)}"
+        sub.mkdir()
+        _home, repo, _db = _setup_ruling3_repo(
+            sub,
+            monkeypatch,
+            working_enabled=working,
+            extended_enabled=extended,
+        )
+        gw = Gateway(repo.root, app="appx", fleet_compat=fleet_compat)
+        return _rpc_list(gw)
+
+    base_off_off = _get_tools(False, False, "off_off")
+    base_off_on = _get_tools(False, True, "off_on")
+    open_on_off = _get_tools(True, False, "on_off")
+    open_on_on = _get_tools(True, True, "on_on")
+
+    # Closed state: working=False never advertises working tools, slot, or handoff props.
+    for closed in (base_off_off, base_off_on):
+        names = [t["name"] for t in closed]
+        assert "working_update" not in names
+        assert "working_read" not in names
+        mc = next(t for t in closed if t["name"] == "memory_context")
+        assert "working" not in mc["inputSchema"]["properties"]["slots"]["items"]["enum"]
+        for hname in handoff_names:
+            ho = next(t for t in closed if t["name"] == hname)
+            assert "session_ref" not in ho["inputSchema"]["properties"]
+            assert "include_working" not in ho["inputSchema"]["properties"]
+
+    # Helper: strip ONLY the Ruling 1 permitted additions and compare exact JSON bytes.
+    def _strip_working_additions(
+        tools: list[dict[str, Any]], *, expect_slot: bool
+    ) -> list[dict[str, Any]]:
+        copied = copy.deepcopy(tools)
+        # Tail must end with working_update, working_read in that exact order.
+        assert [copied[-2]["name"], copied[-1]["name"]] == ["working_update", "working_read"]
+        stripped = copied[:-2]
+
+        # Exception (a): memory_context.slots appends "working" at tail ONLY when extended=True.
+        mc = next(t for t in stripped if t["name"] == "memory_context")
+        slots_enum = mc["inputSchema"]["properties"]["slots"]["items"]["enum"]
+        if expect_slot:
+            assert slots_enum[-1] == "working"
+            slots_enum.pop()
+        else:
+            assert "working" not in slots_enum
+
+        # Exception (b): handoff (and fleet alias) appends session_ref & include_working.
+        for hname in handoff_names:
+            ho = next(t for t in stripped if t["name"] == hname)
+            props = ho["inputSchema"]["properties"]
+            prop_keys = list(props.keys())
+            assert prop_keys[-2:] == ["session_ref", "include_working"]
+            del props["session_ref"]
+            del props["include_working"]
+        return stripped
+
+    stripped_on_off = _strip_working_additions(open_on_off, expect_slot=False)
+    assert json.dumps(stripped_on_off, sort_keys=False) == json.dumps(
+        base_off_off, sort_keys=False
+    )
+
+    stripped_on_on = _strip_working_additions(open_on_on, expect_slot=True)
+    assert json.dumps(stripped_on_on, sort_keys=False) == json.dumps(base_off_on, sort_keys=False)
+
+
+@pytest.mark.parametrize("tool_name", ["conversations_handoff", "conversation_handoff"])
+def test_ruling3_mcp_cross_vendor_default_vs_explicit_include_working(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    tool_name: str,
+) -> None:
+    """Round 25 Ruling 3: cross-vendor default omits working_omitted across error cases."""
+    _home, repo, _db = _setup_ruling3_repo(tmp_path, monkeypatch, working_enabled=True)
+    seed_gw = Gateway(repo.root, app="appx")
+    seed_gw.runtime.working_update(
+        app="appx",
+        session_ref="sess-1",
+        ops=[{"op": "add", "id": "g1", "type": "goal", "text": "Finish synthetic ruling3 check"}],
+    )
+
+    # 1. Unpinned fleet Gateway: cross-vendor default MUST NOT return working_omitted.
+    fleet_gw = Gateway(repo.root, app="", fleet_compat=True)
+    _rpc_call_full(
+        fleet_gw,
+        "initialize",
+        {"clientInfo": {"name": "appx"}},
+    )
+    for_key = "for_app" if tool_name == "conversation_handoff" else "for_agent"
+    res_default = _rpc_call_full(
+        fleet_gw,
+        "tools/call",
+        {
+            "name": tool_name,
+            "arguments": {
+                "session_id": "sess-1",
+                "app": "appx",
+                for_key: "appz",
+                "session_ref": "sess-1",
+            },
+        },
+    )["result"]
+    assert not res_default.get("isError"), res_default
+    payload_default = json.loads(res_default["content"][0]["text"])
+    assert "working_graph" not in payload_default
+    assert "working_omitted" not in payload_default
+
+    # Explicit include_working=True on unpinned fleet cross-vendor -> working_omitted=app_unpinned.
+    res_explicit_unpinned = _rpc_call_full(
+        fleet_gw,
+        "tools/call",
+        {
+            "name": tool_name,
+            "arguments": {
+                "session_id": "sess-1",
+                "app": "appx",
+                for_key: "appz",
+                "session_ref": "sess-1",
+                "include_working": True,
+            },
+        },
+    )["result"]
+    assert not res_explicit_unpinned.get("isError"), res_explicit_unpinned
+    payload_unpinned = json.loads(res_explicit_unpinned["content"][0]["text"])
+    assert "working_graph" not in payload_unpinned
+    assert payload_unpinned.get("working_omitted") == "app_unpinned"
+
+    # 2. Pinned Gateway: cross-vendor default omits working_omitted on mismatch or tight budget.
+    pinned_gw = Gateway(repo.root, app="appx", fleet_compat=(tool_name == "conversation_handoff"))
+    for extra in (
+        {"session_ref": "other-ref"},
+        {"session_ref": "sess-1", "max_bytes": 400},
+    ):
+        res_cv = _rpc_call_full(
+            pinned_gw,
+            "tools/call",
+            {
+                "name": tool_name,
+                "arguments": {
+                    "session_id": "sess-1",
+                    "app": "appx",
+                    for_key: "appz",
+                    **extra,
+                },
+            },
+        )["result"]
+        assert not res_cv.get("isError"), res_cv
+        payload_cv = json.loads(res_cv["content"][0]["text"])
+        assert "working_graph" not in payload_cv
+        assert "working_omitted" not in payload_cv
+
+    # Explicit include_working=True on pinned cross-vendor attaches or reports exact reason.
+    res_cv_attach = _rpc_call_full(
+        pinned_gw,
+        "tools/call",
+        {
+            "name": tool_name,
+            "arguments": {
+                "session_id": "sess-1",
+                "app": "appx",
+                for_key: "appz",
+                "session_ref": "sess-1",
+                "include_working": True,
+            },
+        },
+    )["result"]
+    payload_attach = json.loads(res_cv_attach["content"][0]["text"])
+    assert "working_graph" in payload_attach
+    assert "working_omitted" not in payload_attach
+
+    res_cv_mismatch = _rpc_call_full(
+        pinned_gw,
+        "tools/call",
+        {
+            "name": tool_name,
+            "arguments": {
+                "session_id": "sess-1",
+                "app": "appx",
+                for_key: "appz",
+                "session_ref": "other-ref",
+                "include_working": True,
+            },
+        },
+    )["result"]
+    payload_mismatch = json.loads(res_cv_mismatch["content"][0]["text"])
+    assert "working_graph" not in payload_mismatch
+    assert payload_mismatch.get("working_omitted") == "session_mismatch"
+
+    # Explicit include_working=False is byte-identical to omitting session_ref.
+    res_no_ref = _rpc_call_full(
+        pinned_gw,
+        "tools/call",
+        {
+            "name": tool_name,
+            "arguments": {"session_id": "sess-1", "app": "appx", for_key: "appx"},
+        },
+    )["result"]["content"][0]["text"]
+    res_false = _rpc_call_full(
+        pinned_gw,
+        "tools/call",
+        {
+            "name": tool_name,
+            "arguments": {
+                "session_id": "sess-1",
+                "app": "appx",
+                for_key: "appx",
+                "session_ref": "sess-1",
+                "include_working": False,
+            },
+        },
+    )["result"]["content"][0]["text"]
+    assert res_false == res_no_ref
+
+
+def test_ruling3_cli_include_working_and_mutual_exclusion(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Round 25 Ruling 3: CLI --include-working, cross-vendor default, --no-working, exclusivity."""
+    _home, repo, _db = _setup_ruling3_repo(tmp_path, monkeypatch, working_enabled=True)
+    seed_gw = Gateway(repo.root, app="appx")
+    seed_gw.runtime.working_update(
+        app="appx",
+        session_ref="sess-1",
+        ops=[{"op": "add", "id": "g1", "type": "goal", "text": "Finish synthetic cli ruling3"}],
+    )
+
+    base_args = [
+        "conversations",
+        "handoff",
+        "sess-1",
+        "--root",
+        str(repo.root),
+        "--app",
+        "appx",
+        "--format",
+        "json",
+    ]
+
+    # 1. Cross-vendor default (no --include-working): no working_graph and no working_omitted.
+    for extra in (
+        ["--for", "appz", "--session-ref", "sess-1"],
+        ["--for", "appz", "--session-ref", "other-ref"],
+        ["--for", "appz", "--session-ref", "sess-1", "--max-bytes", "400"],
+    ):
+        res = _CLI_RUNNER.invoke(cli_app, [*base_args, *extra])
+        assert res.exit_code == 0, res.output
+        payload = json.loads(res.stdout)
+        assert "working_graph" not in payload
+        assert "working_omitted" not in payload
+
+    # 2. Cross-vendor WITH --include-working: attaches on match, reports session_mismatch.
+    res_inc = _CLI_RUNNER.invoke(
+        cli_app,
+        [*base_args, "--for", "appz", "--session-ref", "sess-1", "--include-working"],
+    )
+    assert res_inc.exit_code == 0, res_inc.output
+    payload_inc = json.loads(res_inc.stdout)
+    assert "working_graph" in payload_inc
+    assert payload_inc["working_graph"]["nodes"][0]["id"] == "g1"
+    assert "working_omitted" not in payload_inc
+
+    res_inc_mismatch = _CLI_RUNNER.invoke(
+        cli_app,
+        [*base_args, "--for", "appz", "--session-ref", "other-ref", "--include-working"],
+    )
+    assert res_inc_mismatch.exit_code == 0, res_inc_mismatch.output
+    payload_inc_mm = json.loads(res_inc_mismatch.stdout)
+    assert "working_graph" not in payload_inc_mm
+    assert payload_inc_mm.get("working_omitted") == "session_mismatch"
+
+    # 3. --no-working is byte-identical to omitting --session-ref.
+    res_plain = _CLI_RUNNER.invoke(cli_app, [*base_args, "--for", "appx"])
+    res_no_wg = _CLI_RUNNER.invoke(
+        cli_app,
+        [*base_args, "--for", "appx", "--session-ref", "sess-1", "--no-working"],
+    )
+    assert res_plain.exit_code == 0 and res_no_wg.exit_code == 0
+    assert res_no_wg.stdout == res_plain.stdout
+
+    # 4. --include-working and --no-working together -> exit 2, no pack output (open state).
+    res_both_open = _CLI_RUNNER.invoke(
+        cli_app,
+        [
+            *base_args,
+            "--for",
+            "appz",
+            "--session-ref",
+            "sess-1",
+            "--include-working",
+            "--no-working",
+        ],
+    )
+    assert res_both_open.exit_code == 2
+    assert res_both_open.stdout == ""
+
+    # 5. Closed state: --session-ref + --include-working is byte-identical to baseline,
+    #    and --include-working + --no-working still exits 2 with no pack output.
+    sub_closed = tmp_path / "closed"
+    sub_closed.mkdir()
+    _h2, repo_closed, _db2 = _setup_ruling3_repo(sub_closed, monkeypatch, working_enabled=False)
+    closed_base = [
+        "conversations",
+        "handoff",
+        "sess-1",
+        "--root",
+        str(repo_closed.root),
+        "--app",
+        "appx",
+        "--format",
+        "json",
+    ]
+    res_c_plain = _CLI_RUNNER.invoke(cli_app, closed_base)
+    res_c_inc = _CLI_RUNNER.invoke(
+        cli_app,
+        [*closed_base, "--session-ref", "sess-1", "--include-working"],
+    )
+    assert res_c_plain.exit_code == 0 and res_c_inc.exit_code == 0
+    assert res_c_inc.stdout == res_c_plain.stdout
+
+    res_both_closed = _CLI_RUNNER.invoke(
+        cli_app,
+        [*closed_base, "--include-working", "--no-working"],
+    )
+    assert res_both_closed.exit_code == 2
+    assert res_both_closed.stdout == ""
 

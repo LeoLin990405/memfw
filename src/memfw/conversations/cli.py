@@ -257,11 +257,20 @@ def handoff(
         bool,
         typer.Option("--no-working", help="Do not attach working graph even with --session-ref"),
     ] = False,
+    include_working: Annotated[
+        bool,
+        typer.Option(
+            "--include-working",
+            help="Explicitly attach working graph (needed for cross-vendor handoff)",
+        ),
+    ] = False,
 ) -> None:
     """A continuation pack for another agent (printed; nothing is written)."""
 
     if output not in {"md", "json"}:
         raise _fail(ConversationError("--format must be md or json"))
+    if include_working and no_working:
+        raise _fail(ConversationError("--include-working and --no-working cannot both be set"))
     try:
         working_reader = None
         if root is not None and (Path(root) / "vault.yaml").exists():
@@ -295,7 +304,9 @@ def handoff(
         extra_wg: dict[str, Any] = {}
         if session_ref is not None:
             extra_wg["session_ref"] = session_ref
-        if no_working:
+        if include_working:
+            extra_wg["include_working"] = True
+        elif no_working:
             extra_wg["include_working"] = False
 
         def _cli_sizer(candidate: Any) -> int:
