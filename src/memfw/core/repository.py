@@ -326,6 +326,11 @@ class Repository(
             raise IntegrityError("keyness_reference_path must be a string or null")
         validate_attachment_config(raw)
         validate_proxy_config(raw)
+        if "tier_decay" in raw:
+            # Local import: tiers sits below the vault facade. Absent key is a no-op.
+            from memfw.tiers.table import parse_tier_table
+
+            parse_tier_table(raw["tier_decay"])
         return raw
 
     @_serialized
