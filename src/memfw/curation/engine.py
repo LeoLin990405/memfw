@@ -15,6 +15,7 @@ from memfw.core.errors import IntegrityError
 from memfw.core.models import EventKind, Layer, Tier
 from memfw.policies import (
     DecisionAction,
+    Policy,
     PolicyCandidate,
     PolicyName,
     PolicyPlan,
@@ -22,6 +23,28 @@ from memfw.policies import (
     make_policy,
 )
 from memfw.storage import with_archived_body as _with_archived_body
+
+
+def _policy_for(repository: Any, policy: PolicyName | str) -> Policy:
+    """Build the budget policy. Decay reads ``tier_decay`` only when enabled."""
+
+    selected = PolicyName(policy)
+    if selected != PolicyName.DECAY:
+        return make_policy(selected)
+    raw = repository.read_config().get("tier_decay")
+    if not isinstance(raw, dict):
+        return make_policy(selected)
+    from memfw.tiers.table import parse_tier_table
+
+    table = parse_tier_table(raw)
+    if not table.enabled:
+        return make_policy(selected)
+
+    def lookup(candidate: PolicyCandidate) -> tuple[float | None, float | None]:
+        _bucket, params = table.resolve(candidate)
+        return params.half_life_days, params.score_threshold
+
+    return make_policy(selected, decay_lookup=lookup)
 
 
 def access_projection(repository: Any) -> dict[str, tuple[datetime | None, int]]:
@@ -140,7 +163,7 @@ def plan_forget(
     # Chain links are judged against every stored memory, not only the scoped
     # candidates: a hot predecessor of a cold successor is still a live chain.
     protected = live_chain_ids(all_documents) if protect_live_chains else frozenset()
-    return make_policy(policy).plan(
+    return _policy_for(repository, policy).plan(
         candidates_for(repository, documents),
         limits,
         now=current,
@@ -477,7 +500,7 @@ def _enforce_total_budget(
     ranked_candidates = candidates_for(repository, eligible)
     ranking_limits = BudgetLimits(max_count=0)
     chain_ids = live_chain_ids(documents) if action == "hard" else frozenset()
-    ranking_plan = make_policy(policy).plan(
+    ranking_plan = _policy_for(repository, policy).plan(
         ranked_candidates, ranking_limits, now=point, protected_history_ids=chain_ids
     )
     if (

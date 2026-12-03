@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import hashlib
 import math
-from collections.abc import Collection, Iterable
-from dataclasses import dataclass, field
+from collections.abc import Callable, Collection, Iterable
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from enum import StrEnum
 from typing import Any, Protocol
@@ -51,6 +51,10 @@ class PolicyCandidate:
     #: Historical records are never part of a consolidation group.
     historical: bool = False
     metadata: dict[str, Any] = field(default_factory=dict, compare=False)
+    #: Frontmatter ``type``. Not a consolidation key. Empty when the file has none.
+    memory_type: str | None = None
+    #: Frontmatter ``epistemic`` (experience, fact, judgment, inference).
+    epistemic: str | None = None
 
     def __post_init__(self) -> None:
         if not self.id:
@@ -98,6 +102,10 @@ class PolicyCandidate:
 
         layer = read("layer", "current")
         tenant = read("tenant", "")
+        raw_type = read("type", None)
+        raw_epistemic = read("epistemic", None)
+        if not isinstance(raw_epistemic, str):
+            raw_epistemic = getattr(raw_epistemic, "value", None)
         return cls(
             id=str(read("id")),
             body=str(read("body", "")),
@@ -120,6 +128,8 @@ class PolicyCandidate:
             tenant="" if tenant is None else str(tenant),
             historical=read("valid_to") is not None or bool(read("superseded_by")),
             metadata=dict(metadata),
+            memory_type=raw_type if isinstance(raw_type, str) else None,
+            epistemic=raw_epistemic if isinstance(raw_epistemic, str) else None,
         )
 
     @property
@@ -372,6 +382,7 @@ class DecayPolicy(_BasePolicy):
         half_life_days: float = 30.0,
         score_threshold: float = 0.20,
         allow_budget_pressure_fallback: bool = True,
+        decay_lookup: Callable[[PolicyCandidate], tuple[float | None, float | None]] | None = None,
     ) -> None:
         if half_life_days <= 0:
             raise ValueError("half_life_days must be positive")
@@ -380,6 +391,24 @@ class DecayPolicy(_BasePolicy):
         self.half_life_days = half_life_days
         self.score_threshold = score_threshold
         self.allow_budget_pressure_fallback = allow_budget_pressure_fallback
+        # None keeps score() and _rank() on the single global half-life and threshold.
+        self._decay_lookup = decay_lookup
+
+    def _half_life(self, candidate: PolicyCandidate) -> float:
+        if self._decay_lookup is None:
+            return self.half_life_days
+        looked_up, _threshold = self._decay_lookup(candidate)
+        if looked_up is None:
+            return self.half_life_days
+        return looked_up
+
+    def _threshold(self, candidate: PolicyCandidate) -> float:
+        if self._decay_lookup is None:
+            return self.score_threshold
+        _half_life, looked_up = self._decay_lookup(candidate)
+        if looked_up is None:
+            return self.score_threshold
+        return looked_up
 
     def score(self, candidate: PolicyCandidate, now: datetime) -> float:
         reference = candidate.last_accessed_at or candidate.created_at
@@ -387,15 +416,75 @@ class DecayPolicy(_BasePolicy):
         interval_days = candidate.last_access_interval_days or 0.0
         rehearsal = math.log2(2 + candidate.access_count + candidate.reference_count)
         spacing = 1.0 + math.log1p(interval_days) / 5.0
+        if self._decay_lookup is None:
+            half_life = self.half_life_days
+        else:
+            half_life = self._half_life(candidate)
         return (
             candidate.strength
-            * math.exp(-math.log(2) * age_days / self.half_life_days)
+            * math.exp(-math.log(2) * age_days / half_life)
             * rehearsal
             * spacing
             * (1.0 + 0.5 * candidate.keyness)
         )
 
+    def plan(
+        self,
+        candidates: Iterable[PolicyCandidate | Any],
+        budget: BudgetLimits,
+        *,
+        now: datetime,
+        protected_history_ids: Collection[str] = (),
+    ) -> PolicyPlan:
+        planned = super().plan(
+            candidates,
+            budget,
+            now=now,
+            protected_history_ids=protected_history_ids,
+        )
+        # Closed state keeps retained scores as None. An enabled table still
+        # reports the decay score of a memory that was ranked and then kept.
+        if self._decay_lookup is None or not planned.forgotten_ids:
+            return planned
+        ranked_scores = {
+            item.id: score
+            for item, _reason, score in self._rank(_normalize(candidates), _utc(now))
+        }
+        decisions = tuple(
+            Decision(
+                memory_id=row.memory_id,
+                action=row.action,
+                reason=row.reason,
+                score=ranked_scores.get(row.memory_id, row.score),
+            )
+            for row in planned.decisions
+        )
+        return replace(planned, decisions=decisions)
+
     def _rank(self, candidates: tuple[PolicyCandidate, ...], now: datetime) -> list[RankedItem]:
+        if self._decay_lookup is None:
+            return self._rank_global(candidates, now)
+        scored = [
+            (item, self.score(item, now), self._threshold(item))
+            for item in candidates
+            if not item.is_anchor
+        ]
+        scored.sort(key=lambda pair: (pair[1], pair[0].id))
+        low = [pair for pair in scored if pair[1] <= pair[2]]
+        above = [pair for pair in scored if pair[1] > pair[2]]
+        ordered = low + (above if self.allow_budget_pressure_fallback else [])
+        result: list[RankedItem] = []
+        for item, score, threshold in ordered:
+            if score <= threshold:
+                rule = f"score<={threshold:g}"
+            else:
+                rule = "fallback=budget_pressure_after_threshold_candidates"
+            result.append((item, f"budget_pressure; decay_score={score:.12g}; {rule}", score))
+        return result
+
+    def _rank_global(
+        self, candidates: tuple[PolicyCandidate, ...], now: datetime
+    ) -> list[RankedItem]:
         scored = [(item, self.score(item, now)) for item in candidates if not item.is_anchor]
         scored.sort(key=lambda pair: (pair[1], pair[0].id))
         low = [pair for pair in scored if pair[1] <= self.score_threshold]
@@ -575,12 +664,17 @@ def live_chain_ids(documents: Iterable[Any]) -> frozenset[str]:
     return frozenset(members)
 
 
-def make_policy(name: PolicyName | str) -> Policy:
+def make_policy(
+    name: PolicyName | str,
+    *,
+    decay_lookup: Callable[[PolicyCandidate], tuple[float | None, float | None]] | None = None,
+) -> Policy:
     selected = PolicyName(name)
+    decay = DecayPolicy() if decay_lookup is None else DecayPolicy(decay_lookup=decay_lookup)
     policies: dict[PolicyName, Policy] = {
         PolicyName.FIFO: FIFOPolicy(),
         PolicyName.LRU: LRUPolicy(),
-        PolicyName.DECAY: DecayPolicy(),
+        PolicyName.DECAY: decay,
         PolicyName.SALIENCE: SaliencePolicy(),
         PolicyName.CONSOLIDATE_THEN_FORGET: ConsolidateThenForgetPolicy(),
     }
