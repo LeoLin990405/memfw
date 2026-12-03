@@ -98,6 +98,18 @@ EXACT_FRONTMATTER_KEYS = [
     "ingest",
 ]
 
+EXACT_CANDIDATE_JSON_KEYS = [
+    "id",
+    "source_sha256",
+    "source_name",
+    "title",
+    "engine",
+    "pages",
+    "quality",
+    "privacy",
+    "created_at",
+]
+
 _FAKE_SERVER_SOURCE = textwrap.dedent(
     """\
     import json
@@ -442,12 +454,20 @@ def test_add_text_layer_pdf_calls_pdf_info_then_pdf_text_and_no_tools_list(
     assert fm["quality"] == "ok"
     assert fm["privacy"] == "local-private"
     assert fm["ingest"] == "ocr-v1"
-    assert fm["created_at"].endswith("Z")
+    assert isinstance(fm["created_at"], str)
+    assert len(fm["created_at"]) == 20 and fm["created_at"].endswith("Z")
+    assert "." not in fm["created_at"]
+    # M1: created_at MUST be a quoted string in raw YAML frontmatter
+    raw_note_text = note_path.read_text(encoding="utf-8")
+    assert f"created_at: '{fm['created_at']}'" in raw_note_text or (
+        f'created_at: "{fm["created_at"]}"' in raw_note_text
+    )
     assert parsed_body == body
     _assert_no_rooted_paths_in_mapping(fm)
 
     cand_meta = json.loads(json_path.read_text(encoding="utf-8"))
-    assert list(cand_meta.keys()) == ["id", *EXACT_FRONTMATTER_KEYS]
+    assert list(cand_meta.keys()) == EXACT_CANDIDATE_JSON_KEYS
+    assert "ingest" not in cand_meta
     assert cand_meta["id"] == expected_id
     assert "body" not in cand_meta
     assert body not in json_path.read_text(encoding="utf-8")
@@ -1342,3 +1362,100 @@ def test_decision2_add_rejects_queue_overlapping_notes_root_without_starting_ser
         assert captured.out == ""
         assert captured.err == "error: queue_overlaps_notes\n"
         assert not log_file.exists()
+
+
+def test_m1_created_at_is_quoted_utc_seconds_under_non_utc_tz_and_title_whitespace(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """M1: created_at is quoted YYYY-MM-DDTHH:MM:SSZ UTC regardless of TZ; title trimmed/checked."""
+
+    import re
+    import time
+    from datetime import UTC, datetime
+
+    prev_tz = os.environ.get("TZ")
+    monkeypatch.setenv("TZ", "Asia/Shanghai")
+    if hasattr(time, "tzset"):
+        time.tzset()
+    try:
+        source = _make_sample_file(tmp_path, "tz-test.pdf", b"%PDF-1.4 tz-utc\n")
+        candidates = tmp_path / "candidates"
+        cmd, _ = _setup_fake_server(
+            tmp_path,
+            {
+                "tools": {
+                    "pdf_info": {"json": {"pages": 1, "words_per_page": 100.0}},
+                    "pdf_text": {
+                        "write_out_file": "out.txt",
+                        "file_content": _long_text(250),
+                        "path_key": "text_path",
+                    },
+                }
+            },
+        )
+
+        # Whitespace-only explicit --title is rejected with invalid_config (exit 2)
+        for bad_title in ("", "   ", "\t\n"):
+            rc_bad = main(
+                [
+                    "add",
+                    str(source),
+                    "--candidates-dir",
+                    str(candidates),
+                    "--title",
+                    bad_title,
+                    "--server-command",
+                    *cmd,
+                ]
+            )
+            assert rc_bad == 2
+            assert capsys.readouterr().err == "error: invalid_config\n"
+
+        before_utc = datetime.now(UTC).replace(microsecond=0)
+        rc = main(
+            [
+                "add",
+                str(source),
+                "--candidates-dir",
+                str(candidates),
+                "--title",
+                "  Trimmed Title  ",
+                "--server-command",
+                *cmd,
+            ]
+        )
+        after_utc = datetime.now(UTC).replace(microsecond=0)
+        assert rc == 0
+        out = json.loads(capsys.readouterr().out)
+
+        note_path = candidates / out["id"] / "note.md"
+        raw_note = note_path.read_text(encoding="utf-8")
+        fm, _ = parse_frontmatter(note_path.read_bytes())
+        assert fm["title"] == "Trimmed Title"
+        created_at = fm["created_at"]
+        assert isinstance(created_at, str)
+        assert re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z", created_at)
+        assert (
+            f"created_at: '{created_at}'" in raw_note
+            or f'created_at: "{created_at}"' in raw_note
+        )
+
+        parsed_dt = datetime.strptime(created_at, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=UTC)
+        assert (parsed_dt - before_utc).total_seconds() >= -2.0
+        assert (parsed_dt - after_utc).total_seconds() <= 2.0
+
+        cand_meta = json.loads(
+            (candidates / out["id"] / "candidate.json").read_text(encoding="utf-8")
+        )
+        assert list(cand_meta.keys()) == EXACT_CANDIDATE_JSON_KEYS
+        assert "ingest" not in cand_meta
+        assert cand_meta["created_at"] == created_at
+    finally:
+        if prev_tz is None:
+            monkeypatch.delenv("TZ", raising=False)
+        else:
+            monkeypatch.setenv("TZ", prev_tz)
+        if hasattr(time, "tzset"):
+            time.tzset()

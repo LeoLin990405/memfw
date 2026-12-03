@@ -712,9 +712,10 @@ def test_review_hardening_i1_to_i5_and_m1_to_m6(
     img_added = json.loads(capsys.readouterr().out)
     assert img_added["engine"] == "image"
 
-    # M1: microsecond created_at precision present in candidate.json
+    # M1: second-precision UTC created_at (no microseconds) and no `ingest` key in candidate.json
     cand_meta = json.loads((cdir / img_added["id"] / "candidate.json").read_text(encoding="utf-8"))
-    assert "." in cand_meta["created_at"] and cand_meta["created_at"].endswith("Z")
+    assert "." not in cand_meta["created_at"] and cand_meta["created_at"].endswith("Z")
+    assert "ingest" not in cand_meta
 
     # M4: add --help documents --server-command
     help_text = ocr_cli.build_parser().format_help()

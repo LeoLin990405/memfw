@@ -834,7 +834,7 @@ def run_cli(ns: argparse.Namespace) -> int:
         if force and approved_record is not None:
             supersedes = _extract_supersedes_path(approved_record)
 
-        created_at = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+        created_at = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
         frontmatter: dict[str, Any] = {
             "title": title,
             "source_sha256": source_sha256,
@@ -859,7 +859,17 @@ def run_cli(ns: argparse.Namespace) -> int:
             fm_yaml += "\n"
         note_bytes = f"---\n{fm_yaml}---\n{body}".encode()
 
-        candidate_meta: dict[str, Any] = {"id": candidate_id, **frontmatter}
+        candidate_meta: dict[str, Any] = {
+            "id": candidate_id,
+            "source_sha256": source_sha256,
+            "source_name": source_name,
+            "title": title,
+            "engine": engine,
+            "pages": pages,
+            "quality": quality,
+            "privacy": canonical_privacy,
+            "created_at": created_at,
+        }
         if supersedes is not None:
             candidate_meta["supersedes"] = supersedes
         _assert_no_rooted_metadata(candidate_meta)
