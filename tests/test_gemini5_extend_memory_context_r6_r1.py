@@ -194,6 +194,14 @@ def test_r1_fail_closed_on_invalid_privacy_duplicate_key_symlink_and_deleted(
     unclosed.write_text("---\nid: m-unclosed\nprivacy: shared\nbody\n", encoding="utf-8")
     assert read_memory_auth_meta(unclosed, expected_id="m-unclosed") is None
 
+    # 7. Unhashable YAML mapping key fails closed without raising TypeError.
+    unhashable = memories / "m-unhashable.md"
+    unhashable.write_text(
+        "---\nid: m-unhashable\nprivacy: shared\n[a, b]: c\n---\n\nbody\n",
+        encoding="utf-8",
+    )
+    assert read_memory_auth_meta(unhashable, expected_id="m-unhashable") is None
+
 
 def test_r1_old_format_missing_optional_fields_uses_defaults(tmp_path: Path) -> None:
     repo = _make_vault(tmp_path)

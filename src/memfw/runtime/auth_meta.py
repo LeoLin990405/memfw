@@ -18,7 +18,7 @@ from __future__ import annotations
 import os
 import re
 import stat
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Hashable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -125,6 +125,8 @@ def _construct_auth_mapping(
     mapping: dict[Any, Any] = {}
     for key_node, value_node in node.value:
         key = loader.construct_object(key_node, deep=deep)
+        if not isinstance(key, Hashable):
+            raise ValueError("unhashable frontmatter key")
         if key in seen:
             raise ValueError(f"duplicate frontmatter key: {key}")
         seen.add(key)
@@ -228,7 +230,7 @@ def read_memory_auth_meta(
     try:
         raw_text = raw_bytes.decode("utf-8")
         parsed = yaml.load(raw_text, Loader=_AuthFrontmatterLoader)
-    except (UnicodeDecodeError, ValueError, yaml.YAMLError):
+    except (UnicodeDecodeError, TypeError, ValueError, yaml.YAMLError):
         return None
     if not isinstance(parsed, dict):
         return None
@@ -584,11 +586,16 @@ def classify_context_item_id(
         if parsed is None:
             return ("invalid", text)
         return ("mem", parsed[0])
+    lowered = text.lower()
+    if lowered.startswith("mem:"):
+        return ("invalid", text)
     if MEMORY_ID_RULE.fullmatch(text):
         return ("mem", text)
     if text.startswith("task:"):
         if _TASK_REF_RE.fullmatch(text):
             return ("task", text)
+        return ("invalid", text)
+    if lowered.startswith("task:"):
         return ("invalid", text)
     if (
         PATH_REF_RE.fullmatch(text)
@@ -688,7 +695,9 @@ def verify_writeback_outer(
                 filtered_cited.append(item)
 
     raw_suggestions = writeback.get("suggestions")
-    filtered_suggestions: list[dict[str, Any]] = []
+    # Pass 1: filter evidence across ALL suggestions first so invisible_mem_ids /
+    # invisible_task_ids are completely populated before checking text/hint (order-independent).
+    staged_suggestions: list[dict[str, Any]] = []
     if isinstance(raw_suggestions, Sequence) and not isinstance(raw_suggestions, (str, bytes)):
         for raw_entry in raw_suggestions:
             if not isinstance(raw_entry, dict):
@@ -716,24 +725,34 @@ def verify_writeback_outer(
                         seen_ev.add(ev)
                         filtered_ev.append(ev)
             entry["evidence"] = filtered_ev
+            staged_suggestions.append(entry)
 
-            if _text_mentions_invisible(
-                entry.get("text"),
-                memories_dir=memories_dir,
-                memory_visible=memory_visible,
-                task_visible=task_visible,
-                invisible_mem_ids=invisible_mem_ids,
-                invisible_task_ids=invisible_task_ids,
-            ) or _text_mentions_invisible(
-                entry.get("hint"),
-                memories_dir=memories_dir,
-                memory_visible=memory_visible,
-                task_visible=task_visible,
-                invisible_mem_ids=invisible_mem_ids,
-                invisible_task_ids=invisible_task_ids,
-            ):
-                continue
-            filtered_suggestions.append(entry)
+    # Pass 2: drop any suggestion with malformed non-str text/hint or mentioning any invisible id.
+    filtered_suggestions: list[dict[str, Any]] = []
+    for entry in staged_suggestions:
+        raw_text = entry.get("text")
+        raw_hint = entry.get("hint")
+        if (raw_text is not None and not isinstance(raw_text, str)) or (
+            raw_hint is not None and not isinstance(raw_hint, str)
+        ):
+            continue
+        if _text_mentions_invisible(
+            raw_text,
+            memories_dir=memories_dir,
+            memory_visible=memory_visible,
+            task_visible=task_visible,
+            invisible_mem_ids=invisible_mem_ids,
+            invisible_task_ids=invisible_task_ids,
+        ) or _text_mentions_invisible(
+            raw_hint,
+            memories_dir=memories_dir,
+            memory_visible=memory_visible,
+            task_visible=task_visible,
+            invisible_mem_ids=invisible_mem_ids,
+            invisible_task_ids=invisible_task_ids,
+        ):
+            continue
+        filtered_suggestions.append(entry)
 
     out = dict(writeback)
     out["cited_ids"] = filtered_cited

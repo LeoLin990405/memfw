@@ -648,7 +648,8 @@ class Runtime:
                         kept_items = tuple(
                             item
                             for item in item_candidates
-                            if item in returned and self._item_report_visible(item)
+                            if item in returned
+                            and self._item_report_visible(item, vault_root=repository.root)
                         )
                         if kept_items:
                             record_kwargs: dict[str, Any] = {
@@ -1870,8 +1871,12 @@ class Runtime:
                 Repository(root), keep, ttl_days=self.options().current_ttl_days
             )
         if name == TASK_SLOT:
-            opts = self.options()
-            task_cfg = opts.context_task
+            live_opts, _ = read_options_from_root(root)
+            task_cfg = (
+                live_opts.context_task
+                if live_opts.context_task is not None
+                else self.options().context_task
+            )
             if task_cfg is None:
                 raise ValueError("unknown slot")
             effective_clearance = REMOTE_CLEARANCE if self.clearance is None else self.clearance
@@ -1959,24 +1964,34 @@ class Runtime:
         return hashlib.sha256(encoded).hexdigest()
 
     def _task_item_visible(
-        self, task_id: str, *, clearance: frozenset[str] | None
+        self,
+        task_id: str,
+        *,
+        clearance: frozenset[str] | None,
+        vault_root: Path | None = None,
     ) -> bool:
-        """Check ``task:<id>`` visibility against ``runtime.context.task.privacy``."""
+        """Check ``task:<id>`` visibility live against ``runtime.context.task.privacy``."""
 
         kind, _ = classify_context_item_id(task_id)
         if kind != "task":
             return False
-        task_cfg = self.options().context_task
+        root = self.root if vault_root is None else vault_root
+        live_opts, _ = read_options_from_root(root)
+        task_cfg = live_opts.context_task
         if task_cfg is None:
             return False
         return admits(clearance, task_cfg.privacy)
 
-    def _item_report_visible(self, item_id: str) -> bool:
+    def _item_report_visible(
+        self, item_id: str, *, vault_root: Path | None = None
+    ) -> bool:
         """Re-verify current visibility for a non-memory item id reported via ``memory_used``."""
 
         if item_id.startswith("task:"):
             effective_clearance = REMOTE_CLEARANCE if self.clearance is None else self.clearance
-            return self._task_item_visible(item_id, clearance=effective_clearance)
+            return self._task_item_visible(
+                item_id, clearance=effective_clearance, vault_root=vault_root
+            )
         return True
 
     def context_usage_item_visible(
@@ -2013,7 +2028,9 @@ class Runtime:
                     exclude_change_events=True,
                 )
             if kind == "task":
-                return self._task_item_visible(target, clearance=clearance)
+                return self._task_item_visible(
+                    target, clearance=clearance, vault_root=vault_root
+                )
             if kind == "external":
                 return True
             return False
@@ -2094,7 +2111,9 @@ class Runtime:
                 seen.add(item_id)
                 kept.append(item_id)
             elif kind == "task":
-                if not self._task_item_visible(target, clearance=clearance):
+                if not self._task_item_visible(
+                    target, clearance=clearance, vault_root=repository.root
+                ):
                     invisible_task_ids.add(target)
                     continue
                 seen.add(item_id)
@@ -2418,7 +2437,9 @@ class Runtime:
                 clearance=closing_clearance,
                 cache=closing_cache,
             ),
-            task_visible=lambda tid: self._task_item_visible(tid, clearance=closing_clearance),
+            task_visible=lambda tid: self._task_item_visible(
+                tid, clearance=closing_clearance, vault_root=repository.root
+            ),
             invisible_mem_ids=invisible_mem_ids,
             invisible_task_ids=invisible_task_ids,
             max_cited_ids=MAX_CLOSING_CITED_IDS,

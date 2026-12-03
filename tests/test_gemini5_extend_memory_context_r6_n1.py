@@ -405,3 +405,141 @@ def test_n1_external_non_mem_non_task_refs_preserved_in_closing_and_cli(tmp_path
     data = json.loads(res.stdout)
     assert data["returned_items"] == 2
     assert data["reported_items"] == 1
+
+
+def test_n1_reused_runtime_sees_live_task_privacy_revocation_and_restoration(
+    tmp_path: Path,
+) -> None:
+    """Adversarial review fix #1: a single long-lived Runtime honors live vault.yaml edits."""
+
+    task_file = tmp_path / "tasks.json"
+    _write_tasks(task_file)
+    repo = _make_vault(tmp_path, task_file=task_file, task_privacy="shared")
+    repo.add("Shared One", "body 1", memory_id="m-0001", privacy="shared", layer=Layer.ANCHOR)
+
+    class ProbeLiveTaskGenerator:
+        def applicable(self, ctx: WritebackContext) -> bool:
+            return ctx.session_ref == "sess-live-task"
+
+        def generate(self, ctx: WritebackContext) -> Sequence[Mapping[str, Any]]:
+            del ctx
+            return [
+                {
+                    "kind": "fact",
+                    "hint": "Check task:t-1 status",
+                    "evidence": ["mem:m-0001"],
+                    "tool": "memory_remember",
+                },
+                {
+                    "kind": "decision",
+                    "hint": "General decision",
+                    "evidence": ["mem:m-0001"],
+                    "tool": "memory_remember",
+                },
+            ]
+
+    generators = {"probe": ProbeLiveTaskGenerator(), **WRITEBACK_GENERATORS}
+    # Single reused Runtime across start -> revoke task.privacy -> closing -> restore -> closing!
+    rt = build_runtime(
+        repo.root, clearance=None, writeback_generators=generators, record_access=False
+    )
+    rt.usage_clock = lambda: NOW
+    start = rt.memory_context(
+        v=2,
+        phase="start",
+        slots=["core", TASK_SLOT],
+        session_ref="sess-live-task",
+        app="alpha",
+        now=NOW,
+    )
+    assert [e["id"] for s in start["slots"] for e in s["entries"]] == ["m-0001", "task:t-1"]
+    rt.memory_used(["m-0001", "task:t-1"], "sess-live-task", app="alpha")
+
+    # Revoke task.privacy on disk without rebuilding Runtime.
+    cfg = repo.read_config()
+    cfg["runtime"]["context"]["task"]["privacy"] = "local-private"
+    repo.configure(cfg)
+
+    closing_revoked = rt.memory_context(
+        v=2,
+        phase="closing",
+        session_ref="sess-live-task",
+        app="alpha",
+        now=NOW + timedelta(seconds=10),
+    )
+    assert closing_revoked["writeback"]["cited_ids"] == ["m-0001"]
+    assert len(closing_revoked["writeback"]["suggestions"]) == 1
+    assert "task:t-1" not in json.dumps(closing_revoked, ensure_ascii=False)
+
+    # Restore task.privacy back to shared on disk without rebuilding Runtime.
+    cfg = repo.read_config()
+    cfg["runtime"]["context"]["task"]["privacy"] = "shared"
+    repo.configure(cfg)
+
+    closing_restored = rt.memory_context(
+        v=2,
+        phase="closing",
+        session_ref="sess-live-task",
+        app="alpha",
+        now=NOW + timedelta(seconds=20),
+    )
+    assert closing_restored["writeback"]["cited_ids"] == ["m-0001", "task:t-1"]
+    assert len(closing_restored["writeback"]["suggestions"]) == 2
+
+
+def test_n1_outer_layer_rejects_case_variant_prefixes_non_str_fields_and_order_sensitivity(
+    tmp_path: Path,
+) -> None:
+    """Adversarial review fixes #3 & #4: MEM:/Task: case variants, non-str text, 2-pass order."""
+
+    repo = _make_vault(tmp_path)
+    repo.add("Shared One", "body 1", memory_id="m-0001", privacy="shared", layer=Layer.ANCHOR)
+    repo.add(
+        "Priv One", "secret", memory_id="m-priv-1", privacy="local-private", layer=Layer.ANCHOR
+    )
+
+    class AdversarialProbeGenerator:
+        def applicable(self, ctx: WritebackContext) -> bool:
+            return ctx.session_ref == "probe-adv"
+
+        def generate(self, ctx: WritebackContext) -> Sequence[Mapping[str, Any]]:
+            del ctx
+            return [
+                # Suggestion 0 mentions deleted bare id BEFORE suggestion 1 puts it in evidence.
+                {
+                    "kind": "fact",
+                    "text": "Refer to m-deleted-99 here",
+                    "evidence": ["mem:m-0001"],
+                    "tool": "memory_remember",
+                },
+                # Suggestion 1 carries mem:m-deleted-99 plus case-variant MEM: / Task: prefixes.
+                {
+                    "kind": "decision",
+                    "hint": "Clean hint",
+                    "evidence": ["mem:m-0001", "mem:m-deleted-99", "MEM:m-priv-1", "Task:t-1"],
+                    "tool": "memory_remember",
+                },
+                # Suggestion 2 hides private id inside a malformed non-str text list.
+                {
+                    "kind": "experience",
+                    "text": ["m-priv-1"],
+                    "evidence": ["mem:m-0001"],
+                    "tool": "memory_remember",
+                },
+            ]
+
+    generators = {"probe": AdversarialProbeGenerator(), **WRITEBACK_GENERATORS}
+    rt = build_runtime(
+        repo.root, clearance=None, writeback_generators=generators, record_access=False
+    )
+    rt.usage_clock = lambda: NOW
+    res = rt.memory_context(v=2, phase="closing", session_ref="probe-adv", app="alpha", now=NOW)
+    wb = res["writeback"]
+    # Suggestion 0 dropped (2-pass caught m-deleted-99), Suggestion 2 dropped (non-str text),
+    # Suggestion 1 kept with ONLY ["mem:m-0001"] (MEM:/Task:/mem:m-deleted-99 all stripped).
+    assert len(wb["suggestions"]) == 1
+    assert wb["suggestions"][0]["kind"] == "decision"
+    assert wb["suggestions"][0]["evidence"] == ["mem:m-0001"]
+    serialized = json.dumps(res, ensure_ascii=False)
+    for forbidden in ("m-priv-1", "m-deleted-99", "Task:t-1"):
+        assert forbidden not in serialized
