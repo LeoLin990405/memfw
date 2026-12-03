@@ -25,8 +25,7 @@ from .snapshot import (
     SourceRecord,
     acquire_sync_lock,
     parse_iso_utc,
-    read_snapshot_meta,
-    snapshot_stat_key,
+    read_snapshot_meta_and_stat_key,
     write_snapshot_atomic,
 )
 
@@ -43,18 +42,17 @@ MAX_RATE_LIMIT_RETRIES = 5
 MAX_PAGE_SIZE = 100
 MAX_PAGES_PER_LIST = 10_000
 
-_TOP_LEVEL_FLAGS = frozenset(
+_VALUE_FLAGS = frozenset(
     {
         "--snapshot-dir",
-        "--status",
-        "--json",
         "--now",
         "--max-rpm",
         "--max-notebooks",
         "--call-timeout",
-        "--server-command",
     }
 )
+
+_TOP_LEVEL_FLAGS = _VALUE_FLAGS | frozenset({"--status", "--json", "--server-command"})
 
 
 def _utc_now() -> datetime:
@@ -344,22 +342,11 @@ def format_status(
     """Inspect snapshot metadata and return ``(exit_code, payload)``."""
 
     try:
-        meta = read_snapshot_meta(snapshot_dir)
+        meta, _stat_key = read_snapshot_meta_and_stat_key(snapshot_dir)
     except SnapshotError as exc:
         if exc.code == "missing":
             return EXIT_NO_SNAPSHOT, {"exists": False}
         raise
-
-    try:
-        snapshot_stat_key(snapshot_dir, meta)
-    except SnapshotError as exc:
-        if exc.code != "invalid_snapshot":
-            raise
-        refreshed = read_snapshot_meta(snapshot_dir)
-        if refreshed.data_file == meta.data_file:
-            raise
-        meta = refreshed
-        snapshot_stat_key(snapshot_dir, meta)
 
     synced_dt = parse_iso_utc(meta.synced_at)
     if now_fn is not None:
@@ -401,11 +388,35 @@ def _flag_name(token: str) -> str:
 
 
 def _has_top_level_json_flag(argv: Sequence[str]) -> bool:
-    for token in argv:
-        if token == "--" or _flag_name(token) == "--server-command":
+    seen_flags: set[str] = set()
+    idx = 0
+    while idx < len(argv):
+        token = argv[idx]
+        if token == "--":
             return False
-        if token == "--json":
+        flag, has_eq, _val = token.partition("=")
+        if flag == "--json" and not has_eq:
             return True
+        if flag == "--status" and not has_eq:
+            seen_flags.add(flag)
+            idx += 1
+            continue
+        if flag in _VALUE_FLAGS:
+            seen_flags.add(flag)
+            idx += 1 if has_eq else 2
+            continue
+        if flag == "--server-command":
+            seen_flags.add(flag)
+            idx += 1
+            if not has_eq and idx < len(argv) and argv[idx] == "--":
+                return False
+            while idx < len(argv):
+                next_flag = _flag_name(argv[idx])
+                if next_flag in _TOP_LEVEL_FLAGS and next_flag not in seen_flags:
+                    break
+                idx += 1
+            continue
+        idx += 1
     return False
 
 

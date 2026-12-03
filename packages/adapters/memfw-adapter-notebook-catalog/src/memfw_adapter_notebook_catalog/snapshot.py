@@ -510,6 +510,23 @@ def snapshot_stat_key(
     )
 
 
+def read_snapshot_meta_and_stat_key(
+    snapshot_dir: Path,
+) -> tuple[SnapshotMeta, tuple[int, int, int, int, int, int]]:
+    """Read ``meta.json`` and its stat key, retrying once across atomic generation rotation."""
+
+    meta = read_snapshot_meta(snapshot_dir)
+    try:
+        return meta, snapshot_stat_key(snapshot_dir, meta)
+    except SnapshotError as exc:
+        if exc.code != "invalid_snapshot":
+            raise
+        refreshed = read_snapshot_meta(snapshot_dir)
+        if refreshed.data_file == meta.data_file:
+            raise
+        return refreshed, snapshot_stat_key(snapshot_dir, refreshed)
+
+
 def _read_snapshot_data_once(
     snapshot_dir: Path, meta: SnapshotMeta
 ) -> tuple[tuple[int, int, int, int, int, int], bytes]:
@@ -667,6 +684,7 @@ __all__ = [
     "load_snapshot",
     "parse_iso_utc",
     "read_snapshot_meta",
+    "read_snapshot_meta_and_stat_key",
     "snapshot_stat_key",
     "write_snapshot_atomic",
 ]

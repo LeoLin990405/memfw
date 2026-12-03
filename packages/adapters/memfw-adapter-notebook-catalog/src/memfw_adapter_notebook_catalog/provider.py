@@ -28,8 +28,7 @@ from .snapshot import (
     SnapshotMeta,
     load_snapshot,
     parse_iso_utc,
-    read_snapshot_meta,
-    snapshot_stat_key,
+    read_snapshot_meta_and_stat_key,
 )
 
 
@@ -71,8 +70,7 @@ class NotebookCatalogProvider:
             raise ProviderUnavailable("unavailable", code="unavailable")
 
         try:
-            meta = read_snapshot_meta(snapshot_dir)
-            stat_key = snapshot_stat_key(snapshot_dir, meta)
+            meta, stat_key = read_snapshot_meta_and_stat_key(snapshot_dir)
             age_hours = self._age_hours(meta)
         except SnapshotError:
             raise ProviderUnavailable("unavailable", code="unavailable") from None
@@ -120,8 +118,7 @@ class NotebookCatalogProvider:
             return Availability.missing("unavailable")
 
         try:
-            meta = read_snapshot_meta(snapshot_dir)
-            snapshot_stat_key(snapshot_dir, meta)
+            meta, _stat_key = read_snapshot_meta_and_stat_key(snapshot_dir)
             age_hours = self._age_hours(meta)
         except SnapshotError:
             return Availability.missing("unavailable")

@@ -37,7 +37,7 @@ from __future__ import annotations
 import importlib
 import math
 import re
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from copy import deepcopy
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -56,6 +56,9 @@ MAX_ADAPTERS: Final = 8
 MAX_TIMEOUT_SECONDS: Final = 30.0
 _SPEC = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)*:[A-Za-z_][A-Za-z0-9_]*$")
 _ENTRY_KEYS: Final = frozenset({"factory", "options", "weight", "timeout_seconds", "timeout_s"})
+_RESERVED_FALLBACK_NAMES: Final = frozenset(
+    {"fts", "hybrid", "memory", "notes", "conversations", "events"}
+)
 
 
 class RecallAdapterError(ValueError):
@@ -118,6 +121,7 @@ class LoadedAdapter:
     provider: RecallProvider
     weight: float
     timeout_seconds: float | None
+    index: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -140,15 +144,47 @@ def _number(value: Any, code: str) -> float:
     return number
 
 
-def _spec_name_or_fallback(module: Any, idx: int) -> str:
+def _spec_name_or_fallback(module: Any, idx: int, *, taken: Collection[str] = ()) -> str:
     spec_obj = getattr(module, "SPEC", None)
     raw = getattr(spec_obj, "name", None)
     if isinstance(raw, str):
         try:
-            return check_name(raw, what="name")
+            checked = check_name(raw, what="name")
         except ValueError:
             pass
+        else:
+            if checked not in _RESERVED_FALLBACK_NAMES and checked not in taken:
+                return checked
     return f"adapter_{idx}"
+
+
+def _parse_one_entry(item: Any) -> AdapterEntry:
+    if not isinstance(item, Mapping) or not set(item) <= _ENTRY_KEYS:
+        raise RecallAdapterError("bad_entry")
+    spec = item.get("factory")
+    if not isinstance(spec, str) or not _SPEC.fullmatch(spec):
+        raise RecallAdapterError("bad_factory")
+    options = item.get("options", {})
+    if options is None:
+        options = {}
+    if not isinstance(options, Mapping) or not all(isinstance(k, str) for k in options):
+        raise RecallConfigError("bad_options")
+    if any(key in options for key in INJECTED_KEYS):
+        raise RecallAdapterError("reserved_option")
+    weight = _number(item.get("weight", 1.0), "bad_weight")
+    if weight < 0:
+        raise RecallConfigError("bad_weight")
+    raw_timeout_seconds = item.get("timeout_seconds")
+    raw_timeout_s = item.get("timeout_s")
+    if raw_timeout_seconds is not None and raw_timeout_s is not None:
+        raise RecallConfigError("bad_timeout")
+    raw_timeout = raw_timeout_seconds if raw_timeout_seconds is not None else raw_timeout_s
+    timeout: float | None = None
+    if raw_timeout is not None:
+        timeout = _number(raw_timeout, "bad_timeout")
+        if not 0 < timeout <= MAX_TIMEOUT_SECONDS:
+            raise RecallConfigError("bad_timeout")
+    return AdapterEntry(spec, dict(options), weight, timeout)
 
 
 def parse_entries(config: Mapping[str, Any]) -> tuple[AdapterEntry, ...]:
@@ -169,37 +205,39 @@ def parse_entries(config: Mapping[str, Any]) -> tuple[AdapterEntry, ...]:
         return ()
     if not isinstance(raw, list) or len(raw) > MAX_ADAPTERS:
         raise RecallAdapterError("bad_config")
-    entries: list[AdapterEntry] = []
-    for item in raw:
-        if not isinstance(item, Mapping) or not set(item) <= _ENTRY_KEYS:
-            raise RecallAdapterError("bad_entry")
-        spec = item.get("factory")
-        if not isinstance(spec, str) or not _SPEC.fullmatch(spec):
-            raise RecallAdapterError("bad_factory")
-        options = item.get("options", {})
-        if not isinstance(options, Mapping) or not all(isinstance(k, str) for k in options):
-            raise RecallConfigError("bad_options")
-        if any(key in options for key in INJECTED_KEYS):
-            raise RecallAdapterError("reserved_option")
-        weight = _number(item.get("weight", 1.0), "bad_weight")
-        if weight < 0:
-            raise RecallConfigError("bad_weight")
-        raw_timeout_seconds = item.get("timeout_seconds")
-        raw_timeout_s = item.get("timeout_s")
-        if raw_timeout_seconds is not None and raw_timeout_s is not None:
-            raise RecallConfigError("bad_timeout")
-        raw_timeout = raw_timeout_seconds if raw_timeout_seconds is not None else raw_timeout_s
-        timeout: float | None = None
-        if raw_timeout is not None:
-            if (
-                isinstance(raw_timeout, bool)
-                or not isinstance(raw_timeout, (int, float))
-                or not 0 < raw_timeout <= MAX_TIMEOUT_SECONDS
-            ):
-                raise RecallConfigError("bad_timeout")
-            timeout = float(raw_timeout)
-        entries.append(AdapterEntry(spec, dict(options), weight, timeout))
-    return tuple(entries)
+    return tuple(_parse_one_entry(item) for item in raw)
+
+
+def parse_entries_isolated(
+    config: Mapping[str, Any],
+) -> tuple[tuple[tuple[int, AdapterEntry], ...], tuple[FailedAdapter, ...]]:
+    """Parse ``runtime.recall.adapters`` isolating per-entry failures from siblings."""
+
+    section = config.get("runtime")
+    if section is None:
+        return (), ()
+    if not isinstance(section, Mapping):
+        return (), (FailedAdapter(name="adapter_0", code="bad_config"),)
+    recall = section.get("recall")
+    if recall is None:
+        return (), ()
+    if not isinstance(recall, Mapping):
+        return (), (FailedAdapter(name="adapter_0", code="bad_config"),)
+    raw = recall.get("adapters")
+    if raw is None:
+        return (), ()
+    if not isinstance(raw, list) or len(raw) > MAX_ADAPTERS:
+        return (), (FailedAdapter(name="adapter_0", code="bad_config"),)
+    if not raw:
+        return (), ()
+    entries: list[tuple[int, AdapterEntry]] = []
+    failed: list[FailedAdapter] = []
+    for idx, item in enumerate(raw):
+        try:
+            entries.append((idx, _parse_one_entry(item)))
+        except RecallAdapterError as exc:
+            failed.append(FailedAdapter(name=f"adapter_{idx}", code=exc.code))
+    return tuple(entries), tuple(failed)
 
 
 def _import_adapter_module(module_name: str) -> Any:
@@ -276,21 +314,29 @@ def load_adapters_isolated(
     root: Path,
     embedder: Any,
     taken: Sequence[str] = (),
+    indices: Sequence[int] | None = None,
 ) -> tuple[tuple[LoadedAdapter, ...], tuple[FailedAdapter, ...]]:
     """Load each entry independently so one failed adapter never blocks sibling sources."""
 
     names = set(taken)
     loaded: list[LoadedAdapter] = []
     failed: list[FailedAdapter] = []
-    for idx, entry in enumerate(entries):
+    for pos, entry in enumerate(entries):
+        orig_idx = indices[pos] if indices is not None else pos
+        fallback_name = f"adapter_{orig_idx}"
+        if not isinstance(entry.factory, str) or not _SPEC.fullmatch(entry.factory):
+            failed.append(FailedAdapter(name=fallback_name, code="bad_factory"))
+            continue
         module_name, _, attribute = entry.factory.partition(":")
-        fallback_name = f"adapter_{idx}"
         try:
             module = _import_adapter_module(module_name)
+        except RecallAdapterError as exc:
+            failed.append(FailedAdapter(name=fallback_name, code=exc.code))
+            continue
         except Exception:  # noqa: BLE001 - isolate bad/missing external modules
             failed.append(FailedAdapter(name=fallback_name, code="not_importable"))
             continue
-        known_name = _spec_name_or_fallback(module, idx)
+        known_name = _spec_name_or_fallback(module, orig_idx, taken=names)
         try:
             factory = getattr(module, attribute)
         except AttributeError:
@@ -302,6 +348,9 @@ def load_adapters_isolated(
         settings = {**entry.options, "vault": str(root), "embedder": embedder}
         try:
             provider = factory(settings)
+        except RecallAdapterError as exc:
+            failed.append(FailedAdapter(name=known_name, code=exc.code))
+            continue
         except Exception:  # noqa: BLE001 - an adapter's message never reaches the caller
             failed.append(FailedAdapter(name=known_name, code="factory_error"))
             continue
@@ -310,12 +359,14 @@ def load_adapters_isolated(
             continue
         name = getattr(provider, "name", None)
         if not isinstance(name, str) or name in names:
-            failed.append(FailedAdapter(name=known_name, code="duplicate_name"))
+            failed.append(FailedAdapter(name=fallback_name, code="duplicate_name"))
             continue
         names.add(name)
         if name == "qmd-notes":
             provider = NoteKeywordProvider(provider)
-        loaded.append(LoadedAdapter(provider, entry.weight, entry.timeout_seconds))
+        loaded.append(
+            LoadedAdapter(provider, entry.weight, entry.timeout_seconds, index=orig_idx)
+        )
     return tuple(loaded), tuple(failed)
 
 
@@ -330,4 +381,5 @@ __all__ = [
     "load_adapters",
     "load_adapters_isolated",
     "parse_entries",
+    "parse_entries_isolated",
 ]
