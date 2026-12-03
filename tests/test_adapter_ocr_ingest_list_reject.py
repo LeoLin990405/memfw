@@ -603,3 +603,37 @@ def test_list_invalid_candidate_privacy_exits_1(
     assert rc == 1
     assert captured.out == ""
     assert captured.err == "error: invalid_candidate\n"
+
+
+def test_decision2_list_and_reject_check_queue_notes_overlap(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    notes_root = tmp_path / "notes"
+    notes_root.mkdir()
+    bad_queue = notes_root / "queue"
+    bad_queue.mkdir()
+
+    rc_list = main(
+        ["list", "--candidates-dir", str(bad_queue), "--notes-root", str(notes_root), "--json"]
+    )
+    cap_list = capsys.readouterr()
+    assert rc_list == 1
+    assert cap_list.out == ""
+    assert cap_list.err == "error: queue_overlaps_notes\n"
+
+    rc_reject = main(
+        [
+            "reject",
+            "0123456789abcdef",
+            "--candidates-dir",
+            str(bad_queue),
+            "--notes-root",
+            str(notes_root),
+        ]
+    )
+    cap_reject = capsys.readouterr()
+    assert rc_reject == 1
+    assert cap_reject.out == ""
+    assert cap_reject.err == "error: queue_overlaps_notes\n"
+    assert not (bad_queue / LOCK_FILENAME).exists()

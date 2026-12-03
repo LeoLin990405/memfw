@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from .cli import build_parser, extract_server_command, main, parse_args
+from .cli import build_parser, main, parse_args
 from .config import (
     CANONICAL_PRIVACY_CLASSES,
     DEFAULT_PRIVACY,
@@ -12,6 +12,7 @@ from .config import (
     SUPPORTED_EXTENSIONS,
     IngestConfig,
     MediaKind,
+    check_queue_not_overlapping_notes,
     detect_media_kind,
     load_config_file,
     require_canonical_privacy,
@@ -126,9 +127,9 @@ __all__ = [
     "append_ledger",
     "build_parser",
     "candidates_lock",
+    "check_queue_not_overlapping_notes",
     "detect_media_kind",
     "ensure_candidates_dir",
-    "extract_server_command",
     "latest_approved_for_path",
     "latest_approved_for_source",
     "load_config_file",

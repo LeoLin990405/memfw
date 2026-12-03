@@ -1646,3 +1646,200 @@ def test_i9_writerless_fifo_targets_fail_immediately_without_blocking(tmp_path: 
     assert time.monotonic() - t2 < 1.0
     assert exc3.value.code == UNSAFE_CANDIDATE
     assert exc3.value.exit_code == 1
+
+
+def test_decision2_approve_rejects_all_four_queue_notes_overlaps_zero_writes(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Decision 2: equal, child, parent, and symlink-to-child queues fail queue_overlaps_notes."""
+
+    notes_root = tmp_path / "notes"
+    notes_root.mkdir()
+    vault = tmp_path / "vault"
+    vault.mkdir()
+    sym_queue = tmp_path / "sym_queue"
+    sym_queue.symlink_to(notes_root / "queue")
+
+    for bad_candidates_dir in (notes_root, notes_root / "queue", tmp_path, sym_queue):
+        snap_before = _snapshot_tree(tmp_path)
+        rc = main(
+            [
+                "approve",
+                SAMPLE_CID_1,
+                "--candidates-dir",
+                str(bad_candidates_dir),
+                "--notes-root",
+                str(notes_root),
+                "--vault",
+                str(vault),
+                "--dest",
+                "sub",
+            ]
+        )
+        cap = capsys.readouterr()
+        assert rc == 1
+        assert cap.out == ""
+        assert cap.err == "error: queue_overlaps_notes\n"
+        assert _snapshot_tree(tmp_path) == snap_before
+
+    # Moving queue outside notes_root succeeds cleanly
+    good_q = tmp_path / "good_queue"
+    _stage_candidate(good_q, SAMPLE_CID_1, title="Outside Queue Note")
+    res = approve_candidate(
+        SAMPLE_CID_1,
+        candidates_dir=good_q,
+        notes_root=notes_root,
+        vault=vault,
+        dest="sub",
+    )
+    assert res["status"] == "approved"
+
+
+def test_i8_after_final_check_target_created_and_modified_races_protected(
+    tmp_path: Path,
+) -> None:
+    """I8: atomic os.link prevents overwriting newly appeared files; recheck catches late edits."""
+
+    candidates_dir = tmp_path / "candidates"
+    notes_root = tmp_path / "notes"
+    vault = tmp_path / "vault"
+    notes_root.mkdir()
+    vault.mkdir()
+
+    # 1. Target created right AFTER final check -> os.link fails EEXIST -> TARGET_MODIFIED
+    _stage_candidate(candidates_dir, SAMPLE_CID_1, title="Atomic Link Race")
+    slug = make_slug("Atomic Link Race", SAMPLE_CID_1)
+    concurrent_bytes = b"# Created by external editor in race window\n"
+
+    def create_target_late() -> None:
+        (notes_root / "race" / f"{slug}.md").write_bytes(concurrent_bytes)
+
+    with pytest.raises(OcrIngestError) as exc_create:
+        approve_candidate(
+            SAMPLE_CID_1,
+            candidates_dir=candidates_dir,
+            notes_root=notes_root,
+            vault=vault,
+            dest="race",
+            after_final_check_hook=create_target_late,
+        )
+    assert exc_create.value.code == TARGET_MODIFIED
+    assert exc_create.value.exit_code == 1
+    assert (notes_root / "race" / f"{slug}.md").read_bytes() == concurrent_bytes
+    assert [p.name for p in (notes_root / "race").iterdir()] == [f"{slug}.md"]
+    assert list((vault / "note-meta").iterdir()) == []
+    assert (candidates_dir / SAMPLE_CID_1 / "note.md").is_file()
+    assert not (candidates_dir / f".publish-{SAMPLE_CID_1}.json").exists()
+
+    # 2. Existing approved target modified right AFTER final check -> TARGET_MODIFIED
+    _stage_candidate(
+        candidates_dir,
+        SAMPLE_CID_2,
+        title="Late Edit Replace",
+        source_sha256=SAMPLE_SOURCE_SHA_2,
+        body="\nv1\n",
+    )
+    res_v1 = approve_candidate(
+        SAMPLE_CID_2,
+        candidates_dir=candidates_dir,
+        notes_root=notes_root,
+        vault=vault,
+        dest="race2",
+    )
+    target_v2 = notes_root / res_v1["path"]
+    _stage_candidate(
+        candidates_dir,
+        SAMPLE_CID_2,
+        title="Late Edit Replace",
+        source_sha256=SAMPLE_SOURCE_SHA_2,
+        body="\nv2\n",
+    )
+    late_human_edit = b"# Late human edit right before os.replace\n"
+
+    def mutate_target_late() -> None:
+        target_v2.write_bytes(late_human_edit)
+
+    with pytest.raises(OcrIngestError) as exc_edit:
+        approve_candidate(
+            SAMPLE_CID_2,
+            candidates_dir=candidates_dir,
+            notes_root=notes_root,
+            vault=vault,
+            dest="race2",
+            after_final_check_hook=mutate_target_late,
+        )
+    assert exc_edit.value.code == TARGET_MODIFIED
+    assert exc_edit.value.exit_code == 1
+    assert target_v2.read_bytes() == late_human_edit
+
+
+def test_i8_cross_queue_concurrent_approve_same_target_exactly_one_wins(tmp_path: Path) -> None:
+    """I8: two separate queues approving same target concurrently serialize; one wins cleanly."""
+
+    import threading
+
+    queue_a = tmp_path / "queue_a"
+    queue_b = tmp_path / "queue_b"
+    notes_root = tmp_path / "notes"
+    vault = tmp_path / "vault"
+    notes_root.mkdir()
+    vault.mkdir()
+
+    raw_a = _stage_candidate(
+        queue_a,
+        SAMPLE_CID_1,
+        title="Shared Target Title",
+        privacy="local-private",
+        source_sha256=SAMPLE_SOURCE_SHA_1,
+        body="\nQueue A body.\n",
+    )
+    raw_b = _stage_candidate(
+        queue_b,
+        SAMPLE_CID_2,
+        title="Shared Target Title",
+        privacy="shared",
+        source_sha256=SAMPLE_SOURCE_SHA_2,
+        body="\nQueue B body.\n",
+    )
+
+    barrier = threading.Barrier(2)
+    outcomes: dict[str, Any] = {}
+
+    def worker(label: str, qdir: Path, cid: str) -> None:
+        barrier.wait()
+        try:
+            outcomes[label] = approve_candidate(
+                cid,
+                candidates_dir=qdir,
+                notes_root=notes_root,
+                vault=vault,
+                dest="concurrent",
+            )
+        except OcrIngestError as exc:
+            outcomes[label] = exc
+
+    t1 = threading.Thread(target=worker, args=("a", queue_a, SAMPLE_CID_1))
+    t2 = threading.Thread(target=worker, args=("b", queue_b, SAMPLE_CID_2))
+    t1.start()
+    t2.start()
+    t1.join(timeout=10)
+    t2.join(timeout=10)
+
+    wins = [k for k, v in outcomes.items() if isinstance(v, dict)]
+    losses = [k for k, v in outcomes.items() if isinstance(v, OcrIngestError)]
+    assert len(wins) == 1
+    assert len(losses) == 1
+
+    winner = wins[0]
+    loser = losses[0]
+    assert outcomes[loser].code == TARGET_MODIFIED
+    assert outcomes[loser].exit_code == 1
+
+    slug = make_slug("Shared Target Title", SAMPLE_CID_1)
+    assert [p.name for p in (notes_root / "concurrent").iterdir()] == [f"{slug}.md"]
+    expected_bytes = raw_a if winner == "a" else raw_b
+    assert (notes_root / "concurrent" / f"{slug}.md").read_bytes() == expected_bytes
+    loser_q = queue_b if winner == "a" else queue_a
+    loser_cid = SAMPLE_CID_2 if winner == "a" else SAMPLE_CID_1
+    assert (loser_q / loser_cid / "note.md").is_file()

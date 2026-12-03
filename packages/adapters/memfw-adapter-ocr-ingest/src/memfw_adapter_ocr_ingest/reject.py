@@ -7,11 +7,18 @@ import errno
 import json
 import os
 import stat
+from collections.abc import Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Final
 
-from .config import MAX_CONFIG_BYTES, load_config_file, validate_candidate_id
+from .config import (
+    MAX_CONFIG_BYTES,
+    check_queue_not_overlapping_notes,
+    collect_notes_roots,
+    load_config_file,
+    validate_candidate_id,
+)
 from .errors import (
     INTERNAL_ERROR,
     INVALID_CANDIDATE,
@@ -50,8 +57,8 @@ def _maybe_fail_reject(stage: str) -> None:
         raise OcrIngestError(INTERNAL_ERROR, exit_code=1)
 
 
-def _resolve_candidates_dir(ns: argparse.Namespace) -> Path:
-    """Resolve ``candidates_dir`` from CLI args or optional ``--config`` YAML."""
+def _resolve_candidates_dir_and_notes(ns: argparse.Namespace) -> tuple[Path, tuple[Path, ...]]:
+    """Resolve ``candidates_dir`` and optional ``notes_roots`` from CLI or ``--config``."""
 
     cfg_data: dict[str, Any] = {}
     cfg_path = getattr(ns, "config", None)
@@ -74,7 +81,8 @@ def _resolve_candidates_dir(ns: argparse.Namespace) -> Path:
     raw_str = str(resolved)
     if not raw_str or "\x00" in raw_str:
         raise OcrIngestError(INVALID_CONFIG, exit_code=2)
-    return resolved
+    notes_roots = collect_notes_roots(getattr(ns, "notes_roots", None), cfg_data)
+    return resolved, notes_roots
 
 
 def _read_regular_file_at(dir_fd: int, filename: str, max_bytes: int) -> bytes | None:
@@ -308,7 +316,12 @@ def _read_candidate_source_sha_readonly(candidate_dir: Path) -> str:
         os.close(cand_fd)
 
 
-def reject_candidate(candidates_dir: Path, candidate_id: str) -> dict[str, Any]:
+def reject_candidate(
+    candidates_dir: Path,
+    candidate_id: str,
+    *,
+    notes_roots: Sequence[Path] = (),
+) -> dict[str, Any]:
     """Move ``candidate_id`` to ``_trash/<id>-<UTC>/`` with ledger commit point."""
 
     valid_id = validate_candidate_id(candidate_id)
@@ -316,6 +329,8 @@ def reject_candidate(candidates_dir: Path, candidate_id: str) -> dict[str, Any]:
     raw_dir = str(candidates_dir)
     if not raw_dir or "\x00" in raw_dir:
         raise OcrIngestError(INVALID_CONFIG, exit_code=2)
+
+    check_queue_not_overlapping_notes(candidates_dir, notes_roots)
 
     try:
         root_st = os.lstat(candidates_dir)
@@ -419,8 +434,8 @@ def reject_candidate(candidates_dir: Path, candidate_id: str) -> dict[str, Any]:
 def run_cli(ns: argparse.Namespace) -> int:
     """Execute ``memfw-ocr-ingest reject``."""
 
-    candidates_dir = _resolve_candidates_dir(ns)
-    result = reject_candidate(candidates_dir, ns.candidate_id)
+    candidates_dir, notes_roots = _resolve_candidates_dir_and_notes(ns)
+    result = reject_candidate(candidates_dir, ns.candidate_id, notes_roots=notes_roots)
     print(json.dumps(result, ensure_ascii=False))
     return 0
 

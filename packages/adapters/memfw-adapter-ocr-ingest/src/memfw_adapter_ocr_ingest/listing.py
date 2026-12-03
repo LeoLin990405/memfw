@@ -9,12 +9,15 @@ import os
 import re
 import stat
 import sys
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, Final
 
 from .config import (
     CANONICAL_PRIVACY_CLASSES,
     MAX_CONFIG_BYTES,
+    check_queue_not_overlapping_notes,
+    collect_notes_roots,
     load_config_file,
     validate_candidate_id,
 )
@@ -49,8 +52,8 @@ _FILE_READ_FLAGS: Final[int] = (
 )
 
 
-def _resolve_candidates_dir(ns: argparse.Namespace) -> Path:
-    """Resolve ``candidates_dir`` from CLI args or optional ``--config`` YAML."""
+def _resolve_candidates_dir_and_notes(ns: argparse.Namespace) -> tuple[Path, tuple[Path, ...]]:
+    """Resolve ``candidates_dir`` and optional ``notes_roots`` from CLI or ``--config``."""
 
     cfg_data: dict[str, Any] = {}
     cfg_path = getattr(ns, "config", None)
@@ -73,7 +76,8 @@ def _resolve_candidates_dir(ns: argparse.Namespace) -> Path:
     raw_str = str(resolved)
     if not raw_str or "\x00" in raw_str:
         raise OcrIngestError(INVALID_CONFIG, exit_code=2)
-    return resolved
+    notes_roots = collect_notes_roots(getattr(ns, "notes_roots", None), cfg_data)
+    return resolved, notes_roots
 
 
 def _read_candidate_summary(root_fd: int, candidate_id: str) -> dict[str, Any] | None:
@@ -215,12 +219,18 @@ def find_incomplete_publishes(candidates_dir: Path) -> list[str]:
     return incomplete
 
 
-def list_candidates(candidates_dir: Path) -> list[dict[str, Any]]:
+def list_candidates(
+    candidates_dir: Path,
+    *,
+    notes_roots: Sequence[Path] = (),
+) -> list[dict[str, Any]]:
     """Return pending candidate summaries ordered ``low`` quality first, then ``created_at``."""
 
     raw_str = str(candidates_dir)
     if not raw_str or "\x00" in raw_str:
         raise OcrIngestError(INVALID_CONFIG, exit_code=2)
+
+    check_queue_not_overlapping_notes(candidates_dir, notes_roots)
 
     try:
         st = os.lstat(candidates_dir)
@@ -304,8 +314,8 @@ def _format_table(items: list[dict[str, Any]]) -> str:
 def run_cli(ns: argparse.Namespace) -> int:
     """Execute ``memfw-ocr-ingest list`` (strictly read-only)."""
 
-    candidates_dir = _resolve_candidates_dir(ns)
-    items = list_candidates(candidates_dir)
+    candidates_dir, notes_roots = _resolve_candidates_dir_and_notes(ns)
+    items = list_candidates(candidates_dir, notes_roots=notes_roots)
     incomplete = find_incomplete_publishes(candidates_dir)
     if incomplete:
         print(f"warning: publish_incomplete {' '.join(incomplete)}", file=sys.stderr)

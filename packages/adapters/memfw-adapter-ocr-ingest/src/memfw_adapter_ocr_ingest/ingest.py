@@ -32,6 +32,8 @@ from memfw_mcp_stdio import (
 from .config import (
     IngestConfig,
     MediaKind,
+    check_queue_not_overlapping_notes,
+    collect_notes_roots,
     detect_media_kind,
     load_config_file,
     require_canonical_privacy,
@@ -44,6 +46,7 @@ from .errors import (
     INVALID_LEDGER,
     JOB_TIMEOUT,
     OCR_FAILED,
+    SOURCE_CHANGED,
     TOOL_ERROR,
     UNREADABLE_FILE,
     OcrIngestError,
@@ -66,8 +69,8 @@ _JOB_RESULT_MAX_CHARS: Final[int] = 200
 _DRIVE_RE: Final[re.Pattern[str]] = re.compile(r"^[A-Za-z]:")
 
 
-def _hash_regular_source(source: Path) -> str:
-    """Validate ``source`` is a readable regular file and return lowercase SHA-256."""
+def _snapshot_regular_source(source: Path) -> tuple[str, tuple[int, int, int, int]]:
+    """Validate ``source`` is a readable regular file and return ``(sha256, stat_sig)``."""
 
     try:
         st = os.stat(source)
@@ -92,6 +95,7 @@ def _hash_regular_source(source: Path) -> str:
         info = os.fstat(fd)
         if not stat.S_ISREG(info.st_mode):
             raise OcrIngestError(UNREADABLE_FILE, exit_code=2)
+        stat_sig = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns)
         with os.fdopen(fd, "rb") as handle:
             fd = -1
             while True:
@@ -107,7 +111,23 @@ def _hash_regular_source(source: Path) -> str:
         if fd >= 0:
             os.close(fd)
 
-    return digest.hexdigest().lower()
+    return digest.hexdigest().lower(), stat_sig
+
+
+def _verify_source_unchanged(
+    resolved_source: Path,
+    *,
+    expected_sha256: str,
+    expected_stat_sig: tuple[int, int, int, int],
+) -> None:
+    """Re-stat and re-hash ``resolved_source`` after OCR; fail with ``source_changed``."""
+
+    try:
+        live_sha256, live_stat_sig = _snapshot_regular_source(resolved_source)
+    except OcrIngestError:
+        raise OcrIngestError(SOURCE_CHANGED, exit_code=1) from None
+    if live_sha256 != expected_sha256 or live_stat_sig != expected_stat_sig:
+        raise OcrIngestError(SOURCE_CHANGED, exit_code=1)
 
 
 def _resolve_title(raw_title: object, source: Path) -> str:
@@ -754,7 +774,14 @@ def run_cli(ns: argparse.Namespace) -> int:
     )
     canonical_privacy = require_canonical_privacy(cfg.privacy)
 
-    source_sha256 = _hash_regular_source(source)
+    notes_roots = collect_notes_roots(getattr(ns, "notes_roots", None), config_data)
+    check_queue_not_overlapping_notes(cfg.candidates_dir, notes_roots)
+
+    source_sha256, source_stat_sig = _snapshot_regular_source(source)
+    try:
+        resolved_source = source.resolve(strict=True)
+    except OSError:
+        raise OcrIngestError(UNREADABLE_FILE, exit_code=2) from None
     candidate_id = source_sha256[:16]
     title = _resolve_title(ns.title, source)
     source_name = _validate_source_name(source)
@@ -780,7 +807,12 @@ def run_cli(ns: argparse.Namespace) -> int:
         if force and approved_record is not None:
             supersedes = _extract_supersedes_path(approved_record)
 
-    body, engine, pages = _run_ocr_via_mcp(source, media, cfg)
+    body, engine, pages = _run_ocr_via_mcp(resolved_source, media, cfg)
+    _verify_source_unchanged(
+        resolved_source,
+        expected_sha256=source_sha256,
+        expected_stat_sig=source_stat_sig,
+    )
     quality = _compute_quality(body, pages, cfg.min_chars_per_page)
 
     with candidates_lock(cfg.candidates_dir):

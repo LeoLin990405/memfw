@@ -18,6 +18,7 @@ from .errors import (
     INVALID_CONFIG,
     INVALID_ID,
     INVALID_PRIVACY,
+    QUEUE_OVERLAPS_NOTES,
     UNSAFE_DEST,
     UNSUPPORTED_TYPE,
     OcrIngestError,
@@ -278,6 +279,63 @@ class IngestConfig:
         )
 
 
+def check_queue_not_overlapping_notes(
+    candidates_dir: Path,
+    notes_roots: Sequence[Path],
+) -> None:
+    """Reject if resolved ``candidates_dir`` equals or is ancestor/descendant of any notes root."""
+
+    if not notes_roots:
+        return
+
+    try:
+        cand_real = candidates_dir.resolve(strict=False)
+    except OSError:
+        raise OcrIngestError(INVALID_CONFIG, exit_code=2) from None
+
+    for nr in notes_roots:
+        raw_nr = str(nr)
+        if not raw_nr or not raw_nr.strip() or "\x00" in raw_nr:
+            raise OcrIngestError(UNSAFE_DEST, exit_code=1)
+        try:
+            nr_real = nr.resolve(strict=False)
+        except OSError:
+            raise OcrIngestError(UNSAFE_DEST, exit_code=1) from None
+        if (
+            cand_real == nr_real
+            or cand_real.is_relative_to(nr_real)
+            or nr_real.is_relative_to(cand_real)
+        ):
+            raise OcrIngestError(QUEUE_OVERLAPS_NOTES, exit_code=1)
+
+
+def collect_notes_roots(
+    cli_notes_roots: Sequence[Path] | None,
+    config_data: Mapping[str, Any],
+) -> tuple[Path, ...]:
+    """Collect optional notes root paths from CLI ``--notes-root`` and/or config YAML."""
+
+    roots: list[Path] = []
+    if cli_notes_roots:
+        roots.extend(cli_notes_roots)
+
+    raw_single = config_data.get("notes_root")
+    if isinstance(raw_single, Path):
+        roots.append(raw_single)
+    elif isinstance(raw_single, str) and raw_single.strip() and "\x00" not in raw_single:
+        roots.append(Path(raw_single))
+
+    raw_many = config_data.get("notes_roots")
+    if isinstance(raw_many, list | tuple):
+        for item in raw_many:
+            if isinstance(item, Path):
+                roots.append(item)
+            elif isinstance(item, str) and item.strip() and "\x00" not in item:
+                roots.append(Path(item))
+
+    return tuple(roots)
+
+
 def load_config_file(path: Path) -> dict[str, Any]:
     """Read and validate an optional YAML config file (max 1 MiB, mapping root)."""
 
@@ -333,6 +391,8 @@ __all__ = [
     "VALID_OCR_ENGINES",
     "IngestConfig",
     "MediaKind",
+    "check_queue_not_overlapping_notes",
+    "collect_notes_roots",
     "detect_media_kind",
     "load_config_file",
     "require_canonical_privacy",

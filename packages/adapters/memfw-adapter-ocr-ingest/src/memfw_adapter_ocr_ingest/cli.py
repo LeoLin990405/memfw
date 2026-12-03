@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import argparse
 import importlib
-import shlex
 import sys
 from collections.abc import Callable, Sequence
 from pathlib import Path
@@ -22,103 +21,12 @@ from .errors import (
     OcrIngestError,
 )
 
-KNOWN_ADD_OPTIONS: Final[frozenset[str]] = frozenset(
-    {
-        "--candidates-dir",
-        "--config",
-        "--privacy",
-        "--title",
-        "--async-pages",
-        "--poll-seconds",
-        "--job-timeout",
-        "--min-chars-per-page",
-        "--ocr-engine",
-        "--ocr-lang",
-        "--force",
-        "--json",
-        "--server-command",
-        "-h",
-        "--help",
-    }
-)
-
 _COMMAND_MODULES: Final[dict[str, str]] = {
     "add": "ingest",
     "list": "listing",
     "approve": "approve",
     "reject": "reject",
 }
-
-
-def _is_known_add_option(token: str) -> bool:
-    if token in KNOWN_ADD_OPTIONS:
-        return True
-    if token.startswith("--") and "=" in token:
-        return token.split("=", 1)[0] in KNOWN_ADD_OPTIONS
-    return False
-
-
-def extract_server_command(tokens: Sequence[str]) -> tuple[list[str], tuple[str, ...]]:
-    """Pre-parse ``--server-command`` tokens for the ``add`` subcommand.
-
-    Supports:
-    - Multi-token values up to the next known ``add`` option, ``--``, or end of argv.
-    - Repeated ``--server-command`` flags (each occurrence contributes its tokens).
-    - ``--server-command=<value>`` equals syntax.
-    - Single token containing whitespace that is not an existing file path
-      (split via ``shlex.split``).
-    """
-
-    remaining: list[str] = []
-    groups: list[list[str]] = []
-    index = 0
-    total = len(tokens)
-
-    while index < total:
-        token = tokens[index]
-        if token == "--":
-            remaining.extend(tokens[index:])
-            break
-        if token == "--server-command":
-            index += 1
-            group: list[str] = []
-            while index < total:
-                nxt = tokens[index]
-                if nxt == "--" or _is_known_add_option(nxt):
-                    break
-                group.append(nxt)
-                index += 1
-            if not group:
-                raise OcrIngestError(INVALID_CONFIG, exit_code=2)
-            groups.append(group)
-            continue
-        if token.startswith("--server-command="):
-            value = token.split("=", 1)[1]
-            if not value:
-                raise OcrIngestError(INVALID_CONFIG, exit_code=2)
-            groups.append([value])
-            index += 1
-            continue
-        remaining.append(token)
-        index += 1
-
-    if not groups:
-        return remaining, ()
-
-    if len(groups) == 1 and len(groups[0]) == 1:
-        single = groups[0][0]
-        if any(ch.isspace() for ch in single) and not Path(single).exists():
-            try:
-                parts = shlex.split(single)
-            except ValueError:
-                raise OcrIngestError(INVALID_CONFIG, exit_code=2) from None
-            if not parts:
-                raise OcrIngestError(INVALID_CONFIG, exit_code=2)
-            return remaining, tuple(parts)
-        return remaining, (single,)
-
-    flattened = tuple(tok for group in groups for tok in group)
-    return remaining, flattened
 
 
 def _non_empty_path(error_code: str) -> Callable[[str], Path]:
@@ -148,11 +56,12 @@ def build_parser() -> argparse.ArgumentParser:
         "--candidates-dir", type=_non_empty_path(INVALID_CONFIG), default=None
     )
     add_parser.add_argument(
-        "--server-command",
-        nargs="+",
+        "--notes-root",
+        dest="notes_roots",
+        action="append",
+        type=_non_empty_path(UNSAFE_DEST),
         default=None,
-        metavar="ARGV",
-        help="local MCP stdio OCR server command and arguments",
+        help="optional notes root to check for queue overlap (repeatable)",
     )
     add_parser.add_argument("--config", type=_non_empty_path(INVALID_CONFIG), default=None)
     add_parser.add_argument("--privacy", default=None)
@@ -165,10 +74,25 @@ def build_parser() -> argparse.ArgumentParser:
     add_parser.add_argument("--ocr-lang", default=None)
     add_parser.add_argument("--force", action="store_true", default=False)
     add_parser.add_argument("--json", dest="as_json", action="store_true", default=False)
+    add_parser.add_argument(
+        "--server-command",
+        nargs=argparse.REMAINDER,
+        default=None,
+        metavar="ARGV",
+        help="local MCP stdio OCR server argv (must appear last; consumed verbatim)",
+    )
 
     list_parser = subparsers.add_parser("list", help="list pending candidates")
     list_parser.add_argument(
         "--candidates-dir", type=_non_empty_path(INVALID_CONFIG), default=None
+    )
+    list_parser.add_argument(
+        "--notes-root",
+        dest="notes_roots",
+        action="append",
+        type=_non_empty_path(UNSAFE_DEST),
+        default=None,
+        help="optional notes root to check for queue overlap (repeatable)",
     )
     list_parser.add_argument("--config", type=_non_empty_path(INVALID_CONFIG), default=None)
     list_parser.add_argument("--json", dest="as_json", action="store_true", default=False)
@@ -195,6 +119,14 @@ def build_parser() -> argparse.ArgumentParser:
     reject_parser.add_argument(
         "--candidates-dir", type=_non_empty_path(INVALID_CONFIG), default=None
     )
+    reject_parser.add_argument(
+        "--notes-root",
+        dest="notes_roots",
+        action="append",
+        type=_non_empty_path(UNSAFE_DEST),
+        default=None,
+        help="optional notes root to check for queue overlap (repeatable)",
+    )
     reject_parser.add_argument("--config", type=_non_empty_path(INVALID_CONFIG), default=None)
     reject_parser.add_argument("--json", dest="as_json", action="store_true", default=False)
 
@@ -202,20 +134,25 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
-    """Parse CLI arguments, applying ``--server-command`` pre-parsing for ``add``."""
+    """Parse CLI arguments using ``argparse.REMAINDER`` for ``add --server-command``."""
 
     raw_argv = list(sys.argv[1:] if argv is None else argv)
     parser = build_parser()
-
-    if raw_argv and raw_argv[0] == "add":
-        remaining, server_command = extract_server_command(raw_argv[1:])
-        ns = parser.parse_args(["add", *remaining])
-        ns.server_command = server_command
-        return ns
-
     ns = parser.parse_args(raw_argv)
-    if ns.command == "add" and not hasattr(ns, "server_command"):
-        ns.server_command = ()
+
+    if ns.command == "add":
+        raw_cmd = getattr(ns, "server_command", None)
+        if raw_cmd is None:
+            ns.server_command = ()
+        else:
+            tokens = list(raw_cmd)
+            if not tokens or any(
+                not isinstance(tok, str) or not tok or not tok.strip() or "\x00" in tok
+                for tok in tokens
+            ):
+                raise OcrIngestError(INVALID_CONFIG, exit_code=2)
+            ns.server_command = tuple(tokens)
+
     return ns
 
 
@@ -267,9 +204,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
 
 __all__ = [
-    "KNOWN_ADD_OPTIONS",
     "build_parser",
-    "extract_server_command",
     "main",
     "parse_args",
 ]

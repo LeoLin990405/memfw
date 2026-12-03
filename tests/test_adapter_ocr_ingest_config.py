@@ -34,9 +34,9 @@ from memfw_adapter_ocr_ingest import (  # noqa: E402
     OcrIngestError,
     append_ledger,
     candidates_lock,
+    check_queue_not_overlapping_notes,
     detect_media_kind,
     ensure_candidates_dir,
-    extract_server_command,
     latest_approved_for_path,
     latest_approved_for_source,
     load_config_file,
@@ -584,130 +584,75 @@ def test_parse_frontmatter_strict() -> None:
         assert exc_info.value.exit_code == 1
 
 
-def test_cli_server_command_six_invocation_shapes(tmp_path: Path) -> None:
+def test_cli_server_command_remainder_and_subcommand_flags(tmp_path: Path) -> None:
     cdir = str(tmp_path / "candidates")
+    notes_a = str(tmp_path / "notes_a")
+    notes_b = str(tmp_path / "notes_b")
 
-    # Shape 1: multi-token at end of argv with child flags
+    # I6: --server-command at end consumes all remaining argv verbatim (REMAINDER),
+    # including flags whose names collide with `add` options and spaced paths.
     ns1 = parse_args(
         [
             "add",
             "doc.pdf",
             "--candidates-dir",
             cdir,
+            "--notes-root",
+            notes_a,
+            "--notes-root",
+            notes_b,
+            "--privacy",
+            "shared",
+            "--ocr-engine",
+            "mineru",
+            "--ocr-lang",
+            "ch",
             "--server-command",
             "python3",
             "-m",
             "ocr_srv",
-            "--workers",
-            "2",
+            "--title",
+            "server-arg-not-add-title",
+            "--force",
+            "path with spaces/script.py",
         ]
     )
     assert ns1.source == Path("doc.pdf")
     assert ns1.candidates_dir == Path(cdir)
-    assert ns1.server_command == ("python3", "-m", "ocr_srv", "--workers", "2")
-
-    # Shape 2: multi-token stopped by next known add option
-    ns2 = parse_args(
-        [
-            "add",
-            "doc.pdf",
-            "--server-command",
-            "python3",
-            "-m",
-            "ocr_srv",
-            "--flag",
-            "val",
-            "--candidates-dir",
-            cdir,
-            "--privacy",
-            "shared",
-        ]
+    assert ns1.notes_roots == [Path(notes_a), Path(notes_b)]
+    assert ns1.privacy == "shared"
+    assert ns1.title is None
+    assert ns1.force is False
+    assert ns1.ocr_engine == "mineru"
+    assert ns1.ocr_lang == "ch"
+    assert ns1.server_command == (
+        "python3",
+        "-m",
+        "ocr_srv",
+        "--title",
+        "server-arg-not-add-title",
+        "--force",
+        "path with spaces/script.py",
     )
-    assert ns2.candidates_dir == Path(cdir)
-    assert ns2.privacy == "shared"
-    assert ns2.server_command == ("python3", "-m", "ocr_srv", "--flag", "val")
 
-    # Shape 3: multi-token terminated by `--` before positional source (even dash-prefixed)
-    ns3 = parse_args(
-        [
-            "add",
-            "--candidates-dir",
-            cdir,
-            "--server-command",
-            "python3",
-            "-m",
-            "ocr_srv",
-            "--",
-            "-leading-dash.pdf",
-        ]
-    )
-    assert ns3.source == Path("-leading-dash.pdf")
-    assert ns3.candidates_dir == Path(cdir)
-    assert ns3.server_command == ("python3", "-m", "ocr_srv")
-
-    # Shape 4: repeated `--server-command` flags
-    ns4 = parse_args(
+    # Single token with spaces is NOT shlex.split
+    ns_single = parse_args(
         [
             "add",
             "doc.pdf",
             "--candidates-dir",
             cdir,
             "--server-command",
-            "python3",
-            "--server-command",
-            "script.py",
-            "--server-command",
-            "--port=9000",
+            "/path/with spaces/ocr-bin",
         ]
     )
-    assert ns4.server_command == ("python3", "script.py", "--port=9000")
+    assert ns_single.server_command == ("/path/with spaces/ocr-bin",)
 
-    # Shape 5: single token with spaces (not an existing file) -> shlex.split
-    ns5 = parse_args(
-        [
-            "add",
-            "doc.pdf",
-            "--candidates-dir",
-            cdir,
-            "--server-command",
-            "python3 script.py --flag 'hello world'",
-        ]
-    )
-    assert ns5.server_command == ("python3", "script.py", "--flag", "hello world")
-
-    # Shape 6a: single token with spaces that IS an existing file -> preserved verbatim
-    spaced_dir = tmp_path / "my ocr bin"
-    spaced_dir.mkdir()
-    spaced_bin = spaced_dir / "run ocr"
-    spaced_bin.write_text("#!/bin/sh\n", encoding="utf-8")
-    ns6a = parse_args(
-        [
-            "add",
-            "doc.pdf",
-            "--candidates-dir",
-            cdir,
-            "--server-command",
-            str(spaced_bin),
-        ]
-    )
-    assert ns6a.server_command == (str(spaced_bin),)
-
-    # Shape 6b: `--server-command=<value>` equals syntax
-    ns6b = parse_args(
-        [
-            "add",
-            "doc.pdf",
-            "--candidates-dir",
-            cdir,
-            "--server-command=python3 server.py --fast",
-        ]
-    )
-    assert ns6b.server_command == ("python3", "server.py", "--fast")
-
-    # Also verify list/approve/reject CLI parser flags match spec
-    ns_list = parse_args(["list", "--candidates-dir", cdir, "--json"])
+    # Also verify list/approve/reject CLI parser flags match O2 spec
+    ns_list = parse_args(["list", "--candidates-dir", cdir, "--notes-root", notes_a, "--json"])
     assert ns_list.command == "list"
     assert ns_list.candidates_dir == Path(cdir)
+    assert ns_list.notes_roots == [Path(notes_a)]
     assert ns_list.as_json is True
 
     ns_approve = parse_args(
@@ -722,29 +667,60 @@ def test_cli_server_command_six_invocation_shapes(tmp_path: Path) -> None:
             str(tmp_path / "vault"),
             "--dest",
             "inbox",
+            "--allow-supersede",
         ]
     )
     assert ns_approve.command == "approve"
     assert ns_approve.dest == "inbox"
     assert ns_approve.vault == tmp_path / "vault"
     assert ns_approve.notes_root == tmp_path / "notes"
+    assert ns_approve.allow_supersede is True
 
-    ns_reject = parse_args(["reject", "0123456789abcdef", "--candidates-dir", cdir])
+    ns_reject = parse_args(
+        ["reject", "0123456789abcdef", "--candidates-dir", cdir, "--notes-root", notes_a]
+    )
     assert ns_reject.command == "reject"
     assert ns_reject.candidate_id == "0123456789abcdef"
+    assert ns_reject.notes_roots == [Path(notes_a)]
 
-    # Error cases: missing token / unmatched quote
-    for bad_tokens in (
-        ["--server-command"],
-        ["--server-command", "--candidates-dir", cdir],
-        ["--server-command="],
-        ["--server-command", "   "],
-        ["--server-command", "python3 'unclosed"],
+    # Empty --server-command or blank token rejected with invalid_config (exit 2)
+    for bad_argv in (
+        ["add", "doc.pdf", "--candidates-dir", cdir, "--server-command"],
+        ["add", "doc.pdf", "--candidates-dir", cdir, "--server-command", "   "],
     ):
         with pytest.raises(OcrIngestError) as exc_info:
-            extract_server_command(bad_tokens)
+            parse_args(bad_argv)
         assert exc_info.value.code == "invalid_config"
         assert exc_info.value.exit_code == 2
+
+    # Decision 2: queue_overlaps_notes helper checks equal, child, parent, and symlink
+    notes_root = tmp_path / "real_notes"
+    notes_root.mkdir()
+    outside_q = tmp_path / "outside_queue"
+    outside_q.mkdir()
+    check_queue_not_overlapping_notes(outside_q, (notes_root,))
+
+    sym_inside = tmp_path / "sym_to_notes_queue"
+    sym_inside.symlink_to(notes_root / "queue")
+    for overlapping in (notes_root, notes_root / "queue", tmp_path, sym_inside):
+        with pytest.raises(OcrIngestError) as exc_ov:
+            check_queue_not_overlapping_notes(overlapping, (notes_root,))
+        assert exc_ov.value.code == "queue_overlaps_notes"
+        assert exc_ov.value.exit_code == 1
+
+
+def test_approve_and_reject_are_not_exposed_as_mcp_tools() -> None:
+    """Decision 2: approve and reject are CLI-only and never exposed as MCP tools."""
+
+    from memfw_adapter_ocr_ingest import fake as fake_mod
+
+    tool_names = {tool["name"] for tool in fake_mod._OCR_TOOLS}
+    assert "approve" not in tool_names
+    assert "reject" not in tool_names
+
+    pyproject = tomllib.loads((PKG_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+    assert "memfw-ocr-ingest" in pyproject["project"]["scripts"]
+    assert "mcp" not in pyproject["project"].get("entry-points", {})
 
 
 def test_cli_error_plain_text_format(capsys: pytest.CaptureFixture[str]) -> None:

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import errno
+import fcntl
 import hashlib
 import json
 import os
@@ -11,8 +12,10 @@ import re
 import secrets
 import shutil
 import stat
+import time
 import unicodedata
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Final
@@ -22,6 +25,7 @@ import yaml
 from .config import (
     CANONICAL_PRIVACY_CLASSES,
     MAX_CONFIG_BYTES,
+    check_queue_not_overlapping_notes,
     load_config_file,
     validate_candidate_id,
     validate_dest_subdir,
@@ -31,6 +35,7 @@ from .errors import (
     INVALID_CANDIDATE,
     INVALID_CONFIG,
     INVALID_LEDGER,
+    LOCK_TIMEOUT,
     NOT_FOUND,
     PUBLISH_CONFLICT,
     TARGET_EXISTS,
@@ -43,6 +48,7 @@ from .errors import (
 from .ledger import (
     CANDIDATE_DIR_MODE,
     CANDIDATE_FILE_MODE,
+    DEFAULT_LOCK_TIMEOUT,
     PUBLISH_MARKER_PREFIX,
     PUBLISH_MARKER_SUFFIX,
     append_ledger,
@@ -69,6 +75,116 @@ _TEMP_CREATE_FLAGS: Final[int] = (
 _DEST_DIR_MODE: Final[int] = 0o755
 _NOTE_META_DIRNAME: Final[str] = "note-meta"
 _CANDIDATE_JSON_FILENAME: Final[str] = "candidate.json"
+_DEST_LOCK_POLL_INTERVAL: Final[float] = 0.02
+
+
+@contextmanager
+def _dest_dir_lock(dest_dir_fd: int, timeout: float = DEFAULT_LOCK_TIMEOUT) -> Iterator[None]:
+    """Coordinate concurrent cross-queue writes on ``dest_dir_fd`` without creating files."""
+
+    deadline = time.monotonic() + float(timeout)
+    acquired = False
+    try:
+        while True:
+            try:
+                fcntl.flock(dest_dir_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                acquired = True
+                break
+            except OSError as exc:
+                if exc.errno not in (errno.EAGAIN, errno.EACCES, errno.EWOULDBLOCK):
+                    raise OcrIngestError(LOCK_TIMEOUT, exit_code=1) from None
+                remaining = deadline - time.monotonic()
+                if remaining <= 0.0:
+                    raise OcrIngestError(LOCK_TIMEOUT, exit_code=1) from None
+                time.sleep(min(_DEST_LOCK_POLL_INTERVAL, remaining))
+        yield
+    finally:
+        if acquired:
+            try:
+                fcntl.flock(dest_dir_fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+
+
+def _read_optional_regular_file_with_sig(
+    name: str,
+    *,
+    dir_fd: int,
+    unsafe_code: str,
+) -> tuple[bytes | None, tuple[int, int, int, int] | None]:
+    """Read an optional regular file and its ``(dev, ino, size, mtime_ns)`` signature."""
+
+    try:
+        lst = os.lstat(name, dir_fd=dir_fd)
+    except FileNotFoundError:
+        return None, None
+    except OSError:
+        raise OcrIngestError(unsafe_code, exit_code=1) from None
+
+    if stat.S_ISLNK(lst.st_mode) or not stat.S_ISREG(lst.st_mode):
+        raise OcrIngestError(unsafe_code, exit_code=1)
+
+    try:
+        fd = os.open(name, _FILE_READ_FLAGS, dir_fd=dir_fd)
+    except FileNotFoundError:
+        return None, None
+    except OSError:
+        raise OcrIngestError(unsafe_code, exit_code=1) from None
+
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise OcrIngestError(unsafe_code, exit_code=1)
+        sig = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns)
+        with os.fdopen(fd, "rb") as handle:
+            fd = -1
+            return handle.read(), sig
+    except OcrIngestError:
+        raise
+    except OSError:
+        raise OcrIngestError(unsafe_code, exit_code=1) from None
+    finally:
+        if fd >= 0:
+            os.close(fd)
+
+
+def _install_new_note_no_overwrite(
+    dest_dir_fd: int,
+    tmp_note_name: str,
+    note_filename: str,
+) -> None:
+    """Atomically install a new note via ``os.link`` so concurrent files cannot be overwritten."""
+
+    try:
+        os.link(
+            tmp_note_name,
+            note_filename,
+            src_dir_fd=dest_dir_fd,
+            dst_dir_fd=dest_dir_fd,
+        )
+    except FileExistsError:
+        try:
+            st = os.lstat(note_filename, dir_fd=dest_dir_fd)
+        except OSError:
+            raise OcrIngestError(TARGET_MODIFIED, exit_code=1) from None
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+            raise OcrIngestError(UNSAFE_DEST, exit_code=1) from None
+        raise OcrIngestError(TARGET_MODIFIED, exit_code=1) from None
+    except OSError as exc:
+        if exc.errno in (errno.ENOTSUP, errno.ENOSYS):
+            os.replace(
+                tmp_note_name,
+                note_filename,
+                src_dir_fd=dest_dir_fd,
+                dst_dir_fd=dest_dir_fd,
+            )
+            return
+        raise OcrIngestError(UNSAFE_DEST, exit_code=1) from None
+
+    try:
+        os.unlink(tmp_note_name, dir_fd=dest_dir_fd)
+    except OSError:
+        pass
 
 
 def _publish_marker_name(candidate_id: str) -> str:
@@ -762,6 +878,7 @@ def approve_candidate(
     dest: str | None,
     allow_supersede: bool = False,
     before_replace_hook: Callable[[], None] | None = None,
+    after_final_check_hook: Callable[[], None] | None = None,
 ) -> dict[str, Any]:
     """Approve one pending candidate into ``notes_root/<dest>`` and ``vault/note-meta``.
 
@@ -775,6 +892,9 @@ def approve_candidate(
     candidates_path = _validate_path_arg(candidates_dir, error_code=INVALID_CONFIG, exit_code=2)
     notes_root_path = _validate_path_arg(notes_root, error_code=UNSAFE_DEST, exit_code=1)
     vault_path = _validate_path_arg(vault, error_code=UNSAFE_VAULT, exit_code=1)
+
+    # Decision 2: reject queue/notes overlap before any lock, symlink rejection, or write.
+    check_queue_not_overlapping_notes(candidates_path, (notes_root_path,))
 
     notes_root_fd = _open_dir_nofollow(notes_root_path, error_code=UNSAFE_DEST, exit_code=1)
     vault_fd = -1
@@ -1090,139 +1210,178 @@ def approve_candidate(
                     meta_dir_fd, ".tmp-meta-", sidecar_bytes, error_code=UNSAFE_VAULT
                 )
 
-                if before_replace_hook is not None:
-                    before_replace_hook()
+                with _dest_dir_lock(dest_dir_fd):
+                    if before_replace_hook is not None:
+                        before_replace_hook()
 
-                _verify_dir_chain_identity(
-                    notes_root_path,
-                    dest_segments,
-                    notes_root_fd,
-                    dest_dir_fd,
-                    error_code=UNSAFE_DEST,
-                )
-                _verify_dir_chain_identity(
-                    vault_path,
-                    (_NOTE_META_DIRNAME,),
-                    vault_fd,
-                    meta_dir_fd,
-                    error_code=UNSAFE_VAULT,
-                )
-                target_existed_now, current_old_note_bytes = _check_target_for_publish(
-                    dest_dir_fd,
-                    note_filename,
-                    rel=rel,
-                    prev_approved=prev_approved,
-                    source_sha256=source_sha256,
-                    supersedes=supersedes,
-                    allow_supersede=allow_supersede,
-                )
-                if target_existed_now:
-                    target_existed_before = True
-                    old_note_bytes = current_old_note_bytes
-                old_sidecar_bytes = _read_optional_regular_file_nofollow(
-                    sidecar_filename,
-                    dir_fd=meta_dir_fd,
-                    unsafe_code=UNSAFE_VAULT,
-                )
-
-                replaces_rel = rel if (target_existed_before and supersedes == rel) else None
-
-                _write_publish_marker(
-                    candidates_dir_fd,
-                    cid,
-                    {
-                        "id": cid,
-                        "path": rel,
-                        "note_sha256": note_sha256,
-                        "sidecar_sha256": sidecar_sha256,
-                        "source_sha256": source_sha256,
-                        "target_existed_before": target_existed_before,
-                        "replaces": replaces_rel,
-                        "ledger_count_before": len(ledger),
-                    },
-                )
-
-                note_installed = False
-                meta_installed = False
-                ledger_committed = False
-                try:
-                    _maybe_fail_approve("before_note_rename")
-
-                    os.replace(
-                        tmp_note_name,
+                    _verify_dir_chain_identity(
+                        notes_root_path,
+                        dest_segments,
+                        notes_root_fd,
+                        dest_dir_fd,
+                        error_code=UNSAFE_DEST,
+                    )
+                    _verify_dir_chain_identity(
+                        vault_path,
+                        (_NOTE_META_DIRNAME,),
+                        vault_fd,
+                        meta_dir_fd,
+                        error_code=UNSAFE_VAULT,
+                    )
+                    target_existed_now, current_old_note_bytes = _check_target_for_publish(
+                        dest_dir_fd,
                         note_filename,
-                        src_dir_fd=dest_dir_fd,
-                        dst_dir_fd=dest_dir_fd,
+                        rel=rel,
+                        prev_approved=prev_approved,
+                        source_sha256=source_sha256,
+                        supersedes=supersedes,
+                        allow_supersede=allow_supersede,
                     )
-                    tmp_note_name = None
-                    note_installed = True
-                    _fsync_dir(dest_dir_fd, error_code=UNSAFE_DEST)
+                    if target_existed_now:
+                        target_existed_before = True
+                        old_note_bytes = current_old_note_bytes
+                        _, old_note_sig = _read_optional_regular_file_with_sig(
+                            note_filename,
+                            dir_fd=dest_dir_fd,
+                            unsafe_code=UNSAFE_DEST,
+                        )
+                    else:
+                        old_note_sig = None
 
-                    _maybe_fail_approve("after_note_rename")
-
-                    os.replace(
-                        tmp_meta_name,
+                    old_sidecar_bytes = _read_optional_regular_file_nofollow(
                         sidecar_filename,
-                        src_dir_fd=meta_dir_fd,
-                        dst_dir_fd=meta_dir_fd,
+                        dir_fd=meta_dir_fd,
+                        unsafe_code=UNSAFE_VAULT,
                     )
-                    tmp_meta_name = None
-                    meta_installed = True
-                    _fsync_dir(meta_dir_fd, error_code=UNSAFE_VAULT)
 
-                    _maybe_fail_approve("before_ledger")
+                    replaces_rel = (
+                        rel if (target_existed_before and supersedes == rel) else None
+                    )
 
-                    utc_iso = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
-                    append_ledger(
-                        candidates_path,
+                    _write_publish_marker(
+                        candidates_dir_fd,
+                        cid,
                         {
-                            "event": "approved",
                             "id": cid,
-                            "source_sha256": source_sha256,
                             "path": rel,
                             "note_sha256": note_sha256,
-                            "at": utc_iso,
+                            "sidecar_sha256": sidecar_sha256,
+                            "source_sha256": source_sha256,
+                            "target_existed_before": target_existed_before,
+                            "replaces": replaces_rel,
+                            "ledger_count_before": len(ledger),
                         },
                     )
-                    ledger_committed = True
 
-                    _maybe_fail_approve("after_ledger")
+                    note_installed = False
+                    meta_installed = False
+                    ledger_committed = False
+                    try:
+                        _maybe_fail_approve("before_note_rename")
 
-                    _remove_candidate_dir(candidates_path, cid, cand_dir_stat)
-                    _unlink_publish_marker(candidates_dir_fd, cid)
-                except BaseException as exc:
-                    if not ledger_committed:
-                        if target_existed_before:
-                            if note_installed and old_note_bytes is not None:
-                                _restore_file_atomically(dest_dir_fd, note_filename, old_note_bytes)
-                            if meta_installed:
-                                if old_sidecar_bytes is not None:
+                        if after_final_check_hook is not None:
+                            after_final_check_hook()
+
+                        if not target_existed_before:
+                            _install_new_note_no_overwrite(
+                                dest_dir_fd, tmp_note_name, note_filename
+                            )
+                            tmp_note_name = None
+                            note_installed = True
+                            _fsync_dir(dest_dir_fd, error_code=UNSAFE_DEST)
+                        else:
+                            live_bytes, live_sig = _read_optional_regular_file_with_sig(
+                                note_filename,
+                                dir_fd=dest_dir_fd,
+                                unsafe_code=UNSAFE_DEST,
+                            )
+                            if (
+                                live_bytes is None
+                                or live_sig != old_note_sig
+                                or (
+                                    old_note_bytes is not None
+                                    and hashlib.sha256(live_bytes).hexdigest()
+                                    != hashlib.sha256(old_note_bytes).hexdigest()
+                                )
+                            ):
+                                raise OcrIngestError(TARGET_MODIFIED, exit_code=1)
+                            os.replace(
+                                tmp_note_name,
+                                note_filename,
+                                src_dir_fd=dest_dir_fd,
+                                dst_dir_fd=dest_dir_fd,
+                            )
+                            tmp_note_name = None
+                            note_installed = True
+                            _fsync_dir(dest_dir_fd, error_code=UNSAFE_DEST)
+
+                        _maybe_fail_approve("after_note_rename")
+
+                        os.replace(
+                            tmp_meta_name,
+                            sidecar_filename,
+                            src_dir_fd=meta_dir_fd,
+                            dst_dir_fd=meta_dir_fd,
+                        )
+                        tmp_meta_name = None
+                        meta_installed = True
+                        _fsync_dir(meta_dir_fd, error_code=UNSAFE_VAULT)
+
+                        _maybe_fail_approve("before_ledger")
+
+                        utc_iso = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+                        append_ledger(
+                            candidates_path,
+                            {
+                                "event": "approved",
+                                "id": cid,
+                                "source_sha256": source_sha256,
+                                "path": rel,
+                                "note_sha256": note_sha256,
+                                "at": utc_iso,
+                            },
+                        )
+                        ledger_committed = True
+
+                        _maybe_fail_approve("after_ledger")
+
+                        _remove_candidate_dir(candidates_path, cid, cand_dir_stat)
+                        _unlink_publish_marker(candidates_dir_fd, cid)
+                    except BaseException as exc:
+                        if not ledger_committed:
+                            if target_existed_before:
+                                if note_installed and old_note_bytes is not None:
                                     _restore_file_atomically(
-                                        meta_dir_fd, sidecar_filename, old_sidecar_bytes
+                                        dest_dir_fd, note_filename, old_note_bytes
                                     )
-                                else:
+                                if meta_installed:
+                                    if old_sidecar_bytes is not None:
+                                        _restore_file_atomically(
+                                            meta_dir_fd, sidecar_filename, old_sidecar_bytes
+                                        )
+                                    else:
+                                        try:
+                                            os.unlink(sidecar_filename, dir_fd=meta_dir_fd)
+                                            os.fsync(meta_dir_fd)
+                                        except OSError:
+                                            pass
+                                _unlink_publish_marker(candidates_dir_fd, cid)
+                            elif not (note_installed and meta_installed):
+                                if note_installed:
                                     try:
-                                        os.unlink(sidecar_filename, dir_fd=meta_dir_fd)
-                                        os.fsync(meta_dir_fd)
+                                        os.unlink(note_filename, dir_fd=dest_dir_fd)
+                                        os.fsync(dest_dir_fd)
                                     except OSError:
                                         pass
-                            _unlink_publish_marker(candidates_dir_fd, cid)
-                        elif not (note_installed and meta_installed):
-                            if note_installed:
-                                try:
-                                    os.unlink(note_filename, dir_fd=dest_dir_fd)
-                                    os.fsync(dest_dir_fd)
-                                except OSError:
-                                    pass
-                            _unlink_publish_marker(candidates_dir_fd, cid)
-                        # else: new target with both note & sidecar installed and failure at/before
-                        # ledger commit -> keep note, sidecar, and .publish-<cid>.json intact for
-                        # list warning and retry recovery.
-                    if isinstance(exc, OcrIngestError):
+                                _unlink_publish_marker(candidates_dir_fd, cid)
+                            # else: new target with both note & sidecar installed and failure
+                            # at/before ledger commit -> keep note, sidecar, and marker intact
+                            # for list warning and retry recovery.
+                        if isinstance(exc, OcrIngestError):
+                            raise
+                        if isinstance(exc, OSError):
+                            raise OcrIngestError(UNSAFE_DEST, exit_code=1) from None
                         raise
-                    if isinstance(exc, OSError):
-                        raise OcrIngestError(UNSAFE_DEST, exit_code=1) from None
-                    raise
 
                 return _build_approve_result(
                     cid=cid,

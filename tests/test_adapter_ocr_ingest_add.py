@@ -125,6 +125,8 @@ _FAKE_SERVER_SOURCE = textwrap.dedent(
     def make_tool_response(req_id, spec, arguments):
         if "delay" in spec:
             time.sleep(float(spec["delay"]))
+        if "mutate_source" in spec:
+            Path(arguments["path"]).write_bytes(spec["mutate_source"].encode("utf-8"))
         if "stderr_noise" in spec:
             sys.stderr.write(spec["stderr_noise"] + "\\n")
             sys.stderr.flush()
@@ -798,9 +800,9 @@ def test_add_failure_modes_leave_no_candidate_and_leak_no_secrets_or_body(
             str(source),
             "--candidates-dir",
             str(candidates),
+            *extra_args,
             "--server-command",
             *cmd,
-            *extra_args,
         ]
     )
     assert rc == 1
@@ -909,10 +911,10 @@ def test_add_quality_threshold(
             str(source),
             "--candidates-dir",
             str(candidates),
-            "--server-command",
-            *cmd,
             "--min-chars-per-page",
             str(min_chars),
+            "--server-command",
+            *cmd,
         ]
     )
     assert rc == 0
@@ -1262,3 +1264,81 @@ def test_i9_pinned_out_dir_rejects_server_swapping_out_dir_to_symlink(
     assert captured.err == "error: bad_tool_result tool=ocr_pdf\n"
     assert "SYNTH_OUTSIDE_SWAP_SECRET_9911" not in captured.err
     assert not (candidates / _sha256_of(source)[:16]).exists()
+
+
+def test_i8_add_fails_with_source_changed_when_source_mutated_during_ocr(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """I8: mutating source file during OCR fails closed with source_changed and no candidate."""
+
+    source = _make_sample_file(tmp_path, "changing.pdf", b"%PDF-1.4 original-content\n")
+    orig_id = _sha256_of(source)[:16]
+    candidates = tmp_path / "candidates"
+    cmd, _ = _setup_fake_server(
+        tmp_path,
+        {
+            "tools": {
+                "pdf_info": {"json": {"pages": 1, "words_per_page": 100.0}},
+                "pdf_text": {
+                    "mutate_source": "%PDF-1.4 mutated-during-ocr\n",
+                    "write_out_file": "out.txt",
+                    "file_content": _long_text(300),
+                    "path_key": "text_path",
+                },
+            }
+        },
+    )
+    rc = main(
+        [
+            "add",
+            str(source),
+            "--candidates-dir",
+            str(candidates),
+            "--server-command",
+            *cmd,
+        ]
+    )
+    captured = capsys.readouterr()
+    assert rc == 1
+    assert captured.out == ""
+    assert captured.err == "error: source_changed\n"
+    assert not (candidates / orig_id).exists()
+    assert not (candidates / _sha256_of(source)[:16]).exists()
+
+
+def test_decision2_add_rejects_queue_overlapping_notes_root_without_starting_server(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Decision 2: add rejects overlapping --notes-root before starting MCP server."""
+
+    source = _make_sample_file(tmp_path, "overlap.pdf", b"%PDF-1.4 overlap\n")
+    notes_root = tmp_path / "notes"
+    notes_root.mkdir()
+    other_notes = tmp_path / "other_notes"
+    other_notes.mkdir()
+    cmd, log_file = _setup_fake_server(tmp_path, {"tools": {}})
+
+    sym_q = tmp_path / "sym_q"
+    sym_q.symlink_to(notes_root / "queue")
+    for bad_q in (notes_root, notes_root / "queue", tmp_path, sym_q):
+        rc = main(
+            [
+                "add",
+                str(source),
+                "--candidates-dir",
+                str(bad_q),
+                "--notes-root",
+                str(other_notes),
+                "--notes-root",
+                str(notes_root),
+                "--server-command",
+                *cmd,
+            ]
+        )
+        captured = capsys.readouterr()
+        assert rc == 1
+        assert captured.out == ""
+        assert captured.err == "error: queue_overlaps_notes\n"
+        assert not log_file.exists()
