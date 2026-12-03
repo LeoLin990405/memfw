@@ -634,7 +634,9 @@ def test_public_mcp_ranking_ignores_denied_short_cjk_rows(
     repo = Repository(root)
 
     def results() -> list[tuple[str, float, float | None]]:
-        gateway = Gateway(root, tenant="synth-tenant", clearance="public", fleet_compat=fleet_compat)
+        gateway = Gateway(
+            root, tenant="synth-tenant", clearance="public", fleet_compat=fleet_compat,
+        )
         gateway.handle(
             {
                 "jsonrpc": "2.0",
