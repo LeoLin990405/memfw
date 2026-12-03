@@ -22,17 +22,25 @@ projections out of the vault; see the 0.4.0
 - Fleet compatibility keeps the v0.8.0 MCP tool listing byte-for-byte when
   `mcp.notes_gateway` is absent. Conversation window sizes accept zero and reject
   negative values at call time.
-- Fleet and two-stage recall apply explicit adapter modes, enforce completion
-  deadlines, and count running workers against configured concurrency limits.
-  Under an explicit clearance, two-stage metrics count visible results.
-- One-shot `memfw recall` in shadow mode flushes its response before waiting at most two seconds for the shadow log and warns on stderr if the write is dropped.
-- Configured notes gateways use `search` and `read`. QMD coverage filters
-  admitted hits. Invalid gateway timeouts produce `config_error`.
-- Trigram search ranks CJK short words by bounded BM25 relevance, returns
-  numeric raw scores, and reports fallback when the segmenter is unavailable.
-- OKF v0.3 bundle lint and validation check root index metadata. Wikilink conversion protects fenced, inline and indented code. Normalization
-  preserves the original status text. Reimport flags a changed pending classification for
-  review.
+- Fleet recall gives all sources one total deadline and a shared worker limit.
+  The notes deadline is the earliest of the notes source, gateway and total
+  deadlines. Out-of-range recall timeouts produce a fixed configuration error.
+- Fleet and two-stage recall apply explicit adapter modes. With an explicit
+  clearance, two-stage metrics count visible results.
+- One-shot `memfw recall`, `memfw search --mode two_stage` and `memfw-mcp` at
+  stdin EOF finish shadow logging after the response, within the shadow
+  timeout and at most two seconds. A dropped write emits `shadow_log_failed`
+  on stderr. Each line retains up to 20 admitted IDs, primary results first.
+- Configured notes gateways use `search` and `read`. Gateway failures return
+  fixed reason codes, and other tools remain available. YAML equivalent keys
+  are recognized. QMD coverage filters admitted hits.
+- Trigram search uses caller-admitted records for CJK short-word relevance
+  statistics and retains numeric raw scores and visible segmentation fallback.
+- OKF v0.3 bundle lint, validation and import check root index metadata and
+  version agreement. Normalization produces a valid migration draft with a
+  root index and preserves the original status text. Wikilink conversion
+  protects fenced, inline and indented code. Reimport flags a changed pending
+  classification for review.
 - Pipeline summaries restrict codes and count keys to the documented vocabulary.
   Shadow logs refuse symlinks, hard links and non-regular destinations.
 
@@ -41,7 +49,8 @@ projections out of the vault; see the 0.4.0
 - Keep the current `fleet_compat` setting. With notes gateway configuration
   absent, legacy routing stays in effect. To opt in, configure the factory,
   review its clearance, and set a finite timeout above zero and at most 300
-  seconds. Remove the gateway stanza and restart MCP to roll back its routing.
+  seconds. Omit the timeout to use its default. Explicit `null` is rejected.
+  Remove the gateway stanza and restart MCP to roll back its routing.
 - Default OKF exports stay byte-compatible with v0.8.0. Choose
   `--okf-version 0.3` explicitly. Review both new imports and existing staged
   candidates under the stricter classification rules before approval.
@@ -60,17 +69,14 @@ projections out of the vault; see the 0.4.0
 
 - The standalone readonly deployment without the memfw package can return
   literal matches while alias expansion reports unavailable.
-- Shadow rows record up to 20 admitted IDs across primary and shadow results.
-  OKF import reports can include absolute paths to local bundles and candidates.
+- OKF import reports can include absolute paths to local bundles and candidates.
   Review paths before sharing those reports.
 - Explicitly empty OKF privacy or sensitivity is treated conservatively on
   import. Normalization reports the conflict for manual review.
 
-## [0.8.0] — 未发布
+## [0.8.0] — 2026-12-01
 
-Provisional candidate on `codex/release-080-preview`. This is a local
-integration preview; final release gates are pending. It is not merged to
-`main`, tagged, or published.
+Published from `main` at `9f8ecc93` under the signed `v0.8.0` tag.
 
 ### Added
 
@@ -102,8 +108,7 @@ integration preview; final release gates are pending. It is not merged to
   (105 queries). Its approved low-load p95 comparison measured a 0.328 ms
   increase; final-candidate reruns remain pending. No private evaluation is
   included in this record.
-- Full-suite, acceptance, release-gate, and independent review evidence for
-  the integrated candidate is pending. See [the 0.8.0 test record](docs/testing/0.8.0.md).
+- The [0.8.0 test record](docs/testing/0.8.0.md) documents the preview candidate.
 
 ## [0.7.0] — 未发布
 

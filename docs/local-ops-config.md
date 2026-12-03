@@ -69,18 +69,26 @@ from these keys.
   configured adapters in primary recall.
 - `runtime.recall.shadow_log` takes a dedicated absolute file path outside the
   vault. Its zero-body JSONL contains a query hash and up to 20 admitted IDs,
-  along with timing and safe reason codes. Existing parent modes are retained.
-  Symlinks, hard links and non-regular files are refused.
+  with primary results first and distinct shadow IDs filling the remaining
+  slots. Each line also includes timing and safe reason codes. Existing parent
+  modes are retained. Symlinks, hard links and non-regular files are refused.
+  One-shot `memfw recall`, `memfw search --mode two_stage`, and `memfw-mcp` at
+  stdin EOF finish an active shadow job after flushing the response. The wait
+  uses at most the shadow timeout or two seconds, whichever is shorter. A
+  dropped write emits one `shadow_log_failed` line on stderr.
 - `runtime.recall.provider_timeout_seconds` and `source_timeouts` set provider
   waits. `total_timeout_seconds` covers the recall round and reserves a short
-  interval for resolving hits. `max_inflight` limits actual workers across
-  overlapping requests, even after a timeout. Shadow has its own total
-  budget. A shadow job for a busy runtime is skipped. A worker that cannot
-  be interrupted holds its slot until it exits.
+  interval for resolving hits. Fleet recall applies one total deadline across
+  sources. For its notes gateway, the earliest notes source, gateway, or total
+  deadline wins. `max_inflight` limits actual workers across overlapping
+  requests, including the Fleet notes source. Shadow has its own total budget.
+  A shadow job for a busy runtime is skipped. A worker that cannot be
+  interrupted holds its slot until it exits.
 - With Fleet compatibility enabled, `mcp.notes_gateway` takes
   `factory: module:callable`, `options`, and optional `timeout_seconds`
-  above zero and at most 300 seconds. The factory accepts one options
-  mapping and provides `search(query, limit)` and `read(path)`.
+  above zero and at most 300 seconds. Omit the timeout to use its default.
+  Explicit `null` is rejected. The factory accepts one options mapping and
+  provides `search(query, limit)` and `read(path)`.
   The gateway defaults to public/shared clearance, intersected with the
   server clearance. A `notes_search` coverage threshold applies to the
   fraction of query terms found in each hit's visible title and snippet.
