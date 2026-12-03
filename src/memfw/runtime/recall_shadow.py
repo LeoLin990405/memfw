@@ -105,6 +105,7 @@ def append_recall_shadow(
     degraded: bool,
     reason: str,
     ts: str | None = None,
+    deadline: float | None = None,
 ) -> None:
     """Append one JSON line outside ``vault``. Refuse a symlink. Mode ``0600``."""
 
@@ -150,6 +151,8 @@ def append_recall_shadow(
     }
     payload = (json.dumps(row, ensure_ascii=True, sort_keys=True) + "\n").encode("utf-8")
     flags = os.O_CREAT | os.O_APPEND | os.O_WRONLY | _NOFOLLOW | _NONBLOCK
+    if deadline is not None and time.monotonic() >= deadline:
+        raise RecallAdapterError("shadow_log_failed")
     try:
         with _open_parent(target) as parent_fd:
             descriptor = os.open(target.name, flags, 0o600, dir_fd=parent_fd)
@@ -158,6 +161,8 @@ def append_recall_shadow(
                 if not stat.S_ISREG(metadata.st_mode) or metadata.st_nlink != 1:
                     raise RecallAdapterError("bad_shadow_log")
                 os.fchmod(descriptor, 0o600)
+                if deadline is not None and time.monotonic() >= deadline:
+                    raise RecallAdapterError("shadow_log_failed")
                 os.write(descriptor, payload)
             finally:
                 os.close(descriptor)

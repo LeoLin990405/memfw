@@ -25,6 +25,7 @@ projections out of the vault; see the 0.4.0
 - Fleet and two-stage recall apply explicit adapter modes, enforce completion
   deadlines, and count running workers against configured concurrency limits.
   Under an explicit clearance, two-stage metrics count visible results.
+- One-shot `memfw recall` in shadow mode flushes its response before waiting at most two seconds for the shadow log and warns on stderr if the write is dropped.
 - Configured notes gateways use `search` and `read`. QMD coverage filters
   admitted hits. Invalid gateway timeouts produce `config_error`.
 - Trigram search ranks CJK short words by bounded BM25 relevance, returns

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import sys
 import time
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
@@ -4239,6 +4240,7 @@ def recall_command(
     validated_scope = _validate_cli_scope(scope)
     try:
         repository, runtime, caller_app = _cli_runtime(root)
+        runtime.defer_recall_shadow = True
         payload = runtime.recall_query(
             query,
             limit=limit,
@@ -4255,8 +4257,10 @@ def recall_command(
         return
     if as_json:
         typer.echo(json.dumps(payload, ensure_ascii=False))
-        return
-    _echo_search_results(payload)
+    else:
+        _echo_search_results(payload)
+    if not runtime.finish_recall_shadow(sys.stdout.flush):
+        typer.echo("shadow_log_failed", err=True)
 
 
 @app.command("status")

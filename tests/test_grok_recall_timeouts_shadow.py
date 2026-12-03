@@ -7,6 +7,8 @@ import json
 import math
 import os
 import stat
+import subprocess
+import sys
 import threading
 import time
 from pathlib import Path
@@ -265,6 +267,107 @@ def _vault(tmp_path: Path, recall: dict[str, Any] | None) -> Repository:
             encoding="utf-8",
         )
     return repository
+
+
+@pytest.fixture
+def isolated_cli_env(tmp_path: Path) -> dict[str, str]:
+    home = tmp_path / "home"
+    home.mkdir()
+    return {
+        "HOME": str(home),
+        "PATH": os.defpath,
+        "XDG_CONFIG_HOME": str(home / "config"),
+        "XDG_CACHE_HOME": str(home / "cache"),
+        "XDG_DATA_HOME": str(home / "data"),
+        "XDG_STATE_HOME": str(home / "state"),
+        "PYTHONPATH": os.environ.get("PYTHONPATH", ""),
+    }
+
+
+def _cli_recall(repository: Repository) -> list[str]:
+    return [str(Path(sys.executable).with_name("memfw")), "recall", QUERY,
+            "--root", str(repository.root)]
+
+
+def test_cli_recall_shadow_writes_one_line_per_process(
+    tmp_path: Path, isolated_cli_env: dict[str, str],
+) -> None:
+    tmp_path = tmp_path.resolve()
+    log = tmp_path / "outside" / "recall.jsonl"
+    repository = _vault(tmp_path, {"adapter_mode": "shadow", "shadow_log": str(log)})
+    argv = [*_cli_recall(repository), "--json"]
+    increments = []
+    previous = 0
+    for _ in range(6):
+        proc = subprocess.run(
+            argv, env=isolated_cli_env, capture_output=True, timeout=15, check=True,
+        )
+        assert proc.stderr == b""
+        assert [row["id"] for row in json.loads(proc.stdout)["results"]] == ["m-hold"]
+        rows = log.read_text(encoding="utf-8").splitlines() if log.is_file() else []
+        increments.append(len(rows) - previous)
+        previous = len(rows)
+    assert increments == [1] * 6
+    for line in rows:
+        row = json.loads(line)
+        assert row["mode"] == "shadow"
+        assert row["ids"] == ["m-hold"]
+
+
+@pytest.mark.parametrize(("timeout", "budget", "as_json"), [(0.75, 0.75, True), (5, 2, False)])
+def test_cli_recall_flushes_then_drops_blocked_shadow_log(
+    tmp_path: Path, isolated_cli_env: dict[str, str], timeout: float, budget: float, as_json: bool,
+) -> None:
+    tmp_path = tmp_path.resolve()
+    log = tmp_path / "outside" / "recall.jsonl"
+    repository = _vault(tmp_path, {
+        "adapter_mode": "shadow", "shadow_log": str(log), "total_timeout_seconds": timeout,
+    })
+    stdout = tmp_path / "stdout"
+    observed = tmp_path / "observed-stdout"
+    waited = tmp_path / "waited-seconds"
+    (tmp_path / "sitecustomize.py").write_text(
+        "import atexit, threading, time\n"
+        "from pathlib import Path\n"
+        "from memfw.runtime import recall_shadow\n"
+        "append = recall_shadow.append_recall_shadow\n"
+        "release, finished = threading.Event(), threading.Event()\n"
+        "def blocked_append(*args, **kwargs):\n"
+        "    started = time.monotonic()\n"
+        f"    Path({str(observed)!r}).write_bytes(Path({str(stdout)!r}).read_bytes())\n"
+        "    release.wait(10)\n"
+        f"    Path({str(waited)!r}).write_text(str(time.monotonic() - started))\n"
+        "    try:\n"
+        "        append(*args, **kwargs)\n"
+        "    finally:\n"
+        "        finished.set()\n"
+        "@atexit.register\n"
+        "def finish_after_cli_returns():\n"
+        "    release.set()\n"
+        "    finished.wait(1)\n"
+        "recall_shadow.append_recall_shadow = blocked_append\n",
+        encoding="utf-8",
+    )
+    isolated_cli_env["PYTHONPATH"] = os.pathsep.join(
+        (str(tmp_path), isolated_cli_env["PYTHONPATH"]),
+    )
+    argv = _cli_recall(repository)
+    if as_json:
+        argv.append("--json")
+    with stdout.open("wb") as stream:
+        proc = subprocess.run(
+            argv, env=isolated_cli_env, stdout=stream, stderr=subprocess.PIPE,
+            timeout=15, check=True,
+        )
+    assert proc.stderr == b"shadow_log_failed\n"
+    response = stdout.read_bytes()
+    assert observed.read_bytes() == response
+    if as_json:
+        assert [row["id"] for row in json.loads(response)["results"]] == ["m-hold"]
+    else:
+        assert response == f"m-hold\t{TITLE}\n".encode()
+    assert budget - 0.4 <= float(waited.read_text(encoding="utf-8")) < budget + 1.0
+    assert not log.exists()
 
 
 def test_unconfigured_runtime_keeps_coordinator_defaults(

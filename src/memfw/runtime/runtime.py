@@ -271,6 +271,8 @@ class Runtime:
         self.recall_inflight = InflightRegistry()
         self._shadow_recall_inflight = InflightRegistry()
         self._shadow_recall_job = threading.Lock()
+        self.defer_recall_shadow = False
+        self._deferred_recall_shadow: Callable[[], bool] | None = None
         #: Slot builds still running after their deadline, per slot name (C2).
         self.context_inflight = SlotInflight()
         self.context_slot_timeouts = dict(CONTEXT_SLOT_TIMEOUTS)
@@ -1355,6 +1357,15 @@ class Runtime:
         seen = {name: captured[name] for name in list(captured) if name in answered}
         return RecallOutcome(result=result, observed=seen, errors=errors)
 
+    def finish_recall_shadow(self, flush_response: Callable[[], None]) -> bool:
+        """Flush a one-shot CLI response before running its pending shadow job."""
+        publish = self._deferred_recall_shadow
+        self._deferred_recall_shadow = None
+        if publish is None:
+            return True
+        flush_response()
+        return publish()
+
     def record_recall_shadow(
         self,
         wiring: RecallWiring,
@@ -1379,11 +1390,13 @@ class Runtime:
             return
         if not self._shadow_recall_job.acquire(blocking=False):
             return
+        deferred = self.defer_recall_shadow
         deadline = time.monotonic() + timeout
 
         evaluation_done = threading.Event()
         logging_done = threading.Event()
         completed: tuple[float, list[str], dict[str, str]] | None = None
+        written_in_time = False
 
         def run_evaluation() -> None:
             nonlocal completed
@@ -1400,6 +1413,7 @@ class Runtime:
                 self._shadow_recall_job.release()
 
         def publish() -> None:
+            nonlocal written_in_time
             try:
                 worker = threading.Thread(
                     target=run_evaluation, name="memfw-recall-shadow-evaluate", daemon=True,
@@ -1408,27 +1422,47 @@ class Runtime:
                     worker.start()
                 except RuntimeError:
                     self._shadow_recall_job.release()
-                    logging.getLogger(__name__).warning("shadow_worker_unavailable")
+                    if not deferred:
+                        logging.getLogger(__name__).warning("shadow_worker_unavailable")
                     return
                 evaluation_done.wait(max(0.0, deadline - time.monotonic()))
+                if deferred and time.monotonic() >= deadline:
+                    return
                 result = completed
                 if result is None or result[0] > deadline:
                     shadow_ids: list[str] = []
                     shadow_degraded = {"shadow": "timeout"}
                 else:
                     _, shadow_ids, shadow_degraded = result
-                self._write_recall_shadow(
+                written = self._write_recall_shadow(
                     wiring, repository, query, source, (*ids, *shadow_ids),
                     {**degraded, **shadow_degraded}, started, keep,
+                    deadline=deadline if deferred else None,
                 )
+                if deferred:
+                    written_in_time = written and time.monotonic() < deadline
             finally:
                 logging_done.set()
 
-        try:
-            threading.Thread(target=publish, name="memfw-recall-shadow", daemon=True).start()
-        except RuntimeError:
-            self._shadow_recall_job.release()
-            logging.getLogger(__name__).warning("shadow_worker_unavailable")
+        def start() -> bool:
+            nonlocal deadline
+            if deferred:
+                deadline = time.monotonic() + min(timeout, 2.0)
+            try:
+                threading.Thread(target=publish, name="memfw-recall-shadow", daemon=True).start()
+            except RuntimeError:
+                self._shadow_recall_job.release()
+                if not deferred:
+                    logging.getLogger(__name__).warning("shadow_worker_unavailable")
+                return False
+            if not deferred:
+                return True
+            return logging_done.wait(max(0.0, deadline - time.monotonic())) and written_in_time
+
+        if deferred:
+            self._deferred_recall_shadow = start
+        else:
+            start()
 
     def _write_recall_shadow(
         self,
@@ -1440,7 +1474,9 @@ class Runtime:
         failures: Mapping[str, str],
         started: float,
         keep: Callable[[MemoryDocument], bool] | None,
-    ) -> None:
+        *,
+        deadline: float | None = None,
+    ) -> bool:
         """Best-effort zero-body line with only clearance-admitted ids."""
 
         from .recall_shadow import append_recall_shadow
@@ -1492,9 +1528,13 @@ class Runtime:
                 elapsed_ms=(time.monotonic() - started) * 1000.0,
                 degraded=degraded,
                 reason=reason,
+                deadline=deadline,
             )
         except (OSError, RecallAdapterError, ValueError):
-            logging.getLogger(__name__).warning("shadow_log_failed")
+            if deadline is None:
+                logging.getLogger(__name__).warning("shadow_log_failed")
+            return False
+        return True
 
     def _adapter_providers(
         self,
