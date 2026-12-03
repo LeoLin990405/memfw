@@ -5,7 +5,7 @@ Entry point for ``vault.yaml`` ``mcp.notes_gateway``::
     mcp:
       fleet_compat: true
       notes_gateway:
-        factory: "memfw_adapter_remote:notes_gateway_factory"
+        factory: "memfw_adapter_remote.notes_gateway:notes_gateway_factory"
         options:
           backend: "qmd-http"
           transport: "ssh-tunnel"

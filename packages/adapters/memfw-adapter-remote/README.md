@@ -70,7 +70,7 @@ Forward the remote QMD MCP HTTP port to loopback (e.g.
 mcp:
   fleet_compat: true
   notes_gateway:
-    factory: "memfw_adapter_remote:notes_gateway_factory"
+    factory: "memfw_adapter_remote.notes_gateway:notes_gateway_factory"
     options:
       backend: "qmd-http"
       transport: "ssh-tunnel"
@@ -88,7 +88,7 @@ mcp:
 mcp:
   fleet_compat: true
   notes_gateway:
-    factory: "memfw_adapter_remote:notes_gateway_factory"
+    factory: "memfw_adapter_remote.notes_gateway:notes_gateway_factory"
     options:
       backend: "ssh-stdin-json"
       transport: "ssh-stdin-json"

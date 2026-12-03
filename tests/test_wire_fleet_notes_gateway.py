@@ -998,7 +998,7 @@ def test_d4_qmd_http_over_ssh_tunnel_end_to_end_notes_search_explore_recall(
                 "mcp": {
                     "fleet_compat": True,
                     "notes_gateway": {
-                        "factory": "memfw_adapter_remote:notes_gateway_factory",
+                        "factory": "memfw_adapter_remote.notes_gateway:notes_gateway_factory",
                         "options": {
                             "backend": "qmd-http",
                             "transport": "ssh-tunnel",
@@ -1099,7 +1099,7 @@ def test_d4_ssh_stdin_json_notes_gateway_end_to_end(
             "mcp": {
                 "fleet_compat": True,
                 "notes_gateway": {
-                    "factory": "memfw_adapter_remote:notes_gateway_factory",
+                    "factory": "memfw_adapter_remote.notes_gateway:notes_gateway_factory",
                     "options": {
                         "backend": "ssh-stdin-json",
                         "transport": "ssh-stdin-json",
@@ -1174,7 +1174,7 @@ def test_d4_remote_notes_factory_rejects_unsafe_options_fail_closed(
             "mcp": {
                 "fleet_compat": True,
                 "notes_gateway": {
-                    "factory": "memfw_adapter_remote:notes_gateway_factory",
+                    "factory": "memfw_adapter_remote.notes_gateway:notes_gateway_factory",
                     "options": bad_opts,
                 },
             }
@@ -1193,8 +1193,8 @@ def test_d4_remote_notes_factory_rejects_unsafe_options_fail_closed(
 def test_d4_remote_notes_factory_direct_validation_and_read_guards(
     tmp_path: Path,
 ) -> None:
-    from memfw_adapter_remote import notes_gateway_factory
     from memfw_adapter_remote.fake import FakeQmdMcp
+    from memfw_adapter_remote.notes_gateway import notes_gateway_factory
 
     del tmp_path
     with pytest.raises(ValueError):
@@ -1542,8 +1542,8 @@ def test_d5_minors_fleet_clearance_normalized_and_local_private_only_fails_close
 def test_d5_i3_i4_remote_notes_gateway_oversize_private_and_response_collection(
     tmp_path: Path,
 ) -> None:
-    from memfw_adapter_remote import notes_gateway_factory
     from memfw_adapter_remote.fake import FakeQmdMcp
+    from memfw_adapter_remote.notes_gateway import notes_gateway_factory
 
     del tmp_path
     fake_docs = {
@@ -1593,7 +1593,7 @@ def test_d5_i3_i4_remote_notes_gateway_oversize_private_and_response_collection(
 def test_d5_r2_cross_collection_read_malformed_tags_and_clearance_narrowing(
     tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from memfw_adapter_remote import notes_gateway_factory
+    from memfw_adapter_remote.notes_gateway import notes_gateway_factory
 
     # 1) Cross-collection response `file` on ssh-stdin-json read() fails closed
     cross_script = tmp_path / "cross_col_read.py"

@@ -21,7 +21,6 @@ from .config import (
     is_tailscale_host,
     unified_embedder_fingerprint,
 )
-from .notes_gateway import RemoteNotesGateway, notes_gateway_factory
 from .provider import SPEC, RemoteRecallProvider, factory
 
 __version__ = VERSION
@@ -30,7 +29,6 @@ __all__ = [
     "NAME",
     "SPEC",
     "EmbedderIdentity",
-    "RemoteNotesGateway",
     "RemoteRecallProvider",
     "Settings",
     "__version__",
@@ -41,6 +39,5 @@ __all__ = [
     "is_forbidden_collection",
     "is_loopback_host",
     "is_tailscale_host",
-    "notes_gateway_factory",
     "unified_embedder_fingerprint",
 ]

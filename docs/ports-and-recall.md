@@ -107,6 +107,7 @@ do not contain `memfw/__init__.py`, so this does not affect them.
 | `memfw-adapter-bm25s` | 0.1.2 | `RecallProvider` | 1 |
 | `memfw-adapter-qdrant` | 0.1.3 | `RecallProvider` | 1 |
 | `memfw-adapter-qmd` | 0.1.2 | `RecallProvider` | 1 |
+| `memfw-adapter-remote` | 0.1.0 | `RecallProvider` | 1 |
 | `memfw-adapter-ocr` | 0.1.2 | `Deriver` | 1 |
 | `memfw-adapter-pageindex` | 0.1.2 | `RecallProvider` | 1 |
 | `memfw-adapter-pageindex` | 0.1.2 | `ModelBackend` | 1 |
