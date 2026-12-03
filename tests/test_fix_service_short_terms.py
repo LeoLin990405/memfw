@@ -21,7 +21,12 @@ from tests.test_readonly_service import _memory, seed_vault
 DOCUMENTS = [
     _memory("mem-mig", "数据迁移方案", "本文记录数据迁移的步骤", tenant="tenant-a"),
     _memory("mem-ml", "AI and ML notes", "notes about tooling", tenant="tenant-a"),
-    _memory("mem-dl", "深度学习模型", "机器学习 与 深度学习模型 训练", tenant="tenant-a"),
+    _memory(
+        "mem-dl",
+        "神经网络与数据库",
+        "机器学习 与 深度学习模型 神经网络 数据库 训练",
+        tenant="tenant-a",
+    ),
     _memory("mem-tool", "AI 工具清单", "常用的工具", tenant="tenant-a"),
     _memory("mem-deploy", "deployment checklist", "deployment steps", tenant="tenant-a"),
     _memory("mem-foreign", "数据迁移 secret", "AI ML 工具 数据 迁移", tenant="tenant-b"),
@@ -62,7 +67,7 @@ def test_two_character_ascii_terms_match_case_insensitively(root: Path) -> None:
 
 
 @pytest.mark.parametrize(
-    ("query", "expected"), [("机器学习", "mem-dl"), ("深度学习模型", "mem-dl")]
+    ("query", "expected"), [("数据库", "mem-dl"), ("神经网络", "mem-dl")]
 )
 def test_long_cjk_terms_still_use_fts(root: Path, query: str, expected: str) -> None:
     payload = search_vault(root, query, tenant="tenant-a")

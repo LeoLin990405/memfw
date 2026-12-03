@@ -10,15 +10,17 @@ document helpers MCP uses (``read_metadata``, ``iso_string``,
 The module needs only the standard library and PyYAML at import time, so
 the HTTP service can still run it from a copy beside the script, without
 ``memfw`` installed. ``memfw`` is imported lazily, only for a unicode61
-index (shared query terms) and for ontology alias expansion; both degrade
-when it is missing. Errors are ``ServiceError`` with an HTTP status and a
-stable contract code.
+index, for CJK runs on a trigram index (shared query terms), and for ontology
+alias expansion; all degrade visibly when unavailable. Non-CJK queries on a
+trigram index stay purely on the stdlib path. Errors are ``ServiceError`` with
+an HTTP status and a stable contract code.
 """
 
 from __future__ import annotations
 
 import hashlib
 import importlib.util
+import math
 import os
 import re
 import sqlite3
@@ -138,6 +140,8 @@ MAX_QUERY_CHARS = 512
 MAX_LIMIT = 50
 MAX_TERMS = 16
 _TERM = re.compile(r"\w+", re.UNICODE)
+_CJK_CHAR = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]")
+_CJK_SPLIT = re.compile(r"([\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]+)")
 MAX_SUMMARY_CHARS = 500
 INTERNAL_MESSAGE = "internal error"
 ERROR_CODES = {
@@ -591,12 +595,10 @@ visible_related = _legacy_visible_related
 # ---------------------------------------------------------------------------
 
 
-def _fts_terms(query: str) -> list[str]:
-    """Stdlib copy of the trigram rules in ``memfw.index.fts_terms.query_terms``."""
-
+def _choose_terms(tokens: Iterable[str]) -> list[str]:
     seen: set[str] = set()
     out: list[str] = []
-    for token in _TERM.findall(query):
+    for token in tokens:
         key = token.casefold()
         if len(token) < 2 or key in seen:
             continue
@@ -607,36 +609,82 @@ def _fts_terms(query: str) -> list[str]:
     return out
 
 
-def _shared_query_terms() -> tuple[Any, str | None]:
-    """The shared unicode61 term builder, or ``None`` and why it is unavailable."""
+def _fts_terms(query: str) -> list[str]:
+    """Stdlib copy of the trigram rules in ``memfw.index.fts_terms.query_terms``."""
 
+    return _choose_terms(_TERM.findall(query))
+
+
+def _has_cjk(text: str) -> bool:
+    return _CJK_CHAR.search(text) is not None
+
+
+def _needs_shared_terms(query: str, tokenizer: str) -> bool:
+    return tokenizer == "unicode61" or (tokenizer == "trigram" and _has_cjk(query))
+
+
+def _shared_query_terms(tokenizer: str = "unicode61") -> tuple[Any, str | None]:
+    """The shared term builder, or ``None`` and why it is unavailable."""
+
+    prefix = (
+        "unicode61 query terms unavailable"
+        if tokenizer == "unicode61"
+        else "trigram CJK query terms unavailable"
+    )
     try:
         from memfw.index.fts_terms import jieba_segmenter, query_terms
     except ImportError:
-        return None, "unicode61 query terms unavailable: memfw is not importable; regex terms used"
+        return None, f"{prefix}: memfw is not importable; regex terms used"
     try:
         jieba_segmenter()
-    except RuntimeError:
-        return None, "unicode61 query terms unavailable: jieba is not installed; regex terms used"
+    except (ImportError, RuntimeError):
+        return None, f"{prefix}: jieba is not installed; regex terms used"
     return query_terms, None
+
+
+def _resolve_query_terms(query: str, tokenizer: str = "trigram") -> tuple[list[str], str | None]:
+    """Resolve terms once and report degradation if the shared segmenter is unavailable."""
+
+    if _needs_shared_terms(query, tokenizer):
+        builder, note = _shared_query_terms(tokenizer)
+        if builder is not None:
+            try:
+                if tokenizer == "unicode61":
+                    terms: list[str] = builder(query, tokenizer)
+                    return terms, None
+                tokens: list[str] = []
+                for piece in _CJK_SPLIT.split(query):
+                    if not piece:
+                        continue
+                    if _CJK_CHAR.search(piece):
+                        tokens.extend(builder(piece, "unicode61"))
+                    else:
+                        tokens.extend(_TERM.findall(piece))
+                return _choose_terms(tokens), None
+            except (ImportError, RuntimeError):
+                prefix = (
+                    "unicode61 query terms unavailable"
+                    if tokenizer == "unicode61"
+                    else "trigram CJK query terms unavailable"
+                )
+                return _fts_terms(query), f"{prefix}: jieba is not installed; regex terms used"
+        return _fts_terms(query), note
+    return _fts_terms(query), None
 
 
 def fts_query_terms(query: str, tokenizer: str = "trigram") -> list[str]:
     """Terms for an index built with ``tokenizer``.
 
-    A trigram index keeps the stdlib path and needs no ``memfw`` import. A
-    unicode61 index stores jieba segments, so the terms come from the shared
-    ``memfw.index.fts_terms.query_terms``, the same function the library
-    search uses. When that is unavailable the regex terms are used and
-    ``search_vault`` reports it in ``errors`` with ``degraded`` true.
+    A non-CJK query on a trigram index keeps the stdlib path and needs no
+    ``memfw`` or ``jieba`` import. A unicode61 index, or a trigram query that
+    contains CJK characters, delegates to ``memfw.index.fts_terms.query_terms``,
+    the same function the library search uses. When that is unavailable the
+    regex terms are used and ``search_vault`` reports it in ``errors`` with
+    ``degraded`` true.
     """
 
-    if tokenizer == "unicode61":
-        builder, _note = _shared_query_terms()
-        if builder is not None:
-            terms: list[str] = builder(query, tokenizer)
-            return terms
-    return _fts_terms(query)
+    terms, _note = _resolve_query_terms(query, tokenizer)
+    return terms
 
 
 def fts_query(query: str, tokenizer: str = "trigram") -> str | None:
@@ -783,6 +831,177 @@ _ROW_COLUMNS = (
     "r.layer AS layer, r.provenance AS provenance, r.version AS version"
 )
 _SUBSTRING_COLUMNS = ["r.title", "r.search_body", "r.summary", "r.tags"]
+_SHORT_BM25_K1 = 1.2
+_SHORT_BM25_B = 0.75
+
+
+def _corpus_stats(
+    connection: sqlite3.Connection,
+    filters: list[str],
+    filter_params: list[Any],
+) -> tuple[int, float]:
+    """Return ``(corpus_size, avg_char_length)`` for rows matching ``filters``."""
+
+    sql = (
+        "SELECT COUNT(*), "
+        "AVG(LENGTH(COALESCE(r.title, '')) + LENGTH(COALESCE(r.search_body, '')) "
+        "+ LENGTH(COALESCE(r.summary, '')) + LENGTH(COALESCE(r.tags, ''))) "
+        "FROM memory_rows r JOIN memory_access a ON a.id = r.id WHERE "
+        + " AND ".join(filters)
+    )
+    row = connection.execute(sql, filter_params).fetchone()
+    count = int(row[0] or 0) if row is not None else 0
+    avg_len = float(row[1] or 0.0) if row is not None else 0.0
+    return count, avg_len
+
+
+def _rank_short_rows(
+    rows: list[sqlite3.Row],
+    short_terms: list[str],
+    corpus_size: int,
+    corpus_avg_length: float = 0.0,
+) -> list[dict[str, Any]]:
+    """Rank short-term substring hits with IDF-weighted bounded BM25.
+
+    Each matched short term contributes ``idf(t) * (1 + tf / (tf + dl_norm))``
+    (in ``(idf(t), 2 * idf(t))``) with ``k1 = 1.2`` and ``b = 0.75`` (matching
+    ``BM25Scorer``). The ``+ 1`` presence floor guarantees that matching an
+    additional equally-or-more-informative short term cannot be inverted by
+    document length differences or single-term repetition, while TF and length
+    normalization still differentiate rows that match the same term set.
+    Ordering is descending by score with ``id`` ascending as tie-breaker.
+    """
+
+    if not rows:
+        return []
+    lowered_terms = [term.lower() for term in short_terms]
+    lengths: list[int] = []
+    all_tfs: list[list[int]] = []
+    for row in rows:
+        fields = (
+            str(row["title"] or "").lower(),
+            str(row["search_body"] or "").lower(),
+            str(row["summary"] or "").lower(),
+            str(row["tags"] or "").lower(),
+        )
+        lengths.append(max(1, sum(len(field) for field in fields)))
+        all_tfs.append([sum(field.count(term) for field in fields) for term in lowered_terms])
+
+    n_docs = max(corpus_size, len(rows))
+    avg_length = (
+        corpus_avg_length if corpus_avg_length >= 1.0 else sum(lengths) / len(lengths)
+    )
+    dfs = [
+        sum(1 for tfs in all_tfs if tfs[idx] > 0)
+        for idx in range(len(lowered_terms))
+    ]
+    idfs = [
+        math.log(1.0 + (n_docs - df + 0.5) / (df + 0.5)) if df > 0 else 0.0
+        for df in dfs
+    ]
+
+    scored: list[tuple[float, str, dict[str, Any]]] = []
+    for row, length, tfs in zip(rows, lengths, all_tfs, strict=True):
+        dl_norm = _SHORT_BM25_K1 * (
+            1.0 - _SHORT_BM25_B + _SHORT_BM25_B * (length / avg_length)
+        )
+        bm25 = 0.0
+        for tf, idf in zip(tfs, idfs, strict=True):
+            if tf > 0 and idf > 0.0:
+                bm25 += idf * (1.0 + tf / (tf + dl_norm))
+        item = dict(row)
+        item["short_score"] = bm25
+        scored.append((bm25, str(row["id"]), item))
+
+    scored.sort(key=lambda entry: (-entry[0], entry[1]))
+    return [entry[2] for entry in scored]
+
+
+def _search_cjk_short_batch(
+    connection: sqlite3.Connection,
+    *,
+    fts_select: str,
+    match: str | None,
+    short_terms: list[str],
+    filters: list[str],
+    filter_params: list[Any],
+    limit: int,
+    offset: int,
+    short_cache: dict[str, Any] | None = None,
+) -> list[Any]:
+    """Fetch FTS hits in bm25 order followed by BM25-ranked short-term CJK hits."""
+
+    fts_rows: list[Any] = []
+    effective_match: str | None = (
+        short_cache.get("effective_match") if short_cache is not None else None
+    )
+    if match is not None:
+        fts_sql = fts_select + " ORDER BY raw_score, r.id LIMIT ? OFFSET ?"
+        used_expr: list[str] = []
+
+        def _run_fts(expr: str) -> sqlite3.Cursor:
+            cur = connection.execute(fts_sql, [expr, *filter_params, limit, offset])
+            used_expr.append(expr)
+            return cur
+
+        fts_cursor = _fts_cursor_exec(connection, match, _run_fts)
+        if fts_cursor is not None:
+            fts_rows = list(fts_cursor.fetchall())
+        if used_expr:
+            effective_match = used_expr[-1]
+            if short_cache is not None:
+                short_cache["effective_match"] = effective_match
+        if len(fts_rows) >= limit:
+            return fts_rows[:limit]
+
+    remaining = limit - len(fts_rows)
+    if fts_rows:
+        sub_offset = 0
+    elif effective_match is not None and offset > 0:
+        if short_cache is not None and "fts_total" in short_cache:
+            fts_total = int(short_cache["fts_total"])
+        else:
+            fts_count_sql = (
+                "SELECT COUNT(*) FROM memory_fts JOIN memory_rows r ON r.id = memory_fts.id "
+                "JOIN memory_access a ON a.id = r.id WHERE "
+                + " AND ".join(["memory_fts MATCH ?", *filters])
+            )
+            fts_total = int(
+                connection.execute(fts_count_sql, [effective_match, *filter_params]).fetchone()[0]
+            )
+            if short_cache is not None:
+                short_cache["fts_total"] = fts_total
+        sub_offset = max(0, offset - fts_total)
+    else:
+        sub_offset = offset
+
+    if short_cache is not None and "ranked_sub" in short_cache:
+        ranked_sub: list[dict[str, Any]] = short_cache["ranked_sub"]
+    else:
+        clause, clause_params = _short_terms_clause(_SUBSTRING_COLUMNS, short_terms)
+        sub_where = [clause, *filters]
+        sub_params: list[Any] = [*clause_params, *filter_params]
+        if effective_match is not None:
+            sub_where.append(
+                "r.id NOT IN (SELECT memory_fts.id FROM memory_fts WHERE memory_fts MATCH ?)"
+            )
+            sub_params.append(effective_match)
+        sub_sql = (
+            f"SELECT {_ROW_COLUMNS}, r.tags AS tags, NULL AS raw_score, 1 AS branch "
+            "FROM memory_rows r JOIN memory_access a ON a.id = r.id WHERE "
+            + " AND ".join(sub_where)
+        )
+        sub_rows = list(connection.execute(sub_sql, sub_params).fetchall())
+        if sub_rows:
+            corpus_size, corpus_avg_length = _corpus_stats(connection, filters, filter_params)
+            ranked_sub = _rank_short_rows(sub_rows, short_terms, corpus_size, corpus_avg_length)
+        else:
+            ranked_sub = []
+        if short_cache is not None:
+            short_cache["ranked_sub"] = ranked_sub
+    if not ranked_sub:
+        return fts_rows
+    return [*fts_rows, *ranked_sub[sub_offset : sub_offset + remaining]]
 
 
 def _row_filters(
@@ -810,7 +1029,9 @@ def _search_batch(
     limit: int,
     offset: int,
     tokenizer: str = "trigram",
-) -> list[sqlite3.Row]:
+    resolved_terms: list[str] | None = None,
+    short_cache: dict[str, Any] | None = None,
+) -> list[Any]:
     filters, filter_params = _row_filters(
         source=source, tenant=tenant, temporal_sql=temporal_sql, temporal_params=temporal_params
     )
@@ -818,19 +1039,44 @@ def _search_batch(
         # FTS drops tokens this short. Match every field, and fold ASCII case
         # so "AL" hits the same rows as "al". SQLite lower() covers that range.
         folded = needle.lower()
-        select = (
-            f"SELECT {_ROW_COLUMNS}, NULL AS raw_score FROM memory_rows r "
-            "JOIN memory_access a ON a.id = r.id"
-        )
         where = [
             "(instr(lower(r.title), ?) > 0 OR instr(lower(r.search_body), ?) > 0 "
             "OR instr(lower(r.summary), ?) > 0 OR instr(lower(r.tags), ?) > 0)",
             *filters,
         ]
         params: list[Any] = [folded, folded, folded, folded, *filter_params]
+        if tokenizer == "trigram" and _has_cjk(needle):
+            if short_cache is not None and "ranked_sub" in short_cache:
+                ranked_short: list[dict[str, Any]] = short_cache["ranked_sub"]
+            else:
+                select_cjk = (
+                    f"SELECT {_ROW_COLUMNS}, r.tags AS tags, NULL AS raw_score FROM memory_rows r "
+                    "JOIN memory_access a ON a.id = r.id"
+                )
+                sub_rows = list(
+                    connection.execute(
+                        f"{select_cjk} WHERE " + " AND ".join(where), params
+                    ).fetchall()
+                )
+                if sub_rows:
+                    corpus_size, corpus_avg_length = _corpus_stats(
+                        connection, filters, filter_params
+                    )
+                    ranked_short = _rank_short_rows(
+                        sub_rows, [needle], corpus_size, corpus_avg_length
+                    )
+                else:
+                    ranked_short = []
+                if short_cache is not None:
+                    short_cache["ranked_sub"] = ranked_short
+            return ranked_short[offset : offset + limit]
+        select = (
+            f"SELECT {_ROW_COLUMNS}, NULL AS raw_score FROM memory_rows r "
+            "JOIN memory_access a ON a.id = r.id"
+        )
         sql = f"{select} WHERE " + " AND ".join(where) + " ORDER BY r.id LIMIT ? OFFSET ?"
         return list(connection.execute(sql, [*params, limit, offset]).fetchall())
-    terms = fts_query_terms(needle, tokenizer)
+    terms = resolved_terms if resolved_terms is not None else fts_query_terms(needle, tokenizer)
     long_terms, short_terms = _split_short_terms(terms, tokenizer)
     match = quoted_or(long_terms)
     fts_select = (
@@ -853,8 +1099,23 @@ def _search_batch(
             return []
         return list(cursor.fetchall())
     # A trigram index cannot match a term under three characters, so those
-    # terms are a substring OR over the same fields. FTS hits come first in
-    # rank order, then the substring-only hits by id; one row appears once.
+    # terms are a substring OR over the same fields. When the query contains
+    # CJK, rank substring-only hits by short-term BM25 (id only as tie-breaker)
+    # while keeping FTS-matched rows first in their exact bm25 order. Queries
+    # without CJK keep the exact pre-change SQL and ordering.
+    if _has_cjk(needle):
+        return _search_cjk_short_batch(
+            connection,
+            fts_select=fts_select,
+            match=match,
+            short_terms=short_terms,
+            filters=filters,
+            filter_params=filter_params,
+            limit=limit,
+            offset=offset,
+            short_cache=short_cache,
+        )
+
     clause, clause_params = _short_terms_clause(_SUBSTRING_COLUMNS, short_terms)
     substring_where = [clause, *filters]
     substring_params: list[Any] = [*clause_params, *filter_params]
@@ -890,6 +1151,21 @@ class _FtsRowsCursor(Protocol):
     def fetchall(self) -> list[sqlite3.Row]: ...
 
 
+def _fts_cursor_exec(
+    connection: sqlite3.Connection,
+    match: str,
+    run: Callable[[str], sqlite3.Cursor],
+) -> _FtsRowsCursor | None:
+    """Run one FTS statement via ``run_fts_match`` when ``memfw`` is importable."""
+
+    _ = connection
+    try:
+        from memfw.ports.fts import run_fts_match
+    except ModuleNotFoundError:
+        return run(match)
+    return run_fts_match(match, run)
+
+
 def _fts_cursor(
     connection: sqlite3.Connection,
     sql: str,
@@ -898,11 +1174,7 @@ def _fts_cursor(
 ) -> _FtsRowsCursor:
     """Run one FTS statement. A standalone copy has no ``memfw`` and executes once."""
 
-    try:
-        from memfw.ports.fts import run_fts_match
-    except ModuleNotFoundError:
-        return connection.execute(sql, bind(match))
-    cursor = run_fts_match(match, lambda expr: connection.execute(sql, bind(expr)))
+    cursor = _fts_cursor_exec(connection, match, lambda expr: connection.execute(sql, bind(expr)))
     if cursor is not None:
         return cursor
 
@@ -1075,7 +1347,7 @@ def _alias_expansion(
 
 
 def _build_search_results(
-    matched: list[sqlite3.Row],
+    matched: Sequence[Any],
     payloads: list[dict[str, Any]],
     *,
     base: Path,
@@ -1088,11 +1360,24 @@ def _build_search_results(
 ) -> list[dict[str, Any]]:
     items: list[dict[str, Any]] = []
     previous_score: float | None = None
+    fts_floor: float | None = None
     for rank, (row, payload) in enumerate(zip(matched, payloads, strict=True)):
-        score, raw_score, _used_bm25 = _score_from_raw(row["raw_score"], rank)
-        if raw_score is None and previous_score is not None:
-            # A substring hit ranked after bm25 hits never outscores them.
-            score = min(score, previous_score)
+        short_score = row["short_score"] if "short_score" in row.keys() else None
+        if row["raw_score"] is not None:
+            score, raw_score, _used_bm25 = _score_from_raw(row["raw_score"], rank)
+            fts_floor = score
+        elif short_score is not None:
+            rel = max(0.0, float(short_score))
+            norm = rel / (1.0 + rel)
+            score = fts_floor * norm if fts_floor is not None else norm
+            if previous_score is not None:
+                score = min(score, previous_score)
+            raw_score = None
+        else:
+            score, raw_score, _used_bm25 = _score_from_raw(None, rank)
+            if previous_score is not None:
+                # A substring hit ranked after bm25 hits never outscores them.
+                score = min(score, previous_score)
         previous_score = score
         summary = _collapsed(
             str(row["summary"] or "") or str(row["search_body"] or ""), MAX_SUMMARY_CHARS
@@ -1228,9 +1513,10 @@ def search_vault(
             connection, include_history, as_of_normalised
         )
         tokenizer = _index_tokenizer(connection)
+        resolved_terms: list[str] | None = None
         term_note = None
-        if tokenizer == "unicode61" and len(needle) > 2:
-            term_note = _shared_query_terms()[1]
+        if len(needle) > 2:
+            resolved_terms, term_note = _resolve_query_terms(needle, tokenizer)
         try:
             concepts = _resolve_concepts_dir(base)
             has_concepts = concepts.is_dir() and not concepts.is_symlink()
@@ -1239,10 +1525,11 @@ def search_vault(
         pool = MAX_LIMIT if has_concepts else limit
         batch = max(pool, MAX_LIMIT)
         offset = 0
-        matched_memories: list[sqlite3.Row] = []
+        matched_memories: list[Any] = []
         memory_payloads: list[dict[str, Any]] = []
-        matched_events: list[sqlite3.Row] = []
+        matched_events: list[Any] = []
         event_payloads: list[dict[str, Any]] = []
+        short_cache: dict[str, Any] = {}
         while True:
             rows = _search_batch(
                 connection,
@@ -1254,6 +1541,8 @@ def search_vault(
                 limit=batch,
                 offset=offset,
                 tokenizer=tokenizer,
+                resolved_terms=resolved_terms,
+                short_cache=short_cache,
             )
             if not rows:
                 break
