@@ -264,20 +264,26 @@ def handoff(
         raise _fail(ConversationError("--format must be md or json"))
     try:
         working_reader = None
-        if root is not None and session_ref is not None:
+        if root is not None and (Path(root) / "vault.yaml").exists():
             from memfw.runtime import build_runtime, resolve_settings
 
-            settings = resolve_settings()
-            rt = build_runtime(
-                root,
-                working_graph=settings.working_graph,
-                working_clock=invocation.clock(),
-            )
-            if rt.working_enabled():
-                repo = rt.open_repository()
-                wg_store = rt.working_store(repo)
+            rt = None
+            try:
+                settings = resolve_settings()
+                rt = build_runtime(
+                    root,
+                    working_graph=settings.working_graph,
+                    working_clock=invocation.clock(),
+                )
+            except (ValueError, MemfwError):
+                if session_ref is not None:
+                    raise
+            if rt is not None and rt.working_enabled():
+                bound_rt = rt
 
                 def _wg_read(owner_app: str, ref: str) -> list[dict[str, Any]]:
+                    repo = bound_rt.open_repository()
+                    wg_store = bound_rt.working_store(repo)
                     return list(
                         wg_store.read(app=owner_app, session_ref=ref, include_removed=False)[
                             "nodes"
@@ -296,12 +302,28 @@ def handoff(
             rendered = _dump(candidate) if output == "json" else render_markdown(candidate)
             return len((rendered + "\n").encode("utf-8"))
 
+        def _cli_section_sizer(wg: Any) -> int:
+            if output == "json":
+                dumped = _dump(wg)
+                nested = "\n".join(
+                    line if idx == 0 else f"  {line}"
+                    for idx, line in enumerate(dumped.splitlines())
+                )
+                return len(nested.encode("utf-8"))
+            lines = ["## Working graph", "", str(wg["label"]), ""]
+            for node in wg.get("nodes") or ():
+                status_part = f" ({node['status']})" if node.get("status") != "open" else ""
+                lines.append(f"- [{node['type']}{status_part}] `{node['id']}`: {node['text']}")
+            lines.append("")
+            return len(("\n".join(lines) + "\n").encode("utf-8"))
+
         pack = share.handoff(
             session_id,
             app=app_name,
             for_agent=for_agent,
             max_bytes=max_bytes,
             output_sizer=_cli_sizer,
+            section_sizer=_cli_section_sizer,
             **extra_wg,
         )
     except (ConversationError, MemfwError, ValueError) as exc:

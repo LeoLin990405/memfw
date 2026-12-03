@@ -71,6 +71,10 @@ DEFAULT_BYTES = 16 * 1024
 MAX_BYTES = 64 * 1024
 MIN_BYTES = 4096
 WORKING_GRAPH_MAX_BYTES = 2048
+LONGEST_WORKING_OMITTED_REASON = "session_mismatch"
+WORKING_OMITTED_RESERVE_BYTES = len(
+    f', "working_omitted": "{LONGEST_WORKING_OMITTED_REASON}"'.encode()
+)
 MAX_RANGE = 200
 HANDOFF_MAX_TURNS = 5000
 GOAL_CHARS = 2048
@@ -150,6 +154,19 @@ def _label_summary_tags(
 
 def _size(value: Any) -> int:
     return len(json.dumps(value, ensure_ascii=False).encode())
+
+
+def working_omitted_reserve_bytes(
+    sizer: Callable[[Mapping[str, Any]], int],
+    *,
+    sample: Mapping[str, Any],
+) -> int:
+    """UTF-8 bytes needed to append the longest ``working_omitted`` reason under ``sizer``."""
+
+    return max(
+        0,
+        sizer({**sample, "working_omitted": LONGEST_WORKING_OMITTED_REASON}) - sizer(sample),
+    )
 
 
 def _trim_bytes(text: str, limit: int) -> str:
@@ -649,6 +666,7 @@ class ConversationShare:
         session_ref: Any = _UNSET,
         include_working: Any = _UNSET,
         output_sizer: Callable[[Mapping[str, Any]], int] | None = None,
+        section_sizer: Callable[[Mapping[str, Any]], int] | None = None,
         working_app_unpinned: bool = False,
     ) -> dict[str, Any]:
         wg_ref: str | None = None
@@ -745,7 +763,18 @@ class ConversationShare:
                     "summary": text,
                 }
         pack["truncated"] = True  # sized with the flag present
-        fit_truncated = self._fit(pack, cap, omitted)
+        if self.working_graph is not None:
+            sizer = output_sizer if output_sizer is not None else _size
+            reserve = working_omitted_reserve_bytes(sizer, sample=pack)
+            base_cap = max(0, cap - reserve)
+
+            def _worst_truncated_sizer(candidate: Mapping[str, Any]) -> int:
+                other = {**candidate, "truncated": not bool(candidate.get("truncated"))}
+                return max(sizer(candidate), sizer(other))
+
+            fit_truncated = self._fit(pack, base_cap, omitted, sizer=_worst_truncated_sizer)
+        else:
+            fit_truncated = self._fit(pack, cap, omitted)
         pack["truncated"] = bool(fit_truncated)
         pack["omitted_fields"] = listed_omissions(omitted)
 
@@ -767,7 +796,6 @@ class ConversationShare:
                         raw_nodes = self.working_graph(info.app, wg_ref)
                     except WorkingStoreError as exc:
                         raise ConversationError("store_unavailable") from exc
-                    sizer = output_sizer if output_sizer is not None else _size
                     wg_obj, wg_truncated, wg_had_withheld = self._build_working_graph(
                         pack=pack,
                         session_ref=wg_ref,
@@ -776,6 +804,7 @@ class ConversationShare:
                         fit_truncated=fit_truncated,
                         omitted=omitted,
                         sizer=sizer,
+                        section_sizer=section_sizer,
                     )
                     if wg_obj is None:
                         pack["working_omitted"] = "budget"
@@ -818,6 +847,7 @@ class ConversationShare:
         fit_truncated: bool,
         omitted: set[str],
         sizer: Callable[[Mapping[str, Any]], int],
+        section_sizer: Callable[[Mapping[str, Any]], int] | None = None,
     ) -> tuple[dict[str, Any] | None, bool, bool]:
         """Fit ``working_graph`` strictly inside remaining budget <= min(2048, cap - base).
 
@@ -875,6 +905,8 @@ class ConversationShare:
 
         def fits(wg_candidate: dict[str, Any], had_withheld: bool) -> bool:
             if _size(wg_candidate) > WORKING_GRAPH_MAX_BYTES:
+                return False
+            if section_sizer is not None and section_sizer(wg_candidate) > WORKING_GRAPH_MAX_BYTES:
                 return False
             trial = dict(pack)
             trial["working_graph"] = wg_candidate
@@ -964,13 +996,20 @@ class ConversationShare:
         return found[-MAX_ITEMS:]
 
     @staticmethod
-    def _fit(pack: dict[str, Any], cap: int, omitted: set[str]) -> bool:
+    def _fit(
+        pack: dict[str, Any],
+        cap: int,
+        omitted: set[str],
+        *,
+        sizer: Callable[[Mapping[str, Any]], int] | None = None,
+    ) -> bool:
         """Trim to ``cap`` bytes: recent turns, then files, then the model part.
 
         ``files`` and ``evidence_refs`` stay aligned with what remains. Refs are the
         turn refs still in ``recent_turns`` (``app:session@offset``), never new text.
         """
 
+        measure = _size if sizer is None else sizer
         system = pack["system"]
         truncated = False
 
@@ -978,31 +1017,46 @@ class ConversationShare:
             system["files"] = list(system["files_touched"])
             system["evidence_refs"] = [turn["ref"] for turn in system["recent_turns"]]
 
-        while _size(pack) > cap and system["recent_turns"]:
+        while measure(pack) > cap and system["recent_turns"]:
             system["recent_turns"].pop(0)
             sync()
             omitted.add("recent_turns")
             truncated = True
-        while _size(pack) > cap and system["files_touched"]:
+        while measure(pack) > cap and system["files_touched"]:
             system["files_touched"].pop()
             sync()
             omitted.add("files_touched")
             omitted.add("files")
             truncated = True
-        if _size(pack) > cap and "model_summarized" in pack:
+        if measure(pack) > cap and "model_summarized" in pack:
             del pack["model_summarized"]
             omitted.add("model_summarized")
             truncated = True
         for key in ("decisions", "open_questions"):
-            while _size(pack) > cap and system[key]:
+            while measure(pack) > cap and system[key]:
                 system[key].pop(0)
                 omitted.add(key)
                 truncated = True
-        if _size(pack) > cap:
-            shortened = system["goal"][: max(0, len(system["goal"]) - (_size(pack) - cap))]
-            if shortened != system["goal"]:
-                system["goal"] = shortened
-                omitted.add("goal")
+        if measure(pack) > cap:
+            if sizer is None:
+                shortened = system["goal"][: max(0, len(system["goal"]) - (_size(pack) - cap))]
+                if shortened != system["goal"]:
+                    system["goal"] = shortened
+                    omitted.add("goal")
+            else:
+                goal_text_val = system["goal"]
+                if goal_text_val:
+                    lo, hi = 0, len(goal_text_val)
+                    while lo < hi:
+                        mid = (lo + hi + 1) // 2
+                        system["goal"] = goal_text_val[:mid]
+                        if measure(pack) <= cap:
+                            lo = mid
+                        else:
+                            hi = mid - 1
+                    system["goal"] = goal_text_val[:lo]
+                    if system["goal"] != goal_text_val:
+                        omitted.add("goal")
             truncated = True
         return truncated
 

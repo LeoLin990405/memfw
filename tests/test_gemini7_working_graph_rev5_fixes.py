@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import sqlite3
 import stat
@@ -12,11 +13,19 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+import yaml
+from typer.testing import CliRunner
 
+from memfw.cli import app as cli_app
+from memfw.conversations.share import WORKING_GRAPH_MAX_BYTES, WORKING_OMITTED_RESERVE_BYTES
+from memfw.core.repository import Repository
+from memfw.mcp.server import Gateway
 from memfw.ports.working import WorkingStoreError
 from memfw.working.store import SqliteWorkingGraphStore, working_store_path
+from tests.conversation_fixtures import turn, write_store
 
 NOW = datetime(2026, 12, 3, 12, 0, 0, tzinfo=UTC)
+_CLI_RUNNER = CliRunner(env={"NO_COLOR": "1", "TERM": "dumb", "COLUMNS": "200"})
 
 
 def _make_store(
@@ -29,7 +38,7 @@ def _make_store(
     before_commit_hook: Any = None,
 ) -> tuple[Path, Path, SqliteWorkingGraphStore]:
     home = tmp_path / "home"
-    home.mkdir(exist_ok=True)
+    home.mkdir(parents=True, exist_ok=True)
     vault = tmp_path / "vault"
     vault.mkdir(exist_ok=True)
     path = working_store_path(vault, home=home)
@@ -253,3 +262,579 @@ def test_n3_concurrent_reader_writer_stress_with_dir_lock(tmp_path: Path) -> Non
     final = store.read(app="appx", session_ref="s1")
     assert len(final["nodes"]) == 61
     assert sorted(os.listdir(store.path.parent)) == [store.path.name]
+
+
+# ---------------------------------------------------------------------------
+# Commit 2: N2 (handoff exact serialization cap + section cap) + Ruling 2
+# ---------------------------------------------------------------------------
+
+
+def _setup_handoff_vault(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    turns: list[Any],
+    working_enabled: bool = True,
+) -> tuple[Path, Repository, Path]:
+    home = tmp_path / "home"
+    home.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.delenv("MEMFW_WORKING_GRAPH", raising=False)
+
+    conv_db = tmp_path / "conversations.sqlite3"
+    write_store(conv_db, turns)
+
+    vault = tmp_path / "vault"
+    repo = Repository(vault)
+    repo.init()
+    cfg = repo.read_config()
+    cfg["conversation_store"] = {"path": str(conv_db)}
+    cfg["conversation_share"] = {"enabled": True}
+    if working_enabled:
+        cfg["runtime"] = {"working": {"enabled": True}}
+    repo.config_path.write_text(yaml.safe_dump(cfg, sort_keys=False), encoding="utf-8")
+    return home, repo, conv_db
+
+
+def _mcp_call_raw(gw: Gateway, name: str, args: dict[str, Any]) -> tuple[bool, str]:
+    replies: list[dict[str, Any]] = []
+    gw.respond = replies.append  # type: ignore[method-assign]
+    gw.handle(
+        {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {"name": name, "arguments": args},
+        }
+    )
+    res = replies[0]["result"]
+    return bool(res.get("isError")), res["content"][0]["text"]
+
+
+def _extract_nested_json_object(stdout_text: str, key: str) -> str:
+    """Extract the exact nested JSON object literal for ``key`` from pretty-printed JSON."""
+    marker = f'  "{key}": '
+    start = stdout_text.index(marker) + len(marker)
+    assert stdout_text[start] == "{"
+    depth = 0
+    in_str = False
+    esc = False
+    for idx in range(start, len(stdout_text)):
+        ch = stdout_text[idx]
+        if in_str:
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == '"':
+                in_str = False
+        else:
+            if ch == '"':
+                in_str = True
+            elif ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth == 0:
+                    return stdout_text[start : idx + 1]
+    raise AssertionError(f"Unclosed JSON object for key {key!r}")
+
+
+def _tight_turns(sid: str, pad_len: int) -> list[Any]:
+    """Two-turn fixture whose CLI JSON handoff smoothly crosses 4096 bytes as ``pad_len`` grows."""
+    if pad_len < 0:
+        # Large-goal case: _fit binary-searches goal right up to base_cap = 4096 - reserve.
+        return [
+            turn("appx", sid, 0, "user", "Goal: " + ("a" * 1900), "2026-12-03T10:00:00Z"),
+            turn("appx", sid, 1, "assistant", "Note: " + ("b" * 900), "2026-12-03T10:01:00Z"),
+        ]
+    return [
+        turn("appx", sid, 0, "user", "Goal: " + ("a" * 720), "2026-12-03T10:00:00Z"),
+        turn("appx", sid, 1, "assistant", "Note: " + ("b" * pad_len), "2026-12-03T10:01:00Z"),
+    ]
+
+
+def test_n2_cli_json_tight_sweep_respects_cap_and_system_parity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """N2 + Ruling 2: CLI --format json stays <= 4096 bytes across tight base sizes."""
+    sid = "sess-" + ("1" * 160)
+    home, repo, conv_db = _setup_handoff_vault(
+        tmp_path,
+        monkeypatch,
+        turns=_tight_turns(sid, 60),
+        working_enabled=True,
+    )
+    wg_path = working_store_path(repo.root, home=home)
+    saw_budget = False
+    sweep_lens = (60, 75, 90, 105, 120, 135, 165, -1)
+
+    # Sweep turn lengths across the 4096-byte boundary before touching the working DB.
+    for pad_len in sweep_lens:
+        write_store(conv_db, _tight_turns(sid, pad_len))
+        res_no_ref = _CLI_RUNNER.invoke(
+            cli_app,
+            [
+                "conversations",
+                "handoff",
+                sid,
+                "--root",
+                str(repo.root),
+                "--app",
+                "appx",
+                "--format",
+                "json",
+                "--max-bytes",
+                "4096",
+            ],
+        )
+        assert res_no_ref.exit_code == 0, res_no_ref.output
+        assert len(res_no_ref.stdout.encode("utf-8")) <= 4096
+        assert not wg_path.exists(), "CLI without --session-ref must not create working DB"
+        pack_no_ref = json.loads(res_no_ref.stdout)
+
+        res_mismatch = _CLI_RUNNER.invoke(
+            cli_app,
+            [
+                "conversations",
+                "handoff",
+                sid,
+                "--root",
+                str(repo.root),
+                "--app",
+                "appx",
+                "--session-ref",
+                "other-sess",
+                "--format",
+                "json",
+                "--max-bytes",
+                "4096",
+            ],
+        )
+        assert res_mismatch.exit_code == 0, res_mismatch.output
+        assert len(res_mismatch.stdout.encode("utf-8")) <= 4096
+        pack_mismatch = json.loads(res_mismatch.stdout)
+        assert pack_mismatch["working_omitted"] == "session_mismatch"
+        assert "working_graph" not in pack_mismatch
+        assert pack_mismatch["system"] == pack_no_ref["system"]
+
+    # Now populate working nodes and verify both fit and budget-omitted stay <= 4096.
+    gw = Gateway(repo.root, app="appx")
+    gw.runtime.working_update(
+        app="appx",
+        session_ref=sid,
+        ops=[{"op": "add", "id": "g1", "type": "goal", "text": "Finish synthetic migration"}],
+    )
+    for pad_len in sweep_lens:
+        write_store(conv_db, _tight_turns(sid, pad_len))
+        res_no_ref = _CLI_RUNNER.invoke(
+            cli_app,
+            [
+                "conversations",
+                "handoff",
+                sid,
+                "--root",
+                str(repo.root),
+                "--app",
+                "appx",
+                "--format",
+                "json",
+                "--max-bytes",
+                "4096",
+            ],
+        )
+        res_with_ref = _CLI_RUNNER.invoke(
+            cli_app,
+            [
+                "conversations",
+                "handoff",
+                sid,
+                "--root",
+                str(repo.root),
+                "--app",
+                "appx",
+                "--session-ref",
+                sid,
+                "--format",
+                "json",
+                "--max-bytes",
+                "4096",
+            ],
+        )
+        assert res_no_ref.exit_code == 0 and res_with_ref.exit_code == 0
+        assert len(res_with_ref.stdout.encode("utf-8")) <= 4096
+        pack_no_ref = json.loads(res_no_ref.stdout)
+        pack_with_ref = json.loads(res_with_ref.stdout)
+        assert pack_with_ref["system"] == pack_no_ref["system"]
+        if pack_with_ref.get("working_omitted") == "budget":
+            saw_budget = True
+            assert "working_graph" not in pack_with_ref
+        else:
+            nested = _extract_nested_json_object(res_with_ref.stdout, "working_graph")
+            assert len(nested.encode("utf-8")) <= WORKING_GRAPH_MAX_BYTES
+
+    assert saw_budget, "Expected at least one sweep size to trigger working_omitted=budget"
+
+
+def test_n2_cli_json_200_nodes_caps_total_and_indented_section(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """N2 + Ruling 2: 200 large nodes stay <= 4096 total and <= 2048 indented working_graph."""
+    _home, repo, _db = _setup_handoff_vault(
+        tmp_path,
+        monkeypatch,
+        turns=[
+            turn(
+                "appx",
+                "sess-1",
+                0,
+                "user",
+                "Goal: stress working graph.",
+                "2026-12-03T10:00:00Z",
+            ),
+            turn("appx", "sess-1", 1, "assistant", "Short reply.", "2026-12-03T10:01:00Z"),
+        ],
+        working_enabled=True,
+    )
+    gw = Gateway(repo.root, app="appx")
+    for batch in range(4):
+        ops = [
+            {
+                "op": "add",
+                "id": f"n{batch * 50 + j:03d}",
+                "type": "finding",
+                "text": f"node-{batch * 50 + j:03d}-" + ("a" * 380),
+            }
+            for j in range(50)
+        ]
+        gw.runtime.working_update(app="appx", session_ref="sess-1", ops=ops)
+
+    res_no_ref = _CLI_RUNNER.invoke(
+        cli_app,
+        [
+            "conversations",
+            "handoff",
+            "sess-1",
+            "--root",
+            str(repo.root),
+            "--app",
+            "appx",
+            "--format",
+            "json",
+            "--max-bytes",
+            "4096",
+        ],
+    )
+    res_with_ref = _CLI_RUNNER.invoke(
+        cli_app,
+        [
+            "conversations",
+            "handoff",
+            "sess-1",
+            "--root",
+            str(repo.root),
+            "--app",
+            "appx",
+            "--session-ref",
+            "sess-1",
+            "--format",
+            "json",
+            "--max-bytes",
+            "4096",
+        ],
+    )
+    assert res_no_ref.exit_code == 0, res_no_ref.output
+    assert res_with_ref.exit_code == 0, res_with_ref.output
+    assert len(res_with_ref.stdout.encode("utf-8")) <= 4096
+
+    pack_no_ref = json.loads(res_no_ref.stdout)
+    pack_with_ref = json.loads(res_with_ref.stdout)
+    assert pack_with_ref["system"] == pack_no_ref["system"]
+
+    wg = pack_with_ref["working_graph"]
+    assert wg["truncated"] is True
+    assert len(wg["nodes"]) + len(wg["truncated_ids"]) + wg["omitted_count"] == 200
+
+    nested_literal = _extract_nested_json_object(res_with_ref.stdout, "working_graph")
+    assert len(nested_literal.encode("utf-8")) <= WORKING_GRAPH_MAX_BYTES
+    standalone_indented = json.dumps(wg, ensure_ascii=False, indent=2, sort_keys=False)
+    assert len(standalone_indented.encode("utf-8")) <= WORKING_GRAPH_MAX_BYTES
+
+
+def test_n2_cli_markdown_respects_total_and_section_cap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """N2 + Ruling 2: CLI --format md enforces <= 4096 total and <= 2048 Working graph section."""
+    _home, repo, _db = _setup_handoff_vault(
+        tmp_path,
+        monkeypatch,
+        turns=[
+            turn(
+                "appx",
+                "sess-1",
+                0,
+                "user",
+                "Goal: md working graph cap.",
+                "2026-12-03T10:00:00Z",
+            ),
+            turn("appx", "sess-1", 1, "assistant", "Short reply.", "2026-12-03T10:01:00Z"),
+        ],
+        working_enabled=True,
+    )
+    gw = Gateway(repo.root, app="appx")
+    ops = [
+        {"op": "add", "id": f"m{i:03d}", "type": "finding", "text": f"md-{i:03d}-" + ("b" * 300)}
+        for i in range(40)
+    ]
+    gw.runtime.working_update(app="appx", session_ref="sess-1", ops=ops)
+
+    res = _CLI_RUNNER.invoke(
+        cli_app,
+        [
+            "conversations",
+            "handoff",
+            "sess-1",
+            "--root",
+            str(repo.root),
+            "--app",
+            "appx",
+            "--session-ref",
+            "sess-1",
+            "--format",
+            "md",
+            "--max-bytes",
+            "4096",
+        ],
+    )
+    assert res.exit_code == 0, res.output
+    assert len(res.stdout.encode("utf-8")) <= 4096
+    assert "## Working graph\n" in res.stdout
+    start = res.stdout.index("## Working graph\n")
+    tail = res.stdout[start:]
+    if "_(truncated to the size cap)_" in tail:
+        tail = tail[: tail.index("_(truncated to the size cap)_")]
+    assert len(tail.encode("utf-8")) <= WORKING_GRAPH_MAX_BYTES
+
+
+def test_n2_all_three_surfaces_tight_budget_and_system_parity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """N2 + Ruling 2: standard MCP, fleet MCP, and CLI all stay <= 4096 with identical system."""
+    long_sid = "sess-" + ("1" * 100)
+    _home, repo, conv_db = _setup_handoff_vault(
+        tmp_path,
+        monkeypatch,
+        turns=[
+            turn("appx", long_sid, 0, "user", "Goal: " + ("a" * 720), "2026-12-03T10:00:00Z"),
+            turn("appx", long_sid, 1, "assistant", "Note: " + ("b" * 740), "2026-12-03T10:01:00Z"),
+        ],
+        working_enabled=True,
+    )
+    gw = Gateway(repo.root, app="appx")
+    gw.runtime.working_update(
+        app="appx",
+        session_ref=long_sid,
+        ops=[{"op": "add", "id": "g1", "type": "goal", "text": "Large goal " + ("q" * 200)}],
+    )
+
+    # 1. Standard MCP (conversations_handoff)
+    err0, raw_no_ref = _mcp_call_raw(
+        gw, "conversations_handoff", {"session_id": long_sid, "max_bytes": 4096}
+    )
+    err1, raw_budget = _mcp_call_raw(
+        gw,
+        "conversations_handoff",
+        {"session_id": long_sid, "session_ref": long_sid, "max_bytes": 4096},
+    )
+    err2, raw_mismatch = _mcp_call_raw(
+        gw,
+        "conversations_handoff",
+        {"session_id": long_sid, "session_ref": "other-sess", "max_bytes": 4096},
+    )
+    assert not err0 and not err1 and not err2
+    assert len(raw_no_ref.encode("utf-8")) <= 4096
+    assert len(raw_budget.encode("utf-8")) <= 4096
+    assert len(raw_mismatch.encode("utf-8")) <= 4096
+    p0, p1, p2 = json.loads(raw_no_ref), json.loads(raw_budget), json.loads(raw_mismatch)
+    assert p1["working_omitted"] == "budget" and "working_graph" not in p1
+    assert p2["working_omitted"] == "session_mismatch" and "working_graph" not in p2
+    assert p1["system"] == p0["system"] == p2["system"]
+
+    # 2. Fleet compat MCP (conversation_handoff with as_app + for_app)
+    fleet_gw = Gateway(repo.root, app="appx", fleet_compat=True)
+    # Fleet adds as_app/for_app overhead (~35 bytes); trim slightly so pack fits without dropping
+    # turns while still leaving less than the minimal working_graph shell.
+    write_store(
+        conv_db,
+        [
+            turn("appx", long_sid, 0, "user", "Goal: " + ("a" * 720), "2026-12-03T10:00:00Z"),
+            turn("appx", long_sid, 1, "assistant", "Note: " + ("b" * 700), "2026-12-03T10:01:00Z"),
+        ],
+    )
+    ferr0, fraw_no_ref = _mcp_call_raw(
+        fleet_gw,
+        "conversation_handoff",
+        {"session_id": long_sid, "for_app": "appx", "max_bytes": 4096},
+    )
+    ferr1, fraw_budget = _mcp_call_raw(
+        fleet_gw,
+        "conversation_handoff",
+        {"session_id": long_sid, "for_app": "appx", "session_ref": long_sid, "max_bytes": 4096},
+    )
+    ferr2, fraw_mismatch = _mcp_call_raw(
+        fleet_gw,
+        "conversation_handoff",
+        {
+            "session_id": long_sid,
+            "for_app": "appx",
+            "session_ref": "other-sess",
+            "max_bytes": 4096,
+        },
+    )
+    assert not ferr0 and not ferr1 and not ferr2
+    assert len(fraw_no_ref.encode("utf-8")) <= 4096
+    assert len(fraw_budget.encode("utf-8")) <= 4096
+    assert len(fraw_mismatch.encode("utf-8")) <= 4096
+    fp0, fp1, fp2 = json.loads(fraw_no_ref), json.loads(fraw_budget), json.loads(fraw_mismatch)
+    assert fp0["as_app"] == "appx" and fp0["for_app"] == "appx"
+    assert fp1["working_omitted"] == "budget" and "working_graph" not in fp1
+    assert fp2["working_omitted"] == "session_mismatch" and "working_graph" not in fp2
+    assert fp1["system"] == fp0["system"] == fp2["system"]
+
+    # 3. CLI --format json (tight for indented JSON too)
+    cli_sid = "sess-" + ("2" * 160)
+    gw.runtime.working_update(
+        app="appx",
+        session_ref=cli_sid,
+        ops=[{"op": "add", "id": "g1", "type": "goal", "text": "Large goal " + ("q" * 200)}],
+    )
+    write_store(
+        conv_db,
+        [
+            turn("appx", cli_sid, 0, "user", "Goal: " + ("a" * 720), "2026-12-03T10:00:00Z"),
+            turn("appx", cli_sid, 1, "assistant", "Note: " + ("b" * 105), "2026-12-03T10:01:00Z"),
+        ],
+    )
+    c0 = _CLI_RUNNER.invoke(
+        cli_app,
+        [
+            "conversations",
+            "handoff",
+            cli_sid,
+            "--root",
+            str(repo.root),
+            "--app",
+            "appx",
+            "--format",
+            "json",
+            "--max-bytes",
+            "4096",
+        ],
+    )
+    c1 = _CLI_RUNNER.invoke(
+        cli_app,
+        [
+            "conversations",
+            "handoff",
+            cli_sid,
+            "--root",
+            str(repo.root),
+            "--app",
+            "appx",
+            "--session-ref",
+            cli_sid,
+            "--format",
+            "json",
+            "--max-bytes",
+            "4096",
+        ],
+    )
+    c2 = _CLI_RUNNER.invoke(
+        cli_app,
+        [
+            "conversations",
+            "handoff",
+            cli_sid,
+            "--root",
+            str(repo.root),
+            "--app",
+            "appx",
+            "--session-ref",
+            "other-sess",
+            "--format",
+            "json",
+            "--max-bytes",
+            "4096",
+        ],
+    )
+    assert c0.exit_code == 0 and c1.exit_code == 0 and c2.exit_code == 0
+    assert len(c0.stdout.encode("utf-8")) <= 4096
+    assert len(c1.stdout.encode("utf-8")) <= 4096
+    assert len(c2.stdout.encode("utf-8")) <= 4096
+    cp0, cp1, cp2 = json.loads(c0.stdout), json.loads(c1.stdout), json.loads(c2.stdout)
+    assert cp1["working_omitted"] == "budget" and "working_graph" not in cp1
+    assert cp2["working_omitted"] == "session_mismatch" and "working_graph" not in cp2
+    assert cp1["system"] == cp0["system"] == cp2["system"]
+
+
+def test_ruling2_disabled_mode_deducts_zero_reserve(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Ruling 2: when working_graph is disabled, 0 reserve is deducted (zero golden drift)."""
+    long_sid = "sess-" + ("1" * 100)
+    _home_off, repo_off, conv_db = _setup_handoff_vault(
+        tmp_path / "off",
+        monkeypatch,
+        turns=[
+            turn("appx", long_sid, 0, "user", "Goal: " + ("a" * 720), "2026-12-03T10:00:00Z"),
+            turn("appx", long_sid, 1, "assistant", "Note: " + ("b" * 750), "2026-12-03T10:01:00Z"),
+        ],
+        working_enabled=False,
+    )
+    vault_on = tmp_path / "on" / "vault"
+    repo_on = Repository(vault_on)
+    repo_on.init()
+    cfg_on = repo_on.read_config()
+    cfg_on["conversation_store"] = {"path": str(conv_db)}
+    cfg_on["conversation_share"] = {"enabled": True}
+    cfg_on["runtime"] = {"working": {"enabled": True}}
+    repo_on.config_path.write_text(yaml.safe_dump(cfg_on, sort_keys=False), encoding="utf-8")
+
+    gw_off = Gateway(repo_off.root, app="appx")
+    gw_on = Gateway(repo_on.root, app="appx")
+
+    # Find a pad length right in the 39-byte reserve window: disabled keeps truncated=False,
+    # while enabled reserves WORKING_OMITTED_RESERVE_BYTES and trims (truncated=True).
+    assert WORKING_OMITTED_RESERVE_BYTES > 0
+    found_reserve_window = False
+    for pad_len in range(735, 800, 2):
+        write_store(
+            conv_db,
+            [
+                turn("appx", long_sid, 0, "user", "Goal: " + ("a" * 720), "2026-12-03T10:00:00Z"),
+                turn(
+                    "appx",
+                    long_sid,
+                    1,
+                    "assistant",
+                    "Note: " + ("b" * pad_len),
+                    "2026-12-03T10:01:00Z",
+                ),
+            ],
+        )
+        err_off, raw_off = _mcp_call_raw(
+            gw_off, "conversations_handoff", {"session_id": long_sid, "max_bytes": 4096}
+        )
+        err_on, raw_on = _mcp_call_raw(
+            gw_on, "conversations_handoff", {"session_id": long_sid, "max_bytes": 4096}
+        )
+        assert not err_off and not err_on
+        assert len(raw_off.encode("utf-8")) <= 4096
+        assert len(raw_on.encode("utf-8")) <= 4096
+        p_off = json.loads(raw_off)
+        p_on = json.loads(raw_on)
+        if not p_off["truncated"] and p_on["truncated"]:
+            found_reserve_window = True
+            break
+    assert found_reserve_window, "Expected reserve window where disabled does not truncate"
+

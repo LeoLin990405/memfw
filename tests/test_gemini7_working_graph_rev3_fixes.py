@@ -816,7 +816,7 @@ def test_ruling3_zero_remaining_budget_omits_working_graph_with_budget_reason(
     long_sid = "sess-" + ("1" * 100)
     big_turns = [
         turn("appx", long_sid, 0, "user", "Goal: " + ("a" * 720), "2026-12-02T10:00:00Z"),
-        turn("appx", long_sid, 1, "assistant", "Note: " + ("b" * 750), "2026-12-02T10:01:00Z"),
+        turn("appx", long_sid, 1, "assistant", "Note: " + ("b" * 740), "2026-12-02T10:01:00Z"),
     ]
     _home, repo, _db = _setup_handoff_env(tmp_path, monkeypatch, turns=big_turns)
     gw = Gateway(repo.root, app="appx")
