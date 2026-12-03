@@ -230,6 +230,7 @@ def test_d9_metering_stores_no_text_and_respects_off_and_v1(tmp_path: Path) -> N
     repo = _make_vault(tmp_path, extended=True, recall=True, metering=True, usage_enabled=True)
     repo.add(f"Title {marker}", f"Body with {marker} content", memory_id="m-mark", privacy="shared")
     rt = build_runtime(repo.root, record_access=False)
+    rt.ensure_index()
     rt.usage_clock = lambda: NOW
 
     # v=1 must not create or write usage store.

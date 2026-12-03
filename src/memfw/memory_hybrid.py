@@ -17,6 +17,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from .core.errors import SearchIndexUnavailableError
 from .core.models import EventKind, MemoryDocument, Tier
 from .core.repository import Repository
 from .entities import EntityIndex, load_dictionary
@@ -129,11 +130,13 @@ class MemoryHybridRetriever:
         autowarm: bool = True,
         admit: Callable[[MemoryDocument], bool] | None = None,
         embedding_allow_remote: bool = False,
+        read_only: bool = False,
     ) -> None:
         self.repository = repository
         self.embedder = embedder
-        self.record_access = record_access
-        self.autowarm = autowarm
+        self.read_only = read_only
+        self.record_access = False if read_only else record_access
+        self.autowarm = False if read_only else autowarm
         self.admit = admit
         #: The locality gate is on (see the class docstring).
         self.embedding_gated = (
@@ -310,6 +313,8 @@ class MemoryHybridRetriever:
 
     def _ensure_index(self) -> None:
         if not self.notes_index.db_path.exists():
+            if self.read_only:
+                raise SearchIndexUnavailableError("hybrid index missing in read-only mode")
             self.rebuild()
             return
         if self.notes_index.catalog_embedder_enabled:
@@ -319,6 +324,8 @@ class MemoryHybridRetriever:
             return
         if not self.manifest_path.exists():
             if self.embedding_gated:
+                if self.read_only:
+                    raise SearchIndexUnavailableError("hybrid manifest missing in read-only mode")
                 # An index from before the gate (or without a manifest) may
                 # hold vectors of private memories: rebuild, which drops them.
                 self.rebuild()
@@ -328,14 +335,22 @@ class MemoryHybridRetriever:
             verify_manifest(self.notes_index, manifest)
             current_fingerprint = self.notes_index.current_embedder_fingerprint()
             if manifest.embedding_fingerprint != current_fingerprint:
+                if self.read_only:
+                    raise SearchIndexUnavailableError("hybrid index stale in read-only mode")
                 self.rebuild()
             elif manifest.labels.get(EMBEDDING_GATE_LABEL) != self._manifest_labels().get(
                 EMBEDDING_GATE_LABEL
             ):
+                if self.read_only:
+                    raise SearchIndexUnavailableError("hybrid gate changed in read-only mode")
                 # The gate turned on (drop vectors of private memories) or off
                 # (the opt-in: embed what was withheld).
                 self.rebuild()
-        except IndexCompatibilityError:
+        except IndexCompatibilityError as exc:
+            if self.read_only:
+                raise SearchIndexUnavailableError(
+                    "hybrid index incompatible in read-only mode"
+                ) from exc
             self.rebuild()
 
     def notes_index_manifest(self) -> IndexManifest:
@@ -420,15 +435,22 @@ class MemoryHybridRetriever:
         """
 
         path = self.notes_index.db_path
-        if not path.is_file():
+        if path.is_symlink() or not path.is_file():
             return "", ""
         try:
-            with closing(sqlite3.connect(path)) as connection:
+            conn_ctx = (
+                closing(sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True))
+                if self.read_only
+                else closing(sqlite3.connect(path))
+            )
+            with conn_ctx as connection:
+                if self.read_only:
+                    connection.execute("PRAGMA query_only = ON")
                 row = connection.execute(
                     "SELECT content_hash, frontmatter FROM notes WHERE path = ?",
                     (f"{memory_id}.md",),
                 ).fetchone()
-        except sqlite3.Error:
+        except (OSError, sqlite3.Error):
             return "", ""
         if row is None:
             return "", ""
@@ -463,13 +485,20 @@ class MemoryHybridRetriever:
 
     def _notes_count(self) -> int:
         path = self.notes_index.db_path
-        if not path.is_file():
+        if path.is_symlink() or not path.is_file():
             return 0
         try:
-            with closing(sqlite3.connect(path)) as connection:
+            conn_ctx = (
+                closing(sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True))
+                if self.read_only
+                else closing(sqlite3.connect(path))
+            )
+            with conn_ctx as connection:
+                if self.read_only:
+                    connection.execute("PRAGMA query_only = ON")
                 row = connection.execute("SELECT COUNT(*) FROM notes").fetchone()
             return int(row[0] or 0) if row is not None else 0
-        except sqlite3.Error:
+        except (OSError, sqlite3.Error):
             return 0
 
     def _memories_count(self) -> int:
@@ -661,7 +690,8 @@ class MemoryHybridRetriever:
     ) -> dict[str, Any]:
         if not query.strip():
             raise ValueError("query required")
-        self.repository.init()
+        if not self.read_only:
+            self.repository.init()
         if mode not in {"fts", "hybrid", "vector"}:
             raise ValueError("mode must be fts, hybrid or vector")
         started = time.perf_counter()
@@ -795,9 +825,11 @@ class MemoryHybridRetriever:
                     # Private memories were not sent to the off-host embedder.
                     errors.append(SEMANTIC_PARTIAL)
         if self.entity_enabled:
-            if not self.entity_index.path.exists():
+            if not self.read_only and not self.entity_index.path.exists():
                 self.entity_index.rebuild(self.repository)
-            entity_ids = self.entity_index.search(query, limit=self.candidates)
+            entity_ids = self.entity_index.search(
+                query, limit=self.candidates, read_only=self.read_only
+            )
             if entity_ids:
                 scores: dict[str, float] = {
                     item["id"]: 1.0 / (self.rrf_k + position)

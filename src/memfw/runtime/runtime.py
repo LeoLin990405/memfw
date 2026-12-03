@@ -602,6 +602,7 @@ class Runtime:
         include_change_events: bool = False,
         intent: str | None = None,
         search_scope: str | None = None,
+        read_only: bool = False,
     ) -> dict[str, Any]:
         """``memory_search``: check the arguments, open the vault, run ``mode``.
 
@@ -666,6 +667,7 @@ class Runtime:
             include_change_events=include_change_events,
             intent=intent,
             search_scope=search_scope,
+            read_only=read_only,
         )
         accounting = count_vault_searchable(self._visible_vault_documents(repository))
         health_kwargs: dict[str, Any] = {}
@@ -725,6 +727,7 @@ class Runtime:
         as_of: str | None = None,
         include_change_events: bool = False,
         app: str | None = None,
+        read_only: bool = False,
     ) -> dict[str, Any]:
         """Two-stage recall entry point with strict searchable-scope and intent handling."""
 
@@ -741,6 +744,7 @@ class Runtime:
             intent=intent,
             search_scope=validated_scope,
             app=app,
+            read_only=read_only,
         )
         if intent is not None and intent != PROGRESS_INTENT:
             payload["events"] = []
@@ -926,6 +930,7 @@ class Runtime:
         observe: Callable[[str], Any],
         change_event_mode: str = "exclude",
         term_fallback: str | None = None,
+        read_only: bool = False,
     ) -> tuple[list[Any], dict[str, Any]]:
         """The ``two_stage`` providers and their configs for one call.
 
@@ -978,6 +983,8 @@ class Runtime:
             elif change_event_mode == "include":
                 if _supports_kwarg(HybridProvider, "include_change_events"):
                     hybrid_kwargs["include_change_events"] = True
+            if read_only and _supports_kwarg(HybridProvider, "read_only"):
+                hybrid_kwargs["read_only"] = True
             providers.append(
                 HybridProvider(
                     root,
@@ -1150,6 +1157,7 @@ class Runtime:
         as_of: datetime | None,
         scope: str,
         change_event_mode: str = "exclude",
+        read_only: bool = False,
     ) -> RecallOutcome:
         """Run the ``two_stage`` providers through the coordinator.
 
@@ -1221,6 +1229,8 @@ class Runtime:
             provider_kwargs["change_event_mode"] = change_event_mode
         if _supports_kwarg(self._two_stage_providers, "term_fallback"):
             provider_kwargs["term_fallback"] = resolved_term_fallback
+        if read_only and _supports_kwarg(self._two_stage_providers, "read_only"):
+            provider_kwargs["read_only"] = True
         providers, configs = self._two_stage_providers(
             root,
             source=source,
@@ -1352,7 +1362,7 @@ class Runtime:
             lifecycle=lifecycle,
         )
         errors: tuple[str, ...] = ()
-        if self.record_access():
+        if not read_only and self.record_access():
             # The rows are cleared later (``_cleared_rows``); a hit the
             # clearance withholds must not feed access or tier signals either.
             keep = self._access_keep(change_event_mode)

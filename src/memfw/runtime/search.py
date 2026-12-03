@@ -19,7 +19,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from memfw.core.errors import MemfwError
+from memfw.core.errors import MemfwError, SearchIndexUnavailableError
 from memfw.core.models import MemoryDocument
 from memfw.core.repository import Repository
 from memfw.index import readonly
@@ -33,6 +33,8 @@ from memfw.searchable import (
     is_change_event,
     validate_searchable_scope,
 )
+
+from .index import is_search_index_fresh
 
 if TYPE_CHECKING:
     from .runtime import Runtime
@@ -1319,6 +1321,7 @@ def memory_search(
     include_change_events: bool = False,
     intent: str | None = None,
     search_scope: str | None = None,
+    read_only: bool = False,
 ) -> dict[str, Any]:
     """One ``memory_search`` call on the caller's open vault.
 
@@ -1347,6 +1350,7 @@ def memory_search(
             policy=policy,
             client_message=client_message,
             change_event_mode=change_event_mode,
+            read_only=read_only,
         )
         if _is_fatal_embedder_mismatch(two_stage_payload):
             _attach_scope_rows(two_stage_payload, doc_scope, None)
@@ -1369,6 +1373,7 @@ def memory_search(
                 policy=policy,
                 client_message=client_message,
                 change_event_mode="only",
+                read_only=read_only,
             )
             if _is_fatal_embedder_mismatch(events_payload):
                 two_stage_payload["results"] = []
@@ -1553,6 +1558,7 @@ def _search_two_stage(
     policy: str,
     client_message: ClientMessage,
     change_event_mode: str = "exclude",
+    read_only: bool = False,
 ) -> dict[str, Any]:
     """``mode=two_stage``: recall through the coordinator, then build rows.
 
@@ -1582,10 +1588,16 @@ def _search_two_stage(
         datetime.fromisoformat(readonly.normalise_as_of(as_of)) if as_of is not None else None
     )
     # Before the coordinator starts its deadline: a rebuild may take a while.
-    runtime.ensure_index(repository)
+    if read_only:
+        if not is_search_index_fresh(repository):
+            raise SearchIndexUnavailableError("search index missing or stale")
+    else:
+        runtime.ensure_index(repository)
     recall_kwargs: dict[str, Any] = {}
     if _supports_kwarg(runtime.recall, "change_event_mode"):
         recall_kwargs["change_event_mode"] = change_event_mode
+    if read_only and _supports_kwarg(runtime.recall, "read_only"):
+        recall_kwargs["read_only"] = True
     outcome = runtime.recall(
         repository,
         query,

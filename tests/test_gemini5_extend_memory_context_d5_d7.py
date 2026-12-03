@@ -295,6 +295,7 @@ def test_d6_recall_slot_returns_verbatim_prefix_cards_and_attrs(tmp_path: Path) 
         clearance=frozenset({"public", "shared"}),
         record_access=False,
     )
+    rt.ensure_index()
     payload = rt.memory_context(v=2, phase="query", query="synthetic-orchid", now=NOW)
     assert payload["phase"] == "query"
     assert [s["name"] for s in payload["slots"]] == ["recall"]

@@ -993,6 +993,7 @@ class HybridProvider:
         embedding_allow_remote: bool = False,
         change_event_mode: str = "exclude",
         include_change_events: bool = False,
+        read_only: bool = False,
     ) -> None:
         if mode not in {"hybrid", "vector"}:
             raise ValueError("mode must be hybrid or vector")
@@ -1010,6 +1011,7 @@ class HybridProvider:
         self.change_event_mode = _normalise_change_event_mode(
             change_event_mode, include_change_events=include_change_events
         )
+        self.read_only = read_only
         self.projection_version = ""
 
     @property
@@ -1032,6 +1034,7 @@ class HybridProvider:
             observe=self.observe,
             embedding_allow_remote=self.embedding_allow_remote,
             change_event_mode=validated,
+            read_only=self.read_only,
         )
         updated.projection_version = self.projection_version
         return updated
@@ -1072,6 +1075,7 @@ class HybridProvider:
             # it returns, after the filter.
             autowarm=False,
             embedding_allow_remote=self.embedding_allow_remote,
+            read_only=self.read_only,
         )
         result = retriever.search(
             query,
