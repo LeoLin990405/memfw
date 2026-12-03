@@ -146,3 +146,39 @@ decay_lookup(candidate) -> tuple[float | None, float | None]   # (half_life, sco
 3. 步骤：校验在 `read_config`；执行在 `tiers run` 和 `forget_policy: decay` 的 `make_policy`；预演是新的只读命令。状态只在 YAML。
 4. 失败：坏表让读配置失败；配错先 dry-run / plan。`.pending.json` 拒绝而不是恢复。
 5. 测试：单测加关闭态 stdout 比对，加上最后一次全量。验收套件和评测没跑。
+
+## 7. 第 2 轮（rev75，规划方裁决）
+
+本轮只记录规划方对 I-1～I-4 与裁决 1～5 的约束。下列错误句是绑定文案。
+
+### I-1
+
+参数行在排序前拒绝非字符串键。消息是 `tier_decay.by_type.<key> key must be a string`（`by_epistemic` 同形：`tier_decay.by_epistemic.<key> key must be a string`）。不回显键。顶层和桶键的旧检查不变。
+
+### I-2 / 裁决 3
+
+先做整数范围判断，再 `math.isfinite`。超出 float 范围的整数（正或负，例如 `10**309`）走该字段原有的那一句（`positive finite` / `non-negative finite` / `between 0 and 1`），不保留大整数，不抛 `OverflowError`，不回显数字。float 范围内的整数（例如 `10**308`）仍按有限数接受。
+
+### I-3
+
+只改 `tiers plan` 这个命令边界。其它命令的 `_repo` / `read_config` 文案保持 v0.8.0。
+
+- 不是 vault 的 `--root`：退出码仍是 2，stdout 空，stderr 不带该绝对路径。文案改为不带路径的 `Not a memfw vault; run memfw init first`（stderr 里反引号包住命令名）。pending 的原句没有路径，保持不动。
+- `vault.yaml` 解析失败：退出码仍是 1，未捕获 `IntegrityError`，最后一行前缀 `IntegrityError:`，消息是 `Invalid vault configuration`，不拼接解析器原文，`from None`，不回显配置值。字段级 `IntegrityError`（例如 `idle_days` 非法）仍是退出码 1，带字段路径，不包成 `BadParameter`。
+- 不要为了脱敏把字段错误的退出码改成 2。
+
+### I-4 / 裁决 5
+
+baseline、当前表、`by_bucket` 来自同一次读取的同一份 docs 和 access events。采集用事件日志的 size 与 `mtime_ns`（以及 pending 是否存在）做前后指纹；不一致就有限次重读；仍不一致就抛不带路径的 `IntegrityError`，消息是 `tier plan snapshot changed while reading`。预演零写入，不加锁。
+
+### 裁决 1
+
+评测「全局档不受影响」只在无 `hot_budget_pressure` 时要求与基线完全相同。有压力时降冷顺序允许变化，另记「压力下差异」（id 差集），只记录，不设门槛。`hot_budget_pressure` 仍不读表。
+
+### 裁决 2
+
+关闭态金样只比较已有命令在相同输入配置下的 stdout、stderr、退出码和 vault 字节。`memfw tiers --help` 多出 `plan` 一行是允许差异。用户新写进 `vault.yaml` 的 `tier_decay` 字节不在金样比较范围内。无键和 `enabled: false` 的已有执行路径仍要逐字节一致。
+
+### 裁决 4
+
+重复 YAML 键沿用 PyYAML `safe_load` 的后者覆盖，不单独拒绝。这与普通配置相同。`tier_decay.by_type.demo` 里两个 `idle_days` 时 `read_config` 只看到后一个。
