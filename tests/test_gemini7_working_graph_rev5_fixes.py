@@ -178,10 +178,10 @@ def test_n1_newly_initialized_store_has_0600_mode(tmp_path: Path) -> None:
         ("update", 2),
     ],
 )
-def test_n3_wal_flip_in_before_connect_hook_rejected_with_zero_sidecars(
+def test_n3_wal_flip_in_before_connect_hook_leaves_zero_sidecars(
     tmp_path: Path, op_kind: str, flip_on_call: int
 ) -> None:
-    """N3: flipping DB to WAL inside before_connect_hook fails cleanly with zero -wal/-shm."""
+    """N3/D14: WAL mode changes during preflight allow reads and prevent writes."""
     home, vault, seed = _make_store(tmp_path)
     seed.update(
         app="appx",
@@ -206,12 +206,12 @@ def test_n3_wal_flip_in_before_connect_hook_rejected_with_zero_sidecars(
         before_connect_hook=hook,
     )
 
-    with pytest.raises(WorkingStoreError, match="store_unavailable"):
-        if op_kind == "read":
-            store.read(app="appx", session_ref="s1")
-        elif op_kind == "read_for_context":
-            store.read_for_context(app="appx", session_ref="s1")
-        else:
+    if op_kind == "read":
+        assert [n["id"] for n in store.read(app="appx", session_ref="s1")["nodes"]] == ["g1"]
+    elif op_kind == "read_for_context":
+        assert [n["id"] for n in store.read_for_context(app="appx", session_ref="s1")] == ["g1"]
+    else:
+        with pytest.raises(WorkingStoreError, match="store_unavailable"):
             store.update(
                 app="appx",
                 session_ref="s1",
@@ -873,22 +873,24 @@ def test_ruling2_disabled_mode_deducts_zero_reserve(
 def test_n4_cold_start_publication_race_second_writer_waits_and_succeeds(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """N4: second normal writer arriving between os.link and os.unlink waits and succeeds."""
+    """N4/F4: second writer arriving during first publication waits and succeeds."""
+    from memfw.working import store as store_module
+
     _home, _vault, store = _make_store(tmp_path)
-    real_link = os.link
+    publish = store_module._publish_new_store
     entered = threading.Event()
     release = threading.Event()
     intercepted = False
 
-    def pausing_link(src: Any, dst: Any, *args: Any, **kwargs: Any) -> None:
+    def pausing_publish(dir_fd: int, temp_name: str, filename: str) -> None:
         nonlocal intercepted
-        real_link(src, dst, *args, **kwargs)
-        if not intercepted and str(dst) in {str(store.path), store.path.name}:
+        publish(dir_fd, temp_name, filename)
+        if not intercepted and filename == store.path.name:
             intercepted = True
             entered.set()
             assert release.wait(timeout=5.0), "Timed out waiting to release first writer"
 
-    monkeypatch.setattr(os, "link", pausing_link)
+    monkeypatch.setattr(store_module, "_publish_new_store", pausing_publish)
 
     results: dict[str, Any] = {}
     errors: dict[str, BaseException] = {}
@@ -905,11 +907,11 @@ def test_n4_cold_start_publication_race_second_writer_waits_and_succeeds(
 
     t1 = threading.Thread(target=run_writer, args=("w1", "n1"))
     t1.start()
-    assert entered.wait(timeout=5.0), "Writer 1 did not reach cold-start link"
+    assert entered.wait(timeout=5.0), "Writer 1 did not reach cold-start publication"
 
     t2 = threading.Thread(target=run_writer, args=("w2", "n2"))
     t2.start()
-    # Give writer 2 time to hit the dir lock while DB still has st_nlink == 2.
+    # Give writer 2 time to reach the directory lock held by the first publisher.
     time.sleep(0.15)
     assert t2.is_alive(), f"Writer 2 should block until publish finishes; errors={errors}"
 
@@ -1888,8 +1890,8 @@ def test_n7_o1_memory_on_multimegabyte_db_and_concurrent_reads(tmp_path: Path) -
     assert peak_conc < 2_000_000 < db_size
 
 
-def test_n7_cleanly_checkpointed_wal_rejected_without_sidecars(tmp_path: Path) -> None:
-    """N7: cleanly checkpointed WAL (2, 2) DB with no sidecars is rejected with zero sidecars."""
+def test_n7_cleanly_checkpointed_wal_read_without_sidecars(tmp_path: Path) -> None:
+    """N7/D14: checkpointed WAL reads leave no sidecars, while writes are rejected."""
     _home, _vault, store = _make_store(tmp_path)
     store.update(
         app="appx",
@@ -1898,17 +1900,14 @@ def test_n7_cleanly_checkpointed_wal_rejected_without_sidecars(tmp_path: Path) -
     )
     wal_bytes = _flip_db_to_wal(store.path)
 
-    for call in (
-        lambda: store.read(app="appx", session_ref="s1"),
-        lambda: store.read_for_context(app="appx", session_ref="s1"),
-        lambda: store.update(
+    assert [n["id"] for n in store.read(app="appx", session_ref="s1")["nodes"]] == ["g1"]
+    assert [n["id"] for n in store.read_for_context(app="appx", session_ref="s1")] == ["g1"]
+    with pytest.raises(WorkingStoreError, match="store_unavailable"):
+        store.update(
             app="appx",
             session_ref="s1",
             ops=[{"op": "add", "id": "g2", "type": "finding", "text": "nope"}],
-        ),
-    ):
-        with pytest.raises(WorkingStoreError, match="store_unavailable"):
-            call()
+        )
 
     assert sorted(os.listdir(store.path.parent)) == [store.path.name]
     assert store.path.read_bytes() == wal_bytes

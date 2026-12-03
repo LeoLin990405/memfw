@@ -7,6 +7,7 @@ import sqlite3
 import subprocess
 import sys
 import threading
+from concurrent.futures import ThreadPoolExecutor, TimeoutError
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -80,7 +81,7 @@ def _probe_other_process_write_lock(db_path: Path) -> str:
 def test_c1_concurrent_read_preserves_committing_tx_lock_across_processes(
     tmp_path: Path,
 ) -> None:
-    """C1: in-process read/read_for_context while update holds BEGIN IMMEDIATE keeps lock."""
+    """C1/F3: reads wait for local mutation and keep its cross-process SQLite lock intact."""
     home, vault, seed = _make_store(tmp_path)
     seed.update(
         app="appx",
@@ -126,18 +127,18 @@ def test_c1_concurrent_read_preserves_committing_tx_lock_across_processes(
 
     t = threading.Thread(target=run_writer)
     t.start()
+    readers = ThreadPoolExecutor(max_workers=2)
     try:
         assert entered_commit.wait(timeout=5.0)
         # Before concurrent read: another process cannot acquire write lock.
         assert _probe_other_process_write_lock(seed.path) == "LOCKED"
 
-        # Run BOTH read() and read_for_context() to completion in the same process.
-        read_res = reader.read(app="appx", session_ref="s1")
-        assert [n["id"] for n in read_res["nodes"]] == ["g0"]
-        ctx_res = reader.read_for_context(app="appx", session_ref="s1")
-        assert [n["id"] for n in ctx_res] == ["g0"]
+        direct_read = readers.submit(reader.read, app="appx", session_ref="s1")
+        context_read = readers.submit(reader.read_for_context, app="appx", session_ref="s1")
+        for read in (direct_read, context_read):
+            with pytest.raises(TimeoutError):
+                read.result(timeout=0.15)
 
-        # After concurrent reads finish: write lock MUST still be held!
         assert _probe_other_process_write_lock(seed.path) == "LOCKED"
 
         # Start a competing real SqliteWorkingGraphStore.update() in a second process.
@@ -158,7 +159,7 @@ def test_c1_concurrent_read_preserves_committing_tx_lock_across_processes(
             text=True,
         )
         try:
-            # Give competitor time to hit SQLite busy wait while tx1 is still paused.
+            # The competing writer also waits until the local transaction ends.
             try:
                 comp.wait(timeout=0.3)
                 raise AssertionError(
@@ -178,7 +179,10 @@ def test_c1_concurrent_read_preserves_committing_tx_lock_across_processes(
     finally:
         release_commit.set()
         t.join(timeout=10.0)
+        readers.shutdown()
 
+    for nodes in (direct_read.result()["nodes"], context_read.result()):
+        assert [n["id"] for n in nodes] in (["g0", "g1"], ["g0", "g1", "g2"])
     assert not writer_err
     assert writer_result["results"] == [{"index": 0, "ok": True}]
 
@@ -211,10 +215,10 @@ def test_c1_read_preserves_external_sqlite_connection_lock(tmp_path: Path) -> No
         ext.close()
 
 
-def test_i4_wal_mode_db_rejected_without_creating_sidecars(
+def test_i4_wal_mode_db_read_without_creating_sidecars(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """I4: WAL-mode working DB is rejected across read, context working slot, and closing."""
+    """I4/D14: WAL-mode read, working slot and closing leave disk unchanged."""
     home = tmp_path / "home"
     home.mkdir()
     vault = tmp_path / "vault"
@@ -249,18 +253,11 @@ def test_i4_wal_mode_db_rejected_without_creating_sidecars(
     bytes_before = store_path.read_bytes()
     assert bytes_before[18] == 2 and bytes_before[19] == 2
 
-    # 1. Direct store.read and store.read_for_context reject WAL with zero sidecars.
-    with pytest.raises(WorkingStoreError, match="store_unavailable"):
-        seed.read(app="appx", session_ref="s1")
+    assert [n["id"] for n in seed.read(app="appx", session_ref="s1")["nodes"]] == ["g1"]
+    assert [n["id"] for n in seed.read_for_context(app="appx", session_ref="s1")] == ["g1"]
     assert sorted(os.listdir(working_dir)) == files_before
     assert store_path.read_bytes() == bytes_before
 
-    with pytest.raises(WorkingStoreError, match="store_unavailable"):
-        seed.read_for_context(app="appx", session_ref="s1")
-    assert sorted(os.listdir(working_dir)) == files_before
-    assert store_path.read_bytes() == bytes_before
-
-    # 2. Runtime memory_context with working slot degrades only working slot, zero sidecars.
     rt = build_runtime(vault)
     ctx = rt.memory_context(
         v=2,
@@ -270,12 +267,12 @@ def test_i4_wal_mode_db_rejected_without_creating_sidecars(
         app="appx",
     )
     working_slot = next(s for s in ctx["slots"] if s["name"] == "working")
-    assert working_slot["degraded"] == "unavailable"
-    assert working_slot["entries"] == []
+    assert not working_slot.get("degraded")
+    assert [entry["id"] for entry in working_slot["entries"]] == ["working:g1"]
     assert sorted(os.listdir(working_dir)) == files_before
     assert store_path.read_bytes() == bytes_before
 
-    # 3. Runtime closing degrades without creating sidecars.
+    # Closing still uses the working generator for a graph containing only a goal.
     closing_res = rt.memory_context(
         v=2,
         phase="closing",
@@ -283,6 +280,7 @@ def test_i4_wal_mode_db_rejected_without_creating_sidecars(
         app="appx",
     )
     assert closing_res["phase"] == "closing"
+    assert closing_res["writeback"]["generator"] == "working"
     assert sorted(os.listdir(working_dir)) == files_before
     assert store_path.read_bytes() == bytes_before
 

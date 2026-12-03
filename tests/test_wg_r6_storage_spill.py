@@ -54,10 +54,11 @@ def test_read_waits_for_retention_spill(tmp_path: Path, rollback: bool) -> None:
         # An uncommitted DELETE transaction has already changed the main file.
         journal = path.with_name(path.name + "-journal")
         assert journal.stat().st_size > 100_000
+        probe = (
+            "import hashlib, sys; print(hashlib.sha256(open(sys.argv[1], 'rb').read()).hexdigest())"
+        )
         observed = subprocess.check_output(
-            [sys.executable, "-I", "-S", "-c",
-             "import hashlib, sys; print(hashlib.sha256(open(sys.argv[1], 'rb').read()).hexdigest())",
-             str(path)],
+            [sys.executable, "-I", "-B", "-S", "-c", probe, str(path)],
             text=True,
             timeout=5,
         ).strip()
