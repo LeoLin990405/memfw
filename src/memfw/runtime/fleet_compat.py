@@ -4305,18 +4305,24 @@ class FleetCompatEngine:
             extra_wg["session_ref"] = args["session_ref"]
         if "include_working" in args:
             extra_wg["include_working"] = args["include_working"]
+        fleet_extra: dict[str, Any] = {"as_app": caller}
+        if target is not None:
+            fleet_extra["for_app"] = target
+
+        def _fleet_sizer(candidate: Any) -> int:
+            return len(json.dumps({**candidate, **fleet_extra}, ensure_ascii=False).encode("utf-8"))
+
         out = dict(
             share.handoff(
                 session_id,
                 app=app_norm,
                 for_agent=target,
                 max_bytes=max_bytes,
+                output_sizer=_fleet_sizer,
                 **extra_wg,
             )
         )
-        out["as_app"] = caller
-        if target is not None:
-            out["for_app"] = target
+        out.update(fleet_extra)
         return out
 
     # --- (15) & (16) okf_propose + okf_status -------------------------------

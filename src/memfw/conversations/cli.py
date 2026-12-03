@@ -291,8 +291,18 @@ def handoff(
             extra_wg["session_ref"] = session_ref
         if no_working:
             extra_wg["include_working"] = False
+
+        def _cli_sizer(candidate: Any) -> int:
+            rendered = _dump(candidate) if output == "json" else render_markdown(candidate)
+            return len((rendered + "\n").encode("utf-8"))
+
         pack = share.handoff(
-            session_id, app=app_name, for_agent=for_agent, max_bytes=max_bytes, **extra_wg
+            session_id,
+            app=app_name,
+            for_agent=for_agent,
+            max_bytes=max_bytes,
+            output_sizer=_cli_sizer,
+            **extra_wg,
         )
     except (ConversationError, MemfwError, ValueError) as exc:
         raise _fail(exc) from exc

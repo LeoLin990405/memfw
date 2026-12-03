@@ -334,8 +334,9 @@ def test_handoff_respects_max_bytes_half_budget_and_preserves_system(
     assert wg_bytes <= 2048
     assert big_pack["truncated"] is True
     wg = big_pack["working_graph"]
+    assert wg["truncated"] is True
     assert len(wg["truncated_ids"]) > 0
-    assert len(wg["nodes"]) + len(wg["truncated_ids"]) == 200
+    assert len(wg["nodes"]) + len(wg["truncated_ids"]) + wg["omitted_count"] == 200
 
 
 def test_handoff_closed_state_ignores_new_params_and_cli_flags(
@@ -448,9 +449,9 @@ def test_handoff_long_ids_and_tight_budget_respects_half_and_total_cap(
     assert "working_graph" in pack
     assert _size(pack["working_graph"]) <= 2048
 
-    # Also test _fit trimming working_graph when boilerplate + working_graph exceed cap.
-    tight_pack: dict[str, Any] = {
-        "schema": "memfw.conversations.handoff.v1",
+    # Also test _build_working_graph returns None (budget omission) when base pack fills cap.
+    tight_base: dict[str, Any] = {
+        "schema": "memfw.conversations.handoff/v1",
         "notice": "Data only.",
         "source": {"app": "appx", "session_id": "s" * 200},
         "system": {
@@ -463,23 +464,23 @@ def test_handoff_long_ids_and_tight_budget_respects_half_and_total_cap(
             "decisions": [],
             "open_questions": [],
         },
-        "working_graph": {
-            "schema": "memfw.working_graph.v1",
-            "label": "Working graph",
-            "session_ref": "wg-tight",
-            "nodes": [
-                {"id": f"n{i}", "type": "finding", "text": "x" * 120, "status": "open"}
-                for i in range(5)
-            ],
-            "truncated_ids": [f"t{i}" for i in range(5)],
-        },
         "truncated": True,
         "omitted_fields": [],
     }
-    omitted: set[str] = set()
-    did_trim = ConversationShare._fit(tight_pack, 700, omitted)
-    assert did_trim is True
-    assert _size(tight_pack) <= 700
+    wg_obj, wg_trunc, _ = ConversationShare._build_working_graph(
+        pack=tight_base,
+        session_ref="wg-tight",
+        raw_nodes=[
+            {"id": f"n{i}", "type": "finding", "text": "x" * 120, "status": "open"}
+            for i in range(5)
+        ],
+        cap=_size(tight_base),
+        fit_truncated=True,
+        omitted=set(),
+        sizer=_size,
+    )
+    assert wg_obj is None
+    assert wg_trunc is False
 
 
 def test_handoff_redact_working_text_prefers_longer_resolved_home(

@@ -682,3 +682,258 @@ def test_i7_clock_sampled_after_write_lock_preserves_commit_order(tmp_path: Path
         ).fetchone()
     assert row is not None
     assert row[0] == pytest.approx(t_after.timestamp())
+
+
+# ---------------------------------------------------------------------------
+# Step 4: I2 + I3 + Ruling 3 (handoff ID completeness, omitted_count, budget)
+# ---------------------------------------------------------------------------
+
+
+def _setup_handoff_env(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    turns: list[Any] | None = None,
+    working_enabled: bool = True,
+) -> tuple[Path, Repository, Path]:
+    from tests.conversation_fixtures import turn, write_store
+
+    home = tmp_path / "home"
+    home.mkdir(exist_ok=True)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.delenv("MEMFW_WORKING_GRAPH", raising=False)
+
+    conv_db = tmp_path / "conversations.sqlite3"
+    default_turns = [
+        turn(
+            "appx",
+            "sess-1",
+            0,
+            "user",
+            "Goal: verify synthetic handoff budgeting.",
+            "2026-12-02T10:00:00Z",
+        ),
+        turn(
+            "appx",
+            "sess-1",
+            1,
+            "assistant",
+            "Decided to keep system untouched.",
+            "2026-12-02T10:01:00Z",
+        ),
+    ]
+    write_store(conv_db, turns if turns is not None else default_turns)
+
+    vault = tmp_path / "vault"
+    repo = Repository(vault)
+    repo.init()
+    cfg = repo.read_config()
+    cfg["conversation_store"] = {"path": str(conv_db)}
+    cfg["conversation_share"] = {"enabled": True}
+    if working_enabled:
+        cfg["runtime"] = {"working": {"enabled": True}}
+    repo.config_path.write_text(yaml.safe_dump(cfg, sort_keys=False), encoding="utf-8")
+    return home, repo, conv_db
+
+
+def _mcp_call(gw: Any, name: str, args: dict[str, Any]) -> tuple[bool, Any]:
+    import json
+
+    replies: list[dict[str, Any]] = []
+    gw.respond = replies.append
+    gw.handle(
+        {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {"name": name, "arguments": args},
+        }
+    )
+    res = replies[-1]["result"]
+    text = res["content"][0]["text"]
+    try:
+        parsed = json.loads(text)
+    except ValueError:
+        parsed = text
+    return bool(res.get("isError")), parsed
+
+
+def test_i2_handoff_long_ids_never_truncated_and_reports_omitted_count(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """I2 + Ruling 3: 200 nodes with 64-char IDs at max_bytes=4096 keep full IDs + omitted_count."""
+    import json
+
+    from memfw.mcp.server import Gateway
+
+    _home, repo, _db = _setup_handoff_env(tmp_path, monkeypatch)
+    gw = Gateway(repo.root, app="appx")
+
+    expected_ids: set[str] = set()
+    for batch in range(4):
+        ops = []
+        for j in range(50):
+            nid = f"n{batch * 50 + j:03d}-" + ("x" * 59)  # 64 chars (max legal ID length)
+            assert len(nid) == 64
+            expected_ids.add(nid)
+            ops.append({"op": "add", "id": nid, "type": "finding", "text": "中" * 120})
+        gw.runtime.working_update(app="appx", session_ref="sess-1", ops=ops)
+
+    _, base_pack = _mcp_call(
+        gw, "conversations_handoff", {"session_id": "sess-1", "app": "appx", "max_bytes": 4096}
+    )
+    is_err, pack = _mcp_call(
+        gw,
+        "conversations_handoff",
+        {"session_id": "sess-1", "app": "appx", "session_ref": "sess-1", "max_bytes": 4096},
+    )
+    assert is_err is False
+    raw = json.dumps(pack, ensure_ascii=False).encode("utf-8")
+    assert len(raw) <= 4096
+    assert pack["system"] == base_pack["system"]
+
+    wg = pack["working_graph"]
+    wg_bytes = len(json.dumps(wg, ensure_ascii=False).encode("utf-8"))
+    assert wg_bytes <= 2048
+    assert wg["truncated"] is True
+    assert wg["omitted_count"] > 0
+    assert len(wg["nodes"]) + len(wg["truncated_ids"]) + wg["omitted_count"] == 200
+    for tid in wg["truncated_ids"]:
+        assert tid in expected_ids
+        assert len(tid) == 64
+
+
+def test_ruling3_zero_remaining_budget_omits_working_graph_with_budget_reason(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Ruling 3: when base pack fills max_bytes=4096, working_graph is omitted with budget."""
+    import json
+
+    from memfw.mcp.server import Gateway
+    from tests.conversation_fixtures import turn
+
+    # Craft turns so base pack leaves less than the minimal working_graph shell under 4096.
+    long_sid = "sess-" + ("1" * 100)
+    big_turns = [
+        turn("appx", long_sid, 0, "user", "Goal: " + ("a" * 720), "2026-12-02T10:00:00Z"),
+        turn("appx", long_sid, 1, "assistant", "Note: " + ("b" * 750), "2026-12-02T10:01:00Z"),
+    ]
+    _home, repo, _db = _setup_handoff_env(tmp_path, monkeypatch, turns=big_turns)
+    gw = Gateway(repo.root, app="appx")
+    gw.runtime.working_update(
+        app="appx",
+        session_ref=long_sid,
+        ops=[{"op": "add", "id": "g1", "type": "goal", "text": "wg goal"}],
+    )
+
+    _, base_pack = _mcp_call(
+        gw, "conversations_handoff", {"session_id": long_sid, "app": "appx", "max_bytes": 4096}
+    )
+    assert len(json.dumps(base_pack, ensure_ascii=False).encode("utf-8")) > 3820
+
+    is_err, pack = _mcp_call(
+        gw,
+        "conversations_handoff",
+        {"session_id": long_sid, "app": "appx", "session_ref": long_sid, "max_bytes": 4096},
+    )
+    assert is_err is False
+    assert "working_graph" not in pack
+    assert pack["working_omitted"] == "budget"
+    assert pack["system"] == base_pack["system"]
+
+
+def test_i3_cli_and_fleet_final_utf8_bytes_respect_max_bytes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """I3 + Ruling 3: CLI indented JSON, CLI markdown, and fleet output all obey max_bytes."""
+    import json
+
+    from typer.testing import CliRunner
+
+    from memfw.cli import app as cli_app
+    from memfw.mcp.server import Gateway
+
+    _home, repo, _db = _setup_handoff_env(tmp_path, monkeypatch)
+    gw = Gateway(repo.root, app="appx")
+    for batch in range(4):
+        ops = [
+            {
+                "op": "add",
+                "id": f"n{batch * 50 + j:03d}-long-identifier",
+                "type": "finding",
+                "text": "多字节内容" * 40,
+            }
+            for j in range(50)
+        ]
+        gw.runtime.working_update(app="appx", session_ref="sess-1", ops=ops)
+
+    # 1. CLI --format json (indented JSON + trailing newline) <= 4096 UTF-8 bytes
+    cli_runner = CliRunner(env={"NO_COLOR": "1", "TERM": "dumb", "COLUMNS": "200"})
+    res_json = cli_runner.invoke(
+        cli_app,
+        [
+            "conversations",
+            "handoff",
+            "sess-1",
+            "--root",
+            str(repo.root),
+            "--as-app",
+            "appx",
+            "--app",
+            "appx",
+            "--session-ref",
+            "sess-1",
+            "--max-bytes",
+            "4096",
+            "--format",
+            "json",
+        ],
+    )
+    assert res_json.exit_code == 0, res_json.output
+    assert len(res_json.stdout.encode("utf-8")) <= 4096
+    cli_payload = json.loads(res_json.stdout)
+    assert "working_graph" in cli_payload
+    wg = cli_payload["working_graph"]
+    assert len(wg["nodes"]) + len(wg["truncated_ids"]) + wg["omitted_count"] == 200
+
+    # 2. CLI --format md <= 4096 UTF-8 bytes
+    res_md = cli_runner.invoke(
+        cli_app,
+        [
+            "conversations",
+            "handoff",
+            "sess-1",
+            "--root",
+            str(repo.root),
+            "--as-app",
+            "appx",
+            "--app",
+            "appx",
+            "--session-ref",
+            "sess-1",
+            "--max-bytes",
+            "4096",
+            "--format",
+            "md",
+        ],
+    )
+    assert res_md.exit_code == 0, res_md.output
+    assert len(res_md.stdout.encode("utf-8")) <= 4096
+
+    # 3. Fleet compat conversation_handoff (with as_app + for_app outer fields) <= 4096 UTF-8 bytes
+    gw_fleet = Gateway(repo.root, app="appx", fleet_compat=True)
+    is_err, fleet_pack = _mcp_call(
+        gw_fleet,
+        "conversation_handoff",
+        {
+            "session_id": "sess-1",
+            "app": "appx",
+            "for_app": "appx",
+            "session_ref": "sess-1",
+            "max_bytes": 4096,
+        },
+    )
+    assert is_err is False
+    assert fleet_pack["as_app"] == "appx"
+    assert fleet_pack["for_app"] == "appx"
+    assert len(json.dumps(fleet_pack, ensure_ascii=False).encode("utf-8")) <= 4096

@@ -70,6 +70,7 @@ TURN_CHARS = 8 * 1024
 DEFAULT_BYTES = 16 * 1024
 MAX_BYTES = 64 * 1024
 MIN_BYTES = 4096
+WORKING_GRAPH_MAX_BYTES = 2048
 MAX_RANGE = 200
 HANDOFF_MAX_TURNS = 5000
 GOAL_CHARS = 2048
@@ -647,6 +648,7 @@ class ConversationShare:
         recent: int = 12,
         session_ref: Any = _UNSET,
         include_working: Any = _UNSET,
+        output_sizer: Callable[[Mapping[str, Any]], int] | None = None,
     ) -> dict[str, Any]:
         wg_ref: str | None = None
         attach_working = False
@@ -744,23 +746,36 @@ class ConversationShare:
                     "label": "[model_summarized: not verified]",
                     "summary": text,
                 }
-        wg_truncated = False
+        pack["truncated"] = True  # sized with the flag present
+        fit_truncated = self._fit(pack, cap, omitted)
+        pack["truncated"] = bool(fit_truncated)
+        pack["omitted_fields"] = listed_omissions(omitted)
+
         if attach_working and wg_ref is not None and self.working_graph is not None:
             try:
                 raw_nodes = self.working_graph(info.app, wg_ref)
             except WorkingStoreError as exc:
                 raise ConversationError("store_unavailable") from exc
-            wg_obj, wg_truncated = self._build_working_graph(wg_ref, raw_nodes, cap // 2, omitted)
-            pack["working_graph"] = wg_obj
-            if _WG_OMITTED_KEY in omitted:
-                pack["omitted_fields"] = [*OMITTED_FIELD_NAMES, _WG_OMITTED_KEY]
-        pack["truncated"] = True  # sized with the flag present
-        fit_truncated = self._fit(pack, cap, omitted)
-        pack["truncated"] = bool(fit_truncated or wg_truncated)
-        omitted_list = listed_omissions(omitted)
-        if _WG_OMITTED_KEY in omitted:
-            omitted_list.append(_WG_OMITTED_KEY)
-        pack["omitted_fields"] = omitted_list
+            sizer = output_sizer if output_sizer is not None else _size
+            wg_obj, wg_truncated, wg_had_withheld = self._build_working_graph(
+                pack=pack,
+                session_ref=wg_ref,
+                raw_nodes=raw_nodes,
+                cap=cap,
+                fit_truncated=fit_truncated,
+                omitted=omitted,
+                sizer=sizer,
+            )
+            if wg_obj is None:
+                pack["working_omitted"] = "budget"
+            else:
+                pack["working_graph"] = wg_obj
+                pack["truncated"] = bool(fit_truncated or wg_truncated)
+                if wg_had_withheld:
+                    omitted.add(_WG_OMITTED_KEY)
+                    omitted_list = listed_omissions(omitted)
+                    omitted_list.append(_WG_OMITTED_KEY)
+                    pack["omitted_fields"] = omitted_list
         return pack
 
     @staticmethod
@@ -784,22 +799,35 @@ class ConversationShare:
     @classmethod
     def _build_working_graph(
         cls,
+        *,
+        pack: Mapping[str, Any],
         session_ref: str,
         raw_nodes: Sequence[Mapping[str, Any]],
-        budget: int,
+        cap: int,
+        fit_truncated: bool,
         omitted: set[str],
-    ) -> tuple[dict[str, Any], bool]:
+        sizer: Callable[[Mapping[str, Any]], int],
+    ) -> tuple[dict[str, Any] | None, bool, bool]:
+        """Fit ``working_graph`` strictly inside remaining budget <= min(2048, cap - base).
+
+        Never modifies ``pack["system"]`` or any existing field. Whole nodes are packed in
+        priority order; remaining nodes get full (never truncated) IDs in ``truncated_ids``;
+        any IDs that still do not fit are counted in ``omitted_count``. Returns
+        ``(None, False, False)`` when remaining budget cannot fit even the minimal shell.
+        """
+
         ordered = order_nodes_for_context(raw_nodes)
-        redacted_nodes: list[dict[str, Any]] = []
+        redacted_nodes: list[tuple[dict[str, Any], bool]] = []
         for node in ordered:
+            node_withheld = False
             text, text_withheld = cls._redact_working_text(str(node.get("text") or ""))
             if text_withheld:
-                omitted.add(_WG_OMITTED_KEY)
+                node_withheld = True
             clean_sources: list[str] = []
             for src in node.get("source") or ():
                 cleaned_src, src_withheld = cls._redact_working_text(str(src))
                 if src_withheld:
-                    omitted.add(_WG_OMITTED_KEY)
+                    node_withheld = True
                 else:
                     clean_sources.append(cleaned_src)
             entry: dict[str, Any] = {
@@ -812,37 +840,72 @@ class ConversationShare:
             }
             if text_withheld:
                 entry["withheld"] = True
-            redacted_nodes.append(entry)
+            redacted_nodes.append((entry, node_withheld))
 
-        all_ids = [item["id"] for item in redacted_nodes]
-        carried: list[dict[str, Any]] = []
-        truncated_ids: list[str] = []
-        was_truncated = False
-        for idx, item in enumerate(redacted_nodes):
-            candidate = {
+        base_omitted = listed_omissions(omitted)
+        total = len(redacted_nodes)
+        all_ids = [item["id"] for item, _ in redacted_nodes]
+
+        def make_wg(
+            nodes_list: list[dict[str, Any]],
+            ids_list: list[str],
+            omitted_count: int,
+        ) -> dict[str, Any]:
+            is_trunc = len(nodes_list) < total
+            return {
                 "schema": WORKING_GRAPH_SCHEMA,
                 "label": WORKING_GRAPH_LABEL,
                 "session_ref": session_ref,
-                "nodes": [*carried, item],
-                "truncated_ids": all_ids[idx + 1 :],
+                "nodes": nodes_list,
+                "truncated_ids": ids_list,
+                "truncated": is_trunc,
+                "omitted_count": omitted_count,
             }
-            if _size(candidate) <= budget:
+
+        def fits(wg_candidate: dict[str, Any], had_withheld: bool) -> bool:
+            if _size(wg_candidate) > WORKING_GRAPH_MAX_BYTES:
+                return False
+            trial = dict(pack)
+            trial["working_graph"] = wg_candidate
+            trial["truncated"] = bool(fit_truncated or wg_candidate["truncated"])
+            if had_withheld:
+                trial["omitted_fields"] = [*base_omitted, _WG_OMITTED_KEY]
+            return sizer(trial) <= cap
+
+        if sizer(pack) >= cap:
+            return None, False, False
+
+        minimal_wg = make_wg([], [], total)
+        if not fits(minimal_wg, False):
+            return None, False, False
+
+        # Phase 1: greedily pack whole nodes in priority order.
+        carried: list[dict[str, Any]] = []
+        carried_withheld = False
+        for idx, (item, item_withheld) in enumerate(redacted_nodes):
+            rem = total - (idx + 1)
+            next_withheld = carried_withheld or item_withheld
+            candidate = make_wg([*carried, item], [], rem)
+            if fits(candidate, next_withheld):
                 carried.append(item)
+                carried_withheld = next_withheld
             else:
-                truncated_ids = list(all_ids[idx:])
-                was_truncated = True
                 break
-        wg_obj = {
-            "schema": WORKING_GRAPH_SCHEMA,
-            "label": WORKING_GRAPH_LABEL,
-            "session_ref": session_ref,
-            "nodes": carried,
-            "truncated_ids": truncated_ids,
-        }
-        while truncated_ids and _size(wg_obj) > budget:
-            truncated_ids.pop()
-            was_truncated = True
-        return wg_obj, was_truncated
+
+        # Phase 2: pack as many complete IDs as fit into truncated_ids; rest go to omitted_count.
+        kept_ids: list[str] = []
+        remaining_ids = all_ids[len(carried) :]
+        for idx, node_id in enumerate(remaining_ids):
+            omitted_after = len(remaining_ids) - (idx + 1)
+            candidate = make_wg(carried, [*kept_ids, node_id], omitted_after)
+            if fits(candidate, carried_withheld):
+                kept_ids.append(node_id)
+            else:
+                break
+
+        final_omitted_count = total - len(carried) - len(kept_ids)
+        final_wg = make_wg(carried, kept_ids, final_omitted_count)
+        return final_wg, bool(final_wg["truncated"]), carried_withheld
 
     # -- handoff parts ----------------------------------------------------------
 
@@ -930,18 +993,6 @@ class ConversationShare:
                 system["goal"] = shortened
                 omitted.add("goal")
             truncated = True
-        if _size(pack) > cap and "working_graph" in pack:
-            wg = pack["working_graph"]
-            while _size(pack) > cap and wg["nodes"]:
-                dropped = wg["nodes"].pop()
-                wg["truncated_ids"].insert(0, dropped["id"])
-                truncated = True
-            while _size(pack) > cap and wg["truncated_ids"]:
-                wg["truncated_ids"].pop()
-                truncated = True
-            if _size(pack) > cap:
-                del pack["working_graph"]
-                truncated = True
         return truncated
 
 
