@@ -409,10 +409,12 @@ observed. When `N == 0`, both metrics are `null`; when `K <= 1`, both are
 
 ### Scope filtering and exit codes
 
-- **Scope filtering** matches `memfw search`: tenant comes from `MEMFW_TENANT`
-  (default `""`, exact match); clearance comes from `MEMFW_MCP_CLEARANCE`
-  (unset/blank means unfiltered `null`; malformed or unknown levels fail closed
-  by narrowing to `["public"]`). Privacy admission reuses
+- Graph health shares caller scope parsing with `memfw search`. Tenant comes
+  from `MEMFW_TENANT` (default `""`, exact match). `MEMFW_ALLOWED_SOURCES`
+  accepts a comma-separated list, trims each entry, and applies exact source
+  matching when the list is nonempty. Clearance comes from
+  `MEMFW_MCP_CLEARANCE`. Unset or blank means unfiltered `null`, and malformed
+  or unknown levels narrow to `["public"]`. Privacy admission uses
   `admit_document_privacy` with the vault's `legacy_privacy_default`.
   Out-of-scope memories never appear in counts, histograms, or `top_in_degree`,
   and edges incident to them are excluded.

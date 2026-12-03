@@ -3920,21 +3920,22 @@ def graph_health_command(
     ] = 10,
 ) -> None:
     """Read-only health report of the memory graph across related and typed-edge projections."""
-    import os
-
     from .graph_health.projections import run_graph_health
-    from .ports.privacy import parse_clearance
-    from .runtime.settings import CLEARANCE_ENV
+    from .runtime.settings import resolve_caller_scope
 
     del as_json
     try:
-        repository = _repo(root)
-        tenant = os.environ.get("MEMFW_TENANT", "")
-        clearance = parse_clearance(os.environ.get(CLEARANCE_ENV))
+        try:
+            repository = _repo(root)
+        except RuntimeError:
+            # pathlib raises RuntimeError for symlink loops on Python 3.11 and 3.12.
+            raise ValueError("vault path resolution failed") from None
+        scope = resolve_caller_scope()
         exit_code, payload = run_graph_health(
             repository,
-            tenant=tenant,
-            clearance=clearance,
+            tenant=scope.tenant,
+            clearance=scope.clearance,
+            allowed_sources=scope.allowed_sources,
             related_db=related_db,
             top=top,
         )

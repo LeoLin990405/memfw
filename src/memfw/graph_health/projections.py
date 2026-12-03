@@ -121,6 +121,7 @@ def load_scoped_memory_nodes(
     *,
     tenant: str,
     clearance: frozenset[str] | None,
+    allowed_sources: tuple[str, ...] = (),
 ) -> tuple[list[MemoryDocument], list[MemoryNode]]:
     """Load all vault memories and filter the active scope's visible non-stub nodes."""
     all_docs = repository.list()
@@ -130,6 +131,7 @@ def load_scoped_memory_nodes(
         for doc in all_docs
         if not doc.is_stub
         and doc.tenant == tenant
+        and (not allowed_sources or doc.source in allowed_sources)
         and admit_document_privacy(
             doc,
             clearance=clearance,
@@ -246,6 +248,7 @@ def run_graph_health(
     *,
     tenant: str = "",
     clearance: frozenset[str] | None = None,
+    allowed_sources: tuple[str, ...] = (),
     related_db: Path = DEFAULT_RELATED_DB,
     top: int = 10,
     home: Path | None = None,
@@ -255,6 +258,7 @@ def run_graph_health(
         repository,
         tenant=tenant,
         clearance=clearance,
+        allowed_sources=allowed_sources,
     )
     related_status, related_edges = load_related_projection(related_db, all_docs)
     typed_status, typed_edges = load_typed_projection(repository, home=home)
