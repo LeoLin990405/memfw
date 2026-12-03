@@ -167,7 +167,8 @@ def test_trigram_terms_are_unchanged_by_the_shared_builder() -> None:
     for query in (*_SAMPLES, *_CJK_QUERIES):
         assert query_terms(query) == fts_terms(query) == query_terms(query, "trigram")
         assert _fts_query(query) == _fts_query(query, "trigram") == fts_query(query)
-    assert query_terms("帮我看一下 HAL9000 的部署") == ["帮我看一下", "HAL9000", "的部署"]
+    # CJK runs on a trigram index are segmented with jieba; non-CJK tokens stay intact.
+    assert query_terms("帮我看一下 HAL9000 的部署") == ["一下", "HAL9000", "部署"]
 
 
 @pytest.mark.parametrize("missing", ["memfw.index.fts_terms", "jieba"])

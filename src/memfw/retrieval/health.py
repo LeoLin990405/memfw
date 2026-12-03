@@ -763,6 +763,7 @@ _ERROR_PREFIXES: Final[tuple[tuple[str, str], ...]] = (
     ("rewrite:", "source_error:rewrite"),
     ("trace:", "source_error:trace"),
     ("unicode61 query terms unavailable", "source_error:query_terms"),
+    ("trigram CJK query terms unavailable", "source_error:query_terms"),
     ("alias expansion unavailable", "source_error:aliases"),
 )
 

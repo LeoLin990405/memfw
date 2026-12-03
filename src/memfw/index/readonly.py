@@ -10,9 +10,10 @@ document helpers MCP uses (``read_metadata``, ``iso_string``,
 The module needs only the standard library and PyYAML at import time, so
 the HTTP service can still run it from a copy beside the script, without
 ``memfw`` installed. ``memfw`` is imported lazily, only for a unicode61
-index (shared query terms) and for ontology alias expansion; both degrade
-when it is missing. Errors are ``ServiceError`` with an HTTP status and a
-stable contract code.
+index, for CJK runs on a trigram index (shared query terms), and for ontology
+alias expansion; all degrade visibly when unavailable. Non-CJK queries on a
+trigram index stay purely on the stdlib path. Errors are ``ServiceError`` with
+an HTTP status and a stable contract code.
 """
 
 from __future__ import annotations
@@ -138,6 +139,7 @@ MAX_QUERY_CHARS = 512
 MAX_LIMIT = 50
 MAX_TERMS = 16
 _TERM = re.compile(r"\w+", re.UNICODE)
+_CJK_CHAR = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]")
 MAX_SUMMARY_CHARS = 500
 INTERNAL_MESSAGE = "internal error"
 ERROR_CODES = {
@@ -607,36 +609,66 @@ def _fts_terms(query: str) -> list[str]:
     return out
 
 
-def _shared_query_terms() -> tuple[Any, str | None]:
-    """The shared unicode61 term builder, or ``None`` and why it is unavailable."""
+def _has_cjk(text: str) -> bool:
+    return _CJK_CHAR.search(text) is not None
 
+
+def _needs_shared_terms(query: str, tokenizer: str) -> bool:
+    return tokenizer == "unicode61" or (tokenizer == "trigram" and _has_cjk(query))
+
+
+def _shared_query_terms(tokenizer: str = "unicode61") -> tuple[Any, str | None]:
+    """The shared term builder, or ``None`` and why it is unavailable."""
+
+    prefix = (
+        "unicode61 query terms unavailable"
+        if tokenizer == "unicode61"
+        else "trigram CJK query terms unavailable"
+    )
     try:
         from memfw.index.fts_terms import jieba_segmenter, query_terms
     except ImportError:
-        return None, "unicode61 query terms unavailable: memfw is not importable; regex terms used"
+        return None, f"{prefix}: memfw is not importable; regex terms used"
     try:
         jieba_segmenter()
-    except RuntimeError:
-        return None, "unicode61 query terms unavailable: jieba is not installed; regex terms used"
+    except (ImportError, RuntimeError):
+        return None, f"{prefix}: jieba is not installed; regex terms used"
     return query_terms, None
+
+
+def _resolve_query_terms(query: str, tokenizer: str = "trigram") -> tuple[list[str], str | None]:
+    """Resolve terms once and report degradation if the shared segmenter is unavailable."""
+
+    if _needs_shared_terms(query, tokenizer):
+        builder, note = _shared_query_terms(tokenizer)
+        if builder is not None:
+            try:
+                terms: list[str] = builder(query, tokenizer)
+                return terms, None
+            except (ImportError, RuntimeError):
+                prefix = (
+                    "unicode61 query terms unavailable"
+                    if tokenizer == "unicode61"
+                    else "trigram CJK query terms unavailable"
+                )
+                return _fts_terms(query), f"{prefix}: jieba is not installed; regex terms used"
+        return _fts_terms(query), note
+    return _fts_terms(query), None
 
 
 def fts_query_terms(query: str, tokenizer: str = "trigram") -> list[str]:
     """Terms for an index built with ``tokenizer``.
 
-    A trigram index keeps the stdlib path and needs no ``memfw`` import. A
-    unicode61 index stores jieba segments, so the terms come from the shared
-    ``memfw.index.fts_terms.query_terms``, the same function the library
-    search uses. When that is unavailable the regex terms are used and
-    ``search_vault`` reports it in ``errors`` with ``degraded`` true.
+    A non-CJK query on a trigram index keeps the stdlib path and needs no
+    ``memfw`` or ``jieba`` import. A unicode61 index, or a trigram query that
+    contains CJK characters, delegates to ``memfw.index.fts_terms.query_terms``,
+    the same function the library search uses. When that is unavailable the
+    regex terms are used and ``search_vault`` reports it in ``errors`` with
+    ``degraded`` true.
     """
 
-    if tokenizer == "unicode61":
-        builder, _note = _shared_query_terms()
-        if builder is not None:
-            terms: list[str] = builder(query, tokenizer)
-            return terms
-    return _fts_terms(query)
+    terms, _note = _resolve_query_terms(query, tokenizer)
+    return terms
 
 
 def fts_query(query: str, tokenizer: str = "trigram") -> str | None:
@@ -810,6 +842,7 @@ def _search_batch(
     limit: int,
     offset: int,
     tokenizer: str = "trigram",
+    resolved_terms: list[str] | None = None,
 ) -> list[sqlite3.Row]:
     filters, filter_params = _row_filters(
         source=source, tenant=tenant, temporal_sql=temporal_sql, temporal_params=temporal_params
@@ -830,7 +863,7 @@ def _search_batch(
         params: list[Any] = [folded, folded, folded, folded, *filter_params]
         sql = f"{select} WHERE " + " AND ".join(where) + " ORDER BY r.id LIMIT ? OFFSET ?"
         return list(connection.execute(sql, [*params, limit, offset]).fetchall())
-    terms = fts_query_terms(needle, tokenizer)
+    terms = resolved_terms if resolved_terms is not None else fts_query_terms(needle, tokenizer)
     long_terms, short_terms = _split_short_terms(terms, tokenizer)
     match = quoted_or(long_terms)
     fts_select = (
@@ -1212,9 +1245,10 @@ def search_vault(
             connection, include_history, as_of_normalised
         )
         tokenizer = _index_tokenizer(connection)
+        resolved_terms: list[str] | None = None
         term_note = None
-        if tokenizer == "unicode61" and len(needle) > 2:
-            term_note = _shared_query_terms()[1]
+        if len(needle) > 2:
+            resolved_terms, term_note = _resolve_query_terms(needle, tokenizer)
         concepts = base / "concepts"
         pool = MAX_LIMIT if concepts.is_dir() and not concepts.is_symlink() else limit
         batch = max(pool, MAX_LIMIT)
@@ -1234,6 +1268,7 @@ def search_vault(
                 limit=batch,
                 offset=offset,
                 tokenizer=tokenizer,
+                resolved_terms=resolved_terms,
             )
             if not rows:
                 break
