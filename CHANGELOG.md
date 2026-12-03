@@ -15,11 +15,13 @@ projections out of the vault; see the 0.4.0
 [Compatibility / upgrade notes](#compatibility--upgrade-notes) and, for
 `0.1.x` → `0.2.0`, [Compatibility and upgrade](#compatibility-and-upgrade).
 
-## [0.8.0] — 未发布
+## [0.8.0] — 2026-12-01
 
-Provisional candidate on `codex/release-080-preview`. This is a local
-integration preview; final release gates are pending. It is not merged to
-`main`, tagged, or published.
+Released as tag `v0.8.0` (`9f8ecc93`, pull request #126). Release validation:
+GitHub Actions on `f6d5a6a5` passed the pull-request run (17,009 passed, 73
+skipped, 28 xfailed, 15 xpassed; ten timing nodes run separately) and the push
+run on a failed-job-only retry; the self-hosted preflight passed all six jobs
+on its latest attempt. See the [0.8.0 test record](docs/testing/0.8.0.md).
 
 ### Added
 
@@ -49,16 +51,22 @@ integration preview; final release gates are pending. It is not merged to
 
 - The A2.19 public evaluation used `eval/banks/public-v1` development data
   (105 queries). Its approved low-load p95 comparison measured a 0.328 ms
-  increase; final-candidate reruns remain pending. No private evaluation is
-  included in this record.
-- Full-suite, acceptance, release-gate, and independent review evidence for
-  the integrated candidate is pending. See [the 0.8.0 test record](docs/testing/0.8.0.md).
+  increase. It was not re-run on the release commit.
+- On an index built with the `trigram` tokenizer, `memfw search` and MCP
+  `memory_search` (`fts`, and `hybrid` without an embedder) do not segment
+  Chinese query text, so Chinese questions match less often than with
+  `memfw index search`. This predates 0.8.0; a fix is planned for 0.8.1.
+- A private paired comparison run after release (aggregates only) found
+  `memfw index search` unchanged against v0.5.0. No live evaluation against a
+  production memory service was run. See [the 0.8.0 test record](docs/testing/0.8.0.md).
 
-## [0.7.0] — 未发布
+## [0.7.0] — 2026-12-01
 
-Candidate on `release/0.7.0-merge` (tested at `1d0875f8`). Not merged to
-`main`, not tagged, and not published. The date is left blank until the
-release is cut.
+Released as tag `v0.7.0` (`8051577c`, pull request #125). Release validation:
+the self-hosted preflight passed all six jobs; GitHub Actions on the exact
+release candidate passed on push and pull request (14,229 tests passed, all
+ten isolated timing checks passed, wheel, Ruff and mypy checks passed). No
+private-evaluation result is claimed for this release.
 
 ### Added
 
@@ -206,12 +214,12 @@ release is cut.
 
 Test results are in `docs/testing/0.7.0.md`.
 
-## [0.6.0] — 未发布
+## [0.6.0] — 2026-12-01
 
-Candidate on `release/0.6.0-r3` at `b7f1ee5f`, after four review rounds
-(Codex round 4: MERGE). Not merged to
-`main`, not tagged, and not published. The date is left blank until the
-release is cut. The package version is `0.6.0` (`pyproject.toml`,
+Released as tag `v0.6.0` (`ced29f6f`, pull request #124), after four review
+rounds on the candidate. Release validation: the self-hosted preflight passed
+six of six jobs and the pull request passed four of four checks. No
+private-evaluation result is claimed for this release. The package version is `0.6.0` (`pyproject.toml`,
 `memfw.__version__`, and the `memfw` and `memfw-notes` MCP `serverInfo`
 versions). The vault format is unchanged.
 
