@@ -458,7 +458,11 @@ def _valid_ref_envelope(ref: object) -> str | None:
 
     if type(ref) is not str or not ref:
         return None
-    if len(ref.encode("utf-8")) > MAX_EVIDENCE_REF_BYTES:
+    try:
+        encoded = ref.encode("utf-8")
+    except UnicodeEncodeError:
+        return None
+    if len(encoded) > MAX_EVIDENCE_REF_BYTES:
         return None
     if _CONTROL_RE.search(ref):
         return None

@@ -1156,3 +1156,199 @@ def test_i8_ruling2_fleet_unpinned_app_fails_closed_everywhere(
     )
     is_err, text = _mcp_call(gw_op, "working_read", {"session_ref": "sess-1"})
     assert is_err is True and text == "app_unpinned"
+
+
+# ---------------------------------------------------------------------------
+# Step 6: I5 (strict row decoding) & I6 (surrogate Unicode + OSError normalization)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("column", "bad_value"),
+    [
+        ("parents_json", '[{"bad": 1}]'),
+        ("parents_json", '[["nested"]]'),
+        ("source_json", "[123]"),
+        ("source_json", '["wg:s1/g1"]'),
+        ("status", "invalid_status"),
+        ("updated_at", "not-a-timestamp"),
+        ("removed", 2),
+        ("text", "x" * 501),
+    ],
+)
+def test_i5_corrupted_row_rejected_across_read_context_closing_and_update(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    column: str,
+    bad_value: Any,
+) -> None:
+    """I5: corrupted row columns/elements map to store_unavailable; update commits 0 ops."""
+    home = tmp_path / "home"
+    home.mkdir()
+    vault = tmp_path / "vault"
+    repo = Repository(vault)
+    repo.init()
+    cfg = repo.read_config()
+    cfg["runtime"] = {
+        "context": {"extended": True, "recall": False, "metering": False},
+        "working": {"enabled": True},
+    }
+    repo.config_path.write_text(yaml.safe_dump(cfg, sort_keys=False), encoding="utf-8")
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.delenv("MEMFW_WORKING_GRAPH", raising=False)
+
+    store_path = working_store_path(vault, home=home)
+    store = SqliteWorkingGraphStore(store_path, vault_root=vault, home=home, clock=lambda: NOW)
+    store.update(
+        app="appx",
+        session_ref="s1",
+        ops=[{"op": "add", "id": "f1", "type": "finding", "text": "valid finding"}],
+    )
+
+    with sqlite3.connect(str(store_path)) as conn:
+        conn.execute(
+            f"UPDATE nodes SET {column} = ?"
+            " WHERE app = 'appx' AND session_ref = 's1' AND id = 'f1'",
+            (bad_value,),
+        )
+        conn.commit()
+
+    with pytest.raises(WorkingStoreError, match=r"^store_unavailable$"):
+        store.read(app="appx", session_ref="s1")
+    with pytest.raises(WorkingStoreError, match=r"^store_unavailable$"):
+        store.read_for_context(app="appx", session_ref="s1")
+    with pytest.raises(WorkingStoreError, match=r"^store_unavailable$"):
+        store.update(
+            app="appx",
+            session_ref="s1",
+            ops=[{"op": "add", "id": "f2", "type": "finding", "text": "must not commit"}],
+        )
+
+    # Confirm f2 was NOT committed.
+    with sqlite3.connect(str(store_path)) as conn:
+        ids = [r[0] for r in conn.execute("SELECT id FROM nodes").fetchall()]
+    assert ids == ["f1"]
+
+    # working slot degrades ONLY working slot; closing produces no suggestions from corrupted row.
+    rt = build_runtime(vault)
+    ctx = rt.memory_context(
+        v=2,
+        phase="start",
+        slots=["core", "working"],
+        session_ref="s1",
+        app="appx",
+    )
+    by_name = {s["name"]: s for s in ctx["slots"]}
+    assert by_name["working"]["degraded"] == "unavailable"
+    assert by_name["working"]["entries"] == []
+    assert by_name["core"].get("degraded") is None
+
+    closing_res = rt.memory_context(
+        v=2,
+        phase="closing",
+        session_ref="s1",
+        app="appx",
+    )
+    assert closing_res["writeback"]["suggestions"] == []
+
+
+def test_i6_unpaired_surrogate_in_text_or_source_fails_only_that_op(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """I6: unpaired UTF-16 surrogates in text/source return per-op errors; valid siblings commit."""
+    from memfw.mcp.server import Gateway
+
+    _home, repo, _db = _setup_handoff_env(tmp_path, monkeypatch)
+    gw = Gateway(repo.root, app="appx")
+
+    is_err, payload = _mcp_call(
+        gw,
+        "working_update",
+        {
+            "session_ref": "s-uni",
+            "ops": [
+                {"op": "add", "id": "ok1", "type": "finding", "text": "valid sibling"},
+                {"op": "add", "id": "bad1", "type": "finding", "text": "bad \ud800 text"},
+                {
+                    "op": "add",
+                    "id": "bad2",
+                    "type": "finding",
+                    "text": "ok text",
+                    "source": ["mem:mem-\ud800"],
+                },
+            ],
+        },
+    )
+    assert is_err is False
+    assert payload["results"] == [
+        {"index": 0, "ok": True},
+        {"index": 1, "ok": False, "error": "invalid_text"},
+        {"index": 2, "ok": False, "error": "invalid_source"},
+    ]
+    assert payload["visible_nodes"] == 1
+
+    is_err_r, read_out = _mcp_call(gw, "working_read", {"session_ref": "s-uni"})
+    assert is_err_r is False
+    assert [n["id"] for n in read_out["nodes"]] == ["ok1"]
+
+
+def test_i6_permission_chmod_failure_normalized_without_path_leak(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """I6: OSError during permission tightening normalizes to store_unavailable in MCP & CLI."""
+    import json
+
+    from typer.testing import CliRunner
+
+    from memfw.cli import app as cli_app
+    from memfw.mcp.server import Gateway
+
+    home, repo, _db = _setup_handoff_env(tmp_path, monkeypatch)
+    gw = Gateway(repo.root, app="appx")
+    gw.runtime.working_update(
+        app="appx",
+        session_ref="s-perm",
+        ops=[{"op": "add", "id": "g0", "type": "goal", "text": "seed"}],
+    )
+    db_path = working_store_path(repo.root, home=home)
+    os.chmod(db_path, 0o644)
+
+    def _boom_chmod(*_args: Any, **_kwargs: Any) -> None:
+        raise PermissionError("denied /synthetic-only-path/working.sqlite3")
+
+    monkeypatch.setattr(os, "chmod", _boom_chmod)
+
+    # MCP normalizes to exact store_unavailable without leaking path.
+    is_err, text = _mcp_call(
+        gw,
+        "working_update",
+        {
+            "session_ref": "s-perm",
+            "ops": [{"op": "add", "id": "g1", "type": "finding", "text": "fail"}],
+        },
+    )
+    assert is_err is True
+    assert text == "store_unavailable"
+    assert "synthetic-only-path" not in text
+
+    # CLI exits 1 with store_unavailable and no path leakage.
+    cli_runner = CliRunner(env={"NO_COLOR": "1", "TERM": "dumb"})
+    res = cli_runner.invoke(
+        cli_app,
+        [
+            "working",
+            "update",
+            "--root",
+            str(repo.root),
+            "--as-app",
+            "appx",
+            "--session-ref",
+            "s-perm",
+            "--ops",
+            "-",
+        ],
+        input=json.dumps([{"op": "add", "id": "g1", "type": "finding", "text": "fail"}]),
+    )
+    assert res.exit_code == 1
+    assert "store_unavailable" in res.output
+    assert "synthetic-only-path" not in res.output

@@ -106,7 +106,7 @@ def update_command(
             ops=parsed_ops,
             app=caller_app,
         )
-    except WorkingStoreError:
+    except (WorkingStoreError, OSError):
         typer.echo("store_unavailable", err=True)
         raise typer.Exit(1) from None
     except (WorkingRequestError, ValueError) as exc:
@@ -137,7 +137,7 @@ def read_command(
             include_removed=include_removed,
             app=caller_app,
         )
-    except WorkingStoreError:
+    except (WorkingStoreError, OSError):
         typer.echo("store_unavailable", err=True)
         raise typer.Exit(1) from None
     except (WorkingRequestError, ValueError) as exc:

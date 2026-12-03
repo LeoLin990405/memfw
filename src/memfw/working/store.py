@@ -174,6 +174,10 @@ def _validate_text(value: object) -> tuple[str | None, str | None]:
 
     if type(value) is not str or not value.strip():
         return None, "invalid_text"
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError:
+        return None, "invalid_text"
     if len(value) > MAX_TEXT_CHARS:
         return None, "text_too_long"
     return value, None
@@ -198,6 +202,96 @@ def _validate_sources(value: object) -> tuple[list[str] | None, str | None]:
             return None, "invalid_source"
         out.append(str(item))
     return out, None
+
+
+def _decode_node_row(
+    *,
+    seq: object,
+    node_id: object,
+    node_type: object,
+    text: object,
+    status: object,
+    parents_json: object,
+    source_json: object,
+    removed_int: object,
+    created_at: object,
+    updated_at: object,
+) -> _NodeState:
+    """Strictly decode and validate one SQLite ``nodes`` row against write invariants (I5).
+
+    Any malformed JSON, wrong container/element type, out-of-range value, bad timestamp,
+    or invalid removed flag raises ``WorkingStoreError("store_unavailable")``.
+    """
+
+    parsed_seq: int | None = None
+    if seq is not None:
+        if type(seq) is not int or seq < 0:
+            raise WorkingStoreError("store_unavailable")
+        parsed_seq = seq
+
+    valid_id = _validate_node_id(node_id)
+    if valid_id is None:
+        raise WorkingStoreError("store_unavailable")
+
+    valid_type = _validate_node_type(node_type)
+    if valid_type is None:
+        raise WorkingStoreError("store_unavailable")
+
+    valid_text, text_err = _validate_text(text)
+    if text_err is not None or valid_text is None:
+        raise WorkingStoreError("store_unavailable")
+
+    valid_status = _validate_status(status)
+    if valid_status is None:
+        raise WorkingStoreError("store_unavailable")
+
+    if type(removed_int) is not int or removed_int not in (0, 1):
+        raise WorkingStoreError("store_unavailable")
+    is_removed = bool(removed_int)
+
+    if type(parents_json) is not str or type(source_json) is not str:
+        raise WorkingStoreError("store_unavailable")
+    try:
+        parents_raw = json.loads(parents_json)
+        source_raw = json.loads(source_json)
+    except (ValueError, TypeError) as exc:
+        raise WorkingStoreError("store_unavailable") from exc
+
+    if type(parents_raw) is not list or len(parents_raw) > MAX_PARENTS:
+        raise WorkingStoreError("store_unavailable")
+    parents: list[str] = []
+    for raw_pid in parents_raw:
+        pid = _validate_node_id(raw_pid)
+        if pid is None:
+            raise WorkingStoreError("store_unavailable")
+        parents.append(pid)
+
+    sources, src_err = _validate_sources(source_raw)
+    if src_err is not None or sources is None:
+        raise WorkingStoreError("store_unavailable")
+
+    if type(created_at) is not str or type(updated_at) is not str:
+        raise WorkingStoreError("store_unavailable")
+    try:
+        created_at.encode("utf-8")
+        updated_at.encode("utf-8")
+        _parse_ts(created_at)
+        _parse_ts(updated_at)
+    except (ValueError, UnicodeEncodeError) as exc:
+        raise WorkingStoreError("store_unavailable") from exc
+
+    return _NodeState(
+        seq=parsed_seq,
+        id=valid_id,
+        type=valid_type,
+        text=valid_text,
+        status=valid_status,
+        parents=parents,
+        source=sources,
+        removed=is_removed,
+        created_at=created_at,
+        updated_at=updated_at,
+    )
 
 
 class SqliteWorkingGraphStore:
@@ -722,43 +816,48 @@ class SqliteWorkingGraphStore:
         ref = validate_session_ref(session_ref)
         show_removed = validate_include_removed(include_removed)
 
-        dir_fd = self._open_working_dir_fd(create=False)
-        if dir_fd is None:
-            return {
-                "session_ref": ref,
-                "nodes": [],
-                "visible_nodes": 0,
-                "removed_nodes": 0,
-            }
         try:
-            file_id = self._stat_and_verify_existing_db(dir_fd, self.path.name)
-            if file_id is None:
+            dir_fd = self._open_working_dir_fd(create=False)
+            if dir_fd is None:
                 return {
                     "session_ref": ref,
                     "nodes": [],
                     "visible_nodes": 0,
                     "removed_nodes": 0,
                 }
-            if self.before_connect_hook is not None:
-                self.before_connect_hook()
-            self._verify_same_regular_file(dir_fd, self.path.name, file_id)
-            uri = f"{self.path.absolute().as_uri()}?mode=ro"
             try:
-                with closing(sqlite3.connect(uri, uri=True, timeout=5.0)) as conn:
-                    self._verify_same_regular_file(dir_fd, self.path.name, file_id)
-                    self._verify_meta_rows(conn)
-                    rows = conn.execute(
-                        "SELECT id, type, text, status, parents_json, source_json,"
-                        " removed, created_at, updated_at"
-                        " FROM nodes WHERE app = ? AND session_ref = ? ORDER BY seq ASC",
-                        (norm_app, ref),
-                    ).fetchall()
-            except WorkingStoreError:
-                raise
-            except (sqlite3.Error, OSError) as exc:
-                raise WorkingStoreError("store_unavailable") from exc
-        finally:
-            os.close(dir_fd)
+                file_id = self._stat_and_verify_existing_db(dir_fd, self.path.name)
+                if file_id is None:
+                    return {
+                        "session_ref": ref,
+                        "nodes": [],
+                        "visible_nodes": 0,
+                        "removed_nodes": 0,
+                    }
+                if self.before_connect_hook is not None:
+                    self.before_connect_hook()
+                self._verify_same_regular_file(dir_fd, self.path.name, file_id)
+                uri = f"{self.path.absolute().as_uri()}?mode=ro"
+                try:
+                    with closing(sqlite3.connect(uri, uri=True, timeout=5.0)) as conn:
+                        self._verify_same_regular_file(dir_fd, self.path.name, file_id)
+                        self._verify_meta_rows(conn)
+                        rows = conn.execute(
+                            "SELECT id, type, text, status, parents_json, source_json,"
+                            " removed, created_at, updated_at"
+                            " FROM nodes WHERE app = ? AND session_ref = ? ORDER BY seq ASC",
+                            (norm_app, ref),
+                        ).fetchall()
+                except WorkingStoreError:
+                    raise
+                except (sqlite3.Error, OSError) as exc:
+                    raise WorkingStoreError("store_unavailable") from exc
+            finally:
+                os.close(dir_fd)
+        except WorkingStoreError:
+            raise
+        except OSError as exc:
+            raise WorkingStoreError("store_unavailable") from exc
 
         nodes_out: list[dict[str, Any]] = []
         visible_count = 0
@@ -774,32 +873,36 @@ class SqliteWorkingGraphStore:
             created_at,
             updated_at,
         ) in rows:
-            is_removed = bool(removed_int)
-            if is_removed:
+            state = _decode_node_row(
+                seq=None,
+                node_id=node_id,
+                node_type=node_type,
+                text=text,
+                status=status,
+                parents_json=parents_json,
+                source_json=source_json,
+                removed_int=removed_int,
+                created_at=created_at,
+                updated_at=updated_at,
+            )
+            if state.removed:
                 removed_count += 1
             else:
                 visible_count += 1
-            if is_removed and not show_removed:
+            if state.removed and not show_removed:
                 continue
-            try:
-                parents = json.loads(parents_json)
-                source = json.loads(source_json)
-            except (ValueError, TypeError) as exc:
-                raise WorkingStoreError("store_unavailable") from exc
-            if not isinstance(parents, list) or not isinstance(source, list):
-                raise WorkingStoreError("store_unavailable")
             entry: dict[str, Any] = {
-                "id": str(node_id),
-                "type": str(node_type),
-                "text": str(text),
-                "status": str(status),
-                "parents": list(parents),
-                "source": list(source),
-                "created_at": str(created_at),
-                "updated_at": str(updated_at),
+                "id": state.id,
+                "type": state.type,
+                "text": state.text,
+                "status": state.status,
+                "parents": list(state.parents),
+                "source": list(state.source),
+                "created_at": state.created_at,
+                "updated_at": state.updated_at,
             }
             if show_removed:
-                entry["removed"] = is_removed
+                entry["removed"] = state.removed
             nodes_out.append(entry)
 
         return {
@@ -817,40 +920,45 @@ class SqliteWorkingGraphStore:
         so tampered or unreadable stores surface as ``WorkingStoreError``.
         """
 
-        dir_fd = self._open_working_dir_fd(create=False)
-        if dir_fd is None:
-            return []
         try:
-            file_id = self._stat_and_verify_existing_db(dir_fd, self.path.name)
-            if file_id is None:
+            dir_fd = self._open_working_dir_fd(create=False)
+            if dir_fd is None:
                 return []
-            if self.before_connect_hook is not None:
-                self.before_connect_hook()
-            self._verify_same_regular_file(dir_fd, self.path.name, file_id)
-            uri = f"{self.path.absolute().as_uri()}?mode=ro"
             try:
-                with closing(sqlite3.connect(uri, uri=True, timeout=5.0)) as conn:
-                    self._verify_same_regular_file(dir_fd, self.path.name, file_id)
-                    self._verify_meta_rows(conn)
-                    try:
-                        norm_app = validate_app_identity(app)
-                        ref = validate_session_ref(session_ref)
-                    except WorkingRequestError:
-                        return []
-                    rows = conn.execute(
-                        "SELECT id, type, text, status, parents_json, source_json,"
-                        " created_at, updated_at"
-                        " FROM nodes"
-                        " WHERE app = ? AND session_ref = ? AND removed = 0"
-                        " ORDER BY seq ASC",
-                        (norm_app, ref),
-                    ).fetchall()
-            except WorkingStoreError:
-                raise
-            except (sqlite3.Error, OSError) as exc:
-                raise WorkingStoreError("store_unavailable") from exc
-        finally:
-            os.close(dir_fd)
+                file_id = self._stat_and_verify_existing_db(dir_fd, self.path.name)
+                if file_id is None:
+                    return []
+                if self.before_connect_hook is not None:
+                    self.before_connect_hook()
+                self._verify_same_regular_file(dir_fd, self.path.name, file_id)
+                uri = f"{self.path.absolute().as_uri()}?mode=ro"
+                try:
+                    with closing(sqlite3.connect(uri, uri=True, timeout=5.0)) as conn:
+                        self._verify_same_regular_file(dir_fd, self.path.name, file_id)
+                        self._verify_meta_rows(conn)
+                        try:
+                            norm_app = validate_app_identity(app)
+                            ref = validate_session_ref(session_ref)
+                        except WorkingRequestError:
+                            return []
+                        rows = conn.execute(
+                            "SELECT id, type, text, status, parents_json, source_json,"
+                            " removed, created_at, updated_at"
+                            " FROM nodes"
+                            " WHERE app = ? AND session_ref = ?"
+                            " ORDER BY seq ASC",
+                            (norm_app, ref),
+                        ).fetchall()
+                except WorkingStoreError:
+                    raise
+                except (sqlite3.Error, OSError) as exc:
+                    raise WorkingStoreError("store_unavailable") from exc
+            finally:
+                os.close(dir_fd)
+        except WorkingStoreError:
+            raise
+        except OSError as exc:
+            raise WorkingStoreError("store_unavailable") from exc
 
         nodes_out: list[dict[str, Any]] = []
         for (
@@ -860,26 +968,34 @@ class SqliteWorkingGraphStore:
             status,
             parents_json,
             source_json,
+            removed_int,
             created_at,
             updated_at,
         ) in rows:
-            try:
-                parents = json.loads(parents_json)
-                source = json.loads(source_json)
-            except (ValueError, TypeError) as exc:
-                raise WorkingStoreError("store_unavailable") from exc
-            if not isinstance(parents, list) or not isinstance(source, list):
-                raise WorkingStoreError("store_unavailable")
+            state = _decode_node_row(
+                seq=None,
+                node_id=node_id,
+                node_type=node_type,
+                text=text,
+                status=status,
+                parents_json=parents_json,
+                source_json=source_json,
+                removed_int=removed_int,
+                created_at=created_at,
+                updated_at=updated_at,
+            )
+            if state.removed:
+                continue
             nodes_out.append(
                 {
-                    "id": str(node_id),
-                    "type": str(node_type),
-                    "text": str(text),
-                    "status": str(status),
-                    "parents": list(parents),
-                    "source": list(source),
-                    "created_at": str(created_at),
-                    "updated_at": str(updated_at),
+                    "id": state.id,
+                    "type": state.type,
+                    "text": state.text,
+                    "status": state.status,
+                    "parents": list(state.parents),
+                    "source": list(state.source),
+                    "created_at": state.created_at,
+                    "updated_at": state.updated_at,
                 }
             )
         return nodes_out
@@ -897,26 +1013,31 @@ class SqliteWorkingGraphStore:
         ref = validate_session_ref(session_ref)
         op_list = validate_ops_container(ops)
 
-        dir_fd = self._open_working_dir_fd(create=True)
-        assert dir_fd is not None
         try:
-            file_id = self._stat_and_verify_existing_db(dir_fd, self.path.name)
-            if file_id is None:
-                file_id = self._initialize_new_store(dir_fd, self.path.name)
-            else:
-                self._verify_meta_kind_ro(dir_fd, self.path.name, file_id)
-                self._tighten_file_permissions(dir_fd, self.path.name, file_id)
+            dir_fd = self._open_working_dir_fd(create=True)
+            assert dir_fd is not None
+            try:
+                file_id = self._stat_and_verify_existing_db(dir_fd, self.path.name)
+                if file_id is None:
+                    file_id = self._initialize_new_store(dir_fd, self.path.name)
+                else:
+                    self._verify_meta_kind_ro(dir_fd, self.path.name, file_id)
+                    self._tighten_file_permissions(dir_fd, self.path.name, file_id)
 
-            self._verify_same_regular_file(dir_fd, self.path.name, file_id)
-            return self._execute_update_tx(
-                dir_fd=dir_fd,
-                file_id=file_id,
-                app=norm_app,
-                session_ref=ref,
-                op_list=op_list,
-            )
-        finally:
-            os.close(dir_fd)
+                self._verify_same_regular_file(dir_fd, self.path.name, file_id)
+                return self._execute_update_tx(
+                    dir_fd=dir_fd,
+                    file_id=file_id,
+                    app=norm_app,
+                    session_ref=ref,
+                    op_list=op_list,
+                )
+            finally:
+                os.close(dir_fd)
+        except (WorkingRequestError, WorkingStoreError):
+            raise
+        except OSError as exc:
+            raise WorkingStoreError("store_unavailable") from exc
 
     def _execute_update_tx(
         self,
@@ -969,22 +1090,19 @@ class SqliteWorkingGraphStore:
                     created_at,
                     updated_at,
                 ) in rows:
-                    parents_val = json.loads(parents_json)
-                    source_val = json.loads(source_json)
-                    if not isinstance(parents_val, list) or not isinstance(source_val, list):
-                        raise WorkingStoreError("store_unavailable")
-                    nodes[str(node_id)] = _NodeState(
-                        seq=int(seq),
-                        id=str(node_id),
-                        type=str(node_type),
-                        text=str(text),
-                        status=str(status),
-                        parents=list(parents_val),
-                        source=list(source_val),
-                        removed=bool(removed_int),
-                        created_at=str(created_at),
-                        updated_at=str(updated_at),
+                    state = _decode_node_row(
+                        seq=seq,
+                        node_id=node_id,
+                        node_type=node_type,
+                        text=text,
+                        status=status,
+                        parents_json=parents_json,
+                        source_json=source_json,
+                        removed_int=removed_int,
+                        created_at=created_at,
+                        updated_at=updated_at,
                     )
+                    nodes[state.id] = state
 
                 results: list[dict[str, Any]] = []
                 any_succeeded = False
