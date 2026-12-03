@@ -17,7 +17,6 @@ from memfw.context import WRITEBACK_GENERATORS
 from memfw.core.repository import Repository
 from memfw.mcp.server import Gateway
 from memfw.runtime.runtime import Runtime, build_runtime
-from memfw.runtime.usage import RuntimeOptions
 from memfw.working.store import SqliteWorkingGraphStore, working_store_path
 
 
@@ -811,9 +810,11 @@ def test_closing_explicit_null_session_ref_matches_omitted_runtime_and_mcp(
 
 
 @pytest.mark.xfail(strict=True, reason="add-remember-router not merged yet")
-def test_closing_suggestion_accepted_by_remember_router(tmp_path: Path) -> None:
-    """Spec scenario: 建议能原样交给 remember (strict xfail until add-remember-router lands)."""
-
+def test_closing_suggestion_accepted_by_remember_router(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Pass a working closing suggestion through the real remember tool."""
+    monkeypatch.setenv("MEMFW_REMEMBER_ROUTER", "shadow")
     vault, working_db = _write_vault(tmp_path, extended=True, working=True)
     store = SqliteWorkingGraphStore(working_db, vault_root=vault)
     store.update(
@@ -825,23 +826,22 @@ def test_closing_suggestion_accepted_by_remember_router(tmp_path: Path) -> None:
                 "id": "f1",
                 "type": "finding",
                 "text": "Keepalive timeout matches proxy idle limit",
-                "source": ["kh:notes/example.md#L3"],
+                "source": ["file:src/example.py#L3"],
             }
         ],
     )
-    rt = _make_runtime(vault)
-    resp = rt.memory_context(
-        v=2, phase="closing", session_ref="wg-1", app="claude-code", now=_fixed_now()
+    gateway = _make_gateway(vault)
+    is_error, closing = _call_tool(
+        gateway, "memory_context", {"v": 2, "phase": "closing", "session_ref": "wg-1"}
     )
-    suggestion = resp["writeback"]["suggestions"][0]
+    assert not is_error, closing
+    assert closing["writeback"]["generator"] == "working"
+    suggestion = closing["writeback"]["suggestions"][0]
+    assert suggestion["evidence"] == ["file:src/example.py#L3", "wg:wg-1/f1"]
 
-    # When add-remember-router lands, Runtime.remember will accept kind + evidence verbatim.
-    opts = RuntimeOptions()
-    assert hasattr(opts, "remember_router_mode"), "remember router not merged yet"
-    remember_fn = getattr(rt, "remember", None)
-    assert callable(remember_fn)
-    remember_fn(
-        text=suggestion["text"],
-        kind=suggestion["kind"],
-        evidence=suggestion["evidence"],
+    is_error, result = _call_tool(
+        gateway, "remember", {key: suggestion[key] for key in ("text", "kind", "evidence")}
     )
+    assert not is_error, result
+    assert result["authority"] is False
+    assert (vault / result["staged_candidate"]).is_file()
