@@ -676,7 +676,7 @@ def test_package_metadata_exports_and_ast_import_isolation() -> None:
     project = data["project"]
     assert project["name"] == "memfw-adapter-remote"
     assert project["version"] == "0.1.0"
-    assert project["dependencies"] == ["memfw-ports==0.4.0", "PyYAML==6.0.3"]
+    assert project["dependencies"] == ["memfw-ports==0.5.0", "PyYAML==6.0.3"]
     assert project["entry-points"]["memfw.adapters"] == {"remote": "memfw_adapter_remote:SPEC"}
 
     stdlib = set(sys.stdlib_module_names) | {"__future__"}

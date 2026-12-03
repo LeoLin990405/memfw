@@ -967,7 +967,7 @@ def test_package_metadata_entry_points_and_isolation() -> None:
     project = data["project"]
     assert project["version"] == memfw_adapter_qmd.__version__ == "0.1.2"
     assert project["dependencies"] == [
-        "memfw-ports==0.4.0",
+        "memfw-ports==0.5.0",
         "memfw-catalog-contract==0.1.0",
         "PyYAML==6.0.3",
     ]

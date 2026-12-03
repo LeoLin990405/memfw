@@ -830,7 +830,7 @@ def test_check_entailment_checker_refuses() -> None:
 
 
 def test_versions() -> None:
-    assert PORTS_API_VERSION == "0.4.0"
+    assert PORTS_API_VERSION == "0.5.0"
     assert PORT_VERSIONS["EntailmentChecker"] == 1
     for name in ("WikiPage", "WikiClaim", "EntailmentChecker", "parse_wiki_page"):
         assert name in ports.__all__
