@@ -420,3 +420,265 @@ def test_c2_hardlinked_journal_sidecar_rejected_without_modifying_vault(
     assert sorted(p.name for p in vault.iterdir()) == vault_files_before
     assert vault_file.read_bytes() == bytes_before
     assert (os.stat(vault_file).st_mode & 0o777) == mode_before
+
+
+# ---------------------------------------------------------------------------
+# Step 3: I1 + Ruling 3 (working_total_limit atomic) & I7 (clock rollback)
+# ---------------------------------------------------------------------------
+
+
+def test_i1_single_session_soft_delete_hits_working_total_limit_atomically(
+    tmp_path: Path,
+) -> None:
+    """I1 + Ruling 3: current session cannot exceed max_rows; over-limit batch rolls back."""
+    from memfw.ports.working import WorkingRequestError
+
+    _home, _vault, store = _make_store(tmp_path, max_rows=1000)
+
+    # Accumulate 999 soft-deleted rows + 1 visible row = 1000 rows in one session.
+    node_idx = 0
+    for _round in range(20):
+        batch_size = 50
+        add_ops = [
+            {
+                "op": "add",
+                "id": f"n{node_idx + i}",
+                "type": "finding",
+                "text": f"row {node_idx + i}",
+            }
+            for i in range(batch_size)
+        ]
+        res = store.update(app="appx", session_ref="s-solo", ops=add_ops)
+        assert all(item["ok"] for item in res["results"])
+        # Keep the final node visible on the last round to test atomic edit rollback.
+        to_remove = batch_size - 1 if _round == 19 else batch_size
+        if to_remove > 0:
+            rm_ops = [{"op": "remove", "id": f"n{node_idx + i}"} for i in range(to_remove)]
+            rm_res = store.update(app="appx", session_ref="s-solo", ops=rm_ops)
+            assert all(item["ok"] for item in rm_res["results"])
+        node_idx += batch_size
+
+    state_before = store.read(app="appx", session_ref="s-solo", include_removed=True)
+    assert state_before["visible_nodes"] == 1
+    assert state_before["removed_nodes"] == 999
+
+    # Mixed batch: edit existing visible node + add 1 new node (1001 > 1000) -> atomic reject!
+    with pytest.raises(WorkingRequestError, match=r"^working_total_limit$"):
+        store.update(
+            app="appx",
+            session_ref="s-solo",
+            ops=[
+                {"op": "edit", "id": "n999", "text": "must-be-rolled-back"},
+                {"op": "add", "id": "n1000", "type": "finding", "text": "overflow"},
+            ],
+        )
+
+    state_after = store.read(app="appx", session_ref="s-solo", include_removed=True)
+    assert state_after["visible_nodes"] == 1
+    assert state_after["removed_nodes"] == 999
+    visible = store.read(app="appx", session_ref="s-solo")["nodes"]
+    assert len(visible) == 1
+    assert visible[0]["id"] == "n999"
+    assert visible[0]["text"] == "row 999"
+
+    # Pure edit without adding new rows still succeeds at exactly max_rows.
+    edit_res = store.update(
+        app="appx",
+        session_ref="s-solo",
+        ops=[{"op": "edit", "id": "n999", "text": "edited-in-place"}],
+    )
+    assert edit_res["results"] == [{"index": 0, "ok": True}]
+    assert store.read(app="appx", session_ref="s-solo")["nodes"][0]["text"] == "edited-in-place"
+
+
+def test_i1_atomic_rollback_preserves_other_sessions_when_current_alone_exceeds_limit(
+    tmp_path: Path,
+) -> None:
+    """I1 + Ruling 3: if current session alone exceeds max_rows, other sessions are NOT evicted."""
+    from datetime import timedelta
+
+    from memfw.ports.working import WorkingRequestError
+
+    now = [NOW]
+    _home, _vault, store = _make_store(tmp_path, max_rows=1000, clock=lambda: now[0])
+
+    # Seed another older session with 50 rows.
+    store.update(
+        app="appx",
+        session_ref="s-other",
+        ops=[
+            {"op": "add", "id": f"o{i}", "type": "finding", "text": f"other {i}"} for i in range(50)
+        ],
+    )
+    now[0] = NOW + timedelta(minutes=1)
+
+    # Seed current session with 950 rows (total = 1000).
+    for batch in range(19):
+        add_ops = [
+            {"op": "add", "id": f"c{batch * 50 + i}", "type": "finding", "text": f"cur {i}"}
+            for i in range(50)
+        ]
+        store.update(app="appx", session_ref="s-cur", ops=add_ops)
+        rm_ops = [{"op": "remove", "id": f"c{batch * 50 + i}"} for i in range(50)]
+        store.update(app="appx", session_ref="s-cur", ops=rm_ops)
+
+    # Adding 20 rows fits (970 <= 1000) once s-other (50) is evicted.
+    ok_res = store.update(
+        app="appx",
+        session_ref="s-cur",
+        ops=[
+            {"op": "add", "id": f"fit{i}", "type": "finding", "text": f"fit {i}"} for i in range(20)
+        ],
+    )
+    assert all(r["ok"] for r in ok_res["results"])
+    assert store.read(app="appx", session_ref="s-other")["nodes"] == []
+
+    # Re-add s-keep (20 rows, total 990), then try adding 40 rows to s-cur (1010 > 1000).
+    now[0] = NOW + timedelta(minutes=2)
+    store.update(
+        app="appx",
+        session_ref="s-keep",
+        ops=[
+            {"op": "add", "id": f"k{i}", "type": "finding", "text": f"keep {i}"} for i in range(20)
+        ],
+    )
+    now[0] = NOW + timedelta(minutes=3)
+    with pytest.raises(WorkingRequestError, match=r"^working_total_limit$"):
+        store.update(
+            app="appx",
+            session_ref="s-cur",
+            ops=[
+                {"op": "add", "id": f"ov{i}", "type": "finding", "text": f"overflow {i}"}
+                for i in range(40)
+            ],
+        )
+    # s-keep MUST survive because the rejected transaction rolled back completely.
+    assert len(store.read(app="appx", session_ref="s-keep")["nodes"]) == 20
+
+
+def test_i7_clock_rollback_does_not_regress_session_watermark(tmp_path: Path) -> None:
+    """I7: clock rollback on existing session never ages its retention watermark backward."""
+    from datetime import timedelta
+
+    now = [NOW]
+    _home, _vault, store = _make_store(tmp_path, max_age_days=30, clock=lambda: now[0])
+
+    # Create s1 at T.
+    store.update(
+        app="appx",
+        session_ref="s1",
+        ops=[{"op": "add", "id": "g1", "type": "goal", "text": "initial"}],
+    )
+
+    # Roll clock back to T - 7 days and edit + add in s1.
+    now[0] = NOW - timedelta(days=7)
+    store.update(
+        app="appx",
+        session_ref="s1",
+        ops=[
+            {"op": "edit", "id": "g1", "text": "edited during rollback"},
+            {"op": "add", "id": "f1", "type": "finding", "text": "added during rollback"},
+        ],
+    )
+
+    # Verify sessions.last_written_epoch remained at T (did NOT regress to T - 7d).
+    with sqlite3.connect(store.path) as conn:
+        row = conn.execute(
+            "SELECT last_written_epoch FROM sessions WHERE app = ? AND session_ref = ?",
+            ("appx", "s1"),
+        ).fetchone()
+    assert row is not None
+    assert row[0] == pytest.approx(NOW.timestamp())
+
+    # Advance clock to T + 24 days (24 < 30 days since T, but 31 > 30 days since T - 7d).
+    now[0] = NOW + timedelta(days=24)
+    store.update(
+        app="appx",
+        session_ref="s2",
+        ops=[{"op": "add", "id": "g2", "type": "goal", "text": "other session"}],
+    )
+
+    # s1 MUST survive because its watermark did not move backward!
+    s1_nodes = store.read(app="appx", session_ref="s1")["nodes"]
+    assert [n["id"] for n in s1_nodes] == ["g1", "f1"]
+
+
+def test_i7_clock_sampled_after_write_lock_preserves_commit_order(tmp_path: Path) -> None:
+    """I7: waiting writer samples clock after acquiring BEGIN IMMEDIATE, not before."""
+    from datetime import timedelta
+
+    home, vault, seed = _make_store(tmp_path)
+    seed.update(
+        app="appx",
+        session_ref="s1",
+        ops=[{"op": "add", "id": "g0", "type": "goal", "text": "seed"}],
+    )
+
+    entered_commit = threading.Event()
+    release_commit = threading.Event()
+    clock_val = [NOW + timedelta(seconds=10)]
+
+    def pause_tx1(_conn: sqlite3.Connection) -> None:
+        entered_commit.set()
+        assert release_commit.wait(timeout=10.0)
+
+    store1 = SqliteWorkingGraphStore(
+        seed.path,
+        vault_root=vault,
+        home=home,
+        clock=lambda: clock_val[0],
+        before_commit_hook=pause_tx1,
+    )
+    store2 = SqliteWorkingGraphStore(
+        seed.path,
+        vault_root=vault,
+        home=home,
+        clock=lambda: clock_val[0],
+    )
+
+    err1: list[BaseException] = []
+    err2: list[BaseException] = []
+
+    def run1() -> None:
+        try:
+            store1.update(
+                app="appx",
+                session_ref="s1",
+                ops=[{"op": "add", "id": "g1", "type": "finding", "text": "tx1"}],
+            )
+        except BaseException as exc:  # pragma: no cover
+            err1.append(exc)
+
+    def run2() -> None:
+        try:
+            store2.update(
+                app="appx",
+                session_ref="s1",
+                ops=[{"op": "add", "id": "g2", "type": "finding", "text": "tx2"}],
+            )
+        except BaseException as exc:  # pragma: no cover
+            err2.append(exc)
+
+    t1 = threading.Thread(target=run1)
+    t1.start()
+    assert entered_commit.wait(timeout=5.0)
+
+    # Start t2 while t1 holds BEGIN IMMEDIATE; advance clock BEFORE releasing t1.
+    t2 = threading.Thread(target=run2)
+    t2.start()
+    threading.Event().wait(0.15)
+    t_after = NOW + timedelta(seconds=60)
+    clock_val[0] = t_after
+    release_commit.set()
+
+    t1.join(timeout=10.0)
+    t2.join(timeout=10.0)
+    assert not err1 and not err2
+
+    with sqlite3.connect(seed.path) as conn:
+        row = conn.execute(
+            "SELECT last_written_epoch FROM sessions WHERE app = ? AND session_ref = ?",
+            ("appx", "s1"),
+        ).fetchone()
+    assert row is not None
+    assert row[0] == pytest.approx(t_after.timestamp())

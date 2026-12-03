@@ -927,11 +927,6 @@ class SqliteWorkingGraphStore:
         session_ref: str,
         op_list: list[Any],
     ) -> dict[str, Any]:
-        moment = self.clock().astimezone(UTC)
-        now_iso = _format_ts(moment)
-        now_epoch = moment.timestamp()
-        cutoff_epoch = (moment - timedelta(days=self.max_age_days)).timestamp()
-
         if self.before_connect_hook is not None:
             self.before_connect_hook()
         self._verify_same_regular_file(dir_fd, self.path.name, file_id)
@@ -947,6 +942,13 @@ class SqliteWorkingGraphStore:
             conn.execute("BEGIN IMMEDIATE")
             try:
                 self._verify_meta_rows(conn)
+
+                # Sample retention/write clock AFTER acquiring the write lock so
+                # lock-wait ordering never moves a session's watermark backward (I7).
+                moment = self.clock().astimezone(UTC)
+                now_iso = _format_ts(moment)
+                now_epoch = moment.timestamp()
+                cutoff_epoch = (moment - timedelta(days=self.max_age_days)).timestamp()
 
                 rows = conn.execute(
                     "SELECT seq, id, type, text, status, parents_json, source_json,"
@@ -1033,18 +1035,30 @@ class SqliteWorkingGraphStore:
                             ),
                         )
 
+                new_rows_added = sum(1 for state in nodes.values() if state.is_new)
+
                 if any_succeeded:
                     conn.execute(
                         "INSERT INTO sessions"
                         " (app, session_ref, last_written_at, last_written_epoch)"
                         " VALUES (?, ?, ?, ?)"
                         " ON CONFLICT(app, session_ref) DO UPDATE SET"
-                        " last_written_at = excluded.last_written_at,"
-                        " last_written_epoch = excluded.last_written_epoch",
+                        " last_written_at = CASE"
+                        "   WHEN excluded.last_written_epoch > sessions.last_written_epoch"
+                        "   THEN excluded.last_written_at"
+                        "   ELSE sessions.last_written_at"
+                        " END,"
+                        " last_written_epoch = MAX("
+                        "   sessions.last_written_epoch, excluded.last_written_epoch"
+                        " )",
                         (app, session_ref, now_iso, now_epoch),
                     )
 
                 self._prune_in_tx(conn, app, session_ref, cutoff_epoch)
+                if new_rows_added > 0:
+                    remaining_rows = int(conn.execute("SELECT COUNT(*) FROM nodes").fetchone()[0])
+                    if remaining_rows > self.max_rows:
+                        raise WorkingRequestError("working_total_limit")
                 self._verify_same_regular_file(dir_fd, self.path.name, file_id)
                 if self.before_commit_hook is not None:
                     self.before_commit_hook(conn)
@@ -1055,7 +1069,7 @@ class SqliteWorkingGraphStore:
                 except sqlite3.Error:
                     pass
                 raise
-        except WorkingStoreError:
+        except (WorkingRequestError, WorkingStoreError):
             raise
         except (sqlite3.Error, OSError, ValueError, TypeError) as exc:
             raise WorkingStoreError("store_unavailable") from exc
