@@ -198,6 +198,8 @@ def validate_context_call(
     budgets_val = _validate_slot_budgets(version, slot_budgets, known_slots)
 
     if phase_val == "query":
+        if RECALL_SLOT not in known_slots:
+            raise ValueError("invalid_argument:phase:recall_disabled")
         if slots is not None:
             if (
                 not isinstance(slots, list)
@@ -207,19 +209,13 @@ def validate_context_call(
                 raise ValueError("invalid_argument:slots:phase_mismatch")
             if len(set(slots)) != len(slots):
                 raise ValueError("invalid_argument:slots:phase_mismatch")
+            known_set = set(known_slots)
             for item in slots:
                 allowed = _slot_allowed_in_phase(item, "query", optional_slot_specs)
-                if allowed is False:
+                if allowed is not True or item not in known_set:
                     raise ValueError("invalid_argument:slots:phase_mismatch")
-            if RECALL_SLOT in slots and RECALL_SLOT not in known_slots:
-                raise ValueError("invalid_argument:phase:recall_disabled")
             names = slots_request(version, slots, known_slots)
-            for name in names:
-                if _slot_allowed_in_phase(name, "query", optional_slot_specs) is not True:
-                    raise ValueError("invalid_argument:slots:phase_mismatch")
         else:
-            if RECALL_SLOT not in known_slots:
-                raise ValueError("invalid_argument:phase:recall_disabled")
             names = (RECALL_SLOT,)
         query_val: str | None = _validate_required_query(query)
     elif phase_val == "start":
