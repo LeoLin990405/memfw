@@ -1,0 +1,893 @@
+"""Unit and end-to-end tests for notebook catalog sync (D3).
+
+Uses a self-contained inline fake MCP stdio server written into ``tmp_path`` so
+these tests run standalone without external fixtures or real network access.
+All fixtures, titles, tokens, and identifiers are strictly synthetic.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import stat
+import sys
+import threading
+import time
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import Any
+
+import pytest
+from memfw_adapter_notebook_catalog.mcp_client import (
+    ALLOWED_READ_TOOLS,
+    McpStdioClient,
+    McpSyncError,
+)
+from memfw_adapter_notebook_catalog.snapshot import (
+    LOCK_FILENAME,
+    META_FILENAME,
+    SCHEMA_VERSION,
+    SnapshotError,
+    acquire_sync_lock,
+    load_snapshot,
+    read_snapshot_meta,
+)
+from memfw_adapter_notebook_catalog.sync import (
+    EXIT_BAD_ARGS,
+    EXIT_ERROR,
+    EXIT_NO_SNAPSHOT,
+    EXIT_OK,
+    EXIT_TEMPFAIL,
+    RateLimiter,
+    format_status,
+    main,
+    parse_argv,
+    run_sync,
+)
+
+FAKE_SERVER_SOURCE = '''\
+import json
+import sys
+import time
+from pathlib import Path
+
+config = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+log_path = Path(sys.argv[2])
+tool_counts = {}
+source_counts_by_nb = {}
+
+
+def record(entry):
+    with log_path.open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps(entry, ensure_ascii=False) + "\\n")
+
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj, ensure_ascii=False) + "\\n")
+    sys.stdout.flush()
+
+
+for raw in sys.stdin:
+    line = raw.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    method = msg.get("method")
+    req_id = msg.get("id")
+    params = msg.get("params") or {}
+
+    if method == "initialize":
+        record({"method": "initialize"})
+        marker = config.get("ready_marker")
+        if marker:
+            Path(marker).write_text("ready", encoding="utf-8")
+        delay = float(config.get("init_delay", 0.0))
+        if delay > 0:
+            time.sleep(delay)
+        send(
+            {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {
+                    "protocolVersion": "2025-06-18",
+                    "capabilities": {"tools": {}},
+                    "serverInfo": {"name": "synthetic-mcp", "version": "0.1.0"},
+                },
+            }
+        )
+        continue
+
+    if method == "notifications/initialized":
+        record({"method": "notifications/initialized"})
+        continue
+
+    if method == "tools/list":
+        record({"method": "tools/list"})
+        tools = [
+            {"name": "list_notebooks"},
+            {"name": "list_sources"},
+            {"name": "get_notebook"},
+            {"name": "get_source"},
+            {"name": "create_notebook"},
+            {"name": "create_source"},
+            {"name": "update_notebook"},
+        ]
+        send({"jsonrpc": "2.0", "id": req_id, "result": {"tools": tools}})
+        continue
+
+    if method == "tools/call":
+        name = params.get("name", "")
+        args = params.get("arguments") or {}
+        tool_counts[name] = tool_counts.get(name, 0) + 1
+        call_no = tool_counts[name]
+        record({"method": "tools/call", "tool": name, "arguments": args, "call_no": call_no})
+
+        if config.get("ping_before_first_tool") and call_no == 1 and name == "list_notebooks":
+            send({"jsonrpc": "2.0", "id": "srv-ping-1", "method": "ping", "params": {}})
+
+        if name == "list_notebooks":
+            if config.get("emit_stderr_secret"):
+                sys.stderr.write(config["emit_stderr_secret"] + "\\n")
+                sys.stderr.flush()
+            err = config.get("list_notebooks_error")
+            if err:
+                if err.get("jsonrpc"):
+                    send({"jsonrpc": "2.0", "id": req_id, "error": err["jsonrpc"]})
+                else:
+                    send({"jsonrpc": "2.0", "id": req_id, "result": err["result"]})
+                continue
+            bad = config.get("bad_notebooks_result")
+            if bad is not None:
+                send({"jsonrpc": "2.0", "id": req_id, "result": bad})
+                continue
+            page_token = args.get("pageToken", "")
+            pages = config.get("notebook_pages") or {}
+            page = pages.get(page_token, {"notebooks": []})
+            send({"jsonrpc": "2.0", "id": req_id, "result": {"structuredContent": page}})
+            continue
+
+        if name == "list_sources":
+            fail_on = config.get("fail_list_sources_on")
+            if fail_on is not None and call_no == fail_on:
+                send(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "result": {
+                            "isError": True,
+                            "content": [{"type": "text", "text": "synthetic server error"}],
+                        },
+                    }
+                )
+                continue
+
+            rl_cfg = config.get("rate_limit_sources")
+            if rl_cfg:
+                target_nb = rl_cfg.get("notebook")
+                nb_name = args.get("notebook", "")
+                if target_nb is None or nb_name == target_nb:
+                    source_counts_by_nb[nb_name] = source_counts_by_nb.get(nb_name, 0) + 1
+                    if source_counts_by_nb[nb_name] <= int(rl_cfg.get("times", 0)):
+                        if rl_cfg.get("as_jsonrpc_error"):
+                            send(
+                                {
+                                    "jsonrpc": "2.0",
+                                    "id": req_id,
+                                    "error": {
+                                        "code": 429,
+                                        "message": "RESOURCE_EXHAUSTED: slow down",
+                                    },
+                                }
+                            )
+                        else:
+                            send(
+                                {
+                                    "jsonrpc": "2.0",
+                                    "id": req_id,
+                                    "result": {
+                                        "isError": True,
+                                        "content": [
+                                            {
+                                                "type": "text",
+                                                "text": "HTTP 429 RESOURCE_EXHAUSTED",
+                                            }
+                                        ],
+                                    },
+                                }
+                            )
+                        continue
+
+            bad_src = config.get("bad_sources_result")
+            if bad_src is not None:
+                send({"jsonrpc": "2.0", "id": req_id, "result": bad_src})
+                continue
+
+            nb_name = args.get("notebook", "")
+            page_token = args.get("pageToken", "")
+            src_pages = (config.get("source_pages") or {}).get(nb_name, {})
+            page = src_pages.get(page_token, {"sources": []})
+            send({"jsonrpc": "2.0", "id": req_id, "result": {"structuredContent": page}})
+            continue
+
+        send(
+            {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": {"code": -32601, "message": "unknown tool"},
+            }
+        )
+'''
+
+
+def _write_fake_server(
+    tmp_path: Path, config: dict[str, Any], *, tag: str = "default"
+) -> tuple[list[str], Path]:
+    script = tmp_path / "fake_mcp_server.py"
+    if not script.exists():
+        script.write_text(FAKE_SERVER_SOURCE, encoding="utf-8")
+    cfg_path = tmp_path / f"cfg_{tag}.json"
+    log_path = tmp_path / f"log_{tag}.jsonl"
+    cfg_path.write_text(json.dumps(config, ensure_ascii=False), encoding="utf-8")
+    if log_path.exists():
+        log_path.unlink()
+    return [sys.executable, str(script), str(cfg_path), str(log_path)], log_path
+
+
+def _read_call_log(log_path: Path) -> list[dict[str, Any]]:
+    if not log_path.exists():
+        return []
+    return [
+        json.loads(line)
+        for line in log_path.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+
+
+def _paged_fixture() -> dict[str, Any]:
+    """Synthetic account: 3 notebook pages (7 notebooks total), 0-4 sources each."""
+    return {
+        "ping_before_first_tool": True,
+        "notebook_pages": {
+            "": {
+                "notebooks": [
+                    {
+                        "name": "notebooks/nb-01",
+                        "displayName": "Synthetic Botany Field Guide",
+                        "createTime": "2026-01-01T00:00:00Z",
+                    },
+                    {
+                        "name": "notebooks/nb-02",
+                        "displayName": "Synthetic Ceramics Glaze Recipes",
+                        "createTime": "2026-01-02T00:00:00Z",
+                    },
+                    {
+                        "name": "notebooks/nb-03",
+                        "displayName": "Synthetic Maritime Navigation",
+                        "createTime": "2026-01-03T00:00:00Z",
+                    },
+                ],
+                "nextPageToken": "nb-p2",
+            },
+            "nb-p2": {
+                "notebooks": [
+                    {
+                        "name": "notebooks/nb-04",
+                        "displayName": "Synthetic Acoustic Luthiery",
+                        "createTime": "2026-01-04T00:00:00Z",
+                    },
+                    {
+                        "name": "notebooks/nb-05",
+                        "displayName": "Synthetic Alpine Weather Logs",
+                        "createTime": "2026-01-05T00:00:00Z",
+                    },
+                ],
+                "nextPageToken": "nb-p3",
+            },
+            "nb-p3": {
+                "notebooks": [
+                    {
+                        "name": "notebooks/nb-06",
+                        "displayName": "Synthetic Typography Grids",
+                        "createTime": "2026-01-06T00:00:00Z",
+                    },
+                    {
+                        "name": "notebooks/nb-07",
+                        "displayName": "Synthetic Urban Cycling Routes",
+                        "createTime": "2026-01-07T00:00:00Z",
+                    },
+                ],
+            },
+        },
+        "source_pages": {
+            "notebooks/nb-01": {"": {"sources": []}},
+            "notebooks/nb-02": {
+                "": {
+                    "sources": [
+                        {
+                            "name": "notebooks/nb-02/sources/s1",
+                            "displayName": "Ash Glaze Note",
+                            "mimeType": "text/plain",
+                            "state": "ACTIVE",
+                            "createTime": "2026-01-02T01:00:00Z",
+                        },
+                        {
+                            "name": "notebooks/nb-02/sources/s2",
+                            "displayName": "Kiln Cone Chart",
+                            "mimeType": "application/pdf",
+                            "state": "ACTIVE",
+                            "createTime": "2026-01-02T02:00:00Z",
+                        },
+                    ],
+                    "nextPageToken": "src-p2",
+                },
+                "src-p2": {
+                    "sources": [
+                        {
+                            "name": "notebooks/nb-02/sources/s3",
+                            "displayName": "Celadon Reduction Notes",
+                            "mimeType": "text/plain",
+                            "state": "ACTIVE",
+                            "createTime": "2026-01-02T03:00:00Z",
+                        },
+                        {
+                            "name": "notebooks/nb-02/sources/s4",
+                            "displayName": "Clay Shrinkage Table",
+                            "mimeType": "text/csv",
+                            "state": "ACTIVE",
+                            "createTime": "2026-01-02T04:00:00Z",
+                        },
+                    ]
+                },
+            },
+            "notebooks/nb-03": {
+                "": {
+                    "sources": [
+                        {
+                            "name": "notebooks/nb-03/sources/s1",
+                            "displayName": "Sextant Sight Reduction",
+                            "mimeType": "text/plain",
+                            "state": "ACTIVE",
+                            "createTime": "2026-01-03T01:00:00Z",
+                        }
+                    ]
+                }
+            },
+            "notebooks/nb-04": {
+                "": {
+                    "sources": [
+                        {
+                            "name": "notebooks/nb-04/sources/s1",
+                            "displayName": "Spruce Soundboard Bracing",
+                            "mimeType": "text/plain",
+                            "state": "ACTIVE",
+                            "createTime": "2026-01-04T01:00:00Z",
+                        },
+                        {
+                            "name": "notebooks/nb-04/sources/s2",
+                            "displayName": "Bridge Pin Geometry",
+                            "mimeType": "text/plain",
+                            "state": "ACTIVE",
+                            "createTime": "2026-01-04T02:00:00Z",
+                        },
+                    ]
+                }
+            },
+            "notebooks/nb-05": {
+                "": {
+                    "sources": [
+                        {
+                            "name": "notebooks/nb-05/sources/s1",
+                            "displayName": "Barometer Pressure Notes",
+                            "mimeType": "text/plain",
+                            "state": "ACTIVE",
+                            "createTime": "2026-01-05T01:00:00Z",
+                        },
+                        {
+                            "name": "notebooks/nb-05/sources/s2",
+                            "displayName": "Ridge Wind Shear",
+                            "mimeType": "text/plain",
+                            "state": "ACTIVE",
+                            "createTime": "2026-01-05T02:00:00Z",
+                        },
+                        {
+                            "name": "notebooks/nb-05/sources/s3",
+                            "displayName": "Snowpack Layer Guide",
+                            "mimeType": "text/plain",
+                            "state": "ACTIVE",
+                            "createTime": "2026-01-05T03:00:00Z",
+                        },
+                    ]
+                }
+            },
+            "notebooks/nb-06": {"": {"sources": []}},
+            "notebooks/nb-07": {
+                "": {
+                    "sources": [
+                        {
+                            "name": "notebooks/nb-07/sources/s1",
+                            "displayName": "Riverfront Path Map",
+                            "mimeType": "text/plain",
+                            "state": "ACTIVE",
+                            "createTime": "2026-01-07T01:00:00Z",
+                        }
+                    ]
+                }
+            },
+        },
+    }
+
+
+def _snapshot_bytes(snapshot_dir: Path) -> tuple[bytes, str, bytes]:
+    meta_bytes = (snapshot_dir / META_FILENAME).read_bytes()
+    meta = read_snapshot_meta(snapshot_dir)
+    data_bytes = (snapshot_dir / meta.data_file).read_bytes()
+    return meta_bytes, meta.data_file, data_bytes
+
+
+def test_paged_sync_and_read_only_call_log(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    snap_dir = tmp_path / "snapshot"
+    cmd, log_path = _write_fake_server(tmp_path, _paged_fixture(), tag="paged")
+
+    exit_code = main(["--snapshot-dir", str(snap_dir), "--server-command", *cmd])
+    captured = capsys.readouterr()
+
+    assert exit_code == EXIT_OK
+    assert captured.err == ""
+    summary = json.loads(captured.out)
+    assert summary["ok"] is True
+    assert summary["schema_version"] == SCHEMA_VERSION
+    assert summary["notebook_count"] == 7
+    assert summary["source_count"] == 11
+    assert summary["truncated"] is False
+
+    loaded = load_snapshot(snap_dir)
+    assert len(loaded.notebooks) == 7
+    nb2 = next(nb for nb in loaded.notebooks if nb.name == "notebooks/nb-02")
+    assert [src.name for src in nb2.sources] == [
+        "notebooks/nb-02/sources/s1",
+        "notebooks/nb-02/sources/s2",
+        "notebooks/nb-02/sources/s3",
+        "notebooks/nb-02/sources/s4",
+    ]
+
+    entries = _read_call_log(log_path)
+    seen_ops = {
+        entry["tool"] if entry["method"] == "tools/call" else entry["method"]
+        for entry in entries
+    }
+    assert seen_ops == {"initialize", "notifications/initialized", "list_notebooks", "list_sources"}
+
+
+def test_write_tools_never_called_and_forbidden_tool_blocked(tmp_path: Path) -> None:
+    snap_dir = tmp_path / "snapshot"
+    cmd, log_path = _write_fake_server(tmp_path, _paged_fixture(), tag="readonly")
+
+    run_sync(snap_dir, cmd)
+    entries = _read_call_log(log_path)
+    called_tools = {entry["tool"] for entry in entries if entry["method"] == "tools/call"}
+    assert called_tools <= ALLOWED_READ_TOOLS
+    assert not (called_tools & {"create_notebook", "create_source", "update_notebook"})
+
+    with McpStdioClient(cmd, call_timeout=5.0) as client:
+        client.initialize()
+        for forbidden in ("create_notebook", "create_source", "update_notebook", "delete_source"):
+            with pytest.raises(McpSyncError) as exc_info:
+                client.call_tool(forbidden, {"name": "notebooks/x"})
+            assert exc_info.value.code == "forbidden_tool"
+            assert str(exc_info.value) == "forbidden_tool"
+
+
+def test_mid_sync_failure_keeps_previous_snapshot_and_leaves_no_temp_files(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    snap_dir = tmp_path / "snapshot"
+    cmd1, _ = _write_fake_server(tmp_path, _paged_fixture(), tag="s1")
+    assert main(["--snapshot-dir", str(snap_dir), "--server-command", *cmd1]) == EXIT_OK
+    capsys.readouterr()
+
+    before_meta, before_data_name, before_data = _snapshot_bytes(snap_dir)
+    before_files = sorted(p.name for p in snap_dir.iterdir())
+
+    failing_cfg = _paged_fixture()
+    failing_cfg["fail_list_sources_on"] = 2
+    cmd2, _ = _write_fake_server(tmp_path, failing_cfg, tag="s2_fail")
+
+    exit_code = main(["--snapshot-dir", str(snap_dir), "--server-command", *cmd2])
+    captured = capsys.readouterr()
+
+    assert exit_code == EXIT_ERROR
+    assert captured.err.strip() == "error: mcp_error"
+    after_meta, after_data_name, after_data = _snapshot_bytes(snap_dir)
+    assert after_meta == before_meta
+    assert after_data_name == before_data_name
+    assert after_data == before_data
+    after_files = sorted(p.name for p in snap_dir.iterdir())
+    assert after_files == before_files
+    assert not [p for p in snap_dir.iterdir() if p.name.startswith(".tmp-")]
+
+
+@pytest.mark.parametrize(
+    "mutation",
+    [
+        {"bad_notebooks_result": {"structuredContent": {"items": []}}},
+        {
+            "bad_notebooks_result": {
+                "structuredContent": {"notebooks": [{"displayName": "No Name"}]}
+            }
+        },
+        {"bad_sources_result": {"structuredContent": {"sources": [{"displayName": "No Name"}]}}},
+        {
+            "notebook_pages": {
+                "": {
+                    "notebooks": [{"name": "notebooks/nb-loop", "displayName": "Loop"}],
+                    "nextPageToken": "tok-1",
+                },
+                "tok-1": {
+                    "notebooks": [{"name": "notebooks/nb-loop-2", "displayName": "Loop 2"}],
+                    "nextPageToken": "tok-1",
+                },
+            }
+        },
+    ],
+)
+def test_unknown_response_shape_fails_closed_with_schema_mismatch(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    mutation: dict[str, Any],
+) -> None:
+    snap_dir = tmp_path / "snapshot"
+    cmd1, _ = _write_fake_server(tmp_path, _paged_fixture(), tag="base")
+    assert main(["--snapshot-dir", str(snap_dir), "--server-command", *cmd1]) == EXIT_OK
+    capsys.readouterr()
+    before_meta, before_data_name, before_data = _snapshot_bytes(snap_dir)
+
+    bad_cfg = _paged_fixture()
+    bad_cfg.update(mutation)
+    cmd2, _ = _write_fake_server(tmp_path, bad_cfg, tag="bad_shape")
+
+    exit_code = main(["--snapshot-dir", str(snap_dir), "--server-command", *cmd2])
+    captured = capsys.readouterr()
+
+    assert exit_code == EXIT_ERROR
+    assert "schema_mismatch" in captured.err
+    assert _snapshot_bytes(snap_dir) == (before_meta, before_data_name, before_data)
+    assert not [p for p in snap_dir.iterdir() if p.name.startswith(".tmp-")]
+
+
+def test_concurrent_sync_exits_75_while_first_completes(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    snap_dir = tmp_path / "snapshot"
+    marker = tmp_path / "sync1.ready"
+    slow_cfg = _paged_fixture()
+    slow_cfg["ready_marker"] = str(marker)
+    slow_cfg["init_delay"] = 0.4
+    cmd1, _ = _write_fake_server(tmp_path, slow_cfg, tag="slow1")
+    cmd2, log2 = _write_fake_server(tmp_path, _paged_fixture(), tag="fast2")
+
+    first_result: dict[str, Any] = {}
+
+    def _run_first() -> None:
+        first_result["meta"] = run_sync(snap_dir, cmd1)
+
+    worker = threading.Thread(target=_run_first)
+    worker.start()
+
+    deadline = time.monotonic() + 5.0
+    while not marker.exists() and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert marker.exists(), "first sync did not start holding the lock in time"
+
+    exit_code_2 = main(["--snapshot-dir", str(snap_dir), "--server-command", *cmd2])
+    captured = capsys.readouterr()
+
+    worker.join(timeout=10.0)
+    assert not worker.is_alive()
+
+    assert exit_code_2 == EXIT_TEMPFAIL
+    assert captured.err.strip() == "error: lock_busy"
+    assert not log2.exists(), "second sync must fail on lock before starting MCP server"
+    assert first_result["meta"].notebook_count == 7
+    assert load_snapshot(snap_dir).meta.notebook_count == 7
+
+
+def test_snapshot_file_modes_0700_and_0600_and_rejects_symlink(tmp_path: Path) -> None:
+    snap_dir = tmp_path / "private_snap"
+    cmd, _ = _write_fake_server(tmp_path, _paged_fixture(), tag="modes")
+
+    old_umask = os.umask(0o000)
+    try:
+        run_sync(snap_dir, cmd)
+    finally:
+        os.umask(old_umask)
+
+    assert stat.S_IMODE(os.lstat(snap_dir).st_mode) == 0o700
+    files = list(snap_dir.iterdir())
+    assert {META_FILENAME, LOCK_FILENAME} <= {p.name for p in files}
+    for entry in files:
+        assert stat.S_IMODE(os.lstat(entry).st_mode) == 0o600
+
+    link_dir = tmp_path / "link_snap"
+    link_dir.symlink_to(snap_dir)
+    with pytest.raises(SnapshotError) as exc_info:
+        with acquire_sync_lock(link_dir):
+            pass
+    assert exc_info.value.code == "symlink_forbidden"
+
+
+def test_rate_limit_retries_then_succeeds(tmp_path: Path) -> None:
+    snap_dir = tmp_path / "snapshot"
+    cfg = _paged_fixture()
+    cfg["rate_limit_sources"] = {"notebook": "notebooks/nb-03", "times": 2}
+    cmd, log_path = _write_fake_server(tmp_path, cfg, tag="rl_ok")
+
+    sleeps: list[float] = []
+    meta = run_sync(
+        snap_dir,
+        cmd,
+        backoff_base=0.01,
+        sleep_fn=sleeps.append,
+        jitter_fn=lambda: 1.0,
+    )
+
+    assert meta.notebook_count == 7
+    assert len(sleeps) == 2
+    assert sleeps[0] == pytest.approx(0.01)
+    assert sleeps[1] == pytest.approx(0.02)
+
+    entries = _read_call_log(log_path)
+    nb3_calls = [
+        entry
+        for entry in entries
+        if entry.get("tool") == "list_sources"
+        and (entry.get("arguments") or {}).get("notebook") == "notebooks/nb-03"
+    ]
+    assert len(nb3_calls) == 3
+
+
+def test_rate_limit_exhausted_after_5_retries_preserves_snapshot(tmp_path: Path) -> None:
+    snap_dir = tmp_path / "snapshot"
+    cmd1, _ = _write_fake_server(tmp_path, _paged_fixture(), tag="rl_base")
+    run_sync(snap_dir, cmd1)
+    before = _snapshot_bytes(snap_dir)
+
+    cfg = _paged_fixture()
+    cfg["rate_limit_sources"] = {
+        "notebook": "notebooks/nb-03",
+        "times": 10,
+        "as_jsonrpc_error": True,
+    }
+    cmd2, log_path = _write_fake_server(tmp_path, cfg, tag="rl_fail")
+
+    sleeps: list[float] = []
+    with pytest.raises(McpSyncError) as exc_info:
+        run_sync(
+            snap_dir,
+            cmd2,
+            backoff_base=0.01,
+            sleep_fn=sleeps.append,
+            jitter_fn=lambda: 1.0,
+        )
+
+    assert exc_info.value.code == "rate_limited"
+    assert len(sleeps) == 5
+    entries = _read_call_log(log_path)
+    nb3_calls = [
+        entry
+        for entry in entries
+        if entry.get("tool") == "list_sources"
+        and (entry.get("arguments") or {}).get("notebook") == "notebooks/nb-03"
+    ]
+    assert len(nb3_calls) == 6
+    assert _snapshot_bytes(snap_dir) == before
+
+
+def test_rate_limiter_sliding_window_with_fake_clock() -> None:
+    now = [100.0]
+    sleeps: list[float] = []
+
+    def fake_clock() -> float:
+        return now[0]
+
+    def fake_sleep(seconds: float) -> None:
+        sleeps.append(seconds)
+        now[0] += seconds
+
+    limiter = RateLimiter(3, window_seconds=60.0, clock_fn=fake_clock, sleep_fn=fake_sleep)
+    timestamps: list[float] = []
+    for _ in range(7):
+        limiter.acquire()
+        timestamps.append(now[0])
+        now[0] += 1.0
+
+    assert sleeps[0] == pytest.approx(57.0)
+    for idx, ts in enumerate(timestamps):
+        in_window = [t for t in timestamps[: idx + 1] if t > ts - 60.0]
+        assert len(in_window) <= 3
+
+
+def test_max_notebooks_cap_truncates_and_limits_source_fetches(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    snap_dir = tmp_path / "snapshot"
+    notebooks = [
+        {
+            "name": f"notebooks/nb-{i:02d}",
+            "displayName": f"Synthetic Notebook {i:02d}",
+            "createTime": f"2026-01-{i:02d}T00:00:00Z",
+        }
+        for i in range(1, 13)
+    ]
+    cfg: dict[str, Any] = {
+        "notebook_pages": {
+            "": {"notebooks": notebooks[0:4], "nextPageToken": "p2"},
+            "p2": {"notebooks": notebooks[4:8], "nextPageToken": "p3"},
+            "p3": {"notebooks": notebooks[8:12]},
+        },
+        "source_pages": {
+            nb["name"]: {
+                "": {
+                    "sources": [
+                        {
+                            "name": f"{nb['name']}/sources/s1",
+                            "displayName": f"Source for {nb['name']}",
+                            "mimeType": "text/plain",
+                            "state": "ACTIVE",
+                        }
+                    ]
+                }
+            }
+            for nb in notebooks
+        },
+    }
+    cmd, log_path = _write_fake_server(tmp_path, cfg, tag="cap")
+
+    exit_code = main(
+        [
+            "--snapshot-dir",
+            str(snap_dir),
+            "--max-notebooks",
+            "5",
+            "--server-command",
+            *cmd,
+        ]
+    )
+    captured = capsys.readouterr()
+
+    assert exit_code == EXIT_OK
+    summary = json.loads(captured.out)
+    assert summary["notebook_count"] == 5
+    assert summary["source_count"] == 5
+    assert summary["truncated"] is True
+
+    loaded = load_snapshot(snap_dir)
+    assert len(loaded.notebooks) == 5
+    assert loaded.meta.truncated is True
+    src_calls = [e for e in _read_call_log(log_path) if e.get("tool") == "list_sources"]
+    assert len(src_calls) == 5
+
+
+def test_status_json_empty_and_after_sync(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    snap_dir = tmp_path / "empty_snap"
+    snap_dir.mkdir(mode=0o700)
+
+    code_empty = main(["--snapshot-dir", str(snap_dir), "--status", "--json"])
+    cap_empty = capsys.readouterr()
+    assert code_empty == EXIT_NO_SNAPSHOT
+    assert json.loads(cap_empty.out) == {"exists": False}
+
+    cmd, _ = _write_fake_server(tmp_path, _paged_fixture(), tag="status")
+    fixed_sync_time = datetime(2026, 5, 1, 12, 0, 0, tzinfo=UTC)
+    run_sync(snap_dir, cmd, now_fn=lambda: fixed_sync_time)
+
+    code_present, status_data = format_status(
+        snap_dir, now_fn=lambda: fixed_sync_time + timedelta(hours=2, minutes=30)
+    )
+    assert code_present == EXIT_OK
+    assert status_data == {
+        "exists": True,
+        "schema_version": SCHEMA_VERSION,
+        "synced_at": "2026-05-01T12:00:00Z",
+        "notebook_count": 7,
+        "source_count": 11,
+        "truncated": False,
+        "age_hours": 2.5,
+    }
+
+    code_cli = main(["--snapshot-dir", str(snap_dir), "--status", "--json"])
+    cap_cli = capsys.readouterr()
+    assert code_cli == EXIT_OK
+    cli_data = json.loads(cap_cli.out)
+    assert cli_data["exists"] is True
+    assert cli_data["schema_version"] == SCHEMA_VERSION
+    assert cli_data["notebook_count"] == 7
+    assert cli_data["source_count"] == 11
+    assert cli_data["truncated"] is False
+    assert isinstance(cli_data["age_hours"], float)
+    assert cli_data["age_hours"] >= 0.0
+
+
+def test_errors_leak_nothing(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    snap_dir = tmp_path / "leak_snap"
+    secret_tok = "SYNTH_TOKEN_ALPHA_9911"
+    secret_title = "Synthetic Secret Notebook Title"
+    cfg = {
+        "emit_stderr_secret": f"stderr {secret_tok} {secret_title}",
+        "list_notebooks_error": {
+            "result": {
+                "isError": True,
+                "content": [
+                    {
+                        "type": "text",
+                        "text": f"upstream failed for {secret_title} with {secret_tok}",
+                    }
+                ],
+            }
+        },
+    }
+    cmd, _ = _write_fake_server(tmp_path, cfg, tag="leak")
+    cmd_with_marker = [*cmd, "--extra-arg", "SYNTH_CMD_MARKER_4422"]
+
+    exit_code = main(
+        ["--snapshot-dir", str(snap_dir), "--server-command", *cmd_with_marker]
+    )
+    captured = capsys.readouterr()
+
+    assert exit_code == EXIT_ERROR
+    assert captured.out == ""
+    assert captured.err == "error: mcp_error\n"
+    combined = captured.out + captured.err
+    for forbidden in (secret_tok, secret_title, "SYNTH_CMD_MARKER_4422", str(snap_dir)):
+        assert forbidden not in combined
+
+    for written in snap_dir.rglob("*"):
+        if written.is_file():
+            content = written.read_text(encoding="utf-8", errors="ignore")
+            assert secret_tok not in content
+            assert secret_title not in content
+
+
+def test_parse_argv_variants_and_bad_args(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    parsed1 = parse_argv(
+        [
+            "--snapshot-dir",
+            str(tmp_path),
+            "--server-command",
+            "python3",
+            "-m",
+            "synthetic.srv",
+            "--fixture",
+            "demo.json",
+            "--max-notebooks",
+            "12",
+        ]
+    )
+    assert parsed1.server_command == ("python3", "-m", "synthetic.srv", "--fixture", "demo.json")
+    assert parsed1.max_notebooks == 12
+
+    parsed2 = parse_argv(
+        [
+            "--snapshot-dir",
+            str(tmp_path),
+            "--server-command",
+            "--",
+            "python3",
+            "srv.py",
+            "--status",
+            "--json",
+        ]
+    )
+    assert parsed2.server_command == ("python3", "srv.py", "--status", "--json")
+    assert parsed2.status is False
+
+    parsed3 = parse_argv([f"--snapshot-dir={tmp_path}", "--server-command=python3 -m demo"])
+    assert parsed3.server_command == ("python3", "-m", "demo")
+
+    assert main(["--snapshot-dir", str(tmp_path)]) == EXIT_BAD_ARGS
+    assert capsys.readouterr().err == "error: bad_args\n"
