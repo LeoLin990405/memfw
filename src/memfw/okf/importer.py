@@ -38,7 +38,7 @@ import yaml
 
 from memfw.core.errors import MemfwError
 from memfw.core.repository import Repository
-from memfw.ports.privacy import imported_value
+from memfw.ports.privacy import imported_value, tag_levels
 from memfw.ports.staging import trash_staged_file
 from memfw.ports.write_gate import (
     WriteGateHook,
@@ -69,6 +69,7 @@ from .profile import (
     NoAliasLoader,
     is_absent,
     is_valid_date_or_offset_datetime,
+    normalize_tags_value,
 )
 
 #: Namespace prefix for ``okf_import.bundle_key`` provenance identifiers.
@@ -527,6 +528,11 @@ def _imported_privacy(raw_memfw: Any, front: dict[str, Any] | None = None) -> st
             )
         if "sensitivity" in front:
             resolved_levels.extend(_imported_sensitivity_values(front.get("sensitivity")))
+        if "tags" in front:
+            for tag_level in tag_levels(normalize_tags_value(front.get("tags"))):
+                resolved_levels.append(
+                    "local-private" if tag_level == "unknown" else tag_level
+                )
     if isinstance(raw_memfw, dict):
         if "privacy" in raw_memfw:
             resolved_levels.append(imported_value(raw_memfw.get("privacy")) or "local-private")

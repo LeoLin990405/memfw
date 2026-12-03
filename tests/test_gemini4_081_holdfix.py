@@ -393,3 +393,112 @@ def test_concern5_fractional_backlog_min_days_triggers_accurately(
     st_42h = _call_status()
     assert any(i.startswith("candidates_backlog:") for i in st_42h["issues"])
     assert st_42h["candidates"]["oldest_pending_days"] == 1
+
+
+def test_adversarial_concern2_dotdot_and_reserved_or_ignored_symlinks_rejected(
+    tmp_path: Path,
+) -> None:
+    bundle = tmp_path / "bundle"
+    sub = bundle / "sub"
+    sub.mkdir(parents=True)
+    valid_concept = (
+        "---\n"
+        "type: note\n"
+        "title: Valid\n"
+        "description: Valid concept\n"
+        "status: stable\n"
+        "---\n\n"
+        "Body.\n"
+    )
+    outside = tmp_path / "outside.md"
+    outside.write_text(valid_concept, encoding="utf-8")
+    (bundle / "real.md").write_text(valid_concept, encoding="utf-8")
+    (bundle / "link.md").symlink_to(bundle / "real.md")
+    (bundle / "sublink").symlink_to(sub)
+    index_text = (
+        "---\n"
+        "type: index\n"
+        "title: Idx\n"
+        "description: Idx\n"
+        "x-memfw-lint-ignore:\n"
+        "  - 'ignored-*'\n"
+        "---\n"
+    )
+    (bundle / "index_target.md").write_text(index_text, encoding="utf-8")
+    (bundle / "index.md").write_text(index_text, encoding="utf-8")
+    (sub / "index.md").write_text(
+        "---\ntype: index\ntitle: Sub\ndescription: Sub\n---\n",
+        encoding="utf-8",
+    )
+    (bundle / "ignored-link.md").symlink_to(bundle / "real.md")
+
+    # Critical #1: .. traversal must raise OkfLintInputError, never silently skip via _is_dot_path
+    with pytest.raises(OkfLintInputError):
+        lint_okf([bundle / ".." / "outside.md"], bundle_root=bundle)
+    with pytest.raises(OkfLintInputError):
+        lint_okf([bundle / "real.md", bundle / ".." / "outside.md"], bundle_root=bundle)
+    with pytest.raises(OkfLintInputError):
+        lint_okf([bundle / "real.md", bundle / "sub" / ".." / "link.md"], bundle_root=bundle)
+
+    # Important #2: symlinks on reserved/ignored names or symlinked subdirs must be rejected
+    with pytest.raises(OkfLintInputError):
+        lint_okf([bundle / "sublink" / "index.md"], bundle_root=bundle)
+    with pytest.raises(OkfLintInputError):
+        lint_okf([bundle / "real.md", bundle / "ignored-link.md"], bundle_root=bundle)
+
+    # Symlinked index.md in multi-file list mode must also be rejected
+    (bundle / "index.md").unlink()
+    (bundle / "index.md").symlink_to(bundle / "index_target.md")
+    with pytest.raises(OkfLintInputError):
+        lint_okf([bundle / "real.md", bundle / "index.md"], bundle_root=bundle)
+
+
+@pytest.mark.parametrize(
+    "frontmatter_lines",
+    [
+        'sensitivity: "   "',
+        'x-memfw-sensitivity: "   "',
+        'x-memfw-sensitivity: "   "\nsensitivity: public',
+        'x-memfw-sensitivity: []\nprivacy: public',
+        'x-memfw-sensitivity: null\nsensitivity: public',
+    ],
+)
+def test_adversarial_concern1_blank_sensitivity_reports_conflict_and_never_downgrades(
+    frontmatter_lines: str,
+) -> None:
+    text = (
+        "---\n"
+        "type: note\n"
+        "title: Blank Sensitivity\n"
+        "description: Blank sensitivity conflict check\n"
+        "status: stable\n"
+        f"{frontmatter_lines}\n"
+        "---\n\n"
+        "Body.\n"
+    )
+    rendered, item, norm_errors = normalize_concept_text("c.md", text)
+    assert rendered is None
+    assert item is None
+    assert "c.md: okf_key_conflict:sensitivity" in norm_errors
+
+    lint_errors, _ = lint_concept_text("c.md", text)
+    assert any(err.code == "okf_key_conflict:sensitivity" for err in lint_errors)
+
+
+@pytest.mark.parametrize(
+    ("front", "expected"),
+    [
+        ({"x-memfw-privacy": "public", "tags": ["privacy:local-private"]}, "local-private"),
+        ({"x-memfw-privacy": "public", "tags": ["sensitivity:private"]}, "local-private"),
+        ({"x-memfw-privacy": "public", "tags": ["privacy:shared"]}, "shared"),
+        ({"x-memfw-privacy": "public", "tags": ["privacy:"]}, "local-private"),
+        ({"x-memfw-privacy": "public", "tags": ["privacy:PUBLIC"]}, "local-private"),
+        ({"x-memfw-privacy": "public", "tags": ["privacy: public"]}, "local-private"),
+        ({"tags": "sensitivity:private"}, "local-private"),
+        ({"tags": ["type:note", "topic:general"]}, None),
+    ],
+)
+def test_adversarial_blocker1_imported_privacy_folds_privacy_and_sensitivity_tags(
+    front: dict[str, Any], expected: str | None
+) -> None:
+    assert _imported_privacy(None, front) == expected

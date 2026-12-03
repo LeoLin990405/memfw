@@ -190,13 +190,13 @@ def normalize_concept_text(
 
     for suffix, aliases in sorted(CONFLICT_SUFFIX_ALIASES.items()):
         prefixed_key = f"{MEMFW_PREFIX}{suffix}"
-        if suffix == "privacy":
-            has_blank_privacy = (
+        if suffix in ("privacy", "sensitivity"):
+            has_blank_classified = (
                 (prefixed_key in front and is_absent(front[prefixed_key]))
                 or any(alias in front and is_absent(front[alias]) for alias in aliases)
             )
-            if has_blank_privacy:
-                errors.append(f"{rel}: okf_key_conflict:privacy")
+            if has_blank_classified:
+                errors.append(f"{rel}: okf_key_conflict:{suffix}")
                 continue
         present_values: list[tuple[str, Any]] = []
         if prefixed_key in front and not is_absent(front[prefixed_key]):
@@ -218,7 +218,12 @@ def normalize_concept_text(
 
     for raw_key, raw_val in front.items():
         key = str(raw_key)
-        if is_absent(raw_val) and key not in ("privacy", "x-memfw-privacy"):
+        if is_absent(raw_val) and key not in (
+            "privacy",
+            "x-memfw-privacy",
+            "sensitivity",
+            "x-memfw-sensitivity",
+        ):
             continue
         if key in UNPREFIXED_TO_MEMFW:
             prefixed_key, _ = UNPREFIXED_TO_MEMFW[key]

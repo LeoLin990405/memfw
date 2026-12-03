@@ -209,18 +209,20 @@ def lint_concept_text(
 
     # 3. Key conflicts & unprefixed memfw key warnings (§2.2, §8)
     for alias in sorted(UNPREFIXED_TO_MEMFW):
-        if alias in front and (alias == "privacy" or not is_absent(front[alias])):
+        if alias in front and (
+            alias in ("privacy", "sensitivity") or not is_absent(front[alias])
+        ):
             _warn(f"okf_unprefixed_memfw_key:{alias}")
 
     for suffix, aliases in sorted(CONFLICT_SUFFIX_ALIASES.items()):
         prefixed_key = f"{MEMFW_PREFIX}{suffix}"
-        if suffix == "privacy":
-            has_blank_privacy = (
+        if suffix in ("privacy", "sensitivity"):
+            has_blank_classified = (
                 (prefixed_key in front and is_absent(front[prefixed_key]))
                 or any(alias in front and is_absent(front[alias]) for alias in aliases)
             )
-            if has_blank_privacy:
-                _err("okf_key_conflict:privacy")
+            if has_blank_classified:
+                _err(f"okf_key_conflict:{suffix}")
                 continue
         present_values: list[tuple[str, Any]] = []
         if prefixed_key in front and not is_absent(front[prefixed_key]):
@@ -290,26 +292,30 @@ def _relative_under_bundle_root(item_path: Path, resolved_root: Path) -> Path:
     Never calls ``resolve()`` on ``item_path`` or any component inside the bundle,
     so in-bundle symlinks (and symlinks outside pointing in) cannot bypass
     ``read_relative_file_nofollow``. Allows OS-level ancestor symlinks above
-    ``bundle_root`` (e.g. macOS ``/tmp`` -> ``/private/tmp``).
+    ``bundle_root`` (e.g. macOS ``/tmp`` -> ``/private/tmp``), while strictly
+    rejecting ``..`` or ``.`` components inside the bundle.
     """
     item_abs = item_path if item_path.is_absolute() else (Path.cwd() / item_path)
+    rel: Path | None = None
     try:
-        return item_abs.relative_to(resolved_root)
+        rel = item_abs.relative_to(resolved_root)
     except ValueError:
-        pass
-    for ancestor in reversed(item_abs.parents):
-        try:
-            anc_st = os.lstat(ancestor)
-        except OSError:
-            continue
-        if stat.S_ISLNK(anc_st.st_mode) or not stat.S_ISDIR(anc_st.st_mode):
-            continue
-        try:
-            if ancestor.resolve(strict=True) == resolved_root:
-                return item_abs.relative_to(ancestor)
-        except OSError:
-            continue
-    raise OkfLintInputError("file is outside bundle root")
+        for ancestor in reversed(item_abs.parents):
+            try:
+                anc_st = os.lstat(ancestor)
+            except OSError:
+                continue
+            if stat.S_ISLNK(anc_st.st_mode) or not stat.S_ISDIR(anc_st.st_mode):
+                continue
+            try:
+                if ancestor.resolve(strict=True) == resolved_root:
+                    rel = item_abs.relative_to(ancestor)
+                    break
+            except OSError:
+                continue
+    if rel is None or not rel.parts or any(part in ("", ".", "..") for part in rel.parts):
+        raise OkfLintInputError("file is outside bundle root")
+    return rel
 
 
 def lint_okf(
@@ -394,17 +400,17 @@ def lint_okf(
     for item_path in targets:
         if resolved_root is not None:
             # Resolve boundary BEFORE opening any file without resolving item_path itself,
-            # then walk every relative component with O_NOFOLLOW.
+            # then walk every relative component with O_NOFOLLOW before applying skip rules.
             rel_candidate = _relative_under_bundle_root(item_path, resolved_root)
             rel = rel_candidate.as_posix()
-            if _is_reserved_or_metadata(rel) or _is_ignored(rel, ignore_patterns_list):
-                continue
             try:
                 data = read_relative_file_nofollow(resolved_root, rel)
             except OSError as exc:
                 raise OkfLintInputError(f"cannot read input: {_safe_os_reason(exc)}") from exc
             except ValueError as exc:
                 raise OkfLintInputError(f"cannot read input: {exc}") from exc
+            if _is_reserved_or_metadata(rel) or _is_ignored(rel, ignore_patterns_list):
+                continue
         else:
             try:
                 st = os.lstat(item_path)
