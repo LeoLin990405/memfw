@@ -47,6 +47,14 @@ artifacts = ["src/memfw/agents/prompts/*.txt", "src/memfw/eval_data/**/*.json"]
 [tool.hatch.build.targets.wheel.force-include]
 "scripts/memfw_readonly_service.py" = "memfw/memfw_readonly_service.py"
 "licenses/gitleaks-LICENSE" = "memfw/licenses/gitleaks-LICENSE"
+# The core CLI uses catalog admission without installing the standalone wheel.
+"packages/memfw-catalog-contract/src/memfw_catalog_contract/__init__.py" = "memfw/_catalog_contract/__init__.py"
+"packages/memfw-catalog-contract/src/memfw_catalog_contract/admission.py" = "memfw/_catalog_contract/admission.py"
+"packages/memfw-catalog-contract/src/memfw_catalog_contract/fingerprints.py" = "memfw/_catalog_contract/fingerprints.py"
+"packages/memfw-catalog-contract/src/memfw_catalog_contract/models.py" = "memfw/_catalog_contract/models.py"
+"packages/memfw-catalog-contract/src/memfw_catalog_contract/refs.py" = "memfw/_catalog_contract/refs.py"
+"packages/memfw-catalog-contract/src/memfw_catalog_contract/proxies.py" = "memfw/_catalog_contract/proxies.py"
+
 
 # Standalone wheels built from this tree (docs/ports-and-recall.md section 1.1).
 # memfw does not depend on them: it keeps shipping src/memfw/ports and

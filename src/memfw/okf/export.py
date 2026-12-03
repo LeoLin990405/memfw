@@ -18,9 +18,8 @@ from pathlib import Path
 from typing import Any
 
 import yaml
-from memfw_catalog_contract import normalize_privacy
 
-from memfw.core.catalog_admit import admit_document_for_clearance
+from memfw.core.catalog_admit import admit_document_for_clearance, catalog_normalize_privacy
 from memfw.core.epistemic import OPEN_QUESTION_TYPE
 from memfw.core.models import MemoryDocument
 from memfw.core.repository import Repository
@@ -151,7 +150,7 @@ def _concept(document: MemoryDocument, generated_by: str) -> tuple[str, str, dic
     # Fold via catalog-v1 §4 so absent, "", "none", "null", "PUBLIC", and
     # " Public " are public-like and a shared sensitivity key replaces them,
     # while whitespace-only / unknown / local-private stay untouched.
-    public_like = normalize_privacy(stored) == "public"
+    public_like = catalog_normalize_privacy(stored) == "public"
     if any(level in {"local-private", "unknown"} for level in key_levels):
         memfw["privacy"] = "local-private"
     elif "shared" in key_levels and public_like:
@@ -222,7 +221,7 @@ def _concept_v03(document: MemoryDocument, generated_by: str) -> tuple[str, str,
     if privacy_val is not None and is_absent(privacy_val):
         # Empty/whitespace privacy field means unknown -> fail closed to local-private (MM0).
         privacy_val = "local-private"
-    public_like = normalize_privacy(privacy_val) == "public"
+    public_like = catalog_normalize_privacy(privacy_val) == "public"
     if any(level in {"local-private", "unknown"} for level in key_levels):
         privacy_val = "local-private"
     elif "shared" in key_levels and public_like:

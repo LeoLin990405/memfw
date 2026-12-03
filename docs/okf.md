@@ -7,6 +7,9 @@
 
 **The OKF bundle is a derived, rebuildable projection.** Markdown in the memfw vault remains the authority; deleting or regenerating the bundle never changes memory.
 
+The core wheel ships the catalog admission implementation used by OKF.
+It uses the standalone catalog contract package when that package is installed.
+
 ## Usage
 
 ```sh

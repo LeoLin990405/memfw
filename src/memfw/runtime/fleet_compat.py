@@ -5110,7 +5110,7 @@ class FleetCompatEngine:
         if wiring.shadow_log is None or wiring.adapter_mode == "off":
             return
 
-        def evaluate(deadline: float) -> tuple[list[str], dict[str, str]]:
+        def evaluate_adapters(deadline: float) -> tuple[list[str], dict[str, str]]:
             kernel = self._runtime.build_recall_kernel(
                 repository, include_builtin=False, shadow=True,
             )
@@ -5148,7 +5148,7 @@ class FleetCompatEngine:
         self._runtime.record_recall_shadow(
             wiring, repository, query, "memory", [str(row["id"]) for row in memory_rows],
             degraded, started=started, timeout=boundary.total_timeout_seconds,
-            evaluate=evaluate, keep=keep,
+            evaluate=evaluate_adapters, keep=keep,
         )
 
     # --- (10)-(13) conversation_* + conversations_* -------------------------

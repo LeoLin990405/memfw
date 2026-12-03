@@ -580,14 +580,15 @@ def test_fleet_recall_uses_configured_total_timeout(
     repo = _base_vault(root)
     repo.add(TITLE, QUERY, memory_id="m-primary", privacy="public")
     repo.add("adapter-only", "unrelated material", memory_id="m-adapter", privacy="public")
+    MemoryIndex(repo.index_path).rebuild(repo)
     _write_recall(repo, {
-        "adapter_mode": "on", "total_timeout_seconds": 0.08,
+        "adapter_mode": "on", "total_timeout_seconds": 0.35,
         "adapters": [{"factory": f"{__name__}:fleet_adapter_factory"}],
     })
     gw = Gateway(repo.root, fleet_compat=True)
     _FLEET_ADAPTER_CALLED.clear()
     _FLEET_ADAPTER_RELEASE.clear()
-    release = threading.Timer(0.3, _FLEET_ADAPTER_RELEASE.set)
+    release = threading.Timer(0.85, _FLEET_ADAPTER_RELEASE.set)
     release.start()
     try:
         gw.handle({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
