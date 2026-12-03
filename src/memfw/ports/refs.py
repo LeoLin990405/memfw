@@ -440,6 +440,8 @@ def object_ref_to_edge(ref: object) -> str:
 
 MAX_EVIDENCE_REF_BYTES: Final = 512
 _WORKING_NODE_ID_RE: Final = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
+_FILE_LINE_RE: Final = re.compile(r"^L([1-9][0-9]{0,8})(?:-([1-9][0-9]{0,8}))?$")
+_EXPERIENCE_ID_RE: Final = _MEMORY_ID_RE
 
 EvidenceRefKind = Literal[
     "memory",
@@ -449,6 +451,8 @@ EvidenceRefKind = Literal[
     "conversation_object",
     "conversation_turn",
     "working_graph",
+    "file",
+    "experience",
 ]
 EVIDENCE_REF_KINDS: Final[tuple[str, ...]] = get_args(EvidenceRefKind)
 
@@ -555,13 +559,48 @@ def _parse_conv_object_ref(text: str) -> tuple[str, str, str] | None:
     return app, session_id, suffix
 
 
+def parse_file_ref(ref: str) -> tuple[str, int | None, int | None] | None:
+    """``(path, start_line, end_line)`` of ``file:<rel>[#L<n>[-<m>]]``, or ``None``."""
+
+    if not isinstance(ref, str) or not ref.startswith("file:"):
+        return None
+    body = ref[5:]
+    path, sep, locator = body.partition("#")
+    if not path or path.startswith(("/", "~")) or "\\" in path or _CONTROL_RE.search(path):
+        return None
+    if any(part in ("", ".", "..") for part in path.split("/")):
+        return None
+    if " " in path:
+        return None
+    start: int | None = None
+    end: int | None = None
+    if sep:
+        matched = _FILE_LINE_RE.fullmatch(locator)
+        if matched is None:
+            return None
+        start = int(matched.group(1))
+        if matched.group(2) is not None:
+            end = int(matched.group(2))
+            if end < start:
+                return None
+    return path, start, end
+
+
+def parse_experience_ref(ref: str) -> str | None:
+    """The ``<id>`` of ``exp:<id>``, or ``None``."""
+
+    if type(ref) is not str or not ref.startswith("exp:"):
+        return None
+    exp_id = ref[4:]
+    return exp_id if _EXPERIENCE_ID_RE.fullmatch(exp_id) else None
+
+
 def evidence_ref_kind(ref: object, *, allow_working_graph: bool = True) -> EvidenceRefKind | None:
     """Classify a REF-TABLE evidence reference, or ``None`` if not a valid evidence ref.
 
     ``wiki:`` is a generated artifact and never accepted as evidence.
     ``wg:`` is accepted when ``allow_working_graph`` is ``True`` (e.g. writeback
     suggestions) and refused when ``False`` (e.g. working-graph node ``source``).
-    ``file:`` and ``exp:`` are registered by their owning changes, not here.
     """
 
     text = _valid_ref_envelope(ref)
@@ -584,6 +623,10 @@ def evidence_ref_kind(ref: object, *, allow_working_graph: bool = True) -> Evide
         return "conversation_object" if _parse_conv_object_ref(text) is not None else None
     if text.startswith("conversation:"):
         return "conversation_turn" if parse_conversation_turn_ref(text) is not None else None
+    if text.startswith("file:"):
+        return "file" if parse_file_ref(text) is not None else None
+    if text.startswith("exp:"):
+        return "experience" if parse_experience_ref(text) is not None else None
     if text.startswith("wg:"):
         if not allow_working_graph:
             return None
@@ -622,6 +665,8 @@ __all__ = [
     "object_ref_to_edge",
     "parse_attachment_ref",
     "parse_conversation_turn_ref",
+    "parse_experience_ref",
+    "parse_file_ref",
     "parse_memory_ref",
     "parse_note_ref",
     "parse_object_ref",

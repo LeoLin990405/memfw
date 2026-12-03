@@ -19,6 +19,8 @@ from memfw.ports.refs import (
     evidence_ref_kind,
     is_valid_evidence_ref,
     parse_conversation_turn_ref,
+    parse_experience_ref,
+    parse_file_ref,
     parse_working_graph_ref,
 )
 from memfw.ports.working import (
@@ -97,6 +99,8 @@ def test_parse_conversation_turn_ref_and_wg_ref() -> None:
         ("conversation:appx/sess-9#t7", "conversation_turn"),
         ("conversation:appx/sess-9", "conversation_turn"),
         ("wg:wg-1/n1", "working_graph"),
+        ("file:src/example.py#L10-20", "file"),
+        ("exp:exp-0001", "experience"),
     ],
 )
 def test_evidence_ref_valid(ref: str, expected_kind: str) -> None:
@@ -112,11 +116,9 @@ def test_evidence_ref_valid(ref: str, expected_kind: str) -> None:
         None,
         5,
         "notes.md",
-        "file:src/example.py#L10-20",
         "file:/abs/path.py",
         "file:~/x.py",
         "file:../x.py",
-        "exp:exp-0001",
         "mem:",
         "mem:wiki-0123456789abcdef",
         "mem:mem-1 with space",
@@ -135,6 +137,73 @@ def test_evidence_ref_invalid(bad: Any) -> None:
 def test_wg_ref_rejected_as_node_source() -> None:
     assert is_valid_evidence_ref("wg:wg-1/n1", allow_working_graph=True) is True
     assert is_valid_evidence_ref("wg:wg-1/n1", allow_working_graph=False) is False
+
+
+def test_parse_file_and_experience_refs_and_store_source(tmp_path: Path) -> None:
+    assert parse_file_ref("file:src/example.py") == ("src/example.py", None, None)
+    assert parse_file_ref("file:src/example.py#L10") == ("src/example.py", 10, None)
+    assert parse_file_ref("file:src/example.py#L10-20") == ("src/example.py", 10, 20)
+    for bad_file in (
+        "file:",
+        "file:/abs/path.py",
+        "file:~/x.py",
+        "file:../x.py",
+        "file:a//b.py",
+        "file:a/./b.py",
+        "file:a b.py",
+        "file:a\\b.py",
+        "file:src/example.py#L0",
+        "file:src/example.py#L20-10",
+        "file:src/example.py#bad",
+        "notfile:src/example.py",
+    ):
+        assert parse_file_ref(bad_file) is None
+        assert is_valid_evidence_ref(bad_file) is False
+
+    assert parse_experience_ref("exp:exp-0001") == "exp-0001"
+    for bad_exp in ("exp:", "exp:-bad", "exp:a/b", "exp:a b", "mem:exp-0001"):
+        assert parse_experience_ref(bad_exp) is None
+        if bad_exp.startswith("exp:"):
+            assert is_valid_evidence_ref(bad_exp) is False
+
+    _home, _vault, store = _make_store(tmp_path)
+    out = store.update(
+        app="appx",
+        session_ref="s1",
+        ops=[
+            {
+                "op": "add",
+                "id": "f1",
+                "type": "fact",
+                "text": "Grounded in file and experience",
+                "source": ["file:src/example.py#L10-20", "exp:exp-0001"],
+            }
+        ],
+    )
+    assert out == {"results": [{"index": 0, "ok": True}], "visible_nodes": 1}
+    bad_out = store.update(
+        app="appx",
+        session_ref="s1",
+        ops=[
+            {
+                "op": "add",
+                "id": "f2",
+                "type": "fact",
+                "text": "Self-reference still refused",
+                "source": ["wg:s1/f1"],
+            },
+            {
+                "op": "add",
+                "id": "f3",
+                "type": "fact",
+                "text": "Wiki still refused",
+                "source": ["wiki:wiki-0123456789abcdef"],
+            },
+        ],
+    )
+    assert bad_out["results"][0]["error"] == "invalid_source"
+    assert bad_out["results"][1]["error"] == "invalid_source"
+    assert bad_out["visible_nodes"] == 1
 
 
 # --- D2: Store location, permissions, symlinks, pre-planted, TOCTOU ----------
