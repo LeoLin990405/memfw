@@ -174,9 +174,25 @@ def internal_error() -> ServiceError:
 # ---------------------------------------------------------------------------
 
 
-def _connect_index(root: Path) -> sqlite3.Connection:
+def _has_active_sqlite_sidecar(path: Path) -> bool:
+    for suffix in ("-wal", "-journal"):
+        sidecar = Path(f"{path}{suffix}")
+        try:
+            if sidecar.is_symlink() or (sidecar.exists() and sidecar.stat().st_size > 0):
+                return True
+        except OSError:
+            return True
+    return False
+
+
+def _connect_index(root: Path, *, immutable: bool = False) -> sqlite3.Connection:
     path = root / "index.sqlite3"
-    uri = f"file:{quote(str(path), safe='/')}?mode=ro"
+    if immutable:
+        if path.is_symlink() or not path.is_file() or _has_active_sqlite_sidecar(path):
+            raise FileNotFoundError(path)
+        uri = f"{path.resolve().as_uri()}?mode=ro&immutable=1"
+    else:
+        uri = f"file:{quote(str(path), safe='/')}?mode=ro"
     connection = sqlite3.connect(uri, uri=True, timeout=5)
     connection.row_factory = sqlite3.Row
     connection.execute("PRAGMA query_only=ON")
@@ -1131,6 +1147,7 @@ def search_vault(
     scope: str = "",
     clearance: frozenset[str] | str | None = None,
     include_change_events: bool = False,
+    immutable: bool = False,
 ) -> dict[str, Any]:
     """FTS search over the vault index; Markdown decides tenant and privacy.
 
@@ -1193,7 +1210,7 @@ def search_vault(
                 **({"events": []} if doc_scope == "all" else {}),
             }
 
-    connection = _connect_index(base)
+    connection = _connect_index(base, immutable=immutable)
     try:
         if not _index_is_current(connection):
             # Never an empty page that looks like "no match": the caller must

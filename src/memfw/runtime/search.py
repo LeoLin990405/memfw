@@ -1589,7 +1589,7 @@ def _search_two_stage(
     )
     # Before the coordinator starts its deadline: a rebuild may take a while.
     if read_only:
-        if not is_search_index_fresh(repository):
+        if not is_search_index_fresh(repository, strict_readonly=True):
             raise SearchIndexUnavailableError("search index missing or stale")
     else:
         runtime.ensure_index(repository)

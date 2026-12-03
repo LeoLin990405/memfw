@@ -52,6 +52,17 @@ EMBEDDING_GATE_LABEL = "embedding_gate"
 EMBEDDING_GATE_VALUE = "public,shared"
 
 
+def _has_active_sqlite_sidecar(path: Path) -> bool:
+    for suffix in ("-wal", "-journal"):
+        sidecar = Path(f"{path}{suffix}")
+        try:
+            if sidecar.is_symlink() or (sidecar.exists() and sidecar.stat().st_size > 0):
+                return True
+        except OSError:
+            return True
+    return False
+
+
 def _supports_kwarg(target: Any, name: str) -> bool:
     """Return True if ``target`` accepts keyword argument ``name`` or ``**kwargs``."""
 
@@ -150,6 +161,7 @@ class MemoryHybridRetriever:
             embed_filter=self._embeddable if self.embedding_gated else None,
             allow_remote=embedding_allow_remote,
             catalog_embedder_switch=CATALOG_EMBEDDER_HYBRID_ENV,
+            read_only=self.read_only,
         )
         self.manifest_path = Path(
             manifest_path or (repository.root / ".memory-hybrid.manifest.json")
@@ -312,6 +324,10 @@ class MemoryHybridRetriever:
         return {**counts, "manifest": manifest.as_dict()}
 
     def _ensure_index(self) -> None:
+        if self.read_only:
+            path = self.notes_index.db_path
+            if path.is_symlink() or not path.is_file() or _has_active_sqlite_sidecar(path):
+                raise SearchIndexUnavailableError("hybrid index unavailable in read-only mode")
         if not self.notes_index.db_path.exists():
             if self.read_only:
                 raise SearchIndexUnavailableError("hybrid index missing in read-only mode")
@@ -437,9 +453,13 @@ class MemoryHybridRetriever:
         path = self.notes_index.db_path
         if path.is_symlink() or not path.is_file():
             return "", ""
+        if self.read_only and _has_active_sqlite_sidecar(path):
+            return "", ""
         try:
             conn_ctx = (
-                closing(sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True))
+                closing(
+                    sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro&immutable=1", uri=True)
+                )
                 if self.read_only
                 else closing(sqlite3.connect(path))
             )
@@ -487,9 +507,13 @@ class MemoryHybridRetriever:
         path = self.notes_index.db_path
         if path.is_symlink() or not path.is_file():
             return 0
+        if self.read_only and _has_active_sqlite_sidecar(path):
+            return 0
         try:
             conn_ctx = (
-                closing(sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True))
+                closing(
+                    sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro&immutable=1", uri=True)
+                )
                 if self.read_only
                 else closing(sqlite3.connect(path))
             )
@@ -602,6 +626,9 @@ class MemoryHybridRetriever:
                 if len(results) >= target_limit:
                     break
             return results, errors
+
+        if self.read_only:
+            return [], errors
 
         legacy_limit = max(0, limit)
         kept_count = 0
