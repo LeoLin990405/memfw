@@ -417,3 +417,75 @@ def test_d3_pagination_across_batches_with_privacy_filtering_has_no_dupes_or_gap
     assert ids == ["pub-fts", "pub-z-both", "pub-a-one"]
     assert len(ids) == len(set(ids))
 
+
+def test_d3_more_short_terms_beats_tiny_one_term_stub_in_large_corpus(tmp_path: Path) -> None:
+    """Long multi-term doc still beats a tiny 1-term stub in a 50-doc vault."""
+
+    docs: list[tuple[str, str, str, list[str]]] = [
+        (f"mem-bg-{i:02d}", "日常记录", "无关背景文本内容说明" * 5, []) for i in range(48)
+    ]
+    # Long memory matching BOTH 备份 and 迁移 with a lexicographically larger id
+    docs.append(("mem-z-long-both", "详述", "背景信息" * 500 + "备份" + "迁移", []))
+    # Tiny stub matching ONLY 迁移 with a lexicographically smaller id
+    docs.append(("mem-a-tiny-one", "短", "迁移", []))
+    root = _build_trigram_vault(tmp_path, docs)
+
+    payload = search_vault(root, "备份迁移", limit=10, tenant="synth-tenant")
+    ids = [item["id"] for item in payload["results"]]
+    assert ids == ["mem-z-long-both", "mem-a-tiny-one"]
+    assert payload["results"][0]["score"] > payload["results"][1]["score"] > 0.0
+
+
+def test_d3_two_char_cjk_query_ranks_by_relevance_not_id_alone(tmp_path: Path) -> None:
+    """A 2-char CJK query (len <= 2) ranks by relevance score rather than id alone."""
+
+    root = _build_trigram_vault(
+        tmp_path,
+        [
+            ("mem-a-weak", "其他笔记", "长篇普通记录" * 40 + "最后提一次备份", []),
+            ("mem-z-strong", "备份策略", "备份备份备份核心备份流程", ["备份"]),
+        ],
+    )
+    payload = search_vault(root, "备份", limit=10, tenant="synth-tenant")
+    results = payload["results"]
+    assert [item["id"] for item in results] == ["mem-z-strong", "mem-a-weak"]
+    assert results[0]["raw_score"] is None
+    assert results[1]["raw_score"] is None
+    assert results[0]["score"] > results[1]["score"] > 0.0
+
+
+def test_d3_multi_batch_pagination_caches_short_ranking_query(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Multi-batch pagination computes the short-term SQL scan and ranking only once."""
+
+    repo = Repository(tmp_path / "vault")
+    repo.init()
+    for i in range(55):
+        repo.add(
+            f"私密记录 {i}",
+            "私密备份以及迁移说明",
+            memory_id=f"priv-{i:03d}",
+            tenant="synth-tenant",
+            privacy="local-private",
+        )
+    repo.add("公开双词", "备份迁移", memory_id="pub-both", tenant="synth-tenant", privacy="public")
+    MemoryIndex(repo.index_path).rebuild(repo)
+
+    traced_sql: list[str] = []
+    real_connect = _connect_index
+
+    def tracing_connect(base: Path) -> sqlite3.Connection:
+        conn = real_connect(base)
+        conn.set_trace_callback(traced_sql.append)
+        return conn
+
+    monkeypatch.setattr("memfw.index.readonly._connect_index", tracing_connect)
+    payload = search_vault(
+        repo.root, "备份迁移", limit=10, tenant="synth-tenant", clearance="public"
+    )
+    assert [item["id"] for item in payload["results"]] == ["pub-both"]
+    sub_scans = [stmt for stmt in traced_sql if "instr(lower(" in stmt.lower()]
+    assert len(sub_scans) == 1
+
+

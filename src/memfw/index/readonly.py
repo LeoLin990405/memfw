@@ -820,15 +820,41 @@ _SHORT_BM25_K1 = 1.2
 _SHORT_BM25_B = 0.75
 
 
+def _corpus_stats(
+    connection: sqlite3.Connection,
+    filters: list[str],
+    filter_params: list[Any],
+) -> tuple[int, float]:
+    """Return ``(corpus_size, avg_char_length)`` for rows matching ``filters``."""
+
+    sql = (
+        "SELECT COUNT(*), "
+        "AVG(LENGTH(COALESCE(r.title, '')) + LENGTH(COALESCE(r.search_body, '')) "
+        "+ LENGTH(COALESCE(r.summary, '')) + LENGTH(COALESCE(r.tags, ''))) "
+        "FROM memory_rows r JOIN memory_access a ON a.id = r.id WHERE "
+        + " AND ".join(filters)
+    )
+    row = connection.execute(sql, filter_params).fetchone()
+    count = int(row[0] or 0) if row is not None else 0
+    avg_len = float(row[1] or 0.0) if row is not None else 0.0
+    return count, avg_len
+
+
 def _rank_short_rows(
     rows: list[sqlite3.Row],
     short_terms: list[str],
     corpus_size: int,
+    corpus_avg_length: float = 0.0,
 ) -> list[dict[str, Any]]:
-    """Rank short-term substring hits with BM25 (same k1/b/IDF as ``BM25Scorer``).
+    """Rank short-term substring hits with IDF-weighted bounded BM25.
 
-    Ordering is descending by relevance score with ``id`` ascending as the
-    deterministic tie-breaker. Pure stdlib; no per-document jieba pass.
+    Each matched short term contributes ``idf(t) * (1 + tf / (tf + dl_norm))``
+    (in ``(idf(t), 2 * idf(t))``) with ``k1 = 1.2`` and ``b = 0.75`` (matching
+    ``BM25Scorer``). The ``+ 1`` presence floor guarantees that matching an
+    additional equally-or-more-informative short term cannot be inverted by
+    document length differences or single-term repetition, while TF and length
+    normalization still differentiate rows that match the same term set.
+    Ordering is descending by score with ``id`` ascending as tie-breaker.
     """
 
     if not rows:
@@ -847,7 +873,9 @@ def _rank_short_rows(
         all_tfs.append([sum(field.count(term) for field in fields) for term in lowered_terms])
 
     n_docs = max(corpus_size, len(rows))
-    avg_length = sum(lengths) / len(lengths)
+    avg_length = (
+        corpus_avg_length if corpus_avg_length >= 1.0 else sum(lengths) / len(lengths)
+    )
     dfs = [
         sum(1 for tfs in all_tfs if tfs[idx] > 0)
         for idx in range(len(lowered_terms))
@@ -865,7 +893,7 @@ def _rank_short_rows(
         bm25 = 0.0
         for tf, idf in zip(tfs, idfs, strict=True):
             if tf > 0 and idf > 0.0:
-                bm25 += idf * (tf * (_SHORT_BM25_K1 + 1.0)) / (tf + dl_norm)
+                bm25 += idf * (1.0 + tf / (tf + dl_norm))
         item = dict(row)
         item["short_score"] = bm25
         scored.append((bm25, str(row["id"]), item))
@@ -884,11 +912,14 @@ def _search_cjk_short_batch(
     filter_params: list[Any],
     limit: int,
     offset: int,
+    short_cache: dict[str, Any] | None = None,
 ) -> list[Any]:
     """Fetch FTS hits in bm25 order followed by BM25-ranked short-term CJK hits."""
 
     fts_rows: list[Any] = []
-    effective_match: str | None = None
+    effective_match: str | None = (
+        short_cache.get("effective_match") if short_cache is not None else None
+    )
     if match is not None:
         fts_sql = fts_select + " ORDER BY raw_score, r.id LIMIT ? OFFSET ?"
         used_expr: list[str] = []
@@ -903,6 +934,8 @@ def _search_cjk_short_batch(
             fts_rows = list(fts_cursor.fetchall())
         if used_expr:
             effective_match = used_expr[-1]
+            if short_cache is not None:
+                short_cache["effective_match"] = effective_match
         if len(fts_rows) >= limit:
             return fts_rows[:limit]
 
@@ -910,40 +943,49 @@ def _search_cjk_short_batch(
     if fts_rows:
         sub_offset = 0
     elif effective_match is not None and offset > 0:
-        fts_count_sql = (
-            "SELECT COUNT(*) FROM memory_fts JOIN memory_rows r ON r.id = memory_fts.id "
-            "JOIN memory_access a ON a.id = r.id WHERE "
-            + " AND ".join(["memory_fts MATCH ?", *filters])
-        )
-        fts_total = int(
-            connection.execute(fts_count_sql, [effective_match, *filter_params]).fetchone()[0]
-        )
+        if short_cache is not None and "fts_total" in short_cache:
+            fts_total = int(short_cache["fts_total"])
+        else:
+            fts_count_sql = (
+                "SELECT COUNT(*) FROM memory_fts JOIN memory_rows r ON r.id = memory_fts.id "
+                "JOIN memory_access a ON a.id = r.id WHERE "
+                + " AND ".join(["memory_fts MATCH ?", *filters])
+            )
+            fts_total = int(
+                connection.execute(fts_count_sql, [effective_match, *filter_params]).fetchone()[0]
+            )
+            if short_cache is not None:
+                short_cache["fts_total"] = fts_total
         sub_offset = max(0, offset - fts_total)
     else:
         sub_offset = offset
 
-    clause, clause_params = _short_terms_clause(_SUBSTRING_COLUMNS, short_terms)
-    sub_where = [clause, *filters]
-    sub_params: list[Any] = [*clause_params, *filter_params]
-    if effective_match is not None:
-        sub_where.append(
-            "r.id NOT IN (SELECT memory_fts.id FROM memory_fts WHERE memory_fts MATCH ?)"
+    if short_cache is not None and "ranked_sub" in short_cache:
+        ranked_sub: list[dict[str, Any]] = short_cache["ranked_sub"]
+    else:
+        clause, clause_params = _short_terms_clause(_SUBSTRING_COLUMNS, short_terms)
+        sub_where = [clause, *filters]
+        sub_params: list[Any] = [*clause_params, *filter_params]
+        if effective_match is not None:
+            sub_where.append(
+                "r.id NOT IN (SELECT memory_fts.id FROM memory_fts WHERE memory_fts MATCH ?)"
+            )
+            sub_params.append(effective_match)
+        sub_sql = (
+            f"SELECT {_ROW_COLUMNS}, r.tags AS tags, NULL AS raw_score, 1 AS branch "
+            "FROM memory_rows r JOIN memory_access a ON a.id = r.id WHERE "
+            + " AND ".join(sub_where)
         )
-        sub_params.append(effective_match)
-    sub_sql = (
-        f"SELECT {_ROW_COLUMNS}, r.tags AS tags, NULL AS raw_score, 1 AS branch "
-        "FROM memory_rows r JOIN memory_access a ON a.id = r.id WHERE "
-        + " AND ".join(sub_where)
-    )
-    sub_rows = list(connection.execute(sub_sql, sub_params).fetchall())
-    if not sub_rows:
+        sub_rows = list(connection.execute(sub_sql, sub_params).fetchall())
+        if sub_rows:
+            corpus_size, corpus_avg_length = _corpus_stats(connection, filters, filter_params)
+            ranked_sub = _rank_short_rows(sub_rows, short_terms, corpus_size, corpus_avg_length)
+        else:
+            ranked_sub = []
+        if short_cache is not None:
+            short_cache["ranked_sub"] = ranked_sub
+    if not ranked_sub:
         return fts_rows
-    corpus_count_sql = (
-        "SELECT COUNT(*) FROM memory_rows r JOIN memory_access a ON a.id = r.id WHERE "
-        + " AND ".join(filters)
-    )
-    corpus_size = int(connection.execute(corpus_count_sql, filter_params).fetchone()[0])
-    ranked_sub = _rank_short_rows(sub_rows, short_terms, corpus_size)
     return [*fts_rows, *ranked_sub[sub_offset : sub_offset + remaining]]
 
 
@@ -973,6 +1015,7 @@ def _search_batch(
     offset: int,
     tokenizer: str = "trigram",
     resolved_terms: list[str] | None = None,
+    short_cache: dict[str, Any] | None = None,
 ) -> list[Any]:
     filters, filter_params = _row_filters(
         source=source, tenant=tenant, temporal_sql=temporal_sql, temporal_params=temporal_params
@@ -981,16 +1024,41 @@ def _search_batch(
         # FTS drops tokens this short. Match every field, and fold ASCII case
         # so "AL" hits the same rows as "al". SQLite lower() covers that range.
         folded = needle.lower()
-        select = (
-            f"SELECT {_ROW_COLUMNS}, NULL AS raw_score FROM memory_rows r "
-            "JOIN memory_access a ON a.id = r.id"
-        )
         where = [
             "(instr(lower(r.title), ?) > 0 OR instr(lower(r.search_body), ?) > 0 "
             "OR instr(lower(r.summary), ?) > 0 OR instr(lower(r.tags), ?) > 0)",
             *filters,
         ]
         params: list[Any] = [folded, folded, folded, folded, *filter_params]
+        if tokenizer == "trigram" and _has_cjk(needle):
+            if short_cache is not None and "ranked_sub" in short_cache:
+                ranked_short: list[dict[str, Any]] = short_cache["ranked_sub"]
+            else:
+                select_cjk = (
+                    f"SELECT {_ROW_COLUMNS}, r.tags AS tags, NULL AS raw_score FROM memory_rows r "
+                    "JOIN memory_access a ON a.id = r.id"
+                )
+                sub_rows = list(
+                    connection.execute(
+                        f"{select_cjk} WHERE " + " AND ".join(where), params
+                    ).fetchall()
+                )
+                if sub_rows:
+                    corpus_size, corpus_avg_length = _corpus_stats(
+                        connection, filters, filter_params
+                    )
+                    ranked_short = _rank_short_rows(
+                        sub_rows, [needle], corpus_size, corpus_avg_length
+                    )
+                else:
+                    ranked_short = []
+                if short_cache is not None:
+                    short_cache["ranked_sub"] = ranked_short
+            return ranked_short[offset : offset + limit]
+        select = (
+            f"SELECT {_ROW_COLUMNS}, NULL AS raw_score FROM memory_rows r "
+            "JOIN memory_access a ON a.id = r.id"
+        )
         sql = f"{select} WHERE " + " AND ".join(where) + " ORDER BY r.id LIMIT ? OFFSET ?"
         return list(connection.execute(sql, [*params, limit, offset]).fetchall())
     terms = resolved_terms if resolved_terms is not None else fts_query_terms(needle, tokenizer)
@@ -1030,6 +1098,7 @@ def _search_batch(
             filter_params=filter_params,
             limit=limit,
             offset=offset,
+            short_cache=short_cache,
         )
 
     clause, clause_params = _short_terms_clause(_SUBSTRING_COLUMNS, short_terms)
@@ -1425,6 +1494,7 @@ def search_vault(
         memory_payloads: list[dict[str, Any]] = []
         matched_events: list[Any] = []
         event_payloads: list[dict[str, Any]] = []
+        short_cache: dict[str, Any] = {}
         while True:
             rows = _search_batch(
                 connection,
@@ -1437,6 +1507,7 @@ def search_vault(
                 offset=offset,
                 tokenizer=tokenizer,
                 resolved_terms=resolved_terms,
+                short_cache=short_cache,
             )
             if not rows:
                 break
