@@ -112,20 +112,28 @@ def working_store_path(root: Path | str, *, home: Path | None = None) -> Path:
     return local_data.projection_file(root, "working", home=home)
 
 
+_UTC_MIN: Final = datetime.min.replace(tzinfo=UTC)
+_UTC_MAX: Final = datetime.max.replace(tzinfo=UTC)
+
+
+def _to_utc(moment: datetime) -> datetime:
+    return moment.astimezone(UTC) if moment.tzinfo is not None else moment.replace(tzinfo=UTC)
+
+
 def _format_ts(moment: datetime) -> str:
-    return moment.astimezone(UTC).isoformat(timespec="microseconds")
+    return _to_utc(moment).isoformat(timespec="microseconds")
 
 
 def _parse_ts(value: str) -> datetime:
     dt = datetime.fromisoformat(value)
-    return dt.astimezone(UTC) if dt.tzinfo is not None else dt.replace(tzinfo=UTC)
+    return _to_utc(dt)
 
 
 def _next_updated_ts(moment: datetime, previous: str) -> str:
     prev_dt = _parse_ts(previous)
-    cur_dt = moment.astimezone(UTC)
+    cur_dt = _to_utc(moment)
     if cur_dt <= prev_dt:
-        cur_dt = prev_dt + timedelta(microseconds=1)
+        cur_dt = _UTC_MAX if prev_dt >= _UTC_MAX else prev_dt + timedelta(microseconds=1)
     return _format_ts(cur_dt)
 
 
@@ -303,7 +311,7 @@ def _decode_node_row(
         updated_at.encode("utf-8")
         _parse_ts(created_at)
         _parse_ts(updated_at)
-    except (ValueError, UnicodeEncodeError) as exc:
+    except (ValueError, OverflowError, UnicodeEncodeError) as exc:
         raise WorkingStoreError("store_unavailable") from exc
 
     return _NodeState(
@@ -762,7 +770,6 @@ class SqliteWorkingGraphStore:
         tmp_name = f".tmp-working-{os.getpid()}-{secrets.token_hex(8)}.sqlite3"
         tmp_path = self.path.parent / tmp_name
         tmp_fd: int | None = None
-        raced = False
         try:
             tmp_fd = os.open(
                 tmp_name,
@@ -789,11 +796,19 @@ class SqliteWorkingGraphStore:
                         "INSERT OR REPLACE INTO meta (key, value) VALUES ('schema_version', ?)",
                         (str(SCHEMA_VERSION),),
                     )
-            try:
-                os.link(tmp_name, filename, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
-            except FileExistsError:
-                # Race: another writer or pre-planted entry appeared; fall through to verify it.
-                raced = True
+            # Hold LOCK_EX across link + temp-name unlink so no concurrent reader or
+            # writer ever observes the transient st_nlink == 2 publication window (N4).
+            with _dir_lock(dir_fd, exclusive=True):
+                try:
+                    os.link(tmp_name, filename, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+                except FileExistsError:
+                    # Race: another writer or pre-planted entry appeared; verify below.
+                    pass
+                finally:
+                    try:
+                        os.unlink(tmp_name, dir_fd=dir_fd)
+                    except OSError:
+                        pass
         except (sqlite3.Error, OSError) as exc:
             raise WorkingStoreError("store_unavailable") from exc
         finally:
@@ -805,16 +820,8 @@ class SqliteWorkingGraphStore:
                 except OSError:
                     pass
 
-        file_id: tuple[int, int] | None = None
-        attempts = 5 if raced else 1
-        for attempt in range(attempts):
-            try:
-                file_id = self._stat_and_verify_existing_db(dir_fd, filename)
-                break
-            except WorkingStoreError:
-                if attempt + 1 >= attempts:
-                    raise
-                time.sleep(0.002)
+        with _dir_lock(dir_fd, exclusive=False):
+            file_id = self._stat_and_verify_existing_db(dir_fd, filename)
         if file_id is None:
             raise WorkingStoreError("store_unavailable")
         self._verify_meta_kind_ro(dir_fd, filename, file_id)
@@ -845,7 +852,8 @@ class SqliteWorkingGraphStore:
                     "removed_nodes": 0,
                 }
             try:
-                file_id = self._stat_and_verify_existing_db(dir_fd, self.path.name)
+                with _dir_lock(dir_fd, exclusive=False):
+                    file_id = self._stat_and_verify_existing_db(dir_fd, self.path.name)
                 if file_id is None:
                     return {
                         "session_ref": ref,
@@ -945,7 +953,8 @@ class SqliteWorkingGraphStore:
             if dir_fd is None:
                 return []
             try:
-                file_id = self._stat_and_verify_existing_db(dir_fd, self.path.name)
+                with _dir_lock(dir_fd, exclusive=False):
+                    file_id = self._stat_and_verify_existing_db(dir_fd, self.path.name)
                 if file_id is None:
                     return []
                 if self.before_connect_hook is not None:
@@ -1038,7 +1047,8 @@ class SqliteWorkingGraphStore:
             dir_fd = self._open_working_dir_fd(create=True)
             assert dir_fd is not None
             try:
-                file_id = self._stat_and_verify_existing_db(dir_fd, self.path.name)
+                with _dir_lock(dir_fd, exclusive=False):
+                    file_id = self._stat_and_verify_existing_db(dir_fd, self.path.name)
                 if file_id is None:
                     file_id = self._initialize_new_store(dir_fd, self.path.name)
                 else:
@@ -1087,10 +1097,12 @@ class SqliteWorkingGraphStore:
 
                 # Sample retention/write clock AFTER acquiring the write lock so
                 # lock-wait ordering never moves a session's watermark backward (I7).
-                moment = self.clock().astimezone(UTC)
+                moment = _to_utc(self.clock())
                 now_iso = _format_ts(moment)
                 now_epoch = moment.timestamp()
-                cutoff_epoch = (moment - timedelta(days=self.max_age_days)).timestamp()
+                age_delta = timedelta(days=self.max_age_days)
+                cutoff_dt = _UTC_MIN if (moment - _UTC_MIN) <= age_delta else (moment - age_delta)
+                cutoff_epoch = cutoff_dt.timestamp()
 
                 rows = conn.execute(
                     "SELECT seq, id, type, text, status, parents_json, source_json,"
@@ -1174,8 +1186,6 @@ class SqliteWorkingGraphStore:
                             ),
                         )
 
-                new_rows_added = sum(1 for state in nodes.values() if state.is_new)
-
                 if any_succeeded:
                     conn.execute(
                         "INSERT INTO sessions"
@@ -1194,10 +1204,9 @@ class SqliteWorkingGraphStore:
                     )
 
                 self._prune_in_tx(conn, app, session_ref, cutoff_epoch)
-                if new_rows_added > 0:
-                    remaining_rows = int(conn.execute("SELECT COUNT(*) FROM nodes").fetchone()[0])
-                    if remaining_rows > self.max_rows:
-                        raise WorkingRequestError("working_total_limit")
+                remaining_rows = int(conn.execute("SELECT COUNT(*) FROM nodes").fetchone()[0])
+                if remaining_rows > self.max_rows:
+                    raise WorkingRequestError("working_total_limit")
                 self._verify_same_regular_file(dir_fd, self.path.name, file_id)
                 if self.before_commit_hook is not None:
                     self.before_commit_hook(conn)
@@ -1212,7 +1221,7 @@ class SqliteWorkingGraphStore:
                 raise
         except (WorkingRequestError, WorkingStoreError):
             raise
-        except (sqlite3.Error, OSError, ValueError, TypeError) as exc:
+        except (sqlite3.Error, OSError, ValueError, TypeError, OverflowError) as exc:
             raise WorkingStoreError("store_unavailable") from exc
         finally:
             try:

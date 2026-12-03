@@ -8,7 +8,9 @@ import sqlite3
 import stat
 import subprocess
 import sys
-from datetime import UTC, datetime
+import threading
+import time
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -20,7 +22,7 @@ from memfw.cli import app as cli_app
 from memfw.conversations.share import WORKING_GRAPH_MAX_BYTES, WORKING_OMITTED_RESERVE_BYTES
 from memfw.core.repository import Repository
 from memfw.mcp.server import Gateway
-from memfw.ports.working import WorkingStoreError
+from memfw.ports.working import WorkingRequestError, WorkingStoreError
 from memfw.working.store import SqliteWorkingGraphStore, working_store_path
 from tests.conversation_fixtures import turn, write_store
 
@@ -837,4 +839,467 @@ def test_ruling2_disabled_mode_deducts_zero_reserve(
             found_reserve_window = True
             break
     assert found_reserve_window, "Expected reserve window where disabled does not truncate"
+
+
+# ---------------------------------------------------------------------------
+# Commit 3: N4 (cold-start publication race) + N5 (lowered max_rows) + N6 (time bounds)
+# ---------------------------------------------------------------------------
+
+
+def test_n4_cold_start_publication_race_second_writer_waits_and_succeeds(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """N4: second normal writer arriving between os.link and os.unlink waits and succeeds."""
+    _home, _vault, store = _make_store(tmp_path)
+    real_link = os.link
+    entered = threading.Event()
+    release = threading.Event()
+    intercepted = False
+
+    def pausing_link(src: Any, dst: Any, *args: Any, **kwargs: Any) -> None:
+        nonlocal intercepted
+        real_link(src, dst, *args, **kwargs)
+        if not intercepted and str(dst) in {str(store.path), store.path.name}:
+            intercepted = True
+            entered.set()
+            assert release.wait(timeout=5.0), "Timed out waiting to release first writer"
+
+    monkeypatch.setattr(os, "link", pausing_link)
+
+    results: dict[str, Any] = {}
+    errors: dict[str, BaseException] = {}
+
+    def run_writer(name: str, node_id: str) -> None:
+        try:
+            results[name] = store.update(
+                app="appx",
+                session_ref="s1",
+                ops=[{"op": "add", "id": node_id, "type": "finding", "text": f"from-{name}"}],
+            )
+        except BaseException as exc:  # pragma: no cover - asserted absent
+            errors[name] = exc
+
+    t1 = threading.Thread(target=run_writer, args=("w1", "n1"))
+    t1.start()
+    assert entered.wait(timeout=5.0), "Writer 1 did not reach cold-start link"
+
+    t2 = threading.Thread(target=run_writer, args=("w2", "n2"))
+    t2.start()
+    # Give writer 2 time to hit the dir lock while DB still has st_nlink == 2.
+    time.sleep(0.15)
+    assert t2.is_alive(), f"Writer 2 should block until publish finishes; errors={errors}"
+
+    release.set()
+    t1.join(timeout=5.0)
+    t2.join(timeout=5.0)
+    assert not t1.is_alive() and not t2.is_alive()
+    assert errors == {}
+    assert set(results.keys()) == {"w1", "w2"}
+
+    st = os.lstat(store.path)
+    assert st.st_nlink == 1
+    assert stat.S_IMODE(st.st_mode) == 0o600
+
+    snap = store.read(app="appx", session_ref="s1")
+    assert {n["id"] for n in snap["nodes"]} == {"n1", "n2"}
+
+
+def test_n4_cold_start_concurrent_burst_all_succeed(tmp_path: Path) -> None:
+    """N4: 6 concurrent writers on a brand-new working DB all succeed cleanly."""
+    _home, _vault, store = _make_store(tmp_path)
+    barrier = threading.Barrier(6)
+    errors: list[BaseException] = []
+
+    def worker(idx: int) -> None:
+        try:
+            barrier.wait(timeout=5.0)
+            store.update(
+                app="appx",
+                session_ref="burst",
+                ops=[{"op": "add", "id": f"n{idx}", "type": "finding", "text": f"item-{idx}"}],
+            )
+        except BaseException as exc:  # pragma: no cover
+            errors.append(exc)
+
+    threads = [threading.Thread(target=worker, args=(i,)) for i in range(6)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=10.0)
+        assert not t.is_alive()
+
+    assert errors == []
+    st = os.lstat(store.path)
+    assert st.st_nlink == 1
+    assert stat.S_IMODE(st.st_mode) == 0o600
+    snap = store.read(app="appx", session_ref="burst")
+    assert {n["id"] for n in snap["nodes"]} == {f"n{i}" for i in range(6)}
+
+
+def test_n4_existing_persistent_hardlink_still_rejected(tmp_path: Path) -> None:
+    """N4: a persistent external hardlink (st_nlink == 2) is still rejected across all entries."""
+    _home, _vault, store = _make_store(tmp_path)
+    store.update(
+        app="appx",
+        session_ref="s1",
+        ops=[{"op": "add", "id": "g1", "type": "goal", "text": "seed"}],
+    )
+    extra = tmp_path / "persistent-hardlink.sqlite3"
+    os.link(store.path, extra)
+    assert os.lstat(store.path).st_nlink == 2
+
+    for fn in (
+        lambda: store.read(app="appx", session_ref="s1"),
+        lambda: store.read_for_context(app="appx", session_ref="s1"),
+        lambda: store.update(
+            app="appx",
+            session_ref="s1",
+            ops=[{"op": "edit", "id": "g1", "text": "changed"}],
+        ),
+    ):
+        with pytest.raises(WorkingStoreError, match="store_unavailable"):
+            fn()
+
+
+def _count_rows(db_path: Path) -> int:
+    conn = sqlite3.connect(str(db_path))
+    try:
+        return int(conn.execute("SELECT COUNT(*) FROM nodes").fetchone()[0])
+    finally:
+        conn.close()
+
+
+def test_n5_lowered_max_rows_rejects_pure_edit_and_mixed_batch_atomically(
+    tmp_path: Path,
+) -> None:
+    """N5: lowering max_rows below an existing session rejects both pure edit and mixed batches."""
+    home, vault, big_store = _make_store(tmp_path, max_rows=5000)
+    # Seed 1000 removed rows + 1 visible row in a single session = 1001 total rows.
+    for batch in range(20):
+        add_ops = [
+            {
+                "op": "add",
+                "id": f"r{batch * 50 + j:04d}",
+                "type": "finding",
+                "text": f"old-{batch * 50 + j}",
+            }
+            for j in range(50)
+        ]
+        big_store.update(app="appx", session_ref="s1", ops=add_ops)
+        rm_ops = [{"op": "remove", "id": f"r{batch * 50 + j:04d}"} for j in range(50)]
+        big_store.update(app="appx", session_ref="s1", ops=rm_ops)
+    big_store.update(
+        app="appx",
+        session_ref="s1",
+        ops=[{"op": "add", "id": "keep", "type": "goal", "text": "original"}],
+    )
+    assert _count_rows(big_store.path) == 1001
+
+    small_store = SqliteWorkingGraphStore(
+        big_store.path,
+        vault_root=vault,
+        home=home,
+        max_rows=1000,
+        clock=lambda: NOW,
+    )
+    # Pure edit must be rejected with working_total_limit and keep original text.
+    with pytest.raises(WorkingRequestError, match="working_total_limit"):
+        small_store.update(
+            app="appx",
+            session_ref="s1",
+            ops=[{"op": "edit", "id": "keep", "text": "mutated"}],
+        )
+    assert _count_rows(small_store.path) == 1001
+    snap = small_store.read(app="appx", session_ref="s1")
+    assert [n["text"] for n in snap["nodes"]] == ["original"]
+
+    # Mixed edit + add batch must also be rejected atomically.
+    with pytest.raises(WorkingRequestError, match="working_total_limit"):
+        small_store.update(
+            app="appx",
+            session_ref="s1",
+            ops=[
+                {"op": "edit", "id": "keep", "text": "mutated-mixed"},
+                {"op": "add", "id": "extra", "type": "finding", "text": "extra"},
+            ],
+        )
+    assert _count_rows(small_store.path) == 1001
+    snap = small_store.read(app="appx", session_ref="s1")
+    assert [(n["id"], n["text"]) for n in snap["nodes"]] == [("keep", "original")]
+
+
+def test_n5_lowered_max_rows_prunes_older_session_and_allows_edit(tmp_path: Path) -> None:
+    """N5: lowering max_rows prunes older sessions first so an edit on the active session fits."""
+    t_old = datetime(2026, 12, 1, 12, 0, 0, tzinfo=UTC)
+    t_new = datetime(2026, 12, 3, 12, 0, 0, tzinfo=UTC)
+    current_clock = [t_old]
+    home, vault, big_store = _make_store(tmp_path, max_rows=5000, clock=lambda: current_clock[0])
+
+    # Older session A: 100 rows.
+    for batch in range(2):
+        ops = [
+            {"op": "add", "id": f"a{batch * 50 + j:03d}", "type": "finding", "text": "old"}
+            for j in range(50)
+        ]
+        big_store.update(app="appx", session_ref="sess-old", ops=ops)
+
+    # Middle sessions M0..M4: 5 * 150 = 750 rows, newer than sess-old.
+    current_clock[0] = t_new - timedelta(hours=1)
+    for m in range(5):
+        for batch in range(3):
+            ops = [
+                {"op": "add", "id": f"m{m}_{batch * 50 + j:03d}", "type": "finding", "text": "mid"}
+                for j in range(50)
+            ]
+            big_store.update(app="appx", session_ref=f"sess-mid-{m}", ops=ops)
+
+    # Active newest session B: 151 rows (3 * 50 + 1) -> total = 100 + 750 + 151 = 1001.
+    current_clock[0] = t_new
+    for batch in range(3):
+        ops = [
+            {"op": "add", "id": f"b{batch * 50 + j:03d}", "type": "finding", "text": "new"}
+            for j in range(50)
+        ]
+        big_store.update(app="appx", session_ref="sess-new", ops=ops)
+    big_store.update(
+        app="appx",
+        session_ref="sess-new",
+        ops=[{"op": "add", "id": "target", "type": "goal", "text": "before"}],
+    )
+    assert _count_rows(big_store.path) == 1001
+
+    small_store = SqliteWorkingGraphStore(
+        big_store.path,
+        vault_root=vault,
+        home=home,
+        max_rows=1000,
+        clock=lambda: t_new,
+    )
+    small_store.update(
+        app="appx",
+        session_ref="sess-new",
+        ops=[{"op": "edit", "id": "target", "text": "after"}],
+    )
+    assert _count_rows(small_store.path) == 901
+    assert small_store.read(app="appx", session_ref="sess-old")["nodes"] == []
+    snap_new = small_store.read(app="appx", session_ref="sess-new")
+    by_id = {n["id"]: n["text"] for n in snap_new["nodes"]}
+    assert by_id["target"] == "after"
+
+
+@pytest.mark.parametrize(
+    "bad_ts",
+    ["0001-01-01T00:00:00+05:00", "9999-12-31T23:59:59-05:00"],
+)
+def test_n6_out_of_range_utc_row_timestamp_maps_to_store_unavailable_and_context_slot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, bad_ts: str
+) -> None:
+    """N6: valid ISO timestamp overflowing UTC maps to store_unavailable and slot unavailable."""
+    home = tmp_path / "home"
+    home.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setenv("HOME", str(home))
+    vault = tmp_path / "vault"
+    repo = Repository(vault)
+    repo.init()
+    cfg = repo.read_config()
+    cfg["runtime"] = {"working": {"enabled": True}, "context": {"extended": True}}
+    repo.config_path.write_text(yaml.safe_dump(cfg, sort_keys=False), encoding="utf-8")
+
+    gw = Gateway(repo.root, app="appx")
+    gw.runtime.working_update(
+        app="appx",
+        session_ref="s1",
+        ops=[{"op": "add", "id": "g1", "type": "goal", "text": "seed"}],
+    )
+    db_path = working_store_path(repo.root, home=home)
+    conn = sqlite3.connect(str(db_path))
+    try:
+        conn.execute("UPDATE nodes SET created_at = ?, updated_at = ?", (bad_ts, bad_ts))
+        conn.commit()
+    finally:
+        conn.close()
+
+    store = SqliteWorkingGraphStore(db_path, vault_root=repo.root, home=home, clock=lambda: NOW)
+    for fn in (
+        lambda: store.read(app="appx", session_ref="s1"),
+        lambda: store.read_for_context(app="appx", session_ref="s1"),
+        lambda: store.update(
+            app="appx",
+            session_ref="s1",
+            ops=[{"op": "add", "id": "g2", "type": "finding", "text": "more"}],
+        ),
+    ):
+        with pytest.raises(WorkingStoreError, match="store_unavailable"):
+            fn()
+
+    # MCP memory_context(v=2, slots=["core", "working"]): working is "unavailable", core is "ok".
+    err_ctx, raw_ctx = _mcp_call_raw(
+        gw,
+        "memory_context",
+        {"v": 2, "slots": ["core", "working"], "session_ref": "s1"},
+    )
+    assert not err_ctx
+    pack = json.loads(raw_ctx)
+    slots_by_name = {entry["name"]: entry for entry in pack["slots"]}
+    assert slots_by_name["core"].get("degraded") is None
+    assert slots_by_name["working"].get("degraded") == "unavailable"
+    assert slots_by_name["working"].get("degraded") != "error"
+
+    # MCP memory_context(v=2, phase="closing"): degrades cleanly with no crash/OverflowError.
+    err_close, raw_close = _mcp_call_raw(
+        gw,
+        "memory_context",
+        {"v": 2, "phase": "closing", "session_ref": "s1"},
+    )
+    assert not err_close
+    closing = json.loads(raw_close)
+    assert closing["phase"] == "closing"
+    wb = closing.get("writeback")
+    assert isinstance(wb, dict)
+    assert wb.get("generator") == "working"
+    assert wb.get("suggestions") == []
+
+
+def test_n6_clock_utc_upper_and_lower_bounds_in_store(tmp_path: Path) -> None:
+    """N6: store handles UTC upper bound (+1us clamp) and lower bound (prune clamp)."""
+    utc_max = datetime(9999, 12, 31, 23, 59, 59, 999999, tzinfo=UTC)
+    _h1, _v1, store_hi = _make_store(tmp_path / "hi", clock=lambda: utc_max)
+    store_hi.update(
+        app="appx",
+        session_ref="s1",
+        ops=[{"op": "add", "id": "g1", "type": "goal", "text": "v1"}],
+    )
+    store_hi.update(
+        app="appx",
+        session_ref="s1",
+        ops=[{"op": "edit", "id": "g1", "text": "v2"}],
+    )
+    snap = store_hi.read(app="appx", session_ref="s1")
+    assert snap["nodes"][0]["text"] == "v2"
+    assert snap["nodes"][0]["updated_at"] == "9999-12-31T23:59:59.999999+00:00"
+
+    utc_min = datetime(1, 1, 1, 0, 0, 0, tzinfo=UTC)
+    _h2, _v2, store_lo = _make_store(tmp_path / "lo", clock=lambda: utc_min)
+    store_lo.update(
+        app="appx",
+        session_ref="s1",
+        ops=[{"op": "add", "id": "g1", "type": "goal", "text": "epoch"}],
+    )
+    snap_lo = store_lo.read(app="appx", session_ref="s1")
+    assert snap_lo["nodes"][0]["created_at"] == "0001-01-01T00:00:00.000000+00:00"
+
+
+def test_n6_cli_now_utc_bounds_and_overflow_rejection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """N6: CLI --now rejects UTC-overflowing offsets cleanly (exit 2) and handles UTC bounds."""
+    home = tmp_path / "home"
+    home.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setenv("HOME", str(home))
+    vault = tmp_path / "vault"
+    repo = Repository(vault)
+    repo.init()
+    cfg = repo.read_config()
+    cfg["runtime"] = {"working": {"enabled": True}}
+    repo.config_path.write_text(yaml.safe_dump(cfg, sort_keys=False), encoding="utf-8")
+
+    # Out-of-range offsets must exit 2 with no Traceback / OverflowError.
+    for bad_now in ("0001-01-01T00:00:00+05:00", "9999-12-31T23:59:59-05:00"):
+        res = _CLI_RUNNER.invoke(
+            cli_app,
+            [
+                "--now",
+                bad_now,
+                "working",
+                "read",
+                "--root",
+                str(repo.root),
+                "--app",
+                "appx",
+                "--session-ref",
+                "s1",
+            ],
+        )
+        assert res.exit_code == 2
+        combined = res.stdout + (res.stderr or "")
+        assert "Traceback" not in combined
+        assert "OverflowError" not in combined
+
+    # Upper bound UTC: add + same-instant edit both succeed (exit 0).
+    res_add_hi = _CLI_RUNNER.invoke(
+        cli_app,
+        [
+            "--now",
+            "9999-12-31T23:59:59.999999+00:00",
+            "working",
+            "update",
+            "--root",
+            str(repo.root),
+            "--app",
+            "appx",
+            "--session-ref",
+            "s-hi",
+            "--ops",
+            "-",
+        ],
+        input=json.dumps([{"op": "add", "id": "g1", "type": "goal", "text": "v1"}]),
+    )
+    assert res_add_hi.exit_code == 0, res_add_hi.output
+    res_edit_hi = _CLI_RUNNER.invoke(
+        cli_app,
+        [
+            "--now",
+            "9999-12-31T23:59:59.999999+00:00",
+            "working",
+            "update",
+            "--root",
+            str(repo.root),
+            "--app",
+            "appx",
+            "--session-ref",
+            "s-hi",
+            "--ops",
+            "-",
+        ],
+        input=json.dumps([{"op": "edit", "id": "g1", "text": "v2"}]),
+    )
+    assert res_edit_hi.exit_code == 0, res_edit_hi.output
+    res_read_hi = _CLI_RUNNER.invoke(
+        cli_app,
+        [
+            "--now",
+            "9999-12-31T23:59:59.999999+00:00",
+            "working",
+            "read",
+            "--root",
+            str(repo.root),
+            "--app",
+            "appx",
+            "--session-ref",
+            "s-hi",
+        ],
+    )
+    assert res_read_hi.exit_code == 0, res_read_hi.output
+    assert json.loads(res_read_hi.stdout)["nodes"][0]["text"] == "v2"
+
+    # Lower bound UTC: add + pruning succeeds (exit 0).
+    res_add_lo = _CLI_RUNNER.invoke(
+        cli_app,
+        [
+            "--now",
+            "0001-01-01T00:00:00+00:00",
+            "working",
+            "update",
+            "--root",
+            str(repo.root),
+            "--app",
+            "appx",
+            "--session-ref",
+            "s-lo",
+            "--ops",
+            "-",
+        ],
+        input=json.dumps([{"op": "add", "id": "g1", "type": "goal", "text": "lo"}]),
+    )
+    assert res_add_lo.exit_code == 0, res_add_lo.output
 

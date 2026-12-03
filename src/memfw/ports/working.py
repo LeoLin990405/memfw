@@ -117,11 +117,11 @@ def _timestamp_key(value: Any) -> float:
         return 0.0
     try:
         dt = datetime.fromisoformat(value)
-    except ValueError:
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=UTC)
+        return dt.astimezone(UTC).timestamp()
+    except (ValueError, OverflowError):
         return 0.0
-    if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=UTC)
-    return dt.timestamp()
 
 
 def _context_priority(node: Mapping[str, Any]) -> int:

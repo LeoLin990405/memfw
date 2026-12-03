@@ -1741,7 +1741,10 @@ def _parse_now(raw: str | None) -> datetime | None:
         raise typer.BadParameter("--now must be an ISO-8601 timestamp with timezone") from exc
     if value.tzinfo is None or value.utcoffset() is None:
         raise typer.BadParameter("--now must include a timezone")
-    return value.astimezone(UTC)
+    try:
+        return value.astimezone(UTC)
+    except OverflowError as exc:
+        raise typer.BadParameter("--now is out of supported UTC range") from exc
 
 
 def _show_version(value: bool) -> None:
@@ -3351,8 +3354,12 @@ def eval_context(
             moment = _datetime.fromisoformat(now.replace("Z", "+00:00"))
         except ValueError as exc:
             raise typer.BadParameter("--now must be an ISO 8601 instant") from exc
-        if moment.tzinfo is None:
+        if moment.tzinfo is None or moment.utcoffset() is None:
             raise typer.BadParameter("--now must include a timezone")
+        try:
+            moment = moment.astimezone(UTC)
+        except OverflowError as exc:
+            raise typer.BadParameter("--now is out of supported UTC range") from exc
     options = EvalOptions(
         policy=policy,
         tenant=tenant,
