@@ -1051,7 +1051,7 @@ def test_ruling2_cross_vendor_handoff_defaults_off_and_explicit_opt_in_attaches(
 def test_i8_ruling2_fleet_unpinned_app_fails_closed_everywhere(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """I8 + Ruling 2: unpinned fleet mode rejects working tools/slot/closing & omits handoff wg."""
+    """I8 + D14: unpinned fleet tools protect the graph at each entry point."""
     from memfw.mcp.server import Gateway
 
     _home, repo, _db = _setup_handoff_env(tmp_path, monkeypatch)
@@ -1109,13 +1109,16 @@ def test_i8_ruling2_fleet_unpinned_app_fails_closed_everywhere(
     )
     assert is_err is True and text == "app_unpinned"
 
-    # memory_context working slot and closing with session_ref fail closed with app_unpinned.
-    is_err, text = _mcp_call(
+    # The working slot degrades within the pack. Closing is still a request error.
+    is_err, working_ctx = _mcp_call(
         gw_unpinned,
         "memory_context",
         {"v": 2, "phase": "start", "slots": ["working"], "session_ref": "sess-1"},
     )
-    assert is_err is True and text == "app_unpinned"
+    assert is_err is False
+    (slot,) = working_ctx["slots"]
+    assert slot["entries"] == []
+    assert slot["degraded"] == "app_unpinned"
 
     is_err, text = _mcp_call(
         gw_unpinned,

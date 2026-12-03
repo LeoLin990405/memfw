@@ -489,7 +489,7 @@ class _SlotOutcome:
 
 
 def assemble_pack(
-    providers: Sequence[ContextSlotProvider],
+    providers: Sequence[ContextSlotProvider | ContextSlot],
     request: SlotRequest,
     *,
     timeouts: Mapping[str, float],
@@ -497,7 +497,7 @@ def assemble_pack(
     inflight: SlotInflight | None = None,
     slot_budgets: Mapping[str, int] | None = None,
 ) -> ContextPack:
-    """One pack from ``providers``, in their order; a failing slot is degraded, not fatal."""
+    """Assemble providers and resolved slots in order; isolate provider failures to that slot."""
 
     names = [provider.name for provider in providers]
     if len(set(names)) != len(names):
@@ -543,6 +543,8 @@ def assemble_pack(
             finished.set()
 
     for provider in providers:
+        if isinstance(provider, ContextSlot):
+            continue
         if not inflight.acquire(provider.name):
             _log.warning("context slot %s degraded: %s", provider.name, DEGRADED_BUSY)
             outcomes[provider.name] = _SlotOutcome(degraded=DEGRADED_BUSY, completed_at=started)
@@ -567,6 +569,9 @@ def assemble_pack(
 
     slots: list[ContextSlot] = []
     for provider in providers:
+        if isinstance(provider, ContextSlot):
+            slots.append(provider)
+            continue
         name = provider.name
         if name in done:
             deadline = started + float(timeouts.get(name, default_timeout))

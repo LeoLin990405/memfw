@@ -2223,15 +2223,13 @@ def test_n9_fleet_operator_init_returns_app_unpinned_on_working_context_only(
         result = resp["result"]
         return bool(result.get("isError")), result["content"][0]["text"]
 
-    # Valid working-graph calls return app_unpinned for both operator and normal unpinned.
+    # Direct working tools and closing return app_unpinned as a request error.
     working_calls = (
         ("working_read", {"session_ref": "s1"}),
         (
             "working_update",
             {"session_ref": "s1", "ops": [{"op": "add", "id": "g1", "type": "goal", "text": "x"}]},
         ),
-        ("memory_context", {"v": 2, "slots": ["working"], "session_ref": "s1"}),
-        ("memory_context", {"v": 2, "slots": ["core", "working"], "session_ref": "s1"}),
         ("memory_context", {"v": 2, "phase": "closing", "session_ref": "s1"}),
     )
     for tool_name, args in working_calls:
@@ -2241,6 +2239,17 @@ def test_n9_fleet_operator_init_returns_app_unpinned_on_working_context_only(
         assert "app_unpinned" in text_op, f"operator {tool_name}({args}) got {text_op!r}"
         assert "app_unpinned" in text_norm, f"normal {tool_name}({args}) got {text_norm!r}"
         assert text_op == text_norm
+
+    # D14: valid requests for a working slot return a pack for either caller.
+    for slots in (["working"], ["core", "working"]):
+        args = {"v": 2, "slots": slots, "session_ref": "s1"}
+        for gateway in (gw, gw_normal):
+            is_err, text = _call(gateway, "memory_context", args)
+            assert not is_err, text
+            packet_slots = json.loads(text)["slots"]
+            assert [slot["name"] for slot in packet_slots] == slots
+            assert packet_slots[-1]["entries"] == []
+            assert packet_slots[-1]["degraded"] == "app_unpinned"
 
     # Working-graph calls with missing/null/invalid session_ref match normal-unpinned errors.
     for args, expected_code in (

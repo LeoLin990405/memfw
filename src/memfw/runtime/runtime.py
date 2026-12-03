@@ -55,6 +55,7 @@ from memfw.ports.context import (
     MAX_CLOSING_CITED_IDS,
     MAX_METERING_SLOT_IDS,
     ContextPack,
+    ContextSlot,
     ContextSlotProvider,
     SlotRequest,
 )
@@ -69,6 +70,7 @@ from memfw.ports.types import PATH_REF_RE
 from memfw.ports.usage import MEMORY_ID_RULE, UsageSignal, UsageSink
 from memfw.ports.working import (
     WorkingGraphStore,
+    WorkingRequestError,
     validate_app_identity,
     validate_include_removed,
     validate_ops_container,
@@ -1931,6 +1933,7 @@ class Runtime:
         slot_budgets: Mapping[str, int] | None = None,
         query: str | None = None,
         session_ref: str | None = None,
+        working_app_unpinned: bool = False,
     ) -> ContextPack:
         """The ``memory_context`` v2 pack for the caller's open vault."""
 
@@ -1941,7 +1944,9 @@ class Runtime:
         if not names or any(name not in known for name in names):
             raise ValueError("unknown slot")
         providers = [
-            self.context_slot_provider(
+            ContextSlot.degraded_slot(name, "app_unpinned")
+            if name == WORKING_SLOT and working_app_unpinned
+            else self.context_slot_provider(
                 name,
                 repository,
                 keep=keep,
@@ -2225,7 +2230,7 @@ class Runtime:
             "writeback": writeback,
         }
 
-    def check_working_context_unpinned(
+    def allows_anonymous_working_context(
         self,
         *,
         v: Any = 1,
@@ -2236,17 +2241,15 @@ class Runtime:
         phase: Any = None,
         query: Any = None,
         session_ref: Any = None,
-    ) -> None:
-        """Raise ``WorkingRequestError('app_unpinned')`` if a context call targets working graph.
+    ) -> bool:
+        """Allow a validated working-slot call to use the anonymous context scope.
 
-        Used before generic fleet ``'operator'`` rejection so working-graph requests
-        surface the dedicated ``app_unpinned`` code while non-working or invalid calls
-        fall through unchanged (N9).
+        The gateway calls this before rejecting the reserved fleet name.
+        Preserve working session-ref validation and the closing error (N9).
         """
 
         if not self.working_enabled():
-            return
-        from memfw.ports.working import WORKING_SLOT_NAME, WorkingRequestError
+            return False
 
         extended = self.context_extended_enabled()
         known = self.context_slot_names() if extended or slots is not None else SLOT_NAMES
@@ -2265,7 +2268,7 @@ class Runtime:
                 optional_slot_specs=self.optional_slot_specs,
             )
         except ValueError as exc:
-            targets_working = (isinstance(slots, list) and WORKING_SLOT_NAME in slots) or (
+            targets_working = (isinstance(slots, list) and WORKING_SLOT in slots) or (
                 phase == "closing" and session_ref is not None
             )
             if (
@@ -2274,12 +2277,11 @@ class Runtime:
                 and str(exc).startswith("invalid_argument:session_ref:")
             ):
                 raise
-            return
+            return False
 
-        if WORKING_SLOT_NAME in (checked.slots or ()):
-            raise WorkingRequestError("app_unpinned")
         if checked.phase == "closing" and checked.session_ref is not None and extended:
             raise WorkingRequestError("app_unpinned")
+        return WORKING_SLOT in checked.slots
 
     def memory_context(
         self,
@@ -2315,18 +2317,14 @@ class Runtime:
             known_slots=known,
             optional_slot_specs=self.optional_slot_specs,
         )
-        if working_app_unpinned:
-            from memfw.ports.working import WORKING_SLOT_NAME, WorkingRequestError
-
-            if WORKING_SLOT_NAME in (checked.slots or ()):
-                raise WorkingRequestError("app_unpinned")
-            if (
-                checked.phase == "closing"
-                and checked.session_ref is not None
-                and extended
-                and self.working_enabled()
-            ):
-                raise WorkingRequestError("app_unpinned")
+        if (
+            working_app_unpinned
+            and checked.phase == "closing"
+            and checked.session_ref is not None
+            and extended
+            and self.working_enabled()
+        ):
+            raise WorkingRequestError("app_unpinned")
         open_repo = repository_factory if repository_factory is not None else self.open_repository
         repository = open_repo()
         if checked.version == 1:
@@ -2351,6 +2349,7 @@ class Runtime:
             slot_budgets=checked.slot_budgets,
             query=checked.query,
             session_ref=checked.session_ref,
+            working_app_unpinned=working_app_unpinned,
         )
         self._record_context_metering(
             repository,
