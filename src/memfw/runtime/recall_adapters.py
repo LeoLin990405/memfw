@@ -8,6 +8,7 @@ With it, each entry names an adapter's ``module:factory`` and its options::
       recall:
         adapters:
           - factory: "memfw_adapter_bm25s:factory"
+            name: "bm25s"          # optional provider name override
             options: {clearance: "public,shared"}
             weight: 1.0            # RRF weight (default 1.0)
             timeout_seconds: 3.0   # per-provider wait (default: the runtime's)
@@ -15,7 +16,9 @@ With it, each entry names an adapter's ``module:factory`` and its options::
 The factory is called with one mapping: the entry's ``options`` plus two keys
 the runtime fills in, ``vault`` (the vault root, a string) and ``embedder``
 (the runtime's embedding provider, the ``MEMFW_EMBEDDING_*`` one, or
-``None``). ``options`` may not set them. It must return a ``RecallProvider``
+``None``). ``options`` may not set them. When an entry sets an optional
+``name``, it is validated and passed through to the factory (and checked
+against the returned provider's ``name``). It must return a ``RecallProvider``
 whose name is not taken. A factory should be cheap (check settings, build
 objects): it runs on the first ``two_stage`` call, possibly more than once
 when calls race, and network or heavy I/O belongs in ``available()`` and
@@ -45,6 +48,7 @@ from typing import Any, Final
 
 from memfw.note_keywords import NoteKeywordProvider
 from memfw.ports.protocols import RecallProvider
+from memfw.ports.types import check_name
 from memfw.ports.vault_yaml_io import AdapterVaultConfig
 
 #: The keys the runtime fills in; ``options`` may not set them.
@@ -54,7 +58,7 @@ MAX_ADAPTERS: Final = 8
 #: Longest accepted ``timeout_seconds``.
 MAX_TIMEOUT_SECONDS: Final = 30.0
 _SPEC = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)*:[A-Za-z_][A-Za-z0-9_]*$")
-_ENTRY_KEYS: Final = frozenset({"factory", "options", "weight", "timeout_seconds"})
+_ENTRY_KEYS: Final = frozenset({"factory", "name", "options", "weight", "timeout_seconds"})
 
 
 class RecallAdapterError(ValueError):
@@ -108,6 +112,7 @@ class AdapterEntry:
     options: Mapping[str, Any] = field(default_factory=dict)
     weight: float = 1.0
     timeout_seconds: float | None = None
+    name: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -129,6 +134,15 @@ def _number(value: Any, code: str) -> float:
     if not math.isfinite(number):
         raise RecallConfigError(code)
     return number
+
+
+def _validated_entry_name(raw_name: Any) -> str:
+    if not isinstance(raw_name, str):
+        raise RecallAdapterError("bad_name")
+    try:
+        return check_name(raw_name, what="name")
+    except ValueError:
+        raise RecallAdapterError("bad_name") from None
 
 
 def parse_entries(config: Mapping[str, Any]) -> tuple[AdapterEntry, ...]:
@@ -156,6 +170,9 @@ def parse_entries(config: Mapping[str, Any]) -> tuple[AdapterEntry, ...]:
         spec = item.get("factory")
         if not isinstance(spec, str) or not _SPEC.fullmatch(spec):
             raise RecallAdapterError("bad_factory")
+        entry_name: str | None = None
+        if "name" in item:
+            entry_name = _validated_entry_name(item["name"])
         options = item.get("options", {})
         if not isinstance(options, Mapping) or not all(isinstance(k, str) for k in options):
             raise RecallConfigError("bad_options")
@@ -174,7 +191,7 @@ def parse_entries(config: Mapping[str, Any]) -> tuple[AdapterEntry, ...]:
             ):
                 raise RecallConfigError("bad_timeout")
             timeout = float(raw_timeout)
-        entries.append(AdapterEntry(spec, dict(options), weight, timeout))
+        entries.append(AdapterEntry(spec, dict(options), weight, timeout, entry_name))
     return tuple(entries)
 
 
@@ -210,9 +227,15 @@ def load_adapters(
     loaded: list[LoadedAdapter] = []
     for entry in entries:
         factory = import_factory(entry.factory)
+        expected_name: str | None = None
+        # Factories may normalize nested values that YAML shares with other sections.
+        settings = {**deepcopy(entry.options), "vault": str(root), "embedder": embedder}
+        if entry.name is not None:
+            expected_name = _validated_entry_name(entry.name)
+            if "name" in entry.options and entry.options["name"] != expected_name:
+                raise RecallAdapterError("bad_name")
+            settings["name"] = expected_name
         try:
-            # Factories may normalize nested values that YAML shares with other sections.
-            settings = {**deepcopy(entry.options), "vault": str(root), "embedder": embedder}
             if vault_config is not None and getattr(factory, "accepts_vault_config", False) is True:
                 provider = factory(settings, vault_config=vault_config)
             else:
@@ -233,6 +256,8 @@ def load_adapters(
             raise
         except Exception:  # noqa: BLE001 - provider text stays off the public exit
             raise RecallAdapterError("not_a_provider") from None
+        if expected_name is not None and name != expected_name:
+            raise RecallAdapterError("bad_name")
         if not isinstance(name, str) or name in names:
             raise RecallAdapterError("duplicate_name")
         names.add(name)
