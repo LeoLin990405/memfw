@@ -15,7 +15,7 @@ import pytest
 
 from memfw.core.repository import Repository
 from memfw.okf.importer import _imported_privacy, import_okf
-from memfw.okf.lint import lint_concept_text
+from memfw.okf.lint import OkfLintInputError, lint_concept_text, lint_okf
 from memfw.okf.normalize import normalize_concept_text
 from memfw.storage.candidate_files import read_candidate
 
@@ -201,3 +201,64 @@ def test_concern1_blank_privacy_reports_conflict_and_never_drops_or_rewrites(
 
     lint_errors, _ = lint_concept_text("c.md", text)
     assert any(err.code == "okf_key_conflict:privacy" for err in lint_errors)
+
+
+def test_concern2_lint_file_list_rejects_in_bundle_symlinks_without_resolve_fallback(
+    tmp_path: Path,
+) -> None:
+    real_parent = tmp_path / "real_parent"
+    bundle = real_parent / "bundle"
+    sub = bundle / "sub"
+    sub.mkdir(parents=True)
+    valid_concept = (
+        "---\n"
+        "type: note\n"
+        "title: Valid\n"
+        "description: Valid concept\n"
+        "status: stable\n"
+        "---\n\n"
+        "Body.\n"
+    )
+    (bundle / "real.md").write_text(valid_concept, encoding="utf-8")
+    (sub / "nested.md").write_text(valid_concept, encoding="utf-8")
+    (bundle / "link.md").symlink_to(bundle / "real.md")
+    (bundle / "sublink").symlink_to(sub)
+
+    # Ancestor symlink mimicking macOS /tmp -> /private/tmp so item_path != resolved_root
+    alias_parent = tmp_path / "alias_parent"
+    alias_parent.symlink_to(real_parent)
+    alias_bundle = alias_parent / "bundle"
+
+    outside_link = tmp_path / "outside_link.md"
+    outside_link.symlink_to(bundle / "real.md")
+
+    # Regular file reached through an ancestor symlink above bundle_root is allowed.
+    ok_res = lint_okf([alias_bundle / "real.md"], bundle_root=bundle)
+    assert ok_res.ok
+    assert ok_res.files_checked == 1
+
+    # Symlink file inside bundle MUST be rejected even when alias triggers relative_to mismatch.
+    with pytest.raises(OkfLintInputError):
+        lint_okf([alias_bundle / "link.md"], bundle_root=bundle)
+
+    with pytest.raises(OkfLintInputError):
+        lint_okf([alias_bundle / "link.md"], bundle_root=alias_bundle)
+
+    # Multi-file list mode (bypasses single-target lstat) MUST still reject symlinks.
+    with pytest.raises(OkfLintInputError):
+        lint_okf([alias_bundle / "real.md", alias_bundle / "link.md"], bundle_root=bundle)
+
+    with pytest.raises(OkfLintInputError):
+        lint_okf([alias_bundle / "real.md", outside_link], bundle_root=bundle)
+
+    # Symlink directory inside bundle MUST be rejected.
+    with pytest.raises(OkfLintInputError):
+        lint_okf([alias_bundle / "sublink" / "nested.md"], bundle_root=bundle)
+
+    # Outside symlink pointing into bundle MUST be rejected.
+    with pytest.raises(OkfLintInputError):
+        lint_okf([outside_link], bundle_root=bundle)
+
+    # Traversal component inside bundle pointing to symlink MUST be rejected.
+    with pytest.raises(OkfLintInputError):
+        lint_okf([bundle / "sub" / ".." / "link.md"], bundle_root=bundle)
