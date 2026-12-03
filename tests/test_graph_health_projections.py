@@ -469,12 +469,15 @@ class TestMissingAndUnreadableProjections:
         assert status2.reason == "typed_projection_unreadable"
         assert edges2 is None
 
-    def test_typed_wrong_vault_identity_unreadable(self, tmp_path: Path) -> None:
+    def test_typed_wrong_vault_identity_is_stale_without_using_edges(
+        self, tmp_path: Path
+    ) -> None:
         repo_a, home, _ = _make_known_vault(tmp_path)
         other_vault = tmp_path / "other_vault"
         repo_b = Repository(other_vault)
         repo_b.init()
-        repo_b.add("Other", "other body", memory_id="m-other")
+        repo_b.add("Other one", "first other memory", memory_id="m-a", related=["m-b"])
+        repo_b.add("Other two", "second other memory", memory_id="m-b")
 
         # Build typed projection for repo_b, then copy it into repo_a's slot.
         other_typed = _build_typed(repo_b, home)
@@ -483,10 +486,10 @@ class TestMissingAndUnreadableProjections:
         target_typed.write_bytes(other_typed.read_bytes())
 
         status, edges = load_typed_projection(repo_a, home=home)
-        assert status.status == "unavailable"
-        assert status.projected_at is None
-        assert status.reason == "typed_projection_unreadable"
-        assert edges is None
+        assert status.status == "stale"
+        assert status.projected_at == _expected_iso(target_typed)
+        assert status.reason is None
+        assert edges == set()
 
     def test_symlinked_and_directory_dbs_unreadable(self, tmp_path: Path) -> None:
         repo, home, related_db = _make_known_vault(tmp_path)
@@ -527,6 +530,81 @@ class TestMissingAndUnreadableProjections:
 
 
 class TestStaleDetection:
+    def test_first_memory_marks_empty_projections_stale_even_at_same_mtime(
+        self, tmp_path: Path
+    ) -> None:
+        repo = Repository(tmp_path / "vault")
+        repo.init()
+        home = tmp_path / "home"
+        related_db = tmp_path / "related.sqlite"
+        typed_path = _build_typed(repo, home)
+        _build_related(repo, related_db)
+        code, before = run_graph_health(repo, related_db=related_db, home=home)
+        assert code == EXIT_OK
+        assert before["projections"]["typed"]["status"] == "ok"
+        assert before["projections"]["related"]["status"] == "ok"
+
+        repo.add("First note", "isolated synthetic memory", memory_id="m-first")
+        projection_tick = typed_path.stat().st_mtime_ns
+        os.utime(repo.memories_dir / "m-first.md", ns=(projection_tick, projection_tick))
+        os.utime(repo.memories_dir, ns=(projection_tick, projection_tick))
+
+        code, after = run_graph_health(repo, related_db=related_db, home=home)
+        assert code == EXIT_OK
+        for label, path in (("typed", typed_path), ("related", related_db)):
+            assert after["projections"][label] == {
+                "status": "stale",
+                "projected_at": _expected_iso(path),
+                "reason": None,
+            }
+            assert after["graphs"][label]["nodes"] == 1
+            assert after["graphs"][label]["edges"] == 0
+        assert after["graphs"]["merged"]["isolated"] == {"count": 1, "ratio": 1.0}
+
+    def test_same_path_replacement_drops_edges_even_when_ids_reused(
+        self, tmp_path: Path
+    ) -> None:
+        original, home, related_db = _make_known_vault(tmp_path)
+        typed_path = _build_typed(original, home)
+        _, old_edges = load_typed_projection(original, home=home)
+        assert ("m-a", "m-b") in old_edges
+        original.root.rename(tmp_path / "old-vault")
+        replacement = Repository(original.root)
+        replacement.init()
+        replacement.add("First new note", "isolated in replacement", memory_id="m-a")
+        replacement.add("Second new note", "isolated in replacement", memory_id="m-b")
+
+        code, report = run_graph_health(replacement, related_db=related_db, home=home)
+        assert code == EXIT_OK
+        assert report["projections"]["typed"] == {
+            "status": "stale",
+            "projected_at": _expected_iso(typed_path),
+            "reason": None,
+        }
+        assert report["graphs"]["typed"]["nodes"] == 2
+        assert report["graphs"]["typed"]["edges"] == 0
+        assert report["graphs"]["merged"]["top_in_degree"] == []
+
+    def test_same_tick_isolated_change_to_nonempty_vault_has_no_mtime_signal(
+        self, tmp_path: Path
+    ) -> None:
+        repo, home, related_db = _make_known_vault(tmp_path)
+        typed_path = _build_typed(repo, home)
+        _build_related(repo, related_db)
+        before = load_typed_projection(repo, home=home)[0]
+        assert before.status == "ok"
+
+        repo.add("Same tick", "isolated synthetic memory", memory_id="m-same-tick")
+        projection_tick = typed_path.stat().st_mtime_ns
+        os.utime(repo.memories_dir / "m-same-tick.md", ns=(projection_tick, projection_tick))
+        os.utime(repo.memories_dir, ns=(projection_tick, projection_tick))
+
+        code, report = run_graph_health(repo, related_db=related_db, home=home)
+        assert code == EXIT_OK
+        assert report["projections"]["typed"]["status"] == "ok"
+        assert report["projections"]["related"]["status"] == "stale"
+        assert report["graphs"]["merged"]["isolated"]["count"] == 2
+
     def test_adding_isolated_memory_marks_both_stale_and_counts_isolated(
         self, tmp_path: Path
     ) -> None:

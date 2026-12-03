@@ -348,15 +348,22 @@ When at least one projection is available, stdout is a JSON object with:
     file does not exist; `related_projection_unreadable` /
     `typed_projection_unreadable` when the file is unreadable as a valid
     projection (corrupt bytes, symlink or non-regular file, missing expected
-    tables/columns, wrong `schema_version`, or vault identity mismatch).
+    tables/columns, or wrong `schema_version`).
   - `stale` means the projection is readable but out of sync with the current
     vault: for `related`, the `(id, hash)` set for `source = 'memory'` differs
     from live memories with `valid_to is None` (`str(doc.updated_at)`); for
     `typed`, either `meta.version` differs from in-memory read-only
     `edge_set_version(collect_edges(repo))`, `memories/` or any
     `memories/*.md` is newer than the projection file (catching newly added or
-    edited isolated memories), or concept files fail to load. Metrics are still
-    computed from the existing projection.
+    edited isolated memories), concept files fail to load, or the vault
+    identity differs. On an identity mismatch, including the first event in a
+    previously empty vault, the report retains the projection timestamp and
+    counts current nodes without using the old typed edges.
+  - The typed projection stores an edge version and no node fingerprint.
+    The mtime check is approximate. If an isolated memory changes without
+    advancing the timestamps beyond the projection's timestamp, and its edge
+    version and vault identity stay the same, the typed status can remain
+    `ok`. The report still counts the current visible nodes.
 - `graphs`: `{"related": <metrics> | null, "typed": <metrics> | null, "merged": <metrics>}`.
   An unavailable projection maps to `null`; `merged` takes the union of
   deduplicated directed edges across all available projections.

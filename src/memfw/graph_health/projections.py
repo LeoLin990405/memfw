@@ -209,8 +209,7 @@ def load_typed_projection(
             meta[key] = val
         if meta.get("schema_version") != str(SCHEMA_VERSION) or not meta.get("version"):
             return ProjectionStatus("unavailable", None, "typed_projection_unreadable"), None
-        if vault_identity(repository).mismatch(meta) is not None:
-            return ProjectionStatus("unavailable", None, "typed_projection_unreadable"), None
+        identity_mismatch = vault_identity(repository).mismatch(meta) is not None
         edge_rows = conn.execute(
             "SELECT source, target FROM edges "
             "WHERE source_kind = 'memory' AND target_kind = 'memory'"
@@ -226,6 +225,11 @@ def load_typed_projection(
         if not isinstance(src, str) or not isinstance(dst, str):
             return ProjectionStatus("unavailable", None, "typed_projection_unreadable"), None
         edges.add((src, dst))
+
+    if identity_mismatch:
+        # A readable projection can predate the first event or belong to a
+        # replaced vault. Its IDs cannot be associated with the current vault.
+        return ProjectionStatus("stale", _mtime_utc_iso(st), None), set()
 
     try:
         version_stale = edge_set_version(collect_edges(repository)) != meta["version"]
