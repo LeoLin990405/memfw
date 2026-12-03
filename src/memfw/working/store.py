@@ -83,7 +83,7 @@ _HEADER_PROBE_SCRIPT: Final = (
 
 @contextmanager
 def _dir_lock(dir_fd: int, *, exclusive: bool) -> Iterator[None]:
-    """Coordinate ``mode=ro&nolock=1`` readers with DELETE-mode commit/rollback."""
+    """Take the directory lock before SQLite locks, through connection close."""
 
     if fcntl is None:
         yield
@@ -791,7 +791,6 @@ class SqliteWorkingGraphStore:
         filename: str,
         expected_id: tuple[int, int],
         *,
-        invoke_hook: bool = True,
         allow_hot_journal: bool = False,
     ) -> None:
         """Verify ``meta.kind == 'working'`` read-only via ``mode=ro&nolock=1``.
@@ -806,37 +805,34 @@ class SqliteWorkingGraphStore:
         ``meta`` via ``mode=ro&immutable=1`` before permitting ``mode=rw`` rollback (N8).
         """
 
-        if invoke_hook and self.before_connect_hook is not None:
-            self.before_connect_hook()
         uri = f"{self.path.absolute().as_uri()}?mode=ro&nolock=1"
-        with _dir_lock(dir_fd, exclusive=False):
-            self._verify_same_regular_file(dir_fd, filename, expected_id)
-            try:
-                with closing(sqlite3.connect(uri, uri=True, timeout=5.0)) as conn:
-                    self._verify_same_regular_file(dir_fd, filename, expected_id)
-                    self._verify_meta_rows(conn)
-                return
-            except sqlite3.OperationalError as exc:
-                if not (
-                    allow_hot_journal
-                    and self._is_hot_journal_error(exc)
-                    and self._has_journal_sidecar(dir_fd, filename)
-                ):
-                    raise WorkingStoreError("store_unavailable") from exc
-            except (sqlite3.Error, OSError, WorkingStoreError) as exc:
+        self._verify_same_regular_file(dir_fd, filename, expected_id)
+        try:
+            with closing(sqlite3.connect(uri, uri=True, timeout=5.0)) as conn:
+                self._verify_same_regular_file(dir_fd, filename, expected_id)
+                self._verify_meta_rows(conn)
+            return
+        except sqlite3.OperationalError as exc:
+            if not (
+                allow_hot_journal
+                and self._is_hot_journal_error(exc)
+                and self._has_journal_sidecar(dir_fd, filename)
+            ):
                 raise WorkingStoreError("store_unavailable") from exc
+        except (sqlite3.Error, OSError, WorkingStoreError) as exc:
+            raise WorkingStoreError("store_unavailable") from exc
 
-            # Hot-journal recovery pre-check on write paths only (N8):
-            # prove the DB is legacy DELETE (1, 1) and kind == 'working' before mode=rw.
-            self._verify_same_regular_file(dir_fd, filename, expected_id)
-            self._probe_header_legacy_delete_subprocess(dir_fd, filename, expected_id)
-            imm_uri = f"{self.path.absolute().as_uri()}?mode=ro&immutable=1"
-            try:
-                with closing(sqlite3.connect(imm_uri, uri=True, timeout=5.0)) as conn:
-                    self._verify_same_regular_file(dir_fd, filename, expected_id)
-                    self._verify_meta_rows(conn)
-            except (sqlite3.Error, OSError, WorkingStoreError) as exc:
-                raise WorkingStoreError("store_unavailable") from exc
+        # Hot-journal recovery pre-check on write paths only (N8):
+        # prove the DB is legacy DELETE (1, 1) and kind == 'working' before mode=rw.
+        self._verify_same_regular_file(dir_fd, filename, expected_id)
+        self._probe_header_legacy_delete_subprocess(dir_fd, filename, expected_id)
+        imm_uri = f"{self.path.absolute().as_uri()}?mode=ro&immutable=1"
+        try:
+            with closing(sqlite3.connect(imm_uri, uri=True, timeout=5.0)) as conn:
+                self._verify_same_regular_file(dir_fd, filename, expected_id)
+                self._verify_meta_rows(conn)
+        except (sqlite3.Error, OSError, WorkingStoreError) as exc:
+            raise WorkingStoreError("store_unavailable") from exc
 
     def _initialize_new_store(self, dir_fd: int, filename: str) -> tuple[int, int]:
         """Create a brand-new 0600 SQLite store atomically via temp file + ``os.link``."""
@@ -898,7 +894,6 @@ class SqliteWorkingGraphStore:
             file_id = self._stat_and_verify_existing_db(dir_fd, filename)
         if file_id is None:
             raise WorkingStoreError("store_unavailable")
-        self._verify_meta_kind_ro(dir_fd, filename, file_id, allow_hot_journal=True)
         return file_id
 
     # --- public API ----------------------------------------------------------
@@ -1125,19 +1120,25 @@ class SqliteWorkingGraphStore:
                     file_id = self._stat_and_verify_existing_db(dir_fd, self.path.name)
                 if file_id is None:
                     file_id = self._initialize_new_store(dir_fd, self.path.name)
-                else:
+                if self.before_connect_hook is not None:
+                    self.before_connect_hook()
+                with _dir_lock(dir_fd, exclusive=False):
                     self._verify_meta_kind_ro(
                         dir_fd, self.path.name, file_id, allow_hot_journal=True
                     )
 
-                self._verify_same_regular_file(dir_fd, self.path.name, file_id)
-                return self._execute_update_tx(
-                    dir_fd=dir_fd,
-                    file_id=file_id,
-                    app=norm_app,
-                    session_ref=ref,
-                    op_list=op_list,
-                )
+                if self.before_connect_hook is not None:
+                    self.before_connect_hook()
+                # SQLite can spill dirty pages before COMMIT. Keep readers and
+                # other local writers out through any rollback and connection close.
+                with _dir_lock(dir_fd, exclusive=True):
+                    return self._execute_update_tx(
+                        dir_fd=dir_fd,
+                        file_id=file_id,
+                        app=norm_app,
+                        session_ref=ref,
+                        op_list=op_list,
+                    )
             finally:
                 os.close(dir_fd)
         except (WorkingRequestError, WorkingStoreError):
@@ -1154,11 +1155,7 @@ class SqliteWorkingGraphStore:
         session_ref: str,
         op_list: list[Any],
     ) -> dict[str, Any]:
-        if self.before_connect_hook is not None:
-            self.before_connect_hook()
-        self._verify_meta_kind_ro(
-            dir_fd, self.path.name, file_id, invoke_hook=False, allow_hot_journal=True
-        )
+        self._verify_meta_kind_ro(dir_fd, self.path.name, file_id, allow_hot_journal=True)
         uri = f"{self.path.absolute().as_uri()}?mode=rw"
         try:
             conn = sqlite3.connect(uri, uri=True, timeout=5.0, isolation_level=None)
@@ -1288,12 +1285,10 @@ class SqliteWorkingGraphStore:
                 self._verify_same_regular_file(dir_fd, self.path.name, file_id)
                 if self.before_commit_hook is not None:
                     self.before_commit_hook(conn)
-                with _dir_lock(dir_fd, exclusive=True):
-                    conn.execute("COMMIT")
+                conn.execute("COMMIT")
             except Exception:
                 try:
-                    with _dir_lock(dir_fd, exclusive=True):
-                        conn.execute("ROLLBACK")
+                    conn.execute("ROLLBACK")
                 except (sqlite3.Error, OSError):
                     pass
                 raise
