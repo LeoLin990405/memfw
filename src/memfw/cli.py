@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, Any, Literal, NoReturn
 
 import typer
+import yaml
 
 if TYPE_CHECKING:
     from .runtime import Runtime
@@ -116,6 +117,7 @@ from .stats import measure_runtime
 from .storage.evidence import gate_evidence_classes
 from .storage.operations import lookup_current
 from .tiers import BudgetAwareTierPolicy
+from .tiers.table import TierTable, parse_tier_table
 
 
 class _RootCLI(typer.Typer):
@@ -1815,6 +1817,27 @@ def _config(repository: Repository) -> dict[str, Any]:
     return repository.read_config()
 
 
+def _configured_tier_table(repository: Repository) -> TierTable | None:
+    raw = repository.read_config().get("tier_decay")
+    if not isinstance(raw, dict):
+        return None
+    return parse_tier_table(raw)
+
+
+def _table_file(path: Path) -> TierTable:
+    """Read a ``tier_decay`` document. Errors name no path and no parser text."""
+
+    try:
+        text = path.read_text(encoding="utf-8")
+    except OSError as exc:
+        raise IntegrityError("tier_decay table is missing or unreadable") from exc
+    try:
+        raw = yaml.safe_load(text)
+    except yaml.YAMLError as exc:
+        raise IntegrityError("tier_decay table is not valid YAML") from exc
+    return parse_tier_table(raw)
+
+
 def _limits(repository: Repository) -> BudgetLimits:
     config = _config(repository)
     try:
@@ -3089,7 +3112,12 @@ def tier_run(
     if idle_days < 0:
         raise typer.BadParameter("--idle-days must be >= 0")
     repository = _repo(root)
-    policy = BudgetAwareTierPolicy(idle_days=idle_days)
+    table = _configured_tier_table(repository)
+    policy = BudgetAwareTierPolicy(
+        idle_days=idle_days,
+        table=table,
+        use_table=table is not None and table.enabled,
+    )
     plan = policy.plan(repository, now=repository._now(), limits=_limits(repository))
     policy.apply(repository, plan, dry_run=dry_run)
     typer.echo(
@@ -3105,6 +3133,106 @@ def tier_run(
             indent=2,
         )
     )
+
+
+def _id_set(ids: list[str] | tuple[str, ...]) -> dict[str, Any]:
+    ordered = sorted(ids)
+    return {"count": len(ordered), "ids": ordered}
+
+
+def _tier_plan_payload(
+    repository: Repository,
+    *,
+    now: datetime,
+    idle_days: float,
+    table: TierTable | None,
+    table_source: str,
+) -> dict[str, Any]:
+    limits = _limits(repository)
+    baseline = BudgetAwareTierPolicy(idle_days=idle_days).plan(
+        repository, now=now, limits=limits
+    )
+    if table is None:
+        current = baseline
+    else:
+        current = BudgetAwareTierPolicy(
+            idle_days=idle_days, table=table, use_table=True
+        ).plan(repository, now=now, limits=limits)
+    hot = [doc for doc in repository.list() if doc.tier == Tier.HOT and not doc.is_stub]
+    anchors = sorted(
+        doc.id for doc in hot if doc.layer == Layer.ANCHOR or bool(doc.anchor)
+    )
+    anchor_ids = set(anchors)
+    cooled = [memory_id for memory_id in current.cooled_ids if memory_id not in anchor_ids]
+    baseline_cooled = [
+        memory_id for memory_id in baseline.cooled_ids if memory_id not in anchor_ids
+    ]
+    cooled_ids = set(cooled)
+    baseline_ids = set(baseline_cooled)
+    kept = [
+        doc.id
+        for doc in hot
+        if doc.id not in anchor_ids and doc.id not in cooled_ids
+    ]
+    buckets: dict[str, list[int]] = {}
+    for doc in hot:
+        if doc.id in anchor_ids:
+            continue
+        bucket = "global" if table is None else table.resolve(doc)[0]
+        counts = buckets.setdefault(bucket, [0, 0])
+        counts[0] += 1
+        if doc.id in cooled_ids:
+            counts[1] += 1
+    return {
+        "schema": "memfw-tier-plan/1",
+        "now": now.isoformat(),
+        "table_source": table_source,
+        "would_cool": _id_set(cooled),
+        "would_keep": _id_set(kept),
+        "baseline_would_cool": _id_set(baseline_cooled),
+        "newly_cooled": _id_set(sorted(cooled_ids - baseline_ids)),
+        "newly_kept": _id_set(sorted(baseline_ids - cooled_ids)),
+        "by_bucket": [
+            {"bucket": name, "count": counts[0], "would_cool": counts[1]}
+            for name, counts in sorted(buckets.items())
+        ],
+        "exempt_anchor": _id_set(anchors),
+    }
+
+
+@tier_app.command("plan")
+def tier_plan(
+    root: Annotated[Path, typer.Option("--root", "-r")] = Path("."),
+    idle_days: Annotated[float, typer.Option("--idle-days")] = 30,
+    table: Annotated[
+        Path | None,
+        typer.Option("--table", help="YAML tier_decay document. enabled is ignored"),
+    ] = None,
+    json_output: Annotated[
+        bool,
+        typer.Option("--json", help="Print the plan as JSON (this command's only output)"),
+    ] = False,
+) -> None:
+    """Preview cooling counts and ids. Read-only: no vault or sidecar writes."""
+
+    del json_output  # Always JSON. The flag is the spec's command shape.
+    if idle_days < 0:
+        raise typer.BadParameter("--idle-days must be >= 0")
+    repository = _repo(root)
+    if table is not None:
+        selected: TierTable | None = _table_file(table)
+        source = "file"
+    else:
+        selected = _configured_tier_table(repository)
+        source = "vault" if selected is not None else "none"
+    payload = _tier_plan_payload(
+        repository,
+        now=repository._now(),
+        idle_days=idle_days,
+        table=selected,
+        table_source=source,
+    )
+    typer.echo(json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True))
 
 
 @app.command("supersede")
