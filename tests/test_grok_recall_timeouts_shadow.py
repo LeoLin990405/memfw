@@ -139,6 +139,7 @@ def test_shadow_log_inside_vault_is_rejected(tmp_path: Path) -> None:
 
 
 def test_shadow_log_permissions_nofollow_and_zero_body(tmp_path: Path) -> None:
+    tmp_path = tmp_path.resolve()
     vault = tmp_path / "vault"
     vault.mkdir()
     parent = tmp_path / "outside"
@@ -302,7 +303,7 @@ def test_unconfigured_runtime_keeps_coordinator_defaults(
 def test_vault_recall_config_reaches_the_coordinator(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    log = tmp_path / "outside" / "recall.jsonl"
+    log = tmp_path.resolve() / "outside" / "recall.jsonl"
     seen: dict[str, Any] = {}
     original = Coordinator.__init__
 

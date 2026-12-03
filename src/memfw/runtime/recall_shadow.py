@@ -13,7 +13,8 @@ import re
 import stat
 import threading
 import time
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -28,6 +29,7 @@ _REASON = re.compile(r"^[A-Za-z0-9_.:-]{0,64}$")
 _ID = re.compile(r"^[A-Za-z0-9_.:-]{1,128}$")
 _TS = re.compile(r"^\d{4}-\d{2}-\d{2}T[0-9:.]+Z$")
 _WRITE_MODES = frozenset({"shadow", "on"})
+_DIRECTORY = getattr(os, "O_DIRECTORY", 0)
 _NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 _NONBLOCK = getattr(os, "O_NONBLOCK", 0)
 
@@ -49,62 +51,45 @@ def _utc(now: datetime | None = None) -> str:
     return value.astimezone(UTC).isoformat().replace("+00:00", "Z")
 
 
-def _outside_vault(path: Path, vault: Path) -> Path:
-    expanded = path.expanduser()
-    if not expanded.is_absolute():
-        raise RecallAdapterError("bad_shadow_log")
+def validate_shadow_path(path: Path, vault: Path) -> Path:
+    """Check configured path syntax without following any log components."""
+
     try:
-        resolved = expanded.resolve()
+        expanded = path.expanduser()
         root = vault.expanduser().resolve()
-    except OSError as exc:
+    except (OSError, RuntimeError) as exc:
         raise RecallAdapterError("bad_shadow_log") from exc
-    if resolved == root or root in resolved.parents:
+    if not expanded.is_absolute() or not expanded.name or ".." in expanded.parts:
+        raise RecallAdapterError("bad_shadow_log")
+    if expanded.anchor == "//":
+        expanded = Path("/", *expanded.parts[1:])
+    if expanded.is_relative_to(root):
         raise RecallAdapterError("bad_shadow_log")
     return expanded
 
 
-def _ensure_parent(parent: Path) -> None:
-    """Create missing parents at 0700; never mkdir through a symlink.
+@contextmanager
+def _open_parent(target: Path) -> Iterator[int]:
+    """Walk from the root fd, creating missing directories with mode 0700."""
 
-    Walks from ``parent`` upward with ``lstat``. Creating a new component
-    whose existing parent is a symlink is refused (the
-    ``link/sub/file`` → ``real/sub/file`` escape). An intermediate system
-    symlink such as Darwin ``/var`` → ``/private/var`` is fine when the
-    mkdir parent itself is already a real directory (e.g. ``/var/tmp``).
-    Existing directories keep their mode; only new components use ``0700``.
-    """
-
-    if not parent.is_absolute():
-        raise RecallAdapterError("bad_shadow_log")
-    to_create: list[Path] = []
-    cursor = parent
-    while True:
-        try:
-            info = os.lstat(cursor)
-        except FileNotFoundError:
-            to_create.append(cursor)
-            if cursor.parent == cursor:
-                raise RecallAdapterError("bad_shadow_log") from None
-            cursor = cursor.parent
-            continue
-        if stat.S_ISLNK(info.st_mode):
-            # Would mkdir (or treat as parent) through a symlink.
-            raise RecallAdapterError("bad_shadow_log")
-        if not stat.S_ISDIR(info.st_mode):
-            raise RecallAdapterError("bad_shadow_log")
-        break
-    for path in reversed(to_create):
-        parent_info = os.lstat(path.parent)
-        if stat.S_ISLNK(parent_info.st_mode) or not stat.S_ISDIR(parent_info.st_mode):
-            raise RecallAdapterError("bad_shadow_log")
-        try:
-            os.mkdir(path, 0o700)
-        except FileExistsError:
-            info = os.lstat(path)
-            if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
-                raise RecallAdapterError("bad_shadow_log") from None
-        except OSError as exc:
-            raise RecallAdapterError("bad_shadow_log") from exc
+    flags = os.O_RDONLY | _DIRECTORY | _NOFOLLOW
+    parent_fd = os.open(target.anchor, flags)
+    try:
+        for name in target.parts[1:-1]:
+            try:
+                child_fd = os.open(name, flags, dir_fd=parent_fd)
+            except FileNotFoundError:
+                try:
+                    os.mkdir(name, 0o700, dir_fd=parent_fd)
+                except FileExistsError:
+                    # Another writer may have created this entry. Verify it on open.
+                    pass
+                child_fd = os.open(name, flags, dir_fd=parent_fd)
+            previous_fd, parent_fd = parent_fd, child_fd
+            os.close(previous_fd)
+        yield parent_fd
+    finally:
+        os.close(parent_fd)
 
 
 def append_recall_shadow(
@@ -148,10 +133,9 @@ def append_recall_shadow(
     stamp = _utc() if ts is None else ts
     if not isinstance(stamp, str) or _TS.fullmatch(stamp) is None:
         raise RecallAdapterError("bad_shadow_log")
-    target = _outside_vault(Path(path), vault)
-    if target.is_symlink():
+    if not (_DIRECTORY and _NOFOLLOW and _NONBLOCK):
         raise RecallAdapterError("bad_shadow_log")
-    _ensure_parent(target.parent)
+    target = validate_shadow_path(Path(path), vault)
     row: dict[str, Any] = {
         "adapter": adapter,
         "count": len(clean_ids),
@@ -167,17 +151,17 @@ def append_recall_shadow(
     payload = (json.dumps(row, ensure_ascii=True, sort_keys=True) + "\n").encode("utf-8")
     flags = os.O_CREAT | os.O_APPEND | os.O_WRONLY | _NOFOLLOW | _NONBLOCK
     try:
-        descriptor = os.open(target, flags, 0o600)
+        with _open_parent(target) as parent_fd:
+            descriptor = os.open(target.name, flags, 0o600, dir_fd=parent_fd)
+            try:
+                if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+                    raise RecallAdapterError("bad_shadow_log")
+                os.fchmod(descriptor, 0o600)
+                os.write(descriptor, payload)
+            finally:
+                os.close(descriptor)
     except OSError as exc:
         raise RecallAdapterError("bad_shadow_log") from exc
-    try:
-        info = os.fstat(descriptor)
-        if not stat.S_ISREG(info.st_mode):
-            raise RecallAdapterError("bad_shadow_log")
-        os.fchmod(descriptor, 0o600)
-        os.write(descriptor, payload)
-    finally:
-        os.close(descriptor)
 
 
 def run_bounded_fanout(

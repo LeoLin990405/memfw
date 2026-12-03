@@ -77,6 +77,7 @@ def _base_vault(tmp_path: Path) -> Repository:
 
 
 def test_blocker2_shadow_log_omits_clearance_withheld_ids(tmp_path: Path) -> None:
+    tmp_path = tmp_path.resolve()
     repository = _base_vault(tmp_path)
     yaml_path = repository.root / "vault.yaml"
     yaml_path.write_text(
@@ -137,11 +138,10 @@ def test_blocker4_refuses_ancestor_symlink_before_mkdir(tmp_path: Path) -> None:
     assert not (real_target / "sub" / "shadow.jsonl").exists()
 
 
-def test_blocker4_allows_write_under_existing_dir_reached_via_symlink(
-    tmp_path: Path,
+@pytest.mark.parametrize("missing_subdir", [False, True])
+def test_blocker4_refuses_existing_dir_reached_via_symlink(
+    tmp_path: Path, missing_subdir: bool
 ) -> None:
-    """Darwin ``/var``→``/private/var`` style: existing real dir behind a symlink."""
-
     vault = tmp_path / "vault"
     vault.mkdir()
     real_root = tmp_path / "private-var"
@@ -150,24 +150,28 @@ def test_blocker4_allows_write_under_existing_dir_reached_via_symlink(
     existing.mkdir(mode=0o755)
     var_link = tmp_path / "var"
     var_link.symlink_to(real_root)
-    path = var_link / "tmp" / "shadow.jsonl"
-    append_recall_shadow(
-        path,
-        vault=vault,
-        query_sha256=DIGEST,
-        mode="on",
-        adapter="",
-        source="memory",
-        ids=("m-ok",),
-        elapsed_ms=1,
-        degraded=False,
-        reason="",
-    )
-    assert (existing / "shadow.jsonl").is_file()
+    parent = var_link / "tmp"
+    if missing_subdir:
+        parent /= "missing"
+    with pytest.raises(RecallAdapterError, match="bad_shadow_log"):
+        append_recall_shadow(
+            parent / "shadow.jsonl",
+            vault=vault,
+            query_sha256=DIGEST,
+            mode="on",
+            adapter="",
+            source="memory",
+            ids=("m-ok",),
+            elapsed_ms=1,
+            degraded=False,
+            reason="",
+        )
+    assert list(existing.iterdir()) == []
     assert stat.S_IMODE(existing.stat().st_mode) == 0o755
 
 
 def test_blocker4_does_not_chmod_existing_parent(tmp_path: Path) -> None:
+    tmp_path = tmp_path.resolve()
     vault = tmp_path / "vault"
     vault.mkdir()
     parent = tmp_path / "existing"
@@ -192,8 +196,27 @@ def test_blocker4_does_not_chmod_existing_parent(tmp_path: Path) -> None:
     assert path.is_file()
     assert stat.S_IMODE(path.stat().st_mode) == 0o600
 
+    nested = parent / "new" / "nested" / "shadow.jsonl"
+    append_recall_shadow(
+        nested,
+        vault=vault,
+        query_sha256=DIGEST,
+        mode="on",
+        adapter="",
+        source="memory",
+        ids=("m-ok",),
+        elapsed_ms=1,
+        degraded=False,
+        reason="",
+    )
+    assert stat.S_IMODE(parent.stat().st_mode) == before
+    assert stat.S_IMODE(nested.parent.parent.stat().st_mode) == 0o700
+    assert stat.S_IMODE(nested.parent.stat().st_mode) == 0o700
+    assert stat.S_IMODE(nested.stat().st_mode) == 0o600
+
 
 def test_blocker4_fifo_is_rejected_without_hanging(tmp_path: Path) -> None:
+    tmp_path = tmp_path.resolve()
     vault = tmp_path / "vault"
     vault.mkdir()
     parent = tmp_path / "fifo-parent"
@@ -253,77 +276,112 @@ def test_blocker4_wiring_still_rejects_relative_shadow_log(tmp_path: Path) -> No
         )
 
 
-def test_concern3_shadow_return_count_and_logs_adapter_hits(tmp_path: Path) -> None:
+@pytest.mark.parametrize("unsafe_component", ["ancestor_symlink", "leaf_symlink", "file"])
+def test_blocker4_log_path_failure_preserves_search(
+    tmp_path: Path, unsafe_component: str
+) -> None:
+    tmp_path = tmp_path.resolve()
     repository = _base_vault(tmp_path)
+    repository.add(TITLE, QUERY, memory_id="m-ok")
+    MemoryIndex(repository.index_path).rebuild(repository)
+    outside = tmp_path / "outside"
+    existing = outside / "existing"
+    existing.mkdir(parents=True)
+    blocked = tmp_path / "blocked"
+    if unsafe_component == "ancestor_symlink":
+        blocked.symlink_to(outside, target_is_directory=True)
+        log = blocked / "existing" / "missing" / "recall.jsonl"
+    elif unsafe_component == "leaf_symlink":
+        blocked.symlink_to(existing / "recall.jsonl")
+        log = blocked
+    else:
+        blocked.write_text("sentinel", encoding="utf-8")
+        log = blocked / "missing" / "recall.jsonl"
+    _write_recall(repository, {"adapter_mode": "shadow", "shadow_log": str(log)})
+
+    payload = build_runtime(repository.root, record_access=False).search(
+        QUERY, limit=2, mode="two_stage"
+    )
+
+    assert [row["id"] for row in payload["results"]] == ["m-ok"]
+    assert payload["degraded"] is True
+    assert "shadow_log_failed" in payload["errors"]
+    assert list(existing.iterdir()) == []
+    if unsafe_component == "file":
+        assert blocked.read_text(encoding="utf-8") == "sentinel"
+
+
+@pytest.mark.parametrize("adapter_count", [2, 24])
+def test_concern3_shadow_matches_off_results_and_logs_adapter_hits(
+    tmp_path: Path, adapter_count: int
+) -> None:
+    tmp_path = tmp_path.resolve()
+    repository = _base_vault(tmp_path)
+    original_config = repository.config_path.read_text(encoding="utf-8")
     for index in range(4):
         repository.add(
             f"{TITLE}-{index}",
             f"{BODY} {QUERY} primary-{index}",
             memory_id=f"m-primary-{index}",
         )
-    repository.add("adapter-only-a", "unrelated adapter payload a", memory_id="m-adapter-a")
-    repository.add("adapter-only-b", "unrelated adapter payload b", memory_id="m-adapter-b")
+    adapter_ids = [f"m-adapter-{index:02}" for index in range(adapter_count)]
+    for index, memory_id in enumerate(adapter_ids):
+        repository.add(f"adapter-only-{index}", "unrelated adapter payload", memory_id=memory_id)
     MemoryIndex(repository.index_path).rebuild(repository)
     log = tmp_path / "outside" / "recall.jsonl"
-    _write_recall(
-        repository,
-        {
-            "adapter_mode": "shadow",
-            "shadow_log": str(log),
-            "adapters": [
-                {
-                    "factory": ONLY_IDS,
-                    "weight": 50.0,
-                    "options": {"ids": ["m-adapter-a", "m-adapter-b"]},
-                }
-            ],
-        },
-    )
-    shadow_runtime = build_runtime(repository.root, record_access=False)
-    # Compare against a sibling vault with adapter_mode=off and no shadow_log.
-    off_repo = Repository(tmp_path / "vault-off")
-    off_repo.init()
-    for index in range(4):
-        off_repo.add(
-            f"{TITLE}-{index}",
-            f"{BODY} {QUERY} primary-{index}",
-            memory_id=f"m-primary-{index}",
-        )
-    off_repo.add("adapter-only-a", "unrelated adapter payload a", memory_id="m-adapter-a")
-    off_repo.add("adapter-only-b", "unrelated adapter payload b", memory_id="m-adapter-b")
-    MemoryIndex(off_repo.index_path).rebuild(off_repo)
-    _write_recall(
-        off_repo,
-        {
-            "adapter_mode": "off",
-            "adapters": [
-                {
-                    "factory": ONLY_IDS,
-                    "weight": 50.0,
-                    "options": {"ids": ["m-adapter-a", "m-adapter-b"]},
-                }
-            ],
-        },
-    )
+    adapter = {"factory": ONLY_IDS, "weight": 50.0, "options": {"ids": adapter_ids}}
     limit = 2
-    off_payload = build_runtime(off_repo.root, record_access=False).search(
+    _write_recall(repository, {"adapter_mode": "off", "adapters": [adapter]})
+    off_payload = build_runtime(repository.root, record_access=False).search(
         QUERY, limit=limit, mode="two_stage"
     )
-    shadow_payload = shadow_runtime.search(QUERY, limit=limit, mode="two_stage")
-    assert len(shadow_payload["results"]) >= len(off_payload["results"])
-    assert len(shadow_payload["results"]) == limit
-    for row in shadow_payload["results"]:
-        providers = set(row.get("providers") or [])
-        assert providers & {"fts", "hybrid"}
-        assert row["id"].startswith("m-primary-")
-    assert log.is_file()
-    rows = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines() if line]
-    assert rows
-    logged_ids = set(rows[0]["ids"])
-    assert {"m-adapter-a", "m-adapter-b"} <= logged_ids
+    repository.config_path.write_text(original_config, encoding="utf-8")
+    _write_recall(
+        repository, {"adapter_mode": "shadow", "shadow_log": str(log), "adapters": [adapter]}
+    )
+    shadow_payload = build_runtime(repository.root, record_access=False).search(
+        QUERY, limit=limit, mode="two_stage"
+    )
+
+    assert len(off_payload["results"]) == limit
+    assert shadow_payload["results"] == off_payload["results"]
+    assert all(row["id"].startswith("m-primary-") for row in off_payload["results"])
+    assert shadow_payload["recall"] == off_payload["recall"]
+    row = json.loads(log.read_text(encoding="utf-8"))
+    assert set(adapter_ids[:18]) <= set(row["ids"])
+    assert {hit["id"] for hit in off_payload["results"]} <= set(row["ids"])
+
+
+def test_concern3_shadow_factory_failure_is_logged_without_affecting_primary(
+    tmp_path: Path,
+) -> None:
+    tmp_path = tmp_path.resolve()
+    repository = _base_vault(tmp_path)
+    repository.add(TITLE, QUERY, memory_id="m-ok")
+    MemoryIndex(repository.index_path).rebuild(repository)
+    before = build_runtime(repository.root, record_access=False).search(
+        QUERY, limit=2, mode="two_stage"
+    )
+    log = tmp_path / "recall.jsonl"
+    _write_recall(
+        repository,
+        {"adapter_mode": "shadow", "shadow_log": str(log), "adapters": [{"factory": ONLY_IDS}]},
+    )
+
+    shadow = build_runtime(repository.root, record_access=False).search(
+        QUERY, limit=2, mode="two_stage"
+    )
+
+    assert before["results"] and shadow["results"] == before["results"]
+    assert shadow["recall"] == before["recall"]
+    assert shadow["errors"] == before["errors"]
+    row = json.loads(log.read_text(encoding="utf-8"))
+    assert row["degraded"] is True
+    assert row["reason"] == "shadow_adapter_error"
 
 
 def test_concern4_reason_keeps_colon_code(tmp_path: Path) -> None:
+    tmp_path = tmp_path.resolve()
     vault = tmp_path / "vault"
     vault.mkdir()
     path = tmp_path / "outside" / "recall.jsonl"
@@ -345,6 +403,7 @@ def test_concern4_reason_keeps_colon_code(tmp_path: Path) -> None:
 
 
 def test_concern4_overlong_id_is_dropped_not_failing_the_row(tmp_path: Path) -> None:
+    tmp_path = tmp_path.resolve()
     repository = _base_vault(tmp_path)
     repository.add(TITLE, f"{BODY} {QUERY}", memory_id="m-ok")
     MemoryIndex(repository.index_path).rebuild(repository)

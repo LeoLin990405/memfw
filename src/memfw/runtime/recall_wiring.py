@@ -98,6 +98,7 @@ class RecallWiring:
     provider_timeout_set: bool = False
     total_timeout_set: bool = False
     max_inflight_set: bool = False
+    adapter_mode_set: bool = False
 
     def timeout_for(self, name: str, default: float) -> float:
         """Per-source wait, else ``memory`` for the built-in providers, else ``default``."""
@@ -133,19 +134,9 @@ def _source_timeouts(raw: Any) -> tuple[tuple[str, float], ...]:
 def _shadow_log(raw: Any, root: Path) -> Path:
     if not isinstance(raw, str) or not raw.strip() or "\x00" in raw or len(raw) > _MAX_PATH:
         raise RecallAdapterError("bad_shadow_log")
-    path = Path(raw.strip()).expanduser()
-    if not path.is_absolute():
-        raise RecallAdapterError("bad_shadow_log")
-    try:
-        if path.is_symlink():
-            raise RecallAdapterError("bad_shadow_log")
-        resolved = path.resolve()
-        vault = Path(root).expanduser().resolve()
-    except OSError:
-        raise RecallAdapterError("bad_shadow_log") from None
-    if resolved == vault or vault in resolved.parents:
-        raise RecallAdapterError("bad_shadow_log")
-    return path
+    from .recall_shadow import validate_shadow_path
+
+    return validate_shadow_path(Path(raw.strip()), root)
 
 
 def _optional_limits(recall: Mapping[str, Any], root: Path) -> dict[str, Any]:
@@ -175,6 +166,7 @@ def _optional_limits(recall: Mapping[str, Any], root: Path) -> dict[str, Any]:
         if not isinstance(mode, str) or mode not in _ADAPTER_MODES:
             raise RecallAdapterError("bad_adapter_mode")
         out["adapter_mode"] = mode
+        out["adapter_mode_set"] = True
     if "shadow_log" in recall and recall["shadow_log"] is not None:
         out["shadow_log"] = _shadow_log(recall["shadow_log"], root)
     return out

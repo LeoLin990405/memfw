@@ -8,7 +8,7 @@ import sqlite3
 import threading
 import time
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -268,6 +268,7 @@ class Runtime:
         self.provider_timeout = provider_timeout
         self.total_timeout = total_timeout
         self.recall_inflight = InflightRegistry()
+        self._shadow_recall_inflight = InflightRegistry()
         #: Slot builds still running after their deadline, per slot name (C2).
         self.context_inflight = SlotInflight()
         self.context_slot_timeouts = dict(CONTEXT_SLOT_TIMEOUTS)
@@ -1159,7 +1160,8 @@ class Runtime:
         root = repository.root
 
         # Imported here so callers that never recall never load them.
-        from memfw.recall import Coordinator
+        from memfw.ports import RecallBudget
+        from memfw.recall import Coordinator, ProviderConfig
         from memfw.recall.builtin import default_resolvers
 
         moment = datetime.now(UTC)
@@ -1201,27 +1203,31 @@ class Runtime:
             max_inflight=inflight_cap,
             **provider_kwargs,
         )
-        adapters = self.recall_adapters(
-            repository, taken=[str(getattr(p, "name", "")) for p in providers]
-        )
-        if adapters:
-            from memfw.ports import RecallBudget
-            from memfw.recall import ProviderConfig
+        taken = {str(getattr(provider, "name", "")) for provider in providers} | configs.keys()
 
-            for adapter in adapters:
+        def adapter_providers() -> tuple[list[Any], dict[str, Any]]:
+            selected: list[Any] = []
+            configured: dict[str, Any] = {}
+            for adapter in self.recall_adapters(repository, taken=tuple(taken)):
                 name = adapter.provider.name
-                if name in configs or any(getattr(p, "name", None) == name for p in providers):
+                if name in taken or name in configured:
                     raise RecallAdapterError("duplicate_name")
-                providers.append(adapter.provider)
-                if name in source_timeouts:
-                    timeout = source_timeouts[name]
-                else:
-                    timeout = adapter.timeout_seconds or provider_timeout
-                configs[name] = ProviderConfig(
+                selected.append(adapter.provider)
+                timeout = source_timeouts.get(name, adapter.timeout_seconds or provider_timeout)
+                configured[name] = ProviderConfig(
                     weight=adapter.weight,
                     budget=RecallBudget(timeout_seconds=timeout),
                     max_inflight=inflight_cap,
                 )
+            return selected, configured
+
+        # Vaults with legacy adapter entries have no explicit mode and still fuse them.
+        if wiring.adapter_mode == "on" or (
+            wiring.adapter_mode == "off" and not wiring.adapter_mode_set
+        ):
+            active_adapters, adapter_configs = adapter_providers()
+            providers.extend(active_adapters)
+            configs.update(adapter_configs)
         filter_policy = self._filter_policy(
             policy_name,
             source=source,
@@ -1229,14 +1235,6 @@ class Runtime:
             as_of=as_of,
             change_event_mode=change_event_mode,
         )
-        if change_event_mode == "only" and configs:
-            from dataclasses import replace
-
-            event_overfetch = max(1, (50 + limit - 1) // max(1, limit))
-            configs = {
-                name: replace(cfg, overfetch=max(cfg.overfetch, event_overfetch))
-                for name, cfg in configs.items()
-            }
         # One meta-index snapshot judges the whole call (resolve and labels).
         lifecycle = self.configured_lifecycle(repository)
         import os
@@ -1260,115 +1258,122 @@ class Runtime:
             # Without a configured database the coordinator keeps its previous
             # flag-on path; with one, catalog admission also guards the first pass.
             catalog_admission = admit_with_tombstone
-        coordinator = Coordinator(
-            providers,
-            # ``lifecycle_source`` unset: the vault's default meta-index, as
-            # before; ``notes`` unset: no ``kh:`` resolver, as before.
-            resolvers=default_resolvers(
-                root,
-                lifecycle_source=wiring.lifecycle_source,
-                schemes=self._notes_schemes(repository),
-                lifecycle=lifecycle,
-            ),
-            configs=configs,
-            inflight=self.recall_inflight,
-            total_timeout=total_timeout,
-            fanout_limit=fanout_limit,
-            fusion=wiring.fusion,
-            # One instant for the whole call: the coordinator's filter and the
-            # open-question labels judge validity at the same ``now``.
-            clock=lambda: moment,
-            admission=catalog_admission if catalog_database else None,
-        )
-        # Shadow mode still runs adapters for evaluation, but must not let
-        # adapter-only rows shrink the primary return below ``limit``. Over-fetch
-        # so primary hits remain after the post-filter, and so the shadow log
-        # still sees the adapter hits that competed in the fused window.
-        search_limit = limit
-        if wiring.adapter_mode == "shadow" and adapters:
-            search_limit = min(MAX_LIMIT, max(limit * 3, limit + 16))
-        try:
-            result = coordinator.search(query, limit=search_limit, policy=filter_policy)
-            if catalog_enabled:
-                # Recheck the vault document with the same active tombstone view.
-                from dataclasses import replace
 
-                from memfw.recall.builtin import document_meta
+        def make_coordinator(
+            selected: list[Any], configured: dict[str, Any], inflight: InflightRegistry,
+        ) -> Coordinator:
+            if change_event_mode == "only":
+                event_overfetch = max(1, (50 + limit - 1) // max(1, limit))
+                configured = {
+                    name: replace(cfg, overfetch=max(cfg.overfetch, event_overfetch))
+                    for name, cfg in configured.items()
+                }
+            return Coordinator(
+                selected,
+                resolvers=default_resolvers(
+                    root,
+                    lifecycle_source=wiring.lifecycle_source,
+                    schemes=self._notes_schemes(repository),
+                    lifecycle=lifecycle,
+                ),
+                configs=configured,
+                inflight=inflight,
+                total_timeout=total_timeout,
+                fanout_limit=fanout_limit,
+                fusion=wiring.fusion,
+                # The filter and open-question labels use the same instant.
+                clock=lambda: moment,
+                admission=catalog_admission if catalog_database else None,
+            )
 
-                assert catalog_admission is not None
-                kept_hits = []
-                dropped = dict(result.metrics.dropped)
-                recheck_dropped = False
-                for hit in result.hits:
-                    try:
-                        document = repository.get(hit.memory_id)
-                        meta = document_meta(document, lifecycle)
-                    except (MemfwError, OSError, ValueError):
-                        dropped["missing_meta"] = dropped.get("missing_meta", 0) + 1
-                        recheck_dropped = True
-                        continue
+        def recheck_catalog(result: RecallResult) -> RecallResult:
+            if catalog_admission is None:
+                return result
+            # Recheck the vault document with the same active tombstone view.
+            from memfw.recall.builtin import document_meta
+
+            kept_hits = []
+            dropped = dict(result.metrics.dropped)
+            for hit in result.hits:
+                try:
+                    document = repository.get(hit.memory_id)
+                    meta = document_meta(document, lifecycle)
+                except (MemfwError, OSError, ValueError):
+                    reason = "missing_meta"
+                else:
                     verdict = catalog_admission(meta, filter_policy, moment)
                     if verdict.kept:
                         kept_hits.append(hit)
                         continue
                     reason = verdict.reason or "missing_meta"
-                    dropped[reason] = dropped.get(reason, 0) + 1
-                    recheck_dropped = True
-                if recheck_dropped:
-                    result = replace(
+                dropped[reason] = dropped.get(reason, 0) + 1
+            if len(kept_hits) == len(result.hits):
+                return result
+            return replace(
+                result,
+                hits=tuple(kept_hits),
+                metrics=replace(result.metrics, returned=len(kept_hits), dropped=dropped),
+            )
+
+        try:
+            coordinator = make_coordinator(providers, configs, self.recall_inflight)
+            result = recheck_catalog(coordinator.search(query, limit=limit, policy=filter_policy))
+            result = _with_open_question_labels(
+                repository,
+                result,
+                filter_policy,
+                now=moment,
+                keep=self._question_keep(),
+                lifecycle=lifecycle,
+            )
+            errors: tuple[str, ...] = ()
+            if self.record_access():
+                # A hit withheld by clearance must not feed access or tier signals.
+                keep = self._access_keep(change_event_mode)
+                errors = _touch_returned(repository, [hit.memory_id for hit in result.hits], keep)
+            log_result = result
+            if wiring.adapter_mode == "shadow" and wiring.shadow_log is not None:
+                # Primary recall is complete. Shadow evaluation owns its deadline,
+                # inflight slots (including resolvers), ranking and hit window.
+                try:
+                    shadow_providers, shadow_configs = adapter_providers()
+                    if shadow_providers:
+                        shadow = make_coordinator(
+                            shadow_providers, shadow_configs, self._shadow_recall_inflight,
+                        ).search(
+                            query,
+                            limit=min(MAX_LIMIT, max(limit * 3, limit + 16)),
+                            policy=filter_policy,
+                        )
+                        shadow = recheck_catalog(shadow)
+                        log_result = replace(
+                            result,
+                            hits=(*result.hits, *shadow.hits),
+                            labels=replace(
+                                result.labels,
+                                degraded={**result.labels.degraded, **shadow.labels.degraded},
+                            ),
+                        )
+                except Exception:  # noqa: BLE001 - optional adapter setup/evaluation is best effort
+                    log_result = replace(
                         result,
-                        hits=tuple(kept_hits),
-                        metrics=replace(
-                            result.metrics,
-                            returned=len(kept_hits),
-                            dropped=dropped,
+                        labels=replace(
+                            result.labels,
+                            degraded={**result.labels.degraded, "shadow": "shadow_adapter_error"},
                         ),
                     )
         finally:
             if catalog_tombstones is not None:
                 catalog_tombstones.close()
-        result = _with_open_question_labels(
-            repository,
-            result,
-            filter_policy,
-            now=moment,
-            keep=self._question_keep(),
-            lifecycle=lifecycle,
-        )
-        # Capture the fused window (incl. adapter-only) before shadow stripping
-        # so the zero-body log can still record what the adapters returned.
-        shadow_hits: tuple[Any, ...] = tuple(result.hits)
-        if wiring.adapter_mode == "shadow":
-            from dataclasses import replace
-
-            primary = {"fts", "hybrid"}
-            kept = tuple(
-                hit
-                for hit in result.hits
-                if any(name in primary for name in hit.providers)
-            )[:limit]
-            if kept != result.hits:
-                result = replace(
-                    result,
-                    hits=kept,
-                    metrics=replace(result.metrics, returned=len(kept)),
-                )
-        errors: tuple[str, ...] = ()
-        if self.record_access():
-            # The rows are cleared later (``_cleared_rows``); a hit the
-            # clearance withholds must not feed access or tier signals either.
-            keep = self._access_keep(change_event_mode)
-            errors = _touch_returned(repository, [hit.memory_id for hit in result.hits], keep)
         if wiring.shadow_log is not None and wiring.adapter_mode in {"shadow", "on"}:
             errors = self._append_recall_shadow(
                 wiring,
                 repository,
                 query,
                 source,
-                result,
+                log_result,
                 started,
                 errors,
-                hits=shadow_hits,
             )
         answered = set(result.labels.providers)
         seen = {name: captured[name] for name in list(captured) if name in answered}
@@ -1380,16 +1385,12 @@ class Runtime:
         repository: Repository,
         query: str,
         source: str,
-        result: Any,
+        result: RecallResult,
         started: float,
         errors: tuple[str, ...],
-        *,
-        hits: Sequence[Any] | None = None,
     ) -> tuple[str, ...]:
         """Best-effort zero-body line. A write failure does not drop hits.
 
-        ``hits`` defaults to ``result.hits``. Callers in shadow mode pass the
-        pre-strip fused window so adapter-only rows still land in the log.
         Only clearance-admitted ids are written (BLOCKER-2); overlong or
         malformed ids are dropped one-by-one so they cannot fail the row.
         """
@@ -1412,9 +1413,8 @@ class Runtime:
                 ch.isalnum() or ch in "_-:." for ch in raw_reason
             ):
                 reason = raw_reason[:64]
-        source_hits = hits if hits is not None else result.hits
         clean_ids: list[str] = []
-        for hit in source_hits:
+        for hit in result.hits:
             memory_id = hit.memory_id
             if not isinstance(memory_id, str) or not memory_id.isascii():
                 continue

@@ -653,6 +653,13 @@
       "reason": "Production HTTP Authorization header builder using configured runtime API key"
     },
     {
+      "path": "src/memfw/okf/lint.py",
+      "line": 295,
+      "rule": "private_tmp",
+      "sha256_prefix": "dbea8ff5feff",
+      "reason": "Docstring explains the generic macOS temporary directory alias for OKF bundles"
+    },
+    {
       "path": "tests/acceptance/eval_tool_080/test_by_source.py",
       "line": 1045,
       "rule": "home_path",
@@ -1547,6 +1554,27 @@
       "rule": "private_ipv4",
       "sha256_prefix": "9b9ba63ab15b",
       "reason": "Synthetic RFC 1918 or IPv4-mapped endpoint fixture testing non-loopback rejection"
+    },
+    {
+      "path": "tests/test_gemini3_local_ops_config_separation.py",
+      "line": 524,
+      "rule": "home_path",
+      "sha256_prefix": "fd50d6a31a12",
+      "reason": "Negative assertion regex for personal macOS paths without a concrete account name"
+    },
+    {
+      "path": "tests/test_gemini3_local_ops_config_separation.py",
+      "line": 525,
+      "rule": "home_path",
+      "sha256_prefix": "22da26897b6b",
+      "reason": "Negative assertion regex for personal Linux paths without a concrete account name"
+    },
+    {
+      "path": "tests/test_gemini4_081_holdfix.py",
+      "line": 235,
+      "rule": "private_tmp",
+      "sha256_prefix": "a5b2c98a031a",
+      "reason": "Comment describes the generic macOS alias modeled by a synthetic temporary fixture"
     },
     {
       "path": "tests/test_gemini4_red_green.py",
