@@ -37,7 +37,7 @@ test = ["bm25s==0.3.16", "ranx==0.3.21"]
 ranx = ["ranx==0.3.21"]
 
 [project.scripts]
-memfw = "memfw.cli:app"
+memfw = "memfw.entrypoint:main"
 memfw-mcp = "memfw.mcp.server:main"
 
 [tool.hatch.build.targets.wheel]
@@ -53,7 +53,8 @@ artifacts = ["src/memfw/agents/prompts/*.txt", "src/memfw/eval_data/**/*.json"]
 # src/memfw/recall itself. memfw-pipeline (the Stage runner, docs/pipeline.md),
 # memfw-wiki-gate (the wiki page checks, docs/wiki-gate.md) and the adapters
 # (packages/adapters/*) are separate distributions memfw does not import today;
-# the operator installs and enables them.
+# the operator installs and enables them. The native agent adapter is loaded
+# optionally by the hook tools.
 [tool.uv.workspace]
 members = [
     "packages/memfw-ports",
@@ -62,6 +63,7 @@ members = [
     "packages/memfw-catalog-contract",
     "packages/memfw-pipeline",
     "packages/memfw-wiki-gate",
+    "packages/adapters/memfw-adapter-agent-native",
     "packages/adapters/memfw-adapter-deepseek",
     "packages/adapters/memfw-adapter-bm25s",
     "packages/adapters/memfw-adapter-qdrant",
