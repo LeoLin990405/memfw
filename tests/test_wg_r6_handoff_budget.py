@@ -38,7 +38,12 @@ def _handoff_vault(tmp_path: Path, rows: list[dict[str, Any]]) -> Path:
 
 
 def _cli(
-    vault: Path, sid: str, ref: str | None = None, *, json_output: bool = False
+    vault: Path,
+    sid: str,
+    ref: str | None = None,
+    *,
+    json_output: bool = False,
+    no_working: bool = False,
 ) -> tuple[bool, str]:
     args = [
         "conversations",
@@ -55,6 +60,8 @@ def _cli(
         args.extend(["--session-ref", ref])
     if json_output:
         args.extend(["--format", "json"])
+    if no_working:
+        args.append("--no-working")
     result = CliRunner().invoke(cli_app, args)
     if result.exit_code != 0:
         assert result.exit_code == 2
@@ -172,6 +179,22 @@ def test_f1_both_optional_fields_drop_in_fixed_order_in_json_and_markdown(tmp_pa
 
 
 @pytest.mark.usefixtures("isolated_home")
+def test_f1_markdown_budget_rejects_only_actually_oversized_response(tmp_path: Path) -> None:
+    timestamp = "a" * 3781
+    row = turn(APP, "s1", 0, "tool", "", timestamp)
+    row.update(cwd="", project="")
+    vault = _handoff_vault(tmp_path, [row])
+
+    no_graph_error, no_graph = _cli(vault, "s1", "s1", no_working=True)
+    assert not no_graph_error, no_graph
+    assert CAP - 42 < len(no_graph.encode("utf-8")) <= CAP
+    assert timestamp in no_graph
+    assert "Source omitted:" not in no_graph
+    assert TRUNCATED_FOOTER not in no_graph
+    assert _cli(vault, "s1", "another-session") == (True, BUDGET_ERROR)
+
+
+@pytest.mark.usefixtures("isolated_home")
 def test_f2_default_markdown_reports_omission_reason(tmp_path: Path) -> None:
     sid = "budget-test"
     vault = _handoff_vault(tmp_path, [turn(APP, sid, 0, "user", "Synthetic goal.", STAMP)])
@@ -211,6 +234,32 @@ def test_f2_default_markdown_fits_node_by_actual_visible_output(tmp_path: Path) 
     assert json.loads(json_stdout)["working_graph"]["nodes"] == []
     assert len(stdout.encode("utf-8")) <= CAP
     assert len(stdout[stdout.index(GRAPH_HEADER) :].encode("utf-8")) <= GRAPH_CAP
+
+
+@pytest.mark.usefixtures("isolated_home")
+def test_f2_complete_markdown_graph_fits_when_truncated_shell_does_not(tmp_path: Path) -> None:
+    rows = [
+        turn(APP, "s1", 0, "user", "a" * 980, STAMP),
+        turn(APP, "s1", 1, "assistant", "a" * 980, STAMP),
+        turn(APP, "s1", 2, "assistant", "a" * 692, STAMP),
+    ]
+    for row in rows:
+        row.update(cwd="", project="", origin="")
+    vault = _handoff_vault(tmp_path, rows)
+    Gateway(vault, app=APP).runtime.working_update(
+        app=APP,
+        session_ref="s1",
+        ops=[{"op": "add", "id": "n", "type": "goal", "text": "A"}],
+    )
+
+    _, base = _cli(vault, "s1")
+    error, stdout = _cli(vault, "s1", "s1")
+    print(f"Markdown base/attachment bytes: {len(base.encode())}/{len(stdout.encode())}")
+    assert not error, stdout
+    assert len(stdout.encode("utf-8")) <= CAP
+    assert "- [goal] `n`: A" in stdout
+    assert TRUNCATED_FOOTER not in stdout
+    assert stdout.split(GRAPH_HEADER)[0].rstrip() == base.rstrip()
 
 
 @pytest.mark.usefixtures("isolated_home")

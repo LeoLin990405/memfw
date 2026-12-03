@@ -781,16 +781,32 @@ class ConversationShare:
         pack["truncated"] = bool(fit_truncated)
         pack["omitted_fields"] = listed_omissions(omitted)
         if self.working_graph is not None and _worst_truncated_sizer(pack) > base_cap:
-            pack["truncated"] = fit_truncated = True
+            # Prefer the fixed omission reserve. When even the smallest base
+            # cannot reserve it, keep the first base that actually fits. The
+            # final size check accounts for any graph or omission we add.
+            fallback = (pack, omitted) if sizer(pack) <= cap else None
             for key in HANDOFF_SOURCE_BUDGET_ORDER:
-                del pack["source"][key]
-                pack.setdefault("source_omissions", {})[key] = "budget"
-                omitted.add(key)
-                pack["omitted_fields"] = listed_omissions(omitted)
+                if not pack["source"][key]:
+                    continue
+                source = dict(pack["source"])
+                del source[key]
+                omitted = omitted | {key}
+                pack = {
+                    **pack,
+                    "source": source,
+                    "source_omissions": {**pack.get("source_omissions", {}), key: "budget"},
+                    "truncated": True,
+                    "omitted_fields": listed_omissions(omitted),
+                }
                 if _worst_truncated_sizer(pack) <= base_cap:
                     break
+                if fallback is None and sizer(pack) <= cap:
+                    fallback = (pack, omitted)
             else:
-                raise ConversationError(HANDOFF_BUDGET_ERROR)
+                if fallback is None:
+                    raise ConversationError(HANDOFF_BUDGET_ERROR)
+                pack, omitted = fallback
+            fit_truncated = pack["truncated"]
 
         if wg_ref is not None and self.working_graph is not None:
             if include_working_explicit is not None:
@@ -929,8 +945,12 @@ class ConversationShare:
             section_bytes = _size(wg_candidate) if section_sizer is None else section_sizer(trial)
             return section_bytes <= WORKING_GRAPH_MAX_BYTES and sizer(trial) <= cap
 
-        if sizer(pack) >= cap:
-            return None, False, False
+        # A complete Markdown graph has no omission diagnostics or truncation
+        # footer, so it can fit in less space than an incomplete candidate.
+        complete_wg = make_wg([item for item, _ in redacted_nodes], [], 0)
+        complete_withheld = any(withheld for _, withheld in redacted_nodes)
+        if fits(complete_wg, complete_withheld):
+            return complete_wg, False, complete_withheld
 
         minimal_wg = make_wg([], [], total)
         if not fits(minimal_wg, False):
@@ -1057,6 +1077,7 @@ class ConversationShare:
                 if shortened != system["goal"]:
                     system["goal"] = shortened
                     omitted.add("goal")
+                truncated = True
             else:
                 goal_text_val = system["goal"]
                 if goal_text_val:
@@ -1071,7 +1092,7 @@ class ConversationShare:
                     system["goal"] = goal_text_val[:lo]
                     if system["goal"] != goal_text_val:
                         omitted.add("goal")
-            truncated = True
+                        truncated = True
         return truncated
 
 
