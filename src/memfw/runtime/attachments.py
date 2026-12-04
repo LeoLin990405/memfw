@@ -36,13 +36,14 @@ from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, Final
 
 from memfw.core.errors import IntegrityError, MemfwError, NotFoundError
+from memfw.core.repository import Repository
 from memfw.ports.privacy import admits
 from memfw.ports.proxies import Locator, ProxyFormatError
 
 if TYPE_CHECKING:
     from memfw.attachments.proxies import ProxyRecord
     from memfw.attachments.records import AttachmentRecord
-    from memfw.core.repository import Repository
+    from memfw.core.vault_yaml import VaultYamlSnapshot
 
     from .runtime import Runtime
 
@@ -66,13 +67,18 @@ class ExitOptions:
     local_originals: bool = False
 
 
-def exit_options(repository: Repository | None) -> ExitOptions:
+def exit_options(
+    repository: Repository | None, *, snapshot: VaultYamlSnapshot | None = None,
+) -> ExitOptions:
     """The ``mcp:`` switches; anything missing, unreadable or not ``true`` is off."""
 
     if repository is None:
         return ExitOptions()
     try:
-        config = repository.read_config()
+        config = (
+            repository.read_config() if snapshot is None
+            else Repository._validate_config_mapping(snapshot.checked_config())
+        )
     except (MemfwError, OSError, ValueError):
         return ExitOptions()
     section = config.get(MCP_SECTION)
@@ -86,10 +92,11 @@ def exit_options(repository: Repository | None) -> ExitOptions:
 
 def tools_enabled(runtime: Runtime) -> bool:
     try:
-        repository: Repository | None = runtime.open_repository()
+        repository = runtime.open_repository()
     except (MemfwError, OSError, ValueError):
-        repository = None
-    return exit_options(repository).attachments
+        return False
+    snapshot = runtime.vault_yaml_snapshot(repository.root)
+    return exit_options(repository, snapshot=snapshot).attachments
 
 
 def _visible_scope(runtime: Runtime) -> bool:

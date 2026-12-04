@@ -2070,3 +2070,34 @@ def test_standalone_copy_searches_without_memfw(tmp_path: Path) -> None:
         json.dumps(search_vault(root, "alpha corpus", limit=5, tenant="tenant-a"), sort_keys=True)
     )
     assert standalone["results"]
+
+
+@pytest.mark.parametrize("kind", ["oversized", "duplicate", "symlink"])
+def test_standalone_copy_rejects_bad_vault_config(tmp_path: Path, kind: str) -> None:
+    root = seed_vault(tmp_path / "vault")
+    config = root / "vault.yaml"
+    valid = config.read_bytes()
+    if kind == "oversized":
+        config.write_bytes(valid + b"#" + b"x" * (1_048_576 - len(valid)))
+    elif kind == "duplicate":
+        config.write_bytes(
+            valid + b"legacy_privacy_default: public\nlegacy_privacy_default: shared\n",
+        )
+    else:
+        target = config.with_suffix(".original")
+        config.replace(target)
+        config.symlink_to(target)
+    script = _deploy(
+        tmp_path / "remote", "memfw_readonly_service.py", "readonly.py", "read_path.py",
+    )
+    completed = _run_script(
+        script,
+        "try:\n"
+        "    module['search_vault'](sys.argv[2], 'alpha corpus', limit=5, tenant='tenant-a')\n"
+        "except module['ServiceError'] as exc:\n"
+        "    print(json.dumps([exc.status, exc.code, exc.message]))\n",
+        str(root),
+        block=True,
+    )
+    assert completed.returncode == 0, completed.stderr
+    assert json.loads(completed.stdout) == [500, "config_error", "config_error"]

@@ -703,7 +703,10 @@ def test_adversarial_pipeline_summary_freshness_redacted_errors_and_fifo(
     assert summary["stages"]["stale-stage"]["stale"] is True
 
 
-def test_search_vault_uses_configured_concepts_dir_when_default_missing(tmp_path: Path) -> None:
+@pytest.mark.parametrize("size", [262_144, 262_145, 1_048_576])
+def test_search_vault_uses_configured_concepts_dir_when_default_missing(
+    tmp_path: Path, size: int,
+) -> None:
     from memfw.index.readonly import search_vault
 
     root = tmp_path / "vault"
@@ -720,7 +723,8 @@ def test_search_vault_uses_configured_concepts_dir_when_default_missing(tmp_path
 
     cfg = repo.read_config()
     cfg["runtime"] = {"ontology": {"concepts_dir": str(ext_concepts)}}
-    repo.config_path.write_text(yaml.safe_dump(cfg, sort_keys=False), encoding="utf-8")
+    raw = yaml.safe_dump(cfg, sort_keys=False).encode("utf-8")
+    repo.config_path.write_bytes(raw + b"#" + b"x" * (size - len(raw) - 2) + b"\n")
 
     # Default <vault>/concepts does NOT exist; search_vault must still expand via concepts_dir.
     assert not (root / "concepts").exists()

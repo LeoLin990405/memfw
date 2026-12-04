@@ -51,6 +51,7 @@ from .models import (
     fold_temporal_aliases,
     utc_now,
 )
+from .vault_yaml import read_vault_yaml
 
 _ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$")
 _HASH_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -200,11 +201,7 @@ class Repository(
 
     def read_config(self) -> dict[str, Any]:
         """Read and validate YAML configuration without silently changing defaults."""
-        try:
-            raw = yaml.safe_load(self.config_path.read_text(encoding="utf-8"))
-        except (OSError, yaml.YAMLError) as exc:
-            raise IntegrityError(f"Invalid vault configuration: {exc}") from exc
-        return self._validate_config_mapping(raw)
+        return self._validate_config_mapping(read_vault_yaml(self.root).checked_config())
 
     def legacy_privacy_default(self) -> str:
         """Level of memories with no ``privacy`` field (``legacy_privacy_default``).

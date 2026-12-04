@@ -30,6 +30,7 @@ import re
 import threading
 import time
 from collections.abc import Callable, Mapping
+from copy import deepcopy
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Final, Generic, Literal, TypeVar
@@ -197,7 +198,7 @@ def _build_notes_gateway_from_mapping(
 
     close = None
     try:
-        gateway = import_factory(factory_spec)(dict(options_dict))
+        gateway = import_factory(factory_spec)(deepcopy(options_dict))
         close = getattr(gateway, "close", None)
         search = getattr(gateway, "search", None)
         read = getattr(gateway, "read", None)

@@ -10,7 +10,7 @@ from typing import Any
 
 from memfw.ports.privacy import REMOTE_CLEARANCE
 from memfw.runtime import build_runtime, history_refresh_seconds, resolve_settings
-from memfw.runtime.vault_yaml import VaultYamlSnapshot, read_vault_yaml
+from memfw.runtime.vault_yaml import VaultYamlReadError, VaultYamlSnapshot, read_vault_yaml
 
 __all__ = ["GatewayBase"]
 
@@ -57,10 +57,10 @@ class GatewayBase:
         self._fleet_compat = override if override is not None else (
             vault_yaml.mcp.get("fleet_compat") is True
         )
-        self._vault_yaml_error_code = vault_yaml.error_code
         self._fleet_startup_config_error = override is None and bool(vault_yaml.error_code)
         self._compat_app_aliases = None
         self._notes_gateway = notes_gateway
+        self._notes_gateway_config = vault_yaml.mcp.get("notes_gateway")
         self._notes_gateway_state: NotesGatewayState | None = None
         self._notes_gateway_owned = False
         self._locked_caller_app = ""
@@ -107,13 +107,15 @@ class GatewayBase:
             source_app=settings.app or None,
             fts_term_fallback=settings.fts_term_fallback,
         )
+        if vault_yaml.generation is not None:
+            self.runtime.vault_yaml_snapshot(self.root, startup_snapshot=vault_yaml)
         if self._fleet_compat:
             if vault_yaml.config is not None:
                 try:
                     self.runtime.fleet_recall_wiring(
                         self.runtime.open_repository(), startup_snapshot=vault_yaml,
                     )
-                except (OSError, ValueError):
+                except (OSError, ValueError, VaultYamlReadError):
                     # Invalid or replaced wiring is handled by the recall response.
                     pass
             if notes_gateway is None:

@@ -38,7 +38,11 @@ def _vault_config(tmp_path: Path) -> Path:
     (tmp_path / "snapshot_factory.py").write_text(
         """
 class Gateway:
+    def __init__(self):
+        self.calls = []
+
     def search(self, query, limit):
+        self.calls.append("search")
         return [{
             "path": "synthetic.md",
             "title": "Calibration",
@@ -48,6 +52,7 @@ class Gateway:
         }]
 
     def read(self, path):
+        self.calls.append("read")
         return ""
 
 
@@ -61,6 +66,7 @@ def create(options):
 
 def _stdio(
     config: Path, *, selection: str = "yaml", call: dict[str, Any] = _QUERY,
+    clearance: str | None = None,
 ) -> subprocess.CompletedProcess[bytes]:
     area = config.parent.parent
     home = area / "home"
@@ -81,6 +87,8 @@ def _stdio(
         argv.append("--fleet-compat")
     elif selection == "off":
         env["MEMFW_MCP_FLEET_COMPAT"] = "0"
+    if clearance is not None:
+        env["MEMFW_MCP_CLEARANCE"] = clearance
     requests = [
         {"id": 0, "method": "initialize", "params": {"clientInfo": {"name": "synthetic-client"}}},
         {"id": 1, "method": "tools/call", "params": call},
@@ -178,6 +186,28 @@ def test_fleet_stdio_startup_config_error_keeps_fleet_disabled(
         result = response["result"]
         assert result["isError"] is True
         assert result["content"] == [{"type": "text", "text": "config_error"}]
+
+
+@pytest.mark.parametrize("size", [1_048_576, 1_048_577])
+def test_fleet_stdio_startup_config_error_precedes_clearance_alias(
+    tmp_path: Path, size: int,
+) -> None:
+    config = _vault_config(tmp_path)
+    config.write_bytes(_CONFIG + b"#" + b"x" * (size - len(_CONFIG) - 1))
+    result = _stdio(config, clearance="fleet")
+
+    assert result.returncode == 0
+    oversized = size > 1_048_576
+    warning = b"memfw MCP config_error\n" if oversized else b""
+    assert result.stderr == warning + b"memfw MCP server ready\n"
+    responses = {row["id"]: row["result"] for row in map(json.loads, result.stdout.splitlines())}
+    if oversized:
+        assert responses[1] == {
+            "isError": True, "content": [{"type": "text", "text": "config_error"}],
+        }
+    else:
+        assert responses[1]["isError"] is False
+    assert ("notes_search" in {row["name"] for row in responses[2]["tools"]}) is not oversized
 
 
 @pytest.mark.parametrize(
@@ -334,6 +364,114 @@ def test_fleet_recall_rejects_invalid_generation_and_recovers(
     assert [row["id"] for row in recovered["results"]] == ["synthetic-01"]
     updated = gateway.runtime.fleet_recall_cached_wiring()
     assert updated is not None and updated.total_timeout_seconds == 1.75
+
+
+@pytest.mark.parametrize("kind", ["oversized", "symlink"])
+def test_fleet_notes_and_recall_reject_the_same_generation_and_recover(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+    kind: str,
+) -> None:
+    config = _vault_config(tmp_path)
+    config.write_bytes(_CONFIG)
+    monkeypatch.syspath_prepend(str(tmp_path))
+    repo = Repository(config.parent)
+    repo.add("Calibration", "Calibration guide", memory_id="synthetic-01", privacy="public")
+    gateway = Gateway(config.parent, app="codex")
+    gateway.runtime.ensure_index(repo)
+
+    def call(params: dict[str, Any]) -> tuple[bool, dict[str, Any]]:
+        gateway.handle({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": params})
+        response = json.loads(capsys.readouterr().out)["result"]
+        return response["isError"], json.loads(response["content"][0]["text"])
+
+    def check_valid_requests() -> None:
+        assert not call(_QUERY)[0]
+        assert not call({**_QUERY, "name": "notes_explore"})[0]
+        failed, recall = call(_RECALL)
+        assert not failed
+        assert recall["degraded"] == {}
+        assert {row["source"] for row in recall["results"]} == {"memory", "notes"}
+
+    check_valid_requests()
+    calls = gateway._notes_gateway.calls.copy()
+    assert "search" in calls and "read" in calls
+    if kind == "oversized":
+        config.write_bytes(_CONFIG + b"#" + b"x" * (1_048_576 - len(_CONFIG)))
+    else:
+        original = config.with_suffix(".old")
+        config.replace(original)
+        config.symlink_to(original)
+
+    rejected_notes = [call({**_QUERY, "name": name}) for name in ("notes_search", "notes_explore")]
+    failed, rejected_recall = call(_RECALL)
+    assert all(error and body["reason_code"] == "config_error" for error, body in rejected_notes)
+    assert not failed
+    assert rejected_recall["results"] == []
+    assert rejected_recall["degraded"] == {"memory": "config_error", "notes": "config_error"}
+    assert gateway._notes_gateway.calls == calls
+
+    restored = config.with_suffix(".restored")
+    restored.write_bytes(_CONFIG)
+    restored.replace(config)
+    check_valid_requests()
+    gateway.close_notes_gateway()
+
+
+@pytest.mark.parametrize("start_invalid", [False, True])
+def test_fleet_notes_disable_with_null_or_omission_in_a_live_process(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+    start_invalid: bool,
+) -> None:
+    config = _vault_config(tmp_path)
+    monkeypatch.syspath_prepend(str(tmp_path))
+    config.write_bytes(_CONFIG)
+    repo = Repository(config.parent)
+    repo.add("Calibration", "Calibration guide", memory_id="synthetic-01", privacy="public")
+    if start_invalid:
+        config.write_bytes(_CONFIG + b"#" + b"x" * (1_048_576 - len(_CONFIG)))
+    gateway = Gateway(config.parent, app="codex", fleet_compat=True)
+
+    def call(params: dict[str, Any]) -> dict[str, Any]:
+        gateway.handle({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": params})
+        return json.loads(capsys.readouterr().out)["result"]
+
+    initial = call(_QUERY)
+    assert initial["isError"] is start_invalid
+    expected = "config_error" if start_invalid else None
+    assert json.loads(initial["content"][0]["text"]).get("reason_code") == expected
+    old_gateway = gateway._notes_gateway
+    calls = old_gateway.calls.copy() if old_gateway is not None else []
+
+    replies = []
+    for stanza in (b"", b"  notes_gateway: null\n"):
+        config.write_bytes(b"mcp:\n  fleet_compat: true\n" + stanza)
+        notes = [call({**_QUERY, "name": name}) for name in ("notes_search", "notes_explore")]
+        assert all(row["isError"] for row in notes)
+        assert all(
+            json.loads(row["content"][0]["text"])["reason_code"] == "not_supported" for row in notes
+        )
+        replies.append(notes)
+        recall = json.loads(call(_RECALL)["content"][0]["text"])
+        assert recall["degraded"] == {}
+        assert [row["id"] for row in recall["results"]] == ["synthetic-01"]
+    assert replies[0] == replies[1]
+    if old_gateway is not None:
+        assert old_gateway.calls == calls
+    gateway.close_notes_gateway()
+
+
+@pytest.mark.parametrize("kind", ["oversized", "fifo"])
+def test_native_stdio_search_returns_fixed_config_read_error(tmp_path: Path, kind: str) -> None:
+    config = _vault_config(tmp_path)
+    if kind == "fifo":
+        config.unlink()
+        os.mkfifo(config)
+    else:
+        config.write_bytes(_CONFIG + b"#" + b"x" * (1_048_576 - len(_CONFIG)))
+    call = {"name": "memory_search", "arguments": {"query": "calibration", "mode": "fts"}}
+
+    result = _stdio_search(config, selection="off", call=call)["result"]
+    assert result == {"isError": True, "content": [{"type": "text", "text": "config_error"}]}
 
 
 @pytest.mark.parametrize("replace", [False, True])

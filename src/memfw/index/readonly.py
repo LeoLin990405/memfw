@@ -32,10 +32,13 @@ from datetime import UTC, datetime
 from functools import lru_cache
 from pathlib import Path
 from types import ModuleType
-from typing import Any, Protocol
+from typing import TYPE_CHECKING, Any, Protocol
 from urllib.parse import quote
 
 import yaml
+
+if TYPE_CHECKING:
+    from memfw.core.vault_yaml import VaultYamlSnapshot
 
 #: The ``read_path.READ_PATH_VERSION`` this file needs.
 REQUIRED_READ_PATH_VERSION = 4
@@ -165,10 +168,10 @@ ERROR_CODES = {
 class ServiceError(Exception):
     """An error with an HTTP status and a stable contract error code."""
 
-    def __init__(self, status: int, message: str) -> None:
+    def __init__(self, status: int, message: str, *, code: str | None = None) -> None:
         super().__init__(message)
         self.status = status
-        self.code = ERROR_CODES.get(status, ERROR_CODES[500])
+        self.code = code or ERROR_CODES.get(status, ERROR_CODES[500])
         self.message = message
 
 
@@ -435,14 +438,77 @@ def fold_temporal_aliases(data: dict[str, Any], *, strict: bool = True) -> dict[
     return folded
 
 
-def _legacy_vault_legacy_privacy(root: Path) -> str:
-    """``legacy_privacy_default`` from ``<root>/vault.yaml``; unreadable → ``local-private``."""
+class _StandaloneVaultLoader(yaml.SafeLoader):
+    """The vault's duplicate-key policy for standalone deployments."""
+
+
+def _standalone_unique_mapping(
+    loader: yaml.SafeLoader, node: yaml.nodes.MappingNode, deep: bool = False,
+) -> dict[Any, Any]:
+    loader.flatten_mapping(node)
+    mapping: dict[Any, Any] = {}
+    for key_node, value_node in node.value:
+        key = loader.construct_object(key_node, deep=deep)
+        if key in mapping:
+            raise ValueError("duplicate YAML key")
+        mapping[key] = loader.construct_object(value_node, deep=deep)
+    return mapping
+
+
+_StandaloneVaultLoader.add_constructor(
+    yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG, _standalone_unique_mapping,
+)
+
+
+def _standalone_vault_config(root: Path) -> Mapping[str, Any] | None:
+    """Read configuration in the three-file HTTP deployment without importing memfw."""
+
+    # The standalone deployment has no core package. Keep its byte limit and
+    # no-follow policy aligned with memfw.core.vault_yaml.
+    limit = 1_048_576
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    error = ServiceError(500, "config_error", code="config_error")
+    try:
+        fd = os.open(root / "vault.yaml", flags)
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+    except OSError:
+        raise error from None
+    with os.fdopen(fd, "rb") as stream:
+        try:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_size > limit:
+                raise error
+            raw = stream.read(limit + 1)
+            after = os.fstat(fd)
+            if len(raw) > limit or _file_signature(info) != _file_signature(after):
+                raise error
+            parsed = yaml.load(raw.decode("utf-8"), Loader=_StandaloneVaultLoader)
+        except (OSError, ValueError, TypeError, RecursionError, yaml.YAMLError):
+            raise error from None
+    if parsed is not None and not isinstance(parsed, dict):
+        raise error
+    return parsed
+
+
+def _read_vault_config(root: Path) -> Mapping[str, Any] | None:
+    try:
+        from memfw.core.vault_yaml import VaultYamlReadError, read_vault_yaml
+    except ModuleNotFoundError as exc:
+        if (exc.name or str(exc)) not in {"memfw", "memfw.core", "memfw.core.vault_yaml"}:
+            raise
+        return _standalone_vault_config(root)
 
     try:
-        config = yaml.safe_load((root / "vault.yaml").read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError, yaml.YAMLError):
-        config = None
-    return str(read_path.legacy_default_from_config(config))
+        return read_vault_yaml(root).checked_config()
+    except VaultYamlReadError:
+        raise ServiceError(500, "config_error", code="config_error") from None
+
+
+def _legacy_vault_legacy_privacy(root: Path) -> str:
+    """``legacy_privacy_default`` from the current bounded vault configuration."""
+
+    return str(read_path.legacy_default_from_config(_read_vault_config(root)))
 
 vault_legacy_privacy = _legacy_vault_legacy_privacy
 
@@ -1316,13 +1382,14 @@ def _score_from_raw(raw_score: Any, rank: int) -> tuple[float, float | None, boo
     return x / (1.0 + x), raw, True
 
 
-def _resolve_concepts_dir(base: Path) -> Path:
-    """Resolve ``concepts/`` via ``ops_config``, or fall back to ``base / 'concepts'``."""
+def _resolve_concepts_dir(base: Path, config: Mapping[str, Any] | None) -> Path:
+    """Resolve ontology from the same mapping as the search clearance defaults."""
     try:
-        from memfw.core.ops_config import resolve_concepts_dir
+        from memfw.core.ops_config import parse_ontology_config
     except ImportError:
         return base / "concepts"
-    return resolve_concepts_dir(base)
+    configured = parse_ontology_config(config, root=base).concepts_dir
+    return configured if configured is not None else base / "concepts"
 
 
 def _alias_expansion(
@@ -1333,6 +1400,7 @@ def _alias_expansion(
     results: list[dict[str, Any]],
     limit: int,
     *,
+    config: Mapping[str, Any] | None,
     include_history: bool,
     as_of: str | None,
     scope: str = "",
@@ -1352,7 +1420,7 @@ def _alias_expansion(
     """
 
     try:
-        directory = _resolve_concepts_dir(base)
+        directory = _resolve_concepts_dir(base, config)
     except ValueError as exc:
         sys.stderr.write(f"memfw alias expansion failed: {exc}\n")
         del results[limit:]
@@ -1381,6 +1449,7 @@ def _alias_expansion(
             include_history=include_history,
             as_of=as_of,
             scope=scope,
+            concepts_dir=directory,
         )
     except (OntologyError, ValueError) as exc:
         # The detail can name a vault file; it goes to the operator log only.
@@ -1560,6 +1629,7 @@ def search_vault(
     cjk_short_admission: CjkShortAdmission | None = None,
     cjk_short_include_history: bool | None = None,
     include_change_events: bool = False,
+    vault_yaml: VaultYamlSnapshot | None = None,
 ) -> dict[str, Any]:
     """FTS search over the vault index; Markdown decides tenant and privacy.
 
@@ -1578,8 +1648,6 @@ def search_vault(
     """
 
     base = Path(root).expanduser().resolve()
-    if not (base / "vault.yaml").is_file() or not (base / "index.sqlite3").is_file():
-        raise internal_error()
     if not isinstance(query, str):
         raise bad_request("query must be 1..512 characters")
     needle = query.strip()
@@ -1617,7 +1685,12 @@ def search_vault(
     generation: _IndexGeneration | None = None
     visibility_key: tuple[Hashable, ...] = ()
     directory_fd: int | None = None
-    legacy_privacy = vault_legacy_privacy(base)
+    if vault_yaml is not None and vault_yaml.error_code:
+        raise ServiceError(500, "config_error", code="config_error")
+    config = _read_vault_config(base) if vault_yaml is None else vault_yaml.config
+    if not (base / "vault.yaml").is_file() or not (base / "index.sqlite3").is_file():
+        raise internal_error()
+    legacy_privacy = str(read_path.legacy_default_from_config(config))
     catalog_enabled = _catalog_admission_enabled()
     tombstones: dict[str, Any] = {}
     if catalog_enabled:
@@ -1765,7 +1838,7 @@ def search_vault(
                         os.close(directory_fd)
                         directory_fd = None
         try:
-            concepts = _resolve_concepts_dir(base)
+            concepts = _resolve_concepts_dir(base, config)
             has_concepts = concepts.is_dir() and not concepts.is_symlink()
         except ValueError:
             has_concepts = False
@@ -1896,6 +1969,7 @@ def search_vault(
         source,
         results,
         limit,
+        config=config,
         include_history=include_history,
         as_of=as_of_normalised,
         scope=ontology_scope,

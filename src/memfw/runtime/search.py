@@ -36,6 +36,7 @@ from memfw.searchable import (
 
 if TYPE_CHECKING:
     from .runtime import Runtime
+    from .vault_yaml import VaultYamlSnapshot
 
 #: ``client_message(text, root)``: a message safe to return to the caller.
 ClientMessage = Callable[[str, Path], str]
@@ -682,6 +683,7 @@ def _alias_candidates(
     repository: Repository,
     query: str,
     *,
+    directory: Path,
     source: str,
     include_history: bool,
     as_of: str | None,
@@ -695,12 +697,6 @@ def _alias_candidates(
     directory costs one stat and adds nothing.
     """
 
-    from memfw.core.ops_config import resolve_concepts_dir
-
-    try:
-        directory = resolve_concepts_dir(repository.root)
-    except ValueError as exc:
-        return [], [], client_message(str(exc), repository.root)
     if directory.is_symlink() or not directory.is_dir():
         return [], [], None
     try:
@@ -717,6 +713,7 @@ def _alias_candidates(
             include_history=include_history,
             as_of=as_of,
             scope=scope,
+            concepts_dir=directory,
         )
     except (OntologyError, ValueError) as exc:
         return [], [], client_message(str(exc), repository.root)
@@ -1008,6 +1005,7 @@ def _fts_raw(
     query: str,
     page: int,
     *,
+    vault_yaml: VaultYamlSnapshot,
     source: str,
     include_history: bool,
     as_of: str | None,
@@ -1034,6 +1032,8 @@ def _fts_raw(
         else page
     )
     extra_kwargs: dict[str, Any] = {}
+    if _supports_kwarg(readonly.search_vault, "vault_yaml"):
+        extra_kwargs["vault_yaml"] = vault_yaml
     if supports_inc and include_change_events is not None:
         extra_kwargs["include_change_events"] = include_change_events
     if cjk_short_admission is not None:
@@ -1102,6 +1102,7 @@ def _single_mode_channel(
     query: str,
     limit: int,
     *,
+    vault_yaml: VaultYamlSnapshot,
     mode: str,
     source: str,
     include_history: bool,
@@ -1118,9 +1119,10 @@ def _single_mode_channel(
     from memfw.core.ops_config import resolve_concepts_dir
 
     try:
-        concepts = resolve_concepts_dir(repository.root)
+        concepts = resolve_concepts_dir(repository.root, snapshot=vault_yaml)
         expand = concepts.is_dir() and not concepts.is_symlink()
     except ValueError:
+        concepts = None
         expand = False
     page = _clamped_page(limit, mode=mode)
     if mode == "fts":
@@ -1139,6 +1141,7 @@ def _single_mode_channel(
             repository,
             query,
             page,
+            vault_yaml=vault_yaml,
             source=source,
             include_history=include_history,
             as_of=as_of,
@@ -1164,6 +1167,7 @@ def _single_mode_channel(
                     repository,
                     query,
                     page,
+                    vault_yaml=vault_yaml,
                     source=source,
                     include_history=include_history,
                     as_of=as_of,
@@ -1261,11 +1265,12 @@ def _single_mode_channel(
     alias_rows: list[dict[str, Any]] = []
     ambiguities: list[Any] = []
     alias_note: str | None = None
-    if expand and page:
+    if expand and page and concepts is not None:
         alias_rows, ambiguities, alias_note = _alias_candidates(
             runtime,
             repository,
             query,
+            directory=concepts,
             source=source,
             include_history=include_history,
             as_of=as_of,
@@ -1302,6 +1307,7 @@ def _single_mode_channel(
             repository,
             query,
             page,
+            vault_yaml=vault_yaml,
             source=source,
             include_history=include_history,
             as_of=as_of,
@@ -1430,6 +1436,8 @@ def memory_search(
                 _corroborate(repository, two_stage_payload["events"], app=app)
         return _knowledge_features(runtime, repository, two_stage_payload, query)
 
+    vault_yaml = runtime.vault_yaml_snapshot(repository.root)
+    vault_yaml.checked_config()
     main_target = "all" if (doc_scope == "all" and mode == "fts") else (
         "events" if doc_scope == "events" else "memories"
     )
@@ -1439,6 +1447,7 @@ def memory_search(
         repository,
         query,
         limit,
+        vault_yaml=vault_yaml,
         mode=mode,
         source=source,
         include_history=include_history,
@@ -1507,6 +1516,7 @@ def memory_search(
                 repository,
                 query,
                 events_limit,
+                vault_yaml=vault_yaml,
                 mode=mode,
                 source=source,
                 include_history=include_history,

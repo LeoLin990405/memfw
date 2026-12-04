@@ -5,7 +5,6 @@ from __future__ import annotations
 import hashlib
 import os
 import sqlite3
-import stat
 import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
@@ -37,7 +36,7 @@ from memfw.context import (
 from memfw.core.errors import MemfwError, NotFoundError
 from memfw.core.models import EventKind, MemoryDocument, Tier
 from memfw.core.repository import Repository
-from memfw.index.readonly import CjkShortAdmission, cjk_id_admission, vault_legacy_privacy
+from memfw.index.readonly import CjkShortAdmission, cjk_id_admission
 from memfw.ports.context import ContextPack, ContextSlotProvider, SlotRequest
 from memfw.ports.fts import (
     DEFAULT_FTS_TERM_FALLBACK,
@@ -45,7 +44,7 @@ from memfw.ports.fts import (
     FtsTermFallback,
     validate_fts_term_fallback,
 )
-from memfw.ports.privacy import admits, effective_level, privacy_value
+from memfw.ports.privacy import admits, effective_level, legacy_default_from_config, privacy_value
 from memfw.ports.usage import UsageSignal, UsageSink
 from memfw.ports.write_gate import WriteGateHook, WriteGateMode
 from memfw.recall.coordinator import MAX_LIMIT, InflightRegistry
@@ -63,17 +62,19 @@ from .index import ensure_search_index
 from .recall_adapters import LoadedAdapter, RecallAdapterError, load_adapters, parse_entries
 from .recall_wiring import RecallConfigError, RecallWiring, parse_wiring
 from .usage import (
+    CLOSED,
     RuntimeOptions,
     checked_used_request,
-    read_options,
+    options_from_config,
     readable_ids,
     signal_app,
 )
 from .vault_yaml import (
-    MAX_VAULT_YAML_BYTES,
+    VaultYamlGeneration,
+    VaultYamlReadError,
     VaultYamlSnapshot,
+    inspect_vault_yaml,
     read_vault_yaml,
-    vault_yaml_generation,
 )
 
 if TYPE_CHECKING:
@@ -269,7 +270,6 @@ class Runtime:
         #: Privacy levels this interface may return (MM0). ``None`` filters
         #: nothing, the behaviour before MM0.
         self.clearance = clearance
-        self._legacy_privacy_cache: tuple[tuple[int, int, int, int, int] | None, str] | None = None
         self.allowed_sources = allowed_sources
         self.embedder = embedder
         self.entity_enabled = entity_enabled
@@ -294,14 +294,18 @@ class Runtime:
         self._usage_sink = usage_sink
         self._options: RuntimeOptions | None = None
         self._options_lock = threading.Lock()
-        #: ``runtime.recall.adapters`` (built once, on the first ``recall``).
+        #: Configured adapters live for the accepted file generation.
         self._recall_adapters: tuple[LoadedAdapter, ...] | None = None
+        self._recall_adapters_generation: tuple[Path, VaultYamlGeneration] | None = None
         self._recall_adapters_lock = threading.Lock()
         #: ``runtime.recall`` ``lifecycle_source`` and ``notes`` (read once, on first use).
         self._recall_wiring: RecallWiring | None = None
+        self._recall_wiring_generation: tuple[Path, VaultYamlGeneration] | None = None
+        self._vault_yaml_lock = threading.Lock()
+        self._vault_yaml_cache: VaultYamlSnapshot | None = None
         self._fleet_recall_wiring_lock = threading.Lock()
         self._fleet_recall_snapshot: (
-            tuple[tuple[Path, int, int, int, int, int], RecallWiring] | None
+            tuple[tuple[Path, VaultYamlGeneration], RecallWiring] | None
         ) = None
         #: The time a usage signal is stamped with (a seam for tests).
         self.usage_clock: Callable[[], datetime] = lambda: datetime.now(UTC)
@@ -330,7 +334,10 @@ class Runtime:
         """
 
         root = self.root
-        if not root.is_dir() or not (root / "vault.yaml").is_file():
+        metadata = inspect_vault_yaml(root)
+        if metadata.error_code:
+            raise VaultYamlReadError(metadata.error_code)
+        if metadata.generation is None or not root.is_dir():
             raise ValueError("vault root does not exist")
         return Repository(root)
 
@@ -358,20 +365,31 @@ class Runtime:
     def _legacy_legacy_privacy(self) -> str:
         """The vault's ``legacy_privacy_default``, re-read when ``vault.yaml`` changes."""
 
-        path = self.root / "vault.yaml"
-        try:
-            stat = path.stat()
-            key: tuple[int, int, int, int, int] | None = (
-                stat.st_dev, stat.st_ino, stat.st_mtime_ns, stat.st_size, stat.st_ctime_ns,
-            )
-        except OSError:
-            key = None
-        cached = self._legacy_privacy_cache
-        if cached is not None and cached[0] == key:
-            return cached[1]
-        value = vault_legacy_privacy(self.root)
-        self._legacy_privacy_cache = (key, value)
-        return value
+        return legacy_default_from_config(self.vault_yaml_snapshot().checked_config())
+
+    def vault_yaml_snapshot(
+        self, root: Path | None = None, *, startup_snapshot: VaultYamlSnapshot | None = None,
+    ) -> VaultYamlSnapshot:
+        """Share a parsed generation with live readers after checking file identity."""
+
+        root = self.root if root is None else root
+        with self._vault_yaml_lock:
+            observed = inspect_vault_yaml(root)
+            if observed.error_code or observed.generation is None:
+                return observed
+            cached = self._vault_yaml_cache
+            if cached is not None and cached.generation == observed.generation:
+                return cached
+            snapshot = read_vault_yaml(root) if startup_snapshot is None else startup_snapshot
+            if snapshot.error_code and snapshot.generation is None:
+                return snapshot
+            if (
+                snapshot.generation != observed.generation
+                or inspect_vault_yaml(root).generation != observed.generation
+            ):
+                return VaultYamlSnapshot(error_code="config_unreadable")
+            self._vault_yaml_cache = snapshot
+            return snapshot
 
     legacy_privacy = _legacy_legacy_privacy
 
@@ -418,8 +436,6 @@ class Runtime:
         """
 
         with self._options_lock:
-            if self._options is not None:
-                return self._options
             from_vault, cacheable = RuntimeOptions(), True
             # ``current_ttl_days`` has no override: an enabled slot needs the vault's.
             if (
@@ -427,11 +443,20 @@ class Runtime:
                 or self._record_access is None
                 or self._context_current is not False
             ):
+                snapshot = self.vault_yaml_snapshot()
+                if (
+                    self._options is not None and not snapshot.error_code
+                    and snapshot.config is not None
+                ):
+                    return self._options
                 try:
-                    repository: Repository | None = self.open_repository()
+                    config = Repository._validate_config_mapping(snapshot.checked_config())
                 except (MemfwError, OSError, ValueError):
-                    repository = None
-                from_vault, cacheable = read_options(repository)
+                    from_vault, cacheable = CLOSED, False
+                else:
+                    from_vault = options_from_config(config)
+            elif self._options is not None:
+                return self._options
             options = RuntimeOptions(
                 usage_enabled=(
                     from_vault.usage_enabled if self._usage_signal is None else self._usage_signal
@@ -471,7 +496,8 @@ class Runtime:
         if not embedder_sends_off_host(self.embedder):
             return False
         try:
-            config = (repository or self.open_repository()).read_config()
+            root = self.root if repository is None else repository.root
+            config = self.vault_yaml_snapshot(root).checked_config() or {}
         except (MemfwError, OSError, ValueError):
             return False
         section = config.get("runtime")
@@ -780,6 +806,8 @@ class Runtime:
 
         from .memories import vault_status
 
+        self.vault_yaml_snapshot(repository.root).checked_config()
+
         return vault_status(repository, visible=self._visible)
 
     # --- conversations and history (A3b) ----------------------------------------
@@ -898,6 +926,7 @@ class Runtime:
         source_timeouts: dict[str, float] | None = None,
         max_inflight: int = 1,
         cjk_short_admission: CjkShortAdmission | None = None,
+        vault_yaml: VaultYamlSnapshot | None = None,
     ) -> tuple[list[Any], dict[str, Any]]:
         """The ``two_stage`` providers and their configs for one call.
 
@@ -941,6 +970,8 @@ class Runtime:
             fts_kwargs["cjk_short_clearance"] = self.clearance
         if cjk_short_admission is not None and _supports_kwarg(FtsProvider, "cjk_short_admission"):
             fts_kwargs["cjk_short_admission"] = cjk_short_admission
+        if vault_yaml is not None and _supports_kwarg(FtsProvider, "vault_yaml"):
+            fts_kwargs["vault_yaml"] = vault_yaml
 
         providers: list[Any] = [
             FtsProvider(
@@ -998,16 +1029,14 @@ class Runtime:
                 provider.admit_cjk_candidates = True
 
     def recall_adapters(
-        self, repository: Repository, *, taken: Sequence[str] = ()
+        self, repository: Repository, *, taken: Sequence[str] = (),
+        vault_yaml: VaultYamlSnapshot | None = None,
     ) -> tuple[LoadedAdapter, ...]:
         """The operator's ``runtime.recall.adapters`` (``memfw.runtime.recall_adapters``).
 
-        Read and built on first use, then kept for the Runtime's life (restart
-        to pick up a change), so an adapter keeps its state (an index, a
-        connection) between calls. No key: none, and nothing is imported. An
-        unreadable ``vault.yaml`` adds none and is read again next time (fewer
-        providers is the closed side). A malformed entry or an adapter that
-        cannot be built raises ``RecallAdapterError`` every time (fail closed).
+        Each accepted file generation keeps the adapter's index or connection
+        between calls. A missing key imports nothing. A rejected read, malformed
+        entry or failed factory prevents adapter use.
 
         Factories run outside the lock, so a slow one never blocks another
         caller; concurrent first calls may each build the adapters, and the
@@ -1016,13 +1045,25 @@ class Runtime:
         belongs in ``available()``/``search()``.
         """
 
+        root = repository.root
+        snapshot = self.vault_yaml_snapshot(root) if vault_yaml is None else vault_yaml
+        if snapshot.error_code:
+            raise RecallConfigError(snapshot.error_code)
+        if snapshot.generation is None:
+            return ()
+        if vault_yaml is not None and inspect_vault_yaml(root).generation != snapshot.generation:
+            raise RecallConfigError("config_unreadable")
+        generation = (root, snapshot.generation)
         with self._recall_adapters_lock:
-            if self._recall_adapters is not None:
+            if (
+                self._recall_adapters is not None
+                and self._recall_adapters_generation == generation
+            ):
                 return self._recall_adapters
         try:
-            config = repository.read_config()
-        except (MemfwError, OSError, ValueError):
-            return ()
+            config = Repository._validate_config_mapping(snapshot.config)
+        except (MemfwError, OSError, ValueError, TypeError, OverflowError):
+            raise RecallConfigError("bad_config") from None
         entries = parse_entries(config)
         loaded = (
             load_adapters(entries, root=repository.root, embedder=self.embedder, taken=taken)
@@ -1030,52 +1071,41 @@ class Runtime:
             else ()
         )
         with self._recall_adapters_lock:
-            if self._recall_adapters is None:
+            if inspect_vault_yaml(root).generation != snapshot.generation:
+                raise RecallConfigError("config_unreadable")
+            if self._recall_adapters is None or self._recall_adapters_generation != generation:
                 self._recall_adapters = loaded
+                self._recall_adapters_generation = generation
             return self._recall_adapters
 
     def recall_wiring(self, repository: Repository | None = None) -> RecallWiring:
         """The operator's ``runtime.recall`` wiring (``memfw.runtime.recall_wiring``).
 
-        ``lifecycle_source`` and ``notes``, read on first use and kept for the
-        Runtime's life (restart to pick up a change). No key: the defaults
-        (``RecallWiring()``), and every output is what it was. No vault (no
-        ``vault.yaml``) gives the defaults and is checked again next time.
-        A ``vault.yaml`` that exists but cannot be read or parsed raises
-        ``RecallAdapterError("bad_config")`` (not cached): it might name a
-        ``lifecycle_source``, so it never silently widens strict recall. A
-        malformed value raises ``RecallAdapterError`` every time (fail
-        closed).
+        Validated wiring is reused for the same file generation. A missing
+        file gives the defaults. A rejected file cannot widen strict recall.
         """
 
-        with self._recall_adapters_lock:
-            if self._recall_wiring is not None:
-                return self._recall_wiring
-        if repository is None:
-            try:
-                repository = self.open_repository()
-            except ValueError:
-                return RecallWiring()  # no vault: nothing is configured
-        config_path = repository.config_path
-        if not config_path.exists() and not config_path.is_symlink():
+        root = repository.root if repository is not None else self.root
+        snapshot = self.vault_yaml_snapshot(root)
+        if snapshot.error_code:
+            raise RecallConfigError("bad_config")
+        if snapshot.generation is None:
             return RecallWiring()
-        wiring = self._read_recall_wiring(repository)
+        generation = (root, snapshot.generation)
         with self._recall_adapters_lock:
-            if self._recall_wiring is None:
-                self._recall_wiring = wiring
+            if self._recall_wiring is None or self._recall_wiring_generation != generation:
+                self._recall_wiring = self._read_recall_wiring(root, snapshot.config)
+                self._recall_wiring_generation = generation
             return self._recall_wiring
 
     def _read_recall_wiring(
-        self, repository: Repository, *, snapshot_config: dict[str, Any] | None = None,
+        self, root: Path, config: dict[str, Any] | None,
     ) -> RecallWiring:
         try:
-            config = (
-                repository.read_config() if snapshot_config is None
-                else repository._validate_config_mapping(snapshot_config)
-            )
+            config = Repository._validate_config_mapping(config)
         except (MemfwError, OSError, ValueError, TypeError, OverflowError):
             raise RecallConfigError("bad_config") from None
-        wiring = parse_wiring(config, root=repository.root)
+        wiring = parse_wiring(config, root=root)
         if self._lifecycle_source_override is not None:
             wiring = replace(wiring, lifecycle_source=self._lifecycle_source_override)
         return wiring
@@ -1085,39 +1115,27 @@ class Runtime:
     ) -> RecallWiring:
         """Return a validated snapshot, keyed by the resolved vault and file generation."""
 
-        path = repository.config_path
+        return self.fleet_recall_config(repository, startup_snapshot=startup_snapshot)[1]
 
-        def generation() -> tuple[Path, int, int, int, int, int]:
-            info = path.lstat()
-            if not stat.S_ISREG(info.st_mode):
-                raise RecallConfigError("config_unreadable")
-            if info.st_size > MAX_VAULT_YAML_BYTES:
-                raise RecallConfigError("config_too_large")
-            return (path, *vault_yaml_generation(info))
+    def fleet_recall_config(
+        self, repository: Repository, *, startup_snapshot: VaultYamlSnapshot | None = None,
+    ) -> tuple[VaultYamlSnapshot, RecallWiring]:
+        """Bind Fleet recall wiring and its other inputs to one accepted YAML document."""
 
+        root = repository.root
         with self._fleet_recall_wiring_lock:
-            try:
-                observed = generation()
-                snapshot = self._fleet_recall_snapshot
-                if snapshot is not None and snapshot[0] == observed:
-                    return snapshot[1]
-                vault_yaml = (
-                    read_vault_yaml(repository.root) if startup_snapshot is None
-                    else startup_snapshot
-                )
-                if vault_yaml.error_code:
-                    raise RecallConfigError(vault_yaml.error_code)
-                if vault_yaml.generation != observed[1:]:
-                    raise RecallConfigError("config_changed")
-                if vault_yaml.config is None:
-                    raise RecallConfigError("config_unreadable")
-                wiring = self._read_recall_wiring(repository, snapshot_config=vault_yaml.config)
-                if generation() != observed:
-                    raise RecallConfigError("config_changed")
-            except OSError:
-                raise RecallConfigError("config_unreadable") from None
+            vault_yaml = self.vault_yaml_snapshot(root, startup_snapshot=startup_snapshot)
+            if vault_yaml.error_code or vault_yaml.generation is None or vault_yaml.config is None:
+                raise RecallConfigError(vault_yaml.error_code or "config_unreadable")
+            observed = (root, vault_yaml.generation)
+            snapshot = self._fleet_recall_snapshot
+            if snapshot is not None and snapshot[0] == observed:
+                return vault_yaml, snapshot[1]
+            wiring = self._read_recall_wiring(root, vault_yaml.config)
+            if inspect_vault_yaml(root).generation != vault_yaml.generation:
+                raise RecallConfigError("config_unreadable")
             self._fleet_recall_snapshot = (observed, wiring)
-            return wiring
+            return vault_yaml, wiring
 
     def fleet_recall_cached_wiring(self) -> RecallWiring | None:
         """Return the last validated snapshot without stat, I/O or a lock wait."""
@@ -1277,6 +1295,9 @@ class Runtime:
 
         from .search import _supports_kwarg
 
+        vault_yaml = self.vault_yaml_snapshot(root)
+        if vault_yaml.error_code:
+            raise RecallConfigError("bad_config")
         resolved_term_fallback = self.fts_term_fallback(repository)
         provider_timeout, total_timeout, source_timeouts, inflight_cap, fanout_limit, wiring = (
             self._resolved_recall_limits(repository)
@@ -1291,6 +1312,8 @@ class Runtime:
             provider_kwargs["term_fallback"] = resolved_term_fallback
         if cjk_short_admission is not None:
             provider_kwargs["cjk_short_admission"] = cjk_short_admission
+        if _supports_kwarg(self._two_stage_providers, "vault_yaml"):
+            provider_kwargs["vault_yaml"] = vault_yaml
         providers, configs = self._two_stage_providers(
             root,
             source=source,
@@ -1706,13 +1729,16 @@ class Runtime:
         provider_timeout: float,
         source_timeouts: Mapping[str, float],
         inflight_cap: int,
+        *,
+        vault_yaml: VaultYamlSnapshot | None = None,
     ) -> tuple[list[Any], dict[str, Any]]:
         from memfw.ports import RecallBudget
         from memfw.recall import ProviderConfig
 
         providers: list[Any] = []
         configs: dict[str, Any] = {}
-        for adapter in self.recall_adapters(repository, taken=taken):
+        extras: dict[str, Any] = {"vault_yaml": vault_yaml} if vault_yaml is not None else {}
+        for adapter in self.recall_adapters(repository, taken=taken, **extras):
             name = adapter.provider.name
             if name in taken or name in configs:
                 raise RecallAdapterError("duplicate_name")
@@ -1737,6 +1763,7 @@ class Runtime:
         timer: Callable[[], float] | None = None,
         cjk_short_admission: CjkShortAdmission | None = None,
         wiring: RecallWiring | None = None,
+        vault_yaml: VaultYamlSnapshot | None = None,
     ) -> RecallKernel:
         """Assemble an opt-in ``RecallKernel`` with built-in and configured adapters."""
 
@@ -1761,6 +1788,8 @@ class Runtime:
                 provider_kwargs["term_fallback"] = resolved_term_fallback
             if cjk_short_admission is not None:
                 provider_kwargs["cjk_short_admission"] = cjk_short_admission
+            if vault_yaml is not None and _supports_kwarg(self._two_stage_providers, "vault_yaml"):
+                provider_kwargs["vault_yaml"] = vault_yaml
             providers, configs = self._two_stage_providers(
                 root,
                 source=source,
@@ -1783,6 +1812,7 @@ class Runtime:
                 taken = (*taken, "fts", "hybrid")
             active_adapters, adapter_configs = self._adapter_providers(
                 repository, taken, provider_timeout, source_timeouts, inflight_cap,
+                vault_yaml=vault_yaml,
             )
             if not shadow and cjk_short_admission is not None:
                 candidate_admit_providers = frozenset(

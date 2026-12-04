@@ -48,6 +48,7 @@ def matching_memories(
     include_history: bool = False,
     as_of: str | None = None,
     scope: str = "",
+    concepts_dir: Path | None = None,
 ) -> tuple[list[tuple[str, str]], list[dict[str, Any]]]:
     """Return ``(memory_id, why)`` rows and ambiguity candidates.
 
@@ -64,9 +65,11 @@ def matching_memories(
     """
 
     root = Path(vault)
-    from memfw.core.ops_config import resolve_concepts_dir
+    if concepts_dir is None:
+        from memfw.core.ops_config import resolve_concepts_dir
 
-    directory = resolve_concepts_dir(root)
+        concepts_dir = resolve_concepts_dir(root)
+    directory = concepts_dir
     if directory.is_symlink() or not directory.is_dir():
         return [], []
     concepts, index = _projection(directory)

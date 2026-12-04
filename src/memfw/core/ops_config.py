@@ -29,6 +29,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Final
 
+from .vault_yaml import VaultYamlSnapshot, read_vault_yaml
+
 ACTOR_ENV: Final = "MEMFW_ACTOR"
 CACHE_DIR_ENV: Final = "MEMFW_CACHE_DIR"
 
@@ -44,7 +46,6 @@ _MAX_ACTOR_LEN: Final = 128
 _MAX_AUTHOR_NAME_LEN: Final = 128
 _MAX_AUTHOR_EMAIL_LEN: Final = 254
 _MAX_PIPELINE_STATUS_BYTES: Final = 65_536
-_MAX_VAULT_YAML_BYTES: Final = 262_144
 _MAX_PIPELINE_STAGES: Final = 64
 
 _STAGE_NAME_RE: Final = re.compile(r"^[a-z][a-z0-9_-]{0,63}$")
@@ -485,27 +486,13 @@ def _read_regular_bytes(path: Path, *, max_bytes: int, dir_fd: int | None = None
     return None if len(raw) > max_bytes else raw
 
 
-def resolve_concepts_dir(vault: Path) -> Path:
+def resolve_concepts_dir(vault: Path, *, snapshot: VaultYamlSnapshot | None = None) -> Path:
     """Resolve the vault's concepts directory (``runtime.ontology.concepts_dir`` or default)."""
 
     root = Path(vault)
-    default_dir = root / "concepts"
-    config_path = root / "vault.yaml"
-    raw_bytes = _read_regular_bytes(config_path, max_bytes=_MAX_VAULT_YAML_BYTES)
-    if raw_bytes is None:
-        return default_dir
-    if b"ontology" not in raw_bytes and b"concepts_dir" not in raw_bytes:
-        return default_dir
-    import yaml
-
-    try:
-        raw = yaml.safe_load(raw_bytes.decode("utf-8"))
-    except (UnicodeDecodeError, yaml.YAMLError):
-        return default_dir
-    if not isinstance(raw, Mapping):
-        return default_dir
-    configured = parse_ontology_config(raw, root=root).concepts_dir
-    return configured if configured is not None else default_dir
+    snapshot = read_vault_yaml(root) if snapshot is None else snapshot
+    configured = parse_ontology_config(snapshot.checked_config(), root=root).concepts_dir
+    return configured if configured is not None else root / "concepts"
 
 
 def parse_capture_git_config(config: Mapping[str, Any] | None) -> CaptureGitConfig:

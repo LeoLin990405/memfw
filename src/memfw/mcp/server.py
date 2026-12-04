@@ -168,8 +168,9 @@ class Gateway(
     def tools(self) -> list[dict[str, Any]]:
         """``tools/list``: the mixins' list, plus the attachment/compat tools when enabled."""
 
-        listed = TOOLS if self._vault_yaml_error_code else super().tools()
-        if not self._vault_yaml_error_code and self.attachment_tools_enabled():
+        config_error = self.runtime.vault_yaml_snapshot().error_code
+        listed = TOOLS if config_error else super().tools()
+        if not config_error and self.attachment_tools_enabled():
             listed = [*listed, *ATTACHMENT_TOOLS]
         if os.environ.get("MEMFW_KNOWLEDGE_LINKS") == "1":
             listed = [*listed, MEMORY_CITED_BY_TOOL]
@@ -197,7 +198,7 @@ class Gateway(
             )
         if os.environ.get("MEMFW_KNOWLEDGE_CARDS") == "1":
             table["card_read"] = lambda args: self.card_read(str(args.get("card_id") or ""))
-        if not self._vault_yaml_error_code:
+        if not self.runtime.vault_yaml_snapshot().error_code:
             if self.usage_enabled():
                 table["memory_used"] = lambda args: self.memory_used(
                     args.get("ids"), args.get("session_ref")
@@ -400,7 +401,7 @@ def main(argv: list[str] | None = None) -> int:
     if compat_enabled:
         if not compat_clearance_is_valid(raw_clearance):
             parser.error("MEMFW_MCP_CLEARANCE must list only public, shared, fleet, local-private")
-    elif not clearance_is_valid(raw_clearance):
+    elif not vault_yaml.error_code and not clearance_is_valid(raw_clearance):
         parser.error("MEMFW_MCP_CLEARANCE must list only public, shared, local-private")
     return serve(root_path, app=args.app, fleet_compat=compat_explicit, vault_yaml=vault_yaml)
 

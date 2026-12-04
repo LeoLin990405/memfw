@@ -48,6 +48,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
 if TYPE_CHECKING:
+    from memfw.core.vault_yaml import VaultYamlSnapshot
     from memfw.index.readonly import CjkShortAdmission
 
 from memfw.core.epistemic import OPEN_QUESTION_TYPE
@@ -883,6 +884,7 @@ class FtsProvider:
         cjk_short_clearance: frozenset[str] | None = None,
         cjk_short_admission: CjkShortAdmission | None = None,
         admit_cjk_candidates: bool = False,
+        vault_yaml: VaultYamlSnapshot | None = None,
     ) -> None:
         self.term_fallback = resolve_fts_term_fallback(explicit=term_fallback)
         self.name = name
@@ -894,6 +896,7 @@ class FtsProvider:
         self.cjk_short_clearance = cjk_short_clearance
         self.cjk_short_admission = cjk_short_admission
         self.admit_cjk_candidates = admit_cjk_candidates
+        self._vault_yaml = vault_yaml
         self.prepare = prepare
         self.observe = observe
         self.change_event_mode = _normalise_change_event_mode(
@@ -919,6 +922,7 @@ class FtsProvider:
             cjk_short_clearance=self.cjk_short_clearance,
             cjk_short_admission=self.cjk_short_admission,
             admit_cjk_candidates=self.admit_cjk_candidates,
+            vault_yaml=self._vault_yaml,
         )
         updated.projection_version = self.projection_version
         return updated
@@ -961,6 +965,9 @@ class FtsProvider:
         include_events = self.change_event_mode == "include"
         merged: list[dict[str, Any]] = []
         payloads: list[dict[str, Any]] = []
+        snapshot_args: dict[str, Any] = (
+            {"vault_yaml": self._vault_yaml} if self._vault_yaml is not None else {}
+        )
         for each in sources:
             payload = readonly.search_vault(
                 self.root,
@@ -974,6 +981,7 @@ class FtsProvider:
                 cjk_short_clearance=self.cjk_short_clearance,
                 cjk_short_admission=self.cjk_short_admission,
                 include_change_events=include_events,
+                **snapshot_args,
             )
             payloads.append(payload)
             merged.extend(

@@ -57,6 +57,7 @@ from memfw.ports.privacy import (
     admits,
     effective_level,
     legacy_default,
+    legacy_default_from_config,
     strictest,
 )
 from memfw.projection import (
@@ -89,7 +90,12 @@ from memfw.runtime.notes_gateway_loader import (
 from memfw.runtime.recall_adapters import RecallAdapterError
 from memfw.runtime.recall_wiring import RecallConfigError, RecallWiring
 from memfw.runtime.usage import env_switch
-from memfw.runtime.vault_yaml import UniqueSafeLoader, VaultYamlSnapshot, read_vault_yaml
+from memfw.runtime.vault_yaml import (
+    UniqueSafeLoader,
+    VaultYamlReadError,
+    VaultYamlSnapshot,
+    read_vault_yaml,
+)
 from memfw.searchable import CHANGE_EVENT_KIND, PROGRESS_INTENT, is_change_event
 
 FLEET_COMPAT_ENV = "MEMFW_MCP_FLEET_COMPAT"
@@ -483,10 +489,13 @@ def load_compat_legacy_path_prefixes(root: Path) -> tuple[str, ...]:
     return tuple(sorted(prefixes, key=lambda p: (-len(p), p)))
 
 
-def _read_vault_yaml_safe(root: Path) -> dict[str, Any] | None:
-    """Read the live vault configuration for request-time lookups."""
+def _read_vault_yaml_safe(
+    root: Path, snapshot: VaultYamlSnapshot | None = None,
+) -> dict[str, Any]:
+    """Read a configuration mapping, preserving the fixed read diagnostic."""
 
-    return read_vault_yaml(root).config
+    snapshot = read_vault_yaml(root) if snapshot is None else snapshot
+    return snapshot.checked_config() or {}
 
 
 def _read_mcp_config(root: Path) -> Mapping[str, Any]:
@@ -1877,14 +1886,16 @@ def _parse_markdown_explore(body: str) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 
-def _scan_concepts_safe(resolved_root: Path) -> list[dict[str, Any]]:
+def _scan_concepts_safe(
+    resolved_root: Path, snapshot: VaultYamlSnapshot | None = None,
+) -> list[dict[str, Any]]:
     """Read concept frontmatter under configured ``concepts_dir`` (default ``concepts/``)."""
 
     from memfw.core.ops_config import resolve_concepts_dir
 
     default_dir = resolved_root / "concepts"
     try:
-        concepts_dir = resolve_concepts_dir(resolved_root)
+        concepts_dir = resolve_concepts_dir(resolved_root, snapshot=snapshot)
     except ValueError:
         return []
     if concepts_dir == default_dir:
@@ -1945,8 +1956,10 @@ def _scan_concepts_safe(resolved_root: Path) -> list[dict[str, Any]]:
     return records
 
 
-def _expand_ontology_terms(resolved_root: Path, query: str) -> dict[str, Any]:
-    records = _scan_concepts_safe(resolved_root)
+def _expand_ontology_terms(
+    resolved_root: Path, query: str, snapshot: VaultYamlSnapshot | None = None,
+) -> dict[str, Any]:
+    records = _scan_concepts_safe(resolved_root, snapshot)
     if not records:
         return {"expanded": [], "matched_oids": []}
     q_lower = query.strip().lower()
@@ -2137,6 +2150,20 @@ class FleetCompatEngine:
     def _notes_gateway_state(self) -> NotesGatewayState | None:
         raw = getattr(self.gateway, "_notes_gateway_state", None)
         return raw if isinstance(raw, NotesGatewayState) else None
+
+    def _notes_state_for_snapshot(self, snapshot: VaultYamlSnapshot) -> NotesGatewayState | None:
+        state = self._notes_gateway_state
+        if state is None:  # Programmatically injected gateways keep their configuration.
+            return None
+        config = snapshot.config or {}
+        if "mcp" in config and not isinstance(config["mcp"], Mapping):
+            return NotesGatewayState(status="config_error", error_code="config_unreadable")
+        raw = snapshot.mcp.get("notes_gateway")
+        if raw is None:
+            return NotesGatewayState(status="unconfigured")
+        if raw != self.gateway._notes_gateway_config:
+            return NotesGatewayState(status="config_error", error_code="config_changed")
+        return state
 
     def _has_remote_notes_gateway(self) -> bool:
         state = self._notes_gateway_state
@@ -3168,12 +3195,13 @@ class FleetCompatEngine:
             read_pipeline_state_summary,
         )
 
+        snapshot = self._runtime.vault_yaml_snapshot()
+        cfg = _read_vault_yaml_safe(self._root, snapshot)
         repository = self._repo()
         base: dict[str, Any] = dict(
             vault_status(repository, visible=self._compat_visible_document)
         )
         candidates, oldest_age_days = self._candidates_stats_with_age(repository)
-        cfg = _read_vault_yaml_safe(repository.root) or {}
 
         issues: list[str] = []
         info: list[str] = []
@@ -3510,7 +3538,7 @@ class FleetCompatEngine:
         }
 
     def _resolve_notes_target(
-        self, args: dict[str, Any]
+        self, args: dict[str, Any], snapshot: VaultYamlSnapshot,
     ) -> tuple[str, str, dict[str, Any] | None]:
         """Validate source and routing for ``notes_search`` / ``notes_explore``."""
 
@@ -3525,13 +3553,10 @@ class FleetCompatEngine:
             return "", "", {"ok": False, "error": "unsupported notes source"}
         source = raw_source.strip().lower()
 
-        state = self._notes_gateway_state
-        if state is not None and state.error_code in _VAULT_CONFIG_READ_ERRORS:
+        if snapshot.error_code:
             return "", "", self._notes_gateway_config_error()
 
-        cfg = _read_vault_yaml_safe(self._root) or {}
-        mcp = cfg.get("mcp")
-        mcp_map = mcp if isinstance(mcp, Mapping) else {}
+        mcp_map = snapshot.mcp
         allow_local = mcp_map.get("notes_allow_local") is True
         raw_auto = mcp_map.get("notes_auto_source")
         if raw_auto is None or (isinstance(raw_auto, str) and not raw_auto.strip()):
@@ -3871,6 +3896,7 @@ class FleetCompatEngine:
         args: dict[str, Any],
         *,
         default_limit: int = 5,
+        snapshot: VaultYamlSnapshot | None = None,
     ) -> dict[str, Any]:
         raw_query = args.get("query")
         if not isinstance(raw_query, str) or "\x00" in raw_query or not raw_query.strip():
@@ -3934,16 +3960,20 @@ class FleetCompatEngine:
         tenant_arg = _check_optional_str(args.get("tenant"), "tenant") or ""
         _rerank_model = _check_optional_str(args.get("rerank_model"), "rerank_model")
 
-        target, _auto, route_err = self._resolve_notes_target(args)
+        snapshot = self._runtime.vault_yaml_snapshot() if snapshot is None else snapshot
+        target, _auto, route_err = self._resolve_notes_target(args, snapshot)
         if route_err is not None:
             return route_err
 
         if target == "qmd":
-            gw_state = self._notes_gateway_state
+            gw_state = self._notes_state_for_snapshot(snapshot)
             if gw_state is not None and gw_state.status == "config_error":
                 return self._notes_gateway_config_error()
             try:
-                qmd_raw = self._run_qmd_notes(query, limit, args)
+                qmd_raw = (
+                    None if gw_state is not None and gw_state.status == "unconfigured"
+                    else self._run_qmd_notes(query, limit, args)
+                )
             except TimeoutError:
                 return {
                     "query": query,
@@ -4286,7 +4316,10 @@ class FleetCompatEngine:
         if not isinstance(raw_query, str) or "\x00" in raw_query or not raw_query.strip():
             raise ValueError("query required")
         limit = _check_int(args.get("limit", 3), "limit", default=3, minimum=1, maximum=20)
-        search_payload = self._compat_notes_search({**args, "limit": limit}, default_limit=3)
+        snapshot = self._runtime.vault_yaml_snapshot()
+        search_payload = self._compat_notes_search(
+            {**args, "limit": limit}, default_limit=3, snapshot=snapshot,
+        )
         if search_payload.get("ok") is False:
             return search_payload
 
@@ -4512,32 +4545,26 @@ class FleetCompatEngine:
             else self._runtime.total_timeout
         )
 
-        def load_config() -> tuple[Repository, RecallWiring]:
+        def load_config() -> tuple[Repository, VaultYamlSnapshot, RecallWiring]:
             try:
                 repo = self._repo()
-            except ValueError as exc:
-                # A missing vault retains the existing error. A present config may
-                # instead be a non-regular entry that the vault opener rejected.
-                try:
-                    (self._root / "vault.yaml").lstat()
-                except (FileNotFoundError, NotADirectoryError):
-                    raise exc from None
-                except OSError:
-                    pass
-                raise RecallConfigError("config_unreadable") from None
+            except VaultYamlReadError as exc:
+                raise RecallConfigError(exc.code) from None
             except OSError:
                 raise RecallConfigError("config_unreadable") from None
-            return repo, self._runtime.fleet_recall_wiring(repo)
+            snapshot, wiring = self._runtime.fleet_recall_config(repo)
+            return repo, snapshot, wiring
 
         config_deadline = started_mono + config_timeout
         repository: Repository | None = None
+        vault_yaml: VaultYamlSnapshot | None = None
         recall_wiring: RecallWiring | None = None
         wiring_error: RecallAdapterError | None = None
         config_status, config_result = self._notes_gateway_runner.submit(
             load_config, key="recall:configuration",
         ).wait(config_deadline)
         if config_status == "ok":
-            repository, recall_wiring = config_result
+            repository, vault_yaml, recall_wiring = config_result
         elif config_status == "error":
             if not isinstance(config_result, RecallAdapterError):
                 raise config_result
@@ -4604,10 +4631,18 @@ class FleetCompatEngine:
         own_session_excluded = 0
 
         # Remote notes can overlap memory unless the request has a single worker slot.
-        gw_state = self._notes_gateway_state
+        gw_state = (
+            self._notes_state_for_snapshot(vault_yaml)
+            if vault_yaml is not None else self._notes_gateway_state
+        )
         injected_gw = self._notes_gateway
         has_gw_config_error = gw_state is not None and gw_state.status == "config_error"
-        use_remote_notes_gw = self._has_remote_notes_gateway()
+        config_read_failed = (
+            wiring_error is not None and wiring_error.code in _VAULT_CONFIG_READ_ERRORS
+        )
+        use_remote_notes_gw = (
+            gw_state.status == "ready" if gw_state is not None else self._has_remote_notes_gateway()
+        )
         notes_limit = min(20, max(limit * 2, 10))
         notes_pending: PendingGatewayCall[
             tuple[list[dict[str, Any]], set[str], int, bool]
@@ -4688,11 +4723,11 @@ class FleetCompatEngine:
         retired_matches: dict[str, str] = {}
 
         def prepare_memory_recall() -> tuple[dict[str, Any], _FleetSearchAdmission, bool, Any]:
-            assert repository is not None
-            legacy = self._runtime.legacy_privacy()
+            assert repository is not None and vault_yaml is not None
+            legacy = legacy_default_from_config(vault_yaml.config)
             if time.monotonic() >= memory_deadline:
                 raise TimeoutError
-            ontology = _expand_ontology_terms(resolved_root, query)
+            ontology = _expand_ontology_terms(resolved_root, query, vault_yaml)
             if time.monotonic() >= memory_deadline:
                 raise TimeoutError
             loaded, wiring_failed = self._load_lifecycle_strict(repository, wiring=recall_wiring)
@@ -4709,6 +4744,7 @@ class FleetCompatEngine:
                 repository, include_history=False, include_builtin=True,
                 cjk_short_admission=admission.short_cjk(resolved_root, retired_matches),
                 wiring=recall_wiring,
+                vault_yaml=vault_yaml,
             )
             return ontology, admission, wiring_failed, kernel
 
@@ -5023,7 +5059,7 @@ class FleetCompatEngine:
         )
 
         def search_conversations() -> tuple[list[dict[str, Any]], int, int] | None:
-            cfg = _read_vault_yaml_safe(resolved_root) or {}
+            cfg = _read_vault_yaml_safe(resolved_root, vault_yaml)
             if not cfg.get("conversation_store"):
                 return None
             cutoff = min(
@@ -5079,9 +5115,12 @@ class FleetCompatEngine:
             notes_pending = start_remote_notes(wait_for_slot=True)
 
         # Collect parallel remote notes gateway result (bounded by source timeout)
-        if gw_state is not None and has_gw_config_error:
+        if config_read_failed:
+            notes_scope_row = SourceScope("notes", "error", "config_error", 0, 0, 0)
+        elif gw_state is not None and has_gw_config_error:
             reason = (
-                "config_error" if gw_state.error_code in _VAULT_CONFIG_READ_ERRORS
+                "config_error"
+                if gw_state.error_code in {*_VAULT_CONFIG_READ_ERRORS, "config_changed"}
                 else "source_error:notes"
             )
             notes_scope_row = SourceScope("notes", "error", reason, 0, 0, 0)
