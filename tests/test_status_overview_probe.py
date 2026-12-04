@@ -66,6 +66,7 @@ def test_uses_public_recall_once_and_publishes_only_safe_health(vault, monkeypat
         "reasons": ["source_degraded:notes"],
         "health_reasons": ["route_fallback", "source_error"],
         "elapsed_ms": report["elapsed_ms"],
+        "by_provider": report["by_source"],
         "by_source": {
             "notes": {
                 "mode": "empty", "reasons": ["all_sources_failed", "source_error"], "elapsed_ms": 7,
@@ -169,6 +170,48 @@ def test_configured_safe_notes_source_is_called_and_failure_is_sanitized(
     assert CANARY not in json.dumps(report)
     assert capsys.readouterr() == ("", "")
     assert _snapshot(vault.root) == before
+
+
+def test_identifies_each_configured_source_without_exposing_secret_labels(vault, monkeypatch):
+    import yaml
+    from memfw_adapter_qdrant.http import QdrantClient, QdrantError
+
+    from memfw.notes.index import HashEmbeddingProvider
+    from memfw.runtime.settings import resolve_settings
+
+    key_style = "-".join(("sk", "syntheticadaptersource0123456789"))
+    names = ("audit-lexical", "audit-semantic", key_style)
+    config = vault.read_config()
+    config["runtime"] = {"recall": {
+        "adapter_mode": "on",
+        "adapters": [
+            {
+                "factory": "memfw_adapter_qdrant:factory",
+                "options": {"name": name, "url": "http://127.0.0.1:9"},
+            }
+            for name in names
+        ],
+    }}
+    vault.config_path.write_text(yaml.safe_dump(config), encoding="utf-8")
+    MemoryIndex(vault.index_path).rebuild(vault)
+    requests = []
+
+    def fail(_client, method, path, **_kwargs):
+        requests.append((method, path))
+        raise QdrantError("unavailable")
+
+    monkeypatch.setattr(QdrantClient, "call", fail)
+    monkeypatch.setattr(
+        "memfw.runtime.status_overview_probe.resolve_settings",
+        lambda **kwargs: resolve_settings(embedder=HashEmbeddingProvider(), **kwargs),
+    )
+    report = collect_retrieval(vault.root)
+    assert requests == [("GET", "/")] * len(names)
+    assert report["state"] == "degraded"
+    for name in ("audit-lexical", "audit-semantic", "other"):
+        assert f"source_degraded:{name}" in report["reasons"]
+        assert report["by_provider"][name]["mode"] == "empty"
+    assert key_style not in json.dumps(report)
 
 
 def test_unverified_adapters_are_reported_without_importing(vault, monkeypatch):

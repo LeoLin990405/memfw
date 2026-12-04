@@ -182,6 +182,16 @@ def test_status_argument_errors_are_one_line(options: list[str], code: str) -> N
     assert result.stderr == f"error: {code}\n"
 
 
+def test_invalid_overview_clock_has_one_safe_error_line() -> None:
+    result = CliRunner().invoke(
+        app, ["--now", "/synthetic/private-clock", "status", "--full"],
+        env={"NO_COLOR": None, "FORCE_COLOR": "1", "TERM": "xterm-256color"},
+    )
+    assert result.exit_code == 2
+    assert result.stdout == ""
+    assert result.stderr == "error: invalid_now\n"
+
+
 @pytest.mark.parametrize("testing", ["0", "1"])
 def test_status_deadline_is_a_process_exit(tmp_path: Path, testing: str) -> None:
     root = tmp_path / "synthetic-vault"

@@ -1785,6 +1785,7 @@ def _show_version(value: bool) -> None:
 
 @app.callback()
 def main(
+    ctx: typer.Context,
     now: Annotated[str | None, typer.Option("--now", help="Inject an ISO-8601 UTC time")] = None,
     id_seed: Annotated[
         str | None, typer.Option("--id-seed", help="Inject a deterministic id seed")
@@ -1800,7 +1801,17 @@ def main(
     ] = False,
 ) -> None:
     """Manage a Markdown memory vault."""
-    invocation.set_invocation(now=_parse_now(now), id_seed=id_seed)
+    try:
+        moment = _parse_now(now)
+    except typer.BadParameter as exc:
+        if ctx.invoked_subcommand != "status":
+            raise
+        # The status handler knows whether it is using the overview's
+        # single-line diagnostic contract or its legacy error formatting.
+        exc.ctx = ctx
+        ctx.meta["status_now_error"] = exc
+        moment = None
+    invocation.set_invocation(now=moment, id_seed=id_seed)
 
 
 def _repo(root: Path, *, allow_pending: bool = False) -> Repository:
@@ -4315,7 +4326,7 @@ class _StatusCommand(TyperCommand):
                 continue
             if token == "--watch":
                 following = args[index + 1] if index + 1 < len(args) else None
-                if following is None or following.startswith("--") or following in {"-r", "-h"}:
+                if following is None or following.startswith(("--", "-r")) or following == "-h":
                     args[index] = "--watch=30"
                 else:
                     index += 1
@@ -4334,6 +4345,7 @@ class _StatusCommand(TyperCommand):
 
 @app.command("status", cls=_StatusCommand)
 def status_command(
+    ctx: typer.Context,
     root: Annotated[Path, typer.Option("--root", "-r", help="memfw vault root")] = Path("."),
     as_json: Annotated[bool, typer.Option("--json", help="Print JSON output")] = False,
     full: Annotated[
@@ -4351,6 +4363,10 @@ def status_command(
     ] = None,
 ) -> None:
     """Report visible memory and change-event counts and log status."""
+    if (now_error := ctx.meta.get("status_now_error")) is not None:
+        if full:
+            _status_argument_error("invalid_now")
+        raise now_error
     if not full and (probe or deadline_ms is not None or runs is not None or watch is not None):
         _status_argument_error("requires_full")
     if full:
@@ -4368,8 +4384,9 @@ def status_command(
                 from .runtime.status_overview_view import render_overview
 
                 stream = typer.get_text_stream("stdout")
+                custom_root = os.path.abspath(os.path.expanduser(root)) != os.getcwd()
                 render_overview(
-                    overview, stream=stream, custom_root=root != Path("."), watch=watch is not None,
+                    overview, stream=stream, custom_root=custom_root, watch=watch is not None,
                 )
                 stream.flush()
             return code

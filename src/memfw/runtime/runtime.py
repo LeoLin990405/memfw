@@ -342,6 +342,7 @@ class Runtime:
         self._recall_adapters: tuple[LoadedAdapter, ...] | None = None
         self._recall_adapters_generation: tuple[Path, VaultYamlGeneration] | None = None
         self._recall_adapters_lock = threading.Lock()
+        self.diagnostic_provider_names: frozenset[str] = frozenset()
         #: ``runtime.recall`` ``lifecycle_source`` and ``notes`` (read once, on first use).
         self._recall_wiring: RecallWiring | None = None
         self._recall_wiring_generation: tuple[Path, VaultYamlGeneration] | None = None
@@ -1191,13 +1192,17 @@ class Runtime:
         if self.diagnostic_recall:
             from .recall_adapters import load_diagnostic_adapters
 
-            return load_diagnostic_adapters(
+            adapters = load_diagnostic_adapters(
                 entries,
                 root=root,
                 embedder=self.embedder,
                 taken=taken,
                 vault_config=adapter_vault_config(snapshot, legacy_default_from_config),
             )
+            self.diagnostic_provider_names = frozenset(
+                adapter.provider.name for adapter in adapters
+            )
+            return adapters
         loaded = (
             load_adapters(
                 entries,

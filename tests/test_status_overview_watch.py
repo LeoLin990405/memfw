@@ -30,6 +30,21 @@ def test_watch_validation_has_one_safe_error_line(value: str) -> None:
     assert result.stderr == "error: invalid_watch\n"
 
 
+def test_bare_watch_accepts_short_root_with_attached_value(tmp_path: Path) -> None:
+    root = tmp_path / "vault"
+    Repository(root).init()
+    result = CliRunner().invoke(
+        app, ["status", "--full", "--json", "--watch", f"-r{root}"],
+        env={
+            "HOME": str(tmp_path / "home"),
+            "MEMFW_TESTING": "1",
+            "MEMFW_STATUS_WATCH_FRAMES": "1",
+        },
+    )
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.stdout)["segments"]["memories"]["state"] == "ok"
+
+
 @pytest.mark.parametrize(
     ("watch_args", "seconds", "as_json"),
     [

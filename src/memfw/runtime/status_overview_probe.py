@@ -3,14 +3,16 @@
 from __future__ import annotations
 
 import math
-import re
 import sqlite3
 import time
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
 
+from ..core.status_privacy import status_location_marker, status_secret_prefix
 from ..core.status_sqlite import StatusDatabaseUnavailable
+from ..history.redact import has_secret
+from ..ports.types import check_name
 from ..retrieval.health import HEALTH_KEY, MODES, REASON_CODES, source_category
 from . import build_runtime, resolve_settings
 
@@ -29,33 +31,38 @@ _PROVIDER_FAILURES = {
     "unavailable": "source_unavailable",
 }
 _PUBLIC_SOURCES = frozenset({"fts", "hybrid", "bm25s", "pageindex", "qdrant", "qmd", "qmd-notes"})
-_HOST_NAME = re.compile(r"(?:[a-z0-9-]+\.)+[a-z0-9-]+(?::[0-9]+)?", re.IGNORECASE)
 _SOURCE_FAILURE_CODES = frozenset(_PROVIDER_FAILURES.values()) | {"source_fallback"}
 
 
-def _public_source(name: str) -> str:
+def _public_source(name: str, configured: frozenset[str]) -> str:
     if name in _PUBLIC_SOURCES:
         return name
-    if "://" in name or _HOST_NAME.fullmatch(name):
-        return "<host>"
-    if name.startswith(("/", "\\")) or re.match(r"[a-zA-Z]:[/\\]", name):
-        return "<root>"
+    location = status_location_marker(name)
+    if location is not None:
+        return location
+    if name in configured and not status_secret_prefix(name) and not has_secret(name):
+        try:
+            return check_name(name, what="provider")
+        except ValueError:
+            pass
     return source_category(name)
 
 
-def _degraded_sources(metrics: object, reasons: list[str]) -> list[str]:
+def _degraded_sources(
+    metrics: object, reasons: list[str], public_name: Callable[[str], str],
+) -> list[str]:
     names = set()
     for code in reasons:
         if isinstance(code, str):
             head, _, name = code.partition(":")
             if name and head in _SOURCE_FAILURE_CODES:
-                names.add(_public_source(name))
+                names.add(public_name(name))
     if isinstance(metrics, Mapping) and isinstance(metrics.get("providers"), list):
         for row in metrics["providers"]:
             if isinstance(row, Mapping) and isinstance(row.get("name"), str):
                 status = row.get("status")
                 if isinstance(status, str) and status in _PROVIDER_FAILURES:
-                    names.add(_public_source(row["name"]))
+                    names.add(public_name(row["name"]))
     return sorted(f"source_degraded:{name}" for name in names)
 
 
@@ -75,7 +82,9 @@ def _elapsed_ms(value: object) -> float:
         return 0.0
 
 
-def _by_source(metrics: object, reasons: list[str]) -> dict[str, Any]:
+def _by_source(
+    metrics: object, reasons: list[str], label: Callable[[str], str],
+) -> dict[str, Any]:
     groups: dict[str, dict[str, Any]] = {}
     if not isinstance(metrics, Mapping) or not isinstance(metrics.get("providers"), list):
         return groups
@@ -87,7 +96,7 @@ def _by_source(metrics: object, reasons: list[str]) -> dict[str, Any]:
         if not isinstance(name, str) or not isinstance(status, str):
             continue
         group = groups.setdefault(
-            source_category(name),
+            label(name),
             {"elapsed_ms": 0.0, "reasons": set(), "answered": False, "matched": False},
         )
         group["elapsed_ms"] = max(group["elapsed_ms"], _elapsed_ms(row.get("latency_ms")))
@@ -149,17 +158,25 @@ def collect_retrieval(root: Path) -> dict[str, Any]:
             raise ValueError("invalid health")
         reasons = _reason_heads(raw)
         metrics = payload.get("recall_metrics")
-        by_source = _by_source(metrics, raw)
-        source_reasons = _degraded_sources(metrics, raw)
+        configured = runtime.diagnostic_provider_names
+
+        def public_name(name: str) -> str:
+            return _public_source(name, configured)
+
+        by_source = _by_source(metrics, raw, source_category)
+        by_provider = _by_source(metrics, raw, public_name)
+        source_reasons = _degraded_sources(metrics, raw, public_name)
         unhealthy = bool(source_reasons) or mode in ("fallback", "degraded") or any(
             reason in _UNHEALTHY_EMPTY or _REASON_CLASSES[reason] in ("yes", "fallback")
             for reason in reasons
         )
     except (StatusDatabaseUnavailable, OSError, sqlite3.Error):
         mode, reasons, by_source, unhealthy = "empty", ["source_unavailable"], {}, True
+        by_provider = {}
         source_reasons = []
     except Exception:  # A diagnostic never publishes backend or config errors.
         mode, reasons, by_source, unhealthy = "empty", ["probe_failed"], {}, True
+        by_provider = {}
         source_reasons = []
     return {
         "state": "degraded" if unhealthy else "ok",
@@ -168,4 +185,5 @@ def collect_retrieval(root: Path) -> dict[str, Any]:
         "health_reasons": reasons,
         "elapsed_ms": _elapsed_ms((time.monotonic() - started) * 1000),
         "by_source": by_source,
+        "by_provider": by_provider,
     }

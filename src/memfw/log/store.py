@@ -1097,6 +1097,9 @@ def _event_summary(event: Event) -> dict[str, Any]:
             if key in _SUMMARY_DETAIL_KEYS
             and isinstance(value, (str, int, float, bool, list, dict, type(None)))
         }
+        lifecycle = event.details.get("lifecycle")
+        if isinstance(lifecycle, str):
+            details["lifecycle"] = "retired" if lifecycle == "retired" else ""
     return {
         "event_id": event.event_id,
         "kind": event.kind.value,

@@ -143,3 +143,14 @@ def test_empty_vault_unprobed_view_uses_placeholder(tmp_path: Path) -> None:
     assert "（未探测，加 --probe）" in result.stdout
     assert "（无数据）" in result.stdout
     assert "（未知）" in result.stdout
+
+
+def test_view_treats_an_absolute_working_directory_as_the_default_root(
+    tmp_path: Path, frame: dict[str, Any], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    frame["segments"]["candidates"] = _section(pending_count=1, oldest_age_days=10)
+    monkeypatch.setattr(status_overview, "collect_overview", lambda *_a, **_kw: (frame, 0))
+    result = CliRunner().invoke(app, ["status", "--full", "--root", str(tmp_path)])
+    assert result.exit_code == 0
+    assert result.stdout.splitlines()[-1] == "候选 1 条待审，最旧 10 天 → memfw candidates-review"

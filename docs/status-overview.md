@@ -22,7 +22,7 @@ and output.
 overview options `--probe`, `--deadline-ms`, `--runs` and `--watch` require
 `--full`. A status argument error emits one stderr line, `error: <code>`,
 with exit code 2. The codes are `requires_full`, `invalid_deadline_ms`,
-`invalid_runs`, `invalid_watch` and `invalid_status_arguments`.
+`invalid_runs`, `invalid_watch`, `invalid_now` and `invalid_status_arguments`.
 
 ## Output fields
 
@@ -39,7 +39,7 @@ details under `data`. The `deadline` segment omits `data`.
 | `tiers` | Hot and cold counts, body bytes and physical disk bytes. |
 | `catalog` | Schema, generation, counts and safe projection metadata for `catalog.sqlite3` under the vault root. The core wheel includes the shared read-only catalog reader. |
 | `candidates` | Pending total and oldest pending age in whole days. |
-| `retrieval` | Probe mode, reasons and elapsed milliseconds, with a breakdown by source category when available. Defaults to `not_probed`. |
+| `retrieval` | Probe mode, reasons and elapsed milliseconds. `by_provider` keeps each safely identified adapter separate. `by_source` groups by source category. Defaults to `not_probed`. |
 | `cost` | `utc_day` and `last_7_days` usage from run-report `backend_usage`. `tokens` is the sum of recorded `tokens_in` and `tokens_out`. An unrecorded metric is `null`. |
 
 ### Overview fields
@@ -58,10 +58,15 @@ The collector takes one UTC timestamp for the frame. The global
 | `candidates.data.pending_count` | Count from the default `candidates-review` list. |
 | `candidates.data.oldest_age_days` | Whole days since the oldest reviewable candidate's `created_at`. A timezone-less value is UTC. An unavailable age is `null`. |
 
+New log summaries retain the lifecycle state needed to count retirements.
+An older compacted record can contribute a retirement only if it still
+contains that lifecycle evidence.
+
 Backend run outcomes use the selected global run window. The success rate
 is `done / (done + issues)`, or zero when there are no outcomes. Queue
-counts include the full state database. A job with a recorded run uses
-that backend. Unattributed jobs are displayed under the latest reported
+counts include the full state database. A job uses the backend of its
+recorded attempt, including active attempts. An attempt deferred for budget
+keeps the previous association. Unattributed jobs are displayed under the latest reported
 backend, or only under the aggregate job counts if there are no backend
 reports. The overview keeps the backend's logical ID. Absolute paths and
 hosts in that field become `<root>` and `<host>`. Invalid or secret-shaped
@@ -90,9 +95,10 @@ journal prevents a stable read without filesystem writes, that reader reports
 `unreadable`. The notes segment reports `error` with `corrupt` when it cannot
 open or validate its index, including an index whose vector extension is
 unavailable. The collector opens stable snapshots without checkpointing.
-A custom summary backend is checked against the
-identity recorded by recent runs. A factory alias alone cannot establish that
-the currently configured backend produced those summaries.
+A custom summary backend is checked against recent run and summary identity.
+New worker reports record their factory alias in the local database.
+Older reports can establish the logical model name. A factory alias requires
+a report that identifies its producer.
 
 ## States, reasons and exit codes
 
@@ -132,7 +138,7 @@ Worker reason and error buckets recognize the output issue codes
 `backend_deadline`, `backend_not_in_use`, `backend_refused`,
 `backend_unavailable`, `worker_starved` and `other`.
 
-Retrieval `data.health_reasons` and `data.by_source` use these fixed heads from
+Retrieval `data.health_reasons`, `data.by_provider` and `data.by_source` use these fixed heads from
 [retrieval-health/1](retrieval-health-codes.json):
 
 | Category | Reason heads |

@@ -320,6 +320,7 @@ def worker(
         runner = open_worker(
             root,
             backend=model,
+            backend_spec=backend,
             store=store,
             state=state,
             ingest=ingest,

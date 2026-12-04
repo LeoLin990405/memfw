@@ -39,11 +39,9 @@ from __future__ import annotations
 
 import fcntl
 import hashlib
-import ipaddress
 import json
 import os
 import re
-import socket
 import sqlite3
 import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
@@ -54,6 +52,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import quote
 
+from ..core.status_privacy import status_location_marker, status_secret_prefix
 from ..history.injected import has_content, strip_structural
 from ..history.redact import has_secret
 from ..ports.claims import ClaimEvidence, ClaimStager, ClaimVerifier, StagedClaim
@@ -271,8 +270,6 @@ def _overview_last_run(row: sqlite3.Row | None) -> dict[str, Any] | None:
 
 
 _BACKEND_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}")
-_BACKEND_HOST = re.compile(r"(?:[a-z0-9-]+\.)+[a-z]{2,63}", re.IGNORECASE)
-_BACKEND_SECRET = re.compile(r"(?:^|[:/])(?:sk-|gh[pousr]_|akia)", re.IGNORECASE)
 _REPORT_BACKEND = (
     "CASE WHEN json_valid(report) THEN CASE WHEN json_type(report, '$.backend') = 'text'"
     " THEN json_extract(report, '$.backend') END END"
@@ -283,24 +280,10 @@ _OVERVIEW_RUN_ORDER = "julianday(started_at) DESC, started_at DESC, run_id DESC"
 def _overview_backend_id(value: object) -> str | None:
     if not isinstance(value, str) or not value:
         return None
-    if value.startswith(("/", "\\")) or re.search(r"[a-zA-Z]:[/\\]|(?:^|:)/", value):
-        if "://" not in value:
-            return "<root>"
-    try:
-        ipaddress.ip_address(value)
-    except ValueError:
-        pass
-    else:
-        return "<host>"
-    labels = re.split(r"[:/]", value)
-    hostname = socket.gethostname().casefold()
-    if "://" in value or any(
-        label.casefold() in {"localhost", hostname, hostname.partition(".")[0]}
-        or _BACKEND_HOST.fullmatch(label)
-        for label in labels
-    ):
-        return "<host>"
-    if not _BACKEND_ID.fullmatch(value) or _BACKEND_SECRET.search(value) or has_secret(value):
+    location = status_location_marker(value)
+    if location is not None:
+        return location
+    if not _BACKEND_ID.fullmatch(value) or status_secret_prefix(value) or has_secret(value):
         return "other"
     return value
 
@@ -793,11 +776,18 @@ def _overview_backend_active(
     else:
         if not recent or recent[0]["status"] != "ok":
             return False
-        recorded = _status_run_report(recent[0]["report"], strict=True).get("backend")
-        # A stored backend name cannot establish which factory spec produced it.
-        if recorded != expected:
+        report = _status_run_report(recent[0]["report"], strict=True)
+        recorded = report.get("backend")
+        if not isinstance(recorded, str) or not recorded:
             return False
-        model = expected
+        factory = report.get("backend_spec")
+        if factory is not None and factory != spec:
+            return False
+        # Older reports can establish the logical model name. A factory
+        # alias needs a stored association to the actual run.
+        if expected != recorded and not (expected == spec and factory == spec):
+            return False
+        model = recorded
     row = connection.execute(
         "SELECT 1 FROM summaries WHERE model = ? AND created_at >= ? LIMIT 1",
         (model, cutoff),
@@ -975,6 +965,7 @@ class ConversationWorker:
         state: WorkState,
         *,
         backend: ModelBackend,
+        backend_spec: str | None = None,
         policy: SharePolicy,
         budgets: Budgets | None = None,
         ingestor: Ingestor | None = None,
@@ -1000,6 +991,7 @@ class ConversationWorker:
         self.source = source
         self.state = state
         self.backend = backend
+        self.backend_spec = backend_spec
         self.prompt_version = prompt_version_of(backend)
         # memory_claims stays conv-v1 (U4 corroboration reads its claims): a backend
         # that does not take the task, or speaks another version, hands it to the
@@ -1082,8 +1074,9 @@ class ConversationWorker:
                 return self._degraded(report, stamp, refused)
             with self.state.open() as connection:
                 connection.execute(
-                    "INSERT INTO runs (run_id, started_at, status) VALUES (?, ?, 'running')",
-                    (report.run_id, stamp),
+                    "INSERT INTO runs (run_id, started_at, status, report)"
+                    " VALUES (?, ?, 'running', ?)",
+                    (report.run_id, stamp, json.dumps({"backend": report.backend})),
                 )
                 # A run that died mid-job left it running: retry it, unless it keeps dying.
                 connection.execute(
@@ -1106,13 +1099,16 @@ class ConversationWorker:
                 self._execute(report, started)
             else:
                 report.stopped = "store_unavailable"
+            payload = report.as_dict()
+            if self.backend_spec and self.backend_spec != "extractive":
+                payload["backend_spec"] = self.backend_spec
             with self.state.open() as connection:
                 connection.execute(
                     "UPDATE runs SET finished_at = ?, status = ?, report = ? WHERE run_id = ?",
                     (
                         self.now().isoformat(),
                         report.status,
-                        json.dumps(report.as_dict(), sort_keys=True),
+                        json.dumps(payload, sort_keys=True),
                         report.run_id,
                     ),
                 )
@@ -1820,9 +1816,10 @@ class ConversationWorker:
         kind = str(job["kind"])
         with self.state.open() as connection:
             connection.execute(
-                "UPDATE jobs SET status = 'running', attempts = attempts + 1, updated_at = ?"
+                "UPDATE jobs SET status = 'running', attempts = attempts + 1, updated_at = ?,"
+                " tried_run = ?"
                 " WHERE job_id = ?",
-                (self.now().isoformat(), job["job_id"]),
+                (self.now().isoformat(), report.run_id, job["job_id"]),
             )
         try:
             if kind == "chunk_summary":
@@ -1840,9 +1837,11 @@ class ConversationWorker:
         status, code = result
         with self.state.open() as connection:
             if status == "budget":
+                # Budget deferral leaves the job eligible for another attempt.
                 connection.execute(
-                    "UPDATE jobs SET status = 'pending', attempts = attempts - 1 WHERE job_id = ?",
-                    (job["job_id"],),
+                    "UPDATE jobs SET status = 'pending', attempts = attempts - 1, tried_run = ?"
+                    " WHERE job_id = ?",
+                    (job["tried_run"], job["job_id"]),
                 )
                 return code if code in BACKEND_STOPS else "budget"
             if status == "too_large":
@@ -1852,9 +1851,6 @@ class ConversationWorker:
                 attempts = int(job["attempts"]) + 1
                 status = "failed" if attempts >= MAX_ATTEMPTS else "pending"
                 report.bump(report.errors, code)
-                connection.execute(
-                    "UPDATE jobs SET tried_run = ? WHERE job_id = ?", (report.run_id, job["job_id"])
-                )
             self._finish(connection, job, status, code)
         report.bump(report.jobs, f"{kind}:{status}")
         if kind == "session_summary" and status == "done":

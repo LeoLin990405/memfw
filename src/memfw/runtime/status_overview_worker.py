@@ -48,8 +48,9 @@ def collect_conversations(
         return {"state": "error", "reasons": ["corrupt"]}
 
     if result["state"] == "absent":
-        result["reasons"] = []
-        return result
+        if expected is not None:
+            return {**result, "state": "degraded", "reasons": ["backend_not_in_use"]}
+        return {**result, "reasons": []}
 
     if result.pop("backend_not_in_use"):
         return {**result, "state": "degraded", "reasons": ["backend_not_in_use"]}

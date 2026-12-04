@@ -5,15 +5,18 @@ from __future__ import annotations
 import json
 import os
 import sqlite3
+import sys
 from contextlib import closing
 from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
+from types import ModuleType
 from typing import Any
 
 import pytest
 from typer.testing import CliRunner
 
 from memfw.cli import app
+from memfw.conversations.backends import ExtractiveBackend
 from memfw.conversations.worker import WorkState
 from memfw.core.models import Event, EventKind
 from memfw.core.repository import Repository
@@ -70,6 +73,18 @@ def test_memory_event_window_and_unresolved_conflicts(
     data = _overview(repository)["memories"]["data"]
     assert data["changed_7d"] == {"added": 4, "updated": 6, "retired": 2}
     assert data["conflicts_open"] == 1
+
+
+def test_retirement_count_survives_log_compaction(repository: Repository) -> None:
+    document = repository.add("Example", "Synthetic memory.")
+    repository._append_event(
+        EventKind.UPDATE, document.id, actor="human", details={"lifecycle": "retired"},
+    )
+    repository.add("Other", "Keeps the retirement outside the live log tail.")
+    before = _overview(repository)["memories"]["data"]["changed_7d"]
+    assert before == {"added": 2, "updated": 1, "retired": 1}
+    repository.compact_log(keep_recent=1)
+    assert _overview(repository)["memories"]["data"]["changed_7d"] == before
 
 
 def test_notes_index_fields_use_vault_database_and_count_unembedded_sections(
@@ -180,7 +195,12 @@ def test_cost_backend_totals_are_utc_and_ids_are_redacted(repository: Repository
     utc_midnight = NOW.replace(hour=0)
     first = {"tokens_in": 0, "tokens_out": 23, "cost_usd": 0.1}
     second = {"tokens_in": 100, "tokens_out": 4, "cost_usd": 0.2}
-    host = "synthetic-private-id.example.test"
+    hosts = (
+        "synthetic-private-id.example.test",
+        "synthetic-trailing-dot.example.test.",
+        "192.0.2.33:9443",
+        "[2001:db8::33]:9443",
+    )
     path = "/synthetic/private/status-backend"
     key = "ghp_" + "A7" * 18
     with work.open() as connection:
@@ -190,7 +210,11 @@ def test_cost_backend_totals_are_utc_and_ids_are_redacted(repository: Repository
              backend="deepseek:deepseek-flash", backend_usage=second)
         _run(connection, "r3", NOW - timedelta(days=7, seconds=1),
              backend="not-in-window", backend_usage=second)
-        _run(connection, "r4", NOW - timedelta(hours=1), backend=host, backend_usage=second)
+        for index, host in enumerate(hosts):
+            _run(
+                connection, f"host-{index}", NOW - timedelta(hours=1), backend=host,
+                backend_usage=second,
+            )
         _run(connection, "r5", NOW - timedelta(hours=1), backend=path, backend_usage=second)
         _run(connection, "r6", NOW - timedelta(hours=1), backend=key, backend_usage=second)
         _run(connection, "r7", NOW - timedelta(hours=1), backend="legacy", tokens=7, cost_usd=1)
@@ -202,5 +226,71 @@ def test_cost_backend_totals_are_utc_and_ids_are_redacted(repository: Repository
         "last_7d": {"tokens_in": 100, "tokens_out": 27, "cost_usd": 0.3},
     }
     assert set(data["by_backend"]) == {"deepseek:deepseek-flash", "<root>", "<host>", "other"}
-    for secret in (host, path, key):
+    for secret in (*hosts, path, key):
         assert secret not in json.dumps(segments)
+
+
+def test_expected_backend_without_state_database_is_degraded(repository: Repository) -> None:
+    repository.config_path.write_text(
+        repository.config_path.read_text(encoding="utf-8")
+        + '\nconversations:\n  expect_backend: "deepseek:deepseek-flash"\n',
+        encoding="utf-8",
+    )
+    runner = CliRunner()
+    root_args = ["--root", str(repository.root)]
+    old = runner.invoke(app, ["conversations", "status", *root_args])
+    assert old.exit_code == 1
+    assert json.loads(old.stdout)["degraded"] == "backend_not_in_use"
+    result = runner.invoke(app, ["status", *root_args, "--full", "--json"])
+    assert result.exit_code == 1
+    assert result.stderr == ""
+    payload = json.loads(result.stdout)
+    assert payload["segments"]["conversations"]["reasons"] == ["backend_not_in_use"]
+    assert payload["overall"] == {
+        "state": "degraded", "reasons": ["conversations:backend_not_in_use"],
+    }
+
+
+def test_worker_records_factory_for_read_only_expect_backend(
+    repository: Repository, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    work = _work(repository)
+    backend = ModuleType("status_test_backend")
+
+    class TestBackend(ExtractiveBackend):
+        name = "synthetic-model"
+
+    backend.factory = TestBackend
+    monkeypatch.setitem(sys.modules, backend.__name__, backend)
+    spec = "status_test_backend:factory"
+    repository.config_path.write_text(
+        repository.config_path.read_text(encoding="utf-8")
+        + f"\nconversations:\n  backend: {spec}\n  expect_backend: {spec}\n",
+        encoding="utf-8",
+    )
+    runner = CliRunner()
+    root_args = ["--root", str(repository.root)]
+    result = runner.invoke(app, [
+        "conversations", "worker", *root_args, "--no-ingest",
+        "--store", str(repository.root.parent / "unused-store.sqlite"),
+    ])
+    assert result.exit_code == 0, result.output
+    assert "backend_spec" not in json.loads(result.stdout)
+    with work.open() as connection:
+        report = json.loads(connection.execute("SELECT report FROM runs").fetchone()[0])
+        assert report["backend_spec"] == spec
+        connection.execute(
+            "INSERT INTO summaries (app, session_id, chunk_start, chunk_end, prompt_version,"
+            " model, summary, created_at)"
+            " VALUES ('sample', 'session', 0, 0, 'conv-v1', 'synthetic-model', '', ?)",
+            (datetime.now(UTC).isoformat(),),
+        )
+
+    def forbidden() -> None:
+        pytest.fail("overview constructed a backend factory")
+
+    backend.factory = forbidden
+    result = runner.invoke(app, ["status", *root_args, "--full", "--json"])
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.stdout)["segments"]["conversations"]["reasons"] == []
+    assert spec not in result.stdout

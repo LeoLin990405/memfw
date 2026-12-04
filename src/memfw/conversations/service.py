@@ -92,6 +92,7 @@ def open_worker(
     root: Path | None,
     *,
     backend: ModelBackend | None = None,
+    backend_spec: str | None = None,
     store: Path | None = None,
     state: Path | None = None,
     ingest: bool = True,
@@ -119,10 +120,14 @@ def open_worker(
     # The store's own ``conversation_optout`` applies inside its ingest (and the
     # share policy reads the same list), so nothing is skipped here.
     ingestor = store_ingestor(config, db, settled_minutes=settled_minutes) if ingest else None
+    if backend is None:
+        backend = configured_backend(config)
+        backend_spec = (config.get("conversations") or {}).get("backend")
     return ConversationWorker(
         SqliteStoreSource(db),
         work,
-        backend=configured_backend(config) if backend is None else backend,
+        backend=backend,
+        backend_spec=backend_spec,
         policy=policy,
         budgets=Budgets.from_config(config, **budgets),
         ingestor=ingestor,
