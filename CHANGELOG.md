@@ -15,6 +15,15 @@ projections out of the vault; see the 0.4.0
 [Compatibility / upgrade notes](#compatibility--upgrade-notes) and, for
 `0.1.x` → `0.2.0`, [Compatibility and upgrade](#compatibility-and-upgrade).
 
+## [Unreleased]
+
+### Added
+
+- `memfw status --full` reports memory, worker, notes, tiers, catalog, candidates,
+  retrieval and recorded usage in one read-only overview. `--probe` opts in to
+  a single synthetic recall. See the [status overview guide](docs/status-overview.md)
+  for the JSON fields, reason codes, deadline and exit codes.
+
 ## [0.8.1] — 2026-12-03
 
 ### Fixed
