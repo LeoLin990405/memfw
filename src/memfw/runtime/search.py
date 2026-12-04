@@ -687,6 +687,7 @@ def _alias_candidates(
     as_of: str | None,
     scope: str = "",
     client_message: ClientMessage,
+    candidate_admit: Callable[[str], bool] | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], str | None]:
     """Alias rows for modes that do not go through ``search_vault``.
 
@@ -721,6 +722,8 @@ def _alias_candidates(
         return [], [], client_message(str(exc), repository.root)
     rows: list[dict[str, Any]] = []
     for memory_id, why in hits:
+        if candidate_admit is not None and not candidate_admit(memory_id):
+            continue
         path = repository.root / "memories" / f"{memory_id}.md"
         meta = readonly.read_metadata(path)
         if not meta:
@@ -1177,6 +1180,7 @@ def _single_mode_channel(
             ][:page]
         return result, rows, list(result.get("ambiguity") or []), None, event_rows
 
+    candidate_admit = readonly.cjk_id_admission(query, cjk_short_admission)
     if mode == "multihop":
         runtime.ensure_index(repository)
         parsed_as_of = None
@@ -1185,6 +1189,8 @@ def _single_mode_channel(
             if parsed_as_of.tzinfo is None or parsed_as_of.utcoffset() is None:
                 raise ValueError("as_of must include a timezone")
         extra_mh: dict[str, Any] = {}
+        if candidate_admit is not None:
+            extra_mh["candidate_admit"] = candidate_admit
         if target_scope == "events":
             if _supports_kwarg(search_multihop, "only_change_events"):
                 extra_mh["only_change_events"] = True
@@ -1214,6 +1220,8 @@ def _single_mode_channel(
     else:
         retriever = _retriever(runtime, repository)
         extra_hr: dict[str, Any] = {}
+        if candidate_admit is not None:
+            extra_hr["cjk_admit"] = candidate_admit
         if target_scope == "events":
             if _supports_kwarg(retriever.search, "only_change_events"):
                 extra_hr["only_change_events"] = True
@@ -1261,6 +1269,7 @@ def _single_mode_channel(
             as_of=as_of,
             scope=ontology_scope,
             client_message=client_message,
+            candidate_admit=candidate_admit,
         )
         if alias_rows:
             alias_rows = _cleared_rows(runtime, repository, alias_rows)

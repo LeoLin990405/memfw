@@ -14,6 +14,8 @@ import time
 from collections.abc import Callable, Mapping
 from contextlib import closing
 from datetime import UTC, datetime
+from functools import cache
+from itertools import islice
 from pathlib import Path
 from typing import Any
 
@@ -69,12 +71,16 @@ def _search_notes_retriever(
     *,
     limit: int,
     change_event_mode: str,
+    path_admit: Callable[[str], bool] | None = None,
 ) -> Any:
-    """Call ``retriever.search`` forwarding ``change_event_mode`` when supported."""
+    """Pass scoped admission only for a caller that provided it."""
 
+    kwargs: dict[str, Any] = {}
     if _supports_kwarg(retriever.search, "change_event_mode"):
-        return retriever.search(query, limit=limit, change_event_mode=change_event_mode)
-    return retriever.search(query, limit=limit)
+        kwargs["change_event_mode"] = change_event_mode
+    if path_admit is not None:
+        kwargs["path_admit"] = path_admit
+    return retriever.search(query, limit=limit, **kwargs)
 
 
 class MemoryHybridRetriever:
@@ -461,11 +467,18 @@ class MemoryHybridRetriever:
             return True
         return not event
 
-    def _notes_count(self) -> int:
+    def _notes_count(
+        self, path_admit: Callable[[str], bool] | None = None, *,
+        change_event_mode: str = "include",
+    ) -> int:
         path = self.notes_index.db_path
         if not path.is_file():
             return 0
         try:
+            if path_admit is not None:
+                return self.notes_index.count_admitted_notes(
+                    path_admit, change_event_mode=change_event_mode,
+                )
             with closing(sqlite3.connect(path)) as connection:
                 row = connection.execute("SELECT COUNT(*) FROM notes").fetchone()
             return int(row[0] or 0) if row is not None else 0
@@ -482,9 +495,16 @@ class MemoryHybridRetriever:
         except OSError:
             return 0
 
-    def _fetch_limit(self, limit: int, *, use_repo_count: bool = False) -> int:
+    def _fetch_limit(
+        self, limit: int, *, use_repo_count: bool = False,
+        path_admit: Callable[[str], bool] | None = None,
+        change_event_mode: str = "include",
+    ) -> int:
         target = max(1, limit)
-        total = self._memories_count() if use_repo_count else self._notes_count()
+        total = (
+            self._memories_count() if use_repo_count
+            else self._notes_count(path_admit, change_event_mode=change_event_mode)
+        )
         return min(max(target * 4, self.candidates, min(total, 4096)), 4096)
 
     def _fts_search(
@@ -498,6 +518,7 @@ class MemoryHybridRetriever:
         tenant: str = "",
         include_change_events: bool = False,
         only_change_events: bool = False,
+        path_admit: Callable[[str], bool] | None = None,
     ) -> tuple[list[dict[str, Any]], list[str]]:
         errors: list[str] = []
         notes_result = None
@@ -507,7 +528,9 @@ class MemoryHybridRetriever:
         )
         try:
             self._ensure_index()
-            fetch_limit = self._fetch_limit(target_limit)
+            fetch_limit = self._fetch_limit(
+                target_limit, path_admit=path_admit, change_event_mode=change_event_mode,
+            )
             retriever = NotesRetriever(
                 self.notes_index,
                 config=RetrievalConfig(
@@ -522,6 +545,7 @@ class MemoryHybridRetriever:
                 query,
                 limit=fetch_limit,
                 change_event_mode=change_event_mode,
+                path_admit=path_admit,
             )
         except Exception as exc:  # noqa: BLE001
             errors.append(f"fts index unavailable: {exc}")
@@ -574,6 +598,9 @@ class MemoryHybridRetriever:
                     break
             return results, errors
 
+        if path_admit is not None:
+            # The legacy retriever cannot apply this scope before scoring.
+            return [], errors
         legacy_limit = max(0, limit)
         kept_count = 0
 
@@ -658,7 +685,10 @@ class MemoryHybridRetriever:
         tenant: str | None = None,
         include_change_events: bool = False,
         only_change_events: bool = False,
+        cjk_admit: Callable[[str], bool] | None = None,
     ) -> dict[str, Any]:
+        """Search memory projections, optionally scoping short CJK ranking by memory ID."""
+
         if not query.strip():
             raise ValueError("query required")
         self.repository.init()
@@ -694,12 +724,38 @@ class MemoryHybridRetriever:
         change_event_mode = (
             "only" if only_change_events else ("include" if include_change_events else "exclude")
         )
+        @cache
+        def scoped_admit(memory_id: str) -> bool:
+            if cjk_admit is None or not cjk_admit(memory_id):
+                return False
+            try:
+                document = self.repository.get(memory_id)
+            except Exception:  # noqa: BLE001 - unreadable live memory cannot influence rank
+                return False
+            return (
+                document.tenant == tenant_value
+                and self._source_allowed(document.source, source)
+                and self._visible(document, include_history=include_history, as_of=as_of_dt)
+                and self._matches_event_scope(
+                    document, include_change_events=include_change_events,
+                    only_change_events=only_change_events,
+                )
+                and self._admitted(document)
+            )
+
+        def admit_path(path: str) -> bool:
+            memory_id = Path(path).stem
+            return path == f"{memory_id}.md" and scoped_admit(memory_id)
+
+        path_admit = admit_path if cjk_admit is not None else None
         # Under the gate no query is embedded either (it may be private):
         # hybrid and vector answer from FTS, degraded, with a fixed code.
         if mode != "fts" and self.embedder is not None and not self.embedding_gated:
             try:
                 self._ensure_index()
-                fetch_limit = self._fetch_limit(target_limit)
+                fetch_limit = self._fetch_limit(
+                    target_limit, path_admit=path_admit, change_event_mode=change_event_mode,
+                )
                 retriever = NotesRetriever(
                     self.notes_index,
                     config=RetrievalConfig(
@@ -714,6 +770,7 @@ class MemoryHybridRetriever:
                     query,
                     limit=fetch_limit,
                     change_event_mode=change_event_mode,
+                    path_admit=path_admit,
                 )
                 self.last_access_operation = "hybrid_retrieve"
                 for hit in notes_result.hits:
@@ -785,6 +842,7 @@ class MemoryHybridRetriever:
                 tenant=tenant_value,
                 include_change_events=include_change_events,
                 only_change_events=only_change_events,
+                path_admit=path_admit,
             )
             errors.extend(fts_errors)
             mode_used = "fts"
@@ -797,7 +855,13 @@ class MemoryHybridRetriever:
         if self.entity_enabled:
             if not self.entity_index.path.exists():
                 self.entity_index.rebuild(self.repository)
-            entity_ids = self.entity_index.search(query, limit=self.candidates)
+            if cjk_admit is None:
+                entity_ids = self.entity_index.search(query, limit=self.candidates)
+            else:
+                # The SQL LIMIT must count admitted results, so take it after filtering.
+                matches = self.entity_index.search(query, limit=-1)
+                entity_ids = list(islice((item for item in matches if scoped_admit(item)),
+                                         self.candidates))
             if entity_ids:
                 scores: dict[str, float] = {
                     item["id"]: 1.0 / (self.rrf_k + position)

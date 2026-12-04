@@ -1271,21 +1271,6 @@ def _meta_privacy_admitted(
     return bool(admits(clearance, eff_privacy)), eff_privacy
 
 
-def _cjk_short_meta_admission(
-    lifecycle: Lifecycle | None, clearance: frozenset[str], legacy_privacy: str
-) -> readonly.CjkShortAdmission | None:
-    if lifecycle is None or (lifecycle.meta is None and not lifecycle.unreadable):
-        return None
-
-    def keep(memory_id: str, payload: Mapping[str, Any]) -> bool:
-        item, join_failed = _meta_item_for(memory_id, payload["tags"], lifecycle)
-        return not join_failed and _meta_privacy_admitted(
-            payload["privacy"], item, clearance, legacy_privacy
-        )[0]
-
-    return keep
-
-
 def _strongest_lifecycle_value(lifecycles: Sequence[str]) -> str | None:
     if not lifecycles:
         return None
@@ -1536,6 +1521,160 @@ def _is_stale_for_fresh_only(
         if vbad or (vdt is not None and vdt <= now):
             return True
     return False
+
+
+@dataclass(frozen=True, slots=True)
+class _ShortCjkAdmission:
+    predicate: readonly.CjkShortAdmission
+    visibility_key: tuple[object, ...]
+
+    def __call__(
+        self, memory_id: str, matches: bool, key: readonly.CjkShortDocumentKey | None,
+    ) -> bool:
+        return self.predicate(memory_id, matches, key)
+
+
+@dataclass(frozen=True, slots=True)
+class _FleetSearchAdmission:
+    tenant: str
+    allowed_sources: Sequence[str]
+    clearance: frozenset[str]
+    legacy_privacy: str
+    lifecycle: Lifecycle | None
+    now: datetime
+    source: str = ""
+    as_of: datetime | None = None
+    since: datetime | None = None
+    include_history: bool = False
+    include_retired: bool = False
+    strict_policy: FilterPolicy | None = None
+    status: str = ""
+    fresh_only: bool = False
+
+    def evaluate(
+        self, live: _LiveMemory
+    ) -> tuple[str | None, dict[str, Any], str | None]:
+        fm = live.frontmatter
+        raw_tenant = fm.get("tenant")
+        if not isinstance(raw_tenant, (str, type(None))) or str(raw_tenant or "") != self.tenant:
+            return "tenant", {}, None
+        live_source = str(fm.get("source") or "") if "source" in fm else "manual"
+        if (self.source and live_source != self.source) or (
+            self.allowed_sources and live_source not in self.allowed_sources
+        ):
+            return "other", {}, None
+        if not admits(self.clearance, live.privacy_level):
+            return "privacy", {}, None
+
+        raw_tags = fm.get("tags") or []
+        tags_list = [str(tag) for tag in raw_tags] if isinstance(raw_tags, list) else []
+        meta_item, join_failed = _meta_item_for(live.memory_id, tags_list, self.lifecycle)
+        allowed, eff_privacy = _meta_privacy_admitted(
+            live.privacy_level, meta_item, self.clearance, self.legacy_privacy
+        )
+        if not allowed:
+            return "privacy", {}, None
+        if join_failed:
+            return "other", {}, None
+
+        eff_lc, sup_by, retired = _evaluate_doc_lifecycle(
+            fm, meta_item, now=self.now, as_of=self.as_of,
+            include_history=self.include_history, raw_valid_until=live.raw_valid_until,
+        )
+        if self.strict_policy is not None:
+            meta = _build_strict_memory_meta(
+                live, tags_list=tags_list, meta_item=meta_item, join_failed=join_failed,
+                eff_lc=eff_lc, sup_by=sup_by,
+            )
+            verdict = evaluate(meta, self.strict_policy, now=self.now)
+            if not verdict.kept:
+                return str(verdict.reason or "other"), {}, None
+        elif retired and not self.include_retired:
+            return "compat_retired", {}, None
+
+        if self.since is not None:
+            doc_ts = _recall_document_timestamp(fm)
+            if doc_ts is not None and doc_ts < self.since:
+                return "since", {}, None
+
+        okf = _okf_block(fm, meta_item, effective_lifecycle=eff_lc, privacy_level=eff_privacy)
+        if self.status and str(okf.get("status") or "") != self.status:
+            return "status_filter", {}, None
+        if self.fresh_only and _is_stale_for_fresh_only(
+            fm, meta_item, okf, now=self.now, raw_valid_until=live.raw_valid_until
+        ):
+            return "fresh_only", {}, None
+        return None, okf, sup_by
+
+    def short_cjk(
+        self,
+        root: Path,
+        retired_matches: dict[str, str],
+        *,
+        event_admission: _FleetSearchAdmission | None = None,
+    ) -> readonly.CjkShortAdmission:
+        def keep(
+            memory_id: str, matches: bool, key: readonly.CjkShortDocumentKey | None
+        ) -> bool:
+            try:
+                if key is not None and key[1][3] <= 64 * 1024:
+                    live = _cached_cjk_live_metadata(root, memory_id, self.legacy_privacy, key)
+                    if live is None:
+                        return False
+                else:
+                    live = _inspect_live_memory_file(
+                        root / "memories" / f"{memory_id}.md", root,
+                        legacy_privacy=self.legacy_privacy, expected_id=memory_id,
+                    )
+            except FileNotFoundError:
+                return False
+            admission = event_admission if (
+                event_admission is not None and is_change_event(live.frontmatter)
+            ) else self
+            reason, _, _ = admission.evaluate(live)
+            if matches and (
+                reason in ("compat_retired", "retired") or (
+                    reason is not None and health.withheld_category(reason) == "retired"
+                )
+            ) and len(retired_matches) < 50:
+                retired_matches[memory_id] = reason
+            return reason is None
+
+        lifecycle = self.lifecycle
+        lifecycle_revision = (
+            lifecycle.meta.items_sha256
+            if lifecycle is not None and lifecycle.meta is not None else None
+        )
+        event_policy = event_admission.strict_policy if event_admission is not None else None
+        return _ShortCjkAdmission(keep, (
+            self.tenant, tuple(self.allowed_sources), self.clearance, self.legacy_privacy,
+            lifecycle_revision, bool(lifecycle is not None and lifecycle.unreadable),
+            self.now, self.source, self.as_of, self.since, self.include_history,
+            self.include_retired, self.status, self.fresh_only,
+            self.strict_policy.change_event_mode if self.strict_policy is not None else None,
+            event_policy.change_event_mode if event_policy is not None else None,
+        ))
+
+
+@functools.lru_cache(maxsize=4096)
+def _cached_cjk_live_metadata(
+    root: Path, memory_id: str, legacy_privacy: str, key: readonly.CjkShortDocumentKey
+) -> _LiveMemory | None:
+    live = _inspect_live_memory_file(
+        root / "memories" / f"{memory_id}.md", root,
+        legacy_privacy=legacy_privacy, expected_id=memory_id,
+    )
+    if readonly.cjk_file_signature(root, memory_id) != key[1]:
+        return None
+    return replace(live, raw_text="", body="")
+
+
+def _recall_document_timestamp(fm: Mapping[str, Any]) -> datetime | None:
+    return (
+        _optional_iso_dt(fm.get("recorded_at"))
+        or _optional_iso_dt(fm.get("updated_at"))
+        or _optional_iso_dt(fm.get("created_at"))
+    )
 
 
 def _probe_row_to_search_row(
@@ -2344,38 +2483,6 @@ class FleetCompatEngine:
                 health.HEALTH_KEY: rh,
             }
 
-        fetch_limit = min(50, max(limit, 20))
-        caller_app = self._bound_caller_app()
-        cjk_short_admission = _cjk_short_meta_admission(lifecycle, clearance, legacy_privacy)
-        search_admission = (
-            {"cjk_short_admission": cjk_short_admission} if cjk_short_admission is not None else {}
-        )
-        base_payload: dict[str, Any] = self._runtime.search(
-            query,
-            fetch_limit,
-            mode=mode,
-            source=source,
-            include_history=bool(include_history or (include_retired and policy != "strict")),
-            as_of=as_of,
-            rounds=rounds,
-            scope=scope,
-            policy=policy,
-            labels=labels,
-            client_message=self._client_message,
-            app=caller_app,
-            include_change_events=include_change_events,
-            intent=intent_raw,
-            search_scope=search_scope,
-            **search_admission,
-        )
-
-        withheld_privacy = 0
-        withheld_tenant = 0
-        withheld_retired = 0
-        withheld_other = 0
-        live_read_errors = 0
-        meta_index_stale = meta_unreadable
-
         if search_scope in ("memories", "events", "all"):
             doc_scope = search_scope
         elif isinstance(scope, str) and scope.strip() in ("memories", "events", "all"):
@@ -2401,6 +2508,51 @@ class FleetCompatEngine:
                 change_event_mode=strict_change_event_mode,
             )
 
+        admission = _FleetSearchAdmission(
+            tenant=self._tenant, allowed_sources=self._allowed_sources,
+            clearance=clearance, legacy_privacy=legacy_privacy, lifecycle=lifecycle, now=now,
+            source=source, as_of=as_of_dt, include_history=bool(include_history),
+            include_retired=include_retired, strict_policy=strict_policy,
+            status=status_wanted, fresh_only=fresh_only,
+        )
+
+        fetch_limit = min(50, max(limit, 20))
+        caller_app = self._bound_caller_app()
+        retired_matches: dict[str, str] = {}
+        event_admission = (
+            replace(admission, strict_policy=replace(strict_policy, change_event_mode="include"))
+            if doc_scope == "all" and strict_policy is not None else None
+        )
+        cjk_short_admission = admission.short_cjk(
+            resolved_root, retired_matches, event_admission=event_admission,
+        )
+        history_for_search = bool(include_history or (include_retired and policy != "strict"))
+        base_payload: dict[str, Any] = self._runtime.search(
+            query,
+            fetch_limit,
+            mode=mode,
+            source=source,
+            include_history=history_for_search,
+            as_of=as_of,
+            rounds=rounds,
+            scope=scope,
+            policy=policy,
+            labels=labels,
+            client_message=self._client_message,
+            app=caller_app,
+            include_change_events=include_change_events,
+            intent=intent_raw,
+            search_scope=search_scope,
+            cjk_short_admission=cjk_short_admission,
+        )
+
+        withheld_privacy = 0
+        withheld_tenant = 0
+        withheld_retired = 0
+        withheld_other = 0
+        live_read_errors = 0
+        meta_index_stale = meta_unreadable
+
         # Probe lexical index when appropriate (NEVER when mode == "vector").
         probe_results: list[dict[str, Any]] = []
         if mode != "vector" and doc_scope != "events":
@@ -2418,6 +2570,7 @@ class FleetCompatEngine:
                     include_history=True,
                     as_of=as_of,
                     scope=probe_scope,
+                    cjk_short_include_history=history_for_search,
                     clearance=None,
                     cjk_short_clearance=clearance,
                     cjk_short_admission=cjk_short_admission,
@@ -2436,9 +2589,9 @@ class FleetCompatEngine:
 
         def count_drop_reason(reason: str) -> None:
             nonlocal withheld_privacy, withheld_tenant, withheld_retired, withheld_other
-            if reason in ("change_event", "not_change_event"):
+            if reason in ("change_event", "not_change_event", "status_filter", "fresh_only"):
                 return
-            cat = health.withheld_category(reason)
+            cat = "retired" if reason == "compat_retired" else health.withheld_category(reason)
             if cat == "privacy":
                 withheld_privacy += 1
             elif cat == "tenant":
@@ -2486,79 +2639,9 @@ class FleetCompatEngine:
                     withheld_other += 1
                 return
 
-            fm = live.frontmatter
-            raw_tenant = fm.get("tenant")
-            if (
-                not isinstance(raw_tenant, (str, type(None)))
-                or str(raw_tenant or "") != self._tenant
-            ):
-                withheld_tenant += 1
-                return
-            live_source = (
-                str(fm.get("source") or "") if "source" in fm else "manual"
-            )
-            if source and live_source != source:
-                withheld_other += 1
-                return
-            if self._allowed_sources and live_source not in self._allowed_sources:
-                withheld_other += 1
-                return
-            if not admits(clearance, live.privacy_level):
-                withheld_privacy += 1
-                return
-
-            raw_tags = fm.get("tags") or []
-            tags_list = [str(t) for t in raw_tags] if isinstance(raw_tags, list) else []
-            meta_item, join_failed = _meta_item_for(mem_id, tags_list, lifecycle)
-
-            admitted, eff_privacy = _meta_privacy_admitted(
-                live.privacy_level, meta_item, clearance, legacy_privacy
-            )
-            if not admitted:
-                withheld_privacy += 1
-                return
-
-            if join_failed:
-                withheld_other += 1
-                return
-
-            eff_lc, sup_by, is_retired = _evaluate_doc_lifecycle(
-                fm,
-                meta_item,
-                now=now,
-                as_of=as_of_dt,
-                include_history=bool(include_history),
-                raw_valid_until=live.raw_valid_until,
-            )
-
-            if strict_policy is not None:
-                meta = _build_strict_memory_meta(
-                    live,
-                    tags_list=tags_list,
-                    meta_item=meta_item,
-                    join_failed=join_failed,
-                    eff_lc=eff_lc,
-                    sup_by=sup_by,
-                )
-                verdict = evaluate(meta, strict_policy, now=now)
-                if not verdict.kept:
-                    count_drop_reason(str(verdict.reason or "other"))
-                    return
-            elif is_retired and not include_retired:
-                withheld_retired += 1
-                return
-
-            okf = _okf_block(
-                fm,
-                meta_item,
-                effective_lifecycle=eff_lc,
-                privacy_level=eff_privacy,
-            )
-            if status_wanted and str(okf.get("status") or "") != status_wanted:
-                return
-            if fresh_only and _is_stale_for_fresh_only(
-                fm, meta_item, okf, now=now, raw_valid_until=live.raw_valid_until
-            ):
+            reason, okf, _ = admission.evaluate(live)
+            if reason is not None:
+                count_drop_reason(reason)
                 return
 
             seen_ids.add(mem_id)
@@ -2587,6 +2670,9 @@ class FleetCompatEngine:
             rebuilt = _probe_row_to_search_row(live, pitem)
             evaluate_and_keep(rebuilt, from_probe=True, allow_missing=False)
 
+        for memory_id, reason in retired_matches.copy().items():
+            if memory_id not in evaluated_ids:
+                count_drop_reason(reason)
         pre_limit = admitted_rows[:limit]
         pre_budget_count = len(pre_limit)
         kept_rows: list[dict[str, Any]] = []
@@ -4621,7 +4707,9 @@ class FleetCompatEngine:
         memory_hits_list: list[dict[str, Any]] = []
         progress_events: list[dict[str, Any]] = []
 
-        def prepare_memory_recall() -> tuple[dict[str, Any], Lifecycle | None, bool, str, Any]:
+        retired_matches: dict[str, str] = {}
+
+        def prepare_memory_recall() -> tuple[dict[str, Any], _FleetSearchAdmission, bool, Any]:
             legacy = self._runtime.legacy_privacy()
             if time.monotonic() >= memory_deadline:
                 raise TimeoutError
@@ -4634,17 +4722,15 @@ class FleetCompatEngine:
             self._runtime.ensure_index(repository)
             if time.monotonic() >= memory_deadline:
                 raise TimeoutError
-            cjk_short_admission = _cjk_short_meta_admission(loaded, clearance, legacy)
-            search_admission = (
-                {"cjk_short_admission": cjk_short_admission}
-                if cjk_short_admission is not None
-                else {}
+            admission = _FleetSearchAdmission(
+                tenant=self._tenant, allowed_sources=self._allowed_sources, clearance=clearance,
+                legacy_privacy=legacy, lifecycle=loaded, now=now, since=since_dt,
             )
             kernel = self._runtime.build_recall_kernel(
                 repository, include_history=False, include_builtin=True,
-                **search_admission,
+                cjk_short_admission=admission.short_cjk(resolved_root, retired_matches),
             )
-            return ontology, loaded, wiring_failed, legacy, kernel
+            return ontology, admission, wiring_failed, kernel
 
         shadow_boundary: RecallBoundary | None = None
         preparation_status = "ok"
@@ -4666,7 +4752,8 @@ class FleetCompatEngine:
                 if isinstance(prepared, Exception):
                     raise prepared
                 raise RuntimeError("memory recall setup failed")
-            ontology_info, lifecycle, wiring_failed, legacy_privacy, kernel = prepared
+            ontology_info, admission, wiring_failed, kernel = prepared
+            lifecycle, legacy_privacy = admission.lifecycle, admission.legacy_privacy
             meta_index_stale = wiring_failed or bool(lifecycle is not None and lifecycle.unreadable)
             boundary = RecallBoundary(
                 tier="fast",
@@ -4744,53 +4831,18 @@ class FleetCompatEngine:
                     if time.monotonic() >= memory_deadline:
                         raise TimeoutError
                     fm = live.frontmatter
-                    if str(fm.get("tenant") or "") != self._tenant:
-                        withheld_tenant_ids.add(live.memory_id)
+                    reason, okf, sup_by = admission.evaluate(live)
+                    if reason is not None:
+                        if reason == "privacy":
+                            withheld_privacy_ids.add(live.memory_id)
+                        elif reason == "tenant":
+                            withheld_tenant_ids.add(live.memory_id)
+                        elif reason == "compat_retired":
+                            withheld_retired_ids.add(live.memory_id)
+                        elif reason != "since":
+                            withheld_other_ids.add(live.memory_id)
                         continue
-                    live_source = str(fm.get("source") or "") if "source" in fm else "manual"
-                    if self._allowed_sources and live_source not in self._allowed_sources:
-                        withheld_other_ids.add(live.memory_id)
-                        continue
-                    if not admits(clearance, live.privacy_level):
-                        withheld_privacy_ids.add(live.memory_id)
-                        continue
-                    tags_raw = fm.get("tags") or []
-                    tags_list = [str(t) for t in tags_raw] if isinstance(tags_raw, list) else []
-                    meta_item, join_failed = _meta_item_for(live.memory_id, tags_list, lifecycle)
-                    eff_privacy = live.privacy_level
-                    if (
-                        meta_item is not None
-                        and "privacy" in meta_item
-                        and meta_item.get("privacy") is not None
-                    ):
-                        meta_priv = _compat_privacy_level(
-                            meta_item.get("privacy"), (), present=True, legacy=legacy_privacy
-                        )
-                        eff_privacy = str(strictest([eff_privacy, meta_priv]))
-                    if not admits(clearance, eff_privacy):
-                        withheld_privacy_ids.add(live.memory_id)
-                        continue
-                    if join_failed:
-                        withheld_other_ids.add(live.memory_id)
-                        continue
-                    eff_lc, sup_by, retired = _evaluate_doc_lifecycle(
-                        fm,
-                        meta_item,
-                        now=now,
-                        as_of=None,
-                        include_history=False,
-                        raw_valid_until=live.raw_valid_until,
-                    )
-                    if retired:
-                        withheld_retired_ids.add(live.memory_id)
-                        continue
-                    doc_ts = (
-                        _optional_iso_dt(fm.get("recorded_at"))
-                        or _optional_iso_dt(fm.get("updated_at"))
-                        or _optional_iso_dt(fm.get("created_at"))
-                    )
-                    if since_dt is not None and doc_ts is not None and doc_ts < since_dt:
-                        continue
+                    doc_ts = _recall_document_timestamp(fm)
                     raw_about = fm.get("about")
                     about_list = (
                         [raw_about.strip()]
@@ -4814,12 +4866,7 @@ class FleetCompatEngine:
                             "about": about_list,
                             "superseded_by": sup_by,
                             "_ts": doc_ts,
-                            "okf": _okf_block(
-                                fm,
-                                meta_item,
-                                effective_lifecycle=eff_lc,
-                                privacy_level=eff_privacy,
-                            ),
+                            "okf": okf,
                         }
                     )
 
@@ -5140,7 +5187,7 @@ class FleetCompatEngine:
 
         withheld_privacy = len(withheld_privacy_ids) + len(withheld_note_paths)
         withheld_tenant = len(withheld_tenant_ids)
-        withheld_retired = len(withheld_retired_ids)
+        withheld_retired = len(withheld_retired_ids | retired_matches.keys())
         withheld_other = len(withheld_other_ids)
 
         by_source = health.source_breakdown_from_scope(scope_rows, hits=final_results)

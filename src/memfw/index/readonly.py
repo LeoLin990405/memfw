@@ -27,8 +27,9 @@ import sqlite3
 import stat
 import sys
 import unicodedata
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Hashable, Iterable, Mapping, Sequence
 from datetime import UTC, datetime
+from functools import lru_cache
 from pathlib import Path
 from types import ModuleType
 from typing import Any, Protocol
@@ -82,7 +83,11 @@ def _load_read_path() -> Any:
 read_path = _load_read_path()
 
 _SEARCHABLE_DOC_SCOPES = frozenset({"memories", "events", "all"})
-CjkShortAdmission = Callable[[str, Mapping[str, Any]], bool]
+_FileSignature = tuple[int, int, int, int, int, int]
+_IndexGeneration = tuple[_FileSignature | None, _FileSignature | None]
+CjkShortDocumentKey = tuple[_IndexGeneration, _FileSignature, tuple[Hashable, ...]]
+CjkShortAdmission = Callable[[str, bool, CjkShortDocumentKey | None], bool]
+_CJK_CACHEABLE_FILE_BYTES = 64 * 1024
 
 
 def _load_searchable() -> tuple[str, str, Callable[[Any], bool]]:
@@ -471,6 +476,20 @@ def document_payload(
         return None
     text = raw.decode("utf-8", errors="replace")
     metadata = fold_temporal_aliases(_metadata_from_text(text), strict=False)
+    return _document_payload_from_metadata(
+        raw,
+        metadata,
+        metadata_privacy(
+            text,
+            metadata,
+            legacy_privacy if legacy_privacy is not None else vault_legacy_privacy(root),
+        ),
+    )
+
+
+def _document_payload_from_metadata(
+    raw: bytes, metadata: dict[str, Any], privacy: str,
+) -> dict[str, Any]:
     return {
         "tenant": str(metadata.get("tenant") or ""),
         "related": _string_list(metadata.get("related")),
@@ -484,12 +503,97 @@ def document_payload(
         "content_hash": "sha256:" + hashlib.sha256(raw).hexdigest(),
         "provenance": str(metadata.get("provenance") or ""),
         "version": metadata.get("version"),
-        "privacy": metadata_privacy(
-            text,
-            metadata,
-            legacy_privacy if legacy_privacy is not None else vault_legacy_privacy(root),
-        ),
+        "privacy": privacy,
     }
+
+
+def _file_signature(info: os.stat_result) -> _FileSignature:
+    return (
+        info.st_dev, info.st_ino, info.st_mode, info.st_size, info.st_mtime_ns, info.st_ctime_ns,
+    )
+
+
+def _index_generation(base: Path) -> _IndexGeneration:
+    def signature(name: str) -> _FileSignature | None:
+        try:
+            return _file_signature((base / name).stat())
+        except OSError:
+            return None
+
+    return signature("index.sqlite3"), signature("index.sqlite3-wal")
+
+
+def cjk_file_signature(
+    base: Path, identifier: str, *, directory_fd: int | None = None,
+) -> _FileSignature | None:
+    """Check readability and pin a regular Markdown revision without parsing it."""
+    if not identifier or "/" in identifier or ".." in identifier or "\\" in identifier:
+        return None
+    name = f"{identifier}.md"
+    try:
+        if directory_fd is None:
+            fd = _open_regular_markdown(str(base / "memories" / name), os.O_RDONLY)
+        else:
+            fd = os.open(
+                name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory_fd
+            )
+        try:
+            info = os.fstat(fd)
+            return _file_signature(info) if stat.S_ISREG(info.st_mode) else None
+        finally:
+            os.close(fd)
+    except OSError:
+        return None
+
+
+def _open_cjk_directory(base: Path) -> int | None:
+    if not getattr(os, "O_NOFOLLOW", 0) or os.open not in os.supports_dir_fd:
+        return None  # The regular Markdown opener supplies the portable fallback.
+    return os.open(
+        base / "memories", os.O_RDONLY | os.O_NOFOLLOW | os.O_DIRECTORY | os.O_NONBLOCK
+    )
+
+
+# LibYAML is optional. Both loaders use the same SafeLoader constructors and
+# reject duplicate keys before reading a document's privacy.
+try:
+    from yaml import CSafeLoader as _CjkSafeLoader
+except ImportError:
+    from yaml import SafeLoader as _CjkSafeLoader  # type: ignore[assignment]
+
+
+class _CjkUniqueKeyLoader(_CjkSafeLoader):
+    pass
+
+
+_CjkUniqueKeyLoader.add_constructor(yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG, _unique_mapping)
+
+
+@lru_cache(maxsize=4096)
+def _cached_cjk_document_payload(
+    base: Path, identifier: str, legacy_privacy: str, key: CjkShortDocumentKey
+) -> dict[str, Any]:
+    path = base / "memories" / f"{identifier}.md"
+    with open(path, "rb", opener=_open_regular_markdown) as stream:
+        raw = stream.read(_CJK_CACHEABLE_FILE_BYTES + 1)
+        if _file_signature(os.fstat(stream.fileno())) != key[1]:
+            raise OSError("Markdown revision changed while reading")
+    text = raw.decode("utf-8", errors="replace")
+    metadata = None
+    if text.startswith("---\n"):
+        try:
+            _, header, _ = text.split("---\n", 2)
+            metadata = yaml.load(header, Loader=_CjkUniqueKeyLoader)  # noqa: S506 - SafeLoader
+        except (TypeError, ValueError, yaml.YAMLError):
+            pass
+    if isinstance(metadata, dict):
+        metadata = fold_temporal_aliases(metadata, strict=False)
+        privacy = str(read_path.metadata_level(metadata, legacy_privacy))
+    else:
+        # Preserve the legacy payload for a caller that has no clearance filter.
+        metadata = fold_temporal_aliases(_metadata_from_text(text), strict=False)
+        privacy = "unknown"
+    return _document_payload_from_metadata(raw, metadata, privacy)
 
 
 def _catalog_admission_enabled() -> bool:
@@ -660,6 +764,19 @@ def _has_cjk(text: str) -> bool:
     return _CJK_CHAR.search(text) is not None
 
 
+def cjk_id_admission(
+    query: str, admission: CjkShortAdmission | None,
+) -> Callable[[str], bool] | None:
+    """Adapt caller admission for CJK providers with their own tokenizer."""
+    if admission is None or not _has_cjk(query):
+        return None
+
+    def keep(identifier: str) -> bool:
+        return admission(identifier, False, None)
+
+    return keep
+
+
 def _needs_shared_terms(query: str, tokenizer: str) -> bool:
     return tokenizer == "unicode61" or (tokenizer == "trigram" and _has_cjk(query))
 
@@ -693,12 +810,23 @@ def _resolve_query_terms(query: str, tokenizer: str = "trigram") -> tuple[list[s
                 if tokenizer == "unicode61":
                     terms: list[str] = builder(query, tokenizer)
                     return terms, None
+                from memfw.index.fts_terms import stock_trigram_cjk_terms
+
+                pieces = _CJK_SPLIT.split(query)
+                runs = tuple(piece for piece in pieces if _has_cjk(piece))
+                cold_terms = stock_trigram_cjk_terms(runs)
+                segmented = iter(cold_terms) if cold_terms is not None else None
                 tokens: list[str] = []
-                for piece in _CJK_SPLIT.split(query):
+                for piece in pieces:
                     if not piece:
                         continue
-                    if _CJK_CHAR.search(piece):
-                        tokens.extend(builder(piece, "unicode61"))
+                    if _has_cjk(piece):
+                        terms = (
+                            next(segmented)
+                            if segmented is not None
+                            else builder(piece, "unicode61")
+                        )
+                        tokens.extend(terms)
                     else:
                         tokens.extend(_TERM.findall(piece))
                 return _choose_terms(tokens), None
@@ -943,9 +1071,24 @@ def _admitted_trigram_hits(
     match: str,
     admitted: dict[str, sqlite3.Row],
 ) -> list[dict[str, Any]]:
-    # FTS5's BM25 always uses table-wide statistics, even with a WHERE filter
-    # on IDs. Reuse the tokenizer on a request-local corpus so denied rows
-    # cannot change either the FTS order or the score floor for short hits.
+    # FTS5 uses table-wide statistics. Reuse the real table only when its
+    # entire corpus is admitted. Otherwise score against a filtered copy.
+    sql = (
+        "SELECT id, bm25(memory_fts) AS raw_score FROM memory_fts "
+        "WHERE memory_fts MATCH ? ORDER BY raw_score, id"
+    )
+
+    def ranked(corpus: sqlite3.Connection) -> list[dict[str, Any]]:
+        cursor = _fts_cursor(corpus, sql, match, lambda expression: [expression])
+        return [
+            {**admitted[identifier], "raw_score": raw_score}
+            for identifier, raw_score in cursor.fetchall()
+        ]
+
+    indexed_ids = {row[0] for row in connection.execute("SELECT id FROM memory_fts")}
+    if indexed_ids <= admitted.keys():
+        return ranked(connection)
+
     projections = connection.execute("SELECT id, title, body, summary, tags FROM memory_fts")
     corpus = sqlite3.connect(":memory:")
     try:
@@ -957,17 +1100,7 @@ def _admitted_trigram_hits(
             "INSERT INTO memory_fts (id, title, body, summary, tags) VALUES (?, ?, ?, ?, ?)",
             (row for row in projections if row["id"] in admitted),
         )
-        cursor = _fts_cursor(
-            corpus,
-            "SELECT id, bm25(memory_fts) AS raw_score FROM memory_fts "
-            "WHERE memory_fts MATCH ? ORDER BY raw_score, id",
-            match,
-            lambda expression: [expression],
-        )
-        return [
-            {**admitted[identifier], "raw_score": raw_score}
-            for identifier, raw_score in cursor.fetchall()
-        ]
+        return ranked(corpus)
     finally:
         corpus.close()
 
@@ -979,7 +1112,8 @@ def _search_cjk_short(
     short_terms: list[str],
     filters: list[str],
     filter_params: list[Any],
-    admit_payload: Callable[[str], dict[str, Any] | None],
+    admit_payload: Callable[[str, bool], dict[str, Any] | None],
+    track_matches: bool,
 ) -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]]]:
     clause, clause_params = _short_terms_clause(_SUBSTRING_COLUMNS, short_terms)
     sql = (
@@ -989,6 +1123,17 @@ def _search_cjk_short(
         "FROM memory_rows r JOIN memory_access a ON a.id = r.id WHERE "
         + " AND ".join(filters)
     )
+    match = quoted_or(long_terms)
+    long_match_ids: set[str] = set()
+    if match and track_matches:
+        cursor = _fts_cursor(
+            connection,
+            "SELECT id FROM memory_fts WHERE memory_fts MATCH ?",
+            match,
+            lambda expression: [expression],
+        )
+        long_match_ids.update(str(row["id"]) for row in cursor.fetchall())
+
     admitted: dict[str, sqlite3.Row] = {}
     payloads: dict[str, dict[str, Any]] = {}
     short_rows: list[sqlite3.Row] = []
@@ -996,7 +1141,8 @@ def _search_cjk_short(
     corpus_size = 0
     for row in connection.execute(sql, [*clause_params, *filter_params]):
         identifier = str(row["id"])
-        payload = admit_payload(identifier)
+        matches = bool(row["short_match"]) or identifier in long_match_ids
+        payload = admit_payload(identifier, matches)
         if payload is None:
             continue
         corpus_size += 1
@@ -1010,7 +1156,6 @@ def _search_cjk_short(
     if not corpus_size:
         return [], payloads
 
-    match = quoted_or(long_terms)
     fts_rows = _admitted_trigram_hits(connection, match, admitted) if match else []
     fts_ids = {row["id"] for row in fts_rows}
     # FTS hits still count toward a short term's document frequency.
@@ -1262,7 +1407,7 @@ def _alias_expansion(
                 continue
             if not read_path.admits(clearance, payload["privacy"]):
                 continue
-        if extra_admission is not None and not extra_admission(memory_id, payload):
+        if extra_admission is not None and not extra_admission(memory_id, False, None):
             continue
         meta = read_metadata(base / "memories" / f"{memory_id}.md")
         if source and str(meta.get("source") or "") != source:
@@ -1368,7 +1513,7 @@ def _build_search_results(
             "tenant": payload["tenant"],
             "related": visible_related(
                 base,
-                payload["related"],
+                list(payload["related"]),
                 tenant=tenant,
                 clearance=cleared,
                 legacy_privacy=legacy_privacy,
@@ -1409,6 +1554,7 @@ def search_vault(
     clearance: frozenset[str] | str | None = None,
     cjk_short_clearance: frozenset[str] | None = None,
     cjk_short_admission: CjkShortAdmission | None = None,
+    cjk_short_include_history: bool | None = None,
     include_change_events: bool = False,
 ) -> dict[str, Any]:
     """FTS search over the vault index; Markdown decides tenant and privacy.
@@ -1423,6 +1569,8 @@ def search_vault(
     queries that use trigram substring matching for CJK. It can only narrow
     the clearance for that query branch. ``cjk_short_admission`` applies
     additional caller admission to the same query branch before scoring.
+    A caller probing history for other queries may set
+    ``cjk_short_include_history`` to reuse the primary short-CJK time window.
     """
 
     base = Path(root).expanduser().resolve()
@@ -1462,6 +1610,9 @@ def search_vault(
         ontology_scope = cleaned_scope
     cleared = checked_clearance(clearance)
     extra_admission: CjkShortAdmission | None = None
+    generation: _IndexGeneration | None = None
+    visibility_key: tuple[Hashable, ...] = ()
+    directory_fd: int | None = None
     legacy_privacy = vault_legacy_privacy(base)
     catalog_enabled = _catalog_admission_enabled()
     tombstones: dict[str, Any] = {}
@@ -1478,8 +1629,22 @@ def search_vault(
                 **({"events": []} if doc_scope == "all" else {}),
             }
 
-    def admit_payload(identifier: str) -> dict[str, Any] | None:
-        payload = document_payload(base, identifier, legacy_privacy=legacy_privacy)
+    def admit_payload(identifier: str, matches: bool = False) -> dict[str, Any] | None:
+        key: CjkShortDocumentKey | None = None
+        if generation is not None:
+            file_signature = cjk_file_signature(base, identifier, directory_fd=directory_fd)
+            if file_signature is None:
+                return None
+            if not catalog_enabled:
+                key = (generation, file_signature, visibility_key)
+        payload: dict[str, Any] | None
+        if key is not None and key[1][3] <= _CJK_CACHEABLE_FILE_BYTES:
+            try:
+                payload = _cached_cjk_document_payload(base, identifier, legacy_privacy, key)
+            except OSError:
+                return None
+        else:
+            payload = document_payload(base, identifier, legacy_privacy=legacy_privacy)
         if payload is None:
             return None
         if catalog_enabled:
@@ -1494,12 +1659,12 @@ def search_vault(
                 return None
         elif payload["tenant"] != tenant or not read_path.admits(cleared, payload["privacy"]):
             return None
-        if extra_admission is not None and not extra_admission(identifier, payload):
-            return None
         event = is_change_event(payload)
         if doc_scope == "memories" and not include_change_events and event:
             return None
         if doc_scope == "events" and not event:
+            return None
+        if extra_admission is not None and not extra_admission(identifier, matches, key):
             return None
         return payload
 
@@ -1524,8 +1689,12 @@ def search_vault(
         tokenizer = _index_tokenizer(connection)
         resolved_terms: list[str] | None = None
         term_note = None
-        if len(needle) > 2 or (tokenizer == "trigram" and _has_cjk(needle)):
+        if len(needle) > 2:
             resolved_terms, term_note = _resolve_query_terms(needle, tokenizer)
+        elif tokenizer == "trigram" and _has_cjk(needle):
+            # This branch matches the literal needle. Keep the segmenter
+            # degradation signal without loading its dictionary to discard the terms.
+            _, term_note = _shared_query_terms(tokenizer)
         ranked_cjk: list[dict[str, Any]] | None = None
         admitted_payloads: dict[str, dict[str, Any]] = {}
         if tokenizer == "trigram" and _has_cjk(needle):
@@ -1536,24 +1705,59 @@ def search_vault(
                 long_terms, short_terms = _split_short_terms(resolved_terms or [], tokenizer)
             if short_terms:
                 extra_admission = cjk_short_admission
+                generation = _index_generation(base)
+                if cjk_short_include_history is not None:
+                    include_history = cjk_short_include_history
+                    temporal_sql, temporal_params = _temporal_clause(
+                        connection, include_history, as_of_normalised
+                    )
                 if cjk_short_clearance is not None:
                     cleared = (
                         cjk_short_clearance if cleared is None else cleared & cjk_short_clearance
                     )
+                callback_key: Hashable = None
+                if extra_admission is not None:
+                    callback_key = getattr(extra_admission, "visibility_key", None)
+                    try:
+                        hash(callback_key)
+                    except TypeError:
+                        callback_key = None
+                    if callback_key is None:
+                        callback_key = object()
+                visibility_key = (
+                    tenant, cleared, source, as_of_normalised, include_history, doc_scope,
+                    include_change_events, callback_key,
+                )
                 filters, filter_params = _row_filters(
                     source=source,
                     tenant=tenant,
                     temporal_sql=temporal_sql,
                     temporal_params=temporal_params,
                 )
-                ranked_cjk, admitted_payloads = _search_cjk_short(
-                    connection,
-                    long_terms=long_terms,
-                    short_terms=short_terms,
-                    filters=filters,
-                    filter_params=filter_params,
-                    admit_payload=admit_payload,
-                )
+                # The corpus and its FTS projection must come from the same
+                # SQLite snapshot, including under an in-place index update.
+                connection.execute("BEGIN")
+                try:
+                    directory_fd = _open_cjk_directory(base)
+                    ranked_cjk, admitted_payloads = _search_cjk_short(
+                        connection,
+                        long_terms=long_terms,
+                        short_terms=short_terms,
+                        filters=filters,
+                        filter_params=filter_params,
+                        admit_payload=admit_payload,
+                        track_matches=extra_admission is not None,
+                    )
+                    if directory_fd is not None and not os.path.samestat(
+                        os.fstat(directory_fd), (base / "memories").lstat(),
+                    ):
+                        ranked_cjk, admitted_payloads = [], {}
+                except OSError:
+                    ranked_cjk, admitted_payloads = [], {}
+                finally:
+                    if directory_fd is not None:
+                        os.close(directory_fd)
+                        directory_fd = None
         try:
             concepts = _resolve_concepts_dir(base)
             has_concepts = concepts.is_dir() and not concepts.is_symlink()

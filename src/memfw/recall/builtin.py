@@ -1004,6 +1004,7 @@ class HybridProvider:
         embedding_allow_remote: bool = False,
         change_event_mode: str = "exclude",
         include_change_events: bool = False,
+        cjk_short_admission: CjkShortAdmission | None = None,
     ) -> None:
         if mode not in {"hybrid", "vector"}:
             raise ValueError("mode must be hybrid or vector")
@@ -1018,6 +1019,7 @@ class HybridProvider:
         self.observe = observe
         #: The memory embedding locality opt-in (``MemoryHybridRetriever``).
         self.embedding_allow_remote = embedding_allow_remote
+        self.cjk_short_admission = cjk_short_admission
         self.change_event_mode = _normalise_change_event_mode(
             change_event_mode, include_change_events=include_change_events
         )
@@ -1043,6 +1045,7 @@ class HybridProvider:
             observe=self.observe,
             embedding_allow_remote=self.embedding_allow_remote,
             change_event_mode=validated,
+            cjk_short_admission=self.cjk_short_admission,
         )
         updated.projection_version = self.projection_version
         return updated
@@ -1068,6 +1071,7 @@ class HybridProvider:
         del budget
         if self.embedder is None:
             raise ProviderUnavailable("no_embedder")
+        from memfw.index.readonly import cjk_id_admission
         from memfw.memory_hybrid import MemoryHybridRetriever
 
         retriever = MemoryHybridRetriever(
@@ -1084,6 +1088,8 @@ class HybridProvider:
             autowarm=False,
             embedding_allow_remote=self.embedding_allow_remote,
         )
+        candidate_admit = cjk_id_admission(query, self.cjk_short_admission)
+        admission_args = {"cjk_admit": candidate_admit} if candidate_admit is not None else {}
         result = retriever.search(
             query,
             limit=_page(limit),
@@ -1094,6 +1100,7 @@ class HybridProvider:
             tenant=tenant,
             include_change_events=(self.change_event_mode == "include"),
             only_change_events=(self.change_event_mode == "only"),
+            **admission_args,
         )
         if "embedder_mismatch" in result.get("errors", []):
             raise ProviderUnavailable("embedder_mismatch")

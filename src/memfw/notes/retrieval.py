@@ -14,7 +14,7 @@ import uuid
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from math import isfinite
-from typing import Literal, Protocol
+from typing import Literal, Protocol, TypedDict
 
 import jieba
 
@@ -84,6 +84,10 @@ def resolve_rerank_backend(
 
 
 Mode = Literal["fts", "vector", "hybrid"]
+
+
+class _IndexAdmissionArgs(TypedDict, total=False):
+    path_admit: Callable[[str], bool]
 
 
 class RerankerProvider(Protocol):
@@ -505,6 +509,7 @@ class NotesRetriever:
         task_id: str | None = None,
         tenant: str = "",
         source: str = "",
+        path_admit: Callable[[str], bool] | None = None,
     ) -> RetrievalResult:
         _validate_change_event_mode(change_event_mode)
         final_k = limit or self.config.final_k
@@ -514,6 +519,9 @@ class NotesRetriever:
             errors.append(SEMANTIC_QUERY_WITHHELD)
         rewrites = self._rewrite(query, errors)
         fused: dict[tuple[str, int | None], tuple[float, NoteHit, int]] = {}
+        admission: _IndexAdmissionArgs = (
+            {"path_admit": path_admit} if path_admit is not None else {}
+        )
         for text in rewrites:
             hits = self.index.search(
                 text,
@@ -528,6 +536,7 @@ class NotesRetriever:
                 mode=self.config.mode,
                 candidates=self.config.candidates,
                 rrf_k=self.config.rrf_k,
+                **admission,
             )
             for rank, hit in enumerate(hits, start=1):
                 if self.admit is not None and not self.admit(hit):
@@ -579,6 +588,7 @@ class NotesRetriever:
                     since=since,
                     until=until,
                     change_event_mode=change_event_mode,
+                    path_admit=path_admit,
                 )
                 # With an admission (a clearance) the note is silent: "nothing
                 # vector-recalled" must read the same whether nothing matched

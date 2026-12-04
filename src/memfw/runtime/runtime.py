@@ -945,6 +945,10 @@ class Runtime:
         }
         if self.embedder:
             hybrid_kwargs: dict[str, Any] = {}
+            if cjk_short_admission is not None and _supports_kwarg(
+                HybridProvider, "cjk_short_admission",
+            ):
+                hybrid_kwargs["cjk_short_admission"] = cjk_short_admission
             if _supports_kwarg(HybridProvider, "change_event_mode"):
                 hybrid_kwargs["change_event_mode"] = change_event_mode
             elif change_event_mode == "only":

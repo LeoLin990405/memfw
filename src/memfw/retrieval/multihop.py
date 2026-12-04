@@ -13,6 +13,7 @@ import re
 import sqlite3
 import unicodedata
 from collections import Counter
+from collections.abc import Callable
 from contextlib import closing
 from datetime import datetime
 from typing import Any
@@ -123,17 +124,21 @@ def search_multihop(
     rounds: int | None = None,
     include_change_events: bool = False,
     only_change_events: bool = False,
+    candidate_admit: Callable[[str], bool] | None = None,
 ) -> dict[str, Any]:
     """Run one routed search. ``degraded`` is true when expansion adds no hit.
 
     Ranking reads the disposable index once. Tenant equality is in that read,
     before candidates, ranking, and the limit cut. An empty tenant matches
-    only an empty tenant.
+    only an empty tenant. When supplied, ``candidate_admit`` limits the ID
+    lookup, scoring corpus, and expansion frequencies to admitted rows.
     """
 
     budget = expansion_rounds(rounds)
     bounded = max(1, min(int(limit), 50))
     rows = _index_rows(repository, tenant=tenant)
+    if candidate_admit is not None:
+        rows = [row for row in rows if candidate_admit(row["id"])]
     by_id = {row["id"]: row for row in rows}
     route = classify_query(query)
     if route == "direct" and not _explicit_locator(query):

@@ -26,7 +26,8 @@ import sqlite3
 import time
 import urllib.request
 from array import array
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import closing
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Final, Protocol, TypedDict
@@ -839,12 +840,12 @@ class NotesIndex:
         self,
         connection: sqlite3.Connection,
         *,
-        path_prefix: str | None,
-        tags: Sequence[str],
-        course: str | None,
-        metadata: dict[str, str] | None,
-        since: float | None,
-        until: float | None,
+        path_prefix: str | None = None,
+        tags: Sequence[str] = (),
+        course: str | None = None,
+        metadata: dict[str, str] | None = None,
+        since: float | None = None,
+        until: float | None = None,
         change_event_mode: str = "include",
     ) -> Filters:
         """SQL clauses over ``sections s JOIN notes n`` for the search filters.
@@ -882,6 +883,23 @@ class NotesIndex:
             clauses.append(f"json_extract(n.frontmatter, '$.{key}') = ?")
             parameters.append(str(value))
         return clauses, parameters
+
+    @staticmethod
+    def _admitted_note_ids(
+        connection: sqlite3.Connection, filters: Filters, path_admit: Callable[[str], bool],
+    ) -> Iterator[tuple[int]]:
+        suffix, parameters = _where(filters)
+        rows = connection.execute("SELECT n.id, n.path FROM notes n WHERE 1" + suffix, parameters)
+        return ((int(row[0]),) for row in rows if path_admit(str(row[1])))
+
+    def count_admitted_notes(
+        self, path_admit: Callable[[str], bool], *, change_event_mode: str,
+    ) -> int:
+        """Count notes in the same scope used to choose search candidates."""
+
+        with closing(self._connect()) as connection:
+            filters = self._filters(connection, change_event_mode=change_event_mode)
+            return sum(1 for _ in self._admitted_note_ids(connection, filters, path_admit))
 
     def _load_vec(self, connection: sqlite3.Connection) -> bool:
         try:
@@ -1473,12 +1491,33 @@ class NotesIndex:
                 break
         return output
 
+    def _scoped_fts_table(self, connection: sqlite3.Connection, filters: Filters) -> str:
+        """Build BM25 statistics from the admitted sections for this search."""
+
+        table = "memfw_admitted_sections"
+        if connection.execute("SELECT 1 FROM sqlite_temp_master WHERE name=?", (table,)).fetchone():
+            return table
+        connection.execute(
+            f"CREATE VIRTUAL TABLE temp.{table} USING fts5("
+            f"heading, content, title, tokenize='{self.fts_tokenizer}')"
+        )
+        suffix, parameters = _where(filters)
+        connection.execute(
+            f"INSERT INTO {table}(rowid, heading, content, title) "
+            "SELECT f.rowid, f.heading, f.content, f.title FROM sections_fts f "
+            "JOIN sections s ON s.id=f.rowid JOIN notes n ON n.id=s.note_id WHERE 1" + suffix,
+            parameters,
+        )
+        return table
+
     def _fts_search(
         self,
         connection: sqlite3.Connection,
         query: str,
         limit: int,
         filters: Filters = NO_FILTERS,
+        *,
+        scoped_corpus: bool = False,
     ) -> list[tuple[int, float]]:
         needle = query.strip()
         if not needle:
@@ -1488,16 +1527,19 @@ class NotesIndex:
         rows: list[sqlite3.Row] = []
         if long_terms:
             expression = " OR ".join('"' + term.replace('"', '""') + '"' for term in long_terms)
+            fts_table = (
+                self._scoped_fts_table(connection, filters) if scoped_corpus else "sections_fts"
+            )
             suffix, filter_parameters = _where(filters)
             join = (
-                " JOIN sections s ON s.id=sections_fts.rowid JOIN notes n ON n.id=s.note_id"
+                f" JOIN sections s ON s.id={fts_table}.rowid JOIN notes n ON n.id=s.note_id"
                 if suffix
                 else ""
             )
             try:
                 sql = (
-                    "SELECT sections_fts.rowid AS id, bm25(sections_fts) AS score "
-                    "FROM sections_fts" + join + " WHERE sections_fts MATCH ?" + suffix + " "
+                    f"SELECT {fts_table}.rowid AS id, bm25({fts_table}) AS score "
+                    f"FROM {fts_table}" + join + f" WHERE {fts_table} MATCH ?" + suffix + " "
                     "ORDER BY score LIMIT ?"
                 )
                 cursor = run_fts_match(
@@ -1627,6 +1669,7 @@ class NotesIndex:
         mode: str = "hybrid",
         candidates: int | None = None,
         rrf_k: int = FTS_K,
+        path_admit: Callable[[str], bool] | None = None,
     ) -> list[NoteHit]:
         _validate_change_event_mode(change_event_mode)
         if not query.strip() or limit <= 0:
@@ -1644,7 +1687,7 @@ class NotesIndex:
         if candidates is not None and candidates < 1:
             raise ValueError("candidates must be positive")
         candidate_limit = candidates or max(limit * 8, 50)
-        with self._connect() as connection:
+        with closing(self._connect()) as connection, connection:
             self._load_vec(connection)
             self._use_stored_tokenizer(connection)
             filters = self._filters(
@@ -1657,10 +1700,20 @@ class NotesIndex:
                 until=until,
                 change_event_mode=change_event_mode,
             )
+            if path_admit is not None:
+                connection.execute("PRAGMA temp_store=MEMORY")
+                connection.execute("CREATE TEMP TABLE memfw_admitted_notes(id INTEGER PRIMARY KEY)")
+                connection.executemany(
+                    "INSERT INTO memfw_admitted_notes(id) VALUES (?)",
+                    self._admitted_note_ids(connection, filters, path_admit),
+                )
+                filters[0].append("n.id IN (SELECT id FROM memfw_admitted_notes)")
             lexical_mode = mode in {"fts", "hybrid"}
             plan = plan_note_query(query) if lexical_mode else None
+            lexical_options = {"scoped_corpus": True} if path_admit is not None else {}
             lexical = (
-                self._fts_search(connection, plan.search_text, candidate_limit, filters)
+                self._fts_search(connection, plan.search_text, candidate_limit, filters,
+                                 **lexical_options)
                 if plan is not None
                 else []
             )
@@ -1668,7 +1721,8 @@ class NotesIndex:
                 started = time.perf_counter()
                 try:
                     shadow_rows = self._fts_search(
-                        connection, plan.shadow_text, candidate_limit, filters
+                        connection, plan.shadow_text, candidate_limit, filters,
+                        **lexical_options,
                     )
                 except Exception:
                     record_note_keywords("note_keywords_shadow_error")
@@ -1688,17 +1742,16 @@ class NotesIndex:
                 else []
             )
             tags_json = self._tags_json_column(connection)
-        fused: dict[int, tuple[float, str]] = {}
-        for rank, (section_id, _) in enumerate(lexical, start=1):
-            score, source = fused.get(section_id, (0.0, ""))
-            fused[section_id] = (score + 1.0 / (rrf_k + rank), source + "fts")
-        for rank, (section_id, _) in enumerate(semantic, start=1):
-            score, source = fused.get(section_id, (0.0, ""))
-            fused[section_id] = (score + 1.0 / (rrf_k + rank), source + "vec")
-        if not fused:
-            return []
-        suffix, filter_parameters = _where(filters)
-        with self._connect() as connection:
+            fused: dict[int, tuple[float, str]] = {}
+            for rank, (section_id, _) in enumerate(lexical, start=1):
+                score, source = fused.get(section_id, (0.0, ""))
+                fused[section_id] = (score + 1.0 / (rrf_k + rank), source + "fts")
+            for rank, (section_id, _) in enumerate(semantic, start=1):
+                score, source = fused.get(section_id, (0.0, ""))
+                fused[section_id] = (score + 1.0 / (rrf_k + rank), source + "vec")
+            if not fused:
+                return []
+            suffix, filter_parameters = _where(filters)
             rows = connection.execute(
                 "SELECT s.id AS section_id, s.heading, s.content, s.ordinal, "
                 "s.hash AS section_hash, n.path, n.title, n.tags, n.course, "
