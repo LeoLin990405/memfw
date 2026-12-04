@@ -41,7 +41,9 @@ projections out of the vault; see the 0.4.0
   Warmed medians on a synthetic 503-row trigram index were 5.83 ms for
   `迁移`, 6.32 ms for `迁移 Calibrator` and 1.43 ms for `Calibrator`
   on Python 3.11. Direct `memfw search` calls build only the search command
-  and reuse the root options and callback.
+  and reuse the root options and callback. The Unicode redaction table
+  loads on the first non-ASCII scan. Without Jieba, the search CLI returns
+  regex fallback results with a visible degraded status.
 - OKF v0.3 bundle lint, validation and import check root index metadata and
   version agreement. Normalization produces a valid migration draft with a
   root index and preserves the original status text. Wikilink conversion

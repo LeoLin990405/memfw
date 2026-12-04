@@ -16,8 +16,6 @@ from dataclasses import dataclass, field
 from math import isfinite
 from typing import Literal, Protocol, TypedDict
 
-import jieba
-
 from . import http as notes_http
 from .feedback import CandidateTrace, FeedbackStore, RetrievalTrace
 from .index import (
@@ -347,6 +345,12 @@ def _dedupe(hits: Sequence[NoteHit]) -> list[NoteHit]:
 
 def query_coverage(query: str, text: str) -> float:
     """Fraction of query terms present in a candidate, for opt-in abstention."""
+
+    try:
+        import jieba
+    except ImportError:
+        # The optional coverage check cannot establish a match without its tokenizer.
+        return 0.0
 
     def terms(value: str) -> set[str]:
         output: list[str] = []

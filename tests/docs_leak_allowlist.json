@@ -3,7 +3,7 @@
   "entries": [
     {
       "path": "CHANGELOG.md",
-      "line": 460,
+      "line": 462,
       "rule": "tailnet_domain",
       "sha256_prefix": "34945e50e15c",
       "reason": "Release notes describing Tailscale MagicDNS domain redaction behavior"
@@ -500,42 +500,42 @@
     },
     {
       "path": "src/memfw/history/redact.py",
-      "line": 107,
+      "line": 116,
       "rule": "secret_private_key",
       "sha256_prefix": "c5f7f6a47fdd",
       "reason": "Production redaction regex matching PEM private-key headers"
     },
     {
       "path": "src/memfw/history/redact.py",
-      "line": 111,
+      "line": 120,
       "rule": "secret_private_key",
       "sha256_prefix": "88bcf82f05e5",
       "reason": "Production redaction regex matching PEM private-key headers"
     },
     {
       "path": "src/memfw/history/redact.py",
-      "line": 123,
+      "line": 132,
       "rule": "secret_sk",
       "sha256_prefix": "d0af45ee64ff",
       "reason": "Production redaction regex matching API key prefixes"
     },
     {
       "path": "src/memfw/history/redact.py",
-      "line": 172,
+      "line": 181,
       "rule": "tailnet_domain",
       "sha256_prefix": "4b062a25ec5b",
       "reason": "Production redaction docstring/comment explaining Tailscale domain masking"
     },
     {
       "path": "src/memfw/history/redact.py",
-      "line": 249,
+      "line": 258,
       "rule": "home_path",
       "sha256_prefix": "6beb107daeb7",
       "reason": "Production redaction regex matching user home directory prefixes"
     },
     {
       "path": "src/memfw/history/redact.py",
-      "line": 615,
+      "line": 625,
       "rule": "tailnet_domain",
       "sha256_prefix": "7282c053f4fc",
       "reason": "Production redaction docstring/comment explaining Tailscale domain masking"

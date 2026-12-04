@@ -1026,6 +1026,7 @@ def _fts_raw(
     merged_events: list[dict[str, Any]] | None = None
     fts_errors: list[str] = []
     fts_ambiguity: list[Any] = []
+    fts_degraded = False
     supports_inc = _supports_kwarg(readonly.search_vault, "include_change_events")
     fetch_limit = (
         max(page, 50)
@@ -1050,6 +1051,7 @@ def _fts_raw(
             clearance=runtime.clearance,
             **extra_kwargs,
         )
+        fts_degraded = fts_degraded or bool(payload.get("degraded"))
         merged.extend(
             item
             for item in payload["results"]
@@ -1076,7 +1078,7 @@ def _fts_raw(
             merged_events.sort(key=lambda item: -float(item.get("score") or 0.0))
     out: dict[str, Any] = {
         "mode": "fts",
-        "degraded": False,
+        "degraded": fts_degraded,
         "errors": fts_errors,
         "model_versions": {},
         "results": merged[:fetch_limit],
