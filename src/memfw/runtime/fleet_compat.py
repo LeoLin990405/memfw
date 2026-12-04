@@ -2161,8 +2161,16 @@ class FleetCompatEngine:
         raw = snapshot.mcp.get("notes_gateway")
         if raw is None:
             return NotesGatewayState(status="unconfigured")
-        if raw != self.gateway._notes_gateway_config:
-            return NotesGatewayState(status="config_error", error_code="config_changed")
+        configured = self.gateway._notes_gateway_config
+        if raw is not configured:
+            # The factory receives typed YAML. Python equality treats true and 1 alike.
+            try:
+                matches = yaml.safe_dump(raw) == yaml.safe_dump(configured)
+            except (ValueError, TypeError, RecursionError, yaml.YAMLError):
+                matches = False
+            if not matches:
+                return NotesGatewayState(status="config_error", error_code="config_changed")
+            self.gateway._notes_gateway_config = raw
         return state
 
     def _has_remote_notes_gateway(self) -> bool:
@@ -4545,7 +4553,9 @@ class FleetCompatEngine:
             else self._runtime.total_timeout
         )
 
-        def load_config() -> tuple[Repository, VaultYamlSnapshot, RecallWiring]:
+        def load_config() -> tuple[
+            Repository, VaultYamlSnapshot, RecallWiring, NotesGatewayState | None,
+        ]:
             try:
                 repo = self._repo()
             except VaultYamlReadError as exc:
@@ -4553,18 +4563,19 @@ class FleetCompatEngine:
             except OSError:
                 raise RecallConfigError("config_unreadable") from None
             snapshot, wiring = self._runtime.fleet_recall_config(repo)
-            return repo, snapshot, wiring
+            return repo, snapshot, wiring, self._notes_state_for_snapshot(snapshot)
 
         config_deadline = started_mono + config_timeout
         repository: Repository | None = None
         vault_yaml: VaultYamlSnapshot | None = None
         recall_wiring: RecallWiring | None = None
         wiring_error: RecallAdapterError | None = None
+        gw_state = self._notes_gateway_state
         config_status, config_result = self._notes_gateway_runner.submit(
             load_config, key="recall:configuration",
         ).wait(config_deadline)
         if config_status == "ok":
-            repository, vault_yaml, recall_wiring = config_result
+            repository, vault_yaml, recall_wiring, gw_state = config_result
         elif config_status == "error":
             if not isinstance(config_result, RecallAdapterError):
                 raise config_result
@@ -4631,10 +4642,6 @@ class FleetCompatEngine:
         own_session_excluded = 0
 
         # Remote notes can overlap memory unless the request has a single worker slot.
-        gw_state = (
-            self._notes_state_for_snapshot(vault_yaml)
-            if vault_yaml is not None else self._notes_gateway_state
-        )
         injected_gw = self._notes_gateway
         has_gw_config_error = gw_state is not None and gw_state.status == "config_error"
         config_read_failed = (

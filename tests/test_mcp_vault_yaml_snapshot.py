@@ -366,13 +366,14 @@ def test_fleet_recall_rejects_invalid_generation_and_recovers(
     assert updated is not None and updated.total_timeout_seconds == 1.75
 
 
-@pytest.mark.parametrize("kind", ["oversized", "symlink"])
+@pytest.mark.parametrize("kind", ["oversized", "symlink", "timeout-boolean"])
 def test_fleet_notes_and_recall_reject_the_same_generation_and_recover(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
     kind: str,
 ) -> None:
     config = _vault_config(tmp_path)
-    config.write_bytes(_CONFIG)
+    valid = _CONFIG.replace(b"runtime:\n", b"    timeout_seconds: 1\nruntime:\n")
+    config.write_bytes(valid)
     monkeypatch.syspath_prepend(str(tmp_path))
     repo = Repository(config.parent)
     repo.add("Calibration", "Calibration guide", memory_id="synthetic-01", privacy="public")
@@ -396,22 +397,28 @@ def test_fleet_notes_and_recall_reject_the_same_generation_and_recover(
     calls = gateway._notes_gateway.calls.copy()
     assert "search" in calls and "read" in calls
     if kind == "oversized":
-        config.write_bytes(_CONFIG + b"#" + b"x" * (1_048_576 - len(_CONFIG)))
-    else:
+        config.write_bytes(valid + b"#" + b"x" * (1_048_576 - len(valid)))
+    elif kind == "symlink":
         original = config.with_suffix(".old")
         config.replace(original)
         config.symlink_to(original)
+    else:
+        config.write_bytes(valid.replace(b"timeout_seconds: 1", b"timeout_seconds: true"))
 
     rejected_notes = [call({**_QUERY, "name": name}) for name in ("notes_search", "notes_explore")]
     failed, rejected_recall = call(_RECALL)
     assert all(error and body["reason_code"] == "config_error" for error, body in rejected_notes)
     assert not failed
-    assert rejected_recall["results"] == []
-    assert rejected_recall["degraded"] == {"memory": "config_error", "notes": "config_error"}
+    if kind == "timeout-boolean":
+        assert [row["id"] for row in rejected_recall["results"]] == ["synthetic-01"]
+        assert rejected_recall["degraded"] == {"notes": "config_error"}
+    else:
+        assert rejected_recall["results"] == []
+        assert rejected_recall["degraded"] == {"memory": "config_error", "notes": "config_error"}
     assert gateway._notes_gateway.calls == calls
 
     restored = config.with_suffix(".restored")
-    restored.write_bytes(_CONFIG)
+    restored.write_bytes(valid)
     restored.replace(config)
     check_valid_requests()
     gateway.close_notes_gateway()
