@@ -10,6 +10,7 @@ import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -341,13 +342,15 @@ class Runtime:
             raise ValueError("vault root does not exist")
         return Repository(root)
 
-    def visible(self, document: MemoryDocument) -> bool:
+    def visible(
+        self, document: MemoryDocument, *, vault_yaml: VaultYamlSnapshot | None = None,
+    ) -> bool:
         """In the bound tenant and, when allowed sources are set, an allowed source.
 
         With a ``clearance``, also a privacy level it admits.
         """
 
-        return self._visible(document)
+        return self._visible(document, vault_yaml=vault_yaml)
 
     def require_visible(self, document: MemoryDocument) -> None:
         """Raise unless the caller may see ``document``.
@@ -400,17 +403,27 @@ class Runtime:
 
     legacy_privacy = _legacy_legacy_privacy
 
-    def _question_keep(self) -> Callable[[MemoryDocument], bool] | None:
+    def _question_keep(
+        self, vault_yaml: VaultYamlSnapshot | None = None,
+    ) -> Callable[[MemoryDocument], bool] | None:
         """Which open questions may label a hit: ``None`` (all) without a clearance."""
 
-        return None if self.clearance is None else self.privacy_admits
+        if self.clearance is None:
+            return None
+        return partial(self.privacy_admits, vault_yaml=vault_yaml)
 
-    def privacy_admits(self, document: MemoryDocument) -> bool:
+    def privacy_admits(
+        self, document: MemoryDocument, *, vault_yaml: VaultYamlSnapshot | None = None,
+    ) -> bool:
         """Whether the clearance admits ``document`` (always, without a clearance)."""
 
         if self.clearance is None:
             return True
-        legacy = self.legacy_privacy()
+        legacy = (
+            self.legacy_privacy()
+            if vault_yaml is None
+            else legacy_default_from_config(vault_yaml.checked_config())
+        )
         try:
             from memfw.core.catalog_admit import admit_document_privacy
         except ImportError:
@@ -429,7 +442,7 @@ class Runtime:
 
     # --- runtime options and memory_used (C5, C6) ------------------------------
 
-    def options(self) -> RuntimeOptions:
+    def options(self, *, vault_yaml: VaultYamlSnapshot | None = None) -> RuntimeOptions:
         """The usage, record-access and ``current`` slot switches (``memfw.runtime.usage``).
 
         Explicit values (``build_runtime`` arguments, i.e. ``MEMFW_USAGE_SIGNAL``
@@ -450,7 +463,7 @@ class Runtime:
                 or self._record_access is None
                 or self._context_current is not False
             ):
-                snapshot = self.vault_yaml_snapshot()
+                snapshot = self.vault_yaml_snapshot() if vault_yaml is None else vault_yaml
                 if (
                     self._options is not None and not snapshot.error_code
                     and snapshot.config is not None
@@ -523,10 +536,10 @@ class Runtime:
 
         return self.options().usage_enabled
 
-    def record_access(self) -> bool:
+    def record_access(self, *, vault_yaml: VaultYamlSnapshot | None = None) -> bool:
         """Whether search modes append ``memory_access`` events and warm hits (default on)."""
 
-        return self.options().record_access
+        return self.options(vault_yaml=vault_yaml).record_access
 
     def usage_sink(self, repository: Repository) -> UsageSink:
         """The sink for this vault: the injected one, else SQLite when enabled, else null."""
@@ -590,6 +603,8 @@ class Runtime:
         intent: str | None = None,
         search_scope: str | None = None,
         cjk_short_admission: CjkShortAdmission | None = None,
+        repository: Repository | None = None,
+        vault_yaml: VaultYamlSnapshot | None = None,
     ) -> dict[str, Any]:
         """``memory_search``: check the arguments, open the vault, run ``mode``.
 
@@ -635,7 +650,8 @@ class Runtime:
         doc_scope, _ontology_scope = resolve_scopes(cleaned_scope, search_scope)
         if source and self.allowed_sources and source not in self.allowed_sources:
             raise ValueError("source is not allowed for this account")
-        repository = self.open_repository()
+        repository = self.open_repository() if repository is None else repository
+        vault_yaml = self.vault_yaml_snapshot(repository.root) if vault_yaml is None else vault_yaml
         payload = memory_search(
             self,
             repository,
@@ -655,8 +671,11 @@ class Runtime:
             intent=intent,
             search_scope=search_scope,
             cjk_short_admission=cjk_short_admission,
+            vault_yaml=vault_yaml,
         )
-        accounting = count_vault_searchable(self._visible_vault_documents(repository))
+        accounting = count_vault_searchable(
+            self._visible_vault_documents(repository, vault_yaml=vault_yaml)
+        )
         health_kwargs: dict[str, Any] = {}
         if (
             accounting["change_event_documents"] > 0
@@ -1250,8 +1269,10 @@ class Runtime:
             )
         }
 
-    def _access_keep(self, change_event_mode: str) -> Callable[[MemoryDocument], bool] | None:
-        base = None if self.clearance is None else self.privacy_admits
+    def _access_keep(
+        self, change_event_mode: str, vault_yaml: VaultYamlSnapshot,
+    ) -> Callable[[MemoryDocument], bool] | None:
+        base = self._question_keep(vault_yaml)
         if change_event_mode == "include":
             return base
         want_event = change_event_mode == "only"
@@ -1276,6 +1297,7 @@ class Runtime:
         scope: str,
         change_event_mode: str = "exclude",
         cjk_short_admission: CjkShortAdmission | None = None,
+        vault_yaml: VaultYamlSnapshot | None = None,
     ) -> RecallOutcome:
         """Run the ``two_stage`` providers through the coordinator.
 
@@ -1339,7 +1361,7 @@ class Runtime:
 
         from .search import _supports_kwarg
 
-        vault_yaml = self.vault_yaml_snapshot(root)
+        vault_yaml = self.vault_yaml_snapshot(root) if vault_yaml is None else vault_yaml
         if vault_yaml.error_code:
             raise RecallConfigError(vault_yaml.error_code)
         provider_timeout, total_timeout, source_timeouts, inflight_cap, fanout_limit, wiring = (
@@ -1505,12 +1527,12 @@ class Runtime:
             result,
             filter_policy,
             now=moment,
-            keep=self._question_keep(),
+            keep=self._question_keep(vault_yaml),
             lifecycle=lifecycle,
         )
         errors: tuple[str, ...] = ()
-        if self.record_access():
-            keep = self._access_keep(change_event_mode)
+        if self.record_access(vault_yaml=vault_yaml):
+            keep = self._access_keep(change_event_mode, vault_yaml)
             errors = _touch_returned(repository, [hit.memory_id for hit in result.hits], keep)
 
         def evaluate_shadow(deadline: float) -> tuple[list[str], dict[str, str]]:
@@ -1958,6 +1980,7 @@ class Runtime:
         as_of: datetime | None,
         scope: str = "",
         now: datetime | None = None,
+        vault_yaml: VaultYamlSnapshot | None = None,
     ) -> dict[str, tuple[str, ...]]:
         """U2 labels for hits of the other ``memory_search`` modes (``labels: true``).
 
@@ -1987,13 +2010,17 @@ class Runtime:
         )
         self.ensure_index(repository)
         moment = now if now is not None else datetime.now(UTC)
+        wiring = (
+            self.recall_wiring(repository, vault_yaml=vault_yaml)
+            if vault_yaml is not None else None
+        )
         return open_question_labels_for(
             repository,
             memory_ids,
             policy,
             now=moment,
-            keep=self._question_keep(),
-            lifecycle=self.configured_lifecycle(repository),
+            keep=self._question_keep(vault_yaml),
+            lifecycle=self.configured_lifecycle(repository, wiring=wiring),
         )
 
     def open_question_queue(
@@ -2071,11 +2098,16 @@ class Runtime:
 
         return context_request(v, policy)
 
-    def _visible_vault_documents(self, repository: Repository) -> list[MemoryDocument]:
+    def _visible_vault_documents(
+        self, repository: Repository, *, vault_yaml: VaultYamlSnapshot,
+    ) -> list[MemoryDocument]:
         """Visible vault documents for accounting without triggering ``Path.read_bytes``."""
 
         if type(repository).list is not Repository.list:
-            return [document for document in repository.list() if self._visible(document)]
+            return [
+                document for document in repository.list()
+                if self._visible(document, vault_yaml=vault_yaml)
+            ]
         repository.assert_no_pending()
         memories_dir = repository.memories_dir
         if not memories_dir.exists():
@@ -2088,18 +2120,20 @@ class Runtime:
                 document = repository.parse(raw_text, expected_id=path.stem)
             except (MemfwError, OSError, UnicodeDecodeError):
                 continue
-            if self._visible(document):
+            if self._visible(document, vault_yaml=vault_yaml):
                 documents.append(document)
         return documents
 
-    def _legacy__visible(self, document: MemoryDocument) -> bool:
+    def _legacy__visible(
+        self, document: MemoryDocument, *, vault_yaml: VaultYamlSnapshot | None = None,
+    ) -> bool:
         """v1's rule: the bound tenant and, when set, an allowed source."""
 
         if document.tenant != self.tenant:
             return False
         if self.allowed_sources and document.source not in self.allowed_sources:
             return False
-        return self.privacy_admits(document)
+        return self.privacy_admits(document, vault_yaml=vault_yaml)
 
     _visible = _legacy__visible
 

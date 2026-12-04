@@ -16,6 +16,7 @@ import os
 import threading
 from collections.abc import Callable, Mapping, Sequence
 from datetime import datetime
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -34,6 +35,8 @@ from memfw.searchable import (
     is_change_event,
     validate_searchable_scope,
 )
+
+from .recall_adapters import RecallConfigError
 
 if TYPE_CHECKING:
     from .runtime import Runtime
@@ -767,7 +770,7 @@ def _retriever(
     runtime: Runtime, repository: Repository, vault_yaml: VaultYamlSnapshot,
 ) -> MemoryHybridRetriever:
     # ``record_access`` off (session-safe, C6): no memory_access event, no warming.
-    record = runtime.record_access()
+    record = runtime.record_access(vault_yaml=vault_yaml)
     return MemoryHybridRetriever(
         repository,
         embedder=runtime.embedder,
@@ -779,7 +782,10 @@ def _retriever(
         # MM0: a hit the clearance withholds (``_cleared_rows`` drops its row)
         # is neither warmed nor access-logged, as in ``two_stage``. No
         # clearance: none, exactly as before.
-        admit=None if runtime.clearance is None else runtime.privacy_admits,
+        admit=(
+            None if runtime.clearance is None
+            else partial(runtime.privacy_admits, vault_yaml=vault_yaml)
+        ),
         embedding_allow_remote=runtime.embedding_allow_remote(repository, vault_yaml=vault_yaml),
         legacy_privacy_default=legacy_default_from_config(vault_yaml.config),
     )
@@ -917,7 +923,8 @@ def _attach_scope_rows(
 
 
 def _withhold_private_events(
-    runtime: Runtime, repository: Repository, rows: list[dict[str, Any]]
+    runtime: Runtime, repository: Repository, rows: list[dict[str, Any]],
+    *, vault_yaml: VaultYamlSnapshot,
 ) -> list[dict[str, Any]]:
     """Drop the change-event rows the strict recall policy withholds for privacy.
 
@@ -945,7 +952,7 @@ def _withhold_private_events(
     # The same meta-index the strict resolver reads: the operator's
     # ``lifecycle_source``, else the vault's default file.
     try:
-        source = runtime.recall_wiring(repository).lifecycle_source
+        source = runtime.recall_wiring(repository, vault_yaml=vault_yaml).lifecycle_source
         lifecycle = load_lifecycle(repository.root, source)
     except Exception:  # noqa: BLE001 - a bad wiring must not widen access
         lifecycle = Lifecycle(unreadable=True)
@@ -969,15 +976,18 @@ def _withhold_private_events(
 
 
 def _withhold_private_events_in(
-    runtime: Runtime, repository: Repository, payload: dict[str, Any]
+    runtime: Runtime, repository: Repository, payload: dict[str, Any],
+    *, vault_yaml: VaultYamlSnapshot,
 ) -> None:
     """``_withhold_private_events`` on ``results`` and, when present, ``events``."""
 
     payload["results"] = _withhold_private_events(
-        runtime, repository, list(payload.get("results") or [])
+        runtime, repository, list(payload.get("results") or []), vault_yaml=vault_yaml,
     )
     if payload.get("events"):
-        payload["events"] = _withhold_private_events(runtime, repository, list(payload["events"]))
+        payload["events"] = _withhold_private_events(
+            runtime, repository, list(payload["events"]), vault_yaml=vault_yaml,
+        )
 
 
 def _filter_rows(
@@ -1155,7 +1165,7 @@ def _single_mode_channel(
             cjk_short_admission=cjk_short_admission,
         )
         rows = _build_rows(repository, result["results"], why="lexical")
-        rows = _cleared_rows(runtime, repository, rows)
+        rows = _cleared_rows(runtime, repository, rows, vault_yaml=vault_yaml)
         rows = _filter_rows(
             rows,
             only_events=(target_scope == "events"),
@@ -1181,7 +1191,7 @@ def _single_mode_channel(
                     cjk_short_admission=cjk_short_admission,
                 )["results"]
             built_events = _build_rows(repository, raw_events, why="lexical")
-            cleared_events = _cleared_rows(runtime, repository, built_events)
+            cleared_events = _cleared_rows(runtime, repository, built_events, vault_yaml=vault_yaml)
             seen_ids = {str(row["id"]) for row in rows}
             event_rows = [
                 row
@@ -1283,7 +1293,7 @@ def _single_mode_channel(
             candidate_admit=candidate_admit,
         )
         if alias_rows:
-            alias_rows = _cleared_rows(runtime, repository, alias_rows)
+            alias_rows = _cleared_rows(runtime, repository, alias_rows, vault_yaml=vault_yaml)
             alias_rows = _filter_rows(
                 alias_rows,
                 only_events=(target_scope == "events"),
@@ -1293,7 +1303,7 @@ def _single_mode_channel(
         from memfw.ontology.expand import fuse_rows
 
         rows = fuse_rows(rows, alias_rows, limit=max(page, 50))
-    rows = _cleared_rows(runtime, repository, rows)
+    rows = _cleared_rows(runtime, repository, rows, vault_yaml=vault_yaml)
     rows = _filter_rows(
         rows,
         only_events=(target_scope == "events"),
@@ -1321,7 +1331,7 @@ def _single_mode_channel(
             cjk_short_admission=cjk_short_admission,
         )
         rows = _build_rows(repository, fts_events["results"], why="lexical")
-        rows = _cleared_rows(runtime, repository, rows)
+        rows = _cleared_rows(runtime, repository, rows, vault_yaml=vault_yaml)
         rows = _filter_rows(rows, only_events=True, include_events=True)
     if len(rows) > page:
         rows = rows[:page]
@@ -1358,6 +1368,7 @@ def memory_search(
     intent: str | None = None,
     search_scope: str | None = None,
     cjk_short_admission: readonly.CjkShortAdmission | None = None,
+    vault_yaml: VaultYamlSnapshot | None = None,
 ) -> dict[str, Any]:
     """One ``memory_search`` call on the caller's open vault.
 
@@ -1368,7 +1379,10 @@ def memory_search(
     """
 
     doc_scope, ontology_scope = resolve_scopes(scope, search_scope)
+    vault_yaml = runtime.vault_yaml_snapshot(repository.root) if vault_yaml is None else vault_yaml
     if mode == "two_stage":
+        if vault_yaml.error_code:
+            raise RecallConfigError(vault_yaml.error_code)
         change_event_mode = (
             "only"
             if doc_scope == "events"
@@ -1387,6 +1401,7 @@ def memory_search(
             client_message=client_message,
             change_event_mode=change_event_mode,
             cjk_short_admission=cjk_short_admission,
+            vault_yaml=vault_yaml,
         )
         if _is_fatal_embedder_mismatch(two_stage_payload):
             _attach_scope_rows(two_stage_payload, doc_scope, None)
@@ -1410,6 +1425,7 @@ def memory_search(
                 client_message=client_message,
                 change_event_mode="only",
                 cjk_short_admission=cjk_short_admission,
+                vault_yaml=vault_yaml,
             )
             if _is_fatal_embedder_mismatch(events_payload):
                 two_stage_payload["results"] = []
@@ -1432,7 +1448,7 @@ def memory_search(
                 if message not in two_stage_payload["errors"]:
                     two_stage_payload["errors"].append(message)
             events_round_metrics = events_payload.get("recall_metrics") or {}
-        _withhold_private_events_in(runtime, repository, two_stage_payload)
+        _withhold_private_events_in(runtime, repository, two_stage_payload, vault_yaml=vault_yaml)
         _attach_scope_rows(two_stage_payload, doc_scope, events_round_metrics)
         if labels:
             _corroborate(repository, two_stage_payload["results"], app=app)
@@ -1440,7 +1456,6 @@ def memory_search(
                 _corroborate(repository, two_stage_payload["events"], app=app)
         return _knowledge_features(runtime, repository, two_stage_payload, query)
 
-    vault_yaml = runtime.vault_yaml_snapshot(repository.root)
     vault_yaml.checked_config()
     main_target = "all" if (doc_scope == "all" and mode == "fts") else (
         "events" if doc_scope == "events" else "memories"
@@ -1475,7 +1490,7 @@ def memory_search(
             "model_versions": result["model_versions"],
             "results": [],
         }
-    rows = _withhold_private_events(runtime, repository, rows)
+    rows = _withhold_private_events(runtime, repository, rows, vault_yaml=vault_yaml)
     if labels and rows:
         # Opt-in (U2): the Runtime computes them with the compat_fts policy
         # these modes filter by; without the flag rows are unchanged.
@@ -1491,6 +1506,7 @@ def memory_search(
                 else None
             ),
             scope=ontology_scope,
+            vault_yaml=vault_yaml,
         )
         for row in rows:
             row["recall_labels"] = list(found.get(str(row["id"]), ()))
@@ -1555,7 +1571,7 @@ def memory_search(
                     payload["errors"].append(text)
             if evt_alias_note and evt_alias_note not in payload["errors"]:
                 payload["errors"].append(evt_alias_note)
-    _withhold_private_events_in(runtime, repository, payload)
+    _withhold_private_events_in(runtime, repository, payload, vault_yaml=vault_yaml)
     if ambiguities:
         payload["ambiguity"] = ambiguities
     if "route" in result:
@@ -1564,7 +1580,8 @@ def memory_search(
 
 
 def _cleared_rows(
-    runtime: Runtime, repository: Repository, rows: list[dict[str, Any]]
+    runtime: Runtime, repository: Repository, rows: list[dict[str, Any]],
+    *, vault_yaml: VaultYamlSnapshot,
 ) -> list[dict[str, Any]]:
     """Drop rows the Runtime's privacy clearance does not admit (MM0).
 
@@ -1582,7 +1599,7 @@ def _cleared_rows(
             document = repository.get(str(row.get("id") or ""))
         except (MemfwError, OSError, ValueError):
             continue
-        if runtime.privacy_admits(document):
+        if runtime.privacy_admits(document, vault_yaml=vault_yaml):
             kept.append(row)
     return kept
 
@@ -1593,6 +1610,7 @@ def _search_two_stage(
     query: str,
     limit: int,
     *,
+    vault_yaml: VaultYamlSnapshot,
     source: str,
     include_history: bool,
     as_of: str | None,
@@ -1634,6 +1652,8 @@ def _search_two_stage(
     recall_kwargs: dict[str, Any] = {}
     if _supports_kwarg(runtime.recall, "change_event_mode"):
         recall_kwargs["change_event_mode"] = change_event_mode
+    if _supports_kwarg(runtime.recall, "vault_yaml"):
+        recall_kwargs["vault_yaml"] = vault_yaml
     if cjk_short_admission is not None:
         recall_kwargs["cjk_short_admission"] = cjk_short_admission
     outcome = runtime.recall(
@@ -1670,7 +1690,7 @@ def _search_two_stage(
                 document = repository.get(hit.memory_id)
             except (MemfwError, OSError, ValueError):
                 continue  # removed or unreadable since it was resolved
-            if not runtime.visible(document):
+            if not runtime.visible(document, vault_yaml=vault_yaml):
                 continue  # the policy already checked; never widen on a race
             base = dict(item or {})
             extra_why = hit.extra.get("why")
@@ -1684,7 +1704,7 @@ def _search_two_stage(
         row["providers"] = list(hit.providers)
         row["recall_labels"] = list(hit.labels)
         rows.append(row)
-    rows = _cleared_rows(runtime, repository, rows)
+    rows = _cleared_rows(runtime, repository, rows, vault_yaml=vault_yaml)
     rows = _filter_rows(
         rows,
         only_events=(change_event_mode == "only"),
