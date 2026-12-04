@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import io
 import json
 import os
@@ -367,7 +368,9 @@ def test_fleet_recall_rejects_invalid_generation_and_recovers(
     assert updated is not None and updated.total_timeout_seconds == 1.75
 
 
-@pytest.mark.parametrize("kind", ["oversized", "symlink", "open-denied", "timeout-boolean"])
+@pytest.mark.parametrize(
+    "kind", ["oversized", "symlink", "open-denied", "read-io-error", "timeout-boolean"],
+)
 def test_fleet_notes_and_recall_reject_the_same_generation_and_recover(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
     kind: str,
@@ -398,6 +401,7 @@ def test_fleet_notes_and_recall_reject_the_same_generation_and_recover(
     calls = gateway._notes_gateway.calls.copy()
     assert "search" in calls and "read" in calls
     real_open = os.open
+    real_read = os.read
     if kind == "oversized":
         config.write_bytes(valid + b"#" + b"x" * (1_048_576 - len(valid)))
     elif kind == "symlink":
@@ -411,6 +415,16 @@ def test_fleet_notes_and_recall_reject_the_same_generation_and_recover(
             return real_open(path, flags, *args, **kwargs)
 
         monkeypatch.setattr(os, "open", deny_config_read)
+    elif kind == "read-io-error":
+        expected = config.stat()
+
+        def fail_config_reads(fd: int, size: int) -> bytes:
+            info = os.fstat(fd)
+            if (info.st_dev, info.st_ino) == (expected.st_dev, expected.st_ino):
+                raise OSError(errno.EIO, "synthetic configuration storage failure")
+            return real_read(fd, size)
+
+        monkeypatch.setattr(os, "read", fail_config_reads)
     else:
         config.write_bytes(valid.replace(b"timeout_seconds: 1", b"timeout_seconds: true"))
 
@@ -428,6 +442,8 @@ def test_fleet_notes_and_recall_reject_the_same_generation_and_recover(
 
     if kind == "open-denied":
         monkeypatch.setattr(os, "open", real_open)
+    elif kind == "read-io-error":
+        monkeypatch.setattr(os, "read", real_read)
     else:
         restored = config.with_suffix(".restored")
         restored.write_bytes(valid)

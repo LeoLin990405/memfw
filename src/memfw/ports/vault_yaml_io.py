@@ -71,9 +71,11 @@ def inspect_generation(root: Path) -> tuple[VaultYamlGeneration | None, VaultYam
         return None, "config_unreadable"
 
 
-def _open_snapshot(
-    root: Path, *, read_content: bool,
+def read_config_bytes(
+    root: Path,
 ) -> tuple[bytes | None, VaultYamlGeneration | None, VaultYamlError]:
+    """Read exact bytes and verify the opened regular file within a fixed buffer."""
+
     path = root.expanduser() / "vault.yaml"
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     try:
@@ -86,7 +88,7 @@ def _open_snapshot(
     try:
         try:
             generation, error = _inspect(os.fstat(fd))
-            if error or not read_content:
+            if error:
                 return None, generation, error
             raw = bytearray()
             while len(raw) <= MAX_VAULT_YAML_BYTES:
@@ -96,7 +98,7 @@ def _open_snapshot(
                 raw.extend(chunk)
             if len(raw) > MAX_VAULT_YAML_BYTES:
                 return None, None, "config_too_large"
-            if vault_yaml_generation(os.fstat(fd)) != generation:
+            if len(raw) != generation[3] or vault_yaml_generation(os.fstat(fd)) != generation:
                 return None, None, "config_unreadable"
         finally:
             os.close(fd)
@@ -106,18 +108,10 @@ def _open_snapshot(
 
 
 def verify_readable_generation(root: Path) -> tuple[VaultYamlGeneration | None, VaultYamlError]:
-    """Verify an open for reading before an already parsed generation is reused."""
+    """Verify the content remains readable before reusing a parsed generation."""
 
-    _, generation, error = _open_snapshot(root, read_content=False)
+    _, generation, error = read_config_bytes(root)
     return generation, error
-
-
-def read_config_bytes(
-    root: Path,
-) -> tuple[bytes | None, VaultYamlGeneration | None, VaultYamlError]:
-    """Read exact bytes and verify the opened regular file within a fixed buffer."""
-
-    return _open_snapshot(root, read_content=True)
 
 
 @dataclass(frozen=True, slots=True)
