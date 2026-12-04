@@ -3,7 +3,7 @@
   "entries": [
     {
       "path": "CHANGELOG.md",
-      "line": 477,
+      "line": 490,
       "rule": "tailnet_domain",
       "sha256_prefix": "34945e50e15c",
       "reason": "Release notes describing Tailscale MagicDNS domain redaction behavior"
@@ -542,84 +542,84 @@
     },
     {
       "path": "src/memfw/meta/review_batch.py",
-      "line": 63,
+      "line": 64,
       "rule": "secret_private_key",
       "sha256_prefix": "6ed90d35fa06",
       "reason": "Production signer verification checking PEM and OpenSSH private-key markers"
     },
     {
       "path": "src/memfw/meta/review_batch.py",
-      "line": 82,
+      "line": 83,
       "rule": "secret_sk",
       "sha256_prefix": "ca1c47330db4",
       "reason": "Production signer verification handling OpenSSH hardware security key types"
     },
     {
       "path": "src/memfw/meta/review_batch.py",
-      "line": 83,
+      "line": 84,
       "rule": "secret_sk",
       "sha256_prefix": "bc20f6598ed8",
       "reason": "Production signer verification handling OpenSSH hardware security key types"
     },
     {
       "path": "src/memfw/meta/review_batch.py",
-      "line": 84,
+      "line": 85,
       "rule": "secret_sk",
       "sha256_prefix": "7bdf470b7105",
       "reason": "Production signer verification handling OpenSSH hardware security key types"
     },
     {
       "path": "src/memfw/meta/review_batch.py",
-      "line": 85,
+      "line": 86,
       "rule": "secret_sk",
       "sha256_prefix": "df8b315d06ef",
       "reason": "Production signer verification handling OpenSSH hardware security key types"
     },
     {
       "path": "src/memfw/meta/review_batch.py",
-      "line": 585,
+      "line": 552,
       "rule": "secret_sk",
       "sha256_prefix": "64c8d3af15bf",
       "reason": "Production signer verification handling OpenSSH hardware security key types"
     },
     {
       "path": "src/memfw/meta/review_batch.py",
-      "line": 606,
+      "line": 573,
       "rule": "secret_sk",
       "sha256_prefix": "e04988b7c371",
       "reason": "Production signer verification handling OpenSSH hardware security key types"
     },
     {
       "path": "src/memfw/meta/review_batch.py",
-      "line": 647,
+      "line": 614,
       "rule": "secret_private_key",
       "sha256_prefix": "b4407e50e9d2",
       "reason": "Production signer verification checking PEM and OpenSSH private-key markers"
     },
     {
       "path": "src/memfw/meta/review_batch.py",
-      "line": 684,
+      "line": 651,
       "rule": "secret_private_key",
       "sha256_prefix": "d546b417dfbc",
       "reason": "Production signer verification checking PEM and OpenSSH private-key markers"
     },
     {
       "path": "src/memfw/meta/review_batch.py",
-      "line": 686,
+      "line": 653,
       "rule": "secret_private_key",
       "sha256_prefix": "021030a69a00",
       "reason": "Production signer verification checking PEM and OpenSSH private-key markers"
     },
     {
       "path": "src/memfw/meta/review_batch.py",
-      "line": 953,
+      "line": 920,
       "rule": "secret_sk",
       "sha256_prefix": "640e2b4ec1b9",
       "reason": "Production signer verification handling OpenSSH hardware security key types"
     },
     {
       "path": "src/memfw/meta/review_batch.py",
-      "line": 1116,
+      "line": 1083,
       "rule": "secret_sk",
       "sha256_prefix": "fe8a00263489",
       "reason": "Production signer verification handling OpenSSH hardware security key types"
@@ -906,7 +906,7 @@
     },
     {
       "path": "tests/test_adapter_qdrant.py",
-      "line": 444,
+      "line": 525,
       "rule": "private_ipv4",
       "sha256_prefix": "93d3a9b25df8",
       "reason": "Synthetic RFC 1918 non-loopback rejection test fixture in Qdrant adapter test"
