@@ -495,7 +495,15 @@ def _read_vault_config(root: Path) -> Mapping[str, Any] | None:
     try:
         from memfw.core.vault_yaml import VaultYamlReadError, read_vault_yaml
     except ModuleNotFoundError as exc:
-        if (exc.name or str(exc)) not in {"memfw", "memfw.core", "memfw.core.vault_yaml"}:
+        reader_modules = {"memfw", "memfw.core", "memfw.core.vault_yaml"}
+        if exc.name is None:
+            # Source-only finders can report the absent module only in the message.
+            missing = str(exc) in reader_modules | {
+                f"No module named '{name}'" for name in reader_modules
+            }
+        else:
+            missing = exc.name in reader_modules
+        if not missing:
             raise
         return _standalone_vault_config(root)
 
