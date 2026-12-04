@@ -85,10 +85,13 @@ def points_key(vault: Path | str, vault_id: str = "") -> str:
     return vault_key(vault)
 
 
-def legacy_privacy(vault: Path) -> str:
+def _legacy_legacy_privacy(vault: Path) -> str:
     """The legacy privacy default from the current bounded vault config."""
 
     return load_vault_config(vault).legacy_privacy
+
+
+legacy_privacy = _legacy_legacy_privacy
 
 
 def _legacy_privacy_level(memory: MemoryFile, legacy: str) -> str:

@@ -124,10 +124,13 @@ def read_vault_config(vault: Path) -> AdapterVaultConfig:
     return read_adapter_vault_config(vault, yaml, legacy_default_from_config)
 
 
-def legacy_privacy(vault: Path) -> str:
+def _legacy_legacy_privacy(vault: Path) -> str:
     """The accepted vault's default for memories that lack a privacy field."""
 
     return read_vault_config(vault).legacy_privacy
+
+
+legacy_privacy = _legacy_legacy_privacy
 
 
 def _legacy_privacy_level(memory: MemoryFile, legacy: str) -> str:
