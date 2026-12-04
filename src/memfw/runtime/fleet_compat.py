@@ -1551,9 +1551,11 @@ class _FleetSearchAdmission:
     status: str = ""
     fresh_only: bool = False
 
-    def evaluate(
+    def project_row(
         self, live: _LiveMemory
     ) -> tuple[str | None, dict[str, Any], str | None]:
+        """Apply the existing policy helpers and prepare metadata for a Fleet result."""
+
         fm = live.frontmatter
         raw_tenant = fm.get("tenant")
         if not isinstance(raw_tenant, (str, type(None))) or str(raw_tenant or "") != self.tenant:
@@ -1631,7 +1633,7 @@ class _FleetSearchAdmission:
             admission = event_admission if (
                 event_admission is not None and is_change_event(live.frontmatter)
             ) else self
-            reason, _, _ = admission.evaluate(live)
+            reason, _, _ = admission.project_row(live)
             if matches and (
                 reason in ("compat_retired", "retired") or (
                     reason is not None and health.withheld_category(reason) == "retired"
@@ -2531,13 +2533,13 @@ class FleetCompatEngine:
         fetch_limit = min(50, max(limit, 20))
         caller_app = self._bound_caller_app()
         retired_matches: dict[str, str] = {}
-        ev_strict_policy = (
-            replace(strict_policy, change_event_mode="include")
-            if strict_policy is not None else None
+        event_view = (
+            replace(admission, strict_policy=replace(strict_policy, change_event_mode="include"))
+            if strict_policy is not None else admission
         )
         event_admission = (
-            replace(admission, strict_policy=ev_strict_policy)
-            if ev_strict_policy is not None and (
+            event_view
+            if strict_policy is not None and (
                 doc_scope == "all" or (doc_scope == "memories" and intent_raw == PROGRESS_INTENT)
             ) else None
         )
@@ -2657,7 +2659,7 @@ class FleetCompatEngine:
                     withheld_other += 1
                 return
 
-            reason, okf, _ = admission.evaluate(live)
+            reason, okf, _ = admission.project_row(live)
             if reason is not None:
                 count_drop_reason(reason)
                 return
@@ -2727,68 +2729,10 @@ class FleetCompatEngine:
                     )
                 except FileNotFoundError:
                     continue
-                ev_fm = live_ev.frontmatter
-                raw_ev_tenant = ev_fm.get("tenant")
-                if (
-                    not isinstance(raw_ev_tenant, (str, type(None)))
-                    or str(raw_ev_tenant or "") != self._tenant
-                ):
-                    continue
-                ev_source = (
-                    str(ev_fm.get("source") or "") if "source" in ev_fm else "manual"
-                )
-                if source and ev_source != source:
-                    continue
-                if self._allowed_sources and ev_source not in self._allowed_sources:
-                    continue
-                if not admits(clearance, live_ev.privacy_level):
-                    if ev_id not in evaluated_ids:
+                event_reason, ev_okf, _ = event_view.project_row(live_ev)
+                if event_reason is not None:
+                    if event_reason == "privacy" and ev_id not in evaluated_ids:
                         withheld_privacy += 1
-                    continue
-                ev_tags_raw = ev_fm.get("tags") or []
-                ev_tags = [str(t) for t in ev_tags_raw] if isinstance(ev_tags_raw, list) else []
-                ev_meta_item, ev_join_failed = _meta_item_for(ev_id, ev_tags, lifecycle)
-                ev_admitted, ev_privacy = _meta_privacy_admitted(
-                    live_ev.privacy_level, ev_meta_item, clearance, legacy_privacy
-                )
-                if not ev_admitted:
-                    if ev_id not in evaluated_ids:
-                        withheld_privacy += 1
-                    continue
-                if ev_join_failed:
-                    continue
-                ev_lc, ev_sup, ev_retired = _evaluate_doc_lifecycle(
-                    ev_fm,
-                    ev_meta_item,
-                    now=now,
-                    as_of=as_of_dt,
-                    include_history=bool(include_history),
-                    raw_valid_until=live_ev.raw_valid_until,
-                )
-                if ev_strict_policy is not None:
-                    ev_meta = _build_strict_memory_meta(
-                        live_ev,
-                        tags_list=ev_tags,
-                        meta_item=ev_meta_item,
-                        join_failed=ev_join_failed,
-                        eff_lc=ev_lc,
-                        sup_by=ev_sup,
-                    )
-                    if not evaluate(ev_meta, ev_strict_policy, now=now).kept:
-                        continue
-                elif ev_retired and not include_retired:
-                    continue
-                ev_okf = _okf_block(
-                    ev_fm,
-                    ev_meta_item,
-                    effective_lifecycle=ev_lc,
-                    privacy_level=ev_privacy,
-                )
-                if status_wanted and str(ev_okf.get("status") or "") != status_wanted:
-                    continue
-                if fresh_only and _is_stale_for_fresh_only(
-                    ev_fm, ev_meta_item, ev_okf, now=now, raw_valid_until=live_ev.raw_valid_until
-                ):
                     continue
                 ev_copy = dict(ev)
                 ev_copy["path"] = live_ev.rel_path
@@ -4871,7 +4815,7 @@ class FleetCompatEngine:
                     if time.monotonic() >= memory_deadline:
                         raise TimeoutError
                     fm = live.frontmatter
-                    reason, okf, sup_by = admission.evaluate(live)
+                    reason, okf, sup_by = admission.project_row(live)
                     if reason is not None:
                         if reason == "privacy":
                             withheld_privacy_ids.add(live.memory_id)
