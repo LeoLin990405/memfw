@@ -6,6 +6,9 @@ import hashlib
 import json
 import os
 import stat
+import subprocess
+import sys
+import tempfile
 import threading
 import time
 from collections.abc import Mapping
@@ -277,6 +280,92 @@ def test_blocker4_wiring_still_rejects_relative_shadow_log(tmp_path: Path) -> No
             {"runtime": {"recall": {"shadow_log": "relative.jsonl"}}},
             root=tmp_path / "vault",
         )
+
+
+@pytest.mark.parametrize("location", ["canonical", "case-alias", "outside"])
+def test_cli_shadow_path_respects_vault_directory_identity(
+    tmp_path: Path, location: str,
+) -> None:
+    tmp_path = tmp_path.resolve()
+    repository = Repository(tmp_path / "CaseVault")
+    repository.init()
+    repository.add(TITLE, QUERY, memory_id="m-ok")
+    MemoryIndex(repository.index_path).rebuild(repository)
+    alias = tmp_path / "casevault"
+    if location == "case-alias" and not alias.exists():
+        pytest.skip("filesystem is case-sensitive")
+    if location == "case-alias":
+        assert alias.samefile(repository.root)
+    locations = {
+        "canonical": repository.root,
+        "case-alias": alias,
+        "outside": tmp_path / "CaseVault-outside",
+    }
+    log = locations[location] / "new-dir" / "shadow.jsonl"
+    _write_recall(repository, {"adapter_mode": "shadow", "shadow_log": str(log)})
+    home = tmp_path / "home"
+    home.mkdir()
+    proc = subprocess.run(
+        [str(Path(sys.executable).with_name("memfw")), "search", QUERY, "--mode",
+         "two_stage", "--json", "--root", str(repository.root)],
+        env={"HOME": str(home), "PATH": os.defpath, "TMPDIR": str(tmp_path),
+             **{f"XDG_{kind}_HOME": str(home / kind.lower())
+                for kind in ("CACHE", "CONFIG", "DATA", "STATE")}},
+        capture_output=True, text=True, timeout=15, check=False,
+    )
+    if location == "outside":
+        assert proc.returncode == 0, proc.stderr
+        assert not proc.stderr
+        assert [row["id"] for row in json.loads(proc.stdout)["results"]] == ["m-ok"]
+        assert json.loads(log.read_text(encoding="utf-8"))["ids"] == ["m-ok"]
+        assert stat.S_IMODE(log.stat().st_mode) == 0o600
+        assert stat.S_IMODE(log.parent.stat().st_mode) == 0o700
+    else:
+        assert proc.returncode == 2, proc.stderr
+        assert proc.stdout == ""
+        assert proc.stderr == "error: config_error\n"
+        with pytest.raises(RecallAdapterError, match="bad_shadow_log"):
+            parse_wiring(repository.read_config(), root=repository.root)
+        assert not log.parent.exists()
+
+
+def test_shadow_log_checks_opened_ancestor_before_mkdir(tmp_path: Path) -> None:
+    tmp_path = tmp_path.resolve()
+    vault = tmp_path / "vault"
+    vault.mkdir()
+    moved = tmp_path / "outside"
+
+    def move_vault_after_validation() -> bool:
+        if vault.exists():
+            vault.rename(moved)
+        return True
+
+    with pytest.raises(RecallAdapterError, match="bad_shadow_log"):
+        append_recall_shadow(
+            moved / "missing" / "shadow.jsonl", vault=vault, query_sha256=DIGEST,
+            mode="shadow", adapter="", source="memory", ids=(), elapsed_ms=1,
+            degraded=False, reason="", may_append=move_vault_after_validation,
+        )
+    assert list(moved.iterdir()) == []
+
+
+def test_shadow_log_refuses_system_symlink_before_mkdir(tmp_path: Path) -> None:
+    if not Path("/tmp").is_symlink():
+        pytest.skip("system temporary path is not a symlink")
+    vault = _base_vault(tmp_path.resolve()).root
+    with tempfile.TemporaryDirectory(dir="/tmp") as temporary:
+        alias = Path(temporary)
+        physical = alias.resolve()
+        assert alias.samefile(physical)
+        data = dict(vault=vault, query_sha256=DIGEST, mode="shadow", adapter="",
+                    source="memory", ids=(), elapsed_ms=1, degraded=False, reason="")
+        with pytest.raises(RecallAdapterError, match="bad_shadow_log"):
+            append_recall_shadow(alias / "alias-dir" / "shadow.jsonl", **data)
+        assert not (physical / "alias-dir").exists()
+        log = physical / "real-dir" / "shadow.jsonl"
+        append_recall_shadow(log, **data)
+        assert stat.S_IMODE(log.stat().st_mode) == 0o600
+        assert stat.S_IMODE(log.parent.stat().st_mode) == 0o700
 
 
 @pytest.mark.parametrize("unsafe_component", ["ancestor_symlink", "leaf_symlink", "file"])

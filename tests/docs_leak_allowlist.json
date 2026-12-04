@@ -1557,14 +1557,14 @@
     },
     {
       "path": "tests/test_gemini3_local_ops_config_separation.py",
-      "line": 524,
+      "line": 569,
       "rule": "home_path",
       "sha256_prefix": "fd50d6a31a12",
       "reason": "Negative assertion regex for personal macOS paths without a concrete account name"
     },
     {
       "path": "tests/test_gemini3_local_ops_config_separation.py",
-      "line": 525,
+      "line": 570,
       "rule": "home_path",
       "sha256_prefix": "22da26897b6b",
       "reason": "Negative assertion regex for personal Linux paths without a concrete account name"

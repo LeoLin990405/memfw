@@ -13,13 +13,13 @@ import re
 import stat
 import threading
 import time
-from collections.abc import Callable, Iterator, Mapping, Sequence
-from contextlib import contextmanager
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from ..core.ops_config import PathInsideVaultError, directory_identity, open_directory_outside_vault
 from .recall_adapters import RecallAdapterError
 
 _HEX = re.compile(r"^[0-9a-f]{64}$")
@@ -52,12 +52,11 @@ def _utc(now: datetime | None = None) -> str:
     return value.astimezone(UTC).isoformat().replace("+00:00", "Z")
 
 
-def validate_shadow_path(path: Path, vault: Path) -> Path:
-    """Check configured path syntax without following any log components."""
-
+def _shadow_path_boundary(path: Path, vault: Path) -> tuple[Path, tuple[int, int] | None]:
     try:
         expanded = path.expanduser()
         root = vault.expanduser().resolve()
+        vault_identity = directory_identity(root)
     except (OSError, RuntimeError) as exc:
         raise RecallAdapterError("bad_shadow_log") from exc
     if not expanded.is_absolute() or not expanded.name or ".." in expanded.parts:
@@ -66,31 +65,23 @@ def validate_shadow_path(path: Path, vault: Path) -> Path:
         expanded = Path("/", *expanded.parts[1:])
     if expanded.is_relative_to(root):
         raise RecallAdapterError("bad_shadow_log")
+    return expanded, vault_identity
+
+
+def validate_shadow_path(path: Path, vault: Path) -> Path:
+    """Check syntax and vault containment without following any log components."""
+
+    expanded, vault_identity = _shadow_path_boundary(path, vault)
+    if _DIRECTORY and _NOFOLLOW:
+        try:
+            with open_directory_outside_vault(expanded, vault_identity):
+                pass
+        except PathInsideVaultError as exc:
+            raise RecallAdapterError("bad_shadow_log") from exc
+        except OSError:
+            # Filesystem failures on the optional log remain append-time errors.
+            pass
     return expanded
-
-
-@contextmanager
-def _open_parent(target: Path) -> Iterator[int]:
-    """Walk from the root fd, creating missing directories with mode 0700."""
-
-    flags = os.O_RDONLY | _DIRECTORY | _NOFOLLOW
-    parent_fd = os.open(target.anchor, flags)
-    try:
-        for name in target.parts[1:-1]:
-            try:
-                child_fd = os.open(name, flags, dir_fd=parent_fd)
-            except FileNotFoundError:
-                try:
-                    os.mkdir(name, 0o700, dir_fd=parent_fd)
-                except FileExistsError:
-                    # Another writer may have created this entry. Verify it on open.
-                    pass
-                child_fd = os.open(name, flags, dir_fd=parent_fd)
-            previous_fd, parent_fd = parent_fd, child_fd
-            os.close(previous_fd)
-        yield parent_fd
-    finally:
-        os.close(parent_fd)
 
 
 def append_recall_shadow(
@@ -138,7 +129,7 @@ def append_recall_shadow(
         raise RecallAdapterError("bad_shadow_log")
     if not (_DIRECTORY and _NOFOLLOW and _NONBLOCK):
         raise RecallAdapterError("bad_shadow_log")
-    target = validate_shadow_path(Path(path), vault)
+    target, vault_identity = _shadow_path_boundary(Path(path), vault)
     row: dict[str, Any] = {
         "adapter": adapter,
         "count": len(clean_ids),
@@ -156,7 +147,10 @@ def append_recall_shadow(
     if may_append is not None and not may_append():
         raise RecallAdapterError("shadow_log_failed")
     try:
-        with _open_parent(target) as parent_fd:
+        with open_directory_outside_vault(
+            target.parent, vault_identity, create_missing=True,
+        ) as parent_fd:
+            assert parent_fd is not None
             descriptor = os.open(target.name, flags, 0o600, dir_fd=parent_fd)
             try:
                 metadata = os.fstat(descriptor)
@@ -168,7 +162,7 @@ def append_recall_shadow(
                 os.write(descriptor, payload)
             finally:
                 os.close(descriptor)
-    except OSError as exc:
+    except (OSError, PathInsideVaultError) as exc:
         raise RecallAdapterError("bad_shadow_log") from exc
 
 

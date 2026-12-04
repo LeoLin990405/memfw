@@ -17,6 +17,7 @@ import json
 import math
 import os
 import re
+import tempfile
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -126,6 +127,7 @@ def test_resolve_cache_dir_unset_and_blank_preserve_default(tmp_path: Path) -> N
 def test_memfw_cache_dir_overrides_local_data_safely(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    tmp_path = tmp_path.resolve()
     cache_dir = tmp_path / "derived-cache"
     vault = tmp_path / "vault"
     vault.mkdir()
@@ -141,6 +143,7 @@ def test_memfw_cache_dir_overrides_local_data_safely(
 
 
 def test_resolve_cache_dir_rejects_unsafe_paths(tmp_path: Path) -> None:
+    tmp_path = tmp_path.resolve()
     vault = tmp_path / "vault"
     vault.mkdir()
     real_target = tmp_path / "real-target"
@@ -161,6 +164,48 @@ def test_resolve_cache_dir_rejects_unsafe_paths(tmp_path: Path) -> None:
     for bad in bad_values:
         with pytest.raises(ValueError):
             resolve_cache_dir(bad, vault_root=vault)
+
+
+@pytest.mark.parametrize("location", ["canonical", "case-alias", "outside"])
+@pytest.mark.parametrize("subdir", [Path(), Path("missing") / "cache"])
+def test_cache_dir_respects_vault_directory_identity(
+    tmp_path: Path, location: str, subdir: Path,
+) -> None:
+    tmp_path = tmp_path.resolve()
+    vault = tmp_path / "CaseVault"
+    vault.mkdir()
+    alias = tmp_path / "casevault"
+    if location == "case-alias" and not alias.exists():
+        pytest.skip("filesystem is case-sensitive")
+    if location == "case-alias":
+        assert alias.samefile(vault)
+    outside = tmp_path / "CaseVault-outside"
+    locations = {"canonical": vault, "case-alias": alias, "outside": outside}
+    candidate = locations[location] / subdir
+    environ = {CACHE_DIR_ENV: str(candidate)}
+    if location == "outside":
+        assert cache_root(vault_root=vault, environ=environ) == candidate
+    else:
+        with pytest.raises(ValueError, match="must live outside the vault root"):
+            cache_root(vault_root=vault, environ=environ)
+    assert not outside.exists()
+    assert list(vault.iterdir()) == []
+
+
+def test_cache_dir_refuses_system_symlink(tmp_path: Path) -> None:
+    if not Path("/tmp").is_symlink():
+        pytest.skip("system temporary path is not a symlink")
+    vault = tmp_path.resolve() / "vault"
+    vault.mkdir()
+    with tempfile.TemporaryDirectory(dir="/tmp") as temporary:
+        alias = Path(temporary)
+        physical = alias.resolve()
+        assert alias.samefile(physical)
+        with pytest.raises(ValueError, match="must not traverse a symlink"):
+            cache_root(vault_root=vault, environ={CACHE_DIR_ENV: str(alias / "cache")})
+        candidate = physical / "cache"
+        assert cache_root(vault_root=vault, environ={CACHE_DIR_ENV: str(candidate)}) == candidate
+        assert not candidate.exists()
 
 
 # ---------------------------------------------------------------------------
@@ -546,6 +591,7 @@ def test_local_ops_defaults_and_docs_contain_no_personal_data() -> None:
 def test_adversarial_symlink_intermediate_parent_and_cache_root_isolation(
     tmp_path: Path,
 ) -> None:
+    tmp_path = tmp_path.resolve()
     vault = tmp_path / "vault"
     vault.mkdir()
     real_parent = tmp_path / "real-parent"

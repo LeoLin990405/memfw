@@ -23,7 +23,8 @@ import math
 import os
 import re
 import stat
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Final
@@ -221,6 +222,61 @@ def _has_non_os_symlink_component(path: Path) -> bool:
     return False
 
 
+class PathInsideVaultError(ValueError):
+    """A directory in the opened path has the vault's filesystem identity."""
+
+
+def directory_identity(path: Path) -> tuple[int, int] | None:
+    """Return a directory's device and inode, if it already exists."""
+
+    try:
+        metadata = path.stat()
+    except FileNotFoundError:
+        return None
+    return metadata.st_dev, metadata.st_ino
+
+
+@contextmanager
+def open_directory_outside_vault(
+    path: Path, vault_identity: tuple[int, int] | None, *, create_missing: bool = False,
+) -> Iterator[int | None]:
+    """Walk an absolute directory path via fds and refuse the vault before any mkdir.
+
+    A read-only walk yields None at the first missing component. A creating walk
+    makes missing directories with mode 0700 and yields the opened destination.
+    """
+
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    directory_fd = os.open(path.anchor, flags)
+    try:
+        parts = iter(path.parts[1:])
+        while True:
+            if vault_identity is not None:
+                metadata = os.fstat(directory_fd)
+                if (metadata.st_dev, metadata.st_ino) == vault_identity:
+                    raise PathInsideVaultError
+            name = next(parts, None)
+            if name is None:
+                break
+            try:
+                child_fd = os.open(name, flags, dir_fd=directory_fd)
+            except FileNotFoundError:
+                if not create_missing:
+                    yield None
+                    return
+                try:
+                    os.mkdir(name, 0o700, dir_fd=directory_fd)
+                except FileExistsError:
+                    # Another writer created this entry. Verify it on open.
+                    pass
+                child_fd = os.open(name, flags, dir_fd=directory_fd)
+            previous_fd, directory_fd = directory_fd, child_fd
+            os.close(previous_fd)
+        yield directory_fd
+    finally:
+        os.close(directory_fd)
+
+
 def _safe_dir_path(
     raw: Any,
     *,
@@ -296,15 +352,20 @@ def resolve_cache_dir(
     candidate = _expand_path_checked(trimmed, field_name=source_name)
     if not candidate.is_absolute():
         raise ValueError(f"{source_name} must be an absolute path")
-    if _has_non_os_symlink_component(candidate):
+    if not _no_symlink_from(Path(candidate.anchor), candidate):
         raise ValueError(f"{source_name} must not traverse a symlink")
     if vault_root is not None:
         resolved_vault = Path(vault_root).expanduser().resolve()
-        resolved_candidate = candidate.resolve()
-        if resolved_candidate == resolved_vault or resolved_candidate.is_relative_to(
-            resolved_vault
-        ):
+        directory = Path("/", *candidate.parts[1:]) if candidate.anchor == "//" else candidate
+        if directory.is_relative_to(resolved_vault):
             raise ValueError(f"{source_name} must live outside the vault root")
+        try:
+            with open_directory_outside_vault(directory, directory_identity(resolved_vault)):
+                pass
+        except PathInsideVaultError as exc:
+            raise ValueError(f"{source_name} must live outside the vault root") from exc
+        except OSError as exc:
+            raise ValueError(f"{source_name} must be a traversable directory path") from exc
     return candidate
 
 
