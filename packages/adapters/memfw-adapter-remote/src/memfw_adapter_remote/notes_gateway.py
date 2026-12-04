@@ -109,7 +109,7 @@ def _parse_legacy_privacy(raw: Any) -> str:
     return norm
 
 
-def _validate_read_path(path: Any, *, collection: str) -> str:
+def _validate_read_path(path: Any) -> str:
     if not isinstance(path, str):
         raise ValueError("invalid note path")
     stripped = path.strip()
@@ -124,11 +124,10 @@ def _validate_read_path(path: Any, *, collection: str) -> str:
         raise ValueError("invalid note path")
     if is_forbidden_collection(stripped):
         raise ValueError("forbidden_collection")
-    rel = _safe_relative_path(stripped, collection=collection)
-    if rel is None or any(ch in rel for ch in _FORBIDDEN_PATH_CHARS):
+    # Search paths are already relative to the collection.
+    rel = _safe_relative_path(stripped, collection="")
+    if rel is None:
         raise ValueError("invalid note path")
-    if is_forbidden_collection(rel):
-        raise ValueError("forbidden_collection")
     return rel
 
 
@@ -531,9 +530,9 @@ class RemoteNotesGateway:
         return hits
 
     def read(self, path: str) -> str:
-        """Read full Markdown text for one note path, capped at 300 KiB."""
+        """Read Markdown for a collection-relative note path, capped at 300 KiB."""
 
-        rel_path = _validate_read_path(path, collection=self.settings.collection)
+        rel_path = _validate_read_path(path)
         timeout = self.settings.timeout_seconds
 
         if self.settings.backend == "qmd-http":
