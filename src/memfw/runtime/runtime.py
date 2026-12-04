@@ -1142,7 +1142,7 @@ class Runtime:
         root = repository.root if repository is not None else self.root
         snapshot = self.vault_yaml_snapshot(root) if vault_yaml is None else vault_yaml
         if snapshot.error_code:
-            raise RecallConfigError(snapshot.error_code)
+            raise RecallConfigError("bad_config", diagnostic=snapshot.error_code)
         if snapshot.generation is None:
             return RecallWiring()
         generation = (root, snapshot.generation)
@@ -1363,7 +1363,7 @@ class Runtime:
 
         vault_yaml = self.vault_yaml_snapshot(root) if vault_yaml is None else vault_yaml
         if vault_yaml.error_code:
-            raise RecallConfigError(vault_yaml.error_code)
+            raise RecallConfigError("bad_config", diagnostic=vault_yaml.error_code)
         provider_timeout, total_timeout, source_timeouts, inflight_cap, fanout_limit, wiring = (
             self._resolved_recall_limits(repository, vault_yaml=vault_yaml)
         )

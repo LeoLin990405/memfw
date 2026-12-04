@@ -22,7 +22,7 @@ from memfw.core.repository import Repository
 from memfw.index import MemoryIndex
 from memfw.notes import NotesIndex
 from memfw.runtime import build_runtime
-from memfw.runtime.recall_adapters import RecallAdapterError
+from memfw.runtime.recall_adapters import RecallAdapterError, RecallConfigError
 from memfw.runtime.recall_wiring import NotesWiring, RecallWiring, parse_wiring
 
 NOW = datetime.now(UTC)
@@ -381,12 +381,21 @@ def test_a_vault_yaml_that_cannot_be_read_fails_closed(tmp_path: Path, damage: s
             pytest.skip("root ignores file modes")
         config.chmod(0)
     try:
-        with pytest.raises(RecallAdapterError) as search:
+        with pytest.raises(RecallConfigError) as search:
             runtime.search("backup target", limit=10, mode="two_stage", policy="strict")
         assert search.value.code == "bad_config"
-        with pytest.raises(RecallAdapterError) as context:
+        assert search.value.diagnostic == "config_unreadable"
+        with pytest.raises(RecallConfigError) as context:
             runtime.context_pack(repository, policy_name="strict", limit_tokens=2000)
         assert context.value.code == "bad_config"
+        assert context.value.diagnostic == "config_unreadable"
+        with pytest.raises(RecallConfigError) as recall:
+            runtime.recall(
+                repository, "backup target", limit=10, policy_name="strict", source="auto",
+                include_history=False, as_of=None, scope="memories",
+            )
+        assert recall.value.code == "bad_config"
+        assert recall.value.diagnostic == "config_unreadable"
     finally:
         config.chmod(0o644)
     assert runtime._recall_wiring is None  # never cached: the next call reads again

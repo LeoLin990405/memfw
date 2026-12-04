@@ -1382,7 +1382,7 @@ def memory_search(
     vault_yaml = runtime.vault_yaml_snapshot(repository.root) if vault_yaml is None else vault_yaml
     if mode == "two_stage":
         if vault_yaml.error_code:
-            raise RecallConfigError(vault_yaml.error_code)
+            raise RecallConfigError("bad_config", diagnostic=vault_yaml.error_code)
         change_event_mode = (
             "only"
             if doc_scope == "events"

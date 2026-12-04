@@ -66,9 +66,15 @@ class RecallAdapterError(ValueError):
 
 
 class RecallConfigError(RecallAdapterError):
-    """An operator setting that failed validation before recall started."""
+    """An operator setting rejected before recall, with a fixed internal diagnostic."""
 
     public_code: Final = "config_error"
+
+    def __init__(
+        self, code: str, *, diagnostic: str | None = None, message: str | None = None,
+    ) -> None:
+        super().__init__(code, message=message)
+        self.diagnostic = code if diagnostic is None else diagnostic
 
 
 @dataclass(frozen=True, slots=True)
