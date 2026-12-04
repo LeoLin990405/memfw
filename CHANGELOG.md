@@ -20,8 +20,8 @@ projections out of the vault; see the 0.4.0
 ### Fixed
 
 - Fleet compatibility keeps the v0.8.0 MCP tool listing byte-for-byte when
-  `mcp.notes_gateway` is absent. Conversation window sizes accept zero and reject
-  negative values at call time.
+  `mcp.notes_gateway` is omitted or null. Conversation window sizes accept zero
+  and reject negative values at call time.
 - Fleet recall starts the total deadline at request entry, including any
   budget snapshot refresh, and gives all sources a shared worker limit.
   The notes deadline is the earliest of the notes source, gateway and total
@@ -64,12 +64,23 @@ projections out of the vault; see the 0.4.0
 
 ### Upgrade notes
 
-- Keep the current `fleet_compat` setting. With notes gateway configuration
-  absent, legacy routing stays in effect. To opt in, configure the factory,
-  review its clearance, and set a finite timeout above zero and at most 300
-  seconds. Omit the timeout to use its default. A null gateway or timeout
-  returns `config_error`. Keep `vault.yaml` readable and within 1,048,576 bytes.
-  Remove the gateway stanza and restart MCP to roll back its routing.
+- Keep the current `fleet_compat` setting. Omit `mcp.notes_gateway` or set it to `null`
+  to keep legacy routing. Both forms return `not_supported` from `notes_search`
+  and `notes_explore`. To opt in, configure the factory, review its clearance,
+  and set a finite timeout above zero and at most 300 seconds. Omit the timeout
+  to use its default. A null `timeout_seconds` returns `config_error`. Keep
+  `vault.yaml` readable and within 1,048,576 bytes. Remove the gateway stanza
+  and restart MCP to roll back its routing.
+- An explicit `--app` takes precedence in Fleet compatibility mode. Otherwise,
+  a nonblank `MEMFW_APP` takes precedence over `FLEET_MEMORY_APP`.
+  Use `mcp.app_aliases` to add or override built-in caller aliases.
+- Fleet path readers still accept the `fleet-memory/` and `fleet-memory-legacy/`
+  prefixes. Add older collection prefixes under `mcp.legacy_path_prefixes`.
+  `memory_status` reports `oldest_pending_days` in whole days, rounded down.
+  Backlog alerts still compare the fractional age to the configured threshold.
+- Install `memfw-adapter-remote` separately in the same Python environment as
+  memfw before enabling its recall adapter or notes gateway factory.
+  [Remote adapter setup](packages/adapters/memfw-adapter-remote/README.md)
 - Default OKF exports stay byte-compatible with v0.8.0. Choose
   `--okf-version 0.3` explicitly. Review both new imports and existing staged
   candidates under the stricter classification rules before approval.
