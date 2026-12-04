@@ -101,9 +101,11 @@ from these keys.
   interval for resolving hits. Fleet recall measures its total deadline from
   request entry. It validates a budget snapshot at gateway startup and
   refreshes it when the configuration file identity, modification time,
-  status-change time or size changes. A refresh uses the last validated total budget, or the default
-  when no explicit total has been validated. Once read, the new limit applies
-  from the original request start. Invalid recall settings report
+  status-change time or size changes. A refresh uses the last validated total
+  budget, or the default when no explicit total has been validated. Once read,
+  the new limit applies from the original request start. `vault.yaml` has a
+  1,048,576-byte limit. An unreadable or oversized current version returns
+  `config_error` before a gateway call. Invalid recall settings also report
   `config_error` without echoing configuration values.
   For its notes gateway, the earliest notes source, gateway, or total
   deadline wins. `max_inflight` limits actual workers across overlapping
@@ -116,7 +118,9 @@ from these keys.
   A null `timeout_seconds` produces `config_error`.
   Omit `mcp.notes_gateway` or set it to `null` to disable the gateway.
   Both forms return the same `not_supported` responses from `notes_search`
-  and `notes_explore`.
+  and `notes_explore` when they select QMD. Removing the stanza or setting it
+  to `null` takes effect on the next request. Restart MCP after changing the
+  gateway factory or its options.
   The factory accepts one options mapping and
   provides `search(query, limit)` and `read(path)`.
   The gateway defaults to public/shared clearance, intersected with the
@@ -124,8 +128,7 @@ from these keys.
   fraction of query terms found in each hit's visible title and snippet.
 - Check new gateway wiring with `tools/list`, `notes_search`, `notes_explore`
   and `recall` using a synthetic public note. Check the server log for
-  `shadow_log_failed` and inspect the shadow file separately. Remove the
-  gateway stanza and restart MCP to restore default routing. Set
+  `shadow_log_failed` and inspect the shadow file separately. Set
   `adapter_mode: "off"` to stop evaluating adapters.
 
 ## 3. Security & Privacy Invariants

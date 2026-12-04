@@ -51,7 +51,12 @@ from .models import (
     fold_temporal_aliases,
     utc_now,
 )
-from .vault_yaml import read_vault_yaml
+from .vault_yaml import (
+    MAX_VAULT_YAML_BYTES,
+    VaultYamlReadError,
+    read_vault_yaml,
+    read_vault_yaml_bytes,
+)
 
 _ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$")
 _HASH_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -306,6 +311,8 @@ class Repository(
         if not isinstance(config, dict):
             raise IntegrityError("Vault configuration must be a YAML mapping")
         candidate = yaml.safe_dump(config, allow_unicode=True, sort_keys=False).encode("utf-8")
+        if len(candidate) > MAX_VAULT_YAML_BYTES:
+            raise VaultYamlReadError("config_too_large")
         try:
             parsed = yaml.safe_load(candidate.decode("utf-8"))
         except yaml.YAMLError as exc:
@@ -316,7 +323,7 @@ class Repository(
         # The vault-relative checks (roots not containing the vault or the blob
         # root) need the vault path, which the static validator does not have.
         validate_attachment_config(parsed, vault=self.root)
-        before = self.config_path.read_bytes() if self.config_path.exists() else b""
+        before = read_vault_yaml_bytes(self.root) or b""
         if before == candidate:
             return
         self._atomic_write(self.config_path, candidate)

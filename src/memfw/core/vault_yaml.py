@@ -99,25 +99,21 @@ def _file_snapshot(info: os.stat_result) -> VaultYamlSnapshot:
     return VaultYamlSnapshot(generation=generation)
 
 
-def read_vault_yaml(root: Path) -> VaultYamlSnapshot:
-    """Read regular UTF-8 YAML with one bounded, no-follow file descriptor."""
-
+def _read_bytes(root: Path) -> tuple[bytes | None, VaultYamlSnapshot]:
     path = Path(root).expanduser() / "vault.yaml"
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     try:
         fd = os.open(path, flags)
     except (FileNotFoundError, NotADirectoryError):
-        return VaultYamlSnapshot()
+        return None, VaultYamlSnapshot()
     except (OSError, ValueError):
-        return VaultYamlSnapshot(error_code="config_unreadable")
+        return None, VaultYamlSnapshot(error_code="config_unreadable")
 
-    generation = None
     try:
         try:
             observed = _file_snapshot(os.fstat(fd))
             if observed.error_code:
-                return observed
-            generation = observed.generation
+                return None, observed
             raw = bytearray()
             while len(raw) <= MAX_VAULT_YAML_BYTES:
                 chunk = os.read(fd, min(65536, MAX_VAULT_YAML_BYTES + 1 - len(raw)))
@@ -125,14 +121,31 @@ def read_vault_yaml(root: Path) -> VaultYamlSnapshot:
                     break
                 raw.extend(chunk)
             if len(raw) > MAX_VAULT_YAML_BYTES:
-                return VaultYamlSnapshot(error_code="config_too_large")
-            if vault_yaml_generation(os.fstat(fd)) != generation:
-                return VaultYamlSnapshot(error_code="config_unreadable")
+                return None, VaultYamlSnapshot(error_code="config_too_large")
+            if vault_yaml_generation(os.fstat(fd)) != observed.generation:
+                return None, VaultYamlSnapshot(error_code="config_unreadable")
         finally:
             os.close(fd)
     except OSError:
-        return VaultYamlSnapshot(error_code="config_unreadable")
+        return None, VaultYamlSnapshot(error_code="config_unreadable")
+    return bytes(raw), observed
 
+
+def read_vault_yaml_bytes(root: Path) -> bytes | None:
+    """Read exact config bytes for transaction backups and hashes."""
+    raw, snapshot = _read_bytes(root)
+    if snapshot.error_code:
+        raise VaultYamlReadError(snapshot.error_code)
+    return raw
+
+
+def read_vault_yaml(root: Path) -> VaultYamlSnapshot:
+    """Read regular UTF-8 YAML with one bounded, no-follow file descriptor."""
+    raw, snapshot = _read_bytes(root)
+    if raw is None:
+        return snapshot
+
+    generation = snapshot.generation
     try:
         parsed = yaml.load(raw.decode("utf-8"), Loader=UniqueSafeLoader)
     except (ValueError, TypeError, RecursionError, yaml.YAMLError):

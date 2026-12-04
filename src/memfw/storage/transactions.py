@@ -16,6 +16,7 @@ from typing import Any, Concatenate, ParamSpec, TypeVar, cast
 from ..core.context import RepositoryHost
 from ..core.errors import IntegrityError
 from ..core.models import EventKind, Tier
+from ..core.vault_yaml import MAX_VAULT_YAML_BYTES, VaultYamlReadError, read_vault_yaml_bytes
 
 P = ParamSpec("P")
 R = TypeVar("R")
@@ -69,7 +70,7 @@ def _serialized(
                 "archive_id": str(args[0]) if operation == "cold_archive" and args else None,
             }
             if operation == "configure":
-                before_config = self.config_path.read_bytes() if self.config_path.exists() else b""
+                before_config = read_vault_yaml_bytes(self.root) or b""
                 manifest["before_config_b64"] = base64.b64encode(before_config).decode("ascii")
                 manifest["before_config_hash"] = hashlib.sha256(before_config).hexdigest()
             self._atomic_write(
@@ -144,7 +145,11 @@ class TransactionMixin:
                 continue
             relative = path.relative_to(self.root)
             try:
-                body: bytes | None = path.read_bytes()
+                body = (
+                    read_vault_yaml_bytes(self.root)
+                    if path == self.config_path
+                    else path.read_bytes()
+                )
             except OSError as exc:
                 # An atomic-write temporary (``*.tmp``) renamed or removed by a
                 # concurrent writer after the walk listed it was never part of
@@ -401,11 +406,7 @@ class TransactionMixin:
 
                         remove_memory_from_archives(self, memory_id)
             if manifest.get("operation") == "configure":
-                config_hash = (
-                    hashlib.sha256(self.config_path.read_bytes()).hexdigest()
-                    if self.config_path.exists()
-                    else hashlib.sha256(b"").hexdigest()
-                )
+                config_hash = hashlib.sha256(read_vault_yaml_bytes(self.root) or b"").hexdigest()
                 committed_hashes = {
                     event.details.get("after_config_hash")
                     for event in event_list
@@ -415,6 +416,8 @@ class TransactionMixin:
                     before_config = base64.b64decode(
                         manifest.get("before_config_b64", ""), validate=True
                     )
+                    if len(before_config) > MAX_VAULT_YAML_BYTES:
+                        raise VaultYamlReadError("config_too_large")
                     if before_config:
                         self._atomic_write(self.config_path, before_config)
                     else:

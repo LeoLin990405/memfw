@@ -40,9 +40,10 @@ projections out of the vault; see the 0.4.0
   rules before logging.
 - Configured notes gateways use `search` and `read`. Gateway failures return
   fixed reason codes, and other tools remain available. YAML equivalent keys
-  are recognized. QMD coverage filters admitted hits. Fleet routing and the
-  notes gateway share a `vault.yaml` snapshot capped at 1 MiB. Unreadable and
-  oversized files produce `config_error`.
+  are recognized. QMD coverage filters admitted hits. Startup validation,
+  recall, notes routing, concept aliases and clearance use bounded `vault.yaml`
+  snapshots with a 1 MiB limit. Unreadable or oversized files return
+  `config_error` before a gateway call.
 - Trigram search uses caller-admitted records for CJK short-word relevance
   statistics and retains numeric raw scores and visible segmentation fallback.
   Warmed medians on a synthetic 503-row trigram index were 5.83 ms for
@@ -69,8 +70,9 @@ projections out of the vault; see the 0.4.0
   and `notes_explore`. To opt in, configure the factory, review its clearance,
   and set a finite timeout above zero and at most 300 seconds. Omit the timeout
   to use its default. A null `timeout_seconds` returns `config_error`. Keep
-  `vault.yaml` readable and within 1,048,576 bytes. Remove the gateway stanza
-  and restart MCP to roll back its routing.
+  `vault.yaml` readable and within 1,048,576 bytes. Restart MCP after changing
+  the gateway factory or its options. Removing the stanza disables the gateway
+  for subsequent requests.
 - An explicit `--app` takes precedence in Fleet compatibility mode. Otherwise,
   a nonblank `MEMFW_APP` takes precedence over `FLEET_MEMORY_APP`.
   Use `mcp.app_aliases` to add or override built-in caller aliases.
