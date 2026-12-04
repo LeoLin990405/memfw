@@ -2334,7 +2334,9 @@ def test_fleet_recall_deadline_covers_live_processing(
         event = SimpleNamespace(memory_id="mem-cal-01")
         kernel = SimpleNamespace(
             providers={"fts": None},
-            search=lambda *_args: SimpleNamespace(scope=(), hits=(), events=(event,)),
+            search=lambda *_args: SimpleNamespace(
+                scope=(), hits=(), events=(event,), _admission_rejections=(),
+            ),
         )
         monkeypatch.setattr(gateway.runtime, "build_recall_kernel", lambda *_a, **_kw: kernel)
         arguments["intent"] = "progress"
