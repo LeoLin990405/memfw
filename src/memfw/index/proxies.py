@@ -305,7 +305,6 @@ class ProxyIndex:
         never write back text a purge removed.
         """
 
-        ensure_private_dir(self.path.parent)
         temporary = self.path.with_name(f".{self.path.name}.{secrets.token_hex(8)}.tmp")
         # The identity and the fingerprint are read before the proxies.
         identity = vault_identity(repository)
@@ -317,6 +316,7 @@ class ProxyIndex:
         segment: Callable[[str], list[str]] | None = (
             None if tokenizer == "trigram" else jieba_segmenter()
         )
+        ensure_private_dir(self.path.parent, vault_root=repository.root)
         connection: sqlite3.Connection | None = None
         try:
             os.close(os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))

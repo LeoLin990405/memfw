@@ -555,11 +555,13 @@ class SqliteProjectionStore:
                 raise EdgeError("refusing to write the edge projection inside the vault")
         if target.is_symlink():
             raise EdgeError("refusing a symlinked edge projection")
-        if not target.parent.exists():
-            try:
-                ensure_private_dir(target.parent)
-            except NotADirectoryError as exc:
-                raise EdgeError(str(exc)) from exc
+        try:
+            if self.forbid is not None or not target.parent.exists():
+                ensure_private_dir(target.parent, vault_root=self.forbid, tighten=False)
+        except PathInsideVaultError as exc:
+            raise EdgeError("refusing to write the edge projection inside the vault") from exc
+        except NotADirectoryError as exc:
+            raise EdgeError(str(exc)) from exc
         temporary = target.with_name(f".{target.name}.{secrets.token_hex(8)}.tmp")
         flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0)
         os.close(os.open(temporary, flags, 0o600))

@@ -501,11 +501,14 @@ def rebuild(
             collect(repository, rules),
         ),
     )
-    if not target.parent.exists():
-        try:
-            ensure_private_dir(target.parent)
-        except NotADirectoryError as exc:
-            raise CorroborationError(str(exc)) from exc
+    try:
+        ensure_private_dir(target.parent, vault_root=vault, tighten=False)
+    except PathInsideVaultError as exc:
+        raise CorroborationError(
+            "refusing to write the corroboration projection inside the vault"
+        ) from exc
+    except NotADirectoryError as exc:
+        raise CorroborationError(str(exc)) from exc
     temporary = target.with_name(f".{target.name}.{secrets.token_hex(8)}.tmp")
     # Private from the first byte; O_EXCL refuses a planted file or symlink.
     flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0)

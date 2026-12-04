@@ -53,14 +53,14 @@ import os
 import re
 import stat
 import time
-from collections.abc import Callable, Mapping, Sequence
-from contextlib import AbstractContextManager, ExitStack
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import AbstractContextManager, ExitStack, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Final, Protocol, TypeVar
 
 from .errors import IntegrityError, MemfwError
-from .ops_config import resolve_cache_dir
+from .ops_config import directory_identity, open_directory_outside_vault, resolve_cache_dir
 
 _T = TypeVar("_T")
 
@@ -98,7 +98,9 @@ def cache_root(
         if env_cache is not None:
             return env_cache
         home = Path.home()
-    default_cache = home / DATA_ROOT
+    # HOME may already refer to the same directory through a system alias. The
+    # default layout also allows installations to relocate the cache by symlink.
+    default_cache = (home.expanduser().resolve() / DATA_ROOT).resolve()
     if vault_root is not None:
         resolve_cache_dir(default_cache, environ={}, vault_root=vault_root)
     return default_cache
@@ -133,24 +135,56 @@ def projection_file(
     base = cache_root(
         home=home, cache_dir=cache_dir, environ=environ, vault_root=Path(root)
     )
-    return base / kind / f"{vault_key(root)}.sqlite3"
+    directory = base / kind
+    # Appending a kind can enter the vault even when the cache root itself is
+    # outside it. Check each opened component, including case-insensitive names.
+    resolve_cache_dir(directory, environ={}, vault_root=Path(root))
+    return directory / f"{vault_key(root)}.sqlite3"
 
 
-def ensure_private_dir(path: Path) -> None:
+def ensure_private_dir(
+    path: Path, *, vault_root: Path | None = None, tighten: bool = True
+) -> None:
     """Create ``path`` (and parents) with mode 0700; refuse a symlink or a non-directory.
 
-    An existing directory the current user owns is tightened to 0700 (its
-    parents are left alone; a directory owned by someone else is not touched).
+    With ``vault_root``, reject its directory identity before creating any child.
+    An existing directory the current user owns is tightened to 0700 unless
+    ``tighten`` is false. Existing ancestors and directories owned by someone
+    else are left alone.
     Raises ``NotADirectoryError``.
     """
+
+    if vault_root is not None:
+        with open_private_projection_directory(path, vault_root, tighten=tighten):
+            pass
+        return
 
     path.mkdir(mode=0o700, parents=True, exist_ok=True)
     if path.is_symlink() or not path.is_dir():
         raise NotADirectoryError("projection directory is not a directory")
     info = os.lstat(path)
-    getuid = getattr(os, "getuid", None)
-    if stat.S_IMODE(info.st_mode) != 0o700 and (getuid is None or info.st_uid == getuid()):
+    if tighten and _needs_private_mode(info):
         os.chmod(path, 0o700)
+
+
+def _needs_private_mode(info: os.stat_result) -> bool:
+    getuid = getattr(os, "getuid", None)
+    return stat.S_IMODE(info.st_mode) != 0o700 and (getuid is None or info.st_uid == getuid())
+
+
+@contextmanager
+def open_private_projection_directory(
+    path: Path, vault_root: Path, *, tighten: bool = True
+) -> Iterator[int]:
+    """Open the checked projection directory for descriptor-relative file operations."""
+
+    with open_directory_outside_vault(
+        path.absolute(), directory_identity(vault_root), create_missing=True
+    ) as directory_fd:
+        assert directory_fd is not None
+        if tighten and _needs_private_mode(os.fstat(directory_fd)):
+            os.fchmod(directory_fd, 0o700)
+        yield directory_fd
 
 
 #: The meta-table keys a projection stores its vault identity under.
@@ -369,6 +403,7 @@ __all__ = [
     "VaultIdentity",
     "vault_identity",
     "ensure_private_dir",
+    "open_private_projection_directory",
     "cache_root",
     "projection_dir",
     "projection_file",

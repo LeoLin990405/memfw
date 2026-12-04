@@ -495,7 +495,7 @@ class Runtime:
             return NullUsageSink()
         from memfw.usage import SqliteUsageSink, projection_path
 
-        return SqliteUsageSink(projection_path(repository.root))
+        return SqliteUsageSink(projection_path(repository.root), vault_root=repository.root)
 
     def memory_used(self, ids: object, session_ref: object, *, app: str) -> dict[str, Any]:
         """``memory_used``: record one usage signal; never touch a memory or the vault.

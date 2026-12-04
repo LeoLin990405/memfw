@@ -19,7 +19,13 @@ import yaml
 from filelock import FileLock
 
 from memfw.core.epistemic import EvidenceClass
-from memfw.core.local_data import ensure_private_dir, projection_dir, vault_key
+from memfw.core.local_data import (
+    ensure_private_dir,
+    open_private_projection_directory,
+    projection_dir,
+    vault_key,
+)
+from memfw.core.ops_config import PathInsideVaultError
 from memfw.history.redact import make_mature_secret_scanner
 from memfw.history.transcripts import check_private_location
 from memfw.ports.privacy import privacy_value
@@ -222,9 +228,15 @@ def append_shadow_event(
     )
 
     try:
-        ensure_private_dir(target.parent)
         flags = os.O_CREAT | os.O_APPEND | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0)
-        fd = os.open(target, flags, 0o600)
+        if vault is None:
+            ensure_private_dir(target.parent)
+            fd = os.open(target, flags, 0o600)
+        else:
+            with open_private_projection_directory(target.parent, vault) as directory_fd:
+                fd = os.open(target.name, flags, 0o600, dir_fd=directory_fd)
+    except PathInsideVaultError as exc:
+        raise StagingError("shadow log location is inside the vault") from exc
     except OSError as exc:
         if exc.errno == errno.ELOOP:
             raise StagingError("shadow log must not be a symlink") from None
@@ -234,10 +246,7 @@ def append_shadow_event(
         info = os.fstat(fd)
         if not stat.S_ISREG(info.st_mode):
             raise StagingError("shadow log is not a regular file")
-        try:
-            os.fchmod(fd, 0o600)
-        except OSError:
-            os.chmod(target, 0o600)
+        os.fchmod(fd, 0o600)
         fcntl.flock(fd, fcntl.LOCK_EX)
         try:
             view = memoryview(encoded)
