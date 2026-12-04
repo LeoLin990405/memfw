@@ -17,8 +17,8 @@ from memfw.index import MemoryIndex, readonly
 from memfw.mcp.server import Gateway
 from memfw.ports.types import Candidate, RecallBudget
 from memfw.recall import Coordinator, FilterPolicy, MemoryMeta, ProviderConfig, RecallResult
+from memfw.runtime import fleet_compat as fleet_module
 from memfw.runtime import recall_shadow
-from memfw.runtime import runtime as runtime_module
 from tests.test_cursor_081_shadowlog_hold import ONLY_IDS, _read_shadow_row
 from tests.test_recall_coordinator import FakeProvider, MetaResolver
 from tests.test_wire_fleet_notes_gateway import _call_tool
@@ -125,6 +125,50 @@ def test_fleet_recall_since_admission_uses_adapter_candidate_budget(
         0: (1, 1, 1, 1), 19: (20, 20, 1, 1), 20: (21, 21, 1, 1), 48: (49, 49, 1, 1),
         49: (50, 50, 1, 1), 50: (50, 50, 0, 0), 51: (50, 50, 0, 0),
     }
+
+
+@pytest.mark.parametrize("query", ["Calibration", "迁移 Calibrator"], ids=["english", "mixed-cjk"])
+def test_fleet_recall_reports_withheld_adapter_ids_once_across_rounds(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch, query: str,
+) -> None:
+    repo = Repository(tmp_path.resolve() / "vault", clock=lambda: datetime(2025, 1, 1, tzinfo=UTC))
+    repo.init()
+    repo.add("Older fixture", "Past procedure", memory_id="old-adapter", privacy="public")
+    latest = Repository(repo.root, clock=lambda: datetime(2026, 2, 1, tzinfo=UTC))
+    latest.add("Matching fixture", query, memory_id="visible-lexical", privacy="public")
+    latest.add("Adapter fixture", "Unique synthetic text", memory_id="visible-adapter",
+               privacy="public")
+    latest.add("Private fixture", "Standalone restricted material", memory_id="private-adapter",
+               privacy="local-private")
+    latest.add("Retired fixture", "Standalone archived material", memory_id="retired-adapter",
+               privacy="public", tags=["lifecycle:retired"])
+    latest.add("Unmatched fixture", "Unrelated material", memory_id="unmatched-private",
+               privacy="local-private")
+    _configure(repo, {"adapter_mode": "on", "adapters": [
+        {"factory": ONLY_IDS, "options": {"name": name, "ids": [
+            "private-adapter", "retired-adapter", "old-adapter", "visible-adapter",
+        ]}} for name in ("first-adapter", "second-adapter")
+    ]})
+    MemoryIndex(repo.index_path).rebuild(repo)
+    monkeypatch.setattr(fleet_module, "_expand_ontology_terms", lambda *_a, **_kw: {
+        "expanded": ["synthetic alias"], "matched_oids": ["synthetic-concept"],
+    })
+
+    page, error = _call_tool(_gateway(repo), "recall", {
+        "query": query, "since": "2026-01-01T00:00:00Z", "limit": 2,
+    }, capsys=capsys)
+
+    assert not error and page["ok"] and page["degraded"] == {}, page
+    assert {row["id"] for row in page["results"]} == {"visible-lexical", "visible-adapter"}
+    assert page["output_meta"]["withheld"] == {"privacy": 1, "tenant": 0, "retired": 1, "other": 0}
+    reasons = {
+        reason for reason in page["retrieval_health"]["reasons"] if reason.startswith("withheld:")
+    }
+    assert reasons == {"withheld:privacy:1", "withheld:retired:1"}
+    encoded = json.dumps(page)
+    assert all(identifier not in encoded for identifier in (
+        "old-adapter", "private-adapter", "retired-adapter", "unmatched-private",
+    ))
 
 
 def test_adapter_diagnostics_count_raw_rows_without_scanning_past_budget() -> None:
@@ -246,11 +290,15 @@ def test_fleet_recall_reports_failed_adapter_admission_and_keeps_lexical_hit(
     repo.init()
     repo.add("Lexical match", "迁移 Calibrator", memory_id="visible-lexical", privacy="public")
     repo.add("Adapter match", "Standalone fixture", memory_id="visible-adapter", privacy="public")
+    repo.add("Private fixture", "Unrelated material", memory_id="private-adapter",
+             privacy="local-private")
     older = Repository(repo.root, clock=lambda: datetime(2025, 1, 1, tzinfo=UTC))
     older.add("Old alias", "Standalone fixture", memory_id="old-fts-alias", privacy="public")
     _configure(repo, {"adapter_mode": "on", "adapters": [{
         "factory": ONLY_IDS,
-        "options": {"name": "test-adapter", "ids": ["visible-adapter", "visible-lexical"]},
+        "options": {"name": "test-adapter", "ids": [
+            "private-adapter", "visible-adapter", "visible-lexical",
+        ]},
     }]})
     MemoryIndex(repo.index_path).rebuild(repo)
     gateway = _gateway(repo)
@@ -267,10 +315,14 @@ def test_fleet_recall_reports_failed_adapter_admission_and_keeps_lexical_hit(
     page, error = _call_tool(gateway, "recall", request, capsys=capsys)
     assert not error and page["degraded"] == {}
     assert {row["id"] for row in page["results"]} == {"visible-lexical", "visible-adapter"}
+    assert page["output_meta"]["withheld"]["privacy"] == 1
 
-    entered, release, finished = Event(), Event(), Event()
+    rejected_private, entered, release, finished = Event(), Event(), Event(), Event()
 
-    def fail_admission(_: str) -> bool:
+    def fail_admission(_admission: Any, _root: Path, memory_id: str) -> bool | str:
+        if memory_id == "private-adapter":
+            rejected_private.set()
+            return "privacy"
         if failure == "error":
             raise OSError("synthetic hidden failure")
         entered.set()
@@ -283,8 +335,9 @@ def test_fleet_recall_reports_failed_adapter_admission_and_keeps_lexical_hit(
     reserve_key = "resolver:candidate_admission"
     if failure == "busy":
         assert gateway.runtime.recall_inflight.reserve(reserve_key, 1)
-    else:
-        monkeypatch.setattr(runtime_module, "cjk_id_admission", lambda *_a, **_kw: fail_admission)
+    monkeypatch.setattr(
+        fleet_module._FleetSearchAdmission, "adapter_candidate_decision", fail_admission,
+    )
     started = time.monotonic()
     try:
         page, error = _call_tool(gateway, "recall", request, capsys=capsys)
@@ -299,9 +352,12 @@ def test_fleet_recall_reports_failed_adapter_admission_and_keeps_lexical_hit(
             assert finished.wait(2)
 
     assert not error and page["ok"]
+    assert rejected_private.is_set() is (failure != "busy")
     assert page["degraded"] == {"test-adapter": f"candidate_admission_{failure}"}
     health = page["retrieval_health"]
     assert f"source_{failure}:test-adapter" in health["reasons"]
+    assert not any(reason.startswith("withheld:") for reason in health["reasons"])
+    assert page["output_meta"]["withheld"] == {"privacy": 0, "tenant": 0, "retired": 0, "other": 0}
     assert health["by_source"]["memory"]["candidate_count"] == 1
     assert [(row["id"], row["providers"]) for row in page["results"]] == [
         ("visible-lexical", ["fts"]),
@@ -369,7 +425,9 @@ def test_fleet_shadow_log_rechecks_since_lifecycle_and_keeps_shadow_only_hit(
     area = tmp_path.resolve()
     repo = Repository(area / "vault", clock=lambda: datetime(2025, 1, 1, tzinfo=UTC))
     repo.init()
-    repo.add("Older public match", "迁移 Calibrator", memory_id="old-public", privacy="public")
+    old_ids = [f"old-public-{index:02d}" for index in range(20)]
+    for memory_id in old_ids:
+        repo.add("Older public match", "迁移 Calibrator", memory_id=memory_id, privacy="public")
     latest = Repository(repo.root, clock=lambda: datetime(2026, 2, 1, tzinfo=UTC))
     latest.add("Current public match", "迁移 Calibrator", memory_id="new-public", privacy="public")
     latest.add("Current private match", "迁移 Calibrator", memory_id="new-private",
@@ -382,11 +440,11 @@ def test_fleet_shadow_log_rechecks_since_lifecycle_and_keeps_shadow_only_hit(
     log = area / "outside" / "trace.jsonl"
     _configure(repo, {"adapter_mode": "shadow", "shadow_log": str(log), "adapters": [{
         "factory": ONLY_IDS, "weight": 50.0,
-        "options": {"ids": ["old-public", "retired-public", "new-private", "shadow-only"]},
+        "options": {"ids": [*old_ids, "retired-public", "new-private", "shadow-only"]},
     }]})
 
     page, error = _call_tool(_gateway(repo), "recall", {
-        "query": "迁移 Calibrator", "since": "2026-01-01T00:00:00Z",
+        "query": "迁移 Calibrator", "since": "2026-01-01T00:00:00Z", "limit": 2,
     }, capsys=capsys)
     assert not error, page
     assert [row["id"] for row in page["results"]] == ["new-public"]

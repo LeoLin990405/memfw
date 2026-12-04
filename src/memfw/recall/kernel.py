@@ -10,7 +10,7 @@ from __future__ import annotations
 import os
 import time
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 from ._ports import (
@@ -25,6 +25,7 @@ from ._ports import (
 )
 from .boundary import RecallBoundary, bounded_limit, reject_before_search
 from .coordinator import (
+    CandidateAdmission,
     Coordinator,
     InflightRegistry,
     ProviderConfig,
@@ -59,6 +60,9 @@ class RecallOutcome:
     partial: bool
     scope: tuple[SourceScope, ...]
     events: tuple[RecallHit, ...] = ()
+    _admission_rejections: tuple[tuple[str, str], ...] = field(
+        default=(), repr=False, compare=False,
+    )
 
     @property
     def ids(self) -> list[str]:
@@ -201,7 +205,7 @@ class RecallKernel:
         fts_term_fallback: str | None = None,
         total_timeout: float | None = None,
         fanout_limit: int | None = None,
-        candidate_admit_for_query: Callable[[str], Callable[[str], bool] | None] | None = None,
+        candidate_admit_for_query: Callable[[str], CandidateAdmission | None] | None = None,
         candidate_admit_providers: frozenset[str] | None = None,
     ) -> None:
         resolved_fallback = resolve_fts_term_fallback(explicit=fts_term_fallback)
@@ -264,6 +268,7 @@ class RecallKernel:
             runnable = []
         hits: tuple[RecallHit, ...] = ()
         events: tuple[RecallHit, ...] = ()
+        admission_rejections: tuple[tuple[str, str], ...] = ()
         events_row: SourceScope | None = None
         if runnable:
             limit = bounded_limit(boundary)
@@ -279,6 +284,7 @@ class RecallKernel:
                     limit=limit,
                     overfetch=_event_overfetch(limit),
                 )
+                admission_rejections = result._admission_rejections
                 hits = tuple(
                     hit
                     for hit in result.hits
@@ -312,6 +318,7 @@ class RecallKernel:
                 )
                 result = self._delegate(query, memory_boundary, runnable, limit=limit)
                 hits = result.hits
+                admission_rejections = result._admission_rejections
                 rows.update(
                     self._rows_for(
                         runnable,
@@ -380,6 +387,7 @@ class RecallKernel:
             partial=any(rows[name].status != "ok" for name in active_requested),
             scope=scope,
             events=events,
+            _admission_rejections=admission_rejections,
         )
 
     def _rows_for(

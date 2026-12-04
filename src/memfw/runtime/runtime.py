@@ -46,7 +46,7 @@ from memfw.ports.fts import (
 from memfw.ports.privacy import admits, effective_level, legacy_default_from_config, privacy_value
 from memfw.ports.usage import UsageSignal, UsageSink
 from memfw.ports.write_gate import WriteGateHook, WriteGateMode
-from memfw.recall.coordinator import MAX_LIMIT, InflightRegistry
+from memfw.recall.coordinator import MAX_LIMIT, CandidateAdmission, InflightRegistry
 from memfw.retrieval.health import HEALTH_KEY, from_context_pack, from_memory_search
 from memfw.searchable import (
     PROGRESS_INTENT,
@@ -1795,6 +1795,7 @@ class Runtime:
         shadow: bool = False,
         timer: Callable[[], float] | None = None,
         cjk_short_admission: CjkShortAdmission | None = None,
+        adapter_candidate_admit: CandidateAdmission | None = None,
         wiring: RecallWiring | None = None,
         vault_yaml: VaultYamlSnapshot | None = None,
     ) -> RecallKernel:
@@ -1848,21 +1849,27 @@ class Runtime:
                 repository, taken, provider_timeout, source_timeouts, inflight_cap,
                 vault_yaml=vault_yaml,
             )
-            if not shadow and cjk_short_admission is not None:
+            if adapter_candidate_admit is not None or (
+                not shadow and cjk_short_admission is not None
+            ):
                 candidate_admit_providers = frozenset(
                     name for name, config in adapter_configs.items() if config.weight > 0.0
                 )
-            if candidate_admit_providers and cjk_short_admission is not None:
-                caller_admission = cjk_short_admission
-
-                def admit_adapters(query: str) -> Callable[[str], bool]:
+            if candidate_admit_providers:
+                def admit_adapters(query: str) -> CandidateAdmission | None:
+                    if adapter_candidate_admit is not None:
+                        return adapter_candidate_admit
+                    caller_admission = cjk_short_admission
+                    if caller_admission is None:
+                        return None
                     admit_cjk_ids = cjk_id_admission(query, caller_admission)
                     if admit_cjk_ids is not None:
                         return admit_cjk_ids
                     return lambda memory_id: caller_admission(memory_id, False, None)
 
                 candidate_admit_for_query = admit_adapters
-                self._recheck_builtin_fts_candidates(providers)
+                if cjk_short_admission is not None:
+                    self._recheck_builtin_fts_candidates(providers)
             providers.extend(active_adapters)
             configs.update(adapter_configs)
         lifecycle = self.configured_lifecycle(repository, wiring=wiring)

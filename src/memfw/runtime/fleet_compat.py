@@ -1533,6 +1533,20 @@ class _FleetSearchAdmission:
     status: str = ""
     fresh_only: bool = False
 
+    def _inspect_candidate(self, root: Path, memory_id: str) -> _LiveMemory:
+        return _inspect_live_memory_file(
+            root / "memories" / f"{memory_id}.md", root,
+            legacy_privacy=self.legacy_privacy, expected_id=memory_id,
+        )
+
+    def adapter_candidate_decision(self, root: Path, memory_id: str) -> bool | str:
+        try:
+            live = self._inspect_candidate(root, memory_id)
+        except FileNotFoundError:
+            return "other"
+        reason, _, _ = self.project_row(live)
+        return True if reason is None else reason
+
     def project_row(
         self, live: _LiveMemory
     ) -> tuple[str | None, dict[str, Any], str | None]:
@@ -1606,10 +1620,7 @@ class _FleetSearchAdmission:
                     if live is None:
                         return False
                 else:
-                    live = _inspect_live_memory_file(
-                        root / "memories" / f"{memory_id}.md", root,
-                        legacy_privacy=self.legacy_privacy, expected_id=memory_id,
-                    )
+                    live = self._inspect_candidate(root, memory_id)
             except FileNotFoundError:
                 return False
             admission = event_admission if (
@@ -4759,6 +4770,9 @@ class FleetCompatEngine:
             kernel = self._runtime.build_recall_kernel(
                 repository, include_history=False, include_builtin=True,
                 cjk_short_admission=admission.short_cjk(resolved_root, retired_matches),
+                adapter_candidate_admit=functools.partial(
+                    admission.adapter_candidate_decision, resolved_root,
+                ),
                 wiring=recall_wiring,
                 vault_yaml=vault_yaml,
             )
@@ -4821,11 +4835,14 @@ class FleetCompatEngine:
             shadow_boundary = boundary
             scope_rows.extend(row for row in outcome.scope if row.source != "events")
             cand_hits = list(outcome.hits)
+            admission_rejections = dict(outcome._admission_rejections)
 
             if ontology_info["expanded"] and time.monotonic() < memory_deadline:
                 exp_query = " ".join([query, *ontology_info["expanded"][:5]])[:500]
                 try:
                     exp_outcome = kernel.search(exp_query, boundary)
+                    for memory_id, reason in exp_outcome._admission_rejections:
+                        admission_rejections.setdefault(memory_id, reason)
                     seen_mem = {h.memory_id for h in cand_hits}
                     for h in exp_outcome.hits:
                         if h.memory_id not in seen_mem:
@@ -4842,10 +4859,7 @@ class FleetCompatEngine:
             ]:
                 memory_hits_list: list[dict[str, Any]] = []
                 progress_events: list[dict[str, Any]] = []
-                withheld_privacy_ids: set[str] = set()
-                withheld_tenant_ids: set[str] = set()
-                withheld_retired_ids: set[str] = set()
-                withheld_other_ids: set[str] = set()
+                rejected = admission_rejections.copy()
 
                 for hit in cand_hits:
                     if time.monotonic() >= memory_deadline:
@@ -4859,22 +4873,16 @@ class FleetCompatEngine:
                             expected_id=hit.memory_id,
                         )
                     except FileNotFoundError:
-                        withheld_other_ids.add(hit.memory_id)
+                        rejected[hit.memory_id] = "other"
                         continue
                     if time.monotonic() >= memory_deadline:
                         raise TimeoutError
                     fm = live.frontmatter
                     reason, okf, sup_by = admission.project_row(live)
                     if reason is not None:
-                        if reason == "privacy":
-                            withheld_privacy_ids.add(live.memory_id)
-                        elif reason == "tenant":
-                            withheld_tenant_ids.add(live.memory_id)
-                        elif reason == "compat_retired":
-                            withheld_retired_ids.add(live.memory_id)
-                        elif reason != "since":
-                            withheld_other_ids.add(live.memory_id)
+                        rejected[live.memory_id] = reason
                         continue
+                    rejected.pop(live.memory_id, None)
                     doc_ts = _recall_document_timestamp(fm)
                     raw_about = fm.get("about")
                     about_list = (
@@ -4971,12 +4979,23 @@ class FleetCompatEngine:
                                 "recorded_at": readonly.recorded_at_text(ev_fm),
                             }
                         )
+                withheld: dict[str, set[str]] = {
+                    category: set() for category in health.WITHHELD_CATEGORIES
+                }
+                for memory_id, reason in rejected.items():
+                    if reason == "since":
+                        continue
+                    category = (
+                        "retired" if reason == "compat_retired"
+                        else health.withheld_category(reason)
+                    )
+                    withheld[category].add(memory_id)
                 return (
-                    memory_hits_list, progress_events, withheld_privacy_ids, withheld_tenant_ids,
-                    withheld_retired_ids, withheld_other_ids,
+                    memory_hits_list, progress_events, withheld["privacy"], withheld["tenant"],
+                    withheld["retired"], withheld["other"],
                 )
 
-            if cand_hits or outcome.events:
+            if cand_hits or outcome.events or admission_rejections:
                 live_scope, live_result = run_source(
                     "memory", collect_live_hits, deadline=memory_deadline,
                 )
@@ -5373,6 +5392,9 @@ class FleetCompatEngine:
         def evaluate_adapters(deadline: float) -> tuple[list[str], dict[str, str]]:
             kernel = self._runtime.build_recall_kernel(
                 repository, include_builtin=False, shadow=True, wiring=wiring,
+                adapter_candidate_admit=functools.partial(
+                    admission.adapter_candidate_decision, repository.root,
+                ),
                 vault_yaml=vault_yaml,
             )
             remaining = deadline - time.monotonic()

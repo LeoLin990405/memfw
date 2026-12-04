@@ -82,6 +82,9 @@ DEFAULT_TOTAL_TIMEOUT = 4.0
 MAX_WAIT_SECONDS = threading.TIMEOUT_MAX / 2
 MAX_LIMIT = 200
 
+#: True admits an ID. False rejects it. A string also records a private reason.
+CandidateAdmission = Callable[[str], bool | str]
+
 _CODE_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 _VERSION_RE = re.compile(r"^[A-Za-z0-9._:+-]{1,128}$")
 
@@ -260,6 +263,9 @@ class RecallResult:
     #: Non-memory results, fused apart from ``hits`` (empty unless a
     #: resolver answered with ``SegmentResolution``s).
     segments: tuple[SegmentHit, ...] = ()
+    _admission_rejections: tuple[tuple[str, str], ...] = field(
+        default=(), repr=False, compare=False,
+    )
 
     @property
     def ids(self) -> list[str]:
@@ -363,7 +369,7 @@ class Coordinator:
         metrics_sink: Callable[[RecallMetrics], None] | None = None,
         inflight: InflightRegistry | None = None,
         admission: Callable[[MemoryMeta | None, FilterPolicy, datetime], Verdict] | None = None,
-        candidate_admit: Callable[[str], bool] | None = None,
+        candidate_admit: CandidateAdmission | None = None,
         candidate_admit_providers: frozenset[str] | None = None,
         fanout_limit: int | None = None,
         deadline_monotonic: float | None = None,
@@ -520,6 +526,7 @@ class Coordinator:
         change_event_ids: set[str] = set()
         affected_sources: set[str] = set()
         rejected_ids: set[str] = set()
+        admission_rejections: tuple[tuple[str, str], ...] = ()
         if self.candidate_admit is not None:
             # Resolve and apply the normal metadata policy before any caller I/O.
             check_ids: dict[str, None] = {}
@@ -535,7 +542,7 @@ class Coordinator:
                 if verdicts[memory_id].kept and self._uses_candidate_admission(candidate.provider):
                     check_ids[memory_id] = None
                     affected_sources.add(candidate.provider)
-            rejected_ids, admission_failure = self._check_candidate_admission(
+            rejected_ids, admission_rejections, admission_failure = self._check_candidate_admission(
                 tuple(check_ids), self.candidate_admit, deadline=deadline,
             )
             if admission_failure:
@@ -700,7 +707,10 @@ class Coordinator:
                 self.metrics_sink(metrics)
             except Exception:  # noqa: BLE001 - metrics never break a search
                 _log.warning("recall metrics sink failed")
-        return RecallResult(hits=hits, labels=labels, metrics=metrics, segments=segments)
+        return RecallResult(
+            hits=hits, labels=labels, metrics=metrics, segments=segments,
+            _admission_rejections=admission_rejections,
+        )
 
     def _has_fatal_embedder_mismatch(self, outcomes: Mapping[str, _Outcome]) -> bool:
         return any(
@@ -762,36 +772,36 @@ class Coordinator:
         return evaluate(meta, policy, now=now)
 
     def _check_candidate_admission(
-        self, identifiers: tuple[str, ...], admit: Callable[[str], bool], *, deadline: float,
-    ) -> tuple[set[str], Literal["timeout", "busy", "error"] | None]:
+        self, identifiers: tuple[str, ...], admit: CandidateAdmission, *, deadline: float,
+    ) -> tuple[set[str], tuple[tuple[str, str], ...], Literal["timeout", "busy", "error"] | None]:
         if not identifiers:
-            return set(), None
-        accepted: set[str] = set()
+            return set(), (), None
 
-        def check() -> bool:
+        def check() -> dict[str, str | None] | None:
+            rejected: dict[str, str | None] = {}
             for memory_id in identifiers:
                 if self.timer() >= deadline:
-                    return False
-                if admit(memory_id):
-                    accepted.add(memory_id)
-            return True
+                    return None
+                decision = admit(memory_id)
+                if decision is not True:
+                    rejected[memory_id] = decision if isinstance(decision, str) else None
+            return rejected
 
-        failure: Literal["timeout", "busy", "error"] | None = "timeout"
-        if self.timer() < deadline:
-            slot = self._spawn("resolver:candidate_admission", 1, check)
-            if slot is None:
-                failure = "busy"
-            elif slot.done.wait(min(MAX_WAIT_SECONDS, max(0.0, deadline - self.timer()))):
-                if slot.finished_at <= deadline:
-                    if slot.error is not None:
-                        failure = "error"
-                    elif slot.value is True:
-                        failure = None
-        # A late or failed batch cannot release partial admission results.
-        rejected = set(identifiers)
-        if failure is None:
-            rejected.difference_update(accepted)
-        return rejected, failure
+        if self.timer() >= deadline:
+            return set(identifiers), (), "timeout"
+        slot = self._spawn("resolver:candidate_admission", 1, check)
+        if slot is None:
+            return set(identifiers), (), "busy"
+        wait = min(MAX_WAIT_SECONDS, max(0.0, deadline - self.timer()))
+        if not slot.done.wait(wait) or slot.finished_at > deadline:
+            return set(identifiers), (), "timeout"
+        if slot.error is not None:
+            return set(identifiers), (), "error"
+        # A worker that stops mid-batch returns no decisions.
+        if not isinstance(slot.value, dict):
+            return set(identifiers), (), "timeout"
+        reasons = tuple((key, value) for key, value in slot.value.items() if value is not None)
+        return set(slot.value), reasons, None
 
     def _recall(
         self,
