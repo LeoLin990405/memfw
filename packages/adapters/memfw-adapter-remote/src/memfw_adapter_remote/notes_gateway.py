@@ -131,6 +131,19 @@ def _validate_read_path(path: Any) -> str:
     return rel
 
 
+def _ssh_relative_path(path: Any, collection: str) -> str | None:
+    """SSH ``path`` fields are relative unless explicitly qualified with a QMD URI."""
+
+    if isinstance(path, str) and path.startswith("qmd://"):
+        return _strip_qmd_collection(path, collection)
+    relative = _safe_relative_path(path, collection="")
+    # The same spelling can name a legacy collection-qualified reference.
+    # Continue to reject its reserved namespace without rewriting the path.
+    if relative is not None and is_forbidden_collection(relative.removeprefix(f"{collection}/")):
+        return None
+    return relative
+
+
 def _check_note_header_privacy(
     text: str, *, clearance: frozenset[str]
 ) -> None:
@@ -398,14 +411,13 @@ class RemoteNotesGateway:
         if not has_explicit_privacy and not admits(self.settings.clearance, self.legacy_privacy):
             return None
 
-        raw_path = row.get("file") if (qmd_file_mode and "file" in row) else row.get("path")
-        if raw_path is None and "file" in row:
-            raw_path = row.get("file")
-        rel_path = (
-            _strip_qmd_collection(raw_path, self.settings.collection)
-            if qmd_file_mode
-            else _safe_relative_path(raw_path, collection=self.settings.collection)
-        )
+        collection = self.settings.collection
+        if qmd_file_mode:
+            rel_path = _strip_qmd_collection(row.get("file", row.get("path")), collection)
+        elif "path" in row:
+            rel_path = _ssh_relative_path(row["path"], collection)
+        else:
+            rel_path = _safe_relative_path(row.get("file"), collection=collection)
         if rel_path is None or is_forbidden_collection(rel_path):
             return None
 
@@ -612,7 +624,7 @@ class RemoteNotesGateway:
                 ):
                     raise RuntimeError("notes_read_failed:collection_mismatch")
                 if "path" in resp and (
-                    _safe_relative_path(resp["path"], collection=self.settings.collection) is None
+                    _ssh_relative_path(resp["path"], self.settings.collection) is None
                 ):
                     raise RuntimeError("notes_read_failed:collection_mismatch")
             if not _row_admitted(resp, tenant="", clearance=self.settings.clearance):
