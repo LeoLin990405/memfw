@@ -22,9 +22,11 @@ projections out of the vault; see the 0.4.0
 - Fleet compatibility keeps the v0.8.0 MCP tool listing byte-for-byte when
   `mcp.notes_gateway` is absent. Conversation window sizes accept zero and reject
   negative values at call time.
-- Fleet recall gives all sources one total deadline and a shared worker limit.
+- Fleet recall starts the total deadline at request entry, including any
+  budget snapshot refresh, and gives all sources a shared worker limit.
   The notes deadline is the earliest of the notes source, gateway and total
-  deadlines. Out-of-range recall timeouts produce a fixed configuration error.
+  deadlines. CLI, native MCP and Fleet report invalid recall timeouts as
+  `config_error` without echoing configuration values.
 - Fleet and two-stage recall apply explicit adapter modes. With an explicit
   clearance, two-stage metrics count visible results.
 - One-shot `memfw recall`, `memfw search --mode two_stage` and `memfw-mcp` at
@@ -36,6 +38,9 @@ projections out of the vault; see the 0.4.0
   are recognized. QMD coverage filters admitted hits.
 - Trigram search uses caller-admitted records for CJK short-word relevance
   statistics and retains numeric raw scores and visible segmentation fallback.
+  Warmed medians on a synthetic 503-row trigram index were 5.83 ms for
+  `迁移`, 6.32 ms for `迁移 Calibrator` and 1.43 ms for `Calibrator`
+  on Python 3.11.
 - OKF v0.3 bundle lint, validation and import check root index metadata and
   version agreement. Normalization produces a valid migration draft with a
   root index and preserves the original status text. Wikilink conversion
@@ -56,8 +61,12 @@ projections out of the vault; see the 0.4.0
   candidates under the stricter classification rules before approval.
 - Configure recall budgets and a dedicated shadow log using the
   [local operations guide](docs/local-ops-config.md). Shadow evaluation runs
-  separately with its own total timeout. A busy shadow slot drops the next
-  evaluation. A log failure is recorded in server logs.
+  separately with its own total timeout. Explicit shadow mode requires
+  `runtime.recall.shadow_log` at configuration load. Shadow logs and cache
+  overrides must stay outside the vault by directory identity, including on
+  case-insensitive filesystems. On macOS, use real absolute paths and avoid
+  system aliases such as `/tmp`. A busy shadow slot drops the next evaluation.
+  A log failure is recorded in server logs.
 - Reuse existing CJK indexes. Install the runtime distribution for shared
   segmentation and alias expansion, or expect visible fallback. Deploy the
   three readonly files together and check the health and search routes.

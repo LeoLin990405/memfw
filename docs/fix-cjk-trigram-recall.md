@@ -26,6 +26,16 @@ Both branches score against the index projections of live objects admitted for
 the caller and search scope. For substring scores, this applies to corpus size,
 average document length, and each term's document frequency. Adding an object
 that the caller cannot read leaves the caller's scores and order unchanged.
+Fleet applies caller visibility, lifecycle, time and status limits before
+ranking. The same limits apply to the main search, the lexical supplement,
+hybrid and multihop candidates, and two-stage sources.
+
+Search reuses parsed Markdown while the caller's admission snapshot, the
+index generation and the file revision match. It calculates corpus statistics
+after applying the current admission checks. For cold starts with the verified
+stock Jieba dictionary, it supplies the original word frequencies needed by
+the query to the standard Jieba tokenizer. Custom dictionaries and other
+versions use the normal Jieba loading path.
 
 For a two-term query, if A matches both terms and B matches one, A's relevance
 must be at least B's when the additional term's inverse document frequency
