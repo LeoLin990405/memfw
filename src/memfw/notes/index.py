@@ -943,7 +943,7 @@ class NotesIndex:
 
         stored = ""
         if self.db_path.is_file():
-            with self._connect() as connection:
+            with closing(self._connect()) as connection:
                 if self._has_table(connection, "meta"):
                     row = connection.execute(
                         "SELECT value FROM meta WHERE key='embedding_fingerprint'"
@@ -1150,7 +1150,7 @@ class NotesIndex:
     def status(self) -> dict[str, Any]:
         if not self.db_path.exists():
             return {"exists": False, "notes": 0, "sections": 0, "vectors": 0}
-        with self._connect() as connection:
+        with closing(self._connect()) as connection:
             return self.read_status(connection)
 
     def read_status(
@@ -1162,9 +1162,16 @@ class NotesIndex:
         notes = connection.execute("SELECT COUNT(*) FROM notes").fetchone()[0]
         sections = connection.execute("SELECT COUNT(*) FROM sections").fetchone()[0]
         vector_table = "vec_sections" if self.vec_enabled else "section_vectors"
-        if overview and self.vec_enabled and not self._has_table(connection, vector_table):
-            # A portable index can be reopened where sqlite-vec is installed.
-            vector_table = "section_vectors"
+        if overview:
+            if self._has_table(connection, "vec_sections"):
+                if not self.vec_enabled:
+                    from ..status_overview_sqlite import StatusDatabaseUnavailable
+
+                    raise StatusDatabaseUnavailable("SQLite vector extension unavailable")
+                vector_table = "vec_sections"
+            else:
+                # A portable index can be reopened where sqlite-vec is installed.
+                vector_table = "section_vectors"
         vectors = 0
         if not overview or self._has_table(connection, vector_table):
             try:

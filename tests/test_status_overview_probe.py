@@ -52,7 +52,7 @@ def test_uses_public_recall_once_and_publishes_only_safe_health(vault, monkeypat
             "recall_metrics": {
                 "providers": [
                     {"name": f"notes-{CANARY}", "status": "error", "latency_ms": 7},
-                    {"name": CANARY, "status": "ok", "latency_ms": 2},
+                    {"name": CANARY, "status": "ok", "latency_ms": 2, "kept": 1},
                 ],
             },
         }
@@ -66,7 +66,9 @@ def test_uses_public_recall_once_and_publishes_only_safe_health(vault, monkeypat
         "reasons": ["route_fallback", "source_error"],
         "elapsed_ms": report["elapsed_ms"],
         "by_source": {
-            "notes": {"mode": "empty", "reasons": ["source_error"], "elapsed_ms": 7},
+            "notes": {
+                "mode": "empty", "reasons": ["all_sources_failed", "source_error"], "elapsed_ms": 7,
+            },
             "other": {"mode": "full", "reasons": [], "elapsed_ms": 2},
         },
     }
@@ -160,7 +162,7 @@ def test_configured_safe_notes_source_is_called_and_failure_is_sanitized(
     assert calls[0][0] == "query"
     assert QUERY in json.dumps(calls[0][1])
     assert report["state"] == "degraded"
-    assert report["by_source"]["notes"]["reasons"] == ["source_error"]
+    assert report["by_source"]["notes"]["reasons"] == ["all_sources_failed", "source_error"]
     assert CANARY not in json.dumps(report)
     assert capsys.readouterr() == ("", "")
     assert _snapshot(vault.root) == before
@@ -184,7 +186,7 @@ def test_unverified_adapters_are_reported_without_importing(vault, monkeypatch):
 
     before = _snapshot(vault.root)
     report = collect_retrieval(vault.root)
-    assert report["by_source"]["other"]["reasons"] == ["source_unavailable"]
+    assert report["by_source"]["other"]["reasons"] == ["all_sources_failed", "source_unavailable"]
     assert report["state"] == "degraded"
     assert _snapshot(vault.root) == before
 
@@ -251,7 +253,20 @@ def test_uncheckpointed_fts_reports_unavailable_and_never_touches_wal(vault):
         before = _snapshot(vault.root)
         report = collect_retrieval(vault.root)
         assert report["state"] == "degraded"
-        assert report["by_source"]["memory"]["reasons"] == ["source_unavailable"]
+        assert report["by_source"]["memory"]["reasons"] == [
+            "all_sources_failed", "source_unavailable",
+        ]
         assert _snapshot(vault.root) == before
     finally:
         connection.close()
+
+
+def test_healthy_lexical_source_reports_an_empty_synthetic_lookup(vault):
+    MemoryIndex(vault.index_path).rebuild(vault)
+    report = collect_retrieval(vault.root)
+    assert report["mode"] == "empty"
+    # The overall public signal includes a missing embedder. The FTS source
+    # itself answered the query successfully with no matches.
+    assert "semantic_unavailable" in report["reasons"]
+    assert report["by_source"]["memory"]["mode"] == "empty"
+    assert report["by_source"]["memory"]["reasons"] == ["no_match"]

@@ -284,3 +284,36 @@ def test_status_sqlite_sort_storage_is_memory_only(vault: Repository) -> None:
     _notes_fixture(path)
     with open_status_database(path) as connection:
         assert connection.execute("PRAGMA temp_store").fetchone()[0] == 2
+
+
+def test_notes_vec_index_without_extension_is_unavailable(
+    vault: Repository, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from memfw.status_overview_local import collect_notes
+
+    sqlite_vec = pytest.importorskip("sqlite_vec")
+    path = vault.root / ".memfw-notes.sqlite"
+    _notes_fixture(path)
+    with closing(sqlite3.connect(path)) as connection, connection:
+        connection.enable_load_extension(True)
+        sqlite_vec.load(connection)
+        connection.enable_load_extension(False)
+        connection.execute("CREATE VIRTUAL TABLE vec_sections USING vec0(embedding FLOAT[2])")
+        connection.execute("INSERT INTO vec_sections(embedding) VALUES ('[0.5, 0.5]')")
+    assert collect_notes(vault.root)["vectors"] == 1
+
+    monkeypatch.setattr(NotesIndex, "_load_vec", lambda _index, _connection: None)
+    before = _snapshot(vault.root)
+    assert collect_notes(vault.root) == {"state": "degraded", "reasons": ["source_unavailable"]}
+    assert _snapshot(vault.root) == before
+
+
+def test_notes_status_closes_connection(vault: Repository, monkeypatch: pytest.MonkeyPatch) -> None:
+    path = vault.root / ".memfw-notes.sqlite"
+    NotesIndex(path).initialize()
+    with closing(sqlite3.connect(path)) as connection:
+        connection.row_factory = sqlite3.Row
+        monkeypatch.setattr(NotesIndex, "_connect", lambda _index: connection)
+        assert NotesIndex(path, diagnostic=True).status()["notes"] == 0
+        with pytest.raises(sqlite3.ProgrammingError, match="closed"):
+            connection.execute("SELECT 1")

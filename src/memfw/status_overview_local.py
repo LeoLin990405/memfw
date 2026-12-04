@@ -8,6 +8,7 @@ import sqlite3
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from datetime import UTC, datetime
+from importlib import import_module
 from pathlib import Path
 from typing import Any
 
@@ -197,13 +198,17 @@ def _read_catalog(root: Path) -> dict[str, Any] | None:
     path = root.expanduser() / "catalog.sqlite3"
     if status_file_signature(path, regular_only=True) is None:
         return None
+    bundled = "memfw._catalog_status_reader"
     try:
-        from ._catalog_status_reader import read_catalog_status  # type: ignore[import-not-found]
-    except ImportError:  # Editable installs use the workspace package.
-        from memfw_catalog.status_reader import read_catalog_status
+        reader = import_module(bundled)
+    except ModuleNotFoundError as exc:
+        if exc.name != bundled:
+            raise
+        # Editable installs use the workspace package.
+        reader = import_module("memfw_catalog.status_reader")
 
     with open_status_database(path) as connection:
-        status = read_catalog_status(connection)
+        status = reader.read_catalog_status(connection)
     projections = status.get("projections")
     return {
         "exists": True,

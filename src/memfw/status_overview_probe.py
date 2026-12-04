@@ -57,24 +57,38 @@ def _by_source(metrics: object, reasons: list[str]) -> dict[str, Any]:
         if not isinstance(name, str) or not isinstance(status, str):
             continue
         group = groups.setdefault(
-            source_category(name), {"elapsed_ms": 0.0, "reasons": set(), "answered": False},
+            source_category(name),
+            {"elapsed_ms": 0.0, "reasons": set(), "answered": False, "matched": False},
         )
         group["elapsed_ms"] = max(group["elapsed_ms"], _elapsed_ms(row.get("latency_ms")))
         group["answered"] |= status == "ok"
+        kept = row.get("kept")
+        group["matched"] |= status == "ok" and type(kept) is int and kept > 0
         if status != "ok":
             group["reasons"].add(_PROVIDER_FAILURES.get(status, "source_error"))
         for code in reasons:
             if isinstance(code, str) and code.partition(":")[2] == name:
                 group["reasons"].update(_reason_heads([code]))
 
-    return {
-        category: {
-            "mode": ("degraded" if group["reasons"] else "full") if group["answered"] else "empty",
-            "reasons": sorted(group["reasons"]),
+    projected = {}
+    for category, group in sorted(groups.items()):
+        codes = group["reasons"]
+        if not group["matched"]:
+            mode = "empty"
+            if not group["answered"]:
+                codes.add("all_sources_failed")
+            else:
+                codes.add("empty_degraded" if codes else "no_match")
+        elif "source_fallback" in codes:
+            mode = "fallback"
+        else:
+            mode = "degraded" if codes else "full"
+        projected[category] = {
+            "mode": mode,
+            "reasons": sorted(codes),
             "elapsed_ms": group["elapsed_ms"],
         }
-        for category, group in sorted(groups.items())
-    }
+    return projected
 
 
 def collect_retrieval(root: Path) -> dict[str, Any]:

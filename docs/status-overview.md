@@ -43,6 +43,10 @@ schema counts occurrences by label, an unrecognized label is grouped under
 The diagnostic uses committed, stable database files. If a pending SQLite
 journal prevents a stable read without filesystem writes, that reader reports
 `source_unavailable`. It does not checkpoint or repair the database.
+An existing sqlite-vec projection also reports `source_unavailable` when its
+extension cannot be loaded. A custom summary backend is checked against the
+identity recorded by recent runs. A factory alias alone cannot establish that
+the currently configured backend produced those summaries.
 
 ## States, reasons and exit codes
 
@@ -92,8 +96,10 @@ Retrieval reasons use these fixed heads from
 | Source health | `fallback_forced`, `fts_fallback`, `grep_fallback`, `route_fallback`, `source_busy`, `source_error`, `source_fallback`, `source_skipped`, `source_timeout`, `source_unavailable` |
 | Empty and informational | `access_not_recorded`, `all_sources_failed`, `empty_degraded`, `keyword_only`, `no_match`, `page_empty`, `withheld`, `withheld_only` |
 
-An empty synthetic lookup with healthy sources is OK. An empty lookup with
-failed sources or a fallback is degraded.
+An empty synthetic lookup with healthy sources is OK. The overall probe keeps
+the public recall health signal. For example, a lexical lookup can report
+`empty` with `no_match` in its source category while the overall probe
+reports `semantic_unavailable` because an embedder is absent.
 
 ## Synthetic example
 
