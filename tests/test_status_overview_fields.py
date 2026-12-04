@@ -200,9 +200,12 @@ def test_cost_backend_totals_are_utc_and_ids_are_redacted(repository: Repository
         "synthetic-trailing-dot.example.test.",
         "192.0.2.33:9443",
         "[2001:db8::33]:9443",
+        "deepseek:2001:db8::5",
+        "deepseek:[2001:db8::5]:9443",
+        "deepseek:synthetic-node.xn--p1ai",
     )
     path = "/synthetic/private/status-backend"
-    key = "ghp_" + "A7" * 18
+    key = "_".join(("ghp", "A7" * 18))
     with work.open() as connection:
         _run(connection, "r1", utc_midnight.astimezone(timezone(timedelta(hours=-3))),
              backend="deepseek:deepseek-flash", backend_usage=first)
