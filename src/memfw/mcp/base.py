@@ -99,6 +99,12 @@ class GatewayBase:
             source_app=settings.app or None,
             fts_term_fallback=settings.fts_term_fallback,
         )
+        if self._fleet_compat:
+            try:
+                self.runtime.fleet_recall_wiring(self.runtime.open_repository())
+            except (OSError, ValueError):
+                # Report invalid wiring through the recall response. Other tools can start.
+                pass
         self.dream_clock: Callable[[], datetime] = lambda: datetime.now(UTC)
         self._last_staged: float | None = None
         self.history_refresh_seconds = history_refresh_seconds()

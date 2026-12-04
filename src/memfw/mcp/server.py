@@ -32,6 +32,7 @@ import json
 import os
 import sys
 from collections.abc import Callable
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -201,6 +202,14 @@ class Gateway(
                 for name, fn in table.items()
             }
         return table
+
+    def _tool_handler(
+        self, name: str, *, started_mono: float,
+    ) -> Callable[[dict[str, Any]], Any] | None:
+        if name == "recall" and self.fleet_compat_enabled():
+            # Building the optional tool table can read vault.yaml before recall has a deadline.
+            return partial(self._engine()._compat_recall, started_mono=started_mono)
+        return super()._tool_handler(name, started_mono=started_mono)
 
     def _handlers(self) -> dict[str, Callable[[dict[str, Any]], Any]]:
         return {

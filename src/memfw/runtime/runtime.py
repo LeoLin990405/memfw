@@ -60,7 +60,7 @@ from .context_cache import ContextCache, cached_core_candidates
 from .context_sources import concept_catalogue, share_feed
 from .index import ensure_search_index
 from .recall_adapters import LoadedAdapter, RecallAdapterError, load_adapters, parse_entries
-from .recall_wiring import RecallWiring, parse_wiring
+from .recall_wiring import RecallConfigError, RecallWiring, parse_wiring
 from .usage import (
     RuntimeOptions,
     checked_used_request,
@@ -262,7 +262,7 @@ class Runtime:
         #: Privacy levels this interface may return (MM0). ``None`` filters
         #: nothing, the behaviour before MM0.
         self.clearance = clearance
-        self._legacy_privacy_cache: tuple[tuple[int, int] | None, str] | None = None
+        self._legacy_privacy_cache: tuple[tuple[int, int, int, int] | None, str] | None = None
         self.allowed_sources = allowed_sources
         self.embedder = embedder
         self.entity_enabled = entity_enabled
@@ -292,6 +292,10 @@ class Runtime:
         self._recall_adapters_lock = threading.Lock()
         #: ``runtime.recall`` ``lifecycle_source`` and ``notes`` (read once, on first use).
         self._recall_wiring: RecallWiring | None = None
+        self._fleet_recall_wiring_lock = threading.Lock()
+        self._fleet_recall_snapshot: (
+            tuple[tuple[Path, int, int, int, int], RecallWiring] | None
+        ) = None
         #: The time a usage signal is stamped with (a seam for tests).
         self.usage_clock: Callable[[], datetime] = lambda: datetime.now(UTC)
 
@@ -350,7 +354,9 @@ class Runtime:
         path = self.root / "vault.yaml"
         try:
             stat = path.stat()
-            key: tuple[int, int] | None = (stat.st_mtime_ns, stat.st_size)
+            key: tuple[int, int, int, int] | None = (
+                stat.st_dev, stat.st_ino, stat.st_mtime_ns, stat.st_size,
+            )
         except OSError:
             key = None
         cached = self._legacy_privacy_cache
@@ -857,11 +863,11 @@ class Runtime:
         return staged_dreams(repository, tenant=self.tenant)
 
     def _resolved_recall_limits(
-        self, repository: Repository
+        self, repository: Repository, wiring: RecallWiring | None = None,
     ) -> tuple[float, float, dict[str, float], int, int | None, RecallWiring]:
         """Vault overrides when set; otherwise this Runtime's baseline waits."""
 
-        wiring = self.recall_wiring(repository)
+        wiring = wiring if wiring is not None else self.recall_wiring(repository)
         if wiring.provider_timeout_set:
             provider = wiring.provider_timeout_seconds
         else:
@@ -1038,24 +1044,57 @@ class Runtime:
         config_path = repository.config_path
         if not config_path.exists() and not config_path.is_symlink():
             return RecallWiring()
-        try:
-            config = repository.read_config()
-        except (MemfwError, OSError, ValueError):
-            raise RecallAdapterError("bad_config") from None
-        wiring = parse_wiring(config, root=repository.root)
-        if self._lifecycle_source_override is not None:
-            from dataclasses import replace
-
-            wiring = replace(wiring, lifecycle_source=self._lifecycle_source_override)
+        wiring = self._read_recall_wiring(repository)
         with self._recall_adapters_lock:
             if self._recall_wiring is None:
                 self._recall_wiring = wiring
             return self._recall_wiring
 
-    def fts_term_fallback(self, repository: Repository | None = None) -> FtsTermFallback:
+    def _read_recall_wiring(self, repository: Repository) -> RecallWiring:
+        try:
+            config = repository.read_config()
+        except (MemfwError, OSError, ValueError):
+            raise RecallConfigError("bad_config") from None
+        wiring = parse_wiring(config, root=repository.root)
+        if self._lifecycle_source_override is not None:
+            wiring = replace(wiring, lifecycle_source=self._lifecycle_source_override)
+        return wiring
+
+    def fleet_recall_wiring(self, repository: Repository) -> RecallWiring:
+        """Return a validated snapshot, keyed by the resolved vault and file generation."""
+
+        path = repository.config_path
+
+        def generation() -> tuple[Path, int, int, int, int]:
+            info = path.stat()
+            return (path, info.st_dev, info.st_ino, info.st_mtime_ns, info.st_size)
+
+        with self._fleet_recall_wiring_lock:
+            try:
+                observed = generation()
+                snapshot = self._fleet_recall_snapshot
+                if snapshot is not None and snapshot[0] == observed:
+                    return snapshot[1]
+                wiring = self._read_recall_wiring(repository)
+                if generation() != observed:
+                    raise RecallConfigError("config_changed")
+            except OSError:
+                raise RecallConfigError("bad_config") from None
+            self._fleet_recall_snapshot = (observed, wiring)
+            return wiring
+
+    def fleet_recall_cached_wiring(self) -> RecallWiring | None:
+        """Return the last validated snapshot without stat, I/O or a lock wait."""
+
+        snapshot = self._fleet_recall_snapshot
+        return snapshot[1] if snapshot is not None else None
+
+    def fts_term_fallback(
+        self, repository: Repository | None = None, *, wiring: RecallWiring | None = None,
+    ) -> FtsTermFallback:
         """Resolved ``recall.fts.term_fallback`` (explicit > env > ``vault.yaml`` > ``'off'``)."""
 
-        wiring = self.recall_wiring(repository)
+        wiring = wiring if wiring is not None else self.recall_wiring(repository)
         if self._fts_term_fallback is not None:
             return self._fts_term_fallback
         env_val = os.environ.get(FTS_TERM_FALLBACK_ENV)
@@ -1065,7 +1104,9 @@ class Runtime:
             return wiring.fts_term_fallback
         return DEFAULT_FTS_TERM_FALLBACK
 
-    def configured_lifecycle(self, repository: Repository | None = None) -> Lifecycle | None:
+    def configured_lifecycle(
+        self, repository: Repository | None = None, *, wiring: RecallWiring | None = None,
+    ) -> Lifecycle | None:
         """The ``lifecycle_source`` meta-index, or ``None`` when none is configured.
 
         ``None`` keeps the vault-only reading of ``memory_context`` strict and
@@ -1074,7 +1115,8 @@ class Runtime:
         missing or unreadable one is ``unreadable``, which fails closed).
         """
 
-        source = self.recall_wiring(repository).lifecycle_source
+        wiring = wiring if wiring is not None else self.recall_wiring(repository)
+        source = wiring.lifecycle_source
         if source is None:
             return None
         from memfw.projection import load_lifecycle
@@ -1082,7 +1124,9 @@ class Runtime:
         root = repository.root if repository is not None else self.root
         return load_lifecycle(root, source)
 
-    def _notes_schemes(self, repository: Repository) -> dict[str, Resolver] | None:
+    def _notes_schemes(
+        self, repository: Repository, wiring: RecallWiring | None = None,
+    ) -> dict[str, Resolver] | None:
         """``{"kh": NotesSegmentResolver}`` when ``runtime.recall.notes`` is set, else ``None``.
 
         The resolver's clearance is this Runtime's (``MEMFW_MCP_CLEARANCE``),
@@ -1090,7 +1134,8 @@ class Runtime:
         are never resolved.
         """
 
-        notes = self.recall_wiring(repository).notes
+        wiring = wiring if wiring is not None else self.recall_wiring(repository)
+        notes = wiring.notes
         if notes is None:
             return None
         from memfw.ports.privacy import REMOTE_CLEARANCE
@@ -1625,6 +1670,7 @@ class Runtime:
         shadow: bool = False,
         timer: Callable[[], float] | None = None,
         cjk_short_admission: CjkShortAdmission | None = None,
+        wiring: RecallWiring | None = None,
     ) -> RecallKernel:
         """Assemble an opt-in ``RecallKernel`` with built-in and configured adapters."""
 
@@ -1637,10 +1683,10 @@ class Runtime:
 
         from .search import _supports_kwarg
 
-        resolved_term_fallback = self.fts_term_fallback(repository)
         provider_timeout, total, source_timeouts, inflight_cap, fanout, wiring = (
-            self._resolved_recall_limits(repository)
+            self._resolved_recall_limits(repository, wiring)
         )
+        resolved_term_fallback = self.fts_term_fallback(repository, wiring=wiring)
         providers: list[Any]
         configs: dict[str, Any]
         if include_builtin:
@@ -1672,11 +1718,11 @@ class Runtime:
             )
             providers.extend(active_adapters)
             configs.update(adapter_configs)
-        lifecycle = self.configured_lifecycle(repository)
+        lifecycle = self.configured_lifecycle(repository, wiring=wiring)
         resolvers = default_resolvers(
             root,
             lifecycle_source=wiring.lifecycle_source,
-            schemes=self._notes_schemes(repository),
+            schemes=self._notes_schemes(repository, wiring),
             lifecycle=lifecycle,
         )
         return RecallKernel(

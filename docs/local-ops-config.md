@@ -30,7 +30,9 @@ No personal username, email, hostname, or absolute path is ever hardcoded as a d
 - `MEMFW_CACHE_DIR`: Optional absolute directory overriding the root of rebuildable
   per-vault derived projections/caches (default when unset or blank:
   `<home>/.local/share/memfw`). Relative paths, `..` traversal segments, symlinks,
-  control characters, and paths inside the vault root are rejected fail-closed.
+  control characters, and paths inside the vault root are rejected. The vault
+  boundary uses filesystem directory identity, including on case-insensitive
+  volumes. On macOS, set the real path and avoid aliases such as `/tmp`.
 
 ### `vault.yaml` Keys
 
@@ -65,10 +67,15 @@ from these keys.
 - `runtime.recall.adapter_mode` accepts quoted YAML values `"off"`, `"on"` and
   `"shadow"`. Explicit off disables adapter calls. On includes configured
   adapters in primary recall. Shadow runs adapters separately and leaves
-  primary results and health independent. An absent mode preserves legacy
+  primary results and health independent. Explicit shadow requires
+  `runtime.recall.shadow_log`. Missing or null values for that path in shadow
+  mode produce `config_error` at configuration load. An absent mode preserves legacy
   configured adapters in primary recall.
 - `runtime.recall.shadow_log` takes a dedicated absolute file path outside the
-  vault. Its zero-body JSONL contains a query hash and up to 20 admitted IDs,
+  vault. A directory with the vault's filesystem identity is inside that
+  boundary under every spelling. On macOS, use the real absolute path.
+  Run `pwd -P` in the intended parent directory to get its physical path.
+  Its zero-body JSONL contains a query hash and up to 20 admitted IDs,
   with primary results first and distinct shadow IDs filling the remaining
   slots. Each line also includes timing and safe reason codes. Existing parent
   modes are retained. Symlinks, hard links and non-regular files are refused.
@@ -78,8 +85,14 @@ from these keys.
   dropped write emits one `shadow_log_failed` line on stderr.
 - `runtime.recall.provider_timeout_seconds` and `source_timeouts` set provider
   waits. `total_timeout_seconds` covers the recall round and reserves a short
-  interval for resolving hits. Fleet recall applies one total deadline across
-  sources. For its notes gateway, the earliest notes source, gateway, or total
+  interval for resolving hits. Fleet recall measures its total deadline from
+  request entry. It validates a budget snapshot at gateway startup and
+  refreshes it when the configuration file identity, modification time or
+  size changes. A refresh uses the last validated total budget, or the default
+  when no explicit total has been validated. Once read, the new limit applies
+  from the original request start. Invalid recall settings report
+  `config_error` without echoing configuration values.
+  For its notes gateway, the earliest notes source, gateway, or total
   deadline wins. `max_inflight` limits actual workers across overlapping
   requests, including the Fleet notes source. Shadow has its own total budget.
   A shadow job for a busy runtime is skipped. A worker that cannot be

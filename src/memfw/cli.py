@@ -3677,7 +3677,10 @@ def okf_normalize(
 def _projection_fail(exc: Exception) -> None:
     """One stderr line and exit 2: projection callers must fail closed."""
 
-    typer.echo(f"error: {' '.join(str(exc).split())}", err=True)
+    from .runtime.recall_wiring import RecallConfigError
+
+    message = exc.public_code if isinstance(exc, RecallConfigError) else " ".join(str(exc).split())
+    typer.echo(f"error: {message}", err=True)
     raise typer.Exit(code=2)
 
 

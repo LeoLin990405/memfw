@@ -87,7 +87,7 @@ from memfw.runtime.notes_gateway_loader import (
     PendingGatewayCall,
 )
 from memfw.runtime.recall_adapters import RecallAdapterError
-from memfw.runtime.recall_wiring import RecallWiring
+from memfw.runtime.recall_wiring import RecallConfigError, RecallWiring
 from memfw.runtime.usage import env_switch
 from memfw.searchable import CHANGE_EVENT_KIND, PROGRESS_INTENT, is_change_event
 
@@ -2262,7 +2262,7 @@ class FleetCompatEngine:
         return bool(admits(self._active_clearance(), level))
 
     def _load_lifecycle_strict(
-        self, repository: Repository
+        self, repository: Repository, *, wiring: RecallWiring | None = None,
     ) -> tuple[Lifecycle | None, bool]:
         """Load ``lifecycle_source`` or default ``<vault>/status/memory-meta-index.json``.
 
@@ -2274,13 +2274,13 @@ class FleetCompatEngine:
         """
 
         try:
-            wiring = self._runtime.recall_wiring(repository)
+            wiring = wiring if wiring is not None else self._runtime.recall_wiring(repository)
         except (RecallAdapterError, MemfwError, OSError, ValueError):
             return Lifecycle(meta=None, unreadable=True), True
 
         if wiring.lifecycle_source is not None:
             try:
-                lc: Lifecycle | None = self._runtime.configured_lifecycle(repository)
+                lc: Lifecycle | None = self._runtime.configured_lifecycle(repository, wiring=wiring)
             except (RecallAdapterError, MemfwError, OSError, ValueError, ProjectionError):
                 return Lifecycle(meta=None, unreadable=True), False
             if lc is None:
@@ -3621,7 +3621,7 @@ class FleetCompatEngine:
         return target, auto_source, None
 
     def _notes_backend(
-        self, repository: Repository
+        self, repository: Repository, *, wiring: RecallWiring | None = None,
     ) -> tuple[Path, NotesIndex, str, RelatedIndex | None] | None:
         """Return ``(notes_root, notes_index, legacy_privacy, related_index)`` if available."""
 
@@ -3637,7 +3637,7 @@ class FleetCompatEngine:
                 getattr(injected, "related", None),
             )
         try:
-            wiring = self._runtime.recall_wiring(repository)
+            wiring = wiring if wiring is not None else self._runtime.recall_wiring(repository)
         except (RecallAdapterError, MemfwError, OSError, ValueError):
             return None
         if wiring.notes is None:
@@ -3658,7 +3658,7 @@ class FleetCompatEngine:
             return None
         return notes_root, index, wiring.notes.legacy_privacy, None
 
-    def _qmd_legacy_privacy(self) -> str:
+    def _qmd_legacy_privacy(self, wiring: RecallWiring | None = None) -> str:
         state = self._notes_gateway_state
         if state is not None and state.status == "ready":
             return state.legacy_privacy
@@ -3669,8 +3669,7 @@ class FleetCompatEngine:
         if isinstance(raw_legacy, str):
             return str(legacy_default(raw_legacy))
         try:
-            repo = self._repo()
-            wiring = self._runtime.recall_wiring(repo)
+            wiring = wiring if wiring is not None else self._runtime.recall_wiring(self._repo())
             if wiring.notes is not None:
                 return str(legacy_default(wiring.notes.legacy_privacy))
         except (RecallAdapterError, MemfwError, OSError, ValueError):
@@ -4511,7 +4510,11 @@ class FleetCompatEngine:
 
     # --- (9) recall ---------------------------------------------------------
 
-    def _compat_recall(self, args: dict[str, Any]) -> dict[str, Any]:
+    def _compat_recall(
+        self, args: dict[str, Any], *, started_mono: float | None = None,
+    ) -> dict[str, Any]:
+        if started_mono is None:
+            started_mono = time.monotonic()
         try:
             validate_compat_tool_app_args(args)
         except ValueError as exc:
@@ -4555,23 +4558,42 @@ class FleetCompatEngine:
             if since_dt is not None:
                 since_iso = since_dt.isoformat()
 
-        started_mono = time.monotonic()
         now = datetime.now(UTC)
-        repository = self._repo()
-        resolved_root = repository.root
         clearance = self._active_clearance()
         legacy_privacy = LEGACY_PRIVACY_FALLBACK
         caller_app = self._bound_caller_app()
         current_session_id = os.environ.get(SESSION_ID_ENV, "").strip()
         weights = _INTENT_WEIGHTS[intent]
 
+        # A changed config is read on a bounded worker. Until it completes, the last
+        # validated total is the only explicit budget the server can enforce.
+        cached_wiring: RecallWiring | None = self._runtime.fleet_recall_cached_wiring()
+        config_timeout = (
+            cached_wiring.total_timeout_seconds
+            if cached_wiring is not None and cached_wiring.total_timeout_set
+            else self._runtime.total_timeout
+        )
+
+        def load_config() -> tuple[Repository, RecallWiring]:
+            repo = self._repo()
+            return repo, self._runtime.fleet_recall_wiring(repo)
+
+        config_deadline = started_mono + config_timeout
+        repository: Repository | None = None
         recall_wiring: RecallWiring | None = None
         wiring_error: RecallAdapterError | None = None
-        try:
-            recall_wiring = self._runtime.recall_wiring(repository)
-        except RecallAdapterError as exc:
-            wiring_error = exc
-        limits = recall_wiring or RecallWiring()
+        config_status, config_result = self._notes_gateway_runner.submit(
+            load_config, key="recall:configuration",
+        ).wait(config_deadline)
+        if config_status == "ok":
+            repository, recall_wiring = config_result
+        elif config_status == "error":
+            if not isinstance(config_result, RecallAdapterError):
+                raise config_result
+            wiring_error = config_result
+
+        resolved_root = repository.root if repository is not None else self._root
+        limits = recall_wiring or cached_wiring or RecallWiring()
         total_cap = limits.max_inflight if limits.max_inflight_set else None
         recall_deadline = (
             started_mono + limits.total_timeout_seconds if limits.total_timeout_set else math.inf
@@ -4579,6 +4601,9 @@ class FleetCompatEngine:
         memory_deadline = min(
             recall_deadline, started_mono + limits.timeout_for("memory", math.inf),
         )
+
+        def wiring_reason(exc: RecallAdapterError) -> str:
+            return exc.public_code if isinstance(exc, RecallConfigError) else exc.code
 
         def run_source(
             source: str,
@@ -4589,7 +4614,9 @@ class FleetCompatEngine:
             deadline: float = math.inf,
         ) -> tuple[SourceScope, Any]:
             if wiring_error is not None:
-                return SourceScope(source, "error", wiring_error.code, 0, 0, 0), None
+                return SourceScope(source, "error", wiring_reason(wiring_error), 0, 0, 0), None
+            if config_status != "ok":
+                return SourceScope(source, "timeout", f"source_timeout:{source}", 0, 0, 0), None
             began = time.monotonic()
             cutoff = min(
                 recall_deadline, deadline, started_mono + limits.timeout_for(source, math.inf),
@@ -4616,7 +4643,7 @@ class FleetCompatEngine:
 
         ontology_info: dict[str, Any] = {"expanded": [], "matched_oids": []}
         lifecycle: Lifecycle | None = None
-        meta_index_stale = wiring_error is not None
+        meta_index_stale = config_status != "ok"
 
         withheld_privacy_ids: set[str] = set()
         withheld_tenant_ids: set[str] = set()
@@ -4651,7 +4678,7 @@ class FleetCompatEngine:
             if time.monotonic() >= cutoff:
                 raise TimeoutError
             gw_clearance = self._notes_gateway_clearance()
-            gw_legacy = self._qmd_legacy_privacy()
+            gw_legacy = self._qmd_legacy_privacy(recall_wiring)
             hits: list[dict[str, Any]] = []
             withheld: set[str] = set()
             for item in raw_items or ():
@@ -4681,7 +4708,7 @@ class FleetCompatEngine:
             *, wait_for_slot: bool = False,
         ) -> PendingGatewayCall[tuple[list[dict[str, Any]], set[str], int, bool]] | None:
             nonlocal notes_deadline
-            if not use_remote_notes_gw or wiring_error is not None:
+            if not use_remote_notes_gw or config_status != "ok":
                 return None
             submitted = time.monotonic()
             if notes_deadline is None:
@@ -4710,13 +4737,14 @@ class FleetCompatEngine:
         retired_matches: dict[str, str] = {}
 
         def prepare_memory_recall() -> tuple[dict[str, Any], _FleetSearchAdmission, bool, Any]:
+            assert repository is not None
             legacy = self._runtime.legacy_privacy()
             if time.monotonic() >= memory_deadline:
                 raise TimeoutError
             ontology = _expand_ontology_terms(resolved_root, query)
             if time.monotonic() >= memory_deadline:
                 raise TimeoutError
-            loaded, wiring_failed = self._load_lifecycle_strict(repository)
+            loaded, wiring_failed = self._load_lifecycle_strict(repository, wiring=recall_wiring)
             if time.monotonic() >= memory_deadline:
                 raise TimeoutError
             self._runtime.ensure_index(repository)
@@ -4729,15 +4757,16 @@ class FleetCompatEngine:
             kernel = self._runtime.build_recall_kernel(
                 repository, include_history=False, include_builtin=True,
                 cjk_short_admission=admission.short_cjk(resolved_root, retired_matches),
+                wiring=recall_wiring,
             )
             return ontology, admission, wiring_failed, kernel
 
         shadow_boundary: RecallBoundary | None = None
-        preparation_status = "ok"
+        preparation_status = config_status
         try:
             if wiring_error is not None:
                 raise wiring_error
-            if time.monotonic() >= memory_deadline:
+            if config_status != "ok" or time.monotonic() >= memory_deadline:
                 raise TimeoutError
             preparation = self._notes_gateway_runner.submit(
                 prepare_memory_recall,
@@ -4955,7 +4984,7 @@ class FleetCompatEngine:
                         withheld_tenant_ids, withheld_retired_ids, withheld_other_ids,
                     ) = live_result
         except RecallAdapterError as exc:
-            scope_rows.append(SourceScope("memory", "error", exc.code, 0, 0, 0))
+            scope_rows.append(SourceScope("memory", "error", wiring_reason(exc), 0, 0, 0))
         except TimeoutError:
             if preparation_status == "busy":
                 scope_rows.append(SourceScope("memory", "busy", "source_busy:memory", 0, 0, 0))
@@ -4974,7 +5003,8 @@ class FleetCompatEngine:
             limits.notes is not None or _is_local_notes_gateway(injected_gw)
         ):
             def search_local_notes() -> tuple[list[dict[str, Any]], set[str], bool, int] | None:
-                backend = self._notes_backend(repository)
+                assert repository is not None
+                backend = self._notes_backend(repository, wiring=recall_wiring)
                 if backend is None:
                     return None
                 notes_root, notes_index, notes_legacy, _ = backend
@@ -5067,7 +5097,7 @@ class FleetCompatEngine:
                 })
             return hits, excluded, len(raw_items)
 
-        if wiring_error is None and time.monotonic() < recall_deadline:
+        if config_status == "ok" and time.monotonic() < recall_deadline:
             conv_scope_row, conv_result = run_source(
                 "conversations", search_conversations,
                 error_status="unavailable", error_reason="conversations_unavailable",
@@ -5264,7 +5294,7 @@ class FleetCompatEngine:
         }
         if intent == PROGRESS_INTENT:
             payload["events"] = progress_events[:5]
-        if shadow_boundary is not None and recall_wiring is not None:
+        if shadow_boundary is not None and recall_wiring is not None and repository is not None:
             record_shadow = functools.partial(
                 self._record_compat_recall_shadow,
                 repository, recall_wiring, shadow_boundary, query, memory_hits_list,
@@ -5302,7 +5332,7 @@ class FleetCompatEngine:
 
         def evaluate_adapters(deadline: float) -> tuple[list[str], dict[str, str]]:
             kernel = self._runtime.build_recall_kernel(
-                repository, include_builtin=False, shadow=True,
+                repository, include_builtin=False, shadow=True, wiring=wiring,
             )
             remaining = deadline - time.monotonic()
             if remaining <= 0:

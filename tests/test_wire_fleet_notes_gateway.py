@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import io
 import json
+import os
 import socket
+import subprocess
 import sys
 import threading
 import time
@@ -1780,9 +1782,6 @@ def test_fleet_recall_discards_notes_finished_late_before_collection(
 def test_configured_gateway_failure_keeps_stdio_ready(
     tmp_path: Path, mode: str, reason: str | None,
 ) -> None:
-    import os
-    import subprocess
-
     (tmp_path / "synthetic_gateway.py").write_text(
         """
 def factory(options):
@@ -2021,8 +2020,106 @@ def test_recall_timeout_range_before_float_conversion(
         tmp_path / "vault", {"runtime": {"recall": {field: setting}}},
     )
     with pytest.raises(RecallAdapterError) as caught:
-        build_runtime(vault).search("calibration", mode="two_stage")
+        build_runtime(vault).recall_wiring()
     assert caught.value.code == code
+
+
+@pytest.mark.parametrize("recall_config", [{"adapter_mode": "shadow"}, {
+    "adapter_mode": "shadow", "shadow_log": None,
+}], ids=["missing", "null"])
+def test_shadow_requires_log_during_config_load(
+    tmp_path: Path, recall_config: dict[str, Any],
+) -> None:
+    from memfw.runtime import build_runtime
+    from memfw.runtime.recall_adapters import RecallAdapterError
+
+    vault = _init_vault(tmp_path / "vault", {"runtime": {"recall": recall_config}})
+    with pytest.raises(RecallAdapterError) as caught:
+        build_runtime(vault).recall_wiring()
+    assert caught.value.code == "bad_shadow_log"
+
+
+@pytest.mark.parametrize("mode", ["off", "on"])
+def test_off_and_on_recall_still_allow_no_shadow_log(tmp_path: Path, mode: str) -> None:
+    from memfw.runtime import build_runtime
+
+    vault = _init_vault(tmp_path / "vault", {"runtime": {"recall": {"adapter_mode": mode}}})
+    wiring = build_runtime(vault).recall_wiring()
+    assert wiring.adapter_mode == mode
+    assert wiring.shadow_log is None
+    assert wiring.adapters_in_primary == (mode == "on")
+
+
+@pytest.mark.parametrize("entry", ["recall", "search", "native-mcp", "fleet-mcp"])
+@pytest.mark.parametrize(
+    ("recall_config", "value", "diagnostic"),
+    [
+        ({"provider_timeout_seconds": 10**400}, str(10**400), "bad_provider_timeout"),
+        ({"total_timeout_seconds": 1e40}, "1.0e+40", "bad_total_timeout"),
+        ({"source_timeouts": {"notes": 10**400}}, str(10**400), "bad_source_timeouts"),
+        ({"adapter_mode": "shadow"}, "SYNTHETIC_ADAPTER_CONFIG_VALUE", "bad_shadow_log"),
+    ],
+    ids=["provider-int", "total-float", "source-int", "shadow-missing-path"],
+)
+def test_public_recall_configuration_error(
+    tmp_path: Path, entry: str, recall_config: dict[str, Any], value: str, diagnostic: str,
+) -> None:
+    vault = _init_vault_with_memory(tmp_path / "vault", {"runtime": {"recall": {
+        **recall_config, "adapters": [{"factory": "synthetic:factory", "options": {
+            "setting": "SYNTHETIC_ADAPTER_CONFIG_VALUE",
+        }}],
+    }}})
+    home = tmp_path / "home"
+    scratch = tmp_path / "tmp"
+    home.mkdir()
+    scratch.mkdir()
+    env = {
+        "HOME": str(home), "PATH": os.defpath, "TMPDIR": str(scratch),
+        "XDG_CONFIG_HOME": str(home / "config"), "XDG_CACHE_HOME": str(home / "cache"),
+        "XDG_DATA_HOME": str(home / "data"), "XDG_STATE_HOME": str(home / "state"),
+        "PYTHONPATH": str(Path(__file__).resolve().parents[1] / "src"),
+    }
+    request = None
+    if entry.endswith("-mcp"):
+        argv = [str(Path(sys.executable).with_name("memfw-mcp")), "--root", str(vault)]
+        arguments = {"query": "calibration"}
+        if entry == "fleet-mcp":
+            argv.append("--fleet-compat")
+            tool = "recall"
+        else:
+            tool = "memory_search"
+            arguments["mode"] = "two_stage"
+        request = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
+            "name": tool, "arguments": arguments,
+        }}) + "\n"
+    else:
+        argv = [str(Path(sys.executable).with_name("memfw")), entry, "calibration",
+                "--root", str(vault), "--json"]
+        if entry == "search":
+            argv.extend(["--mode", "two_stage"])
+    process = subprocess.run(
+        argv, input=request, env=env, capture_output=True, text=True, timeout=10, check=False,
+    )
+    assert value not in process.stdout + process.stderr
+    if not entry.endswith("-mcp"):
+        assert process.returncode == 2
+        assert process.stdout == ""
+        assert process.stderr == "error: config_error\n"
+        return
+    assert process.returncode == 0
+    assert diagnostic not in process.stdout
+    assert "Traceback" not in process.stderr
+    result = json.loads(process.stdout)["result"]
+    message = result["content"][0]["text"]
+    if entry == "native-mcp":
+        assert result["isError"] is True
+        assert message == "config_error"
+    else:
+        assert result["isError"] is False
+        payload = json.loads(message)
+        assert payload["ok"] is True
+        assert payload["results"] == []
+        assert payload["degraded"]["memory"] == "config_error"
 
 
 @pytest.mark.parametrize(
