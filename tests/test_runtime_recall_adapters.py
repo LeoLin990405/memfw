@@ -22,6 +22,7 @@ from memfw.runtime.recall_adapters import (
     load_adapters,
     parse_entries,
 )
+from memfw.runtime.recall_wiring import RecallConfigError
 from tests import recall_adapter_stub as stub
 
 STUB = "tests.recall_adapter_stub:factory"
@@ -141,6 +142,16 @@ def test_parse_and_load_directly(tmp_path: Path) -> None:
     repository = _vault(tmp_path)
     loaded = load_adapters(entries, root=repository.root, embedder=None, taken=["fts"])
     assert loaded[0].provider.name == "stub" and loaded[0].weight == 1.0
+
+
+@pytest.mark.parametrize("value", [31, 10**399], ids=["over-cap", "400-digits"])
+def test_adapter_timeout_retains_typed_internal_diagnostic(value: int) -> None:
+    with pytest.raises(RecallConfigError) as raised:
+        parse_entries({"runtime": {"recall": {"adapters": [{
+            "factory": STUB, "timeout_seconds": value,
+        }]}}})
+    assert raised.value.code == "bad_timeout"
+    assert raised.value.public_code == "config_error"
 
 
 def _access_ids(repository: Repository) -> list[str]:

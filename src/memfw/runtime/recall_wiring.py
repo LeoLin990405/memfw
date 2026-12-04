@@ -57,6 +57,7 @@ from memfw.recall.coordinator import MAX_WAIT_SECONDS
 from memfw.recall.fusion import DEFAULT_FUSION_MODE, FusionConfig
 
 from .recall_adapters import RecallAdapterError
+from .recall_adapters import RecallConfigError as RecallConfigError
 
 _NOTES_KEYS: Final = frozenset({"root", "index", "legacy_privacy", "tenant"})
 _FUSION_KEYS: Final = frozenset({"mode", "memory_reserved_slots", "primary_providers"})
@@ -67,12 +68,6 @@ _DEFAULT_TOTAL_TIMEOUT = 4.0
 _ADAPTER_MODES: Final = frozenset({"off", "shadow", "on"})
 _SOURCE_NAME = re.compile(r"^[A-Za-z0-9_.:-]{1,64}$")
 _MEMORY_PROVIDERS: Final = frozenset({"fts", "hybrid"})
-
-
-class RecallConfigError(RecallAdapterError):
-    """An operator setting that failed validation before recall started."""
-
-    public_code: Final = "config_error"
 
 
 @dataclass(frozen=True, slots=True)

@@ -61,6 +61,12 @@ class RecallAdapterError(ValueError):
         self.code = code
 
 
+class RecallConfigError(RecallAdapterError):
+    """An operator setting that failed validation before recall started."""
+
+    public_code: Final = "config_error"
+
+
 @dataclass(frozen=True, slots=True)
 class AdapterEntry:
     """One checked ``runtime.recall.adapters`` entry."""
@@ -124,11 +130,16 @@ def parse_entries(config: Mapping[str, Any]) -> tuple[AdapterEntry, ...]:
         weight = _number(item.get("weight", 1.0), "bad_weight")
         if weight < 0:
             raise RecallAdapterError("bad_weight")
+        raw_timeout = item.get("timeout_seconds")
         timeout: float | None = None
-        if item.get("timeout_seconds") is not None:
-            timeout = _number(item["timeout_seconds"], "bad_timeout")
-            if not 0 < timeout <= MAX_TIMEOUT_SECONDS:
-                raise RecallAdapterError("bad_timeout")
+        if raw_timeout is not None:
+            if (
+                isinstance(raw_timeout, bool)
+                or not isinstance(raw_timeout, (int, float))
+                or not 0 < raw_timeout <= MAX_TIMEOUT_SECONDS
+            ):
+                raise RecallConfigError("bad_timeout")
+            timeout = float(raw_timeout)
         entries.append(AdapterEntry(spec, dict(options), weight, timeout))
     return tuple(entries)
 

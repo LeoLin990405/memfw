@@ -2059,6 +2059,14 @@ def test_off_and_on_recall_still_allow_no_shadow_log(tmp_path: Path, mode: str) 
         ({"provider_timeout_seconds": 10**400}, str(10**400), "bad_provider_timeout"),
         ({"total_timeout_seconds": 1e40}, "1.0e+40", "bad_total_timeout"),
         ({"source_timeouts": {"notes": 10**400}}, str(10**400), "bad_source_timeouts"),
+        (
+            {"adapters": [{"factory": "synthetic:factory", "timeout_seconds": 31}]},
+            "synthetic:factory", "bad_timeout",
+        ),
+        (
+            {"adapters": [{"factory": "synthetic:factory", "timeout_seconds": 10**399}]},
+            str(10**399), "bad_timeout",
+        ),
         ({"adapter_mode": "shadow"}, "SYNTHETIC_ADAPTER_CONFIG_VALUE", "bad_shadow_log"),
         (
             {"notes": {"root": "~synthetic_r7_absent_2074b9", "index": "index.sqlite"}},
@@ -2070,7 +2078,8 @@ def test_off_and_on_recall_still_allow_no_shadow_log(tmp_path: Path, mode: str) 
         ),
     ],
     ids=[
-        "provider-int", "total-float", "source-int", "shadow-missing-path",
+        "provider-int", "total-float", "source-int", "adapter-over-cap", "adapter-400-digits",
+        "shadow-missing-path",
         "notes-absent-home", "lifecycle-absent-home",
     ],
 )
@@ -2078,9 +2087,9 @@ def test_public_recall_configuration_error(
     tmp_path: Path, entry: str, recall_config: dict[str, Any], value: str, diagnostic: str,
 ) -> None:
     vault = _init_vault_with_memory(tmp_path / "vault", {"runtime": {"recall": {
-        **recall_config, "adapters": [{"factory": "synthetic:factory", "options": {
+        "adapters": [{"factory": "synthetic:factory", "options": {
             "setting": "SYNTHETIC_ADAPTER_CONFIG_VALUE",
-        }}],
+        }}], **recall_config,
     }}})
     home = tmp_path / "home"
     scratch = tmp_path / "tmp"
