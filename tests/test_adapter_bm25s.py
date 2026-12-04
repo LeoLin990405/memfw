@@ -236,6 +236,24 @@ def test_cli_rejects_invalid_config_before_index_io(
     assert not output_dir.exists()
 
 
+def test_cli_reports_config_error_for_cyclic_vault_root(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str],
+) -> None:
+    alias = tmp_path / "vault"
+    alias.symlink_to(alias, target_is_directory=True)
+    output_dir = tmp_path / "adapter-index"
+
+    code = bm25s_main(["status", "--vault", str(alias), "--data-dir", str(output_dir)])
+    output = capsys.readouterr()
+
+    assert (code, output.err) in {
+        (1, "memfw-adapter-bm25s: unavailable: config_error\n"),
+        (2, "memfw-adapter-bm25s: config_error\n"),
+    }
+    assert output.out == ""
+    assert not output_dir.exists()
+
+
 @pytest.mark.parametrize("catalog", [False, True], ids=["legacy", "catalog"])
 def test_store_rejects_oversized_config_even_with_explicit_memory_privacy(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, catalog: bool,

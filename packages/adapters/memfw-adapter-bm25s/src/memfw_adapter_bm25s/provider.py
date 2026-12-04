@@ -50,6 +50,7 @@ from ._ports import (
     Availability,
     Candidate,
     RecallBudget,
+    VaultConfigReadError,
     check_name,
     inspect_generation,
     parse_clearance,
@@ -177,7 +178,10 @@ class Bm25sProvider:
         self.settings = settings
         self.name = settings.name
         # A later symlink change must not move the corpus or the index.
-        self.root = settings.vault.expanduser().resolve()
+        try:
+            self.root = settings.vault.expanduser().resolve()
+        except (OSError, RuntimeError, ValueError):
+            raise VaultConfigReadError("config_unreadable") from None
         self._vault_config = vault_config
         self.projection_version = ""
         self._lock = threading.Lock()
