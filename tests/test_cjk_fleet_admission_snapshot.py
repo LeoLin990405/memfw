@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 import sqlite3
 import statistics
+import subprocess
+import sys
 import time
 from collections.abc import Sequence
 from datetime import UTC, datetime
@@ -157,6 +159,31 @@ def test_fleet_short_cjk_filtered_matches_leave_scores_unchanged(
         assert withheld["retired"] == 1
 
 
+_WARM_QUERIES = ("迁移", "迁移 Calibrator", "Calibrator")
+
+
+def _search_scores(root: Path, query: str) -> list[list[str | float]]:
+    result = readonly.search_vault(root, query, clearance="public")
+    scores = [[row["id"], row["score"], row["raw_score"]] for row in result["results"]]
+    assert len(scores) == (1 if query == "Calibrator" else 2)
+    return scores
+
+
+def _measure_warm_search(root: Path) -> dict[str, Any]:
+    scores = {}
+    medians = {}
+    for query in _WARM_QUERIES:
+        scores[query] = _search_scores(root, query)
+        samples = []
+        for _ in range(5):
+            start = time.perf_counter()
+            found = _search_scores(root, query)
+            samples.append((time.perf_counter() - start) * 1000)
+            assert found == scores[query]
+        medians[query] = statistics.median(samples)
+    return {"scores": scores, "medians": medians}
+
+
 def test_warm_short_cjk_503_row_audit(tmp_path: Path) -> None:
     repo = Repository(tmp_path / "vault")
     repo.init()
@@ -180,16 +207,36 @@ def test_warm_short_cjk_503_row_audit(tmp_path: Path) -> None:
             "SELECT sql FROM sqlite_master WHERE name = 'memory_fts'"
         ).fetchone()[0]
         assert "trigram" in schema
-    def run(query: str) -> float:
-        start = time.perf_counter()
-        result = readonly.search_vault(repo.root, query, clearance="public")
-        assert len(result["results"]) == (1 if query == "Calibrator" else 2)
-        return (time.perf_counter() - start) * 1000
+    guarded_scores = {query: _search_scores(repo.root, query) for query in _WARM_QUERIES}
 
-    medians = {}
-    for query in ("迁移", "迁移 Calibrator", "Calibrator"):
-        run(query)
-        medians[query] = statistics.median(run(query) for _ in range(5))
+    # Keep pytest's file-access guard active for fixture creation and correctness.
+    # Only the warmed timing runs in a fresh process with an isolated environment.
+    home = tmp_path / "benchmark-home"
+    home.mkdir()
+    checkout = Path(__file__).resolve().parents[1]
+    completed = subprocess.run(
+        [sys.executable, "-m", "tests.test_cjk_fleet_admission_snapshot", str(repo.root)],
+        cwd=checkout,
+        env={
+            "HOME": str(home),
+            "XDG_CONFIG_HOME": str(home / "config"),
+            "XDG_CACHE_HOME": str(home / "cache"),
+            "XDG_DATA_HOME": str(home / "data"),
+            "XDG_STATE_HOME": str(home / "state"),
+            "TMPDIR": str(tmp_path),
+            "PYTHONPATH": str(checkout / "src"),
+            "PYTHONNOUSERSITE": "1",
+            "PYTHONUTF8": "1",
+        },
+        encoding="utf-8",
+        capture_output=True,
+        timeout=60,
+        check=False,
+    )
+    assert completed.returncode == 0, completed.stderr
+    measured = json.loads(completed.stdout)
+    assert measured["scores"] == guarded_scores
+    medians = measured["medians"]
     print(f"503-row warmed median ms: {medians}")
     assert medians["迁移"] <= 50 and medians["迁移 Calibrator"] <= 50
 
@@ -376,3 +423,8 @@ def test_fleet_short_cjk_ranking_admits_before_lexical_or_semantic_fusion(
     rebuild()
 
     assert search() == before
+
+
+
+if __name__ == "__main__":
+    print(json.dumps(_measure_warm_search(Path(sys.argv[1]))))
