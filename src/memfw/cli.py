@@ -3058,22 +3058,10 @@ def forget_requests(root: Annotated[Path, typer.Option("--root", "-r")] = Path("
 @tier_app.command("status")
 def tier_status(root: Annotated[Path, typer.Option("--root", "-r")] = Path(".")) -> None:
     """Report hot/cold memory counts and bytes."""
+    from .stats import tier_status_metrics
+
     repository = _repo(root)
-    docs = repository.list()
-    stats = measure_runtime(repository, now=repository._now()).as_dict()
-    typer.echo(
-        json.dumps(
-            {
-                "hot_count": sum(d.tier == Tier.HOT for d in docs),
-                "cold_count": sum(d.tier == Tier.COLD for d in docs),
-                "hot_body_bytes": stats["hot_body_bytes"],
-                "cold_body_bytes": stats["cold_body_bytes"],
-                "physical_disk_bytes": stats["physical_disk_bytes"],
-            },
-            sort_keys=True,
-            indent=2,
-        )
-    )
+    typer.echo(json.dumps(tier_status_metrics(repository), sort_keys=True, indent=2))
 
 
 tier_alias_app.command("status")(tier_status)
@@ -4302,8 +4290,23 @@ def recall_command(
 def status_command(
     root: Annotated[Path, typer.Option("--root", "-r", help="memfw vault root")] = Path("."),
     as_json: Annotated[bool, typer.Option("--json", help="Print JSON output")] = False,
+    full: Annotated[
+        bool, typer.Option("--full", help="Collect a read-only status overview")
+    ] = False,
+    probe: Annotated[bool, typer.Option("--probe", help="Probe recall health with --full")] = False,
+    deadline_ms: Annotated[
+        int, typer.Option("--deadline-ms", min=1, max=60_000, help="Overview budget in ms")
+    ] = 5_000,
 ) -> None:
     """Report visible memory and change-event counts and log status."""
+    if full:
+        from .status_overview import collect_overview
+
+        overview, code = collect_overview(root, probe=probe, deadline_ms=deadline_ms)
+        typer.echo(json.dumps(overview, ensure_ascii=False, indent=None if as_json else 2))
+        if code:
+            raise typer.Exit(code)
+        return
     repository, runtime, _caller_app = _cli_runtime(root)
     try:
         payload = runtime.status(repository)
