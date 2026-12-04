@@ -467,11 +467,14 @@ def resolve_compat_startup_app(
     return normalize_compat_app_name(raw, aliases=aliases, root=root)
 
 
-def load_compat_legacy_path_prefixes(root: Path) -> tuple[str, ...]:
+def load_compat_legacy_path_prefixes(
+    root: Path, *, vault_yaml: VaultYamlSnapshot | None = None,
+) -> tuple[str, ...]:
     """Return default legacy collection prefixes merged with ``mcp.legacy_path_prefixes``."""
 
     prefixes: set[str] = set(DEFAULT_LEGACY_PATH_PREFIXES)
-    raw_prefixes = _read_mcp_config(root).get("legacy_path_prefixes")
+    mcp_config = _read_mcp_config(root) if vault_yaml is None else vault_yaml.mcp
+    raw_prefixes = mcp_config.get("legacy_path_prefixes")
     if not isinstance(raw_prefixes, (list, tuple)):
         return tuple(sorted(prefixes, key=lambda p: (-len(p), p)))
     for item in raw_prefixes:
@@ -2293,6 +2296,7 @@ class FleetCompatEngine:
         repository: Repository,
         *,
         wiring: RecallWiring | None = None,
+        vault_yaml: VaultYamlSnapshot | None = None,
         surface_config_error: bool = False,
     ) -> tuple[Lifecycle | None, bool]:
         """Load ``lifecycle_source`` or default ``<vault>/status/memory-meta-index.json``.
@@ -2305,7 +2309,10 @@ class FleetCompatEngine:
         """
 
         try:
-            wiring = wiring if wiring is not None else self._runtime.recall_wiring(repository)
+            wiring = (
+                wiring if wiring is not None
+                else self._runtime.recall_wiring(repository, vault_yaml=vault_yaml)
+            )
         except RecallConfigError:
             if surface_config_error:
                 raise
@@ -2394,12 +2401,21 @@ class FleetCompatEngine:
 
     # --- (1) memory_search --------------------------------------------------
 
+    def _memory_request_config(self) -> tuple[Repository, VaultYamlSnapshot]:
+        repository = self._repo()
+        vault_yaml: VaultYamlSnapshot = self._runtime.vault_yaml_snapshot(repository.root)
+        vault_yaml.checked_config()
+        if vault_yaml.generation is None:
+            raise ValueError("vault root does not exist")
+        return repository, vault_yaml
+
     def _compat_memory_search(
         self,
         args: dict[str, Any],
         *,
         shadow_allowed: bool = True,
         allow_missing_after_search: bool = False,
+        request_config: tuple[Repository, VaultYamlSnapshot] | None = None,
     ) -> dict[str, Any]:
         del shadow_allowed
         raw_query = args.get("query")
@@ -2461,14 +2477,16 @@ class FleetCompatEngine:
         if source and self._allowed_sources and source not in self._allowed_sources:
             raise ValueError("source is not allowed for this account")
 
-        repository = self._repo()
+        repository, vault_yaml = (
+            self._memory_request_config() if request_config is None else request_config
+        )
         resolved_root = repository.root
         clearance = self._active_clearance()
-        legacy_privacy = self._runtime.legacy_privacy()
+        legacy_privacy = legacy_default_from_config(vault_yaml.config)
         now = datetime.now(UTC)
 
         lifecycle, wiring_failed = self._load_lifecycle_strict(
-            repository, surface_config_error=True,
+            repository, vault_yaml=vault_yaml, surface_config_error=True,
         )
         meta_unreadable = wiring_failed or bool(lifecycle is not None and lifecycle.unreadable)
         if meta_unreadable:
@@ -2587,6 +2605,8 @@ class FleetCompatEngine:
             intent=intent_raw,
             search_scope=search_scope,
             cjk_short_admission=cjk_short_admission,
+            repository=repository,
+            vault_yaml=vault_yaml,
         )
 
         withheld_privacy = 0
@@ -2618,6 +2638,7 @@ class FleetCompatEngine:
                     cjk_short_clearance=clearance,
                     cjk_short_admission=cjk_short_admission,
                     include_change_events=include_change_events,
+                    vault_yaml=vault_yaml,
                 )
                 probe_results = list(probe_payload.get("results") or [])
             except Exception:
@@ -2846,6 +2867,7 @@ class FleetCompatEngine:
             args.get("max_lines", 120), "max_lines", default=120, minimum=1, maximum=2000
         )
 
+        repository, vault_yaml = self._memory_request_config()
         search_payload = self._compat_memory_search(
             {
                 "query": raw_query,
@@ -2854,12 +2876,13 @@ class FleetCompatEngine:
             },
             shadow_allowed=False,
             allow_missing_after_search=True,
+            request_config=(repository, vault_yaml),
         )
 
-        resolved_root = self._resolved_root()
+        resolved_root = repository.root
         clearance = self._active_clearance()
-        legacy_privacy = self._runtime.legacy_privacy()
-        legacy_prefixes = load_compat_legacy_path_prefixes(resolved_root)
+        legacy_privacy = legacy_default_from_config(vault_yaml.config)
+        legacy_prefixes = load_compat_legacy_path_prefixes(resolved_root, vault_yaml=vault_yaml)
         items: list[dict[str, Any]] = []
         skipped_without_path = 0
         had_read_error = False
