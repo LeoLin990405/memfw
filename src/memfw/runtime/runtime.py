@@ -10,7 +10,6 @@ import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
-from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -1819,7 +1818,15 @@ class Runtime:
                     name for name, config in adapter_configs.items() if config.weight > 0.0
                 )
             if candidate_admit_providers and cjk_short_admission is not None:
-                candidate_admit_for_query = partial(cjk_id_admission, admission=cjk_short_admission)
+                caller_admission = cjk_short_admission
+
+                def admit_adapters(query: str) -> Callable[[str], bool]:
+                    admit_cjk_ids = cjk_id_admission(query, caller_admission)
+                    if admit_cjk_ids is not None:
+                        return admit_cjk_ids
+                    return lambda memory_id: caller_admission(memory_id, False, None)
+
+                candidate_admit_for_query = admit_adapters
                 self._recheck_builtin_fts_candidates(providers)
             providers.extend(active_adapters)
             configs.update(adapter_configs)
