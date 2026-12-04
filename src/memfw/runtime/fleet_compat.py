@@ -1732,6 +1732,8 @@ def _estimate_hit_tokens(row: Mapping[str, Any]) -> int:
 # Notes compat helpers (``fleet`` privacy, safe explore, duck-typed gateway)
 # ---------------------------------------------------------------------------
 
+_LocalNotesBackend = tuple[Path, NotesIndex, str, RelatedIndex | None]
+
 
 def _is_local_notes_gateway(injected: Any) -> bool:
     """Duck-type a ``NotesGateway``-compatible local notes object without importing L5."""
@@ -3610,7 +3612,7 @@ class FleetCompatEngine:
     def _notes_backend(
         self, repository: Repository, *, wiring: RecallWiring | None = None,
         vault_yaml: VaultYamlSnapshot | None = None,
-    ) -> tuple[Path, NotesIndex, str, RelatedIndex | None] | None:
+    ) -> _LocalNotesBackend | None:
         """Return ``(notes_root, notes_index, legacy_privacy, related_index)`` if available."""
 
         injected = self._notes_gateway
@@ -3649,6 +3651,22 @@ class FleetCompatEngine:
             return None
         return notes_root, index, wiring.notes.legacy_privacy, None
 
+    def _notes_request_config(self) -> tuple[Path, VaultYamlSnapshot]:
+        root = self._root
+        try:
+            root = root.resolve()
+        except (OSError, RuntimeError):
+            # Let the bounded reader classify an unresolvable configured root.
+            pass
+        return root, self._runtime.vault_yaml_snapshot(root)
+
+    def _accepted_local_notes_backend(
+        self, root: Path, snapshot: VaultYamlSnapshot,
+    ) -> _LocalNotesBackend | None:
+        if snapshot.generation is None:
+            raise ValueError("vault root does not exist")
+        return self._notes_backend(Repository(root), vault_yaml=snapshot)
+
     def _qmd_legacy_privacy(
         self, wiring: RecallWiring | None = None, *, vault_yaml: VaultYamlSnapshot | None = None,
     ) -> str:
@@ -3664,7 +3682,7 @@ class FleetCompatEngine:
         try:
             wiring = (
                 wiring if wiring is not None
-                else self._runtime.recall_wiring(self._repo(), vault_yaml=vault_yaml)
+                else self._runtime.recall_wiring(vault_yaml=vault_yaml)
             )
             if wiring.notes is not None:
                 return str(legacy_default(wiring.notes.legacy_privacy))
@@ -3925,6 +3943,7 @@ class FleetCompatEngine:
         *,
         default_limit: int = 5,
         snapshot: VaultYamlSnapshot | None = None,
+        local_backend: Callable[[], _LocalNotesBackend | None] | None = None,
     ) -> dict[str, Any]:
         raw_query = args.get("query")
         if not isinstance(raw_query, str) or "\x00" in raw_query or not raw_query.strip():
@@ -3988,7 +4007,9 @@ class FleetCompatEngine:
         tenant_arg = _check_optional_str(args.get("tenant"), "tenant") or ""
         _rerank_model = _check_optional_str(args.get("rerank_model"), "rerank_model")
 
-        snapshot = self._runtime.vault_yaml_snapshot() if snapshot is None else snapshot
+        root = self._root
+        if snapshot is None:
+            root, snapshot = self._notes_request_config()
         target, _auto, route_err = self._resolve_notes_target(args, snapshot)
         if route_err is not None:
             return route_err
@@ -4147,8 +4168,10 @@ class FleetCompatEngine:
                 ),
             }
 
-        repository = self._repo()
-        backend = self._notes_backend(repository, vault_yaml=snapshot)
+        backend = (
+            self._accepted_local_notes_backend(root, snapshot)
+            if local_backend is None else local_backend()
+        )
         if backend is None:
             return {
                 "query": query,
@@ -4184,7 +4207,7 @@ class FleetCompatEngine:
         allow_remote = (
             getattr(injected, "allow_remote", None)
             if is_local_gw
-            else self._runtime.embedding_allow_remote(repository, vault_yaml=snapshot)
+            else self._runtime.embedding_allow_remote(vault_yaml=snapshot)
         )
 
         retriever = NotesRetriever(
@@ -4344,12 +4367,20 @@ class FleetCompatEngine:
         if not isinstance(raw_query, str) or "\x00" in raw_query or not raw_query.strip():
             raise ValueError("query required")
         limit = _check_int(args.get("limit", 3), "limit", default=3, minimum=1, maximum=20)
-        snapshot = self._runtime.vault_yaml_snapshot()
+        root, snapshot = self._notes_request_config()
+
+        @functools.cache
+        def local_backend() -> _LocalNotesBackend | None:
+            return self._accepted_local_notes_backend(root, snapshot)
+
         search_payload = self._compat_notes_search(
             {**args, "limit": limit}, default_limit=3, snapshot=snapshot,
+            local_backend=local_backend,
         )
         if search_payload.get("ok") is False:
             return search_payload
+        if snapshot.generation is None:
+            raise ValueError("vault root does not exist")
 
         injected_gw = self._notes_gateway
         gw_read_fn = None
@@ -4358,8 +4389,7 @@ class FleetCompatEngine:
             gw_read_fn = state.read if state is not None else getattr(injected_gw, "read", None)
         use_gateway_read = callable(gw_read_fn)
 
-        repository = self._repo()
-        backend = None if use_gateway_read else self._notes_backend(repository, vault_yaml=snapshot)
+        backend = None if use_gateway_read else local_backend()
         notes_root = backend[0] if backend is not None else self._root
         legacy_privacy = (
             self._qmd_legacy_privacy(vault_yaml=snapshot)

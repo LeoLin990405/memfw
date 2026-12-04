@@ -1,12 +1,121 @@
 """Fleet notes search and explore must agree on collection-relative paths."""
 
 from pathlib import Path
+from typing import Any
 
 import pytest
 
 from memfw.mcp.server import Gateway
-from tests.test_wire_fleet_notes_gateway import _call_tool, _init_vault
+from memfw.notes.index import NotesIndex
+from memfw.notes.retrieval import NotesRetriever
+from memfw.runtime.vault_yaml import MAX_VAULT_YAML_BYTES
+from tests.test_wire_fleet_notes_gateway import _call_tool, _init_vault, _SyntheticNotesGateway
 from tests.test_wire_fleet_notes_gateway import _loopback_only as _loopback_only
+
+
+def _replace_vault_config(vault: Path) -> None:
+    replacement = vault / "replacement.yaml"
+    replacement.write_bytes(b"#" + b"x" * MAX_VAULT_YAML_BYTES)
+    replacement.replace(vault / "vault.yaml")
+
+
+def test_remote_explore_keeps_accepted_config_between_search_and_read(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    vault = _init_vault(tmp_path / "vault", {"mcp": {
+        "fleet_compat": True,
+        "notes_gateway": {"factory": "tests.test_wire_fleet_notes_gateway:make_synthetic_gateway"},
+    }})
+    calls: list[str] = []
+    search = _SyntheticNotesGateway.search
+    read = _SyntheticNotesGateway.read
+
+    def swap_after_search(
+        gateway: _SyntheticNotesGateway, query: str, limit: int,
+    ) -> list[dict[str, Any]]:
+        calls.append("search")
+        hits = search(gateway, query, limit)
+        _replace_vault_config(vault)
+        return hits
+
+    def observe_read(gateway: _SyntheticNotesGateway, path: str) -> str:
+        calls.append("read")
+        return read(gateway, path)
+
+    monkeypatch.setattr(_SyntheticNotesGateway, "search", swap_after_search)
+    monkeypatch.setattr(_SyntheticNotesGateway, "read", observe_read)
+    gateway = Gateway(vault)
+    try:
+        args = {"query": "alpha", "source": "qmd", "limit": 1}
+        page, is_error = _call_tool(gateway, "notes_explore", args, capsys=capsys)
+        assert not is_error and page["ok"], page
+        assert page["results"][0]["headings"][0]["text"] == "Alpha Calibration"
+        assert calls == ["search", "read"]
+
+        page, is_error = _call_tool(gateway, "notes_explore", args, capsys=capsys)
+        assert is_error and page["reason_code"] == "config_error"
+        assert calls == ["search", "read"]
+    finally:
+        gateway.close_notes_gateway()
+
+
+@pytest.mark.parametrize("route", ["local", "search-only-qmd"])
+def test_explore_reuses_accepted_local_backend_for_details(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch,
+    route: str,
+) -> None:
+    notes_root = tmp_path / "notes"
+    notes_root.mkdir()
+    (notes_root / "calibration.md").write_text(
+        "---\ntitle: Calibration fixture\nprivacy: public\n---\n\n"
+        "# Calibration fixture\n\nSynthetic calibration body.\n",
+        encoding="utf-8",
+    )
+    index_path = tmp_path / "notes.sqlite"
+    NotesIndex(index_path).index(notes_root)
+    vault = _init_vault(tmp_path / "vault", {
+        "mcp": {"fleet_compat": True, "notes_allow_local": True},
+        "runtime": {"recall": {"notes": {"root": str(notes_root), "index": str(index_path)}}},
+    })
+    calls: list[str] = []
+
+    class SearchOnly:
+        def search(self, query: str, limit: int) -> list[dict[str, Any]]:
+            calls.append("search")
+            _replace_vault_config(vault)
+            return [{
+                "path": "calibration.md", "title": "Calibration fixture",
+                "snippet": "Synthetic calibration body.", "privacy": "public", "score": 1.0,
+            }]
+
+    if route == "local":
+        source = "local"
+        search = NotesRetriever.search
+
+        def swap_after_local_search(retriever: NotesRetriever, *args: Any, **kwargs: Any) -> Any:
+            calls.append("search")
+            result = search(retriever, *args, **kwargs)
+            _replace_vault_config(vault)
+            index_path.unlink()
+            return result
+
+        monkeypatch.setattr(NotesRetriever, "search", swap_after_local_search)
+        gateway = Gateway(vault)
+    else:
+        source = "qmd"
+        gateway = Gateway(vault, notes_gateway=SearchOnly())
+    try:
+        args = {"query": "calibration", "source": source, "mode": "fts", "limit": 1}
+        page, is_error = _call_tool(gateway, "notes_explore", args, capsys=capsys)
+        assert not is_error and page["ok"], page
+        assert page["results"][0]["headings"][0]["text"] == "Calibration fixture"
+        assert calls == ["search"]
+
+        page, is_error = _call_tool(gateway, "notes_explore", args, capsys=capsys)
+        assert is_error and page["reason_code"] == "config_error"
+        assert calls == ["search"]
+    finally:
+        gateway.close_notes_gateway()
 
 
 def test_qmd_explore_reads_collection_named_subdirectory(
