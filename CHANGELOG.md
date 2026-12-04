@@ -28,14 +28,21 @@ projections out of the vault; see the 0.4.0
   deadlines. CLI, native MCP and Fleet report invalid recall timeouts as
   `config_error` without echoing configuration values.
 - Fleet and two-stage recall apply explicit adapter modes. With an explicit
-  clearance, two-stage metrics count visible results.
+  clearance, two-stage metrics count visible results. Fleet applies the request's
+  visibility, lifecycle, time and status filters to mixed short-CJK adapter
+  candidates before fusion, truncation and relevance statistics.
 - One-shot `memfw recall`, `memfw search --mode two_stage` and `memfw-mcp` at
   stdin EOF finish shadow logging after the response, within the shadow
-  timeout and at most two seconds. A dropped write emits `shadow_log_failed`
-  on stderr. Each line retains up to 20 admitted IDs, primary results first.
+  timeout and at most two seconds. Fleet log writes use a separate bounded
+  worker quota. A dropped write emits `shadow_log_failed` once per reason per
+  process on stderr. Each line retains up to 20 admitted IDs, primary results
+  first. Fleet checks both primary and shadow hits against the request's admission
+  rules before logging.
 - Configured notes gateways use `search` and `read`. Gateway failures return
   fixed reason codes, and other tools remain available. YAML equivalent keys
-  are recognized. QMD coverage filters admitted hits.
+  are recognized. QMD coverage filters admitted hits. Fleet routing and the
+  notes gateway share a `vault.yaml` snapshot capped at 1 MiB. Unreadable and
+  oversized files produce `config_error`.
 - Trigram search uses caller-admitted records for CJK short-word relevance
   statistics and retains numeric raw scores and visible segmentation fallback.
   Warmed medians on a synthetic 503-row trigram index were 5.83 ms for
@@ -51,6 +58,9 @@ projections out of the vault; see the 0.4.0
   classification for review.
 - Pipeline summaries restrict codes and count keys to the documented vocabulary.
   Shadow logs refuse symlinks, hard links and non-regular destinations.
+- Derived projections check the filesystem identity of the actual destination
+  directory before creating files or changing modes. Default cache paths use the
+  physical home directory and support existing cache links outside the vault.
 
 ### Upgrade notes
 
@@ -58,6 +68,7 @@ projections out of the vault; see the 0.4.0
   absent, legacy routing stays in effect. To opt in, configure the factory,
   review its clearance, and set a finite timeout above zero and at most 300
   seconds. Omit the timeout to use its default. Explicit `null` is rejected.
+  Keep `vault.yaml` readable and at or below 1,048,576 bytes.
   Remove the gateway stanza and restart MCP to roll back its routing.
 - Default OKF exports stay byte-compatible with v0.8.0. Choose
   `--okf-version 0.3` explicitly. Review both new imports and existing staged
@@ -67,9 +78,13 @@ projections out of the vault; see the 0.4.0
   separately with its own total timeout. Explicit shadow mode requires
   `runtime.recall.shadow_log` at configuration load. Shadow logs and cache
   overrides must stay outside the vault by directory identity, including on
-  case-insensitive filesystems. On macOS, use real absolute paths and avoid
-  system aliases such as `/tmp`. A busy shadow slot drops the next evaluation.
-  A log failure is recorded in server logs.
+  case-insensitive filesystems. The check includes each projection's actual
+  destination. Use physical absolute paths for explicit cache overrides and
+  shadow logs on macOS. The default cache follows the physical `HOME` and can
+  use an existing link to a location outside the vault. A busy shadow slot
+  drops the next evaluation. Fleet writes logs with a separate quota and emits
+  `shadow_log_failed` on failure or timeout. Log candidates must pass the same
+  request filters as primary results.
 - Reuse existing CJK indexes. Install the runtime distribution for shared
   segmentation and alias expansion, or expect visible fallback. Deploy the
   three readonly files together and check the health and search routes.

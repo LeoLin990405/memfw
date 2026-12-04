@@ -29,13 +29,19 @@ No personal username, email, hostname, or absolute path is ever hardcoded as a d
   to anything other than literal `"human"`.
 - `MEMFW_CACHE_DIR`: Optional absolute directory overriding the root of rebuildable
   per-vault derived projections/caches (default when unset or blank:
-  `<home>/.local/share/memfw`). Relative paths, `..` traversal segments, symlinks,
-  control characters, and paths inside the vault root are rejected. The vault
-  boundary uses filesystem directory identity, including on case-insensitive
-  volumes. It also applies to the default location for a per-vault projection.
-  On macOS, set the real path and avoid aliases such as `/tmp`.
+  `<home>/.local/share/memfw`). An explicit override rejects relative paths,
+  `..` traversal segments, symlinks, and control characters. On macOS, use the
+  physical path for an override. The default resolves `HOME` to its physical
+  location and supports existing cache links outside the vault. Projections
+  check the filesystem identity of their actual destination directory before
+  any creation or mode change. This check also covers case-insensitive volumes.
 
 ### `vault.yaml` Keys
+
+Keep `vault.yaml` at or below 1 MiB (1,048,576 bytes). Fleet routing and notes
+gateway setup use the same snapshot. Oversized or unreadable files produce
+the public `config_error` code. The internal reasons are `config_too_large`
+and `config_unreadable`.
 
 ```yaml
 runtime:
@@ -71,19 +77,25 @@ from these keys.
   primary results and health independent. Explicit shadow requires
   `runtime.recall.shadow_log`. Missing or null values for that path in shadow
   mode produce `config_error` at configuration load. An absent mode preserves legacy
-  configured adapters in primary recall.
+  configured adapters in primary recall. For mixed short-CJK queries, Fleet
+  applies request admission to adapter candidates before ranking and limiting
+  results.
 - `runtime.recall.shadow_log` takes a dedicated absolute file path outside the
   vault. A directory with the vault's filesystem identity is inside that
   boundary under every spelling. On macOS, use the real absolute path.
   Run `pwd -P` in the intended parent directory to get its physical path.
   Its zero-body JSONL contains a query hash and up to 20 admitted IDs,
   with primary results first and distinct shadow IDs filling the remaining
-  slots. Each line also includes timing and safe reason codes. Existing parent
-  modes are retained. Symlinks, hard links and non-regular files are refused.
+  slots. Fleet checks both sets of hits against the request's visibility,
+  lifecycle, time and status rules before logging. Each line also includes timing
+  and safe reason codes. Existing parent modes are retained. Symlinks, hard links
+  and non-regular files are refused.
   One-shot `memfw recall`, `memfw search --mode two_stage`, and `memfw-mcp` at
   stdin EOF finish an active shadow job after flushing the response. The wait
-  uses at most the shadow timeout or two seconds, whichever is shorter. A
-  dropped write emits one `shadow_log_failed` line on stderr.
+  uses at most the shadow timeout or two seconds, whichever is shorter. Fleet
+  uses a separate bounded quota for optional log writes. A timed-out write
+  keeps its log slot until it exits. A dropped write emits `shadow_log_failed`
+  once per reason per process on stderr.
 - `runtime.recall.provider_timeout_seconds` and `source_timeouts` set provider
   waits. `total_timeout_seconds` covers the recall round and reserves a short
   interval for resolving hits. Fleet recall measures its total deadline from
