@@ -46,11 +46,12 @@ from typing import Any, Final
 from . import store
 from ._ports import (
     AdapterSpec,
+    AdapterVaultConfig,
     Availability,
     Candidate,
     RecallBudget,
     check_name,
-    is_vault,
+    inspect_generation,
     parse_clearance,
 )
 
@@ -170,10 +171,13 @@ class Bm25sProvider:
 
     lexical = True
 
-    def __init__(self, settings: Settings) -> None:
+    def __init__(
+        self, settings: Settings, *, vault_config: AdapterVaultConfig | None = None,
+    ) -> None:
         self.settings = settings
         self.name = settings.name
         self.root = settings.vault
+        self._vault_config = vault_config
         self.projection_version = ""
         self._lock = threading.Lock()
         self._built: store.Built | None = None
@@ -192,7 +196,7 @@ class Bm25sProvider:
 
         return self._base / store.vault_key(self.root)
 
-    def _fingerprint(self) -> str:
+    def _fingerprint(self, vault_config: AdapterVaultConfig) -> str:
         settings = self.settings
         values = [
             BM25S_VERSION,
@@ -209,10 +213,13 @@ class Bm25sProvider:
                 # Read before either cache fast-path: an unavailable catalog must
                 # fail closed, and a new snapshot must select another disk build.
                 values.append(store.catalog_tombstones_sha256())
-        return store.fingerprint(self.root, settings=values)
+        return store.fingerprint(self.root, settings=values, vault_config=vault_config)
 
     def refresh(self) -> store.Built:
         """The current build: the loaded one, the saved one, or a new one (saved).
+
+        A request uses its accepted config for both admission and fingerprinting.
+        A new build is only published while that generation is still current.
 
         Legacy admission keeps the original race behavior: a changed build is
         returned for this call but not saved. Catalog admission discards that
@@ -221,7 +228,15 @@ class Bm25sProvider:
         """
 
         with self._lock:
-            before = self._fingerprint()
+            config = self._vault_config
+            if config is None:
+                config = store.read_vault_config(self.root)
+            generation = config.generation
+
+            def config_is_current() -> bool:
+                return inspect_generation(self.root) == (generation, "")
+
+            before = self._fingerprint(config)
             built = self._built
             if built is not None and built.fingerprint == before:
                 return built
@@ -234,6 +249,7 @@ class Bm25sProvider:
                         self.root,
                         self.settings.clearance,
                         include_change_events=self.settings.include_change_events,
+                        vault_config=config,
                     )
                     built = store.build(
                         corpus,
@@ -242,9 +258,14 @@ class Bm25sProvider:
                         fingerprint_value=before,
                         authority_head=store.registration_authority_head(self.root),
                     )
-                    after = self._fingerprint()
+                    after = self._fingerprint(config)
                     if after == before:
-                        store.save(built, directory, bm25s_version=BM25S_VERSION)
+                        saved = store.save(
+                            built, directory, bm25s_version=BM25S_VERSION,
+                            can_publish=config_is_current,
+                        )
+                        if saved is None:
+                            built.fingerprint = ""
                         break
                     built.fingerprint = ""
                     if not catalog_admission:
@@ -277,7 +298,13 @@ class Bm25sProvider:
     # --- RecallProvider -------------------------------------------------------
 
     def available(self) -> Availability:
-        if not is_vault(self.root):
+        if self._vault_config is None:
+            generation, error = inspect_generation(self.root)
+            if error:
+                return Availability.missing("config_error")
+        else:
+            generation = self._vault_config.generation
+        if generation is None:
             return Availability.missing("no_vault")
         missing = _missing_dependency()
         if missing is not None:
@@ -335,11 +362,15 @@ class Bm25sProvider:
         ]
 
 
-def factory(settings: Mapping[str, Any] | None = None) -> Bm25sProvider:
+def factory(
+    settings: Mapping[str, Any] | None = None, *, vault_config: AdapterVaultConfig | None = None,
+) -> Bm25sProvider:
     """``module:factory`` entry: ``memfw_adapter_bm25s:factory``."""
 
-    return Bm25sProvider(Settings.from_mapping(settings or {}))
+    return Bm25sProvider(Settings.from_mapping(settings or {}), vault_config=vault_config)
 
+
+factory.__dict__["accepts_vault_config"] = True
 
 SPEC = AdapterSpec(
     name=NAME,

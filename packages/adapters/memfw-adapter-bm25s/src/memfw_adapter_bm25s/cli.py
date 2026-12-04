@@ -18,6 +18,7 @@ import argparse
 import json
 import sys
 
+from ._ports import VaultConfigReadError
 from .provider import DEFAULT_CLEARANCE, factory
 
 
@@ -45,7 +46,12 @@ def main(argv: list[str] | None = None) -> int:
     if not availability.available:
         print(f"memfw-adapter-bm25s: unavailable: {availability.reason}", file=sys.stderr)
         return 1
-    print(json.dumps(provider.status(), sort_keys=True))
+    try:
+        status = provider.status()
+    except VaultConfigReadError:
+        print("memfw-adapter-bm25s: unavailable: config_error", file=sys.stderr)
+        return 1
+    print(json.dumps(status, sort_keys=True))
     return 0
 
 

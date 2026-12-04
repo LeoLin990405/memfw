@@ -40,6 +40,7 @@ pytest.importorskip("bm25s")
 pytest.importorskip("jieba")
 
 from memfw_adapter_bm25s import SPEC, Bm25sProvider, factory, store  # noqa: E402
+from memfw_adapter_bm25s.cli import main as bm25s_main  # noqa: E402
 
 ALL_LEVELS = "public,shared,local-private"
 QUERIES = ("homelab backup", "HAL9000", "迁移 备份", "release notes")
@@ -158,32 +159,98 @@ def test_legacy_privacy_default_decides_memories_without_a_privacy_field(tmp_pat
 
 
 @pytest.mark.parametrize(
-    "lines",
+    ("lines", "invalid"),
     [
-        "legacy_privacy_default: public\n",
-        "legacy_privacy_default: 'shared'\n",
-        "legacy_privacy_default: public\n  local-private\n",  # a multi-line plain scalar
-        "legacy_privacy_default: public\nlegacy_privacy_default: local-private\n",
-        "x: [a,\nlegacy_privacy_default: public]\n",  # inside a flow sequence
-        "legacy_privacy_default: |\n  public\n",
-        "legacy_privacy_default: public # note\n",
-        "legacy_privacy_default: PUBLIC\n",
-        "legacy_privacy_default: [public]\n",
-        "legacy_privacy_default: !!str public\n",
-        "legacy_privacy_default: public\n---\nother: 1\n",
-        "{legacy_privacy_default: public}\n",
-        "",
+        ("legacy_privacy_default: public\n", False),
+        ("legacy_privacy_default: 'shared'\n", False),
+        ("legacy_privacy_default: public\n  local-private\n", False),
+        ("legacy_privacy_default: public\nlegacy_privacy_default: local-private\n", True),
+        ("x: [a,\nlegacy_privacy_default: public]\n", False),
+        ("legacy_privacy_default: |\n  public\n", False),
+        ("legacy_privacy_default: public # note\n", False),
+        ("legacy_privacy_default: PUBLIC\n", False),
+        ("legacy_privacy_default: [public]\n", False),
+        ("legacy_privacy_default: !!str public\n", False),
+        ("legacy_privacy_default: public\n---\nother: 1\n", True),
+        ("{legacy_privacy_default: public}\n", False),
+        ("", False),
     ],
 )
-def test_legacy_default_is_read_exactly_as_memfw_reads_it(tmp_path: Path, lines: str) -> None:
-    from memfw.index.readonly import vault_legacy_privacy
+def test_legacy_default_is_read_exactly_as_memfw_reads_it(
+    tmp_path: Path, lines: str, invalid: bool,
+) -> None:
+    from memfw.index.readonly import ServiceError, vault_legacy_privacy
 
     vault = tmp_path / "v"
     vault.mkdir()
     (vault / "vault.yaml").write_text(lines, encoding="utf-8")
+    if invalid:
+        with pytest.raises(ServiceError, match="^config_error$") as rejected:
+            vault_legacy_privacy(vault)
+        assert rejected.value.code == "config_error"
+        with pytest.raises(ValueError, match="^config_error$"):
+            store.legacy_privacy(vault)
+        return
     assert store.legacy_privacy(vault) == vault_legacy_privacy(vault), lines
-    if "local-private" in lines or "[" in lines or "---" in lines:
+    if "local-private" in lines or "[" in lines:
         assert store.legacy_privacy(vault) == "local-private", lines
+
+
+@pytest.mark.parametrize("command", ["build", "status"])
+@pytest.mark.parametrize("failure", ["oversized", "unreadable"])
+def test_cli_rejects_invalid_config_before_index_io(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    command: str,
+    failure: str,
+) -> None:
+    repository = _vault(tmp_path)
+    config_path = repository.root / "vault.yaml"
+    if failure == "oversized":
+        with config_path.open("ab") as handle:
+            handle.truncate(1_048_577)
+    else:
+        original_open = os.open
+
+        def deny_config(path: Any, *args: Any, **kwargs: Any) -> int:
+            if path in (config_path, str(config_path)):
+                raise PermissionError("synthetic private config detail")
+            return original_open(path, *args, **kwargs)
+
+        monkeypatch.setattr(os, "open", deny_config)
+
+    def unexpected_index_io(*args: Any, **kwargs: Any) -> None:
+        raise AssertionError("the adapter must reject the config before touching the index")
+
+    monkeypatch.setattr(store, "load", unexpected_index_io)
+    monkeypatch.setattr(store, "read_corpus", unexpected_index_io)
+    output_dir = tmp_path / "adapter-index"
+    capsys.readouterr()
+    assert bm25s_main(
+        [command, "--vault", str(repository.root), "--data-dir", str(output_dir)],
+    ) == 1
+    output = capsys.readouterr()
+    assert output.out == ""
+    assert output.err == "memfw-adapter-bm25s: unavailable: config_error\n"
+    assert not output_dir.exists()
+
+
+@pytest.mark.parametrize("catalog", [False, True], ids=["legacy", "catalog"])
+def test_store_rejects_oversized_config_even_with_explicit_memory_privacy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, catalog: bool,
+) -> None:
+    monkeypatch.setenv("MEMFW_CATALOG_ADMIT_BM25S", "1" if catalog else "0")
+    repository = Repository(tmp_path / "vault")
+    repository.init()
+    repository.add("Public", "public runbook", memory_id="explicit", privacy="public")
+    with (repository.root / "vault.yaml").open("ab") as handle:
+        handle.truncate(1_048_577)
+
+    with pytest.raises(ValueError, match="^config_error$"):
+        store.read_corpus(repository.root, frozenset({"public", "shared"}))
+    with pytest.raises(ValueError, match="^config_error$"):
+        store.fingerprint(repository.root, settings=())
 
 
 def test_index_lives_outside_the_vault_privately_and_holds_no_words(
@@ -241,6 +308,27 @@ def test_vault_changes_rebuild_and_a_fresh_provider_loads_from_disk(
     fresh = factory({"vault": str(repository.root)})
     assert _search(fresh, "quokka") == ["m-quokka"]
     assert fresh.projection_version == f"bm25s-{second[:16]}"
+
+
+def test_config_replaced_during_index_write_prevents_publication(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repository = _vault(tmp_path)
+    config_path = repository.root / "vault.yaml"
+    replacement = repository.root / "replacement.yaml"
+    replacement.write_text("legacy_privacy_default: local-private\n", encoding="utf-8")
+    original_write = store._write_private
+
+    def write_then_replace(path: Path, payload: Any) -> None:
+        original_write(path, payload)
+        if path.name == store.DOCS:
+            replacement.replace(config_path)
+
+    monkeypatch.setattr(store, "_write_private", write_then_replace)
+    provider = factory({"vault": str(repository.root)})
+    assert _search(provider, "HAL9000") == ["m-hal"]
+    assert provider.projection_version == ""
+    assert not list(provider.index_dir().iterdir())
 
 
 def test_settings_are_checked(tmp_path: Path) -> None:
@@ -407,3 +495,39 @@ def test_runtime_wires_bm25s_through_module_factory(tmp_path: Path) -> None:
     assert runtime.recall_adapters(repository) is loaded  # built once per Runtime
     # The loader itself (codes, degrade, defaults) is covered without bm25s in
     # tests/test_runtime_recall_adapters.py.
+
+
+@pytest.mark.parametrize("catalog", [False, True], ids=["legacy", "catalog"])
+def test_runtime_bm25s_keeps_accepted_config_after_oversized_replacement(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, catalog: bool,
+) -> None:
+    monkeypatch.setenv("MEMFW_CATALOG_ADMIT_BM25S", "1" if catalog else "0")
+    repository = _vault(tmp_path, legacy="local-private")
+    repository.add(
+        "Public backup", "homelab backup runbook", memory_id="m-explicit", privacy="public",
+    )
+    _configure(repository, [{"factory": "memfw_adapter_bm25s:factory"}])
+    runtime = build_runtime(repository.root, record_access=False)
+    snapshot = runtime.vault_yaml_snapshot(repository.root)
+    assert snapshot.error_code == "" and snapshot.config is not None
+    assert snapshot.config["legacy_privacy_default"] == "local-private"
+
+    config_path = repository.root / "vault.yaml"
+    replacement = repository.root / "replacement.yaml"
+    changed = config_path.read_text(encoding="utf-8").replace(
+        "legacy_privacy_default: local-private", "legacy_privacy_default: public",
+    )
+    replacement.write_text(changed + "#" + " " * 1_048_576, encoding="utf-8")
+    replacement.replace(config_path)
+
+    (loaded,) = runtime.recall_adapters(repository, vault_yaml=snapshot)
+    provider = loaded.provider
+    assert isinstance(provider, Bm25sProvider)
+    assert provider.available() == Availability.ok()
+    assert _search(provider, "homelab backup") == ["m-explicit"]
+    assert provider.projection_version == ""
+    assert not provider.index_dir().exists()
+
+    config_path.write_text(changed, encoding="utf-8")
+    fresh = factory({"vault": str(repository.root)})
+    assert "m-backup" in _search(fresh, "homelab backup")
