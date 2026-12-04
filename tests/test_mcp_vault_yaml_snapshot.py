@@ -5,6 +5,7 @@ from __future__ import annotations
 import io
 import json
 import os
+import sqlite3
 import subprocess
 import sys
 from pathlib import Path
@@ -421,6 +422,69 @@ def test_fleet_notes_and_recall_reject_the_same_generation_and_recover(
     restored.write_bytes(valid)
     restored.replace(config)
     check_valid_requests()
+    gateway.close_notes_gateway()
+
+
+def test_recall_conversations_uses_the_accepted_vault_snapshot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    repo = Repository(tmp_path / "vault")
+    repo.init()
+    repo.add("Calibration", "Calibration guide", memory_id="synthetic-01", privacy="public")
+    db = tmp_path / "synthetic-conversations.sqlite"
+    with sqlite3.connect(db) as connection:
+        connection.execute(
+            "CREATE TABLE conversation_turns (agent TEXT, session_id TEXT, offset INTEGER, "
+            "turn INTEGER, role TEXT, ts TEXT, text TEXT, tool_calls TEXT, cwd TEXT, "
+            "project TEXT, origin TEXT, withheld INTEGER)"
+        )
+        connection.execute(
+            "INSERT INTO conversation_turns VALUES "
+            "('fixture', 'synthetic-session', 0, 0, 'user', '2026-01-01T00:00:00Z', "
+            "'Synthetic calibration record', '[]', '', '', '', 0)"
+        )
+    config = repo.config_path
+    valid = (
+        f"mcp: {{fleet_compat: true}}\nconversation_store: {{path: {json.dumps(str(db))}}}\n"
+        "conversation_share: {enabled: true}\n"
+    ).encode()
+    config.write_bytes(valid)
+    gateway = Gateway(repo.root, app="codex")
+    gateway.runtime.ensure_index(repo)
+
+    def recall() -> dict[str, Any]:
+        gateway.handle({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": _RECALL})
+        response = json.loads(capsys.readouterr().out)["result"]
+        assert response["isError"] is False
+        return json.loads(response["content"][0]["text"])
+
+    def check_hits() -> None:
+        result = recall()
+        assert result["degraded"] == {}
+        assert {row["source"] for row in result["results"]} == {"memory", "conversations"}
+
+    check_hits()
+    config.write_bytes(valid + b"# Refresh the request snapshot.\n")
+    oversized = config.with_suffix(".oversized")
+    oversized.write_bytes(b"#" * 1_048_577)
+    open_file = os.open
+    reads = 0
+
+    def track_open(path: Any, flags: int, *args: Any, **kwargs: Any) -> int:
+        nonlocal reads
+        if isinstance(path, (str, os.PathLike)) and Path(path) == config:
+            reads += 1
+            if reads == 2:
+                oversized.replace(config)
+        return open_file(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", track_open)
+    check_hits()
+    assert reads == 1
+    oversized.replace(config)
+    rejected = recall()
+    assert rejected["results"] == []
+    assert rejected["degraded"] == {"memory": "config_error", "notes": "config_error"}
     gateway.close_notes_gateway()
 
 

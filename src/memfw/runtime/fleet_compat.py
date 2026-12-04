@@ -3598,6 +3598,7 @@ class FleetCompatEngine:
 
     def _notes_backend(
         self, repository: Repository, *, wiring: RecallWiring | None = None,
+        vault_yaml: VaultYamlSnapshot | None = None,
     ) -> tuple[Path, NotesIndex, str, RelatedIndex | None] | None:
         """Return ``(notes_root, notes_index, legacy_privacy, related_index)`` if available."""
 
@@ -3613,7 +3614,10 @@ class FleetCompatEngine:
                 getattr(injected, "related", None),
             )
         try:
-            wiring = wiring if wiring is not None else self._runtime.recall_wiring(repository)
+            wiring = (
+                wiring if wiring is not None
+                else self._runtime.recall_wiring(repository, vault_yaml=vault_yaml)
+            )
         except (RecallAdapterError, MemfwError, OSError, ValueError):
             return None
         if wiring.notes is None:
@@ -3623,7 +3627,7 @@ class FleetCompatEngine:
             notes_db = wiring.notes.index.expanduser()
             if not notes_root.is_dir() or not notes_db.is_file():
                 return None
-            allow_remote = self._runtime.embedding_allow_remote(repository)
+            allow_remote = self._runtime.embedding_allow_remote(repository, vault_yaml=vault_yaml)
             index = NotesIndex(
                 notes_db,
                 embedder=None,
@@ -3634,7 +3638,9 @@ class FleetCompatEngine:
             return None
         return notes_root, index, wiring.notes.legacy_privacy, None
 
-    def _qmd_legacy_privacy(self, wiring: RecallWiring | None = None) -> str:
+    def _qmd_legacy_privacy(
+        self, wiring: RecallWiring | None = None, *, vault_yaml: VaultYamlSnapshot | None = None,
+    ) -> str:
         state = self._notes_gateway_state
         if state is not None and state.status == "ready":
             return state.legacy_privacy
@@ -3645,7 +3651,10 @@ class FleetCompatEngine:
         if isinstance(raw_legacy, str):
             return str(legacy_default(raw_legacy))
         try:
-            wiring = wiring if wiring is not None else self._runtime.recall_wiring(self._repo())
+            wiring = (
+                wiring if wiring is not None
+                else self._runtime.recall_wiring(self._repo(), vault_yaml=vault_yaml)
+            )
             if wiring.notes is not None:
                 return str(legacy_default(wiring.notes.legacy_privacy))
         except (RecallAdapterError, MemfwError, OSError, ValueError):
@@ -4085,7 +4094,7 @@ class FleetCompatEngine:
                     ),
                 }
             clearance = self._notes_gateway_clearance()
-            legacy_privacy = self._qmd_legacy_privacy()
+            legacy_privacy = self._qmd_legacy_privacy(vault_yaml=snapshot)
             filtered_hits: list[dict[str, Any]] = []
             withheld_qmd_paths: set[str] = set()
             for item in list(raw_results_field or []):
@@ -4128,7 +4137,7 @@ class FleetCompatEngine:
             }
 
         repository = self._repo()
-        backend = self._notes_backend(repository)
+        backend = self._notes_backend(repository, vault_yaml=snapshot)
         if backend is None:
             return {
                 "query": query,
@@ -4164,7 +4173,7 @@ class FleetCompatEngine:
         allow_remote = (
             getattr(injected, "allow_remote", None)
             if is_local_gw
-            else self._runtime.embedding_allow_remote(repository)
+            else self._runtime.embedding_allow_remote(repository, vault_yaml=snapshot)
         )
 
         retriever = NotesRetriever(
@@ -4339,10 +4348,10 @@ class FleetCompatEngine:
         use_gateway_read = callable(gw_read_fn)
 
         repository = self._repo()
-        backend = None if use_gateway_read else self._notes_backend(repository)
+        backend = None if use_gateway_read else self._notes_backend(repository, vault_yaml=snapshot)
         notes_root = backend[0] if backend is not None else self._root
         legacy_privacy = (
-            self._qmd_legacy_privacy()
+            self._qmd_legacy_privacy(vault_yaml=snapshot)
             if use_gateway_read
             else (backend[2] if backend is not None else LEGACY_PRIVACY_FALLBACK)
         )
@@ -4671,7 +4680,7 @@ class FleetCompatEngine:
             if time.monotonic() >= cutoff:
                 raise TimeoutError
             gw_clearance = self._notes_gateway_clearance()
-            gw_legacy = self._qmd_legacy_privacy(recall_wiring)
+            gw_legacy = self._qmd_legacy_privacy(recall_wiring, vault_yaml=vault_yaml)
             hits: list[dict[str, Any]] = []
             withheld: set[str] = set()
             for item in raw_items or ():
@@ -4999,7 +5008,9 @@ class FleetCompatEngine:
         ):
             def search_local_notes() -> tuple[list[dict[str, Any]], set[str], bool, int] | None:
                 assert repository is not None
-                backend = self._notes_backend(repository, wiring=recall_wiring)
+                backend = self._notes_backend(
+                    repository, wiring=recall_wiring, vault_yaml=vault_yaml,
+                )
                 if backend is None:
                     return None
                 notes_root, notes_index, notes_legacy, _ = backend
@@ -5017,7 +5028,9 @@ class FleetCompatEngine:
                 notes_ret = NotesRetriever(
                     notes_index,
                     config=RetrievalConfig(mode="hybrid", candidates=50, final_k=notes_limit),
-                    allow_remote=self._runtime.embedding_allow_remote(repository),
+                    allow_remote=self._runtime.embedding_allow_remote(
+                        repository, vault_yaml=vault_yaml,
+                    ),
                     admit=admit_recall_note,
                 )
                 note_scope: dict[str, Any] = (
@@ -5076,7 +5089,10 @@ class FleetCompatEngine:
                 raise TimeoutError
             if not caller_ready:
                 return [], 0, 0
-            share = self._runtime.conversation_share(caller_app)
+            assert repository is not None and vault_yaml is not None
+            share = self._runtime.conversation_share(
+                caller_app, repository=repository, vault_yaml=vault_yaml,
+            )
             result = share.search(
                 query, since=since_iso, limit=min(50, max(limit * 3, 20)), offset=0,
             )
@@ -5310,7 +5326,7 @@ class FleetCompatEngine:
             record_shadow = functools.partial(
                 self._record_compat_recall_shadow,
                 repository, limits, shadow_boundary, query, memory_hits_list,
-                degraded_map, started_mono, admission,
+                degraded_map, started_mono, admission, vault_yaml=vault_yaml,
             )
             if limits.adapter_mode == "on":
                 from .recall_shadow import warn_recall_shadow_failure
@@ -5351,11 +5367,13 @@ class FleetCompatEngine:
         started: float,
         admission: _FleetSearchAdmission,
         *,
+        vault_yaml: VaultYamlSnapshot | None = None,
         may_append: Callable[[], bool] | None = None,
     ) -> bool | None:
         def evaluate_adapters(deadline: float) -> tuple[list[str], dict[str, str]]:
             kernel = self._runtime.build_recall_kernel(
                 repository, include_builtin=False, shadow=True, wiring=wiring,
+                vault_yaml=vault_yaml,
             )
             remaining = deadline - time.monotonic()
             if remaining <= 0:
@@ -5391,7 +5409,7 @@ class FleetCompatEngine:
 
     # --- (10)-(13) conversation_* + conversations_* -------------------------
 
-    def _open_compat_share(self) -> tuple[str, Any]:
+    def _open_compat_share(self) -> tuple[str, Any, Mapping[str, str]]:
         if self._operator_init_rejected or getattr(
             self.gateway, "_operator_init_rejected", False
         ):
@@ -5401,28 +5419,36 @@ class FleetCompatEngine:
             raise ValueError("conversation tools need the calling app")
         if caller.strip().lower() == "operator":
             raise ValueError("'operator' is not permitted")
-        return caller, self._runtime.conversation_share(caller)
+        repository = self._repo()
+        snapshot = self._runtime.vault_yaml_snapshot(repository.root)
+        share = self._runtime.conversation_share(caller, repository=repository, vault_yaml=snapshot)
+        return caller, share, load_compat_app_aliases(repository.root, snapshot=snapshot)
 
-    def _normalize_optional_app_arg(self, val: Any, field: str) -> str | None:
+    @staticmethod
+    def _normalize_optional_app_arg(
+        val: Any, field: str, aliases: Mapping[str, str],
+    ) -> str | None:
         checked = _check_app_name(val, field)
         if checked is None:
             return None
         try:
-            mapped = normalize_compat_app_name(checked, root=self._root)
+            mapped = normalize_compat_app_name(checked, aliases=aliases)
         except ValueError as exc:
             raise ValueError(f"invalid {field}") from exc
         return mapped or None
 
-    def _compat_app_agent_args(self, args: dict[str, Any]) -> tuple[str | None, str | None]:
-        app_norm = self._normalize_optional_app_arg(args.get("app"), "app")
-        agent_norm = self._normalize_optional_app_arg(args.get("agent"), "agent")
+    def _compat_app_agent_args(
+        self, args: dict[str, Any], aliases: Mapping[str, str],
+    ) -> tuple[str | None, str | None]:
+        app_norm = self._normalize_optional_app_arg(args.get("app"), "app", aliases)
+        agent_norm = self._normalize_optional_app_arg(args.get("agent"), "agent", aliases)
         if app_norm is not None and agent_norm is not None and app_norm != agent_norm:
             raise ValueError("app and agent name different apps; pass one")
         return app_norm, agent_norm
 
     def _compat_conversation_list(self, args: dict[str, Any]) -> dict[str, Any]:
-        caller, share = self._open_compat_share()
-        app_norm, agent_norm = self._compat_app_agent_args(args)
+        caller, share, aliases = self._open_compat_share()
+        app_norm, agent_norm = self._compat_app_agent_args(args, aliases)
         raw_since = args.get("since")
         since_dt = (
             _parse_iso_dt(raw_since, "since")
@@ -5444,8 +5470,8 @@ class FleetCompatEngine:
         return out
 
     def _compat_conversation_search(self, args: dict[str, Any]) -> dict[str, Any]:
-        caller, share = self._open_compat_share()
-        app_norm, agent_norm = self._compat_app_agent_args(args)
+        caller, share, aliases = self._open_compat_share()
+        app_norm, agent_norm = self._compat_app_agent_args(args, aliases)
         raw_query = args.get("query")
         if not isinstance(raw_query, str) or "\x00" in raw_query:
             raise ValueError("query must be a string")
@@ -5494,9 +5520,9 @@ class FleetCompatEngine:
         return out
 
     def _compat_conversation_get(self, args: dict[str, Any]) -> dict[str, Any]:
-        caller, share = self._open_compat_share()
+        caller, share, aliases = self._open_compat_share()
         session_id = _check_session_id(args.get("session_id"), "session_id")
-        app_norm = self._normalize_optional_app_arg(args.get("app"), "app")
+        app_norm = self._normalize_optional_app_arg(args.get("app"), "app", aliases)
         start = _check_int(args.get("start", 0), "start", default=0, minimum=0)
         end = _check_int(args["end"], "end", minimum=start) if args.get("end") is not None else None
         max_bytes = _check_int(
@@ -5515,11 +5541,11 @@ class FleetCompatEngine:
         return out
 
     def _compat_conversation_handoff(self, args: dict[str, Any]) -> dict[str, Any]:
-        caller, share = self._open_compat_share()
+        caller, share, aliases = self._open_compat_share()
         session_id = _check_session_id(args.get("session_id"), "session_id")
-        app_norm = self._normalize_optional_app_arg(args.get("app"), "app")
-        for_app = self._normalize_optional_app_arg(args.get("for_app"), "for_app")
-        for_agent = self._normalize_optional_app_arg(args.get("for_agent"), "for_agent")
+        app_norm = self._normalize_optional_app_arg(args.get("app"), "app", aliases)
+        for_app = self._normalize_optional_app_arg(args.get("for_app"), "for_app", aliases)
+        for_agent = self._normalize_optional_app_arg(args.get("for_agent"), "for_agent", aliases)
         if for_app is not None and for_agent is not None and for_app != for_agent:
             raise ValueError("for_app and for_agent name different apps")
         target = for_agent if for_agent is not None else for_app

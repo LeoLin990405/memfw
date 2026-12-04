@@ -24,6 +24,7 @@ from memfw.core.models import MemoryDocument
 from memfw.core.repository import Repository
 from memfw.index import readonly
 from memfw.memory_hybrid import MemoryHybridRetriever
+from memfw.ports.privacy import legacy_default_from_config
 from memfw.retrieval.multihop import search_multihop
 from memfw.searchable import (
     CHANGE_EVENT_KIND,
@@ -762,7 +763,9 @@ def _alias_candidates(
     return rows, ambiguities, None
 
 
-def _retriever(runtime: Runtime, repository: Repository) -> MemoryHybridRetriever:
+def _retriever(
+    runtime: Runtime, repository: Repository, vault_yaml: VaultYamlSnapshot,
+) -> MemoryHybridRetriever:
     # ``record_access`` off (session-safe, C6): no memory_access event, no warming.
     record = runtime.record_access()
     return MemoryHybridRetriever(
@@ -777,7 +780,8 @@ def _retriever(runtime: Runtime, repository: Repository) -> MemoryHybridRetrieve
         # is neither warmed nor access-logged, as in ``two_stage``. No
         # clearance: none, exactly as before.
         admit=None if runtime.clearance is None else runtime.privacy_admits,
-        embedding_allow_remote=runtime.embedding_allow_remote(repository),
+        embedding_allow_remote=runtime.embedding_allow_remote(repository, vault_yaml=vault_yaml),
+        legacy_privacy_default=legacy_default_from_config(vault_yaml.config),
     )
 
 
@@ -1224,7 +1228,7 @@ def _single_mode_channel(
             **extra_mh,
         )
     else:
-        retriever = _retriever(runtime, repository)
+        retriever = _retriever(runtime, repository, vault_yaml)
         extra_hr: dict[str, Any] = {}
         if candidate_admit is not None:
             extra_hr["cjk_admit"] = candidate_admit

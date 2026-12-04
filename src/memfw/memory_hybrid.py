@@ -135,6 +135,7 @@ class MemoryHybridRetriever:
         autowarm: bool = True,
         admit: Callable[[MemoryDocument], bool] | None = None,
         embedding_allow_remote: bool = False,
+        legacy_privacy_default: str | None = None,
     ) -> None:
         self.repository = repository
         self.embedder = embedder
@@ -167,6 +168,7 @@ class MemoryHybridRetriever:
             dictionary=load_dictionary(entity_dictionary),
         )
         self.last_metrics: dict[str, Any] = {}
+        self._legacy_privacy_default = legacy_privacy_default
         self._legacy: str | None = None
         #: One read-only catalog snapshot, installed only for an opted-in rebuild.
         self._rebuild_tombstones: Mapping[str, Any] | None = None
@@ -210,6 +212,8 @@ class MemoryHybridRetriever:
         )
 
     def _legacy_privacy(self) -> str:
+        if self._legacy_privacy_default is not None:
+            return self._legacy_privacy_default
         if self._legacy is None:
             self._legacy = vault_legacy_privacy(self.repository.root)
         return self._legacy

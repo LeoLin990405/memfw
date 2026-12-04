@@ -474,7 +474,9 @@ class Runtime:
                 self._options = options
             return options
 
-    def embedding_allow_remote(self, repository: Repository | None = None) -> bool:
+    def embedding_allow_remote(
+        self, repository: Repository | None = None, *, vault_yaml: VaultYamlSnapshot | None = None,
+    ) -> bool:
         """Whether an off-host embedder may receive ``local-private``/``unknown`` memories.
 
         The explicit setting (``MEMFW_EMBEDDING_ALLOW_REMOTE``) wins; otherwise
@@ -496,7 +498,8 @@ class Runtime:
             return False
         try:
             root = self.root if repository is None else repository.root
-            config = self.vault_yaml_snapshot(root).checked_config() or {}
+            snapshot = self.vault_yaml_snapshot(root) if vault_yaml is None else vault_yaml
+            config = snapshot.checked_config() or {}
         except (MemfwError, OSError, ValueError):
             return False
         section = config.get("runtime")
@@ -811,7 +814,10 @@ class Runtime:
 
     # --- conversations and history (A3b) ----------------------------------------
 
-    def conversation_share(self, app: str) -> ConversationShare:
+    def conversation_share(
+        self, app: str, *, repository: Repository | None = None,
+        vault_yaml: VaultYamlSnapshot | None = None,
+    ) -> ConversationShare:
         """The shared conversation store as ``app`` sees it.
 
         ``app`` is required and may not be the reserved operator name; the
@@ -821,9 +827,11 @@ class Runtime:
         from .sharing import check_conversation_app, open_share
 
         check_conversation_app(app)
-        self.open_repository()
+        repository = self.open_repository() if repository is None else repository
+        root = repository.root
+        snapshot = self.vault_yaml_snapshot(root) if vault_yaml is None else vault_yaml
         # The embedder serves only ``conversations_search(mode=two_stage)``.
-        return open_share(self.root, app, embedder=self.embedder)
+        return open_share(root, app, embedder=self.embedder, vault_yaml=snapshot)
 
     def history_scoped(
         self, repository: Repository, app: str, *, refresh_seconds: float
@@ -897,11 +905,20 @@ class Runtime:
         return staged_dreams(repository, tenant=self.tenant)
 
     def _resolved_recall_limits(
-        self, repository: Repository, wiring: RecallWiring | None = None,
+        self, repository: Repository, wiring: RecallWiring | None = None, *,
+        vault_yaml: VaultYamlSnapshot | None = None,
     ) -> tuple[float, float, dict[str, float], int, int | None, RecallWiring]:
         """Vault overrides when set; otherwise this Runtime's baseline waits."""
 
-        wiring = wiring if wiring is not None else self.recall_wiring(repository)
+        if wiring is None:
+            from .search import _supports_kwarg
+
+            extras = (
+                {"vault_yaml": vault_yaml}
+                if vault_yaml is not None and _supports_kwarg(self.recall_wiring, "vault_yaml")
+                else {}
+            )
+            wiring = self.recall_wiring(repository, **extras)
         if wiring.provider_timeout_set:
             provider = wiring.provider_timeout_seconds
         else:
@@ -988,6 +1005,10 @@ class Runtime:
         }
         if self.embedder:
             hybrid_kwargs: dict[str, Any] = {}
+            if vault_yaml is not None and _supports_kwarg(HybridProvider, "legacy_privacy_default"):
+                hybrid_kwargs["legacy_privacy_default"] = legacy_default_from_config(
+                    vault_yaml.config,
+                )
             if cjk_short_admission is not None and _supports_kwarg(
                 HybridProvider, "cjk_short_admission",
             ):
@@ -1009,7 +1030,7 @@ class Runtime:
                     allowed_sources=allowed,
                     entity_enabled=self.entity_enabled,
                     observe=observe("hybrid"),
-                    embedding_allow_remote=self.embedding_allow_remote(),
+                    embedding_allow_remote=self.embedding_allow_remote(vault_yaml=vault_yaml),
                     **hybrid_kwargs,
                 )
             )
@@ -1077,7 +1098,9 @@ class Runtime:
                 self._recall_adapters_generation = generation
             return self._recall_adapters
 
-    def recall_wiring(self, repository: Repository | None = None) -> RecallWiring:
+    def recall_wiring(
+        self, repository: Repository | None = None, *, vault_yaml: VaultYamlSnapshot | None = None,
+    ) -> RecallWiring:
         """The operator's ``runtime.recall`` wiring (``memfw.runtime.recall_wiring``).
 
         Validated wiring is reused for the same file generation. A missing
@@ -1085,9 +1108,9 @@ class Runtime:
         """
 
         root = repository.root if repository is not None else self.root
-        snapshot = self.vault_yaml_snapshot(root)
+        snapshot = self.vault_yaml_snapshot(root) if vault_yaml is None else vault_yaml
         if snapshot.error_code:
-            raise RecallConfigError("bad_config")
+            raise RecallConfigError(snapshot.error_code)
         if snapshot.generation is None:
             return RecallWiring()
         generation = (root, snapshot.generation)
@@ -1296,11 +1319,11 @@ class Runtime:
 
         vault_yaml = self.vault_yaml_snapshot(root)
         if vault_yaml.error_code:
-            raise RecallConfigError("bad_config")
-        resolved_term_fallback = self.fts_term_fallback(repository)
+            raise RecallConfigError(vault_yaml.error_code)
         provider_timeout, total_timeout, source_timeouts, inflight_cap, fanout_limit, wiring = (
-            self._resolved_recall_limits(repository)
+            self._resolved_recall_limits(repository, vault_yaml=vault_yaml)
         )
+        resolved_term_fallback = self.fts_term_fallback(repository, wiring=wiring)
         started = time.monotonic()
         provider_kwargs: dict[str, Any] = {}
         if _supports_kwarg(self._two_stage_providers, "change_event_mode"):
@@ -1330,6 +1353,7 @@ class Runtime:
         if wiring.adapters_in_primary:
             active_adapters, adapter_configs = self._adapter_providers(
                 repository, taken, provider_timeout, source_timeouts, inflight_cap,
+                vault_yaml=vault_yaml,
             )
             candidate_admit_providers = frozenset(
                 name for name, config in adapter_configs.items() if config.weight > 0.0
@@ -1350,7 +1374,10 @@ class Runtime:
             change_event_mode=change_event_mode,
         )
         # One meta-index snapshot judges the whole call (resolve and labels).
-        lifecycle = self.configured_lifecycle(repository)
+        lifecycle_config = (
+            {"wiring": wiring} if _supports_kwarg(self.configured_lifecycle, "wiring") else {}
+        )
+        lifecycle = self.configured_lifecycle(repository, **lifecycle_config)
         import os
 
         catalog_enabled = os.environ.get("MEMFW_CATALOG_ADMIT_RECALL") == "1"
@@ -1389,7 +1416,7 @@ class Runtime:
                 resolvers=default_resolvers(
                     root,
                     lifecycle_source=wiring.lifecycle_source,
-                    schemes=self._notes_schemes(repository),
+                    schemes=self._notes_schemes(repository, wiring),
                     lifecycle=lifecycle,
                 ),
                 configs=configured,
@@ -1467,6 +1494,7 @@ class Runtime:
         def evaluate_shadow(deadline: float) -> tuple[list[str], dict[str, str]]:
             selected, configured = self._adapter_providers(
                 repository, taken, provider_timeout, source_timeouts, inflight_cap,
+                vault_yaml=vault_yaml,
             )
             remaining = deadline - time.monotonic()
             if remaining <= 0:
@@ -1736,7 +1764,13 @@ class Runtime:
 
         providers: list[Any] = []
         configs: dict[str, Any] = {}
-        extras: dict[str, Any] = {"vault_yaml": vault_yaml} if vault_yaml is not None else {}
+        from .search import _supports_kwarg
+
+        extras: dict[str, Any] = (
+            {"vault_yaml": vault_yaml}
+            if vault_yaml is not None and _supports_kwarg(self.recall_adapters, "vault_yaml")
+            else {}
+        )
         for adapter in self.recall_adapters(repository, taken=taken, **extras):
             name = adapter.provider.name
             if name in taken or name in configs:
@@ -1775,8 +1809,9 @@ class Runtime:
 
         from .search import _supports_kwarg
 
+        vault_yaml = self.vault_yaml_snapshot(root) if vault_yaml is None else vault_yaml
         provider_timeout, total, source_timeouts, inflight_cap, fanout, wiring = (
-            self._resolved_recall_limits(repository, wiring)
+            self._resolved_recall_limits(repository, wiring, vault_yaml=vault_yaml)
         )
         resolved_term_fallback = self.fts_term_fallback(repository, wiring=wiring)
         providers: list[Any]
@@ -1787,7 +1822,7 @@ class Runtime:
                 provider_kwargs["term_fallback"] = resolved_term_fallback
             if cjk_short_admission is not None:
                 provider_kwargs["cjk_short_admission"] = cjk_short_admission
-            if vault_yaml is not None and _supports_kwarg(self._two_stage_providers, "vault_yaml"):
+            if _supports_kwarg(self._two_stage_providers, "vault_yaml"):
                 provider_kwargs["vault_yaml"] = vault_yaml
             providers, configs = self._two_stage_providers(
                 root,

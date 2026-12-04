@@ -1027,6 +1027,7 @@ class HybridProvider:
         change_event_mode: str = "exclude",
         include_change_events: bool = False,
         cjk_short_admission: CjkShortAdmission | None = None,
+        legacy_privacy_default: str | None = None,
     ) -> None:
         if mode not in {"hybrid", "vector"}:
             raise ValueError("mode must be hybrid or vector")
@@ -1041,6 +1042,7 @@ class HybridProvider:
         self.observe = observe
         #: The memory embedding locality opt-in (``MemoryHybridRetriever``).
         self.embedding_allow_remote = embedding_allow_remote
+        self.legacy_privacy_default = legacy_privacy_default
         self.cjk_short_admission = cjk_short_admission
         self.change_event_mode = _normalise_change_event_mode(
             change_event_mode, include_change_events=include_change_events
@@ -1066,6 +1068,7 @@ class HybridProvider:
             entity_enabled=self.entity_enabled,
             observe=self.observe,
             embedding_allow_remote=self.embedding_allow_remote,
+            legacy_privacy_default=self.legacy_privacy_default,
             change_event_mode=validated,
             cjk_short_admission=self.cjk_short_admission,
         )
@@ -1109,6 +1112,7 @@ class HybridProvider:
             # it returns, after the filter.
             autowarm=False,
             embedding_allow_remote=self.embedding_allow_remote,
+            legacy_privacy_default=self.legacy_privacy_default,
         )
         candidate_admit = cjk_id_admission(query, self.cjk_short_admission)
         admission_args = {"cjk_admit": candidate_admit} if candidate_admit is not None else {}
