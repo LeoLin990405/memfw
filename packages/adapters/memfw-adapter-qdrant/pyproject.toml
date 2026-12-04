@@ -24,7 +24,7 @@ license-files = ["LICENSE", "NOTICE"]
 dependencies = [
     "memfw-ports==0.4.0",
     "memfw-catalog-contract==0.1.0",
-    # vault.yaml is read with yaml.safe_load, exactly as memfw reads it (MIT).
+    # vault.yaml uses the same bounded safe loader as memfw (MIT).
     "PyYAML==6.0.3",
 ]
 
@@ -41,3 +41,6 @@ memfw-catalog-contract = { workspace = true }
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/memfw_adapter_qdrant"]
+
+[tool.hatch.build.targets.wheel.force-include]
+"../../../src/memfw/ports/vault_yaml_io.py" = "memfw_adapter_qdrant/_vault_yaml_io.py"

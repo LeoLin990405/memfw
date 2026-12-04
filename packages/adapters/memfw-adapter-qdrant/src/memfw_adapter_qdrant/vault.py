@@ -23,12 +23,14 @@ from typing import Any
 
 from ._ports import (
     REMOTE_CLEARANCE,
+    AdapterVaultConfig,
     MemoryFile,
     admits,
     effective_level,
     is_change_event,
     iter_memories,
     legacy_default_from_config,
+    read_adapter_vault_config,
 )
 
 
@@ -39,15 +41,12 @@ def vault_key(root: Path | str) -> str:
     return hashlib.sha256(resolved.encode("utf-8")).hexdigest()[:24]
 
 
-def read_config(vault: Path) -> Any:
-    """``yaml.safe_load`` of ``vault.yaml``, as memfw reads it; ``None`` if unreadable."""
+def load_vault_config(vault: Path) -> AdapterVaultConfig:
+    """Read one bounded config generation with memfw's privacy defaults."""
 
     import yaml
 
-    try:
-        return yaml.safe_load((vault / "vault.yaml").read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError, yaml.YAMLError):
-        return None
+    return read_adapter_vault_config(vault, yaml, legacy_default_from_config)
 
 
 _VAULT_ID = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
@@ -61,12 +60,11 @@ def check_vault_id(value: Any) -> str:
     return value
 
 
-def configured_vault_id(vault: Path) -> str:
-    """``vault_id`` from ``vault.yaml`` (the attachments' lower-case UUID), or ``""``."""
+def configured_vault_id(config: AdapterVaultConfig) -> str:
+    """The accepted attachment vault UUID, or the local path-key sentinel."""
 
-    config = read_config(vault)
-    value = config.get("vault_id") if isinstance(config, dict) else None
-    if not isinstance(value, str):
+    value = config.vault_id
+    if value is None:
         return ""
     try:
         return value if str(uuid.UUID(value)) == value else ""
@@ -87,17 +85,10 @@ def points_key(vault: Path | str, vault_id: str = "") -> str:
     return vault_key(vault)
 
 
-def _legacy_legacy_privacy(vault: Path) -> str:
-    """The vault's ``legacy_privacy_default``, read exactly as memfw reads it.
+def legacy_privacy(vault: Path) -> str:
+    """The legacy privacy default from the current bounded vault config."""
 
-    As ``memfw.index.readonly.vault_legacy_privacy``: ``yaml.safe_load`` and
-    the L0 ``legacy_default_from_config``; anything invalid is ``local-private``.
-    """
-
-    return str(legacy_default_from_config(read_config(vault)))
-
-
-legacy_privacy = _legacy_legacy_privacy
+    return load_vault_config(vault).legacy_privacy
 
 
 def _legacy_privacy_level(memory: MemoryFile, legacy: str) -> str:
@@ -167,6 +158,7 @@ def outgoing(
     clearance: frozenset[str],
     skipped: dict[str, int],
     *,
+    vault_config: AdapterVaultConfig | None = None,
     include_change_events: bool = False,
     accounting: dict[str, int] | None = None,
 ) -> Iterator[Outgoing]:
@@ -185,7 +177,7 @@ def outgoing(
         if contract is not None
         else None
     )
-    legacy = legacy_privacy(vault)
+    legacy = legacy_privacy(vault) if vault_config is None else vault_config.legacy_privacy
     memory_documents = 0
     change_event_documents = 0
     vault_documents_considered = 0

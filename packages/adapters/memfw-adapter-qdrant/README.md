@@ -33,6 +33,9 @@ PyYAML 6.0.3 (MIT, to read `vault.yaml` exactly as memfw does).
 - **Remote needs `vault_id`.** A non-loopback `url` needs `allow_remote: true`
   and a `vault_id` (default: `vault.yaml`'s `vault_id`), so hosts sharing a
   collection never collide; an `api_key_env` then needs `https`.
+  Each `sync` command uses one `vault.yaml` snapshot for that ID and the legacy
+  privacy default. A malformed or unreadable file, or a file over 1 MiB,
+  produces `config_error` before the command contacts Qdrant.
 - **Until the next `sync`.** A forgotten or newly private memory's point
   (vector, ids, hashes) stays in Qdrant until `sync` runs; memfw's forget
   residue check does not cover external stores.

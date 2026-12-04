@@ -63,7 +63,7 @@ import sqlite3
 import threading
 import time
 from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from importlib import import_module
 from pathlib import Path
@@ -74,12 +74,13 @@ from ._ports import (
     MEMORY_ID_RE,
     REMOTE_CLEARANCE,
     AdapterSpec,
+    AdapterVaultConfig,
     Availability,
     Candidate,
     ProviderUnavailable,
     RecallBudget,
+    VaultConfigReadError,
     check_name,
-    is_vault,
 )
 from .embed import (
     DEFAULT_TIMEOUT,
@@ -94,7 +95,7 @@ from .embed import (
     fingerprint_of,
 )
 from .http import QdrantClient, QdrantError, check_base_url, collection_path, is_loopback_host
-from .vault import check_vault_id, configured_vault_id, points_key
+from .vault import check_vault_id, configured_vault_id, load_vault_config, points_key
 
 __version__ = "0.1.3"
 #: The Qdrant server line this adapter is pinned to (REST API, recorded fixtures).
@@ -170,9 +171,13 @@ class Settings:
     include_change_events: bool = False
     #: Whether the operator explicitly named a collection (including legacy ``memfw``).
     collection_explicit: bool = False
+    vault_config: AdapterVaultConfig | None = field(default=None, repr=False, compare=False)
+    _vault_id_inferred: bool = field(default=False, repr=False, compare=False)
 
     @classmethod
-    def from_mapping(cls, settings: Mapping[str, Any]) -> Settings:
+    def from_mapping(
+        cls, settings: Mapping[str, Any], *, vault_config: AdapterVaultConfig | None = None,
+    ) -> Settings:
         unknown = sorted(set(settings) - KNOWN)
         if unknown:
             raise ValueError("unknown qdrant settings: " + ", ".join(unknown))
@@ -181,6 +186,7 @@ class Settings:
         vault = settings.get("vault")
         if not isinstance(vault, (str, Path)) or not str(vault).strip():
             raise ValueError("qdrant needs a vault path")
+        root = Path(vault).expanduser()
         allow_remote = settings.get("allow_remote", False)
         if not isinstance(allow_remote, bool):
             raise ValueError("allow_remote must be true or false")
@@ -226,9 +232,12 @@ class Settings:
         name = settings.get("name", NAME)
         if not isinstance(name, str):
             raise ValueError("name must be a string")
+        if vault_config is None:
+            vault_config = load_vault_config(root)
         vault_id = settings.get("vault_id")
+        inferred_vault_id = vault_id is None
         if vault_id is None:
-            vault_id = configured_vault_id(Path(vault).expanduser())
+            vault_id = configured_vault_id(vault_config)
         elif vault_id != "":
             vault_id = check_vault_id(vault_id)
         if allow_remote and not vault_id:
@@ -253,7 +262,7 @@ class Settings:
         if len(embedder_version) > 64:
             raise ValueError("embedder_version must be at most 64 characters")
         return cls(
-            vault=Path(vault).expanduser(),
+            vault=root,
             url=url,
             collection=collection,
             api_key_env=api_key_env,
@@ -269,8 +278,19 @@ class Settings:
             embedder_version=embedder_version,
             include_change_events=include_change_events,
             collection_explicit="collection" in settings,
+            vault_config=vault_config,
+            _vault_id_inferred=inferred_vault_id,
         )
 
+    def checked_vault_config(self, accepted: AdapterVaultConfig | None) -> AdapterVaultConfig:
+        """Use the supplied config or capture the current one for this namespace."""
+
+        if accepted is None:
+            accepted = load_vault_config(self.vault)
+        if self._vault_id_inferred and configured_vault_id(accepted) != self.vault_id:
+            # Recreate a provider whose inferred UUID has changed.
+            raise VaultConfigReadError("config_unreadable")
+        return accepted
 
 def is_loopback_url(url: str) -> bool:
     return is_loopback_host(urlsplit(url).hostname)
@@ -443,11 +463,13 @@ class QdrantProvider:
         *,
         embedder: Any = None,
         tombstones: Iterable[Any] | None = None,
+        recall_vault_config: AdapterVaultConfig | None = None,
     ) -> None:
         self.settings = settings
         self.name = settings.name
         self.root = settings.vault
         self.embedder = embedder
+        self._recall_vault_config = recall_vault_config
         self.tombstones = _checked_tombstones(tombstones)
         self.vault_key = points_key(self.root, settings.vault_id)
         self.fingerprint_enabled = fingerprint_enabled()
@@ -558,10 +580,15 @@ class QdrantProvider:
 
     # --- RecallProvider -------------------------------------------------------
 
-    def available(self) -> Availability:
+    def available(self, *, vault_config: AdapterVaultConfig | None = None) -> Availability:
         """Cheap checks first; then the server's version and the collection (cached 30 s)."""
 
-        if not is_vault(self.root):
+        try:
+            config = self.settings.checked_vault_config(vault_config or self._recall_vault_config)
+        except VaultConfigReadError:
+            self.invalidate_availability_cache()
+            return Availability.missing("config_error")
+        if config.generation is None:
             self.invalidate_availability_cache()
             return Availability.missing("no_vault")
         if self.embedder is None:
@@ -673,6 +700,11 @@ class QdrantProvider:
         cap = min(int(limit), budget.max_candidates)
         if cap < 1 or not query.strip():
             return []
+        try:
+            self.settings.checked_vault_config(self._recall_vault_config)
+        except VaultConfigReadError:
+            self.invalidate_availability_cache()
+            raise _unavailable("config_error") from None
         if self.embedder is None:
             self.projection_version = ""
             raise _unavailable("no_embedder")
@@ -854,7 +886,9 @@ class QdrantProvider:
         return out
 
 
-def factory(settings: Mapping[str, Any] | None = None) -> QdrantProvider:
+def factory(
+    settings: Mapping[str, Any] | None = None, *, vault_config: AdapterVaultConfig | None = None,
+) -> QdrantProvider:
     """``module:factory`` entry: ``memfw_adapter_qdrant:factory``.
 
     The runtime passes ``embedder``; without one (``None`` or absent) the
@@ -865,7 +899,7 @@ def factory(settings: Mapping[str, Any] | None = None) -> QdrantProvider:
 
     values = dict(settings or {})
     embedder = values.get("embedder")
-    checked = Settings.from_mapping(values)
+    checked = Settings.from_mapping(values, vault_config=vault_config)
     tombstones = _factory_tombstones(values)
     if embedder is None:
         raw_version = values.get("embedder_version")
@@ -878,7 +912,11 @@ def factory(settings: Mapping[str, Any] | None = None) -> QdrantProvider:
         checked,
         embedder=embedder,
         tombstones=tombstones,
+        recall_vault_config=vault_config,
     )
+
+
+factory.__dict__["accepts_vault_config"] = True
 
 
 SPEC = AdapterSpec(
