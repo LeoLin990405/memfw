@@ -101,3 +101,22 @@ def test_fleet_config_invalidation_checks_file_identity_and_bounds_refresh(
     refreshed, failed = _call_tool(gateway, "recall", {"query": "calibration"}, capsys=capsys)
     assert not failed
     assert any(row["source"] == "notes" for row in refreshed["results"]), refreshed
+
+
+def test_fleet_config_invalidation_survives_in_place_write_preserving_mtime(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str],
+) -> None:
+    gateway, config = _start_gateway(tmp_path)
+    before = config.stat()
+    edited = config.read_text(encoding="utf-8").replace("0.075", "0.475")
+    config.write_text(edited, encoding="utf-8")
+    os.utime(config, ns=(before.st_atime_ns, before.st_mtime_ns))
+    after = config.stat()
+    assert (after.st_size, after.st_ino, after.st_mtime_ns) == (
+        before.st_size, before.st_ino, before.st_mtime_ns,
+    )
+    assert after.st_ctime_ns != before.st_ctime_ns
+
+    payload, failed = _call_tool(gateway, "recall", {"query": "calibration"}, capsys=capsys)
+    assert not failed
+    assert any(row["source"] == "notes" for row in payload["results"]), payload

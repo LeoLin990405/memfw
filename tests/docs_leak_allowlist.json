@@ -640,7 +640,7 @@
     },
     {
       "path": "src/memfw/notes/index.py",
-      "line": 238,
+      "line": 239,
       "rule": "secret_bearer",
       "sha256_prefix": "01cbc7519cf0",
       "reason": "Production HTTP Authorization header builder using configured runtime API key"
@@ -1557,14 +1557,14 @@
     },
     {
       "path": "tests/test_gemini3_local_ops_config_separation.py",
-      "line": 569,
+      "line": 583,
       "rule": "home_path",
       "sha256_prefix": "fd50d6a31a12",
       "reason": "Negative assertion regex for personal macOS paths without a concrete account name"
     },
     {
       "path": "tests/test_gemini3_local_ops_config_separation.py",
-      "line": 570,
+      "line": 584,
       "rule": "home_path",
       "sha256_prefix": "22da26897b6b",
       "reason": "Negative assertion regex for personal Linux paths without a concrete account name"

@@ -1646,10 +1646,12 @@ class _FleetSearchAdmission:
             if lifecycle is not None and lifecycle.meta is not None else None
         )
         event_policy = event_admission.strict_policy if event_admission is not None else None
+        # The cache stores parsed metadata. Each call still evaluates live time
+        # predicates against its own now, including expiry and stale-after.
         return _ShortCjkAdmission(keep, (
             self.tenant, tuple(self.allowed_sources), self.clearance, self.legacy_privacy,
             lifecycle_revision, bool(lifecycle is not None and lifecycle.unreadable),
-            self.now, self.source, self.as_of, self.since, self.include_history,
+            self.source, self.as_of, self.since, self.include_history,
             self.include_retired, self.status, self.fresh_only,
             self.strict_policy.change_event_mode if self.strict_policy is not None else None,
             event_policy.change_event_mode if event_policy is not None else None,
@@ -2262,7 +2264,11 @@ class FleetCompatEngine:
         return bool(admits(self._active_clearance(), level))
 
     def _load_lifecycle_strict(
-        self, repository: Repository, *, wiring: RecallWiring | None = None,
+        self,
+        repository: Repository,
+        *,
+        wiring: RecallWiring | None = None,
+        surface_config_error: bool = False,
     ) -> tuple[Lifecycle | None, bool]:
         """Load ``lifecycle_source`` or default ``<vault>/status/memory-meta-index.json``.
 
@@ -2275,6 +2281,10 @@ class FleetCompatEngine:
 
         try:
             wiring = wiring if wiring is not None else self._runtime.recall_wiring(repository)
+        except RecallConfigError:
+            if surface_config_error:
+                raise
+            return Lifecycle(meta=None, unreadable=True), True
         except (RecallAdapterError, MemfwError, OSError, ValueError):
             return Lifecycle(meta=None, unreadable=True), True
 
@@ -2432,7 +2442,9 @@ class FleetCompatEngine:
         legacy_privacy = self._runtime.legacy_privacy()
         now = datetime.now(UTC)
 
-        lifecycle, wiring_failed = self._load_lifecycle_strict(repository)
+        lifecycle, wiring_failed = self._load_lifecycle_strict(
+            repository, surface_config_error=True,
+        )
         meta_unreadable = wiring_failed or bool(lifecycle is not None and lifecycle.unreadable)
         if meta_unreadable:
             score_kind = "bm25" if mode == "fts" else ("cosine" if mode == "vector" else "rank")
@@ -2519,9 +2531,15 @@ class FleetCompatEngine:
         fetch_limit = min(50, max(limit, 20))
         caller_app = self._bound_caller_app()
         retired_matches: dict[str, str] = {}
+        ev_strict_policy = (
+            replace(strict_policy, change_event_mode="include")
+            if strict_policy is not None else None
+        )
         event_admission = (
-            replace(admission, strict_policy=replace(strict_policy, change_event_mode="include"))
-            if doc_scope == "all" and strict_policy is not None else None
+            replace(admission, strict_policy=ev_strict_policy)
+            if ev_strict_policy is not None and (
+                doc_scope == "all" or (doc_scope == "memories" and intent_raw == PROGRESS_INTENT)
+            ) else None
         )
         cjk_short_admission = admission.short_cjk(
             resolved_root, retired_matches, event_admission=event_admission,
@@ -2693,18 +2711,6 @@ class FleetCompatEngine:
         if "events" in base_payload and isinstance(base_payload["events"], list):
             filtered_events = []
             seen_ev_ids: set[str] = set()
-            ev_strict_policy: FilterPolicy | None = None
-            if policy == "strict":
-                ev_strict_policy = FilterPolicy.strict(
-                    tenant=self._tenant,
-                    allowed_sources=self._allowed_sources,
-                    source=source,
-                    as_of=as_of_dt,
-                    include_history=bool(include_history),
-                    include_retired=bool(include_retired),
-                    check_privacy=False,
-                    change_event_mode="include",
-                )
             for ev in base_payload["events"]:
                 if not isinstance(ev, Mapping):
                     continue
@@ -4177,8 +4183,11 @@ class FleetCompatEngine:
 
         withheld_paths: set[str] = set()
 
+        def admit_path(path: str) -> bool:
+            return _compat_note_admitted(notes_root, path, clearance, legacy_privacy)
+
         def admit_note(hit: NoteHit) -> bool:
-            if _compat_note_admitted(notes_root, hit.path, clearance, legacy_privacy):
+            if admit_path(hit.path):
                 return True
             withheld_paths.add(hit.path)
             return False
@@ -4208,6 +4217,7 @@ class FleetCompatEngine:
             allow_remote=allow_remote,
             admit=admit_note,
         )
+        note_scope: dict[str, Any] = {"path_admit": admit_path} if readonly.has_cjk(query) else {}
         result = retriever.search(
             query,
             limit=limit,
@@ -4220,6 +4230,7 @@ class FleetCompatEngine:
             metadata=meta_arg,
             since=since_val,
             until=until_val,
+            **note_scope,
         )
 
         # Defense-in-depth re-check on cleared pool (preserve withheld_paths!).
@@ -5010,8 +5021,11 @@ class FleetCompatEngine:
                 notes_root, notes_index, notes_legacy, _ = backend
                 withheld: set[str] = set()
 
+                def admit_path(path: str) -> bool:
+                    return _compat_note_admitted(notes_root, path, clearance, notes_legacy)
+
                 def admit_recall_note(nhit: NoteHit) -> bool:
-                    if _compat_note_admitted(notes_root, nhit.path, clearance, notes_legacy):
+                    if admit_path(nhit.path):
                         return True
                     withheld.add(nhit.path)
                     return False
@@ -5022,10 +5036,14 @@ class FleetCompatEngine:
                     allow_remote=self._runtime.embedding_allow_remote(repository),
                     admit=admit_recall_note,
                 )
+                note_scope: dict[str, Any] = (
+                    {"path_admit": admit_path} if readonly.has_cjk(query) else {}
+                )
                 result = notes_ret.search(
                     query,
                     limit=notes_limit,
                     since=since_dt.timestamp() if since_dt is not None else None,
+                    **note_scope,
                 )
                 hits = [
                     {

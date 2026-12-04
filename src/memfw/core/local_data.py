@@ -93,12 +93,15 @@ def cache_root(
         resolved = resolve_cache_dir(cache_dir, environ={}, vault_root=vault_root)
         if resolved is not None:
             return resolved
-    if home is not None:
-        return home / DATA_ROOT
-    env_cache = resolve_cache_dir(environ=environ, vault_root=vault_root)
-    if env_cache is not None:
-        return env_cache
-    return Path.home() / DATA_ROOT
+    if home is None:
+        env_cache = resolve_cache_dir(environ=environ, vault_root=vault_root)
+        if env_cache is not None:
+            return env_cache
+        home = Path.home()
+    default_cache = home / DATA_ROOT
+    if vault_root is not None:
+        resolve_cache_dir(default_cache, environ={}, vault_root=vault_root)
+    return default_cache
 
 
 def projection_dir(

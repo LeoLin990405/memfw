@@ -208,6 +208,20 @@ def test_cache_dir_refuses_system_symlink(tmp_path: Path) -> None:
         assert not candidate.exists()
 
 
+@pytest.mark.parametrize("explicit_home", [False, True])
+def test_default_cache_root_respects_vault_directory_identity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, explicit_home: bool,
+) -> None:
+    vault = tmp_path.resolve() / "CaseVault"
+    vault.mkdir()
+    alias = vault.with_name("casevault")
+    home = alias if alias.exists() and alias.samefile(vault) else vault
+    monkeypatch.setenv("HOME", str(home))
+    with pytest.raises(ValueError, match="must live outside the vault root"):
+        cache_root(home=home if explicit_home else None, environ={}, vault_root=vault)
+    assert list(vault.iterdir()) == []
+
+
 # ---------------------------------------------------------------------------
 # 3. runtime.status.{pipeline_state_dir, stale_after_hours, backlog_min_days}
 # ---------------------------------------------------------------------------

@@ -28,7 +28,9 @@ average document length, and each term's document frequency. Adding an object
 that the caller cannot read leaves the caller's scores and order unchanged.
 Fleet applies caller visibility, lifecycle, time and status limits before
 ranking. The same limits apply to the main search, the lexical supplement,
-hybrid and multihop candidates, and two-stage sources.
+hybrid and multihop candidates, and two-stage sources, including the progress
+event round and the Unicode61 fallback. Local Fleet notes apply live
+clearance before calculating the score or cutting the candidate page.
 
 Search reuses parsed Markdown while the caller's admission snapshot, the
 index generation and the file revision match. It calculates corpus statistics

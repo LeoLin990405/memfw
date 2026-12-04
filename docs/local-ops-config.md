@@ -32,7 +32,8 @@ No personal username, email, hostname, or absolute path is ever hardcoded as a d
   `<home>/.local/share/memfw`). Relative paths, `..` traversal segments, symlinks,
   control characters, and paths inside the vault root are rejected. The vault
   boundary uses filesystem directory identity, including on case-insensitive
-  volumes. On macOS, set the real path and avoid aliases such as `/tmp`.
+  volumes. It also applies to the default location for a per-vault projection.
+  On macOS, set the real path and avoid aliases such as `/tmp`.
 
 ### `vault.yaml` Keys
 
@@ -87,8 +88,8 @@ from these keys.
   waits. `total_timeout_seconds` covers the recall round and reserves a short
   interval for resolving hits. Fleet recall measures its total deadline from
   request entry. It validates a budget snapshot at gateway startup and
-  refreshes it when the configuration file identity, modification time or
-  size changes. A refresh uses the last validated total budget, or the default
+  refreshes it when the configuration file identity, modification time,
+  status-change time or size changes. A refresh uses the last validated total budget, or the default
   when no explicit total has been validated. Once read, the new limit applies
   from the original request start. Invalid recall settings report
   `config_error` without echoing configuration values.

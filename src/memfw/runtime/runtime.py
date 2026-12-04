@@ -262,7 +262,7 @@ class Runtime:
         #: Privacy levels this interface may return (MM0). ``None`` filters
         #: nothing, the behaviour before MM0.
         self.clearance = clearance
-        self._legacy_privacy_cache: tuple[tuple[int, int, int, int] | None, str] | None = None
+        self._legacy_privacy_cache: tuple[tuple[int, int, int, int, int] | None, str] | None = None
         self.allowed_sources = allowed_sources
         self.embedder = embedder
         self.entity_enabled = entity_enabled
@@ -294,7 +294,7 @@ class Runtime:
         self._recall_wiring: RecallWiring | None = None
         self._fleet_recall_wiring_lock = threading.Lock()
         self._fleet_recall_snapshot: (
-            tuple[tuple[Path, int, int, int, int], RecallWiring] | None
+            tuple[tuple[Path, int, int, int, int, int], RecallWiring] | None
         ) = None
         #: The time a usage signal is stamped with (a seam for tests).
         self.usage_clock: Callable[[], datetime] = lambda: datetime.now(UTC)
@@ -354,8 +354,8 @@ class Runtime:
         path = self.root / "vault.yaml"
         try:
             stat = path.stat()
-            key: tuple[int, int, int, int] | None = (
-                stat.st_dev, stat.st_ino, stat.st_mtime_ns, stat.st_size,
+            key: tuple[int, int, int, int, int] | None = (
+                stat.st_dev, stat.st_ino, stat.st_mtime_ns, stat.st_size, stat.st_ctime_ns,
             )
         except OSError:
             key = None
@@ -1065,9 +1065,11 @@ class Runtime:
 
         path = repository.config_path
 
-        def generation() -> tuple[Path, int, int, int, int]:
+        def generation() -> tuple[Path, int, int, int, int, int]:
             info = path.stat()
-            return (path, info.st_dev, info.st_ino, info.st_mtime_ns, info.st_size)
+            return (
+                path, info.st_dev, info.st_ino, info.st_mtime_ns, info.st_size, info.st_ctime_ns,
+            )
 
         with self._fleet_recall_wiring_lock:
             try:

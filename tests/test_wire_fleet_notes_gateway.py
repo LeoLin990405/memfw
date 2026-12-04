@@ -2050,7 +2050,9 @@ def test_off_and_on_recall_still_allow_no_shadow_log(tmp_path: Path, mode: str) 
     assert wiring.adapters_in_primary == (mode == "on")
 
 
-@pytest.mark.parametrize("entry", ["recall", "search", "native-mcp", "fleet-mcp"])
+@pytest.mark.parametrize(
+    "entry", ["recall", "search", "native-mcp", "fleet-mcp", "fleet-search-mcp"],
+)
 @pytest.mark.parametrize(
     ("recall_config", "value", "diagnostic"),
     [
@@ -2058,8 +2060,19 @@ def test_off_and_on_recall_still_allow_no_shadow_log(tmp_path: Path, mode: str) 
         ({"total_timeout_seconds": 1e40}, "1.0e+40", "bad_total_timeout"),
         ({"source_timeouts": {"notes": 10**400}}, str(10**400), "bad_source_timeouts"),
         ({"adapter_mode": "shadow"}, "SYNTHETIC_ADAPTER_CONFIG_VALUE", "bad_shadow_log"),
+        (
+            {"notes": {"root": "~synthetic_r7_absent_2074b9", "index": "index.sqlite"}},
+            "~synthetic_r7_absent_2074b9", "bad_notes",
+        ),
+        (
+            {"lifecycle_source": "~synthetic_r7_absent_2074b9"},
+            "~synthetic_r7_absent_2074b9", "bad_lifecycle_source",
+        ),
     ],
-    ids=["provider-int", "total-float", "source-int", "shadow-missing-path"],
+    ids=[
+        "provider-int", "total-float", "source-int", "shadow-missing-path",
+        "notes-absent-home", "lifecycle-absent-home",
+    ],
 )
 def test_public_recall_configuration_error(
     tmp_path: Path, entry: str, recall_config: dict[str, Any], value: str, diagnostic: str,
@@ -2083,15 +2096,19 @@ def test_public_recall_configuration_error(
     if entry.endswith("-mcp"):
         argv = [str(Path(sys.executable).with_name("memfw-mcp")), "--root", str(vault)]
         arguments = {"query": "calibration"}
-        if entry == "fleet-mcp":
+        if entry.startswith("fleet-"):
             argv.append("--fleet-compat")
+        if entry == "fleet-mcp":
             tool = "recall"
         else:
             tool = "memory_search"
             arguments["mode"] = "two_stage"
-        request = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
-            "name": tool, "arguments": arguments,
-        }}) + "\n"
+        requests = [
+            {"id": 0, "method": "initialize", "params": {"clientInfo": {"name": "codex"}}},
+            {"id": 1, "method": "tools/call", "params": {"name": tool, "arguments": arguments}},
+            {"id": 2, "method": "tools/list"},
+        ]
+        request = "".join(json.dumps({"jsonrpc": "2.0", **item}) + "\n" for item in requests)
     else:
         argv = [str(Path(sys.executable).with_name("memfw")), entry, "calibration",
                 "--root", str(vault), "--json"]
@@ -2109,9 +2126,12 @@ def test_public_recall_configuration_error(
     assert process.returncode == 0
     assert diagnostic not in process.stdout
     assert "Traceback" not in process.stderr
-    result = json.loads(process.stdout)["result"]
+    responses = {row["id"]: row["result"] for row in map(json.loads, process.stdout.splitlines())}
+    assert responses[0]["serverInfo"]["version"] == "0.8.1"
+    assert responses[2]["tools"]
+    result = responses[1]
     message = result["content"][0]["text"]
-    if entry == "native-mcp":
+    if entry in {"native-mcp", "fleet-search-mcp"}:
         assert result["isError"] is True
         assert message == "config_error"
     else:

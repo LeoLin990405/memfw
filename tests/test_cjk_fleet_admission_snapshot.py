@@ -7,6 +7,7 @@ import sqlite3
 import statistics
 import time
 from collections.abc import Sequence
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -16,6 +17,7 @@ from memfw.core.repository import Repository
 from memfw.index import MemoryIndex, readonly
 from memfw.mcp.server import Gateway
 from memfw.memory_hybrid import MemoryHybridRetriever
+from memfw.runtime import fleet_compat
 from memfw.runtime.runtime import Runtime
 
 
@@ -238,15 +240,19 @@ def test_short_cjk_cache_invalidates_on_markdown_and_index_revision(tmp_path: Pa
 
 def test_fleet_short_cjk_cache_rechecks_sidecar_without_reindex(
     tmp_path: Path, capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     repo = Repository(tmp_path / "vault")
     repo.init()
     repo.add("Calibrator", "迁移 Calibrator", memory_id="visible", privacy="public")
     gateway = Gateway(repo.root, fleet_compat=True, clearance="public", app="codex")
 
-    def query() -> list[tuple[str, float, float | None]]:
+    def query(*, fresh_only: bool = False) -> list[tuple[str, float, float | None]]:
         gateway.handle({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
-            "name": "memory_search", "arguments": {"query": "迁移 Calibrator", "mode": "fts"},
+            "name": "memory_search",
+            "arguments": {
+                "query": "迁移 Calibrator", "mode": "fts", "fresh_only": fresh_only,
+            },
         }})
         envelope = json.loads(capsys.readouterr().out.splitlines()[-1])["result"]
         assert not envelope.get("isError", False)
@@ -254,6 +260,11 @@ def test_fleet_short_cjk_cache_rechecks_sidecar_without_reindex(
         return [(row["id"], row["score"], row.get("raw_score")) for row in payload["results"]]
 
     single = query()
+    cached_before = fleet_compat._cached_cjk_live_metadata.cache_info()
+    assert query() == single
+    cached_after = fleet_compat._cached_cjk_live_metadata.cache_info()
+    assert cached_after.hits > cached_before.hits
+    assert cached_after.misses == cached_before.misses
     repo.add(
         "Calibrator Calibrator", "迁移 Calibrator", memory_id="mutable", privacy="public",
         tags=["fleet_path:mutable.md"],
@@ -274,6 +285,23 @@ def test_fleet_short_cjk_cache_rechecks_sidecar_without_reindex(
         {"path": "mutable.md", "privacy": "public", "lifecycle": "active"},
     ]}), encoding="utf-8")
     assert query() == before
+
+    sidecar.write_text(json.dumps({"items": [
+        {"path": "mutable.md", "stale_after": "2030-01-03T00:00:00Z"},
+    ]}), encoding="utf-8")
+    clock_now = datetime(2030, 1, 2, tzinfo=UTC)
+
+    class RequestDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return clock_now.astimezone(tz) if tz is not None else clock_now.replace(tzinfo=None)
+
+    monkeypatch.setattr(fleet_compat, "datetime", RequestDatetime)
+    assert query(fresh_only=True) == before
+    before_expiry = fleet_compat._cached_cjk_live_metadata.cache_info()
+    clock_now = datetime(2030, 1, 4, tzinfo=UTC)
+    assert query(fresh_only=True) == single
+    assert fleet_compat._cached_cjk_live_metadata.cache_info().misses == before_expiry.misses
 
 
 class _SyntheticEmbeddings:

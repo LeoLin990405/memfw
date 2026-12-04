@@ -195,7 +195,10 @@ def _path(value: Any, root: Path, code: str) -> Path:
         raise RecallConfigError(code)
     if "\x00" in value:
         raise RecallConfigError(code)
-    path = Path(value.strip()).expanduser()
+    try:
+        path = Path(value.strip()).expanduser()
+    except (OSError, RuntimeError):
+        raise RecallConfigError(code) from None
     return path if path.is_absolute() else Path(root) / path
 
 
@@ -205,7 +208,7 @@ def _notes(raw: Any, root: Path) -> NotesWiring | None:
     if not isinstance(raw, Mapping) or not set(raw) <= _NOTES_KEYS:
         raise RecallConfigError("bad_notes")
     legacy = raw.get("legacy_privacy", "local-private")
-    if legacy not in PRIVACY_LEVELS:
+    if not isinstance(legacy, str) or legacy not in PRIVACY_LEVELS:
         raise RecallConfigError("bad_notes")
     tenant = raw.get("tenant", "")
     if not isinstance(tenant, str):
@@ -287,7 +290,7 @@ def parse_wiring(config: Mapping[str, Any], *, root: Path) -> RecallWiring:
         raise RecallConfigError("bad_config")
     try:
         lifecycle = lifecycle_source_from_config(config, root)
-    except ProjectionError:
+    except (ProjectionError, OSError, RuntimeError):
         raise RecallConfigError("bad_lifecycle_source") from None
     return RecallWiring(
         lifecycle_source=lifecycle,

@@ -760,7 +760,9 @@ def _fts_terms(query: str) -> list[str]:
     return _choose_terms(_TERM.findall(query))
 
 
-def _has_cjk(text: str) -> bool:
+def has_cjk(text: str) -> bool:
+    """Return whether the query contains a CJK run."""
+
     return _CJK_CHAR.search(text) is not None
 
 
@@ -768,7 +770,7 @@ def cjk_id_admission(
     query: str, admission: CjkShortAdmission | None,
 ) -> Callable[[str], bool] | None:
     """Adapt caller admission for CJK providers with their own tokenizer."""
-    if admission is None or not _has_cjk(query):
+    if admission is None or not has_cjk(query):
         return None
 
     def keep(identifier: str) -> bool:
@@ -778,7 +780,7 @@ def cjk_id_admission(
 
 
 def _needs_shared_terms(query: str, tokenizer: str) -> bool:
-    return tokenizer == "unicode61" or (tokenizer == "trigram" and _has_cjk(query))
+    return tokenizer == "unicode61" or (tokenizer == "trigram" and has_cjk(query))
 
 
 def _shared_query_terms(tokenizer: str = "unicode61") -> tuple[Any, str | None]:
@@ -813,14 +815,14 @@ def _resolve_query_terms(query: str, tokenizer: str = "trigram") -> tuple[list[s
                 from memfw.index.fts_terms import stock_trigram_cjk_terms
 
                 pieces = _CJK_SPLIT.split(query)
-                runs = tuple(piece for piece in pieces if _has_cjk(piece))
+                runs = tuple(piece for piece in pieces if has_cjk(piece))
                 cold_terms = stock_trigram_cjk_terms(runs)
                 segmented = iter(cold_terms) if cold_terms is not None else None
                 tokens: list[str] = []
                 for piece in pieces:
                     if not piece:
                         continue
-                    if _has_cjk(piece):
+                    if has_cjk(piece):
                         terms = (
                             next(segmented)
                             if segmented is not None
@@ -1066,10 +1068,11 @@ def _rank_short_rows(
     return [entry[2] for entry in scored]
 
 
-def _admitted_trigram_hits(
+def _admitted_fts_hits(
     connection: sqlite3.Connection,
     match: str,
     admitted: dict[str, sqlite3.Row],
+    tokenizer: str,
 ) -> list[dict[str, Any]]:
     # FTS5 uses table-wide statistics. Reuse the real table only when its
     # entire corpus is admitted. Otherwise score against a filtered copy.
@@ -1094,7 +1097,7 @@ def _admitted_trigram_hits(
     try:
         corpus.execute(
             "CREATE VIRTUAL TABLE memory_fts USING fts5("
-            "id UNINDEXED, title, body, summary, tags, tokenize='trigram')"
+            f"id UNINDEXED, title, body, summary, tags, tokenize='{tokenizer}')"
         )
         corpus.executemany(
             "INSERT INTO memory_fts (id, title, body, summary, tags) VALUES (?, ?, ?, ?, ?)",
@@ -1114,6 +1117,7 @@ def _search_cjk_short(
     filter_params: list[Any],
     admit_payload: Callable[[str, bool], dict[str, Any] | None],
     track_matches: bool,
+    tokenizer: str,
 ) -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]]]:
     clause, clause_params = _short_terms_clause(_SUBSTRING_COLUMNS, short_terms)
     sql = (
@@ -1156,7 +1160,7 @@ def _search_cjk_short(
     if not corpus_size:
         return [], payloads
 
-    fts_rows = _admitted_trigram_hits(connection, match, admitted) if match else []
+    fts_rows = _admitted_fts_hits(connection, match, admitted, tokenizer) if match else []
     fts_ids = {row["id"] for row in fts_rows}
     # FTS hits still count toward a short term's document frequency.
     ranked_short = _rank_short_rows(
@@ -1691,19 +1695,20 @@ def search_vault(
         term_note = None
         if len(needle) > 2:
             resolved_terms, term_note = _resolve_query_terms(needle, tokenizer)
-        elif tokenizer == "trigram" and _has_cjk(needle):
+        elif has_cjk(needle):
             # This branch matches the literal needle. Keep the segmenter
             # degradation signal without loading its dictionary to discard the terms.
             _, term_note = _shared_query_terms(tokenizer)
         ranked_cjk: list[dict[str, Any]] | None = None
         admitted_payloads: dict[str, dict[str, Any]] = {}
-        if tokenizer == "trigram" and _has_cjk(needle):
+        scoped_unicode = tokenizer == "unicode61" and cjk_short_admission is not None
+        if has_cjk(needle) and (tokenizer == "trigram" or scoped_unicode):
             long_terms: list[str]
             if len(needle) <= 2:
                 long_terms, short_terms = [], [needle.lower()]
             else:
                 long_terms, short_terms = _split_short_terms(resolved_terms or [], tokenizer)
-            if short_terms:
+            if short_terms or (scoped_unicode and long_terms):
                 extra_admission = cjk_short_admission
                 generation = _index_generation(base)
                 if cjk_short_include_history is not None:
@@ -1747,6 +1752,7 @@ def search_vault(
                         filter_params=filter_params,
                         admit_payload=admit_payload,
                         track_matches=extra_admission is not None,
+                        tokenizer=tokenizer,
                     )
                     if directory_fd is not None and not os.path.samestat(
                         os.fstat(directory_fd), (base / "memories").lstat(),
