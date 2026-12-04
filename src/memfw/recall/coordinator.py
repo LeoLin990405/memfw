@@ -45,9 +45,11 @@ import math
 import re
 import threading
 import time
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
+from functools import partial
+from itertools import islice
 from typing import Any, Literal, Protocol
 
 from ._ports import (
@@ -129,6 +131,8 @@ class ProviderReport:
     candidates: int = 0
     invalid: int = 0
     kept: int = 0
+    #: This provider's candidates are subject to request-specific admission.
+    caller_admission: bool = False
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -411,6 +415,11 @@ class Coordinator:
     def config(self, name: str) -> ProviderConfig:
         return self.configs.get(name) or ProviderConfig()
 
+    def _uses_candidate_admission(self, name: str) -> bool:
+        return self.candidate_admit is not None and (
+            self.candidate_admit_providers is None or name in self.candidate_admit_providers
+        )
+
     def lexical(self) -> frozenset[str]:
         out = set()
         for name, provider in self.providers.items():
@@ -523,10 +532,7 @@ class Coordinator:
                     verdicts[memory_id] = self._verdict(resolved, policy, now)
                     if resolved.meta is not None and resolved.meta.is_change_event:
                         change_event_ids.add(memory_id)
-                if verdicts[memory_id].kept and (
-                    self.candidate_admit_providers is None
-                    or candidate.provider in self.candidate_admit_providers
-                ):
+                if verdicts[memory_id].kept and self._uses_candidate_admission(candidate.provider):
                     check_ids[memory_id] = None
                     affected_sources.add(candidate.provider)
             rejected_ids, admission_failure = self._check_candidate_admission(
@@ -587,8 +593,8 @@ class Coordinator:
                     kept.append(memory_id)
                     first_candidate.setdefault(memory_id, candidate)
                     scores_by_id.setdefault(memory_id, {})[name] = float(candidate.score)
-            outcomes[name].report = _with(
-                outcomes[name].report, kept=len(kept) + len(kept_segments)
+            outcomes[name].report = replace(
+                outcomes[name].report, kept=len(kept) + len(kept_segments),
             )
             lists.append((name, kept))
             if kept_segments:
@@ -762,12 +768,13 @@ class Coordinator:
             return set(), None
         accepted: set[str] = set()
 
-        def check() -> None:
+        def check() -> bool:
             for memory_id in identifiers:
                 if self.timer() >= deadline:
-                    return
+                    return False
                 if admit(memory_id):
                     accepted.add(memory_id)
+            return True
 
         failure: Literal["timeout", "busy", "error"] | None = "timeout"
         if self.timer() < deadline:
@@ -776,7 +783,10 @@ class Coordinator:
                 failure = "busy"
             elif slot.done.wait(min(MAX_WAIT_SECONDS, max(0.0, deadline - self.timer()))):
                 if slot.finished_at <= deadline:
-                    failure = "error" if slot.error is not None else None
+                    if slot.error is not None:
+                        failure = "error"
+                    elif slot.value is True:
+                        failure = None
         # A late or failed batch cannot release partial admission results.
         rejected = set(identifiers)
         if failure is None:
@@ -800,7 +810,7 @@ class Coordinator:
             size = self.fanout_limit
             waves = [ordered[index : index + size] for index in range(0, len(ordered), size)]
         for wave in waves:
-            running: list[tuple[str, _Slot, float, float, int]] = []
+            running: list[tuple[str, _Slot, float, float, int, bool]] = []
             for name in wave:
                 provider = self.providers[name]
                 config = self.config(name)
@@ -809,19 +819,31 @@ class Coordinator:
                 if began >= min(deadline, source_deadline):
                     outcomes[name] = _Outcome(ProviderReport(name, "timeout", "timeout"), [])
                     continue
-                fetch = min(limit * config.overfetch, config.budget.max_candidates)
+                caller_admission = self._uses_candidate_admission(name)
+                # Resolve and admit up to this provider's budget before fusion limits the output.
+                max_candidates = config.budget.max_candidates
+                validate: Callable[[object], _Outcome] | None = None
+                if caller_admission:
+                    fetch = max_candidates
+                    validate = partial(
+                        self._validated, name, latency=0.0, fetch=fetch, bounded=True,
+                    )
+                else:
+                    fetch = min(limit * config.overfetch, max_candidates)
                 slot = self._spawn(
                     f"provider:{name}",
                     config.max_inflight,
-                    _provider_call(provider, query, fetch, config.budget, policy),
+                    _provider_call(
+                        provider, query, fetch, config.budget, policy, validate=validate,
+                    ),
                 )
                 if slot is None:
                     outcomes[name] = _Outcome(ProviderReport(name, "busy", "busy"), [])
                     continue
                 own_timeout = min(config.budget.timeout_seconds, MAX_WAIT_SECONDS)
                 cutoff = min(source_deadline, began + own_timeout)
-                running.append((name, slot, began, cutoff, fetch))
-            for name, slot, began, own_deadline, fetch in running:
+                running.append((name, slot, began, cutoff, fetch, caller_admission))
+            for name, slot, began, own_deadline, fetch, caller_admission in running:
                 cutoff = min(own_deadline, deadline)
                 wait_seconds = min(MAX_WAIT_SECONDS, max(0.0, cutoff - self.timer()))
                 if not slot.done.wait(timeout=wait_seconds) or slot.finished_at > cutoff:
@@ -847,16 +869,31 @@ class Coordinator:
                     report = ProviderReport(name, "unavailable", slot.value.reason, latency)
                     outcomes[name] = _Outcome(report, [])
                     continue
-                outcomes[name] = self._validated(name, slot.value, latency, fetch)
+                if caller_admission:
+                    assert isinstance(slot.value, _Outcome)
+                    slot.value.report = replace(
+                        slot.value.report, latency_ms=latency, caller_admission=True,
+                    )
+                    outcomes[name] = slot.value
+                else:
+                    outcomes[name] = self._validated(name, slot.value, latency, fetch)
         return outcomes
 
-    def _validated(self, name: str, value: object, latency: float, fetch: int) -> _Outcome:
+    def _validated(
+        self, name: str, value: object, latency: float, fetch: int, *, bounded: bool = False,
+    ) -> _Outcome:
         """Check a provider's return value. Never raises; bad output is ``invalid``."""
 
         try:
             if isinstance(value, str | bytes) or not isinstance(value, Sequence):
                 return _Outcome(ProviderReport(name, "invalid", "not_a_sequence", latency), [])
-            items = list(value)
+            items: Iterable[Any]
+            if bounded:
+                total = len(value)
+                items = islice(value, min(total, fetch))
+            else:
+                items = list(value)
+                total = len(items)
             good: list[Candidate] = []
             invalid = 0
             for item in items:
@@ -869,7 +906,6 @@ class Coordinator:
                     invalid += 1
                     continue
                 good.append(item)
-            total = len(items)
             good = good[:fetch]
             version = _version(getattr(self.providers[name], "projection_version", ""))
         except Exception:  # noqa: BLE001 - hostile return value
@@ -944,8 +980,10 @@ def _provider_call(
     limit: int,
     budget: RecallBudget,
     policy: FilterPolicy,
+    *,
+    validate: Callable[[object], _Outcome] | None = None,
 ) -> Callable[[], object]:
-    """``available()`` then ``search()``, both inside the bounded worker."""
+    """Wrap availability, search, and optional validation in the bounded worker."""
 
     def call() -> object:
         try:
@@ -956,9 +994,10 @@ def _provider_call(
             return _Unavailable("availability_error")
         if not availability.available:
             return _Unavailable(_code(availability.reason, "unavailable"))
-        return provider.search(
+        value = provider.search(
             query, limit=limit, budget=budget, tenant=policy.tenant, as_of=policy.as_of
         )
+        return validate(value) if validate is not None else value
 
     return call
 
@@ -995,18 +1034,6 @@ def _segment_hit(
         ranks=item.ranks,
         labels=verdicts[item.memory_id].labels,
         privacy=resolution.privacy,
-    )
-
-
-def _with(report: ProviderReport, *, kept: int) -> ProviderReport:
-    return ProviderReport(
-        report.name,
-        report.status,
-        report.reason,
-        report.latency_ms,
-        report.candidates,
-        report.invalid,
-        kept,
     )
 
 

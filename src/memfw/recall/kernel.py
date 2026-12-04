@@ -48,6 +48,8 @@ class SourceScope:
     elapsed_ms: int
     hit_count: int = 0
     projection_version: str = ""
+    #: Rows kept after caller admission, before fusion and the output limit.
+    admitted_count: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -89,6 +91,7 @@ def _scope(
     elapsed_ms: int,
     hit_count: int = 0,
     projection_version: str = "",
+    admitted_count: int | None = None,
 ) -> SourceScope:
     return SourceScope(
         source,
@@ -98,6 +101,7 @@ def _scope(
         elapsed_ms,
         hit_count,
         projection_version,
+        admitted_count,
     )
 
 
@@ -118,6 +122,7 @@ def _from_report(
         int(report.latency_ms),
         count,
         version,
+        admitted_count=report.kept if report.caller_admission else None,
     )
 
 

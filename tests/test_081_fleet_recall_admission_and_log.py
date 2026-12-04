@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import time
+from collections.abc import Iterator
 from datetime import UTC, datetime
 from pathlib import Path
 from threading import Event, Thread
@@ -14,7 +15,8 @@ import pytest
 from memfw.core.repository import Repository
 from memfw.index import MemoryIndex, readonly
 from memfw.mcp.server import Gateway
-from memfw.recall import Coordinator, FilterPolicy, MemoryMeta, RecallResult
+from memfw.ports.types import Candidate, RecallBudget
+from memfw.recall import Coordinator, FilterPolicy, MemoryMeta, ProviderConfig, RecallResult
 from memfw.runtime import recall_shadow
 from memfw.runtime import runtime as runtime_module
 from tests.test_cursor_081_shadowlog_hold import ONLY_IDS, _read_shadow_row
@@ -76,38 +78,120 @@ def test_fleet_two_stage_cjk_scores_ignore_excluded_adapter_candidate(
     assert search("two_stage") == baseline_two_stage
 
 
-def test_fleet_recall_cjk_since_admission_precedes_kernel_limit(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str],
+@pytest.mark.parametrize(
+    ("query", "older_body"),
+    [("迁移 Calibrator", "迁移 Calibrator"), ("Calibration", "Older fixture")],
+    ids=["mixed-cjk", "english"],
+)
+def test_fleet_recall_since_admission_uses_adapter_candidate_budget(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], query: str, older_body: str,
 ) -> None:
     repo = Repository(tmp_path.resolve() / "vault", clock=lambda: datetime(2026, 2, 1, tzinfo=UTC))
     repo.init()
-    repo.add("Lexical match", "迁移 Calibrator", memory_id="visible-lexical", privacy="public")
+    repo.add("Lexical match", query, memory_id="visible-lexical", privacy="public")
     repo.add("Adapter match", "Standalone fixture", memory_id="visible-adapter", privacy="public")
-    old_ids = [f"old-{index:02d}" for index in range(19)]
-    _configure(repo, {"adapter_mode": "on", "adapters": [{
-        "factory": ONLY_IDS, "weight": 1.0,
-        "options": {"name": "test-adapter", "ids": [*old_ids, "visible-adapter"]},
-    }]})
-    gateway = _gateway(repo)
-
-    def recall() -> list[tuple[str, float, tuple[str, ...]]]:
-        page, error = _call_tool(gateway, "recall", {
-            "query": "迁移 Calibrator", "since": "2026-01-01T00:00:00Z", "limit": 2,
-        }, capsys=capsys)
-        assert not error and page["ok"], page
-        return [(row["id"], row["score"], tuple(row["providers"])) for row in page["results"]]
-
-    MemoryIndex(repo.index_path).rebuild(repo)
-    baseline = recall()
-    assert {row[0] for row in baseline} == {"visible-lexical", "visible-adapter"}
-    assert any(row[0] == "visible-adapter" and row[2] == ("test-adapter",) for row in baseline)
-
+    old_ids = [f"old-{index:02d}" for index in range(51)]
     older = Repository(repo.root, clock=lambda: datetime(2025, 1, 1, tzinfo=UTC))
     for identifier in old_ids:
-        older.add("Old match", "迁移 Calibrator", memory_id=identifier, privacy="public")
+        older.add("Old match", older_body, memory_id=identifier, privacy="public")
     MemoryIndex(repo.index_path).rebuild(repo)
 
-    assert recall() == baseline
+    hits: dict[int, list[tuple[str, float, tuple[str, ...]]]] = {}
+    counts: dict[int, tuple[int, int | None, int | None, int]] = {}
+    for num_old in (0, 19, 20, 48, 49, 50, 51):
+        _configure(repo, {"adapter_mode": "on", "adapters": [{
+            "factory": ONLY_IDS, "weight": 1.0,
+            "options": {"name": "test-adapter", "ids": [*old_ids[:num_old], "visible-adapter"]},
+        }]})
+        page, error = _call_tool(_gateway(repo), "recall", {
+            "query": query, "since": "2026-01-01T00:00:00Z", "limit": 2,
+        }, capsys=capsys)
+        assert not error and page["ok"] and page["degraded"] == {}, page
+        hits[num_old] = [
+            (row["id"], row["score"], tuple(row["providers"])) for row in page["results"]
+        ]
+        category = page["retrieval_health"]["by_source"]["other"]
+        adapter = category.get("adapter_admission", {}).get("test-adapter", {})
+        counts[num_old] = (
+            category["candidate_count"], adapter.get("candidate_count"),
+            adapter.get("admitted_count"), category["hit_count"],
+        )
+
+    lexical = [("visible-lexical", 0.016393, ("fts",))]
+    combined = [*lexical, ("visible-adapter", 0.016129, ("test-adapter",))]
+    assert hits == {0: combined, 19: combined, 20: combined, 48: combined, 49: combined,
+                    50: lexical, 51: lexical}
+    assert counts == {
+        0: (1, 1, 1, 1), 19: (20, 20, 1, 1), 20: (21, 21, 1, 1), 48: (49, 49, 1, 1),
+        49: (50, 50, 1, 1), 50: (50, 50, 0, 0), 51: (50, 50, 0, 0),
+    }
+
+
+def test_adapter_diagnostics_count_raw_rows_without_scanning_past_budget() -> None:
+    class ExcessCandidates(list[Candidate]):
+        def __iter__(self) -> Iterator[Candidate]:
+            yield from self[:2]
+            raise AssertionError("tried to read the response beyond the candidate budget")
+
+    candidates = ExcessCandidates(
+        Candidate(ref=ref, ref_kind="memory_id", score=1.0 / rank, provider="adapter", rank=rank)
+        for rank, ref in enumerate(("old", "eligible", "beyond"), start=1)
+    )
+    provider = FakeProvider("adapter", result=candidates)
+    coordinator = Coordinator(
+        [provider],
+        resolvers={"memory_id": MetaResolver({
+            ref: MemoryMeta(memory_id=ref, tenant="", source="manual")
+            for ref in ("old", "eligible", "beyond")
+        })},
+        configs={provider.name: ProviderConfig(budget=RecallBudget(max_candidates=2))},
+        candidate_admit=lambda ref: ref != "old",
+        candidate_admit_providers=frozenset({provider.name}),
+    )
+
+    result = coordinator.search("calibration", limit=1, policy=FilterPolicy())
+
+    assert provider.calls[0]["limit"] == 2
+    assert result.ids == ["eligible"]
+    (report,) = result.metrics.providers
+    assert (report.candidates, report.kept) == (3, 1)
+
+
+def test_adapter_output_validation_uses_provider_deadline_and_slot() -> None:
+    entered, release, completed = Event(), Event(), Event()
+    results: list[RecallResult] = []
+
+    class SlowCandidates(list[Candidate]):
+        def __len__(self) -> int:
+            entered.set()
+            assert release.wait(7)
+            return super().__len__()
+
+    provider = FakeProvider("adapter", result=SlowCandidates())
+    coordinator = Coordinator(
+        [provider], resolvers={},
+        configs={provider.name: ProviderConfig(budget=RecallBudget(timeout_seconds=0.75))},
+        candidate_admit=lambda _ref: True,
+        candidate_admit_providers=frozenset({provider.name}),
+    )
+
+    def search() -> None:
+        results.append(coordinator.search("calibration", policy=FilterPolicy()))
+        completed.set()
+
+    caller = Thread(target=search, daemon=True)
+    caller.start()
+    try:
+        assert entered.wait(2)
+        assert completed.wait(3)
+        assert results[0].labels.degraded == {provider.name: "timeout"}
+        assert coordinator.inflight("provider:adapter") == 1
+        again = coordinator.search("calibration", policy=FilterPolicy())
+        assert again.labels.degraded == {provider.name: "busy"}
+        assert len(provider.calls) == 1
+    finally:
+        release.set()
+        caller.join(2)
 
 
 def test_resolved_candidate_admission_obeys_deadline_and_keeps_worker_slot() -> None:
