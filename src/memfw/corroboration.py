@@ -100,6 +100,7 @@ from .core.local_data import (
     vault_identity,
 )
 from .core.models import EventKind, MemoryDocument
+from .core.ops_config import PathInsideVaultError
 from .core.repository import Repository
 
 #: 2: outside the vault, and the meta table records the vault identity.
@@ -174,7 +175,12 @@ class _Mention:
 def projection_path(root: Path | str, *, home: Path | None = None) -> Path:
     """Where the vault's projection lives: outside it, under the home directory."""
 
-    return projection_file(root, KIND, home=home)
+    try:
+        return projection_file(root, KIND, home=home)
+    except PathInsideVaultError as exc:
+        raise CorroborationError(
+            "refusing to write the corroboration projection inside the vault"
+        ) from exc
 
 
 def legacy_path(root: Path | str) -> Path:

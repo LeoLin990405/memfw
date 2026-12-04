@@ -93,6 +93,7 @@ from .core.local_data import (
     vault_identity,
 )
 from .core.models import MemoryDocument
+from .core.ops_config import PathInsideVaultError
 from .core.repository import Repository
 from .ontology.model import (
     AliasIndex,
@@ -150,7 +151,10 @@ class EdgeError(MemfwError):
 def projection_path(root: Path | str, *, home: Path | None = None) -> Path:
     """Where the vault's projection lives: outside it, under the home directory."""
 
-    return projection_file(root, KIND, home=home)
+    try:
+        return projection_file(root, KIND, home=home)
+    except PathInsideVaultError as exc:
+        raise EdgeError("refusing to write the edge projection inside the vault") from exc
 
 
 def legacy_path(root: Path | str) -> Path:

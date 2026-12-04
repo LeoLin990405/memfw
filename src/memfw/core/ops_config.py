@@ -223,7 +223,7 @@ def _has_non_os_symlink_component(path: Path) -> bool:
 
 
 class PathInsideVaultError(ValueError):
-    """A directory in the opened path has the vault's filesystem identity."""
+    """A configured path is within the vault, including through an alias."""
 
 
 def directory_identity(path: Path) -> tuple[int, int] | None:
@@ -358,12 +358,12 @@ def resolve_cache_dir(
         resolved_vault = Path(vault_root).expanduser().resolve()
         directory = Path("/", *candidate.parts[1:]) if candidate.anchor == "//" else candidate
         if directory.is_relative_to(resolved_vault):
-            raise ValueError(f"{source_name} must live outside the vault root")
+            raise PathInsideVaultError(f"{source_name} must live outside the vault root")
         try:
             with open_directory_outside_vault(directory, directory_identity(resolved_vault)):
                 pass
         except PathInsideVaultError as exc:
-            raise ValueError(f"{source_name} must live outside the vault root") from exc
+            raise PathInsideVaultError(f"{source_name} must live outside the vault root") from exc
         except OSError as exc:
             raise ValueError(f"{source_name} must be a traversable directory path") from exc
     return candidate

@@ -227,13 +227,35 @@ def test_a_symlinked_vault_shares_the_projection(tmp_path: Path) -> None:
 
 
 def test_a_vault_at_home_cannot_be_rebuilt(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    home = tmp_path / "homevault"
+    home = tmp_path.resolve() / "homevault"
     monkeypatch.setenv("HOME", str(home))
+    monkeypatch.delenv("MEMFW_CACHE_DIR", raising=False)
     repository = _vault(home)
     with pytest.raises(EdgeError, match="inside the vault"):
         rebuild_edge_projection(repository)
     with pytest.raises(CorroborationError, match="inside the vault"):
         corroboration.rebuild(repository, _rules(repository))
+
+
+@pytest.mark.parametrize("projection", ["edges", "corroboration"])
+def test_projection_rebuild_rejects_cache_alias_inside_vault(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, projection: str,
+) -> None:
+    base = tmp_path.resolve()
+    repository = _vault(base / "CaseVault")
+    alias = base / "casevault"
+    if not alias.exists():
+        pytest.skip("filesystem is case-sensitive")
+    assert alias.samefile(repository.root)
+    monkeypatch.setenv("MEMFW_CACHE_DIR", str(alias / "new-cache"))
+
+    if projection == "edges":
+        with pytest.raises(EdgeError, match="inside the vault"):
+            rebuild_edge_projection(repository)
+    else:
+        with pytest.raises(CorroborationError, match="inside the vault"):
+            corroboration.rebuild(repository, _rules(repository))
+    assert not (repository.root / "new-cache").exists()
 
 
 # --- K4 live check: a concept the vault no longer has is hidden ---------------------
