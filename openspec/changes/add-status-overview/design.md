@@ -2,7 +2,7 @@
 
 ## Command and callers
 
-The existing `status` command keeps its existing handler when `--full` is absent. The new branch runs before the legacy repository opener. JSON and indented output use the same `status-overview/1` document. The MCP surface stays as it is. Dashboard callers can read this document with no dependency on the CLI presentation.
+The `--full` branch collects a single `status-overview/1` document before opening any sources for rendering. JSON prints that document. The Rich view reads the same document and formats four sections and the applicable operator actions. A watch repeats this collect-and-render cycle in the foreground and measures each interval from the start of its frame. Its signal handlers request a stop after the current frame. The existing `status` handler serves the legacy formats. Dashboard callers and MCP continue to use their existing entry points.
 
 | Section | Reads and returns |
 | --- | --- |

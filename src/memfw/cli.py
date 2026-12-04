@@ -4301,13 +4301,34 @@ def _status_argument_error(code: str) -> NoReturn:
 
 class _StatusCommand(TyperCommand):
     def parse_args(self, ctx: _StatusParseContext, args: list[str]) -> list[str]:
+        # A bare --watch takes the default interval. Typer's valued options
+        # normally require a token even when the option itself is optional.
+        values = {"--root", "-r", "--deadline-ms", "--runs"}
+        args = args.copy()
+        index = 0
+        while index < len(args):
+            token = args[index]
+            if token == "--":
+                break
+            if token in values:
+                index += 2
+                continue
+            if token == "--watch":
+                following = args[index + 1] if index + 1 < len(args) else None
+                if following is None or following.startswith("--") or following in {"-r", "-h"}:
+                    args[index] = "--watch=30"
+                else:
+                    index += 1
+            index += 1
         try:
             return super().parse_args(ctx, args)
         except UsageError as exc:
             name = exc.param.name if isinstance(exc, typer.BadParameter) and exc.param else None
-            code = {"deadline_ms": "invalid_deadline_ms", "runs": "invalid_runs"}.get(
-                name or "", "invalid_status_arguments"
-            )
+            codes = {
+                "deadline_ms": "invalid_deadline_ms", "runs": "invalid_runs",
+                "watch": "invalid_watch",
+            }
+            code = codes.get(name or "", "invalid_status_arguments")
             _status_argument_error(code)
 
 
@@ -4325,29 +4346,39 @@ def status_command(
     runs: Annotated[
         int | None, typer.Option("--runs", min=1, max=100, help="Recent worker runs (20)")
     ] = None,
-    watch: Annotated[bool, typer.Option("--watch", hidden=True)] = False,
+    watch: Annotated[
+        int | None, typer.Option("--watch", min=5, help="Refresh every N seconds (default 30)")
+    ] = None,
 ) -> None:
     """Report visible memory and change-event counts and log status."""
-    if not full and (probe or deadline_ms is not None or runs is not None or watch):
+    if not full and (probe or deadline_ms is not None or runs is not None or watch is not None):
         _status_argument_error("requires_full")
-    if watch:
-        _status_argument_error("invalid_status_arguments")
     if full:
         from .runtime.status_overview import collect_overview
 
-        overview, code = collect_overview(
-            root, probe=probe, deadline_ms=deadline_ms or 5_000, runs=runs or 20,
-            now=invocation.injected_now(),
-        )
-        if as_json:
-            typer.echo(json.dumps(overview, ensure_ascii=False))
-        else:
-            from .runtime.status_overview_view import render_overview
-
-            render_overview(
-                overview, stream=typer.get_text_stream("stdout"), custom_root=root != Path("."),
+        def draw() -> int:
+            overview, code = collect_overview(
+                root, probe=probe, deadline_ms=deadline_ms or 5_000, runs=runs or 20,
+                now=invocation.injected_now(),
             )
-        if code:
+            if as_json:
+                separators = (",", ":") if watch is not None else None
+                typer.echo(json.dumps(overview, ensure_ascii=False, separators=separators))
+            else:
+                from .runtime.status_overview_view import render_overview
+
+                stream = typer.get_text_stream("stdout")
+                render_overview(
+                    overview, stream=stream, custom_root=root != Path("."), watch=watch is not None,
+                )
+                stream.flush()
+            return code
+
+        if watch is not None:
+            from .runtime.status_overview_watch import watch_overview
+
+            watch_overview(watch, draw)
+        elif (code := draw()):
             raise typer.Exit(code)
         return
     repository, runtime, _caller_app = _cli_runtime(root)

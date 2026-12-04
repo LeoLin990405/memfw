@@ -96,7 +96,7 @@ def _actions(segments: dict[str, Any]) -> Iterator[tuple[str, str]]:
 
 
 def render_overview(
-    overview: dict[str, Any], *, stream: IO[str], custom_root: bool,
+    overview: dict[str, Any], *, stream: IO[str], custom_root: bool, watch: bool = False,
 ) -> None:
     terminal = stream.isatty()
     console = Console(
@@ -105,7 +105,8 @@ def render_overview(
     )
     overall = overview["overall"]
     overview_line = " ".join((f"总体：{overall['state']}", *overall["reasons"]))
-    output = Text(overview_line, style="bold")
+    output = Text(f"memfw status {overview['generated_at']}\n" if watch else "")
+    output.append(overview_line, style="bold")
     segments = overview["segments"]
     for title, sections in _BLOCKS:
         output.append("\n" + title, style="bold")

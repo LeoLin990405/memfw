@@ -22,7 +22,7 @@ and output.
 overview options `--probe`, `--deadline-ms`, `--runs` and `--watch` require
 `--full`. A status argument error emits one stderr line, `error: <code>`,
 with exit code 2. The codes are `requires_full`, `invalid_deadline_ms`,
-`invalid_runs` and `invalid_status_arguments`.
+`invalid_runs`, `invalid_watch` and `invalid_status_arguments`.
 
 ## Output fields
 
@@ -165,6 +165,19 @@ order. Each command is text. For a non-default vault, the command includes
 
 The view uses the numbers and ISO timestamps from the same collected frame.
 In a pipe it emits plain text, and values stay whole at narrow widths.
+
+## Watch mode
+
+Use `memfw status --full --watch 5` for a five-second frame interval. A bare
+`--watch` uses 30 seconds. Intervals must be integer seconds of five or more.
+The interval starts at the beginning of each frame. Each view frame begins
+with `memfw status <generated_at>`. With `--json`, each frame is one compact
+JSON line. The command flushes each completed frame. Adding `--probe`
+requests one probe per frame.
+
+SIGINT and SIGTERM finish the current frame and exit with code 0. Test
+runs can stop automatically after a positive number of frames with
+`MEMFW_TESTING=1 MEMFW_STATUS_WATCH_FRAMES=<n>`.
 
 ## Synthetic example
 
