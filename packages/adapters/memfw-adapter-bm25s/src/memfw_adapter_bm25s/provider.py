@@ -176,7 +176,8 @@ class Bm25sProvider:
     ) -> None:
         self.settings = settings
         self.name = settings.name
-        self.root = settings.vault
+        # A later symlink change must not move the corpus or the index.
+        self.root = settings.vault.expanduser().resolve()
         self._vault_config = vault_config
         self.projection_version = ""
         self._lock = threading.Lock()

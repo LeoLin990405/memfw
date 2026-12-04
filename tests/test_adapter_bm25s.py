@@ -405,6 +405,27 @@ def test_a_relative_data_dir_is_resolved_once(
     assert list(expected.glob("idx-*")) and not (second / "rel-index").exists()
 
 
+@pytest.mark.parametrize("accepted", [False, True], ids=["standalone", "accepted"])
+def test_vault_root_stays_fixed_after_symlink_retarget(tmp_path: Path, accepted: bool) -> None:
+    first = tmp_path / "first"
+    second = tmp_path / "second"
+    first.mkdir()
+    second.mkdir()
+    (first / "vault.yaml").write_text("legacy_privacy_default: local-private\n", encoding="utf-8")
+    (second / "vault.yaml").write_text("legacy_privacy_default: public\n", encoding="utf-8")
+    alias = tmp_path / "selected-vault"
+    alias.symlink_to(first, target_is_directory=True)
+    config = store.read_vault_config(first) if accepted else None
+    provider = factory({"vault": alias}, vault_config=config)
+    index_dir = provider.index_dir()
+
+    alias.unlink()
+    alias.symlink_to(second, target_is_directory=True)
+
+    assert provider.root == first.resolve()
+    assert provider.index_dir() == index_dir
+
+
 def test_a_data_dir_of_another_user_or_not_private_is_refused(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

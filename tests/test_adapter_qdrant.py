@@ -400,6 +400,38 @@ def test_cold_qdrant_factory_uses_core_accepted_vault_config(
     assert next_request.provider.settings.vault_id == _VAULT_B
 
 
+def test_factory_binds_vault_root_before_the_config_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    first = tmp_path / "first"
+    second = tmp_path / "second"
+    first.mkdir()
+    second.mkdir()
+    (first / "vault.yaml").write_text(f"vault_id: {_VAULT_A}\n", encoding="utf-8")
+    (second / "vault.yaml").write_text(f"vault_id: {_VAULT_B}\n", encoding="utf-8")
+    alias = tmp_path / "selected-vault"
+    alias.symlink_to(first, target_is_directory=True)
+    direct_provider = QdrantProvider(qprovider.Settings(vault=alias))
+    original_load = qprovider.load_vault_config
+    config_roots: list[Path] = []
+
+    def load_then_retarget(root: Path) -> qprovider.AdapterVaultConfig:
+        config_roots.append(root)
+        config = original_load(root)
+        alias.unlink()
+        alias.symlink_to(second, target_is_directory=True)
+        return config
+
+    monkeypatch.setattr(qprovider, "load_vault_config", load_then_retarget)
+    provider = factory({"vault": alias})
+
+    assert provider.root == first.resolve()
+    assert provider.settings.vault == provider.root
+    assert provider.settings.vault_id == _VAULT_A
+    assert config_roots == [provider.root]
+    assert direct_provider.root == direct_provider.settings.vault == provider.root
+
+
 def test_a_remote_collection_is_keyed_by_an_explicit_vault_id(tmp_path: Path) -> None:
     repository = _vault(tmp_path)
     root = str(repository.root)

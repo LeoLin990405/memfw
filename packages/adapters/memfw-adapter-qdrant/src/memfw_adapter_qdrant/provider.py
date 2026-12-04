@@ -63,7 +63,7 @@ import sqlite3
 import threading
 import time
 from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from importlib import import_module
 from pathlib import Path
@@ -148,6 +148,13 @@ _ENV_NAME = re.compile(r"^[A-Z_][A-Z0-9_]{0,63}$")
 _FINGERPRINT_RE = re.compile(r"^[A-Za-z0-9._:-]{1,64}$")
 
 
+def _resolve_vault_root(vault: Path) -> Path:
+    try:
+        return vault.expanduser().resolve()
+    except (OSError, RuntimeError, ValueError):
+        raise VaultConfigReadError("config_unreadable") from None
+
+
 @dataclass(frozen=True, slots=True)
 class Settings:
     """Checked settings (see the module docstring)."""
@@ -186,7 +193,6 @@ class Settings:
         vault = settings.get("vault")
         if not isinstance(vault, (str, Path)) or not str(vault).strip():
             raise ValueError("qdrant needs a vault path")
-        root = Path(vault).expanduser()
         allow_remote = settings.get("allow_remote", False)
         if not isinstance(allow_remote, bool):
             raise ValueError("allow_remote must be true or false")
@@ -232,6 +238,7 @@ class Settings:
         name = settings.get("name", NAME)
         if not isinstance(name, str):
             raise ValueError("name must be a string")
+        root = _resolve_vault_root(Path(vault))
         if vault_config is None:
             vault_config = load_vault_config(root)
         vault_id = settings.get("vault_id")
@@ -465,9 +472,10 @@ class QdrantProvider:
         tombstones: Iterable[Any] | None = None,
         recall_vault_config: AdapterVaultConfig | None = None,
     ) -> None:
-        self.settings = settings
+        root = _resolve_vault_root(settings.vault)
+        self.settings = settings if root == settings.vault else replace(settings, vault=root)
         self.name = settings.name
-        self.root = settings.vault
+        self.root = root
         self.embedder = embedder
         self._recall_vault_config = recall_vault_config
         self.tombstones = _checked_tombstones(tombstones)
