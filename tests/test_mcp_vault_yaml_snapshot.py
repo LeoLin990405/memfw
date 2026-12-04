@@ -488,6 +488,51 @@ def test_recall_conversations_uses_the_accepted_vault_snapshot(
     gateway.close_notes_gateway()
 
 
+@pytest.mark.parametrize("warm_adapters", [False, True], ids=["cold", "warm"])
+def test_fleet_recall_uses_accepted_adapter_generation_during_refresh(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+    warm_adapters: bool,
+) -> None:
+    config = _vault_config(tmp_path)
+    valid = (
+        _CONFIG.replace(b"total_timeout_seconds: 0.25", b"total_timeout_seconds: 2.0")
+        + b"    adapters:\n      - factory: tests.recall_adapter_stub:factory\n"
+    )
+    config.write_bytes(valid)
+    monkeypatch.syspath_prepend(str(tmp_path))
+    repo = Repository(config.parent)
+    repo.add("Calibration", "Calibration guide", memory_id="synthetic-01", privacy="public")
+    gateway = Gateway(repo.root, app="codex")
+    gateway.runtime.ensure_index(repo)
+
+    def check_hits() -> None:
+        gateway.handle({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": _RECALL})
+        response = json.loads(capsys.readouterr().out)["result"]
+        assert response["isError"] is False
+        result = json.loads(response["content"][0]["text"])
+        assert result["degraded"] == {}
+        assert {row["source"] for row in result["results"]} == {"memory", "notes"}
+
+    if warm_adapters:
+        check_hits()
+    replacement = config.with_suffix(".next")
+    replacement.write_bytes(valid + b"# Config generation changes during recall.\n")
+    read_config = gateway.runtime.fleet_recall_config
+
+    def refresh(*args: Any, **kwargs: Any) -> Any:
+        accepted = read_config(*args, **kwargs)
+        if replacement.exists():
+            replacement.replace(config)
+        return accepted
+
+    monkeypatch.setattr(gateway.runtime, "fleet_recall_config", refresh)
+    try:
+        check_hits()
+        check_hits()
+    finally:
+        gateway.close_notes_gateway()
+
+
 @pytest.mark.parametrize("start_invalid", [False, True])
 def test_fleet_notes_disable_with_null_or_omission_in_a_live_process(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],

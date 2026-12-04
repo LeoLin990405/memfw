@@ -1071,8 +1071,6 @@ class Runtime:
             raise RecallConfigError(snapshot.error_code)
         if snapshot.generation is None:
             return ()
-        if vault_yaml is not None and inspect_vault_yaml(root).generation != snapshot.generation:
-            raise RecallConfigError("config_unreadable")
         generation = (root, snapshot.generation)
         with self._recall_adapters_lock:
             if (
@@ -1092,7 +1090,8 @@ class Runtime:
         )
         with self._recall_adapters_lock:
             if inspect_vault_yaml(root).generation != snapshot.generation:
-                raise RecallConfigError("config_unreadable")
+                # Serve the accepted request without replacing the current-generation cache.
+                return loaded
             if self._recall_adapters is None or self._recall_adapters_generation != generation:
                 self._recall_adapters = loaded
                 self._recall_adapters_generation = generation
