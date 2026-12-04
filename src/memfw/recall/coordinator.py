@@ -359,6 +359,7 @@ class Coordinator:
         metrics_sink: Callable[[RecallMetrics], None] | None = None,
         inflight: InflightRegistry | None = None,
         admission: Callable[[MemoryMeta | None, FilterPolicy, datetime], Verdict] | None = None,
+        candidate_admit: Callable[[str], bool] | None = None,
         fanout_limit: int | None = None,
         deadline_monotonic: float | None = None,
         source_deadlines: Mapping[str, float] | None = None,
@@ -398,6 +399,7 @@ class Coordinator:
         self.timer = timer
         self.metrics_sink = metrics_sink
         self.admission = admission
+        self.candidate_admit = candidate_admit
         self.fanout_limit = fanout_limit
         self.last_metrics: RecallMetrics | None = None
         self._registry = inflight if inflight is not None else InflightRegistry()
@@ -540,6 +542,11 @@ class Coordinator:
                 verdict = verdicts.get(memory_id)
                 if verdict is None:
                     verdict = self._verdict(resolution, policy, now)
+                    if (
+                        verdict.kept and self.candidate_admit is not None
+                        and not self.candidate_admit(memory_id)
+                    ):
+                        verdict = Verdict("caller_admission")
                     verdicts[memory_id] = verdict
                     if (
                         verdict.kept

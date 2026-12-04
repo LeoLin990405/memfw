@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import hashlib
-import logging
 import os
 import sqlite3
 import threading
@@ -36,7 +35,7 @@ from memfw.context import (
 from memfw.core.errors import MemfwError, NotFoundError
 from memfw.core.models import EventKind, MemoryDocument, Tier
 from memfw.core.repository import Repository
-from memfw.index.readonly import CjkShortAdmission, vault_legacy_privacy
+from memfw.index.readonly import CjkShortAdmission, cjk_id_admission, vault_legacy_privacy
 from memfw.ports.context import ContextPack, ContextSlotProvider, SlotRequest
 from memfw.ports.fts import (
     DEFAULT_FTS_TERM_FALLBACK,
@@ -272,8 +271,8 @@ class Runtime:
         self._shadow_recall_inflight = InflightRegistry()
         self._shadow_recall_job = threading.Lock()
         self.defer_recall_shadow = False
-        self._deferred_recall_shadow: Callable[[], bool] | None = None
-        self._drain_recall_shadow: Callable[[], bool] | None = None
+        self._deferred_recall_shadow: Callable[[], str | None] | None = None
+        self._drain_recall_shadow: Callable[[], str | None] | None = None
         #: Slot builds still running after their deadline, per slot name (C2).
         self.context_inflight = SlotInflight()
         self.context_slot_timeouts = dict(CONTEXT_SLOT_TIMEOUTS)
@@ -1269,12 +1268,17 @@ class Runtime:
             **provider_kwargs,
         )
         taken = tuple(str(provider.name) for provider in providers)
+        candidate_admit = None
         if wiring.adapters_in_primary:
             active_adapters, adapter_configs = self._adapter_providers(
                 repository, taken, provider_timeout, source_timeouts, inflight_cap,
             )
             providers.extend(active_adapters)
             configs.update(adapter_configs)
+            if active_adapters:
+                # Built-in CJK providers already use this admission for scoring.
+                # Apply it to the resolved adapter hits before RRF assigns ranks.
+                candidate_admit = cjk_id_admission(query, cjk_short_admission)
         filter_policy = self._filter_policy(
             policy_name,
             source=source,
@@ -1333,6 +1337,7 @@ class Runtime:
                 # The filter and open-question labels use the same instant.
                 clock=lambda: moment,
                 admission=admission if catalog_database else None,
+                candidate_admit=candidate_admit,
             )
 
         def recheck_catalog(
@@ -1419,19 +1424,33 @@ class Runtime:
         seen = {name: captured[name] for name in list(captured) if name in answered}
         return RecallOutcome(result=result, observed=seen, errors=errors)
 
-    def finish_recall_shadow(self, flush_response: Callable[[], None]) -> bool:
+    def finish_recall_shadow(
+        self, flush_response: Callable[[], None], *, warn: Callable[[str], object] | None = None,
+    ) -> bool:
         """Flush a one-shot CLI response before running its pending shadow job."""
         publish = self._deferred_recall_shadow
         self._deferred_recall_shadow = None
         if publish is None:
             return True
         flush_response()
-        return publish()
+        reason = publish()
+        if reason is None:
+            return True
+        from .recall_shadow import warn_recall_shadow_failure
 
-    def drain_recall_shadow(self) -> bool:
+        warn_recall_shadow_failure(reason, emit=warn)
+        return False
+
+    def drain_recall_shadow(self, *, warn: Callable[[str], object] | None = None) -> bool:
         """Finish an active stdio shadow job at normal EOF after the responses."""
         drain = self._drain_recall_shadow
-        return drain is None or drain()
+        reason = drain() if drain is not None else None
+        if reason is None:
+            return True
+        from .recall_shadow import warn_recall_shadow_failure
+
+        warn_recall_shadow_failure(reason, emit=warn)
+        return False
 
     def record_recall_shadow(
         self,
@@ -1447,20 +1466,20 @@ class Runtime:
         evaluate: Callable[[float], tuple[list[str], dict[str, str]]],
         keep: Callable[[MemoryDocument], bool] | None = None,
         may_append: Callable[[], bool] | None = None,
-    ) -> None:
-        """Write an on-mode trace or start one bounded, isolated shadow job."""
+    ) -> bool | None:
+        """Report whether the on-mode trace was written, or schedule a shadow job."""
         if wiring.shadow_log is None or wiring.adapter_mode == "off":
-            return
+            return None
+        from .recall_shadow import warn_recall_shadow_failure
+
         if wiring.adapter_mode == "on":
-            written = self._write_recall_shadow(
+            return self._write_recall_shadow(
                 wiring, repository, query, source, ids, degraded, started, keep,
                 may_append=may_append,
             )
-            if not written and may_append is not None and may_append():
-                logging.getLogger(__name__).warning("shadow_log_failed")
-            return
         if not self._shadow_recall_job.acquire(blocking=False):
-            return
+            warn_recall_shadow_failure("busy")
+            return None
         deferred = self.defer_recall_shadow
         deadline = time.monotonic() + timeout
 
@@ -1469,19 +1488,19 @@ class Runtime:
         completed: tuple[float, list[str], dict[str, str]] | None = None
         write_deadline: float | None = None
         finish_lock = threading.Lock()
-        discarded = False
+        discarded_reason: str | None = None
 
         def may_append_shadow() -> bool:
             expires = write_deadline
             return expires is None or time.monotonic() < expires
 
-        def report_failure(code: str) -> None:
-            nonlocal discarded
+        def report_failure(reason: str) -> None:
+            nonlocal discarded_reason
             with finish_lock:
-                if write_deadline is None:
-                    logging.getLogger(__name__).warning(code)
-                else:
-                    discarded = True
+                if write_deadline is not None:
+                    discarded_reason = reason
+                    return
+            warn_recall_shadow_failure(reason)
 
         def run_evaluation() -> None:
             nonlocal completed
@@ -1507,11 +1526,11 @@ class Runtime:
                     worker.start()
                     worker_started = True
                 except RuntimeError:
-                    report_failure("shadow_worker_unavailable")
+                    report_failure("worker_unavailable")
                     return
                 evaluation_done.wait(max(0.0, deadline - time.monotonic()))
                 if not may_append_shadow():
-                    report_failure("shadow_log_failed")
+                    report_failure("timeout")
                     return
                 result = completed
                 if result is None or result[0] > deadline:
@@ -1525,7 +1544,7 @@ class Runtime:
                     may_append=may_append_shadow,
                 )
                 if not written:
-                    report_failure("shadow_log_failed")
+                    report_failure("timeout" if not may_append_shadow() else "error")
             finally:
                 if not deferred:
                     self._drain_recall_shadow = None
@@ -1533,12 +1552,14 @@ class Runtime:
                 if not worker_started:
                     self._shadow_recall_job.release()
 
-        def drain() -> bool:
+        def drain() -> str | None:
             nonlocal write_deadline
             with finish_lock:
                 write_deadline = min(deadline, time.monotonic() + min(timeout, 2.0))
                 remaining = max(0.0, write_deadline - time.monotonic())
-            return logging_done.wait(remaining) and not discarded
+            if not logging_done.wait(remaining):
+                return "timeout"
+            return discarded_reason
 
         def start() -> bool:
             try:
@@ -1546,22 +1567,23 @@ class Runtime:
             except RuntimeError:
                 if not deferred:
                     self._drain_recall_shadow = None
-                report_failure("shadow_worker_unavailable")
+                report_failure("worker_unavailable")
                 self._shadow_recall_job.release()
                 return False
             return True
 
-        def start_and_drain() -> bool:
+        def start_and_drain() -> str | None:
             nonlocal deadline, write_deadline
             deadline = time.monotonic() + min(timeout, 2.0)
             write_deadline = deadline
-            return start() and drain()
+            return drain() if start() else "worker_unavailable"
 
         if deferred:
             self._deferred_recall_shadow = start_and_drain
         else:
             self._drain_recall_shadow = drain
             start()
+        return None
 
     def _write_recall_shadow(
         self,
@@ -1578,7 +1600,7 @@ class Runtime:
     ) -> bool:
         """Best-effort zero-body line with only clearance-admitted ids."""
 
-        from .recall_shadow import append_recall_shadow
+        from .recall_shadow import append_recall_shadow, warn_recall_shadow_failure
 
         if source == "" or (
             source.isascii()
@@ -1631,7 +1653,7 @@ class Runtime:
             )
         except (OSError, RecallAdapterError, ValueError):
             if may_append is None:
-                logging.getLogger(__name__).warning("shadow_log_failed")
+                warn_recall_shadow_failure("error")
             return False
         return True
 

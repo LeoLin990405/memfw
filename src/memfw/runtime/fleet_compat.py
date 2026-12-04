@@ -2111,6 +2111,7 @@ class FleetCompatEngine:
             getattr(gateway, "_operator_init_rejected", False)
         )
         self._notes_gateway_runner = BoundedGatewayRunner()
+        self._recall_log_runner = BoundedGatewayRunner()
 
     def _sync_gateway_state(self) -> None:
         for attr, val in (
@@ -4717,6 +4718,7 @@ class FleetCompatEngine:
             return ontology, admission, wiring_failed, kernel
 
         shadow_boundary: RecallBoundary | None = None
+        admission: _FleetSearchAdmission | None = None
         preparation_status = config_status
         try:
             if wiring_error is not None:
@@ -5256,19 +5258,38 @@ class FleetCompatEngine:
         }
         if intent == PROGRESS_INTENT:
             payload["events"] = progress_events[:5]
-        if shadow_boundary is not None and recall_wiring is not None and repository is not None:
+        if (
+            shadow_boundary is not None and admission is not None and repository is not None
+            and limits.shadow_log is not None and limits.adapter_mode != "off"
+        ):
             record_shadow = functools.partial(
                 self._record_compat_recall_shadow,
-                repository, recall_wiring, shadow_boundary, query, memory_hits_list,
-                degraded_map, started_mono, clearance, legacy_privacy, lifecycle,
+                repository, limits, shadow_boundary, query, memory_hits_list,
+                degraded_map, started_mono, admission,
             )
-            if limits.total_timeout_set and limits.adapter_mode == "on":
-                if limits.shadow_log is not None:
-                    run_source(
-                        "shadow", functools.partial(
-                            record_shadow, may_append=lambda: time.monotonic() < recall_deadline,
-                        ),
+            if limits.adapter_mode == "on":
+                from .recall_shadow import warn_recall_shadow_failure
+
+                log_deadline = started_mono + min(
+                    limits.total_timeout_seconds, limits.timeout_for("shadow", math.inf),
+                )
+
+                def may_append() -> bool:
+                    return time.monotonic() < log_deadline
+
+                if not may_append():
+                    warn_recall_shadow_failure("timeout")
+                else:
+                    pending_log = self._recall_log_runner.submit(
+                        functools.partial(record_shadow, may_append=may_append),
+                        key="recall:shadow_log", total_limit=total_cap,
                     )
+                    log_status, written = pending_log.wait(log_deadline)
+                    if log_status != "ok":
+                        warn_recall_shadow_failure(log_status)
+                    elif not written:
+                        warn_recall_shadow_failure("timeout" if not may_append() else "error")
+                if limits.total_timeout_set:
                     payload["elapsed_ms"] = int((time.monotonic() - started_mono) * 1000)
             else:
                 record_shadow()
@@ -5283,15 +5304,10 @@ class FleetCompatEngine:
         memory_rows: Sequence[Mapping[str, Any]],
         degraded: Mapping[str, str],
         started: float,
-        clearance: frozenset[str],
-        legacy_privacy: str,
-        lifecycle: Lifecycle | None,
+        admission: _FleetSearchAdmission,
         *,
         may_append: Callable[[], bool] | None = None,
-    ) -> None:
-        if wiring.shadow_log is None or wiring.adapter_mode == "off":
-            return
-
+    ) -> bool | None:
         def evaluate_adapters(deadline: float) -> tuple[list[str], dict[str, str]]:
             kernel = self._runtime.build_recall_kernel(
                 repository, include_builtin=False, shadow=True, wiring=wiring,
@@ -5312,27 +5328,21 @@ class FleetCompatEngine:
             }
 
         def keep(document: MemoryDocument) -> bool:
-            if document.tenant != self._tenant:
-                return False
-            if self._allowed_sources and document.source not in self._allowed_sources:
-                return False
             live = _inspect_live_memory_file(
                 repository.root / "memories" / f"{document.id}.md",
                 repository.root,
-                legacy_privacy=legacy_privacy,
+                legacy_privacy=admission.legacy_privacy,
                 expected_id=document.id,
             )
-            item, failed = _meta_item_for(document.id, document.tags, lifecycle)
-            return not failed and _meta_privacy_admitted(
-                live.privacy_level, item, clearance, legacy_privacy,
-            )[0]
+            reason, _, _ = admission.project_row(live)
+            return reason is None
 
-        self._runtime.record_recall_shadow(
+        written: bool | None = self._runtime.record_recall_shadow(
             wiring, repository, query, "memory", [str(row["id"]) for row in memory_rows],
             degraded, started=started, timeout=boundary.total_timeout_seconds,
-            evaluate=evaluate_adapters, keep=keep,
-            **({"may_append": may_append} if may_append is not None else {}),
+            evaluate=evaluate_adapters, keep=keep, may_append=may_append,
         )
+        return written
 
     # --- (10)-(13) conversation_* + conversations_* -------------------------
 

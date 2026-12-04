@@ -4184,8 +4184,9 @@ def _echo_recall_response(runtime: Runtime, payload: dict[str, Any], as_json: bo
         typer.echo(json.dumps(payload, ensure_ascii=False))
     else:
         _echo_search_results(payload)
-    if not runtime.finish_recall_shadow(sys.stdout.flush):
-        typer.echo("shadow_log_failed", err=True)
+    runtime.finish_recall_shadow(
+        sys.stdout.flush, warn=lambda message: typer.echo(message, err=True),
+    )
 
 
 @app.command("search")

@@ -7,6 +7,7 @@ It never records the query text, a title, a body, a user name or a path.
 from __future__ import annotations
 
 import json
+import logging
 import math
 import os
 import re
@@ -33,6 +34,21 @@ _SHADOW_ID_LIMIT = 20
 _DIRECTORY = getattr(os, "O_DIRECTORY", 0)
 _NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 _NONBLOCK = getattr(os, "O_NONBLOCK", 0)
+_warned_reasons: set[str] = set()
+_warning_lock = threading.Lock()
+
+
+def warn_recall_shadow_failure(
+    reason: str, *, emit: Callable[[str], object] | None = None,
+) -> None:
+    """Report one fixed diagnostic per failure reason for the process."""
+    with _warning_lock:
+        if reason in _warned_reasons:
+            return
+        _warned_reasons.add(reason)
+    if emit is None:
+        emit = logging.getLogger(__name__).warning
+    emit("shadow_log_failed")
 
 
 @dataclass(frozen=True, slots=True)

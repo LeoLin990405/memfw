@@ -2381,9 +2381,6 @@ def test_fleet_recall_total_deadline_prevents_late_on_log(
     try:
         payload, failed = _call_tool(gateway, "recall", {"query": "calibration"}, capsys=capsys)
         assert not failed and entered.is_set() and not returned.is_set()
-        registry = gateway.runtime.recall_inflight
-        with registry.lock:
-            assert registry.counts["source:shadow"] == 1
         assert [item["id"] for item in payload["results"]] == ["mem-cal-01"]
     finally:
         release.set()
