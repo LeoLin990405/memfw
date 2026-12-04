@@ -537,9 +537,9 @@ def register_default_write_gate_factory(
 def resolve_default_write_gate_hook(vault: Path | str) -> WriteGateHook | None:
     """Return the registered default write-gate hook, or fail closed if unconfigured."""
 
-    mode = detect_configured_write_gate_mode(vault)
     if _DEFAULT_HOOK_FACTORY is not None:
         return _DEFAULT_HOOK_FACTORY(vault)
+    mode = detect_configured_write_gate_mode(vault)
     if mode in ("enforce", "shadow"):
         raise WriteGateRejectedError(
             f"write gate {mode} is active but no WriteGateHook is registered; "

@@ -6,10 +6,12 @@ from pathlib import Path
 
 import pytest
 
+from memfw.core.errors import IntegrityError
 from memfw.meta.wiring import parse_write_gate_mode, resolve_write_gate_mode
 from memfw.ports.write_gate import (
     detect_configured_write_gate_mode,
     parse_write_gate_mode_literal,
+    resolve_default_write_gate_hook,
 )
 
 
@@ -18,6 +20,12 @@ def _write_vault_yaml(tmp_path: Path, name: str, yaml_text: str) -> Path:
     vault.mkdir(parents=True, exist_ok=True)
     (vault / "vault.yaml").write_text(yaml_text, encoding="utf-8")
     return vault
+
+
+def test_registered_write_gate_uses_the_config_read_diagnostic(tmp_path: Path) -> None:
+    vault = _write_vault_yaml(tmp_path, "bad_gate", "#" * 1_048_577)
+    with pytest.raises(IntegrityError, match="^config_error$"):
+        resolve_default_write_gate_hook(vault)
 
 
 @pytest.mark.parametrize(
