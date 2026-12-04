@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import sys
 import time
 from collections.abc import Callable
+from copy import copy
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, Any, Literal, NoReturn
@@ -115,7 +117,26 @@ from .storage.evidence import gate_evidence_classes
 from .storage.operations import lookup_current
 from .tiers import BudgetAwareTierPolicy
 
-app = typer.Typer(help="Local-first Markdown memory vault", no_args_is_help=True)
+
+class _RootCLI(typer.Typer):
+    def __call__(self, *args: Any, **kwargs: Any) -> Any:
+        if (
+            args or kwargs or sys.argv[1:2] != ["search"]
+            or Path(sys.argv[0]).name != "memfw" or "_MEMFW_COMPLETE" in os.environ
+        ):
+            return super().__call__(*args, **kwargs)
+
+        # Reuse the root callback, options, and registered search command.
+        # Typer materializes only the commands and groups in this copy.
+        search_app = copy(self)
+        search_app.registered_commands = [
+            command for command in self.registered_commands if command.name == "search"
+        ]
+        search_app.registered_groups = []
+        return typer.Typer.__call__(search_app)
+
+
+app = _RootCLI(help="Local-first Markdown memory vault", no_args_is_help=True)
 index_app = typer.Typer(help="Manage the disposable trigram FTS5 index")
 log_app = typer.Typer(help="Inspect the hash-chained append-only event log")
 budget_app = typer.Typer(help="Inspect and enforce deterministic memory budgets")
