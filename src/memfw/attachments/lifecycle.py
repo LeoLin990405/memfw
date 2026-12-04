@@ -30,8 +30,6 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Final, cast
 
-import yaml
-
 from memfw.core.errors import IntegrityError, MemfwError, NotFoundError
 from memfw.core.models import (
     NON_MEMORY_MARKER_KEY,
@@ -39,6 +37,7 @@ from memfw.core.models import (
     Event,
     EventKind,
 )
+from memfw.core.vault_yaml import read_vault_yaml
 from memfw.storage.transactions import _serialized
 
 from .blobs import REOWN_HINT, BlobLocationError, BlobOwnerError, BlobStore, hash_stream, stage_blob
@@ -180,11 +179,8 @@ def _live_owner(marker: dict[str, Any] | None, vault_id: str, here: Path) -> str
     owner = Path(recorded)
     if owner == here.expanduser().resolve():
         return None
-    try:
-        config = yaml.safe_load((owner / "vault.yaml").read_text(encoding="utf-8"))
-    except (OSError, yaml.YAMLError):
-        return None
-    if isinstance(config, dict) and config.get(VAULT_ID_KEY) == vault_id:
+    config = read_vault_yaml(owner).checked_config()
+    if config is not None and config.get(VAULT_ID_KEY) == vault_id:
         return recorded
     return None
 
@@ -308,8 +304,12 @@ class AttachmentLifecycleMixin:
             if status == "absent":
                 old.ensure()
             else:
-                holder = _live_owner(old.owner_marker(), old.directory.name, self.root)
-                if status == "foreign" and holder is not None and not force_take_over:
+                holder = (
+                    _live_owner(old.owner_marker(), old.directory.name, self.root)
+                    if status == "foreign" and not force_take_over
+                    else None
+                )
+                if holder is not None:
                     raise BlobOwnerError(
                         f"the vault at {holder} still owns this blob directory and has the "
                         "same vault_id: this vault is a copy. Run `memfw attach reown "

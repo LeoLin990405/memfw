@@ -23,6 +23,7 @@ import yaml
 from filelock import FileLock
 
 from memfw.core.local_data import vault_key
+from memfw.core.vault_yaml import read_vault_yaml
 from memfw.ports.staging import TRASH_DIR
 
 from .staging import (
@@ -377,33 +378,26 @@ def _refuse_symlink_ancestors(base: Path, rel_parts: tuple[str, ...], *, what: s
             raise StagingError(f"{what} must not traverse a symlink ({part})")
 
 
-def resolve_review_allowed_signers(vault: Path | str) -> Path | None:
-    """Read ``runtime.review.allowed_signers`` strictly from ``vault.yaml`` (no overrides)."""
-
-    vault_root = _validate_vault_root(vault)
-    cfg_path = vault_root / "vault.yaml"
-    if not cfg_path.exists() and not cfg_path.is_symlink():
-        return None
-    raw = _read_regular_file_nofollow(cfg_path, what="vault.yaml")
-    try:
-        loaded = yaml.safe_load(raw.decode("utf-8"))
-    except (UnicodeDecodeError, yaml.YAMLError) as exc:
-        raise StagingError("vault.yaml is unreadable") from exc
-    if loaded is None:
-        return None
-    if not isinstance(loaded, Mapping):
-        raise StagingError("vault.yaml must contain a mapping")
-    runtime_sec = loaded.get("runtime")
+def _read_review_config(vault_root: Path) -> Mapping[str, Any]:
+    config = read_vault_yaml(vault_root).checked_config() or {}
+    runtime_sec = config.get("runtime")
     if runtime_sec is None:
-        return None
+        return {}
     if not isinstance(runtime_sec, Mapping):
         raise StagingError("runtime section in vault.yaml must be a mapping")
     review_sec = runtime_sec.get("review")
     if review_sec is None:
-        return None
+        return {}
     if not isinstance(review_sec, Mapping):
         raise StagingError("runtime.review in vault.yaml must be a mapping")
-    raw_signers = review_sec.get("allowed_signers")
+    return review_sec
+
+
+def resolve_review_allowed_signers(vault: Path | str) -> Path | None:
+    """Read ``runtime.review.allowed_signers`` strictly from ``vault.yaml`` (no overrides)."""
+
+    vault_root = _validate_vault_root(vault)
+    raw_signers = _read_review_config(vault_root).get("allowed_signers")
     if raw_signers is None:
         return None
     if not isinstance(raw_signers, str) or not raw_signers.strip():
@@ -500,37 +494,10 @@ def resolve_signer_isolation_warn_enabled(vault: Path | str) -> bool:
     else:
         raise ValueError(f"invalid {WARN_SIGNER_ISOLATION_ENV} boolean value")
 
-    vault_root = _validate_vault_root(vault)
-    cfg_path = vault_root / "vault.yaml"
-    yaml_enabled = False
-    if cfg_path.exists() or cfg_path.is_symlink():
-        raw = _read_regular_file_nofollow(cfg_path, what="vault.yaml")
-        try:
-            loaded = yaml.safe_load(raw.decode("utf-8"))
-        except (UnicodeDecodeError, yaml.YAMLError) as exc:
-            raise StagingError("vault.yaml is unreadable") from exc
-        if loaded is not None:
-            if not isinstance(loaded, Mapping):
-                raise StagingError("vault.yaml must contain a mapping")
-            runtime_sec = loaded.get("runtime")
-            if runtime_sec is not None:
-                if not isinstance(runtime_sec, Mapping):
-                    raise StagingError("runtime section in vault.yaml must be a mapping")
-                review_sec = runtime_sec.get("review")
-                if review_sec is not None:
-                    if not isinstance(review_sec, Mapping):
-                        raise StagingError("runtime.review in vault.yaml must be a mapping")
-                    if "warn_signer_isolation" in review_sec:
-                        raw_warn = review_sec["warn_signer_isolation"]
-                        # §4.7: present but not a strict bool (explicit null /
-                        # empty value included) fails closed.
-                        if type(raw_warn) is not bool:
-                            raise ValueError(
-                                "runtime.review.warn_signer_isolation must be a boolean"
-                            )
-                        yaml_enabled = raw_warn
-
-    return bool(yaml_enabled or env_enabled)
+    raw_warn = _read_review_config(_validate_vault_root(vault)).get("warn_signer_isolation", False)
+    if type(raw_warn) is not bool:
+        raise ValueError("runtime.review.warn_signer_isolation must be a boolean")
+    return raw_warn or env_enabled
 
 
 def _is_ssh_key_type(token: str) -> bool:

@@ -24,6 +24,7 @@ from memfw.core.epistemic import (
     Identification,
 )
 from memfw.core.repository import Repository
+from memfw.core.vault_yaml import VaultYamlReadError
 from memfw.dream.model import Candidate
 from memfw.dream.stage import stage as stage_dream
 from memfw.experience.candidate import stage_candidate, stage_invalidation
@@ -146,8 +147,9 @@ def test_mode_resolution_defaults_off_and_precedence_fails_closed(tmp_path: Path
     real_cfg = tmp_path / "real.yaml"
     real_cfg.write_text("runtime:\n  write_gate:\n    mode: enforce\n", encoding="utf-8")
     (sym_vault / "vault.yaml").symlink_to(real_cfg)
-    with pytest.raises(ValueError, match="symlink"):
+    with pytest.raises(VaultYamlReadError, match="^config_error$") as exc:
         resolve_write_gate_mode(sym_vault, environ={})
+    assert exc.value.code == "config_unreadable"
 
 
 def test_wired_entry_paths_matches_contract() -> None:
@@ -1199,8 +1201,9 @@ def test_default_meta_hook_scans_secrets_and_degrades_best_effort_in_shadow(
     bad_yaml_dir = tmp_path / "list-yaml"
     bad_yaml_dir.mkdir()
     (bad_yaml_dir / "vault.yaml").write_text("- not\n- a\n- mapping\n", encoding="utf-8")
-    with pytest.raises(ValueError, match="mapping"):
+    with pytest.raises(VaultYamlReadError, match="^config_error$") as exc:
         resolve_write_gate_mode(bad_yaml_dir, environ={})
+    assert exc.value.code == "config_unreadable"
 
     custom_shadow = tmp_path / "private-shadow" / "shadow.jsonl"
     full_hex = "a" * 64

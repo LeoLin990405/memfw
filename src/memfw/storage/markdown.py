@@ -15,6 +15,7 @@ from ..core.context import RepositoryHost
 from ..core.errors import IntegrityError
 from ..core.markdown_parse import _OPTIONAL_DEFAULT_FIELDS, parse_memory_markdown
 from ..core.models import MemoryDocument
+from ..core.vault_yaml import VaultYamlReadError, read_vault_yaml
 
 _HASH_RE = re.compile(r"^[0-9a-f]{64}$")
 _BODY_MARKERS = (b"\n---\n\n", b"\r\n---\r\n\r\n")
@@ -483,13 +484,18 @@ class MarkdownStorageMixin:
 
     def _prune_history(self: RepositoryHost, memory_id: str) -> None:
         try:
-            config = yaml.safe_load(self.config_path.read_text(encoding="utf-8")) or {}
+            config = read_vault_yaml(self.root).checked_config() or {}
+        except VaultYamlReadError:
+            # The content and its event have been written. Keep history if the
+            # retention policy could not be read for this maintenance step.
+            return
+        try:
             keep = max(
                 1,
                 int(config.get("history_keep", 2)),
                 int(config.get("archive_keep_history", 1)),
             )
-        except (OSError, TypeError, ValueError, yaml.YAMLError):
+        except (TypeError, ValueError):
             keep = 2
         refs = [
             event.after_hash
