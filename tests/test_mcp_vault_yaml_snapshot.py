@@ -1,0 +1,309 @@
+"""Fleet mode and the configured notes gateway share a bounded startup snapshot."""
+
+from __future__ import annotations
+
+import io
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from memfw.core.repository import Repository
+from memfw.mcp.server import Gateway, main
+
+_FACTORY_MARKER = "SYNTHETIC_FACTORY_SETTING"
+_CONFIG = b"""mcp:
+  fleet_compat: true
+  app_aliases:
+    synthetic-client: synthetic-app
+  notes_gateway:
+    factory: snapshot_factory:create
+    options:
+      marker: SYNTHETIC_FACTORY_SETTING
+runtime:
+  recall:
+    total_timeout_seconds: 0.25
+"""
+_QUERY = {"name": "notes_search", "arguments": {"query": "calibration", "source": "qmd"}}
+
+
+def _vault_config(tmp_path: Path) -> Path:
+    repo = Repository(tmp_path / "vault")
+    repo.init()
+    (tmp_path / "snapshot_factory.py").write_text(
+        """
+class Gateway:
+    def search(self, query, limit):
+        return [{
+            "path": "synthetic.md",
+            "title": "Calibration",
+            "score": 0.8,
+            "snippet": "Calibration",
+            "privacy": "public",
+        }]
+
+    def read(self, path):
+        return ""
+
+
+def create(options):
+    return Gateway()
+""",
+        encoding="utf-8",
+    )
+    return repo.config_path
+
+
+def _stdio_search(config: Path, *, selection: str = "yaml") -> dict[str, Any]:
+    area = config.parent.parent
+    home = area / "home"
+    home.mkdir()
+    env = {
+        "HOME": str(home),
+        "PATH": os.defpath,
+        "XDG_CONFIG_HOME": str(home / "config"),
+        "XDG_CACHE_HOME": str(home / "cache"),
+        "XDG_DATA_HOME": str(home / "data"),
+        "XDG_STATE_HOME": str(home / "state"),
+        "PYTHONPATH": os.pathsep.join(
+            (str(area), str(Path(__file__).resolve().parents[1] / "src"))
+        ),
+    }
+    argv = [str(Path(sys.executable).with_name("memfw-mcp")), "--root", str(config.parent)]
+    if selection == "on":
+        argv.append("--fleet-compat")
+    elif selection == "off":
+        env["MEMFW_MCP_FLEET_COMPAT"] = "0"
+    requests = [
+        {"id": 0, "method": "initialize", "params": {"clientInfo": {"name": "synthetic-client"}}},
+        {"id": 1, "method": "tools/call", "params": _QUERY},
+        {"id": 2, "method": "tools/list"},
+    ]
+    result = subprocess.run(
+        argv,
+        input="".join(json.dumps({"jsonrpc": "2.0", **request}) + "\n" for request in requests),
+        env=env,
+        text=True,
+        capture_output=True,
+        timeout=10,
+        check=False,
+    )
+    assert result.returncode == 0
+    warning = "memfw MCP config_error\n" if selection == "unknown" else ""
+    assert result.stderr == warning + "memfw MCP server ready\n"
+    assert _FACTORY_MARKER not in result.stdout
+    assert "config_too_large" not in result.stdout
+    assert "config_unreadable" not in result.stdout
+    responses = {row["id"]: row for row in map(json.loads, result.stdout.splitlines())}
+    assert responses[0]["result"]["serverInfo"]["version"] == "0.8.1"
+    listed = {tool["name"] for tool in responses[2]["result"]["tools"]}
+    assert "memory_search" in listed
+    assert ("notes_search" in listed) is (selection in {"on", "yaml"})
+    return responses[1]
+
+
+@pytest.mark.parametrize("size", [262_145, 1_048_576, 1_048_577])
+def test_fleet_stdio_notes_vault_yaml_size(tmp_path: Path, size: int) -> None:
+    config = _vault_config(tmp_path)
+    config.write_bytes(_CONFIG + b"#" + b"x" * (size - len(_CONFIG) - 2) + b"\n")
+    oversized = size > 1_048_576
+    result = _stdio_search(config, selection="on" if oversized else "yaml")["result"]
+    payload = json.loads(result["content"][0]["text"])
+    assert result["isError"] is oversized
+    if oversized:
+        assert payload["ok"] is False
+        assert payload["reason_code"] == "config_error"
+        state = Gateway(config.parent, fleet_compat=True)._notes_gateway_state
+        assert state is not None
+        assert state.status == "config_error"
+        assert state.error_code == "config_too_large"
+    else:
+        assert payload["ok"] is True
+        assert [row["path"] for row in payload["results"]] == ["synthetic.md"]
+
+
+@pytest.mark.parametrize("kind", ["fifo", "symlink", "invalid-utf8"])
+def test_fleet_stdio_notes_unreadable_vault_yaml(tmp_path: Path, kind: str) -> None:
+    config = _vault_config(tmp_path)
+    config.unlink()
+    if kind == "fifo":
+        os.mkfifo(config)
+    elif kind == "symlink":
+        target = tmp_path / "target.yaml"
+        target.write_bytes(_CONFIG)
+        config.symlink_to(target)
+    else:
+        config.write_bytes(_CONFIG + b"\xff")
+
+    result = _stdio_search(config, selection="on")["result"]
+    payload = json.loads(result["content"][0]["text"])
+    assert result["isError"] is True
+    assert payload["ok"] is False
+    assert payload["reason_code"] == "config_error"
+    state = Gateway(config.parent, fleet_compat=True)._notes_gateway_state
+    assert state is not None
+    assert state.status == "config_error"
+    assert state.error_code == "config_unreadable"
+
+
+@pytest.mark.parametrize("kind", ["oversized", "fifo"])
+@pytest.mark.parametrize("selection", ["unknown", "off"])
+def test_fleet_stdio_startup_config_error_keeps_fleet_disabled(
+    tmp_path: Path, kind: str, selection: str,
+) -> None:
+    config = _vault_config(tmp_path)
+    if kind == "fifo":
+        config.unlink()
+        os.mkfifo(config)
+    else:
+        config.write_bytes(_CONFIG + b"#" + b"x" * (1_048_576 - len(_CONFIG)))
+    response = _stdio_search(config, selection=selection)
+    if selection == "off":
+        assert response["error"] == {"code": -32601, "message": "unknown tool: notes_search"}
+    else:
+        result = response["result"]
+        assert result["isError"] is True
+        assert result["content"] == [{"type": "text", "text": "config_error"}]
+
+
+@pytest.mark.parametrize(
+    ("raw", "selection"),
+    [(b"mcp:\n  fleet_compat: true\n", "yaml"), (b"schema_version: 1\n", "on")],
+)
+def test_fleet_stdio_unconfigured_notes_uses_existing_envelope(
+    tmp_path: Path, raw: bytes, selection: str,
+) -> None:
+    config = _vault_config(tmp_path)
+    config.write_bytes(raw)
+    result = _stdio_search(config, selection=selection)["result"]
+    assert result["isError"] is True
+    assert json.loads(result["content"][0]["text"])["reason_code"] == "not_supported"
+
+
+@pytest.mark.parametrize(
+    ("raw", "selection"),
+    [
+        (b"mcp:\n  fleet_compat: true\n  notes_gateway: null\n", "yaml"),
+        (b"mcp: null\n", "on"),
+        (b"mcp: invalid\n", "on"),
+    ],
+)
+def test_fleet_stdio_present_null_or_invalid_notes_config_errors(
+    tmp_path: Path, raw: bytes, selection: str,
+) -> None:
+    config = _vault_config(tmp_path)
+    config.write_bytes(raw)
+    result = _stdio_search(config, selection=selection)["result"]
+    assert result["isError"] is True
+    assert json.loads(result["content"][0]["text"])["reason_code"] == "config_error"
+
+
+def test_stdio_does_not_reopen_rejected_config(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    config = _vault_config(tmp_path)
+    config.write_bytes(_CONFIG + b"#" + b"x" * (1_048_576 - len(_CONFIG)))
+    assert config.stat().st_size == 1_048_577
+    real_open = os.open
+    opens = 0
+
+    def count_open(path: Any, *args: Any, **kwargs: Any) -> int:
+        nonlocal opens
+        if Path(path).name == config.name:
+            opens += 1
+        return real_open(path, *args, **kwargs)
+
+    def reject_unbounded_read(_repo: Repository) -> None:
+        pytest.fail("rejected vault.yaml was reopened by an unbounded repository read")
+
+    monkeypatch.setattr(os, "open", count_open)
+    monkeypatch.setattr(Repository, "read_config", reject_unbounded_read)
+    requests = [
+        {"id": 0, "method": "initialize", "params": {"clientInfo": {"name": "synthetic-client"}}},
+        {"id": 1, "method": "tools/list"},
+        {"id": 2, "method": "tools/call", "params": _QUERY},
+    ]
+    stdin = "".join(json.dumps({"jsonrpc": "2.0", **request}) + "\n" for request in requests)
+    monkeypatch.setattr(sys, "stdin", io.StringIO(stdin))
+    assert main(["--root", str(config.parent), "--fleet-compat"]) == 0
+    assert opens == 1
+    rows = map(json.loads, capsys.readouterr().out.splitlines())
+    responses = {row["id"]: row["result"] for row in rows}
+    assert "serverInfo" in responses[0]
+    assert "notes_search" in {tool["name"] for tool in responses[1]["tools"]}
+    assert responses[2]["isError"] is True
+    assert json.loads(responses[2]["content"][0]["text"])["reason_code"] == "config_error"
+
+
+@pytest.mark.parametrize("replace", [False, True])
+def test_stdio_startup_uses_one_config_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+    replace: bool,
+) -> None:
+    config = _vault_config(tmp_path)
+    config.write_bytes(_CONFIG)
+    replacement = config.with_suffix(".new")
+    replacement.write_text(
+        "mcp:\n  fleet_compat: false\nruntime:\n  recall:\n    total_timeout_seconds: 0.75\n",
+        encoding="utf-8",
+    )
+    monkeypatch.syspath_prepend(str(tmp_path))
+    for name in ("MEMFW_APP", "FLEET_MEMORY_APP", "MEMFW_MCP_FLEET_COMPAT"):
+        monkeypatch.delenv(name, raising=False)
+    request = json.dumps({
+        "jsonrpc": "2.0", "id": 1, "method": "initialize",
+        "params": {"clientInfo": {"name": "synthetic-client"}},
+    }) + "\n"
+    monkeypatch.setattr(sys, "stdin", io.StringIO(request))
+    real_open = os.open
+    real_io_open = io.open
+    opens = 0
+
+    def open_and_replace(path: str | os.PathLike[str], *args: Any, **kwargs: Any) -> int:
+        nonlocal opens
+        fd = real_open(path, *args, **kwargs)
+        if Path(path).name == config.name:
+            opens += 1
+            if opens == 1 and replace:
+                replacement.replace(config)
+        return fd
+
+    def count_io_open(path: Any, *args: Any, **kwargs: Any) -> Any:
+        nonlocal opens
+        if not isinstance(path, int) and Path(path).name == config.name:
+            opens += 1
+        return real_io_open(path, *args, **kwargs)
+
+    import memfw.mcp.server as server
+
+    real_gateway = server.Gateway
+    gateways = []
+
+    def capture_gateway(*args: Any, **kwargs: Any) -> Gateway:
+        gateway = real_gateway(*args, **kwargs)
+        gateways.append(gateway)
+        return gateway
+
+    monkeypatch.setattr(os, "open", open_and_replace)
+    monkeypatch.setattr(io, "open", count_io_open)
+    monkeypatch.setattr(server, "Gateway", capture_gateway)
+    assert main(["--root", str(config.parent)]) == 0
+    assert "serverInfo" in json.loads(capsys.readouterr().out)["result"]
+    [gateway] = gateways
+    assert gateway.fleet_compat_enabled()
+    assert gateway.effective_caller_app() == "synthetic-app"
+    state = gateway._notes_gateway_state
+    assert state is not None and state.status == "ready"
+    assert opens == 1
+    wiring = gateway.runtime.fleet_recall_cached_wiring()
+    if replace:
+        assert wiring is None
+        refreshed = gateway.runtime.fleet_recall_wiring(Repository(config.parent))
+        assert refreshed.total_timeout_seconds == 0.75
+    else:
+        assert wiring is not None
+        assert wiring.total_timeout_seconds == 0.25

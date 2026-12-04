@@ -67,6 +67,7 @@ from .usage import (
     readable_ids,
     signal_app,
 )
+from .vault_yaml import VaultYamlSnapshot, vault_yaml_generation
 
 if TYPE_CHECKING:
     from memfw.conversations import ConversationShare
@@ -1049,26 +1050,30 @@ class Runtime:
                 self._recall_wiring = wiring
             return self._recall_wiring
 
-    def _read_recall_wiring(self, repository: Repository) -> RecallWiring:
+    def _read_recall_wiring(
+        self, repository: Repository, *, startup_config: dict[str, Any] | None = None,
+    ) -> RecallWiring:
         try:
-            config = repository.read_config()
-        except (MemfwError, OSError, ValueError):
+            config = (
+                repository.read_config() if startup_config is None
+                else repository._validate_config_mapping(startup_config)
+            )
+        except (MemfwError, OSError, ValueError, TypeError, OverflowError):
             raise RecallConfigError("bad_config") from None
         wiring = parse_wiring(config, root=repository.root)
         if self._lifecycle_source_override is not None:
             wiring = replace(wiring, lifecycle_source=self._lifecycle_source_override)
         return wiring
 
-    def fleet_recall_wiring(self, repository: Repository) -> RecallWiring:
+    def fleet_recall_wiring(
+        self, repository: Repository, *, startup_snapshot: VaultYamlSnapshot | None = None,
+    ) -> RecallWiring:
         """Return a validated snapshot, keyed by the resolved vault and file generation."""
 
         path = repository.config_path
 
         def generation() -> tuple[Path, int, int, int, int, int]:
-            info = path.stat()
-            return (
-                path, info.st_dev, info.st_ino, info.st_mtime_ns, info.st_size, info.st_ctime_ns,
-            )
+            return (path, *vault_yaml_generation(path.stat()))
 
         with self._fleet_recall_wiring_lock:
             try:
@@ -1076,7 +1081,12 @@ class Runtime:
                 snapshot = self._fleet_recall_snapshot
                 if snapshot is not None and snapshot[0] == observed:
                     return snapshot[1]
-                wiring = self._read_recall_wiring(repository)
+                config = None
+                if startup_snapshot is not None:
+                    config = startup_snapshot.config
+                    if config is None or startup_snapshot.generation != observed[1:]:
+                        raise RecallConfigError("config_changed")
+                wiring = self._read_recall_wiring(repository, startup_config=config)
                 if generation() != observed:
                     raise RecallConfigError("config_changed")
             except OSError:

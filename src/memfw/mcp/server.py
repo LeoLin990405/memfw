@@ -78,9 +78,13 @@ from memfw.mcp.tools_usage import UsageTools
 from memfw.ports.privacy import clearance_is_valid
 from memfw.runtime.fleet_compat import (
     compat_clearance_is_valid,
-    resolve_fleet_compat,
+    fleet_compat_override,
     validate_compat_tool_app_args,
 )
+from memfw.runtime.fleet_compat import (
+    resolve_fleet_compat as resolve_fleet_compat,
+)
+from memfw.runtime.vault_yaml import VaultYamlSnapshot, read_vault_yaml
 
 # Names that lived here before the A4a split stay importable from this module.
 # They are read-only re-exports: the code reads each name from its defining module
@@ -115,6 +119,10 @@ def _intent_argument(arguments: dict[str, Any]) -> str | None:
     if not isinstance(value, str):
         raise ValueError("intent must be a string")
     return value
+
+
+def _unreadable_fleet_config(_arguments: dict[str, Any]) -> None:
+    raise ValueError("config_error")
 
 
 class Gateway(
@@ -160,8 +168,8 @@ class Gateway(
     def tools(self) -> list[dict[str, Any]]:
         """``tools/list``: the mixins' list, plus the attachment/compat tools when enabled."""
 
-        listed: list[dict[str, Any]] = super().tools()
-        if self.attachment_tools_enabled():
+        listed = TOOLS if self._vault_yaml_error_code else super().tools()
+        if not self._vault_yaml_error_code and self.attachment_tools_enabled():
             listed = [*listed, *ATTACHMENT_TOOLS]
         if os.environ.get("MEMFW_KNOWLEDGE_LINKS") == "1":
             listed = [*listed, MEMORY_CITED_BY_TOOL]
@@ -189,12 +197,13 @@ class Gateway(
             )
         if os.environ.get("MEMFW_KNOWLEDGE_CARDS") == "1":
             table["card_read"] = lambda args: self.card_read(str(args.get("card_id") or ""))
-        if self.usage_enabled():
-            table["memory_used"] = lambda args: self.memory_used(
-                args.get("ids"), args.get("session_ref")
-            )
-        if self.attachment_tools_enabled():
-            table.update(self.attachment_handlers())
+        if not self._vault_yaml_error_code:
+            if self.usage_enabled():
+                table["memory_used"] = lambda args: self.memory_used(
+                    args.get("ids"), args.get("session_ref")
+                )
+            if self.attachment_tools_enabled():
+                table.update(self.attachment_handlers())
         if self.fleet_compat_enabled():
             table.update(self.compat_handlers())
             return {
@@ -206,6 +215,8 @@ class Gateway(
     def _tool_handler(
         self, name: str, *, started_mono: float,
     ) -> Callable[[dict[str, Any]], Any] | None:
+        if self._fleet_startup_config_error and name in {"notes_search", "notes_explore"}:
+            return _unreadable_fleet_config
         if name == "recall" and self.fleet_compat_enabled():
             # Building the optional tool table can read vault.yaml before recall has a deadline.
             return partial(self._engine()._compat_recall, started_mono=started_mono)
@@ -321,9 +332,15 @@ def serve(
     *,
     fleet_compat: bool | None = None,
     notes_gateway: Any = None,
+    vault_yaml: VaultYamlSnapshot | None = None,
 ) -> int:
-    gateway = Gateway(root, app=app, fleet_compat=fleet_compat, notes_gateway=notes_gateway)
+    gateway = Gateway(
+        root, app=app, fleet_compat=fleet_compat, notes_gateway=notes_gateway,
+        vault_yaml=vault_yaml,
+    )
     try:
+        if gateway._fleet_startup_config_error:
+            sys.stderr.write("memfw MCP config_error\n")
         sys.stderr.write("memfw MCP server ready\n")
         sys.stderr.flush()
         for line in sys.stdin:
@@ -339,9 +356,9 @@ def serve(
                 gateway.handle(message)
             except Exception:
                 gateway.respond(_rpc_error(None, -32603, "internal error"))
-        if not gateway.runtime.drain_recall_shadow():
-            sys.stderr.write("shadow_log_failed\n")
-            sys.stderr.flush()
+        gateway.runtime.drain_recall_shadow(
+            warn=lambda message: print(message, file=sys.stderr, flush=True),
+        )
     finally:
         gateway.close_notes_gateway()
     return 0
@@ -372,18 +389,20 @@ def main(argv: list[str] | None = None) -> int:
     root_path = Path(str(root)).expanduser()
     compat_explicit = True if args.fleet_compat else None
     try:
-        compat_enabled = resolve_fleet_compat(compat_explicit, root_path)
+        override = fleet_compat_override(compat_explicit)
     except ValueError as exc:
         parser.error(str(exc))
+    vault_yaml = VaultYamlSnapshot() if override is False else read_vault_yaml(root_path)
+    compat_enabled = (
+        override if override is not None else vault_yaml.mcp.get("fleet_compat") is True
+    )
     raw_clearance = os.environ.get("MEMFW_MCP_CLEARANCE")
     if compat_enabled:
         if not compat_clearance_is_valid(raw_clearance):
             parser.error("MEMFW_MCP_CLEARANCE must list only public, shared, fleet, local-private")
     elif not clearance_is_valid(raw_clearance):
         parser.error("MEMFW_MCP_CLEARANCE must list only public, shared, local-private")
-    if args.fleet_compat:
-        return serve(Path(str(root)), app=args.app, fleet_compat=True)
-    return serve(Path(str(root)), app=args.app)
+    return serve(root_path, app=args.app, fleet_compat=compat_explicit, vault_yaml=vault_yaml)
 
 
 if __name__ == "__main__":

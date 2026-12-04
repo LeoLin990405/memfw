@@ -67,8 +67,8 @@ projections out of the vault; see the 0.4.0
 - Keep the current `fleet_compat` setting. With notes gateway configuration
   absent, legacy routing stays in effect. To opt in, configure the factory,
   review its clearance, and set a finite timeout above zero and at most 300
-  seconds. Omit the timeout to use its default. Explicit `null` is rejected.
-  Keep `vault.yaml` readable and at or below 1,048,576 bytes.
+  seconds. Omit the timeout to use its default. A null gateway or timeout
+  returns `config_error`. Keep `vault.yaml` readable and within 1,048,576 bytes.
   Remove the gateway stanza and restart MCP to roll back its routing.
 - Default OKF exports stay byte-compatible with v0.8.0. Choose
   `--okf-version 0.3` explicitly. Review both new imports and existing staged

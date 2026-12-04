@@ -113,7 +113,8 @@ from these keys.
 - With Fleet compatibility enabled, `mcp.notes_gateway` takes
   `factory: module:callable`, `options`, and optional `timeout_seconds`
   above zero and at most 300 seconds. Omit the timeout to use its default.
-  Explicit `null` is rejected. The factory accepts one options mapping and
+  An explicit `null` gateway or timeout produces `config_error`.
+  The factory accepts one options mapping and
   provides `search(query, limit)` and `read(path)`.
   The gateway defaults to public/shared clearance, intersected with the
   server clearance. A `notes_search` coverage threshold applies to the

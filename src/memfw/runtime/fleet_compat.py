@@ -89,6 +89,7 @@ from memfw.runtime.notes_gateway_loader import (
 from memfw.runtime.recall_adapters import RecallAdapterError
 from memfw.runtime.recall_wiring import RecallConfigError, RecallWiring
 from memfw.runtime.usage import env_switch
+from memfw.runtime.vault_yaml import UniqueSafeLoader, VaultYamlSnapshot, read_vault_yaml
 from memfw.searchable import CHANGE_EVENT_KIND, PROGRESS_INTENT, is_change_event
 
 FLEET_COMPAT_ENV = "MEMFW_MCP_FLEET_COMPAT"
@@ -170,7 +171,6 @@ _MAX_FM_LINES = 200
 _MAX_MEMORY_FILE_BYTES = 2 * 1024 * 1024
 _MAX_NOTE_HEADER_BYTES = 64 * 1024
 _MAX_NOTE_EXPLORE_BYTES = 300 * 1024
-_MAX_VAULT_YAML_BYTES = 1024 * 1024
 _MAX_META_INDEX_BYTES = 32 * 1024 * 1024
 _MAX_PROPOSAL_JSON_BYTES = 256 * 1024
 _MAX_CONCEPT_BYTES = 256 * 1024
@@ -285,35 +285,6 @@ def _regular_fd_under_root(path: Path, resolved_root: Path) -> Iterator[int]:
                 pass
 
 
-class _DuplicateYamlKeyError(ValueError):
-    pass
-
-
-class _UniqueSafeLoader(yaml.SafeLoader):
-    """YAML SafeLoader rejecting duplicate mapping keys at any nesting depth."""
-
-
-def _unique_mapping(
-    loader: yaml.SafeLoader, node: yaml.nodes.MappingNode, deep: bool = False
-) -> dict[Any, Any]:
-    loader.flatten_mapping(node)
-    mapping: dict[Any, Any] = {}
-    for key_node, value_node in node.value:
-        key = loader.construct_object(key_node, deep=deep)
-        try:
-            exists = key in mapping
-        except TypeError as exc:
-            raise _DuplicateYamlKeyError("unhashable frontmatter key") from exc
-        if exists:
-            raise _DuplicateYamlKeyError(f"duplicate frontmatter key: {key}")
-        mapping[key] = loader.construct_object(value_node, deep=deep)
-    return mapping
-
-
-_UniqueSafeLoader.add_constructor(
-    yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG, _unique_mapping
-)
-
 _HOSTILE_READ_ERRORS = (
     OSError,
     ValueError,
@@ -321,7 +292,6 @@ _HOSTILE_READ_ERRORS = (
     UnicodeDecodeError,
     RecursionError,
     yaml.YAMLError,
-    _DuplicateYamlKeyError,
 )
 
 
@@ -389,11 +359,14 @@ def validate_compat_app_name(app: str) -> str:
     return norm
 
 
-def load_compat_app_aliases(root: Path) -> dict[str, str]:
+def load_compat_app_aliases(
+    root: Path, *, snapshot: VaultYamlSnapshot | None = None,
+) -> dict[str, str]:
     """Return built-in public client aliases merged with safe ``mcp.app_aliases``."""
 
     merged = dict(DEFAULT_COMPAT_APP_ALIASES)
-    raw_aliases = _read_mcp_config(root).get("app_aliases")
+    mcp = _read_mcp_config(root) if snapshot is None else snapshot.mcp
+    raw_aliases = mcp.get("app_aliases")
     if not isinstance(raw_aliases, Mapping):
         return merged
     for raw_key, raw_target in raw_aliases.items():
@@ -473,6 +446,8 @@ def resolve_compat_startup_app(
     explicit: str | None,
     root: Path,
     environ: Mapping[str, str] | None = None,
+    *,
+    aliases: Mapping[str, str] | None = None,
 ) -> str:
     """Resolve startup caller app: ``explicit > MEMFW_APP > FLEET_MEMORY_APP`` with aliases."""
 
@@ -482,7 +457,7 @@ def resolve_compat_startup_app(
     else:
         memfw_app = env.get("MEMFW_APP", "")
         raw = memfw_app if memfw_app.strip() else env.get(FLEET_APP_ENV, "")
-    return normalize_compat_app_name(raw, root=root)
+    return normalize_compat_app_name(raw, aliases=aliases, root=root)
 
 
 def load_compat_legacy_path_prefixes(root: Path) -> tuple[str, ...]:
@@ -508,23 +483,23 @@ def load_compat_legacy_path_prefixes(root: Path) -> tuple[str, ...]:
 
 
 def _read_vault_yaml_safe(root: Path) -> dict[str, Any] | None:
-    """Read ``<root>/vault.yaml`` safely without ``yaml.safe_load``."""
+    """Read the live vault configuration for request-time lookups."""
 
-    vault_yaml = Path(root).expanduser() / "vault.yaml"
-    try:
-        raw = _open_regular_under_root(
-            vault_yaml, Path(root).expanduser(), max_bytes=_MAX_VAULT_YAML_BYTES
-        )
-        parsed = yaml.load(raw.decode("utf-8"), Loader=_UniqueSafeLoader)
-    except _HOSTILE_READ_ERRORS:
-        return None
-    return dict(parsed) if isinstance(parsed, Mapping) else None
+    return read_vault_yaml(root).config
 
 
 def _read_mcp_config(root: Path) -> Mapping[str, Any]:
-    parsed = _read_vault_yaml_safe(root)
-    mcp = parsed.get("mcp") if parsed is not None else None
-    return mcp if isinstance(mcp, Mapping) else {}
+    return read_vault_yaml(root).mcp
+
+
+def fleet_compat_override(
+    explicit: bool | None, environ: Mapping[str, str] | None = None,
+) -> bool | None:
+    """Return the command-line or environment setting ahead of vault configuration."""
+
+    if explicit is not None:
+        return bool(explicit)
+    return env_switch(os.environ if environ is None else environ, FLEET_COMPAT_ENV)
 
 
 def resolve_fleet_compat(
@@ -534,12 +509,9 @@ def resolve_fleet_compat(
 ) -> bool:
     """Resolve ``fleet_compat`` using ``explicit > MEMFW_MCP_FLEET_COMPAT > vault.yaml > False``."""
 
-    if explicit is not None:
-        return bool(explicit)
-    env = os.environ if environ is None else environ
-    env_val = env_switch(env, FLEET_COMPAT_ENV)
-    if env_val is not None:
-        return env_val
+    override = fleet_compat_override(explicit, environ)
+    if override is not None:
+        return override
     return _read_mcp_config(root).get("fleet_compat") is True
 
 
@@ -971,16 +943,16 @@ def _parse_live_memory_markdown(
     if fm_text.lstrip().startswith("{"):
         raise ValueError("flow-map frontmatter is rejected")
     if fm_text.strip():
-        for token in yaml.scan(fm_text, Loader=_UniqueSafeLoader):
+        for token in yaml.scan(fm_text, Loader=UniqueSafeLoader):
             if isinstance(token, (yaml.AliasToken, yaml.AnchorToken)):
                 raise ValueError("YAML aliases/anchors are not allowed")
-        node = yaml.compose(fm_text, Loader=_UniqueSafeLoader)
+        node = yaml.compose(fm_text, Loader=UniqueSafeLoader)
         if node is None:
             parsed: Any = {}
         else:
             if not isinstance(node, yaml.MappingNode) or node.flow_style:
                 raise ValueError("frontmatter must be a block YAML mapping")
-            parsed = yaml.load(fm_text, Loader=_UniqueSafeLoader)
+            parsed = yaml.load(fm_text, Loader=UniqueSafeLoader)
     else:
         parsed = {}
     if not isinstance(parsed, dict):
@@ -2220,7 +2192,8 @@ class FleetCompatEngine:
                 self._sync_gateway_state()
                 return
             try:
-                mapped = normalize_compat_app_name(raw_name, root=self._root)
+                aliases = getattr(self.gateway, "_compat_app_aliases", None)
+                mapped = normalize_compat_app_name(raw_name, aliases=aliases, root=self._root)
             except ValueError:
                 mapped = ""
             if mapped:
@@ -3521,6 +3494,20 @@ class FleetCompatEngine:
 
     # --- (7) & (8) notes_search + notes_explore -----------------------------
 
+    @staticmethod
+    def _notes_gateway_config_error() -> dict[str, Any]:
+        return {
+            "ok": False,
+            "reason_code": "config_error",
+            "error": "notes gateway configuration is invalid",
+            health.HEALTH_KEY: health.derive(
+                result_count=0,
+                reasons=["source_error:qmd"],
+                score_kind="none",
+                failed=True,
+            ),
+        }
+
     def _resolve_notes_target(
         self, args: dict[str, Any]
     ) -> tuple[str, str, dict[str, Any] | None]:
@@ -3536,6 +3523,10 @@ class FleetCompatEngine:
         ):
             return "", "", {"ok": False, "error": "unsupported notes source"}
         source = raw_source.strip().lower()
+
+        state = self._notes_gateway_state
+        if state is not None and state.error_code in {"config_too_large", "config_unreadable"}:
+            return "", "", self._notes_gateway_config_error()
 
         cfg = _read_vault_yaml_safe(self._root) or {}
         mcp = cfg.get("mcp")
@@ -3816,7 +3807,7 @@ class FleetCompatEngine:
                     if isinstance(token, (yaml.AliasToken, yaml.AnchorToken)):
                         raise FileNotFoundError("not found")
                 node = (
-                    yaml.compose(fm_text, Loader=_UniqueSafeLoader)
+                    yaml.compose(fm_text, Loader=UniqueSafeLoader)
                     if fm_text.strip()
                     else None
                 )
@@ -3829,7 +3820,7 @@ class FleetCompatEngine:
                 if not isinstance(node, yaml.MappingNode) or node.flow_style:
                     raise FileNotFoundError("not found")
                 try:
-                    parsed = yaml.load(fm_text, Loader=_UniqueSafeLoader)
+                    parsed = yaml.load(fm_text, Loader=UniqueSafeLoader)
                 except (yaml.YAMLError, RecursionError, ValueError) as exc:
                     raise FileNotFoundError("not found") from exc
                 if not isinstance(parsed, Mapping):
@@ -3949,17 +3940,7 @@ class FleetCompatEngine:
         if target == "qmd":
             gw_state = self._notes_gateway_state
             if gw_state is not None and gw_state.status == "config_error":
-                return {
-                    "ok": False,
-                    "reason_code": "config_error",
-                    "error": "notes gateway configuration is invalid",
-                    health.HEALTH_KEY: health.derive(
-                        result_count=0,
-                        reasons=["source_error:qmd"],
-                        score_kind="none",
-                        failed=True,
-                    ),
-                }
+                return self._notes_gateway_config_error()
             try:
                 qmd_raw = self._run_qmd_notes(query, limit, args)
             except TimeoutError:

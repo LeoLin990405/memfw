@@ -26,17 +26,13 @@ Contract:
 
 from __future__ import annotations
 
-import os
 import re
-import stat
 import threading
 import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Final, Generic, Literal, TypeVar
-
-import yaml
 
 from memfw.ports.privacy import (
     LEGACY_PRIVACY_FALLBACK,
@@ -45,12 +41,12 @@ from memfw.ports.privacy import (
 )
 from memfw.recall.coordinator import MAX_WAIT_SECONDS, InflightRegistry
 from memfw.runtime.recall_adapters import import_factory
+from memfw.runtime.vault_yaml import VaultYamlSnapshot, read_vault_yaml
 
 DEFAULT_NOTES_GATEWAY_TIMEOUT_SECONDS: Final[float] = 5.0
 MAX_NOTES_GATEWAY_TIMEOUT_SECONDS: Final[float] = 300.0
 DEFAULT_NOTES_GATEWAY_MAX_INFLIGHT: Final[int] = 8
 
-_MAX_VAULT_YAML_BYTES: Final[int] = 256 * 1024
 _FACTORY_SPEC_RE: Final = re.compile(
     r"^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)*:[A-Za-z_][A-Za-z0-9_]*$"
 )
@@ -59,40 +55,6 @@ _CANONICAL_CLEARANCE_ORDER: Final = ("public", "shared", "local-private")
 _COMPAT_CLEARANCE_TOKENS: Final = frozenset({"public", "shared", "fleet", "local-private"})
 
 T = TypeVar("T")
-
-
-class _UniqueSafeLoader(yaml.SafeLoader):
-    """YAML safe loader rejecting duplicate mapping keys."""
-
-
-def _construct_unique_mapping(
-    loader: yaml.SafeLoader, node: yaml.nodes.MappingNode, deep: bool = False
-) -> dict[Any, Any]:
-    mapping: dict[Any, Any] = {}
-    for key_node, value_node in node.value:
-        key = loader.construct_object(key_node, deep=deep)
-        if not isinstance(key, (str, int, float, bool)) or isinstance(key, bool):
-            raise yaml.constructor.ConstructorError(
-                "while constructing a mapping",
-                node.start_mark,
-                "unsupported mapping key type",
-                key_node.start_mark,
-            )
-        if key in mapping:
-            raise yaml.constructor.ConstructorError(
-                "while constructing a mapping",
-                node.start_mark,
-                f"duplicate key {key!r}",
-                key_node.start_mark,
-            )
-        mapping[key] = loader.construct_object(value_node, deep=deep)
-    return mapping
-
-
-_UniqueSafeLoader.add_constructor(
-    yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG,
-    _construct_unique_mapping,
-)
 
 
 @dataclass(frozen=True, slots=True)
@@ -110,14 +72,14 @@ class NotesGatewayState:
     close: Callable[[], object] | None = None
 
 
-def _config_error() -> NotesGatewayState:
+def _config_error(code: str = "config_error") -> NotesGatewayState:
     return NotesGatewayState(
         status="config_error",
         gateway=None,
         timeout_seconds=DEFAULT_NOTES_GATEWAY_TIMEOUT_SECONDS,
         clearance=REMOTE_CLEARANCE,
         legacy_privacy=LEGACY_PRIVACY_FALLBACK,
-        error_code="config_error",
+        error_code=code,
     )
 
 
@@ -150,67 +112,22 @@ def _parse_gateway_legacy_privacy(raw: Any) -> str | None:
     return None
 
 
-def _read_vault_yaml_bytes(root: Path) -> bytes | None:
-    """Read ``<root>/vault.yaml`` safely without following symlinks; ``None`` if absent."""
-
-    base = Path(root).expanduser()
-    vault_yaml = base / "vault.yaml"
-    try:
-        if vault_yaml.is_symlink():
-            raise ValueError("symlink vault.yaml")
-        if not vault_yaml.exists():
-            return None
-        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
-        fd = os.open(vault_yaml, flags)
-    except FileNotFoundError:
-        return None
-    try:
-        info = os.fstat(fd)
-        if not stat.S_ISREG(info.st_mode):
-            raise ValueError("non-regular vault.yaml")
-        if info.st_size > _MAX_VAULT_YAML_BYTES:
-            raise ValueError("vault.yaml exceeds size cap")
-        chunks: list[bytes] = []
-        total = 0
-        while True:
-            chunk = os.read(fd, 65536)
-            if not chunk:
-                break
-            total += len(chunk)
-            if total > _MAX_VAULT_YAML_BYTES:
-                raise ValueError("vault.yaml exceeds size cap")
-            chunks.append(chunk)
-        return b"".join(chunks)
-    finally:
-        os.close(fd)
-
-
 def load_notes_gateway_from_vault(
     root: Path,
     *,
     active_clearance: frozenset[str] = REMOTE_CLEARANCE,
+    snapshot: VaultYamlSnapshot | None = None,
 ) -> NotesGatewayState:
-    """Parse ``vault.yaml`` ``mcp.notes_gateway`` and build the gateway (fail-closed)."""
+    """Build the notes gateway from a shared startup snapshot (fail-closed)."""
 
-    try:
-        raw_bytes = _read_vault_yaml_bytes(root)
-    except (OSError, ValueError):
-        return NotesGatewayState(status="unconfigured")
-    if raw_bytes is None:
-        return NotesGatewayState(status="unconfigured")
-    try:
-        parsed = yaml.load(raw_bytes.decode("utf-8"), Loader=_UniqueSafeLoader)
-    except (UnicodeDecodeError, yaml.YAMLError, RecursionError, ValueError):
-        return _config_error()
-
-    if not isinstance(parsed, Mapping):
-        return NotesGatewayState(status="unconfigured")
-    mcp = parsed.get("mcp")
-    if mcp is None:
-        return NotesGatewayState(status="unconfigured")
-    if not isinstance(mcp, Mapping):
-        return NotesGatewayState(status="unconfigured")
-    if "notes_gateway" not in mcp or mcp["notes_gateway"] is None:
+    snapshot = read_vault_yaml(root) if snapshot is None else snapshot
+    if snapshot.error_code:
+        return _config_error(snapshot.error_code)
+    if snapshot.config is not None and "mcp" in snapshot.config:
+        if not isinstance(snapshot.config["mcp"], Mapping):
+            return _config_error("config_unreadable")
+    mcp = snapshot.mcp
+    if "notes_gateway" not in mcp:
         return NotesGatewayState(status="unconfigured")
 
     return _build_notes_gateway_from_mapping(

@@ -10,6 +10,7 @@ from typing import Any
 
 from memfw.ports.privacy import REMOTE_CLEARANCE
 from memfw.runtime import build_runtime, history_refresh_seconds, resolve_settings
+from memfw.runtime.vault_yaml import VaultYamlSnapshot, read_vault_yaml
 
 __all__ = ["GatewayBase"]
 
@@ -36,19 +37,29 @@ class GatewayBase:
         clearance: str | frozenset[str] | None = None,
         fleet_compat: bool | None = None,
         notes_gateway: Any = None,
+        vault_yaml: VaultYamlSnapshot | None = None,
     ) -> None:
         self.root = Path(root).expanduser()
         from memfw.runtime.fleet_compat import (
+            fleet_compat_override,
+            load_compat_app_aliases,
             parse_compat_clearance,
             resolve_compat_startup_app,
-            resolve_fleet_compat,
         )
         from memfw.runtime.notes_gateway_loader import (
             NotesGatewayState,
             load_notes_gateway_from_vault,
         )
 
-        self._fleet_compat = resolve_fleet_compat(fleet_compat, self.root)
+        override = fleet_compat_override(fleet_compat)
+        if vault_yaml is None:
+            vault_yaml = VaultYamlSnapshot() if override is False else read_vault_yaml(self.root)
+        self._fleet_compat = override if override is not None else (
+            vault_yaml.mcp.get("fleet_compat") is True
+        )
+        self._vault_yaml_error_code = vault_yaml.error_code
+        self._fleet_startup_config_error = override is None and bool(vault_yaml.error_code)
+        self._compat_app_aliases = None
         self._notes_gateway = notes_gateway
         self._notes_gateway_state: NotesGatewayState | None = None
         self._notes_gateway_owned = False
@@ -57,22 +68,19 @@ class GatewayBase:
         self._operator_init_rejected = False
         effective_clearance: str | frozenset[str] | None = clearance
         effective_app: str | None = app
+        compat_clearance = REMOTE_CLEARANCE
         if self._fleet_compat:
-            effective_app = resolve_compat_startup_app(app, self.root)
+            self._compat_app_aliases = load_compat_app_aliases(self.root, snapshot=vault_yaml)
+            effective_app = resolve_compat_startup_app(
+                app, self.root, aliases=self._compat_app_aliases,
+            )
             raw_clearance = (
                 clearance if clearance is not None else os.environ.get("MEMFW_MCP_CLEARANCE")
             )
             parsed_compat = parse_compat_clearance(raw_clearance)
-            effective_clearance = REMOTE_CLEARANCE if parsed_compat is None else parsed_compat
-            if notes_gateway is None:
-                gw_state = load_notes_gateway_from_vault(
-                    self.root,
-                    active_clearance=effective_clearance,
-                )
-                self._notes_gateway_state = gw_state
-                if gw_state.status == "ready":
-                    self._notes_gateway = gw_state.gateway
-                    self._notes_gateway_owned = True
+            if parsed_compat is not None:
+                compat_clearance = parsed_compat
+            effective_clearance = compat_clearance
         settings = resolve_settings(
             embedder=embedder,
             tenant=tenant,
@@ -100,11 +108,22 @@ class GatewayBase:
             fts_term_fallback=settings.fts_term_fallback,
         )
         if self._fleet_compat:
-            try:
-                self.runtime.fleet_recall_wiring(self.runtime.open_repository())
-            except (OSError, ValueError):
-                # Report invalid wiring through the recall response. Other tools can start.
-                pass
+            if vault_yaml.config is not None:
+                try:
+                    self.runtime.fleet_recall_wiring(
+                        self.runtime.open_repository(), startup_snapshot=vault_yaml,
+                    )
+                except (OSError, ValueError):
+                    # Invalid or replaced wiring is handled by the recall response.
+                    pass
+            if notes_gateway is None:
+                gw_state = load_notes_gateway_from_vault(
+                    self.root, active_clearance=compat_clearance, snapshot=vault_yaml,
+                )
+                self._notes_gateway_state = gw_state
+                if gw_state.status == "ready":
+                    self._notes_gateway = gw_state.gateway
+                    self._notes_gateway_owned = True
         self.dream_clock: Callable[[], datetime] = lambda: datetime.now(UTC)
         self._last_staged: float | None = None
         self.history_refresh_seconds = history_refresh_seconds()
