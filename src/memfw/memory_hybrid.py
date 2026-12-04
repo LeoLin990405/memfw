@@ -139,7 +139,9 @@ class MemoryHybridRetriever:
         embedding_allow_remote: bool = False,
         legacy_privacy_default: str | None = None,
         vault_yaml: VaultYamlSnapshot | None = None,
+        diagnostic: bool = False,
     ) -> None:
+        self.diagnostic = diagnostic
         self.repository = repository
         self._vault_yaml = vault_yaml
         self.embedder = embedder
@@ -158,6 +160,7 @@ class MemoryHybridRetriever:
             embed_filter=self._embeddable if self.embedding_gated else None,
             allow_remote=embedding_allow_remote,
             catalog_embedder_switch=CATALOG_EMBEDDER_HYBRID_ENV,
+            diagnostic=diagnostic,
         )
         self.manifest_path = Path(
             manifest_path or (repository.root / ".memory-hybrid.manifest.json")
@@ -323,9 +326,14 @@ class MemoryHybridRetriever:
             record_projection(database, **arguments)
         return {**counts, "manifest": manifest.as_dict()}
 
+    @staticmethod
+    def _require_existing_index() -> None:
+        raise IndexCompatibilityError("index_unavailable")
+
     def _ensure_index(self) -> None:
+        prepare = self._require_existing_index if self.diagnostic else self.rebuild
         if not self.notes_index.db_path.exists():
-            self.rebuild()
+            prepare()
             return
         if self.notes_index.catalog_embedder_enabled:
             # Only an explicit rebuild adopts a canonical fingerprint. Semantic
@@ -336,22 +344,22 @@ class MemoryHybridRetriever:
             if self.embedding_gated:
                 # An index from before the gate (or without a manifest) may
                 # hold vectors of private memories: rebuild, which drops them.
-                self.rebuild()
+                prepare()
             return
         try:
             manifest = read_manifest(self.manifest_path)
             verify_manifest(self.notes_index, manifest)
             current_fingerprint = self.notes_index.current_embedder_fingerprint()
             if manifest.embedding_fingerprint != current_fingerprint:
-                self.rebuild()
+                prepare()
             elif manifest.labels.get(EMBEDDING_GATE_LABEL) != self._manifest_labels().get(
                 EMBEDDING_GATE_LABEL
             ):
                 # The gate turned on (drop vectors of private memories) or off
                 # (the opt-in: embed what was withheld).
-                self.rebuild()
+                prepare()
         except IndexCompatibilityError:
-            self.rebuild()
+            prepare()
 
     def notes_index_manifest(self) -> IndexManifest:
         return read_manifest(self.manifest_path)
@@ -427,6 +435,11 @@ class MemoryHybridRetriever:
             raise ValueError("as_of must include a timezone")
         return parsed.astimezone(UTC)
 
+    def _connect_notes_file(self, path: Path) -> sqlite3.Connection:
+        if self.diagnostic:
+            return sqlite3.connect(f"{path.absolute().as_uri()}?mode=ro&immutable=1", uri=True)
+        return sqlite3.connect(path)
+
     def _projection_stamp(self, memory_id: str) -> tuple[str, str]:
         """Version and file hash stored in the notes projection.
 
@@ -438,7 +451,7 @@ class MemoryHybridRetriever:
         if not path.is_file():
             return "", ""
         try:
-            with closing(sqlite3.connect(path)) as connection:
+            with closing(self._connect_notes_file(path)) as connection:
                 row = connection.execute(
                     "SELECT content_hash, frontmatter FROM notes WHERE path = ?",
                     (f"{memory_id}.md",),
@@ -488,7 +501,7 @@ class MemoryHybridRetriever:
                 return self.notes_index.count_admitted_notes(
                     path_admit, change_event_mode=change_event_mode,
                 )
-            with closing(sqlite3.connect(path)) as connection:
+            with closing(self._connect_notes_file(path)) as connection:
                 row = connection.execute("SELECT COUNT(*) FROM notes").fetchone()
             return int(row[0] or 0) if row is not None else 0
         except sqlite3.Error:
@@ -708,7 +721,9 @@ class MemoryHybridRetriever:
 
         if not query.strip():
             raise ValueError("query required")
-        if self._vault_yaml is None:
+        if self.diagnostic:
+            pass
+        elif self._vault_yaml is None:
             self.repository.init()
         elif self.record_access:
             self.repository.ensure_legacy_search_layout()
@@ -783,6 +798,7 @@ class MemoryHybridRetriever:
                         candidates=fetch_limit,
                         final_k=fetch_limit,
                         rrf_k=self.rrf_k,
+                        auto_degrade=not self.diagnostic,
                     ),
                 )
                 notes_result = _search_notes_retriever(
@@ -836,12 +852,14 @@ class MemoryHybridRetriever:
                 mode_used = notes_result.mode_used
                 degraded = notes_result.degraded
                 errors.extend(notes_result.errors)
+                if self.diagnostic and not results and not errors:
+                    degraded = False
             except EmbedderMismatchError:
                 return mismatch_result()
             except Exception as exc:  # noqa: BLE001 - optional index/model boundary
                 errors.append(f"hybrid unavailable: {exc}")
                 results = []
-        if not results:
+        if not results and not self.diagnostic:
             results, fts_errors = self._fts_search(
                 query,
                 limit,
@@ -861,7 +879,9 @@ class MemoryHybridRetriever:
                 if self.notes_index.unembedded_sections():
                     # Private memories were not sent to the off-host embedder.
                     errors.append(SEMANTIC_PARTIAL)
-        if self.entity_enabled:
+        if self.diagnostic and self.embedding_gated:
+            errors.append(SEMANTIC_QUERY_WITHHELD)
+        if self.entity_enabled and not self.diagnostic:
             if not self.entity_index.path.exists():
                 self.entity_index.rebuild(self.repository)
             if cjk_admit is None:

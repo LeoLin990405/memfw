@@ -41,7 +41,7 @@ import os
 import re
 import sqlite3
 from collections.abc import Callable, Mapping, Sequence
-from contextlib import closing
+from contextlib import AbstractContextManager, closing, nullcontext
 from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
@@ -87,6 +87,7 @@ from memfw.projection import (
     join_meta,
     load_lifecycle,
 )
+from memfw.status_overview_sqlite import StatusDatabaseUnavailable, open_status_database
 
 from .labels import OpenQuestionIndex, open_question_labels
 from .policy import (
@@ -498,7 +499,9 @@ class NotesSegmentResolver:
         clearance: frozenset[str] = REMOTE_CLEARANCE,
         legacy_privacy_default: str = LEGACY_PRIVACY_FALLBACK,
         tenant: str = "",
+        diagnostic: bool = False,
     ) -> None:
+        self.diagnostic = diagnostic
         cleared = frozenset(clearance)
         if not cleared <= set(PRIVACY_LEVELS):
             raise ValueError("clearance must list only public, shared, local-private")
@@ -552,17 +555,24 @@ class NotesSegmentResolver:
             parsed = parse_kh_ref(ref)
             if parsed is not None:
                 wanted[ref] = parsed
-        if not wanted or self.db.is_symlink() or not self.db.is_file():
+        if not wanted or (not self.diagnostic and (self.db.is_symlink() or not self.db.is_file())):
             return {}
         out: dict[str, AnyResolution] = {}
+        reader: AbstractContextManager[sqlite3.Connection]
         try:
-            uri = f"{self.db.resolve().as_uri()}?mode=ro"
-            with closing(sqlite3.connect(uri, uri=True, timeout=5)) as connection:
+            if self.diagnostic:
+                reader = open_status_database(self.db)
+            else:
+                uri = f"{self.db.resolve().as_uri()}?mode=ro"
+                reader = closing(sqlite3.connect(uri, uri=True, timeout=5))
+            with reader as connection:
                 for ref, (rel, heading) in wanted.items():
                     found = self._resolve_one(connection, rel, heading)
                     if found is not None:
                         out[ref] = found
         except (OSError, sqlite3.Error):
+            if self.diagnostic:
+                raise
             return {}
         return out
 
@@ -887,7 +897,9 @@ class FtsProvider:
         cjk_short_admission: CjkShortAdmission | None = None,
         admit_cjk_candidates: bool = False,
         vault_yaml: VaultYamlSnapshot | None = None,
+        diagnostic: bool = False,
     ) -> None:
+        self.diagnostic = diagnostic
         self.term_fallback = resolve_fts_term_fallback(explicit=term_fallback)
         self.name = name
         self.root = Path(root).expanduser()
@@ -925,6 +937,7 @@ class FtsProvider:
             cjk_short_admission=self.cjk_short_admission,
             admit_cjk_candidates=self.admit_cjk_candidates,
             vault_yaml=self._vault_yaml,
+            diagnostic=self.diagnostic,
         )
         updated.projection_version = self.projection_version
         return updated
@@ -971,20 +984,26 @@ class FtsProvider:
             {"vault_yaml": self._vault_yaml} if self._vault_yaml is not None else {}
         )
         for each in sources:
-            payload = readonly.search_vault(
-                self.root,
-                query,
-                limit=page,
-                source=each,
-                tenant=tenant,
-                include_history=self.include_history,
-                as_of=as_of.isoformat() if as_of is not None else None,
-                scope=search_scope,
-                cjk_short_clearance=self.cjk_short_clearance,
-                cjk_short_admission=self.cjk_short_admission,
-                include_change_events=include_events,
-                **snapshot_args,
-            )
+            try:
+                payload = readonly.search_vault(
+                    self.root,
+                    query,
+                    limit=page,
+                    source=each,
+                    tenant=tenant,
+                    include_history=self.include_history,
+                    as_of=as_of.isoformat() if as_of is not None else None,
+                    scope=search_scope,
+                    cjk_short_clearance=self.cjk_short_clearance,
+                    cjk_short_admission=self.cjk_short_admission,
+                    include_change_events=include_events,
+                    diagnostic=self.diagnostic,
+                    **snapshot_args,
+                )
+            except (OSError, sqlite3.Error, ValueError, StatusDatabaseUnavailable):
+                if self.diagnostic:
+                    raise ProviderUnavailable("index_unavailable") from None
+                raise
             payloads.append(payload)
             merged.extend(
                 item
@@ -1031,7 +1050,9 @@ class HybridProvider:
         cjk_short_admission: CjkShortAdmission | None = None,
         legacy_privacy_default: str | None = None,
         vault_yaml: VaultYamlSnapshot | None = None,
+        diagnostic: bool = False,
     ) -> None:
+        self.diagnostic = diagnostic
         if mode not in {"hybrid", "vector"}:
             raise ValueError("mode must be hybrid or vector")
         self.name = name
@@ -1076,6 +1097,7 @@ class HybridProvider:
             vault_yaml=self._vault_yaml,
             change_event_mode=validated,
             cjk_short_admission=self.cjk_short_admission,
+            diagnostic=self.diagnostic,
         )
         updated.projection_version = self.projection_version
         return updated
@@ -1085,6 +1107,14 @@ class HybridProvider:
             return Availability.missing("no_vault")
         if self.embedder is None:
             return Availability.missing("no_embedder")
+        if self.diagnostic:
+            if not (self.root / ".memory-hybrid.sqlite").is_file():
+                return Availability.missing("no_index")
+            if (
+                os.environ.get("MEMFW_CATALOG_ADMIT_HYBRID") == "1"
+                and os.environ.get("MEMFW_CATALOG_DB")
+            ):
+                return Availability.missing("catalog_admission_unavailable")
         if importlib.util.find_spec("sqlite_vec") is None:
             return Availability.missing("sqlite_vec_missing")
         return Availability.ok()
@@ -1119,21 +1149,33 @@ class HybridProvider:
             autowarm=False,
             embedding_allow_remote=self.embedding_allow_remote,
             legacy_privacy_default=self.legacy_privacy_default,
+            diagnostic=self.diagnostic,
         )
         candidate_admit = cjk_id_admission(query, self.cjk_short_admission)
         admission_args = {"cjk_admit": candidate_admit} if candidate_admit is not None else {}
-        result = retriever.search(
-            query,
-            limit=_page(limit),
-            mode=self.mode,
-            source=self.source,
-            include_history=self.include_history,
-            as_of=as_of,
-            tenant=tenant,
-            include_change_events=(self.change_event_mode == "include"),
-            only_change_events=(self.change_event_mode == "only"),
-            **admission_args,
-        )
+        reader: AbstractContextManager[sqlite3.Connection | None] = nullcontext()
+        if self.diagnostic:
+            reader = open_status_database(retriever.notes_index.db_path)
+        try:
+            with reader:
+                result = retriever.search(
+                    query,
+                    limit=_page(limit),
+                    mode=self.mode,
+                    source=self.source,
+                    include_history=self.include_history,
+                    as_of=as_of,
+                    tenant=tenant,
+                    include_change_events=(self.change_event_mode == "include"),
+                    only_change_events=(self.change_event_mode == "only"),
+                    **admission_args,
+                )
+        except (OSError, sqlite3.Error, ValueError, StatusDatabaseUnavailable):
+            if self.diagnostic:
+                raise ProviderUnavailable("index_unavailable") from None
+            raise
+        if self.diagnostic and self.entity_enabled:
+            result["degraded"] = True
         if "embedder_mismatch" in result.get("errors", []):
             raise ProviderUnavailable("embedder_mismatch")
         if result.get("mode") != self.mode:

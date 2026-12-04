@@ -1467,6 +1467,8 @@ def memory_search(
                 _corroborate(
                     repository, two_stage_payload["events"], app=app, vault_yaml=vault_yaml,
                 )
+        if runtime.diagnostic_recall:
+            return two_stage_payload
         return _knowledge_features(runtime, repository, two_stage_payload, query, vault_yaml)
 
     vault_yaml.checked_config()
@@ -1663,7 +1665,8 @@ def _search_two_stage(
         datetime.fromisoformat(readonly.normalise_as_of(as_of)) if as_of is not None else None
     )
     # Before the coordinator starts its deadline: a rebuild may take a while.
-    runtime.ensure_index(repository)
+    if not runtime.diagnostic_recall:
+        runtime.ensure_index(repository)
     recall_kwargs: dict[str, Any] = {}
     if _supports_kwarg(runtime.recall, "change_event_mode"):
         recall_kwargs["change_event_mode"] = change_event_mode

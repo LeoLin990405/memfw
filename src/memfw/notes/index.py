@@ -35,7 +35,7 @@ from typing import Any, Final, Protocol, TypedDict
 import yaml
 
 from ..index.fts_terms import MAX_TERMS, query_terms, short_terms_clause, split_short_terms
-from ..note_keywords import plan_note_query, record_note_keywords
+from ..note_keywords import NoteQueryPlan, plan_note_query, record_note_keywords
 from ..ports.fts import run_fts_match
 from ..ports.searchable import is_change_event
 from . import http as notes_http
@@ -741,7 +741,9 @@ class NotesIndex:
         allow_remote: bool | None = None,
         legacy_privacy_default: str = "local-private",
         catalog_embedder_switch: str = CATALOG_EMBEDDER_NOTES_ENV,
+        diagnostic: bool = False,
     ) -> None:
+        self.diagnostic = diagnostic
         self.db_path = Path(db_path)
         self.embedder = embedder
         self.catalog_embedder_switch = catalog_embedder_switch
@@ -814,7 +816,12 @@ class NotesIndex:
             self._set_tokenizer(stored)
 
     def _connect(self) -> sqlite3.Connection:
-        connection = sqlite3.connect(self.db_path)
+        if self.diagnostic:
+            uri = f"{self.db_path.absolute().as_uri()}?mode=ro&immutable=1"
+            connection = sqlite3.connect(uri, uri=True)
+            connection.execute("PRAGMA temp_store=MEMORY")
+        else:
+            connection = sqlite3.connect(self.db_path)
         connection.row_factory = sqlite3.Row
         connection.execute("PRAGMA foreign_keys=ON")
         connection.create_function("memfw_has_tags", 3, _has_tags, deterministic=True)
@@ -1144,26 +1151,31 @@ class NotesIndex:
         if not self.db_path.exists():
             return {"exists": False, "notes": 0, "sections": 0, "vectors": 0}
         with self._connect() as connection:
-            self._load_vec(connection)
-            self._use_stored_tokenizer(connection)
-            notes = connection.execute("SELECT COUNT(*) FROM notes").fetchone()[0]
-            sections = connection.execute("SELECT COUNT(*) FROM sections").fetchone()[0]
-            vectors = 0
-            if self.vec_enabled:
-                try:
-                    vectors = connection.execute("SELECT COUNT(*) FROM vec_sections").fetchone()[0]
-                except sqlite3.OperationalError:
-                    vectors = 0
-            else:
-                try:
-                    vectors = connection.execute("SELECT COUNT(*) FROM section_vectors").fetchone()[
-                        0
-                    ]
-                except sqlite3.OperationalError:
-                    vectors = 0
-            meta = {
-                row["key"]: row["value"] for row in connection.execute("SELECT key,value FROM meta")
-            }
+            return self.read_status(connection)
+
+    def read_status(
+        self, connection: sqlite3.Connection, *, overview: bool = False
+    ) -> dict[str, Any]:
+        """Read status from a caller-managed connection using sqlite3.Row."""
+        self._load_vec(connection)
+        self._use_stored_tokenizer(connection)
+        notes = connection.execute("SELECT COUNT(*) FROM notes").fetchone()[0]
+        sections = connection.execute("SELECT COUNT(*) FROM sections").fetchone()[0]
+        vector_table = "vec_sections" if self.vec_enabled else "section_vectors"
+        if overview and self.vec_enabled and not self._has_table(connection, vector_table):
+            # A portable index can be reopened where sqlite-vec is installed.
+            vector_table = "section_vectors"
+        vectors = 0
+        if not overview or self._has_table(connection, vector_table):
+            try:
+                vectors = connection.execute(f"SELECT COUNT(*) FROM {vector_table}").fetchone()[0]
+            except sqlite3.OperationalError:
+                if overview:
+                    raise
+        meta_query = "SELECT key,value FROM meta"
+        if overview:
+            meta_query += " WHERE key = 'dimension'"
+        meta = {row["key"]: row["value"] for row in connection.execute(meta_query)}
         return {
             "exists": True,
             "notes": notes,
@@ -1468,7 +1480,8 @@ class NotesIndex:
         if len(stripped) >= 2 and stripped[0] == '"' and stripped[-1] == '"':
             phrase = stripped[1:-1].strip()
             return [phrase] if len(phrase) >= 2 else []
-        base = query_terms(stripped, self.fts_tokenizer)
+        tokenizer = "trigram" if self.diagnostic and stripped.isascii() else self.fts_tokenizer
+        base = query_terms(stripped, tokenizer)
         tokens: list[str] = []
         for term in base:
             tokens.append(term)
@@ -1595,8 +1608,12 @@ class NotesIndex:
         try:
             vector = _embed(self.embedder, [query], role="query")[0]
         except Exception:  # noqa: BLE001 - degrade to FTS
+            if self.diagnostic:
+                raise
             return []
         if len(vector) != self._dimension():
+            if self.diagnostic:
+                raise ValueError("invalid query vector")
             return []
         stored = (
             connection.execute("SELECT value FROM meta WHERE key='embedding_identity'").fetchone()
@@ -1604,6 +1621,8 @@ class NotesIndex:
             else None
         )
         if stored is not None and str(stored[0]) != self._embedder_identity():
+            if self.diagnostic:
+                raise EmbedderMismatchError()
             return []  # vectors from another embedder; reindex rebuilds them
         allowed: set[int] | None = None
         suffix, filter_parameters = _where(filters)
@@ -1636,8 +1655,12 @@ class NotesIndex:
                     ).fetchall()
                 return [(int(row["section_id"]), float(row["distance"])) for row in rows]
             except sqlite3.OperationalError:
+                if self.diagnostic:
+                    raise
                 return []
         if not self._has_table(connection, "section_vectors"):
+            if self.diagnostic:
+                raise ValueError("vector projection unavailable")
             return []
         rows = connection.execute("SELECT section_id,dim,data FROM section_vectors").fetchall()
         scored: list[tuple[int, float]] = []
@@ -1709,7 +1732,12 @@ class NotesIndex:
                 )
                 filters[0].append("n.id IN (SELECT id FROM memfw_admitted_notes)")
             lexical_mode = mode in {"fts", "hybrid"}
-            plan = plan_note_query(query) if lexical_mode else None
+            plan = None
+            if lexical_mode:
+                plan = (
+                    NoteQueryPlan("off", query, "", "")
+                    if self.diagnostic else plan_note_query(query)
+                )
             lexical_options = {"scoped_corpus": True} if path_admit is not None else {}
             lexical = (
                 self._fts_search(connection, plan.search_text, candidate_limit, filters,

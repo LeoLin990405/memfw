@@ -28,6 +28,7 @@ import stat
 import sys
 import unicodedata
 from collections.abc import Callable, Hashable, Iterable, Mapping, Sequence
+from contextlib import AbstractContextManager, closing
 from datetime import UTC, datetime
 from functools import lru_cache
 from pathlib import Path
@@ -716,12 +717,14 @@ def _catalog_admission_enabled() -> bool:
     return os.environ.get("MEMFW_CATALOG_ADMIT_FTS") == "1"
 
 
-def _load_catalog_tombstones() -> dict[str, Any]:
+def _load_catalog_tombstones(*, diagnostic: bool = False) -> dict[str, Any]:
     database = os.environ.get("MEMFW_CATALOG_DB")
     if not database:
         return {}
     from ..core.catalog_admit import active_tombstones
 
+    if diagnostic:
+        return active_tombstones(database, diagnostic=True)
     return active_tombstones(database)
 
 
@@ -1680,6 +1683,7 @@ def search_vault(
     cjk_short_include_history: bool | None = None,
     include_change_events: bool = False,
     vault_yaml: VaultYamlSnapshot | Mapping[str, Any] | None = None,
+    diagnostic: bool = False,
 ) -> dict[str, Any]:
     """FTS search over the vault index; Markdown decides tenant and privacy.
 
@@ -1754,7 +1758,7 @@ def search_vault(
     tombstones: dict[str, Any] = {}
     if catalog_enabled:
         try:
-            tombstones = _load_catalog_tombstones()
+            tombstones = _load_catalog_tombstones(diagnostic=diagnostic)
         except (ImportError, OSError, sqlite3.Error, TypeError, ValueError, UnicodeError):
             return {
                 "contract": CONTRACT,
@@ -1804,8 +1808,16 @@ def search_vault(
             return None
         return payload
 
-    connection = _connect_index(base)
-    try:
+    index_connection: AbstractContextManager[sqlite3.Connection]
+    if diagnostic:
+        from memfw.status_overview_sqlite import open_status_database
+
+        index_connection = open_status_database(base / "index.sqlite3")
+    else:
+        index_connection = closing(_connect_index(base))
+    with index_connection as connection:
+        if diagnostic:
+            connection.row_factory = sqlite3.Row
         if not _index_is_current(connection):
             # Never an empty page that looks like "no match": the caller must
             # rebuild the disposable index (``memfw index rebuild``).
@@ -1825,7 +1837,9 @@ def search_vault(
         tokenizer = _index_tokenizer(connection)
         resolved_terms: list[str] | None = None
         term_note = None
-        if len(needle) > 2:
+        if diagnostic and needle.isascii():
+            resolved_terms = _fts_terms(needle)
+        elif len(needle) > 2:
             resolved_terms, term_note = _resolve_query_terms(needle, tokenizer)
         elif has_cjk(needle):
             # This branch matches the literal needle. Keep the segmenter
@@ -1969,8 +1983,6 @@ def search_vault(
                 and len(matched_events) >= pool
             ):
                 break
-    finally:
-        connection.close()
 
     related_cache: dict[str, bool] = {}
     events_list: list[dict[str, Any]] = []

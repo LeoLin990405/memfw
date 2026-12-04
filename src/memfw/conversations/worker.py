@@ -41,6 +41,7 @@ import fcntl
 import hashlib
 import json
 import os
+import re
 import sqlite3
 import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
@@ -104,6 +105,13 @@ KIND_ORDER = {"chunk_summary": 0, "session_summary": 1, "memory_claims": 2, "epi
 #: Backend codes that stop the run and leave the job queued (``max_tokens`` is the
 #: worker's own budget): the backend's budget is spent, or it became unusable.
 BACKEND_STOPS = ("backend_budget", "backend_unavailable", "backend_deadline")
+_HEALTH_CODES = frozenset(
+    (*BACKEND_STOPS, "backend_not_in_use", "backend_refused", "worker_starved")
+)
+_STATUS_REASON_CODES = _HEALTH_CODES | OUTPUT_ISSUE_CODES
+_JOB_STATUSES = frozenset({"pending", "running", "done", "failed", "skipped", "superseded"})
+_EPISODE_STATUSES = frozenset({"pending", "claimed", "done", "superseded"})
+_RUN_STATUSES = frozenset({"running", "ok", "degraded", "refused", "locked"})
 DEFAULT_LOOKBACK_DAYS = 30.0
 """Under a new prompt version, unchanged sessions older than this are not re-planned
 (a backfill needs ``conversations.backfill_days`` or ``--backfill-days``)."""
@@ -227,6 +235,38 @@ def _parse_ts(value: str) -> datetime | None:
     return parsed if parsed.tzinfo else parsed.replace(tzinfo=UTC)
 
 
+def _overview_label(value: object, known: Mapping[str, Any] | frozenset[str]) -> str:
+    return value if isinstance(value, str) and value in known else "other"
+
+
+def _status_run_report(raw: str, *, strict: bool) -> dict[str, Any]:
+    try:
+        payload = json.loads(raw or "{}")
+    except ValueError:
+        if strict:
+            raise
+        payload = {}
+    if isinstance(payload, dict):
+        return payload
+    if strict:
+        raise ValueError("run report must be an object")
+    return {}
+
+
+def _overview_last_run(row: sqlite3.Row | None) -> dict[str, Any] | None:
+    if row is None:
+        return None
+    safe: dict[str, Any] = {"status": _overview_label(row["status"], _RUN_STATUSES)}
+    run_id = row["run_id"]
+    if isinstance(run_id, str) and re.fullmatch(r"run-[0-9a-f]{12}", run_id):
+        safe["run_id"] = run_id
+    for key in ("started_at", "finished_at"):
+        value = row[key]
+        stamp = _parse_ts(value) if isinstance(value, str) else None
+        safe[key] = stamp.astimezone(UTC).isoformat() if stamp else None
+    return safe
+
+
 class WorkState:
     """The worker's local SQLite state: jobs, summaries, episodes, runs."""
 
@@ -243,7 +283,18 @@ class WorkState:
             yield connection
 
     @contextmanager
-    def open_readonly(self) -> Iterator[sqlite3.Connection | None]:
+    def open_readonly(self, *, overview: bool = False) -> Iterator[sqlite3.Connection | None]:
+        if overview:
+            from ..status_overview_sqlite import open_status_database
+
+            try:
+                self.path.lstat()
+            except FileNotFoundError:
+                yield None
+                return
+            with open_status_database(self.path) as connection:
+                yield connection
+            return
         if not self.path.is_file() or self.path.is_symlink():
             yield None
             return
@@ -419,7 +470,15 @@ class WorkState:
                 return []  # an old or damaged state file matches nothing
         return [dict(row) for row in rows]
 
-    def status(self, *, now: datetime | None = None, runs: int = 20) -> dict[str, Any]:
+    def status(
+        self,
+        *,
+        now: datetime | None = None,
+        runs: int = 20,
+        overview: bool = False,
+        expected_backend: str | None = None,
+        backend_spec: str = "extractive",
+    ) -> dict[str, Any]:
         """Job counts plus recent run codes. No summary text.
 
         ``summaries_24h`` counts rows written in the 24 hours before ``now``,
@@ -427,6 +486,7 @@ class WorkState:
         how many were degraded or refused, and which reason codes they stored.
         ``bad_output_share`` is output-issue codes divided by those codes plus
         chunk and session summaries stored in that same window of runs.
+        ``overview`` opts into a stable read and fixed public labels.
         """
 
         moment = now or datetime.now(UTC)
@@ -437,22 +497,34 @@ class WorkState:
             "recent_runs": {"n": limit, "degraded_or_refused": 0, "reasons": {}},
             "bad_output_share": 0.0,
         }
-        with self.open_readonly() as connection:
+        if overview:
+            activity["issue_rates"] = {
+                code: {"count": 0, "share": 0.0} for code in sorted(OUTPUT_ISSUE_CODES)
+            }
+        failed_jobs: dict[str, dict[str, int]] = {}
+        backend_not_in_use = False
+        with self.open_readonly(overview=overview) as connection:
             if connection is None:
                 return {"state": "absent", **activity}
             try:
-                jobs = {
-                    f"{row['kind']}:{row['status']}": int(row["n"])
-                    for row in connection.execute(
-                        "SELECT kind, status, COUNT(*) AS n FROM jobs GROUP BY kind, status"
-                    )
-                }
-                episodes = {
-                    str(row["status"]): int(row["n"])
-                    for row in connection.execute(
-                        "SELECT status, COUNT(*) AS n FROM episodes GROUP BY status"
-                    )
-                }
+                jobs: dict[str, int] = {}
+                for row in connection.execute(
+                    "SELECT kind, status, COUNT(*) AS n FROM jobs GROUP BY kind, status"
+                ):
+                    kind, status = row["kind"], row["status"]
+                    if overview:
+                        kind = _overview_label(kind, KIND_ORDER)
+                        status = _overview_label(status, _JOB_STATUSES)
+                    label = f"{kind}:{status}"
+                    jobs[label] = (jobs.get(label, 0) if overview else 0) + int(row["n"])
+                episodes: dict[str, int] = {}
+                for row in connection.execute(
+                    "SELECT status, COUNT(*) AS n FROM episodes GROUP BY status"
+                ):
+                    label = str(row["status"])
+                    if overview:
+                        label = _overview_label(label, _EPISODE_STATUSES)
+                    episodes[label] = (episodes.get(label, 0) if overview else 0) + int(row["n"])
                 last = connection.execute(
                     "SELECT run_id, started_at, finished_at, status FROM runs"
                     " ORDER BY started_at DESC LIMIT 1"
@@ -470,7 +542,26 @@ class WorkState:
                     "SELECT report FROM runs ORDER BY started_at DESC LIMIT ?",
                     (STARVATION_RUNS,),
                 ).fetchall()
+                if overview:
+                    for row in connection.execute(
+                        "SELECT kind, error, COUNT(*) AS n FROM jobs"
+                        " WHERE status = 'failed' GROUP BY kind, error"
+                    ):
+                        kind = _overview_label(row["kind"], KIND_ORDER)
+                        code = _overview_label(row["error"], _STATUS_REASON_CODES)
+                        counts = failed_jobs.setdefault(kind, {})
+                        counts[code] = counts.get(code, 0) + int(row["n"])
+                    if expected_backend is not None:
+                        backend_not_in_use = not _overview_backend_active(
+                            connection,
+                            expected_backend,
+                            backend_spec,
+                            recent,
+                            cutoff,
+                        )
             except sqlite3.Error:
+                if overview:
+                    raise
                 return {
                     "state": "present",
                     "jobs": {},
@@ -482,44 +573,60 @@ class WorkState:
             str(row["prompt_version"]): int(row["n"])
             for row in written
             if row["prompt_version"]
+            and (not overview or row["prompt_version"] in (PROMPT_VERSION, TAG_PROMPT_VERSION))
         }
         degraded = 0
         reasons: dict[str, int] = {}
+        issues = dict.fromkeys(sorted(OUTPUT_ISSUE_CODES), 0)
         bad = 0
         good = 0
         for row in recent:
-            try:
-                payload = json.loads(row["report"] or "{}")
-            except ValueError:
-                payload = {}
-            if not isinstance(payload, dict):
-                payload = {}
+            payload = _status_run_report(row["report"], strict=overview)
             raw_errors = payload.get("errors")
             errors: dict[Any, Any] = raw_errors if isinstance(raw_errors, dict) else {}
             stopped = str(payload.get("stopped") or "")
-            if row["status"] == "degraded" or stopped in {"backend_refused", "backend_unavailable"}:
+            if (
+                row["status"] == "degraded"
+                or (overview and row["status"] == "refused")
+                or stopped in {"backend_refused", "backend_unavailable"}
+            ):
                 degraded += 1
             for key, count in errors.items():
                 if (
                     not isinstance(key, str)
                     or not isinstance(count, int)
                     or isinstance(count, bool)
+                    or (overview and count <= 0)
                 ):
                     continue
-                code = key[:64]
-                if code in OUTPUT_ISSUE_CODES or code.startswith("unavailable:") or code.startswith(
-                    "backend_"
-                ):
+                code = key if overview else key[:64]
+                if overview:
+                    label = _overview_label(code, _STATUS_REASON_CODES)
+                    reasons[label] = reasons.get(label, 0) + count
+                elif code in OUTPUT_ISSUE_CODES or code.startswith(("unavailable:", "backend_")):
                     reasons[code] = reasons.get(code, 0) + count
                 if code in OUTPUT_ISSUE_CODES:
                     bad += count
-            if stopped in {"backend_refused", "backend_unavailable"} and stopped not in reasons:
+                    if overview:
+                        issues[code] += count
+            if overview and stopped and stopped not in errors:
+                label = _overview_label(stopped, _HEALTH_CODES)
+                reasons[label] = reasons.get(label, 0) + 1
+            elif (
+                not overview
+                and stopped in {"backend_refused", "backend_unavailable"}
+                and stopped not in reasons
+            ):
                 reasons[stopped] = reasons.get(stopped, 0) + 1
             raw_jobs = payload.get("jobs")
             job_counts: dict[Any, Any] = raw_jobs if isinstance(raw_jobs, dict) else {}
             for name in ("chunk_summary:done", "session_summary:done"):
                 value = job_counts.get(name, 0)
-                if isinstance(value, int) and not isinstance(value, bool):
+                if (
+                    isinstance(value, int)
+                    and not isinstance(value, bool)
+                    and (not overview or value >= 0)
+                ):
                     good += value
         backlog = any(
             name.endswith(":pending") or name.endswith(":running")
@@ -528,16 +635,14 @@ class WorkState:
         )
         starved = backlog and len(starvation_recent) >= STARVATION_RUNS
         for row in starvation_recent:
-            try:
-                payload = json.loads(row["report"] or "{}")
-            except ValueError:
-                payload = {}
-            raw_jobs = payload.get("jobs") if isinstance(payload, dict) else None
+            payload = _status_run_report(row["report"], strict=overview)
+            raw_jobs = payload.get("jobs")
             job_counts = raw_jobs if isinstance(raw_jobs, dict) else {}
             completed = sum(
                 value
                 for name, value in job_counts.items()
                 if name.endswith(":done")
+                and (not overview or name.removesuffix(":done") in KIND_ORDER)
                 and isinstance(value, int)
                 and not isinstance(value, bool)
                 and value > 0
@@ -547,17 +652,56 @@ class WorkState:
                 break
         if starved:
             reasons["worker_starved"] = reasons.get("worker_starved", 0) + 1
-        share = round(bad / (bad + good), 4) if bad + good else 0.0
+        outcomes = bad + good
+        share = round(bad / outcomes, 4) if outcomes else 0.0
+        detail: dict[str, Any] = {}
+        if overview:
+            detail = {
+                "backend_not_in_use": backend_not_in_use,
+                "failed_jobs": failed_jobs,
+                "issue_rates": {
+                    code: {"count": count, "share": round(count / outcomes, 4) if outcomes else 0.0}
+                    for code, count in issues.items()
+                },
+            }
         return {
             "state": "present",
             "jobs": jobs,
             "episodes": episodes,
-            "last_run": dict(last) if last else None,
+            "last_run": _overview_last_run(last) if overview else (dict(last) if last else None),
             "summaries_24h": summaries_24h,
             "recent_runs": {"n": limit, "degraded_or_refused": degraded, "reasons": reasons},
             "bad_output_share": share,
             **({"worker_starved": True} if starved else {}),
+            **detail,
         }
+
+
+def _overview_backend_active(
+    connection: sqlite3.Connection,
+    expected: str,
+    spec: str,
+    recent: Sequence[sqlite3.Row],
+    cutoff: str,
+) -> bool:
+    """Match stored worker activity without constructing a configured backend."""
+    if spec == "extractive":
+        if expected != spec:
+            return False
+        model = spec
+    else:
+        if not recent or recent[0]["status"] != "ok":
+            return False
+        recorded = _status_run_report(recent[0]["report"], strict=True).get("backend")
+        # A stored backend name cannot establish which factory spec produced it.
+        if recorded != expected:
+            return False
+        model = expected
+    row = connection.execute(
+        "SELECT 1 FROM summaries WHERE model = ? AND created_at >= ? LIMIT 1",
+        (model, cutoff),
+    ).fetchone()
+    return row is not None
 
 
 class EpisodeQueue:

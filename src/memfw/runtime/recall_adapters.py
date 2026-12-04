@@ -36,6 +36,7 @@ from __future__ import annotations
 
 import importlib
 import math
+import os
 import re
 from collections.abc import Callable, Mapping, Sequence
 from copy import deepcopy
@@ -45,6 +46,7 @@ from typing import Any, Final
 
 from memfw.note_keywords import NoteKeywordProvider
 from memfw.ports.protocols import RecallProvider
+from memfw.ports.types import Availability, ProviderUnavailable
 from memfw.ports.vault_yaml_io import AdapterVaultConfig
 
 #: The keys the runtime fills in; ``options`` may not set them.
@@ -203,6 +205,7 @@ def load_adapters(
     embedder: Any,
     taken: Sequence[str] = (),
     vault_config: AdapterVaultConfig | None = None,
+    diagnostic: bool = False,
 ) -> tuple[LoadedAdapter, ...]:
     """Import and build each entry's provider; ``taken`` are names already in use."""
 
@@ -236,10 +239,87 @@ def load_adapters(
         if not isinstance(name, str) or name in names:
             raise RecallAdapterError("duplicate_name")
         names.add(name)
-        if name == "qmd-notes":
+        if name == "qmd-notes" and not diagnostic:
             provider = NoteKeywordProvider(provider)
         loaded.append(LoadedAdapter(provider, entry.weight, entry.timeout_seconds))
     return tuple(loaded)
+
+
+# These factories have query paths that only read existing local material or
+# send the probe query to their retrieval endpoint. Catalog-enabled adapter
+# variants may open SQLite without the diagnostic WAL guard.
+_DIAGNOSTIC_ADAPTERS = {
+    "memfw_adapter_pageindex:factory": "pageindex",
+    "memfw_adapter_qdrant:factory": "qdrant",
+    "memfw_adapter_qmd:memory_factory": "qmd",
+    "memfw_adapter_qmd:notes_factory": "qmd-notes",
+}
+_ADAPTER_CATEGORIES = {**_DIAGNOSTIC_ADAPTERS, "memfw_adapter_bm25s:factory": "bm25s"}
+
+
+@dataclass(slots=True)
+class _UnavailableAdapter:
+    name: str
+
+    def available(self) -> Availability:
+        return Availability.missing("diagnostic_source_unavailable")
+
+    def search(self, *_args: Any, **_kwargs: Any) -> Any:
+        raise ProviderUnavailable("diagnostic_source_unavailable")
+
+
+def load_diagnostic_adapters(
+    entries: Sequence[AdapterEntry],
+    *,
+    root: Path,
+    embedder: Any,
+    taken: Sequence[str],
+    vault_config: AdapterVaultConfig | None = None,
+) -> tuple[LoadedAdapter, ...]:
+    """Isolate unavailable entries and avoid importing factories with write paths."""
+
+    names = set(taken)
+    result: list[LoadedAdapter] = []
+    blocked = set()
+    if os.environ.get("MEMFW_CATALOG_DB"):
+        if os.environ.get("MEMFW_CATALOG_ADMIT_QMD") == "1":
+            blocked.add("memfw_adapter_qmd:memory_factory")
+        if any(os.environ.get(key) == "1" for key in (
+            "MEMFW_CATALOG_ADMIT_QDRANT", "MEMFW_CATALOG_EMBEDDER_QDRANT",
+        )):
+            blocked.add("memfw_adapter_qdrant:factory")
+    for number, entry in enumerate(entries, start=1):
+        lexical_pageindex = (
+            entry.factory != "memfw_adapter_pageindex:factory"
+            or entry.options.get("mode") == "titles"
+        )
+        loaded = None
+        if (
+            entry.factory in _DIAGNOSTIC_ADAPTERS and entry.factory not in blocked
+            and lexical_pageindex
+        ):
+            try:
+                (loaded,) = load_adapters(
+                    [entry],
+                    root=root,
+                    embedder=embedder,
+                    taken=tuple(names),
+                    vault_config=vault_config,
+                    diagnostic=True,
+                )
+            except RecallAdapterError:
+                pass
+        if loaded is None:
+            base = _ADAPTER_CATEGORIES.get(entry.factory, "other")
+            name = base if base not in names else f"{base}-status-{number}"
+            if name in names:
+                name = next(
+                    f"status-adapter-{n}" for n in range(100) if f"status-adapter-{n}" not in names
+                )
+            loaded = LoadedAdapter(_UnavailableAdapter(name), entry.weight, entry.timeout_seconds)
+        names.add(loaded.provider.name)
+        result.append(loaded)
+    return tuple(result)
 
 
 __all__ = [

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import sqlite3
 from collections.abc import Mapping
+from contextlib import AbstractContextManager, closing
 from datetime import datetime
 from importlib import import_module
 from pathlib import Path
@@ -152,7 +153,9 @@ def object_record_from_metadata(
     )
 
 
-def active_tombstones(database: str | Path) -> dict[str, Tombstone]:
+def active_tombstones(
+    database: str | Path, *, diagnostic: bool = False,
+) -> dict[str, Tombstone]:
     """Read the catalog's active tombstones without opening a writable database.
 
     The catalog stores only active markers in ``tombstones``. Multiple historical
@@ -160,13 +163,18 @@ def active_tombstones(database: str | Path) -> dict[str, Tombstone]:
     error is propagated so the caller can fail closed.
     """
 
-    uri = Path(database).expanduser().resolve().as_uri() + "?mode=ro"
-    connection = sqlite3.connect(uri, uri=True, timeout=5)
-    try:
+    path = Path(database).expanduser()
+    reader: AbstractContextManager[sqlite3.Connection]
+    if diagnostic:
+        from memfw.status_overview_sqlite import open_status_database
+
+        reader = open_status_database(path)
+    else:
+        uri = path.resolve().as_uri() + "?mode=ro"
+        reader = closing(sqlite3.connect(uri, uri=True, timeout=5))
+    with reader as connection:
         connection.execute("PRAGMA query_only=ON")
         rows = connection.execute("SELECT ref, reason, time FROM tombstones").fetchall()
-    finally:
-        connection.close()
     latest: dict[str, Tombstone] = {}
     for ref, reason, stamp in rows:
         marker = Tombstone(ref=ref, reason=reason, time=stamp)

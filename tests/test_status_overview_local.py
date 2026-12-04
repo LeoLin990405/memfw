@@ -1,0 +1,286 @@
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import sqlite3
+import time
+from collections.abc import Callable
+from contextlib import closing
+from pathlib import Path
+
+import pytest
+from memfw_catalog.store import create_schema
+
+from memfw.core.models import Tier
+from memfw.core.repository import Repository
+from memfw.notes.index import NotesIndex
+
+
+@pytest.fixture
+def vault(tmp_path: Path) -> Repository:
+    repository = Repository(tmp_path / "vault")
+    repository.init()
+    return repository
+
+
+def _snapshot(root: Path) -> dict[str, tuple[bytes, int]]:
+    return {
+        path.relative_to(root).as_posix(): (path.read_bytes(), path.stat().st_mtime_ns)
+        for path in root.rglob("*")
+        if path.is_file()
+    }
+
+
+def test_empty_local_sections(vault: Repository) -> None:
+    from memfw.status_overview_local import (
+        collect_candidates,
+        collect_catalog,
+        collect_memories,
+        collect_notes,
+        collect_tiers,
+    )
+
+    before = _snapshot(vault.root)
+    assert collect_memories(vault.root)["log"] == {"event_count": 0, "head": "0" * 64}
+    assert collect_tiers(vault.root)["hot_count"] == 0
+    assert collect_candidates(vault.root)["pending_total"] == 0
+    assert collect_notes(vault.root) == {"state": "absent", "reasons": []}
+    assert collect_catalog(vault.root) == {"state": "absent", "reasons": []}
+    assert _snapshot(vault.root) == before
+
+
+def test_vault_metrics_and_candidate_age_are_read_only(vault: Repository) -> None:
+    from memfw.status_overview_local import collect_candidates, collect_memories, collect_tiers
+
+    vault.add("Example", "Synthetic body canary", tier=Tier.HOT)
+    candidate = vault.root / "_candidates" / "synthetic-name.canary.invalid" / "preview.md"
+    candidate.parent.mkdir(parents=True)
+    candidate.write_text("Synthetic candidate canary", encoding="utf-8")
+    saved_at = time.time() - 4.5 * 86400
+    os.utime(candidate, (saved_at, saved_at))
+    before = _snapshot(vault.root)
+    memories = collect_memories(vault.root)
+    tiers = collect_tiers(vault.root)
+    candidates = collect_candidates(vault.root)
+    assert memories["state"] == "ok"
+    assert memories["memory_documents"] == 1
+    assert memories["tiers"] == {"hot": 1, "cold": 0}
+    assert memories["log"] == {"event_count": 1, "head": vault.events()[-1].event_hash}
+    assert tiers["state"] == "ok"
+    assert tiers["hot_count"] == 1
+    assert tiers["hot_body_bytes"] == len(vault.list()[0].body.encode("utf-8"))
+    assert tiers["physical_disk_bytes"] > tiers["hot_body_bytes"]
+    assert candidates == {
+        "state": "ok",
+        "reasons": [],
+        "pending_total": 1,
+        "oldest_pending_days": 4,
+        "approved": 0,
+        "rejected": 0,
+    }
+    assert _snapshot(vault.root) == before
+
+
+def _notes_fixture(path: Path) -> None:
+    NotesIndex(path).initialize()
+    with closing(sqlite3.connect(path)) as connection, connection:
+        connection.executemany(
+            "INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)",
+            (
+                ("dimension", "12"),
+                ("notes", "1000000"),
+                ("vec_enabled", "yes"),
+                ("state", "synthetic-state-canary"),
+                ("fts_tokenizer", "synthetic-tokenizer-canary"),
+                ("embedding_model", "synthetic-provider.canary.invalid"),
+                ("embedding_identity", "/synthetic/private/path"),
+                ("embedding_fingerprint", "synthetic-fingerprint-canary"),
+                ("synthetic-key-canary", "synthetic-value-canary"),
+            ),
+        )
+
+
+def _catalog_fixture(path: Path) -> None:
+    with closing(sqlite3.connect(path)) as connection, connection:
+        create_schema(connection)
+        connection.execute("INSERT INTO meta VALUES ('authority_head', '/synthetic/private/path')")
+        connection.execute("INSERT INTO objects(ref, kind) VALUES ('synthetic-object', 'memory')")
+        connection.executemany(
+            "INSERT INTO projections (name, generation, built_at, authority_head, "
+            "embedder_fingerprint, counts, status) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (
+                (
+                    "fts",
+                    2,
+                    "2026-01-15T22:30:12+00:00",
+                    "synthetic-head-canary",
+                    "synthetic-fingerprint-canary",
+                    '{"admitted":1,"synthetic-key-canary":5}',
+                    "stale",
+                ),
+                (
+                    "synthetic-provider.canary.invalid",
+                    3,
+                    "synthetic-date-canary",
+                    "synthetic-head-canary",
+                    "synthetic-fingerprint-canary",
+                    "{}",
+                    "synthetic-state-canary",
+                ),
+            ),
+        )
+
+
+def test_projection_metadata_uses_typed_fields(vault: Repository) -> None:
+    from memfw.status_overview_local import collect_catalog, collect_notes
+
+    _notes_fixture(vault.root / ".memfw-notes.sqlite")
+    _catalog_fixture(vault.root / "catalog.sqlite3")
+    before = _snapshot(vault.root)
+    notes = collect_notes(vault.root)
+    catalog = collect_catalog(vault.root)
+    assert notes["state"] == catalog["state"] == "ok"
+    assert notes["exists"] is catalog["exists"] is True
+    assert catalog["authority_head"] is None
+    assert notes["notes"] == 0
+    assert notes["sections"] == 0
+    assert notes["vectors"] == 0
+    assert notes["fts_tokenizer"] in {"trigram", "unicode61"}
+    assert isinstance(notes["vec_enabled"], bool)
+    assert notes["dimension"] == 12
+    assert catalog["schema_version"] == 3
+    assert catalog["generation"] == 3
+    assert catalog["counts"]["objects"] == 1
+    assert [row["name"] for row in catalog["projections"]] == ["fts"]
+    assert catalog["projections"][0]["status"] == "stale"
+    assert catalog["projections"][0]["built_at"] == "2026-01-15T22:30:12+00:00"
+    assert catalog["projections"][0]["counts"] == {"admitted": 1}
+    assert "canary" not in json.dumps([notes, catalog])
+    assert "/synthetic/private/path" not in json.dumps([notes, catalog])
+    assert _snapshot(vault.root) == before
+
+
+@pytest.mark.parametrize("filename", [".memfw-notes.sqlite", "catalog.sqlite3"])
+def test_corrupt_sqlite_source_is_error(vault: Repository, filename: str) -> None:
+    from memfw.status_overview_local import collect_catalog, collect_notes
+
+    broken = vault.root / filename
+    broken.write_bytes(b"synthetic broken SQLite")
+    before = _snapshot(vault.root)
+    collector = collect_catalog if filename == "catalog.sqlite3" else collect_notes
+    assert collector(vault.root) == {"state": "error", "reasons": ["collection_failed"]}
+    assert _snapshot(vault.root) == before
+
+
+@pytest.mark.parametrize(
+    ("filename", "initialize", "insert", "count_key"),
+    [
+        (
+            ".memfw-notes.sqlite",
+            _notes_fixture,
+            "INSERT INTO notes(path, title, content_hash, mtime, frontmatter, tags, course) "
+            "VALUES ('synthetic.md', 'Synthetic note', 'hash', 0, '{}', '', '')",
+            "notes",
+        ),
+        (
+            "catalog.sqlite3",
+            _catalog_fixture,
+            "INSERT INTO links (relation) VALUES ('related')",
+            "links",
+        ),
+    ],
+)
+def test_committed_offline_wal_is_unavailable_without_creating_sidecars(
+    tmp_path: Path,
+    vault: Repository,
+    filename: str,
+    initialize: Callable[[Path], None],
+    insert: str,
+    count_key: str,
+) -> None:
+    from memfw.status_overview_local import collect_catalog, collect_notes
+
+    producer = tmp_path / f"source-{filename}"
+    initialize(producer)
+    target = vault.root / filename
+    with closing(sqlite3.connect(producer)) as connection:
+        assert connection.execute("PRAGMA journal_mode=WAL").fetchone()[0] == "wal"
+        connection.execute(insert)
+        connection.commit()
+        shutil.copyfile(producer, target)
+        shutil.copyfile(f"{producer}-wal", f"{target}-wal")
+    before = _snapshot(vault.root)
+    collector = collect_catalog if filename == "catalog.sqlite3" else collect_notes
+    assert collector(vault.root) == {"state": "degraded", "reasons": ["source_unavailable"]}
+    assert _snapshot(vault.root) == before
+    # Recovery belongs to the source owner. Run it against the synthetic
+    # fixture only, then verify that the regular immutable read sees the row.
+    with closing(sqlite3.connect(target)) as connection:
+        assert connection.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0] == 0
+    before = _snapshot(vault.root)
+    result = collector(vault.root)
+    assert result["state"] == "ok"
+    counts = result["counts"] if filename == "catalog.sqlite3" else result
+    assert counts[count_key] == 1
+    assert _snapshot(vault.root) == before
+
+
+def test_sqlite_change_during_read_discards_snapshot(
+    vault: Repository, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from memfw.status_overview_local import collect_notes
+
+    path = vault.root / ".memfw-notes.sqlite"
+    _notes_fixture(path)
+    original = NotesIndex.read_status
+
+    def change_after_read(
+        index: NotesIndex, connection: sqlite3.Connection, *, overview: bool = False
+    ) -> dict[str, object]:
+        result = original(index, connection, overview=overview)
+        metadata = path.stat()
+        os.utime(path, ns=(metadata.st_atime_ns, metadata.st_mtime_ns + 1_000_000_000))
+        return result
+
+    monkeypatch.setattr(NotesIndex, "read_status", change_after_read)
+    assert collect_notes(vault.root) == {"state": "degraded", "reasons": ["source_unavailable"]}
+
+
+def test_local_sections_report_corrupt_event_log_without_repair(vault: Repository) -> None:
+    from memfw.status_overview_local import collect_candidates, collect_memories, collect_tiers
+
+    vault.events_path.write_text("Synthetic invalid event", encoding="utf-8")
+    before = _snapshot(vault.root)
+    for collector in (collect_candidates, collect_memories, collect_tiers):
+        assert collector(vault.root) == {"state": "error", "reasons": ["collection_failed"]}
+    assert _snapshot(vault.root) == before
+
+
+def test_catalog_uses_the_core_wheel_reader_when_present(
+    vault: Repository, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sys
+    from types import ModuleType
+
+    from memfw_catalog.store import read_catalog_status
+
+    from memfw.status_overview_local import collect_catalog
+
+    _catalog_fixture(vault.root / "catalog.sqlite3")
+    packaged_reader = ModuleType("memfw._catalog_status_reader")
+    packaged_reader.read_catalog_status = read_catalog_status
+    monkeypatch.setitem(sys.modules, "memfw._catalog_status_reader", packaged_reader)
+    monkeypatch.setitem(sys.modules, "memfw_catalog.store", None)
+    catalog = collect_catalog(vault.root)
+    assert catalog["state"] == "ok"
+    assert catalog["counts"]["objects"] == 1
+
+
+def test_status_sqlite_sort_storage_is_memory_only(vault: Repository) -> None:
+    from memfw.status_overview_sqlite import open_status_database
+
+    path = vault.root / ".memfw-notes.sqlite"
+    _notes_fixture(path)
+    with open_status_database(path) as connection:
+        assert connection.execute("PRAGMA temp_store").fetchone()[0] == 2
