@@ -1810,7 +1810,7 @@ def search_vault(
 
     index_connection: AbstractContextManager[sqlite3.Connection]
     if diagnostic:
-        from memfw.status_overview_sqlite import open_status_database
+        from memfw.core.status_sqlite import open_status_database
 
         index_connection = open_status_database(base / "index.sqlite3")
     else:

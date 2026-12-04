@@ -285,7 +285,7 @@ class WorkState:
     @contextmanager
     def open_readonly(self, *, overview: bool = False) -> Iterator[sqlite3.Connection | None]:
         if overview:
-            from ..status_overview_sqlite import open_status_database
+            from ..core.status_sqlite import open_status_database
 
             try:
                 self.path.lstat()

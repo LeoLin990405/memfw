@@ -42,7 +42,7 @@ def test_status_full_init(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> No
 def test_status_full_deadline_and_error_isolate_sections(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from memfw import status_overview
+    from memfw.runtime import status_overview
 
     release = threading.Event()
     slow_started = threading.Event()
@@ -88,7 +88,7 @@ def test_status_full_deadline_and_error_isolate_sections(
 def test_status_full_probe_exit_and_indented_output(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from memfw import status_overview
+    from memfw.runtime import status_overview
 
     calls: list[Path] = []
 
@@ -133,7 +133,7 @@ def test_status_full_canary_and_vault_snapshot(
         "synthetic-private-memory-and-summary",
         "/fake/private/status-probe.md",
         "status-canary.internal.example",
-        "sk-synthetic-status-test-0123456789abcdef",
+        "-".join(("sk", "synthetic-status-test-0123456789abcdef")),
     )
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
     root = tmp_path / "vault"

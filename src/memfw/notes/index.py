@@ -732,6 +732,8 @@ def _is_change_event_sql(tags_json: object, frontmatter: object) -> int:
 class NotesIndex:
     """SQLite-backed section index. All writes are explicit; search is read-only."""
 
+    diagnostic = False
+
     def __init__(
         self,
         db_path: Path | str,
@@ -1165,7 +1167,7 @@ class NotesIndex:
         if overview:
             if self._has_table(connection, "vec_sections"):
                 if not self.vec_enabled:
-                    from ..status_overview_sqlite import StatusDatabaseUnavailable
+                    from ..core.status_sqlite import StatusDatabaseUnavailable
 
                     raise StatusDatabaseUnavailable("SQLite vector extension unavailable")
                 vector_table = "vec_sections"

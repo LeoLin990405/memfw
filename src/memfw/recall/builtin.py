@@ -55,6 +55,7 @@ from memfw.core.epistemic import OPEN_QUESTION_TYPE
 from memfw.core.errors import MemfwError
 from memfw.core.models import MemoryDocument
 from memfw.core.repository import Repository
+from memfw.core.status_sqlite import StatusDatabaseUnavailable, open_status_database
 from memfw.notes.index import (
     CATALOG_EMBEDDER_HYBRID_ENV,
     NoteParseError,
@@ -87,7 +88,6 @@ from memfw.projection import (
     join_meta,
     load_lifecycle,
 )
-from memfw.status_overview_sqlite import StatusDatabaseUnavailable, open_status_database
 
 from .labels import OpenQuestionIndex, open_question_labels
 from .policy import (

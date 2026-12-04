@@ -9,7 +9,7 @@ import pytest
 from memfw.core.repository import Repository
 from memfw.index import MemoryIndex
 from memfw.runtime import Runtime
-from memfw.status_overview_probe import collect_retrieval
+from memfw.runtime.status_overview_probe import collect_retrieval
 
 CANARY = "status-private-canary"
 QUERY = "memfw-status-probe-synthetic"
@@ -213,7 +213,7 @@ def test_existing_semantic_projection_runs_without_index_or_repository_writes(va
     MemoryHybridRetriever(vault, embedder=embedder).rebuild()
     calls.clear()
     monkeypatch.setattr(
-        "memfw.status_overview_probe.resolve_settings",
+        "memfw.runtime.status_overview_probe.resolve_settings",
         lambda **kwargs: resolve_settings(embedder=embedder, **kwargs),
     )
 
@@ -270,3 +270,33 @@ def test_healthy_lexical_source_reports_an_empty_synthetic_lookup(vault):
     assert "semantic_unavailable" in report["reasons"]
     assert report["by_source"]["memory"]["mode"] == "empty"
     assert report["by_source"]["memory"]["reasons"] == ["no_match"]
+
+
+@pytest.mark.parametrize("metadata_case", ["malformed", "redirected", "unreadable"])
+def test_probe_never_uses_unverifiable_adapter_metadata(tmp_path, monkeypatch, metadata_case):
+    from importlib.metadata import EntryPoint
+    from types import SimpleNamespace
+
+    from memfw.runtime import recall_adapters
+
+    value = "not a valid entry point" if metadata_case == "malformed" else (
+        "synthetic_unverified:adapter_spec"
+    )
+    point = EntryPoint("qdrant", value, "memfw.adapters")
+    point._for(SimpleNamespace(name="memfw-adapter-qdrant"))
+
+    def discover(**_kwargs):
+        if metadata_case == "unreadable":
+            raise OSError(CANARY)
+        return (point,)
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("probe imported a module not belonging to the recorded distribution")
+
+    monkeypatch.setattr(recall_adapters, "entry_points", discover)
+    monkeypatch.setattr(recall_adapters, "import_factory", unexpected)
+    (adapter,) = recall_adapters.load_diagnostic_adapters(
+        (recall_adapters.AdapterEntry("synthetic_unverified:factory"),),
+        root=tmp_path, embedder=None, taken=(),
+    )
+    assert not adapter.provider.available().available

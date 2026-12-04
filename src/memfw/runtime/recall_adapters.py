@@ -41,6 +41,7 @@ import re
 from collections.abc import Callable, Mapping, Sequence
 from copy import deepcopy
 from dataclasses import dataclass, field
+from importlib.metadata import entry_points
 from pathlib import Path
 from typing import Any, Final
 
@@ -245,16 +246,39 @@ def load_adapters(
     return tuple(loaded)
 
 
-# These factories have query paths that only read existing local material or
-# send the probe query to their retrieval endpoint. Catalog-enabled adapter
-# variants may open SQLite without the diagnostic WAL guard.
-_DIAGNOSTIC_ADAPTERS = {
-    "memfw_adapter_pageindex:factory": "pageindex",
-    "memfw_adapter_qdrant:factory": "qdrant",
-    "memfw_adapter_qmd:memory_factory": "qmd",
-    "memfw_adapter_qmd:notes_factory": "qmd-notes",
+# Resolve modules from installed adapter registrations. The core wheel
+# has no static adapter imports or hardcoded adapter module names.
+_PROBE_REGISTRATIONS = {
+    "pageindex": ("memfw-adapter-pageindex", "factory"),
+    "qdrant": ("memfw-adapter-qdrant", "factory"),
+    "qmd": ("memfw-adapter-qmd", "memory_factory"),
+    "qmd-notes": ("memfw-adapter-qmd", "notes_factory"),
+    "bm25s": ("memfw-adapter-bm25s", "factory"),
 }
-_ADAPTER_CATEGORIES = {**_DIAGNOSTIC_ADAPTERS, "memfw_adapter_bm25s:factory": "bm25s"}
+
+
+def _registered_probe_factories() -> dict[str, str]:
+    try:
+        points = entry_points(group="memfw.adapters")
+    except Exception:
+        # A broken optional install must leave built-in recall available.
+        return {}
+
+    factories = {}
+    for point in points:
+        registration = _PROBE_REGISTRATIONS.get(point.name)
+        if registration is None or point.dist is None:
+            continue
+        distribution, attribute = registration
+        try:
+            module = point.module
+            if point.dist.name != distribution or module != distribution.replace("-", "_"):
+                continue
+        except Exception:
+            # One bad registration cannot authorize a factory or hide another.
+            continue
+        factories[f"{module}:{attribute}"] = point.name
+    return factories
 
 
 @dataclass(slots=True)
@@ -278,26 +302,26 @@ def load_diagnostic_adapters(
 ) -> tuple[LoadedAdapter, ...]:
     """Isolate unavailable entries and avoid importing factories with write paths."""
 
+    if not entries:
+        return ()
     names = set(taken)
     result: list[LoadedAdapter] = []
-    blocked = set()
+    factories = _registered_probe_factories()
+    # BM25 can build a projection; these catalog-enabled providers can open a
+    # SQLite database without the diagnostic WAL guard.
+    blocked = {"bm25s"}
     if os.environ.get("MEMFW_CATALOG_DB"):
         if os.environ.get("MEMFW_CATALOG_ADMIT_QMD") == "1":
-            blocked.add("memfw_adapter_qmd:memory_factory")
+            blocked.add("qmd")
         if any(os.environ.get(key) == "1" for key in (
             "MEMFW_CATALOG_ADMIT_QDRANT", "MEMFW_CATALOG_EMBEDDER_QDRANT",
         )):
-            blocked.add("memfw_adapter_qdrant:factory")
+            blocked.add("qdrant")
     for number, entry in enumerate(entries, start=1):
-        lexical_pageindex = (
-            entry.factory != "memfw_adapter_pageindex:factory"
-            or entry.options.get("mode") == "titles"
-        )
+        category = factories.get(entry.factory)
+        lexical_pageindex = category != "pageindex" or entry.options.get("mode") == "titles"
         loaded = None
-        if (
-            entry.factory in _DIAGNOSTIC_ADAPTERS and entry.factory not in blocked
-            and lexical_pageindex
-        ):
+        if category is not None and category not in blocked and lexical_pageindex:
             try:
                 (loaded,) = load_adapters(
                     [entry],
@@ -310,7 +334,7 @@ def load_diagnostic_adapters(
             except RecallAdapterError:
                 pass
         if loaded is None:
-            base = _ADAPTER_CATEGORIES.get(entry.factory, "other")
+            base = category or "other"
             name = base if base not in names else f"{base}-status-{number}"
             if name in names:
                 name = next(

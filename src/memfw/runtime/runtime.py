@@ -144,7 +144,7 @@ class _CatalogTombstones:
         try:
             uri = f"{Path(database).absolute().as_uri()}?mode=ro"
             if diagnostic:
-                from memfw.status_overview_sqlite import open_status_database
+                from memfw.core.status_sqlite import open_status_database
 
                 context = open_status_database(Path(database))
                 self._connection = context.__enter__()

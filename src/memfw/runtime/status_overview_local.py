@@ -15,16 +15,15 @@ from typing import Any
 from memfw.core.errors import IntegrityError, MemfwError
 from memfw.core.models import Layer, Tier
 from memfw.core.repository import Repository, open_vault
-from memfw.notes.index import FTS_TOKENIZERS, NotesIndex
-from memfw.ports.privacy import parse_clearance
-from memfw.runtime import build_runtime
-from memfw.stats import tier_status_metrics
-
-from .status_overview_sqlite import (
+from memfw.core.status_sqlite import (
     StatusDatabaseUnavailable,
     open_status_database,
     status_file_signature,
 )
+from memfw.notes.index import FTS_TOKENIZERS, NotesIndex
+from memfw.ports.privacy import parse_clearance
+from memfw.runtime import build_runtime
+from memfw.stats import tier_status_metrics
 
 _MEMORY_COUNTS = (
     "memories",
@@ -198,11 +197,10 @@ def _read_catalog(root: Path) -> dict[str, Any] | None:
     path = root.expanduser() / "catalog.sqlite3"
     if status_file_signature(path, regular_only=True) is None:
         return None
-    bundled = "memfw._catalog_status_reader"
     try:
-        reader = import_module(bundled)
+        reader = import_module("memfw.core._catalog_status_reader")
     except ModuleNotFoundError as exc:
-        if exc.name != bundled:
+        if exc.name != "memfw.core._catalog_status_reader":
             raise
         # Editable installs use the workspace package.
         reader = import_module("memfw_catalog.status_reader")

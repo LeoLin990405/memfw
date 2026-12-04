@@ -166,7 +166,7 @@ def active_tombstones(
     path = Path(database).expanduser()
     reader: AbstractContextManager[sqlite3.Connection]
     if diagnostic:
-        from memfw.status_overview_sqlite import open_status_database
+        from memfw.core.status_sqlite import open_status_database
 
         reader = open_status_database(path)
     else:

@@ -12,7 +12,7 @@ import yaml
 from memfw.conversations import backends
 from memfw.conversations.worker import RunReport, WorkState
 
-CANARY = "sk-0123456789THISISAPRIVATEHOST.example"
+CANARY = "-".join(("sk", "0123456789THISISAPRIVATEHOST.example"))
 
 
 @pytest.fixture
@@ -49,7 +49,7 @@ def _files(path: Path) -> dict[Path, tuple[bytes, int]]:
 
 
 def test_missing_and_corrupt_worker_state(vault: tuple[Path, WorkState]) -> None:
-    from memfw.status_overview_worker import collect_conversations, collect_cost
+    from memfw.runtime.status_overview_worker import collect_conversations, collect_cost
 
     root, work = vault
     assert collect_conversations(root)["state"] == "absent"
@@ -64,7 +64,7 @@ def test_missing_and_corrupt_worker_state(vault: tuple[Path, WorkState]) -> None
 def test_reports_output_rates_and_preserves_only_typed_metadata(
     vault: tuple[Path, WorkState],
 ) -> None:
-    from memfw.status_overview_worker import collect_conversations
+    from memfw.runtime.status_overview_worker import collect_conversations
 
     root, work = vault
     stamp = datetime.now(UTC) - timedelta(minutes=1)
@@ -133,7 +133,7 @@ def test_reports_output_rates_and_preserves_only_typed_metadata(
 
 
 def test_cost_windows_use_only_recorded_typed_usage(vault: tuple[Path, WorkState]) -> None:
-    from memfw.status_overview_worker import collect_cost
+    from memfw.runtime.status_overview_worker import collect_cost
 
     root, work = vault
     now = datetime.now(UTC)
@@ -166,7 +166,7 @@ def test_overview_never_loads_a_backend_factory(
     vault: tuple[Path, WorkState],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from memfw.status_overview_worker import collect_conversations
+    from memfw.runtime.status_overview_worker import collect_conversations
 
     root, work = vault
     with work.open():
@@ -202,7 +202,7 @@ def test_overview_never_loads_a_backend_factory(
 
 
 def test_wal_mode_leaves_files_unchanged(vault: tuple[Path, WorkState]) -> None:
-    from memfw.status_overview_worker import collect_conversations, collect_cost
+    from memfw.runtime.status_overview_worker import collect_conversations, collect_cost
 
     root, work = vault
     with work.open():

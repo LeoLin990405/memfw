@@ -4300,7 +4300,7 @@ def status_command(
 ) -> None:
     """Report visible memory and change-event counts and log status."""
     if full:
-        from .status_overview import collect_overview
+        from .runtime.status_overview import collect_overview
 
         overview, code = collect_overview(root, probe=probe, deadline_ms=deadline_ms)
         typer.echo(json.dumps(overview, ensure_ascii=False, indent=None if as_json else 2))

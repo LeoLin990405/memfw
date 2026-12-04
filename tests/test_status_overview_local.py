@@ -33,7 +33,7 @@ def _snapshot(root: Path) -> dict[str, tuple[bytes, int]]:
 
 
 def test_empty_local_sections(vault: Repository) -> None:
-    from memfw.status_overview_local import (
+    from memfw.runtime.status_overview_local import (
         collect_candidates,
         collect_catalog,
         collect_memories,
@@ -51,7 +51,11 @@ def test_empty_local_sections(vault: Repository) -> None:
 
 
 def test_vault_metrics_and_candidate_age_are_read_only(vault: Repository) -> None:
-    from memfw.status_overview_local import collect_candidates, collect_memories, collect_tiers
+    from memfw.runtime.status_overview_local import (
+        collect_candidates,
+        collect_memories,
+        collect_tiers,
+    )
 
     vault.add("Example", "Synthetic body canary", tier=Tier.HOT)
     candidate = vault.root / "_candidates" / "synthetic-name.canary.invalid" / "preview.md"
@@ -133,7 +137,7 @@ def _catalog_fixture(path: Path) -> None:
 
 
 def test_projection_metadata_uses_typed_fields(vault: Repository) -> None:
-    from memfw.status_overview_local import collect_catalog, collect_notes
+    from memfw.runtime.status_overview_local import collect_catalog, collect_notes
 
     _notes_fixture(vault.root / ".memfw-notes.sqlite")
     _catalog_fixture(vault.root / "catalog.sqlite3")
@@ -163,7 +167,7 @@ def test_projection_metadata_uses_typed_fields(vault: Repository) -> None:
 
 @pytest.mark.parametrize("filename", [".memfw-notes.sqlite", "catalog.sqlite3"])
 def test_corrupt_sqlite_source_is_error(vault: Repository, filename: str) -> None:
-    from memfw.status_overview_local import collect_catalog, collect_notes
+    from memfw.runtime.status_overview_local import collect_catalog, collect_notes
 
     broken = vault.root / filename
     broken.write_bytes(b"synthetic broken SQLite")
@@ -199,7 +203,7 @@ def test_committed_offline_wal_is_unavailable_without_creating_sidecars(
     insert: str,
     count_key: str,
 ) -> None:
-    from memfw.status_overview_local import collect_catalog, collect_notes
+    from memfw.runtime.status_overview_local import collect_catalog, collect_notes
 
     producer = tmp_path / f"source-{filename}"
     initialize(producer)
@@ -229,7 +233,7 @@ def test_committed_offline_wal_is_unavailable_without_creating_sidecars(
 def test_sqlite_change_during_read_discards_snapshot(
     vault: Repository, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from memfw.status_overview_local import collect_notes
+    from memfw.runtime.status_overview_local import collect_notes
 
     path = vault.root / ".memfw-notes.sqlite"
     _notes_fixture(path)
@@ -248,7 +252,11 @@ def test_sqlite_change_during_read_discards_snapshot(
 
 
 def test_local_sections_report_corrupt_event_log_without_repair(vault: Repository) -> None:
-    from memfw.status_overview_local import collect_candidates, collect_memories, collect_tiers
+    from memfw.runtime.status_overview_local import (
+        collect_candidates,
+        collect_memories,
+        collect_tiers,
+    )
 
     vault.events_path.write_text("Synthetic invalid event", encoding="utf-8")
     before = _snapshot(vault.root)
@@ -265,12 +273,12 @@ def test_catalog_uses_the_core_wheel_reader_when_present(
 
     from memfw_catalog.store import read_catalog_status
 
-    from memfw.status_overview_local import collect_catalog
+    from memfw.runtime.status_overview_local import collect_catalog
 
     _catalog_fixture(vault.root / "catalog.sqlite3")
-    packaged_reader = ModuleType("memfw._catalog_status_reader")
+    packaged_reader = ModuleType("memfw.core._catalog_status_reader")
     packaged_reader.read_catalog_status = read_catalog_status
-    monkeypatch.setitem(sys.modules, "memfw._catalog_status_reader", packaged_reader)
+    monkeypatch.setitem(sys.modules, "memfw.core._catalog_status_reader", packaged_reader)
     monkeypatch.setitem(sys.modules, "memfw_catalog.store", None)
     catalog = collect_catalog(vault.root)
     assert catalog["state"] == "ok"
@@ -278,7 +286,7 @@ def test_catalog_uses_the_core_wheel_reader_when_present(
 
 
 def test_status_sqlite_sort_storage_is_memory_only(vault: Repository) -> None:
-    from memfw.status_overview_sqlite import open_status_database
+    from memfw.core.status_sqlite import open_status_database
 
     path = vault.root / ".memfw-notes.sqlite"
     _notes_fixture(path)
@@ -289,7 +297,7 @@ def test_status_sqlite_sort_storage_is_memory_only(vault: Repository) -> None:
 def test_notes_vec_index_without_extension_is_unavailable(
     vault: Repository, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from memfw.status_overview_local import collect_notes
+    from memfw.runtime.status_overview_local import collect_notes
 
     sqlite_vec = pytest.importorskip("sqlite_vec")
     path = vault.root / ".memfw-notes.sqlite"
