@@ -59,12 +59,12 @@ def create(options):
     return repo.config_path
 
 
-def _stdio_search(
+def _stdio(
     config: Path, *, selection: str = "yaml", call: dict[str, Any] = _QUERY,
-) -> dict[str, Any]:
+) -> subprocess.CompletedProcess[bytes]:
     area = config.parent.parent
     home = area / "home"
-    home.mkdir()
+    home.mkdir(exist_ok=True)
     env = {
         "HOME": str(home),
         "PATH": os.defpath,
@@ -86,21 +86,28 @@ def _stdio_search(
         {"id": 1, "method": "tools/call", "params": call},
         {"id": 2, "method": "tools/list"},
     ]
-    result = subprocess.run(
+    return subprocess.run(
         argv,
-        input="".join(json.dumps({"jsonrpc": "2.0", **request}) + "\n" for request in requests),
+        input="".join(
+            json.dumps({"jsonrpc": "2.0", **request}) + "\n" for request in requests
+        ).encode("utf-8"),
         env=env,
-        text=True,
         capture_output=True,
         timeout=10,
         check=False,
     )
+
+
+def _stdio_search(
+    config: Path, *, selection: str = "yaml", call: dict[str, Any] = _QUERY,
+) -> dict[str, Any]:
+    result = _stdio(config, selection=selection, call=call)
     assert result.returncode == 0
-    warning = "memfw MCP config_error\n" if selection == "unknown" else ""
-    assert result.stderr == warning + "memfw MCP server ready\n"
-    assert _FACTORY_MARKER not in result.stdout
-    assert "config_too_large" not in result.stdout
-    assert "config_unreadable" not in result.stdout
+    warning = b"memfw MCP config_error\n" if selection == "unknown" else b""
+    assert result.stderr == warning + b"memfw MCP server ready\n"
+    assert _FACTORY_MARKER.encode("utf-8") not in result.stdout
+    assert b"config_too_large" not in result.stdout
+    assert b"config_unreadable" not in result.stdout
     responses = {row["id"]: row for row in map(json.loads, result.stdout.splitlines())}
     assert responses[0]["result"]["serverInfo"]["version"] == "0.8.1"
     listed = {tool["name"] for tool in responses[2]["result"]["tools"]}
@@ -190,17 +197,44 @@ def test_fleet_stdio_unconfigured_notes_uses_existing_envelope(
 @pytest.mark.parametrize(
     ("raw", "selection"),
     [
-        (b"mcp:\n  fleet_compat: true\n  notes_gateway: null\n", "yaml"),
         (b"mcp: null\n", "on"),
         (b"mcp: invalid\n", "on"),
     ],
 )
-def test_fleet_stdio_present_null_or_invalid_notes_config_errors(
+def test_fleet_stdio_invalid_mcp_config_errors(
     tmp_path: Path, raw: bytes, selection: str,
 ) -> None:
     config = _vault_config(tmp_path)
     config.write_bytes(raw)
     result = _stdio_search(config, selection=selection)["result"]
+    assert result["isError"] is True
+    assert json.loads(result["content"][0]["text"])["reason_code"] == "config_error"
+
+
+@pytest.mark.parametrize("tool", ["notes_search", "notes_explore"])
+def test_fleet_stdio_whole_null_notes_gateway_matches_omission(tmp_path: Path, tool: str) -> None:
+    config = _vault_config(tmp_path)
+    call = {**_QUERY, "name": tool}
+    omitted = b"mcp:\n  fleet_compat: true\n"
+    config.write_bytes(omitted)
+    baseline = _stdio(config, call=call)
+    assert baseline.returncode == 0
+    response = json.loads(baseline.stdout.splitlines()[1])["result"]
+    assert response["isError"] is True
+    assert json.loads(response["content"][0]["text"])["reason_code"] == "not_supported"
+
+    config.write_bytes(omitted + b"  notes_gateway: null\n")
+    explicit_null = _stdio(config, call=call)
+    assert explicit_null.returncode == baseline.returncode
+    assert explicit_null.stderr == baseline.stderr
+    assert explicit_null.stdout == baseline.stdout
+
+
+@pytest.mark.parametrize("tool", ["notes_search", "notes_explore"])
+def test_fleet_stdio_null_notes_gateway_timeout_errors(tmp_path: Path, tool: str) -> None:
+    config = _vault_config(tmp_path)
+    config.write_bytes(_CONFIG.replace(b"runtime:\n", b"    timeout_seconds: null\nruntime:\n"))
+    result = _stdio_search(config, call={**_QUERY, "name": tool})["result"]
     assert result["isError"] is True
     assert json.loads(result["content"][0]["text"])["reason_code"] == "config_error"
 

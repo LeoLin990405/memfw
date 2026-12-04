@@ -1,6 +1,6 @@
 """Operator-configured notes gateway loader for ``mcp.notes_gateway`` in ``vault.yaml``.
 
-Off by default: when ``mcp.notes_gateway`` is absent (or ``fleet_compat`` is
+Off by default: when ``mcp.notes_gateway`` is absent or null (or ``fleet_compat`` is
 disabled), nothing is imported or constructed and behaviour is byte-identical
 to v0.8.0.
 
@@ -126,12 +126,12 @@ def load_notes_gateway_from_vault(
     if snapshot.config is not None and "mcp" in snapshot.config:
         if not isinstance(snapshot.config["mcp"], Mapping):
             return _config_error("config_unreadable")
-    mcp = snapshot.mcp
-    if "notes_gateway" not in mcp:
+    raw_ng = snapshot.mcp.get("notes_gateway")
+    if raw_ng is None:
         return NotesGatewayState(status="unconfigured")
 
     return _build_notes_gateway_from_mapping(
-        mcp["notes_gateway"],
+        raw_ng,
         active_clearance=active_clearance,
     )
 
