@@ -23,7 +23,7 @@ import yaml
 from filelock import FileLock
 
 from memfw.core.local_data import vault_key
-from memfw.core.vault_yaml import read_vault_yaml
+from memfw.core.vault_yaml import VaultYamlReadError, read_vault_yaml
 from memfw.ports.staging import TRASH_DIR
 
 from .staging import (
@@ -378,8 +378,15 @@ def _refuse_symlink_ancestors(base: Path, rel_parts: tuple[str, ...], *, what: s
             raise StagingError(f"{what} must not traverse a symlink ({part})")
 
 
+class _ReviewConfigReadError(VaultYamlReadError, StagingError):
+    """A bounded config read failure on the staging review entry point."""
+
+
 def _read_review_config(vault_root: Path) -> Mapping[str, Any]:
-    config = read_vault_yaml(vault_root).checked_config() or {}
+    try:
+        config = read_vault_yaml(vault_root).checked_config() or {}
+    except VaultYamlReadError as exc:
+        raise _ReviewConfigReadError(exc.code) from None
     runtime_sec = config.get("runtime")
     if runtime_sec is None:
         return {}
