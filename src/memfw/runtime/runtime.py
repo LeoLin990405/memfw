@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import os
 import sqlite3
+import stat
 import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
@@ -67,7 +68,12 @@ from .usage import (
     readable_ids,
     signal_app,
 )
-from .vault_yaml import VaultYamlSnapshot, vault_yaml_generation
+from .vault_yaml import (
+    MAX_VAULT_YAML_BYTES,
+    VaultYamlSnapshot,
+    read_vault_yaml,
+    vault_yaml_generation,
+)
 
 if TYPE_CHECKING:
     from memfw.conversations import ConversationShare
@@ -1051,12 +1057,12 @@ class Runtime:
             return self._recall_wiring
 
     def _read_recall_wiring(
-        self, repository: Repository, *, startup_config: dict[str, Any] | None = None,
+        self, repository: Repository, *, snapshot_config: dict[str, Any] | None = None,
     ) -> RecallWiring:
         try:
             config = (
-                repository.read_config() if startup_config is None
-                else repository._validate_config_mapping(startup_config)
+                repository.read_config() if snapshot_config is None
+                else repository._validate_config_mapping(snapshot_config)
             )
         except (MemfwError, OSError, ValueError, TypeError, OverflowError):
             raise RecallConfigError("bad_config") from None
@@ -1073,7 +1079,12 @@ class Runtime:
         path = repository.config_path
 
         def generation() -> tuple[Path, int, int, int, int, int]:
-            return (path, *vault_yaml_generation(path.stat()))
+            info = path.lstat()
+            if not stat.S_ISREG(info.st_mode):
+                raise RecallConfigError("config_unreadable")
+            if info.st_size > MAX_VAULT_YAML_BYTES:
+                raise RecallConfigError("config_too_large")
+            return (path, *vault_yaml_generation(info))
 
         with self._fleet_recall_wiring_lock:
             try:
@@ -1081,16 +1092,21 @@ class Runtime:
                 snapshot = self._fleet_recall_snapshot
                 if snapshot is not None and snapshot[0] == observed:
                     return snapshot[1]
-                config = None
-                if startup_snapshot is not None:
-                    config = startup_snapshot.config
-                    if config is None or startup_snapshot.generation != observed[1:]:
-                        raise RecallConfigError("config_changed")
-                wiring = self._read_recall_wiring(repository, startup_config=config)
+                vault_yaml = (
+                    read_vault_yaml(repository.root) if startup_snapshot is None
+                    else startup_snapshot
+                )
+                if vault_yaml.error_code:
+                    raise RecallConfigError(vault_yaml.error_code)
+                if vault_yaml.generation != observed[1:]:
+                    raise RecallConfigError("config_changed")
+                if vault_yaml.config is None:
+                    raise RecallConfigError("config_unreadable")
+                wiring = self._read_recall_wiring(repository, snapshot_config=vault_yaml.config)
                 if generation() != observed:
                     raise RecallConfigError("config_changed")
             except OSError:
-                raise RecallConfigError("bad_config") from None
+                raise RecallConfigError("config_unreadable") from None
             self._fleet_recall_snapshot = (observed, wiring)
             return wiring
 

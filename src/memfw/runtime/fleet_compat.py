@@ -183,6 +183,7 @@ _VALID_COMPAT_CLEARANCE = frozenset({"public", "shared", "fleet", "local-private
 _VALID_RECALL_INTENTS = frozenset({"fact", "decision", "progress", "knowledge", "any"})
 _VALID_NOTES_SOURCES = frozenset({"auto", "qmd", "memfw", "local", "groove"})
 _VALID_AUTO_SOURCES = frozenset({"memfw", "qmd", "local"})
+_VAULT_CONFIG_READ_ERRORS = frozenset({"config_too_large", "config_unreadable"})
 _VALID_PROPOSE_LIFECYCLES = frozenset({"active", "superseded", "retired"})
 _VALID_OKF_STATUSES = frozenset({"pending", "approved", "rejected", "deployed"})
 
@@ -3525,7 +3526,7 @@ class FleetCompatEngine:
         source = raw_source.strip().lower()
 
         state = self._notes_gateway_state
-        if state is not None and state.error_code in {"config_too_large", "config_unreadable"}:
+        if state is not None and state.error_code in _VAULT_CONFIG_READ_ERRORS:
             return "", "", self._notes_gateway_config_error()
 
         cfg = _read_vault_yaml_safe(self._root) or {}
@@ -4512,7 +4513,20 @@ class FleetCompatEngine:
         )
 
         def load_config() -> tuple[Repository, RecallWiring]:
-            repo = self._repo()
+            try:
+                repo = self._repo()
+            except ValueError as exc:
+                # A missing vault retains the existing error. A present config may
+                # instead be a non-regular entry that the vault opener rejected.
+                try:
+                    (self._root / "vault.yaml").lstat()
+                except (FileNotFoundError, NotADirectoryError):
+                    raise exc from None
+                except OSError:
+                    pass
+                raise RecallConfigError("config_unreadable") from None
+            except OSError:
+                raise RecallConfigError("config_unreadable") from None
             return repo, self._runtime.fleet_recall_wiring(repo)
 
         config_deadline = started_mono + config_timeout
@@ -5065,8 +5079,12 @@ class FleetCompatEngine:
             notes_pending = start_remote_notes(wait_for_slot=True)
 
         # Collect parallel remote notes gateway result (bounded by source timeout)
-        if has_gw_config_error:
-            notes_scope_row = SourceScope("notes", "error", "source_error:notes", 0, 0, 0)
+        if gw_state is not None and has_gw_config_error:
+            reason = (
+                "config_error" if gw_state.error_code in _VAULT_CONFIG_READ_ERRORS
+                else "source_error:notes"
+            )
+            notes_scope_row = SourceScope("notes", "error", reason, 0, 0, 0)
         elif use_remote_notes_gw and notes_pending is None:
             if wiring_error is not None:
                 notes_scope_row = SourceScope("notes", "error", "source_error:notes", 0, 0, 0)

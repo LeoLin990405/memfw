@@ -29,6 +29,7 @@ runtime:
     total_timeout_seconds: 0.25
 """
 _QUERY = {"name": "notes_search", "arguments": {"query": "calibration", "source": "qmd"}}
+_RECALL = {"name": "recall", "arguments": {"query": "calibration"}}
 
 
 def _vault_config(tmp_path: Path) -> Path:
@@ -58,7 +59,9 @@ def create(options):
     return repo.config_path
 
 
-def _stdio_search(config: Path, *, selection: str = "yaml") -> dict[str, Any]:
+def _stdio_search(
+    config: Path, *, selection: str = "yaml", call: dict[str, Any] = _QUERY,
+) -> dict[str, Any]:
     area = config.parent.parent
     home = area / "home"
     home.mkdir()
@@ -80,7 +83,7 @@ def _stdio_search(config: Path, *, selection: str = "yaml") -> dict[str, Any]:
         env["MEMFW_MCP_FLEET_COMPAT"] = "0"
     requests = [
         {"id": 0, "method": "initialize", "params": {"clientInfo": {"name": "synthetic-client"}}},
-        {"id": 1, "method": "tools/call", "params": _QUERY},
+        {"id": 1, "method": "tools/call", "params": call},
         {"id": 2, "method": "tools/list"},
     ]
     result = subprocess.run(
@@ -202,6 +205,25 @@ def test_fleet_stdio_present_null_or_invalid_notes_config_errors(
     assert json.loads(result["content"][0]["text"])["reason_code"] == "config_error"
 
 
+@pytest.mark.parametrize("kind", ["oversized", "malformed", "fifo"])
+def test_fleet_stdio_recall_rejects_bad_vault_config(tmp_path: Path, kind: str) -> None:
+    config = _vault_config(tmp_path)
+    if kind == "fifo":
+        config.unlink()
+        os.mkfifo(config)
+    elif kind == "oversized":
+        config.write_bytes(_CONFIG + b"#" + b"x" * (1_048_576 - len(_CONFIG)))
+    else:
+        config.write_bytes(_CONFIG + b"malformed: [not closed\n")
+
+    result = _stdio_search(config, selection="on", call=_RECALL)["result"]
+    assert result["isError"] is False
+    payload = json.loads(result["content"][0]["text"])
+    assert payload["results"] == []
+    assert payload["degraded"]["memory"] == "config_error"
+    assert payload["degraded"]["notes"] == "config_error"
+
+
 def test_stdio_does_not_reopen_rejected_config(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
 ) -> None:
@@ -226,6 +248,7 @@ def test_stdio_does_not_reopen_rejected_config(
         {"id": 0, "method": "initialize", "params": {"clientInfo": {"name": "synthetic-client"}}},
         {"id": 1, "method": "tools/list"},
         {"id": 2, "method": "tools/call", "params": _QUERY},
+        {"id": 3, "method": "tools/call", "params": _RECALL},
     ]
     stdin = "".join(json.dumps({"jsonrpc": "2.0", **request}) + "\n" for request in requests)
     monkeypatch.setattr(sys, "stdin", io.StringIO(stdin))
@@ -237,6 +260,46 @@ def test_stdio_does_not_reopen_rejected_config(
     assert "notes_search" in {tool["name"] for tool in responses[1]["tools"]}
     assert responses[2]["isError"] is True
     assert json.loads(responses[2]["content"][0]["text"])["reason_code"] == "config_error"
+    assert responses[3]["isError"] is False
+    degraded = json.loads(responses[3]["content"][0]["text"])["degraded"]
+    assert degraded["memory"] == degraded["notes"] == "config_error"
+
+
+@pytest.mark.parametrize("kind", ["oversized", "malformed"])
+def test_fleet_recall_rejects_invalid_generation_and_recovers(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], kind: str,
+) -> None:
+    config = _vault_config(tmp_path)
+    valid = b"mcp: {fleet_compat: true}\nruntime: {recall: {total_timeout_seconds: 1.5}}\n"
+    config.write_bytes(valid)
+    repo = Repository(config.parent)
+    repo.add("Calibration", "Calibration guide", memory_id="synthetic-01", privacy="public")
+    gateway = Gateway(config.parent, app="codex")
+    initial = gateway.runtime.fleet_recall_cached_wiring()
+    assert initial is not None and initial.total_timeout_seconds == 1.5
+
+    def recall() -> dict[str, Any]:
+        gateway.handle({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": _RECALL})
+        response = json.loads(capsys.readouterr().out)["result"]
+        assert response["isError"] is False
+        return json.loads(response["content"][0]["text"])
+
+    if kind == "oversized":
+        config.write_bytes(valid + b"#" + b"x" * (1_048_576 - len(valid)))
+    else:
+        config.write_bytes(valid + b"malformed: [not closed\n")
+
+    rejected = recall()
+    assert rejected["results"] == []
+    assert rejected["degraded"]["memory"] == "config_error"
+    assert gateway.runtime.fleet_recall_cached_wiring() is initial
+
+    config.write_bytes(valid.replace(b"1.5", b"1.75"))
+    recovered = recall()
+    assert recovered["degraded"] == {}
+    assert [row["id"] for row in recovered["results"]] == ["synthetic-01"]
+    updated = gateway.runtime.fleet_recall_cached_wiring()
+    assert updated is not None and updated.total_timeout_seconds == 1.75
 
 
 @pytest.mark.parametrize("replace", [False, True])

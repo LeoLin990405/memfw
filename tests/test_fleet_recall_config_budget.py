@@ -9,6 +9,8 @@ import pytest
 
 from memfw.core.repository import Repository
 from memfw.mcp.server import Gateway
+from memfw.runtime import runtime as runtime_module
+from memfw.runtime.vault_yaml import VaultYamlSnapshot
 from tests.test_wire_fleet_notes_gateway import _call_tool, _init_vault_with_memory
 
 
@@ -74,16 +76,16 @@ def test_fleet_config_invalidation_checks_file_identity_and_bounds_refresh(
     assert (after.st_size, after.st_mtime_ns) == (before.st_size, before.st_mtime_ns)
     assert (after.st_dev, after.st_ino) != (before.st_dev, before.st_ino)
 
-    real_read = Repository.read_config
+    real_read = runtime_module.read_vault_yaml
     refresh_started = Event()
     release = Event()
 
-    def blocked_read(repo: Repository) -> dict:
+    def blocked_read(root: Path) -> VaultYamlSnapshot:
         refresh_started.set()
         release.wait(0.4)
-        return real_read(repo)
+        return real_read(root)
 
-    monkeypatch.setattr(Repository, "read_config", blocked_read)
+    monkeypatch.setattr(runtime_module, "read_vault_yaml", blocked_read)
     started = time.monotonic()
     try:
         payload, failed = _call_tool(gateway, "recall", {"query": "calibration"}, capsys=capsys)
@@ -97,7 +99,7 @@ def test_fleet_config_invalidation_checks_file_identity_and_bounds_refresh(
     assert payload["degraded"]["notes"] == "source_timeout:notes"
     assert not payload["results"]
 
-    monkeypatch.setattr(Repository, "read_config", real_read)
+    monkeypatch.setattr(runtime_module, "read_vault_yaml", real_read)
     refreshed, failed = _call_tool(gateway, "recall", {"query": "calibration"}, capsys=capsys)
     assert not failed
     assert any(row["source"] == "notes" for row in refreshed["results"]), refreshed
