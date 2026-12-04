@@ -989,6 +989,14 @@ class Runtime:
             )
         return providers, configs
 
+    @staticmethod
+    def _recheck_builtin_fts_candidates(providers: Sequence[Any]) -> None:
+        from memfw.recall.builtin import FtsProvider
+
+        for provider in providers:
+            if isinstance(provider, FtsProvider):
+                provider.admit_cjk_candidates = True
+
     def recall_adapters(
         self, repository: Repository, *, taken: Sequence[str] = ()
     ) -> tuple[LoadedAdapter, ...]:
@@ -1296,16 +1304,22 @@ class Runtime:
         )
         taken = tuple(str(provider.name) for provider in providers)
         candidate_admit = None
+        candidate_admit_providers: frozenset[str] | None = None
         if wiring.adapters_in_primary:
             active_adapters, adapter_configs = self._adapter_providers(
                 repository, taken, provider_timeout, source_timeouts, inflight_cap,
             )
-            providers.extend(active_adapters)
-            configs.update(adapter_configs)
-            if active_adapters:
+            candidate_admit_providers = frozenset(
+                name for name, config in adapter_configs.items() if config.weight > 0.0
+            )
+            if candidate_admit_providers:
                 # Built-in CJK providers already use this admission for scoring.
                 # Apply it to the resolved adapter hits before RRF assigns ranks.
                 candidate_admit = cjk_id_admission(query, cjk_short_admission)
+                if candidate_admit is not None:
+                    self._recheck_builtin_fts_candidates(providers)
+            providers.extend(active_adapters)
+            configs.update(adapter_configs)
         filter_policy = self._filter_policy(
             policy_name,
             source=source,
@@ -1365,6 +1379,7 @@ class Runtime:
                 clock=lambda: moment,
                 admission=admission if catalog_database else None,
                 candidate_admit=candidate_admit,
+                candidate_admit_providers=candidate_admit_providers,
             )
 
         def recheck_catalog(
@@ -1761,6 +1776,7 @@ class Runtime:
             providers, configs = [], {}
 
         candidate_admit_for_query = None
+        candidate_admit_providers: frozenset[str] | None = None
         if wiring.adapters_in_primary or shadow:
             taken = tuple(str(provider.name) for provider in providers)
             if shadow:
@@ -1768,13 +1784,15 @@ class Runtime:
             active_adapters, adapter_configs = self._adapter_providers(
                 repository, taken, provider_timeout, source_timeouts, inflight_cap,
             )
+            if not shadow and cjk_short_admission is not None:
+                candidate_admit_providers = frozenset(
+                    name for name, config in adapter_configs.items() if config.weight > 0.0
+                )
+            if candidate_admit_providers and cjk_short_admission is not None:
+                candidate_admit_for_query = partial(cjk_id_admission, admission=cjk_short_admission)
+                self._recheck_builtin_fts_candidates(providers)
             providers.extend(active_adapters)
             configs.update(adapter_configs)
-            if (
-                not shadow and cjk_short_admission is not None
-                and any(config.weight > 0.0 for config in adapter_configs.values())
-            ):
-                candidate_admit_for_query = partial(cjk_id_admission, admission=cjk_short_admission)
         lifecycle = self.configured_lifecycle(repository, wiring=wiring)
         resolvers = default_resolvers(
             root,
@@ -1793,6 +1811,7 @@ class Runtime:
             fusion=wiring.fusion,
             fts_term_fallback=resolved_term_fallback,
             candidate_admit_for_query=candidate_admit_for_query,
+            candidate_admit_providers=candidate_admit_providers,
         )
 
     def _filter_policy(

@@ -197,6 +197,7 @@ class RecallKernel:
         total_timeout: float | None = None,
         fanout_limit: int | None = None,
         candidate_admit_for_query: Callable[[str], Callable[[str], bool] | None] | None = None,
+        candidate_admit_providers: frozenset[str] | None = None,
     ) -> None:
         resolved_fallback = resolve_fts_term_fallback(explicit=fts_term_fallback)
         env_set = bool(os.environ.get(FTS_TERM_FALLBACK_ENV))
@@ -221,6 +222,7 @@ class RecallKernel:
         self.fusion: FusionConfig = fusion if fusion is not None else FusionConfig()
         self.fts_term_fallback = resolved_fallback
         self.candidate_admit_for_query = candidate_admit_for_query
+        self.candidate_admit_providers = candidate_admit_providers
 
     def _is_zero_weight(self, name: str) -> bool:
         cfg = self.provider_configs.get(name)
@@ -462,6 +464,7 @@ class RecallKernel:
             kwargs["source_deadlines"] = dict(boundary.source_deadlines)
         if self.candidate_admit_for_query is not None:
             kwargs["candidate_admit"] = self.candidate_admit_for_query(query)
+            kwargs["candidate_admit_providers"] = self.candidate_admit_providers
         providers = _adapt_providers_for_mode(
             [self.providers[name] for name in names],
             boundary.filters.change_event_mode,

@@ -46,7 +46,7 @@ import re
 import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from typing import Any, Literal, Protocol
 
@@ -360,6 +360,7 @@ class Coordinator:
         inflight: InflightRegistry | None = None,
         admission: Callable[[MemoryMeta | None, FilterPolicy, datetime], Verdict] | None = None,
         candidate_admit: Callable[[str], bool] | None = None,
+        candidate_admit_providers: frozenset[str] | None = None,
         fanout_limit: int | None = None,
         deadline_monotonic: float | None = None,
         source_deadlines: Mapping[str, float] | None = None,
@@ -400,6 +401,7 @@ class Coordinator:
         self.metrics_sink = metrics_sink
         self.admission = admission
         self.candidate_admit = candidate_admit
+        self.candidate_admit_providers = candidate_admit_providers
         self.fanout_limit = fanout_limit
         self.last_metrics: RecallMetrics | None = None
         self._registry = inflight if inflight is not None else InflightRegistry()
@@ -507,22 +509,41 @@ class Coordinator:
         now = self.clock()
         verdicts: dict[str, Verdict] = {}
         change_event_ids: set[str] = set()
+        affected_sources: set[str] = set()
+        rejected_ids: set[str] = set()
         if self.candidate_admit is not None:
             # Resolve and apply the normal metadata policy before any caller I/O.
+            check_ids: dict[str, None] = {}
             for candidate in candidates:
                 resolved = resolutions.get((candidate.ref_kind, candidate.ref))
-                if isinstance(resolved, Resolution) and resolved.memory_id not in verdicts:
-                    verdicts[resolved.memory_id] = self._verdict(resolved, policy, now)
+                if not isinstance(resolved, Resolution):
+                    continue
+                memory_id = resolved.memory_id
+                if memory_id not in verdicts:
+                    verdicts[memory_id] = self._verdict(resolved, policy, now)
                     if resolved.meta is not None and resolved.meta.is_change_event:
-                        change_event_ids.add(resolved.memory_id)
-            admission_failure = self._apply_candidate_admission(
-                verdicts, self.candidate_admit, deadline=deadline,
+                        change_event_ids.add(memory_id)
+                if verdicts[memory_id].kept and (
+                    self.candidate_admit_providers is None
+                    or candidate.provider in self.candidate_admit_providers
+                ):
+                    check_ids[memory_id] = None
+                    affected_sources.add(candidate.provider)
+            rejected_ids, admission_failure = self._check_candidate_admission(
+                tuple(check_ids), self.candidate_admit, deadline=deadline,
             )
             if admission_failure:
                 resolver_degraded["candidate_admission"] = admission_failure
+                for name in affected_sources:
+                    outcomes[name].report = replace(
+                        outcomes[name].report,
+                        status=admission_failure, reason=f"candidate_admission_{admission_failure}",
+                    )
+                ok = [name for name in ok if name not in affected_sources]
         unresolved_refs: set[tuple[str, str]] = set()
         lists: list[tuple[str, list[str]]] = []
         first_candidate: dict[str, Candidate] = {}
+        scores_by_id: dict[str, dict[str, float]] = {}
         segment_verdicts: dict[str, Verdict] = {}
         segment_lists: list[tuple[str, list[str]]] = []
         segment_first: dict[str, tuple[Candidate, SegmentResolution]] = {}
@@ -560,11 +581,12 @@ class Coordinator:
                         and resolution.meta.is_change_event
                     ):
                         change_event_ids.add(memory_id)
-                if not verdict.kept:
+                if not verdict.kept or (name in affected_sources and memory_id in rejected_ids):
                     continue
                 if memory_id not in kept:
                     kept.append(memory_id)
                     first_candidate.setdefault(memory_id, candidate)
+                    scores_by_id.setdefault(memory_id, {})[name] = float(candidate.score)
             outcomes[name].report = _with(
                 outcomes[name].report, kept=len(kept) + len(kept_segments)
             )
@@ -574,6 +596,9 @@ class Coordinator:
         dropped: dict[str, int] = {}
         if unresolved_refs:
             dropped["unresolved"] = len(unresolved_refs)
+        admission_drops = rejected_ids.difference(first_candidate)
+        if admission_drops:
+            dropped["caller_admission"] = len(admission_drops)
         mismatch = 0
         for verdict in verdicts.values():
             if verdict.reason is not None:
@@ -599,13 +624,6 @@ class Coordinator:
             fused = rrf_fuse(
                 lists, weights=weights, item_weights=item_weights, k=self.rrf_k, limit=limit
             )
-        scores_by_id: dict[str, dict[str, float]] = {}
-        for name in ok:
-            for candidate in outcomes[name].candidates:
-                resolution = resolutions.get((candidate.ref_kind, candidate.ref))
-                if isinstance(resolution, Resolution):
-                    per = scores_by_id.setdefault(resolution.memory_id, {})
-                    per.setdefault(name, float(candidate.score))
         fail_closed = not ok
         segments: tuple[SegmentHit, ...] = ()
         if segment_lists and not fail_closed:
@@ -737,12 +755,11 @@ class Coordinator:
             return self.admission(meta, policy, now)
         return evaluate(meta, policy, now=now)
 
-    def _apply_candidate_admission(
-        self, verdicts: dict[str, Verdict], admit: Callable[[str], bool], *, deadline: float,
-    ) -> str:
-        identifiers = [memory_id for memory_id, verdict in verdicts.items() if verdict.kept]
+    def _check_candidate_admission(
+        self, identifiers: tuple[str, ...], admit: Callable[[str], bool], *, deadline: float,
+    ) -> tuple[set[str], Literal["timeout", "busy", "error"] | None]:
         if not identifiers:
-            return ""
+            return set(), None
         accepted: set[str] = set()
 
         def check() -> None:
@@ -752,19 +769,19 @@ class Coordinator:
                 if admit(memory_id):
                     accepted.add(memory_id)
 
-        failure = "timeout"
+        failure: Literal["timeout", "busy", "error"] | None = "timeout"
         if self.timer() < deadline:
             slot = self._spawn("resolver:candidate_admission", 1, check)
             if slot is None:
                 failure = "busy"
             elif slot.done.wait(min(MAX_WAIT_SECONDS, max(0.0, deadline - self.timer()))):
                 if slot.finished_at <= deadline:
-                    failure = "error" if slot.error is not None else ""
+                    failure = "error" if slot.error is not None else None
         # A late or failed batch cannot release partial admission results.
-        for memory_id in identifiers:
-            if failure or memory_id not in accepted:
-                verdicts[memory_id] = Verdict("caller_admission")
-        return failure
+        rejected = set(identifiers)
+        if failure is None:
+            rejected.difference_update(accepted)
+        return rejected, failure
 
     def _recall(
         self,

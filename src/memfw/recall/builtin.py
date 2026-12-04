@@ -71,6 +71,7 @@ from memfw.ports.privacy import (
 )
 from memfw.ports.searchable import is_change_event
 from memfw.ports.types import (
+    MEMORY_ID_RE,
     Availability,
     Candidate,
     ExtraValue,
@@ -881,6 +882,7 @@ class FtsProvider:
         term_fallback: str | None = None,
         cjk_short_clearance: frozenset[str] | None = None,
         cjk_short_admission: CjkShortAdmission | None = None,
+        admit_cjk_candidates: bool = False,
     ) -> None:
         self.term_fallback = resolve_fts_term_fallback(explicit=term_fallback)
         self.name = name
@@ -891,6 +893,7 @@ class FtsProvider:
         self.allowed_sources = tuple(allowed_sources)
         self.cjk_short_clearance = cjk_short_clearance
         self.cjk_short_admission = cjk_short_admission
+        self.admit_cjk_candidates = admit_cjk_candidates
         self.prepare = prepare
         self.observe = observe
         self.change_event_mode = _normalise_change_event_mode(
@@ -915,6 +918,7 @@ class FtsProvider:
             term_fallback=self.term_fallback,
             cjk_short_clearance=self.cjk_short_clearance,
             cjk_short_admission=self.cjk_short_admission,
+            admit_cjk_candidates=self.admit_cjk_candidates,
         )
         updated.projection_version = self.projection_version
         return updated
@@ -979,9 +983,19 @@ class FtsProvider:
             )
         if len(sources) > 1:
             merged.sort(key=lambda item: -float(item.get("score") or 0.0))
+        if self.admit_cjk_candidates:
+            # Alias rows can be appended after the lexical corpus admission.
+            admit = readonly.cjk_id_admission(query, self.cjk_short_admission)
+            if admit is not None:
+                merged = [
+                    item for item in merged
+                    if isinstance(identifier := item.get("id"), str)
+                    and MEMORY_ID_RE.fullmatch(identifier) and admit(identifier)
+                ]
+        page_items = merged[:page]
         if self.observe is not None:
-            self.observe(merged[:page], payloads)
-        return _candidates(self.name, merged[:page], why="lexical")
+            self.observe(page_items, payloads)
+        return _candidates(self.name, page_items, why="lexical")
 
 
 class HybridProvider:

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import time
 from datetime import UTC, datetime
 from pathlib import Path
 from threading import Event, Thread
@@ -11,10 +12,11 @@ from typing import Any
 import pytest
 
 from memfw.core.repository import Repository
-from memfw.index import MemoryIndex
+from memfw.index import MemoryIndex, readonly
 from memfw.mcp.server import Gateway
 from memfw.recall import Coordinator, FilterPolicy, MemoryMeta, RecallResult
 from memfw.runtime import recall_shadow
+from memfw.runtime import runtime as runtime_module
 from tests.test_cursor_081_shadowlog_hold import ONLY_IDS, _read_shadow_row
 from tests.test_recall_coordinator import FakeProvider, MetaResolver
 from tests.test_wire_fleet_notes_gateway import _call_tool
@@ -149,6 +151,78 @@ def test_resolved_candidate_admission_obeys_deadline_and_keeps_worker_slot() -> 
     finally:
         release.set()
         caller.join(2)
+
+
+@pytest.mark.parametrize("failure", ["busy", "error", "timeout"])
+def test_fleet_recall_reports_failed_adapter_admission_and_keeps_lexical_hit(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch,
+    failure: str,
+) -> None:
+    repo = Repository(tmp_path.resolve() / "vault", clock=lambda: datetime(2026, 2, 1, tzinfo=UTC))
+    repo.init()
+    repo.add("Lexical match", "迁移 Calibrator", memory_id="visible-lexical", privacy="public")
+    repo.add("Adapter match", "Standalone fixture", memory_id="visible-adapter", privacy="public")
+    older = Repository(repo.root, clock=lambda: datetime(2025, 1, 1, tzinfo=UTC))
+    older.add("Old alias", "Standalone fixture", memory_id="old-fts-alias", privacy="public")
+    _configure(repo, {"adapter_mode": "on", "adapters": [{
+        "factory": ONLY_IDS,
+        "options": {"name": "test-adapter", "ids": ["visible-adapter", "visible-lexical"]},
+    }]})
+    MemoryIndex(repo.index_path).rebuild(repo)
+    gateway = _gateway(repo)
+    request = {"query": "迁移 Calibrator", "since": "2026-01-01T00:00:00Z", "limit": 2}
+    search_vault = readonly.search_vault
+
+    def append_old_alias(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        result = search_vault(*args, **kwargs)
+        # Mimic an alias row appended after corpus admission inside the read-only search.
+        result["results"].append({"id": "old-fts-alias", "score": 1.0, "source": "manual"})
+        return result
+
+    monkeypatch.setattr(readonly, "search_vault", append_old_alias)
+    page, error = _call_tool(gateway, "recall", request, capsys=capsys)
+    assert not error and page["degraded"] == {}
+    assert {row["id"] for row in page["results"]} == {"visible-lexical", "visible-adapter"}
+
+    entered, release, finished = Event(), Event(), Event()
+
+    def fail_admission(_: str) -> bool:
+        if failure == "error":
+            raise OSError("synthetic hidden failure")
+        entered.set()
+        try:
+            assert release.wait(10)
+            return True
+        finally:
+            finished.set()
+
+    reserve_key = "resolver:candidate_admission"
+    if failure == "busy":
+        assert gateway.runtime.recall_inflight.reserve(reserve_key, 1)
+    else:
+        monkeypatch.setattr(runtime_module, "cjk_id_admission", lambda *_a, **_kw: fail_admission)
+    started = time.monotonic()
+    try:
+        page, error = _call_tool(gateway, "recall", request, capsys=capsys)
+        if failure == "timeout":
+            assert entered.is_set() and not finished.is_set()
+            assert time.monotonic() - started < 7
+    finally:
+        if failure == "busy":
+            gateway.runtime.recall_inflight.release(reserve_key)
+        release.set()
+        if entered.is_set():
+            assert finished.wait(2)
+
+    assert not error and page["ok"]
+    assert page["degraded"] == {"test-adapter": f"candidate_admission_{failure}"}
+    health = page["retrieval_health"]
+    assert f"source_{failure}:test-adapter" in health["reasons"]
+    assert health["by_source"]["memory"]["candidate_count"] == 1
+    assert [(row["id"], row["providers"]) for row in page["results"]] == [
+        ("visible-lexical", ["fts"]),
+    ]
+    assert "synthetic hidden failure" not in json.dumps(page)
 
 
 def test_fleet_recall_hung_log_keeps_main_slot_available(
