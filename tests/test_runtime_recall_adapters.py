@@ -144,6 +144,40 @@ def test_parse_and_load_directly(tmp_path: Path) -> None:
     assert loaded[0].provider.name == "stub" and loaded[0].weight == 1.0
 
 
+def test_adapter_factory_keeps_aliased_config_values_intact(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repository = _vault(tmp_path)
+    repository.config_path.write_text(
+        "mcp:\n"
+        "  notes_gateway:\n"
+        "    options: &shared\n"
+        "      labels: [second, first]\n"
+        "runtime:\n"
+        "  recall:\n"
+        "    adapters:\n"
+        f"      - factory: {STUB}\n"
+        "        options: *shared\n",
+        encoding="utf-8",
+    )
+    runtime = build_runtime(repository.root, record_access=False)
+    snapshot = runtime.vault_yaml_snapshot()
+    original_factory = stub.factory
+    seen = []
+
+    def normalize(settings: dict[str, Any]) -> Any:
+        labels = settings.pop("labels")
+        labels.sort()
+        seen.append(labels)
+        return original_factory(settings)
+
+    monkeypatch.setattr(stub, "factory", normalize)
+    runtime.recall_adapters(repository, vault_yaml=snapshot)
+
+    assert seen == [["first", "second"]]
+    assert snapshot.mcp["notes_gateway"]["options"]["labels"] == ["second", "first"]
+
+
 @pytest.mark.parametrize("value", [31, 10**399], ids=["over-cap", "400-digits"])
 def test_adapter_timeout_retains_typed_internal_diagnostic(value: int) -> None:
     with pytest.raises(RecallConfigError) as raised:

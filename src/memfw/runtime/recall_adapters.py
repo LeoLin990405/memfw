@@ -36,6 +36,7 @@ import importlib
 import math
 import re
 from collections.abc import Callable, Mapping, Sequence
+from copy import deepcopy
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Final
@@ -173,8 +174,9 @@ def load_adapters(
     loaded: list[LoadedAdapter] = []
     for entry in entries:
         factory = import_factory(entry.factory)
-        settings = {**entry.options, "vault": str(root), "embedder": embedder}
         try:
+            # Factories may normalize nested values that YAML shares with other sections.
+            settings = {**deepcopy(entry.options), "vault": str(root), "embedder": embedder}
             provider = factory(settings)
         except Exception:  # noqa: BLE001 - an adapter's message never reaches the caller
             raise RecallAdapterError("factory_error") from None
