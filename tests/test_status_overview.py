@@ -3,9 +3,13 @@
 from __future__ import annotations
 
 import json
+import subprocess
+import sys
 import threading
 import time
+from datetime import datetime
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -29,14 +33,15 @@ def test_status_full_init(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> No
     assert result.exit_code == 0, result.output
     payload = json.loads(result.stdout)
     assert payload["schema"] == "status-overview/1"
-    assert payload["overall"] == "ok"
-    assert payload["reasons"] == []
-    assert set(payload) == {"schema", "overall", "reasons", *SECTIONS}
-    for name in SECTIONS:
-        assert isinstance(payload[name]["reasons"], list)
-    assert payload["conversations"]["state"] == payload["notes"]["state"] == "absent"
-    assert payload["cost"]["state"] == "unknown"
-    assert payload["retrieval"] == {"state": "not_probed", "reasons": []}
+    assert payload["overall"] == {"state": "ok", "reasons": []}
+    assert set(payload) == {"schema", "generated_at", "overall", "segments"}
+    assert datetime.fromisoformat(payload["generated_at"]).utcoffset().total_seconds() == 0
+    assert tuple(payload["segments"]) == SECTIONS
+    assert [section["state"] for section in payload["segments"].values()] == [
+        "ok", "absent", "absent", "ok", "absent", "ok", "not_probed", "unknown",
+    ]
+    for section in payload["segments"].values():
+        assert set(section) == {"state", "reasons", "data"}
 
 
 def test_status_full_deadline_and_error_isolate_sections(
@@ -45,17 +50,19 @@ def test_status_full_deadline_and_error_isolate_sections(
     from memfw.runtime import status_overview
 
     release = threading.Event()
-    slow_started = threading.Event()
+    order: list[str] = []
 
     def slow(_root: Path) -> dict[str, Any]:
-        slow_started.set()
+        order.append("memories")
         release.wait(10)
         return {"state": "ok", "reasons": []}
 
     def broken(_root: Path) -> dict[str, Any]:
+        order.append("conversations")
         raise ValueError("synthetic exception body must never reach the caller")
 
     def healthy(_root: Path) -> dict[str, Any]:
+        order.append("healthy")
         return {"state": "ok", "reasons": [], "notes": 3}
 
     def forbidden(_root: Path) -> dict[str, Any]:
@@ -63,24 +70,28 @@ def test_status_full_deadline_and_error_isolate_sections(
 
     collectors = dict.fromkeys(SECTIONS, healthy)
     collectors.update(memories=slow, conversations=broken, retrieval=forbidden)
-    monkeypatch.setattr(status_overview, "_section_collectors", lambda: collectors)
+    monkeypatch.setattr(status_overview, "_section_collectors", lambda **_: collectors)
     started = time.monotonic()
     try:
         result = CliRunner().invoke(app, [
             "status", "--full", "--json", "--deadline-ms", "200", "--root", str(tmp_path),
         ])
         elapsed = time.monotonic() - started
-        assert slow_started.is_set()
+        assert order == ["memories", "conversations", *["healthy"] * 5]
         assert elapsed < 1.5
         assert result.exit_code == 2, result.output
         assert "synthetic exception body" not in result.output
         payload = json.loads(result.stdout)
-        assert payload["overall"] == "error"
-        assert payload["reasons"] == ["collection_failed", "deadline"]
-        assert payload["memories"] == {"state": "degraded", "reasons": ["deadline"]}
-        assert payload["conversations"] == {"state": "error", "reasons": ["collection_failed"]}
-        assert payload["notes"]["notes"] == 3
-        assert payload["retrieval"]["state"] == "not_probed"
+        assert payload["overall"] == {
+            "state": "error", "reasons": ["conversations:corrupt", "memories:deadline"],
+        }
+        sections = payload["segments"]
+        assert sections["memories"] == {"state": "degraded", "reasons": ["deadline"]}
+        assert sections["conversations"] == {
+            "state": "error", "reasons": ["corrupt"], "data": {},
+        }
+        assert sections["notes"]["data"]["notes"] == 3
+        assert sections["retrieval"]["state"] == "not_probed"
     finally:
         release.set()
 
@@ -97,26 +108,109 @@ def test_status_full_probe_exit_and_indented_output(
 
     def probe(root: Path) -> dict[str, Any]:
         calls.append(root)
-        return {"state": "degraded", "reasons": ["source_timeout"]}
+        return {"state": "degraded", "reasons": ["source_degraded:notes"]}
 
     collectors = dict.fromkeys(SECTIONS, healthy)
     collectors["retrieval"] = probe
-    monkeypatch.setattr(status_overview, "_section_collectors", lambda: collectors)
+    monkeypatch.setattr(status_overview, "_section_collectors", lambda **_: collectors)
     result = CliRunner().invoke(app, ["status", "--full", "--probe", "--root", str(tmp_path)])
     assert result.exit_code == 1, result.output
     assert calls == [tmp_path]
     assert '\n  "schema"' in result.stdout
     payload = json.loads(result.stdout)
-    assert payload["overall"] == "degraded"
-    assert payload["reasons"] == ["source_timeout"]
+    assert payload["overall"] == {
+        "state": "degraded", "reasons": ["retrieval:source_degraded:notes"],
+    }
 
 
-@pytest.mark.parametrize("value", ["0", "60001"])
-def test_status_full_rejects_out_of_range_deadline(value: str) -> None:
-    result = CliRunner().invoke(app, ["status", "--full", "--json", "--deadline-ms", value])
+def test_status_shares_remaining_time_in_order_after_setup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from memfw.runtime import status_overview
+
+    clock = 0.0
+    calls: list[tuple[str, float]] = []
+
+    def prepare(*, runs: int, now: datetime):
+        nonlocal clock
+        assert runs == 23
+        clock += 20
+        return {name: name for name in SECTIONS}
+
+    def collect(_root: Path, name: str, until: float, delay_ms: int):
+        nonlocal clock
+        calls.append((name, until - clock))
+        assert delay_ms == 0
+        clock += 0.5 if name == "memories" else 0
+        return {"state": "ok", "reasons": []}
+
+    monkeypatch.setattr(status_overview, "time", SimpleNamespace(monotonic=lambda: clock))
+    monkeypatch.setattr(status_overview, "_section_collectors", prepare)
+    monkeypatch.setattr(status_overview, "_collect_before", collect)
+    result = CliRunner().invoke(app, ["status", "--full", "--probe", "--runs", "23"])
+    assert result.exit_code == 0, result.output
+    assert [name for name, _ in calls] == list(SECTIONS)
+    assert [budget for _, budget in calls] == pytest.approx(
+        [5 / 8, *(4.5 / sections for sections in range(7, 0, -1))]
+    )
+
+
+@pytest.mark.parametrize(
+    ("options", "code"),
+    [
+        (["--full", "--deadline-ms", "0"], "invalid_deadline_ms"),
+        (["--full", "--deadline-ms", "60001"], "invalid_deadline_ms"),
+        (["--full", "--deadline-ms", "/private/status.deadline.test"], "invalid_deadline_ms"),
+        (["--full", "--deadline-ms"], "invalid_status_arguments"),
+        (["--full", "--runs", "0"], "invalid_runs"),
+        (["--full", "--runs", "101"], "invalid_runs"),
+        (["--full", "--runs", "1.5"], "invalid_runs"),
+        (["--full", "--unknown=private.status.host"], "invalid_status_arguments"),
+        (["--probe"], "requires_full"),
+        (["--deadline-ms", "5000"], "requires_full"),
+        (["--runs", "20"], "requires_full"),
+        (["--watch"], "requires_full"),
+    ],
+)
+def test_status_argument_errors_are_one_line(options: list[str], code: str) -> None:
+    result = CliRunner().invoke(app, ["status", *options], env={"FORCE_COLOR": "1"})
     assert result.exit_code == 2
-    assert "Invalid value for" in result.output
-    assert "range" in result.output
+    assert result.stdout == ""
+    assert result.stderr == f"error: {code}\n"
+
+
+@pytest.mark.parametrize("testing", ["0", "1"])
+def test_status_deadline_is_a_process_exit(tmp_path: Path, testing: str) -> None:
+    root = tmp_path / "synthetic-vault"
+    Repository(root).init()
+    started = time.monotonic()
+    result = subprocess.run(
+        [
+            sys.executable, "-c", "from memfw.cli import app; app(prog_name='memfw')",
+            "status", "--full", "--json",
+            "--root", str(root), "--deadline-ms", "1000",
+        ],
+        env={
+            "HOME": str(tmp_path / "home"),
+            "TMPDIR": str(tmp_path),
+            "MEMFW_TESTING": testing,
+            "MEMFW_STATUS_SLOW_SEGMENT": "memories:10000",
+        },
+        capture_output=True,
+        text=True,
+        timeout=3,
+        check=False,
+    )
+    assert time.monotonic() - started < 3
+    assert result.returncode == int(testing), result.stderr
+    assert result.stderr == ""
+    sections = json.loads(result.stdout)["segments"]
+    if testing == "1":
+        assert sections["memories"] == {"state": "degraded", "reasons": ["deadline"]}
+    else:
+        assert sections["memories"]["state"] == "ok"
+    assert sections["tiers"]["state"] == "ok"
+    assert sections["cost"]["state"] == "unknown"
 
 
 def test_status_full_canary_and_vault_snapshot(
@@ -187,4 +281,6 @@ def test_status_full_canary_and_vault_snapshot(
     assert snapshot() == before
     for text in (*canaries, calls[0]):
         assert text not in offline.output + probed.output
-    assert json.loads(probed.stdout)["retrieval"]["state"] == "degraded"
+    retrieval = json.loads(probed.stdout)["segments"]["retrieval"]
+    assert retrieval["state"] == "degraded"
+    assert retrieval["reasons"] == ["source_degraded:<host>"]

@@ -173,7 +173,7 @@ def test_corrupt_sqlite_source_is_error(vault: Repository, filename: str) -> Non
     broken.write_bytes(b"synthetic broken SQLite")
     before = _snapshot(vault.root)
     collector = collect_catalog if filename == "catalog.sqlite3" else collect_notes
-    assert collector(vault.root) == {"state": "error", "reasons": ["collection_failed"]}
+    assert collector(vault.root) == {"state": "error", "reasons": ["corrupt"]}
     assert _snapshot(vault.root) == before
 
 
@@ -216,7 +216,10 @@ def test_committed_offline_wal_is_unavailable_without_creating_sidecars(
         shutil.copyfile(f"{producer}-wal", f"{target}-wal")
     before = _snapshot(vault.root)
     collector = collect_catalog if filename == "catalog.sqlite3" else collect_notes
-    assert collector(vault.root) == {"state": "degraded", "reasons": ["source_unavailable"]}
+    expected = ("error", "corrupt") if filename == ".memfw-notes.sqlite" else (
+        "degraded", "unreadable",
+    )
+    assert collector(vault.root) == {"state": expected[0], "reasons": [expected[1]]}
     assert _snapshot(vault.root) == before
     # Recovery belongs to the source owner. Run it against the synthetic
     # fixture only, then verify that the regular immutable read sees the row.
@@ -248,7 +251,7 @@ def test_sqlite_change_during_read_discards_snapshot(
         return result
 
     monkeypatch.setattr(NotesIndex, "read_status", change_after_read)
-    assert collect_notes(vault.root) == {"state": "degraded", "reasons": ["source_unavailable"]}
+    assert collect_notes(vault.root) == {"state": "error", "reasons": ["corrupt"]}
 
 
 def test_local_sections_report_corrupt_event_log_without_repair(vault: Repository) -> None:
@@ -261,7 +264,7 @@ def test_local_sections_report_corrupt_event_log_without_repair(vault: Repositor
     vault.events_path.write_text("Synthetic invalid event", encoding="utf-8")
     before = _snapshot(vault.root)
     for collector in (collect_candidates, collect_memories, collect_tiers):
-        assert collector(vault.root) == {"state": "error", "reasons": ["collection_failed"]}
+        assert collector(vault.root) == {"state": "error", "reasons": ["corrupt"]}
     assert _snapshot(vault.root) == before
 
 
@@ -312,7 +315,7 @@ def test_notes_vec_index_without_extension_is_unavailable(
 
     monkeypatch.setattr(NotesIndex, "_load_vec", lambda _index, _connection: None)
     before = _snapshot(vault.root)
-    assert collect_notes(vault.root) == {"state": "degraded", "reasons": ["source_unavailable"]}
+    assert collect_notes(vault.root) == {"state": "error", "reasons": ["corrupt"]}
     assert _snapshot(vault.root) == before
 
 

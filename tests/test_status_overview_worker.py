@@ -58,7 +58,7 @@ def test_missing_and_corrupt_worker_state(vault: tuple[Path, WorkState]) -> None
     work.path.parent.mkdir()
     work.path.write_text(CANARY, encoding="utf-8")
     for collect in (collect_conversations, collect_cost):
-        assert collect(root) == {"state": "error", "reasons": ["collection_failed"]}
+        assert collect(root) == {"state": "error", "reasons": ["corrupt"]}
 
 
 def test_reports_output_rates_and_preserves_only_typed_metadata(
@@ -113,8 +113,8 @@ def test_reports_output_rates_and_preserves_only_typed_metadata(
 
     before = _files(root.parent)
     result = collect_conversations(root)
-    assert result["state"] == "degraded"
-    assert result["reasons"] == ["worker_degraded"]
+    assert result["state"] == "ok"
+    assert result["reasons"] == []
     assert result["last_run"] == {
         "started_at": stamp.isoformat(),
         "finished_at": stamp.isoformat(),
@@ -128,6 +128,11 @@ def test_reports_output_rates_and_preserves_only_typed_metadata(
     assert result["failed_jobs"] == {"chunk_summary": {"backend_refused": 1}, "other": {"other": 1}}
     assert result["jobs"] == {"chunk_summary:failed": 1, "other:failed": 1}
     assert result["episodes"] == {"other": 1}
+    shorter = collect_conversations(root, runs=1)
+    assert shorter["recent_runs"]["n"] == 1
+    assert shorter["issue_rates"]["truncated"] == {"count": 3, "share": 0.03}
+    longer = collect_conversations(root, runs=21)
+    assert longer["issue_rates"]["not_json"]["count"] == 200
     assert CANARY not in json.dumps(result)
     assert _files(root.parent) == before
 
@@ -143,10 +148,14 @@ def test_cost_windows_use_only_recorded_typed_usage(vault: tuple[Path, WorkState
             (
                 (today, RunReport(tokens=27).as_dict()),
                 (today - timedelta(days=1), {"tokens": 19, "cost_usd": 0.2}),
-                (today - timedelta(days=2), {"tokens": 0, "cost_usd": 0.1}),
+                (today - timedelta(days=2), {
+                    "backend_usage": {"tokens_in": 1, "tokens_out": 4, "cost_usd": 0.1},
+                }),
                 (today, {"tokens": True, "cost_usd": CANARY}),
                 (today, {"tokens": -1, "cost_usd": -0.5}),
-                (today, {"input_tokens": 11, "output_tokens": 22, "cost_usd": float("inf")}),
+                (today, {
+                    "backend_usage": {"tokens_in": 0, "tokens_out": 0, "cost_usd": float("inf")},
+                }),
                 (today - timedelta(days=8), {"tokens": 300, "cost_usd": 99}),
                 (now + timedelta(days=1), {"tokens": 400, "cost_usd": 99}),
             )
@@ -156,8 +165,8 @@ def test_cost_windows_use_only_recorded_typed_usage(vault: tuple[Path, WorkState
     assert collect_cost(root) == {
         "state": "ok",
         "reasons": [],
-        "utc_day": {"tokens": 27, "cost_usd": None},
-        "last_7_days": {"tokens": 46, "cost_usd": 0.3},
+        "utc_day": {"tokens": 0, "cost_usd": None},
+        "last_7_days": {"tokens": 5, "cost_usd": 0.1},
     }
     assert _files(root.parent) == before
 
@@ -210,7 +219,7 @@ def test_wal_mode_leaves_files_unchanged(vault: tuple[Path, WorkState]) -> None:
     with closing(sqlite3.connect(work.path)) as connection:
         assert connection.execute("PRAGMA journal_mode=WAL").fetchone()[0] == "wal"
     before = _files(root.parent)
-    assert collect_conversations(root)["state"] == "ok"
+    assert collect_conversations(root)["reasons"] == ["no_runs"]
     assert collect_cost(root)["state"] == "unknown"
     assert _files(root.parent) == before
     with closing(sqlite3.connect(work.path)) as connection:
@@ -219,6 +228,11 @@ def test_wal_mode_leaves_files_unchanged(vault: tuple[Path, WorkState]) -> None:
         connection.commit()
         before = _files(root.parent)
         for collect in (collect_conversations, collect_cost):
-            assert collect(root) == {"state": "degraded", "reasons": ["source_unavailable"]}
+            assert collect(root) == {"state": "degraded", "reasons": ["unreadable"]}
         assert _files(root.parent) == before
-    assert collect_cost(root)["utc_day"]["tokens"] == 7
+    assert collect_cost(root) == {
+        "state": "unknown",
+        "reasons": [],
+        "utc_day": {"tokens": None, "cost_usd": None},
+        "last_7_days": {"tokens": None, "cost_usd": None},
+    }

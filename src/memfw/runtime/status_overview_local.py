@@ -40,9 +40,11 @@ def _collect(reader: Callable[[], dict[str, Any] | None]) -> dict[str, Any]:
     try:
         fields = reader()
     except (ImportError, StatusDatabaseUnavailable):
-        return {"state": "degraded", "reasons": ["source_unavailable"]}
-    except (MemfwError, OSError, ValueError, sqlite3.Error):
-        return {"state": "error", "reasons": ["collection_failed"]}
+        return {"state": "degraded", "reasons": ["unreadable"]}
+    except OSError:
+        return {"state": "error", "reasons": ["unreadable"]}
+    except (MemfwError, ValueError, sqlite3.Error):
+        return {"state": "error", "reasons": ["corrupt"]}
     if fields is None:
         return {"state": "absent", "reasons": []}
     return {"state": "ok", "reasons": [], **fields}
@@ -110,7 +112,10 @@ def _read_memories(root: Path) -> dict[str, Any]:
         "layers": {layer.value: status["layers"][layer.value] for layer in Layer},
         "tiers": {tier.value: status["tiers"][tier.value] for tier in Tier},
         "index_exists": status["index_exists"],
-        "log": {"event_count": status["log"]["event_count"], "head": status["log"]["head"]},
+        "log": {
+            "event_count": status["log"]["event_count"],
+            "head": _digest_or_none(status["log"]["head"]),
+        },
     }
 
 
@@ -138,7 +143,15 @@ def _read_notes(root: Path) -> dict[str, Any] | None:
 
 
 def collect_notes(root: Path) -> dict[str, Any]:
-    return _collect(lambda: _read_notes(root))
+    try:
+        fields = _read_notes(root)
+    except (StatusDatabaseUnavailable, ImportError, OSError, ValueError, sqlite3.Error):
+        return {"state": "error", "reasons": ["corrupt"]}
+    return (
+        {"state": "absent", "reasons": []}
+        if fields is None
+        else {"state": "ok", "reasons": [], **fields}
+    )
 
 
 def _read_tiers(root: Path) -> dict[str, Any]:

@@ -14,8 +14,16 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, Any, Literal, NoReturn
 
 import typer
+from typer.core import TyperCommand
+
+try:
+    from typer._click.exceptions import UsageError
+except ImportError:  # Typer versions that still use external Click.
+    from click.exceptions import UsageError  # type: ignore[import-not-found, no-redef]
 
 if TYPE_CHECKING:
+    from typer._click import Context as _StatusParseContext
+
     from .runtime import Runtime
 
 from . import __version__
@@ -4286,7 +4294,24 @@ def recall_command(
     _echo_recall_response(runtime, payload, as_json)
 
 
-@app.command("status")
+def _status_argument_error(code: str) -> NoReturn:
+    typer.echo(f"error: {code}", err=True)
+    raise typer.Exit(2)
+
+
+class _StatusCommand(TyperCommand):
+    def parse_args(self, ctx: _StatusParseContext, args: list[str]) -> list[str]:
+        try:
+            return super().parse_args(ctx, args)
+        except UsageError as exc:
+            name = exc.param.name if isinstance(exc, typer.BadParameter) and exc.param else None
+            code = {"deadline_ms": "invalid_deadline_ms", "runs": "invalid_runs"}.get(
+                name or "", "invalid_status_arguments"
+            )
+            _status_argument_error(code)
+
+
+@app.command("status", cls=_StatusCommand)
 def status_command(
     root: Annotated[Path, typer.Option("--root", "-r", help="memfw vault root")] = Path("."),
     as_json: Annotated[bool, typer.Option("--json", help="Print JSON output")] = False,
@@ -4295,14 +4320,25 @@ def status_command(
     ] = False,
     probe: Annotated[bool, typer.Option("--probe", help="Probe recall health with --full")] = False,
     deadline_ms: Annotated[
-        int, typer.Option("--deadline-ms", min=1, max=60_000, help="Overview budget in ms")
-    ] = 5_000,
+        int | None, typer.Option("--deadline-ms", min=1, max=60_000, help="Budget in ms (5000)")
+    ] = None,
+    runs: Annotated[
+        int | None, typer.Option("--runs", min=1, max=100, help="Recent worker runs (20)")
+    ] = None,
+    watch: Annotated[bool, typer.Option("--watch", hidden=True)] = False,
 ) -> None:
     """Report visible memory and change-event counts and log status."""
+    if not full and (probe or deadline_ms is not None or runs is not None or watch):
+        _status_argument_error("requires_full")
+    if watch:
+        _status_argument_error("invalid_status_arguments")
     if full:
         from .runtime.status_overview import collect_overview
 
-        overview, code = collect_overview(root, probe=probe, deadline_ms=deadline_ms)
+        overview, code = collect_overview(
+            root, probe=probe, deadline_ms=deadline_ms or 5_000, runs=runs or 20,
+            now=invocation.injected_now(),
+        )
         typer.echo(json.dumps(overview, ensure_ascii=False, indent=None if as_json else 2))
         if code:
             raise typer.Exit(code)

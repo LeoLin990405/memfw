@@ -17,7 +17,9 @@ from ..core.errors import MemfwError
 from ..core.status_sqlite import StatusDatabaseUnavailable
 
 
-def collect_conversations(root: Path) -> dict[str, Any]:
+def collect_conversations(
+    root: Path, *, runs: int = 20, now: datetime | None = None,
+) -> dict[str, Any]:
     try:
         config, vault = read_config(root)
         expected = expect_backend(config)
@@ -26,37 +28,31 @@ def collect_conversations(root: Path) -> dict[str, Any]:
         if not isinstance(spec, str):
             raise ConversationError("conversations.backend must be a string")
         result = WorkState(state_path(config, vault=vault)).status(
+            now=now,
+            runs=runs,
             overview=True,
             expected_backend=expected,
             backend_spec=spec,
         )
     except StatusDatabaseUnavailable:
-        return {"state": "degraded", "reasons": ["source_unavailable"]}
-    except (ConversationError, MemfwError, OSError, sqlite3.Error, TypeError, ValueError):
-        return {"state": "error", "reasons": ["collection_failed"]}
+        return {"state": "degraded", "reasons": ["unreadable"]}
+    except OSError:
+        return {"state": "error", "reasons": ["unreadable"]}
+    except (ConversationError, MemfwError, sqlite3.Error, TypeError, ValueError):
+        return {"state": "error", "reasons": ["corrupt"]}
 
     if result["state"] == "absent":
         result["reasons"] = []
         return result
 
-    reasons = []
     if result.pop("backend_not_in_use"):
-        reasons.append("backend_not_in_use")
-    if result["recent_runs"]["degraded_or_refused"]:
-        reasons.append("worker_degraded")
-    if result.get("worker_starved"):
-        reasons.append("worker_starved")
-    return {**result, "state": "degraded" if reasons else "ok", "reasons": reasons}
+        return {**result, "state": "degraded", "reasons": ["backend_not_in_use"]}
+    return {**result, "state": "ok", "reasons": ["no_runs"] if result["last_run"] is None else []}
 
 
-def collect_cost(root: Path) -> dict[str, Any]:
-    """Sum observed usage by UTC run start date and the last seven days.
-
-    The worker persists ``RunReport.tokens`` as a combined token count. It can
-    include estimates when backend usage was unavailable. Only an explicit
-    ``cost_usd`` in a run report counts as a comparable monetary amount.
-    """
-    now = datetime.now(UTC)
+def collect_cost(root: Path, *, now: datetime | None = None) -> dict[str, Any]:
+    """Sum recorded backend usage by UTC run start date and the last seven days."""
+    now = (now or datetime.now(UTC)).astimezone(UTC)
     midnight = now.replace(hour=0, minute=0, second=0, microsecond=0)
     week_start = now - timedelta(days=7)
     today, week = _UsageTotal(), _UsageTotal()
@@ -74,19 +70,24 @@ def collect_cost(root: Path) -> dict[str, Any]:
                     if stamp is None or not week_start <= stamp <= now:
                         continue
                     report = _status_run_report(row["report"], strict=True)
-                    week.add(report)
+                    usage = report.get("backend_usage")
+                    if not isinstance(usage, dict):
+                        continue
+                    week.add(usage)
                     if stamp >= midnight:
-                        today.add(report)
+                        today.add(usage)
     except StatusDatabaseUnavailable:
-        return {"state": "degraded", "reasons": ["source_unavailable"]}
-    except (ConversationError, MemfwError, OSError, sqlite3.Error, TypeError, ValueError):
-        return {"state": "error", "reasons": ["collection_failed"]}
+        return {"state": "degraded", "reasons": ["unreadable"]}
+    except OSError:
+        return {"state": "error", "reasons": ["unreadable"]}
+    except (ConversationError, MemfwError, sqlite3.Error, TypeError, ValueError):
+        return {"state": "error", "reasons": ["corrupt"]}
 
     week_totals = week.as_dict()
     recorded = any(value is not None for value in week_totals.values())
     return {
         "state": "ok" if recorded else "unknown",
-        "reasons": [] if recorded else ["usage_unrecorded"],
+        "reasons": [],
         "utc_day": today.as_dict(),
         "last_7_days": week_totals,
     }
@@ -97,11 +98,12 @@ class _UsageTotal:
         self.tokens: int | None = None
         self.cost_usd: Decimal | None = None
 
-    def add(self, report: dict[str, Any]) -> None:
-        tokens = report.get("tokens")
-        if type(tokens) is int and tokens >= 0:
-            self.tokens = (self.tokens or 0) + tokens
-        cost = report.get("cost_usd")
+    def add(self, usage: dict[str, Any]) -> None:
+        for key in ("tokens_in", "tokens_out"):
+            tokens = usage.get(key)
+            if type(tokens) is int and tokens >= 0:
+                self.tokens = (self.tokens or 0) + tokens
+        cost = usage.get("cost_usd")
         if type(cost) in (int, float):
             amount = Decimal(str(cost))
             if amount.is_finite() and amount >= 0:

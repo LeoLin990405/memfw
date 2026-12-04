@@ -63,7 +63,8 @@ def test_uses_public_recall_once_and_publishes_only_safe_health(vault, monkeypat
     assert report == {
         "state": "degraded",
         "mode": "fallback",
-        "reasons": ["route_fallback", "source_error"],
+        "reasons": ["source_degraded:notes"],
+        "health_reasons": ["route_fallback", "source_error"],
         "elapsed_ms": report["elapsed_ms"],
         "by_source": {
             "notes": {
@@ -117,7 +118,8 @@ def test_missing_projection_is_unavailable_and_does_not_trigger_writes(vault, mo
     before = _snapshot(vault.root)
     report = collect_retrieval(vault.root)
     assert report["state"] == "degraded"
-    assert "source_unavailable" in report["reasons"]
+    assert report["reasons"] == ["source_degraded:fts"]
+    assert "source_unavailable" in report["health_reasons"]
     assert _snapshot(vault.root) == before
 
 
@@ -162,6 +164,7 @@ def test_configured_safe_notes_source_is_called_and_failure_is_sanitized(
     assert calls[0][0] == "query"
     assert QUERY in json.dumps(calls[0][1])
     assert report["state"] == "degraded"
+    assert report["reasons"] == ["source_degraded:qmd-notes"]
     assert report["by_source"]["notes"]["reasons"] == ["all_sources_failed", "source_error"]
     assert CANARY not in json.dumps(report)
     assert capsys.readouterr() == ("", "")
@@ -267,7 +270,7 @@ def test_healthy_lexical_source_reports_an_empty_synthetic_lookup(vault):
     assert report["mode"] == "empty"
     # The overall public signal includes a missing embedder. The FTS source
     # itself answered the query successfully with no matches.
-    assert "semantic_unavailable" in report["reasons"]
+    assert "semantic_unavailable" in report["health_reasons"]
     assert report["by_source"]["memory"]["mode"] == "empty"
     assert report["by_source"]["memory"]["reasons"] == ["no_match"]
 
