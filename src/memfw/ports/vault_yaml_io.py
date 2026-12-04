@@ -71,11 +71,9 @@ def inspect_generation(root: Path) -> tuple[VaultYamlGeneration | None, VaultYam
         return None, "config_unreadable"
 
 
-def read_config_bytes(
-    root: Path,
+def _open_snapshot(
+    root: Path, *, read_content: bool,
 ) -> tuple[bytes | None, VaultYamlGeneration | None, VaultYamlError]:
-    """Read exact bytes and verify the opened regular file within a fixed buffer."""
-
     path = root.expanduser() / "vault.yaml"
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     try:
@@ -88,7 +86,7 @@ def read_config_bytes(
     try:
         try:
             generation, error = _inspect(os.fstat(fd))
-            if error:
+            if error or not read_content:
                 return None, generation, error
             raw = bytearray()
             while len(raw) <= MAX_VAULT_YAML_BYTES:
@@ -105,6 +103,21 @@ def read_config_bytes(
     except OSError:
         return None, None, "config_unreadable"
     return bytes(raw), generation, ""
+
+
+def verify_readable_generation(root: Path) -> tuple[VaultYamlGeneration | None, VaultYamlError]:
+    """Verify an open for reading before an already parsed generation is reused."""
+
+    _, generation, error = _open_snapshot(root, read_content=False)
+    return generation, error
+
+
+def read_config_bytes(
+    root: Path,
+) -> tuple[bytes | None, VaultYamlGeneration | None, VaultYamlError]:
+    """Read exact bytes and verify the opened regular file within a fixed buffer."""
+
+    return _open_snapshot(root, read_content=True)
 
 
 @dataclass(frozen=True, slots=True)

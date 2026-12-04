@@ -367,7 +367,7 @@ def test_fleet_recall_rejects_invalid_generation_and_recovers(
     assert updated is not None and updated.total_timeout_seconds == 1.75
 
 
-@pytest.mark.parametrize("kind", ["oversized", "symlink", "timeout-boolean"])
+@pytest.mark.parametrize("kind", ["oversized", "symlink", "open-denied", "timeout-boolean"])
 def test_fleet_notes_and_recall_reject_the_same_generation_and_recover(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
     kind: str,
@@ -397,12 +397,20 @@ def test_fleet_notes_and_recall_reject_the_same_generation_and_recover(
     check_valid_requests()
     calls = gateway._notes_gateway.calls.copy()
     assert "search" in calls and "read" in calls
+    real_open = os.open
     if kind == "oversized":
         config.write_bytes(valid + b"#" + b"x" * (1_048_576 - len(valid)))
     elif kind == "symlink":
         original = config.with_suffix(".old")
         config.replace(original)
         config.symlink_to(original)
+    elif kind == "open-denied":
+        def deny_config_read(path: Any, flags: int, *args: Any, **kwargs: Any) -> int:
+            if Path(path) == config and flags & os.O_ACCMODE == os.O_RDONLY:
+                raise PermissionError("synthetic configuration read denial")
+            return real_open(path, flags, *args, **kwargs)
+
+        monkeypatch.setattr(os, "open", deny_config_read)
     else:
         config.write_bytes(valid.replace(b"timeout_seconds: 1", b"timeout_seconds: true"))
 
@@ -418,9 +426,12 @@ def test_fleet_notes_and_recall_reject_the_same_generation_and_recover(
         assert rejected_recall["degraded"] == {"memory": "config_error", "notes": "config_error"}
     assert gateway._notes_gateway.calls == calls
 
-    restored = config.with_suffix(".restored")
-    restored.write_bytes(valid)
-    restored.replace(config)
+    if kind == "open-denied":
+        monkeypatch.setattr(os, "open", real_open)
+    else:
+        restored = config.with_suffix(".restored")
+        restored.write_bytes(valid)
+        restored.replace(config)
     check_valid_requests()
     gateway.close_notes_gateway()
 

@@ -45,7 +45,7 @@ from memfw.ports.fts import (
 )
 from memfw.ports.privacy import admits, effective_level, legacy_default_from_config, privacy_value
 from memfw.ports.usage import UsageSignal, UsageSink
-from memfw.ports.vault_yaml_io import adapter_vault_config
+from memfw.ports.vault_yaml_io import adapter_vault_config, verify_readable_generation
 from memfw.ports.write_gate import WriteGateHook, WriteGateMode
 from memfw.recall.coordinator import MAX_LIMIT, CandidateAdmission, InflightRegistry
 from memfw.retrieval.health import HEALTH_KEY, from_context_pack, from_memory_search
@@ -370,7 +370,7 @@ class Runtime:
     def vault_yaml_snapshot(
         self, root: Path | None = None, *, startup_snapshot: VaultYamlSnapshot | None = None,
     ) -> VaultYamlSnapshot:
-        """Share a parsed generation with live readers after checking file identity."""
+        """Share a parsed generation after checking file identity and readability."""
 
         root = self.root if root is None else root
         with self._vault_yaml_lock:
@@ -379,7 +379,14 @@ class Runtime:
                 return observed
             cached = self._vault_yaml_cache
             if cached is not None and cached.generation == observed.generation:
-                return cached
+                if cached is startup_snapshot:
+                    return cached
+                current_generation, error = verify_readable_generation(root)
+                if error or current_generation is None:
+                    return VaultYamlSnapshot(error_code=error)
+                if current_generation == cached.generation:
+                    return cached
+                observed = VaultYamlSnapshot(generation=current_generation)
             snapshot = read_vault_yaml(root) if startup_snapshot is None else startup_snapshot
             if snapshot.error_code and snapshot.generation is None:
                 return snapshot
