@@ -1141,6 +1141,15 @@ class Runtime:
         except (MemfwError, OSError, ValueError, TypeError, OverflowError):
             raise RecallConfigError("bad_config") from None
         wiring = parse_wiring(config, root=root)
+        if wiring.adapter_mode == "shadow":
+            # Reject invalid timeouts before serving a main page. Factory
+            # loading and other adapter failures remain part of the shadow job.
+            try:
+                parse_entries(config)
+            except RecallConfigError:
+                raise
+            except (RecallAdapterError, OverflowError):
+                pass
         if self._lifecycle_source_override is not None:
             wiring = replace(wiring, lifecycle_source=self._lifecycle_source_override)
         return wiring
