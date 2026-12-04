@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 from datetime import UTC, datetime
 from pathlib import Path
-from threading import Event
+from threading import Event, Thread
 from typing import Any
 
 import pytest
@@ -13,8 +13,10 @@ import pytest
 from memfw.core.repository import Repository
 from memfw.index import MemoryIndex
 from memfw.mcp.server import Gateway
+from memfw.recall import Coordinator, FilterPolicy, MemoryMeta, RecallResult
 from memfw.runtime import recall_shadow
 from tests.test_cursor_081_shadowlog_hold import ONLY_IDS, _read_shadow_row
+from tests.test_recall_coordinator import FakeProvider, MetaResolver
 from tests.test_wire_fleet_notes_gateway import _call_tool
 
 
@@ -70,6 +72,83 @@ def test_fleet_two_stage_cjk_scores_ignore_excluded_adapter_candidate(
 
     assert search("fts") == baseline_fts
     assert search("two_stage") == baseline_two_stage
+
+
+def test_fleet_recall_cjk_since_admission_precedes_kernel_limit(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str],
+) -> None:
+    repo = Repository(tmp_path.resolve() / "vault", clock=lambda: datetime(2026, 2, 1, tzinfo=UTC))
+    repo.init()
+    repo.add("Lexical match", "迁移 Calibrator", memory_id="visible-lexical", privacy="public")
+    repo.add("Adapter match", "Standalone fixture", memory_id="visible-adapter", privacy="public")
+    old_ids = [f"old-{index:02d}" for index in range(19)]
+    _configure(repo, {"adapter_mode": "on", "adapters": [{
+        "factory": ONLY_IDS, "weight": 1.0,
+        "options": {"name": "test-adapter", "ids": [*old_ids, "visible-adapter"]},
+    }]})
+    gateway = _gateway(repo)
+
+    def recall() -> list[tuple[str, float, tuple[str, ...]]]:
+        page, error = _call_tool(gateway, "recall", {
+            "query": "迁移 Calibrator", "since": "2026-01-01T00:00:00Z", "limit": 2,
+        }, capsys=capsys)
+        assert not error and page["ok"], page
+        return [(row["id"], row["score"], tuple(row["providers"])) for row in page["results"]]
+
+    MemoryIndex(repo.index_path).rebuild(repo)
+    baseline = recall()
+    assert {row[0] for row in baseline} == {"visible-lexical", "visible-adapter"}
+    assert any(row[0] == "visible-adapter" and row[2] == ("test-adapter",) for row in baseline)
+
+    older = Repository(repo.root, clock=lambda: datetime(2025, 1, 1, tzinfo=UTC))
+    for identifier in old_ids:
+        older.add("Old match", "迁移 Calibrator", memory_id=identifier, privacy="public")
+    MemoryIndex(repo.index_path).rebuild(repo)
+
+    assert recall() == baseline
+
+
+def test_resolved_candidate_admission_obeys_deadline_and_keeps_worker_slot() -> None:
+    entered, release, completed = Event(), Event(), Event()
+    attempted: list[str] = []
+    results: list[RecallResult] = []
+
+    def admit(memory_id: str) -> bool:
+        attempted.append(memory_id)
+        entered.set()
+        assert release.wait(5)
+        return True
+
+    coordinator = Coordinator(
+        [FakeProvider("fts", ["mismatch", "valid"], lexical=True)],
+        resolvers={"memory_id": MetaResolver({
+            "mismatch": MemoryMeta(memory_id="other", tenant="", source="manual"),
+            "valid": MemoryMeta(memory_id="valid", tenant="", source="manual"),
+        })},
+        candidate_admit=admit,
+        total_timeout=0.4,
+    )
+
+    def search() -> None:
+        try:
+            results.append(coordinator.search("迁移 Calibrator", policy=FilterPolicy()))
+        finally:
+            completed.set()
+
+    caller = Thread(target=search, daemon=True)
+    caller.start()
+    try:
+        assert entered.wait(1.5)
+        assert completed.wait(1.5)
+        assert results[0].ids == []
+        assert results[0].labels.resolvers_degraded == {"candidate_admission": "timeout"}
+        again = coordinator.search("迁移 Calibrator", policy=FilterPolicy())
+        assert again.ids == []
+        assert again.labels.resolvers_degraded == {"candidate_admission": "busy"}
+        assert attempted == ["valid"]
+    finally:
+        release.set()
+        caller.join(2)
 
 
 def test_fleet_recall_hung_log_keeps_main_slot_available(

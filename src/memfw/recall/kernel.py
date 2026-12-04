@@ -196,6 +196,7 @@ class RecallKernel:
         fts_term_fallback: str | None = None,
         total_timeout: float | None = None,
         fanout_limit: int | None = None,
+        candidate_admit_for_query: Callable[[str], Callable[[str], bool] | None] | None = None,
     ) -> None:
         resolved_fallback = resolve_fts_term_fallback(explicit=fts_term_fallback)
         env_set = bool(os.environ.get(FTS_TERM_FALLBACK_ENV))
@@ -219,6 +220,7 @@ class RecallKernel:
         self.fanout_limit = fanout_limit
         self.fusion: FusionConfig = fusion if fusion is not None else FusionConfig()
         self.fts_term_fallback = resolved_fallback
+        self.candidate_admit_for_query = candidate_admit_for_query
 
     def _is_zero_weight(self, name: str) -> bool:
         cfg = self.provider_configs.get(name)
@@ -458,6 +460,8 @@ class RecallKernel:
             kwargs["deadline_monotonic"] = boundary.deadline_monotonic
         if boundary.source_deadlines:
             kwargs["source_deadlines"] = dict(boundary.source_deadlines)
+        if self.candidate_admit_for_query is not None:
+            kwargs["candidate_admit"] = self.candidate_admit_for_query(query)
         providers = _adapt_providers_for_mode(
             [self.providers[name] for name in names],
             boundary.filters.change_event_mode,

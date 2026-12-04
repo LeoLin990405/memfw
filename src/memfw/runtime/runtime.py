@@ -11,6 +11,7 @@ import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -1759,6 +1760,7 @@ class Runtime:
         else:
             providers, configs = [], {}
 
+        candidate_admit_for_query = None
         if wiring.adapters_in_primary or shadow:
             taken = tuple(str(provider.name) for provider in providers)
             if shadow:
@@ -1768,6 +1770,11 @@ class Runtime:
             )
             providers.extend(active_adapters)
             configs.update(adapter_configs)
+            if (
+                not shadow and cjk_short_admission is not None
+                and any(config.weight > 0.0 for config in adapter_configs.values())
+            ):
+                candidate_admit_for_query = partial(cjk_id_admission, admission=cjk_short_admission)
         lifecycle = self.configured_lifecycle(repository, wiring=wiring)
         resolvers = default_resolvers(
             root,
@@ -1785,6 +1792,7 @@ class Runtime:
             fanout_limit=fanout,
             fusion=wiring.fusion,
             fts_term_fallback=resolved_term_fallback,
+            candidate_admit_for_query=candidate_admit_for_query,
         )
 
     def _filter_policy(

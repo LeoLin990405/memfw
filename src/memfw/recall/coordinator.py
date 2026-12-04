@@ -502,13 +502,24 @@ class Coordinator:
                 started=started,
             )
         ok = [name for name in tried if outcomes[name].report.status == "ok"]
-        resolutions, resolver_degraded = self._resolve(
-            [candidate for name in ok for candidate in outcomes[name].candidates],
-            deadline=deadline,
-        )
+        candidates = [candidate for name in ok for candidate in outcomes[name].candidates]
+        resolutions, resolver_degraded = self._resolve(candidates, deadline=deadline)
         now = self.clock()
         verdicts: dict[str, Verdict] = {}
         change_event_ids: set[str] = set()
+        if self.candidate_admit is not None:
+            # Resolve and apply the normal metadata policy before any caller I/O.
+            for candidate in candidates:
+                resolved = resolutions.get((candidate.ref_kind, candidate.ref))
+                if isinstance(resolved, Resolution) and resolved.memory_id not in verdicts:
+                    verdicts[resolved.memory_id] = self._verdict(resolved, policy, now)
+                    if resolved.meta is not None and resolved.meta.is_change_event:
+                        change_event_ids.add(resolved.memory_id)
+            admission_failure = self._apply_candidate_admission(
+                verdicts, self.candidate_admit, deadline=deadline,
+            )
+            if admission_failure:
+                resolver_degraded["candidate_admission"] = admission_failure
         unresolved_refs: set[tuple[str, str]] = set()
         lists: list[tuple[str, list[str]]] = []
         first_candidate: dict[str, Candidate] = {}
@@ -542,11 +553,6 @@ class Coordinator:
                 verdict = verdicts.get(memory_id)
                 if verdict is None:
                     verdict = self._verdict(resolution, policy, now)
-                    if (
-                        verdict.kept and self.candidate_admit is not None
-                        and not self.candidate_admit(memory_id)
-                    ):
-                        verdict = Verdict("caller_admission")
                     verdicts[memory_id] = verdict
                     if (
                         verdict.kept
@@ -730,6 +736,35 @@ class Coordinator:
         if self.admission is not None:
             return self.admission(meta, policy, now)
         return evaluate(meta, policy, now=now)
+
+    def _apply_candidate_admission(
+        self, verdicts: dict[str, Verdict], admit: Callable[[str], bool], *, deadline: float,
+    ) -> str:
+        identifiers = [memory_id for memory_id, verdict in verdicts.items() if verdict.kept]
+        if not identifiers:
+            return ""
+        accepted: set[str] = set()
+
+        def check() -> None:
+            for memory_id in identifiers:
+                if self.timer() >= deadline:
+                    return
+                if admit(memory_id):
+                    accepted.add(memory_id)
+
+        failure = "timeout"
+        if self.timer() < deadline:
+            slot = self._spawn("resolver:candidate_admission", 1, check)
+            if slot is None:
+                failure = "busy"
+            elif slot.done.wait(min(MAX_WAIT_SECONDS, max(0.0, deadline - self.timer()))):
+                if slot.finished_at <= deadline:
+                    failure = "error" if slot.error is not None else ""
+        # A late or failed batch cannot release partial admission results.
+        for memory_id in identifiers:
+            if failure or memory_id not in accepted:
+                verdicts[memory_id] = Verdict("caller_admission")
+        return failure
 
     def _recall(
         self,
