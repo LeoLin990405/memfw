@@ -1,0 +1,206 @@
+"""Second-phase status fields from a synthetic vault and worker state."""
+
+from __future__ import annotations
+
+import json
+import os
+import sqlite3
+from contextlib import closing
+from datetime import UTC, datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any
+
+import pytest
+from typer.testing import CliRunner
+
+from memfw.cli import app
+from memfw.conversations.worker import WorkState
+from memfw.core.models import Event, EventKind
+from memfw.core.repository import Repository
+from memfw.meta import SourceContext, list_batch_candidates, stage_write
+from memfw.notes.index import NotesIndex
+
+NOW = datetime(2026, 12, 4, 12, tzinfo=UTC)
+
+
+@pytest.fixture
+def repository(tmp_path: Path) -> Repository:
+    repo = Repository(tmp_path / "vault", clock=lambda: NOW)
+    repo.init()
+    return repo
+
+
+def _overview(repository: Repository, *options: str) -> dict[str, Any]:
+    result = CliRunner().invoke(app, [
+        "--now", NOW.isoformat(), "status", "--full", "--json", "--root", str(repository.root),
+        *options,
+    ])
+    assert result.exit_code == 0, result.output
+    assert result.stderr == ""
+    payload = json.loads(result.stdout)
+    assert payload["generated_at"] == NOW.isoformat()
+    return payload["segments"]
+
+
+def test_memory_event_window_and_unresolved_conflicts(
+    repository: Repository, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    left = repository.add("Left", "Synthetic claim one.")
+    right = repository.add("Right", "Synthetic claim two.")
+    repository.update(left.id, title="Revised left")
+    question = {"question": "Which claim is current?", "conflicts": [left.id, right.id]}
+    repository.add("Open", "", memory_type="open-question", open_question=question)
+    resolved = repository.add("Resolved", "", memory_type="open-question", open_question=question)
+    repository.resolve_open_question(resolved.id, right.id)
+
+    initial, *events = repository.events()
+    synthetic = [
+        initial.model_copy(update={"timestamp": NOW - timedelta(days=7)}),
+        initial.model_copy(update={"timestamp": NOW - timedelta(days=7, microseconds=1)}),
+        initial.model_copy(update={"timestamp": NOW + timedelta(microseconds=1)}),
+        *events,
+    ]
+    for days_ago, lifecycle in ((2, "retired"), (1, "retired"), (0, "active"), (0, "retired")):
+        synthetic.append(Event(
+            event_id=f"sample-{len(synthetic)}", kind=EventKind.UPDATE, memory_id=left.id,
+            timestamp=NOW - timedelta(days=days_ago), actor="human", event_hash="a" * 64,
+            details={"lifecycle": lifecycle},
+        ))
+    monkeypatch.setattr(Repository, "events", lambda _repo: synthetic)
+    data = _overview(repository)["memories"]["data"]
+    assert data["changed_7d"] == {"added": 4, "updated": 6, "retired": 2}
+    assert data["conflicts_open"] == 1
+
+
+def test_notes_index_fields_use_vault_database_and_count_unembedded_sections(
+    repository: Repository, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cwd = tmp_path / "elsewhere"
+    cwd.mkdir()
+    (cwd / ".memfw-notes.sqlite").write_text("unrelated synthetic file", encoding="utf-8")
+    monkeypatch.chdir(cwd)
+    root = tmp_path / "notes"
+    root.mkdir()
+    (root / "notes.md").write_text("# Title\n\nExample note.\n", encoding="utf-8")
+    path = repository.root / ".memfw-notes.sqlite"
+    NotesIndex(path).index(root)
+    with closing(sqlite3.connect(path)) as connection, connection:
+        connection.execute("CREATE TABLE section_vectors(section_id INTEGER PRIMARY KEY)")
+        connection.execute("INSERT INTO section_vectors VALUES (999)")
+    os.utime(path, (NOW.timestamp(), NOW.timestamp()))
+    data = _overview(repository)["notes"]["data"]
+    assert data["index"] == {
+        "notes": 1,
+        "sections": data["sections"],
+        "last_indexed_at": NOW.isoformat(),
+        "pending_embeddings": data["sections"],
+    }
+    assert data["sections"] >= 1
+    assert data["vectors"] == 1
+
+
+def test_candidates_match_default_review_list_and_floor_age(repository: Repository) -> None:
+    for name, age in (("pending", 10.75), ("expired", 31), ("new", 1)):
+        staged = stage_write(
+            repository.root,
+            {"entry_path": "remember", "title": name, "content": f"# {name}\n\nSynthetic note."},
+            context=SourceContext(source_app="claude"),
+            now=NOW - timedelta(days=age),
+        )
+        assert staged.staged
+        if name == "pending":
+            candidate = repository.root / staged.staged_path
+            candidate.write_text(
+                candidate.read_text(encoding="utf-8").replace("+00:00", ""),
+                encoding="utf-8",
+            )
+    records = list_batch_candidates(repository.root, now=NOW)
+    assert len(records) == 2
+    data = _overview(repository)["candidates"]["data"]
+    assert data["pending_count"] == len(records)
+    assert data["oldest_age_days"] == 10
+
+
+def _work(repository: Repository) -> WorkState:
+    path = repository.root.parent / "worker.sqlite"
+    with repository.config_path.open("a", encoding="utf-8") as config:
+        config.write(f"\nconversation_worker:\n  state_path: {path}\n")
+    return WorkState(path)
+
+
+def _run(connection: sqlite3.Connection, run_id: str, stamp: datetime, **report: Any) -> None:
+    finish = stamp + timedelta(minutes=1)
+    connection.execute(
+        "INSERT INTO runs (run_id, started_at, finished_at, status, report) VALUES (?, ?, ?, ?, ?)",
+        (
+            run_id, stamp.isoformat(), finish.isoformat(), report.get("status", "ok"),
+            json.dumps(report),
+        ),
+    )
+
+
+def test_backend_health_uses_report_window_and_all_historical_failed_jobs(
+    repository: Repository,
+) -> None:
+    work = _work(repository)
+    recent = NOW - timedelta(minutes=2)
+    with work.open() as connection:
+        _run(connection, "r3", recent, backend="extractive", jobs={"session_summary:done": 3})
+        _run(connection, "r2", recent - timedelta(hours=1), backend="deepseek:deepseek-flash",
+             jobs={"chunk_summary:done": 7}, errors={"truncated": 3, "backend_budget": 1})
+        _run(connection, "r1", recent - timedelta(days=10), backend="deepseek:deepseek-flash",
+             jobs={"session_summary:done": 99})
+        connection.executemany(
+            "INSERT INTO jobs (job_id, kind, app, session_id, fingerprint, chunk_start, chunk_end,"
+            " status, created_at, updated_at, tried_run)"
+            " VALUES (?, 'chunk_summary', '', '', '', 0, 0, ?, '', '', ?)",
+            [("a", "failed", "r1"), ("b", "pending", ""), ("c", "running", "r3")],
+        )
+    data = _overview(repository, "--runs", "2")["conversations"]["data"]
+    assert data["backends"] == [
+        {
+            "id": "deepseek:deepseek-flash", "queue": {"pending": 0, "running": 0, "failed": 1},
+            "runs": {"n": 1, "done": 7, "issues": 3, "success_rate": 0.7},
+            "last_run": {
+                "finished_at": (recent - timedelta(minutes=59)).isoformat(), "state": "ok",
+            },
+        },
+        {
+            "id": "extractive", "queue": {"pending": 1, "running": 1, "failed": 0},
+            "runs": {"n": 1, "done": 3, "issues": 0, "success_rate": 1.0},
+            "last_run": {"finished_at": (recent + timedelta(minutes=1)).isoformat(), "state": "ok"},
+        },
+    ]
+    assert data["bad_output_share"] == 0.2308
+    assert data["summary_failed"] == 1
+
+
+def test_cost_backend_totals_are_utc_and_ids_are_redacted(repository: Repository) -> None:
+    work = _work(repository)
+    utc_midnight = NOW.replace(hour=0)
+    first = {"tokens_in": 0, "tokens_out": 23, "cost_usd": 0.1}
+    second = {"tokens_in": 100, "tokens_out": 4, "cost_usd": 0.2}
+    host = "synthetic-private-id.example.test"
+    path = "/synthetic/private/status-backend"
+    key = "ghp_" + "A7" * 18
+    with work.open() as connection:
+        _run(connection, "r1", utc_midnight.astimezone(timezone(timedelta(hours=-3))),
+             backend="deepseek:deepseek-flash", backend_usage=first)
+        _run(connection, "r2", utc_midnight - timedelta(seconds=1),
+             backend="deepseek:deepseek-flash", backend_usage=second)
+        _run(connection, "r3", NOW - timedelta(days=7, seconds=1),
+             backend="not-in-window", backend_usage=second)
+        _run(connection, "r4", NOW - timedelta(hours=1), backend=host, backend_usage=second)
+        _run(connection, "r5", NOW - timedelta(hours=1), backend=path, backend_usage=second)
+        _run(connection, "r6", NOW - timedelta(hours=1), backend=key, backend_usage=second)
+        _run(connection, "r7", NOW - timedelta(hours=1), backend="legacy", tokens=7, cost_usd=1)
+    segments = _overview(repository, "--runs", "1")
+    data = segments["cost"]["data"]
+    assert segments["cost"]["state"] == "ok"
+    assert data["by_backend"]["deepseek:deepseek-flash"] == {
+        "today": first,
+        "last_7d": {"tokens_in": 100, "tokens_out": 27, "cost_usd": 0.3},
+    }
+    assert set(data["by_backend"]) == {"deepseek:deepseek-flash", "<root>", "<host>", "other"}
+    for secret in (host, path, key):
+        assert secret not in json.dumps(segments)

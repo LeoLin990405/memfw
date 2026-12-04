@@ -1175,9 +1175,12 @@ class NotesIndex:
                 # A portable index can be reopened where sqlite-vec is installed.
                 vector_table = "section_vectors"
         vectors = 0
+        pending = 0
         if not overview or self._has_table(connection, vector_table):
             try:
                 vectors = connection.execute(f"SELECT COUNT(*) FROM {vector_table}").fetchone()[0]
+                if overview:
+                    pending = self._pending_vectors(connection, vector_table)
             except sqlite3.OperationalError:
                 if overview:
                     raise
@@ -1192,6 +1195,7 @@ class NotesIndex:
             "vectors": vectors,
             "fts_tokenizer": self.fts_tokenizer,
             "vec_enabled": self.vec_enabled,
+            **({"pending_embeddings": pending} if overview else {}),
             **meta,
         }
 
@@ -1471,9 +1475,13 @@ class NotesIndex:
             table = "vec_sections" if self.vec_enabled else "section_vectors"
             if not self._has_table(connection, table):
                 return 0
-            row = connection.execute(
-                f"SELECT COUNT(*) FROM sections WHERE id NOT IN (SELECT section_id FROM {table})"
-            ).fetchone()
+            return self._pending_vectors(connection, table)
+
+    @staticmethod
+    def _pending_vectors(connection: sqlite3.Connection, table: str) -> int:
+        row = connection.execute(
+            f"SELECT COUNT(*) FROM sections WHERE id NOT IN (SELECT section_id FROM {table})"
+        ).fetchone()
         return int(row[0] or 0)
 
     def _fts_terms(self, needle: str) -> list[str]:

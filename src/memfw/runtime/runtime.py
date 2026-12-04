@@ -895,14 +895,20 @@ class Runtime:
                 require=self.require_visible,
             )
 
-    def status(self, repository: Repository) -> dict[str, Any]:
+    def status(
+        self, repository: Repository, *, overview_at: datetime | None = None,
+    ) -> dict[str, Any]:
         """``memory_status``: visible memories per layer and tier, and the log head."""
 
         from .memories import vault_status
 
         snapshot = self.vault_yaml_snapshot(repository.root)
         snapshot.checked_config()
-        return vault_status(repository, visible=partial(self._visible, vault_yaml=snapshot))
+        return vault_status(
+            repository,
+            visible=partial(self._visible, vault_yaml=snapshot),
+            overview_at=overview_at,
+        )
 
     # --- conversations and history (A3b) ----------------------------------------
 

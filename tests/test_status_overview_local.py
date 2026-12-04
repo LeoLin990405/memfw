@@ -82,6 +82,8 @@ def test_vault_metrics_and_candidate_age_are_read_only(vault: Repository) -> Non
         "oldest_pending_days": 4,
         "approved": 0,
         "rejected": 0,
+        "pending_count": 0,
+        "oldest_age_days": None,
     }
     assert _snapshot(vault.root) == before
 
@@ -309,8 +311,13 @@ def test_notes_vec_index_without_extension_is_unavailable(
         connection.enable_load_extension(True)
         sqlite_vec.load(connection)
         connection.enable_load_extension(False)
-        connection.execute("CREATE VIRTUAL TABLE vec_sections USING vec0(embedding FLOAT[2])")
-        connection.execute("INSERT INTO vec_sections(embedding) VALUES ('[0.5, 0.5]')")
+        connection.execute(
+            "CREATE VIRTUAL TABLE vec_sections USING vec0(section_id INTEGER PRIMARY KEY,"
+            " embedding FLOAT[2])"
+        )
+        connection.execute(
+            "INSERT INTO vec_sections(section_id, embedding) VALUES (1, '[0.5, 0.5]')"
+        )
     assert collect_notes(vault.root)["vectors"] == 1
 
     monkeypatch.setattr(NotesIndex, "_load_vec", lambda _index, _connection: None)

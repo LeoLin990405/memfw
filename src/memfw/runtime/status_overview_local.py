@@ -20,6 +20,7 @@ from memfw.core.status_sqlite import (
     open_status_database,
     status_file_signature,
 )
+from memfw.meta import list_batch_candidates
 from memfw.notes.index import FTS_TOKENIZERS, NotesIndex
 from memfw.ports.privacy import parse_clearance
 from memfw.runtime import build_runtime
@@ -79,7 +80,7 @@ def _check_markdown(repository: Repository) -> None:
         raise IntegrityError("Vault contains unreadable memory Markdown")
 
 
-def _read_memories(root: Path) -> dict[str, Any]:
+def _read_memories(root: Path, now: datetime) -> dict[str, Any]:
     repository = open_vault(root)
     runtime = build_runtime(
         repository.root,
@@ -105,13 +106,15 @@ def _read_memories(root: Path) -> dict[str, Any]:
         )
 
     with _guard_files(source_paths):
-        status = runtime.status(repository)
+        status = runtime.status(repository, overview_at=now)
         _check_markdown(repository)
     return {
         **{key: status[key] for key in _MEMORY_COUNTS},
         "layers": {layer.value: status["layers"][layer.value] for layer in Layer},
         "tiers": {tier.value: status["tiers"][tier.value] for tier in Tier},
         "index_exists": status["index_exists"],
+        "changed_7d": status["changed_7d"],
+        "conflicts_open": status["conflicts_open"],
         "log": {
             "event_count": status["log"]["event_count"],
             "head": _digest_or_none(status["log"]["head"]),
@@ -119,8 +122,8 @@ def _read_memories(root: Path) -> dict[str, Any]:
     }
 
 
-def collect_memories(root: Path) -> dict[str, Any]:
-    return _collect(lambda: _read_memories(root))
+def collect_memories(root: Path, *, now: datetime | None = None) -> dict[str, Any]:
+    return _collect(lambda: _read_memories(root, now or datetime.now(UTC)))
 
 
 def _read_notes(root: Path) -> dict[str, Any] | None:
@@ -128,10 +131,17 @@ def _read_notes(root: Path) -> dict[str, Any] | None:
     if status_file_signature(path, regular_only=True) is None:
         return None
     with open_status_database(path) as connection:
+        indexed_at = datetime.fromtimestamp(path.stat().st_mtime, UTC).isoformat()
         status = NotesIndex(path).read_status(connection, overview=True)
     output = {
         key: status[key]
         for key in ("exists", "notes", "sections", "vectors", "vec_enabled")
+    }
+    output["index"] = {
+        "notes": status["notes"],
+        "sections": status["sections"],
+        "last_indexed_at": indexed_at,
+        "pending_embeddings": status["pending_embeddings"],
     }
     tokenizer = status.get("fts_tokenizer")
     if tokenizer in FTS_TOKENIZERS:
@@ -241,19 +251,31 @@ def collect_catalog(root: Path) -> dict[str, Any]:
     return _collect(lambda: _read_catalog(root))
 
 
-def _read_candidates(root: Path) -> dict[str, Any]:
+def _read_candidates(root: Path, now: datetime) -> dict[str, Any]:
     from memfw.runtime.fleet_compat import FleetCompatEngine
 
     repository = open_vault(root)
     with _guard_files(lambda: (*_log_paths(repository), repository.root / "_candidates")):
         status, _ = FleetCompatEngine._candidates_stats_with_age(repository, strict=True)
+        records = list_batch_candidates(repository.root, now=now)
+    ages = []
+    for record in records:
+        try:
+            created_at = datetime.fromisoformat(record.created_at)
+        except ValueError:
+            continue
+        if created_at.tzinfo is None:
+            created_at = created_at.replace(tzinfo=UTC)
+        ages.append((now - created_at).days)
     return {
         **_nonnegative_counts(status, ("pending_total", "approved", "rejected")),
         "oldest_pending_days": _nonnegative_counts(status, ("oldest_pending_days",)).get(
             "oldest_pending_days"
         ),
+        "pending_count": len(records),
+        "oldest_age_days": max(ages, default=None),
     }
 
 
-def collect_candidates(root: Path) -> dict[str, Any]:
-    return _collect(lambda: _read_candidates(root))
+def collect_candidates(root: Path, *, now: datetime | None = None) -> dict[str, Any]:
+    return _collect(lambda: _read_candidates(root, now or datetime.now(UTC)))

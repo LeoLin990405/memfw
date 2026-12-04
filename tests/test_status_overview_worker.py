@@ -167,6 +167,12 @@ def test_cost_windows_use_only_recorded_typed_usage(vault: tuple[Path, WorkState
         "reasons": [],
         "utc_day": {"tokens": 0, "cost_usd": None},
         "last_7_days": {"tokens": 5, "cost_usd": 0.1},
+        "by_backend": {
+            "other": {
+                "today": {"tokens_in": 0, "tokens_out": 0, "cost_usd": None},
+                "last_7d": {"tokens_in": 1, "tokens_out": 4, "cost_usd": 0.1},
+            },
+        },
     }
     assert _files(root.parent) == before
 
@@ -235,4 +241,5 @@ def test_wal_mode_leaves_files_unchanged(vault: tuple[Path, WorkState]) -> None:
         "reasons": [],
         "utc_day": {"tokens": None, "cost_usd": None},
         "last_7_days": {"tokens": None, "cost_usd": None},
+        "by_backend": {},
     }

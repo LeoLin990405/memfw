@@ -39,9 +39,11 @@ from __future__ import annotations
 
 import fcntl
 import hashlib
+import ipaddress
 import json
 import os
 import re
+import socket
 import sqlite3
 import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
@@ -53,6 +55,7 @@ from typing import Any
 from urllib.parse import quote
 
 from ..history.injected import has_content, strip_structural
+from ..history.redact import has_secret
 from ..ports.claims import ClaimEvidence, ClaimStager, ClaimVerifier, StagedClaim
 from ..ports.models import (
     TAG_PROMPT_VERSION,
@@ -265,6 +268,79 @@ def _overview_last_run(row: sqlite3.Row | None) -> dict[str, Any] | None:
         stamp = _parse_ts(value) if isinstance(value, str) else None
         safe[key] = stamp.astimezone(UTC).isoformat() if stamp else None
     return safe
+
+
+_BACKEND_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}")
+_BACKEND_HOST = re.compile(r"(?:[a-z0-9-]+\.)+[a-z]{2,63}", re.IGNORECASE)
+_BACKEND_SECRET = re.compile(r"(?:^|[:/])(?:sk-|gh[pousr]_|akia)", re.IGNORECASE)
+_REPORT_BACKEND = (
+    "CASE WHEN json_valid(report) THEN CASE WHEN json_type(report, '$.backend') = 'text'"
+    " THEN json_extract(report, '$.backend') END END"
+)
+_OVERVIEW_RUN_ORDER = "julianday(started_at) DESC, started_at DESC, run_id DESC"
+
+
+def _overview_backend_id(value: object) -> str | None:
+    if not isinstance(value, str) or not value:
+        return None
+    if value.startswith(("/", "\\")) or re.search(r"[a-zA-Z]:[/\\]|(?:^|:)/", value):
+        if "://" not in value:
+            return "<root>"
+    try:
+        ipaddress.ip_address(value)
+    except ValueError:
+        pass
+    else:
+        return "<host>"
+    labels = re.split(r"[:/]", value)
+    hostname = socket.gethostname().casefold()
+    if "://" in value or any(
+        label.casefold() in {"localhost", hostname, hostname.partition(".")[0]}
+        or _BACKEND_HOST.fullmatch(label)
+        for label in labels
+    ):
+        return "<host>"
+    if not _BACKEND_ID.fullmatch(value) or _BACKEND_SECRET.search(value) or has_secret(value):
+        return "other"
+    return value
+
+
+def _overview_backends(connection: sqlite3.Connection) -> dict[str, dict[str, Any]]:
+    backends: dict[str, dict[str, Any]] = {}
+    for row in connection.execute(
+        f"SELECT finished_at, status, {_REPORT_BACKEND} AS backend"
+        f" FROM runs ORDER BY {_OVERVIEW_RUN_ORDER}"
+    ):
+        backend = _overview_backend_id(row["backend"])
+        if backend is None or backend in backends:
+            continue
+        finished = _parse_ts(row["finished_at"])
+        backends[backend] = {
+            "id": backend,
+            "queue": {"pending": 0, "running": 0, "failed": 0},
+            "runs": {"n": 0, "done": 0, "issues": 0, "success_rate": 0.0},
+            "last_run": {
+                "finished_at": finished.astimezone(UTC).isoformat() if finished else None,
+                "state": _overview_label(row["status"], _RUN_STATUSES),
+            },
+        }
+    default_backend = next(iter(backends), None)
+    if default_backend is None:
+        return backends
+    # Older state files can predate tried_run. Jobs without a recorded
+    # association belong to the shared queue shown under the latest backend.
+    has_tried_run = any(
+        row["name"] == "tried_run" for row in connection.execute("PRAGMA table_info(jobs)")
+    )
+    joined = "LEFT JOIN runs ON runs.run_id = jobs.tried_run" if has_tried_run else ""
+    backend_column = _REPORT_BACKEND if has_tried_run else "NULL"
+    for row in connection.execute(
+        f"SELECT jobs.status, {backend_column} AS backend, COUNT(*) AS n FROM jobs {joined}"
+        " WHERE jobs.status IN ('pending', 'running', 'failed') GROUP BY jobs.status, backend"
+    ):
+        backend = _overview_backend_id(row["backend"]) or default_backend
+        backends[backend]["queue"][row["status"]] += int(row["n"])
+    return backends
 
 
 class WorkState:
@@ -503,8 +579,12 @@ class WorkState:
             }
         failed_jobs: dict[str, dict[str, int]] = {}
         backend_not_in_use = False
+        backends: dict[str, dict[str, Any]] = {}
+        run_order = _OVERVIEW_RUN_ORDER if overview else "started_at DESC"
         with self.open_readonly(overview=overview) as connection:
             if connection is None:
+                if overview:
+                    activity["backends"] = []
                 return {"state": "absent", **activity}
             try:
                 jobs: dict[str, int] = {}
@@ -527,7 +607,7 @@ class WorkState:
                     episodes[label] = (episodes.get(label, 0) if overview else 0) + int(row["n"])
                 last = connection.execute(
                     "SELECT run_id, started_at, finished_at, status FROM runs"
-                    " ORDER BY started_at DESC LIMIT 1"
+                    f" ORDER BY {run_order} LIMIT 1"
                 ).fetchone()
                 written = connection.execute(
                     "SELECT prompt_version, COUNT(*) AS n FROM summaries"
@@ -535,7 +615,7 @@ class WorkState:
                     (cutoff,),
                 ).fetchall()
                 recent = connection.execute(
-                    "SELECT status, report FROM runs ORDER BY started_at DESC LIMIT ?",
+                    f"SELECT status, report FROM runs ORDER BY {run_order} LIMIT ?",
                     (limit,),
                 ).fetchall()
                 starvation_recent = connection.execute(
@@ -543,6 +623,7 @@ class WorkState:
                     (STARVATION_RUNS,),
                 ).fetchall()
                 if overview:
+                    backends = _overview_backends(connection)
                     for row in connection.execute(
                         "SELECT kind, error, COUNT(*) AS n FROM jobs"
                         " WHERE status = 'failed' GROUP BY kind, error"
@@ -585,6 +666,7 @@ class WorkState:
             raw_errors = payload.get("errors")
             errors: dict[Any, Any] = raw_errors if isinstance(raw_errors, dict) else {}
             stopped = str(payload.get("stopped") or "")
+            run_bad, run_good = 0, 0
             if (
                 row["status"] == "degraded"
                 or (overview and row["status"] == "refused")
@@ -606,7 +688,7 @@ class WorkState:
                 elif code in OUTPUT_ISSUE_CODES or code.startswith(("unavailable:", "backend_")):
                     reasons[code] = reasons.get(code, 0) + count
                 if code in OUTPUT_ISSUE_CODES:
-                    bad += count
+                    run_bad += count
                     if overview:
                         issues[code] += count
             if overview and stopped and stopped not in errors:
@@ -627,7 +709,16 @@ class WorkState:
                     and not isinstance(value, bool)
                     and (not overview or value >= 0)
                 ):
-                    good += value
+                    run_good += value
+            bad += run_bad
+            good += run_good
+            if overview:
+                backend = _overview_backend_id(payload.get("backend"))
+                if backend is not None and backend in backends:
+                    metrics = backends[backend]["runs"]
+                    metrics["n"] += 1
+                    metrics["done"] += run_good
+                    metrics["issues"] += run_bad
         backlog = any(
             name.endswith(":pending") or name.endswith(":running")
             for name, count in jobs.items()
@@ -656,9 +747,19 @@ class WorkState:
         share = round(bad / outcomes, 4) if outcomes else 0.0
         detail: dict[str, Any] = {}
         if overview:
+            for backend_status in backends.values():
+                metrics = backend_status["runs"]
+                total = metrics["done"] + metrics["issues"]
+                if total:
+                    metrics["success_rate"] = metrics["done"] / total
             detail = {
                 "backend_not_in_use": backend_not_in_use,
                 "failed_jobs": failed_jobs,
+                "summary_failed": sum(
+                    sum(failed_jobs.get(kind, {}).values())
+                    for kind in ("chunk_summary", "session_summary")
+                ),
+                "backends": [backends[name] for name in sorted(backends)],
                 "issue_rates": {
                     code: {"count": count, "share": round(count / outcomes, 4) if outcomes else 0.0}
                     for code, count in issues.items()

@@ -42,6 +42,36 @@ details under `data`. The `deadline` segment omits `data`.
 | `retrieval` | Probe mode, reasons and elapsed milliseconds, with a breakdown by source category when available. Defaults to `not_probed`. |
 | `cost` | `utc_day` and `last_7_days` usage from run-report `backend_usage`. `tokens` is the sum of recorded `tokens_in` and `tokens_out`. An unrecorded metric is `null`. |
 
+### Overview fields
+
+The collector takes one UTC timestamp for the frame. The global
+`memfw --now <ISO-8601 timestamp> status --full` option can fix that timestamp.
+
+| Path under `segments` | Meaning |
+| --- | --- |
+| `memories.data.changed_7d` | Integer `added`, `updated` and `retired` counts from log events in the inclusive rolling seven-day window. `retired` counts a transition to that lifecycle. |
+| `memories.data.conflicts_open` | Visible memories with a nonempty `open_question.conflicts` list and no `resolved_by`. |
+| `notes.data.index` | `notes`, `sections`, UTC `last_indexed_at` and `pending_embeddings` for the vault's single index. The database modification time supplies the timestamp. A vector index counts sections without a vector. An FTS-only index has zero pending embeddings. |
+| `conversations.data.backends` | Backends sorted by reported ID. Each has `queue` counts (`pending`, `running`, `failed`), `runs` (`n`, `done`, `issues`, `success_rate`) and `last_run` (`finished_at`, `state`). |
+| `conversations.data.summary_failed` | Number of failed chunk and session summary jobs in the state database. |
+| `cost.data.by_backend` | Recorded `tokens_in`, `tokens_out` and `cost_usd` per backend for `today` (UTC) and `last_7d`. |
+| `candidates.data.pending_count` | Count from the default `candidates-review` list. |
+| `candidates.data.oldest_age_days` | Whole days since the oldest reviewable candidate's `created_at`. A timezone-less value is UTC. An unavailable age is `null`. |
+
+Backend run outcomes use the selected global run window. The success rate
+is `done / (done + issues)`, or zero when there are no outcomes. Queue
+counts include the full state database. A job with a recorded run uses
+that backend. Unattributed jobs are displayed under the latest reported
+backend, or only under the aggregate job counts if there are no backend
+reports. The overview keeps the backend's logical ID. Absolute paths and
+hosts in that field become `<root>` and `<host>`. Invalid or secret-shaped
+IDs are grouped under `other`.
+
+The cost window uses the run start time. Older report rows with the
+combined `tokens` estimate contribute no usage. The current worker can
+provide the run and queue details even when its run report has no
+`backend_usage` object. The cost segment is `unknown` in that case.
+
 `segments.conversations.data.issue_rates` uses the selected run window. For each output
 issue the share is its count divided by all output issues plus successful
 chunk and session summaries from those runs. It is 0 when the denominator

@@ -12,7 +12,13 @@ from typing import Any
 from ..conversations.backends import expect_backend
 from ..conversations.service import read_config
 from ..conversations.store import ConversationError
-from ..conversations.worker import WorkState, _parse_ts, _status_run_report, state_path
+from ..conversations.worker import (
+    WorkState,
+    _overview_backend_id,
+    _parse_ts,
+    _status_run_report,
+    state_path,
+)
 from ..core.errors import MemfwError
 from ..core.status_sqlite import StatusDatabaseUnavailable
 
@@ -56,6 +62,7 @@ def collect_cost(root: Path, *, now: datetime | None = None) -> dict[str, Any]:
     midnight = now.replace(hour=0, minute=0, second=0, microsecond=0)
     week_start = now - timedelta(days=7)
     today, week = _UsageTotal(), _UsageTotal()
+    backends: dict[str, tuple[_UsageTotal, _UsageTotal]] = {}
     try:
         config, vault = read_config(root)
         work = WorkState(state_path(config, vault=vault))
@@ -73,9 +80,15 @@ def collect_cost(root: Path, *, now: datetime | None = None) -> dict[str, Any]:
                     usage = report.get("backend_usage")
                     if not isinstance(usage, dict):
                         continue
+                    backend = _overview_backend_id(report.get("backend")) or "other"
+                    if backend not in backends:
+                        backends[backend] = _UsageTotal(), _UsageTotal()
+                    backend_today, backend_week = backends[backend]
                     week.add(usage)
+                    backend_week.add(usage)
                     if stamp >= midnight:
                         today.add(usage)
+                        backend_today.add(usage)
     except StatusDatabaseUnavailable:
         return {"state": "degraded", "reasons": ["unreadable"]}
     except OSError:
@@ -90,27 +103,42 @@ def collect_cost(root: Path, *, now: datetime | None = None) -> dict[str, Any]:
         "reasons": [],
         "utc_day": today.as_dict(),
         "last_7_days": week_totals,
+        "by_backend": {
+            backend: {"today": totals[0].split(), "last_7d": totals[1].split()}
+            for backend, totals in sorted(backends.items())
+            if any(value is not None for value in totals[1].split().values())
+        },
     }
 
 
 class _UsageTotal:
     def __init__(self) -> None:
-        self.tokens: int | None = None
+        self.tokens: dict[str, int] = {}
         self.cost_usd: Decimal | None = None
 
     def add(self, usage: dict[str, Any]) -> None:
         for key in ("tokens_in", "tokens_out"):
             tokens = usage.get(key)
             if type(tokens) is int and tokens >= 0:
-                self.tokens = (self.tokens or 0) + tokens
+                self.tokens[key] = self.tokens.get(key, 0) + tokens
         cost = usage.get("cost_usd")
         if type(cost) in (int, float):
             amount = Decimal(str(cost))
             if amount.is_finite() and amount >= 0:
                 self.cost_usd = (self.cost_usd or Decimal(0)) + amount
 
-    def as_dict(self) -> dict[str, int | float | None]:
+    def split(self) -> dict[str, int | float | None]:
         cost = float(self.cost_usd) if self.cost_usd is not None else None
         if cost is not None and not math.isfinite(cost):
             cost = None
-        return {"tokens": self.tokens, "cost_usd": cost}
+        return {
+            "tokens_in": self.tokens.get("tokens_in"),
+            "tokens_out": self.tokens.get("tokens_out"),
+            "cost_usd": cost,
+        }
+
+    def as_dict(self) -> dict[str, int | float | None]:
+        return {
+            "tokens": sum(self.tokens.values()) if self.tokens else None,
+            "cost_usd": self.split()["cost_usd"],
+        }

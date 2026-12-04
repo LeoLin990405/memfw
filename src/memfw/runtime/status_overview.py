@@ -28,12 +28,12 @@ def _section_collectors(*, runs: int, now: datetime) -> dict[str, Collector]:
     from .status_overview_worker import collect_conversations, collect_cost
 
     return {
-        "memories": collect_memories,
+        "memories": partial(collect_memories, now=now),
         "conversations": partial(collect_conversations, runs=runs, now=now),
         "notes": collect_notes,
         "tiers": collect_tiers,
         "catalog": collect_catalog,
-        "candidates": collect_candidates,
+        "candidates": partial(collect_candidates, now=now),
         "retrieval": collect_retrieval,
         "cost": partial(collect_cost, now=now),
     }
