@@ -4339,7 +4339,14 @@ def status_command(
             root, probe=probe, deadline_ms=deadline_ms or 5_000, runs=runs or 20,
             now=invocation.injected_now(),
         )
-        typer.echo(json.dumps(overview, ensure_ascii=False, indent=None if as_json else 2))
+        if as_json:
+            typer.echo(json.dumps(overview, ensure_ascii=False))
+        else:
+            from .runtime.status_overview_view import render_overview
+
+            render_overview(
+                overview, stream=typer.get_text_stream("stdout"), custom_root=root != Path("."),
+            )
         if code:
             raise typer.Exit(code)
         return

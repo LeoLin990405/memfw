@@ -1,8 +1,8 @@
 # Vault status overview
 
-Run `memfw status --root ./vault --full --json` to get a machine-readable
-overview. Omit `--json` for the same document with indentation. The original
-`memfw status` command is still the memory and event-log summary.
+Run `memfw status --root ./vault --full` for the human-readable view.
+Add `--json` to get the same collected overview as structured data.
+`memfw status` by itself reports the memory and event-log summary.
 
 The overview reads local metadata. Add `--probe` to test recall explicitly.
 This submits one fixed synthetic query through the public recall implementation.
@@ -145,6 +145,26 @@ An empty synthetic lookup with healthy sources is OK. The overall probe keeps
 the public recall health signal. For example, a lexical lookup can report
 `empty` with `no_match` in its source category while the overall probe
 reports `semantic_unavailable` because an embedder is absent.
+
+## Human-readable view
+
+The view starts with `总体：<state>` and an optional list of reasons. The
+`记忆` block holds memories, candidates, tiers and retrieval. The `知识库`
+block holds notes and catalog. The `模型处理` block holds conversation and
+cost data. The `需要你处理` block shows applicable actions in the following
+order. Each command is text. For a non-default vault, the command includes
+`--root <root>`.
+
+| Rule | Trigger | Command |
+| --- | --- | --- |
+| `segment_error` | A segment is in the error state. | `memfw status --full --json` |
+| `candidates_backlog` | At least one candidate awaits review. | `memfw candidates-review` |
+| `summary_failed` | At least one chunk or session summary job failed. | `memfw conversations status` |
+| `truncation_high` | The truncation share is at least 0.05. | `memfw conversations status` |
+| `retrieval_degraded` | The explicit probe reports degraded retrieval. | `memfw status --full --probe` |
+
+The view uses the numbers and ISO timestamps from the same collected frame.
+In a pipe it emits plain text, and values stay whole at narrow widths.
 
 ## Synthetic example
 

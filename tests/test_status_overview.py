@@ -96,7 +96,7 @@ def test_status_full_deadline_and_error_isolate_sections(
         release.set()
 
 
-def test_status_full_probe_exit_and_indented_output(
+def test_status_full_probe_exit_and_view_output(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from memfw.runtime import status_overview
@@ -116,8 +116,11 @@ def test_status_full_probe_exit_and_indented_output(
     result = CliRunner().invoke(app, ["status", "--full", "--probe", "--root", str(tmp_path)])
     assert result.exit_code == 1, result.output
     assert calls == [tmp_path]
-    assert '\n  "schema"' in result.stdout
-    payload = json.loads(result.stdout)
+    assert result.stdout.splitlines()[0] == "总体：degraded retrieval:source_degraded:notes"
+    machine = CliRunner().invoke(app, [
+        "status", "--full", "--probe", "--root", str(tmp_path), "--json",
+    ])
+    payload = json.loads(machine.stdout)
     assert payload["overall"] == {
         "state": "degraded", "reasons": ["retrieval:source_degraded:notes"],
     }
