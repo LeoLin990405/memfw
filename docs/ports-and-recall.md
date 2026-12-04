@@ -820,6 +820,13 @@ runtime:
   Factories run outside the runtime lock and may run more than once when calls race.
   Factories should validate settings and build objects. The coordinator bounds network
   or heavy I/O in `available()` and `search()` by the provider's budget.
+- **Vault settings inside adapters.** The bundled BM25S and Qdrant factories use
+  the accepted file generation, legacy privacy default and optional vault UUID.
+  A factory can opt in by setting `accepts_vault_config = True` and accepting the
+  `vault_config` keyword. Existing one-argument factories still receive the
+  options mapping. Standalone BM25S and Qdrant commands capture a bounded
+  configuration before index or service work. These behaviors apply to the
+  adapter wheels built from this release tree.
 - **Fail closed.** A malformed section or entry, a module that cannot be imported, a factory
   that raises, a result that is not a provider or a taken name raise `RecallAdapterError`
   (a `ValueError`) with one fixed code: `bad_config`, `bad_entry`, `bad_factory`,

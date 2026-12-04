@@ -45,6 +45,7 @@ from memfw.ports.fts import (
 )
 from memfw.ports.privacy import admits, effective_level, legacy_default_from_config, privacy_value
 from memfw.ports.usage import UsageSignal, UsageSink
+from memfw.ports.vault_yaml_io import adapter_vault_config
 from memfw.ports.write_gate import WriteGateHook, WriteGateMode
 from memfw.recall.coordinator import MAX_LIMIT, CandidateAdmission, InflightRegistry
 from memfw.retrieval.health import HEALTH_KEY, from_context_pack, from_memory_search
@@ -1084,7 +1085,13 @@ class Runtime:
             raise RecallConfigError("bad_config") from None
         entries = parse_entries(config)
         loaded = (
-            load_adapters(entries, root=repository.root, embedder=self.embedder, taken=taken)
+            load_adapters(
+                entries,
+                root=root,
+                embedder=self.embedder,
+                taken=taken,
+                vault_config=adapter_vault_config(snapshot, legacy_default_from_config),
+            )
             if entries
             else ()
         )

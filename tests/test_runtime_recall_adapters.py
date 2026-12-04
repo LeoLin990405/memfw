@@ -178,6 +178,39 @@ def test_adapter_factory_keeps_aliased_config_values_intact(
     assert snapshot.mcp["notes_gateway"]["options"]["labels"] == ["second", "first"]
 
 
+def test_opt_in_recall_factory_receives_only_its_accepted_vault_settings(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repository = _vault(tmp_path)
+    accepted_id = "10804f95-0c1d-4d0c-a51e-cc4144c7c3f4"
+    repository.config_path.write_text(
+        f"vault_id: {accepted_id}\nlegacy_privacy_default: shared\n"
+        "unrelated_setting: do-not-pass-to-adapter\n",
+        encoding="utf-8",
+    )
+    _configure(repository, [{"factory": STUB}])
+    runtime = build_runtime(repository.root, record_access=False)
+    accepted = runtime.vault_yaml_snapshot()
+    original_factory = stub.factory
+    seen: list[tuple[object, object, object]] = []
+
+    def with_config(settings: dict[str, Any], *, vault_config: Any) -> Any:
+        assert set(settings) == {"vault", "embedder"}
+        seen.append((vault_config.generation, vault_config.legacy_privacy, vault_config.vault_id))
+        return original_factory(settings)
+
+    with_config.__dict__["accepts_vault_config"] = True
+    monkeypatch.setattr(stub, "factory", with_config)
+    new_config = repository.root / "next.yaml"
+    new_config.write_text("legacy_privacy_default: public\n#" + "a" * 1_048_576, "utf-8")
+    new_config.replace(repository.config_path)
+
+    assert len(runtime.recall_adapters(repository, vault_yaml=accepted)) == 1
+    assert seen == [(accepted.generation, "shared", accepted_id)]
+    with pytest.raises(RecallConfigError, match="config_too_large"):
+        runtime.recall_adapters(repository)
+
+
 @pytest.mark.parametrize("value", [31, 10**399], ids=["over-cap", "400-digits"])
 def test_adapter_timeout_retains_typed_internal_diagnostic(value: int) -> None:
     with pytest.raises(RecallConfigError) as raised:

@@ -21,7 +21,9 @@ objects): it runs on the first ``two_stage`` call, possibly more than once
 when calls race, and network or heavy I/O belongs in ``available()`` and
 ``search()``, which the coordinator bounds by the provider's budget. The
 kernel never imports an adapter by name: the module comes only from this
-operator setting, never from a request.
+operator setting, never from a request. A factory that sets
+``accepts_vault_config = True`` also receives the accepted generation and
+adapter-facing vault settings by keyword.
 
 Fails closed: a malformed section or an adapter that cannot be loaded raises
 ``RecallAdapterError`` (a ``ValueError`` with a fixed ``code``), so
@@ -43,6 +45,7 @@ from typing import Any, Final
 
 from memfw.note_keywords import NoteKeywordProvider
 from memfw.ports.protocols import RecallProvider
+from memfw.ports.vault_yaml_io import AdapterVaultConfig
 
 #: The keys the runtime fills in; ``options`` may not set them.
 INJECTED_KEYS: Final = ("vault", "embedder")
@@ -167,6 +170,7 @@ def load_adapters(
     root: Path,
     embedder: Any,
     taken: Sequence[str] = (),
+    vault_config: AdapterVaultConfig | None = None,
 ) -> tuple[LoadedAdapter, ...]:
     """Import and build each entry's provider; ``taken`` are names already in use."""
 
@@ -177,7 +181,10 @@ def load_adapters(
         try:
             # Factories may normalize nested values that YAML shares with other sections.
             settings = {**deepcopy(entry.options), "vault": str(root), "embedder": embedder}
-            provider = factory(settings)
+            if vault_config is not None and getattr(factory, "accepts_vault_config", False) is True:
+                provider = factory(settings, vault_config=vault_config)
+            else:
+                provider = factory(settings)
         except Exception:  # noqa: BLE001 - an adapter's message never reaches the caller
             raise RecallAdapterError("factory_error") from None
         if not isinstance(provider, RecallProvider):

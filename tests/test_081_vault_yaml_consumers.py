@@ -17,7 +17,8 @@ from memfw.meta.review_batch import (
     resolve_signer_isolation_warn_enabled,
 )
 from memfw.meta.wiring import resolve_write_gate_mode
-from memfw.ports.write_gate import WRITE_GATE_ENV
+from memfw.ports.vault_yaml_io import VaultConfigReadError
+from memfw.ports.write_gate import WRITE_GATE_ENV, detect_configured_write_gate_mode
 from memfw.projections.obsidian import ObsidianProjector, vault_legacy_privacy
 from memfw.runtime.context_eval import SnapshotRefused, evaluate_snapshot
 
@@ -87,6 +88,24 @@ def test_policy_readers_share_config_error(
 
     with pytest.raises(VaultYamlReadError, match="^config_error$") as exc:
         load(tmp_path)
+
+    assert exc.value.code == code
+
+
+@pytest.mark.parametrize("replacement", ["oversized", "directory"])
+def test_standalone_write_gate_reports_fixed_read_error(
+    tmp_path: Path, replacement: str,
+) -> None:
+    path = tmp_path / "vault.yaml"
+    if replacement == "oversized":
+        path.write_bytes(b"#" + b"x" * MAX_VAULT_YAML_BYTES)
+        code = "config_too_large"
+    else:
+        path.mkdir()
+        code = "config_unreadable"
+
+    with pytest.raises(VaultConfigReadError, match="^config_error$") as exc:
+        detect_configured_write_gate_mode(tmp_path)
 
     assert exc.value.code == code
 

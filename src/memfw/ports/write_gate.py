@@ -8,20 +8,19 @@ through an injected hook from ``L4``/``L5`` without cross-importing
 
 from __future__ import annotations
 
-import errno
 import os
-import stat
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Final, Literal, Protocol, cast, runtime_checkable
+
+from .vault_yaml_io import VaultConfigReadError, read_config_bytes
 
 WriteGateMode = Literal["off", "shadow", "enforce"]
 
 WRITE_GATE_MODES: Final[frozenset[str]] = frozenset({"off", "shadow", "enforce"})
 WRITE_GATE_ENV: Final[str] = "MEMFW_WRITE_GATE_MODE"
 WRITE_GATE_MODE_RANK: Final[dict[WriteGateMode, int]] = {"off": 0, "shadow": 1, "enforce": 2}
-_O_NOFOLLOW: Final[int] = getattr(os, "O_NOFOLLOW", 0)
 _DEFAULT_HOOK_FACTORY: Callable[[Path | str], WriteGateHook] | None = None
 
 
@@ -353,35 +352,15 @@ def _extract_mode_from_flow_runtime(rt_map: dict[str, Any]) -> WriteGateMode | N
 def _read_vault_yaml_mode_stdlib(vault: Path | str) -> WriteGateMode | None:
     """Stdlib-only ``O_NOFOLLOW`` strict conservative extractor for ``runtime.write_gate.mode``."""
 
-    cfg_path = Path(vault).expanduser() / "vault.yaml"
-    try:
-        fd = os.open(cfg_path, os.O_RDONLY | _O_NOFOLLOW)
-    except FileNotFoundError:
+    raw, _, error = read_config_bytes(Path(vault))
+    if error:
+        raise VaultConfigReadError(error)
+    if raw is None:
         return None
-    except OSError as exc:
-        if exc.errno == errno.ELOOP:
-            raise ValueError("vault.yaml must not be a symlink") from None
-        raise ValueError("vault.yaml is unreadable") from exc
     try:
-        info = os.fstat(fd)
-        if not stat.S_ISREG(info.st_mode):
-            raise ValueError("vault.yaml must be a regular file")
-        chunks: list[bytes] = []
-        total = 0
-        while True:
-            chunk = os.read(fd, 65_536)
-            if not chunk:
-                break
-            total += len(chunk)
-            if total > 1_048_576:
-                raise ValueError("vault.yaml exceeds 1 MiB")
-            chunks.append(chunk)
-    finally:
-        os.close(fd)
-    try:
-        text = b"".join(chunks).decode("utf-8").removeprefix("\ufeff")
-    except UnicodeDecodeError as exc:
-        raise ValueError("vault.yaml is unreadable") from exc
+        text = raw.decode("utf-8").removeprefix("\ufeff")
+    except UnicodeDecodeError:
+        raise VaultConfigReadError("config_unreadable") from None
 
     lines = text.splitlines()
     root_indent: int | None = None
