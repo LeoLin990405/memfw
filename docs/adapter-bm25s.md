@@ -33,7 +33,7 @@ runtime:
 The MCP `memory_search` `mode=two_stage` coordinator then runs it beside FTS (and hybrid when
 an embedder is set) and fuses the lists. Every other mode is unchanged. The setting is read on
 the first `two_stage` call and kept until the server restarts. A malformed entry, or a factory
-that fails, makes `two_stage` return an error (`recall adapter: <code>`) rather than run
+that fails, makes `two_stage` return `config_error` rather than run
 without it; see [§4.1b in Ports and the recall coordinator](ports-and-recall.md#41b-operator-configured-recall-adapters).
 
 Options (anything else is refused):

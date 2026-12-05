@@ -4678,7 +4678,20 @@ class FleetCompatEngine:
         )
 
         def wiring_reason(exc: RecallAdapterError) -> str:
-            return exc.public_code if isinstance(exc, RecallConfigError) else exc.code
+            # Config and load failures share one public token. Other adapter
+            # codes (for example a shadow-log failure) stay as their own reason.
+            if isinstance(exc, RecallConfigError) or exc.code in {
+                "bad_config",
+                "bad_entry",
+                "bad_factory",
+                "reserved_option",
+                "not_importable",
+                "factory_error",
+                "not_a_provider",
+                "duplicate_name",
+            }:
+                return "config_error"
+            return exc.code
 
         def run_source(
             source: str,

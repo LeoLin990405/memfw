@@ -834,7 +834,10 @@ runtime:
   `factory_error`, `not_a_provider`, `duplicate_name`. An unreadable `vault.yaml` or one
   above 1,048,576 bytes reports `config_error`. An out-of-range adapter timeout reports
   `config_error` at the public recall entry points with `bad_timeout` kept for internal
-  diagnosis.
+  diagnosis. CLI search and recall, native MCP, Fleet `memory_search`, and the Fleet
+  recall memory reason use that same public token for the load-time codes above
+  (`bad_config`, `bad_entry`, `bad_factory`, `reserved_option`, `not_importable`,
+  `factory_error`, `not_a_provider`, `duplicate_name`) and do not echo the code.
 - **Degrade.** An adapter that loads but cannot serve (`available()` false, its service down,
   `ProviderUnavailable`) is reported by the coordinator as degraded
   (`recall.degraded: {"<name>": "unavailable:<code>"}`, top-level `degraded: true`) and the

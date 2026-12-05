@@ -14,6 +14,7 @@ from typing import Any
 from memfw.mcp.base import GatewayBase
 from memfw.mcp.schema import INSTRUCTIONS, PROTOCOL, RESOURCES, SERVER_INFO, TOOLS
 from memfw.mcp.tools_context import ResourceQueryError
+from memfw.runtime.recall_adapters import RecallAdapterError
 from memfw.runtime.recall_wiring import RecallConfigError
 
 _CONCEPT_ERROR = "alias expansion skipped: a concept file is invalid"
@@ -60,6 +61,9 @@ def _exception_message(exc: Exception, root: Path) -> str:
 
     if isinstance(exc, RecallConfigError):
         return exc.public_code
+    if isinstance(exc, RecallAdapterError):
+        # Same public token as RecallConfigError. The internal code stays on exc.
+        return "config_error"
     if isinstance(exc, sqlite3.Error) or _INTERNAL_ERROR_PATTERN.search(str(exc)):
         sys.stderr.write(f"memfw MCP: {exc}\n")
         sys.stderr.flush()

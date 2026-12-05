@@ -3698,9 +3698,17 @@ def okf_normalize(
 def _projection_fail(exc: Exception) -> None:
     """One stderr line and exit 2: projection callers must fail closed."""
 
+    from .runtime.recall_adapters import RecallAdapterError
     from .runtime.recall_wiring import RecallConfigError
 
-    message = exc.public_code if isinstance(exc, RecallConfigError) else " ".join(str(exc).split())
+    if isinstance(exc, RecallConfigError):
+        message = exc.public_code
+    elif isinstance(exc, RecallAdapterError):
+        # Load-time diagnostics stay on the exception. Public CLI matches the
+        # other config failures and does not echo the code.
+        message = "config_error"
+    else:
+        message = " ".join(str(exc).split())
     typer.echo(f"error: {message}", err=True)
     raise typer.Exit(code=2)
 

@@ -26,7 +26,9 @@ projections out of the vault; see the 0.4.0
   budget snapshot refresh, and gives all sources a shared worker limit.
   The notes deadline is the earliest of the notes source, gateway and total
   deadlines. CLI, native MCP and Fleet report invalid recall timeouts as
-  `config_error` without echoing configuration values.
+  `config_error` without echoing configuration values. The same public
+  token covers adapter load failures on CLI search and recall, native and
+  Fleet `memory_search`, and the Fleet recall memory reason.
 - Fleet and two-stage recall apply explicit adapter modes. With an explicit
   clearance, two-stage metrics count visible results. Fleet applies the request's
   visibility, lifecycle, time and status filters to mixed short-CJK adapter

@@ -201,3 +201,46 @@ def test_memory_status_hides_other_adapter_load_codes(tmp_path: Path) -> None:
     status = json.loads(text)
     assert "recall_adapter_error:bad_config" in status["issues"]
     assert "bad_factory" not in text and "recall adapter:" not in text
+
+
+def test_public_entries_hide_adapter_load_codes(tmp_path: Path) -> None:
+    """Load-time adapter codes stay off CLI, MCP and Fleet recall envelopes."""
+
+    repo = Repository(tmp_path / "vault")
+    repo.init()
+    repo.add("Calibration", "Fixture", memory_id="fixture", privacy="public")
+    MemoryIndex(repo.index_path).rebuild(repo)
+    normal = repo.read_config()
+    fleet = Gateway(repo.root, app="codex", clearance="public", fleet_compat=True)
+    native = Gateway(repo.root, app="codex", clearance="public", fleet_compat=False)
+    runner = CliRunner()
+    cases = (
+        {"factory": "tests.recall_adapter_stub"},
+        {"factory": STUB, "extra": 1},
+        {"factory": "no_such_module_xyz:factory"},
+    )
+    leaked = ("bad_factory", "bad_entry", "not_importable", "recall adapter:")
+    for bad in cases:
+        repo.configure({**normal, **_config(bad)})
+        for gateway in (fleet, native):
+            is_error, text = _tool_text(
+                gateway,
+                "memory_search",
+                {"query": "Calibration", "mode": "two_stage", "limit": 2},
+            )
+            assert is_error and text == "config_error"
+            assert not any(token in text for token in leaked)
+        is_error, text = _tool_text(fleet, "recall", {"query": "Calibration", "limit": 2})
+        assert not is_error, text
+        payload = json.loads(text)
+        assert payload.get("degraded", {}).get("memory") == "config_error"
+        assert not any(token in text for token in leaked)
+        for command in (
+            ["search", "Calibration", "--mode", "two_stage", "--json", "--root", str(repo.root)],
+            ["recall", "Calibration", "--json", "--root", str(repo.root)],
+        ):
+            cli = runner.invoke(app, command)
+            assert cli.exit_code == 2
+            assert "config_error" in cli.stderr
+            assert "Traceback" not in cli.stderr and "Traceback" not in cli.stdout
+            assert not any(token in cli.stderr for token in leaked)
