@@ -68,6 +68,24 @@ def _migrate_single_ref_tombstones(connection: sqlite3.Connection) -> None:
         raise
 
 
+def ensure_tombstone_hashes(connection: sqlite3.Connection) -> None:
+    """Derived content-hash table. Does not change ``SCHEMA_VERSION``.
+
+    Created only when a delete records a hash, so a catalog that has not seen
+    a tombstone stays byte-identical to schema 3.
+    """
+
+    connection.execute(
+        """
+        CREATE TABLE IF NOT EXISTS tombstone_hashes (
+            hash TEXT PRIMARY KEY,
+            deleted_at TEXT NOT NULL,
+            event_id TEXT NOT NULL
+        )
+        """
+    )
+
+
 def create_schema(connection: sqlite3.Connection) -> None:
     """Create or upgrade the catalogue schema on an open connection."""
     connection.executescript(

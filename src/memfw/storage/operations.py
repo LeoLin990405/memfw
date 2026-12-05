@@ -1076,13 +1076,24 @@ class MemoryOperationsMixin:
             delete_details.update({"agent_id": agent_id, "signature": signature})
         if proposal_id:
             delete_details.update({"proposal_id": proposal_id, "approved_by": approved_by})
-        self._append_event(
+        content_digest: str | None = None
+        if self.tombstone_check_enabled():
+            from ..core.content_tombstone import content_hash
+
+            content_digest = content_hash(current.body)
+            delete_details["content_hash"] = content_digest
+        event = self._append_event(
             EventKind.DELETE,
             memory_id,
             actor=actor,
             before_hash=before_hash,
             details=delete_details,
         )
+        if content_digest is not None:
+            from ..core.content_tombstone import append_sidecar, record_catalog
+
+            append_sidecar(self.root, content_digest, memory_id, event.event_id)
+            record_catalog(content_digest, event.event_id)
         self._preserve_shared_body_before_erasure(memory_id)
         # Remove every managed content copy, including cold archives. This is logical
         # erasure only; filesystem, snapshots, and storage media may retain blocks.
@@ -1116,6 +1127,23 @@ class MemoryOperationsMixin:
         for suffix in ("-wal", "-shm"):
             Path(f"{self.index_path}{suffix}").unlink(missing_ok=True)
         self.validate_knowledge_cards()
+
+    @_serialized
+    def record_tombstone_override(
+        self: RepositoryHost, memory_id: str, content_digest: str
+    ) -> None:
+        """Record a human override. Details are the id and the hash, never the body."""
+
+        self._append_event(
+            EventKind.TOMBSTONE_OVERRIDE,
+            memory_id,
+            actor="human",
+            details={
+                "operation": "tombstone_override",
+                "memory_id": memory_id,
+                "content_hash": content_digest,
+            },
+        )
 
     def _erase_target_proposals(
         self: RepositoryHost,

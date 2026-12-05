@@ -62,9 +62,10 @@ class Candidate:
     oid: str = ""
     evidence: list[EvidenceRef] = field(default_factory=list)
     changes: dict[str, Any] = field(default_factory=dict)
+    tombstoned: bool = False
 
     def as_dict(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "operation": self.operation,
             "action": self.action,
             "memory_ids": list(self.memory_ids),
@@ -73,6 +74,9 @@ class Candidate:
             "evidence": [item.as_dict() for item in self.evidence],
             "changes": dict(self.changes),
         }
+        if self.tombstoned:
+            payload["tombstoned"] = True
+        return payload
 
 
 def concept_key(document: MemoryDocument) -> str:

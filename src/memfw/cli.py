@@ -121,8 +121,11 @@ from .tiers import BudgetAwareTierPolicy
 class _RootCLI(typer.Typer):
     def __call__(self, *args: Any, **kwargs: Any) -> Any:
         if (
-            args or kwargs or sys.argv[1:2] != ["search"]
-            or Path(sys.argv[0]).name != "memfw" or "_MEMFW_COMPLETE" in os.environ
+            args
+            or kwargs
+            or sys.argv[1:2] != ["search"]
+            or Path(sys.argv[0]).name != "memfw"
+            or "_MEMFW_COMPLETE" in os.environ
         ):
             return super().__call__(*args, **kwargs)
 
@@ -1058,6 +1061,13 @@ def candidate_apply(
     candidate: Annotated[Path, typer.Argument(help="staged candidate Markdown")],
     root: Annotated[Path, typer.Option("--root", "-r")] = Path("."),
     dry_run: Annotated[bool, typer.Option("--dry-run/--apply")] = True,
+    override_tombstone: Annotated[
+        bool,
+        typer.Option(
+            "--override-tombstone",
+            help="Admit a candidate whose content matches a deletion tombstone",
+        ),
+    ] = False,
 ) -> None:
     """Human-confirm a staged candidate and write it to the authoritative vault."""
     from .capture.lifecycle import (
@@ -1169,9 +1179,7 @@ def candidate_apply(
         recovered_id = find_applied_memory_id(repository, staged)
         if recovered_id is not None:
             try:
-                _mark_applied_pinned(
-                    mark_candidate_applied, staged, recovered_id, expected_stat
-                )
+                _mark_applied_pinned(mark_candidate_applied, staged, recovered_id, expected_stat)
             except Exception as exc:
                 typer.echo(
                     json.dumps(
@@ -1202,6 +1210,18 @@ def candidate_apply(
             raise typer.Exit(code=1)
 
         _require_related(repository, staged, details)
+        from .core.content_tombstone import TombstoneUnreadable, content_hash, is_tombstoned
+
+        try:
+            content_blocked = staged.tombstoned or is_tombstoned(repository.root, staged.body)
+        except TombstoneUnreadable as exc:
+            typer.echo(
+                json.dumps({"error": "tombstone_unreadable", "status": "tombstone_unreadable"})
+            )
+            raise typer.Exit(code=1) from exc
+        if content_blocked and not override_tombstone:
+            typer.echo(json.dumps({"error": "tombstoned", "status": "tombstoned"}))
+            raise typer.Exit(code=1)
 
         document = repository.add(
             staged.title,
@@ -1231,6 +1251,8 @@ def candidate_apply(
                 )
             )
             raise typer.Exit(code=1) from exc
+        if content_blocked and override_tombstone:
+            repository.record_tombstone_override(document.id, content_hash(staged.body))
         typer.echo(
             json.dumps(
                 {
@@ -2007,6 +2029,18 @@ def add(
             typer.echo(json.dumps(summary))
             return
         repository = _repo(root)
+        from .core.content_tombstone import TombstoneUnreadable, is_tombstoned
+
+        try:
+            blocked = is_tombstoned(repository.root, body)
+        except TombstoneUnreadable as exc:
+            typer.echo(
+                json.dumps({"error": "tombstone_unreadable", "status": "tombstone_unreadable"})
+            )
+            raise typer.Exit(code=1) from exc
+        if blocked:
+            typer.echo(json.dumps({"error": "tombstoned", "status": "tombstoned"}))
+            raise typer.Exit(code=1)
         doc = repository.add(
             title,
             body,
@@ -2609,9 +2643,7 @@ def _check_proposal_gate(
     )
     raw_evidence = merged.get("evidence")
     evidence = (
-        [str(item) for item in raw_evidence]
-        if isinstance(raw_evidence, (list, tuple))
-        else ()
+        [str(item) for item in raw_evidence] if isinstance(raw_evidence, (list, tuple)) else ()
     )
     raw_tags = merged.get("tags")
     tags = [str(item) for item in raw_tags] if isinstance(raw_tags, (list, tuple)) else ()
@@ -2630,11 +2662,7 @@ def _check_proposal_gate(
             content_parts.append(field_val)
     if memory_type == "experience-point":
         body_part = merged.get("body")
-        if (
-            isinstance(body_part, str)
-            and body_part.strip()
-            and body_part != changes.get("body")
-        ):
+        if isinstance(body_part, str) and body_part.strip() and body_part != changes.get("body"):
             content_parts.append(body_part)
     content = "\n".join(part for part in content_parts if part).strip()
 
@@ -4190,7 +4218,8 @@ def _echo_recall_response(runtime: Runtime, payload: dict[str, Any], as_json: bo
     else:
         _echo_search_results(payload)
     runtime.finish_recall_shadow(
-        sys.stdout.flush, warn=lambda message: typer.echo(message, err=True),
+        sys.stdout.flush,
+        warn=lambda message: typer.echo(message, err=True),
     )
 
 

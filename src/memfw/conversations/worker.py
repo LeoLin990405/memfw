@@ -1821,11 +1821,44 @@ class ConversationWorker:
             supporting = self._verify(claim, evidence)
             if supporting is not None:
                 verified.append((claim, supporting))
-        if not verified:
+        tombstoned = self._tombstoned_claims(evidence)
+        if tombstoned is None:
+            return "error", "tombstone_unreadable"
+        combined = list(verified)
+        seen = {claim for claim, _turn in combined}
+        for claim, turn in tombstoned:
+            if claim not in seen:
+                seen.add(claim)
+                combined.append((claim, turn))
+        if not combined:
             return "done", "no_verified_claims"
-        staged = self._stage(job, verified)
+        staged = self._stage(job, combined)
         report.candidates_staged += staged
         return "done", ""
+
+    def _tombstoned_claims(
+        self, evidence: Sequence[tuple[Turn, tuple[str, bool]]]
+    ) -> list[tuple[str, Turn]] | None:
+        """Spans whose normalized hash was deleted. ``None`` when the log is unreadable.
+
+        These skip ``_verify``: that check rejects a verbatim copy, which is
+        exactly the text a content tombstone must still mark.
+        """
+
+        if self.vault is None:
+            return []
+        from memfw.core.content_tombstone import TombstoneUnreadable, tombstoned_spans
+
+        found: list[tuple[str, Turn]] = []
+        try:
+            for turn, (text, withheld) in evidence:
+                if withheld or not text:
+                    continue
+                for span in tombstoned_spans(self.vault, text):
+                    found.append((span, turn))
+        except TombstoneUnreadable:
+            return None
+        return found
 
     def _verify(self, claim: str, evidence: Sequence[tuple[Turn, tuple[str, bool]]]) -> Turn | None:
         """Verify-first: a supporting turn, no contradicting one, and no copied text."""

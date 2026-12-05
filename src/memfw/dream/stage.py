@@ -131,6 +131,26 @@ def _exists(directory: int, name: str) -> bool:
     return True
 
 
+def _mark_tombstoned_candidates(vault: Path, candidates: list[Candidate]) -> None:
+    """Set ``tombstoned`` when a claim or new-memory body matches a content hash."""
+
+    from memfw.core.content_tombstone import TombstoneUnreadable, content_hash, load_hashes
+
+    try:
+        hashes = load_hashes(vault)
+    except TombstoneUnreadable:
+        raise DreamStageError("tombstone_unreadable") from None
+    if not hashes:
+        return
+    for item in candidates:
+        texts = [item.reason]
+        new_memory = item.changes.get("new_memory") if isinstance(item.changes, dict) else None
+        if isinstance(new_memory, dict) and isinstance(new_memory.get("body"), str):
+            texts.append(new_memory["body"])
+        if any(text and content_hash(text) in hashes for text in texts):
+            item.tombstoned = True
+
+
 def stage(
     vault: Path,
     dream_id: str,
@@ -147,6 +167,7 @@ def stage(
     """
 
     check_dream_id(dream_id)
+    _mark_tombstoned_candidates(vault, candidates)
     grouped = group_by_concept(candidates)
     concept_payloads: dict[str, tuple[str, str]] = {}
     for oid, items in grouped.items():

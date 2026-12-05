@@ -86,6 +86,9 @@ class EventKind(StrEnum):
     ATTACH_FOUND = "attach_found"
     PROXY_ADD = "proxy_add"
     PROXY_SUPERSEDE = "proxy_supersede"
+    # Content-hash override after a human confirms a tombstoned candidate.
+    # Not a memory projection: the admission itself is a CREATE.
+    TOMBSTONE_OVERRIDE = "tombstone_override"
 
 
 #: Event kinds that change a memory's committed Markdown (the ``replay`` projection).
@@ -137,6 +140,7 @@ NON_MEMORY_EVENT_KINDS: frozenset[EventKind] = frozenset(
         EventKind.ATTACH_FOUND,
         EventKind.PROXY_ADD,
         EventKind.PROXY_SUPERSEDE,
+        EventKind.TOMBSTONE_OVERRIDE,
     }
 )
 

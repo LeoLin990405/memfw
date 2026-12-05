@@ -593,6 +593,7 @@ def _render(
     bundle_key: str,
     warnings: list[str],
     keep_explicit_empty: bool = False,
+    vault: Path | None = None,
 ) -> tuple[str, tuple[str, ...], dict[str, Any]]:
     tags = _tags(front, concept_type, warnings, rel)
     provenance: dict[str, Any] = {
@@ -636,6 +637,14 @@ def _render(
         provenance["unknown_fields"] = _json_safe({key: front[key] for key in item.unknown_fields})
     assert item.proposal_id is not None
     provenance_extra: dict[str, Any] = {"okf_import": provenance}
+    if vault is not None:
+        from memfw.core.content_tombstone import TombstoneUnreadable, is_tombstoned
+
+        try:
+            if is_tombstoned(vault, body):
+                provenance_extra["tombstoned"] = True
+        except TombstoneUnreadable as exc:
+            raise OkfImportError("tombstone_unreadable") from exc
     document = candidate_document(
         title=item.title,
         text=body,
@@ -774,6 +783,7 @@ def import_okf(
                 bundle_key=bundle_key,
                 warnings=result.warnings,
                 keep_explicit_empty=legacy,
+                vault=Path(root),
             )
         except OkfImportError as exc:
             render_errors.append(str(exc))

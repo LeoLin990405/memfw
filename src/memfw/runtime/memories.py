@@ -201,6 +201,14 @@ def stage_remember(
     for attempt in range(5):
         proposal_id = first_proposal_id if attempt == 0 else f"mcp-{uuid.uuid4().hex}"
         filename = f"{stamp}-{_slug(title)}-{proposal_id}.md"
+        extra: dict[str, Any] | None = None
+        from memfw.core.content_tombstone import TombstoneUnreadable, is_tombstoned
+
+        try:
+            if is_tombstoned(root, text):
+                extra = {"tombstoned": True}
+        except TombstoneUnreadable as exc:
+            raise ValueError("tombstone_unreadable") from exc
         document = candidate_document(
             title=title,
             text=text,
@@ -210,6 +218,7 @@ def stage_remember(
             related=list(related_ids),
             suggestions=suggestion_rows,
             privacy=privacy,
+            extra=extra,
         )
         try:
             publish_candidate(root, filename, document)
