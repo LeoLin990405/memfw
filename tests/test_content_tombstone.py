@@ -92,6 +92,24 @@ def test_switch_off_does_not_record_or_block(tmp_path: Path) -> None:
     assert result.exit_code == 0
 
 
+def test_compacted_delete_still_blocks_when_the_sidecar_is_gone(tmp_path: Path) -> None:
+    repository = _vault(tmp_path)
+    document = repository.add("Synthetic timeout", BODY, memory_id="gone4", privacy="public")
+    repository.delete(document.id)
+    repository.add("Keep", "unrelated synthetic body", memory_id="keep1", privacy="public")
+    sidecar = repository.root / ".memfw" / "content-tombstones.jsonl"
+    sidecar.unlink()
+    repository.compact_log(keep_recent=1)
+    assert content_hash(BODY) not in repository.events_path.read_text(encoding="utf-8")
+    assert is_tombstoned(repository.root, BODY)
+    result = RUNNER.invoke(
+        app,
+        ["add", "--apply", "--root", str(repository.root), "--title", "Again", "--body", BODY],
+    )
+    assert result.exit_code == 1
+    assert json.loads(result.stdout) == {"error": "tombstoned", "status": "tombstoned"}
+
+
 def test_override_records_an_event_without_the_body(tmp_path: Path) -> None:
     repository = _vault(tmp_path)
     repository.record_tombstone_override("mem1", content_hash(BODY))

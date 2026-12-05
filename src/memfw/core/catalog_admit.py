@@ -15,6 +15,7 @@ from ..ports.privacy import (
     legacy_default,
     sensitivity_key_levels,
     strictest,
+    unified_read_level,
 )
 from .models import MemoryDocument
 
@@ -186,6 +187,7 @@ def _privacy_object_record(
     *,
     legacy: str = LEGACY_PRIVACY_FALLBACK,
     extra_level: str | None = None,
+    unified: bool = False,
 ) -> ObjectRecord | None:
     """Build a minimal ``ObjectRecord`` carrying all privacy inputs for ``admit()``.
 
@@ -197,7 +199,20 @@ def _privacy_object_record(
     tags pass through raw for ``catalog-v1`` §4 literal matching inside ``admit()``.
     """
 
-    privacy = document.privacy if document.privacy is not None else legacy_default(legacy)
+    privacy: str
+    if unified:
+        # Empty and other missing-like fields become ``legacy`` before admit().
+        # ``normalize_privacy("")`` would otherwise call them public. Switch off
+        # keeps that baseline. Tags still go to admit() and can only tighten.
+        privacy = unified_read_level(
+            document.privacy,
+            document.tags,
+            legacy=legacy,
+            sensitivity=document.top_level_sensitivity,
+            unified=True,
+        )
+    else:
+        privacy = document.privacy if document.privacy is not None else legacy_default(legacy)
     extra_levels: list[str] = list(sensitivity_key_levels(document.top_level_sensitivity))
     if extra_level is not None and extra_level != "none":
         extra_levels.append(extra_level)
@@ -244,10 +259,13 @@ def admit_document_for_clearance(
     *,
     legacy: str = LEGACY_PRIVACY_FALLBACK,
     extra_level: str | None = None,
+    unified: bool = False,
 ) -> bool:
     """Decide clearance admission strictly through ``memfw_catalog_contract.admit()``."""
 
-    obj = _privacy_object_record(document, legacy=legacy, extra_level=extra_level)
+    obj = _privacy_object_record(
+        document, legacy=legacy, extra_level=extra_level, unified=unified
+    )
     if obj is None:
         return False
     return _admit_privacy_clearance(obj, clearance)
@@ -258,10 +276,13 @@ def document_privacy_class(
     *,
     legacy: str = LEGACY_PRIVACY_FALLBACK,
     extra_level: str | None = None,
+    unified: bool = False,
 ) -> PrivacyLevel:
     """Resolve a document's canonical privacy class via ``memfw_catalog_contract.admit()``."""
 
-    obj = _privacy_object_record(document, legacy=legacy, extra_level=extra_level)
+    obj = _privacy_object_record(
+        document, legacy=legacy, extra_level=extra_level, unified=unified
+    )
     if obj is None:
         return "unknown"
     for level in ("public", "shared", "local-private"):

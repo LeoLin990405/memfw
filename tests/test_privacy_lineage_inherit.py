@@ -15,6 +15,8 @@ from memfw.dream.skills.draft import Draft, render_skill
 from memfw.experience.cli import _lineage_privacy
 from memfw.experience.model import ExperienceDraftInput, build_draft
 from memfw.handoff.lineage import annotate_pack
+from memfw.handoff.pack import trim_bytes
+from memfw.handoff.schema import TURN_BYTES
 
 NOW = datetime(2026, 6, 1, tzinfo=UTC)
 CONCEPT = "concept:fixture:uploader"
@@ -211,3 +213,73 @@ def test_handoff_remote_clearance_drops_private_bodies(tmp_path: Path, monkeypat
     assert "privacy" not in closed
     assert "memories" not in closed
     assert private.body in json.dumps(closed)
+
+
+def test_handoff_remote_clearance_masks_a_trimmed_private_body(tmp_path: Path, monkeypatch) -> None:
+    repository = _vault(tmp_path)
+    body = ("P" * 3000) + " private-tail-marker-8841"
+    repository.add("Public note", "public handoff body AAAA", memory_id="pub1", privacy="public")
+    repository.add("Private note", body, memory_id="priv1", privacy="local-private")
+    trimmed = trim_bytes(body, TURN_BYTES)
+    assert trimmed != body and trimmed.endswith("…")
+    pack = {
+        "notice": "synthetic",
+        "system": {
+            "goal": "continue mem:pub1 and mem:priv1",
+            "recent_turns": [{"role": "assistant", "text": trimmed}],
+        },
+        "max_bytes": 65536,
+    }
+    monkeypatch.setenv("MEMFW_MCP_CLEARANCE", "public,shared")
+    remote = annotate_pack(copy.deepcopy(pack), repository.root)
+    rendered = json.dumps(remote)
+    assert remote["privacy"] == "public"
+    assert "private-tail-marker-8841" not in rendered
+    assert trimmed not in rendered
+    assert "P" * 80 not in rendered
+    assert "[withheld]" in rendered
+
+
+def test_handoff_masks_the_longer_withheld_body_first(tmp_path: Path, monkeypatch) -> None:
+    repository = _vault(tmp_path)
+    short = "abcdefghij"
+    longer = short + "KLMNOPQR"
+    repository.add("Public note", "public handoff body AAAA", memory_id="pub1", privacy="public")
+    repository.add("Short", short, memory_id="short1", privacy="local-private")
+    repository.add("Long", longer, memory_id="long1", privacy="local-private")
+    pack = {
+        "notice": "synthetic",
+        "system": {
+            "goal": "mem:pub1 mem:short1 mem:long1",
+            "recent_turns": [{"role": "assistant", "text": longer}],
+        },
+        "max_bytes": 65536,
+    }
+    monkeypatch.setenv("MEMFW_MCP_CLEARANCE", "public,shared")
+    remote = annotate_pack(pack, repository.root)
+    rendered = json.dumps(remote)
+    assert "KLMNOPQR" not in rendered
+    assert short not in rendered
+    assert remote["privacy"] == "public"
+
+
+def test_handoff_scrubs_a_private_quote_inside_an_admitted_memory(
+    tmp_path: Path, monkeypatch
+) -> None:
+    repository = _vault(tmp_path)
+    private_body = "secret-body-marker-zz"
+    public_body = "see " + private_body + " in the public note"
+    repository.add("Public note", public_body, memory_id="pub1", privacy="public")
+    repository.add("Private note", private_body, memory_id="priv1", privacy="local-private")
+    pack = {
+        "notice": "synthetic",
+        "system": {"goal": "mem:pub1 mem:priv1", "recent_turns": []},
+        "max_bytes": 65536,
+    }
+    monkeypatch.setenv("MEMFW_MCP_CLEARANCE", "public,shared")
+    remote = annotate_pack(pack, repository.root)
+    rendered = json.dumps(remote)
+    assert private_body not in rendered
+    assert "[withheld]" in rendered
+    assert remote["privacy"] == "public"
+    assert [item["id"] for item in remote["memories"]] == ["pub1"]

@@ -90,6 +90,7 @@ from ..ontology.taxonomy import broader_of, narrower_index
 from ..ports.clock import Clock, SystemClock
 from ..ports.privacy import (
     LEGACY_PRIVACY_FALLBACK,
+    config_flag,
     legacy_default_from_config,
 )
 from ..ports.reference._vault import MemoryFile, iter_memories
@@ -165,7 +166,11 @@ def parse_clearance(value: str | Iterable[str] | None) -> frozenset[str]:
 
 
 def _legacy_privacy_level(
-    document: MemoryDocument, memory: MemoryFile, legacy: str = LEGACY_PRIVACY_FALLBACK
+    document: MemoryDocument,
+    memory: MemoryFile,
+    legacy: str = LEGACY_PRIVACY_FALLBACK,
+    *,
+    unified: bool = False,
 ) -> str:
     """``public``, ``shared``, ``local-private`` or ``unknown`` via ``catalog-v1`` ``admit()``.
 
@@ -176,9 +181,22 @@ def _legacy_privacy_level(
     reader as a strictest-only floor.
     """
 
-    return document_privacy_class(document, legacy=legacy, extra_level=memory.privacy_class())
+    return document_privacy_class(
+        document, legacy=legacy, extra_level=memory.privacy_class(), unified=unified
+    )
+
 
 privacy_level = _legacy_privacy_level
+
+
+def _privacy_switch(root: Path) -> bool:
+    """``privacy.missing_default_unified``. Unreadable config stays on."""
+
+    try:
+        config = read_vault_yaml(root).checked_config()
+    except (OSError, ValueError, TypeError, IntegrityError):
+        return True
+    return config_flag(config, "privacy", "missing_default_unified", default=True)
 
 
 def _legacy_vault_legacy_privacy(root: Path) -> str:
@@ -355,6 +373,7 @@ class ObsidianProjector:
         skipped = {"unreadable": 0, "tenant": 0, "privacy": 0}
         entries: dict[str, _Entry] = {}
         legacy = vault_legacy_privacy(root)
+        unified = _privacy_switch(root)
         skip_privacy = tuple(
             level for level in (*CLEARANCE_LEVELS, "unknown") if level not in self.clearance
         )
@@ -378,7 +397,7 @@ class ObsidianProjector:
             if document.tenant != self.tenant:
                 skipped["tenant"] += 1
                 continue
-            level = privacy_level(document, memory, legacy)
+            level = privacy_level(document, memory, legacy, unified=unified)
             change_event = document.type == "change-event" or any(
                 tag.startswith("fleet_path:feedback-change-event-") for tag in document.tags
             )
@@ -429,6 +448,7 @@ class ObsidianProjector:
         skipped = {"unreadable": 0, "tenant": 0, "privacy": 0}
         entries: dict[str, _Entry] = {}
         legacy = vault_legacy_privacy(root)
+        unified = _privacy_switch(root)
         for memory_id, memory in iter_memories(root):
             document = _parse(memory_id, memory)
             if memory is None or document is None:
@@ -437,7 +457,7 @@ class ObsidianProjector:
             if document.tenant != self.tenant:
                 skipped["tenant"] += 1
                 continue
-            level = privacy_level(document, memory, legacy)
+            level = privacy_level(document, memory, legacy, unified=unified)
             if level == "unknown" or level not in self.clearance:
                 skipped["privacy"] += 1
                 continue

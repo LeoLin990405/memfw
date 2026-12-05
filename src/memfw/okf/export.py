@@ -332,7 +332,12 @@ def export_okf(
         kept = [
             document
             for document in documents
-            if admit_document_for_clearance(document, cleared, legacy=legacy)
+            if admit_document_for_clearance(
+                document,
+                cleared,
+                legacy=legacy,
+                unified=repository.privacy_missing_unified(),
+            )
         ]
         withheld = len(documents) - len(kept)
         documents = kept

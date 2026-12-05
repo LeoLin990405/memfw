@@ -30,14 +30,17 @@ projections out of the vault; see the 0.4.0
 - Dream lessons, skill drafts, and experience drafts take the strictest privacy
   of their sources. With no traceable source they are `local-private`. `memfw
   handoff --format json` reports that level and, under `MEMFW_MCP_CLEARANCE`,
-  omits memories the clearance cannot read. The same switch turns this off.
+  omits memories the clearance cannot read, including a body `build_pack` has
+  already cut to the turn or goal limit. The same switch turns this off.
 - Deleting a memory records a normalized content hash. `memfw add --apply` and
   `memfw candidate-apply --apply` refuse that text. Remember, dream, OKF import,
   and the conversation worker still stage a candidate, marked `tombstoned`.
   `candidate-apply --override-tombstone` admits it and writes a
-  `tombstone_override` event. Set `write.tombstone_check: false` to skip the
-  check. `memfw privacy audit` prints how many memories a remote clearance
-  would lose under the new reading.
+  `tombstone_override` event. The hash survives log compaction. Set
+  `write.tombstone_check: false` to skip the check. `memfw okf export` and
+  `memfw project obsidian` treat an empty privacy string as `local-private`
+  under the same switch. `memfw privacy audit` prints how many memories a
+  remote clearance would lose under the new reading.
 
 ### Upgrade notes
 

@@ -10,7 +10,9 @@ from typer.testing import CliRunner
 from memfw.cli import app
 from memfw.core.privacy_audit import REMOTE_ENTRANCES, audit_report, impact_count
 from memfw.core.repository import Repository
+from memfw.okf.export import export_okf
 from memfw.ports.privacy import config_flag, effective_level, missing_like, unified_read_level
+from memfw.projections.obsidian import ObsidianProjector
 
 RUNNER = CliRunner()
 
@@ -90,3 +92,51 @@ def test_audit_counts_missing_not_explicit_public(tmp_path: Path) -> None:
     payload = json.loads(result.stdout)
     assert payload["entries"]["fleet_memory_search"] == 3
     assert repository.events_path.read_bytes() == before
+
+
+def _blank_privacy(repository: Repository, memory_id: str, body: str) -> None:
+    repository.add("Synthetic", body, memory_id=memory_id, privacy="public")
+    path = repository.root / "memories" / f"{memory_id}.md"
+    text = path.read_text(encoding="utf-8")
+    assert "privacy: public" in text
+    path.write_text(text.replace("privacy: public", 'privacy: ""', 1), encoding="utf-8")
+
+
+def _tree_text(root: Path) -> str:
+    parts: list[str] = []
+    for path in sorted(root.rglob("*")):
+        if path.is_file():
+            parts.append(path.read_text(encoding="utf-8"))
+    return "\n".join(parts)
+
+
+def test_empty_privacy_stays_out_of_remote_export_and_obsidian(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.delenv("MEMFW_CATALOG_DB", raising=False)
+    monkeypatch.delenv("MEMFW_CATALOG_ADMIT_OBSIDIAN", raising=False)
+    repository = Repository(tmp_path / "vault")
+    repository.init()
+    marker = "empty-privacy-export-marker-4419"
+    _blank_privacy(repository, "blank1", marker)
+    repository.add("Shown", "public export body", memory_id="pub1", privacy="public")
+
+    bundle = tmp_path / "bundle"
+    export_okf(repository.root, bundle, clearance="public,shared")
+    exported = _tree_text(bundle)
+    assert marker not in exported
+    assert "public export body" in exported
+
+    board = tmp_path / "board"
+    ObsidianProjector(clearance="public,shared").build(repository.root, board)
+    assert not (board / "memories" / "blank1.md").exists()
+    assert (board / "memories" / "pub1.md").exists()
+    assert marker not in _tree_text(board)
+
+    config = repository.read_config()
+    config["privacy"] = {"missing_default_unified": False}
+    repository.configure(config)
+    bundle_off = tmp_path / "bundle-off"
+    export_okf(repository.root, bundle_off, clearance="public,shared")
+    assert marker in _tree_text(bundle_off)
+    board_off = tmp_path / "board-off"
+    ObsidianProjector(clearance="public,shared").build(repository.root, board_off)
+    assert (board_off / "memories" / "blank1.md").exists()

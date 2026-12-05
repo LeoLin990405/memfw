@@ -24,7 +24,8 @@ from memfw.ports.privacy import (
     unified_read_level,
 )
 
-from .pack import json_size
+from .pack import json_size, trim_bytes
+from .schema import GOAL_BYTES, TURN_BYTES
 
 # Same variable ``resolve_settings`` reads. Duplicated so this L3 module does not
 # import ``memfw.runtime`` (L4).
@@ -74,11 +75,19 @@ def annotate_pack(pack: dict[str, Any], vault: Path | None) -> dict[str, Any]:
                     "body": body,
                 }
             )
-    if withheld:
-        _redact(pack, withheld)
+    needles = _needles(withheld)
+    if needles:
+        _redact(pack, needles)
     included.sort(key=lambda item: item["id"])
     pack["memories"] = included
-    pack["privacy"] = inherited_privacy(item["privacy"] for item in included)
+    if needles:
+        # An admitted body can quote a withheld one. Scrub after it is attached.
+        _redact(pack, needles)
+    if _leaks(pack, needles):
+        # A trimmed or split quote survived. Do not label that pack public.
+        pack["privacy"] = "local-private"
+    else:
+        pack["privacy"] = inherited_privacy(item["privacy"] for item in included)
     cap = pack.get("max_bytes")
     if isinstance(cap, int) and json_size(pack) > cap:
         # The privacy field stays: the spec requires it. The memory list is derived.
@@ -102,23 +111,50 @@ def _switch(vault: Path | None) -> tuple[bool, Repository | None, str]:
         return True, None, LEGACY_PRIVACY_FALLBACK
 
 
-def _redact(value: Any, bodies: list[str]) -> None:
+def _needles(bodies: list[str]) -> list[str]:
+    """Longest first. Include the turn and goal cuts ``build_pack`` already applied."""
+
+    found: list[str] = []
+    seen: set[str] = set()
+    for body in bodies:
+        for piece in (body, trim_bytes(body, GOAL_BYTES), trim_bytes(body, TURN_BYTES)):
+            if len(piece.strip()) < _MIN_BODY or piece in seen:
+                continue
+            seen.add(piece)
+            found.append(piece)
+    found.sort(key=len, reverse=True)
+    return found
+
+
+def _redact(value: Any, needles: list[str]) -> None:
     if isinstance(value, dict):
         for key, item in list(value.items()):
             if isinstance(item, str):
-                value[key] = _mask(item, bodies)
+                value[key] = _mask(item, needles)
             else:
-                _redact(item, bodies)
+                _redact(item, needles)
     elif isinstance(value, list):
         for index, item in enumerate(value):
             if isinstance(item, str):
-                value[index] = _mask(item, bodies)
+                value[index] = _mask(item, needles)
             else:
-                _redact(item, bodies)
+                _redact(item, needles)
 
 
-def _mask(text: str, bodies: list[str]) -> str:
-    for body in bodies:
-        if body in text:
-            text = text.replace(body, "[withheld]")
+def _mask(text: str, needles: list[str]) -> str:
+    for needle in needles:
+        if needle in text:
+            text = text.replace(needle, "[withheld]")
     return text
+
+
+def _leaks(value: Any, needles: list[str]) -> bool:
+    if not needles:
+        return False
+    if isinstance(value, str):
+        return any(needle in value for needle in needles)
+    if isinstance(value, dict):
+        return any(_leaks(item, needles) for item in value.values())
+    if isinstance(value, list):
+        return any(_leaks(item, needles) for item in value)
+    return False
