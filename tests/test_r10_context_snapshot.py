@@ -10,9 +10,9 @@ import pytest
 
 import scripts.memfw_readonly_service as service
 from memfw.core.repository import Repository
-from memfw.core.vault_yaml import VaultYamlReadError
 from memfw.mcp.server import Gateway
 from memfw.runtime import build_runtime
+from memfw.runtime.recall_wiring import RecallConfigError
 from memfw.runtime.runtime import Runtime
 from tests.test_context_slots import SHARE, _vault
 from tests.test_corroboration_display import _queue_vault
@@ -118,8 +118,10 @@ def test_open_question_queue_shares_config_with_conflicts_and_corroboration(
         captures = _rotate_after_accept(patch, repo)
         assert queue() == expected
         assert len(captures) == 1
-    with pytest.raises(VaultYamlReadError, match="config_error"):
+    with pytest.raises(RecallConfigError) as failed:
         queue()
+    assert failed.value.code == "bad_config"
+    assert failed.value.diagnostic == "config_unreadable"
 
 def test_context_cache_refilters_after_a_generation_change(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
@@ -201,3 +203,38 @@ def test_shared_core_cache_keeps_caller_clearances_separate(
             pack = caller.context_pack(repo, policy_name="compat_fts", limit_tokens=2000)
             assert {entry.id for entry in pack.slot("core").entries} == clearance
     assert cache.stats() == {"size": 2, "hits": 2, "misses": 2}
+
+
+def test_accepted_context_cache_uses_config_generation_even_when_stat_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import errno
+
+    from memfw.runtime import context_cache
+
+    repo = Repository(tmp_path / "vault")
+    repo.init()
+    repo.add("Anchor", "Fixture.", memory_id="fixture", privacy="public", layer="anchor")
+    runtime = build_runtime(repo.root, clearance=frozenset({"public"}))
+    snapshot = runtime.vault_yaml_snapshot()
+    real_stat = context_cache._stat_line
+    inspected = []
+
+    def fail_config_stat(label: str, path: str) -> str:
+        inspected.append(label)
+        if path == str(repo.config_path):
+            raise OSError(errno.EIO, "synthetic cache metadata error")
+        return real_stat(label, path)
+
+    monkeypatch.setattr(context_cache, "_stat_line", fail_config_stat)
+    for _ in range(2):
+        pack = runtime.context_pack(
+            repo, policy_name="strict", limit_tokens=2000, vault_yaml=snapshot,
+        )
+        assert [entry.id for entry in pack.slot("core").entries] == ["fixture"]
+    assert {"fixture.md", "events", "pending"} <= set(inspected)
+    assert "vault.yaml" not in inspected
+    # The standalone fingerprint still checks the current file.
+    with pytest.raises(OSError) as error:
+        context_cache.vault_fingerprint(repo)
+    assert error.value.errno == errno.EIO

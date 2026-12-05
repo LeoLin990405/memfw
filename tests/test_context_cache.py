@@ -354,7 +354,7 @@ def test_a_hit_rereads_and_refilters_even_if_the_fingerprint_missed_a_change(
 
     repository = _vault(tmp_path)
     gateway = Gateway(repository.root)
-    monkeypatch.setattr(cache_module, "vault_fingerprint", lambda repository: "f" * 64)
+    monkeypatch.setattr(cache_module, "vault_fingerprint", lambda repository, **kwargs: "f" * 64)
     _warm(gateway, {"v": 2, "policy": "strict"})
     # Hand edits that keep each file's version, so the entry still matches.
     later = repository.memories_dir / "a-later.md"
@@ -379,7 +379,7 @@ def test_a_hit_with_a_changed_version_falls_back_to_a_full_build(
 ) -> None:
     repository = _vault(tmp_path)
     gateway = Gateway(repository.root)
-    monkeypatch.setattr(cache_module, "vault_fingerprint", lambda repository: "f" * 64)
+    monkeypatch.setattr(cache_module, "vault_fingerprint", lambda repository, **kwargs: "f" * 64)
     _warm(gateway)
     repository.update("a-b", body="Cite primary sources.")  # version 1 -> 2
     counter = _ListCounter(monkeypatch)

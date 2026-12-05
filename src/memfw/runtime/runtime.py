@@ -2033,10 +2033,9 @@ class Runtime:
             policy_name, source=source, include_history=include_history, as_of=as_of
         )
         vault_yaml = self.vault_yaml_snapshot(repository.root) if vault_yaml is None else vault_yaml
-        vault_yaml.checked_config()
+        wiring = self.recall_wiring(repository, vault_yaml=vault_yaml)
         self.ensure_index(repository)
         moment = now if now is not None else datetime.now(UTC)
-        wiring = self.recall_wiring(repository, vault_yaml=vault_yaml)
         return open_question_labels_for(
             repository,
             memory_ids,
@@ -2078,12 +2077,11 @@ class Runtime:
 
         policy = self._filter_policy(policy_name, source="", include_history=False, as_of=None)
         vault_yaml = self.vault_yaml_snapshot(repository.root) if vault_yaml is None else vault_yaml
-        vault_yaml.checked_config()
+        wiring = self.recall_wiring(repository, vault_yaml=vault_yaml)
         self.ensure_index(repository)
         moment = now if now is not None else datetime.now(UTC)
         # ``lifecycle_source`` set: questions and conflicts are judged with the
         # meta-index lifecycle (as ``two_stage``); unset, the vault alone.
-        wiring = self.recall_wiring(repository, vault_yaml=vault_yaml)
         lifecycle = self.configured_lifecycle(repository, wiring=wiring)
 
         def keep(document: MemoryDocument) -> bool:
@@ -2196,8 +2194,8 @@ class Runtime:
             raise ValueError("unknown policy")
         if vault_yaml is None:
             vault_yaml = self.vault_yaml_snapshot(repository.root if repository else self.root)
-        vault_yaml.checked_config()
         if policy_name == "compat_fts":
+            vault_yaml.checked_config()
             return partial(self._context_visible, vault_yaml=vault_yaml)
         # Imported here so callers that never use strict never load them.
         from memfw.recall import FilterPolicy, evaluate
@@ -2303,7 +2301,7 @@ class Runtime:
                 allowed_sources=tuple(self.allowed_sources),
                 visible=partial(self._context_visible, vault_yaml=vault_yaml),
                 clearance=self.clearance,
-                generation=vault_yaml.generation,
+                vault_yaml=vault_yaml,
             )
             return CoreSlotProvider(repository, keep, candidates=candidates)
         if name == HANDOFF_SLOT:
@@ -2347,13 +2345,12 @@ class Runtime:
         if not names or any(name not in (*SLOT_NAMES, CURRENT_SLOT) for name in names):
             raise ValueError("unknown slot")
         vault_yaml = self.vault_yaml_snapshot(repository.root) if vault_yaml is None else vault_yaml
-        vault_yaml.checked_config()
-        if CURRENT_SLOT in names and not self.options(vault_yaml=vault_yaml).context_current:
-            raise ValueError("unknown slot")
         moment = now if now is not None else datetime.now(UTC)
         keep = self.context_keep(
             policy_name, now=moment, repository=repository, vault_yaml=vault_yaml,
         )
+        if CURRENT_SLOT in names and not self.options(vault_yaml=vault_yaml).context_current:
+            raise ValueError("unknown slot")
         providers = [
             self.context_slot_provider(
                 name, repository, keep=keep, app=app, policy_name=policy_name,
