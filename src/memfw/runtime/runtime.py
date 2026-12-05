@@ -44,7 +44,13 @@ from memfw.ports.fts import (
     FtsTermFallback,
     validate_fts_term_fallback,
 )
-from memfw.ports.privacy import admits, effective_level, legacy_default_from_config, privacy_value
+from memfw.ports.privacy import (
+    admits,
+    config_flag,
+    legacy_default_from_config,
+    privacy_value,
+    unified_read_level,
+)
 from memfw.ports.usage import UsageSignal, UsageSink
 from memfw.ports.vault_yaml_io import adapter_vault_config, verify_readable_generation
 from memfw.ports.write_gate import WriteGateHook, WriteGateMode
@@ -229,6 +235,41 @@ def _touch_returned(
         except (MemfwError, OSError, ValueError):
             failed = True
     return (ACCESS_ERROR,) if failed else ()
+
+
+def _live_privacy_field(root: Path, memory_id: str) -> tuple[Any, bool] | None:
+    """Raw ``privacy`` value from the live file, before ``MemoryDocument`` stringifies it.
+
+    ``None`` when the file cannot be read. A missing key is ``(None, False)``.
+    """
+
+    if not memory_id or "/" in memory_id or "\\" in memory_id or ".." in memory_id:
+        return None
+    path = root / "memories" / f"{memory_id}.md"
+    try:
+        text = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeError, ValueError):
+        return None
+    normalized = text.replace("\r\n", "\n")
+    if not normalized.startswith("---\n"):
+        return None
+    lines = normalized.split("\n")
+    end: int | None = None
+    for index in range(1, min(len(lines), 220)):
+        if lines[index].strip() == "---":
+            end = index
+            break
+    if end is None:
+        return None
+    import yaml
+
+    try:
+        parsed = yaml.safe_load("\n".join(lines[1:end]))
+    except yaml.YAMLError:
+        return None
+    if not isinstance(parsed, dict):
+        return None
+    return parsed.get("privacy"), "privacy" in parsed
 
 
 class Runtime:
@@ -458,20 +499,36 @@ class Runtime:
             if vault_yaml is None
             else legacy_default_from_config(vault_yaml.checked_config())
         )
+        config = vault_yaml.config if vault_yaml is not None else None
+        if config is None:
+            snapshot = self.vault_yaml_snapshot()
+            config = None if snapshot.error_code else snapshot.config
+        unified = config_flag(config, "privacy", "missing_default_unified", default=True)
+        raw: Any = document.privacy
+        present: bool | None = None
+        if unified:
+            live = _live_privacy_field(self.root, document.id)
+            if live is not None:
+                raw, present = live
         try:
             from memfw.core.catalog_admit import admit_document_privacy
         except ImportError:
-            level = effective_level(
-                document.privacy,
+            level = unified_read_level(
+                raw,
                 document.tags,
+                present=present,
                 legacy=legacy,
                 sensitivity=document.top_level_sensitivity,
+                unified=unified,
             )
             return admits(self.clearance, level)
         return admit_document_privacy(
             document,
             clearance=self.clearance,
             legacy_privacy=legacy,
+            unified=unified,
+            privacy=raw,
+            present=present,
         )
 
     # --- runtime options and memory_used (C5, C6) ------------------------------

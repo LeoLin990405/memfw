@@ -38,6 +38,7 @@ and with the reference reader.
 from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
+from contextvars import ContextVar, Token
 from typing import Any, Final, Literal
 
 PrivacyLevel = Literal["public", "shared", "local-private", "unknown"]
@@ -306,6 +307,99 @@ def admits(clearance: frozenset[str] | None, level: str) -> bool:
     return level != "unknown" and level in clearance
 
 
+def config_flag(
+    config: Mapping[str, Any] | None,
+    section: str,
+    key: str,
+    *,
+    default: bool = True,
+) -> bool:
+    """A nested ``vault.yaml`` boolean. Absent or not a boolean → ``default``.
+
+    Only a real ``False`` turns a default-on security switch off. A string
+    ``"false"`` stays on (fail closed).
+    """
+
+    if not isinstance(config, Mapping):
+        return default
+    block = config.get(section)
+    if not isinstance(block, Mapping) or key not in block:
+        return default
+    value = block[key]
+    if not isinstance(value, bool):
+        return default
+    return value
+
+
+def missing_like(raw: Any, *, present: bool | None = None) -> bool:
+    """True for an absent, null, empty, whitespace-only, or non-string privacy."""
+
+    if present is False:
+        return True
+    if raw is None:
+        return True
+    if not isinstance(raw, str):
+        return True
+    return raw.strip() == ""
+
+
+def unified_read_level(
+    privacy: Any,
+    tags: Iterable[Any] = (),
+    *,
+    present: bool | None = None,
+    legacy: str = LEGACY_PRIVACY_FALLBACK,
+    sensitivity: Any = None,
+    unified: bool = False,
+) -> PrivacyLevel:
+    """``effective_level``, or the legacy default for a missing-like field.
+
+    ``unified=False`` is the baseline classifier, byte for byte. ``unified=True``
+    reads a missing-like privacy as absent so the base level is ``legacy``
+    (tags and sensitivity can only tighten). A present unrecognised string
+    such as ``secret`` stays ``unknown``.
+    """
+
+    if unified and missing_like(privacy, present=present):
+        return effective_level(
+            None, tags, present=False, legacy=legacy, sensitivity=sensitivity
+        )
+    return effective_level(
+        privacy, tags, present=present, legacy=legacy, sensitivity=sensitivity
+    )
+
+
+def inherited_privacy(levels: Iterable[str]) -> str:
+    """Strictest storable level. No source, or ``unknown``, → ``local-private``."""
+
+    collected = list(levels)
+    if not collected:
+        return LEGACY_PRIVACY_FALLBACK
+    best = strictest(collected)
+    if best not in PRIVACY_LEVELS:
+        return LEGACY_PRIVACY_FALLBACK
+    return best
+
+
+# Unbound means baseline classification. A Fleet request binds the vault switch.
+_UNIFIED: ContextVar[bool | None] = ContextVar("memfw_privacy_unified", default=None)
+
+
+def current_unified() -> bool:
+    """Whether the active request applies ``unified_read_level``."""
+
+    value = _UNIFIED.get()
+    return bool(value)
+
+
+def bind_unified(enabled: bool) -> Token[bool | None]:
+    return _UNIFIED.set(enabled)
+
+
+def reset_unified(token: Token[bool | None]) -> None:
+    _UNIFIED.reset(token)
+
+
 __all__ = [
     "LEGACY_PRIVACY_FALLBACK",
     "LEGACY_PRIVACY_KEY",
@@ -316,17 +410,24 @@ __all__ = [
     "SENSITIVITY_KEY",
     "PrivacyLevel",
     "admits",
+    "bind_unified",
     "clearance_is_valid",
+    "config_flag",
+    "current_unified",
     "effective_level",
     "field_level",
     "imported_value",
+    "inherited_privacy",
     "is_looser",
     "legacy_default",
     "legacy_default_from_config",
     "metadata_level",
+    "missing_like",
     "parse_clearance",
     "privacy_value",
+    "reset_unified",
     "sensitivity_key_levels",
     "strictest",
     "tag_levels",
+    "unified_read_level",
 ]

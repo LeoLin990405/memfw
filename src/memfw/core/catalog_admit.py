@@ -307,6 +307,7 @@ def admit_privacy_values(
     legacy_privacy: str,
     sensitivity: Any = None,
     present: bool | None = None,
+    unified: bool = False,
 ) -> bool:
     """Judge privacy through ``memfw_catalog_contract.admit()`` (catalog-v1 §4).
 
@@ -327,14 +328,15 @@ def admit_privacy_values(
         frozen_tags = tuple(tags)
     except TypeError:
         return False
-    from memfw.ports.privacy import effective_level
+    from memfw.ports.privacy import unified_read_level
 
-    field_privacy = effective_level(
+    field_privacy = unified_read_level(
         privacy,
         (),
         present=present,
         legacy=legacy_privacy,
         sensitivity=sensitivity,
+        unified=unified,
     )
     try:
         record = ObjectRecord(
@@ -367,15 +369,21 @@ def admit_document_privacy(
     *,
     clearance: frozenset[str] | None,
     legacy_privacy: str,
+    unified: bool = False,
+    privacy: Any = None,
+    present: bool | None = None,
 ) -> bool:
     """Judge one memory document's privacy through ``memfw_catalog_contract.admit()``."""
 
+    field = document.privacy if privacy is None and present is None else privacy
     return admit_privacy_values(
-        document.privacy,
+        field,
         document.tags,
         clearance=clearance,
         legacy_privacy=legacy_privacy,
         sensitivity=document.top_level_sensitivity,
+        present=present,
+        unified=unified,
     )
 
 
@@ -386,6 +394,7 @@ def contract_privacy_band(
     legacy_privacy: str,
     sensitivity: Any = None,
     present: bool | None = None,
+    unified: bool = False,
 ) -> Literal["public", "shared", "local-private", "unknown"]:
     """Derive ``public`` / ``shared`` / ``local-private`` / ``unknown`` solely via ``admit()``."""
 
@@ -402,6 +411,7 @@ def contract_privacy_band(
         legacy_privacy=legacy_privacy,
         sensitivity=sensitivity,
         present=present,
+        unified=unified,
     ):
         return "public"
     if admit_privacy_values(
@@ -411,6 +421,7 @@ def contract_privacy_band(
         legacy_privacy=legacy_privacy,
         sensitivity=sensitivity,
         present=present,
+        unified=unified,
     ):
         return "shared"
     if admit_privacy_values(
@@ -420,6 +431,7 @@ def contract_privacy_band(
         legacy_privacy=legacy_privacy,
         sensitivity=sensitivity,
         present=present,
+        unified=unified,
     ):
         return "local-private"
     return "unknown"
