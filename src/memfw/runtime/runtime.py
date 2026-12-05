@@ -117,6 +117,17 @@ def _adapter_id_admission(caller: CjkShortAdmission | None) -> Callable[[str], b
     return lambda identifier: caller(identifier, False, None)
 
 
+def _with_builtin_fts(providers: Sequence[Any], names: frozenset[str]) -> frozenset[str]:
+    """Admit builtin FTS with the same callback as the adapters that enter fusion."""
+
+    from memfw.recall.builtin import FtsProvider
+
+    lexical = frozenset(
+        str(provider.name) for provider in providers if isinstance(provider, FtsProvider)
+    )
+    return names | lexical
+
+
 class _CatalogTombstones:
     """Active catalog tombstones, read through one ``mode=ro`` connection per recall."""
 
@@ -1429,8 +1440,11 @@ class Runtime:
                 name for name, config in adapter_configs.items() if config.weight > 0.0
             )
             if candidate_admit_providers:
-                # Built-in CJK providers already use this admission for scoring.
-                # Apply it to the resolved adapter hits before RRF assigns ranks.
+                # Status, since, and lifecycle run before fusion, including builtin
+                # FTS, so the later page cut cannot drop the only eligible hit.
+                candidate_admit_providers = _with_builtin_fts(
+                    providers, candidate_admit_providers,
+                )
                 candidate_admit = _adapter_id_admission(cjk_short_admission)
                 if candidate_admit is not None and has_cjk(query):
                     self._recheck_builtin_fts_candidates(providers)
@@ -1930,6 +1944,9 @@ class Runtime:
                     name for name, config in adapter_configs.items() if config.weight > 0.0
                 )
             if candidate_admit_providers:
+                candidate_admit_providers = _with_builtin_fts(
+                    providers, candidate_admit_providers,
+                )
                 admit = adapter_candidate_admit or _adapter_id_admission(cjk_short_admission)
 
                 def admit_adapters(_query: str) -> CandidateAdmission | None:
