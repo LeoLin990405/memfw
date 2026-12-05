@@ -1,0 +1,213 @@
+"""Unit tests for derived-artifact privacy inheritance (G2)."""
+
+from __future__ import annotations
+
+import copy
+import json
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+
+from memfw.core.models import MemoryDocument
+from memfw.core.repository import Repository
+from memfw.dream.distill import distill
+from memfw.dream.skills.distill import Procedure, VerifiedStep
+from memfw.dream.skills.draft import Draft, render_skill
+from memfw.experience.cli import _lineage_privacy
+from memfw.experience.model import ExperienceDraftInput, build_draft
+from memfw.handoff.lineage import annotate_pack
+
+NOW = datetime(2026, 6, 1, tzinfo=UTC)
+CONCEPT = "concept:fixture:uploader"
+
+
+def _event(memory_id: str, **fields: object) -> MemoryDocument:
+    stamp = NOW - timedelta(days=10)
+    values: dict[str, object] = {
+        "id": memory_id,
+        "title": f"Uploader timeout {memory_id}",
+        "body": f"The uploader timed out and the retry backoff was missing ({memory_id}).",
+        "type": "incident",
+        "about": [CONCEPT],
+        "created_at": stamp,
+        "updated_at": stamp,
+        "evidence": [f"logs:{memory_id}aaaa@10"],
+    }
+    values.update(fields)
+    return MemoryDocument(**values)
+
+
+def _lesson(docs: list[MemoryDocument], *, inherit: bool) -> dict[str, object]:
+    candidates, _stats = distill(docs, inherit_privacy=inherit)
+    assert len(candidates) == 1
+    memory = candidates[0].changes["new_memory"]
+    assert isinstance(memory, dict)
+    return memory
+
+
+def test_lesson_omits_privacy_when_inheritance_is_off() -> None:
+    docs = [
+        _event("e1", privacy="local-private"),
+        _event("e2", privacy="local-private", created_at=NOW - timedelta(days=3)),
+    ]
+    assert "privacy" not in _lesson(docs, inherit=False)
+
+
+def test_lesson_private_sources_stay_private() -> None:
+    docs = [
+        _event("e1", privacy="local-private"),
+        _event("e2", privacy="public", created_at=NOW - timedelta(days=3)),
+    ]
+    assert _lesson(docs, inherit=True)["privacy"] == "local-private"
+
+
+def test_lesson_public_sources_stay_public() -> None:
+    docs = [
+        _event("e1", privacy="public"),
+        _event("e2", privacy="public", created_at=NOW - timedelta(days=3)),
+    ]
+    assert _lesson(docs, inherit=True)["privacy"] == "public"
+
+
+def test_lesson_missing_privacy_fails_closed() -> None:
+    docs = [
+        _event("e1"),
+        _event("e2", created_at=NOW - timedelta(days=3)),
+    ]
+    assert _lesson(docs, inherit=True)["privacy"] == "local-private"
+
+
+def _procedure() -> tuple[Draft, Procedure]:
+    step = VerifiedStep(
+        key="s1",
+        signature="cmd:echo",
+        sessions=2,
+        refs=["logs:s1"],
+        position=0.0,
+        session_ids=["fixture:s1"],
+    )
+    procedure = Procedure(
+        episodes=[],
+        steps=[step],
+        dropped=[],
+        keywords=["echo"],
+        sessions=[{"source": "fixture", "session_id": "s1"}],
+        agents={"fixture": 1},
+        independent=2,
+        days=["2026-06-01"],
+        outcomes={"success": 2},
+    )
+    draft = Draft(
+        name="echo-token",
+        description="Echo a synthetic token",
+        when_to_use="When a synthetic check needs an echo",
+        steps=[{"text": "Echo the token", "evidence": ["s1"]}],
+    )
+    return draft, procedure
+
+
+def test_skill_frontmatter_gains_privacy_only_when_asked() -> None:
+    draft, procedure = _procedure()
+    plain = render_skill("skill-1", draft, procedure, 0.5)
+    marked = render_skill("skill-1", draft, procedure, 0.5, privacy="local-private")
+    assert "privacy:" not in plain.split("---", 2)[1]
+    assert "privacy: local-private" in marked.split("---", 2)[1]
+
+
+def _vault(tmp_path: Path) -> Repository:
+    repository = Repository(tmp_path / "vault")
+    repository.init()
+    return repository
+
+
+def _switch(repository: Repository, enabled: bool) -> None:
+    config = repository.read_config()
+    config["privacy"] = {"missing_default_unified": enabled}
+    repository.configure(config)
+
+
+def _review() -> dict[str, object]:
+    return {"reviewer": "synthetic-reviewer", "verdict": "accepted"}
+
+
+def test_experience_inherits_the_strictest_evidence_memory(tmp_path: Path) -> None:
+    repository = _vault(tmp_path)
+    repository.add(
+        "Public source",
+        "public body for the experience source",
+        memory_id="pub1",
+        privacy="public",
+    )
+    repository.add(
+        "Private source",
+        "private body for the experience source",
+        memory_id="priv1",
+        privacy="local-private",
+    )
+    assert _lineage_privacy(repository.root, ["mem:pub1", "priv1"]) == "local-private"
+    assert _lineage_privacy(repository.root, ["pub1"]) == "public"
+    assert _lineage_privacy(repository.root, ["missing-id"]) == "local-private"
+    draft = build_draft(
+        ExperienceDraftInput.model_validate(
+            {
+                "task": "synthetic task",
+                "conditions": ["a synthetic vault"],
+                "actions": ["record the outcome"],
+                "evidence": ["mem:priv1"],
+                "review": _review(),
+            }
+        ),
+        privacy="local-private",
+    )
+    assert draft.payload["privacy"] == "local-private"
+    bare = build_draft(
+        ExperienceDraftInput.model_validate(
+            {
+                "task": "synthetic task",
+                "conditions": ["a synthetic vault"],
+                "actions": ["record the outcome"],
+                "evidence": ["mem:priv1"],
+                "review": _review(),
+            }
+        )
+    )
+    assert "privacy" not in bare.payload
+    _switch(repository, False)
+    assert _lineage_privacy(repository.root, ["priv1"]) is None
+
+
+def test_handoff_remote_clearance_drops_private_bodies(tmp_path: Path, monkeypatch) -> None:
+    repository = _vault(tmp_path)
+    repository.add("Public note", "public handoff body AAAA", memory_id="pub1", privacy="public")
+    private = repository.add(
+        "Private note",
+        "private handoff body BBBB that must not leak",
+        memory_id="priv1",
+        privacy="local-private",
+    )
+    pack = {
+        "notice": "synthetic",
+        "system": {
+            "goal": "continue mem:pub1 and mem:priv1",
+            "recent_turns": [{"role": "assistant", "text": private.body}],
+        },
+        "max_bytes": 65536,
+    }
+    monkeypatch.setenv("MEMFW_MCP_CLEARANCE", "public,shared")
+    remote = annotate_pack(copy.deepcopy(pack), repository.root)
+    assert remote["privacy"] == "public"
+    assert [item["id"] for item in remote["memories"]] == ["pub1"]
+    rendered = json.dumps(remote)
+    assert "public handoff body AAAA" in rendered
+    assert private.body not in rendered
+    assert "[withheld]" in rendered
+
+    monkeypatch.delenv("MEMFW_MCP_CLEARANCE")
+    local = annotate_pack(copy.deepcopy(pack), repository.root)
+    assert local["privacy"] == "local-private"
+    assert {item["id"] for item in local["memories"]} == {"pub1", "priv1"}
+
+    _switch(repository, False)
+    closed = annotate_pack(copy.deepcopy(pack), repository.root)
+    assert "privacy" not in closed
+    assert "memories" not in closed
+    assert private.body in json.dumps(closed)

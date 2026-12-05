@@ -12,6 +12,8 @@ import typer
 from ..core.errors import IntegrityError, MemfwError
 from ..core.repository import Repository
 from ..meta import MetaWriteGateHook
+from ..ports.privacy import inherited_privacy, unified_read_level
+from ..ports.types import MEMORY_ID_RE
 from .candidate import stage_candidate, stage_invalidation
 from .github import draft_input_from_pull_request, fetch_pull_request
 from .model import ExperienceDraftInput, build_draft, load_draft_input
@@ -33,11 +35,50 @@ def _emit(payload: dict[str, object]) -> None:
     typer.echo(json.dumps(payload, ensure_ascii=False, indent=2))
 
 
+def _memory_token(item: str) -> str | None:
+    token = item[4:] if item.startswith("mem:") else item
+    if MEMORY_ID_RE.fullmatch(token):
+        return token
+    return None
+
+
+def _lineage_privacy(root: Path, evidence: list[str]) -> str | None:
+    """Strictest privacy of evidence memories, or ``None`` when the switch is off.
+
+    An evidence string that is not a vault memory is ignored. None resolved,
+    and the switch on, fails closed to ``local-private``.
+    """
+
+    repository = Repository(root)
+    if not repository.privacy_missing_unified():
+        return None
+    legacy = repository.legacy_privacy_default()
+    levels: list[str] = []
+    for item in evidence:
+        token = _memory_token(item)
+        if token is None:
+            continue
+        try:
+            document = repository.get(token)
+        except MemfwError:
+            continue
+        levels.append(
+            unified_read_level(
+                document.privacy,
+                document.tags,
+                legacy=legacy,
+                sensitivity=document.top_level_sensitivity,
+                unified=True,
+            )
+        )
+    return inherited_privacy(levels)
+
+
 def _stage(root: Path, draft_input: ExperienceDraftInput) -> dict[str, object]:
     # Staging writes ``_candidates/`` under ``root``; refuse a directory that is
     # not a vault instead of scattering candidate files wherever it was run.
     _repository(root)
-    draft = build_draft(draft_input)
+    draft = build_draft(draft_input, privacy=_lineage_privacy(root, list(draft_input.evidence)))
     staged = stage_candidate(root, draft, write_gate_hook=MetaWriteGateHook(root))
     return {
         "authority": False,
@@ -52,8 +93,8 @@ def _stage(root: Path, draft_input: ExperienceDraftInput) -> dict[str, object]:
     }
 
 
-def _preview(draft_input: ExperienceDraftInput) -> dict[str, object]:
-    draft = build_draft(draft_input)
+def _preview(root: Path, draft_input: ExperienceDraftInput) -> dict[str, object]:
+    draft = build_draft(draft_input, privacy=_lineage_privacy(root, list(draft_input.evidence)))
     return {
         "authority": False,
         "dry_run": True,
@@ -85,7 +126,7 @@ def draft(
 
     try:
         draft_input = load_draft_input(from_json)
-        _emit(_stage(root, draft_input) if apply else _preview(draft_input))
+        _emit(_stage(root, draft_input) if apply else _preview(root, draft_input))
     except (MemfwError, ValueError) as exc:
         typer.echo(f"error: {exc}", err=True)
         raise typer.Exit(code=2) from exc
@@ -111,7 +152,7 @@ def from_github(
         draft_input = ExperienceDraftInput.model_validate(
             draft_input_from_pull_request(data, repo=repo, pr=pr)
         )
-        _emit(_stage(root, draft_input) if apply else _preview(draft_input))
+        _emit(_stage(root, draft_input) if apply else _preview(root, draft_input))
     except MemfwError as exc:
         typer.echo(f"error: {exc}", err=True)
         raise typer.Exit(code=2) from exc

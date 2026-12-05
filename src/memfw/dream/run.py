@@ -239,7 +239,13 @@ def run_dream(
             ),
             legacy_privacy=repository.legacy_privacy_default(),
         )
-    distilled, distill_stats = distill(documents, verified, min_events=options.min_events)
+    distilled, distill_stats = distill(
+        documents,
+        verified,
+        min_events=options.min_events,
+        inherit_privacy=repository.privacy_missing_unified(),
+        legacy_privacy=repository.legacy_privacy_default(),
+    )
     budget = check_budget(repository.root, config)
     promoted = budget_candidates(budget)
     candidates = verified + curated + questions + distilled + promoted

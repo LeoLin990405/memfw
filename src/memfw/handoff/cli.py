@@ -31,6 +31,7 @@ from memfw.conversations.store import ConversationError, check_id, check_private
 from memfw.core.errors import MemfwError
 
 from .ledger import Ledger, handoff_dir
+from .lineage import annotate_pack
 from .pack import (
     HandoffError,
     build_pack,
@@ -164,6 +165,7 @@ def run(
             saved_as=reservation.path.name if reservation else None,
             loader=loader,
         )
+        pack = annotate_pack(pack, vault)
         body = render(pack)
         if ledger is not None and reservation is not None:
             ledger.commit(name, session, reservation, body)

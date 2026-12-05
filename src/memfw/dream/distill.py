@@ -30,6 +30,7 @@ from typing import Any
 
 from memfw.core.models import MemoryDocument
 from memfw.history import has_secret, redact
+from memfw.ports.privacy import LEGACY_PRIVACY_FALLBACK, inherited_privacy, unified_read_level
 
 from .model import Candidate, EvidenceRef, concept_key
 from .verify import context_words, is_current
@@ -189,6 +190,8 @@ def distill(
     verified: Sequence[Candidate] = (),
     *,
     min_events: int = MIN_EVENTS,
+    inherit_privacy: bool = False,
+    legacy_privacy: str = LEGACY_PRIVACY_FALLBACK,
 ) -> tuple[list[Candidate], DistillStats]:
     """Propose lessons from clusters of at least ``min_events`` independent events.
 
@@ -265,16 +268,24 @@ def distill(
             if any(len(words[doc.id] & recurring_set) >= needed for doc in lessons):
                 stats.covered_by_lesson += 1
                 continue
+            counterexamples = _counterexamples(members, cluster_ids, words, recurring_set, disputed)
+            sources = list(cluster)
+            seen = {document.id for document in sources}
+            for memory_id in counterexamples:
+                extra = by_id.get(memory_id)
+                if extra is not None and memory_id not in seen:
+                    sources.append(extra)
             proposal = _proposal(
                 oid,
                 cluster,
                 independent,
                 recurring,
-                counterexamples=_counterexamples(
-                    members, cluster_ids, words, recurring_set, disputed
-                ),
+                counterexamples=counterexamples,
                 fresh_refs=fresh_refs,
                 min_events=min_events,
+                inherit_privacy=inherit_privacy,
+                legacy_privacy=legacy_privacy,
+                sources=sources,
             )
             if proposal is None:
                 stats.dropped_unsafe += 1
@@ -313,6 +324,9 @@ def _proposal(
     counterexamples: list[str],
     fresh_refs: dict[str, list[EvidenceRef]],
     min_events: int,
+    inherit_privacy: bool = False,
+    legacy_privacy: str = LEGACY_PRIVACY_FALLBACK,
+    sources: Sequence[MemoryDocument] = (),
 ) -> Candidate | None:
     refs: dict[str, EvidenceRef] = {}
     for document in cluster:
@@ -346,6 +360,19 @@ def _proposal(
     }
     if oid:
         new_memory["about"] = [oid]
+    if inherit_privacy:
+        # Strictest unified level of the cluster and any counterexample it names.
+        # No source, or an unknown level, becomes local-private.
+        new_memory["privacy"] = inherited_privacy(
+            unified_read_level(
+                document.privacy,
+                document.tags,
+                legacy=legacy_privacy,
+                sensitivity=document.top_level_sensitivity,
+                unified=True,
+            )
+            for document in (sources or cluster)
+        )
     caveat = (
         f"; counterexamples to check: {', '.join(counterexamples)}"
         if counterexamples
