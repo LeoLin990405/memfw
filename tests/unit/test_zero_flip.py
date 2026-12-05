@@ -184,17 +184,46 @@ def test_bad_inputs_are_refused(base: Any, cand: Any, code: str) -> None:
     assert str(caught.value) == code
 
 
-def test_empty_inputs_pass_with_nothing_to_protect() -> None:
-    result = _tuning().zero_flip([], [])
-    assert result == {
-        "gate": "zero_flip",
-        "metrics": ["hit_at_10", "remember_correct"],
-        "n": 0,
-        "baseline_correct": 0,
-        "flips": [],
-        "by_metric": {"hit_at_10": [], "remember_correct": []},
-        "pass": True,
-    }
+def test_empty_inputs_are_refused() -> None:
+    """No question is no evidence; the gate does not pass on nothing."""
+
+    with pytest.raises(ValueError) as caught:
+        _tuning().zero_flip([], [])
+    assert str(caught.value) == "items_empty"
+
+
+def test_pairs_by_id_not_by_position() -> None:
+    base = [_row("q1", 1), _row("q2", 0)]
+    cand = [_row("q2", 0), _row("q1", 1)]
+    result = _tuning().zero_flip(base, cand)
+    assert result["pass"] is True
+    assert result["flips"] == []
+
+
+def test_remember_only_flip_and_protected_count() -> None:
+    base = [_row("q1", 0, 1), _row("q2", 1, None), _row("q3", 0, 0)]
+    cand = [_row("q3", 1, 1), _row("q2", 1, None), _row("q1", 0, 0)]
+    result = _tuning().zero_flip(base, cand)
+    assert result["baseline_correct"] == 2  # q1 (remember) and q2 (hit)
+    assert result["by_metric"] == {"hit_at_10": [], "remember_correct": ["q1"]}
+    assert result["flips"] == ["q1"]
+
+
+@pytest.mark.parametrize("metrics", [[], ["hit_at_10", "hit_at_10"], ["memory"]])
+def test_metrics_must_be_known_and_non_empty(metrics: list[str]) -> None:
+    with pytest.raises(ValueError) as caught:
+        _tuning().zero_flip([_row("q1", 1)], [_row("q1", 0)], metrics=metrics)
+    assert str(caught.value) == "metrics"
+
+
+def test_accept_rows_carry_remember_correct() -> None:
+    """accept() maps its per-question bits: overall -> hit_at_10, remember kept."""
+
+    rows = [{"id": "q1"}, {"id": "q2"}]
+    base = [{"overall": 1, "remember_correct": 1}, {"overall": 1, "remember_correct": None}]
+    tuned = [{"overall": 1, "remember_correct": 0}, {"overall": 0, "remember_correct": None}]
+    result = _tuning()._zero_flip_bits(rows, base, tuned)
+    assert result["by_metric"] == {"hit_at_10": ["q2"], "remember_correct": ["q1"]}
 
 
 # --------------------------------------------------------------------------- scenario 3
@@ -325,6 +354,22 @@ def test_default_accept_output_has_no_zero_flip_trace() -> None:
     assert json.dumps(trimmed, sort_keys=True) == json.dumps(plain, sort_keys=True)
 
 
+# sha256 of json.dumps(accept(...), sort_keys=True) on _five_wins_one_loss(),
+# computed with the baseline eval/tool/tuning.py of 3c168d4 (before zero_flip).
+_BASELINE_ACCEPT_SHA256 = "0417de60f309de08522565fa063ef72dad92a9d328f5a4931c4544a19211d899"
+
+
+def test_default_accept_matches_baseline_bytes() -> None:
+    """Scenario: 不选 zero_flip 时输出不变 (golden from the baseline module)."""
+
+    import hashlib
+
+    rec, held, backend, _loser = _five_wins_one_loss()
+    plain = _tuning().accept(held, backend, rec, split="held-out")
+    text = json.dumps(plain, sort_keys=True)
+    assert hashlib.sha256(text.encode("utf-8")).hexdigest() == _BASELINE_ACCEPT_SHA256
+
+
 def test_tune_cli_has_no_new_option() -> None:
     """The fit/accept command line is untouched; zero_flip is opt-in elsewhere."""
 
@@ -353,7 +398,7 @@ def test_cli_accepts_items_file_and_arm_choice(tmp_path: Path) -> None:
     items = _write_items(tmp_path / "items.jsonl", rows)
     code, out, err = _cli(["zero-flip", "--baseline", str(items), "--candidate", str(items)])
     assert (code, out, err) == (2, "", "arm_required\n")
-    code, out, _ = _cli(
+    code, out, err = _cli(
         [
             "zero-flip",
             "--baseline",
@@ -366,10 +411,34 @@ def test_cli_accepts_items_file_and_arm_choice(tmp_path: Path) -> None:
             "b",
         ]
     )
+    assert (code, out, err) == (2, "", "bank_unverified\n")
+    code, out, _ = _cli(
+        [
+            "zero-flip",
+            "--baseline",
+            str(items),
+            "--baseline-arm",
+            "a",
+            "--candidate",
+            str(items),
+            "--candidate-arm",
+            "b",
+            "--allow-unverified-bank",
+        ]
+    )
     assert code == 1
     assert json.loads(out)["flips"] == ["q1"]
     code, out, err = _cli(
-        ["zero-flip", "--baseline", str(items), "--baseline-arm", "zz", "--candidate", str(items)]
+        [
+            "zero-flip",
+            "--baseline",
+            str(items),
+            "--baseline-arm",
+            "zz",
+            "--candidate",
+            str(items),
+            "--allow-unverified-bank",
+        ]
     )
     assert (code, out, err) == (2, "", "arm_missing\n")
 
@@ -380,6 +449,12 @@ def test_cli_accepts_items_file_and_arm_choice(tmp_path: Path) -> None:
         ("{not json\n", "items_invalid_json"),
         ("[1, 2]\n", "question_id"),
         (
+            '{"id": "q1", "arm": "a", "hit_at_10": 1, "hit_at_10": 0, "remember_correct": null}\n',
+            "items_invalid_json",
+        ),
+        ('{"id": "q1", "arm": null, "hit_at_10": 1, "remember_correct": null}\n', "arm_invalid"),
+        ("[" * 200000 + "]" * 200000 + "\n", "internal_error"),
+        (
             '{"id": "q1", "arm": "a", "hit_at_10": NaN, "remember_correct": null}\n',
             "items_invalid_json",
         ),
@@ -389,7 +464,9 @@ def test_cli_bad_files(tmp_path: Path, content: str, code: str) -> None:
     bad = tmp_path / "bad.jsonl"
     bad.write_text(content, encoding="utf-8")
     good = _write_items(tmp_path / "g" / "items.jsonl", [_row("q1", 1)])
-    out_code, out, err = _cli(["zero-flip", "--baseline", str(bad), "--candidate", str(good)])
+    out_code, out, err = _cli(
+        ["zero-flip", "--baseline", str(bad), "--candidate", str(good), "--allow-unverified-bank"]
+    )
     assert (out_code, out, err) == (2, "", f"{code}\n")
 
 
@@ -400,3 +477,50 @@ def test_cli_missing_file_reports_class_only(tmp_path: Path) -> None:
     assert (code, out) == (2, "")
     assert err == "items_missing\n"
     assert str(tmp_path) not in err
+
+
+def _fake_run(root: Path, rows: list[dict[str, Any]], *, bank: str = "b1", k: int = 10) -> Path:
+    _write_items(root / "items.jsonl", rows)
+    (root / "manifest.json").write_text(
+        json.dumps({"bank_version": bank, "questions_sha256": "f" * 64}), encoding="utf-8"
+    )
+    (root / "summary.json").write_text(json.dumps({"k": k, "split": "dev"}), encoding="utf-8")
+    return root
+
+
+@pytest.mark.parametrize(("bank", "k"), [("b2", 10), ("b1", 1)])
+def test_cli_refuses_runs_from_another_bank_or_k(tmp_path: Path, bank: str, k: int) -> None:
+    base = _fake_run(tmp_path / "a", [_row("q1", 1)])
+    cand = _fake_run(tmp_path / "b", [_row("q1", 1)], bank=bank, k=k)
+    code, out, err = _cli(["zero-flip", "--baseline", str(base), "--candidate", str(cand)])
+    assert (code, out, err) == (2, "", "bank_mismatch\n")
+
+
+def test_cli_verified_runs_and_bad_manifest(tmp_path: Path) -> None:
+    base = _fake_run(tmp_path / "a", [_row("q1", 1), _row("q2", 0, 1)])
+    cand = _fake_run(tmp_path / "b", [_row("q2", 0, 0), _row("q1", 1)])
+    code, out, _err = _cli(
+        ["zero-flip", "--baseline", str(base / "items.jsonl"), "--candidate", str(cand)]
+    )
+    assert code == 1
+    assert json.loads(out)["by_metric"]["remember_correct"] == ["q2"]
+    (cand / "summary.json").write_text("{}", encoding="utf-8")
+    code, out, err = _cli(["zero-flip", "--baseline", str(base), "--candidate", str(cand)])
+    assert (code, out, err) == (2, "", "run_meta_invalid\n")
+
+
+@pytest.mark.parametrize("content", ["", "\n  \n"])
+def test_cli_empty_on_both_sides_is_refused(tmp_path: Path, content: str) -> None:
+    empty = tmp_path / "empty.jsonl"
+    empty.write_text(content, encoding="utf-8")
+    code, out, err = _cli(
+        [
+            "zero-flip",
+            "--baseline",
+            str(empty),
+            "--candidate",
+            str(empty),
+            "--allow-unverified-bank",
+        ]
+    )
+    assert (code, out, err) == (2, "", "items_empty\n")

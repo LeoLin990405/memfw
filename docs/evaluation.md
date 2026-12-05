@@ -436,8 +436,15 @@ flips when the baseline value is 1 and the candidate value is 0 or missing.
 Questions the baseline got wrong or did not judge do not count. The output
 lists every flipped id under `flips` and per metric under `by_metric`. Exit
 code 0 means no flip, 1 means at least one flip, 2 means the inputs do not
-pair (different ids, a repeated id, a value other than 0, 1 or null, or a file
-with several arms and no `--baseline-arm` / `--candidate-arm`).
+pair (different ids, a repeated id, no question at all, a value other than 0,
+1 or null, or a file with several arms and no `--baseline-arm` /
+`--candidate-arm`).
+
+Both runs must use the same bank, k and split: the command compares the
+`manifest.json` and `summary.json` that `eval.tool run` writes next to each
+`items.jsonl` and refuses a mismatch (`bank_mismatch`). A bare items file
+without them is refused (`bank_unverified`) unless you pass
+`--allow-unverified-bank`.
 
 In Python, `accept(..., zero_flip=True)` adds `verdict["zero_flip"]` and a
 `zero_flip` block to a held-out acceptance; `zero_flip(baseline_rows,

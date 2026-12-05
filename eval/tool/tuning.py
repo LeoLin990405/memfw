@@ -718,14 +718,22 @@ def zero_flip(
     ``{"id", "hit_at_10", "remember_correct", ...}``). For each metric, a
     question whose baseline value is 1 flips when the candidate value is not 1
     (0, or None: a judgement the candidate lost fails closed). Baseline 0 or
-    None does not take part. Both sides must hold the same ids, once each.
+    None does not take part. Both sides must hold the same ids, once each, and
+    at least one question. Per-source hits are not part of the gate: the
+    question counts as right when its overall hit (and, for temporal
+    questions, remember-correct) holds.
     """
 
     names = list(metrics)
+    if not names or len(set(names)) != len(names) or set(names) - set(ZERO_FLIP_METRICS):
+        raise ValueError("metrics")
     left = _by_id(baseline, names)
     right = _by_id(candidate, names)
     if set(left) != set(right):
         raise ValueError("id_mismatch")
+    if not left:
+        # No question at all is no evidence: refuse instead of passing.
+        raise ValueError("items_empty")
     by_metric: dict[str, list[str]] = {name: [] for name in names}
     protected = 0
     for qid in sorted(left):
@@ -764,6 +772,47 @@ def _reject_constant(_token: str) -> NoReturn:
     raise ValueError("items_invalid_json")
 
 
+def _unique_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    keys = [key for key, _value in pairs]
+    if len(set(keys)) != len(keys):
+        raise ValueError("items_invalid_json")
+    return dict(pairs)
+
+
+def _run_meta(path: Path) -> tuple[Any, ...] | None:
+    """Bank identity of a run: ``manifest.json`` and ``summary.json`` next to the items.
+
+    None when neither file is there (a bare items file); ValueError when one
+    is there but unreadable or incomplete.
+    """
+
+    root = path if path.is_dir() else path.parent
+    manifest_path, summary_path = root / "manifest.json", root / "summary.json"
+    if not manifest_path.exists() and not summary_path.exists():
+        return None
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        summary = json.loads(summary_path.read_text(encoding="utf-8"))
+        return (
+            str(manifest["bank_version"]),
+            str(manifest["questions_sha256"]),
+            int(summary["k"]),
+            str(summary["split"]),
+        )
+    except (OSError, UnicodeDecodeError, ValueError, KeyError, TypeError):
+        raise ValueError("run_meta_invalid") from None
+
+
+def _same_bank(baseline: Path, candidate: Path, allow_unverified: bool) -> None:
+    left, right = _run_meta(baseline), _run_meta(candidate)
+    if left is None or right is None:
+        if not allow_unverified:
+            raise ValueError("bank_unverified")
+        return
+    if left != right:
+        raise ValueError("bank_mismatch")
+
+
 def _load_items(path: Path, arm: str | None) -> list[dict[str, Any]]:
     """Rows of one arm from an ``items.jsonl`` file or a results directory."""
 
@@ -779,19 +828,23 @@ def _load_items(path: Path, arm: str | None) -> list[dict[str, Any]]:
         if not line.strip():
             continue
         try:
-            rows.append(json.loads(line, parse_constant=_reject_constant))
+            rows.append(
+                json.loads(line, parse_constant=_reject_constant, object_pairs_hook=_unique_keys)
+            )
         except json.JSONDecodeError:
             raise ValueError("items_invalid_json") from None
     if not all(isinstance(row, Mapping) for row in rows):
         raise ValueError("question_id")
-    arms = sorted({str(row.get("arm", "")) for row in rows})
+    if not all(isinstance(row.get("arm"), str) for row in rows):
+        raise ValueError("arm_invalid")
+    arms = sorted({row["arm"] for row in rows})
     if arm is None:
         if len(arms) > 1:
             raise ValueError("arm_required")
         return rows
     if arm not in arms:
         raise ValueError("arm_missing")
-    return [row for row in rows if str(row.get("arm", "")) == arm]
+    return [row for row in rows if row["arm"] == arm]
 
 
 class _Parser(argparse.ArgumentParser):
@@ -801,7 +854,12 @@ class _Parser(argparse.ArgumentParser):
 
 
 def main(argv: list[str] | None = None) -> int:
-    """``zero-flip``: exit 0 when no question flipped, 1 when one did, 2 on bad input."""
+    """``zero-flip``: exit 0 when no question flipped, 1 when one did, 2 on bad input.
+
+    Both sides must come from the same bank, k and split: the ``manifest.json``
+    and ``summary.json`` beside each ``items.jsonl`` are compared. A bare items
+    file without them is refused unless ``--allow-unverified-bank`` is given.
+    """
 
     parser = _Parser(prog="python -m eval.tool.tuning", description="zero_flip gate")
     sub = parser.add_subparsers(dest="command", required=True, parser_class=_Parser)
@@ -810,14 +868,18 @@ def main(argv: list[str] | None = None) -> int:
     gate.add_argument("--candidate", type=Path, required=True)
     gate.add_argument("--baseline-arm")
     gate.add_argument("--candidate-arm")
+    gate.add_argument("--allow-unverified-bank", action="store_true")
     args = parser.parse_args(argv)
     try:
-        result = zero_flip(
-            _load_items(args.baseline, args.baseline_arm),
-            _load_items(args.candidate, args.candidate_arm),
-        )
+        baseline = _load_items(args.baseline, args.baseline_arm)
+        candidate = _load_items(args.candidate, args.candidate_arm)
+        _same_bank(args.baseline, args.candidate, args.allow_unverified_bank)
+        result = zero_flip(baseline, candidate)
     except ValueError as exc:
         print(str(exc) or "ValueError", file=sys.stderr)
+        return 2
+    except Exception:  # noqa: BLE001 - never exit 1 (a flip) or print a traceback
+        print("internal_error", file=sys.stderr)
         return 2
     json.dump(result, sys.stdout, sort_keys=True)
     sys.stdout.write("\n")
