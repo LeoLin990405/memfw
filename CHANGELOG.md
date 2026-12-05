@@ -15,6 +15,45 @@ projections out of the vault; see the 0.4.0
 [Compatibility / upgrade notes](#compatibility--upgrade-notes) and, for
 `0.1.x` → `0.2.0`, [Compatibility and upgrade](#compatibility-and-upgrade).
 
+## [0.8.3] — 2026-12-05
+
+### Fixed
+
+- A missing, null, empty, whitespace-only, or non-string privacy field is read
+  as the vault's legacy default (`local-private` unless configured otherwise)
+  on CLI search, CLI recall, MCP search, and Fleet search, explore, and recall.
+  A Fleet hit whose file disappeared after indexing is withheld from a remote
+  clearance when its last history or index frontmatter is not admitted
+  (missing copies count as `local-private`). An admitted public or shared
+  copy still returns, including a transient `source_error`. Set
+  `privacy.missing_default_unified: false` to restore the previous reading.
+- Dream lessons, skill drafts, and experience drafts take the strictest privacy
+  of their sources. With no traceable source they are `local-private`. `memfw
+  handoff --format json` reports that level and, under `MEMFW_MCP_CLEARANCE`,
+  omits memories the clearance cannot read. The same switch turns this off.
+- Deleting a memory records a normalized content hash. `memfw add --apply` and
+  `memfw candidate-apply --apply` refuse that text. Remember, dream, OKF import,
+  and the conversation worker still stage a candidate, marked `tombstoned`.
+  `candidate-apply --override-tombstone` admits it and writes a
+  `tombstone_override` event. Set `write.tombstone_check: false` to skip the
+  check. `memfw privacy audit` prints how many memories a remote clearance
+  would lose under the new reading.
+
+### Upgrade notes
+
+- Run `memfw privacy audit` before upgrading. It is read-only and prints counts
+  only. Historically untagged memories disappear from remote views (CLI search,
+  recall, MCP, and Fleet) because a missing privacy field is now
+  `local-private`. Explicit `public` memories stay visible. To keep the old
+  remote behavior, set both `privacy.missing_default_unified: false` and
+  `write.tombstone_check: false` under `vault.yaml`. Only a real boolean
+  `false` turns a switch off.
+- Derived lessons, skills, experience drafts, and handoff JSON gain a privacy
+  field. Open questions keep their existing stricter-of-the-two rule. A deleted
+  memory's normalized text cannot be added again until
+  `memfw candidate-apply --override-tombstone`, which records the override and
+  not the body.
+
 ## [0.8.1] — 2026-12-03
 
 ### Fixed
