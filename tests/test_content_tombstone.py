@@ -16,7 +16,6 @@ from memfw.core.content_tombstone import (
     content_hash,
     is_tombstoned,
     normalize_tombstone_text,
-    tombstoned_spans,
 )
 from memfw.core.models import EventKind
 from memfw.core.repository import Repository
@@ -120,20 +119,120 @@ def test_override_records_an_event_without_the_body(tmp_path: Path) -> None:
     assert BODY not in json.dumps(event.details)
 
 
-def test_worker_marks_a_verbatim_span_without_verify(tmp_path: Path) -> None:
+def test_switch_off_apply_ignores_tombstoned_flag(tmp_path: Path) -> None:
     repository = _vault(tmp_path)
-    document = repository.add("Synthetic timeout", BODY, memory_id="gone3", privacy="public")
-    repository.delete(document.id)
-    turn = object()
-    text = f"Noted earlier.\n\n{BODY}\n\nNext step."
-    found = ConversationWorker._tombstoned_claims(  # type: ignore[arg-type]
-        type("Box", (), {"vault": repository.root})(),
-        [(turn, (text, False))],
+    _switch(repository, False)
+    sidecar = repository.root / ".memfw" / "content-tombstones.jsonl"
+    sidecar.parent.mkdir(parents=True)
+    sidecar.write_text("{not-json\n", encoding="utf-8")
+    assert is_tombstoned(repository.root, BODY) is False
+    body = "Synthetic candidate body that the closed switch must accept."
+    digest = "sha256:" + __import__("hashlib").sha256(body.encode()).hexdigest()
+    path = repository.root / "_candidates" / "remember" / "cand-closed.md"
+    path.parent.mkdir(parents=True)
+    path.write_text(
+        "---\n"
+        "title: Closed switch\n"
+        "proposal_id: proposal-closed\n"
+        "source: synthetic\n"
+        "tombstoned: true\n"
+        f"content_hash: {digest}\n"
+        "---\n\n"
+        f"{body}\n",
+        encoding="utf-8",
     )
-    assert found is not None
-    assert BODY in [claim for claim, _turn in found]
-    assert found[0][1] is turn
-    assert BODY in tombstoned_spans(repository.root, text)
+    result = RUNNER.invoke(
+        app,
+        ["candidate-apply", str(path), "--root", str(repository.root), "--apply"],
+    )
+    assert result.exit_code == 0, result.stdout
+    assert body in result.stdout or repository.list()
+    assert any(item.body.strip() == body for item in repository.list())
+
+
+def test_worker_marks_only_claims_that_pass_verify(tmp_path: Path) -> None:
+    from memfw.conversations.policy import SharePolicy
+    from memfw.conversations.worker import RunReport, WorkState
+    from memfw.dream.claims import DreamClaimStager
+    from memfw.history.transcripts import Turn
+    from memfw.ports.models import ModelReply
+    from memfw.ports.testing import check_model_backend
+
+    sentence = "Retry backoff was missing."
+    assert len(sentence) <= 30
+
+    class DeterministicClaims:
+        name = "deterministic-claims"
+        local = True
+        prompt_version = "conv-v1"
+        tasks = ("memory_claims",)
+
+        def __init__(self, claim: str) -> None:
+            self.claim = claim
+
+        def run(self, task: str, data: dict, *, max_tokens: int) -> ModelReply:
+            del data, max_tokens
+            if task != "memory_claims":
+                raise RuntimeError(task)
+            return ModelReply(text=json.dumps({"claims": [self.claim]}))
+
+    short = DeterministicClaims(sentence)
+    assert check_model_backend(short)
+
+    def stage(
+        repository: Repository, backend: DeterministicClaims, turn_text: str, name: str
+    ) -> str:
+        worker = ConversationWorker(
+            type("Source", (), {})(),
+            WorkState(tmp_path / "state" / f"{name}.sqlite"),
+            backend=backend,
+            policy=SharePolicy.from_config({}),
+            vault=repository.root,
+            judge=lambda claim, text: "support",
+            stager=DreamClaimStager(),
+            lock_path=tmp_path / "state" / "lock",
+        )
+        turn = Turn(
+            app="grok",
+            session_id="s-synthetic",
+            offset=0,
+            turn=0,
+            role="user",
+            ts="",
+            text=turn_text,
+        )
+        worker._session_row = lambda job: {"summary": "synthetic summary"}  # type: ignore[method-assign]
+        worker._session_turns = lambda job: [turn]  # type: ignore[method-assign]
+        job = {"app": "grok", "session_id": "s-synthetic", "fingerprint": backend.claim}
+        status, code = worker._memory_claims(job, RunReport())  # type: ignore[arg-type]
+        assert (status, code) == ("done", "") or code == "no_verified_claims"
+        chunks: list[str] = []
+        root = repository.root / "_candidates"
+        if root.exists():
+            for path in root.rglob("*"):
+                if path.is_file():
+                    chunks.append(path.read_text(encoding="utf-8"))
+        return "\n".join(chunks)
+
+    fresh = _vault(tmp_path / "fresh")
+    positive = stage(fresh, short, f"Noted. {sentence} Next.", "positive")
+    assert sentence in positive
+    assert "tombstoned" not in positive
+
+    blocked = _vault(tmp_path / "blocked")
+    document = blocked.add("Synthetic", sentence, memory_id="gone3", privacy="public")
+    blocked.delete(document.id)
+    marked = stage(blocked, short, f"Noted. {sentence} Next.", "blocked")
+    assert sentence in marked
+    assert '"tombstoned": true' in marked or "tombstoned: true" in marked
+
+    copied = "X" * 80
+    verbatim = DeterministicClaims(copied)
+    refused = _vault(tmp_path / "refused")
+    deleted = refused.add("Synthetic", copied, memory_id="gone5", privacy="public")
+    refused.delete(deleted.id)
+    absent = stage(refused, verbatim, f"prefix {copied} suffix", "refused")
+    assert copied not in absent
 
 
 def test_catalog_table_does_not_bump_schema() -> None:
