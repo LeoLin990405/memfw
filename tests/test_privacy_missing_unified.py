@@ -334,3 +334,125 @@ def test_legacy_public_hides_six_malformed_values(
         assert memory_id not in payload
     for memory_id in visible_ids:
         assert memory_id in payload
+
+
+def _meta_for(rels: list[str], path: Path) -> Path:
+    payload = {
+        "generated_at": "2026-12-05T00:00:00Z",
+        "root": "/synthetic/files",
+        "stats": {"items": len(rels)},
+        "items": [
+            {
+                "path": rel,
+                "lifecycle": "active",
+                "privacy": "public",
+                "scope": "fleet",
+                "sensitivity": "fleet",
+            }
+            for rel in rels
+        ],
+    }
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(payload), encoding="utf-8")
+    return path
+
+
+def test_skip_local_private_drops_a_field_tightened_to_unknown(
+    tmp_path: Path, monkeypatch
+) -> None:
+    monkeypatch.delenv("MEMFW_CATALOG_DB", raising=False)
+    monkeypatch.delenv("MEMFW_CATALOG_ADMIT_QMD", raising=False)
+    repository = Repository(tmp_path / "vault")
+    repository.init()
+    bad_rel, ok_rel = "tightened.md", "shown.md"
+    bad_id, ok_id = _stable_id(bad_rel), _stable_id(ok_rel)
+    bad_marker = "tightened-unknown-marker-5521"
+    ok_marker = "tightened-public-marker-5522"
+    repository.add(
+        "Tightened",
+        bad_marker,
+        memory_id=bad_id,
+        tags=[f"fleet_path:{bad_rel}", "privacy:secret"],
+        privacy="public",
+    )
+    repository.add(
+        "Shown",
+        ok_marker,
+        memory_id=ok_id,
+        tags=[f"fleet_path:{ok_rel}"],
+        privacy="public",
+    )
+    _rewrite_privacy(repository, bad_id, 'privacy: ""')
+    meta = _meta_for([bad_rel, ok_rel], tmp_path / "status" / "memory-meta-index.json")
+    projected = export_projection(
+        repository.root,
+        tmp_path / "projection",
+        policy=ProjectionPolicy(skip_privacy=("local-private",)),
+        lifecycle_source=meta,
+        now=datetime(2026, 12, 5, tzinfo=UTC),
+    )
+    text = _tree_text(Path(projected["tree"]))
+    assert bad_marker not in text
+    assert ok_marker in text
+
+
+def test_fast_path_does_not_reuse_a_switch_off_generation(
+    tmp_path: Path, monkeypatch
+) -> None:
+    monkeypatch.delenv("MEMFW_CATALOG_DB", raising=False)
+    monkeypatch.delenv("MEMFW_CATALOG_ADMIT_QMD", raising=False)
+    repository = Repository(tmp_path / "vault")
+    repository.init()
+    config = repository.read_config()
+    config["privacy"] = {"missing_default_unified": False}
+    repository.configure(config)
+    empty_rel, ok_rel = "empty.md", "shown.md"
+    empty_id, ok_id = _stable_id(empty_rel), _stable_id(ok_rel)
+    empty_marker = "switch-off-empty-marker-5523"
+    ok_marker = "switch-off-public-marker-5524"
+    for rel, memory_id, marker in (
+        (empty_rel, empty_id, empty_marker),
+        (ok_rel, ok_id, ok_marker),
+    ):
+        repository.add(
+            "Synthetic",
+            marker,
+            memory_id=memory_id,
+            tags=[f"fleet_path:{rel}"],
+            privacy="public",
+        )
+    _rewrite_privacy(repository, empty_id, 'privacy: ""')
+    meta = _meta_for([empty_rel, ok_rel], tmp_path / "status" / "memory-meta-index.json")
+    policy = ProjectionPolicy(skip_privacy=("local-private",))
+    moment = datetime(2026, 12, 5, tzinfo=UTC)
+    first = export_projection(
+        repository.root,
+        tmp_path / "off",
+        policy=policy,
+        lifecycle_source=meta,
+        now=moment,
+    )
+    assert empty_marker in _tree_text(Path(first["tree"]))
+    config = repository.read_config()
+    config["privacy"] = {"missing_default_unified": True}
+    repository.configure(config)
+    second = export_projection(
+        repository.root,
+        tmp_path / "on",
+        policy=policy,
+        lifecycle_source=meta,
+        previous=Path(first["manifest_path"]),
+        now=moment,
+    )
+    assert second["status"] == "exported"
+    assert empty_marker not in _tree_text(Path(second["tree"]))
+    assert ok_marker in _tree_text(Path(second["tree"]))
+    third = export_projection(
+        repository.root,
+        tmp_path / "again",
+        policy=policy,
+        lifecycle_source=meta,
+        previous=Path(second["manifest_path"]),
+        now=moment,
+    )
+    assert third["status"] == "no_change_fast_path"

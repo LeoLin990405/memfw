@@ -1421,6 +1421,21 @@ _PROJ_LEVEL = {
 }
 
 
+def _vault_privacy_switch(root: Path) -> tuple[bool, str]:
+    """``(missing_default_unified, legacy_privacy_default)``. Unreadable stays on."""
+
+    enabled = True
+    legacy = LEGACY_PRIVACY_FALLBACK
+    try:
+        parsed = yaml.safe_load((root / "vault.yaml").read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, yaml.YAMLError):
+        parsed = None
+    if isinstance(parsed, dict):
+        enabled = config_flag(parsed, "privacy", "missing_default_unified", default=True)
+        legacy = legacy_default_from_config(parsed)
+    return enabled, legacy
+
+
 class _ExportPrivacy:
     """Bind the vault privacy switch for one ``export_projection`` call."""
 
@@ -1429,15 +1444,7 @@ class _ExportPrivacy:
         self._tokens: tuple[Any, Any, Any] | None = None
 
     def __enter__(self) -> None:
-        enabled = True
-        legacy = LEGACY_PRIVACY_FALLBACK
-        try:
-            parsed = yaml.safe_load((self.root / "vault.yaml").read_text(encoding="utf-8"))
-        except (OSError, UnicodeError, yaml.YAMLError):
-            parsed = None
-        if isinstance(parsed, dict):
-            enabled = config_flag(parsed, "privacy", "missing_default_unified", default=True)
-            legacy = legacy_default_from_config(parsed)
+        enabled, legacy = _vault_privacy_switch(self.root)
         self._tokens = (
             _EXPORT_ROOT.set(self.root),
             _EXPORT_LEGACY.set(legacy),
@@ -1509,11 +1516,15 @@ def _unified_should_skip(
         present = privacy is not None
     else:
         privacy, present = raw
+    legacy = _EXPORT_LEGACY.get()
+    base = unified_read_level(
+        privacy, (), present=present, legacy=legacy, unified=True
+    )
     level = unified_read_level(
         privacy,
         document.tags,
         present=present,
-        legacy=_EXPORT_LEGACY.get(),
+        legacy=legacy,
         sensitivity=document.top_level_sensitivity,
         unified=True,
     )
@@ -1522,7 +1533,15 @@ def _unified_should_skip(
     # unknown, including a malformed value the legacy class called public.
     if off_host and projected in {"local-private", "unknown"}:
         return True
-    return projected in policy.skip_privacy
+    if projected in policy.skip_privacy:
+        return True
+    # A tag or sensitivity can only tighten. Skipping local-private also
+    # skips that same field once a tag has tightened it to unknown.
+    return (
+        projected == "unknown"
+        and base == "local-private"
+        and "local-private" in policy.skip_privacy
+    )
 
 
 def export_projection(
@@ -1579,6 +1598,19 @@ def export_projection(
         if isinstance(previous_config, Mapping)
         else None
     )
+    unified_on, legacy = _vault_privacy_switch(root)
+    # Skip / off-host output depends on the switch. A previous generation that
+    # did not record the same switch and legacy default must not be re-certified.
+    record_privacy = unified_on and (off_host or bool(policy.skip_privacy))
+    if isinstance(previous_config, Mapping):
+        previous_unified = previous_config.get("privacy_unified")
+        previous_legacy = previous_config.get("legacy_privacy_default")
+    else:
+        previous_unified = None
+        previous_legacy = None
+    privacy_matches = (not record_privacy) or (
+        previous_unified is True and previous_legacy == legacy
+    )
 
     if (
         previous_manifest is not None
@@ -1589,6 +1621,7 @@ def export_projection(
         and previous_catalog_admit == catalog_admit
         and previous_off_host == off_host
         and previous_tombstones_sha == tombstones_sha
+        and privacy_matches
     ):
         registration = _qmd_projection_registration(
             authority_head=head,
@@ -1764,6 +1797,11 @@ def export_projection(
             "skip_privacy": list(policy.skip_privacy),
             **({"catalog_admit": True} if catalog_admit else {}),
             **({"off_host": True} if off_host else {}),
+            **(
+                {"privacy_unified": True, "legacy_privacy_default": legacy}
+                if record_privacy
+                else {}
+            ),
             **(
                 {"catalog_tombstones_sha256": tombstones_sha}
                 if tombstones_sha is not None
