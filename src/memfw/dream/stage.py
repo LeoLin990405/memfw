@@ -132,10 +132,21 @@ def _exists(directory: int, name: str) -> bool:
 
 
 def _mark_tombstoned_candidates(vault: Path, candidates: list[Candidate]) -> None:
-    """Set ``tombstoned`` when a claim or new-memory body matches a content hash."""
+    """Set ``tombstoned`` when a claim or new-memory body matches a content hash.
 
-    from memfw.core.content_tombstone import TombstoneUnreadable, content_hash, load_hashes
+    The write switch off leaves every candidate unmarked and does not read the
+    sidecar or the event log.
+    """
 
+    from memfw.core.content_tombstone import (
+        TombstoneUnreadable,
+        content_hash,
+        load_hashes,
+        tombstone_check_enabled,
+    )
+
+    if not tombstone_check_enabled(vault):
+        return
     try:
         hashes = load_hashes(vault)
     except TombstoneUnreadable:

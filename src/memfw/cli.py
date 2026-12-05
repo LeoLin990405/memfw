@@ -1213,7 +1213,14 @@ def candidate_apply(
         from .core.content_tombstone import TombstoneUnreadable, content_hash, is_tombstoned
 
         try:
-            content_blocked = staged.tombstoned or is_tombstoned(repository.root, staged.body)
+            # Switch off matches the baseline: a stale ``tombstoned: true`` flag
+            # is ignored and the sidecar is not read.
+            if repository.tombstone_check_enabled():
+                content_blocked = staged.tombstoned or is_tombstoned(
+                    repository.root, staged.body
+                )
+            else:
+                content_blocked = False
         except TombstoneUnreadable as exc:
             typer.echo(
                 json.dumps({"error": "tombstone_unreadable", "status": "tombstone_unreadable"})
