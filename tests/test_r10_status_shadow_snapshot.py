@@ -66,3 +66,24 @@ def test_trace_uses_accepted_policy_and_live_document(
         )
     assert not error and [row["id"] for row in page["results"]] == ["fixture"]
     assert _read_shadow_row(log)["ids"] == ["fixture"]
+
+
+def test_usage_projection_keeps_accepted_visibility_and_switch(tmp_path, monkeypatch):
+    from memfw.usage import SqliteUsageSink, projection_path
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    repo = Repository(tmp_path / "vault")
+    repo.init()
+    repo.configure(
+        {
+            **repo.read_config(),
+            "legacy_privacy_default": "public",
+            "runtime": {"usage": {"enabled": True}},
+        }
+    )
+    repo.add("Usage", "Signal", memory_id="fixture")
+    runtime = Gateway(repo.root, clearance="public").runtime
+    accepted = runtime.vault_yaml_snapshot(repo.root)
+    repo.config_path.write_bytes(b"\xff")
+    assert runtime.memory_used(["fixture"], "s1", app="codex", vault_yaml=accepted) == {"ok": True}
+    assert SqliteUsageSink(projection_path(repo.root)).counts() == {"fixture": 1}

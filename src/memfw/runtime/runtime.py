@@ -550,12 +550,14 @@ class Runtime:
 
         return self.options(vault_yaml=vault_yaml).record_access
 
-    def usage_sink(self, repository: Repository) -> UsageSink:
+    def usage_sink(
+        self, repository: Repository, *, vault_yaml: VaultYamlSnapshot | None = None,
+    ) -> UsageSink:
         """The sink for this vault: the injected one, else SQLite when enabled, else null."""
 
         if self._usage_sink is not None:
             return self._usage_sink
-        if not self.usage_enabled():
+        if not self.options(vault_yaml=vault_yaml).usage_enabled:
             from memfw.ports.reference.usage import NullUsageSink
 
             return NullUsageSink()
@@ -563,7 +565,10 @@ class Runtime:
 
         return SqliteUsageSink(projection_path(repository.root), vault_root=repository.root)
 
-    def memory_used(self, ids: object, session_ref: object, *, app: str) -> dict[str, Any]:
+    def memory_used(
+        self, ids: object, session_ref: object, *, app: str,
+        vault_yaml: VaultYamlSnapshot | None = None,
+    ) -> dict[str, Any]:
         """``memory_used``: record one usage signal; never touch a memory or the vault.
 
         ``ids`` (1 to ``MAX_USAGE_IDS`` strings) and ``session_ref`` (an opaque
@@ -579,14 +584,15 @@ class Runtime:
         """
 
         wanted, ref = checked_used_request(ids, session_ref)
-        repository = self.open_repository()
-        kept = readable_ids(repository, wanted, self._visible)
+        snapshot = self.vault_yaml_snapshot() if vault_yaml is None else vault_yaml
+        repository = self.open_repository(vault_yaml=snapshot)
+        kept = readable_ids(repository, wanted, partial(self._visible, vault_yaml=snapshot))
         if kept:
             signal = UsageSignal(
                 memory_ids=kept, session_ref=ref, app=signal_app(app), at=self.usage_clock()
             )
             try:
-                self.usage_sink(repository).record(signal)
+                self.usage_sink(repository, vault_yaml=snapshot).record(signal)
             except (OSError, ValueError):
                 pass  # best effort; the answer must not depend on it
         return {"ok": True}
