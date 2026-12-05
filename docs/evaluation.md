@@ -412,3 +412,67 @@ is not met. The ratio is not chosen inside this repository from a score.
 the fleet hit rate on the questions in this run. Historical counts from
 another bank are not an input. `items.jsonl` stays gitignored. Do not copy
 private question text into this document or into a commit.
+
+## Zero-flip gate (`zero_flip`)
+
+`no_regression` asks whether a metric got significantly worse: it fails only
+when a metric lost more questions than it won and the Holm-corrected exact
+McNemar p is below 0.05. With few questions, four losses and no wins still
+pass. `zero_flip` is the stricter negative control: every question the
+baseline got right must stay right. It is opt-in. The `eval.tool.tune`
+command line and the default `accept()` output do not change.
+
+Compare two `items.jsonl` files (or the result directories that hold them)
+from `python -m eval.tool run`:
+
+```sh
+python -m eval.tool.tuning zero-flip \
+  --baseline eval-results/before \
+  --candidate eval-results/after
+```
+
+Rows pair by question id. For `hit_at_10` and `remember_correct`, a question
+flips when the baseline value is 1 and the candidate value is 0 or missing.
+Questions the baseline got wrong or did not judge do not count. The output
+lists every flipped id under `flips` and per metric under `by_metric`. Exit
+code 0 means no flip, 1 means at least one flip, 2 means the inputs do not
+pair (different ids, a repeated id, a value other than 0, 1 or null, or a file
+with several arms and no `--baseline-arm` / `--candidate-arm`).
+
+In Python, `accept(..., zero_flip=True)` adds `verdict["zero_flip"]` and a
+`zero_flip` block to a held-out acceptance; `zero_flip(baseline_rows,
+candidate_rows)` is the bare check.
+
+## Risk matrix report (`eval.risk_matrix`)
+
+`tests/acceptance/risk_matrix/` holds deterministic, synthetic-only
+acceptance tests in five channels: R1 cross-scope isolation, R2 external
+content, R3 delete and resurrection, R3b derived-item privacy, R4 conflict
+exposure. Every test carries exactly one `risk_channel("<channel>")` marker.
+A test for a known gap is marked
+`xfail(strict=True, reason="known gap G<n>; closed by <change>")`.
+
+```sh
+python -m eval.risk_matrix --json eval-results/risk-matrix.json
+```
+
+The command runs the suite in a child pytest (no xdist, proxy variables
+removed) and prints a JSON report per channel: cases, passed, failed, known
+gaps, skipped, and the list of new failures. A new failure is any failure that
+is not a known gap, including a known gap that now passes (strict XPASS: remove
+its `xfail`), a known gap that failed with an error other than an assertion,
+and a test whose markers break the contract above. An enabled channel with no
+tests also turns the report red. The report holds pytest node ids and counts,
+not test output.
+
+Exit codes: 0 clean, 1 new failures or contract problems, 2 usage error,
+3 the child pytest did not finish.
+
+To switch a channel off, give the channel and a reason; the reason is
+required and is written into the report:
+
+```sh
+python -m eval.risk_matrix --disable R2 --reason "fixture drift, see ticket"
+```
+
+The other channels run and count exactly as they would otherwise.

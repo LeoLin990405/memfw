@@ -15,6 +15,25 @@ projections out of the vault; see the 0.4.0
 [Compatibility / upgrade notes](#compatibility--upgrade-notes) and, for
 `0.1.x` → `0.2.0`, [Compatibility and upgrade](#compatibility-and-upgrade).
 
+## [Unreleased]
+
+### Added
+
+- `python -m eval.risk_matrix` runs the risk matrix acceptance suite
+  (`tests/acceptance/risk_matrix/`, channels R1, R2, R3, R3b, R4) and prints a
+  per-channel JSON report: cases, passed, failed, known gaps (strict xfail
+  with a `known gap G<n>` reason) and new failures. A strict XPASS, a known gap
+  that fails with a non-assertion error, a broken channel or xfail marker and
+  an empty channel all count as new failures; any new failure exits 1.
+  `--disable <channel> --reason <text>` switches one channel off and records
+  the reason. No product code changes.
+- `zero_flip` gate for the eval tool: every question the baseline got right
+  must stay right; flipped question ids are listed.
+  `python -m eval.tool.tuning zero-flip --baseline <run> --candidate <run>`
+  compares two `items.jsonl` files, and `accept(..., zero_flip=True)` adds it
+  to a held-out acceptance. `no_regression` and the default `eval.tool.tune`
+  output are unchanged.
+
 ## [0.8.1] — 2026-12-03
 
 ### Fixed
