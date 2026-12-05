@@ -142,7 +142,13 @@ def test_stale_rebuild_does_not_leave_an_attachment_projection(
                       arguments={"query": "backup schedule"})
     assert not result["result"]["isError"]
     assert not path.exists()
-    assert json.loads(result["result"]["content"][0]["text"])["results"] == []
+    body = json.loads(result["result"]["content"][0]["text"])
+    if when == "before":
+        # The comment lands after segment collection. This request answers
+        # from the temporary index and does not publish that generation.
+        assert len(body["results"]) == 3
+    else:
+        assert body["results"] == []
     result = _request(gateway, "tools/call", name="attachment_search",
                       arguments={"query": "backup schedule"})
     assert path.is_file()

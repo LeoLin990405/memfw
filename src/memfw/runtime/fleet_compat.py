@@ -87,7 +87,7 @@ from memfw.runtime.notes_gateway_loader import (
     NotesGatewayState,
     PendingGatewayCall,
 )
-from memfw.runtime.recall_adapters import RecallAdapterError
+from memfw.runtime.recall_adapters import RecallAdapterError, public_config_token
 from memfw.runtime.recall_wiring import RecallConfigError, RecallWiring
 from memfw.runtime.usage import env_switch
 from memfw.runtime.vault_yaml import (
@@ -4680,18 +4680,7 @@ class FleetCompatEngine:
         def wiring_reason(exc: RecallAdapterError) -> str:
             # Config and load failures share one public token. Other adapter
             # codes (for example a shadow-log failure) stay as their own reason.
-            if isinstance(exc, RecallConfigError) or exc.code in {
-                "bad_config",
-                "bad_entry",
-                "bad_factory",
-                "reserved_option",
-                "not_importable",
-                "factory_error",
-                "not_a_provider",
-                "duplicate_name",
-            }:
-                return "config_error"
-            return exc.code
+            return public_config_token(exc) or exc.code
 
         def run_source(
             source: str,

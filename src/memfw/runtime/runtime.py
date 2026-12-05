@@ -117,17 +117,22 @@ def _adapter_id_admission(caller: CjkShortAdmission | None) -> Callable[[str], b
     return lambda identifier: caller(identifier, False, None)
 
 
-def _with_builtin_fts(providers: Sequence[Any], names: frozenset[str]) -> frozenset[str]:
-    """Admit builtin FTS and hybrid with the same callback as fusion adapters."""
+def _builtin_lexical_names(providers: Sequence[Any]) -> frozenset[str]:
+    """Built-in FTS and hybrid providers that share the fusion admission callback."""
 
     from memfw.recall.builtin import FtsProvider, HybridProvider
 
-    lexical = frozenset(
+    return frozenset(
         str(provider.name)
         for provider in providers
         if isinstance(provider, (FtsProvider, HybridProvider))
     )
-    return names | lexical
+
+
+def _with_builtin_fts(providers: Sequence[Any], names: frozenset[str]) -> frozenset[str]:
+    """Admit builtin FTS and hybrid with the same callback as fusion adapters."""
+
+    return names | _builtin_lexical_names(providers)
 
 
 class _CatalogTombstones:
@@ -1433,6 +1438,7 @@ class Runtime:
         taken = tuple(str(provider.name) for provider in providers)
         candidate_admit = None
         candidate_admit_providers: frozenset[str] | None = None
+        candidate_admit_optional: frozenset[str] = frozenset()
         if wiring.adapters_in_primary:
             active_adapters, adapter_configs = self._adapter_providers(
                 repository, taken, provider_timeout, source_timeouts, inflight_cap,
@@ -1444,8 +1450,13 @@ class Runtime:
             if candidate_admit_providers:
                 # Status, since, and lifecycle run before fusion, including builtin
                 # FTS, so the later page cut cannot drop the only eligible hit.
+                # Builtin names stay optional: a failed check degrades adapters
+                # only, and the lexical hit remains.
                 candidate_admit_providers = _with_builtin_fts(
                     providers, candidate_admit_providers,
+                )
+                candidate_admit_optional = (
+                    _builtin_lexical_names(providers) & candidate_admit_providers
                 )
                 candidate_admit = _adapter_id_admission(cjk_short_admission)
                 if candidate_admit is not None and has_cjk(query):
@@ -1515,6 +1526,7 @@ class Runtime:
                 admission=admission if catalog_database else None,
                 candidate_admit=candidate_admit,
                 candidate_admit_providers=candidate_admit_providers,
+                candidate_admit_optional=candidate_admit_optional,
             )
 
         def recheck_catalog(
@@ -1931,6 +1943,7 @@ class Runtime:
 
         candidate_admit_for_query = None
         candidate_admit_providers: frozenset[str] | None = None
+        candidate_admit_optional: frozenset[str] = frozenset()
         if wiring.adapters_in_primary or shadow:
             taken = tuple(str(provider.name) for provider in providers)
             if shadow:
@@ -1948,6 +1961,9 @@ class Runtime:
             if candidate_admit_providers:
                 candidate_admit_providers = _with_builtin_fts(
                     providers, candidate_admit_providers,
+                )
+                candidate_admit_optional = (
+                    _builtin_lexical_names(providers) & candidate_admit_providers
                 )
                 admit = adapter_candidate_admit or _adapter_id_admission(cjk_short_admission)
 
@@ -1978,6 +1994,7 @@ class Runtime:
             fts_term_fallback=resolved_term_fallback,
             candidate_admit_for_query=candidate_admit_for_query,
             candidate_admit_providers=candidate_admit_providers,
+            candidate_admit_optional=candidate_admit_optional,
         )
 
     def _filter_policy(

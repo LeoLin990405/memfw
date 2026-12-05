@@ -14,8 +14,7 @@ from typing import Any
 from memfw.mcp.base import GatewayBase
 from memfw.mcp.schema import INSTRUCTIONS, PROTOCOL, RESOURCES, SERVER_INFO, TOOLS
 from memfw.mcp.tools_context import ResourceQueryError
-from memfw.runtime.recall_adapters import RecallAdapterError
-from memfw.runtime.recall_wiring import RecallConfigError
+from memfw.runtime.recall_adapters import RecallAdapterError, public_config_token
 
 _CONCEPT_ERROR = "alias expansion skipped: a concept file is invalid"
 _INTERNAL_ERROR = "internal error (details in server log)"
@@ -59,11 +58,11 @@ def _client_message(message: str, root: Path) -> str:
 def _exception_message(exc: Exception, root: Path) -> str:
     """Return a client-safe message for an exception caught at the protocol boundary."""
 
-    if isinstance(exc, RecallConfigError):
-        return exc.public_code
     if isinstance(exc, RecallAdapterError):
-        # Same public token as RecallConfigError. The internal code stays on exc.
-        return "config_error"
+        # Load-time codes share one public token. The internal code stays on exc.
+        token = public_config_token(exc)
+        if token is not None:
+            return token
     if isinstance(exc, sqlite3.Error) or _INTERNAL_ERROR_PATTERN.search(str(exc)):
         sys.stderr.write(f"memfw MCP: {exc}\n")
         sys.stderr.flush()

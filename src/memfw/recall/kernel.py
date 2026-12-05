@@ -207,6 +207,7 @@ class RecallKernel:
         fanout_limit: int | None = None,
         candidate_admit_for_query: Callable[[str], CandidateAdmission | None] | None = None,
         candidate_admit_providers: frozenset[str] | None = None,
+        candidate_admit_optional: frozenset[str] | None = None,
     ) -> None:
         resolved_fallback = resolve_fts_term_fallback(explicit=fts_term_fallback)
         env_set = bool(os.environ.get(FTS_TERM_FALLBACK_ENV))
@@ -232,6 +233,7 @@ class RecallKernel:
         self.fts_term_fallback = resolved_fallback
         self.candidate_admit_for_query = candidate_admit_for_query
         self.candidate_admit_providers = candidate_admit_providers
+        self.candidate_admit_optional = candidate_admit_optional
 
     def _is_zero_weight(self, name: str) -> bool:
         cfg = self.provider_configs.get(name)
@@ -478,6 +480,8 @@ class RecallKernel:
         if self.candidate_admit_for_query is not None:
             kwargs["candidate_admit"] = self.candidate_admit_for_query(query)
             kwargs["candidate_admit_providers"] = self.candidate_admit_providers
+            if self.candidate_admit_optional:
+                kwargs["candidate_admit_optional"] = self.candidate_admit_optional
         providers = _adapt_providers_for_mode(
             [self.providers[name] for name in names],
             boundary.filters.change_event_mode,

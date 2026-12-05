@@ -371,6 +371,7 @@ class Coordinator:
         admission: Callable[[MemoryMeta | None, FilterPolicy, datetime], Verdict] | None = None,
         candidate_admit: CandidateAdmission | None = None,
         candidate_admit_providers: frozenset[str] | None = None,
+        candidate_admit_optional: frozenset[str] | None = None,
         fanout_limit: int | None = None,
         deadline_monotonic: float | None = None,
         source_deadlines: Mapping[str, float] | None = None,
@@ -412,6 +413,9 @@ class Coordinator:
         self.admission = admission
         self.candidate_admit = candidate_admit
         self.candidate_admit_providers = candidate_admit_providers
+        # These providers are filtered with the adapters, but a failed check
+        # does not degrade them or drop their hits.
+        self.candidate_admit_optional = candidate_admit_optional or frozenset()
         self.fanout_limit = fanout_limit
         self.last_metrics: RecallMetrics | None = None
         self._registry = inflight if inflight is not None else InflightRegistry()
@@ -529,7 +533,11 @@ class Coordinator:
         admission_rejections: tuple[tuple[str, str], ...] = ()
         if self.candidate_admit is not None:
             # Resolve and apply the normal metadata policy before any caller I/O.
-            check_ids: dict[str, None] = {}
+            required_ids: dict[str, None] = {}
+            optional_ids: dict[str, None] = {}
+            required_sources: set[str] = set()
+            optional_sources: set[str] = set()
+            optional_names = self.candidate_admit_optional
             for candidate in candidates:
                 resolved = resolutions.get((candidate.ref_kind, candidate.ref))
                 if not isinstance(resolved, Resolution):
@@ -539,20 +547,42 @@ class Coordinator:
                     verdicts[memory_id] = self._verdict(resolved, policy, now)
                     if resolved.meta is not None and resolved.meta.is_change_event:
                         change_event_ids.add(memory_id)
-                if verdicts[memory_id].kept and self._uses_candidate_admission(candidate.provider):
-                    check_ids[memory_id] = None
-                    affected_sources.add(candidate.provider)
-            rejected_ids, admission_rejections, admission_failure = self._check_candidate_admission(
-                tuple(check_ids), self.candidate_admit, deadline=deadline,
+                if not (
+                    verdicts[memory_id].kept
+                    and self._uses_candidate_admission(candidate.provider)
+                ):
+                    continue
+                if candidate.provider in optional_names:
+                    optional_ids[memory_id] = None
+                    optional_sources.add(candidate.provider)
+                else:
+                    required_ids[memory_id] = None
+                    required_sources.add(candidate.provider)
+            # Adapter ids run first. A shared id must not wait behind a builtin
+            # row that can time out or raise before the adapter is judged.
+            for memory_id in required_ids:
+                optional_ids.pop(memory_id, None)
+            affected_sources = required_sources | optional_sources
+            rejected_ids, admission_rejections, admission_failure = (
+                self._check_candidate_admission(
+                    (*required_ids, *optional_ids),
+                    self.candidate_admit,
+                    deadline=deadline,
+                )
             )
             if admission_failure:
+                # Builtin FTS joined the filter so a successful check pages only
+                # eligible hits. A failed check degrades adapters only; builtin
+                # hits stay, and the later row projection applies since/status.
                 resolver_degraded["candidate_admission"] = admission_failure
-                for name in affected_sources:
+                affected_sources -= optional_sources
+                for name in required_sources:
                     outcomes[name].report = replace(
                         outcomes[name].report,
-                        status=admission_failure, reason=f"candidate_admission_{admission_failure}",
+                        status=admission_failure,
+                        reason=f"candidate_admission_{admission_failure}",
                     )
-                ok = [name for name in ok if name not in affected_sources]
+                ok = [name for name in ok if name not in required_sources]
         unresolved_refs: set[tuple[str, str]] = set()
         lists: list[tuple[str, list[str]]] = []
         first_candidate: dict[str, Candidate] = {}

@@ -77,6 +77,29 @@ class RecallConfigError(RecallAdapterError):
         self.diagnostic = code if diagnostic is None else diagnostic
 
 
+#: Adapter codes raised while reading an entry, before the provider runs.
+#: CLI, native MCP, and Fleet map this set to ``config_error``. A later
+#: diagnostic, including ``bad_fts_term_fallback``, keeps its own message.
+PUBLIC_LOAD_CODES: Final = frozenset({
+    "bad_config",
+    "bad_entry",
+    "bad_factory",
+    "reserved_option",
+    "not_importable",
+    "factory_error",
+    "not_a_provider",
+    "duplicate_name",
+})
+
+
+def public_config_token(exc: RecallAdapterError) -> str | None:
+    """The public token for a load-time adapter error, or ``None`` to keep ``str(exc)``."""
+
+    if isinstance(exc, RecallConfigError) or exc.code in PUBLIC_LOAD_CODES:
+        return RecallConfigError.public_code
+    return None
+
+
 @dataclass(frozen=True, slots=True)
 class AdapterEntry:
     """One checked ``runtime.recall.adapters`` entry."""
