@@ -33,8 +33,9 @@ is taken *before* the vault is read, so a write that lands during a rebuild
 leaves the new file stale and the next call rebuilds again; it is taken again
 *after* the file is in place, and a changed log deletes the new file (a purge
 that ran meanwhile may already have dropped the index, and the new file could
-hold its text). No lock is needed. It is never built on a vault without
-proxies.
+hold its text). Temporary databases may be prepared in parallel; publication
+and cleanup of a superseded build share one inter-process lock. It is never
+built on a vault without proxies.
 
 :func:`drop_proxy_index` deletes the file (``attach purge`` must call it, so
 purged text leaves no copy), and :func:`proxy_index_residue` counts what it
@@ -258,6 +259,20 @@ class ProxyIndex:
 
     def __init__(self, path: Path) -> None:
         self.path = Path(path)
+        self.ephemeral: Path | None = None
+
+    def serving_path(self) -> Path:
+        """The shared index, or this request's unpublished temporary index."""
+
+        return self.ephemeral if self.ephemeral is not None else self.path
+
+    def discard_ephemeral(self) -> None:
+        """Delete the unpublished temporary index, if this request still holds one."""
+
+        temporary = self.ephemeral
+        self.ephemeral = None
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
 
     def meta(self) -> dict[str, str] | None:
         """The ``proxy_meta`` rows; ``None`` without a readable current-schema file."""
@@ -311,6 +326,7 @@ class ProxyIndex:
         never write back text a purge removed.
         """
 
+        self.discard_ephemeral()
         temporary = self.path.with_name(f".{self.path.name}.{secrets.token_hex(8)}.tmp")
         # The identity and the fingerprint are read before the proxies.
         config = None if vault_yaml is None else vault_yaml.checked_config() or {}
@@ -319,14 +335,15 @@ class ProxyIndex:
             proxy_fingerprint(repository.events(), vault_id=identity.vault_id), today
         )
 
-        def can_publish() -> bool:
+        def events_current() -> bool:
             current_id = _vault_id(repository) if vault_yaml is None else identity.vault_id
             current = proxy_fingerprint(repository.events(), vault_id=current_id)
-            if _built_for(current, today) != fingerprint:
-                return False
-            return vault_yaml is None or inspect_generation(repository.root) == (
-                vault_yaml.generation, "",
-            )
+            return _built_for(current, today) == fingerprint
+
+        def generation_current() -> bool:
+            if vault_yaml is None:
+                return True
+            return inspect_generation(repository.root) == (vault_yaml.generation, "")
 
         rows = active_proxies(repository, today=today)
         tokenizer = "trigram" if _supports_trigram() else "unicode61"
@@ -395,20 +412,28 @@ class ProxyIndex:
             # Builders prepare separate SQLite files. Only publication is serialized:
             # a superseded builder must finish its cleanup before its successor renames.
             with FileLock(f"{self.path}.publish.lock", mode=0o600):
-                if not can_publish():
-                    temporary.unlink()
+                events_ok = events_current()
+                generation_ok = generation_current()
+                if events_ok and generation_ok:
+                    os.replace(temporary, self.path)
+                    if events_current() and generation_current():
+                        return count
+                    # Purge appends its event before dropping the index. A purge
+                    # between the first check and rename must not leave its text behind.
+                    for suffix in ("", "-wal", "-shm", "-journal"):
+                        Path(f"{self.path}{suffix}").unlink(missing_ok=True)
                     return 0
-                os.replace(temporary, self.path)
-                if can_publish():
+                # The accepted request's YAML moved, but the events did not.
+                # Answer from the temporary index and leave the shared file alone.
+                if events_ok and vault_yaml is not None and count > 0:
+                    self.ephemeral = temporary
                     return count
-                # Purge appends its event before dropping the index. A purge
-                # between the first check and rename must not leave its text behind.
-                for suffix in ("", "-wal", "-shm", "-journal"):
-                    Path(f"{self.path}{suffix}").unlink(missing_ok=True)
+                temporary.unlink()
                 return 0
         except BaseException:
             if connection is not None:
                 connection.close()
+            self.discard_ephemeral()
             temporary.unlink(missing_ok=True)
             raise
 
@@ -423,7 +448,8 @@ class ProxyIndex:
         """Matching segments in this tenant whose level the clearance admits, best first."""
 
         needle = query.strip()
-        if not needle or limit < 1 or not self.path.is_file():
+        path = self.serving_path()
+        if not needle or limit < 1 or not path.is_file():
             return []
         if clearance is not None:
             levels = sorted(level for level in clearance if level != "unknown")
@@ -436,7 +462,7 @@ class ProxyIndex:
         columns = (
             "r.ref, r.proxy_id, r.n, r.attachment_id, r.kind, r.locator, r.coverage, r.privacy"
         )
-        with closing(sqlite3.connect(f"file:{self.path}?mode=ro", uri=True)) as connection:
+        with closing(sqlite3.connect(f"file:{path}?mode=ro", uri=True)) as connection:
             tokenizer = str(
                 connection.execute("SELECT value FROM proxy_meta WHERE key='tokenizer'").fetchone()[
                     0
@@ -521,6 +547,8 @@ def ensure_proxy_index(
     identity = vault_identity(repository, config=config)
     if not index.is_current(events, today=today, vault_id=identity.vault_id, identity=identity):
         count = index.rebuild(repository, today=today, vault_yaml=vault_yaml)
+        if index.ephemeral is not None:
+            return index
         if vault_yaml is not None and not count and not index.is_current(
             events, today=today, vault_id=identity.vault_id, identity=identity,
         ):

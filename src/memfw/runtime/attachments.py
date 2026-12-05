@@ -164,74 +164,86 @@ def attachment_search(
     built = ensure_proxy_index(repository, now=moment, vault_yaml=vault_yaml)
     if built is None:
         return empty
-    coordinator = Coordinator(
-        [ProxyProvider(repository.root, clearance=runtime.clearance, index_path=built.path,
-                       vault_yaml=vault_yaml)],
-        resolvers={"attachment_segment": ProxySegmentResolver(built.path, tenant=runtime.tenant)},
-        inflight=runtime.recall_inflight,
-        total_timeout=runtime.total_timeout,
-        clock=lambda: moment,
-    )
-    # Segments come back in ``result.segments`` (never as memory hits). The
-    # coordinator checks tenant and privacy class; the MM0 clearance is
-    # applied by the index and re-checked below against the files.
-    policy = FilterPolicy(
-        tenant=runtime.tenant,
-        privacy_clearance=GRANTABLE_PRIVACY,
-        check_privacy=False,
-        check_status=False,
-        drop_archived=False,
-        temporal_mode="index",
-    )
-    result = coordinator.search(query, limit=limit, policy=policy)
-    state = repository.proxy_state()
-    proxies: dict[str, ProxyRecord | None] = {}
-    attachments: dict[str, AttachmentRecord | None] = {}
-    rows: list[dict[str, Any]] = []
-    for hit in result.segments:
-        # A segment hit's anchor is its ref, ``<prx-id>:<n>``.
-        proxy_id, _, number = hit.anchor.partition(":")
-        if not state.active(proxy_id):
-            continue
-        if proxy_id not in proxies:
-            try:
-                proxies[proxy_id] = repository.get_proxy(proxy_id)
-            except (IntegrityError, NotFoundError):
-                proxies[proxy_id] = None
-        record = proxies[proxy_id]
-        if record is None:
-            continue
-        owner = record.attachment_id
-        if owner not in attachments:
-            try:
-                attachments[owner] = (
-                    repository.get_attachment(owner)
-                    if attachment_active(repository, owner)
-                    else None
+    try:
+        index_path = built.serving_path()
+        coordinator = Coordinator(
+            [
+                ProxyProvider(
+                    repository.root,
+                    clearance=runtime.clearance,
+                    index_path=index_path,
+                    vault_yaml=vault_yaml,
                 )
-            except (IntegrityError, NotFoundError):
-                attachments[owner] = None
-        attachment = attachments[owner]
-        if (
-            attachment is None
-            or attachment.sha256 != record.source_sha256
-            or retention_ended(attachment, moment.date())
-            or not _admitted(runtime, record, attachment)
-        ):
-            continue
-        index = int(number)
-        if not 1 <= index <= len(record.segments):
-            continue
-        row = {
-            "ref": f"{proxy_id}:{index}",
-            "attachment_id": owner,
-            "media_type": attachment.media_type,
-            **_proxy_meta(record, attachment),
-            "segment": _segment_json(index, record.segments[index - 1]),
-            "score": hit.score,
-        }
-        rows.append(row)
-    return {"results": rows, "recall": result.labels.as_dict()}
+            ],
+            resolvers={
+                "attachment_segment": ProxySegmentResolver(index_path, tenant=runtime.tenant)
+            },
+            inflight=runtime.recall_inflight,
+            total_timeout=runtime.total_timeout,
+            clock=lambda: moment,
+        )
+        # Segments come back in ``result.segments`` (never as memory hits). The
+        # coordinator checks tenant and privacy class; the MM0 clearance is
+        # applied by the index and re-checked below against the files.
+        policy = FilterPolicy(
+            tenant=runtime.tenant,
+            privacy_clearance=GRANTABLE_PRIVACY,
+            check_privacy=False,
+            check_status=False,
+            drop_archived=False,
+            temporal_mode="index",
+        )
+        result = coordinator.search(query, limit=limit, policy=policy)
+        state = repository.proxy_state()
+        proxies: dict[str, ProxyRecord | None] = {}
+        attachments: dict[str, AttachmentRecord | None] = {}
+        rows: list[dict[str, Any]] = []
+        for hit in result.segments:
+            # A segment hit's anchor is its ref, ``<prx-id>:<n>``.
+            proxy_id, _, number = hit.anchor.partition(":")
+            if not state.active(proxy_id):
+                continue
+            if proxy_id not in proxies:
+                try:
+                    proxies[proxy_id] = repository.get_proxy(proxy_id)
+                except (IntegrityError, NotFoundError):
+                    proxies[proxy_id] = None
+            record = proxies[proxy_id]
+            if record is None:
+                continue
+            owner = record.attachment_id
+            if owner not in attachments:
+                try:
+                    attachments[owner] = (
+                        repository.get_attachment(owner)
+                        if attachment_active(repository, owner)
+                        else None
+                    )
+                except (IntegrityError, NotFoundError):
+                    attachments[owner] = None
+            attachment = attachments[owner]
+            if (
+                attachment is None
+                or attachment.sha256 != record.source_sha256
+                or retention_ended(attachment, moment.date())
+                or not _admitted(runtime, record, attachment)
+            ):
+                continue
+            index = int(number)
+            if not 1 <= index <= len(record.segments):
+                continue
+            row = {
+                "ref": f"{proxy_id}:{index}",
+                "attachment_id": owner,
+                "media_type": attachment.media_type,
+                **_proxy_meta(record, attachment),
+                "segment": _segment_json(index, record.segments[index - 1]),
+                "score": hit.score,
+            }
+            rows.append(row)
+        return {"results": rows, "recall": result.labels.as_dict()}
+    finally:
+        built.discard_ephemeral()
 
 
 def _overlaps(wanted: Locator, have: Locator) -> bool:
