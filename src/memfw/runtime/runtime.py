@@ -36,7 +36,7 @@ from memfw.context import (
 from memfw.core.errors import MemfwError, NotFoundError
 from memfw.core.models import EventKind, MemoryDocument, Tier
 from memfw.core.repository import Repository
-from memfw.index.readonly import CjkShortAdmission, cjk_id_admission
+from memfw.index.readonly import CjkShortAdmission, has_cjk
 from memfw.ports.context import ContextPack, ContextSlotProvider, SlotRequest
 from memfw.ports.fts import (
     DEFAULT_FTS_TERM_FALLBACK,
@@ -108,6 +108,13 @@ CONTEXT_SLOT_TIMEOUTS: dict[str, float] = {
 #: What one provider's ``observe`` hook recorded: its raw index rows keyed by
 #: memory id, and its raw page payloads.
 Observed = tuple[dict[str, dict[str, Any]], list[Any]]
+
+
+def _adapter_id_admission(caller: CjkShortAdmission | None) -> Callable[[str], bool] | None:
+    """Check a resolved adapter ID against the request's live document policy."""
+    if caller is None:
+        return None
+    return lambda identifier: caller(identifier, False, None)
 
 
 class _CatalogTombstones:
@@ -1411,8 +1418,8 @@ class Runtime:
             if candidate_admit_providers:
                 # Built-in CJK providers already use this admission for scoring.
                 # Apply it to the resolved adapter hits before RRF assigns ranks.
-                candidate_admit = cjk_id_admission(query, cjk_short_admission)
-                if candidate_admit is not None:
+                candidate_admit = _adapter_id_admission(cjk_short_admission)
+                if candidate_admit is not None and has_cjk(query):
                     self._recheck_builtin_fts_candidates(providers)
             providers.extend(active_adapters)
             configs.update(adapter_configs)
@@ -1906,16 +1913,10 @@ class Runtime:
                     name for name, config in adapter_configs.items() if config.weight > 0.0
                 )
             if candidate_admit_providers:
-                def admit_adapters(query: str) -> CandidateAdmission | None:
-                    if adapter_candidate_admit is not None:
-                        return adapter_candidate_admit
-                    caller_admission = cjk_short_admission
-                    if caller_admission is None:
-                        return None
-                    admit_cjk_ids = cjk_id_admission(query, caller_admission)
-                    if admit_cjk_ids is not None:
-                        return admit_cjk_ids
-                    return lambda memory_id: caller_admission(memory_id, False, None)
+                admit = adapter_candidate_admit or _adapter_id_admission(cjk_short_admission)
+
+                def admit_adapters(_query: str) -> CandidateAdmission | None:
+                    return admit
 
                 candidate_admit_for_query = admit_adapters
                 if cjk_short_admission is not None:
