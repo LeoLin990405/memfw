@@ -419,6 +419,23 @@ def _ok(**extra: Any) -> dict[str, Any]:
             "error",
         ),
         (_rec({"setup": _ok()}), "not_run"),
+        (
+            _rec({"setup": _ok(outcome="skipped", wasxfail=True, exception="assertion")}, "G1"),
+            "xfail_outside_call",
+        ),
+        (
+            _rec(
+                {
+                    "setup": _ok(),
+                    "call": _ok(outcome="skipped", wasxfail=True, exception="assertion"),
+                    "teardown": _ok(outcome="skipped", wasxfail=True, exception="error"),
+                },
+                gap="G1",
+            ),
+            "xfail_outside_call",
+        ),
+        (_rec({"setup": _ok(), "call": _ok(repeated=True), "teardown": _ok()}), "repeated_report"),
+        (_rec({"setup": _ok(outcome="skipped"), "teardown": _ok()}, gap="G2"), "known_gap_skipped"),
         (_rec({}), "not_run"),
     ],
 )
@@ -464,3 +481,230 @@ def test_child_env_drops_proxies_and_addopts(
     assert "HTTPS_PROXY" not in env
     assert "PYTEST_ADDOPTS" not in env
     assert env[rm.ENV_DISABLED] == "R1,R4"
+
+
+# ---------------------------------------------------------------- fail-closed paths (D6 review)
+
+
+_HIDING_FILES = {
+    "test_hide.py": f"""
+        import pytest
+
+        @pytest.fixture
+        def setup_asserts():
+            assert False, "fixture broke"
+
+        @pytest.fixture
+        def teardown_breaks():
+            yield
+            raise RuntimeError("teardown broke")
+
+        @pytest.mark.risk_channel("R1")
+        @{_GAP.format(n=1)}
+        def test_setup_assert_gap(setup_asserts):
+            assert False
+
+        @pytest.mark.risk_channel("R1")
+        @{_GAP.format(n=1)}
+        def test_teardown_error_masked(teardown_breaks):
+            assert False
+
+        @pytest.mark.risk_channel("R1")
+        @{_GAP.format(n=1)}
+        def test_imperative_xfail_in_gap():
+            pytest.xfail("not the assertion")
+
+        @pytest.mark.risk_channel("R1")
+        def test_r1_ok():
+            assert True
+
+        @pytest.mark.risk_channel("R2")
+        def test_r2_ok():
+            assert True
+
+        @pytest.mark.risk_channel("R3")
+        def test_r3_ok():
+            assert True
+
+        @pytest.mark.risk_channel("R3b")
+        @{_GAP.format(n=2)}
+        def test_gap_skipped():
+            pytest.skip("not today")
+
+        @pytest.mark.risk_channel("R3b")
+        def test_r3b_ok():
+            assert True
+
+        @pytest.mark.risk_channel("R4")
+        @pytest.mark.skipif(True, reason="whole channel skipped")
+        def test_r4_all_skipped():
+            assert True
+
+        @pytest.mark.risk_channel("R2")
+        @pytest.mark.parametrize("body", ["secret body {_MARK} of a memory", "plain-id"])
+        def test_param_data(body):
+            assert body == "plain-id"
+    """,
+    "test_modskip.py": """
+        import pytest
+
+        pytest.skip("module gone", allow_module_level=True)
+
+        @pytest.mark.risk_channel("R2")
+        def test_never_seen():
+            assert False
+    """,
+}
+
+
+def test_hiding_paths_turn_red(tmp_path: Path) -> None:
+    suite = _suite(tmp_path / "suite", _HIDING_FILES)
+    code, out, _err = _main(["--suite", str(suite), "--quiet"])
+    assert code == 1
+    assert _MARK not in out
+    report = json.loads(out)
+    kinds = {row["id"].split("::")[-1]: row["kind"] for row in report["new_failures"]}
+    assert kinds["test_setup_assert_gap"] == "xfail_outside_call"
+    assert kinds["test_teardown_error_masked"] == "xfail_outside_call"
+    assert kinds["test_imperative_xfail_in_gap"] == "xfail_not_assertion"
+    assert kinds["test_gap_skipped"] == "known_gap_skipped"
+    assert kinds["test_modskip.py"] == "module_skipped"
+    hashed = [key for key in kinds if key.startswith("test_param_data[#")]
+    assert len(hashed) == 1 and kinds[hashed[0]] == "failed"
+    assert report["channels"]["R1"]["known_gaps"] == 0
+    assert report["channels"]["R4"]["status"] == "all_skipped"
+    assert {"id": "R4", "problem": "all_skipped"} in report["contract_errors"]
+    assert report["suite"] == "<external>"
+
+
+def test_rerun_that_hides_a_failure_is_red(tmp_path: Path) -> None:
+    conftest = _CONFTEST + textwrap.dedent(
+        """
+        from _pytest.runner import runtestprotocol
+
+        def pytest_runtest_protocol(item, nextitem):
+            item.ihook.pytest_runtest_logstart(nodeid=item.nodeid, location=item.location)
+            reports = runtestprotocol(item, nextitem=nextitem, log=False)
+            if any(r.failed for r in reports):
+                reports = runtestprotocol(item, nextitem=nextitem, log=False)
+            for r in reports:
+                item.ihook.pytest_runtest_logreport(report=r)
+            item.ihook.pytest_runtest_logfinish(nodeid=item.nodeid, location=item.location)
+            return True
+        """
+    )
+    files = _green_files()
+    files["test_flaky.py"] = """
+        import pytest
+
+        RUNS = []
+
+        @pytest.mark.risk_channel("R1")
+        def test_flaky():
+            RUNS.append(1)
+            assert len(RUNS) > 1
+    """
+    suite = _suite(tmp_path / "suite", files)
+    (suite / "conftest.py").write_text(conftest, encoding="utf-8")
+    code, report, _err = _run(suite)
+    assert code == 1
+    assert report["ok"] is False
+    kinds = {row["id"].split("::")[-1]: row["kind"] for row in report["new_failures"]}
+    assert kinds.get("test_flaky") == "repeated_report"
+
+
+def test_disabled_channel_lists_its_marker_problems(tmp_path: Path) -> None:
+    files = _green_files()
+    files["test_r2_bad.py"] = """
+        import pytest
+
+        @pytest.mark.risk_channel("R2")
+        @pytest.mark.xfail(reason="known gap G4; closed by later")
+        def test_not_strict_but_disabled():
+            assert False
+    """
+    suite = _suite(tmp_path / "suite", files)
+    code, report, _err = _run(suite, "--disable", "R2", "--reason", "maintenance")
+    assert code == 0
+    notes = report["channels"]["R2"]["contract_notes"]
+    assert [(n["id"].split("::")[-1], n["problem"]) for n in notes] == [
+        ("test_not_strict_but_disabled", "xfail_not_strict")
+    ]
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["--disable", "R2", "--quiet", "--reason", "maint"],
+        ["--dis", "R2", "--rea", "maint"],
+        ["--reason=x", "--disable", "R2"],
+    ],
+)
+def test_reason_must_follow_disable(argv: list[str], tmp_path: Path) -> None:
+    code, out, err = _main(["--suite", str(tmp_path), *argv])
+    assert (code, out) == (2, "")
+    assert "usage error" in err
+
+
+def test_equals_forms_are_accepted(tmp_path: Path) -> None:
+    suite = _suite(tmp_path / "suite", _green_files())
+    code, report, _err = _run(suite, "--disable=R4", "--reason=slow box")
+    assert code == 0
+    assert report["disabled"] == [{"channel": "R4", "reason": "slow box"}]
+
+
+def test_json_to_a_directory_fails_without_path_or_traceback(tmp_path: Path) -> None:
+    suite = _suite(tmp_path / "suite", _green_files())
+    target = tmp_path / "jdir"
+    target.mkdir()
+    code, out, err = _main(["--suite", str(suite), "--quiet", "--json", str(target)])
+    assert code == 3
+    assert json.loads(out)["ok"] is True  # the report itself still reached stdout
+    assert err.strip().endswith("json_write_failed")
+    assert "Traceback" not in err and str(tmp_path) not in err
+
+
+def test_relative_suite_resolves_against_caller(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _suite(tmp_path / "suite", _green_files())
+    monkeypatch.chdir(tmp_path)
+    code, report, _err = _run(Path("suite"))
+    assert code == 0
+    assert report["totals"]["cases"] == 10
+
+
+@pytest.mark.parametrize(
+    ("nodeid", "expected"),
+    [
+        ("t.py::test_a", "t.py::test_a"),
+        ("t.py::test_a[null-R1]", "t.py::test_a[null-R1]"),
+        ("t.py::C::test_a[3.5]", "t.py::C::test_a[3.5]"),
+    ],
+)
+def test_public_id_keeps_safe_ids(nodeid: str, expected: str) -> None:
+    assert rm.public_id(nodeid) == expected
+
+
+def test_public_id_hashes_data_like_ids() -> None:
+    out = rm.public_id("t.py::test_a[some body text]")
+    assert out.startswith("t.py::test_a[#") and "body" not in out
+    assert rm.public_id("t.py::test_a[" + "x" * 65 + "]").startswith("t.py::test_a[#")
+
+
+def test_exit_one_with_green_records_is_red() -> None:
+    raw = {
+        "items": {
+            f"t.py::test_{name}": _rec({"setup": _ok(), "call": _ok(), "teardown": _ok()})
+            | {"channel": name}
+            for name in CHANNELS
+        },
+        "exitstatus": 1,
+    }
+    report = rm.build_report(raw, {}, suite="s")
+    assert report["ok"] is False
+    assert {"id": "pytest", "problem": "pytest_exit_mismatch"} in report["contract_errors"]
+
+
+def test_child_env_disables_plugin_autoload(tmp_path: Path) -> None:
+    assert rm._child_env(tmp_path / "raw.json", {})["PYTEST_DISABLE_PLUGIN_AUTOLOAD"] == "1"

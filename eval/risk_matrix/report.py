@@ -24,6 +24,7 @@ Exit codes: 0 clean; 1 new failures or contract problems; 2 usage error;
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -97,6 +98,23 @@ def _channel_of(marks: Sequence[Any]) -> tuple[str | None, str | None]:
     return value, None
 
 
+def _strict_default(config: Any) -> bool:
+    """The ``strict`` value pytest uses for an xfail mark without one.
+
+    pytest 9 reads ``strict_xfail``, then ``strict``; older versions read
+    ``xfail_strict``. An unknown ini name raises ValueError and is skipped.
+    """
+
+    for name in ("strict_xfail", "strict", "xfail_strict"):
+        try:
+            value = config.getini(name)
+        except ValueError:
+            continue
+        if value is not None:
+            return bool(value)
+    return False
+
+
 def _gap_of(marks: Sequence[Any], strict_default: bool) -> tuple[str | None, str | None]:
     """Gap id from the ``xfail`` marks of one test, or a problem code.
 
@@ -115,7 +133,10 @@ def _gap_of(marks: Sequence[Any], strict_default: bool) -> tuple[str | None, str
         return None, "xfail_conditional"
     if mark.kwargs.get("run", True) is not True:
         return None, "xfail_run_false"
-    if mark.kwargs.get("strict", strict_default) is not True:
+    strict = mark.kwargs.get("strict")
+    if strict is None:
+        strict = strict_default
+    if strict is not True:
         return None, "xfail_not_strict"
     reason = mark.kwargs.get("reason", "")
     found = _GAP.match(reason) if isinstance(reason, str) else None
@@ -125,10 +146,16 @@ def _gap_of(marks: Sequence[Any], strict_default: bool) -> tuple[str | None, str
 
 
 def _exception_kind(excinfo: Any) -> str:
-    """``assertion`` for AssertionError or ``pytest.fail``, else ``error``."""
+    """``assertion`` for AssertionError or ``pytest.fail``, else ``error``.
+
+    ``pytest.xfail()`` raises a subclass of the ``pytest.fail`` exception; it
+    is ``imperative_xfail``, never an assertion.
+    """
 
     import pytest
 
+    if excinfo.errisinstance(pytest.xfail.Exception):
+        return "imperative_xfail"
     if excinfo.errisinstance((AssertionError, pytest.fail.Exception)):
         return "assertion"
     return "error"
@@ -141,28 +168,39 @@ def _make_recorder(out: Path, disabled: frozenset[str]) -> Any:
         def __init__(self) -> None:
             self.items: dict[str, dict[str, Any]] = {}
             self.collection_errors: list[str] = []
+            self.skipped_modules: list[str] = []
             self.deselected: dict[str, int] = {name: 0 for name in CHANNELS}
+            self.disabled_problems: dict[str, list[dict[str, str]]] = {}
 
         def pytest_collectreport(self, report: Any) -> None:
+            # A module-level skip (pytest.skip(allow_module_level=True),
+            # importorskip) removes its tests before they are items; record it.
             if report.failed:
                 self.collection_errors.append(str(report.nodeid))
+            elif report.skipped:
+                self.skipped_modules.append(str(report.nodeid))
 
         @pytest.hookimpl(trylast=True)
         def pytest_collection_modifyitems(self, config: Any, items: list[Any]) -> None:
-            strict_default = bool(config.getini("xfail_strict"))
+            strict_default = _strict_default(config)
             keep: list[Any] = []
             dropped: list[Any] = []
             for item in items:
                 channel, channel_problem = _channel_of(list(item.iter_markers(MARKER)))
+                gap, gap_problem = _gap_of(list(item.iter_markers("xfail")), strict_default)
+                problems = [code for code in (channel_problem, gap_problem) if code]
                 if channel is not None and channel in disabled:
+                    # Checked, then dropped: the report lists the problems of a
+                    # disabled channel as notes so they are not forgotten.
                     self.deselected[channel] += 1
+                    notes = self.disabled_problems.setdefault(channel, [])
+                    notes.extend({"id": item.nodeid, "problem": code} for code in problems)
                     dropped.append(item)
                     continue
-                gap, gap_problem = _gap_of(list(item.iter_markers("xfail")), strict_default)
                 self.items[item.nodeid] = {
                     "channel": channel,
                     "gap": gap,
-                    "problems": [code for code in (channel_problem, gap_problem) if code],
+                    "problems": problems,
                     "phases": {},
                 }
                 keep.append(item)
@@ -175,9 +213,15 @@ def _make_recorder(out: Path, disabled: frozenset[str]) -> Any:
             report = yield
             record = self.items.get(item.nodeid)
             if record is not None:
-                record["phases"].setdefault(call.when, {})["exception"] = (
-                    None if call.excinfo is None else _exception_kind(call.excinfo)
-                )
+                phase = record["phases"].setdefault(call.when, {})
+                # First report of a phase wins; a second one (a rerun plugin or
+                # a custom runtest protocol) is flagged, not merged.
+                if "exception" in phase:
+                    phase["repeated"] = True
+                else:
+                    phase["exception"] = (
+                        None if call.excinfo is None else _exception_kind(call.excinfo)
+                    )
             return report
 
         def pytest_runtest_logreport(self, report: Any) -> None:
@@ -185,7 +229,11 @@ def _make_recorder(out: Path, disabled: frozenset[str]) -> Any:
             if record is None:
                 return
             longrepr = report.longrepr
-            record["phases"].setdefault(report.when, {}).update(
+            phase = record["phases"].setdefault(report.when, {})
+            if "outcome" in phase:
+                phase["repeated"] = True
+                return
+            phase.update(
                 {
                     "outcome": str(report.outcome),
                     "wasxfail": hasattr(report, "wasxfail"),
@@ -199,7 +247,9 @@ def _make_recorder(out: Path, disabled: frozenset[str]) -> Any:
                 "schema": RAW_SCHEMA,
                 "items": self.items,
                 "collection_errors": sorted(self.collection_errors),
+                "skipped_modules": sorted(self.skipped_modules),
                 "deselected": self.deselected,
+                "disabled_problems": self.disabled_problems,
                 "exitstatus": int(exitstatus),
             }
             tmp = out.with_name(out.name + ".part")
@@ -230,35 +280,70 @@ def classify(record: Mapping[str, Any]) -> str:
     """Final outcome of one recorded test.
 
     ``passed``, ``skipped`` and ``known_gap`` are fine; every other value is a
-    new failure kind: ``failed`` (call phase), ``error`` (setup or teardown),
-    ``xpass_strict`` (a known gap now passes), ``xpass`` (non-strict pass of an
-    xfail), ``xfail_not_assertion`` (a known gap failed with something other
-    than an assertion, for example an ImportError), ``undeclared_xfail``
-    (``pytest.xfail()`` without a known-gap marker) and ``not_run``.
+    new failure kind:
+
+    * ``repeated_report``: a phase reported twice (rerun plugin, custom protocol);
+    * ``error``: setup or teardown failed;
+    * ``xfail_outside_call``: an xfail swallowed a setup or teardown exception
+      (a broken fixture must not pass as a known gap);
+    * ``failed``: the call phase failed;
+    * ``xpass_strict``: a known gap now passes (remove its xfail);
+    * ``xpass``: an xfail passed without strict;
+    * ``undeclared_xfail``: the test xfailed with no known-gap marker;
+    * ``xfail_not_assertion``: a known gap failed with something other than an
+      assertion, for example an ImportError or ``pytest.xfail()``;
+    * ``known_gap_skipped``: a known-gap test was skipped, so the gap was not
+      shown to still exist;
+    * ``not_run``: no call phase came back.
     """
 
     phases: Mapping[str, Mapping[str, Any]] = record.get("phases") or {}
-    ordered = [(when, phases[when]) for when in ("setup", "call", "teardown") if when in phases]
-    for when, phase in ordered:
+    if any(phase.get("repeated") for phase in phases.values()):
+        return "repeated_report"
+    for when in ("setup", "teardown"):
+        phase = phases.get(when) or {}
         if phase.get("outcome") == "failed":
-            if phase.get("xpass_strict"):
-                return "xpass_strict"
-            return "failed" if when == "call" else "error"
-    for _when, phase in ordered:
+            return "error"
         if phase.get("wasxfail"):
-            if phase.get("outcome") == "passed":
+            return "xfail_outside_call"
+    call = phases.get("call")
+    if call is not None:
+        if call.get("outcome") == "failed":
+            return "xpass_strict" if call.get("xpass_strict") else "failed"
+        if call.get("wasxfail"):
+            if call.get("outcome") == "passed":
                 return "xpass"
             if record.get("gap") is None:
                 return "undeclared_xfail"
-            if phase.get("exception") != "assertion":
+            if call.get("exception") != "assertion":
                 return "xfail_not_assertion"
             return "known_gap"
-    if any(phase.get("outcome") == "skipped" for _when, phase in ordered):
-        return "skipped"
-    call = phases.get("call")
+    if any(phase.get("outcome") == "skipped" for phase in phases.values()):
+        return "known_gap_skipped" if record.get("gap") is not None else "skipped"
     if call is not None and call.get("outcome") == "passed":
         return "passed"
     return "not_run"
+
+
+_SAFE_PARAM = re.compile(r"[A-Za-z0-9_.-]{1,64}")
+
+
+def public_id(nodeid: str) -> str:
+    """Node id for the report: a parameter id that may hold test data is hashed.
+
+    pytest builds ``test_x[<id>]`` from the parameter values when no ``ids``
+    are given, so a string parameter would copy synthetic text into the
+    report. Ids outside ``[A-Za-z0-9_.-]{1,64}`` become ``[#<sha256 prefix>]``.
+    """
+
+    head, sep, rest = nodeid.partition("[")
+    if not sep or not rest.endswith("]"):
+        return nodeid
+    param = rest[:-1]
+    if _SAFE_PARAM.fullmatch(param):
+        return nodeid
+    digest = hashlib.sha256(param.encode("utf-8")).hexdigest()[:12]
+    return f"{head}[#{digest}]"
 
 
 def _empty_channel() -> dict[str, Any]:
@@ -291,8 +376,9 @@ def build_report(
     contract: list[dict[str, str]] = []
     hints: list[str] = []
     items: Mapping[str, Mapping[str, Any]] = raw.get("items") or {}
-    for nodeid in sorted(items):
-        record = items[nodeid]
+    for raw_id in sorted(items):
+        record = items[raw_id]
+        nodeid = public_id(raw_id)
         channel = record.get("channel")
         problems = list(record.get("problems") or [])
         for code in problems:
@@ -322,18 +408,40 @@ def build_report(
                 hints.append(
                     f"{nodeid}: known gap {record.get('gap')} now passes; remove its xfail marker"
                 )
-    for nodeid in raw.get("collection_errors") or []:
-        new_failures.append({"id": str(nodeid), "channel": None, "kind": "collection_error"})
-        unassigned["new_failures"].append(str(nodeid))
+    for key, kind in (
+        ("collection_errors", "collection_error"),
+        ("skipped_modules", "module_skipped"),
+    ):
+        for raw_id in raw.get(key) or []:
+            nodeid = public_id(str(raw_id))
+            new_failures.append({"id": nodeid, "channel": None, "kind": kind})
+            unassigned["new_failures"].append(nodeid)
     deselected: Mapping[str, int] = raw.get("deselected") or {}
+    notes: Mapping[str, Sequence[Mapping[str, str]]] = raw.get("disabled_problems") or {}
     for name in CHANNELS:
+        row = channels[name]
         if name in disabled:
-            channels[name]["status"] = "disabled"
-            channels[name]["reason"] = disabled[name]
-            channels[name]["deselected"] = int(deselected.get(name, 0))
-        elif channels[name]["cases"] == 0:
-            channels[name]["status"] = "empty"
+            row["status"] = "disabled"
+            row["reason"] = disabled[name]
+            row["deselected"] = int(deselected.get(name, 0))
+            row["contract_notes"] = sorted(
+                (
+                    {"id": public_id(str(n["id"])), "problem": str(n["problem"])}
+                    for n in notes.get(name, [])
+                ),
+                key=lambda n: (n["id"], n["problem"]),
+            )
+        elif row["cases"] == 0:
+            row["status"] = "empty"
             contract.append({"id": name, "problem": "empty_channel"})
+        elif row["skipped"] == row["cases"]:
+            row["status"] = "all_skipped"
+            contract.append({"id": name, "problem": "all_skipped"})
+        elif not row["new_failures"] and row["known_gaps"] != row["declared_known_gaps"]:
+            contract.append({"id": name, "problem": "known_gap_mismatch"})
+    if raw.get("exitstatus") == 1 and not new_failures and not contract:
+        # pytest saw a failure that no recorded test explains; do not report green.
+        contract.append({"id": "pytest", "problem": "pytest_exit_mismatch"})
     new_failures.sort(key=lambda row: (row["id"], row["kind"]))
     totals = {
         field: sum(int(channels[name][field]) for name in CHANNELS)
@@ -392,6 +500,7 @@ def _parser() -> _Parser:
     parser = _Parser(
         prog="python -m eval.risk_matrix",
         description="Run the risk matrix acceptance suite and report per channel.",
+        allow_abbrev=False,
     )
     parser.add_argument(
         "--disable",
@@ -432,12 +541,16 @@ def _suite_label(suite: Path) -> str:
     try:
         return suite.resolve().relative_to(REPO).as_posix()
     except ValueError:
-        return suite.as_posix()
+        # Outside the repository (unit-test stand-ins): no physical path.
+        return "<external>"
 
 
 def _child_env(out: Path, disabled: Mapping[str, str]) -> dict[str, str]:
     env = {key: value for key, value in os.environ.items() if key not in _DROP_ENV}
     env[ENV_OUT] = str(out)
+    # Only the plugins named with -p: an auto-loaded rerun or timeout plugin
+    # could rewrite outcomes.
+    env["PYTEST_DISABLE_PLUGIN_AUTOLOAD"] = "1"
     env[ENV_DISABLED] = ",".join(name for name in CHANNELS if name in disabled)
     return env
 
@@ -503,10 +616,24 @@ def _write(path: Path, text: str) -> None:
     os.replace(tmp, path)
 
 
+def _check_adjacent(argv: Sequence[str]) -> None:
+    """Each ``--reason`` must come right after its ``--disable <channel>``."""
+
+    for index, token in enumerate(argv):
+        if token != "--reason" and not token.startswith("--reason="):
+            continue
+        before = argv[index - 1] if index >= 1 else ""
+        two_before = argv[index - 2] if index >= 2 else ""
+        if not (two_before == "--disable" or before.startswith("--disable=")):
+            raise UsageError("--reason must come right after its --disable <channel>")
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = _parser()
+    tokens = list(sys.argv[1:] if argv is None else argv)
     try:
-        args = parser.parse_args(argv)
+        _check_adjacent(tokens)
+        args = parser.parse_args(tokens)
         disabled = parse_disabled(args.pairs)
         if args.timeout <= 0:
             raise UsageError("--timeout must be positive")
@@ -514,7 +641,8 @@ def main(argv: list[str] | None = None) -> int:
         parser.print_usage(sys.stderr)
         print(f"usage error: {exc}", file=sys.stderr)
         return EXIT_USAGE
-    suite = args.suite if args.suite is not None else REPO / DEFAULT_SUITE
+    # Resolved here: the child runs with cwd at the repository root.
+    suite = (args.suite if args.suite is not None else REPO / DEFAULT_SUITE).resolve()
     if not suite.is_dir():
         print("risk matrix: suite_missing", file=sys.stderr)
         return EXIT_RUNNER
@@ -528,11 +656,15 @@ def main(argv: list[str] | None = None) -> int:
         raw, disabled, suite=_suite_label(suite), elapsed=time.monotonic() - started
     )
     text = json.dumps(report, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
-    if args.json is not None:
-        _write(args.json, text)
     sys.stdout.write(text)
     for hint in report["hints"]:
         print(f"hint: {hint}", file=sys.stderr)
+    if args.json is not None:
+        try:
+            _write(args.json, text)
+        except (OSError, ValueError):
+            print("risk matrix: json_write_failed", file=sys.stderr)
+            return EXIT_RUNNER
     return EXIT_OK if report["ok"] else EXIT_RED
 
 
@@ -545,6 +677,7 @@ __all__ = [
     "classify",
     "main",
     "parse_disabled",
+    "public_id",
     "pytest_configure",
     "run_suite",
 ]
