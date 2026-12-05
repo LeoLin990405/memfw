@@ -58,6 +58,7 @@ from memfw.ports.privacy import (
     bind_unified,
     config_flag,
     current_unified,
+    is_looser,
     legacy_default,
     legacy_default_from_config,
     reset_unified,
@@ -1025,6 +1026,25 @@ def _indexed_frontmatter(root: Path, memory_id: str) -> dict[str, Any] | None:
     except json.JSONDecodeError:
         return None
     return loaded if isinstance(loaded, dict) else None
+
+
+def _stamp_recovered_privacy(row: dict[str, Any], level: str) -> None:
+    """Label a kept disappeared hit no wider than the level recovered for it.
+
+    A missing block is created at that level. An existing ``public`` / ``none``
+    label on a ``shared`` hit is tightened. A stricter label is left alone.
+    """
+
+    okf = row.get("okf")
+    if not isinstance(okf, dict):
+        row["okf"] = _okf_block({}, None, effective_lifecycle="active", privacy_level=level)
+        return
+    current = okf.get("privacy")
+    label = "public" if current == "none" else current
+    if not isinstance(label, str) or is_looser(label, level):
+        replaced = dict(okf)
+        replaced["privacy"] = level
+        row["okf"] = replaced
 
 
 def _disappeared_privacy_level(root: Path, memory_id: str, legacy_privacy: str) -> str:
@@ -2858,20 +2878,27 @@ class FleetCompatEngine:
                         "missing_default_unified",
                         default=True,
                     )
-                    if unified_on and not admits(
-                        clearance,
-                        _disappeared_privacy_level(resolved_root, mem_id, legacy_privacy),
-                    ):
+                    level = (
+                        _disappeared_privacy_level(resolved_root, mem_id, legacy_privacy)
+                        if unified_on
+                        else "public"
+                    )
+                    if unified_on and not admits(clearance, level):
                         withheld_privacy += 1
                         return
                     seen_ids.add(mem_id)
                     copied = dict(row)
                     if _MEM_ID_RE.fullmatch(mem_id):
                         copied.setdefault("path", f"memories/{mem_id}.md")
-                    copied.setdefault(
-                        "okf",
-                        _okf_block({}, None, effective_lifecycle="active", privacy_level="public"),
-                    )
+                    if unified_on:
+                        _stamp_recovered_privacy(copied, level)
+                    else:
+                        copied.setdefault(
+                            "okf",
+                            _okf_block(
+                                {}, None, effective_lifecycle="active", privacy_level="public"
+                            ),
+                        )
                     admitted_rows.append(copied)
                 else:
                     if not from_probe:

@@ -14,6 +14,7 @@ from memfw.mcp.server import Gateway
 
 MARKER = "quillvapor-private-marker-7714"
 PUBLIC_MARKER = "quillvapor-public-marker-7715"
+SHARED_MARKER = "quillvapor-shared-marker-7716"
 
 
 @pytest.fixture(autouse=True)
@@ -157,3 +158,52 @@ def test_switch_off_still_reports_a_public_file_removed_during_search(
     explore = _call(gateway, "memory_explore", {"query": PUBLIC_MARKER, "top": 5}, capsys)
     assert public.id in _returned_ids(explore)
     assert "source_error:memory_get" in explore["retrieval_health"]["reasons"]
+
+
+def _privacy_labels(payload: dict[str, Any], memory_id: str) -> list[str]:
+    found: list[str] = []
+
+    def walk(value: Any, armed: bool) -> None:
+        if isinstance(value, dict):
+            here = armed or value.get("id") == memory_id
+            privacy = value.get("privacy")
+            if here and isinstance(privacy, str):
+                found.append(privacy)
+            for item in value.values():
+                walk(item, here)
+        elif isinstance(value, list):
+            for item in value:
+                walk(item, armed)
+
+    walk(payload, False)
+    return found
+
+
+def test_shared_file_removed_during_search_is_not_labeled_public(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    repository = Repository(tmp_path / "vault")
+    repository.init()
+    shared = repository.add(
+        f"Shown {SHARED_MARKER}",
+        f"body {SHARED_MARKER} stays shared when the file vanishes",
+        memory_id="mem-quillvapor-shared",
+        privacy="shared",
+    )
+    MemoryIndex(repository.index_path).rebuild(repository)
+    gateway = Gateway(repository.root, fleet_compat=True)
+    shared_path = repository.memories_dir / f"{shared.id}.md"
+    original = gateway.runtime.search
+
+    def search_then_unlink(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        payload = original(*args, **kwargs)
+        shared_path.unlink(missing_ok=True)
+        return payload
+
+    monkeypatch.setattr(gateway.runtime, "search", search_then_unlink)
+    explore = _call(gateway, "memory_explore", {"query": SHARED_MARKER, "top": 5}, capsys)
+    assert shared.id in _returned_ids(explore)
+    labels = _privacy_labels(explore, shared.id)
+    assert labels
+    assert "public" not in labels
+    assert "shared" in labels
