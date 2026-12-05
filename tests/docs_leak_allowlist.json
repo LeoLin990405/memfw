@@ -3,7 +3,7 @@
   "entries": [
     {
       "path": "CHANGELOG.md",
-      "line": 490,
+      "line": 496,
       "rule": "tailnet_domain",
       "sha256_prefix": "34945e50e15c",
       "reason": "Release notes describing Tailscale MagicDNS domain redaction behavior"
@@ -829,14 +829,14 @@
     },
     {
       "path": "tests/standalone/wheel_smoke.py",
-      "line": 764,
+      "line": 807,
       "rule": "tailnet_domain",
       "sha256_prefix": "f726ca5c8f9a",
       "reason": "Synthetic example Tailscale domain fixture in standalone wheel smoke test"
     },
     {
       "path": "tests/standalone/wheel_smoke.py",
-      "line": 765,
+      "line": 808,
       "rule": "private_ipv4",
       "sha256_prefix": "faf123277687",
       "reason": "Synthetic CGNAT test IP fixture in standalone wheel smoke test"
