@@ -118,12 +118,14 @@ def _adapter_id_admission(caller: CjkShortAdmission | None) -> Callable[[str], b
 
 
 def _with_builtin_fts(providers: Sequence[Any], names: frozenset[str]) -> frozenset[str]:
-    """Admit builtin FTS with the same callback as the adapters that enter fusion."""
+    """Admit builtin FTS and hybrid with the same callback as fusion adapters."""
 
-    from memfw.recall.builtin import FtsProvider
+    from memfw.recall.builtin import FtsProvider, HybridProvider
 
     lexical = frozenset(
-        str(provider.name) for provider in providers if isinstance(provider, FtsProvider)
+        str(provider.name)
+        for provider in providers
+        if isinstance(provider, (FtsProvider, HybridProvider))
     )
     return names | lexical
 

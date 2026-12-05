@@ -156,3 +156,48 @@ def test_loaded_adapter_runtime_failure_keeps_its_diagnostic(tmp_path: Path) -> 
     assert payload["recall"]["degraded"] == {"down": "unavailable:unreachable"}
     assert any(row.get("id") == "fixture" for row in payload["results"])
     assert "config_error" not in text
+
+
+def test_memory_status_hides_adapter_config_diagnostics(tmp_path: Path) -> None:
+    repo = Repository(tmp_path / "vault")
+    repo.init()
+    repo.add("Calibration", "Fixture", memory_id="fixture", privacy="public")
+    MemoryIndex(repo.index_path).rebuild(repo)
+    normal = repo.read_config()
+    fleet = Gateway(repo.root, app="codex", clearance="public", fleet_compat=True)
+    secret = "secret-option-value"
+    cases = (
+        {"weight": -1},
+        {"options": secret},
+        {"weight": HUGE},
+    )
+    for bad in cases:
+        repo.configure({**normal, **_config(bad)})
+        is_error, text = _tool_text(fleet, "memory_status", {})
+        assert not is_error, text
+        status = json.loads(text)
+        issues = status["issues"]
+        assert "recall_adapter_error:config_error" in issues
+        assert not any("bad_weight" in item or "bad_options" in item for item in issues)
+        assert "Traceback" not in text and str(HUGE) not in text and secret not in text
+
+    repo.configure(normal)
+    is_error, text = _tool_text(fleet, "memory_status", {})
+    assert not is_error, text
+    status = json.loads(text)
+    assert not any(str(item).startswith("recall_adapter_error:") for item in status["issues"])
+
+
+def test_memory_status_hides_other_adapter_load_codes(tmp_path: Path) -> None:
+    repo = Repository(tmp_path / "vault")
+    repo.init()
+    repo.add("Calibration", "Fixture", memory_id="fixture", privacy="public")
+    MemoryIndex(repo.index_path).rebuild(repo)
+    normal = repo.read_config()
+    repo.configure({**normal, **_config({"factory": "tests.recall_adapter_stub"})})
+    fleet = Gateway(repo.root, app="codex", clearance="public", fleet_compat=True)
+    is_error, text = _tool_text(fleet, "memory_status", {})
+    assert not is_error, text
+    status = json.loads(text)
+    assert "recall_adapter_error:bad_config" in status["issues"]
+    assert "bad_factory" not in text and "recall adapter:" not in text

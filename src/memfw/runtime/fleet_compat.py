@@ -2572,6 +2572,10 @@ class FleetCompatEngine:
         )
 
         fetch_limit = min(50, max(limit, 20))
+        if mode == "vector" or doc_scope == "events":
+            # No 50-row lexical probe follows these paths. Read the candidate
+            # budget before status and lifecycle filters, then slice to the page.
+            fetch_limit = 50
         caller_app = self._bound_caller_app()
         retired_matches: dict[str, str] = {}
         event_view = (
@@ -3270,12 +3274,18 @@ class FleetCompatEngine:
         ):
             issues.append("index_stale:vault:0h")
 
+        def adapter_issue(exc: RecallAdapterError) -> str:
+            # Config diagnostics stay on the exception. The public label is the
+            # shared config token, or the same fallback as an unreadable section.
+            label = exc.public_code if isinstance(exc, RecallConfigError) else "bad_config"
+            safe_code = _safe_health_label(str(label), default="bad_config")
+            return f"recall_adapter_error:{safe_code}"
+
         wiring = None
         try:
             wiring = self._runtime.recall_wiring(repository, vault_yaml=snapshot)
         except RecallAdapterError as exc:
-            safe_code = _safe_health_label(str(exc.code), default="bad_config")
-            issues.append(f"recall_adapter_error:{safe_code}")
+            issues.append(adapter_issue(exc))
         except (MemfwError, OSError, ValueError):
             issues.append("recall_adapter_error:bad_config")
 
@@ -3304,8 +3314,7 @@ class FleetCompatEngine:
             adapters = self._runtime.recall_adapters(repository, vault_yaml=snapshot)
         except RecallAdapterError as exc:
             adapters = ()
-            safe_code = _safe_health_label(str(exc.code), default="bad_config")
-            issues.append(f"recall_adapter_error:{safe_code}")
+            issues.append(adapter_issue(exc))
         except (MemfwError, OSError, ValueError):
             adapters = ()
             issues.append("recall_adapter_error:bad_config")
