@@ -47,11 +47,16 @@ drives it).
 from __future__ import annotations
 
 import importlib.util
+import subprocess
 import sys
 import tempfile
 from collections.abc import Sequence
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from memfw_ports import RecallProvider
 
 T0 = datetime(2026, 1, 2, 3, 4, 5, tzinfo=UTC)
 
@@ -343,6 +348,27 @@ def _deepseek() -> None:
     _ok("check_model_backend DeepSeekBackend (fake server)")
 
 
+def _bad_vault_tag(
+    vault: Path, provider: RecallProvider, program: str, command: str, error: str, code: int,
+) -> None:
+    """Both the installed console script and an already-warmed provider fail safely."""
+    from memfw_ports import ProviderUnavailable, RecallBudget
+
+    (vault / "vault.yaml").write_bytes(b"extra: !!bool synthetic_bad_value\n")
+    result = subprocess.run(
+        [str(Path(sys.executable).with_name(program)), command, "--vault", str(vault)],
+        capture_output=True, text=True, check=False, timeout=15,
+    )
+    assert (result.returncode, result.stdout, result.stderr) == (code, "", error), result
+    try:
+        provider.search("homelab backup", limit=5, budget=RecallBudget(), tenant="", as_of=None)
+    except ProviderUnavailable as exc:
+        assert str(exc) == exc.code == "config_error", exc
+    else:
+        raise AssertionError("warmed provider accepted the malformed config")
+    _ok(f"{program} fixed config_error at startup and after refresh")
+
+
 def _bm25s(root: Path) -> None:
     """The bm25s adapter wheel over the memfw-ports wheel, on a throwaway vault."""
 
@@ -373,6 +399,19 @@ def _bm25s(root: Path) -> None:
     assert [c.ref for c in alpha["homelab backup"]] == ["m-alpha"], alpha
     assert tree_digest(vault) == before
     _ok("check_recall_provider Bm25sProvider")
+    _bad_vault_tag(
+        vault, provider, "memfw-adapter-bm25s", "status",
+        "memfw-adapter-bm25s: unavailable: config_error\n", 1,
+    )
+    if importlib.util.find_spec("memfw_recall") is not None:
+        from memfw_recall import Coordinator, FilterPolicy
+
+        (vault / "vault.yaml").write_bytes(b"\xff")
+        coordinator = Coordinator([provider], resolvers={})
+        result = coordinator.search("homelab backup", policy=FilterPolicy())
+        report = result.metrics.as_dict()["providers"][0]
+        assert (report["status"], report["reason"]) == ("unavailable", "config_error"), report
+        _ok("warmed BM25S coordinator reports unavailable/config_error")
 
 
 def _qdrant(root: Path) -> None:
@@ -422,7 +461,11 @@ def _qdrant(root: Path) -> None:
         assert seen["homelab backup"], seen
         alpha = check_recall_provider(provider, queries=["homelab backup"], tenant="alpha")
         assert [c.ref for c in alpha["homelab backup"]] == ["m-alpha"], alpha
-    assert tree_digest(vault) == before
+        assert tree_digest(vault) == before
+        _bad_vault_tag(
+            vault, provider, "memfw-adapter-qdrant", "sync",
+            "memfw-adapter-qdrant: config_error\n", 2,
+        )
     _ok("check_recall_provider QdrantProvider (fake server)")
 
 

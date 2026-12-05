@@ -36,12 +36,42 @@ def _unique_mapping(loader: Any, node: Any, deep: bool = False) -> dict[Any, Any
     return mapping
 
 
-@lru_cache(maxsize=1)
-def unique_loader(base: type[_Loader], mapping_tag: str) -> type[_Loader]:
+def _config_mapping(loader: Any, node: Any, deep: bool = False) -> dict[Any, Any]:
+    # PyYAML's flatten_mapping mutates the nodes and loses which keys were
+    # explicit. Keep merge defaults separate until the mapping is complete.
+    defaults: dict[Any, Any] | None = None
+    mapping: dict[Any, Any] = {}
+    for key_node, value_node in node.value:
+        if key_node.tag == "tag:yaml.org,2002:merge":
+            if defaults is not None:
+                raise ValueError("duplicate YAML key")
+            defaults = {}
+            bases = value_node.value if value_node.id == "sequence" else [value_node]
+            for base in reversed(bases):
+                if base.id != "mapping":
+                    raise ValueError("expected a YAML mapping to merge")
+                defaults.update(loader.construct_object(base, deep=deep))
+            continue
+        # PyYAML treats the YAML 1.1 value key (=) as a string in mappings.
+        key = (
+            key_node.value if key_node.tag == "tag:yaml.org,2002:value"
+            else loader.construct_object(key_node, deep=deep)
+        )
+        if key in mapping:
+            raise ValueError("duplicate YAML key")
+        mapping[key] = loader.construct_object(value_node, deep=deep)
+    return mapping if defaults is None else defaults | mapping
+
+
+@lru_cache(maxsize=2)
+def unique_loader(
+    base: type[_Loader], mapping_tag: str, *, allow_merge_overrides: bool = False,
+) -> type[_Loader]:
     """Create the caller's SafeLoader variant with duplicate mapping keys rejected."""
 
     loader: Any = type("UniqueSafeLoader", (base,), {})
-    loader.add_constructor(mapping_tag, _unique_mapping)
+    constructor = _config_mapping if allow_merge_overrides else _unique_mapping
+    loader.add_constructor(mapping_tag, constructor)
     return cast(type[_Loader], loader)
 
 
@@ -125,10 +155,14 @@ def read_document(root: Path, yaml: Any) -> ParsedVaultYaml:
     raw, generation, error = read_config_bytes(root)
     if raw is None:
         return ParsedVaultYaml(error_code=error, generation=generation)
-    loader = unique_loader(yaml.SafeLoader, yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG)
+    loader = unique_loader(
+        yaml.SafeLoader, yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG, allow_merge_overrides=True,
+    )
+    # SafeLoader constructors can raise ordinary Python exceptions as well as
+    # YAMLError. Neither their messages nor the input belong in a public error.
     try:
         parsed = yaml.load(raw.decode("utf-8"), Loader=loader)
-    except (UnicodeError, yaml.YAMLError, ValueError, OverflowError, RecursionError):
+    except Exception:
         return ParsedVaultYaml(error_code="config_unreadable", generation=generation)
     if parsed is not None and not isinstance(parsed, dict):
         return ParsedVaultYaml(error_code="config_unreadable", generation=generation)
