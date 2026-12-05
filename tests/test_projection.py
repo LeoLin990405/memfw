@@ -1781,10 +1781,13 @@ def test_export_skip_privacy_opt_in(vault: tuple[Path, Path], tmp_path: Path) ->
         now=NOW,
     )
     assert "privacy" not in default["counts"]["skipped"]
-    # private + privacy_mismatch (meta says local-private) + privacy_unknown
-    assert skipped["counts"]["skipped"]["privacy"] == 3
-    assert skipped["counts"]["projected"] == default["counts"]["projected"] - 3
-    files = {p.stem for p in (Path(skipped["tree"]) / "files" / "memories").iterdir()}
+    # Untagged memories are local-private when the privacy switch is on, so
+    # skip_privacy local-private drops every joined document in this fixture,
+    # not only the three that were already private or unknown.
+    assert skipped["counts"]["skipped"]["privacy"] == default["counts"]["projected"]
+    assert skipped["counts"]["projected"] == 0
+    files_dir = Path(skipped["tree"]) / "files" / "memories"
+    files = {path.stem for path in files_dir.iterdir()} if files_dir.is_dir() else set()
     assert ID["private"] not in files and ID["privacy_unknown"] not in files
     assert ID["private"] in {
         p.stem for p in (Path(default["tree"]) / "files" / "memories").iterdir()
@@ -1807,7 +1810,8 @@ def test_export_skip_privacy_opt_in(vault: tuple[Path, Path], tmp_path: Path) ->
         ]
     )
     assert cli.exit_code == 0, cli.stderr
-    assert json.loads(cli.stdout)["counts"]["skipped"]["privacy"] == 3
+    assert json.loads(cli.stdout)["counts"]["skipped"]["privacy"] == default["counts"]["projected"]
+    assert json.loads(cli.stdout)["counts"]["projected"] == 0
     bad = _cli(
         [
             "projection",

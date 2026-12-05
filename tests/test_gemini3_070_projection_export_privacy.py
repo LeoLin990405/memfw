@@ -406,10 +406,11 @@ def test_export_projection_off_host_skips_private_and_unknown_and_validates_acco
     exported_files = {
         path.stem for path in (Path(result["tree"]) / "files" / "memories").glob("*.md")
     }
-    expected_admitted = {"pub-normal", "pub-empty-sens", "pub-none-sens", "shared-sens"}
+    # pub-normal is privacy: "". Off-host now withholds that malformed value.
+    expected_admitted = {"pub-empty-sens", "pub-none-sens", "shared-sens"}
     assert exported_files == expected_admitted
     assert result["counts"]["projected"] == len(expected_admitted)
-    assert result["counts"]["skipped"]["privacy"] == 4
+    assert result["counts"]["skipped"]["privacy"] == 5
 
 
 def test_export_projection_default_qmd_on_skips_doc_privacy_and_sensitivity_and_validates(
@@ -448,8 +449,8 @@ def test_export_projection_default_qmd_on_skips_doc_privacy_and_sensitivity_and_
         off_host=True,
     )
     assert offhost["status"] == "exported"
-    assert offhost["counts"]["projected"] == 4
-    assert offhost["counts"]["skipped"]["privacy"] == 4
+    assert offhost["counts"]["projected"] == 3
+    assert offhost["counts"]["skipped"]["privacy"] == 5
 
 
 def test_resolve_and_filter_resolved_enforce_doc_privacy_and_strip_internal_keys(

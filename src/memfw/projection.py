@@ -29,6 +29,7 @@ Every function here is read-only on the vault. The export writes only under its
 
 from __future__ import annotations
 
+import contextvars
 import hashlib
 import json
 import os
@@ -48,6 +49,15 @@ from typing import Any, Literal
 
 import yaml
 
+from memfw.ports.privacy import (
+    LEGACY_PRIVACY_FALLBACK,
+    bind_unified,
+    config_flag,
+    current_unified,
+    legacy_default_from_config,
+    reset_unified,
+    unified_read_level,
+)
 from memfw.searchable import ChangeEventMarker
 from memfw.searchable import is_change_event as _searchable_is_change_event
 
@@ -1260,6 +1270,8 @@ def _legacy__skip_reason(
     )
     reason = verdict.reason
     if isinstance(reason, str) or reason is None:
+        if reason is None and _unified_should_skip(document, policy, off_host=off_host):
+            return "privacy"
         return reason
     return None
 
@@ -1296,6 +1308,8 @@ def _legacy_skip_reason(
         return "privacy"
     if not policy.include_change_events and is_change_event(document, policy):
         return "change_event"
+    if _unified_should_skip(document, policy, off_host=off_host):
+        return "privacy"
     return None
 
 
@@ -1391,6 +1405,124 @@ def _record_qmd_projection(registration: tuple[Path, dict[str, Any]] | None) -> 
 
     database, arguments = registration
     record_projection(database, **arguments)
+
+
+_EXPORT_ROOT: contextvars.ContextVar[Path | None] = contextvars.ContextVar(
+    "memfw_projection_export_root", default=None
+)
+_EXPORT_LEGACY: contextvars.ContextVar[str] = contextvars.ContextVar(
+    "memfw_projection_export_legacy", default=LEGACY_PRIVACY_FALLBACK
+)
+_PROJ_LEVEL = {
+    "public": "none",
+    "shared": "shared",
+    "local-private": "local-private",
+    "unknown": "unknown",
+}
+
+
+class _ExportPrivacy:
+    """Bind the vault privacy switch for one ``export_projection`` call."""
+
+    def __init__(self, root: Path) -> None:
+        self.root = root
+        self._tokens: tuple[Any, Any, Any] | None = None
+
+    def __enter__(self) -> None:
+        enabled = True
+        legacy = LEGACY_PRIVACY_FALLBACK
+        try:
+            parsed = yaml.safe_load((self.root / "vault.yaml").read_text(encoding="utf-8"))
+        except (OSError, UnicodeError, yaml.YAMLError):
+            parsed = None
+        if isinstance(parsed, dict):
+            enabled = config_flag(parsed, "privacy", "missing_default_unified", default=True)
+            legacy = legacy_default_from_config(parsed)
+        self._tokens = (
+            _EXPORT_ROOT.set(self.root),
+            _EXPORT_LEGACY.set(legacy),
+            bind_unified(enabled),
+        )
+
+    def __exit__(self, *exc: object) -> None:
+        if self._tokens is None:
+            return
+        root_token, legacy_token, unified_token = self._tokens
+        reset_unified(unified_token)
+        _EXPORT_LEGACY.reset(legacy_token)
+        _EXPORT_ROOT.reset(root_token)
+
+
+def _raw_privacy(root: Path, memory_id: str) -> tuple[Any, bool] | None:
+    """``(value, present)`` from the live file, before the model stringifies it."""
+
+    if not memory_id or "/" in memory_id or "\\" in memory_id or ".." in memory_id:
+        return None
+    path = root / "memories" / f"{memory_id}.md"
+    try:
+        text = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeError, ValueError):
+        return None
+    normalized = text.replace("\r\n", "\n")
+    if not normalized.startswith("---\n"):
+        return None
+    lines = normalized.split("\n")
+    end: int | None = None
+    for index in range(1, min(len(lines), 220)):
+        if lines[index].strip() == "---":
+            end = index
+            break
+    if end is None:
+        return None
+    try:
+        parsed = yaml.safe_load("\n".join(lines[1:end]))
+    except yaml.YAMLError:
+        return None
+    if not isinstance(parsed, dict):
+        return None
+    return parsed.get("privacy"), "privacy" in parsed
+
+
+def _unified_should_skip(
+    document: MemoryDocument,
+    policy: ProjectionPolicy,
+    *,
+    off_host: bool,
+) -> bool:
+    """True when the unified level must not leave this machine.
+
+    Default export (no ``skip_privacy``, not off-host) is unchanged. The check
+    runs only for ``--skip-privacy`` and off-host export, and only for a
+    document the legacy filter would still have written.
+    """
+
+    if not current_unified():
+        return False
+    if not off_host and not policy.skip_privacy:
+        return False
+    root = _EXPORT_ROOT.get()
+    if root is None:
+        return False
+    raw = _raw_privacy(root, document.id)
+    if raw is None:
+        privacy: Any = document.privacy
+        present = privacy is not None
+    else:
+        privacy, present = raw
+    level = unified_read_level(
+        privacy,
+        document.tags,
+        present=present,
+        legacy=_EXPORT_LEGACY.get(),
+        sensitivity=document.top_level_sensitivity,
+        unified=True,
+    )
+    projected = _PROJ_LEVEL.get(level, "unknown")
+    # Off-host still carries public and shared. It drops local-private and
+    # unknown, including a malformed value the legacy class called public.
+    if off_host and projected in {"local-private", "unknown"}:
+        return True
+    return projected in policy.skip_privacy
 
 
 def export_projection(
@@ -1498,64 +1630,67 @@ def export_projection(
     rendered: dict[str, bytes] = {}
     documents: list[dict[str, Any]] = []
 
-    for entry in entries:
-        if entry.document is None:
-            skipped["invalid"] += 1
-            failures.append({"id": entry.memory_id, "reason": "invalid", "detail": entry.error})
-            continue
-        document = entry.document
-        join = join_meta(document.id, document.tags, meta)
-        record = joined_record(document, join, policy)
-        if join.status != "ok":
-            join_counts[join.status] += 1
-            failures.append(
+    with _ExportPrivacy(root):
+        for entry in entries:
+            if entry.document is None:
+                skipped["invalid"] += 1
+                failures.append({"id": entry.memory_id, "reason": "invalid", "detail": entry.error})
+                continue
+            document = entry.document
+            join = join_meta(document.id, document.tags, meta)
+            record = joined_record(document, join, policy)
+            if join.status != "ok":
+                join_counts[join.status] += 1
+                failures.append(
+                    {
+                        "id": document.id,
+                        "fleet_path": join.fleet_path,
+                        "reason": join.status,
+                        "detail": join.reason,
+                    }
+                )
+            else:
+                klass = str(record["privacy_class"])
+                privacy_counts[klass] = privacy_counts.get(klass, 0) + 1
+                privacy_mismatch += int(bool(record["privacy_source_mismatch"]))
+            reason = _skip_reason(
+                document, record, policy, tombstones=tombstones, off_host=off_host
+            )
+            if reason is not None:
+                skipped[reason] = skipped.get(reason, 0) + 1
+                continue
+            assert join.fleet_path is not None
+            text = render_projection(document, join.fleet_path, policy).encode("utf-8")
+            rendered[document.id] = text
+            meta_block = {
+                key: record[key]
+                for key in (
+                    "status",
+                    "layer",
+                    "tier",
+                    "valid_to",
+                    "valid_until",
+                    "superseded_by",
+                    "tenant",
+                    "privacy_raw",
+                    "privacy_class",
+                    "scope",
+                    "type",
+                    "lifecycle",
+                    "epistemic",
+                    "causal",
+                )
+            }
+            meta_block["privacy"] = meta_block.pop("privacy_raw")
+            documents.append(
                 {
                     "id": document.id,
+                    "path": record["path"],
                     "fleet_path": join.fleet_path,
-                    "reason": join.status,
-                    "detail": join.reason,
+                    "content_sha256": hashlib.sha256(text).hexdigest(),
+                    "meta": meta_block,
                 }
             )
-        else:
-            klass = str(record["privacy_class"])
-            privacy_counts[klass] = privacy_counts.get(klass, 0) + 1
-            privacy_mismatch += int(bool(record["privacy_source_mismatch"]))
-        reason = _skip_reason(document, record, policy, tombstones=tombstones, off_host=off_host)
-        if reason is not None:
-            skipped[reason] = skipped.get(reason, 0) + 1
-            continue
-        assert join.fleet_path is not None
-        text = render_projection(document, join.fleet_path, policy).encode("utf-8")
-        rendered[document.id] = text
-        meta_block = {
-            key: record[key]
-            for key in (
-                "status",
-                "layer",
-                "tier",
-                "valid_to",
-                "valid_until",
-                "superseded_by",
-                "tenant",
-                "privacy_raw",
-                "privacy_class",
-                "scope",
-                "type",
-                "lifecycle",
-                "epistemic",
-                "causal",
-            )
-        }
-        meta_block["privacy"] = meta_block.pop("privacy_raw")
-        documents.append(
-            {
-                "id": document.id,
-                "path": record["path"],
-                "fleet_path": join.fleet_path,
-                "content_sha256": hashlib.sha256(text).hexdigest(),
-                "meta": meta_block,
-            }
-        )
 
     documents.sort(key=lambda item: str(item["id"]))
     projection_sha = _sha256(
