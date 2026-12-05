@@ -144,21 +144,7 @@ class Repository(
 
     @_serialized
     def init(self, /) -> None:
-        self.root.mkdir(parents=True, exist_ok=True)
-        self.memories_dir.mkdir(exist_ok=True)
-        self.history_dir.mkdir(exist_ok=True)
-        self.archives_dir.mkdir(exist_ok=True)
-        self.proposals_dir.mkdir(exist_ok=True)
-        self.log_segments_dir.mkdir(parents=True, exist_ok=True)
-        if not self.events_path.exists():
-            self.events_path.write_bytes(b"")
-        if not self.event_state_path.exists() and not self.events_path.stat().st_size:
-            # One durable sidecar owns both cursor and committed head. Legacy files
-            # are imported by _validated_event_cursor when opening an old vault.
-            legacy_head = self.root / "events.head"
-            if legacy_head.exists() and legacy_head.read_text(encoding="ascii").strip() != "0" * 64:
-                raise IntegrityError("Legacy event head does not match the empty log")
-            self._seed_event_cursor(0, "0" * 64)
+        self._init_data_layout()
         if not self.config_path.exists():
             self.config_path.write_text(
                 "schema_version: 1\n"
@@ -180,6 +166,43 @@ class Repository(
                 "auto_enforce_on_write: false\n",
                 encoding="utf-8",
             )
+
+    def ensure_legacy_search_layout(self) -> None:
+        """Prepare access recording for a Markdown-only vault with no journal history."""
+        if self.events_path.exists() or not self.memories_dir.is_dir():
+            return
+        with self._locked():
+            if self.events_path.exists():
+                return
+            # Includes pending writes and committed-event integrity checks. An
+            # absent journal must never be recreated over a surviving anchor.
+            self.events()
+            anchors = (
+                self.event_state_path, self.root / "events.head", self.root / "events.cursor.json",
+                self.log_catalog_path,
+            )
+            if any(path.exists() or path.is_symlink() for path in anchors) or (
+                self.log_segments_dir.is_dir() and any(self.log_segments_dir.iterdir())
+            ):
+                raise IntegrityError("Event log is missing; run `memfw init` or restore it")
+            self._init_data_layout()
+
+    def _init_data_layout(self) -> None:
+        self.root.mkdir(parents=True, exist_ok=True)
+        self.memories_dir.mkdir(exist_ok=True)
+        self.history_dir.mkdir(exist_ok=True)
+        self.archives_dir.mkdir(exist_ok=True)
+        self.proposals_dir.mkdir(exist_ok=True)
+        self.log_segments_dir.mkdir(parents=True, exist_ok=True)
+        if not self.events_path.exists():
+            self.events_path.touch(exist_ok=False)
+        if not self.event_state_path.exists() and not self.events_path.stat().st_size:
+            # One durable sidecar owns both cursor and committed head. Legacy files
+            # are imported by _validated_event_cursor when opening an old vault.
+            legacy_head = self.root / "events.head"
+            if legacy_head.exists() and legacy_head.read_text(encoding="ascii").strip() != "0" * 64:
+                raise IntegrityError("Legacy event head does not match the empty log")
+            self._seed_event_cursor(0, "0" * 64)
 
     def _permission_policy(self) -> PermissionPolicy:
         config = self.read_config()

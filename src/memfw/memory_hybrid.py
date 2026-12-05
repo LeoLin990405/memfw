@@ -710,6 +710,8 @@ class MemoryHybridRetriever:
             raise ValueError("query required")
         if self._vault_yaml is None:
             self.repository.init()
+        elif self.record_access:
+            self.repository.ensure_legacy_search_layout()
         if mode not in {"fts", "hybrid", "vector"}:
             raise ValueError("mode must be fts, hybrid or vector")
         started = time.perf_counter()
