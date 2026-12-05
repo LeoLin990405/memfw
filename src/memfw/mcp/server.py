@@ -243,14 +243,8 @@ class Gateway(
     ) -> Callable[[dict[str, Any]], Any] | None:
         if self._fleet_startup_config_error and name in {"notes_search", "notes_explore"}:
             return _unreadable_fleet_config
-        if self.fleet_compat_enabled():
-            if name == "recall":
-                return partial(self._engine()._compat_recall, started_mono=started_mono)
-            # Fleet handlers perform their own admission and argument checks. Looking
-            # up optional native tools here would read a separate configuration first.
-            handler = self.compat_handlers().get(name)
-            if handler is not None:
-                return handler
+        if name == "recall" and self.fleet_compat_enabled():
+            return partial(self._engine()._compat_recall, started_mono=started_mono)
         # Preserve an application's custom handler table. The built-in table can
         # resolve fixed tools without inspecting the optional registration switches.
         if getattr(self.handlers, "__func__", None) is Gateway.handlers:
