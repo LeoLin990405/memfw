@@ -434,6 +434,7 @@ class FakeEndpoint:
         self.requests: list[bytes] = []
         self.finish_reason = "stop"
         self.reply_content = json.dumps({"summary": DEFAULT_SUMMARY, "tags": DEFAULT_TAGS})
+        self.usage: Any = DEFAULT_USAGE
         self._server = _EndpointServer(("127.0.0.1", 0), _EndpointHandler, self)
         self.url = f"http://127.0.0.1:{self._server.server_address[1]}"
 
@@ -447,6 +448,14 @@ class FakeEndpoint:
         self._server.shutdown()
         self._server.server_close()
         self._thread.join(timeout=5)
+
+
+#: Sentinel: when ``FakeEndpoint.usage`` is set to this, the reply omits the
+#: ``usage`` field entirely.
+OMIT_USAGE = object()
+
+#: The normal usage block the fake endpoint answers with.
+DEFAULT_USAGE = {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}
 
 
 class _EndpointServer(ThreadingHTTPServer):
@@ -481,8 +490,9 @@ class _EndpointHandler(BaseHTTPRequestHandler):
                     "finish_reason": endpoint.finish_reason,
                 }
             ],
-            "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15},
         }
+        if endpoint.usage is not OMIT_USAGE:
+            payload["usage"] = endpoint.usage
         encoded = json.dumps(payload).encode("utf-8")
         self.send_response(200)
         self.send_header("content-type", "application/json")
