@@ -19,29 +19,38 @@ projections out of the vault; see the 0.4.0
 
 ### Fixed
 
-- A missing, null, empty, whitespace-only, or non-string privacy field is read
-  as the vault's legacy default (`local-private` unless configured otherwise)
-  on CLI search, CLI recall, MCP search, and Fleet search, explore, and recall.
-  A Fleet hit whose file disappeared after indexing is withheld from a remote
-  clearance when its last history or index frontmatter is not admitted
-  (missing copies count as `local-private`). An admitted public or shared
-  copy still returns, including a transient `source_error`. Set
+- An absent privacy key or YAML null is read as the vault's legacy default
+  (`local-private` unless configured otherwise) on CLI search, CLI recall,
+  MCP search, and Fleet search, explore, and recall. An empty string, a
+  whitespace-only value, or a non-string (number, list, bool, mapping) is
+  `local-private` even when that default is `public`. A Fleet hit whose file
+  disappeared after indexing is withheld from a remote clearance when its
+  last history or index frontmatter is not admitted (missing copies count as
+  `local-private`). An admitted public or shared copy still returns, labeled
+  no wider than that level, including a transient `source_error`. Fleet
+  recall workers see the same switch as the request. Set
   `privacy.missing_default_unified: false` to restore the previous reading.
 - Dream lessons, skill drafts, and experience drafts take the strictest privacy
   of their sources. With no traceable source they are `local-private`. `memfw
   handoff --format json` reports that level and, under `MEMFW_MCP_CLEARANCE`,
   omits memories the clearance cannot read, including a body `build_pack` has
-  already cut to the turn or goal limit. The same switch turns this off.
+  already cut to the turn or goal limit. A withheld body shorter than eight
+  characters cannot be scrubbed, so the pack is `local-private`. The same
+  switch turns this off.
 - Deleting a memory records a normalized content hash. `memfw add --apply` and
-  `memfw candidate-apply --apply` refuse that text. Remember, dream, OKF import,
-  and the conversation worker still stage a candidate, marked `tombstoned`.
+  `memfw candidate-apply --apply` refuse that text. Remember, dream, and OKF
+  import still stage a candidate, marked `tombstoned` when the body matches.
+  The conversation worker marks only a claim that already passed verify-first.
   `candidate-apply --override-tombstone` admits it and writes a
   `tombstone_override` event. The hash survives log compaction. Set
-  `write.tombstone_check: false` to skip the check. `memfw okf export` and
-  `memfw project obsidian` treat an empty or whitespace-only privacy string as
-  `local-private` under the same switch. The strings `none` and `null` stay
-  catalogue spellings of public. `memfw privacy audit` prints how many memories a
-  remote clearance would lose under the new reading.
+  `write.tombstone_check: false` to skip the check: a `tombstoned: true`
+  candidate is applied, and old sidecars are not read. `memfw okf export`,
+  `memfw project obsidian`, and `memfw projection export` (`--skip-privacy
+  local-private`, or an off-host export) treat an empty, whitespace-only, or
+  non-string privacy value as `local-private` under the privacy switch. The
+  strings `none` and `null` stay catalogue spellings of public. `memfw privacy
+  audit` prints how many memories a remote clearance would lose under the new
+  reading. Malformed values are included in that count.
 
 ### Upgrade notes
 
@@ -56,7 +65,13 @@ projections out of the vault; see the 0.4.0
   field. Open questions keep their existing stricter-of-the-two rule. A deleted
   memory's normalized text cannot be added again until
   `memfw candidate-apply --override-tombstone`, which records the override and
-  not the body.
+  not the body. A delete performed while `write.tombstone_check` is false is
+  not recorded, and turning the switch back on does not block that text.
+  `memfw update --body`, `memfw supersede`, restoring a file by hand, and a
+  candidate that already contains a deleted body are not covered. CLI `memfw
+  memory-related` still ignores clearance (known gap G6). The strings `none`
+  and `null` remain explicit public spellings. The read-only HTTP service is
+  unchanged.
 
 ## [0.8.1] — 2026-12-03
 
