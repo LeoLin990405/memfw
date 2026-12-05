@@ -201,14 +201,21 @@ def write_memory(root: Path, mid: str, body: str, **frontmatter: Any) -> Path:
     """Write one memory file with the documented frontmatter shape.
 
     ``fleet_path:memories/<id>.md`` is always in the tags; every other field
-    is overridable.  A key passed as :data:`ABSENT` is left out of the file.
+    is overridable.  A ``tags`` argument is merged *after* that default tag
+    (never replaces it).  A key passed as :data:`ABSENT` is left out of the
+    file.
     """
+    extra_tags = frontmatter.pop("tags", None)
     doc: dict[str, Any] = {
         **BASE_FM,
         "id": mid,
         "title": mid,
         "tags": [f"fleet_path:memories/{mid}.md"],
     }
+    if extra_tags is not None and extra_tags is not ABSENT:
+        doc["tags"] = doc["tags"] + (
+            list(extra_tags) if isinstance(extra_tags, list) else [extra_tags]
+        )
     doc.update({k: v for k, v in frontmatter.items() if v is not ABSENT})
     path = root / "memories" / f"{mid}.md"
     path.write_text(
@@ -555,8 +562,14 @@ def claude_line(
     ttype: str,
     message: dict[str, Any],
     at: str = "10:00:00",
+    date: str | None = None,
 ) -> dict[str, Any]:
-    """One Claude-Code-style JSONL entry (the documented shape)."""
+    """One Claude-Code-style JSONL entry (the documented shape).
+
+    ``date`` overrides the transcript day (default ``2026-01-0<day>``); a
+    call-site that needs its own date (e.g. relative to the machine clock)
+    passes it explicitly.
+    """
     return {
         "sessionId": session,
         "cwd": "/tmp/repo",
@@ -568,7 +581,7 @@ def claude_line(
         "type": ttype,
         "message": message,
         "uuid": uuid,
-        "timestamp": f"2026-01-0{day}T{at}Z",
+        "timestamp": f"{date or f'2026-01-0{day}'}T{at}Z",
     }
 
 
@@ -664,8 +677,15 @@ def write_procedure_session(
     )
 
 
-def write_talk_session(src: Path, session: str, day: int, turns: list[tuple[str, str]]) -> None:
-    """One synthetic user/assistant conversation session."""
+def write_talk_session(
+    src: Path, session: str, day: int, turns: list[tuple[str, str]], *, date: str | None = None
+) -> None:
+    """One synthetic user/assistant conversation session.
+
+    ``date`` overrides the transcript day (default 2026-01-05); workers that
+    run on the wall clock (no ``--now``) pass a date in the recent past so
+    the session is never in the future relative to the machine clock.
+    """
     entries: list[dict[str, Any]] = []
     parent: str | None = None
     for idx, (role, text) in enumerate(turns, start=1):
@@ -678,6 +698,7 @@ def write_talk_session(src: Path, session: str, day: int, turns: list[tuple[str,
                 role,
                 {"role": role, "content": text},
                 at=f"10:{idx:02d}:00",
+                date=date,
             )
         )
         parent = f"{session}-u{idx}"
@@ -734,6 +755,24 @@ def sha256_bytes(data: bytes) -> str:
 # ---------------------------------------------------------------------------
 # Small assertions used by several channels
 # ---------------------------------------------------------------------------
+
+
+class GapAssertionError(AssertionError):
+    """The known-gap assertion of an xfail test failed.
+
+    Known-gap tests are marked ``xfail(strict=True, raises=GapAssertionError)``:
+    *only* the gap assertion (raised via :func:`assert_gap`) is reported as
+    XFAIL.  A fixture guard, positive control or subprocess crash (plain
+    ``AssertionError`` or any other exception) then surfaces as a real
+    failure instead of masquerading as the known gap, so the matrix reporter
+    cannot misreport a broken fixture as "gap not yet closed".
+    """
+
+
+def assert_gap(condition: bool, message: str) -> None:
+    """Raise :class:`GapAssertionError` when ``condition`` is false."""
+    if not condition:
+        raise GapAssertionError(message)
 
 
 def assert_marker_absent_everywhere(

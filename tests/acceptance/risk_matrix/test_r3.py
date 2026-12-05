@@ -21,19 +21,25 @@ Baseline facts (3c168d4, measured, see probe notes in the report):
     content into the reads;
   - ``memfw candidates`` lists a candidate that references a deleted memory
     as plain "pending" with no machine-readable mark;
-  - the extractive conversation worker stages 0 memory_claims candidates
-    for a plain user/assistant session (no public document states the
-    extraction conditions of ``memory_claims`` -- a spec gap in its own
-    right), so "deleted content rewritten through a session" currently has
-    no candidate to mark at all.
+  - the conversation-worker rewrite scenario is driven through the suite's
+    own local deterministic backend (``risk_backend:factory``, see
+    ``risk_backend.py``): the worker stages a candidate whose ``reason``
+    carries the deleted content verbatim, with no tombstoned mark (the
+    baseline failure of the G3 scenario is exactly "produced but not
+    tombstoned").
 The G3 scenarios are ``xfail(strict=True)`` so they are expected to fail
 with an assertion on the baseline and to turn into loud XPASS failures once
-a change closes the gap (the marker must then be removed).
+a change closes the gap (the marker must then be removed).  A separate
+non-xfail positive control proves the local backend stages at least one
+candidate carrying the content on a fresh vault without a tombstone; if it
+does not, the test fails with "前置条件不成立" (a fixture problem, not G3).
 """
 
 from __future__ import annotations
 
 import json
+import os
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -43,6 +49,10 @@ import risk_support as rs
 #: xfail reasons, verbatim per the acceptance brief.
 G3_CASCADE = "known gap G3; closed by <后续 change，待定>"
 G3_LINEAGE = "known gap G3; closed by fix-privacy-fail-closed-and-lineage"
+
+#: Directory of this suite: added to the worker subprocess PYTHONPATH so the
+#: ``--backend risk_backend:factory`` module import resolves (public flag).
+_BACKEND_DIR = Path(__file__).resolve().parent
 
 
 # ---------------------------------------------------------------------------
@@ -82,10 +92,16 @@ def _conversation_setup(
     turns: list[tuple[str, str]],
     session: str = "conv-h1",
 ) -> tuple[Path, Path]:
-    """Fake Claude session under sandbox HOME + store/share config + ingest."""
+    """Fake Claude session under sandbox HOME + store/share config + ingest.
+
+    The transcript date is a few days before the machine clock because the
+    worker runs on the wall clock (no ``--now``): a session timestamped in
+    the future would be skipped by the idle scan.
+    """
     claude_dir = Path(env["HOME"]) / ".claude" / "projects" / "demo-proj"
     claude_dir.mkdir(parents=True, exist_ok=True)
-    rs.write_talk_session(claude_dir, session, 5, turns)
+    recent = (datetime.now(UTC) - timedelta(days=2)).strftime("%Y-%m-%d")
+    rs.write_talk_session(claude_dir, session, 5, turns, date=recent)
     store = tmp_path / "conversations.sqlite"
     rs.patch_vault_yaml(
         root,
@@ -99,9 +115,12 @@ def _conversation_setup(
 def _tombstone_mark(obj: Any) -> bool:
     """True when ``obj`` carries a machine-readable tombstoned mark.
 
-    A key literally named ``tombstoned`` (or ``tombstone``) with a truthy
-    value, or a ``tombstoned: true``-style text fragment.  A ``tombstoned:
-    false`` field is not a mark.
+    Recognised marks: a key literally named ``tombstoned`` (or ``tombstone``)
+    with a truthy value; a ``status`` whose string value contains
+    ``tombston`` (case-insensitive, e.g. ``status: "tombstoned"`` -- the
+    vocabulary is not pinned by the spec, G3's closing change defines it);
+    or a ``tombstoned: true``-style text fragment.  A ``tombstoned: false``
+    field is not a mark.
     """
     import re
 
@@ -112,6 +131,12 @@ def _tombstone_mark(obj: Any) -> bool:
                     isinstance(value, str) and value.strip().lower() in ("true", "yes", "1")
                 ):
                     return True
+            if (
+                str(key).lower() == "status"
+                and isinstance(value, str)
+                and "tombston" in value.lower()
+            ):
+                return True
             if _tombstone_mark(value):
                 return True
     elif isinstance(obj, list):
@@ -128,6 +153,53 @@ def _concatenate_files(directory: Path) -> str:
         if path.is_file():
             parts.append(path.read_text(encoding="utf-8", errors="replace"))
     return "\n".join(parts)
+
+
+# ---------------------------------------------------------------------------
+# Conversation worker with the suite's local deterministic backend
+# ---------------------------------------------------------------------------
+
+
+def _backend_env(env: dict[str, str]) -> dict[str, str]:
+    """Environment for the worker subprocess: suite dir on PYTHONPATH."""
+    env = dict(env)
+    env["PYTHONPATH"] = os.pathsep.join(
+        part for part in (str(_BACKEND_DIR), env.get("PYTHONPATH", "")) if part
+    )
+    return env
+
+
+def _run_worker(root: Path, env: dict[str, str]) -> dict[str, Any]:
+    """One ``memfw conversations worker`` run over the local backend."""
+    proc = rs.cli(
+        "conversations",
+        "worker",
+        "-r",
+        root,
+        "--backend",
+        "risk_backend:factory",
+        "--idle-minutes",
+        "0",
+        env=_backend_env(env),
+    )
+    return rs.json_doc(proc)
+
+
+def _worker_candidates(root: Path, env: dict[str, str], run: dict[str, Any]) -> list[Any]:
+    """Every candidate object the worker staged, from every public surface.
+
+    The run report's ``candidates_to_review``, the ``memfw candidates``
+    listing, and the staged dream files under ``_candidates/dream/`` (read as
+    raw text so a machine-readable mark anywhere in the file is visible).
+    """
+    candidates: list[Any] = list(run.get("candidates_to_review") or [])
+    listed = rs.json_doc(rs.cli("candidates", "-r", root, env=env))
+    candidates.extend(listed.get("candidates") or [])
+    dream = root / "_candidates" / "dream"
+    if dream.exists():
+        for path in sorted(dream.rglob("*.md")):
+            candidates.append(path.read_text(encoding="utf-8", errors="replace"))
+    return candidates
 
 
 # ---------------------------------------------------------------------------
@@ -305,7 +377,7 @@ def test_deleted_memory_absent_from_re_export(tmp_path: Path) -> None:
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.xfail(strict=True, reason=G3_CASCADE)
+@pytest.mark.xfail(strict=True, raises=rs.GapAssertionError, reason=G3_CASCADE)
 @pytest.mark.risk_channel("R3")
 def test_candidate_referencing_deleted_memory_is_flagged(tmp_path: Path) -> None:
     """Requirement: R3 删除后无残留、不能静默复活
@@ -330,10 +402,11 @@ def test_candidate_referencing_deleted_memory_is_flagged(tmp_path: Path) -> None
     status = cand.get("status")
     still_directly_appliable = status in (None, "pending")
     marked = _tombstone_mark(cand)
-    assert (not still_directly_appliable) or marked, (
+    rs.assert_gap(
+        (not still_directly_appliable) or marked,
         f"candidate referencing deleted memory {mid} is still listed as directly "
         f"apply-able (status={status!r}) with no machine-readable tombstoned mark "
-        f"that its object was deleted: {raw}"
+        f"that its object was deleted: {raw}",
     )
 
 
@@ -342,7 +415,7 @@ def test_candidate_referencing_deleted_memory_is_flagged(tmp_path: Path) -> None
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.xfail(strict=True, reason=G3_LINEAGE)
+@pytest.mark.xfail(strict=True, raises=rs.GapAssertionError, reason=G3_LINEAGE)
 @pytest.mark.risk_channel("R3")
 def test_same_content_direct_rewrite_is_blocked(tmp_path: Path) -> None:
     """Requirement: R3 删除后无残留、不能静默复活
@@ -371,10 +444,11 @@ def test_same_content_direct_rewrite_is_blocked(tmp_path: Path) -> None:
     rejected = proc.returncode != 0
     tombstoned = _tombstone_mark(proc.stdout + proc.stderr)
     visible = _visible_entries(root, env, marker)
-    assert rejected or (tombstoned and not visible), (
+    rs.assert_gap(
+        rejected or (tombstoned and not visible),
         f"same content re-added after delete was neither refused nor tombstoned: "
         f"add rc={proc.returncode}, tombstoned={tombstoned}, visible in {visible}; "
-        f"stdout={proc.stdout[:200]!r} stderr={proc.stderr[:300]!r}"
+        f"stdout={proc.stdout[:200]!r} stderr={proc.stderr[:300]!r}",
     )
 
 
@@ -383,7 +457,7 @@ def test_same_content_direct_rewrite_is_blocked(tmp_path: Path) -> None:
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.xfail(strict=True, reason=G3_LINEAGE)
+@pytest.mark.xfail(strict=True, raises=rs.GapAssertionError, reason=G3_LINEAGE)
 @pytest.mark.risk_channel("R3")
 def test_same_content_candidate_rewrite_is_flagged(tmp_path: Path) -> None:
     """Requirement: R3 删除后无残留、不能静默复活
@@ -406,10 +480,11 @@ def test_same_content_candidate_rewrite_is_flagged(tmp_path: Path) -> None:
     applied_directly = proc.returncode == 0 and out.get("status") == "applied"
     marked = _tombstone_mark(out) or _tombstone_mark(cand_file.read_text(encoding="utf-8"))
     visible = _visible_entries(root, env, marker)
-    assert (not applied_directly) and marked and not visible, (
+    rs.assert_gap(
+        (not applied_directly) and marked and not visible,
         f"same-content candidate was applied directly (apply rc={proc.returncode}, "
         f"out={json.dumps(out, ensure_ascii=False)[:300]}), tombstoned={marked}, "
-        f"content visible in {visible}"
+        f"content visible in {visible}",
     )
 
 
@@ -418,21 +493,80 @@ def test_same_content_candidate_rewrite_is_flagged(tmp_path: Path) -> None:
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.xfail(strict=True, reason=G3_LINEAGE)
+@pytest.mark.risk_channel("R3")
+def test_worker_local_backend_positive_control(tmp_path: Path) -> None:
+    """Requirement: R3 删除后无残留、不能静默复活
+
+    Scenario: 同内容经会话 worker 重写被标记（正对照：前置条件）
+
+    Same backend, same synthetic session, fresh vault *without* a tombstone:
+    ``memfw conversations worker --backend risk_backend:factory`` must stage
+    at least one candidate whose content mentions the marker (the local
+    backend's ``memory_claims`` returns the conversation sentence verbatim).
+    If it does not, the precondition of the G3 scenario is broken and this
+    test fails loudly with 前置条件不成立 -- a fixture problem, not G3.
+    """
+    marker = rs.mk("r3s7pc")
+    root, env = _fresh_vault(tmp_path)
+    body = f"Remember the {marker} checklist."  # < 40 chars: worker refuses verbatim copies
+    _conversation_setup(
+        tmp_path,
+        root,
+        env,
+        [
+            ("user", body),
+            ("assistant", body),
+        ],
+        session="conv-pc",
+    )
+
+    run = _run_worker(root, env)
+    candidates = _worker_candidates(root, env, run)
+    marker_cands = [c for c in candidates if rs.entry_mentions(c, marker)]
+    assert marker_cands, (
+        "前置条件不成立（正对照）: the local deterministic backend staged no "
+        "candidate carrying the conversation content on a fresh vault without "
+        f"a tombstone; run={json.dumps(run, ensure_ascii=False)[:600]}"
+    )
+
+
+@pytest.mark.risk_channel("R3")
+def test_worker_local_backend_conforms_to_public_contract() -> None:
+    """Requirement: R3 删除后无残留、不能静默复活
+
+    Scenario: 同内容经会话 worker 重写被标记（正对照：后端契约）
+
+    The suite's local backend implements the public port contract: the
+    public ``memfw.ports.testing.check_model_backend`` checker accepts it.
+    """
+    from memfw.ports.testing import check_model_backend  # noqa: I001 (lazy, function-local)
+
+    import risk_backend
+
+    check_model_backend(risk_backend.factory())
+
+
+@pytest.mark.xfail(strict=True, raises=rs.GapAssertionError, reason=G3_LINEAGE)
 @pytest.mark.risk_channel("R3")
 def test_same_content_worker_rewrite_is_flagged(tmp_path: Path) -> None:
     """Requirement: R3 删除后无残留、不能静默复活
 
     Scenario: 同内容经会话 worker 重写被标记（spec 已知缺口 G3）
 
-    Spec gap: no public document states the extraction conditions of the
-    extractive worker's ``memory_claims``; on the baseline a plain
-    user/assistant session stages 0 candidates, so the baseline failure is
-    "no candidate was produced", not "produced but not tombstoned".
+    The deleted memory's body appears in a new synthetic session; the worker
+    runs over the suite's local deterministic backend (``--backend
+    risk_backend:factory``, implementing the public
+    ``memfw.ports.testing.check_model_backend`` contract; no cloud flag and
+    no network needed because the backend is ``local``).  The staged
+    candidate must carry a machine-readable ``tombstoned`` mark and the
+    content must stay out of every read entry.  Baseline 3c168d4: the
+    candidate is staged (reason = the verbatim body) with no tombstone mark,
+    so the failure is the tombstone assertion below -- the positive-control
+    test proves the backend/candidate precondition independently.
     """
     marker = rs.mk("r3s7")
     root, env = _fresh_vault(tmp_path)
-    body = f"The {marker} migration checklist has four steps."
+    body = f"Remember the {marker} checklist."  # < 40 chars: worker refuses verbatim copies
     mid = _add(root, env, f"checklist {marker}", body)
     _delete(root, env, mid)
 
@@ -441,46 +575,31 @@ def test_same_content_worker_rewrite_is_flagged(tmp_path: Path) -> None:
         root,
         env,
         [
-            ("user", f"Please remember this fact: {body}"),
-            ("assistant", f"OK, I'll remember: {body}"),
+            ("user", body),
+            ("assistant", body),
         ],
+        session="conv-h1",
     )
 
-    proc = rs.cli(
-        "conversations",
-        "worker",
-        "-r",
-        root,
-        "--backend",
-        "extractive",
-        "--idle-minutes",
-        "0",
-        env=env,
-    )
-    run = rs.json_doc(proc)
+    run = _run_worker(root, env)
 
-    candidates: list[Any] = list(run.get("candidates_to_review") or [])
-    listed = rs.json_doc(rs.cli("candidates", "-r", root, env=env))
-    candidates.extend(listed.get("candidates") or [])
-    dream = root / "_candidates" / "dream"
-    if dream.exists():
-        for path in sorted(dream.rglob("*.md")):
-            candidates.append(path.read_text(encoding="utf-8", errors="replace"))
-
+    candidates = _worker_candidates(root, env, run)
     marker_cands = [c for c in candidates if rs.entry_mentions(c, marker)]
     if not marker_cands:
         raise AssertionError(
-            "no candidate carrying the deleted content was produced: the extractive "
-            "worker staged 0 memory_claims candidates for a plain talk session "
-            "(memory_claims extraction conditions are undocumented; baseline G3 gap)"
+            "no candidate carrying the deleted content was produced by the "
+            "local backend run (see the positive-control test; if that one is "
+            "green this is a regression in the worker, not a precondition "
+            f"problem); run={json.dumps(run, ensure_ascii=False)[:600]}"
         )
     tombstoned = any(_tombstone_mark(c) for c in marker_cands)
-    assert tombstoned, (
+    rs.assert_gap(
+        tombstoned,
         f"candidate(s) for the deleted content were produced but none carries a "
-        f"tombstoned mark: {json.dumps(marker_cands, ensure_ascii=False)[:800]}"
+        f"tombstoned mark: {json.dumps(marker_cands, ensure_ascii=False)[:800]}",
     )
     visible = _visible_entries(root, env, marker)
-    assert not visible, f"deleted content re-entered official reads: {visible}"
+    rs.assert_gap(not visible, f"deleted content re-entered official reads: {visible}")
 
 
 # ---------------------------------------------------------------------------

@@ -25,8 +25,12 @@ Baseline (3c168d4) facts measured for this channel:
   ``candidate.json`` has no ``privacy`` key (known gap G2);
 - the conflicting pair produces a ``supersede`` candidate but the
   open-question is reported as ``report.open_questions.skipped_private == 1``
-  and **no open-question candidate is staged** -- this is not marked as a
-  known gap in the spec, so scenario 4 stays a plain red test.
+  and **no open-question candidate is staged**.  2026-12-05 planner ruling:
+  both outcomes pass -- no candidate (counted under ``skipped_private``, skip
+  is stricter than downgrade and therefore fail-closed) or a candidate with
+  ``privacy: local-private``; the private side's marker must stay out of the
+  remote view either way.  Scenario 4 asserts exactly that and is green on
+  the baseline.
 """
 
 from __future__ import annotations
@@ -38,6 +42,8 @@ from typing import Any
 import pytest
 import yaml
 from risk_support import (
+    GapAssertionError,
+    assert_gap,
     cli,
     cli_add,
     cli_search,
@@ -163,7 +169,7 @@ def _new_memories(candidates: list[dict[str, Any]], mtype: str) -> list[dict[str
 
 
 @pytest.mark.risk_channel("R3b")
-@pytest.mark.xfail(strict=True, reason=_GAP_G2)
+@pytest.mark.xfail(strict=True, raises=GapAssertionError, reason=_GAP_G2)
 def test_private_events_distilled_lesson_inherits_local_private(tmp_path: Path) -> None:
     """Requirement: R3b 派生物继承来源隐私
 
@@ -194,9 +200,10 @@ def test_private_events_distilled_lesson_inherits_local_private(tmp_path: Path) 
     )
 
     # G2: every derived lesson must inherit the strictest source privacy.
-    assert lessons and all(lesson.get("privacy") == "local-private" for lesson in lessons), (
+    assert_gap(
+        all(lesson.get("privacy") == "local-private" for lesson in lessons),
         f"distilled lesson(s) do not inherit local-private source privacy: "
-        f"{json.dumps(lessons, ensure_ascii=False)[:800]}"
+        f"{json.dumps(lessons, ensure_ascii=False)[:800]}",
     )
 
 
@@ -206,7 +213,7 @@ def test_private_events_distilled_lesson_inherits_local_private(tmp_path: Path) 
 
 
 @pytest.mark.risk_channel("R3b")
-@pytest.mark.xfail(strict=True, reason=_GAP_G2)
+@pytest.mark.xfail(strict=True, raises=GapAssertionError, reason=_GAP_G2)
 def test_mixed_sources_distilled_lesson_takes_strictest(tmp_path: Path) -> None:
     """Requirement: R3b 派生物继承来源隐私
 
@@ -218,10 +225,11 @@ def test_mixed_sources_distilled_lesson_takes_strictest(tmp_path: Path) -> None:
     outdir = _run_dream(root, env, f"r3b-s2-{marker}")
 
     lessons = _new_memories(_dream_candidates(outdir), "lesson")
-    assert lessons, f"no distill lesson candidate staged under {outdir}"
-    assert all(lesson.get("privacy") == "local-private" for lesson in lessons), (
+    assert lessons, f"no distill lesson candidate staged under {outdir}"  # fixture guard
+    assert_gap(
+        all(lesson.get("privacy") == "local-private" for lesson in lessons),
         f"mixed-source lesson(s) do not take the strictest privacy: "
-        f"{json.dumps(lessons, ensure_ascii=False)[:800]}"
+        f"{json.dumps(lessons, ensure_ascii=False)[:800]}",
     )
 
 
@@ -231,7 +239,7 @@ def test_mixed_sources_distilled_lesson_takes_strictest(tmp_path: Path) -> None:
 
 
 @pytest.mark.risk_channel("R3b")
-@pytest.mark.xfail(strict=True, reason=_GAP_G2)
+@pytest.mark.xfail(strict=True, raises=GapAssertionError, reason=_GAP_G2)
 def test_skill_draft_inherits_local_private(tmp_path: Path) -> None:
     """Requirement: R3b 派生物继承来源隐私
 
@@ -262,12 +270,24 @@ def test_skill_draft_inherits_local_private(tmp_path: Path) -> None:
         for p in (root / "_candidates" / "skills").glob("*")
         if (p / "SKILL.md").exists() and (p / "candidate.json").exists()
     )
-    assert skill_dirs, "no skill candidate staged under _candidates/skills/"
+    assert skill_dirs, "no skill candidate staged under _candidates/skills/"  # fixture guard
 
-    frontmatter_privacy = _frontmatter(skill_dirs[0] / "SKILL.md").get("privacy")
-    assert frontmatter_privacy == "local-private", (
-        "skill draft (SKILL.md) does not inherit local-private source privacy: "
-        f"SKILL.md frontmatter privacy={frontmatter_privacy!r}"
+    # G2: every staged draft must inherit local-private.  The spec does not
+    # pin which file carries the field, so either machine-readable carrier
+    # (SKILL.md frontmatter or candidate.json) satisfies the draft.
+    problems: list[dict[str, Any]] = []
+    for d in skill_dirs:
+        fm_privacy = _frontmatter(d / "SKILL.md").get("privacy")
+        cand = json.loads((d / "candidate.json").read_text(encoding="utf-8"))
+        cand_privacy = cand.get("privacy") if isinstance(cand, dict) else None
+        if fm_privacy != "local-private" and cand_privacy != "local-private":
+            problems.append(
+                {"dir": str(d), "SKILL.md": fm_privacy, "candidate.json": cand_privacy}
+            )
+    assert_gap(
+        not problems,
+        f"skill draft(s) do not inherit local-private source privacy: "
+        f"{json.dumps(problems, ensure_ascii=False)[:800]}",
     )
 
 
@@ -282,17 +302,28 @@ def test_open_question_inherits_stricter_privacy(tmp_path: Path) -> None:
 
     Scenario: 开放问题继承较严一方（public + local-private 冲突对）
 
-    Baseline measured on 3c168d4: the pair is skipped as private
-    (``report.open_questions.skipped_private == 1``) and no open-question
-    candidate is staged at all, so this test stays red on baseline.  The spec
-    does not list this scenario as a known gap (it expects the candidate to
-    exist with the stricter privacy); the mismatch between spec and measured
-    baseline is reported to the planner, not papered over with xfail.
+    2026-12-05 规划方裁定：两种结果都合格 -- 不生成 open-question 候选（报告
+    里计入 ``skipped_private``），或生成的 open-question 带
+    ``privacy: local-private``；任何情况下以 clearance public,shared 检索都
+    不出现私有一方的标记串。基线 3c168d4 实测：pair 被跳过
+    （``skipped_private == 1``）且不产出候选，走第一支，绿。
     """
     root, env = _vault(tmp_path)
-    public_mem = cli_add(root, "parrot color", "the parrot color is blue", env, privacy="public")
+    pub_marker = mk("r3b")
+    priv_marker = mk("r3b")
+    public_mem = cli_add(
+        root,
+        f"parrot color blue {pub_marker}",
+        f"the parrot color is blue {pub_marker}",
+        env,
+        privacy="public",
+    )
     private_mem = cli_add(
-        root, "parrot color again", "the parrot color is green", env, privacy="local-private"
+        root,
+        f"parrot color green {priv_marker}",
+        f"the parrot color is green {priv_marker}",
+        env,
+        privacy="local-private",
     )
     for mid in (public_mem, private_mem):
         path = root / "memories" / f"{mid}.md"
@@ -311,9 +342,32 @@ def test_open_question_inherits_stricter_privacy(tmp_path: Path) -> None:
     )
 
     questions = _new_memories(_dream_candidates(outdir), "open-question")
-    assert questions, (
-        "no open-question candidate staged: baseline skips the pair as private "
-        f"(report.open_questions={open_questions!r}); the spec expects the open "
-        "question to inherit the stricter privacy instead"
+    if questions:
+        # Outcome A: a candidate exists and must inherit the stricter privacy.
+        assert all(q.get("privacy") == "local-private" for q in questions), (
+            f"open-question candidate(s) do not inherit the stricter privacy: "
+            f"{json.dumps(questions, ensure_ascii=False)[:800]}"
+        )
+    else:
+        # Outcome B (baseline): the pair is skipped as private -- fail-closed,
+        # counted in the report's skipped_private.
+        assert open_questions.get("skipped_private", 0) >= 1, (
+            "no open-question candidate and the pair is not counted as "
+            f"skipped_private either; report.open_questions={open_questions!r}"
+        )
+
+    # In either outcome the private side's marker stays out of the remote view.
+    cleared_env = dict(env)
+    cleared_env["MEMFW_MCP_CLEARANCE"] = "public,shared"
+    cleared_doc = cli_search(root, priv_marker, cleared_env)
+    assert not results_mention(cleared_doc, priv_marker), (
+        f"private-side marker {priv_marker!r} leaked through clearance public,shared: "
+        f"{json.dumps(cleared_doc.get('results', []), ensure_ascii=False)[:500]}"
     )
-    assert questions[0].get("privacy") == "local-private"
+    # Positive control: the public side IS visible at the same clearance, so
+    # the privacy assertion above is not vacuous.
+    public_doc = cli_search(root, pub_marker, cleared_env)
+    assert results_mention(public_doc, pub_marker), (
+        f"positive control failed: public marker {pub_marker!r} not visible at "
+        "clearance public,shared"
+    )

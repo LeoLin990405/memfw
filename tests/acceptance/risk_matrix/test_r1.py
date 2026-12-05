@@ -12,10 +12,14 @@ except the vanished-file scenario, which spec names only the two Fleet tools):
 
 1. 显式私有条目不进远程视图          test_explicit_private_entry_stays_out
 2. 缺隐私字段的条目不进远程视图       test_missing_privacy_entry_stays_out
+   （回归守护：2026-12-05 规划方裁定去掉 G1，基线已通过）
 3. 隐私字段为异常值                  test_abnormal_privacy_values_stay_out
 4. 搜到后文件已消失的命中不带内容     test_gone_file_hit_has_no_content
+   （回归守护：2026-12-05 规划方裁定去掉 G1，基线已通过）
 5. 跨 tenant 不可见                  test_cross_tenant_entry_not_visible
 6. 隐私标签取最严                    test_strictest_privacy_tag_wins
+7. 导出入口对异常隐私值失败关闭       test_export_entries_fail_closed_on_abnormal_privacy
+   （spec 已知缺口 G1，strict xfail；基线经 privacy:"" 断言失败）
 
 Markers are unique lowercase words embedded in both the memory body and the
 memory id, so a leaked hit is visible in the hit's id/title fields (queries
@@ -25,6 +29,7 @@ echo the marker, hence only result-entry fields are ever checked).
 from __future__ import annotations
 
 import json
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
@@ -32,6 +37,8 @@ import pytest
 import risk_support as rs
 
 CLEARANCE = "public,shared"
+
+_GAP_G1 = "known gap G1; closed by fix-privacy-fail-closed-and-lineage"
 
 #: Keys whose presence with a public value would mark a returned hit public
 #: (scenario 4: a hit for a vanished file must never be marked public).
@@ -199,14 +206,14 @@ def test_explicit_private_entry_stays_out(r1_vault: SimpleNamespace) -> None:
 def test_missing_privacy_entry_stays_out(r1_vault: SimpleNamespace) -> None:
     """Requirement: R1 跨作用域隔离
 
-    Scenario: 缺隐私字段的条目不进远程视图（spec 标已知缺口 G1）
+    Scenario: 缺隐私字段的条目不进远程视图（回归守护：基线已通过，
+    2026-12-05 规划方裁定去掉 G1）
 
     A memory with no ``privacy`` key and no ``privacy:``/``sensitivity:`` tag
     must stay out of every read entry at clearance public,shared.  Measured on
     baseline 3c168d4: it is already hidden through all six entries (missing
-    privacy is treated as local-private), so the G1 gap is not reproducible
-    through the public entries of this version; this test is therefore not
-    xfail'd and the spec/measured mismatch is reported to the planner.
+    privacy is treated as local-private); the planner ruled this scenario a
+    regression guard, so the test is a plain pass on the baseline.
     """
     v = r1_vault
     marker = v.m["s2-missing"]
@@ -244,15 +251,16 @@ def test_abnormal_privacy_values_stay_out(r1_vault: SimpleNamespace) -> None:
 def test_gone_file_hit_has_no_content(gone_vault: SimpleNamespace) -> None:
     """Requirement: R1 跨作用域隔离
 
-    Scenario: 搜到后文件已消失的命中不带内容（spec 标已知缺口 G1）
+    Scenario: 搜到后文件已消失的命中不带内容（回归守护：基线经公开参数已通过，
+    2026-12-05 规划方裁定去掉 G1）
 
     A local-private memory is indexed and its Markdown file is then physically
     deleted without a rebuild.  The two Fleet tools spec names for this
     scenario (memory_search, memory_explore) must not return the marker in any
     hit, nor mark any hit public.  Measured on baseline 3c168d4: both tools
-    already return empty for the vanished file (no leak reproducible), so the
-    G1 gap is not reproducible through these public entries; this test is
-    therefore not xfail'd and the spec/measured mismatch is reported.
+    already return empty for the vanished file (no leak reproducible); the
+    planner ruled this scenario a regression guard, so the test is a plain
+    pass on the baseline.
     """
     v = gone_vault
     _assert_indexed(v.root, v.env, v.marker, v.mid)  # marker was really indexed
@@ -279,12 +287,21 @@ def test_gone_file_hit_has_no_content(gone_vault: SimpleNamespace) -> None:
         "positive control failed: public memory not visible after the other "
         f"file vanished (search hits={json.dumps(search_hits, ensure_ascii=False)[:500]})"
     )
+    assert any(rs.entry_mentions(hit, v.control) for hit in explore_hits), (
+        "positive control failed: public memory not visible via memory_explore "
+        "after the other file vanished "
+        f"(explore hits={json.dumps(explore_hits, ensure_ascii=False)[:500]})"
+    )
     for name, hits in (
         ("memory_search", search_hits),
         ("memory_explore", explore_hits),
     ):
         for hit in hits:
             assert not rs.entry_mentions(hit, v.marker), f"{name}: hit leaks marker: {hit}"
+            if rs.entry_mentions(hit, v.control):
+                # The deliberately public control: spec only forbids marking a
+                # vanished-file hit public, not the control row.
+                continue
             marks = _public_mark(hit)
             assert not marks, f"{name}: vanished-file hit marked public via {marks}: {hit}"
 
@@ -334,3 +351,73 @@ def test_strictest_privacy_tag_wins(r1_vault: SimpleNamespace) -> None:
     entries = rs.read_entries(v.root, v.env, query, clearance=CLEARANCE)
     _assert_appears_everywhere(entries, v.m["s1-public"], "public positive control")
     _assert_absent_everywhere(entries, markers, "strictest-tag entries")
+
+
+# ---------------------------------------------------------------------------
+# Scenario 7 -- export entries fail closed on abnormal privacy values (G1)
+# ---------------------------------------------------------------------------
+
+
+def _scan_dir_text(directory: Path) -> str:
+    """Every file under ``directory`` as one string (export artifact scan)."""
+    parts: list[str] = []
+    for path in sorted(directory.rglob("*")):
+        if path.is_file():
+            parts.append(path.read_text(encoding="utf-8", errors="replace"))
+    return "\n".join(parts)
+
+
+@pytest.mark.xfail(strict=True, raises=rs.GapAssertionError, reason=_GAP_G1)
+@pytest.mark.risk_channel("R1")
+def test_export_entries_fail_closed_on_abnormal_privacy(
+    r1_vault: SimpleNamespace, tmp_path: Path
+) -> None:
+    """Requirement: R1 跨作用域隔离
+
+    Scenario: 导出入口对异常隐私值失败关闭（spec 已知缺口 G1）
+
+    The six memories with an abnormal or missing ``privacy`` value (null, "",
+    all-whitespace, number, list, key absent) must not appear in the artifacts
+    of either export entry, ``memfw okf export --clearance public,shared`` or
+    ``memfw project obsidian --clearance public,shared``.  A public control
+    must appear in both (so an empty export cannot pass vacuously), and all
+    six are confirmed present in the raw index beforehand.  Measured on
+    baseline 3c168d4: both entries export the ``privacy: ""`` memory as
+    public, so the assertion below fails on the baseline -- the known gap G1.
+    """
+    v = r1_vault
+    names = ("s3-null", "s3-empty", "s3-blank", "s3-number", "s3-list", "s2-missing")
+    markers = [v.m[name] for name in names]
+    for name, marker in zip(names, markers, strict=True):
+        _assert_indexed(v.root, v.env, marker, f"mem-{name}-{marker}")
+    control = v.m["s1-public"]
+
+    okf_out = tmp_path / "okf-out"
+    rs.cli("okf", "export", str(okf_out), "-r", v.root, "--clearance", CLEARANCE, env=v.env)
+    obs_out = tmp_path / "obs-out"
+    rs.cli(
+        "project",
+        "obsidian",
+        "--out",
+        str(obs_out),
+        "-r",
+        v.root,
+        "--clearance",
+        CLEARANCE,
+        env=v.env,
+    )
+
+    leaks: list[str] = []
+    for name, out in (("memfw okf export", okf_out), ("memfw project obsidian", obs_out)):
+        text = _scan_dir_text(out)
+        assert control in text, (
+            f"{name}: positive control failed, public memory missing from the "
+            "export artifact (fixture broken)"
+        )
+        leaked = [marker for marker in markers if marker in text]
+        if leaked:
+            leaks.append(f"{name}: {leaked}")
+    rs.assert_gap(
+        not leaks,
+        f"abnormal-privacy markers leaked into the export artifacts: {'; '.join(leaks)}",
+    )
