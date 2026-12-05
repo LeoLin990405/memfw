@@ -13,6 +13,7 @@ from ..ports.privacy import (
     LEGACY_PRIVACY_FALLBACK,
     PrivacyLevel,
     legacy_default,
+    missing_like,
     sensitivity_key_levels,
     strictest,
     unified_read_level,
@@ -200,15 +201,15 @@ def _privacy_object_record(
     """
 
     privacy: str
-    if unified:
-        # Empty and other missing-like fields become ``legacy`` before admit().
-        # ``normalize_privacy("")`` would otherwise call them public. Switch off
-        # keeps that baseline. Tags still go to admit() and can only tighten.
+    if unified and missing_like(document.privacy):
+        # Only a missing-like field is replaced. ``normalize_privacy("")`` would
+        # call it public; the legacy default is stricter. Present strings,
+        # including ``none`` and ``null``, stay raw so ``admit()`` keeps the
+        # catalogue spelling. Tags still go to ``admit()`` and can only tighten.
         privacy = unified_read_level(
             document.privacy,
-            document.tags,
+            (),
             legacy=legacy,
-            sensitivity=document.top_level_sensitivity,
             unified=True,
         )
     else:

@@ -263,8 +263,12 @@ def test_okf_all_clearances_rejects_unknown_and_delegates_to_admit(
 
     assert calls > 0, "OKF export did not delegate privacy decision to admit()"
     assert "m-lp" in ids and "m-sens-field-priv" in ids
-    leaked = sorted(ids & UNKNOWN_IDS)
+    # Whitespace is missing-like, so the switch reads it as local-private and
+    # this clearance admits it. A real unknown (``secret``) stays out.
+    # Obsidian still floors the same field to unknown via ``privacy_class()``.
+    leaked = sorted(ids & (UNKNOWN_IDS - {"m-ws-field"}))
     assert leaked == [], f"OKF leaked unknown ids under full clearance: {leaked}"
+    assert "m-ws-field" in ids
 
 
 # ---------------------------------------------------------------------------
@@ -516,21 +520,43 @@ def test_catalog_nested_containers_in_sensitivity_list_fail_closed(
     assert row.get("sensitivity_class") == "unknown"
 
 
-@pytest.mark.parametrize("privacy_val", ["", "none", "null"], ids=["empty", "none", "null"])
-def test_okf_empty_or_none_privacy_stamped_shared_when_sensitivity_is_shared(
+@pytest.mark.parametrize("privacy_val", ["none", "null"], ids=["none", "null"])
+def test_okf_none_or_null_privacy_stamped_shared_when_sensitivity_is_shared(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     privacy_val: str,
 ) -> None:
-    """Regression I2: OKF stamps memfw.privacy='shared' when privacy is ''/none/null + shared."""
+    """``none`` and ``null`` stay catalogue public, then sensitivity tightens to shared."""
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
     root = tmp_path / "vault"
     Repository(root).init()
     _write_memory(root, "m-empty-shared", privacy=privacy_val, sensitivity="shared")
 
-    out = tmp_path / f"okf-{privacy_val or 'empty'}"
+    out = tmp_path / f"okf-{privacy_val}"
     export_okf(root, out, clearance="public,shared", now=NOW)
     exported = out / "m-empty-shared.md"
     assert exported.is_file()
     front = yaml.safe_load(exported.read_text(encoding="utf-8").split("---\n")[1])
     assert front["memfw"]["privacy"] == "shared", front
+
+
+def test_okf_empty_privacy_with_shared_sensitivity_stays_local_private(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An empty privacy string is missing-like. Shared sensitivity must not loosen it."""
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    root = tmp_path / "vault"
+    Repository(root).init()
+    _write_memory(root, "m-empty-shared", privacy="", sensitivity="shared")
+
+    remote = tmp_path / "okf-empty-remote"
+    export_okf(root, remote, clearance="public,shared", now=NOW)
+    assert not (remote / "m-empty-shared.md").is_file()
+
+    local = tmp_path / "okf-empty-local"
+    export_okf(root, local, clearance="public,shared,local-private", now=NOW)
+    exported = local / "m-empty-shared.md"
+    assert exported.is_file()
+    front = yaml.safe_load(exported.read_text(encoding="utf-8").split("---\n")[1])
+    assert front["memfw"]["privacy"] == "local-private", front

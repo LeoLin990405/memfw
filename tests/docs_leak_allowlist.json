@@ -3,7 +3,7 @@
   "entries": [
     {
       "path": "CHANGELOG.md",
-      "line": 498,
+      "line": 541,
       "rule": "tailnet_domain",
       "sha256_prefix": "34945e50e15c",
       "reason": "Release notes describing Tailscale MagicDNS domain redaction behavior"
@@ -1508,14 +1508,14 @@
     },
     {
       "path": "tests/test_dream_skills.py",
-      "line": 487,
+      "line": 489,
       "rule": "home_path",
       "sha256_prefix": "b11820f15e20",
       "reason": "Synthetic fake home path fixture/assertion in dream skill sanitization test"
     },
     {
       "path": "tests/test_dream_skills.py",
-      "line": 534,
+      "line": 536,
       "rule": "home_path",
       "sha256_prefix": "e6ef7f90682d",
       "reason": "Synthetic fake home path fixture/assertion in dream skill sanitization test"

@@ -38,8 +38,9 @@ projections out of the vault; see the 0.4.0
   `candidate-apply --override-tombstone` admits it and writes a
   `tombstone_override` event. The hash survives log compaction. Set
   `write.tombstone_check: false` to skip the check. `memfw okf export` and
-  `memfw project obsidian` treat an empty privacy string as `local-private`
-  under the same switch. `memfw privacy audit` prints how many memories a
+  `memfw project obsidian` treat an empty or whitespace-only privacy string as
+  `local-private` under the same switch. The strings `none` and `null` stay
+  catalogue spellings of public. `memfw privacy audit` prints how many memories a
   remote clearance would lose under the new reading.
 
 ### Upgrade notes

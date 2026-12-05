@@ -24,8 +24,11 @@ from memfw.core.epistemic import OPEN_QUESTION_TYPE
 from memfw.core.models import MemoryDocument
 from memfw.core.repository import Repository
 from memfw.ports.privacy import (
+    LEGACY_PRIVACY_FALLBACK,
+    missing_like,
     parse_clearance,
     sensitivity_key_levels,
+    unified_read_level,
 )
 
 from .profile import (
@@ -95,7 +98,13 @@ def _type(document: MemoryDocument) -> tuple[str, str | None]:
     return ("Memory", None)
 
 
-def _concept(document: MemoryDocument, generated_by: str) -> tuple[str, str, dict[str, Any]]:
+def _concept(
+    document: MemoryDocument,
+    generated_by: str,
+    *,
+    unified: bool = False,
+    legacy: str = LEGACY_PRIVACY_FALLBACK,
+) -> tuple[str, str, dict[str, Any]]:
     concept_type, tag_type = _type(document)
     concept_id = _slug_id(document.id)
     front: dict[str, Any] = {
@@ -142,6 +151,13 @@ def _concept(document: MemoryDocument, generated_by: str) -> tuple[str, str, dic
     # Only when the memory sets it, so bundles of older memories are unchanged.
     if document.privacy is not None:
         memfw["privacy"] = document.privacy
+    # A present missing-like field ("" or whitespace) is the legacy default when
+    # the switch is on. An absent key stays omitted. ``none`` and ``null`` stay
+    # catalogue spellings so the fold below can still tighten them.
+    if unified and document.privacy is not None and missing_like(document.privacy):
+        memfw["privacy"] = unified_read_level(
+            document.privacy, (), legacy=legacy, unified=True
+        )
     # A hand-added top-level ``sensitivity`` key is not part of the bundle.
     # ``local-private`` or ``unknown`` travels as ``local-private``. ``shared``
     # (including a ``fleet`` field) must not travel as public or be omitted.
@@ -491,11 +507,15 @@ def _write_bundle(
     license: str | None = None,
 ) -> tuple[list[dict[str, Any]], OkfValidation, WikilinkStats]:
     concepts: list[dict[str, Any]] = []
+    unified = repository.privacy_missing_unified()
+    legacy = repository.legacy_privacy_default()
     for document in documents:
         if okf_version == OKF_V03_VERSION:
             concept_id, concept_type, front = _concept_v03(document, generated_by)
         else:
-            concept_id, concept_type, front = _concept(document, generated_by)
+            concept_id, concept_type, front = _concept(
+                document, generated_by, unified=unified, legacy=legacy
+            )
         concepts.append(
             {
                 "concept_id": concept_id,

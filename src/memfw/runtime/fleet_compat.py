@@ -890,21 +890,16 @@ def _open_regular_under_root(path: Path, resolved_root: Path, *, max_bytes: int)
 
 
 def _request_unified(engine: FleetCompatEngine) -> bool:
-    """Vault privacy switch for one Fleet request. Unreadable config stays on."""
+    """Vault privacy switch for one Fleet request. Unreadable config stays on.
+
+    This does not accept a ``vault_yaml_snapshot``. The handler accepts that
+    snapshot once; a second accept would mix two generations in one request.
+    """
 
     try:
-        repository = engine._repo()
-        snapshot = engine._runtime.vault_yaml_snapshot(repository.root)
+        return engine._repo().privacy_missing_unified()
     except (MemfwError, OSError, ValueError, TypeError, RuntimeError, AttributeError):
         return True
-    if getattr(snapshot, "error_code", None):
-        return True
-    return config_flag(
-        getattr(snapshot, "config", None),
-        "privacy",
-        "missing_default_unified",
-        default=True,
-    )
 
 
 def _compat_privacy_level(
