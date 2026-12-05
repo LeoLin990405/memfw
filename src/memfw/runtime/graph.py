@@ -39,7 +39,9 @@ from typing import Any, Final
 
 from memfw.core.errors import MemfwError
 from memfw.core.models import MemoryDocument
+from memfw.core.ops_config import resolve_concepts_dir
 from memfw.core.repository import Repository
+from memfw.core.vault_yaml import VaultYamlSnapshot, read_vault_yaml
 from memfw.edges import (
     INVERSE_ALIASES,
     EdgeError,
@@ -59,7 +61,12 @@ from memfw.ports.patterns import (
     match,
     parse_path,
 )
-from memfw.ports.privacy import REMOTE_CLEARANCE, admits, effective_level
+from memfw.ports.privacy import (
+    REMOTE_CLEARANCE,
+    admits,
+    effective_level,
+    legacy_default_from_config,
+)
 from memfw.ports.projection_store import MAX_QUERY_LIMIT, EdgeScope, ProjectionStore
 
 #: The clearance a graph query gets when the caller sets none.
@@ -99,6 +106,7 @@ class _LiveCheck:
         tenant: str,
         clearance: frozenset[str],
         allowed_sources: tuple[str, ...],
+        vault_yaml: VaultYamlSnapshot,
         store: ProjectionStore | None = None,
         scope: EdgeScope | None = None,
     ) -> None:
@@ -108,8 +116,9 @@ class _LiveCheck:
         self.tenant = tenant
         self.clearance = clearance
         self.allowed_sources = allowed_sources
-        self.legacy = repository.legacy_privacy_default()
-        self.concepts = load_concepts(repository.root)
+        self.legacy = legacy_default_from_config(vault_yaml.checked_config())
+        concepts_dir = resolve_concepts_dir(repository.root, snapshot=vault_yaml)
+        self.concepts = load_concepts(repository.root, concepts_dir=concepts_dir)
         self.aliases = project_aliases(self.concepts)
         self._memories: dict[str, bool] = {}
         self._documents: dict[str, MemoryDocument | None] = {}
@@ -246,6 +255,7 @@ def graph_match(
     fanout: int = DEFAULT_FANOUT,
     acyclic: bool = False,
     store: ProjectionStore | None = None,
+    vault_yaml: VaultYamlSnapshot | None = None,
 ) -> dict[str, Any]:
     """Paths from ``start`` along ``path`` that the caller may see.
 
@@ -266,7 +276,12 @@ def graph_match(
         raise GraphError(str(exc)) from exc
     scope = EdgeScope(tenant, _clearance(clearance))
     try:
-        backend: ProjectionStore = store if store is not None else vault_store(repository)
+        vault_yaml = read_vault_yaml(repository.root) if vault_yaml is None else vault_yaml
+        raw = vault_yaml.checked_config()
+        config = Repository._validate_config_mapping(raw) if vault_yaml.generation else {}
+        backend: ProjectionStore = (
+            store if store is not None else vault_store(repository, config=config)
+        )
     except MemfwError as exc:
         raise GraphError(f"vault identity unreadable: {exc}") from exc
     # One read-only connection for the whole match (SQLite store).
@@ -282,6 +297,7 @@ def graph_match(
             limit=limit,
             fanout=fanout,
             acyclic=acyclic,
+            vault_yaml=vault_yaml,
         )
 
 
@@ -297,6 +313,7 @@ def _match(
     limit: int,
     fanout: int,
     acyclic: bool,
+    vault_yaml: VaultYamlSnapshot,
 ) -> dict[str, Any]:
     try:
         if backend.version() is None:
@@ -310,6 +327,7 @@ def _match(
         allowed_sources=tuple(allowed_sources),
         store=backend,
         scope=scope,
+        vault_yaml=vault_yaml,
     )
     node, kind = check.start(start)
     try:
@@ -359,6 +377,7 @@ def memory_cited_by(
     allowed_sources: Iterable[str] = (),
     limit: int = DEFAULT_LIMIT,
     store: ProjectionStore | None = None,
+    vault_yaml: VaultYamlSnapshot | None = None,
 ) -> dict[str, Any]:
     """Return visible memories citing exactly ``kh_ref`` through K4 ``<cites``.
 
@@ -387,6 +406,7 @@ def memory_cited_by(
         allowed_sources=allowed_sources,
         limit=limit,
         store=store,
+        vault_yaml=vault_yaml,
     )
     memory_ids: set[str] = set()
     for path in found["paths"]:

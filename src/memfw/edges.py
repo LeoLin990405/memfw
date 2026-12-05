@@ -78,7 +78,7 @@ import os
 import re
 import secrets
 import sqlite3
-from collections.abc import Collection, Iterable, Iterator
+from collections.abc import Collection, Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
@@ -717,7 +717,9 @@ def _after_bound(
     return " AND source > ?", [after_source]
 
 
-def vault_store(repository: Repository) -> SqliteProjectionStore:
+def vault_store(
+    repository: Repository, *, config: Mapping[str, Any] | None = None,
+) -> SqliteProjectionStore:
     """The store at the vault's projection path (outside it), checked against the vault.
 
     Refuses to write inside the vault, and to read a file another vault built
@@ -727,7 +729,7 @@ def vault_store(repository: Repository) -> SqliteProjectionStore:
     return SqliteProjectionStore(
         projection_path(repository.root),
         forbid=repository.root,
-        identity=vault_identity(repository),
+        identity=vault_identity(repository, config=config),
     )
 
 

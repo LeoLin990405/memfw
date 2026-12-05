@@ -8,15 +8,23 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
 from memfw.core.errors import MemfwError, NotFoundError
+from memfw.core.ops_config import resolve_concepts_dir
+from memfw.core.repository import Repository
+from memfw.core.vault_yaml import VaultYamlSnapshot, read_vault_yaml
 from memfw.edges import concept_level
 from memfw.knowledge import KnowledgeCard
 from memfw.ontology.model import _walk, load_concepts
-from memfw.ports.privacy import PRIVACY_LEVELS, admits, effective_level, strictest
+from memfw.ports.privacy import (
+    PRIVACY_LEVELS,
+    admits,
+    effective_level,
+    legacy_default_from_config,
+    strictest,
+)
 from memfw.ports.refs import note_ref, parse_note_ref
 
 if TYPE_CHECKING:
     from memfw.core.context import RepositoryHost
-    from memfw.core.repository import Repository
 
 _MAX_LIMIT = 50
 
@@ -37,11 +45,13 @@ class _CardSourceResolver:
         self,
         repository: RepositoryHost,
         *,
+        vault_yaml: VaultYamlSnapshot,
         tenant: str | None = None,
         clearance: frozenset[str] | None = None,
         allowed_sources: frozenset[str] = frozenset(),
     ) -> None:
         self.repository = repository
+        self.vault_yaml = vault_yaml
         self.tenant = tenant
         self.clearance = clearance
         self.allowed_sources = allowed_sources
@@ -82,7 +92,10 @@ class _CardSourceResolver:
             document = self.repository.get(ref)
         except (NotFoundError, OSError, UnicodeError, ValueError):
             return None
-        legacy = self.repository.legacy_privacy_default()
+        raw = self.vault_yaml.checked_config()
+        legacy = legacy_default_from_config(
+            Repository._validate_config_mapping(raw) if self.vault_yaml.generation else None
+        )
         try:
             from memfw.core.catalog_admit import contract_privacy_band
         except ImportError:
@@ -111,7 +124,7 @@ class _CardSourceResolver:
         if self._notes_loaded:
             return self._notes
         self._notes_loaded = True
-        config = self.repository.read_config()
+        config = Repository._validate_config_mapping(self.vault_yaml.checked_config())
         runtime = config.get("runtime")
         if runtime is None:
             return None
@@ -181,7 +194,10 @@ class _CardSourceResolver:
 
     def _concept(self, ref: str) -> _ResolvedCardSource | None:
         if self._concepts is None:
-            self._concepts = load_concepts(self.repository.root)
+            root = self.repository.root
+            self._concepts = load_concepts(
+                root, concepts_dir=resolve_concepts_dir(root, snapshot=self.vault_yaml),
+            )
         concepts = self._concepts
         if ref not in concepts:
             return None
@@ -218,6 +234,7 @@ def _resolve_card_sources(
     repository: RepositoryHost,
     source_refs: Sequence[str],
     *,
+    vault_yaml: VaultYamlSnapshot,
     tenant: str | None = None,
     clearance: frozenset[str] | None = None,
     allowed_sources: frozenset[str] = frozenset(),
@@ -225,6 +242,7 @@ def _resolve_card_sources(
     """Resolve real sources for read/search or an explicitly high-level integrity caller."""
     resolver = _CardSourceResolver(
         repository,
+        vault_yaml=vault_yaml,
         tenant=tenant,
         clearance=clearance,
         allowed_sources=allowed_sources,
@@ -255,6 +273,7 @@ def _payload(
     repository: Repository,
     card: KnowledgeCard,
     *,
+    vault_yaml: VaultYamlSnapshot,
     tenant: str,
     clearance: frozenset[str] | None,
     allowed_sources: frozenset[str],
@@ -264,6 +283,7 @@ def _payload(
     resolved = _resolve_card_sources(
         repository,
         card.source_refs,
+        vault_yaml=vault_yaml,
         tenant=tenant,
         clearance=clearance,
         allowed_sources=allowed_sources,
@@ -289,6 +309,7 @@ def search_cards(
     clearance: frozenset[str] | None,
     allowed_sources: tuple[str, ...],
     limit: int = 20,
+    vault_yaml: VaultYamlSnapshot | None = None,
 ) -> list[dict[str, Any]]:
     """Search only card ids and statements, with deterministic id ordering."""
     scope = _scope(tenant, clearance, allowed_sources)
@@ -305,6 +326,7 @@ def search_cards(
     directory = repository.root / "knowledge" / "cards"
     if not directory.is_dir():
         return []
+    vault_yaml = read_vault_yaml(repository.root) if vault_yaml is None else vault_yaml
     matches: list[dict[str, Any]] = []
     for path in sorted(Path(directory).glob("*.md")):
         try:
@@ -317,6 +339,7 @@ def search_cards(
         payload = _payload(
             repository,
             card,
+            vault_yaml=vault_yaml,
             tenant=tenant,
             clearance=cleared,
             allowed_sources=sources,
@@ -344,6 +367,7 @@ def card_read(
     payload = _payload(
         repository,
         card,
+        vault_yaml=read_vault_yaml(repository.root),
         tenant=tenant,
         clearance=cleared,
         allowed_sources=sources,

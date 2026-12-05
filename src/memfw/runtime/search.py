@@ -1459,7 +1459,7 @@ def memory_search(
                 _corroborate(
                     repository, two_stage_payload["events"], app=app, vault_yaml=vault_yaml,
                 )
-        return _knowledge_features(runtime, repository, two_stage_payload, query)
+        return _knowledge_features(runtime, repository, two_stage_payload, query, vault_yaml)
 
     vault_yaml.checked_config()
     main_target = "all" if (doc_scope == "all" and mode == "fts") else (
@@ -1581,7 +1581,7 @@ def memory_search(
         payload["ambiguity"] = ambiguities
     if "route" in result:
         payload["route"] = result["route"]
-    return _knowledge_features(runtime, repository, payload, query)
+    return _knowledge_features(runtime, repository, payload, query, vault_yaml)
 
 
 def _cleared_rows(
@@ -1819,7 +1819,8 @@ def note_rows(
 
 
 def _knowledge_features(
-    runtime: Runtime, repository: Repository, payload: dict[str, Any], query: str
+    runtime: Runtime, repository: Repository, payload: dict[str, Any], query: str,
+    vault_yaml: VaultYamlSnapshot,
 ) -> dict[str, Any]:
     """Opt-in knowledge lanes, kept apart from memory RRF/access/warming.
 
@@ -1838,6 +1839,7 @@ def _knowledge_features(
                     tenant=runtime.tenant,
                     clearance=runtime.clearance,
                     allowed_sources=runtime.allowed_sources,
+                    vault_yaml=vault_yaml,
                 )
             except GraphError:
                 row["cited_by"] = []
@@ -1859,6 +1861,7 @@ def _knowledge_features(
             clearance=REMOTE_CLEARANCE if runtime.clearance is None else runtime.clearance,
             allowed_sources=runtime.allowed_sources,
             limit=20,
+            vault_yaml=vault_yaml,
         )
     return payload
 
