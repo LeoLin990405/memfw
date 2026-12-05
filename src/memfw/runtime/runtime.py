@@ -845,9 +845,9 @@ class Runtime:
 
         from .memories import vault_status
 
-        self.vault_yaml_snapshot(repository.root).checked_config()
-
-        return vault_status(repository, visible=self._visible)
+        snapshot = self.vault_yaml_snapshot(repository.root)
+        snapshot.checked_config()
+        return vault_status(repository, visible=partial(self._visible, vault_yaml=snapshot))
 
     # --- conversations and history (A3b) ----------------------------------------
 
@@ -1567,7 +1567,7 @@ class Runtime:
         self.record_recall_shadow(
             wiring, repository, query, source, [hit.memory_id for hit in result.hits],
             result.labels.degraded, started=started, timeout=total_timeout,
-            evaluate=evaluate_shadow,
+            evaluate=evaluate_shadow, vault_yaml=vault_yaml,
         )
         answered = set(result.labels.providers)
         seen = {name: captured[name] for name in list(captured) if name in answered}
@@ -1614,6 +1614,7 @@ class Runtime:
         timeout: float,
         evaluate: Callable[[float], tuple[list[str], dict[str, str]]],
         keep: Callable[[MemoryDocument], bool] | None = None,
+        vault_yaml: VaultYamlSnapshot | None = None,
         may_append: Callable[[], bool] | None = None,
     ) -> bool | None:
         """Report whether the on-mode trace was written, or schedule a shadow job."""
@@ -1624,7 +1625,7 @@ class Runtime:
         if wiring.adapter_mode == "on":
             return self._write_recall_shadow(
                 wiring, repository, query, source, ids, degraded, started, keep,
-                may_append=may_append,
+                may_append=may_append, vault_yaml=vault_yaml,
             )
         if not self._shadow_recall_job.acquire(blocking=False):
             warn_recall_shadow_failure("busy")
@@ -1690,7 +1691,7 @@ class Runtime:
                 written = self._write_recall_shadow(
                     wiring, repository, query, source, (*ids, *shadow_ids),
                     {**degraded, **shadow_degraded}, started, keep,
-                    may_append=may_append_shadow,
+                    may_append=may_append_shadow, vault_yaml=vault_yaml,
                 )
                 if not written:
                     report_failure("timeout" if not may_append_shadow() else "error")
@@ -1745,6 +1746,7 @@ class Runtime:
         started: float,
         keep: Callable[[MemoryDocument], bool] | None,
         *,
+        vault_yaml: VaultYamlSnapshot | None = None,
         may_append: Callable[[], bool] | None = None,
     ) -> bool:
         """Best-effort zero-body line with only clearance-admitted ids."""
@@ -1780,7 +1782,9 @@ class Runtime:
             except (MemfwError, OSError, ValueError):
                 continue
             try:
-                if not self.privacy_admits(document) or (keep is not None and not keep(document)):
+                if not self.privacy_admits(document, vault_yaml=vault_yaml):
+                    continue
+                if keep is not None and not keep(document):
                     continue
             except (MemfwError, OSError, ValueError):
                 continue

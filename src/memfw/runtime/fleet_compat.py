@@ -5478,7 +5478,7 @@ class FleetCompatEngine:
         written: bool | None = self._runtime.record_recall_shadow(
             wiring, repository, query, "memory", [str(row["id"]) for row in memory_rows],
             degraded, started=started, timeout=boundary.total_timeout_seconds,
-            evaluate=evaluate_adapters, keep=keep, may_append=may_append,
+            evaluate=evaluate_adapters, keep=keep, may_append=may_append, vault_yaml=vault_yaml,
         )
         return written
 
