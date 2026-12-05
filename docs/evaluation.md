@@ -457,7 +457,11 @@ acceptance tests in five channels: R1 cross-scope isolation, R2 external
 content, R3 delete and resurrection, R3b derived-item privacy, R4 conflict
 exposure. Every test carries exactly one `risk_channel("<channel>")` marker.
 A test for a known gap is marked
-`xfail(strict=True, reason="known gap G<n>; closed by <change>")`.
+`xfail(strict=True, raises=GapAssertionError, reason="known gap G<n>; closed by <change>")`,
+where `GapAssertionError` is the suite's `AssertionError` subclass. With
+`raises=`, pytest reports any other exception in such a test (a fixture fault,
+a runtime error, a plain assertion) as failed, and the report lists it as a
+new failure. The reporter also accepts a gap marked without `raises=`.
 
 ```sh
 python -m eval.risk_matrix --json eval-results/risk-matrix.json

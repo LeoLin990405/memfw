@@ -751,3 +751,63 @@ def test_subtests_are_counted_not_repeated(tmp_path: Path) -> None:
     # pytest 9 also fails the test's own call when a subtest failed.
     assert kinds["test_one_subtest_fails"] in {"failed", "subtest_failed"}
     assert len(kinds) == 1
+
+
+def test_raises_gap_assertion_contract(tmp_path: Path) -> None:
+    """Tester contract (rev46): ``xfail(strict=True, raises=GapAssertionError)``.
+
+    Only a ``GapAssertionError`` counts as the known gap. A fixture fault, a
+    runtime error or a plain ``AssertionError`` in such a test is a new
+    failure, never a known gap.
+    """
+
+    gap = (
+        "pytest.mark.xfail(strict=True, raises=GapAssertionError, "
+        'reason="known gap G5; closed by add-fleet-recall-labels")'
+    )
+    files = _green_files()
+    files["test_gap_raises.py"] = f"""
+        import pytest
+
+        class GapAssertionError(AssertionError):
+            pass
+
+        @pytest.fixture
+        def broken():
+            raise RuntimeError("{_MARK}")
+
+        @pytest.mark.risk_channel("R4")
+        @{gap}
+        def test_gap_holds():
+            raise GapAssertionError("{_MARK}")
+
+        @pytest.mark.risk_channel("R4")
+        @{gap}
+        def test_gap_runtime_error():
+            raise RuntimeError("{_MARK}")
+
+        @pytest.mark.risk_channel("R4")
+        @{gap}
+        def test_gap_plain_assert():
+            assert False, "{_MARK}"
+
+        @pytest.mark.risk_channel("R4")
+        @{gap}
+        def test_gap_fixture_fault(broken):
+            raise GapAssertionError("{_MARK}")
+    """
+    suite = _suite(tmp_path / "suite", files)
+    code, out, _err = _main(["--suite", str(suite), "--quiet"])
+    assert code == 1
+    assert _MARK not in out
+    report = json.loads(out)
+    kinds = {row["id"].split("::")[-1]: row["kind"] for row in report["new_failures"]}
+    assert kinds == {
+        "test_gap_runtime_error": "failed",
+        "test_gap_plain_assert": "failed",
+        "test_gap_fixture_fault": "error",
+    }
+    r4 = report["channels"]["R4"]
+    assert [row["gap"] for row in r4["known_gap_list"] if row["id"].endswith("test_gap_holds")] == [
+        "G5"
+    ]
