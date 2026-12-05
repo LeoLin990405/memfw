@@ -137,6 +137,7 @@ def open_question_queue(
     app: str | None,
     visible: Callable[[MemoryDocument], bool],
     allow_operator: bool = False,
+    vault_yaml: VaultYamlSnapshot | None = None,
 ) -> dict[str, Any]:
     """The review queue of ``questions`` (already filtered by the caller's policy).
 
@@ -170,7 +171,7 @@ def open_question_queue(
     # Called even with no conflicts to look up, so a missing caller or
     # projection is still reported.
     found, degraded = caller_corroboration(
-        repository, wanted, app=app, allow_operator=allow_operator
+        repository, wanted, app=app, allow_operator=allow_operator, vault_yaml=vault_yaml,
     )
     seen = {
         memory_id: Visible(count=int(value["count"]), apps=len(value["apps"]))

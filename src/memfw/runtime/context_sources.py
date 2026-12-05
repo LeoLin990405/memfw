@@ -16,6 +16,7 @@ from memfw.context import SessionFeed, SessionSummary, SlotUnavailable, TopicCat
 
 if TYPE_CHECKING:
     from memfw.conversations.store import ConversationSource
+    from memfw.core.vault_yaml import VaultYamlSnapshot
 
 #: ``merged_into`` hops followed before giving up (the ontology's own bound).
 _MAX_MERGE_HOPS = 16
@@ -26,6 +27,7 @@ def share_feed(
     app: str,
     *,
     source: ConversationSource | None = None,
+    vault_yaml: VaultYamlSnapshot | None = None,
     state: Path | Literal[False] | None = None,
 ) -> SessionFeed:
     """The latest sessions ``app`` may read, as handoff summaries.
@@ -50,7 +52,7 @@ def share_feed(
         caller = app.strip()
         if not caller or caller.lower() == OPERATOR:
             return []
-        share = open_share(root, caller, source=source, state=state)
+        share = open_share(root, caller, source=source, state=state, vault_yaml=vault_yaml)
         try:
             share.policy.scope(share.caller)
         except ConversationError:
@@ -80,7 +82,7 @@ def share_feed(
     return feed
 
 
-def concept_catalogue(root: Path) -> TopicCatalogue:
+def concept_catalogue(root: Path, *, vault_yaml: VaultYamlSnapshot | None = None) -> TopicCatalogue:
     """Active concepts by oid, each oid (merged ones too) mapped to the oid it counts for.
 
     Only ``status: active`` concepts that are not merged into another are
@@ -90,9 +92,10 @@ def concept_catalogue(root: Path) -> TopicCatalogue:
     raises (the slot is then ``degraded: error``).
     """
 
+    from memfw.core.ops_config import resolve_concepts_dir
     from memfw.ontology import load_concepts
 
-    concepts = load_concepts(root)
+    concepts = load_concepts(root, concepts_dir=resolve_concepts_dir(root, snapshot=vault_yaml))
     labels = {
         oid: concept.pref_label
         for oid, concept in concepts.items()

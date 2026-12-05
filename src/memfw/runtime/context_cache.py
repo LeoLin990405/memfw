@@ -50,6 +50,7 @@ from memfw.context import (
 from memfw.core.errors import MemfwError
 from memfw.core.models import MemoryDocument
 from memfw.core.repository import Repository
+from memfw.core.vault_yaml import VaultYamlGeneration
 
 #: Entries a default ``ContextCache`` keeps (one per tenant, policy, slot and scope).
 DEFAULT_MAX_ENTRIES = 256
@@ -57,12 +58,13 @@ DEFAULT_MAX_ENTRIES = 256
 
 @dataclass(frozen=True, slots=True)
 class CacheKey:
-    """Who the entry is for: tenant, filter policy, slot and scope (vault root, sources)."""
+    """Caller, filter policy, slot and scope (vault root, sources and clearance)."""
 
     tenant: str
     policy: str
     slot: str
     scope: tuple[str, tuple[str, ...]]
+    clearance: frozenset[str] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -72,6 +74,7 @@ class CachedIds:
     fingerprint: str
     ids: tuple[str, ...]
     versions: tuple[int, ...]
+    generation: VaultYamlGeneration | None = None
 
 
 class ContextCache:
@@ -196,6 +199,8 @@ def cached_core_candidates(
     policy: str,
     allowed_sources: tuple[str, ...],
     visible: Callable[[MemoryDocument], bool],
+    generation: VaultYamlGeneration | None = None,
+    clearance: frozenset[str] | None = None,
 ) -> CoreCandidates:
     """A ``CoreCandidates`` that serves the pool from ``cache`` while the vault is unchanged.
 
@@ -214,9 +219,13 @@ def cached_core_candidates(
             policy=policy,
             slot=CORE_SLOT,
             scope=(str(repository.root), tuple(allowed_sources)),
+            clearance=clearance,
         )
         entry = cache.get(key)
-        if entry is not None and entry.fingerprint == fingerprint:
+        if (
+            entry is not None and entry.fingerprint == fingerprint
+            and entry.generation == generation
+        ):
             pool = _reread(repository, entry)
             if pool is not None:
                 cache.record(hit=True)
@@ -230,6 +239,7 @@ def cached_core_candidates(
             key,
             CachedIds(
                 fingerprint=fingerprint,
+                generation=generation,
                 ids=tuple(document.id for document in pool),
                 versions=tuple(document.version for document in pool),
             ),

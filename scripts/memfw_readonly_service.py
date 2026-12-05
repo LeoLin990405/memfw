@@ -1530,7 +1530,7 @@ def context_v3(
     """v3 ``/context``: the ``memory_context`` v2 pack (``core`` slot), read-only."""
 
     base = Path(root).expanduser().resolve()
-    if not (base / "vault.yaml").is_file():
+    if not os.path.lexists(base / "vault.yaml"):
         raise _internal()
     version = payload.get("v", 2)
     if type(version) is not int or version != 2:
@@ -1568,6 +1568,8 @@ def context_v3(
             limit_tokens=limit_tokens,
             if_version=if_version,
         )
+    except module.VaultYamlReadError:
+        raise ServiceError(500, "config_error", code="config_error") from None
     except ValueError as exc:
         # Inputs were checked above; anything left is the vault, not the caller.
         raise _internal() from exc

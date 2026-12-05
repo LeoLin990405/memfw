@@ -2032,12 +2032,11 @@ class Runtime:
         policy = self._filter_policy(
             policy_name, source=source, include_history=include_history, as_of=as_of
         )
+        vault_yaml = self.vault_yaml_snapshot(repository.root) if vault_yaml is None else vault_yaml
+        vault_yaml.checked_config()
         self.ensure_index(repository)
         moment = now if now is not None else datetime.now(UTC)
-        wiring = (
-            self.recall_wiring(repository, vault_yaml=vault_yaml)
-            if vault_yaml is not None else None
-        )
+        wiring = self.recall_wiring(repository, vault_yaml=vault_yaml)
         return open_question_labels_for(
             repository,
             memory_ids,
@@ -2053,6 +2052,7 @@ class Runtime:
         *,
         app: str | None,
         policy_name: str = "strict",
+        vault_yaml: VaultYamlSnapshot | None = None,
         allow_operator: bool = False,
         now: datetime | None = None,
     ) -> dict[str, Any]:
@@ -2077,14 +2077,17 @@ class Runtime:
         from .corroboration import open_question_queue
 
         policy = self._filter_policy(policy_name, source="", include_history=False, as_of=None)
+        vault_yaml = self.vault_yaml_snapshot(repository.root) if vault_yaml is None else vault_yaml
+        vault_yaml.checked_config()
         self.ensure_index(repository)
         moment = now if now is not None else datetime.now(UTC)
         # ``lifecycle_source`` set: questions and conflicts are judged with the
         # meta-index lifecycle (as ``two_stage``); unset, the vault alone.
-        lifecycle = self.configured_lifecycle(repository)
+        wiring = self.recall_wiring(repository, vault_yaml=vault_yaml)
+        lifecycle = self.configured_lifecycle(repository, wiring=wiring)
 
         def keep(document: MemoryDocument) -> bool:
-            if not self._visible(document):
+            if not self._visible(document, vault_yaml=vault_yaml):
                 return False
             return evaluate(document_meta(document, lifecycle), policy, now=moment).kept
 
@@ -2094,6 +2097,7 @@ class Runtime:
             [item for item in questions if keep(item)],
             app=app,
             visible=keep,
+            vault_yaml=vault_yaml,
             allow_operator=allow_operator,
         )
         if self.clearance is not None:
@@ -2103,16 +2107,18 @@ class Runtime:
                 row["conflicts"] = [
                     memory_id
                     for memory_id in row["conflicts"]
-                    if self._conflict_shown(repository, memory_id)
+                    if self._conflict_shown(repository, memory_id, vault_yaml=vault_yaml)
                 ]
         return queue
 
-    def _conflict_shown(self, repository: Repository, memory_id: str) -> bool:
+    def _conflict_shown(
+        self, repository: Repository, memory_id: str, *, vault_yaml: VaultYamlSnapshot,
+    ) -> bool:
         try:
             document = repository.get(memory_id)
         except (MemfwError, OSError, UnicodeDecodeError, ValueError):
             return False
-        return self.privacy_admits(document)
+        return self.privacy_admits(document, vault_yaml=vault_yaml)
 
     # --- memory_context (C1) ---------------------------------------------------
 
@@ -2161,13 +2167,16 @@ class Runtime:
 
     _visible = _legacy__visible
 
-    def _context_visible(self, document: MemoryDocument) -> bool:
+    def _context_visible(
+        self, document: MemoryDocument, *, vault_yaml: VaultYamlSnapshot,
+    ) -> bool:
         """Context visibility excludes change events in addition to ``self._visible``."""
 
-        return self._visible(document) and not is_change_event(document)
+        return self._visible(document, vault_yaml=vault_yaml) and not is_change_event(document)
 
     def context_keep(
-        self, policy_name: str, *, now: datetime, repository: Repository | None = None
+        self, policy_name: str, *, now: datetime, repository: Repository | None = None,
+        vault_yaml: VaultYamlSnapshot | None = None,
     ) -> Keep:
         """Who may see a memory in a context pack under ``policy_name``.
 
@@ -2185,26 +2194,36 @@ class Runtime:
 
         if policy_name not in RECALL_POLICIES:
             raise ValueError("unknown policy")
+        if vault_yaml is None:
+            vault_yaml = self.vault_yaml_snapshot(repository.root if repository else self.root)
+        vault_yaml.checked_config()
         if policy_name == "compat_fts":
-            return self._context_visible
+            return partial(self._context_visible, vault_yaml=vault_yaml)
         # Imported here so callers that never use strict never load them.
         from memfw.recall import FilterPolicy, evaluate
         from memfw.recall.builtin import document_meta
 
         rules = FilterPolicy(tenant=self.tenant, allowed_sources=tuple(self.allowed_sources))
-        lifecycle = self.configured_lifecycle(repository)
+        wiring = self.recall_wiring(repository, vault_yaml=vault_yaml)
+        lifecycle = self.configured_lifecycle(repository, wiring=wiring)
 
         def keep(document: MemoryDocument) -> bool:
-            if not self.privacy_admits(document):
+            if not self.privacy_admits(document, vault_yaml=vault_yaml):
                 return False
             return evaluate(document_meta(document, lifecycle), rules, now=now).kept
 
         return keep
 
-    def context_v1(self, repository: Repository, *, limit_tokens: Any) -> dict[str, Any]:
+    def context_v1(
+        self, repository: Repository, *, limit_tokens: Any,
+        vault_yaml: VaultYamlSnapshot | None = None,
+    ) -> dict[str, Any]:
         """The original ``memory_context`` payload for the caller's open vault."""
 
-        return core_context_v1(repository, keep=self._context_visible, limit_tokens=limit_tokens)
+        vault_yaml = self.vault_yaml_snapshot(repository.root) if vault_yaml is None else vault_yaml
+        vault_yaml.checked_config()
+        keep = partial(self._context_visible, vault_yaml=vault_yaml)
+        return core_context_v1(repository, keep=keep, limit_tokens=limit_tokens)
 
     def context_health(self, payload: dict[str, Any]) -> dict[str, Any]:
         """``retrieval_health`` of a ``memory_context`` v=2 payload (its slots' codes).
@@ -2220,14 +2239,17 @@ class Runtime:
 
         return self.options().context_current
 
-    def context_slot_names(self) -> tuple[str, ...]:
+    def context_slot_names(self, *, vault_yaml: VaultYamlSnapshot | None = None) -> tuple[str, ...]:
         """The slots ``memory_context`` knows: ``SLOT_NAMES``, plus ``current`` when enabled."""
 
-        if self.context_current_enabled():
+        if self.options(vault_yaml=vault_yaml).context_current:
             return (*SLOT_NAMES, CURRENT_SLOT)
         return SLOT_NAMES
 
-    def context_slots_request(self, v: int, slots: object) -> tuple[str, ...]:
+    def context_slots_request(
+        self, v: int, slots: object, *,
+        read_snapshot: Callable[[], VaultYamlSnapshot] | None = None,
+    ) -> tuple[str, ...]:
         """Validate ``memory_context`` ``slots`` for version ``v`` (see ``memfw.context``).
 
         ``current`` is a known name only while it is enabled; off, it is
@@ -2238,7 +2260,12 @@ class Runtime:
         # ``SLOT_NAMES``: every request valid before U6 takes the same path.
         if not isinstance(slots, list) or all(name in SLOT_NAMES for name in slots):
             return slots_request(v, slots)
-        return slots_request(v, slots, self.context_slot_names())
+        snapshot = read_snapshot() if read_snapshot is not None else self.vault_yaml_snapshot()
+        # Validate request syntax first. The caller reports a rejected snapshot
+        # after validating if_version, even when the request names current.
+        known = ((*SLOT_NAMES, CURRENT_SLOT) if snapshot.error_code
+                 else self.context_slot_names(vault_yaml=snapshot))
+        return slots_request(v, slots, known)
 
     @staticmethod
     def context_if_version_request(v: int, if_version: object) -> str | None:
@@ -2247,7 +2274,8 @@ class Runtime:
         return if_version_request(v, if_version)
 
     def context_slot_provider(
-        self, name: str, repository: Repository, *, keep: Keep, app: str, policy_name: str = ""
+        self, name: str, repository: Repository, *, keep: Keep, app: str, policy_name: str = "",
+        vault_yaml: VaultYamlSnapshot | None = None,
     ) -> ContextSlotProvider:
         """The provider of slot ``name`` for one call (a seam for tests).
 
@@ -2263,6 +2291,8 @@ class Runtime:
         """
 
         root = repository.root
+        vault_yaml = self.vault_yaml_snapshot(root) if vault_yaml is None else vault_yaml
+        vault_yaml.checked_config()
         if name == CORE_SLOT:
             if self.context_cache is None or not policy_name:
                 return CoreSlotProvider(repository, keep)
@@ -2271,17 +2301,19 @@ class Runtime:
                 tenant=self.tenant,
                 policy=policy_name,
                 allowed_sources=tuple(self.allowed_sources),
-                visible=self._context_visible,
+                visible=partial(self._context_visible, vault_yaml=vault_yaml),
+                clearance=self.clearance,
+                generation=vault_yaml.generation,
             )
             return CoreSlotProvider(repository, keep, candidates=candidates)
         if name == HANDOFF_SLOT:
-            return HandoffSlotProvider(share_feed(root, app))
+            return HandoffSlotProvider(share_feed(root, app, vault_yaml=vault_yaml))
         if name == TOPICS_SLOT:
-            return TopicsSlotProvider(Repository(root), keep, lambda: concept_catalogue(root))
+            catalogue = partial(concept_catalogue, root, vault_yaml=vault_yaml)
+            return TopicsSlotProvider(Repository(root), keep, catalogue)
         if name == CURRENT_SLOT:
-            return CurrentSlotProvider(
-                Repository(root), keep, ttl_days=self.options().current_ttl_days
-            )
+            ttl_days = self.options(vault_yaml=vault_yaml).current_ttl_days
+            return CurrentSlotProvider(Repository(root), keep, ttl_days=ttl_days)
         raise ValueError("unknown slot")
 
     def context_pack(
@@ -2293,6 +2325,7 @@ class Runtime:
         now: datetime | None = None,
         slots: Sequence[str] = DEFAULT_SLOTS,
         app: str = "",
+        vault_yaml: VaultYamlSnapshot | None = None,
     ) -> ContextPack:
         """The ``memory_context`` v2 pack for the caller's open vault.
 
@@ -2308,15 +2341,23 @@ class Runtime:
         ``current`` is known only while ``context_current_enabled()``.
         """
 
-        moment = now if now is not None else datetime.now(UTC)
-        keep = self.context_keep(policy_name, now=moment, repository=repository)
+        if policy_name not in RECALL_POLICIES:
+            raise ValueError("unknown policy")
         names = tuple(slots)
-        known = SLOT_NAMES if set(names) <= set(SLOT_NAMES) else self.context_slot_names()
-        if not names or any(name not in known for name in names):
+        if not names or any(name not in (*SLOT_NAMES, CURRENT_SLOT) for name in names):
             raise ValueError("unknown slot")
+        vault_yaml = self.vault_yaml_snapshot(repository.root) if vault_yaml is None else vault_yaml
+        vault_yaml.checked_config()
+        if CURRENT_SLOT in names and not self.options(vault_yaml=vault_yaml).context_current:
+            raise ValueError("unknown slot")
+        moment = now if now is not None else datetime.now(UTC)
+        keep = self.context_keep(
+            policy_name, now=moment, repository=repository, vault_yaml=vault_yaml,
+        )
         providers = [
             self.context_slot_provider(
-                name, repository, keep=keep, app=app, policy_name=policy_name
+                name, repository, keep=keep, app=app, policy_name=policy_name,
+                vault_yaml=vault_yaml,
             )
             for name in names
         ]

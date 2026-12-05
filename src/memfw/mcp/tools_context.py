@@ -7,6 +7,7 @@ U6: the optional ``current`` slot is listed (``tools/list`` slots enum,
 from __future__ import annotations
 
 import json
+from functools import cache
 from typing import Any
 
 from memfw.mcp.base import GatewayBase
@@ -22,6 +23,7 @@ from memfw.mcp.schema import (
     memory_context_tool_with_current,
 )
 from memfw.runtime.usage import RuntimeOptions
+from memfw.runtime.vault_yaml import VaultYamlSnapshot
 
 
 class ResourceQueryError(ValueError):
@@ -39,6 +41,7 @@ class ContextTools(GatewayBase):
         policy: str | None = "compat_fts",
         slots: Any = None,
         if_version: Any = None,
+        vault_yaml: VaultYamlSnapshot | None = None,
     ) -> dict[str, Any]:
         """``memory_context``. v1 (default): the original payload, unchanged.
 
@@ -54,18 +57,27 @@ class ContextTools(GatewayBase):
         """
 
         version, policy_name = self.runtime.context_request(v, policy)
-        names = self.runtime.context_slots_request(version, slots)
+
+        @cache
+        def request_snapshot() -> VaultYamlSnapshot:
+            return self.runtime.vault_yaml_snapshot() if vault_yaml is None else vault_yaml
+
+        names = self.runtime.context_slots_request(version, slots, read_snapshot=request_snapshot)
         expected = self.runtime.context_if_version_request(version, if_version)
         caller_app = self._effective_caller_app()
-        repository = self._repo()
+        snapshot = request_snapshot()
+        repository = self.runtime.open_repository(vault_yaml=snapshot)
         if version == 1:
-            return self.runtime.context_v1(repository, limit_tokens=limit_tokens)
+            return self.runtime.context_v1(
+                repository, limit_tokens=limit_tokens, vault_yaml=snapshot,
+            )
         pack = self.runtime.context_pack(
             repository,
             policy_name=policy_name,
             limit_tokens=int(limit_tokens),
             slots=names,
             app=caller_app,
+            vault_yaml=snapshot,
         )
         if expected is not None and pack.pack_version == expected:
             return {
@@ -127,9 +139,14 @@ class ContextTools(GatewayBase):
             return None
         rest = uri[len(CONTEXT_RESOURCE_PREFIX) :]
         slot, has_query, query = rest.partition("?")
+        snapshot = None
         if slot in CONTEXT_SLOTS:
             policy = RESOURCE_POLICIES[slot]
-        elif slot == CURRENT_CONTEXT_SLOT and self.context_current_enabled():
+        elif slot == CURRENT_CONTEXT_SLOT:
+            snapshot = self.runtime.vault_yaml_snapshot()
+            snapshot.checked_config()
+            if not self.runtime.options(vault_yaml=snapshot).context_current:
+                return None
             policy = CURRENT_RESOURCE_POLICY
         else:
             return None
@@ -142,7 +159,9 @@ class ContextTools(GatewayBase):
             self.runtime.context_if_version_request(2, if_version)
         except ValueError as exc:
             raise ResourceQueryError(str(exc)) from exc
-        payload = self.context(v=2, policy=policy, slots=[slot], if_version=if_version)
+        payload = self.context(
+            v=2, policy=policy, slots=[slot], if_version=if_version, vault_yaml=snapshot,
+        )
         return {
             "contents": [
                 {
