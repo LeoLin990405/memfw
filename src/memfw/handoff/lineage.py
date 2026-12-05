@@ -88,16 +88,18 @@ def annotate_pack(pack: dict[str, Any], vault: Path | None) -> dict[str, Any]:
     if needles:
         # An admitted body can quote a withheld one. Scrub after it is attached.
         _redact(pack, needles)
-    if short_withheld or _leaks(pack, needles):
+    forced_private = short_withheld or _leaks(pack, needles)
+    if forced_private:
         # A trimmed quote survived, or a withheld body was too short to scrub.
         pack["privacy"] = "local-private"
     else:
         pack["privacy"] = inherited_privacy(item["privacy"] for item in included)
     cap = pack.get("max_bytes")
     if isinstance(cap, int) and json_size(pack) > cap:
-        # The privacy field stays: the spec requires it. The memory list is derived.
+        # The memory list is derived. A forced local-private label stays: dropping
+        # it would leave an unscubbed body in a pack that no longer says so.
         pack.pop("memories", None)
-        if json_size(pack) > cap:
+        if json_size(pack) > cap and not forced_private:
             pack.pop("privacy", None)
     return pack
 
