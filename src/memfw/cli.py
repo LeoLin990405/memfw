@@ -3522,6 +3522,34 @@ def _privacy_setting(root: Path, key: str, level: str | None, current: str | Non
     typer.echo(json.dumps({key: value, "configured": True}, sort_keys=True))
 
 
+@privacy_app.command("audit")
+def privacy_audit(
+    root: Annotated[Path, typer.Option("--root", "-r")] = Path("."),
+    as_json: Annotated[
+        bool,
+        typer.Option("--json", help="Print the impact counts as JSON"),
+    ] = False,
+) -> None:
+    """Count memories a remote clearance would lose under the unified privacy rule.
+
+    Read-only. The JSON has one count per remote entrance and no ids, titles,
+    bodies, or paths. The count is the same at every entrance: it compares the
+    historical fail-open reading with the unified reading, not a live diff of
+    exits that already hid a missing key.
+    """
+
+    del as_json
+    from .core.privacy_audit import audit_report
+
+    repository = _repo(root)
+    typer.echo(
+        json.dumps(
+            audit_report(repository.root, repository.legacy_privacy_default()),
+            sort_keys=True,
+        )
+    )
+
+
 @privacy_app.command("legacy-default")
 def privacy_legacy_default(
     level: Annotated[
