@@ -84,3 +84,31 @@ def test_fleet_admission_uses_one_policy_generation(tmp_path, monkeypatch, capsy
         denied()
         assert len(accepted) == 1
     denied()
+
+
+def test_fleet_status_counts_with_the_accepted_privacy_and_wiring(tmp_path, monkeypatch, capsys):
+    repo = Repository(tmp_path / "vault")
+    repo.init()
+    repo.configure({**repo.read_config(), "legacy_privacy_default": "public"})
+    repo.add("Fixture", "Fixture", memory_id="fixture")
+    gateway = Gateway(repo.root, app="codex", clearance="public", fleet_compat=True)
+    read_snapshot = Runtime.vault_yaml_snapshot
+
+    def rotate(runtime, *args, **kwargs):
+        accepted = read_snapshot(runtime, *args, **kwargs)
+        repo.config_path.write_bytes(b"\xff")
+        return accepted
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Runtime, "vault_yaml_snapshot", rotate)
+        response = _rpc(
+            gateway, "tools/call", {"name": "memory_status", "arguments": {}}, capsys=capsys
+        )["result"]
+    assert not response.get("isError"), response
+    status = json.loads(response["content"][0]["text"])
+    assert status["memories"] == 1
+    assert not any(s.startswith("recall_adapter_error:") for s in status["issues"])
+    rejected = _rpc(
+        gateway, "tools/call", {"name": "memory_status", "arguments": {}}, capsys=capsys
+    )["result"]
+    assert rejected["content"] == [{"type": "text", "text": "config_error"}]

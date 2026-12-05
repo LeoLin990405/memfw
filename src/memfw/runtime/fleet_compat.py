@@ -2277,7 +2277,7 @@ class FleetCompatEngine:
         bound = self._bound_caller_app()
         return bound if bound else "unknown"
 
-    def _compat_visible_document(self, document: MemoryDocument) -> bool:
+    def _compat_visible_document(self, document: MemoryDocument, legacy_privacy: str) -> bool:
         if document.tenant != self._tenant:
             return False
         if self._allowed_sources and document.source not in self._allowed_sources:
@@ -2286,7 +2286,7 @@ class FleetCompatEngine:
             document.privacy,
             document.tags,
             present=None,
-            legacy=self._runtime.legacy_privacy(),
+            legacy=legacy_privacy,
             sensitivity=document.top_level_sensitivity,
         )
         return bool(admits(self._active_clearance(), level))
@@ -3239,11 +3239,11 @@ class FleetCompatEngine:
             read_pipeline_state_summary,
         )
 
-        snapshot = self._runtime.vault_yaml_snapshot()
-        cfg = _read_vault_yaml_safe(self._root, snapshot)
-        repository = self._repo()
-        base: dict[str, Any] = dict(
-            vault_status(repository, visible=self._compat_visible_document)
+        repository, snapshot = self._memory_request_config()
+        cfg = snapshot.config or {}
+        legacy_privacy = legacy_default_from_config(cfg)
+        base = vault_status(
+            repository, visible=lambda doc: self._compat_visible_document(doc, legacy_privacy),
         )
         candidates, oldest_age_days = self._candidates_stats_with_age(repository)
 
@@ -3270,7 +3270,7 @@ class FleetCompatEngine:
 
         wiring = None
         try:
-            wiring = self._runtime.recall_wiring(repository)
+            wiring = self._runtime.recall_wiring(repository, vault_yaml=snapshot)
         except RecallAdapterError as exc:
             safe_code = _safe_health_label(str(exc.code), default="bad_config")
             issues.append(f"recall_adapter_error:{safe_code}")
@@ -3278,7 +3278,7 @@ class FleetCompatEngine:
             issues.append("recall_adapter_error:bad_config")
 
         if wiring is not None:
-            lifecycle, wiring_failed = self._load_lifecycle_strict(repository)
+            lifecycle, wiring_failed = self._load_lifecycle_strict(repository, wiring=wiring)
             if wiring.lifecycle_source is not None or lifecycle is not None:
                 if wiring_failed or lifecycle is None or lifecycle.unreadable:
                     issues.append("index_stale:meta_index:0h")
@@ -3299,7 +3299,7 @@ class FleetCompatEngine:
 
         adapter_summaries: list[dict[str, Any]] = []
         try:
-            adapters = self._runtime.recall_adapters(repository)
+            adapters = self._runtime.recall_adapters(repository, vault_yaml=snapshot)
         except RecallAdapterError as exc:
             adapters = ()
             safe_code = _safe_health_label(str(exc.code), default="bad_config")
