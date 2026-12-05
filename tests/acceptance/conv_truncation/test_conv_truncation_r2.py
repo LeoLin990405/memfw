@@ -10,10 +10,12 @@ synthetic key is not a credential.
 The new behaviour is marked ``xfail(strict=False)`` as the planner asked: on
 the baseline ``f834ba61`` the tests go red (xfailed, some parametrizations
 xpass where the baseline already enforces part of the rule), and once the
-change lands they turn xpass without failing the run.  The invariant half of
-the stop-with-null control, the negative-rate rejection, and the zero rates
-(with and without a zero cost budget) keep their behaviour on the baseline,
-so those stay plain.
+change lands they turn xpass without failing the run.  Both halves of the
+stop-with-null control (the invariant half and the code-name half, which
+asserts the ``DeepSeekError`` family form per the planner's Q43-1 ruling
+appended to spec.md), the negative-rate rejection, and the zero rates (with
+and without a zero cost budget) keep their behaviour on the baseline, so
+those stay plain.
 """
 
 from __future__ import annotations
@@ -218,14 +220,7 @@ def test_stop_reply_with_null_content_is_not_recorded_as_truncated(
         assert "truncated" not in report.errors, report.errors
 
 
-@pytest.mark.xfail(
-    strict=False,
-    reason=(
-        "conv-trunc: the public form stays DeepSeekError, "
-        "not the bad_response the addendum names"
-    ),
-)
-def test_stop_reply_with_null_content_keeps_the_bad_response_form(
+def test_stop_reply_with_null_content_keeps_the_deepseek_error_form(
     fake_endpoint: support.FakeEndpoint,
     worker_setup: support.WorkerSetup,
     monkeypatch: pytest.MonkeyPatch,
@@ -236,12 +231,16 @@ def test_stop_reply_with_null_content_keeps_the_bad_response_form(
     is not in spec.md: it comes from the dispatch card's control clause and
     design.md I3.
 
-    The addendum keeps the stop-with-null failure under the code
-    ``bad_response``.  The job row must carry that code and the observed
-    public surface (report errors and job rows) must contain it.  Neither the
-    baseline (job row ``deepseekerror``) nor the delivered tip (job row
-    ``DeepSeekError``) has produced it; the marker stays until the planner
-    rules on the public form.
+    Planner ruling Q43-1 (2026-12-04, appended to spec.md): the
+    ``bad_response`` the addendum names is the adapter's internal reply-error
+    reason, not a public code literal.  The worker publicly records the
+    exception type name, the existing ``DeepSeekError`` form.  The job row
+    must carry that form and the observed public surface (report errors and
+    job rows) must contain it.  Measured directly from the raw DB and report,
+    both refs record ``DeepSeekError`` (rev43's "baseline lower-cased" note
+    was a misread of a lower-cased failure surface and has been corrected);
+    the ruling keeps the case per the current implementation, so the
+    assertions stay case-insensitive as a belt-and-braces measure.
     """
     monkeypatch.setenv("DEEPSEEK_API_KEY", support.SYNTHETIC_KEY)
     fake_endpoint.finish_reason = "stop"
@@ -252,9 +251,9 @@ def test_stop_reply_with_null_content_keeps_the_bad_response_form(
     )
     surface = _with_job_rows(surface, worker_setup)
 
-    assert "bad_response" in surface, surface
+    assert "deepseekerror" in surface, surface
     rows = support.job_rows(worker_setup)
-    assert rows and rows[0]["error"].lower() == "bad_response", rows
+    assert rows and rows[0]["error"].lower() == "deepseekerror", rows
 
 
 @pytest.mark.parametrize(
