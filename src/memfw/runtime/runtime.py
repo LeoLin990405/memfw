@@ -330,7 +330,7 @@ class Runtime:
 
         if repository is None:
             repository = self.open_repository()
-        ensure_search_index(repository)
+        ensure_search_index(repository, initialize_vault=False)
 
     def open_repository(self, *, vault_yaml: VaultYamlSnapshot | None = None) -> Repository:
         """Open the existing vault at ``root``; never create one.
@@ -341,7 +341,7 @@ class Runtime:
         its current target on every call; the Runtime never keeps one open.
         """
 
-        root = self.root
+        root = (vault_yaml.vault_root if vault_yaml is not None else None) or self.root
         metadata = inspect_vault_yaml(root) if vault_yaml is None else vault_yaml
         if metadata.error_code:
             raise VaultYamlReadError(metadata.error_code)
@@ -384,13 +384,19 @@ class Runtime:
     ) -> VaultYamlSnapshot:
         """Share a parsed generation after checking file identity and readability."""
 
-        root = self.root if root is None else root
+        try:
+            root = (self.root if root is None else root).expanduser().resolve()
+        except (OSError, RuntimeError, ValueError):
+            return VaultYamlSnapshot(error_code="config_unreadable")
         with self._vault_yaml_lock:
             observed = inspect_vault_yaml(root)
             if observed.error_code or observed.generation is None:
                 return observed
             cached = self._vault_yaml_cache
-            if cached is not None and cached.generation == observed.generation:
+            if (
+                cached is not None and cached.vault_root == root
+                and cached.generation == observed.generation
+            ):
                 if cached is startup_snapshot:
                     return cached
                 current_generation, error = verify_readable_generation(root)
@@ -404,6 +410,7 @@ class Runtime:
                 return snapshot
             if (
                 snapshot.generation != observed.generation
+                or snapshot.vault_root != root
                 or inspect_vault_yaml(root).generation != observed.generation
             ):
                 return VaultYamlSnapshot(error_code="config_unreadable")

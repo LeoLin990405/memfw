@@ -773,6 +773,7 @@ def _retriever(
     record = runtime.record_access(vault_yaml=vault_yaml)
     return MemoryHybridRetriever(
         repository,
+        initialize_vault=False,
         embedder=runtime.embedder,
         tenant=runtime.tenant,
         entity_enabled=runtime.entity_enabled,

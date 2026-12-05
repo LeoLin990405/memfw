@@ -1106,6 +1106,7 @@ class HybridProvider:
 
         retriever = MemoryHybridRetriever(
             Repository(self.root),
+            initialize_vault=self._vault_yaml is None,
             embedder=self.embedder,
             tenant=tenant,
             entity_enabled=self.entity_enabled,

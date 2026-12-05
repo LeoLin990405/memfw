@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -38,6 +38,8 @@ class VaultYamlReadError(IntegrityError):
 class VaultYamlSnapshot(ParsedVaultYaml):
     """One parsed document or its fixed read diagnostic."""
 
+    vault_root: Path | None = field(default=None, repr=False, compare=False)
+
     def checked_config(self) -> dict[str, Any] | None:
         """Preserve the distinction between an absent document and a read failure."""
         if self.error_code:
@@ -65,8 +67,12 @@ def read_vault_yaml_bytes(root: Path) -> bytes | None:
 
 def read_vault_yaml(root: Path) -> VaultYamlSnapshot:
     """Read regular UTF-8 YAML with one bounded, no-follow file descriptor."""
-    parsed = read_document(root, yaml)
-    return VaultYamlSnapshot(parsed.config, parsed.error_code, parsed.generation)
+    try:
+        vault_root = root.expanduser().resolve()
+    except (OSError, RuntimeError, ValueError):
+        return VaultYamlSnapshot(error_code="config_unreadable")
+    parsed = read_document(vault_root, yaml)
+    return VaultYamlSnapshot(parsed.config, parsed.error_code, parsed.generation, vault_root)
 
 
 __all__ = [

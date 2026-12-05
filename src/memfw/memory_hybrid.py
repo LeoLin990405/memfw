@@ -136,8 +136,10 @@ class MemoryHybridRetriever:
         admit: Callable[[MemoryDocument], bool] | None = None,
         embedding_allow_remote: bool = False,
         legacy_privacy_default: str | None = None,
+        initialize_vault: bool = True,
     ) -> None:
         self.repository = repository
+        self._initialize_vault = initialize_vault
         self.embedder = embedder
         self.record_access = record_access
         self.autowarm = autowarm
@@ -277,7 +279,8 @@ class MemoryHybridRetriever:
         }
 
     def rebuild(self) -> dict[str, Any]:
-        self.repository.init()
+        if self._initialize_vault:
+            self.repository.init()
         self._legacy = None
         tombstones = self._load_rebuild_tombstones()
         documents = self.repository.list() if os.environ.get("MEMFW_CATALOG_DB") else []
@@ -695,7 +698,8 @@ class MemoryHybridRetriever:
 
         if not query.strip():
             raise ValueError("query required")
-        self.repository.init()
+        if self._initialize_vault:
+            self.repository.init()
         if mode not in {"fts", "hybrid", "vector"}:
             raise ValueError("mode must be fts, hybrid or vector")
         started = time.perf_counter()
