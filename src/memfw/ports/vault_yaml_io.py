@@ -37,8 +37,17 @@ def _unique_mapping(loader: Any, node: Any, deep: bool = False) -> dict[Any, Any
 
 
 def _config_mapping(loader: Any, node: Any, deep: bool = False) -> dict[Any, Any]:
-    # PyYAML's flatten_mapping mutates the nodes and loses which keys were
-    # explicit. Keep merge defaults separate until the mapping is complete.
+    if node.id != "mapping":
+        raise ValueError("expected a YAML mapping")
+    # Merge operates on a source node's pairs, even for a tagged set. Cache
+    # those pairs separately from PyYAML's constructed (possibly set) value.
+    cache: dict[Any, dict[Any, Any] | None] = vars(loader).setdefault("_vault_mapping_cache", {})
+    if node in cache:
+        result = cache[node]
+        if result is None:
+            raise ValueError("recursive YAML merge")
+        return result
+    cache[node] = None
     defaults: dict[Any, Any] | None = None
     mapping: dict[Any, Any] = {}
     for key_node, value_node in node.value:
@@ -48,9 +57,7 @@ def _config_mapping(loader: Any, node: Any, deep: bool = False) -> dict[Any, Any
             defaults = {}
             bases = value_node.value if value_node.id == "sequence" else [value_node]
             for base in reversed(bases):
-                if base.id != "mapping":
-                    raise ValueError("expected a YAML mapping to merge")
-                defaults.update(loader.construct_object(base, deep=deep))
+                defaults.update(loader.construct_mapping(base, deep=deep))
             continue
         # PyYAML treats the YAML 1.1 value key (=) as a string in mappings.
         key = (
@@ -60,7 +67,9 @@ def _config_mapping(loader: Any, node: Any, deep: bool = False) -> dict[Any, Any
         if key in mapping:
             raise ValueError("duplicate YAML key")
         mapping[key] = loader.construct_object(value_node, deep=deep)
-    return mapping if defaults is None else defaults | mapping
+    result = mapping if defaults is None else defaults | mapping
+    cache[node] = result
+    return result
 
 
 @lru_cache(maxsize=2)
@@ -70,8 +79,12 @@ def unique_loader(
     """Create the caller's SafeLoader variant with duplicate mapping keys rejected."""
 
     loader: Any = type("UniqueSafeLoader", (base,), {})
-    constructor = _config_mapping if allow_merge_overrides else _unique_mapping
-    loader.add_constructor(mapping_tag, constructor)
+    if allow_merge_overrides:
+        # Tagged constructors (e.g. !!set) also call construct_mapping.
+        loader.construct_mapping = _config_mapping
+        loader.add_constructor(mapping_tag, _config_mapping)
+    else:
+        loader.add_constructor(mapping_tag, _unique_mapping)
     return cast(type[_Loader], loader)
 
 

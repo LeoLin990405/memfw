@@ -441,12 +441,26 @@ def fold_temporal_aliases(data: dict[str, Any], *, strict: bool = True) -> dict[
 class _StandaloneVaultLoader(yaml.SafeLoader):
     """The vault's duplicate-key policy for standalone deployments."""
 
+    def construct_mapping(
+        self, node: yaml.nodes.MappingNode, deep: bool = False,
+    ) -> dict[Any, Any]:
+        return _standalone_unique_mapping(self, node, deep)
+
 
 def _standalone_unique_mapping(
     loader: yaml.SafeLoader, node: yaml.nodes.MappingNode, deep: bool = False,
 ) -> dict[Any, Any]:
-    # PyYAML's flatten_mapping mutates the nodes and loses which keys were
-    # explicit. Keep merge defaults separate until the mapping is complete.
+    if not isinstance(node, yaml.nodes.MappingNode):
+        raise ValueError("expected a YAML mapping")
+    # Match the wheel reader: construct a merge source from its mapping pairs
+    # independently of the value PyYAML constructs for its tag.
+    cache: dict[Any, dict[Any, Any] | None] = vars(loader).setdefault("_vault_mapping_cache", {})
+    if node in cache:
+        result = cache[node]
+        if result is None:
+            raise ValueError("recursive YAML merge")
+        return result
+    cache[node] = None
     defaults: dict[Any, Any] | None = None
     mapping: dict[Any, Any] = {}
     for key_node, value_node in node.value:
@@ -462,7 +476,7 @@ def _standalone_unique_mapping(
             for base in reversed(bases):
                 if not isinstance(base, yaml.nodes.MappingNode):
                     raise ValueError("expected a YAML mapping to merge")
-                defaults.update(loader.construct_object(base, deep=deep))
+                defaults.update(loader.construct_mapping(base, deep=deep))
             continue
         # PyYAML treats the YAML 1.1 value key (=) as a string in mappings.
         key = (
@@ -472,7 +486,9 @@ def _standalone_unique_mapping(
         if key in mapping:
             raise ValueError("duplicate YAML key")
         mapping[key] = loader.construct_object(value_node, deep=deep)
-    return mapping if defaults is None else defaults | mapping
+    result = mapping if defaults is None else defaults | mapping
+    cache[node] = result
+    return result
 
 
 _StandaloneVaultLoader.add_constructor(
