@@ -1,0 +1,149 @@
+"""Protocol dispatch and tool discovery consume a single accepted configuration."""
+
+from __future__ import annotations
+
+import json
+import os
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from memfw.core.vault_yaml import VaultYamlSnapshot
+from memfw.index import MemoryIndex, proxies
+from memfw.mcp.server import Gateway
+from tests.test_attachment_search import _corpus, _enable
+
+
+def _request(gateway: Gateway, method: str, **params: Any) -> dict:
+    responses: list[dict] = []
+    gateway.respond = responses.append  # type: ignore[method-assign]
+    gateway.handle({"jsonrpc": "2.0", "id": 1, "method": method, "params": params})
+    return responses.pop()
+
+
+@pytest.mark.parametrize("name", ["memory_get", "memory_search", "tools/list", "handlers",
+                                   "attachment_get", "attachment_search", "memory_used"])
+def test_dispatch_uses_one_configuration(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str,
+) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path))
+    repo, ids = _corpus(tmp_path)
+    _enable(repo, originals=True)
+    config = repo.read_config()
+    config["runtime"] = {"usage": {"enabled": True}, "context": {"current": True}}
+    repo.configure(config)
+    repo.add("Calibration", "Synthetic runbook.", memory_id="fixture", privacy="public")
+    MemoryIndex(repo.index_path).rebuild(repo)
+    if name == "attachment_search":
+        assert proxies.ensure_proxy_index(repo, now=datetime.now(UTC)) is not None
+    gateway = Gateway(repo.root, fleet_compat=False)
+    read = gateway.runtime.vault_yaml_snapshot
+    reads = 0
+
+    def rotate(*args: Any, **kwargs: Any) -> VaultYamlSnapshot:
+        nonlocal reads
+        snapshot = read(*args, **kwargs)
+        reads += 1
+        if reads == 1:
+            repo.config_path.unlink()
+            os.mkfifo(repo.config_path)
+        return snapshot
+
+    monkeypatch.setattr(gateway.runtime, "vault_yaml_snapshot", rotate)
+    if name in {"tools/list", "handlers"}:
+        if name == "tools/list":
+            result = _request(gateway, name)["result"]
+            tools = {tool["name"]: tool for tool in result["tools"]}
+            context = tools["memory_context"]["inputSchema"]["properties"]["slots"]
+            assert "current" in context["items"]["enum"]
+            listed = tools.keys()
+        else:
+            listed = gateway.handlers().keys()
+        assert {"attachment_search", "attachment_get", "memory_used"} <= listed
+    else:
+        arguments = {
+            "memory_get": {"memory_id": "fixture"},
+            "memory_search": {"query": "Calibration", "mode": "fts"},
+            "attachment_search": {"query": "backup schedule"},
+            "attachment_get": {"id": ids["shared"], "original": "path"},
+            "memory_used": {"ids": ["fixture"], "session_ref": "test"},
+        }
+        result = _request(gateway, "tools/call", name=name, arguments=arguments[name])
+        assert "error" not in result, result
+        assert not result["result"]["isError"], result
+        data = json.loads(result["result"]["content"][0]["text"])
+        if name == "memory_search":
+            assert [row["id"] for row in data["results"]] == ["fixture"]
+        if name == "attachment_search":
+            assert {row["attachment_id"] for row in data["results"]} == set(ids.values())
+        if name == "attachment_get":
+            assert Path(data["original"]["path"]).is_file()
+    assert reads == 1
+
+
+def test_saved_optional_handler_refreshes_its_own_request(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path))
+    repo, ids = _corpus(tmp_path)
+    _enable(repo, originals=True)
+    gateway = Gateway(repo.root)
+    saved = gateway.handlers()["attachment_get"]
+    result = saved({"id": ids["shared"], "original": "path"})
+    assert Path(result["original"]["path"]).is_file()
+    config = repo.read_config()
+    config["mcp"]["attachments"] = False
+    repo.configure(config)
+    with pytest.raises((ValueError, PermissionError)):
+        saved({"id": ids["shared"], "original": "path"})
+
+@pytest.mark.parametrize("when", ["before", "after"])
+def test_stale_rebuild_does_not_leave_an_attachment_projection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, when: str,
+) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path))
+    repo, _ = _corpus(tmp_path)
+    _enable(repo)
+    gateway = Gateway(repo.root, fleet_compat=False)
+    path = proxies.proxy_index_path(repo)
+    assert not path.exists()
+
+    rotated = False
+
+    def rotate() -> None:
+        nonlocal rotated
+        if rotated:
+            return
+        with repo.config_path.open("ab") as handle:
+            handle.write(b"# replaced generation\n")
+        rotated = True
+
+    if when == "before":
+        active = proxies.active_proxies
+
+        def rotate_before(*args: Any, **kwargs: Any) -> Any:
+            rows = active(*args, **kwargs)
+            rotate()
+            return rows
+
+        monkeypatch.setattr(proxies, "active_proxies", rotate_before)
+    else:
+        replace = os.replace
+
+        def rotate_after(src: Path, dst: Path) -> None:
+            replace(src, dst)
+            if dst == path:
+                rotate()
+
+        monkeypatch.setattr(os, "replace", rotate_after)
+    result = _request(gateway, "tools/call", name="attachment_search",
+                      arguments={"query": "backup schedule"})
+    assert not result["result"]["isError"]
+    assert not path.exists()
+    assert json.loads(result["result"]["content"][0]["text"])["results"] == []
+    result = _request(gateway, "tools/call", name="attachment_search",
+                      arguments={"query": "backup schedule"})
+    assert path.is_file()
+    assert json.loads(result["result"]["content"][0]["text"])["results"]

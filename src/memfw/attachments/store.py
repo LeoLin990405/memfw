@@ -298,13 +298,19 @@ def _vault_id(host: RepositoryHost) -> str | None:
     return value if isinstance(value, str) else None
 
 
-def blob_store(host: RepositoryHost, *, create: bool = False) -> BlobStore | None:
+def blob_store(
+    host: RepositoryHost, *, create: bool = False, config: dict[str, Any] | None = None,
+) -> BlobStore | None:
     """This vault's blob store; ``None`` before the vault has a ``vault_id``."""
 
-    vault_id = _vault_id(host)
-    if vault_id is None:
+    if config is None:
+        if not host.config_path.exists():
+            return None
+        config = host.read_config()
+    vault_id = config.get(VAULT_ID_KEY)
+    if not isinstance(vault_id, str):
         return None
-    return BlobStore.open(_blob_root(host.read_config()), vault_id, vault=host.root, create=create)
+    return BlobStore.open(_blob_root(config), vault_id, vault=host.root, create=create)
 
 
 def _open_source(source: Path) -> tuple[int, os.stat_result]:
@@ -358,8 +364,10 @@ class AttachmentStoreMixin:
         cast(Any, self).configure(config)
         return str(config[VAULT_ID_KEY])
 
-    def attachment_blob_store(self: RepositoryHost, *, create: bool = False) -> BlobStore | None:
-        return blob_store(self, create=create)
+    def attachment_blob_store(
+        self: RepositoryHost, *, create: bool = False, config: dict[str, Any] | None = None,
+    ) -> BlobStore | None:
+        return blob_store(self, create=create, config=config)
 
     # -- writes -------------------------------------------------------------------
 

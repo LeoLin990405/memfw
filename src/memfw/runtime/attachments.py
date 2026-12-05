@@ -90,12 +90,12 @@ def exit_options(
     )
 
 
-def tools_enabled(runtime: Runtime) -> bool:
+def tools_enabled(runtime: Runtime, *, vault_yaml: VaultYamlSnapshot | None = None) -> bool:
+    snapshot = runtime.vault_yaml_snapshot() if vault_yaml is None else vault_yaml
     try:
-        repository = runtime.open_repository()
+        repository = runtime.open_repository(vault_yaml=snapshot)
     except (MemfwError, OSError, ValueError):
         return False
-    snapshot = runtime.vault_yaml_snapshot(repository.root)
     return exit_options(repository, snapshot=snapshot).attachments
 
 
@@ -139,7 +139,8 @@ def _proxy_meta(record: ProxyRecord, attachment: AttachmentRecord) -> dict[str, 
 
 
 def attachment_search(
-    runtime: Runtime, query: str, *, limit: int = 10, now: datetime | None = None
+    runtime: Runtime, query: str, *, limit: int = 10, now: datetime | None = None,
+    vault_yaml: VaultYamlSnapshot | None = None,
 ) -> dict[str, Any]:
     """Proxy segments matching ``query`` that the caller may see, best first."""
 
@@ -154,15 +155,18 @@ def attachment_search(
         raise ValueError("limit must be a positive integer")
     limit = min(limit, MAX_SEARCH_LIMIT)
     moment = now or datetime.now(UTC)
-    repository = runtime.open_repository()
+    if vault_yaml is None:
+        vault_yaml = runtime.vault_yaml_snapshot()
+    repository = runtime.open_repository(vault_yaml=vault_yaml)
     empty: dict[str, Any] = {"results": [], "recall": {}}
     if not _visible_scope(runtime):
         return empty
-    built = ensure_proxy_index(repository, now=moment)
+    built = ensure_proxy_index(repository, now=moment, vault_yaml=vault_yaml)
     if built is None:
         return empty
     coordinator = Coordinator(
-        [ProxyProvider(runtime.root, clearance=runtime.clearance, index_path=built.path)],
+        [ProxyProvider(repository.root, clearance=runtime.clearance, index_path=built.path,
+                       vault_yaml=vault_yaml)],
         resolvers={"attachment_segment": ProxySegmentResolver(built.path, tenant=runtime.tenant)},
         inflight=runtime.recall_inflight,
         total_timeout=runtime.total_timeout,
@@ -264,6 +268,7 @@ def attachment_get(
     offset: int = 0,
     length: int | None = None,
     now: datetime | None = None,
+    vault_yaml: VaultYamlSnapshot | None = None,
 ) -> dict[str, Any]:
     """One attachment's metadata, its active proxies' segments, and the original on request."""
 
@@ -280,7 +285,9 @@ def attachment_get(
             wanted = Locator.parse(locator)
         except ProxyFormatError as exc:
             raise ValueError(str(exc)) from None
-    repository = runtime.open_repository()
+    if vault_yaml is None:
+        vault_yaml = runtime.vault_yaml_snapshot()
+    repository = runtime.open_repository(vault_yaml=vault_yaml)
     missing = NotFoundError(f"Attachment not found: {identifier}")
     if not _visible_scope(runtime):
         raise missing
@@ -336,7 +343,8 @@ def attachment_get(
     payload["truncated"] = truncated
     if original is not None:
         payload["original"] = _original(
-            repository, attachment, mode=original, offset=offset, length=length
+            repository, attachment, mode=original, offset=offset, length=length,
+            vault_yaml=vault_yaml,
         )
     return payload
 
@@ -348,8 +356,9 @@ def _original(
     mode: str,
     offset: int,
     length: int | None,
+    vault_yaml: VaultYamlSnapshot,
 ) -> dict[str, Any]:
-    if not exit_options(repository).local_originals:
+    if not exit_options(repository, snapshot=vault_yaml).local_originals:
         raise PermissionError(
             "originals are not served: set mcp.local_originals: true in vault.yaml "
             "(local stdio clients only)"
@@ -368,7 +377,7 @@ def _original(
         raise ValueError(
             f"originals over {MAX_BYTES_MODE_ORIGINAL} bytes are served by path, not bytes"
         )
-    store = repository.attachment_blob_store()
+    store = repository.attachment_blob_store(config=vault_yaml.checked_config() or {})
     if store is None:
         raise IntegrityError("the vault has no blob store")
     path = store.path_for(attachment.sha256)

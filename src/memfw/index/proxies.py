@@ -67,7 +67,9 @@ from ..core.errors import IntegrityError, MemfwError, NotFoundError
 from ..core.local_data import VaultIdentity, ensure_private_dir, vault_identity
 from ..core.models import ATTACHMENT_EVENT_KINDS, Event, EventKind
 from ..core.repository import Repository
+from ..core.vault_yaml import VaultYamlSnapshot
 from ..ports.fts import run_fts_match
+from ..ports.vault_yaml_io import inspect_generation
 from .fts_terms import (
     fts_query_from_terms,
     jieba_segmenter,
@@ -292,7 +294,9 @@ class ProxyIndex:
         expected = _built_for(proxy_fingerprint(events, vault_id=vault_id), today)
         return meta.get("fingerprint") == expected
 
-    def rebuild(self, repository: Repository, *, today: date) -> int:
+    def rebuild(
+        self, repository: Repository, *, today: date, vault_yaml: VaultYamlSnapshot | None = None,
+    ) -> int:
         """Write a complete replacement (no vault lock); returns the segment count.
 
         The fingerprint is read before the proxies: a write that lands while
@@ -307,10 +311,17 @@ class ProxyIndex:
 
         temporary = self.path.with_name(f".{self.path.name}.{secrets.token_hex(8)}.tmp")
         # The identity and the fingerprint are read before the proxies.
-        identity = vault_identity(repository)
+        config = None if vault_yaml is None else vault_yaml.checked_config() or {}
+        identity = vault_identity(repository, config=config)
         fingerprint = _built_for(
-            proxy_fingerprint(repository.events(), vault_id=_vault_id(repository)), today
+            proxy_fingerprint(repository.events(), vault_id=identity.vault_id), today
         )
+
+        def can_publish() -> bool:
+            return vault_yaml is None or inspect_generation(repository.root) == (
+                vault_yaml.generation, "",
+            )
+
         rows = active_proxies(repository, today=today)
         tokenizer = "trigram" if _supports_trigram() else "unicode61"
         segment: Callable[[str], list[str]] | None = (
@@ -375,6 +386,9 @@ class ProxyIndex:
             os.chmod(temporary, 0o600)
             with temporary.open("rb") as stream:
                 os.fsync(stream.fileno())
+            if not can_publish():
+                temporary.unlink()
+                return 0
             os.replace(temporary, self.path)
         except BaseException:
             if connection is not None:
@@ -385,10 +399,9 @@ class ProxyIndex:
         # may have dropped the index already; the file just written would
         # then hold text the purge removed. Purge appends its event before it
         # drops the index, so re-reading the log here catches every ordering.
-        after = _built_for(
-            proxy_fingerprint(repository.events(), vault_id=_vault_id(repository)), today
-        )
-        if after != fingerprint:
+        current_id = _vault_id(repository) if vault_yaml is None else identity.vault_id
+        after = _built_for(proxy_fingerprint(repository.events(), vault_id=current_id), today)
+        if after != fingerprint or not can_publish():
             for suffix in ("", "-wal", "-shm", "-journal"):
                 Path(f"{self.path}{suffix}").unlink(missing_ok=True)
             return 0
@@ -485,7 +498,8 @@ def _built_for(fingerprint: str, today: date) -> str:
 
 
 def ensure_proxy_index(
-    repository: Repository, *, now: datetime, home: Path | None = None
+    repository: Repository, *, now: datetime, home: Path | None = None,
+    vault_yaml: VaultYamlSnapshot | None = None,
 ) -> ProxyIndex | None:
     """The vault's proxy index, rebuilt when stale; ``None`` when the vault has no proxies.
 
@@ -498,13 +512,15 @@ def ensure_proxy_index(
         return None
     index = ProxyIndex(proxy_index_path(repository, home=home))
     today = now.date()
-    if not index.is_current(
-        events,
-        today=today,
-        vault_id=_vault_id(repository),
-        identity=vault_identity(repository),
-    ):
-        index.rebuild(repository, today=today)
+    config = None if vault_yaml is None else vault_yaml.checked_config() or {}
+    identity = vault_identity(repository, config=config)
+    if not index.is_current(events, today=today, vault_id=identity.vault_id, identity=identity):
+        count = index.rebuild(repository, today=today, vault_yaml=vault_yaml)
+        if vault_yaml is not None and not count and not index.is_current(
+            events, today=today, vault_id=identity.vault_id, identity=identity,
+        ):
+            # A superseded build may leave an older, unrelated projection at this path.
+            return None
     return index
 
 

@@ -21,6 +21,7 @@ from memfw.mcp.schema import (
     RESOURCES,
     memory_context_tool_with_current,
 )
+from memfw.runtime.usage import RuntimeOptions
 
 
 class ResourceQueryError(ValueError):
@@ -87,11 +88,11 @@ class ContextTools(GatewayBase):
 
         return self.runtime.context_current_enabled()
 
-    def tools(self) -> list[dict[str, Any]]:
+    def _tools_with_options(self, options: RuntimeOptions) -> list[dict[str, Any]]:
         """``tools/list``: unchanged unless ``current`` is enabled, which adds it to ``slots``."""
 
-        tools: list[dict[str, Any]] = super().tools()  # type: ignore[misc]
-        if not self.context_current_enabled():
+        tools: list[dict[str, Any]] = super()._tools_with_options(options)  # type: ignore[misc]
+        if not options.context_current:
             return tools
         return [
             memory_context_tool_with_current(tool) if tool["name"] == "memory_context" else tool

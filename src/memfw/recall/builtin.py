@@ -1251,18 +1251,20 @@ class ProxyProvider:
         name: str = "proxy",
         clearance: frozenset[str] | None = None,
         index_path: Path | None = None,
+        vault_yaml: VaultYamlSnapshot | None = None,
     ) -> None:
         from memfw.index.proxies import proxy_index_path
 
         self.name = name
         self.root = Path(root).expanduser()
         self.clearance = clearance
+        self._vault_yaml = vault_yaml
         #: The out-of-vault index file (``memfw.index.proxies.proxy_index_path``).
         self.index_path = index_path if index_path is not None else proxy_index_path(self.root)
         self.projection_version = ""
 
     def available(self) -> Availability:
-        if not _vault_ok(self.root):
+        if not _vault_ok(self.root, self._vault_yaml):
             return Availability.missing("no_vault")
         if not self.index_path.is_file():
             return Availability.missing("no_proxy_index")
