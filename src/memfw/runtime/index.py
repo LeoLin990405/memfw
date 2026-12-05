@@ -53,6 +53,13 @@ def ensure_search_index(repository: Repository, *, initialize_vault: bool = True
     if stale:
         if initialize_vault:
             repository.init()
+        else:
+            # A request that already accepted the config can still encounter
+            # a Markdown-only vault. Keep init's journal checks before rebuilding
+            # the index, without reopening or recreating its configuration.
+            with repository._locked():
+                repository.ensure_legacy_search_layout()
+                repository.events()
         MemoryIndex(path).rebuild(repository)
 
 
