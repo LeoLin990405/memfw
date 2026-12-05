@@ -26,6 +26,7 @@ Contract:
 
 from __future__ import annotations
 
+import contextvars
 import re
 import threading
 import time
@@ -298,10 +299,14 @@ class BoundedGatewayRunner:
         if not registry.reserve(key, limit, total_limit, deadline=reservation_deadline):
             return PendingGatewayCall(busy=True)
         pending: PendingGatewayCall[T] = PendingGatewayCall()
+        # Python 3.14 does not give a new thread the caller's context. Fleet
+        # recall binds the privacy switch on the request thread and then runs
+        # source work here; the worker must see that binding.
+        context = contextvars.copy_context()
 
         def _worker() -> None:
             try:
-                result = fn()
+                result = context.run(fn)
             except BaseException as exc:  # noqa: BLE001
                 pending._finish_error(exc)
             else:

@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
+from datetime import UTC, datetime
 from pathlib import Path
 
 from typer.testing import CliRunner
@@ -10,9 +12,22 @@ from typer.testing import CliRunner
 from memfw.cli import app
 from memfw.core.privacy_audit import REMOTE_ENTRANCES, audit_report, impact_count
 from memfw.core.repository import Repository
+from memfw.index import MemoryIndex
+from memfw.mcp.server import Gateway
 from memfw.okf.export import export_okf
-from memfw.ports.privacy import config_flag, effective_level, missing_like, unified_read_level
+from memfw.ports.privacy import (
+    bind_unified,
+    config_flag,
+    current_unified,
+    effective_level,
+    missing_like,
+    reset_unified,
+    unified_read_level,
+)
+from memfw.projection import ProjectionPolicy, export_projection
 from memfw.projections.obsidian import ObsidianProjector
+from memfw.recall.coordinator import Coordinator, InflightRegistry
+from memfw.runtime.notes_gateway_loader import BoundedGatewayRunner
 
 RUNNER = CliRunner()
 
@@ -38,6 +53,23 @@ def test_unified_flag_defaults_off_inside_the_helper() -> None:
     assert unified_read_level(None, present=False, unified=True) == "local-private"
     assert unified_read_level("secret", unified=True) == "unknown"
     assert unified_read_level("public", unified=True) == "public"
+    assert unified_read_level("", legacy="public", unified=False) == effective_level(
+        "", legacy="public"
+    )
+
+
+def test_malformed_values_stay_local_private_when_legacy_is_public() -> None:
+    malformed = ["", "   ", 1, ["public"], True, {"a": 1}]
+    for value in malformed:
+        assert unified_read_level(value, legacy="public", unified=True) == "local-private"
+        assert (
+            unified_read_level(value, legacy="public", sensitivity="shared", unified=True)
+            == "local-private"
+        )
+    assert unified_read_level(None, present=False, legacy="public", unified=True) == "public"
+    assert unified_read_level(None, present=True, legacy="public", unified=True) == "public"
+    assert unified_read_level("confidential", legacy="public", unified=True) == "unknown"
+    assert unified_read_level("PUBLIC", legacy="public", unified=True) == "public"
 
 
 def test_only_a_real_false_turns_a_switch_off() -> None:
@@ -140,3 +172,165 @@ def test_empty_privacy_stays_out_of_remote_export_and_obsidian(tmp_path: Path, m
     board_off = tmp_path / "board-off"
     ObsidianProjector(clearance="public,shared").build(repository.root, board_off)
     assert (board_off / "memories" / "blank1.md").exists()
+
+
+def test_audit_counts_malformed_values(tmp_path: Path) -> None:
+    repository = Repository(tmp_path / "vault")
+    repository.init()
+    _write(repository.root, "empty", 'title: synthetic\nprivacy: ""')
+    _write(repository.root, "blank", 'title: synthetic\nprivacy: "   "')
+    _write(repository.root, "number", "title: synthetic\nprivacy: 1")
+    _write(repository.root, "missing", "title: synthetic")
+    _write(repository.root, "p1", "title: synthetic\nprivacy: public")
+    _write(repository.root, "p2", "title: synthetic\nprivacy: public")
+    assert impact_count(repository.root, "local-private") == 4
+
+
+def test_recall_workers_see_the_bound_privacy_switch() -> None:
+    runner = BoundedGatewayRunner()
+    token = bind_unified(True)
+    slot = None
+    try:
+        status, value = runner.run(current_unified, timeout_seconds=2)
+        host = type("Host", (), {})()
+        host.fanout_limit = 2
+        host._registry = InflightRegistry()
+        host.timer = lambda: 0.0
+        slot = Coordinator._spawn(host, "provider:demo", 1, current_unified)
+    finally:
+        reset_unified(token)
+    assert slot is not None
+    assert slot.done.wait(2)
+    assert (status, value) == ("ok", True)
+    assert slot.error is None
+    assert slot.value is True
+
+
+def _stable_id(rel: str) -> str:
+    return "f" + hashlib.sha256(rel.encode()).hexdigest()[:12]
+
+
+def _rewrite_privacy(repository: Repository, memory_id: str, line: str | None) -> None:
+    path = repository.root / "memories" / f"{memory_id}.md"
+    text = path.read_text(encoding="utf-8")
+    assert "privacy: public" in text
+    if line is None:
+        text = text.replace("privacy: public\n", "", 1)
+    else:
+        text = text.replace("privacy: public", line, 1)
+    path.write_text(text, encoding="utf-8")
+
+
+def test_legacy_public_hides_six_malformed_values(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    for name in ("MEMFW_MCP_CLEARANCE", "MEMFW_CATALOG_DB", "MEMFW_CATALOG_ADMIT_OBSIDIAN"):
+        monkeypatch.delenv(name, raising=False)
+    repository = Repository(tmp_path / "vault")
+    repository.init()
+    config = repository.read_config()
+    config["legacy_privacy_default"] = "public"
+    repository.configure(config)
+
+    forms: dict[str, str | None] = {
+        "empty": 'privacy: ""',
+        "blank": 'privacy: "   "',
+        "number": "privacy: 1",
+        "listing": "privacy: [a]",
+        "flag": "privacy: true",
+        "mapping": "privacy: {kind: note}",
+        "absent": None,
+        "null": "privacy: null",
+        "shown": "privacy: public",
+    }
+    markers = {name: f"malformed-{name}-marker-4418" for name in forms}
+    rels: dict[str, str] = {}
+    for name, line in forms.items():
+        rel = f"{name}-note.md"
+        rels[name] = rel
+        memory_id = _stable_id(rel)
+        repository.add(
+            f"Synthetic {name}",
+            f"synthetic-privacy-batch {markers[name]}",
+            memory_id=memory_id,
+            tags=[f"fleet_path:{rel}"],
+            privacy="public",
+        )
+        if line != "privacy: public":
+            _rewrite_privacy(repository, memory_id, line)
+
+    hidden = [markers[name] for name in ("empty", "blank", "number", "listing", "flag", "mapping")]
+    visible = [markers[name] for name in ("absent", "null", "shown")]
+
+    bundle = tmp_path / "bundle"
+    export_okf(repository.root, bundle, clearance="public,shared")
+    exported = _tree_text(bundle)
+    for marker in hidden:
+        assert marker not in exported
+    for marker in visible:
+        assert marker in exported
+
+    board = tmp_path / "board"
+    ObsidianProjector(clearance="public,shared").build(repository.root, board)
+    board_text = _tree_text(board)
+    for marker in hidden:
+        assert marker not in board_text
+    for marker in visible:
+        assert marker in board_text
+
+    meta = {
+        "generated_at": "2026-12-05T00:00:00Z",
+        "root": "/synthetic/files",
+        "stats": {"items": len(forms)},
+        "items": [
+            {
+                "path": rel,
+                "lifecycle": "active",
+                "privacy": "public",
+                "scope": "fleet",
+                "sensitivity": "fleet",
+            }
+            for rel in rels.values()
+        ],
+    }
+    meta_path = tmp_path / "status" / "memory-meta-index.json"
+    meta_path.parent.mkdir(parents=True)
+    meta_path.write_text(json.dumps(meta), encoding="utf-8")
+    projected = export_projection(
+        repository.root,
+        tmp_path / "projection",
+        policy=ProjectionPolicy(skip_privacy=("local-private",)),
+        lifecycle_source=meta_path,
+        now=datetime(2026, 12, 5, tzinfo=UTC),
+    )
+    projected_text = _tree_text(Path(projected["tree"]))
+    for marker in hidden:
+        assert marker not in projected_text
+    for marker in visible:
+        assert marker in projected_text
+
+    MemoryIndex(repository.index_path).rebuild(repository)
+    gateway = Gateway(repository.root, fleet_compat=True)
+    capsys.readouterr()
+    gateway.handle(
+        {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "memory_search",
+                "arguments": {"query": "synthetic-privacy-batch"},
+            },
+        }
+    )
+    payload = capsys.readouterr().out
+    hidden_ids = [
+        _stable_id(rels[name])
+        for name in ("empty", "blank", "number", "listing", "flag", "mapping")
+    ]
+    visible_ids = [_stable_id(rels[name]) for name in ("absent", "null", "shown")]
+    for memory_id in hidden_ids:
+        assert memory_id not in payload
+    for memory_id in visible_ids:
+        assert memory_id in payload
