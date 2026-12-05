@@ -1517,6 +1517,10 @@ def _unified_should_skip(
     else:
         privacy, present = raw
     legacy = _EXPORT_LEGACY.get()
+    # ``none`` and ``null`` are catalogue spellings of public. ``field_level``
+    # calls them unknown; projection must not start withholding them.
+    if isinstance(privacy, str) and privacy.strip().lower() in {"none", "null"}:
+        privacy = "public"
     base = unified_read_level(
         privacy, (), present=present, legacy=legacy, unified=True
     )

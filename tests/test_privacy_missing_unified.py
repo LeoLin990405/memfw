@@ -357,6 +357,34 @@ def _meta_for(rels: list[str], path: Path) -> Path:
     return path
 
 
+def test_projection_keeps_catalogue_none_spelling(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.delenv("MEMFW_CATALOG_DB", raising=False)
+    monkeypatch.delenv("MEMFW_CATALOG_ADMIT_QMD", raising=False)
+    repository = Repository(tmp_path / "vault")
+    repository.init()
+    rel = "catalogue-none.md"
+    memory_id = _stable_id(rel)
+    marker = "catalogue-none-marker-5525"
+    repository.add(
+        "Catalogue none",
+        marker,
+        memory_id=memory_id,
+        tags=[f"fleet_path:{rel}"],
+        privacy="public",
+    )
+    _rewrite_privacy(repository, memory_id, "privacy: none")
+    meta = _meta_for([rel], tmp_path / "status" / "memory-meta-index.json")
+    projected = export_projection(
+        repository.root,
+        tmp_path / "projection",
+        policy=ProjectionPolicy(skip_privacy=("local-private",)),
+        lifecycle_source=meta,
+        now=datetime(2026, 12, 5, tzinfo=UTC),
+        off_host=True,
+    )
+    assert marker in _tree_text(Path(projected["tree"]))
+
+
 def test_skip_local_private_drops_a_field_tightened_to_unknown(
     tmp_path: Path, monkeypatch
 ) -> None:
