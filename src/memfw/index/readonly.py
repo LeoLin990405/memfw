@@ -1679,7 +1679,7 @@ def search_vault(
     cjk_short_admission: CjkShortAdmission | None = None,
     cjk_short_include_history: bool | None = None,
     include_change_events: bool = False,
-    vault_yaml: VaultYamlSnapshot | None = None,
+    vault_yaml: VaultYamlSnapshot | Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """FTS search over the vault index; Markdown decides tenant and privacy.
 
@@ -1735,12 +1735,16 @@ def search_vault(
     generation: _IndexGeneration | None = None
     visibility_key: tuple[Hashable, ...] = ()
     directory_fd: int | None = None
-    if vault_yaml is not None and vault_yaml.error_code:
-        raise ServiceError(500, "config_error", code="config_error")
-    if vault_yaml is None:
+    if isinstance(vault_yaml, Mapping):
+        # Source-only HTTP deployments pass the mapping from their bounded reader.
+        config: Mapping[str, Any] | None = vault_yaml
+        has_vault = True
+    elif vault_yaml is None:
         config = _read_vault_config(base)
         has_vault = config is not None
     else:
+        if vault_yaml.error_code:
+            raise ServiceError(500, "config_error", code="config_error")
         config = vault_yaml.config
         has_vault = vault_yaml.generation is not None
     if not has_vault or not (base / "index.sqlite3").is_file():

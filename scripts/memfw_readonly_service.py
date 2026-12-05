@@ -82,6 +82,7 @@ import sqlite3
 import sys
 import traceback
 import uuid
+from collections.abc import Mapping
 from datetime import UTC, datetime
 from http.client import HTTPConnection
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -505,7 +506,8 @@ def _unit_interval(raw: float) -> float:
 
 
 def _memory_metadata(
-    root: Path, memory_id: str, tenant: str, *, clearance: frozenset[str] | None = None
+    root: Path, memory_id: str, tenant: str, *, clearance: frozenset[str] | None = None,
+    legacy_privacy: str,
 ) -> tuple[Path, dict[str, Any]]:
     if not isinstance(memory_id, str) or not memory_id.strip():
         raise _bad_request("memory_id is invalid")
@@ -523,13 +525,13 @@ def _memory_metadata(
     # Same answer for a memory the clearance withholds: its existence is not
     # revealed either.
     if clearance is not None and not read_path.admits(
-        clearance, _memory_level(root, path, metadata)
+        clearance, _memory_level(path, metadata, legacy_privacy)
     ):
         raise ServiceError(404, "memory not found")
     return path, metadata
 
 
-def _memory_level(root: Path, path: Path, metadata: dict[str, Any]) -> str:
+def _memory_level(path: Path, metadata: dict[str, Any], legacy_privacy: str) -> str:
     """Effective privacy level of one memory file (``sensitivity`` included)."""
 
     try:
@@ -537,7 +539,7 @@ def _memory_level(root: Path, path: Path, metadata: dict[str, Any]) -> str:
         raw = path.read_bytes().decode("utf-8")
     except (OSError, UnicodeDecodeError):
         raw = ""
-    return str(_library.metadata_privacy(raw, metadata, _library.vault_legacy_privacy(root)))
+    return str(_library.metadata_privacy(raw, metadata, legacy_privacy))
 
 
 # Contract section 7 fixes this vocabulary; the projection's edge methods map
@@ -628,6 +630,7 @@ def _related_from_edges(
     memory_id: str,
     *,
     root: Path,
+    legacy_privacy: str,
     limit: int,
     tenant: str,
     clearance: frozenset[str] | None = None,
@@ -683,7 +686,6 @@ def _related_from_edges(
             merged[key] = item
         item["score"] = max(float(item["score"]), float(row["score"]))
         item["reasons"].add(_reason_name(str(row["method"])))
-    legacy_privacy = _library.vault_legacy_privacy(root)
     current = [
         item
         for item in merged.values()
@@ -720,6 +722,7 @@ def _related_from_search(
     memory_id: str,
     metadata: dict[str, Any],
     *,
+    vault_config: Mapping[str, Any],
     limit: int,
     tenant: str,
     clearance: frozenset[str] | None = None,
@@ -743,7 +746,10 @@ def _related_from_search(
         query = candidate.strip()[:MAX_QUERY_CHARS]
         if not query:
             continue
-        payload = search_vault(root, query, limit=MAX_LIMIT, tenant=tenant, clearance=clearance)
+        payload = search_vault(
+            root, query, limit=MAX_LIMIT, tenant=tenant, clearance=clearance,
+            vault_yaml=vault_config,
+        )
         results = []
         for item in payload["results"]:
             if item["id"] == memory_id:
@@ -782,7 +788,8 @@ def related_vault(
     """
 
     base = Path(root).expanduser().resolve()
-    if not (base / "vault.yaml").is_file() or not (base / "index.sqlite3").is_file():
+    vault_config = _library._read_vault_config(base)
+    if vault_config is None or not (base / "index.sqlite3").is_file():
         raise _internal()
     if isinstance(limit, bool) or not isinstance(limit, int):
         raise _bad_request("limit must be an integer")
@@ -792,13 +799,17 @@ def related_vault(
     candidate = Path(related_db).expanduser() if related_db is not None else _related_db()
     identifier = memory_id.strip() if isinstance(memory_id, str) else ""
     cleared = _library.checked_clearance(clearance)
-    _path, metadata = _memory_metadata(base, memory_id, tenant, clearance=cleared)
+    legacy = read_path.legacy_default_from_config(vault_config)
+    _path, metadata = _memory_metadata(
+        base, memory_id, tenant, clearance=cleared, legacy_privacy=legacy,
+    )
     if candidate is not None and candidate.is_file() and _has_related_edges(candidate):
         try:
             results = _related_from_edges(
                 candidate,
                 identifier,
                 root=base,
+                legacy_privacy=legacy,
                 limit=limit,
                 tenant=tenant,
                 clearance=cleared,
@@ -809,6 +820,7 @@ def related_vault(
                 base,
                 identifier,
                 metadata,
+                vault_config=vault_config,
                 limit=limit,
                 tenant=tenant,
                 clearance=cleared,
@@ -832,6 +844,7 @@ def related_vault(
         base,
         identifier,
         metadata,
+        vault_config=vault_config,
         limit=limit,
         tenant=tenant,
         clearance=cleared,
@@ -1405,7 +1418,10 @@ def forget_request(
     # Visibility first: a memory this caller may not see answers the same 404
     # whether or not a request for it was recorded, so neither a replay nor
     # a 409 reveals that it exists.
-    memory_path, memory = _memory_metadata(base, values["memory_id"], tenant, clearance=cleared)
+    legacy_privacy = _library.vault_legacy_privacy(base)
+    memory_path, memory = _memory_metadata(
+        base, values["memory_id"], tenant, clearance=cleared, legacy_privacy=legacy_privacy,
+    )
     if recorded:
         _existing_forget_request(base, relative, expected)
         return response(True)
@@ -1435,7 +1451,7 @@ def forget_request(
         # The memory's effective level (sensitivity included) at request
         # time: once it is deleted, a replay is ``duplicate`` only to a
         # clearance admitting this level.
-        "target_privacy": _memory_level(base, memory_path, memory),
+        "target_privacy": _memory_level(memory_path, memory, legacy_privacy),
         "created_at": created_at,
         "recorded_at": created_at,
         "deleted": False,
@@ -1463,9 +1479,12 @@ def search_vault_v3(root: Path | str, query: str, **kwargs: Any) -> dict[str, An
     nothing else.
     """
 
-    result = search_vault(root, query, **kwargs)
     base = Path(root).expanduser().resolve()
-    legacy = _library.vault_legacy_privacy(base)
+    config = _library._read_vault_config(base)
+    if config is None:
+        raise _internal()
+    result = search_vault(base, query, vault_yaml=config, **kwargs)
+    legacy = read_path.legacy_default_from_config(config)
     for bucket in (result["results"], result.get("events") or ()):
         for item in bucket:
             payload = _document_payload(base, str(item["id"]), legacy_privacy=legacy)
