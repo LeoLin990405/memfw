@@ -488,7 +488,7 @@ def _standalone_vault_config(root: Path) -> Mapping[str, Any] | None:
             raise error from None
     if parsed is not None and not isinstance(parsed, dict):
         raise error
-    return parsed
+    return parsed or {}
 
 
 def _read_vault_config(root: Path) -> Mapping[str, Any] | None:
@@ -508,7 +508,9 @@ def _read_vault_config(root: Path) -> Mapping[str, Any] | None:
         return _standalone_vault_config(root)
 
     try:
-        return read_vault_yaml(root).checked_config()
+        snapshot = read_vault_yaml(root)
+        config = snapshot.checked_config()
+        return None if snapshot.generation is None else (config or {})
     except VaultYamlReadError:
         raise ServiceError(500, "config_error", code="config_error") from None
 
@@ -1695,8 +1697,13 @@ def search_vault(
     directory_fd: int | None = None
     if vault_yaml is not None and vault_yaml.error_code:
         raise ServiceError(500, "config_error", code="config_error")
-    config = _read_vault_config(base) if vault_yaml is None else vault_yaml.config
-    if not (base / "vault.yaml").is_file() or not (base / "index.sqlite3").is_file():
+    if vault_yaml is None:
+        config = _read_vault_config(base)
+        has_vault = config is not None
+    else:
+        config = vault_yaml.config
+        has_vault = vault_yaml.generation is not None
+    if not has_vault or not (base / "index.sqlite3").is_file():
         raise internal_error()
     legacy_privacy = str(read_path.legacy_default_from_config(config))
     catalog_enabled = _catalog_admission_enabled()

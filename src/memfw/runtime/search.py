@@ -791,12 +791,15 @@ def _retriever(
     )
 
 
-def _corroborate(repository: Repository, rows: list[dict[str, Any]], *, app: str | None) -> None:
+def _corroborate(
+    repository: Repository, rows: list[dict[str, Any]], *, app: str | None,
+    vault_yaml: VaultYamlSnapshot,
+) -> None:
     """``labels=true``: the U5 ``corroboration`` field on every row (imported on first use)."""
 
     from .corroboration import rows_corroboration
 
-    rows_corroboration(repository, rows, app=app)
+    rows_corroboration(repository, rows, app=app, vault_yaml=vault_yaml)
 
 
 def _supports_kwarg(target: Any, name: str) -> bool:
@@ -1451,9 +1454,11 @@ def memory_search(
         _withhold_private_events_in(runtime, repository, two_stage_payload, vault_yaml=vault_yaml)
         _attach_scope_rows(two_stage_payload, doc_scope, events_round_metrics)
         if labels:
-            _corroborate(repository, two_stage_payload["results"], app=app)
+            _corroborate(repository, two_stage_payload["results"], app=app, vault_yaml=vault_yaml)
             if two_stage_payload.get("events"):
-                _corroborate(repository, two_stage_payload["events"], app=app)
+                _corroborate(
+                    repository, two_stage_payload["events"], app=app, vault_yaml=vault_yaml,
+                )
         return _knowledge_features(runtime, repository, two_stage_payload, query)
 
     vault_yaml.checked_config()
@@ -1510,7 +1515,7 @@ def memory_search(
         )
         for row in rows:
             row["recall_labels"] = list(found.get(str(row["id"]), ()))
-        _corroborate(repository, rows, app=app)
+        _corroborate(repository, rows, app=app, vault_yaml=vault_yaml)
     errors = [client_message(str(item), repository.root) for item in result["errors"]]
     if alias_note:
         errors.append(alias_note)

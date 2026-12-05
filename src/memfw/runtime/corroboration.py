@@ -39,6 +39,7 @@ from memfw.core.errors import MemfwError
 from memfw.core.local_data import vault_identity
 from memfw.core.models import MemoryDocument
 from memfw.core.repository import Repository
+from memfw.core.vault_yaml import VaultYamlSnapshot
 from memfw.corroboration import (
     CorroborationError,
     OtherVaultError,
@@ -65,6 +66,7 @@ def caller_corroboration(
     *,
     app: str | None,
     allow_operator: bool = False,
+    vault_yaml: VaultYamlSnapshot | None = None,
 ) -> tuple[dict[str, dict[str, Any]], str | None]:
     """``({id: corroboration dict}, None)``, or ``({}, code)`` when degraded.
 
@@ -77,7 +79,12 @@ def caller_corroboration(
     if not caller or (caller == OPERATOR and not allow_operator):
         return {}, CALLER_APP_REQUIRED
     try:
-        config = repository.read_config() if repository.config_path.exists() else {}
+        if vault_yaml is None:
+            config = repository.read_config() if repository.config_path.exists() else {}
+        elif vault_yaml.generation is None and not vault_yaml.error_code:
+            config = {}
+        else:
+            config = Repository._validate_config_mapping(vault_yaml.checked_config())
         rules = SharePolicy.from_config(config)
     except (MemfwError, OSError, ValueError):
         return {}, SHARE_POLICY_INVALID
@@ -87,7 +94,7 @@ def caller_corroboration(
     if not path.is_file():
         return {}, PROJECTION_MISSING
     try:
-        identity = vault_identity(repository)
+        identity = vault_identity(repository, config=config)
         answer = corroboration_for(
             memory_ids, caller_app=caller, rules=rules, path=path, identity=identity
         )
@@ -99,13 +106,16 @@ def caller_corroboration(
 
 
 def rows_corroboration(
-    repository: Repository, rows: Sequence[dict[str, Any]], *, app: str | None
+    repository: Repository, rows: Sequence[dict[str, Any]], *, app: str | None,
+    vault_yaml: VaultYamlSnapshot | None = None,
 ) -> None:
     """Set ``corroboration`` on every row (``labels=true``; see the module docstring)."""
 
     if not rows:
         return
-    found, degraded = caller_corroboration(repository, [str(row["id"]) for row in rows], app=app)
+    found, degraded = caller_corroboration(
+        repository, [str(row["id"]) for row in rows], app=app, vault_yaml=vault_yaml,
+    )
     for row in rows:
         if degraded is not None:
             row["corroboration"] = {"degraded": degraded}

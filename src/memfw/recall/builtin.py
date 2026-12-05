@@ -815,8 +815,10 @@ Prepare = Callable[[Repository], None]
 Observe = Callable[[Sequence[Mapping[str, Any]], Sequence[Mapping[str, Any]]], None]
 
 
-def _vault_ok(root: Path) -> bool:
-    return root.is_dir() and (root / "vault.yaml").is_file()
+def _vault_ok(root: Path, vault_yaml: VaultYamlSnapshot | None = None) -> bool:
+    if vault_yaml is None:
+        return root.is_dir() and (root / "vault.yaml").is_file()
+    return not vault_yaml.error_code and vault_yaml.generation is not None and root.is_dir()
 
 
 def _page(limit: int) -> int:
@@ -928,7 +930,7 @@ class FtsProvider:
         return updated
 
     def available(self) -> Availability:
-        if not _vault_ok(self.root):
+        if not _vault_ok(self.root, self._vault_yaml):
             return Availability.missing("no_vault")
         if self.prepare is None and not (self.root / "index.sqlite3").is_file():
             return Availability.missing("no_index")
@@ -1028,6 +1030,7 @@ class HybridProvider:
         include_change_events: bool = False,
         cjk_short_admission: CjkShortAdmission | None = None,
         legacy_privacy_default: str | None = None,
+        vault_yaml: VaultYamlSnapshot | None = None,
     ) -> None:
         if mode not in {"hybrid", "vector"}:
             raise ValueError("mode must be hybrid or vector")
@@ -1043,6 +1046,7 @@ class HybridProvider:
         #: The memory embedding locality opt-in (``MemoryHybridRetriever``).
         self.embedding_allow_remote = embedding_allow_remote
         self.legacy_privacy_default = legacy_privacy_default
+        self._vault_yaml = vault_yaml
         self.cjk_short_admission = cjk_short_admission
         self.change_event_mode = _normalise_change_event_mode(
             change_event_mode, include_change_events=include_change_events
@@ -1069,6 +1073,7 @@ class HybridProvider:
             observe=self.observe,
             embedding_allow_remote=self.embedding_allow_remote,
             legacy_privacy_default=self.legacy_privacy_default,
+            vault_yaml=self._vault_yaml,
             change_event_mode=validated,
             cjk_short_admission=self.cjk_short_admission,
         )
@@ -1076,7 +1081,7 @@ class HybridProvider:
         return updated
 
     def available(self) -> Availability:
-        if not _vault_ok(self.root):
+        if not _vault_ok(self.root, self._vault_yaml):
             return Availability.missing("no_vault")
         if self.embedder is None:
             return Availability.missing("no_embedder")

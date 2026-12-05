@@ -369,15 +369,16 @@ def _genesis_from_log(host: VaultHost) -> str:
     return genesis
 
 
-def vault_identity(host: VaultHost) -> VaultIdentity:
+def vault_identity(host: VaultHost, *, config: Mapping[str, Any] | None = None) -> VaultIdentity:
     """The identity of the vault ``host`` opens (see the module docstring).
 
-    Reads ``vault.yaml`` and the start of the event log; when neither the
+    Uses the supplied config (or reads ``vault.yaml``) and the event log. When neither the
     catalog nor the first line names the first event (an old catalog, a torn
     line), the verified log is read instead, and its errors propagate.
     """
 
-    config = host.read_config() if host.config_path.exists() else {}
+    if config is None:
+        config = host.read_config() if host.config_path.exists() else {}
     raw_id = config.get("vault_id")
     vault_id = raw_id if isinstance(raw_id, str) else ""
     genesis: str | None = None

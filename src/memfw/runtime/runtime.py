@@ -325,7 +325,7 @@ class Runtime:
             repository = self.open_repository()
         ensure_search_index(repository)
 
-    def open_repository(self) -> Repository:
+    def open_repository(self, *, vault_yaml: VaultYamlSnapshot | None = None) -> Repository:
         """Open the existing vault at ``root``; never create one.
 
         A missing root (or one without ``vault.yaml``) raises
@@ -335,7 +335,7 @@ class Runtime:
         """
 
         root = self.root
-        metadata = inspect_vault_yaml(root)
+        metadata = inspect_vault_yaml(root) if vault_yaml is None else vault_yaml
         if metadata.error_code:
             raise VaultYamlReadError(metadata.error_code)
         if metadata.generation is None or not root.is_dir():
@@ -352,7 +352,9 @@ class Runtime:
 
         return self._visible(document, vault_yaml=vault_yaml)
 
-    def require_visible(self, document: MemoryDocument) -> None:
+    def require_visible(
+        self, document: MemoryDocument, *, vault_yaml: VaultYamlSnapshot | None = None,
+    ) -> None:
         """Raise unless the caller may see ``document``.
 
         A memory the privacy clearance withholds raises the same
@@ -360,9 +362,9 @@ class Runtime:
         any other rule keeps the tenant message.
         """
 
-        if not self.privacy_admits(document):
+        if not self.privacy_admits(document, vault_yaml=vault_yaml):
             raise NotFoundError(f"Memory not found: {document.id}")
-        if not self._visible(document):
+        if not self._visible(document, vault_yaml=vault_yaml):
             raise ValueError("memory is not visible in this tenant")
 
     def _legacy_legacy_privacy(self) -> str:
@@ -650,7 +652,8 @@ class Runtime:
         doc_scope, _ontology_scope = resolve_scopes(cleaned_scope, search_scope)
         if source and self.allowed_sources and source not in self.allowed_sources:
             raise ValueError("source is not allowed for this account")
-        repository = self.open_repository() if repository is None else repository
+        if repository is None:
+            repository = self.open_repository(vault_yaml=vault_yaml)
         vault_yaml = self.vault_yaml_snapshot(repository.root) if vault_yaml is None else vault_yaml
         payload = memory_search(
             self,
@@ -854,7 +857,8 @@ class Runtime:
         from .sharing import check_conversation_app, open_share
 
         check_conversation_app(app)
-        repository = self.open_repository() if repository is None else repository
+        if repository is None:
+            repository = self.open_repository(vault_yaml=vault_yaml)
         root = repository.root
         snapshot = self.vault_yaml_snapshot(root) if vault_yaml is None else vault_yaml
         # The embedder serves only ``conversations_search(mode=two_stage)``.
@@ -1032,6 +1036,8 @@ class Runtime:
         }
         if self.embedder:
             hybrid_kwargs: dict[str, Any] = {}
+            if vault_yaml is not None and _supports_kwarg(HybridProvider, "vault_yaml"):
+                hybrid_kwargs["vault_yaml"] = vault_yaml
             if vault_yaml is not None and _supports_kwarg(HybridProvider, "legacy_privacy_default"):
                 hybrid_kwargs["legacy_privacy_default"] = legacy_default_from_config(
                     vault_yaml.config,
@@ -1846,7 +1852,7 @@ class Runtime:
         """Assemble an opt-in ``RecallKernel`` with built-in and configured adapters."""
 
         if repository is None:
-            repository = self.open_repository()
+            repository = self.open_repository(vault_yaml=vault_yaml)
         root = repository.root
 
         from memfw.recall.builtin import default_resolvers
