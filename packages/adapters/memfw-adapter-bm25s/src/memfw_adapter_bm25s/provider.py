@@ -49,6 +49,7 @@ from ._ports import (
     AdapterVaultConfig,
     Availability,
     Candidate,
+    ProviderUnavailable,
     RecallBudget,
     VaultConfigReadError,
     check_name,
@@ -337,7 +338,10 @@ class Bm25sProvider:
         cap = min(int(limit), budget.max_candidates)
         if cap < 1 or not query.strip():
             return []
-        built = self.refresh()
+        try:
+            built = self.refresh()
+        except VaultConfigReadError as exc:
+            raise ProviderUnavailable("config_error", code="config_error") from exc
         if built.model is None:
             return []
         token_ids = built.model.get_tokens_ids(store.hashed(store.tokenize(query)))
