@@ -73,6 +73,12 @@ projections out of the vault; see the 0.4.0
   `vault.yaml` readable and within 1,048,576 bytes. Restart MCP after changing
   the gateway factory or its options. Removing the stanza disables the gateway
   for subsequent requests.
+- Each memory search or Fleet recall uses one accepted configuration for recall
+  budgets, adapter selection, lifecycle and privacy defaults. The next request
+  checks the current configuration. Restart the server after changing
+  `runtime.usage.enabled`, `runtime.search.record_access`, `runtime.context.current`
+  or `runtime.context.current_ttl_days`. The runtime keeps these settings from
+  its first successful options read.
 - An explicit `--app` takes precedence in Fleet compatibility mode. Otherwise,
   a nonblank `MEMFW_APP` takes precedence over `FLEET_MEMORY_APP`.
   Use `mcp.app_aliases` to add or override built-in caller aliases.

@@ -43,6 +43,18 @@ gateway setup use the same snapshot. Oversized or unreadable files produce
 the public `config_error` code. The internal reasons are `config_too_large`
 and `config_unreadable`.
 
+Each memory search or Fleet recall checks the current configuration. The accepted
+snapshot supplies recall budgets, adapter selection, lifecycle and privacy
+defaults throughout that request. With `labels=true`, the sharing policy for
+corroboration also comes from that snapshot. If a replacement is unreadable,
+the next request reports `config_error`. Restoring valid YAML lets the following
+request use it.
+
+Restart the server to apply edits to `runtime.usage.enabled` (usage signals),
+`runtime.search.record_access` (access recording), `runtime.context.current`
+(the current context slot) or `runtime.context.current_ttl_days` (its lifetime
+in days). Each Runtime keeps the options from its first successful read.
+
 ```yaml
 runtime:
   status:
@@ -77,9 +89,10 @@ from these keys.
   primary results and health independent. Explicit shadow requires
   `runtime.recall.shadow_log`. Missing or null values for that path in shadow
   mode produce `config_error` at configuration load. An absent mode preserves legacy
-  configured adapters in primary recall. For mixed short-CJK queries, Fleet
-  applies request admission to adapter candidates before ranking and limiting
-  results.
+  configured adapters in primary recall. In Fleet `recall` and
+  `memory_search(mode=two_stage)`, each primary adapter supplies up to 50
+  candidates per round. The request's eligibility checks precede fusion and
+  paging for English and CJK queries alike.
 - `runtime.recall.shadow_log` takes a dedicated absolute file path outside the
   vault. A directory with the vault's filesystem identity is inside that
   boundary under every spelling. On macOS, use the real absolute path.
