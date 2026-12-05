@@ -445,14 +445,34 @@ class _StandaloneVaultLoader(yaml.SafeLoader):
 def _standalone_unique_mapping(
     loader: yaml.SafeLoader, node: yaml.nodes.MappingNode, deep: bool = False,
 ) -> dict[Any, Any]:
-    loader.flatten_mapping(node)
+    # PyYAML's flatten_mapping mutates the nodes and loses which keys were
+    # explicit. Keep merge defaults separate until the mapping is complete.
+    defaults: dict[Any, Any] | None = None
     mapping: dict[Any, Any] = {}
     for key_node, value_node in node.value:
-        key = loader.construct_object(key_node, deep=deep)
+        if key_node.tag == "tag:yaml.org,2002:merge":
+            if defaults is not None:
+                raise ValueError("duplicate YAML key")
+            defaults = {}
+            bases = (
+                value_node.value
+                if isinstance(value_node, yaml.nodes.SequenceNode)
+                else [value_node]
+            )
+            for base in reversed(bases):
+                if not isinstance(base, yaml.nodes.MappingNode):
+                    raise ValueError("expected a YAML mapping to merge")
+                defaults.update(loader.construct_object(base, deep=deep))
+            continue
+        # PyYAML treats the YAML 1.1 value key (=) as a string in mappings.
+        key = (
+            key_node.value if key_node.tag == "tag:yaml.org,2002:value"
+            else loader.construct_object(key_node, deep=deep)
+        )
         if key in mapping:
             raise ValueError("duplicate YAML key")
         mapping[key] = loader.construct_object(value_node, deep=deep)
-    return mapping
+    return mapping if defaults is None else defaults | mapping
 
 
 _StandaloneVaultLoader.add_constructor(
@@ -483,9 +503,13 @@ def _standalone_vault_config(root: Path) -> Mapping[str, Any] | None:
             after = os.fstat(fd)
             if len(raw) > limit or _file_signature(info) != _file_signature(after):
                 raise error
-            parsed = yaml.load(raw.decode("utf-8"), Loader=_StandaloneVaultLoader)
-        except (OSError, ValueError, TypeError, RecursionError, yaml.YAMLError):
+        except OSError:
             raise error from None
+    try:
+        parsed = yaml.load(raw.decode("utf-8"), Loader=_StandaloneVaultLoader)
+    except Exception:
+        # Safe constructors can raise e.g. KeyError for malformed explicit tags.
+        raise error from None
     if parsed is not None and not isinstance(parsed, dict):
         raise error
     return parsed or {}
