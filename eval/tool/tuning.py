@@ -4,18 +4,27 @@ Each dev question is retrieved once with the base arm; every candidate is a
 re-fusion of those channel lists. Held-out ids are refused before any
 retrieval. ``accept`` scores one recommendation on held-out and adds Holm
 correction. Nothing here writes a default value.
+
+``zero_flip`` is an opt-in gate: every question the baseline got right must
+stay right in the candidate. ``accept(..., zero_flip=True)`` adds it to the
+verdict, and ``python -m eval.tool.tuning zero-flip`` compares two
+``items.jsonl`` files from ``eval.tool run``. Without the option, ``accept`` and
+the ``eval.tool.tune`` command line are unchanged.
 """
 
 from __future__ import annotations
 
+import argparse
 import hashlib
 import itertools
 import json
 import math
+import sys
 from collections.abc import Iterable, Mapping, Sequence
 from fractions import Fraction
 from importlib.metadata import version
-from typing import Any
+from pathlib import Path
+from typing import Any, NoReturn
 
 from eval.banks.split import split_of
 from eval.tool.arms import validate_arm
@@ -609,10 +618,14 @@ def accept(
     *,
     split: str,
     questions_sha256: str | None = None,
+    zero_flip: bool = False,
 ) -> dict[str, Any]:
     """Score a frozen recommendation on held-out rows.
 
     The once-per-held-out-set rule lives in the CLI ledger, not here.
+    ``zero_flip=True`` adds the zero-flip gate (see :func:`zero_flip`) as
+    ``verdict["zero_flip"]`` plus a ``zero_flip`` block. Left false, the
+    payload is the same as before the option existed.
     """
 
     if split != "held-out":
@@ -639,7 +652,7 @@ def accept(
         # Raw direction, no test: true when any metric lost more than it gained.
         "any_minus_gt_plus": any(pair["minus"] > pair["plus"] for pair in pairs),
     }
-    return {
+    payload = {
         "schema": ACCEPT_SCHEMA,
         "fingerprint": recommendation["fingerprint"],
         "bank_version": recommendation["bank_version"],
@@ -653,6 +666,162 @@ def accept(
         "alpha": ALPHA,
         "verdict": verdict,
     }
+    if zero_flip:
+        gate = _zero_flip_bits(rows, base_score["bits"], tuned_score["bits"])
+        payload["zero_flip"] = gate
+        verdict["zero_flip"] = gate["pass"]
+    return payload
+
+
+# --------------------------------------------------------------------------- zero_flip
+
+ZERO_FLIP_METRICS = ("hit_at_10", "remember_correct")
+# accept() keeps the per-question overall hit under "overall".
+_BIT_FIELD = {"hit_at_10": "overall", "remember_correct": "remember_correct"}
+
+
+def _judged(value: Any) -> int | None:
+    """A per-question metric is 1, 0 or None (not judged). Anything else is refused."""
+
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int) or value not in (0, 1):
+        raise ValueError("metric_value")
+    return value
+
+
+def _by_id(rows: Iterable[Any], metrics: Sequence[str]) -> dict[str, dict[str, int | None]]:
+    table: dict[str, dict[str, int | None]] = {}
+    for row in rows:
+        if not isinstance(row, Mapping):
+            raise ValueError("question_id")
+        qid = row.get("id")
+        if not isinstance(qid, str) or not qid:
+            raise ValueError("question_id")
+        if qid in table:
+            raise ValueError("duplicate_id")
+        if any(metric not in row for metric in metrics):
+            raise ValueError("metric_value")
+        table[qid] = {metric: _judged(row[metric]) for metric in metrics}
+    return table
+
+
+def zero_flip(
+    baseline: Iterable[Mapping[str, Any]],
+    candidate: Iterable[Mapping[str, Any]],
+    *,
+    metrics: Sequence[str] = ZERO_FLIP_METRICS,
+) -> dict[str, Any]:
+    """Zero-flip gate: every question the baseline got right stays right.
+
+    Rows are paired by ``id`` (the ``items.jsonl`` shape of ``eval.tool run``:
+    ``{"id", "hit_at_10", "remember_correct", ...}``). For each metric, a
+    question whose baseline value is 1 flips when the candidate value is not 1
+    (0, or None: a judgement the candidate lost fails closed). Baseline 0 or
+    None does not take part. Both sides must hold the same ids, once each.
+    """
+
+    names = list(metrics)
+    left = _by_id(baseline, names)
+    right = _by_id(candidate, names)
+    if set(left) != set(right):
+        raise ValueError("id_mismatch")
+    by_metric: dict[str, list[str]] = {name: [] for name in names}
+    protected = 0
+    for qid in sorted(left):
+        if any(left[qid][name] == 1 for name in names):
+            protected += 1
+        for name in names:
+            if left[qid][name] == 1 and right[qid][name] != 1:
+                by_metric[name].append(qid)
+    flips = sorted({qid for ids in by_metric.values() for qid in ids})
+    return {
+        "gate": "zero_flip",
+        "metrics": names,
+        "n": len(left),
+        "baseline_correct": protected,
+        "flips": flips,
+        "by_metric": by_metric,
+        "pass": not flips,
+    }
+
+
+def _zero_flip_bits(
+    rows: Sequence[Mapping[str, Any]],
+    base_bits: Sequence[Mapping[str, Any]],
+    tuned_bits: Sequence[Mapping[str, Any]],
+) -> dict[str, Any]:
+    def table(bits: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
+        return [
+            {"id": str(question["id"]), **{m: bit[_BIT_FIELD[m]] for m in ZERO_FLIP_METRICS}}
+            for question, bit in zip(rows, bits, strict=True)
+        ]
+
+    return zero_flip(table(base_bits), table(tuned_bits))
+
+
+def _reject_constant(_token: str) -> NoReturn:
+    raise ValueError("items_invalid_json")
+
+
+def _load_items(path: Path, arm: str | None) -> list[dict[str, Any]]:
+    """Rows of one arm from an ``items.jsonl`` file or a results directory."""
+
+    target = path / "items.jsonl" if path.is_dir() else path
+    try:
+        text = target.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        raise ValueError("items_missing") from None
+    except (OSError, UnicodeDecodeError):
+        raise ValueError("items_unreadable") from None
+    rows: list[Any] = []
+    for line in text.splitlines():
+        if not line.strip():
+            continue
+        try:
+            rows.append(json.loads(line, parse_constant=_reject_constant))
+        except json.JSONDecodeError:
+            raise ValueError("items_invalid_json") from None
+    if not all(isinstance(row, Mapping) for row in rows):
+        raise ValueError("question_id")
+    arms = sorted({str(row.get("arm", "")) for row in rows})
+    if arm is None:
+        if len(arms) > 1:
+            raise ValueError("arm_required")
+        return rows
+    if arm not in arms:
+        raise ValueError("arm_missing")
+    return [row for row in rows if str(row.get("arm", "")) == arm]
+
+
+class _Parser(argparse.ArgumentParser):
+    def error(self, message: str) -> NoReturn:
+        self.print_usage(sys.stderr)
+        raise SystemExit(2)
+
+
+def main(argv: list[str] | None = None) -> int:
+    """``zero-flip``: exit 0 when no question flipped, 1 when one did, 2 on bad input."""
+
+    parser = _Parser(prog="python -m eval.tool.tuning", description="zero_flip gate")
+    sub = parser.add_subparsers(dest="command", required=True, parser_class=_Parser)
+    gate = sub.add_parser("zero-flip")
+    gate.add_argument("--baseline", type=Path, required=True)
+    gate.add_argument("--candidate", type=Path, required=True)
+    gate.add_argument("--baseline-arm")
+    gate.add_argument("--candidate-arm")
+    args = parser.parse_args(argv)
+    try:
+        result = zero_flip(
+            _load_items(args.baseline, args.baseline_arm),
+            _load_items(args.candidate, args.candidate_arm),
+        )
+    except ValueError as exc:
+        print(str(exc) or "ValueError", file=sys.stderr)
+        return 2
+    json.dump(result, sys.stdout, sort_keys=True)
+    sys.stdout.write("\n")
+    return 0 if result["pass"] else 1
 
 
 __all__ = [
@@ -671,4 +840,9 @@ __all__ = [
     "restrict_aliases",
     "source_of",
     "validate_grid",
+    "zero_flip",
 ]
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
