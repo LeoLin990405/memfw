@@ -58,3 +58,37 @@ def test_search_does_not_initialize_a_new_vault_while_rebuilding(tmp_path, monke
     assert not repo.config_path.exists()
     with pytest.raises(ValueError, match="vault root does not exist"):
         runtime.search("Calibrator", 2, mode=mode)
+
+
+@pytest.mark.parametrize("lane", ["lexical", "legacy", "hybrid", "vector"])
+def test_failed_access_write_keeps_cold_hits(tmp_path, monkeypatch, lane):
+    from memfw.core.models import Tier
+    from memfw.index import MemoryIndex
+    from memfw.memory_hybrid import MemoryHybridRetriever
+    from memfw.notes import HashEmbeddingProvider
+    from memfw.ports.vault_yaml_io import MAX_VAULT_YAML_BYTES
+
+    repo = Repository(tmp_path / "vault")
+    repo.init()
+    repo.add("Fixture", "Public fixture", memory_id="fixture", privacy="public", tier=Tier.COLD)
+    MemoryIndex(repo.index_path).rebuild(repo)
+    embedder = HashEmbeddingProvider(8) if lane in {"hybrid", "vector"} else None
+    runtime = build_runtime(repo.root, record_access=True, embedder=embedder)
+    if lane == "legacy":
+
+        def unavailable(self):
+            raise OSError("synthetic missing notes index")
+
+        monkeypatch.setattr(MemoryHybridRetriever, "_ensure_index", unavailable)
+    accepted = runtime.vault_yaml_snapshot(repo.root)
+    repo.config_path.write_bytes(b"#" * (MAX_VAULT_YAML_BYTES + 1))
+    page = runtime.search(
+        "Fixture",
+        2,
+        mode="vector" if lane == "vector" else "hybrid",
+        repository=repo,
+        vault_yaml=accepted,
+    )
+    assert [row["id"] for row in page["results"]] == ["fixture"]
+    assert "access_not_recorded" in page["errors"]
+    assert repo.get("fixture").tier == Tier.COLD

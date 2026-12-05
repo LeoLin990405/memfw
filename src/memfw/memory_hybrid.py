@@ -21,6 +21,7 @@ from typing import Any
 
 from .core.models import EventKind, MemoryDocument, Tier
 from .core.repository import Repository
+from .core.vault_yaml import VaultYamlSnapshot
 from .entities import EntityIndex, load_dictionary
 from .index.readonly import shared_readonly as shared_readonly  # re-export for old callers
 from .index.readonly import vault_legacy_privacy
@@ -41,6 +42,7 @@ from .notes.versioning import (
 )
 from .ports.privacy import effective_level
 from .retrieval import VaultRetriever
+from .retrieval.vault import record_access_errors
 from .searchable import CHANGE_EVENT_KIND, is_change_event
 
 #: ``errors`` code of a ``hybrid``/``vector`` search whose semantic side skips
@@ -136,10 +138,10 @@ class MemoryHybridRetriever:
         admit: Callable[[MemoryDocument], bool] | None = None,
         embedding_allow_remote: bool = False,
         legacy_privacy_default: str | None = None,
-        initialize_vault: bool = True,
+        vault_yaml: VaultYamlSnapshot | None = None,
     ) -> None:
         self.repository = repository
-        self._initialize_vault = initialize_vault
+        self._vault_yaml = vault_yaml
         self.embedder = embedder
         self.record_access = record_access
         self.autowarm = autowarm
@@ -279,7 +281,7 @@ class MemoryHybridRetriever:
         }
 
     def rebuild(self) -> dict[str, Any]:
-        if self._initialize_vault:
+        if self._vault_yaml is None:
             self.repository.init()
         self._legacy = None
         tombstones = self._load_rebuild_tombstones()
@@ -514,6 +516,20 @@ class MemoryHybridRetriever:
         )
         return min(max(target * 4, self.candidates, min(total, 4096)), 4096)
 
+    def _touch_hit(
+        self, document: MemoryDocument, operation: str, errors: list[str],
+    ) -> MemoryDocument:
+        with record_access_errors(errors if self._vault_yaml is not None else None):
+            if self.autowarm and (document.is_stub or document.tier == Tier.COLD):
+                self.repository.autowarm(document.id, actor="mechanism")
+                document = self.repository.get(document.id)
+            if self.record_access:
+                self.repository.capture_event(
+                    EventKind.MEMORY_ACCESS, actor="mechanism",
+                    details={"memory_id": document.id, "operation": operation},
+                )
+        return document
+
     def _fts_search(
         self,
         query: str,
@@ -578,15 +594,8 @@ class MemoryHybridRetriever:
                     only_change_events=only_change_events,
                 ):
                     continue
-                if admitted and self.autowarm and (document.is_stub or document.tier == Tier.COLD):
-                    self.repository.autowarm(document.id, actor="mechanism")
-                    document = self.repository.get(document.id)
-                if admitted and self.record_access:
-                    self.repository.capture_event(
-                        EventKind.MEMORY_ACCESS,
-                        actor="mechanism",
-                        details={"memory_id": document.id, "operation": "fts_retrieve"},
-                    )
+                if admitted:
+                    document = self._touch_hit(document, "fts_retrieve", errors)
                 index_version, projection_hash = self._projection_stamp(document.id)
                 item: dict[str, Any] = {
                     "id": document.id,
@@ -642,6 +651,7 @@ class MemoryHybridRetriever:
             record_access=self.record_access,
             autowarm=self.autowarm,
             admit=admit,
+            access_errors=errors if self._vault_yaml is not None else None,
         ).retrieve(
             query,
             limit=legacy_fetch,
@@ -698,7 +708,7 @@ class MemoryHybridRetriever:
 
         if not query.strip():
             raise ValueError("query required")
-        if self._initialize_vault:
+        if self._vault_yaml is None:
             self.repository.init()
         if mode not in {"fts", "hybrid", "vector"}:
             raise ValueError("mode must be fts, hybrid or vector")
@@ -803,19 +813,8 @@ class MemoryHybridRetriever:
                         only_change_events=only_change_events,
                     ):
                         continue
-                    if (
-                        admitted
-                        and self.autowarm
-                        and (document.is_stub or document.tier == Tier.COLD)
-                    ):
-                        self.repository.autowarm(memory_id, actor="mechanism")
-                        document = self.repository.get(memory_id)
-                    if admitted and self.record_access:
-                        self.repository.capture_event(
-                            EventKind.MEMORY_ACCESS,
-                            actor="mechanism",
-                            details={"memory_id": memory_id, "operation": "hybrid_retrieve"},
-                        )
+                    if admitted:
+                        document = self._touch_hit(document, "hybrid_retrieve", errors)
                     index_version, projection_hash = self._projection_stamp(document.id)
                     item: dict[str, Any] = {
                         "id": document.id,
