@@ -202,10 +202,10 @@ def _privacy_object_record(
 
     privacy: str
     if unified and missing_like(document.privacy):
-        # Only a missing-like field is replaced. ``normalize_privacy("")`` would
-        # call it public; the legacy default is stricter. Present strings,
-        # including ``none`` and ``null``, stay raw so ``admit()`` keeps the
-        # catalogue spelling. Tags still go to ``admit()`` and can only tighten.
+        # Empty, whitespace, and non-string values become ``local-private``
+        # even when the legacy default is public. Absent and YAML null take
+        # that default. Present strings, including ``none`` and ``null``, stay
+        # raw so ``admit()`` keeps the catalogue spelling. Tags still tighten.
         privacy = unified_read_level(
             document.privacy,
             (),

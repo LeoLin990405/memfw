@@ -343,6 +343,19 @@ def missing_like(raw: Any, *, present: bool | None = None) -> bool:
     return raw.strip() == ""
 
 
+def malformed_privacy(raw: Any, *, present: bool | None = None) -> bool:
+    """Empty, whitespace-only, or non-string. Absent keys and YAML null are not.
+
+    Those two still take ``legacy_privacy_default``. A malformed value does not.
+    """
+
+    if present is False or raw is None:
+        return False
+    if not isinstance(raw, str):
+        return True
+    return raw.strip() == ""
+
+
 def unified_read_level(
     privacy: Any,
     tags: Iterable[Any] = (),
@@ -352,14 +365,24 @@ def unified_read_level(
     sensitivity: Any = None,
     unified: bool = False,
 ) -> PrivacyLevel:
-    """``effective_level``, or the legacy default for a missing-like field.
+    """``effective_level``, with the unified rule when ``unified`` is true.
 
     ``unified=False`` is the baseline classifier, byte for byte. ``unified=True``
-    reads a missing-like privacy as absent so the base level is ``legacy``
-    (tags and sensitivity can only tighten). A present unrecognised string
-    such as ``secret`` stays ``unknown``.
+    reads an absent key or YAML null as absent, so the base level is ``legacy``
+    (tags and sensitivity can only tighten). An empty string, whitespace-only
+    value, or non-string is ``local-private`` regardless of ``legacy``. A
+    present unrecognised string such as ``secret`` stays ``unknown``. The
+    strings ``none`` and ``null`` stay catalogue spellings.
     """
 
+    if unified and malformed_privacy(privacy, present=present):
+        return effective_level(
+            "local-private",
+            tags,
+            present=True,
+            legacy=legacy,
+            sensitivity=sensitivity,
+        )
     if unified and missing_like(privacy, present=present):
         return effective_level(
             None, tags, present=False, legacy=legacy, sensitivity=sensitivity
@@ -421,6 +444,7 @@ __all__ = [
     "is_looser",
     "legacy_default",
     "legacy_default_from_config",
+    "malformed_privacy",
     "metadata_level",
     "missing_like",
     "parse_clearance",

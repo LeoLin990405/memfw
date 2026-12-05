@@ -151,9 +151,10 @@ def _concept(
     # Only when the memory sets it, so bundles of older memories are unchanged.
     if document.privacy is not None:
         memfw["privacy"] = document.privacy
-    # A present missing-like field ("" or whitespace) is the legacy default when
-    # the switch is on. An absent key stays omitted. ``none`` and ``null`` stay
-    # catalogue spellings so the fold below can still tighten them.
+    # A present empty or whitespace field is ``local-private`` when the switch
+    # is on, even if the legacy default is public. An absent key stays omitted
+    # (null never reaches this branch). ``none`` and ``null`` stay catalogue
+    # spellings so the fold below can still tighten them.
     if unified and document.privacy is not None and missing_like(document.privacy):
         memfw["privacy"] = unified_read_level(
             document.privacy, (), legacy=legacy, unified=True
