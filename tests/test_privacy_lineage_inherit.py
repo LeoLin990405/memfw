@@ -283,3 +283,20 @@ def test_handoff_scrubs_a_private_quote_inside_an_admitted_memory(
     assert "[withheld]" in rendered
     assert remote["privacy"] == "public"
     assert [item["id"] for item in remote["memories"]] == ["pub1"]
+
+
+def test_handoff_short_withheld_body_marks_the_pack_private(
+    tmp_path: Path, monkeypatch
+) -> None:
+    repository = _vault(tmp_path)
+    repository.add("Public note", "public handoff body AAAA", memory_id="pub1", privacy="public")
+    repository.add("Tiny", "secret", memory_id="tiny1", privacy="local-private")
+    pack = {
+        "notice": "synthetic",
+        "system": {"goal": "mem:pub1 mem:tiny1", "recent_turns": [{"text": "secret"}]},
+        "max_bytes": 65536,
+    }
+    monkeypatch.setenv("MEMFW_MCP_CLEARANCE", "public,shared")
+    remote = annotate_pack(pack, repository.root)
+    assert remote["privacy"] == "local-private"
+    assert [item["id"] for item in remote["memories"]] == ["pub1"]

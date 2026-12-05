@@ -45,6 +45,9 @@ def annotate_pack(pack: dict[str, Any], vault: Path | None) -> dict[str, Any]:
     clearance = parse_clearance(os.environ.get(_CLEARANCE_ENV))
     included: list[dict[str, str]] = []
     withheld: list[str] = []
+    # A withheld body shorter than the scrub floor cannot be masked. The pack
+    # is then local-private even when a longer public memory was included.
+    short_withheld = False
     seen: set[str] = set()
     if repository is not None:
         for memory_id in _MEM_REF.findall(json.dumps(pack, ensure_ascii=False)):
@@ -66,6 +69,8 @@ def annotate_pack(pack: dict[str, Any], vault: Path | None) -> dict[str, Any]:
             if level not in _STORABLE or not admits(clearance, level):
                 if len(body.strip()) >= _MIN_BODY:
                     withheld.append(body)
+                else:
+                    short_withheld = True
                 continue
             included.append(
                 {
@@ -83,8 +88,8 @@ def annotate_pack(pack: dict[str, Any], vault: Path | None) -> dict[str, Any]:
     if needles:
         # An admitted body can quote a withheld one. Scrub after it is attached.
         _redact(pack, needles)
-    if _leaks(pack, needles):
-        # A trimmed or split quote survived. Do not label that pack public.
+    if short_withheld or _leaks(pack, needles):
+        # A trimmed quote survived, or a withheld body was too short to scrub.
         pack["privacy"] = "local-private"
     else:
         pack["privacy"] = inherited_privacy(item["privacy"] for item in included)
