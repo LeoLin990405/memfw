@@ -55,6 +55,8 @@ from datetime import date, datetime
 from pathlib import Path
 from typing import Any, Final
 
+from filelock import FileLock
+
 from ..attachments.proxies import (
     PROXY_INDEX_KIND,
     ProxyRecord,
@@ -318,6 +320,10 @@ class ProxyIndex:
         )
 
         def can_publish() -> bool:
+            current_id = _vault_id(repository) if vault_yaml is None else identity.vault_id
+            current = proxy_fingerprint(repository.events(), vault_id=current_id)
+            if _built_for(current, today) != fingerprint:
+                return False
             return vault_yaml is None or inspect_generation(repository.root) == (
                 vault_yaml.generation, "",
             )
@@ -386,26 +392,25 @@ class ProxyIndex:
             os.chmod(temporary, 0o600)
             with temporary.open("rb") as stream:
                 os.fsync(stream.fileno())
-            if not can_publish():
-                temporary.unlink()
+            # Builders prepare separate SQLite files. Only publication is serialized:
+            # a superseded builder must finish its cleanup before its successor renames.
+            with FileLock(f"{self.path}.publish.lock", mode=0o600):
+                if not can_publish():
+                    temporary.unlink()
+                    return 0
+                os.replace(temporary, self.path)
+                if can_publish():
+                    return count
+                # Purge appends its event before dropping the index. A purge
+                # between the first check and rename must not leave its text behind.
+                for suffix in ("", "-wal", "-shm", "-journal"):
+                    Path(f"{self.path}{suffix}").unlink(missing_ok=True)
                 return 0
-            os.replace(temporary, self.path)
         except BaseException:
             if connection is not None:
                 connection.close()
             temporary.unlink(missing_ok=True)
             raise
-        # A purge (or any attachment/proxy write) that landed while this ran
-        # may have dropped the index already; the file just written would
-        # then hold text the purge removed. Purge appends its event before it
-        # drops the index, so re-reading the log here catches every ordering.
-        current_id = _vault_id(repository) if vault_yaml is None else identity.vault_id
-        after = _built_for(proxy_fingerprint(repository.events(), vault_id=current_id), today)
-        if after != fingerprint or not can_publish():
-            for suffix in ("", "-wal", "-shm", "-journal"):
-                Path(f"{self.path}{suffix}").unlink(missing_ok=True)
-            return 0
-        return count
 
     def search(
         self,

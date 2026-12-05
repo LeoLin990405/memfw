@@ -147,3 +147,62 @@ def test_stale_rebuild_does_not_leave_an_attachment_projection(
                       arguments={"query": "backup schedule"})
     assert path.is_file()
     assert json.loads(result["result"]["content"][0]["text"])["results"]
+
+
+def test_superseded_builder_cannot_remove_the_new_generation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Pause A after rename. B reaches publication (or finishes) before A validates."""
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    from filelock import FileLock
+
+    from memfw.core.vault_yaml import read_vault_yaml
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    repo, ids = _corpus(tmp_path)
+    path = proxies.proxy_index_path(repo)
+    index = proxies.ProxyIndex(path)
+    today = datetime.now(UTC).date()
+    first = read_vault_yaml(repo.root)
+    first_replaced = Event()
+    second_at_publication = Event()
+    release_first = Event()
+    replace = os.replace
+    acquire = FileLock.acquire
+
+    def paused_replace(src: Path, dst: Path) -> None:
+        replace(src, dst)
+        if dst == path and not first_replaced.is_set():
+            first_replaced.set()
+            assert release_first.wait(10)
+
+    def observe_acquire(lock: Any, *args: Any, **kwargs: Any) -> Any:
+        # On a serialized implementation B cannot replace A until A validates.
+        if first_replaced.is_set() and lock.lock_file == str(path) + ".publish.lock":
+            second_at_publication.set()
+        return acquire(lock, *args, **kwargs)
+
+    monkeypatch.setattr(os, "replace", paused_replace)
+    monkeypatch.setattr(FileLock, "acquire", observe_acquire)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        old = pool.submit(index.rebuild, repo, today=today, vault_yaml=first)
+        try:
+            assert first_replaced.wait(10)
+            config = repo.read_config()
+            config["vault_id"] = "22222222-2222-4222-8222-222222222222"
+            repo.configure(config)
+            current = read_vault_yaml(repo.root)
+            new = pool.submit(index.rebuild, repo, today=today, vault_yaml=current)
+            new.add_done_callback(lambda _future: second_at_publication.set())
+            assert second_at_publication.wait(10)
+        finally:
+            release_first.set()
+        assert old.result(timeout=10) == 0
+        assert new.result(timeout=10) > 0
+
+    meta = index.meta()
+    assert meta is not None and meta["vault_id"] == config["vault_id"]
+    hits = index.search("backup schedule", tenant="", clearance=None, limit=10)
+    assert {hit.attachment_id for hit in hits} == set(ids.values())
