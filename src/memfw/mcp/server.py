@@ -218,9 +218,14 @@ class Gateway(
     ) -> Callable[[dict[str, Any]], Any] | None:
         if self._fleet_startup_config_error and name in {"notes_search", "notes_explore"}:
             return _unreadable_fleet_config
-        if name == "recall" and self.fleet_compat_enabled():
-            # Building the optional tool table can read vault.yaml before recall has a deadline.
-            return partial(self._engine()._compat_recall, started_mono=started_mono)
+        if self.fleet_compat_enabled():
+            if name == "recall":
+                return partial(self._engine()._compat_recall, started_mono=started_mono)
+            # Fleet handlers perform their own admission and argument checks. Looking
+            # up optional native tools here would read a separate configuration first.
+            handler = self.compat_handlers().get(name)
+            if handler is not None:
+                return handler
         return super()._tool_handler(name, started_mono=started_mono)
 
     def _handlers(self) -> dict[str, Callable[[dict[str, Any]], Any]]:

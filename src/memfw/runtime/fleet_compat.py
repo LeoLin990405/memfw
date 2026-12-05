@@ -2980,9 +2980,9 @@ class FleetCompatEngine:
         if not has_id and not has_path:
             raise ValueError("memory_id or path is required")
 
-        repository = self._repo()
+        repository, vault_yaml = self._memory_request_config()
         resolved_root = repository.root
-        legacy_privacy = self._runtime.legacy_privacy()
+        legacy_privacy = legacy_default_from_config(vault_yaml.config)
         clearance = self._active_clearance()
 
         live_by_id: _LiveMemory | None = None
@@ -3011,7 +3011,7 @@ class FleetCompatEngine:
             if not isinstance(raw_path, str):
                 raise FileNotFoundError("not found")
             if raw_path.strip():
-                legacy_prefixes = load_compat_legacy_path_prefixes(resolved_root)
+                legacy_prefixes = load_compat_legacy_path_prefixes(resolved_root, vault_yaml=vault_yaml)
                 live_by_path = _resolve_memory_by_path(
                     raw_path,
                     resolved_root,
@@ -3038,7 +3038,7 @@ class FleetCompatEngine:
 
         tags_raw = fm.get("tags") or []
         tags_list = [str(t) for t in tags_raw] if isinstance(tags_raw, list) else []
-        lifecycle, wiring_failed = self._load_lifecycle_strict(repository)
+        lifecycle, wiring_failed = self._load_lifecycle_strict(repository, vault_yaml=vault_yaml)
         meta_item, join_failed = _meta_item_for(live.memory_id, tags_list, lifecycle)
         if wiring_failed or join_failed:
             raise FileNotFoundError("not found")
@@ -3426,15 +3426,15 @@ class FleetCompatEngine:
             raise ValueError("superseded_by must be a string")
         sup_trimmed = raw_sup.strip()
 
-        repository = self._repo()
+        repository, vault_yaml = self._memory_request_config()
         resolved_root = repository.root
-        legacy_privacy = self._runtime.legacy_privacy()
+        legacy_privacy = legacy_default_from_config(vault_yaml.config)
         clearance = self._active_clearance()
 
         if not isinstance(raw_path, str) or not raw_path.strip():
             raise FileNotFoundError("not found")
 
-        lifecycle_state, wiring_failed = self._load_lifecycle_strict(repository)
+        lifecycle_state, wiring_failed = self._load_lifecycle_strict(repository, vault_yaml=vault_yaml)
         meta_unreadable = wiring_failed or bool(
             lifecycle_state is not None and lifecycle_state.unreadable
         )
@@ -3464,7 +3464,7 @@ class FleetCompatEngine:
             if not admitted:
                 raise FileNotFoundError("not found")
 
-        legacy_prefixes = load_compat_legacy_path_prefixes(resolved_root)
+        legacy_prefixes = load_compat_legacy_path_prefixes(resolved_root, vault_yaml=vault_yaml)
         target = _resolve_memory_by_path(
             raw_path,
             resolved_root,
