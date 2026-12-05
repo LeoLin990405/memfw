@@ -66,10 +66,13 @@ from .profile import (
     MAX_BUNDLE_ENTRIES,
     MEMFW_CONCEPT_EXTENSION_KEYS,
     OKF_STANDARD_KEYS,
+    OKF_V03_VERSION,
     NoAliasLoader,
     is_absent,
     is_valid_date_or_offset_datetime,
     normalize_tags_value,
+    parse_bundle_manifest,
+    parse_frontmatter,
 )
 
 #: Namespace prefix for ``okf_import.bundle_key`` provenance identifiers.
@@ -87,6 +90,8 @@ KNOWN_FIELDS = frozenset(
     set(OKF_STANDARD_KEYS) | set(MEMFW_CONCEPT_EXTENSION_KEYS) | {"memfw"}
 )
 _TITLE_MAX = 200
+#: v0.8.0 kept these when the key was present, even if the value was empty.
+_LEGACY_EMPTY_PROVENANCE = frozenset({"resource", "sources"})
 _DIR_FLAGS = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
 _FILE_FLAGS = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
 
@@ -167,13 +172,16 @@ class _Snapshot:
     files: dict[str, bytes] = field(default_factory=dict)
     errors: list[str] = field(default_factory=list)
 
-    def concepts(self) -> list[str]:
+    def concepts(self, *, include_dot_prefix: bool = False) -> list[str]:
         return sorted(
             rel
             for rel in self.files
             if rel.endswith(".md")
             and rel.rsplit("/", 1)[-1] not in RESERVED
-            and not any(part.startswith(".") for part in rel.split("/"))
+            and (
+                include_dot_prefix
+                or not any(part.startswith(".") for part in rel.split("/"))
+            )
         )
 
 
@@ -537,6 +545,41 @@ def _imported_privacy(raw_memfw: Any, front: dict[str, Any] | None = None) -> st
     return max(resolved_levels, key=lambda lvl: _PRIVACY_STRICTNESS.get(lvl, 2))
 
 
+def _declared_okf_version(value: Any) -> str | None:
+    if isinstance(value, str) and value.strip():
+        return value.strip()
+    return None
+
+
+def _explicit_okf_version(files: dict[str, bytes]) -> str | None:
+    """Version written in this snapshot, or None when nothing declares one.
+
+    v0.3 on either the manifest or ``index.md`` wins, so a disagreement still
+    filters dot-prefix paths. Validation reports the mismatch separately.
+    """
+
+    versions: list[str] = []
+    try:
+        manifest = parse_bundle_manifest(files.get("manifest.json"))
+    except (UnicodeDecodeError, json.JSONDecodeError, ValueError, RecursionError):
+        manifest = {}
+    manifest_version = _declared_okf_version(manifest.get("okf_version"))
+    if manifest_version is not None:
+        versions.append(manifest_version)
+    index = files.get("index.md")
+    if index is not None:
+        try:
+            front, _, _ = parse_frontmatter(index.decode("utf-8"))
+        except UnicodeDecodeError:
+            front = None
+        index_version = _declared_okf_version(front.get("okf_version") if front else None)
+        if index_version is not None:
+            versions.append(index_version)
+    if OKF_V03_VERSION in versions:
+        return OKF_V03_VERSION
+    return versions[0] if versions else None
+
+
 def _render(
     rel: str,
     front: dict[str, Any],
@@ -549,6 +592,7 @@ def _render(
     bundle_name: str,
     bundle_key: str,
     warnings: list[str],
+    keep_explicit_empty: bool = False,
 ) -> tuple[str, tuple[str, ...], dict[str, Any]]:
     tags = _tags(front, concept_type, warnings, rel)
     provenance: dict[str, Any] = {
@@ -569,8 +613,13 @@ def _render(
         "superseded_by",
         "stale_after",
     ):
-        if key in front and not is_absent(front[key]):
-            provenance[key] = _json_safe(front[key])
+        if key not in front:
+            continue
+        if is_absent(front[key]) and not (
+            keep_explicit_empty and key in _LEGACY_EMPTY_PROVENANCE
+        ):
+            continue
+        provenance[key] = _json_safe(front[key])
     ext_values = {
         key: _json_safe(front[key])
         for key in sorted(MEMFW_CONCEPT_EXTENSION_KEYS)
@@ -622,17 +671,20 @@ def import_okf(
     snapshot = _snapshot(bundle)
     if snapshot.errors:
         raise OkfImportError("bundle refused: unsafe paths", snapshot.errors)
+    legacy = _explicit_okf_version(snapshot.files) is None
 
     parsed: dict[str, tuple[dict[str, Any], str]] = {}
     parse_errors: list[str] = []
-    for rel in snapshot.concepts():
+    for rel in snapshot.concepts(include_dot_prefix=legacy):
         try:
             parsed[rel] = _parse_concept(rel, snapshot.files[rel])
         except OkfImportError as exc:
             parse_errors.append(str(exc))
     if parse_errors:
         raise OkfImportError("bundle refused: OKF validation failed", parse_errors)
-    validation, manifest = _validate_bundle_snapshot(snapshot.files, require_index=False)
+    validation, manifest = _validate_bundle_snapshot(
+        snapshot.files, require_index=False, include_dot_prefix=legacy,
+    )
     if not validation.valid:
         raise OkfImportError("bundle refused: OKF validation failed", validation.errors)
 
@@ -721,6 +773,7 @@ def import_okf(
                 bundle_name=base.name,
                 bundle_key=bundle_key,
                 warnings=result.warnings,
+                keep_explicit_empty=legacy,
             )
         except OkfImportError as exc:
             render_errors.append(str(exc))

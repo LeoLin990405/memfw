@@ -590,7 +590,10 @@ def validate_okf_bundle(path: Path | str) -> OkfValidation:
 
 
 def _validate_bundle_snapshot(
-    snapshot: dict[str, bytes], *, require_index: bool,
+    snapshot: dict[str, bytes],
+    *,
+    require_index: bool,
+    include_dot_prefix: bool = False,
 ) -> tuple[OkfValidation, dict[str, Any]]:
     """Validate already-read bundle bytes and return the manifest used for validation."""
     errors: list[str] = []
@@ -598,7 +601,9 @@ def _validate_bundle_snapshot(
     types: Counter[str] = Counter()
     concept_count = 0
     for rel, raw_bytes in sorted(snapshot.items()):
-        if not rel.endswith(".md") or any(part.startswith(".") for part in rel.split("/")):
+        if not rel.endswith(".md"):
+            continue
+        if not include_dot_prefix and any(part.startswith(".") for part in rel.split("/")):
             continue
         name = rel.rsplit("/", 1)[-1]
         if name in RESERVED:
