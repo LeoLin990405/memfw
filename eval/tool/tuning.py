@@ -786,21 +786,33 @@ def _run_meta(path: Path) -> tuple[Any, ...] | None:
     is there but unreadable or incomplete.
     """
 
-    root = path if path.is_dir() else path.parent
+    if path.is_dir():
+        root = path
+    elif path.name == "items.jsonl":
+        root = path.parent
+    else:
+        # Another file name inside a results directory must not borrow that
+        # directory's identity.
+        return None
     manifest_path, summary_path = root / "manifest.json", root / "summary.json"
     if not manifest_path.exists() and not summary_path.exists():
         return None
     try:
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
         summary = json.loads(summary_path.read_text(encoding="utf-8"))
-        return (
-            str(manifest["bank_version"]),
-            str(manifest["questions_sha256"]),
-            int(summary["k"]),
-            str(summary["split"]),
+        meta = (
+            manifest["bank_version"],
+            manifest["questions_sha256"],
+            summary["k"],
+            summary["split"],
         )
     except (OSError, UnicodeDecodeError, ValueError, KeyError, TypeError):
         raise ValueError("run_meta_invalid") from None
+    bank, sha, k, split = meta
+    strings = all(isinstance(value, str) and value for value in (bank, sha, split))
+    if not strings or isinstance(k, bool) or not isinstance(k, int):
+        raise ValueError("run_meta_invalid")
+    return meta
 
 
 def _same_bank(baseline: Path, candidate: Path, allow_unverified: bool) -> None:

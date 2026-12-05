@@ -708,3 +708,46 @@ def test_exit_one_with_green_records_is_red() -> None:
 
 def test_child_env_disables_plugin_autoload(tmp_path: Path) -> None:
     assert rm._child_env(tmp_path / "raw.json", {})["PYTEST_DISABLE_PLUGIN_AUTOLOAD"] == "1"
+
+
+def test_subtests_are_counted_not_repeated(tmp_path: Path) -> None:
+    files = _green_files()
+    files["test_sub.py"] = """
+        import unittest
+
+        import pytest
+
+        @pytest.mark.risk_channel("R1")
+        def test_subtests_all_pass(subtests):
+            for i in range(2):
+                with subtests.test(i=i):
+                    assert True
+
+        @pytest.mark.risk_channel("R1")
+        class TestUnit(unittest.TestCase):
+            def test_sub(self):
+                for i in range(2):
+                    with self.subTest(i=i):
+                        self.assertTrue(True)
+    """
+    suite = _suite(tmp_path / "suite", files)
+    code, report, _err = _run(suite)
+    assert code == 0, report["new_failures"]
+    assert report["channels"]["R1"]["passed"] == 5
+    files["test_sub_fail.py"] = """
+        import pytest
+
+        @pytest.mark.risk_channel("R2")
+        def test_one_subtest_fails(subtests):
+            with subtests.test(i=0):
+                assert True
+            with subtests.test(i=1):
+                assert False
+    """
+    suite = _suite(tmp_path / "suite2", files)
+    code, report, _err = _run(suite)
+    assert code == 1
+    kinds = {row["id"].split("::")[-1]: row["kind"] for row in report["new_failures"]}
+    # pytest 9 also fails the test's own call when a subtest failed.
+    assert kinds["test_one_subtest_fails"] in {"failed", "subtest_failed"}
+    assert len(kinds) == 1

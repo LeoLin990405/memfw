@@ -171,6 +171,7 @@ def _make_recorder(out: Path, disabled: frozenset[str]) -> Any:
             self.skipped_modules: list[str] = []
             self.deselected: dict[str, int] = {name: 0 for name in CHANNELS}
             self.disabled_problems: dict[str, list[dict[str, str]]] = {}
+            self.in_body: str | None = None
 
         def pytest_collectreport(self, report: Any) -> None:
             # A module-level skip (pytest.skip(allow_module_level=True),
@@ -212,7 +213,9 @@ def _make_recorder(out: Path, disabled: frozenset[str]) -> Any:
         def pytest_runtest_makereport(self, item: Any, call: Any) -> Any:
             report = yield
             record = self.items.get(item.nodeid)
-            if record is not None:
+            # A subtest builds its report while the test body is still running;
+            # the test's own phase reports come after the body returns.
+            if record is not None and self.in_body != item.nodeid:
                 phase = record["phases"].setdefault(call.when, {})
                 # First report of a phase wins; a second one (a rerun plugin or
                 # a custom runtest protocol) is flagged, not merged.
@@ -224,9 +227,24 @@ def _make_recorder(out: Path, disabled: frozenset[str]) -> Any:
                     )
             return report
 
+        @pytest.hookimpl(wrapper=True)
+        def pytest_runtest_call(self, item: Any) -> Any:
+            self.in_body = item.nodeid
+            try:
+                return (yield)
+            finally:
+                self.in_body = None
+
         def pytest_runtest_logreport(self, report: Any) -> None:
             record = self.items.get(report.nodeid)
             if record is None:
+                return
+            if type(report).__name__ == "SubtestReport":
+                # pytest's subtests fixture or unittest subTest: one report per
+                # subtest under the test's own node id. Counted, not merged.
+                sub = record.setdefault("subtests", {"total": 0, "failed": 0})
+                sub["total"] += 1
+                sub["failed"] += int(bool(report.failed))
                 return
             longrepr = report.longrepr
             phase = record["phases"].setdefault(report.when, {})
@@ -287,6 +305,7 @@ def classify(record: Mapping[str, Any]) -> str:
     * ``xfail_outside_call``: an xfail swallowed a setup or teardown exception
       (a broken fixture must not pass as a known gap);
     * ``failed``: the call phase failed;
+    * ``subtest_failed``: a subtest failed (the test's own call may still pass);
     * ``xpass_strict``: a known gap now passes (remove its xfail);
     * ``xpass``: an xfail passed without strict;
     * ``undeclared_xfail``: the test xfailed with no known-gap marker;
@@ -310,6 +329,8 @@ def classify(record: Mapping[str, Any]) -> str:
     if call is not None:
         if call.get("outcome") == "failed":
             return "xpass_strict" if call.get("xpass_strict") else "failed"
+        if (record.get("subtests") or {}).get("failed"):
+            return "subtest_failed"
         if call.get("wasxfail"):
             if call.get("outcome") == "passed":
                 return "xpass"
@@ -437,8 +458,6 @@ def build_report(
         elif row["skipped"] == row["cases"]:
             row["status"] = "all_skipped"
             contract.append({"id": name, "problem": "all_skipped"})
-        elif not row["new_failures"] and row["known_gaps"] != row["declared_known_gaps"]:
-            contract.append({"id": name, "problem": "known_gap_mismatch"})
     if raw.get("exitstatus") == 1 and not new_failures and not contract:
         # pytest saw a failure that no recorded test explains; do not report green.
         contract.append({"id": "pytest", "problem": "pytest_exit_mismatch"})

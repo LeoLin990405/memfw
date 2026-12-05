@@ -524,3 +524,21 @@ def test_cli_empty_on_both_sides_is_refused(tmp_path: Path, content: str) -> Non
         ]
     )
     assert (code, out, err) == (2, "", "items_empty\n")
+
+
+def test_cli_renamed_file_cannot_borrow_a_run_identity(tmp_path: Path) -> None:
+    base = _fake_run(tmp_path / "a", [_row("q1", 1)])
+    other = _write_items(base / "other.jsonl", [_row("q1", 1)])
+    code, out, err = _cli(["zero-flip", "--baseline", str(base), "--candidate", str(other)])
+    assert (code, out, err) == (2, "", "bank_unverified\n")
+
+
+def test_cli_null_bank_identity_is_invalid(tmp_path: Path) -> None:
+    base = _fake_run(tmp_path / "a", [_row("q1", 1)])
+    cand = _fake_run(tmp_path / "b", [_row("q1", 1)])
+    for root in (base, cand):
+        (root / "manifest.json").write_text(
+            json.dumps({"bank_version": None, "questions_sha256": "f" * 64}), encoding="utf-8"
+        )
+    code, out, err = _cli(["zero-flip", "--baseline", str(base), "--candidate", str(cand)])
+    assert (code, out, err) == (2, "", "run_meta_invalid\n")
