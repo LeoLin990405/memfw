@@ -98,10 +98,13 @@ class LoadedAdapter:
 
 def _number(value: Any, code: str) -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
-        raise RecallAdapterError(code)
-    number = float(value)
+        raise RecallConfigError(code)
+    try:
+        number = float(value)
+    except OverflowError:
+        raise RecallConfigError(code) from None
     if not math.isfinite(number):
-        raise RecallAdapterError(code)
+        raise RecallConfigError(code)
     return number
 
 
@@ -134,12 +137,12 @@ def parse_entries(config: Mapping[str, Any]) -> tuple[AdapterEntry, ...]:
         if options is None:
             options = {}
         if not isinstance(options, Mapping) or not all(isinstance(k, str) for k in options):
-            raise RecallAdapterError("bad_options")
+            raise RecallConfigError("bad_options")
         if any(key in options for key in INJECTED_KEYS):
             raise RecallAdapterError("reserved_option")
         weight = _number(item.get("weight", 1.0), "bad_weight")
         if weight < 0:
-            raise RecallAdapterError("bad_weight")
+            raise RecallConfigError("bad_weight")
         raw_timeout = item.get("timeout_seconds")
         timeout: float | None = None
         if raw_timeout is not None:
