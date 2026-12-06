@@ -62,3 +62,36 @@ def test_local_progress_events_honor_since(tmp_path: Path) -> None:
         got_events = {row["id"] for row in page.get("events") or []}
         assert got_memories == memories, (since, got_memories)
         assert got_events == events, (since, got_events, page.get("events"))
+
+
+def test_since_is_applied_before_the_five_event_cut(tmp_path: Path) -> None:
+    """Older events must not fill the candidate page and hide a later match."""
+
+    vault = tmp_path / "vault"
+    repo = Repository(vault)
+    repo.init()
+    config = repo.read_config()
+    config["runtime"] = {"recall": {"adapter_mode": "off"}}
+    repo.configure(config)
+    old = datetime(2024, 6, 1, tzinfo=UTC)
+    new = datetime(2026, 6, 1, tzinfo=UTC)
+    for index in range(6):
+        writer = Repository(vault, clock=lambda when=old: when)
+        identifier = f"event-a{index:02d}"
+        writer.add(
+            "Spectrograph Spectrograph Spectrograph",
+            "Spectrograph calibration log",
+            tags=[f"fleet_path:feedback-change-event-{identifier}.md"],
+            memory_id=identifier, privacy="public",
+        )
+    writer = Repository(vault, clock=lambda when=new: when)
+    writer.add(
+        "Weekly note",
+        "A long unrelated note that mentions Spectrograph once at the end.",
+        tags=["fleet_path:feedback-change-event-event-z.md"],
+        memory_id="event-z", privacy="public",
+    )
+    MemoryIndex(repo.index_path).rebuild(repo)
+    page = _recall(repo.root, "2026-01-01T00:00:00Z")
+    assert page.get("degraded") in (None, {}, False, [])
+    assert {row["id"] for row in page.get("events") or []} == {"event-z"}

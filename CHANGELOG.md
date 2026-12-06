@@ -32,6 +32,8 @@ projections out of the vault; see the 0.4.0
   provider name uses that token too, with no module text and no traceback.
 - Fleet health reads `Availability.available`. An adapter that cannot serve is
   reported unavailable with a short reason, and the summary state is degraded.
+- Fleet progress events apply the request `since` bound before the five-event
+  page is cut. The final projection checks that bound again.
 - Fleet and two-stage recall apply explicit adapter modes. With an explicit
   clearance, two-stage metrics count visible results. Fleet applies the request's
   visibility, lifecycle, time and status filters to mixed short-CJK adapter
