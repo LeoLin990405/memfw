@@ -15,7 +15,8 @@ Two halves live here.
 
 The report carries node ids, channel names, gap ids (``G<n>``), counts and the
 operator's own disable reasons. It never carries assertion text, captured
-output or test data.
+output or test data; the parameter part of a node id is replaced by a
+content-free ``[p<n>]`` inside the child, before anything is written.
 
 Exit codes: 0 clean; 1 new failures or contract problems; 2 usage error;
 3 the child pytest could not produce a result.
@@ -24,7 +25,6 @@ Exit codes: 0 clean; 1 new failures or contract problems; 2 usage error;
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
 import os
 import re
@@ -71,6 +71,9 @@ _DROP_ENV = (
     "PYTEST_XDIST_AUTO_NUM_WORKERS",
 )
 _XPASS_STRICT = "[XPASS(strict)]"
+# The tester's gap assertion type (tests/acceptance/risk_matrix/risk_support.py).
+# Matched by class name along the MRO, so the reporter never imports the suite.
+GAP_EXCEPTION = "GapAssertionError"
 
 
 # =========================================================================== child side
@@ -79,8 +82,11 @@ _XPASS_STRICT = "[XPASS(strict)]"
 def _channel_of(marks: Sequence[Any]) -> tuple[str | None, str | None]:
     """Channel from the ``risk_channel`` marks of one test, or a problem code.
 
-    Exactly one channel is allowed. The same mark repeated with the same value
-    (say on the module and the function) is not ambiguous and is accepted.
+    Exactly one ``risk_channel`` mark is allowed. Two marks with different
+    values are ``multiple_channels``; the same value twice (say on the module
+    and on the function) is ``channel_marker_repeated``: the contract says one
+    mark per test, and a repeated mark is how a later edit silently turns into
+    two channels.
     """
 
     values: set[str] = set()
@@ -92,6 +98,8 @@ def _channel_of(marks: Sequence[Any]) -> tuple[str | None, str | None]:
         return None, "no_channel"
     if len(values) > 1:
         return None, "multiple_channels"
+    if len(marks) > 1:
+        return None, "channel_marker_repeated"
     (value,) = values
     if value not in CHANNELS:
         return None, "unknown_channel"
@@ -115,13 +123,24 @@ def _strict_default(config: Any) -> bool:
     return False
 
 
+def _is_gap_exception(cls: Any) -> bool:
+    """True for ``GapAssertionError`` (or a subclass): an AssertionError by that name."""
+
+    if not isinstance(cls, type) or not issubclass(cls, AssertionError):
+        return False
+    return any(base.__name__ == GAP_EXCEPTION for base in cls.__mro__)
+
+
 def _gap_of(marks: Sequence[Any], strict_default: bool) -> tuple[str | None, str | None]:
     """Gap id from the ``xfail`` marks of one test, or a problem code.
 
-    A known gap is one unconditional ``xfail(strict=True, reason="known gap
-    G<n>; ...")``. Anything else that would turn a failure into an xfail
-    (non-strict, conditional, ``run=False``, other reason, two marks) is a
-    contract problem, because it could hide a real failure.
+    A known gap is exactly one unconditional ``xfail(strict=True,
+    raises=GapAssertionError, reason="known gap G<n>; ...")``. Anything else
+    that would turn a failure into an xfail (non-strict, conditional,
+    ``run=False``, other reason, two marks, no ``raises=`` or another
+    exception type in it) is a contract problem, because it could hide a real
+    failure: without ``raises=GapAssertionError`` an ordinary precondition
+    ``assert`` would xfail as if it were the gap.
     """
 
     if not marks:
@@ -142,11 +161,16 @@ def _gap_of(marks: Sequence[Any], strict_default: bool) -> tuple[str | None, str
     found = _GAP.match(reason) if isinstance(reason, str) else None
     if not isinstance(reason, str) or not reason.startswith(GAP_PREFIX) or found is None:
         return None, "xfail_reason"
+    if "raises" not in mark.kwargs or mark.kwargs["raises"] is None:
+        return None, "xfail_missing_raises"
+    if not _is_gap_exception(mark.kwargs["raises"]):
+        return None, "xfail_wrong_raises"
     return found.group(1), None
 
 
 def _exception_kind(excinfo: Any) -> str:
-    """``assertion`` for AssertionError or ``pytest.fail``, else ``error``.
+    """``gap_assertion``, ``assertion`` (other AssertionError or ``pytest.fail``),
+    ``imperative_xfail`` or ``error``.
 
     ``pytest.xfail()`` raises a subclass of the ``pytest.fail`` exception; it
     is ``imperative_xfail``, never an assertion.
@@ -156,6 +180,8 @@ def _exception_kind(excinfo: Any) -> str:
 
     if excinfo.errisinstance(pytest.xfail.Exception):
         return "imperative_xfail"
+    if _is_gap_exception(excinfo.type):
+        return "gap_assertion"
     if excinfo.errisinstance((AssertionError, pytest.fail.Exception)):
         return "assertion"
     return "error"
@@ -166,7 +192,10 @@ def _make_recorder(out: Path, disabled: frozenset[str]) -> Any:
 
     class _Recorder:
         def __init__(self) -> None:
+            # Keyed by the public id (see :func:`public_ids`); raw node ids,
+            # which may carry parameter values, never leave this process.
             self.items: dict[str, dict[str, Any]] = {}
+            self.public: dict[str, str] = {}
             self.collection_errors: list[str] = []
             self.skipped_modules: list[str] = []
             self.deselected: dict[str, int] = {name: 0 for name in CHANNELS}
@@ -177,16 +206,20 @@ def _make_recorder(out: Path, disabled: frozenset[str]) -> Any:
             # A module-level skip (pytest.skip(allow_module_level=True),
             # importorskip) removes its tests before they are items; record it.
             if report.failed:
-                self.collection_errors.append(str(report.nodeid))
+                self.collection_errors.append(scrub_id(str(report.nodeid)))
             elif report.skipped:
-                self.skipped_modules.append(str(report.nodeid))
+                self.skipped_modules.append(scrub_id(str(report.nodeid)))
 
         @pytest.hookimpl(trylast=True)
         def pytest_collection_modifyitems(self, config: Any, items: list[Any]) -> None:
             strict_default = _strict_default(config)
             keep: list[Any] = []
             dropped: list[Any] = []
+            # Numbered over the whole collection, before disabled channels are
+            # dropped, so an id does not change when another channel is off.
+            self.public = public_ids([str(item.nodeid) for item in items])
             for item in items:
+                public = self.public[str(item.nodeid)]
                 channel, channel_problem = _channel_of(list(item.iter_markers(MARKER)))
                 gap, gap_problem = _gap_of(list(item.iter_markers("xfail")), strict_default)
                 problems = [code for code in (channel_problem, gap_problem) if code]
@@ -195,10 +228,10 @@ def _make_recorder(out: Path, disabled: frozenset[str]) -> Any:
                     # disabled channel as notes so they are not forgotten.
                     self.deselected[channel] += 1
                     notes = self.disabled_problems.setdefault(channel, [])
-                    notes.extend({"id": item.nodeid, "problem": code} for code in problems)
+                    notes.extend({"id": public, "problem": code} for code in problems)
                     dropped.append(item)
                     continue
-                self.items[item.nodeid] = {
+                self.items[public] = {
                     "channel": channel,
                     "gap": gap,
                     "problems": problems,
@@ -212,7 +245,7 @@ def _make_recorder(out: Path, disabled: frozenset[str]) -> Any:
         @pytest.hookimpl(wrapper=True)
         def pytest_runtest_makereport(self, item: Any, call: Any) -> Any:
             report = yield
-            record = self.items.get(item.nodeid)
+            record = self._record(item.nodeid)
             # A subtest builds its report while the test body is still running;
             # the test's own phase reports come after the body returns.
             if record is not None and self.in_body != item.nodeid:
@@ -235,8 +268,12 @@ def _make_recorder(out: Path, disabled: frozenset[str]) -> Any:
             finally:
                 self.in_body = None
 
+        def _record(self, nodeid: str) -> dict[str, Any] | None:
+            public = self.public.get(str(nodeid))
+            return None if public is None else self.items.get(public)
+
         def pytest_runtest_logreport(self, report: Any) -> None:
-            record = self.items.get(report.nodeid)
+            record = self._record(report.nodeid)
             if record is None:
                 return
             if type(report).__name__ == "SubtestReport":
@@ -311,6 +348,8 @@ def classify(record: Mapping[str, Any]) -> str:
     * ``undeclared_xfail``: the test xfailed with no known-gap marker;
     * ``xfail_not_assertion``: a known gap failed with something other than an
       assertion, for example an ImportError or ``pytest.xfail()``;
+    * ``xfail_not_gap_assertion``: a known gap failed with a plain assertion
+      (a precondition or positive control), not ``GapAssertionError``;
     * ``known_gap_skipped``: a known-gap test was skipped, so the gap was not
       shown to still exist;
     * ``not_run``: no call phase came back.
@@ -336,9 +375,12 @@ def classify(record: Mapping[str, Any]) -> str:
                 return "xpass"
             if record.get("gap") is None:
                 return "undeclared_xfail"
-            if call.get("exception") != "assertion":
-                return "xfail_not_assertion"
-            return "known_gap"
+            exception = call.get("exception")
+            if exception == "gap_assertion":
+                return "known_gap"
+            if exception == "assertion":
+                return "xfail_not_gap_assertion"
+            return "xfail_not_assertion"
     if any(phase.get("outcome") == "skipped" for phase in phases.values()):
         return "known_gap_skipped" if record.get("gap") is not None else "skipped"
     if call is not None and call.get("outcome") == "passed":
@@ -346,25 +388,75 @@ def classify(record: Mapping[str, Any]) -> str:
     return "not_run"
 
 
-_SAFE_PARAM = re.compile(r"[A-Za-z0-9_.-]{1,64}")
+_PUBLIC_PARAM = re.compile(r"\[p([0-9]+)\]\Z")
 
 
-def public_id(nodeid: str) -> str:
-    """Node id for the report: a parameter id that may hold test data is hashed.
+def _split_param(nodeid: str) -> tuple[str, bool]:
+    """``(head, has_param)``: the parameter part starts at the first ``[``
+    after the file path (the path itself may hold brackets; class and function
+    names cannot; the parameter id may hold anything, ``::`` and ``]``
+    included)."""
+
+    prefix, sep, last = nodeid.partition("::")
+    if not sep:
+        return nodeid, False
+    name, bracket, _rest = last.partition("[")
+    if not bracket:
+        return nodeid, False
+    return f"{prefix}::{name}", True
+
+
+def public_id(nodeid: str, index: int) -> str:
+    """Node id for the report: the parameter part becomes ``[p<index>]``.
 
     pytest builds ``test_x[<id>]`` from the parameter values when no ``ids``
-    are given, so a string parameter would copy synthetic text into the
-    report. Ids outside ``[A-Za-z0-9_.-]{1,64}`` become ``[#<sha256 prefix>]``.
+    are given, so any parameter id may copy synthetic text into the report.
+    The report never keeps it, whatever its characters: the parameter part is
+    replaced by a content-free number. Ids without a parameter are unchanged.
     """
 
-    head, sep, rest = nodeid.partition("[")
-    if not sep or not rest.endswith("]"):
-        return nodeid
-    param = rest[:-1]
-    if _SAFE_PARAM.fullmatch(param):
-        return nodeid
-    digest = hashlib.sha256(param.encode("utf-8")).hexdigest()[:12]
-    return f"{head}[#{digest}]"
+    head, has_param = _split_param(nodeid)
+    return f"{head}[p{index}]" if has_param else nodeid
+
+
+def public_ids(nodeids: Sequence[str]) -> dict[str, str]:
+    """``{raw node id: public id}``; parameters numbered per test in collection order.
+
+    The n-th parametrized case of one test function (counted in the order
+    pytest collected them) is ``<test>[p<n>]``, starting at 0. The same suite
+    collected the same way gives the same ids.
+    """
+
+    seen: dict[str, int] = {}
+    out: dict[str, str] = {}
+    for nodeid in nodeids:
+        if nodeid in out:
+            continue
+        head, has_param = _split_param(nodeid)
+        if not has_param:
+            out[nodeid] = nodeid
+            continue
+        index = seen.get(head, 0)
+        seen[head] = index + 1
+        out[nodeid] = public_id(nodeid, index)
+    return out
+
+
+def scrub_id(nodeid: str) -> str:
+    """A node id with no known collection position (collector reports): any
+    parameter part becomes ``[p]``."""
+
+    head, has_param = _split_param(nodeid)
+    return f"{head}[p]" if has_param else nodeid
+
+
+def _order(nodeid: str) -> tuple[str, int]:
+    """Sort key: ``test[p2]`` before ``test[p10]``."""
+
+    found = _PUBLIC_PARAM.search(nodeid)
+    if found is None:
+        return nodeid, -1
+    return nodeid[: found.start()], int(found.group(1))
 
 
 def _empty_channel() -> dict[str, Any]:
@@ -396,10 +488,10 @@ def build_report(
     new_failures: list[dict[str, Any]] = []
     contract: list[dict[str, str]] = []
     hints: list[str] = []
+    # The child already replaced parameter parts (public_ids); keys are public.
     items: Mapping[str, Mapping[str, Any]] = raw.get("items") or {}
-    for raw_id in sorted(items):
-        record = items[raw_id]
-        nodeid = public_id(raw_id)
+    for nodeid in sorted(items, key=_order):
+        record = items[nodeid]
         channel = record.get("channel")
         problems = list(record.get("problems") or [])
         for code in problems:
@@ -434,7 +526,7 @@ def build_report(
         ("skipped_modules", "module_skipped"),
     ):
         for raw_id in raw.get(key) or []:
-            nodeid = public_id(str(raw_id))
+            nodeid = scrub_id(str(raw_id))
             new_failures.append({"id": nodeid, "channel": None, "kind": kind})
             unassigned["new_failures"].append(nodeid)
     deselected: Mapping[str, int] = raw.get("deselected") or {}
@@ -446,11 +538,8 @@ def build_report(
             row["reason"] = disabled[name]
             row["deselected"] = int(deselected.get(name, 0))
             row["contract_notes"] = sorted(
-                (
-                    {"id": public_id(str(n["id"])), "problem": str(n["problem"])}
-                    for n in notes.get(name, [])
-                ),
-                key=lambda n: (n["id"], n["problem"]),
+                ({"id": str(n["id"]), "problem": str(n["problem"])} for n in notes.get(name, [])),
+                key=lambda n: (_order(n["id"]), n["problem"]),
             )
         elif row["cases"] == 0:
             row["status"] = "empty"
@@ -461,7 +550,7 @@ def build_report(
     if raw.get("exitstatus") == 1 and not new_failures and not contract:
         # pytest saw a failure that no recorded test explains; do not report green.
         contract.append({"id": "pytest", "problem": "pytest_exit_mismatch"})
-    new_failures.sort(key=lambda row: (row["id"], row["kind"]))
+    new_failures.sort(key=lambda row: (_order(row["id"]), row["kind"]))
     totals = {
         field: sum(int(channels[name][field]) for name in CHANNELS)
         for field in ("cases", "passed", "failed", "known_gaps", "skipped")
@@ -697,6 +786,7 @@ __all__ = [
     "main",
     "parse_disabled",
     "public_id",
+    "public_ids",
     "pytest_configure",
     "run_suite",
 ]

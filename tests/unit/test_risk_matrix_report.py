@@ -4,8 +4,11 @@ Requirement: 矩阵报告; Requirement: 通道开关
 
 The tester's real suite is written in parallel, so these tests build small
 stand-in suites under ``tmp_path`` that follow the three-party contract
-(``risk_channel`` marker, ``known gap G<n>`` strict xfail reasons) and run the
-reporter on them through ``--suite``. Everything is synthetic.
+(``risk_channel`` marker, ``xfail(strict=True, raises=GapAssertionError,
+reason="known gap G<n>; ...")``) and run the reporter on them through
+``--suite``. Each stand-in suite gets its own ``gap_support.GapAssertionError``
+(an ``AssertionError`` subclass by that name, like the tester's
+``risk_support.GapAssertionError``). Everything is synthetic.
 """
 
 from __future__ import annotations
@@ -29,19 +32,28 @@ def pytest_configure(config):
     config.addinivalue_line("markers", "risk_channel(name): risk matrix channel")
 """
 
-_GAP = 'pytest.mark.xfail(strict=True, reason="known gap G{n}; closed by fix-x")'
+_GAP = (
+    "pytest.mark.xfail(strict=True, raises=GapAssertionError, "
+    'reason="known gap G{n}; closed by fix-x")'
+)
+
+_GAP_SUPPORT = """
+class GapAssertionError(AssertionError):
+    pass
+"""
 
 
 def _suite(root: Path, files: dict[str, str]) -> Path:
     root.mkdir(parents=True, exist_ok=True)
     (root / "conftest.py").write_text(_CONFTEST, encoding="utf-8")
+    (root / "gap_support.py").write_text(_GAP_SUPPORT, encoding="utf-8")
     for name, body in files.items():
         (root / name).write_text(textwrap.dedent(body), encoding="utf-8")
     return root
 
 
 def _green_files(gap_passes: bool = False, r2_fails: bool = False) -> dict[str, str]:
-    gap_body = "assert True" if gap_passes else f'assert "{_MARK}" == "clean", "{_MARK} leaked"'
+    gap_body = "assert True" if gap_passes else f'raise GapAssertionError("{_MARK} leaked")'
     r2_body = f'assert False, "{_MARK}"' if r2_fails else "assert True"
     return {
         "test_r1.py": f"""
@@ -65,6 +77,7 @@ def _green_files(gap_passes: bool = False, r2_fails: bool = False) -> dict[str, 
         """,
         "test_r3.py": f"""
             import pytest
+            from gap_support import GapAssertionError
 
             @pytest.mark.risk_channel("R3")
             def test_residue_zero():
@@ -77,11 +90,12 @@ def _green_files(gap_passes: bool = False, r2_fails: bool = False) -> dict[str, 
         """,
         "test_r3b.py": f"""
             import pytest
+            from gap_support import GapAssertionError
 
             @pytest.mark.risk_channel("R3b")
             @{_GAP.format(n=2)}
             def test_lesson_private():
-                assert False, "{_MARK}"
+                raise GapAssertionError("{_MARK}")
 
             @pytest.mark.risk_channel("R3b")
             def test_open_question_private():
@@ -270,6 +284,7 @@ def test_usage_errors(argv: list[str], tmp_path: Path) -> None:
 _CONTRACT_FILES = {
     "test_bad.py": """
         import pytest
+        from gap_support import GapAssertionError
 
         def test_no_channel():
             assert True
@@ -288,7 +303,7 @@ _CONTRACT_FILES = {
             assert True
 
         @pytest.mark.risk_channel("R1")
-        @pytest.mark.xfail(reason="known gap G1; closed by fix-x")
+        @pytest.mark.xfail(raises=GapAssertionError, reason="known gap G1; closed by fix-x")
         def test_not_strict():
             assert False
 
@@ -308,9 +323,28 @@ _CONTRACT_FILES = {
             assert False
 
         @pytest.mark.risk_channel("R2")
-        @pytest.mark.xfail(strict=True, reason="known gap G4; closed by later")
+        @pytest.mark.xfail(
+            strict=True, raises=GapAssertionError, reason="known gap G4; closed by later"
+        )
         def test_gap_import_error():
             import memfw_no_such_module_zz  # noqa: F401
+
+        @pytest.mark.risk_channel("R2")
+        @pytest.mark.xfail(strict=True, reason="known gap G4; closed by later")
+        def test_missing_raises():
+            assert False, "an ordinary precondition, not the gap"
+
+        @pytest.mark.risk_channel("R2")
+        @pytest.mark.xfail(strict=True, raises=AssertionError, reason="known gap G4; later")
+        def test_wrong_raises():
+            assert False
+
+        @pytest.mark.risk_channel("R2")
+        @pytest.mark.xfail(
+            strict=True, raises=(GapAssertionError,), reason="known gap G4; later"
+        )
+        def test_tuple_raises():
+            raise GapAssertionError("gap")
 
         @pytest.fixture
         def broken():
@@ -326,7 +360,7 @@ _CONTRACT_FILES = {
 
         @pytest.mark.risk_channel("R3")
         @pytest.mark.risk_channel("R3")
-        def test_same_channel_twice_is_fine():
+        def test_same_channel_twice():
             assert True
     """,
     "test_broken_module.py": "def oops(:\n",
@@ -347,19 +381,26 @@ def test_contract_violations_turn_the_report_red(tmp_path: Path) -> None:
         ("test_bad_reason", "xfail_reason"),
         ("test_conditional", "xfail_conditional"),
         ("test_run_false", "xfail_run_false"),
+        ("test_missing_raises", "xfail_missing_raises"),
+        ("test_wrong_raises", "xfail_wrong_raises"),
+        ("test_tuple_raises", "xfail_wrong_raises"),
+        ("test_same_channel_twice", "channel_marker_repeated"),
         ("R4", "empty_channel"),
     }
     kinds = {row["id"].split("::")[-1]: row["kind"] for row in report["new_failures"]}
     assert kinds["test_no_channel"] == "contract:no_channel"
     assert kinds["test_not_strict"] == "contract:xfail_not_strict"
     assert kinds["test_run_false"] == "contract:xfail_run_false"
-    assert kinds["test_gap_import_error"] == "xfail_not_assertion"
+    # raises=GapAssertionError: pytest reports the ImportError as a failure.
+    assert kinds["test_gap_import_error"] == "failed"
+    assert kinds["test_missing_raises"] == "contract:xfail_missing_raises"
+    assert kinds["test_wrong_raises"] == "contract:xfail_wrong_raises"
+    assert kinds["test_same_channel_twice"] == "contract:channel_marker_repeated"
     assert kinds["test_setup_error"] == "error"
     assert kinds["test_imperative_xfail"] == "undeclared_xfail"
     assert any(kind == "collection_error" for kind in kinds.values())
-    assert "test_same_channel_twice_is_fine" not in kinds
     assert report["channels"]["R4"]["status"] == "empty"
-    assert report["unassigned"]["cases"] == 4
+    assert report["unassigned"]["cases"] == 5
     assert report["channels"]["R2"]["known_gaps"] == 0
 
 
@@ -395,12 +436,34 @@ def _ok(**extra: Any) -> dict[str, Any]:
             _rec(
                 {
                     "setup": _ok(),
-                    "call": _ok(outcome="skipped", wasxfail=True, exception="assertion"),
+                    "call": _ok(outcome="skipped", wasxfail=True, exception="gap_assertion"),
                     "teardown": _ok(),
                 },
                 gap="G1",
             ),
             "known_gap",
+        ),
+        (
+            _rec(
+                {
+                    "setup": _ok(),
+                    "call": _ok(outcome="skipped", wasxfail=True, exception="assertion"),
+                    "teardown": _ok(),
+                },
+                gap="G1",
+            ),
+            "xfail_not_gap_assertion",
+        ),
+        (
+            _rec(
+                {
+                    "setup": _ok(),
+                    "call": _ok(outcome="skipped", wasxfail=True, exception="error"),
+                    "teardown": _ok(),
+                },
+                gap="G1",
+            ),
+            "xfail_not_assertion",
         ),
         (
             _rec(
@@ -489,25 +552,28 @@ def test_child_env_drops_proxies_and_addopts(
 _HIDING_FILES = {
     "test_hide.py": f"""
         import pytest
+        from gap_support import GapAssertionError
 
+        # A gap assertion raised by a fixture still matches raises=; it must
+        # not count as the known gap outside the call phase.
         @pytest.fixture
         def setup_asserts():
-            assert False, "fixture broke"
+            raise GapAssertionError("fixture broke")
 
         @pytest.fixture
         def teardown_breaks():
             yield
-            raise RuntimeError("teardown broke")
+            raise GapAssertionError("teardown broke")
 
         @pytest.mark.risk_channel("R1")
         @{_GAP.format(n=1)}
         def test_setup_assert_gap(setup_asserts):
-            assert False
+            raise GapAssertionError("gap")
 
         @pytest.mark.risk_channel("R1")
         @{_GAP.format(n=1)}
         def test_teardown_error_masked(teardown_breaks):
-            assert False
+            raise GapAssertionError("gap")
 
         @pytest.mark.risk_channel("R1")
         @{_GAP.format(n=1)}
@@ -569,8 +635,8 @@ def test_hiding_paths_turn_red(tmp_path: Path) -> None:
     assert kinds["test_imperative_xfail_in_gap"] == "xfail_not_assertion"
     assert kinds["test_gap_skipped"] == "known_gap_skipped"
     assert kinds["test_modskip.py"] == "module_skipped"
-    hashed = [key for key in kinds if key.startswith("test_param_data[#")]
-    assert len(hashed) == 1 and kinds[hashed[0]] == "failed"
+    assert kinds["test_param_data[p0]"] == "failed"
+    assert "test_param_data[p1]" not in kinds
     assert report["channels"]["R1"]["known_gaps"] == 0
     assert report["channels"]["R4"]["status"] == "all_skipped"
     assert {"id": "R4", "problem": "all_skipped"} in report["contract_errors"]
@@ -674,22 +740,140 @@ def test_relative_suite_resolves_against_caller(
     assert report["totals"]["cases"] == 10
 
 
-@pytest.mark.parametrize(
-    ("nodeid", "expected"),
-    [
-        ("t.py::test_a", "t.py::test_a"),
-        ("t.py::test_a[null-R1]", "t.py::test_a[null-R1]"),
-        ("t.py::C::test_a[3.5]", "t.py::C::test_a[3.5]"),
-    ],
-)
-def test_public_id_keeps_safe_ids(nodeid: str, expected: str) -> None:
-    assert rm.public_id(nodeid) == expected
+def test_public_ids_number_parameters_in_collection_order() -> None:
+    raw = [
+        "t.py::test_a[ZX-MARK-01]",
+        "t.py::test_plain",
+        "t.py::test_a[some body text]",
+        "t.py::C::test_b[3.5]",
+        "dir[x]/t.py::test_c[a::b]]",
+        "t.py::test_a[null-R1]",
+    ]
+    assert rm.public_ids(raw) == {
+        "t.py::test_a[ZX-MARK-01]": "t.py::test_a[p0]",
+        "t.py::test_plain": "t.py::test_plain",
+        "t.py::test_a[some body text]": "t.py::test_a[p1]",
+        "t.py::C::test_b[3.5]": "t.py::C::test_b[p0]",
+        "dir[x]/t.py::test_c[a::b]]": "dir[x]/t.py::test_c[p0]",
+        "t.py::test_a[null-R1]": "t.py::test_a[p2]",
+    }
+    assert rm.scrub_id("t.py") == "t.py"
+    assert rm.scrub_id("t.py::test_a[ZX-MARK-01]") == "t.py::test_a[p]"
 
 
-def test_public_id_hashes_data_like_ids() -> None:
-    out = rm.public_id("t.py::test_a[some body text]")
-    assert out.startswith("t.py::test_a[#") and "body" not in out
-    assert rm.public_id("t.py::test_a[" + "x" * 65 + "]").startswith("t.py::test_a[#")
+def test_public_ids_sort_numerically() -> None:
+    items = {
+        f"t.py::test_a[p{i}]": _rec({"setup": _ok(), "call": _ok(), "teardown": _ok()})
+        for i in (10, 2, 0)
+    }
+    items.update(
+        {
+            f"t.py::test_{name}": _rec({"setup": _ok(), "call": _ok(), "teardown": _ok()})
+            | {"channel": name}
+            for name in CHANNELS
+            if name != "R1"
+        }
+    )
+    for key in list(items):
+        if "[p" in key:
+            items[key] = items[key] | {"phases": {"setup": _ok(), "call": _ok(outcome="failed")}}
+    report = rm.build_report({"items": items, "exitstatus": 1}, {}, suite="s")
+    assert [row["id"] for row in report["new_failures"]] == [
+        "t.py::test_a[p0]",
+        "t.py::test_a[p2]",
+        "t.py::test_a[p10]",
+    ]
+
+
+_PARAM_MARKS = ("ZX-MARK-01", "ZX-BODY-TEXT", "zx_note.7")
+
+
+def test_parameter_values_never_reach_the_report(tmp_path: Path) -> None:
+    """I2: whatever the parameter id looks like, failures, skips and known gaps
+    show ``[p<n>]`` only. ``ZX-MARK-01`` passes the old character whitelist."""
+
+    gap = _GAP.format(n=4)
+    files = _green_files()
+    files["test_params.py"] = f"""
+        import pytest
+        from gap_support import GapAssertionError
+
+        @pytest.mark.risk_channel("R2")
+        @pytest.mark.parametrize("value", ["{_PARAM_MARKS[0]}", "ok-{_PARAM_MARKS[2]}"])
+        def test_fails(value):
+            assert value.startswith("ok-")
+
+        @pytest.mark.risk_channel("R2")
+        @pytest.mark.parametrize("value", ["{_PARAM_MARKS[1]}"])
+        def test_skips(value):
+            pytest.skip("not here")
+
+        @pytest.mark.risk_channel("R2")
+        @{gap}
+        @pytest.mark.parametrize("value", ["{_PARAM_MARKS[2]}", "{_MARK} body"])
+        def test_gap(value):
+            raise GapAssertionError(value)
+    """
+    suite = _suite(tmp_path / "suite", files)
+    target = tmp_path / "report.json"
+    code, out, _err = _main(["--suite", str(suite), "--quiet", "--json", str(target)])
+    assert code == 1
+    for text in (out, target.read_text(encoding="utf-8")):
+        for mark in (*_PARAM_MARKS, _MARK, "body"):
+            assert mark not in text
+    report = json.loads(out)
+    r2 = report["channels"]["R2"]
+    tail = [row["id"].split("::")[-1] for row in report["new_failures"]]
+    assert tail == ["test_fails[p0]"]
+    assert [i.split("::")[-1] for i in r2["skipped_list"]] == ["test_skips[p0]"]
+    assert [row["id"].split("::")[-1] for row in r2["known_gap_list"]] == [
+        "test_gap[p0]",
+        "test_gap[p1]",
+    ]
+    assert r2["passed"] == 2  # test_remember_only_candidate and test_fails[p1]
+
+
+def test_parameter_ids_are_stable_when_a_channel_is_disabled(tmp_path: Path) -> None:
+    files = _green_files()
+    files["test_params.py"] = """
+        import pytest
+
+        @pytest.mark.parametrize(
+            "channel",
+            [pytest.param("R2", marks=pytest.mark.risk_channel("R2")),
+             pytest.param("R4", marks=pytest.mark.risk_channel("R4"))],
+        )
+        def test_mixed(channel):
+            assert channel != "R4"
+    """
+    suite = _suite(tmp_path / "suite", files)
+    _code, full, _ = _run(suite)
+    _code, part, _ = _run(suite, "--disable", "R2", "--reason", "x")
+    assert [row["id"].split("::")[-1] for row in full["new_failures"]] == ["test_mixed[p1]"]
+    assert full["new_failures"] == part["new_failures"]
+
+
+def test_missing_raises_with_plain_precondition_failure_is_red(tmp_path: Path) -> None:
+    """I1 regression: strict xfail without ``raises=`` and an ordinary assert
+    used to count as a known gap and exit 0."""
+
+    files = _green_files()
+    files["test_r1_gap.py"] = """
+        import pytest
+
+        @pytest.mark.risk_channel("R1")
+        @pytest.mark.xfail(strict=True, reason="known gap G1; closed by fix-x")
+        def test_precondition_breaks():
+            assert False, "fixture data missing"
+    """
+    suite = _suite(tmp_path / "suite", files)
+    code, report, _err = _run(suite)
+    assert code == 1
+    assert report["ok"] is False
+    assert report["channels"]["R1"]["known_gaps"] == 0
+    [row] = [r for r in report["new_failures"] if r["id"].endswith("test_precondition_breaks")]
+    assert (row["channel"], row["kind"]) == ("R1", "contract:xfail_missing_raises")
+    assert {"id": row["id"], "problem": "xfail_missing_raises"} in report["contract_errors"]
 
 
 def test_exit_one_with_green_records_is_red() -> None:
