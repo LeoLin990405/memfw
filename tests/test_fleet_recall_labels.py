@@ -9,6 +9,8 @@ from __future__ import annotations
 import contextlib
 import io
 import json
+import random
+import time
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
@@ -22,6 +24,8 @@ from memfw.core.repository import Repository
 from memfw.index import MemoryIndex
 from memfw.mcp.server import Gateway
 from memfw.notes import NotesIndex
+from memfw.recall import FilterPolicy
+from memfw.recall.builtin import open_question_labels_for
 from tests.conversation_fixtures import turn, write_store
 
 PORT = "concept:zorbix-port"
@@ -88,8 +92,8 @@ def _set_switch(repository: Repository, value: str) -> None:
     )
 
 
-def _fleet(root: Path) -> Gateway:
-    gateway = Gateway(root, fleet_compat=True, app="probe")
+def _fleet(root: Path, **kwargs: Any) -> Gateway:
+    gateway = Gateway(root, fleet_compat=True, app="probe", **kwargs)
     with contextlib.redirect_stdout(io.StringIO()):
         gateway.handle({
             "jsonrpc": "2.0", "id": 1, "method": "initialize",
@@ -442,3 +446,149 @@ def test_notes_and_conversation_rows_unchanged(tmp_path: Path) -> None:
     assert others(on) == others(off)
     assert all("recall_labels" not in row for row in others(on))
     assert _labels(on)["m-a"] == [OPEN, CONFLICTED]
+
+
+# --- bounds and the shared worker slot (review I-1, I-2) ------------------------------
+
+
+def _rpc_raw(gateway: Gateway, method: str, msg_id: int = 9) -> str:
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out):
+        gateway.handle({"jsonrpc": "2.0", "id": msg_id, "method": method, "params": {}})
+    return out.getvalue().strip().splitlines()[-1]
+
+
+def test_tools_list_ignores_the_switch(tmp_path: Path) -> None:
+    repository = _indexed(_vault(tmp_path))
+    absent = _rpc_raw(_fleet(repository.root), "tools/list")
+    for value in ("false", "true"):
+        path = repository.root / "vault.yaml"
+        text = path.read_text(encoding="utf-8").split("mcp:\n")[0]
+        path.write_text(text, encoding="utf-8")
+        _set_switch(repository, value)
+        assert _rpc_raw(_fleet(repository.root), "tools/list") == absent
+    names = [tool["name"] for tool in json.loads(absent)["result"]["tools"]]
+    assert "recall" in names
+    native = json.loads(_rpc_raw(Gateway(repository.root, app="probe"), "tools/list"))
+    assert "recall" not in [tool["name"] for tool in native["result"]["tools"]]
+
+
+def test_label_budget_spent_reports_timeout_and_keeps_rows(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repository = _indexed(_vault(tmp_path))
+    monkeypatch.setattr(fleet_compat, "FLEET_RECALL_LABELS_BUDGET_SECONDS", 0.0)
+    payload = _recall(repository.root)
+    assert payload["degraded"] == {"memory_labels": "source_timeout:memory_labels"}
+    assert "source_timeout:memory_labels" in payload["retrieval_health"]["reasons"]
+    assert {row["id"] for row in payload["results"]} >= {"m-a", "m-b", QUESTION}
+    assert all(_open_labels(labels) == [] for labels in _labels(payload).values())
+
+
+def test_slow_label_scan_frees_the_worker_slot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import memfw.recall.builtin as builtin
+
+    repository = _vault(tmp_path)
+    for index in range(30):
+        repository.add(
+            f"Zorbix extra question {index}", "another zorbix port question",
+            memory_id=f"q-extra-{index}", about=[PORT], privacy="public",
+            memory_type=OPEN_QUESTION_TYPE,
+            open_question={"question": f"zorbix {index}", "conflicts": []},
+        )
+    config = repository.read_config()
+    config["runtime"] = {"recall": {"max_inflight": 1}}
+    repository.configure(config)
+    _indexed(repository)
+    real_is_open = builtin._is_open
+
+    def slow_is_open(*args: Any, **kwargs: Any) -> bool:
+        time.sleep(0.05)
+        return real_is_open(*args, **kwargs)
+
+    monkeypatch.setattr(builtin, "_is_open", slow_is_open)
+    monkeypatch.setattr(fleet_compat, "FLEET_RECALL_LABELS_BUDGET_SECONDS", 0.2)
+    gateway = _fleet(repository.root)
+    first = _recall(repository.root, gateway=gateway, limit=5)
+    assert first["degraded"] == {"memory_labels": "source_timeout:memory_labels"}
+    # A scan that ignored the deadline would hold the only slot for ~1.5 s more.
+    time.sleep(0.3)
+    second = _recall(repository.root, gateway=gateway, limit=5)
+    assert "memory" not in second["degraded"], second["degraded"]
+    assert any(row["source"] == "memory" for row in second["results"])
+
+
+def test_deadline_stops_the_question_scan(tmp_path: Path) -> None:
+    repository = _indexed(_vault(tmp_path))
+    policy = FilterPolicy(tenant="")
+    with pytest.raises(TimeoutError):
+        open_question_labels_for(
+            repository, ["m-a"], policy, now=datetime.now(UTC),
+            deadline=time.monotonic() - 1.0,
+        )
+    with pytest.raises(TimeoutError):
+        open_question_labels_for(
+            repository, ["m-a"], policy, now=datetime.now(UTC),
+            deadline=time.monotonic() - 1.0, relevant_only=True,
+        )
+
+
+def test_relevant_only_gives_the_same_labels(tmp_path: Path) -> None:
+    rng = random.Random(20261206)
+    repository = Repository(tmp_path / "vault")
+    repository.init()
+    concepts = [f"concept:c{index}" for index in range(6)]
+    memories = [f"m-{index}" for index in range(25)]
+    for memory_id in memories:
+        repository.add(
+            memory_id, f"body {memory_id}", memory_id=memory_id,
+            about=rng.sample(concepts, rng.randint(0, 2)), privacy="public",
+        )
+    for index in range(15):
+        repository.add(
+            f"question {index}", "open", memory_id=f"q-{index}",
+            about=rng.sample(concepts, rng.randint(0, 2)), privacy="public",
+            memory_type=OPEN_QUESTION_TYPE,
+            open_question={"question": f"q {index}", "conflicts": rng.sample(memories, 2)},
+        )
+    _indexed(repository)
+    policy = FilterPolicy(tenant="")
+    now = datetime.now(UTC)
+    for _ in range(20):
+        hits = rng.sample(memories + [f"q-{index}" for index in range(15)], 6)
+        full = open_question_labels_for(repository, hits, policy, now=now)
+        narrowed = open_question_labels_for(
+            repository, hits, policy, now=now, relevant_only=True,
+        )
+        assert narrowed == full
+
+
+def test_allowed_sources_hide_other_source_questions(tmp_path: Path) -> None:
+    repository = _vault(tmp_path)
+    path = repository.root / "memories" / f"{QUESTION}.md"
+    text = path.read_text(encoding="utf-8")
+    assert "\nsource: manual\n" in text
+    path.write_text(text.replace("\nsource: manual\n", "\nsource: imported\n", 1),
+                    encoding="utf-8")
+    _indexed(repository)
+    gateway = _fleet(repository.root, allowed_sources=("manual",))
+    payload = _recall(repository.root, gateway=gateway)
+    assert QUESTION not in json.dumps(payload)
+    assert _labels(payload)["m-a"] == []
+
+
+def test_archived_question_gives_no_label(tmp_path: Path) -> None:
+    """Fleet drops archived (cold or stub) rows, so an archived question labels nothing.
+
+    Native ``labels: true`` (``compat_fts``) still counts it: Fleet is stricter here.
+    """
+
+    repository = _vault(tmp_path)
+    path = repository.root / "memories" / f"{QUESTION}.md"
+    text = path.read_text(encoding="utf-8")
+    assert "\ntier: hot\n" in text
+    path.write_text(text.replace("\ntier: hot\n", "\ntier: cold\n", 1), encoding="utf-8")
+    _indexed(repository)
+    assert _labels(_recall(repository.root))["m-a"] == []

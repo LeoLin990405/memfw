@@ -40,6 +40,7 @@ import importlib.util
 import os
 import re
 import sqlite3
+import time
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import closing
 from dataclasses import replace
@@ -699,12 +700,19 @@ def _is_open(
     return evaluate(document_meta(document, lifecycle), policy, now=now).kept
 
 
+def _check_deadline(deadline: float | None) -> None:
+    if deadline is not None and time.monotonic() >= deadline:
+        raise TimeoutError
+
+
 def open_questions(
     repository: Repository,
     policy: FilterPolicy,
     *,
     now: datetime,
     lifecycle: Lifecycle | None = None,
+    deadline: float | None = None,
+    select: Callable[[MemoryDocument], bool] | None = None,
 ) -> list[MemoryDocument]:
     """The unresolved open questions ``policy`` lets this caller see, by id.
 
@@ -719,6 +727,10 @@ def open_questions(
     An unreadable file is skipped. ``lifecycle`` (the configured meta-index,
     see :func:`document_meta`) joins imported questions to it; ``None``
     reads the vault alone.
+
+    ``deadline`` (a ``time.monotonic()`` instant) raises ``TimeoutError``
+    before each file once passed, so a worker stops instead of finishing the
+    scan. ``select`` drops a parsed question before the policy runs.
     """
 
     ids = _indexed_question_ids(repository, policy.tenant)
@@ -726,6 +738,7 @@ def open_questions(
         ids = _scanned_question_ids(repository)
     found: list[MemoryDocument] = []
     for memory_id in ids:
+        _check_deadline(deadline)
         if not _ID_RE.fullmatch(memory_id):
             continue
         path = repository.root / "memories" / f"{memory_id}.md"
@@ -735,7 +748,11 @@ def open_questions(
             document = repository.get(memory_id)
         except (MemfwError, OSError, UnicodeDecodeError, ValueError):
             continue
-        if document.open_question is None or not _is_open(document, policy, now, lifecycle):
+        if document.open_question is None:
+            continue
+        if select is not None and not select(document):
+            continue
+        if not _is_open(document, policy, now, lifecycle):
             continue
         found.append(document)
     return found
@@ -748,6 +765,8 @@ def open_question_index(
     now: datetime,
     keep: Callable[[MemoryDocument], bool] | None = None,
     lifecycle: Lifecycle | None = None,
+    deadline: float | None = None,
+    select: Callable[[MemoryDocument], bool] | None = None,
 ) -> OpenQuestionIndex:
     """The open questions ``policy`` lets this caller see, keyed for labelling.
 
@@ -757,11 +776,19 @@ def open_question_index(
     more: a question it refuses gives neither its id nor ``conflicted``.
     """
 
-    return OpenQuestionIndex.build(
-        (document.id, list(document.about), list(document.open_question.conflicts))
-        for document in open_questions(repository, policy, now=now, lifecycle=lifecycle)
-        if document.open_question is not None and (keep is None or keep(document))
+    questions = open_questions(
+        repository, policy, now=now, lifecycle=lifecycle, deadline=deadline, select=select,
     )
+    kept: list[tuple[str, list[str], list[str]]] = []
+    for document in questions:
+        if document.open_question is None:
+            continue
+        _check_deadline(deadline)
+        if keep is None or keep(document):
+            kept.append(
+                (document.id, list(document.about), list(document.open_question.conflicts))
+            )
+    return OpenQuestionIndex.build(kept)
 
 
 def open_question_labels_for(
@@ -772,6 +799,8 @@ def open_question_labels_for(
     now: datetime,
     keep: Callable[[MemoryDocument], bool] | None = None,
     lifecycle: Lifecycle | None = None,
+    deadline: float | None = None,
+    relevant_only: bool = False,
 ) -> dict[str, tuple[str, ...]]:
     """Open-question labels for each hit id that has any (others are absent).
 
@@ -781,23 +810,57 @@ def open_question_labels_for(
     ``two_stage``). The hit's ``about`` is read from the vault; a hit outside
     ``policy``'s tenant, or one that cannot be read, gets none. No hits, or no
     visible open question, means nothing else is read.
+
+    ``deadline`` is passed to :func:`open_question_index` and also checked
+    before each hit is read. ``relevant_only`` reads the hits first and keeps
+    only questions that share a concept with one of them or list one in
+    ``conflicts`` before ``policy`` and ``keep`` run: the labels are the same,
+    with less work when most questions concern other hits.
     """
 
     if not memory_ids:
         return {}
-    index = open_question_index(repository, policy, now=now, keep=keep, lifecycle=lifecycle)
+
+    def read_hits() -> dict[str, MemoryDocument]:
+        hits: dict[str, MemoryDocument] = {}
+        for memory_id in dict.fromkeys(memory_ids):
+            _check_deadline(deadline)
+            if not _ID_RE.fullmatch(memory_id):
+                continue
+            try:
+                document = repository.get(memory_id)
+            except (MemfwError, OSError, UnicodeDecodeError, ValueError):
+                continue
+            if document.tenant != policy.tenant:
+                continue
+            hits[memory_id] = document
+        return hits
+
+    select: Callable[[MemoryDocument], bool] | None = None
+    hits: dict[str, MemoryDocument] | None = None
+    if relevant_only:
+        hits = read_hits()
+        if not hits:
+            return {}
+        concepts = {concept for document in hits.values() for concept in document.about}
+        hit_ids = set(hits)
+
+        def select(question: MemoryDocument) -> bool:
+            block = question.open_question
+            return bool(concepts.intersection(question.about)) or (
+                block is not None and bool(hit_ids.intersection(block.conflicts))
+            )
+
+    index = open_question_index(
+        repository, policy, now=now, keep=keep, lifecycle=lifecycle,
+        deadline=deadline, select=select,
+    )
     if not index:
         return {}
+    if hits is None:
+        hits = read_hits()
     out: dict[str, tuple[str, ...]] = {}
-    for memory_id in dict.fromkeys(memory_ids):
-        if not _ID_RE.fullmatch(memory_id):
-            continue
-        try:
-            document = repository.get(memory_id)
-        except (MemfwError, OSError, UnicodeDecodeError, ValueError):
-            continue
-        if document.tenant != policy.tenant:
-            continue
+    for memory_id, document in hits.items():
         labels = open_question_labels(memory_id, document.about, index)
         if labels:
             out[memory_id] = labels

@@ -143,12 +143,18 @@ from these keys.
   rows with the open-question labels that native `memory_search` returns with
   `labels: true`: `open_question:<id>` and `conflicted`. They follow any
   filter labels the row already had. A question counts only when Fleet could
-  return it as a row itself (tenant, source, clearance, lifecycle); `since`
-  does not hide it. `mcp.fleet_recall_labels: false` turns this off and gives
-  the 0.8.1 reply; any value that is not a boolean also turns it off. The key
-  is read on each request. A label lookup that fails or runs out of the memory
-  deadline keeps the rows unlabelled and reports `memory_labels` in `sources`,
-  `degraded` and `retrieval_health`.
+  return it as a row itself (tenant, source, clearance, lifecycle, and not
+  archived as cold or a stub); `since` does not hide it. Fleet is stricter than
+  native `labels: true` about archived questions and `sensitivity`.
+  `mcp.fleet_recall_labels: false` turns this off and gives the 0.8.1 reply;
+  any value that is not a boolean also turns it off, without a warning. The
+  key is read on each request. The label lookup has its own 1.5 second budget,
+  shortened by the memory deadline when one is configured, and stops at it. A
+  lookup that fails, times out or finds no free worker keeps the rows
+  unlabelled and reports `memory_labels` in `sources`, `degraded` and
+  `retrieval_health` (`source_error:`, `source_timeout:` or
+  `source_busy:memory_labels`), which also makes `retrieval_health.mode`
+  `degraded`.
 - Check new gateway wiring with `tools/list`, `notes_search`, `notes_explore`
   and `recall` using a synthetic public note. Check the server log for
   `shadow_log_failed` and inspect the shadow file separately. Set

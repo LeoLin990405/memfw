@@ -2101,6 +2101,8 @@ def _safe_health_label(source_name: str, *, default: str = "unknown") -> str:
 FLEET_RECALL_LABELS_KEY = "fleet_recall_labels"
 #: Value used when the key is absent (planner decision Q1 of the change).
 FLEET_RECALL_LABELS_DEFAULT = True
+#: Upper bound on the label step, inside the memory deadline when one is set.
+FLEET_RECALL_LABELS_BUDGET_SECONDS = 1.5
 
 
 def _fleet_recall_labels_enabled(vault_yaml: VaultYamlSnapshot | None) -> bool:
@@ -5384,6 +5386,11 @@ class FleetCompatEngine:
             and admission is not None
             and shadow_boundary is not None
         ):
+            # The worker checks the same instant before each file, so a slow scan
+            # stops and frees its slot instead of holding it past the deadline.
+            labels_deadline = min(
+                memory_deadline, time.monotonic() + FLEET_RECALL_LABELS_BUDGET_SECONDS,
+            )
             labels_scope, found_labels = run_source(
                 "memory_labels",
                 functools.partial(
@@ -5397,8 +5404,10 @@ class FleetCompatEngine:
                     # visibility rule, so it does not hide a question.
                     keep=_projection_keep(resolved_root, replace(admission, since=None)),
                     lifecycle=lifecycle,
+                    deadline=labels_deadline,
+                    relevant_only=True,
                 ),
-                deadline=memory_deadline,
+                deadline=labels_deadline,
             )
             if found_labels is None:
                 scope_rows.append(labels_scope)
