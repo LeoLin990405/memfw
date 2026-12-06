@@ -65,10 +65,6 @@ from test_conv_truncation_r4 import (  # noqa: F401 -- fixtures are used by name
     token_options,
 )
 
-#: Strict xfail for the nodes that fail on the baseline ``69ab1ef0`` (removed
-#: once the delivery turns them ``XPASS(strict)``).
-R5_XFAIL = pytest.mark.xfail(strict=True, raises=AssertionError, reason="fixed by conv-trunc r5")
-
 #: The host's own digit limit while a test runs: the smallest legal value.
 HOST_LIMIT = 640
 
@@ -205,7 +201,6 @@ def _assert_chunk_summary_with_legal_counts(
         pytest.param(_usage(_digits(4301)), id="4301-digits"),
     ],
 )
-@R5_XFAIL
 def test_parsing_a_reply_never_calls_the_host_digit_limit_setter(
     raw: str,
     setter_spy: SetterSpy,
@@ -288,7 +283,6 @@ UNTRUSTED_LITERALS = pytest.mark.parametrize(
 
 
 @UNTRUSTED_LITERALS
-@R5_XFAIL
 def test_untrusted_literals_are_charged_the_reservation_without_touching_the_host(
     raw: str,
     forbidden: set[int],
@@ -360,7 +354,6 @@ PROBE_USAGE_FOR_DEPTH = {"prompt_tokens": 10, "completion_tokens": 5, "total_tok
         pytest.param(_deep_body, id="nesting-depth"),
     ],
 )
-@R5_XFAIL
 def test_undecodable_body_is_charged_the_reservation_without_touching_the_host(
     reply: Callable[[int], bytes],
     setter_spy: SetterSpy,
@@ -415,7 +408,6 @@ def test_undecodable_body_is_charged_the_reservation_without_touching_the_host(
         pytest.param(str(2**53 - 1), "0", id="2-53-minus-1"),
     ],
 )
-@R5_XFAIL
 def test_counts_in_range_are_trusted_and_charged_as_reported(
     prompt: str,
     completion: str,
@@ -616,10 +608,10 @@ def _float_orders(u_in: int, u_out: int) -> list[float]:
 @pytest.mark.parametrize(
     ("usage", "limit", "expected"),
     [
-        pytest.param((17, 19), "0.00053004", 3, id="equal", marks=R5_XFAIL),
+        pytest.param((17, 19), "0.00053004", 3, id="equal"),
         pytest.param((17, 19), "0.00053003", 2, id="one-unit-below"),
         pytest.param((17, 19), "0.00053005", 3, id="one-unit-above"),
-        pytest.param((2, 31), "0.00053172", 3, id="equal-every-float-order", marks=R5_XFAIL),
+        pytest.param((2, 31), "0.00053172", 3, id="equal-every-float-order"),
     ],
 )
 def test_cost_equal_to_the_limit_is_sent_in_exact_decimal(
@@ -702,10 +694,10 @@ FIELDS = pytest.mark.parametrize(
 @pytest.mark.parametrize(
     "value",
     [
-        pytest.param(1000.0001, id="float-over-1000", marks=R5_XFAIL),
-        pytest.param(1001, id="int-1001", marks=R5_XFAIL),
-        pytest.param(10**306, id="int-10e306", marks=R5_XFAIL),
-        pytest.param(1e306, id="float-1e306", marks=R5_XFAIL),
+        pytest.param(1000.0001, id="float-over-1000"),
+        pytest.param(1001, id="int-1001"),
+        pytest.param(10**306, id="int-10e306"),
+        pytest.param(1e306, id="float-1e306"),
         pytest.param(10**309, id="int-10e309"),
         pytest.param(-1, id="int-negative"),
         pytest.param(-0.01, id="float-negative"),
@@ -803,7 +795,6 @@ def _gate_env(tmp_path: Path) -> dict[str, str]:
     return env
 
 
-@R5_XFAIL
 def test_release_gate_exits_non_zero_without_uv(tmp_path: Path) -> None:
     """M12: 显式 wheel 发布门禁缺 uv 时以非零前置错误退出.
 
