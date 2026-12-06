@@ -21,6 +21,8 @@ from memfw.core.models import Layer
 from memfw.core.repository import Repository
 from memfw.index import MemoryIndex
 from memfw.mcp.server import Gateway
+from memfw.notes import NotesIndex
+from tests.conversation_fixtures import turn, write_store
 
 PORT = "concept:zorbix-port"
 QUESTION = "q-zorbix"
@@ -86,17 +88,23 @@ def _set_switch(repository: Repository, value: str) -> None:
     )
 
 
-def _recall_raw(root: Path, **arguments: Any) -> str:
-    """The Fleet ``recall`` text payload, byte for byte, with ``elapsed_ms`` zeroed."""
-
+def _fleet(root: Path) -> Gateway:
     gateway = Gateway(root, fleet_compat=True, app="probe")
-    out = io.StringIO()
-    args = {"query": QUERY, "limit": 20, **arguments}
-    with contextlib.redirect_stdout(out):
+    with contextlib.redirect_stdout(io.StringIO()):
         gateway.handle({
             "jsonrpc": "2.0", "id": 1, "method": "initialize",
             "params": {"clientInfo": {"name": "probe"}},
         })
+    return gateway
+
+
+def _recall_raw(root: Path, *, gateway: Gateway | None = None, **arguments: Any) -> str:
+    """The Fleet ``recall`` text payload, byte for byte, with ``elapsed_ms`` zeroed."""
+
+    gateway = gateway if gateway is not None else _fleet(root)
+    out = io.StringIO()
+    args = {"query": QUERY, "limit": 20, **arguments}
+    with contextlib.redirect_stdout(out):
         gateway.handle({
             "jsonrpc": "2.0", "id": 2, "method": "tools/call",
             "params": {"name": "recall", "arguments": args},
@@ -108,8 +116,8 @@ def _recall_raw(root: Path, **arguments: Any) -> str:
     return json.dumps(payload, ensure_ascii=False, sort_keys=False)
 
 
-def _recall(root: Path, **arguments: Any) -> dict[str, Any]:
-    return json.loads(_recall_raw(root, **arguments))  # type: ignore[no-any-return]
+def _recall(root: Path, *, gateway: Gateway | None = None, **arguments: Any) -> dict[str, Any]:
+    return json.loads(_recall_raw(root, gateway=gateway, **arguments))  # type: ignore[no-any-return]
 
 
 def _labels(payload: dict[str, Any]) -> dict[str, list[str]]:
@@ -262,6 +270,23 @@ def test_resolved_question_gives_no_label(tmp_path: Path) -> None:
     )
 
 
+def test_question_with_valid_to_gives_no_label(tmp_path: Path) -> None:
+    repository = _vault(tmp_path)
+    path = repository.root / "memories" / f"{QUESTION}.md"
+    text = path.read_text(encoding="utf-8")
+    assert "\nprivacy: public\n" in text
+    path.write_text(
+        text.replace(
+            "\nprivacy: public\n", "\nvalid_to: '2026-01-01T00:00:00Z'\nprivacy: public\n", 1,
+        ),
+        encoding="utf-8",
+    )
+    _indexed(repository)
+    assert all(
+        _open_labels(labels) == [] for labels in _labels(_recall(repository.root)).values()
+    )
+
+
 def test_other_tenant_question_gives_no_label(tmp_path: Path) -> None:
     repository = _vault(tmp_path)
     path = repository.root / "memories" / f"{QUESTION}.md"
@@ -340,3 +365,80 @@ def test_no_memory_rows_no_label_work(
     payload = _recall(repository.root, query="nothingmatchesthisquery")
     assert payload["results"] == []
     assert payload["degraded"] == {}
+
+
+# --- the rest of the reply ---------------------------------------------------------
+
+
+def _strip_open(payload: dict[str, Any]) -> dict[str, Any]:
+    for row in payload["results"]:
+        if row["source"] == "memory":
+            added = set(_open_labels(row["recall_labels"]))
+            row["recall_labels"] = [item for item in row["recall_labels"] if item not in added]
+    return payload
+
+
+@pytest.mark.parametrize(("limit", "intent"), [(1, "any"), (3, "fact"), (20, "progress")])
+def test_order_scores_and_envelope_unchanged(tmp_path: Path, limit: int, intent: str) -> None:
+    repository = _indexed(_vault(tmp_path))
+    _set_switch(repository, "false")
+    off_raw = _recall_raw(repository.root, limit=limit, intent=intent)
+    path = repository.root / "vault.yaml"
+    path.write_text(
+        path.read_text(encoding="utf-8").replace(
+            "fleet_recall_labels: false", "fleet_recall_labels: true",
+        ),
+        encoding="utf-8",
+    )
+    on = _recall(repository.root, limit=limit, intent=intent)
+    assert len(on["results"]) == min(limit, 5)
+    assert json.dumps(_strip_open(on), ensure_ascii=False) == off_raw
+
+
+def test_switch_is_read_per_request(tmp_path: Path) -> None:
+    repository = _indexed(_vault(tmp_path))
+    gateway = _fleet(repository.root)
+    first = _labels(_recall(repository.root, gateway=gateway))
+    assert first["m-a"] == [OPEN, CONFLICTED]
+    _set_switch(repository, "false")
+    second = _labels(_recall(repository.root, gateway=gateway))
+    assert second["m-a"] == []
+
+
+def test_notes_and_conversation_rows_unchanged(tmp_path: Path) -> None:
+    repository = _vault(tmp_path)
+    notes_root = tmp_path / "notes"
+    notes_root.mkdir()
+    (notes_root / "zorbix.md").write_text(
+        "---\ntitle: Zorbix Note\nprivacy: public\n---\n\n# Zorbix\n\nzorbix note body.\n",
+        encoding="utf-8",
+    )
+    notes_db = tmp_path / "notes.sqlite"
+    NotesIndex(notes_db).index(notes_root)
+    conv_db = tmp_path / "data" / "conversations.sqlite"
+    write_store(conv_db, [
+        turn("probe", "s-1", 0, "user", "zorbix port question", "2026-06-10T10:00:00Z"),
+    ])
+    config = repository.read_config()
+    config.update({
+        "conversation_store": {"path": str(conv_db)},
+        "conversation_share": {"enabled": True},
+        "runtime": {"recall": {"notes": {
+            "root": str(notes_root), "index": str(notes_db),
+            "legacy_privacy": "local-private", "tenant": "",
+        }}},
+    })
+    repository.configure(config)
+    _indexed(repository)
+
+    def others(payload: dict[str, Any]) -> list[dict[str, Any]]:
+        return [row for row in payload["results"] if row["source"] != "memory"]
+
+    on = _recall(repository.root)
+    config["mcp"] = {"fleet_recall_labels": False}
+    repository.configure(config)
+    off = _recall(repository.root)
+    assert {row["source"] for row in others(on)} == {"notes", "conversations"}
+    assert others(on) == others(off)
+    assert all("recall_labels" not in row for row in others(on))
+    assert _labels(on)["m-a"] == [OPEN, CONFLICTED]

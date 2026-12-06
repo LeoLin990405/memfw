@@ -2099,20 +2099,23 @@ def _safe_health_label(source_name: str, *, default: str = "unknown") -> str:
 
 #: ``vault.yaml`` ``mcp.fleet_recall_labels`` (add-fleet-recall-labels).
 FLEET_RECALL_LABELS_KEY = "fleet_recall_labels"
+#: Value used when the key is absent (planner decision Q1 of the change).
+FLEET_RECALL_LABELS_DEFAULT = True
 
 
 def _fleet_recall_labels_enabled(vault_yaml: VaultYamlSnapshot | None) -> bool:
     """Whether Fleet ``recall`` fills open-question ``recall_labels``.
 
-    Absent key: on. ``false`` turns it off, and so does any value that is not a
-    boolean (fail closed to the 0.8.1 output). No readable ``vault.yaml``: off.
+    Absent key: :data:`FLEET_RECALL_LABELS_DEFAULT`. ``false`` turns it off, and
+    so does any value that is not a boolean (fail closed to the 0.8.1 output).
+    No readable ``vault.yaml``: off.
     """
 
     if vault_yaml is None or vault_yaml.error_code:
         return False
     mcp_map = vault_yaml.mcp
     if FLEET_RECALL_LABELS_KEY not in mcp_map:
-        return True
+        return FLEET_RECALL_LABELS_DEFAULT
     return mcp_map[FLEET_RECALL_LABELS_KEY] is True
 
 
