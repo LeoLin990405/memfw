@@ -812,7 +812,10 @@ runtime:
 
 - **Loading** (`memfw.runtime.recall_adapters`, used by `Runtime.recall_adapters`). The
   runtime imports each configured `module:factory` when a request first uses that
-  configuration. It calls the factory with a copy of `options` and injects `vault`
+  configuration. An omitted `options` and an empty mapping are the default.
+  An explicit null, like any other non-mapping value, is `bad_options` and the
+  factory is not called. v0.8.0 treated that null as an empty mapping.
+  It calls the factory with a copy of `options` and injects `vault`
   (the vault root) and `embedder` (the runtime's provider or `None`). The result must
   satisfy `RecallProvider` and have a unique name. A runtime can load up to eight adapters.
   It reuses providers for requests that accept the same `vault.yaml` generation. A

@@ -157,8 +157,6 @@ def parse_entries(config: Mapping[str, Any]) -> tuple[AdapterEntry, ...]:
         if not isinstance(spec, str) or not _SPEC.fullmatch(spec):
             raise RecallAdapterError("bad_factory")
         options = item.get("options", {})
-        if options is None:
-            options = {}
         if not isinstance(options, Mapping) or not all(isinstance(k, str) for k in options):
             raise RecallConfigError("bad_options")
         if any(key in options for key in INJECTED_KEYS):

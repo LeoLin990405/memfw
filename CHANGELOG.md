@@ -68,6 +68,9 @@ projections out of the vault; see the 0.4.0
 
 ### Upgrade notes
 
+- An explicit recall-adapter `options: null` is now `config_error` and does not
+  call the factory. v0.8.0 treated that null as an empty mapping. Omit
+  `options`, or set `{}`, to keep the default.
 - Keep the current `fleet_compat` setting. Omit `mcp.notes_gateway` or set it to `null`
   to keep legacy routing. Both forms return `not_supported` from `notes_search`
   and `notes_explore`. To opt in, configure the factory, review its clearance,
