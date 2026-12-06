@@ -21,18 +21,26 @@ projections out of the vault; see the 0.4.0
 
 - `python -m eval.risk_matrix` runs the risk matrix acceptance suite
   (`tests/acceptance/risk_matrix/`, channels R1, R2, R3, R3b, R4) and prints a
-  per-channel JSON report: cases, passed, failed, known gaps (strict xfail
-  with a `known gap G<n>` reason) and new failures. A strict XPASS, a known gap
-  that fails with a non-assertion error, a broken channel or xfail marker and
-  an empty channel all count as new failures; any new failure exits 1.
+  per-channel JSON report: cases, passed, failed, known gaps (one
+  unconditional `xfail(strict=True, raises=GapAssertionError)` with a
+  `known gap G<n>` reason) and new failures. A strict XPASS, a known gap that
+  fails with anything but `GapAssertionError`, and a test whose channel or
+  xfail marker breaks the contract (including a known-gap xfail without
+  `raises=`, `xfail_missing_raises`, and a repeated `risk_channel` marker) go
+  into `new_failures`. Contract problems also go into `contract_errors`, which
+  alone carries channel-level problems such as an empty enabled channel.
+  Callers decide on `ok` or the exit code (1 when either array is non-empty).
+  Parametrized cases appear as `test[p<n>]`, never with their parameter text.
   `--disable <channel> --reason <text>` switches one channel off and records
   the reason. No product code changes.
 - `zero_flip` gate for the eval tool: every question the baseline got right
   must stay right; flipped question ids are listed.
   `python -m eval.tool.tuning zero-flip --baseline <run> --candidate <run>`
   compares two `items.jsonl` files, and `accept(..., zero_flip=True)` adds it
-  to a held-out acceptance. `no_regression` and the default `eval.tool.tune`
-  output are unchanged.
+  to a held-out acceptance. A result directory with `manifest.json` and
+  `summary.json` must hold `summary.n` distinct questions for every arm, or
+  the command exits 2 (`items_incomplete`). `no_regression` and the default
+  `eval.tool.tune` output are unchanged.
 
 ## [0.8.1] — 2026-12-03
 

@@ -446,6 +446,16 @@ Both runs must use the same bank, k and split: the command compares the
 without them is refused (`bank_unverified`) unless you pass
 `--allow-unverified-bank`.
 
+A run that carries `manifest.json` and `summary.json` must also be complete:
+for every arm named in `summary.json`, `items.jsonl` must hold exactly
+`summary.n` rows with `summary.n` distinct question ids, every arm the same
+ids, and no arm the summary does not name. A file cut short, or with some
+rows of one arm missing, exits 2 with `items_incomplete` (a truncated pair
+would otherwise pass on the few questions left). This check also applies to
+the verified side when the other side is a bare file and
+`--allow-unverified-bank` is given. A `summary.json` without these counts is
+`run_meta_invalid`.
+
 In Python, `accept(..., zero_flip=True)` adds `verdict["zero_flip"]` and a
 `zero_flip` block to a held-out acceptance; `zero_flip(baseline_rows,
 candidate_rows)` is the bare check.
@@ -455,13 +465,19 @@ candidate_rows)` is the bare check.
 `tests/acceptance/risk_matrix/` holds deterministic, synthetic-only
 acceptance tests in five channels: R1 cross-scope isolation, R2 external
 content, R3 delete and resurrection, R3b derived-item privacy, R4 conflict
-exposure. Every test carries exactly one `risk_channel("<channel>")` marker.
-A test for a known gap is marked
+exposure. Every test carries exactly one `risk_channel("<channel>")` marker;
+the same marker twice, even with the same value, is a contract problem
+(`channel_marker_repeated`).
+A test for a known gap is marked with exactly one unconditional
 `xfail(strict=True, raises=GapAssertionError, reason="known gap G<n>; closed by <change>")`,
 where `GapAssertionError` is the suite's `AssertionError` subclass. With
 `raises=`, pytest reports any other exception in such a test (a fixture fault,
-a runtime error, a plain assertion) as failed, and the report lists it as a
-new failure. The reporter also accepts a gap marked without `raises=`.
+a runtime error, a plain precondition assertion) as failed, and the report
+lists it as a new failure. `raises=` is required: a known-gap xfail without it
+is the contract problem `xfail_missing_raises`, and one whose `raises=` is
+not `GapAssertionError` (a plain `AssertionError`, a tuple) is
+`xfail_wrong_raises`. Both are new failures whatever the test did, so an
+ordinary failed `assert` can never be counted as the known gap.
 
 ```sh
 python -m eval.risk_matrix --json eval-results/risk-matrix.json
@@ -475,9 +491,21 @@ its `xfail`), a known gap that failed with an error other than an assertion
 or outside the test body (a setup or teardown error), a known gap that was
 skipped, a module skipped at import, and a test whose markers break the
 contract above. An enabled channel with no tests, or with every test skipped,
-also turns the report red. A known gap counts only when the test body fails an
-assertion. The report holds pytest node ids and counts,
-not test output.
+also turns the report red. A known gap counts only when the test body raises
+`GapAssertionError`. The report holds pytest node ids and counts, not test
+output. The parameter part of a node id is never copied: the n-th
+parametrized case of a test (in collection order, counted before disabled
+channels are dropped) appears as `test_name[p<n>]`, starting at `p0`, whatever
+its pytest id was.
+
+The report has two separate arrays. `new_failures` lists tests (and
+collection errors or module-level skips) with a `kind`; `contract_errors`
+lists contract problems, some tied to a test (`no_channel`,
+`xfail_missing_raises`, ...) and some to a channel or the run
+(`empty_channel`, `all_skipped`, `pytest_exit_mismatch`). A test that breaks
+the marker contract appears in both. An empty enabled channel appears only in
+`contract_errors`. Decide on `ok` or the exit code, not on either array alone:
+`ok` is true exactly when both arrays are empty.
 
 Exit codes: 0 clean, 1 new failures or contract problems, 2 usage error,
 3 the child pytest did not finish.
