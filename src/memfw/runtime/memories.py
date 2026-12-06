@@ -241,15 +241,6 @@ def related_memories(
     ``require`` (when given) raises for a memory the caller may not see.
     """
 
-    def same_tenant_neighbour(row: dict[str, Any]) -> bool:
-        if str(row.get("source") or "") != "memory":
-            return False
-        try:
-            neighbour = repository.get(str(row.get("id") or ""))
-        except NotFoundError:
-            return False
-        return bool(visible(neighbour))
-
     document = repository.get(memory_id)
     if require is not None:
         require(document)
@@ -262,8 +253,54 @@ def related_memories(
         limit=50,
         tenant=tenant,
     )
-    found = [row for row in rows if same_tenant_neighbour(row)]
+    found = visible_related_rows(repository, rows, visible)
     return {"memory_id": memory_id, "related": found[:bounded]}
+
+
+def visible_related_rows(
+    repository: Repository,
+    rows: list[dict[str, Any]],
+    visible: Callable[[MemoryDocument], bool],
+) -> list[dict[str, Any]]:
+    """Keep the related-index rows whose memory the caller may see, in order.
+
+    The one neighbour rule of ``memory_related`` (native and Fleet MCP) and of
+    ``memfw memory-related`` under a clearance: a row survives only when it is
+    a ``memory`` row, the vault still holds that memory and ``visible`` admits
+    it. Anything else (another source, a memory gone from the vault) is
+    dropped, so a stale projection never names a memory the vault cannot judge.
+    """
+
+    def admitted(row: dict[str, Any]) -> bool:
+        if str(row.get("source") or "") != "memory":
+            return False
+        try:
+            neighbour = repository.get(str(row.get("id") or ""))
+        except NotFoundError:
+            return False
+        return bool(visible(neighbour))
+
+    return [row for row in rows if admitted(row)]
+
+
+RELATED_CLEARANCE_SWITCH = ("privacy", "related_clearance")
+
+
+def related_clearance_enabled(config: object) -> bool:
+    """Whether ``memfw memory-related`` applies a set clearance (default on).
+
+    Only a real boolean ``false`` at ``privacy.related_clearance`` in
+    ``vault.yaml`` turns it off; a missing key, a ``privacy`` value that is
+    not a mapping, or a non-boolean value keeps it on (fail closed).
+    """
+
+    section, key = RELATED_CLEARANCE_SWITCH
+    if not isinstance(config, dict):
+        return True
+    privacy = config.get(section)
+    if not isinstance(privacy, dict):
+        return True
+    return privacy.get(key) is not False
 
 
 def vault_status(repository: Repository, *, visible: Any) -> dict[str, Any]:
@@ -294,4 +331,12 @@ def vault_status(repository: Repository, *, visible: Any) -> dict[str, Any]:
     }
 
 
-__all__ = ["REMEMBER_MAX_BYTES", "related_memories", "stage_remember", "vault_status"]
+__all__ = [
+    "RELATED_CLEARANCE_SWITCH",
+    "REMEMBER_MAX_BYTES",
+    "related_clearance_enabled",
+    "related_memories",
+    "stage_remember",
+    "vault_status",
+    "visible_related_rows",
+]

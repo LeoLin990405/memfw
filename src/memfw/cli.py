@@ -1606,18 +1606,72 @@ def memory_related(
     memory_id: Annotated[str, typer.Argument()],
     related_db: Annotated[Path, typer.Option("--related-db")] = Path(".memfw-related.sqlite"),
     limit: Annotated[int, typer.Option("--limit", "-n")] = 10,
+    root: Annotated[
+        Path,
+        typer.Option(
+            "--root",
+            "-r",
+            help="memfw vault judged under MEMFW_MCP_CLEARANCE (unused without it)",
+        ),
+    ] = Path("."),
 ) -> None:
-    """Read related current memories from the derived edge projection."""
+    """Read related current memories from the derived edge projection.
+
+    With ``MEMFW_MCP_CLEARANCE`` set, the memory and every neighbour are judged
+    against the vault at ``--root`` by the same rule as MCP ``memory_related``
+    (tenant, allowed sources, clearance); a withheld memory reads as not found.
+    """
+    from .ports.privacy import parse_clearance
+    from .runtime.settings import CLEARANCE_ENV
+
+    if parse_clearance(os.environ.get(CLEARANCE_ENV)) is None:
+        related = RelatedIndex(related_db).related("memory", memory_id, limit=limit)
+    else:
+        related = _cleared_memory_related(root, related_db, memory_id, limit)
     typer.echo(
         json.dumps(
-            {
-                "memory_id": memory_id,
-                "related": RelatedIndex(related_db).related("memory", memory_id, limit=limit),
-            },
+            {"memory_id": memory_id, "related": related},
             ensure_ascii=False,
             indent=2,
         )
     )
+
+
+def _cleared_memory_related(
+    root: Path, related_db: Path, memory_id: str, limit: int
+) -> list[dict[str, Any]]:
+    """``memory-related`` under a clearance: fail closed, no path in any error.
+
+    The switch ``privacy.related_clearance: false`` (a real boolean) in the
+    vault's ``vault.yaml`` restores the unfiltered projection read.
+    """
+    import sqlite3
+
+    from .runtime.memories import related_clearance_enabled, visible_related_rows
+
+    def fail(message: str) -> NoReturn:
+        typer.echo(f"error: {message}", err=True)
+        raise typer.Exit(code=2)
+
+    try:
+        repository, runtime, _caller_app = _cli_runtime(root)
+        enabled = related_clearance_enabled(repository.read_config())
+    except (MemfwError, OSError, ValueError, typer.BadParameter):
+        fail("vault_unavailable")
+    if not enabled:
+        return RelatedIndex(related_db).related("memory", memory_id, limit=limit)
+    try:
+        document = repository.get(memory_id)
+        runtime.require_visible(document)
+        rows = RelatedIndex(related_db).related("memory", memory_id, limit=sys.maxsize)
+        found = visible_related_rows(repository, rows, runtime.visible)
+    except NotFoundError:
+        fail(f"Memory not found: {memory_id}")
+    except (MemfwError, OSError, ValueError, sqlite3.Error) as exc:
+        if str(exc) == "memory is not visible in this tenant":
+            fail(str(exc))
+        fail("related_unavailable")
+    return found[: max(0, limit)]
 
 
 @app.command("review")
