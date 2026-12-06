@@ -832,8 +832,8 @@ runtime:
   adapter wheels built from this release tree.
 - **Fail closed.** A malformed section or entry, a module that cannot be imported, a factory
   that raises, a result that is not a provider or a taken name raise `RecallAdapterError`.
-  Importing the module or reading the factory attribute turns ordinary exceptions, including
-  `RuntimeError`, `SyntaxError`, `ImportError` and `OSError`, into `not_importable`.
+  Importing the module, reading the factory attribute, or reading the provider name turns ordinary exceptions, including
+  `RuntimeError`, `SyntaxError`, `ImportError` and `OSError`, into `not_importable` or `not_a_provider`.
   `KeyboardInterrupt` and `SystemExit` still propagate. Public entries show `config_error`
   and omit the module text and the traceback. A successful `memory_status` still
   reports `recall_adapter_error:bad_config` for an unacceptable factory or module.

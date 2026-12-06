@@ -219,9 +219,20 @@ def load_adapters(
                 provider = factory(settings)
         except Exception:  # noqa: BLE001 - an adapter's message never reaches the caller
             raise RecallAdapterError("factory_error") from None
-        if not isinstance(provider, RecallProvider):
+        try:
+            provider_ok = isinstance(provider, RecallProvider)
+        except (KeyboardInterrupt, SystemExit):
+            raise
+        except Exception:  # noqa: BLE001 - provider text stays off the public exit
+            raise RecallAdapterError("not_a_provider") from None
+        if not provider_ok:
             raise RecallAdapterError("not_a_provider")
-        name = getattr(provider, "name", None)
+        try:
+            name = getattr(provider, "name", None)
+        except (KeyboardInterrupt, SystemExit):
+            raise
+        except Exception:  # noqa: BLE001 - provider text stays off the public exit
+            raise RecallAdapterError("not_a_provider") from None
         if not isinstance(name, str) or name in names:
             raise RecallAdapterError("duplicate_name")
         names.add(name)
