@@ -2,7 +2,7 @@
 source privacy.
 
 R3b states that derived artifacts (lessons distilled from events, skill drafts,
-open questions) must inherit the privacy of the sources they are built from,
+experience drafts, open questions) must inherit the privacy of the sources they are built from,
 and a mixed set of sources must yield the *strictest* privacy (local-private).
 These tests drive the public CLI only, against synthetic throwaway vaults
 under ``tmp_path``:
@@ -13,6 +13,9 @@ under ``tmp_path``:
   candidate whose ``changes.new_memory`` must carry ``privacy``;
 - ``memfw dream skills`` distills repeated procedures into ``SKILL.md`` /
   ``candidate.json`` drafts that must carry ``privacy``;
+- ``memfw experience draft --apply`` stages experience drafts (one citing a
+  local-private memory, one with no source at all) whose privacy carriers
+  must say local-private (planner ruling on audit #1, 需决定 1);
 - a public + local-private conflicting pair under one ``about`` oid must yield
   an ``open-question`` candidate whose ``changes.new_memory`` carries the
   stricter privacy.
@@ -272,22 +275,159 @@ def test_skill_draft_inherits_local_private(tmp_path: Path) -> None:
     )
     assert skill_dirs, "no skill candidate staged under _candidates/skills/"  # fixture guard
 
-    # G2: every staged draft must inherit local-private.  The spec does not
-    # pin which file carries the field, so either machine-readable carrier
-    # (SKILL.md frontmatter or candidate.json) satisfies the draft.
+    # G2: every staged draft must inherit local-private on *every* explicit
+    # carrier (audit #1 I9): the spec does not pin which file carries the
+    # field, so each carrier that states a privacy value must state
+    # local-private, and at least one carrier must state it.
     problems: list[dict[str, Any]] = []
     for d in skill_dirs:
-        fm_privacy = _frontmatter(d / "SKILL.md").get("privacy")
         cand = json.loads((d / "candidate.json").read_text(encoding="utf-8"))
-        cand_privacy = cand.get("privacy") if isinstance(cand, dict) else None
-        if fm_privacy != "local-private" and cand_privacy != "local-private":
+        carriers = {
+            "SKILL.md": _frontmatter(d / "SKILL.md"),
+            "candidate.json": cand if isinstance(cand, dict) else {},
+        }
+        if not carriers_inherit_local_private(carriers):
             problems.append(
-                {"dir": str(d), "SKILL.md": fm_privacy, "candidate.json": cand_privacy}
+                {"dir": d.name, **{k: v.get("privacy", "<absent>") for k, v in carriers.items()}}
             )
     assert_gap(
         not problems,
         f"skill draft(s) do not inherit local-private source privacy: "
         f"{json.dumps(problems, ensure_ascii=False)[:800]}",
+    )
+
+
+def carriers_inherit_local_private(carriers: dict[str, dict[str, Any]]) -> bool:
+    """True when every explicit privacy carrier says local-private.
+
+    A carrier is explicit when its mapping has a ``privacy`` key.  At least
+    one carrier must be explicit, and none may say anything other than
+    ``local-private`` (a public SKILL.md next to a local-private
+    candidate.json fails: the distributable file would be the wider one).
+    """
+    explicit = [c["privacy"] for c in carriers.values() if "privacy" in c]
+    return bool(explicit) and all(value == "local-private" for value in explicit)
+
+
+@pytest.mark.risk_channel("R3b")
+def test_privacy_carrier_judge_requires_every_carrier() -> None:
+    """Requirement: R3b 派生物继承来源隐私
+
+    Scenario: skill 草稿继承来源隐私（判定函数对照，audit #1 I9）
+
+    Pure-function control for the judge the skill and experience scenarios
+    use: contradicting carriers (public next to local-private), a missing
+    value everywhere and a wrong spelling must all fail; local-private on
+    the only explicit carrier or on all carriers passes.
+    """
+    lp = {"privacy": "local-private"}
+    assert carriers_inherit_local_private({"a": lp, "b": {}})
+    assert carriers_inherit_local_private({"a": lp, "b": dict(lp)})
+    assert not carriers_inherit_local_private({"a": {"privacy": "public"}, "b": lp})
+    assert not carriers_inherit_local_private({"a": lp, "b": {"privacy": None}})
+    assert not carriers_inherit_local_private({"a": {}, "b": {}})
+    assert not carriers_inherit_local_private({"a": {"privacy": "local_private"}})
+
+
+# ---------------------------------------------------------------------------
+# Experience drafts (planner ruling audit #1 需决定 1: covered in this slice)
+# ---------------------------------------------------------------------------
+
+
+def _experience_draft(
+    root: Path, env: dict[str, str], tmp_path: Path, name: str, evidence: list[str]
+) -> list[dict[str, dict[str, Any]]]:
+    """Stage one experience draft (``memfw experience draft --apply``).
+
+    Returns, per staged candidate file, its privacy carriers: the candidate
+    frontmatter and its ``payload`` (the document a reviewer would write).
+    """
+    draft = {
+        "task": f"synthetic task {name}",
+        "conditions": ["the fixture vault is synthetic"],
+        "actions": ["compare two synthetic exports"],
+        "evidence": evidence,
+        "review": {
+            "reviewer": "synthetic-reviewer",
+            "scope_reviewed": ["the synthetic comparison"],
+            "not_reviewed": [],
+            "verdict": "accepted",
+        },
+        "version": 1,
+    }
+    path = tmp_path / f"{name}.json"
+    path.write_text(json.dumps(draft), encoding="utf-8")
+    exp_dir = root / "_candidates" / "experience"
+    before = set(exp_dir.glob("*.md")) if exp_dir.exists() else set()
+    cli("experience", "draft", "--from", path, "-r", root, "--apply", env=env)
+    staged = sorted(set(exp_dir.glob("*.md")) - before)
+    assert len(staged) == 1, f"expected one staged experience candidate, got {staged}"
+    front = _frontmatter(staged[0])
+    assert front.get("authority") is False, f"experience draft claimed authority: {front}"
+    assert (front.get("experience") or {}).get("evidence") == evidence, (
+        f"staged draft does not carry the given evidence: {front.get('experience')}"
+    )
+    payload = front.get("payload") if isinstance(front.get("payload"), dict) else {}
+    carriers: dict[str, dict[str, Any]] = {"candidate": front, "payload": payload}
+    # The nested experience records are carriers too: a privacy value written
+    # there counts (and must agree with the others).
+    for name, holder in (("candidate.experience", front), ("payload.experience", payload)):
+        nested = holder.get("experience")
+        if isinstance(nested, dict):
+            carriers[name] = nested
+    return [carriers]
+
+
+@pytest.mark.risk_channel("R3b")
+@pytest.mark.xfail(strict=True, raises=GapAssertionError, reason=_GAP_G2)
+def test_experience_draft_inherits_source_privacy(tmp_path: Path) -> None:
+    """Requirement: R3b 派生物继承来源隐私
+
+    Scenario: experience 草稿继承来源隐私（规划方裁定：本切片补用例）
+
+    An experience draft whose evidence cites a local-private memory
+    (``memory:<id>``; assumption: the docs only show ``test:``/``commit:``
+    pointer examples, the evidence list is free-form strings) is staged with
+    ``memfw experience draft --apply``.  Every explicit privacy carrier of the
+    staged candidate (frontmatter, payload) must say local-private, and at
+    least one must exist.  Baseline 3c168d4: neither carries privacy -- G2.
+    """
+    root, env = _vault(tmp_path)
+    source = cli_add(
+        root, f"private source {mk('r3bexp')}", "private source body", env, privacy="local-private"
+    )
+    staged = _experience_draft(root, env, tmp_path, "withsource", [f"memory:{source}"])
+    assert_gap(
+        all(carriers_inherit_local_private(carriers) for carriers in staged),
+        "experience draft citing a local-private source does not inherit local-private: "
+        + json.dumps(
+            [{k: v.get("privacy", "<absent>") for k, v in c.items()} for c in staged],
+            ensure_ascii=False,
+        ),
+    )
+
+
+@pytest.mark.risk_channel("R3b")
+@pytest.mark.xfail(strict=True, raises=GapAssertionError, reason=_GAP_G2)
+def test_experience_draft_without_sources_defaults_local_private(tmp_path: Path) -> None:
+    """Requirement: R3b 派生物继承来源隐私
+
+    Scenario: 无来源时默认 local-private（规划方裁定：本切片补用例）
+
+    An experience draft with no evidence at all (no source) is staged; the
+    requirement says a derived item without sources SHALL be local-private,
+    so every explicit carrier must say local-private and one must exist.
+    Baseline 3c168d4: no privacy field on any carrier -- G2.
+    """
+    root, env = _vault(tmp_path)
+    staged = _experience_draft(root, env, tmp_path, "nosource", [])
+    assert_gap(
+        all(carriers_inherit_local_private(carriers) for carriers in staged),
+        "experience draft without sources is not local-private: "
+        + json.dumps(
+            [{k: v.get("privacy", "<absent>") for k, v in c.items()} for c in staged],
+            ensure_ascii=False,
+        ),
     )
 
 

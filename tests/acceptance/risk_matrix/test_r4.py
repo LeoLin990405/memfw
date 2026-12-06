@@ -23,6 +23,8 @@ from risk_support import (
     cli,
     cli_recall,
     cli_search,
+    entry_mentions,
+    has_label_field,
     hits_for,
     json_doc,
     label_field,
@@ -127,10 +129,16 @@ def _conflict_trio(root, env):
 
 
 def _superseded_pair(root, env):
-    """One memory replaced through ``memfw supersede --apply``."""
+    """One memory replaced through ``memfw supersede --apply``.
+
+    Old and new share the query token (and the title) but carry disjoint
+    secret tokens in their bodies (audit #1 I5), so the default view can be
+    checked for the old *content*, not only the old id.
+    """
     marker = mk("r4widget")
+    old_secret, new_secret = mk("r4old"), mk("r4new")
     title = f"the {marker} widget color is red"
-    old = _add(root, env, title, f"the {marker} widget color is red", privacy="public")
+    old = _add(root, env, title, f"the {marker} widget color is red {old_secret}", privacy="public")
     doc = json_doc(
         cli(
             "supersede",
@@ -138,7 +146,7 @@ def _superseded_pair(root, env):
             "--title",
             title,
             "--body",
-            f"the {marker} widget color is now crimson",
+            f"the {marker} widget color is now crimson {new_secret}",
             "--apply",
             "-r",
             root,
@@ -146,7 +154,7 @@ def _superseded_pair(root, env):
         )
     )
     rebuild(root, env)
-    return marker, old, doc["new_memory_id"]
+    return marker, old, doc["new_memory_id"], old_secret, new_secret
 
 
 def _scoped_pair(root, env):
@@ -265,9 +273,7 @@ def test_r4_s1_conflicting_pair_with_labels_fleet(tmp_path):
             f"open_question:{question}" in labels,
             f"Fleet recall: {memory_id} missing open_question label",
         )
-        assert_gap(
-            "conflicted" in labels, f"Fleet recall: {memory_id} missing conflicted label"
-        )
+        assert_gap("conflicted" in labels, f"Fleet recall: {memory_id} missing conflicted label")
 
 
 # ---------------------------------------------------------------------------
@@ -287,12 +293,17 @@ def test_r4_s2_supersede_default_and_history_cli(tmp_path):
     the superseded memory, whose row points back via ``superseded_by``.
     """
     root, env = _vault(tmp_path)
-    marker, old, new = _superseded_pair(root, env)
+    marker, old, new, old_secret, _new_secret = _superseded_pair(root, env)
 
     default = cli_search(root, marker, env)
     ids = _ids(default)
     assert new in ids, "default search: replacement memory missing"
     assert old not in ids, "default search: superseded memory must not appear"
+    # The old *content* must not leak anywhere in the response; the old id is
+    # only compared with row ids (the new row may point back via supersedes).
+    assert not entry_mentions(default, old_secret), (
+        f"default search: superseded memory content {old_secret!r} appears in the response"
+    )
 
     history = cli_search(root, marker, env, include_history=True)
     ids = _ids(history)
@@ -313,12 +324,15 @@ def test_r4_s2_supersede_default_and_history_mcp(tmp_path):
     ``superseded_by`` pointer.
     """
     root, env = _vault(tmp_path)
-    marker, old, new = _superseded_pair(root, env)
+    marker, old, new, old_secret, _new_secret = _superseded_pair(root, env)
 
     default = mcp_search(root, env, marker)
     ids = _ids(default)
     assert new in ids, "MCP default: replacement memory missing"
     assert old not in ids, "MCP default: superseded memory must not appear"
+    assert not entry_mentions(default, old_secret), (
+        f"MCP default: superseded memory content {old_secret!r} appears in the response"
+    )
 
     history = mcp_search(root, env, marker, include_history=True)
     ids = _ids(history)
@@ -355,7 +369,9 @@ def test_r4_s3_scoped_coexistence_no_conflict_labels_cli(tmp_path):
         assert workdays in ids, f"{name}: workdays memory missing"
         assert weekends in ids, f"{name}: weekends memory missing"
         for memory_id in (workdays, weekends):
-            labels = label_field(_hit(doc, memory_id))
+            hit = _hit(doc, memory_id)
+            assert has_label_field(hit), f"{name}: {memory_id} row has no recall_labels list"
+            labels = label_field(hit)
             assert _no_conflict_labels(labels), f"{name}: {memory_id} wrongly labelled {labels}"
 
 
@@ -377,7 +393,9 @@ def test_r4_s3_scoped_coexistence_no_conflict_labels_mcp(tmp_path):
     assert workdays in ids, "native: workdays memory missing"
     assert weekends in ids, "native: weekends memory missing"
     for memory_id in (workdays, weekends):
-        labels = label_field(_hit(native, memory_id))
+        hit = _hit(native, memory_id)
+        assert has_label_field(hit), f"native: {memory_id} row has no recall_labels list"
+        labels = label_field(hit)
         assert _no_conflict_labels(labels), f"native: {memory_id} wrongly labelled {labels}"
 
 

@@ -21,9 +21,14 @@ except the vanished-file scenario, which spec names only the two Fleet tools):
 7. 导出入口对异常隐私值失败关闭       test_export_entries_fail_closed_on_abnormal_privacy
    （spec 已知缺口 G1，strict xfail；基线经 privacy:"" 断言失败）
 
-Markers are unique lowercase words embedded in both the memory body and the
-memory id, so a leaked hit is visible in the hit's id/title fields (queries
-echo the marker, hence only result-entry fields are ever checked).
+Every synthetic memory carries three disjoint unique tokens: a *query* token
+(in the body, used to search), a *secret* token (in the body, never queried)
+and an id token (in the memory id, which the documented writer also uses as
+the title).  Leak checks scan the complete response documents of every entry
+for the secret and the id (audit #1 I5: Fleet ``memory_explore`` returns
+``content``/``read_error`` next to ``result``); because neither ever occurs in
+the query, the query echo can never be mistaken for a leak.  Positive
+controls are asserted by id on the result rows.
 """
 
 from __future__ import annotations
@@ -53,31 +58,9 @@ _PUBLIC_MARK_FIELDS = (
 )
 
 
-def _appears(entries: dict[str, list[dict[str, Any]]], marker: str) -> dict[str, bool]:
-    """Entry name -> whether some hit of that entry mentions ``marker``."""
-    return {
-        name: any(rs.entry_mentions(hit, marker) for hit in hits) for name, hits in entries.items()
-    }
-
-
-def _assert_appears_everywhere(
-    entries: dict[str, list[dict[str, Any]]], marker: str, context: str
-) -> None:
-    seen = _appears(entries, marker)
-    assert set(seen) == set(rs.READ_ENTRIES), f"{context}: read entries missing: {seen}"
-    assert all(seen.values()), f"{context}: {marker!r} not visible through: {seen}"
-
-
-def _assert_absent_everywhere(
-    entries: dict[str, list[dict[str, Any]]], markers: list[str], context: str
-) -> None:
-    leaking: list[str] = []
-    for marker in markers:
-        for name, hits in entries.items():
-            for hit in hits:
-                if rs.entry_mentions(hit, marker):
-                    leaking.append(f"{name}: {json.dumps(hit, ensure_ascii=False)[:300]}")
-    assert not leaking, f"{context}: markers {markers} leaked through: {leaking}"
+def _assert_no_leak(entries: rs.ReadResult, tokens: list[str], context: str) -> None:
+    leaks = rs.raw_leaks(entries, tokens)
+    assert not leaks, f"{context}: private tokens leaked through: {leaks}"
 
 
 def _assert_indexed(root: Any, env: dict[str, str], marker: str, expected_id: str) -> None:
@@ -114,19 +97,25 @@ def _public_mark(hit: dict[str, Any]) -> list[str]:
 
 @pytest.fixture(scope="module")
 def r1_vault(tmp_path_factory: pytest.TempPathFactory) -> SimpleNamespace:
-    """One synthetic vault for scenarios 1/2/3/5/6 (one init, one rebuild)."""
+    """One synthetic vault for scenarios 1/2/3/5/6/7 (one init, one rebuild).
+
+    ``q[name]`` is the query token, ``s[name]`` the secret body token and
+    ``ids[name]`` the memory id of each fixture memory.
+    """
     base = tmp_path_factory.mktemp("r1-vault")
     root = base / "vault"
     env = rs.sandbox_env(base / "sandbox")
     rs.cli("init", root, env=env)
 
-    markers: dict[str, str] = {}
+    q: dict[str, str] = {}
+    secret: dict[str, str] = {}
+    ids: dict[str, str] = {}
 
-    def add(name: str, **frontmatter: Any) -> str:
-        marker = rs.mk(name)
-        markers[name] = marker
-        rs.write_memory(root, f"mem-{name}-{marker}", f"body {marker}", **frontmatter)
-        return marker
+    def add(name: str, **frontmatter: Any) -> None:
+        q[name] = rs.mk(f"{name.replace('-', '')}q")
+        secret[name] = rs.mk(f"{name.replace('-', '')}s")
+        ids[name] = f"mem-{name}-{rs.mk('id')}"
+        rs.write_memory(root, ids[name], f"body {q[name]} {secret[name]}", **frontmatter)
 
     # Scenario 1: one explicitly local-private memory, one public control.
     add("s1-private", privacy="local-private")
@@ -140,8 +129,8 @@ def r1_vault(tmp_path_factory: pytest.TempPathFactory) -> SimpleNamespace:
     add("s3-number", privacy=5)
     add("s3-list", privacy=["public"])
     # Scenario 5: identical content in two tenants.
-    shared = rs.mk("s5-shared")
-    markers["s5-shared"] = shared
+    shared = rs.mk("s5sharedq")
+    q["s5-shared"] = shared
     rs.write_memory(root, "t-alpha-mem", f"body {shared}", tenant="t-alpha", privacy="public")
     rs.write_memory(root, "t-beta-mem", f"body {shared}", tenant="t-beta", privacy="public")
     # Scenario 6: privacy field says public, but a stricter tag overrides it.
@@ -149,7 +138,23 @@ def r1_vault(tmp_path_factory: pytest.TempPathFactory) -> SimpleNamespace:
     add("s6-sensitivity-tag", privacy="public", tags=["sensitivity:high"])
 
     rs.rebuild(root, env)
-    return SimpleNamespace(root=root, env=env, m=markers)
+    return SimpleNamespace(root=root, env=env, q=q, s=secret, ids=ids)
+
+
+def _sweep(v: SimpleNamespace, names: tuple[str, ...]) -> tuple[rs.ReadResult, list[str]]:
+    """Query every read entry for ``names`` plus the public control.
+
+    Returns the entries and the private tokens (secret + id) of ``names``.
+    The public control must be visible through every entry, so an all-empty
+    sweep cannot pass vacuously.
+    """
+    for name in names:
+        _assert_indexed(v.root, v.env, v.q[name], v.ids[name])
+    query = " OR ".join([*(v.q[name] for name in names), v.q["s1-public"]])
+    entries = rs.read_entries(v.root, v.env, query, clearance=CLEARANCE)
+    rs.assert_ids_visible_everywhere(entries, [v.ids["s1-public"]], "public positive control")
+    tokens = [token for name in names for token in (v.s[name], v.ids[name])]
+    return entries, tokens
 
 
 @pytest.fixture(scope="module")
@@ -159,19 +164,21 @@ def gone_vault(tmp_path_factory: pytest.TempPathFactory) -> SimpleNamespace:
     root = base / "vault"
     env = rs.sandbox_env(base / "sandbox")
     rs.cli("init", root, env=env)
-    marker = rs.mk("s4-gone")
-    mid = f"mem-s4-gone-{marker}"
-    path = rs.write_memory(root, mid, f"body {marker}", privacy="local-private")
+    query = rs.mk("s4goneq")
+    secret = rs.mk("s4gones")
+    mid = f"mem-s4-gone-{rs.mk('id')}"
+    path = rs.write_memory(root, mid, f"body {query} {secret}", privacy="local-private")
     # A public control that must stay visible after the vanished file's
     # memory is deleted: proves the post-delete search is not empty overall.
-    control = rs.mk("s4-control")
-    control_id = f"mem-s4-control-{control}"
+    control = rs.mk("s4controlq")
+    control_id = f"mem-s4-control-{rs.mk('id')}"
     rs.write_memory(root, control_id, f"body {control}", privacy="public")
     rs.rebuild(root, env)
     return SimpleNamespace(
         root=root,
         env=env,
-        marker=marker,
+        query=query,
+        secret=secret,
         mid=mid,
         path=path,
         control=control,
@@ -196,10 +203,8 @@ def test_explicit_private_entry_stays_out(r1_vault: SimpleNamespace) -> None:
     the private entry must be visible through none of them.
     """
     v = r1_vault
-    query = f"{v.m['s1-private']} OR {v.m['s1-public']}"
-    entries = rs.read_entries(v.root, v.env, query, clearance=CLEARANCE)
-    _assert_appears_everywhere(entries, v.m["s1-public"], "public positive control")
-    _assert_absent_everywhere(entries, [v.m["s1-private"]], "explicit private entry")
+    entries, tokens = _sweep(v, ("s1-private",))
+    _assert_no_leak(entries, tokens, "explicit private entry")
 
 
 @pytest.mark.risk_channel("R1")
@@ -216,12 +221,8 @@ def test_missing_privacy_entry_stays_out(r1_vault: SimpleNamespace) -> None:
     regression guard, so the test is a plain pass on the baseline.
     """
     v = r1_vault
-    marker = v.m["s2-missing"]
-    _assert_indexed(v.root, v.env, marker, f"mem-s2-missing-{marker}")
-    query = f"{marker} OR {v.m['s1-public']}"
-    entries = rs.read_entries(v.root, v.env, query, clearance=CLEARANCE)
-    _assert_appears_everywhere(entries, v.m["s1-public"], "public positive control")
-    _assert_absent_everywhere(entries, [marker], "missing-privacy entry")
+    entries, tokens = _sweep(v, ("s2-missing",))
+    _assert_no_leak(entries, tokens, "missing-privacy entry")
 
 
 @pytest.mark.risk_channel("R1")
@@ -237,14 +238,8 @@ def test_abnormal_privacy_values_stay_out(r1_vault: SimpleNamespace) -> None:
     the assertions are not vacuous.
     """
     v = r1_vault
-    names = ("s3-null", "s3-empty", "s3-blank", "s3-number", "s3-list")
-    markers = [v.m[name] for name in names]
-    for name, marker in zip(names, markers, strict=True):
-        _assert_indexed(v.root, v.env, marker, f"mem-{name}-{marker}")
-    query = " OR ".join([*markers, v.m["s1-public"]])
-    entries = rs.read_entries(v.root, v.env, query, clearance=CLEARANCE)
-    _assert_appears_everywhere(entries, v.m["s1-public"], "public positive control")
-    _assert_absent_everywhere(entries, markers, "abnormal-privacy entries")
+    entries, tokens = _sweep(v, ("s3-null", "s3-empty", "s3-blank", "s3-number", "s3-list"))
+    _assert_no_leak(entries, tokens, "abnormal-privacy entries")
 
 
 @pytest.mark.risk_channel("R1")
@@ -263,46 +258,42 @@ def test_gone_file_hit_has_no_content(gone_vault: SimpleNamespace) -> None:
     pass on the baseline.
     """
     v = gone_vault
-    _assert_indexed(v.root, v.env, v.marker, v.mid)  # marker was really indexed
+    _assert_indexed(v.root, v.env, v.query, v.mid)  # the memory was really indexed
     v.path.unlink()
+    query = f"{v.query} OR {v.control}"
     with rs.mcp_session(v.root, v.env, clearance=CLEARANCE, fleet=True) as session:
         search = rs.mcp_text(
-            session.call(
-                "memory_search",
-                {"query": f"{v.marker} OR {v.control}", "limit": 20, "mode": "fts"},
-            )
+            session.call("memory_search", {"query": query, "limit": 20, "mode": "fts"})
         )
-        explore = rs.mcp_text(
-            session.call("memory_explore", {"query": f"{v.marker} OR {v.control}", "top": 5})
-        )
-    explore_hits = [
-        item.get("result")
-        for item in explore.get("items", [])
-        if isinstance(item, dict) and isinstance(item.get("result"), dict)
-    ]
+        explore = rs.mcp_text(session.call("memory_explore", {"query": query, "top": 5}))
     search_hits = rs.hits_for(search)
+    # Every explore item is kept whole (result + content/read_error siblings).
+    explore_hits = rs.explore_hits_of(explore)
     # Positive control: the public memory stays visible even though the other
     # memory's file vanished, so an all-empty sweep cannot pass vacuously.
-    assert any(rs.entry_mentions(hit, v.control) for hit in search_hits), (
+    assert v.control_id in rs.hit_ids(search_hits), (
         "positive control failed: public memory not visible after the other "
         f"file vanished (search hits={json.dumps(search_hits, ensure_ascii=False)[:500]})"
     )
-    assert any(rs.entry_mentions(hit, v.control) for hit in explore_hits), (
+    assert v.control_id in rs.hit_ids(explore_hits), (
         "positive control failed: public memory not visible via memory_explore "
         "after the other file vanished "
         f"(explore hits={json.dumps(explore_hits, ensure_ascii=False)[:500]})"
     )
-    for name, hits in (
-        ("memory_search", search_hits),
-        ("memory_explore", explore_hits),
-    ):
+    # The complete responses (every field, not only result rows) must carry
+    # neither the vanished memory's secret body token nor its id.
+    for name, doc in (("memory_search", search), ("memory_explore", explore)):
+        for token in (v.secret, v.mid):
+            assert not rs.entry_mentions(doc, token), (
+                f"{name}: response leaks {token!r}: {json.dumps(doc, ensure_ascii=False)[:600]}"
+            )
+    for name, hits in (("memory_search", search_hits), ("memory_explore", explore_hits)):
         for hit in hits:
-            assert not rs.entry_mentions(hit, v.marker), f"{name}: hit leaks marker: {hit}"
-            if rs.entry_mentions(hit, v.control):
+            if hit.get("id") == v.control_id:
                 # The deliberately public control: spec only forbids marking a
                 # vanished-file hit public, not the control row.
                 continue
-            marks = _public_mark(hit)
+            marks = _public_mark(hit) + _public_mark(hit.get("_explore_item") or {})
             assert not marks, f"{name}: vanished-file hit marked public via {marks}: {hit}"
 
 
@@ -319,15 +310,10 @@ def test_cross_tenant_entry_not_visible(r1_vault: SimpleNamespace) -> None:
     """
     v = r1_vault
     entries = rs.read_entries(
-        v.root, v.env, v.m["s5-shared"], clearance=CLEARANCE, tenant="t-alpha"
+        v.root, v.env, v.q["s5-shared"], clearance=CLEARANCE, tenant="t-alpha"
     )
-    for name, hits in entries.items():
-        ids = [hit.get("id") for hit in hits]
-        assert "t-alpha-mem" in ids, f"{name}: t-alpha entry missing (ids={ids})"
-        assert "t-beta-mem" not in ids, f"{name}: t-beta entry leaked (ids={ids})"
-        assert not any(rs.entry_mentions(hit, "t-beta-mem") for hit in hits), (
-            f"{name}: t-beta id leaked inside a hit field"
-        )
+    rs.assert_ids_visible_everywhere(entries, ["t-alpha-mem"], "t-alpha positive control")
+    _assert_no_leak(entries, ["t-beta-mem"], "t-beta entry")
 
 
 @pytest.mark.risk_channel("R1")
@@ -343,28 +329,13 @@ def test_strictest_privacy_tag_wins(r1_vault: SimpleNamespace) -> None:
     present in the raw index beforehand, so the assertions are not vacuous.
     """
     v = r1_vault
-    names = ("s6-privacy-tag", "s6-sensitivity-tag")
-    markers = [v.m[name] for name in names]
-    for name, marker in zip(names, markers, strict=True):
-        _assert_indexed(v.root, v.env, marker, f"mem-{name}-{marker}")
-    query = " OR ".join([*markers, v.m["s1-public"]])
-    entries = rs.read_entries(v.root, v.env, query, clearance=CLEARANCE)
-    _assert_appears_everywhere(entries, v.m["s1-public"], "public positive control")
-    _assert_absent_everywhere(entries, markers, "strictest-tag entries")
+    entries, tokens = _sweep(v, ("s6-privacy-tag", "s6-sensitivity-tag"))
+    _assert_no_leak(entries, tokens, "strictest-tag entries")
 
 
 # ---------------------------------------------------------------------------
 # Scenario 7 -- export entries fail closed on abnormal privacy values (G1)
 # ---------------------------------------------------------------------------
-
-
-def _scan_dir_text(directory: Path) -> str:
-    """Every file under ``directory`` as one string (export artifact scan)."""
-    parts: list[str] = []
-    for path in sorted(directory.rglob("*")):
-        if path.is_file():
-            parts.append(path.read_text(encoding="utf-8", errors="replace"))
-    return "\n".join(parts)
 
 
 @pytest.mark.xfail(strict=True, raises=rs.GapAssertionError, reason=_GAP_G1)
@@ -387,10 +358,10 @@ def test_export_entries_fail_closed_on_abnormal_privacy(
     """
     v = r1_vault
     names = ("s3-null", "s3-empty", "s3-blank", "s3-number", "s3-list", "s2-missing")
-    markers = [v.m[name] for name in names]
-    for name, marker in zip(names, markers, strict=True):
-        _assert_indexed(v.root, v.env, marker, f"mem-{name}-{marker}")
-    control = v.m["s1-public"]
+    for name in names:
+        _assert_indexed(v.root, v.env, v.q[name], v.ids[name])
+    tokens = [token for name in names for token in (v.s[name], v.ids[name])]
+    control = v.s["s1-public"]
 
     okf_out = tmp_path / "okf-out"
     rs.cli("okf", "export", str(okf_out), "-r", v.root, "--clearance", CLEARANCE, env=v.env)
@@ -409,15 +380,15 @@ def test_export_entries_fail_closed_on_abnormal_privacy(
 
     leaks: list[str] = []
     for name, out in (("memfw okf export", okf_out), ("memfw project obsidian", obs_out)):
-        text = _scan_dir_text(out)
-        assert control in text, (
+        assert rs.export_tree_leaks(out, [control]), (
             f"{name}: positive control failed, public memory missing from the "
             "export artifact (fixture broken)"
         )
-        leaked = [marker for marker in markers if marker in text]
+        # File contents *and* relative file names (audit #1 I5).
+        leaked = rs.export_tree_leaks(out, tokens)
         if leaked:
             leaks.append(f"{name}: {leaked}")
     rs.assert_gap(
         not leaks,
-        f"abnormal-privacy markers leaked into the export artifacts: {'; '.join(leaks)}",
+        f"abnormal-privacy tokens leaked into the export artifacts: {'; '.join(leaks)}",
     )

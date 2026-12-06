@@ -349,12 +349,23 @@ def hits_for(doc: dict[str, Any], results_key: str = "results") -> list[dict[str
     return [hit for hit in (doc.get(results_key, []) or []) if isinstance(hit, dict)]
 
 
-def label_field(hit: dict[str, Any]) -> list[str]:
-    for key in ("recall_labels", "labels"):
-        value = hit.get(key)
-        if isinstance(value, list):
-            return value
-    return []
+def label_field(hit: dict[str, Any] | None) -> list[str]:
+    """The ``recall_labels`` list of ``hit`` (the spec-named field only).
+
+    Audit #1 I10: a generic ``labels`` field is never read as a fallback, so
+    an entry that only fills a differently named field keeps failing the
+    label assertions (G5 stays open until ``recall_labels`` itself carries
+    the labels).
+    """
+    if not isinstance(hit, dict):
+        return []
+    value = hit.get("recall_labels")
+    return value if isinstance(value, list) else []
+
+
+def has_label_field(hit: dict[str, Any] | None) -> bool:
+    """True when ``hit`` carries a ``recall_labels`` list at all."""
+    return isinstance(hit, dict) and isinstance(hit.get("recall_labels"), list)
 
 
 # ---------------------------------------------------------------------------
@@ -508,6 +519,39 @@ def mcp_remember(
 # ---------------------------------------------------------------------------
 
 
+class ReadResult(dict):  # type: ignore[type-arg]
+    """``entry name -> hits`` plus ``raw``: ``entry name -> full responses``.
+
+    ``hits`` are the result rows (used for positive controls by id).  ``raw``
+    keeps every complete response document of the entry, so a leak check can
+    scan *all* returned fields (Fleet ``memory_explore`` puts ``content`` /
+    ``read_error`` next to ``result`` in each item, audit #1 I5).  Callers
+    keep the query token disjoint from the private tokens they scan for, so
+    the query echo in a response can never be mistaken for a leak and no
+    field has to be stripped.
+    """
+
+    raw: dict[str, list[Any]]
+
+
+def explore_hits_of(explore: dict[str, Any]) -> list[dict[str, Any]]:
+    """One hit per ``memory_explore`` item: ``result`` plus its siblings.
+
+    The sibling fields (``content``, ``read_error``, ...) are kept under
+    ``_explore_item`` so :func:`entry_mentions` sees them while ``hit["id"]``
+    still names the result row.
+    """
+    hits: list[dict[str, Any]] = []
+    for item in explore.get("items", []) or []:
+        if not isinstance(item, dict):
+            continue
+        result = item.get("result")
+        hit: dict[str, Any] = dict(result) if isinstance(result, dict) else {}
+        hit["_explore_item"] = {key: value for key, value in item.items() if key != "result"}
+        hits.append(hit)
+    return hits
+
+
 def read_entries(
     root: Path,
     env: dict[str, str],
@@ -515,38 +559,100 @@ def read_entries(
     *,
     clearance: str,
     tenant: str | None = None,
-) -> dict[str, list[dict[str, Any]]]:
+) -> ReadResult:
     """Query every R1 read entry and return entry -> list of hits.
 
     One native MCP session and one Fleet-compat session are opened for the
     whole loop; the CLIs are one-shot.  The CLI entries read their clearance
     and tenant from ``MEMFW_MCP_CLEARANCE`` / ``MEMFW_TENANT`` (documented
     behaviour; ``memfw search``/``recall`` have no ``--clearance`` flag).
+    The complete response documents are kept in ``result.raw``.
     """
     cli_env = dict(env)
     cli_env["MEMFW_MCP_CLEARANCE"] = clearance
     if tenant is not None:
         cli_env["MEMFW_TENANT"] = tenant
-    out: dict[str, list[dict[str, Any]]] = {}
-    out["cli_search"] = hits_for(cli_search(root, query, cli_env))
-    out["cli_recall"] = hits_for(cli_recall(root, query, cli_env))
+    out = ReadResult()
+    raw: dict[str, list[Any]] = {}
+    doc = cli_search(root, query, cli_env)
+    raw["cli_search"] = [doc]
+    out["cli_search"] = hits_for(doc)
+    doc = cli_recall(root, query, cli_env)
+    raw["cli_recall"] = [doc]
+    out["cli_recall"] = hits_for(doc)
     with mcp_session(root, env, clearance=clearance, tenant=tenant) as session:
-        out["native_mcp"] = hits_for(
-            mcp_text(session.call("memory_search", {"query": query, "limit": 20, "mode": "fts"}))
-        )
+        doc = mcp_text(session.call("memory_search", {"query": query, "limit": 20, "mode": "fts"}))
+        raw["native_mcp"] = [doc]
+        out["native_mcp"] = hits_for(doc)
     with mcp_session(root, env, clearance=clearance, fleet=True, tenant=tenant) as session:
-        out["fleet_mcp_search"] = hits_for(
-            mcp_text(session.call("memory_search", {"query": query, "limit": 20, "mode": "fts"}))
-        )
+        doc = mcp_text(session.call("memory_search", {"query": query, "limit": 20, "mode": "fts"}))
+        raw["fleet_mcp_search"] = [doc]
+        out["fleet_mcp_search"] = hits_for(doc)
         explore = mcp_text(session.call("memory_explore", {"query": query, "top": 5}))
-        explore_hits = [
-            item.get("result") for item in explore.get("items", []) if isinstance(item, dict)
-        ]
-        out["fleet_mcp_explore"] = [h for h in explore_hits if isinstance(h, dict)]
-        out["fleet_mcp_recall"] = hits_for(
-            mcp_text(session.call("recall", {"query": query, "limit": 20}))
-        )
+        raw["fleet_mcp_explore"] = [explore]
+        out["fleet_mcp_explore"] = explore_hits_of(explore)
+        doc = mcp_text(session.call("recall", {"query": query, "limit": 20}))
+        raw["fleet_mcp_recall"] = [doc]
+        out["fleet_mcp_recall"] = hits_for(doc)
+    out.raw = raw
     return out
+
+
+def _is_conversation_row(row: Any) -> bool:
+    """A Fleet ``recall`` conversation record: ``source == "conversations"``
+    and no memory ``id`` (such rows carry ``session_id``/``ref`` instead), so
+    a formal memory echoing a conversation-ish ``source`` is never skipped."""
+    return isinstance(row, dict) and row.get("source") == "conversations" and "id" not in row
+
+
+def raw_leaks(
+    entries: ReadResult, tokens: list[str], *, skip_conversation_rows: bool = False
+) -> list[str]:
+    """``entry: token`` for every private token found in a full response.
+
+    ``tokens`` are ids and private body markers that never occur in the
+    query, so any occurrence anywhere in a response is a leak.  With
+    ``skip_conversation_rows`` the result rows whose ``source`` is a
+    conversation (Fleet ``recall`` also searches a configured conversation
+    store; such rows are redacted transcript records, not formal memory) are
+    left out of the scan -- everything else in the response is still
+    scanned.  R1 never sets it.
+    """
+    found: list[str] = []
+    for name, docs in entries.raw.items():
+        scanned: list[Any] = []
+        for doc in docs:
+            if skip_conversation_rows and isinstance(doc, dict):
+                rows = doc.get("results")
+                if isinstance(rows, list):
+                    doc = {
+                        **doc,
+                        "results": [row for row in rows if not _is_conversation_row(row)],
+                    }
+            scanned.append(doc)
+        for token in tokens:
+            if any(entry_mentions(doc, token) for doc in scanned):
+                found.append(f"{name}: {token}")
+    return found
+
+
+def hit_ids(hits: list[dict[str, Any]]) -> list[Any]:
+    return [hit.get("id") for hit in hits]
+
+
+def assert_ids_visible_everywhere(entries: ReadResult, ids: list[str], context: str) -> None:
+    """Positive control: every id is a result row of every read entry."""
+    assert set(entries) == set(READ_ENTRIES), f"{context}: read entries missing: {sorted(entries)}"
+    missing = [
+        f"{name}: {mid}"
+        for name, hits in entries.items()
+        for mid in ids
+        if mid not in hit_ids(hits)
+    ]
+    assert not missing, f"{context}: positive control not visible: {missing}"
+
+
+ALL_CLEARANCES = "local-private,shared,public"
 
 
 # ---------------------------------------------------------------------------
@@ -794,3 +900,25 @@ def assert_marker_absent_everywhere(
         if entry_mentions(doc, marker):
             leaking.append(f"{name}: {json.dumps(doc, ensure_ascii=False)[:300]}")
     assert not leaking, f"marker {marker!r} leaked through: {leaking}"
+
+
+def export_tree_leaks(directory: Path, tokens: list[str]) -> list[str]:
+    """Tokens found in an export tree: file contents *and* relative paths.
+
+    Audit #1 I5: an exporter that names a file after the memory id or title
+    leaks through the file name even when the content is clean, so every
+    relative path (directories included) is checked as well as every file's
+    text.
+    """
+    found: list[str] = []
+    for path in sorted(directory.rglob("*")):
+        rel = path.relative_to(directory).as_posix()
+        for token in tokens:
+            if token in rel:
+                found.append(f"path {rel}: {token}")
+        if path.is_file():
+            text = path.read_text(encoding="utf-8", errors="replace")
+            for token in tokens:
+                if token in text:
+                    found.append(f"content {rel}: {token}")
+    return found
