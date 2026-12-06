@@ -94,9 +94,10 @@ def _ids(result: Any) -> list[str]:
 
 def _vault_hashes(root: Path) -> dict[str, str]:
     return {
-        str(path.relative_to(root)): hashlib.sha256(path.read_bytes()).hexdigest()
+        str(path.relative_to(root)): (
+            hashlib.sha256(path.read_bytes()).hexdigest() if path.is_file() else "dir"
+        )
         for path in sorted(root.rglob("*"))
-        if path.is_file()
     }
 
 
@@ -211,6 +212,7 @@ def test_other_tenant_neighbour_dropped(
     other = _cli(repo, "m-b")
     assert other.exit_code == 2
     assert other.stdout == ""
+    assert other.stderr == "error: memory is not visible in this tenant\n"
 
 
 def test_stale_neighbour_gone_from_vault_is_dropped(
@@ -275,6 +277,25 @@ def test_corrupt_projection_fails_closed(
     assert result.exit_code == 2
     assert result.stdout == ""
     assert result.stderr == "error: related_unavailable\n"
+
+
+def test_malformed_projection_rows_fail_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import sqlite3
+
+    repo = _vault(tmp_path)
+    db = repo.root / ".memfw-related.sqlite"
+    connection = sqlite3.connect(db)
+    connection.execute("UPDATE related_edges SET evidence='null'")
+    connection.commit()
+    connection.close()
+    monkeypatch.setenv("MEMFW_MCP_CLEARANCE", REMOTE)
+    result = _cli(repo, "m-pub")
+    assert result.exit_code == 2
+    assert result.stdout == ""
+    assert result.stderr == "error: related_unavailable\n"
+    assert "Traceback" not in result.stderr
 
 
 # --- rollback and unchanged paths ---------------------------------------------------

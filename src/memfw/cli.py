@@ -1645,8 +1645,6 @@ def _cleared_memory_related(
     The switch ``privacy.related_clearance: false`` (a real boolean) in the
     vault's ``vault.yaml`` restores the unfiltered projection read.
     """
-    import sqlite3
-
     from .runtime.memories import related_clearance_enabled, visible_related_rows
 
     def fail(message: str) -> NoReturn:
@@ -1667,8 +1665,8 @@ def _cleared_memory_related(
         found = visible_related_rows(repository, rows, runtime.visible)
     except NotFoundError:
         fail(f"Memory not found: {memory_id}")
-    except (MemfwError, OSError, ValueError, sqlite3.Error) as exc:
-        if str(exc) == "memory is not visible in this tenant":
+    except Exception as exc:  # noqa: BLE001 - any unjudgeable state fails closed
+        if isinstance(exc, ValueError) and str(exc) == "memory is not visible in this tenant":
             fail(str(exc))
         fail("related_unavailable")
     return found[: max(0, limit)]
