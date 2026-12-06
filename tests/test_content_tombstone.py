@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 from pathlib import Path
 
@@ -225,6 +226,9 @@ def test_worker_marks_only_claims_that_pass_verify(tmp_path: Path) -> None:
     marked = stage(blocked, short, f"Noted. {sentence} Next.", "blocked")
     assert sentence in marked
     assert '"tombstoned": true' in marked or "tombstoned: true" in marked
+    # The acceptance observation point is the candidate file's frontmatter
+    # top level (or metadata), not a nested candidate object.
+    assert re.search(r"(?m)^tombstoned: true$", marked), marked
 
     copied = "X" * 80
     verbatim = DeterministicClaims(copied)
@@ -233,6 +237,76 @@ def test_worker_marks_only_claims_that_pass_verify(tmp_path: Path) -> None:
     refused.delete(deleted.id)
     absent = stage(refused, verbatim, f"prefix {copied} suffix", "refused")
     assert copied not in absent
+
+
+def test_unreadable_tombstone_returns_json_and_does_not_admit(tmp_path: Path) -> None:
+    """A corrupt sidecar is a JSON refusal, not a traceback, and nothing is stored."""
+
+    repository = _vault(tmp_path)
+    sidecar = repository.root / ".memfw" / "content-tombstones.jsonl"
+    sidecar.parent.mkdir(parents=True, exist_ok=True)
+    sidecar.write_text("{not-json\n", encoding="utf-8")
+    result = RUNNER.invoke(
+        app,
+        ["add", "--apply", "--root", str(repository.root), "--title", "Again", "--body", BODY],
+    )
+    combined = result.stdout + result.stderr
+    assert result.exit_code == 1
+    assert "Traceback" not in combined
+    assert "Usage:" not in combined
+    payload = json.loads(result.stdout)
+    assert payload == {"error": "tombstone_unreadable", "status": "tombstone_unreadable"}
+    assert "tombstone" in result.stdout
+    assert BODY not in combined
+    assert repository.list() == []
+
+    body = "Synthetic candidate body that an unreadable tombstone must not admit."
+    digest = "sha256:" + __import__("hashlib").sha256(body.encode()).hexdigest()
+    path = repository.root / "_candidates" / "remember" / "cand-unreadable.md"
+    path.parent.mkdir(parents=True)
+    path.write_text(
+        "---\n"
+        "title: Unreadable sidecar\n"
+        "proposal_id: proposal-unreadable\n"
+        "source: synthetic\n"
+        f"content_hash: {digest}\n"
+        "---\n\n"
+        f"{body}\n",
+        encoding="utf-8",
+    )
+    applied = RUNNER.invoke(
+        app,
+        ["candidate-apply", str(path), "--root", str(repository.root), "--apply"],
+    )
+    applied_text = applied.stdout + applied.stderr
+    assert applied.exit_code == 1
+    assert "Traceback" not in applied_text
+    assert "Usage:" not in applied_text
+    assert json.loads(applied.stdout) == {
+        "error": "tombstone_unreadable",
+        "status": "tombstone_unreadable",
+    }
+    assert body not in applied_text
+    assert repository.list() == []
+
+
+def test_refusal_json_names_tombstone(tmp_path: Path) -> None:
+    """The public refusal is a structured code whose text contains ``tombstone``."""
+
+    repository = _vault(tmp_path)
+    document = repository.add("Synthetic timeout", BODY, memory_id="gone6", privacy="public")
+    repository.delete(document.id)
+    result = RUNNER.invoke(
+        app,
+        ["add", "--apply", "--root", str(repository.root), "--title", "Again", "--body", BODY],
+    )
+    assert result.exit_code == 1
+    payload = json.loads(result.stdout)
+    assert payload["status"] == "tombstoned"
+    assert payload["error"] == "tombstoned"
+    assert "tombstone" in result.stdout
+    assert "Traceback" not in result.stdout + result.stderr
+    assert BODY not in result.stdout
 
 
 def test_catalog_table_does_not_bump_schema() -> None:

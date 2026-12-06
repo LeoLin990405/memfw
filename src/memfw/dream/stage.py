@@ -72,6 +72,10 @@ def render_concept(
         "authority": False,
         "candidates": [candidate.as_dict() for candidate in candidates],
     }
+    # The file's observation point is the frontmatter top level. A nested
+    # ``candidates[].tombstoned`` is not what readers of the staged file check.
+    if any(candidate.tombstoned is True for candidate in candidates):
+        front["tombstoned"] = True
     lines = [f"# Dream candidates for {oid}", ""]
     for candidate in candidates:
         targets = ", ".join(candidate.memory_ids) or "-"

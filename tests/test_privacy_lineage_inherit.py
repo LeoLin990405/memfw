@@ -7,13 +7,16 @@ import json
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
+import yaml
+
 from memfw.core.models import MemoryDocument
 from memfw.core.repository import Repository
 from memfw.dream.distill import distill
 from memfw.dream.skills.distill import Procedure, VerifiedStep
 from memfw.dream.skills.draft import Draft, render_skill
+from memfw.experience.candidate import render_candidate
 from memfw.experience.cli import _lineage_privacy
-from memfw.experience.model import ExperienceDraftInput, build_draft
+from memfw.experience.model import DraftDocument, ExperienceDraftInput, build_draft
 from memfw.handoff.lineage import annotate_pack
 from memfw.handoff.pack import trim_bytes
 from memfw.handoff.schema import TURN_BYTES
@@ -175,6 +178,69 @@ def test_experience_inherits_the_strictest_evidence_memory(tmp_path: Path) -> No
     assert "privacy" not in bare.payload
     _switch(repository, False)
     assert _lineage_privacy(repository.root, ["priv1"]) is None
+
+
+def _front(draft: DraftDocument) -> dict[str, object]:
+    text = render_candidate(draft, created_at="2026-06-01T00:00:00+00:00")
+    loaded = yaml.safe_load(text.split("---", 2)[1])
+    assert isinstance(loaded, dict)
+    return loaded
+
+
+def test_experience_apply_puts_privacy_on_the_candidate_frontmatter(tmp_path: Path) -> None:
+    """``--apply`` observes privacy at the candidate frontmatter top level.
+
+    The dry-run payload stays the ``document`` object: privacy sits beside
+    ``title`` and ``tags``. The switch off adds no key.
+    """
+
+    repository = _vault(tmp_path)
+    repository.add(
+        "Private source",
+        "private body for the experience source",
+        memory_id="priv1",
+        privacy="local-private",
+    )
+    repository.add(
+        "Public source",
+        "public body for the experience source",
+        memory_id="pub1",
+        privacy="public",
+    )
+    base = {
+        "task": "synthetic task",
+        "conditions": ["a synthetic vault"],
+        "actions": ["record the outcome"],
+        "review": _review(),
+    }
+    private = build_draft(
+        ExperienceDraftInput.model_validate({**base, "evidence": ["mem:priv1"]}),
+        privacy=_lineage_privacy(repository.root, ["mem:priv1"]),
+    )
+    private_front = _front(private)
+    assert private_front["privacy"] == "local-private"
+    assert private.payload["privacy"] == "local-private"
+    assert "title" in private.payload and "tags" in private.payload
+
+    public = build_draft(
+        ExperienceDraftInput.model_validate({**base, "evidence": ["mem:pub1"]}),
+        privacy=_lineage_privacy(repository.root, ["mem:pub1"]),
+    )
+    assert _front(public)["privacy"] == "public"
+
+    untraced = build_draft(
+        ExperienceDraftInput.model_validate({**base, "evidence": ["not a memory"]}),
+        privacy=_lineage_privacy(repository.root, ["plain sentence"]),
+    )
+    assert _front(untraced)["privacy"] == "local-private"
+
+    _switch(repository, False)
+    closed = build_draft(
+        ExperienceDraftInput.model_validate({**base, "evidence": ["mem:priv1"]}),
+        privacy=_lineage_privacy(repository.root, ["mem:priv1"]),
+    )
+    assert "privacy" not in _front(closed)
+    assert "privacy" not in closed.payload
 
 
 def test_handoff_remote_clearance_drops_private_bodies(tmp_path: Path, monkeypatch) -> None:
