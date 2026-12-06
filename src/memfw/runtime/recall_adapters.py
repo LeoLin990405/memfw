@@ -188,7 +188,9 @@ def import_factory(spec: str) -> Callable[..., Any]:
     module_name, _, attribute = spec.partition(":")
     try:
         factory = getattr(importlib.import_module(module_name), attribute)
-    except (ImportError, AttributeError):
+    except (KeyboardInterrupt, SystemExit):
+        raise
+    except Exception:  # noqa: BLE001 - import text and tracebacks stay off public exits
         raise RecallAdapterError("not_importable") from None
     if not callable(factory):
         raise RecallAdapterError("not_importable")

@@ -828,8 +828,12 @@ runtime:
   configuration before index or service work. These behaviors apply to the
   adapter wheels built from this release tree.
 - **Fail closed.** A malformed section or entry, a module that cannot be imported, a factory
-  that raises, a result that is not a provider or a taken name raise `RecallAdapterError`
-  (a `ValueError`) with one fixed code: `bad_config`, `bad_entry`, `bad_factory`,
+  that raises, a result that is not a provider or a taken name raise `RecallAdapterError`.
+  Importing the module or reading the factory attribute turns ordinary exceptions, including
+  `RuntimeError`, `SyntaxError`, `ImportError` and `OSError`, into `not_importable`.
+  `KeyboardInterrupt` and `SystemExit` still propagate. Public entries show `config_error`
+  and omit the module text and the traceback. `RecallAdapterError` is a `ValueError`
+  with one fixed code: `bad_config`, `bad_entry`, `bad_factory`,
   `bad_options`, `reserved_option`, `bad_weight`, `bad_timeout`, `not_importable`,
   `factory_error`, `not_a_provider`, `duplicate_name`. An unreadable `vault.yaml` or one
   above 1,048,576 bytes reports `config_error`. An out-of-range adapter timeout reports
