@@ -34,7 +34,10 @@ leaves the new file stale and the next call rebuilds again; it is taken again
 *after* the file is in place, and a changed log deletes the new file (a purge
 that ran meanwhile may already have dropped the index, and the new file could
 hold its text). Temporary databases may be prepared in parallel; publication
-and cleanup of a superseded build share one inter-process lock. It is never
+and cleanup of a superseded build share one inter-process lock. A generation
+change after rename, with the event fingerprint unchanged, moves that file
+back to a request-private path under the same lock; the shared index is not
+published. It is never
 built on a vault without proxies.
 
 :func:`drop_proxy_index` deletes the file (``attach purge`` must call it, so
@@ -417,6 +420,16 @@ class ProxyIndex:
                 if events_ok and generation_ok:
                     os.replace(temporary, self.path)
                     if events_current() and generation_current():
+                        return count
+                    if events_current() and vault_yaml is not None and count > 0:
+                        # The YAML generation moved after rename. The events did
+                        # not, so answer this request from a private file and
+                        # do not leave that generation on the shared path.
+                        private = self.path.with_name(
+                            f".{self.path.name}.{secrets.token_hex(8)}.private"
+                        )
+                        os.replace(self.path, private)
+                        self.ephemeral = private
                         return count
                     # Purge appends its event before dropping the index. A purge
                     # between the first check and rename must not leave its text behind.

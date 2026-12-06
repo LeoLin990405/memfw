@@ -148,7 +148,10 @@ def test_stale_rebuild_does_not_leave_an_attachment_projection(
         # from the temporary index and does not publish that generation.
         assert len(body["results"]) == 3
     else:
-        assert body["results"] == []
+        # The comment lands after rename and before the second generation
+        # check. Events did not change, so this request still answers from
+        # the private file and the shared index stays unpublished.
+        assert len(body["results"]) == 3
     result = _request(gateway, "tools/call", name="attachment_search",
                       arguments={"query": "backup schedule"})
     assert path.is_file()
@@ -205,7 +208,9 @@ def test_superseded_builder_cannot_remove_the_new_generation(
             assert second_at_publication.wait(10)
         finally:
             release_first.set()
-        assert old.result(timeout=10) == 0
+        # A answers its own request from the private file. It must not be the
+        # generation left on the shared index; B publishes that.
+        assert old.result(timeout=10) > 0
         assert new.result(timeout=10) > 0
 
     meta = index.meta()
