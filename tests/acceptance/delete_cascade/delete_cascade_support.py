@@ -299,6 +299,32 @@ class Sandbox:
         self.build_catalog()
         self.build_bm25s()
 
+    def corroboration_path(self) -> Path:
+        """The corroboration projection file, created by its public rebuild.
+
+        The rebuild is the only public way to get the file (and its real
+        schema) into place; it reports zero mentions for a synthetic vault, so
+        the tests seed rows into the file it created.
+        """
+
+        run = self.memfw("corroboration", "rebuild", "-r", str(self.vault))
+        assert run.rc == 0, f"corroboration rebuild 失败：{run}"
+        return Path(run.json()["path"])
+
+    def usage_path(self, corroboration: Path) -> Path:
+        """Where the usage projection of this vault lives.
+
+        Both cache-root projections are keyed by the same vault key and sit
+        side by side under the cache root, so the usage path is derived from
+        the corroboration path the public rebuild printed rather than from an
+        unresolved HOME.  There is no public command that builds usage, so a
+        test that wants the cascade to have something to clean has to create
+        the file itself.
+        """
+
+        key = corroboration.name.split(".")[0]
+        return corroboration.parent.parent / "usage" / (key + ".sqlite3")
+
     def bm25s_root(self) -> Path:
         return self.home / ".local" / "share" / "memfw" / "adapters" / "bm25s"
 
@@ -478,6 +504,42 @@ def snapshot(root: Path) -> dict[str, tuple[int, int]]:
         stat = path.stat()
         found[str(path.relative_to(root))] = (stat.st_size, stat.st_mtime_ns)
     return found
+
+
+def create_usage_db(path: Path) -> None:
+    """Create the usage projection with the table the residue check reads."""
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    connection = sqlite3.connect(path)
+    try:
+        connection.execute(
+            "CREATE TABLE used (memory_id TEXT NOT NULL, app TEXT NOT NULL, "
+            "session_id TEXT NOT NULL, used_at TEXT, "
+            "PRIMARY KEY (memory_id, app, session_id))"
+        )
+        connection.commit()
+    finally:
+        connection.close()
+
+
+def seed_rows(
+    db: Path,
+    table: str,
+    columns: tuple[str, ...],
+    rows: list[tuple[Any, ...]],
+) -> None:
+    """Insert synthetic rows into a derived projection."""
+
+    connection = sqlite3.connect(db)
+    try:
+        placeholders = ", ".join("?" for _ in columns)
+        connection.executemany(
+            "INSERT INTO " + table + " (" + ", ".join(columns) + ") VALUES (" + placeholders + ")",
+            rows,
+        )
+        connection.commit()
+    finally:
+        connection.close()
 
 
 def split_frontmatter(data: bytes) -> tuple[bytes, bytes]:

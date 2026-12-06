@@ -49,8 +49,10 @@ suite would report green while measuring nothing.
 |---|---|---|---|
 | 删除级联清理派生存储 | 默认路径的三个派生投影删后无残留 | `test_default_path_cascade.py::test_the_three_default_projections_have_no_residue_after_delete` | new |
 | 删除级联清理派生存储 | 默认路径的三个派生投影删后无残留 | `test_default_path_cascade.py::test_the_bm25s_build_that_listed_the_target_is_removed_whole` | new |
+| 删除级联清理派生存储 | 默认路径的三个派生投影删后无残留 | `test_corroboration_usage.py::test_the_two_cache_root_projections_have_no_residue_after_delete` | new |
 | 删除级联清理派生存储 | 非默认路径经登记后同样清理 | `test_registered_paths.py::test_registered_non_default_paths_are_cleaned_after_delete` | new |
 | 删除级联清理派生存储 | 删除前的检出正对照 | `test_default_path_cascade.py::test_residue_detects_every_store_before_any_delete` | guard |
+| 删除级联清理派生存储 | 删除前的检出正对照 | `test_corroboration_usage.py::test_the_two_cache_root_projections_are_detected_before_any_delete` | guard |
 | 删除级联清理派生存储 | 语义向量随条目一起删除 | `test_vectors.py::test_the_vector_of_the_deleted_item_is_removed_with_it` | new |
 | 删除级联清理派生存储 | 语义向量随条目一起删除 | `test_vectors.py::test_the_whole_related_file_goes_when_sqlite_vec_cannot_be_loaded` | new |
 | 删除级联清理派生存储 | 引用被删记忆的候选被标出 | `test_candidates_marking.py::test_a_candidate_referencing_the_deleted_memory_is_marked` | new |
@@ -120,6 +122,14 @@ proves the masking is complete.
 - `memfw memory-related-build --related-db` defaults to a path relative to the
   working directory, not to `--root`.  The suite always passes an explicit
   path under the vault.
+- The requirement sentence of 删除级联清理派生存储 names six stores that
+  `forget residue` must report clean, while the scenario under it names three.
+  `test_corroboration_usage.py` pins the other two row-level projections
+  (corroboration, usage) at their default cache-root paths, and pins their
+  detection as the positive control.  corroboration is created by its public
+  `memfw corroboration rebuild`, which reports zero mentions for a synthetic
+  vault, so the cases seed rows into the file it created; usage has no public
+  builder, so the file is created with the table the residue check counts.
 - The failure-isolation case corrupts the catalog database with bytes that are
   not a SQLite database.  Truncating it to zero bytes still parses as an empty
   database, replacing it with a directory makes both the cascade and residue
