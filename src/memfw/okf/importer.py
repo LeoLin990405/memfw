@@ -34,6 +34,8 @@ from pathlib import Path
 from typing import Any
 
 import yaml
+from yaml.events import AliasEvent
+from yaml.nodes import Node
 
 from memfw.core.errors import MemfwError
 from memfw.core.repository import Repository
@@ -92,7 +94,9 @@ KNOWN_FIELDS = frozenset(
 )
 _TITLE_MAX = 200
 #: v0.8.0 kept these when the key was present, even if the value was empty.
-_LEGACY_EMPTY_PROVENANCE = frozenset({"resource", "sources"})
+_LEGACY_EMPTY_PROVENANCE = frozenset({
+    "description", "resource", "status", "sources", "generated",
+})
 _DIR_FLAGS = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
 _FILE_FLAGS = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
 
@@ -309,14 +313,29 @@ def check_bundle_paths(bundle: Path | str) -> list[str]:
     return _snapshot(bundle).errors
 
 
-def _parse_concept(rel: str, data: bytes) -> tuple[dict[str, Any], str]:
+class _LegacyNoAliasLoader(yaml.SafeLoader):
+    """Unversioned bundles keep the v0.8.0 scalar rendering, including timestamps."""
+
+    def compose_node(self, parent: Node | None, index: Any) -> Node | None:
+        if self.check_event(AliasEvent):
+            raise yaml.YAMLError("YAML aliases are not accepted in OKF frontmatter")
+        event = self.peek_event()  # type: ignore[no-untyped-call]
+        if getattr(event, "anchor", None) is not None:
+            raise yaml.YAMLError("YAML anchors are not accepted in OKF frontmatter")
+        return super().compose_node(parent, index)
+
+
+def _parse_concept(
+    rel: str, data: bytes, *, legacy: bool = False,
+) -> tuple[dict[str, Any], str]:
     """Frontmatter and body of one concept, re-checked on the bytes read."""
     text = data.decode("utf-8")
     match = FRONTMATTER_RE.match(text)
     if match is None:
         raise OkfImportError(f"{rel}: missing YAML frontmatter")
+    loader = _LegacyNoAliasLoader if legacy else _NoAliasLoader
     try:
-        front = yaml.load(match.group(1), Loader=_NoAliasLoader) or {}  # noqa: S506
+        front = yaml.load(match.group(1), Loader=loader) or {}  # noqa: S506
     except (yaml.YAMLError, ValueError) as exc:
         raise OkfImportError(f"{rel}: invalid YAML: {exc}") from exc
     except RecursionError as exc:
@@ -672,7 +691,7 @@ def import_okf(
     parse_errors: list[str] = []
     for rel in snapshot.concepts(include_dot_prefix=legacy):
         try:
-            parsed[rel] = _parse_concept(rel, snapshot.files[rel])
+            parsed[rel] = _parse_concept(rel, snapshot.files[rel], legacy=legacy)
         except OkfImportError as exc:
             parse_errors.append(str(exc))
     if parse_errors:
