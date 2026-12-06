@@ -85,11 +85,11 @@ class FlatBM25Index:
     def _build(self) -> None:
         """Index every document with bm25s. No local scoring is written here."""
 
-        if not self.docs:
-            return
         try:
             import bm25s
         except ImportError:
+            raise ValueError("bm25s_unavailable") from None
+        if not self.docs:
             return
         tokens = bm25s.tokenize(
             [doc["text"] for doc in self.docs],
@@ -404,6 +404,8 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     try:
+        if args.backend == "flat" and args.out.exists() and any(args.out.iterdir()):
+            raise ValueError("output_not_empty")
         arms, backend = _build_run(args)
         bank = load_bank(args.bank)
         version = str(bank.manifest["bank_version"])

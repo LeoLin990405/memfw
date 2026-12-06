@@ -27,6 +27,7 @@ from pathlib import Path
 from typing import Any
 
 from eval.banks.split import split_of
+from eval.risk_matrix.derive._inputs import fact_seed_ids, validate_chain_file, validate_root
 from eval.scoring.score import hit_at_k
 from eval.tool.arms import validate_arm
 from eval.tool.fuse import fuse_hits
@@ -140,12 +141,18 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Score the derive bank by chain length.")
     parser.add_argument("--backend", choices=("flat", "lexical", "kernel"), required=True)
     parser.add_argument("--arms", type=Path, required=True, help="arms json file")
-    parser.add_argument("--k", type=int, default=10)
+    parser.add_argument("--k", type=int, choices=(10,), default=10, help="fixed metric cutoff")
     parser.add_argument("--bank", type=Path, default=None, help="bank directory")
     parser.add_argument("--chains", type=Path, default=None, help="chains.jsonl")
     args = parser.parse_args(argv)
     bank: Path = args.bank or (DEFAULT_ROOT / BANK_DIRNAME)
-    chains_path: Path = args.chains or (bank.parent / CHAINS_NAME)
+    default_chains = bank.parent / CHAINS_NAME
+    chains_path: Path = args.chains or default_chains
+    problems = validate_root(bank.parent, require_gold=False)
+    if chains_path.resolve() != default_chains.resolve():
+        problems.extend(validate_chain_file(chains_path, fact_seed_ids(bank.parent)))
+    if problems:
+        raise ValueError(";".join(problems))
     arms = _load_arms(args.arms)
     if not arms:
         raise ValueError("no_arms")

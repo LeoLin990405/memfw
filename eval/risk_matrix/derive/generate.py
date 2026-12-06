@@ -34,6 +34,7 @@ from pathlib import Path
 from typing import Any
 
 from eval.banks.schema import validate_question
+from eval.risk_matrix.derive._inputs import validate_root
 
 SEED = 20261205
 SCHEMA = "eval-bank-v1"
@@ -583,7 +584,7 @@ def _write(root: Path, files: dict[str, bytes]) -> None:
 
 
 def _check(root: Path, files: dict[str, bytes]) -> int:
-    problems: list[str] = []
+    problems = validate_root(root, require_gold=False)
     for relative, payload in sorted(files.items()):
         path = root / relative
         if not path.is_file():

@@ -30,6 +30,8 @@ import sqlite3
 from pathlib import Path
 from typing import Any
 
+from eval.risk_matrix.derive._inputs import validate_root
+
 DEFAULT_ROOT = Path(__file__).resolve().parent
 BANK_DIRNAME = "bank-v1"
 FACTS_NAME = "facts.jsonl"
@@ -165,6 +167,8 @@ def derive(connection: sqlite3.Connection) -> dict[str, dict[str, Any]]:
             raise ValueError(f"chain_len_mismatch:{question_id}")
         if len(record["evidence"]) != expected:
             raise ValueError(f"ambiguous_path:{question_id}")
+        if record["answer_count"] != 1:
+            raise ValueError(f"multiple_answers:{question_id}")
     return gold
 
 
@@ -178,20 +182,29 @@ def _read_bank_questions(bank: Path) -> dict[str, list[str]]:
     return questions
 
 
-def _write_gold(path: Path, gold: dict[str, dict[str, Any]]) -> None:
+def _gold_bytes(gold: dict[str, dict[str, Any]]) -> bytes:
     lines = []
     for question_id in sorted(gold):
         record = dict(gold[question_id])
         record.pop("answer_count", None)
         lines.append(json.dumps(record, sort_keys=True, ensure_ascii=False))
-    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return ("\n".join(lines) + "\n").encode("utf-8")
+
+
+def _write_gold(path: Path, gold: dict[str, dict[str, Any]]) -> None:
+    path.write_bytes(_gold_bytes(gold))
 
 
 def _check(root: Path, gold: dict[str, dict[str, Any]]) -> int:
-    """Compare the SQL answer with the bank's gold and check uniqueness."""
+    """Compare SQL gold with both the bank questions and the committed gold."""
     problems: list[str] = []
     bank = root / BANK_DIRNAME
     questions = _read_bank_questions(bank)
+    committed = root / GOLD_NAME
+    if not committed.is_file():
+        problems.append("missing_committed_gold")
+    elif committed.read_bytes() != _gold_bytes(gold):
+        problems.append("committed_gold_mismatch")
     for question_id, gt_memory in sorted(questions.items()):
         record = gold.get(question_id)
         if record is None:
@@ -222,6 +235,14 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--check", action="store_true", help="verify the bank against the SQL gold")
     args = parser.parse_args(argv)
     root: Path = args.root
+    problems = validate_root(
+        root,
+        require_gold=args.check,
+        ignore_gold=not args.check,
+        facts_only=not args.check,
+    )
+    if problems:
+        raise ValueError(";".join(problems))
     connection = sqlite3.connect(":memory:")
     connection.executescript(SCHEMA)
     rows = _load_facts(connection, root / FACTS_NAME)

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -20,6 +21,7 @@ from eval.tool.flat_bm25 import (
     FlatBM25Index,
     ScriptedClock,
     aggregate_metrics,
+    main,
     require_flat_arm,
 )
 from eval.tool.runner import run_questions
@@ -144,6 +146,59 @@ def bank_root(tmp_path: Path) -> Path:
 @pytest.fixture
 def backend(bank_root: Path) -> FlatBM25Index:
     return FlatBM25Index(bank_root)
+
+
+def test_backend_requires_bm25s(
+    bank_root: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setitem(sys.modules, "bm25s", None)
+    with pytest.raises(ValueError) as error:
+        FlatBM25Index(bank_root)
+    assert str(error.value) == "bm25s_unavailable"
+
+
+def test_flat_cli_requires_bm25s_before_creating_output(
+    bank_root: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setitem(sys.modules, "bm25s", None)
+    out = tmp_path / "flat-results"
+    rc = main(
+        [
+            "run",
+            "--bank",
+            str(bank_root),
+            "--out",
+            str(out),
+            "--backend",
+            "flat",
+        ]
+    )
+    captured = capsys.readouterr()
+    assert rc == 2
+    assert captured.out == ""
+    assert captured.err == "bm25s_unavailable\n"
+    assert not out.exists()
+
+
+def test_flat_cli_refuses_stale_nonempty_output(
+    bank_root: Path,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    out = tmp_path / "flat-results"
+    out.mkdir()
+    sentinel = out / "summary.json"
+    sentinel.write_text("previous-run\n", encoding="utf-8")
+    rc = main(["run", "--bank", str(bank_root), "--out", str(out), "--backend", "flat"])
+    captured = capsys.readouterr()
+    assert rc == 2
+    assert captured.out == ""
+    assert captured.err == "output_not_empty\n"
+    assert sentinel.read_text(encoding="utf-8") == "previous-run\n"
 
 
 def _metrics(root: Path, backend: FlatBM25Index) -> dict[str, Any]:
