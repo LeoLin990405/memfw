@@ -20,6 +20,7 @@ from memfw.attachments.proxies import (
     release_live_private_index,
     retry_abandoned_private_indexes,
 )
+from memfw.core.repository import Repository
 from memfw.index.proxies import ProxyIndex, proxy_index_path, proxy_index_residue
 from tests.test_attachment_search import _corpus, _enable
 
@@ -106,6 +107,39 @@ def test_failed_unlink_is_retried_and_a_live_file_is_kept(
     assert kept.is_file()
     release_live_private_index(kept)
     retry_abandoned_private_indexes(shared)
+    assert not kept.exists()
+
+
+def test_recover_retries_a_private_index_after_proxy_files_are_gone(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Recover still owes a finished private index once the proxy files are gone.
+
+    The shared index may already have been rebuilt for other attachments, so
+    recover must not delete that file.
+    """
+
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    repo = Repository(tmp_path / "vault")
+    repo.init()
+    shared = proxy_index_file(repo.root, home=home)
+    shared.parent.mkdir(parents=True)
+    shared.write_text("rebuilt shared index", encoding="utf-8")
+    private = _private(shared)
+    private.write_text("leftover segment", encoding="utf-8")
+    repo._reconcile_attachment_records(list(repo.events()))
+    assert not private.exists()
+    assert shared.read_text(encoding="utf-8") == "rebuilt shared index"
+
+    kept = _private(shared)
+    kept.write_text("still serving", encoding="utf-8")
+    register_live_private_index(kept)
+    repo._reconcile_attachment_records(list(repo.events()))
+    assert kept.is_file()
+    release_live_private_index(kept)
+    repo._reconcile_attachment_records(list(repo.events()))
     assert not kept.exists()
 
 

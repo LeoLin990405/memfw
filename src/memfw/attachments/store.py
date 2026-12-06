@@ -844,6 +844,13 @@ class AttachmentStoreMixin:
 
         directory = _attachments_dir(self)
         removed: list[str] = []
+        # A purge drops proxy files after the index. If that index delete
+        # failed, the files may already be gone and the loop below will not
+        # run again. Finished private indexes are still owed; a rebuilt shared
+        # index and a live private file stay.
+        from .proxies import proxy_index_file, retry_abandoned_private_indexes
+
+        retry_abandoned_private_indexes(proxy_index_file(self.root))
         if not directory.is_dir():
             return removed
         states = attachment_states(events)

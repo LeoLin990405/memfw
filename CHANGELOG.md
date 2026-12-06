@@ -80,7 +80,9 @@ projections out of the vault; see the 0.4.0
   serving is not deleted by search, purge, or recover. The owner holds an
   exclusive `.live` mark beside the file and refreshes it while the build
   runs. A dead owner, or a mark older than two minutes, leaves the file for
-  the next search.
+  the next search. `memfw recover` retries a finished private index after the
+  proxy files are already gone. A rebuilt shared index stays, and so does a
+  private index that is still in use.
 
 ### Upgrade notes
 
