@@ -734,6 +734,8 @@ def import_okf(
         memfw_block: dict[str, Any] = raw_memfw if isinstance(raw_memfw, dict) else {}
         doc_id = (
             _text(front.get("x-memfw-id"))
+            or _text(front.get("oid"))
+            or _text(front.get("id"))
             or _text(memfw_block.get("id"))
             or rel.removesuffix(".md")
         )
