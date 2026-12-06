@@ -412,3 +412,114 @@ is not met. The ratio is not chosen inside this repository from a score.
 the fleet hit rate on the questions in this run. Historical counts from
 another bank are not an input. `items.jsonl` stays gitignored. Do not copy
 private question text into this document or into a commit.
+
+## Zero-flip gate (`zero_flip`)
+
+`no_regression` asks whether a metric got significantly worse: it fails only
+when a metric lost more questions than it won and the Holm-corrected exact
+McNemar p is below 0.05. With few questions, four losses and no wins still
+pass. `zero_flip` is the stricter negative control: every question the
+baseline got right must stay right. It is opt-in. The `eval.tool.tune`
+command line and the default `accept()` output do not change.
+
+Compare two `items.jsonl` files (or the result directories that hold them)
+from `python -m eval.tool run`:
+
+```sh
+python -m eval.tool.tuning zero-flip \
+  --baseline eval-results/before \
+  --candidate eval-results/after
+```
+
+Rows pair by question id. For `hit_at_10` and `remember_correct`, a question
+flips when the baseline value is 1 and the candidate value is 0 or missing.
+Questions the baseline got wrong or did not judge do not count. The output
+lists every flipped id under `flips` and per metric under `by_metric`. Exit
+code 0 means no flip, 1 means at least one flip, 2 means the inputs do not
+pair (different ids, a repeated id, no question at all, a value other than 0,
+1 or null, or a file with several arms and no `--baseline-arm` /
+`--candidate-arm`).
+
+Both runs must use the same bank, k and split: the command compares the
+`manifest.json` and `summary.json` that `eval.tool run` writes next to each
+`items.jsonl` and refuses a mismatch (`bank_mismatch`). A bare items file
+without them is refused (`bank_unverified`) unless you pass
+`--allow-unverified-bank`.
+
+A run that carries `manifest.json` and `summary.json` must also be complete:
+for every arm named in `summary.json`, `items.jsonl` must hold exactly
+`summary.n` rows with `summary.n` distinct question ids, every arm the same
+ids, and no arm the summary does not name. A file cut short, or with some
+rows of one arm missing, exits 2 with `items_incomplete` (a truncated pair
+would otherwise pass on the few questions left). This check also applies to
+the verified side when the other side is a bare file and
+`--allow-unverified-bank` is given. A `summary.json` without these counts is
+`run_meta_invalid`.
+
+In Python, `accept(..., zero_flip=True)` adds `verdict["zero_flip"]` and a
+`zero_flip` block to a held-out acceptance; `zero_flip(baseline_rows,
+candidate_rows)` is the bare check.
+
+## Risk matrix report (`eval.risk_matrix`)
+
+`tests/acceptance/risk_matrix/` holds deterministic, synthetic-only
+acceptance tests in five channels: R1 cross-scope isolation, R2 external
+content, R3 delete and resurrection, R3b derived-item privacy, R4 conflict
+exposure. Every test carries exactly one `risk_channel("<channel>")` marker;
+the same marker twice, even with the same value, is a contract problem
+(`channel_marker_repeated`).
+A test for a known gap is marked with exactly one unconditional
+`xfail(strict=True, raises=GapAssertionError, reason="known gap G<n>; closed by <change>")`,
+where `GapAssertionError` is the suite's `AssertionError` subclass. With
+`raises=`, pytest reports any other exception in such a test (a fixture fault,
+a runtime error, a plain precondition assertion) as failed, and the report
+lists it as a new failure. `raises=` is required: a known-gap xfail without it
+is the contract problem `xfail_missing_raises`, and one whose `raises=` is
+not `GapAssertionError` (a plain `AssertionError`, a tuple) is
+`xfail_wrong_raises`. Both are new failures whatever the test did, so an
+ordinary failed `assert` can never be counted as the known gap.
+
+```sh
+python -m eval.risk_matrix --json eval-results/risk-matrix.json
+```
+
+The command runs the suite in a child pytest (no xdist, proxy variables
+removed) and prints a JSON report per channel: cases, passed, failed, known
+gaps, skipped, and the list of new failures. A new failure is any failure that
+is not a known gap, including a known gap that now passes (strict XPASS: remove
+its `xfail`), a known gap that failed with anything other than
+`GapAssertionError` or outside the test body (a setup or teardown error), a known gap that was
+skipped, a module skipped at import, and a test whose markers break the
+contract above. An enabled channel with no tests, or with every test skipped,
+also turns the report red. A known gap counts only when the test body raises
+`GapAssertionError`. The report holds pytest node ids and counts, not test
+output. The parameter part of a node id is never copied: the n-th
+parametrized case of a test (in collection order, counted before disabled
+channels are dropped) appears as `test_name[p<n>]`, starting at `p0`, whatever
+its pytest id was.
+
+The report has two separate arrays. `new_failures` lists tests (and
+collection errors or module-level skips) with a `kind`; `contract_errors`
+lists contract problems, some tied to a test (`no_channel`,
+`xfail_missing_raises`, ...) and some to a channel or the run
+(`empty_channel`, `all_skipped`, `pytest_exit_mismatch`). A test that breaks
+the marker contract appears in both. An empty enabled channel appears only in
+`contract_errors`. Decide on `ok` or the exit code, not on either array alone:
+`ok` is true exactly when both arrays are empty.
+
+Exit codes: 0 clean, 1 new failures or contract problems, 2 usage error,
+3 the child pytest did not finish.
+
+Only the JSON report on stdout (and the `--json` file) is scrubbed. Without
+`--quiet` the child pytest's own output is copied to stderr as it is, with
+full node ids and assertion messages; pass `--quiet` where stderr is
+collected or published.
+
+To switch a channel off, give the channel and a reason; the reason is
+required and is written into the report:
+
+```sh
+python -m eval.risk_matrix --disable R2 --reason "fixture drift, see ticket"
+```
+
+The other channels run and count exactly as they would otherwise.
