@@ -592,3 +592,66 @@ def test_archived_question_gives_no_label(tmp_path: Path) -> None:
     path.write_text(text.replace("\ntier: hot\n", "\ntier: cold\n", 1), encoding="utf-8")
     _indexed(repository)
     assert _labels(_recall(repository.root))["m-a"] == []
+
+
+def test_relevant_only_parses_only_matching_questions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repository = _vault(tmp_path)
+    for index in range(40):
+        repository.add(
+            f"Unrelated question {index}", "unrelated", memory_id=f"q-other-{index}",
+            about=[f"concept:other-{index}"], privacy="public", memory_type=OPEN_QUESTION_TYPE,
+            open_question={"question": f"other {index}", "conflicts": []},
+        )
+    _indexed(repository)
+    parsed: list[str] = []
+    real_get = Repository.get
+
+    def counting_get(self: Repository, memory_id: str) -> Any:
+        parsed.append(memory_id)
+        return real_get(self, memory_id)
+
+    monkeypatch.setattr(Repository, "get", counting_get)
+    labels = open_question_labels_for(
+        repository, ["m-a", "m-b"], FilterPolicy(tenant=""), now=datetime.now(UTC),
+        relevant_only=True,
+    )
+    assert labels == {"m-a": (OPEN, CONFLICTED), "m-b": (OPEN, CONFLICTED)}
+    assert not [memory_id for memory_id in parsed if memory_id.startswith("q-other-")]
+
+
+def test_non_ascii_concepts_fall_back_to_parsing(tmp_path: Path) -> None:
+    concept = "concept:端口"
+    repository = Repository(tmp_path / "vault")
+    repository.init()
+    repository.add("A", "zorbix a", memory_id="m-a", about=[concept], privacy="public")
+    repository.add(
+        "Q", "zorbix q", memory_id=QUESTION, about=[concept], privacy="public",
+        memory_type=OPEN_QUESTION_TYPE, open_question={"question": "which", "conflicts": []},
+    )
+    _indexed(repository)
+    assert _labels(_recall(repository.root))["m-a"] == [OPEN]
+
+
+def test_relevant_only_with_keep_matches_full(tmp_path: Path) -> None:
+    repository = _indexed(_vault(tmp_path, question_privacy="local-private"))
+    repository.add(
+        "Public question", "zorbix public question", memory_id="q-public", about=[PORT],
+        privacy="public", memory_type=OPEN_QUESTION_TYPE,
+        open_question={"question": "public", "conflicts": ["m-run"]},
+    )
+    _indexed(repository)
+
+    def keep(document: Any) -> bool:
+        return str(document.privacy) == "public"
+
+    now = datetime.now(UTC)
+    hits = ["m-a", "m-b", "m-run", "m-other"]
+    full = open_question_labels_for(repository, hits, FilterPolicy(tenant=""), now=now, keep=keep)
+    narrowed = open_question_labels_for(
+        repository, hits, FilterPolicy(tenant=""), now=now, keep=keep, relevant_only=True,
+    )
+    assert narrowed == full
+    assert full["m-run"] == ("open_question:q-public", CONFLICTED)
+    assert all(QUESTION not in " ".join(labels) for labels in full.values())

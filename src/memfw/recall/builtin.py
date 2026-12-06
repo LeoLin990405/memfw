@@ -658,17 +658,23 @@ def _indexed_question_ids(repository: Repository, tenant: str) -> list[str] | No
     return [str(row[0]) for row in rows]
 
 
+def _check_deadline(deadline: float | None) -> None:
+    if deadline is not None and time.monotonic() >= deadline:
+        raise TimeoutError
+
+
 #: Bytes every open-question file contains (its ``type``): the fallback scan,
 #: used only when the index cannot be read, parses only files that have them.
 _OPEN_QUESTION_MARKER = OPEN_QUESTION_TYPE.encode("ascii")
 
 
-def _scanned_question_ids(repository: Repository) -> list[str]:
+def _scanned_question_ids(repository: Repository, deadline: float | None = None) -> list[str]:
     memories = repository.root / "memories"
     if memories.is_symlink() or not memories.is_dir():
         return []
     found: list[str] = []
     for path in sorted(memories.glob("*.md")):
+        _check_deadline(deadline)
         if path.is_symlink():
             continue
         try:
@@ -700,11 +706,6 @@ def _is_open(
     return evaluate(document_meta(document, lifecycle), policy, now=now).kept
 
 
-def _check_deadline(deadline: float | None) -> None:
-    if deadline is not None and time.monotonic() >= deadline:
-        raise TimeoutError
-
-
 def open_questions(
     repository: Repository,
     policy: FilterPolicy,
@@ -713,6 +714,7 @@ def open_questions(
     lifecycle: Lifecycle | None = None,
     deadline: float | None = None,
     select: Callable[[MemoryDocument], bool] | None = None,
+    prefilter: Callable[[bytes], bool] | None = None,
 ) -> list[MemoryDocument]:
     """The unresolved open questions ``policy`` lets this caller see, by id.
 
@@ -731,11 +733,13 @@ def open_questions(
     ``deadline`` (a ``time.monotonic()`` instant) raises ``TimeoutError``
     before each file once passed, so a worker stops instead of finishing the
     scan. ``select`` drops a parsed question before the policy runs.
+    ``prefilter`` sees the raw file bytes first and skips the parse when it
+    returns false; it must only reject files ``select`` would reject.
     """
 
     ids = _indexed_question_ids(repository, policy.tenant)
     if ids is None:
-        ids = _scanned_question_ids(repository)
+        ids = _scanned_question_ids(repository, deadline)
     found: list[MemoryDocument] = []
     for memory_id in ids:
         _check_deadline(deadline)
@@ -744,6 +748,12 @@ def open_questions(
         path = repository.root / "memories" / f"{memory_id}.md"
         if path.is_symlink():
             continue
+        if prefilter is not None:
+            try:
+                if not prefilter(path.read_bytes()):
+                    continue
+            except OSError:
+                continue
         try:
             document = repository.get(memory_id)
         except (MemfwError, OSError, UnicodeDecodeError, ValueError):
@@ -767,6 +777,7 @@ def open_question_index(
     lifecycle: Lifecycle | None = None,
     deadline: float | None = None,
     select: Callable[[MemoryDocument], bool] | None = None,
+    prefilter: Callable[[bytes], bool] | None = None,
 ) -> OpenQuestionIndex:
     """The open questions ``policy`` lets this caller see, keyed for labelling.
 
@@ -778,6 +789,7 @@ def open_question_index(
 
     questions = open_questions(
         repository, policy, now=now, lifecycle=lifecycle, deadline=deadline, select=select,
+        prefilter=prefilter,
     )
     kept: list[tuple[str, list[str], list[str]]] = []
     for document in questions:
@@ -837,6 +849,7 @@ def open_question_labels_for(
         return hits
 
     select: Callable[[MemoryDocument], bool] | None = None
+    prefilter: Callable[[bytes], bool] | None = None
     hits: dict[str, MemoryDocument] | None = None
     if relevant_only:
         hits = read_hits()
@@ -851,9 +864,19 @@ def open_question_labels_for(
                 block is not None and bool(hit_ids.intersection(block.conflicts))
             )
 
+        needles = concepts | hit_ids
+        # A relevant question's file holds one of these strings verbatim, unless
+        # YAML escaped or folded it; only plain ASCII without whitespace is
+        # matched on bytes, anything else falls back to parsing every question.
+        if all(needle.isascii() and not any(ch.isspace() for ch in needle) for needle in needles):
+            encoded = tuple(needle.encode("ascii") for needle in needles)
+
+            def prefilter(raw: bytes) -> bool:
+                return any(needle in raw for needle in encoded)
+
     index = open_question_index(
         repository, policy, now=now, keep=keep, lifecycle=lifecycle,
-        deadline=deadline, select=select,
+        deadline=deadline, select=select, prefilter=prefilter,
     )
     if not index:
         return {}
