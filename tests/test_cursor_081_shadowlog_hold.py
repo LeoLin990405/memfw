@@ -649,13 +649,20 @@ def test_shadow_factory_that_hangs_is_abandoned_at_background_deadline(
         assert release.wait(4)
         return []
 
+    from memfw.runtime import recall_shadow
+
     monkeypatch.setattr(Runtime, "recall_adapters", blocked_factory)
+    monkeypatch.setattr(recall_shadow, "_warned_reasons", set())
     runtime = build_runtime(repo.root, record_access=False)
     try:
         payload = runtime.search(QUERY, limit=2, mode="two_stage")
         assert entered.wait(1)
         assert [row["id"] for row in payload["results"]] == ["m-primary"]
-        assert _read_shadow_row(log)["reason"] == "timeout"
+        deadline = time.monotonic() + 2
+        while time.monotonic() < deadline and "timeout" not in recall_shadow._warned_reasons:
+            time.sleep(0.02)
+        assert "timeout" in recall_shadow._warned_reasons
+        assert not log.exists() or log.read_text(encoding="utf-8").strip() == ""
     finally:
         release.set()
 
