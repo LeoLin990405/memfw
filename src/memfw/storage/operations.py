@@ -1115,6 +1115,16 @@ class MemoryOperationsMixin:
             self.index_path.unlink()
         for suffix in ("-wal", "-shm"):
             Path(f"{self.index_path}{suffix}").unlink(missing_ok=True)
+        # The DELETE is committed: carry it into the other derived stores
+        # (fix-delete-derived-cascade). Each step fails on its own and only
+        # reports; nothing here can undo or block the delete.
+        from .cascade import cascade_delete, note_failure
+
+        try:
+            cascade_delete(self.root, memory_id)
+        except Exception:
+            _LOG.debug("delete cascade for %s failed", memory_id)
+            note_failure("cascade")
         self.validate_knowledge_cards()
 
     def _erase_target_proposals(

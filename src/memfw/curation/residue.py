@@ -42,8 +42,20 @@ which memfw no longer reads, is checked too when it exists, as
 projection (``~/.local/share/memfw/usage/<key>.sqlite3`` ``used``) and,
 when a path is given, the entity projection (``entities``). A store whose file
 is missing has nothing to carry and is clean; a file that cannot be read
-fails closed (residue, ``error: "unreadable"``). OKF exports on disk are out
-of scope.
+fails closed (residue, ``error: "unreadable"``).
+
+With the delete-cascade switch on (``delete: {cascade_derived: ...}``, default
+on; :mod:`memfw.storage.cascade`) the check also covers the default and
+registered related and catalog files (each check carries ``origin``:
+``flag``, ``default`` or ``registered``; a default or registered location with
+no file is not listed, but every store keeps at least one check), every bm25s
+build of the vault's default index, and the staged candidates under
+``_candidates/`` (``candidates``: pending ones that still reference the id are
+residue, ``target-deleted`` ones are counted as ``marked``). Explicit options
+add a conversation worker state (``summaries``: reported as ``retained``,
+never residue), a handoff directory (``handoff``) and OKF export directories
+(``okf_export``); those match the id as a whole token. With the switch off the
+report is the earlier one, byte for byte, and those options are refused.
 
 ``list_forget_requests`` reads the ``memfw-http/3`` ``POST /forget``
 candidates under ``<vault>/_candidates/forget/``; it never applies one.
@@ -53,6 +65,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 import shutil
 import sqlite3
@@ -70,6 +83,7 @@ from ..core.models import EventKind
 from ..core.repository import Repository
 from ..corroboration import legacy_path as corroboration_legacy_path
 from ..corroboration import projection_path as corroboration_path
+from ..storage import cascade as derived
 from ..usage import projection_path as usage_path
 
 _T = TypeVar("_T")
@@ -92,6 +106,11 @@ REMEDIES: Final = {
     "qdrant": "run the Qdrant tombstone sync",
     "qmd": "rebuild the QMD projection",
     "vault": "memfw fsck",
+    # fix-delete-derived-cascade (switch ``delete.cascade_derived``, default on).
+    "candidates": "review or reject the candidates that reference the memory",
+    "summaries": "check the conversation worker state (it could not be read)",
+    "handoff": "delete the handoff packs that carry the memory",
+    "okf_export": "re-run memfw okf export to a fresh directory",
 }
 
 
@@ -104,6 +123,9 @@ class StoreCheck:
     retained: bool = False
     error: str | None = None
     detail: str | None = None
+    #: Where the checked location came from (cascade switch on only):
+    #: ``flag``, ``default`` or ``registered``.
+    origin: str | None = None
 
     def as_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {
@@ -113,6 +135,8 @@ class StoreCheck:
             "residue": self.residue,
             "retained": self.retained,
         }
+        if self.origin is not None:
+            out["origin"] = self.origin
         if self.error is not None:
             out["error"] = self.error
         if self.detail is not None:
@@ -333,6 +357,167 @@ def _json_check(path: Path, memory_id: str, store: str, gone: bool) -> StoreChec
     return check
 
 
+def _related_check(path: Path, memory_id: str, state: str) -> StoreCheck:
+    check = _count_rows(
+        path,
+        {
+            "related_items": ("related_items", "source = 'memory' AND id = ?", (memory_id,)),
+            "related_edges": (
+                "related_edges",
+                "(src_source = 'memory' AND src_id = ?) OR (dst_source = 'memory' AND dst_id = ?)",
+                (memory_id, memory_id),
+            ),
+        },
+    )
+    check.store = "related"
+    if check.error is None and state != "live":
+        check.residue = any(check.rows.values())
+    return check
+
+
+def _located(
+    flag: Path | str | None, located: list[Path], defaults: set[str]
+) -> list[tuple[Path, str]]:
+    """``(path, origin)``: the explicit flag, then default and registered paths that exist.
+
+    Deduplicated by resolved path. A default or registered location with no
+    file is left out (nothing to carry); the caller adds one placeholder
+    check when the list comes back empty, so every store is still reported.
+    """
+
+    out: list[tuple[Path, str]] = []
+    seen: set[str] = set()
+    candidates: list[tuple[Path, str]] = []
+    if flag is not None:
+        candidates.append((Path(flag), "flag"))
+    for path in located:
+        if not (path.exists() or path.is_symlink()):
+            continue
+        candidates.append((path, "default" if str(path) in defaults else "registered"))
+    for path, origin in candidates:
+        try:
+            key = str(path.expanduser().resolve(strict=False))
+        except (OSError, RuntimeError):
+            key = str(path)
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append((path, origin))
+    return out
+
+
+def _text_files(directory: Path, suffixes: tuple[str, ...]) -> Iterator[Path]:
+    """Regular files with ``suffixes`` under ``directory`` (no symlinks followed)."""
+
+    def unreadable(error: OSError) -> None:
+        raise error
+
+    for current, subdirs, files in os.walk(directory, followlinks=False, onerror=unreadable):
+        base = Path(current)
+        subdirs[:] = sorted(name for name in subdirs if not (base / name).is_symlink())
+        for name in sorted(files):
+            path = base / name
+            if name.endswith(suffixes) and not path.is_symlink() and path.is_file():
+                yield path
+
+
+def _token_files_check(
+    store: str, directory: Path, memory_id: str, gone: bool, suffixes: tuple[str, ...]
+) -> StoreCheck:
+    check = StoreCheck(store=store, present=directory.is_dir() and not directory.is_symlink())
+    if not check.present:
+        if directory.exists() or directory.is_symlink():
+            check.present = True
+            check.error = "unreadable"
+        return check
+    pattern = derived.token_pattern(memory_id)
+    found = 0
+    try:
+        for path in _text_files(directory, suffixes):
+            if pattern.search(path.read_bytes().decode("utf-8", errors="replace")):
+                found += 1
+    except OSError:
+        check.error = "unreadable"
+        return check
+    check.rows = {"files": found}
+    if gone:
+        check.residue = found > 0
+    return check
+
+
+def _candidates_check(root: Path, memory_id: str, gone: bool) -> StoreCheck:
+    """Candidates under ``_candidates/`` that still reference the memory (module docstring)."""
+
+    base = root / "_candidates"
+    check = StoreCheck(store="candidates", present=base.is_dir())
+    if not check.present:
+        return check
+    pattern = derived.token_pattern(memory_id)
+    pending = marked = 0
+    try:
+        for path in derived.candidate_files(root):
+            raw = path.read_bytes()
+            status: str | None
+            referenced: bool
+            parsed = derived.candidate_references(raw, memory_id) if path.suffix == ".md" else None
+            if parsed is not None:
+                referenced, status = parsed
+            else:
+                try:
+                    payload = json.loads(raw.decode("utf-8")) if path.suffix == ".json" else None
+                except (UnicodeDecodeError, ValueError):
+                    payload = None
+                if isinstance(payload, dict):
+                    referenced = derived.references(payload, memory_id)
+                    raw_status = payload.get("status")
+                    status = None if raw_status in (None, "", "pending") else str(raw_status)
+                else:
+                    # Unknown format: a whole-token mention cannot be told apart
+                    # from a live reference, so it counts (fail closed).
+                    referenced = bool(pattern.search(raw.decode("utf-8", errors="replace")))
+                    status = None
+            if not referenced:
+                continue
+            if status in (None, "pending"):
+                pending += 1
+            elif status == derived.TARGET_DELETED:
+                marked += 1
+    except OSError:
+        check.error = "unreadable"
+        return check
+    check.rows = {"pending": pending, "marked": marked}
+    if gone:
+        check.residue = pending > 0
+    return check
+
+
+def _summaries_check(path: Path, memory_id: str) -> StoreCheck:
+    """Worker summaries mentioning the id: reported as retained, never residue."""
+
+    check = StoreCheck(store="summaries", present=path.is_file())
+    if not check.present:
+        return check
+    pattern = derived.token_pattern(memory_id)
+
+    def read(connection: sqlite3.Connection) -> int:
+        if "summaries" not in _tables(connection):
+            return 0
+        found = 0
+        for row in connection.execute("SELECT summary, intent, outcome FROM summaries"):
+            if any(pattern.search(str(value or "")) for value in row):
+                found += 1
+        return found
+
+    try:
+        found = _read_stable(path, read)
+    except (sqlite3.Error, OSError):
+        check.error = "unreadable"
+        return check
+    check.rows = {"summaries": found}
+    check.retained = found > 0
+    return check
+
+
 def projection_residue(
     root: Path | str,
     memory_id: str,
@@ -344,11 +529,18 @@ def projection_residue(
     bm25s_manifest: Path | str | None = None,
     qdrant_manifest: Path | str | None = None,
     qmd_manifest: Path | str | None = None,
+    worker_state: Path | str | None = None,
+    handoff_dir: Path | str | None = None,
+    okf_exports: tuple[Path | str, ...] | list[Path | str] = (),
 ) -> dict[str, Any]:
     """The residue report for ``memory_id`` (read-only; see the module docstring).
 
     ``related_db`` defaults to ``<root>/.memfw-related.sqlite``; ``home`` is
     where the usage projection lives (default the user's home directory).
+    With the cascade switch on (``delete.cascade_derived``, default), the
+    default and registered related/catalog files, the vault's bm25s builds and
+    the staged candidates are checked as well, and ``worker_state``,
+    ``handoff_dir`` and ``okf_exports`` are honoured.
     """
 
     if not isinstance(memory_id, str) or not _ID_RE.fullmatch(memory_id):
@@ -356,6 +548,11 @@ def projection_residue(
     repository = Repository(root)
     if not repository.config_path.is_file():
         raise ValueError("vault root does not exist")
+    enabled = derived.cascade_enabled_for_root(repository.root)
+    if not enabled and (worker_state is not None or handoff_dir is not None or okf_exports):
+        raise ValueError(
+            "--worker-state, --handoff-dir and --okf-export need delete.cascade_derived on"
+        )
     state = memory_state(repository, memory_id)
     gone = state in ("deleted", "absent")
     checks: list[StoreCheck] = []
@@ -385,24 +582,20 @@ def projection_residue(
                 index.detail = "index lists the memory as current"
     checks.append(index)
 
-    related_path = (
-        Path(related_db) if related_db is not None else repository.root / DEFAULT_RELATED_NAME
-    )
-    related = _count_rows(
-        related_path,
-        {
-            "related_items": ("related_items", "source = 'memory' AND id = ?", (memory_id,)),
-            "related_edges": (
-                "related_edges",
-                "(src_source = 'memory' AND src_id = ?) OR (dst_source = 'memory' AND dst_id = ?)",
-                (memory_id, memory_id),
-            ),
-        },
-    )
-    related.store = "related"
-    if related.error is None and state != "live":
-        related.residue = any(related.rows.values())
-    checks.append(related)
+    if enabled:
+        default_related = repository.root / DEFAULT_RELATED_NAME
+        located = _located(
+            related_db, derived.related_paths(repository.root, home=home), {str(default_related)}
+        )
+        for path, origin in located or [(default_related, "default")]:
+            related = _related_check(path, memory_id, state)
+            related.origin = origin
+            checks.append(related)
+    else:
+        related_path = (
+            Path(related_db) if related_db is not None else repository.root / DEFAULT_RELATED_NAME
+        )
+        checks.append(_related_check(related_path, memory_id, state))
 
     mentions = {"mentions": ("mentions", "memory_id = ?", (memory_id,))}
     stores: list[tuple[str, Path, dict[str, tuple[str, str, tuple[Any, ...]]]]] = [
@@ -440,16 +633,63 @@ def projection_residue(
                 entities.retained = any(entities.rows.values())
         checks.append(entities)
 
-    if catalog_db is not None:
-        checks.append(_catalog_check(Path(catalog_db), memory_id, gone)
+    if enabled:
+        default_catalog = repository.root / derived.CATALOG_DEFAULT
+        located = _located(
+            catalog_db, derived.catalog_paths(repository.root, home=home), {str(default_catalog)}
         )
-    for store, manifest in (
-        ("bm25s", bm25s_manifest),
-        ("qdrant", qdrant_manifest),
-        ("qmd", qmd_manifest),
-    ):
-        if manifest is not None:
-            checks.append(_json_check(Path(manifest), memory_id, store, gone)
+        for path, origin in located or [(default_catalog, "default")]:
+            catalog = _catalog_check(path, memory_id, gone)
+            catalog.origin = origin
+            checks.append(catalog)
+        if bm25s_manifest is not None:
+            bm25s = _json_check(Path(bm25s_manifest), memory_id, "bm25s", gone)
+            bm25s.origin = "flag"
+            checks.append(bm25s)
+        builds = derived.bm25s_builds(repository.root, home=home)
+        if bm25s_manifest is None and not builds:
+            checks.append(StoreCheck(store="bm25s", present=False, origin="default"))
+        for build in builds:
+            bm25s = _json_check(build / "docs.json", memory_id, "bm25s", gone)
+            if not bm25s.present:
+                # A build directory without its docs list cannot be told clean.
+                bm25s.present = True
+                bm25s.error = "unreadable"
+            bm25s.origin = "default"
+            checks.append(bm25s)
+        for store, manifest in (("qdrant", qdrant_manifest), ("qmd", qmd_manifest)):
+            if manifest is not None:
+                checks.append(_json_check(Path(manifest), memory_id, store, gone))
+    else:
+        if catalog_db is not None:
+            checks.append(_catalog_check(Path(catalog_db), memory_id, gone)
+            )
+        for store, manifest in (
+            ("bm25s", bm25s_manifest),
+            ("qdrant", qdrant_manifest),
+            ("qmd", qmd_manifest),
+        ):
+            if manifest is not None:
+                checks.append(_json_check(Path(manifest), memory_id, store, gone)
+                )
+
+    if enabled:
+        checks.append(_candidates_check(repository.root, memory_id, gone))
+        if worker_state is not None:
+            checks.append(_summaries_check(Path(worker_state), memory_id))
+        if handoff_dir is not None:
+            checks.append(
+                _token_files_check("handoff", Path(handoff_dir), memory_id, gone, (".md", ".json"))
+            )
+        for directory in okf_exports:
+            checks.append(
+                _token_files_check(
+                    "okf_export",
+                    Path(directory),
+                    memory_id,
+                    gone,
+                    (".md", ".json", ".yaml", ".yml"),
+                )
             )
 
     vault = StoreCheck(store="vault", present=True)
@@ -463,6 +703,8 @@ def projection_residue(
             # Fail closed: a store that cannot be read is not known to be clean.
             check.residue = True
     residue = [check.store for check in checks if check.residue]
+    if enabled:
+        residue = list(dict.fromkeys(residue))
     return {
         "memory_id": memory_id,
         "state": state,

@@ -219,6 +219,7 @@ def catalog_build(
         if value is not None:
             arguments.extend((name, str(value)))
     _catalog_run(arguments)
+    _register_derived(vault, "catalog", database, vault / "catalog.sqlite3")
 
 
 @catalog_app.command("status")
@@ -1583,6 +1584,9 @@ def memory_related_build(
     repository = _repo(root)
     index = RelatedIndex(related_db)
     count = index.rebuild_memory(repository)
+    _register_derived(
+        repository.root, "related", related_db, repository.root / ".memfw-related.sqlite"
+    )
     semantic = 0
     if endpoint:
         embedder = HttpEmbeddingProvider(
@@ -1654,6 +1658,7 @@ def review(
     except IntegrityError as exc:
         raise typer.BadParameter(str(exc)) from exc
     typer.echo(json.dumps(result, ensure_ascii=False, sort_keys=True, indent=2))
+    _warn_delete_cascade()
 
 
 def _json_option(raw: str | None, option: str) -> Any:
@@ -2252,6 +2257,35 @@ def delete(
     except MemfwError as exc:
         raise typer.BadParameter(str(exc)) from exc
     typer.echo(f"Deleted {memory_id}; rollback is unavailable")
+    _warn_delete_cascade(repository)
+
+
+def _warn_delete_cascade(repository: Repository | None = None) -> None:
+    """One stderr line when a delete could not clean every derived store (no paths, no text)."""
+
+    from .storage.cascade import take_failures
+
+    failed = take_failures()
+    if failed:
+        typer.echo(
+            "warning: some derived stores may still carry the deleted memory "
+            f"({', '.join(sorted(failed))}); run `memfw forget residue <id>`",
+            err=True,
+        )
+
+
+def _register_derived(root: Path, kind: str, store: Path, default: Path) -> None:
+    """Record a related/catalog file written outside its default place (cascade switch on)."""
+
+    from .storage.cascade import cascade_enabled_for_root, register_derived_store
+
+    try:
+        if store.expanduser().absolute() == default.expanduser().absolute():
+            return
+    except OSError:
+        pass
+    if cascade_enabled_for_root(root):
+        register_derived_store(root, kind, store)
 
 
 @app.command()
@@ -2838,6 +2872,7 @@ def approve_proposal(
             ensure_ascii=False,
         )
     )
+    _warn_delete_cascade(repository)
 
 
 @budget_app.command("show")
@@ -2985,6 +3020,7 @@ def forget_run(
     except (IntegrityError, ValueError) as exc:
         raise typer.BadParameter(str(exc)) from exc
     typer.echo(json.dumps(result.as_dict(), ensure_ascii=False, sort_keys=True, indent=2))
+    _warn_delete_cascade(repository)
 
 
 @forget_app.command("residue")
@@ -3013,6 +3049,20 @@ def forget_residue(
     qmd_manifest: Annotated[
         Path | None, typer.Option("--qmd-manifest", help="QMD manifest JSON to check")
     ] = None,
+    worker_state: Annotated[
+        Path | None,
+        typer.Option(
+            "--worker-state",
+            help="Conversation worker state to check for summaries naming the memory (retained)",
+        ),
+    ] = None,
+    handoff_dir: Annotated[
+        Path | None, typer.Option("--handoff-dir", help="Handoff pack directory to check")
+    ] = None,
+    okf_export: Annotated[
+        list[Path] | None,
+        typer.Option("--okf-export", help="OKF export directory to check (repeatable)"),
+    ] = None,
 ) -> None:
     """Check that a forgotten memory left nothing in the index or projections.
 
@@ -3032,6 +3082,9 @@ def forget_residue(
             bm25s_manifest=bm25s_manifest,
             qdrant_manifest=qdrant_manifest,
             qmd_manifest=qmd_manifest,
+            worker_state=worker_state,
+            handoff_dir=handoff_dir,
+            okf_exports=tuple(okf_export or ()),
         )
     except (MemfwError, ValueError) as exc:
         raise typer.BadParameter(str(exc)) from exc

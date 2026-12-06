@@ -118,6 +118,15 @@ def review_root(
         )
     except (IntegrityError, ValueError, TypeError) as exc:
         raise typer.BadParameter(str(exc)) from exc
+    from ..storage.cascade import take_failures
+
+    failed = take_failures()
+    if failed:
+        typer.echo(
+            "warning: some derived stores may still carry the deleted memory "
+            f"({', '.join(sorted(failed))}); run `memfw forget residue <id>`",
+            err=True,
+        )
 
 
 @app.command("list")
