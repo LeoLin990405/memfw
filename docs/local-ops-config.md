@@ -139,6 +139,16 @@ from these keys.
   The gateway defaults to public/shared clearance, intersected with the
   server clearance. A `notes_search` coverage threshold applies to the
   fraction of query terms found in each hit's visible title and snippet.
+- With Fleet compatibility enabled, `recall` fills `recall_labels` on memory
+  rows with the open-question labels that native `memory_search` returns with
+  `labels: true`: `open_question:<id>` and `conflicted`. They follow any
+  filter labels the row already had. A question counts only when Fleet could
+  return it as a row itself (tenant, source, clearance, lifecycle); `since`
+  does not hide it. `mcp.fleet_recall_labels: false` turns this off and gives
+  the 0.8.1 reply; any value that is not a boolean also turns it off. The key
+  is read on each request. A label lookup that fails or runs out of the memory
+  deadline keeps the rows unlabelled and reports `memory_labels` in `sources`,
+  `degraded` and `retrieval_health`.
 - Check new gateway wiring with `tools/list`, `notes_search`, `notes_explore`
   and `recall` using a synthetic public note. Check the server log for
   `shadow_log_failed` and inspect the shadow file separately. Set
