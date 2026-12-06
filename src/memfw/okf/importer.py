@@ -694,13 +694,12 @@ def import_okf(
             parsed[rel] = _parse_concept(rel, snapshot.files[rel], legacy=legacy)
         except OkfImportError as exc:
             parse_errors.append(str(exc))
-    if parse_errors:
-        raise OkfImportError("bundle refused: OKF validation failed", parse_errors)
     validation, manifest = _validate_bundle_snapshot(
         snapshot.files, require_index=False, include_dot_prefix=legacy,
     )
-    if not validation.valid:
-        raise OkfImportError("bundle refused: OKF validation failed", validation.errors)
+    refused = [*parse_errors, *(validation.errors if not validation.valid else ())]
+    if refused:
+        raise OkfImportError("bundle refused: OKF validation failed", refused)
 
     repository = Repository(Path(root))
     if not repository.events_path.exists() and not repository.config_path.exists():
