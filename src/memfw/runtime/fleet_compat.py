@@ -4935,6 +4935,16 @@ class FleetCompatEngine:
                     0.0,
                 ))
             outcome = kernel.search(query, boundary)
+            # The progress kernel keeps five events. A since bound has to see
+            # the wider candidate budget first, or older strong hits fill that
+            # page and a later match never reaches the filter.
+            progress_events_source = outcome.events
+            if intent == PROGRESS_INTENT and since_dt is not None:
+                wide_events = kernel.search(
+                    query,
+                    replace(boundary, scope="events", intent=None),
+                )
+                progress_events_source = wide_events.hits
             shadow_boundary = boundary
             scope_rows.extend(row for row in outcome.scope if row.source != "events")
             cand_hits = list(outcome.hits)
@@ -5016,7 +5026,7 @@ class FleetCompatEngine:
 
                 if intent == PROGRESS_INTENT:
                     seen_prog_ev: set[str] = set()
-                    for ev in outcome.events:
+                    for ev in progress_events_source:
                         if time.monotonic() >= memory_deadline:
                             raise TimeoutError
                         if not ev.memory_id or ev.memory_id in seen_prog_ev:

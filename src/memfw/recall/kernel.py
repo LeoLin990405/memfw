@@ -336,13 +336,8 @@ class RecallKernel:
                             EVENTS_SCOPE_SOURCE, "skipped", "deadline", 0, 0
                         )
                     else:
-                        # Progress pages are cut to five after the caller's time
-                        # bound. Fetch the whole candidate budget first; a
-                        # five-row cut here would hide a later match.
                         event_limit = (
-                            limit
-                            if boundary.intent == PROGRESS_INTENT
-                            else min(limit, PROGRESS_EVENTS_LIMIT)
+                            min(limit, PROGRESS_EVENTS_LIMIT)
                             if searchable_scope == "memories"
                             else limit
                         )
