@@ -288,6 +288,7 @@ def test_wheels_install_and_pass_the_contract_kit_without_memfw(tmp_path: Path) 
         "memfw-adapter-graphrag",
         "memfw-adapter-tailnet",
         "memfw-adapter-wikigen",
+        "memfw-catalog-contract",
     ):
         _run(uv, "build", "--wheel", "--package", package, "-o", dist)
     wheels = sorted(p.name for p in dist.glob("*.whl"))
@@ -305,6 +306,7 @@ def test_wheels_install_and_pass_the_contract_kit_without_memfw(tmp_path: Path) 
         "memfw_adapter_qmd-0.1.2-py3-none-any.whl",
         "memfw_adapter_tailnet-0.1.0-py3-none-any.whl",
         "memfw_adapter_wikigen-0.1.0-py3-none-any.whl",
+        "memfw_catalog_contract-0.1.0-py3-none-any.whl",
         "memfw_pipeline-0.1.0-py3-none-any.whl",
         f"memfw_ports-{v}-py3-none-any.whl",
         f"memfw_recall-{v}-py3-none-any.whl",
