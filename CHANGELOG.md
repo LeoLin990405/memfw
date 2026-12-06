@@ -15,6 +15,35 @@ projections out of the vault; see the 0.4.0
 [Compatibility / upgrade notes](#compatibility--upgrade-notes) and, for
 `0.1.x` → `0.2.0`, [Compatibility and upgrade](#compatibility-and-upgrade).
 
+## [Unreleased]
+
+### Fixed
+
+- A hard delete now carries into the local derived stores (gap G3, derived-store cascade):
+  after the DELETE event is committed, the memory's rows are removed from the related
+  projection (items, edges and sqlite-vec vectors; the file is vacuumed, or removed when its
+  vector table cannot be edited), the catalog (`objects`, `links`, `legacy_ids`; vacuumed),
+  the corroboration and usage projections, and every bm25s build of the vault's default index
+  that lists it; pending candidates that reference it are marked `status: target-deleted`
+  (`target_deleted: [id]`, body and `content_hash` unchanged). A failing step never undoes the
+  delete; `memfw delete` and `forget run` print one stderr line pointing to
+  `memfw forget residue`. `memfw memory-related-build --related-db` and `memfw catalog build
+  --db` record a non-default file in `~/.local/share/memfw/derived/<vault key>.json` so the
+  cascade and the residue check find it.
+- `memfw forget residue` also checks the default and recorded related and catalog files, the
+  vault's bm25s builds and the staged candidates, and takes `--worker-state` (summaries are
+  reported as retained), `--handoff-dir` and `--okf-export` (repeatable).
+
+### Upgrade notes
+
+- The cascade is on by default. `delete: {cascade_derived: false}` in `vault.yaml` restores
+  the 0.8.1 behaviour byte for byte (derived stores then keep deleted memories until rebuilt);
+  only the boolean `false` turns it off. The new residue options need the switch on.
+- Deleting from a large related projection or catalog rewrites the file (`VACUUM`).
+- Not cascaded, only checked: conversation summaries, handoff packs, OKF export directories,
+  Qdrant and QMD (external), a bm25s index built with a custom `--data-dir`, and a catalog
+  built directly with `memfw-catalog` outside `memfw catalog build`.
+
 ## [0.8.1] — 2026-12-03
 
 ### Fixed
