@@ -5072,6 +5072,10 @@ class FleetCompatEngine:
                         )
                         if ev_retired:
                             continue
+                        if since_dt is not None:
+                            event_ts = _recall_document_timestamp(ev_fm)
+                            if event_ts is not None and event_ts < since_dt:
+                                continue
                         progress_events.append(
                             {
                                 "id": live_ev.memory_id,
@@ -5438,7 +5442,15 @@ class FleetCompatEngine:
             health.HEALTH_KEY: rh,
         }
         if intent == PROGRESS_INTENT:
-            payload["events"] = progress_events[:5]
+            visible_events = progress_events
+            if since_dt is not None:
+                visible_events = []
+                for event in progress_events:
+                    recorded = _optional_iso_dt(event.get("recorded_at"))
+                    if recorded is not None and recorded < since_dt:
+                        continue
+                    visible_events.append(event)
+            payload["events"] = visible_events[:5]
         if (
             shadow_boundary is not None and admission is not None and repository is not None
             and limits.shadow_log is not None and limits.adapter_mode != "off"
