@@ -779,8 +779,9 @@ def _unique_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     return dict(pairs)
 
 
-def _run_meta(path: Path) -> tuple[Any, ...] | None:
-    """Bank identity of a run: ``manifest.json`` and ``summary.json`` next to the items.
+def _run_meta(path: Path) -> tuple[tuple[Any, ...], Mapping[str, Any]] | None:
+    """Bank identity and summary of a run: ``manifest.json`` and ``summary.json``
+    next to the items.
 
     None when neither file is there (a bare items file); ValueError when one
     is there but unreadable or incomplete.
@@ -812,21 +813,75 @@ def _run_meta(path: Path) -> tuple[Any, ...] | None:
     strings = all(isinstance(value, str) and value for value in (bank, sha, split))
     if not strings or isinstance(k, bool) or not isinstance(k, int):
         raise ValueError("run_meta_invalid")
-    return meta
+    if not isinstance(summary, Mapping):
+        raise ValueError("run_meta_invalid")
+    return meta, summary
 
 
-def _same_bank(baseline: Path, candidate: Path, allow_unverified: bool) -> None:
+def _count(value: Any) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise ValueError("run_meta_invalid")
+    return value
+
+
+def _check_complete(rows: Sequence[Mapping[str, Any]], summary: Mapping[str, Any]) -> None:
+    """A verified run directory must hold every question of every arm it names.
+
+    ``summary.json`` says how many questions the run scored (``n``) and which
+    arms it ran (``arms``, each with its own ``n``). Per arm, ``items.jsonl``
+    must hold exactly ``n`` rows with ``n`` distinct ids, and every arm the
+    same ids; the arms in the items must be the arms in the summary. A file
+    cut short (or with rows of an arm removed) is ``items_incomplete``: a
+    truncated pair would otherwise pass on the few questions left.
+    """
+
+    arms = summary.get("arms")
+    if not isinstance(arms, Mapping) or not arms:
+        raise ValueError("run_meta_invalid")
+    n = _count(summary.get("n"))
+    per_arm: dict[str, list[str]] = {}
+    for row in rows:
+        qid = row.get("id")
+        if not isinstance(qid, str) or not qid:
+            raise ValueError("question_id")
+        per_arm.setdefault(str(row["arm"]), []).append(qid)
+    if set(per_arm) != {str(name) for name in arms}:
+        raise ValueError("items_incomplete")
+    expected: set[str] | None = None
+    for name, report in arms.items():
+        if not isinstance(report, Mapping):
+            raise ValueError("run_meta_invalid")
+        ids = per_arm[str(name)]
+        if _count(report.get("n")) != n or len(ids) != n or len(set(ids)) != n:
+            raise ValueError("items_incomplete")
+        if expected is None:
+            expected = set(ids)
+        elif set(ids) != expected:
+            raise ValueError("items_incomplete")
+
+
+def _same_bank(
+    baseline: Path,
+    candidate: Path,
+    allow_unverified: bool,
+    rows: tuple[Sequence[Mapping[str, Any]], Sequence[Mapping[str, Any]]],
+) -> None:
     left, right = _run_meta(baseline), _run_meta(candidate)
+    # A side that carries a run identity is checked for completeness even when
+    # the other side is a bare file and --allow-unverified-bank is given.
+    for meta, side_rows in ((left, rows[0]), (right, rows[1])):
+        if meta is not None:
+            _check_complete(side_rows, meta[1])
     if left is None or right is None:
         if not allow_unverified:
             raise ValueError("bank_unverified")
         return
-    if left != right:
+    if left[0] != right[0]:
         raise ValueError("bank_mismatch")
 
 
-def _load_items(path: Path, arm: str | None) -> list[dict[str, Any]]:
-    """Rows of one arm from an ``items.jsonl`` file or a results directory."""
+def _read_rows(path: Path) -> list[dict[str, Any]]:
+    """Every row (all arms) of an ``items.jsonl`` file or a results directory."""
 
     target = path / "items.jsonl" if path.is_dir() else path
     try:
@@ -849,6 +904,12 @@ def _load_items(path: Path, arm: str | None) -> list[dict[str, Any]]:
         raise ValueError("question_id")
     if not all(isinstance(row.get("arm"), str) for row in rows):
         raise ValueError("arm_invalid")
+    return rows
+
+
+def _select_arm(rows: list[dict[str, Any]], arm: str | None) -> list[dict[str, Any]]:
+    """Rows of one arm; ``arm`` may be omitted only when there is one arm."""
+
     arms = sorted({row["arm"] for row in rows})
     if arm is None:
         if len(arms) > 1:
@@ -871,6 +932,8 @@ def main(argv: list[str] | None = None) -> int:
     Both sides must come from the same bank, k and split: the ``manifest.json``
     and ``summary.json`` beside each ``items.jsonl`` are compared. A bare items
     file without them is refused unless ``--allow-unverified-bank`` is given.
+    A side with them must also be complete: every arm holds ``summary.n``
+    distinct questions (else ``items_incomplete``, exit 2).
     """
 
     parser = _Parser(prog="python -m eval.tool.tuning", description="zero_flip gate")
@@ -883,9 +946,16 @@ def main(argv: list[str] | None = None) -> int:
     gate.add_argument("--allow-unverified-bank", action="store_true")
     args = parser.parse_args(argv)
     try:
-        baseline = _load_items(args.baseline, args.baseline_arm)
-        candidate = _load_items(args.candidate, args.candidate_arm)
-        _same_bank(args.baseline, args.candidate, args.allow_unverified_bank)
+        base_rows = _read_rows(args.baseline)
+        cand_rows = _read_rows(args.candidate)
+        baseline = _select_arm(base_rows, args.baseline_arm)
+        candidate = _select_arm(cand_rows, args.candidate_arm)
+        _same_bank(
+            args.baseline,
+            args.candidate,
+            args.allow_unverified_bank,
+            (base_rows, cand_rows),
+        )
         result = zero_flip(baseline, candidate)
     except ValueError as exc:
         print(str(exc) or "ValueError", file=sys.stderr)

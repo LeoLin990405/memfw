@@ -484,7 +484,12 @@ def _fake_run(root: Path, rows: list[dict[str, Any]], *, bank: str = "b1", k: in
     (root / "manifest.json").write_text(
         json.dumps({"bank_version": bank, "questions_sha256": "f" * 64}), encoding="utf-8"
     )
-    (root / "summary.json").write_text(json.dumps({"k": k, "split": "dev"}), encoding="utf-8")
+    arms: dict[str, int] = {}
+    for row in rows:
+        arms[row["arm"]] = arms.get(row["arm"], 0) + 1
+    n = max(arms.values(), default=0)
+    summary = {"k": k, "split": "dev", "n": n, "arms": {a: {"n": c} for a, c in arms.items()}}
+    (root / "summary.json").write_text(json.dumps(summary), encoding="utf-8")
     return root
 
 
@@ -542,3 +547,137 @@ def test_cli_null_bank_identity_is_invalid(tmp_path: Path) -> None:
         )
     code, out, err = _cli(["zero-flip", "--baseline", str(base), "--candidate", str(cand)])
     assert (code, out, err) == (2, "", "run_meta_invalid\n")
+
+
+# --------------------------------------------------------------------------- I3 completeness
+
+
+_ARM_B = {**_ARM, "name": "lex-b"}
+
+
+def _two_arm_run(tmp: Path) -> Path:
+    bank = load_bank(_BANK)
+    run_questions(
+        bank.questions,
+        [_ARM, _ARM_B],
+        LexicalIndex(_BANK),
+        split="dev",
+        k=10,
+        results_dir=tmp,
+        bank_version=str(bank.manifest["bank_version"]),
+        questions_sha256=str(bank.manifest["questions_sha256"]),
+    )
+    return tmp
+
+
+def _copy_run(src: Path, dst: Path, keep: Any = None) -> Path:
+    """Copy a run directory; ``keep(row)`` filters items.jsonl lines, the
+    manifest and summary are copied unchanged (the audit's truncation)."""
+
+    dst.mkdir(parents=True)
+    for name in ("manifest.json", "summary.json"):
+        (dst / name).write_bytes((src / name).read_bytes())
+    lines = (src / "items.jsonl").read_text(encoding="utf-8").splitlines()
+    kept = [line for line in lines if line.strip() and (keep is None or keep(json.loads(line)))]
+    (dst / "items.jsonl").write_text("".join(line + "\n" for line in kept), encoding="utf-8")
+    return dst
+
+
+def _gate(base: Path, cand: Path, *extra: str) -> tuple[int, str, str]:
+    return _cli(
+        [
+            "zero-flip",
+            "--baseline",
+            str(base),
+            "--baseline-arm",
+            "lex",
+            "--candidate",
+            str(cand),
+            "--candidate-arm",
+            "lex",
+            *extra,
+        ]
+    )
+
+
+@pytest.fixture(scope="module")
+def two_arm_run(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    return _two_arm_run(tmp_path_factory.mktemp("zf2") / "run")
+
+
+def test_complete_two_arm_run_is_accepted(two_arm_run: Path, tmp_path: Path) -> None:
+    """Positive control for I3: the complete artifact passes the check."""
+
+    summary = json.loads((two_arm_run / "summary.json").read_text(encoding="utf-8"))
+    rows = _items(two_arm_run)
+    assert summary["n"] > 1 and len(rows) == 2 * summary["n"]
+    copy = _copy_run(two_arm_run, tmp_path / "copy")
+    code, out, err = _gate(two_arm_run, copy)
+    assert (code, err) == (0, "")
+    assert json.loads(out)["n"] == summary["n"]
+
+
+def test_truncated_two_arm_run_is_refused(two_arm_run: Path, tmp_path: Path) -> None:
+    """I3: keep only one question's rows (both arms), manifest and summary
+    untouched. Before the check this passed with n=1; now it is exit 2."""
+
+    keep_id = _items(two_arm_run)[0]["id"]
+    cut = _copy_run(two_arm_run, tmp_path / "cut", lambda row: row["id"] == keep_id)
+    assert len(_items(cut)) == 2
+    for base, cand in ((cut, cut), (two_arm_run, cut), (cut, two_arm_run)):
+        code, out, err = _gate(base, cand)
+        assert (code, out, err) == (2, "", "items_incomplete\n")
+    # also when the other side is a bare file and unverified banks are allowed
+    bare = _write_items(tmp_path / "bare.jsonl", [r for r in _items(cut) if r["arm"] == "lex"])
+    code, out, err = _gate(bare, cut, "--allow-unverified-bank")
+    assert (code, out, err) == (2, "", "items_incomplete\n")
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["drop_other_arm_question", "drop_whole_other_arm", "duplicate_row"],
+)
+def test_partial_arm_damage_is_refused(two_arm_run: Path, tmp_path: Path, case: str) -> None:
+    rows = _items(two_arm_run)
+    victim = rows[-1]["id"]
+    if case == "drop_other_arm_question":
+        cut = _copy_run(
+            two_arm_run, tmp_path / "c", lambda r: not (r["arm"] == "lex-b" and r["id"] == victim)
+        )
+    elif case == "drop_whole_other_arm":
+        cut = _copy_run(two_arm_run, tmp_path / "c", lambda r: r["arm"] == "lex")
+    else:
+        cut = _copy_run(two_arm_run, tmp_path / "c")
+        extra = json.dumps({**rows[0], "arm": "lex-b"}, sort_keys=True)
+        with (cut / "items.jsonl").open("a", encoding="utf-8") as handle:
+            handle.write(extra + "\n")
+    code, out, err = _gate(two_arm_run, cut)
+    assert (code, out, err) == (2, "", "items_incomplete\n")
+
+
+@pytest.mark.parametrize(
+    "summary",
+    [
+        {"k": 10, "split": "dev", "arms": {"a": {"n": 1}}},
+        {"k": 10, "split": "dev", "n": True, "arms": {"a": {"n": 1}}},
+        {"k": 10, "split": "dev", "n": 1, "arms": {}},
+        {"k": 10, "split": "dev", "n": 1, "arms": {"a": 1}},
+        {"k": 10, "split": "dev", "n": 1, "arms": {"a": {"n": "1"}}},
+    ],
+)
+def test_summary_without_counts_is_invalid(tmp_path: Path, summary: dict[str, Any]) -> None:
+    base = _fake_run(tmp_path / "a", [_row("q1", 1)])
+    cand = _fake_run(tmp_path / "b", [_row("q1", 1)])
+    (cand / "summary.json").write_text(json.dumps(summary), encoding="utf-8")
+    code, out, err = _cli(["zero-flip", "--baseline", str(base), "--candidate", str(cand)])
+    assert (code, out, err) == (2, "", "run_meta_invalid\n")
+
+
+def test_summary_arm_count_mismatch_is_incomplete(tmp_path: Path) -> None:
+    base = _fake_run(tmp_path / "a", [_row("q1", 1), _row("q2", 1)])
+    cand = _fake_run(tmp_path / "b", [_row("q1", 1), _row("q2", 1)])
+    summary = json.loads((cand / "summary.json").read_text(encoding="utf-8"))
+    summary["arms"]["a"]["n"] = 3
+    (cand / "summary.json").write_text(json.dumps(summary), encoding="utf-8")
+    code, out, err = _cli(["zero-flip", "--baseline", str(base), "--candidate", str(cand)])
+    assert (code, out, err) == (2, "", "items_incomplete\n")
