@@ -1,12 +1,63 @@
 # Expected breakdowns for `conv_truncation`
 
-The suite has three files.  `test_conv_truncation_r2.py` runs against two refs
+The suite has four files.  The round-4 file `test_conv_truncation_r4.py`
+is described first (see its section below).  `test_conv_truncation_r2.py` runs against two refs
 with the same `xfail(strict=False)` markers (per its dispatch card); the
 round-3 file runs plain (its strict-xfail markers were removed once the
 delivery made them strict-XPASS, per the round-3 dispatch card); the round-1
 file keeps its `xfail(strict=True)` markers and is run with `--runxfail` on
 the delivery tip.  Any run whose counts differ from these tables is a
 regression or a new baseline fact and must be investigated, not papered over.
+
+## baseline `6e841d2c` — round-4 file `test_conv_truncation_r4.py`
+
+`13 passed, 8 xfailed` (21 nodes, exit 0).  The 8 xfailed nodes carry
+`xfail(strict=True, raises=AssertionError, reason="fixed by conv-trunc r4")`
+and each fails on an assertion (no setup error; the estimate probes are
+module-scoped fixtures, so a broken probe is an ERROR, never an xfail):
+
+- `test_trusted_usage_with_unusable_body_is_charged_on_the_cost_gate[stop-null|empty-choices]`
+  and `..._on_the_token_gate[stop-null|empty-choices]`: the baseline does not
+  charge trusted usage on an unusable body, so the second request goes out
+  under the "low" budget (I7).
+- `test_untrusted_token_counts_are_charged_the_reservation[one-point-zero|exponent]`:
+  `1.0` / `7.777e3` are accepted as counts (stored `tokens_in` 1 / 7777, or the
+  second request goes out under the low budget).
+- `...[over-2-53]`: `2**53` is accepted and stored as `tokens_in`.
+- `...[4301-digits]`: the body fails to decode, `DeepSeekError`, no summary.
+
+The 13 passing nodes already hold on the baseline and carry no marker:
+`length-null` on both gates (a `length` finish is already charged its
+usage), the usable-body positive control (cost and token), both read
+boundaries plus the `response_too_large` reason, the reservation formula
+with a non-zero input rate, and the untrusted forms `array`, `bool`,
+`fraction`, `inf`, `one-side`.
+
+### How the round-4 file observes the ledgers
+
+The ledgers are not public; the file reads them through the documented
+pre-attempt budget check: "is the next request sent under budget B".  The
+unpublished input estimate `E` comes from module-scoped bisection probes
+over `max_run_tokens` (`p1 = E1 + M + c`, `p2 = S + E2 + M + c`, `c` the
+unknown strictness of the comparison; every bracket holds for `c` in {0, 1}).
+With `price_in_per_mtok: 0` the cost brackets need no `E` and are exact to
+0.1%.  Two-session runs use "alpha"/"bravo" sessions of equal length; the
+second chunk's estimate is taken as the first's ±100 tokens and the runs
+check the two requests are the two different chunks.
+
+### What the round-4 file deliberately does not cover
+
+- `response_too_large` is read from the adapter's own `run` error (the worker
+  records only the `DeepSeekError` form per Q43-1); the spec names no public
+  place for it.
+- What the summary record stores for untrusted usage is not specified; the
+  file only asserts its token columns hold no untrusted number and stay in
+  `0..2**53-1`.
+- Python 3.11's nesting-depth `RecursionError` (audit M7), a non-JSON 200
+  body, NaN / negative counts (round 3 has them) and the I5 release-gate move
+  (M10) are not in this file.
+- The budget comparison is assumed to be the same on both ledgers and the
+  input estimate to be deterministic for identical text.
 
 ## baseline `fe5ac70a` — round-3 file `test_conv_truncation_r3.py`
 
@@ -101,6 +152,9 @@ with `--runxfail` on the delivery tip (the rev38–rev44 convention).
 ## Verification commands
 
 ```
+MEMFW_VENV=$PWD/.venv MEMFW_SUITE_TARGET=tests/acceptance/conv_truncation/test_conv_truncation_r4.py \
+  tests/acceptance/conv_truncation/run_at_ref.sh 6e841d2c -rxX --tb=line   # 13 passed, 8 xfailed
+
 MEMFW_VENV=$PWD/.venv MEMFW_SUITE_TARGET=tests/acceptance/conv_truncation/test_conv_truncation_r3.py \
   tests/acceptance/conv_truncation/run_at_ref.sh fe5ac70a -rxX --tb=line   # 9 failed, 3 passed, exit 1
 
