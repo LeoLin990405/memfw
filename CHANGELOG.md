@@ -127,6 +127,11 @@ projections out of the vault; see the 0.4.0
   Review paths before sharing those reports.
 - Explicitly empty OKF privacy or sensitivity is treated conservatively on
   import. Normalization reports the conflict for manual review.
+- A successful `memory_status` keeps `recall_adapter_error:bad_config` when an
+  adapter factory or module is unacceptable. Query errors use `config_error`.
+- Fleet recall `since` does not filter the remote notes source. That gateway
+  accepts only `query` and `limit`. Filtering it is 0.8.2 work, with the OKF
+  case-insensitive volume collision and the four script-path exemptions.
 
 ## [0.8.0] — 2026-12-01
 

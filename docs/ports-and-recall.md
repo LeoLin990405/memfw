@@ -835,7 +835,13 @@ runtime:
   Importing the module or reading the factory attribute turns ordinary exceptions, including
   `RuntimeError`, `SyntaxError`, `ImportError` and `OSError`, into `not_importable`.
   `KeyboardInterrupt` and `SystemExit` still propagate. Public entries show `config_error`
-  and omit the module text and the traceback. `RecallAdapterError` is a `ValueError`
+  and omit the module text and the traceback. A successful `memory_status` still
+  reports `recall_adapter_error:bad_config` for an unacceptable factory or module.
+  That health label is the exception to the `config_error` query envelope, and it
+  does not echo the configuration value. Fleet recall `since` does not filter the
+  remote notes source: the gateway call has only `query` and `limit`. That filter,
+  the OKF case-insensitive volume collision, and the four script-path exemptions
+  stay on the 0.8.2 backlog. `RecallAdapterError` is a `ValueError`
   with one fixed code: `bad_config`, `bad_entry`, `bad_factory`,
   `bad_options`, `reserved_option`, `bad_weight`, `bad_timeout`, `not_importable`,
   `factory_error`, `not_a_provider`, `duplicate_name`. An unreadable `vault.yaml` or one
@@ -864,8 +870,11 @@ runtime:
 
 ### 4.1c Lifecycle source and notes index (`runtime.recall`)
 
-Two more `runtime.recall` keys wire production paths in (`memfw.runtime.recall_wiring`, read
-once per Runtime by `Runtime.recall_wiring`). Without them every output is unchanged
+Two more `runtime.recall` keys wire production paths in (`memfw.runtime.recall_wiring`).
+The next request reads the current `vault.yaml` generation. A restart is required only
+after changing `runtime.usage.enabled`, `runtime.search.record_access`,
+`runtime.context.current`, or `runtime.context.current_ttl_days`. Without the
+lifecycle and notes keys every output is unchanged
 (`tests/test_runtime_recall_wiring.py`, byte-identical to the base ref with
 `MEMFW_ARCH_BASE_REF`):
 
