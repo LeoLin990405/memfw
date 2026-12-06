@@ -1493,28 +1493,68 @@ def test_forget_residue_reports_the_documented_exit_codes(tmp_path) -> None:
     assert residue.exit_code == 1
 
 
-def test_forget_residue_does_not_cover_the_new_projections_yet(tmp_path) -> None:
-    """Design draft :187: the residue check must be extended.
+def test_forget_residue_covers_the_new_projections(tmp_path) -> None:
+    """The residue check now covers the catalogue, bm25s and the candidates.
 
-    "The residue check of ``memfw forget residue`` is extended to cover the
-    catalogue, bm25s, Qdrant and the QMD projection, not just related and
-    entities."
+    This test used to be the current-state tripwire
+    ``test_forget_residue_does_not_cover_the_new_projections_yet``: it asserted
+    that the report named exactly ``{index, related, corroboration, usage,
+    vault}`` and said in its docstring that it would turn red when the
+    extension landed, as the reminder to update it.
 
-    This is a *current state* assertion: today the report only names the
-    stores that already existed.  When M19 lands the extension, this test
-    starts failing -- that failure is the reminder to update it, not a bug in
-    the implementation.
+    The extension landed with ``fix-delete-derived-cascade``.  Its
+    ``forget-residue`` spec delta requires that, with the cascade switch on
+    (the default), ``memfw forget residue <id>`` additionally checks, with no
+    path argument at all:
+
+    * the registered and default related and catalog stores;
+    * every bm25s build under the default data directory of this vault;
+    * the Markdown and JSON candidates under ``<vault>/_candidates/**``;
+
+    and that each related, catalog and bm25s check carries an ``origin`` of
+    ``flag``, ``default`` or ``registered``.  A default or registered position
+    with no file is not listed as its own check, but related, catalog and
+    bm25s each keep at least one check with ``present: false`` so the caller
+    can always see the three stores were looked at.
+
+    Qdrant, QMD, entities and the three new explicit stores (summaries,
+    handoff, okf_export) stay explicit-only and must still be absent.
     """
     app, runner = _app_and_runner()
     vault = _synthetic_vault(tmp_path)
 
     result = _residue(app, runner, "f0123456789ab", vault)
     assert result.exit_code == 0
-    stores = {check["store"] for check in json.loads(result.stdout)["checks"]}
+    report = json.loads(result.stdout)
+    checks = report["checks"]
+    stores = {check["store"] for check in checks}
 
-    assert stores == {"index", "related", "corroboration", "usage", "vault"}
-    for expected in ("catalog", "bm25s", "qdrant", "qmd"):
+    assert stores == {
+        "index",
+        "related",
+        "corroboration",
+        "usage",
+        "catalog",
+        "bm25s",
+        "candidates",
+        "vault",
+    }, f"forget residue 的默认检查集合已变：{sorted(stores)}"
+
+    by_store = {check["store"]: check for check in checks}
+    for store in ("related", "catalog", "bm25s"):
+        check = by_store[store]
+        assert check["origin"] in ("flag", "default", "registered"), (
+            f"{store} 的检查应带 origin（flag/default/registered）：{check}"
+        )
+        assert check["present"] is False, (
+            f"这个合成 vault 没有 {store} 文件，检查应为 present: false：{check}"
+        )
+        assert check["residue"] is False, f"{store} 不应有残留：{check}"
+
+    assert by_store["candidates"]["residue"] is False
+    assert report["clean"] is True
+
+    for expected in ("qdrant", "qmd", "entities", "summaries", "handoff", "okf_export"):
         assert expected not in stores, (
-            f"forget residue 现在已经覆盖 {expected} 了："
-            "把本测试改成断言新覆盖面，并更新设计稿 :187 的现状描述。"
+            f"{expected} 只能由显式参数给出，不应出现在默认检查集合里：{sorted(stores)}"
         )

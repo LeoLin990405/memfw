@@ -1,0 +1,638 @@
+"""Named data and helpers shared by the delete_cascade acceptance suite.
+
+The suite is black box.  It never imports memfw: every observation comes
+from a real memfw / memfw-mcp / memfw-adapter-bm25s process started as a
+subprocess, plus the public JSON those commands print and the files they
+write.  Nothing here reads src/ or packages/.
+
+Isolation rules every helper obeys:
+
+* every process gets its own HOME inside the test temporary directory, so
+  the bm25s default data directory, the derived-store registry and the
+  corroboration/usage projections all live under that HOME;
+* MEMFW_CACHE_DIR is removed from the environment rather than pointed at a
+  temporary path (memfw refuses a cache directory that traverses a symlink,
+  and /tmp is a symlink on macOS);
+* every other MEMFW_* variable except MEMFW_BIN is dropped, so a developer
+  shell cannot leak configuration into a measurement;
+* all data is synthetic: fictional titles and bodies, ids of the shape
+  m-target0000001, no real names, hostnames or user paths.
+
+Helpers live here rather than in conftest so that several acceptance suites
+collected in one pytest process cannot collide on a module-level conftest.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import sqlite3
+import subprocess
+import sys
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+# ---------------------------------------------------------------------------
+# binaries
+# ---------------------------------------------------------------------------
+
+
+def _bin_dir() -> Path:
+    """Directory holding the memfw executables under test.
+
+    The at-ref runner exports MEMFW_BIN; a direct pytest run uses the
+    interpreter own virtualenv, so the console scripts sit next to it.
+    """
+
+    env_bin = os.environ.get("MEMFW_BIN")
+    if env_bin:
+        return Path(env_bin).parent
+    # Not resolved on purpose: in a virtualenv bin/python is a symlink to the
+    # base interpreter, and resolving it would leave the console scripts behind.
+    return Path(sys.executable).parent
+
+
+BIN_DIR = _bin_dir()
+MEMFW = BIN_DIR / "memfw"
+MEMFW_MCP = BIN_DIR / "memfw-mcp"
+MEMFW_BM25S = BIN_DIR / "memfw-adapter-bm25s"
+
+#: Raised when the suite cannot find the CLI it must measure.
+MISSING_BINARY = (
+    "找不到 {name}（查找目录 {bin_dir}）。"
+    "设置 MEMFW_BIN 指向被测提交的 memfw 可执行文件，或在装有 memfw 的 venv 里运行 pytest。"
+)
+
+
+def require_binaries(*names: str) -> None:
+    """Fail loudly, never skip, when a binary the suite measures is absent."""
+
+    for name in names:
+        path = BIN_DIR / name
+        if not path.is_file():
+            raise AssertionError(MISSING_BINARY.format(name=name, bin_dir=BIN_DIR))
+
+
+# ---------------------------------------------------------------------------
+# synthetic data
+# ---------------------------------------------------------------------------
+
+#: The memory every cascade test deletes.
+TARGET_ID = "m-target0000001"
+#: A second memory that must survive untouched; it is the positive control for
+#: "the cascade removed the target" as opposed to "the cascade removed all".
+CONTROL_ID = "m-control0000002"
+#: An id no vault ever contains; used for the absent/clean baseline shapes.
+ABSENT_ID = "m-absent00000003"
+
+TARGET_TITLE = "Synthetic target note"
+TARGET_BODY = "Alpha body text about widgets and their synthetic tolerances."
+CONTROL_TITLE = "Synthetic control note"
+CONTROL_BODY = "Beta body text about gadgets and their synthetic tolerances."
+
+#: Titles/bodies of the two candidates the candidate-marking tests stage.
+#:
+#: memory_remember adds lexical related suggestions of its own, so a candidate
+#: can end up referencing a memory the caller never named.  The unrelated
+#: candidate therefore uses vocabulary that shares no term with the two
+#: memories, and the tests assert the precondition explicitly.
+REFERENCING_CANDIDATE_TITLE = "Synthetic referencing candidate"
+REFERENCING_CANDIDATE_BODY = "A staged note whose related list names the target."
+UNRELATED_CANDIDATE_TITLE = "Zephyr ledger"
+UNRELATED_CANDIDATE_BODY = "Unrelated prose about zephyr ledgers and quorums."
+
+#: Fixed clock and id seed, used only where a test needs run-to-run stability.
+FIXED_NOW = "2026-03-04T05:06:07Z"
+FIXED_SEED = "delete-cascade-acceptance"
+
+#: Timeout for a single CLI call. Generous: bm25s loads a tokenizer on first use.
+TIMEOUT = 300
+
+
+@dataclass(frozen=True)
+class Run:
+    """One finished subprocess."""
+
+    rc: int
+    out: str
+    err: str
+
+    def json(self) -> Any:
+        """stdout parsed as JSON, with a readable failure when it is not."""
+
+        try:
+            return json.loads(self.out)
+        except json.JSONDecodeError as exc:  # pragma: no cover - diagnostic path
+            raise AssertionError(
+                "stdout 不是 JSON（退出码 " + str(self.rc) + "）：" + str(exc)
+                + "\n--- stdout ---\n" + self.out
+                + "\n--- stderr ---\n" + self.err
+            ) from exc
+
+
+class Sandbox:
+    """A temporary HOME plus a vault, and the public commands that act on it."""
+
+    def __init__(self, root: Path) -> None:
+        self.root = Path(root)
+        self.home = self.root / "home"
+        self.vault = self.root / "vault"
+        self.outside = self.root / "outside"
+        self.home.mkdir(parents=True, exist_ok=True)
+        self.outside.mkdir(parents=True, exist_ok=True)
+
+    # -- environment ------------------------------------------------------
+
+    def env(self) -> dict[str, str]:
+        env = {
+            key: value
+            for key, value in os.environ.items()
+            if not key.startswith("MEMFW_") or key == "MEMFW_BIN"
+        }
+        env["HOME"] = str(self.home)
+        return env
+
+    # -- process plumbing -------------------------------------------------
+
+    def _run(
+        self,
+        binary: Path,
+        args: list[str],
+        now: str | None,
+        seed: str | None,
+        extra_env: dict[str, str] | None = None,
+    ) -> Run:
+        argv = [str(binary)]
+        if now is not None:
+            argv += ["--now", now]
+        if seed is not None:
+            argv += ["--id-seed", seed]
+        argv += args
+        env = self.env()
+        if extra_env:
+            env.update(extra_env)
+        done = subprocess.run(
+            argv,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=TIMEOUT,
+            cwd=str(self.root),
+        )
+        return Run(done.returncode, done.stdout, done.stderr)
+
+    def memfw(
+        self,
+        *args: str,
+        now: str | None = None,
+        seed: str | None = None,
+        extra_env: dict[str, str] | None = None,
+    ) -> Run:
+        return self._run(MEMFW, list(args), now, seed, extra_env)
+
+    def bm25s(self, *args: str) -> Run:
+        return self._run(MEMFW_BM25S, list(args), None, None)
+
+    # -- vault construction -----------------------------------------------
+
+    def init_vault(self, **kw: Any) -> Run:
+        return self.memfw("init", str(self.vault), **kw)
+
+    def add_memory(
+        self,
+        memory_id: str,
+        title: str,
+        body: str,
+        privacy: str = "public",
+        **kw: Any,
+    ) -> Run:
+        return self.memfw(
+            "add",
+            "--root",
+            str(self.vault),
+            "--id",
+            memory_id,
+            "--title",
+            title,
+            "--body",
+            body,
+            "--privacy",
+            privacy,
+            **kw,
+        )
+
+    def add_target_and_control(self, **kw: Any) -> None:
+        self.add_memory(TARGET_ID, TARGET_TITLE, TARGET_BODY, **kw)
+        self.add_memory(CONTROL_ID, CONTROL_TITLE, CONTROL_BODY, **kw)
+
+    def write_vault_yaml_extra(self, text: str) -> None:
+        """Append raw YAML to vault.yaml (used for the cascade switch)."""
+
+        with (self.vault / "vault.yaml").open("a", encoding="utf-8") as handle:
+            handle.write(text)
+
+    def set_cascade(self, enabled: bool) -> None:
+        """Write delete.cascade_derived, replacing any existing block.
+
+        Rewrites rather than appends, so a test can switch off, act, and
+        switch back on without leaving two delete: keys behind.
+        """
+
+        path = self.vault / "vault.yaml"
+        kept: list[str] = []
+        skipping = False
+        for line in path.read_text(encoding="utf-8").splitlines():
+            if line.startswith("delete:"):
+                skipping = True
+                continue
+            if skipping:
+                if not line.strip() or line[:1] in (" ", "\t"):
+                    continue
+                skipping = False
+            kept.append(line)
+        value = "true" if enabled else "false"
+        kept.append("delete:")
+        kept.append("  cascade_derived: " + value)
+        path.write_text("\n".join(kept) + "\n", encoding="utf-8")
+
+    # -- derived stores ---------------------------------------------------
+
+    def related_db(self) -> Path:
+        return self.vault / ".memfw-related.sqlite"
+
+    def catalog_db(self) -> Path:
+        return self.vault / "catalog.sqlite3"
+
+    def build_related(self, *extra: str, db: Path | None = None, **kw: Any) -> Run:
+        target = db or self.related_db()
+        return self.memfw(
+            "memory-related-build",
+            "-r",
+            str(self.vault),
+            "--related-db",
+            str(target),
+            *extra,
+            **kw,
+        )
+
+    def build_catalog(self, db: Path | None = None, **kw: Any) -> Run:
+        args = ["catalog", "build", "--root", str(self.vault)]
+        if db is not None:
+            args += ["--db", str(db)]
+        return self.memfw(*args, **kw)
+
+    def build_bm25s(self) -> Run:
+        return self.bm25s("build", "--vault", str(self.vault))
+
+    def build_index(self, **kw: Any) -> Run:
+        """Recreate the disposable trigram FTS5 index inside the vault."""
+
+        return self.memfw("index", "rebuild", "-r", str(self.vault), **kw)
+
+    def index_db(self) -> Path:
+        return self.vault / "index.sqlite3"
+
+    def build_default_stores(self) -> None:
+        self.build_related()
+        self.build_catalog()
+        self.build_bm25s()
+
+    def bm25s_root(self) -> Path:
+        return self.home / ".local" / "share" / "memfw" / "adapters" / "bm25s"
+
+    def bm25s_docs(self) -> list[Path]:
+        """Every docs.json under this HOME default bm25s data directory."""
+
+        root = self.bm25s_root()
+        if not root.is_dir():
+            return []
+        return sorted(root.rglob("docs.json"))
+
+    def bm25s_build_dirs(self) -> list[Path]:
+        root = self.bm25s_root()
+        if not root.is_dir():
+            return []
+        return sorted(path for path in root.glob("*/idx-*") if path.is_dir())
+
+    def derived_registry_dir(self) -> Path:
+        return self.home / ".local" / "share" / "memfw" / "derived"
+
+    def derived_registry_files(self) -> list[Path]:
+        directory = self.derived_registry_dir()
+        if not directory.is_dir():
+            return []
+        return sorted(path for path in directory.iterdir() if path.is_file())
+
+    # -- delete / residue -------------------------------------------------
+
+    def delete(self, memory_id: str, **kw: Any) -> Run:
+        return self.memfw("delete", memory_id, "-r", str(self.vault), "--apply", **kw)
+
+    def residue(self, memory_id: str, *extra: str, **kw: Any) -> Run:
+        return self.memfw("forget", "residue", memory_id, "-r", str(self.vault), *extra, **kw)
+
+    def residue_json(self, memory_id: str, *extra: str, **kw: Any) -> tuple[int, Any]:
+        run = self.residue(memory_id, *extra, **kw)
+        return run.rc, run.json()
+
+    def candidates(self, *extra: str, **kw: Any) -> Run:
+        return self.memfw("candidates", "--root", str(self.vault), *extra, **kw)
+
+    # -- MCP --------------------------------------------------------------
+
+    def mcp_remember(self, **arguments: Any) -> dict[str, Any]:
+        """Stage one candidate through the real stdio MCP server.
+
+        Returns the decoded memory_remember payload (it names the staged
+        candidate path).  The server is started and stopped per call so no
+        state leaks between tests.
+        """
+
+        newline = chr(10)
+        proc = subprocess.Popen(
+            [str(MEMFW_MCP), "--root", str(self.vault), "--app", "acceptance"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=self.env(),
+            text=True,
+            cwd=str(self.root),
+        )
+        try:
+            assert proc.stdin is not None and proc.stdout is not None
+            proc.stdin.write(
+                json.dumps(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "method": "initialize",
+                        "params": {
+                            "protocolVersion": "2024-11-05",
+                            "capabilities": {},
+                            "clientInfo": {"name": "delete-cascade-acceptance", "version": "1"},
+                        },
+                    }
+                )
+                + newline
+            )
+            proc.stdin.flush()
+            first = proc.stdout.readline()
+            if not first.strip():
+                stderr = proc.stderr.read() if proc.stderr else ""
+                raise AssertionError("MCP 服务器没有回应 initialize：" + stderr[:2000])
+            proc.stdin.write(
+                json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized", "params": {}})
+                + newline
+            )
+            proc.stdin.flush()
+            proc.stdin.write(
+                json.dumps(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 2,
+                        "method": "tools/call",
+                        "params": {"name": "memory_remember", "arguments": arguments},
+                    }
+                )
+                + newline
+            )
+            proc.stdin.flush()
+            line = proc.stdout.readline()
+        finally:
+            proc.terminate()
+            try:
+                proc.wait(timeout=30)
+            except subprocess.TimeoutExpired:  # pragma: no cover - defensive
+                proc.kill()
+        if not line.strip():
+            raise AssertionError("MCP 服务器没有回应 tools/call")
+        envelope = json.loads(line)
+        if "error" in envelope:
+            raise AssertionError("MCP tools/call 报错：" + json.dumps(envelope["error"], ensure_ascii=False))
+        blocks = envelope["result"]["content"]
+        text = next(block["text"] for block in blocks if block.get("type") == "text")
+        return json.loads(text)
+
+    # -- file helpers -----------------------------------------------------
+
+    def memory_file(self, memory_id: str) -> Path:
+        return self.vault / "memories" / (memory_id + ".md")
+
+    def candidate_files(self) -> list[Path]:
+        base = self.vault / "_candidates"
+        if not base.is_dir():
+            return []
+        return sorted(path for path in base.rglob("*") if path.is_file())
+
+    def candidate_by_title(self, title: str) -> dict[str, Any]:
+        """The one entry of memfw candidates with this title."""
+
+        payload = self.candidates().json()
+        matches = [item for item in payload["candidates"] if item.get("title") == title]
+        if len(matches) != 1:
+            raise AssertionError(
+                "期望恰好一条标题为 " + repr(title) + " 的候选，实际 " + str(len(matches)) + " 条："
+                + json.dumps(payload, ensure_ascii=False)[:2000]
+            )
+        return matches[0]
+
+
+# ---------------------------------------------------------------------------
+# hashing and snapshots
+# ---------------------------------------------------------------------------
+
+
+def sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def sha256_tree(root: Path) -> str:
+    """A stable digest of a directory: relative paths plus file contents."""
+
+    digest = hashlib.sha256()
+    if root.is_file():
+        digest.update(b"file\0")
+        digest.update(sha256_file(root).encode())
+        return digest.hexdigest()
+    for path in sorted(p for p in root.rglob("*") if p.is_file()):
+        digest.update(str(path.relative_to(root)).encode())
+        digest.update(b"\0")
+        digest.update(sha256_file(path).encode())
+        digest.update(b"\0")
+    return digest.hexdigest()
+
+
+def snapshot(root: Path) -> dict[str, tuple[int, int]]:
+    """relative path -> (size, mtime_ns) for every file under root."""
+
+    if not root.exists():
+        return {}
+    found: dict[str, tuple[int, int]] = {}
+    for path in sorted(p for p in root.rglob("*") if p.is_file()):
+        stat = path.stat()
+        found[str(path.relative_to(root))] = (stat.st_size, stat.st_mtime_ns)
+    return found
+
+
+def split_frontmatter(data: bytes) -> tuple[bytes, bytes]:
+    """Split a Markdown file into (frontmatter block, body bytes).
+
+    The cascade rewrites the frontmatter of a candidate it marks, so only the
+    body may be compared byte for byte.
+    """
+
+    if not data.startswith(b"---"):
+        return b"", data
+    marker = b"\n---\n"
+    end = data.find(marker, 3)
+    if end == -1:
+        return b"", data
+    return data[: end + len(marker)], data[end + len(marker) :]
+
+
+def candidate_body(path: Path) -> bytes:
+    """The bytes after the frontmatter of a candidate file."""
+
+    return split_frontmatter(path.read_bytes())[1]
+
+
+def candidate_frontmatter(path: Path) -> bytes:
+    """The frontmatter block of a candidate file, delimiters included."""
+
+    return split_frontmatter(path.read_bytes())[0]
+
+
+def count_rows(db: Path, sql: str, params: tuple[Any, ...] = ()) -> int:
+    """Read-only row count from a derived SQLite file.
+
+    Opening a derived store to count rows is an observation the risk matrix
+    already makes; the verdict of every test still comes from
+    memfw forget residue.
+    """
+
+    uri = "file:" + str(db) + "?mode=ro"
+    connection = sqlite3.connect(uri, uri=True)
+    try:
+        row = connection.execute(sql, params).fetchone()
+        return int(row[0]) if row else 0
+    finally:
+        connection.close()
+
+
+# ---------------------------------------------------------------------------
+# residue report helpers
+# ---------------------------------------------------------------------------
+
+
+def checks_by_store(report: Any) -> dict[str, list[dict[str, Any]]]:
+    """store -> list of checks; a store can be checked more than once."""
+
+    grouped: dict[str, list[dict[str, Any]]] = {}
+    for check in report["checks"]:
+        grouped.setdefault(check["store"], []).append(check)
+    return grouped
+
+
+def stores(report: Any) -> set[str]:
+    return {check["store"] for check in report["checks"]}
+
+
+def residue_stores(report: Any) -> list[str]:
+    return list(report["residue"])
+
+
+# ---------------------------------------------------------------------------
+# golden capture (closed state)
+# ---------------------------------------------------------------------------
+
+#: Fields of a memfw candidates entry that vary between two runs of the same
+#: code, because the candidate is staged through the MCP server, which has no
+#: clock or id injection.  They are masked in the golden capture; every other
+#: field is compared byte for byte.
+CANDIDATE_VOLATILE_FIELDS = (
+    "path",
+    "candidate_id",
+    "proposal_id",
+    "created_at",
+    "recorded_at",
+    "content_hash",
+)
+
+#: JSON keys masked in the golden capture, with the measured reason.
+#:
+#: elapsed_seconds is a wall-clock measurement.
+#:
+#: authority_head is a digest of the vault state, and the vault state includes
+#: the candidate staged through the MCP server, which has no clock injection:
+#: its created_at, recorded_at and proposal id come from the real clock.  Two
+#: runs of the SAME commit therefore print two different values (measured), and
+#: two runs without a candidate print the same value (also measured).  Masking
+#: it cannot hide a regression in the closed state, because it is not stable on
+#: the baseline against itself.
+MASKED_JSON_KEYS = ("elapsed_seconds", "authority_head")
+
+
+def _mask_paths(text: str, sandbox: Sandbox) -> str:
+    """Replace the sandbox paths with placeholders.
+
+    macOS resolves /var to /private/var; both spellings are masked so a
+    command that prints a resolved path compares equal to one that prints the
+    unresolved one.
+    """
+
+    for base, placeholder in (
+        (str(sandbox.root), "<ROOT>"),
+        (os.path.realpath(str(sandbox.root)), "<ROOT>"),
+        (str(sandbox.home), "<HOME>"),
+        (os.path.realpath(str(sandbox.home)), "<HOME>"),
+        (str(sandbox.vault), "<VAULT>"),
+        (os.path.realpath(str(sandbox.vault)), "<VAULT>"),
+    ):
+        text = text.replace(base, placeholder)
+    return text
+
+
+def _mask_json(value: Any) -> Any:
+    if isinstance(value, dict):
+        masked: dict[str, Any] = {}
+        for key, item in value.items():
+            if key in MASKED_JSON_KEYS:
+                masked[key] = "<MASKED>"
+            elif key in CANDIDATE_VOLATILE_FIELDS:
+                masked[key] = "<VOLATILE>"
+            else:
+                masked[key] = _mask_json(item)
+        return masked
+    if isinstance(value, list):
+        return [_mask_json(item) for item in value]
+    return value
+
+
+def normalize(text: str, sandbox: Sandbox) -> str:
+    """Mask the documented volatile parts of one command output."""
+
+    stripped = text.strip()
+    if stripped.startswith("{") or stripped.startswith("["):
+        try:
+            payload = json.loads(stripped)
+        except json.JSONDecodeError:
+            return _mask_paths(text, sandbox)
+        rendered = json.dumps(_mask_json(payload), ensure_ascii=False, indent=2, sort_keys=True)
+        return _mask_paths(rendered, sandbox)
+    return _mask_paths(text, sandbox)
+
+
+def capture_step(run: Run, sandbox: Sandbox) -> dict[str, Any]:
+    """One normalized step: exit code, stdout and stderr."""
+
+    return {
+        "rc": run.rc,
+        "out": normalize(run.out, sandbox),
+        "err": normalize(run.err, sandbox),
+    }
