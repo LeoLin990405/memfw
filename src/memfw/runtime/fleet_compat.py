@@ -3349,13 +3349,21 @@ class FleetCompatEngine:
             reason = ""
             try:
                 av = loaded.provider.available()
-                avail = bool(getattr(av, "ok", True))
+                # Availability.ok is a constructor. The boolean field is available.
+                avail = bool(getattr(av, "available", True))
                 if not avail:
                     raw_reason = str(getattr(av, "reason", "") or "unavailable")
-                    reason = _sanitize_err(raw_reason, self._root, repository.root)
+                    reason = _safe_health_label(
+                        _sanitize_err(raw_reason, self._root, repository.root),
+                        default="unavailable",
+                    )
             except Exception:
                 avail = False
                 reason = "unavailable"
+            if not avail:
+                issue = f"unavailable:{reason or 'unavailable'}"
+                if issue not in issues:
+                    issues.append(issue)
             adapter_summaries.append(
                 {
                     "name": name,
