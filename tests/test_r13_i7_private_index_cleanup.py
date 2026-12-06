@@ -2,15 +2,19 @@
 
 from __future__ import annotations
 
+import multiprocessing
 import os
+import time
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
 from unittest.mock import patch
 
 import pytest
 
 from memfw.attachments.proxies import (
     drop_proxy_index_file,
+    private_index_in_use,
     proxy_index_file,
     register_live_private_index,
     release_live_private_index,
@@ -26,6 +30,49 @@ def _private(shared: Path) -> Path:
 
 def _unpublished(shared: Path, token: str = "deadbeefdeadbeef") -> Path:
     return shared.with_name(f".{shared.name}.{token}.tmp")
+
+
+def _lease(index: Path) -> Path:
+    return index.with_name(index.name + ".live")
+
+
+def _plant_lease(index: Path, pid: int, *, age_s: float = 0) -> Path:
+    lease = _lease(index)
+    fd = os.open(lease, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    os.write(fd, f"{pid}\n".encode("ascii"))
+    os.close(fd)
+    if age_s:
+        stamp = time.time() - age_s
+        os.utime(lease, (stamp, stamp))
+    return lease
+
+
+def _child_rebuild(root: str, home: str, started: Any, release: Any) -> None:
+    """Rebuild in a spawned process and pause while the unpublished temp exists."""
+
+    os.environ["HOME"] = home
+    from memfw.core.repository import Repository
+    from memfw.index import proxies as proxy_module
+    from memfw.index.proxies import ProxyIndex, proxy_index_path
+
+    repository = Repository(root)
+    index = ProxyIndex(proxy_index_path(repository, home=Path(home)))
+    real_fsync = os.fsync
+    paused = False
+
+    def fsync(fd: int) -> None:
+        nonlocal paused
+        if not paused:
+            temps = list(index.path.parent.glob(f".{index.path.name}.*.tmp"))
+            if len(temps) == 1:
+                paused = True
+                started.set()
+                if not release.wait(90):
+                    raise RuntimeError("parent did not release the rebuild")
+        real_fsync(fd)
+
+    proxy_module.os.fsync = fsync
+    index.rebuild(repository, today=datetime.now(UTC).date())
 
 
 def test_failed_unlink_is_retried_and_a_live_file_is_kept(
@@ -161,5 +208,110 @@ def test_in_progress_tmp_survives_a_concurrent_retry(
         count = index.rebuild(repo, today=today)
     assert count > 0
     assert seen and not seen[0].exists()
+    assert not _lease(seen[0]).exists()
     assert index.path.is_file()
     assert index.ephemeral is None
+
+
+def test_other_process_lease_blocks_cleanup_until_the_owner_is_gone(tmp_path: Path) -> None:
+    shared = tmp_path / "proxy-index.sqlite"
+    shared.parent.mkdir(parents=True, exist_ok=True)
+    temporary = _unpublished(shared)
+    temporary.write_text("open", encoding="utf-8")
+    # pid 1 exists, and this user cannot signal it. That still counts as alive.
+    lease = _plant_lease(temporary, 1)
+    assert private_index_in_use(temporary)
+    retry_abandoned_private_indexes(shared)
+    assert temporary.is_file()
+    assert lease.is_file()
+    release_live_private_index(temporary)
+    assert temporary.is_file()
+    assert lease.read_bytes() == b"1\n"
+    assert register_live_private_index(temporary) is False
+    assert lease.read_bytes() == b"1\n"
+
+    lease.unlink()
+    _plant_lease(temporary, 2**22)
+    assert not private_index_in_use(temporary)
+    retry_abandoned_private_indexes(shared)
+    assert not temporary.exists()
+    assert not _lease(temporary).exists()
+
+
+def test_live_owner_older_than_two_minutes_is_not_protected(tmp_path: Path) -> None:
+    shared = tmp_path / "proxy-index.sqlite"
+    shared.parent.mkdir(parents=True, exist_ok=True)
+    temporary = _unpublished(shared)
+    temporary.write_text("stuck", encoding="utf-8")
+    _plant_lease(temporary, 1, age_s=121)
+    assert not private_index_in_use(temporary)
+    retry_abandoned_private_indexes(shared)
+    assert not temporary.exists()
+    assert not _lease(temporary).exists()
+
+
+def test_crashed_owner_lease_is_reclaimed_by_the_next_search(tmp_path: Path) -> None:
+    shared = tmp_path / "proxy-index.sqlite"
+    shared.parent.mkdir(parents=True, exist_ok=True)
+    temporary = _unpublished(shared)
+    temporary.write_bytes(b"not sqlite")
+    lease = _plant_lease(temporary, 2**22)
+    assert lease.is_file()
+    retry_abandoned_private_indexes(shared)
+    assert not temporary.exists()
+    assert not lease.exists()
+
+
+def test_unreadable_lease_is_kept_until_a_new_builder_claims_it(tmp_path: Path) -> None:
+    shared = tmp_path / "proxy-index.sqlite"
+    shared.parent.mkdir(parents=True, exist_ok=True)
+    temporary = _unpublished(shared)
+    temporary.write_text("open", encoding="utf-8")
+    lease = _lease(temporary)
+    lease.write_bytes(b"nope")
+    assert private_index_in_use(temporary)
+    retry_abandoned_private_indexes(shared)
+    assert temporary.is_file()
+    assert lease.is_file()
+    assert register_live_private_index(temporary) is True
+    assert lease.read_bytes() == f"{os.getpid()}\n".encode("ascii")
+    release_live_private_index(temporary)
+    retry_abandoned_private_indexes(shared)
+    assert not temporary.exists()
+    assert not lease.exists()
+
+
+def test_other_process_cannot_delete_an_index_while_rebuild_holds_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    repo_root = Path(__file__).resolve().parents[1]
+    monkeypatch.setenv("PYTHONPATH", str(repo_root))
+    repo, _ids = _corpus(tmp_path)
+    _enable(repo)
+    index = ProxyIndex(proxy_index_path(repo, home=home))
+    context = multiprocessing.get_context("spawn")
+    started = context.Event()
+    release = context.Event()
+    proc = context.Process(
+        target=_child_rebuild,
+        args=(str(repo.root), str(home), started, release),
+    )
+    proc.start()
+    try:
+        assert started.wait(90)
+        temps = list(index.path.parent.glob(f".{index.path.name}.*.tmp"))
+        assert len(temps) == 1
+        assert _lease(temps[0]).is_file()
+        retry_abandoned_private_indexes(index.path)
+        assert temps[0].is_file()
+        assert _lease(temps[0]).is_file()
+    finally:
+        release.set()
+        proc.join(90)
+    assert proc.exitcode == 0
+    assert not temps[0].exists()
+    assert not _lease(temps[0]).exists()
+    assert index.path.is_file()

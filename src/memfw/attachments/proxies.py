@@ -31,8 +31,10 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 import threading
+import time
 from collections.abc import Iterable
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -500,14 +502,55 @@ def private_index_paths(shared: Path) -> list[Path]:
     return sorted(found)
 
 
-def register_live_private_index(path: Path) -> None:
-    with _private_index_lock:
-        _live_private_indexes.add(str(path))
+# A second process cannot see ``_live_private_indexes``. The on-disk mark is
+# ``<index>.live`` (pid plus a newline, mode 0600). Freshness is the file
+# mtime. Cleanup treats an unreadable mark as in use. A new builder may
+# replace a mark whose pid is dead, whose mtime is older than two minutes,
+# or whose body is not a pid line.
+_LIVE_LEASE_STALE_S = 120.0
+_LIVE_LEASE_SUFFIX = ".live"
+_PID_LINE = re.compile(rb"^[0-9]+\n$")
 
 
-def release_live_private_index(path: Path) -> None:
-    with _private_index_lock:
-        _live_private_indexes.discard(str(path))
+def _live_lease_path(index: Path) -> Path:
+    return index.with_name(index.name + _LIVE_LEASE_SUFFIX)
+
+
+def _read_live_lease(lease: Path) -> tuple[int, float] | None:
+    try:
+        body = lease.read_bytes()
+        started = lease.stat().st_mtime
+    except OSError:
+        return None
+    if _PID_LINE.fullmatch(body) is None:
+        return None
+    return int(body[:-1]), started
+
+
+def _write_live_lease(lease: Path, pid: int) -> None:
+    payload = f"{pid}\n".encode("ascii")
+    fd = os.open(lease, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        if os.write(fd, payload) != len(payload):
+            raise OSError("short lease write")
+    finally:
+        os.close(fd)
+    os.chmod(lease, 0o600)
+
+
+def _lease_holder_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        # The process exists, but it is not ours to signal.
+        return True
+    except OSError:
+        return False
+    return True
 
 
 def _private_index_in_use(path: Path) -> bool:
@@ -515,17 +558,138 @@ def _private_index_in_use(path: Path) -> bool:
         return str(path) in _live_private_indexes
 
 
+def private_index_in_use(path: Path) -> bool:
+    """True when this process, or a live unexpired ``.live`` mark, owns ``path``."""
+
+    if _private_index_in_use(path):
+        return True
+    lease = _live_lease_path(path)
+    holder = _read_live_lease(lease)
+    if holder is None:
+        try:
+            lease.stat()
+        except OSError:
+            return False
+        return True
+    pid, started = holder
+    age_s = time.time() - started
+    return _lease_holder_alive(pid) and age_s <= _LIVE_LEASE_STALE_S
+
+
+def try_claim_private_index(path: Path) -> bool:
+    """Own ``path`` for this process. False when another live owner is still fresh."""
+
+    key = str(path)
+    with _private_index_lock:
+        if key in _live_private_indexes:
+            return True
+    lease = _live_lease_path(path)
+    pid = os.getpid()
+
+    def _own() -> None:
+        with _private_index_lock:
+            _live_private_indexes.add(key)
+
+    payload = f"{pid}\n".encode("ascii")
+    for _ in range(2):
+        try:
+            fd = os.open(lease, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        except FileExistsError:
+            holder = _read_live_lease(lease)
+            if holder is not None and holder[0] == pid:
+                _write_live_lease(lease, pid)
+                _own()
+                return True
+            if (
+                holder is not None
+                and _lease_holder_alive(holder[0])
+                and (time.time() - holder[1]) <= _LIVE_LEASE_STALE_S
+            ):
+                return False
+            try:
+                lease.unlink()
+            except OSError:
+                return False
+            continue
+        else:
+            try:
+                if os.write(fd, payload) != len(payload):
+                    raise OSError("short lease write")
+            except OSError:
+                os.close(fd)
+                try:
+                    lease.unlink()
+                except OSError:
+                    return False
+                return False
+            os.close(fd)
+            try:
+                os.chmod(lease, 0o600)
+            except OSError:
+                try:
+                    lease.unlink()
+                except OSError:
+                    return False
+                return False
+            _own()
+            return True
+    return False
+
+
+def refresh_private_index_lease(path: Path) -> None:
+    """Bump the mtime of a ``.live`` mark this process owns."""
+
+    lease = _live_lease_path(path)
+    holder = _read_live_lease(lease)
+    if holder is None or holder[0] != os.getpid():
+        return
+    os.utime(lease, None)
+
+
+def register_live_private_index(path: Path) -> bool:
+    """Mark ``path`` in use. False when another live process already holds it."""
+
+    return try_claim_private_index(path)
+
+
+def release_live_private_index(path: Path) -> None:
+    """Drop this process's mark. A ``.live`` file owned by another pid stays."""
+
+    key = str(path)
+    with _private_index_lock:
+        _live_private_indexes.discard(key)
+    lease = _live_lease_path(path)
+    holder = _read_live_lease(lease)
+    if holder is not None and holder[0] != os.getpid():
+        return
+    try:
+        lease.unlink()
+    except OSError:
+        return
+
+
 def retry_abandoned_private_indexes(shared: Path) -> None:
-    """Delete private indexes whose request has finished. Leave a live one alone."""
+    """Delete private indexes whose request has finished. Leave a live one alone.
+
+    The sidecar is removed only after the index and its SQLite side files are
+    gone. A failed delete leaves the mark in place.
+    """
 
     for private in private_index_paths(shared):
-        if _private_index_in_use(private):
+        if private_index_in_use(private):
             continue
+        removed = True
         for suffix in ("", "-wal", "-shm", "-journal"):
             try:
                 Path(f"{private}{suffix}").unlink(missing_ok=True)
             except OSError:
-                continue
+                removed = False
+        if not removed:
+            continue
+        try:
+            _live_lease_path(private).unlink(missing_ok=True)
+        except OSError:
+            continue
 
 
 def drop_proxy_index_file(root: Path, *, home: Path | None = None) -> bool:
@@ -537,7 +701,7 @@ def drop_proxy_index_file(root: Path, *, home: Path | None = None) -> bool:
 
     path = proxy_index_file(root, home=home)
     existed = path.exists() or any(
-        private.is_file() and not _private_index_in_use(private)
+        private.is_file() and not private_index_in_use(private)
         for private in private_index_paths(path)
     )
     retry_abandoned_private_indexes(path)
@@ -576,7 +740,7 @@ def proxy_purge_residue(
     ]
     index_path = proxy_index_file(host.root)
     private_left = any(
-        private.is_file() and not _private_index_in_use(private)
+        private.is_file() and not private_index_in_use(private)
         for private in private_index_paths(index_path)
     )
     if index_path.exists() or private_left:

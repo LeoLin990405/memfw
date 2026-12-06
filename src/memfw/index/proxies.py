@@ -52,6 +52,7 @@ import json
 import os
 import secrets
 import sqlite3
+import time
 from collections.abc import Callable, Iterable
 from contextlib import closing
 from dataclasses import dataclass
@@ -59,16 +60,17 @@ from datetime import date, datetime
 from pathlib import Path
 from typing import Any, Final
 
-from filelock import FileLock
+from filelock import FileLock, Timeout
 
 from ..attachments.proxies import (
     PROXY_INDEX_KIND,
     ProxyRecord,
-    _private_index_in_use,
     drop_proxy_index_file,
+    private_index_in_use,
     private_index_paths,
     proxy_index_file,
     proxy_log,
+    refresh_private_index_lease,
     register_live_private_index,
     release_live_private_index,
 )
@@ -126,7 +128,7 @@ def proxy_index_residue(
     path = proxy_index_path(repository, home=home)
     total = _proxy_index_residue_at(path, attachment_id) if path.is_file() else 0
     for private in private_index_paths(path):
-        if private.is_file() and not _private_index_in_use(private):
+        if private.is_file() and not private_index_in_use(private):
             total += _proxy_index_residue_at(private, attachment_id)
     return total
 
@@ -374,11 +376,14 @@ class ProxyIndex:
         )
         ensure_private_dir(self.path.parent, vault_root=repository.root)
         connection: sqlite3.Connection | None = None
+        private_held: Path | None = None
         try:
-            # Register before the file exists. The next search deletes abandoned
-            # temps at entry, so this request's file stays live until publish
-            # or discard. A crash drops the in-memory mark and the file is retried.
-            register_live_private_index(temporary)
+            # The ``.live`` mark exists before the SQLite name. Another process's
+            # search can otherwise unlink an open temp: on macOS that removes the
+            # directory entry, and the later replace fails. A lost claim stops
+            # this build instead of taking the other process's file.
+            if not register_live_private_index(temporary):
+                raise RuntimeError("proxy_index_lease_lost")
             os.close(os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
             connection = sqlite3.connect(temporary)
             connection.execute("PRAGMA journal_mode=DELETE")
@@ -396,6 +401,7 @@ class ProxyIndex:
                 f"fts5(ref UNINDEXED, text, tokenize='{tokenizer}')"
             )
             count = 0
+            lease_beat = time.monotonic()
             for record, attachment in rows:
                 level = record.effective_level(attachment)
                 for index, item in enumerate(record.segments, start=1):
@@ -420,6 +426,10 @@ class ProxyIndex:
                         "INSERT INTO proxy_segments (ref, text) VALUES (?,?)", (ref, searchable)
                     )
                     count += 1
+                    now = time.monotonic()
+                    if now - lease_beat >= 30:
+                        refresh_private_index_lease(temporary)
+                        lease_beat = now
             connection.executemany(
                 "INSERT INTO proxy_meta VALUES (?,?)",
                 [
@@ -437,45 +447,59 @@ class ProxyIndex:
                 os.fsync(stream.fileno())
             # Builders prepare separate SQLite files. Only publication is serialized:
             # a superseded builder must finish its cleanup before its successor renames.
-            with FileLock(f"{self.path}.publish.lock", mode=0o600):
-                events_ok = events_current()
-                generation_ok = generation_current()
-                if events_ok and generation_ok:
-                    os.replace(temporary, self.path)
-                    release_live_private_index(temporary)
-                    if events_current() and generation_current():
-                        return count
-                    if events_current() and vault_yaml is not None and count > 0:
-                        # The YAML generation moved after rename. The events did
-                        # not, so answer this request from a private file and
-                        # do not leave that generation on the shared path.
-                        private = self.path.with_name(
-                            f".{self.path.name}.{secrets.token_hex(8)}.private"
-                        )
-                        os.replace(self.path, private)
-                        register_live_private_index(private)
-                        self.ephemeral = private
-                        return count
-                    # Purge appends its event before dropping the index. A purge
-                    # between the first check and rename must not leave its text behind.
-                    for suffix in ("", "-wal", "-shm", "-journal"):
-                        Path(f"{self.path}{suffix}").unlink(missing_ok=True)
-                    return 0
-                # The accepted request's YAML moved, but the events did not.
-                # Answer from the temporary index and leave the shared file alone.
-                if events_ok and vault_yaml is not None and count > 0:
-                    register_live_private_index(temporary)
-                    self.ephemeral = temporary
-                    return count
-                release_live_private_index(temporary)
-                temporary.unlink()
-                return 0
+            # Refresh while waiting so a long lock queue cannot expire the mark.
+            while True:
+                refresh_private_index_lease(temporary)
+                try:
+                    with FileLock(f"{self.path}.publish.lock", timeout=30, mode=0o600):
+                        refresh_private_index_lease(temporary)
+                        events_ok = events_current()
+                        generation_ok = generation_current()
+                        if events_ok and generation_ok:
+                            os.replace(temporary, self.path)
+                            release_live_private_index(temporary)
+                            if events_current() and generation_current():
+                                return count
+                            if events_current() and vault_yaml is not None and count > 0:
+                                # The YAML generation moved after rename. The events did
+                                # not, so answer this request from a private file and
+                                # do not leave that generation on the shared path.
+                                private = self.path.with_name(
+                                    f".{self.path.name}.{secrets.token_hex(8)}.private"
+                                )
+                                if not register_live_private_index(private):
+                                    raise RuntimeError("proxy_index_lease_lost")
+                                private_held = private
+                                os.replace(self.path, private)
+                                self.ephemeral = private
+                                private_held = None
+                                return count
+                            # Purge appends its event before dropping the index. A purge
+                            # between the first check and rename must not leave its text
+                            # behind.
+                            for suffix in ("", "-wal", "-shm", "-journal"):
+                                Path(f"{self.path}{suffix}").unlink(missing_ok=True)
+                            return 0
+                        # The accepted request's YAML moved, but the events did not.
+                        # Answer from the temporary index and leave the shared file alone.
+                        if events_ok and vault_yaml is not None and count > 0:
+                            if not register_live_private_index(temporary):
+                                raise RuntimeError("proxy_index_lease_lost")
+                            self.ephemeral = temporary
+                            return count
+                        release_live_private_index(temporary)
+                        temporary.unlink()
+                        return 0
+                except Timeout:
+                    continue
         except BaseException:
             if connection is not None:
                 connection.close()
             self.discard_ephemeral()
             release_live_private_index(temporary)
             temporary.unlink(missing_ok=True)
+            if private_held is not None:
+                release_live_private_index(private_held)
             raise
 
     def search(

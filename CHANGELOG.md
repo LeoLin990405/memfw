@@ -72,6 +72,11 @@ projections out of the vault; see the 0.4.0
 - A failed delete of an unpublished attachment proxy index, the hidden file
   named with a 16-hex token and a `.tmp` suffix, is retried by the next search,
   purge, and recover. A file still serving a request is left alone.
+- An attachment proxy index that another live process is still building or
+  serving is not deleted by search, purge, or recover. The owner holds an
+  exclusive `.live` mark beside the file and refreshes it while the build
+  runs. A dead owner, or a mark older than two minutes, leaves the file for
+  the next search.
 
 ### Upgrade notes
 
