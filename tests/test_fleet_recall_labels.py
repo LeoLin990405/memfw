@@ -655,3 +655,52 @@ def test_relevant_only_with_keep_matches_full(tmp_path: Path) -> None:
     assert narrowed == full
     assert full["m-run"] == ("open_question:q-public", CONFLICTED)
     assert all(QUESTION not in " ".join(labels) for labels in full.values())
+
+
+def test_non_ascii_concepts_are_prefiltered_too(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    concept = "concept:端口"
+    repository = Repository(tmp_path / "vault")
+    repository.init()
+    repository.add("A", "a", memory_id="m-a", about=[concept], privacy="public")
+    repository.add(
+        "Q", "q", memory_id=QUESTION, about=[concept], privacy="public",
+        memory_type=OPEN_QUESTION_TYPE, open_question={"question": "which", "conflicts": []},
+    )
+    for index in range(20):
+        repository.add(
+            f"Other {index}", "other", memory_id=f"q-other-{index}",
+            about=[f"concept:其他-{index}"], privacy="public", memory_type=OPEN_QUESTION_TYPE,
+            open_question={"question": f"other {index}", "conflicts": []},
+        )
+    _indexed(repository)
+    parsed: list[str] = []
+    real_get = Repository.get
+
+    def counting_get(self: Repository, memory_id: str) -> Any:
+        parsed.append(memory_id)
+        return real_get(self, memory_id)
+
+    monkeypatch.setattr(Repository, "get", counting_get)
+    labels = open_question_labels_for(
+        repository, ["m-a"], FilterPolicy(tenant=""), now=datetime.now(UTC), relevant_only=True,
+    )
+    assert labels == {"m-a": (OPEN,)}
+    assert not [memory_id for memory_id in parsed if memory_id.startswith("q-other-")]
+
+
+def test_escaped_question_file_is_still_parsed(tmp_path: Path) -> None:
+    repository = _vault(tmp_path)
+    path = repository.root / "memories" / f"{QUESTION}.md"
+    text = path.read_text(encoding="utf-8")
+    assert "- concept:zorbix-port\n" in text and "  - m-a\n  - m-b\n" in text
+    text = text.replace("- concept:zorbix-port\n", '- "concept:zorbix\\x2dport"\n')
+    text = text.replace("  - m-a\n  - m-b\n", '  - "m\\x2da"\n  - "m\\x2db"\n')
+    path.write_text(text, encoding="utf-8")
+    _indexed(repository)
+    labels = open_question_labels_for(
+        repository, ["m-a", "m-b"], FilterPolicy(tenant=""), now=datetime.now(UTC),
+        relevant_only=True,
+    )
+    assert labels == {"m-a": (OPEN, CONFLICTED), "m-b": (OPEN, CONFLICTED)}

@@ -865,14 +865,15 @@ def open_question_labels_for(
             )
 
         needles = concepts | hit_ids
-        # A relevant question's file holds one of these strings verbatim, unless
-        # YAML escaped or folded it; only plain ASCII without whitespace is
-        # matched on bytes, anything else falls back to parsing every question.
-        if all(needle.isascii() and not any(ch.isspace() for ch in needle) for needle in needles):
-            encoded = tuple(needle.encode("ascii") for needle in needles)
+        # A relevant question's file holds one of these strings verbatim as UTF-8
+        # (memfw writes YAML unescaped and never folds a value without spaces).
+        # A value with whitespace may be folded: then every question is parsed.
+        # A file with a backslash may hold an escaped value: it is parsed too.
+        if all(not any(ch.isspace() for ch in needle) for needle in needles):
+            encoded = tuple(needle.encode("utf-8") for needle in needles)
 
             def prefilter(raw: bytes) -> bool:
-                return any(needle in raw for needle in encoded)
+                return b"\\" in raw or any(needle in raw for needle in encoded)
 
     index = open_question_index(
         repository, policy, now=now, keep=keep, lifecycle=lifecycle,
