@@ -69,6 +69,9 @@ projections out of the vault; see the 0.4.0
 - Derived projections check the filesystem identity of the actual destination
   directory before creating files or changing modes. Default cache paths use the
   physical home directory and support existing cache links outside the vault.
+- A failed delete of an unpublished attachment proxy index, the hidden file
+  named with a 16-hex token and a `.tmp` suffix, is retried by the next search,
+  purge, and recover. A file still serving a request is left alone.
 
 ### Upgrade notes
 

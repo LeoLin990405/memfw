@@ -475,13 +475,29 @@ _private_index_lock = threading.Lock()
 _live_private_indexes: set[str] = set()
 
 
+# ``secrets.token_hex(8)`` is 16 lowercase hex digits. Markdown sidecars and
+# other scratch files in the same directory do not use this shape.
+_UNPUBLISHED_INDEX_TOKEN = re.compile(r"^[0-9a-f]{16}$")
+
+
 def private_index_paths(shared: Path) -> list[Path]:
-    """Request-private proxy indexes beside ``shared``."""
+    """Request-private proxy indexes beside ``shared``.
+
+    A file retracted after publish ends in ``.private``. An unpublished build
+    that outlived its request is ``.{name}.{16 hex}.tmp``. Other ``*.tmp``
+    names, including markdown sidecars, are not indexes.
+    """
 
     parent = shared.parent
     if not parent.is_dir():
         return []
-    return sorted(parent.glob(f".{shared.name}.*.private"))
+    found = list(parent.glob(f".{shared.name}.*.private"))
+    prefix = f".{shared.name}."
+    for path in parent.glob(f".{shared.name}.*.tmp"):
+        token = path.name[len(prefix) :].removesuffix(".tmp")
+        if _UNPUBLISHED_INDEX_TOKEN.fullmatch(token):
+            found.append(path)
+    return sorted(found)
 
 
 def register_live_private_index(path: Path) -> None:

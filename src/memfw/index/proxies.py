@@ -375,6 +375,10 @@ class ProxyIndex:
         ensure_private_dir(self.path.parent, vault_root=repository.root)
         connection: sqlite3.Connection | None = None
         try:
+            # Register before the file exists. The next search deletes abandoned
+            # temps at entry, so this request's file stays live until publish
+            # or discard. A crash drops the in-memory mark and the file is retried.
+            register_live_private_index(temporary)
             os.close(os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
             connection = sqlite3.connect(temporary)
             connection.execute("PRAGMA journal_mode=DELETE")
@@ -438,6 +442,7 @@ class ProxyIndex:
                 generation_ok = generation_current()
                 if events_ok and generation_ok:
                     os.replace(temporary, self.path)
+                    release_live_private_index(temporary)
                     if events_current() and generation_current():
                         return count
                     if events_current() and vault_yaml is not None and count > 0:
@@ -462,12 +467,14 @@ class ProxyIndex:
                     register_live_private_index(temporary)
                     self.ephemeral = temporary
                     return count
+                release_live_private_index(temporary)
                 temporary.unlink()
                 return 0
         except BaseException:
             if connection is not None:
                 connection.close()
             self.discard_ephemeral()
+            release_live_private_index(temporary)
             temporary.unlink(missing_ok=True)
             raise
 
