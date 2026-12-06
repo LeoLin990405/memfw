@@ -81,6 +81,11 @@ BM25S_DATA_DIR: Final = Path(".local") / "share" / "memfw" / "adapters" / "bm25s
 #: Candidate status written on a pending candidate that references a deleted memory.
 TARGET_DELETED: Final = "target-deleted"
 TARGET_DELETED_KEY: Final = "target_deleted"
+#: Explicit ``status`` values that settle a candidate (anything else stays pending,
+#: so an unknown status is still marked and counted: fail closed).
+SETTLED_STATUSES: Final = frozenset(
+    {"approved", "rejected", "quarantined", "applied", "expired", "deployed", TARGET_DELETED}
+)
 #: ``_candidates`` subdirectories that are not pending candidates for a memory:
 #: deletion requests, dream rejections, and settled review outcomes
 #: (``meta.review_batch`` approved/rejected, ``meta.staging`` quarantine).
@@ -571,7 +576,7 @@ def effective_status(frontmatter: Mapping[str, Any], parsed: str) -> str:
     metadata = frontmatter.get("metadata")
     for source in (frontmatter, metadata if isinstance(metadata, Mapping) else {}):
         value = source.get("status")
-        if isinstance(value, str) and value.strip() and value.strip().lower() != "pending":
+        if isinstance(value, str) and value.strip().lower() in SETTLED_STATUSES:
             return value.strip().lower()
     return parsed
 
@@ -701,6 +706,7 @@ __all__ = [
     "CATALOG_DEFAULT",
     "REGISTRY_FORMAT",
     "RELATED_DEFAULT",
+    "SETTLED_STATUSES",
     "SWITCH_KEY",
     "SWITCH_SECTION",
     "TARGET_DELETED",

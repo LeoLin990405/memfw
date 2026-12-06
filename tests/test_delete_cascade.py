@@ -736,3 +736,11 @@ def test_delete_without_derived_stores_writes_nothing_under_home(
     before = sorted(p.relative_to(home) for p in home.rglob("*"))
     repository.delete(TARGET)
     assert sorted(p.relative_to(home) for p in home.rglob("*")) == before
+
+
+def test_unknown_explicit_status_still_counts_as_pending(tmp_path: Path, home: Path) -> None:
+    repository = _vault(tmp_path)
+    draft = _candidate(repository, "c-draft", [TARGET], "draft body")
+    draft.write_text(draft.read_text().replace("---\n", "---\nstatus: draft\n", 1))
+    repository.delete(TARGET)
+    assert read_candidate(draft).status == cascade.TARGET_DELETED
