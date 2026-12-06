@@ -1,0 +1,13 @@
+[
+  {
+    "name": "kernel-or-tokens",
+    "memory": true,
+    "bm25s": true,
+    "qdrant": false,
+    "multihop": false,
+    "fusion": "fill",
+    "weights": {},
+    "rerank": false,
+    "query_shape": "or_tokens"
+  }
+]
