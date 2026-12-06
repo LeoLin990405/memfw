@@ -134,6 +134,9 @@ projections out of the vault; see the 0.4.0
 - Fleet recall `since` does not filter the remote notes source. That gateway
   accepts only `query` and `limit`. Filtering it is 0.8.2 work, with the OKF
   case-insensitive volume collision and the four script-path exemptions.
+- While an attachment index is moving to a private path, a reader that already
+  chose the shared path can see one empty page. A later retry sees the new
+  generation. This remains a known limitation of the retract window.
 
 ## [0.8.0] — 2026-12-01
 
