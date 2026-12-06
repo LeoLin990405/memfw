@@ -2013,7 +2013,12 @@ def resolve(
         document = entry.document
         join = join_meta(document.id, document.tags, meta)
         if join.status != "ok":
-            documents.append(_withheld_record(document.id, join, hit))
+            withheld = _withheld_record(document.id, join, hit)
+            if unified_on:
+                # A joined absent or null row carries this internal key. A
+                # non-ok join keeps the same key and stores no level.
+                withheld["admission_unified_level"] = None
+            documents.append(withheld)
             continue
         record = joined_record(document, join, policy)
         if unified_on:
