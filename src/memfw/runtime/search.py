@@ -1374,6 +1374,7 @@ def memory_search(
     cjk_short_admission: readonly.CjkShortAdmission | None = None,
     vault_yaml: VaultYamlSnapshot | None = None,
     shadow_keep: Callable[[MemoryDocument], bool] | None = None,
+    shadow_log_runner: Any | None = None,
 ) -> dict[str, Any]:
     """One ``memory_search`` call on the caller's open vault.
 
@@ -1408,6 +1409,7 @@ def memory_search(
             cjk_short_admission=cjk_short_admission,
             vault_yaml=vault_yaml,
             shadow_keep=shadow_keep,
+            shadow_log_runner=shadow_log_runner,
         )
         if _is_fatal_embedder_mismatch(two_stage_payload):
             _attach_scope_rows(two_stage_payload, doc_scope, None)
@@ -1433,6 +1435,7 @@ def memory_search(
                 cjk_short_admission=cjk_short_admission,
                 vault_yaml=vault_yaml,
                 shadow_keep=shadow_keep,
+                shadow_log_runner=shadow_log_runner,
             )
             if _is_fatal_embedder_mismatch(events_payload):
                 two_stage_payload["results"] = []
@@ -1629,6 +1632,7 @@ def _search_two_stage(
     change_event_mode: str = "exclude",
     cjk_short_admission: readonly.CjkShortAdmission | None = None,
     shadow_keep: Callable[[MemoryDocument], bool] | None = None,
+    shadow_log_runner: Any | None = None,
 ) -> dict[str, Any]:
     """``mode=two_stage``: recall through the coordinator, then build rows.
 
@@ -1668,6 +1672,8 @@ def _search_two_stage(
         recall_kwargs["cjk_short_admission"] = cjk_short_admission
     if shadow_keep is not None:
         recall_kwargs["shadow_keep"] = shadow_keep
+    if shadow_log_runner is not None:
+        recall_kwargs["shadow_log_runner"] = shadow_log_runner
     outcome = runtime.recall(
         repository,
         query,

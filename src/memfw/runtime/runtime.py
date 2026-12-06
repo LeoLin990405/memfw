@@ -646,6 +646,7 @@ class Runtime:
         repository: Repository | None = None,
         vault_yaml: VaultYamlSnapshot | None = None,
         shadow_keep: Callable[[MemoryDocument], bool] | None = None,
+        shadow_log_runner: Any | None = None,
     ) -> dict[str, Any]:
         """``memory_search``: check the arguments, open the vault, run ``mode``.
 
@@ -715,6 +716,7 @@ class Runtime:
             cjk_short_admission=cjk_short_admission,
             vault_yaml=vault_yaml,
             shadow_keep=shadow_keep,
+            shadow_log_runner=shadow_log_runner,
         )
         accounting = count_vault_searchable(
             self._visible_vault_documents(repository, vault_yaml=vault_yaml)
@@ -1345,6 +1347,7 @@ class Runtime:
         cjk_short_admission: CjkShortAdmission | None = None,
         vault_yaml: VaultYamlSnapshot | None = None,
         shadow_keep: Callable[[MemoryDocument], bool] | None = None,
+        shadow_log_runner: Any | None = None,
     ) -> RecallOutcome:
         """Run the ``two_stage`` providers through the coordinator.
 
@@ -1612,6 +1615,7 @@ class Runtime:
             wiring, repository, query, source, [hit.memory_id for hit in result.hits],
             result.labels.degraded, started=started, timeout=total_timeout,
             evaluate=evaluate_shadow, keep=shadow_keep, vault_yaml=vault_yaml,
+            log_runner=shadow_log_runner,
         )
         answered = set(result.labels.providers)
         seen = {name: captured[name] for name in list(captured) if name in answered}
@@ -1660,6 +1664,7 @@ class Runtime:
         keep: Callable[[MemoryDocument], bool] | None = None,
         vault_yaml: VaultYamlSnapshot | None = None,
         may_append: Callable[[], bool] | None = None,
+        log_runner: Any | None = None,
     ) -> bool | None:
         """Report whether the on-mode trace was written, or schedule a shadow job."""
         if wiring.shadow_log is None or wiring.adapter_mode == "off":
@@ -1667,6 +1672,11 @@ class Runtime:
         from .recall_shadow import warn_recall_shadow_failure
 
         if wiring.adapter_mode == "on":
+            if log_runner is not None:
+                return self._write_on_mode_log_bounded(
+                    wiring, repository, query, source, ids, degraded, started, timeout, keep,
+                    vault_yaml=vault_yaml, log_runner=log_runner,
+                )
             return self._write_recall_shadow(
                 wiring, repository, query, source, ids, degraded, started, keep,
                 may_append=may_append, vault_yaml=vault_yaml,
@@ -1778,6 +1788,51 @@ class Runtime:
             self._drain_recall_shadow = drain
             start()
         return None
+
+    def _write_on_mode_log_bounded(
+        self,
+        wiring: RecallWiring,
+        repository: Repository,
+        query: str,
+        source: str,
+        ids: Sequence[str],
+        failures: Mapping[str, str],
+        started: float,
+        timeout: float,
+        keep: Callable[[MemoryDocument], bool] | None,
+        *,
+        vault_yaml: VaultYamlSnapshot | None,
+        log_runner: Any,
+    ) -> bool:
+        """Queue an on-mode trace on the shared runner and stop waiting at the deadline."""
+
+        from .recall_shadow import warn_recall_shadow_failure
+
+        deadline = started + min(timeout, wiring.timeout_for("shadow", timeout))
+        if time.monotonic() >= deadline:
+            warn_recall_shadow_failure("timeout")
+            return False
+
+        def may_append() -> bool:
+            return time.monotonic() < deadline
+
+        total_limit = wiring.max_inflight if wiring.max_inflight_set else None
+        pending = log_runner.submit(
+            lambda: self._write_recall_shadow(
+                wiring, repository, query, source, ids, failures, started, keep,
+                may_append=may_append, vault_yaml=vault_yaml,
+            ),
+            key="search:shadow_log",
+            total_limit=total_limit,
+        )
+        status, written = pending.wait(deadline)
+        if status != "ok":
+            warn_recall_shadow_failure(status)
+            return False
+        if not written:
+            warn_recall_shadow_failure("timeout" if not may_append() else "error")
+            return False
+        return True
 
     def _write_recall_shadow(
         self,
