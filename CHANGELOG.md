@@ -52,7 +52,11 @@ projections out of the vault; see the 0.4.0
   A resolve filter whose clearance names `public`, `shared`, or
   `local-private` uses that missing-key level, so it does not keep a body
   the export withheld. A clearance of only `none` stays on the catalogue
-  verdict. The strings `none` and `null` stay catalogue spellings of public.
+  verdict. A clearance that also says `none` expands it to `public` and
+  `shared` before that check, so `{none, local-private}` keeps a missing
+  key whose legacy default is public or shared. Off-host still drops a
+  stamped `local-private`. The strings `none` and `null` stay catalogue
+  spellings of public.
   `memfw privacy
   audit` prints how many memories a remote clearance would lose under the new
   reading. Malformed values are included in that count.

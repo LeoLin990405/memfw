@@ -572,3 +572,130 @@ def test_catalog_resolve_filter_matches_export_for_an_absent_key(
     assert filter_decision(by_id[shown_id], remote)[0] is None
     assert filter_decision(by_id[absent_id], local)[0] is None
     assert by_id[absent_id]["admission_unified_level"] == "local-private"
+
+
+def test_wide_none_clearance_keeps_a_legacy_visible_missing_key(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """``{none, local-private}`` allows every storable level.
+
+    Catalog admission expands ``none`` to ``public`` and ``shared``. A missing
+    key or YAML null whose vault default is one of those levels is written by
+    export and must stay in ``filter_decision``. ``{none}`` alone and
+    ``{public, shared}`` keep that same body. Off-host still drops a stamped
+    ``local-private``.
+    """
+
+    monkeypatch.setenv("MEMFW_CATALOG_ADMIT_QMD", "1")
+    monkeypatch.delenv("MEMFW_CATALOG_DB", raising=False)
+    moment = datetime(2026, 12, 5, tzinfo=UTC)
+    wide = FilterSettings(clearance=frozenset({"none", "local-private"}), now=moment)
+    only_none = FilterSettings(clearance=frozenset({"none"}), now=moment)
+    remote = FilterSettings(clearance=frozenset({"public", "shared"}), now=moment)
+
+    for legacy in ("public", "shared"):
+        root = tmp_path / legacy
+        repository = Repository(root / "vault")
+        repository.init()
+        config = repository.read_config()
+        config["legacy_privacy_default"] = legacy
+        repository.configure(config)
+        forms = {
+            "absent": None,
+            "null": "privacy: null",
+            "shown": "privacy: public",
+            "spelling": "privacy: none",
+        }
+        ids = {name: _stable_id(f"{legacy}-{name}.md") for name in forms}
+        for name, line in forms.items():
+            repository.add(
+                f"{legacy} {name}",
+                f"wide-clearance-{legacy}-{name}-marker",
+                memory_id=ids[name],
+                tags=[f"fleet_path:{legacy}-{name}.md"],
+                privacy="public",
+            )
+            if line != "privacy: public":
+                _rewrite_privacy(repository, ids[name], line)
+        meta = root / "status" / "memory-meta-index.json"
+        meta.parent.mkdir(parents=True, exist_ok=True)
+        meta.write_text(
+            json.dumps(
+                {
+                    "generated_at": "2026-12-05T00:00:00Z",
+                    "root": "/synthetic/files",
+                    "stats": {"items": len(forms)},
+                    "items": [
+                        {
+                            "path": f"{legacy}-{name}.md",
+                            "lifecycle": "active",
+                            "privacy": "public" if name in {"shown", "spelling"} else None,
+                            "scope": "fleet",
+                        }
+                        for name in forms
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        projected = export_projection(
+            repository.root,
+            root / "projection",
+            policy=ProjectionPolicy(skip_privacy=("local-private", "unknown")),
+            lifecycle_source=meta,
+            now=moment,
+            off_host=True,
+        )
+        manifest = json.loads(Path(projected["manifest_path"]).read_text(encoding="utf-8"))
+        exported = {item["id"] for item in manifest["documents"]}
+        assert exported == set(ids.values()), legacy
+        payload = resolve(repository.root, list(ids.values()), lifecycle_source=meta)
+        by_id = {item["id"]: item for item in payload["documents"]}
+        for name in forms:
+            record = by_id[ids[name]]
+            assert filter_decision(record, wide)[0] is None, (legacy, name)
+            assert filter_decision(record, wide, off_host=True)[0] is None, (legacy, name)
+            assert filter_decision(record, only_none)[0] is None, (legacy, name)
+            assert filter_decision(record, remote)[0] is None, (legacy, name)
+        for name in ("absent", "null"):
+            assert by_id[ids[name]]["admission_unified_level"] == legacy
+        for name in ("shown", "spelling"):
+            assert "admission_unified_level" not in by_id[ids[name]]
+
+    repository = Repository(tmp_path / "default" / "vault")
+    repository.init()
+    absent_id = _stable_id("default-absent.md")
+    repository.add(
+        "Default absent",
+        "wide-clearance-default-absent-marker",
+        memory_id=absent_id,
+        tags=["fleet_path:default-absent.md"],
+        privacy="public",
+    )
+    _rewrite_privacy(repository, absent_id, None)
+    meta = tmp_path / "default" / "status" / "memory-meta-index.json"
+    meta.parent.mkdir(parents=True, exist_ok=True)
+    meta.write_text(
+        json.dumps(
+            {
+                "generated_at": "2026-12-05T00:00:00Z",
+                "root": "/synthetic/files",
+                "stats": {"items": 1},
+                "items": [
+                    {
+                        "path": "default-absent.md",
+                        "lifecycle": "active",
+                        "privacy": None,
+                        "scope": "fleet",
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    payload = resolve(repository.root, [absent_id], lifecycle_source=meta)
+    record = payload["documents"][0]
+    assert record["admission_unified_level"] == "local-private"
+    assert filter_decision(record, wide)[0] is None
+    assert filter_decision(record, wide, off_host=True)[0] == "filtered_privacy"
+    assert filter_decision(record, only_none, off_host=True)[0] is None

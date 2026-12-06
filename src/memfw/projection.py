@@ -2185,11 +2185,19 @@ def _stamped_level_blocked(level: Any, clearance: frozenset[str], *, off_host: b
     """Whether a stamped missing-key level is outside this catalog clearance.
 
     No stamp means the switch is off or the field is not absent. A clearance
-    that only says ``none`` stays on the catalog verdict.
+    of only ``none``, or one that names neither ``none`` nor a catalog level,
+    stays on the catalog verdict. Any other clearance expands ``none`` to
+    ``public`` and ``shared`` before the membership check, the same way
+    catalog admission does. Off-host still drops ``local-private``.
     """
 
-    if not isinstance(level, str) or not (clearance & _CATALOG_CLEARANCE_LEVELS):
+    if not isinstance(level, str):
         return False
+    names_catalog = bool(clearance & _CATALOG_CLEARANCE_LEVELS)
+    if clearance == frozenset({"none"}) or ("none" not in clearance and not names_catalog):
+        return False
+    if "none" in clearance:
+        clearance = (clearance - {"none"}) | frozenset({"public", "shared"})
     if level == "unknown" or (off_host and level not in {"public", "shared"}):
         return True
     return level not in clearance
