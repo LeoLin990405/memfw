@@ -44,6 +44,8 @@ projections out of the vault; see the 0.4.0
   first. Fleet checks both primary and shadow hits against the request's admission
   rules before logging. Fleet `memory_search` and `recall` return as soon as
   the log is submitted; an expired budget discards the line and warns once.
+  Stopping a shadow factory at its deadline still writes one timeout line.
+  An append that does not finish inside that budget is discarded.
 - Configured notes gateways use `search` and `read`. Gateway failures return
   fixed reason codes, and other tools remain available. YAML equivalent keys
   are recognized. QMD coverage filters admitted hits. Startup validation,

@@ -1759,6 +1759,7 @@ class Runtime:
                 self._shadow_recall_job.release()
 
         def publish() -> None:
+            nonlocal write_deadline
             worker_started = False
             try:
                 try:
@@ -1771,13 +1772,21 @@ class Runtime:
                     report_failure("worker_unavailable")
                     return
                 evaluation_done.wait(max(0.0, deadline - time.monotonic()))
-                if not may_append_shadow():
-                    report_failure("timeout")
-                    return
                 result = completed
                 if result is None or result[0] > deadline:
                     shadow_ids: list[str] = []
-                    shadow_degraded = {"shadow": "timeout"}
+                    shadow_degraded: dict[str, str] = {"shadow": "timeout"}
+                    # The timeout line is the stop record. The log budget ends
+                    # at the same instant as this wait, so the old check dropped
+                    # the line whenever the thread woke late. Allow one prompt
+                    # append. A blocked append still loses.
+                    with finish_lock:
+                        emit_by = time.monotonic() + 0.5
+                        if write_deadline is None or write_deadline < emit_by:
+                            write_deadline = emit_by
+                elif not may_append_shadow():
+                    report_failure("timeout")
+                    return
                 else:
                     _, shadow_ids, shadow_degraded = result
                 written = self._write_recall_shadow(

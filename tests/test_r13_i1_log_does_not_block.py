@@ -130,6 +130,57 @@ def test_long_running_shadow_does_not_append_after_the_log_budget(
         assert _rows(log) == before
 
 
+def test_late_publisher_still_writes_the_shadow_timeout_line(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The stop line is not a late adapter append. A publisher that wakes after
+    the budget still records ``timeout``; the hung factory is not waited on.
+    """
+
+    from memfw.runtime import build_runtime
+    from memfw.runtime.runtime import Runtime
+    from tests.test_cursor_081_shadowlog_hold import (
+        QUERY,
+        TITLE,
+        _base_vault,
+        _read_shadow_row,
+        _write_recall,
+    )
+
+    root = tmp_path.resolve()
+    repo = _base_vault(root)
+    repo.add(TITLE, QUERY, memory_id="m-primary")
+    log = root / "shadow.jsonl"
+    _write_recall(repo, {
+        "adapter_mode": "shadow", "shadow_log": str(log), "total_timeout_seconds": 0.05,
+    })
+    entered = threading.Event()
+    release = threading.Event()
+
+    def blocked_factory(*_args: Any, **_kwargs: Any) -> list[Any]:
+        entered.set()
+        assert release.wait(4)
+        return []
+
+    real_start = threading.Thread.start
+
+    def delayed_start(thread: threading.Thread) -> None:
+        if thread.name == "memfw-recall-shadow":
+            time.sleep(0.4)
+        real_start(thread)
+
+    monkeypatch.setattr(Runtime, "recall_adapters", blocked_factory)
+    runtime = build_runtime(repo.root, record_access=False)
+    monkeypatch.setattr(threading.Thread, "start", delayed_start)
+    try:
+        payload = runtime.search(QUERY, limit=2, mode="two_stage")
+        assert [row["id"] for row in payload["results"]] == ["m-primary"]
+        assert entered.wait(2)
+        assert _read_shadow_row(log)["reason"] == "timeout"
+    finally:
+        release.set()
+
+
 def test_scope_all_does_not_add_the_two_log_waits(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
