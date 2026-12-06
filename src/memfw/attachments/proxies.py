@@ -32,6 +32,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import threading
 from collections.abc import Iterable
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -470,14 +471,60 @@ def proxy_index_file(root: Path, *, home: Path | None = None) -> Path:
     return projection_file(root, PROXY_INDEX_KIND, home=home)
 
 
+_private_index_lock = threading.Lock()
+_live_private_indexes: set[str] = set()
+
+
+def private_index_paths(shared: Path) -> list[Path]:
+    """Request-private proxy indexes beside ``shared``."""
+
+    parent = shared.parent
+    if not parent.is_dir():
+        return []
+    return sorted(parent.glob(f".{shared.name}.*.private"))
+
+
+def register_live_private_index(path: Path) -> None:
+    with _private_index_lock:
+        _live_private_indexes.add(str(path))
+
+
+def release_live_private_index(path: Path) -> None:
+    with _private_index_lock:
+        _live_private_indexes.discard(str(path))
+
+
+def _private_index_in_use(path: Path) -> bool:
+    with _private_index_lock:
+        return str(path) in _live_private_indexes
+
+
+def retry_abandoned_private_indexes(shared: Path) -> None:
+    """Delete private indexes whose request has finished. Leave a live one alone."""
+
+    for private in private_index_paths(shared):
+        if _private_index_in_use(private):
+            continue
+        for suffix in ("", "-wal", "-shm", "-journal"):
+            try:
+                Path(f"{private}{suffix}").unlink(missing_ok=True)
+            except OSError:
+                continue
+
+
 def drop_proxy_index_file(root: Path, *, home: Path | None = None) -> bool:
     """Delete the proxy search index and its SQLite side files; ``True`` when one existed.
 
-    The next search rebuilds it from the proxies that remain.
+    The next search rebuilds it from the proxies that remain. Finished
+    requests' private indexes are included; one still serving a request is not.
     """
 
     path = proxy_index_file(root, home=home)
-    existed = path.exists()
+    existed = path.exists() or any(
+        private.is_file() and not _private_index_in_use(private)
+        for private in private_index_paths(path)
+    )
+    retry_abandoned_private_indexes(path)
     for suffix in ("", "-wal", "-shm", "-journal"):
         Path(f"{path}{suffix}").unlink(missing_ok=True)
     return existed
@@ -511,7 +558,12 @@ def proxy_purge_residue(
         for proxy_id, owner in log.attachments.items()
         if owner == attachment_id and _proxy_path(host, proxy_id).exists()
     ]
-    if proxy_index_file(host.root).exists():
+    index_path = proxy_index_file(host.root)
+    private_left = any(
+        private.is_file() and not _private_index_in_use(private)
+        for private in private_index_paths(index_path)
+    )
+    if index_path.exists() or private_left:
         left.append(PROXY_INDEX_KIND)
     return left
 

@@ -144,7 +144,10 @@ def attachment_search(
 ) -> dict[str, Any]:
     """Proxy segments matching ``query`` that the caller may see, best first."""
 
+    from memfw.attachments.proxies import proxy_index_file, retry_abandoned_private_indexes
     from memfw.index.proxies import attachment_active, ensure_proxy_index, retention_ended
+
+    retry_abandoned_private_indexes(proxy_index_file(runtime.root))
     from memfw.recall import Coordinator, FilterPolicy
     from memfw.recall.builtin import ProxyProvider, ProxySegmentResolver
     from memfw.recall.policy import GRANTABLE_PRIVACY

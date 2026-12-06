@@ -64,9 +64,13 @@ from filelock import FileLock
 from ..attachments.proxies import (
     PROXY_INDEX_KIND,
     ProxyRecord,
+    _private_index_in_use,
     drop_proxy_index_file,
+    private_index_paths,
     proxy_index_file,
     proxy_log,
+    register_live_private_index,
+    release_live_private_index,
 )
 from ..attachments.records import AttachmentRecord
 from ..core.errors import IntegrityError, MemfwError, NotFoundError
@@ -120,8 +124,14 @@ def proxy_index_residue(
     """
 
     path = proxy_index_path(repository, home=home)
-    if not path.is_file():
-        return 0
+    total = _proxy_index_residue_at(path, attachment_id) if path.is_file() else 0
+    for private in private_index_paths(path):
+        if private.is_file() and not _private_index_in_use(private):
+            total += _proxy_index_residue_at(private, attachment_id)
+    return total
+
+
+def _proxy_index_residue_at(path: Path, attachment_id: str) -> int:
     try:
         with closing(sqlite3.connect(f"file:{path}?mode=ro", uri=True)) as connection:
             rows = connection.execute(
@@ -270,12 +280,21 @@ class ProxyIndex:
         return self.ephemeral if self.ephemeral is not None else self.path
 
     def discard_ephemeral(self) -> None:
-        """Delete the unpublished temporary index, if this request still holds one."""
+        """Delete the unpublished temporary index, if this request still holds one.
+
+        A failed delete keeps the path for a later purge, recover, or search.
+        """
 
         temporary = self.ephemeral
         self.ephemeral = None
-        if temporary is not None:
+        if temporary is None:
+            return
+        release_live_private_index(temporary)
+        try:
             temporary.unlink(missing_ok=True)
+        except OSError:
+            # The request is over. The next cleanup can retry this file.
+            return
 
     def meta(self) -> dict[str, str] | None:
         """The ``proxy_meta`` rows; ``None`` without a readable current-schema file."""
@@ -429,6 +448,7 @@ class ProxyIndex:
                             f".{self.path.name}.{secrets.token_hex(8)}.private"
                         )
                         os.replace(self.path, private)
+                        register_live_private_index(private)
                         self.ephemeral = private
                         return count
                     # Purge appends its event before dropping the index. A purge
@@ -439,6 +459,7 @@ class ProxyIndex:
                 # The accepted request's YAML moved, but the events did not.
                 # Answer from the temporary index and leave the shared file alone.
                 if events_ok and vault_yaml is not None and count > 0:
+                    register_live_private_index(temporary)
                     self.ephemeral = temporary
                     return count
                 temporary.unlink()
