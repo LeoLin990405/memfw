@@ -65,10 +65,6 @@ from typing import Any
 import conv_truncation_support as support
 import pytest
 
-#: The nodes that fail on the baseline ``6e841d2c`` with an assertion and are
-#: fixed by the round-4 delivery.
-R4_FIX = pytest.mark.xfail(strict=True, raises=AssertionError, reason="fixed by conv-trunc r4")
-
 #: The adapter's read cap (spec: 1 MiB).
 READ_CAP = 1_048_576
 
@@ -427,8 +423,8 @@ def probe_cap(tmp_path_factory: pytest.TempPathFactory) -> Probe:
 UNUSABLE_BODIES = pytest.mark.parametrize(
     ("body", "deepseek_error"),
     [
-        pytest.param({"content": None, "finish": "stop"}, True, id="stop-null", marks=R4_FIX),
-        pytest.param({"empty_choices": True}, True, id="empty-choices", marks=R4_FIX),
+        pytest.param({"content": None, "finish": "stop"}, True, id="stop-null"),
+        pytest.param({"empty_choices": True}, True, id="empty-choices"),
         pytest.param({"content": None, "finish": "length"}, False, id="length-null"),
     ],
 )
@@ -798,7 +794,6 @@ UNTRUSTED_USAGE = pytest.mark.parametrize(
             '{"prompt_tokens": 1.0, "completion_tokens": 8888, "total_tokens": 8889}',
             {1, 8888},
             id="one-point-zero",
-            marks=R4_FIX,
         ),
         pytest.param(
             '{"prompt_tokens": 7777.5, "completion_tokens": 8888, "total_tokens": 16665.5}',
@@ -809,7 +804,6 @@ UNTRUSTED_USAGE = pytest.mark.parametrize(
             '{"prompt_tokens": 7.777e3, "completion_tokens": 8888, "total_tokens": 16665}',
             {7777, 8888},
             id="exponent",
-            marks=R4_FIX,
         ),
         pytest.param(
             '{"prompt_tokens": Infinity, "completion_tokens": 8888, "total_tokens": Infinity}',
@@ -826,13 +820,11 @@ UNTRUSTED_USAGE = pytest.mark.parametrize(
             '"total_tokens": 9007199254749880}',
             {2**53, 8888},
             id="over-2-53",
-            marks=R4_FIX,
         ),
         pytest.param(
             '{"prompt_tokens": 1' + "0" * 4300 + ', "completion_tokens": 8888, "total_tokens": 1}',
             {8888},
             id="4301-digits",
-            marks=R4_FIX,
         ),
     ],
 )

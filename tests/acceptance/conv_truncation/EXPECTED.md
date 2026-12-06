@@ -11,10 +11,13 @@ regression or a new baseline fact and must be investigated, not papered over.
 
 ## baseline `6e841d2c` — round-4 file `test_conv_truncation_r4.py`
 
-`13 passed, 8 xfailed` (21 nodes, exit 0).  The 8 xfailed nodes carry
+`8 failed, 13 passed` (21 nodes, exit 1).  While the change was
+undelivered the 8 failing nodes carried
 `xfail(strict=True, raises=AssertionError, reason="fixed by conv-trunc r4")`
-and each fails on an assertion (no setup error; the estimate probes are
-module-scoped fixtures, so a broken probe is an ERROR, never an xfail):
+(baseline `13 passed, 8 xfailed`, exit 0); on the delivery tip all 8 became
+`[XPASS(strict)]` and the markers were removed, so the committed file runs
+plain.  Each baseline failure is an assertion (no setup error; the estimate
+probes are module-scoped fixtures, so a broken probe is an ERROR):
 
 - `test_trusted_usage_with_unusable_body_is_charged_on_the_cost_gate[stop-null|empty-choices]`
   and `..._on_the_token_gate[stop-null|empty-choices]`: the baseline does not
@@ -58,6 +61,12 @@ check the two requests are the two different chunks.
   (M10) are not in this file.
 - The budget comparison is assumed to be the same on both ledgers and the
   input estimate to be deterministic for identical text.
+
+## delivered tip `69ab1ef0` — round-4 file `test_conv_truncation_r4.py`
+
+`21 passed` (21 nodes, exit 0).  No xfail, no skip, no error.  On the same
+tip the older files keep their counts: round-3 `12 passed`, round-2
+`10 passed, 12 xpassed`, round-1 `8 passed` with `--runxfail`.
 
 ## baseline `fe5ac70a` — round-3 file `test_conv_truncation_r3.py`
 
@@ -153,7 +162,10 @@ with `--runxfail` on the delivery tip (the rev38–rev44 convention).
 
 ```
 MEMFW_VENV=$PWD/.venv MEMFW_SUITE_TARGET=tests/acceptance/conv_truncation/test_conv_truncation_r4.py \
-  tests/acceptance/conv_truncation/run_at_ref.sh 6e841d2c -rxX --tb=line   # 13 passed, 8 xfailed
+  tests/acceptance/conv_truncation/run_at_ref.sh 6e841d2c -rxX --tb=line   # 8 failed, 13 passed, exit 1
+
+MEMFW_VENV=$PWD/.venv MEMFW_SUITE_TARGET=tests/acceptance/conv_truncation/test_conv_truncation_r4.py \
+  tests/acceptance/conv_truncation/run_at_ref.sh 69ab1ef0 -rxX --tb=line   # 21 passed
 
 MEMFW_VENV=$PWD/.venv MEMFW_SUITE_TARGET=tests/acceptance/conv_truncation/test_conv_truncation_r3.py \
   tests/acceptance/conv_truncation/run_at_ref.sh fe5ac70a -rxX --tb=line   # 9 failed, 3 passed, exit 1
