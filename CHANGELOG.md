@@ -31,7 +31,10 @@ projections out of the vault; see the 0.4.0
   recall workers see the same switch as the request. Set
   `privacy.missing_default_unified: false` to restore the previous reading.
 - Dream lessons, skill drafts, and experience drafts take the strictest privacy
-  of their sources. With no traceable source they are `local-private`. `memfw
+  of their sources. An applied experience candidate stores that value at the
+  frontmatter top level; the dry-run JSON keeps it on `document` beside
+  `title` and `tags`. Evidence tokens are `mem:<id>`. With no traceable source
+  they are `local-private`. `memfw
   handoff --format json` reports that level and, under `MEMFW_MCP_CLEARANCE`,
   omits memories the clearance cannot read, including a body `build_pack` has
   already cut to the turn or goal limit. A withheld body shorter than eight
@@ -39,8 +42,12 @@ projections out of the vault; see the 0.4.0
   switch turns this off.
 - Deleting a memory records a normalized content hash. `memfw add --apply` and
   `memfw candidate-apply --apply` refuse that text. Remember, dream, and OKF
-  import still stage a candidate, marked `tombstoned` when the body matches.
-  The conversation worker marks only a claim that already passed verify-first.
+  import still stage a candidate, marked with a real boolean `tombstoned:
+  true` on the candidate file's frontmatter when the body matches.
+  The conversation worker marks only a claim that already passed verify-first,
+  and that mark is the same frontmatter boolean. A refusal is JSON
+  `{"error":"tombstoned","status":"tombstoned"}`; an unreadable tombstone
+  state uses `tombstone_unreadable` in those two fields and stores nothing.
   `candidate-apply --override-tombstone` admits it and writes a
   `tombstone_override` event. The hash survives log compaction. Set
   `write.tombstone_check: false` to skip the check: a `tombstoned: true`
