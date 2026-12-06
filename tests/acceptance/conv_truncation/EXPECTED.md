@@ -1,13 +1,91 @@
 # Expected breakdowns for `conv_truncation`
 
-The suite has four files.  The round-4 file `test_conv_truncation_r4.py`
-is described first (see its section below).  `test_conv_truncation_r2.py` runs against two refs
-with the same `xfail(strict=False)` markers (per its dispatch card); the
-round-3 file runs plain (its strict-xfail markers were removed once the
-delivery made them strict-XPASS, per the round-3 dispatch card); the round-1
-file keeps its `xfail(strict=True)` markers and is run with `--runxfail` on
-the delivery tip.  Any run whose counts differ from these tables is a
-regression or a new baseline fact and must be investigated, not papered over.
+The suite has five files.  The round-5 file `test_conv_truncation_r5.py` is
+described first, then round 4.  Since test round 5 every file runs plain (no
+xfail marker anywhere, no `--runxfail`): round 5 removed the historical R1/R2
+markers, which had passed on every delivery tip since `6e841d2c` (spec
+「第 5 轮增补」, 验收侧).  The whole directory on the delivery tip `c6205456`
+is `114 passed` (exit 0) on both 3.14 and 3.11.  Any run whose counts differ
+from these tables is a regression or a new baseline fact and must be
+investigated, not papered over.
+
+## baseline `69ab1ef0` — round-5 file `test_conv_truncation_r5.py`
+
+`28 failed, 23 passed` (51 nodes, exit 1), the same on 3.14 and 3.11; every
+failure is an `AssertionError`.  While the change was undelivered the 28
+nodes carried `xfail(strict=True, raises=AssertionError, reason="fixed by
+conv-trunc r5")` (baseline `23 passed, 28 xfailed`, exit 0); on the delivery
+tip all 28 were `[XPASS(strict)]` (`28 failed, 23 passed`) and the markers
+were removed, so the committed file runs plain.
+
+Failing on the baseline:
+
+- I8, all 17 nodes of `test_parsing_a_reply_never_calls_the_host_digit_limit_setter[*]`
+  (4), `test_untrusted_literals_are_charged_the_reservation_without_touching_the_host[*]`
+  (8), `test_undecodable_body_is_charged_the_reservation_without_touching_the_host[*]`
+  (2) and `test_counts_in_range_are_trusted_and_charged_as_reported[*]` (3):
+  the baseline calls `sys.set_int_max_str_digits(0)` and then restores the
+  host value (`[(0,), (640,)]`) on every reply it decodes.  Its ledger and
+  storage behaviour on these inputs already matches (the behaviour asserts
+  run first and pass; only the host check fails).
+- M13 `test_cost_equal_to_the_limit_is_sent_in_exact_decimal[equal|equal-every-float-order]`:
+  the float gate refuses the third request when the cost equals the limit.
+- M14 `test_out_of_range_price_is_bad_option_at_load[float-over-1000|int-1001|int-10e306|float-1e306 × in|out]`
+  (8): those prices load (requests sent), and `10**306` pushes an
+  `OverflowError` into the job.
+- M12 `test_release_gate_exits_non_zero_without_uv`: the gate skips
+  (`1 skipped`, exit 0) when `uv` is missing.
+
+Passing on the baseline (23, never marked): the spy positive control, the M13
+neighbours `[one-unit-below|one-unit-above]`, M14 `int-10e309`, negative
+(`-1`, `-0.01`) and non-finite (`nan`, `inf`, `-inf`) prices on both fields
+(already `bad_option` at `69ab1ef0`), and the eight 0/1000 boundary nodes.
+
+## delivered tip `c6205456` — round-5 file
+
+`51 passed` (exit 0) on 3.14 and 3.11.
+
+### How the round-5 file observes
+
+- I8 setter spy: the host limit is set to 640 (legal minimum);
+  `sys.set_int_max_str_digits` is replaced by a recorder *and* a profile
+  hook (`threading.setprofile_all_threads` on 3.12+, `sys.setprofile` +
+  `threading.setprofile` on 3.11) records any `c_call` to the real digit-limit
+  setter or the real `sys.setrecursionlimit`, so an alias bound at import time
+  is caught too (positive control: `test_setter_spy_records_direct_and_aliased_calls`).
+  After each pass: no call, limit still 640, recursion limit unchanged.
+- Literal trust uses the round-4 probes (`p1 + p2 - S` bracket for one
+  session, `2*p1 ± WIGGLE` for undecodable bodies).  Untrusted forms: >16
+  digits on either side (17, 700 > host limit, 4301), `-1`, `7777.0`,
+  `7.777e3`, full-width digits in a string.  Trusted: `0/0` (charged 0, sent
+  under the budget an untrusted reply stops at), a 16-digit count and
+  `2**53-1` (charged as reported; the stop is `backend_budget` or the worker's
+  own `max_tokens` input gate, which counts the reported tokens; the summary
+  row stores the count).
+- M13: two sessions of one short user turn each, padded until the token-gate
+  probe gives a chunk `E` of exactly 266 (M11: refuse only when greater, so
+  the threshold is `2*S + E + M`).  Wire order observed: chunk A, session
+  summary A, chunk B.  Usage 17/19 twice, then the reservation of chunk B:
+  decimal sum `0.00053004`.  A second equal case (usage 2/31, `0.00053172`)
+  is above the limit in five common float evaluation orders (self-checked).
+- M14: three passes per value; `unavailable:bad_option`, no request, the job
+  never spends an attempt nor becomes `failed`.
+- M12: `python -m pytest release_gates/test_conv_trunc_r3_i5_upgrade.py` in a
+  child with `PATH=/usr/bin:/bin` (no `uv`), empty HOME; the control collects
+  the gate (1 node); the run must exit non-zero, not report a pass, and name
+  `uv`.  The gate file itself is not read.
+
+### What the round-5 file deliberately does not cover
+
+- Non-ASCII digits cannot reach a parse callback through standard JSON
+  decoding (JSON numbers are ASCII only): as a bare token the body is
+  undecodable (decode-failure path), inside a string it is a string.  Both are
+  asserted; a parse callback seeing non-ASCII digits is not observable.
+- The trusted-count stop may come from the worker's own `max_tokens` gate
+  rather than the adapter ledger; the spec names no place that separates them.
+- The M12 positive half (the gate really passes with prepared inputs) is not
+  run: it needs the uv cache and a build, which this offline suite avoids.
+- The M11 runbook text and `usage()` display rounding are not asserted.
 
 ## baseline `6e841d2c` — round-4 file `test_conv_truncation_r4.py`
 
@@ -66,7 +144,10 @@ check the two requests are the two different chunks.
 
 `21 passed` (21 nodes, exit 0).  No xfail, no skip, no error.  On the same
 tip the older files keep their counts: round-3 `12 passed`, round-2
-`10 passed, 12 xpassed`, round-1 `8 passed` with `--runxfail`.
+`10 passed, 12 xpassed`, round-1 `8 passed` with `--runxfail`.  On the
+round-5 delivery tip `c6205456` (markers removed): round-4 `21 passed`,
+round-3 `12 passed`, round-2 `22 passed`, round-1 `8 passed`, all plain, on
+3.14 and 3.11.
 
 ## baseline `fe5ac70a` — round-3 file `test_conv_truncation_r3.py`
 
@@ -129,6 +210,9 @@ on the 9 round-3 nodes: baseline `3 passed, 9 xfailed` (exit 0), delivery
 
 ## baseline `f834ba61` — round-2 file `test_conv_truncation_r2.py`
 
+Plain since round 5: `7 failed, 15 passed` (22 nodes, exit 1) -- the 7
+formerly xfailed nodes fail, the 5 formerly xpassed ones pass.  Historical
+breakdown with the `xfail(strict=False)` markers:
 `10 passed, 7 xfailed, 5 xpassed` (22 nodes, exit 0)
 
 - xfailed (7): `upper-bound`, `out-of-range[393217]`, `truncated-null-length`,
@@ -145,7 +229,8 @@ on the 9 round-3 nodes: baseline `3 passed, 9 xfailed` (exit 0), delivery
 
 ## delivered tip `6e841d2c` — round-2 file `test_conv_truncation_r2.py`
 
-`10 passed, 0 xfailed, 12 xpassed` (22 nodes, exit 0)
+Plain since round 5: `22 passed` (also on `c6205456`).  Historical, with
+markers: `10 passed, 0 xfailed, 12 xpassed` (22 nodes, exit 0)
 
 - No xfailed and no failed node may remain.
 - Every xfail-marked node must xpass: `upper-bound`,
@@ -154,13 +239,22 @@ on the 9 round-3 nodes: baseline `3 passed, 9 xfailed` (exit 0), delivery
 
 ## delivered tip `6e841d2c` — round-1 file `test_conv_truncation.py`
 
-`8 passed` with `--runxfail` (8 nodes, exit 0).  Its
-`xfail(strict=True)` nodes are the delivered round-1 behaviour and are run
-with `--runxfail` on the delivery tip (the rev38–rev44 convention).
+Plain since round 5: `8 passed` (8 nodes, exit 0; also on `c6205456`).  On
+`f834ba61` the plain file is `4 failed, 4 passed` (the 4 formerly
+strict-xfail nodes fail).  Historically the `xfail(strict=True)` nodes were
+run with `--runxfail` on the delivery tip (the rev38–rev44 convention).
 
 ## Verification commands
 
 ```
+MEMFW_VENV=$PWD/.venv MEMFW_SUITE_TARGET=tests/acceptance/conv_truncation/test_conv_truncation_r5.py \
+  tests/acceptance/conv_truncation/run_at_ref.sh 69ab1ef0 -rxX --tb=line   # 28 failed, 23 passed, exit 1
+
+MEMFW_VENV=$PWD/.venv MEMFW_SUITE_TARGET=tests/acceptance/conv_truncation/test_conv_truncation_r5.py \
+  tests/acceptance/conv_truncation/run_at_ref.sh c6205456 -rxX --tb=line   # 51 passed
+
+MEMFW_VENV=$PWD/.venv tests/acceptance/conv_truncation/run_at_ref.sh c6205456 -rxX --tb=line   # 114 passed (whole directory)
+
 MEMFW_VENV=$PWD/.venv MEMFW_SUITE_TARGET=tests/acceptance/conv_truncation/test_conv_truncation_r4.py \
   tests/acceptance/conv_truncation/run_at_ref.sh 6e841d2c -rxX --tb=line   # 8 failed, 13 passed, exit 1
 
@@ -174,13 +268,13 @@ MEMFW_VENV=$PWD/.venv MEMFW_SUITE_TARGET=tests/acceptance/conv_truncation/test_c
   tests/acceptance/conv_truncation/run_at_ref.sh 6e841d2c -rxX --tb=line   # 12 passed, exit 0
 
 MEMFW_VENV=$PWD/.venv MEMFW_SUITE_TARGET=tests/acceptance/conv_truncation/test_conv_truncation_r2.py \
-  tests/acceptance/conv_truncation/run_at_ref.sh f834ba61 -rxX --tb=line   # 10 passed, 7 xfailed, 5 xpassed
+  tests/acceptance/conv_truncation/run_at_ref.sh f834ba61 -rxX --tb=line   # 7 failed, 15 passed (plain since r5)
 
 MEMFW_VENV=$PWD/.venv MEMFW_SUITE_TARGET=tests/acceptance/conv_truncation/test_conv_truncation_r2.py \
-  tests/acceptance/conv_truncation/run_at_ref.sh 6e841d2c -rxX --tb=line   # 10 passed, 12 xpassed
+  tests/acceptance/conv_truncation/run_at_ref.sh 6e841d2c -rxX --tb=line   # 22 passed (plain since r5)
 
 MEMFW_VENV=$PWD/.venv MEMFW_SUITE_TARGET=tests/acceptance/conv_truncation/test_conv_truncation.py \
-  tests/acceptance/conv_truncation/run_at_ref.sh 6e841d2c --runxfail -rxX --tb=line   # 8 passed
+  tests/acceptance/conv_truncation/run_at_ref.sh 6e841d2c -rxX --tb=line   # 8 passed (plain since r5)
 ```
 
 (also run with `MEMFW_VENV=$PWD/.venv311`; both interpreters must agree.)
