@@ -139,16 +139,20 @@ from these keys.
   The gateway defaults to public/shared clearance, intersected with the
   server clearance. A `notes_search` coverage threshold applies to the
   fraction of query terms found in each hit's visible title and snippet.
-- With Fleet compatibility enabled, `recall` fills `recall_labels` on memory
-  rows with the open-question labels that native `memory_search` returns with
-  `labels: true`: `open_question:<id>` and `conflicted`. They follow any
+- With Fleet compatibility enabled and `mcp.fleet_recall_labels: true`,
+  `recall` fills `recall_labels` on memory rows with the open-question labels
+  that native `memory_search` returns with `labels: true`:
+  `open_question:<id>` and `conflicted`. It is off by default. They follow any
   filter labels the row already had. A question counts only when Fleet could
   return it as a row itself (tenant, source, clearance, lifecycle, and not
   archived as cold or a stub); `since` does not hide it. Fleet is stricter than
   native `labels: true` about archived questions and `sensitivity`.
-  `mcp.fleet_recall_labels: false` turns this off and gives the 0.8.1 reply;
-  any value that is not a boolean also turns it off, without a warning. The
-  key is read on each request. The label lookup has its own 1.5 second budget,
+  Leaving the key out, `false`, or any value that is not a boolean gives the
+  0.8.1 reply. The string `"true"` (quoted) is not a boolean, so it also leaves
+  labels off. `memory_status` shows the value in effect when the key is set:
+  `fleet_recall_labels:on` or `fleet_recall_labels:off` in `info`, plus
+  `fleet_recall_labels_not_boolean` when the value is not a boolean. The key
+  is read on each request. The label lookup has its own 1.5 second budget,
   shortened by the memory deadline when one is configured, and stops at it. A
   lookup that fails, times out or finds no free worker keeps the rows
   unlabelled and reports `memory_labels` in `sources`, `degraded` and

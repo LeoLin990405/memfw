@@ -10,6 +10,7 @@ import contextlib
 import io
 import json
 import random
+import re
 import time
 from datetime import UTC, datetime
 from pathlib import Path
@@ -55,9 +56,15 @@ def _clean_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.delenv(var, raising=False)
 
 
-def _vault(tmp_path: Path, *, question_privacy: str = "public") -> Repository:
+def _vault(
+    tmp_path: Path, *, question_privacy: str = "public", labels: bool = True,
+) -> Repository:
+    """The synthetic vault; ``labels`` writes ``mcp.fleet_recall_labels: true`` (default off)."""
+
     repository = Repository(tmp_path / "vault")
     repository.init()
+    if labels:
+        _set_switch(repository, "true")
     add = repository.add
     add("Zorbix A", "the zorbix service port is 8080", memory_id="m-a", about=[PORT],
         privacy="public")
@@ -84,7 +91,18 @@ def _indexed(repository: Repository) -> Repository:
     return repository
 
 
+_SWITCH_BLOCK = re.compile(r"mcp:\n  fleet_recall_labels: .*\n\Z")
+
+
+def _clear_switch(repository: Repository) -> None:
+    path = repository.root / "vault.yaml"
+    path.write_text(_SWITCH_BLOCK.sub("", path.read_text(encoding="utf-8")), encoding="utf-8")
+
+
 def _set_switch(repository: Repository, value: str) -> None:
+    """Set ``mcp.fleet_recall_labels`` to the YAML text ``value`` (replacing any)."""
+
+    _clear_switch(repository)
     path = repository.root / "vault.yaml"
     path.write_text(
         path.read_text(encoding="utf-8") + f"mcp:\n  fleet_recall_labels: {value}\n",
@@ -136,10 +154,23 @@ def _open_labels(labels: list[str]) -> list[str]:
     return [item for item in labels if item.startswith("open_question:") or item == CONFLICTED]
 
 
-# --- default on ------------------------------------------------------------------
+# --- switched on ------------------------------------------------------------------
 
 
-def test_conflicting_pair_labelled_by_default(tmp_path: Path) -> None:
+def test_default_is_off(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    repository = _indexed(_vault(tmp_path, labels=False))
+
+    def boom(*_args: Any, **_kwargs: Any) -> Any:
+        raise AssertionError("labels computed with the key absent")
+
+    monkeypatch.setattr(fleet_compat, "open_question_labels_for", boom)
+    payload = _recall(repository.root)
+    assert all(labels == [] for labels in _labels(payload).values())
+    assert payload["degraded"] == {}
+    assert fleet_compat.FLEET_RECALL_LABELS_DEFAULT is False
+
+
+def test_conflicting_pair_labelled_when_on(tmp_path: Path) -> None:
     repository = _indexed(_vault(tmp_path))
     payload = _recall(repository.root)
     labels = _labels(payload)
@@ -173,13 +204,7 @@ def test_policy_labels_stay_first(tmp_path: Path) -> None:
     _indexed(repository)
     _set_switch(repository, "false")
     off = _labels(_recall(repository.root))["a-rule"]
-    path = repository.root / "vault.yaml"
-    path.write_text(
-        path.read_text(encoding="utf-8").replace(
-            "fleet_recall_labels: false", "fleet_recall_labels: true",
-        ),
-        encoding="utf-8",
-    )
+    _set_switch(repository, "true")
     on = _labels(_recall(repository.root))["a-rule"]
     assert on == [*off, OPEN]
 
@@ -232,9 +257,9 @@ def test_enabled_helper_values() -> None:
     enabled = fleet_compat._fleet_recall_labels_enabled
     assert enabled(None) is False
     assert enabled(snap({}, "config_unreadable")) is False
-    assert enabled(snap(None)) is True
-    assert enabled(snap({"mcp": None})) is True
-    assert enabled(snap({"mcp": {}})) is True
+    assert enabled(snap(None)) is False
+    assert enabled(snap({"mcp": None})) is False
+    assert enabled(snap({"mcp": {}})) is False
     assert enabled(snap({"mcp": {"fleet_recall_labels": True}})) is True
     bad_values: tuple[object, ...] = (False, None, "true", 1, 0, [], {})
     for bad in bad_values:
@@ -312,6 +337,7 @@ def test_since_does_not_hide_the_question(tmp_path: Path) -> None:
     root = tmp_path / "vault"
     late = Repository(root, clock=lambda: new)
     late.init()
+    _set_switch(late, "true")
     late.add("Zorbix A", "the zorbix service port is 8080", memory_id="m-a", about=[PORT],
              privacy="public")
     early = Repository(root, clock=lambda: old)
@@ -336,13 +362,7 @@ def test_label_failure_keeps_rows_and_reports(
     repository = _indexed(_vault(tmp_path))
     _set_switch(repository, "false")
     off = _recall(repository.root)
-    path = repository.root / "vault.yaml"
-    path.write_text(
-        path.read_text(encoding="utf-8").replace(
-            "fleet_recall_labels: false", "fleet_recall_labels: true",
-        ),
-        encoding="utf-8",
-    )
+    _set_switch(repository, "true")
 
     def broken(*_args: Any, **_kwargs: Any) -> Any:
         raise RuntimeError("synthetic label failure")
@@ -387,13 +407,7 @@ def test_order_scores_and_envelope_unchanged(tmp_path: Path, limit: int, intent:
     repository = _indexed(_vault(tmp_path))
     _set_switch(repository, "false")
     off_raw = _recall_raw(repository.root, limit=limit, intent=intent)
-    path = repository.root / "vault.yaml"
-    path.write_text(
-        path.read_text(encoding="utf-8").replace(
-            "fleet_recall_labels: false", "fleet_recall_labels: true",
-        ),
-        encoding="utf-8",
-    )
+    _set_switch(repository, "true")
     on = _recall(repository.root, limit=limit, intent=intent)
     assert len(on["results"]) == min(limit, 5)
     assert json.dumps(_strip_open(on), ensure_ascii=False) == off_raw
@@ -625,6 +639,7 @@ def test_non_ascii_concepts_fall_back_to_parsing(tmp_path: Path) -> None:
     concept = "concept:端口"
     repository = Repository(tmp_path / "vault")
     repository.init()
+    _set_switch(repository, "true")
     repository.add("A", "zorbix a", memory_id="m-a", about=[concept], privacy="public")
     repository.add(
         "Q", "zorbix q", memory_id=QUESTION, about=[concept], privacy="public",
@@ -704,3 +719,41 @@ def test_escaped_question_file_is_still_parsed(tmp_path: Path) -> None:
         relevant_only=True,
     )
     assert labels == {"m-a": (OPEN, CONFLICTED), "m-b": (OPEN, CONFLICTED)}
+
+
+# --- memory_status shows the switch (planner ruling Q3) ------------------------------
+
+
+def _status_info(root: Path) -> list[str]:
+    gateway = _fleet(root)
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out):
+        gateway.handle({
+            "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+            "params": {"name": "memory_status", "arguments": {}},
+        })
+    response = json.loads(out.getvalue().strip().splitlines()[-1])
+    payload = json.loads(response["result"]["content"][0]["text"])
+    return list(payload["info"])
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        (None, []),
+        ("true", ["fleet_recall_labels:on"]),
+        ("false", ["fleet_recall_labels:off"]),
+        ("'true'", ["fleet_recall_labels:off", "fleet_recall_labels_not_boolean"]),
+        ("1", ["fleet_recall_labels:off", "fleet_recall_labels_not_boolean"]),
+    ],
+)
+def test_memory_status_reports_the_effective_switch(
+    tmp_path: Path, value: str | None, expected: list[str],
+) -> None:
+    repository = _indexed(_vault(tmp_path, labels=False))
+    absent = _status_info(repository.root)
+    if value is not None:
+        _set_switch(repository, value)
+    info = _status_info(repository.root)
+    assert [item for item in info if item.startswith("fleet_recall_labels")] == expected
+    assert [item for item in info if not item.startswith("fleet_recall_labels")] == absent

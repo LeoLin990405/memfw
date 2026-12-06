@@ -19,11 +19,13 @@ projections out of the vault; see the 0.4.0
 
 ### Added
 
-- Fleet `recall` fills `recall_labels` on memory rows with `open_question:<id>`
-  and `conflicted`, matching native `memory_search` with `labels: true`
-  (add-fleet-recall-labels, known gap G5). Questions follow Fleet row
-  admission. `vault.yaml` `mcp.fleet_recall_labels: false` restores the 0.8.1
-  reply. `tools/list` and the closed Fleet mode are unchanged.
+- Fleet `recall` can fill `recall_labels` on memory rows with
+  `open_question:<id>` and `conflicted`, matching native `memory_search` with
+  `labels: true` (add-fleet-recall-labels, known gap G5). Off by default: set
+  `vault.yaml` `mcp.fleet_recall_labels: true`. Any other value, including the
+  string `"true"`, keeps the 0.8.1 reply; `memory_status` reports the value in
+  effect when the key is set. Questions follow Fleet row admission.
+  `tools/list` and the closed Fleet mode are unchanged.
 
 ## [0.8.1] — 2026-12-03
 

@@ -22,6 +22,7 @@
    - `mcp.fleet_compat`: `boolean`，默认 `false`。若值非布尔类型或 `vault.yaml` 不可读/解析失败，一律 fail-closed 为 `false`。
    - `mcp.notes_allow_local`: `boolean`，默认 `false`。门控 `notes_search` 与 `notes_explore` 的 `source="local"`（非布尔或不可读时 fail-closed 为 `false`）。
    - `mcp.notes_auto_source`: 可选字符串，枚举 `"memfw" | "qmd" | "local"`；用于覆盖 `source="auto"` 的默认目标。未设置或为空时，`source="auto"` 解析为 `"qmd"`；若配置为枚举之外的值，必须 fail-closed 拒绝（不得回退为静默扇出）。
+   - `mcp.fleet_recall_labels`: `boolean`，默认 `false`（add-fleet-recall-labels，0.8.3）。为 `true` 时 `recall` 的 memory 行填充开放问题标签（见 §4 (9)）。缺省、`false` 或任何非布尔值（含字符串 `"true"`）一律按关闭处理，且**不**作为 `vault.yaml` 校验错误；每次请求读取当前代次。关闭时 `recall` 不读取开放问题，输出与未引入本键时逐字节相同。写了本键时，`memory_status` 的 `info` 附 `fleet_recall_labels:on` 或 `fleet_recall_labels:off`，值非布尔时另附 `fleet_recall_labels_not_boolean`；未写本键时 `memory_status` 不变。
 3. **CLI 参数（`memfw-mcp`）**：
    - `--fleet-compat`（布尔开启标记）。未传该参数时传 `None` 给 `Gateway`（保留环境变量与 `vault.yaml` 的控制权）；传入 `--fleet-compat` 时显式传 `True`。
 4. **`Gateway` 构造参数（`memfw.mcp.server.Gateway`）**：
@@ -269,6 +270,7 @@ explicit Gateway(..., fleet_compat=...) (非 None)
   - 支持 ontology 查询扩展、按 `intent` 分配 RRF 权重、`own_session_excluded`（排除调用方当前自身活跃会话命中，避免自回音）、以及同概念更新记忆存在时为旧记忆标注 `possibly_stale: True`、`newer_ref`、`stale_concept`。
   - **单源降级不标全次 fallback**：多源召回下某个子源回退（`source_fallback:<name>` / `fts_fallback`）只能使本次 `retrieval_health["mode"]` 变为 `"degraded"`，**绝不能**将多源 `recall` 整次标为 `"fallback"`。
   - `retrieval_health` 必须包含按 `source-split-report-v1` 规范生成的 `by_source`（`memory`、`notes`、`conversations` 三大类独立计数与状态）。
+  - **memory 行开放问题标签**（仅当 §1.1 `mcp.fleet_recall_labels` 为 `true`）：每条 `source == "memory"` 的结果行保留原有 `recall_labels`，在其后追加与原生 `memory_search labels=true` 同一规则的开放问题标签——对每个与该行 `about` 共享概念的可见开放问题加 `open_question:<id>`（按 id 升序，问题不标自己），若有可见开放问题的 `conflicts` 列出该行再加 `conflicted`。「可见」指问题未解决（无 `resolved_by`、无 `valid_to`、未被取代），且在不带 `since` 时有资格作为 Fleet `recall` 的一行返回（租户、`allowed_sources`、§3.1 clearance 含 meta-index 隐私、生命周期、非归档）；不可见问题的 id 不得出现在响应任何位置。标签在融合与截断之后计算，不改变 `results` 的成员、顺序与 `score`；notes、conversations 行与 `events` 不变。标签计算上限 1.5 秒（配置了 memory 来源时限时取较早者），到点停止并归还工作名额；出错、超时或名额满时保留原行，并以来源名 `memory_labels` 记入 `sources`、`degraded`（`source_error:memory_labels` / `source_timeout:memory_labels` / `source_busy:memory_labels`）与 `retrieval_health`。
 - **返回结构（成功）**：
   - `{"ok": True, "query": str, "intent": str, "since": str | None, "limit": int, "notice": str, "ontology": dict, "sources": list, "degraded": dict | list, "results": list, "output_meta": dict, "elapsed_ms": int, "retrieval_health": dict}`（当 `intent == "progress"` 时按 `searchable-memory-v1` 可附带独立 `events` 列表，最多 5 条，绝不混排进 `results`）。
   - `output_meta` 包含 `own_session_excluded` 及脱敏扣留计数。

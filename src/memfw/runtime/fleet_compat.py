@@ -2099,8 +2099,8 @@ def _safe_health_label(source_name: str, *, default: str = "unknown") -> str:
 
 #: ``vault.yaml`` ``mcp.fleet_recall_labels`` (add-fleet-recall-labels).
 FLEET_RECALL_LABELS_KEY = "fleet_recall_labels"
-#: Value used when the key is absent (planner decision Q1 of the change).
-FLEET_RECALL_LABELS_DEFAULT = True
+#: Value used when the key is absent: off (constitution §2.1; planner ruling Q1).
+FLEET_RECALL_LABELS_DEFAULT = False
 #: Upper bound on the label step, inside the memory deadline when one is set.
 FLEET_RECALL_LABELS_BUDGET_SECONDS = 1.5
 
@@ -3393,6 +3393,13 @@ class FleetCompatEngine:
         info.append(f"adapters_mode:{'configured' if adapter_summaries else 'off'}")
         if cfg.get("max_bytes") is None and cfg.get("max_count") is None:
             info.append("decay_all_retain")
+        # Only a configured key is reported, so an untouched vault keeps its reply.
+        mcp_map = snapshot.mcp if not snapshot.error_code else {}
+        if FLEET_RECALL_LABELS_KEY in mcp_map:
+            effective = _fleet_recall_labels_enabled(snapshot)
+            info.append(f"fleet_recall_labels:{'on' if effective else 'off'}")
+            if not isinstance(mcp_map[FLEET_RECALL_LABELS_KEY], bool):
+                info.append("fleet_recall_labels_not_boolean")
 
         base["candidates"] = candidates
         base["recall_adapters"] = adapter_summaries
