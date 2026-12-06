@@ -2096,6 +2096,29 @@ def _safe_health_label(source_name: str, *, default: str = "unknown") -> str:
 # ---------------------------------------------------------------------------
 
 
+def _projection_keep(
+    root: Path, admission: _FleetSearchAdmission,
+) -> Callable[[MemoryDocument], bool]:
+    """The admission snapshot Fleet uses when it projects a response row."""
+
+    legacy_privacy = admission.legacy_privacy
+
+    def keep(document: MemoryDocument) -> bool:
+        try:
+            live = _inspect_live_memory_file(
+                root / "memories" / f"{document.id}.md",
+                root,
+                legacy_privacy=legacy_privacy,
+                expected_id=document.id,
+            )
+        except FileNotFoundError:
+            return False
+        reason, _, _ = admission.project_row(live)
+        return reason is None
+
+    return keep
+
+
 class FleetCompatEngine:
     """L4 runtime engine implementing all 20 Fleet-compatibility tool handlers."""
 
@@ -2611,6 +2634,7 @@ class FleetCompatEngine:
             cjk_short_admission=cjk_short_admission,
             repository=repository,
             vault_yaml=vault_yaml,
+            shadow_keep=_projection_keep(resolved_root, admission),
         )
 
         withheld_privacy = 0
@@ -5480,20 +5504,11 @@ class FleetCompatEngine:
                 for row in outcome.scope if row.status != "ok"
             }
 
-        def keep(document: MemoryDocument) -> bool:
-            live = _inspect_live_memory_file(
-                repository.root / "memories" / f"{document.id}.md",
-                repository.root,
-                legacy_privacy=admission.legacy_privacy,
-                expected_id=document.id,
-            )
-            reason, _, _ = admission.project_row(live)
-            return reason is None
-
         written: bool | None = self._runtime.record_recall_shadow(
             wiring, repository, query, "memory", [str(row["id"]) for row in memory_rows],
             degraded, started=started, timeout=boundary.total_timeout_seconds,
-            evaluate=evaluate_adapters, keep=keep, may_append=may_append, vault_yaml=vault_yaml,
+            evaluate=evaluate_adapters, keep=_projection_keep(repository.root, admission),
+            may_append=may_append, vault_yaml=vault_yaml,
         )
         return written
 

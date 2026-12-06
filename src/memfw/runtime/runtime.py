@@ -645,6 +645,7 @@ class Runtime:
         cjk_short_admission: CjkShortAdmission | None = None,
         repository: Repository | None = None,
         vault_yaml: VaultYamlSnapshot | None = None,
+        shadow_keep: Callable[[MemoryDocument], bool] | None = None,
     ) -> dict[str, Any]:
         """``memory_search``: check the arguments, open the vault, run ``mode``.
 
@@ -713,6 +714,7 @@ class Runtime:
             search_scope=search_scope,
             cjk_short_admission=cjk_short_admission,
             vault_yaml=vault_yaml,
+            shadow_keep=shadow_keep,
         )
         accounting = count_vault_searchable(
             self._visible_vault_documents(repository, vault_yaml=vault_yaml)
@@ -1342,6 +1344,7 @@ class Runtime:
         change_event_mode: str = "exclude",
         cjk_short_admission: CjkShortAdmission | None = None,
         vault_yaml: VaultYamlSnapshot | None = None,
+        shadow_keep: Callable[[MemoryDocument], bool] | None = None,
     ) -> RecallOutcome:
         """Run the ``two_stage`` providers through the coordinator.
 
@@ -1608,7 +1611,7 @@ class Runtime:
         self.record_recall_shadow(
             wiring, repository, query, source, [hit.memory_id for hit in result.hits],
             result.labels.degraded, started=started, timeout=total_timeout,
-            evaluate=evaluate_shadow, vault_yaml=vault_yaml,
+            evaluate=evaluate_shadow, keep=shadow_keep, vault_yaml=vault_yaml,
         )
         answered = set(result.labels.providers)
         seen = {name: captured[name] for name in list(captured) if name in answered}
