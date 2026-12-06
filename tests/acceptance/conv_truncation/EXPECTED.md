@@ -10,27 +10,62 @@ regression or a new baseline fact and must be investigated, not papered over.
 
 ## baseline `fe5ac70a` — round-3 file `test_conv_truncation_r3.py`
 
-`7 failed` (7 nodes, exit 1).  Every node fails by assertion, not by error:
+`9 failed, 3 passed` (12 nodes, exit 1).  Every failure is an assertion
+(`AssertionError` or `pytest.fail`), not a fixture or setup error:
 
 - `test_adapter_wheel_upgrade_from_the_previous_release`: the baseline builds
-  a wheel still named 0.1.2, plain `pip install --no-deps` leaves the old
-  0.1.2 files in place (the documented pip behaviour), so the recommended
-  config stays `bad_option` and the version never rises.
+  a wheel still named 0.1.2; the release doc's own command (plain
+  `pip install --no-deps dist/<wheel>`) leaves the old 0.1.2 files in place
+  (the documented pip behaviour), so the probe still reads `refused` /
+  `bad_option` after the upgrade.
 - `test_unreadable_usage_is_charged_the_reservation[absent|string|negative|nan]`:
-  absent/negative are charged ~0.3x the reservation (report tokens 644/598,
-  second request sent), string/NaN are recorded as `DeepSeekError` with no
-  summary.
+  absent/negative are charged well under the reservation (second request sent
+  within a `(2-δ)`-reservation budget), string/NaN are recorded as
+  `DeepSeekError` with no summary.
+- `test_unreadable_usage_charge_does_not_exceed_the_reservation[string|nan]`:
+  `DeepSeekError` recorded, no summary.
 - `test_huge_integer_rate_is_bad_option_and_sends_nothing[in|out]`: baseline
-  raises an uncaught `OverflowError` (`int too large to convert to float`)
-  instead of `unavailable:bad_option`.
+  lets an `OverflowError` (`int too large to convert to float`) escape the
+  worker pass instead of reporting `unavailable:bad_option`.
 
-(The development-time run of the same file with
-`xfail(strict=True, reason="fixed by conv-trunc r3")` markers was
-`7 xfailed`, exit 0.)
+The 3 passing nodes do not depend on the round-3 change and carry no marker:
+`test_readable_usage_lets_the_second_request_go` (positive control: a normal
+`usage` block lets the second request go under the same budget) and
+`test_unreadable_usage_charge_does_not_exceed_the_reservation[absent|negative]`
+(upper side of the charge bracket: the baseline undercharges, which also lets
+the second request go).
+
+Development-time run with `xfail(strict=True, reason="fixed by conv-trunc r3")`
+on the 9 round-3 nodes: baseline `3 passed, 9 xfailed` (exit 0), delivery
+`9 failed` as `[XPASS(strict)]` + `3 passed`; the markers were then removed.
 
 ## delivered tip `6e841d2c` — round-3 file `test_conv_truncation_r3.py`
 
-`7 passed` (7 nodes, exit 0).  No xfail, no skip, no error.
+`12 passed` (12 nodes, exit 0).  No xfail, no skip, no error.
+
+### What the round-3 file deliberately does not cover
+
+- I5 builds both wheels with an in-process stdlib builder from `git archive`
+  output instead of the doc's `uv build --wheel` step (the run is offline and
+  must not resolve a build backend).  The install step is the doc's own argv
+  with only `<memfw venv>/bin/python` and `dist/` filled in.  The
+  `memfw-ports` wheel is built from the ref under test for both installs.
+- I6 runs with `price_in_per_mtok: 0`, so only the output side of the
+  reservation (body `max_tokens` × output rate) is bracketed; the input
+  estimate is not specified and is not checked.  The charge is bracketed to
+  within δ = 0.1% of the reservation from both sides instead of the
+  scenario's literal "budget exactly one reservation" (float rounding).
+- I6 variants: absent, string, negative, NaN.  `usage` as a list, fractional
+  or boolean counts, `inf`, and the "body too large to read `usage`" case are
+  not tested (the last one has no usable content, which the scenario
+  requires).  The `nan` variant is sent as Python's `json.dumps` writes it (a
+  bare `NaN` token, outside strict JSON); the delivery treats the body as
+  usable and the count as non-finite.
+- I6 asserts the cost ledger (via the two budget brackets), the written
+  summary and the request count only; token counts and `status` are not
+  specified for this case and are not asserted.
+- I5's reasoning check follows the round-1 rule (exactly one added field
+  that reads as a reasoning switch): the spec does not name the D0 field.
 
 ## baseline `f834ba61` — round-2 file `test_conv_truncation_r2.py`
 
@@ -67,10 +102,10 @@ with `--runxfail` on the delivery tip (the rev38–rev44 convention).
 
 ```
 MEMFW_VENV=$PWD/.venv MEMFW_SUITE_TARGET=tests/acceptance/conv_truncation/test_conv_truncation_r3.py \
-  tests/acceptance/conv_truncation/run_at_ref.sh fe5ac70a -rxX --tb=line   # 7 failed, exit 1
+  tests/acceptance/conv_truncation/run_at_ref.sh fe5ac70a -rxX --tb=line   # 9 failed, 3 passed, exit 1
 
 MEMFW_VENV=$PWD/.venv MEMFW_SUITE_TARGET=tests/acceptance/conv_truncation/test_conv_truncation_r3.py \
-  tests/acceptance/conv_truncation/run_at_ref.sh 6e841d2c -rxX --tb=line   # 7 passed, exit 0
+  tests/acceptance/conv_truncation/run_at_ref.sh 6e841d2c -rxX --tb=line   # 12 passed, exit 0
 
 MEMFW_VENV=$PWD/.venv MEMFW_SUITE_TARGET=tests/acceptance/conv_truncation/test_conv_truncation_r2.py \
   tests/acceptance/conv_truncation/run_at_ref.sh f834ba61 -rxX --tb=line   # 10 passed, 7 xfailed, 5 xpassed
