@@ -127,7 +127,12 @@ _CONTRACT_PRIVACY_RANK: dict[str, int] = {
     "unknown": 3,
 }
 _INTERNAL_ADMISSION_KEYS: frozenset[str] = frozenset(
-    {"admission_tags", "admission_privacy", "admission_sensitivity"}
+    {
+        "admission_tags",
+        "admission_privacy",
+        "admission_sensitivity",
+        "admission_unified_level",
+    }
 )
 
 DEFAULT_TENANTS: frozenset[str] = frozenset({""})
@@ -1490,6 +1495,38 @@ def _raw_privacy(root: Path, memory_id: str) -> tuple[Any, bool] | None:
     return parsed.get("privacy"), "privacy" in parsed
 
 
+def _frontmatter_privacy(root: Path, document: MemoryDocument) -> tuple[Any, bool]:
+    """Live ``(value, present)``; the model stringifies non-strings."""
+
+    raw = _raw_privacy(root, document.id)
+    if raw is None:
+        privacy = document.privacy
+        return privacy, privacy is not None
+    return raw
+
+
+def _catalogue_unified_level(
+    document: MemoryDocument,
+    *,
+    privacy: Any,
+    present: bool,
+    legacy: str,
+    with_tags: bool,
+) -> str:
+    """Unified level. ``none`` / ``null`` stay the catalogue spelling of public."""
+
+    if isinstance(privacy, str) and privacy.strip().lower() in {"none", "null"}:
+        privacy = "public"
+    return unified_read_level(
+        privacy,
+        document.tags if with_tags else (),
+        present=present,
+        legacy=legacy,
+        sensitivity=document.top_level_sensitivity if with_tags else None,
+        unified=True,
+    )
+
+
 def _unified_should_skip(
     document: MemoryDocument,
     policy: ProjectionPolicy,
@@ -1510,27 +1547,13 @@ def _unified_should_skip(
     root = _EXPORT_ROOT.get()
     if root is None:
         return False
-    raw = _raw_privacy(root, document.id)
-    if raw is None:
-        privacy: Any = document.privacy
-        present = privacy is not None
-    else:
-        privacy, present = raw
+    privacy, present = _frontmatter_privacy(root, document)
     legacy = _EXPORT_LEGACY.get()
-    # ``none`` and ``null`` are catalogue spellings of public. ``field_level``
-    # calls them unknown; projection must not start withholding them.
-    if isinstance(privacy, str) and privacy.strip().lower() in {"none", "null"}:
-        privacy = "public"
-    base = unified_read_level(
-        privacy, (), present=present, legacy=legacy, unified=True
+    base = _catalogue_unified_level(
+        document, privacy=privacy, present=present, legacy=legacy, with_tags=False
     )
-    level = unified_read_level(
-        privacy,
-        document.tags,
-        present=present,
-        legacy=legacy,
-        sensitivity=document.top_level_sensitivity,
-        unified=True,
+    level = _catalogue_unified_level(
+        document, privacy=privacy, present=present, legacy=legacy, with_tags=True
     )
     projected = _PROJ_LEVEL.get(level, "unknown")
     # Off-host still carries public and shared. It drops local-private and
@@ -1954,6 +1977,7 @@ def resolve(
     started = time.monotonic()
     policy = policy or ProjectionPolicy()
     root = _check_vault(root)
+    unified_on, legacy = _vault_privacy_switch(root)
     if len(hits) > MAX_RESOLVE_BATCH:
         raise ProjectionError(f"at most {MAX_RESOLVE_BATCH} ids per resolve call")
     meta = load_meta_index(lifecycle_source)
@@ -1992,6 +2016,20 @@ def resolve(
             documents.append(_withheld_record(document.id, join, hit))
             continue
         record = joined_record(document, join, policy)
+        if unified_on:
+            # Absent key and YAML null take the vault default. The catalog
+            # verdict still calls that public. Stamp the outlet level so a
+            # catalog clearance filter matches export. Empty and other
+            # malformed values are left to the catalog verdict.
+            field, present = _frontmatter_privacy(root, document)
+            if present is False or field is None:
+                record["admission_unified_level"] = _catalogue_unified_level(
+                    document,
+                    privacy=field,
+                    present=present,
+                    legacy=legacy,
+                    with_tags=True,
+                )
         body, truncated = _truncate(document.body, max_lines)
         record.update(
             {
@@ -2131,7 +2169,30 @@ def _catalog_filter_decision(
         ),
     )
     reason = "filtered_tombstone" if verdict.reason == "tombstone" else verdict.reason
+    if reason is None and _stamped_level_blocked(
+        admitted_record.get("admission_unified_level"),
+        settings.clearance,
+        off_host=off_host,
+    ):
+        return "filtered_privacy", []
     return reason, list(verdict.labels)
+
+
+_CATALOG_CLEARANCE_LEVELS = frozenset({"public", "shared", "local-private"})
+
+
+def _stamped_level_blocked(level: Any, clearance: frozenset[str], *, off_host: bool) -> bool:
+    """Whether a stamped missing-key level is outside this catalog clearance.
+
+    No stamp means the switch is off or the field is not absent. A clearance
+    that only says ``none`` stays on the catalog verdict.
+    """
+
+    if not isinstance(level, str) or not (clearance & _CATALOG_CLEARANCE_LEVELS):
+        return False
+    if level == "unknown" or (off_host and level not in {"public", "shared"}):
+        return True
+    return level not in clearance
 
 
 filter_decision = _catalog_filter_decision

@@ -24,7 +24,13 @@ from memfw.ports.privacy import (
     reset_unified,
     unified_read_level,
 )
-from memfw.projection import ProjectionPolicy, export_projection
+from memfw.projection import (
+    FilterSettings,
+    ProjectionPolicy,
+    export_projection,
+    filter_decision,
+    resolve,
+)
 from memfw.projections.obsidian import ObsidianProjector
 from memfw.recall.coordinator import Coordinator, InflightRegistry
 from memfw.runtime.notes_gateway_loader import BoundedGatewayRunner
@@ -484,3 +490,85 @@ def test_fast_path_does_not_reuse_a_switch_off_generation(
         now=moment,
     )
     assert third["status"] == "no_change_fast_path"
+
+
+def test_catalog_resolve_filter_matches_export_for_an_absent_key(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """QMD admission still calls a missing key public. The outlet must not.
+
+    Export with ``--skip-privacy local-private,unknown`` withholds the body.
+    ``filter_decision`` on the resolve payload must withhold it for the same
+    clearance and keep it when ``local-private`` is allowed. An explicit
+    public memory stays in both.
+    """
+
+    monkeypatch.setenv("MEMFW_CATALOG_ADMIT_QMD", "1")
+    monkeypatch.delenv("MEMFW_CATALOG_DB", raising=False)
+    repository = Repository(tmp_path / "vault")
+    repository.init()
+    absent_rel, shown_rel = "absent-shared.md", "shown-public.md"
+    absent_id, shown_id = _stable_id(absent_rel), _stable_id(shown_rel)
+    repository.add(
+        "Absent shared tag",
+        "absent-shared-marker-6610",
+        memory_id=absent_id,
+        tags=[f"fleet_path:{absent_rel}", "SENSITIVITY:shared"],
+        privacy="public",
+    )
+    repository.add(
+        "Shown public",
+        "shown-public-marker-6611",
+        memory_id=shown_id,
+        tags=[f"fleet_path:{shown_rel}"],
+        privacy="public",
+    )
+    _rewrite_privacy(repository, absent_id, None)
+    meta = tmp_path / "status" / "memory-meta-index.json"
+    meta.parent.mkdir(parents=True, exist_ok=True)
+    meta.write_text(
+        json.dumps(
+            {
+                "generated_at": "2026-12-05T00:00:00Z",
+                "root": "/synthetic/files",
+                "stats": {"items": 2},
+                "items": [
+                    {
+                        "path": absent_rel,
+                        "lifecycle": "active",
+                        "privacy": None,
+                        "scope": "fleet",
+                    },
+                    {
+                        "path": shown_rel,
+                        "lifecycle": "active",
+                        "privacy": "public",
+                        "scope": "fleet",
+                    },
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    moment = datetime(2026, 12, 5, tzinfo=UTC)
+    projected = export_projection(
+        repository.root,
+        tmp_path / "projection",
+        policy=ProjectionPolicy(skip_privacy=("local-private", "unknown")),
+        lifecycle_source=meta,
+        now=moment,
+    )
+    manifest = json.loads(Path(projected["manifest_path"]).read_text(encoding="utf-8"))
+    exported = {item["id"] for item in manifest["documents"]}
+    assert absent_id not in exported
+    assert shown_id in exported
+    payload = resolve(repository.root, [absent_id, shown_id], lifecycle_source=meta)
+    by_id = {item["id"]: item for item in payload["documents"]}
+    remote = FilterSettings(clearance=frozenset({"public", "shared"}), now=moment)
+    local = FilterSettings(
+        clearance=frozenset({"public", "shared", "local-private"}), now=moment
+    )
+    assert filter_decision(by_id[absent_id], remote)[0] == "filtered_privacy"
+    assert filter_decision(by_id[shown_id], remote)[0] is None
+    assert filter_decision(by_id[absent_id], local)[0] is None
+    assert by_id[absent_id]["admission_unified_level"] == "local-private"

@@ -47,8 +47,13 @@ projections out of the vault; see the 0.4.0
   candidate is applied, and old sidecars are not read. `memfw okf export`,
   `memfw project obsidian`, and `memfw projection export` (`--skip-privacy
   local-private`, or an off-host export) treat an empty, whitespace-only, or
-  non-string privacy value as `local-private` under the privacy switch. The
-  strings `none` and `null` stay catalogue spellings of public. `memfw privacy
+  non-string privacy value as `local-private` under the privacy switch. A
+  missing key does the same unless the vault legacy default says otherwise.
+  A resolve filter whose clearance names `public`, `shared`, or
+  `local-private` uses that missing-key level, so it does not keep a body
+  the export withheld. A clearance of only `none` stays on the catalogue
+  verdict. The strings `none` and `null` stay catalogue spellings of public.
+  `memfw privacy
   audit` prints how many memories a remote clearance would lose under the new
   reading. Malformed values are included in that count.
 
