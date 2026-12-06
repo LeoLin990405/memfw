@@ -107,3 +107,22 @@ def test_other_numeric_version_matches_invalid_string(tmp_path: Path) -> None:
     assert numeric_payload.get("warnings") == text_payload.get("warnings")
     rendered = json.dumps(numeric_payload, sort_keys=True)
     assert "okf_index_field:okf_version" in rendered
+
+
+def test_distinct_numeric_versions_mismatch_like_strings(tmp_path: Path) -> None:
+    index_num = "---\nokf_version: 1\ntitle: Index\ndescription: Index\n---\nIndex.\n"
+    index_str = '---\nokf_version: "1"\ntitle: Index\ndescription: Index\n---\nIndex.\n'
+    numeric = _bundle(tmp_path, "num-mismatch", index_num, {"okf_version": 2, "concept_count": 1})
+    textual = _bundle(tmp_path, "str-mismatch", index_str, {"okf_version": "2", "concept_count": 1})
+    numeric_code, numeric_body = _validate(numeric)
+    text_code, text_body = _validate(textual)
+    assert numeric_code == text_code == 1
+    assert "okf_version_mismatch" in "".join(numeric_body["errors"])
+    assert numeric_body["errors"] == text_body["errors"]
+    for name, bundle in (("num-mismatch", numeric), ("str-mismatch", textual)):
+        repo = Repository(tmp_path / f"vault-{name}")
+        repo.init()
+        code, payload = _import(bundle, repo.root)
+        assert code == 1, (name, payload)
+        assert "okf_version_mismatch" in "".join(payload["errors"])
+        assert _staged(repo.root) == []

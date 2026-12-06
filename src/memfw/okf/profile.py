@@ -37,11 +37,12 @@ def declared_okf_version(value: object) -> str | None:
         text = value.strip()
         return text or None
     if isinstance(value, bool):
-        return "invalid"
+        return "invalid:bool"
     if isinstance(value, float) and str(value) == OKF_V03_VERSION:
         return OKF_V03_VERSION
     if isinstance(value, (int, float)):
-        return "invalid"
+        # Keep each number distinct. A shared sentinel would hide 1 versus 2.
+        return f"invalid:{value!r}"
     if value is None:
         return None
     return "invalid"
