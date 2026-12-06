@@ -80,13 +80,15 @@ GAP_EXCEPTION = "GapAssertionError"
 
 
 def _channel_of(marks: Sequence[Any]) -> tuple[str | None, str | None]:
-    """Channel from the ``risk_channel`` marks of one test, or a problem code.
+    """Channel from the ``risk_channel`` marks of one test, and a problem code.
 
     Exactly one ``risk_channel`` mark is allowed. Two marks with different
-    values are ``multiple_channels``; the same value twice (say on the module
-    and on the function) is ``channel_marker_repeated``: the contract says one
-    mark per test, and a repeated mark is how a later edit silently turns into
-    two channels.
+    values are ``multiple_channels`` (no channel). The same valid value twice
+    (say on the module and on the function) is ``channel_marker_repeated``:
+    the contract says one mark per test, and a repeated mark is how a later
+    edit silently turns into two channels. The channel is still unambiguous,
+    so it is returned with the problem: the test stays in its channel (a
+    contract failure there, or a note when that channel is disabled).
     """
 
     values: set[str] = set()
@@ -98,11 +100,11 @@ def _channel_of(marks: Sequence[Any]) -> tuple[str | None, str | None]:
         return None, "no_channel"
     if len(values) > 1:
         return None, "multiple_channels"
-    if len(marks) > 1:
-        return None, "channel_marker_repeated"
     (value,) = values
     if value not in CHANNELS:
         return None, "unknown_channel"
+    if len(marks) > 1:
+        return value, "channel_marker_repeated"
     return value, None
 
 

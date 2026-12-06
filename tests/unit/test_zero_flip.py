@@ -681,3 +681,22 @@ def test_summary_arm_count_mismatch_is_incomplete(tmp_path: Path) -> None:
     (cand / "summary.json").write_text(json.dumps(summary), encoding="utf-8")
     code, out, err = _cli(["zero-flip", "--baseline", str(base), "--candidate", str(cand)])
     assert (code, out, err) == (2, "", "items_incomplete\n")
+
+
+def test_other_spellings_of_a_run_items_file_are_still_checked(
+    two_arm_run: Path, tmp_path: Path
+) -> None:
+    """A symlink to a run's items.jsonl, or ITEMS.jsonl on a case-insensitive
+    file system, is that run's file: it gets the completeness check."""
+
+    keep_id = _items(two_arm_run)[0]["id"]
+    cut = _copy_run(two_arm_run, tmp_path / "cut", lambda row: row["id"] == keep_id)
+    link = tmp_path / "elsewhere.jsonl"
+    link.symlink_to(cut / "items.jsonl")
+    spellings = [link]
+    upper = cut / "ITEMS.jsonl"
+    if upper.exists():  # case-insensitive file system (macOS default)
+        spellings.append(upper)
+    for path in spellings:
+        code, out, err = _gate(path, path, "--allow-unverified-bank")
+        assert (code, out, err) == (2, "", "items_incomplete\n"), path.name

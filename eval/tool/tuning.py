@@ -779,6 +779,13 @@ def _unique_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     return dict(pairs)
 
 
+def _same_file(left: Path, right: Path) -> bool:
+    try:
+        return left.samefile(right)
+    except OSError:
+        return False
+
+
 def _run_meta(path: Path) -> tuple[tuple[Any, ...], Mapping[str, Any]] | None:
     """Bank identity and summary of a run: ``manifest.json`` and ``summary.json``
     next to the items.
@@ -787,9 +794,11 @@ def _run_meta(path: Path) -> tuple[tuple[Any, ...], Mapping[str, Any]] | None:
     is there but unreadable or incomplete.
     """
 
+    path = path.resolve()  # a symlink to a run's items.jsonl is that run
     if path.is_dir():
         root = path
-    elif path.name == "items.jsonl":
+    elif path.name == "items.jsonl" or _same_file(path, path.parent / "items.jsonl"):
+        # The second test catches ITEMS.jsonl on a case-insensitive file system.
         root = path.parent
     else:
         # Another file name inside a results directory must not borrow that

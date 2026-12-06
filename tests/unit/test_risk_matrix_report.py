@@ -400,7 +400,11 @@ def test_contract_violations_turn_the_report_red(tmp_path: Path) -> None:
     assert kinds["test_imperative_xfail"] == "undeclared_xfail"
     assert any(kind == "collection_error" for kind in kinds.values())
     assert report["channels"]["R4"]["status"] == "empty"
-    assert report["unassigned"]["cases"] == 5
+    assert report["unassigned"]["cases"] == 4
+    # a repeated same-value marker keeps its channel and fails there
+    assert "test_same_channel_twice" in [
+        i.split("::")[-1] for i in report["channels"]["R3"]["new_failures"]
+    ]
     assert report["channels"]["R2"]["known_gaps"] == 0
 
 
@@ -677,6 +681,32 @@ def test_rerun_that_hides_a_failure_is_red(tmp_path: Path) -> None:
     assert report["ok"] is False
     kinds = {row["id"].split("::")[-1]: row["kind"] for row in report["new_failures"]}
     assert kinds.get("test_flaky") == "repeated_report"
+
+
+def test_repeated_marker_in_a_disabled_channel_is_a_note_not_a_run(tmp_path: Path) -> None:
+    files = _green_files()
+    files["test_r2_twice.py"] = """
+        import pytest
+
+        pytestmark = pytest.mark.risk_channel("R2")
+
+        @pytest.mark.risk_channel("R2")
+        def test_twice():
+            assert False
+    """
+    suite = _suite(tmp_path / "suite", files)
+    code, report, _err = _run(suite)
+    assert code == 1
+    assert [(r["id"].split("::")[-1], r["channel"], r["kind"]) for r in report["new_failures"]] == [
+        ("test_twice", "R2", "contract:channel_marker_repeated")
+    ]
+    code, report, _err = _run(suite, "--disable", "R2", "--reason", "maint")
+    assert code == 0
+    assert report["channels"]["R2"]["deselected"] == 2
+    notes = report["channels"]["R2"]["contract_notes"]
+    assert [(n["id"].split("::")[-1], n["problem"]) for n in notes] == [
+        ("test_twice", "channel_marker_repeated")
+    ]
 
 
 def test_disabled_channel_lists_its_marker_problems(tmp_path: Path) -> None:

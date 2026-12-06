@@ -487,8 +487,8 @@ The command runs the suite in a child pytest (no xdist, proxy variables
 removed) and prints a JSON report per channel: cases, passed, failed, known
 gaps, skipped, and the list of new failures. A new failure is any failure that
 is not a known gap, including a known gap that now passes (strict XPASS: remove
-its `xfail`), a known gap that failed with an error other than an assertion
-or outside the test body (a setup or teardown error), a known gap that was
+its `xfail`), a known gap that failed with anything other than
+`GapAssertionError` or outside the test body (a setup or teardown error), a known gap that was
 skipped, a module skipped at import, and a test whose markers break the
 contract above. An enabled channel with no tests, or with every test skipped,
 also turns the report red. A known gap counts only when the test body raises
@@ -509,6 +509,11 @@ the marker contract appears in both. An empty enabled channel appears only in
 
 Exit codes: 0 clean, 1 new failures or contract problems, 2 usage error,
 3 the child pytest did not finish.
+
+Only the JSON report on stdout (and the `--json` file) is scrubbed. Without
+`--quiet` the child pytest's own output is copied to stderr as it is, with
+full node ids and assertion messages; pass `--quiet` where stderr is
+collected or published.
 
 To switch a channel off, give the channel and a reason; the reason is
 required and is written into the report:
