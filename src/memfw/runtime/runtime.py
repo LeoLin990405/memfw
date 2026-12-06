@@ -649,6 +649,7 @@ class Runtime:
         repository: Repository | None = None,
         vault_yaml: VaultYamlSnapshot | None = None,
         shadow_keep: Callable[[MemoryDocument], bool] | None = None,
+        shadow_event_keep: Callable[[MemoryDocument], bool] | None = None,
         shadow_log_runner: Any | None = None,
     ) -> dict[str, Any]:
         """``memory_search``: check the arguments, open the vault, run ``mode``.
@@ -719,6 +720,7 @@ class Runtime:
             cjk_short_admission=cjk_short_admission,
             vault_yaml=vault_yaml,
             shadow_keep=shadow_keep,
+            shadow_event_keep=shadow_event_keep,
             shadow_log_runner=shadow_log_runner,
         )
         accounting = count_vault_searchable(

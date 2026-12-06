@@ -2636,6 +2636,7 @@ class FleetCompatEngine:
             repository=repository,
             vault_yaml=vault_yaml,
             shadow_keep=_projection_keep(resolved_root, admission),
+            shadow_event_keep=_projection_keep(resolved_root, event_view),
             shadow_log_runner=self._recall_log_runner,
         )
 

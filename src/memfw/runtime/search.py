@@ -1374,6 +1374,7 @@ def memory_search(
     cjk_short_admission: readonly.CjkShortAdmission | None = None,
     vault_yaml: VaultYamlSnapshot | None = None,
     shadow_keep: Callable[[MemoryDocument], bool] | None = None,
+    shadow_event_keep: Callable[[MemoryDocument], bool] | None = None,
     shadow_log_runner: Any | None = None,
 ) -> dict[str, Any]:
     """One ``memory_search`` call on the caller's open vault.
@@ -1434,7 +1435,7 @@ def memory_search(
                 change_event_mode="only",
                 cjk_short_admission=cjk_short_admission,
                 vault_yaml=vault_yaml,
-                shadow_keep=shadow_keep,
+                shadow_keep=shadow_event_keep if shadow_event_keep is not None else shadow_keep,
                 shadow_log_runner=shadow_log_runner,
             )
             if _is_fatal_embedder_mismatch(events_payload):
