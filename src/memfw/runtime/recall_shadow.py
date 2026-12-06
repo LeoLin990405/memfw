@@ -175,7 +175,16 @@ def append_recall_shadow(
                 os.fchmod(descriptor, 0o600)
                 if may_append is not None and not may_append():
                     raise RecallAdapterError("shadow_log_failed")
-                os.write(descriptor, payload)
+                end = metadata.st_size
+                written = os.write(descriptor, payload)
+                if written != len(payload):
+                    # A short write would glue the next JSON line onto this one.
+                    try:
+                        os.ftruncate(descriptor, end)
+                    except OSError:
+                        pass
+                    warn_recall_shadow_failure("short_write")
+                    raise RecallAdapterError("shadow_log_failed")
             finally:
                 os.close(descriptor)
     except (OSError, PathInsideVaultError) as exc:
