@@ -2595,9 +2595,10 @@ class FleetCompatEngine:
         )
 
         fetch_limit = min(50, max(20, limit))
-        if mode == "vector":
+        if mode == "vector" and doc_scope != "events":
             # No 50-row lexical probe follows vector search. Read the candidate
             # budget before status and lifecycle filters, then slice to the page.
+            # Event pages keep the original width, including a small page.
             fetch_limit = 50
         caller_app = self._bound_caller_app()
         retired_matches: dict[str, str] = {}
