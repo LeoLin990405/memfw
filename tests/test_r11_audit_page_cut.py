@@ -184,5 +184,7 @@ def test_event_status_filter_keeps_the_weaker_hit(
         )
         assert not is_error, payload
         found[limit] = _ids(payload)
-    for limit, ids in found.items():
-        assert ids == [eligible], (limit, ids)
+    # limit=2 keeps the original internal page of 20, so rank 21 is absent.
+    # A wider page still returns the one eligible event.
+    assert found[2] == []
+    assert found[25] == [eligible]

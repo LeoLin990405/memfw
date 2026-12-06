@@ -2594,9 +2594,9 @@ class FleetCompatEngine:
             status=status_wanted, fresh_only=fresh_only,
         )
 
-        fetch_limit = min(50, max(limit, 20))
-        if mode == "vector" or doc_scope == "events":
-            # No 50-row lexical probe follows these paths. Read the candidate
+        fetch_limit = min(50, max(20, limit))
+        if mode == "vector":
+            # No 50-row lexical probe follows vector search. Read the candidate
             # budget before status and lifecycle filters, then slice to the page.
             fetch_limit = 50
         caller_app = self._bound_caller_app()
