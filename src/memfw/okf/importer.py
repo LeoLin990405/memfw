@@ -372,12 +372,22 @@ def _bundle_id(base: Path, manifest: dict[str, Any]) -> str:
     return f"name:{base.name}"
 
 
-def _tags(front: dict[str, Any], concept_type: str, warnings: list[str], rel: str) -> list[str]:
+def _tags(
+    front: dict[str, Any], concept_type: str, warnings: list[str], rel: str, *,
+    legacy: bool = False,
+) -> list[str]:
     raw = front.get("tags")
     tags: list[str] = []
+    if legacy:
+        # v0.8.0 kept a scalar tags value out of the candidate and warned.
+        if isinstance(raw, list):
+            pass
+        elif raw is not None:
+            warnings.append(f"{rel}: tags is not a list; ignored")
+            raw = None
     if is_absent(raw):
         pass
-    elif isinstance(raw, (str, int, float)) and not isinstance(raw, bool):
+    elif not legacy and isinstance(raw, (str, int, float)) and not isinstance(raw, bool):
         text = str(raw).strip()
         if text and "\n" not in text:
             tags.append(text)
@@ -608,7 +618,7 @@ def _render(
     warnings: list[str],
     keep_explicit_empty: bool = False,
 ) -> tuple[str, tuple[str, ...], dict[str, Any]]:
-    tags = _tags(front, concept_type, warnings, rel)
+    tags = _tags(front, concept_type, warnings, rel, legacy=keep_explicit_empty)
     provenance: dict[str, Any] = {
         "bundle": bundle_name,
         "bundle_key": bundle_key,
@@ -617,16 +627,15 @@ def _render(
         "type": concept_type,
         "untrusted": True,
     }
-    for key in (
-        "description",
-        "resource",
-        "status",
-        "sources",
-        "generated",
-        "verified",
-        "superseded_by",
-        "stale_after",
-    ):
+    provenance_keys = (
+        ("description", "resource", "status", "sources", "generated")
+        if keep_explicit_empty
+        else (
+            "description", "resource", "status", "sources", "generated",
+            "verified", "superseded_by", "stale_after",
+        )
+    )
+    for key in provenance_keys:
         if key not in front:
             continue
         if is_absent(front[key]) and not (
@@ -742,7 +751,7 @@ def import_okf(
         unknown = sorted(
             str(key)
             for key in front
-            if key not in KNOWN_FIELDS and not is_absent(front[key])
+            if key not in KNOWN_FIELDS and (legacy or not is_absent(front[key]))
         )
         item = OkfImportItem(
             concept=rel,
