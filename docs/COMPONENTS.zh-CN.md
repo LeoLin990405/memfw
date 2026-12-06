@@ -214,6 +214,9 @@ memfw notes related-build --notes-db /tmp/notes.sqlite --related-db /tmp/related
 memfw notes related "Week 02/...md" --related-db /tmp/related.sqlite
 memfw memory-related-build --root ./vault --related-db /tmp/related.sqlite
 memfw memory-related memory-id --related-db /tmp/related.sqlite
+# 设了 clearance 时，记忆本身和每个关联条目都按 vault 判定
+MEMFW_MCP_CLEARANCE=public,shared \
+  memfw memory-related memory-id --root ./vault --related-db /tmp/related.sqlite
 
 memfw notes related-sections-build --notes-db /tmp/notes.sqlite \
   --related-db /tmp/related.sqlite --max-sections 2000

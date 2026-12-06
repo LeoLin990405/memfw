@@ -15,6 +15,19 @@ projections out of the vault; see the 0.4.0
 [Compatibility / upgrade notes](#compatibility--upgrade-notes) and, for
 `0.1.x` → `0.2.0`, [Compatibility and upgrade](#compatibility-and-upgrade).
 
+## [Unreleased]
+
+### Fixed
+
+- `memfw memory-related` honours `MEMFW_MCP_CLEARANCE`: with a clearance set,
+  the memory and each neighbour are judged against the vault at the new
+  `--root` option (default `.`) by the same rule as MCP `memory_related`
+  (tenant, allowed sources, clearance). A withheld memory reads as
+  `error: Memory not found: <id>`; an unopenable vault or unreadable projection
+  fails closed with `vault_unavailable` / `related_unavailable` (exit 2, no
+  path). Without a clearance the output is unchanged. Rollback:
+  `privacy.related_clearance: false` in `vault.yaml` (known gap G6).
+
 ## [0.8.1] — 2026-12-03
 
 ### Fixed
