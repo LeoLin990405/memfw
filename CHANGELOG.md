@@ -59,7 +59,8 @@ projections out of the vault; see the 0.4.0
   version agreement. Normalization produces a valid migration draft with a
   root index and preserves the original status text. Wikilink conversion
   protects fenced, inline and indented code. Reimport flags a changed pending
-  classification for review.
+  classification for review. Unquoted YAML 0.3 is the same version as the
+  string "0.3"; other numeric versions are invalid.
 - Pipeline summaries restrict codes and count keys to the documented vocabulary.
   Shadow logs refuse symlinks, hard links and non-regular destinations.
 - Derived projections check the filesystem identity of the actual destination

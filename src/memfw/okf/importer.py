@@ -68,6 +68,7 @@ from .profile import (
     OKF_STANDARD_KEYS,
     OKF_V03_VERSION,
     NoAliasLoader,
+    declared_okf_version,
     is_absent,
     is_valid_date_or_offset_datetime,
     normalize_tags_value,
@@ -545,12 +546,6 @@ def _imported_privacy(raw_memfw: Any, front: dict[str, Any] | None = None) -> st
     return max(resolved_levels, key=lambda lvl: _PRIVACY_STRICTNESS.get(lvl, 2))
 
 
-def _declared_okf_version(value: Any) -> str | None:
-    if isinstance(value, str) and value.strip():
-        return value.strip()
-    return None
-
-
 def _explicit_okf_version(files: dict[str, bytes]) -> str | None:
     """Version written in this snapshot, or None when nothing declares one.
 
@@ -563,7 +558,7 @@ def _explicit_okf_version(files: dict[str, bytes]) -> str | None:
         manifest = parse_bundle_manifest(files.get("manifest.json"))
     except (UnicodeDecodeError, json.JSONDecodeError, ValueError, RecursionError):
         manifest = {}
-    manifest_version = _declared_okf_version(manifest.get("okf_version"))
+    manifest_version = declared_okf_version(manifest.get("okf_version"))
     if manifest_version is not None:
         versions.append(manifest_version)
     index = files.get("index.md")
@@ -572,7 +567,7 @@ def _explicit_okf_version(files: dict[str, bytes]) -> str | None:
             front, _, _ = parse_frontmatter(index.decode("utf-8"))
         except UnicodeDecodeError:
             front = None
-        index_version = _declared_okf_version(front.get("okf_version") if front else None)
+        index_version = declared_okf_version(front.get("okf_version") if front else None)
         if index_version is not None:
             versions.append(index_version)
     if OKF_V03_VERSION in versions:

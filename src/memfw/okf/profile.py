@@ -23,6 +23,30 @@ from yaml.events import AliasEvent
 from yaml.nodes import Node
 
 OKF_V03_VERSION = "0.3"
+
+
+def declared_okf_version(value: object) -> str | None:
+    """One version token for validation, enumeration and rendering.
+
+    A missing or blank value is undeclared. Unquoted YAML 0.3 is the string
+    "0.3". Any other number is an invalid declared version, same as an
+    unrecognized version string.
+    """
+
+    if isinstance(value, str):
+        text = value.strip()
+        return text or None
+    if isinstance(value, bool):
+        return "invalid"
+    if isinstance(value, float) and str(value) == OKF_V03_VERSION:
+        return OKF_V03_VERSION
+    if isinstance(value, (int, float)):
+        return "invalid"
+    if value is None:
+        return None
+    return "invalid"
+
+
 OKF_SPEC_COMMIT = "527e81aff55992be21507e97004286789126f88c"
 MAX_BUNDLE_ENTRIES = 10_000
 MAX_BUNDLE_FILE_BYTES = 2 * 1024 * 1024
@@ -247,12 +271,14 @@ def check_bundle_index(data: bytes | None, manifest_version: object = None) -> B
             front, _, _ = parse_frontmatter(data.decode("utf-8"))
     except UnicodeDecodeError:
         pass
-    index_version = front.get("okf_version") if front is not None else None
-    manifest_v03 = str(manifest_version) == OKF_V03_VERSION
-    index_v03 = str(index_version) == OKF_V03_VERSION
+    raw_index = front.get("okf_version") if front is not None else None
+    index_version = declared_okf_version(raw_index)
+    manifest_token = declared_okf_version(manifest_version)
+    manifest_v03 = manifest_token == OKF_V03_VERSION
+    index_v03 = index_version == OKF_V03_VERSION
     mismatch = (
-        manifest_version is not None and index_version is not None
-        and str(manifest_version) != str(index_version)
+        manifest_token is not None and index_version is not None
+        and manifest_token != index_version
     )
     issues: list[str] = []
     if mismatch:
@@ -269,7 +295,7 @@ def check_bundle_index(data: bytes | None, manifest_version: object = None) -> B
             f"okf_index_field:{key}" for key in fields
             if not isinstance(front.get(key), str) or not front[key].strip()
         )
-    elif str(index_version) != "0.2":
+    elif index_version != "0.2":
         issues.append("okf_index_field:okf_version")
     return BundleIndexCheck(issues, manifest_v03 or index_v03 or mismatch)
 
@@ -801,6 +827,7 @@ __all__ = [
     "WikilinkStats",
     "canonical_compare_value",
     "convert_wikilinks",
+    "declared_okf_version",
     "has_wikilinks_only",
     "is_absent",
     "is_valid_date_or_offset_datetime",
