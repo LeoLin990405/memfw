@@ -7,15 +7,15 @@ file covers those three with the same black-box stand-in endpoint as the
 round-1 file: the adapter posts only to a ``127.0.0.1`` server, and the
 synthetic key is not a credential.
 
-The new behaviour is marked ``xfail(strict=False)`` as the planner asked: on
-the baseline ``f834ba61`` the tests go red (xfailed, some parametrizations
-xpass where the baseline already enforces part of the rule), and once the
-change lands they turn xpass without failing the run.  Both halves of the
-stop-with-null control (the invariant half and the code-name half, which
-asserts the ``DeepSeekError`` family form per the planner's Q43-1 ruling
-appended to spec.md), the negative-rate rejection, and the zero rates (with
-and without a zero cost budget) keep their behaviour on the baseline, so
-those stay plain.
+The new behaviour was marked ``xfail(strict=False)`` while the change was
+undelivered (on the baseline ``f834ba61`` those nodes xfailed or xpassed).
+Every marked node has passed on the delivery tips since ``6e841d2c``, so the
+markers were removed in test round 5 (spec 第 5 轮增补, 验收侧) and the file
+runs plain: a red node now fails the run.  Both halves of the stop-with-null
+control (the invariant half and the code-name half, which asserts the
+``DeepSeekError`` family form per the planner's Q43-1 ruling appended to
+spec.md), the negative-rate rejection, and the zero rates (with and without a
+zero cost budget) were never marked.
 """
 
 from __future__ import annotations
@@ -51,10 +51,6 @@ def _with_job_rows(surface: str, setup: support.WorkerSetup) -> str:
     return surface
 
 
-@pytest.mark.xfail(
-    strict=False,
-    reason="conv-trunc: baseline worker passes 1024, not the backend's declared 393216",
-)
 def test_upper_bound_is_passed_through_in_every_request(
     fake_endpoint: support.FakeEndpoint,
     worker_setup: support.WorkerSetup,
@@ -110,10 +106,6 @@ def test_lower_bound_one_is_accepted_and_passed_through(
 @pytest.mark.parametrize(
     "bad_value", [393217, 0, 4000.5, "4000"], ids=["393217", "0", "4000.5", "str-4000"]
 )
-@pytest.mark.xfail(
-    strict=False,
-    reason="conv-trunc: baseline enforces only part of the 1..393216 bound (393217 loads)",
-)
 def test_out_of_range_limit_is_bad_option_and_sends_nothing(
     bad_value: object,
     fake_endpoint: support.FakeEndpoint,
@@ -138,10 +130,6 @@ def test_out_of_range_limit_is_bad_option_and_sends_nothing(
     assert fake_endpoint.requests == []
 
 
-@pytest.mark.xfail(
-    strict=False,
-    reason="conv-trunc: baseline records DeepSeekError for a null-content reply, not truncated",
-)
 def test_truncated_null_content_reply_is_recorded_not_summarised(
     fake_endpoint: support.FakeEndpoint,
     worker_setup: support.WorkerSetup,
@@ -267,10 +255,6 @@ def test_stop_reply_with_null_content_keeps_the_deepseek_error_form(
         ("price_out_per_mtok", float("-inf")),
     ],
     ids=["in-nan", "in+inf", "in-inf", "out-nan", "out+inf", "out-inf"],
-)
-@pytest.mark.xfail(
-    strict=False,
-    reason="conv-trunc: baseline enforces only part of the finite-rate rule (accepts NaN/+inf)",
 )
 def test_non_finite_rate_is_bad_option_and_sends_nothing(
     field: str,

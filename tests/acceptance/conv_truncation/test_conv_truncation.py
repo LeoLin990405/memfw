@@ -2,8 +2,10 @@
 
 Each spec scenario has one test; the docstring spells out its ``Requirement:``
 and ``Scenario:``.  Tests for behaviour that already holds on baseline
-``f834ba61`` pass there; tests for the new behaviour are strict xfail with a
-``conv-trunc:`` reason until the change is delivered (T3 removes the marker).
+``f834ba61`` pass there.  The tests for the new behaviour carried strict
+xfail markers until the change was delivered; they have passed on every
+delivery tip since (run with ``--runxfail``), and test round 5 removed the
+markers (spec 第 5 轮增补, 验收侧), so the file runs plain.
 
 Nothing here reads the implementation or talks to DeepSeek: the adapter posts
 only to a ``127.0.0.1`` stand-in server, and the synthetic key is not a
@@ -19,10 +21,6 @@ import pytest
 from golden_default_bodies import CHUNK_SUMMARY, SESSION_SUMMARY
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="conv-trunc: baseline worker passes 1024, not the backend's 4000 limit",
-)
 def test_configured_limit_is_used_for_every_model_call(
     fake_endpoint: support.FakeEndpoint,
     worker_setup: support.WorkerSetup,
@@ -97,10 +95,6 @@ def test_default_configuration_request_body_is_byte_identical(
     assert fake_endpoint.requests == [CHUNK_SUMMARY, SESSION_SUMMARY]
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="conv-trunc: baseline has no reasoning setting and no disable-thinking field",
-)
 def test_reasoning_disabled_adds_only_the_verified_field(
     fake_endpoint: support.FakeEndpoint,
     monkeypatch: pytest.MonkeyPatch,
@@ -143,10 +137,6 @@ def test_reasoning_disabled_adds_only_the_verified_field(
     ), f"new field does not look like a reasoning switch: {field}={disabled[field]!r}"
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="conv-trunc: baseline reports unavailable:bad_option, not config_error",
-)
 def test_illegal_reasoning_value_is_a_config_error_and_sends_nothing(
     fake_endpoint: support.FakeEndpoint,
     worker_setup: support.WorkerSetup,
@@ -240,10 +230,6 @@ def test_truncated_http_reply_is_recorded_not_summarised(
     assert len(fake_endpoint.requests) == 1
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="conv-trunc: baseline worker does not pass the backend's declared 4000 limit",
-)
 def test_truncation_with_raised_limit_keeps_attempts_and_failure(
     worker_setup: support.WorkerSetup,
 ) -> None:
