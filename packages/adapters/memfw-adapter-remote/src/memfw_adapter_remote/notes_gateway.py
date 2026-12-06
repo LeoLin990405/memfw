@@ -580,15 +580,22 @@ class RemoteNotesGateway:
                     ):
                         raise RuntimeError("notes_read_failed:forbidden_collection")
                     if self.settings.collection:
-                        if "file" in src and (
-                            _strip_qmd_collection(src["file"], self.settings.collection) is None
-                        ):
-                            raise RuntimeError("notes_read_failed:collection_mismatch")
-                        if "path" in src and (
-                            _safe_relative_path(src["path"], collection=self.settings.collection)
-                            is None
-                        ):
-                            raise RuntimeError("notes_read_failed:collection_mismatch")
+                        if "file" in src:
+                            normalized = _strip_qmd_collection(
+                                src["file"], self.settings.collection,
+                            )
+                            if normalized is None:
+                                raise RuntimeError("notes_read_failed:collection_mismatch")
+                            if normalized != rel_path:
+                                raise RuntimeError("notes_read_failed:path_mismatch")
+                        if "path" in src:
+                            normalized = _safe_relative_path(
+                                src["path"], collection=self.settings.collection,
+                            )
+                            if normalized is None:
+                                raise RuntimeError("notes_read_failed:collection_mismatch")
+                            if normalized != rel_path:
+                                raise RuntimeError("notes_read_failed:path_mismatch")
                     if not _row_admitted(
                         src, tenant="", clearance=self.settings.clearance
                     ):
@@ -619,14 +626,20 @@ class RemoteNotesGateway:
             ):
                 raise RuntimeError("notes_read_failed:forbidden_collection")
             if self.settings.collection:
-                if "file" in resp and (
-                    _strip_qmd_collection(resp["file"], self.settings.collection) is None
-                ):
-                    raise RuntimeError("notes_read_failed:collection_mismatch")
-                if "path" in resp and (
-                    _ssh_relative_path(resp["path"], self.settings.collection) is None
-                ):
-                    raise RuntimeError("notes_read_failed:collection_mismatch")
+                if "file" in resp:
+                    normalized = _strip_qmd_collection(
+                        resp["file"], self.settings.collection,
+                    )
+                    if normalized is None:
+                        raise RuntimeError("notes_read_failed:collection_mismatch")
+                    if normalized != rel_path:
+                        raise RuntimeError("notes_read_failed:path_mismatch")
+                if "path" in resp:
+                    normalized = _ssh_relative_path(resp["path"], self.settings.collection)
+                    if normalized is None:
+                        raise RuntimeError("notes_read_failed:collection_mismatch")
+                    if normalized != rel_path:
+                        raise RuntimeError("notes_read_failed:path_mismatch")
             if not _row_admitted(resp, tenant="", clearance=self.settings.clearance):
                 raise FileNotFoundError("not found")
             text = resp["content"]
