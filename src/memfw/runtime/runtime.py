@@ -307,6 +307,9 @@ class Runtime:
         self.defer_recall_shadow = False
         self._deferred_recall_shadow: Callable[[], str | None] | None = None
         self._drain_recall_shadow: Callable[[], str | None] | None = None
+        #: On-mode Fleet log jobs already handed to the background writer.
+        self._on_mode_logs: list[tuple[Any, float]] = []
+        self._on_mode_logs_lock = threading.Lock()
         #: Slot builds still running after their deadline, per slot name (C2).
         self.context_inflight = SlotInflight()
         self.context_slot_timeouts = dict(CONTEXT_SLOT_TIMEOUTS)
@@ -1631,23 +1634,50 @@ class Runtime:
             return True
         flush_response()
         reason = publish()
-        if reason is None:
+        logs_ok = self._drain_on_mode_logs(warn)
+        if reason is None and logs_ok:
             return True
-        from .recall_shadow import warn_recall_shadow_failure
+        if reason is not None:
+            from .recall_shadow import warn_recall_shadow_failure
 
-        warn_recall_shadow_failure(reason, emit=warn)
+            warn_recall_shadow_failure(reason, emit=warn)
         return False
 
     def drain_recall_shadow(self, *, warn: Callable[[str], object] | None = None) -> bool:
         """Finish an active stdio shadow job at normal EOF after the responses."""
         drain = self._drain_recall_shadow
         reason = drain() if drain is not None else None
-        if reason is None:
+        logs_ok = self._drain_on_mode_logs(warn)
+        if reason is None and logs_ok:
             return True
+        if reason is not None:
+            from .recall_shadow import warn_recall_shadow_failure
+
+            warn_recall_shadow_failure(reason, emit=warn)
+        return False
+
+    def _track_on_mode_log(self, pending: Any, deadline: float) -> None:
+        with self._on_mode_logs_lock:
+            self._on_mode_logs.append((pending, deadline))
+
+    def _drain_on_mode_logs(self, warn: Callable[[str], object] | None) -> bool:
+        """At normal exit, finish on-mode lines that are still inside their budget."""
+
         from .recall_shadow import warn_recall_shadow_failure
 
-        warn_recall_shadow_failure(reason, emit=warn)
-        return False
+        with self._on_mode_logs_lock:
+            pending_logs = self._on_mode_logs
+            self._on_mode_logs = []
+        ok = True
+        for pending, deadline in pending_logs:
+            status, written = pending.wait(deadline)
+            if status == "ok" and written:
+                continue
+            ok = False
+            if status != "ok":
+                # The worker warns too once it leaves the append. One reason, once.
+                warn_recall_shadow_failure(status, emit=warn)
+        return ok
 
     def record_recall_shadow(
         self,
@@ -1665,6 +1695,7 @@ class Runtime:
         vault_yaml: VaultYamlSnapshot | None = None,
         may_append: Callable[[], bool] | None = None,
         log_runner: Any | None = None,
+        log_key: str = "search:shadow_log",
     ) -> bool | None:
         """Report whether the on-mode trace was written, or schedule a shadow job."""
         if wiring.shadow_log is None or wiring.adapter_mode == "off":
@@ -1675,7 +1706,7 @@ class Runtime:
             if log_runner is not None:
                 return self._write_on_mode_log_bounded(
                     wiring, repository, query, source, ids, degraded, started, timeout, keep,
-                    vault_yaml=vault_yaml, log_runner=log_runner,
+                    vault_yaml=vault_yaml, log_runner=log_runner, log_key=log_key,
                 )
             return self._write_recall_shadow(
                 wiring, repository, query, source, ids, degraded, started, keep,
@@ -1696,13 +1727,18 @@ class Runtime:
 
         def may_append_shadow() -> bool:
             expires = write_deadline
-            return expires is None or time.monotonic() < expires
+            # An unset budget is not permission to write. Long-running shadow
+            # used to leave this unset until process exit and then append late.
+            return expires is not None and time.monotonic() < expires
 
         def report_failure(reason: str) -> None:
             nonlocal discarded_reason
             with finish_lock:
-                if write_deadline is not None:
+                tracked = write_deadline is not None
+                if tracked:
                     discarded_reason = reason
+                # One-shot CLI reports the reason after the response is flushed.
+                if deferred and tracked:
                     return
             warn_recall_shadow_failure(reason)
 
@@ -1759,7 +1795,14 @@ class Runtime:
         def drain() -> str | None:
             nonlocal write_deadline
             with finish_lock:
-                write_deadline = min(deadline, time.monotonic() + min(timeout, 2.0))
+                # Normal exit does not extend the budget, and still stops within
+                # two seconds. A long-running session keeps the original budget
+                # until this drain runs.
+                exit_cap = time.monotonic() + min(timeout, 2.0)
+                if write_deadline is None:
+                    write_deadline = min(deadline, exit_cap)
+                else:
+                    write_deadline = min(write_deadline, deadline, exit_cap)
                 remaining = max(0.0, write_deadline - time.monotonic())
             if not logging_done.wait(remaining):
                 return "timeout"
@@ -1785,6 +1828,8 @@ class Runtime:
         if deferred:
             self._deferred_recall_shadow = start_and_drain
         else:
+            log_budget = min(float(timeout), float(wiring.timeout_for("shadow", timeout)))
+            write_deadline = time.monotonic() + log_budget
             self._drain_recall_shadow = drain
             start()
         return None
@@ -1803,8 +1848,9 @@ class Runtime:
         *,
         vault_yaml: VaultYamlSnapshot | None,
         log_runner: Any,
+        log_key: str,
     ) -> bool:
-        """Queue an on-mode trace on the shared runner and stop waiting at the deadline."""
+        """Submit an on-mode trace and return. The response does not wait for it."""
 
         from .recall_shadow import warn_recall_shadow_failure
 
@@ -1816,22 +1862,25 @@ class Runtime:
         def may_append() -> bool:
             return time.monotonic() < deadline
 
-        total_limit = wiring.max_inflight if wiring.max_inflight_set else None
-        pending = log_runner.submit(
-            lambda: self._write_recall_shadow(
+        def job() -> bool:
+            if not may_append():
+                warn_recall_shadow_failure("timeout")
+                return False
+            written = self._write_recall_shadow(
                 wiring, repository, query, source, ids, failures, started, keep,
                 may_append=may_append, vault_yaml=vault_yaml,
-            ),
-            key="search:shadow_log",
-            total_limit=total_limit,
-        )
-        status, written = pending.wait(deadline)
-        if status != "ok":
-            warn_recall_shadow_failure(status)
+            )
+            if not written or not may_append():
+                warn_recall_shadow_failure("timeout" if not may_append() else "error")
+                return False
+            return True
+
+        total_limit = wiring.max_inflight if wiring.max_inflight_set else None
+        pending = log_runner.submit(job, key=log_key, total_limit=total_limit)
+        if getattr(pending, "busy", False):
+            warn_recall_shadow_failure("busy")
             return False
-        if not written:
-            warn_recall_shadow_failure("timeout" if not may_append() else "error")
-            return False
+        self._track_on_mode_log(pending, deadline)
         return True
 
     def _write_recall_shadow(

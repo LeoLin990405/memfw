@@ -5435,37 +5435,12 @@ class FleetCompatEngine:
             shadow_boundary is not None and admission is not None and repository is not None
             and limits.shadow_log is not None and limits.adapter_mode != "off"
         ):
-            record_shadow = functools.partial(
-                self._record_compat_recall_shadow,
+            # Submit and return. On-mode uses the shared runner inside the
+            # recorder; shadow mode schedules its own budget. Neither waits.
+            self._record_compat_recall_shadow(
                 repository, limits, shadow_boundary, query, memory_hits_list,
                 degraded_map, started_mono, admission, vault_yaml=vault_yaml,
             )
-            if limits.adapter_mode == "on":
-                from .recall_shadow import warn_recall_shadow_failure
-
-                log_deadline = started_mono + min(
-                    limits.total_timeout_seconds, limits.timeout_for("shadow", math.inf),
-                )
-
-                def may_append() -> bool:
-                    return time.monotonic() < log_deadline
-
-                if not may_append():
-                    warn_recall_shadow_failure("timeout")
-                else:
-                    pending_log = self._recall_log_runner.submit(
-                        functools.partial(record_shadow, may_append=may_append),
-                        key="recall:shadow_log", total_limit=total_cap,
-                    )
-                    log_status, written = pending_log.wait(log_deadline)
-                    if log_status != "ok":
-                        warn_recall_shadow_failure(log_status)
-                    elif not written:
-                        warn_recall_shadow_failure("timeout" if not may_append() else "error")
-                if limits.total_timeout_set:
-                    payload["elapsed_ms"] = int((time.monotonic() - started_mono) * 1000)
-            else:
-                record_shadow()
         return payload
 
     def _record_compat_recall_shadow(
@@ -5510,6 +5485,7 @@ class FleetCompatEngine:
             degraded, started=started, timeout=boundary.total_timeout_seconds,
             evaluate=evaluate_adapters, keep=_projection_keep(repository.root, admission),
             may_append=may_append, vault_yaml=vault_yaml,
+            log_runner=self._recall_log_runner, log_key="recall:shadow_log",
         )
         return written
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -18,7 +19,6 @@ from tests.test_wire_fleet_notes_gateway import _call_tool
 def test_memory_search_returns_inside_budget_when_log_append_stalls(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
-    caplog: pytest.LogCaptureFixture,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     area = tmp_path.resolve()
@@ -36,18 +36,36 @@ def test_memory_search_returns_inside_budget_when_log_append_stalls(
     }}
     repo.configure(config)
     gateway = Gateway(repo.root, app="codex", fleet_compat=True, clearance="public")
+    entered = threading.Event()
+    release = threading.Event()
 
     def stalled_append(*_args: Any, **_kwargs: Any) -> None:
-        time.sleep(4)
+        entered.set()
+        release.wait(3)
 
     monkeypatch.setattr(recall_shadow, "_warned_reasons", set())
     monkeypatch.setattr(recall_shadow, "append_recall_shadow", stalled_append)
-    started = time.monotonic()
-    page, error = _call_tool(gateway, "memory_search", {
-        "query": "Calibration", "mode": "two_stage", "limit": 2,
-    }, capsys=capsys)
-    elapsed = time.monotonic() - started
-    assert not error, page
-    assert [row["id"] for row in page["results"]] == ["mem-cal-01"]
-    assert elapsed < 2.5, elapsed
-    assert [record.message for record in caplog.records].count("shadow_log_failed") == 1
+    box: dict[str, Any] = {}
+
+    def run() -> None:
+        started = time.monotonic()
+        box["out"] = _call_tool(gateway, "memory_search", {
+            "query": "Calibration", "mode": "two_stage", "limit": 2,
+        }, capsys=capsys)
+        box["elapsed"] = time.monotonic() - started
+
+    worker = threading.Thread(target=run)
+    worker.start()
+    try:
+        assert entered.wait(2)
+        deadline = time.monotonic() + 0.5
+        while time.monotonic() < deadline and "elapsed" not in box:
+            time.sleep(0.01)
+        assert "elapsed" in box
+        assert box["elapsed"] < 1.0, box["elapsed"]
+        page, error = box["out"]
+        assert not error, page
+        assert [row["id"] for row in page["results"]] == ["mem-cal-01"]
+    finally:
+        release.set()
+        worker.join(3)

@@ -40,8 +40,8 @@ projections out of the vault; see the 0.4.0
   worker quota. A dropped write emits `shadow_log_failed` once per reason per
   process on stderr. Each line retains up to 20 admitted IDs, primary results
   first. Fleet checks both primary and shadow hits against the request's admission
-  rules before logging. Fleet `memory_search` uses that same writer and
-  returns without waiting out a stalled append.
+  rules before logging. Fleet `memory_search` and `recall` return as soon as
+  the log is submitted; an expired budget discards the line and warns once.
 - Configured notes gateways use `search` and `read`. Gateway failures return
   fixed reason codes, and other tools remain available. YAML equivalent keys
   are recognized. QMD coverage filters admitted hits. Startup validation,

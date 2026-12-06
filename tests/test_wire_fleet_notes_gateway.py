@@ -2405,9 +2405,14 @@ def test_fleet_recall_total_deadline_prevents_late_on_log(
 
     monkeypatch.setattr(recall_shadow, "append_recall_shadow", blocked_append)
     try:
+        started = time.monotonic()
         payload, failed = _call_tool(gateway, "recall", {"query": "calibration"}, capsys=capsys)
-        assert not failed and entered.is_set() and not returned.is_set()
+        assert not failed and time.monotonic() - started < 0.15
+        assert entered.wait(2) and not returned.is_set()
         assert [item["id"] for item in payload["results"]] == ["mem-cal-01"]
+        remaining = 0.25 - (time.monotonic() - started)
+        if remaining > 0:
+            time.sleep(remaining)
     finally:
         release.set()
         assert returned.wait(2)
