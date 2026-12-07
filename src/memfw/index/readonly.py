@@ -817,7 +817,12 @@ def _catalog_admit_document(
             if isinstance(raw_tags, list)
             else metadata
         )
-        privacy = metadata_privacy(text, mm0_metadata, legacy_privacy)
+        privacy = _fts_privacy(
+            text,
+            mm0_metadata,
+            legacy_privacy,
+            unified=_search_unified(_read_vault_config(root)),
+        )
 
         verdict = admit(
             object_record_from_metadata(

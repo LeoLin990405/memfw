@@ -1331,6 +1331,13 @@ def _legacy_skip_reason(
         # still drops that row; the document snapshot alone would keep it.
         if off_host and effective_class != "none":
             return "privacy"
+        meta_class = _document_privacy_class(record.get("privacy_raw"))
+        if meta_class == "unknown" and ("unknown" in policy.skip_privacy or off_host):
+            return "privacy"
+        if meta_class == "local-private" and (
+            "local-private" in policy.skip_privacy or off_host
+        ):
+            return "privacy"
     else:
         if effective_class in policy.skip_privacy:
             return "privacy"
@@ -1561,15 +1568,24 @@ def _unified_should_skip(
     if present is None:
         return True
     legacy = _EXPORT_LEGACY.get()
-    # A missing key and a malformed value are local-private, same as an
-    # explicit local-private, even when the legacy default is public.
-    # An unknown level string stays unknown.
-    if present is False or privacy is None or malformed_privacy(privacy, present=True):
+    # A malformed value is local-private, same as an explicit local-private.
+    # An absent key or YAML null keeps the legacy default. An unknown level
+    # string stays unknown.
+    if malformed_privacy(privacy, present=present):
         judged: Any = "local-private"
         judged_present = True
     else:
         judged = privacy
         judged_present = present
+    if (
+        _catalog_admit_qmd_enabled()
+        and not policy.skip_privacy
+        and not off_host
+        and (present is False or privacy is None or judged == "local-private")
+    ):
+        # QMD=1's default export withholds a missing key and local-private,
+        # including a malformed value, even when the legacy default is public.
+        return True
     level = _catalogue_unified_level(
         document, privacy=judged, present=judged_present, legacy=legacy, with_tags=True
     )

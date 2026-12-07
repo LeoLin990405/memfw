@@ -58,9 +58,9 @@ projections out of the vault; see the 0.4.0
   missing key does the same unless the vault legacy default says otherwise.
   The QMD=1 default projection export withholds an empty, whitespace,
   missing, non-string, or unknown privacy body even when that legacy default
-  is public. QMD=0 with no `--skip-privacy` writes a missing or malformed
-  value the same way it writes explicit `local-private`, and still withholds
-  an unknown level string such as `confidential`. `--skip-privacy
+  is public. QMD=0 with no `--skip-privacy` writes a malformed value the same
+  way as explicit `local-private`. A missing key follows the legacy default.
+  An unknown string such as `confidential` is still withheld. `--skip-privacy
   local-private` also withholds that unknown string. `--skip-privacy unknown`
   withholds only unknown strings. `memfw search` (FTS) under a full local
   clearance returns a malformed privacy row, because that row is
