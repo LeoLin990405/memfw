@@ -496,6 +496,22 @@ _StandaloneVaultLoader.add_constructor(
 )
 
 
+def _standalone_replaced_away(after: os.stat_result, path: Path, opened: os.stat_result) -> bool:
+    """True only when ``path`` was replaced out from under this open fd.
+
+    The same rule as ``memfw.ports.vault_yaml_io._replaced_away``. This module
+    cannot import that package: the HTTP service runs from a copied file.
+    """
+
+    if after.st_nlink != 0:
+        return False
+    try:
+        current = os.lstat(path)
+    except OSError:
+        return False
+    return (current.st_dev, current.st_ino) != (opened.st_dev, opened.st_ino)
+
+
 def _standalone_vault_config(root: Path) -> Mapping[str, Any] | None:
     """Read configuration in the three-file HTTP deployment without importing memfw."""
 
@@ -517,8 +533,8 @@ def _standalone_vault_config(root: Path) -> Mapping[str, Any] | None:
                 raise error
             raw = stream.read(limit + 1)
             after = os.fstat(fd)
-            # os.replace unlinks this inode and updates ctime only. A same-inode
-            # rewrite still changes mode, size, or mtime.
+            # os.replace drops nlink to 0 and updates ctime. A same-inode
+            # rewrite, including one that restores mtime, stays a mismatch.
             same_snapshot = (
                 after.st_dev == info.st_dev
                 and after.st_ino == info.st_ino
@@ -527,6 +543,8 @@ def _standalone_vault_config(root: Path) -> Mapping[str, Any] | None:
                 and after.st_mtime_ns == info.st_mtime_ns
                 and len(raw) == info.st_size
             )
+            if same_snapshot and after.st_ctime_ns != info.st_ctime_ns:
+                same_snapshot = _standalone_replaced_away(after, root / "vault.yaml", info)
             if len(raw) > limit or not same_snapshot:
                 raise error
         except OSError:
