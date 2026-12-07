@@ -374,7 +374,9 @@ def cli_cases() -> Iterator[tuple[str, str, str, str | None, tuple[str, ...]]]:
 
 
 @pytest.fixture(scope="module")
-def cli_world(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Any]:
+def cli_world(
+    tmp_path_factory: pytest.TempPathFactory, request: pytest.FixtureRequest
+) -> dict[str, Any]:
     """One synthetic vault holding the whole matrix, exported and resolved once."""
     from datetime import datetime
 
@@ -386,9 +388,13 @@ def cli_world(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Any]:
         pytest.fail(f"memfw 不可导入：{exc}")
 
     base = tmp_path_factory.mktemp("k2cli")
+    # Function-scoped autouse `_no_proxy` cannot undo a module fixture. Restore
+    # when this fixture ends so later modules still see the process environment.
+    patch = pytest.MonkeyPatch()
+    request.addfinalizer(patch.undo)
     for name in list(os.environ):
         if name.lower().endswith("_proxy"):
-            os.environ.pop(name, None)
+            patch.delenv(name, raising=False)
     root = base / "vault"
     counter = iter(range(100_000))
     repo = Repository(
