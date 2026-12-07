@@ -54,6 +54,17 @@ def load_dictionary(path: Path | str | None) -> tuple[str, ...]:
     )
 
 
+def _has_active_sqlite_sidecar(path: Path) -> bool:
+    for suffix in ("-wal", "-journal"):
+        sidecar = Path(f"{path}{suffix}")
+        try:
+            if sidecar.is_symlink() or (sidecar.exists() and sidecar.stat().st_size > 0):
+                return True
+        except OSError:
+            return True
+    return False
+
+
 class EntityIndex:
     def __init__(self, path: Path | str, *, dictionary: Iterable[str] = ()) -> None:
         self.path = Path(path)
@@ -83,7 +94,11 @@ class EntityIndex:
 
     def search(self, query: str, *, limit: int = 50, read_only: bool = False) -> list[str]:
         if read_only:
-            if self.path.is_symlink() or not self.path.is_file():
+            if (
+                self.path.is_symlink()
+                or not self.path.is_file()
+                or _has_active_sqlite_sidecar(self.path)
+            ):
                 return []
         elif not self.path.exists():
             return []
@@ -100,7 +115,9 @@ class EntityIndex:
         if read_only:
             try:
                 with closing(
-                    sqlite3.connect(f"{self.path.resolve().as_uri()}?mode=ro", uri=True)
+                    sqlite3.connect(
+                        f"{self.path.resolve().as_uri()}?mode=ro&immutable=1", uri=True
+                    )
                 ) as connection:
                     connection.execute("PRAGMA query_only = ON")
                     rows = connection.execute(sql, params).fetchall()

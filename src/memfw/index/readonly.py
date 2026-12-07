@@ -174,9 +174,25 @@ def internal_error() -> ServiceError:
 # ---------------------------------------------------------------------------
 
 
-def _connect_index(root: Path) -> sqlite3.Connection:
+def _has_active_sqlite_sidecar(path: Path) -> bool:
+    for suffix in ("-wal", "-journal"):
+        sidecar = Path(f"{path}{suffix}")
+        try:
+            if sidecar.is_symlink() or (sidecar.exists() and sidecar.stat().st_size > 0):
+                return True
+        except OSError:
+            return True
+    return False
+
+
+def _connect_index(root: Path, *, immutable: bool = False) -> sqlite3.Connection:
     path = root / "index.sqlite3"
-    uri = f"file:{quote(str(path), safe='/')}?mode=ro"
+    if immutable:
+        if path.is_symlink() or not path.is_file() or _has_active_sqlite_sidecar(path):
+            raise FileNotFoundError(path)
+        uri = f"{path.resolve().as_uri()}?mode=ro&immutable=1"
+    else:
+        uri = f"file:{quote(str(path), safe='/')}?mode=ro"
     connection = sqlite3.connect(uri, uri=True, timeout=5)
     connection.row_factory = sqlite3.Row
     connection.execute("PRAGMA query_only=ON")
@@ -454,13 +470,17 @@ def _catalog_admission_enabled() -> bool:
     return os.environ.get("MEMFW_CATALOG_ADMIT_FTS") == "1"
 
 
-def _load_catalog_tombstones() -> dict[str, Any]:
+def _load_catalog_tombstones(*, strict_readonly: bool = False) -> dict[str, Any]:
     database = os.environ.get("MEMFW_CATALOG_DB")
     if not database:
         return {}
     from ..core.catalog_admit import active_tombstones
 
-    return active_tombstones(database)
+    return (
+        active_tombstones(database, strict_readonly=True)
+        if strict_readonly
+        else active_tombstones(database)
+    )
 
 
 def _catalog_admit_document(
@@ -1131,6 +1151,7 @@ def search_vault(
     scope: str = "",
     clearance: frozenset[str] | str | None = None,
     include_change_events: bool = False,
+    immutable: bool = False,
 ) -> dict[str, Any]:
     """FTS search over the vault index; Markdown decides tenant and privacy.
 
@@ -1142,7 +1163,17 @@ def search_vault(
     """
 
     base = Path(root).expanduser().resolve()
-    if not (base / "vault.yaml").is_file() or not (base / "index.sqlite3").is_file():
+    index_path = base / "index.sqlite3"
+    if not (base / "vault.yaml").is_file():
+        raise internal_error()
+    if immutable:
+        if (
+            index_path.is_symlink()
+            or not index_path.is_file()
+            or _has_active_sqlite_sidecar(index_path)
+        ):
+            raise FileNotFoundError(index_path)
+    elif not index_path.is_file():
         raise internal_error()
     if not isinstance(query, str):
         raise bad_request("query must be 1..512 characters")
@@ -1182,7 +1213,7 @@ def search_vault(
     tombstones: dict[str, Any] = {}
     if catalog_enabled:
         try:
-            tombstones = _load_catalog_tombstones()
+            tombstones = _load_catalog_tombstones(strict_readonly=immutable)
         except (ImportError, OSError, sqlite3.Error, TypeError, ValueError, UnicodeError):
             return {
                 "contract": CONTRACT,
@@ -1193,7 +1224,7 @@ def search_vault(
                 **({"events": []} if doc_scope == "all" else {}),
             }
 
-    connection = _connect_index(base)
+    connection = _connect_index(base, immutable=immutable)
     try:
         if not _index_is_current(connection):
             # Never an empty page that looks like "no match": the caller must

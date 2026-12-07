@@ -102,6 +102,18 @@ from .resolve import (
     parse_kh_ref,
 )
 
+
+def _has_active_sqlite_sidecar(path: Path) -> bool:
+    for suffix in ("-wal", "-journal"):
+        sidecar = Path(f"{path}{suffix}")
+        try:
+            if sidecar.is_symlink() or (sidecar.exists() and sidecar.stat().st_size > 0):
+                return True
+        except OSError:
+            return True
+    return False
+
+
 _ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$")
 
 
@@ -493,6 +505,7 @@ class NotesSegmentResolver:
         clearance: frozenset[str] = REMOTE_CLEARANCE,
         legacy_privacy_default: str = LEGACY_PRIVACY_FALLBACK,
         tenant: str = "",
+        read_only: bool = False,
     ) -> None:
         cleared = frozenset(clearance)
         if not cleared <= set(PRIVACY_LEVELS):
@@ -504,6 +517,7 @@ class NotesSegmentResolver:
         self.clearance = cleared
         self.legacy_privacy_default = legacy_default(legacy_privacy_default)
         self.tenant = tenant
+        self.read_only = read_only
 
     def _level(self, text: str) -> str | None:
         try:
@@ -549,10 +563,15 @@ class NotesSegmentResolver:
                 wanted[ref] = parsed
         if not wanted or self.db.is_symlink() or not self.db.is_file():
             return {}
+        has_sidecar = _has_active_sqlite_sidecar(self.db)
+        if self.read_only and has_sidecar:
+            return {}
         out: dict[str, AnyResolution] = {}
         try:
-            uri = f"{self.db.resolve().as_uri()}?mode=ro"
+            suffix = "?mode=ro&immutable=1" if not has_sidecar else "?mode=ro"
+            uri = f"{self.db.resolve().as_uri()}{suffix}"
             with closing(sqlite3.connect(uri, uri=True, timeout=5)) as connection:
+                connection.execute("PRAGMA query_only = ON")
                 for ref, (rel, heading) in wanted.items():
                     found = self._resolve_one(connection, rel, heading)
                     if found is not None:
@@ -629,7 +648,9 @@ def default_resolvers(
     return resolvers
 
 
-def _indexed_question_ids(repository: Repository, tenant: str) -> list[str] | None:
+def _indexed_question_ids(
+    repository: Repository, tenant: str, *, strict_readonly: bool = False
+) -> list[str] | None:
     """Ids the search index lists as ``open-question`` in ``tenant``; None if unreadable.
 
     The index only narrows which files are read: each one is still parsed
@@ -638,11 +659,23 @@ def _indexed_question_ids(repository: Repository, tenant: str) -> list[str] | No
     """
 
     path = repository.index_path
-    if path.is_symlink() or not path.is_file():
-        return None
     try:
-        uri = f"{path.resolve().as_uri()}?mode=ro"
+        if strict_readonly:
+            if path.is_symlink() or not path.is_file() or _has_active_sqlite_sidecar(path):
+                return None
+            resolved = path.resolve()
+            if _has_active_sqlite_sidecar(resolved):
+                return None
+            uri = f"{resolved.as_uri()}?mode=ro&immutable=1"
+        else:
+            if not path.is_file():
+                return None
+            resolved = path.resolve()
+            has_sidecar = _has_active_sqlite_sidecar(path) or _has_active_sqlite_sidecar(resolved)
+            suffix = "?mode=ro" if has_sidecar else "?mode=ro&immutable=1"
+            uri = f"{resolved.as_uri()}{suffix}"
         with closing(sqlite3.connect(uri, uri=True, timeout=5)) as connection:
+            connection.execute("PRAGMA query_only = ON")
             rows = connection.execute(
                 "SELECT id FROM memory_access WHERE memory_type = ? AND tenant = ? ORDER BY id",
                 (OPEN_QUESTION_TYPE, tenant),
@@ -700,6 +733,7 @@ def open_questions(
     *,
     now: datetime,
     lifecycle: Lifecycle | None = None,
+    strict_readonly: bool = False,
 ) -> list[MemoryDocument]:
     """The unresolved open questions ``policy`` lets this caller see, by id.
 
@@ -716,7 +750,7 @@ def open_questions(
     reads the vault alone.
     """
 
-    ids = _indexed_question_ids(repository, policy.tenant)
+    ids = _indexed_question_ids(repository, policy.tenant, strict_readonly=strict_readonly)
     if ids is None:
         ids = _scanned_question_ids(repository)
     found: list[MemoryDocument] = []
@@ -743,6 +777,7 @@ def open_question_index(
     now: datetime,
     keep: Callable[[MemoryDocument], bool] | None = None,
     lifecycle: Lifecycle | None = None,
+    strict_readonly: bool = False,
 ) -> OpenQuestionIndex:
     """The open questions ``policy`` lets this caller see, keyed for labelling.
 
@@ -754,7 +789,13 @@ def open_question_index(
 
     return OpenQuestionIndex.build(
         (document.id, list(document.about), list(document.open_question.conflicts))
-        for document in open_questions(repository, policy, now=now, lifecycle=lifecycle)
+        for document in open_questions(
+            repository,
+            policy,
+            now=now,
+            lifecycle=lifecycle,
+            strict_readonly=strict_readonly,
+        )
         if document.open_question is not None and (keep is None or keep(document))
     )
 
@@ -767,6 +808,7 @@ def open_question_labels_for(
     now: datetime,
     keep: Callable[[MemoryDocument], bool] | None = None,
     lifecycle: Lifecycle | None = None,
+    strict_readonly: bool = False,
 ) -> dict[str, tuple[str, ...]]:
     """Open-question labels for each hit id that has any (others are absent).
 
@@ -780,7 +822,14 @@ def open_question_labels_for(
 
     if not memory_ids:
         return {}
-    index = open_question_index(repository, policy, now=now, keep=keep, lifecycle=lifecycle)
+    index = open_question_index(
+        repository,
+        policy,
+        now=now,
+        keep=keep,
+        lifecycle=lifecycle,
+        strict_readonly=strict_readonly,
+    )
     if not index:
         return {}
     out: dict[str, tuple[str, ...]] = {}
@@ -876,6 +925,7 @@ class FtsProvider:
         change_event_mode: str = "exclude",
         include_change_events: bool = False,
         term_fallback: str | None = None,
+        read_only: bool = False,
     ) -> None:
         self.term_fallback = resolve_fts_term_fallback(explicit=term_fallback)
         self.name = name
@@ -889,6 +939,7 @@ class FtsProvider:
         self.change_event_mode = _normalise_change_event_mode(
             change_event_mode, include_change_events=include_change_events
         )
+        self.read_only = read_only
         self.projection_version = ""
 
     def with_change_event_mode(self, mode: str) -> FtsProvider:
@@ -906,6 +957,7 @@ class FtsProvider:
             observe=self.observe,
             change_event_mode=validated,
             term_fallback=self.term_fallback,
+            read_only=self.read_only,
         )
         updated.projection_version = self.projection_version
         return updated
@@ -913,7 +965,15 @@ class FtsProvider:
     def available(self) -> Availability:
         if not _vault_ok(self.root):
             return Availability.missing("no_vault")
-        if self.prepare is None and not (self.root / "index.sqlite3").is_file():
+        index_path = self.root / "index.sqlite3"
+        if self.read_only:
+            if (
+                index_path.is_symlink()
+                or not index_path.is_file()
+                or _has_active_sqlite_sidecar(index_path)
+            ):
+                return Availability.missing("no_index")
+        elif self.prepare is None and not index_path.is_file():
             return Availability.missing("no_index")
         try:
             import memfw.index.readonly  # noqa: F401
@@ -933,7 +993,7 @@ class FtsProvider:
         del budget  # one bounded SQLite read; the coordinator enforces the deadline
         from memfw.index import readonly
 
-        if self.prepare is not None:
+        if self.prepare is not None and not self.read_only:
             self.prepare(Repository(self.root))
         # Same shape as MCP ``memory_search`` ``mode=fts``: with an allow-list
         # and no explicit source, one read per allowed source so the SQL
@@ -948,18 +1008,25 @@ class FtsProvider:
         include_events = self.change_event_mode == "include"
         merged: list[dict[str, Any]] = []
         payloads: list[dict[str, Any]] = []
+        search_kwargs: dict[str, Any] = {"immutable": True} if self.read_only else {}
         for each in sources:
-            payload = readonly.search_vault(
-                self.root,
-                query,
-                limit=page,
-                source=each,
-                tenant=tenant,
-                include_history=self.include_history,
-                as_of=as_of.isoformat() if as_of is not None else None,
-                scope=search_scope,
-                include_change_events=include_events,
-            )
+            try:
+                payload = readonly.search_vault(
+                    self.root,
+                    query,
+                    limit=page,
+                    source=each,
+                    tenant=tenant,
+                    include_history=self.include_history,
+                    as_of=as_of.isoformat() if as_of is not None else None,
+                    scope=search_scope,
+                    include_change_events=include_events,
+                    **search_kwargs,
+                )
+            except FileNotFoundError as exc:
+                if self.read_only:
+                    raise ProviderUnavailable("index_unavailable") from exc
+                raise
             payloads.append(payload)
             merged.extend(
                 item

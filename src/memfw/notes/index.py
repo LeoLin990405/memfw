@@ -728,6 +728,32 @@ def _is_change_event_sql(tags_json: object, frontmatter: object) -> int:
     return 0
 
 
+def _has_active_sqlite_sidecar(path: Path) -> bool:
+    for suffix in ("-wal", "-journal"):
+        sidecar = Path(f"{path}{suffix}")
+        try:
+            if sidecar.is_symlink() or (sidecar.exists() and sidecar.stat().st_size > 0):
+                return True
+        except OSError:
+            return True
+    return False
+
+
+class _closing_connection:
+    """Minimal closing context manager for SQLite connections (avoids shifting line numbers)."""
+
+    __slots__ = ("_conn",)
+
+    def __init__(self, conn: sqlite3.Connection) -> None:
+        self._conn = conn
+
+    def __enter__(self) -> sqlite3.Connection:
+        return self._conn
+
+    def __exit__(self, *_exc: object) -> None:
+        self._conn.close()
+
+
 class NotesIndex:
     """SQLite-backed section index. All writes are explicit; search is read-only."""
 
@@ -740,9 +766,11 @@ class NotesIndex:
         allow_remote: bool | None = None,
         legacy_privacy_default: str = "local-private",
         catalog_embedder_switch: str = CATALOG_EMBEDDER_NOTES_ENV,
+        read_only: bool = False,
     ) -> None:
         self.db_path = Path(db_path)
         self.embedder = embedder
+        self.read_only = read_only
         self.catalog_embedder_switch = catalog_embedder_switch
         self.catalog_embedder_enabled = catalog_embedder_opt_in(
             switch=catalog_embedder_switch
@@ -813,7 +841,18 @@ class NotesIndex:
             self._set_tokenizer(stored)
 
     def _connect(self) -> sqlite3.Connection:
-        connection = sqlite3.connect(self.db_path)
+        if self.read_only:
+            if (
+                self.db_path.is_symlink()
+                or not self.db_path.is_file()
+                or _has_active_sqlite_sidecar(self.db_path)
+            ):
+                raise FileNotFoundError(self.db_path)
+            uri = f"{self.db_path.resolve().as_uri()}?mode=ro&immutable=1"
+            connection = sqlite3.connect(uri, uri=True)
+            connection.execute("PRAGMA query_only=ON")
+        else:
+            connection = sqlite3.connect(self.db_path)
         connection.row_factory = sqlite3.Row
         connection.execute("PRAGMA foreign_keys=ON")
         connection.create_function("memfw_has_tags", 3, _has_tags, deterministic=True)
@@ -917,8 +956,18 @@ class NotesIndex:
         from memfw_catalog_contract.fingerprints import check_embedder
 
         stored = ""
-        if self.db_path.is_file():
-            with self._connect() as connection:
+        if self.read_only:
+            try:
+                with _closing_connection(self._connect()) as connection:
+                    if self._has_table(connection, "meta"):
+                        row = connection.execute(
+                            "SELECT value FROM meta WHERE key='embedding_fingerprint'"
+                        ).fetchone()
+                        stored = str(row[0] or "") if row is not None else ""
+            except FileNotFoundError:
+                return None
+        elif self.db_path.is_file():
+            with _closing_connection(self._connect()) as connection:
                 if self._has_table(connection, "meta"):
                     row = connection.execute(
                         "SELECT value FROM meta WHERE key='embedding_fingerprint'"
@@ -1020,6 +1069,8 @@ class NotesIndex:
         return self._segment(text)
 
     def initialize(self) -> None:
+        if self.read_only:
+            raise PermissionError("NotesIndex is read-only")
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         with self._connect() as connection:
             self._load_vec(connection)
@@ -1125,7 +1176,7 @@ class NotesIndex:
     def status(self) -> dict[str, Any]:
         if not self.db_path.exists():
             return {"exists": False, "notes": 0, "sections": 0, "vectors": 0}
-        with self._connect() as connection:
+        with _closing_connection(self._connect()) as connection:
             self._load_vec(connection)
             self._use_stored_tokenizer(connection)
             notes = connection.execute("SELECT COUNT(*) FROM notes").fetchone()[0]
@@ -1427,7 +1478,11 @@ class NotesIndex:
 
         if self.embedder is None or not self.db_path.is_file():
             return 0
-        with self._connect() as connection:
+        if self.read_only and (
+            self.db_path.is_symlink() or _has_active_sqlite_sidecar(self.db_path)
+        ):
+            return 0
+        with _closing_connection(self._connect()) as connection:
             self._load_vec(connection)
             table = "vec_sections" if self.vec_enabled else "section_vectors"
             if not self._has_table(connection, table):
@@ -1644,7 +1699,7 @@ class NotesIndex:
         if candidates is not None and candidates < 1:
             raise ValueError("candidates must be positive")
         candidate_limit = candidates or max(limit * 8, 50)
-        with self._connect() as connection:
+        with _closing_connection(self._connect()) as connection:
             self._load_vec(connection)
             self._use_stored_tokenizer(connection)
             filters = self._filters(
@@ -1698,7 +1753,7 @@ class NotesIndex:
         if not fused:
             return []
         suffix, filter_parameters = _where(filters)
-        with self._connect() as connection:
+        with _closing_connection(self._connect()) as connection:
             rows = connection.execute(
                 "SELECT s.id AS section_id, s.heading, s.content, s.ordinal, "
                 "s.hash AS section_hash, n.path, n.title, n.tags, n.course, "

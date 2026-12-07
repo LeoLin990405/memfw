@@ -12,6 +12,8 @@ the vault enables it.
 
 from __future__ import annotations
 
+from memfw.ports.context import CLOSING_READ_TIMEOUT_S
+
 from .core import (
     CONTEXT_POLICIES,
     CONTEXT_VERSIONS,
@@ -97,6 +99,7 @@ from .writeback import (
 
 __all__ = [
     "CLOCK_SKEW",
+    "CLOSING_READ_TIMEOUT_S",
     "CONTEXT_PHASES",
     "CONTEXT_POLICIES",
     "CONTEXT_VERSIONS",

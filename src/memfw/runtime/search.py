@@ -759,7 +759,9 @@ def _alias_candidates(
     return rows, ambiguities, None
 
 
-def _retriever(runtime: Runtime, repository: Repository) -> MemoryHybridRetriever:
+def _retriever(
+    runtime: Runtime, repository: Repository, *, read_only: bool = False
+) -> MemoryHybridRetriever:
     # ``record_access`` off (session-safe, C6): no memory_access event, no warming.
     record = runtime.record_access()
     return MemoryHybridRetriever(
@@ -775,6 +777,7 @@ def _retriever(runtime: Runtime, repository: Repository) -> MemoryHybridRetrieve
         # clearance: none, exactly as before.
         admit=None if runtime.clearance is None else runtime.privacy_admits,
         embedding_allow_remote=runtime.embedding_allow_remote(repository),
+        read_only=read_only,
     )
 
 
@@ -1008,8 +1011,10 @@ def _fts_raw(
     fts_scope: str,
     include_change_events: bool | None,
     client_message: ClientMessage,
+    read_only: bool = False,
 ) -> dict[str, Any]:
-    runtime.ensure_index(repository)
+    if not read_only:
+        runtime.ensure_index(repository)
     # With an allow-list and no explicit source, ask the shared reader
     # once per allowed source so the SQL filters by source before the
     # page cap: filtering one capped page afterwards could return
@@ -1019,6 +1024,7 @@ def _fts_raw(
     merged_events: list[dict[str, Any]] | None = None
     fts_errors: list[str] = []
     fts_ambiguity: list[Any] = []
+    any_degraded = False
     supports_inc = _supports_kwarg(readonly.search_vault, "include_change_events")
     fetch_limit = (
         max(page, 50)
@@ -1028,6 +1034,8 @@ def _fts_raw(
     extra_kwargs: dict[str, Any] = {}
     if supports_inc and include_change_events is not None:
         extra_kwargs["include_change_events"] = include_change_events
+    if read_only and _supports_kwarg(readonly.search_vault, "immutable"):
+        extra_kwargs["immutable"] = True
     for each in dict.fromkeys(sources):
         payload = readonly.search_vault(
             repository.root,
@@ -1041,6 +1049,7 @@ def _fts_raw(
             clearance=runtime.clearance,
             **extra_kwargs,
         )
+        any_degraded = any_degraded or bool(payload.get("degraded"))
         merged.extend(
             item
             for item in payload["results"]
@@ -1067,7 +1076,7 @@ def _fts_raw(
             merged_events.sort(key=lambda item: -float(item.get("score") or 0.0))
     out: dict[str, Any] = {
         "mode": "fts",
-        "degraded": False,
+        "degraded": any_degraded,
         "errors": fts_errors,
         "model_versions": {},
         "results": merged[:fetch_limit],
@@ -1100,6 +1109,7 @@ def _single_mode_channel(
     target_scope: str,
     include_change_events: bool,
     client_message: ClientMessage,
+    read_only: bool = False,
 ) -> tuple[
     dict[str, Any], list[dict[str, Any]], list[Any], str | None, list[dict[str, Any]] | None
 ]:
@@ -1128,6 +1138,7 @@ def _single_mode_channel(
             fts_scope=fts_scope,
             include_change_events=include_arg,
             client_message=client_message,
+            read_only=read_only,
         )
         rows = _build_rows(repository, result["results"], why="lexical")
         rows = _cleared_rows(runtime, repository, rows)
@@ -1152,6 +1163,7 @@ def _single_mode_channel(
                     fts_scope="events",
                     include_change_events=None,
                     client_message=client_message,
+                    read_only=read_only,
                 )["results"]
             built_events = _build_rows(repository, raw_events, why="lexical")
             cleared_events = _cleared_rows(runtime, repository, built_events)
@@ -1164,7 +1176,8 @@ def _single_mode_channel(
         return result, rows, list(result.get("ambiguity") or []), None, event_rows
 
     if mode == "multihop":
-        runtime.ensure_index(repository)
+        if not read_only:
+            runtime.ensure_index(repository)
         parsed_as_of = None
         if as_of:
             parsed_as_of = datetime.fromisoformat(as_of)
@@ -1198,7 +1211,7 @@ def _single_mode_channel(
             **extra_mh,
         )
     else:
-        retriever = _retriever(runtime, repository)
+        retriever = _retriever(runtime, repository, read_only=read_only)
         extra_hr: dict[str, Any] = {}
         if target_scope == "events":
             if _supports_kwarg(retriever.search, "only_change_events"):
@@ -1283,6 +1296,7 @@ def _single_mode_channel(
             fts_scope="events",
             include_change_events=None,
             client_message=client_message,
+            read_only=read_only,
         )
         rows = _build_rows(repository, fts_events["results"], why="lexical")
         rows = _cleared_rows(runtime, repository, rows)
@@ -1422,6 +1436,7 @@ def memory_search(
         target_scope=main_target,
         include_change_events=main_include,
         client_message=client_message,
+        read_only=read_only,
     )
     if "embedder_mismatch" in result.get("errors", []):
         # A closed semantic projection has no page to supplement. In particular,
@@ -1451,6 +1466,7 @@ def memory_search(
                 else None
             ),
             scope=ontology_scope,
+            strict_readonly=read_only,
         )
         for row in rows:
             row["recall_labels"] = list(found.get(str(row["id"]), ()))
@@ -1489,6 +1505,7 @@ def memory_search(
                 target_scope="events",
                 include_change_events=True,
                 client_message=client_message,
+                read_only=read_only,
             )
             if "embedder_mismatch" in evt_res.get("errors", []):
                 return {
@@ -1589,7 +1606,7 @@ def _search_two_stage(
     )
     # Before the coordinator starts its deadline: a rebuild may take a while.
     if read_only:
-        if not is_search_index_fresh(repository):
+        if not is_search_index_fresh(repository, strict_readonly=True):
             raise SearchIndexUnavailableError("search index missing or stale")
     else:
         runtime.ensure_index(repository)

@@ -172,8 +172,9 @@ def test_d8_closing_with_metering_cited_ids_and_evidence_excludes_task(tmp_path:
     )
     wb = closing["writeback"]
     assert wb["cited_basis"] == "metering"
-    # C2: unverifiable non-memory ids (task:t-1) are dropped on closing output.
-    assert wb["cited_ids"] == ["m-0001", "m-0002", "p-0001"]
+    # Round 21 Supp. Ruling Batch 2 #1: task:t-1 stays in cited_ids when task.privacy is visible,
+    # while still excluded from suggestions[].evidence under the free generator rule.
+    assert wb["cited_ids"] == ["m-0001", "m-0002", "p-0001", "task:t-1"]
     for s in wb["suggestions"]:
         assert "text" not in s
         # task:t-1 is excluded from evidence; memory ids are rewritten as mem:<id>.
@@ -729,11 +730,13 @@ def test_d9_memory_used_accepts_returned_non_memory_item_ids_scoped_by_session_a
 
 def test_d10_cli_context_usage_summary_privacy_and_mtime_unchanged(tmp_path: Path) -> None:
     repo = _make_vault(tmp_path, extended=True, metering=True, usage_enabled=True)
+    for i in range(1, 11):
+        repo.add(f"Synthetic {i}", f"synthetic body {i}", memory_id=f"m-id-{i}", privacy="shared")
     store_path = projection_path(repo.root)
     sink = SqliteUsageSink(store_path)
     recent = datetime.now(UTC) - timedelta(hours=1)
 
-    # Session 1: 6 returned ids, 2 reported (1 memory + 1 item).
+    # Session 1: 6 returned vault memories + 1 unverifiable task item, 2 memories reported.
     sink.record_context_assembly(
         at=recent,
         app="secretapp-alpha",
@@ -742,11 +745,18 @@ def test_d10_cli_context_usage_summary_privacy_and_mtime_unchanged(tmp_path: Pat
         pack_version="a" * 64,
         call_id="c1",
         slots=[
-            ("core", 100, 0, "", 2000, ("m-id-1", "m-id-2", "m-id-3")),
-            ("task", 40, 0, "", 1000, ("task:t-1", "task:t-2", "task:t-3")),
+            (
+                "core",
+                100,
+                0,
+                "",
+                2000,
+                ("m-id-1", "m-id-2", "m-id-3", "m-id-8", "m-id-9", "m-id-10"),
+            ),
+            ("task", 40, 0, "", 1000, ("task:t-1",)),
         ],
     )
-    # Session 2: 4 returned ids, 2 reported.
+    # Session 2: 4 returned vault memories, 2 reported.
     sink.record_context_assembly(
         at=recent,
         app="secretapp-beta",
@@ -764,7 +774,7 @@ def test_d10_cli_context_usage_summary_privacy_and_mtime_unchanged(tmp_path: Pat
         cited_count=6,
         suggestion_count=3,
     )
-    sink.record(UsageSignal(("m-id-1",), "secret-sess-one", "secretapp-alpha", recent))
+    sink.record(UsageSignal(("m-id-1", "m-id-2"), "secret-sess-one", "secretapp-alpha", recent))
     sink.record_used_items(
         ("task:t-1",), session_ref="secret-sess-one", app="secretapp-alpha", at=recent
     )

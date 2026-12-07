@@ -133,7 +133,7 @@ def _task_config(section: Any) -> TaskSlotConfig | None:
     if not isinstance(raw, Mapping):
         return None
     view_file = raw.get("view_file")
-    if type(view_file) is not str or not view_file.strip() or "\x00" in view_file:
+    if type(view_file) is not str or not view_file.strip():
         return None
     raw_max = raw.get("max_items", DEFAULT_TASK_MAX_ITEMS)
     max_items = (

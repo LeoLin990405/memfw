@@ -52,6 +52,17 @@ EMBEDDING_GATE_LABEL = "embedding_gate"
 EMBEDDING_GATE_VALUE = "public,shared"
 
 
+def _has_active_sqlite_sidecar(path: Path) -> bool:
+    for suffix in ("-wal", "-journal"):
+        sidecar = Path(f"{path}{suffix}")
+        try:
+            if sidecar.is_symlink() or (sidecar.exists() and sidecar.stat().st_size > 0):
+                return True
+        except OSError:
+            return True
+    return False
+
+
 def _supports_kwarg(target: Any, name: str) -> bool:
     """Return True if ``target`` accepts keyword argument ``name`` or ``**kwargs``."""
 
@@ -150,6 +161,7 @@ class MemoryHybridRetriever:
             embed_filter=self._embeddable if self.embedding_gated else None,
             allow_remote=embedding_allow_remote,
             catalog_embedder_switch=CATALOG_EMBEDDER_HYBRID_ENV,
+            read_only=self.read_only,
         )
         self.manifest_path = Path(
             manifest_path or (repository.root / ".memory-hybrid.manifest.json")
@@ -312,6 +324,10 @@ class MemoryHybridRetriever:
         return {**counts, "manifest": manifest.as_dict()}
 
     def _ensure_index(self) -> None:
+        if self.read_only:
+            path = self.notes_index.db_path
+            if path.is_symlink() or not path.is_file() or _has_active_sqlite_sidecar(path):
+                raise SearchIndexUnavailableError("hybrid index unavailable in read-only mode")
         if not self.notes_index.db_path.exists():
             if self.read_only:
                 raise SearchIndexUnavailableError("hybrid index missing in read-only mode")
@@ -372,6 +388,7 @@ class MemoryHybridRetriever:
         *,
         include_history: bool,
         as_of: datetime | None,
+        strict_readonly: bool = False,
     ) -> bool:
         if os.environ.get("MEMFW_CATALOG_ADMIT_HYBRID") == "1":
             from memfw_catalog_contract import admit
@@ -384,7 +401,11 @@ class MemoryHybridRetriever:
                 try:
                     from .core.catalog_admit import active_tombstones
 
-                    tombstones = active_tombstones(database)
+                    tombstones = (
+                        active_tombstones(database, strict_readonly=True)
+                        if strict_readonly
+                        else active_tombstones(database)
+                    )
                 except (ImportError, OSError, sqlite3.Error, TypeError, ValueError, UnicodeError):
                     return False
                 tombstone = tombstones.get(f"mem:{document.id}")
@@ -409,6 +430,33 @@ class MemoryHybridRetriever:
         return document.valid_to is None and not document.superseded_by
 
     _visible = _legacy__visible
+
+    def _is_document_visible(
+        self,
+        document: MemoryDocument,
+        *,
+        include_history: bool,
+        as_of: datetime | None,
+    ) -> bool:
+        if self.read_only:
+            try:
+                sig = inspect.signature(self._visible)
+            except (TypeError, ValueError):
+                sig = None
+            if sig is not None and (
+                "strict_readonly" in sig.parameters
+                or any(
+                    param.kind is inspect.Parameter.VAR_KEYWORD
+                    for param in sig.parameters.values()
+                )
+            ):
+                return self._visible(
+                    document,
+                    include_history=include_history,
+                    as_of=as_of,
+                    strict_readonly=True,
+                )
+        return self._visible(document, include_history=include_history, as_of=as_of)
 
     def _source_allowed(self, source: str, requested: str) -> bool:
         if requested and source != requested:
@@ -437,9 +485,13 @@ class MemoryHybridRetriever:
         path = self.notes_index.db_path
         if path.is_symlink() or not path.is_file():
             return "", ""
+        if self.read_only and _has_active_sqlite_sidecar(path):
+            return "", ""
         try:
             conn_ctx = (
-                closing(sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True))
+                closing(
+                    sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro&immutable=1", uri=True)
+                )
                 if self.read_only
                 else closing(sqlite3.connect(path))
             )
@@ -487,9 +539,13 @@ class MemoryHybridRetriever:
         path = self.notes_index.db_path
         if path.is_symlink() or not path.is_file():
             return 0
+        if self.read_only and _has_active_sqlite_sidecar(path):
+            return 0
         try:
             conn_ctx = (
-                closing(sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True))
+                closing(
+                    sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro&immutable=1", uri=True)
+                )
                 if self.read_only
                 else closing(sqlite3.connect(path))
             )
@@ -565,7 +621,9 @@ class MemoryHybridRetriever:
                     continue
                 if document.tenant != tenant:
                     continue
-                if not self._visible(document, include_history=include_history, as_of=as_of):
+                if not self._is_document_visible(
+                    document, include_history=include_history, as_of=as_of
+                ):
                     continue
                 if not self._source_allowed(document.source, source):
                     continue
@@ -603,6 +661,9 @@ class MemoryHybridRetriever:
                     break
             return results, errors
 
+        if self.read_only:
+            return [], errors
+
         legacy_limit = max(0, limit)
         kept_count = 0
 
@@ -613,7 +674,9 @@ class MemoryHybridRetriever:
                 return False
             if not (
                 document.tenant == tenant
-                and self._visible(document, include_history=include_history, as_of=as_of)
+                and self._is_document_visible(
+                    document, include_history=include_history, as_of=as_of
+                )
                 and self._source_allowed(document.source, source)
             ):
                 return False
@@ -647,7 +710,9 @@ class MemoryHybridRetriever:
             document = self.repository.get(memory_id)
             if document.tenant != tenant:
                 continue
-            if not self._visible(document, include_history=include_history, as_of=as_of):
+            if not self._is_document_visible(
+                document, include_history=include_history, as_of=as_of
+            ):
                 continue
             if not self._source_allowed(document.source, source):
                 continue
@@ -759,7 +824,9 @@ class MemoryHybridRetriever:
                         continue
                     if not self._source_allowed(document.source, source):
                         continue
-                    if not self._visible(document, include_history=include_history, as_of=as_of_dt):
+                    if not self._is_document_visible(
+                        document, include_history=include_history, as_of=as_of_dt
+                    ):
                         continue
                     admitted = self._admitted(document)
                     if not self._matches_event_scope(
@@ -847,7 +914,9 @@ class MemoryHybridRetriever:
                         continue
                     if document.tenant != tenant_value:
                         continue
-                    if not self._visible(document, include_history=include_history, as_of=as_of_dt):
+                    if not self._is_document_visible(
+                        document, include_history=include_history, as_of=as_of_dt
+                    ):
                         continue
                     if not self._source_allowed(document.source, source):
                         continue

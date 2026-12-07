@@ -137,7 +137,20 @@ def object_record_from_metadata(
     )
 
 
-def active_tombstones(database: str | Path) -> dict[str, Tombstone]:
+def _has_active_sqlite_sidecar(path: Path) -> bool:
+    for suffix in ("-wal", "-journal"):
+        sidecar = Path(f"{path}{suffix}")
+        try:
+            if sidecar.is_symlink() or (sidecar.exists() and sidecar.stat().st_size > 0):
+                return True
+        except OSError:
+            return True
+    return False
+
+
+def active_tombstones(
+    database: str | Path, *, strict_readonly: bool = False
+) -> dict[str, Tombstone]:
     """Read the catalog's active tombstones without opening a writable database.
 
     The catalog stores only active markers in ``tombstones``. Multiple historical
@@ -145,7 +158,25 @@ def active_tombstones(database: str | Path) -> dict[str, Tombstone]:
     error is propagated so the caller can fail closed.
     """
 
-    uri = Path(database).expanduser().resolve().as_uri() + "?mode=ro"
+    raw_path = Path(database).expanduser()
+    if strict_readonly:
+        try:
+            if (
+                raw_path.is_symlink()
+                or not raw_path.is_file()
+                or _has_active_sqlite_sidecar(raw_path)
+            ):
+                raise sqlite3.OperationalError("strict_readonly_refused_catalog")
+            db_path = raw_path.resolve()
+            if _has_active_sqlite_sidecar(db_path):
+                raise sqlite3.OperationalError("strict_readonly_refused_catalog")
+        except OSError as exc:
+            raise sqlite3.OperationalError("strict_readonly_refused_catalog") from exc
+        uri = f"{db_path.as_uri()}?mode=ro&immutable=1"
+    else:
+        db_path = raw_path.resolve()
+        suffix = "?mode=ro&immutable=1" if not _has_active_sqlite_sidecar(db_path) else "?mode=ro"
+        uri = f"{db_path.as_uri()}{suffix}"
     connection = sqlite3.connect(uri, uri=True, timeout=5)
     try:
         connection.execute("PRAGMA query_only=ON")
@@ -423,8 +454,14 @@ def vault_content_head(root: Path) -> str:
     return str(contract.authority_content_head(files, "unavailable"))
 
 
-def registered_projection_health(database: str | Path) -> list[dict[str, Any]]:
+def registered_projection_health(
+    database: str | Path, *, strict_readonly: bool = False
+) -> list[dict[str, Any]]:
     """Load registered projection health without coupling the runtime to the catalog package."""
 
     registration = import_module("memfw_catalog.registration")
+    if strict_readonly:
+        return list(
+            registration.retrieval_health(database, include_placement=False, strict_readonly=True)
+        )
     return list(registration.retrieval_health(database, include_placement=False))

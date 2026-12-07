@@ -37,10 +37,12 @@ from __future__ import annotations
 import json
 import math
 import os
+import re
 import sqlite3
 import stat
+import threading
 import time
-from collections.abc import Iterable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from contextlib import closing
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -99,6 +101,25 @@ _CONTEXT_AT_TEXT_INDEXES: Final[dict[str, str]] = {
 }
 
 _RETENTION_TABLES: Final[tuple[str, ...]] = ("used", "context_assemblies", "used_items")
+_HOLD_METERING_COMMIT_RE: Final[re.Pattern[str]] = re.compile(r"[0-9]+")
+
+
+def _test_hold_metering_commit_s() -> float:
+    """Test-only hold (seconds) between INSERT and COMMIT in context metering.
+
+    Active only when ``MEMFW_TESTING=1`` and ``MEMFW_TEST_HOLD_METERING_COMMIT``
+    is a strict decimal integer in ``1..5000`` (milliseconds); otherwise ``0.0``.
+    """
+
+    if os.environ.get("MEMFW_TESTING") != "1":
+        return 0.0
+    raw = os.environ.get("MEMFW_TEST_HOLD_METERING_COMMIT", "")
+    if not _HOLD_METERING_COMMIT_RE.fullmatch(raw):
+        return 0.0
+    ms = int(raw)
+    if ms < 1 or ms > 5000:
+        return 0.0
+    return ms / 1000.0
 
 
 def _require_utc(moment: datetime, *, name: str = "at") -> datetime:
@@ -135,6 +156,10 @@ class UsageStoreError(OSError):
 
 class UsageStoreTimeoutError(UsageStoreError):
     """The usage projection could not be written within its bounded sync wait."""
+
+
+class UsageStoreSnapshotUnavailableError(UsageStoreError):
+    """Strict read-only snapshot is unavailable (symlink, non-regular file, or active sidecar)."""
 
 
 def vault_key(root: Path | str) -> str:
@@ -296,6 +321,97 @@ class SqliteUsageSink:
             raise UsageStoreError(f"usage projection not written: {exc}") from exc
         os.chmod(self.path, 0o600)
 
+    def _run_context_write_tx(
+        self,
+        *,
+        timeout: float,
+        cancel: threading.Event | None,
+        commit_tx: Callable[[Callable[[], None]], bool] | None,
+        body: Callable[[sqlite3.Connection], None],
+    ) -> None:
+        """Execute a manual ``BEGIN IMMEDIATE`` metering write with cancellable commit/rollback."""
+
+        bounded = max(0.001, float(timeout))
+        deadline = time.monotonic() + bounded
+        committed = False
+        try:
+            with closing(
+                sqlite3.connect(self.path, timeout=bounded, isolation_level=None)
+            ) as connection:
+
+                def _rollback() -> None:
+                    try:
+                        connection.set_progress_handler(None, 0)
+                    except sqlite3.Error:
+                        pass
+                    if connection.in_transaction:
+                        try:
+                            connection.execute("ROLLBACK")
+                        except sqlite3.Error:
+                            pass
+
+                try:
+                    connection.set_progress_handler(
+                        lambda: (
+                            1
+                            if (cancel is not None and cancel.is_set())
+                            or time.monotonic() > deadline
+                            else 0
+                        ),
+                        500,
+                    )
+                    remaining_ms = max(1, int((deadline - time.monotonic()) * 1000))
+                    connection.execute(f"PRAGMA busy_timeout = {remaining_ms}")
+                    mode_row = connection.execute("PRAGMA journal_mode").fetchone()
+                    if not mode_row or str(mode_row[0]).lower() != "delete":
+                        connection.execute("PRAGMA journal_mode = DELETE")
+                    remaining_ms = int((deadline - time.monotonic()) * 1000)
+                    if (cancel is not None and cancel.is_set()) or remaining_ms <= 0:
+                        raise UsageStoreTimeoutError("usage projection timed out")
+                    connection.execute(f"PRAGMA busy_timeout = {remaining_ms}")
+                    connection.execute("BEGIN IMMEDIATE")
+                    self._init_context_schema(connection)
+                    body(connection)
+                    hold_s = _test_hold_metering_commit_s()
+                    if hold_s > 0.0:
+                        if cancel is not None:
+                            cancel.wait(hold_s)
+                        else:
+                            time.sleep(hold_s)
+
+                    remaining_s = deadline - time.monotonic()
+                    if (cancel is not None and cancel.is_set()) or remaining_s <= 0:
+                        raise UsageStoreTimeoutError("usage projection timed out")
+                    connection.set_progress_handler(None, 0)
+                    connection.execute(
+                        f"PRAGMA busy_timeout = {max(1, int(remaining_s * 1000))}"
+                    )
+
+                    def _do_commit() -> None:
+                        connection.execute("COMMIT")
+
+                    if commit_tx is not None:
+                        if not commit_tx(_do_commit):
+                            _rollback()
+                            raise UsageStoreTimeoutError("usage projection timed out")
+                    else:
+                        _do_commit()
+                    committed = True
+                except BaseException:
+                    _rollback()
+                    raise
+        except UsageStoreTimeoutError:
+            raise
+        except sqlite3.OperationalError as exc:
+            lowered = str(exc).lower()
+            if "locked" in lowered or "busy" in lowered or "interrupted" in lowered:
+                raise UsageStoreTimeoutError(f"usage projection timed out: {exc}") from exc
+            raise UsageStoreError(f"usage projection not written: {exc}") from exc
+        except sqlite3.Error as exc:
+            raise UsageStoreError(f"usage projection not written: {exc}") from exc
+        if committed:
+            os.chmod(self.path, 0o600)
+
     def record_context_assembly(
         self,
         *,
@@ -308,6 +424,8 @@ class SqliteUsageSink:
         slots: Sequence[tuple[str, int, int, str, int, Sequence[str]]],
         scope_hash: str = "",
         timeout: float = CONTEXT_METERING_TIMEOUT_S,
+        cancel: threading.Event | None = None,
+        commit_tx: Callable[[Callable[[], None]], bool] | None = None,
     ) -> None:
         """Record one v=2 context assembly (one row per slot; ids and numbers only)."""
 
@@ -340,38 +458,24 @@ class SqliteUsageSink:
             )
             for slot_name, used_tokens_est, overflow, degraded, budget_tokens, item_ids in slots
         ]
-        bounded = max(0.001, float(timeout))
-        deadline = time.monotonic() + bounded
-        try:
-            with closing(sqlite3.connect(self.path, timeout=bounded)) as connection:
-                remaining_ms = max(1, int((deadline - time.monotonic()) * 1000))
-                connection.execute(f"PRAGMA busy_timeout = {remaining_ms}")
-                mode_row = connection.execute("PRAGMA journal_mode").fetchone()
-                if not mode_row or str(mode_row[0]).lower() != "delete":
-                    connection.execute("PRAGMA journal_mode = DELETE")
-                remaining_ms = int((deadline - time.monotonic()) * 1000)
-                if remaining_ms <= 0:
-                    raise UsageStoreTimeoutError("usage projection timed out")
-                connection.execute(f"PRAGMA busy_timeout = {remaining_ms}")
-                with connection:
-                    self._init_context_schema(connection)
-                    connection.executemany(
-                        "INSERT INTO context_assemblies ("
-                        " at, at_epoch, app, session_ref, phase, pack_version, slot,"
-                        " used_tokens_est, overflow, degraded, budget_tokens, item_ids_json,"
-                        " cited_count, suggestion_count, call_id, scope_hash"
-                        ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                        rows,
-                    )
-                    self._prune_locked(connection, cutoff_epoch, cutoff_utc_iso, cutoff_bound_iso)
-        except sqlite3.OperationalError as exc:
-            lowered = str(exc).lower()
-            if "locked" in lowered or "busy" in lowered:
-                raise UsageStoreTimeoutError(f"usage projection timed out: {exc}") from exc
-            raise UsageStoreError(f"usage projection not written: {exc}") from exc
-        except sqlite3.Error as exc:
-            raise UsageStoreError(f"usage projection not written: {exc}") from exc
-        os.chmod(self.path, 0o600)
+
+        def _write(connection: sqlite3.Connection) -> None:
+            connection.executemany(
+                "INSERT INTO context_assemblies ("
+                " at, at_epoch, app, session_ref, phase, pack_version, slot,"
+                " used_tokens_est, overflow, degraded, budget_tokens, item_ids_json,"
+                " cited_count, suggestion_count, call_id, scope_hash"
+                ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                rows,
+            )
+            self._prune_locked(connection, cutoff_epoch, cutoff_utc_iso, cutoff_bound_iso)
+
+        self._run_context_write_tx(
+            timeout=timeout,
+            cancel=cancel,
+            commit_tx=commit_tx,
+            body=_write,
+        )
 
     def record_context_closing(
         self,
@@ -384,6 +488,8 @@ class SqliteUsageSink:
         suggestion_count: int,
         scope_hash: str = "",
         timeout: float = CONTEXT_METERING_TIMEOUT_S,
+        cancel: threading.Event | None = None,
+        commit_tx: Callable[[Callable[[], None]], bool] | None = None,
     ) -> None:
         """Record one ``phase="closing"`` call (single row with ``slot="closing"``)."""
 
@@ -393,55 +499,41 @@ class SqliteUsageSink:
         at_iso = at.isoformat()
         epoch = at_utc.timestamp()
         cutoff_epoch, cutoff_utc_iso, cutoff_bound_iso = _cutoff_bounds(at_utc, self.max_age_days)
-        bounded = max(0.001, float(timeout))
-        deadline = time.monotonic() + bounded
-        try:
-            with closing(sqlite3.connect(self.path, timeout=bounded)) as connection:
-                remaining_ms = max(1, int((deadline - time.monotonic()) * 1000))
-                connection.execute(f"PRAGMA busy_timeout = {remaining_ms}")
-                mode_row = connection.execute("PRAGMA journal_mode").fetchone()
-                if not mode_row or str(mode_row[0]).lower() != "delete":
-                    connection.execute("PRAGMA journal_mode = DELETE")
-                remaining_ms = int((deadline - time.monotonic()) * 1000)
-                if remaining_ms <= 0:
-                    raise UsageStoreTimeoutError("usage projection timed out")
-                connection.execute(f"PRAGMA busy_timeout = {remaining_ms}")
-                with connection:
-                    self._init_context_schema(connection)
-                    connection.execute(
-                        "INSERT INTO context_assemblies ("
-                        " at, at_epoch, app, session_ref, phase, pack_version, slot,"
-                        " used_tokens_est, overflow, degraded, budget_tokens, item_ids_json,"
-                        " cited_count, suggestion_count, call_id, scope_hash"
-                        ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                        (
-                            at_iso,
-                            epoch,
-                            app,
-                            session_ref,
-                            "closing",
-                            "",
-                            "closing",
-                            0,
-                            0,
-                            "",
-                            0,
-                            "[]",
-                            int(cited_count),
-                            int(suggestion_count),
-                            call_id,
-                            scope_hash,
-                        ),
-                    )
-                    self._prune_locked(connection, cutoff_epoch, cutoff_utc_iso, cutoff_bound_iso)
-        except sqlite3.OperationalError as exc:
-            lowered = str(exc).lower()
-            if "locked" in lowered or "busy" in lowered:
-                raise UsageStoreTimeoutError(f"usage projection timed out: {exc}") from exc
-            raise UsageStoreError(f"usage projection not written: {exc}") from exc
-        except sqlite3.Error as exc:
-            raise UsageStoreError(f"usage projection not written: {exc}") from exc
-        os.chmod(self.path, 0o600)
+
+        def _write(connection: sqlite3.Connection) -> None:
+            connection.execute(
+                "INSERT INTO context_assemblies ("
+                " at, at_epoch, app, session_ref, phase, pack_version, slot,"
+                " used_tokens_est, overflow, degraded, budget_tokens, item_ids_json,"
+                " cited_count, suggestion_count, call_id, scope_hash"
+                ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    at_iso,
+                    epoch,
+                    app,
+                    session_ref,
+                    "closing",
+                    "",
+                    "closing",
+                    0,
+                    0,
+                    "",
+                    0,
+                    "[]",
+                    int(cited_count),
+                    int(suggestion_count),
+                    call_id,
+                    scope_hash,
+                ),
+            )
+            self._prune_locked(connection, cutoff_epoch, cutoff_utc_iso, cutoff_bound_iso)
+
+        self._run_context_write_tx(
+            timeout=timeout,
+            cancel=cancel,
+            commit_tx=commit_tx,
+            body=_write,
+        )
 
     def record_used_items(
         self,
@@ -479,19 +571,93 @@ class SqliteUsageSink:
             raise UsageStoreError(f"usage projection not written: {exc}") from exc
         os.chmod(self.path, 0o600)
 
-    def _read_optional(self, sql: str, parameters: Iterable[Any] = ()) -> list[tuple[Any, ...]]:
+    def _validate_strict_readonly_store(self) -> bool:
+        """Validate ``self.path`` for strict read-only immutable reads before ``sqlite3.connect``.
+
+        Returns ``False`` when ``self.path`` does not exist (and is not a symlink).
+        Returns ``True`` when ``self.path`` is a regular file with no active
+        ``-wal`` or ``-journal`` sidecars.
+        Raises :class:`UsageStoreSnapshotUnavailableError` on symlinks, non-regular
+        files, unreadable sidecar metadata, or non-empty/symlinked ``-wal``/``-journal``.
+        """
+
+        try:
+            st = os.lstat(self.path)
+        except FileNotFoundError:
+            return False
+        except OSError:
+            raise UsageStoreSnapshotUnavailableError(
+                "usage store unavailable in strict readonly mode"
+            ) from None
+        if stat.S_ISLNK(st.st_mode):
+            raise UsageStoreSnapshotUnavailableError(
+                "usage store symlink unavailable in strict readonly mode"
+            )
+        if not stat.S_ISREG(st.st_mode):
+            raise UsageStoreSnapshotUnavailableError(
+                "usage store is not a regular file in strict readonly mode"
+            )
+        for suffix in ("-wal", "-journal"):
+            sidecar = Path(f"{self.path}{suffix}")
+            try:
+                sidecar_st = os.lstat(sidecar)
+            except FileNotFoundError:
+                continue
+            except OSError:
+                raise UsageStoreSnapshotUnavailableError(
+                    "usage store sidecar unavailable in strict readonly mode"
+                ) from None
+            if (
+                stat.S_ISLNK(sidecar_st.st_mode)
+                or not stat.S_ISREG(sidecar_st.st_mode)
+                or sidecar_st.st_size > 0
+            ):
+                raise UsageStoreSnapshotUnavailableError(
+                    "usage store has active sidecar in strict readonly mode"
+                )
+        return True
+
+    def _read_optional(
+        self,
+        sql: str,
+        parameters: Iterable[Any] = (),
+        *,
+        timeout: float | None = None,
+        strict_readonly: bool = False,
+    ) -> list[tuple[Any, ...]]:
         """Read-only query that returns ``[]`` when the store or table does not exist yet."""
 
-        if not self.path.is_file() or self.path.is_symlink():
-            return []
-        uri = f"{self.path.resolve().as_uri()}?mode=ro"
+        if strict_readonly:
+            if not self._validate_strict_readonly_store():
+                return []
+            uri = f"{self.path.resolve().as_uri()}?mode=ro&immutable=1"
+        else:
+            if not self.path.is_file() or self.path.is_symlink():
+                return []
+            uri = f"{self.path.resolve().as_uri()}?mode=ro"
         try:
+            if timeout is not None:
+                bounded = max(0.001, float(timeout))
+                deadline = time.monotonic() + bounded
+                with closing(sqlite3.connect(uri, uri=True, timeout=bounded)) as connection:
+                    if strict_readonly:
+                        connection.execute("PRAGMA query_only = ON")
+                    connection.execute(f"PRAGMA busy_timeout = {max(1, int(bounded * 1000))}")
+                    connection.set_progress_handler(
+                        lambda: 1 if time.monotonic() > deadline else 0,
+                        500,
+                    )
+                    return connection.execute(sql, tuple(parameters)).fetchall()
             with closing(sqlite3.connect(uri, uri=True)) as connection:
+                if strict_readonly:
+                    connection.execute("PRAGMA query_only = ON")
                 return connection.execute(sql, tuple(parameters)).fetchall()
         except sqlite3.OperationalError as exc:
             lowered = str(exc).lower()
             if "no such table" in lowered or "no such column" in lowered:
                 return []
+            if "locked" in lowered or "busy" in lowered or "interrupted" in lowered:
+                raise UsageStoreTimeoutError("usage projection timed out") from None
             raise UsageStoreError("unreadable usage projection") from None
         except (sqlite3.Error, OSError):
             raise UsageStoreError("unreadable usage projection") from None
@@ -504,6 +670,7 @@ class SqliteUsageSink:
         now: datetime | None = None,
         limit: int | None = None,
         scope_hash: str | None = None,
+        timeout: float | None = None,
     ) -> tuple[str, ...]:
         """Distinct item ids returned by ``memory_context`` for ``(session_ref, app)`` in window.
 
@@ -530,7 +697,7 @@ class SqliteUsageSink:
             sql += " AND scope_hash = ?"
             params.append(scope_hash)
         sql += " ORDER BY at_epoch ASC, rowid ASC"
-        rows = self._read_optional(sql, params)
+        rows = self._read_optional(sql, params, timeout=timeout)
         seen: set[str] = set()
         ordered: list[str] = []
         for (raw_json,) in rows:
@@ -555,6 +722,7 @@ class SqliteUsageSink:
         app: str,
         now: datetime | None = None,
         scope_hash: str | None = None,
+        timeout: float | None = None,
     ) -> tuple[str, ...]:
         """Distinct memory + item ids reported via ``memory_used`` for ``(session_ref, app)``."""
 
@@ -562,11 +730,20 @@ class SqliteUsageSink:
         if not session_ref:
             return ()
         cutoff_epoch, cutoff_utc_iso, _ = _cutoff_bounds(moment, self.max_age_days)
+        read_deadline = (
+            time.monotonic() + max(0.001, float(timeout)) if timeout is not None else None
+        )
         seen: set[str] = set()
         ordered: list[str] = []
         for table, column in (("used", "memory_id"), ("used_items", "item_id")):
             if table == "used_items" and scope_hash is not None and not scope_hash:
                 continue
+            step_timeout: float | None = None
+            if read_deadline is not None:
+                remaining = read_deadline - time.monotonic()
+                if remaining <= 0:
+                    raise UsageStoreTimeoutError("usage projection timed out")
+                step_timeout = remaining
             sql = (
                 f"SELECT {column} FROM {table}"
                 " WHERE session_ref = ? AND app = ? AND at_epoch >= ?"
@@ -577,7 +754,7 @@ class SqliteUsageSink:
                 sql += " AND scope_hash = ?"
                 params.append(scope_hash)
             sql += " ORDER BY at_epoch ASC, rowid ASC"
-            rows = self._read_optional(sql, params)
+            rows = self._read_optional(sql, params, timeout=step_timeout)
             for (item_id,) in rows:
                 if isinstance(item_id, str) and item_id not in seen:
                     seen.add(item_id)
@@ -585,11 +762,18 @@ class SqliteUsageSink:
         return tuple(ordered)
 
     def summarize_context_usage(
-        self, *, days: int = 7, now: datetime | None = None
+        self,
+        *,
+        days: int = 7,
+        now: datetime | None = None,
+        item_visible: Callable[[str], bool] | None = None,
+        strict_readonly: bool = True,
     ) -> dict[str, Any]:
         """Read-only summary for ``memfw eval context-usage`` (never leaks ids/sessions/apps)."""
 
         moment = _require_utc(now, name="now") if now is not None else datetime.now(UTC)
+        if strict_readonly and not self._validate_strict_readonly_store():
+            return {"exists": False}
         cutoff_epoch, cutoff_utc_iso, _ = _cutoff_bounds(moment, days)
         assembly_rows = self._read_optional(
             "SELECT at, app, session_ref, phase, pack_version, slot, used_tokens_est,"
@@ -599,18 +783,21 @@ class SqliteUsageSink:
             " AND (julianday(at) IS NULL OR julianday(at) >= julianday(?))"
             " ORDER BY rowid ASC",
             (cutoff_epoch, cutoff_utc_iso),
+            strict_readonly=strict_readonly,
         )
         used_mem_rows = self._read_optional(
             "SELECT memory_id, session_ref, app FROM used"
             " WHERE at_epoch >= ?"
             " AND (julianday(at) IS NULL OR julianday(at) >= julianday(?))",
             (cutoff_epoch, cutoff_utc_iso),
+            strict_readonly=strict_readonly,
         )
         used_item_rows = self._read_optional(
             "SELECT item_id, session_ref, app FROM used_items"
             " WHERE at_epoch >= ?"
             " AND (julianday(at) IS NULL OR julianday(at) >= julianday(?))",
             (cutoff_epoch, cutoff_utc_iso),
+            strict_readonly=strict_readonly,
         )
 
         phase_calls: dict[str, set[tuple[str, ...]]] = {}
@@ -620,6 +807,20 @@ class SqliteUsageSink:
         no_session_ref_calls: set[tuple[str, ...]] = set()
         closing_calls = 0
         closing_suggestions = 0
+        vis_cache: dict[str, bool] = {}
+
+        def _is_visible(item_id: str) -> bool:
+            if item_visible is None:
+                return True
+            cached = vis_cache.get(item_id)
+            if cached is not None:
+                return cached
+            try:
+                allowed = bool(item_visible(item_id))
+            except Exception:  # noqa: BLE001 - fail closed
+                allowed = False
+            vis_cache[item_id] = allowed
+            return allowed
 
         for (
             at_iso,
@@ -640,6 +841,9 @@ class SqliteUsageSink:
                 else (str(at_iso), str(session_ref), str(app_name), phase_key, str(pack_version))
             )
             phase_calls.setdefault(phase_key, set()).add(call_key)
+            session_str = str(session_ref or "")
+            if not session_str:
+                no_session_ref_calls.add(call_key)
             if slot_name == "closing":
                 closing_calls += 1
                 closing_suggestions += int(suggestion_count or 0)
@@ -650,21 +854,18 @@ class SqliteUsageSink:
                 parsed_ids = json.loads(raw_ids_json)
             except (TypeError, ValueError):
                 parsed_ids = []
-            session_str = str(session_ref or "")
-            if not session_str:
-                no_session_ref_calls.add(call_key)
             if isinstance(parsed_ids, list):
                 if len(parsed_ids) >= MAX_METERING_SLOT_IDS:
                     slot_capped[slot_str] = slot_capped.get(slot_str, 0) + 1
                 if session_str:
                     bucket = returned_by_session.setdefault((session_str, str(app_name)), set())
                     for item_id in parsed_ids:
-                        if isinstance(item_id, str) and item_id:
+                        if isinstance(item_id, str) and item_id and _is_visible(item_id):
                             bucket.add(item_id)
 
         reported_by_session: dict[tuple[str, str], set[str]] = {}
         for item_id, session_ref, app_name in (*used_mem_rows, *used_item_rows):
-            if isinstance(item_id, str) and item_id and session_ref:
+            if isinstance(item_id, str) and item_id and session_ref and _is_visible(item_id):
                 reported_by_session.setdefault((str(session_ref), str(app_name)), set()).add(
                     item_id
                 )
@@ -754,6 +955,7 @@ __all__ = [
     "SCHEMA_VERSION",
     "SqliteUsageSink",
     "UsageStoreError",
+    "UsageStoreSnapshotUnavailableError",
     "UsageStoreTimeoutError",
     "projection_path",
     "vault_key",

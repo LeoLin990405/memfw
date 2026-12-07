@@ -8,7 +8,9 @@ access. Error messages and logs never include file paths.
 
 from __future__ import annotations
 
+import errno
 import json
+import os
 import re
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -104,7 +106,13 @@ def _parse_task_view(raw_text: str) -> list[tuple[datetime, str, str, str, str, 
 def resolve_task_view_path(view_file: Path | str, base_dir: Path | None = None) -> Path:
     """Resolve ``view_file`` lazily; callers catch ``(RuntimeError, OSError, ValueError)``."""
 
-    raw = Path(view_file).expanduser()
+    try:
+        raw_str = os.fspath(view_file)
+    except TypeError:
+        raise ValueError("invalid task view path") from None
+    if not isinstance(raw_str, str) or "\x00" in raw_str:
+        raise ValueError("invalid task view path")
+    raw = Path(raw_str).expanduser()
     if not raw.is_absolute() and base_dir is not None:
         return base_dir / raw
     return raw
@@ -120,6 +128,7 @@ class TaskSlotProvider:
     clearance: frozenset[str] = REMOTE_CLEARANCE
     name: str = TASK_SLOT
     base_dir: Path | None = None
+    max_items_cap: int | None = MAX_METERING_SLOT_IDS
 
     def build(self, request: SlotRequest) -> ContextSlot:
         privacy = (
@@ -134,10 +143,18 @@ class TaskSlotProvider:
         except (RuntimeError, OSError, ValueError):
             raise SlotUnavailable("task view unavailable") from None
         try:
+            if resolved.is_dir():
+                raise SlotUnavailable("task view unavailable")
             raw_text = resolved.read_text(encoding="utf-8")
-        except FileNotFoundError:
+        except SlotUnavailable:
+            raise
+        except UnicodeDecodeError:
+            raise SlotDegraded(DEGRADED_ERROR, "task view unreadable") from None
+        except (FileNotFoundError, IsADirectoryError, NotADirectoryError, ValueError):
             raise SlotUnavailable("task view unavailable") from None
-        except (OSError, UnicodeDecodeError, ValueError):
+        except OSError as exc:
+            if exc.errno in {errno.ENAMETOOLONG, errno.ELOOP, errno.EINVAL}:
+                raise SlotUnavailable("task view unavailable") from None
             raise SlotDegraded(DEGRADED_ERROR, "task view unreadable") from None
 
         rows = _parse_task_view(raw_text)
@@ -177,7 +194,7 @@ class TaskSlotProvider:
             if len(items) >= limit:
                 break
         return cut_items(
-            self.name, items, request.limit_tokens, max_items=MAX_METERING_SLOT_IDS
+            self.name, items, request.limit_tokens, max_items=self.max_items_cap
         )
 
 
