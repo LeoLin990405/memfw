@@ -283,6 +283,11 @@ class TransactionMixin:
                             segment.unlink()
                             cleaned.append(segment.relative_to(self.root).as_posix())
             self._reconcile_proposal_objects(self.events())
+            # Proxy files can already be gone while a finished private index
+            # remains. Retry only those. A .live index and the shared index stay.
+            from ..attachments.proxies import proxy_index_file, retry_abandoned_private_indexes
+
+            retry_abandoned_private_indexes(proxy_index_file(self.root))
             return cleaned
         try:
             manifest = json.loads(self.pending_path.read_text(encoding="utf-8"))

@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import json
 import multiprocessing
 import os
+import subprocess
+import sys
 import time
 from datetime import UTC, datetime
 from pathlib import Path
@@ -129,18 +132,95 @@ def test_recover_retries_a_private_index_after_proxy_files_are_gone(
     shared.write_text("rebuilt shared index", encoding="utf-8")
     private = _private(shared)
     private.write_text("leftover segment", encoding="utf-8")
-    repo._reconcile_attachment_records(list(repo.events()))
+    wal = Path(f"{private}-wal")
+    wal.write_text("wal", encoding="utf-8")
+    temporary = _unpublished(shared)
+    temporary.write_text("unpublished", encoding="utf-8")
+    assert not repo.pending_path.exists()
+    cleaned = repo.recover_pending()
+    assert isinstance(cleaned, list)
     assert not private.exists()
+    assert not wal.exists()
+    assert not temporary.exists()
     assert shared.read_text(encoding="utf-8") == "rebuilt shared index"
 
     kept = _private(shared)
     kept.write_text("still serving", encoding="utf-8")
     register_live_private_index(kept)
-    repo._reconcile_attachment_records(list(repo.events()))
+    repo.recover_pending()
     assert kept.is_file()
+    assert _lease(kept).is_file()
     release_live_private_index(kept)
-    repo._reconcile_attachment_records(list(repo.events()))
+    repo.recover_pending()
     assert not kept.exists()
+
+
+def test_memfw_recover_cli_retries_finished_private_indexes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Public ``memfw recover`` retries finished private indexes and leaves the rest.
+
+    Dry-run still writes nothing. Apply removes a finished private index, its
+    wal sidecar, and an unpublished tmp. A ``.live`` private index and a
+    rebuilt shared index stay. The JSON shape and exit code stay the same.
+    """
+
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.delenv("MEMFW_CACHE_DIR", raising=False)
+    repo = Repository(tmp_path / "vault")
+    repo.init()
+    shared = proxy_index_file(repo.root, home=home)
+    shared.parent.mkdir(parents=True)
+    shared.write_text("rebuilt shared index", encoding="utf-8")
+    private = _private(shared)
+    private.write_text("leftover segment", encoding="utf-8")
+    wal = Path(f"{private}-wal")
+    wal.write_text("wal", encoding="utf-8")
+    temporary = _unpublished(shared)
+    temporary.write_text("unpublished", encoding="utf-8")
+    kept = shared.with_name(f".{shared.name}.cafebabe.cafebabe.private")
+    kept.write_text("still serving", encoding="utf-8")
+    assert register_live_private_index(kept) is True
+    binary = Path(sys.executable).with_name("memfw")
+    env = os.environ.copy()
+    env["HOME"] = str(home)
+    env.pop("MEMFW_CACHE_DIR", None)
+
+    def invoke(*args: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [str(binary), *args, "--root", str(repo.root)],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=60,
+        )
+
+    try:
+        dry = invoke("recover", "--dry-run")
+        assert dry.returncode == 0, dry.stderr
+        assert json.loads(dry.stdout) == {"pending": False, "writes": False}
+        assert private.is_file()
+        assert wal.is_file()
+        assert temporary.is_file()
+        assert kept.is_file()
+        assert shared.read_text(encoding="utf-8") == "rebuilt shared index"
+
+        applied = invoke("recover")
+        assert applied.returncode == 0, applied.stderr
+        payload = json.loads(applied.stdout)
+        assert set(payload) == {"reconciled_memory_ids"}
+        assert isinstance(payload["reconciled_memory_ids"], list)
+        assert not private.exists()
+        assert not wal.exists()
+        assert not temporary.exists()
+        assert kept.is_file()
+        assert _lease(kept).is_file()
+        assert shared.read_text(encoding="utf-8") == "rebuilt shared index"
+    finally:
+        release_live_private_index(kept)
 
 
 def test_purge_and_residue_see_a_finished_private_index(tmp_path: Path) -> None:
