@@ -146,25 +146,30 @@ class Repository(
     def init(self, /) -> None:
         self._init_data_layout()
         if not self.config_path.exists():
-            self.config_path.write_text(
-                "schema_version: 1\n"
-                "content_format: markdown-frontmatter\n"
-                "default_layer: current\n"
-                "default_tier: hot\n"
-                "permissions: propose_then_confirm\n"
-                "history_keep: 2\n"
-                "archive_keep_history: 1\n"
-                "log_keep_recent: 100\n"
-                "budget_level: 10MB\n"
-                "budget_mode: body\n"
-                "budget_scope: hot\n"
-                "anchor_always_hot: true\n"
-                "keyness_enabled: false\n"
-                "keyness_window: 20\n"
-                "keyness_top_k: 5\n"
-                "knowledge_protection_boost: 1.0\n"
-                "auto_enforce_on_write: false\n",
-                encoding="utf-8",
+            # Temp file, fsync, then os.replace. write_text truncates this inode
+            # first, so a reader that does not hold the lock can see a partial
+            # document. @_serialized already holds the vault lock; reuse it.
+            self._atomic_write(
+                self.config_path,
+                (
+                    b"schema_version: 1\n"
+                    b"content_format: markdown-frontmatter\n"
+                    b"default_layer: current\n"
+                    b"default_tier: hot\n"
+                    b"permissions: propose_then_confirm\n"
+                    b"history_keep: 2\n"
+                    b"archive_keep_history: 1\n"
+                    b"log_keep_recent: 100\n"
+                    b"budget_level: 10MB\n"
+                    b"budget_mode: body\n"
+                    b"budget_scope: hot\n"
+                    b"anchor_always_hot: true\n"
+                    b"keyness_enabled: false\n"
+                    b"keyness_window: 20\n"
+                    b"keyness_top_k: 5\n"
+                    b"knowledge_protection_boost: 1.0\n"
+                    b"auto_enforce_on_write: false\n"
+                ),
             )
 
     def ensure_legacy_search_layout(self) -> None:
