@@ -173,7 +173,9 @@ def test_f1_both_optional_fields_drop_in_fixed_order_in_json_and_markdown(tmp_pa
     attached_error, attached = _cli(vault, LONG_SESSION, "another-session")
     assert not (plain_error or attached_error)
     assert len(attached.encode("utf-8")) <= CAP
-    assert "- Source omitted: project (budget)\n- Source omitted: cwd (budget)\n" in plain
+    # Markdown never prints project, so cutting it would only add a line.
+    assert "- Source omitted: project (budget)\n" not in plain
+    assert "- Source omitted: cwd (budget)\n" in plain
     assert "- cwd:" not in plain
     assert attached.replace("- Working graph omitted: session_mismatch\n", "") == plain
 
@@ -185,12 +187,9 @@ def test_f1_markdown_budget_rejects_only_actually_oversized_response(tmp_path: P
     row.update(cwd="", project="")
     vault = _handoff_vault(tmp_path, [row])
 
-    no_graph_error, no_graph = _cli(vault, "s1", "s1", no_working=True)
-    assert not no_graph_error, no_graph
-    assert CAP - 42 < len(no_graph.encode("utf-8")) <= CAP
-    assert timestamp in no_graph
-    assert "Source omitted:" not in no_graph
-    assert TRUNCATED_FOOTER not in no_graph
+    # The base pack fits the cap but not the omission reserve, and markdown has
+    # no optional source field left to cut. Both paths report the same error.
+    assert _cli(vault, "s1", "s1", no_working=True) == (True, BUDGET_ERROR)
     assert _cli(vault, "s1", "another-session") == (True, BUDGET_ERROR)
 
 

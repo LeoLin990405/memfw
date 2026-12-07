@@ -27,7 +27,12 @@ from memfw.ports.refs import (
     parse_note_ref,
 )
 from memfw.ports.usage import APP_RULE, MEMORY_ID_RULE, SESSION_REF_RULE
-from memfw.ports.working import WRITEBACK_KIND_MAP, WorkingStoreError, order_nodes_for_writeback
+from memfw.ports.working import (
+    WRITEBACK_KIND_MAP,
+    WorkingStoreError,
+    WorkingTimeoutError,
+    order_nodes_for_writeback,
+)
 
 WRITEBACK_SCHEMA: Final[str] = "memfw-writeback/1"
 FREE_GENERATOR_NAME: Final[str] = "free"
@@ -199,6 +204,8 @@ class WorkingWritebackGenerator:
             return []
         try:
             raw_nodes = ctx.working_nodes_reader()
+        except WorkingTimeoutError:
+            raise
         except WorkingStoreError:
             return []
         suggestions: list[dict[str, Any]] = []

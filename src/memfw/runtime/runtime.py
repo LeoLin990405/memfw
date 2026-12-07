@@ -12,7 +12,7 @@ import threading
 import time
 import uuid
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from types import MappingProxyType
@@ -72,8 +72,11 @@ from memfw.ports.privacy import REMOTE_CLEARANCE, admits, effective_level, priva
 from memfw.ports.types import PATH_REF_RE
 from memfw.ports.usage import MEMORY_ID_RULE, UsageSignal, UsageSink
 from memfw.ports.working import (
+    WORKING_IO_TIMEOUT_S,
     WorkingGraphStore,
     WorkingRequestError,
+    WorkingStoreError,
+    WorkingTimeoutError,
     validate_app_identity,
     validate_include_removed,
     validate_ops_container,
@@ -91,6 +94,7 @@ from memfw.searchable import (
 
 from .auth_meta import (
     classify_context_item_id,
+    filter_working_nodes,
     is_memory_auth_visible,
     read_vault_memory_auth_meta,
     verify_writeback_outer,
@@ -618,7 +622,15 @@ class Runtime:
         ref = validate_session_ref(session_ref)
         op_list = validate_ops_container(ops)
         repository = self.open_repository()
-        return self.working_store(repository).update(app=norm_app, session_ref=ref, ops=op_list)
+        try:
+            return self.working_store(repository).update(
+                app=norm_app,
+                session_ref=ref,
+                ops=op_list,
+                deadline=time.monotonic() + WORKING_IO_TIMEOUT_S,
+            )
+        except WorkingTimeoutError as exc:
+            raise WorkingStoreError("store_unavailable") from exc
 
     def working_read(
         self,
@@ -633,9 +645,22 @@ class Runtime:
         ref = validate_session_ref(session_ref)
         show_removed = validate_include_removed(include_removed)
         repository = self.open_repository()
-        return self.working_store(repository).read(
-            app=norm_app, session_ref=ref, include_removed=show_removed
+        try:
+            payload = self.working_store(repository).read(
+                app=norm_app,
+                session_ref=ref,
+                include_removed=show_removed,
+                deadline=time.monotonic() + WORKING_IO_TIMEOUT_S,
+            )
+        except WorkingTimeoutError as exc:
+            raise WorkingStoreError("store_unavailable") from exc
+        payload["nodes"] = self._filter_working_nodes(
+            repository,
+            payload["nodes"],
+            policy_name="compat_fts",
+            now=datetime.now(UTC),
         )
+        return payload
 
     def record_access(self) -> bool:
         """Whether search modes append ``memory_access`` events and warm hits (default on)."""
@@ -1997,9 +2022,20 @@ class Runtime:
             store = self.working_store(Repository(root))
             norm_app = signal_app(app)
             ref = session_ref or ""
-            return WorkingSlotProvider(
-                lambda: store.read_for_context(app=norm_app, session_ref=ref)
-            )
+            slot_repo = Repository(root)
+
+            def _read_working_slot() -> list[dict[str, Any]]:
+                # The slot's own 2s wait lives in assemble_pack. This read uses
+                # the 5s port budget so a stuck lock cannot outlive that budget.
+                nodes = store.read_for_context(app=norm_app, session_ref=ref)
+                return self._filter_working_nodes(
+                    slot_repo,
+                    nodes,
+                    policy_name=policy_name,
+                    now=datetime.now(UTC),
+                )
+
+            return WorkingSlotProvider(_read_working_slot)
         raise ValueError("unknown slot")
 
     def context_pack(
@@ -2151,6 +2187,44 @@ class Runtime:
             return False
 
         return _check
+
+    def _filter_working_nodes(
+        self,
+        repository: Repository,
+        nodes: Sequence[Mapping[str, Any]],
+        *,
+        policy_name: str,
+        now: datetime,
+        legacy_privacy: str | None = None,
+        lifecycle: Any = None,
+        clearance: frozenset[str] | None = None,
+        cache: dict[str, bool] | None = None,
+    ) -> list[dict[str, Any]]:
+        """Re-check ``mem:`` / ``task:`` refs the way closing does, at output time."""
+
+        legacy = vault_legacy_privacy(repository.root) if legacy_privacy is None else legacy_privacy
+        if clearance is None:
+            effective = REMOTE_CLEARANCE if self.clearance is None else self.clearance
+        else:
+            effective = clearance
+        seen = cache if cache is not None else {}
+        return filter_working_nodes(
+            nodes,
+            vault_root=repository.root,
+            memory_visible=lambda memory_id: self._memory_id_visible_for_closing(
+                repository.root,
+                memory_id,
+                policy_name=policy_name,
+                now=now,
+                legacy_privacy=legacy,
+                lifecycle=lifecycle,
+                clearance=effective,
+                cache=seen,
+            ),
+            task_visible=lambda task_id: self._task_item_visible(
+                task_id, clearance=effective, vault_root=repository.root
+            ),
+        )
 
     def _memory_id_visible_for_closing(
         self,
@@ -2538,15 +2612,24 @@ class Runtime:
             and self.working_enabled()
             and not working_app_unpinned
         )
-        working_reader = (
-            (
-                lambda: self.working_store(repository).read_for_context(
-                    app=normalized_app, session_ref=session_ref
-                )
+        def _read_closing_nodes() -> list[dict[str, Any]]:
+            nodes = self.working_store(repository).read_for_context(
+                app=normalized_app,
+                session_ref=session_ref or "",
+                deadline=read_deadline,
             )
-            if working_on and session_ref is not None
-            else None
-        )
+            return self._filter_working_nodes(
+                repository,
+                nodes,
+                policy_name=policy_name,
+                now=now,
+                legacy_privacy=closing_legacy_privacy,
+                lifecycle=closing_lifecycle,
+                clearance=closing_clearance,
+                cache=closing_cache,
+            )
+
+        working_reader = _read_closing_nodes if working_on and session_ref is not None else None
         ctx = WritebackContext(
             session_ref=session_ref,
             app=normalized_app,
@@ -2557,7 +2640,15 @@ class Runtime:
             working_enabled=working_on,
             working_nodes_reader=working_reader,
         )
-        raw_writeback = build_writeback(ctx, self.writeback_generators)
+        working_timed_out = False
+        try:
+            raw_writeback = build_writeback(ctx, self.writeback_generators)
+        except WorkingTimeoutError:
+            # The graph read shared the closing budget and missed it. Return the
+            # free pack instead of an empty working generator.
+            working_timed_out = True
+            ctx = replace(ctx, working_enabled=False, working_nodes_reader=None)
+            raw_writeback = build_writeback(ctx, self.writeback_generators)
         writeback = verify_writeback_outer(
             raw_writeback,
             vault_root=repository.root,
@@ -2613,12 +2704,15 @@ class Runtime:
                     self._run_context_metering(_write_closing, timeout_s=max_wait)
             except Exception:  # noqa: BLE001 - best effort; never alters closing response
                 pass
-        return {
+        response = {
             "v": 2,
             "phase": "closing",
             "generated_at": now.isoformat(),
             "writeback": writeback,
         }
+        if working_timed_out:
+            response["degraded"] = "working_timeout"
+        return response
 
     def allows_anonymous_working_context(
         self,
@@ -2632,10 +2726,11 @@ class Runtime:
         query: Any = None,
         session_ref: Any = None,
     ) -> bool:
-        """Allow a validated working-slot call to use the anonymous context scope.
+        """Reject a reserved fleet name that asks for closing or the working slot.
 
-        The gateway calls this before rejecting the reserved fleet name.
-        Preserve working session-ref validation and the closing error (N9).
+        Ordinary and anonymous clients do not call this. A reserved name gets
+        ``app_unpinned`` for both shapes. Other requests return false so the
+        gateway keeps its existing reserved-name error.
         """
 
         if not self.working_enabled():
@@ -2669,9 +2764,14 @@ class Runtime:
                 raise
             return False
 
-        if checked.phase == "closing" and checked.session_ref is not None and extended:
+        # Reserved fleet names report app_unpinned for both closing and the
+        # working slot. Ordinary and anonymous callers never reach this method.
+        if extended and (
+            WORKING_SLOT in checked.slots
+            or (checked.phase == "closing" and checked.session_ref is not None)
+        ):
             raise WorkingRequestError("app_unpinned")
-        return WORKING_SLOT in checked.slots
+        return False
 
     def memory_context(
         self,

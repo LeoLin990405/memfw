@@ -17,6 +17,7 @@ without tags never matches one. ``mode="two_stage"`` is the two-stage search of
 
 from __future__ import annotations
 
+import copy
 import json
 import re
 from collections.abc import Callable, Mapping, Sequence
@@ -767,6 +768,11 @@ class ConversationShare:
                 }
         pack["truncated"] = True  # sized with the flag present
         sizer = output_sizer if output_sizer is not None else _size
+        pre_fit_omitted = set(omitted)
+        original_system = copy.deepcopy(pack["system"])
+        original_summary = (
+            copy.deepcopy(pack["model_summarized"]) if "model_summarized" in pack else None
+        )
         if self.working_graph is not None:
             reserve = working_omitted_reserve_bytes(sizer, sample=pack)
             base_cap = max(0, cap - reserve)
@@ -775,22 +781,37 @@ class ConversationShare:
                 other = {**candidate, "truncated": not bool(candidate.get("truncated"))}
                 return max(sizer(candidate), sizer(other))
 
+            def _source_field_shown(key: str) -> bool:
+                """False when this serializer never prints ``source[key]``.
+
+                Markdown has no project line. Cutting that field only adds an
+                omission line, so the output gets larger. Skip it.
+                """
+
+                if not pack["source"].get(key):
+                    return False
+                probe = copy.deepcopy(pack)
+                source = dict(probe["source"])
+                del source[key]
+                probe["source"] = source
+                return sizer(probe) < sizer(pack)
+
             fit_truncated = self._fit(pack, base_cap, omitted, sizer=_worst_truncated_sizer)
         else:
             fit_truncated = self._fit(pack, cap, omitted)
         pack["truncated"] = bool(fit_truncated)
         pack["omitted_fields"] = listed_omissions(omitted)
         if self.working_graph is not None and _worst_truncated_sizer(pack) > base_cap:
-            # Prefer the fixed omission reserve. When even the smallest base
-            # cannot reserve it, keep the first base that actually fits. The
-            # final size check accounts for any graph or omission we add.
-            fallback = (pack, omitted) if sizer(pack) <= cap else None
+            # Keep cutting optional source fields until the omission reserve fits.
+            # A field this output format does not print is not a cut.
             for key in HANDOFF_SOURCE_BUDGET_ORDER:
-                if not pack["source"][key]:
+                if _worst_truncated_sizer(pack) <= base_cap:
+                    break
+                if not pack["source"].get(key) or not _source_field_shown(key):
                     continue
                 source = dict(pack["source"])
                 del source[key]
-                omitted = omitted | {key}
+                omitted.add(key)
                 pack = {
                     **pack,
                     "source": source,
@@ -798,15 +819,23 @@ class ConversationShare:
                     "truncated": True,
                     "omitted_fields": listed_omissions(omitted),
                 }
-                if _worst_truncated_sizer(pack) <= base_cap:
-                    break
-                if fallback is None and sizer(pack) <= cap:
-                    fallback = (pack, omitted)
-            else:
-                if fallback is None:
-                    raise ConversationError(HANDOFF_BUDGET_ERROR)
-                pack, omitted = fallback
-            fit_truncated = pack["truncated"]
+            if pack.get("source_omissions"):
+                # Give the bytes those fields freed back to the original system.
+                pack["system"] = copy.deepcopy(original_system)
+                if original_summary is not None:
+                    pack["model_summarized"] = copy.deepcopy(original_summary)
+                elif "model_summarized" in pack:
+                    del pack["model_summarized"]
+                omitted.clear()
+                omitted.update(pre_fit_omitted)
+                omitted.update(pack.get("source_omissions", {}))
+                fit_truncated = self._fit(pack, base_cap, omitted, sizer=_worst_truncated_sizer)
+                pack["truncated"] = bool(fit_truncated)
+                pack["omitted_fields"] = listed_omissions(omitted)
+            if _worst_truncated_sizer(pack) > base_cap:
+                # --no-working and a mismatched session_ref both stop here,
+                # before either path adds or omits the graph.
+                raise ConversationError(HANDOFF_BUDGET_ERROR)
 
         if wg_ref is not None and self.working_graph is not None:
             if include_working_explicit is not None:

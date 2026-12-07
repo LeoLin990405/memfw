@@ -18,8 +18,10 @@ import sqlite3
 import stat
 import subprocess
 import sys
+import time
 from collections.abc import Callable, Iterator
 from contextlib import ExitStack, closing, contextmanager
+from contextvars import ContextVar, Token
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -43,11 +45,13 @@ from memfw.ports.working import (
     NODE_STATUS_SET,
     WORKING_DEFAULT_MAX_AGE_DAYS,
     WORKING_DEFAULT_MAX_ROWS,
+    WORKING_IO_TIMEOUT_S,
     WORKING_MAX_AGE_DAYS,
     WORKING_MIN_AGE_DAYS,
     WORKING_MIN_MAX_ROWS,
     WorkingRequestError,
     WorkingStoreError,
+    WorkingTimeoutError,
     validate_app_identity,
     validate_include_removed,
     validate_ops_container,
@@ -84,18 +88,110 @@ _HEADER_PROBE_SCRIPT: Final = (
 )
 
 
+_LOCK_POLL_S: Final = 0.02
+_io_deadline: ContextVar[float | None] = ContextVar("memfw_working_io_deadline", default=None)
+
+
+def _begin_deadline(deadline: float | None) -> Token[float | None]:
+    """Start one shared budget for the locks and SQLite waits in this call."""
+
+    if deadline is None:
+        deadline = time.monotonic() + WORKING_IO_TIMEOUT_S
+    return _io_deadline.set(deadline)
+
+
+def _active_deadline() -> float:
+    value = _io_deadline.get()
+    if value is None:
+        return time.monotonic() + WORKING_IO_TIMEOUT_S
+    return value
+
+
+def _connect_timeout() -> float:
+    """Seconds SQLite may still wait, never past the caller's remaining budget."""
+
+    remaining = _active_deadline() - time.monotonic()
+    if remaining <= 0:
+        raise WorkingTimeoutError()
+    return min(WORKING_IO_TIMEOUT_S, remaining)
+
+
+def _pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+    return True
+
+
+def _orphan_temp_pid(name: str) -> int | None:
+    prefix = ".tmp-working-"
+    if not name.startswith(prefix) or ".sqlite3" not in name:
+        return None
+    pid_text, sep, _tail = name[len(prefix) :].partition("-")
+    if not sep or not pid_text.isdigit():
+        return None
+    return int(pid_text)
+
+
+def _reap_orphan_temps(dir_fd: int) -> None:
+    """Drop our own unpublished temp files whose creating process is gone.
+
+    Called only while this process holds the exclusive directory lock. A live
+    pid, another user's file, or a non-regular name is left alone.
+    """
+
+    try:
+        names = os.listdir(dir_fd)
+    except OSError:
+        return
+    for name in names:
+        pid = _orphan_temp_pid(name)
+        if pid is None or _pid_alive(pid):
+            continue
+        try:
+            info = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+        except OSError:
+            continue
+        if info.st_uid != os.getuid() or not stat.S_ISREG(info.st_mode):
+            continue
+        try:
+            os.unlink(name, dir_fd=dir_fd)
+        except OSError:
+            pass
+
+
 @contextmanager
 def _dir_lock(dir_fd: int, *, exclusive: bool) -> Iterator[None]:
-    """Take the directory lock before SQLite locks, through connection close."""
+    """Take the directory lock before SQLite locks, through connection close.
+
+    The wait shares the caller's remaining budget (``WORKING_IO_TIMEOUT_S``
+    when the caller did not pass one). A blocking ``flock`` would pin every
+    session, so this polls ``LOCK_NB`` until the deadline.
+    """
 
     if fcntl is None:
         yield
         return
     mode = fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH
-    try:
-        fcntl.flock(dir_fd, mode)
-    except OSError as exc:
-        raise WorkingStoreError("store_unavailable") from exc
+    mode = mode | fcntl.LOCK_NB
+    while True:
+        remaining = _active_deadline() - time.monotonic()
+        if remaining <= 0:
+            raise WorkingTimeoutError()
+        try:
+            fcntl.flock(dir_fd, mode)
+            break
+        except OSError as exc:
+            if exc.errno not in (errno.EAGAIN, errno.EWOULDBLOCK, errno.EACCES):
+                raise WorkingStoreError("store_unavailable") from exc
+            time.sleep(min(_LOCK_POLL_S, remaining))
     try:
         yield
     finally:
@@ -106,7 +202,15 @@ def _dir_lock(dir_fd: int, *, exclusive: bool) -> Iterator[None]:
 
 
 def _publish_new_store(dir_fd: int, temp_name: str, filename: str) -> None:
-    """Rename within the directory without overwriting a competing destination."""
+    """Rename within the directory without overwriting a competing destination.
+
+    Exclusive rename is implemented for Darwin (``renameatx_np`` / ``RENAME_EXCL``,
+    verified on APFS) and Linux (``renameat2`` / ``RENAME_NOREPLACE``). Linux,
+    old glibc, exFAT and network filesystems are not verified here. When the
+    primitive is missing, this raises ``ENOTSUP`` and the caller returns
+    ``store_unavailable``; the first publish does not fall back to a replacing
+    rename.
+    """
 
     libc = ctypes.CDLL(None, use_errno=True)
     if sys.platform == "darwin":
@@ -771,7 +875,7 @@ class SqliteWorkingGraphStore:
                 stdin=subprocess.DEVNULL,
                 capture_output=True,
                 text=True,
-                timeout=5.0,
+                timeout=_connect_timeout(),
                 check=False,
             )
         except (OSError, subprocess.SubprocessError) as exc:
@@ -849,7 +953,7 @@ class SqliteWorkingGraphStore:
         uri = f"{self.path.absolute().as_uri()}?mode=ro&nolock=1"
         self._verify_same_regular_file(dir_fd, filename, expected_id)
         try:
-            with closing(sqlite3.connect(uri, uri=True, timeout=5.0)) as conn:
+            with closing(sqlite3.connect(uri, uri=True, timeout=_connect_timeout())) as conn:
                 self._verify_same_regular_file(dir_fd, filename, expected_id)
                 self._verify_meta_rows(conn)
             return
@@ -869,7 +973,7 @@ class SqliteWorkingGraphStore:
         self._probe_header_legacy_delete_subprocess(dir_fd, filename, expected_id)
         imm_uri = f"{self.path.absolute().as_uri()}?mode=ro&immutable=1"
         try:
-            with closing(sqlite3.connect(imm_uri, uri=True, timeout=5.0)) as conn:
+            with closing(sqlite3.connect(imm_uri, uri=True, timeout=_connect_timeout())) as conn:
                 self._verify_same_regular_file(dir_fd, filename, expected_id)
                 self._verify_meta_rows(conn)
         except (sqlite3.Error, OSError, WorkingStoreError) as exc:
@@ -897,7 +1001,7 @@ class SqliteWorkingGraphStore:
 
             self._verify_same_regular_file(dir_fd, tmp_name, temp_id)
             tmp_uri = f"{tmp_path.absolute().as_uri()}?mode=rw"
-            with closing(sqlite3.connect(tmp_uri, uri=True, timeout=5.0)) as conn:
+            with closing(sqlite3.connect(tmp_uri, uri=True, timeout=_connect_timeout())) as conn:
                 self._verify_same_regular_file(dir_fd, tmp_name, temp_id)
                 conn.execute("PRAGMA journal_mode = DELETE")
                 with conn:
@@ -912,6 +1016,7 @@ class SqliteWorkingGraphStore:
                         (str(SCHEMA_VERSION),),
                     )
             with _dir_lock(dir_fd, exclusive=True):
+                _reap_orphan_temps(dir_fd)
                 self._verify_same_regular_file(dir_fd, tmp_name, temp_id)
                 try:
                     _publish_new_store(dir_fd, tmp_name, filename)
@@ -960,7 +1065,7 @@ class SqliteWorkingGraphStore:
                     uri = f"{self.path.absolute().as_uri()}?mode=ro&nolock=1"
                     try:
                         conn = stack.enter_context(
-                            closing(sqlite3.connect(uri, uri=True, timeout=5.0))
+                            closing(sqlite3.connect(uri, uri=True, timeout=_connect_timeout()))
                         )
                         use_snapshot = self._verify_same_regular_file(
                             dir_fd,
@@ -1002,8 +1107,25 @@ class SqliteWorkingGraphStore:
         app: str,
         session_ref: object,
         include_removed: object = False,
+        deadline: float | None = None,
     ) -> dict[str, Any]:
         """Read nodes for ``(app, session_ref)`` in creation order. Never creates files."""
+
+        token = _begin_deadline(deadline)
+        try:
+            return self._read_body(
+                app=app, session_ref=session_ref, include_removed=include_removed
+            )
+        finally:
+            _io_deadline.reset(token)
+
+    def _read_body(
+        self,
+        *,
+        app: str,
+        session_ref: object,
+        include_removed: object = False,
+    ) -> dict[str, Any]:
 
         norm_app = validate_app_identity(app)
         ref = validate_session_ref(session_ref)
@@ -1100,7 +1222,18 @@ class SqliteWorkingGraphStore:
             "removed_nodes": removed_count,
         }
 
-    def read_for_context(self, *, app: str, session_ref: str) -> list[dict[str, Any]]:
+    def read_for_context(
+        self, *, app: str, session_ref: str, deadline: float | None = None
+    ) -> list[dict[str, Any]]:
+        """Read visible nodes for context/closing without creating any files."""
+
+        token = _begin_deadline(deadline)
+        try:
+            return self._read_for_context_body(app=app, session_ref=session_ref)
+        finally:
+            _io_deadline.reset(token)
+
+    def _read_for_context_body(self, *, app: str, session_ref: str) -> list[dict[str, Any]]:
         """Read visible nodes for context/closing without creating any files.
 
         Always validates store integrity (symlink, file identity, SQLite header,
@@ -1189,8 +1322,23 @@ class SqliteWorkingGraphStore:
         app: str,
         session_ref: object,
         ops: object,
+        deadline: float | None = None,
     ) -> dict[str, Any]:
         """Execute ``ops`` sequentially in one transaction with retention pruning."""
+
+        token = _begin_deadline(deadline)
+        try:
+            return self._update_body(app=app, session_ref=session_ref, ops=ops)
+        finally:
+            _io_deadline.reset(token)
+
+    def _update_body(
+        self,
+        *,
+        app: str,
+        session_ref: object,
+        ops: object,
+    ) -> dict[str, Any]:
 
         norm_app = validate_app_identity(app)
         ref = validate_session_ref(session_ref)
@@ -1216,6 +1364,7 @@ class SqliteWorkingGraphStore:
                 # SQLite can spill dirty pages before COMMIT. Keep readers and
                 # other local writers out through any rollback and connection close.
                 with _dir_lock(dir_fd, exclusive=True):
+                    _reap_orphan_temps(dir_fd)
                     return self._execute_update_tx(
                         dir_fd=dir_fd,
                         file_id=file_id,
@@ -1242,7 +1391,7 @@ class SqliteWorkingGraphStore:
         self._verify_meta_kind_ro(dir_fd, self.path.name, file_id, allow_hot_journal=True)
         uri = f"{self.path.absolute().as_uri()}?mode=rw"
         try:
-            conn = sqlite3.connect(uri, uri=True, timeout=5.0, isolation_level=None)
+            conn = sqlite3.connect(uri, uri=True, timeout=_connect_timeout(), isolation_level=None)
         except sqlite3.Error as exc:
             raise WorkingStoreError("store_unavailable") from exc
 

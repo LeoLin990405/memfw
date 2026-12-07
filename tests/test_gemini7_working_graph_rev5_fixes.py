@@ -2253,16 +2253,18 @@ def test_n9_fleet_operator_init_returns_app_unpinned_on_working_context_only(
     if isinstance(writeback, dict):
         assert writeback.get("generator") != "working"
 
-    # D14: valid requests for a working slot return a pack for either caller.
+    # Reserved name: the working slot is app_unpinned, same as closing.
+    # A normal unpinned name still gets a pack whose working slot is degraded.
     for slots in (["working"], ["core", "working"]):
         args = {"v": 2, "slots": slots, "session_ref": "s1"}
-        for gateway in (gw, gw_normal):
-            is_err, text = _call(gateway, "memory_context", args)
-            assert not is_err, text
-            packet_slots = json.loads(text)["slots"]
-            assert [slot["name"] for slot in packet_slots] == slots
-            assert packet_slots[-1]["entries"] == []
-            assert packet_slots[-1]["degraded"] == "app_unpinned"
+        is_err_op, text_op = _call(gw, "memory_context", args)
+        assert is_err_op and text_op == "app_unpinned", text_op
+        is_err, text = _call(gw_normal, "memory_context", args)
+        assert not is_err, text
+        packet_slots = json.loads(text)["slots"]
+        assert [slot["name"] for slot in packet_slots] == slots
+        assert packet_slots[-1]["entries"] == []
+        assert packet_slots[-1]["degraded"] == "app_unpinned"
 
     # Working-graph calls with missing/null/invalid session_ref match normal-unpinned errors.
     for args, expected_code in (

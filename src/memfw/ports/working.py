@@ -19,6 +19,8 @@ WORKING_GRAPH_SCHEMA: Final = "memfw.working.graph/v1"
 WORKING_GRAPH_LABEL: Final = "[agent_written: not verified]"
 WORKING_SLOT_NAME: Final = "working"
 WORKING_SLOT_TIMEOUT_S: Final = 2.0
+#: Shared budget for one working-graph read or update: directory lock and SQLite.
+WORKING_IO_TIMEOUT_S: Final = 5.0
 
 WORKING_DEFAULT_MAX_AGE_DAYS: Final = 30
 WORKING_MIN_AGE_DAYS: Final = 1
@@ -72,6 +74,18 @@ class WorkingStoreError(OSError):
 
     def __init__(self, message: str = "store_unavailable") -> None:
         super().__init__(message)
+
+
+class WorkingTimeoutError(WorkingGraphError):
+    """The directory lock or the read passed the caller's remaining deadline.
+
+    Not a :class:`WorkingStoreError`: closing turns this into a ``free`` pack
+    and records ``working_timeout``. Tool entry points re-raise
+    ``store_unavailable`` so clients still see the port's error string.
+    """
+
+    def __init__(self) -> None:
+        super().__init__("store_unavailable")
 
 
 def validate_app_identity(app: object) -> str:
@@ -189,13 +203,27 @@ def order_nodes_for_writeback(nodes: Sequence[Mapping[str, Any]]) -> list[dict[s
 class WorkingGraphStore(Protocol):
     """Port for per-(app, session_ref) working graph persistence."""
 
-    def update(self, *, app: str, session_ref: object, ops: object) -> dict[str, Any]: ...
-
-    def read(
-        self, *, app: str, session_ref: object, include_removed: object = False
+    def update(
+        self,
+        *,
+        app: str,
+        session_ref: object,
+        ops: object,
+        deadline: float | None = None,
     ) -> dict[str, Any]: ...
 
-    def read_for_context(self, *, app: str, session_ref: str) -> list[dict[str, Any]]: ...
+    def read(
+        self,
+        *,
+        app: str,
+        session_ref: object,
+        include_removed: object = False,
+        deadline: float | None = None,
+    ) -> dict[str, Any]: ...
+
+    def read_for_context(
+        self, *, app: str, session_ref: str, deadline: float | None = None
+    ) -> list[dict[str, Any]]: ...
 
 
 __all__ = [
@@ -214,6 +242,7 @@ __all__ = [
     "WORKING_DEFAULT_MAX_ROWS",
     "WORKING_GRAPH_LABEL",
     "WORKING_GRAPH_PORT_VERSION",
+    "WORKING_IO_TIMEOUT_S",
     "WORKING_GRAPH_SCHEMA",
     "WORKING_MAX_AGE_DAYS",
     "WORKING_MIN_AGE_DAYS",
@@ -225,6 +254,7 @@ __all__ = [
     "WorkingGraphStore",
     "WorkingRequestError",
     "WorkingStoreError",
+    "WorkingTimeoutError",
     "order_nodes_for_context",
     "order_nodes_for_writeback",
     "validate_app_identity",

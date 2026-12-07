@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -117,33 +118,42 @@ def test_f8_only_working_slot_degrades_without_graph_io(
     finally:
         for _ in range(inflight.limit):
             inflight.release("working")
-    assert not is_error, combined
-    core, working, handoff = combined["slots"]
-    assert [core, handoff] == plain["slots"]
-    assert working == {
-        "name": "working",
-        "entries": [],
-        "used_tokens_est": 0,
-        "overflow": 0,
-        "truncated_ids": [],
-        "skipped": 0,
-        "degraded": "app_unpinned",
-    }
+    if client_name == "operator":
+        # Reserved name: the working slot fails the whole call, same code as closing.
+        assert (is_error, combined) == (True, "app_unpinned")
+    else:
+        assert not is_error, combined
+        core, working, handoff = combined["slots"]
+        assert [core, handoff] == plain["slots"]
+        assert working == {
+            "name": "working",
+            "entries": [],
+            "used_tokens_est": 0,
+            "overflow": 0,
+            "truncated_ids": [],
+            "skipped": 0,
+            "degraded": "app_unpinned",
+        }
     assert _call(gateway, "working_read", session_ref="s1") == (True, "app_unpinned")
     assert _call(gateway, "working_update", session_ref="s1", ops=[]) == (True, "app_unpinned")
+    fixed = datetime(2026, 12, 7, 3, 0, tzinfo=UTC)
+    monkeypatch.setattr(gateway.runtime, "usage_clock", lambda: fixed)
     closing_error, closing_body = _call(
         gateway, "memory_context", v=2, phase="closing", session_ref="s1"
     )
     if client_name == "operator":
         assert (closing_error, closing_body) == (True, "app_unpinned")
     else:
-        # No client name, or a normal self-reported name: closing still returns
-        # a pack, and that pack must not use the working-graph generator.
+        # Ordinary and anonymous closing stay a free pack, byte-for-byte the
+        # same request with the working graph switched off.
         assert not closing_error, closing_body
-        assert isinstance(closing_body, dict)
-        writeback = closing_body.get("writeback")
-        if isinstance(writeback, dict):
-            assert writeback.get("generator") != "working"
+        assert closing_body["writeback"]["generator"] == "free"
+        monkeypatch.setattr(gateway.runtime, "working_enabled", lambda: False)
+        off_error, off_body = _call(
+            gateway, "memory_context", v=2, phase="closing", session_ref="s1"
+        )
+        assert not off_error, off_body
+        assert closing_body == off_body
         rendered = json.dumps(closing_body)
         assert "private-anchor" not in rendered
         assert "Synthetic private anchor" not in rendered
