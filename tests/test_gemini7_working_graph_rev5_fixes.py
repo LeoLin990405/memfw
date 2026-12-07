@@ -2226,14 +2226,14 @@ def test_n9_fleet_operator_init_returns_app_unpinned_on_working_context_only(
         result = resp["result"]
         return bool(result.get("isError")), result["content"][0]["text"]
 
-    # Direct working tools and closing return app_unpinned as a request error.
+    # Direct working tools return app_unpinned. Reserved-name closing does too.
+    # A normal unpinned name still gets a closing pack that does not read a graph.
     working_calls = (
         ("working_read", {"session_ref": "s1"}),
         (
             "working_update",
             {"session_ref": "s1", "ops": [{"op": "add", "id": "g1", "type": "goal", "text": "x"}]},
         ),
-        ("memory_context", {"v": 2, "phase": "closing", "session_ref": "s1"}),
     )
     for tool_name, args in working_calls:
         is_err_op, text_op = _call(gw, tool_name, args)
@@ -2242,6 +2242,16 @@ def test_n9_fleet_operator_init_returns_app_unpinned_on_working_context_only(
         assert "app_unpinned" in text_op, f"operator {tool_name}({args}) got {text_op!r}"
         assert "app_unpinned" in text_norm, f"normal {tool_name}({args}) got {text_norm!r}"
         assert text_op == text_norm
+
+    closing_args = {"v": 2, "phase": "closing", "session_ref": "s1"}
+    is_err_op, text_op = _call(gw, "memory_context", closing_args)
+    assert is_err_op and "app_unpinned" in text_op, text_op
+    is_err_norm, text_norm = _call(gw_normal, "memory_context", closing_args)
+    assert not is_err_norm, text_norm
+    normal_closing = json.loads(text_norm)
+    writeback = normal_closing.get("writeback")
+    if isinstance(writeback, dict):
+        assert writeback.get("generator") != "working"
 
     # D14: valid requests for a working slot return a pack for either caller.
     for slots in (["working"], ["core", "working"]):

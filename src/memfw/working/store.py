@@ -704,17 +704,31 @@ class SqliteWorkingGraphStore:
             raise WorkingStoreError("store_unavailable")
 
     @staticmethod
-    def _verify_existing_file_stat(st: os.stat_result) -> None:
-        """Require regular file, single link, current-user ownership, and strict 0600 mode."""
+    def _verify_existing_file_stat(
+        st: os.stat_result, *, allow_owner_readonly: bool = False
+    ) -> None:
+        """Require a regular, single-link, owner-private database file.
+
+        Writes require mode 0600. Reads also accept 0400, so a read-only
+        entry can open the store without chmod or a sidecar create.
+        """
 
         if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
             raise WorkingStoreError("store_unavailable")
+        mode = stat.S_IMODE(st.st_mode)
+        allowed = (0o600, 0o400) if allow_owner_readonly else (0o600,)
         getuid = getattr(os, "getuid", None)
-        if getuid is not None and (st.st_uid != getuid() or stat.S_IMODE(st.st_mode) != 0o600):
+        if getuid is not None and (st.st_uid != getuid() or mode not in allowed):
             raise WorkingStoreError("store_unavailable")
 
     def _verify_same_regular_file(
-        self, dir_fd: int, filename: str, expected_id: tuple[int, int], *, allow_wal: bool = False
+        self,
+        dir_fd: int,
+        filename: str,
+        expected_id: tuple[int, int],
+        *,
+        allow_wal: bool = False,
+        allow_owner_readonly: bool = False,
     ) -> bool:
         """Re-walk parent dir and verify ``filename`` + sidecars have not been swapped."""
 
@@ -735,7 +749,7 @@ class SqliteWorkingGraphStore:
             st = os.stat(filename, dir_fd=dir_fd, follow_symlinks=False)
         except OSError as exc:
             raise WorkingStoreError("store_unavailable") from exc
-        self._verify_existing_file_stat(st)
+        self._verify_existing_file_stat(st, allow_owner_readonly=allow_owner_readonly)
         if (st.st_dev, st.st_ino) != expected_id:
             raise WorkingStoreError("store_unavailable")
         return self._check_sidecars(dir_fd, filename, allow_wal=allow_wal)
@@ -783,7 +797,12 @@ class SqliteWorkingGraphStore:
             raise WorkingStoreError("store_unavailable")
 
     def _stat_and_verify_existing_db(
-        self, dir_fd: int, filename: str, *, allow_wal: bool = False
+        self,
+        dir_fd: int,
+        filename: str,
+        *,
+        allow_wal: bool = False,
+        allow_owner_readonly: bool = False,
     ) -> tuple[int, int] | None:
         """Inspect existing ``filename`` via ``fstatat`` and sidecar checks (O(1) memory).
 
@@ -800,7 +819,7 @@ class SqliteWorkingGraphStore:
         except OSError as exc:
             raise WorkingStoreError("store_unavailable") from exc
 
-        self._verify_existing_file_stat(st)
+        self._verify_existing_file_stat(st, allow_owner_readonly=allow_owner_readonly)
         if st.st_size < _SQLITE_HEADER_SIZE:
             raise WorkingStoreError("store_unavailable")
         file_id = (st.st_dev, st.st_ino)
@@ -927,7 +946,13 @@ class SqliteWorkingGraphStore:
         if self.before_connect_hook is not None:
             self.before_connect_hook()
         with _dir_lock(dir_fd, exclusive=False), ExitStack() as stack:
-            use_snapshot = self._verify_same_regular_file(dir_fd, filename, file_id, allow_wal=True)
+            use_snapshot = self._verify_same_regular_file(
+                dir_fd,
+                filename,
+                file_id,
+                allow_wal=True,
+                allow_owner_readonly=True,
+            )
             try:
                 if not use_snapshot:
                     # The default rollback-mode VFS streams queries. nolock
@@ -938,21 +963,32 @@ class SqliteWorkingGraphStore:
                             closing(sqlite3.connect(uri, uri=True, timeout=5.0))
                         )
                         use_snapshot = self._verify_same_regular_file(
-                            dir_fd, filename, file_id, allow_wal=True
+                            dir_fd,
+                            filename,
+                            file_id,
+                            allow_wal=True,
+                            allow_owner_readonly=True,
                         )
                         if not use_snapshot:
                             self._verify_meta_rows(conn)
                     except sqlite3.OperationalError as exc:
-                        if getattr(exc, "sqlite_errorcode", None) != sqlite3.SQLITE_CANTOPEN:
+                        code = getattr(exc, "sqlite_errorcode", None)
+                        if code not in (sqlite3.SQLITE_CANTOPEN, sqlite3.SQLITE_READONLY):
                             raise
-                        # Cleanly checkpointed WAL also has no sidecars.
+                        # Checkpointed WAL, or a directory that forbids sidecars.
                         use_snapshot = True
                 if use_snapshot:
                     conn, _info = open_sqlite_snapshot(
                         Path(filename), dir_fd=dir_fd, expected_id=file_id
                     )
                     stack.enter_context(closing(conn))
-                    self._verify_same_regular_file(dir_fd, filename, file_id, allow_wal=True)
+                    self._verify_same_regular_file(
+                        dir_fd,
+                        filename,
+                        file_id,
+                        allow_wal=True,
+                        allow_owner_readonly=True,
+                    )
                     self._verify_meta_rows(conn)
                 yield conn
             except (sqlite3.Error, OSError) as exc:
@@ -985,7 +1021,10 @@ class SqliteWorkingGraphStore:
             try:
                 with _dir_lock(dir_fd, exclusive=False):
                     file_id = self._stat_and_verify_existing_db(
-                        dir_fd, self.path.name, allow_wal=True
+                        dir_fd,
+                        self.path.name,
+                        allow_wal=True,
+                        allow_owner_readonly=True,
                     )
                 if file_id is None:
                     return {
@@ -1076,7 +1115,10 @@ class SqliteWorkingGraphStore:
             try:
                 with _dir_lock(dir_fd, exclusive=False):
                     file_id = self._stat_and_verify_existing_db(
-                        dir_fd, self.path.name, allow_wal=True
+                        dir_fd,
+                        self.path.name,
+                        allow_wal=True,
+                        allow_owner_readonly=True,
                     )
                 if file_id is None:
                     return []

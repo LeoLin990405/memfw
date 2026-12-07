@@ -173,7 +173,9 @@ def _snapshot_bytes(
         if expected_id is not None:
             if main_info is None or (main_info.st_dev, main_info.st_ino) != expected_id:
                 raise sqlite3.OperationalError("snapshot source identity changed")
-            if stat.S_IMODE(main_info.st_mode) != 0o600:
+            # 0600 is the published store. 0400 is still owner-private and is
+            # what a read-only entry must open without creating sidecars.
+            if stat.S_IMODE(main_info.st_mode) not in (0o600, 0o400):
                 raise sqlite3.OperationalError("snapshot database is not private")
             for info in (main_info, wal_info, journal_info):
                 if info is not None and (

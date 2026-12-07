@@ -2418,6 +2418,7 @@ class Runtime:
         app: str,
         now: datetime,
         policy_name: str = "compat_fts",
+        working_app_unpinned: bool = False,
     ) -> dict[str, Any]:
         """Build the advisory ``phase="closing"`` writeback response (never writes vault)."""
 
@@ -2530,7 +2531,13 @@ class Runtime:
                 used_ids = ()
                 cited_basis = "unavailable"
 
-        working_on = bool(self.options().context_extended and self.working_enabled())
+        # An unpinned fleet caller must not use its self-reported name to read
+        # a working graph. Closing still returns the non-working writeback.
+        working_on = bool(
+            self.options().context_extended
+            and self.working_enabled()
+            and not working_app_unpinned
+        )
         working_reader = (
             (
                 lambda: self.working_store(repository).read_for_context(
@@ -2700,14 +2707,6 @@ class Runtime:
             known_slots=known,
             optional_slot_specs=self.optional_slot_specs,
         )
-        if (
-            working_app_unpinned
-            and checked.phase == "closing"
-            and checked.session_ref is not None
-            and extended
-            and self.working_enabled()
-        ):
-            raise WorkingRequestError("app_unpinned")
         open_repo = repository_factory if repository_factory is not None else self.open_repository
         repository = open_repo()
         if checked.version == 1:
@@ -2721,6 +2720,7 @@ class Runtime:
                 app=app,
                 now=metering_now,
                 policy_name=checked.policy_name,
+                working_app_unpinned=working_app_unpinned,
             )
         pack = self.context_pack(
             repository,

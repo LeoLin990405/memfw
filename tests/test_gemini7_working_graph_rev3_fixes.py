@@ -1107,7 +1107,8 @@ def test_i8_ruling2_fleet_unpinned_app_fails_closed_everywhere(
     )
     assert is_err is True and text == "app_unpinned"
 
-    # The working slot degrades within the pack. Closing is still a request error.
+    # The working slot degrades within the pack. Closing stays a normal pack
+    # and does not read the pinned app's graph.
     is_err, working_ctx = _mcp_call(
         gw_unpinned,
         "memory_context",
@@ -1118,12 +1119,16 @@ def test_i8_ruling2_fleet_unpinned_app_fails_closed_everywhere(
     assert slot["entries"] == []
     assert slot["degraded"] == "app_unpinned"
 
-    is_err, text = _mcp_call(
+    is_err, closing = _mcp_call(
         gw_unpinned,
         "memory_context",
         {"v": 2, "phase": "closing", "session_ref": "sess-1"},
     )
-    assert is_err is True and text == "app_unpinned"
+    assert is_err is False, closing
+    assert "appx private" not in str(closing)
+    writeback = closing.get("writeback") if isinstance(closing, dict) else None
+    if isinstance(writeback, dict):
+        assert writeback.get("generator") != "working"
 
     # Non-working memory_context still works normally.
     is_err, core_ctx = _mcp_call(
