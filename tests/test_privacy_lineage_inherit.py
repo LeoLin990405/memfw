@@ -148,8 +148,10 @@ def test_experience_inherits_the_strictest_evidence_memory(tmp_path: Path) -> No
         memory_id="priv1",
         privacy="local-private",
     )
-    assert _lineage_privacy(repository.root, ["mem:pub1", "priv1"]) == "local-private"
-    assert _lineage_privacy(repository.root, ["pub1"]) == "public"
+    assert _lineage_privacy(repository.root, ["mem:pub1", "priv1"]) == "public"
+    assert _lineage_privacy(repository.root, ["pub1"]) == "local-private"
+    assert _lineage_privacy(repository.root, ["mem:pub1"]) == "public"
+    assert _lineage_privacy(repository.root, ["mem:pub1", "mem:priv1"]) == "local-private"
     assert _lineage_privacy(repository.root, ["missing-id"]) == "local-private"
     draft = build_draft(
         ExperienceDraftInput.model_validate(

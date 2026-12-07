@@ -56,6 +56,10 @@ projections out of the vault; see the 0.4.0
   local-private`, or an off-host export) treat an empty, whitespace-only, or
   non-string privacy value as `local-private` under the privacy switch. A
   missing key does the same unless the vault legacy default says otherwise.
+  The default QMD projection export also withholds an empty, whitespace,
+  missing, non-string, or unknown privacy body even when that legacy default
+  is public. In that filtering mode, and for `--skip-privacy` or off-host,
+  `export-failures.jsonl` stores counts by reason and not per-item ids.
   A resolve filter whose clearance names `public`, `shared`, or
   `local-private` uses that missing-key level, so it does not keep a body
   the export withheld. A clearance of only `none` stays on the catalogue
@@ -73,10 +77,19 @@ projections out of the vault; see the 0.4.0
 - Run `memfw privacy audit` before upgrading. It is read-only and prints counts
   only. Historically untagged memories disappear from remote views (CLI search,
   recall, MCP, and Fleet) because a missing privacy field is now
-  `local-private`. Explicit `public` memories stay visible. To keep the old
-  remote behavior, set both `privacy.missing_default_unified: false` and
-  `write.tombstone_check: false` under `vault.yaml`. Only a real boolean
-  `false` turns a switch off.
+  `local-private`. Explicit `public` memories stay visible. The two switches
+  are independent. Only a real boolean `false` turns a switch off.
+  - `privacy.missing_default_unified: false` restores the previous remote
+    *read* behavior and nothing else. Leave `write.tombstone_check` on unless
+    you mean to stop recording deletes.
+  - `write.tombstone_check: false` stops tombstone checks. A delete performed
+    while it is off is never recorded, and turning the switch back on does
+    not block that text. Do not turn it off to recover the old remote reads.
+  - A candidate file may still contain a deleted body. `candidate-apply`
+    judges the body again; the stored flag is not the only check.
+- With `privacy.missing_default_unified` on, an OKF v0.2 package writes a
+  malformed privacy value (empty, whitespace-only, or non-string) as the
+  literal `local-private`. The switch off keeps the baseline bytes.
 - Derived lessons, skills, experience drafts, and handoff JSON gain a privacy
   field. Open questions keep their existing stricter-of-the-two rule. A deleted
   memory's normalized text cannot be added again until

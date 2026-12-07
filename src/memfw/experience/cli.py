@@ -36,7 +36,11 @@ def _emit(payload: dict[str, object]) -> None:
 
 
 def _memory_token(item: str) -> str | None:
-    token = item[4:] if item.startswith("mem:") else item
+    """A traceable source is ``mem:<id>`` only. A bare id is ordinary text."""
+
+    if not item.startswith("mem:"):
+        return None
+    token = item[4:]
     if MEMORY_ID_RE.fullmatch(token):
         return token
     return None

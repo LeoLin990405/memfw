@@ -33,7 +33,12 @@ import yaml
 
 from memfw.conversations.store import DATA_NOTICE, check_id, safe_text
 from memfw.core.errors import IntegrityError, MemfwError
-from memfw.core.models import MemoryDocument, fold_temporal_aliases
+from memfw.core.models import (
+    MEMORY_EVENT_KINDS,
+    EventKind,
+    MemoryDocument,
+    fold_temporal_aliases,
+)
 from memfw.core.repository import Repository
 from memfw.index import MemoryIndex, readonly
 from memfw.notes.index import (
@@ -145,6 +150,7 @@ DEFAULT_COMPAT_APP_ALIASES: dict[str, str] = {
 
 _APP_RE = re.compile(r"^[a-z0-9][a-z0-9_.-]{0,63}$")
 _MEM_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$")
+_HISTORY_HASH_RE = re.compile(r"^[0-9a-f]{64}$")
 _DRIVE_RE = re.compile(r"^[A-Za-z]:")
 _CTRL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]")
 _CTRL_KEEP_NEWLINE_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
@@ -890,6 +896,39 @@ def _open_regular_under_root(path: Path, resolved_root: Path, *, max_bytes: int)
 # ---------------------------------------------------------------------------
 
 
+class _UnreadableHistory:
+    """Newest history object exists and its frontmatter cannot be read."""
+
+
+_UNREADABLE_HISTORY = _UnreadableHistory()
+_MEMORY_UNIFIED_TOOLS = frozenset(
+    {"memory_search", "memory_explore", "memory_get", "recall"}
+)
+_NOTES_BASELINE_TOOLS = frozenset({"notes_search", "notes_explore"})
+
+
+def _bind_request_unified(method: Callable[..., Any]) -> Callable[..., Any]:
+    def wrapped(self: Any, *args: Any, **kwargs: Any) -> Any:
+        token = bind_unified(_request_unified(self))
+        try:
+            return method(self, *args, **kwargs)
+        finally:
+            reset_unified(token)
+
+    return wrapped
+
+
+def _bind_notes_baseline(method: Callable[..., Any]) -> Callable[..., Any]:
+    def wrapped(self: Any, *args: Any, **kwargs: Any) -> Any:
+        token = bind_unified(False)
+        try:
+            return method(self, *args, **kwargs)
+        finally:
+            reset_unified(token)
+
+    return wrapped
+
+
 def _request_unified(engine: FleetCompatEngine) -> bool:
     """Vault privacy switch for one Fleet request. Unreadable config stays on.
 
@@ -958,8 +997,88 @@ def _fm_privacy_level(metadata: Mapping[str, Any], legacy_privacy: str) -> str:
     )
 
 
-def _history_frontmatter(root: Path, memory_id: str) -> dict[str, Any] | None:
-    """Newest readable history frontmatter for ``memory_id``, or ``None``."""
+def _history_content_hash(path: Path) -> str | None:
+    name = path.name
+    if name.endswith(".meta.json"):
+        stem = name[: -len(".meta.json")]
+    elif name.endswith(".md"):
+        stem = name[:-3]
+    else:
+        return None
+    return stem if _HISTORY_HASH_RE.fullmatch(stem) else None
+
+
+def _history_base_hash(path: Path) -> str | None:
+    if not path.name.endswith(".meta.json"):
+        return None
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, ValueError):
+        return None
+    if not isinstance(payload, dict):
+        return None
+    base = payload.get("base_hash")
+    if isinstance(base, str) and _HISTORY_HASH_RE.fullmatch(base):
+        return base
+    return None
+
+
+def _event_version_hashes(root: Path, memory_id: str) -> list[str] | None:
+    """Oldest-to-newest ``after_hash`` values, or ``None`` when the log cannot be read."""
+
+    try:
+        events = Repository(root).events()
+    except (MemfwError, OSError, ValueError, TypeError, IntegrityError):
+        return None
+    hashes: list[str] = []
+    for event in events:
+        if event.memory_id != memory_id or event.kind not in MEMORY_EVENT_KINDS:
+            continue
+        after = event.after_hash
+        if event.kind in {EventKind.DELETE, EventKind.EXTERNAL_DELETE}:
+            hashes.clear()
+            continue
+        if isinstance(after, str) and _HISTORY_HASH_RE.fullmatch(after):
+            hashes.append(after)
+    return hashes
+
+
+def _base_hash_tip(paths_by_hash: dict[str, list[Path]]) -> str | None:
+    parents: set[str] = set()
+    for digest, paths in paths_by_hash.items():
+        for path in paths:
+            base = _history_base_hash(path)
+            if base is not None and base in paths_by_hash and base != digest:
+                parents.add(base)
+    tips = [digest for digest in paths_by_hash if digest not in parents]
+    if len(tips) == 1:
+        return tips[0]
+    return None
+
+
+def _mapping_from_frontmatter_document(raw: str) -> dict[str, Any]:
+    """Parse one frontmatter document. A fenced string is not one YAML document."""
+
+    text = raw.replace("\r\n", "\n")
+    if not text.endswith("\n"):
+        text += "\n"
+    stripped = text.lstrip("\n")
+    if stripped.startswith("---") or any(line.strip() == "---" for line in text.split("\n")):
+        metadata, _body = _parse_live_memory_markdown(stripped)
+        return metadata
+    loaded = yaml.load(text, Loader=UniqueSafeLoader)
+    if not isinstance(loaded, dict):
+        raise ValueError("frontmatter must be a mapping")
+    return dict(loaded)
+
+
+def _history_frontmatter(root: Path, memory_id: str) -> dict[str, Any] | None | _UnreadableHistory:
+    """Frontmatter of the newest history version.
+
+    ``None`` means there is no history object. ``_UNREADABLE_HISTORY`` means the
+    newest object exists and did not parse; callers must not use an older copy
+    or the index. Order is the event ``after_hash`` chain, else ``base_hash``.
+    """
 
     if not _MEM_ID_RE.fullmatch(memory_id):
         return None
@@ -967,19 +1086,38 @@ def _history_frontmatter(root: Path, memory_id: str) -> dict[str, Any] | None:
     try:
         if directory.is_symlink() or not directory.is_dir():
             return None
-        newest: tuple[int, str, dict[str, Any]] | None = None
+        paths_by_hash: dict[str, list[Path]] = {}
         for path in directory.iterdir():
             if path.is_symlink() or not path.is_file():
                 continue
-            parsed = _frontmatter_file(path)
-            if parsed is None:
+            digest = _history_content_hash(path)
+            if digest is None:
                 continue
-            stamp = path.stat().st_mtime_ns
-            if newest is None or (stamp, path.name) > (newest[0], newest[1]):
-                newest = (stamp, path.name, parsed)
+            paths_by_hash.setdefault(digest, []).append(path)
     except OSError:
         return None
-    return None if newest is None else newest[2]
+    if not paths_by_hash:
+        return None
+    chosen: str | None = None
+    chain = _event_version_hashes(root, memory_id)
+    if chain:
+        for digest in reversed(chain):
+            if digest in paths_by_hash:
+                chosen = digest
+                break
+    if chosen is None:
+        chosen = _base_hash_tip(paths_by_hash)
+    if chosen is None:
+        return _UNREADABLE_HISTORY
+    ordered = sorted(
+        paths_by_hash[chosen],
+        key=lambda item: (item.name.endswith(".meta.json"), item.name),
+    )
+    for path in ordered:
+        parsed = _frontmatter_file(path)
+        if parsed is not None:
+            return parsed
+    return _UNREADABLE_HISTORY
 
 
 def _frontmatter_file(path: Path) -> dict[str, Any] | None:
@@ -993,13 +1131,22 @@ def _frontmatter_file(path: Path) -> dict[str, Any] | None:
         if not path.name.endswith(".meta.json"):
             return None
         payload = json.loads(text)
-        raw = payload.get("frontmatter") if isinstance(payload, dict) else None
-        if not isinstance(raw, str) or not raw.strip():
+        if not isinstance(payload, dict):
             return None
-        loaded = yaml.load(raw, Loader=UniqueSafeLoader)
+        version = payload.get("schema_version")
+        stored = payload.get("metadata")
+        raw = payload.get("frontmatter")
+        if version == 2 or (
+            version != 3 and isinstance(stored, dict) and not isinstance(raw, str)
+        ):
+            return dict(stored) if isinstance(stored, dict) else None
+        if isinstance(raw, str) and raw.strip():
+            return _mapping_from_frontmatter_document(raw)
+        if isinstance(stored, dict):
+            return dict(stored)
+        return None
     except (OSError, UnicodeError, ValueError, yaml.YAMLError, json.JSONDecodeError):
         return None
-    return loaded if isinstance(loaded, dict) else None
 
 
 def _indexed_frontmatter(root: Path, memory_id: str) -> dict[str, Any] | None:
@@ -1050,13 +1197,18 @@ def _stamp_recovered_privacy(row: dict[str, Any], level: str) -> None:
 def _disappeared_privacy_level(root: Path, memory_id: str, legacy_privacy: str) -> str:
     """Privacy of a memory whose live file is gone.
 
-    History wins over the index. No readable copy fails closed to ``local-private``.
+    The newest history version wins. An existing version that does not parse is
+    ``local-private`` and does not fall through to an older copy or the index.
+    No history object at all may still use the index. Nothing readable is
+    ``local-private``.
     """
 
     metadata = _history_frontmatter(root, memory_id)
+    if metadata is _UNREADABLE_HISTORY:
+        return "local-private"
     if metadata is None:
         metadata = _indexed_frontmatter(root, memory_id)
-    if metadata is None:
+    if not isinstance(metadata, dict):
         return "local-private"
     token = bind_unified(True)
     try:
@@ -2519,24 +2671,20 @@ class FleetCompatEngine:
         def _wrap(
             name: str, fn: Callable[[dict[str, Any]], Any]
         ) -> Callable[[dict[str, Any]], Any]:
-            if name == "recall":
-
-                def _recall_guarded(args: dict[str, Any]) -> Any:
-                    token = bind_unified(_request_unified(self))
-                    try:
-                        return fn(args)
-                    finally:
-                        reset_unified(token)
-
-                return _recall_guarded
-
             def _guarded(args: dict[str, Any]) -> Any:
-                validate_compat_tool_app_args(args)
-                token = bind_unified(_request_unified(self))
+                if name != "recall":
+                    validate_compat_tool_app_args(args)
+                if name in _NOTES_BASELINE_TOOLS:
+                    token = bind_unified(False)
+                elif name in _MEMORY_UNIFIED_TOOLS:
+                    token = bind_unified(_request_unified(self))
+                else:
+                    token = None
                 try:
                     return fn(args)
                 finally:
-                    reset_unified(token)
+                    if token is not None:
+                        reset_unified(token)
 
             return _guarded
 
@@ -2574,6 +2722,7 @@ class FleetCompatEngine:
             raise ValueError("vault root does not exist")
         return repository, vault_yaml
 
+    @_bind_request_unified
     def _compat_memory_search(
         self,
         args: dict[str, Any],
@@ -3058,6 +3207,7 @@ class FleetCompatEngine:
 
     # --- (2) memory_explore -------------------------------------------------
 
+    @_bind_request_unified
     def _compat_memory_explore(self, args: dict[str, Any]) -> dict[str, Any]:
         raw_query = args.get("query")
         if not isinstance(raw_query, str) or "\x00" in raw_query or not raw_query.strip():
@@ -3171,6 +3321,7 @@ class FleetCompatEngine:
 
     # --- (3) memory_get -----------------------------------------------------
 
+    @_bind_request_unified
     def _compat_memory_get(self, args: dict[str, Any]) -> dict[str, Any]:
         raw_id = args.get("memory_id")
         raw_path = args.get("path")
@@ -4171,6 +4322,7 @@ class FleetCompatEngine:
         )
         return "\n".join(full_lines[closing_idx + 1 :])
 
+    @_bind_notes_baseline
     def _compat_notes_search(
         self,
         args: dict[str, Any],
@@ -4594,6 +4746,7 @@ class FleetCompatEngine:
             raise FileNotFoundError("not found")
         return fm, body
 
+    @_bind_notes_baseline
     def _compat_notes_explore(self, args: dict[str, Any]) -> dict[str, Any]:
         raw_query = args.get("query")
         if not isinstance(raw_query, str) or "\x00" in raw_query or not raw_query.strip():
@@ -4611,8 +4764,8 @@ class FleetCompatEngine:
             snapshot=snapshot,
             local_backend=local_backend,
         )
-        if search_payload.get("ok") is False:
-            return search_payload
+        if not isinstance(search_payload, dict) or search_payload.get("ok") is False:
+            return search_payload if isinstance(search_payload, dict) else {"ok": False}
         if snapshot.generation is None:
             raise ValueError("vault root does not exist")
 
@@ -4773,6 +4926,7 @@ class FleetCompatEngine:
 
     # --- (9) recall ---------------------------------------------------------
 
+    @_bind_request_unified
     def _compat_recall(
         self,
         args: dict[str, Any],
@@ -5174,7 +5328,13 @@ class FleetCompatEngine:
                             expected_id=hit.memory_id,
                         )
                     except FileNotFoundError:
-                        rejected[hit.memory_id] = "other"
+                        level = _disappeared_privacy_level(
+                            resolved_root, hit.memory_id, legacy_privacy
+                        )
+                        if not admits(clearance, level):
+                            rejected[hit.memory_id] = "privacy"
+                        else:
+                            rejected[hit.memory_id] = "other"
                         continue
                     if time.monotonic() >= memory_deadline:
                         raise TimeoutError

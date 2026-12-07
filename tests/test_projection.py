@@ -357,12 +357,11 @@ def test_export_failures_list_every_unjoined_and_id_mismatch_doc(
     shared_export: dict[str, Any],
 ) -> None:
     lines = Path(shared_export["failures_path"]).read_text(encoding="utf-8").splitlines()
-    failures = {item["id"]: item for item in map(json.loads, lines)}
-    assert set(failures) == {ID[name] for name in FAILED}
-    assert failures[ID["id_mismatch"]]["reason"] == "id_mismatch"
-    assert failures[ID["id_mismatch"]]["fleet_path"] == DOCS["id_mismatch"]["rel"]
-    for name in ("native_no_tag", "orphan", "two_tags"):
-        assert failures[ID[name]]["reason"] == "unjoined"
+    failures = [json.loads(line) for line in lines]
+    by_reason = {item["reason"]: item["count"] for item in failures}
+    assert by_reason["id_mismatch"] == 1
+    assert by_reason["unjoined"] == 3
+    assert all("id" not in item and "fleet_path" not in item for item in failures)
     tree = Path(shared_export["tree"]) / "files" / "memories"
     for name in FAILED:
         assert not (tree / f"{ID[name]}.md").exists()
@@ -573,6 +572,8 @@ def test_export_manifest_schema(shared_export: dict[str, Any], shared_vault: Any
         "exclude_lifecycle": ["retired"],
         "tenant_map": "identity",
         "skip_privacy": [],
+        "privacy_unified": True,
+        "legacy_privacy_default": "local-private",
     }
     assert manifest["counts"] == shared_export["counts"]
     assert manifest["previous_manifest_sha256"] is None
@@ -1698,10 +1699,11 @@ def test_invalid_vault_file_is_reported_not_projected(
     assert result["counts"]["skipped"]["invalid"] == 1
     assert result["counts"]["vault_documents"] == len(DOCS) + 1
     assert result["counts"]["projected"] == len(PROJECTED)
-    lines = Path(result["failures_path"]).read_text("utf-8").splitlines()
-    assert {"id": "broken-0001", "reason": "invalid"}.items() <= json.loads(
-        next(line for line in lines if "broken-0001" in line)
-    ).items()
+    text = Path(result["failures_path"]).read_text("utf-8")
+    assert "broken-0001" not in text
+    parsed = [json.loads(line) for line in text.splitlines() if line.strip()]
+    invalid = next(item for item in parsed if item.get("reason") == "invalid")
+    assert invalid == {"count": 1, "reason": "invalid"}
     payload = resolve(root, ["broken-0001", ID["active"]], lifecycle_source=meta)
     assert payload["invalid"] == ["broken-0001"]
     assert filter_resolved(payload, SETTINGS)["output_meta"]["filtered_unresolved"] == 1
@@ -1781,11 +1783,11 @@ def test_export_skip_privacy_opt_in(vault: tuple[Path, Path], tmp_path: Path) ->
         now=NOW,
     )
     assert "privacy" not in default["counts"]["skipped"]
-    # Untagged memories are local-private when the privacy switch is on, so
-    # skip_privacy local-private drops every joined document in this fixture,
-    # not only the three that were already private or unknown.
-    assert skipped["counts"]["skipped"]["privacy"] == default["counts"]["projected"]
-    assert skipped["counts"]["projected"] == 0
+    # Explicit public memories stay. skip_privacy drops the private and unknown
+    # joined documents only.
+    dropped = default["counts"]["projected"] - skipped["counts"]["projected"]
+    assert dropped == skipped["counts"]["skipped"]["privacy"] == 3
+    assert skipped["counts"]["projected"] > 0
     files_dir = Path(skipped["tree"]) / "files" / "memories"
     files = {path.stem for path in files_dir.iterdir()} if files_dir.is_dir() else set()
     assert ID["private"] not in files and ID["privacy_unknown"] not in files
@@ -1810,8 +1812,9 @@ def test_export_skip_privacy_opt_in(vault: tuple[Path, Path], tmp_path: Path) ->
         ]
     )
     assert cli.exit_code == 0, cli.stderr
-    assert json.loads(cli.stdout)["counts"]["skipped"]["privacy"] == default["counts"]["projected"]
-    assert json.loads(cli.stdout)["counts"]["projected"] == 0
+    cli_counts = json.loads(cli.stdout)["counts"]
+    assert cli_counts["skipped"]["privacy"] == 3
+    assert cli_counts["projected"] == default["counts"]["projected"] - 3
     bad = _cli(
         [
             "projection",

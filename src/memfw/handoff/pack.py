@@ -222,6 +222,7 @@ def build_pack(
     saved_as: str | None = None,
     loader: Callable[..., Any] | None = None,
     git_runner: Callable[..., Any] | None = None,
+    text_rewrite: Callable[[str], str] | None = None,
 ) -> dict[str, Any]:
     """The pack for ``agent``/``session_id``; :class:`HandoffError` when there is none.
 
@@ -236,6 +237,19 @@ def build_pack(
     session = load_session(db, name, session_id)
     if session is None:
         raise HandoffError(EXIT_NOT_INDEXED)
+    if text_rewrite is not None:
+        if task_text:
+            task_text = text_rewrite(task_text)
+        session.first_user = text_rewrite(session.first_user)
+        for turn in session.tail:
+            if turn.text:
+                turn.text = text_rewrite(turn.text)
+            for call in turn.tool_calls:
+                call["name"] = text_rewrite(call.get("name", ""))
+                call["summary"] = text_rewrite(call.get("summary", ""))
+        for call in session.calls:
+            call["name"] = text_rewrite(call.get("name", ""))
+            call["summary"] = text_rewrite(call.get("summary", ""))
     goal, goal_source = _goal(session, task_text)
     work_tree = cwd if cwd is not None else (session.cwd or None)
     snapshot = None

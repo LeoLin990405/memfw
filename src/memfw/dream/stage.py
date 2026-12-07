@@ -224,12 +224,14 @@ def stage(
             raise DreamExistsError(f"dream {dream_id} is already staged")
         if effective_hook is not None and effective_hook.mode != "off":
             for oid, (item_pid, payload_text) in concept_payloads.items():
+                marked = any(item.tombstoned is True for item in grouped.get(oid, ()))
                 outcome = effective_hook.check_write(
                     vault,
                     entry_path="dream",
                     content=payload_text,
                     title=f"dream:{oid}",
                     proposal_id=item_pid,
+                    extra={"tombstoned": True} if marked else None,
                     stage_on_quarantine=(effective_hook.mode == "enforce"),
                 )
                 enforce_outcome_allowed(outcome)

@@ -1056,6 +1056,118 @@ def _require_related(repository: Repository, staged: Candidate, details: dict[st
             _candidate_error(details, "related_not_found", str(exc))
 
 
+def _candidate_rejection_details(staged: Candidate, *, redact: bool) -> dict[str, Any]:
+    from .capture.lifecycle import candidate_dict
+
+    details = candidate_dict(staged)
+    if redact:
+        details.pop("body", None)
+        details.pop("title", None)
+    return details
+
+
+def _echo_rejection(details: dict[str, Any], **fields: Any) -> NoReturn:
+    typer.echo(json.dumps({**details, **fields}, ensure_ascii=False))
+    raise typer.Exit(code=1)
+
+
+def _refuse_tombstone_unreadable(exc: Exception) -> NoReturn:
+    typer.echo(json.dumps({"error": "tombstone_unreadable", "status": "tombstone_unreadable"}))
+    raise typer.Exit(code=1) from exc
+
+
+def _refuse_tombstoned() -> NoReturn:
+    typer.echo(json.dumps({"error": "tombstoned", "status": "tombstoned"}))
+    raise typer.Exit(code=1)
+
+
+def _candidate_tombstone_state(repository: Repository, staged: Candidate) -> tuple[bool, bool]:
+    """Return ``(content_blocked, body_matches)``. Switch off does not read the store."""
+
+    if not repository.tombstone_check_enabled():
+        return False, False
+    from .core.content_tombstone import is_tombstoned, load_hashes
+
+    if staged.body:
+        body_matches = is_tombstoned(repository.root, staged.body)
+    else:
+        load_hashes(repository.root)
+        body_matches = False
+    return staged.tombstoned or body_matches, body_matches
+
+
+def _checked_tombstone(
+    repository: Repository, staged: Candidate, *, override_tombstone: bool
+) -> tuple[bool, bool]:
+    from .core.content_tombstone import TombstoneUnreadable
+
+    try:
+        content_blocked, body_matches = _candidate_tombstone_state(repository, staged)
+    except TombstoneUnreadable as exc:
+        _refuse_tombstone_unreadable(exc)
+    if body_matches and not override_tombstone:
+        _refuse_tombstoned()
+    return content_blocked, body_matches
+
+
+def _related_blocked(repository: Repository, staged: Candidate) -> bool:
+    for related_id in staged.related:
+        try:
+            repository.get(related_id)
+        except MemfwError:
+            return True
+    return False
+
+
+def _backfill_tombstone_override(
+    repository: Repository,
+    staged: Candidate,
+    memory_id: str | None,
+    *,
+    override_tombstone: bool,
+    body_matches: bool,
+) -> None:
+    if not override_tombstone or not memory_id:
+        return
+    if not staged.tombstoned and not body_matches:
+        return
+    from .core.models import EventKind
+
+    for event in repository.events():
+        if event.kind == EventKind.TOMBSTONE_OVERRIDE and event.memory_id == memory_id:
+            return
+    from .core.content_tombstone import content_hash
+
+    repository.record_tombstone_override(memory_id, content_hash(staged.body))
+
+
+def _finish_already_applied(
+    repository: Repository,
+    staged: Candidate,
+    details: dict[str, Any],
+    memory_id: str | None,
+    *,
+    override_tombstone: bool,
+    body_matches: bool,
+) -> NoReturn:
+    _backfill_tombstone_override(
+        repository,
+        staged,
+        memory_id,
+        override_tombstone=override_tombstone,
+        body_matches=body_matches,
+    )
+    if body_matches:
+        _refuse_tombstoned()
+    _echo_rejection(
+        details,
+        error="already_applied",
+        status="already_applied",
+        memory_id=memory_id,
+        applied_memory_id=memory_id,
+    )
+
+
 @app.command("candidate-apply")
 def candidate_apply(
     candidate: Annotated[Path, typer.Argument(help="staged candidate Markdown")],
@@ -1080,43 +1192,65 @@ def candidate_apply(
 
     repository = _repo(root, allow_pending=not dry_run)
 
-    if dry_run:
-        verified = _verify_candidate_or_exit(repository.root, candidate)
-        staged = _parse_verified_candidate(verified)
-        details = candidate_dict(staged)
+    def rejection_details(staged: Candidate) -> dict[str, Any]:
+        return _candidate_rejection_details(
+            staged, redact=repository.tombstone_check_enabled()
+        )
+
+    def refuse_hash(staged: Candidate, details: dict[str, Any], *, body_matches: bool) -> None:
         if staged.content_hash is None or staged.content_hash == "":
+            if body_matches:
+                _refuse_tombstoned()
+            _echo_rejection(
+                details,
+                error="missing_content_hash",
+                status="missing_content_hash",
+            )
+        if body_matches and (staged.proposal_id is None or not staged.proposal_id.strip()):
+            _refuse_tombstoned()
+        _require_proposal_id(staged, details)
+        try:
+            validate_candidate_hash(staged)
+        except IntegrityError as exc:
+            if body_matches:
+                _refuse_tombstoned()
             typer.echo(
                 json.dumps(
                     {
                         **details,
-                        "error": "missing_content_hash",
-                        "status": "missing_content_hash",
+                        "error": "hash_mismatch",
+                        "status": "hash_mismatch",
+                        "message": str(exc),
                     },
                     ensure_ascii=False,
                 )
             )
-            raise typer.Exit(code=1)
-        _require_proposal_id(staged, details)
-        if staged.content_hash:
-            try:
-                validate_candidate_hash(staged)
-            except IntegrityError as exc:
-                typer.echo(
-                    json.dumps(
-                        {
-                            **details,
-                            "error": "hash_mismatch",
-                            "status": "hash_mismatch",
-                            "message": str(exc),
-                        },
-                        ensure_ascii=False,
-                    )
-                )
-                raise typer.Exit(code=1) from exc
+            raise typer.Exit(code=1) from exc
+
+    def refuse_related(staged: Candidate, details: dict[str, Any], *, body_matches: bool) -> None:
+        if body_matches:
+            if _related_blocked(repository, staged):
+                _refuse_tombstoned()
+            return
         _require_related(repository, staged, details)
+
+    if dry_run:
+        verified = _verify_candidate_or_exit(repository.root, candidate)
+        staged = _parse_verified_candidate(verified)
+        _, body_matches = _checked_tombstone(
+            repository, staged, override_tombstone=override_tombstone
+        )
+        details = rejection_details(staged)
+        refuse_hash(staged, details, body_matches=body_matches)
+        refuse_related(staged, details, body_matches=body_matches)
         typer.echo(
             json.dumps(
-                {**details, "dry_run": True, "writes": False, "authority": False},
+                {
+                    **candidate_dict(staged),
+                    "dry_run": True,
+                    "writes": False,
+                    "authority": False,
+                },
                 ensure_ascii=False,
                 indent=2,
             )
@@ -1129,40 +1263,36 @@ def candidate_apply(
         verified = _verify_candidate_or_exit(repository.root, candidate)
         expected_stat = (int(verified["st_dev"]), int(verified["st_ino"]))
         staged = _parse_verified_candidate(verified)
-        details = candidate_dict(staged)
+        content_blocked, body_matches = _checked_tombstone(
+            repository, staged, override_tombstone=override_tombstone
+        )
+        details = rejection_details(staged)
         if staged.content_hash is None or staged.content_hash == "":
-            typer.echo(
-                json.dumps(
-                    {
-                        **details,
-                        "error": "missing_content_hash",
-                        "status": "missing_content_hash",
-                    },
-                    ensure_ascii=False,
-                )
+            if body_matches:
+                _refuse_tombstoned()
+            _echo_rejection(
+                details,
+                error="missing_content_hash",
+                status="missing_content_hash",
             )
-            raise typer.Exit(code=1)
+        if body_matches and (staged.proposal_id is None or not staged.proposal_id.strip()):
+            _refuse_tombstoned()
         _require_proposal_id(staged, details)
         if staged.status == "applied" or staged.applied_memory_id is not None:
-            memory_id = staged.applied_memory_id
-            typer.echo(
-                json.dumps(
-                    {
-                        **details,
-                        "error": "already_applied",
-                        "status": "already_applied",
-                        "memory_id": memory_id,
-                        "applied_memory_id": memory_id,
-                    },
-                    ensure_ascii=False,
-                )
+            _finish_already_applied(
+                repository,
+                staged,
+                details,
+                staged.applied_memory_id,
+                override_tombstone=override_tombstone,
+                body_matches=body_matches,
             )
-            raise typer.Exit(code=1)
-
         if staged.content_hash:
             try:
                 validate_candidate_hash(staged)
             except IntegrityError as exc:
+                if body_matches:
+                    _refuse_tombstoned()
                 typer.echo(
                     json.dumps(
                         {
@@ -1175,7 +1305,6 @@ def candidate_apply(
                     )
                 )
                 raise typer.Exit(code=1) from exc
-
         recovered_id = find_applied_memory_id(repository, staged)
         if recovered_id is not None:
             try:
@@ -1195,40 +1324,17 @@ def candidate_apply(
                     )
                 )
                 raise typer.Exit(code=1) from exc
-            typer.echo(
-                json.dumps(
-                    {
-                        **details,
-                        "error": "already_applied",
-                        "status": "already_applied",
-                        "memory_id": recovered_id,
-                        "applied_memory_id": recovered_id,
-                    },
-                    ensure_ascii=False,
-                )
+            _finish_already_applied(
+                repository,
+                staged,
+                details,
+                recovered_id,
+                override_tombstone=override_tombstone,
+                body_matches=body_matches,
             )
-            raise typer.Exit(code=1)
-
-        _require_related(repository, staged, details)
-        from .core.content_tombstone import TombstoneUnreadable, content_hash, is_tombstoned
-
-        try:
-            # Switch off matches the baseline: a stale ``tombstoned: true`` flag
-            # is ignored and the sidecar is not read.
-            if repository.tombstone_check_enabled():
-                content_blocked = staged.tombstoned or is_tombstoned(
-                    repository.root, staged.body
-                )
-            else:
-                content_blocked = False
-        except TombstoneUnreadable as exc:
-            typer.echo(
-                json.dumps({"error": "tombstone_unreadable", "status": "tombstone_unreadable"})
-            )
-            raise typer.Exit(code=1) from exc
+        refuse_related(staged, details, body_matches=body_matches)
         if content_blocked and not override_tombstone:
-            typer.echo(json.dumps({"error": "tombstoned", "status": "tombstoned"}))
-            raise typer.Exit(code=1)
+            _refuse_tombstoned()
 
         document = repository.add(
             staged.title,
@@ -1259,6 +1365,8 @@ def candidate_apply(
             )
             raise typer.Exit(code=1) from exc
         if content_blocked and override_tombstone:
+            from .core.content_tombstone import content_hash
+
             repository.record_tombstone_override(document.id, content_hash(staged.body))
         typer.echo(
             json.dumps(

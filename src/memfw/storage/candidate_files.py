@@ -159,7 +159,9 @@ def parse_candidate_bytes(path: Path | str, raw_bytes: bytes) -> Candidate:
         recorded_at=_optional_text(_field(frontmatter, metadata, "recorded_at")),
         expired=expired,
         privacy=_candidate_privacy(frontmatter, metadata),
-        tombstoned=_is_true(_field(frontmatter, metadata, "tombstoned")),
+        tombstoned=(
+            _is_true(frontmatter.get("tombstoned")) or _is_true(metadata.get("tombstoned"))
+        ),
     )
 
 

@@ -1078,10 +1078,17 @@ class MemoryOperationsMixin:
             delete_details.update({"proposal_id": proposal_id, "approved_by": approved_by})
         content_digest: str | None = None
         if self.tombstone_check_enabled():
-            from ..core.content_tombstone import content_hash
+            from ..core.content_tombstone import (
+                content_hash,
+                ensure_catalog_writer_ready,
+                ensure_sidecar_append_safe,
+            )
 
-            content_digest = content_hash(current.body)
+            source = with_archived_body(self, current) if current.is_stub else current
+            content_digest = content_hash(source.body)
             delete_details["content_hash"] = content_digest
+            ensure_sidecar_append_safe(self.root)
+            ensure_catalog_writer_ready()
         event = self._append_event(
             EventKind.DELETE,
             memory_id,

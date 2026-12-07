@@ -15,6 +15,7 @@ from pydantic import ValidationError
 from .epistemic import OPEN_QUESTION_TYPE, OpenQuestion
 from .errors import IntegrityError
 from .models import MemoryDocument
+from .privacy_snapshot import bind_privacy_snapshot
 
 #: Fields whose default carries no information, so a rewrite omits them.
 #: They were added on 2026-11-06; a file written after that date carries them
@@ -101,7 +102,7 @@ def parse_memory_markdown(markdown: str, *, expected_id: str | None = None) -> M
         document._observed_default_fields = observed
         document._ignored_keys = pre_ignored
         document._stray_open_question = stray
-        return document
+        return bind_privacy_snapshot(document, metadata, markdown)
     except ValidationError as exc:
         # Forward compatibility: a newer memfw may write frontmatter keys this
         # version does not know. Ignore exactly those keys (the document stays
@@ -125,7 +126,7 @@ def parse_memory_markdown(markdown: str, *, expected_id: str | None = None) -> M
             document._observed_default_fields = observed
             if "sensitivity" in metadata:
                 document._sensitivity_key = (metadata["sensitivity"],)
-            return document
+            return bind_privacy_snapshot(document, metadata, markdown)
         except Exception as retry:
             raise IntegrityError(f"Invalid memory document: {retry}") from retry
     except Exception as exc:

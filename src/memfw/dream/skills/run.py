@@ -189,6 +189,14 @@ def _safe(text: str) -> bool:
     return not has_secret(text) and not any(marker in text for marker in _HOME_PATH)
 
 
+def _stamp_privacy(text: str, privacy: str) -> str:
+    """Write the fixed privacy line after masking, so a term cannot rename it."""
+
+    if not text.startswith("---\n"):
+        return f"---\nprivacy: {privacy}\n---\n\n{text}"
+    return text.replace("---\n", f"---\nprivacy: {privacy}\n", 1)
+
+
 def build(
     procedure: Procedure,
     options: SkillOptions,
@@ -236,9 +244,10 @@ def build(
     # Episodes carry no privacy field. With the switch on there is no traceable
     # source level, so the draft fails closed to local-private.
     privacy = "local-private" if inherit_privacy else None
-    skill_md = private.mask(
-        render_skill(candidate_id, draft, procedure, confidence, privacy=privacy)
-    )
+    rendered = render_skill(candidate_id, draft, procedure, confidence, privacy=None)
+    skill_md = private.mask(rendered) if private else rendered
+    if privacy is not None:
+        skill_md = _stamp_privacy(skill_md, privacy)
     evidence = {
         "candidate_id": candidate_id,
         "procedure_key": procedure.procedure_key,
@@ -268,10 +277,10 @@ def build(
         "drafter_notes": list(draft.notes),
         "created_at": created_at,
     }
+    evidence = private.mask_all(evidence) if private else evidence
+    record = private.mask_all(record) if private else record
     if privacy is not None:
         record["privacy"] = privacy
-    evidence = private.mask_all(evidence)
-    record = private.mask_all(record)
     blob = skill_md + json.dumps(evidence) + json.dumps(record)
     if not _safe(blob):
         return None

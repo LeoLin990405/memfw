@@ -91,6 +91,7 @@ def stage_candidate(
             if exp_obj is not None and hasattr(exp_obj, "model_dump")
             else None
         )
+        inherited = draft.payload.get("privacy")
         outcome = effective_hook.check_write(
             base,
             entry_path="propose",
@@ -102,6 +103,7 @@ def stage_candidate(
             tags=[str(item) for item in draft.values.get("tags") or ()],
             evidence=[str(item) for item in draft.values.get("evidence") or ()],
             experience=exp_payload,
+            privacy=inherited if isinstance(inherited, str) else None,
             stage_on_quarantine=(effective_hook.mode == "enforce"),
         )
         enforce_outcome_allowed(outcome)

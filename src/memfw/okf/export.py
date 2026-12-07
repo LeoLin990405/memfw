@@ -22,10 +22,11 @@ import yaml
 from memfw.core.catalog_admit import admit_document_for_clearance, catalog_normalize_privacy
 from memfw.core.epistemic import OPEN_QUESTION_TYPE
 from memfw.core.models import MemoryDocument
+from memfw.core.privacy_snapshot import privacy_inputs
 from memfw.core.repository import Repository
 from memfw.ports.privacy import (
     LEGACY_PRIVACY_FALLBACK,
-    missing_like,
+    malformed_privacy,
     parse_clearance,
     sensitivity_key_levels,
     unified_read_level,
@@ -149,15 +150,18 @@ def _concept(
     if document.limitations:
         memfw["limitations"] = list(document.limitations)
     # Only when the memory sets it, so bundles of older memories are unchanged.
+    raw, present = privacy_inputs(document)
+    source = raw if present is not None else document.privacy
     if document.privacy is not None:
         memfw["privacy"] = document.privacy
-    # A present empty or whitespace field is ``local-private`` when the switch
-    # is on, even if the legacy default is public. An absent key stays omitted
-    # (null never reaches this branch). ``none`` and ``null`` stay catalogue
-    # spellings so the fold below can still tighten them.
-    if unified and document.privacy is not None and missing_like(document.privacy):
+    # A present empty, whitespace, or non-string field is ``local-private`` when
+    # the switch is on, judged from the raw snapshot rather than ``str(value)``.
+    # An absent key stays omitted (null never reaches this branch). ``none`` and
+    # ``null`` stay catalogue spellings so the fold below can still tighten them.
+    # The switch off leaves the stringified field, the baseline bytes.
+    if unified and malformed_privacy(source, present=present):
         memfw["privacy"] = unified_read_level(
-            document.privacy, (), legacy=legacy, unified=True
+            source, (), present=present, legacy=legacy, unified=True
         )
     # A hand-added top-level ``sensitivity`` key is not part of the bundle.
     # ``local-private`` or ``unknown`` travels as ``local-private``. ``shared``

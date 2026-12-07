@@ -54,7 +54,9 @@ from memfw.ports.privacy import (
     bind_unified,
     config_flag,
     current_unified,
+    field_level,
     legacy_default_from_config,
+    malformed_privacy,
     reset_unified,
     unified_read_level,
 )
@@ -64,6 +66,8 @@ from memfw.searchable import is_change_event as _searchable_is_change_event
 from .core.errors import IntegrityError, MemfwError
 from .core.markdown_parse import parse_memory_markdown
 from .core.models import MemoryDocument
+from .core.privacy_snapshot import privacy_inputs
+from .core.vault_yaml import read_vault_yaml
 
 MANIFEST_SCHEMA_VERSION = 1
 POLICY_SCHEMA_VERSION = 1
@@ -1427,33 +1431,62 @@ _PROJ_LEVEL = {
 
 
 def _vault_privacy_switch(root: Path) -> tuple[bool, str]:
-    """``(missing_default_unified, legacy_privacy_default)``. Unreadable stays on."""
+    """``(privacy_unified, legacy_privacy_default)`` from one vault.yaml read.
 
-    enabled = True
-    legacy = LEGACY_PRIVACY_FALLBACK
+    Duplicate keys, a symlink, an over-size file, or any read failure stays on
+    with legacy ``local-private``.
+    """
+
     try:
-        parsed = yaml.safe_load((root / "vault.yaml").read_text(encoding="utf-8"))
-    except (OSError, UnicodeError, yaml.YAMLError):
-        parsed = None
-    if isinstance(parsed, dict):
-        enabled = config_flag(parsed, "privacy", "missing_default_unified", default=True)
-        legacy = legacy_default_from_config(parsed)
-    return enabled, legacy
+        snapshot = read_vault_yaml(root)
+    except (OSError, RuntimeError, ValueError):
+        return True, LEGACY_PRIVACY_FALLBACK
+    if snapshot.error_code or not isinstance(snapshot.config, dict):
+        return True, LEGACY_PRIVACY_FALLBACK
+    return (
+        config_flag(snapshot.config, "privacy", "missing_default_unified", default=True),
+        legacy_default_from_config(snapshot.config),
+    )
+
+
+def _same_privacy_config(previous_config: Any, unified_on: bool, legacy: str) -> bool:
+    """Switch on requires both keys. Switch off matches a baseline manifest.
+
+    A previous manifest with no privacy keys is the baseline (switch off).
+    ``privacy_unified: true`` does not match a switch-off export, so an
+    on-to-off incremental run cannot reuse the on generation.
+    """
+
+    if not isinstance(previous_config, Mapping):
+        return not unified_on
+    previous_unified = previous_config.get("privacy_unified", False)
+    if unified_on:
+        if "privacy_unified" not in previous_config:
+            return False
+        if "legacy_privacy_default" not in previous_config:
+            return False
+        return previous_unified is True and previous_config.get("legacy_privacy_default") == legacy
+    if previous_unified is True:
+        return False
+    if "legacy_privacy_default" in previous_config:
+        return previous_config.get("legacy_privacy_default") == legacy
+    return True
 
 
 class _ExportPrivacy:
-    """Bind the vault privacy switch for one ``export_projection`` call."""
+    """Bind one already-read vault privacy switch for ``export_projection``."""
 
-    def __init__(self, root: Path) -> None:
+    def __init__(self, root: Path, enabled: bool, legacy: str) -> None:
         self.root = root
+        self.enabled = enabled
+        self.legacy = legacy
         self._tokens: tuple[Any, Any, Any] | None = None
 
     def __enter__(self) -> None:
-        enabled, legacy = _vault_privacy_switch(self.root)
         self._tokens = (
             _EXPORT_ROOT.set(self.root),
-            _EXPORT_LEGACY.set(legacy),
-            bind_unified(enabled),
+            _EXPORT_LEGACY.set(self.legacy),
+            bind_unified(self.enabled),
         )
 
     def __exit__(self, *exc: object) -> None:
@@ -1465,44 +1498,22 @@ class _ExportPrivacy:
         _EXPORT_ROOT.reset(root_token)
 
 
-def _raw_privacy(root: Path, memory_id: str) -> tuple[Any, bool] | None:
-    """``(value, present)`` from the live file, before the model stringifies it."""
+def _snapshot_privacy(document: MemoryDocument) -> tuple[Any, bool | None]:
+    """Raw privacy from the parse that built ``document``. Never re-opens the file."""
 
-    if not memory_id or "/" in memory_id or "\\" in memory_id or ".." in memory_id:
-        return None
-    path = root / "memories" / f"{memory_id}.md"
-    try:
-        text = path.read_text(encoding="utf-8")
-    except (OSError, UnicodeError, ValueError):
-        return None
-    normalized = text.replace("\r\n", "\n")
-    if not normalized.startswith("---\n"):
-        return None
-    lines = normalized.split("\n")
-    end: int | None = None
-    for index in range(1, min(len(lines), 220)):
-        if lines[index].strip() == "---":
-            end = index
-            break
-    if end is None:
-        return None
-    try:
-        parsed = yaml.safe_load("\n".join(lines[1:end]))
-    except yaml.YAMLError:
-        return None
-    if not isinstance(parsed, dict):
-        return None
-    return parsed.get("privacy"), "privacy" in parsed
+    return privacy_inputs(document)
 
 
-def _frontmatter_privacy(root: Path, document: MemoryDocument) -> tuple[Any, bool]:
-    """Live ``(value, present)``; the model stringifies non-strings."""
-
-    raw = _raw_privacy(root, document.id)
-    if raw is None:
-        privacy = document.privacy
-        return privacy, privacy is not None
-    return raw
+def _export_default_withholds(privacy: Any, present: bool) -> bool:
+    if not present:
+        return True
+    if privacy is None:
+        return False
+    if malformed_privacy(privacy, present=True) or not isinstance(privacy, str):
+        return True
+    if privacy.strip().lower() in {"none", "null"}:
+        return False
+    return field_level(privacy) == "unknown"
 
 
 def _catalogue_unified_level(
@@ -1533,21 +1544,18 @@ def _unified_should_skip(
     *,
     off_host: bool,
 ) -> bool:
-    """True when the unified level must not leave this machine.
-
-    Default export (no ``skip_privacy``, not off-host) is unchanged. The check
-    runs only for ``--skip-privacy`` and off-host export, and only for a
-    document the legacy filter would still have written.
-    """
+    """True when this export must not write the document body."""
 
     if not current_unified():
         return False
+    if _EXPORT_ROOT.get() is None:
+        return False
+    privacy, present = _snapshot_privacy(document)
+    if present is None:
+        return True
     if not off_host and not policy.skip_privacy:
-        return False
-    root = _EXPORT_ROOT.get()
-    if root is None:
-        return False
-    privacy, present = _frontmatter_privacy(root, document)
+        # Export-default is fail-closed even when legacy is public.
+        return _export_default_withholds(privacy, present)
     legacy = _EXPORT_LEGACY.get()
     base = _catalogue_unified_level(
         document, privacy=privacy, present=present, legacy=legacy, with_tags=False
@@ -1569,6 +1577,23 @@ def _unified_should_skip(
         and base == "local-private"
         and "local-private" in policy.skip_privacy
     )
+
+
+def _export_failure_bytes(failures: Sequence[Mapping[str, Any]], *, filtering: bool) -> bytes:
+    """Per-item lines, or counts by reason when this export is filtering."""
+
+    if not filtering:
+        return "".join(_canonical(dict(item)) + "\n" for item in failures).encode("utf-8")
+    counts: dict[str, int] = {}
+    for item in failures:
+        reason = item.get("reason")
+        if not isinstance(reason, str) or not reason:
+            reason = "invalid"
+        counts[reason] = counts.get(reason, 0) + 1
+    lines = [
+        _canonical({"count": counts[reason], "reason": reason}) for reason in sorted(counts)
+    ]
+    return "".join(line + "\n" for line in lines).encode("utf-8")
 
 
 def export_projection(
@@ -1626,18 +1651,7 @@ def export_projection(
         else None
     )
     unified_on, legacy = _vault_privacy_switch(root)
-    # Skip / off-host output depends on the switch. A previous generation that
-    # did not record the same switch and legacy default must not be re-certified.
-    record_privacy = unified_on and (off_host or bool(policy.skip_privacy))
-    if isinstance(previous_config, Mapping):
-        previous_unified = previous_config.get("privacy_unified")
-        previous_legacy = previous_config.get("legacy_privacy_default")
-    else:
-        previous_unified = None
-        previous_legacy = None
-    privacy_matches = (not record_privacy) or (
-        previous_unified is True and previous_legacy == legacy
-    )
+    privacy_matches = _same_privacy_config(previous_config, unified_on, legacy)
 
     if (
         previous_manifest is not None
@@ -1690,7 +1704,7 @@ def export_projection(
     rendered: dict[str, bytes] = {}
     documents: list[dict[str, Any]] = []
 
-    with _ExportPrivacy(root):
+    with _ExportPrivacy(root, unified_on, legacy):
         for entry in entries:
             if entry.document is None:
                 skipped["invalid"] += 1
@@ -1824,9 +1838,11 @@ def export_projection(
             "skip_privacy": list(policy.skip_privacy),
             **({"catalog_admit": True} if catalog_admit else {}),
             **({"off_host": True} if off_host else {}),
+            # Switch off omits these keys so the export matches the baseline
+            # golden. Switch on records them so a later fast path can see it.
             **(
                 {"privacy_unified": True, "legacy_privacy_default": legacy}
-                if record_privacy
+                if unified_on
                 else {}
             ),
             **(
@@ -1864,7 +1880,10 @@ def export_projection(
             _write_private(memories / f"{memory_id}.md", text)
         _write_private(
             staging / "export-failures.jsonl",
-            "".join(_canonical(item) + "\n" for item in failures).encode("utf-8"),
+            _export_failure_bytes(
+                failures,
+                filtering=bool(unified_on or policy.skip_privacy or off_host),
+            ),
         )
         _write_private(
             staging / "delta.json",
@@ -2015,9 +2034,12 @@ def resolve(
         if join.status != "ok":
             withheld = _withheld_record(document.id, join, hit)
             if unified_on:
-                # A joined absent or null row carries this internal key. A
-                # non-ok join keeps the same key and stores no level.
-                withheld["admission_unified_level"] = None
+                # Same key as a joined absent or null row, and no level.
+                field, present = _snapshot_privacy(document)
+                if present is None:
+                    field, present = None, False
+                if present is False or field is None:
+                    withheld["admission_unified_level"] = None
             documents.append(withheld)
             continue
         record = joined_record(document, join, policy)
@@ -2026,7 +2048,9 @@ def resolve(
             # verdict still calls that public. Stamp the outlet level so a
             # catalog clearance filter matches export. Empty and other
             # malformed values are left to the catalog verdict.
-            field, present = _frontmatter_privacy(root, document)
+            field, present = _snapshot_privacy(document)
+            if present is None:
+                field, present = None, False
             if present is False or field is None:
                 record["admission_unified_level"] = _catalogue_unified_level(
                     document,

@@ -35,6 +35,7 @@ from memfw.context import (
 )
 from memfw.core.errors import MemfwError, NotFoundError
 from memfw.core.models import EventKind, MemoryDocument, Tier
+from memfw.core.privacy_snapshot import privacy_inputs
 from memfw.core.repository import Repository
 from memfw.index.readonly import CjkShortAdmission, has_cjk
 from memfw.ports.context import ContextPack, ContextSlotProvider, SlotRequest
@@ -235,41 +236,6 @@ def _touch_returned(
         except (MemfwError, OSError, ValueError):
             failed = True
     return (ACCESS_ERROR,) if failed else ()
-
-
-def _live_privacy_field(root: Path, memory_id: str) -> tuple[Any, bool] | None:
-    """Raw ``privacy`` value from the live file, before ``MemoryDocument`` stringifies it.
-
-    ``None`` when the file cannot be read. A missing key is ``(None, False)``.
-    """
-
-    if not memory_id or "/" in memory_id or "\\" in memory_id or ".." in memory_id:
-        return None
-    path = root / "memories" / f"{memory_id}.md"
-    try:
-        text = path.read_text(encoding="utf-8")
-    except (OSError, UnicodeError, ValueError):
-        return None
-    normalized = text.replace("\r\n", "\n")
-    if not normalized.startswith("---\n"):
-        return None
-    lines = normalized.split("\n")
-    end: int | None = None
-    for index in range(1, min(len(lines), 220)):
-        if lines[index].strip() == "---":
-            end = index
-            break
-    if end is None:
-        return None
-    import yaml
-
-    try:
-        parsed = yaml.safe_load("\n".join(lines[1:end]))
-    except yaml.YAMLError:
-        return None
-    if not isinstance(parsed, dict):
-        return None
-    return parsed.get("privacy"), "privacy" in parsed
 
 
 class Runtime:
@@ -504,12 +470,7 @@ class Runtime:
             snapshot = self.vault_yaml_snapshot()
             config = None if snapshot.error_code else snapshot.config
         unified = config_flag(config, "privacy", "missing_default_unified", default=True)
-        raw: Any = document.privacy
-        present: bool | None = None
-        if unified:
-            live = _live_privacy_field(self.root, document.id)
-            if live is not None:
-                raw, present = live
+        raw, present = privacy_inputs(document)
         try:
             from memfw.core.catalog_admit import admit_document_privacy
         except ImportError:

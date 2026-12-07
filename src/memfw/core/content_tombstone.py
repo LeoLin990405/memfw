@@ -11,6 +11,7 @@ import json
 import os
 import re
 import sqlite3
+import stat
 import unicodedata
 from datetime import UTC, datetime
 from pathlib import Path
@@ -33,6 +34,9 @@ def normalize_tombstone_text(text: str) -> str:
 SIDECAR_DIR = ".memfw"
 SIDECAR_NAME = "content-tombstones.jsonl"
 _MAX_LINES = 400
+_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+_DIR_FLAGS = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | _NOFOLLOW
+_HEX_HASH = re.compile(r"^[0-9a-f]{64}$")
 
 
 class TombstoneUnreadable(MemfwError):
@@ -72,23 +76,116 @@ def sidecar_path(root: Path) -> Path:
     return root / SIDECAR_DIR / SIDECAR_NAME
 
 
+def _require_hex_hash(digest: object) -> str:
+    if isinstance(digest, str) and _HEX_HASH.fullmatch(digest):
+        return digest
+    raise TombstoneUnreadable()
+
+
+def _digest_from_delete_details(details: object) -> str | None:
+    """A missing ``content_hash`` is a legacy DELETE. A present bad hash is not."""
+
+    if not isinstance(details, dict) or "content_hash" not in details:
+        return None
+    return _require_hex_hash(details.get("content_hash"))
+
+
+def _sidecar_dir_fd(root_fd: int) -> int:
+    try:
+        return os.open(SIDECAR_DIR, _DIR_FLAGS, dir_fd=root_fd)
+    except FileNotFoundError:
+        os.mkdir(SIDECAR_DIR, 0o755, dir_fd=root_fd)
+        return os.open(SIDECAR_DIR, _DIR_FLAGS, dir_fd=root_fd)
+
+
+def _sidecar_append_fd(root: Path) -> int:
+    if not _NOFOLLOW:
+        raise TombstoneUnreadable()
+    root_fd = os.open(os.fspath(root), os.O_RDONLY | os.O_DIRECTORY)
+    dir_fd = -1
+    file_fd = -1
+    try:
+        dir_fd = _sidecar_dir_fd(root_fd)
+        flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT | _NOFOLLOW
+        file_fd = os.open(SIDECAR_NAME, flags, 0o644, dir_fd=dir_fd)
+        if not stat.S_ISREG(os.fstat(file_fd).st_mode):
+            raise TombstoneUnreadable()
+        owned = file_fd
+        file_fd = -1
+        return owned
+    finally:
+        if file_fd >= 0:
+            os.close(file_fd)
+        if dir_fd >= 0:
+            os.close(dir_fd)
+        os.close(root_fd)
+
+
+def ensure_sidecar_append_safe(root: Path) -> None:
+    """Reject a symlink or non-regular sidecar path. Creates nothing."""
+
+    if not _NOFOLLOW:
+        raise TombstoneUnreadable()
+    try:
+        root_fd = os.open(os.fspath(root), os.O_RDONLY | os.O_DIRECTORY)
+    except OSError as exc:
+        raise TombstoneUnreadable() from exc
+    dir_fd = -1
+    file_fd = -1
+    try:
+        try:
+            dir_fd = os.open(SIDECAR_DIR, _DIR_FLAGS, dir_fd=root_fd)
+        except FileNotFoundError:
+            return
+        if not stat.S_ISDIR(os.fstat(dir_fd).st_mode):
+            raise TombstoneUnreadable()
+        try:
+            file_fd = os.open(SIDECAR_NAME, os.O_RDONLY | _NOFOLLOW, dir_fd=dir_fd)
+        except FileNotFoundError:
+            return
+        if not stat.S_ISREG(os.fstat(file_fd).st_mode):
+            raise TombstoneUnreadable()
+    except TombstoneUnreadable:
+        raise
+    except OSError as exc:
+        raise TombstoneUnreadable() from exc
+    finally:
+        if file_fd >= 0:
+            os.close(file_fd)
+        if dir_fd >= 0:
+            os.close(dir_fd)
+        os.close(root_fd)
+
+
 def append_sidecar(root: Path, digest: str, memory_id: str, event_id: str) -> None:
     """Append one derived line. Caller holds the vault lock."""
 
-    directory = root / SIDECAR_DIR
+    line = json.dumps(
+        {"event_id": event_id, "hash": digest, "memory_id": memory_id},
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    payload = (line + "\n").encode("utf-8")
     try:
-        directory.mkdir(exist_ok=True)
-        line = json.dumps(
-            {"event_id": event_id, "hash": digest, "memory_id": memory_id},
-            sort_keys=True,
-            separators=(",", ":"),
-        )
-        with (directory / SIDECAR_NAME).open("a", encoding="utf-8") as handle:
-            handle.write(line + "\n")
-            handle.flush()
-            os.fsync(handle.fileno())
+        fd = _sidecar_append_fd(root)
+    except TombstoneUnreadable:
+        raise
     except OSError as exc:
         raise TombstoneUnreadable() from exc
+    try:
+        view = payload
+        while view:
+            written = os.write(fd, view)
+            if written <= 0:
+                raise TombstoneUnreadable()
+            view = view[written:]
+        os.fsync(fd)
+    except TombstoneUnreadable:
+        raise
+    except OSError as exc:
+        raise TombstoneUnreadable() from exc
+    finally:
+        os.close(fd)
 
 
 def _hashes_from_sidecar(root: Path) -> set[str]:
@@ -109,10 +206,7 @@ def _hashes_from_sidecar(root: Path) -> set[str]:
             raise TombstoneUnreadable() from exc
         if not isinstance(parsed, dict):
             raise TombstoneUnreadable()
-        digest = parsed.get("hash")
-        if not isinstance(digest, str) or not digest:
-            raise TombstoneUnreadable()
-        found.add(digest)
+        found.add(_require_hex_hash(parsed.get("hash")))
     return found
 
 
@@ -136,11 +230,8 @@ def _hashes_from_events(root: Path) -> set[str]:
             continue
         if parsed.get("kind") != "delete":
             continue
-        details = parsed.get("details")
-        if not isinstance(details, dict):
-            continue
-        digest = details.get("content_hash")
-        if isinstance(digest, str) and digest:
+        digest = _digest_from_delete_details(parsed.get("details"))
+        if digest is not None:
             found.add(digest)
     return found
 
@@ -207,11 +298,8 @@ def _delete_hashes_in_payload(raw: bytes) -> set[str]:
         event = parsed["event"] if isinstance(parsed.get("event"), dict) else parsed
         if not isinstance(event, dict) or event.get("kind") != "delete":
             continue
-        details = event.get("details")
-        if not isinstance(details, dict):
-            continue
-        digest = details.get("content_hash")
-        if isinstance(digest, str) and digest:
+        digest = _digest_from_delete_details(event.get("details"))
+        if digest is not None:
             found.add(digest)
     return found
 
@@ -311,6 +399,34 @@ def _hashes_from_archives(root: Path) -> set[str]:
     if schema == 1:
         return _hashes_from_schema1_segments(root, catalog.get("segments"))
     raise TombstoneUnreadable()
+
+
+def ensure_catalog_writer_ready() -> None:
+    """Fail when a configured catalog file cannot record a hash. Does not create one."""
+
+    raw = os.environ.get("MEMFW_CATALOG_DB")
+    if not raw:
+        return
+    path = Path(raw)
+    try:
+        if not path.is_file():
+            return
+    except OSError as exc:
+        raise TombstoneUnreadable() from exc
+    try:
+        descriptor = os.open(os.fspath(path), os.O_RDWR)
+    except OSError as exc:
+        raise TombstoneUnreadable() from exc
+    else:
+        os.close(descriptor)
+    if not os.access(path.parent, os.W_OK):
+        raise TombstoneUnreadable()
+    try:
+        from memfw_catalog.store import ensure_tombstone_hashes
+    except ImportError as exc:
+        raise TombstoneUnreadable() from exc
+    if not callable(ensure_tombstone_hashes):
+        raise TombstoneUnreadable()
 
 
 def record_catalog(digest: str, event_id: str) -> None:

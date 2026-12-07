@@ -84,6 +84,7 @@ from ..core.epistemic import OPEN_QUESTION_TYPE
 from ..core.errors import IntegrityError
 from ..core.markdown_parse import parse_memory_markdown
 from ..core.models import MemoryDocument
+from ..core.privacy_snapshot import privacy_inputs
 from ..core.vault_yaml import inspect_vault_yaml, read_vault_yaml
 from ..ontology.model import Concept, load_concepts
 from ..ontology.taxonomy import broader_of, narrower_index
@@ -92,6 +93,7 @@ from ..ports.privacy import (
     LEGACY_PRIVACY_FALLBACK,
     config_flag,
     legacy_default_from_config,
+    malformed_privacy,
 )
 from ..ports.reference._vault import MemoryFile, iter_memories
 from ..ports.types import Availability, Manifest, ProjectionPolicy
@@ -167,7 +169,7 @@ def parse_clearance(value: str | Iterable[str] | None) -> frozenset[str]:
 
 def _legacy_privacy_level(
     document: MemoryDocument,
-    memory: MemoryFile,
+    memory: MemoryFile | None,
     legacy: str = LEGACY_PRIVACY_FALLBACK,
     *,
     unified: bool = False,
@@ -181,8 +183,12 @@ def _legacy_privacy_level(
     reader as a strictest-only floor.
     """
 
+    extra = None if memory is None else memory.privacy_class()
+    raw, present = privacy_inputs(document)
+    if unified and extra == "unknown" and malformed_privacy(raw, present=present):
+        extra = "none"
     return document_privacy_class(
-        document, legacy=legacy, extra_level=memory.privacy_class(), unified=unified
+        document, legacy=legacy, extra_level=extra, unified=unified
     )
 
 
@@ -390,8 +396,8 @@ class ObsidianProjector:
             off_host=False,
         )
         for memory_id, memory in iter_memories(root):
-            document = _parse(memory_id, memory)
-            if memory is None or document is None:
+            document, memory, raw = _open_memory(root, memory_id, memory)
+            if document is None or raw is None:
                 skipped["unreadable"] += 1
                 continue
             if document.tenant != self.tenant:
@@ -404,7 +410,7 @@ class ObsidianProjector:
             obj = ObjectRecord(
                 ref=f"mem:{memory_id}",
                 kind="event" if change_event else "memory",
-                content_hash=hashlib.sha256(memory.raw).hexdigest(),
+                content_hash=hashlib.sha256(raw).hexdigest(),
                 tenant=document.tenant,
                 source=document.source,
                 privacy=level,
@@ -450,8 +456,8 @@ class ObsidianProjector:
         legacy = vault_legacy_privacy(root)
         unified = _privacy_switch(root)
         for memory_id, memory in iter_memories(root):
-            document = _parse(memory_id, memory)
-            if memory is None or document is None:
+            document, memory, raw = _open_memory(root, memory_id, memory)
+            if document is None or raw is None:
                 skipped["unreadable"] += 1
                 continue
             if document.tenant != self.tenant:
@@ -583,6 +589,26 @@ def protected_reason(path: Path, environ: Mapping[str, str] | None = None) -> st
         if resolved == root or root in resolved.parents:
             return f"inside a protected root ({root.name})"
     return None
+
+
+def _open_memory(
+    root: Path,
+    memory_id: str,
+    memory: MemoryFile | None,
+) -> tuple[MemoryDocument | None, MemoryFile | None, bytes | None]:
+    """Document plus bytes. A reference-parser miss is re-read once, not via a symlink."""
+
+    if memory is not None:
+        return _parse(memory_id, memory), memory, memory.raw
+    path = root / "memories" / f"{memory_id}.md"
+    try:
+        if path.is_symlink() or not path.is_file():
+            return None, None, None
+        raw = path.read_bytes()
+        document = parse_memory_markdown(raw.decode("utf-8"), expected_id=memory_id)
+    except (OSError, UnicodeError, IntegrityError, ValueError):
+        return None, None, None
+    return document, None, raw
 
 
 def _parse(memory_id: str, memory: MemoryFile | None) -> MemoryDocument | None:

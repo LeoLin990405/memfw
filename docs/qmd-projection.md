@@ -230,7 +230,7 @@ object with an `items` list of objects with string `path`) is an error.
   files/memories/<id>.md      (0600)
   manifest.json               (0600)
   delta.json                  (0600)  {schema_version, previous_manifest_sha256, added, changed, deleted}
-  export-failures.jsonl       (0600)  one line per invalid / unjoined / id_mismatch document
+  export-failures.jsonl       (0600)  one line per invalid / unjoined / id_mismatch document when the privacy switch is off. A filtering export (the default privacy switch, `--skip-privacy`, or off-host) writes one `{reason, count}` line and no id, path, or detail.
 ```
 
 memfw does not flip a `current` symlink, prune old generations or keep a delta
@@ -368,6 +368,11 @@ Decisions the implementation took where the spec left a choice open:
   cold → join → lifecycle. `join.unjoined` / `join.id_mismatch` and
   `export-failures.jsonl` cover every document, including ones skipped
   earlier (for example a change event without a lifecycle item).
+  With the privacy switch on, that failures file is counts by reason only.
+  The default export also withholds a body whose privacy is empty,
+  whitespace, missing, non-string, or an unknown string, even when the
+  vault legacy default is public. An explicit `public` or `shared` value
+  is still written.
 - `counts.privacy` and `privacy_source_mismatch` cover joined (`ok`)
   documents only, projected or not.
 - The `cold` counter name stands for every tier in `exclude_tiers`.

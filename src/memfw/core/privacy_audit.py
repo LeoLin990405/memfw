@@ -12,6 +12,9 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
+from memfw.core.errors import IntegrityError
+from memfw.core.markdown_parse import parse_memory_markdown
+from memfw.core.privacy_snapshot import privacy_inputs
 from memfw.ports.privacy import (
     REMOTE_CLEARANCE,
     admits,
@@ -34,27 +37,23 @@ REMOTE_ENTRANCES: tuple[str, ...] = (
 )
 
 
-def _frontmatter(path: Path) -> tuple[Any, bool, list[Any], Any]:
-    text = path.read_text(encoding="utf-8")
+def _mapping_record(text: str) -> tuple[Any, bool, list[Any], Any] | None:
+    """Privacy from a non-document mapping. No closer or a bad mapping is not absent."""
+
     normalized = text.replace("\r\n", "\n")
     if not normalized.startswith("---\n"):
-        return None, False, [], None
-    lines = normalized.split("\n")
-    end: int | None = None
-    for index in range(1, min(len(lines), 220)):
-        if lines[index].strip() == "---":
-            end = index
-            break
-    if end is None:
-        return None, False, [], None
+        return None
+    closing = normalized.find("\n---\n", 3)
+    if closing < 0:
+        return None
     import yaml
 
     try:
-        parsed = yaml.safe_load("\n".join(lines[1:end]))
+        parsed = yaml.safe_load(normalized[4 : closing + 1])
     except yaml.YAMLError:
-        return None, False, [], None
+        return None
     if not isinstance(parsed, dict):
-        return None, False, [], None
+        return None
     tags = parsed.get("tags")
     return (
         parsed.get("privacy"),
@@ -62,6 +61,25 @@ def _frontmatter(path: Path) -> tuple[Any, bool, list[Any], Any]:
         tags if isinstance(tags, list) else [],
         parsed.get("sensitivity"),
     )
+
+
+def _frontmatter(path: Path) -> tuple[Any, bool, list[Any], Any] | None:
+    """Raw privacy, presence, tags, and sensitivity. ``None`` is not a missing key."""
+
+    try:
+        text = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeError, ValueError):
+        return None
+    try:
+        document = parse_memory_markdown(text)
+    except IntegrityError as exc:
+        if not str(exc).startswith("Invalid memory document"):
+            return None
+        return _mapping_record(text)
+    raw, present = privacy_inputs(document)
+    if present is None:
+        return None
+    return raw, present, list(document.tags), document.top_level_sensitivity
 
 
 def _fail_open_level(
@@ -86,9 +104,12 @@ def impact_count(root: Path, legacy: str) -> int:
         if not path.is_file():
             continue
         try:
-            privacy, present, tags, sensitivity = _frontmatter(path)
+            parsed = _frontmatter(path)
         except (OSError, UnicodeError, ValueError):
             continue
+        if parsed is None:
+            continue
+        privacy, present, tags, sensitivity = parsed
         opened = _fail_open_level(privacy, tags, sensitivity, present=present)
         unified = unified_read_level(
             privacy,
