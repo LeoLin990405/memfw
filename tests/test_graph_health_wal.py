@@ -281,3 +281,76 @@ def test_snapshot_unavailable_after_more_than_five_replacements(
     monkeypatch.setattr(os, "open", replace_after_each_open)
     assert open_projection_sqlite_readonly(database) is None
     assert opened["count"] == 5
+
+
+class _FrozenStat:
+    """Stat view with one field replaced. Other snapshot keys stay put."""
+
+    def __init__(self, info: os.stat_result, inode: int) -> None:
+        self.st_mode = info.st_mode
+        self.st_ino = inode
+        self.st_dev = info.st_dev
+        self.st_size = info.st_size
+        self.st_mtime_ns = info.st_mtime_ns
+        self.st_ctime_ns = info.st_ctime_ns
+
+
+def test_snapshot_retries_when_only_inode_differs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Retry when size and timestamps match and only the inode changes.
+
+    A real rename also changes ctime, so the older retry test still passes
+    after ``st_ino`` is removed from ``_file_version``. This view freezes
+    ``st_dev``, ``st_size``, ``st_mtime_ns`` and ``st_ctime_ns``.
+    """
+    database = tmp_path / "projection.sqlite"
+    replacement = tmp_path / "replacement.sqlite"
+    for path, value in [(database, "old"), (replacement, "new")]:
+        with closing(sqlite3.connect(path)) as writer, writer:
+            writer.execute("CREATE TABLE row_values (value TEXT)")
+            writer.execute("INSERT INTO row_values VALUES (?)", (value,))
+    assert database.stat().st_size == replacement.stat().st_size
+    original = database.stat()
+    new_bytes = replacement.read_bytes()
+    inode_before = 11
+    inode_after = 22
+    main_lstats = {"count": 0}
+    database_fds: set[int] = set()
+    real_open = os.open
+    real_path_lstat = Path.lstat
+    real_fstat = os.fstat
+
+    def open_and_note(path: str, flags: int, *args: int) -> int:
+        descriptor = real_open(path, flags, *args)
+        if Path(path) == database:
+            database_fds.add(descriptor)
+        return descriptor
+
+    def lstat_same_metadata(self: Path):
+        # 3.11 Path.lstat() goes through os.stat; 3.14 calls os.lstat. Patch the method.
+        if self != database:
+            return real_path_lstat(self)
+        main_lstats["count"] += 1
+        if main_lstats["count"] == 1:
+            return _FrozenStat(original, inode_before)
+        if main_lstats["count"] == 2:
+            # The first read has already returned. Later attempts see new bytes.
+            database.write_bytes(new_bytes)
+        return _FrozenStat(original, inode_after)
+
+    def fstat_matches_attempt(descriptor: int):
+        info = real_fstat(descriptor)
+        if descriptor not in database_fds:
+            return info
+        inode = inode_before if main_lstats["count"] <= 1 else inode_after
+        return _FrozenStat(original, inode)
+
+    monkeypatch.setattr(os, "open", open_and_note)
+    monkeypatch.setattr(Path, "lstat", lstat_same_metadata)
+    monkeypatch.setattr(os, "fstat", fstat_matches_attempt)
+    snapshot = open_projection_sqlite_readonly(database)
+    assert main_lstats["count"] >= 3
+    assert snapshot is not None
+    with closing(snapshot):
+        assert snapshot.execute("SELECT value FROM row_values").fetchone()[0] == "new"

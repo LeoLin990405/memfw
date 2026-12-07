@@ -52,9 +52,9 @@
        - `compute_graph_metrics(nodes, edges, *, top=10)`：过滤端点不在可见节点集合内的边与自环 `src == dst`，对 `(src, dst)` 去重后汇总所有指标；`top_in_degree` 仅列入度 `>= 1`，按 `(-in_degree, id)` 排序取前 `top`。
        - `build_health_report(...) -> tuple[int, dict[str, Any]]`：两份投影均不可用时返回 `(4, {"status": "unavailable", "reason": "graph_projections_missing" | "graph_projections_unreadable"})`；至少一份可用时返回 `(0, payload)`，其中 `graphs.merged` 对可用投影的有向边取并集。
   2. `src/memfw/graph_health/projections.py`（D3，严格只读 I/O）：
-     - 只读打开 SQLite：拒绝符号链接与非普通文件；无 `-wal`/`-shm`/`-journal` 附属文件时复用 `open_sqlite_readonly`（`mode=ro&immutable=1`）并设置 `PRAGMA query_only=ON`；存在附属文件时直接以 `?mode=ro&immutable=1` + `PRAGMA query_only=ON` 只读打开，严禁退化为裸 `mode=ro`（见「偏离」1）。
+     - 只读打开 SQLite：拒绝符号链接与非普通文件。`core/sqlite_snapshot.open_sqlite_snapshot` 把主文件和已提交的 WAL 读进内存再反序列化，连接上设置 `PRAGMA query_only=ON`。不使用 `?mode=ro&immutable=1` 打开投影文件（见「偏离」1）。
      - `load_related_projection(...)`：检查文件存在性（不存在 → `related_projection_missing`）、只读打开并验证 `related_items` / `related_edges` 表及所需列可读（失败 → `related_projection_unreadable`）、读取 `source = 'memory'` 的 `(id, hash)` 集合与 `src_source = 'memory' AND dst_source = 'memory'` 的边集合。
-     - `load_typed_projection(...)`：检查 `edges.projection_path(root)` 存在性（不存在 → `typed_projection_missing`）、只读打开并验证 `meta` / `edges` 表、`schema_version == "2"` 与 `vault_identity(repo).mismatch(meta) is None`（失败 → `typed_projection_unreadable`）、读取 `source_kind = 'memory' AND target_kind = 'memory'` 的 `(source, target)` 边集合。
+     - `load_typed_projection(...)`：检查 `edges.projection_path(root)` 存在性（不存在 → `typed_projection_missing`）、只读打开并验证 `meta` / `edges` 表、`schema_version == "2"` 且身份键齐全（失败 → `typed_projection_unreadable`）。身份键齐全但 `vault_identity(repo).mismatch(meta)` 不是 `None` 时状态是 `stale` 并丢弃旧边。读取 `source_kind = 'memory' AND target_kind = 'memory'` 的 `(source, target)` 边集合。
      - `run_graph_health(repository, *, tenant, clearance, related_db, top=10, home=None) -> tuple[int, dict[str, Any]]`。
   3. `src/memfw/cli.py`（D4）：
      - 在 `graph_app` 下新增 `@graph_app.command("health")`：
@@ -103,10 +103,10 @@
 
 1. **已有 `-wal` 附属文件时的 SQLite 只读打开方式与防 TOCTOU（较草稿 §0 严格加固）**：
    - 草稿假设直接调用 `history/sources/base.py:open_sqlite_readonly` 即可避免生成 `-shm`。实测 `v0.8.0`（SQLite 3.54.1）发现：`open_sqlite_readonly` 在目录已存在 `-wal` 时会退回裸 `?mode=ro`（去掉 `immutable=1`），从而在投影目录中新建 `<db>-shm`，且在“先查有无 sidecar 再调用 `open_sqlite_readonly`”之间仍存在竞态窗口。
-   - **保守做法**：不经 `open_sqlite_readonly` 退化路径，始终先通过 `os.lstat` + `os.open(..., O_RDONLY | O_NOFOLLOW | O_NONBLOCK)` + `os.fstat` 核对常规文件与 `(st_dev, st_ino)` 一致性，再直接以 `?mode=ro&immutable=1` + `PRAGMA query_only=ON` 只读打开并在连接后复核 `(st_dev, st_ino)`，彻底消除 `-shm` 生成与 `has_sidecar` 竞态，也不额外依赖 `memfw.history`。因 `memfw memory-related-build` 与 `memfw graph rebuild` 均以 `DELETE` 日志模式建库，主文件始终包含完整投影数据。
+   - **现行读法**（r2 起，取代上面这条已被否定的 `immutable=1` 打开）：`core/sqlite_snapshot.open_sqlite_snapshot` 用 `lstat` 拒绝符号链接和非普通文件，用 `os.open(..., O_RDONLY | O_NOFOLLOW | O_NONBLOCK)` 读入主文件字节，再把已提交的 WAL 帧应用到内存映像并反序列化，连接上设置 `PRAGMA query_only=ON`。不调用 `open_sqlite_readonly`，也不以 `?mode=ro&immutable=1` 打开投影，因此不新建 `-shm`。两个写入端仍用 `DELETE` 日志模式；外部工具留下的已提交 WAL 也会进入快照，所以主文件并不总是完整投影。读的过程中主文件、WAL 或 journal 的 `(st_dev, st_ino, st_size, st_mtime_ns, st_ctime_ns)` 有变化就整次重读，最多 `_SNAPSHOT_ATTEMPTS = 5` 次；五次都不稳定则快照不可用（投影记 `*_projection_unreadable`）。WAL 页大小与主库不一致时同样不可用。未提交的 WAL 帧不进入快照。
 2. **类型化边投影 `stale` 判定补充 `memories/` mtime 检查与已知边界（较草稿 §2 补充）**：
    - 草稿仅以 `edge_set_version(collect_edges(repo)) != meta["version"]` 判 `stale`。但在 spec「Scenario: 过期」中，构建投影后若新增一条**无任何边**的孤立记忆，`collect_edges(repo)` 返回的边集合完全不变，`edge_set_version` 仍等于 `meta["version"]`，会误判为 `ok`。
-   - **保守做法**：`typed` 投影的 `stale` 条件取 `version_changed OR latest_memories_mtime_ns > typed_mtime_ns`（仅检查 `memories/` 目录及 `memories/*.md` 的 `st_mtime_ns`，不检查 `events.jsonl` 以免 `memfw search` 等操作误报）。已知边界：(a) 在粗粒度文件系统时钟同一 tick 内追加零边孤立记忆可能无法通过 mtime 区分；(b) 空库（0 事件且无 `vault_id`）建 `typed` 后再写首条记忆会按既有 `VaultIdentity.mismatch` 契约判 `typed_projection_unreadable`；(c) `related` 投影按 `related_items.hash = str(doc.updated_at)` 比对，手工改文件正文但未改 `updated_at` 时不会触发 `stale`。
+   - **保守做法**：`typed` 投影的 `stale` 条件取 `version_changed OR latest_memories_mtime_ns > typed_mtime_ns`（仅检查 `memories/` 目录及 `memories/*.md` 的 `st_mtime_ns`，不检查 `events.jsonl` 以免 `memfw search` 等操作误报）。已知边界：(a) 在粗粒度文件系统时钟同一 tick 内追加零边孤立记忆可能无法通过 mtime 区分；(b) 空库（0 事件且无 `vault_id`）建 `typed` 后再写首条记忆时，身份对不上，状态是 `stale`（丢掉旧边，`projected_at` 仍取投影文件 mtime），不是 `typed_projection_unreadable`（见「偏离」4）；(c) `related` 投影按 `related_items.hash = str(doc.updated_at)` 比对，手工改文件正文但未改 `updated_at` 时不会触发 `stale`。
 3. **两份投影均不可用时的 JSON 键集**：
    - spec 第 77、88 行明确要求两份投影均不可用时 stdout **正好**为 `{"status": "unavailable", "reason": "graph_projections_missing"}`（或 `graph_projections_unreadable`），不含 `schema` 键（不同于 `handoff --format json` 额外带 `schema`）。实现严格遵守 spec 精确双键格式。
 4. **mtime 近似，以及 related 投影没有 vault 身份（R3，不改行为）**：

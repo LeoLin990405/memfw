@@ -2,7 +2,9 @@
 
 The approved difference from the pre-health help is one command row.
 ``graph-help.allowed-delta.txt`` records that row. ``graph-help.stdout`` is
-the full help rendered at 160 columns.
+the full help rendered at 160 columns. Trailing spaces in that fixture are
+Rich's own padding and stay byte-for-byte; ``.gitattributes`` turns whitespace
+checks off for the file.
 """
 
 from __future__ import annotations
