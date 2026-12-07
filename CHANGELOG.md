@@ -54,6 +54,9 @@ projections out of the vault; see the 0.4.0
   recall, notes routing, concept aliases and clearance use bounded `vault.yaml`
   snapshots with a 1 MiB limit. Unreadable or oversized files return
   `config_error` before a gateway call.
+- A reader that already holds a complete `vault.yaml` document no longer
+  reports `config_error` when another writer replaces that path. A same-inode
+  rewrite that changes size or mtime still fails closed.
 - Trigram search uses caller-admitted records for CJK short-word relevance
   statistics and retains numeric raw scores and visible segmentation fallback.
   Warmed medians on a synthetic 503-row trigram index were 5.83 ms for
@@ -83,6 +86,11 @@ projections out of the vault; see the 0.4.0
   the next search. `memfw recover` retries a finished private index after the
   proxy files are already gone. A rebuilt shared index stays, and so does a
   private index that is still in use.
+
+### Internal
+
+- The catalog ruling fixture restores `NO_PROXY` after its CLI tests. This is
+  test-only.
 
 ### Upgrade notes
 
