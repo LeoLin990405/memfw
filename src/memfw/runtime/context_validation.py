@@ -228,9 +228,11 @@ def validate_context_call(
         else:
             if isinstance(slots, list):
                 for item in slots:
-                    if isinstance(item, str) and not (
-                        item in optional_slot_specs and item not in known_slots
-                    ):
+                    # L3 r6 checks every named start slot. A disabled
+                    # query-only slot (recall) is phase_mismatch. A disabled
+                    # start slot (working) is allowed here, then slots_request
+                    # keeps the old unknown-slot text.
+                    if isinstance(item, str):
                         allowed = _slot_allowed_in_phase(item, "start", optional_slot_specs)
                         if allowed is False:
                             raise ValueError("invalid_argument:slots:phase_mismatch")
