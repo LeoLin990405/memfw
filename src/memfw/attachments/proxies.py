@@ -668,28 +668,111 @@ def release_live_private_index(path: Path) -> None:
         return
 
 
+_SQLITE_SIDE_SUFFIXES: Final = ("-wal", "-shm", "-journal")
+
+
+def _owner_of_private_sidecar(shared: Path, filename: str) -> str | None:
+    """Private or unpublished index name that owns this WAL, SHM, or journal."""
+
+    prefix = f".{shared.name}."
+    if not filename.startswith(prefix):
+        return None
+    rest = filename[len(prefix) :]
+    owner_rest: str | None = None
+    for suffix in _SQLITE_SIDE_SUFFIXES:
+        if rest.endswith(suffix):
+            owner_rest = rest[: -len(suffix)]
+            break
+    if owner_rest is None:
+        return None
+    if owner_rest.endswith(".private"):
+        token = owner_rest[: -len(".private")]
+        if token == "":
+            return None
+        return prefix + owner_rest
+    if owner_rest.endswith(".tmp"):
+        token = owner_rest[: -len(".tmp")]
+        if _UNPUBLISHED_INDEX_TOKEN.fullmatch(token):
+            return prefix + owner_rest
+    return None
+
+
+def _unlink_ok(path: Path) -> bool:
+    """True when ``path`` is gone. False when this attempt failed."""
+
+    try:
+        path.unlink(missing_ok=True)
+    except OSError:
+        return False
+    return not path.exists() and not path.is_symlink()
+
+
+def orphan_private_sidecars(shared: Path) -> list[Path]:
+    """WAL, SHM, or journal files whose private index is already gone.
+
+    A fresh ``.live`` lease keeps its sidecars out of this list. The shared
+    index's own side files do not use a private name, so they are not included.
+    """
+
+    parent = shared.parent
+    if not parent.is_dir():
+        return []
+    found: list[Path] = []
+    protected: set[Path] = set()
+    for suffix in _SQLITE_SIDE_SUFFIXES:
+        for sidecar in parent.glob(f".{shared.name}.*{suffix}"):
+            owner_name = _owner_of_private_sidecar(shared, sidecar.name)
+            if owner_name is None:
+                continue
+            owner = parent / owner_name
+            if owner.is_file() or owner.is_symlink():
+                continue
+            if owner in protected or private_index_in_use(owner):
+                protected.add(owner)
+                continue
+            if sidecar.is_file() or sidecar.is_symlink():
+                found.append(sidecar)
+    return sorted(set(found))
+
+
+def _delete_finished_private_index(private: Path) -> None:
+    """Delete sidecars first. Keep ``private`` until every sidecar unlink works."""
+
+    if private_index_in_use(private):
+        return
+    for suffix in _SQLITE_SIDE_SUFFIXES:
+        if not _unlink_ok(Path(f"{private}{suffix}")):
+            return
+    if not _unlink_ok(private):
+        return
+    _unlink_ok(_live_lease_path(private))
+
+
 def retry_abandoned_private_indexes(shared: Path) -> None:
     """Delete private indexes whose request has finished. Leave a live one alone.
 
-    The sidecar is removed only after the index and its SQLite side files are
-    gone. A failed delete leaves the mark in place.
+    The primary name is the ownership record: it stays until the WAL, SHM, and
+    journal unlinks have all succeeded. A sidecar whose primary is already gone
+    is still deleted, unless a fresh ``.live`` lease names that index. The
+    shared index is not touched.
     """
 
     for private in private_index_paths(shared):
-        if private_index_in_use(private):
-            continue
-        removed = True
-        for suffix in ("", "-wal", "-shm", "-journal"):
-            try:
-                Path(f"{private}{suffix}").unlink(missing_ok=True)
-            except OSError:
-                removed = False
-        if not removed:
-            continue
-        try:
-            _live_lease_path(private).unlink(missing_ok=True)
-        except OSError:
-            continue
+        _delete_finished_private_index(private)
+    parent = shared.parent
+    if not parent.is_dir():
+        return
+    seen: set[Path] = set()
+    for suffix in _SQLITE_SIDE_SUFFIXES:
+        for sidecar in parent.glob(f".{shared.name}.*{suffix}"):
+            owner_name = _owner_of_private_sidecar(shared, sidecar.name)
+            if owner_name is None:
+                continue
+            owner = parent / owner_name
+            if owner in seen or owner.is_file() or owner.is_symlink():
+                continue
+            seen.add(owner)
+            _delete_finished_private_index(owner)
 
 
 def drop_proxy_index_file(root: Path, *, home: Path | None = None) -> bool:
@@ -697,15 +780,20 @@ def drop_proxy_index_file(root: Path, *, home: Path | None = None) -> bool:
 
     The next search rebuilds it from the proxies that remain. Finished
     requests' private indexes are included; one still serving a request is not.
+    Sidecars of the shared index go before the shared file itself.
     """
 
     path = proxy_index_file(root, home=home)
-    existed = path.exists() or any(
-        private.is_file() and not private_index_in_use(private)
-        for private in private_index_paths(path)
+    existed = (
+        path.exists()
+        or any(
+            private.is_file() and not private_index_in_use(private)
+            for private in private_index_paths(path)
+        )
+        or bool(orphan_private_sidecars(path))
     )
     retry_abandoned_private_indexes(path)
-    for suffix in ("", "-wal", "-shm", "-journal"):
+    for suffix in (*_SQLITE_SIDE_SUFFIXES, ""):
         Path(f"{path}{suffix}").unlink(missing_ok=True)
     return existed
 
@@ -743,7 +831,7 @@ def proxy_purge_residue(
         private.is_file() and not private_index_in_use(private)
         for private in private_index_paths(index_path)
     )
-    if index_path.exists() or private_left:
+    if index_path.exists() or private_left or orphan_private_sidecars(index_path):
         left.append(PROXY_INDEX_KIND)
     return left
 

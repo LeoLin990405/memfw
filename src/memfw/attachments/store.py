@@ -840,8 +840,14 @@ class AttachmentStoreMixin:
         storage layer does not import attachments.
         """
 
+        from memfw.core.ops_config import attachment_projection_cache_root
+
         from .proxies import proxy_index_file, retry_abandoned_private_indexes
 
+        # No legal projection: nothing to clean, and no walk inside the vault.
+        # An explicit cache inside the vault still raises PathInsideVaultError.
+        if attachment_projection_cache_root(self.root) is None:
+            return
         retry_abandoned_private_indexes(proxy_index_file(self.root))
 
     def _reconcile_attachment_records(self: RepositoryHost, events: list[Event]) -> list[str]:
