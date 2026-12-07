@@ -307,7 +307,7 @@ class Runtime:
         self.defer_recall_shadow = False
         self._deferred_recall_shadow: Callable[[], str | None] | None = None
         self._drain_recall_shadow: Callable[[], str | None] | None = None
-        #: On-mode Fleet log jobs already handed to the background writer.
+        #: On-mode Fleet log jobs still running. A finished call drops its handle.
         self._on_mode_logs: list[tuple[Any, float]] = []
         self._on_mode_logs_lock = threading.Lock()
         #: Slot builds still running after their deadline, per slot name (C2).
@@ -1659,8 +1659,23 @@ class Runtime:
         return False
 
     def _track_on_mode_log(self, pending: Any, deadline: float) -> None:
+        """Keep one in-flight on-mode log until that call finishes.
+
+        Exit still drains whatever is left, inside the deadline already stored
+        on the handle. A completed call is not retained until EOF.
+        """
+
+        def release() -> None:
+            with self._on_mode_logs_lock:
+                self._on_mode_logs = [
+                    item for item in self._on_mode_logs if item[0] is not pending
+                ]
+
         with self._on_mode_logs_lock:
             self._on_mode_logs.append((pending, deadline))
+        add_done = getattr(pending, "add_done_callback", None)
+        if callable(add_done):
+            add_done(release)
 
     def _drain_on_mode_logs(self, warn: Callable[[str], object] | None) -> bool:
         """At normal exit, finish on-mode lines that are still inside their budget."""

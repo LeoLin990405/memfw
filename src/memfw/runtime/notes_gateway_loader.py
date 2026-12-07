@@ -243,8 +243,39 @@ class PendingGatewayCall(Generic[T]):
         self._error: BaseException | None = None
         self.started_monotonic = time.monotonic()
         self._finished_monotonic = 0.0
+        self._callbacks: list[Callable[[], None]] = []
+        self._callback_lock = threading.Lock()
         if busy:
             self._done.set()
+
+    def add_done_callback(self, fn: Callable[[], None]) -> None:
+        """Run ``fn`` once when this call has finished, or now if it already has.
+
+        Callbacks registered before completion run before ``wait`` returns.
+        """
+
+        with self._callback_lock:
+            if self._done.is_set():
+                run_now = True
+            else:
+                self._callbacks.append(fn)
+                run_now = False
+        if run_now:
+            fn()
+
+    def _fire_callbacks(self) -> None:
+        while True:
+            with self._callback_lock:
+                callbacks = self._callbacks
+                self._callbacks = []
+                if not callbacks:
+                    self._done.set()
+                    return
+            for fn in callbacks:
+                try:
+                    fn()
+                except Exception:  # noqa: BLE001 - a handle callback cannot block completion
+                    continue
 
     def _finish_ok(self, value: T) -> None:
         self._ok = True
@@ -308,7 +339,7 @@ class BoundedGatewayRunner:
                 pending._finish_ok(result)
             finally:
                 registry.release(key)
-                pending._done.set()
+                pending._fire_callbacks()
 
         thread = threading.Thread(
             target=_worker,
@@ -320,7 +351,7 @@ class BoundedGatewayRunner:
         except Exception as exc:
             registry.release(key)
             pending._finish_error(exc)
-            pending._done.set()
+            pending._fire_callbacks()
         return pending
 
     def run(
