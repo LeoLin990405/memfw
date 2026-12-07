@@ -27,7 +27,7 @@ from typing import TYPE_CHECKING, Any, Final, Literal
 import yaml
 
 from memfw.context.writeback import to_evidence_ref
-from memfw.core.models import fold_temporal_aliases
+from memfw.core.models import MemoryDocument, fold_temporal_aliases
 from memfw.ports.privacy import admits, effective_level, sensitivity_key_levels
 from memfw.ports.refs import parse_memory_ref
 from memfw.ports.types import PATH_REF_RE
@@ -38,7 +38,10 @@ if TYPE_CHECKING:
     from memfw.projection import Lifecycle
     from memfw.recall.policy import MemoryMeta
 
-_MAX_FRONTMATTER_BYTES: Final[int] = 65_536
+#: Same default the search index gets from ``MemoryDocument`` (``source`` absent).
+_DEFAULT_SOURCE: Final[str] = str(MemoryDocument.model_fields["source"].default)
+#: Nesting depth of a suggestion's extension fields (r22 I6); deeper cannot be confirmed safe.
+_MAX_EXTENSION_DEPTH: Final[int] = 16
 _TASK_REF_RE: Final[re.Pattern[str]] = re.compile(r"^task:[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$")
 _TEXT_TASK_MENTION_RE: Final[re.Pattern[str]] = re.compile(
     r"(?<![A-Za-z0-9_.-])(task:[A-Za-z0-9][A-Za-z0-9_.:-]{0,127})(?![A-Za-z0-9_.:-])"
@@ -55,7 +58,6 @@ _ALLOWED_AUTH_KEYS: Final[frozenset[str]] = frozenset(
         "id",
         "tenant",
         "source",
-        "source_app",
         "privacy",
         "sensitivity",
         "tags",
@@ -88,7 +90,7 @@ class MemoryAuthMeta:
 
     memory_id: str
     tenant: str = ""
-    source: str = "manual"
+    source: str = _DEFAULT_SOURCE
     privacy: str | None = None
     top_level_sensitivity: Any = None
     tags: tuple[str, ...] = ()
@@ -167,6 +169,10 @@ def _read_frontmatter_bytes_unbuffered(path: Path) -> bytes | None:
     Refuses symlinks and non-regular files via ``O_NOFOLLOW`` + ``fstat``. Stops
     immediately after the closing delimiter line so ZERO body bytes are ever read
     from the OS kernel.
+
+    Size (r22 I3): the ordinary Markdown writer puts no cap on the frontmatter,
+    so neither does this reader beyond the file itself: at most ``st_size``
+    bytes are held, and a block without a closing delimiter fails closed.
     """
 
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
@@ -176,11 +182,12 @@ def _read_frontmatter_bytes_unbuffered(path: Path) -> bytes | None:
         return None
     try:
         try:
-            mode = os.fstat(fd).st_mode
+            file_stat = os.fstat(fd)
         except OSError:
             return None
-        if not stat.S_ISREG(mode):
+        if not stat.S_ISREG(file_stat.st_mode):
             return None
+        max_bytes = int(file_stat.st_size)
 
         first = _read_line_unbuffered(fd, 16)
         if first is None or first.rstrip(b"\r\n") != b"---":
@@ -188,8 +195,8 @@ def _read_frontmatter_bytes_unbuffered(path: Path) -> bytes | None:
 
         chunks: list[bytes] = []
         total = 0
-        while total <= _MAX_FRONTMATTER_BYTES:
-            limit = _MAX_FRONTMATTER_BYTES - total + 16
+        while total <= max_bytes:
+            limit = max_bytes - total + 16
             line = _read_line_unbuffered(fd, limit)
             if line is None or not line:
                 return None
@@ -253,18 +260,17 @@ def read_memory_auth_meta(
     else:
         tenant = ""
 
+    # r22 I2: one source rule, the search index's. The index stores
+    # ``MemoryDocument.source``: the ``source`` key, else the model default; a
+    # legacy ``source_app`` key is an unknown extension key there and is ignored
+    # here too (it is not even materialized by the loader).
     if "source" in folded:
         raw_source = folded["source"]
         if type(raw_source) is not str:
             return None
         source = raw_source
-    elif "source_app" in folded:
-        raw_source_app = folded["source_app"]
-        if type(raw_source_app) is not str:
-            return None
-        source = raw_source_app
     else:
-        source = "manual"
+        source = _DEFAULT_SOURCE
 
     if "tags" in folded:
         raw_tags = folded["tags"]
@@ -510,6 +516,17 @@ def auth_meta_to_memory_meta(
     return mem_meta
 
 
+def is_auth_meta_current(meta: MemoryAuthMeta) -> bool:
+    """The default-search currency rule, from authorization metadata only (r22 I2).
+
+    Mirrors the index's default temporal clause (``memfw.index.readonly``): a
+    memory with any ``valid_to`` or a non-empty ``superseded_by`` (aliases folded)
+    is history and default search leaves it out, whatever the time.
+    """
+
+    return meta.valid_to is None and not meta.superseded_by
+
+
 def is_memory_auth_visible(
     meta: MemoryAuthMeta,
     *,
@@ -521,10 +538,18 @@ def is_memory_auth_visible(
     now: datetime | None = None,
     lifecycle: Lifecycle | None = None,
     exclude_change_events: bool = True,
+    require_current: bool = False,
 ) -> bool:
-    """Judge visibility strictly from ``MemoryAuthMeta`` without reading body or title."""
+    """Judge visibility strictly from ``MemoryAuthMeta`` without reading body or title.
+
+    ``require_current`` adds the default-search currency rule
+    (:func:`is_auth_meta_current`); the CLI usage summary sets it so it counts
+    what ``memfw search`` shows. ``memory_used`` and closing keep their rules.
+    """
 
     if meta.deleted:
+        return False
+    if require_current and not is_auth_meta_current(meta):
         return False
     if meta.tenant != tenant:
         return False
@@ -644,6 +669,92 @@ def _text_mentions_invisible(
     return False
 
 
+_SUGGESTION_CHECKED_KEYS: Final[frozenset[str]] = frozenset({"evidence", "text", "hint"})
+
+
+def _extension_value_unsafe(
+    value: Any,
+    *,
+    depth: int,
+    memories_dir: Path,
+    memory_visible: Callable[[str], bool],
+    task_visible: Callable[[str], bool],
+    invisible_mem_ids: set[str],
+    invisible_task_ids: set[str],
+) -> bool:
+    """True when an extension value mentions an invisible id or cannot be confirmed safe (I6).
+
+    Plain JSON data only: strings (checked like ``text``/``hint``), numbers,
+    booleans and ``None`` pass; lists/tuples and string-keyed dicts are walked
+    (keys checked too) up to ``_MAX_EXTENSION_DEPTH``. Anything else fails closed.
+    """
+
+    if value is None or isinstance(value, (bool, int, float)):
+        return False
+    if isinstance(value, str):
+        return _text_mentions_invisible(
+            value,
+            memories_dir=memories_dir,
+            memory_visible=memory_visible,
+            task_visible=task_visible,
+            invisible_mem_ids=invisible_mem_ids,
+            invisible_task_ids=invisible_task_ids,
+        )
+    if depth >= _MAX_EXTENSION_DEPTH:
+        return True
+    children: list[Any]
+    if isinstance(value, (list, tuple)):
+        children = list(value)
+    elif isinstance(value, dict):
+        if not all(isinstance(key, str) for key in value):
+            return True
+        children = [*value.keys(), *value.values()]
+    else:
+        return True
+    return any(
+        _extension_value_unsafe(
+            child,
+            depth=depth + 1,
+            memories_dir=memories_dir,
+            memory_visible=memory_visible,
+            task_visible=task_visible,
+            invisible_mem_ids=invisible_mem_ids,
+            invisible_task_ids=invisible_task_ids,
+        )
+        for child in children
+    )
+
+
+def _extension_fields_unsafe(
+    entry: dict[Any, Any],
+    *,
+    memories_dir: Path,
+    memory_visible: Callable[[str], bool],
+    task_visible: Callable[[str], bool],
+    invisible_mem_ids: set[str],
+    invisible_task_ids: set[str],
+) -> bool:
+    """True when any pass-through key of a suggestion (or its value) is unsafe (I6)."""
+
+    for key, value in entry.items():
+        if type(key) is not str:
+            return True
+        if key in _SUGGESTION_CHECKED_KEYS:
+            continue
+        for part in (key, value):
+            if _extension_value_unsafe(
+                part,
+                depth=0,
+                memories_dir=memories_dir,
+                memory_visible=memory_visible,
+                task_visible=task_visible,
+                invisible_mem_ids=invisible_mem_ids,
+                invisible_task_ids=invisible_task_ids,
+            ):
+                return True
+    return False
+
+
 def verify_writeback_outer(
     writeback: dict[str, Any],
     *,
@@ -664,6 +775,9 @@ def verify_writeback_outer(
     - Inspects every suggestion's ``text`` and ``hint``: if either mentions any
       invisible ``mem:`` or ``task:`` id, drops the ENTIRE suggestion without text
       replacement.
+    - Inspects every other key a generator passes through (r22 I6), nested values
+      and dict keys included, by the same rule; a value that is not plain JSON data
+      (or nests too deep) cannot be confirmed safe and drops the suggestion.
     """
 
     memories_dir = vault_root / "memories"
@@ -752,6 +866,15 @@ def verify_writeback_outer(
             invisible_task_ids=invisible_task_ids,
         ):
             continue
+        if _extension_fields_unsafe(
+            entry,
+            memories_dir=memories_dir,
+            memory_visible=memory_visible,
+            task_visible=task_visible,
+            invisible_mem_ids=invisible_mem_ids,
+            invisible_task_ids=invisible_task_ids,
+        ):
+            continue
         filtered_suggestions.append(entry)
 
     out = dict(writeback)
@@ -764,6 +887,7 @@ __all__ = [
     "MemoryAuthMeta",
     "auth_meta_to_memory_meta",
     "classify_context_item_id",
+    "is_auth_meta_current",
     "is_memory_auth_visible",
     "read_memory_auth_meta",
     "read_vault_memory_auth_meta",

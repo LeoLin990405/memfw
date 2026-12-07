@@ -617,6 +617,93 @@ class SqliteUsageSink:
                 )
         return True
 
+    def _strict_snapshot_fingerprint(self) -> tuple[Any, ...]:
+        """``lstat`` fingerprint of the store and its ``-wal``/``-journal`` sidecars.
+
+        Main file: ``(st_dev, st_ino, st_size, st_mtime_ns, st_ctime_ns)``; each
+        sidecar: ``None`` when absent, else ``(st_size,)``. Any change between two
+        fingerprints means a writer touched the store in between.
+        """
+
+        try:
+            st = os.lstat(self.path)
+        except OSError:
+            raise UsageStoreSnapshotUnavailableError(
+                "usage store unavailable in strict readonly mode"
+            ) from None
+        if not stat.S_ISREG(st.st_mode):
+            raise UsageStoreSnapshotUnavailableError(
+                "usage store is not a regular file in strict readonly mode"
+            )
+        parts: list[Any] = [
+            (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns),
+        ]
+        for suffix in ("-wal", "-journal"):
+            try:
+                sidecar_st = os.lstat(Path(f"{self.path}{suffix}"))
+            except FileNotFoundError:
+                parts.append(None)
+                continue
+            except OSError:
+                raise UsageStoreSnapshotUnavailableError(
+                    "usage store sidecar unavailable in strict readonly mode"
+                ) from None
+            parts.append((sidecar_st.st_size,))
+        return tuple(parts)
+
+    def _read_strict_snapshot(
+        self,
+        queries: Sequence[tuple[str, tuple[Any, ...]]],
+    ) -> list[list[tuple[Any, ...]]] | None:
+        """Run ``queries`` on ONE immutable read-only connection as a verified snapshot.
+
+        Returns ``None`` when the store does not exist. The store is validated and
+        fingerprinted before the connection opens and again after it closes; if a
+        sidecar became active or the fingerprint changed (a writer committed or
+        checkpointed during the read window), the rows may mix two states, so
+        :class:`UsageStoreSnapshotUnavailableError` is raised instead of returning them.
+        A missing table/column yields ``[]`` for that query only.
+        """
+
+        if not self._validate_strict_readonly_store():
+            return None
+        before = self._strict_snapshot_fingerprint()
+        uri = f"{self.path.resolve().as_uri()}?mode=ro&immutable=1"
+        results: list[list[tuple[Any, ...]]] = []
+        failure: BaseException | None = None
+        try:
+            with closing(sqlite3.connect(uri, uri=True)) as connection:
+                connection.execute("PRAGMA query_only = ON")
+                for sql, params in queries:
+                    try:
+                        results.append(connection.execute(sql, tuple(params)).fetchall())
+                    except sqlite3.OperationalError as exc:
+                        lowered = str(exc).lower()
+                        if "no such table" in lowered or "no such column" in lowered:
+                            results.append([])
+                            continue
+                        raise
+        except (sqlite3.Error, OSError) as exc:
+            failure = exc
+        # Verify the snapshot after the connection is closed (also when the read
+        # failed: a torn read during a concurrent write is a snapshot problem).
+        if not self._validate_strict_readonly_store():
+            raise UsageStoreSnapshotUnavailableError(
+                "usage store disappeared during strict readonly snapshot"
+            )
+        if self._strict_snapshot_fingerprint() != before:
+            raise UsageStoreSnapshotUnavailableError(
+                "usage store changed during strict readonly snapshot"
+            )
+        if failure is not None:
+            lowered = str(failure).lower()
+            if isinstance(failure, sqlite3.OperationalError) and (
+                "locked" in lowered or "busy" in lowered or "interrupted" in lowered
+            ):
+                raise UsageStoreTimeoutError("usage projection timed out") from None
+            raise UsageStoreError("unreadable usage projection") from None
+        return results
+
     def _read_optional(
         self,
         sql: str,
@@ -772,33 +859,42 @@ class SqliteUsageSink:
         """Read-only summary for ``memfw eval context-usage`` (never leaks ids/sessions/apps)."""
 
         moment = _require_utc(now, name="now") if now is not None else datetime.now(UTC)
-        if strict_readonly and not self._validate_strict_readonly_store():
-            return {"exists": False}
         cutoff_epoch, cutoff_utc_iso, _ = _cutoff_bounds(moment, days)
-        assembly_rows = self._read_optional(
-            "SELECT at, app, session_ref, phase, pack_version, slot, used_tokens_est,"
-            " item_ids_json, suggestion_count, call_id"
-            " FROM context_assemblies"
-            " WHERE at_epoch >= ?"
-            " AND (julianday(at) IS NULL OR julianday(at) >= julianday(?))"
-            " ORDER BY rowid ASC",
-            (cutoff_epoch, cutoff_utc_iso),
-            strict_readonly=strict_readonly,
+        window: tuple[Any, ...] = (cutoff_epoch, cutoff_utc_iso)
+        queries: tuple[tuple[str, tuple[Any, ...]], ...] = (
+            (
+                "SELECT at, app, session_ref, phase, pack_version, slot, used_tokens_est,"
+                " item_ids_json, suggestion_count, call_id"
+                " FROM context_assemblies"
+                " WHERE at_epoch >= ?"
+                " AND (julianday(at) IS NULL OR julianday(at) >= julianday(?))"
+                " ORDER BY rowid ASC",
+                window,
+            ),
+            (
+                "SELECT memory_id, session_ref, app FROM used"
+                " WHERE at_epoch >= ?"
+                " AND (julianday(at) IS NULL OR julianday(at) >= julianday(?))",
+                window,
+            ),
+            (
+                "SELECT item_id, session_ref, app FROM used_items"
+                " WHERE at_epoch >= ?"
+                " AND (julianday(at) IS NULL OR julianday(at) >= julianday(?))",
+                window,
+            ),
         )
-        used_mem_rows = self._read_optional(
-            "SELECT memory_id, session_ref, app FROM used"
-            " WHERE at_epoch >= ?"
-            " AND (julianday(at) IS NULL OR julianday(at) >= julianday(?))",
-            (cutoff_epoch, cutoff_utc_iso),
-            strict_readonly=strict_readonly,
-        )
-        used_item_rows = self._read_optional(
-            "SELECT item_id, session_ref, app FROM used_items"
-            " WHERE at_epoch >= ?"
-            " AND (julianday(at) IS NULL OR julianday(at) >= julianday(?))",
-            (cutoff_epoch, cutoff_utc_iso),
-            strict_readonly=strict_readonly,
-        )
+        if strict_readonly:
+            # I4: all three tables from one verified snapshot (one connection,
+            # fingerprint before/after), or snapshot_unavailable.
+            snapshot = self._read_strict_snapshot(queries)
+            if snapshot is None:
+                return {"exists": False}
+            assembly_rows, used_mem_rows, used_item_rows = snapshot
+        else:
+            assembly_rows, used_mem_rows, used_item_rows = (
+                self._read_optional(sql, params) for sql, params in queries
+            )
 
         phase_calls: dict[str, set[tuple[str, ...]]] = {}
         slot_tokens: dict[str, list[int]] = {}

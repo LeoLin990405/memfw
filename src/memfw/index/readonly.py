@@ -483,6 +483,20 @@ def _load_catalog_tombstones(*, strict_readonly: bool = False) -> dict[str, Any]
     )
 
 
+def catalog_tombstoned_refs(*, strict_readonly: bool = True) -> frozenset[str] | None:
+    """Refs FTS catalog admission rejects as tombstoned; ``None`` when admission is off.
+
+    The same switch (``MEMFW_CATALOG_ADMIT_FTS``) and the same tombstone read as
+    ``search_vault`` (r22 I2), so the CLI usage summary reaches the verdict
+    search reaches. Any read or validation error propagates: the caller cannot
+    confirm visibility and must omit memory ids (fail closed).
+    """
+
+    if not _catalog_admission_enabled():
+        return None
+    return frozenset(_load_catalog_tombstones(strict_readonly=strict_readonly))
+
+
 def _catalog_admit_document(
     root: Path,
     identifier: str,

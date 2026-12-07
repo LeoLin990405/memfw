@@ -319,6 +319,19 @@ def test_r4_context_query_recall_with_active_wal_catalog_no_shm_and_fail_closed(
     cfg = repo.read_config()
     cfg["runtime"] = {"context": {"extended": True, "recall": True}}
     repo.configure(cfg)
+    # M1 (r22) positive control: without catalog admission the same recall slot
+    # returns the active memory under the real ``entries`` key, so the
+    # fail-closed assertions below cannot pass vacuously.
+    control = build_runtime(repo.root).memory_context(
+        800,
+        v=2,
+        phase="query",
+        query="alpha",
+        slots=["recall"],
+        now=NOW,
+    )
+    control_slot = next(slot for slot in control["slots"] if slot["name"] == "recall")
+    assert "m-active" in [item["id"] for item in control_slot["entries"]]
     # Re-checkpoint index after config write just in case
     catalog_db = _make_catalog_with_uncheckpointed_wal(tmp_path)
     monkeypatch.setenv("MEMFW_CATALOG_DB", str(catalog_db))
@@ -345,7 +358,7 @@ def test_r4_context_query_recall_with_active_wal_catalog_no_shm_and_fail_closed(
     assert after_vault == before_vault
     recall_slot = next(slot for slot in res["slots"] if slot["name"] == "recall")
     # Fail-closed: neither active nor tombstoned memory leaks through active-WAL catalog
-    item_ids = [item.get("id") for item in recall_slot.get("items", [])]
+    item_ids = [item["id"] for item in recall_slot["entries"]]
     assert "m-tombstoned" not in item_ids
     assert "m-active" not in item_ids
 

@@ -332,8 +332,12 @@ def test_r1_all_three_paths_share_unbuffered_reader_and_never_read_body_or_call_
     )
     for path, chunks in reads_closing.items():
         assert BODY_MARKER.encode("utf-8") not in b"".join(chunks), f"body read on {path}"
+    # r22 C1 (planner ruling): closing re-reads authorization metadata in the
+    # output phase after the generator returns, so each memory is opened at most
+    # once per phase (history + output). Zero body bytes is asserted above; the
+    # revoke-between-phases case is tests/test_claude_ctx_r22_c1.py.
     for path, count in open_counts.items():
-        assert count <= 1, f"closing opened {path.name} {count} times (expected <= 1)"
+        assert count <= 2, f"closing opened {path.name} {count} times (expected <= 2)"
 
     wb = closing["writeback"]
     assert set(wb["cited_ids"]) == {"m-ok-1", "m-old-1"}

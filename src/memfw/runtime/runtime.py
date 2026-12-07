@@ -593,6 +593,14 @@ class Runtime:
         repository = self.open_repository()
         legacy = vault_legacy_privacy(repository.root)
         kept_list: list[str] = []
+        # r22 I5: v0.8.0 read each id via ``Repository.get``, which refuses a vault
+        # with a pending multi-file transaction (``.pending.json``), so every id
+        # was silently omitted. Keep that exact check ahead of the minimal
+        # metadata read; the answer stays ``{"ok": True}``.
+        try:
+            repository.assert_no_pending()
+        except (MemfwError, OSError):
+            wanted = ()
         for memory_id in wanted:
             meta = read_vault_memory_auth_meta(repository.root, memory_id)
             if meta is None:
@@ -2011,10 +2019,26 @@ class Runtime:
         tenant = self.tenant
         allowed_sources = self.allowed_sources
         clearance = self.clearance
+        # r22 I2: the summary counts what default ``memfw search`` shows: current
+        # entries only (no superseded/expired), and with FTS catalog admission on,
+        # no catalog-tombstoned memory. An unreadable catalog cannot confirm any
+        # memory id, so all are omitted (fail closed).
+        from memfw.index.readonly import catalog_tombstoned_refs
+
+        try:
+            tombstoned = catalog_tombstoned_refs(strict_readonly=True)
+            catalog_ok = True
+        except Exception:  # noqa: BLE001 - unconfirmable -> omit memory ids
+            tombstoned = None
+            catalog_ok = False
 
         def _check(item_id: str) -> bool:
             kind, target = classify_context_item_id(item_id)
             if kind == "mem":
+                if not catalog_ok:
+                    return False
+                if tombstoned is not None and f"mem:{target}" in tombstoned:
+                    return False
                 meta = read_vault_memory_auth_meta(vault_root, target)
                 if meta is None:
                     return False
@@ -2026,6 +2050,7 @@ class Runtime:
                     legacy_privacy=legacy,
                     policy_name="compat_fts",
                     exclude_change_events=True,
+                    require_current=True,
                 )
             if kind == "task":
                 return self._task_item_visible(
@@ -2146,19 +2171,27 @@ class Runtime:
         write_op_factory: Callable[..., None],
         *,
         timeout_s: float | None = None,
+        deadline: float | None = None,
     ) -> None:
-        """Run one context metering write with a hard bounded sync wait (default 50 ms).
+        """Run one context metering write within ONE bounded budget (default 50 ms).
+
+        ``deadline`` is a ``time.monotonic()`` instant set at the metering entry
+        (r22 I1); without one the budget starts here. Thread start, the wait for
+        the worker and the pre-commit cancel all share what is left of it: the
+        wait after ``start()`` is only the remainder, never a fresh budget.
 
         Coordinates commit/drop atomically via ``(cancel, commit_tx)`` so a write
         that times out can never commit late after ``context_metering_dropped``
-        has been recorded. Non-timeout failures are swallowed silently without
+        has been recorded. A COMMIT that already started is not waited for and
+        still lands (D19). Non-timeout failures are swallowed silently without
         changing the response.
         """
 
         from memfw.usage import UsageStoreTimeoutError
 
-        raw_timeout = self.context_metering_timeout_s if timeout_s is None else timeout_s
-        max_wait = max(0.001, float(raw_timeout))
+        if deadline is None:
+            raw_timeout = self.context_metering_timeout_s if timeout_s is None else timeout_s
+            deadline = time.monotonic() + max(0.001, float(raw_timeout))
         done = threading.Event()
         cancel = threading.Event()
         state_lock = threading.Lock()
@@ -2216,7 +2249,8 @@ class Runtime:
             worker.start()
         except Exception:  # noqa: BLE001 - thread exhaustion drops silently
             return
-        finished = done.wait(max_wait)
+        remaining = deadline - time.monotonic()
+        finished = done.is_set() if remaining <= 0 else done.wait(remaining)
         should_drop = False
         with state_lock:
             if decision[0] is None and (not finished or timed_out[0]):
@@ -2240,6 +2274,9 @@ class Runtime:
     ) -> None:
         if not self.context_metering_enabled():
             return
+        # r22 I1: the one metering budget starts at this entry.
+        max_wait = max(0.001, float(self.context_metering_timeout_s))
+        deadline = time.monotonic() + max_wait
         try:
             sink = self.usage_sink(repository)
             record_fn = getattr(sink, "record_context_assembly", None)
@@ -2263,7 +2300,6 @@ class Runtime:
                         entry_ids,
                     )
                 )
-            max_wait = max(0.001, float(self.context_metering_timeout_s))
             base_kwargs: dict[str, Any] = {
                 "at": at,
                 "app": signal_app(app),
@@ -2275,8 +2311,7 @@ class Runtime:
             }
             if self._kwarg_supported(record_fn, "scope_hash"):
                 base_kwargs["scope_hash"] = self._context_scope_hash()
-            if self._kwarg_supported(record_fn, "timeout"):
-                base_kwargs["timeout"] = min(0.04, max_wait)
+            supports_timeout = self._kwarg_supported(record_fn, "timeout")
             supports_cancel = self._kwarg_supported(record_fn, "cancel")
             supports_commit_tx = self._kwarg_supported(record_fn, "commit_tx")
 
@@ -2285,13 +2320,15 @@ class Runtime:
                 commit_tx: Callable[[Callable[[], None]], bool],
             ) -> None:
                 kwargs = dict(base_kwargs)
+                if supports_timeout:
+                    kwargs["timeout"] = _store_timeout(deadline)
                 if supports_cancel:
                     kwargs["cancel"] = cancel
                 if supports_commit_tx:
                     kwargs["commit_tx"] = commit_tx
                 record_fn(**kwargs)
 
-            self._run_context_metering(_write_op, timeout_s=max_wait)
+            self._run_context_metering(_write_op, deadline=deadline)
         except Exception:  # noqa: BLE001 - best effort; metering failure never changes response
             pass
 
@@ -2424,6 +2461,16 @@ class Runtime:
             now=now,
         )
         raw_writeback = build_writeback(ctx, self.writeback_generators)
+        # r22 C1: the output phase re-confirms every id AFTER the generator
+        # returned. Authorization metadata and policy state (legacy privacy
+        # default, strict lifecycle) are read again and cached only inside this
+        # phase; the history-phase cache is never reused here, so an id revoked or
+        # deleted while the generator ran cannot reach the response.
+        output_cache: dict[str, bool] = {}
+        output_legacy_privacy = vault_legacy_privacy(repository.root)
+        output_lifecycle = (
+            self.configured_lifecycle(repository) if policy_name == "strict" else None
+        )
         writeback = verify_writeback_outer(
             raw_writeback,
             vault_root=repository.root,
@@ -2432,10 +2479,10 @@ class Runtime:
                 mid,
                 policy_name=policy_name,
                 now=now,
-                legacy_privacy=closing_legacy_privacy,
-                lifecycle=closing_lifecycle,
+                legacy_privacy=output_legacy_privacy,
+                lifecycle=output_lifecycle,
                 clearance=closing_clearance,
-                cache=closing_cache,
+                cache=output_cache,
             ),
             task_visible=lambda tid: self._task_item_visible(
                 tid, clearance=closing_clearance, vault_root=repository.root
@@ -2445,11 +2492,12 @@ class Runtime:
             max_cited_ids=MAX_CLOSING_CITED_IDS,
         )
         if self.context_metering_enabled():
+            # r22 I1: the one metering budget starts at this entry.
+            closing_deadline = time.monotonic() + max(0.001, float(self.context_metering_timeout_s))
             try:
                 sink = self.usage_sink(repository)
                 record_closing = getattr(sink, "record_context_closing", None)
                 if callable(record_closing):
-                    max_wait = max(0.001, float(self.context_metering_timeout_s))
                     closing_kwargs: dict[str, Any] = {
                         "at": now,
                         "app": normalized_app,
@@ -2460,8 +2508,7 @@ class Runtime:
                     }
                     if self._kwarg_supported(record_closing, "scope_hash"):
                         closing_kwargs["scope_hash"] = scope_hash
-                    if self._kwarg_supported(record_closing, "timeout"):
-                        closing_kwargs["timeout"] = min(0.04, max_wait)
+                    closing_supports_timeout = self._kwarg_supported(record_closing, "timeout")
                     supports_cancel = self._kwarg_supported(record_closing, "cancel")
                     supports_commit_tx = self._kwarg_supported(record_closing, "commit_tx")
 
@@ -2470,13 +2517,15 @@ class Runtime:
                         commit_tx: Callable[[Callable[[], None]], bool],
                     ) -> None:
                         kwargs = dict(closing_kwargs)
+                        if closing_supports_timeout:
+                            kwargs["timeout"] = _store_timeout(closing_deadline)
                         if supports_cancel:
                             kwargs["cancel"] = cancel
                         if supports_commit_tx:
                             kwargs["commit_tx"] = commit_tx
                         record_closing(**kwargs)
 
-                    self._run_context_metering(_write_closing, timeout_s=max_wait)
+                    self._run_context_metering(_write_closing, deadline=closing_deadline)
             except Exception:  # noqa: BLE001 - best effort; never alters closing response
                 pass
         return {
@@ -2629,6 +2678,12 @@ def _with_open_question_labels(
         for hit in result.hits
     )
     return replace(result, hits=hits)
+
+
+def _store_timeout(deadline: float) -> float:
+    """SQLite busy timeout for a metering write: at most 40 ms, never past ``deadline``."""
+
+    return max(0.001, min(0.04, deadline - time.monotonic()))
 
 
 def build_runtime(
