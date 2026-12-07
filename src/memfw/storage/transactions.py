@@ -450,7 +450,6 @@ class TransactionMixin:
                 temporary_candidates.extend(self.archives_dir.glob("*.tar.zst.tmp"))
             for candidate in temporary_candidates:
                 candidate.unlink(missing_ok=True)
-            self.pending_path.unlink(missing_ok=True)
             if self.recover_log_compaction():
                 changed.append("events.jsonl")
             if manifest.get("operation") in {
@@ -467,6 +466,9 @@ class TransactionMixin:
                 changed.extend(cast(Any, self)._reconcile_proxy_records(event_list))
             if manifest.get("operation") in {"delete", "fsck"}:
                 self.validate_knowledge_cards()
+            # Keep the manifest until every reconcile above has returned.
+            # Unlinking it first drops the attachment retry when a later step crashes.
+            self.pending_path.unlink(missing_ok=True)
             return changed
         finally:
             self._recovering = False

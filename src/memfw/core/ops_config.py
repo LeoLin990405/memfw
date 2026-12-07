@@ -373,6 +373,9 @@ def resolve_cache_dir(
 def cache_path_inside_vault(candidate: Path, vault_root: Path) -> bool:
     """True when ``candidate`` is the vault or inside it, including an alias.
 
+    The boundary is the resolved real path. A symlink that only relocates the
+    cache is not a vault crossing. Walking the unresolved path with
+    ``O_NOFOLLOW`` would raise ``NotADirectoryError`` on that symlink.
     A resolved path that already sits under the vault returns without opening
     any child. An alias is detected by walking only until the vault directory
     itself; the walk does not list the vault.
@@ -388,7 +391,7 @@ def cache_path_inside_vault(candidate: Path, vault_root: Path) -> bool:
     if lexical == resolved_vault or lexical.is_relative_to(resolved_vault):
         return True
     try:
-        with open_directory_outside_vault(directory, directory_identity(resolved_vault)):
+        with open_directory_outside_vault(lexical, directory_identity(resolved_vault)):
             return False
     except PathInsideVaultError:
         return True
@@ -411,7 +414,9 @@ def attachment_projection_cache_root(
     explicit = resolve_cache_dir(environ=environ, vault_root=vault_root)
     if explicit is not None:
         return explicit
-    default_cache = Path.home().expanduser().resolve() / DATA_ROOT
+    # Same real path as ``cache_root``: follow a symlink that relocates
+    # ``~/.local``, ``share``, or ``memfw`` before deciding it sits in the vault.
+    default_cache = (Path.home().expanduser().resolve() / DATA_ROOT).resolve()
     vault_resolved = Path(vault_root).expanduser().resolve()
     if default_cache == vault_resolved or default_cache.is_relative_to(vault_resolved):
         return None
