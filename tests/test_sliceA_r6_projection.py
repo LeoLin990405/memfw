@@ -149,13 +149,18 @@ def test_default_export_withholds_missing_and_malformed(
     meta = _meta(rels, tmp_path / "status" / "memory-meta-index.json")
     result = _export(repository, meta, tmp_path / "out")
     text = _tree_text(Path(str(result["tree"])))
-    for marker in HIDDEN.values():
-        assert marker not in text
+    assert HIDDEN["confidential"] not in text
     assert PUBLIC_BODY in text
     assert SHARED_BODY in text
     assert NONE_BODY in text
     if qmd == "0":
+        # Missing and malformed match explicit local-private: both are written.
         assert LOCAL_BODY in text
+        for name in ("empty", "blank", "number", "missing"):
+            assert HIDDEN[name] in text
+    else:
+        for marker in HIDDEN.values():
+            assert marker not in text
     config = _manifest(result)["config"]
     assert isinstance(config, dict)
     assert config["privacy_unified"] is True
@@ -223,7 +228,7 @@ def test_incremental_on_to_off_matches_cold(
     repository, meta = _switch_pair(tmp_path, "on-off")
     _configure(repository, unified=True, legacy="public")
     opened = _export(repository, meta, tmp_path / "on")
-    assert HIDDEN["missing"] not in _tree_text(Path(str(opened["tree"])))
+    assert HIDDEN["missing"] in _tree_text(Path(str(opened["tree"])))
     _configure(repository, unified=False, legacy="public")
     incremental = _export(
         repository,
@@ -257,7 +262,7 @@ def test_incremental_off_to_on_matches_cold(
     cold = _export(repository, meta, tmp_path / "cold")
     assert incremental["status"] == "exported"
     assert _rendered(incremental) == _rendered(cold)
-    assert HIDDEN["missing"] not in _tree_text(Path(str(cold["tree"])))
+    assert HIDDEN["missing"] in _tree_text(Path(str(cold["tree"])))
     assert PUBLIC_BODY in _tree_text(Path(str(cold["tree"])))
     config = _manifest(cold)["config"]
     assert isinstance(config, dict)
@@ -323,8 +328,10 @@ def _bad_pair(tmp_path: Path, name: str) -> tuple[Repository, Path]:
 
 def _assert_fail_closed(result: dict[str, object]) -> None:
     text = _tree_text(Path(str(result["tree"])))
-    assert HIDDEN["empty"] not in text
-    assert HIDDEN["missing"] not in text
+    # Unreadable config is switch-on and legacy local-private. On QMD=0 a
+    # missing or malformed row is written, the same as explicit local-private.
+    assert HIDDEN["empty"] in text
+    assert HIDDEN["missing"] in text
     assert PUBLIC_BODY in text
     config = _manifest(result)["config"]
     assert isinstance(config, dict)
@@ -409,7 +416,7 @@ def test_second_vault_yaml_read_cannot_change_the_filter(
     result = _export(repository, meta, tmp_path / "out")
     assert calls["n"] == 1
     text = _tree_text(Path(str(result["tree"])))
-    assert HIDDEN["missing"] not in text
+    assert HIDDEN["missing"] in text
     assert PUBLIC_BODY in text
     config = _manifest(result)["config"]
     assert isinstance(config, dict)

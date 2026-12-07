@@ -1065,8 +1065,8 @@ def _history_frontmatter(root: Path, memory_id: str) -> dict[str, Any] | None | 
     """Frontmatter of the newest history version.
 
     ``None`` means there is no history object. ``_UNREADABLE_HISTORY`` means the
-    newest object exists and did not parse; callers must not use an older copy
-    or the index. Order is the event ``after_hash`` chain, else ``base_hash``.
+    newest object is missing or did not parse; callers must not use an older
+    copy or the index. Order is the event ``after_hash`` chain, else ``base_hash``.
     """
 
     if not _MEM_ID_RE.fullmatch(memory_id):
@@ -1090,10 +1090,10 @@ def _history_frontmatter(root: Path, memory_id: str) -> dict[str, Any] | None | 
     chosen: str | None = None
     chain = _event_version_hashes(root, memory_id)
     if chain:
-        for digest in reversed(chain):
-            if digest in paths_by_hash:
-                chosen = digest
-                break
+        newest = chain[-1]
+        if newest not in paths_by_hash:
+            return _UNREADABLE_HISTORY
+        chosen = newest
     if chosen is None:
         chosen = _base_hash_tip(paths_by_hash)
     if chosen is None:
@@ -1186,7 +1186,7 @@ def _stamp_recovered_privacy(row: dict[str, Any], level: str) -> None:
 def _disappeared_privacy_level(root: Path, memory_id: str, legacy_privacy: str) -> str:
     """Privacy of a memory whose live file is gone.
 
-    The newest history version wins. An existing version that does not parse is
+    The newest history version wins. A missing or unparsable newest version is
     ``local-private`` and does not fall through to an older copy or the index.
     No history object at all may still use the index. Nothing readable is
     ``local-private``.

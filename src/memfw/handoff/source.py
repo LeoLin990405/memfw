@@ -62,6 +62,8 @@ class StoredSession:
     """The goal text: the first user turn with content once harness markers are removed."""
     tail: list[StoredTurn]
     calls: list[dict[str, str]]
+    citations: str = ""
+    """Every stored turn that contains ``mem:``, not only ``tail``."""
 
 
 def _calls(raw: Any) -> list[dict[str, str]]:
@@ -145,6 +147,11 @@ def load_session(db: Path | str, agent: str, session_id: str) -> StoredSession |
                 f" FROM {TABLE} WHERE agent = ? AND session_id = ? ORDER BY offset DESC LIMIT ?",
                 (*key, TAIL_ROWS),
             ).fetchall()
+            cite_rows = connection.execute(
+                f"SELECT text FROM {TABLE} WHERE agent = ? AND session_id = ?"
+                " AND withheld = 0 AND instr(text, 'mem:') > 0 ORDER BY offset",
+                key,
+            ).fetchall()
             call_rows = connection.execute(
                 f"SELECT tool_calls FROM {TABLE} WHERE agent = ? AND session_id = ?"
                 " AND withheld = 0 AND tool_calls NOT IN ('', '[]') ORDER BY offset LIMIT ?",
@@ -169,4 +176,7 @@ def load_session(db: Path | str, agent: str, session_id: str) -> StoredSession |
         first_user=goal_text([str(row["text"] or "") for row in first_rows]),
         tail=[_turn(row) for row in reversed(tail_rows)],
         calls=calls,
+        citations="\n".join(
+            text for row in cite_rows if (text := str(row["text"] or "").strip())
+        ),
     )

@@ -572,8 +572,45 @@ def checked_clearance(clearance: Any) -> frozenset[str] | None:
     return parsed
 
 
+def _search_unified(config: Mapping[str, Any] | None) -> bool:
+    """Vault privacy switch. A standalone HTTP copy without ``memfw`` stays off."""
+
+    try:
+        from memfw.ports.privacy import config_flag
+    except ImportError:
+        return False
+    return config_flag(config, "privacy", "missing_default_unified", default=True)
+
+
+def _fts_privacy(text: str, metadata: dict[str, Any], legacy: str, *, unified: bool) -> str:
+    """MM0 level, with malformed privacy read as ``local-private`` when unified."""
+
+    classified = metadata_privacy(text, metadata, legacy)
+    if not unified:
+        return classified
+    try:
+        from memfw.ports.privacy import malformed_privacy, unified_read_level
+    except ImportError:
+        return classified
+    present = "privacy" in metadata
+    raw = metadata.get("privacy") if present else None
+    if not malformed_privacy(raw, present=present):
+        return classified
+    tags = metadata.get("tags")
+    return str(
+        unified_read_level(
+            raw,
+            tags if isinstance(tags, list) else (),
+            present=True,
+            legacy=legacy,
+            sensitivity=metadata.get("sensitivity"),
+            unified=True,
+        )
+    )
+
+
 def document_payload(
-    root: Path, identifier: str, *, legacy_privacy: str | None = None
+    root: Path, identifier: str, *, legacy_privacy: str | None = None, unified: bool = False
 ) -> dict[str, Any] | None:
     """Read one memory document's authoritative Markdown for the result payload.
 
@@ -595,10 +632,11 @@ def document_payload(
     return _document_payload_from_metadata(
         raw,
         metadata,
-        metadata_privacy(
+        _fts_privacy(
             text,
             metadata,
             legacy_privacy if legacy_privacy is not None else vault_legacy_privacy(root),
+            unified=unified,
         ),
     )
 
@@ -687,7 +725,11 @@ _CjkUniqueKeyLoader.add_constructor(yaml.resolver.BaseResolver.DEFAULT_MAPPING_T
 
 @lru_cache(maxsize=4096)
 def _cached_cjk_document_payload(
-    base: Path, identifier: str, legacy_privacy: str, key: CjkShortDocumentKey
+    base: Path,
+    identifier: str,
+    legacy_privacy: str,
+    key: CjkShortDocumentKey,
+    unified: bool = False,
 ) -> dict[str, Any]:
     path = base / "memories" / f"{identifier}.md"
     with open(path, "rb", opener=_open_regular_markdown) as stream:
@@ -704,7 +746,7 @@ def _cached_cjk_document_payload(
             pass
     if isinstance(metadata, dict):
         metadata = fold_temporal_aliases(metadata, strict=False)
-        privacy = str(read_path.metadata_level(metadata, legacy_privacy))
+        privacy = _fts_privacy(text, metadata, legacy_privacy, unified=unified)
     else:
         # Preserve the legacy payload for a caller that has no clearance filter.
         metadata = fold_temporal_aliases(_metadata_from_text(text), strict=False)
@@ -1462,6 +1504,7 @@ def _alias_expansion(
     include_change_events: bool = False,
     events: list[dict[str, Any]] | None = None,
     extra_admission: CjkShortAdmission | None = None,
+    unified: bool = False,
 ) -> tuple[list[dict[str, Any]], str | None]:
     """Fuse alias hits into ``results``. No ``concepts/`` directory costs one stat.
 
@@ -1512,7 +1555,9 @@ def _alias_expansion(
     alias_rows: list[dict[str, Any]] = []
     alias_event_rows: list[dict[str, Any]] = []
     for memory_id, why in hits:
-        payload = document_payload(base, memory_id, legacy_privacy=legacy_privacy)
+        payload = document_payload(
+            base, memory_id, legacy_privacy=legacy_privacy, unified=unified
+        )
         if payload is None:
             continue
         if catalog_enabled:
@@ -1750,6 +1795,7 @@ def search_vault(
     if not has_vault or not (base / "index.sqlite3").is_file():
         raise internal_error()
     legacy_privacy = str(read_path.legacy_default_from_config(config))
+    unified = _search_unified(config)
     catalog_enabled = _catalog_admission_enabled()
     tombstones: dict[str, Any] = {}
     if catalog_enabled:
@@ -1776,11 +1822,15 @@ def search_vault(
         payload: dict[str, Any] | None
         if key is not None and key[1][3] <= _CJK_CACHEABLE_FILE_BYTES:
             try:
-                payload = _cached_cjk_document_payload(base, identifier, legacy_privacy, key)
+                payload = _cached_cjk_document_payload(
+                    base, identifier, legacy_privacy, key, unified
+                )
             except OSError:
                 return None
         else:
-            payload = document_payload(base, identifier, legacy_privacy=legacy_privacy)
+            payload = document_payload(
+                base, identifier, legacy_privacy=legacy_privacy, unified=unified
+            )
         if payload is None:
             return None
         if catalog_enabled:
@@ -2040,6 +2090,7 @@ def search_vault(
         include_change_events=include_change_events,
         events=events_list if doc_scope == "all" else None,
         extra_admission=extra_admission,
+        unified=unified,
     )
     errors: list[str] = []
     if term_note:

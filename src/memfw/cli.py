@@ -1056,13 +1056,47 @@ def _require_related(repository: Repository, staged: Candidate, details: dict[st
             _candidate_error(details, "related_not_found", str(exc))
 
 
-def _candidate_rejection_details(staged: Candidate, *, redact: bool) -> dict[str, Any]:
+def _suggestion_memory_live(repository: Repository, memory_id: str) -> bool:
+    try:
+        repository.get(memory_id)
+    except MemfwError:
+        return False
+    return True
+
+
+def _drop_deleted_suggestion_titles(repository: Repository, details: dict[str, Any]) -> None:
+    """A refusal must not repeat the title of a deleted or missing memory."""
+
+    suggestions = details.get("suggestions")
+    if not isinstance(suggestions, list):
+        return
+    cleaned: list[Any] = []
+    for item in suggestions:
+        if not isinstance(item, dict):
+            cleaned.append(item)
+            continue
+        row = dict(item)
+        memory_id = row.get("memory_id")
+        if (
+            isinstance(memory_id, str)
+            and memory_id
+            and not _suggestion_memory_live(repository, memory_id)
+        ):
+            row.pop("title", None)
+        cleaned.append(row)
+    details["suggestions"] = cleaned
+
+
+def _candidate_rejection_details(
+    repository: Repository, staged: Candidate, *, redact: bool
+) -> dict[str, Any]:
     from .capture.lifecycle import candidate_dict
 
     details = candidate_dict(staged)
     if redact:
         details.pop("body", None)
         details.pop("title", None)
+    _drop_deleted_suggestion_titles(repository, details)
     return details
 
 
@@ -1194,7 +1228,7 @@ def candidate_apply(
 
     def rejection_details(staged: Candidate) -> dict[str, Any]:
         return _candidate_rejection_details(
-            staged, redact=repository.tombstone_check_enabled()
+            repository, staged, redact=repository.tombstone_check_enabled()
         )
 
     def refuse_hash(staged: Candidate, details: dict[str, Any], *, body_matches: bool) -> None:

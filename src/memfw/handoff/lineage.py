@@ -59,11 +59,16 @@ def lineage_enabled(vault: Path | None) -> bool:
 def turn_citation_text(session: StoredSession) -> str:
     """Turn text that can cite a memory, before ``--recent`` or truncation.
 
-    The goal's task file is not turn text and is not included.
+    Citations are read from every stored turn. ``recent_turns`` still stops at
+    ``TAIL_ROWS``. The goal's task file is not turn text and is not included.
     """
 
-    parts = [turn.text for turn in session.tail if turn.text]
-    blob = "\n".join(parts)
+    cited = session.citations.strip()
+    if cited:
+        blob = cited
+    else:
+        parts = [turn.text for turn in session.tail if turn.text]
+        blob = "\n".join(parts)
     first = session.first_user.strip()
     if first and first not in blob:
         return f"{first}\n{blob}" if blob else first

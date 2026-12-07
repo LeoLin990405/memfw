@@ -54,7 +54,6 @@ from memfw.ports.privacy import (
     bind_unified,
     config_flag,
     current_unified,
-    field_level,
     legacy_default_from_config,
     malformed_privacy,
     reset_unified,
@@ -1279,7 +1278,21 @@ def _legacy__skip_reason(
     )
     reason = verdict.reason
     if isinstance(reason, str) or reason is None:
-        if reason is None and _unified_should_skip(document, policy, off_host=off_host):
+        if current_unified():
+            # The catalog still classifies a malformed value as unknown.
+            # The unified rule is local-private, so it decides that privacy skip.
+            # A meta-index value can still tighten an off-host export.
+            if _unified_should_skip(document, policy, off_host=off_host):
+                return "privacy"
+            merged = _merge_legacy_privacy(
+                record.get("privacy_class"),
+                getattr(document, "privacy", None),
+                getattr(document, "top_level_sensitivity", None),
+                record.get("privacy_raw"),
+            )
+            if reason == "privacy" and not (off_host and merged != "none"):
+                return None
+        elif reason is None and _unified_should_skip(document, policy, off_host=off_host):
             return "privacy"
         return reason
     return None
@@ -1311,14 +1324,20 @@ def _legacy_skip_reason(
         getattr(document, "top_level_sensitivity", None),
         record.get("privacy_raw"),
     )
-    if effective_class in policy.skip_privacy:
-        return "privacy"
-    if off_host and effective_class != "none":
-        return "privacy"
+    if current_unified():
+        if _unified_should_skip(document, policy, off_host=off_host):
+            return "privacy"
+        # The meta-index can tighten a public document to unknown. Off-host
+        # still drops that row; the document snapshot alone would keep it.
+        if off_host and effective_class != "none":
+            return "privacy"
+    else:
+        if effective_class in policy.skip_privacy:
+            return "privacy"
+        if off_host and effective_class != "none":
+            return "privacy"
     if not policy.include_change_events and is_change_event(document, policy):
         return "change_event"
-    if _unified_should_skip(document, policy, off_host=off_host):
-        return "privacy"
     return None
 
 
@@ -1504,18 +1523,6 @@ def _snapshot_privacy(document: MemoryDocument) -> tuple[Any, bool | None]:
     return privacy_inputs(document)
 
 
-def _export_default_withholds(privacy: Any, present: bool) -> bool:
-    if not present:
-        return True
-    if privacy is None:
-        return False
-    if malformed_privacy(privacy, present=True) or not isinstance(privacy, str):
-        return True
-    if privacy.strip().lower() in {"none", "null"}:
-        return False
-    return field_level(privacy) == "unknown"
-
-
 def _catalogue_unified_level(
     document: MemoryDocument,
     *,
@@ -1553,29 +1560,41 @@ def _unified_should_skip(
     privacy, present = _snapshot_privacy(document)
     if present is None:
         return True
-    if not off_host and not policy.skip_privacy:
-        # Export-default is fail-closed even when legacy is public.
-        return _export_default_withholds(privacy, present)
     legacy = _EXPORT_LEGACY.get()
-    base = _catalogue_unified_level(
-        document, privacy=privacy, present=present, legacy=legacy, with_tags=False
-    )
+    # A missing key and a malformed value are local-private, same as an
+    # explicit local-private, even when the legacy default is public.
+    # An unknown level string stays unknown.
+    if present is False or privacy is None or malformed_privacy(privacy, present=True):
+        judged: Any = "local-private"
+        judged_present = True
+    else:
+        judged = privacy
+        judged_present = present
     level = _catalogue_unified_level(
-        document, privacy=privacy, present=present, legacy=legacy, with_tags=True
+        document, privacy=judged, present=judged_present, legacy=legacy, with_tags=True
     )
     projected = _PROJ_LEVEL.get(level, "unknown")
     # Off-host still carries public and shared. It drops local-private and
     # unknown, including a malformed value the legacy class called public.
     if off_host and projected in {"local-private", "unknown"}:
         return True
-    if projected in policy.skip_privacy:
+    skip = set(policy.skip_privacy)
+    if _catalog_admit_qmd_enabled() and not policy.skip_privacy:
+        # QMD=1's default export skips local-private and unknown (N1).
+        skip.update(("local-private", "unknown"))
+    if projected in skip:
         return True
-    # A tag or sensitivity can only tighten. Skipping local-private also
-    # skips that same field once a tag has tightened it to unknown.
+    # Skipping local-private also skips an unknown level string (R3) and a
+    # field a tag has tightened from local-private to unknown.
+    if projected == "unknown" and "local-private" in skip:
+        return True
+    # QMD=0 with an empty skip list still withholds an unknown string.
+    # local-private, including a missing or malformed field, is written.
     return (
-        projected == "unknown"
-        and base == "local-private"
-        and "local-private" in policy.skip_privacy
+        not off_host
+        and not policy.skip_privacy
+        and not _catalog_admit_qmd_enabled()
+        and projected == "unknown"
     )
 
 

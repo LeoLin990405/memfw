@@ -56,9 +56,19 @@ projections out of the vault; see the 0.4.0
   local-private`, or an off-host export) treat an empty, whitespace-only, or
   non-string privacy value as `local-private` under the privacy switch. A
   missing key does the same unless the vault legacy default says otherwise.
-  The default QMD projection export also withholds an empty, whitespace,
+  The QMD=1 default projection export withholds an empty, whitespace,
   missing, non-string, or unknown privacy body even when that legacy default
-  is public. In that filtering mode, and for `--skip-privacy` or off-host,
+  is public. QMD=0 with no `--skip-privacy` writes a missing or malformed
+  value the same way it writes explicit `local-private`, and still withholds
+  an unknown level string such as `confidential`. `--skip-privacy
+  local-private` also withholds that unknown string. `--skip-privacy unknown`
+  withholds only unknown strings. `memfw search` (FTS) under a full local
+  clearance returns a malformed privacy row, because that row is
+  `local-private`. Handoff resolves `mem:<id>` in every stored turn, not only
+  the last 600. A disappeared file whose newest history object is missing is
+  withheld instead of falling back to an older copy. A candidate-apply
+  refusal omits `suggestions[].title` when that memory is gone. In that
+  filtering mode, and for `--skip-privacy` or off-host,
   `export-failures.jsonl` stores counts by reason and not per-item ids.
   A resolve filter whose clearance names `public`, `shared`, or
   `local-private` uses that missing-key level, so it does not keep a body
@@ -98,7 +108,10 @@ projections out of the vault; see the 0.4.0
   not recorded, and turning the switch back on does not block that text.
   `memfw update --body`, `memfw supersede`, restoring a file by hand, and a
   candidate that already contains a deleted body are not covered. CLI `memfw
-  memory-related` still ignores clearance (known gap G6). The strings `none`
+  memory-related` still ignores clearance (known gap G6). If
+  `MEMFW_CATALOG_DB` points at a file that exists but is not a usable catalog
+  database, `memfw delete --apply` can record the DELETE and then leave a
+  pending transaction. That case is a separate change. The strings `none`
   and `null` remain explicit public spellings. The read-only HTTP service is
   unchanged.
 
