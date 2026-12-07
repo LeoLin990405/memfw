@@ -19,7 +19,7 @@ Markdown is the source of truth · hash-linked JSONL events · rebuildable FTS5 
 <a href="#-optional-adapters"><img src="https://img.shields.io/badge/adapters-12_(off_by_default)-64748B?style=flat-square" alt="12 adapters (off by default)"></a>
 <a href="#evaluation"><img src="https://img.shields.io/badge/evaluation-bounded-D97706?style=flat-square" alt="Bounded evaluation"></a>
 
-<sub>This branch is the 0.8.1 candidate. Local tags include v0.8.0 and v0.5.0. Publication is decided at release time, not by this file. Local validation notes are in <a href="docs/testing/0.8.0.md">the 0.8.0 test record</a>.</sub>
+<sub>This branch is the 0.8.1 candidate. Local tags include v0.8.0 and v0.5.0. Publication is decided at release time, not by this file. Historical 0.8.0 validation notes are in <a href="docs/testing/0.8.0.md">the 0.8.0 test record</a>.</sub>
 
 </div>
 
@@ -75,7 +75,7 @@ agent CLIs / apps ──readers──► conversation store (local, redacted)
                                 read-only; they do not write the vault
 ```
 
-**On this branch (0.8.0 candidate), one line each:**
+**On this branch (0.8.1 candidate), one line each:**
 
 - The bounded recall kernel calls only the providers the boundary names. `Runtime.build_recall_kernel()` builds it. Default search stays `hybrid`.
 - `RecallProvider` adapters sit on that kernel. FTS and the conversation store are built in; QMD, bm25s, Qdrant, and remote run only when configured.
