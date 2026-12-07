@@ -14,7 +14,6 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, Any, Literal, NoReturn
 
 import typer
-import yaml
 
 if TYPE_CHECKING:
     from .runtime import Runtime
@@ -39,6 +38,7 @@ from .core.evidence_refs import is_attachment_reference
 from .core.local_data import vault_identity
 from .core.models import Layer, Tier, foreign_event_kind_counts
 from .core.repository import Repository, open_vault
+from .core.vault_yaml import MAX_VAULT_YAML_BYTES, load_vault_yaml_bytes
 from .corroboration import (
     CorroborationError,
     OtherVaultError,
@@ -1828,14 +1828,13 @@ def _table_file(path: Path) -> TierTable:
     """Read a ``tier_decay`` document. Errors name no path and no parser text."""
 
     try:
-        text = path.read_text(encoding="utf-8")
-    except (OSError, UnicodeError):
+        with path.open("rb") as handle:
+            data = handle.read(MAX_VAULT_YAML_BYTES + 1)
+    except OSError:
         raise IntegrityError("tier_decay table is missing or unreadable") from None
-    try:
-        raw = yaml.safe_load(text)
-    except yaml.YAMLError:
-        raise IntegrityError("tier_decay table is not valid YAML") from None
-    return parse_tier_table(raw)
+    # Same checks as vault.yaml on 0.8.1: size bound, UTF-8, duplicate keys
+    # rejected, fixed VaultYamlReadError("config_error") on any parse fault.
+    return parse_tier_table(load_vault_yaml_bytes(data))
 
 
 def _limits(repository: Repository) -> BudgetLimits:

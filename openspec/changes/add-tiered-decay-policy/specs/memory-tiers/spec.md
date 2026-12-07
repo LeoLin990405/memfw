@@ -149,3 +149,6 @@
 - GIVEN `--table` 指向一个 `idle_days: -1` 的文件
 - WHEN 运行 `memfw tiers plan --json --table <它>`
 - THEN 退出码非零，stderr 指出字段路径，stdout 为空
+
+## 规划方补充（2026-12-07，tiered r3 rebase 到 0.8.1）
+- `tiers plan --table <文件>` 读取表文件时 SHALL 与 `vault.yaml` 用同一校验：YAML 语法错误或重复键一律按非法配置失败（与 0.8.1 读取 `vault.yaml` 一致：stderr 末行 `VaultYamlReadError: config_error` 或 `IntegrityError: <字段路径> …`，退出码同 `history_keep: -1`），不再「后者覆盖」。裁决 4 的「后者覆盖」前提随 0.8.1 作废。

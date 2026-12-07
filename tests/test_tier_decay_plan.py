@@ -399,8 +399,9 @@ def test_plan_unreadable_table_process_names_no_path(tmp_path: Path) -> None:
     binary.write_bytes(b"\xff\xfe not yaml")
     for path, expected in (
         (missing, "tier_decay table is missing or unreadable"),
-        (bad_yaml, "tier_decay table is not valid YAML"),
-        (binary, "tier_decay table is missing or unreadable"),
+        # r3 (0.8.1): parse and UTF-8 faults use the vault.yaml checks.
+        (bad_yaml, "VaultYamlReadError: config_error"),
+        (binary, "VaultYamlReadError: config_error"),
     ):
         result = _plan_process(vault, path)
         combined = result.stdout + result.stderr

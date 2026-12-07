@@ -183,7 +183,7 @@ baseline、当前表、`by_bucket` 来自同一次读取的同一份 docs 和 ac
 
 重复 YAML 键沿用 PyYAML `safe_load` 的后者覆盖，不单独拒绝。这与普通配置相同。`tier_decay.by_type.demo` 里两个 `idle_days` 时 `read_config` 只看到后一个。
 
-（r3 补记，0.8.1 基线事实）0.8.1 起 `vault.yaml` 由有界快照读取器 `UniqueSafeLoader` 读取，任何层级的重复键都让 `read_config` 抛 `VaultYamlReadError: config_error`（退出码 1，不回显内容）；这是基线行为，本 change 没有改。所以 vault 里的 `tier_decay` 重复键现在是失败而不是后者覆盖。`tiers plan --table <文件>` 读表文件仍用 `yaml.safe_load`，重复键后者覆盖。两者不一致，r3 不改行为，交规划方决定是否让表文件也改用同一加载器。
+（r3 补记，0.8.1 基线事实）0.8.1 起 `vault.yaml` 由有界快照读取器 `UniqueSafeLoader` 读取，任何层级的重复键都让 `read_config` 抛 `VaultYamlReadError: config_error`（退出码 1，不回显内容）；这是基线行为，本 change 没有改。所以 vault 里的 `tier_decay` 重复键现在是失败而不是后者覆盖。`tiers plan --table <文件>` 读表文件仍用 `yaml.safe_load`，重复键后者覆盖。两者不一致。规划方 2026-12-07 裁定：表文件也拒绝重复键，与 `vault.yaml` 同一校验，裁决 4 的「后者覆盖」作废（见下文 r3 第二步）。
 
 ## r3 rebase（2026-12-07，Claude 接手）
 
@@ -191,3 +191,5 @@ baseline、当前表、`by_bucket` 来自同一次读取的同一份 docs 和 ac
 - 0.8.1 基线变化带来的一处开发测试调整：`vault.yaml` 语法错误在 0.8.1 上是固定的 `VaultYamlReadError: config_error`（`IntegrityError` 子类），不再是 `IntegrityError: Invalid vault configuration…`。基线上的 `tiers run --dry-run` 同样如此（探针：退出码 1，stdout 空，不含标记串）。`tests/test_tier_decay_r2_plan_errors.py` 两条断言改成末行等于这一行，标记串和路径检查不变。字段级错误（`tier_decay.by_type.preference.idle_days`）仍是 `IntegrityError: <字段路径>`，未变。
 - 关闭态金样（T2）在 `fe5e8882` 上重录：合成 vault 9 条记忆，`--now 2026-06-01T00:00:00Z`、`--id-seed claude-r3-seed`、`max_count 5`、`forget_policy: decay`；配置 4 种关闭态（无键、样例表 `enabled: false`、只有 `enabled: false`、`tier_decay: {}`）加 1 种对照（样例表 `enabled: true`）；命令 9 步：`tiers --help`、`tiers run --dry-run`、`tiers run --dry-run --idle-days 10`、`forget run --policy decay --dry-run`、`budget show`、`tiers run --apply`、`forget run --policy decay --apply`、`auto_enforce_on_write: true` 后 `add`（走 `enforce_budget`）、再 `tiers run --dry-run`。每步记 stdout、stderr、退出码和 vault 内每个文件的 sha256。
 - 结果：基线在两个不同工作目录各录一次，JSON 逐字节相同（sha256 `03b5a486…6528172`）。r3 tip 在 py3.14 和 py3.11 上：4 种关闭态 × 8 个已有执行步骤全部与基线同输入逐字节一致；3 种 `tier_decay` 关闭态与基线「无键」也逐字节一致（`vault.yaml` 本身除外，输入不同）。唯一差异是 `tiers --help` 多一行 `plan`（裁决 2 允许）。对照组 `enabled: true` 在降冷和衰减步骤上有差异，说明比较能看出变化。录制脚本和数据随 r3 报告交给规划方（不进仓库，验收套件的金样仍由测试者在新基线上重录）。
+- r3 第二步（规划方 2026-12-07 补充裁定）：`tiers plan --table <文件>` 读表文件改用 `vault.yaml` 的同一校验，不另写解析。`memfw.ports.vault_yaml_io.read_document` 里的「UTF-8 解码 + `unique_loader(..., allow_merge_overrides=True)` + 任何异常都记为 `config_unreadable`」抽成 `load_config_bytes()`，`read_document` 改为调用它，行为不变。`memfw.core.vault_yaml.load_vault_yaml_bytes()` 在它前面加同一个 1 MiB 上限，出错时抛同一个 `VaultYamlReadError`。CLI `_table_file` 最多读 `MAX_VAULT_YAML_BYTES + 1` 字节后交给它，文档形状仍由 `parse_tier_table` 校验。结果：表文件的语法错误、重复键（任何层级）、非 UTF-8 或超过 1 MiB，末行都是 `VaultYamlReadError: config_error`，退出码 1，stdout 为空，不回显标记串和路径。文件不存在或读不了时，仍报 `IntegrityError: tier_decay table is missing or unreadable`。关闭态不读表文件，金样不受影响（重录比对见报告）。
+
