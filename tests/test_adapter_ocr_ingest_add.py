@@ -841,6 +841,90 @@ def test_add_failure_modes_leave_no_candidate_and_leak_no_secrets_or_body(
         assert leftover_tmp == []
 
 
+def _async_missing_output_file_scenario(result_json: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "tools": {
+            "pdf_info": {"json": {"pages": 10, "words_per_page": 0}},
+            "ocr_submit": {"json": {"job_id": "job-d1", "pid": 1}},
+            "ocr_job_result": {"json": result_json},
+        },
+        "ocr_job_status_seq": [{"json": {"running": False}}],
+    }
+
+
+def _assert_missing_output_file_is_ocr_failed(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    result_json: dict[str, Any],
+    *,
+    leaked: str,
+) -> None:
+    source = _make_sample_file(tmp_path, "d1.pdf", b"%PDF-1.4 d1\n")
+    candidates = tmp_path / "candidates"
+    cmd, _log = _setup_fake_server(tmp_path, _async_missing_output_file_scenario(result_json))
+    rc = main(
+        [
+            "add",
+            str(source),
+            "--candidates-dir",
+            str(candidates),
+            "--async-pages",
+            "5",
+            "--poll-seconds",
+            "0.01",
+            "--job-timeout",
+            "5",
+            "--server-command",
+            *cmd,
+        ]
+    )
+    captured = capsys.readouterr()
+    assert rc == 1
+    assert captured.out == ""
+    assert captured.err == "error: ocr_failed tool=ocr_job_result\n"
+    assert leaked not in captured.out
+    assert leaked not in captured.err
+    expected_id = _sha256_of(source)[:16]
+    assert not (candidates / expected_id).exists()
+    if candidates.exists():
+        leftover_tmp = [p.name for p in candidates.iterdir() if p.name.startswith(".tmp-")]
+        assert leftover_tmp == []
+
+
+def test_d1_a2_done_shape_without_output_file_is_ocr_failed(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """D-1 A2: a done payload with output_file removed is ocr_failed."""
+
+    _assert_missing_output_file_is_ocr_failed(
+        tmp_path,
+        capsys,
+        {"job_id": "job-d1", "chars": 12, "preview": "preview-not-body"},
+        leaked="preview-not-body",
+    )
+
+
+def test_d1_a3_inline_text_without_output_file_is_ocr_failed(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """D-1 A3: missing output_file plus inline text is ocr_failed; the text is ignored."""
+
+    inline = "Synthetic inline body"
+    _assert_missing_output_file_is_ocr_failed(
+        tmp_path,
+        capsys,
+        {
+            "job_id": "job-d1",
+            "chars": 21,
+            "preview": "preview-not-body",
+            "text": inline,
+        },
+        leaked=inline,
+    )
+
+
 @pytest.mark.parametrize("escape_mode", ["etc_hosts", "symlink", "hardlink", "dotdot"])
 def test_add_rejects_output_file_escape_and_leaves_no_candidate(
     tmp_path: Path,

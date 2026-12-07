@@ -630,28 +630,22 @@ def _run_ocr_via_mcp(
                         timeout=max(5.0, cfg.job_timeout),
                     )
                     result_payload = _require_json_mapping(result_res, tool="ocr_job_result")
-                    if (
-                        "output_file" in result_payload
-                        and result_payload["output_file"] is not None
-                    ):
-                        raw_out = result_payload["output_file"]
-                        if not isinstance(raw_out, str) or not raw_out.strip():
-                            raise OcrIngestError(
-                                BAD_TOOL_RESULT, exit_code=1, tool="ocr_job_result"
-                            )
-                        body = _read_output_file_confined(
-                            raw_out,
-                            out_dir,
-                            allowed_dir_fd=out_dir_fd,
-                            expected_identity=out_dir_id,
-                            tool="ocr_job_result",
-                        )
-                        return body, cfg.ocr_engine, pages_val
-
-                    if result_payload.get("status") == "no output yet":
+                    # Presence of output_file is the only done signal. A missing
+                    # key or JSON null is ocr_failed; extra fields are ignored.
+                    # A present value still goes through the path checks below.
+                    if "output_file" not in result_payload or result_payload["output_file"] is None:
                         raise OcrIngestError(OCR_FAILED, exit_code=1, tool="ocr_job_result")
-
-                    raise OcrIngestError(BAD_TOOL_RESULT, exit_code=1, tool="ocr_job_result")
+                    raw_out = result_payload["output_file"]
+                    if not isinstance(raw_out, str) or not raw_out.strip():
+                        raise OcrIngestError(BAD_TOOL_RESULT, exit_code=1, tool="ocr_job_result")
+                    body = _read_output_file_confined(
+                        raw_out,
+                        out_dir,
+                        allowed_dir_fd=out_dir_fd,
+                        expected_identity=out_dir_id,
+                        tool="ocr_job_result",
+                    )
+                    return body, cfg.ocr_engine, pages_val
         except McpStdioError as exc:
             raise _map_mcp_error(exc, fallback_tool=None) from None
         except OcrIngestError:

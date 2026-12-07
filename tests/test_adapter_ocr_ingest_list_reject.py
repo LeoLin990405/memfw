@@ -311,6 +311,63 @@ def test_list_fail_closed_on_symlink_or_non_dir_and_config_loading(
     assert exc_tampered.value.exit_code == 1
 
 
+def test_t6_q1_symlink_candidates_root_is_invalid_config_and_not_followed(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """T6-Q1: a symlink --candidates-dir is invalid_config exit 2 and is not followed."""
+
+    real_dir = tmp_path / "real-queue"
+    real_dir.mkdir(mode=0o700)
+    link_dir = tmp_path / "queue-link"
+    link_dir.symlink_to(real_dir, target_is_directory=True)
+    notes = tmp_path / "notes"
+    notes.mkdir()
+    vault = tmp_path / "vault"
+    vault.mkdir()
+    source = tmp_path / "scan.pdf"
+    source.write_bytes(b"%PDF-1.4 t6q1\n")
+    sentinel = tmp_path / "server-started"
+    cid = "0123456789abcdef"
+    before = sorted(path.name for path in real_dir.iterdir())
+    marker = f"open({str(sentinel)!r}, 'w').write('started')"
+    commands = [
+        ["list", "--candidates-dir", str(link_dir), "--json"],
+        ["reject", cid, "--candidates-dir", str(link_dir)],
+        [
+            "approve",
+            cid,
+            "--candidates-dir",
+            str(link_dir),
+            "--notes-root",
+            str(notes),
+            "--vault",
+            str(vault),
+            "--dest",
+            "inbox",
+        ],
+        [
+            "add",
+            str(source),
+            "--candidates-dir",
+            str(link_dir),
+            "--server-command",
+            sys.executable,
+            "-c",
+            marker,
+        ],
+    ]
+    for argv in commands:
+        rc = main(argv)
+        captured = capsys.readouterr()
+        assert rc == 2, argv
+        assert captured.out == "", argv
+        assert captured.err == "error: invalid_config\n", (argv[0], captured.err)
+    assert not sentinel.exists()
+    assert sorted(path.name for path in real_dir.iterdir()) == before
+    assert link_dir.is_symlink()
+
+
 def test_reject_moves_intact_to_trash_updates_ledger_and_allows_readd(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
