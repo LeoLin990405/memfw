@@ -504,10 +504,12 @@ def private_index_paths(shared: Path) -> list[Path]:
 
 # A second process cannot see ``_live_private_indexes``. The on-disk mark is
 # ``<index>.live`` (pid plus a newline, mode 0600). Freshness is the file
-# mtime. Cleanup treats an unreadable mark as in use. A new builder may
-# replace a mark whose pid is dead, whose mtime is older than two minutes,
-# or whose body is not a pid line.
+# mtime. An empty or corrupt mark counts as in use until it is older than one
+# hour. A mark that cannot be read counts as in use while the file exists.
+# A new builder may replace a mark whose pid is dead, whose mtime is older
+# than two minutes, or whose body is not a pid line.
 _LIVE_LEASE_STALE_S = 120.0
+_GARBAGE_LIVE_LEASE_STALE_S = 3600.0
 _LIVE_LEASE_SUFFIX = ".live"
 _PID_LINE = re.compile(rb"^[0-9]+\n$")
 
@@ -559,7 +561,11 @@ def _private_index_in_use(path: Path) -> bool:
 
 
 def private_index_in_use(path: Path) -> bool:
-    """True when this process, or a live unexpired ``.live`` mark, owns ``path``."""
+    """True when this process, or a live unexpired ``.live`` mark, owns ``path``.
+
+    An empty or corrupt mark stays in use until its mtime is older than one
+    hour. A mark this process cannot read stays in use while the file exists.
+    """
 
     if _private_index_in_use(path):
         return True
@@ -567,8 +573,15 @@ def private_index_in_use(path: Path) -> bool:
     holder = _read_live_lease(lease)
     if holder is None:
         try:
-            lease.stat()
+            lease.read_bytes()
+            started = lease.stat().st_mtime
         except OSError:
+            try:
+                lease.stat()
+            except OSError:
+                return False
+            return True
+        if time.time() - started > _GARBAGE_LIVE_LEASE_STALE_S:
             return False
         return True
     pid, started = holder
