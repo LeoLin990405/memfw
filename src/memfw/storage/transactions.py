@@ -283,11 +283,15 @@ class TransactionMixin:
                             segment.unlink()
                             cleaned.append(segment.relative_to(self.root).as_posix())
             self._reconcile_proposal_objects(self.events())
-            # Proxy files can already be gone while a finished private index
-            # remains. Retry only those. A .live index and the shared index stay.
-            from ..attachments.proxies import proxy_index_file, retry_abandoned_private_indexes
-
-            retry_abandoned_private_indexes(proxy_index_file(self.root))
+            # No import of attachments here: that edge cycles the two packages.
+            # The attachment mixin supplies the retry; a host without it no-ops.
+            # Finished private indexes only. A .live file and the shared index stay.
+            retry_private = cast(
+                Callable[[], None] | None,
+                getattr(self, "_retry_finished_private_indexes", None),
+            )
+            if retry_private is not None:
+                retry_private()
             return cleaned
         try:
             manifest = json.loads(self.pending_path.read_text(encoding="utf-8"))

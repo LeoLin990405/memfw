@@ -832,6 +832,18 @@ class AttachmentStoreMixin:
             for problem in problems
         ]
 
+    def _retry_finished_private_indexes(self: RepositoryHost) -> None:
+        """Delete private indexes whose request has finished.
+
+        The shared index is not in that set. A private index with a live
+        lease is left alone. ``recover_pending`` calls this by name so the
+        storage layer does not import attachments.
+        """
+
+        from .proxies import proxy_index_file, retry_abandoned_private_indexes
+
+        retry_abandoned_private_indexes(proxy_index_file(self.root))
+
     def _reconcile_attachment_records(self: RepositoryHost, events: list[Event]) -> list[str]:
         """Recovery after an interrupted attachment write.
 
@@ -848,9 +860,7 @@ class AttachmentStoreMixin:
         # failed, the files may already be gone and the loop below will not
         # run again. Finished private indexes are still owed; a rebuilt shared
         # index and a live private file stay.
-        from .proxies import proxy_index_file, retry_abandoned_private_indexes
-
-        retry_abandoned_private_indexes(proxy_index_file(self.root))
+        self._retry_finished_private_indexes()
         if not directory.is_dir():
             return removed
         states = attachment_states(events)
