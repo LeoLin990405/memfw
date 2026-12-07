@@ -197,12 +197,12 @@ packages/adapters/memfw-adapter-notebook-catalog/
 
 | 字段 | 类型 / 值 | 说明 |
 |---|---|---|
-| `source` | `str` | 固定为 `"notebooks"`（本适配器来源名不可通过配置改名） |
+| `source` | `str` | 配置项 `source: notebooks`。包自己报的名字不算。 |
 | `title` | `str` | 笔记本标题 |
 | `matched_sources` | `list[str]` | 命中的来源标题列表（无来源命中时为 `[]`） |
 | `synced_at` | `str` | 快照元数据里的 UTC ISO-8601 `synced_at` |
 | `stale` | `bool` | 是否超过 `stale_after_hours` |
-| `score` | `float` | 相关性得分 |
+| `score` | `float` | 提供者原始分。RRF 只做排序，不写进这一字段，也没有 `rrf_score`。 |
 | `okf.privacy` | `str` | 位于 `row["okf"]["privacy"]`，与记忆行一致，值为 `"public"` / `"shared"` / `"local-private"` |
 | `url` | `str`（可选） | **仅**在配置了 `link_template` 时出现，否则键不存在 |
 
@@ -211,10 +211,14 @@ packages/adapters/memfw-adapter-notebook-catalog/
 
 ### 7.3 核心改动 (b)：模块无法导入时的钉死键名与完整降级码映射
 
-当外部适配器配置项在加载阶段失败时，隔离机制按能否导入模块分两种情况决定 `degraded` 字典的键名：
+当外部适配器配置项在加载阶段失败时，`degraded` 的键按下面的顺序取，不把厂商包名写进核心：
 
-1. **模块可导入（能读到 `SPEC.name`，例如 `factory()` 抛 `ValueError("bad_link_template")`）**：键名取模块导出的 `SPEC.name`（对本适配器即 `"notebooks"`）；若该名称与保留内置源（`memory` / `notes` / `conversations`）或先前已加载/已记录的适配器重名，则退回 `adapter_<index>`，避免污染既有来源键。
-2. **模块无法导入或配置项格式非法（读不到合法 `SPEC.name`，例如 `factory` 指向不存在的模块）**：**钉死键名为 `adapter_<index>`**（`<index>` 为该项在 `runtime.recall.adapters` 列表中的 0-based 下标，例如 `adapter_0`、`adapter_1`），**绝不回显模块名、工厂字符串或任何配置项值**。
+1. 配置项有合法的 `source` 字段时，键就是这个字段。`source: notebooks` 的导入失败键是 `notebooks`，原因里同时有 `source_unavailable:notebooks` 和 `source_error:notebooks`。
+2. 没有 `source` 时，其他适配器仍可用 `SPEC.name`。若 `SPEC.name` 或提供者自己报的名字是 `notebooks`，退回 `adapter_<index>`。这个名字不能靠自报取得。
+3. 名字与保留源重名，或格式非法、模块无法导入且没有 `source`：键为 `adapter_<index>`。不回显模块名或配置值。
+4. `weight` / `timeout_s` 无法转成有限数时，只降级这一项，原因码是 `bad_weight` 或 `bad_timeout`，不回显原值。
+5. 调用方来源白名单非空且不含精确名字 `notebooks` 时，不调用提供者，不产生 `notebooks` 行，也不产生 `degraded.notebooks`。空白名单表示不限制。`' notebooks '` 走现有解析，去掉空白后等于 `notebooks`。
+6. CLI `two_stage` 和默认 `fts` 搜索不注入指引行。指引行只出现在兼容 MCP `recall`。
 
 完整的 `notebooks` 降级码表（与包 `README.md` 逐项一致，不新增 0.8.1 之外的 `retrieval_health` 原因码类型）：
 

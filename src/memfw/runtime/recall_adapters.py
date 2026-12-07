@@ -55,7 +55,9 @@ MAX_ADAPTERS: Final = 8
 #: Longest accepted ``timeout_seconds``.
 MAX_TIMEOUT_SECONDS: Final = 30.0
 _SPEC = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)*:[A-Za-z_][A-Za-z0-9_]*$")
-_ENTRY_KEYS: Final = frozenset({"factory", "options", "weight", "timeout_seconds", "timeout_s"})
+_ENTRY_KEYS: Final = frozenset(
+    {"factory", "options", "weight", "timeout_seconds", "timeout_s", "source"}
+)
 _RESERVED_FALLBACK_NAMES: Final = frozenset(
     {"fts", "hybrid", "memory", "notes", "conversations", "events"}
 )
@@ -75,7 +77,11 @@ class RecallConfigError(RecallAdapterError):
     public_code: Final = "config_error"
 
     def __init__(
-        self, code: str, *, diagnostic: str | None = None, message: str | None = None,
+        self,
+        code: str,
+        *,
+        diagnostic: str | None = None,
+        message: str | None = None,
     ) -> None:
         super().__init__(code, message=message)
         self.diagnostic = code if diagnostic is None else diagnostic
@@ -84,16 +90,18 @@ class RecallConfigError(RecallAdapterError):
 #: Adapter codes raised while reading an entry, before the provider runs.
 #: CLI, native MCP, and Fleet map this set to ``config_error``. A later
 #: diagnostic, including ``bad_fts_term_fallback``, keeps its own message.
-PUBLIC_LOAD_CODES: Final = frozenset({
-    "bad_config",
-    "bad_entry",
-    "bad_factory",
-    "reserved_option",
-    "not_importable",
-    "factory_error",
-    "not_a_provider",
-    "duplicate_name",
-})
+PUBLIC_LOAD_CODES: Final = frozenset(
+    {
+        "bad_config",
+        "bad_entry",
+        "bad_factory",
+        "reserved_option",
+        "not_importable",
+        "factory_error",
+        "not_a_provider",
+        "duplicate_name",
+    }
+)
 
 
 def public_config_token(exc: RecallAdapterError) -> str | None:
@@ -112,6 +120,7 @@ class AdapterEntry:
     options: Mapping[str, Any] = field(default_factory=dict)
     weight: float = 1.0
     timeout_seconds: float | None = None
+    source: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -122,6 +131,7 @@ class LoadedAdapter:
     weight: float
     timeout_seconds: float | None
     index: int = 0
+    source: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -142,6 +152,53 @@ def _number(value: Any, code: str) -> float:
     if not math.isfinite(number):
         raise RecallConfigError(code)
     return number
+
+
+def _configured_source(value: Any) -> str | None:
+    """Explicit ``source`` identity. A missing or invalid value is not a name."""
+
+    if not isinstance(value, str):
+        return None
+    stripped = value.strip()
+    if not stripped:
+        return None
+    try:
+        return check_name(stripped, what="source")
+    except ValueError:
+        return None
+
+
+def _raw_failure_name(item: Any, idx: int) -> str:
+    """Degraded key for an entry that never became an ``AdapterEntry``."""
+
+    if isinstance(item, Mapping):
+        name = _configured_source(item.get("source"))
+        if name is not None and name not in _RESERVED_FALLBACK_NAMES:
+            return name
+    return f"adapter_{idx}"
+
+
+def _isolated_failure_name(
+    entry: AdapterEntry,
+    orig_idx: int,
+    names: Collection[str],
+    module: Any | None = None,
+) -> str:
+    """Config ``source`` wins. A package that calls itself ``notebooks`` does not."""
+
+    configured = entry.source
+    if (
+        isinstance(configured, str)
+        and configured
+        and configured not in names
+        and configured not in _RESERVED_FALLBACK_NAMES
+    ):
+        return configured
+    if module is not None:
+        guessed = _spec_name_or_fallback(module, orig_idx, taken=names)
+        if guessed != "notebooks":
+            return guessed
+    return f"adapter_{orig_idx}"
 
 
 def _spec_name_or_fallback(module: Any, idx: int, *, taken: Collection[str] = ()) -> str:
@@ -171,6 +228,11 @@ def _parse_one_entry(item: Any) -> AdapterEntry:
         raise RecallConfigError("bad_options")
     if any(key in options for key in INJECTED_KEYS):
         raise RecallAdapterError("reserved_option")
+    source: str | None = None
+    if "source" in item:
+        source = _configured_source(item.get("source"))
+        if source is None or source in _RESERVED_FALLBACK_NAMES:
+            raise RecallAdapterError("bad_entry")
     weight = _number(item.get("weight", 1.0), "bad_weight")
     if weight < 0:
         raise RecallConfigError("bad_weight")
@@ -184,7 +246,7 @@ def _parse_one_entry(item: Any) -> AdapterEntry:
         timeout = _number(raw_timeout, "bad_timeout")
         if not 0 < timeout <= MAX_TIMEOUT_SECONDS:
             raise RecallConfigError("bad_timeout")
-    return AdapterEntry(spec, dict(options), weight, timeout)
+    return AdapterEntry(spec, dict(options), weight, timeout, source)
 
 
 def parse_entries(config: Mapping[str, Any]) -> tuple[AdapterEntry, ...]:
@@ -236,7 +298,7 @@ def parse_entries_isolated(
         try:
             entries.append((idx, _parse_one_entry(item)))
         except RecallAdapterError as exc:
-            failed.append(FailedAdapter(name=f"adapter_{idx}", code=exc.code))
+            failed.append(FailedAdapter(name=_raw_failure_name(item, idx), code=exc.code))
     return tuple(entries), tuple(failed)
 
 
@@ -328,20 +390,19 @@ def load_adapters_isolated(
 
     for pos, entry in enumerate(entries):
         orig_idx = indices[pos] if indices is not None else pos
-        fallback_name = f"adapter_{orig_idx}"
         if not isinstance(entry.factory, str) or not _SPEC.fullmatch(entry.factory):
-            _record_failure(fallback_name, "bad_factory")
+            _record_failure(_isolated_failure_name(entry, orig_idx, names), "bad_factory")
             continue
         module_name, _, attribute = entry.factory.partition(":")
         try:
             module = _import_adapter_module(module_name)
         except RecallAdapterError as exc:
-            _record_failure(fallback_name, exc.code)
+            _record_failure(_isolated_failure_name(entry, orig_idx, names), exc.code)
             continue
         except Exception:  # noqa: BLE001 - isolate bad/missing external modules
-            _record_failure(fallback_name, "not_importable")
+            _record_failure(_isolated_failure_name(entry, orig_idx, names), "not_importable")
             continue
-        known_name = _spec_name_or_fallback(module, orig_idx, taken=names)
+        known_name = _isolated_failure_name(entry, orig_idx, names, module)
         try:
             factory = getattr(module, attribute)
         except AttributeError:
@@ -364,13 +425,19 @@ def load_adapters_isolated(
             continue
         name = getattr(provider, "name", None)
         if not isinstance(name, str) or name in names:
-            _record_failure(fallback_name, "duplicate_name")
+            _record_failure(_isolated_failure_name(entry, orig_idx, names), "duplicate_name")
             continue
         names.add(name)
         if name == "qmd-notes":
             provider = NoteKeywordProvider(provider)
         loaded.append(
-            LoadedAdapter(provider, entry.weight, entry.timeout_seconds, index=orig_idx)
+            LoadedAdapter(
+                provider,
+                entry.weight,
+                entry.timeout_seconds,
+                index=orig_idx,
+                source=entry.source,
+            )
         )
     return tuple(loaded), tuple(failed)
 

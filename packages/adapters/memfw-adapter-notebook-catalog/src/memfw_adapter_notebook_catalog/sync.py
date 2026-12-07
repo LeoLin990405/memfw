@@ -116,11 +116,18 @@ def _optional_str(mapping: Mapping[str, Any], key: str) -> str:
     raise McpSyncError("schema_mismatch")
 
 
-def _validate_resource_name(value: Any) -> str:
+def _validate_resource_name(value: Any, *, notebook: bool = False) -> str:
     if not isinstance(value, str) or not value or value.strip() != value:
         raise McpSyncError("schema_mismatch")
     if any(ord(ch) < 32 or ord(ch) == 127 for ch in value):
         raise McpSyncError("schema_mismatch")
+    if notebook:
+        prefix = "notebooks/"
+        if not value.startswith(prefix):
+            raise McpSyncError("schema_mismatch")
+        notebook_id = value[len(prefix) :]
+        if not notebook_id or "/" in notebook_id or any(ch.isspace() for ch in notebook_id):
+            raise McpSyncError("schema_mismatch")
     return value
 
 
@@ -145,7 +152,7 @@ def _parse_notebooks_page(result: Mapping[str, Any]) -> tuple[list[dict[str, str
     for item in items:
         if not isinstance(item, Mapping):
             raise McpSyncError("schema_mismatch")
-        name = _validate_resource_name(item.get("name"))
+        name = _validate_resource_name(item.get("name"), notebook=True)
         parsed.append(
             {
                 "name": name,
@@ -275,8 +282,7 @@ def run_sync(
                     break
                 raw_notebooks.extend(page)
                 if len(raw_notebooks) >= max_notebooks:
-                    if next_nb_token is not None:
-                        truncated = True
+                    truncated = True
                     break
                 if next_nb_token is None:
                     break

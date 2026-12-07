@@ -24,13 +24,14 @@ Optional, off-by-default external recall adapter for `memfw`. Syncs notebook and
 
 未配置本适配器时，`memfw` 不会导入本包，兼容 `recall` 与 `tools/list` 行为与 `release/0.8.1` 基线保持逐字节一致。
 
-在 `<vault-root>/vault.yaml` 的 `runtime.recall.adapters` 下添加（所有路径与链接请替换为本机实际值；来源名固定为 `notebooks`，不能由配置改名）：
+在 `<vault-root>/vault.yaml` 的 `runtime.recall.adapters` 下添加（所有路径与链接请替换为本机实际值）。来源身份是这一项上的 `source: notebooks`。缺了这个字段时，核心不会把包自己报的名字当成 `notebooks`。
 
 ```yaml
 runtime:
   recall:
     adapters:
       - factory: "memfw_adapter_notebook_catalog:factory"
+        source: notebooks          # 身份只认这个字段 / identity is this field only
         timeout_s: 2.0             # 可选 / optional；不填时沿用 0.8.1 外部来源默认超时
         options:
           snapshot_dir: "<snapshot-dir>"
@@ -144,8 +145,12 @@ memfw-notebook-sync --snapshot-dir <snapshot-dir> --status --json
 | 单源查询超时（超过 `timeout_s` 或 `wiring.timeout_for` 默认超时） | `degraded["notebooks"] = "source_timeout:notebooks"` | `source_unavailable:notebooks`、`source_timeout:notebooks` | 沿用 0.8.1 外部来源超时约定，不阻塞记忆或其他外部来源。 |
 | 并发满载（`BoundedGatewayRunner` 在途请求达上限） | `degraded["notebooks"] = "source_busy:notebooks"` | `source_unavailable:notebooks`、`source_busy:notebooks` | 沿用 0.8.1 有界并发约定，立即返回记忆行与其他健康来源，不阻塞请求。 |
 | Provider 运行时异常 | `degraded["notebooks"] = "source_error:notebooks"` | `source_unavailable:notebooks`、`source_error:notebooks` | 异常被隔离并折叠为固定短码，不向外抛错。 |
-| 加载失败且模块可导入（例如 `link_template` 非法抛 `ValueError("bad_link_template")`） | `degraded["notebooks"] = "source_error:notebooks"` | `source_unavailable:notebooks`、`source_error:notebooks` | 能从模块读取 `SPEC.name == "notebooks"`，按核心改动 (b) 仅降级 `notebooks`，不回显模板字符串。 |
-| 模块无法导入、配置非法或与保留名/已有来源重名 | `degraded["adapter_<index>"] = "source_error:adapter_<index>"`（例如 `adapter_0`） | `source_unavailable:adapter_<index>`、`source_error:adapter_<index>` | `<index>` 为该项在 `runtime.recall.adapters` 中的 0-based 下标（以 `design.md` 为准）；不覆盖内建来源，绝不回显模块名或配置项。 |
+| 加载失败且配置了 `source: notebooks`（例如 `link_template` 非法） | `degraded["notebooks"] = "source_error:notebooks"` | `source_unavailable:notebooks`、`source_error:notebooks` | 身份来自配置字段，不来自包名或 `SPEC.name`。不回显模板字符串。 |
+| 模块无法导入且没有 `source`，或配置非法，或与保留名重名 | `degraded["adapter_<index>"] = "source_error:adapter_<index>"`（例如 `adapter_0`） | `source_unavailable:adapter_<index>`、`source_error:adapter_<index>` | `<index>` 为 0-based 下标。包自己报 `notebooks` 不算数。不回显模块名或配置值。 |
+| `weight` / `timeout_s` 不是有限数 | `degraded["<source>"]` 为 `bad_weight` 或 `bad_timeout` | `source_unavailable:<source>`、`source_error:<source>` | 只丢掉这一项。前面的健康 `notebooks` 项和记忆行仍返回。不回显原值。 |
+| 调用方来源白名单非空且不含 `notebooks` | 不出现 `notebooks` | 不含 `source_unavailable:notebooks` | 不调用提供者。这是授权排除，不是故障。空白项 `' notebooks '` 按现有解析去掉空白后仍算允许。 |
+| 公开 `score` | 行内 `score` 等于提供者原始分 | 无 `rrf_score` | RRF 只用于排序，不写进行。 |
+| CLI `search --mode two_stage` 与 `--mode fts` | 无 `notebooks` 行 | 不适用 | 指引行只进兼容 MCP `recall`。 |
 | 快照变旧但未过期（`stale_after_hours < age_hours <= max_age_hours`，默认 `48h..168h`） | **不进入 `degraded`** | 不含 `source_unavailable:notebooks` | 仍正常返回匹配指引行，每行标 `stale: true`。 |
 
 ---
@@ -157,7 +162,15 @@ memfw-notebook-sync --snapshot-dir <snapshot-dir> --status --json
 在引入核心改动 (b)（外部来源失败隔离）之后，当 `runtime.recall.adapters` 中存在任意外部适配器**加载失败**时，行为发生了如下变化：
 
 - **改动前**：任一外部适配器在加载阶段失败会导致 `memory` 来源整体降级，兼容 `recall` 返回 `0` 条记忆行并在 `degraded` 中报告 `memory`。
-- **改动后**：只有加载失败的那一个外部适配器会被记入 `degraded`（模块可导入时记为该适配器的 `SPEC.name`，模块无法导入时记为 `adapter_<index>`，例如 `adapter_0`）及 `retrieval_health.reasons`；**`memory` 来源与其他健康的外部适配器照常返回结果**，`degraded` 中不会因此出现 `memory`，也不会抛异常或回显配置值。
+- **改动后**：只有加载失败的那一个外部适配器会被记入 `degraded`。本适配器的键是配置里的 `source: notebooks`；没有这个字段时退回 `adapter_<index>`。其他可导入适配器仍可用 `SPEC.name`。`memory` 与其余健康适配器照常返回，不回显配置值。
+
+本包不在根工作区成员里，因此不改 `uv.lock`。在包目录单独构建：
+
+```bash
+uv build --wheel --out-dir /tmp/nb-wheel packages/adapters/memfw-adapter-notebook-catalog
+```
+
+`uv build --wheel --package memfw-adapter-notebook-catalog` 在仓库根目录会失败，因为根工作区看不到这个包。
 
 ---
 

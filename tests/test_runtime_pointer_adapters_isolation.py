@@ -917,7 +917,7 @@ def test_recall_canonical_scope_rows_ordering(
     monkeypatch.setattr(
         engine._runtime,
         "conversation_share",
-        lambda _app: _SyntheticConversationShare(),
+        lambda _app, **_kwargs: _SyntheticConversationShare(),
     )
 
     payload = _call_recall(engine)
@@ -1234,8 +1234,8 @@ def test_load_adapters_isolated_reserves_failed_names_against_later_collision(
 @pytest.mark.parametrize(
     ("recall_cfg", "expected_code"),
     [
-        ({"adapter_mode": "bogus"}, "bad_adapter_mode"),
-        ({"adapter_mode": "off", "source_timeouts": {"ext_closed": -1}}, "bad_source_timeouts"),
+        ({"adapter_mode": "bogus"}, "config_error"),
+        ({"adapter_mode": "off", "source_timeouts": {"ext_closed": -1}}, "config_error"),
     ],
 )
 def test_compat_recall_fails_closed_on_malformed_wiring(

@@ -90,6 +90,7 @@ def _configure_adapter(
 ) -> None:
     entry: dict[str, Any] = {
         "factory": "memfw_adapter_notebook_catalog:factory",
+        "source": "notebooks",
         "options": options,
         "weight": weight,
     }
@@ -488,6 +489,7 @@ def test_core_change_b_isolates_sibling_and_self_load_failures(tmp_path: Path) -
         [
             {
                 "factory": "memfw_adapter_notebook_catalog:factory",
+                "source": "notebooks",
                 "options": {"snapshot_dir": str(snap_dir), "privacy": "shared"},
             },
             {"factory": "nonexistent_sibling_adapter_xyz:factory"},
@@ -555,10 +557,10 @@ def test_link_template_builds_url_and_two_stage_scope_all_labels_safe(tmp_path: 
     assert set(nb_rows[0].keys()) == _POINTER_BASE_KEYS | {"url"}
     assert nb_rows[0]["url"] == "https://example.invalid/nb/abc123"
 
-    # Two-stage with scope="all", intent="progress", labels=True must not crash with KeyError('id').
+    # two_stage stays on the memory kernel. Notebooks rows are MCP recall only.
     rt = build_runtime(repo.root, record_access=False)
     ts_all = rt.search("qubits", limit=10, mode="two_stage", search_scope="all", labels=True)
-    assert any(row.get("source") == "notebooks" for row in ts_all["results"])
+    assert all(row.get("source") != "notebooks" for row in ts_all["results"])
     ts_events = rt.search("qubits", limit=10, mode="two_stage", search_scope="events")
     assert all(row.get("source") != "notebooks" for row in ts_events["results"])
 

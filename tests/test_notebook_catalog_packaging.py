@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import ast
+import shutil
+import subprocess
 import sys
 import tomllib
 from pathlib import Path
@@ -144,6 +146,31 @@ def test_changelog_documents_core_change_b_upgrade_note() -> None:
     assert "adapter_<index>" in unreleased_section
 
 
+def test_standalone_wheel_build_does_not_use_root_workspace(tmp_path: Path) -> None:
+    """M1: the package stays out of the 0.8.1 lock. Build it by path."""
+
+    uv = shutil.which("uv")
+    assert uv is not None
+    root_build = subprocess.run(
+        [uv, "build", "--wheel", "--package", "memfw-adapter-notebook-catalog"],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert root_build.returncode != 0
+    out = tmp_path / "wheel"
+    built = subprocess.run(
+        [uv, "build", "--wheel", "--out-dir", str(out), str(ADAPTER)],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert built.returncode == 0, built.stderr
+    assert list(out.glob("*.whl"))
+
+
 def test_adapter_src_ast_import_isolation() -> None:
     py_files = sorted(ADAPTER_SRC.rglob("*.py"))
     assert py_files, f"expected .py files under {ADAPTER_SRC}"
@@ -179,10 +206,11 @@ def test_core_src_never_mentions_notebook_catalog_adapter() -> None:
     py_files = sorted(CORE_SRC.rglob("*.py"))
     assert py_files, f"expected .py files under {CORE_SRC}"
 
+    # The source id ``notebooks`` is the configured ``source`` field from the
+    # r2 ruling. Core must still not name this adapter package.
     forbidden_tokens = (
         "memfw_adapter_notebook_catalog",
         "memfw-adapter-notebook-catalog",
-        "notebooks",
     )
     hits: list[tuple[str, str]] = []
     for path in py_files:

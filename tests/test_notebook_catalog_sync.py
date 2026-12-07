@@ -1505,3 +1505,197 @@ def test_main_error_envelope_matches_top_level_json_flag(
     else:
         assert captured.out == ""
         assert captured.err == "error: bad_args\n"
+
+
+# r2 regressions (I1, I5, M2). Written to fail before the production fix.
+
+_JSONL_SPLIT_CHARS = (
+    "\u2028",
+    "\u2029",
+    "\u0085",
+    "\r",
+    "\x0b",
+    "\x0c",
+    "\x1c",
+    "\x1d",
+    "\x1e",
+)
+
+
+def _one_notebook_server(
+    name: Any,
+    *,
+    display_name: str = "SyntheticMarker",
+    source_title: str = "SourceMarker",
+) -> dict[str, Any]:
+    parent = name if isinstance(name, str) else "notebooks/unused"
+    return {
+        "notebook_pages": {
+            "": {
+                "notebooks": [
+                    {
+                        "name": name,
+                        "displayName": display_name,
+                        "createTime": "2026-01-01T00:00:00Z",
+                    }
+                ]
+            }
+        },
+        "source_pages": {
+            parent: {
+                "": {
+                    "sources": [
+                        {
+                            "name": f"{parent}/sources/s1",
+                            "displayName": source_title,
+                            "mimeType": "text/plain",
+                            "state": "ACTIVE",
+                        }
+                    ]
+                }
+            }
+        },
+    }
+
+
+@pytest.mark.parametrize("separator", _JSONL_SPLIT_CHARS)
+def test_line_separator_titles_round_trip_sync_status_and_recall(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], separator: str
+) -> None:
+    """I1: legal Unicode in a title must survive sync, status, and recall."""
+
+    from memfw.ports.types import RecallBudget
+    from memfw_adapter_notebook_catalog.provider import factory
+
+    snap_dir = tmp_path / "snapshot"
+    title = f"SyntheticMarker{separator}"
+    source_title = f"SyntheticMarker{separator}Src"
+    cfg = _one_notebook_server(
+        "notebooks/nb-uni", display_name=title, source_title=source_title
+    )
+    cmd, _log = _write_fake_server(tmp_path, cfg, tag=f"uni-{ord(separator):04x}")
+    assert main(["--snapshot-dir", str(snap_dir), "--server-command", *cmd]) == EXIT_OK
+    capsys.readouterr()
+
+    status_code = main(["--snapshot-dir", str(snap_dir), "--status", "--json"])
+    status_out = json.loads(capsys.readouterr().out)
+    assert status_code == EXIT_OK
+    assert status_out["exists"] is True
+
+    loaded = load_snapshot(snap_dir)
+    assert loaded.notebooks[0].display_name == title
+    assert loaded.notebooks[0].sources[0].display_name == source_title
+
+    provider = factory({"snapshot_dir": str(snap_dir), "privacy": "shared"})
+    rows = provider.search_pointers(
+        "SyntheticMarker",
+        limit=5,
+        budget=RecallBudget(timeout_seconds=1.0),
+        tenant="",
+        as_of=None,
+    )
+    assert len(rows) == 1
+    assert rows[0]["title"] == title
+    assert source_title in rows[0]["matched_sources"]
+
+
+def test_unreadable_new_snapshot_keeps_previous_and_uses_schema_mismatch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """I1: a stand-in unreadable catalog must not replace S1 or leave temp files."""
+
+    snap_dir = tmp_path / "snapshot"
+    cmd1, _ = _write_fake_server(tmp_path, _one_notebook_server("notebooks/nb-s1"), tag="s1")
+    assert main(["--snapshot-dir", str(snap_dir), "--server-command", *cmd1]) == EXIT_OK
+    capsys.readouterr()
+    before = _snapshot_bytes(snap_dir)
+    names_before = sorted(p.name for p in snap_dir.iterdir())
+
+    def _unreadable(_notebooks: object) -> bytes:
+        return b"NOT-JSON\n"
+
+    monkeypatch.setattr(snapshot_mod, "_serialize_notebooks", _unreadable)
+    cmd2, _ = _write_fake_server(tmp_path, _one_notebook_server("notebooks/nb-s2"), tag="s2")
+    exit_code = main(["--snapshot-dir", str(snap_dir), "--json", "--server-command", *cmd2])
+    captured = capsys.readouterr()
+
+    assert exit_code != EXIT_OK
+    assert json.loads(captured.out) == {"ok": False, "reason": "schema_mismatch"}
+    assert _snapshot_bytes(snap_dir) == before
+    assert sorted(p.name for p in snap_dir.iterdir()) == names_before
+    assert not [p for p in snap_dir.iterdir() if p.name.startswith(".tmp-")]
+
+
+@pytest.mark.parametrize(
+    "bad_name",
+    ["bare-synthetic-id", "notebooks/", "notebooks/a/b", "notebooks/ a", 5],
+)
+def test_illegal_notebook_name_fails_before_list_sources(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], bad_name: object
+) -> None:
+    """I5: notebooks/<id> is checked before any list_sources call; S1 stays."""
+
+    snap_dir = tmp_path / "snapshot"
+    cmd1, _ = _write_fake_server(tmp_path, _one_notebook_server("notebooks/nb-s1"), tag="good")
+    assert main(["--snapshot-dir", str(snap_dir), "--server-command", *cmd1]) == EXIT_OK
+    capsys.readouterr()
+    before = _snapshot_bytes(snap_dir)
+
+    cmd2, log_path = _write_fake_server(
+        tmp_path, _one_notebook_server(bad_name), tag=f"bad-{type(bad_name).__name__}"
+    )
+    exit_code = main(["--snapshot-dir", str(snap_dir), "--json", "--server-command", *cmd2])
+    captured = capsys.readouterr()
+
+    assert exit_code != EXIT_OK
+    assert json.loads(captured.out) == {"ok": False, "reason": "schema_mismatch"}
+    calls = _read_call_log(log_path)
+    assert not [entry for entry in calls if entry.get("tool") == "list_sources"]
+    assert _snapshot_bytes(snap_dir) == before
+    assert not [p for p in snap_dir.iterdir() if p.name.startswith(".tmp-")]
+
+
+def test_empty_source_name_is_schema_mismatch(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    """I5: a source name must be a non-empty string."""
+
+    snap_dir = tmp_path / "snapshot"
+    cfg = _one_notebook_server("notebooks/nb-src")
+    cfg["source_pages"]["notebooks/nb-src"][""]["sources"][0]["name"] = ""
+    cmd, _ = _write_fake_server(tmp_path, cfg, tag="empty-src")
+    exit_code = main(["--snapshot-dir", str(snap_dir), "--json", "--server-command", *cmd])
+    captured = capsys.readouterr()
+    assert exit_code != EXIT_OK
+    assert json.loads(captured.out) == {"ok": False, "reason": "schema_mismatch"}
+
+
+def test_truncated_true_when_count_equals_cap_and_no_next_page(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """M2: reaching --max-notebooks marks truncated even without a next token."""
+
+    snap_dir = tmp_path / "snapshot"
+    cmd, _ = _write_fake_server(
+        tmp_path, _one_notebook_server("notebooks/only-one"), tag="cap-eq"
+    )
+    exit_code = main(
+        ["--snapshot-dir", str(snap_dir), "--max-notebooks", "1", "--server-command", *cmd]
+    )
+    summary = json.loads(capsys.readouterr().out)
+    assert exit_code == EXIT_OK
+    assert summary["truncated"] is True
+    assert load_snapshot(snap_dir).meta.truncated is True
+
+
+def test_truncated_false_when_count_is_under_cap(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    snap_dir = tmp_path / "snapshot"
+    cmd, _ = _write_fake_server(
+        tmp_path, _one_notebook_server("notebooks/only-one"), tag="cap-under"
+    )
+    exit_code = main(
+        ["--snapshot-dir", str(snap_dir), "--max-notebooks", "2", "--server-command", *cmd]
+    )
+    summary = json.loads(capsys.readouterr().out)
+    assert exit_code == EXIT_OK
+    assert summary["truncated"] is False

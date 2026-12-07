@@ -6,9 +6,10 @@ Layout inside ``<snapshot-dir>`` (mode ``0700``):
 - ``catalog.<gen>.jsonl`` (``0600``): one compact UTF-8 JSON object per notebook.
 - ``meta.json`` (``0600``): commit pointer and snapshot metadata.
 
-Commits write the data file first, rename it to its generation name (invisible
-to readers), write a temporary metadata file, then replace ``meta.json`` in a
-single atomic ``os.replace`` call.
+Commits write the data file first, read it back with the same LF-only reader
+used by ``load_snapshot``, then replace ``meta.json`` in one ``os.replace``.
+JSONL rows split only on LF (U+000A). U+2028, U+2029 and U+0085 stay inside a row.
+An unreadable new generation is discarded and the previous snapshot stays.
 """
 
 from __future__ import annotations
@@ -349,6 +350,12 @@ def write_snapshot_atomic(
     committed = False
     try:
         _write_exclusive_file(tmp_data_path, data_bytes)
+        try:
+            reread = _notebooks_from_jsonl(tmp_data_path.read_bytes())
+        except SnapshotError:
+            raise SnapshotError("schema_mismatch") from None
+        if len(reread) != notebook_count or sum(len(nb.sources) for nb in reread) != source_count:
+            raise SnapshotError("schema_mismatch")
         os.replace(tmp_data_path, final_data_path)
         _write_exclusive_file(tmp_meta_path, meta_bytes)
         os.replace(tmp_meta_path, meta_path)
@@ -628,6 +635,27 @@ def _parse_notebook_record(raw: Any) -> NotebookRecord:
     )
 
 
+def _notebooks_from_jsonl(data: bytes) -> list[NotebookRecord]:
+    """Parse catalog bytes. Splits only on LF, matching the writer."""
+
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError:
+        raise SnapshotError("invalid_snapshot") from None
+    if text.startswith("\ufeff"):
+        raise SnapshotError("invalid_snapshot")
+    notebooks: list[NotebookRecord] = []
+    for line in text.split("\n"):
+        if not line.strip():
+            continue
+        try:
+            obj = json.loads(line)
+        except ValueError:
+            raise SnapshotError("invalid_snapshot") from None
+        notebooks.append(_parse_notebook_record(obj))
+    return notebooks
+
+
 def load_snapshot(snapshot_dir: Path) -> LoadedSnapshot:
     """Load and validate both ``meta.json`` and its JSONL notebook catalog."""
 
@@ -645,20 +673,7 @@ def load_snapshot(snapshot_dir: Path) -> LoadedSnapshot:
             raise SnapshotError("invalid_snapshot") from None
 
     assert meta is not None and stat_key is not None and raw is not None
-    try:
-        text = raw.decode("utf-8")
-    except UnicodeDecodeError:
-        raise SnapshotError("invalid_snapshot") from None
-
-    notebooks: list[NotebookRecord] = []
-    for line in text.splitlines():
-        if not line.strip():
-            continue
-        try:
-            obj = json.loads(line)
-        except ValueError:
-            raise SnapshotError("invalid_snapshot") from None
-        notebooks.append(_parse_notebook_record(obj))
+    notebooks = _notebooks_from_jsonl(raw)
 
     if len(notebooks) != meta.notebook_count:
         raise SnapshotError("invalid_snapshot")
