@@ -255,8 +255,12 @@ def build_context(
         runtime = _HookRuntime(repository, config, clearance)
         if phase not in ("start", "closing") or not runtime.context_extended_enabled():
             raise HookFailure("context_unavailable")
+        # `--max-bytes` is a rendered UTF-8 cap, not a context token budget.
+        # Passing it as limit_tokens dropped control-character entries that
+        # still fit after rendering, and a large cap returned more than the
+        # default MCP memory_context call. Truncation is the longest prefix
+        # of this same call, applied in the renderer below.
         payload = runtime.memory_context(
-            limit_tokens=max_bytes,
             v=2,
             phase=phase,
             policy="strict",

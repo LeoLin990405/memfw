@@ -55,9 +55,34 @@ With `--json` the output is an array, also when filtered by `--agent`. The
 default output is a YAML document per declaration.
 
 To validate fixtures alongside the bundled declarations, pass
-`memfw hook capabilities --extra-declarations-dir <directory>`. Only direct,
-regular `<agent>.yaml` and `<agent>.yml` files with a matching agent identifier
-are accepted. The directory and those files cannot be symbolic links. Each
-file is limited to 64 KiB. An agent declared twice, including an attempt to
-replace a bundled declaration, is an error. Fixture declarations are never
-used to generate configurations.
+`memfw hook capabilities --extra-declarations-dir <directory>`. Every direct
+regular `<agent>.yaml` or `<agent>.yml` file is validated before `--agent`
+filters the printed list. The directory and those files cannot be symbolic
+links. Each file is limited to 64 KiB. An agent declared twice, including an
+attempt to replace a bundled declaration, is an error. Fixture declarations
+are never used to generate configurations.
+
+`agent` uses the server app-name rule and must already be canonical
+(lowercase, no surrounding space). `operator` and `any` are reserved. A bad
+agent token exits 1 with `error: invalid_declaration` and does not echo the
+token. `hooks.config_format` must be one of the packaged template names
+(`claude-code`, `codex`, `gemini-cli`) or null. `skills.format` must be a
+format this package registers (`SKILL.md`) or null.
+
+Exit codes for `capabilities` and `print-config`. Each condition is one stderr line. Several invalid declarations print several lines, then the command exits 1:
+
+| Exit | Line | When |
+| --- | --- | --- |
+| 0 | empty, or the unverified note | The loaded declarations are valid. `print-config` adds `note: unverified capabilities (本机版本待 L0 核对)` when `verified` is false. |
+| 1 | `error: duplicate_agent agent=<name>` | The same agent appears twice. |
+| 1 | `error: invalid_declaration agent=<name>` | The declaration is not valid, and `<name>` is a canonical agent token. |
+| 1 | `error: invalid_declaration` | The agent token itself is not canonical. The token is not printed. |
+| 1 | `error: missing_verify_note agent=<name>` | `verified` is false and `verify_note` is missing or blank. |
+| 1 | `error: unknown_field agent=<name>` | A key is outside the declaration schema. |
+| 1 | `error: level_mismatch agent=<name>` | `level` does not match the capabilities. |
+| 1 | `error: no_hooks` | `print-config` was asked for a declaration with no printable hooks. |
+| 1 | `error: invalid_template` | A packaged template cannot be read. |
+| 2 | `error: bad_args` | The command line is malformed, including an empty declarations directory. |
+| 2 | `error: unknown_agent` | No loaded declaration matches `--agent`, or `print-config` was given an agent that is not bundled. |
+| 2 | `error: invalid_declarations_dir` | `--extra-declarations-dir` is missing, not a directory, a symbolic link, or not readable. |
+| 2 | `error: adapter_missing` | The adapter distribution is not installed. memfw prints this before the adapter runs. |

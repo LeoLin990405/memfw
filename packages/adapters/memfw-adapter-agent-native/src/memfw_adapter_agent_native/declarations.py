@@ -11,6 +11,8 @@ from typing import Any
 
 import yaml
 
+from memfw.ports.usage import validate_compat_app_name
+
 SCHEMA = "memfw-agent-capabilities/1"
 BUILTIN_AGENTS = ("claude-code", "codex", "gemini-cli")
 EVENT_COMMANDS = {
@@ -20,20 +22,43 @@ EVENT_COMMANDS = {
 }
 RESOURCES = files("memfw_adapter_agent_native")
 _MAX_DECLARATION_BYTES = 65_536
-_AGENT = re.compile(r"[a-z0-9][a-z0-9_.-]{0,63}")
+_RESERVED_AGENTS = frozenset({"operator", "any"})
+_SKILL_FORMATS = frozenset({"SKILL.md"})
+
+
+def _resource_stems(folder: str, suffix: str) -> frozenset[str]:
+    root = RESOURCES.joinpath(folder)
+    return frozenset(
+        item.name[: -len(suffix)] for item in root.iterdir() if item.name.endswith(suffix)
+    )
+
+
+_TEMPLATE_NAMES = _resource_stems("templates", ".json")
 
 
 class DeclarationError(ValueError):
     """The message is a fixed diagnostic code, safe to print."""
 
 
-def _app_name(value: object) -> bool:
-    return (
-        isinstance(value, str)
-        and value != "operator"
-        and ".." not in value
-        and _AGENT.fullmatch(value) is not None
-    )
+def _canonical_agent(value: object) -> str:
+    """The server app-name rule, plus the reserved name ``any``.
+
+    The value must already be canonical: the server helper strips and
+    lowercases, and a name that changes under that helper is rejected so
+    spaces and uppercase are not silently rewritten. ``operator`` is rejected
+    by the helper. An invalid value raises ``invalid_agent_name``, which the
+    CLI prints as ``invalid_declaration`` without echoing the text.
+    """
+
+    if not isinstance(value, str):
+        raise DeclarationError("invalid_agent_name")
+    try:
+        canonical = validate_compat_app_name(value)
+    except ValueError:
+        raise DeclarationError("invalid_agent_name") from None
+    if not canonical or canonical != value or canonical in _RESERVED_AGENTS:
+        raise DeclarationError("invalid_agent_name")
+    return canonical
 
 
 class _DeclarationLoader(yaml.SafeLoader):
@@ -88,13 +113,24 @@ def _nullable_name(value: object) -> None:
         raise DeclarationError("invalid_declaration")
 
 
+def _nullable_choice(value: object, allowed: frozenset[str]) -> None:
+    if value is None:
+        return
+    if not isinstance(value, str) or value not in allowed:
+        raise DeclarationError("invalid_declaration")
+
+
 def _validate(data: object, agent: str) -> dict[str, Any]:
     declaration = _fields(
         data, {"schema", "agent", "verified", "source", "level", "capabilities"}, {"verify_note"}
     )
+    try:
+        token = _canonical_agent(declaration["agent"])
+    except DeclarationError:
+        raise DeclarationError("invalid_agent_name") from None
     if (
         declaration["schema"] != SCHEMA
-        or declaration["agent"] != agent
+        or token != agent
         or not isinstance(declaration["verified"], bool)
         or not _nonblank(declaration["source"])
         or declaration["level"] not in ("L1", "L2", "L3")
@@ -116,8 +152,8 @@ def _validate(data: object, agent: str) -> dict[str, Any]:
         _tri(capability["supported"])
     _string_list(instructions["files"])
     _string_list(skills["dirs"])
-    _nullable_name(hooks["config_format"])
-    _nullable_name(skills["format"])
+    _nullable_choice(hooks["config_format"], _TEMPLATE_NAMES)
+    _nullable_choice(skills["format"], _SKILL_FORMATS)
 
     events = _fields(hooks["events"], set(), set(EVENT_COMMANDS))
     for event in events.values():
@@ -176,20 +212,29 @@ def _read_extra(directory_fd: int, name: str) -> bytes:
 
 
 def extra_declarations(
-    directory: Path, agent_filter: str | None
-) -> tuple[dict[str, dict[str, Any]], dict[str, str]]:
-    """Load regular YAML files directly inside the supplied test directory."""
+    directory: Path,
+) -> tuple[dict[str, dict[str, Any]], dict[str, str], int]:
+    """Load every regular YAML file directly inside the supplied directory.
+
+    The third value counts declarations whose agent token is not a canonical
+    server app name. Those are reported without echoing the token. Every
+    other file is validated; the caller filters by ``--agent`` only after that.
+    """
+
     declarations: dict[str, dict[str, Any]] = {}
     errors: dict[str, str] = {}
+    anonymous = 0
     try:
         directory_fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
         try:
             for name in sorted(os.listdir(directory_fd)):
                 path = Path(name)
-                agent = path.stem
-                if path.suffix not in (".yaml", ".yml") or not _app_name(agent):
+                if path.suffix not in (".yaml", ".yml"):
                     continue
-                if agent_filter is not None and agent != agent_filter:
+                try:
+                    agent = _canonical_agent(path.stem)
+                except DeclarationError:
+                    anonymous += 1
                     continue
                 if agent in BUILTIN_AGENTS or agent in declarations or agent in errors:
                     errors[agent] = "duplicate_agent"
@@ -197,11 +242,14 @@ def extra_declarations(
                 try:
                     declarations[agent] = _parse(_read_extra(directory_fd, name), agent)
                 except DeclarationError as exc:
-                    errors[agent] = str(exc)
+                    if str(exc) == "invalid_agent_name":
+                        anonymous += 1
+                    else:
+                        errors[agent] = str(exc)
                 except OSError:
                     errors[agent] = "invalid_declaration"
         finally:
             os.close(directory_fd)
     except (OSError, ValueError) as exc:
         raise DeclarationError("invalid_declarations_dir") from exc
-    return declarations, errors
+    return declarations, errors, anonymous

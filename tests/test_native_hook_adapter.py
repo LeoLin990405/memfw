@@ -130,11 +130,11 @@ def test_filtered_fixture_is_read_but_cannot_supply_a_config(
         adapter.capabilities(
             ["--agent", "synthetic-agent", "--json", "--extra-declarations-dir", str(tmp_path)]
         )
-        == 0
+        == 1
     )
     report = capsys.readouterr()
-    assert json.loads(report.out) == [declaration]
-    assert report.err == ""
+    assert report.out == ""
+    assert report.err == "error: invalid_declaration agent=ignored-agent\n"
 
     assert adapter.print_config(["--agent", "synthetic-agent"]) == 2
     assert capsys.readouterr() == ("", "error: unknown_agent\n")

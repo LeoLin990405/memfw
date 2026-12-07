@@ -52,27 +52,40 @@ def capabilities(argv: list[str]) -> int:
 
     declarations: dict[str, dict[str, Any]] = {}
     errors: dict[str, str] = {}
+    anonymous = 0
     if args.extra_declarations_dir is not None:
         if not args.extra_declarations_dir.strip():
             print("error: bad_args", file=sys.stderr)
             return 2
         try:
-            declarations, errors = extra_declarations(Path(args.extra_declarations_dir), args.agent)
+            declarations, errors, anonymous = extra_declarations(Path(args.extra_declarations_dir))
         except DeclarationError as exc:
-            print(f"error: {exc}", file=sys.stderr)
+            token = str(exc)
+            if token == "invalid_declarations_dir":
+                print("error: invalid_declarations_dir", file=sys.stderr)
+                return 2
+            print(f"error: {token}", file=sys.stderr)
             return 1
 
     for agent in BUILTIN_AGENTS:
-        if args.agent is not None and args.agent != agent:
-            continue
         try:
             declarations[agent] = bundled_declaration(agent)
         except DeclarationError as exc:
-            errors[agent] = str(exc)
-    if errors:
+            token = str(exc)
+            if token == "invalid_agent_name":
+                anonymous += 1
+            else:
+                errors[agent] = token
+    if errors or anonymous:
         for agent, reason in sorted(errors.items()):
             print(f"error: {reason} agent={agent}", file=sys.stderr)
+        for _ in range(anonymous):
+            print("error: invalid_declaration", file=sys.stderr)
         return 1
+    if args.agent is not None:
+        declarations = {
+            name: item for name, item in declarations.items() if name == args.agent
+        }
     if not declarations:
         print("error: unknown_agent", file=sys.stderr)
         return 2

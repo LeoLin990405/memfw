@@ -110,12 +110,14 @@ def _agent(value: str) -> str | None:
         return None
 
 
+_TIMEOUT = re.compile(r"^[0-9]+(\.[0-9]+)?$")
+
+
 def _timeout(options: dict[str, str]) -> float:
     raw = options.get("timeout", "2.0")
-    try:
-        seconds = float(raw)
-    except ValueError:
-        raise HookFailure("bad_args") from None
+    if _TIMEOUT.fullmatch(raw) is None:
+        raise HookFailure("bad_args")
+    seconds = float(raw)
     if not math.isfinite(seconds) or not 0.2 <= seconds <= 5.0:
         raise HookFailure("bad_args")
     return seconds
@@ -316,10 +318,22 @@ def run(command: str, args: list[str], started: float) -> None:
         _bounded_emit(sys.stdout, _NOTICE[command], final_deadline)
 
     _bounded_emit(sys.stderr, f"memfw-hook: degraded {reason}\n", final_deadline)
+    # No ITIMER around the append. A 100ms real-time alarm fired during
+    # scheduling stalls, the record was swallowed, and a temp name created
+    # just outside its try could survive. The wall clock stays at
+    # timeout + 0.93s; record_degraded enforces that deadline itself.
+    signal.setitimer(signal.ITIMER_REAL, 0)
     with suppress(Exception, _DeadlineExpired):
-        with _deadline(min(final_deadline, time.monotonic() + 0.10)):
-            # Even a malformed invocation must not write beneath its known vault.
-            with suppress(HookFailure):
-                root = root or _root(options)
-            elapsed_ms = max(0, int((time.monotonic() - started) * 1000))
-            record_degraded(_state_dir(options), root, command, agent, reason, elapsed_ms)
+        # Even a malformed invocation must not write beneath its known vault.
+        with suppress(HookFailure):
+            root = root or _root(options)
+        elapsed_ms = max(0, int((time.monotonic() - started) * 1000))
+        record_degraded(
+            _state_dir(options),
+            root,
+            command,
+            agent,
+            reason,
+            elapsed_ms,
+            deadline=final_deadline,
+        )

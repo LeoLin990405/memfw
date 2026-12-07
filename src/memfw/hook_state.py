@@ -2,14 +2,17 @@
 
 from __future__ import annotations
 
+import errno
 import fcntl
 import hashlib
 import json
 import os
 import re
 import secrets
+import signal
 import stat
 import sys
+import threading
 import time
 from collections.abc import Iterator
 from contextlib import contextmanager, suppress
@@ -36,6 +39,9 @@ _DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 _FILE_FLAGS = os.O_NOFOLLOW | os.O_NONBLOCK
 _LOCK = "degraded.lock"
 _LOCK_WAIT = 0.05
+_TRANSIENT_IO = frozenset(
+    {errno.EINTR, errno.EAGAIN, errno.EWOULDBLOCK, errno.EBUSY, errno.ENOLCK, errno.ESTALE}
+)
 _DEGRADED = "degraded.jsonl"
 _LOG_ROWS = 1000
 _LOG_BYTES = 1024 * 1024
@@ -53,6 +59,10 @@ class HookFailure(Exception):
     def __init__(self, reason: str) -> None:
         self.reason = reason if reason in _REASONS else "internal"
         super().__init__(self.reason)
+
+
+class _LockBusy(Exception):
+    """The state lock was still held when the caller's deadline was reached."""
 
 
 def is_agent_path(path: Path) -> bool:
@@ -154,7 +164,9 @@ def _open_existing(parent: int, name: str, before: os.stat_result) -> int:
 
 
 @contextmanager
-def _state_lock(parent: int) -> Iterator[None]:
+def _state_lock(parent: int, stop: float | None = None) -> Iterator[None]:
+    if stop is None:
+        stop = time.monotonic() + _LOCK_WAIT
     created = False
     try:
         fd = os.open(
@@ -174,7 +186,6 @@ def _state_lock(parent: int) -> Iterator[None]:
         _regular_owned(info)
         if stat.S_IMODE(info.st_mode) != 0o600:
             raise HookFailure("internal")
-        stop = time.monotonic() + _LOCK_WAIT
         while True:
             try:
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -182,7 +193,7 @@ def _state_lock(parent: int) -> Iterator[None]:
             except BlockingIOError:
                 remaining = stop - time.monotonic()
                 if remaining <= 0:
-                    raise HookFailure("internal") from None
+                    raise _LockBusy from None
                 time.sleep(min(remaining, 0.002))
         current = _named_file(parent, _LOCK)
         if current is None or _inode(current) != _inode(info):
@@ -190,6 +201,39 @@ def _state_lock(parent: int) -> Iterator[None]:
         yield
     finally:
         os.close(fd)
+
+
+@contextmanager
+def _block_alarm() -> Iterator[None]:
+    """Do not let SIGALRM abort a record write or its temp-file cleanup.
+
+    The hook's hard timeout uses ITIMER_REAL. Under a scheduling stall that
+    timer used to land inside the append, and also between creating a temp
+    file and the cleanup that removes it. Blocking the signal for this
+    section, then discarding a pending alarm, keeps the deadline cooperative.
+    """
+
+    off_main = threading.current_thread() is not threading.main_thread()
+    if not hasattr(signal, "pthread_sigmask") or off_main:
+        yield
+        return
+    previous = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGALRM})
+    remaining, interval = signal.setitimer(signal.ITIMER_REAL, 0)
+    started = time.monotonic()
+    try:
+        yield
+    finally:
+        # Discard a pending SIGALRM, then put back whatever deadline is left
+        # so a caller that still has a hard timeout (ingest) is not disarmed.
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        ignored = signal.signal(signal.SIGALRM, signal.SIG_IGN)
+        try:
+            signal.pthread_sigmask(signal.SIG_SETMASK, previous)
+        finally:
+            signal.signal(signal.SIGALRM, ignored)
+        left = remaining - (time.monotonic() - started)
+        if left > 0:
+            signal.setitimer(signal.ITIMER_REAL, left, interval)
 
 
 def _read_file(parent: int, name: str, before: os.stat_result, limit: int) -> bytes:
@@ -200,24 +244,43 @@ def _read_file(parent: int, name: str, before: os.stat_result, limit: int) -> by
     return data
 
 
+def _unlink_temp(parent: int, temporary: str) -> None:
+    for _ in range(3):
+        try:
+            os.unlink(temporary, dir_fd=parent)
+        except FileNotFoundError:
+            return
+        except OSError:
+            continue
+        else:
+            return
+
+
 def _atomic_write(
     parent: int, name: str, data: bytes, before: os.stat_result | None, *, prefix: str
 ) -> None:
     temporary = f".{prefix}.{secrets.token_hex(12)}.tmp"
-    fd = os.open(
-        temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | _FILE_FLAGS, 0o600, dir_fd=parent
-    )
-    try:
-        with os.fdopen(fd, "wb") as file:
-            os.fchmod(file.fileno(), 0o600)
-            file.write(data)
-        current = _named_file(parent, name)
-        if (current and _inode(current)) != (before and _inode(before)):
-            raise HookFailure("internal")
-        os.replace(temporary, name, src_dir_fd=parent, dst_dir_fd=parent)
-    finally:
-        with suppress(FileNotFoundError):
-            os.unlink(temporary, dir_fd=parent)
+    with _block_alarm():
+        fd: int | None = None
+        try:
+            fd = os.open(
+                temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | _FILE_FLAGS, 0o600, dir_fd=parent
+            )
+            stream = os.fdopen(fd, "wb")
+            fd = None
+            try:
+                os.fchmod(stream.fileno(), 0o600)
+                stream.write(data)
+            finally:
+                stream.close()
+            current = _named_file(parent, name)
+            if (current and _inode(current)) != (before and _inode(before)):
+                raise HookFailure("internal")
+            os.replace(temporary, name, src_dir_fd=parent, dst_dir_fd=parent)
+        finally:
+            if fd is not None:
+                os.close(fd)
+            _unlink_temp(parent, temporary)
 
 
 def _json_line(record: dict[str, object]) -> bytes:
@@ -232,6 +295,43 @@ def _valid_agent(agent: str | None) -> str | None:
     return None
 
 
+def _append_degraded(
+    state_dir: Path,
+    vault_root: Path | None,
+    command: str,
+    agent: str | None,
+    reason: str,
+    elapsed_ms: int,
+    stop: float,
+) -> None:
+    with _state_directory(state_dir, vault_root, _DEGRADED) as (state, _), _state_lock(state, stop):
+        before = _named_file(state, _DEGRADED)
+        previous = (
+            _read_file(state, _DEGRADED, before, _LOG_BYTES).splitlines(keepends=True)
+            if before is not None
+            else []
+        )
+        if previous and not previous[-1].endswith(b"\n"):
+            previous[-1] += b"\n"
+        record = _json_line(
+            {
+                "schema": "memfw-hook-degraded/1",
+                "at": datetime.now(UTC).isoformat(),
+                "command": command,
+                "agent": _valid_agent(agent),
+                "reason": HookFailure(reason).reason,
+                "elapsed_ms": max(0, elapsed_ms),
+            }
+        )
+        _atomic_write(
+            state,
+            _DEGRADED,
+            b"".join(previous[-(_LOG_ROWS - 1) :]) + record,
+            before,
+            prefix=_LOCK,
+        )
+
+
 def record_degraded(
     state_dir: Path,
     vault_root: Path | None,
@@ -239,39 +339,34 @@ def record_degraded(
     agent: str | None,
     reason: str,
     elapsed_ms: int,
+    *,
+    deadline: float | None = None,
 ) -> None:
-    """Append one metadata line and keep the latest 1000 lines, on a best-effort basis."""
+    """Append one metadata line and keep the latest 1000 lines, on a best-effort basis.
+
+    ``deadline`` is a monotonic clock time. The runtime hook passes the
+    wall-clock allowance (timeout + 0.93s). Direct callers keep the short
+    lock wait. A lock that is still busy, or a transient I/O error, is
+    retried until that deadline; the attempt then stops without raising.
+    Temporary files created for the append are removed before return.
+    """
+
     if command not in _COMMANDS:
         return
-    try:
-        with _state_directory(state_dir, vault_root, _DEGRADED) as (state, _), _state_lock(state):
-            before = _named_file(state, _DEGRADED)
-            previous = (
-                _read_file(state, _DEGRADED, before, _LOG_BYTES).splitlines(keepends=True)
-                if before is not None
-                else []
-            )
-            if previous and not previous[-1].endswith(b"\n"):
-                previous[-1] += b"\n"
-            record = _json_line(
-                {
-                    "schema": "memfw-hook-degraded/1",
-                    "at": datetime.now(UTC).isoformat(),
-                    "command": command,
-                    "agent": _valid_agent(agent),
-                    "reason": HookFailure(reason).reason,
-                    "elapsed_ms": max(0, elapsed_ms),
-                }
-            )
-            _atomic_write(
-                state,
-                _DEGRADED,
-                b"".join(previous[-(_LOG_ROWS - 1) :]) + record,
-                before,
-                prefix=_LOCK,
-            )
-    except (HookFailure, OSError, ValueError, RuntimeError):
-        return
+    stop = time.monotonic() + _LOCK_WAIT if deadline is None else deadline
+    with _block_alarm():
+        while time.monotonic() < stop:
+            try:
+                _append_degraded(state_dir, vault_root, command, agent, reason, elapsed_ms, stop)
+                return
+            except _LockBusy:
+                return
+            except OSError as exc:
+                if exc.errno not in _TRANSIENT_IO or time.monotonic() >= stop:
+                    return
+                time.sleep(min(0.002, stop - time.monotonic()))
+            except (HookFailure, ValueError, RuntimeError):
+                return
 
 
 def _request_time(
@@ -327,5 +422,7 @@ def enqueue(state_dir: Path, vault_root: Path | None, agent: str, session_ref: s
                 _atomic_write(queue, name, _json_line(record), before, prefix="request")
             finally:
                 os.close(queue)
+    except _LockBusy:
+        raise HookFailure("internal") from None
     except (OSError, ValueError, RuntimeError):
         raise HookFailure("internal") from None
