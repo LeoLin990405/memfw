@@ -1564,8 +1564,9 @@ def test_line_separator_titles_round_trip_sync_status_and_recall(
 ) -> None:
     """I1: legal Unicode in a title must survive sync, status, and recall."""
 
-    from memfw.ports.types import RecallBudget
     from memfw_adapter_notebook_catalog.provider import factory
+
+    from memfw.ports.types import RecallBudget
 
     snap_dir = tmp_path / "snapshot"
     title = f"SyntheticMarker{separator}"
@@ -1655,7 +1656,9 @@ def test_illegal_notebook_name_fails_before_list_sources(
     assert not [p for p in snap_dir.iterdir() if p.name.startswith(".tmp-")]
 
 
-def test_empty_source_name_is_schema_mismatch(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+def test_empty_source_name_is_schema_mismatch(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
     """I5: a source name must be a non-empty string."""
 
     snap_dir = tmp_path / "snapshot"
