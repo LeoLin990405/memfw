@@ -629,14 +629,9 @@ def test_g2_public_clearance_filter_drops_local_unknown_shared(
     _run_cli("okf", "export", okf, "-r", root, "--clearance", "public")
     okf_ids = {path.stem for path in okf.glob("*.md") if path.stem not in {"index", "log"}}
 
-    # ``privacy: ""`` is missing-like. With the switch on (the default) OKF and
-    # Obsidian read it as legacy ``local-private``, so a ``{public}`` board
-    # drops ``g2-empty``. The QMD projection export in this file is unchanged
-    # and still treats that id as public (``G2_PUBLIC``).
-    public_ids = set(G2_PUBLIC) - {"g2-empty"}
-    forbidden = set(G2_ON_HOST) | set(G2_SHARED) | {"g2-empty"}
+    forbidden = set(G2_ON_HOST) | set(G2_SHARED)
     for name, ids in (("obsidian", obsidian_ids), ("okf", okf_ids)):
-        assert public_ids <= ids, f"{name} 漏掉公开文档：{sorted(public_ids - ids)}"
+        assert set(G2_PUBLIC) <= ids, f"{name} 漏掉公开文档：{sorted(set(G2_PUBLIC) - ids)}"
         leaked = sorted(ids & forbidden)
         assert not leaked, f"{name} 用 {{public}} 放行了非公开文档：{leaked}"
 

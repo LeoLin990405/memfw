@@ -146,25 +146,6 @@ def expected_classes(privacy: str | None, tags: tuple[str, ...]) -> frozenset[st
     return frozenset({SHARED}) if SHARED in found else frozenset({PUBLIC})
 
 
-def cli_outlet_classes(privacy: str | None, tags: tuple[str, ...]) -> frozenset[str]:
-    """§4 classes, except an absent field on a vault with no legacy default.
-
-    ``Repository.init`` does not set ``legacy_privacy_default``, so the outlet
-    reads a missing key as ``local-private``. Tags only tighten. An explicit
-    field stays on §4. The public ``admit()`` tests keep ``expected_classes``.
-    """
-
-    if privacy is not None:
-        return expected_classes(privacy, tags)
-    rank = {PUBLIC: 0, SHARED: 1, LP: 2, UNKNOWN: 3}
-    best = LP
-    for tag in tags:
-        cls = tag_class(tag)
-        if cls is not None and rank[cls] > rank[best]:
-            best = cls
-    return frozenset({best})
-
-
 def expected_admit(classes: frozenset[str], clearance: frozenset[str]) -> bool | None:
     """True/False, or ``None`` when the contract does not decide (LP/unknown tie)."""
     verdicts = {c in clearance and c != UNKNOWN for c in classes}
@@ -543,7 +524,7 @@ def test_cli_export_and_resolve_agree_with_the_contract(
         for fid in FIELDS:
             case = cli_world["ids"][(sid, pid, fid)]
             mid, privacy, tags = case["id"], case["privacy"], case["tags"]
-            classes = cli_outlet_classes(privacy, tags)
+            classes = expected_classes(privacy, tags)
             want = expected_admit(classes, clearance)
             if want is None:
                 continue
