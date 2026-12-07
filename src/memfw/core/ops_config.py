@@ -370,6 +370,56 @@ def resolve_cache_dir(
     return candidate
 
 
+def cache_path_inside_vault(candidate: Path, vault_root: Path) -> bool:
+    """True when ``candidate`` is the vault or inside it, including an alias.
+
+    A resolved path that already sits under the vault returns without opening
+    any child. An alias is detected by walking only until the vault directory
+    itself; the walk does not list the vault.
+    """
+
+    resolved_vault = Path(vault_root).expanduser().resolve()
+    raw = Path(candidate).expanduser()
+    directory = Path("/", *raw.parts[1:]) if raw.anchor == "//" else raw
+    try:
+        lexical = directory.resolve()
+    except OSError:
+        lexical = directory
+    if lexical == resolved_vault or lexical.is_relative_to(resolved_vault):
+        return True
+    try:
+        with open_directory_outside_vault(directory, directory_identity(resolved_vault)):
+            return False
+    except PathInsideVaultError:
+        return True
+
+
+def attachment_projection_cache_root(
+    vault_root: Path,
+    *,
+    environ: Mapping[str, str] | None = None,
+) -> Path | None:
+    """Cache root for an attachment projection, or None if one cannot legally exist.
+
+    An explicit ``MEMFW_CACHE_DIR`` inside the vault still raises
+    ``PathInsideVaultError``. None means the default cache would sit inside
+    the vault, so callers have no cleanup target and must not walk there.
+    """
+
+    from .local_data import DATA_ROOT
+
+    explicit = resolve_cache_dir(environ=environ, vault_root=vault_root)
+    if explicit is not None:
+        return explicit
+    default_cache = Path.home().expanduser().resolve() / DATA_ROOT
+    vault_resolved = Path(vault_root).expanduser().resolve()
+    if default_cache == vault_resolved or default_cache.is_relative_to(vault_resolved):
+        return None
+    if cache_path_inside_vault(default_cache, vault_root):
+        return None
+    return default_cache
+
+
 def _positive_finite_float(raw: Any, *, field_name: str, default: float) -> float:
     if raw is None:
         return default

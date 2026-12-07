@@ -66,6 +66,7 @@ from ..attachments.proxies import (
     PROXY_INDEX_KIND,
     ProxyRecord,
     drop_proxy_index_file,
+    orphan_private_sidecars,
     private_index_in_use,
     private_index_paths,
     proxy_index_file,
@@ -130,6 +131,8 @@ def proxy_index_residue(
     for private in private_index_paths(path):
         if private.is_file() and not private_index_in_use(private):
             total += _proxy_index_residue_at(private, attachment_id)
+    for sidecar in orphan_private_sidecars(path):
+        total += _proxy_index_residue_at(sidecar, attachment_id)
     return total
 
 

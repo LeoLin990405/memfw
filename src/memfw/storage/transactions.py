@@ -16,6 +16,7 @@ from typing import Any, Concatenate, ParamSpec, TypeVar, cast
 from ..core.context import RepositoryHost
 from ..core.errors import IntegrityError
 from ..core.models import EventKind, Tier
+from ..core.ops_config import attachment_projection_cache_root
 from ..core.vault_yaml import MAX_VAULT_YAML_BYTES, VaultYamlReadError, read_vault_yaml_bytes
 
 P = ParamSpec("P")
@@ -286,11 +287,16 @@ class TransactionMixin:
             # No import of attachments here: that edge cycles the two packages.
             # The attachment mixin supplies the retry; a host without it no-ops.
             # Finished private indexes only. A .live file and the shared index stay.
+            # None means an attachment projection cannot legally exist, so there
+            # is no cleanup target. An explicit cache inside the vault raises.
             retry_private = cast(
                 Callable[[], None] | None,
                 getattr(self, "_retry_finished_private_indexes", None),
             )
-            if retry_private is not None:
+            if (
+                retry_private is not None
+                and attachment_projection_cache_root(self.root) is not None
+            ):
                 retry_private()
             return cleaned
         try:
