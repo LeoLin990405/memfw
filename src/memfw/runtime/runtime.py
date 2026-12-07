@@ -1822,9 +1822,12 @@ class Runtime:
             return True
 
         def start_and_drain() -> str | None:
-            nonlocal deadline, write_deadline
-            deadline = time.monotonic() + min(timeout, 2.0)
-            write_deadline = deadline
+            nonlocal write_deadline
+            # Keep the configured shadow budget for the evaluation. drain()
+            # waits at most min(budget, 2s); a job still running then is
+            # discarded. Shrinking the evaluation deadline here used to make
+            # a hung adapter return a synthetic timeout and append that line.
+            write_deadline = time.monotonic() + min(timeout, 2.0)
             return drain() if start() else "worker_unavailable"
 
         if deferred:
