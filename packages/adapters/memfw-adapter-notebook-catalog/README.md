@@ -45,7 +45,7 @@ runtime:
 
 | 键 / Key | 位置 | 必填 | 默认值 | 说明 / Description |
 |---|---|---|---|---|
-| `factory` | adapter 项 | 是 | — | 固定为 `"memfw_adapter_notebook_catalog:factory"`。来源名由 `SPEC.source_name` 固定为 `"notebooks"`，不可通过配置改名。省略 `source` 时用这个声明名；写了就必须与声明一致，否则该项是 `config_error`。 |
+| `factory` | adapter 项 | 是 | — | 固定为 `"memfw_adapter_notebook_catalog:factory"`。来源名由 `SPEC.source_name` 固定为 `"notebooks"`，不可通过配置改名。省略 `source` 时不标成 `notebooks`，该项按 `adapter_<index>` 降级；写了就必须与声明一致，否则该项是 `config_error`。 |
 | `timeout_s` | adapter 项 | 否 | 0.8.1 默认每源超时 | 可选正数（秒），控制本外部来源单次查询超时；不填时使用 0.8.1 笔记外部来源默认超时。 |
 | `options.snapshot_dir` | `options` | 是 | — | 本地快照目录 `<snapshot-dir>`，应位于 `<vault-root>` 之外。缺省、`null`、空串、纯空白或非字符串时**加载不抛错**，仅在召回时按不可用降级且不回显配置值。 |
 | `options.privacy` | `options` | 否 | `"local-private"` | **仅精确匹配**三个字符串：`"public"`、`"shared"`、`"local-private"`。缺省以及其他所有值——包括 `"fleet"`、`"SHARED"`、带首尾空白（如 `"\tshared\n"`、`" public"`）、空串 `""`、纯空白、`"weird"`、`null`、非字符串——一律安全关闭为 `"local-private"`（在默认 `public,shared` clearance 下返回 0 行；调用方放行 `local-private` 时以 `okf.privacy: "local-private"` 返回）。 |
@@ -146,7 +146,7 @@ memfw-notebook-sync --snapshot-dir <snapshot-dir> --status --json
 | 并发满载（`BoundedGatewayRunner` 在途请求达上限） | `degraded["notebooks"] = "source_busy:notebooks"` | `source_unavailable:notebooks`、`source_busy:notebooks` | 沿用 0.8.1 有界并发约定，立即返回记忆行与其他健康来源，不阻塞请求。 |
 | Provider 运行时异常 | `degraded["notebooks"] = "source_error:notebooks"` | `source_unavailable:notebooks`、`source_error:notebooks` | 异常被隔离并折叠为固定短码，不向外抛错。 |
 | 加载失败且声明名是 `notebooks`（例如 `link_template` 非法，或写了 `source: notebooks`） | `degraded["notebooks"] = "source_error:notebooks"` | `source_unavailable:notebooks`、`source_error:notebooks` | 身份来自 `SPEC.source_name`。不回显模板字符串。 |
-| 健康适配器省略 `source` | 不降级 | 无 | 以 `SPEC.source_name`（`notebooks`）运行。不是 `adapter_<index>`。 |
+| 健康适配器省略 `source` | `degraded["adapter_<index>"] = "source_error:adapter_<index>"` | `source_unavailable:adapter_<index>`、`source_error:adapter_<index>` | 不使用声明名，不返回 `notebooks` 行。记忆行照常返回。 |
 | 配置 `source` 与 `SPEC.source_name` 不一致 | `degraded["adapter_<index>"] = "config_error"` | `source_error:adapter_<index>` | 不调用提供者，记忆行照常返回。不能靠配置改名。 |
 | 模块无法导入且没有声明名，或配置非法，或与保留名重名 | `degraded["adapter_<index>"] = "source_error:adapter_<index>"`（例如 `adapter_0`） | `source_unavailable:adapter_<index>`、`source_error:adapter_<index>` | 只降级该项，记忆行照常返回，不是整请求 `config_error`。没有 `SPEC.source_name` 时自报 `notebooks` 不算数。不回显模块名或配置值。 |
 | `weight` / `timeout_s` 不是有限数 | `degraded["<source>"]` 为 `bad_weight` 或 `bad_timeout` | `source_unavailable:<source>`、`source_error:<source>` | 只丢掉这一项。前面的健康 `notebooks` 项和记忆行仍返回。不回显原值。 |

@@ -133,7 +133,7 @@ def test_renamed_source_does_not_bypass_allowlist(
     assert renamed not in {row.get("source") for row in payload["results"]}
 
 
-def test_omitted_source_uses_declared_name(tmp_path: Path) -> None:
+def test_omitted_source_is_not_notebooks(tmp_path: Path) -> None:
     repo = _vault(tmp_path)
     snap = tmp_path / "snap"
     _write_snap(snap)
@@ -147,8 +147,11 @@ def test_omitted_source_uses_declared_name(tmp_path: Path) -> None:
         ],
     )
     payload = _recall(repo)
-    assert _titles(payload) == [("notebooks", NB_TITLE)], payload
-    assert "adapter_0" not in payload["degraded"]
+    assert _titles(payload) == [], payload
+    assert "notebooks" not in payload["degraded"]
+    reasons = payload["retrieval_health"]["reasons"]
+    assert not any("notebooks" in str(reason) for reason in reasons), payload
+    assert any(row.get("source") == "memory" for row in payload["results"]), payload
 
 
 def test_missing_module_without_source_returns_memory_rows(tmp_path: Path) -> None:

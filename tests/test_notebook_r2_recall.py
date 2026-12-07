@@ -164,8 +164,8 @@ def test_import_failure_uses_configured_source_not_package_name(tmp_path: Path) 
     assert "memfw_adapter_notebook_catalog" not in blob
 
 
-def test_omitted_source_uses_declared_source_name(tmp_path: Path) -> None:
-    """A healthy catalog adapter with no config ``source`` runs as ``SPEC.source_name``."""
+def test_omitted_source_is_not_notebooks(tmp_path: Path) -> None:
+    """A healthy catalog adapter with no config ``source`` is not labeled notebooks."""
 
     repo = _vault(tmp_path / "vault")
     snap = tmp_path / "snap"
@@ -180,8 +180,9 @@ def test_omitted_source_uses_declared_source_name(tmp_path: Path) -> None:
         ],
     )
     payload = _recall(repo)
-    assert any(row.get("source") == "notebooks" for row in payload["results"]), payload
-    assert "adapter_0" not in payload["degraded"]
+    assert all(row.get("source") != "notebooks" for row in payload["results"]), payload
+    assert "notebooks" not in payload["degraded"]
+    assert any(row.get("source") == "memory" for row in payload["results"]), payload
 
 
 @pytest.mark.parametrize(
