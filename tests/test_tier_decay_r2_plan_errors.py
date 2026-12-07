@@ -94,8 +94,9 @@ def test_plan_broken_yaml_hides_marker_and_path(tmp_path: Path) -> None:
     completed = _plan_process(root)
     assert completed.returncode == 1
     assert completed.stdout == ""
-    assert "IntegrityError:" in completed.stderr
-    assert "Invalid vault configuration" in completed.stderr
+    # 0.8.1 reads vault.yaml through the bounded snapshot reader; a parse
+    # fault is the fixed VaultYamlReadError (an IntegrityError) "config_error".
+    assert completed.stderr.rstrip().splitlines()[-1] == "VaultYamlReadError: config_error"
     assert "SYNTH_CONFIG_YAML_MARKER" not in completed.stderr
     assert str(root) not in _collapsed(completed)
 
@@ -136,8 +137,9 @@ def test_plan_table_flag_still_hides_a_broken_vault_yaml(tmp_path: Path) -> None
     completed = _plan_process(root, "--json", "--table", str(table))
     assert completed.returncode == 1
     assert completed.stdout == ""
-    assert "IntegrityError:" in completed.stderr
-    assert "Invalid vault configuration" in completed.stderr
+    # 0.8.1 reads vault.yaml through the bounded snapshot reader; a parse
+    # fault is the fixed VaultYamlReadError (an IntegrityError) "config_error".
+    assert completed.stderr.rstrip().splitlines()[-1] == "VaultYamlReadError: config_error"
     assert "SYNTH_CONFIG_YAML_MARKER" not in completed.stderr
     assert str(root) not in _collapsed(completed)
     assert str(table) not in _collapsed(completed)
