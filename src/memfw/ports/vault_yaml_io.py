@@ -94,6 +94,24 @@ def vault_yaml_generation(info: os.stat_result) -> VaultYamlGeneration:
     return info.st_dev, info.st_ino, info.st_mtime_ns, info.st_size, info.st_ctime_ns
 
 
+def _snapshot_held(generation: VaultYamlGeneration, after: os.stat_result, nbytes: int) -> bool:
+    """The bytes are the whole document that was opened.
+
+    ``os.replace`` unlinks that inode and updates ``st_ctime_ns`` only, so a
+    ctime change is still this snapshot. A same-inode rewrite changes size or
+    mtime and must not be accepted.
+    """
+
+    return (
+        stat.S_ISREG(after.st_mode)
+        and nbytes == generation[3]
+        and after.st_dev == generation[0]
+        and after.st_ino == generation[1]
+        and after.st_mtime_ns == generation[2]
+        and after.st_size == generation[3]
+    )
+
+
 def _inspect(info: os.stat_result) -> tuple[VaultYamlGeneration, VaultYamlError]:
     generation = vault_yaml_generation(info)
     if not stat.S_ISREG(info.st_mode):
@@ -128,6 +146,7 @@ def read_config_bytes(
     except (OSError, ValueError):
         return None, None, "config_unreadable"
 
+    accepted: tuple[bytes, VaultYamlGeneration] | None = None
     try:
         try:
             generation, error = _inspect(os.fstat(fd))
@@ -141,13 +160,17 @@ def read_config_bytes(
                 raw.extend(chunk)
             if len(raw) > MAX_VAULT_YAML_BYTES:
                 return None, None, "config_too_large"
-            if len(raw) != generation[3] or vault_yaml_generation(os.fstat(fd)) != generation:
+            after = os.fstat(fd)
+            if not _snapshot_held(generation, after, len(raw)):
                 return None, None, "config_unreadable"
+            accepted = (bytes(raw), vault_yaml_generation(after))
         finally:
             os.close(fd)
     except OSError:
         return None, None, "config_unreadable"
-    return bytes(raw), generation, ""
+    if accepted is None:
+        return None, None, "config_unreadable"
+    return accepted[0], accepted[1], ""
 
 
 def verify_readable_generation(root: Path) -> tuple[VaultYamlGeneration | None, VaultYamlError]:

@@ -517,7 +517,17 @@ def _standalone_vault_config(root: Path) -> Mapping[str, Any] | None:
                 raise error
             raw = stream.read(limit + 1)
             after = os.fstat(fd)
-            if len(raw) > limit or _file_signature(info) != _file_signature(after):
+            # os.replace unlinks this inode and updates ctime only. A same-inode
+            # rewrite still changes mode, size, or mtime.
+            same_snapshot = (
+                after.st_dev == info.st_dev
+                and after.st_ino == info.st_ino
+                and after.st_mode == info.st_mode
+                and after.st_size == info.st_size
+                and after.st_mtime_ns == info.st_mtime_ns
+                and len(raw) == info.st_size
+            )
+            if len(raw) > limit or not same_snapshot:
                 raise error
         except OSError:
             raise error from None
