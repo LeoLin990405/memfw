@@ -1089,7 +1089,11 @@ def test_d4_ssh_stdin_json_notes_gateway_end_to_end(
         "    }))\n"
         "elif op == 'notes_read':\n"
         "    if req.get('path') == 'guides/ssh-note.md':\n"
-        "        print(json.dumps({'ok': True, 'content': '# SSH Heading\\n\\nLink [[other]].'}))\n"
+        "        print(json.dumps({\n"
+        "            'ok': True,\n"
+        "            'path': 'guides/ssh-note.md',\n"
+        "            'content': '# SSH Heading\\n\\nLink [[other]].',\n"
+        "        }))\n"
         "    else:\n"
         "        print(json.dumps({'ok': False, 'error_code': 'not_found'}))\n",
         encoding="utf-8",
