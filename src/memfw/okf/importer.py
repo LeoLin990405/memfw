@@ -97,6 +97,8 @@ _TITLE_MAX = 200
 _LEGACY_EMPTY_PROVENANCE = frozenset({
     "description", "resource", "status", "sources", "generated",
 })
+#: v0.8.0 stored these standard keys as unknown bytes on a versionless bundle.
+_LEGACY_UNKNOWN_STANDARD = frozenset({"verified"})
 _DIR_FLAGS = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
 _FILE_FLAGS = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
 
@@ -751,7 +753,8 @@ def import_okf(
         unknown = sorted(
             str(key)
             for key in front
-            if key not in KNOWN_FIELDS and (legacy or not is_absent(front[key]))
+            if (key not in KNOWN_FIELDS or (legacy and key in _LEGACY_UNKNOWN_STANDARD))
+            and (legacy or not is_absent(front[key]))
         )
         item = OkfImportItem(
             concept=rel,

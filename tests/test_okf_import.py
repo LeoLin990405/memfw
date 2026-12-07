@@ -175,6 +175,81 @@ def test_foreign_concept_maps_type_and_keeps_unknown_fields(tmp_path: Path) -> N
     assert any("non-scalar tag" in warning for warning in result.warnings)
 
 
+def test_versionless_bundle_keeps_verified_in_unknown_fields(tmp_path: Path) -> None:
+    """A bundle with no okf_version keeps verified bytes on the candidate."""
+
+    bundle = tmp_path / "legacy"
+    bundle.mkdir()
+    (bundle / "one.md").write_text(
+        "---\n"
+        "type: Memory\n"
+        "title: t\n"
+        "description: d\n"
+        "verified: true\n"
+        "memfw:\n"
+        "  id: legacy-one\n"
+        "  privacy: public\n"
+        "---\n"
+        "\n"
+        "body\n",
+        encoding="utf-8",
+    )
+    (bundle / "false.md").write_text(
+        "---\n"
+        "type: Memory\n"
+        "title: f\n"
+        "verified: false\n"
+        "memfw:\n"
+        "  id: legacy-false\n"
+        "  privacy: public\n"
+        "---\n"
+        "\n"
+        "body false\n",
+        encoding="utf-8",
+    )
+    (bundle / "text.md").write_text(
+        "---\n"
+        "type: Memory\n"
+        "title: s\n"
+        "verified: kept-as-text\n"
+        "memfw:\n"
+        "  id: legacy-text\n"
+        "  privacy: public\n"
+        "---\n"
+        "\n"
+        "body text\n",
+        encoding="utf-8",
+    )
+    (bundle / "manifest.json").write_text(
+        json.dumps({"concept_count": 3, "generator": "synthetic"}),
+        encoding="utf-8",
+    )
+    result = import_okf(bundle, _vault(tmp_path / "vault").root, dry_run=False)
+    by_concept = {item.concept: item for item in result.items}
+    assert by_concept["one.md"].unknown_fields == ["verified"]
+    assert by_concept["false.md"].unknown_fields == ["verified"]
+    assert by_concept["text.md"].unknown_fields == ["verified"]
+    true_extra = read_candidate(str(by_concept["one.md"].candidate)).frontmatter["okf_import"]
+    false_extra = read_candidate(str(by_concept["false.md"].candidate)).frontmatter["okf_import"]
+    text_extra = read_candidate(str(by_concept["text.md"].candidate)).frontmatter["okf_import"]
+    assert true_extra["unknown_fields"]["verified"] is True
+    assert false_extra["unknown_fields"]["verified"] is False
+    assert text_extra["unknown_fields"]["verified"] == "kept-as-text"
+    assert "verified" not in true_extra
+
+    versioned = _bundle(tmp_path / "versioned")
+    _concept(
+        versioned,
+        "checked.md",
+        "type: Note\ntitle: Checked\nverified: true",
+        "A versioned concept does not move verified into unknown_fields.",
+    )
+    checked_result = import_okf(versioned, _vault(tmp_path / "versioned-vault").root, dry_run=False)
+    checked = next(row for row in checked_result.items if row.concept == "checked.md")
+    assert checked.status == "staged"
+    assert "verified" not in checked.unknown_fields
+
+
 def test_untrusted_frontmatter_cannot_break_out_of_the_candidate(tmp_path: Path) -> None:
     bundle = _bundle(tmp_path)
     _concept(
