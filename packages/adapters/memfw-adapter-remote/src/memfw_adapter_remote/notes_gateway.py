@@ -28,7 +28,7 @@ from __future__ import annotations
 import json
 import threading
 import time
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from typing import Any, Final
 
 import yaml
@@ -142,6 +142,45 @@ def _ssh_relative_path(path: Any, collection: str) -> str | None:
     if relative is not None and is_forbidden_collection(relative.removeprefix(f"{collection}/")):
         return None
     return relative
+
+
+def _http_detail_path(path: Any, collection: str) -> str | None:
+    return _safe_relative_path(path, collection=collection)
+
+
+def _enforce_detail_identity(
+    src: Mapping[str, Any],
+    *,
+    collection: str,
+    rel_path: str,
+    normalize_path: Callable[[Any, str], str | None],
+) -> None:
+    """Reject a detail payload that is not the requested relative path.
+
+    A configured collection still has to strip cleanly. The relative-path
+    comparison also runs when the collection name is empty.
+    """
+
+    if collection and "file" in src:
+        normalized = _strip_qmd_collection(src["file"], collection)
+        if normalized is None:
+            raise RuntimeError("notes_read_failed:collection_mismatch")
+        if normalized != rel_path:
+            raise RuntimeError("notes_read_failed:path_mismatch")
+    if "path" in src:
+        normalized = normalize_path(src["path"], collection)
+        if normalized is None:
+            if collection:
+                raise RuntimeError("notes_read_failed:collection_mismatch")
+            raise RuntimeError("notes_read_failed:path_mismatch")
+        if normalized != rel_path:
+            raise RuntimeError("notes_read_failed:path_mismatch")
+    elif not collection and "file" in src:
+        raw_file = src["file"]
+        if isinstance(raw_file, str) and not raw_file.startswith("qmd://"):
+            normalized = _safe_relative_path(raw_file, collection="")
+            if normalized is None or normalized != rel_path:
+                raise RuntimeError("notes_read_failed:path_mismatch")
 
 
 def _check_note_header_privacy(
@@ -579,23 +618,12 @@ class RemoteNotesGateway:
                         src, self.settings.collection
                     ):
                         raise RuntimeError("notes_read_failed:forbidden_collection")
-                    if self.settings.collection:
-                        if "file" in src:
-                            normalized = _strip_qmd_collection(
-                                src["file"], self.settings.collection,
-                            )
-                            if normalized is None:
-                                raise RuntimeError("notes_read_failed:collection_mismatch")
-                            if normalized != rel_path:
-                                raise RuntimeError("notes_read_failed:path_mismatch")
-                        if "path" in src:
-                            normalized = _safe_relative_path(
-                                src["path"], collection=self.settings.collection,
-                            )
-                            if normalized is None:
-                                raise RuntimeError("notes_read_failed:collection_mismatch")
-                            if normalized != rel_path:
-                                raise RuntimeError("notes_read_failed:path_mismatch")
+                    _enforce_detail_identity(
+                        src,
+                        collection=self.settings.collection,
+                        rel_path=rel_path,
+                        normalize_path=_http_detail_path,
+                    )
                     if not _row_admitted(
                         src, tenant="", clearance=self.settings.clearance
                     ):
@@ -625,21 +653,12 @@ class RemoteNotesGateway:
                 resp, self.settings.collection
             ):
                 raise RuntimeError("notes_read_failed:forbidden_collection")
-            if self.settings.collection:
-                if "file" in resp:
-                    normalized = _strip_qmd_collection(
-                        resp["file"], self.settings.collection,
-                    )
-                    if normalized is None:
-                        raise RuntimeError("notes_read_failed:collection_mismatch")
-                    if normalized != rel_path:
-                        raise RuntimeError("notes_read_failed:path_mismatch")
-                if "path" in resp:
-                    normalized = _ssh_relative_path(resp["path"], self.settings.collection)
-                    if normalized is None:
-                        raise RuntimeError("notes_read_failed:collection_mismatch")
-                    if normalized != rel_path:
-                        raise RuntimeError("notes_read_failed:path_mismatch")
+            _enforce_detail_identity(
+                resp,
+                collection=self.settings.collection,
+                rel_path=rel_path,
+                normalize_path=_ssh_relative_path,
+            )
             if not _row_admitted(resp, tenant="", clearance=self.settings.clearance):
                 raise FileNotFoundError("not found")
             text = resp["content"]
