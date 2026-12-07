@@ -131,8 +131,20 @@ def test_f8_only_working_slot_degrades_without_graph_io(
     }
     assert _call(gateway, "working_read", session_ref="s1") == (True, "app_unpinned")
     assert _call(gateway, "working_update", session_ref="s1", ops=[]) == (True, "app_unpinned")
-    assert _call(gateway, "memory_context", v=2, phase="closing", session_ref="s1") == (
-        True,
-        "app_unpinned",
+    closing_error, closing_body = _call(
+        gateway, "memory_context", v=2, phase="closing", session_ref="s1"
     )
+    if client_name == "operator":
+        assert (closing_error, closing_body) == (True, "app_unpinned")
+    else:
+        # No client name, or a normal self-reported name: closing still returns
+        # a pack, and that pack must not use the working-graph generator.
+        assert not closing_error, closing_body
+        assert isinstance(closing_body, dict)
+        writeback = closing_body.get("writeback")
+        if isinstance(writeback, dict):
+            assert writeback.get("generator") != "working"
+        rendered = json.dumps(closing_body)
+        assert "private-anchor" not in rendered
+        assert "Synthetic private anchor" not in rendered
     assert graph_accesses == []
