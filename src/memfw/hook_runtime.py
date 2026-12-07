@@ -17,7 +17,7 @@ from pathlib import Path
 from types import FrameType
 from typing import TextIO
 
-from .hook_state import HookFailure, enqueue, is_agent_path, record_degraded
+from .hook_state import HookFailure, _BlockedDeadline, enqueue, is_agent_path, record_degraded
 from .ports.usage import SESSION_REF_RULE, validate_compat_app_name
 
 _OPTIONS = frozenset(
@@ -300,7 +300,7 @@ def run(command: str, args: list[str], started: float) -> None:
                     fail_phase=fail_phase,
                 )
 
-    except _DeadlineExpired:
+    except (_DeadlineExpired, _BlockedDeadline):
         reason = "timeout"
     except HookFailure as exc:
         reason = exc.reason if exc.reason in _FAILURES else "internal"
@@ -323,7 +323,7 @@ def run(command: str, args: list[str], started: float) -> None:
     # just outside its try could survive. The wall clock stays at
     # timeout + 0.93s; record_degraded enforces that deadline itself.
     signal.setitimer(signal.ITIMER_REAL, 0)
-    with suppress(Exception, _DeadlineExpired):
+    with suppress(Exception, _DeadlineExpired, _BlockedDeadline):
         # Even a malformed invocation must not write beneath its known vault.
         with suppress(HookFailure):
             root = root or _root(options)

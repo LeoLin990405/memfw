@@ -82,7 +82,7 @@ Exit codes for `capabilities` and `print-config`. Each condition is one stderr l
 | 1 | `error: level_mismatch agent=<name>` | `level` does not match the capabilities. |
 | 1 | `error: no_hooks` | `print-config` was asked for a declaration with no printable hooks. |
 | 1 | `error: invalid_template` | A packaged template cannot be read. |
-| 2 | `error: bad_args` | The command line is malformed, including an empty declarations directory. |
+| 2 | `error: bad_args` | The command line is malformed, including a blank `--extra-declarations-dir` value. |
 | 2 | `error: unknown_agent` | No loaded declaration matches `--agent`, or `print-config` was given an agent that is not bundled. |
 | 2 | `error: invalid_declarations_dir` | `--extra-declarations-dir` is missing, not a directory, a symbolic link, or not readable. |
 | 2 | `error: adapter_missing` | The adapter distribution is not installed. memfw prints this before the adapter runs. |

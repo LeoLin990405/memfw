@@ -158,8 +158,9 @@ def print_config(argv: list[str]) -> int:
         declaration = bundled_declaration(args.agent)
         config = _config(declaration, args)
     except DeclarationError as exc:
-        print(f"error: {exc}", file=sys.stderr)
-        return 2 if str(exc) == "unknown_agent" else 1
+        token = "invalid_declaration" if str(exc) == "invalid_agent_name" else str(exc)
+        print(f"error: {token}", file=sys.stderr)
+        return 2 if token == "unknown_agent" else 1
     except (OSError, UnicodeError, json.JSONDecodeError):
         print("error: invalid_template", file=sys.stderr)
         return 1

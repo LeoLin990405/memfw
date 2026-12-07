@@ -367,3 +367,61 @@ def test_degraded_record_survives_past_the_old_100ms_timer(
     assert leftovers == []
 
 
+def test_ingest_timeout_still_fires_when_the_write_blocks_sigalrm(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Ingest stays inside the hard timeout while the queue file is written.
+
+    Blocking SIGALRM keeps a degraded-record stall from dropping the line.
+    The same mask wraps the ingest write. If ``--timeout`` expires during
+    that write, the command must still degrade as ``timeout`` instead of
+    returning success. The temporary name is removed before return.
+    """
+
+    import memfw.hook_state as hook_state
+
+    state = tmp_path / "state"
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("MEMFW_HOOK_STATE_DIR", str(state))
+    monkeypatch.delenv("MEMFW_ROOT", raising=False)
+    real_replace = hook_state.os.replace
+    seen = 0
+
+    def slow_replace(*args: object, **kwargs: object) -> None:
+        nonlocal seen
+        seen += 1
+        # Only the queue write is stalled. The degraded-record write that
+        # follows a timeout must stay inside the remaining allowance.
+        if seen == 1:
+            time.sleep(0.7)
+        real_replace(*args, **kwargs)
+
+    monkeypatch.setattr(hook_state.os, "replace", slow_replace)
+    started = time.monotonic()
+    run(
+        "ingest-conversation",
+        [
+            "--agent",
+            "test-agent",
+            "--root",
+            str(tmp_path / "vault"),
+            "--session-ref",
+            "synthetic-session-1",
+            "--timeout",
+            "0.3",
+        ],
+        started,
+    )
+    elapsed = time.monotonic() - started
+    captured = capsys.readouterr()
+    assert elapsed < 1.3
+    assert captured.out == ""
+    assert captured.err == "memfw-hook: degraded timeout\n"
+    leftovers = [path.name for path in state.rglob("*") if path.name.endswith(".tmp")]
+    assert leftovers == []
+    assert seen == 2
+    assert json.loads((state / "degraded.jsonl").read_text())["reason"] == "timeout"
+
+

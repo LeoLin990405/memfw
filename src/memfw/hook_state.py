@@ -65,6 +65,14 @@ class _LockBusy(Exception):
     """The state lock was still held when the caller's deadline was reached."""
 
 
+class _BlockedDeadline(BaseException):
+    """The caller's ITIMER elapsed while this write had SIGALRM blocked.
+
+    BaseException so a lock or I/O handler cannot turn it into a different
+    reason. The runtime maps it back to ``timeout`` after the temp name is gone.
+    """
+
+
 def is_agent_path(path: Path) -> bool:
     """Protect conventional native config roots, including shared agent skills."""
     return any(part.casefold() in _AGENT_CONFIG_ROOTS for part in path.parts)
@@ -234,6 +242,11 @@ def _block_alarm() -> Iterator[None]:
         left = remaining - (time.monotonic() - started)
         if left > 0:
             signal.setitimer(signal.ITIMER_REAL, left, interval)
+        elif remaining > 0:
+            # Ingest is still inside the hard timeout. Discarding the pending
+            # alarm and not arming another one used to let that write return
+            # success after --timeout. The temp name is already gone.
+            raise _BlockedDeadline
 
 
 def _read_file(parent: int, name: str, before: os.stat_result, limit: int) -> bytes:
@@ -278,9 +291,11 @@ def _atomic_write(
                 raise HookFailure("internal")
             os.replace(temporary, name, src_dir_fd=parent, dst_dir_fd=parent)
         finally:
-            if fd is not None:
-                os.close(fd)
-            _unlink_temp(parent, temporary)
+            try:
+                _unlink_temp(parent, temporary)
+            finally:
+                if fd is not None:
+                    os.close(fd)
 
 
 def _json_line(record: dict[str, object]) -> bytes:
