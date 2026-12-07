@@ -1,13 +1,99 @@
 # Expected breakdowns for `conv_truncation`
 
-The suite has five files.  The round-5 file `test_conv_truncation_r5.py` is
-described first, then round 4.  Since test round 5 every file runs plain (no
-xfail marker anywhere, no `--runxfail`): round 5 removed the historical R1/R2
-markers, which had passed on every delivery tip since `6e841d2c` (spec
-「第 5 轮增补」, 验收侧).  The whole directory on the delivery tip `c6205456`
-is `114 passed` (exit 0) on both 3.14 and 3.11.  Any run whose counts differ
-from these tables is a regression or a new baseline fact and must be
-investigated, not papered over.
+The suite has six files.  The round-6 file `test_conv_truncation_r6.py` is
+described first, then round 5, then round 4.  Rounds 1–5 run plain (no
+xfail marker; round 5 removed the historical R1/R2 markers, which had passed
+on every delivery tip since `6e841d2c`).  Round 6 (spec 「第 6 轮增补」,
+Codex audit #5: I9, I10, `-0`) carries `xfail(strict=True,
+raises=AssertionError, reason="closed by fix-conv-summary-truncation r6
+(...)")` on the 21 nodes that fail on the r5 delivery `c6205456`.  The whole
+directory on `c6205456` is `140 passed, 21 xfailed` (exit 0) on both 3.14 and
+3.11.  Any run whose counts differ from these tables is a regression or a new
+baseline fact and must be investigated, not papered over.
+
+## baseline `c6205456` — round-6 file `test_conv_truncation_r6.py`
+
+`26 passed, 21 xfailed` (47 nodes, exit 0), the same on 3.14 and 3.11.  With
+`--runxfail`: `21 failed, 26 passed`, every failure an `AssertionError` (test
+preconditions raise `PreconditionError`, not `AssertionError`, so a broken
+premise can never pass as an expected failure).
+
+Strict xfail on the baseline (21):
+
+- I9, plain YAML spelling only (11):
+  `test_yaml_price_out_of_range_by_its_digits_is_bad_option[{in,out}-over-1000-by-1e-14-plain|in-negative-1e-400-plain|out-negative-400-places-plain]`
+  (4: the float reads `1000.0` / `-0.0`, the backend is ready);
+  `test_yaml_positive_price_under_a_zero_cost_limit_is_refused_before_sending[exponent-plain|400-places-plain]`
+  (2: price reads `0.0`, both requests sent under a zero limit);
+  `test_yaml_cost_limit_and_price_are_compared_at_their_full_precision[limit-1e-22-below-plain|price-1e-20-above-plain|int-price-limit-1e-22-below-plain]`
+  (3: the float rounds to the equal pair, the first request is sent);
+  `test_yaml_negative_cost_limit_never_sends[exponent-plain|400-places-plain]`
+  (2: the limit reads `-0.0`, both requests sent).
+- I10 (7): `test_settlement_under_a_caller_inexact_trap_updates_tokens_and_cost_together[factory|vault]`
+  (the settlement raises `Inexact` after the HTTP 200: `errors={'Inexact': 1}`,
+  the job not done — the audit's half-update);
+  `test_cost_arithmetic_ignores_a_low_caller_precision[prec6-default-traps]`
+  (ledger `12.3457` instead of `12.345679`) and `[prec6-inexact-rounded-traps]`
+  (`Inexact` at the gate); `test_cost_gate_ignores_a_low_caller_precision`
+  (the 13-digit reservation rounds to 6 digits and is let through);
+  `test_usage_display_under_a_low_caller_precision[prec6-default-traps|prec6-inexact-rounded-traps]`
+  (`usage()` raises `InvalidOperation`).
+- `-0` (3): `test_minus_zero_literal_is_trusted_as_zero[prompt-minus-0|completion-minus-0|both-minus-0]`
+  (charged the reservation: `tokens_in 296`, `tokens_out 1029`).
+
+Passing on the baseline (26, never marked): every `-quoted` I9 node (11), the
+zero-limit / zero-price controls (6), the equal / integer-spelling cost nodes
+(`equal`, `int-price-equal`, `21-place-price-equal`, plain and quoted — 6),
+`test_cost_gate_equal_under_a_low_caller_precision_control`,
+`test_settlement_without_a_hostile_context_control` and the `-0` control
+`plain-0-control`.
+
+### How the round-6 file observes
+
+- I9 writes `vault.yaml` as raw text (the literal plain or single-quoted) and
+  lets `open_worker(vault, backend=None)` build the adapter from the file on
+  disk.  A precondition reads the file back with `yaml.safe_load` and checks
+  that every plain discriminating literal is a lossy `float` there (and the
+  quoted one the exact text).  With `price_in_per_mtok: 0` the first
+  reservation is `1024 * out / 1e6` exactly, so no input estimate is needed.
+- I10 sets the caller's decimal context in the test thread *and* in
+  `decimal.DefaultContext` (for any thread the worker starts), runs the
+  worker with an adapter built by the public `factory`, and reads the
+  documented `usage()` (`tokens_in`, `tokens_out`, `cost_usd` to 6 places)
+  after restoring the context.  The settlement case is chosen so the
+  reservation is exact in 28 digits and the settlement is not (checked);
+  the low-precision case so a 6-digit ledger differs at 6 places
+  (`12.3457` vs `12.345679`, checked).
+- `-0` reads the ledger the same way: the exact reported counts summed, not
+  `E + M`.
+
+### Mutation check (2026-12-07, Claude acceptance r6)
+
+A private reference patch on `c6205456` (scratch worktree, never committed,
+not the delivery) — YAML floats keep their lexical text, money arithmetic in
+an own `Context(prec=2000)`, atomic settlement, display in the own context,
+`-0` trusted — passes all 47 nodes with `--runxfail`.  Switching each part
+back one at a time fails exactly:
+
+| mutation | nodes failing |
+| --- | --- |
+| YAML float path (`Decimal(str(float))`) | the 11 I9 `-plain` xfail nodes |
+| money arithmetic in the caller's context | settlement ×2, arithmetic ×2, gate ×1 |
+| settlement non-atomic, cost in caller's context | settlement ×2, arithmetic ×2 |
+| display in the caller's context | display ×2 |
+| `-0` untrusted | the 3 `-0` nodes |
+| gate `>=` instead of `>` (equal refused) | the 13 equal / zero-limit controls |
+
+### What the round-6 file deliberately does not cover
+
+- An exception injected *inside* a settlement (other than the caller's
+  decimal traps): black box there is no seam to inject one; atomicity is
+  observed only through the trap case.
+- The CLI process (`memfw conversations worker`): the worker is opened in
+  process from the vault file, the same YAML path.
+- Spellings that PyYAML does not read as floats (`1e-400` without a dot is a
+  string; a quoted value is a string): their behaviour is the quoted
+  reference column.
 
 ## baseline `69ab1ef0` — round-5 file `test_conv_truncation_r5.py`
 
@@ -247,13 +333,21 @@ run with `--runxfail` on the delivery tip (the rev38–rev44 convention).
 ## Verification commands
 
 ```
+MEMFW_VENV=$PWD/.venv MEMFW_SUITE_TARGET=tests/acceptance/conv_truncation/test_conv_truncation_r6.py \
+  tests/acceptance/conv_truncation/run_at_ref.sh c6205456 -rxX --tb=line   # 26 passed, 21 xfailed
+
+MEMFW_VENV=$PWD/.venv MEMFW_SUITE_TARGET=tests/acceptance/conv_truncation/test_conv_truncation_r6.py \
+  tests/acceptance/conv_truncation/run_at_ref.sh c6205456 -rxX --tb=line --runxfail   # 21 failed, 26 passed, exit 1
+
+MEMFW_VENV=$PWD/.venv tests/acceptance/conv_truncation/run_at_ref.sh c6205456 -rxX --tb=line   # 140 passed, 21 xfailed (whole directory)
+
 MEMFW_VENV=$PWD/.venv MEMFW_SUITE_TARGET=tests/acceptance/conv_truncation/test_conv_truncation_r5.py \
   tests/acceptance/conv_truncation/run_at_ref.sh 69ab1ef0 -rxX --tb=line   # 28 failed, 23 passed, exit 1
 
 MEMFW_VENV=$PWD/.venv MEMFW_SUITE_TARGET=tests/acceptance/conv_truncation/test_conv_truncation_r5.py \
   tests/acceptance/conv_truncation/run_at_ref.sh c6205456 -rxX --tb=line   # 51 passed
 
-MEMFW_VENV=$PWD/.venv tests/acceptance/conv_truncation/run_at_ref.sh c6205456 -rxX --tb=line   # 114 passed (whole directory)
+MEMFW_VENV=$PWD/.venv tests/acceptance/conv_truncation/run_at_ref.sh c6205456 -rxX --tb=line   # 114 passed (whole directory before round 6)
 
 MEMFW_VENV=$PWD/.venv MEMFW_SUITE_TARGET=tests/acceptance/conv_truncation/test_conv_truncation_r4.py \
   tests/acceptance/conv_truncation/run_at_ref.sh 6e841d2c -rxX --tb=line   # 8 failed, 13 passed, exit 1
