@@ -149,7 +149,7 @@ def _check_local_config(config: dict[str, Any]) -> None:
             raise HookFailure("remote_not_allowed")
 
 
-def _visible(text: str) -> str:
+def _without_controls(text: str) -> str:
     """Drop control and format characters, keeping LF so a later line can still be multiline."""
 
     return "".join(
@@ -160,7 +160,7 @@ def _visible(text: str) -> str:
 def _body(text: str) -> str:
     """Escape comment delimiters and preserve only LF among control characters."""
 
-    return _visible(text).replace("<!--", "&lt;!--").replace("-->", "--&gt;")
+    return _without_controls(text).replace("<!--", "&lt;!--").replace("-->", "--&gt;")
 
 
 def _continuation(text: str, *, indent: str = "  ") -> str:
@@ -175,7 +175,7 @@ def _present_text(value: object) -> str | None:
     check and then render as an empty ``text:`` line.
     """
 
-    if isinstance(value, str) and _visible(value).strip():
+    if isinstance(value, str) and _without_controls(value).strip():
         return value
     return None
 
