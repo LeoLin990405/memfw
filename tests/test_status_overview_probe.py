@@ -2,6 +2,7 @@
 
 import json
 import sqlite3
+import sys
 from pathlib import Path
 
 import pytest
@@ -214,11 +215,11 @@ def test_identifies_each_configured_source_without_exposing_secret_labels(vault,
     assert key_style not in json.dumps(report)
 
 
-def test_unverified_adapters_are_reported_without_importing(vault, monkeypatch):
+def test_write_path_adapters_are_held_back_without_importing(vault, monkeypatch):
     from memfw.runtime import recall_adapters
 
     def unexpected(*args, **kwargs):
-        pytest.fail("probe imported an unverified adapter")
+        pytest.fail("probe imported an adapter whose lookup can write")
 
     monkeypatch.setattr(recall_adapters, "import_factory", unexpected)
     vault.config_path.write_text(vault.config_path.read_text() + (
@@ -226,15 +227,105 @@ def test_unverified_adapters_are_reported_without_importing(vault, monkeypatch):
         "  recall:\n"
         "    adapters:\n"
         "      - factory: memfw_adapter_bm25s:factory\n"
-        f"      - factory: {CANARY.replace('-', '_')}:factory\n"
     ))
     MemoryIndex(vault.index_path).rebuild(vault)
 
     before = _snapshot(vault.root)
     report = collect_retrieval(vault.root)
-    assert report["by_source"]["other"]["reasons"] == ["all_sources_failed", "source_unavailable"]
+    assert report["reasons"] == ["source_degraded:bm25s"]
+    assert report["by_provider"]["bm25s"]["reasons"] == ["all_sources_failed", "source_unavailable"]
     assert report["state"] == "degraded"
+    assert "error" not in report
     assert _snapshot(vault.root) == before
+
+
+def _write_adapter_module(directory: Path, module: str, provider_name: str) -> Path:
+    """A local ``module:factory`` adapter that records each search query."""
+
+    directory.mkdir(parents=True, exist_ok=True)
+    (directory / f"{module}.py").write_text(
+        "from memfw.ports import Availability\n"
+        "\n"
+        "class _Counting:\n"
+        f"    name = {provider_name!r}\n"
+        "\n"
+        "    def __init__(self, counter):\n"
+        "        self._counter = counter\n"
+        "\n"
+        "    def available(self):\n"
+        "        return Availability.ok()\n"
+        "\n"
+        "    def search(self, query, *, limit, budget, tenant, as_of):\n"
+        "        with open(self._counter, 'a', encoding='utf-8') as stream:\n"
+        "            stream.write(query + '\\n')\n"
+        "        return []\n"
+        "\n"
+        "def factory(options):\n"
+        "    return _Counting(options['counter'])\n",
+        encoding="utf-8",
+    )
+    return directory
+
+
+def _configure_adapter(vault, factory: str, counter: Path) -> None:
+    import yaml
+
+    config = vault.read_config()
+    config["runtime"] = {"recall": {"adapter_mode": "on", "adapters": [
+        {"factory": factory, "options": {"counter": str(counter)}, "timeout_seconds": 30.0},
+    ]}}
+    vault.config_path.write_text(yaml.safe_dump(config), encoding="utf-8")
+
+
+def test_operator_module_factory_is_loaded_like_two_stage_and_queried_once(
+    vault, tmp_path, monkeypatch,
+):
+    """Ruling Q-probe-adapter (a): the probe imports ``module:factory`` as two_stage does."""
+
+    module = "status_probe_local_adapter_r4"
+    adapters = _write_adapter_module(tmp_path / "adapters", module, "local-counting")
+    monkeypatch.syspath_prepend(str(adapters))
+    monkeypatch.delitem(sys.modules, module, raising=False)
+    counter = tmp_path / "counter.txt"
+    _configure_adapter(vault, f"{module}:factory", counter)
+    MemoryIndex(vault.index_path).rebuild(vault)
+
+    before = _snapshot(vault.root)
+    report = collect_retrieval(vault.root)
+    assert counter.read_text(encoding="utf-8").splitlines() == [QUERY]
+    assert report["by_provider"]["local-counting"] == {
+        "mode": "empty", "reasons": ["no_match"],
+        "elapsed_ms": report["by_provider"]["local-counting"]["elapsed_ms"],
+    }
+    assert not any(code.startswith("source_degraded:") for code in report["reasons"])
+    assert "error" not in report
+    assert _snapshot(vault.root) == before
+
+
+@pytest.mark.parametrize("factory", [
+    "status_probe_missing_module_r4:factory",
+    "status_probe_present_module_r4:no_such_factory",
+])
+def test_unloadable_factory_is_a_config_error_not_a_source(
+    vault, tmp_path, monkeypatch, factory,
+):
+    """An unimportable module or a missing factory is told apart from a healthy source."""
+
+    module = "status_probe_present_module_r4"
+    adapters = _write_adapter_module(tmp_path / "adapters", module, "present")
+    monkeypatch.syspath_prepend(str(adapters))
+    monkeypatch.delitem(sys.modules, module, raising=False)
+    counter = tmp_path / "counter.txt"
+    _configure_adapter(vault, factory, counter)
+    MemoryIndex(vault.index_path).rebuild(vault)
+
+    report = collect_retrieval(vault.root)
+    assert report["state"] == "degraded"
+    assert report["reasons"] == ["probe_failed"]
+    assert report["error"] == "config_error"
+    assert report["by_provider"] == {} and report["by_source"] == {}
+    assert "other" not in json.dumps(report)
+    assert not counter.exists()
 
 
 def test_existing_semantic_projection_runs_without_index_or_repository_writes(vault, monkeypatch):
@@ -320,6 +411,8 @@ def test_healthy_lexical_source_reports_an_empty_synthetic_lookup(vault):
 
 @pytest.mark.parametrize("metadata_case", ["malformed", "redirected", "unreadable"])
 def test_probe_never_uses_unverifiable_adapter_metadata(tmp_path, monkeypatch, metadata_case):
+    """Unverifiable metadata neither names a category nor hides a load failure."""
+
     from importlib.metadata import EntryPoint
     from types import SimpleNamespace
 
@@ -336,13 +429,19 @@ def test_probe_never_uses_unverifiable_adapter_metadata(tmp_path, monkeypatch, m
             raise OSError(CANARY)
         return (point,)
 
-    def unexpected(*args, **kwargs):
-        pytest.fail("probe imported a module not belonging to the recorded distribution")
+    imported = []
+
+    def refuse(spec):
+        imported.append(spec)
+        raise recall_adapters.RecallAdapterError("not_importable")
 
     monkeypatch.setattr(recall_adapters, "entry_points", discover)
-    monkeypatch.setattr(recall_adapters, "import_factory", unexpected)
-    (adapter,) = recall_adapters.load_diagnostic_adapters(
-        (recall_adapters.AdapterEntry("synthetic_unverified:factory"),),
-        root=tmp_path, embedder=None, taken=(),
-    )
-    assert not adapter.provider.available().available
+    monkeypatch.setattr(recall_adapters, "import_factory", refuse)
+    with pytest.raises(recall_adapters.RecallAdapterError) as caught:
+        recall_adapters.load_diagnostic_adapters(
+            (recall_adapters.AdapterEntry("synthetic_unverified:factory"),),
+            root=tmp_path, embedder=None, taken=(),
+        )
+    assert caught.value.code == "not_importable"
+    # The operator's spec goes through the two_stage loader, never the metadata's.
+    assert imported == ["synthetic_unverified:factory"]

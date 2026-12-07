@@ -300,15 +300,24 @@ def load_diagnostic_adapters(
     taken: Sequence[str],
     vault_config: AdapterVaultConfig | None = None,
 ) -> tuple[LoadedAdapter, ...]:
-    """Isolate unavailable entries and avoid importing factories with write paths."""
+    """Load entries as ``two_stage`` does, holding back factories with write paths.
+
+    Each entry goes through :func:`load_adapters`, the loader ``two_stage``
+    uses, so an operator ``module:factory`` is imported and built the same way
+    and a load-time failure (``not_importable``, ``factory_error`` and the
+    rest of :data:`PUBLIC_LOAD_CODES`) raises instead of being disguised as an
+    unavailable source. Only a verified bundled adapter whose factory or
+    lookup can write (BM25S builds a projection; catalog-enabled QMD and
+    Qdrant can open a SQLite database without the diagnostic WAL guard;
+    PageIndex outside ``mode: titles``) is replaced, unimported, by an
+    unavailable placeholder under its category name.
+    """
 
     if not entries:
         return ()
     names = set(taken)
     result: list[LoadedAdapter] = []
     factories = _registered_probe_factories()
-    # BM25 can build a projection; these catalog-enabled providers can open a
-    # SQLite database without the diagnostic WAL guard.
     blocked = {"bm25s"}
     if os.environ.get("MEMFW_CATALOG_DB"):
         if os.environ.get("MEMFW_CATALOG_ADMIT_QMD") == "1":
@@ -319,23 +328,21 @@ def load_diagnostic_adapters(
             blocked.add("qdrant")
     for number, entry in enumerate(entries, start=1):
         category = factories.get(entry.factory)
-        lexical_pageindex = category != "pageindex" or entry.options.get("mode") == "titles"
-        loaded = None
-        if category is not None and category not in blocked and lexical_pageindex:
-            try:
-                (loaded,) = load_adapters(
-                    [entry],
-                    root=root,
-                    embedder=embedder,
-                    taken=tuple(names),
-                    vault_config=vault_config,
-                    diagnostic=True,
-                )
-            except RecallAdapterError:
-                pass
-        if loaded is None:
-            base = category or "other"
-            name = base if base not in names else f"{base}-status-{number}"
+        held = category is not None and (
+            category in blocked
+            or (category == "pageindex" and entry.options.get("mode") != "titles")
+        )
+        if category is None or not held:
+            (loaded,) = load_adapters(
+                [entry],
+                root=root,
+                embedder=embedder,
+                taken=tuple(names),
+                vault_config=vault_config,
+                diagnostic=True,
+            )
+        else:
+            name = category if category not in names else f"{category}-status-{number}"
             if name in names:
                 name = next(
                     f"status-adapter-{n}" for n in range(100) if f"status-adapter-{n}" not in names

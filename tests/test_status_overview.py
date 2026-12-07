@@ -297,3 +297,75 @@ def test_status_full_canary_and_vault_snapshot(
     retrieval = json.loads(probed.stdout)["segments"]["retrieval"]
     assert retrieval["state"] == "degraded"
     assert retrieval["reasons"] == ["source_degraded:<host>"]
+
+
+def test_status_full_probe_on_empty_vault_without_fts_index_exits_one(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Spec: 空库探针的退出码 — retrieval ``degraded``, exit code exactly 1."""
+
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    for key in ("MEMFW_CATALOG_DB", "MEMFW_EMBEDDING_URL", "MEMFW_ALLOWED_SOURCES"):
+        monkeypatch.delenv(key, raising=False)
+    root = tmp_path / "vault"
+    repository = Repository(root)
+    repository.init()
+    assert not repository.index_path.exists()
+
+    result = CliRunner().invoke(
+        app, ["status", "--full", "--probe", "--json", "--root", str(root)],
+    )
+    assert result.exit_code == 1, result.output
+    payload = json.loads(result.stdout)
+    assert payload["segments"]["retrieval"]["state"] == "degraded"
+    assert payload["overall"]["state"] == "degraded"
+    assert not repository.index_path.exists()
+
+
+def test_status_full_probe_imports_a_local_module_factory_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Ruling Q-probe-adapter (a), end to end through the CLI with no stubs."""
+
+    import sys
+
+    import yaml
+
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    module = "status_cli_local_adapter_r4"
+    adapters = tmp_path / "adapters"
+    adapters.mkdir()
+    (adapters / f"{module}.py").write_text(
+        "from memfw.ports import Availability\n"
+        "class _P:\n"
+        "    name = 'cli-counting'\n"
+        "    def __init__(self, counter): self._counter = counter\n"
+        "    def available(self): return Availability.ok()\n"
+        "    def search(self, query, *, limit, budget, tenant, as_of):\n"
+        "        with open(self._counter, 'a', encoding='utf-8') as out:\n"
+        "            out.write(query + '\\n')\n"
+        "        return []\n"
+        "def factory(options): return _P(options['counter'])\n",
+        encoding="utf-8",
+    )
+    monkeypatch.syspath_prepend(str(adapters))
+    monkeypatch.delitem(sys.modules, module, raising=False)
+    root = tmp_path / "vault"
+    repository = Repository(root)
+    repository.init()
+    counter = tmp_path / "counter.txt"
+    config = repository.read_config()
+    config["runtime"] = {"recall": {"adapter_mode": "on", "adapters": [
+        {"factory": f"{module}:factory", "options": {"counter": str(counter)}},
+    ]}}
+    repository.config_path.write_text(yaml.safe_dump(config), encoding="utf-8")
+
+    args = ["status", "--full", "--json", "--root", str(root)]
+    offline = CliRunner().invoke(app, args)
+    assert offline.exit_code == 0, offline.output
+    assert not counter.exists()
+    probed = CliRunner().invoke(app, [*args, "--probe"])
+    retrieval = json.loads(probed.stdout)["segments"]["retrieval"]
+    assert counter.read_text(encoding="utf-8").splitlines() == ["memfw-status-probe-synthetic"]
+    assert retrieval["data"]["by_provider"]["cli-counting"]["reasons"] == ["no_match"]
+    assert "retrieval:source_degraded:other" not in probed.stdout

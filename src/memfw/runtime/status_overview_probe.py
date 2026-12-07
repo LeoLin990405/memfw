@@ -15,6 +15,7 @@ from ..history.redact import has_secret
 from ..ports.types import check_name
 from ..retrieval.health import HEALTH_KEY, MODES, REASON_CODES, source_category
 from . import build_runtime, resolve_settings
+from .recall_adapters import RecallAdapterError, public_config_token
 
 PROBE_QUERY = "memfw-status-probe-synthetic"
 
@@ -134,6 +135,7 @@ def collect_retrieval(root: Path) -> dict[str, Any]:
     """Run one opt-in diagnostic recall and discard its hits and identifying details."""
 
     started = time.monotonic()
+    config_error: str | None = None
     try:
         settings = resolve_settings(usage_signal=False, record_access=False)
         runtime = build_runtime(
@@ -170,6 +172,13 @@ def collect_retrieval(root: Path) -> dict[str, Any]:
             reason in _UNHEALTHY_EMPTY or _REASON_CLASSES[reason] in ("yes", "fallback")
             for reason in reasons
         )
+    except RecallAdapterError as exc:
+        # The same load-time codes that make ``two_stage`` fail closed with
+        # ``config_error``; a configuration fault is never a source label.
+        config_error = public_config_token(exc)
+        mode, reasons, by_source, unhealthy = "empty", ["probe_failed"], {}, True
+        by_provider = {}
+        source_reasons = []
     except (StatusDatabaseUnavailable, OSError, sqlite3.Error):
         mode, reasons, by_source, unhealthy = "empty", ["source_unavailable"], {}, True
         by_provider = {}
@@ -178,7 +187,7 @@ def collect_retrieval(root: Path) -> dict[str, Any]:
         mode, reasons, by_source, unhealthy = "empty", ["probe_failed"], {}, True
         by_provider = {}
         source_reasons = []
-    return {
+    report: dict[str, Any] = {
         "state": "degraded" if unhealthy else "ok",
         "mode": mode,
         "reasons": source_reasons or (["probe_failed"] if unhealthy else []),
@@ -187,3 +196,6 @@ def collect_retrieval(root: Path) -> dict[str, Any]:
         "by_source": by_source,
         "by_provider": by_provider,
     }
+    if config_error is not None:
+        report["error"] = config_error
+    return report

@@ -9,6 +9,19 @@ This submits one fixed synthetic query through the public recall implementation.
 It can contact configured retrieval services that support the read-only probe.
 The output contains retrieval mode, reason codes and elapsed milliseconds.
 
+The probe loads `vault.yaml` `runtime.recall.adapters` with the loader that
+`two_stage` uses: each `module:factory` is imported and built as described in
+[ports and recall §4.1b](ports-and-recall.md#41b-operator-configured-recall-adapters).
+A configured adapter therefore receives the synthetic query once, so its
+factory and lookup must not write to the vault. Bundled adapters whose lookup
+can write are not imported. These are BM25S, PageIndex outside `mode: titles`,
+and QMD or Qdrant when catalog admission is enabled. They are reported as
+`source_degraded:<category>`. An entry that cannot be loaded, such as a
+module that cannot be imported or a missing factory, stops the probe as
+`two_stage` does. The retrieval segment is then `degraded` with
+`probe_failed`, and `data.error` is `config_error`. An empty vault without an
+FTS index reports retrieval `degraded` and exits with code 1.
+
 `--deadline-ms` accepts integers from 1 through 60000 and defaults to 5000.
 The clock starts with section collection, after CLI startup. Each section
 gets the remaining time divided by the number of remaining sections. The
@@ -127,7 +140,7 @@ The top-level `overall.state` is the worst section state, treating `absent`,
 | `corrupt` | The source could not be parsed or validated, or the notes index could not be opened. |
 | `unreadable` | The source or its read-only reader is unavailable. |
 | `backend_not_in_use` | The expected conversation backend lacks evidence of recent use. |
-| `probe_failed` | The recall probe failed or reported degraded health without an identifiable source. |
+| `probe_failed` | The recall probe failed or reported degraded health without an identifiable source. `data.error` is `config_error` when an adapter entry could not be loaded. |
 | `source_degraded:<source>` | The recall probe identified a degraded source. |
 | `no_runs` | The conversation state database exists and has no worker runs. This is informational. |
 
