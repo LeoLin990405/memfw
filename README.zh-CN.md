@@ -19,7 +19,7 @@ Markdown 即真相 · 哈希链 JSONL 事件 · 可重建 FTS5 索引 · 先核�
 <a href="#-可选适配器"><img src="https://img.shields.io/badge/adapters-12_(off_by_default)-64748B?style=flat-square" alt="12 adapters (off by default)"></a>
 <a href="#评估"><img src="https://img.shields.io/badge/evaluation-bounded-D97706?style=flat-square" alt="Bounded evaluation"></a>
 
-<sub>本分支是 0.8.1 候选。本地已有标签包括 v0.8.0 和 v0.5.0。是否发布由发布时决定，不由本文件写死。本地验证记录见<a href="docs/testing/0.8.0.md">0.8.0 测试记录</a>。</sub>
+<sub>本分支是 0.8.1 候选。本地已有标签包括 v0.8.0 和 v0.5.0。是否发布由发布时决定，不由本文件写死。0.8.0 的历史验证记录见<a href="docs/testing/0.8.0.md">0.8.0 测试记录</a>。</sub>
 
 </div>
 
@@ -62,7 +62,7 @@ agent CLI / 应用 ──reader──► 会话库（本地、已脱敏）
                                 只读，不写 vault
 ```
 
-**这支上的 0.6.0 候选，每条一句：**
+**这支上的 0.8.1 候选，每条一句：**
 
 - 有界召回内核只叫边界点名的 provider。`Runtime.build_recall_kernel()` 组装它。默认搜索仍是 `hybrid`。
 - `RecallProvider` 适配器接在这个内核上。FTS 和会话库是内置的；QMD、bm25s、Qdrant、remote 只有配置了才跑。
