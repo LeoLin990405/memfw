@@ -195,8 +195,19 @@ def append_recall_shadow(
     if may_append is not None and not may_append():
         raise RecallAdapterError("shadow_log_failed")
     # The same lock covers the size read, the append, and any rollback. Another
-    # writer of this file cannot land a complete line in that window.
-    with _writer_lock(target):
+    # writer of this file cannot land a complete line in that window. A budgeted
+    # caller rechecks may_append between short acquires and does not hold the
+    # lock once that budget is gone.
+    lock = _writer_lock(target)
+    acquired = False
+    try:
+        if may_append is None:
+            acquired = lock.acquire()
+        else:
+            while not acquired:
+                if not may_append():
+                    raise RecallAdapterError("shadow_log_failed")
+                acquired = lock.acquire(timeout=0.05)
         try:
             with open_directory_outside_vault(
                 target.parent, vault_identity, create_missing=True,
@@ -220,6 +231,9 @@ def append_recall_shadow(
                     os.close(descriptor)
         except (OSError, PathInsideVaultError) as exc:
             raise RecallAdapterError("bad_shadow_log") from exc
+    finally:
+        if acquired:
+            lock.release()
 
 
 def run_bounded_fanout(

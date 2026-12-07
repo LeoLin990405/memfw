@@ -97,8 +97,8 @@ _TITLE_MAX = 200
 _LEGACY_EMPTY_PROVENANCE = frozenset({
     "description", "resource", "status", "sources", "generated",
 })
-#: v0.8.0 stored verified and superseded_by as unknown bytes on a versionless bundle.
-_LEGACY_UNKNOWN_STANDARD = frozenset({"superseded_by", "verified"})
+#: v0.8.0 stored these as unknown bytes on a versionless bundle.
+_LEGACY_UNKNOWN_STANDARD = frozenset({"superseded_by", "verified", "stale_after"})
 _DIR_FLAGS = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
 _FILE_FLAGS = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
 

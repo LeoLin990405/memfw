@@ -274,7 +274,7 @@ class PendingGatewayCall(Generic[T]):
             for fn in callbacks:
                 try:
                     fn()
-                except Exception:  # noqa: BLE001 - a handle callback cannot block completion
+                except BaseException:  # noqa: BLE001 - a callback BaseException cannot block completion
                     continue
 
     def _finish_ok(self, value: T) -> None:

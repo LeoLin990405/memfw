@@ -148,6 +148,26 @@ def _http_detail_path(path: Any, collection: str) -> str | None:
     return _safe_relative_path(path, collection=collection)
 
 
+def _empty_collection_file(file_value: Any) -> str | None:
+    """Normalize a detail ``file`` when the SSH collection name is empty.
+
+    ``qmd://<name>/<relative>`` keeps the relative path, then the same
+    relative-path rule used for ``path`` decides whether it is the requested
+    note. A value that does not yield that relative path fails closed.
+    """
+
+    if not isinstance(file_value, str) or not file_value:
+        return None
+    text = file_value
+    if text.startswith("qmd://"):
+        rest = text[len("qmd://") :]
+        name, sep, relative = rest.partition("/")
+        if not sep or not name or not relative or is_forbidden_collection(name):
+            return None
+        text = relative
+    return _safe_relative_path(text, collection="")
+
+
 def _enforce_detail_identity(
     src: Mapping[str, Any],
     *,
@@ -157,17 +177,30 @@ def _enforce_detail_identity(
 ) -> None:
     """Reject a detail payload that is not the requested relative path.
 
-    A configured collection still has to strip cleanly. The relative-path
-    comparison also runs when the collection name is empty.
+    Every present ``path`` and ``file`` is normalized by its transport rule
+    and must equal the requested relative path. A detail with neither field
+    is rejected too. The MCP result that only wraps ``structuredContent`` is
+    not that detail. A configured collection still has to strip cleanly.
     """
 
-    if collection and "file" in src:
-        normalized = _strip_qmd_collection(src["file"], collection)
-        if normalized is None:
-            raise RuntimeError("notes_read_failed:collection_mismatch")
-        if normalized != rel_path:
+    has_file = "file" in src
+    has_path = "path" in src
+    if not has_file and not has_path:
+        if "structuredContent" in src:
+            return
+        raise RuntimeError("notes_read_failed:path_mismatch")
+    if has_file:
+        if collection:
+            normalized_file = _strip_qmd_collection(src["file"], collection)
+            if normalized_file is None:
+                raise RuntimeError("notes_read_failed:collection_mismatch")
+        else:
+            normalized_file = _empty_collection_file(src["file"])
+            if normalized_file is None:
+                raise RuntimeError("notes_read_failed:path_mismatch")
+        if normalized_file != rel_path:
             raise RuntimeError("notes_read_failed:path_mismatch")
-    if "path" in src:
+    if has_path:
         normalized = normalize_path(src["path"], collection)
         if normalized is None:
             if collection:
@@ -175,12 +208,6 @@ def _enforce_detail_identity(
             raise RuntimeError("notes_read_failed:path_mismatch")
         if normalized != rel_path:
             raise RuntimeError("notes_read_failed:path_mismatch")
-    elif not collection and "file" in src:
-        raw_file = src["file"]
-        if isinstance(raw_file, str) and not raw_file.startswith("qmd://"):
-            normalized = _safe_relative_path(raw_file, collection="")
-            if normalized is None or normalized != rel_path:
-                raise RuntimeError("notes_read_failed:path_mismatch")
 
 
 def _check_note_header_privacy(

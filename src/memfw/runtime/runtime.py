@@ -309,6 +309,8 @@ class Runtime:
         self._drain_recall_shadow: Callable[[], str | None] | None = None
         #: On-mode Fleet log jobs still running. A finished call drops its handle.
         self._on_mode_logs: list[tuple[Any, float]] = []
+        #: Status tokens for handles dropped before EOF after a finished error.
+        self._on_mode_log_failures: list[str] = []
         self._on_mode_logs_lock = threading.Lock()
         #: Slot builds still running after their deadline, per slot name (C2).
         self.context_inflight = SlotInflight()
@@ -1662,14 +1664,30 @@ class Runtime:
         """Keep one in-flight on-mode log until that call finishes.
 
         Exit still drains whatever is left, inside the deadline already stored
-        on the handle. A completed call is not retained until EOF.
+        on the handle. A completed call is not retained until EOF. The done
+        callback runs before ``_done`` is set, so it must not ``wait``. A
+        finished error is recorded for the EOF warning after the handle drops.
         """
 
         def release() -> None:
+            # ``_finish_error`` has already stored these. ``wait`` would deadlock:
+            # ``_done`` is set only after this callback returns.
+            failed = (
+                getattr(pending, "_finished_monotonic", 0) > 0
+                and getattr(pending, "_ok", True) is False
+                and not getattr(pending, "_busy", False)
+            )
             with self._on_mode_logs_lock:
-                self._on_mode_logs = [
-                    item for item in self._on_mode_logs if item[0] is not pending
-                ]
+                kept = [item for item in self._on_mode_logs if item[0] is not pending]
+                removed = len(kept) != len(self._on_mode_logs)
+                self._on_mode_logs = kept
+                if not failed or not removed:
+                    return
+                failures = getattr(self, "_on_mode_log_failures", None)
+                if not isinstance(failures, list):
+                    failures = []
+                    self._on_mode_log_failures = failures
+                failures.append("error")
 
         with self._on_mode_logs_lock:
             self._on_mode_logs.append((pending, deadline))
@@ -1685,6 +1703,10 @@ class Runtime:
         with self._on_mode_logs_lock:
             pending_logs = self._on_mode_logs
             self._on_mode_logs = []
+            failures = list(getattr(self, "_on_mode_log_failures", ()))
+            recorded = getattr(self, "_on_mode_log_failures", None)
+            if isinstance(recorded, list):
+                recorded.clear()
         ok = True
         for pending, deadline in pending_logs:
             status, written = pending.wait(deadline)
@@ -1694,6 +1716,9 @@ class Runtime:
             if status != "ok":
                 # The worker warns too once it leaves the append. One reason, once.
                 warn_recall_shadow_failure(status, emit=warn)
+        for status in failures:
+            ok = False
+            warn_recall_shadow_failure(status, emit=warn)
         return ok
 
     def record_recall_shadow(

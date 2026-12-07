@@ -1677,6 +1677,52 @@ def _recall_document_timestamp(fm: Mapping[str, Any]) -> datetime | None:
     )
 
 
+def _progress_event_visible(
+    live: _LiveMemory,
+    *,
+    tenant: str,
+    allowed_sources: Iterable[str],
+    clearance: frozenset[str],
+    legacy_privacy: str,
+    lifecycle: Any,
+    now: datetime,
+) -> bool:
+    """Return whether one progress event survives the caller's projection.
+
+    The since prefilter and the final projection both use this predicate, so
+    an event the caller cannot see does not occupy a page slot and is checked
+    again before it is returned.
+    """
+
+    fm = live.frontmatter
+    if str(fm.get("tenant") or "") != tenant:
+        return False
+    event_source = str(fm.get("source") or "") if "source" in fm else "manual"
+    if allowed_sources and event_source not in allowed_sources:
+        return False
+    if not admits(clearance, live.privacy_level):
+        return False
+    raw_tags = fm.get("tags") or []
+    tags = [str(tag) for tag in raw_tags] if isinstance(raw_tags, list) else []
+    meta_item, join_failed = _meta_item_for(live.memory_id, tags, lifecycle)
+    if join_failed:
+        return False
+    admitted, _privacy = _meta_privacy_admitted(
+        live.privacy_level, meta_item, clearance, legacy_privacy,
+    )
+    if not admitted:
+        return False
+    _lifecycle, _superseded_by, retired = _evaluate_doc_lifecycle(
+        fm,
+        meta_item,
+        now=now,
+        as_of=None,
+        include_history=False,
+        raw_valid_until=live.raw_valid_until,
+    )
+    return not retired
+
+
 def _events_since_before_page(
     hits: Sequence[Any],
     *,
@@ -1684,18 +1730,25 @@ def _events_since_before_page(
     since: datetime,
     legacy_privacy: str,
     page: int,
-) -> list[Any]:
-    """Admit events at or after ``since`` before they fill the middle page.
+    deadline: float,
+    visible: Callable[[_LiveMemory], bool],
+) -> tuple[list[Any], dict[str, _LiveMemory]]:
+    """Admit visible events at or after ``since`` before they fill the page.
 
-    ``hits`` is the candidate budget, ranked strongest first. An older event
-    does not take a slot. A missing file is skipped. A document with no
-    timestamp is kept, and the live projection checks the timestamp again.
+    ``hits`` is the candidate budget, ranked strongest first. An older event,
+    or one the caller cannot see, does not take a slot. A missing file is
+    skipped. A document with no timestamp is kept. The returned parse is what
+    the live projection checks again, so this loop does not read the file twice.
+    Each read observes ``deadline``. Once the page is full, the loop stops.
     """
 
     kept: list[Any] = []
+    parsed: dict[str, _LiveMemory] = {}
     for hit in hits:
         if len(kept) >= page:
             break
+        if time.monotonic() >= deadline:
+            raise TimeoutError
         memory_id = getattr(hit, "memory_id", None)
         if not isinstance(memory_id, str) or not memory_id:
             continue
@@ -1711,8 +1764,11 @@ def _events_since_before_page(
         event_ts = _recall_document_timestamp(live.frontmatter)
         if event_ts is not None and event_ts < since:
             continue
+        if not visible(live):
+            continue
         kept.append(hit)
-    return kept
+        parsed[memory_id] = live
+    return kept, parsed
 
 
 def _probe_row_to_search_row(
@@ -4974,21 +5030,37 @@ class FleetCompatEngine:
                 ))
             outcome = kernel.search(query, boundary)
             # The progress kernel keeps five events. A since bound fetches the
-            # 50-candidate budget first. Older events are dropped before the
-            # middle page (``boundary.limit``) so they cannot fill it. The live
-            # projection below checks the timestamp again.
+            # 50-candidate budget first. Older events, and events this caller
+            # cannot see, are dropped before the middle page (``boundary.limit``)
+            # so they cannot fill it. The live projection checks the same
+            # predicate and the timestamp again on the parse this loop returns.
             progress_events_source: Sequence[Any] = outcome.events
+            progress_event_lives: dict[str, _LiveMemory] = {}
             if intent == PROGRESS_INTENT and since_dt is not None:
                 wide_events = kernel.search(
                     query,
                     replace(boundary, scope="events", intent=None, limit=50),
                 )
-                progress_events_source = _events_since_before_page(
+
+                def _visible_progress_event(live: _LiveMemory) -> bool:
+                    return _progress_event_visible(
+                        live,
+                        tenant=self._tenant,
+                        allowed_sources=self._allowed_sources,
+                        clearance=clearance,
+                        legacy_privacy=legacy_privacy,
+                        lifecycle=lifecycle,
+                        now=now,
+                    )
+
+                progress_events_source, progress_event_lives = _events_since_before_page(
                     wide_events.hits,
                     root=resolved_root,
                     since=since_dt,
                     legacy_privacy=legacy_privacy,
                     page=boundary.limit,
+                    deadline=memory_deadline,
+                    visible=_visible_progress_event,
                 )
             shadow_boundary = boundary
             scope_rows.extend(row for row in outcome.scope if row.source != "events")
@@ -5077,57 +5149,29 @@ class FleetCompatEngine:
                         if not ev.memory_id or ev.memory_id in seen_prog_ev:
                             continue
                         seen_prog_ev.add(ev.memory_id)
-                        try:
-                            live_ev = _inspect_live_memory_file(
-                                resolved_root / "memories" / f"{ev.memory_id}.md",
-                                resolved_root,
-                                legacy_privacy=legacy_privacy,
-                                expected_id=ev.memory_id,
-                            )
-                        except FileNotFoundError:
-                            continue
+                        live_ev = progress_event_lives.get(ev.memory_id)
+                        if live_ev is None:
+                            try:
+                                live_ev = _inspect_live_memory_file(
+                                    resolved_root / "memories" / f"{ev.memory_id}.md",
+                                    resolved_root,
+                                    legacy_privacy=legacy_privacy,
+                                    expected_id=ev.memory_id,
+                                )
+                            except FileNotFoundError:
+                                continue
                         if time.monotonic() >= memory_deadline:
                             raise TimeoutError
                         ev_fm = live_ev.frontmatter
-                        if str(ev_fm.get("tenant") or "") != self._tenant:
-                            continue
-                        ev_source = (
-                            str(ev_fm.get("source") or "") if "source" in ev_fm else "manual"
-                        )
-                        if self._allowed_sources and ev_source not in self._allowed_sources:
-                            continue
-                        if not admits(clearance, live_ev.privacy_level):
-                            continue
-                        ev_tags_raw = ev_fm.get("tags") or []
-                        ev_tags = (
-                            [str(t) for t in ev_tags_raw] if isinstance(ev_tags_raw, list) else []
-                        )
-                        ev_meta_item, ev_join_failed = _meta_item_for(
-                            live_ev.memory_id, ev_tags, lifecycle
-                        )
-                        if ev_join_failed:
-                            continue
-                        ev_privacy = live_ev.privacy_level
-                        if (
-                            ev_meta_item is not None
-                            and "privacy" in ev_meta_item
-                            and ev_meta_item.get("privacy") is not None
-                        ):
-                            ev_meta_priv = _compat_privacy_level(
-                                ev_meta_item.get("privacy"), (), present=True, legacy=legacy_privacy
-                            )
-                            ev_privacy = str(strictest([ev_privacy, ev_meta_priv]))
-                        if not admits(clearance, ev_privacy):
-                            continue
-                        _ev_lc, _ev_sup, ev_retired = _evaluate_doc_lifecycle(
-                            ev_fm,
-                            ev_meta_item,
+                        if not _progress_event_visible(
+                            live_ev,
+                            tenant=self._tenant,
+                            allowed_sources=self._allowed_sources,
+                            clearance=clearance,
+                            legacy_privacy=legacy_privacy,
+                            lifecycle=lifecycle,
                             now=now,
-                            as_of=None,
-                            include_history=False,
-                            raw_valid_until=live_ev.raw_valid_until,
-                        )
-                        if ev_retired:
+                        ):
                             continue
                         if since_dt is not None:
                             event_ts = _recall_document_timestamp(ev_fm)

@@ -159,6 +159,22 @@ projections out of the vault; see the 0.4.0
 - While an attachment index is moving to a private path, a reader that already
   chose the shared path can see one empty page. A later retry sees the new
   generation. This remains a known limitation of the retract window.
+- A shadow-log lock works inside one process, and the key is the path text.
+  Another process can still roll back a short write onto a line it does not
+  own. The same file reached by a different symlink spelling is a different
+  lock.
+- Fleet recall applies `since` to local progress events only inside the
+  50-candidate budget. An event ranked after those 50 is omitted for both a
+  small page and a 25-result page.
+- A vault.yaml reader can still accept a mixed generation when one writer
+  replaces the path and a second writer, which already holds the old inode,
+  writes through that old descriptor and restores mtime. That takes two
+  writers acting together.
+- The shadow-timeout regression bounds one subprocess with `elapsed < 8`.
+  Under a heavy load that timer can fail without a product fault.
+- `x-memfw-*` concept extension fields are stored on `okf_import.x_memfw` on
+  purpose. They stay with the candidate. They are not unknown fields, and
+  they are not dropped.
 
 ## [0.8.0] — 2026-12-01
 
