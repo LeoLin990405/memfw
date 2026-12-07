@@ -94,15 +94,36 @@ def vault_yaml_generation(info: os.stat_result) -> VaultYamlGeneration:
     return info.st_dev, info.st_ino, info.st_mtime_ns, info.st_size, info.st_ctime_ns
 
 
-def _snapshot_held(generation: VaultYamlGeneration, after: os.stat_result, nbytes: int) -> bool:
-    """The bytes are the whole document that was opened.
+def _replaced_away(after: os.stat_result, path: Path, generation: VaultYamlGeneration) -> bool:
+    """The opened fd was unlinked because the path now names another inode.
 
-    ``os.replace`` unlinks that inode and updates ``st_ctime_ns`` only, so a
-    ctime change is still this snapshot. A same-inode rewrite changes size or
-    mtime and must not be accepted.
+    ``nlink == 0`` by itself is not that proof. A missing path, a stat error,
+    or a path that still names this inode is unclear and must not pass.
     """
 
-    return (
+    if after.st_nlink != 0:
+        return False
+    try:
+        current = os.lstat(path)
+    except OSError:
+        return False
+    return (current.st_dev, current.st_ino) != (generation[0], generation[1])
+
+
+def _snapshot_held(
+    generation: VaultYamlGeneration,
+    after: os.stat_result,
+    nbytes: int,
+    path: Path,
+) -> bool:
+    """The bytes are one complete generation of the file that was opened.
+
+    ``os.replace`` unlinks that inode and updates ``st_ctime_ns``. ctime may
+    differ only when :func:`_replaced_away` confirms the detach. A same-inode
+    rewrite is rejected even when it restores mtime.
+    """
+
+    same_generation = (
         stat.S_ISREG(after.st_mode)
         and nbytes == generation[3]
         and after.st_dev == generation[0]
@@ -110,6 +131,11 @@ def _snapshot_held(generation: VaultYamlGeneration, after: os.stat_result, nbyte
         and after.st_mtime_ns == generation[2]
         and after.st_size == generation[3]
     )
+    if not same_generation:
+        return False
+    if after.st_ctime_ns == generation[4]:
+        return True
+    return _replaced_away(after, path, generation)
 
 
 def _inspect(info: os.stat_result) -> tuple[VaultYamlGeneration, VaultYamlError]:
@@ -161,7 +187,7 @@ def read_config_bytes(
             if len(raw) > MAX_VAULT_YAML_BYTES:
                 return None, None, "config_too_large"
             after = os.fstat(fd)
-            if not _snapshot_held(generation, after, len(raw)):
+            if not _snapshot_held(generation, after, len(raw), path):
                 return None, None, "config_unreadable"
             accepted = (bytes(raw), vault_yaml_generation(after))
         finally:
