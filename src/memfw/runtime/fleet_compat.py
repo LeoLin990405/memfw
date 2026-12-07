@@ -907,17 +907,6 @@ _MEMORY_UNIFIED_TOOLS = frozenset(
 _NOTES_BASELINE_TOOLS = frozenset({"notes_search", "notes_explore"})
 
 
-def _bind_request_unified(method: Callable[..., Any]) -> Callable[..., Any]:
-    def wrapped(self: Any, *args: Any, **kwargs: Any) -> Any:
-        token = bind_unified(_request_unified(self))
-        try:
-            return method(self, *args, **kwargs)
-        finally:
-            reset_unified(token)
-
-    return wrapped
-
-
 def _bind_notes_baseline(method: Callable[..., Any]) -> Callable[..., Any]:
     def wrapped(self: Any, *args: Any, **kwargs: Any) -> Any:
         token = bind_unified(False)
@@ -2722,7 +2711,6 @@ class FleetCompatEngine:
             raise ValueError("vault root does not exist")
         return repository, vault_yaml
 
-    @_bind_request_unified
     def _compat_memory_search(
         self,
         args: dict[str, Any],
@@ -3207,7 +3195,6 @@ class FleetCompatEngine:
 
     # --- (2) memory_explore -------------------------------------------------
 
-    @_bind_request_unified
     def _compat_memory_explore(self, args: dict[str, Any]) -> dict[str, Any]:
         raw_query = args.get("query")
         if not isinstance(raw_query, str) or "\x00" in raw_query or not raw_query.strip():
@@ -3321,7 +3308,6 @@ class FleetCompatEngine:
 
     # --- (3) memory_get -----------------------------------------------------
 
-    @_bind_request_unified
     def _compat_memory_get(self, args: dict[str, Any]) -> dict[str, Any]:
         raw_id = args.get("memory_id")
         raw_path = args.get("path")
@@ -4926,7 +4912,6 @@ class FleetCompatEngine:
 
     # --- (9) recall ---------------------------------------------------------
 
-    @_bind_request_unified
     def _compat_recall(
         self,
         args: dict[str, Any],

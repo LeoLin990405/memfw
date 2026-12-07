@@ -425,8 +425,8 @@ def test_export_projection_default_qmd_on_skips_doc_privacy_and_sensitivity_and_
     exported_files = {
         path.stem for path in (Path(result["tree"]) / "files" / "memories").glob("*.md")
     }
-    assert exported_files == {"pub-normal", "pub-empty-sens", "pub-none-sens", "shared-sens"}
-    assert result["counts"]["skipped"]["privacy"] == 4
+    assert exported_files == {"pub-empty-sens", "pub-none-sens", "shared-sens"}
+    assert result["counts"]["skipped"]["privacy"] == 5
 
     # Local export (off_host=False) with skip_privacy=("unknown",) cannot be
     # reused via fast-path by an off_host=True export.

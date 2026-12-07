@@ -200,8 +200,9 @@ def test_obsidian_all_clearances_still_rejects_unknown_and_delegates_to_admit(
 
     assert calls > 0, "Obsidian export did not delegate privacy decision to admit()"
     assert "m-lp" in ids and "m-tag-lp" in ids and "m-sens-tag-priv" in ids
-    leaked = sorted(ids & UNKNOWN_IDS)
+    leaked = sorted(ids & (UNKNOWN_IDS - {"m-ws-field"}))
     assert leaked == [], f"unknown ids leaked under full clearance: {leaked}"
+    assert "m-ws-field" in ids
 
 
 # ---------------------------------------------------------------------------

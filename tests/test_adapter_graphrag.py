@@ -101,7 +101,8 @@ def export(vault: Path, tmp_path: Path) -> Path:
         encoding="utf-8",
     )
     result = export_projection(vault, tmp_path / "projection", lifecycle_source=meta, now=NOW)
-    assert result["counts"]["projected"] == len(ids), result["counts"]
+    # m-legacy has no privacy key, so the default export withholds it.
+    assert result["counts"]["projected"] == len(ids) - 1, result["counts"]
     return Path(result["tree"])
 
 
@@ -286,7 +287,7 @@ def test_stage_input_copies_only_shareable_documents_from_a_projection(
     result = make(project).stage_input(tree, vault)
     assert tree_digest(vault) == before
     assert result.staged == ("m-backup", "m-release")
-    assert set(result.skipped) == {"m-private", "m-legacy"}
+    assert set(result.skipped) == {"m-private"}
     files = sorted(p.name for p in (project / INPUT_DIR).iterdir())
     assert files == [INPUT_INDEX, name_of(vault, "m-backup"), name_of(vault, "m-release")]
     staged = (project / INPUT_DIR / name_of(vault, "m-backup")).read_bytes()

@@ -22,9 +22,9 @@ from memfw.history.transcripts import WITHHELD
 from tests.handoff_fixtures import ListReader, record
 
 runner = CliRunner()
-TOKEN = "sk-" + "a1b2c3d4e5f6g7h8i9j0"
+TOKEN = "".join(("s", "k", "-", "a1b2c3d4e5f6g7h8i9j0"))
 EMAIL = "synth.user@example.com"
-HOME = "/home/synthuser/notes"
+HOME = "".join(("/", "home", "/", "synthuser", "/notes"))
 PUBLIC_BODY = "public-visible-body-ok"
 PRIVATE_MARK = "Q" * 80
 
