@@ -217,9 +217,14 @@ def test_snapshot_refuses_uncheckpointed_rollback_journal(tmp_path: Path) -> Non
         assert _fingerprint(tmp_path) == before
 
 
-def test_snapshot_retries_database_replaced_between_stat_and_open(
+def test_snapshot_retries_after_first_read_sees_old_inode(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """Retry only after the first open has observed the old inode.
+
+    Replacing the path before ``os.open`` still returns ``new`` when the inode
+    comparison is deleted, because the descriptor is already the new file.
+    """
     database = tmp_path / "projection.sqlite"
     replacement = tmp_path / "replacement.sqlite"
     for path, value in [(database, "old"), (replacement, "new")]:
@@ -227,14 +232,52 @@ def test_snapshot_retries_database_replaced_between_stat_and_open(
             writer.execute("CREATE TABLE row_values (value TEXT)")
             writer.execute("INSERT INTO row_values VALUES (?)", (value,))
     original_open = os.open
+    original_inode = database.stat().st_ino
+    seen: list[int] = []
 
-    def replace_before_open(path: str, flags: int, *args: int) -> int:
-        if Path(path) == database and replacement.exists():
-            replacement.replace(database)
-        return original_open(path, flags, *args)
+    def open_old_then_replace(path: str, flags: int, *args: int) -> int:
+        descriptor = original_open(path, flags, *args)
+        if Path(path) == database:
+            seen.append(os.fstat(descriptor).st_ino)
+            if len(seen) == 1:
+                replacement.replace(database)
+        return descriptor
 
-    monkeypatch.setattr(os, "open", replace_before_open)
+    monkeypatch.setattr(os, "open", open_old_then_replace)
     snapshot = open_projection_sqlite_readonly(database)
+    assert seen[0] == original_inode
+    assert len(seen) >= 2
+    assert seen[1] != original_inode
     assert snapshot is not None
     with closing(snapshot):
         assert snapshot.execute("SELECT value FROM row_values").fetchone()[0] == "new"
+
+
+def test_snapshot_unavailable_after_more_than_five_replacements(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """More than five inode changes while reading makes the snapshot unavailable."""
+    sources = []
+    for index in range(6):
+        path = tmp_path / f"generation-{index}.sqlite"
+        with closing(sqlite3.connect(path)) as writer, writer:
+            writer.execute("CREATE TABLE row_values (value TEXT)")
+            writer.execute("INSERT INTO row_values VALUES (?)", (str(index),))
+        sources.append(path)
+    database = tmp_path / "projection.sqlite"
+    database.write_bytes(sources[0].read_bytes())
+    original_open = os.open
+    opened = {"count": 0}
+
+    def replace_after_each_open(path: str, flags: int, *args: int) -> int:
+        descriptor = original_open(path, flags, *args)
+        if Path(path) == database:
+            opened["count"] += 1
+            swap = tmp_path / f"swap-{opened['count']}.sqlite"
+            swap.write_bytes(sources[opened["count"]].read_bytes())
+            swap.replace(database)
+        return descriptor
+
+    monkeypatch.setattr(os, "open", replace_after_each_open)
+    assert open_projection_sqlite_readonly(database) is None
+    assert opened["count"] == 5

@@ -109,3 +109,6 @@
    - **保守做法**：`typed` 投影的 `stale` 条件取 `version_changed OR latest_memories_mtime_ns > typed_mtime_ns`（仅检查 `memories/` 目录及 `memories/*.md` 的 `st_mtime_ns`，不检查 `events.jsonl` 以免 `memfw search` 等操作误报）。已知边界：(a) 在粗粒度文件系统时钟同一 tick 内追加零边孤立记忆可能无法通过 mtime 区分；(b) 空库（0 事件且无 `vault_id`）建 `typed` 后再写首条记忆会按既有 `VaultIdentity.mismatch` 契约判 `typed_projection_unreadable`；(c) `related` 投影按 `related_items.hash = str(doc.updated_at)` 比对，手工改文件正文但未改 `updated_at` 时不会触发 `stale`。
 3. **两份投影均不可用时的 JSON 键集**：
    - spec 第 77、88 行明确要求两份投影均不可用时 stdout **正好**为 `{"status": "unavailable", "reason": "graph_projections_missing"}`（或 `graph_projections_unreadable`），不含 `schema` 键（不同于 `handoff --format json` 额外带 `schema`）。实现严格遵守 spec 精确双键格式。
+4. **mtime 近似，以及 related 投影没有 vault 身份（R3，不改行为）**：
+   - typed 投影的 mtime 检查是近似。孤立记忆发生了变化，但 `memories/` 目录和 `memories/*.md` 的时间戳没有超过投影文件的时间戳，并且边版本与 vault 身份都不变时，typed 状态仍可能是 `ok`。报告仍然按当前可见节点计数。粗粒度文件系统在同一时刻追加一条零边孤立记忆，就落在这个局限里。
+   - related 投影只保存记忆 id 和修订哈希，没有 vault 身份。同一路径换成另一个库，而相关记忆的 `updated_at` 又相同的时候，related 可以报 `ok`，并把旧边里仍然存在的 id 算进去。typed 在身份不符时报告 `stale` 并丢掉旧边。维持现状：换库时不要沿用旧的 related 文件。要不要以后给 related 加身份，另立一项。

@@ -431,7 +431,7 @@ observed. When `N == 0`, both metrics are `null`; when `K <= 1`, both are
     both files are absent) or
     `{"status": "unavailable", "reason": "graph_projections_unreadable"}`
     (otherwise), with no paths or SQLite details on stderr.
-  - `2`: invalid CLI arguments (for example `--top` outside `1`–`100`).
+  - `2`: invalid CLI arguments (for example `--top` outside `1`–`100`) or a path resolution failure.
 
 ## Compatibility
 
