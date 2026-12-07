@@ -212,8 +212,9 @@ def validate_context_call(
                 raise ValueError("invalid_argument:slots:phase_mismatch")
             known_set = set(known_slots)
             for item in slots:
-                if item in optional_slot_specs and item not in known_slots:
-                    continue
+                # L3 r6: a query slot outside the allowed set, including a
+                # disabled optional slot, is phase_mismatch. Do not skip it
+                # into the older "unknown slot" text.
                 allowed = _slot_allowed_in_phase(item, "query", optional_slot_specs)
                 if allowed is not True or item not in known_set:
                     raise ValueError("invalid_argument:slots:phase_mismatch")

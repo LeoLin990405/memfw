@@ -161,9 +161,15 @@ def test_closed_state_rejects_working_slot_identically_to_unknown_slot(tmp_path:
             )
         w_msg = str(working_exc.value)
         n_msg = str(nope_exc.value)
-        assert "unknown slot" in w_msg
-        assert "working" not in w_msg.split("known:", 1)[-1]
-        assert w_msg.replace("working", "nope", 1) == n_msg
+        if phase == "query":
+            # L3 r6: query rejects every slot outside {recall} with one code,
+            # whether the name is a disabled working slot or unknown.
+            assert w_msg == "invalid_argument:slots:phase_mismatch"
+            assert n_msg == w_msg
+        else:
+            assert "unknown slot" in w_msg
+            assert "working" not in w_msg.split("known:", 1)[-1]
+            assert w_msg.replace("working", "nope", 1) == n_msg
 
     # slot_budgets={"working": 300} is also rejected when working is off.
     with pytest.raises(ValueError, match="unknown"):
@@ -584,6 +590,14 @@ def test_writeback_generators_registers_working_before_free() -> None:
 def test_closing_writeback_from_working_graph_and_vault_immutability(tmp_path: Path) -> None:
     vault, working_db = _write_vault(tmp_path, extended=True, working=True)
     rt = _make_runtime(vault)
+    # Unset clearance is remote (L3 r6). The vault default is local-private, so
+    # mark this memory public or closing will drop its mem: evidence.
+    memory_path = next((vault / "memories").glob("*.md"))
+    memory_id = memory_path.stem
+    memory_path.write_text(
+        memory_path.read_text(encoding="utf-8").replace("\nlayer:", "\nprivacy: public\nlayer:", 1),
+        encoding="utf-8",
+    )
 
     base = datetime(2026, 12, 2, 11, 0, 0, tzinfo=UTC)
     ticks = iter(base + timedelta(seconds=i * 10) for i in range(50))
@@ -635,7 +649,7 @@ def test_closing_writeback_from_working_graph_and_vault_immutability(tmp_path: P
                 "id": "a1",
                 "type": "answer",
                 "text": "Use jittered exponential backoff",
-                "source": ["mem:mem-0001"],
+                "source": [f"mem:{memory_id}"],
             }
         ],
     )
@@ -680,7 +694,7 @@ def test_closing_writeback_from_working_graph_and_vault_immutability(tmp_path: P
         assert s["tool"] == "memory_remember"
 
     assert suggestions[0]["text"] == "Use jittered exponential backoff"
-    assert suggestions[0]["evidence"] == ["mem:mem-0001", "wg:wg-1/a1"]
+    assert suggestions[0]["evidence"] == [f"mem:{memory_id}", "wg:wg-1/a1"]
     assert suggestions[1]["evidence"] == ["wg:wg-1/d1"]
     assert suggestions[2]["evidence"] == ["wg:wg-1/f2"]
     assert suggestions[3]["evidence"] == ["kh:notes/example.md#L3", "wg:wg-1/f1"]
