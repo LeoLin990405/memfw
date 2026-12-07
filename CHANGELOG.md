@@ -65,17 +65,20 @@ projections out of the vault; see the 0.4.0
 
 ### Fixed
 
-- Notebook catalog r2 on 0.8.1 step 14 `fe5e8882`: catalog JSONL splits only on
+- Notebook catalog on 0.8.1 tip `c516318d`: catalog JSONL splits only on
   LF, and the new generation is re-read before `meta.json` is replaced.
   Notebook names must match `notebooks/<id>`. Reaching `--max-notebooks` sets
   `truncated: true` with no next page token. Fleet `recall` takes the identity
-  from `source: notebooks` (a self-reported package name is not that identity).
+  from the adapter's `SPEC.source_name` (`notebooks`). `source` may be omitted;
+  a value that does not match the declaration is that item's `config_error`
+  and does not rename the row. A missing module degrades only that item
+  (`adapter_<index>` when it has no declaration) and still returns memory rows.
   Public pointer `score` stays the provider value. A bad `weight` or
   `timeout_s` degrades only that item (`bad_weight` / `bad_timeout`). A
-  non-empty source allowlist without `notebooks` does not call the provider.
-  CLI `two_stage` and `fts` search do not emit notebooks rows. The package is
-  not a root workspace member; build it with
-  `uv build --wheel` from the package directory so `uv.lock` stays unchanged.
+  non-empty source allowlist that excludes the declared name does not load it
+  and does not report it. CLI `two_stage` and `fts` search do not emit
+  notebooks rows. The package is not a root workspace member; build it with
+  `uv build --wheel --out-dir <dir> packages/adapters/memfw-adapter-notebook-catalog`.
 
 ## [0.8.1] — 2026-12-03
 

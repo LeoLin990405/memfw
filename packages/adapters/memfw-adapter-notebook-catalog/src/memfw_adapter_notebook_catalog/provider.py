@@ -212,6 +212,7 @@ SPEC = AdapterSpec(
     version="0.1.0",
     source="memfw",
     license="Apache-2.0",
+    source_name=DEFAULT_NAME,
 )
 
 __all__ = ["NotebookCatalogProvider", "SPEC", "factory"]

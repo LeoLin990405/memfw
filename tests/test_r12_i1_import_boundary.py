@@ -137,7 +137,11 @@ def test_public_entries_hide_import_time_failures(
     is_error, text = _tool_text(fleet, "recall", {"query": "Calibration", "limit": 2})
     assert not is_error, text
     payload = json.loads(text)
-    assert payload.get("degraded", {}).get("memory") == "config_error"
+    # A missing module degrades only that item. Memory rows stay, and the
+    # module name / raw code stay off the envelope.
+    assert any(row.get("id") == "fixture" for row in payload["results"])
+    assert payload.get("degraded", {}).get("memory") != "config_error"
+    assert "adapter_0" in payload.get("degraded", {})
     assert not any(token in text for token in leaked)
     for command in (
         ["search", "Calibration", "--mode", "two_stage", "--json", "--root", str(repo.root)],

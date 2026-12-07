@@ -132,6 +132,7 @@ class LoadedAdapter:
     timeout_seconds: float | None
     index: int = 0
     source: str | None = None
+    declared_source: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -178,13 +179,29 @@ def _raw_failure_name(item: Any, idx: int) -> str:
     return f"adapter_{idx}"
 
 
+def _declared_source_name(module: Any) -> str | None:
+    """``SPEC.source_name`` is the adapter's public source id. Config cannot rename it."""
+
+    spec_obj = getattr(module, "SPEC", None)
+    raw = getattr(spec_obj, "source_name", None)
+    if not isinstance(raw, str):
+        return None
+    try:
+        checked = check_name(raw, what="source_name")
+    except ValueError:
+        return None
+    if checked in _RESERVED_FALLBACK_NAMES:
+        return None
+    return checked
+
+
 def _isolated_failure_name(
     entry: AdapterEntry,
     orig_idx: int,
     names: Collection[str],
     module: Any | None = None,
 ) -> str:
-    """Config ``source`` wins. A package that calls itself ``notebooks`` does not."""
+    """Config ``source`` when it is present, else the declared ``SPEC.source_name``."""
 
     configured = entry.source
     if (
@@ -195,6 +212,9 @@ def _isolated_failure_name(
     ):
         return configured
     if module is not None:
+        declared = _declared_source_name(module)
+        if declared and declared not in names:
+            return declared
         guessed = _spec_name_or_fallback(module, orig_idx, taken=names)
         if guessed != "notebooks":
             return guessed
@@ -401,6 +421,12 @@ def load_adapters_isolated(
         except Exception:  # noqa: BLE001 - isolate bad/missing external modules
             _record_failure(_isolated_failure_name(entry, orig_idx, names), "not_importable")
             continue
+        declared = _declared_source_name(module)
+        if entry.source and declared and entry.source != declared:
+            # A written source that disagrees with the declaration is an item
+            # config error. Do not publish rows under the configured name.
+            _record_failure(f"adapter_{orig_idx}", "config_error")
+            continue
         known_name = _isolated_failure_name(entry, orig_idx, names, module)
         try:
             factory = getattr(module, attribute)
@@ -449,6 +475,7 @@ def load_adapters_isolated(
                 entry.timeout_seconds,
                 index=orig_idx,
                 source=entry.source,
+                declared_source=declared,
             )
         )
     return tuple(loaded), tuple(failed)

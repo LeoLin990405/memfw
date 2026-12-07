@@ -2142,9 +2142,11 @@ def _safe_health_label(source_name: str, *, default: str = "unknown") -> str:
     return label if re.fullmatch(health.NAME_PATTERN, label) else default
 
 
-# Codes that fail-close a memory-only adapter list. factory_error and
-# duplicate_name stay per-item: a pointer provider is only recognizable after
-# import, and a list of those failures still has to return sibling memory rows.
+# Codes that fail-close a memory-only adapter list. A missing module
+# (``not_importable``) and a factory error stay per-item: memory rows still
+# return, and the public key is ``adapter_<index>`` when the module never
+# loaded. ``not_a_provider`` stays fail-closed so a hostile provider cannot
+# publish its text.
 _MEMORY_FAIL_CLOSED_CODES = frozenset(
     {
         "bad_config",
@@ -2154,7 +2156,6 @@ _MEMORY_FAIL_CLOSED_CODES = frozenset(
         "bad_weight",
         "bad_timeout",
         "reserved_option",
-        "not_importable",
         "not_a_provider",
     }
 )
@@ -4711,9 +4712,18 @@ class FleetCompatEngine:
 
     # --- (9) recall ---------------------------------------------------------
 
-    def _pointer_public_name(self, adapter: LoadedAdapter) -> str | None:
-        """Config ``source`` is the public name. A self-reported ``notebooks`` is not."""
+    def _source_excluded(self, name: str) -> bool:
+        """Non-empty caller allowlist that does not name ``name`` exactly."""
 
+        allowed = self._allowed_sources
+        return bool(allowed) and name not in allowed
+
+    def _pointer_public_name(self, adapter: LoadedAdapter) -> str | None:
+        """Declared ``SPEC.source_name`` is the public id. Config cannot rename it."""
+
+        declared = adapter.declared_source
+        if isinstance(declared, str) and declared and declared not in _POINTER_RESERVED_NAMES:
+            return declared
         configured = adapter.source
         if isinstance(configured, str) and configured and configured not in _POINTER_RESERVED_NAMES:
             return configured
@@ -4744,12 +4754,21 @@ class FleetCompatEngine:
 
         config = vault_yaml.config if isinstance(vault_yaml.config, Mapping) else {}
         indexed, parse_failed = parse_entries_isolated(config)
+        # An allowlisted-out source is not loaded and is not a fault.
+        visible = [
+            (idx, entry)
+            for idx, entry in indexed
+            if not (entry.source and self._source_excluded(entry.source))
+        ]
+        parse_failed = tuple(
+            item for item in parse_failed if not self._source_excluded(item.name)
+        )
         loaded, load_failed = load_adapters_isolated(
-            [entry for _, entry in indexed],
+            [entry for _, entry in visible],
             root=repository.root,
             embedder=self._embedder,
             taken=("fts", "hybrid") if self._embedder is not None else ("fts",),
-            indices=[idx for idx, _ in indexed],
+            indices=[idx for idx, _ in visible],
         )
         # No pointer in the list: this is the 0.8.1 memory-adapter contract.
         # One bad entry fail-closes the recall as config_error and does not
@@ -4769,7 +4788,6 @@ class FleetCompatEngine:
         jobs: list[tuple[str, LoadedAdapter, Any]] = []
         memory: list[LoadedAdapter] = []
         seen: set[str] = {item.name for item in failures}
-        allowed = self._allowed_sources
         for adapter in loaded:
             if not callable(getattr(adapter.provider, "search_pointers", None)):
                 memory.append(adapter)
@@ -4783,7 +4801,7 @@ class FleetCompatEngine:
                 seen.add(fail_name)
                 continue
             seen.add(public)
-            if public == "notebooks" and allowed and "notebooks" not in allowed:
+            if self._source_excluded(public):
                 continue
             fallback_timeout = (
                 adapter.timeout_seconds
@@ -4817,15 +4835,18 @@ class FleetCompatEngine:
         scopes: list[SourceScope] = []
         extras: list[str] = []
         channels: list[tuple[str, float, list[dict[str, Any]], bool]] = []
-        allowed = self._allowed_sources
 
         def _blocked(name: str) -> bool:
-            return name == "notebooks" and bool(allowed) and "notebooks" not in allowed
+            return self._source_excluded(name)
 
         for failed in failures:
+            if _blocked(failed.name):
+                continue
             label = _safe_health_label(failed.name)
-            if failed.code in {"bad_weight", "bad_timeout"}:
+            if failed.code in {"bad_weight", "bad_timeout", "config_error"}:
                 scopes.append(SourceScope(failed.name, "error", failed.code, 0, 0, 0))
+                if failed.code == "config_error":
+                    continue
             else:
                 scopes.append(
                     SourceScope(

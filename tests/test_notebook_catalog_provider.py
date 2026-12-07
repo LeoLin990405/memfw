@@ -524,19 +524,17 @@ def test_core_change_b_isolates_sibling_and_self_load_failures(tmp_path: Path) -
     assert "source_unavailable:notebooks" in p2["retrieval_health"]["reasons"]
     assert bad_tpl not in json.dumps(p2)
 
-    # Case 3: a memory-only unimportable entry has no pointer source. Fleet recall
-    # fail-closes that list as config_error (0.8.1). It does not return memory rows
-    # or publish adapter_0 / not_importable. Case 1 still isolates because its
-    # sibling declares source: notebooks.
+    # Case 3: a missing module with no declared source degrades only that item.
+    # Memory rows still return. The module name and the raw code stay off the wire.
     d3 = tmp_path / "case3"
     d3.mkdir()
     r3 = _make_vault(d3)
     _configure_adapters(r3, [{"factory": "nonexistent_notebooks_mod_xyz:factory"}])
     p3 = _mcp_call(r3.root, "recall", {"query": "qubits", "limit": 10})
     assert p3["ok"] is True
-    assert all(row.get("source") != "memory" for row in p3["results"])
-    assert p3["degraded"].get("memory") == "config_error"
-    assert "adapter_0" not in p3["degraded"]
+    assert any(row.get("source") == "memory" for row in p3["results"])
+    assert p3["degraded"].get("memory") != "config_error"
+    assert "adapter_0" in p3["degraded"]
     blob3 = json.dumps(p3)
     assert "nonexistent_notebooks_mod_xyz" not in blob3
     assert "not_importable" not in blob3

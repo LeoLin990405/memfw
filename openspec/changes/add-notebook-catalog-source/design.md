@@ -8,7 +8,7 @@
 
 ## 1. 架构总览与目录布局
 
-新包位于 `packages/adapters/memfw-adapter-notebook-catalog/`，独立打包（不改动根 `pyproject.toml` 的 `[tool.uv.workspace].members` 与 `uv.lock`，与 `memfw-adapter-remote` 保持一致；`tests/conftest.py`、`scripts/memfw-red-green` 与 `tests/acceptance/run_at_ref.sh` 均自动发现 `packages/adapters/*/src`）：
+新包位于 `packages/adapters/memfw-adapter-notebook-catalog/`，独立打包（不改动根 `pyproject.toml` 的 `[tool.uv.workspace].members` 与 `uv.lock`。仓库根执行 `uv build --wheel --package memfw-adapter-notebook-catalog` 找不到这个包；已验证的命令是 `uv build --wheel --out-dir <dir> packages/adapters/memfw-adapter-notebook-catalog`。`tests/conftest.py`、`scripts/memfw-red-green` 与 `tests/acceptance/run_at_ref.sh` 均自动发现 `packages/adapters/*/src`）：
 
 ```text
 packages/adapters/memfw-adapter-notebook-catalog/
@@ -213,11 +213,11 @@ packages/adapters/memfw-adapter-notebook-catalog/
 
 当外部适配器配置项在加载阶段失败时，`degraded` 的键按下面的顺序取，不把厂商包名写进核心：
 
-1. 配置项有合法的 `source` 字段时，键就是这个字段。`source: notebooks` 的导入失败键是 `notebooks`，原因里同时有 `source_unavailable:notebooks` 和 `source_error:notebooks`。
-2. 没有 `source` 时，其他适配器仍可用 `SPEC.name`。若 `SPEC.name` 或提供者自己报的名字是 `notebooks`，退回 `adapter_<index>`。这个名字不能靠自报取得。
-3. 名字与保留源重名，或格式非法、模块无法导入且没有 `source`：键为 `adapter_<index>`。不回显模块名或配置值。
+1. 公开来源名是适配器 `SPEC.source_name`。配置里的 `source` 可以省略；省略时健康适配器以声明名运行，不是 `adapter_<index>`。写了就必须与声明一致，否则该项 `degraded["adapter_<index>"] = "config_error"`，不调用提供者，记忆行照常返回。配置不能把来源改名。
+2. 写了 `source: notebooks` 且模块无法导入时，键是 `notebooks`，原因里同时有 `source_unavailable:notebooks` 和 `source_error:notebooks`，记忆行照常返回。
+3. 模块无法导入且没有可用声明名：只降级该项，键为 `adapter_<index>`。这不是整请求 `config_error`，记忆行照常返回。不回显模块名或配置值。自报 `name: notebooks` 而没有 `SPEC.source_name` 不能取得 `notebooks`。
 4. `weight` / `timeout_s` 无法转成有限数时，只降级这一项，原因码是 `bad_weight` 或 `bad_timeout`，不回显原值。
-5. 调用方来源白名单非空且不含精确名字 `notebooks` 时，不调用提供者，不产生 `notebooks` 行，也不产生 `degraded.notebooks`。空白名单表示不限制。`' notebooks '` 走现有解析，去掉空白后等于 `notebooks`。
+5. 调用方来源白名单非空且不含声明名时，不加载该项，不调用提供者，不产生该来源的行，`degraded` 和 `reasons` 里也没有它。这是授权排除，不是故障。空白名单表示不限制。`' notebooks '` 走现有解析，去掉空白后等于 `notebooks`。
 6. CLI `two_stage` 和默认 `fts` 搜索不注入指引行。指引行只出现在兼容 MCP `recall`。
 
 完整的 `notebooks` 降级码表（与包 `README.md` 逐项一致，不新增 0.8.1 之外的 `retrieval_health` 原因码类型）：
@@ -230,7 +230,7 @@ packages/adapters/memfw-adapter-notebook-catalog/
 | 每源超时（超过 `timeout_s` / `wiring.timeout_for` 默认超时） | `degraded["notebooks"] = "source_timeout:notebooks"` | `source_unavailable:notebooks`、`source_timeout:notebooks` | 返回记忆行，无 `notebooks` 行 |
 | Provider 运行时异常 | `degraded["notebooks"] = "source_error:notebooks"` | `source_unavailable:notebooks`、`source_error:notebooks` | 返回记忆行，无 `notebooks` 行，无异常逸出 |
 | 加载失败且模块可导入（如 `bad_link_template`） | `degraded["notebooks"] = "source_error:notebooks"` | `source_unavailable:notebooks`、`source_error:notebooks` | 返回记忆行，无 `notebooks` 行，不回显模板或配置值 |
-| 模块无法导入、配置项非法或名称冲突（`SPEC.name` 不可用） | `degraded["adapter_<index>"] = "source_error:adapter_<index>"`（例如 `adapter_0`） | `source_unavailable:adapter_<index>`、`source_error:adapter_<index>` | 返回记忆行，无 `notebooks` 行，不回显模块名或配置值 |
+| 模块无法导入且没有 `SPEC.source_name` | `degraded["adapter_<index>"] = "source_error:adapter_<index>"`（例如 `adapter_0`） | `source_unavailable:adapter_<index>`、`source_error:adapter_<index>` | 只降级该项，记忆行照常返回。不是整请求 `config_error`。不回显模块名或配置值 |
 | 快照变旧但未过期（`stale_after_hours < age_hours <= max_age_hours`） | 不进入 `degraded` | 不含 `source_unavailable:notebooks` | 正常返回匹配指引行且每行标 `stale: true` |
 
 ### 7.4 为什么未配置外部来源的 vault 逐字节不变

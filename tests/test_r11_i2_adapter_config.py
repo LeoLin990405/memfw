@@ -233,7 +233,12 @@ def test_public_entries_hide_adapter_load_codes(tmp_path: Path) -> None:
         is_error, text = _tool_text(fleet, "recall", {"query": "Calibration", "limit": 2})
         assert not is_error, text
         payload = json.loads(text)
-        assert payload.get("degraded", {}).get("memory") == "config_error"
+        if bad.get("factory") == "no_such_module_xyz:factory":
+            assert any(row.get("id") == "fixture" for row in payload["results"])
+            assert payload.get("degraded", {}).get("memory") != "config_error"
+            assert "adapter_0" in payload.get("degraded", {})
+        else:
+            assert payload.get("degraded", {}).get("memory") == "config_error"
         assert not any(token in text for token in leaked)
         for command in (
             ["search", "Calibration", "--mode", "two_stage", "--json", "--root", str(repo.root)],

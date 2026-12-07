@@ -4,7 +4,8 @@
 # helpers, and reference tokenizer. memfw itself never imports it unless
 # configured and enabled by the operator.
 #
-# Build a wheel:  uv build --wheel --package memfw-adapter-notebook-catalog
+# Build a wheel from the repo root (this package is not a workspace member):
+#   uv build --wheel --out-dir dist packages/adapters/memfw-adapter-notebook-catalog
 [build-system]
 requires = ["hatchling==1.33.0"]
 build-backend = "hatchling.build"

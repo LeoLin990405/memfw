@@ -147,18 +147,10 @@ def test_changelog_documents_core_change_b_upgrade_note() -> None:
 
 
 def test_standalone_wheel_build_does_not_use_root_workspace(tmp_path: Path) -> None:
-    """M1: the package stays out of the 0.8.1 lock. Build it by path."""
+    """M1: build the package by path. Do not require ``--package`` to fail."""
 
     uv = shutil.which("uv")
     assert uv is not None
-    root_build = subprocess.run(
-        [uv, "build", "--wheel", "--package", "memfw-adapter-notebook-catalog"],
-        cwd=ROOT,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    assert root_build.returncode != 0
     out = tmp_path / "wheel"
     built = subprocess.run(
         [uv, "build", "--wheel", "--out-dir", str(out), str(ADAPTER)],
@@ -206,8 +198,8 @@ def test_core_src_never_mentions_notebook_catalog_adapter() -> None:
     py_files = sorted(CORE_SRC.rglob("*.py"))
     assert py_files, f"expected .py files under {CORE_SRC}"
 
-    # The source id ``notebooks`` is the configured ``source`` field from the
-    # r2 ruling. Core must still not name this adapter package.
+    # The source id ``notebooks`` is ``SPEC.source_name``. Core must still not
+    # name this adapter package.
     forbidden_tokens = (
         "memfw_adapter_notebook_catalog",
         "memfw-adapter-notebook-catalog",
