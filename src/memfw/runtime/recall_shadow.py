@@ -36,6 +36,38 @@ _NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 _NONBLOCK = getattr(os, "O_NONBLOCK", 0)
 _warned_reasons: set[str] = set()
 _warning_lock = threading.Lock()
+_writer_guard = threading.Lock()
+_writer_locks: dict[str, threading.Lock] = {}
+
+
+def _writer_lock(path: Path) -> threading.Lock:
+    """One lock for every append and rollback of this shadow file."""
+
+    key = str(path)
+    with _writer_guard:
+        lock = _writer_locks.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _writer_locks[key] = lock
+        return lock
+
+
+def _isolate_short_write(descriptor: int, end: int) -> None:
+    """Drop a short write, or end its tail so the next line is not glued on.
+
+    Truncating back to ``end`` removes this attempt. If that fails, one newline
+    is written so the partial bytes close a line of their own. If the newline
+    also fails, the partial tail stays at the end of the file.
+    """
+
+    try:
+        os.ftruncate(descriptor, end)
+    except OSError:
+        try:
+            os.write(descriptor, b"\n")
+        except OSError:
+            return
+        return
 
 
 def warn_recall_shadow_failure(
@@ -162,33 +194,32 @@ def append_recall_shadow(
     flags = os.O_CREAT | os.O_APPEND | os.O_WRONLY | _NOFOLLOW | _NONBLOCK
     if may_append is not None and not may_append():
         raise RecallAdapterError("shadow_log_failed")
-    try:
-        with open_directory_outside_vault(
-            target.parent, vault_identity, create_missing=True,
-        ) as parent_fd:
-            assert parent_fd is not None
-            descriptor = os.open(target.name, flags, 0o600, dir_fd=parent_fd)
-            try:
-                metadata = os.fstat(descriptor)
-                if not stat.S_ISREG(metadata.st_mode) or metadata.st_nlink != 1:
-                    raise RecallAdapterError("bad_shadow_log")
-                os.fchmod(descriptor, 0o600)
-                if may_append is not None and not may_append():
-                    raise RecallAdapterError("shadow_log_failed")
-                end = metadata.st_size
-                written = os.write(descriptor, payload)
-                if written != len(payload):
-                    # A short write would glue the next JSON line onto this one.
-                    try:
-                        os.ftruncate(descriptor, end)
-                    except OSError:
-                        pass
-                    warn_recall_shadow_failure("short_write")
-                    raise RecallAdapterError("shadow_log_failed")
-            finally:
-                os.close(descriptor)
-    except (OSError, PathInsideVaultError) as exc:
-        raise RecallAdapterError("bad_shadow_log") from exc
+    # The same lock covers the size read, the append, and any rollback. Another
+    # writer of this file cannot land a complete line in that window.
+    with _writer_lock(target):
+        try:
+            with open_directory_outside_vault(
+                target.parent, vault_identity, create_missing=True,
+            ) as parent_fd:
+                assert parent_fd is not None
+                descriptor = os.open(target.name, flags, 0o600, dir_fd=parent_fd)
+                try:
+                    metadata = os.fstat(descriptor)
+                    if not stat.S_ISREG(metadata.st_mode) or metadata.st_nlink != 1:
+                        raise RecallAdapterError("bad_shadow_log")
+                    os.fchmod(descriptor, 0o600)
+                    if may_append is not None and not may_append():
+                        raise RecallAdapterError("shadow_log_failed")
+                    end = metadata.st_size
+                    written = os.write(descriptor, payload)
+                    if written != len(payload):
+                        _isolate_short_write(descriptor, end)
+                        warn_recall_shadow_failure("short_write")
+                        raise RecallAdapterError("shadow_log_failed")
+                finally:
+                    os.close(descriptor)
+        except (OSError, PathInsideVaultError) as exc:
+            raise RecallAdapterError("bad_shadow_log") from exc
 
 
 def run_bounded_fanout(

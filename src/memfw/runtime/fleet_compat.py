@@ -1677,6 +1677,44 @@ def _recall_document_timestamp(fm: Mapping[str, Any]) -> datetime | None:
     )
 
 
+def _events_since_before_page(
+    hits: Sequence[Any],
+    *,
+    root: Path,
+    since: datetime,
+    legacy_privacy: str,
+    page: int,
+) -> list[Any]:
+    """Admit events at or after ``since`` before they fill the middle page.
+
+    ``hits`` is the candidate budget, ranked strongest first. An older event
+    does not take a slot. A missing file is skipped. A document with no
+    timestamp is kept, and the live projection checks the timestamp again.
+    """
+
+    kept: list[Any] = []
+    for hit in hits:
+        if len(kept) >= page:
+            break
+        memory_id = getattr(hit, "memory_id", None)
+        if not isinstance(memory_id, str) or not memory_id:
+            continue
+        try:
+            live = _inspect_live_memory_file(
+                root / "memories" / f"{memory_id}.md",
+                root,
+                legacy_privacy=legacy_privacy,
+                expected_id=memory_id,
+            )
+        except FileNotFoundError:
+            continue
+        event_ts = _recall_document_timestamp(live.frontmatter)
+        if event_ts is not None and event_ts < since:
+            continue
+        kept.append(hit)
+    return kept
+
+
 def _probe_row_to_search_row(
     live: _LiveMemory,
     probe_item: Mapping[str, Any],
@@ -4935,16 +4973,23 @@ class FleetCompatEngine:
                     0.0,
                 ))
             outcome = kernel.search(query, boundary)
-            # The progress kernel keeps five events. A since bound has to see
-            # the wider candidate budget first, or older strong hits fill that
-            # page and a later match never reaches the filter.
-            progress_events_source = outcome.events
+            # The progress kernel keeps five events. A since bound fetches the
+            # 50-candidate budget first. Older events are dropped before the
+            # middle page (``boundary.limit``) so they cannot fill it. The live
+            # projection below checks the timestamp again.
+            progress_events_source: Sequence[Any] = outcome.events
             if intent == PROGRESS_INTENT and since_dt is not None:
                 wide_events = kernel.search(
                     query,
-                    replace(boundary, scope="events", intent=None),
+                    replace(boundary, scope="events", intent=None, limit=50),
                 )
-                progress_events_source = wide_events.hits
+                progress_events_source = _events_since_before_page(
+                    wide_events.hits,
+                    root=resolved_root,
+                    since=since_dt,
+                    legacy_privacy=legacy_privacy,
+                    page=boundary.limit,
+                )
             shadow_boundary = boundary
             scope_rows.extend(row for row in outcome.scope if row.source != "events")
             cand_hits = list(outcome.hits)
