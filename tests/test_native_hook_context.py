@@ -163,7 +163,8 @@ def test_start_drops_entry_partially_returned_by_core() -> None:
     }
     rendered = _render_start(payload, 8192)
     assert "## core" not in rendered
-    assert rendered.endswith("<!-- memfw:truncated items=2 -->\n<!-- memfw:end -->\n")
+    assert "memfw:truncated" not in rendered
+    assert rendered.endswith("<!-- memfw:end -->\n")
 
 
 def test_closing_renderer_ignores_unknown_fields_and_caps_suggestions() -> None:
@@ -182,7 +183,7 @@ def test_closing_renderer_ignores_unknown_fields_and_caps_suggestions() -> None:
     expected = (
         "<!-- memfw:writeback advisory=true generator=free -->\n"
         "- kind=fact tool=memory_remember\n"
-        "  hint: &lt;!-- comment --&gt;\n  next line\n"
+        "  hint: &lt;!-- comment --&gt;\n    next line\n"
         "  evidence: (none)\n"
         "<!-- memfw:truncated items=1 -->\n"
         "<!-- memfw:end -->\n"

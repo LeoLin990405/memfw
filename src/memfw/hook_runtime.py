@@ -239,8 +239,19 @@ def _emit(stream: TextIO, text: str) -> None:
 
 
 def _bounded_emit(stream: TextIO, text: str, final_deadline: float) -> str | None:
+    """Write within the caller's slack, but never with a deadline that is already past.
+
+    A context import can use the 1s slack and still finish the inner budget.
+    Emitting against that already-expired clock dropped stdout and the
+    ``degraded`` line together, which looks like an empty success.
+    """
+
+    now = time.monotonic()
+    limit = min(final_deadline, now + 0.10)
+    if limit <= now:
+        limit = now + 0.10
     try:
-        with _deadline(min(final_deadline, time.monotonic() + 0.10)):
+        with _deadline(limit):
             _emit(stream, text)
     except _DeadlineExpired:
         return "timeout"
@@ -257,6 +268,7 @@ def run(command: str, args: list[str], started: float) -> None:
     timeout = 2.0
     result = ""
     on_fail = options.get("on-fail", "notice")
+    blank_state = "state-dir" in options and not options["state-dir"].strip()
     budget_started = time.monotonic()
     try:
         try:
@@ -270,7 +282,7 @@ def run(command: str, args: list[str], started: float) -> None:
                 raise HookFailure("bad_args")
             root = _root(options)
             max_bytes, clearance = _bounds(options)
-            if "state-dir" in options and not options["state-dir"].strip():
+            if blank_state:
                 raise HookFailure("bad_args")
             if command == "ingest-conversation":
                 session_ref = _session(options, until)
@@ -280,10 +292,12 @@ def run(command: str, args: list[str], started: float) -> None:
             else:
                 vault = _check_vault(root)
         if command != "ingest-conversation":
-            # Dependency startup uses part of the interpreter allowance. The
-            # remaining work shares the original budget with argument validation.
+            # Context import stays out of the inner budget, so --timeout 0.2 can
+            # still assemble. The import cap is the caller's timeout, or the 1s
+            # wall slack when that timeout is shorter. A fixed 0.86s cap ignored
+            # --timeout 2 and --timeout 5.
             importing = time.monotonic()
-            with _deadline(started + 0.86):
+            with _deadline(budget_started + max(timeout, 1.0)):
                 from .hook_context import build_context
 
             until += time.monotonic() - importing
@@ -323,6 +337,13 @@ def run(command: str, args: list[str], started: float) -> None:
     # just outside its try could survive. The wall clock stays at
     # timeout + 0.93s; record_degraded enforces that deadline itself.
     signal.setitimer(signal.ITIMER_REAL, 0)
+    # Q31: the record keeps at least 300ms of its own, even when a slow import
+    # has already used the timeout+0.93s slack. Without that floor the append
+    # is skipped and the degrade line has no record.
+    record_deadline = max(final_deadline, time.monotonic() + 0.30)
+    if blank_state:
+        # Q19: an explicit empty state directory writes no record anywhere.
+        return
     with suppress(Exception, _DeadlineExpired, _BlockedDeadline):
         # Even a malformed invocation must not write beneath its known vault.
         with suppress(HookFailure):
@@ -335,5 +356,5 @@ def run(command: str, args: list[str], started: float) -> None:
             agent,
             reason,
             elapsed_ms,
-            deadline=final_deadline,
+            deadline=record_deadline,
         )

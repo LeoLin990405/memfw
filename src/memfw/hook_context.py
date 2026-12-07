@@ -158,8 +158,16 @@ def _body(text: str) -> str:
     return cleaned.replace("<!--", "&lt;!--").replace("-->", "--&gt;")
 
 
-def _continuation(text: str) -> str:
-    return _body(text).replace("\n", "\n  ")
+def _continuation(text: str, *, indent: str = "  ") -> str:
+    return _body(text).replace("\n", "\n" + indent)
+
+
+def _present_text(value: object) -> str | None:
+    """Q30: missing, null, non-text, and whitespace-only values emit no field line."""
+
+    if isinstance(value, str) and value.strip():
+        return value
+    return None
 
 
 def _ref(value: str) -> str:
@@ -191,14 +199,12 @@ def _render_start(payload: dict[str, Any], max_bytes: int) -> str:
     header = f"<!-- memfw:context phase=start pack={version} -->\n"
     degraded = []
     blocks = []
-    omitted = 0
     for slot in payload["slots"]:
         name = check_name(slot["name"])
         if "degraded" in slot:
             degraded.append(name)
             continue
         truncated = set(slot.get("truncated_ids", ()))
-        omitted += len(truncated)
         heading = f"## {name}\n"
         for entry in slot["entries"]:
             if entry["id"] in truncated:
@@ -206,7 +212,9 @@ def _render_start(payload: dict[str, Any], max_bytes: int) -> str:
             blocks.append(f"{heading}- [{_ref(entry['id'])}] {_continuation(entry['text'])}\n")
             heading = ""
     footer = f"<!-- memfw:degraded-slots {','.join(degraded)} -->\n" if degraded else ""
-    return _capped(header, blocks, footer, max_bytes, omitted)
+    # Engine truncated_ids are already absent from ``blocks``. Q32's ``n`` counts
+    # only entries this render dropped to stay inside ``max_bytes``.
+    return _capped(header, blocks, footer, max_bytes)
 
 
 def _render_closing(payload: dict[str, Any], max_bytes: int) -> str:
@@ -221,8 +229,9 @@ def _render_closing(payload: dict[str, Any], max_bytes: int) -> str:
         tool = check_name(suggestion["tool"])
         lines = [f"- kind={kind} tool={tool}\n"]
         for field in ("hint", "text"):
-            if field in suggestion:
-                lines.append(f"  {field}: {_continuation(suggestion[field])}\n")
+            value = _present_text(suggestion.get(field))
+            if value is not None:
+                lines.append(f"  {field}: {_continuation(value, indent='    ')}\n")
         evidence = " ".join(_ref(ref) for ref in suggestion["evidence"])
         lines.append(f"  evidence: {evidence or '(none)'}\n")
         blocks.append("".join(lines))
