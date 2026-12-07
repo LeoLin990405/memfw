@@ -149,13 +149,18 @@ def _check_local_config(config: dict[str, Any]) -> None:
             raise HookFailure("remote_not_allowed")
 
 
+def _visible(text: str) -> str:
+    """Drop control and format characters, keeping LF so a later line can still be multiline."""
+
+    return "".join(
+        char for char in text if char == "\n" or unicodedata.category(char) not in ("Cc", "Cf")
+    )
+
+
 def _body(text: str) -> str:
     """Escape comment delimiters and preserve only LF among control characters."""
 
-    cleaned = "".join(
-        char for char in text if char == "\n" or unicodedata.category(char) not in ("Cc", "Cf")
-    )
-    return cleaned.replace("<!--", "&lt;!--").replace("-->", "--&gt;")
+    return _visible(text).replace("<!--", "&lt;!--").replace("-->", "--&gt;")
 
 
 def _continuation(text: str, *, indent: str = "  ") -> str:
@@ -163,9 +168,14 @@ def _continuation(text: str, *, indent: str = "  ") -> str:
 
 
 def _present_text(value: object) -> str | None:
-    """Q30: missing, null, non-text, and whitespace-only values emit no field line."""
+    """No field line when the value is empty after control characters are removed.
 
-    if isinstance(value, str) and value.strip():
+    Whitespace-only values already emit nothing. A value that is only bells,
+    zero-width characters, or spaces around those used to pass the whitespace
+    check and then render as an empty ``text:`` line.
+    """
+
+    if isinstance(value, str) and _visible(value).strip():
         return value
     return None
 

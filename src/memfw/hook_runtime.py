@@ -56,6 +56,12 @@ _NOTICE = {
 }
 _STDIN_LIMIT = 64 * 1024
 _URL = re.compile(r"^[a-zA-Z][a-zA-Z0-9+.-]*://")
+# Seconds of work allowed after ``started + timeout``. The spec's extra 1.0s
+# also covers interpreter startup before ``entrypoint.main`` and process exit
+# after ``run`` returns. On b785d500 a 1.5s import plus a full assembly budget
+# exited at about 3.9s for ``--timeout 2`` (bound 3.0s). Stopping at this slack
+# leaves the rest of that second for startup and exit.
+_WALL_SLACK = 0.50
 
 
 class _DeadlineExpired(BaseException):
@@ -204,7 +210,9 @@ def _check_vault(root: Path | None) -> Path:
 
 def _state_dir(options: dict[str, str]) -> Path:
     raw = options.get("state-dir", os.environ.get("MEMFW_HOOK_STATE_DIR", ""))
-    if raw:
+    # Whitespace-only is unset, same as an empty string. An explicit blank
+    # ``--state-dir`` never reaches this function: the caller returns first.
+    if raw.strip():
         return Path(raw)
     state_home = os.environ.get("XDG_STATE_HOME")
     base = Path(state_home) if state_home else Path.home() / ".local/state"
@@ -270,12 +278,14 @@ def run(command: str, args: list[str], started: float) -> None:
     on_fail = options.get("on-fail", "notice")
     blank_state = "state-dir" in options and not options["state-dir"].strip()
     budget_started = time.monotonic()
+    wall = started + timeout + _WALL_SLACK
     try:
         try:
             timeout = _timeout(options)
         except HookFailure:
             invalid = True
-        until = budget_started + timeout
+        wall = started + timeout + _WALL_SLACK
+        until = min(budget_started + timeout, wall)
         with _deadline(until):
             agent = _agent(options.get("agent", ""))
             if invalid or agent is None or on_fail not in {"notice", "silent"}:
@@ -292,15 +302,15 @@ def run(command: str, args: list[str], started: float) -> None:
             else:
                 vault = _check_vault(root)
         if command != "ingest-conversation":
-            # Context import stays out of the inner budget, so --timeout 0.2 can
-            # still assemble. The import cap is the caller's timeout, or the 1s
-            # wall slack when that timeout is shorter. A fixed 0.86s cap ignored
-            # --timeout 2 and --timeout 5.
+            # Import stays out of the assembly budget, so --timeout 0.2 can still
+            # assemble, but the cap is also the process wall. A fixed 0.86s cap
+            # ignored --timeout 2 and --timeout 5; adding the import time onto
+            # assembly without a wall made --timeout 2 exit after about 3.9s.
             importing = time.monotonic()
-            with _deadline(budget_started + max(timeout, 1.0)):
+            with _deadline(min(budget_started + max(timeout, 1.0), wall)):
                 from .hook_context import build_context
 
-            until += time.monotonic() - importing
+            until = min(until + (time.monotonic() - importing), wall)
             with _deadline(until):
                 session_ref = _session(options, until)
                 fail_phase = _testing_delay()
@@ -321,7 +331,7 @@ def run(command: str, args: list[str], started: float) -> None:
     except (Exception, KeyboardInterrupt):
         reason = "internal"
 
-    final_deadline = started + timeout + 0.93
+    final_deadline = min(started + timeout + 0.93, wall)
     if reason is None:
         # If the receiver stops reading, output may already have reached the
         # pipe. Report the failure without appending a notice to that stream.
@@ -337,10 +347,9 @@ def run(command: str, args: list[str], started: float) -> None:
     # just outside its try could survive. The wall clock stays at
     # timeout + 0.93s; record_degraded enforces that deadline itself.
     signal.setitimer(signal.ITIMER_REAL, 0)
-    # Q31: the record keeps at least 300ms of its own, even when a slow import
-    # has already used the timeout+0.93s slack. Without that floor the append
-    # is skipped and the degrade line has no record.
-    record_deadline = max(final_deadline, time.monotonic() + 0.30)
+    # Q31: keep 300ms for the record when a slow import ate the old slack, but
+    # cut that floor off at the wall so it cannot push process exit past it.
+    record_deadline = min(wall, max(final_deadline, time.monotonic() + 0.30))
     if blank_state:
         # Q19: an explicit empty state directory writes no record anywhere.
         return
