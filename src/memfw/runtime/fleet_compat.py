@@ -91,6 +91,7 @@ from memfw.runtime.recall_adapters import (
     FailedAdapter,
     LoadedAdapter,
     RecallAdapterError,
+    _configured_source,
     load_adapters_isolated,
     parse_entries_isolated,
     public_config_token,
@@ -2167,6 +2168,55 @@ def _collect_visible_concept_latest(
 def _safe_health_label(source_name: str, *, default: str = "unknown") -> str:
     label = source_name.strip().lower()
     return label if re.fullmatch(health.NAME_PATTERN, label) else default
+
+
+# Codes that fail-close a memory-only adapter list. factory_error and
+# duplicate_name stay per-item: a pointer provider is only recognizable after
+# import, and a list of those failures still has to return sibling memory rows.
+_MEMORY_FAIL_CLOSED_CODES = frozenset(
+    {
+        "bad_config",
+        "bad_entry",
+        "bad_factory",
+        "bad_options",
+        "bad_weight",
+        "bad_timeout",
+        "reserved_option",
+        "not_importable",
+        "not_a_provider",
+    }
+)
+
+
+def _item_declares_pointer_source(item: Any) -> bool:
+    """Explicit ``source`` marks a pointer entry before its provider is imported."""
+
+    if not isinstance(item, Mapping) or "source" not in item:
+        return False
+    source = _configured_source(item.get("source"))
+    return source is not None and source not in _POINTER_RESERVED_NAMES
+
+
+def _recall_list_has_pointer(config: Mapping[str, Any], loaded: Sequence[LoadedAdapter]) -> bool:
+    """True when this adapter list is the pointer path, not a memory-only config."""
+
+    section = config.get("runtime")
+    recall = section.get("recall") if isinstance(section, Mapping) else None
+    raw = recall.get("adapters") if isinstance(recall, Mapping) else None
+    if isinstance(raw, list) and any(_item_declares_pointer_source(item) for item in raw):
+        return True
+    for adapter in loaded:
+        if adapter.source and adapter.source not in _POINTER_RESERVED_NAMES:
+            return True
+        try:
+            pointer = callable(getattr(adapter.provider, "search_pointers", None))
+        except (KeyboardInterrupt, SystemExit):
+            raise
+        except Exception:  # noqa: BLE001 - a hostile provider is not a pointer
+            pointer = False
+        if pointer:
+            return True
+    return False
 
 
 # ---------------------------------------------------------------------------
@@ -4737,6 +4787,20 @@ class FleetCompatEngine:
             taken=("fts", "hybrid") if self._embedder is not None else ("fts",),
             indices=[idx for idx, _ in indexed],
         )
+        # No pointer in the list: this is the 0.8.1 memory-adapter contract.
+        # One bad entry fail-closes the recall as config_error and does not
+        # publish the raw code. A pointer list keeps per-item isolation.
+        if not _recall_list_has_pointer(config, loaded):
+            fatal = next(
+                (
+                    item
+                    for item in (*parse_failed, *load_failed)
+                    if item.code in _MEMORY_FAIL_CLOSED_CODES
+                ),
+                None,
+            )
+            if fatal is not None:
+                raise RecallConfigError(fatal.code) from None
         failures: list[FailedAdapter] = [*parse_failed, *load_failed]
         jobs: list[tuple[str, LoadedAdapter, Any]] = []
         memory: list[LoadedAdapter] = []
@@ -5218,13 +5282,16 @@ class FleetCompatEngine:
             and recall_wiring is not None
             and recall_wiring.adapters_in_primary
         ):
-            pointer_jobs, pointer_failures, memory_adapters = self._begin_pointer_adapters(
-                repository,
-                vault_yaml,
-                recall_wiring,
-                query=query,
-                limit=limit,
-            )
+            try:
+                pointer_jobs, pointer_failures, memory_adapters = self._begin_pointer_adapters(
+                    repository,
+                    vault_yaml,
+                    recall_wiring,
+                    query=query,
+                    limit=limit,
+                )
+            except RecallAdapterError as exc:
+                wiring_error = exc
 
         shadow_boundary: RecallBoundary | None = None
         admission: _FleetSearchAdmission | None = None

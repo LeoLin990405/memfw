@@ -222,8 +222,7 @@ def _parse_one_entry(item: Any) -> AdapterEntry:
     if not isinstance(spec, str) or not _SPEC.fullmatch(spec):
         raise RecallAdapterError("bad_factory")
     options = item.get("options", {})
-    if options is None:
-        options = {}
+    # A missing key defaults to {}. Explicit null is bad_options, same as step 14.
     if not isinstance(options, Mapping) or not all(isinstance(k, str) for k in options):
         raise RecallConfigError("bad_options")
     if any(key in options for key in INJECTED_KEYS):
@@ -420,10 +419,23 @@ def load_adapters_isolated(
         except Exception:  # noqa: BLE001 - an adapter's message never reaches the caller
             _record_failure(known_name, "factory_error")
             continue
-        if not isinstance(provider, RecallProvider):
+        try:
+            provider_ok = isinstance(provider, RecallProvider)
+        except (KeyboardInterrupt, SystemExit):
+            raise
+        except Exception:  # noqa: BLE001 - provider text stays off the public exit
             _record_failure(known_name, "not_a_provider")
             continue
-        name = getattr(provider, "name", None)
+        if not provider_ok:
+            _record_failure(known_name, "not_a_provider")
+            continue
+        try:
+            name = getattr(provider, "name", None)
+        except (KeyboardInterrupt, SystemExit):
+            raise
+        except Exception:  # noqa: BLE001 - provider text stays off the public exit
+            _record_failure(known_name, "not_a_provider")
+            continue
         if not isinstance(name, str) or name in names:
             _record_failure(_isolated_failure_name(entry, orig_idx, names), "duplicate_name")
             continue
