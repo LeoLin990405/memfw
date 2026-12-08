@@ -354,3 +354,82 @@ def test_snapshot_retries_when_only_inode_differs(
     assert snapshot is not None
     with closing(snapshot):
         assert snapshot.execute("SELECT value FROM row_values").fetchone()[0] == "new"
+
+
+def _committed_donor_wal(database: Path, donor: Path, table: str, page_size: int | None) -> bytes:
+    """Return a WAL that commits ``DELETE FROM table`` on a copy of ``database``."""
+    donor.write_bytes(database.read_bytes())
+    with closing(sqlite3.connect(donor, isolation_level=None)) as connection:
+        if page_size is not None:
+            connection.execute(f"PRAGMA page_size={page_size}")
+            connection.execute("VACUUM")
+        assert connection.execute("PRAGMA journal_mode=WAL").fetchone() == ("wal",)
+        connection.execute("PRAGMA wal_autocheckpoint=0")
+        connection.execute(f"DELETE FROM {table}")
+        wal = _sidecar(donor, "wal").read_bytes()
+    assert int.from_bytes(wal[8:12], "big") == (page_size or 4096)
+    frame = 24 + int.from_bytes(wal[8:12], "big")
+    commit_sizes = [
+        int.from_bytes(wal[offset + 4 : offset + 8], "big")
+        for offset in range(32, len(wal) - frame + 1, frame)
+    ]
+    assert any(commit_sizes)
+    return wal
+
+
+@pytest.mark.parametrize("page_size", [None, 512], ids=["same_page", "other_page"])
+@pytest.mark.parametrize(
+    ("kind", "other", "table", "reason"),
+    [
+        ("related", "typed", "related_edges", "related_projection_unreadable"),
+        ("typed", "related", "edges", "typed_projection_unreadable"),
+    ],
+)
+def test_stray_committed_wal_beside_rollback_projection_is_unavailable(
+    tmp_path: Path, kind: str, other: str, table: str, reason: str, page_size: int | None
+) -> None:
+    """Either projection with a committed stray WAL is unavailable; the other stays usable."""
+    repo = Repository(tmp_path / "vault")
+    home = tmp_path / "home"
+    repo.init()
+    repo.add("Alpha", "source", memory_id="m-a", privacy="shared", related=["m-b"])
+    repo.add("Beta", "target", memory_id="m-b", privacy="shared", related=["m-a"])
+    typed = projection_path(repo.root, home=home)
+    store = SqliteProjectionStore(typed, forbid=repo.root, identity=vault_identity(repo))
+    rebuild(repo, store=store)
+    related_dir = tmp_path / "external"
+    related_dir.mkdir()
+    related = related_dir / "related.sqlite"
+    RelatedIndex(related).rebuild_memory(repo)
+    (repo.root / ".memfw.lock").unlink(missing_ok=True)
+    database = related if kind == "related" else typed
+
+    base_code, base_payload = run_graph_health(repo, related_db=related, home=home)
+    assert base_code == EXIT_OK
+    assert base_payload["projections"][kind]["status"] == "ok"
+    assert base_payload["projections"][other]["status"] == "ok"
+    assert base_payload["graphs"][kind]["edges"] > 0
+    header = database.read_bytes()[:100]
+    assert header[18:20] == b"\x01\x01"
+    assert int.from_bytes(header[16:18], "big") == 4096
+
+    donor_dir = tmp_path / "donor"
+    donor_dir.mkdir()
+    wal = _committed_donor_wal(database, donor_dir / "donor.sqlite", table, page_size)
+    _sidecar(database, "wal").write_bytes(wal)
+
+    roots = [repo.root, related_dir, home]
+    fingerprints = [_fingerprint(root) for root in roots]
+    code, payload = run_graph_health(repo, related_db=related, home=home)
+    assert [_fingerprint(root) for root in roots] == fingerprints
+    assert code == EXIT_OK
+    assert payload["projections"][kind] == {
+        "status": "unavailable",
+        "projected_at": None,
+        "reason": reason,
+    }
+    assert payload["projections"][other] == base_payload["projections"][other]
+    assert payload["graphs"][kind] is None
+    assert payload["graphs"]["merged"] == payload["graphs"][other]
+    for suffix in ("shm", "journal"):
+        assert not _sidecar(database, suffix).exists()
