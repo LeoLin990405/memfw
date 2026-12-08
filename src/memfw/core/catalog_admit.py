@@ -152,6 +152,19 @@ def object_record_from_metadata(
     )
 
 
+def catalog_database_path(database: str | Path) -> Path:
+    """The catalog file a configured ``MEMFW_CATALOG_DB`` value names.
+
+    ``~`` is expanded, a relative value is taken against the current directory
+    and symlinks are resolved. Every reader of the catalog's tombstones and
+    every cache keyed on that catalog (``memfw.cjk_joint_admission``) goes
+    through this one resolver, so the file a cache watches is the file the
+    admission opens.
+    """
+
+    return Path(database).expanduser().resolve()
+
+
 def active_tombstones(database: str | Path) -> dict[str, Tombstone]:
     """Read the catalog's active tombstones without opening a writable database.
 
@@ -160,7 +173,7 @@ def active_tombstones(database: str | Path) -> dict[str, Tombstone]:
     error is propagated so the caller can fail closed.
     """
 
-    uri = Path(database).expanduser().resolve().as_uri() + "?mode=ro"
+    uri = catalog_database_path(database).as_uri() + "?mode=ro"
     connection = sqlite3.connect(uri, uri=True, timeout=5)
     try:
         connection.execute("PRAGMA query_only=ON")

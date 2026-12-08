@@ -13,9 +13,14 @@ ids, and nothing else (no text, no metadata), keyed by:
 * the vault **generation**: the name and file signature
   ``(st_dev, st_ino, st_mode, st_size, st_mtime_ns, st_ctime_ns)`` of every
   ``memories/*.md`` file, plus the catalog the visibility rule may read
-  (``MEMFW_CATALOG_ADMIT_HYBRID``, ``MEMFW_CATALOG_DB`` and that database's
-  and its ``-wal`` file's signatures). Any memory file written, added,
-  removed or replaced, or any catalog write, changes the generation;
+  (``MEMFW_CATALOG_ADMIT_HYBRID``, ``MEMFW_CATALOG_DB`` and the signatures of
+  the database file the admission actually opens and of its ``-wal`` file;
+  the path goes through ``catalog_admit.catalog_database_path``, the resolver
+  ``active_tombstones`` uses: ``~`` expanded, relative paths and symlinks
+  resolved). Any memory file written, added, removed or replaced, or any
+  catalog write, changes the generation. With the catalog switched on, a
+  database that cannot be resolved or signed makes the call compute without
+  storing (fail closed);
 * the **admission parameters** the caller passes (``key``): tenant, sources,
   ``as_of``/history, event scope and an identity of ``admit`` (the
   clearance and the legacy privacy default). A caller that cannot describe
@@ -100,12 +105,32 @@ def generation(repository: Any) -> _Generation | None:
     database = os.environ.get(_CATALOG_DB)
     digest.update(repr(("catalog", switch, database)).encode())
     if switch == "1" and database:
-        for path in (database, database + "-wal"):
-            signature = _signature_or_none(path)
-            if signature is not None:
-                settled = settled and parse_cache.settled(signature)
-            digest.update(repr((path, signature)).encode())
+        catalog = _catalog_file(database)
+        if catalog is None:
+            settled = False
+        else:
+            digest.update(repr(("catalog-file", catalog)).encode())
+            for path in (catalog, catalog + "-wal"):
+                signature = _signature_or_none(path)
+                if signature is None:
+                    # The admission cannot read a catalog this call cannot
+                    # sign: compute, never store (a missing ``-wal`` is normal).
+                    settled = settled and path != catalog
+                else:
+                    settled = settled and parse_cache.settled(signature)
+                digest.update(repr((path, signature)).encode())
     return _Generation(digest.digest(), [name[:-3] for name in names], settled)
+
+
+def _catalog_file(database: str) -> str | None:
+    """The catalog file the admission opens (``catalog_admit.catalog_database_path``)."""
+
+    from memfw.core.catalog_admit import catalog_database_path
+
+    try:
+        return os.fspath(catalog_database_path(database))
+    except (OSError, RuntimeError, ValueError):
+        return None
 
 
 class AdmittedIdCache:
