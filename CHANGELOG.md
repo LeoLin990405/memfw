@@ -177,6 +177,22 @@ stay byte-for-byte those of 0.8.1, except the new help rows `memfw hook`,
   public in the moment between them can label with its previous relations; it
   is public by the time of the reply, so no hidden question id is shown
   (add-fleet-recall-labels audit M1).
+- Fleet `recall` labels (`mcp.fleet_recall_labels`, off by default), audit r2:
+  - a single open-question file of tens of MB (only possible by writing the
+    vault directly; the write gate caps files at 64 KB) can keep the label
+    worker past its deadline, and the next request then reports
+    `source_busy:memory` (M1);
+  - the worker checks its deadline only before each file, so it can end one
+    file late and an immediate retry can see `source_busy:memory_labels` (M2);
+  - the pending-transaction check runs after a failed read: if the write ends
+    in between, labels are silently fewer and `degraded` stays empty (M5,
+    the race left by the developer);
+  - a hand-written question file that redefines a tag prefix with a YAML
+    `%TAG` directive (then `!e!binary …`, with no `!!` or `!<`) slips past the
+    byte prefilter: Fleet misses its label, native has it. memfw's own writer
+    never produces this form;
+  - Fleet is stricter than native for questions with anchors/aliases, over
+    2 MB, or flow-map frontmatter (no Fleet label, native labels) (M7).
 
 ## [0.8.1] — 2026-12-03
 
