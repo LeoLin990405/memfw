@@ -70,7 +70,7 @@ class UsageStoreError(OSError):
 
 
 def vault_key(root: Path | str) -> str:
-    """The first 24 hex digits of sha256 of the vault's resolved path."""
+    """The first 24 hex digits of sha256 of the vault's canonical path (``local_data``)."""
 
     return local_data.vault_key(root)
 

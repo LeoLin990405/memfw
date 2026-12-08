@@ -48,7 +48,10 @@ The cascade and ``memfw forget residue`` handle the default locations plus
 every registered path that is still a regular file with the expected tables.
 A location that cannot be inspected (an error other than ``ENOENT``) and a
 registry that cannot be read or parsed fail the step (:func:`probe`;
-``forget residue`` reports ``unverified`` with a fixed reason).
+``forget residue`` reports ``unverified`` with a fixed reason). The vault key
+is the vault's canonical spelling (``local_data.vault_key``); stores written
+under the key of another letter-case spelling the vault is named in are
+cleaned too (:func:`vault_keys`).
 
 The vault switch ``delete: {cascade_derived: false}`` turns all of this off
 (only the boolean ``false`` does; a missing, malformed or unreadable setting
@@ -324,10 +327,20 @@ def ref_pattern(memory_id: str) -> re.Pattern[str]:
 # --- registry -----------------------------------------------------------------
 
 
-def vault_keys(root: Path | str) -> list[str]:
-    """The vault keys a derived store of this vault may sit under."""
+canonical_path = local_data.canonical_path
 
-    return [local_data.vault_key(root)]
+
+def vault_keys(root: Path | str) -> list[str]:
+    """The vault keys a derived store of this vault may sit under, current first.
+
+    :func:`memfw.core.local_data.vault_key` (canonical spelling; what the
+    bm25s adapter, the registry and the projections write under now) and
+    :func:`~memfw.core.local_data.legacy_vault_key` (the spelling as given;
+    what earlier releases wrote under). They differ only when the vault was
+    named in another letter case than its stored spelling.
+    """
+
+    return list(dict.fromkeys((local_data.vault_key(root), local_data.legacy_vault_key(root))))
 
 
 #: :func:`probe` results. The two error results are also the ``reason`` codes
@@ -379,7 +392,7 @@ def inaccessible(state: str) -> bool:
 
 
 def registry_path(root: Path | str, *, home: Path | None = None) -> Path:
-    """``<cache root>/derived/<vault key>.json`` (outside the vault), checked for writing.
+    """``<cache root>/derived/<canonical vault key>.json`` (outside the vault), checked for writing.
 
     The cache-root checks open the directories; readers use
     :func:`_registry_read_paths`, which only compute paths, so a delete in a
@@ -503,7 +516,7 @@ def register_derived_store(
 
         target = registry_path(root, home=home)
         local_data.ensure_private_dir(target.parent, vault_root=Path(root))
-        absolute = str(Path(store).expanduser().resolve(strict=False))
+        absolute = canonical_path(store)
         lock_path = target.with_name(target.name + ".lock")
         descriptor = os.open(lock_path, os.O_RDWR | os.O_CREAT | _O_NOFOLLOW, 0o600)
         try:
@@ -546,7 +559,7 @@ def _identity(path: Path) -> object:
         info = os.stat(path)
     except (OSError, ValueError):
         try:
-            return str(Path(path).resolve(strict=False))
+            return canonical_path(path)
         except (OSError, ValueError, RuntimeError):
             return str(path.absolute())
     return (info.st_dev, info.st_ino)
@@ -592,7 +605,7 @@ def _cascade_targets(paths: list[Path]) -> tuple[list[Path], bool]:
 
 
 def bm25s_index_dir(root: Path | str, *, home: Path | None = None) -> Path:
-    """The bm25s adapter's index directory for this vault."""
+    """The bm25s adapter's index directory for this vault (canonical vault key)."""
 
     return bm25s_index_dirs(root, home=home)[0]
 
@@ -1390,6 +1403,7 @@ __all__ = [
     "bm25s_build_lists",
     "bm25s_index_dirs",
     "bm25s_survey",
+    "canonical_path",
     "inaccessible",
     "marked_for",
     "os_reason",

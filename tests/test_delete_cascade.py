@@ -1694,3 +1694,68 @@ def test_leftover_temporary_bm25s_build_is_reported_not_removed(
     else:
         assert check["rows"] == {"memory_id": 1} and "error" not in check
     assert report["clean"] is False and "bm25s" in report["residue"]
+
+
+def _case_insensitive(directory: Path) -> bool:
+    probe = directory / "CaseProbe"
+    probe.mkdir()
+    try:
+        return (directory / "caseprobe").exists()
+    finally:
+        probe.rmdir()
+
+
+def test_vault_spelled_in_another_case_shares_one_key(tmp_path: Path, home: Path) -> None:
+    """M-3 / supplement 1: the bm25s adapter, the registry and the cascade key the
+    vault by its stored spelling, so another letter case is the same vault."""
+
+    if not _case_insensitive(tmp_path):
+        pytest.skip("the file system is case-sensitive: one spelling per directory")
+    from memfw_adapter_bm25s import store as bm25s_store
+    from memfw_adapter_bm25s.provider import factory
+
+    repository = Repository(tmp_path / "CaseVault")
+    repository.init()
+    repository.config_path.write_text(
+        repository.config_path.read_text(encoding="utf-8") + "legacy_privacy_default: public\n",
+        encoding="utf-8",
+    )
+    repository.add("Target note", "target body keyword", memory_id=TARGET)
+    repository.add("Other note", "other body keyword", memory_id=OTHER)
+    lower = tmp_path / "casevault"
+    upper = tmp_path / "CASEVAULT"
+    assert local_data.vault_key(lower) == local_data.vault_key(repository.root)
+    assert bm25s_store.vault_key(lower) == local_data.vault_key(repository.root)
+
+    factory({"vault": str(lower), "clearance": "public,shared"}).status()
+    outside = tmp_path / "elsewhere"
+    outside.mkdir()
+    related = outside / "related.sqlite"
+    result = runner.invoke(app, ["memory-related-build", "-r", str(upper), "--related-db",
+                                 str(related)])
+    assert result.exit_code == 0, result.output
+
+    with cascade.collect_failures() as failed:
+        Repository(repository.root).delete(TARGET)
+    assert failed == set()
+    data = home / cascade.BM25S_DATA_DIR
+    assert len(list(data.iterdir())) == 1
+    for build in cascade.bm25s_builds(repository.root):
+        assert cascade.bm25s_build_lists(build, TARGET) is False
+    assert _count(related, "SELECT COUNT(*) FROM related_items WHERE id = ?", (TARGET,)) == 0
+    report = projection_residue(upper, TARGET, home=home)
+    assert all(c["residue"] is False for c in _checks(report, "bm25s")), report
+    assert report["clean"] is True, report
+
+
+def test_canonical_spelling_keeps_the_earlier_key(tmp_path: Path) -> None:
+    """Supplement 1 guard: a vault named in its stored spelling keeps its key."""
+
+    from memfw_adapter_bm25s import store as bm25s_store
+
+    vault = tmp_path / "vault"
+    vault.mkdir()
+    resolved = str(vault.resolve())
+    earlier = hashlib.sha256(resolved.encode("utf-8")).hexdigest()[:24]
+    assert local_data.vault_key(vault) == earlier == bm25s_store.vault_key(vault)
+    assert cascade.bm25s_index_dir(vault).name == earlier

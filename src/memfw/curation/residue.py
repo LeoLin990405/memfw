@@ -61,8 +61,10 @@ related or catalog location that cannot be inspected (an error other than
 ``ENOENT``), and a registry that cannot be read or parsed, give a check with
 ``error: "unverified"`` and a fixed ``reason`` (``permission_denied``,
 ``os_error``, ``parse_error``): never clean. ``.tmp-*`` directories a killed
-bm25s build left are checked like builds and never removed.
-Explicit options add a conversation worker state
+bm25s build left are checked like builds and never removed. Stores keyed by
+the vault are looked up under its canonical key and, when the vault is named
+in another letter case, the key of that spelling too
+(:func:`memfw.storage.cascade.vault_keys`). Explicit options add a conversation worker state
 (``summaries``: reported as ``retained``, never residue), a handoff directory
 (``handoff``) and OKF export directories (``okf_export``); those match the id
 as a whole token. With the switch off the report has the earlier shape and
@@ -747,6 +749,13 @@ def projection_residue(
     used = {"used": ("used", "memory_id = ?", (memory_id,))}
     corroboration = [corroboration_path(repository.root, home=home)]
     usage = [usage_path(repository.root, home=home)]
+    if enabled:
+        # With the switch on, a projection left under the legacy (as-spelled)
+        # vault key is checked too when that key differs.
+        for paths, kind in ((corroboration, "corroboration"), (usage, "usage")):
+            current = paths[0]
+            for plain in derived.projection_paths(repository.root, kind, home)[1:]:
+                paths.append(current.with_name(plain.name))
     stores: list[tuple[str, Path, dict[str, tuple[str, str, tuple[Any, ...]]]]] = [
         ("corroboration", path, mentions) for path in corroboration
     ]

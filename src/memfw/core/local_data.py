@@ -10,7 +10,8 @@ local data directory under the home directory, keyed by the vault::
     ~/.local/share/memfw/<kind>/<key>.sqlite3
 
 ``<key>`` is :func:`vault_key`: the first 24 hex digits of the sha256 of the
-vault's resolved path. The home directory is ``Path.home()`` (the ``HOME``
+vault's resolved path, in the file system's stored letter case
+(:func:`canonical_path`). The home directory is ``Path.home()`` (the ``HOME``
 environment variable on POSIX) unless a caller passes ``home``. The usage
 projection (``memfw.usage``, kind ``usage``), the typed-edge projection
 (``memfw.edges``, kind ``edges``) and the corroboration projection
@@ -53,6 +54,7 @@ import os
 import re
 import stat
 import time
+import unicodedata
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager, ExitStack, contextmanager
 from dataclasses import dataclass
@@ -69,8 +71,58 @@ DATA_ROOT: Final = Path(".local") / "share" / "memfw"
 _KIND: Final = re.compile(r"^[a-z][a-z0-9_-]{0,31}$")
 
 
+def canonical_path(path: Path | str) -> str:
+    """``path`` resolved, in the file system's own spelling where that can be read.
+
+    ``Path.resolve`` keeps the caller's letter case, so on a case-insensitive
+    file system (APFS, HFS+) ``/Vault`` and ``/vault`` resolve to different
+    strings for the same directory. Where ``fcntl.F_GETPATH`` exists (macOS)
+    the stored spelling is read from an open descriptor and used, but only
+    when it differs from the resolved path by letter case or Unicode
+    normalisation alone; anything else (no such call, the path cannot be
+    opened, any other difference) keeps the resolved path. A path already in
+    its stored spelling is returned unchanged, so keys derived from it do not
+    move.
+    """
+
+    resolved = str(Path(path).expanduser().resolve())
+    try:
+        import fcntl
+    except ImportError:  # pragma: no cover - not POSIX
+        return resolved
+    getpath = getattr(fcntl, "F_GETPATH", None)
+    if getpath is None:
+        return resolved
+    try:
+        descriptor = os.open(resolved, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
+        try:
+            raw = fcntl.fcntl(descriptor, getpath, bytes(1024))
+        finally:
+            os.close(descriptor)
+    except (OSError, ValueError):
+        return resolved
+    stored = os.fsdecode(raw.split(b"\0", 1)[0])
+    if stored != resolved and _fold(stored) == _fold(resolved):
+        return stored
+    return resolved
+
+
+def _fold(text: str) -> str:
+    return unicodedata.normalize("NFC", text).casefold()
+
+
 def vault_key(root: Path | str) -> str:
-    """The first 24 hex digits of sha256 of the vault's resolved path."""
+    """The first 24 hex digits of sha256 of the vault's canonical path (:func:`canonical_path`).
+
+    The same as :func:`legacy_vault_key` unless the vault was named in
+    another letter case than its stored spelling.
+    """
+
+    return hashlib.sha256(canonical_path(root).encode("utf-8")).hexdigest()[:24]
+
+
+def legacy_vault_key(root: Path | str) -> str:
+    """The key of releases up to 0.8.2: sha256 of the resolved path as spelled by the caller."""
 
     resolved = str(Path(root).expanduser().resolve())
     return hashlib.sha256(resolved.encode("utf-8")).hexdigest()[:24]
@@ -388,7 +440,7 @@ def vault_identity(host: VaultHost, *, config: Mapping[str, Any] | None = None) 
         genesis = _first_line_hash(host.events_path)
     if genesis is None:
         genesis = _genesis_from_log(host)
-    return VaultIdentity(str(Path(host.root).resolve()), vault_id, genesis)
+    return VaultIdentity(canonical_path(host.root), vault_id, genesis)
 
 
 __all__ = [
