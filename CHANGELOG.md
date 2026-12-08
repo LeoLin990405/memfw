@@ -204,7 +204,8 @@ stay byte-for-byte those of 0.8.1, except:
     worker past its deadline, and the next request then reports
     `source_busy:memory` (M1);
   - the worker checks its deadline only before each file, so it can end one
-    file late and an immediate retry can see `source_busy:memory_labels` (M2);
+    file late, and under the default `max_inflight: 1` an immediate retry can
+    see `source_busy:memory` with no memory rows at all (M2);
   - the pending-transaction check runs after a failed read: if the write ends
     in between, labels are silently fewer and `degraded` stays empty (M5,
     the race left by the developer);
