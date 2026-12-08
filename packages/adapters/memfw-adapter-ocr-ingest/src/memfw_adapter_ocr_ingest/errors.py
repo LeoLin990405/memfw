@@ -81,8 +81,17 @@ def _sanitize_tool_name(tool: str | None) -> str | None:
     return None
 
 
+_MAX_RPC_CODE: Final[int] = 2**63 - 1
+
+
 def _sanitize_rpc_code(rpc_code: int | None) -> int | None:
-    if not isinstance(rpc_code, bool) and isinstance(rpc_code, int):
+    # JSON-RPC codes are small integers; a longer one is dropped from the error
+    # line rather than printed digit by digit (M-5).
+    if (
+        not isinstance(rpc_code, bool)
+        and isinstance(rpc_code, int)
+        and -_MAX_RPC_CODE - 1 <= rpc_code <= _MAX_RPC_CODE
+    ):
         return rpc_code
     return None
 

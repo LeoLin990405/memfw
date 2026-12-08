@@ -6,6 +6,7 @@ import math
 import os
 import re
 import stat
+import threading
 import unicodedata
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
@@ -114,7 +115,9 @@ def _validate_positive_finite(value: object) -> float:
     if isinstance(value, bool) or not isinstance(value, int | float):
         raise OcrIngestError(INVALID_CONFIG, exit_code=2)
     result = float(value)
-    if not math.isfinite(result) or result <= 0.0:
+    # Longer than threading.TIMEOUT_MAX cannot be waited on; it is a bad
+    # setting (exit 2), not an internal error later (M-5).
+    if not math.isfinite(result) or result <= 0.0 or result > threading.TIMEOUT_MAX:
         raise OcrIngestError(INVALID_CONFIG, exit_code=2)
     return result
 

@@ -53,12 +53,28 @@ def parse_stdio_frame(line: bytes) -> dict[str, Any] | None:
     else:
         body = stripped
     try:
-        parsed = json.loads(body)
+        parsed = json.loads(body, parse_int=_bounded_int)
     except ValueError:
         return None
     if not isinstance(parsed, dict):
         return None
     return parsed
+
+
+_MAX_INT_DIGITS = 64
+
+
+def _bounded_int(text: str) -> int | None:
+    """JSON integers longer than 64 digits decode as ``null`` instead of raising.
+
+    Python refuses to convert integers over 4300 digits; without this bound one
+    such number (e.g. an error ``code``) made the whole reply look like noise,
+    so the caller waited for its timeout instead of seeing the error.
+    """
+
+    if len(text.lstrip("-")) > _MAX_INT_DIGITS:
+        return None
+    return int(text)
 
 
 def _try_parse_json_container(text: str) -> dict[str, Any] | list[Any] | None:

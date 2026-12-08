@@ -55,3 +55,35 @@ def test_m7_server_argv_keeps_a_literal_double_dash() -> None:
     ns = parse_args(["add", "x.pdf", "--server-command", "bin", "--title", "T", "--"])
     assert ns.server_command == ("bin", "--title", "T", "--")
     assert ns.title is None
+
+
+def test_m5_job_timeout_beyond_timeout_max_is_invalid_config(tmp_path: Path) -> None:
+    """Audit M-5: --job-timeout over threading.TIMEOUT_MAX is a usage error (exit 2)."""
+
+    import threading
+
+    from memfw_adapter_ocr_ingest.cli import main
+
+    src = tmp_path / "x.pdf"
+    src.write_bytes(b"%PDF-1.4 synthetic\n")
+    big = str(threading.TIMEOUT_MAX * 10)
+    rc = main(
+        ["add", str(src), "--candidates-dir", str(tmp_path / "c"), "--job-timeout", big]
+        + ["--server-command", sys.executable, "-c", "pass"]
+    )
+    assert rc == 2
+    assert not (tmp_path / "c").exists()
+
+
+def test_m5_huge_rpc_codes_do_not_reach_the_error_line_or_hide_the_reply() -> None:
+    """Audit M-5: a 5000-digit JSON-RPC code is dropped, the reply still parses."""
+
+    from memfw_mcp_stdio.parsing import parse_stdio_frame
+
+    huge = "9" * 5000
+    frame = ('{"jsonrpc":"2.0","id":3,"error":{"code":' + huge + ',"message":"x"}}\n').encode()
+    msg = parse_stdio_frame(frame)
+    assert msg is not None and msg["id"] == 3 and msg["error"]["code"] is None
+    err = OcrIngestError("tool_error", tool="ocr_pdf", rpc_code=10**80)
+    assert err.format_stderr_line() == "error: tool_error tool=ocr_pdf"
+    assert OcrIngestError("tool_error", rpc_code=-32000).rpc_code == -32000
