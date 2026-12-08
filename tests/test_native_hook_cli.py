@@ -479,3 +479,33 @@ def test_state_path_cannot_be_inside_native_agent_root(
     _error(result, "internal", b"")
     assert not native_path.parent.exists()
     assert not fallback.exists()
+
+
+def test_closed_stdin_is_treated_as_no_session_ref(isolated: tuple[Path, Path]) -> None:
+    """M1: a host that starts the hook with fd 0 closed leaves ``sys.stdin`` None."""
+
+    vault, state = isolated
+    run = subprocess.run(
+        [
+            "/bin/sh",
+            "-c",
+            'exec "$@" <&-',
+            "sh",
+            str(BIN),
+            "hook",
+            "closing",
+            "--agent",
+            "test-agent",
+            "--root",
+            str(vault),
+            "--session-from-stdin",
+            "session_id",
+        ],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        check=False,
+        timeout=30,
+    )
+    assert (run.returncode, run.stderr) == (0, b"")
+    assert run.stdout.count(b"evidence: (none)") == 3
+    assert not state.exists()

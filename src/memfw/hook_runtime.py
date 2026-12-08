@@ -148,9 +148,11 @@ def _bounds(options: dict[str, str]) -> tuple[int, frozenset[str]]:
 
 
 def _read_stdin(key: str, until: float) -> object:
-    if sys.stdin.isatty():
-        return None
     try:
+        # A host may start the hook with fd 0 closed, leaving ``sys.stdin`` None.
+        # That is the same as giving no session_ref, not a hook failure.
+        if sys.stdin is None or sys.stdin.isatty():
+            return None
         fd = sys.stdin.fileno()
         snapshot = bytearray()
         while len(snapshot) <= _STDIN_LIMIT:
