@@ -98,6 +98,20 @@ projections out of the vault; see the 0.4.0
   another vault's (usage, bm25s, registered files carry no vault path) is never changed, but
   when it lists the memory the delete's stderr line names its store and `forget residue`
   reports it as residue with `origin: "other_key"`, `detail: "vault key <key>"` and a remedy.
+  Every read of that scan goes through the same helper: a store, directory or registry under
+  another key that cannot be read (a file or directory without permission, a registry that is
+  not JSON, a corroboration file that lists the memory but whose recorded vault path cannot be
+  read, a symlink where a store belongs) fails the step and is reported with
+  `origin: "other_key"`, `error: "unverified"`, its `reason` and a remedy; it is never skipped
+  and never changed.
+- A recorded-store registry kept aside as `<registry>.corrupt-*` that cannot be read is named
+  in `forget residue` (`detail: "registry backup <file name>"`) with a remedy that says what to
+  do with it (repair it and run the check again, or remove it once none of the stores it lists
+  holds the memory) instead of `memfw memory-related-build`. Two registries kept aside in the
+  same instant get distinct names (`-1`, `-2`, ...) instead of the second replacing the first.
+- `forget residue --related-db '~nosuchuser/x'` (or `--catalog-db`) reports the option
+  `unreadable` with `reason: "os_error"` and one stderr line instead of a traceback. With the
+  switch on, a closed memory whose index state cannot be read carries the read's `reason`.
 - Candidate files are treated as untrusted: a file under `_candidates/` larger than 4 MiB, a
   YAML cycle, alias bomb or merge key (`<<`), or deeply nested JSON is reported as unreadable
   instead of hanging a delete or crashing `forget residue`.
@@ -150,8 +164,8 @@ projections out of the vault; see the 0.4.0
   symlink to an unrecorded store keeps the delete step failed and `forget residue` unverified
   until the link is replaced by the file or the target is recorded by a build.
 - A delete with a file in the vault that cannot be read fails before the commit with a Python
-  traceback that shows paths (`storage/transactions.py`, outside this change; to be fixed in
-  0.8.3). Nothing is deleted.
+  traceback that shows paths (seen on Python 3.11; `storage/transactions.py`, outside this
+  change; to be fixed in 0.8.3). Nothing is deleted.
 - `forget residue` with the switch on and a vault named in another letter case lists the
   corroboration and usage checks twice (canonical key and the key of that spelling).
 - Spec and implementation still differ on details the spec maintainer will settle: a
@@ -172,10 +186,61 @@ projections out of the vault; see the 0.4.0
   files that an earlier release wrote under the key of another spelling of this vault carry
   no vault path, so a delete cannot prove they are this vault's: it leaves them unchanged and
   fails the step, and `forget residue` reports each one that lists the memory (`other_key`)
-  until it is removed by hand. The same report appears for a copy of this vault elsewhere on
-  the machine that still holds the memory. Under another vault key, a store that cannot be
-  read is skipped (it is not known to be this vault's). An unmounted volume holding a
-  recorded store reads as "no file" (`ENOENT`), not `unverified`.
+  until it is removed by hand (steps below). An unmounted volume holding a recorded store
+  reads as "no file" (`ENOENT`), not `unverified`.
+- `other_key` reports are broader than "this vault under another spelling": any other vault on
+  the machine whose corroboration, usage, bm25s or recorded stores list a memory with the same
+  id keeps this vault's `forget residue` not clean (a `cp -R` copy of the vault, or an
+  independent vault given the same `--id`), even a vault that never had the memory (state
+  `absent`). `detail` gives only the key hash, not which vault it is, and the remedy tells to
+  delete the memory "there" without a way to look it up; confirm which vault owns the key
+  first (see the cleanup steps). Any store under another key that cannot be read (another
+  vault's file left without permission, say) keeps every deleted memory of this vault
+  `unverified` until it is readable again. Failing closed was chosen over reporting clean.
+- Removing a `.corrupt-*` registry backup stops the stores it listed from being checked: if one
+  of them still holds the memory, `forget residue` then reports clean. Check (or rebuild) the
+  stores the backup lists before removing it; the build's stderr line says so.
+- A registry that cannot be written (not unreadable: for example a file made immutable with
+  `chflags uchg`, or a directory that cannot be locked) makes `memory-related-build --related-db`
+  and `catalog build --db` skip recording the store silently (debug log only); later deletes do
+  not clean that store and `forget residue` does not check it unless named with an option.
+- A `vault.yaml` that cannot be read or parsed turns the switch on (fail closed). For a vault
+  named in another letter case that then differs from 0.8.2 builds before this change: the
+  registry file name and the extra corroboration and usage checks follow the canonical key.
+  The delete itself stops on the configuration error and nothing is deleted.
+- In tests, `tests/real_home_guard` refuses reads of the real home: a test that runs
+  `forget residue` for a forgotten memory without its own `HOME`, on a machine whose real
+  `~/.local/share/memfw` has projection, registry or bm25s directories, now sees those as
+  `other_key` `unverified` (the scan used to skip what it could not read). Run such tests with
+  an isolated `HOME`, as `inbox/bin/full-run.py` and CI do.
+
+#### Cleaning up `other_key` stores by hand
+
+The cascade never changes a store under another key that it cannot prove is this vault's
+(only corroboration records the vault path). For each check that `memfw forget residue <id>
+-r <vault>` reports with `origin: "other_key"`:
+
+1. Find out whose key it is. `detail` is `vault key <key>`, 24 hex digits: the first 24 hex
+   digits of the SHA-256 of a vault path as it was spelled, resolved. For an old spelling of
+   this vault: `python3 -c 'import hashlib,os,sys; print(hashlib.sha256(os.path.realpath(sys.argv[1]).encode()).hexdigest()[:24])' /path/as/SPELLED`.
+   If it matches none of this vault's spellings, it is another vault's: delete the memory in
+   that vault (or leave it, accepting the report) and do not touch its files.
+2. When it is this vault's old key (paths below under the cache root `~/.local/share/memfw`, or
+   `MEMFW_CACHE_DIR`):
+   - `usage`: `usage/<key>.sqlite3` holds signals only; remove the file.
+   - `corroboration` (reported only when it could not be read): make it readable and run the
+     check again, or remove `corroboration/<key>.sqlite3` and run `memfw corroboration rebuild`.
+   - `bm25s`: remove `~/.local/share/memfw/adapters/bm25s/<key>/` (always under the home
+     directory) and run `memfw-adapter-bm25s --vault <vault> build`.
+   - `related` / `catalog`: the files are listed in `derived/<key>.json`. Rebuild each with
+     `memfw memory-related-build -r <vault> --related-db <file>` or `memfw catalog build --root
+     <vault> --db <file>` (this records it under the current key), then remove
+     `derived/<key>.json`. If that registry is the one reported `unverified`, open it first:
+     it lists the files to rebuild.
+3. For `error: "unverified"` the store could not be read: fix the permission (or replace the
+   symlink with the file) first, then run the check again; it then reports what the store
+   holds.
+4. Run `memfw forget residue <id> -r <vault>` again until it is clean.
 - Only the CLI entry points print the stderr line; deletes through MCP, HTTP or budget
   enforcement outside the CLI cascade the same way but report a failed step only in the
   debug log (run `memfw forget residue <id>` to check).

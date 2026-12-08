@@ -71,7 +71,9 @@ directory and its age). Stores keyed by the vault are looked up under its
 canonical key and the key of the spelling used now
 (:func:`memfw.storage.cascade.vault_keys`); for a forgotten memory, a store
 under any other key that lists it is reported with ``origin: "other_key"``
-(:func:`memfw.storage.cascade.other_key_stores`). Explicit options add a conversation worker state
+(:func:`memfw.storage.cascade.other_key_stores`), and one there that cannot
+be read with ``origin: "other_key"``, ``error: "unverified"`` and its
+``reason`` (never skipped). Explicit options add a conversation worker state
 (``summaries``: reported as ``retained``, never residue), a handoff directory
 (``handoff``) and OKF export directories (``okf_export``); those match the id
 as a whole token. With the switch off the report has the earlier shape and
