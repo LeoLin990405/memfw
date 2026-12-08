@@ -147,6 +147,18 @@ stay byte-for-byte those of 0.8.1, except the new help rows `memfw hook`,
   - one malformed tombstone row makes admission fail closed as a whole;
   - closing may cite an expired memory seen in the session history, while the
     summary and search do not count expired entries.
+- One `vault.yaml` read per request (0.8.1 fix A) covers memory search, Fleet
+  recall and `tools/list`, as the 0.8.1 upgrade notes say. The new 0.8.2 paths
+  (all off by default) still read `vault.yaml` more than once in one request:
+  `memory_context` with `runtime.context.extended` (`phase="closing"`, the
+  `task`, `recall` and `working` slots), the `working_update` /
+  `working_read` tools and a handoff with the working graph attached. When
+  `vault.yaml` is replaced or becomes unreadable in the middle of such a
+  request, it can fail with `config_error` or `unknown slot` instead of
+  finishing on the configuration it started with, and the `task` slot can use
+  the newer file while the rest of the request uses the older one. Failures
+  are fail-closed (nothing hidden is shown). Wiring these paths to the request
+  snapshot is a separate change after 0.8.2 (integration audit int082a I-2).
 - Working graph (`add-session-working-graph`, off by default): the snapshot
   read path loads the whole store into memory (about four times its size);
   the closing read budget is shared with the history stage.
