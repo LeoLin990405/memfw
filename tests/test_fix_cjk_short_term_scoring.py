@@ -231,7 +231,7 @@ def test_index_file_is_not_written(tmp_path: Path) -> None:
 
 
 def test_bm25_rank_formula() -> None:
-    rows = [(1, "", "迁移迁移", ""), (2, "", "AI ai 迁移", "")]
+    rows = [(1, "\n迁移迁移\n", 6), (2, "\nai ai 迁移\n", 10)]
     ranked = cjk_scoring.bm25_rank(rows, ["迁移", "AI"], total=4, average_length=6.0, limit=5)
     import math
 

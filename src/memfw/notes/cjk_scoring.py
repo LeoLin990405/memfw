@@ -21,8 +21,9 @@ The score (k1=1.2, b=0.75, the constants of ``BM25Scorer`` and
 * ``N``: admitted sections; ``avgdl``: their mean ``length(T)`` where
   ``T = heading || ' ' || content || ' ' || title``;
 * ``df(t)``: candidate sections containing ``t``; ``tf(t)``: non-overlapping
-  occurrences of ``t`` (ASCII-case-insensitive, like ``short_terms_clause``),
-  counted per field and summed, so a term never matches across two fields;
+  occurrences of ``t`` (ASCII-case-insensitive, like ``short_terms_clause``)
+  in the fields joined by a newline, which no query term contains, so a
+  term never matches across two fields;
 * ``idf(t) = ln(1 + (N - df + 0.5) / (df + 0.5))``;
   ``score = sum idf * tf * (k1 + 1) / (tf + k1 * (1 - b + b * dl / avgdl))``.
 """
@@ -127,43 +128,41 @@ def joint_terms(long_terms: Sequence[str], short_terms: Sequence[str]) -> list[s
 
 
 def bm25_rank(
-    rows: Sequence[tuple[int, str, str, str]],
+    rows: Sequence[tuple[int, str, int]],
     terms: Sequence[str],
     *,
     total: int,
     average_length: float,
     limit: int,
 ) -> list[tuple[int, float]]:
-    """``[(section_id, -score)]`` for candidate ``rows`` ``(id, heading, content, title)``.
+    """``[(section_id, -score)]`` for candidate ``rows`` ``(id, text, dl)``.
 
-    Ordered by ``(-score, section_id)`` and cut to ``limit``; ``total`` and
+    ``text`` is the section's heading, content and title, ASCII-lowercased and
+    joined by ``\\n`` (a query term never contains a newline, so no term
+    matches across two fields); ``dl`` is ``length(T)``. Ordered by
+    ``(-score, section_id)`` and cut to ``limit``; ``total`` and
     ``average_length`` are ``N`` and ``avgdl`` over the admitted sections.
     """
 
-    needles = [ascii_lower(term) for term in terms]
-    counts: list[tuple[int, int, list[int]]] = []
+    needles = [ascii_lower(term) for term in terms if term and "\n" not in term]
+    counted: list[tuple[int, int, list[int]]] = []
     document_frequency = [0] * len(needles)
-    for section_id, heading, content, title in rows:
-        fields = (ascii_lower(heading), ascii_lower(content), ascii_lower(title))
-        frequencies = [
-            sum(field.count(needle) for field in fields) if needle else 0 for needle in needles
-        ]
+    for section_id, text, length in rows:
+        frequencies = [text.count(needle) for needle in needles]
         for position, frequency in enumerate(frequencies):
             if frequency:
                 document_frequency[position] += 1
-        length = len(heading) + len(content) + len(title) + 2
-        counts.append((section_id, length, frequencies))
-    idf = [
-        math.log(1.0 + (total - df + 0.5) / (df + 0.5)) for df in document_frequency
-    ]
+        counted.append((section_id, length, frequencies))
+    idf = [math.log(1.0 + (total - df + 0.5) / (df + 0.5)) for df in document_frequency]
     average = average_length if average_length > 0 else 1.0
+    k1_plus_1 = BM25_K1 + 1.0
     scored: list[tuple[float, int]] = []
-    for section_id, length, frequencies in counts:
+    for section_id, length, frequencies in counted:
         norm = BM25_K1 * (1.0 - BM25_B + BM25_B * length / average)
         score = 0.0
-        for position, frequency in enumerate(frequencies):
+        for weight, frequency in zip(idf, frequencies, strict=True):
             if frequency:
-                score += idf[position] * frequency * (BM25_K1 + 1.0) / (frequency + norm)
+                score += weight * frequency * k1_plus_1 / (frequency + norm)
         scored.append((-score, section_id))
     scored.sort()
     return [(section_id, negative) for negative, section_id in scored[: max(0, limit)]]
@@ -189,35 +188,36 @@ def joint_search(
     admits. A database error propagates; the caller falls back.
     """
 
-    fields = "s.id AS id, s.heading AS heading, s.content AS content, n.title AS title"
-    found: dict[int, tuple[int, str, str, str]] = {}
-
-    def keep(cursor: sqlite3.Cursor | None) -> None:
-        if cursor is None:
-            return
-        for row in cursor.fetchall():
-            section_id = int(row[0])
-            if section_id not in found:
-                found[section_id] = (
-                    section_id, str(row[1] or ""), str(row[2] or ""), str(row[3] or ""),
-                )
-
+    # SQLite's lower() folds ASCII only, like ``short_terms_clause``.
+    fields = (
+        "s.id, lower(s.heading) || char(10) || lower(s.content) || char(10) || lower(n.title), "
+        "length(s.heading) + length(s.content) + length(n.title) + 2"
+    )
+    clause, parameters = short_clause(["s.heading", "s.content", "n.title"], list(short_terms))
+    base = f"SELECT {fields} FROM sections s JOIN notes n ON n.id=s.note_id WHERE "
+    cursor: sqlite3.Cursor | None
     if long_terms:
+        # One pass: long-term FTS matches OR short-term substring matches.
         expression = " OR ".join('"' + term.replace('"', '""') + '"' for term in long_terms)
         sql = (
-            f"SELECT {fields} FROM sections_fts f JOIN sections s ON s.id=f.rowid "
-            "JOIN notes n ON n.id=s.note_id WHERE sections_fts MATCH ?" + where_suffix
+            base + "(s.id IN (SELECT rowid FROM sections_fts WHERE sections_fts MATCH ?) OR "
+            + clause + ")" + where_suffix
         )
-        keep(run_match(expression, lambda expr: connection.execute(
-            sql, (expr, *where_parameters),
-        )))
-    if short_terms:
-        clause, parameters = short_clause(["s.heading", "s.content", "n.title"], list(short_terms))
-        keep(connection.execute(
-            f"SELECT {fields} FROM sections s JOIN notes n ON n.id=s.note_id WHERE "
-            + clause + where_suffix,
-            (*parameters, *where_parameters),
+        cursor = run_match(expression, lambda expr: connection.execute(
+            sql, (expr, *parameters, *where_parameters),
         ))
+        if cursor is None:
+            # The FTS expression sanitized to nothing: the short terms alone,
+            # as the original path then has no long-term hits either.
+            cursor = connection.execute(
+                base + clause + where_suffix, (*parameters, *where_parameters),
+            )
+    else:
+        cursor = connection.execute(base + clause + where_suffix, (*parameters, *where_parameters))
+    found = {
+        int(section_id): (int(section_id), str(text or ""), int(length or 0))
+        for section_id, text, length in cursor.fetchall()
+    }
     if not found:
         return []
     stats = connection.execute(
