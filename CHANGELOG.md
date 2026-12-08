@@ -195,6 +195,19 @@ projections out of the vault; see the 0.4.0
 - `x-memfw-*` concept extension fields are stored on `okf_import.x_memfw` on
   purpose. They stay with the candidate. They are not unknown fields, and
   they are not dropped.
+- A Fleet progress request without `since` now runs one extra wide memory
+  search on the request thread before the page is cut. On a 300-event vault
+  the median rose from 1.03 s to 1.39 s. With a slow provider the candidate
+  search can time out, so memory hits are lost and later requests can see
+  `fts: busy` until the abandoned search ends. Both cases are reported as
+  degraded; nothing private leaks. 0.8.x will let the kernel return the 50
+  candidates directly and drop the extra search.
+- When a vault holds only events and the first event search fails, Fleet
+  progress can drop those events without a degraded reason. This was present
+  before 0.8.1.
+- With more than one recall provider configured, progress may use one
+  candidate group instead of merging both, and can miss events. The default
+  configuration has one provider, and this was not reproduced.
 
 ## [0.8.0] — 2026-12-01
 
