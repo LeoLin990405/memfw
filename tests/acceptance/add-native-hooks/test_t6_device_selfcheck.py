@@ -751,12 +751,15 @@ def test_interpreter_syntax_warnings_come_from_a_cold_bytecode_cache(tmp_path: P
         "--version", home=home, extra_env={"PYTHONPYCACHEPREFIX": str(prefix)}, cwd=tmp_path
     )
     assert cold.returncode == 0 and cold.stdout.strip(), cold.explain()
+    cold_is_silent = False
     if sys.version_info >= (3, 12):
-        if "SyntaxWarning" not in cold.stderr:
-            # 0.8.2 integration: since 0.8.1 `memfw --version` no longer imports
-            # the package that ships the invalid escapes (jieba), so a cold
-            # cache prints nothing here; the hazard this test shows is absent.
-            pytest.skip("memfw --version compiles no warning-emitting package on this build")
+        # 0.8.2 integration (audit int082a M-3): since 0.8.1 `memfw --version` no
+        # longer imports the package that ships the invalid escapes (jieba), so a
+        # cold cache may print nothing at all; the hazard is then absent and the
+        # test skips, but only after the warm run below is checked. Any other
+        # stderr output still has to be the interpreter's SyntaxWarning.
+        cold_is_silent = cold.stderr == ""
+    if sys.version_info >= (3, 12) and not cold_is_silent:
         assert "SyntaxWarning" in cold.stderr, (
             "expected the interpreter's SyntaxWarning on a cold cache:\n" + cold.explain()
         )
@@ -782,6 +785,11 @@ def test_interpreter_syntax_warnings_come_from_a_cold_bytecode_cache(tmp_path: P
     )
     assert warm.returncode == 0, warm.explain()
     assert warm.stderr == "", f"still warning after compileall:\n{warm.explain()}"
+    if cold_is_silent:
+        pytest.skip(
+            "cold `memfw --version` printed nothing: this build compiles no "
+            "warning-emitting third-party package (warm run checked)"
+        )
 
 
 def test_session_warm_up_leaves_no_interpreter_warning(harness: Any) -> None:
