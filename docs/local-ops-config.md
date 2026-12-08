@@ -35,6 +35,16 @@ No personal username, email, hostname, or absolute path is ever hardcoded as a d
   location and supports existing cache links outside the vault. Projections
   check the filesystem identity of their actual destination directory before
   any creation or mode change. This check also covers case-insensitive volumes.
+  The working graph store (`runtime.working.enabled`, off by default) uses the
+  same data root: `<data root>/working/<vault key>.sqlite3`. Symlinks at or
+  above the default data root (for example `~/.local` or
+  `~/.local/share/memfw` linked to another disk) are followed, as for the other
+  projections, as long as the resolved location is outside the vault. Below
+  the resolved data root nothing is followed: a `working` that is a symlink or
+  not a directory, a store file that is a symlink, a data root inside the
+  vault, or an invalid `MEMFW_CACHE_DIR` makes the store unavailable
+  (`store_unavailable`; in `memory_context` only the `working` slot degrades).
+  The native hooks' usage reads do not take `MEMFW_CACHE_DIR` into account.
 
 ### `vault.yaml` Keys
 
