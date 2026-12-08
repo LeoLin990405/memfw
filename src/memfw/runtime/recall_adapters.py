@@ -494,7 +494,7 @@ def load_adapters_isolated(
                 "duplicate_name",
             )
             continue
-        names.add(identity)
+        names.add(str(identity))
         if name == "qmd-notes":
             provider = NoteKeywordProvider(provider)
         loaded.append(
