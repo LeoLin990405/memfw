@@ -346,6 +346,8 @@ class Runtime:
         record_access: bool | None = None,
         usage_sink: UsageSink | None = None,
         clearance: frozenset[str] | None = None,
+        legacy_privacy_snapshot: str | None = None,
+        preserve_privacy_presence: bool = False,
         context_current: bool | None = None,
         embedding_allow_remote: bool | None = None,
         lifecycle_source: Path | None = None,
@@ -381,6 +383,8 @@ class Runtime:
         #: Privacy levels this interface may return (MM0). ``None`` filters
         #: nothing, the behaviour before MM0.
         self.clearance = clearance
+        self._legacy_privacy_snapshot = legacy_privacy_snapshot
+        self._preserve_privacy_presence = preserve_privacy_presence
         self.allowed_sources = allowed_sources
         self.embedder = embedder
         self.entity_enabled = entity_enabled
@@ -521,15 +525,16 @@ class Runtime:
             raise ValueError("memory is not visible in this tenant")
 
     def _legacy_legacy_privacy(self) -> str:
-        """The vault's ``legacy_privacy_default``, re-read when ``vault.yaml`` changes."""
+        """Use the supplied snapshot, otherwise re-read the default when vault.yaml changes."""
 
+        if self._legacy_privacy_snapshot is not None:
+            return self._legacy_privacy_snapshot
         return legacy_default_from_config(self.vault_yaml_snapshot().checked_config())
 
     def vault_yaml_snapshot(
         self, root: Path | None = None, *, startup_snapshot: VaultYamlSnapshot | None = None,
     ) -> VaultYamlSnapshot:
         """Share a parsed generation after checking file identity and readability."""
-
         try:
             root = (self.root if root is None else root).expanduser().resolve()
         except (OSError, RuntimeError, ValueError):
@@ -583,8 +588,11 @@ class Runtime:
             return True
         legacy = (
             self.legacy_privacy()
-            if vault_yaml is None
+            if vault_yaml is None or self._legacy_privacy_snapshot is not None
             else legacy_default_from_config(vault_yaml.checked_config())
+        )
+        present = (
+            "privacy" in document.model_fields_set if self._preserve_privacy_presence else None
         )
         try:
             from memfw.core.catalog_admit import admit_document_privacy
@@ -592,6 +600,7 @@ class Runtime:
             level = effective_level(
                 document.privacy,
                 document.tags,
+                present=present,
                 legacy=legacy,
                 sensitivity=document.top_level_sensitivity,
             )
@@ -600,6 +609,7 @@ class Runtime:
             document,
             clearance=self.clearance,
             legacy_privacy=legacy,
+            present=present,
         )
 
     # --- runtime options and memory_used (C5, C6) ------------------------------
@@ -849,6 +859,7 @@ class Runtime:
                 allowed_sources=self.allowed_sources,
                 clearance=self.clearance,
                 legacy_privacy=legacy,
+                preserve_privacy_presence=self._preserve_privacy_presence,
                 policy_name="compat_fts",
                 exclude_change_events=False,
             ):
@@ -3073,6 +3084,7 @@ class Runtime:
                     allowed_sources=allowed_sources,
                     clearance=clearance,
                     legacy_privacy=legacy,
+                    preserve_privacy_presence=self._preserve_privacy_presence,
                     policy_name="compat_fts",
                     exclude_change_events=True,
                     require_current=True,
@@ -3183,6 +3195,7 @@ class Runtime:
                 allowed_sources=self.allowed_sources,
                 clearance=clearance,
                 legacy_privacy=legacy_privacy,
+                preserve_privacy_presence=self._preserve_privacy_presence,
                 policy_name=policy_name,
                 now=now,
                 lifecycle=lifecycle,
@@ -3441,6 +3454,7 @@ class Runtime:
         now: datetime,
         policy_name: str = "compat_fts",
         working_app_unpinned: bool = False,
+        record_metering: bool = True,
     ) -> dict[str, Any]:
         """Build the advisory ``phase="closing"`` writeback response (never writes vault)."""
 
@@ -3639,7 +3653,7 @@ class Runtime:
             invisible_task_ids=invisible_task_ids,
             max_cited_ids=MAX_CLOSING_CITED_IDS,
         )
-        if self.context_metering_enabled():
+        if record_metering and self.context_metering_enabled():
             # r22 I1: the one metering budget starts at this entry.
             closing_deadline = time.monotonic() + max(0.001, float(self.context_metering_timeout_s))
             try:
@@ -3762,6 +3776,7 @@ class Runtime:
         now: datetime | None = None,
         repository_factory: Callable[[], Repository] | None = None,
         vault_yaml: VaultYamlSnapshot | None = None,
+        record_metering: bool = True,
     ) -> dict[str, Any]:
         """Full ``memory_context`` entrypoint: validate first, then open vault and assemble.
 
@@ -3824,6 +3839,7 @@ class Runtime:
                 now=metering_now,
                 policy_name=checked.policy_name,
                 working_app_unpinned=working_app_unpinned,
+                record_metering=record_metering,
             )
         pack = self.context_pack(
             repository,
@@ -3838,17 +3854,18 @@ class Runtime:
             session_ref=checked.session_ref,
             working_app_unpinned=working_app_unpinned,
         )
-        self._record_context_metering(
-            repository,
-            pack=pack,
-            limit_tokens=int(limit_tokens),
-            slot_budgets=checked.slot_budgets,
-            phase=checked.phase,
-            session_ref=checked.session_ref,
-            app=app,
-            at=metering_now,
-            vault_yaml=snapshot,
-        )
+        if record_metering:
+            self._record_context_metering(
+                repository,
+                pack=pack,
+                limit_tokens=int(limit_tokens),
+                slot_budgets=checked.slot_budgets,
+                phase=checked.phase,
+                session_ref=checked.session_ref,
+                app=app,
+                at=metering_now,
+                vault_yaml=snapshot,
+            )
         if checked.if_version is not None and pack.pack_version == checked.if_version:
             payload: dict[str, Any] = {
                 "v": 2,

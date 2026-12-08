@@ -92,6 +92,9 @@ class MemoryAuthMeta:
     tenant: str = ""
     source: str = _DEFAULT_SOURCE
     privacy: str | None = None
+    #: Whether the frontmatter has a ``privacy`` key at all. Only a caller that
+    #: preserves presence (native hooks) treats an explicit null as unknown.
+    privacy_present: bool = True
     top_level_sensitivity: Any = None
     tags: tuple[str, ...] = ()
     kind: str | None = None
@@ -359,6 +362,7 @@ def read_memory_auth_meta(
         tenant=tenant,
         source=source,
         privacy=privacy,
+        privacy_present="privacy" in folded,
         top_level_sensitivity=folded.get("sensitivity"),
         tags=tags,
         kind=raw_kind,
@@ -539,6 +543,7 @@ def is_memory_auth_visible(
     lifecycle: Lifecycle | None = None,
     exclude_change_events: bool = True,
     require_current: bool = False,
+    preserve_privacy_presence: bool = False,
 ) -> bool:
     """Judge visibility strictly from ``MemoryAuthMeta`` without reading body or title.
 
@@ -560,9 +565,11 @@ def is_memory_auth_visible(
 
     # Always validate privacy values fail-closed, even when clearance is None
     # (local operator CLI), so an invalid privacy field is never treated as visible.
+    present = meta.privacy_present if preserve_privacy_presence else None
     level = effective_level(
         meta.privacy,
         meta.tags,
+        present=present,
         legacy=legacy_privacy,
         sensitivity=meta.top_level_sensitivity,
     )
@@ -581,6 +588,7 @@ def is_memory_auth_visible(
                 clearance=clearance,
                 legacy_privacy=legacy_privacy,
                 sensitivity=meta.top_level_sensitivity,
+                present=present,
             ):
                 return False
 
