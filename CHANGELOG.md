@@ -79,6 +79,11 @@ projections out of the vault; see the 0.4.0
   is narrowed by re-reading before the atomic replace, as `candidates-expire` does).
 - A JSON record with a `status` is marked as a whole: a claims batch that cites the deleted
   memory in one of its items is marked `target-deleted` entirely.
+- A candidate file just under the 4 MiB scan limit can take tens of seconds to parse before it
+  is reported unreadable, and there is no limit on the number of such files.
+- The vector owner rows trust the related file: an owner row edited by hand to name another
+  memory (digest unchanged) makes a delete keep the original memory's vector. A closed
+  (superseded) memory's vector is not counted by `forget residue` after a lexical rebuild.
 - Only the CLI entry points print the stderr line; deletes through MCP, HTTP or budget
   enforcement outside the CLI cascade the same way but report a failed step only in the
   debug log (run `memfw forget residue <id>` to check).
