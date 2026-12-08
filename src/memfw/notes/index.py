@@ -739,6 +739,11 @@ def _is_change_event_sql(tags_json: object, frontmatter: object) -> int:
 class NotesIndex:
     """SQLite-backed section index. All writes are explicit; search is read-only."""
 
+    #: Class defaults, so an instance made without ``__init__`` keeps the
+    #: original ``_fts_search`` path (``"off"``).
+    cjk_short_scoring: str = cjk_scoring.DEFAULT_CJK_SHORT_SCORING
+    cjk_short_scoring_failed: bool = False
+
     def __init__(
         self,
         db_path: Path | str,
