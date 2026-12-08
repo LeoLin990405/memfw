@@ -294,3 +294,28 @@ def test_unreadable_backup_names_itself_and_its_remedy(tmp_path: Path, home: Pat
             "memory-related-build" not in check["remedy"] and "remove the backup" in check["remedy"]
         )
     assert str(tmp_path) not in result.stdout
+
+
+def test_registry_kept_aside_twice_in_the_same_instant(
+    tmp_path: Path, home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """M-6: a second bad registry with the same timestamp replaced the first backup."""
+
+    repository = _vault(tmp_path)
+    monkeypatch.setattr(cascade, "_utc_stamp", lambda: "20261208T000000000000Z")
+    registry = cascade.registry_path(repository.root)
+    stores = [tmp_path / f"outside-{n}" / "rel.sqlite" for n in range(3)]
+    for store in stores:
+        store.parent.mkdir()
+        store.write_bytes(b"")
+    registry.parent.mkdir(parents=True)
+    registry.write_text("{first")
+    assert cascade.register_derived_store(repository.root, "related", stores[0])
+    registry.write_text("{second")
+    assert cascade.register_derived_store(repository.root, "related", stores[1])
+    kept = sorted(registry.parent.glob(registry.name + cascade.REGISTRY_CORRUPT_INFIX + "*"))
+    assert sorted(p.read_text() for p in kept) == ["{first", "{second"], [p.name for p in kept]
+    assert {p.name for p in kept} == {
+        registry.name + ".corrupt-20261208T000000000000Z",
+        registry.name + ".corrupt-20261208T000000000000Z-1",
+    }

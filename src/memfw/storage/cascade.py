@@ -76,6 +76,7 @@ process-wide.
 from __future__ import annotations
 
 import contextlib
+import errno
 import hashlib
 import json
 import logging
@@ -610,10 +611,8 @@ def register_derived_store_notice(
             try:
                 current = _read_registry(target, strict=True)
             except RegistryUnreadable as exc:
-                stamp = _utc_stamp()
-                kept = target.with_name(f"{target.name}{REGISTRY_CORRUPT_INFIX}{stamp}")
                 try:
-                    os.rename(target, kept)
+                    kept = _keep_aside(target, _utc_stamp())
                 except OSError:
                     return False, _registry_notice(exc.reason, None)
                 notice = _registry_notice(exc.reason, kept.name)
@@ -643,6 +642,49 @@ def register_derived_store_notice(
         _LOG.debug("could not register a derived %s store", kind)
         return False, notice
     return True, notice
+
+
+#: Suffixes tried after ``<registry>.corrupt-<time>`` when that name is taken.
+_KEEP_ASIDE_TRIES: Final = 1000
+
+
+def _keep_aside(target: Path, stamp: str) -> Path:
+    """Move ``target`` to a new ``<target>.corrupt-<stamp>[-<n>]``; the path it got.
+
+    Never replaces an earlier backup (audit g3-r4 M-6: ``os.rename`` onto a
+    name taken by a backup of the same timestamp replaced it silently). The
+    new name is claimed with ``os.link``, which fails on a name that exists,
+    then ``target`` is unlinked. Where hard links are not supported, the name
+    is checked free (``lstat``) and ``target`` renamed. Raises ``OSError``
+    when ``target`` could not be moved (it is then left as it is).
+    """
+
+    base = f"{target.name}{REGISTRY_CORRUPT_INFIX}{stamp}"
+    for attempt in range(_KEEP_ASIDE_TRIES):
+        kept = target.with_name(base if attempt == 0 else f"{base}-{attempt}")
+        try:
+            try:
+                os.link(target, kept, follow_symlinks=False)
+            except NotImplementedError:
+                raise OSError(errno.ENOTSUP, "hard links not supported") from None
+        except FileExistsError:
+            continue
+        except OSError as exc:
+            if exc.errno not in (errno.EPERM, errno.ENOTSUP, errno.EOPNOTSUPP, errno.EXDEV):
+                raise
+            if os.path.lexists(kept):
+                continue
+            os.rename(target, kept)
+            return kept
+        try:
+            os.unlink(target)
+        except OSError:
+            # Two names for the bad registry: drop the new one, keep the original.
+            with contextlib.suppress(OSError):
+                os.unlink(kept)
+            raise
+        return kept
+    raise FileExistsError(errno.EEXIST, "no free name to keep the registry aside")
 
 
 def _utc_stamp() -> str:
