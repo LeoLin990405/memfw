@@ -1143,7 +1143,7 @@ def test_recall_pointer_failure_modes_emit_only_allowed_health_reason_prefixes(
     assert all(r.startswith(_ALLOWED_SOURCE_REASON_PREFIXES) for r in non_semantic_reasons)
 
 
-def test_load_adapters_isolated_reserves_failed_names_against_later_collision(
+def test_load_adapters_isolated_undeclared_failure_does_not_reserve_spec_name(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1157,7 +1157,7 @@ def test_load_adapters_isolated_reserves_failed_names_against_later_collision(
         rows=[
             {
                 "source": "dup_src",
-                "title": "Should Not Load",
+                "title": "Undeclared Sibling Loads",
                 "matched_sources": [],
                 "synced_at": "2026-01-08T12:00:00Z",
                 "stale": False,
@@ -1223,7 +1223,7 @@ def test_load_adapters_isolated_reserves_failed_names_against_later_collision(
     assert any(row["source"] == "memory" for row in payload["results"])
     assert not any(row["source"] == "dup_src" for row in payload["results"])
     assert any(
-        row["source"] == "adapter_1" and row["title"] == "Should Not Load"
+        row["source"] == "adapter_1" and row["title"] == "Undeclared Sibling Loads"
         for row in payload["results"]
     )
     assert payload["degraded"] == {"adapter_0": "source_error:adapter_0"}
