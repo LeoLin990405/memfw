@@ -61,6 +61,8 @@ _ENTRY_KEYS: Final = frozenset(
 _RESERVED_FALLBACK_NAMES: Final = frozenset(
     {"fts", "hybrid", "memory", "notes", "conversations", "events"}
 )
+#: ``adapter_<n>`` is the index identity namespace; a configured ``source`` never claims it.
+_INDEX_NAME = re.compile(r"^adapter_[0-9]+$")
 
 
 class RecallAdapterError(ValueError):
@@ -168,7 +170,12 @@ def _raw_failure_name(item: Any, idx: int) -> str:
 
     if isinstance(item, Mapping):
         name = _configured_source(item.get("source"))
-        if name is not None and name not in _RESERVED_FALLBACK_NAMES and name != "manual":
+        if (
+            name is not None
+            and name not in _RESERVED_FALLBACK_NAMES
+            and name != "manual"
+            and not _INDEX_NAME.fullmatch(name)
+        ):
             return name
     return f"adapter_{idx}"
 
@@ -202,6 +209,8 @@ def _isolated_failure_name(
     ``source``, ``SPEC.name``, and ``options.label`` are not an identity.
     A module that never imported keeps a non-reserved configured ``source``
     (the ``source: notebooks`` missing-module case) and otherwise the index.
+    A configured ``adapter_<n>`` is never a key: that namespace belongs to the
+    entry at index ``n``.
     """
 
     if module is not None:
@@ -216,6 +225,7 @@ def _isolated_failure_name(
         and configured not in names
         and configured not in _RESERVED_FALLBACK_NAMES
         and configured != "manual"
+        and not _INDEX_NAME.fullmatch(configured)
     ):
         return configured
     return f"adapter_{orig_idx}"
@@ -399,7 +409,8 @@ def load_adapters_isolated(
 ) -> tuple[tuple[LoadedAdapter, ...], tuple[FailedAdapter, ...]]:
     """Load each entry independently so one failed adapter never blocks sibling sources."""
 
-    names = set(taken)
+    reserved = frozenset(taken)
+    names = set(reserved)
     loaded: list[LoadedAdapter] = []
     failed: list[FailedAdapter] = []
 
@@ -462,13 +473,28 @@ def load_adapters_isolated(
         except Exception:  # noqa: BLE001 - provider text stays off the public exit
             _record_failure(known_name, "not_a_provider")
             continue
-        if not isinstance(name, str) or name in names:
+        try:
+            pointer = callable(getattr(provider, "search_pointers", None))
+        except (KeyboardInterrupt, SystemExit):
+            raise
+        except Exception:  # noqa: BLE001 - a hostile provider is not a pointer
+            pointer = False
+        # A pointer adapter's public identity is its declared name or its index.
+        # Its self-reported name is not an identity, so it neither reserves a
+        # name nor collides with one; only the built-in names stay off limits.
+        # A memory adapter's provider name is its channel name, as in 0.8.1.
+        identity = (declared or f"adapter_{orig_idx}") if pointer else name
+        if (
+            not isinstance(name, str)
+            or (pointer and name in reserved)
+            or identity in names
+        ):
             _record_failure(
                 _isolated_failure_name(entry, orig_idx, names, module),
                 "duplicate_name",
             )
             continue
-        names.add(name)
+        names.add(identity)
         if name == "qmd-notes":
             provider = NoteKeywordProvider(provider)
         loaded.append(

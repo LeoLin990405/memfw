@@ -356,7 +356,7 @@ def test_spec_name_or_fallback_rejects_taken_and_accepts_safe_name() -> None:
     assert _spec_name_or_fallback(bad_mod, 4) == "adapter_4"
 
 
-def test_load_adapters_isolated_duplicate_spec_and_provider_names_fall_back(
+def test_load_adapters_isolated_duplicate_spec_name_falls_back_self_name_is_not_a_key(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     def ok_factory(_settings: Mapping[str, Any]) -> _FakePointerProvider:
@@ -400,13 +400,11 @@ def test_load_adapters_isolated_duplicate_spec_and_provider_names_fall_back(
         indices=(0, 1, 2),
     )
 
-    assert len(loaded) == 1
-    assert loaded[0].provider.name == "catalog_ext"
-    assert loaded[0].index == 0
-    assert failed == (
-        FailedAdapter(name="adapter_1", code="factory_error"),
-        FailedAdapter(name="adapter_2", code="duplicate_name"),
-    )
+    # 0.8.2 M2: undeclared pointers are deduplicated by index identity, so a
+    # repeated self-reported name is not a collision.
+    assert [item.index for item in loaded] == [0, 2]
+    assert [item.provider.name for item in loaded] == ["catalog_ext", "catalog_ext"]
+    assert failed == (FailedAdapter(name="adapter_1", code="factory_error"),)
 
 
 def test_load_adapters_isolated_unimportable_preserves_index_and_hides_options(
@@ -541,7 +539,7 @@ def test_recall_reserved_name_pointer_collision_isolated_under_adapter_index(
     assert any(row["source"] == "notes" for row in payload["results"])
 
 
-def test_recall_duplicate_pointer_adapter_name_isolated_under_adapter_index(
+def test_recall_duplicate_declared_pointer_name_isolated_under_adapter_index(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -574,13 +572,13 @@ def test_recall_duplicate_pointer_adapter_name_isolated_under_adapter_index(
     _register_module(
         monkeypatch,
         "fake_dup_ptr_first",
-        SPEC=types.SimpleNamespace(name="ext_ptr"),
+        SPEC=types.SimpleNamespace(name="ext_ptr", source_name="ext_ptr"),
         factory=lambda _settings: first_provider,
     )
     _register_module(
         monkeypatch,
         "fake_dup_ptr_second",
-        SPEC=types.SimpleNamespace(name="ext_ptr"),
+        SPEC=types.SimpleNamespace(name="ext_ptr", source_name="ext_ptr"),
         factory=lambda _settings: dup_provider,
     )
 
@@ -611,11 +609,11 @@ def test_recall_duplicate_pointer_adapter_name_isolated_under_adapter_index(
     assert "source_error:adapter_1" in payload["retrieval_health"]["reasons"]
     assert payload["retrieval_health"]["by_source"]["memory"]["status"] == "ok"
     scope_by_name = {row.source: row for row in scope_rows}
-    assert scope_by_name["adapter_0"].status == "ok"
+    assert scope_by_name["ext_ptr"].status == "ok"
     assert scope_by_name["adapter_1"].status == "unavailable"
     assert scope_by_name["adapter_1"].reason == "source_error:adapter_1"
     assert any(
-        row["source"] == "adapter_0" and row["title"] == "Primary Pointer Hit"
+        row["source"] == "ext_ptr" and row["title"] == "Primary Pointer Hit"
         for row in payload["results"]
     )
     assert not any(row.get("title") == "Duplicate Pointer Hit" for row in payload["results"])
