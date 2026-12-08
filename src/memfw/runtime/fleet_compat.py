@@ -1689,7 +1689,7 @@ def _progress_event_visible(
 ) -> bool:
     """Return whether one progress event survives the caller's projection.
 
-    The since prefilter and the final projection both use this predicate, so
+    The progress prefilter and the final projection both use this predicate, so
     an event the caller cannot see does not occupy a page slot and is checked
     again before it is returned.
     """
@@ -1727,19 +1727,20 @@ def _events_since_before_page(
     hits: Sequence[Any],
     *,
     root: Path,
-    since: datetime,
+    since: datetime | None,
     legacy_privacy: str,
     page: int,
     deadline: float,
     visible: Callable[[_LiveMemory], bool],
 ) -> tuple[list[Any], dict[str, _LiveMemory]]:
-    """Admit visible events at or after ``since`` before they fill the page.
+    """Admit visible events before they fill the page.
 
-    ``hits`` is the candidate budget, ranked strongest first. An older event,
-    or one the caller cannot see, does not take a slot. A missing file is
-    skipped. A document with no timestamp is kept. The returned parse is what
-    the live projection checks again, so this loop does not read the file twice.
-    Each read observes ``deadline``. Once the page is full, the loop stops.
+    ``hits`` is the candidate budget, ranked strongest first. An event the
+    caller cannot see does not take a slot. When ``since`` is set, an older
+    event does not take a slot either. A missing file is skipped. A document
+    with no timestamp is kept. The returned parse is what the live projection
+    checks again, so this loop does not read the file twice. Each read
+    observes ``deadline``. Once the page is full, the loop stops.
     """
 
     kept: list[Any] = []
@@ -1761,9 +1762,10 @@ def _events_since_before_page(
             )
         except FileNotFoundError:
             continue
-        event_ts = _recall_document_timestamp(live.frontmatter)
-        if event_ts is not None and event_ts < since:
-            continue
+        if since is not None:
+            event_ts = _recall_document_timestamp(live.frontmatter)
+            if event_ts is not None and event_ts < since:
+                continue
         if not visible(live):
             continue
         kept.append(hit)
@@ -5029,14 +5031,20 @@ class FleetCompatEngine:
                     0.0,
                 ))
             outcome = kernel.search(query, boundary)
-            # The progress kernel keeps five events. A since bound fetches the
-            # 50-candidate budget first. Older events, and events this caller
-            # cannot see, are dropped before the middle page (``boundary.limit``)
-            # so they cannot fill it. The live projection checks the same
-            # predicate and the timestamp again on the parse this loop returns.
+            # Record the boundary before the progress prefilter. A timeout
+            # while that loop reads candidates is still this request's memory
+            # timeout, and the on-mode shadow line has to keep the degraded row.
+            shadow_boundary = boundary
+            # The progress kernel keeps five events on the memory-scoped page.
+            # With or without since, fetch the 50-candidate budget first.
+            # Events this caller cannot see are dropped before the middle page
+            # (``boundary.limit``). A since bound also drops older events there.
+            # The live projection checks the same predicate, and the timestamp,
+            # again on the parse this loop returns. More than 50 invisible
+            # events can still hide a later visible one.
             progress_events_source: Sequence[Any] = outcome.events
             progress_event_lives: dict[str, _LiveMemory] = {}
-            if intent == PROGRESS_INTENT and since_dt is not None:
+            if intent == PROGRESS_INTENT:
                 wide_events = kernel.search(
                     query,
                     replace(boundary, scope="events", intent=None, limit=50),
@@ -5062,7 +5070,6 @@ class FleetCompatEngine:
                     deadline=memory_deadline,
                     visible=_visible_progress_event,
                 )
-            shadow_boundary = boundary
             scope_rows.extend(row for row in outcome.scope if row.source != "events")
             cand_hits = list(outcome.hits)
             admission_rejections = dict(outcome._admission_rejections)

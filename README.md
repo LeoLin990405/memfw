@@ -130,7 +130,7 @@ uv venv .venv && uv sync --frozen --extra dev   # or: python -m venv .venv && pi
 ```
 
 This installs two commands: `memfw` (CLI) and `memfw-mcp` (stdio MCP server).
-`memfw --version` prints the installed version (`memfw 0.6.0` on this branch); the release smoke test checks it.
+`memfw --version` prints the installed version (`memfw 0.8.1` on this branch); the release smoke test checks it.
 `memfw --help` groups the commands into Daily, Approval, Ops and Export panels.
 
 Create a vault, add a memory and search it:

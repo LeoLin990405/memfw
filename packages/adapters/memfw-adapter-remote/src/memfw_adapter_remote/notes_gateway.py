@@ -174,19 +174,24 @@ def _enforce_detail_identity(
     collection: str,
     rel_path: str,
     normalize_path: Callable[[Any, str], str | None],
+    allow_wrapper: bool = False,
 ) -> None:
     """Reject a detail payload that is not the requested relative path.
 
     Every present ``path`` and ``file`` is normalized by its transport rule
     and must equal the requested relative path. A detail with neither field
-    is rejected too. The MCP result that only wraps ``structuredContent`` is
-    not that detail. A configured collection still has to strip cleanly.
+    is rejected too. An HTTP result may wrap that detail in
+    ``structuredContent``. The wrapper is skipped only when this call is the
+    outer result and the value is a mapping. Null and any other value are
+    not a wrapper, so the missing path and file are ``path_mismatch``. SSH
+    never skips. A configured collection still has to strip cleanly.
     """
 
     has_file = "file" in src
     has_path = "path" in src
     if not has_file and not has_path:
-        if "structuredContent" in src:
+        wrapped = src.get("structuredContent")
+        if allow_wrapper and isinstance(wrapped, Mapping):
             return
         raise RuntimeError("notes_read_failed:path_mismatch")
     if has_file:
@@ -650,6 +655,7 @@ class RemoteNotesGateway:
                         collection=self.settings.collection,
                         rel_path=rel_path,
                         normalize_path=_http_detail_path,
+                        allow_wrapper=src is result,
                     )
                     if not _row_admitted(
                         src, tenant="", clearance=self.settings.clearance
