@@ -129,6 +129,13 @@ OTHER_KEY_REMEDY: Final = (
     "(written before the upgrade under another spelling of the vault path), remove or "
     "rebuild it; if it belongs to another vault (a copy), delete the memory there"
 )
+#: Remedy of a store under another vault key that could not be read.
+OTHER_KEY_UNVERIFIED_REMEDY: Final = (
+    "a store under another vault key (detail; none when its directory could not be "
+    "listed) could not be read: make it readable and run forget residue again; if it "
+    "is this vault's (written before the upgrade under another spelling of the vault "
+    "path), remove or rebuild it"
+)
 
 #: Stable remedy codes; the CLI prints them, it never runs them.
 REMEDIES: Final = {
@@ -1021,12 +1028,24 @@ def _cascade_checks(
             checks.append(_strict_json(Path(manifest), memory_id, store, gone))
 
     if gone:
-        try:
-            others = derived.other_key_stores(root, memory_id, home=home)
-        except Exception:  # noqa: BLE001 - the cache root cannot be used: the
-            # corroboration and usage checks above already report it unverified.
-            others = []
-        for other in others:
+        # Never raises: a store under another key that cannot be read comes
+        # back with its reason (``unverified``), never dropped.
+        for other in derived.other_key_stores(root, memory_id, home=home):
+            detail = f"vault key {other.key}" if other.key is not None else None
+            if other.reason is not None:
+                derived_read.note(other.kind, other.reason)
+                checks.append(
+                    StoreCheck(
+                        store=other.kind,
+                        present=True,
+                        error=UNVERIFIED,
+                        origin=derived.OTHER_KEY_ORIGIN,
+                        reason=other.reason,
+                        detail=detail,
+                        remedy=OTHER_KEY_UNVERIFIED_REMEDY,
+                    )
+                )
+                continue
             checks.append(
                 StoreCheck(
                     store=other.kind,
@@ -1034,7 +1053,7 @@ def _cascade_checks(
                     rows={"memory_id": 1},
                     residue=True,
                     origin=derived.OTHER_KEY_ORIGIN,
-                    detail=f"vault key {other.key}",
+                    detail=detail,
                     remedy=OTHER_KEY_REMEDY,
                 )
             )

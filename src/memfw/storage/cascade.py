@@ -1150,7 +1150,8 @@ _NAMING: Final = {
 
 @dataclass(frozen=True)
 class OtherKeyStore:
-    """A store of ``kind`` under a vault key not in :func:`vault_keys` that lists the id.
+    """A store of ``kind`` under a vault key not in :func:`vault_keys` that lists
+    the id, or that could not be read (``reason`` set).
 
     Before r4 a vault named in another letter case than its stored spelling
     wrote its stores under the key of that spelling, and nothing records
@@ -1159,12 +1160,20 @@ class OtherKeyStore:
     Unicode and case folding): then it is this vault's and is cleaned. An
     unclaimed one may be another vault's (a copy of this vault), so it is
     reported and the step fails, but it is never changed.
+
+    ``reason`` (one of :data:`REASONS`) marks a store under another key that
+    could not be read, or whose owner could not be read after it was seen to
+    list the id: it is not known not to hold the id, so it is reported
+    ``unverified`` (never claimed, never changed). ``path`` and ``key`` are
+    None when the failure was above any one key (a directory that could not
+    be listed).
     """
 
     kind: str
-    path: Path
-    key: str
+    path: Path | None
+    key: str | None
     claimed: bool
+    reason: str | None = None
 
 
 def _ro_count(path: Path, kind: str, memory_id: str) -> int:
@@ -1183,6 +1192,16 @@ def _ro_count(path: Path, kind: str, memory_id: str) -> int:
 
 
 def _recorded_path(path: Path) -> str | None:
+    """``meta.vault_path`` of a corroboration store (read-only); None when it has none.
+
+    Raises (any read failure): the caller maps it with
+    :func:`derived_read.reason_for`. The location was checked by
+    :func:`_ro_count` just before (``regular_file`` and ``sqlite_check``);
+    it is checked again here so this read stands on its own.
+    """
+
+    derived_read.regular_file(path)
+    derived_read.sqlite_check(path)
     uri = f"file:{quote(str(path), safe='/')}?mode=ro&immutable=1"
     with closing(sqlite3.connect(uri, uri=True, timeout=5)) as connection:
         if "meta" not in _tables(connection):
@@ -1191,10 +1210,19 @@ def _recorded_path(path: Path) -> str | None:
     return str(row[0]) if row else None
 
 
-def _other_keys(directory: Path, keys: set[str], *, files: bool) -> list[tuple[str, Path]]:
-    """``(key, path)`` of the key-named entries in ``directory`` that are not ``keys``."""
+def _other_keys(
+    directory: Path, keys: set[str], *, files: bool
+) -> list[tuple[str, Path, bool]]:
+    """``(key, path, ok)`` of the key-named entries in ``directory`` that are not ``keys``.
 
-    out: list[tuple[str, Path]] = []
+    ``ok`` is False when the entry is not what the writer makes there (a
+    regular file with ``files``, else a directory): a symlink, a FIFO, a
+    directory in place of a file. Callers report those ``os_error``, as for
+    this vault's own key. Raises :class:`derived_read.Unverified` when
+    ``directory`` (or the type of one of its key-named entries) cannot be read.
+    """
+
+    out: list[tuple[str, Path, bool]] = []
     for entry in derived_read.entries(directory) or []:
         name = entry.name
         stem = name.removesuffix(".sqlite3").removesuffix(".json") if files else name
@@ -1203,9 +1231,16 @@ def _other_keys(directory: Path, keys: set[str], *, files: bool) -> list[tuple[s
         if files and name not in (f"{stem}.sqlite3", f"{stem}.json"):
             continue
         ok = derived_read.is_file_entry(entry) if files else derived_read.is_dir_entry(entry)
-        if ok:
-            out.append((stem, directory / name))
+        out.append((stem, directory / name, ok))
     return out
+
+
+def _scan_reason(error: BaseException) -> str:
+    """The fixed reason code of a failed read in the other-key scan."""
+
+    if isinstance(error, RegistryUnreadable):
+        return error.reason
+    return derived_read.reason_for(error)
 
 
 def other_key_stores(
@@ -1215,45 +1250,78 @@ def other_key_stores(
 
     Looked at: the corroboration and usage projections, the bm25s builds
     (``idx-*`` and ``.tmp-*``) and the related/catalog files named by the
-    registries of other keys. Anything there that cannot be read is skipped:
-    it is not known to be this vault's.
+    registries of other keys. Every read goes through
+    :mod:`memfw.storage.derived_read`; anything there that cannot be read
+    (a directory that cannot be listed, a store that cannot be opened or
+    parsed, a registry that is not a registry, an owner that cannot be read
+    after the store was seen to list the id) is returned with its ``reason``
+    (``unverified``): it is not known not to hold the id. Never raises.
     """
 
-    keys = set(vault_keys(root))
+    try:
+        keys = set(vault_keys(root))
+    except Exception as exc:  # noqa: BLE001 - which keys are this vault's is unknown
+        reason = _scan_reason(exc)
+        return [
+            OtherKeyStore(kind, None, None, False, reason)
+            for kind in ("corroboration", "usage", "bm25s", *REGISTRY_KINDS)
+        ]
     try:
         mine = _fold(canonical_path(root))
     except (OSError, ValueError, RuntimeError):
         mine = None
     out: list[OtherKeyStore] = []
 
-    def guarded(action: Callable[[], None]) -> None:
+    def guarded(
+        kinds: tuple[str, ...], key: str | None, path: Path | None, action: Callable[[], None]
+    ) -> None:
         try:
             action()
-        except Exception:  # noqa: BLE001 - another vault's data: skip what cannot be read
-            _LOG.debug("skipped a store under another vault key")
+        except Exception as exc:  # noqa: BLE001 - every failure maps to a fixed reason
+            reason = _scan_reason(exc)
+            for kind in kinds:
+                out.append(OtherKeyStore(kind, path, key, False, reason))
 
-    base = derived_read.attempt(lambda: local_data.cache_root(home=home), location=True)
-    for kind in ("corroboration", "usage"):
+    base: Path | None = None
+    try:
+        base = derived_read.attempt(lambda: local_data.cache_root(home=home), location=True)
+    except derived_read.Unverified:
+        # The cache root cannot be used: the corroboration, usage, related and
+        # catalog checks of this vault's own key already fail on it
+        # (``unverified``); the bm25s builds live elsewhere and are still read.
+        base = None
 
-        def projections(kind: str = kind) -> None:
-            for key, path in _other_keys(base / kind, keys, files=True):
+    if base is not None:
+        for kind in ("corroboration", "usage"):
 
-                def one(key: str = key, path: Path = path) -> None:
-                    if _ro_count(path, kind, memory_id):
-                        recorded = _recorded_path(path) if kind == "corroboration" else None
-                        claimed = recorded is not None and mine is not None
-                        claimed = claimed and _fold(str(recorded)) == mine
+            def projections(kind: str = kind, base: Path = base) -> None:
+                for key, path, ok in _other_keys(base / kind, keys, files=True):
+
+                    def one(key: str = key, path: Path = path, ok: bool = ok) -> None:
+                        if not ok:
+                            raise derived_read.Unverified(REASON_OS_ERROR)
+                        if not _ro_count(path, kind, memory_id):
+                            return
+                        claimed = False
+                        if kind == "corroboration":
+                            # The store lists the id: whatever goes wrong from
+                            # here on, it is reported (unverified), never dropped.
+                            recorded = _recorded_path(path)
+                            claimed = recorded is not None and mine is not None
+                            claimed = claimed and _fold(str(recorded)) == mine
                         out.append(OtherKeyStore(kind, path, key, claimed))
 
-                guarded(one)
+                    guarded((kind,), key, path, one)
 
-        guarded(projections)
+            guarded((kind,), None, None, projections)
 
     def bm25s() -> None:
         data = (home if home is not None else Path.home()) / BM25S_DATA_DIR
-        for key, directory in _other_keys(data, keys, files=False):
+        for key, directory, ok in _other_keys(data, keys, files=False):
 
-            def builds(key: str = key, directory: Path = directory) -> None:
+            def builds(key: str = key, directory: Path = directory, ok: bool = ok) -> None:
+                if not ok:
+                    raise derived_read.Unverified(REASON_OS_ERROR)
                 for entry in derived_read.entries(directory) or []:
                     name = entry.name
                     if not name.startswith(("idx-", BM25S_TEMPORARY_PREFIX)):
@@ -1265,30 +1333,34 @@ def other_key_stores(
                         if bm25s_build_listing(build, memory_id):
                             out.append(OtherKeyStore("bm25s", build, key, False))
 
-                    guarded(one)
+                    guarded(("bm25s",), key, directory / name, one)
 
-            guarded(builds)
+            guarded(("bm25s",), key, directory, builds)
 
-    guarded(bm25s)
+    guarded(("bm25s",), None, None, bm25s)
 
-    def registries() -> None:
-        for key, registry in _other_keys(base / REGISTRY_KIND, keys, files=True):
+    if base is not None:
 
-            def stores(key: str = key, registry: Path = registry) -> None:
-                listed = _read_registry(registry, strict=True)
-                for kind in REGISTRY_KINDS:
-                    for value in listed.get(kind, []):
+        def registries(base: Path = base) -> None:
+            for key, registry, ok in _other_keys(base / REGISTRY_KIND, keys, files=True):
 
-                        def one(kind: str = kind, value: str = value) -> None:
-                            path = derived_read.plain_absolute(value)
-                            if _ro_count(path, kind, memory_id):
-                                out.append(OtherKeyStore(kind, path, key, False))
+                def stores(key: str = key, registry: Path = registry, ok: bool = ok) -> None:
+                    if not ok:
+                        raise derived_read.Unverified(REASON_OS_ERROR)
+                    listed = _read_registry(registry, strict=True)
+                    for kind in REGISTRY_KINDS:
+                        for value in listed.get(kind, []):
 
-                        guarded(one)
+                            def one(kind: str = kind, value: str = value) -> None:
+                                path = derived_read.plain_absolute(value)
+                                if _ro_count(path, kind, memory_id):
+                                    out.append(OtherKeyStore(kind, path, key, False))
 
-            guarded(stores)
+                            guarded((kind,), key, None, one)
 
-    guarded(registries)
+                guarded(REGISTRY_KINDS, key, registry, stores)
+
+        guarded(REGISTRY_KINDS, None, None, registries)
     return out
 
 
@@ -1311,7 +1383,7 @@ def _purge_other_keys(root: Path, memory_id: str, kind: str, home: Path | None) 
         else:
             unclaimed = True
     if unclaimed:
-        raise OSError("a store under another vault key lists the memory")
+        raise OSError("a store under another vault key lists the memory or cannot be read")
     return removed
 
 
@@ -1677,7 +1749,7 @@ def cascade_delete(
     # their step so the delete does not read as complete.
     try:
         others = {store.kind for store in other_key_stores(vault, memory_id, home=home)}
-    except Exception:  # noqa: BLE001 - the scan is best effort; residue repeats it
+    except Exception:  # noqa: BLE001 - it never raises; kept so a delete never stops here
         others = set()
     for kind in sorted(others):
         _step(report, kind, partial(_purge_other_keys, vault, memory_id, kind, home))
