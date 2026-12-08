@@ -40,6 +40,7 @@ import importlib.util
 import os
 import re
 import sqlite3
+import time
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import closing
 from dataclasses import replace
@@ -52,7 +53,7 @@ if TYPE_CHECKING:
     from memfw.index.readonly import CjkShortAdmission
 
 from memfw.core.epistemic import OPEN_QUESTION_TYPE
-from memfw.core.errors import MemfwError
+from memfw.core.errors import IntegrityError, MemfwError
 from memfw.core.models import MemoryDocument
 from memfw.core.repository import Repository
 from memfw.ports.fts import resolve_fts_term_fallback
@@ -652,16 +653,22 @@ def default_resolvers(
 
 
 def _indexed_question_ids(
-    repository: Repository, tenant: str, *, strict_readonly: bool = False
+    repository: Repository, tenant: str, deadline: float | None = None, *,
+    strict_readonly: bool = False,
 ) -> list[str] | None:
     """Ids the search index lists as ``open-question`` in ``tenant``; None if unreadable.
 
     The index only narrows which files are read: each one is still parsed
     from the vault and judged by the call's policy. Callers run the index
     staleness check first (``Runtime.ensure_index``).
+
+    ``deadline`` (a ``time.monotonic()`` instant) caps how long SQLite waits
+    for a locked index (5 seconds without one); a lock that outlasts it reads
+    as an unreadable index.
     """
 
     path = repository.index_path
+    busy_timeout = 5.0 if deadline is None else max(0.0, deadline - time.monotonic())
     try:
         if strict_readonly:
             if path.is_symlink() or not path.is_file() or _has_active_sqlite_sidecar(path):
@@ -677,7 +684,7 @@ def _indexed_question_ids(
             has_sidecar = _has_active_sqlite_sidecar(path) or _has_active_sqlite_sidecar(resolved)
             suffix = "?mode=ro" if has_sidecar else "?mode=ro&immutable=1"
             uri = f"{resolved.as_uri()}{suffix}"
-        with closing(sqlite3.connect(uri, uri=True, timeout=5)) as connection:
+        with closing(sqlite3.connect(uri, uri=True, timeout=busy_timeout)) as connection:
             connection.execute("PRAGMA query_only = ON")
             rows = connection.execute(
                 "SELECT id FROM memory_access WHERE memory_type = ? AND tenant = ? ORDER BY id",
@@ -688,17 +695,30 @@ def _indexed_question_ids(
     return [str(row[0]) for row in rows]
 
 
+def _raise_if_pending(repository: Repository, enabled: bool) -> None:
+    """After a failed read: raise when ``enabled`` and a write transaction is pending."""
+
+    if enabled and repository.pending_path.exists():
+        raise IntegrityError("pending transaction")
+
+
+def _check_deadline(deadline: float | None) -> None:
+    if deadline is not None and time.monotonic() >= deadline:
+        raise TimeoutError
+
+
 #: Bytes every open-question file contains (its ``type``): the fallback scan,
 #: used only when the index cannot be read, parses only files that have them.
 _OPEN_QUESTION_MARKER = OPEN_QUESTION_TYPE.encode("ascii")
 
 
-def _scanned_question_ids(repository: Repository) -> list[str]:
+def _scanned_question_ids(repository: Repository, deadline: float | None = None) -> list[str]:
     memories = repository.root / "memories"
     if memories.is_symlink() or not memories.is_dir():
         return []
     found: list[str] = []
     for path in sorted(memories.glob("*.md")):
+        _check_deadline(deadline)
         if path.is_symlink():
             continue
         try:
@@ -737,6 +757,10 @@ def open_questions(
     now: datetime,
     lifecycle: Lifecycle | None = None,
     strict_readonly: bool = False,
+    deadline: float | None = None,
+    select: Callable[[MemoryDocument], bool] | None = None,
+    prefilter: Callable[[bytes], bool] | None = None,
+    raise_pending: bool = False,
 ) -> list[MemoryDocument]:
     """The unresolved open questions ``policy`` lets this caller see, by id.
 
@@ -751,23 +775,47 @@ def open_questions(
     An unreadable file is skipped. ``lifecycle`` (the configured meta-index,
     see :func:`document_meta`) joins imported questions to it; ``None``
     reads the vault alone.
+
+    ``deadline`` (a ``time.monotonic()`` instant) raises ``TimeoutError``
+    before each file once passed, so a worker stops instead of finishing the
+    scan. ``select`` drops a parsed question before the policy runs.
+    ``prefilter`` sees the raw file bytes first and skips the parse when it
+    returns false; it must only reject files ``select`` would reject.
+    ``raise_pending`` raises ``IntegrityError`` when a read is refused
+    because the vault has a pending transaction (another process is writing),
+    instead of skipping the file; any other unreadable file is still skipped.
     """
 
-    ids = _indexed_question_ids(repository, policy.tenant, strict_readonly=strict_readonly)
+    _check_deadline(deadline)
+    ids = _indexed_question_ids(
+        repository, policy.tenant, deadline, strict_readonly=strict_readonly,
+    )
     if ids is None:
-        ids = _scanned_question_ids(repository)
+        ids = _scanned_question_ids(repository, deadline)
     found: list[MemoryDocument] = []
     for memory_id in ids:
+        _check_deadline(deadline)
         if not _ID_RE.fullmatch(memory_id):
             continue
         path = repository.root / "memories" / f"{memory_id}.md"
         if path.is_symlink():
             continue
+        if prefilter is not None:
+            try:
+                if not prefilter(path.read_bytes()):
+                    continue
+            except OSError:
+                continue
         try:
             document = repository.get(memory_id)
         except (MemfwError, OSError, UnicodeDecodeError, ValueError):
+            _raise_if_pending(repository, raise_pending)
             continue
-        if document.open_question is None or not _is_open(document, policy, now, lifecycle):
+        if document.open_question is None:
+            continue
+        if select is not None and not select(document):
+            continue
+        if not _is_open(document, policy, now, lifecycle):
             continue
         found.append(document)
     return found
@@ -781,6 +829,10 @@ def open_question_index(
     keep: Callable[[MemoryDocument], bool] | None = None,
     lifecycle: Lifecycle | None = None,
     strict_readonly: bool = False,
+    deadline: float | None = None,
+    select: Callable[[MemoryDocument], bool] | None = None,
+    prefilter: Callable[[bytes], bool] | None = None,
+    raise_pending: bool = False,
 ) -> OpenQuestionIndex:
     """The open questions ``policy`` lets this caller see, keyed for labelling.
 
@@ -788,19 +840,23 @@ def open_question_index(
     tenant, or one the policy drops, contributes nothing and its id can never
     appear in a label. ``keep`` (the caller's privacy clearance, MM0) drops
     more: a question it refuses gives neither its id nor ``conflicted``.
+    ``raise_pending`` is passed to :func:`open_questions`.
     """
 
-    return OpenQuestionIndex.build(
-        (document.id, list(document.about), list(document.open_question.conflicts))
-        for document in open_questions(
-            repository,
-            policy,
-            now=now,
-            lifecycle=lifecycle,
-            strict_readonly=strict_readonly,
-        )
-        if document.open_question is not None and (keep is None or keep(document))
+    questions = open_questions(
+        repository, policy, now=now, lifecycle=lifecycle, deadline=deadline, select=select,
+        prefilter=prefilter, raise_pending=raise_pending, strict_readonly=strict_readonly,
     )
+    kept: list[tuple[str, list[str], list[str]]] = []
+    for document in questions:
+        if document.open_question is None:
+            continue
+        _check_deadline(deadline)
+        if keep is None or keep(document):
+            kept.append(
+                (document.id, list(document.about), list(document.open_question.conflicts))
+            )
+    return OpenQuestionIndex.build(kept)
 
 
 def open_question_labels_for(
@@ -812,6 +868,9 @@ def open_question_labels_for(
     keep: Callable[[MemoryDocument], bool] | None = None,
     lifecycle: Lifecycle | None = None,
     strict_readonly: bool = False,
+    deadline: float | None = None,
+    relevant_only: bool = False,
+    raise_pending: bool = False,
 ) -> dict[str, tuple[str, ...]]:
     """Open-question labels for each hit id that has any (others are absent).
 
@@ -821,30 +880,94 @@ def open_question_labels_for(
     ``two_stage``). The hit's ``about`` is read from the vault; a hit outside
     ``policy``'s tenant, or one that cannot be read, gets none. No hits, or no
     visible open question, means nothing else is read.
+
+    ``deadline`` is passed to :func:`open_question_index` and also checked
+    before each hit is read. ``relevant_only`` reads the hits first and keeps
+    only questions that share a concept with one of them or list one in
+    ``conflicts`` before ``policy`` and ``keep`` run: the labels are the same,
+    with less work when most questions concern other hits.
+
+    ``raise_pending`` raises ``IntegrityError`` when reading a hit or a
+    question fails while the vault has a pending transaction (a concurrent
+    write), instead of skipping that file, so a caller can report the step as
+    failed rather than return fewer labels. The default skips, as before.
     """
 
     if not memory_ids:
         return {}
+
+    def read_hits() -> dict[str, MemoryDocument]:
+        hits: dict[str, MemoryDocument] = {}
+        for memory_id in dict.fromkeys(memory_ids):
+            _check_deadline(deadline)
+            if not _ID_RE.fullmatch(memory_id):
+                continue
+            try:
+                document = repository.get(memory_id)
+            except (MemfwError, OSError, UnicodeDecodeError, ValueError):
+                _raise_if_pending(repository, raise_pending)
+                continue
+            if document.tenant != policy.tenant:
+                continue
+            hits[memory_id] = document
+        return hits
+
+    select: Callable[[MemoryDocument], bool] | None = None
+    prefilter: Callable[[bytes], bool] | None = None
+    hits: dict[str, MemoryDocument] | None = None
+    if relevant_only:
+        hits = read_hits()
+        if not hits:
+            return {}
+        concepts = {concept for document in hits.values() for concept in document.about}
+        hit_ids = set(hits)
+
+        def select(question: MemoryDocument) -> bool:
+            block = question.open_question
+            return bool(concepts.intersection(question.about)) or (
+                block is not None and bool(hit_ids.intersection(block.conflicts))
+            )
+
+        needles = concepts | hit_ids
+        # A relevant question's file holds one of these strings verbatim as UTF-8
+        # (memfw writes YAML unescaped and never folds a value without spaces).
+        # A value with whitespace may be folded: then every question is parsed.
+        # A value with an apostrophe may be single-quoted with it doubled
+        # (``'#concept:O''Brien'``): then every question is parsed too.
+        # A file with a backslash may hold an escaped value, and one with a YAML
+        # tag (``!!binary``, ``!<...>``) an encoded one: both are parsed too.
+        # A needle UTF-8 cannot encode (a lone surrogate) turns the filter off.
+        encoded: tuple[bytes, ...] | None = None
+        if all(
+            "'" not in needle and not any(ch.isspace() for ch in needle)
+            for needle in needles
+        ):
+            try:
+                encoded = tuple(needle.encode("utf-8") for needle in needles)
+            except UnicodeEncodeError:
+                encoded = None
+        if encoded is not None:
+            needles_utf8 = encoded
+
+            def prefilter(raw: bytes) -> bool:
+                return (
+                    b"\\" in raw
+                    or b"!!" in raw
+                    or b"!<" in raw
+                    or any(needle in raw for needle in needles_utf8)
+                )
+
     index = open_question_index(
-        repository,
-        policy,
-        now=now,
-        keep=keep,
-        lifecycle=lifecycle,
-        strict_readonly=strict_readonly,
+        repository, policy, now=now, keep=keep, lifecycle=lifecycle,
+        deadline=deadline, select=select, prefilter=prefilter,
+        raise_pending=raise_pending, strict_readonly=strict_readonly,
     )
     if not index:
         return {}
+    if hits is None:
+        hits = read_hits()
     out: dict[str, tuple[str, ...]] = {}
-    for memory_id in dict.fromkeys(memory_ids):
-        if not _ID_RE.fullmatch(memory_id):
-            continue
-        try:
-            document = repository.get(memory_id)
-        except (MemfwError, OSError, UnicodeDecodeError, ValueError):
-            continue
-        if document.tenant != policy.tenant:
-            continue
+    for memory_id, document in hits.items():
         labels = open_question_labels(memory_id, document.about, index)
         if labels:
             out[memory_id] = labels

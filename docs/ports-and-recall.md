@@ -781,6 +781,11 @@ index and builds the rows.
   their output is byte-identical; without a visible open question `two_stage` is too. An open
   question is itself recalled like any memory, with `type: open-question`. The tool
   description tells agents that either signal means "unknown: say so, don't guess".
+  With `mcp.fleet_recall_labels: true` (off by default), Fleet `recall` adds the same
+  open-question labels to its memory rows after fusion, so
+  they change no rank. Its question filter is the Fleet row admission without `since`.
+  Without the key, or with any other value, its reply is unlabelled (see
+  [local-ops-config.md](local-ops-config.md)).
 - **Payload.** `mode: "two_stage"`, `policy`, `errors` and `ambiguity` (from the answering
   providers' pages, as `fts` reports them), `recall` (`RecallLabels.as_dict()`) and
   `recall_metrics` (`RecallMetrics.as_dict()`). `recall` and `recall_metrics` never contain

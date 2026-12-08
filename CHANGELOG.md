@@ -68,6 +68,19 @@ stay byte-for-byte those of 0.8.1, except the new help rows `memfw hook`,
 
 - Optional `vault.yaml` key `tier_decay` (default off) selects per-type and per-epistemic idle, strength, half-life, and score thresholds for `memfw tiers run` and `forget_policy: decay`. New read-only `memfw tiers plan --json`. The sample table is not a default, and unconfigured output is unchanged.
 
+- Fleet `recall` can fill `recall_labels` on memory rows with
+  `open_question:<id>` and `conflicted`, matching native `memory_search` with
+  `labels: true` (add-fleet-recall-labels, known gap G5). Off by default: set
+  `vault.yaml` `mcp.fleet_recall_labels: true`. Any other value, including the
+  string `"true"`, keeps the 0.8.1 reply; `memory_status` reports the value in
+  effect when the key is set. Questions follow Fleet row admission.
+  `tools/list` and the closed Fleet mode are unchanged. Concepts with an
+  apostrophe that YAML writes single-quoted (for example after a leading `#`
+  or `@`) label the same as native. `runtime.recall.source_timeouts.memory_labels` also stops the
+  label worker, so it frees its slot when the request stops waiting. A read
+  refused mid-write reports `source_error:memory_labels` instead of fewer
+  labels.
+
 ### Changed
 
 - Core Change (b): per-adapter failure isolation (`parse_entries_isolated` and
@@ -159,6 +172,11 @@ stay byte-for-byte those of 0.8.1, except the new help rows `memfw hook`,
   heavily loaded host (seen at load 100+); the 0.8.1 usage-path checks also run
   inside the 50 ms metering budget. Answers are unchanged; only the metering
   row is lost.
+- Fleet `recall` labels read a question's `about` and `conflicts` and its
+  privacy in two separate file reads. A question switched from private to
+  public in the moment between them can label with its previous relations; it
+  is public by the time of the reply, so no hidden question id is shown
+  (add-fleet-recall-labels audit M1).
 
 ## [0.8.1] — 2026-12-03
 

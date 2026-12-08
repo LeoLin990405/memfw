@@ -72,6 +72,7 @@ from memfw.projection import (
     stable_id,
 )
 from memfw.recall.boundary import RecallBoundary
+from memfw.recall.builtin import open_question_labels_for
 from memfw.recall.kernel import SourceScope
 from memfw.recall.policy import (
     GRANTABLE_PRIVACY,
@@ -2224,6 +2225,30 @@ def _recall_list_has_pointer(config: Mapping[str, Any], loaded: Sequence[LoadedA
 # ---------------------------------------------------------------------------
 
 
+#: ``vault.yaml`` ``mcp.fleet_recall_labels`` (add-fleet-recall-labels).
+FLEET_RECALL_LABELS_KEY = "fleet_recall_labels"
+#: Value used when the key is absent: off (constitution §2.1; planner ruling Q1).
+FLEET_RECALL_LABELS_DEFAULT = False
+#: Upper bound on the label step, inside the memory deadline when one is set.
+FLEET_RECALL_LABELS_BUDGET_SECONDS = 1.5
+
+
+def _fleet_recall_labels_enabled(vault_yaml: VaultYamlSnapshot | None) -> bool:
+    """Whether Fleet ``recall`` fills open-question ``recall_labels``.
+
+    Absent key: :data:`FLEET_RECALL_LABELS_DEFAULT`. ``false`` turns it off, and
+    so does any value that is not a boolean (fail closed to the 0.8.1 output).
+    No readable ``vault.yaml``: off.
+    """
+
+    if vault_yaml is None or vault_yaml.error_code:
+        return False
+    mcp_map = vault_yaml.mcp
+    if FLEET_RECALL_LABELS_KEY not in mcp_map:
+        return FLEET_RECALL_LABELS_DEFAULT
+    return mcp_map[FLEET_RECALL_LABELS_KEY] is True
+
+
 def _projection_keep(
     root: Path, admission: _FleetSearchAdmission,
 ) -> Callable[[MemoryDocument], bool]:
@@ -3501,6 +3526,13 @@ class FleetCompatEngine:
         info.append(f"adapters_mode:{'configured' if adapter_summaries else 'off'}")
         if cfg.get("max_bytes") is None and cfg.get("max_count") is None:
             info.append("decay_all_retain")
+        # Only a configured key is reported, so an untouched vault keeps its reply.
+        mcp_map = snapshot.mcp if not snapshot.error_code else {}
+        if FLEET_RECALL_LABELS_KEY in mcp_map:
+            effective = _fleet_recall_labels_enabled(snapshot)
+            info.append(f"fleet_recall_labels:{'on' if effective else 'off'}")
+            if not isinstance(mcp_map[FLEET_RECALL_LABELS_KEY], bool):
+                info.append("fleet_recall_labels_not_boolean")
 
         base["candidates"] = candidates
         base["recall_adapters"] = adapter_summaries
@@ -5784,6 +5816,55 @@ class FleetCompatEngine:
             for row in final_results:
                 row.pop("_ts", None)
                 row.pop("superseded_by", None)
+
+        # Open-question labels on returned memory rows (add-fleet-recall-labels).
+        label_rows = [row for row in final_results if row.get("source") == "memory"]
+        if (
+            label_rows
+            and _fleet_recall_labels_enabled(vault_yaml)
+            and repository is not None
+            and admission is not None
+            and shadow_boundary is not None
+        ):
+            # One instant is both the wait cutoff and the worker's deadline: the
+            # worker checks it before each file, so a slow scan stops and frees
+            # its slot when the caller stops waiting. It folds in every limit
+            # ``run_source`` applies (the total and memory deadlines are in
+            # ``memory_deadline``; ``source_timeouts.memory_labels`` here).
+            labels_deadline = min(
+                memory_deadline,
+                time.monotonic() + FLEET_RECALL_LABELS_BUDGET_SECONDS,
+                started_mono + limits.timeout_for("memory_labels", math.inf),
+            )
+            labels_scope, found_labels = run_source(
+                "memory_labels",
+                functools.partial(
+                    open_question_labels_for,
+                    repository,
+                    [str(row.get("id") or "") for row in label_rows],
+                    shadow_boundary.filters,
+                    now=now,
+                    # A question labels a row only when it could be a row itself
+                    # (tenant, source, clearance, lifecycle); ``since`` is not a
+                    # visibility rule, so it does not hide a question.
+                    keep=_projection_keep(resolved_root, replace(admission, since=None)),
+                    lifecycle=lifecycle,
+                    deadline=labels_deadline,
+                    relevant_only=True,
+                    # A read refused mid-write (pending transaction) fails the
+                    # step as ``source_error:memory_labels`` instead of
+                    # silently dropping that file's labels.
+                    raise_pending=True,
+                ),
+                deadline=labels_deadline,
+            )
+            if found_labels is None:
+                scope_rows.append(labels_scope)
+            else:
+                for row in label_rows:
+                    extra = found_labels.get(str(row.get("id") or ""))
+                    if extra:
+                        row["recall_labels"] = [*row.get("recall_labels", ()), *extra]
 
         withheld_privacy = len(withheld_privacy_ids) + len(withheld_note_paths)
         withheld_tenant = len(withheld_tenant_ids)

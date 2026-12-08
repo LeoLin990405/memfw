@@ -139,6 +139,34 @@ from these keys.
   The gateway defaults to public/shared clearance, intersected with the
   server clearance. A `notes_search` coverage threshold applies to the
   fraction of query terms found in each hit's visible title and snippet.
+- With Fleet compatibility enabled and `mcp.fleet_recall_labels: true`,
+  `recall` fills `recall_labels` on memory rows with the open-question labels
+  that native `memory_search` returns with `labels: true`:
+  `open_question:<id>` and `conflicted`. It is off by default. They follow any
+  filter labels the row already had. A question counts only when Fleet could
+  return it as a row itself (tenant, source, clearance, lifecycle, and not
+  archived as cold or a stub); `since` does not hide it. Fleet is stricter than
+  native `labels: true` about archived questions and `sensitivity`.
+  Leaving the key out, `false`, or any value that is not a boolean gives the
+  0.8.1 reply. The string `"true"` (quoted) is not a boolean, so it also leaves
+  labels off. The YAML loader follows YAML 1.1, so bare `yes`, `on`, `no` and
+  `off` are booleans: `yes` and `on` turn labels on, as `true` does. `memory_status` shows the value in effect when the key is set:
+  `fleet_recall_labels:on` or `fleet_recall_labels:off` in `info`, plus
+  `fleet_recall_labels_not_boolean` when the value is not a boolean. The key
+  is read on each request. The label lookup has its own 1.5 second budget,
+  shortened by the memory deadline when one is configured and by
+  `runtime.recall.source_timeouts.memory_labels` when that is earlier. The
+  wait and the lookup worker use the same cutoff, so the worker stops and
+  frees its slot when the request stops waiting. A
+  lookup that fails, times out or finds no free worker keeps the rows
+  unlabelled and reports `memory_labels` in `sources`, `degraded` and
+  `retrieval_health` (`source_error:`, `source_timeout:` or
+  `source_busy:memory_labels`), which also makes `retrieval_health.mode`
+  `degraded`. A file that cannot be read because another process is in the
+  middle of a write (a pending transaction) fails the lookup as
+  `source_error:memory_labels` rather than dropping only its labels; native
+  `memory_search` with `labels: true` still skips such a file. A file that
+  does not parse is skipped in both.
 - Check new gateway wiring with `tools/list`, `notes_search`, `notes_explore`
   and `recall` using a synthetic public note. Check the server log for
   `shadow_log_failed` and inspect the shadow file separately. Set
