@@ -47,13 +47,33 @@ projections out of the vault; see the 0.4.0
   `deployed` status; `mem:<id>` inside any JSON string counts as a reference; a file that
   cannot be scanned within bounds counts as `unreadable`), and takes `--worker-state`
   (summaries are reported as retained), `--handoff-dir` and `--okf-export` (repeatable).
-- Fail closed when a derived store cannot be inspected: a default or recorded related or
-  catalog file whose directory cannot be searched (or that fails with another OS error), and a
-  `<cache root>/derived/<vault key>.json` registry that cannot be read or parsed, fail the
-  cascade step (the one stderr line names `related` / `catalog`) and are reported by
-  `forget residue` as `error: "unverified"` with a fixed `reason`: `permission_denied`,
-  `os_error` or `parse_error` (exit 1, JSON on stdout, nothing on stderr, alike on Python 3.11
-  and 3.14). A missing file (`ENOENT`) is still "no file".
+- Fail closed when a derived store cannot be inspected. With the switch on, every file-system
+  read of the cascade and of `forget residue` goes through one helper that maps each failure
+  to a fixed `reason`: `permission_denied` (a permission error, on the file or a directory on
+  the way), `os_error` (a symlink or a non-regular file where a store or registry belongs,
+  any other OS error) or `parse_error` (bytes that are not what the writer writes: not JSON,
+  not SQLite, a value of the wrong type, a NUL byte in a recorded path). A default or
+  recorded related or catalog location that fails, and a
+  `<cache root>/derived/<vault key>.json` registry that fails, fail the cascade step (the one
+  stderr line names the store) and are reported by `forget residue` as
+  `error: "unverified"` with that `reason`; explicit paths (`--related-db`, `--catalog-db`,
+  `--entities-db`, `--*-manifest`, `--worker-state`, `--handoff-dir`, `--okf-export`, also
+  when a parent directory cannot be searched) and content that cannot be read keep
+  `error: "unreadable"` and carry the `reason` too. `forget residue` prints one stderr line
+  naming the stores and reasons (no path, no traceback); stdout stays JSON, exit 1; alike on
+  Python 3.11 and 3.14. A default `.memfw-related.sqlite` or `catalog.sqlite3` that is a
+  symlink is not followed and not cleaned (`os_error`), unless it points at a file the
+  registry also records (that file is cleaned under its own path). A missing file (`ENOENT`)
+  is still "no file".
+- A registry that cannot be read is never overwritten: the next `memory-related-build` or
+  `catalog build` that registers a store renames it to `<registry>.corrupt-<UTC time>`, starts
+  a new one and prints one stderr line (reason and file name, no path). The cascade and
+  `forget residue` keep reading the kept file: until it reads again (repaired) or is removed,
+  `related` and `catalog` stay `unverified`. A `stores.<kind>` that is not a list, or an entry
+  that is not a non-empty absolute normalised path, is `parse_error` (a missing kind is
+  "nothing registered").
+- A bm25s build that cannot be removed no longer stops the cascade from removing the other
+  builds (the step still fails).
 - Candidate status: the writer's top-level `status` decides; `metadata.status` is read only
   when there is no top-level `status`, and a disagreement between the two counts as pending
   (Markdown and JSON alike). A candidate counts as marked only when its `target_deleted` list
@@ -61,8 +81,9 @@ projections out of the vault; see the 0.4.0
   comma-separated list, `{ref: "mem:<id>#L3"}`) counts as a reference.
 - `forget residue` reports `.tmp-*` directories a killed bm25s build left in the vault's index
   directory (residue when their `docs.json` lists the memory or is missing or unreadable;
-  remedy "remove the leftover bm25s temporary directory, then rebuild"); neither the cascade
-  nor the check removes them.
+  remedy "remove the leftover bm25s temporary directory, then rebuild"; `detail` names the
+  directory, its vault key and its age, and reminds to check that no build is running);
+  neither the cascade nor the check removes them.
 - With the cascade switch on (`delete.cascade_derived`, the default), the vault key
   (`~/.local/share/memfw/<kind>/<key>.sqlite3`, the bm25s adapter's index directory, the
   derived-store registry, the `vault_path` a projection records) is computed from the vault
@@ -123,6 +144,24 @@ projections out of the vault; see the 0.4.0
   memory in one of its items is marked `target-deleted` entirely.
 - A candidate file just under the 4 MiB scan limit can take tens of seconds to parse before it
   is reported unreadable, and there is no limit on the number of such files.
+- The bm25s adapter never reclaims a `.tmp-*` directory a killed build left, so `forget
+  residue` keeps reporting it for that vault until it is removed by hand.
+- With the switch on, a `.memfw-related.sqlite` or `catalog.sqlite3` in the vault that is a
+  symlink to an unrecorded store keeps the delete step failed and `forget residue` unverified
+  until the link is replaced by the file or the target is recorded by a build.
+- A delete with a file in the vault that cannot be read fails before the commit with a Python
+  traceback that shows paths (`storage/transactions.py`, outside this change; to be fixed in
+  0.8.3). Nothing is deleted.
+- `forget residue` with the switch on and a vault named in another letter case lists the
+  corroboration and usage checks twice (canonical key and the key of that spelling).
+- Spec and implementation still differ on details the spec maintainer will settle: a
+  candidate counts as marked whenever `target_deleted` names the id, whatever the top-level
+  status; Markdown `applied: true` and expiry settle a candidate before its `status`; the
+  catalog is `VACUUM`-ed only when rows were removed; a concurrent rewrite of a candidate is
+  detected by comparing its bytes; the corroboration and usage checks of a projection whose
+  directory cannot be used are `unverified` without `origin`.
+- Not covered by tests yet: the one stderr line of `forget run`, `approve-proposal`, `review`
+  and `curation review` (they share the CLI wrapper `delete` uses).
 - The vector owner rows trust the related file: an owner row edited by hand to name another
   memory (digest unchanged) makes a delete keep the original memory's vector. A closed
   (superseded) memory's vector is not counted by `forget residue` after a lexical rebuild.

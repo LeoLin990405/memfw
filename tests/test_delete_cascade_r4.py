@@ -865,3 +865,44 @@ def test_other_vault_key_without_the_id_is_not_reported(tmp_path: Path, home: Pa
     report = projection_residue(repository.root, TARGET, home=home)
     assert report["clean"] is True, report
 
+
+# --- Minor: one bm25s build that cannot be removed; .tmp-* detail -------------
+
+
+def test_one_stuck_bm25s_build_does_not_stop_the_others(tmp_path: Path, home: Path) -> None:
+    """M-15: an ``rmtree`` failure ended the loop; later builds kept the memory."""
+
+    repository = _vault(tmp_path)
+    directory = cascade.bm25s_index_dir(repository.root, home=home)
+    stuck_inner = directory / "idx-a" / "inner"
+    stuck_inner.mkdir(parents=True)
+    (stuck_inner / "file").write_text("x")
+    (directory / "idx-b").mkdir()
+    for build in ("idx-a", "idx-b"):
+        (directory / build / "docs.json").write_text(json.dumps({"ids": [TARGET]}))
+    stuck_inner.chmod(0o500)  # its file cannot be unlinked
+    try:
+        result = runner.invoke(app, ["delete", TARGET, "--apply", "-r", str(repository.root)])
+    finally:
+        stuck_inner.chmod(0o700)
+    assert result.exit_code == 0, result.output
+    assert "bm25s" in result.stderr
+    assert not (directory / "idx-b").exists()
+
+
+def test_temporary_build_detail_names_the_directory_not_the_path(
+    tmp_path: Path, home: Path
+) -> None:
+    """M-11: the report said nothing about which ``.tmp-*`` directory it was."""
+
+    repository = _vault(tmp_path)
+    directory = cascade.bm25s_index_dir(repository.root, home=home)
+    temporary = directory / ".tmp-killed"
+    temporary.mkdir(parents=True)
+    (temporary / "docs.json").write_text(json.dumps({"ids": [TARGET]}))
+    _delete(repository)
+    report = projection_residue(repository.root, TARGET, home=home)
+    (check,) = [c for c in _checks(report, "bm25s") if c["residue"]]
+    detail = str(check.get("detail"))
+    assert ".tmp-killed" in detail and directory.name in detail and " s old" in detail
+    assert str(tmp_path) not in json.dumps(report)

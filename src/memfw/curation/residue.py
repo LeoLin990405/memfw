@@ -58,13 +58,20 @@ check also counts vectors that may still be its own (``related_vectors``: owner
 rows naming it, plus vectors with no owner row), and the catalog check the
 memory's ``meta`` input row and ``legacy_ids``. A default or registered
 related or catalog location that cannot be inspected (an error other than
-``ENOENT``), and a registry that cannot be read or parsed, give a check with
-``error: "unverified"`` and a fixed ``reason`` (``permission_denied``,
-``os_error``, ``parse_error``): never clean. ``.tmp-*`` directories a killed
-bm25s build left are checked like builds and never removed. Stores keyed by
-the vault are looked up under its canonical key and, when the vault is named
-in another letter case, the key of that spelling too
-(:func:`memfw.storage.cascade.vault_keys`). Explicit options add a conversation worker state
+``ENOENT``), one that is a symlink or not a regular file, and a registry
+(or a registry kept aside as ``.corrupt-*``) that cannot be read or parsed,
+give a check with ``error: "unverified"`` and a fixed ``reason``
+(``permission_denied``, ``os_error``, ``parse_error``): never clean. With
+the switch on every read goes through :mod:`memfw.storage.derived_read`; an
+explicit path or content that cannot be read keeps ``error: "unreadable"``
+and carries the ``reason`` too, and the CLI prints one stderr line naming
+the stores and reasons (no path). ``.tmp-*`` directories a killed bm25s
+build left are checked like builds and never removed (``detail`` names the
+directory and its age). Stores keyed by the vault are looked up under its
+canonical key and the key of the spelling used now
+(:func:`memfw.storage.cascade.vault_keys`); for a forgotten memory, a store
+under any other key that lists it is reported with ``origin: "other_key"``
+(:func:`memfw.storage.cascade.other_key_stores`). Explicit options add a conversation worker state
 (``summaries``: reported as ``retained``, never residue), a handoff directory
 (``handoff``) and OKF export directories (``okf_export``); those match the id
 as a whole token. With the switch off the report has the earlier shape and
@@ -83,6 +90,7 @@ import re
 import shutil
 import sqlite3
 import tempfile
+import time
 from collections.abc import Callable, Iterator
 from contextlib import closing, contextmanager
 from dataclasses import dataclass, field
@@ -875,12 +883,27 @@ def _strict_json(path: Path, memory_id: str, store: str, gone: bool) -> StoreChe
     return _strict(store, "flag" if store == "bm25s" else None, action, flag=True)
 
 
+def _temporary_detail(directory: Path) -> str:
+    """Which ``.tmp-*`` directory (its name and vault key, no host path) and how old it is."""
+
+    try:
+        info = derived_read.lstat(directory)
+        age = f", {max(0, int(time.time() - info.st_mtime))} s old" if info is not None else ""
+    except derived_read.Unverified:
+        age = ""
+    return (
+        f"{directory.name} under bm25s vault key {directory.parent.name}{age}; "
+        "make sure no bm25s build is running before removing it"
+    )
+
+
 def _strict_bm25s_build(build: Path, memory_id: str, gone: bool, *, temporary: bool) -> StoreCheck:
     check = StoreCheck(
         store="bm25s",
         present=True,
         origin="default",
         remedy=TEMPORARY_BUILD_REMEDY if temporary else None,
+        detail=_temporary_detail(build) if temporary else None,
     )
     try:
         listed = derived.bm25s_build_listing(build, memory_id)

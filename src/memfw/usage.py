@@ -3,8 +3,10 @@
 ``SqliteUsageSink`` is the persistent ``memfw.ports.UsageSink``. It writes one
 row per (signal, memory id) to a file **outside the vault**, in memfw's local
 data directory and keyed by the vault (``projection_path``):
-``~/.local/share/memfw/usage/<key>.sqlite3``, where ``<key>`` is the first 24
-hex digits of the sha256 of the vault's resolved path. Outside the vault it
+``~/.local/share/memfw/usage/<key>.sqlite3``, where ``<key>`` is
+``memfw.core.local_data.vault_key`` (the first 24 hex digits of the sha256 of
+the vault's resolved path; in its stored letter case while the
+delete-cascade switch is on). Outside the vault it
 never counts toward the physical-size budget (``measure_physical_disk_bytes``,
 which drives budget enforcement) or the transaction fingerprint, however many
 signals arrive. Columns:

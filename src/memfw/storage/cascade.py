@@ -46,12 +46,19 @@ commands record the file they wrote in a small registry outside the vault,
 ``<cache root>/derived/<vault key>.json`` (:func:`register_derived_store`).
 The cascade and ``memfw forget residue`` handle the default locations plus
 every registered path that is still a regular file with the expected tables.
-A location that cannot be inspected (an error other than ``ENOENT``) and a
-registry that cannot be read or parsed fail the step (:func:`probe`;
-``forget residue`` reports ``unverified`` with a fixed reason). The vault key
-is the vault's canonical spelling (``local_data.vault_key``); stores written
-under the key of another letter-case spelling the vault is named in are
-cleaned too (:func:`vault_keys`).
+Every file-system read goes through :mod:`memfw.storage.derived_read`, which
+maps each failure to a fixed reason (``permission_denied``, ``os_error``,
+``parse_error``): a location that cannot be inspected (an error other than
+``ENOENT``), one that is a symlink or not a regular file (never followed,
+never cleaned; :func:`location_states`), and a registry that cannot be read
+or parsed fail the step (``forget residue`` reports ``unverified``). A
+registry that cannot be read is never overwritten: the next registration
+keeps it as ``<registry>.corrupt-<time>``, which still counts. With the
+switch on the vault key is the vault's canonical spelling
+(``local_data.vault_key``); stores under the key of the spelling used now
+are cleaned too (:func:`vault_keys`), and stores under any other key that
+list the id are cleaned when they record this vault's path, else fail the
+step (:func:`other_key_stores`).
 
 The vault switch ``delete: {cascade_derived: false}`` turns all of this off
 (only the boolean ``false`` does; a missing, malformed or unreadable setting
@@ -1106,11 +1113,19 @@ def purge_bm25s(root: Path | str, memory_id: str, *, home: Path | None = None) -
 
     survey = bm25s_survey(root, home=home)
     removed = 0
+    failed = 0
     for build in survey.builds:
         if bm25s_build_lists(build, memory_id) is False:
             continue
-        shutil.rmtree(build)
+        try:
+            shutil.rmtree(build)
+        except OSError:
+            # One build that cannot be removed does not stop the others.
+            failed += 1
+            continue
         removed += 1
+    if failed:
+        raise StepIncomplete(removed)
     if survey.unreadable:
         raise OSError("a bm25s index directory cannot be listed")
     if any(bm25s_build_lists(temp, memory_id) is not False for temp in survey.temporary):
