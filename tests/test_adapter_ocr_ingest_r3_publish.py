@@ -99,6 +99,22 @@ def _cli(args: list[str], **hooks: str) -> subprocess.CompletedProcess[str]:
 
 
 class W3(World):
+    def stage(self, **kw: Any) -> str:
+        """As World.stage, plus the candidate.json fields ``list`` reads."""
+
+        cid = super().stage(**kw)
+        cj_path = self.cands / cid / "candidate.json"
+        cj = json.loads(cj_path.read_text(encoding="utf-8"))
+        cj.update(
+            title=kw.get("title", "Synthetic Replace Note"),
+            engine="paddle",
+            pages=1,
+            quality="ok",
+            created_at="2026-01-02T03:04:05Z",
+        )
+        cj_path.write_text(json.dumps(cj) + "\n", encoding="utf-8")
+        return cid
+
     def approve3(
         self, cid: str, *, dest: str = "a", **hooks: str
     ) -> subprocess.CompletedProcess[str]:
@@ -301,3 +317,97 @@ def test_mc_new_publish_undo_killed_catalog_still_builds(
     assert w.catalog_privacy(rel) == "public"
     assert len(w.approved()) == 2
     assert w.residue() == []
+
+
+# ---------------------------------------------------------------------------
+# M-j: the two cases the r2 tests lacked (planner D11).
+# ---------------------------------------------------------------------------
+
+SRC_X3 = "9e" * 32
+BODY_A = "\nSynthetic first body.\n"
+BODY_B = "\nSynthetic second body, other words.\n"
+
+
+@pytest.mark.parametrize(
+    ("fail_stages", "existing"),
+    [
+        ("before_ledger,rollback_after_interim", True),
+        ("after_note_rename,rollback_after_note", True),
+        ("before_ledger,rollback_after_note", True),
+        ("after_note_rename,rollback_after_note", False),
+    ],
+)
+def test_mj_in_process_undo_itself_fails(tmp_path: Path, fail_stages: str, existing: bool) -> None:
+    """Spec: when the in-place undo fails too, marker and backups stay, the
+    catalog is never looser than the note, list warns, reject refuses, and the
+    next approve finishes the publish."""
+
+    w = W3(tmp_path)
+    if existing:
+        cid = w.stage(source_sha=SRC_X3, body=BODY_A, privacy="local-private")
+        r = w.approve3(cid)
+        assert r.returncode == 0, r.stderr
+        rel = str(json.loads(r.stdout)["path"])
+        w.stage(source_sha=SRC_X3, body=BODY_B, privacy="public", supersedes=rel)
+    else:
+        cid = w.stage(source_sha=SRC_X3, body=BODY_B, privacy="public")
+        rel = w.rel("Synthetic Replace Note", cid)
+    n_before = len(w.approved())
+
+    r = w.approve3(cid, R3_FAIL_STAGES=fail_stages)
+    assert (r.returncode, r.stdout) == (1, ""), r.stderr
+    assert r.stderr == "error: internal_error\n", r.stderr
+    assert (w.cands / f".publish-{cid}.json").is_file(), "marker must stay after a failed undo"
+    if existing:
+        assert (w.cands / f".publish-{cid}.old-note").is_file()
+    assert len(w.approved()) == n_before
+    _assert_catalog_not_looser(w, rel, f"after failed undo ({fail_stages})")
+
+    lst = w.list()
+    assert lst.returncode == 0 and lst.stderr == f"warning: publish_incomplete {cid}\n"
+    before = _snap(tmp_path)
+    rj = w.reject(cid)
+    assert (rj.returncode, rj.stderr) == (1, "error: publish_in_progress\n")
+    assert _snap(tmp_path) == before
+
+    r = w.approve3(cid)
+    assert r.returncode == 0, r.stderr
+    assert w.catalog_privacy(rel) == "public"
+    assert len(w.approved()) == n_before + 1
+    assert w.residue() == []
+    assert w.list().stderr == ""
+
+
+def test_mj_reject_rechecks_marker_under_the_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An approve can write its marker after reject's pre-lock check and before
+    reject gets the lock; reject must look again under the lock and refuse."""
+
+    import contextlib
+
+    from memfw_adapter_ocr_ingest import reject as reject_mod
+    from memfw_adapter_ocr_ingest.errors import OcrIngestError
+
+    w = W3(tmp_path)
+    cid = w.stage(source_sha=SRC_X3, body=BODY_A, privacy="public")
+    real_lock = reject_mod.candidates_lock
+
+    @contextlib.contextmanager
+    def racing_lock(path: Path, *a: Any, **k: Any) -> Any:
+        # The racing approve, which held the lock, has just written its marker.
+        (w.cands / f".publish-{cid}.json").write_text("{}\n", encoding="utf-8")
+        with real_lock(path, *a, **k) as held:
+            yield held
+
+    monkeypatch.setattr(reject_mod, "candidates_lock", racing_lock)
+    before = _snap(tmp_path)
+    with pytest.raises(OcrIngestError) as exc:
+        reject_mod.reject_candidate(w.cands, cid)
+    assert exc.value.code == "publish_in_progress"
+    after = _snap(tmp_path)
+    after.pop(f"cands/.publish-{cid}.json")
+    assert after == before
+    assert (w.cands / cid / "note.md").is_file()
+    assert not (w.cands / "_trash").exists()
+    assert not (w.cands / "ledger.jsonl").exists()
