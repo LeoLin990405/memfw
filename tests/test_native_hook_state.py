@@ -258,3 +258,21 @@ def test_hash_named_directories_do_not_fill_request_slots(tmp_path: Path) -> Non
         (queue / f"{index:016x}.json").mkdir()
     enqueue(state, None, "test-agent", "synthetic-session")
     assert sum(path.is_file() for path in queue.iterdir()) == 1
+
+
+def test_permissive_umask_keeps_state_private(tmp_path: Path) -> None:
+    """D10: a lax umask (common on Linux hosts) must not widen hook state modes."""
+
+    state = tmp_path / "lax" / "state"
+    previous = os.umask(0o000)
+    try:
+        enqueue(state, None, "test-agent", "synthetic-session-umask")
+        _degrade(state)
+    finally:
+        os.umask(previous)
+    assert stat.S_IMODE(state.stat().st_mode) == 0o700
+    entries = list(state.rglob("*"))
+    assert (state / "ingest-queue").is_dir() and (state / "degraded.jsonl").is_file()
+    for entry in entries:
+        mode = stat.S_IMODE(entry.lstat().st_mode)
+        assert mode == (0o700 if entry.is_dir() else 0o600), (entry.name, oct(mode))
