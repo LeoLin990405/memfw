@@ -134,7 +134,11 @@ learns the model name and prompt version by building the backend. The
 overview never builds it and reads both from the configured spec's latest
 worker run (finished runs first; new reports store `backend_spec` and
 `prompt_version`), so the state of that run (`ok`, `running`, `degraded`)
-does not matter. When the backend's configuration or version changed after
+does not matter. A run the worker recorded with the backend refused (a
+missing API key, `cloud` turned off, an adapter that cannot be imported) is
+the spec's latest run as well: both commands then name the backend
+`refused:<spec>`, so an `expect_backend` that names the model reports
+`backend_not_in_use` until a run succeeds again. When the backend's configuration or version changed after
 its last worker run (a new model name in its options, an upgrade that changes
 its prompt version), the overview still uses what that run recorded, so the
 two commands can differ until the next worker run. With no worker run of the

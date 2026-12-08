@@ -42,7 +42,9 @@ projections out of the vault; see the 0.4.0
   worker run instead of building the backend. If the backend's configuration
   or version changed after that run (a new model name, a new prompt version),
   or no run of the spec exists yet, it can differ from `memfw conversations
-  status` until the next worker run.
+  status` until the next worker run. A run recorded with the backend refused
+  counts as that latest run, so a refused backend is reported as
+  `backend_not_in_use` by both commands.
 - `memfw status --full --watch`: a SIGINT or SIGTERM that arrives during
   interpreter start-up or CLI import, before the command has parsed its
   arguments, still gets Python's default handling.

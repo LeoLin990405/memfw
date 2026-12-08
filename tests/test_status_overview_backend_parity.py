@@ -16,7 +16,7 @@ from typer.testing import CliRunner
 from memfw.cli import app as cli_app
 from memfw.conversations.worker import PROMPT_VERSION, RunReport, WorkState, backend_in_use
 from memfw.core.repository import Repository
-from memfw.ports.models import ModelReply
+from memfw.ports.models import BackendUnavailable, ModelReply
 
 MODULE = "memfw_parity_fakeback"
 SPEC = f"{MODULE}:factory"
@@ -227,3 +227,70 @@ def test_known_difference_without_any_run_of_the_spec(tmp_path: Path) -> None:
     root2, work2 = _vault(tmp_path / "spec", SPEC)
     _insert(work2, summaries=[(MODEL, PROMPT_VERSION)], runs=[])
     assert _verdicts(root2) == (False, False)
+
+
+# --- r6 (audit I-1): runs the worker recorded with a refused backend ------------
+
+
+def _refuse(monkeypatch: pytest.MonkeyPatch, cause: str) -> None:
+    """Make the configured backend refused the way an operator would hit it."""
+
+    module = sys.modules[MODULE]
+    if cause == "no_key":
+
+        def keyed(options: Any = None) -> _Backend:
+            raise BackendUnavailable("no_key")
+
+        monkeypatch.setattr(module, "factory", keyed)
+    elif cause == "cloud_off":
+
+        class _Cloud(_Backend):
+            local = False
+
+        monkeypatch.setattr(module, "factory", lambda options=None: _Cloud())
+    else:  # not_importable: the adapter was uninstalled
+        monkeypatch.delitem(sys.modules, MODULE)
+
+
+@pytest.mark.usefixtures("fake_backend")
+@pytest.mark.parametrize("cause", ["no_key", "cloud_off", "not_importable"])
+@pytest.mark.parametrize("expect", [MODEL, SPEC])
+def test_refused_worker_runs_count_for_the_configured_spec(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cause: str, expect: str
+) -> None:
+    """A real worker run with a refused backend is the spec's latest run: the overview
+    reaches the ``conversations status`` verdict instead of reaching back to the last
+    run that worked (audit r5 I-1)."""
+
+    root, work = _vault(tmp_path, expect)
+    _seed(work, earlier=True, latest="ok", summary=True)
+    assert _verdicts(root) == (False, False)
+    _refuse(monkeypatch, cause)
+    runner = CliRunner()
+    for _ in range(2):
+        ran = runner.invoke(
+            cli_app, ["conversations", "worker", "--root", str(root), "--no-ingest"]
+        )
+        assert "refused:" + SPEC in ran.output, ran.output
+    refused_rows = 0
+    with work.open() as connection:
+        for row in connection.execute("SELECT status, report FROM runs"):
+            if json.loads(row["report"]).get("backend") == "refused:" + SPEC:
+                assert row["status"] == "degraded"
+                refused_rows += 1
+    assert refused_rows == 2
+    # With the model name expected, both say not in use; with the spec expected,
+    # ``conversations status`` still finds the spec among the names (unchanged).
+    flagged = expect == MODEL
+    assert _verdicts(root) == (flagged, flagged)
+    full = runner.invoke(cli_app, ["status", "--full", "--json", "--root", str(root)])
+    payload = json.loads(full.output)
+    segment = payload["segments"]["conversations"]
+    if flagged:
+        assert segment["state"] == "degraded"
+        assert segment["reasons"] == ["backend_not_in_use"]
+        assert payload["overall"]["state"] != "ok"
+        assert "conversations:backend_not_in_use" in payload["overall"]["reasons"]
+        assert full.exit_code == 1
+    else:
+        assert "backend_not_in_use" not in segment["reasons"]

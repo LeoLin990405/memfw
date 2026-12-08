@@ -790,13 +790,18 @@ def _overview_backend_active(
     it takes both values from the configured spec's latest run: the newest
     report whose ``backend_spec`` is the configured spec (finished runs first;
     a ``running`` row counts only when none has finished), or an older report
-    without ``backend_spec`` whose recorded name is the expected one. The
-    prompt version is the one that report stored; without it, the version of
-    that model's newest summary; else the default. Summaries are then counted
-    exactly as ``conversations status`` counts them.
+    without ``backend_spec`` whose recorded name is the expected one. A run the
+    worker recorded with the backend refused (``refused:<spec>``, no
+    ``backend_spec``) is that spec's latest run too: ``conversations status``
+    then names the backend ``refused:<spec>`` and counts the default prompt
+    version, and so does the overview. The prompt version is the one the
+    report stored; without it, the version of that model's newest summary;
+    else the default. Summaries are then counted exactly as ``conversations
+    status`` counts them.
     """
     version = PROMPT_VERSION
     names = {spec}
+    refused_name = "refused:" + spec[:200]
     if spec == "extractive":
         names = {"extractive"}
     else:
@@ -810,6 +815,9 @@ def _overview_backend_active(
             factory = report.get("backend_spec")
             if not isinstance(recorded, str) or not recorded:
                 continue
+            if factory is None and recorded == refused_name:
+                names.add(recorded)
+                break
             if factory != spec and not (factory is None and recorded == expected):
                 continue
             names.add(recorded)
