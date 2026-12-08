@@ -53,7 +53,7 @@ if TYPE_CHECKING:
     from memfw.index.readonly import CjkShortAdmission
 
 from memfw.core.epistemic import OPEN_QUESTION_TYPE
-from memfw.core.errors import MemfwError
+from memfw.core.errors import IntegrityError, MemfwError
 from memfw.core.models import MemoryDocument
 from memfw.core.repository import Repository
 from memfw.notes.index import (
@@ -635,20 +635,27 @@ def default_resolvers(
     return resolvers
 
 
-def _indexed_question_ids(repository: Repository, tenant: str) -> list[str] | None:
+def _indexed_question_ids(
+    repository: Repository, tenant: str, deadline: float | None = None,
+) -> list[str] | None:
     """Ids the search index lists as ``open-question`` in ``tenant``; None if unreadable.
 
     The index only narrows which files are read: each one is still parsed
     from the vault and judged by the call's policy. Callers run the index
     staleness check first (``Runtime.ensure_index``).
+
+    ``deadline`` (a ``time.monotonic()`` instant) caps how long SQLite waits
+    for a locked index (5 seconds without one); a lock that outlasts it reads
+    as an unreadable index.
     """
 
     path = repository.index_path
     if path.is_symlink() or not path.is_file():
         return None
+    busy_timeout = 5.0 if deadline is None else max(0.0, deadline - time.monotonic())
     try:
         uri = f"{path.resolve().as_uri()}?mode=ro"
-        with closing(sqlite3.connect(uri, uri=True, timeout=5)) as connection:
+        with closing(sqlite3.connect(uri, uri=True, timeout=busy_timeout)) as connection:
             rows = connection.execute(
                 "SELECT id FROM memory_access WHERE memory_type = ? AND tenant = ? ORDER BY id",
                 (OPEN_QUESTION_TYPE, tenant),
@@ -715,6 +722,7 @@ def open_questions(
     deadline: float | None = None,
     select: Callable[[MemoryDocument], bool] | None = None,
     prefilter: Callable[[bytes], bool] | None = None,
+    raise_integrity: bool = False,
 ) -> list[MemoryDocument]:
     """The unresolved open questions ``policy`` lets this caller see, by id.
 
@@ -735,9 +743,13 @@ def open_questions(
     scan. ``select`` drops a parsed question before the policy runs.
     ``prefilter`` sees the raw file bytes first and skips the parse when it
     returns false; it must only reject files ``select`` would reject.
+    ``raise_integrity`` lets an ``IntegrityError`` from the read (a pending
+    transaction, or a file that does not parse) propagate instead of skipping
+    the file.
     """
 
-    ids = _indexed_question_ids(repository, policy.tenant)
+    _check_deadline(deadline)
+    ids = _indexed_question_ids(repository, policy.tenant, deadline)
     if ids is None:
         ids = _scanned_question_ids(repository, deadline)
     found: list[MemoryDocument] = []
@@ -756,6 +768,10 @@ def open_questions(
                 continue
         try:
             document = repository.get(memory_id)
+        except IntegrityError:
+            if raise_integrity:
+                raise
+            continue
         except (MemfwError, OSError, UnicodeDecodeError, ValueError):
             continue
         if document.open_question is None:
@@ -778,6 +794,7 @@ def open_question_index(
     deadline: float | None = None,
     select: Callable[[MemoryDocument], bool] | None = None,
     prefilter: Callable[[bytes], bool] | None = None,
+    raise_integrity: bool = False,
 ) -> OpenQuestionIndex:
     """The open questions ``policy`` lets this caller see, keyed for labelling.
 
@@ -785,11 +802,12 @@ def open_question_index(
     tenant, or one the policy drops, contributes nothing and its id can never
     appear in a label. ``keep`` (the caller's privacy clearance, MM0) drops
     more: a question it refuses gives neither its id nor ``conflicted``.
+    ``raise_integrity`` is passed to :func:`open_questions`.
     """
 
     questions = open_questions(
         repository, policy, now=now, lifecycle=lifecycle, deadline=deadline, select=select,
-        prefilter=prefilter,
+        prefilter=prefilter, raise_integrity=raise_integrity,
     )
     kept: list[tuple[str, list[str], list[str]]] = []
     for document in questions:
@@ -813,6 +831,7 @@ def open_question_labels_for(
     lifecycle: Lifecycle | None = None,
     deadline: float | None = None,
     relevant_only: bool = False,
+    raise_integrity: bool = False,
 ) -> dict[str, tuple[str, ...]]:
     """Open-question labels for each hit id that has any (others are absent).
 
@@ -828,6 +847,11 @@ def open_question_labels_for(
     only questions that share a concept with one of them or list one in
     ``conflicts`` before ``policy`` and ``keep`` run: the labels are the same,
     with less work when most questions concern other hits.
+
+    ``raise_integrity`` lets an ``IntegrityError`` from reading a hit or a
+    question (for example a pending transaction from a concurrent write)
+    propagate instead of skipping that file, so a caller can report the step
+    as failed rather than return fewer labels. The default skips, as before.
     """
 
     if not memory_ids:
@@ -841,6 +865,10 @@ def open_question_labels_for(
                 continue
             try:
                 document = repository.get(memory_id)
+            except IntegrityError:
+                if raise_integrity:
+                    raise
+                continue
             except (MemfwError, OSError, UnicodeDecodeError, ValueError):
                 continue
             if document.tenant != policy.tenant:
@@ -868,8 +896,13 @@ def open_question_labels_for(
         # A relevant question's file holds one of these strings verbatim as UTF-8
         # (memfw writes YAML unescaped and never folds a value without spaces).
         # A value with whitespace may be folded: then every question is parsed.
+        # A value with an apostrophe may be single-quoted with it doubled
+        # (``'#concept:O''Brien'``): then every question is parsed too.
         # A file with a backslash may hold an escaped value: it is parsed too.
-        if all(not any(ch.isspace() for ch in needle) for needle in needles):
+        if all(
+            "'" not in needle and not any(ch.isspace() for ch in needle)
+            for needle in needles
+        ):
             encoded = tuple(needle.encode("utf-8") for needle in needles)
 
             def prefilter(raw: bytes) -> bool:
@@ -878,6 +911,7 @@ def open_question_labels_for(
     index = open_question_index(
         repository, policy, now=now, keep=keep, lifecycle=lifecycle,
         deadline=deadline, select=select, prefilter=prefilter,
+        raise_integrity=raise_integrity,
     )
     if not index:
         return {}

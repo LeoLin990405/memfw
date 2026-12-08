@@ -5393,10 +5393,15 @@ class FleetCompatEngine:
             and admission is not None
             and shadow_boundary is not None
         ):
-            # The worker checks the same instant before each file, so a slow scan
-            # stops and frees its slot instead of holding it past the deadline.
+            # One instant is both the wait cutoff and the worker's deadline: the
+            # worker checks it before each file, so a slow scan stops and frees
+            # its slot when the caller stops waiting. It folds in every limit
+            # ``run_source`` applies (the total and memory deadlines are in
+            # ``memory_deadline``; ``source_timeouts.memory_labels`` here).
             labels_deadline = min(
-                memory_deadline, time.monotonic() + FLEET_RECALL_LABELS_BUDGET_SECONDS,
+                memory_deadline,
+                time.monotonic() + FLEET_RECALL_LABELS_BUDGET_SECONDS,
+                started_mono + limits.timeout_for("memory_labels", math.inf),
             )
             labels_scope, found_labels = run_source(
                 "memory_labels",
@@ -5413,6 +5418,10 @@ class FleetCompatEngine:
                     lifecycle=lifecycle,
                     deadline=labels_deadline,
                     relevant_only=True,
+                    # A read refused mid-write (pending transaction) fails the
+                    # step as ``source_error:memory_labels`` instead of
+                    # silently dropping that file's labels.
+                    raise_integrity=True,
                 ),
                 deadline=labels_deadline,
             )

@@ -745,6 +745,9 @@ def _status_info(root: Path) -> list[str]:
         ("false", ["fleet_recall_labels:off"]),
         ("'true'", ["fleet_recall_labels:off", "fleet_recall_labels_not_boolean"]),
         ("1", ["fleet_recall_labels:off", "fleet_recall_labels_not_boolean"]),
+        # YAML 1.1 reads bare ``yes`` / ``on`` as booleans (documented, M5).
+        ("yes", ["fleet_recall_labels:on"]),
+        ("on", ["fleet_recall_labels:on"]),
     ],
 )
 def test_memory_status_reports_the_effective_switch(
@@ -757,3 +760,173 @@ def test_memory_status_reports_the_effective_switch(
     info = _status_info(repository.root)
     assert [item for item in info if item.startswith("fleet_recall_labels")] == expected
     assert [item for item in info if not item.startswith("fleet_recall_labels")] == absent
+
+
+# --- r2: audit I1, I2, M2, M3 ------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("concept", "quoted"),
+    [("#concept:O'Brien", "'#concept:O''Brien'"), ("@team:o'neil", "'@team:o''neil'")],
+)
+def test_single_quoted_concept_labels_match_native(
+    tmp_path: Path, concept: str, quoted: str,
+) -> None:
+    """I1: memfw's writer single-quotes these concepts and doubles the apostrophe."""
+
+    repository = Repository(tmp_path / "vault")
+    repository.init()
+    _set_switch(repository, "true")
+    repository.add("Quorbel hit", "the quorbel memory", memory_id="m-hit", about=[concept],
+                   privacy="public")
+    repository.add(
+        "Unrelated item", "plain words only", memory_id="q-apos", about=[concept],
+        privacy="public", memory_type=OPEN_QUESTION_TYPE,
+        open_question={"question": "unknown", "conflicts": []},
+    )
+    _indexed(repository)
+    text = (repository.root / "memories" / "q-apos.md").read_text(encoding="utf-8")
+    assert f"- {quoted}\n" in text and concept not in text  # the needle is not verbatim
+    payload = _recall(repository.root, query="quorbel")
+    # The question is not a row itself, so its own id cannot match its file.
+    assert [row["id"] for row in payload["results"] if row["source"] == "memory"] == ["m-hit"]
+    native = Gateway(
+        repository.root, tenant="", entity_enabled=False, allowed_sources=(),
+    ).search("quorbel", limit=20, mode="fts", labels=True)
+    native_labels = {row["id"]: row["recall_labels"] for row in native["results"]}
+    assert native_labels["m-hit"] == ["open_question:q-apos"]
+    assert _open_labels(_labels(payload)["m-hit"]) == native_labels["m-hit"]
+    assert payload["degraded"] == {}
+
+
+def test_memory_labels_timeout_frees_the_slot_for_the_next_request(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """I2: ``source_timeouts.memory_labels`` is also the worker's deadline."""
+
+    import threading
+
+    import memfw.recall.builtin as builtin
+
+    repository = _vault(tmp_path)
+    for index in range(150):
+        repository.add(
+            f"Zorbix extra question {index}", "another zorbix port question",
+            memory_id=f"q-extra-{index}", about=[PORT], privacy="public",
+            memory_type=OPEN_QUESTION_TYPE,
+            open_question={"question": f"zorbix {index}", "conflicts": []},
+        )
+    config = repository.read_config()
+    config["runtime"] = {
+        "recall": {"max_inflight": 1, "source_timeouts": {"memory_labels": 1.5}},
+    }
+    repository.configure(config)
+    _indexed(repository)
+    real_is_open = builtin._is_open
+
+    def slow_is_open(*args: Any, **kwargs: Any) -> bool:
+        time.sleep(0.02)
+        return real_is_open(*args, **kwargs)
+
+    monkeypatch.setattr(builtin, "_is_open", slow_is_open)
+    # Without the fix the worker would scan the whole ~3 s instead of the 1.5 s cutoff.
+    monkeypatch.setattr(fleet_compat, "FLEET_RECALL_LABELS_BUDGET_SECONDS", 30.0)
+    started = threading.Event()
+    ended = threading.Event()
+    real_labels_for = open_question_labels_for
+
+    def tracked(*args: Any, **kwargs: Any) -> Any:
+        started.set()
+        try:
+            return real_labels_for(*args, **kwargs)
+        finally:
+            ended.set()
+
+    monkeypatch.setattr(fleet_compat, "open_question_labels_for", tracked)
+    gateway = _fleet(repository.root)
+    first = _recall(repository.root, gateway=gateway, limit=5)
+    assert first["degraded"] == {"memory_labels": "source_timeout:memory_labels"}
+    assert started.is_set(), "label worker never started; cutoff passed before the step"
+    # The worker stops at the same instant the caller stopped waiting (one file late at most).
+    assert ended.wait(0.5), "label worker kept running after the caller timed out"
+    monkeypatch.setattr(fleet_compat, "open_question_labels_for", real_labels_for)
+    monkeypatch.setattr(builtin, "_is_open", real_is_open)
+    second = _recall(repository.root, gateway=gateway, limit=5)
+    assert "memory" not in second["degraded"], second["degraded"]
+    assert any(row["source"] == "memory" for row in second["results"])
+
+
+def test_pending_transaction_reports_label_error_and_keeps_rows(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """M2: a write that starts during the label step fails it instead of hiding labels."""
+
+    repository = _indexed(_vault(tmp_path))
+    _set_switch(repository, "false")
+    off = _recall(repository.root)
+    _set_switch(repository, "true")
+    pending = repository.root / ".pending.json"
+    real_labels_for = open_question_labels_for
+
+    def concurrent_write(*args: Any, **kwargs: Any) -> Any:
+        # Another process's write transaction holds ``.pending.json`` meanwhile.
+        pending.write_text("{}", encoding="utf-8")
+        try:
+            return real_labels_for(*args, **kwargs)
+        finally:
+            pending.unlink()
+
+    monkeypatch.setattr(fleet_compat, "open_question_labels_for", concurrent_write)
+    failed = _recall(repository.root)
+    assert failed["results"] == off["results"]
+    assert failed["degraded"] == {"memory_labels": "source_error:memory_labels"}
+    assert failed["sources"] == [*off["sources"], "memory_labels"]
+    assert "source_error:memory_labels" in failed["retrieval_health"]["reasons"]
+    assert "pending" not in json.dumps(failed)
+    # Once the write is over the next request has its labels again.
+    monkeypatch.setattr(fleet_compat, "open_question_labels_for", real_labels_for)
+    healed = _recall(repository.root)
+    assert healed["degraded"] == {}
+    assert _labels(healed)["m-a"] == [OPEN, CONFLICTED]
+
+
+def test_raise_integrity_is_opt_in(tmp_path: Path) -> None:
+    repository = _indexed(_vault(tmp_path))
+    (repository.root / ".pending.json").write_text("{}", encoding="utf-8")
+    policy = FilterPolicy(tenant="")
+    now = datetime.now(UTC)
+    assert open_question_labels_for(repository, ["m-a"], policy, now=now) == {}
+    assert open_question_labels_for(repository, ["m-a"], policy, now=now,
+                                    relevant_only=True) == {}
+    from memfw.core.errors import IntegrityError
+
+    with pytest.raises(IntegrityError):
+        open_question_labels_for(repository, ["m-a"], policy, now=now,
+                                 relevant_only=True, raise_integrity=True)
+
+
+def test_locked_index_wait_is_bounded_by_the_deadline(tmp_path: Path) -> None:
+    """M3: SQLite's busy wait on a locked index stops at the label deadline."""
+
+    import sqlite3
+
+    from memfw.recall.builtin import _indexed_question_ids
+
+    repository = _indexed(_vault(tmp_path))
+    assert _indexed_question_ids(repository, "") == [QUESTION]
+    locker = sqlite3.connect(repository.index_path, isolation_level=None)
+    try:
+        locker.execute("BEGIN EXCLUSIVE")
+        began = time.monotonic()
+        assert _indexed_question_ids(repository, "", time.monotonic() + 0.2) is None
+        assert time.monotonic() - began < 2.0  # 5 s before the fix
+        began = time.monotonic()
+        with pytest.raises(TimeoutError):
+            open_question_labels_for(
+                repository, ["m-a"], FilterPolicy(tenant=""), now=datetime.now(UTC),
+                deadline=time.monotonic() + 0.2,
+            )
+        assert time.monotonic() - began < 2.0
+    finally:
+        locker.rollback()
+        locker.close()

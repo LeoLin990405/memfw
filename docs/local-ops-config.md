@@ -149,16 +149,23 @@ from these keys.
   native `labels: true` about archived questions and `sensitivity`.
   Leaving the key out, `false`, or any value that is not a boolean gives the
   0.8.1 reply. The string `"true"` (quoted) is not a boolean, so it also leaves
-  labels off. `memory_status` shows the value in effect when the key is set:
+  labels off. The YAML loader follows YAML 1.1, so bare `yes`, `on`, `no` and
+  `off` are booleans: `yes` and `on` turn labels on, as `true` does. `memory_status` shows the value in effect when the key is set:
   `fleet_recall_labels:on` or `fleet_recall_labels:off` in `info`, plus
   `fleet_recall_labels_not_boolean` when the value is not a boolean. The key
   is read on each request. The label lookup has its own 1.5 second budget,
-  shortened by the memory deadline when one is configured, and stops at it. A
+  shortened by the memory deadline when one is configured and by
+  `runtime.recall.source_timeouts.memory_labels` when that is earlier. The
+  wait and the lookup worker use the same cutoff, so the worker stops and
+  frees its slot when the request stops waiting. A
   lookup that fails, times out or finds no free worker keeps the rows
   unlabelled and reports `memory_labels` in `sources`, `degraded` and
   `retrieval_health` (`source_error:`, `source_timeout:` or
   `source_busy:memory_labels`), which also makes `retrieval_health.mode`
-  `degraded`.
+  `degraded`. A file that cannot be read because another process is in the
+  middle of a write (or that does not parse) fails the lookup as
+  `source_error:memory_labels` rather than dropping only its labels; native
+  `memory_search` with `labels: true` still skips such a file.
 - Check new gateway wiring with `tools/list`, `notes_search`, `notes_explore`
   and `recall` using a synthetic public note. Check the server log for
   `shadow_log_failed` and inspect the shadow file separately. Set

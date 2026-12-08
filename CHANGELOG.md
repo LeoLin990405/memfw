@@ -25,7 +25,20 @@ projections out of the vault; see the 0.4.0
   `vault.yaml` `mcp.fleet_recall_labels: true`. Any other value, including the
   string `"true"`, keeps the 0.8.1 reply; `memory_status` reports the value in
   effect when the key is set. Questions follow Fleet row admission.
-  `tools/list` and the closed Fleet mode are unchanged.
+  `tools/list` and the closed Fleet mode are unchanged. Concepts written as
+  single-quoted YAML (an apostrophe after a leading `#` or `@`) label the same
+  as native. `runtime.recall.source_timeouts.memory_labels` also stops the
+  label worker, so it frees its slot when the request stops waiting. A read
+  refused mid-write reports `source_error:memory_labels` instead of fewer
+  labels.
+
+### Known issues
+
+- Fleet `recall` labels read a question's `about` and `conflicts` and its
+  privacy in two separate file reads. A question switched from private to
+  public in the moment between them can label with its previous relations; it
+  is public by the time of the reply, so no hidden question id is shown
+  (add-fleet-recall-labels audit M1).
 
 ## [0.8.1] — 2026-12-03
 
