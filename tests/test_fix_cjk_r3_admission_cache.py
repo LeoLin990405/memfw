@@ -296,11 +296,14 @@ def test_visible_sections_over_the_cap_still_skip(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize("skip", ["size", "admission"])
-def test_health_counts_skips_on_their_own(skip: str) -> None:
-    payload = {"mode": "fts", "degraded": False, "results": [{"id": "a"}],
-               "errors": [f"cjk_short_scoring_skipped:{skip}"]}
+def test_health_never_counts_a_skip_as_source_error(skip: str) -> None:
+    # A designed skip returned the original (correct) order: no reason, so the
+    # health equals the one without it; the skip stays countable in ``errors``.
+    base = {"mode": "fts", "degraded": False, "results": [{"id": "a"}]}
+    plain = health.from_memory_search({**base, "errors": []}, requested_mode="fts")
+    payload = {**base, "errors": [f"cjk_short_scoring_skipped:{skip}"]}
     out = health.from_memory_search(payload, requested_mode="fts")
-    assert f"cjk_short_scoring_skipped:{skip}" in out["reasons"]
+    assert out == plain
     assert not any(reason.startswith("source_error") for reason in out["reasons"])
     assert out["mode"] == "full" and out["confidence"] == "high"
 
@@ -312,16 +315,15 @@ def test_health_skip_does_not_hide_semantic_empty() -> None:
     skipped = health.from_memory_search(
         {**base, "errors": ["cjk_short_scoring_skipped:size"]}, requested_mode="hybrid",
     )
-    assert set(skipped["reasons"]) == {*plain["reasons"], "cjk_short_scoring_skipped:size"}
-    assert skipped["mode"] == plain["mode"]
+    assert skipped == plain
+    assert "semantic_empty" in skipped["reasons"]
 
 
-def test_health_unknown_skip_suffix_stays_a_skip() -> None:
-    out = health.from_memory_search(
-        {"mode": "fts", "results": [{"id": "a"}], "errors": ["cjk_short_scoring_skipped:X Y"]},
-        requested_mode="fts",
-    )
-    assert out["reasons"] == ["cjk_short_scoring_skipped:unknown"]
+def test_reason_table_is_unchanged_by_the_skip() -> None:
+    # qdrant-recall-v1 fixes the reason table; the skip adds no code.
+    assert not any("cjk" in code for code in health.REASON_CODES)
+    with pytest.raises(ValueError):
+        health.check_reason("cjk_short_scoring_skipped:size")
 
 
 # --- error text ------------------------------------------------------------------

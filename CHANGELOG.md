@@ -32,9 +32,8 @@ projections out of the vault; see the 0.4.0
   50000; `MEMFW_SEARCH_CJK_SHORT_SCORING_MAX_SECTIONS`), counted over the
   sections the caller can see, keeps the original order above it with
   `errors` code `cjk_short_scoring_skipped:size`; an admission that raises
-  gives `cjk_short_scoring_skipped:admission`. `retrieval_health` reports
-  both as the informational reason `cjk_short_scoring_skipped:<name>`, not
-  `source_error`. `search` is now a reserved top-level `vault.yaml` key. See
+  gives `cjk_short_scoring_skipped:admission`. `retrieval_health` derives no
+  reason (and never `source_error`) from either skip; they stay in `errors`. `search` is now a reserved top-level `vault.yaml` key. See
   [docs/cjk-short-term-scoring.md](docs/cjk-short-term-scoring.md).
 
 ## [0.8.1] — 2026-12-03

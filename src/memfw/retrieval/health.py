@@ -213,11 +213,6 @@ REASON_CODES: Final[Mapping[str, Reason]] = {
     "access_not_recorded": Reason(
         "no", "a returned hit's access event or warm-up failed (hits unaffected)"
     ),
-    "cjk_short_scoring_skipped:<name>": Reason(
-        "no",
-        "the CJK joint scoring was skipped by design (<name>: size or admission); "
-        "the original order was returned",
-    ),
     # -- empty: explains an empty answer (exactly one is added) ---------------------
     "all_sources_failed": Reason("empty", "every source failed: an empty answer proves nothing"),
     "page_empty": Reason(
@@ -787,21 +782,12 @@ _ERROR_PREFIXES: Final[tuple[tuple[str, str], ...]] = (
 )
 
 
-#: ``errors`` prefix of a designed CJK joint-scoring skip (``memfw.notes.cjk_scoring``):
-#: its own informational reason, never ``source_error``.
+#: ``errors`` prefix of a designed CJK joint-scoring skip (``memfw.notes.cjk_scoring``:
+#: ``:size``, ``:admission``). The original order was returned, which is a
+#: correct answer: no reason code (never ``source_error``). The skip stays
+#: visible, and countable on its own, in the payload's ``errors``. The reason
+#: table is fixed by the ``qdrant-recall-v1`` contract, so no code is added.
 _CJK_SKIPPED: Final = "cjk_short_scoring_skipped:"
-_NAME_RE: Final = re.compile(NAME_PATTERN)
-
-
-def _cjk_skip_reason(text: str) -> str:
-    name = text[len(_CJK_SKIPPED):]
-    return _CJK_SKIPPED + (name if _NAME_RE.fullmatch(name) else "unknown")
-
-
-def _not_skips(reasons: set[str]) -> set[str]:
-    """``reasons`` without the designed CJK skips (they explain no degradation)."""
-
-    return {reason for reason in reasons if not reason.startswith(_CJK_SKIPPED)}
 
 
 def _error_reasons(errors: Iterable[Any]) -> set[str]:
@@ -809,8 +795,7 @@ def _error_reasons(errors: Iterable[Any]) -> set[str]:
     for raw in errors:
         text = str(raw)
         if text.startswith(_CJK_SKIPPED):
-            out.add(_cjk_skip_reason(text))
-            continue
+            continue  # a designed skip, not a degradation (see _CJK_SKIPPED)
         if text in _ERROR_CODES:
             out.add(_ERROR_CODES[text])
             continue
@@ -857,7 +842,7 @@ def from_memory_search(
         extra.update(f"source_fallback:{_safe_name(name)}" for name in named)
         explained = bool(
             named
-            or _not_skips(extra)  # errors name the cause (access_not_recorded included)
+            or extra  # errors name the cause (access_not_recorded included)
             or recall.get("degraded")
             or recall.get("resolvers_degraded")
             or recall.get("fail_closed")
@@ -892,7 +877,7 @@ def from_memory_search(
         reasons.add("keyword_only")
     elif used == "multihop" and payload.get("degraded"):
         reasons.add("expansion_empty")
-    elif payload.get("degraded") and not _not_skips(reasons) and used in ("hybrid", "vector"):
+    elif payload.get("degraded") and not reasons and used in ("hybrid", "vector"):
         # The semantic side recalled nothing: the hits are the FTS side's.
         reasons.update(("semantic_empty", "keyword_only"))
     # Single-source outputs: every source this mode reads failed, and nothing came back.

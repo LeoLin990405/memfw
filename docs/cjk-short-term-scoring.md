@@ -100,9 +100,9 @@ If the scoring fails in SQLite, the original order is returned and `errors`
 carries `cjk_short_scoring_failed`. If the caller's admission cannot be
 evaluated (it raises), the joint scoring is not attempted: the original
 order is returned and `errors` carries `cjk_short_scoring_skipped:admission`.
-`retrieval_health` lists both skips under their own informational reason,
-`cjk_short_scoring_skipped:<size|admission>`: a designed skip, not a source
-error, so it never lowers the mode or confidence.
+Both skips are by design and return a correct (the original) order:
+`retrieval_health` derives no reason from them (never `source_error`), so
+they never lower the mode or confidence; count them from `errors`.
 A failure in the note-keywords shadow query is logged for the shadow only
 and never marks the primary query.
 

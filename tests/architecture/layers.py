@@ -145,6 +145,8 @@ UNITS: Final[dict[str, str]] = {
     # --- L1 read paths over the projections.
     "memfw.retrieval": "L1-read",
     "memfw.memory_hybrid": "L1-read",
+    # Admitted-id cache of the CJK joint scoring (memory_hybrid uses it).
+    "memfw.cjk_joint_admission": "L1-projection",
     # --- L3 capabilities.
     "memfw.recall": "L3-capability",
     "memfw.recall.builtin": "L3-capability",
