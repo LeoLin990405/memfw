@@ -292,12 +292,7 @@ def handoff(
 
                 def _wg_read(owner_app: str, ref: str) -> list[dict[str, Any]]:
                     repo = bound_rt.open_repository()
-                    wg_store = bound_rt.working_store(repo)
-                    return list(
-                        wg_store.read(app=owner_app, session_ref=ref, include_removed=False)[
-                            "nodes"
-                        ]
-                    )
+                    return bound_rt._working_graph_reader(repo)(owner_app, ref)
 
                 working_reader = _wg_read
         share = open_share(root, as_app, store=store, working_graph=working_reader)

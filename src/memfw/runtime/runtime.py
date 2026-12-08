@@ -1029,7 +1029,13 @@ class Runtime:
 
         def _read(owner_app: str, session_ref: str) -> list[dict[str, Any]]:
             result = store.read(app=owner_app, session_ref=session_ref, include_removed=False)
-            return list(result["nodes"])
+            # Same output check as closing. Unset clearance is the remote set.
+            return self._filter_working_nodes(
+                repository,
+                result["nodes"],
+                policy_name="compat_fts",
+                now=datetime.now(UTC),
+            )
 
         return _read
 

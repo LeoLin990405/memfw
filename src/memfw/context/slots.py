@@ -534,9 +534,15 @@ def assemble_pack(
             except ValueError:
                 reason = DEGRADED_INVALID
             # The class name only: a message can carry vault paths or content.
-            _log.warning(
-                "context slot %s degraded: %s (%s)", provider.name, reason, type(exc).__name__
+            # Once the working slot has already missed its deadline, this thread
+            # is abandoned. The later exception is diagnostic, so it stays at debug.
+            slot_deadline = started + float(timeouts.get(provider.name, default_timeout))
+            log = (
+                _log.debug
+                if provider.name == WORKING_SLOT and completed_at > slot_deadline
+                else _log.warning
             )
+            log("context slot %s degraded: %s (%s)", provider.name, reason, type(exc).__name__)
             outcomes[provider.name] = _SlotOutcome(degraded=reason, completed_at=completed_at)
         finally:
             inflight.release(provider.name)
