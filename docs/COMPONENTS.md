@@ -405,8 +405,8 @@ memfw notes related-sections-build --notes-db /tmp/notes.sqlite \
 With `MEMFW_MCP_CLEARANCE` set, `memfw memory-related` applies the same rule as
 MCP `memory_related` (tenant, allowed sources, clearance) against the vault at
 `--root` (default `.`): a neighbour the clearance withholds is left out, and a
-withheld memory (or an id the vault cannot hold) reads as
-`error: Memory not found: <id>` (exit 2). An unopenable vault or `vault.yaml`
+withheld memory (or an id the vault cannot hold, echoed escaped as
+`'<id>'` so stderr stays one line) reads as `error: Memory not found: <id>` (exit 2). An unopenable vault or `vault.yaml`
 (or a runtime setting the CLI rejects) prints `error: vault_unavailable`, a
 memory of another tenant or source `error: memory is not visible in this
 tenant`, an unreadable projection or a row that cannot be judged or printed

@@ -225,7 +225,7 @@ memfw notes related-sections-build --notes-db /tmp/notes.sqlite \
 设了 `MEMFW_MCP_CLEARANCE` 时，`memfw memory-related` 按 `--root`（默认 `.`）处的
 vault，用与 MCP `memory_related` 相同的规则（tenant、允许的来源、clearance）判定：
 clearance 不允许的关联条目不输出；记忆本身被扣下时输出 `error: Memory not found: <id>`
-（vault 不可能有的 id 也一样），退出码 2；其他 tenant 或调用方不能读的来源的记忆输出
+（vault 不可能有的 id 也一样，但按 `'<id>'` 转义回显，stderr 保持一行），退出码 2；其他 tenant 或调用方不能读的来源的记忆输出
 `error: memory is not visible in this tenant`。vault 打不开、`vault.yaml` 无效、或 CLI
 拒绝的运行时设置（如错误的 `MEMFW_RECALL_FTS_TERM_FALLBACK`）时输出
 `error: vault_unavailable`；派生库读不出、或有行无法判定/输出时输出

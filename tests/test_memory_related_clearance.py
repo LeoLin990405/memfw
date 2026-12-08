@@ -570,7 +570,28 @@ def test_invalid_id_reads_as_not_found(
     args = ["memory-related", "--related-db", str(repo.root / ".memfw-related.sqlite"),
             "--root", str(repo.root), "--", bad_id]
     result = CliRunner().invoke(app, args)
-    _assert_fails_closed(result, f"Memory not found: {bad_id}", repo)
+    from memfw.ports.types import MEMORY_ID_RE
+
+    # A well-formed id (M-PUB) is looked up; a malformed one is echoed escaped.
+    shown = bad_id if MEMORY_ID_RE.fullmatch(bad_id) else repr(bad_id)
+    _assert_fails_closed(result, f"Memory not found: {shown}", repo)
+
+
+def test_invalid_id_with_newline_cannot_forge_a_second_stderr_line(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """M-1n: an id carrying a newline is echoed escaped; stderr stays exactly one line."""
+
+    repo = _vault(tmp_path)
+    monkeypatch.setenv("MEMFW_MCP_CLEARANCE", REMOTE)
+    forged = "m-pub\nerror: related_unavailable"
+    args = ["memory-related", "--related-db", str(repo.root / ".memfw-related.sqlite"),
+            "--root", str(repo.root), "--", forged]
+    result = CliRunner().invoke(app, args)
+    assert result.exit_code == 2
+    assert result.stdout == ""
+    assert result.stderr.count("\n") == 1
+    assert result.stderr == "error: Memory not found: 'm-pub\\nerror: related_unavailable'\n"
 
 
 def test_help_adds_only_the_root_option() -> None:

@@ -1671,7 +1671,8 @@ def _cleared_memory_related(
         fail("vault_unavailable")
     if not MEMORY_ID_RE.fullmatch(memory_id):
         # Not a memory id the vault could hold: the vault has no such memory.
-        fail(f"Memory not found: {memory_id}")
+        # Echoed escaped (as MCP does) so stderr stays one line.
+        fail(f"Memory not found: {memory_id!r}")
     try:
         try:
             document = repository.get(memory_id)

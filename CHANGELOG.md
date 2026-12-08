@@ -23,8 +23,8 @@ projections out of the vault; see the 0.4.0
   the memory and each neighbour are judged against the vault at the new
   `--root` option (default `.`) by the same rule as MCP `memory_related`
   (tenant, allowed sources, clearance). A withheld memory reads as
-  `error: Memory not found: <id>` (also an id the vault cannot hold, such as
-  `a/b`); a memory of another tenant or a source the caller may not read reads
+  `error: Memory not found: <id>` (also an id the vault cannot hold, echoed
+  escaped on one line, such as `'a/b'`); a memory of another tenant or a source the caller may not read reads
   as `error: memory is not visible in this tenant`. An unopenable vault or
   invalid `vault.yaml`, or a runtime setting the CLI rejects (such as a bad
   `MEMFW_RECALL_FTS_TERM_FALLBACK`), fails closed with `vault_unavailable`; an
