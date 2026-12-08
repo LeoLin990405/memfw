@@ -14,9 +14,7 @@ import uuid
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from math import isfinite
-from typing import Literal, Protocol
-
-import jieba
+from typing import Literal, Protocol, TypedDict
 
 from . import http as notes_http
 from .feedback import CandidateTrace, FeedbackStore, RetrievalTrace
@@ -84,6 +82,10 @@ def resolve_rerank_backend(
 
 
 Mode = Literal["fts", "vector", "hybrid"]
+
+
+class _IndexAdmissionArgs(TypedDict, total=False):
+    path_admit: Callable[[str], bool]
 
 
 class RerankerProvider(Protocol):
@@ -344,6 +346,12 @@ def _dedupe(hits: Sequence[NoteHit]) -> list[NoteHit]:
 def query_coverage(query: str, text: str) -> float:
     """Fraction of query terms present in a candidate, for opt-in abstention."""
 
+    try:
+        import jieba
+    except ImportError:
+        # The optional coverage check cannot establish a match without its tokenizer.
+        return 0.0
+
     def terms(value: str) -> set[str]:
         output: list[str] = []
         for word in jieba.lcut(value.lower()):
@@ -505,6 +513,7 @@ class NotesRetriever:
         task_id: str | None = None,
         tenant: str = "",
         source: str = "",
+        path_admit: Callable[[str], bool] | None = None,
     ) -> RetrievalResult:
         _validate_change_event_mode(change_event_mode)
         final_k = limit or self.config.final_k
@@ -514,6 +523,9 @@ class NotesRetriever:
             errors.append(SEMANTIC_QUERY_WITHHELD)
         rewrites = self._rewrite(query, errors)
         fused: dict[tuple[str, int | None], tuple[float, NoteHit, int]] = {}
+        admission: _IndexAdmissionArgs = (
+            {"path_admit": path_admit} if path_admit is not None else {}
+        )
         for text in rewrites:
             hits = self.index.search(
                 text,
@@ -528,6 +540,7 @@ class NotesRetriever:
                 mode=self.config.mode,
                 candidates=self.config.candidates,
                 rrf_k=self.config.rrf_k,
+                **admission,
             )
             for rank, hit in enumerate(hits, start=1):
                 if self.admit is not None and not self.admit(hit):
@@ -579,6 +592,7 @@ class NotesRetriever:
                     since=since,
                     until=until,
                     change_event_mode=change_event_mode,
+                    path_admit=path_admit,
                 )
                 # With an admission (a clearance) the note is silent: "nothing
                 # vector-recalled" must read the same whether nothing matched

@@ -10,7 +10,7 @@ from __future__ import annotations
 import os
 import time
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 from ._ports import (
@@ -25,6 +25,7 @@ from ._ports import (
 )
 from .boundary import RecallBoundary, bounded_limit, reject_before_search
 from .coordinator import (
+    CandidateAdmission,
     Coordinator,
     InflightRegistry,
     ProviderConfig,
@@ -48,6 +49,8 @@ class SourceScope:
     elapsed_ms: int
     hit_count: int = 0
     projection_version: str = ""
+    #: Rows kept after caller admission, before fusion and the output limit.
+    admitted_count: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -57,6 +60,9 @@ class RecallOutcome:
     partial: bool
     scope: tuple[SourceScope, ...]
     events: tuple[RecallHit, ...] = ()
+    _admission_rejections: tuple[tuple[str, str], ...] = field(
+        default=(), repr=False, compare=False,
+    )
 
     @property
     def ids(self) -> list[str]:
@@ -89,6 +95,7 @@ def _scope(
     elapsed_ms: int,
     hit_count: int = 0,
     projection_version: str = "",
+    admitted_count: int | None = None,
 ) -> SourceScope:
     return SourceScope(
         source,
@@ -98,6 +105,7 @@ def _scope(
         elapsed_ms,
         hit_count,
         projection_version,
+        admitted_count,
     )
 
 
@@ -118,6 +126,7 @@ def _from_report(
         int(report.latency_ms),
         count,
         version,
+        admitted_count=report.kept if report.caller_admission else None,
     )
 
 
@@ -194,6 +203,11 @@ class RecallKernel:
         inflight: InflightRegistry | None = None,
         fusion: FusionConfig | None = None,
         fts_term_fallback: str | None = None,
+        total_timeout: float | None = None,
+        fanout_limit: int | None = None,
+        candidate_admit_for_query: Callable[[str], CandidateAdmission | None] | None = None,
+        candidate_admit_providers: frozenset[str] | None = None,
+        candidate_admit_optional: frozenset[str] | None = None,
     ) -> None:
         resolved_fallback = resolve_fts_term_fallback(explicit=fts_term_fallback)
         env_set = bool(os.environ.get(FTS_TERM_FALLBACK_ENV))
@@ -213,8 +227,13 @@ class RecallKernel:
         self.timer = timer
         self.provider_configs = dict(provider_configs or {})
         self.inflight = inflight
+        self.total_timeout = total_timeout
+        self.fanout_limit = fanout_limit
         self.fusion: FusionConfig = fusion if fusion is not None else FusionConfig()
         self.fts_term_fallback = resolved_fallback
+        self.candidate_admit_for_query = candidate_admit_for_query
+        self.candidate_admit_providers = candidate_admit_providers
+        self.candidate_admit_optional = candidate_admit_optional
 
     def _is_zero_weight(self, name: str) -> bool:
         cfg = self.provider_configs.get(name)
@@ -222,6 +241,12 @@ class RecallKernel:
 
     def search(self, query: str, boundary: RecallBoundary) -> RecallOutcome:
         reject_before_search(boundary)
+        if self.total_timeout is not None:
+            boundary = replace(
+                boundary, total_timeout_seconds=min(
+                    self.total_timeout, boundary.total_timeout_seconds
+                ),
+            )
         if not isinstance(query, str) or not query.strip():
             raise ValueError("query required")
         searchable_scope = validate_searchable_scope(boundary.scope, allow_empty=False)
@@ -245,6 +270,7 @@ class RecallKernel:
             runnable = []
         hits: tuple[RecallHit, ...] = ()
         events: tuple[RecallHit, ...] = ()
+        admission_rejections: tuple[tuple[str, str], ...] = ()
         events_row: SourceScope | None = None
         if runnable:
             limit = bounded_limit(boundary)
@@ -260,6 +286,7 @@ class RecallKernel:
                     limit=limit,
                     overfetch=_event_overfetch(limit),
                 )
+                admission_rejections = result._admission_rejections
                 hits = tuple(
                     hit
                     for hit in result.hits
@@ -293,6 +320,7 @@ class RecallKernel:
                 )
                 result = self._delegate(query, memory_boundary, runnable, limit=limit)
                 hits = result.hits
+                admission_rejections = result._admission_rejections
                 rows.update(
                     self._rows_for(
                         runnable,
@@ -361,6 +389,7 @@ class RecallKernel:
             partial=any(rows[name].status != "ok" for name in active_requested),
             scope=scope,
             events=events,
+            _admission_rejections=admission_rejections,
         )
 
     def _rows_for(
@@ -400,6 +429,9 @@ class RecallKernel:
         return out
 
     def _past_deadline(self, boundary: RecallBoundary) -> bool:
+        if boundary.deadline_monotonic is not None:
+            clock = self.timer or time.monotonic
+            return clock() >= boundary.deadline_monotonic
         if self.timer is None:
             return False
         started = self.timer()
@@ -434,12 +466,22 @@ class RecallKernel:
             "router": AllProvidersRouter(),
             "configs": configs,
             "total_timeout": float(boundary.total_timeout_seconds),
+            "fanout_limit": self.fanout_limit,
             "fusion": None if boundary.filters.change_event_mode == "only" else self.fusion,
         }
         if self.timer is not None:
             kwargs["timer"] = self.timer
         if self.inflight is not None:
             kwargs["inflight"] = self.inflight
+        if boundary.deadline_monotonic is not None:
+            kwargs["deadline_monotonic"] = boundary.deadline_monotonic
+        if boundary.source_deadlines:
+            kwargs["source_deadlines"] = dict(boundary.source_deadlines)
+        if self.candidate_admit_for_query is not None:
+            kwargs["candidate_admit"] = self.candidate_admit_for_query(query)
+            kwargs["candidate_admit_providers"] = self.candidate_admit_providers
+            if self.candidate_admit_optional:
+                kwargs["candidate_admit_optional"] = self.candidate_admit_optional
         providers = _adapt_providers_for_mode(
             [self.providers[name] for name in names],
             boundary.filters.change_event_mode,

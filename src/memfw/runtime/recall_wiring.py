@@ -33,13 +33,14 @@ Both keys are off by default; without them every output is what it was::
 A ``vault.yaml`` that exists but cannot be read or parsed fails closed
 (``Runtime.recall_wiring`` raises ``bad_config``). Relative paths are
 relative to the vault root; ``~`` is expanded. A
-malformed value raises ``RecallAdapterError`` (``bad_lifecycle_source``,
+malformed runtime recall value raises ``RecallConfigError`` (``bad_lifecycle_source``,
 ``bad_notes``, or ``bad_config`` for a ``runtime``/``recall`` that is not a
 mapping), so the call fails instead of silently running without it.
 """
 
 from __future__ import annotations
 
+import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -52,13 +53,21 @@ from memfw.ports.fts import (
 )
 from memfw.ports.privacy import PRIVACY_LEVELS
 from memfw.projection import ProjectionError, lifecycle_source_from_config
+from memfw.recall.coordinator import MAX_WAIT_SECONDS
 from memfw.recall.fusion import DEFAULT_FUSION_MODE, FusionConfig
 
 from .recall_adapters import RecallAdapterError
+from .recall_adapters import RecallConfigError as RecallConfigError
 
 _NOTES_KEYS: Final = frozenset({"root", "index", "legacy_privacy", "tenant"})
 _FUSION_KEYS: Final = frozenset({"mode", "memory_reserved_slots", "primary_providers"})
 _MAX_PATH = 4096
+#: Same numbers as ``TWO_STAGE_PROVIDER_TIMEOUT`` / ``TWO_STAGE_TOTAL_TIMEOUT``.
+_DEFAULT_PROVIDER_TIMEOUT = 3.0
+_DEFAULT_TOTAL_TIMEOUT = 4.0
+_ADAPTER_MODES: Final = frozenset({"off", "shadow", "on"})
+_SOURCE_NAME = re.compile(r"^[A-Za-z0-9_.:-]{1,64}$")
+_MEMORY_PROVIDERS: Final = frozenset({"fts", "hybrid"})
 
 
 @dataclass(frozen=True, slots=True)
@@ -79,14 +88,112 @@ class RecallWiring:
     notes: NotesWiring | None = None
     fusion: FusionConfig | None = None
     fts_term_fallback: FtsTermFallback | None = None
+    #: Defaults match the hardcoded two-stage waits. Flags stay false until
+    #: ``vault.yaml`` sets the key, so an absent ``runtime.recall`` is unchanged.
+    provider_timeout_seconds: float = _DEFAULT_PROVIDER_TIMEOUT
+    total_timeout_seconds: float = _DEFAULT_TOTAL_TIMEOUT
+    source_timeouts: tuple[tuple[str, float], ...] = ()
+    max_inflight: int = 1
+    adapter_mode: str = "off"
+    shadow_log: Path | None = None
+    provider_timeout_set: bool = False
+    total_timeout_set: bool = False
+    max_inflight_set: bool = False
+    adapter_mode_set: bool = False
+
+    @property
+    def adapters_in_primary(self) -> bool:
+        """Preserve pre-mode adapters when the vault has no explicit mode."""
+        return self.adapter_mode == "on" or (
+            self.adapter_mode == "off" and not self.adapter_mode_set
+        )
+
+    def timeout_for(self, name: str, default: float) -> float:
+        """Per-source wait, else ``memory`` for the built-in providers, else ``default``."""
+
+        table = dict(self.source_timeouts)
+        if name in table:
+            return table[name]
+        if name in _MEMORY_PROVIDERS and "memory" in table:
+            return table["memory"]
+        return default
+
+
+def _finite_positive(value: Any, code: str) -> float:
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, (int, float))
+        or not 0 < value <= MAX_WAIT_SECONDS
+    ):
+        raise RecallConfigError(code)
+    return float(value)
+
+
+def _source_timeouts(raw: Any) -> tuple[tuple[str, float], ...]:
+    if not isinstance(raw, Mapping):
+        raise RecallConfigError("bad_source_timeouts")
+    items: list[tuple[str, float]] = []
+    for key, value in raw.items():
+        if not isinstance(key, str) or _SOURCE_NAME.fullmatch(key) is None:
+            raise RecallConfigError("bad_source_timeouts")
+        items.append((key, _finite_positive(value, "bad_source_timeouts")))
+    return tuple(items)
+
+
+def _shadow_log(raw: Any, root: Path) -> Path:
+    if not isinstance(raw, str) or not raw.strip() or "\x00" in raw or len(raw) > _MAX_PATH:
+        raise RecallConfigError("bad_shadow_log")
+    from .recall_shadow import validate_shadow_path
+
+    try:
+        return validate_shadow_path(Path(raw.strip()), root)
+    except RecallAdapterError as exc:
+        raise RecallConfigError(exc.code) from exc
+
+
+def _optional_limits(recall: Mapping[str, Any], root: Path) -> dict[str, Any]:
+    """Keys absent stay at the baseline defaults. Bad values fail closed."""
+
+    out: dict[str, Any] = {}
+    if "provider_timeout_seconds" in recall:
+        out["provider_timeout_seconds"] = _finite_positive(
+            recall["provider_timeout_seconds"], "bad_provider_timeout"
+        )
+        out["provider_timeout_set"] = True
+    if "total_timeout_seconds" in recall:
+        out["total_timeout_seconds"] = _finite_positive(
+            recall["total_timeout_seconds"], "bad_total_timeout"
+        )
+        out["total_timeout_set"] = True
+    if "source_timeouts" in recall:
+        out["source_timeouts"] = _source_timeouts(recall["source_timeouts"])
+    if "max_inflight" in recall:
+        raw = recall["max_inflight"]
+        if isinstance(raw, bool) or not isinstance(raw, int) or raw <= 0:
+            raise RecallConfigError("bad_max_inflight")
+        out["max_inflight"] = raw
+        out["max_inflight_set"] = True
+    if "adapter_mode" in recall:
+        mode = recall["adapter_mode"]
+        if not isinstance(mode, str) or mode not in _ADAPTER_MODES:
+            raise RecallConfigError("bad_adapter_mode")
+        out["adapter_mode"] = mode
+        out["adapter_mode_set"] = True
+    shadow_log = recall.get("shadow_log")
+    if shadow_log is not None or out.get("adapter_mode") == "shadow":
+        out["shadow_log"] = _shadow_log(shadow_log, root)
+    return out
 
 
 def _path(value: Any, root: Path, code: str) -> Path:
     if not isinstance(value, str) or not value.strip() or len(value) > _MAX_PATH:
-        raise RecallAdapterError(code)
+        raise RecallConfigError(code)
     if "\x00" in value:
-        raise RecallAdapterError(code)
-    path = Path(value.strip()).expanduser()
+        raise RecallConfigError(code)
+    try:
+        path = Path(value.strip()).expanduser()
+    except (OSError, RuntimeError):
+        raise RecallConfigError(code) from None
     return path if path.is_absolute() else Path(root) / path
 
 
@@ -94,13 +201,13 @@ def _notes(raw: Any, root: Path) -> NotesWiring | None:
     if raw is None:
         return None
     if not isinstance(raw, Mapping) or not set(raw) <= _NOTES_KEYS:
-        raise RecallAdapterError("bad_notes")
+        raise RecallConfigError("bad_notes")
     legacy = raw.get("legacy_privacy", "local-private")
-    if legacy not in PRIVACY_LEVELS:
-        raise RecallAdapterError("bad_notes")
+    if not isinstance(legacy, str) or legacy not in PRIVACY_LEVELS:
+        raise RecallConfigError("bad_notes")
     tenant = raw.get("tenant", "")
     if not isinstance(tenant, str):
-        raise RecallAdapterError("bad_notes")
+        raise RecallConfigError("bad_notes")
     return NotesWiring(
         root=_path(raw.get("root"), root, "bad_notes"),
         index=_path(raw.get("index"), root, "bad_notes"),
@@ -113,13 +220,13 @@ def _fusion(raw: Any) -> FusionConfig | None:
     if raw is None:
         return None
     if not isinstance(raw, Mapping) or not set(raw) <= _FUSION_KEYS:
-        raise RecallAdapterError("bad_fusion")
+        raise RecallConfigError("bad_fusion")
     mode = raw.get("mode", DEFAULT_FUSION_MODE)
     if not isinstance(mode, str) or mode not in ("rrf", "fill"):
-        raise RecallAdapterError("bad_fusion")
+        raise RecallConfigError("bad_fusion")
     reserved = raw.get("memory_reserved_slots")
     if reserved is not None and (isinstance(reserved, bool) or not isinstance(reserved, int)):
-        raise RecallAdapterError("bad_fusion")
+        raise RecallConfigError("bad_fusion")
     raw_primary = raw.get("primary_providers")
     primary: tuple[str, ...] | None = None
     if raw_primary is not None:
@@ -128,10 +235,10 @@ def _fusion(raw: Any) -> FusionConfig | None:
             or not isinstance(raw_primary, Sequence)
             or len(raw_primary) == 0
         ):
-            raise RecallAdapterError("bad_fusion")
+            raise RecallConfigError("bad_fusion")
         for item in raw_primary:
             if not isinstance(item, str):
-                raise RecallAdapterError("bad_fusion")
+                raise RecallConfigError("bad_fusion")
         primary = tuple(raw_primary)
     try:
         return FusionConfig(
@@ -140,7 +247,7 @@ def _fusion(raw: Any) -> FusionConfig | None:
             primary_providers=primary,
         )
     except ValueError as exc:
-        raise RecallAdapterError("bad_fusion") from exc
+        raise RecallConfigError("bad_fusion") from exc
 
 
 def _fts_term_fallback(raw: Any) -> FtsTermFallback | None:
@@ -170,21 +277,22 @@ def parse_wiring(config: Mapping[str, Any], *, root: Path) -> RecallWiring:
     if section is None:
         return RecallWiring(fts_term_fallback=term_fallback)
     if not isinstance(section, Mapping):
-        raise RecallAdapterError("bad_config")
+        raise RecallConfigError("bad_config")
     recall = section.get("recall")
     if recall is None:
         return RecallWiring(fts_term_fallback=term_fallback)
     if not isinstance(recall, Mapping):
-        raise RecallAdapterError("bad_config")
+        raise RecallConfigError("bad_config")
     try:
         lifecycle = lifecycle_source_from_config(config, root)
-    except ProjectionError:
-        raise RecallAdapterError("bad_lifecycle_source") from None
+    except (ProjectionError, OSError, RuntimeError):
+        raise RecallConfigError("bad_lifecycle_source") from None
     return RecallWiring(
         lifecycle_source=lifecycle,
         notes=_notes(recall.get("notes"), root),
         fusion=_fusion(recall.get("fusion")),
         fts_term_fallback=term_fallback,
+        **_optional_limits(recall, root),
     )
 
 

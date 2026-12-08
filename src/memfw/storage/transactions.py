@@ -16,6 +16,8 @@ from typing import Any, Concatenate, ParamSpec, TypeVar, cast
 from ..core.context import RepositoryHost
 from ..core.errors import IntegrityError
 from ..core.models import EventKind, Tier
+from ..core.ops_config import attachment_projection_cache_root
+from ..core.vault_yaml import MAX_VAULT_YAML_BYTES, VaultYamlReadError, read_vault_yaml_bytes
 
 P = ParamSpec("P")
 R = TypeVar("R")
@@ -69,7 +71,7 @@ def _serialized(
                 "archive_id": str(args[0]) if operation == "cold_archive" and args else None,
             }
             if operation == "configure":
-                before_config = self.config_path.read_bytes() if self.config_path.exists() else b""
+                before_config = read_vault_yaml_bytes(self.root) or b""
                 manifest["before_config_b64"] = base64.b64encode(before_config).decode("ascii")
                 manifest["before_config_hash"] = hashlib.sha256(before_config).hexdigest()
             self._atomic_write(
@@ -144,7 +146,11 @@ class TransactionMixin:
                 continue
             relative = path.relative_to(self.root)
             try:
-                body: bytes | None = path.read_bytes()
+                body = (
+                    read_vault_yaml_bytes(self.root)
+                    if path == self.config_path
+                    else path.read_bytes()
+                )
             except OSError as exc:
                 # An atomic-write temporary (``*.tmp``) renamed or removed by a
                 # concurrent writer after the walk listed it was never part of
@@ -278,6 +284,20 @@ class TransactionMixin:
                             segment.unlink()
                             cleaned.append(segment.relative_to(self.root).as_posix())
             self._reconcile_proposal_objects(self.events())
+            # No import of attachments here: that edge cycles the two packages.
+            # The attachment mixin supplies the retry; a host without it no-ops.
+            # Finished private indexes only. A .live file and the shared index stay.
+            # None means an attachment projection cannot legally exist, so there
+            # is no cleanup target. An explicit cache inside the vault raises.
+            retry_private = cast(
+                Callable[[], None] | None,
+                getattr(self, "_retry_finished_private_indexes", None),
+            )
+            if (
+                retry_private is not None
+                and attachment_projection_cache_root(self.root) is not None
+            ):
+                retry_private()
             return cleaned
         try:
             manifest = json.loads(self.pending_path.read_text(encoding="utf-8"))
@@ -401,11 +421,7 @@ class TransactionMixin:
 
                         remove_memory_from_archives(self, memory_id)
             if manifest.get("operation") == "configure":
-                config_hash = (
-                    hashlib.sha256(self.config_path.read_bytes()).hexdigest()
-                    if self.config_path.exists()
-                    else hashlib.sha256(b"").hexdigest()
-                )
+                config_hash = hashlib.sha256(read_vault_yaml_bytes(self.root) or b"").hexdigest()
                 committed_hashes = {
                     event.details.get("after_config_hash")
                     for event in event_list
@@ -415,6 +431,8 @@ class TransactionMixin:
                     before_config = base64.b64decode(
                         manifest.get("before_config_b64", ""), validate=True
                     )
+                    if len(before_config) > MAX_VAULT_YAML_BYTES:
+                        raise VaultYamlReadError("config_too_large")
                     if before_config:
                         self._atomic_write(self.config_path, before_config)
                     else:
@@ -432,7 +450,6 @@ class TransactionMixin:
                 temporary_candidates.extend(self.archives_dir.glob("*.tar.zst.tmp"))
             for candidate in temporary_candidates:
                 candidate.unlink(missing_ok=True)
-            self.pending_path.unlink(missing_ok=True)
             if self.recover_log_compaction():
                 changed.append("events.jsonl")
             if manifest.get("operation") in {
@@ -449,6 +466,9 @@ class TransactionMixin:
                 changed.extend(cast(Any, self)._reconcile_proxy_records(event_list))
             if manifest.get("operation") in {"delete", "fsck"}:
                 self.validate_knowledge_cards()
+            # Keep the manifest until every reconcile above has returned.
+            # Unlinking it first drops the attachment retry when a later step crashes.
+            self.pending_path.unlink(missing_ok=True)
             return changed
         finally:
             self._recovering = False

@@ -107,6 +107,7 @@ do not contain `memfw/__init__.py`, so this does not affect them.
 | `memfw-adapter-bm25s` | 0.1.2 | `RecallProvider` | 1 |
 | `memfw-adapter-qdrant` | 0.1.3 | `RecallProvider` | 1 |
 | `memfw-adapter-qmd` | 0.1.2 | `RecallProvider` | 1 |
+| `memfw-adapter-remote` | 0.1.0 | `RecallProvider` | 1 |
 | `memfw-adapter-ocr` | 0.1.2 | `Deriver` | 1 |
 | `memfw-adapter-pageindex` | 0.1.2 | `RecallProvider` | 1 |
 | `memfw-adapter-pageindex` | 0.1.2 | `ModelBackend` | 1 |
@@ -809,29 +810,57 @@ runtime:
         timeout_seconds: 3.0                      # 0 < t <= 30 (default: 3 s)
 ```
 
-- **Loading** (`memfw.runtime.recall_adapters`, used by `Runtime.recall_adapters`). On the
-  first `two_stage` call the runtime imports each `module:factory` named here (the only source
-  of a module name; never a request) and calls the factory with one mapping: the entry's
-  `options` plus `vault` (the vault root, a string) and `embedder` (the runtime's embedding
-  provider from `MEMFW_EMBEDDING_*`, or `None`), which `options` may not set. The result must
-  satisfy `RecallProvider` and have a name no other provider uses. Built providers are kept for
-  the Runtime's life (restart to pick up a change), so an adapter keeps its index or
-  connection between calls. At most 8 adapters. Factories run outside the Runtime's lock and
-  may run more than once when first calls race (the first result is kept), so a factory should
-  only check settings and build objects; network or heavy I/O belongs in `available()` and
-  `search()`, which the coordinator bounds by the provider's budget.
+- **Loading** (`memfw.runtime.recall_adapters`, used by `Runtime.recall_adapters`). The
+  runtime imports each configured `module:factory` when a request first uses that
+  configuration. An omitted `options` and an empty mapping are the default.
+  An explicit null, like any other non-mapping value, is `bad_options` and the
+  factory is not called. v0.8.0 treated that null as an empty mapping.
+  It calls the factory with a copy of `options` and injects `vault`
+  (the vault root) and `embedder` (the runtime's provider or `None`). The result must
+  satisfy `RecallProvider` and have a unique name. A runtime can load up to eight adapters.
+  It reuses providers for requests that accept the same `vault.yaml` generation. A
+  request keeps the generation it accepted while the next request checks the current file.
+  Factories run outside the runtime lock and may run more than once when calls race.
+  Factories should validate settings and build objects. The coordinator bounds network
+  or heavy I/O in `available()` and `search()` by the provider's budget.
+- **Vault settings inside adapters.** The bundled BM25S and Qdrant factories use
+  the accepted file generation, legacy privacy default and optional vault UUID.
+  A factory can opt in by setting `accepts_vault_config = True` and accepting the
+  `vault_config` keyword. Existing one-argument factories still receive the
+  options mapping. Standalone BM25S and Qdrant commands capture a bounded
+  configuration before index or service work. These behaviors apply to the
+  adapter wheels built from this release tree.
 - **Fail closed.** A malformed section or entry, a module that cannot be imported, a factory
-  that raises, a result that is not a provider or a taken name raise `RecallAdapterError`
-  (a `ValueError`) with one fixed code: `bad_config`, `bad_entry`, `bad_factory`,
+  that raises, a result that is not a provider or a taken name raise `RecallAdapterError`.
+  Importing the module, reading the factory attribute, or reading the provider name turns ordinary exceptions, including
+  `RuntimeError`, `SyntaxError`, `ImportError` and `OSError`, into `not_importable` or `not_a_provider`.
+  `KeyboardInterrupt` and `SystemExit` still propagate. Public entries show `config_error`
+  and omit the module text and the traceback. A successful `memory_status` still
+  reports `recall_adapter_error:bad_config` for an unacceptable factory or module.
+  That health label is the exception to the `config_error` query envelope, and it
+  does not echo the configuration value. Fleet recall `since` does not filter the
+  remote notes source: the gateway call has only `query` and `limit`. That filter,
+  the OKF case-insensitive volume collision, and the four script-path exemptions
+  stay on the 0.8.2 backlog. `RecallAdapterError` is a `ValueError`
+  with one fixed code: `bad_config`, `bad_entry`, `bad_factory`,
   `bad_options`, `reserved_option`, `bad_weight`, `bad_timeout`, `not_importable`,
-  `factory_error`, `not_a_provider`, `duplicate_name`. `two_stage` then errors; the other
-  modes are unaffected. An unreadable `vault.yaml` adds no adapter and is read again next time.
+  `factory_error`, `not_a_provider`, `duplicate_name`. An unreadable `vault.yaml` or one
+  above 1,048,576 bytes reports `config_error`. An out-of-range adapter timeout reports
+  `config_error` at the public recall entry points with `bad_timeout` kept for internal
+  diagnosis. CLI search and recall, native MCP, Fleet `memory_search`, and the Fleet
+  recall memory reason use that same public token for the load-time codes above
+  (`bad_config`, `bad_entry`, `bad_factory`, `reserved_option`, `not_importable`,
+  `factory_error`, `not_a_provider`, `duplicate_name`) and do not echo the code.
 - **Degrade.** An adapter that loads but cannot serve (`available()` false, its service down,
   `ProviderUnavailable`) is reported by the coordinator as degraded
   (`recall.degraded: {"<name>": "unavailable:<code>"}`, top-level `degraded: true`) and the
   other providers answer (compat framework T7).
 - **Rows.** An adapter hit has no index row, so it is built from the vault document (§4.1
   Rows) and still passes the server's tenant, source and clearance checks.
+  Fleet recall retrieves up to the adapter's candidate budget before it applies the
+  request filters and fuses results. The optional `adapter_admission` breakdown in
+  `retrieval_health.by_source` reports each adapter's `candidate_count` and
+  `admitted_count`. The source category's `hit_count` counts results returned to the caller.
 - **Access events and clearance.** With a server clearance (`MEMFW_MCP_CLEARANCE`), a hit the
   clearance withholds is neither warmed nor given a `memory_access` event, for any provider,
   since its row is never shown. Without a clearance nothing changes.
@@ -841,8 +870,11 @@ runtime:
 
 ### 4.1c Lifecycle source and notes index (`runtime.recall`)
 
-Two more `runtime.recall` keys wire production paths in (`memfw.runtime.recall_wiring`, read
-once per Runtime by `Runtime.recall_wiring`). Without them every output is unchanged
+Two more `runtime.recall` keys wire production paths in (`memfw.runtime.recall_wiring`).
+The next request reads the current `vault.yaml` generation. A restart is required only
+after changing `runtime.usage.enabled`, `runtime.search.record_access`,
+`runtime.context.current`, or `runtime.context.current_ttl_days`. Without the
+lifecycle and notes keys every output is unchanged
 (`tests/test_runtime_recall_wiring.py`, byte-identical to the base ref with
 `MEMFW_ARCH_BASE_REF`):
 

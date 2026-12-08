@@ -89,8 +89,9 @@ def main(argv: list[str] | None = None) -> int:
     except ValueError as exc:
         print(f"memfw-adapter-qdrant: {exc}", file=sys.stderr)
         return 2
+    vault_config = provider.settings.vault_config
     if args.command == "status":
-        availability = provider.available()
+        availability = provider.available(vault_config=vault_config)
         print(json.dumps({"available": availability.available, "reason": availability.reason}))
         return 0 if availability.available else 1
     if provider.embedder is None:
@@ -111,12 +112,17 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if args.command == "sync-notes":
             report = sync_notes(
-                provider, notes_root=args.notes_root, max_seconds=args.max_seconds
+                provider, notes_root=args.notes_root, max_seconds=args.max_seconds,
+                vault_config=vault_config,
             )
         elif args.command == "sync-concepts":
-            report = sync_concepts(provider, max_seconds=args.max_seconds)
+            report = sync_concepts(
+                provider, max_seconds=args.max_seconds, vault_config=vault_config,
+            )
         else:
-            report = sync(provider, max_seconds=args.max_seconds)
+            report = sync(
+                provider, max_seconds=args.max_seconds, vault_config=vault_config,
+            )
     except (QdrantError, EmbedderError) as exc:
         print(f"memfw-adapter-qdrant: sync failed: {exc.code}", file=sys.stderr)
         return 1

@@ -78,7 +78,7 @@ import os
 import re
 import secrets
 import sqlite3
-from collections.abc import Collection, Iterable, Iterator
+from collections.abc import Collection, Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
@@ -93,6 +93,7 @@ from .core.local_data import (
     vault_identity,
 )
 from .core.models import MemoryDocument
+from .core.ops_config import PathInsideVaultError
 from .core.repository import Repository
 from .ontology.model import (
     AliasIndex,
@@ -150,7 +151,10 @@ class EdgeError(MemfwError):
 def projection_path(root: Path | str, *, home: Path | None = None) -> Path:
     """Where the vault's projection lives: outside it, under the home directory."""
 
-    return projection_file(root, KIND, home=home)
+    try:
+        return projection_file(root, KIND, home=home)
+    except PathInsideVaultError as exc:
+        raise EdgeError("refusing to write the edge projection inside the vault") from exc
 
 
 def legacy_path(root: Path | str) -> Path:
@@ -551,11 +555,13 @@ class SqliteProjectionStore:
                 raise EdgeError("refusing to write the edge projection inside the vault")
         if target.is_symlink():
             raise EdgeError("refusing a symlinked edge projection")
-        if not target.parent.exists():
-            try:
-                ensure_private_dir(target.parent)
-            except NotADirectoryError as exc:
-                raise EdgeError(str(exc)) from exc
+        try:
+            if self.forbid is not None or not target.parent.exists():
+                ensure_private_dir(target.parent, vault_root=self.forbid, tighten=False)
+        except PathInsideVaultError as exc:
+            raise EdgeError("refusing to write the edge projection inside the vault") from exc
+        except NotADirectoryError as exc:
+            raise EdgeError(str(exc)) from exc
         temporary = target.with_name(f".{target.name}.{secrets.token_hex(8)}.tmp")
         flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0)
         os.close(os.open(temporary, flags, 0o600))
@@ -711,7 +717,9 @@ def _after_bound(
     return " AND source > ?", [after_source]
 
 
-def vault_store(repository: Repository) -> SqliteProjectionStore:
+def vault_store(
+    repository: Repository, *, config: Mapping[str, Any] | None = None,
+) -> SqliteProjectionStore:
     """The store at the vault's projection path (outside it), checked against the vault.
 
     Refuses to write inside the vault, and to read a file another vault built
@@ -721,7 +729,7 @@ def vault_store(repository: Repository) -> SqliteProjectionStore:
     return SqliteProjectionStore(
         projection_path(repository.root),
         forbid=repository.root,
-        identity=vault_identity(repository),
+        identity=vault_identity(repository, config=config),
     )
 
 

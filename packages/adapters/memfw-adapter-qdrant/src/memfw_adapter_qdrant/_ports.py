@@ -62,16 +62,43 @@ except ModuleNotFoundError:  # the standalone memfw-ports wheel
         check_name,
     )
 
+try:
+    from memfw.ports.vault_yaml_io import (
+        AdapterVaultConfig,
+        VaultConfigReadError,
+        read_adapter_vault_config,
+    )
+except ModuleNotFoundError as exc:  # the standalone wheel also carries the reader
+    if (exc.name or str(exc)) not in {"memfw", "memfw.ports", "memfw.ports.vault_yaml_io"}:
+        raise
+    try:
+        from ._vault_yaml_io import (  # type: ignore[no-redef,assignment,import-not-found,unused-ignore]
+            AdapterVaultConfig,
+            VaultConfigReadError,
+            read_adapter_vault_config,
+        )
+    except ModuleNotFoundError as missing:
+        # The source checkout paired with the ports source has no wheel copy.
+        if missing.name != f"{__package__}._vault_yaml_io":
+            raise
+        from memfw_ports.vault_yaml_io import (  # type: ignore[no-redef,assignment,import-not-found,unused-ignore]
+            AdapterVaultConfig,
+            VaultConfigReadError,
+            read_adapter_vault_config,
+        )
+
 __all__ = [
     "MEMORY_ID_RE",
     "REMOTE_CLEARANCE",
     "AdapterSpec",
+    "AdapterVaultConfig",
     "Availability",
     "Candidate",
     "MemoryFile",
     "ProviderUnavailable",
     "RecallBudget",
     "SearchableAccountingError",
+    "VaultConfigReadError",
     "admits",
     "check_name",
     "chunk_note",
@@ -82,5 +109,6 @@ __all__ = [
     "legacy_default_from_config",
     "note_ref",
     "parse_note_ref",
+    "read_adapter_vault_config",
     "verify_searchable_accounting",
 ]

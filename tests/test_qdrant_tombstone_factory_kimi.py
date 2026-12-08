@@ -116,7 +116,7 @@ def fake_backend(
     monkeypatch.setattr(
         qsync,
         "outgoing",
-        lambda _root, _clearance, _skipped: iter(
+        lambda _root, _clearance, _skipped, *, vault_config=None: iter(
             [
                 Outgoing("alive", "tenant-a", "alive text", "alive-sha"),
                 Outgoing("gone-public", "tenant-a", "public text", "public-sha"),

@@ -6,6 +6,7 @@ import json
 import re
 import sqlite3
 import sys
+import time
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -13,6 +14,7 @@ from typing import Any
 from memfw.mcp.base import GatewayBase
 from memfw.mcp.schema import INSTRUCTIONS, PROTOCOL, RESOURCES, SERVER_INFO, TOOLS
 from memfw.mcp.tools_context import ResourceQueryError
+from memfw.runtime.recall_adapters import RecallAdapterError, public_config_token
 
 _CONCEPT_ERROR = "alias expansion skipped: a concept file is invalid"
 _INTERNAL_ERROR = "internal error (details in server log)"
@@ -56,6 +58,11 @@ def _client_message(message: str, root: Path) -> str:
 def _exception_message(exc: Exception, root: Path) -> str:
     """Return a client-safe message for an exception caught at the protocol boundary."""
 
+    if isinstance(exc, RecallAdapterError):
+        # Load-time codes share one public token. The internal code stays on exc.
+        token = public_config_token(exc)
+        if token is not None:
+            return token
     if isinstance(exc, sqlite3.Error) or _INTERNAL_ERROR_PATTERN.search(str(exc)):
         sys.stderr.write(f"memfw MCP: {exc}\n")
         sys.stderr.flush()
@@ -128,6 +135,11 @@ class ProtocolMixin(GatewayBase):
         """The tool table; ``memfw.mcp.server.Gateway`` defines it."""
         raise NotImplementedError
 
+    def _tool_handler(
+        self, name: str, *, started_mono: float,
+    ) -> Callable[[dict[str, Any]], Any] | None:
+        return self.handlers().get(name)
+
     def resources(self) -> list[dict[str, Any]]:
         """``resources/list``; ``memfw.mcp.tools_context.ContextTools`` defines it."""
         raise NotImplementedError
@@ -153,6 +165,7 @@ class ProtocolMixin(GatewayBase):
         sys.stdout.flush()
 
     def handle(self, message: Any) -> None:
+        started_mono = time.monotonic()
         if isinstance(message, list):
             if not message:
                 self.respond(_rpc_error(None, -32600, "invalid request"))
@@ -225,7 +238,7 @@ class ProtocolMixin(GatewayBase):
             return
         if method == "tools/call":
             name = str(params.get("name") or "")
-            handler = self.handlers().get(name)
+            handler = self._tool_handler(name, started_mono=started_mono)
             if handler is None:
                 self.respond(_rpc_error(msg_id, -32601, f"unknown tool: {name}"))
                 return

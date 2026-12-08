@@ -50,6 +50,7 @@ from memfw.context import (
 from memfw.core.errors import MemfwError
 from memfw.core.models import MemoryDocument
 from memfw.core.repository import Repository
+from memfw.core.vault_yaml import VaultYamlSnapshot
 
 #: Entries a default ``ContextCache`` keeps (one per tenant, policy, slot and scope).
 DEFAULT_MAX_ENTRIES = 256
@@ -57,12 +58,13 @@ DEFAULT_MAX_ENTRIES = 256
 
 @dataclass(frozen=True, slots=True)
 class CacheKey:
-    """Who the entry is for: tenant, filter policy, slot and scope (vault root, sources)."""
+    """Caller, filter policy, slot and scope (vault root, sources and clearance)."""
 
     tenant: str
     policy: str
     slot: str
     scope: tuple[str, tuple[str, ...]]
+    clearance: frozenset[str] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -134,7 +136,9 @@ def _stat_line(label: str, path: str) -> str:
     return f"{label}\0{st.st_ino}\0{st.st_size}\0{st.st_mtime_ns}\0{st.st_ctime_ns}"
 
 
-def vault_fingerprint(repository: Repository) -> str | None:
+def vault_fingerprint(
+    repository: Repository, *, vault_yaml: VaultYamlSnapshot | None = None,
+) -> str | None:
     """A sha256 over the stat of every file the ``core`` slot's selection depends on.
 
     Every ``*.md`` in ``memories/`` (name, inode, size, mtime and ctime in
@@ -142,11 +146,18 @@ def vault_fingerprint(repository: Repository) -> str | None:
     appends to it), ``vault.yaml`` and the pending-transaction marker. Adding,
     removing, renaming or rewriting any of them changes it; ctime cannot be
     set back by hand, so a ``touch`` to an old mtime still changes it. ``None``
-    when a file cannot be stat'ed (the call is then not cached).
+    when a memory file cannot be inspected. Requests with an accepted snapshot
+    use its file generation in place of a new config stat.
     """
 
+    if vault_yaml is None:
+        config_line = _stat_line("vault.yaml", str(repository.root / "vault.yaml"))
+    elif vault_yaml.generation is None:
+        config_line = "vault.yaml\0absent"
+    else:
+        config_line = "vault.yaml\0" + "\0".join(map(str, vault_yaml.generation))
     lines = [
-        _stat_line("vault.yaml", str(repository.root / "vault.yaml")),
+        config_line,
         _stat_line("events", str(repository.events_path)),
         _stat_line("pending", str(repository.pending_path)),
     ]
@@ -196,6 +207,8 @@ def cached_core_candidates(
     policy: str,
     allowed_sources: tuple[str, ...],
     visible: Callable[[MemoryDocument], bool],
+    vault_yaml: VaultYamlSnapshot | None = None,
+    clearance: frozenset[str] | None = None,
 ) -> CoreCandidates:
     """A ``CoreCandidates`` that serves the pool from ``cache`` while the vault is unchanged.
 
@@ -206,7 +219,7 @@ def cached_core_candidates(
     """
 
     def candidates(repository: Repository, keep: Keep) -> list[MemoryDocument]:
-        fingerprint = vault_fingerprint(repository)
+        fingerprint = vault_fingerprint(repository, vault_yaml=vault_yaml)
         if fingerprint is None:
             return core_candidates(repository, keep)
         key = CacheKey(
@@ -214,6 +227,7 @@ def cached_core_candidates(
             policy=policy,
             slot=CORE_SLOT,
             scope=(str(repository.root), tuple(allowed_sources)),
+            clearance=clearance,
         )
         entry = cache.get(key)
         if entry is not None and entry.fingerprint == fingerprint:

@@ -6,13 +6,27 @@ VaultRetriever`` still works).
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from time import perf_counter
 from typing import Any, Protocol
 
 from memfw.core.models import EventKind, Tier
+from memfw.core.vault_yaml import VaultYamlReadError
 from memfw.index import MemoryIndex
 from memfw.searchable import is_change_event
+
+
+@contextmanager
+def record_access_errors(errors: list[str] | None) -> Iterator[None]:
+    """Preserve an accepted search result if a later access write rejects the config."""
+    try:
+        yield
+    except VaultYamlReadError:
+        if errors is None:
+            raise
+        if "access_not_recorded" not in errors:
+            errors.append("access_not_recorded")
 
 
 class Retriever(Protocol):
@@ -43,11 +57,13 @@ class VaultRetriever:
         record_access: bool = True,
         autowarm: bool = True,
         admit: Callable[[Any], bool] | None = None,
+        access_errors: list[str] | None = None,
     ) -> None:
         self.repository = repository
         self.record_access = record_access
         self.autowarm = autowarm
         self.admit = admit
+        self.access_errors = access_errors
         self.index = index or MemoryIndex(repository.index_path)
         if ranking not in {"bm25", "count"}:
             raise ValueError("ranking must be 'bm25' or 'count'")
@@ -89,18 +105,20 @@ class VaultRetriever:
                             continue
                         identifiers.append(memory_id)
                         if admitted:
-                            if self.autowarm and (document.is_stub or document.tier == Tier.COLD):
-                                restore_started = self.timer()
-                                self.repository.autowarm(memory_id, actor="mechanism")
-                                restore_times[memory_id] = max(
-                                    0.0, self.timer() - restore_started
-                                )
-                            if self.record_access:
-                                self.repository.capture_event(
-                                    EventKind.MEMORY_ACCESS,
-                                    actor="mechanism",
-                                    details={"memory_id": memory_id, "operation": "retrieve"},
-                                )
+                            with record_access_errors(self.access_errors):
+                                cold = document.is_stub or document.tier == Tier.COLD
+                                if self.autowarm and cold:
+                                    restore_started = self.timer()
+                                    self.repository.autowarm(memory_id, actor="mechanism")
+                                    restore_times[memory_id] = max(
+                                        0.0, self.timer() - restore_started
+                                    )
+                                if self.record_access:
+                                    self.repository.capture_event(
+                                        EventKind.MEMORY_ACCESS,
+                                        actor="mechanism",
+                                        details={"memory_id": memory_id, "operation": "retrieve"},
+                                    )
                         if len(identifiers) >= limit:
                             break
                     if include_change_events or len(rows) < fetch_limit:

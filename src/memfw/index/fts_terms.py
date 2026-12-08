@@ -10,8 +10,11 @@ must be segmented by the same jieba call that segmented the stored text.
 
 from __future__ import annotations
 
+import hashlib
 import re
 from collections.abc import Callable
+from functools import lru_cache
+from pathlib import Path
 
 _TERM = re.compile(r"\w+", re.UNICODE)
 MAX_TERMS = 16
@@ -42,6 +45,95 @@ def query_terms(query: str, tokenizer: str = "trigram") -> list[str]:
     if tokenizer == "unicode61":
         return _choose(jieba_segmenter()(query))
     return _choose(_TERM.findall(query))
+
+
+# Precomputed properties of the audited stock Jieba 0.42.1 dictionary. The
+# shortcut is used only when the installed data matches it byte for byte.
+_STOCK_DICTIONARY_SHA256 = "7197c3211ddd98962b036cdf40324d1ea2bfaa12bd028e68faa70111a88e12a8"
+_STOCK_DICTIONARY_TOTAL = 60_101_967
+_STOCK_DICTIONARY_BYTES = 5_071_852
+_STOCK_MAX_WORD_LENGTH = 16
+_STOCK_MAX_QUERY_CHARS = 256
+
+
+@lru_cache(maxsize=1)
+def _stock_dictionary(
+    path: Path, signature: tuple[int, int, int, int, int],
+) -> bytes | None:
+    if signature[2] != _STOCK_DICTIONARY_BYTES:
+        return None
+    raw = path.read_bytes()
+    return raw if hashlib.sha256(raw).hexdigest() == _STOCK_DICTIONARY_SHA256 else None
+
+
+@lru_cache(maxsize=32)
+def _query_frequencies(raw: bytes, runs: tuple[str, ...]) -> dict[str, int]:
+    # get_DAG tests contiguous prefixes and HMM tests contiguous buffers.
+    # A prefix of an unselected word cannot reach an additional DAG edge or
+    # change whether a complete buffer has positive frequency.
+    wanted = {
+        run[start:end].encode()
+        for run in runs
+        for start in range(len(run))
+        for end in range(start + 1, min(len(run), start + _STOCK_MAX_WORD_LENGTH) + 1)
+    }
+    starts = b"|".join(re.escape(char.encode()) for char in sorted(set("".join(runs))))
+    entries = re.compile(rb"\n(" + starts + rb")([^\n ]*) (\d+) ")
+    frequencies: dict[str, int] = {}
+    for match in entries.finditer(b"\n" + raw):
+        word_bytes = match[1] + match[2]
+        if word_bytes not in wanted:
+            continue
+        word = word_bytes.decode()
+        frequencies[word] = int(match[3])
+        for end in range(1, len(word)):
+            frequencies.setdefault(word[:end], 0)
+    return frequencies
+
+
+def stock_trigram_cjk_terms(runs: tuple[str, ...]) -> list[list[str]] | None:
+    """Use stock Jieba's own DAG/HMM over the dictionary entries a query can use."""
+
+    if not runs or sum(map(len, runs)) > _STOCK_MAX_QUERY_CHARS:
+        return None
+    try:
+        import jieba
+
+        default = jieba.dt
+        if (
+            jieba.__version__ != "0.42.1"
+            or jieba.DEFAULT_DICT is not None
+            or jieba.DEFAULT_DICT_NAME != "dict.txt"
+            or type(default) is not jieba.Tokenizer
+            or jieba.Tokenizer.__module__ != "jieba"
+            or jieba.Tokenizer.__qualname__ != "Tokenizer"
+            or default.initialized
+            or default.dictionary is not None
+            or default.cache_file is not None
+            or default.tmp_dir is not None
+            or default.FREQ
+            or default.total
+            or default.user_word_tag_tab
+            or getattr(jieba.lcut, "__self__", None) is not default
+            or getattr(jieba.lcut, "__func__", None) is not jieba.Tokenizer.lcut
+            or vars(default).keys() & {"lcut", "cut", "get_DAG", "calc", "get_dict_file"}
+        ):
+            return None
+        path = Path(jieba.__file__).with_name(jieba.DEFAULT_DICT_NAME)
+        info = path.stat()
+        signature = (
+            info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns,
+        )
+        dictionary = _stock_dictionary(path, signature)
+        if dictionary is None:
+            return None
+        tokenizer = jieba.Tokenizer()
+        tokenizer.FREQ = _query_frequencies(dictionary, runs)
+        tokenizer.total = _STOCK_DICTIONARY_TOTAL
+        tokenizer.initialized = True
+        return [_choose([word for word in tokenizer.lcut(run) if word.strip()]) for run in runs]
+    except (AttributeError, ImportError, OSError, RuntimeError, TypeError, ValueError):
+        return None
 
 
 def fts_match(query: str, tokenizer: str = "trigram") -> str | None:

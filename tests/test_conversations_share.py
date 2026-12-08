@@ -427,7 +427,7 @@ def test_mcp_main_accepts_app(monkeypatch: Any) -> None:
     from memfw.mcp import server
 
     seen: dict[str, Any] = {}
-    monkeypatch.setattr(server, "serve", lambda root, app=None: seen.update(app=app) or 0)
+    monkeypatch.setattr(server, "serve", lambda root, app=None, **_: seen.update(app=app) or 0)
     assert server.main(["--root", "/work/demo", "--app", "codex"]) == 0
     assert seen["app"] == "codex"
 

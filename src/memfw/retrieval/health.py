@@ -602,11 +602,16 @@ def source_breakdown_from_scope(
     *,
     hits: Sequence[Any] | None = None,
 ) -> dict[str, dict[str, Any]]:
-    """Summarize ``memory``, ``notes``, and ``conversations`` coverage from scope rows."""
+    """Summarize source coverage from scope rows.
+
+    ``adapter_admission`` reports raw and admitted counts per selected adapter
+    before fusion. Category totals retain their raw candidate and final hit counts.
+    """
 
     grouped: dict[str, list[tuple[str, str, str, int, int]]] = {
         cat: [] for cat in SOURCE_CATEGORIES
     }
+    adapter_admission: dict[str, dict[str, dict[str, int]]] = {}
     for row in scope:
         raw_source = _scope_field(row, "source", "")
         name = raw_source.strip() if isinstance(raw_source, str) else ""
@@ -622,6 +627,13 @@ def source_breakdown_from_scope(
         candidates = _non_neg_int(_scope_field(row, "candidate_count", 0))
         row_hits = _non_neg_int(_scope_field(row, "hit_count", 0))
         grouped.setdefault(cat, []).append((name, status, reason, candidates, row_hits))
+        admitted = _scope_field(row, "admitted_count", None)
+        if admitted is not None:
+            counts = adapter_admission.setdefault(cat, {}).setdefault(
+                name, {"candidate_count": 0, "admitted_count": 0},
+            )
+            counts["candidate_count"] += candidates
+            counts["admitted_count"] += _non_neg_int(admitted)
 
     # Deduplicate fused hits per category when hits expose provider lists.
     hit_counts_by_cat: dict[str, int] = {}
@@ -695,6 +707,8 @@ def source_breakdown_from_scope(
             "candidate_count": cand_total,
             "hit_count": hit_total,
         }
+        if cat in adapter_admission:
+            out[cat]["adapter_admission"] = adapter_admission[cat]
     return out
 
 
@@ -763,6 +777,7 @@ _ERROR_PREFIXES: Final[tuple[tuple[str, str], ...]] = (
     ("rewrite:", "source_error:rewrite"),
     ("trace:", "source_error:trace"),
     ("unicode61 query terms unavailable", "source_error:query_terms"),
+    ("trigram CJK query terms unavailable", "source_error:query_terms"),
     ("alias expansion unavailable", "source_error:aliases"),
 )
 

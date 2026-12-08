@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import Any
 
 from .runtime import build_runtime
+from .vault_yaml import VaultYamlReadError
 
 #: The only slot served over HTTP. ``handoff`` reads the conversation share as
 #: a calling app and ``topics`` counts across the vault; neither has an HTTP
@@ -59,13 +60,15 @@ def http_context_pack(
     )
     version, policy_name = runtime.context_request(2, policy)
     expected = runtime.context_if_version_request(version, if_version)
-    repository = runtime.open_repository()
+    snapshot = runtime.vault_yaml_snapshot()
+    repository = runtime.open_repository(vault_yaml=snapshot)
     pack = runtime.context_pack(
         repository,
         policy_name=policy_name,
         limit_tokens=int(limit_tokens),
         slots=HTTP_CONTEXT_SLOTS,
         now=now,
+        vault_yaml=snapshot,
     )
     if expected is not None and pack.pack_version == expected:
         return {
@@ -82,4 +85,4 @@ def http_context_pack(
     return payload
 
 
-__all__ = ["HTTP_CONTEXT_POLICY", "HTTP_CONTEXT_SLOTS", "http_context_pack"]
+__all__ = ["HTTP_CONTEXT_POLICY", "HTTP_CONTEXT_SLOTS", "VaultYamlReadError", "http_context_pack"]

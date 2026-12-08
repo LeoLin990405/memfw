@@ -15,11 +15,17 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Final, cast
 
-import yaml
 from filelock import FileLock
 
 from memfw.core.epistemic import EvidenceClass
-from memfw.core.local_data import ensure_private_dir, projection_dir, vault_key
+from memfw.core.local_data import (
+    ensure_private_dir,
+    open_private_projection_directory,
+    projection_dir,
+    vault_key,
+)
+from memfw.core.ops_config import PathInsideVaultError
+from memfw.core.vault_yaml import read_vault_yaml
 from memfw.history.redact import make_mature_secret_scanner
 from memfw.history.transcripts import check_private_location
 from memfw.ports.privacy import privacy_value
@@ -96,39 +102,17 @@ def resolve_write_gate_mode(
         candidates.append(parse_write_gate_mode(env_raw))
 
     if vault is not None:
-        cfg_path = Path(vault).expanduser() / "vault.yaml"
-        try:
-            fd = os.open(cfg_path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
-        except FileNotFoundError:
-            fd = -1
-        except OSError as exc:
-            if exc.errno == errno.ELOOP:
-                raise ValueError("vault.yaml must not be a symlink") from None
-            raise ValueError("vault.yaml is unreadable") from exc
-        if fd >= 0:
-            try:
-                if not stat.S_ISREG(os.fstat(fd).st_mode):
-                    raise ValueError("vault.yaml must be a regular file")
-                with os.fdopen(fd, "r", encoding="utf-8") as handle:
-                    raw_yaml = handle.read()
-                loaded = yaml.safe_load(raw_yaml)
-            except (OSError, yaml.YAMLError, UnicodeDecodeError) as exc:
-                raise ValueError("vault.yaml is unreadable") from exc
-            if loaded is not None and not isinstance(loaded, Mapping):
-                raise ValueError("vault.yaml must contain a mapping")
-            if isinstance(loaded, Mapping):
-                runtime_sec = loaded.get("runtime")
-                if runtime_sec is not None:
-                    if not isinstance(runtime_sec, Mapping):
-                        raise ValueError("runtime section in vault.yaml must be a mapping")
-                    wg_sec = runtime_sec.get("write_gate")
-                    if wg_sec is not None:
-                        if not isinstance(wg_sec, Mapping):
-                            raise ValueError(
-                                "runtime.write_gate in vault.yaml must be a mapping"
-                            )
-                        if "mode" in wg_sec:
-                            candidates.append(parse_write_gate_mode(wg_sec["mode"]))
+        config = read_vault_yaml(Path(vault)).checked_config() or {}
+        runtime_sec = config.get("runtime")
+        if runtime_sec is not None:
+            if not isinstance(runtime_sec, Mapping):
+                raise ValueError("runtime section in vault.yaml must be a mapping")
+            wg_sec = runtime_sec.get("write_gate")
+            if wg_sec is not None:
+                if not isinstance(wg_sec, Mapping):
+                    raise ValueError("runtime.write_gate in vault.yaml must be a mapping")
+                if "mode" in wg_sec:
+                    candidates.append(parse_write_gate_mode(wg_sec["mode"]))
 
     return max(candidates, key=lambda item: WRITE_GATE_MODE_RANK[item])
 
@@ -222,9 +206,15 @@ def append_shadow_event(
     )
 
     try:
-        ensure_private_dir(target.parent)
         flags = os.O_CREAT | os.O_APPEND | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0)
-        fd = os.open(target, flags, 0o600)
+        if vault is None:
+            ensure_private_dir(target.parent)
+            fd = os.open(target, flags, 0o600)
+        else:
+            with open_private_projection_directory(target.parent, vault) as directory_fd:
+                fd = os.open(target.name, flags, 0o600, dir_fd=directory_fd)
+    except PathInsideVaultError as exc:
+        raise StagingError("shadow log location is inside the vault") from exc
     except OSError as exc:
         if exc.errno == errno.ELOOP:
             raise StagingError("shadow log must not be a symlink") from None
@@ -234,10 +224,7 @@ def append_shadow_event(
         info = os.fstat(fd)
         if not stat.S_ISREG(info.st_mode):
             raise StagingError("shadow log is not a regular file")
-        try:
-            os.fchmod(fd, 0o600)
-        except OSError:
-            os.chmod(target, 0o600)
+        os.fchmod(fd, 0o600)
         fcntl.flock(fd, fcntl.LOCK_EX)
         try:
             view = memoryview(encoded)

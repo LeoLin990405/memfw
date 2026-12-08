@@ -49,6 +49,7 @@ from pathlib import Path
 from typing import Any, Final
 
 from ._ports import (
+    AdapterVaultConfig,
     MemoryFile,
     admits,
     effective_level,
@@ -56,6 +57,7 @@ from ._ports import (
     iter_memories,
     legacy_default_from_config,
     memory_ids,
+    read_adapter_vault_config,
     verify_searchable_accounting,
 )
 
@@ -114,22 +116,19 @@ def vault_key(root: Path | str) -> str:
     return hashlib.sha256(resolved.encode("utf-8")).hexdigest()[:24]
 
 
-def _legacy_legacy_privacy(vault: Path) -> str:
-    """The vault's ``legacy_privacy_default``, read as memfw reads it.
-
-    ``yaml.safe_load`` of ``vault.yaml`` and the L0 rule
-    (``legacy_default_from_config``), exactly as
-    ``memfw.index.readonly.vault_legacy_privacy``: an unreadable or invalid
-    file, a non-mapping or an unknown value give ``local-private``.
-    """
+def read_vault_config(vault: Path) -> AdapterVaultConfig:
+    """Read one bounded vault configuration with the same rules as core."""
 
     import yaml
 
-    try:
-        config = yaml.safe_load((vault / "vault.yaml").read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError, yaml.YAMLError):
-        config = None
-    return str(legacy_default_from_config(config))
+    return read_adapter_vault_config(vault, yaml, legacy_default_from_config)
+
+
+def _legacy_legacy_privacy(vault: Path) -> str:
+    """The accepted vault's default for memories that lack a privacy field."""
+
+    return read_vault_config(vault).legacy_privacy
+
 
 legacy_privacy = _legacy_legacy_privacy
 
@@ -150,9 +149,12 @@ def _legacy_privacy_level(memory: MemoryFile, legacy: str) -> str:
 privacy_level = _legacy_privacy_level
 
 
-def fingerprint(vault: Path, *, settings: Sequence[str]) -> str:
+def fingerprint(
+    vault: Path, *, settings: Sequence[str], vault_config: AdapterVaultConfig | None = None,
+) -> str:
     """Changes whenever a memory file, ``vault.yaml`` or a setting that shapes the index does."""
 
+    config = vault_config if vault_config is not None else read_vault_config(vault)
     digest = hashlib.sha256()
     digest.update(json.dumps([INDEX_FORMAT, TOKENIZER, *settings]).encode("utf-8"))
 
@@ -166,7 +168,13 @@ def fingerprint(vault: Path, *, settings: Sequence[str]) -> str:
             f"{name}\0{info.st_size}\0{info.st_mtime_ns}\0{info.st_ctime_ns}\0{info.st_ino}\n".encode()
         )
 
-    add("vault.yaml", vault / "vault.yaml")
+    generation = config.generation
+    if generation is None:
+        digest.update(b"vault.yaml\0missing\n")
+    else:
+        _, inode, mtime, size, ctime = generation
+        # Keep the existing index key encoding for accepted config files.
+        digest.update(f"vault.yaml\0{size}\0{mtime}\0{ctime}\0{inode}\n".encode())
     for memory_id in memory_ids(vault):
         add(memory_id, vault / "memories" / f"{memory_id}.md")
     return digest.hexdigest()[:32]
@@ -303,7 +311,7 @@ def catalog_tombstones_sha256() -> str:
 
 
 def _read_corpus_catalog(
-    vault: Path, clearance: frozenset[str], *, include_change_events: bool = False
+    vault: Path, clearance: frozenset[str], *, include_change_events: bool, legacy: str,
 ) -> Corpus:
     """Build the local corpus using only catalogue projection admission."""
 
@@ -329,7 +337,6 @@ def _read_corpus_catalog(
     vault_documents_considered = 0
     skipped_change_events = 0
     saw_change_event = False
-    legacy: str | None = None
     for memory_id, memory in iter_memories(vault):
         if memory is None:
             skipped["unreadable"] += 1
@@ -337,9 +344,7 @@ def _read_corpus_catalog(
         change_event = is_change_event(memory)
         if change_event:
             saw_change_event = True
-        if legacy is None and "privacy" not in memory.front:
-            legacy = legacy_privacy(vault)
-        values = _catalog_values(memory_id, memory, legacy or "local-private")
+        values = _catalog_values(memory_id, memory, legacy)
         values["tombstone"] = tombstones.get(f"mem:{memory_id}")
         try:
             obj: object = catalog.ObjectRecord(**values)  # type: ignore[arg-type]
@@ -392,12 +397,15 @@ def read_corpus(
     clearance: frozenset[str],
     *,
     include_change_events: bool = False,
+    vault_config: AdapterVaultConfig | None = None,
 ) -> Corpus:
     """Every readable memory the clearance admits (title + body), in id order."""
 
+    legacy = vault_config.legacy_privacy if vault_config is not None else legacy_privacy(vault)
     if os.environ.get("MEMFW_CATALOG_ADMIT_BM25S") == "1":
-        return _read_corpus_catalog(vault, clearance, include_change_events=include_change_events)
-    legacy = legacy_privacy(vault)
+        return _read_corpus_catalog(
+            vault, clearance, include_change_events=include_change_events, legacy=legacy,
+        )
     ids: list[str] = []
     tenants: list[str] = []
     tokens: list[list[str]] = []
@@ -582,13 +590,21 @@ def _record_projection(registration: tuple[Path, dict[str, Any]] | None) -> None
     import_module("memfw_catalog.registration").record_projection(database, **arguments)
 
 
-def save(built: Built, directory: Path, *, bm25s_version: str) -> Path:
-    """Write ``built`` as ``directory/idx-<fingerprint>`` (atomic rename); return its path.
+def save(
+    built: Built,
+    directory: Path,
+    *,
+    bm25s_version: str,
+    can_publish: Callable[[], bool] | None = None,
+) -> Path | None:
+    """Publish ``built`` atomically while its config is still current, returning its path.
 
     When another process already wrote the same build, its copy is kept. Older
-    builds of this vault are removed (best effort).
+    builds of this vault are removed (best effort). A stale config returns None.
     """
 
+    if can_publish is not None and not can_publish():
+        return None
     verify_searchable_accounting(
         memory_documents=built.memory_documents,
         change_event_documents=built.change_event_documents,
@@ -599,6 +615,8 @@ def save(built: Built, directory: Path, *, bm25s_version: str) -> Path:
     private_dir(directory)
     final = directory / f"idx-{built.fingerprint}"
     if (final / MANIFEST).is_file():
+        if can_publish is not None and not can_publish():
+            return None
         _record_projection(registration)
         return final
     temporary = Path(tempfile.mkdtemp(prefix=".tmp-", dir=directory))
@@ -623,6 +641,8 @@ def save(built: Built, directory: Path, *, bm25s_version: str) -> Path:
                 "vault_documents_considered": built.vault_documents_considered,
             },
         )
+        if can_publish is not None and not can_publish():
+            return None
         try:
             os.rename(temporary, final)
         except OSError:
@@ -631,6 +651,8 @@ def save(built: Built, directory: Path, *, bm25s_version: str) -> Path:
     finally:
         if temporary.exists():
             shutil.rmtree(temporary, ignore_errors=True)
+    if can_publish is not None and not can_publish():
+        return None
     for stale in directory.glob("idx-*"):
         if stale != final and not stale.is_symlink() and stale.is_dir():
             shutil.rmtree(stale, ignore_errors=True)

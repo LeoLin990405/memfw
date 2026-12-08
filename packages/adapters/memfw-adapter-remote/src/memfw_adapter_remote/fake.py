@@ -686,6 +686,7 @@ class FakeQmdMcp(_LoopbackServerBase):
         omit_embedder_in_init: bool = False,
         omit_embedder_in_tools: bool = False,
         tool_embedder_override: Mapping[str, Any] | None = None,
+        documents: Mapping[str, str] | Callable[[Mapping[str, Any]], str] | None = None,
         ssl_context: ssl.SSLContext | None = None,
     ) -> None:
         super().__init__(ssl_context=ssl_context)
@@ -716,6 +717,20 @@ class FakeQmdMcp(_LoopbackServerBase):
         self.tool_embedder_override: dict[str, Any] | None = (
             dict(tool_embedder_override) if tool_embedder_override is not None else None
         )
+        if callable(documents):
+            self.documents_fn: Callable[[Mapping[str, Any]], str] | None = documents
+        elif documents is not None:
+            static_docs = {str(k): str(v) for k, v in documents.items()}
+
+            def _lookup_doc(args: Mapping[str, Any]) -> str:
+                key = str(args.get("file") or args.get("path") or "")
+                if key in static_docs:
+                    return static_docs[key]
+                raise KeyError(key)
+
+            self.documents_fn = _lookup_doc
+        else:
+            self.documents_fn = None
         self.sessions: set[str] = set()
         self._session_counter = 0
 
@@ -959,7 +974,27 @@ class FakeQmdMcp(_LoopbackServerBase):
                     self._send_mcp(fake.status_override, None, raw=b"error")
                     return
                 params = body.get("params") or {}
-                if not isinstance(params, Mapping) or params.get("name") != "query":
+                tool_name = params.get("name") if isinstance(params, Mapping) else None
+                if tool_name == "get" and fake.documents_fn is not None:
+                    args = params.get("arguments") or {}
+                    try:
+                        doc_text = fake.documents_fn(args)
+                    except Exception:
+                        get_result: dict[str, Any] = {
+                            "content": [{"type": "text", "text": "not found"}],
+                            "isError": True,
+                        }
+                    else:
+                        get_result = {
+                            "content": [{"type": "text", "text": doc_text}],
+                            "structuredContent": {
+                                "file": str(args.get("file") or args.get("path") or ""),
+                                "content": doc_text,
+                            },
+                        }
+                    self._send_mcp(200, {"jsonrpc": "2.0", "id": req_id, "result": get_result})
+                    return
+                if not isinstance(params, Mapping) or tool_name != "query":
                     self._send_mcp(
                         200,
                         {

@@ -53,13 +53,14 @@ import os
 import re
 import stat
 import time
-from collections.abc import Callable, Mapping, Sequence
-from contextlib import AbstractContextManager, ExitStack
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import AbstractContextManager, ExitStack, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Final, Protocol, TypeVar
 
 from .errors import IntegrityError, MemfwError
+from .ops_config import directory_identity, open_directory_outside_vault, resolve_cache_dir
 
 _T = TypeVar("_T")
 
@@ -75,36 +76,115 @@ def vault_key(root: Path | str) -> str:
     return hashlib.sha256(resolved.encode("utf-8")).hexdigest()[:24]
 
 
-def projection_dir(kind: str, *, home: Path | None = None) -> Path:
-    """``<home>/.local/share/memfw/<kind>``: the directory one kind of projection uses."""
+def cache_root(
+    *,
+    home: Path | None = None,
+    cache_dir: Path | str | None = None,
+    environ: Mapping[str, str] | None = None,
+    vault_root: Path | None = None,
+) -> Path:
+    """Root directory for rebuildable derived caches/projections.
+
+    Explicit ``cache_dir`` wins; else explicit ``home`` keeps ``<home>/.local/share/memfw``;
+    otherwise ``MEMFW_CACHE_DIR`` overrides ``Path.home() / ".local/share/memfw"``.
+    """
+
+    if cache_dir is not None:
+        resolved = resolve_cache_dir(cache_dir, environ={}, vault_root=vault_root)
+        if resolved is not None:
+            return resolved
+    if home is None:
+        env_cache = resolve_cache_dir(environ=environ, vault_root=vault_root)
+        if env_cache is not None:
+            return env_cache
+        home = Path.home()
+    # HOME may already refer to the same directory through a system alias. The
+    # default layout also allows installations to relocate the cache by symlink.
+    default_cache = (home.expanduser().resolve() / DATA_ROOT).resolve()
+    if vault_root is not None:
+        resolve_cache_dir(default_cache, environ={}, vault_root=vault_root)
+    return default_cache
+
+
+def projection_dir(
+    kind: str,
+    *,
+    home: Path | None = None,
+    cache_dir: Path | str | None = None,
+    environ: Mapping[str, str] | None = None,
+) -> Path:
+    """``<cache_root>/<kind>``: the directory one kind of projection uses."""
 
     if not isinstance(kind, str) or not _KIND.fullmatch(kind):
         raise ValueError("projection kind must be a short lower-case name")
-    base = home if home is not None else Path.home()
-    return base / DATA_ROOT / kind
+    return cache_root(home=home, cache_dir=cache_dir, environ=environ) / kind
 
 
-def projection_file(root: Path | str, kind: str, *, home: Path | None = None) -> Path:
-    """Where the vault's ``kind`` projection lives: outside it, under the home directory."""
+def projection_file(
+    root: Path | str,
+    kind: str,
+    *,
+    home: Path | None = None,
+    cache_dir: Path | str | None = None,
+    environ: Mapping[str, str] | None = None,
+) -> Path:
+    """Where the vault's ``kind`` projection lives: outside it, under cache root."""
 
-    return projection_dir(kind, home=home) / f"{vault_key(root)}.sqlite3"
+    if not isinstance(kind, str) or not _KIND.fullmatch(kind):
+        raise ValueError("projection kind must be a short lower-case name")
+    base = cache_root(
+        home=home, cache_dir=cache_dir, environ=environ, vault_root=Path(root)
+    )
+    directory = base / kind
+    # Appending a kind can enter the vault even when the cache root itself is
+    # outside it. Check each opened component, including case-insensitive names.
+    resolve_cache_dir(directory, environ={}, vault_root=Path(root))
+    return directory / f"{vault_key(root)}.sqlite3"
 
 
-def ensure_private_dir(path: Path) -> None:
+def ensure_private_dir(
+    path: Path, *, vault_root: Path | None = None, tighten: bool = True
+) -> None:
     """Create ``path`` (and parents) with mode 0700; refuse a symlink or a non-directory.
 
-    An existing directory the current user owns is tightened to 0700 (its
-    parents are left alone; a directory owned by someone else is not touched).
+    With ``vault_root``, reject its directory identity before creating any child.
+    An existing directory the current user owns is tightened to 0700 unless
+    ``tighten`` is false. Existing ancestors and directories owned by someone
+    else are left alone.
     Raises ``NotADirectoryError``.
     """
+
+    if vault_root is not None:
+        with open_private_projection_directory(path, vault_root, tighten=tighten):
+            pass
+        return
 
     path.mkdir(mode=0o700, parents=True, exist_ok=True)
     if path.is_symlink() or not path.is_dir():
         raise NotADirectoryError("projection directory is not a directory")
     info = os.lstat(path)
-    getuid = getattr(os, "getuid", None)
-    if stat.S_IMODE(info.st_mode) != 0o700 and (getuid is None or info.st_uid == getuid()):
+    if tighten and _needs_private_mode(info):
         os.chmod(path, 0o700)
+
+
+def _needs_private_mode(info: os.stat_result) -> bool:
+    getuid = getattr(os, "getuid", None)
+    return stat.S_IMODE(info.st_mode) != 0o700 and (getuid is None or info.st_uid == getuid())
+
+
+@contextmanager
+def open_private_projection_directory(
+    path: Path, vault_root: Path, *, tighten: bool = True
+) -> Iterator[int]:
+    """Open the checked projection directory for descriptor-relative file operations."""
+
+    with open_directory_outside_vault(
+        path.absolute(), directory_identity(vault_root), create_missing=True
+    ) as directory_fd:
+        assert directory_fd is not None
+        if tighten and _needs_private_mode(os.fstat(directory_fd)):
+            os.fchmod(directory_fd, 0o700)
+        yield directory_fd
 
 
 #: The meta-table keys a projection stores its vault identity under.
@@ -289,15 +369,16 @@ def _genesis_from_log(host: VaultHost) -> str:
     return genesis
 
 
-def vault_identity(host: VaultHost) -> VaultIdentity:
+def vault_identity(host: VaultHost, *, config: Mapping[str, Any] | None = None) -> VaultIdentity:
     """The identity of the vault ``host`` opens (see the module docstring).
 
-    Reads ``vault.yaml`` and the start of the event log; when neither the
+    Uses the supplied config (or reads ``vault.yaml``) and the event log. When neither the
     catalog nor the first line names the first event (an old catalog, a torn
     line), the verified log is read instead, and its errors propagate.
     """
 
-    config = host.read_config() if host.config_path.exists() else {}
+    if config is None:
+        config = host.read_config() if host.config_path.exists() else {}
     raw_id = config.get("vault_id")
     vault_id = raw_id if isinstance(raw_id, str) else ""
     genesis: str | None = None
@@ -323,6 +404,8 @@ __all__ = [
     "VaultIdentity",
     "vault_identity",
     "ensure_private_dir",
+    "open_private_projection_directory",
+    "cache_root",
     "projection_dir",
     "projection_file",
     "vault_key",

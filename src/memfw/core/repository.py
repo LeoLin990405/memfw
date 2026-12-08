@@ -51,6 +51,12 @@ from .models import (
     fold_temporal_aliases,
     utc_now,
 )
+from .vault_yaml import (
+    MAX_VAULT_YAML_BYTES,
+    VaultYamlReadError,
+    read_vault_yaml,
+    read_vault_yaml_bytes,
+)
 
 _ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$")
 _HASH_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -138,6 +144,55 @@ class Repository(
 
     @_serialized
     def init(self, /) -> None:
+        self._init_data_layout()
+        if not self.config_path.exists():
+            # Temp file, fsync, then os.replace. write_text truncates this inode
+            # first, so a reader that does not hold the lock can see a partial
+            # document. @_serialized already holds the vault lock; reuse it.
+            self._atomic_write(
+                self.config_path,
+                (
+                    b"schema_version: 1\n"
+                    b"content_format: markdown-frontmatter\n"
+                    b"default_layer: current\n"
+                    b"default_tier: hot\n"
+                    b"permissions: propose_then_confirm\n"
+                    b"history_keep: 2\n"
+                    b"archive_keep_history: 1\n"
+                    b"log_keep_recent: 100\n"
+                    b"budget_level: 10MB\n"
+                    b"budget_mode: body\n"
+                    b"budget_scope: hot\n"
+                    b"anchor_always_hot: true\n"
+                    b"keyness_enabled: false\n"
+                    b"keyness_window: 20\n"
+                    b"keyness_top_k: 5\n"
+                    b"knowledge_protection_boost: 1.0\n"
+                    b"auto_enforce_on_write: false\n"
+                ),
+            )
+
+    def ensure_legacy_search_layout(self) -> None:
+        """Prepare access recording for a Markdown-only vault with no journal history."""
+        if self.events_path.exists() or not self.memories_dir.is_dir():
+            return
+        with self._locked():
+            if self.events_path.exists():
+                return
+            # Includes pending writes and committed-event integrity checks. An
+            # absent journal must never be recreated over a surviving anchor.
+            self.events()
+            anchors = (
+                self.event_state_path, self.root / "events.head", self.root / "events.cursor.json",
+                self.log_catalog_path,
+            )
+            if any(path.exists() or path.is_symlink() for path in anchors) or (
+                self.log_segments_dir.is_dir() and any(self.log_segments_dir.iterdir())
+            ):
+                raise IntegrityError("Event log is missing; run `memfw init` or restore it")
+            self._init_data_layout()
+
+    def _init_data_layout(self) -> None:
         self.root.mkdir(parents=True, exist_ok=True)
         self.memories_dir.mkdir(exist_ok=True)
         self.history_dir.mkdir(exist_ok=True)
@@ -145,7 +200,7 @@ class Repository(
         self.proposals_dir.mkdir(exist_ok=True)
         self.log_segments_dir.mkdir(parents=True, exist_ok=True)
         if not self.events_path.exists():
-            self.events_path.write_bytes(b"")
+            self.events_path.touch(exist_ok=False)
         if not self.event_state_path.exists() and not self.events_path.stat().st_size:
             # One durable sidecar owns both cursor and committed head. Legacy files
             # are imported by _validated_event_cursor when opening an old vault.
@@ -153,27 +208,6 @@ class Repository(
             if legacy_head.exists() and legacy_head.read_text(encoding="ascii").strip() != "0" * 64:
                 raise IntegrityError("Legacy event head does not match the empty log")
             self._seed_event_cursor(0, "0" * 64)
-        if not self.config_path.exists():
-            self.config_path.write_text(
-                "schema_version: 1\n"
-                "content_format: markdown-frontmatter\n"
-                "default_layer: current\n"
-                "default_tier: hot\n"
-                "permissions: propose_then_confirm\n"
-                "history_keep: 2\n"
-                "archive_keep_history: 1\n"
-                "log_keep_recent: 100\n"
-                "budget_level: 10MB\n"
-                "budget_mode: body\n"
-                "budget_scope: hot\n"
-                "anchor_always_hot: true\n"
-                "keyness_enabled: false\n"
-                "keyness_window: 20\n"
-                "keyness_top_k: 5\n"
-                "knowledge_protection_boost: 1.0\n"
-                "auto_enforce_on_write: false\n",
-                encoding="utf-8",
-            )
 
     def _permission_policy(self) -> PermissionPolicy:
         config = self.read_config()
@@ -200,11 +234,7 @@ class Repository(
 
     def read_config(self) -> dict[str, Any]:
         """Read and validate YAML configuration without silently changing defaults."""
-        try:
-            raw = yaml.safe_load(self.config_path.read_text(encoding="utf-8"))
-        except (OSError, yaml.YAMLError) as exc:
-            raise IntegrityError(f"Invalid vault configuration: {exc}") from exc
-        return self._validate_config_mapping(raw)
+        return self._validate_config_mapping(read_vault_yaml(self.root).checked_config())
 
     def legacy_privacy_default(self) -> str:
         """Level of memories with no ``privacy`` field (``legacy_privacy_default``).
@@ -309,6 +339,8 @@ class Repository(
         if not isinstance(config, dict):
             raise IntegrityError("Vault configuration must be a YAML mapping")
         candidate = yaml.safe_dump(config, allow_unicode=True, sort_keys=False).encode("utf-8")
+        if len(candidate) > MAX_VAULT_YAML_BYTES:
+            raise VaultYamlReadError("config_too_large")
         try:
             parsed = yaml.safe_load(candidate.decode("utf-8"))
         except yaml.YAMLError as exc:
@@ -319,7 +351,7 @@ class Repository(
         # The vault-relative checks (roots not containing the vault or the blob
         # root) need the vault path, which the static validator does not have.
         validate_attachment_config(parsed, vault=self.root)
-        before = self.config_path.read_bytes() if self.config_path.exists() else b""
+        before = read_vault_yaml_bytes(self.root) or b""
         if before == candidate:
             return
         self._atomic_write(self.config_path, candidate)

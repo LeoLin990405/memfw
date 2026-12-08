@@ -40,6 +40,7 @@ import sys
 import unicodedata
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
+from functools import lru_cache
 from typing import Any
 
 from .gitleaks_engine import DEFAULT_SCAN_TIMEOUT_SECONDS, GitleaksFinding
@@ -49,12 +50,20 @@ from .second_pass_scan import LineScanner, scan_lines_with_detect_secrets
 MAX_SCAN_CHARS = 1024 * 1024
 """Longest text the scanner accepts; callers skip longer entries outright."""
 
-# Removed from the scan copy: format characters (Cf), combining marks (Mn, Me),
-# the variation selector U+FE0F and the keycap mark U+20E3, U+034F and U+180E.
-_INVISIBLE = frozenset(
-    [cp for cp in range(sys.maxunicode + 1) if unicodedata.category(chr(cp)) in {"Cf", "Mn", "Me"}]
-    + [0x034F, 0x180E, 0xFE0F, 0x20E3]
-)
+
+@lru_cache(maxsize=1)
+def _invisible_codepoints() -> frozenset[int]:
+    """Characters to remove from the scan copy of non-ASCII input."""
+
+    # Format characters (Cf), combining marks (Mn, Me), the variation selector
+    # U+FE0F and the keycap mark U+20E3, U+034F and U+180E.
+    return frozenset(
+        [
+            cp for cp in range(sys.maxunicode + 1)
+            if unicodedata.category(chr(cp)) in {"Cf", "Mn", "Me"}
+        ]
+        + [0x034F, 0x180E, 0xFE0F, 0x20E3]
+    )
 
 # Key words whose value is a credential. The lookbehind only rejects a letter
 # or digit, so STRIPE_SECRET_KEY and x-api-key match, but the key must end at a
@@ -279,14 +288,15 @@ def _normalized(text: str) -> tuple[str, list[int] | None]:
 
     if text.isascii():
         return text, None
+    invisible = _invisible_codepoints()
     chars: list[str] = []
     origin: list[int] = []
     for index, char in enumerate(text):
-        if ord(char) in _INVISIBLE:
+        if ord(char) in invisible:
             continue
         folded = unicodedata.normalize("NFKC", char) if ord(char) > 127 else char
         for item in folded:
-            if ord(item) in _INVISIBLE:
+            if ord(item) in invisible:
                 continue
             chars.append(item)
             origin.append(index)

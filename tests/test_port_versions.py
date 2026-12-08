@@ -31,6 +31,7 @@ CONSUMES = {
     "memfw-adapter-bm25s": {"RecallProvider"},
     "memfw-adapter-qdrant": {"RecallProvider"},
     "memfw-adapter-qmd": {"RecallProvider"},
+    "memfw-adapter-remote": {"RecallProvider"},
     "memfw-adapter-ocr": {"Deriver"},
     "memfw-adapter-pageindex": {"RecallProvider", "ModelBackend"},
     "memfw-adapter-langextract": {"Deriver", "ModelBackend"},

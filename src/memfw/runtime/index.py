@@ -21,7 +21,7 @@ def _indexed_ids(path: Path) -> set[str] | None:
         return None
 
 
-def ensure_search_index(repository: Repository) -> None:
+def ensure_search_index(repository: Repository, *, initialize_vault: bool = True) -> None:
     """Rebuild the disposable memory index when it is stale.
 
     Stale means: missing, built by an earlier schema generation (an index
@@ -51,7 +51,15 @@ def ensure_search_index(repository: Repository) -> None:
         if not stale and repository.memories_dir.stat().st_mtime > indexed_at:
             stale = _indexed_ids(path) != stems
     if stale:
-        repository.init()
+        if initialize_vault:
+            repository.init()
+        else:
+            # A request that already accepted the config can still encounter
+            # a Markdown-only vault. Keep init's journal checks before rebuilding
+            # the index, without reopening or recreating its configuration.
+            with repository._locked():
+                repository.ensure_legacy_search_layout()
+                repository.events()
         MemoryIndex(path).rebuild(repository)
 
 

@@ -28,6 +28,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
+from .. import __version__
 from ..ports.privacy import (
     LEGACY_PRIVACY_FALLBACK,
     admits,
@@ -60,7 +61,7 @@ from .retrieval import (
     query_coverage,
 )
 
-SERVER_INFO = {"name": "memfw-notes", "version": "0.8.0"}
+SERVER_INFO = {"name": "memfw-notes", "version": __version__}
 CLEARANCE_ENV = "MEMFW_NOTES_CLEARANCE"
 PROTOCOL = "2024-11-05"
 

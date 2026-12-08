@@ -282,7 +282,10 @@ def test_t2_broken_links_are_counted_by_two_stage(kb: KB) -> None:
         "when does the nightly backup run", limit=10, mode="two_stage"
     )  # a semantic route: every provider is asked (an exact one asks lexical providers only)
     assert [row["path"] for row in payload["notes"]] == ["ops/backup-runbook.md"]
-    assert payload["recall_metrics"]["dropped"].get("unresolved") == 2
+    metrics = payload["recall_metrics"]
+    assert metrics["dropped"].get("unresolved") == 2
+    cited = next(report for report in metrics["providers"] if report["name"] == "kh-cited")
+    assert cited["kept"] == 1
 
 
 # --- T3: referenced originals, OCR proxies, locators -----------------------------------------

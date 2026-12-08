@@ -16,7 +16,7 @@ try:
         legacy_default_from_config,
         parse_clearance,
     )
-    from memfw.ports.reference._vault import MemoryFile, is_vault, iter_memories, memory_ids
+    from memfw.ports.reference._vault import MemoryFile, iter_memories, memory_ids
     from memfw.ports.registry import AdapterSpec
     from memfw.ports.searchable import (
         SearchableAccountingError,
@@ -31,25 +31,24 @@ try:
         check_name,
     )
 except ModuleNotFoundError:  # the standalone memfw-ports wheel
-    from memfw_ports.privacy import (  # type: ignore[no-redef,assignment,unused-ignore]
+    from memfw_ports.privacy import (  # type: ignore[no-redef,assignment,import-not-found,unused-ignore]
         admits,
         effective_level,
         legacy_default_from_config,
         parse_clearance,
     )
-    from memfw_ports.reference._vault import (  # type: ignore[no-redef,assignment,unused-ignore]
+    from memfw_ports.reference._vault import (  # type: ignore[no-redef,assignment,import-not-found,unused-ignore]
         MemoryFile,
-        is_vault,
         iter_memories,
         memory_ids,
     )
-    from memfw_ports.registry import AdapterSpec  # type: ignore[no-redef,assignment,unused-ignore]
+    from memfw_ports.registry import AdapterSpec  # type: ignore[no-redef,assignment,import-not-found,unused-ignore]
     from memfw_ports.searchable import (  # type: ignore[no-redef,assignment,import-not-found,unused-ignore]
         SearchableAccountingError,
         is_change_event,
         verify_searchable_accounting,
     )
-    from memfw_ports.types import (  # type: ignore[no-redef,assignment,unused-ignore]
+    from memfw_ports.types import (  # type: ignore[no-redef,assignment,import-not-found,unused-ignore]
         Availability,
         Candidate,
         ProviderUnavailable,
@@ -57,22 +56,42 @@ except ModuleNotFoundError:  # the standalone memfw-ports wheel
         check_name,
     )
 
+try:
+    from memfw.ports.vault_yaml_io import (
+        AdapterVaultConfig,
+        VaultConfigReadError,
+        inspect_generation,
+        read_adapter_vault_config,
+    )
+except ModuleNotFoundError as exc:
+    if exc.name not in {"memfw", "memfw.ports", "memfw.ports.vault_yaml_io"}:
+        raise
+    from ._vault_yaml_io import (  # type: ignore[no-redef,import-not-found,unused-ignore]
+        AdapterVaultConfig,
+        VaultConfigReadError,
+        inspect_generation,
+        read_adapter_vault_config,
+    )
+
 __all__ = [
     "AdapterSpec",
+    "AdapterVaultConfig",
     "Availability",
     "Candidate",
     "MemoryFile",
     "ProviderUnavailable",
     "RecallBudget",
     "SearchableAccountingError",
+    "VaultConfigReadError",
     "admits",
     "check_name",
     "effective_level",
+    "inspect_generation",
     "is_change_event",
-    "is_vault",
     "iter_memories",
     "legacy_default_from_config",
     "memory_ids",
     "parse_clearance",
+    "read_adapter_vault_config",
     "verify_searchable_accounting",
 ]

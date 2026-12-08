@@ -298,13 +298,19 @@ def _vault_id(host: RepositoryHost) -> str | None:
     return value if isinstance(value, str) else None
 
 
-def blob_store(host: RepositoryHost, *, create: bool = False) -> BlobStore | None:
+def blob_store(
+    host: RepositoryHost, *, create: bool = False, config: dict[str, Any] | None = None,
+) -> BlobStore | None:
     """This vault's blob store; ``None`` before the vault has a ``vault_id``."""
 
-    vault_id = _vault_id(host)
-    if vault_id is None:
+    if config is None:
+        if not host.config_path.exists():
+            return None
+        config = host.read_config()
+    vault_id = config.get(VAULT_ID_KEY)
+    if not isinstance(vault_id, str):
         return None
-    return BlobStore.open(_blob_root(host.read_config()), vault_id, vault=host.root, create=create)
+    return BlobStore.open(_blob_root(config), vault_id, vault=host.root, create=create)
 
 
 def _open_source(source: Path) -> tuple[int, os.stat_result]:
@@ -358,8 +364,10 @@ class AttachmentStoreMixin:
         cast(Any, self).configure(config)
         return str(config[VAULT_ID_KEY])
 
-    def attachment_blob_store(self: RepositoryHost, *, create: bool = False) -> BlobStore | None:
-        return blob_store(self, create=create)
+    def attachment_blob_store(
+        self: RepositoryHost, *, create: bool = False, config: dict[str, Any] | None = None,
+    ) -> BlobStore | None:
+        return blob_store(self, create=create, config=config)
 
     # -- writes -------------------------------------------------------------------
 
@@ -824,6 +832,24 @@ class AttachmentStoreMixin:
             for problem in problems
         ]
 
+    def _retry_finished_private_indexes(self: RepositoryHost) -> None:
+        """Delete private indexes whose request has finished.
+
+        The shared index is not in that set. A private index with a live
+        lease is left alone. ``recover_pending`` calls this by name so the
+        storage layer does not import attachments.
+        """
+
+        from memfw.core.ops_config import attachment_projection_cache_root
+
+        from .proxies import proxy_index_file, retry_abandoned_private_indexes
+
+        # No legal projection: nothing to clean, and no walk inside the vault.
+        # An explicit cache inside the vault still raises PathInsideVaultError.
+        if attachment_projection_cache_root(self.root) is None:
+            return
+        retry_abandoned_private_indexes(proxy_index_file(self.root))
+
     def _reconcile_attachment_records(self: RepositoryHost, events: list[Event]) -> list[str]:
         """Recovery after an interrupted attachment write.
 
@@ -836,6 +862,11 @@ class AttachmentStoreMixin:
 
         directory = _attachments_dir(self)
         removed: list[str] = []
+        # A purge drops proxy files after the index. If that index delete
+        # failed, the files may already be gone and the loop below will not
+        # run again. Finished private indexes are still owed; a rebuilt shared
+        # index and a live private file stay.
+        self._retry_finished_private_indexes()
         if not directory.is_dir():
             return removed
         states = attachment_states(events)

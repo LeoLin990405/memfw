@@ -36,6 +36,20 @@ systemctl --user daemon-reload
 systemctl --user restart memfw-readonly
 ```
 
+### 0.8.1 CJK search and standalone operation
+
+The three-file standalone deployment still supports literal `/search`
+without the memfw distribution. CJK queries report a query-terms degradation
+if shared segmentation cannot load, including one- and two-character inputs.
+Alias expansion can report unavailable in that setup even if a concepts
+directory exists. Install memfw 0.8.1 and its normal dependencies in the
+service environment for shared segmentation and alias expansion.
+
+Keep the existing SQLite index. After restarting, check `/health`, a short CJK
+query and a known non-CJK query against a synthetic vault. Check `degraded` and
+`errors` as well as the returned IDs. Roll back by restoring the previous three
+files together and restarting the service.
+
 ### Privacy clearance (MM0)
 
 Deploy the three files **together**, from one revision. Since MM0 the script

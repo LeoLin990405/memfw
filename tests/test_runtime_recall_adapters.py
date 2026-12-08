@@ -14,7 +14,7 @@ from typing import Any
 import pytest
 
 from memfw.core.repository import Repository
-from memfw.index import MemoryIndex
+from memfw.index import MemoryIndex, readonly
 from memfw.runtime import build_runtime
 from memfw.runtime.recall_adapters import (
     AdapterEntry,
@@ -22,6 +22,9 @@ from memfw.runtime.recall_adapters import (
     load_adapters,
     parse_entries,
 )
+from memfw.runtime.recall_wiring import RecallConfigError
+from memfw.runtime.vault_yaml import VaultYamlReadError
+from memfw.searchable import CHANGE_EVENT_TAG_PREFIX
 from tests import recall_adapter_stub as stub
 
 STUB = "tests.recall_adapter_stub:factory"
@@ -141,6 +144,136 @@ def test_parse_and_load_directly(tmp_path: Path) -> None:
     repository = _vault(tmp_path)
     loaded = load_adapters(entries, root=repository.root, embedder=None, taken=["fts"])
     assert loaded[0].provider.name == "stub" and loaded[0].weight == 1.0
+
+
+def test_adapter_factory_keeps_aliased_config_values_intact(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repository = _vault(tmp_path)
+    repository.config_path.write_text(
+        "mcp:\n"
+        "  notes_gateway:\n"
+        "    options: &shared\n"
+        "      labels: [second, first]\n"
+        "runtime:\n"
+        "  recall:\n"
+        "    adapters:\n"
+        f"      - factory: {STUB}\n"
+        "        options: *shared\n",
+        encoding="utf-8",
+    )
+    runtime = build_runtime(repository.root, record_access=False)
+    snapshot = runtime.vault_yaml_snapshot()
+    original_factory = stub.factory
+    seen = []
+
+    def normalize(settings: dict[str, Any]) -> Any:
+        labels = settings.pop("labels")
+        labels.sort()
+        seen.append(labels)
+        return original_factory(settings)
+
+    monkeypatch.setattr(stub, "factory", normalize)
+    runtime.recall_adapters(repository, vault_yaml=snapshot)
+
+    assert seen == [["first", "second"]]
+    assert snapshot.mcp["notes_gateway"]["options"]["labels"] == ["second", "first"]
+
+
+def test_opt_in_recall_factory_receives_only_its_accepted_vault_settings(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repository = _vault(tmp_path)
+    accepted_id = "10804f95-0c1d-4d0c-a51e-cc4144c7c3f4"
+    repository.config_path.write_text(
+        f"vault_id: {accepted_id}\nlegacy_privacy_default: shared\n"
+        "unrelated_setting: do-not-pass-to-adapter\n",
+        encoding="utf-8",
+    )
+    _configure(repository, [{"factory": STUB}])
+    runtime = build_runtime(repository.root, record_access=False)
+    accepted = runtime.vault_yaml_snapshot()
+    original_factory = stub.factory
+    seen: list[tuple[object, object, object]] = []
+
+    def with_config(settings: dict[str, Any], *, vault_config: Any) -> Any:
+        assert set(settings) == {"vault", "embedder"}
+        seen.append((vault_config.generation, vault_config.legacy_privacy, vault_config.vault_id))
+        return original_factory(settings)
+
+    with_config.__dict__["accepts_vault_config"] = True
+    monkeypatch.setattr(stub, "factory", with_config)
+    new_config = repository.root / "next.yaml"
+    new_config.write_text("legacy_privacy_default: public\n#" + "a" * 1_048_576, "utf-8")
+    new_config.replace(repository.config_path)
+
+    assert len(runtime.recall_adapters(repository, vault_yaml=accepted)) == 1
+    assert seen == [(accepted.generation, "shared", accepted_id)]
+    with pytest.raises(RecallConfigError, match="config_too_large"):
+        runtime.recall_adapters(repository)
+
+
+@pytest.mark.parametrize("mode", ["fts", "two_stage"])
+def test_memory_search_uses_accepted_config_for_rows_and_events(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str,
+) -> None:
+    repository = _vault(tmp_path)
+    repository.add(
+        "Homelab backup event", "homelab backup was scheduled", memory_id="m-backup-event",
+        privacy="public", tags=[f"{CHANGE_EVENT_TAG_PREFIX}synthetic"],
+    )
+    with repository.config_path.open("a", encoding="utf-8") as stream:
+        stream.write("legacy_privacy_default: public\n")
+    _configure(repository, [{"factory": STUB}])
+    runtime = build_runtime(repository.root, record_access=False, clearance=frozenset({"public"}))
+    runtime.ensure_index(repository)
+    valid = repository.config_path.read_bytes()
+
+    def exceed_limit() -> None:
+        if repository.config_path.stat().st_size == len(valid):
+            repository.config_path.write_bytes(valid + b"#" + b"x" * 1_048_576)
+
+    if mode == "fts":
+        original_search = readonly.search_vault
+
+        def after_lookup(*args: Any, **kwargs: Any) -> Any:
+            page = original_search(*args, **kwargs)
+            exceed_limit()
+            return page
+
+        monkeypatch.setattr(readonly, "search_vault", after_lookup)
+    else:
+        original_factory = stub.factory
+
+        def after_adapter_lookup(settings: dict[str, Any]) -> Any:
+            provider = original_factory(settings)
+            original_adapter_search = provider.search
+
+            def search(*args: Any, **kwargs: Any) -> Any:
+                hits = original_adapter_search(*args, **kwargs)
+                exceed_limit()
+                return hits
+
+            monkeypatch.setattr(provider, "search", search)
+            return provider
+
+        monkeypatch.setattr(stub, "factory", after_adapter_lookup)
+
+    page = runtime.search("homelab backup", mode=mode, scope="all")
+    assert "m-backup" in {row["id"] for row in page["results"]}
+    assert [row["id"] for row in page["events"]] == ["m-backup-event"]
+    with pytest.raises(VaultYamlReadError, match="^config_error$"):
+        runtime.search("homelab backup", mode=mode, scope="all")
+
+
+@pytest.mark.parametrize("value", [31, 10**399], ids=["over-cap", "400-digits"])
+def test_adapter_timeout_retains_typed_internal_diagnostic(value: int) -> None:
+    with pytest.raises(RecallConfigError) as raised:
+        parse_entries({"runtime": {"recall": {"adapters": [{
+            "factory": STUB, "timeout_seconds": value,
+        }]}}})
+    assert raised.value.code == "bad_timeout"
+    assert raised.value.public_code == "config_error"
 
 
 def _access_ids(repository: Repository) -> list[str]:

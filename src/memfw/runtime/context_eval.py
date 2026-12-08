@@ -91,8 +91,6 @@ from itertools import product
 from pathlib import Path
 from typing import Any
 
-import yaml
-
 from memfw.context import (
     CURRENT_SLOT,
     HANDOFF_SLOT,
@@ -105,6 +103,7 @@ from memfw.context import (
 from memfw.context.slots import degraded_reason
 from memfw.core.models import Event, EventKind, MemoryDocument
 from memfw.core.repository import Repository
+from memfw.core.vault_yaml import VaultYamlReadError, inspect_vault_yaml, read_vault_yaml
 from memfw.ports.context import ContextEntry, ContextItem, ContextSlot, SlotRequest
 
 from .runtime import RECALL_POLICIES, Runtime, build_runtime
@@ -236,7 +235,10 @@ def check_snapshot(vault: Path, *, outputs: Sequence[Path] = ()) -> Path:
     """
 
     root = Path(vault).expanduser()
-    if not root.is_dir() or not (root / "vault.yaml").is_file():
+    config = inspect_vault_yaml(root)
+    if config.error_code:
+        raise SnapshotRefused("config_error") from VaultYamlReadError(config.error_code)
+    if config.generation is None:
         raise SnapshotRefused("not a vault snapshot (no vault.yaml)")
     resolved = root.resolve()
     for marker in PENDING_MARKERS:
@@ -297,9 +299,15 @@ def _configured_meta_index(snapshot: Path) -> Path | None:
     from memfw.projection import ProjectionError, lifecycle_source_from_config
 
     try:
-        config = yaml.safe_load((snapshot / "vault.yaml").read_text(encoding="utf-8"))
-        source = lifecycle_source_from_config(config if isinstance(config, dict) else {}, snapshot)
-    except (OSError, ValueError, yaml.YAMLError, ProjectionError) as exc:
+        config = read_vault_yaml(snapshot)
+        parsed = config.checked_config()
+        if config.generation is None:
+            raise VaultYamlReadError("config_unreadable")
+    except VaultYamlReadError as exc:
+        raise SnapshotRefused(str(exc)) from exc
+    try:
+        source = lifecycle_source_from_config(parsed or {}, snapshot)
+    except (OSError, ValueError, ProjectionError) as exc:
         raise SnapshotRefused(f"the snapshot's vault.yaml cannot be read: {exc}") from None
     # Symlinks resolved: the fingerprint and the private copy follow the
     # file the Runtime would read, not a link to it.

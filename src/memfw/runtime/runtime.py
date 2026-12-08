@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import hashlib
 import os
 import sqlite3
 import threading
-from collections.abc import Callable, Sequence
-from dataclasses import dataclass, field
+import time
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -33,7 +36,7 @@ from memfw.context import (
 from memfw.core.errors import MemfwError, NotFoundError
 from memfw.core.models import EventKind, MemoryDocument, Tier
 from memfw.core.repository import Repository
-from memfw.index.readonly import vault_legacy_privacy
+from memfw.index.readonly import CjkShortAdmission, has_cjk
 from memfw.ports.context import ContextPack, ContextSlotProvider, SlotRequest
 from memfw.ports.fts import (
     DEFAULT_FTS_TERM_FALLBACK,
@@ -41,10 +44,11 @@ from memfw.ports.fts import (
     FtsTermFallback,
     validate_fts_term_fallback,
 )
-from memfw.ports.privacy import admits, effective_level, privacy_value
+from memfw.ports.privacy import admits, effective_level, legacy_default_from_config, privacy_value
 from memfw.ports.usage import UsageSignal, UsageSink
+from memfw.ports.vault_yaml_io import adapter_vault_config, verify_readable_generation
 from memfw.ports.write_gate import WriteGateHook, WriteGateMode
-from memfw.recall.coordinator import InflightRegistry
+from memfw.recall.coordinator import MAX_LIMIT, CandidateAdmission, InflightRegistry
 from memfw.retrieval.health import HEALTH_KEY, from_context_pack, from_memory_search
 from memfw.searchable import (
     PROGRESS_INTENT,
@@ -57,13 +61,21 @@ from .context_cache import ContextCache, cached_core_candidates
 from .context_sources import concept_catalogue, share_feed
 from .index import ensure_search_index
 from .recall_adapters import LoadedAdapter, RecallAdapterError, load_adapters, parse_entries
-from .recall_wiring import RecallWiring, parse_wiring
+from .recall_wiring import RecallConfigError, RecallWiring, parse_wiring
 from .usage import (
+    CLOSED,
     RuntimeOptions,
     checked_used_request,
-    read_options,
+    options_from_config,
     readable_ids,
     signal_app,
+)
+from .vault_yaml import (
+    VaultYamlGeneration,
+    VaultYamlReadError,
+    VaultYamlSnapshot,
+    inspect_vault_yaml,
+    read_vault_yaml,
 )
 
 if TYPE_CHECKING:
@@ -96,6 +108,31 @@ CONTEXT_SLOT_TIMEOUTS: dict[str, float] = {
 #: What one provider's ``observe`` hook recorded: its raw index rows keyed by
 #: memory id, and its raw page payloads.
 Observed = tuple[dict[str, dict[str, Any]], list[Any]]
+
+
+def _adapter_id_admission(caller: CjkShortAdmission | None) -> Callable[[str], bool] | None:
+    """Check a resolved adapter ID against the request's live document policy."""
+    if caller is None:
+        return None
+    return lambda identifier: caller(identifier, False, None)
+
+
+def _builtin_lexical_names(providers: Sequence[Any]) -> frozenset[str]:
+    """Built-in FTS and hybrid providers that share the fusion admission callback."""
+
+    from memfw.recall.builtin import FtsProvider, HybridProvider
+
+    return frozenset(
+        str(provider.name)
+        for provider in providers
+        if isinstance(provider, (FtsProvider, HybridProvider))
+    )
+
+
+def _with_builtin_fts(providers: Sequence[Any], names: frozenset[str]) -> frozenset[str]:
+    """Admit builtin FTS and hybrid with the same callback as fusion adapters."""
+
+    return names | _builtin_lexical_names(providers)
 
 
 class _CatalogTombstones:
@@ -259,13 +296,22 @@ class Runtime:
         #: Privacy levels this interface may return (MM0). ``None`` filters
         #: nothing, the behaviour before MM0.
         self.clearance = clearance
-        self._legacy_privacy_cache: tuple[tuple[int, int] | None, str] | None = None
         self.allowed_sources = allowed_sources
         self.embedder = embedder
         self.entity_enabled = entity_enabled
         self.provider_timeout = provider_timeout
         self.total_timeout = total_timeout
         self.recall_inflight = InflightRegistry()
+        self._shadow_recall_inflight = InflightRegistry()
+        self._shadow_recall_job = threading.Lock()
+        self.defer_recall_shadow = False
+        self._deferred_recall_shadow: Callable[[], str | None] | None = None
+        self._drain_recall_shadow: Callable[[], str | None] | None = None
+        #: On-mode Fleet log jobs still running. A finished call drops its handle.
+        self._on_mode_logs: list[tuple[Any, float]] = []
+        #: Status tokens for handles dropped before EOF after a finished error.
+        self._on_mode_log_failures: list[str] = []
+        self._on_mode_logs_lock = threading.Lock()
         #: Slot builds still running after their deadline, per slot name (C2).
         self.context_inflight = SlotInflight()
         self.context_slot_timeouts = dict(CONTEXT_SLOT_TIMEOUTS)
@@ -279,11 +325,19 @@ class Runtime:
         self._usage_sink = usage_sink
         self._options: RuntimeOptions | None = None
         self._options_lock = threading.Lock()
-        #: ``runtime.recall.adapters`` (built once, on the first ``recall``).
+        #: Configured adapters live for the accepted file generation.
         self._recall_adapters: tuple[LoadedAdapter, ...] | None = None
+        self._recall_adapters_generation: tuple[Path, VaultYamlGeneration] | None = None
         self._recall_adapters_lock = threading.Lock()
         #: ``runtime.recall`` ``lifecycle_source`` and ``notes`` (read once, on first use).
         self._recall_wiring: RecallWiring | None = None
+        self._recall_wiring_generation: tuple[Path, VaultYamlGeneration] | None = None
+        self._vault_yaml_lock = threading.Lock()
+        self._vault_yaml_cache: VaultYamlSnapshot | None = None
+        self._fleet_recall_wiring_lock = threading.Lock()
+        self._fleet_recall_snapshot: (
+            tuple[tuple[Path, VaultYamlGeneration], RecallWiring] | None
+        ) = None
         #: The time a usage signal is stamped with (a seam for tests).
         self.usage_clock: Callable[[], datetime] = lambda: datetime.now(UTC)
 
@@ -299,9 +353,9 @@ class Runtime:
 
         if repository is None:
             repository = self.open_repository()
-        ensure_search_index(repository)
+        ensure_search_index(repository, initialize_vault=False)
 
-    def open_repository(self) -> Repository:
+    def open_repository(self, *, vault_yaml: VaultYamlSnapshot | None = None) -> Repository:
         """Open the existing vault at ``root``; never create one.
 
         A missing root (or one without ``vault.yaml``) raises
@@ -310,20 +364,27 @@ class Runtime:
         its current target on every call; the Runtime never keeps one open.
         """
 
-        root = self.root
-        if not root.is_dir() or not (root / "vault.yaml").is_file():
+        root = (vault_yaml.vault_root if vault_yaml is not None else None) or self.root
+        metadata = inspect_vault_yaml(root) if vault_yaml is None else vault_yaml
+        if metadata.error_code:
+            raise VaultYamlReadError(metadata.error_code)
+        if metadata.generation is None or not root.is_dir():
             raise ValueError("vault root does not exist")
         return Repository(root)
 
-    def visible(self, document: MemoryDocument) -> bool:
+    def visible(
+        self, document: MemoryDocument, *, vault_yaml: VaultYamlSnapshot | None = None,
+    ) -> bool:
         """In the bound tenant and, when allowed sources are set, an allowed source.
 
         With a ``clearance``, also a privacy level it admits.
         """
 
-        return self._visible(document)
+        return self._visible(document, vault_yaml=vault_yaml)
 
-    def require_visible(self, document: MemoryDocument) -> None:
+    def require_visible(
+        self, document: MemoryDocument, *, vault_yaml: VaultYamlSnapshot | None = None,
+    ) -> None:
         """Raise unless the caller may see ``document``.
 
         A memory the privacy clearance withholds raises the same
@@ -331,40 +392,77 @@ class Runtime:
         any other rule keeps the tenant message.
         """
 
-        if not self.privacy_admits(document):
+        if not self.privacy_admits(document, vault_yaml=vault_yaml):
             raise NotFoundError(f"Memory not found: {document.id}")
-        if not self._visible(document):
+        if not self._visible(document, vault_yaml=vault_yaml):
             raise ValueError("memory is not visible in this tenant")
 
     def _legacy_legacy_privacy(self) -> str:
         """The vault's ``legacy_privacy_default``, re-read when ``vault.yaml`` changes."""
 
-        path = self.root / "vault.yaml"
+        return legacy_default_from_config(self.vault_yaml_snapshot().checked_config())
+
+    def vault_yaml_snapshot(
+        self, root: Path | None = None, *, startup_snapshot: VaultYamlSnapshot | None = None,
+    ) -> VaultYamlSnapshot:
+        """Share a parsed generation after checking file identity and readability."""
+
         try:
-            stat = path.stat()
-            key: tuple[int, int] | None = (stat.st_mtime_ns, stat.st_size)
-        except OSError:
-            key = None
-        cached = self._legacy_privacy_cache
-        if cached is not None and cached[0] == key:
-            return cached[1]
-        value = vault_legacy_privacy(self.root)
-        self._legacy_privacy_cache = (key, value)
-        return value
+            root = (self.root if root is None else root).expanduser().resolve()
+        except (OSError, RuntimeError, ValueError):
+            return VaultYamlSnapshot(error_code="config_unreadable")
+        with self._vault_yaml_lock:
+            observed = inspect_vault_yaml(root)
+            if observed.error_code or observed.generation is None:
+                return observed
+            cached = self._vault_yaml_cache
+            if (
+                cached is not None and cached.vault_root == root
+                and cached.generation == observed.generation
+            ):
+                if cached is startup_snapshot:
+                    return cached
+                current_generation, error = verify_readable_generation(root)
+                if error or current_generation is None:
+                    return VaultYamlSnapshot(error_code=error)
+                if current_generation == cached.generation:
+                    return cached
+                observed = VaultYamlSnapshot(generation=current_generation)
+            snapshot = read_vault_yaml(root) if startup_snapshot is None else startup_snapshot
+            if snapshot.error_code and snapshot.generation is None:
+                return snapshot
+            if (
+                snapshot.generation != observed.generation
+                or snapshot.vault_root != root
+                or inspect_vault_yaml(root).generation != observed.generation
+            ):
+                return VaultYamlSnapshot(error_code="config_unreadable")
+            self._vault_yaml_cache = snapshot
+            return snapshot
 
     legacy_privacy = _legacy_legacy_privacy
 
-    def _question_keep(self) -> Callable[[MemoryDocument], bool] | None:
+    def _question_keep(
+        self, vault_yaml: VaultYamlSnapshot | None = None,
+    ) -> Callable[[MemoryDocument], bool] | None:
         """Which open questions may label a hit: ``None`` (all) without a clearance."""
 
-        return None if self.clearance is None else self.privacy_admits
+        if self.clearance is None:
+            return None
+        return partial(self.privacy_admits, vault_yaml=vault_yaml)
 
-    def privacy_admits(self, document: MemoryDocument) -> bool:
+    def privacy_admits(
+        self, document: MemoryDocument, *, vault_yaml: VaultYamlSnapshot | None = None,
+    ) -> bool:
         """Whether the clearance admits ``document`` (always, without a clearance)."""
 
         if self.clearance is None:
             return True
-        legacy = self.legacy_privacy()
+        legacy = (
+            self.legacy_privacy()
+            if vault_yaml is None
+            else legacy_default_from_config(vault_yaml.checked_config())
+        )
         try:
             from memfw.core.catalog_admit import admit_document_privacy
         except ImportError:
@@ -383,7 +481,7 @@ class Runtime:
 
     # --- runtime options and memory_used (C5, C6) ------------------------------
 
-    def options(self) -> RuntimeOptions:
+    def options(self, *, vault_yaml: VaultYamlSnapshot | None = None) -> RuntimeOptions:
         """The usage, record-access and ``current`` slot switches (``memfw.runtime.usage``).
 
         Explicit values (``build_runtime`` arguments, i.e. ``MEMFW_USAGE_SIGNAL``
@@ -397,8 +495,6 @@ class Runtime:
         """
 
         with self._options_lock:
-            if self._options is not None:
-                return self._options
             from_vault, cacheable = RuntimeOptions(), True
             # ``current_ttl_days`` has no override: an enabled slot needs the vault's.
             if (
@@ -406,11 +502,20 @@ class Runtime:
                 or self._record_access is None
                 or self._context_current is not False
             ):
+                snapshot = self.vault_yaml_snapshot() if vault_yaml is None else vault_yaml
+                if (
+                    self._options is not None and not snapshot.error_code
+                    and snapshot.config is not None
+                ):
+                    return self._options
                 try:
-                    repository: Repository | None = self.open_repository()
+                    config = Repository._validate_config_mapping(snapshot.checked_config())
                 except (MemfwError, OSError, ValueError):
-                    repository = None
-                from_vault, cacheable = read_options(repository)
+                    from_vault, cacheable = CLOSED, False
+                else:
+                    from_vault = options_from_config(config)
+            elif self._options is not None:
+                return self._options
             options = RuntimeOptions(
                 usage_enabled=(
                     from_vault.usage_enabled if self._usage_signal is None else self._usage_signal
@@ -429,7 +534,9 @@ class Runtime:
                 self._options = options
             return options
 
-    def embedding_allow_remote(self, repository: Repository | None = None) -> bool:
+    def embedding_allow_remote(
+        self, repository: Repository | None = None, *, vault_yaml: VaultYamlSnapshot | None = None,
+    ) -> bool:
         """Whether an off-host embedder may receive ``local-private``/``unknown`` memories.
 
         The explicit setting (``MEMFW_EMBEDDING_ALLOW_REMOTE``) wins; otherwise
@@ -450,7 +557,9 @@ class Runtime:
         if not embedder_sends_off_host(self.embedder):
             return False
         try:
-            config = (repository or self.open_repository()).read_config()
+            root = self.root if repository is None else repository.root
+            snapshot = self.vault_yaml_snapshot(root) if vault_yaml is None else vault_yaml
+            config = snapshot.checked_config() or {}
         except (MemfwError, OSError, ValueError):
             return False
         section = config.get("runtime")
@@ -466,25 +575,30 @@ class Runtime:
 
         return self.options().usage_enabled
 
-    def record_access(self) -> bool:
+    def record_access(self, *, vault_yaml: VaultYamlSnapshot | None = None) -> bool:
         """Whether search modes append ``memory_access`` events and warm hits (default on)."""
 
-        return self.options().record_access
+        return self.options(vault_yaml=vault_yaml).record_access
 
-    def usage_sink(self, repository: Repository) -> UsageSink:
+    def usage_sink(
+        self, repository: Repository, *, vault_yaml: VaultYamlSnapshot | None = None,
+    ) -> UsageSink:
         """The sink for this vault: the injected one, else SQLite when enabled, else null."""
 
         if self._usage_sink is not None:
             return self._usage_sink
-        if not self.usage_enabled():
+        if not self.options(vault_yaml=vault_yaml).usage_enabled:
             from memfw.ports.reference.usage import NullUsageSink
 
             return NullUsageSink()
         from memfw.usage import SqliteUsageSink, projection_path
 
-        return SqliteUsageSink(projection_path(repository.root))
+        return SqliteUsageSink(projection_path(repository.root), vault_root=repository.root)
 
-    def memory_used(self, ids: object, session_ref: object, *, app: str) -> dict[str, Any]:
+    def memory_used(
+        self, ids: object, session_ref: object, *, app: str,
+        vault_yaml: VaultYamlSnapshot | None = None,
+    ) -> dict[str, Any]:
         """``memory_used``: record one usage signal; never touch a memory or the vault.
 
         ``ids`` (1 to ``MAX_USAGE_IDS`` strings) and ``session_ref`` (an opaque
@@ -500,14 +614,15 @@ class Runtime:
         """
 
         wanted, ref = checked_used_request(ids, session_ref)
-        repository = self.open_repository()
-        kept = readable_ids(repository, wanted, self._visible)
+        snapshot = self.vault_yaml_snapshot() if vault_yaml is None else vault_yaml
+        repository = self.open_repository(vault_yaml=snapshot)
+        kept = readable_ids(repository, wanted, partial(self._visible, vault_yaml=snapshot))
         if kept:
             signal = UsageSignal(
                 memory_ids=kept, session_ref=ref, app=signal_app(app), at=self.usage_clock()
             )
             try:
-                self.usage_sink(repository).record(signal)
+                self.usage_sink(repository, vault_yaml=snapshot).record(signal)
             except (OSError, ValueError):
                 pass  # best effort; the answer must not depend on it
         return {"ok": True}
@@ -532,6 +647,12 @@ class Runtime:
         include_change_events: bool = False,
         intent: str | None = None,
         search_scope: str | None = None,
+        cjk_short_admission: CjkShortAdmission | None = None,
+        repository: Repository | None = None,
+        vault_yaml: VaultYamlSnapshot | None = None,
+        shadow_keep: Callable[[MemoryDocument], bool] | None = None,
+        shadow_event_keep: Callable[[MemoryDocument], bool] | None = None,
+        shadow_log_runner: Any | None = None,
     ) -> dict[str, Any]:
         """``memory_search``: check the arguments, open the vault, run ``mode``.
 
@@ -577,7 +698,9 @@ class Runtime:
         doc_scope, _ontology_scope = resolve_scopes(cleaned_scope, search_scope)
         if source and self.allowed_sources and source not in self.allowed_sources:
             raise ValueError("source is not allowed for this account")
-        repository = self.open_repository()
+        if repository is None:
+            repository = self.open_repository(vault_yaml=vault_yaml)
+        vault_yaml = self.vault_yaml_snapshot(repository.root) if vault_yaml is None else vault_yaml
         payload = memory_search(
             self,
             repository,
@@ -596,8 +719,15 @@ class Runtime:
             include_change_events=include_change_events,
             intent=intent,
             search_scope=search_scope,
+            cjk_short_admission=cjk_short_admission,
+            vault_yaml=vault_yaml,
+            shadow_keep=shadow_keep,
+            shadow_event_keep=shadow_event_keep,
+            shadow_log_runner=shadow_log_runner,
         )
-        accounting = count_vault_searchable(self._visible_vault_documents(repository))
+        accounting = count_vault_searchable(
+            self._visible_vault_documents(repository, vault_yaml=vault_yaml)
+        )
         health_kwargs: dict[str, Any] = {}
         if (
             accounting["change_event_documents"] > 0
@@ -757,11 +887,16 @@ class Runtime:
 
         from .memories import vault_status
 
-        return vault_status(repository, visible=self._visible)
+        snapshot = self.vault_yaml_snapshot(repository.root)
+        snapshot.checked_config()
+        return vault_status(repository, visible=partial(self._visible, vault_yaml=snapshot))
 
     # --- conversations and history (A3b) ----------------------------------------
 
-    def conversation_share(self, app: str) -> ConversationShare:
+    def conversation_share(
+        self, app: str, *, repository: Repository | None = None,
+        vault_yaml: VaultYamlSnapshot | None = None,
+    ) -> ConversationShare:
         """The shared conversation store as ``app`` sees it.
 
         ``app`` is required and may not be the reserved operator name; the
@@ -771,9 +906,12 @@ class Runtime:
         from .sharing import check_conversation_app, open_share
 
         check_conversation_app(app)
-        self.open_repository()
+        if repository is None:
+            repository = self.open_repository(vault_yaml=vault_yaml)
+        root = repository.root
+        snapshot = self.vault_yaml_snapshot(root) if vault_yaml is None else vault_yaml
         # The embedder serves only ``conversations_search(mode=two_stage)``.
-        return open_share(self.root, app, embedder=self.embedder)
+        return open_share(root, app, embedder=self.embedder, vault_yaml=snapshot)
 
     def history_scoped(
         self, repository: Repository, app: str, *, refresh_seconds: float
@@ -846,6 +984,30 @@ class Runtime:
 
         return staged_dreams(repository, tenant=self.tenant)
 
+    def _resolved_recall_limits(
+        self, repository: Repository, wiring: RecallWiring | None = None, *,
+        vault_yaml: VaultYamlSnapshot | None = None,
+    ) -> tuple[float, float, dict[str, float], int, int | None, RecallWiring]:
+        """Vault overrides when set; otherwise this Runtime's baseline waits."""
+
+        if wiring is None:
+            from .search import _supports_kwarg
+
+            extras = (
+                {"vault_yaml": vault_yaml}
+                if vault_yaml is not None and _supports_kwarg(self.recall_wiring, "vault_yaml")
+                else {}
+            )
+            wiring = self.recall_wiring(repository, **extras)
+        if wiring.provider_timeout_set:
+            provider = wiring.provider_timeout_seconds
+        else:
+            provider = self.provider_timeout
+        total = wiring.total_timeout_seconds if wiring.total_timeout_set else self.total_timeout
+        cap = wiring.max_inflight if wiring.max_inflight_set else 1
+        fanout = wiring.max_inflight if wiring.max_inflight_set else None
+        return provider, total, dict(wiring.source_timeouts), cap, fanout, wiring
+
     def _two_stage_providers(
         self,
         root: Path,
@@ -856,6 +1018,11 @@ class Runtime:
         observe: Callable[[str], Any],
         change_event_mode: str = "exclude",
         term_fallback: str | None = None,
+        provider_timeout: float | None = None,
+        source_timeouts: dict[str, float] | None = None,
+        max_inflight: int = 1,
+        cjk_short_admission: CjkShortAdmission | None = None,
+        vault_yaml: VaultYamlSnapshot | None = None,
     ) -> tuple[list[Any], dict[str, Any]]:
         """The ``two_stage`` providers and their configs for one call.
 
@@ -870,7 +1037,17 @@ class Runtime:
         from .search import _supports_kwarg
 
         allowed = tuple(self.allowed_sources)
-        budget = RecallBudget(timeout_seconds=self.provider_timeout)
+        base_timeout = self.provider_timeout if provider_timeout is None else provider_timeout
+        table = source_timeouts or {}
+
+        def timeout_of(name: str) -> float:
+            if name in table:
+                return table[name]
+            if name in {"fts", "hybrid"} and "memory" in table:
+                return table["memory"]
+            return base_timeout
+
+        budget = RecallBudget(timeout_seconds=timeout_of("fts"))
         fts_kwargs: dict[str, Any] = {}
         fts_scope = scope
         if _supports_kwarg(FtsProvider, "change_event_mode"):
@@ -885,6 +1062,12 @@ class Runtime:
                 fts_kwargs["include_change_events"] = True
         if term_fallback is not None and _supports_kwarg(FtsProvider, "term_fallback"):
             fts_kwargs["term_fallback"] = term_fallback
+        if self.clearance is not None and _supports_kwarg(FtsProvider, "cjk_short_clearance"):
+            fts_kwargs["cjk_short_clearance"] = self.clearance
+        if cjk_short_admission is not None and _supports_kwarg(FtsProvider, "cjk_short_admission"):
+            fts_kwargs["cjk_short_admission"] = cjk_short_admission
+        if vault_yaml is not None and _supports_kwarg(FtsProvider, "vault_yaml"):
+            fts_kwargs["vault_yaml"] = vault_yaml
 
         providers: list[Any] = [
             FtsProvider(
@@ -897,9 +1080,21 @@ class Runtime:
                 **fts_kwargs,
             )
         ]
-        configs: dict[str, Any] = {"fts": ProviderConfig(budget=budget)}
+        configs: dict[str, Any] = {
+            "fts": ProviderConfig(budget=budget, max_inflight=max_inflight)
+        }
         if self.embedder:
             hybrid_kwargs: dict[str, Any] = {}
+            if vault_yaml is not None and _supports_kwarg(HybridProvider, "vault_yaml"):
+                hybrid_kwargs["vault_yaml"] = vault_yaml
+            if vault_yaml is not None and _supports_kwarg(HybridProvider, "legacy_privacy_default"):
+                hybrid_kwargs["legacy_privacy_default"] = legacy_default_from_config(
+                    vault_yaml.config,
+                )
+            if cjk_short_admission is not None and _supports_kwarg(
+                HybridProvider, "cjk_short_admission",
+            ):
+                hybrid_kwargs["cjk_short_admission"] = cjk_short_admission
             if _supports_kwarg(HybridProvider, "change_event_mode"):
                 hybrid_kwargs["change_event_mode"] = change_event_mode
             elif change_event_mode == "only":
@@ -917,24 +1112,33 @@ class Runtime:
                     allowed_sources=allowed,
                     entity_enabled=self.entity_enabled,
                     observe=observe("hybrid"),
-                    embedding_allow_remote=self.embedding_allow_remote(),
+                    embedding_allow_remote=self.embedding_allow_remote(vault_yaml=vault_yaml),
                     **hybrid_kwargs,
                 )
             )
-            configs["hybrid"] = ProviderConfig(budget=budget)
+            configs["hybrid"] = ProviderConfig(
+                budget=RecallBudget(timeout_seconds=timeout_of("hybrid")),
+                max_inflight=max_inflight,
+            )
         return providers, configs
 
+    @staticmethod
+    def _recheck_builtin_fts_candidates(providers: Sequence[Any]) -> None:
+        from memfw.recall.builtin import FtsProvider
+
+        for provider in providers:
+            if isinstance(provider, FtsProvider):
+                provider.admit_cjk_candidates = True
+
     def recall_adapters(
-        self, repository: Repository, *, taken: Sequence[str] = ()
+        self, repository: Repository, *, taken: Sequence[str] = (),
+        vault_yaml: VaultYamlSnapshot | None = None,
     ) -> tuple[LoadedAdapter, ...]:
         """The operator's ``runtime.recall.adapters`` (``memfw.runtime.recall_adapters``).
 
-        Read and built on first use, then kept for the Runtime's life (restart
-        to pick up a change), so an adapter keeps its state (an index, a
-        connection) between calls. No key: none, and nothing is imported. An
-        unreadable ``vault.yaml`` adds none and is read again next time (fewer
-        providers is the closed side). A malformed entry or an adapter that
-        cannot be built raises ``RecallAdapterError`` every time (fail closed).
+        Each accepted file generation keeps the adapter's index or connection
+        between calls. A missing key imports nothing. A rejected read, malformed
+        entry or failed factory prevents adapter use.
 
         Factories run outside the lock, so a slow one never blocks another
         caller; concurrent first calls may each build the adapters, and the
@@ -943,67 +1147,126 @@ class Runtime:
         belongs in ``available()``/``search()``.
         """
 
+        root = repository.root
+        snapshot = self.vault_yaml_snapshot(root) if vault_yaml is None else vault_yaml
+        if snapshot.error_code:
+            raise RecallConfigError(snapshot.error_code)
+        if snapshot.generation is None:
+            return ()
+        generation = (root, snapshot.generation)
         with self._recall_adapters_lock:
-            if self._recall_adapters is not None:
+            if (
+                self._recall_adapters is not None
+                and self._recall_adapters_generation == generation
+            ):
                 return self._recall_adapters
         try:
-            config = repository.read_config()
-        except (MemfwError, OSError, ValueError):
-            return ()
+            config = Repository._validate_config_mapping(snapshot.config)
+        except (MemfwError, OSError, ValueError, TypeError, OverflowError):
+            raise RecallConfigError("bad_config") from None
         entries = parse_entries(config)
         loaded = (
-            load_adapters(entries, root=repository.root, embedder=self.embedder, taken=taken)
+            load_adapters(
+                entries,
+                root=root,
+                embedder=self.embedder,
+                taken=taken,
+                vault_config=adapter_vault_config(snapshot, legacy_default_from_config),
+            )
             if entries
             else ()
         )
         with self._recall_adapters_lock:
-            if self._recall_adapters is None:
+            if inspect_vault_yaml(root).generation != snapshot.generation:
+                # Serve the accepted request without replacing the current-generation cache.
+                return loaded
+            if self._recall_adapters is None or self._recall_adapters_generation != generation:
                 self._recall_adapters = loaded
+                self._recall_adapters_generation = generation
             return self._recall_adapters
 
-    def recall_wiring(self, repository: Repository | None = None) -> RecallWiring:
+    def recall_wiring(
+        self, repository: Repository | None = None, *, vault_yaml: VaultYamlSnapshot | None = None,
+    ) -> RecallWiring:
         """The operator's ``runtime.recall`` wiring (``memfw.runtime.recall_wiring``).
 
-        ``lifecycle_source`` and ``notes``, read on first use and kept for the
-        Runtime's life (restart to pick up a change). No key: the defaults
-        (``RecallWiring()``), and every output is what it was. No vault (no
-        ``vault.yaml``) gives the defaults and is checked again next time.
-        A ``vault.yaml`` that exists but cannot be read or parsed raises
-        ``RecallAdapterError("bad_config")`` (not cached): it might name a
-        ``lifecycle_source``, so it never silently widens strict recall. A
-        malformed value raises ``RecallAdapterError`` every time (fail
-        closed).
+        Validated wiring is reused for the same file generation. A missing
+        file gives the defaults. A rejected file cannot widen strict recall.
         """
 
-        with self._recall_adapters_lock:
-            if self._recall_wiring is not None:
-                return self._recall_wiring
-        if repository is None:
-            try:
-                repository = self.open_repository()
-            except ValueError:
-                return RecallWiring()  # no vault: nothing is configured
-        config_path = repository.config_path
-        if not config_path.exists() and not config_path.is_symlink():
+        root = repository.root if repository is not None else self.root
+        snapshot = self.vault_yaml_snapshot(root) if vault_yaml is None else vault_yaml
+        if snapshot.error_code:
+            raise RecallConfigError("bad_config", diagnostic=snapshot.error_code)
+        if snapshot.generation is None:
             return RecallWiring()
-        try:
-            config = repository.read_config()
-        except (MemfwError, OSError, ValueError):
-            raise RecallAdapterError("bad_config") from None
-        wiring = parse_wiring(config, root=repository.root)
-        if self._lifecycle_source_override is not None:
-            from dataclasses import replace
-
-            wiring = replace(wiring, lifecycle_source=self._lifecycle_source_override)
+        generation = (root, snapshot.generation)
         with self._recall_adapters_lock:
-            if self._recall_wiring is None:
-                self._recall_wiring = wiring
+            if self._recall_wiring is None or self._recall_wiring_generation != generation:
+                self._recall_wiring = self._read_recall_wiring(root, snapshot.config)
+                self._recall_wiring_generation = generation
             return self._recall_wiring
 
-    def fts_term_fallback(self, repository: Repository | None = None) -> FtsTermFallback:
+    def _read_recall_wiring(
+        self, root: Path, config: dict[str, Any] | None,
+    ) -> RecallWiring:
+        try:
+            config = Repository._validate_config_mapping(config)
+        except (MemfwError, OSError, ValueError, TypeError, OverflowError):
+            raise RecallConfigError("bad_config") from None
+        wiring = parse_wiring(config, root=root)
+        if wiring.adapter_mode == "shadow":
+            # Reject invalid timeouts before serving a main page. Factory
+            # loading and other adapter failures remain part of the shadow job.
+            try:
+                parse_entries(config)
+            except RecallConfigError:
+                raise
+            except (RecallAdapterError, OverflowError):
+                pass
+        if self._lifecycle_source_override is not None:
+            wiring = replace(wiring, lifecycle_source=self._lifecycle_source_override)
+        return wiring
+
+    def fleet_recall_wiring(
+        self, repository: Repository, *, startup_snapshot: VaultYamlSnapshot | None = None,
+    ) -> RecallWiring:
+        """Return a validated snapshot, keyed by the resolved vault and file generation."""
+
+        return self.fleet_recall_config(repository, startup_snapshot=startup_snapshot)[1]
+
+    def fleet_recall_config(
+        self, repository: Repository, *, startup_snapshot: VaultYamlSnapshot | None = None,
+    ) -> tuple[VaultYamlSnapshot, RecallWiring]:
+        """Bind Fleet recall wiring and its other inputs to one accepted YAML document."""
+
+        root = repository.root
+        with self._fleet_recall_wiring_lock:
+            vault_yaml = self.vault_yaml_snapshot(root, startup_snapshot=startup_snapshot)
+            if vault_yaml.error_code or vault_yaml.generation is None or vault_yaml.config is None:
+                raise RecallConfigError(vault_yaml.error_code or "config_unreadable")
+            observed = (root, vault_yaml.generation)
+            snapshot = self._fleet_recall_snapshot
+            if snapshot is not None and snapshot[0] == observed:
+                return vault_yaml, snapshot[1]
+            wiring = self._read_recall_wiring(root, vault_yaml.config)
+            if inspect_vault_yaml(root).generation != vault_yaml.generation:
+                raise RecallConfigError("config_unreadable")
+            self._fleet_recall_snapshot = (observed, wiring)
+            return vault_yaml, wiring
+
+    def fleet_recall_cached_wiring(self) -> RecallWiring | None:
+        """Return the last validated snapshot without stat, I/O or a lock wait."""
+
+        snapshot = self._fleet_recall_snapshot
+        return snapshot[1] if snapshot is not None else None
+
+    def fts_term_fallback(
+        self, repository: Repository | None = None, *, wiring: RecallWiring | None = None,
+    ) -> FtsTermFallback:
         """Resolved ``recall.fts.term_fallback`` (explicit > env > ``vault.yaml`` > ``'off'``)."""
 
-        wiring = self.recall_wiring(repository)
+        wiring = wiring if wiring is not None else self.recall_wiring(repository)
         if self._fts_term_fallback is not None:
             return self._fts_term_fallback
         env_val = os.environ.get(FTS_TERM_FALLBACK_ENV)
@@ -1013,7 +1276,9 @@ class Runtime:
             return wiring.fts_term_fallback
         return DEFAULT_FTS_TERM_FALLBACK
 
-    def configured_lifecycle(self, repository: Repository | None = None) -> Lifecycle | None:
+    def configured_lifecycle(
+        self, repository: Repository | None = None, *, wiring: RecallWiring | None = None,
+    ) -> Lifecycle | None:
         """The ``lifecycle_source`` meta-index, or ``None`` when none is configured.
 
         ``None`` keeps the vault-only reading of ``memory_context`` strict and
@@ -1022,7 +1287,8 @@ class Runtime:
         missing or unreadable one is ``unreadable``, which fails closed).
         """
 
-        source = self.recall_wiring(repository).lifecycle_source
+        wiring = wiring if wiring is not None else self.recall_wiring(repository)
+        source = wiring.lifecycle_source
         if source is None:
             return None
         from memfw.projection import load_lifecycle
@@ -1030,7 +1296,9 @@ class Runtime:
         root = repository.root if repository is not None else self.root
         return load_lifecycle(root, source)
 
-    def _notes_schemes(self, repository: Repository) -> dict[str, Resolver] | None:
+    def _notes_schemes(
+        self, repository: Repository, wiring: RecallWiring | None = None,
+    ) -> dict[str, Resolver] | None:
         """``{"kh": NotesSegmentResolver}`` when ``runtime.recall.notes`` is set, else ``None``.
 
         The resolver's clearance is this Runtime's (``MEMFW_MCP_CLEARANCE``),
@@ -1038,7 +1306,8 @@ class Runtime:
         are never resolved.
         """
 
-        notes = self.recall_wiring(repository).notes
+        wiring = wiring if wiring is not None else self.recall_wiring(repository)
+        notes = wiring.notes
         if notes is None:
             return None
         from memfw.ports.privacy import REMOTE_CLEARANCE
@@ -1055,8 +1324,10 @@ class Runtime:
             )
         }
 
-    def _access_keep(self, change_event_mode: str) -> Callable[[MemoryDocument], bool] | None:
-        base = None if self.clearance is None else self.privacy_admits
+    def _access_keep(
+        self, change_event_mode: str, vault_yaml: VaultYamlSnapshot,
+    ) -> Callable[[MemoryDocument], bool] | None:
+        base = self._question_keep(vault_yaml)
         if change_event_mode == "include":
             return base
         want_event = change_event_mode == "only"
@@ -1080,6 +1351,10 @@ class Runtime:
         as_of: datetime | None,
         scope: str,
         change_event_mode: str = "exclude",
+        cjk_short_admission: CjkShortAdmission | None = None,
+        vault_yaml: VaultYamlSnapshot | None = None,
+        shadow_keep: Callable[[MemoryDocument], bool] | None = None,
+        shadow_log_runner: Any | None = None,
     ) -> RecallOutcome:
         """Run the ``two_stage`` providers through the coordinator.
 
@@ -1143,7 +1418,14 @@ class Runtime:
 
         from .search import _supports_kwarg
 
-        resolved_term_fallback = self.fts_term_fallback(repository)
+        vault_yaml = self.vault_yaml_snapshot(root) if vault_yaml is None else vault_yaml
+        if vault_yaml.error_code:
+            raise RecallConfigError("bad_config", diagnostic=vault_yaml.error_code)
+        provider_timeout, total_timeout, source_timeouts, inflight_cap, fanout_limit, wiring = (
+            self._resolved_recall_limits(repository, vault_yaml=vault_yaml)
+        )
+        resolved_term_fallback = self.fts_term_fallback(repository, wiring=wiring)
+        started = time.monotonic()
         provider_kwargs: dict[str, Any] = {}
         if _supports_kwarg(self._two_stage_providers, "change_event_mode"):
             provider_kwargs["change_event_mode"] = change_event_mode
@@ -1151,30 +1433,49 @@ class Runtime:
             provider_kwargs["change_event_mode"] = change_event_mode
         if _supports_kwarg(self._two_stage_providers, "term_fallback"):
             provider_kwargs["term_fallback"] = resolved_term_fallback
+        if cjk_short_admission is not None:
+            provider_kwargs["cjk_short_admission"] = cjk_short_admission
+        if _supports_kwarg(self._two_stage_providers, "vault_yaml"):
+            provider_kwargs["vault_yaml"] = vault_yaml
         providers, configs = self._two_stage_providers(
             root,
             source=source,
             include_history=include_history,
             scope=scope,
             observe=observe,
+            provider_timeout=provider_timeout,
+            source_timeouts=source_timeouts,
+            max_inflight=inflight_cap,
             **provider_kwargs,
         )
-        adapters = self.recall_adapters(
-            repository, taken=[str(getattr(p, "name", "")) for p in providers]
-        )
-        if adapters:
-            from memfw.ports import RecallBudget
-            from memfw.recall import ProviderConfig
-
-            for adapter in adapters:
-                name = adapter.provider.name
-                if name in configs or any(getattr(p, "name", None) == name for p in providers):
-                    raise RecallAdapterError("duplicate_name")
-                providers.append(adapter.provider)
-                timeout = adapter.timeout_seconds or self.provider_timeout
-                configs[name] = ProviderConfig(
-                    weight=adapter.weight, budget=RecallBudget(timeout_seconds=timeout)
+        taken = tuple(str(provider.name) for provider in providers)
+        candidate_admit = None
+        candidate_admit_providers: frozenset[str] | None = None
+        candidate_admit_optional: frozenset[str] = frozenset()
+        if wiring.adapters_in_primary:
+            active_adapters, adapter_configs = self._adapter_providers(
+                repository, taken, provider_timeout, source_timeouts, inflight_cap,
+                vault_yaml=vault_yaml,
+            )
+            candidate_admit_providers = frozenset(
+                name for name, config in adapter_configs.items() if config.weight > 0.0
+            )
+            if candidate_admit_providers:
+                # Status, since, and lifecycle run before fusion, including builtin
+                # FTS, so the later page cut cannot drop the only eligible hit.
+                # Builtin names stay optional: a failed check degrades adapters
+                # only, and the lexical hit remains.
+                candidate_admit_providers = _with_builtin_fts(
+                    providers, candidate_admit_providers,
                 )
+                candidate_admit_optional = (
+                    _builtin_lexical_names(providers) & candidate_admit_providers
+                )
+                candidate_admit = _adapter_id_admission(cjk_short_admission)
+                if candidate_admit is not None and has_cjk(query):
+                    self._recheck_builtin_fts_candidates(providers)
+            providers.extend(active_adapters)
+            configs.update(adapter_configs)
         filter_policy = self._filter_policy(
             policy_name,
             source=source,
@@ -1182,114 +1483,560 @@ class Runtime:
             as_of=as_of,
             change_event_mode=change_event_mode,
         )
-        if change_event_mode == "only" and configs:
-            from dataclasses import replace
-
-            event_overfetch = max(1, (50 + limit - 1) // max(1, limit))
-            configs = {
-                name: replace(cfg, overfetch=max(cfg.overfetch, event_overfetch))
-                for name, cfg in configs.items()
-            }
-        wiring = self.recall_wiring(repository)
         # One meta-index snapshot judges the whole call (resolve and labels).
-        lifecycle = self.configured_lifecycle(repository)
+        lifecycle_config = (
+            {"wiring": wiring} if _supports_kwarg(self.configured_lifecycle, "wiring") else {}
+        )
+        lifecycle = self.configured_lifecycle(repository, **lifecycle_config)
         import os
 
         catalog_enabled = os.environ.get("MEMFW_CATALOG_ADMIT_RECALL") == "1"
         catalog_database = os.environ.get("MEMFW_CATALOG_DB") if catalog_enabled else None
-        catalog_tombstones = _CatalogTombstones(catalog_database) if catalog_database else None
-        catalog_admission: Callable[[Any, Any, datetime], Any] | None = None
-        if catalog_enabled:
+        def catalog_admission_for(
+            tombstones: _CatalogTombstones | None,
+        ) -> Callable[[Any, Any, datetime], Any] | None:
+            if not catalog_enabled:
+                return None
+
             from memfw.recall.policy import Verdict, catalog_evaluate
 
             def admit_with_tombstone(meta: Any, policy: Any, now: datetime) -> Any:
                 tombstone = None
-                if meta is not None and catalog_tombstones is not None:
+                if meta is not None and tombstones is not None:
                     try:
-                        tombstone = catalog_tombstones.get(meta.memory_id)
+                        tombstone = tombstones.get(meta.memory_id)
                     except ValueError:
                         return Verdict("missing_meta")
                 return catalog_evaluate(meta, policy, now=now, tombstone=tombstone)
 
-            # Without a configured database the coordinator keeps its previous
-            # flag-on path; with one, catalog admission also guards the first pass.
-            catalog_admission = admit_with_tombstone
-        coordinator = Coordinator(
-            providers,
-            # ``lifecycle_source`` unset: the vault's default meta-index, as
-            # before; ``notes`` unset: no ``kh:`` resolver, as before.
-            resolvers=default_resolvers(
-                root,
-                lifecycle_source=wiring.lifecycle_source,
-                schemes=self._notes_schemes(repository),
-                lifecycle=lifecycle,
-            ),
-            configs=configs,
-            inflight=self.recall_inflight,
-            total_timeout=self.total_timeout,
-            fusion=wiring.fusion,
-            # One instant for the whole call: the coordinator's filter and the
-            # open-question labels judge validity at the same ``now``.
-            clock=lambda: moment,
-            admission=catalog_admission if catalog_database else None,
-        )
-        try:
-            result = coordinator.search(query, limit=limit, policy=filter_policy)
-            if catalog_enabled:
-                # Recheck the vault document with the same active tombstone view.
-                from dataclasses import replace
+            return admit_with_tombstone
 
-                from memfw.recall.builtin import document_meta
+        def make_coordinator(
+            selected: list[Any], configured: dict[str, Any], inflight: InflightRegistry,
+            timeout: float, admission: Callable[[Any, Any, datetime], Any] | None,
+        ) -> Coordinator:
+            if change_event_mode == "only":
+                event_overfetch = max(1, (50 + limit - 1) // max(1, limit))
+                configured = {
+                    name: replace(cfg, overfetch=max(cfg.overfetch, event_overfetch))
+                    for name, cfg in configured.items()
+                }
+            return Coordinator(
+                selected,
+                resolvers=default_resolvers(
+                    root,
+                    lifecycle_source=wiring.lifecycle_source,
+                    schemes=self._notes_schemes(repository, wiring),
+                    lifecycle=lifecycle,
+                ),
+                configs=configured,
+                inflight=inflight,
+                total_timeout=timeout,
+                fanout_limit=fanout_limit,
+                fusion=wiring.fusion,
+                # The filter and open-question labels use the same instant.
+                clock=lambda: moment,
+                admission=admission if catalog_database else None,
+                candidate_admit=candidate_admit,
+                candidate_admit_providers=candidate_admit_providers,
+                candidate_admit_optional=candidate_admit_optional,
+            )
 
-                assert catalog_admission is not None
-                kept_hits = []
-                dropped = dict(result.metrics.dropped)
-                recheck_dropped = False
-                for hit in result.hits:
-                    try:
-                        document = repository.get(hit.memory_id)
-                        meta = document_meta(document, lifecycle)
-                    except (MemfwError, OSError, ValueError):
-                        dropped["missing_meta"] = dropped.get("missing_meta", 0) + 1
-                        recheck_dropped = True
-                        continue
+        def recheck_catalog(
+            result: RecallResult, catalog_admission: Callable[[Any, Any, datetime], Any] | None,
+        ) -> RecallResult:
+            if catalog_admission is None:
+                return result
+            # Recheck the vault document with the same active tombstone view.
+            from memfw.recall.builtin import document_meta
+
+            kept_hits = []
+            dropped = dict(result.metrics.dropped)
+            for hit in result.hits:
+                try:
+                    document = repository.get(hit.memory_id)
+                    meta = document_meta(document, lifecycle)
+                except (MemfwError, OSError, ValueError):
+                    reason = "missing_meta"
+                else:
                     verdict = catalog_admission(meta, filter_policy, moment)
                     if verdict.kept:
                         kept_hits.append(hit)
                         continue
                     reason = verdict.reason or "missing_meta"
-                    dropped[reason] = dropped.get(reason, 0) + 1
-                    recheck_dropped = True
-                if recheck_dropped:
-                    result = replace(
-                        result,
-                        hits=tuple(kept_hits),
-                        metrics=replace(
-                            result.metrics,
-                            returned=len(kept_hits),
-                            dropped=dropped,
-                        ),
-                    )
-        finally:
-            if catalog_tombstones is not None:
-                catalog_tombstones.close()
+                dropped[reason] = dropped.get(reason, 0) + 1
+            if len(kept_hits) == len(result.hits):
+                return result
+            return replace(
+                result,
+                hits=tuple(kept_hits),
+                metrics=replace(result.metrics, returned=len(kept_hits), dropped=dropped),
+            )
+
+        def search_providers(
+            selected: list[Any], configured: dict[str, Any], inflight: InflightRegistry,
+            timeout: float, result_limit: int,
+        ) -> RecallResult:
+            tombstones = _CatalogTombstones(catalog_database) if catalog_database else None
+            admission = catalog_admission_for(tombstones)
+            try:
+                coordinator = make_coordinator(selected, configured, inflight, timeout, admission)
+                return recheck_catalog(
+                    coordinator.search(query, limit=result_limit, policy=filter_policy), admission,
+                )
+            finally:
+                if tombstones is not None:
+                    tombstones.close()
+
+        result = search_providers(providers, configs, self.recall_inflight, total_timeout, limit)
         result = _with_open_question_labels(
             repository,
             result,
             filter_policy,
             now=moment,
-            keep=self._question_keep(),
+            keep=self._question_keep(vault_yaml),
             lifecycle=lifecycle,
         )
         errors: tuple[str, ...] = ()
-        if self.record_access():
-            # The rows are cleared later (``_cleared_rows``); a hit the
-            # clearance withholds must not feed access or tier signals either.
-            keep = self._access_keep(change_event_mode)
+        if self.record_access(vault_yaml=vault_yaml):
+            keep = self._access_keep(change_event_mode, vault_yaml)
             errors = _touch_returned(repository, [hit.memory_id for hit in result.hits], keep)
+
+        def evaluate_shadow(deadline: float) -> tuple[list[str], dict[str, str]]:
+            selected, configured = self._adapter_providers(
+                repository, taken, provider_timeout, source_timeouts, inflight_cap,
+                vault_yaml=vault_yaml,
+            )
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return [], {"shadow": "timeout"}
+            if not selected:
+                return [], {}
+            shadow = search_providers(
+                selected, configured, self._shadow_recall_inflight,
+                remaining, min(MAX_LIMIT, max(limit * 3, limit + 16)),
+            )
+            return [hit.memory_id for hit in shadow.hits], dict(shadow.labels.degraded)
+
+        self.record_recall_shadow(
+            wiring, repository, query, source, [hit.memory_id for hit in result.hits],
+            result.labels.degraded, started=started, timeout=total_timeout,
+            evaluate=evaluate_shadow, keep=shadow_keep, vault_yaml=vault_yaml,
+            log_runner=shadow_log_runner,
+        )
         answered = set(result.labels.providers)
         seen = {name: captured[name] for name in list(captured) if name in answered}
         return RecallOutcome(result=result, observed=seen, errors=errors)
+
+    def finish_recall_shadow(
+        self, flush_response: Callable[[], None], *, warn: Callable[[str], object] | None = None,
+    ) -> bool:
+        """Flush a one-shot CLI response before running its pending shadow job."""
+        publish = self._deferred_recall_shadow
+        self._deferred_recall_shadow = None
+        if publish is None:
+            return True
+        flush_response()
+        reason = publish()
+        logs_ok = self._drain_on_mode_logs(warn)
+        if reason is None and logs_ok:
+            return True
+        if reason is not None:
+            from .recall_shadow import warn_recall_shadow_failure
+
+            warn_recall_shadow_failure(reason, emit=warn)
+        return False
+
+    def drain_recall_shadow(self, *, warn: Callable[[str], object] | None = None) -> bool:
+        """Finish an active stdio shadow job at normal EOF after the responses."""
+        drain = self._drain_recall_shadow
+        reason = drain() if drain is not None else None
+        logs_ok = self._drain_on_mode_logs(warn)
+        if reason is None and logs_ok:
+            return True
+        if reason is not None:
+            from .recall_shadow import warn_recall_shadow_failure
+
+            warn_recall_shadow_failure(reason, emit=warn)
+        return False
+
+    def _track_on_mode_log(self, pending: Any, deadline: float) -> None:
+        """Keep one in-flight on-mode log until that call finishes.
+
+        Exit still drains whatever is left, inside the deadline already stored
+        on the handle. A completed call is not retained until EOF. The done
+        callback runs before ``_done`` is set, so it must not ``wait``. A
+        finished error is recorded for the EOF warning after the handle drops.
+        """
+
+        def release() -> None:
+            # ``_finish_error`` has already stored these. ``wait`` would deadlock:
+            # ``_done`` is set only after this callback returns.
+            failed = (
+                getattr(pending, "_finished_monotonic", 0) > 0
+                and getattr(pending, "_ok", True) is False
+                and not getattr(pending, "_busy", False)
+            )
+            with self._on_mode_logs_lock:
+                kept = [item for item in self._on_mode_logs if item[0] is not pending]
+                removed = len(kept) != len(self._on_mode_logs)
+                self._on_mode_logs = kept
+                if not failed or not removed:
+                    return
+                failures = getattr(self, "_on_mode_log_failures", None)
+                if not isinstance(failures, list):
+                    failures = []
+                    self._on_mode_log_failures = failures
+                failures.append("error")
+
+        with self._on_mode_logs_lock:
+            self._on_mode_logs.append((pending, deadline))
+        add_done = getattr(pending, "add_done_callback", None)
+        if callable(add_done):
+            add_done(release)
+
+    def _drain_on_mode_logs(self, warn: Callable[[str], object] | None) -> bool:
+        """At normal exit, finish on-mode lines that are still inside their budget."""
+
+        from .recall_shadow import warn_recall_shadow_failure
+
+        with self._on_mode_logs_lock:
+            pending_logs = self._on_mode_logs
+            self._on_mode_logs = []
+            failures = list(getattr(self, "_on_mode_log_failures", ()))
+            recorded = getattr(self, "_on_mode_log_failures", None)
+            if isinstance(recorded, list):
+                recorded.clear()
+        ok = True
+        for pending, deadline in pending_logs:
+            status, written = pending.wait(deadline)
+            if status == "ok" and written:
+                continue
+            ok = False
+            if status != "ok":
+                # The worker warns too once it leaves the append. One reason, once.
+                warn_recall_shadow_failure(status, emit=warn)
+        for status in failures:
+            ok = False
+            warn_recall_shadow_failure(status, emit=warn)
+        return ok
+
+    def record_recall_shadow(
+        self,
+        wiring: RecallWiring,
+        repository: Repository,
+        query: str,
+        source: str,
+        ids: Sequence[str],
+        degraded: Mapping[str, str],
+        *,
+        started: float,
+        timeout: float,
+        evaluate: Callable[[float], tuple[list[str], dict[str, str]]],
+        keep: Callable[[MemoryDocument], bool] | None = None,
+        vault_yaml: VaultYamlSnapshot | None = None,
+        may_append: Callable[[], bool] | None = None,
+        log_runner: Any | None = None,
+        log_key: str = "search:shadow_log",
+    ) -> bool | None:
+        """Report whether the on-mode trace was written, or schedule a shadow job."""
+        if wiring.shadow_log is None or wiring.adapter_mode == "off":
+            return None
+        from .recall_shadow import warn_recall_shadow_failure
+
+        if wiring.adapter_mode == "on":
+            if log_runner is not None:
+                return self._write_on_mode_log_bounded(
+                    wiring, repository, query, source, ids, degraded, started, timeout, keep,
+                    vault_yaml=vault_yaml, log_runner=log_runner, log_key=log_key,
+                )
+            return self._write_recall_shadow(
+                wiring, repository, query, source, ids, degraded, started, keep,
+                may_append=may_append, vault_yaml=vault_yaml,
+            )
+        if not self._shadow_recall_job.acquire(blocking=False):
+            warn_recall_shadow_failure("busy")
+            return None
+        deferred = self.defer_recall_shadow
+        deadline = time.monotonic() + timeout
+
+        evaluation_done = threading.Event()
+        logging_done = threading.Event()
+        completed: tuple[float, list[str], dict[str, str]] | None = None
+        write_deadline: float | None = None
+        finish_lock = threading.Lock()
+        discarded_reason: str | None = None
+
+        def may_append_shadow() -> bool:
+            expires = write_deadline
+            # An unset budget is not permission to write. Long-running shadow
+            # used to leave this unset until process exit and then append late.
+            return expires is not None and time.monotonic() < expires
+
+        def report_failure(reason: str) -> None:
+            nonlocal discarded_reason
+            with finish_lock:
+                tracked = write_deadline is not None
+                if tracked:
+                    discarded_reason = reason
+                # One-shot CLI reports the reason after the response is flushed.
+                if deferred and tracked:
+                    return
+            warn_recall_shadow_failure(reason)
+
+        def run_evaluation() -> None:
+            nonlocal completed
+            try:
+                try:
+                    shadow_ids, failures = evaluate(deadline)
+                except Exception:  # noqa: BLE001 - adapter setup is optional
+                    shadow_ids, failures = [], {"shadow": "shadow_adapter_error"}
+                completed = (time.monotonic(), shadow_ids, failures)
+            finally:
+                evaluation_done.set()
+                # A timed-out factory keeps its slot until it really exits.
+                logging_done.wait()
+                self._shadow_recall_job.release()
+
+        def publish() -> None:
+            nonlocal write_deadline
+            worker_started = False
+            try:
+                try:
+                    worker = threading.Thread(
+                        target=run_evaluation, name="memfw-recall-shadow-evaluate", daemon=True,
+                    )
+                    worker.start()
+                    worker_started = True
+                except RuntimeError:
+                    report_failure("worker_unavailable")
+                    return
+                evaluation_done.wait(max(0.0, deadline - time.monotonic()))
+                result = completed
+                # The log budget is not extended for a stop line. A hung
+                # factory and a late result are both expired writes: discard
+                # and warn, and do not append primary ids afterwards.
+                if result is None or result[0] > deadline or not may_append_shadow():
+                    report_failure("timeout")
+                    return
+                _, shadow_ids, shadow_degraded = result
+                written = self._write_recall_shadow(
+                    wiring, repository, query, source, (*ids, *shadow_ids),
+                    {**degraded, **shadow_degraded}, started, keep,
+                    may_append=may_append_shadow, vault_yaml=vault_yaml,
+                )
+                if not written:
+                    report_failure("timeout" if not may_append_shadow() else "error")
+            finally:
+                if not deferred:
+                    self._drain_recall_shadow = None
+                logging_done.set()
+                if not worker_started:
+                    self._shadow_recall_job.release()
+
+        def drain() -> str | None:
+            nonlocal write_deadline
+            with finish_lock:
+                # Normal exit does not extend the budget, and still stops within
+                # two seconds. A long-running session keeps the original budget
+                # until this drain runs.
+                exit_cap = time.monotonic() + min(timeout, 2.0)
+                if write_deadline is None:
+                    write_deadline = min(deadline, exit_cap)
+                else:
+                    write_deadline = min(write_deadline, deadline, exit_cap)
+                remaining = max(0.0, write_deadline - time.monotonic())
+            if not logging_done.wait(remaining):
+                return "timeout"
+            return discarded_reason
+
+        def start() -> bool:
+            try:
+                threading.Thread(target=publish, name="memfw-recall-shadow", daemon=True).start()
+            except RuntimeError:
+                if not deferred:
+                    self._drain_recall_shadow = None
+                report_failure("worker_unavailable")
+                self._shadow_recall_job.release()
+                return False
+            return True
+
+        def start_and_drain() -> str | None:
+            nonlocal write_deadline
+            # Keep the configured shadow budget for the evaluation. drain()
+            # waits at most min(budget, 2s); a job still running then is
+            # discarded. Shrinking the evaluation deadline here used to make
+            # a hung adapter return a synthetic timeout and append that line.
+            write_deadline = time.monotonic() + min(timeout, 2.0)
+            return drain() if start() else "worker_unavailable"
+
+        if deferred:
+            self._deferred_recall_shadow = start_and_drain
+        else:
+            log_budget = min(float(timeout), float(wiring.timeout_for("shadow", timeout)))
+            write_deadline = time.monotonic() + log_budget
+            self._drain_recall_shadow = drain
+            start()
+        return None
+
+    def _write_on_mode_log_bounded(
+        self,
+        wiring: RecallWiring,
+        repository: Repository,
+        query: str,
+        source: str,
+        ids: Sequence[str],
+        failures: Mapping[str, str],
+        started: float,
+        timeout: float,
+        keep: Callable[[MemoryDocument], bool] | None,
+        *,
+        vault_yaml: VaultYamlSnapshot | None,
+        log_runner: Any,
+        log_key: str,
+    ) -> bool:
+        """Submit an on-mode trace and return. The response does not wait for it."""
+
+        from .recall_shadow import warn_recall_shadow_failure
+
+        deadline = started + min(timeout, wiring.timeout_for("shadow", timeout))
+        if time.monotonic() >= deadline:
+            warn_recall_shadow_failure("timeout")
+            return False
+
+        def may_append() -> bool:
+            return time.monotonic() < deadline
+
+        def job() -> bool:
+            if not may_append():
+                warn_recall_shadow_failure("timeout")
+                return False
+            written = self._write_recall_shadow(
+                wiring, repository, query, source, ids, failures, started, keep,
+                may_append=may_append, vault_yaml=vault_yaml,
+            )
+            if not written or not may_append():
+                warn_recall_shadow_failure("timeout" if not may_append() else "error")
+                return False
+            return True
+
+        total_limit = wiring.max_inflight if wiring.max_inflight_set else None
+        pending = log_runner.submit(job, key=log_key, total_limit=total_limit)
+        if getattr(pending, "busy", False):
+            warn_recall_shadow_failure("busy")
+            return False
+        self._track_on_mode_log(pending, deadline)
+        return True
+
+    def _write_recall_shadow(
+        self,
+        wiring: RecallWiring,
+        repository: Repository,
+        query: str,
+        source: str,
+        ids: Sequence[str],
+        failures: Mapping[str, str],
+        started: float,
+        keep: Callable[[MemoryDocument], bool] | None,
+        *,
+        vault_yaml: VaultYamlSnapshot | None = None,
+        may_append: Callable[[], bool] | None = None,
+    ) -> bool:
+        """Best-effort zero-body line with only clearance-admitted ids."""
+
+        from .recall_shadow import append_recall_shadow, warn_recall_shadow_failure
+
+        if source == "" or (
+            source.isascii()
+            and len(source) <= 64
+            and all(ch.isalnum() or ch in "_-" for ch in source)
+        ):
+            safe_source = source
+        else:
+            safe_source = ""
+        reason = ""
+        degraded = bool(failures)
+        if degraded:
+            raw_reason = next(iter(failures.values()), "")
+            if isinstance(raw_reason, str) and raw_reason.isascii() and all(
+                ch.isalnum() or ch in "_-:." for ch in raw_reason
+            ):
+                reason = raw_reason[:64]
+        clean_ids: list[str] = []
+        for memory_id in ids:
+            if not isinstance(memory_id, str) or not memory_id.isascii():
+                continue
+            if not 1 <= len(memory_id) <= 128:
+                continue
+            if not all(ch.isalnum() or ch in "_.:-" for ch in memory_id):
+                continue
+            try:
+                document = repository.get(memory_id)
+            except (MemfwError, OSError, ValueError):
+                continue
+            try:
+                if not self.privacy_admits(document, vault_yaml=vault_yaml):
+                    continue
+                if keep is not None and not keep(document):
+                    continue
+            except (MemfwError, OSError, ValueError):
+                continue
+            clean_ids.append(memory_id)
+        ids = tuple(dict.fromkeys(clean_ids))
+        try:
+            append_recall_shadow(
+                wiring.shadow_log,  # type: ignore[arg-type]
+                vault=repository.root,
+                query_sha256=hashlib.sha256(query.encode("utf-8")).hexdigest(),
+                mode=wiring.adapter_mode,
+                adapter="",
+                source=safe_source,
+                ids=ids,
+                elapsed_ms=(time.monotonic() - started) * 1000.0,
+                degraded=degraded,
+                reason=reason,
+                may_append=may_append,
+            )
+        except (OSError, RecallAdapterError, ValueError):
+            if may_append is None:
+                warn_recall_shadow_failure("error")
+            return False
+        return True
+
+    def _adapter_providers(
+        self,
+        repository: Repository,
+        taken: Sequence[str],
+        provider_timeout: float,
+        source_timeouts: Mapping[str, float],
+        inflight_cap: int,
+        *,
+        vault_yaml: VaultYamlSnapshot | None = None,
+    ) -> tuple[list[Any], dict[str, Any]]:
+        from memfw.ports import RecallBudget
+        from memfw.recall import ProviderConfig
+
+        providers: list[Any] = []
+        configs: dict[str, Any] = {}
+        from .search import _supports_kwarg
+
+        extras: dict[str, Any] = (
+            {"vault_yaml": vault_yaml}
+            if vault_yaml is not None and _supports_kwarg(self.recall_adapters, "vault_yaml")
+            else {}
+        )
+        for adapter in self.recall_adapters(repository, taken=taken, **extras):
+            name = adapter.provider.name
+            if name in taken or name in configs:
+                raise RecallAdapterError("duplicate_name")
+            providers.append(adapter.provider)
+            timeout = source_timeouts.get(name, adapter.timeout_seconds or provider_timeout)
+            configs[name] = ProviderConfig(
+                weight=adapter.weight,
+                budget=RecallBudget(timeout_seconds=timeout),
+                max_inflight=inflight_cap,
+            )
+        return providers, configs
 
     def build_recall_kernel(
         self,
@@ -1299,58 +2046,92 @@ class Runtime:
         include_history: bool = False,
         scope: str = "",
         include_builtin: bool = True,
+        shadow: bool = False,
         timer: Callable[[], float] | None = None,
+        cjk_short_admission: CjkShortAdmission | None = None,
+        adapter_candidate_admit: CandidateAdmission | None = None,
+        wiring: RecallWiring | None = None,
+        vault_yaml: VaultYamlSnapshot | None = None,
     ) -> RecallKernel:
         """Assemble an opt-in ``RecallKernel`` with built-in and configured adapters."""
 
         if repository is None:
-            repository = self.open_repository()
+            repository = self.open_repository(vault_yaml=vault_yaml)
         root = repository.root
 
-        from memfw.ports import RecallBudget
-        from memfw.recall import ProviderConfig
         from memfw.recall.builtin import default_resolvers
         from memfw.recall.kernel import RecallKernel
 
         from .search import _supports_kwarg
 
-        resolved_term_fallback = self.fts_term_fallback(repository)
+        vault_yaml = self.vault_yaml_snapshot(root) if vault_yaml is None else vault_yaml
+        provider_timeout, total, source_timeouts, inflight_cap, fanout, wiring = (
+            self._resolved_recall_limits(repository, wiring, vault_yaml=vault_yaml)
+        )
+        resolved_term_fallback = self.fts_term_fallback(repository, wiring=wiring)
         providers: list[Any]
         configs: dict[str, Any]
         if include_builtin:
             provider_kwargs: dict[str, Any] = {}
             if _supports_kwarg(self._two_stage_providers, "term_fallback"):
                 provider_kwargs["term_fallback"] = resolved_term_fallback
+            if cjk_short_admission is not None:
+                provider_kwargs["cjk_short_admission"] = cjk_short_admission
+            if _supports_kwarg(self._two_stage_providers, "vault_yaml"):
+                provider_kwargs["vault_yaml"] = vault_yaml
             providers, configs = self._two_stage_providers(
                 root,
                 source=source,
                 include_history=include_history,
                 scope=scope,
                 observe=lambda _name: None,
+                provider_timeout=provider_timeout,
+                source_timeouts=source_timeouts,
+                max_inflight=inflight_cap,
                 **provider_kwargs,
             )
         else:
             providers, configs = [], {}
 
-        adapters = self.recall_adapters(
-            repository, taken=[str(getattr(p, "name", "")) for p in providers]
-        )
-        for adapter in adapters:
-            name = adapter.provider.name
-            if name in configs or any(getattr(p, "name", None) == name for p in providers):
-                raise RecallAdapterError("duplicate_name")
-            providers.append(adapter.provider)
-            timeout = adapter.timeout_seconds or self.provider_timeout
-            configs[name] = ProviderConfig(
-                weight=adapter.weight, budget=RecallBudget(timeout_seconds=timeout)
+        candidate_admit_for_query = None
+        candidate_admit_providers: frozenset[str] | None = None
+        candidate_admit_optional: frozenset[str] = frozenset()
+        if wiring.adapters_in_primary or shadow:
+            taken = tuple(str(provider.name) for provider in providers)
+            if shadow:
+                taken = (*taken, "fts", "hybrid")
+            active_adapters, adapter_configs = self._adapter_providers(
+                repository, taken, provider_timeout, source_timeouts, inflight_cap,
+                vault_yaml=vault_yaml,
             )
+            if adapter_candidate_admit is not None or (
+                not shadow and cjk_short_admission is not None
+            ):
+                candidate_admit_providers = frozenset(
+                    name for name, config in adapter_configs.items() if config.weight > 0.0
+                )
+            if candidate_admit_providers:
+                candidate_admit_providers = _with_builtin_fts(
+                    providers, candidate_admit_providers,
+                )
+                candidate_admit_optional = (
+                    _builtin_lexical_names(providers) & candidate_admit_providers
+                )
+                admit = adapter_candidate_admit or _adapter_id_admission(cjk_short_admission)
 
-        wiring = self.recall_wiring(repository)
-        lifecycle = self.configured_lifecycle(repository)
+                def admit_adapters(_query: str) -> CandidateAdmission | None:
+                    return admit
+
+                candidate_admit_for_query = admit_adapters
+                if cjk_short_admission is not None:
+                    self._recheck_builtin_fts_candidates(providers)
+            providers.extend(active_adapters)
+            configs.update(adapter_configs)
+        lifecycle = self.configured_lifecycle(repository, wiring=wiring)
         resolvers = default_resolvers(
             root,
             lifecycle_source=wiring.lifecycle_source,
-            schemes=self._notes_schemes(repository),
+            schemes=self._notes_schemes(repository, wiring),
             lifecycle=lifecycle,
         )
         return RecallKernel(
@@ -1358,9 +2139,14 @@ class Runtime:
             resolvers=resolvers,
             timer=timer,
             provider_configs=configs,
-            inflight=self.recall_inflight,
+            inflight=self._shadow_recall_inflight if shadow else self.recall_inflight,
+            total_timeout=total if wiring.total_timeout_set else None,
+            fanout_limit=fanout,
             fusion=wiring.fusion,
             fts_term_fallback=resolved_term_fallback,
+            candidate_admit_for_query=candidate_admit_for_query,
+            candidate_admit_providers=candidate_admit_providers,
+            candidate_admit_optional=candidate_admit_optional,
         )
 
     def _filter_policy(
@@ -1406,6 +2192,7 @@ class Runtime:
         as_of: datetime | None,
         scope: str = "",
         now: datetime | None = None,
+        vault_yaml: VaultYamlSnapshot | None = None,
     ) -> dict[str, tuple[str, ...]]:
         """U2 labels for hits of the other ``memory_search`` modes (``labels: true``).
 
@@ -1433,6 +2220,8 @@ class Runtime:
         policy = self._filter_policy(
             policy_name, source=source, include_history=include_history, as_of=as_of
         )
+        vault_yaml = self.vault_yaml_snapshot(repository.root) if vault_yaml is None else vault_yaml
+        wiring = self.recall_wiring(repository, vault_yaml=vault_yaml)
         self.ensure_index(repository)
         moment = now if now is not None else datetime.now(UTC)
         return open_question_labels_for(
@@ -1440,8 +2229,8 @@ class Runtime:
             memory_ids,
             policy,
             now=moment,
-            keep=self._question_keep(),
-            lifecycle=self.configured_lifecycle(repository),
+            keep=self._question_keep(vault_yaml),
+            lifecycle=self.configured_lifecycle(repository, wiring=wiring),
         )
 
     def open_question_queue(
@@ -1450,6 +2239,7 @@ class Runtime:
         *,
         app: str | None,
         policy_name: str = "strict",
+        vault_yaml: VaultYamlSnapshot | None = None,
         allow_operator: bool = False,
         now: datetime | None = None,
     ) -> dict[str, Any]:
@@ -1474,14 +2264,16 @@ class Runtime:
         from .corroboration import open_question_queue
 
         policy = self._filter_policy(policy_name, source="", include_history=False, as_of=None)
+        vault_yaml = self.vault_yaml_snapshot(repository.root) if vault_yaml is None else vault_yaml
+        wiring = self.recall_wiring(repository, vault_yaml=vault_yaml)
         self.ensure_index(repository)
         moment = now if now is not None else datetime.now(UTC)
         # ``lifecycle_source`` set: questions and conflicts are judged with the
         # meta-index lifecycle (as ``two_stage``); unset, the vault alone.
-        lifecycle = self.configured_lifecycle(repository)
+        lifecycle = self.configured_lifecycle(repository, wiring=wiring)
 
         def keep(document: MemoryDocument) -> bool:
-            if not self._visible(document):
+            if not self._visible(document, vault_yaml=vault_yaml):
                 return False
             return evaluate(document_meta(document, lifecycle), policy, now=moment).kept
 
@@ -1491,6 +2283,7 @@ class Runtime:
             [item for item in questions if keep(item)],
             app=app,
             visible=keep,
+            vault_yaml=vault_yaml,
             allow_operator=allow_operator,
         )
         if self.clearance is not None:
@@ -1500,16 +2293,18 @@ class Runtime:
                 row["conflicts"] = [
                     memory_id
                     for memory_id in row["conflicts"]
-                    if self._conflict_shown(repository, memory_id)
+                    if self._conflict_shown(repository, memory_id, vault_yaml=vault_yaml)
                 ]
         return queue
 
-    def _conflict_shown(self, repository: Repository, memory_id: str) -> bool:
+    def _conflict_shown(
+        self, repository: Repository, memory_id: str, *, vault_yaml: VaultYamlSnapshot,
+    ) -> bool:
         try:
             document = repository.get(memory_id)
         except (MemfwError, OSError, UnicodeDecodeError, ValueError):
             return False
-        return self.privacy_admits(document)
+        return self.privacy_admits(document, vault_yaml=vault_yaml)
 
     # --- memory_context (C1) ---------------------------------------------------
 
@@ -1519,11 +2314,16 @@ class Runtime:
 
         return context_request(v, policy)
 
-    def _visible_vault_documents(self, repository: Repository) -> list[MemoryDocument]:
+    def _visible_vault_documents(
+        self, repository: Repository, *, vault_yaml: VaultYamlSnapshot,
+    ) -> list[MemoryDocument]:
         """Visible vault documents for accounting without triggering ``Path.read_bytes``."""
 
         if type(repository).list is not Repository.list:
-            return [document for document in repository.list() if self._visible(document)]
+            return [
+                document for document in repository.list()
+                if self._visible(document, vault_yaml=vault_yaml)
+            ]
         repository.assert_no_pending()
         memories_dir = repository.memories_dir
         if not memories_dir.exists():
@@ -1536,28 +2336,33 @@ class Runtime:
                 document = repository.parse(raw_text, expected_id=path.stem)
             except (MemfwError, OSError, UnicodeDecodeError):
                 continue
-            if self._visible(document):
+            if self._visible(document, vault_yaml=vault_yaml):
                 documents.append(document)
         return documents
 
-    def _legacy__visible(self, document: MemoryDocument) -> bool:
+    def _legacy__visible(
+        self, document: MemoryDocument, *, vault_yaml: VaultYamlSnapshot | None = None,
+    ) -> bool:
         """v1's rule: the bound tenant and, when set, an allowed source."""
 
         if document.tenant != self.tenant:
             return False
         if self.allowed_sources and document.source not in self.allowed_sources:
             return False
-        return self.privacy_admits(document)
+        return self.privacy_admits(document, vault_yaml=vault_yaml)
 
     _visible = _legacy__visible
 
-    def _context_visible(self, document: MemoryDocument) -> bool:
+    def _context_visible(
+        self, document: MemoryDocument, *, vault_yaml: VaultYamlSnapshot,
+    ) -> bool:
         """Context visibility excludes change events in addition to ``self._visible``."""
 
-        return self._visible(document) and not is_change_event(document)
+        return self._visible(document, vault_yaml=vault_yaml) and not is_change_event(document)
 
     def context_keep(
-        self, policy_name: str, *, now: datetime, repository: Repository | None = None
+        self, policy_name: str, *, now: datetime, repository: Repository | None = None,
+        vault_yaml: VaultYamlSnapshot | None = None,
     ) -> Keep:
         """Who may see a memory in a context pack under ``policy_name``.
 
@@ -1575,26 +2380,36 @@ class Runtime:
 
         if policy_name not in RECALL_POLICIES:
             raise ValueError("unknown policy")
+        if vault_yaml is None:
+            vault_yaml = self.vault_yaml_snapshot(repository.root if repository else self.root)
         if policy_name == "compat_fts":
-            return self._context_visible
+            vault_yaml.checked_config()
+            return partial(self._context_visible, vault_yaml=vault_yaml)
         # Imported here so callers that never use strict never load them.
         from memfw.recall import FilterPolicy, evaluate
         from memfw.recall.builtin import document_meta
 
         rules = FilterPolicy(tenant=self.tenant, allowed_sources=tuple(self.allowed_sources))
-        lifecycle = self.configured_lifecycle(repository)
+        wiring = self.recall_wiring(repository, vault_yaml=vault_yaml)
+        lifecycle = self.configured_lifecycle(repository, wiring=wiring)
 
         def keep(document: MemoryDocument) -> bool:
-            if not self.privacy_admits(document):
+            if not self.privacy_admits(document, vault_yaml=vault_yaml):
                 return False
             return evaluate(document_meta(document, lifecycle), rules, now=now).kept
 
         return keep
 
-    def context_v1(self, repository: Repository, *, limit_tokens: Any) -> dict[str, Any]:
+    def context_v1(
+        self, repository: Repository, *, limit_tokens: Any,
+        vault_yaml: VaultYamlSnapshot | None = None,
+    ) -> dict[str, Any]:
         """The original ``memory_context`` payload for the caller's open vault."""
 
-        return core_context_v1(repository, keep=self._context_visible, limit_tokens=limit_tokens)
+        vault_yaml = self.vault_yaml_snapshot(repository.root) if vault_yaml is None else vault_yaml
+        vault_yaml.checked_config()
+        keep = partial(self._context_visible, vault_yaml=vault_yaml)
+        return core_context_v1(repository, keep=keep, limit_tokens=limit_tokens)
 
     def context_health(self, payload: dict[str, Any]) -> dict[str, Any]:
         """``retrieval_health`` of a ``memory_context`` v=2 payload (its slots' codes).
@@ -1610,14 +2425,17 @@ class Runtime:
 
         return self.options().context_current
 
-    def context_slot_names(self) -> tuple[str, ...]:
+    def context_slot_names(self, *, vault_yaml: VaultYamlSnapshot | None = None) -> tuple[str, ...]:
         """The slots ``memory_context`` knows: ``SLOT_NAMES``, plus ``current`` when enabled."""
 
-        if self.context_current_enabled():
+        if self.options(vault_yaml=vault_yaml).context_current:
             return (*SLOT_NAMES, CURRENT_SLOT)
         return SLOT_NAMES
 
-    def context_slots_request(self, v: int, slots: object) -> tuple[str, ...]:
+    def context_slots_request(
+        self, v: int, slots: object, *,
+        read_snapshot: Callable[[], VaultYamlSnapshot] | None = None,
+    ) -> tuple[str, ...]:
         """Validate ``memory_context`` ``slots`` for version ``v`` (see ``memfw.context``).
 
         ``current`` is a known name only while it is enabled; off, it is
@@ -1628,7 +2446,12 @@ class Runtime:
         # ``SLOT_NAMES``: every request valid before U6 takes the same path.
         if not isinstance(slots, list) or all(name in SLOT_NAMES for name in slots):
             return slots_request(v, slots)
-        return slots_request(v, slots, self.context_slot_names())
+        snapshot = read_snapshot() if read_snapshot is not None else self.vault_yaml_snapshot()
+        # Validate request syntax first. The caller reports a rejected snapshot
+        # after validating if_version, even when the request names current.
+        known = ((*SLOT_NAMES, CURRENT_SLOT) if snapshot.error_code
+                 else self.context_slot_names(vault_yaml=snapshot))
+        return slots_request(v, slots, known)
 
     @staticmethod
     def context_if_version_request(v: int, if_version: object) -> str | None:
@@ -1637,7 +2460,8 @@ class Runtime:
         return if_version_request(v, if_version)
 
     def context_slot_provider(
-        self, name: str, repository: Repository, *, keep: Keep, app: str, policy_name: str = ""
+        self, name: str, repository: Repository, *, keep: Keep, app: str, policy_name: str = "",
+        vault_yaml: VaultYamlSnapshot | None = None,
     ) -> ContextSlotProvider:
         """The provider of slot ``name`` for one call (a seam for tests).
 
@@ -1653,6 +2477,8 @@ class Runtime:
         """
 
         root = repository.root
+        vault_yaml = self.vault_yaml_snapshot(root) if vault_yaml is None else vault_yaml
+        vault_yaml.checked_config()
         if name == CORE_SLOT:
             if self.context_cache is None or not policy_name:
                 return CoreSlotProvider(repository, keep)
@@ -1661,17 +2487,19 @@ class Runtime:
                 tenant=self.tenant,
                 policy=policy_name,
                 allowed_sources=tuple(self.allowed_sources),
-                visible=self._context_visible,
+                visible=partial(self._context_visible, vault_yaml=vault_yaml),
+                clearance=self.clearance,
+                vault_yaml=vault_yaml,
             )
             return CoreSlotProvider(repository, keep, candidates=candidates)
         if name == HANDOFF_SLOT:
-            return HandoffSlotProvider(share_feed(root, app))
+            return HandoffSlotProvider(share_feed(root, app, vault_yaml=vault_yaml))
         if name == TOPICS_SLOT:
-            return TopicsSlotProvider(Repository(root), keep, lambda: concept_catalogue(root))
+            catalogue = partial(concept_catalogue, root, vault_yaml=vault_yaml)
+            return TopicsSlotProvider(Repository(root), keep, catalogue)
         if name == CURRENT_SLOT:
-            return CurrentSlotProvider(
-                Repository(root), keep, ttl_days=self.options().current_ttl_days
-            )
+            ttl_days = self.options(vault_yaml=vault_yaml).current_ttl_days
+            return CurrentSlotProvider(Repository(root), keep, ttl_days=ttl_days)
         raise ValueError("unknown slot")
 
     def context_pack(
@@ -1683,6 +2511,7 @@ class Runtime:
         now: datetime | None = None,
         slots: Sequence[str] = DEFAULT_SLOTS,
         app: str = "",
+        vault_yaml: VaultYamlSnapshot | None = None,
     ) -> ContextPack:
         """The ``memory_context`` v2 pack for the caller's open vault.
 
@@ -1698,15 +2527,22 @@ class Runtime:
         ``current`` is known only while ``context_current_enabled()``.
         """
 
-        moment = now if now is not None else datetime.now(UTC)
-        keep = self.context_keep(policy_name, now=moment, repository=repository)
+        if policy_name not in RECALL_POLICIES:
+            raise ValueError("unknown policy")
         names = tuple(slots)
-        known = SLOT_NAMES if set(names) <= set(SLOT_NAMES) else self.context_slot_names()
-        if not names or any(name not in known for name in names):
+        if not names or any(name not in (*SLOT_NAMES, CURRENT_SLOT) for name in names):
+            raise ValueError("unknown slot")
+        vault_yaml = self.vault_yaml_snapshot(repository.root) if vault_yaml is None else vault_yaml
+        moment = now if now is not None else datetime.now(UTC)
+        keep = self.context_keep(
+            policy_name, now=moment, repository=repository, vault_yaml=vault_yaml,
+        )
+        if CURRENT_SLOT in names and not self.options(vault_yaml=vault_yaml).context_current:
             raise ValueError("unknown slot")
         providers = [
             self.context_slot_provider(
-                name, repository, keep=keep, app=app, policy_name=policy_name
+                name, repository, keep=keep, app=app, policy_name=policy_name,
+                vault_yaml=vault_yaml,
             )
             for name in names
         ]

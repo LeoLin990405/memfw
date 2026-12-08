@@ -561,9 +561,18 @@ def test_wheel_search_runs_outside_the_checkout(tmp_path: Path) -> None:
     vault = tmp_path / "vault"
     script = tmp_path / "smoke.py"
     script.write_text(
-        "import json, os\n"
+        "import importlib.abc, json, os, sys\n"
         "from pathlib import Path\n"
+        "class NoExternalCatalog(importlib.abc.MetaPathFinder):\n"
+        "    def find_spec(self, fullname, path=None, target=None):\n"
+        "        if fullname == 'memfw_catalog_contract':\n"
+        "            raise ModuleNotFoundError(fullname, name=fullname)\n"
+        "sys.meta_path.insert(0, NoExternalCatalog())\n"
         "import memfw\n"
+        "from memfw.cli import app\n"
+        "from memfw.mcp.schema import SERVER_INFO as memory_server\n"
+        "from memfw.notes.mcp import SERVER_INFO as notes_server\n"
+        "assert memory_server['version'] == notes_server['version'] == memfw.__version__\n"
         "from memfw.core.repository import Repository\n"
         "from memfw.mcp.server import Gateway\n"
         "root = Path(os.environ['VAULT'])\n"
@@ -572,6 +581,10 @@ def test_wheel_search_runs_outside_the_checkout(tmp_path: Path) -> None:
         "repo.add('Weather bulletin', 'weather forecast report', "
         "memory_id='weather-record', tenant='alpha')\n"
         "gate = Gateway(root, tenant='alpha', entity_enabled=False)\n"
+        "from typer.testing import CliRunner\n"
+        "cli = CliRunner().invoke(app, ['okf', 'export', 'bundle', '--root', str(root)])\n"
+        "assert cli.exit_code == 0, cli.exception\n"
+        "assert json.loads(cli.stdout)['valid']\n"
         "out = {'module': memfw.__file__}\n"
         "for mode in ('fts', 'hybrid', 'multihop'):\n"
         "    found = gate.search('weather forecast', mode=mode)\n"
@@ -587,10 +600,11 @@ def test_wheel_search_runs_outside_the_checkout(tmp_path: Path) -> None:
         [sys.executable, str(script)],
         cwd=tmp_path,
         env=env,
-        check=True,
+        check=False,
         capture_output=True,
         text=True,
     )
+    assert completed.returncode == 0, completed.stderr
     payload = json.loads(completed.stdout)
     assert payload["module"].startswith(str(site))
     for mode in ("fts", "hybrid", "multihop"):

@@ -36,13 +36,14 @@ from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, Final
 
 from memfw.core.errors import IntegrityError, MemfwError, NotFoundError
+from memfw.core.repository import Repository
 from memfw.ports.privacy import admits
 from memfw.ports.proxies import Locator, ProxyFormatError
 
 if TYPE_CHECKING:
     from memfw.attachments.proxies import ProxyRecord
     from memfw.attachments.records import AttachmentRecord
-    from memfw.core.repository import Repository
+    from memfw.core.vault_yaml import VaultYamlSnapshot
 
     from .runtime import Runtime
 
@@ -66,13 +67,18 @@ class ExitOptions:
     local_originals: bool = False
 
 
-def exit_options(repository: Repository | None) -> ExitOptions:
+def exit_options(
+    repository: Repository | None, *, snapshot: VaultYamlSnapshot | None = None,
+) -> ExitOptions:
     """The ``mcp:`` switches; anything missing, unreadable or not ``true`` is off."""
 
     if repository is None:
         return ExitOptions()
     try:
-        config = repository.read_config()
+        config = (
+            repository.read_config() if snapshot is None
+            else Repository._validate_config_mapping(snapshot.checked_config())
+        )
     except (MemfwError, OSError, ValueError):
         return ExitOptions()
     section = config.get(MCP_SECTION)
@@ -84,12 +90,13 @@ def exit_options(repository: Repository | None) -> ExitOptions:
     )
 
 
-def tools_enabled(runtime: Runtime) -> bool:
+def tools_enabled(runtime: Runtime, *, vault_yaml: VaultYamlSnapshot | None = None) -> bool:
+    snapshot = runtime.vault_yaml_snapshot() if vault_yaml is None else vault_yaml
     try:
-        repository: Repository | None = runtime.open_repository()
+        repository = runtime.open_repository(vault_yaml=snapshot)
     except (MemfwError, OSError, ValueError):
-        repository = None
-    return exit_options(repository).attachments
+        return False
+    return exit_options(repository, snapshot=snapshot).attachments
 
 
 def _visible_scope(runtime: Runtime) -> bool:
@@ -132,11 +139,15 @@ def _proxy_meta(record: ProxyRecord, attachment: AttachmentRecord) -> dict[str, 
 
 
 def attachment_search(
-    runtime: Runtime, query: str, *, limit: int = 10, now: datetime | None = None
+    runtime: Runtime, query: str, *, limit: int = 10, now: datetime | None = None,
+    vault_yaml: VaultYamlSnapshot | None = None,
 ) -> dict[str, Any]:
     """Proxy segments matching ``query`` that the caller may see, best first."""
 
+    from memfw.attachments.proxies import proxy_index_file, retry_abandoned_private_indexes
     from memfw.index.proxies import attachment_active, ensure_proxy_index, retention_ended
+
+    retry_abandoned_private_indexes(proxy_index_file(runtime.root))
     from memfw.recall import Coordinator, FilterPolicy
     from memfw.recall.builtin import ProxyProvider, ProxySegmentResolver
     from memfw.recall.policy import GRANTABLE_PRIVACY
@@ -147,80 +158,95 @@ def attachment_search(
         raise ValueError("limit must be a positive integer")
     limit = min(limit, MAX_SEARCH_LIMIT)
     moment = now or datetime.now(UTC)
-    repository = runtime.open_repository()
+    if vault_yaml is None:
+        vault_yaml = runtime.vault_yaml_snapshot()
+    repository = runtime.open_repository(vault_yaml=vault_yaml)
     empty: dict[str, Any] = {"results": [], "recall": {}}
     if not _visible_scope(runtime):
         return empty
-    built = ensure_proxy_index(repository, now=moment)
+    built = ensure_proxy_index(repository, now=moment, vault_yaml=vault_yaml)
     if built is None:
         return empty
-    coordinator = Coordinator(
-        [ProxyProvider(runtime.root, clearance=runtime.clearance, index_path=built.path)],
-        resolvers={"attachment_segment": ProxySegmentResolver(built.path, tenant=runtime.tenant)},
-        inflight=runtime.recall_inflight,
-        total_timeout=runtime.total_timeout,
-        clock=lambda: moment,
-    )
-    # Segments come back in ``result.segments`` (never as memory hits). The
-    # coordinator checks tenant and privacy class; the MM0 clearance is
-    # applied by the index and re-checked below against the files.
-    policy = FilterPolicy(
-        tenant=runtime.tenant,
-        privacy_clearance=GRANTABLE_PRIVACY,
-        check_privacy=False,
-        check_status=False,
-        drop_archived=False,
-        temporal_mode="index",
-    )
-    result = coordinator.search(query, limit=limit, policy=policy)
-    state = repository.proxy_state()
-    proxies: dict[str, ProxyRecord | None] = {}
-    attachments: dict[str, AttachmentRecord | None] = {}
-    rows: list[dict[str, Any]] = []
-    for hit in result.segments:
-        # A segment hit's anchor is its ref, ``<prx-id>:<n>``.
-        proxy_id, _, number = hit.anchor.partition(":")
-        if not state.active(proxy_id):
-            continue
-        if proxy_id not in proxies:
-            try:
-                proxies[proxy_id] = repository.get_proxy(proxy_id)
-            except (IntegrityError, NotFoundError):
-                proxies[proxy_id] = None
-        record = proxies[proxy_id]
-        if record is None:
-            continue
-        owner = record.attachment_id
-        if owner not in attachments:
-            try:
-                attachments[owner] = (
-                    repository.get_attachment(owner)
-                    if attachment_active(repository, owner)
-                    else None
+    try:
+        index_path = built.serving_path()
+        coordinator = Coordinator(
+            [
+                ProxyProvider(
+                    repository.root,
+                    clearance=runtime.clearance,
+                    index_path=index_path,
+                    vault_yaml=vault_yaml,
                 )
-            except (IntegrityError, NotFoundError):
-                attachments[owner] = None
-        attachment = attachments[owner]
-        if (
-            attachment is None
-            or attachment.sha256 != record.source_sha256
-            or retention_ended(attachment, moment.date())
-            or not _admitted(runtime, record, attachment)
-        ):
-            continue
-        index = int(number)
-        if not 1 <= index <= len(record.segments):
-            continue
-        row = {
-            "ref": f"{proxy_id}:{index}",
-            "attachment_id": owner,
-            "media_type": attachment.media_type,
-            **_proxy_meta(record, attachment),
-            "segment": _segment_json(index, record.segments[index - 1]),
-            "score": hit.score,
-        }
-        rows.append(row)
-    return {"results": rows, "recall": result.labels.as_dict()}
+            ],
+            resolvers={
+                "attachment_segment": ProxySegmentResolver(index_path, tenant=runtime.tenant)
+            },
+            inflight=runtime.recall_inflight,
+            total_timeout=runtime.total_timeout,
+            clock=lambda: moment,
+        )
+        # Segments come back in ``result.segments`` (never as memory hits). The
+        # coordinator checks tenant and privacy class; the MM0 clearance is
+        # applied by the index and re-checked below against the files.
+        policy = FilterPolicy(
+            tenant=runtime.tenant,
+            privacy_clearance=GRANTABLE_PRIVACY,
+            check_privacy=False,
+            check_status=False,
+            drop_archived=False,
+            temporal_mode="index",
+        )
+        result = coordinator.search(query, limit=limit, policy=policy)
+        state = repository.proxy_state()
+        proxies: dict[str, ProxyRecord | None] = {}
+        attachments: dict[str, AttachmentRecord | None] = {}
+        rows: list[dict[str, Any]] = []
+        for hit in result.segments:
+            # A segment hit's anchor is its ref, ``<prx-id>:<n>``.
+            proxy_id, _, number = hit.anchor.partition(":")
+            if not state.active(proxy_id):
+                continue
+            if proxy_id not in proxies:
+                try:
+                    proxies[proxy_id] = repository.get_proxy(proxy_id)
+                except (IntegrityError, NotFoundError):
+                    proxies[proxy_id] = None
+            record = proxies[proxy_id]
+            if record is None:
+                continue
+            owner = record.attachment_id
+            if owner not in attachments:
+                try:
+                    attachments[owner] = (
+                        repository.get_attachment(owner)
+                        if attachment_active(repository, owner)
+                        else None
+                    )
+                except (IntegrityError, NotFoundError):
+                    attachments[owner] = None
+            attachment = attachments[owner]
+            if (
+                attachment is None
+                or attachment.sha256 != record.source_sha256
+                or retention_ended(attachment, moment.date())
+                or not _admitted(runtime, record, attachment)
+            ):
+                continue
+            index = int(number)
+            if not 1 <= index <= len(record.segments):
+                continue
+            row = {
+                "ref": f"{proxy_id}:{index}",
+                "attachment_id": owner,
+                "media_type": attachment.media_type,
+                **_proxy_meta(record, attachment),
+                "segment": _segment_json(index, record.segments[index - 1]),
+                "score": hit.score,
+            }
+            rows.append(row)
+        return {"results": rows, "recall": result.labels.as_dict()}
+    finally:
+        built.discard_ephemeral()
 
 
 def _overlaps(wanted: Locator, have: Locator) -> bool:
@@ -257,6 +283,7 @@ def attachment_get(
     offset: int = 0,
     length: int | None = None,
     now: datetime | None = None,
+    vault_yaml: VaultYamlSnapshot | None = None,
 ) -> dict[str, Any]:
     """One attachment's metadata, its active proxies' segments, and the original on request."""
 
@@ -273,7 +300,9 @@ def attachment_get(
             wanted = Locator.parse(locator)
         except ProxyFormatError as exc:
             raise ValueError(str(exc)) from None
-    repository = runtime.open_repository()
+    if vault_yaml is None:
+        vault_yaml = runtime.vault_yaml_snapshot()
+    repository = runtime.open_repository(vault_yaml=vault_yaml)
     missing = NotFoundError(f"Attachment not found: {identifier}")
     if not _visible_scope(runtime):
         raise missing
@@ -329,7 +358,8 @@ def attachment_get(
     payload["truncated"] = truncated
     if original is not None:
         payload["original"] = _original(
-            repository, attachment, mode=original, offset=offset, length=length
+            repository, attachment, mode=original, offset=offset, length=length,
+            vault_yaml=vault_yaml,
         )
     return payload
 
@@ -341,8 +371,9 @@ def _original(
     mode: str,
     offset: int,
     length: int | None,
+    vault_yaml: VaultYamlSnapshot,
 ) -> dict[str, Any]:
-    if not exit_options(repository).local_originals:
+    if not exit_options(repository, snapshot=vault_yaml).local_originals:
         raise PermissionError(
             "originals are not served: set mcp.local_originals: true in vault.yaml "
             "(local stdio clients only)"
@@ -361,7 +392,7 @@ def _original(
         raise ValueError(
             f"originals over {MAX_BYTES_MODE_ORIGINAL} bytes are served by path, not bytes"
         )
-    store = repository.attachment_blob_store()
+    store = repository.attachment_blob_store(config=vault_yaml.checked_config() or {})
     if store is None:
         raise IntegrityError("the vault has no blob store")
     path = store.path_for(attachment.sha256)

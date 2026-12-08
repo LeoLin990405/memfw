@@ -12,6 +12,7 @@ from typing import Any
 
 from memfw.mcp.base import GatewayBase
 from memfw.runtime import attachments as runtime_attachments
+from memfw.runtime.vault_yaml import VaultYamlSnapshot
 
 ATTACHMENT_TOOLS: list[dict[str, Any]] = [
     {
@@ -58,11 +59,15 @@ ATTACHMENT_TOOLS: list[dict[str, Any]] = [
 class AttachmentTools(GatewayBase):
     """The two attachment tools and the switch that lists them."""
 
-    def attachment_tools_enabled(self) -> bool:
-        return runtime_attachments.tools_enabled(self.runtime)
+    def attachment_tools_enabled(self, *, vault_yaml: VaultYamlSnapshot | None = None) -> bool:
+        return runtime_attachments.tools_enabled(self.runtime, vault_yaml=vault_yaml)
 
-    def attachment_search(self, query: str, limit: int = 10) -> dict[str, Any]:
-        return runtime_attachments.attachment_search(self.runtime, query, limit=limit)
+    def attachment_search(
+        self, query: str, limit: int = 10, *, vault_yaml: VaultYamlSnapshot | None = None,
+    ) -> dict[str, Any]:
+        return runtime_attachments.attachment_search(
+            self.runtime, query, limit=limit, vault_yaml=vault_yaml,
+        )
 
     def attachment_get(
         self,
@@ -72,6 +77,7 @@ class AttachmentTools(GatewayBase):
         original: str | None = None,
         offset: int = 0,
         length: int | None = None,
+        vault_yaml: VaultYamlSnapshot | None = None,
     ) -> dict[str, Any]:
         return runtime_attachments.attachment_get(
             self.runtime,
@@ -80,12 +86,13 @@ class AttachmentTools(GatewayBase):
             original=original,
             offset=offset,
             length=length,
+            vault_yaml=vault_yaml,
         )
 
-    def attachment_handlers(self) -> dict[str, Any]:
+    def attachment_handlers(self, *, vault_yaml: VaultYamlSnapshot | None = None) -> dict[str, Any]:
         return {
             "attachment_search": lambda args: self.attachment_search(
-                str(args.get("query") or ""), int(args.get("limit") or 10)
+                str(args.get("query") or ""), int(args.get("limit") or 10), vault_yaml=vault_yaml,
             ),
             "attachment_get": lambda args: self.attachment_get(
                 str(args.get("id") or ""),
@@ -93,6 +100,7 @@ class AttachmentTools(GatewayBase):
                 original=str(args["original"]) if args.get("original") else None,
                 offset=int(args.get("offset") or 0),
                 length=int(args["length"]) if args.get("length") is not None else None,
+                vault_yaml=vault_yaml,
             ),
         }
 

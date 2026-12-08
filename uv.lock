@@ -28,6 +28,7 @@ members = [
     "memfw-adapter-pageindex",
     "memfw-adapter-qdrant",
     "memfw-adapter-qmd",
+    "memfw-adapter-remote",
     "memfw-adapter-tailnet",
     "memfw-adapter-wikigen",
     "memfw-catalog",
@@ -1539,7 +1540,7 @@ wheels = [
 
 [[package]]
 name = "memfw"
-version = "0.8.0"
+version = "0.8.1"
 source = { editable = "." }
 dependencies = [
     { name = "filelock" },
@@ -1726,6 +1727,21 @@ dependencies = [
 [package.metadata]
 requires-dist = [
     { name = "memfw-catalog-contract", editable = "packages/memfw-catalog-contract" },
+    { name = "memfw-ports", editable = "packages/memfw-ports" },
+    { name = "pyyaml", specifier = "==6.0.3" },
+]
+
+[[package]]
+name = "memfw-adapter-remote"
+version = "0.1.0"
+source = { editable = "packages/adapters/memfw-adapter-remote" }
+dependencies = [
+    { name = "memfw-ports" },
+    { name = "pyyaml" },
+]
+
+[package.metadata]
+requires-dist = [
     { name = "memfw-ports", editable = "packages/memfw-ports" },
     { name = "pyyaml", specifier = "==6.0.3" },
 ]

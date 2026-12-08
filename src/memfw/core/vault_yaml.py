@@ -1,0 +1,89 @@
+"""Bounded vault YAML snapshots with core integrity errors."""
+
+from __future__ import annotations
+
+from collections.abc import Mapping
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+import yaml
+
+from memfw.ports.vault_yaml_io import (
+    MAX_VAULT_YAML_BYTES,
+    ParsedVaultYaml,
+    VaultYamlError,
+    VaultYamlGeneration,
+    inspect_generation,
+    read_config_bytes,
+    read_document,
+    unique_loader,
+    vault_yaml_generation,
+)
+
+from .errors import IntegrityError
+
+UniqueSafeLoader = unique_loader(yaml.SafeLoader, yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG)
+
+
+class VaultYamlReadError(IntegrityError):
+    """A fixed public error with a safe internal read diagnostic."""
+
+    def __init__(self, code: VaultYamlError) -> None:
+        super().__init__("config_error")
+        self.code = code
+
+
+@dataclass(frozen=True, slots=True)
+class VaultYamlSnapshot(ParsedVaultYaml):
+    """One parsed document or its fixed read diagnostic."""
+
+    vault_root: Path | None = field(default=None, repr=False, compare=False)
+
+    def checked_config(self) -> dict[str, Any] | None:
+        """Preserve the distinction between an absent document and a read failure."""
+        if self.error_code:
+            raise VaultYamlReadError(self.error_code)
+        return self.config
+
+    @property
+    def mcp(self) -> Mapping[str, Any]:
+        value = self.config.get("mcp") if self.config is not None else None
+        return value if isinstance(value, Mapping) else {}
+
+
+def inspect_vault_yaml(root: Path) -> VaultYamlSnapshot:
+    generation, error = inspect_generation(root)
+    return VaultYamlSnapshot(error_code=error, generation=generation)
+
+
+def read_vault_yaml_bytes(root: Path) -> bytes | None:
+    """Read exact config bytes for transaction backups and hashes."""
+    raw, _, error = read_config_bytes(root)
+    if error:
+        raise VaultYamlReadError(error)
+    return raw
+
+
+def read_vault_yaml(root: Path) -> VaultYamlSnapshot:
+    """Read regular UTF-8 YAML with one bounded, no-follow file descriptor."""
+    try:
+        vault_root = root.expanduser().resolve()
+    except (OSError, RuntimeError, ValueError):
+        return VaultYamlSnapshot(error_code="config_unreadable")
+    parsed = read_document(vault_root, yaml)
+    return VaultYamlSnapshot(parsed.config, parsed.error_code, parsed.generation, vault_root)
+
+
+__all__ = [
+    "MAX_VAULT_YAML_BYTES",
+    "UniqueSafeLoader",
+    "VaultYamlError",
+    "VaultYamlGeneration",
+    "VaultYamlReadError",
+    "VaultYamlSnapshot",
+    "inspect_vault_yaml",
+    "read_vault_yaml",
+    "read_vault_yaml_bytes",
+    "vault_yaml_generation",
+]

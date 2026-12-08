@@ -12,14 +12,14 @@ Markdown 即真相 · 哈希链 JSONL 事件 · 可重建 FTS5 索引 · 先核�
 
 <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue?style=flat-square" alt="License"></a>
 <a href="https://www.python.org/"><img src="https://img.shields.io/badge/python-3.11%2B-3776AB?style=flat-square&logo=python&logoColor=white" alt="Python 3.11+"></a>
-<a href="#-现状与边界"><img src="https://img.shields.io/badge/candidate-v0.8.0-2563EB?style=flat-square" alt="0.8.0 candidate"></a>
+<a href="#-现状与边界"><img src="https://img.shields.io/badge/candidate-v0.8.1-2563EB?style=flat-square" alt="0.8.1 candidate"></a>
 <a href="#-mcp-工具"><img src="https://img.shields.io/badge/MCP-15_tools_(%2B3_opt--in),_3_resources_(%2B1_opt--in)-8B5CF6?style=flat-square" alt="15 MCP tools (+3 opt-in), 3 resources (+1 opt-in)"></a>
 <a href="#-会话库所有-agent-汇到一处"><img src="https://img.shields.io/badge/agent_readers-16-10B981?style=flat-square" alt="16 agent readers"></a>
 <a href="#-架构分层与端口"><img src="https://img.shields.io/badge/ports-13-0EA5E9?style=flat-square" alt="13 ports"></a>
 <a href="#-可选适配器"><img src="https://img.shields.io/badge/adapters-12_(off_by_default)-64748B?style=flat-square" alt="12 adapters (off by default)"></a>
 <a href="#评估"><img src="https://img.shields.io/badge/evaluation-bounded-D97706?style=flat-square" alt="Bounded evaluation"></a>
 
-<sub>这支隔离的 0.8.0 预览仍处于 HOLD。当前本地验证结果见<a href="docs/testing/0.8.0.md">0.8.0 测试记录</a>，继承的 0.7.0 测试记录见<a href="docs/testing/0.7.0.md">0.7.0 测试记录</a>。最近一次打标签的版本仍是 v0.5.0。这个候选尚未发布。</sub>
+<sub>本分支是 0.8.1 候选。本地已有标签包括 v0.8.0 和 v0.5.0。是否发布由发布时决定，不由本文件写死。0.8.0 的历史验证记录见<a href="docs/testing/0.8.0.md">0.8.0 测试记录</a>。</sub>
 
 </div>
 
@@ -62,7 +62,7 @@ agent CLI / 应用 ──reader──► 会话库（本地、已脱敏）
                                 只读，不写 vault
 ```
 
-**这支上的 0.6.0 候选，每条一句：**
+**这支上的 0.8.1 候选，每条一句：**
 
 - 有界召回内核只叫边界点名的 provider。`Runtime.build_recall_kernel()` 组装它。默认搜索仍是 `hybrid`。
 - `RecallProvider` 适配器接在这个内核上。FTS 和会话库是内置的；QMD、bm25s、Qdrant、remote 只有配置了才跑。
@@ -95,7 +95,7 @@ uv venv .venv && uv sync --frozen --extra dev   # 或：python -m venv .venv && 
 . .venv/bin/activate
 ```
 
-装好后有两个命令：`memfw`（命令行）和 `memfw-mcp`（stdio MCP 服务）。`memfw --version` 打印已安装的版本（这支上是 `memfw 0.6.0`），发版冒烟测试会用它核对。`memfw --help` 把命令分成 Daily、Approval、Ops、Export 四组显示。
+装好后有两个命令：`memfw`（命令行）和 `memfw-mcp`（stdio MCP 服务）。`memfw --version` 打印已安装的版本（这支上是 `memfw 0.8.1`），发版冒烟测试会用它核对。`memfw --help` 把命令分成 Daily、Approval、Ops、Export 四组显示。
 
 建一个 vault，加一条记忆，再搜出来：
 
@@ -602,7 +602,7 @@ memfw 用小 PR 推进，每个 PR 只做一件事；截至 2026-11-20，已有 
 
 ## 📍 现状与边界
 
-0.8.0 临时候选 `d1a84860` 目前处于 **HOLD**。Python 3.11 全量只有已登记的 B2 耗时失败。Python 3.14 全量通过。B2 隔离复跑在两版 Python 都通过。Gitea run 305 为 3/6。0.7.0 recheck（run 306）为 4/6。该候选没有私有配对评估或受控 live Fleet 评估的合格回执。候选尚未合进 `main`、打 tag 或发布。最近一次打标签的版本仍是 **v0.5.0**。本候选包含 16 个会话 reader；0.7.0 的历史测试记录和 0.8.0 的当前验证状态分别见 [`docs/testing/0.7.0.md`](docs/testing/0.7.0.md) 与 [`docs/testing/0.8.0.md`](docs/testing/0.8.0.md)。逐条变更见 [`CHANGELOG.md`](CHANGELOG.md)。
+本分支是 0.8.1 候选。本地已知标签包括 **v0.8.0** 和 **v0.5.0**。是否合入、打标签或发布，由发布时决定，不在本文件里写死。本候选包含 16 个会话 reader；0.7.0 的历史测试记录和 0.8.0 的验证记录分别见 [`docs/testing/0.7.0.md`](docs/testing/0.7.0.md) 与 [`docs/testing/0.8.0.md`](docs/testing/0.8.0.md)。逐条变更见 [`CHANGELOG.md`](CHANGELOG.md)。
 
 各版本加了什么、`main` 上已有什么、接下来做什么，见[迭代](#-迭代)。
 

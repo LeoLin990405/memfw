@@ -45,7 +45,11 @@ from contextlib import closing
 from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
+
+if TYPE_CHECKING:
+    from memfw.core.vault_yaml import VaultYamlSnapshot
+    from memfw.index.readonly import CjkShortAdmission
 
 from memfw.core.epistemic import OPEN_QUESTION_TYPE
 from memfw.core.errors import MemfwError
@@ -68,6 +72,7 @@ from memfw.ports.privacy import (
 )
 from memfw.ports.searchable import is_change_event
 from memfw.ports.types import (
+    MEMORY_ID_RE,
     Availability,
     Candidate,
     ExtraValue,
@@ -810,8 +815,10 @@ Prepare = Callable[[Repository], None]
 Observe = Callable[[Sequence[Mapping[str, Any]], Sequence[Mapping[str, Any]]], None]
 
 
-def _vault_ok(root: Path) -> bool:
-    return root.is_dir() and (root / "vault.yaml").is_file()
+def _vault_ok(root: Path, vault_yaml: VaultYamlSnapshot | None = None) -> bool:
+    if vault_yaml is None:
+        return root.is_dir() and (root / "vault.yaml").is_file()
+    return not vault_yaml.error_code and vault_yaml.generation is not None and root.is_dir()
 
 
 def _page(limit: int) -> int:
@@ -876,6 +883,10 @@ class FtsProvider:
         change_event_mode: str = "exclude",
         include_change_events: bool = False,
         term_fallback: str | None = None,
+        cjk_short_clearance: frozenset[str] | None = None,
+        cjk_short_admission: CjkShortAdmission | None = None,
+        admit_cjk_candidates: bool = False,
+        vault_yaml: VaultYamlSnapshot | None = None,
     ) -> None:
         self.term_fallback = resolve_fts_term_fallback(explicit=term_fallback)
         self.name = name
@@ -884,6 +895,10 @@ class FtsProvider:
         self.include_history = include_history
         self.scope = scope
         self.allowed_sources = tuple(allowed_sources)
+        self.cjk_short_clearance = cjk_short_clearance
+        self.cjk_short_admission = cjk_short_admission
+        self.admit_cjk_candidates = admit_cjk_candidates
+        self._vault_yaml = vault_yaml
         self.prepare = prepare
         self.observe = observe
         self.change_event_mode = _normalise_change_event_mode(
@@ -906,12 +921,16 @@ class FtsProvider:
             observe=self.observe,
             change_event_mode=validated,
             term_fallback=self.term_fallback,
+            cjk_short_clearance=self.cjk_short_clearance,
+            cjk_short_admission=self.cjk_short_admission,
+            admit_cjk_candidates=self.admit_cjk_candidates,
+            vault_yaml=self._vault_yaml,
         )
         updated.projection_version = self.projection_version
         return updated
 
     def available(self) -> Availability:
-        if not _vault_ok(self.root):
+        if not _vault_ok(self.root, self._vault_yaml):
             return Availability.missing("no_vault")
         if self.prepare is None and not (self.root / "index.sqlite3").is_file():
             return Availability.missing("no_index")
@@ -948,6 +967,9 @@ class FtsProvider:
         include_events = self.change_event_mode == "include"
         merged: list[dict[str, Any]] = []
         payloads: list[dict[str, Any]] = []
+        snapshot_args: dict[str, Any] = (
+            {"vault_yaml": self._vault_yaml} if self._vault_yaml is not None else {}
+        )
         for each in sources:
             payload = readonly.search_vault(
                 self.root,
@@ -958,7 +980,10 @@ class FtsProvider:
                 include_history=self.include_history,
                 as_of=as_of.isoformat() if as_of is not None else None,
                 scope=search_scope,
+                cjk_short_clearance=self.cjk_short_clearance,
+                cjk_short_admission=self.cjk_short_admission,
                 include_change_events=include_events,
+                **snapshot_args,
             )
             payloads.append(payload)
             merged.extend(
@@ -968,9 +993,19 @@ class FtsProvider:
             )
         if len(sources) > 1:
             merged.sort(key=lambda item: -float(item.get("score") or 0.0))
+        if self.admit_cjk_candidates:
+            # Alias rows can be appended after the lexical corpus admission.
+            admit = readonly.cjk_id_admission(query, self.cjk_short_admission)
+            if admit is not None:
+                merged = [
+                    item for item in merged
+                    if isinstance(identifier := item.get("id"), str)
+                    and MEMORY_ID_RE.fullmatch(identifier) and admit(identifier)
+                ]
+        page_items = merged[:page]
         if self.observe is not None:
-            self.observe(merged[:page], payloads)
-        return _candidates(self.name, merged[:page], why="lexical")
+            self.observe(page_items, payloads)
+        return _candidates(self.name, page_items, why="lexical")
 
 
 class HybridProvider:
@@ -993,6 +1028,9 @@ class HybridProvider:
         embedding_allow_remote: bool = False,
         change_event_mode: str = "exclude",
         include_change_events: bool = False,
+        cjk_short_admission: CjkShortAdmission | None = None,
+        legacy_privacy_default: str | None = None,
+        vault_yaml: VaultYamlSnapshot | None = None,
     ) -> None:
         if mode not in {"hybrid", "vector"}:
             raise ValueError("mode must be hybrid or vector")
@@ -1007,6 +1045,9 @@ class HybridProvider:
         self.observe = observe
         #: The memory embedding locality opt-in (``MemoryHybridRetriever``).
         self.embedding_allow_remote = embedding_allow_remote
+        self.legacy_privacy_default = legacy_privacy_default
+        self._vault_yaml = vault_yaml
+        self.cjk_short_admission = cjk_short_admission
         self.change_event_mode = _normalise_change_event_mode(
             change_event_mode, include_change_events=include_change_events
         )
@@ -1031,13 +1072,16 @@ class HybridProvider:
             entity_enabled=self.entity_enabled,
             observe=self.observe,
             embedding_allow_remote=self.embedding_allow_remote,
+            legacy_privacy_default=self.legacy_privacy_default,
+            vault_yaml=self._vault_yaml,
             change_event_mode=validated,
+            cjk_short_admission=self.cjk_short_admission,
         )
         updated.projection_version = self.projection_version
         return updated
 
     def available(self) -> Availability:
-        if not _vault_ok(self.root):
+        if not _vault_ok(self.root, self._vault_yaml):
             return Availability.missing("no_vault")
         if self.embedder is None:
             return Availability.missing("no_embedder")
@@ -1057,10 +1101,12 @@ class HybridProvider:
         del budget
         if self.embedder is None:
             raise ProviderUnavailable("no_embedder")
+        from memfw.index.readonly import cjk_id_admission
         from memfw.memory_hybrid import MemoryHybridRetriever
 
         retriever = MemoryHybridRetriever(
             Repository(self.root),
+            vault_yaml=self._vault_yaml,
             embedder=self.embedder,
             tenant=tenant,
             entity_enabled=self.entity_enabled,
@@ -1072,7 +1118,10 @@ class HybridProvider:
             # it returns, after the filter.
             autowarm=False,
             embedding_allow_remote=self.embedding_allow_remote,
+            legacy_privacy_default=self.legacy_privacy_default,
         )
+        candidate_admit = cjk_id_admission(query, self.cjk_short_admission)
+        admission_args = {"cjk_admit": candidate_admit} if candidate_admit is not None else {}
         result = retriever.search(
             query,
             limit=_page(limit),
@@ -1083,6 +1132,7 @@ class HybridProvider:
             tenant=tenant,
             include_change_events=(self.change_event_mode == "include"),
             only_change_events=(self.change_event_mode == "only"),
+            **admission_args,
         )
         if "embedder_mismatch" in result.get("errors", []):
             raise ProviderUnavailable("embedder_mismatch")
@@ -1201,18 +1251,20 @@ class ProxyProvider:
         name: str = "proxy",
         clearance: frozenset[str] | None = None,
         index_path: Path | None = None,
+        vault_yaml: VaultYamlSnapshot | None = None,
     ) -> None:
         from memfw.index.proxies import proxy_index_path
 
         self.name = name
         self.root = Path(root).expanduser()
         self.clearance = clearance
+        self._vault_yaml = vault_yaml
         #: The out-of-vault index file (``memfw.index.proxies.proxy_index_path``).
         self.index_path = index_path if index_path is not None else proxy_index_path(self.root)
         self.projection_version = ""
 
     def available(self) -> Availability:
-        if not _vault_ok(self.root):
+        if not _vault_ok(self.root, self._vault_yaml):
             return Availability.missing("no_vault")
         if not self.index_path.is_file():
             return Availability.missing("no_proxy_index")

@@ -8,10 +8,10 @@ the value.
 
 from __future__ import annotations
 
-import math
 from dataclasses import dataclass, field
 
 from ._ports import RecallBudget, validate_searchable_scope
+from .coordinator import MAX_WAIT_SECONDS
 from .policy import FilterPolicy
 
 FAST_TIER = "fast"
@@ -33,6 +33,8 @@ class RecallBoundary:
     skip: frozenset[str] = frozenset()
     scope: str = "memories"
     intent: str | None = None
+    deadline_monotonic: float | None = None
+    source_deadlines: tuple[tuple[str, float], ...] = ()
 
     def requested(self) -> tuple[str, ...]:
         if self.sources is None:
@@ -48,15 +50,13 @@ def reject_before_search(boundary: RecallBoundary) -> None:
     if (
         isinstance(boundary.total_timeout_seconds, bool)
         or not isinstance(boundary.total_timeout_seconds, int | float)
-        or not math.isfinite(boundary.total_timeout_seconds)
-        or boundary.total_timeout_seconds <= 0
+        or not 0 < boundary.total_timeout_seconds <= MAX_WAIT_SECONDS
     ):
         raise ValueError("total_timeout_seconds")
     if (
         isinstance(boundary.timeout_seconds, bool)
         or not isinstance(boundary.timeout_seconds, int | float)
-        or not math.isfinite(boundary.timeout_seconds)
-        or boundary.timeout_seconds <= 0
+        or not 0 < boundary.timeout_seconds <= MAX_WAIT_SECONDS
     ):
         raise ValueError("timeout_seconds")
     if (

@@ -15,11 +15,203 @@ projections out of the vault; see the 0.4.0
 [Compatibility / upgrade notes](#compatibility--upgrade-notes) and, for
 `0.1.x` → `0.2.0`, [Compatibility and upgrade](#compatibility-and-upgrade).
 
-## [0.8.0] — 未发布
+## [0.8.1] — 2026-12-03
 
-Provisional candidate on `codex/release-080-preview`. This is a local
-integration preview; final release gates are pending. It is not merged to
-`main`, tagged, or published.
+### Fixed
+
+- Fleet compatibility keeps the v0.8.0 MCP tool listing byte-for-byte when
+  `mcp.notes_gateway` is omitted or null. Conversation window sizes accept zero
+  and reject negative values at call time.
+- Fleet recall starts the total deadline at request entry, including any
+  budget snapshot refresh, and gives all sources a shared worker limit.
+  The notes deadline is the earliest of the notes source, gateway and total
+  deadlines. CLI, native MCP and Fleet report invalid recall timeouts as
+  `config_error` without echoing configuration values. The same public
+  token covers adapter load failures on CLI search and recall, native and
+  Fleet `memory_search`, and the Fleet recall memory reason. An unreadable
+  provider name uses that token too, with no module text and no traceback.
+- Fleet health reads `Availability.available`. An adapter that cannot serve is
+  reported unavailable with a short reason, and the summary state is degraded.
+- Fleet progress events apply the request `since` bound before the five-event
+  page is cut. The final projection checks that bound again. The same
+  visibility prefilter runs when `since` is omitted, so invisible events are
+  dropped before that page is cut.
+- A progress prefilter that reaches the memory deadline still writes the
+  on-mode shadow line for that timeout.
+- A notes detail with neither `path` nor `file` is `read_error`. An outer
+  `structuredContent` of null, or any value that is not a mapping, does not
+  skip that check. SSH does not treat `structuredContent` as a wrapper.
+- Fleet and two-stage recall apply explicit adapter modes. With an explicit
+  clearance, two-stage metrics count visible results. Fleet applies the request's
+  visibility, lifecycle, time and status filters to mixed short-CJK adapter
+  candidates before fusion, truncation and relevance statistics.
+- One-shot `memfw recall`, `memfw search --mode two_stage` and `memfw-mcp` at
+  stdin EOF finish shadow logging after the response, within the shadow
+  timeout and at most two seconds. Fleet log writes use a separate bounded
+  worker quota. A dropped write emits `shadow_log_failed` once per reason per
+  process on stderr. Each line retains up to 20 admitted IDs, primary results
+  first. Fleet checks both primary and shadow hits against the request's admission
+  rules before logging. Fleet `memory_search` and `recall` return as soon as
+  the log is submitted; an expired budget discards the line and warns once.
+  A shadow factory that misses that budget does not append, including a
+  timeout line. The drop is warned once and is not written later.
+- Configured notes gateways use `search` and `read`. Gateway failures return
+  fixed reason codes, and other tools remain available. YAML equivalent keys
+  are recognized. QMD coverage filters admitted hits. Startup validation,
+  recall, notes routing, concept aliases and clearance use bounded `vault.yaml`
+  snapshots with a 1 MiB limit. Unreadable or oversized files return
+  `config_error` before a gateway call.
+- A reader that already holds a complete `vault.yaml` document no longer
+  reports `config_error` when another writer replaces that path. A same-inode
+  rewrite that changes size or mtime still fails closed.
+- Trigram search uses caller-admitted records for CJK short-word relevance
+  statistics and retains numeric raw scores and visible segmentation fallback.
+  Warmed medians on a synthetic 503-row trigram index were 5.83 ms for
+  `迁移`, 6.32 ms for `迁移 Calibrator` and 1.43 ms for `Calibrator`
+  on Python 3.11. Direct `memfw search` calls build only the search command
+  and reuse the root options and callback. The Unicode redaction table
+  loads on the first non-ASCII scan. Without Jieba, the search CLI returns
+  regex fallback results with a visible degraded status.
+- OKF v0.3 bundle lint, validation and import check root index metadata and
+  version agreement. Normalization produces a valid migration draft with a
+  root index and preserves the original status text. Wikilink conversion
+  protects fenced, inline and indented code. Reimport flags a changed pending
+  classification for review. Unquoted YAML 0.3 is the same version as the
+  string "0.3"; other numeric versions are invalid.
+- Pipeline summaries restrict codes and count keys to the documented vocabulary.
+  Shadow logs refuse symlinks, hard links and non-regular destinations.
+- Derived projections check the filesystem identity of the actual destination
+  directory before creating files or changing modes. Default cache paths use the
+  physical home directory and support existing cache links outside the vault.
+- A failed delete of an unpublished attachment proxy index, the hidden file
+  named with a 16-hex token and a `.tmp` suffix, is retried by the next search,
+  purge, and recover. A file still serving a request is left alone.
+- An attachment proxy index that another live process is still building or
+  serving is not deleted by search, purge, or recover. The owner holds an
+  exclusive `.live` mark beside the file and refreshes it while the build
+  runs. A dead owner, or a mark older than two minutes, leaves the file for
+  the next search. `memfw recover` retries a finished private index after the
+  proxy files are already gone. A rebuilt shared index stays, and so does a
+  private index that is still in use.
+
+### Internal
+
+- The catalog ruling fixture restores `NO_PROXY` after its CLI tests. This is
+  test-only.
+
+### Upgrade notes
+
+- An explicit recall-adapter `options: null` is now `config_error` and does not
+  call the factory. v0.8.0 treated that null as an empty mapping. Omit
+  `options`, or set `{}`, to keep the default.
+- Keep the current `fleet_compat` setting. Omit `mcp.notes_gateway` or set it to `null`
+  to keep legacy routing. Both forms return `not_supported` from `notes_search`
+  and `notes_explore`. To opt in, configure the factory, review its clearance,
+  and set a finite timeout above zero and at most 300 seconds. Omit the timeout
+  to use its default. A null `timeout_seconds` returns `config_error`. Keep
+  `vault.yaml` readable and within 1,048,576 bytes. Restart MCP after changing
+  the gateway factory or its options. Removing the stanza disables the gateway
+  for subsequent requests.
+- Each memory search or Fleet recall uses one accepted configuration for recall
+  budgets, adapter selection, lifecycle and privacy defaults. The next request
+  checks the current configuration. Restart the server after changing
+  `runtime.usage.enabled`, `runtime.search.record_access`, `runtime.context.current`
+  or `runtime.context.current_ttl_days`. The runtime keeps these settings from
+  its first successful options read.
+- An explicit `--app` takes precedence in Fleet compatibility mode. Otherwise,
+  a nonblank `MEMFW_APP` takes precedence over `FLEET_MEMORY_APP`.
+  Use `mcp.app_aliases` to add or override built-in caller aliases.
+- Fleet path readers still accept the `fleet-memory/` and `fleet-memory-legacy/`
+  prefixes. Add older collection prefixes under `mcp.legacy_path_prefixes`.
+  `memory_status` reports `oldest_pending_days` in whole days, rounded down.
+  Backlog alerts still compare the fractional age to the configured threshold.
+- Install `memfw-adapter-remote` separately in the same Python environment as
+  memfw before enabling its recall adapter or notes gateway factory.
+  [Remote adapter setup](packages/adapters/memfw-adapter-remote/README.md)
+- Default OKF exports stay byte-compatible with v0.8.0. Choose
+  `--okf-version 0.3` explicitly. Review both new imports and existing staged
+  candidates under the stricter classification rules before approval.
+- Configure recall budgets and a dedicated shadow log using the
+  [local operations guide](docs/local-ops-config.md). Shadow evaluation runs
+  separately with its own total timeout. Explicit shadow mode requires
+  `runtime.recall.shadow_log` at configuration load. Shadow logs and cache
+  overrides must stay outside the vault by directory identity, including on
+  case-insensitive filesystems. The check includes each projection's actual
+  destination. Use physical absolute paths for explicit cache overrides and
+  shadow logs on macOS. The default cache follows the physical `HOME` and can
+  use an existing link to a location outside the vault. A busy shadow slot
+  drops the next evaluation. Fleet writes logs with a separate quota and emits
+  `shadow_log_failed` on failure or timeout. Log candidates must pass the same
+  request filters as primary results.
+- Reuse existing CJK indexes. Install the runtime distribution for shared
+  segmentation and alias expansion, or expect visible fallback. Deploy the
+  three readonly files together and check the health and search routes.
+  [Readonly service upgrade](docs/READONLY-SERVICE-UPGRADE.md)
+- For a local rollback, restore the previous binary or three-file readonly
+  deployment and its configuration. The release adds no vault migration.
+
+### Known issues
+
+- The standalone readonly deployment without the memfw package can return
+  literal matches while alias expansion reports unavailable.
+- OKF import reports can include absolute paths to local bundles and candidates.
+  Review paths before sharing those reports.
+- Explicitly empty OKF privacy or sensitivity is treated conservatively on
+  import. Normalization reports the conflict for manual review.
+- A successful `memory_status` keeps `recall_adapter_error:bad_config` when an
+  adapter factory or module is unacceptable. Query errors use `config_error`.
+- Fleet recall `since` does not filter the remote notes source. That gateway
+  accepts only `query` and `limit`. Filtering it is 0.8.2 work, with the OKF
+  case-insensitive volume collision and the four script-path exemptions.
+- While an attachment index is moving to a private path, a reader that already
+  chose the shared path can see one empty page. A later retry sees the new
+  generation. This remains a known limitation of the retract window.
+- A shadow-log lock works inside one process, and the key is the path text.
+  Another process can still roll back a short write onto a line it does not
+  own. The same file reached by a different symlink spelling is a different
+  lock.
+- Fleet progress visibility and `since` both run inside a 50-candidate
+  budget, before the page is cut. An event ranked after those 50 is omitted.
+  More than 50 invisible events ahead of a visible one can still hide it,
+  with or without `since`, for a small page and for a 25-result page.
+- `memfw recover --apply` still exits 1 when the default cache path is a
+  symlink loop. Python 3.11 raises `RuntimeError` and Python 3.14 raises
+  `NotADirectoryError`. The pending manifest is left in place.
+- An attachment `.live` lease that cannot be read, for example mode 000,
+  keeps a finished private index from being removed, with no age cap. An
+  unreadable lease is not treated as expired. That is intentional.
+- On-mode shadow failures recorded between drains are not capped. Each
+  failed log appends one entry, so 500 failures leave 500 entries until the
+  next drain.
+- A remote notes detail must include `path` or `file`. A payload that omits
+  both fails the read. The payload shape from a real notes server was not
+  checked.
+- A vault.yaml reader can still accept a mixed generation when one writer
+  replaces the path and a second writer, which already holds the old inode,
+  writes through that old descriptor and restores mtime. That takes two
+  writers acting together.
+- The shadow-timeout regression bounds one subprocess with `elapsed < 8`.
+  Under a heavy load that timer can fail without a product fault.
+- `x-memfw-*` concept extension fields are stored on `okf_import.x_memfw` on
+  purpose. They stay with the candidate. They are not unknown fields, and
+  they are not dropped.
+- A Fleet progress request without `since` now runs one extra wide memory
+  search on the request thread before the page is cut. On a 300-event vault
+  the median rose from 1.03 s to 1.39 s. With a slow provider the candidate
+  search can time out, so memory hits are lost and later requests can see
+  `fts: busy` until the abandoned search ends. Both cases are reported as
+  degraded; nothing private leaks. 0.8.x will let the kernel return the 50
+  candidates directly and drop the extra search.
+- When a vault holds only events and the first event search fails, Fleet
+  progress can drop those events without a degraded reason. This was present
+  before 0.8.1.
+- With more than one recall provider configured, progress may use one
+  candidate group instead of merging both, and can miss events. The default
+  configuration has one provider, and this was not reproduced.
+
+## [0.8.0] — 2026-12-01
+
+Published from `main` at `9f8ecc93` under the signed `v0.8.0` tag.
 
 ### Added
 
@@ -51,8 +243,7 @@ integration preview; final release gates are pending. It is not merged to
   (105 queries). Its approved low-load p95 comparison measured a 0.328 ms
   increase; final-candidate reruns remain pending. No private evaluation is
   included in this record.
-- Full-suite, acceptance, release-gate, and independent review evidence for
-  the integrated candidate is pending. See [the 0.8.0 test record](docs/testing/0.8.0.md).
+- The [0.8.0 test record](docs/testing/0.8.0.md) documents the preview candidate.
 
 ## [0.7.0] — 未发布
 

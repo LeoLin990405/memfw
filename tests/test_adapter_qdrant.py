@@ -47,8 +47,10 @@ if str(ADAPTER_SRC) not in sys.path:  # a workspace member; CI installs only mem
     sys.path.insert(0, str(ADAPTER_SRC))
 
 from memfw_adapter_qdrant import SPEC, QdrantProvider, factory  # noqa: E402
+from memfw_adapter_qdrant import cli as qcli  # noqa: E402
 from memfw_adapter_qdrant import embed as qembed  # noqa: E402
 from memfw_adapter_qdrant import http as qhttp  # noqa: E402
+from memfw_adapter_qdrant import provider as qprovider  # noqa: E402
 from memfw_adapter_qdrant.cli import main as cli_main  # noqa: E402
 from memfw_adapter_qdrant.embed import (  # noqa: E402
     EmbedderError,
@@ -57,11 +59,13 @@ from memfw_adapter_qdrant.embed import (  # noqa: E402
     fingerprint_of,
 )
 from memfw_adapter_qdrant.fake import FakeQdrant  # noqa: E402
-from memfw_adapter_qdrant.sync import point_id, sync  # noqa: E402
+from memfw_adapter_qdrant.sync import point_id, sync, sync_concepts, sync_notes  # noqa: E402
 
 FIXTURE = Path(__file__).parent / "fixtures" / "qdrant_contract" / "v1.20.2.json"
 QUERIES = ("homelab backup", "HAL9000 rack", "release notes")
 _WORD = re.compile(r"\w+")
+_VAULT_A = "11111111-1111-4111-8111-111111111111"
+_VAULT_B = "22222222-2222-4222-8222-222222222222"
 
 
 class WordsEmbedder:
@@ -337,8 +341,6 @@ def test_another_vault_and_another_embedder_never_match(tmp_path: Path, fake: Fa
         "legacy_privacy_default: public\n",
         "legacy_privacy_default: public\n  local-private\n",
         "x: [a,\nlegacy_privacy_default: public]\n",
-        "legacy_privacy_default: public\nlegacy_privacy_default: local-private\n",
-        "legacy_privacy_default: public\n---\nx: 1\n",
         "",
     ],
 )
@@ -349,6 +351,85 @@ def test_legacy_default_is_read_exactly_as_memfw_reads_it(tmp_path: Path, text: 
 
     (tmp_path / "vault.yaml").write_text(text, encoding="utf-8")
     assert legacy_privacy(tmp_path) == vault_legacy_privacy(tmp_path), text
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "legacy_privacy_default: public\nlegacy_privacy_default: local-private\n",
+        "legacy_privacy_default: public\n---\nx: 1\n",
+    ],
+    ids=["duplicate-key", "multiple-documents"],
+)
+def test_unreadable_legacy_default_uses_public_config_error(tmp_path: Path, text: str) -> None:
+    from memfw_adapter_qdrant.vault import legacy_privacy
+
+    from memfw.index.readonly import ServiceError, vault_legacy_privacy
+
+    (tmp_path / "vault.yaml").write_text(text, encoding="utf-8")
+    with pytest.raises(ServiceError, match="^config_error$"):
+        vault_legacy_privacy(tmp_path)
+    with pytest.raises(ValueError, match="^config_error$") as exc:
+        legacy_privacy(tmp_path)
+    assert getattr(exc.value, "code", None) == "config_unreadable"
+
+
+def test_cold_qdrant_factory_uses_core_accepted_vault_config(
+    tmp_path: Path, fake: FakeQdrant,
+) -> None:
+    from memfw.runtime import build_runtime
+
+    repository = Repository(tmp_path / "vault")
+    repository.init()
+    config = repository.read_config()
+    config.update(vault_id=_VAULT_A, legacy_privacy_default="local-private")
+    config["runtime"] = {"recall": {"adapters": [{
+        "factory": "memfw_adapter_qdrant:factory", "options": {"url": fake.url},
+    }]}}
+    repository.configure(config)
+    runtime = build_runtime(repository.root, embedder=WordsEmbedder(), record_access=False)
+    accepted = runtime.vault_yaml_snapshot(repository.root)
+    repository.configure({**config, "vault_id": _VAULT_B, "legacy_privacy_default": "public"})
+
+    (in_flight,) = runtime.recall_adapters(repository, vault_yaml=accepted)
+    assert isinstance(in_flight.provider, QdrantProvider)
+    assert in_flight.provider.settings.vault_id == _VAULT_A
+    assert in_flight.provider.available() == Availability.missing("no_collection")
+    (next_request,) = runtime.recall_adapters(repository)
+    assert isinstance(next_request.provider, QdrantProvider)
+    assert next_request.provider.settings.vault_id == _VAULT_B
+
+
+def test_factory_binds_vault_root_before_the_config_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    first = tmp_path / "first"
+    second = tmp_path / "second"
+    first.mkdir()
+    second.mkdir()
+    (first / "vault.yaml").write_text(f"vault_id: {_VAULT_A}\n", encoding="utf-8")
+    (second / "vault.yaml").write_text(f"vault_id: {_VAULT_B}\n", encoding="utf-8")
+    alias = tmp_path / "selected-vault"
+    alias.symlink_to(first, target_is_directory=True)
+    direct_provider = QdrantProvider(qprovider.Settings(vault=alias))
+    original_load = qprovider.load_vault_config
+    config_roots: list[Path] = []
+
+    def load_then_retarget(root: Path) -> qprovider.AdapterVaultConfig:
+        config_roots.append(root)
+        config = original_load(root)
+        alias.unlink()
+        alias.symlink_to(second, target_is_directory=True)
+        return config
+
+    monkeypatch.setattr(qprovider, "load_vault_config", load_then_retarget)
+    provider = factory({"vault": alias})
+
+    assert provider.root == first.resolve()
+    assert provider.settings.vault == provider.root
+    assert provider.settings.vault_id == _VAULT_A
+    assert config_roots == [provider.root]
+    assert direct_provider.root == direct_provider.settings.vault == provider.root
 
 
 def test_a_remote_collection_is_keyed_by_an_explicit_vault_id(tmp_path: Path) -> None:
@@ -959,6 +1040,141 @@ def test_cli_sync_and_status_print_counts_only(
         server.shutdown()
         server.server_close()
     assert cli_main(["sync", "--vault", str(repository.root), "--url", "http://example.org"]) == 2
+
+
+def test_cli_sync_binds_outgoing_privacy_to_the_vault_id_generation(
+    tmp_path: Path, fake: FakeQdrant, monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from memfw_adapter_qdrant.vault import points_key
+
+    repository = Repository(tmp_path / "vault")
+    repository.init()
+    repository.add("Public fixture", "Public contents", memory_id="m-public", privacy="public")
+    repository.add("Legacy fixture", "Synthetic legacy contents", memory_id="m-legacy")
+    config = repository.read_config()
+    config.update(vault_id=_VAULT_A, legacy_privacy_default="local-private")
+    repository.configure(config)
+    acquire_lock = qcli.acquire_lock
+
+    def replace_after_lock(provider: QdrantProvider) -> Any:
+        lock = acquire_lock(provider)
+        repository.configure({**config, "vault_id": _VAULT_B, "legacy_privacy_default": "public"})
+        return lock
+
+    monkeypatch.setattr(qcli, "acquire_lock", replace_after_lock)
+    monkeypatch.setattr(qprovider, "embedder_from_env", lambda **_kwargs: WordsEmbedder())
+
+    assert cli_main(["sync", "--vault", str(repository.root), "--url", fake.url]) == 0
+
+    assert _stored_ids(fake) == {"m-public"}
+    points = fake.collections["memfw"]["points"].values()
+    expected_key = points_key(repository.root, _VAULT_A)
+    assert {point["payload"]["vault"] for point in points} == {expected_key}
+    report = json.loads(capsys.readouterr().out)
+    assert report["upserted"] == 1 and report["skipped"] == {"privacy": 1}
+
+
+@pytest.mark.parametrize("kind", ["oversized", "duplicate", "invalid-utf8", "symlink"])
+def test_cli_rejects_bad_vault_config_before_any_qdrant_request(
+    tmp_path: Path, fake: FakeQdrant, monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str], kind: str,
+) -> None:
+    repository = Repository(tmp_path / "vault")
+    repository.init()
+    config_path = repository.root / "vault.yaml"
+    raw = config_path.read_bytes()
+    monkeypatch.setattr(qprovider, "embedder_from_env", lambda **_kwargs: WordsEmbedder())
+    if kind == "symlink":
+        target = tmp_path / "synthetic-vault.yaml"
+        config_path.replace(target)
+        config_path.symlink_to(target)
+    else:
+        invalid = {
+            "oversized": raw + b"#" + b"x" * 1_048_576,
+            "duplicate": raw + b"synthetic: 1\nsynthetic: 2\n",
+            "invalid-utf8": raw + b"#\xff\n",
+        }
+        config_path.write_bytes(invalid[kind])
+
+    assert cli_main(["sync", "--vault", str(repository.root), "--url", fake.url]) == 2
+    output = capsys.readouterr()
+    assert output.out == "" and output.err == "memfw-adapter-qdrant: config_error\n"
+    assert fake.requests == []
+
+
+@pytest.mark.parametrize("explicit", [False, True], ids=["inferred", "explicit"])
+def test_reused_sync_provider_rechecks_current_config_before_requests(
+    tmp_path: Path, fake: FakeQdrant, explicit: bool,
+) -> None:
+    repository = Repository(tmp_path / "vault")
+    repository.init()
+    repository.add("Public fixture", "Public contents", memory_id="m-public", privacy="public")
+    repository.add("Legacy fixture", "Synthetic legacy contents", memory_id="m-legacy")
+    config = repository.read_config()
+    config.update(vault_id=_VAULT_A, legacy_privacy_default="public")
+    repository.configure(config)
+    options = {"vault_id": "operator-choice"} if explicit else {}
+    provider = _provider(repository, fake, **options)
+    assert sync(provider).upserted == 2
+
+    config["legacy_privacy_default"] = "local-private"
+    repository.configure(config)
+    assert sync(provider).deleted == 1
+    assert _stored_ids(fake) == {"m-public"}
+
+    config["vault_id"] = _VAULT_B
+    repository.configure(config)
+    fake.requests.clear()
+    if explicit:
+        assert sync(provider).unchanged == 1
+        assert provider.settings.vault_id == "operator-choice"
+    else:
+        with pytest.raises(ValueError, match="^config_error$"):
+            sync(provider)
+        assert fake.requests == []
+
+    repository.config_path.write_bytes(b"synthetic: \xff\n")
+    fake.requests.clear()
+    with pytest.raises(ValueError, match="^config_error$"):
+        sync(provider)
+    assert fake.requests == []
+
+
+@pytest.mark.parametrize("entry", ["available", "search", "sync-notes", "sync-concepts"])
+@pytest.mark.parametrize("change", ["unreadable", "different-uuid"])
+def test_reused_standalone_provider_gates_every_service_entry(
+    tmp_path: Path, fake: FakeQdrant, monkeypatch: pytest.MonkeyPatch,
+    entry: str, change: str,
+) -> None:
+    monkeypatch.setenv(qembed.FINGERPRINT_SWITCH, "1")
+    repository = Repository(tmp_path / "vault")
+    repository.init()
+    config = repository.read_config()
+    config["vault_id"] = _VAULT_A
+    repository.configure(config)
+    provider = _provider(repository, fake)
+    notes_root = tmp_path / "notes"
+    notes_root.mkdir()
+    if change == "unreadable":
+        repository.config_path.write_bytes(b"synthetic: \xff\n")
+    else:
+        repository.configure({**config, "vault_id": _VAULT_B})
+
+    if entry == "available":
+        assert provider.available() == Availability.missing("config_error")
+    elif entry == "search":
+        with pytest.raises(ProviderUnavailable, match="^config_error$") as exc:
+            _search(provider, "synthetic query")
+        assert exc.value.code == "config_error"
+        assert not provider.embedder.seen
+    elif entry == "sync-notes":
+        with pytest.raises(ValueError, match="^config_error$"):
+            sync_notes(provider, notes_root=notes_root)
+    else:
+        with pytest.raises(ValueError, match="^config_error$"):
+            sync_concepts(provider)
+    assert fake.requests == []
 
 
 def test_registry_spec_is_off_until_enabled(tmp_path: Path, fake: FakeQdrant) -> None:

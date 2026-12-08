@@ -21,7 +21,9 @@ objects): it runs on the first ``two_stage`` call, possibly more than once
 when calls race, and network or heavy I/O belongs in ``available()`` and
 ``search()``, which the coordinator bounds by the provider's budget. The
 kernel never imports an adapter by name: the module comes only from this
-operator setting, never from a request.
+operator setting, never from a request. A factory that sets
+``accepts_vault_config = True`` also receives the accepted generation and
+adapter-facing vault settings by keyword.
 
 Fails closed: a malformed section or an adapter that cannot be loaded raises
 ``RecallAdapterError`` (a ``ValueError`` with a fixed ``code``), so
@@ -35,13 +37,15 @@ from __future__ import annotations
 import importlib
 import math
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
+from copy import deepcopy
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Final
 
 from memfw.note_keywords import NoteKeywordProvider
 from memfw.ports.protocols import RecallProvider
+from memfw.ports.vault_yaml_io import AdapterVaultConfig
 
 #: The keys the runtime fills in; ``options`` may not set them.
 INJECTED_KEYS: Final = ("vault", "embedder")
@@ -59,6 +63,41 @@ class RecallAdapterError(ValueError):
     def __init__(self, code: str, *, message: str | None = None) -> None:
         super().__init__(message if message is not None else f"recall adapter: {code}")
         self.code = code
+
+
+class RecallConfigError(RecallAdapterError):
+    """An operator setting rejected before recall, with a fixed internal diagnostic."""
+
+    public_code: Final = "config_error"
+
+    def __init__(
+        self, code: str, *, diagnostic: str | None = None, message: str | None = None,
+    ) -> None:
+        super().__init__(code, message=message)
+        self.diagnostic = code if diagnostic is None else diagnostic
+
+
+#: Adapter codes raised while reading an entry, before the provider runs.
+#: CLI, native MCP, and Fleet map this set to ``config_error``. A later
+#: diagnostic, including ``bad_fts_term_fallback``, keeps its own message.
+PUBLIC_LOAD_CODES: Final = frozenset({
+    "bad_config",
+    "bad_entry",
+    "bad_factory",
+    "reserved_option",
+    "not_importable",
+    "factory_error",
+    "not_a_provider",
+    "duplicate_name",
+})
+
+
+def public_config_token(exc: RecallAdapterError) -> str | None:
+    """The public token for a load-time adapter error, or ``None`` to keep ``str(exc)``."""
+
+    if isinstance(exc, RecallConfigError) or exc.code in PUBLIC_LOAD_CODES:
+        return RecallConfigError.public_code
+    return None
 
 
 @dataclass(frozen=True, slots=True)
@@ -82,10 +121,13 @@ class LoadedAdapter:
 
 def _number(value: Any, code: str) -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
-        raise RecallAdapterError(code)
-    number = float(value)
+        raise RecallConfigError(code)
+    try:
+        number = float(value)
+    except OverflowError:
+        raise RecallConfigError(code) from None
     if not math.isfinite(number):
-        raise RecallAdapterError(code)
+        raise RecallConfigError(code)
     return number
 
 
@@ -115,22 +157,43 @@ def parse_entries(config: Mapping[str, Any]) -> tuple[AdapterEntry, ...]:
         if not isinstance(spec, str) or not _SPEC.fullmatch(spec):
             raise RecallAdapterError("bad_factory")
         options = item.get("options", {})
-        if options is None:
-            options = {}
         if not isinstance(options, Mapping) or not all(isinstance(k, str) for k in options):
-            raise RecallAdapterError("bad_options")
+            raise RecallConfigError("bad_options")
         if any(key in options for key in INJECTED_KEYS):
             raise RecallAdapterError("reserved_option")
         weight = _number(item.get("weight", 1.0), "bad_weight")
         if weight < 0:
-            raise RecallAdapterError("bad_weight")
+            raise RecallConfigError("bad_weight")
+        raw_timeout = item.get("timeout_seconds")
         timeout: float | None = None
-        if item.get("timeout_seconds") is not None:
-            timeout = _number(item["timeout_seconds"], "bad_timeout")
-            if not 0 < timeout <= MAX_TIMEOUT_SECONDS:
-                raise RecallAdapterError("bad_timeout")
+        if raw_timeout is not None:
+            if (
+                isinstance(raw_timeout, bool)
+                or not isinstance(raw_timeout, (int, float))
+                or not 0 < raw_timeout <= MAX_TIMEOUT_SECONDS
+            ):
+                raise RecallConfigError("bad_timeout")
+            timeout = float(raw_timeout)
         entries.append(AdapterEntry(spec, dict(options), weight, timeout))
     return tuple(entries)
+
+
+def import_factory(spec: str) -> Callable[..., Any]:
+    """Validate and import an operator-configured ``module:callable`` factory."""
+
+    if not isinstance(spec, str) or not _SPEC.fullmatch(spec):
+        raise RecallAdapterError("bad_factory")
+    module_name, _, attribute = spec.partition(":")
+    try:
+        factory = getattr(importlib.import_module(module_name), attribute)
+    except (KeyboardInterrupt, SystemExit):
+        raise
+    except Exception:  # noqa: BLE001 - import text and tracebacks stay off public exits
+        raise RecallAdapterError("not_importable") from None
+    if not callable(factory):
+        raise RecallAdapterError("not_importable")
+    result: Callable[..., Any] = factory
+    return result
 
 
 def load_adapters(
@@ -139,27 +202,37 @@ def load_adapters(
     root: Path,
     embedder: Any,
     taken: Sequence[str] = (),
+    vault_config: AdapterVaultConfig | None = None,
 ) -> tuple[LoadedAdapter, ...]:
     """Import and build each entry's provider; ``taken`` are names already in use."""
 
     names = set(taken)
     loaded: list[LoadedAdapter] = []
     for entry in entries:
-        module_name, _, attribute = entry.factory.partition(":")
+        factory = import_factory(entry.factory)
         try:
-            factory = getattr(importlib.import_module(module_name), attribute)
-        except (ImportError, AttributeError):
-            raise RecallAdapterError("not_importable") from None
-        if not callable(factory):
-            raise RecallAdapterError("not_importable")
-        settings = {**entry.options, "vault": str(root), "embedder": embedder}
-        try:
-            provider = factory(settings)
+            # Factories may normalize nested values that YAML shares with other sections.
+            settings = {**deepcopy(entry.options), "vault": str(root), "embedder": embedder}
+            if vault_config is not None and getattr(factory, "accepts_vault_config", False) is True:
+                provider = factory(settings, vault_config=vault_config)
+            else:
+                provider = factory(settings)
         except Exception:  # noqa: BLE001 - an adapter's message never reaches the caller
             raise RecallAdapterError("factory_error") from None
-        if not isinstance(provider, RecallProvider):
+        try:
+            provider_ok = isinstance(provider, RecallProvider)
+        except (KeyboardInterrupt, SystemExit):
+            raise
+        except Exception:  # noqa: BLE001 - provider text stays off the public exit
+            raise RecallAdapterError("not_a_provider") from None
+        if not provider_ok:
             raise RecallAdapterError("not_a_provider")
-        name = getattr(provider, "name", None)
+        try:
+            name = getattr(provider, "name", None)
+        except (KeyboardInterrupt, SystemExit):
+            raise
+        except Exception:  # noqa: BLE001 - provider text stays off the public exit
+            raise RecallAdapterError("not_a_provider") from None
         if not isinstance(name, str) or name in names:
             raise RecallAdapterError("duplicate_name")
         names.add(name)
@@ -175,6 +248,7 @@ __all__ = [
     "AdapterEntry",
     "LoadedAdapter",
     "RecallAdapterError",
+    "import_factory",
     "load_adapters",
     "parse_entries",
 ]

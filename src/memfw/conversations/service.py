@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 from memfw.core.repository import Repository
+from memfw.core.vault_yaml import VaultYamlSnapshot
 from memfw.ports.claims import ClaimStager, ClaimVerifier
 
 from .adapter import SqliteStoreSource, checked_location, store_ingestor, store_path
@@ -42,6 +43,7 @@ def open_share(
     store: Path | None = None,
     embedder: Any = None,
     state: Path | Literal[False] | None = None,
+    vault_yaml: VaultYamlSnapshot | None = None,
 ) -> ConversationShare:
     """The share as ``caller`` sees it.
 
@@ -52,7 +54,11 @@ def open_share(
     file outside ``root`` and ``source`` is read).
     """
 
-    config, vault = read_config(root)
+    if vault_yaml is None:
+        config, vault = read_config(root)
+    else:
+        config = Repository._validate_config_mapping(vault_yaml.checked_config())
+        vault = root
     policy = SharePolicy.from_config(config)
     if source is None:
         db = checked_location(store, config, vault=vault) if store else None

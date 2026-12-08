@@ -45,9 +45,11 @@ import math
 import re
 import threading
 import time
-from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, field
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
+from functools import partial
+from itertools import islice
 from typing import Any, Literal, Protocol
 
 from ._ports import (
@@ -76,7 +78,12 @@ _log = logging.getLogger(__name__)
 ProviderStatus = Literal["ok", "unavailable", "timeout", "error", "invalid", "busy"]
 
 DEFAULT_TOTAL_TIMEOUT = 4.0
+# Leave headroom for the platform's rounding when converting to its clock units.
+MAX_WAIT_SECONDS = threading.TIMEOUT_MAX / 2
 MAX_LIMIT = 200
+
+#: True admits an ID. False rejects it. A string also records a private reason.
+CandidateAdmission = Callable[[str], bool | str]
 
 _CODE_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 _VERSION_RE = re.compile(r"^[A-Za-z0-9._:+-]{1,128}$")
@@ -127,6 +134,8 @@ class ProviderReport:
     candidates: int = 0
     invalid: int = 0
     kept: int = 0
+    #: This provider's candidates are subject to request-specific admission.
+    caller_admission: bool = False
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -254,6 +263,9 @@ class RecallResult:
     #: Non-memory results, fused apart from ``hits`` (empty unless a
     #: resolver answered with ``SegmentResolution``s).
     segments: tuple[SegmentHit, ...] = ()
+    _admission_rejections: tuple[tuple[str, str], ...] = field(
+        default=(), repr=False, compare=False,
+    )
 
     @property
     def ids(self) -> list[str]:
@@ -303,11 +315,40 @@ class InflightRegistry:
     registry to all of them.
     """
 
-    __slots__ = ("counts", "lock")
+    __slots__ = ("counts", "lock", "_changed")
 
     def __init__(self) -> None:
         self.lock = threading.Lock()
         self.counts: dict[str, int] = {}
+        self._changed = threading.Condition(self.lock)
+
+    def reserve(
+        self,
+        key: str,
+        limit: int,
+        total_limit: int | None = None,
+        *,
+        deadline: float | None = None,
+    ) -> bool:
+        with self._changed:
+            while self.counts.get(key, 0) >= limit or (
+                total_limit is not None and sum(self.counts.values()) >= total_limit
+            ):
+                if deadline is None:
+                    return False
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return False
+                self._changed.wait(min(remaining, MAX_WAIT_SECONDS))
+            if deadline is not None and time.monotonic() >= deadline:
+                return False
+            self.counts[key] = self.counts.get(key, 0) + 1
+            return True
+
+    def release(self, key: str) -> None:
+        with self._changed:
+            self.counts[key] -= 1
+            self._changed.notify_all()
 
 
 class Coordinator:
@@ -328,6 +369,12 @@ class Coordinator:
         metrics_sink: Callable[[RecallMetrics], None] | None = None,
         inflight: InflightRegistry | None = None,
         admission: Callable[[MemoryMeta | None, FilterPolicy, datetime], Verdict] | None = None,
+        candidate_admit: CandidateAdmission | None = None,
+        candidate_admit_providers: frozenset[str] | None = None,
+        candidate_admit_optional: frozenset[str] | None = None,
+        fanout_limit: int | None = None,
+        deadline_monotonic: float | None = None,
+        source_deadlines: Mapping[str, float] | None = None,
     ) -> None:
         names: list[str] = []
         for provider in providers:
@@ -335,12 +382,18 @@ class Coordinator:
             if provider.name in names:
                 raise ValueError(f"duplicate provider {provider.name!r}")
             names.append(provider.name)
-        if not (isinstance(total_timeout, int | float) and math.isfinite(total_timeout)):
-            raise ValueError("total_timeout must be a finite number")
-        if not total_timeout > 0:
-            raise ValueError("total_timeout must be positive")
+        if (
+            isinstance(total_timeout, bool)
+            or not isinstance(total_timeout, int | float)
+            or not 0 < total_timeout <= MAX_WAIT_SECONDS
+        ):
+            raise ValueError("total_timeout must be positive and within the platform wait limit")
         if fusion is not None and not isinstance(fusion, FusionConfig):
             raise ValueError("fusion must be a FusionConfig")
+        if fanout_limit is not None and (
+            isinstance(fanout_limit, bool) or not isinstance(fanout_limit, int) or fanout_limit < 1
+        ):
+            raise ValueError("fanout_limit must be a positive integer")
         self.providers: dict[str, RecallProvider] = {p.name: p for p in providers}
         self.order: tuple[str, ...] = tuple(names)
         self.resolvers = dict(resolvers)
@@ -350,21 +403,32 @@ class Coordinator:
             raise ValueError("config for unknown provider(s)")
         self.router: Router = router or DefaultRouter()
         self.total_timeout = float(total_timeout)
+        self.deadline_monotonic = deadline_monotonic
+        self.source_deadlines = dict(source_deadlines or {})
         self.rrf_k = rrf_k
         self.fusion: FusionConfig = fusion if fusion is not None else FusionConfig()
         self.clock = clock
         self.timer = timer
         self.metrics_sink = metrics_sink
         self.admission = admission
+        self.candidate_admit = candidate_admit
+        self.candidate_admit_providers = candidate_admit_providers
+        # These providers are filtered with the adapters, but a failed check
+        # does not degrade them or drop their hits.
+        self.candidate_admit_optional = candidate_admit_optional or frozenset()
+        self.fanout_limit = fanout_limit
         self.last_metrics: RecallMetrics | None = None
-        registry = inflight if inflight is not None else InflightRegistry()
-        self._lock = registry.lock
-        self._inflight: dict[str, int] = registry.counts
+        self._registry = inflight if inflight is not None else InflightRegistry()
 
     # -- configuration -------------------------------------------------
 
     def config(self, name: str) -> ProviderConfig:
         return self.configs.get(name) or ProviderConfig()
+
+    def _uses_candidate_admission(self, name: str) -> bool:
+        return self.candidate_admit is not None and (
+            self.candidate_admit_providers is None or name in self.candidate_admit_providers
+        )
 
     def lexical(self) -> frozenset[str]:
         out = set()
@@ -379,18 +443,16 @@ class Coordinator:
     def inflight(self, key: str) -> int:
         """Running workers for ``provider:<name>`` or ``resolver:<kind>``."""
 
-        with self._lock:
-            return self._inflight.get(key, 0)
+        with self._registry.lock:
+            return self._registry.counts.get(key, 0)
 
     # -- workers -------------------------------------------------------
 
     def _spawn(self, key: str, limit: int, call: Callable[[], object]) -> _Slot | None:
         """Start ``call`` in a daemon thread unless ``key`` is at its in-flight limit."""
 
-        with self._lock:
-            if self._inflight.get(key, 0) >= limit:
-                return None
-            self._inflight[key] = self._inflight.get(key, 0) + 1
+        if not self._registry.reserve(key, limit, self.fanout_limit):
+            return None
         slot = _Slot()
 
         def run() -> None:
@@ -400,16 +462,14 @@ class Coordinator:
                 slot.error = exc
             finally:
                 slot.finished_at = self.timer()
-                with self._lock:
-                    self._inflight[key] -= 1
+                self._registry.release(key)
                 slot.done.set()
 
         thread = threading.Thread(target=run, name=f"memfw-recall-{key}", daemon=True)
         try:
             thread.start()
         except BaseException:
-            with self._lock:
-                self._inflight[key] -= 1
+            self._registry.release(key)
             raise
         return slot
 
@@ -423,6 +483,11 @@ class Coordinator:
         limit = min(limit, MAX_LIMIT)
         started = self.timer()
         deadline = started + self.total_timeout
+        if self.deadline_monotonic is not None:
+            deadline = min(deadline, self.deadline_monotonic)
+        # The total budget pays for resolution as well as retrieval. Reserve
+        # a short final window so a hung source cannot discard healthy hits.
+        provider_deadline = deadline - min(0.05, max(0.0, deadline - started) / 10)
         active_order = tuple(name for name in self.order if self.config(name).weight > 0.0)
         active_lexical = frozenset(name for name in self.lexical() if name in active_order)
         decision = self.router.route(query, active_order, lexical=active_lexical)
@@ -431,7 +496,9 @@ class Coordinator:
             for name in decision.providers
             if name in self.providers and self.config(name).weight > 0.0
         )
-        outcomes = self._recall(query, routed, limit=limit, policy=policy, deadline=deadline)
+        outcomes = self._recall(
+            query, routed, limit=limit, policy=policy, deadline=provider_deadline,
+        )
         fatal_mismatch = self._has_fatal_embedder_mismatch(outcomes)
         fallback_reason = ""
         if (
@@ -440,10 +507,12 @@ class Coordinator:
             and not any(item.report.status == "ok" for item in outcomes.values())
         ):
             rest = tuple(name for name in active_order if name not in routed)
-            if rest and self.timer() < deadline:
+            if rest and self.timer() < provider_deadline:
                 fallback_reason = "routed_providers_failed"
                 outcomes.update(
-                    self._recall(query, rest, limit=limit, policy=policy, deadline=deadline)
+                    self._recall(
+                        query, rest, limit=limit, policy=policy, deadline=provider_deadline,
+                    )
                 )
         tried = tuple(name for name in active_order if name in outcomes)
         if self._has_fatal_embedder_mismatch(outcomes):
@@ -454,16 +523,70 @@ class Coordinator:
                 started=started,
             )
         ok = [name for name in tried if outcomes[name].report.status == "ok"]
-        resolutions, resolver_degraded = self._resolve(
-            [candidate for name in ok for candidate in outcomes[name].candidates],
-            deadline=deadline,
-        )
+        candidates = [candidate for name in ok for candidate in outcomes[name].candidates]
+        resolutions, resolver_degraded = self._resolve(candidates, deadline=deadline)
         now = self.clock()
         verdicts: dict[str, Verdict] = {}
         change_event_ids: set[str] = set()
+        affected_sources: set[str] = set()
+        rejected_ids: set[str] = set()
+        admission_rejections: tuple[tuple[str, str], ...] = ()
+        if self.candidate_admit is not None:
+            # Resolve and apply the normal metadata policy before any caller I/O.
+            required_ids: dict[str, None] = {}
+            optional_ids: dict[str, None] = {}
+            required_sources: set[str] = set()
+            optional_sources: set[str] = set()
+            optional_names = self.candidate_admit_optional
+            for candidate in candidates:
+                resolved = resolutions.get((candidate.ref_kind, candidate.ref))
+                if not isinstance(resolved, Resolution):
+                    continue
+                memory_id = resolved.memory_id
+                if memory_id not in verdicts:
+                    verdicts[memory_id] = self._verdict(resolved, policy, now)
+                    if resolved.meta is not None and resolved.meta.is_change_event:
+                        change_event_ids.add(memory_id)
+                if not (
+                    verdicts[memory_id].kept
+                    and self._uses_candidate_admission(candidate.provider)
+                ):
+                    continue
+                if candidate.provider in optional_names:
+                    optional_ids[memory_id] = None
+                    optional_sources.add(candidate.provider)
+                else:
+                    required_ids[memory_id] = None
+                    required_sources.add(candidate.provider)
+            # Adapter ids run first. A shared id must not wait behind a builtin
+            # row that can time out or raise before the adapter is judged.
+            for memory_id in required_ids:
+                optional_ids.pop(memory_id, None)
+            affected_sources = required_sources | optional_sources
+            rejected_ids, admission_rejections, admission_failure = (
+                self._check_candidate_admission(
+                    (*required_ids, *optional_ids),
+                    self.candidate_admit,
+                    deadline=deadline,
+                )
+            )
+            if admission_failure:
+                # Builtin FTS joined the filter so a successful check pages only
+                # eligible hits. A failed check degrades adapters only; builtin
+                # hits stay, and the later row projection applies since/status.
+                resolver_degraded["candidate_admission"] = admission_failure
+                affected_sources -= optional_sources
+                for name in required_sources:
+                    outcomes[name].report = replace(
+                        outcomes[name].report,
+                        status=admission_failure,
+                        reason=f"candidate_admission_{admission_failure}",
+                    )
+                ok = [name for name in ok if name not in required_sources]
         unresolved_refs: set[tuple[str, str]] = set()
         lists: list[tuple[str, list[str]]] = []
         first_candidate: dict[str, Candidate] = {}
+        scores_by_id: dict[str, dict[str, float]] = {}
         segment_verdicts: dict[str, Verdict] = {}
         segment_lists: list[tuple[str, list[str]]] = []
         segment_first: dict[str, tuple[Candidate, SegmentResolution]] = {}
@@ -501,13 +624,14 @@ class Coordinator:
                         and resolution.meta.is_change_event
                     ):
                         change_event_ids.add(memory_id)
-                if not verdict.kept:
+                if not verdict.kept or (name in affected_sources and memory_id in rejected_ids):
                     continue
                 if memory_id not in kept:
                     kept.append(memory_id)
                     first_candidate.setdefault(memory_id, candidate)
-            outcomes[name].report = _with(
-                outcomes[name].report, kept=len(kept) + len(kept_segments)
+                    scores_by_id.setdefault(memory_id, {})[name] = float(candidate.score)
+            outcomes[name].report = replace(
+                outcomes[name].report, kept=len(kept) + len(kept_segments),
             )
             lists.append((name, kept))
             if kept_segments:
@@ -515,6 +639,9 @@ class Coordinator:
         dropped: dict[str, int] = {}
         if unresolved_refs:
             dropped["unresolved"] = len(unresolved_refs)
+        admission_drops = rejected_ids.difference(first_candidate)
+        if admission_drops:
+            dropped["caller_admission"] = len(admission_drops)
         mismatch = 0
         for verdict in verdicts.values():
             if verdict.reason is not None:
@@ -540,13 +667,6 @@ class Coordinator:
             fused = rrf_fuse(
                 lists, weights=weights, item_weights=item_weights, k=self.rrf_k, limit=limit
             )
-        scores_by_id: dict[str, dict[str, float]] = {}
-        for name in ok:
-            for candidate in outcomes[name].candidates:
-                resolution = resolutions.get((candidate.ref_kind, candidate.ref))
-                if isinstance(resolution, Resolution):
-                    per = scores_by_id.setdefault(resolution.memory_id, {})
-                    per.setdefault(name, float(candidate.score))
         fail_closed = not ok
         segments: tuple[SegmentHit, ...] = ()
         if segment_lists and not fail_closed:
@@ -617,7 +737,10 @@ class Coordinator:
                 self.metrics_sink(metrics)
             except Exception:  # noqa: BLE001 - metrics never break a search
                 _log.warning("recall metrics sink failed")
-        return RecallResult(hits=hits, labels=labels, metrics=metrics, segments=segments)
+        return RecallResult(
+            hits=hits, labels=labels, metrics=metrics, segments=segments,
+            _admission_rejections=admission_rejections,
+        )
 
     def _has_fatal_embedder_mismatch(self, outcomes: Mapping[str, _Outcome]) -> bool:
         return any(
@@ -678,6 +801,38 @@ class Coordinator:
             return self.admission(meta, policy, now)
         return evaluate(meta, policy, now=now)
 
+    def _check_candidate_admission(
+        self, identifiers: tuple[str, ...], admit: CandidateAdmission, *, deadline: float,
+    ) -> tuple[set[str], tuple[tuple[str, str], ...], Literal["timeout", "busy", "error"] | None]:
+        if not identifiers:
+            return set(), (), None
+
+        def check() -> dict[str, str | None] | None:
+            rejected: dict[str, str | None] = {}
+            for memory_id in identifiers:
+                if self.timer() >= deadline:
+                    return None
+                decision = admit(memory_id)
+                if decision is not True:
+                    rejected[memory_id] = decision if isinstance(decision, str) else None
+            return rejected
+
+        if self.timer() >= deadline:
+            return set(identifiers), (), "timeout"
+        slot = self._spawn("resolver:candidate_admission", 1, check)
+        if slot is None:
+            return set(identifiers), (), "busy"
+        wait = min(MAX_WAIT_SECONDS, max(0.0, deadline - self.timer()))
+        if not slot.done.wait(wait) or slot.finished_at > deadline:
+            return set(identifiers), (), "timeout"
+        if slot.error is not None:
+            return set(identifiers), (), "error"
+        # A worker that stops mid-batch returns no decisions.
+        if not isinstance(slot.value, dict):
+            return set(identifiers), (), "timeout"
+        reasons = tuple((key, value) for key, value in slot.value.items() if value is not None)
+        return set(slot.value), reasons, None
+
     def _recall(
         self,
         query: str,
@@ -688,56 +843,97 @@ class Coordinator:
         deadline: float,
     ) -> dict[str, _Outcome]:
         outcomes: dict[str, _Outcome] = {}
-        running: list[tuple[str, _Slot, float, float, int]] = []
-        for name in names:
-            provider = self.providers[name]
-            config = self.config(name)
-            began = self.timer()
-            fetch = min(limit * config.overfetch, config.budget.max_candidates)
-            slot = self._spawn(
-                f"provider:{name}",
-                config.max_inflight,
-                _provider_call(provider, query, fetch, config.budget, policy),
-            )
-            if slot is None:
-                outcomes[name] = _Outcome(ProviderReport(name, "busy", "busy"), [])
-                continue
-            running.append((name, slot, began, began + config.budget.timeout_seconds, fetch))
-        for name, slot, began, own_deadline, fetch in running:
-            wait = min(own_deadline, deadline) - self.timer()
-            if not slot.done.wait(timeout=max(0.0, wait)):
-                outcomes[name] = _Outcome(
-                    ProviderReport(name, "timeout", "timeout", self._ms(began)), []
-                )
-                continue
-            latency = max(0.0, slot.finished_at - began) * 1000.0
-            if slot.error is not None:
-                if isinstance(slot.error, ProviderUnavailable):
-                    fallback_code = (
-                        "embedder_mismatch"
-                        if str(slot.error) == "embedder_mismatch"
-                        else "unavailable"
+        ordered = list(names)
+        if self.fanout_limit is None:
+            waves: list[list[str]] = [ordered]
+        else:
+            size = self.fanout_limit
+            waves = [ordered[index : index + size] for index in range(0, len(ordered), size)]
+        for wave in waves:
+            running: list[tuple[str, _Slot, float, float, int, bool]] = []
+            for name in wave:
+                provider = self.providers[name]
+                config = self.config(name)
+                began = self.timer()
+                source_deadline = self.source_deadlines.get(name, deadline)
+                if began >= min(deadline, source_deadline):
+                    outcomes[name] = _Outcome(ProviderReport(name, "timeout", "timeout"), [])
+                    continue
+                caller_admission = self._uses_candidate_admission(name)
+                # Resolve and admit up to this provider's budget before fusion limits the output.
+                max_candidates = config.budget.max_candidates
+                validate: Callable[[object], _Outcome] | None = None
+                if caller_admission:
+                    fetch = max_candidates
+                    validate = partial(
+                        self._validated, name, latency=0.0, fetch=fetch, bounded=True,
                     )
-                    reason = _code(getattr(slot.error, "code", None), fallback_code)
-                    report = ProviderReport(name, "unavailable", reason, latency)
                 else:
-                    report = ProviderReport(name, "error", "exception", latency)
-                outcomes[name] = _Outcome(report, [])
-                continue
-            if isinstance(slot.value, _Unavailable):
-                report = ProviderReport(name, "unavailable", slot.value.reason, latency)
-                outcomes[name] = _Outcome(report, [])
-                continue
-            outcomes[name] = self._validated(name, slot.value, latency, fetch)
+                    fetch = min(limit * config.overfetch, max_candidates)
+                slot = self._spawn(
+                    f"provider:{name}",
+                    config.max_inflight,
+                    _provider_call(
+                        provider, query, fetch, config.budget, policy, validate=validate,
+                    ),
+                )
+                if slot is None:
+                    outcomes[name] = _Outcome(ProviderReport(name, "busy", "busy"), [])
+                    continue
+                own_timeout = min(config.budget.timeout_seconds, MAX_WAIT_SECONDS)
+                cutoff = min(source_deadline, began + own_timeout)
+                running.append((name, slot, began, cutoff, fetch, caller_admission))
+            for name, slot, began, own_deadline, fetch, caller_admission in running:
+                cutoff = min(own_deadline, deadline)
+                wait_seconds = min(MAX_WAIT_SECONDS, max(0.0, cutoff - self.timer()))
+                if not slot.done.wait(timeout=wait_seconds) or slot.finished_at > cutoff:
+                    outcomes[name] = _Outcome(
+                        ProviderReport(name, "timeout", "timeout", self._ms(began)), []
+                    )
+                    continue
+                latency = max(0.0, slot.finished_at - began) * 1000.0
+                if slot.error is not None:
+                    if isinstance(slot.error, ProviderUnavailable):
+                        fallback_code = (
+                            "embedder_mismatch"
+                            if str(slot.error) == "embedder_mismatch"
+                            else "unavailable"
+                        )
+                        reason = _code(getattr(slot.error, "code", None), fallback_code)
+                        report = ProviderReport(name, "unavailable", reason, latency)
+                    else:
+                        report = ProviderReport(name, "error", "exception", latency)
+                    outcomes[name] = _Outcome(report, [])
+                    continue
+                if isinstance(slot.value, _Unavailable):
+                    report = ProviderReport(name, "unavailable", slot.value.reason, latency)
+                    outcomes[name] = _Outcome(report, [])
+                    continue
+                if caller_admission:
+                    assert isinstance(slot.value, _Outcome)
+                    slot.value.report = replace(
+                        slot.value.report, latency_ms=latency, caller_admission=True,
+                    )
+                    outcomes[name] = slot.value
+                else:
+                    outcomes[name] = self._validated(name, slot.value, latency, fetch)
         return outcomes
 
-    def _validated(self, name: str, value: object, latency: float, fetch: int) -> _Outcome:
+    def _validated(
+        self, name: str, value: object, latency: float, fetch: int, *, bounded: bool = False,
+    ) -> _Outcome:
         """Check a provider's return value. Never raises; bad output is ``invalid``."""
 
         try:
             if isinstance(value, str | bytes) or not isinstance(value, Sequence):
                 return _Outcome(ProviderReport(name, "invalid", "not_a_sequence", latency), [])
-            items = list(value)
+            items: Iterable[Any]
+            if bounded:
+                total = len(value)
+                items = islice(value, min(total, fetch))
+            else:
+                items = list(value)
+                total = len(items)
             good: list[Candidate] = []
             invalid = 0
             for item in items:
@@ -750,7 +946,6 @@ class Coordinator:
                     invalid += 1
                     continue
                 good.append(item)
-            total = len(items)
             good = good[:fetch]
             version = _version(getattr(self.providers[name], "projection_version", ""))
         except Exception:  # noqa: BLE001 - hostile return value
@@ -776,6 +971,9 @@ class Coordinator:
             resolver = self.resolvers.get(kind)  # type: ignore[call-overload]
             if resolver is None:
                 continue
+            if self.timer() >= deadline:
+                degraded[kind] = "timeout"
+                continue
             refs = sorted(by_kind[kind])
             slot = self._spawn(f"resolver:{kind}", 1, _resolver_call(resolver, refs))
             if slot is None:
@@ -783,7 +981,10 @@ class Coordinator:
                 continue
             running.append((kind, refs, slot))
         for kind, refs, slot in running:
-            if not slot.done.wait(timeout=max(0.0, deadline - self.timer())):
+            if (
+                not slot.done.wait(timeout=min(MAX_WAIT_SECONDS, max(0.0, deadline - self.timer())))
+                or slot.finished_at > deadline
+            ):
                 degraded[kind] = "timeout"
                 continue
             if slot.error is not None:
@@ -819,8 +1020,10 @@ def _provider_call(
     limit: int,
     budget: RecallBudget,
     policy: FilterPolicy,
+    *,
+    validate: Callable[[object], _Outcome] | None = None,
 ) -> Callable[[], object]:
-    """``available()`` then ``search()``, both inside the bounded worker."""
+    """Wrap availability, search, and optional validation in the bounded worker."""
 
     def call() -> object:
         try:
@@ -831,9 +1034,10 @@ def _provider_call(
             return _Unavailable("availability_error")
         if not availability.available:
             return _Unavailable(_code(availability.reason, "unavailable"))
-        return provider.search(
+        value = provider.search(
             query, limit=limit, budget=budget, tenant=policy.tenant, as_of=policy.as_of
         )
+        return validate(value) if validate is not None else value
 
     return call
 
@@ -870,18 +1074,6 @@ def _segment_hit(
         ranks=item.ranks,
         labels=verdicts[item.memory_id].labels,
         privacy=resolution.privacy,
-    )
-
-
-def _with(report: ProviderReport, *, kept: int) -> ProviderReport:
-    return ProviderReport(
-        report.name,
-        report.status,
-        report.reason,
-        report.latency_ms,
-        report.candidates,
-        report.invalid,
-        kept,
     )
 
 

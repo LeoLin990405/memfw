@@ -84,6 +84,7 @@ from ..core.epistemic import OPEN_QUESTION_TYPE
 from ..core.errors import IntegrityError
 from ..core.markdown_parse import parse_memory_markdown
 from ..core.models import MemoryDocument
+from ..core.vault_yaml import inspect_vault_yaml, read_vault_yaml
 from ..ontology.model import Concept, load_concepts
 from ..ontology.taxonomy import broader_of, narrower_index
 from ..ports.clock import Clock, SystemClock
@@ -181,13 +182,9 @@ privacy_level = _legacy_privacy_level
 
 
 def _legacy_vault_legacy_privacy(root: Path) -> str:
-    """``legacy_privacy_default`` of the vault at ``root``; unreadable → ``local-private``."""
+    """``legacy_privacy_default`` of the vault at ``root``; absent → ``local-private``."""
 
-    try:
-        config = yaml.safe_load((root / "vault.yaml").read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError, yaml.YAMLError):
-        config = None
-    return legacy_default_from_config(config)
+    return legacy_default_from_config(read_vault_yaml(root).checked_config())
 
 vault_legacy_privacy = _legacy_vault_legacy_privacy
 
@@ -513,7 +510,9 @@ class ObsidianProjector:
 def _check_vault(root: Path) -> Path:
     if not root.is_dir():
         raise ValueError("vault root is not a directory")
-    if not (root / "vault.yaml").is_file() and not (root / "events.jsonl").is_file():
+    config = inspect_vault_yaml(root)
+    config.checked_config()
+    if config.generation is None and not (root / "events.jsonl").is_file():
         raise ValueError("not a memfw vault: vault.yaml and events.jsonl are missing")
     if (root / ".pending.json").exists() or (root / ".event-append.pending.json").exists():
         raise ValueError("vault has a pending transaction; run `memfw recover` first")

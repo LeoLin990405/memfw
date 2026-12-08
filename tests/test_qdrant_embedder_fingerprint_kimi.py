@@ -175,7 +175,7 @@ def _concept(
 
 
 def _memory_source(monkeypatch: pytest.MonkeyPatch, *items: Outgoing) -> None:
-    monkeypatch.setattr(qsync, "outgoing", lambda *_args: iter(items))
+    monkeypatch.setattr(qsync, "outgoing", lambda *_args, vault_config=None: iter(items))
 
 
 def _points(fake: FakeQdrant, collection: str) -> dict[str, dict[str, Any]]:

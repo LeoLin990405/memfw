@@ -57,3 +57,44 @@ runtime:
           endpoint: "https://memfw-remote.example.ts.net:8443"
           token_env: "MEMFW_REMOTE_TOKEN"
 ```
+
+## Example `mcp.notes_gateway` configuration (`memfw-mcp --fleet-compat`)
+
+### Option 1: `qmd-http` over local SSH tunnel (recommended)
+
+Forward the remote QMD MCP HTTP port to loopback (e.g.
+`ssh -N -L 127.0.0.1:8181:127.0.0.1:8181 <ssh-host-alias>`), then add to
+`<vault-root>/vault.yaml`:
+
+```yaml
+mcp:
+  fleet_compat: true
+  notes_gateway:
+    factory: "memfw_adapter_remote.notes_gateway:notes_gateway_factory"
+    options:
+      backend: "qmd-http"
+      transport: "ssh-tunnel"
+      endpoint: "http://127.0.0.1:8181/mcp"
+      collection: "<notes-collection>"
+      timeout_seconds: 5.0
+      # clearance defaults to "public,shared" (injected by memfw-mcp when omitted)
+      # legacy_privacy defaults to "local-private"
+    timeout_seconds: 5.0
+```
+
+### Option 2: `ssh-stdin-json`
+
+```yaml
+mcp:
+  fleet_compat: true
+  notes_gateway:
+    factory: "memfw_adapter_remote.notes_gateway:notes_gateway_factory"
+    options:
+      backend: "ssh-stdin-json"
+      transport: "ssh-stdin-json"
+      ssh_binary: "ssh"
+      ssh_args: ["-o", "BatchMode=yes"]
+      ssh_target: "<ssh-host-alias>"
+      collection: "<notes-collection>"
+    timeout_seconds: 5.0
+```

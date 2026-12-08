@@ -3,7 +3,7 @@
   "entries": [
     {
       "path": "CHANGELOG.md",
-      "line": 394,
+      "line": 585,
       "rule": "tailnet_domain",
       "sha256_prefix": "34945e50e15c",
       "reason": "Release notes describing Tailscale MagicDNS domain redaction behavior"
@@ -500,126 +500,126 @@
     },
     {
       "path": "src/memfw/history/redact.py",
-      "line": 107,
+      "line": 116,
       "rule": "secret_private_key",
       "sha256_prefix": "c5f7f6a47fdd",
       "reason": "Production redaction regex matching PEM private-key headers"
     },
     {
       "path": "src/memfw/history/redact.py",
-      "line": 111,
+      "line": 120,
       "rule": "secret_private_key",
       "sha256_prefix": "88bcf82f05e5",
       "reason": "Production redaction regex matching PEM private-key headers"
     },
     {
       "path": "src/memfw/history/redact.py",
-      "line": 123,
+      "line": 132,
       "rule": "secret_sk",
       "sha256_prefix": "d0af45ee64ff",
       "reason": "Production redaction regex matching API key prefixes"
     },
     {
       "path": "src/memfw/history/redact.py",
-      "line": 172,
+      "line": 181,
       "rule": "tailnet_domain",
       "sha256_prefix": "4b062a25ec5b",
       "reason": "Production redaction docstring/comment explaining Tailscale domain masking"
     },
     {
       "path": "src/memfw/history/redact.py",
-      "line": 249,
+      "line": 258,
       "rule": "home_path",
       "sha256_prefix": "6beb107daeb7",
       "reason": "Production redaction regex matching user home directory prefixes"
     },
     {
       "path": "src/memfw/history/redact.py",
-      "line": 615,
+      "line": 625,
       "rule": "tailnet_domain",
       "sha256_prefix": "7282c053f4fc",
       "reason": "Production redaction docstring/comment explaining Tailscale domain masking"
     },
     {
       "path": "src/memfw/meta/review_batch.py",
-      "line": 63,
+      "line": 64,
       "rule": "secret_private_key",
       "sha256_prefix": "6ed90d35fa06",
       "reason": "Production signer verification checking PEM and OpenSSH private-key markers"
     },
     {
       "path": "src/memfw/meta/review_batch.py",
-      "line": 82,
+      "line": 83,
       "rule": "secret_sk",
       "sha256_prefix": "ca1c47330db4",
       "reason": "Production signer verification handling OpenSSH hardware security key types"
     },
     {
       "path": "src/memfw/meta/review_batch.py",
-      "line": 83,
+      "line": 84,
       "rule": "secret_sk",
       "sha256_prefix": "bc20f6598ed8",
       "reason": "Production signer verification handling OpenSSH hardware security key types"
     },
     {
       "path": "src/memfw/meta/review_batch.py",
-      "line": 84,
+      "line": 85,
       "rule": "secret_sk",
       "sha256_prefix": "7bdf470b7105",
       "reason": "Production signer verification handling OpenSSH hardware security key types"
     },
     {
       "path": "src/memfw/meta/review_batch.py",
-      "line": 85,
+      "line": 86,
       "rule": "secret_sk",
       "sha256_prefix": "df8b315d06ef",
       "reason": "Production signer verification handling OpenSSH hardware security key types"
     },
     {
       "path": "src/memfw/meta/review_batch.py",
-      "line": 585,
+      "line": 559,
       "rule": "secret_sk",
       "sha256_prefix": "64c8d3af15bf",
       "reason": "Production signer verification handling OpenSSH hardware security key types"
     },
     {
       "path": "src/memfw/meta/review_batch.py",
-      "line": 606,
+      "line": 580,
       "rule": "secret_sk",
       "sha256_prefix": "e04988b7c371",
       "reason": "Production signer verification handling OpenSSH hardware security key types"
     },
     {
       "path": "src/memfw/meta/review_batch.py",
-      "line": 647,
+      "line": 621,
       "rule": "secret_private_key",
       "sha256_prefix": "b4407e50e9d2",
       "reason": "Production signer verification checking PEM and OpenSSH private-key markers"
     },
     {
       "path": "src/memfw/meta/review_batch.py",
-      "line": 684,
+      "line": 658,
       "rule": "secret_private_key",
       "sha256_prefix": "d546b417dfbc",
       "reason": "Production signer verification checking PEM and OpenSSH private-key markers"
     },
     {
       "path": "src/memfw/meta/review_batch.py",
-      "line": 686,
+      "line": 660,
       "rule": "secret_private_key",
       "sha256_prefix": "021030a69a00",
       "reason": "Production signer verification checking PEM and OpenSSH private-key markers"
     },
     {
       "path": "src/memfw/meta/review_batch.py",
-      "line": 953,
+      "line": 927,
       "rule": "secret_sk",
       "sha256_prefix": "640e2b4ec1b9",
       "reason": "Production signer verification handling OpenSSH hardware security key types"
     },
     {
       "path": "src/memfw/meta/review_batch.py",
-      "line": 1116,
+      "line": 1090,
       "rule": "secret_sk",
       "sha256_prefix": "fe8a00263489",
       "reason": "Production signer verification handling OpenSSH hardware security key types"
@@ -640,7 +640,7 @@
     },
     {
       "path": "src/memfw/notes/index.py",
-      "line": 238,
+      "line": 239,
       "rule": "secret_bearer",
       "sha256_prefix": "01cbc7519cf0",
       "reason": "Production HTTP Authorization header builder using configured runtime API key"
@@ -651,6 +651,13 @@
       "rule": "secret_bearer",
       "sha256_prefix": "01cbc7519cf0",
       "reason": "Production HTTP Authorization header builder using configured runtime API key"
+    },
+    {
+      "path": "src/memfw/okf/lint.py",
+      "line": 297,
+      "rule": "private_tmp",
+      "sha256_prefix": "dbea8ff5feff",
+      "reason": "Docstring explains the generic macOS temporary directory alias for OKF bundles"
     },
     {
       "path": "tests/acceptance/eval_tool_080/test_by_source.py",
@@ -822,14 +829,14 @@
     },
     {
       "path": "tests/standalone/wheel_smoke.py",
-      "line": 764,
+      "line": 807,
       "rule": "tailnet_domain",
       "sha256_prefix": "f726ca5c8f9a",
       "reason": "Synthetic example Tailscale domain fixture in standalone wheel smoke test"
     },
     {
       "path": "tests/standalone/wheel_smoke.py",
-      "line": 765,
+      "line": 808,
       "rule": "private_ipv4",
       "sha256_prefix": "faf123277687",
       "reason": "Synthetic CGNAT test IP fixture in standalone wheel smoke test"
@@ -899,7 +906,7 @@
     },
     {
       "path": "tests/test_adapter_qdrant.py",
-      "line": 444,
+      "line": 525,
       "rule": "private_ipv4",
       "sha256_prefix": "93d3a9b25df8",
       "reason": "Synthetic RFC 1918 non-loopback rejection test fixture in Qdrant adapter test"
@@ -1547,6 +1554,27 @@
       "rule": "private_ipv4",
       "sha256_prefix": "9b9ba63ab15b",
       "reason": "Synthetic RFC 1918 or IPv4-mapped endpoint fixture testing non-loopback rejection"
+    },
+    {
+      "path": "tests/test_gemini3_local_ops_config_separation.py",
+      "line": 583,
+      "rule": "home_path",
+      "sha256_prefix": "fd50d6a31a12",
+      "reason": "Negative assertion regex for personal macOS paths without a concrete account name"
+    },
+    {
+      "path": "tests/test_gemini3_local_ops_config_separation.py",
+      "line": 584,
+      "rule": "home_path",
+      "sha256_prefix": "22da26897b6b",
+      "reason": "Negative assertion regex for personal Linux paths without a concrete account name"
+    },
+    {
+      "path": "tests/test_gemini4_081_holdfix.py",
+      "line": 236,
+      "rule": "private_tmp",
+      "sha256_prefix": "a5b2c98a031a",
+      "reason": "Comment describes the generic macOS alias modeled by a synthetic temporary fixture"
     },
     {
       "path": "tests/test_gemini4_red_green.py",

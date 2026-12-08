@@ -11,8 +11,10 @@ class MemoryTools(GatewayBase):
     """Single-memory tools and the vault summary (built by the Runtime)."""
 
     def get(self, memory_id: str) -> dict[str, Any]:
-        document = self._repo().get(memory_id)
-        self.runtime.require_visible(document)
+        vault_yaml = self.runtime.vault_yaml_snapshot()
+        repository = self.runtime.open_repository(vault_yaml=vault_yaml)
+        document = repository.get(memory_id)
+        self.runtime.require_visible(document, vault_yaml=vault_yaml)
         return {
             "id": document.id,
             "title": document.title,

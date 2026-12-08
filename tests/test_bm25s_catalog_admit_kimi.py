@@ -110,10 +110,10 @@ def test_opt_in_matches_legacy_result_byte_for_byte_at_default_clearance(
 
     monkeypatch.setenv(ENV, "1")
 
-    def legacy_must_not_run(_vault: Path) -> str:
-        raise AssertionError("the catalogue path must not use legacy privacy")
+    def legacy_admission_must_not_run(_clearance: frozenset[str], _privacy: str) -> bool:
+        raise AssertionError("the catalogue path must not use legacy admission")
 
-    monkeypatch.setattr(store, "legacy_privacy", legacy_must_not_run)
+    monkeypatch.setattr(store, "admits", legacy_admission_must_not_run)
     after = corpus_for(monkeypatch, memories)
 
     assert pickle.dumps(after) == pickle.dumps(before)

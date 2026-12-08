@@ -33,8 +33,12 @@ is taken *before* the vault is read, so a write that lands during a rebuild
 leaves the new file stale and the next call rebuilds again; it is taken again
 *after* the file is in place, and a changed log deletes the new file (a purge
 that ran meanwhile may already have dropped the index, and the new file could
-hold its text). No lock is needed. It is never built on a vault without
-proxies.
+hold its text). Temporary databases may be prepared in parallel; publication
+and cleanup of a superseded build share one inter-process lock. A generation
+change after rename, with the event fingerprint unchanged, moves that file
+back to a request-private path under the same lock; the shared index is not
+published. It is never
+built on a vault without proxies.
 
 :func:`drop_proxy_index` deletes the file (``attach purge`` must call it, so
 purged text leaves no copy), and :func:`proxy_index_residue` counts what it
@@ -48,6 +52,7 @@ import json
 import os
 import secrets
 import sqlite3
+import time
 from collections.abc import Callable, Iterable
 from contextlib import closing
 from dataclasses import dataclass
@@ -55,19 +60,29 @@ from datetime import date, datetime
 from pathlib import Path
 from typing import Any, Final
 
+from filelock import FileLock, Timeout
+
 from ..attachments.proxies import (
     PROXY_INDEX_KIND,
     ProxyRecord,
     drop_proxy_index_file,
+    orphan_private_sidecars,
+    private_index_in_use,
+    private_index_paths,
     proxy_index_file,
     proxy_log,
+    refresh_private_index_lease,
+    register_live_private_index,
+    release_live_private_index,
 )
 from ..attachments.records import AttachmentRecord
 from ..core.errors import IntegrityError, MemfwError, NotFoundError
 from ..core.local_data import VaultIdentity, ensure_private_dir, vault_identity
 from ..core.models import ATTACHMENT_EVENT_KINDS, Event, EventKind
 from ..core.repository import Repository
+from ..core.vault_yaml import VaultYamlSnapshot
 from ..ports.fts import run_fts_match
+from ..ports.vault_yaml_io import inspect_generation
 from .fts_terms import (
     fts_query_from_terms,
     jieba_segmenter,
@@ -112,8 +127,16 @@ def proxy_index_residue(
     """
 
     path = proxy_index_path(repository, home=home)
-    if not path.is_file():
-        return 0
+    total = _proxy_index_residue_at(path, attachment_id) if path.is_file() else 0
+    for private in private_index_paths(path):
+        if private.is_file() and not private_index_in_use(private):
+            total += _proxy_index_residue_at(private, attachment_id)
+    for sidecar in orphan_private_sidecars(path):
+        total += _proxy_index_residue_at(sidecar, attachment_id)
+    return total
+
+
+def _proxy_index_residue_at(path: Path, attachment_id: str) -> int:
     try:
         with closing(sqlite3.connect(f"file:{path}?mode=ro", uri=True)) as connection:
             rows = connection.execute(
@@ -254,6 +277,29 @@ class ProxyIndex:
 
     def __init__(self, path: Path) -> None:
         self.path = Path(path)
+        self.ephemeral: Path | None = None
+
+    def serving_path(self) -> Path:
+        """The shared index, or this request's unpublished temporary index."""
+
+        return self.ephemeral if self.ephemeral is not None else self.path
+
+    def discard_ephemeral(self) -> None:
+        """Delete the unpublished temporary index, if this request still holds one.
+
+        A failed delete keeps the path for a later purge, recover, or search.
+        """
+
+        temporary = self.ephemeral
+        self.ephemeral = None
+        if temporary is None:
+            return
+        release_live_private_index(temporary)
+        try:
+            temporary.unlink(missing_ok=True)
+        except OSError:
+            # The request is over. The next cleanup can retry this file.
+            return
 
     def meta(self) -> dict[str, str] | None:
         """The ``proxy_meta`` rows; ``None`` without a readable current-schema file."""
@@ -292,7 +338,9 @@ class ProxyIndex:
         expected = _built_for(proxy_fingerprint(events, vault_id=vault_id), today)
         return meta.get("fingerprint") == expected
 
-    def rebuild(self, repository: Repository, *, today: date) -> int:
+    def rebuild(
+        self, repository: Repository, *, today: date, vault_yaml: VaultYamlSnapshot | None = None,
+    ) -> int:
         """Write a complete replacement (no vault lock); returns the segment count.
 
         The fingerprint is read before the proxies: a write that lands while
@@ -305,20 +353,40 @@ class ProxyIndex:
         never write back text a purge removed.
         """
 
-        ensure_private_dir(self.path.parent)
+        self.discard_ephemeral()
         temporary = self.path.with_name(f".{self.path.name}.{secrets.token_hex(8)}.tmp")
         # The identity and the fingerprint are read before the proxies.
-        identity = vault_identity(repository)
+        config = None if vault_yaml is None else vault_yaml.checked_config() or {}
+        identity = vault_identity(repository, config=config)
         fingerprint = _built_for(
-            proxy_fingerprint(repository.events(), vault_id=_vault_id(repository)), today
+            proxy_fingerprint(repository.events(), vault_id=identity.vault_id), today
         )
+
+        def events_current() -> bool:
+            current_id = _vault_id(repository) if vault_yaml is None else identity.vault_id
+            current = proxy_fingerprint(repository.events(), vault_id=current_id)
+            return _built_for(current, today) == fingerprint
+
+        def generation_current() -> bool:
+            if vault_yaml is None:
+                return True
+            return inspect_generation(repository.root) == (vault_yaml.generation, "")
+
         rows = active_proxies(repository, today=today)
         tokenizer = "trigram" if _supports_trigram() else "unicode61"
         segment: Callable[[str], list[str]] | None = (
             None if tokenizer == "trigram" else jieba_segmenter()
         )
+        ensure_private_dir(self.path.parent, vault_root=repository.root)
         connection: sqlite3.Connection | None = None
+        private_held: Path | None = None
         try:
+            # The ``.live`` mark exists before the SQLite name. Another process's
+            # search can otherwise unlink an open temp: on macOS that removes the
+            # directory entry, and the later replace fails. A lost claim stops
+            # this build instead of taking the other process's file.
+            if not register_live_private_index(temporary):
+                raise RuntimeError("proxy_index_lease_lost")
             os.close(os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
             connection = sqlite3.connect(temporary)
             connection.execute("PRAGMA journal_mode=DELETE")
@@ -336,6 +404,7 @@ class ProxyIndex:
                 f"fts5(ref UNINDEXED, text, tokenize='{tokenizer}')"
             )
             count = 0
+            lease_beat = time.monotonic()
             for record, attachment in rows:
                 level = record.effective_level(attachment)
                 for index, item in enumerate(record.segments, start=1):
@@ -360,6 +429,10 @@ class ProxyIndex:
                         "INSERT INTO proxy_segments (ref, text) VALUES (?,?)", (ref, searchable)
                     )
                     count += 1
+                    now = time.monotonic()
+                    if now - lease_beat >= 30:
+                        refresh_private_index_lease(temporary)
+                        lease_beat = now
             connection.executemany(
                 "INSERT INTO proxy_meta VALUES (?,?)",
                 [
@@ -375,24 +448,62 @@ class ProxyIndex:
             os.chmod(temporary, 0o600)
             with temporary.open("rb") as stream:
                 os.fsync(stream.fileno())
-            os.replace(temporary, self.path)
+            # Builders prepare separate SQLite files. Only publication is serialized:
+            # a superseded builder must finish its cleanup before its successor renames.
+            # Refresh while waiting so a long lock queue cannot expire the mark.
+            while True:
+                refresh_private_index_lease(temporary)
+                try:
+                    with FileLock(f"{self.path}.publish.lock", timeout=30, mode=0o600):
+                        refresh_private_index_lease(temporary)
+                        events_ok = events_current()
+                        generation_ok = generation_current()
+                        if events_ok and generation_ok:
+                            os.replace(temporary, self.path)
+                            release_live_private_index(temporary)
+                            if events_current() and generation_current():
+                                return count
+                            if events_current() and vault_yaml is not None and count > 0:
+                                # The YAML generation moved after rename. The events did
+                                # not, so answer this request from a private file and
+                                # do not leave that generation on the shared path.
+                                private = self.path.with_name(
+                                    f".{self.path.name}.{secrets.token_hex(8)}.private"
+                                )
+                                if not register_live_private_index(private):
+                                    raise RuntimeError("proxy_index_lease_lost")
+                                private_held = private
+                                os.replace(self.path, private)
+                                self.ephemeral = private
+                                private_held = None
+                                return count
+                            # Purge appends its event before dropping the index. A purge
+                            # between the first check and rename must not leave its text
+                            # behind.
+                            for suffix in ("", "-wal", "-shm", "-journal"):
+                                Path(f"{self.path}{suffix}").unlink(missing_ok=True)
+                            return 0
+                        # The accepted request's YAML moved, but the events did not.
+                        # Answer from the temporary index and leave the shared file alone.
+                        if events_ok and vault_yaml is not None and count > 0:
+                            if not register_live_private_index(temporary):
+                                raise RuntimeError("proxy_index_lease_lost")
+                            self.ephemeral = temporary
+                            return count
+                        release_live_private_index(temporary)
+                        temporary.unlink()
+                        return 0
+                except Timeout:
+                    continue
         except BaseException:
             if connection is not None:
                 connection.close()
+            self.discard_ephemeral()
+            release_live_private_index(temporary)
             temporary.unlink(missing_ok=True)
+            if private_held is not None:
+                release_live_private_index(private_held)
             raise
-        # A purge (or any attachment/proxy write) that landed while this ran
-        # may have dropped the index already; the file just written would
-        # then hold text the purge removed. Purge appends its event before it
-        # drops the index, so re-reading the log here catches every ordering.
-        after = _built_for(
-            proxy_fingerprint(repository.events(), vault_id=_vault_id(repository)), today
-        )
-        if after != fingerprint:
-            for suffix in ("", "-wal", "-shm", "-journal"):
-                Path(f"{self.path}{suffix}").unlink(missing_ok=True)
-            return 0
-        return count
 
     def search(
         self,
@@ -405,7 +516,8 @@ class ProxyIndex:
         """Matching segments in this tenant whose level the clearance admits, best first."""
 
         needle = query.strip()
-        if not needle or limit < 1 or not self.path.is_file():
+        path = self.serving_path()
+        if not needle or limit < 1 or not path.is_file():
             return []
         if clearance is not None:
             levels = sorted(level for level in clearance if level != "unknown")
@@ -418,7 +530,7 @@ class ProxyIndex:
         columns = (
             "r.ref, r.proxy_id, r.n, r.attachment_id, r.kind, r.locator, r.coverage, r.privacy"
         )
-        with closing(sqlite3.connect(f"file:{self.path}?mode=ro", uri=True)) as connection:
+        with closing(sqlite3.connect(f"file:{path}?mode=ro", uri=True)) as connection:
             tokenizer = str(
                 connection.execute("SELECT value FROM proxy_meta WHERE key='tokenizer'").fetchone()[
                     0
@@ -485,7 +597,8 @@ def _built_for(fingerprint: str, today: date) -> str:
 
 
 def ensure_proxy_index(
-    repository: Repository, *, now: datetime, home: Path | None = None
+    repository: Repository, *, now: datetime, home: Path | None = None,
+    vault_yaml: VaultYamlSnapshot | None = None,
 ) -> ProxyIndex | None:
     """The vault's proxy index, rebuilt when stale; ``None`` when the vault has no proxies.
 
@@ -498,13 +611,17 @@ def ensure_proxy_index(
         return None
     index = ProxyIndex(proxy_index_path(repository, home=home))
     today = now.date()
-    if not index.is_current(
-        events,
-        today=today,
-        vault_id=_vault_id(repository),
-        identity=vault_identity(repository),
-    ):
-        index.rebuild(repository, today=today)
+    config = None if vault_yaml is None else vault_yaml.checked_config() or {}
+    identity = vault_identity(repository, config=config)
+    if not index.is_current(events, today=today, vault_id=identity.vault_id, identity=identity):
+        count = index.rebuild(repository, today=today, vault_yaml=vault_yaml)
+        if index.ephemeral is not None:
+            return index
+        if vault_yaml is not None and not count and not index.is_current(
+            events, today=today, vault_id=identity.vault_id, identity=identity,
+        ):
+            # A superseded build may leave an older, unrelated projection at this path.
+            return None
     return index
 
 

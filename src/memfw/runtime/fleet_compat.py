@@ -10,6 +10,8 @@ path-traversal and symlink guards, no-existence-oracle ``not found`` errors,
 
 from __future__ import annotations
 
+import errno
+import functools
 import hashlib
 import json
 import math
@@ -22,10 +24,10 @@ import time
 import uuid
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, date, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import yaml
 
@@ -55,6 +57,7 @@ from memfw.ports.privacy import (
     admits,
     effective_level,
     legacy_default,
+    legacy_default_from_config,
     strictest,
 )
 from memfw.projection import (
@@ -78,12 +81,62 @@ from memfw.recall.policy import (
 from memfw.related import RelatedIndex
 from memfw.retrieval import health
 from memfw.runtime.memories import vault_status
-from memfw.runtime.recall_adapters import RecallAdapterError
+from memfw.runtime.notes_gateway_loader import (
+    DEFAULT_NOTES_GATEWAY_TIMEOUT_SECONDS,
+    BoundedGatewayRunner,
+    NotesGatewayState,
+    PendingGatewayCall,
+)
+from memfw.runtime.recall_adapters import RecallAdapterError, public_config_token
+from memfw.runtime.recall_wiring import RecallConfigError, RecallWiring
 from memfw.runtime.usage import env_switch
+from memfw.runtime.vault_yaml import (
+    UniqueSafeLoader,
+    VaultYamlReadError,
+    VaultYamlSnapshot,
+    read_vault_yaml,
+)
 from memfw.searchable import CHANGE_EVENT_KIND, PROGRESS_INTENT, is_change_event
 
 FLEET_COMPAT_ENV = "MEMFW_MCP_FLEET_COMPAT"
+FLEET_APP_ENV = "FLEET_MEMORY_APP"
 SESSION_ID_ENV = "MEMFW_SESSION_ID"
+
+DEFAULT_LEGACY_PATH_PREFIXES: tuple[str, ...] = (
+    "fleet-memory/",
+    "fleet-memory-legacy/",
+)
+_CANDIDATES_EXCLUDED_DIRS = frozenset({"approved", "rejected"})
+DEFAULT_COMPAT_APP_ALIASES: dict[str, str] = {
+    "claude-code": "claude",
+    "claude-desktop": "claude",
+    "claude-ai": "claude",
+    "claude-cli": "claude",
+    "claude code": "claude",
+    "codex-cli": "codex",
+    "openai-codex": "codex",
+    "cursor-agent": "cursor",
+    "cursor-app": "cursor-ide",
+    "cursor-desktop": "cursor-ide",
+    "kimi-cli": "kimi",
+    "kimi-app": "kimi-desktop",
+    "dsh": "deepseek",
+    "deepseek-cli": "deepseek",
+    "mmx": "minimax",
+    "zcode": "glm",
+    "zhipu": "glm",
+    "step": "stepfun",
+    "stepcode": "stepfun",
+    "gemini-cli": "gemini",
+    "agy": "antigravity",
+    "antigravity-cli": "antigravity",
+    "antigravity-ide": "antigravity",
+    "jetski": "antigravity",
+    "qwen-code": "qwen",
+    "typeless-app": "typeless",
+    "grok-cli": "grok",
+    "opencode-cli": "opencode",
+}
 
 _APP_RE = re.compile(r"^[a-z0-9][a-z0-9_.-]{0,63}$")
 _MEM_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$")
@@ -124,7 +177,6 @@ _MAX_FM_LINES = 200
 _MAX_MEMORY_FILE_BYTES = 2 * 1024 * 1024
 _MAX_NOTE_HEADER_BYTES = 64 * 1024
 _MAX_NOTE_EXPLORE_BYTES = 300 * 1024
-_MAX_VAULT_YAML_BYTES = 1024 * 1024
 _MAX_META_INDEX_BYTES = 32 * 1024 * 1024
 _MAX_PROPOSAL_JSON_BYTES = 256 * 1024
 _MAX_CONCEPT_BYTES = 256 * 1024
@@ -137,6 +189,7 @@ _VALID_COMPAT_CLEARANCE = frozenset({"public", "shared", "fleet", "local-private
 _VALID_RECALL_INTENTS = frozenset({"fact", "decision", "progress", "knowledge", "any"})
 _VALID_NOTES_SOURCES = frozenset({"auto", "qmd", "memfw", "local", "groove"})
 _VALID_AUTO_SOURCES = frozenset({"memfw", "qmd", "local"})
+_VAULT_CONFIG_READ_ERRORS = frozenset({"config_too_large", "config_unreadable"})
 _VALID_PROPOSE_LIFECYCLES = frozenset({"active", "superseded", "retired"})
 _VALID_OKF_STATUSES = frozenset({"pending", "approved", "rejected", "deployed"})
 
@@ -239,35 +292,6 @@ def _regular_fd_under_root(path: Path, resolved_root: Path) -> Iterator[int]:
                 pass
 
 
-class _DuplicateYamlKeyError(ValueError):
-    pass
-
-
-class _UniqueSafeLoader(yaml.SafeLoader):
-    """YAML SafeLoader rejecting duplicate mapping keys at any nesting depth."""
-
-
-def _unique_mapping(
-    loader: yaml.SafeLoader, node: yaml.nodes.MappingNode, deep: bool = False
-) -> dict[Any, Any]:
-    loader.flatten_mapping(node)
-    mapping: dict[Any, Any] = {}
-    for key_node, value_node in node.value:
-        key = loader.construct_object(key_node, deep=deep)
-        try:
-            exists = key in mapping
-        except TypeError as exc:
-            raise _DuplicateYamlKeyError("unhashable frontmatter key") from exc
-        if exists:
-            raise _DuplicateYamlKeyError(f"duplicate frontmatter key: {key}")
-        mapping[key] = loader.construct_object(value_node, deep=deep)
-    return mapping
-
-
-_UniqueSafeLoader.add_constructor(
-    yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG, _unique_mapping
-)
-
 _HOSTILE_READ_ERRORS = (
     OSError,
     ValueError,
@@ -275,7 +299,6 @@ _HOSTILE_READ_ERRORS = (
     UnicodeDecodeError,
     RecursionError,
     yaml.YAMLError,
-    _DuplicateYamlKeyError,
 )
 
 
@@ -343,18 +366,153 @@ def validate_compat_app_name(app: str) -> str:
     return norm
 
 
-def _read_vault_yaml_safe(root: Path) -> dict[str, Any] | None:
-    """Read ``<root>/vault.yaml`` safely without ``yaml.safe_load``."""
+def load_compat_app_aliases(
+    root: Path, *, snapshot: VaultYamlSnapshot | None = None,
+) -> dict[str, str]:
+    """Return built-in public client aliases merged with safe ``mcp.app_aliases``."""
 
-    vault_yaml = Path(root).expanduser() / "vault.yaml"
-    try:
-        raw = _open_regular_under_root(
-            vault_yaml, Path(root).expanduser(), max_bytes=_MAX_VAULT_YAML_BYTES
-        )
-        parsed = yaml.load(raw.decode("utf-8"), Loader=_UniqueSafeLoader)
-    except _HOSTILE_READ_ERRORS:
-        return None
-    return dict(parsed) if isinstance(parsed, Mapping) else None
+    merged = dict(DEFAULT_COMPAT_APP_ALIASES)
+    mcp = _read_mcp_config(root) if snapshot is None else snapshot.mcp
+    raw_aliases = mcp.get("app_aliases")
+    if not isinstance(raw_aliases, Mapping):
+        return merged
+    for raw_key, raw_target in raw_aliases.items():
+        if not isinstance(raw_key, str) or not isinstance(raw_target, str):
+            continue
+        if (
+            "\x00" in raw_key
+            or _CTRL_CHARS_RE.search(raw_key)
+            or ".." in raw_key
+            or "/" in raw_key
+            or "\\" in raw_key
+        ):
+            continue
+        if (
+            "\x00" in raw_target
+            or _CTRL_CHARS_RE.search(raw_target)
+            or ".." in raw_target
+            or "/" in raw_target
+            or "\\" in raw_target
+        ):
+            continue
+        key = raw_key.strip().lower()
+        target = raw_target.strip().lower()
+        if not key or key.startswith("-") or key == "operator":
+            continue
+        if (
+            not target
+            or target.startswith("-")
+            or target == "operator"
+            or not _APP_RE.fullmatch(target)
+        ):
+            continue
+        merged[key] = target
+    return merged
+
+
+def normalize_compat_app_name(
+    app: str,
+    *,
+    aliases: Mapping[str, str] | None = None,
+    root: Path | None = None,
+) -> str:
+    """Validate and alias-normalize a Fleet compat caller app name.
+
+    Rejects ``operator`` before and after alias lookup so aliases can never
+    escalate to or bypass ``operator``.
+    """
+
+    if not isinstance(app, str):
+        raise ValueError("caller app must be a string")
+    if "\x00" in app or _CTRL_CHARS_RE.search(app) or ".." in app or "/" in app or "\\" in app:
+        raise ValueError("invalid caller app")
+    norm = app.strip().lower()
+    if not norm:
+        return ""
+    if norm.startswith("-") or norm == "operator":
+        raise ValueError("'operator' and dash-prefixed names are rejected for caller app")
+    alias_map: Mapping[str, str]
+    if aliases is not None:
+        alias_map = aliases
+    elif root is not None:
+        alias_map = load_compat_app_aliases(root)
+    else:
+        alias_map = DEFAULT_COMPAT_APP_ALIASES
+    mapped = alias_map.get(norm, norm)
+    if (
+        not isinstance(mapped, str)
+        or mapped.startswith("-")
+        or mapped == "operator"
+        or not _APP_RE.fullmatch(mapped)
+    ):
+        raise ValueError("invalid caller app")
+    return mapped
+
+
+def resolve_compat_startup_app(
+    explicit: str | None,
+    root: Path,
+    environ: Mapping[str, str] | None = None,
+    *,
+    aliases: Mapping[str, str] | None = None,
+) -> str:
+    """Resolve startup caller app: ``explicit > MEMFW_APP > FLEET_MEMORY_APP`` with aliases."""
+
+    env = os.environ if environ is None else environ
+    if explicit is not None:
+        raw = explicit
+    else:
+        memfw_app = env.get("MEMFW_APP", "")
+        raw = memfw_app if memfw_app.strip() else env.get(FLEET_APP_ENV, "")
+    return normalize_compat_app_name(raw, aliases=aliases, root=root)
+
+
+def load_compat_legacy_path_prefixes(
+    root: Path, *, vault_yaml: VaultYamlSnapshot | None = None,
+) -> tuple[str, ...]:
+    """Return default legacy collection prefixes merged with ``mcp.legacy_path_prefixes``."""
+
+    prefixes: set[str] = set(DEFAULT_LEGACY_PATH_PREFIXES)
+    mcp_config = _read_mcp_config(root) if vault_yaml is None else vault_yaml.mcp
+    raw_prefixes = mcp_config.get("legacy_path_prefixes")
+    if not isinstance(raw_prefixes, (list, tuple)):
+        return tuple(sorted(prefixes, key=lambda p: (-len(p), p)))
+    for item in raw_prefixes:
+        if not isinstance(item, str) or "\x00" in item or _CTRL_CHARS_RE.search(item):
+            continue
+        trimmed = item.strip().rstrip("/")
+        if not trimmed or trimmed == "memories":
+            continue
+        try:
+            cleaned, _ = _check_safe_rel_path(trimmed, allow_fleet_prefix=False)
+        except ValueError:
+            continue
+        if cleaned and cleaned != "memories":
+            prefixes.add(f"{cleaned}/")
+    return tuple(sorted(prefixes, key=lambda p: (-len(p), p)))
+
+
+def _read_vault_yaml_safe(
+    root: Path, snapshot: VaultYamlSnapshot | None = None,
+) -> dict[str, Any]:
+    """Read a configuration mapping, preserving the fixed read diagnostic."""
+
+    snapshot = read_vault_yaml(root) if snapshot is None else snapshot
+    return snapshot.checked_config() or {}
+
+
+def _read_mcp_config(root: Path) -> Mapping[str, Any]:
+    return read_vault_yaml(root).mcp
+
+
+def fleet_compat_override(
+    explicit: bool | None, environ: Mapping[str, str] | None = None,
+) -> bool | None:
+    """Return the command-line or environment setting ahead of vault configuration."""
+
+    if explicit is not None:
+        return bool(explicit)
+    return env_switch(os.environ if environ is None else environ, FLEET_COMPAT_ENV)
 
 
 def resolve_fleet_compat(
@@ -362,37 +520,12 @@ def resolve_fleet_compat(
     root: Path,
     environ: Mapping[str, str] | None = None,
 ) -> bool:
-    """Resolve ``fleet_compat`` using ``explicit > MEMFW_MCP_FLEET_COMPAT > vault.yaml > False``.
+    """Resolve ``fleet_compat`` using ``explicit > MEMFW_MCP_FLEET_COMPAT > vault.yaml > False``."""
 
-    Never triggers any YAML loader on default vaults where ``fleet_compat`` does
-    not appear in ``<root>/vault.yaml``.
-    """
-
-    if explicit is not None:
-        return bool(explicit)
-    env = os.environ if environ is None else environ
-    env_val = env_switch(env, FLEET_COMPAT_ENV)
-    if env_val is not None:
-        return env_val
-    vault_yaml = Path(root).expanduser() / "vault.yaml"
-    try:
-        raw = _open_regular_under_root(
-            vault_yaml, Path(root).expanduser(), max_bytes=_MAX_VAULT_YAML_BYTES
-        )
-    except (OSError, ValueError):
-        return False
-    if b"fleet_compat" not in raw:
-        return False
-    try:
-        parsed = yaml.load(raw.decode("utf-8"), Loader=_UniqueSafeLoader)
-    except _HOSTILE_READ_ERRORS:
-        return False
-    if not isinstance(parsed, Mapping):
-        return False
-    mcp = parsed.get("mcp")
-    if not isinstance(mcp, Mapping):
-        return False
-    return mcp.get("fleet_compat") is True
+    override = fleet_compat_override(explicit, environ)
+    if override is not None:
+        return override
+    return _read_mcp_config(root).get("fleet_compat") is True
 
 
 # ---------------------------------------------------------------------------
@@ -518,7 +651,10 @@ def _check_optional_finite_number(val: Any, field: str) -> float | None:
         return None
     if isinstance(val, bool) or not isinstance(val, (int, float)):
         raise ValueError(f"{field} must be a finite number")
-    num = float(val)
+    try:
+        num = float(val)
+    except OverflowError as exc:
+        raise ValueError(f"{field} must be a finite number") from exc
     if not math.isfinite(num):
         raise ValueError(f"{field} must be a finite number")
     return num
@@ -820,16 +956,16 @@ def _parse_live_memory_markdown(
     if fm_text.lstrip().startswith("{"):
         raise ValueError("flow-map frontmatter is rejected")
     if fm_text.strip():
-        for token in yaml.scan(fm_text, Loader=_UniqueSafeLoader):
+        for token in yaml.scan(fm_text, Loader=UniqueSafeLoader):
             if isinstance(token, (yaml.AliasToken, yaml.AnchorToken)):
                 raise ValueError("YAML aliases/anchors are not allowed")
-        node = yaml.compose(fm_text, Loader=_UniqueSafeLoader)
+        node = yaml.compose(fm_text, Loader=UniqueSafeLoader)
         if node is None:
             parsed: Any = {}
         else:
             if not isinstance(node, yaml.MappingNode) or node.flow_style:
                 raise ValueError("frontmatter must be a block YAML mapping")
-            parsed = yaml.load(fm_text, Loader=_UniqueSafeLoader)
+            parsed = yaml.load(fm_text, Loader=UniqueSafeLoader)
     else:
         parsed = {}
     if not isinstance(parsed, dict):
@@ -908,8 +1044,11 @@ def _find_memory_by_fleet_path(
         tags = loaded.frontmatter.get("tags") or []
         if isinstance(tags, list) and target_tag in [str(t) for t in tags]:
             return loaded
-    except _HOSTILE_READ_ERRORS:
-        pass
+    except FileNotFoundError as exc:
+        if not _is_enoent_error(exc):
+            raise
+    except _HOSTILE_READ_ERRORS as exc:
+        raise FileNotFoundError("not found") from exc
     try:
         entries = sorted(os.scandir(memories_dir), key=lambda e: e.name)
     except OSError:
@@ -936,20 +1075,58 @@ def _find_memory_by_fleet_path(
     return None
 
 
-def _resolve_memory_by_path(
-    raw_path: Any, resolved_root: Path, *, legacy_privacy: str
-) -> _LiveMemory:
-    """Resolve ``memories/<id>.md``, ``<id>.md``, ``fleet_path:<rel>``, or ``<rel>``."""
+def _is_enoent_error(exc: BaseException) -> bool:
+    """True when ``exc`` or any chained ``__cause__`` is an ``ENOENT`` OS error."""
 
-    try:
-        cleaned, had_fleet = _check_safe_rel_path(raw_path, allow_fleet_prefix=True)
-    except ValueError as exc:
-        raise FileNotFoundError("not found") from exc
+    cur: BaseException | None = exc
+    seen: set[int] = set()
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        if getattr(cur, "errno", None) == errno.ENOENT:
+            return True
+        cur = cur.__cause__
+    return False
+
+
+def _filename_dash_underscore_variants(rel: str) -> tuple[str, ...]:
+    """Return safe ``-`` <-> ``_`` filename fallback variants for ``rel``."""
+
+    parts = rel.split("/")
+    fname = parts[-1]
+    if not fname or fname.startswith("-"):
+        return ()
+    parent = "/".join(parts[:-1])
+    raw_names = (
+        fname.replace("-", "_"),
+        fname.replace("_", "-"),
+        fname.translate(str.maketrans("-_", "_-")),
+    )
+    variants: list[str] = []
+    seen: set[str] = {fname}
+    for cand_name in raw_names:
+        if not cand_name or cand_name.startswith("-") or cand_name in seen:
+            continue
+        seen.add(cand_name)
+        joined = f"{parent}/{cand_name}" if parent else cand_name
+        try:
+            safe_joined, _ = _check_safe_rel_path(joined, allow_fleet_prefix=False)
+        except ValueError:
+            continue
+        variants.append(safe_joined)
+    return tuple(variants)
+
+
+def _resolve_single_memory_candidate(
+    cleaned: str,
+    *,
+    had_fleet: bool,
+    resolved_root: Path,
+    legacy_privacy: str,
+) -> _LiveMemory | None:
+    """Resolve one validated relative path without weakening ``O_NOFOLLOW`` or hostile checks."""
+
     if had_fleet:
-        found = _find_memory_by_fleet_path(resolved_root, cleaned, legacy_privacy)
-        if found is None:
-            raise FileNotFoundError("not found")
-        return found
+        return _find_memory_by_fleet_path(resolved_root, cleaned, legacy_privacy)
     memories_dir = resolved_root / "memories"
     mem_id: str | None = None
     if cleaned.startswith("memories/") and cleaned.endswith(".md"):
@@ -961,16 +1138,82 @@ def _resolve_memory_by_path(
         if _MEM_ID_RE.fullmatch(stem):
             mem_id = stem
     if mem_id is not None:
-        return _inspect_live_memory_file(
-            memories_dir / f"{mem_id}.md",
-            resolved_root,
+        try:
+            return _inspect_live_memory_file(
+                memories_dir / f"{mem_id}.md",
+                resolved_root,
+                legacy_privacy=legacy_privacy,
+                expected_id=mem_id,
+            )
+        except FileNotFoundError as exc:
+            if not _is_enoent_error(exc):
+                raise
+    return _find_memory_by_fleet_path(resolved_root, cleaned, legacy_privacy)
+
+
+def _resolve_memory_by_path(
+    raw_path: Any,
+    resolved_root: Path,
+    *,
+    legacy_privacy: str,
+    legacy_prefixes: Sequence[str] | None = None,
+) -> _LiveMemory:
+    """Resolve ``memories/<id>.md``, ``<id>.md``, ``fleet_path:<rel>``, or ``<rel>``.
+
+    Supports stripping configurable legacy collection prefixes (default
+    ``fleet-memory/`` and ``fleet-memory-legacy/``) and ``-`` <-> ``_`` filename
+    fallback on genuine ``ENOENT`` miss only. Never weakens ``O_NOFOLLOW``,
+    traversal rejection, hostile frontmatter rejection, or no-existence-oracle
+    ``not found`` errors.
+    """
+
+    try:
+        cleaned, had_fleet = _check_safe_rel_path(raw_path, allow_fleet_prefix=True)
+    except ValueError as exc:
+        raise FileNotFoundError("not found") from exc
+
+    effective_prefixes = (
+        DEFAULT_LEGACY_PATH_PREFIXES
+        if legacy_prefixes is None
+        else tuple(sorted(set(legacy_prefixes), key=lambda p: (-len(p), p)))
+    )
+    bases: list[tuple[str, bool]] = [(cleaned, had_fleet)]
+    for prefix in effective_prefixes:
+        if prefix and cleaned.startswith(prefix):
+            remainder = cleaned[len(prefix) :]
+            if not remainder:
+                raise FileNotFoundError("not found")
+            try:
+                stripped, _ = _check_safe_rel_path(remainder, allow_fleet_prefix=False)
+            except ValueError as exc:
+                raise FileNotFoundError("not found") from exc
+            if stripped and (stripped, had_fleet) not in bases:
+                bases.append((stripped, had_fleet))
+
+    # 1) Exact match pass (raw, then prefix-stripped)
+    for base, is_fleet in bases:
+        found = _resolve_single_memory_candidate(
+            base,
+            had_fleet=is_fleet,
+            resolved_root=resolved_root,
             legacy_privacy=legacy_privacy,
-            expected_id=mem_id,
         )
-    found = _find_memory_by_fleet_path(resolved_root, cleaned, legacy_privacy)
-    if found is None:
-        raise FileNotFoundError("not found")
-    return found
+        if found is not None:
+            return found
+
+    # 2) Filename `-` <-> `_` fallback pass on genuine miss only
+    for base, is_fleet in bases:
+        for variant in _filename_dash_underscore_variants(base):
+            found = _resolve_single_memory_candidate(
+                variant,
+                had_fleet=is_fleet,
+                resolved_root=resolved_root,
+                legacy_privacy=legacy_privacy,
+            )
+            if found is not None:
+                return found
+
+    raise FileNotFoundError("not found")
 
 
 def _meta_item_for(
@@ -1265,6 +1508,271 @@ def _is_stale_for_fresh_only(
     return False
 
 
+@dataclass(frozen=True, slots=True)
+class _ShortCjkAdmission:
+    predicate: readonly.CjkShortAdmission
+    visibility_key: tuple[object, ...]
+
+    def __call__(
+        self, memory_id: str, matches: bool, key: readonly.CjkShortDocumentKey | None,
+    ) -> bool:
+        return self.predicate(memory_id, matches, key)
+
+
+@dataclass(frozen=True, slots=True)
+class _FleetSearchAdmission:
+    tenant: str
+    allowed_sources: Sequence[str]
+    clearance: frozenset[str]
+    legacy_privacy: str
+    lifecycle: Lifecycle | None
+    now: datetime
+    source: str = ""
+    as_of: datetime | None = None
+    since: datetime | None = None
+    include_history: bool = False
+    include_retired: bool = False
+    strict_policy: FilterPolicy | None = None
+    status: str = ""
+    fresh_only: bool = False
+
+    def _inspect_candidate(self, root: Path, memory_id: str) -> _LiveMemory:
+        return _inspect_live_memory_file(
+            root / "memories" / f"{memory_id}.md", root,
+            legacy_privacy=self.legacy_privacy, expected_id=memory_id,
+        )
+
+    def adapter_candidate_decision(self, root: Path, memory_id: str) -> bool | str:
+        try:
+            live = self._inspect_candidate(root, memory_id)
+        except FileNotFoundError:
+            return "other"
+        reason, _, _ = self.project_row(live)
+        return True if reason is None else reason
+
+    def project_row(
+        self, live: _LiveMemory
+    ) -> tuple[str | None, dict[str, Any], str | None]:
+        """Apply the existing policy helpers and prepare metadata for a Fleet result."""
+
+        fm = live.frontmatter
+        raw_tenant = fm.get("tenant")
+        if not isinstance(raw_tenant, (str, type(None))) or str(raw_tenant or "") != self.tenant:
+            return "tenant", {}, None
+        live_source = str(fm.get("source") or "") if "source" in fm else "manual"
+        if (self.source and live_source != self.source) or (
+            self.allowed_sources and live_source not in self.allowed_sources
+        ):
+            return "other", {}, None
+        if not admits(self.clearance, live.privacy_level):
+            return "privacy", {}, None
+
+        raw_tags = fm.get("tags") or []
+        tags_list = [str(tag) for tag in raw_tags] if isinstance(raw_tags, list) else []
+        meta_item, join_failed = _meta_item_for(live.memory_id, tags_list, self.lifecycle)
+        allowed, eff_privacy = _meta_privacy_admitted(
+            live.privacy_level, meta_item, self.clearance, self.legacy_privacy
+        )
+        if not allowed:
+            return "privacy", {}, None
+        if join_failed:
+            return "other", {}, None
+
+        eff_lc, sup_by, retired = _evaluate_doc_lifecycle(
+            fm, meta_item, now=self.now, as_of=self.as_of,
+            include_history=self.include_history, raw_valid_until=live.raw_valid_until,
+        )
+        if self.strict_policy is not None:
+            meta = _build_strict_memory_meta(
+                live, tags_list=tags_list, meta_item=meta_item, join_failed=join_failed,
+                eff_lc=eff_lc, sup_by=sup_by,
+            )
+            verdict = evaluate(meta, self.strict_policy, now=self.now)
+            if not verdict.kept:
+                return str(verdict.reason or "other"), {}, None
+        elif retired and not self.include_retired:
+            return "compat_retired", {}, None
+
+        if self.since is not None:
+            doc_ts = _recall_document_timestamp(fm)
+            if doc_ts is not None and doc_ts < self.since:
+                return "since", {}, None
+
+        okf = _okf_block(fm, meta_item, effective_lifecycle=eff_lc, privacy_level=eff_privacy)
+        if self.status and str(okf.get("status") or "") != self.status:
+            return "status_filter", {}, None
+        if self.fresh_only and _is_stale_for_fresh_only(
+            fm, meta_item, okf, now=self.now, raw_valid_until=live.raw_valid_until
+        ):
+            return "fresh_only", {}, None
+        return None, okf, sup_by
+
+    def short_cjk(
+        self,
+        root: Path,
+        retired_matches: dict[str, str],
+        *,
+        event_admission: _FleetSearchAdmission | None = None,
+    ) -> readonly.CjkShortAdmission:
+        def keep(
+            memory_id: str, matches: bool, key: readonly.CjkShortDocumentKey | None
+        ) -> bool:
+            try:
+                if key is not None and key[1][3] <= 64 * 1024:
+                    live = _cached_cjk_live_metadata(root, memory_id, self.legacy_privacy, key)
+                    if live is None:
+                        return False
+                else:
+                    live = self._inspect_candidate(root, memory_id)
+            except FileNotFoundError:
+                return False
+            admission = event_admission if (
+                event_admission is not None and is_change_event(live.frontmatter)
+            ) else self
+            reason, _, _ = admission.project_row(live)
+            if matches and (
+                reason in ("compat_retired", "retired") or (
+                    reason is not None and health.withheld_category(reason) == "retired"
+                )
+            ) and len(retired_matches) < 50:
+                retired_matches[memory_id] = reason
+            return reason is None
+
+        lifecycle = self.lifecycle
+        lifecycle_revision = (
+            lifecycle.meta.items_sha256
+            if lifecycle is not None and lifecycle.meta is not None else None
+        )
+        event_policy = event_admission.strict_policy if event_admission is not None else None
+        # The cache stores parsed metadata. Each call still evaluates live time
+        # predicates against its own now, including expiry and stale-after.
+        return _ShortCjkAdmission(keep, (
+            self.tenant, tuple(self.allowed_sources), self.clearance, self.legacy_privacy,
+            lifecycle_revision, bool(lifecycle is not None and lifecycle.unreadable),
+            self.source, self.as_of, self.since, self.include_history,
+            self.include_retired, self.status, self.fresh_only,
+            self.strict_policy.change_event_mode if self.strict_policy is not None else None,
+            event_policy.change_event_mode if event_policy is not None else None,
+        ))
+
+
+@functools.lru_cache(maxsize=4096)
+def _cached_cjk_live_metadata(
+    root: Path, memory_id: str, legacy_privacy: str, key: readonly.CjkShortDocumentKey
+) -> _LiveMemory | None:
+    live = _inspect_live_memory_file(
+        root / "memories" / f"{memory_id}.md", root,
+        legacy_privacy=legacy_privacy, expected_id=memory_id,
+    )
+    if readonly.cjk_file_signature(root, memory_id) != key[1]:
+        return None
+    return replace(live, raw_text="", body="")
+
+
+def _recall_document_timestamp(fm: Mapping[str, Any]) -> datetime | None:
+    return (
+        _optional_iso_dt(fm.get("recorded_at"))
+        or _optional_iso_dt(fm.get("updated_at"))
+        or _optional_iso_dt(fm.get("created_at"))
+    )
+
+
+def _progress_event_visible(
+    live: _LiveMemory,
+    *,
+    tenant: str,
+    allowed_sources: Iterable[str],
+    clearance: frozenset[str],
+    legacy_privacy: str,
+    lifecycle: Any,
+    now: datetime,
+) -> bool:
+    """Return whether one progress event survives the caller's projection.
+
+    The progress prefilter and the final projection both use this predicate, so
+    an event the caller cannot see does not occupy a page slot and is checked
+    again before it is returned.
+    """
+
+    fm = live.frontmatter
+    if str(fm.get("tenant") or "") != tenant:
+        return False
+    event_source = str(fm.get("source") or "") if "source" in fm else "manual"
+    if allowed_sources and event_source not in allowed_sources:
+        return False
+    if not admits(clearance, live.privacy_level):
+        return False
+    raw_tags = fm.get("tags") or []
+    tags = [str(tag) for tag in raw_tags] if isinstance(raw_tags, list) else []
+    meta_item, join_failed = _meta_item_for(live.memory_id, tags, lifecycle)
+    if join_failed:
+        return False
+    admitted, _privacy = _meta_privacy_admitted(
+        live.privacy_level, meta_item, clearance, legacy_privacy,
+    )
+    if not admitted:
+        return False
+    _lifecycle, _superseded_by, retired = _evaluate_doc_lifecycle(
+        fm,
+        meta_item,
+        now=now,
+        as_of=None,
+        include_history=False,
+        raw_valid_until=live.raw_valid_until,
+    )
+    return not retired
+
+
+def _events_since_before_page(
+    hits: Sequence[Any],
+    *,
+    root: Path,
+    since: datetime | None,
+    legacy_privacy: str,
+    page: int,
+    deadline: float,
+    visible: Callable[[_LiveMemory], bool],
+) -> tuple[list[Any], dict[str, _LiveMemory]]:
+    """Admit visible events before they fill the page.
+
+    ``hits`` is the candidate budget, ranked strongest first. An event the
+    caller cannot see does not take a slot. When ``since`` is set, an older
+    event does not take a slot either. A missing file is skipped. A document
+    with no timestamp is kept. The returned parse is what the live projection
+    checks again, so this loop does not read the file twice. Each read
+    observes ``deadline``. Once the page is full, the loop stops.
+    """
+
+    kept: list[Any] = []
+    parsed: dict[str, _LiveMemory] = {}
+    for hit in hits:
+        if len(kept) >= page:
+            break
+        if time.monotonic() >= deadline:
+            raise TimeoutError
+        memory_id = getattr(hit, "memory_id", None)
+        if not isinstance(memory_id, str) or not memory_id:
+            continue
+        try:
+            live = _inspect_live_memory_file(
+                root / "memories" / f"{memory_id}.md",
+                root,
+                legacy_privacy=legacy_privacy,
+                expected_id=memory_id,
+            )
+        except FileNotFoundError:
+            continue
+        if since is not None:
+            event_ts = _recall_document_timestamp(live.frontmatter)
+            if event_ts is not None and event_ts < since:
+                continue
+        if not visible(live):
+            continue
+        kept.append(hit)
+        parsed[memory_id] = live
+    return kept, parsed
+
+
 def _probe_row_to_search_row(
     live: _LiveMemory,
     probe_item: Mapping[str, Any],
@@ -1322,6 +1830,8 @@ def _estimate_hit_tokens(row: Mapping[str, Any]) -> int:
 # ---------------------------------------------------------------------------
 # Notes compat helpers (``fleet`` privacy, safe explore, duck-typed gateway)
 # ---------------------------------------------------------------------------
+
+_LocalNotesBackend = tuple[Path, NotesIndex, str, RelatedIndex | None]
 
 
 def _is_local_notes_gateway(injected: Any) -> bool:
@@ -1488,18 +1998,34 @@ def _parse_markdown_explore(body: str) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 
-def _scan_concepts_safe(resolved_root: Path) -> list[dict[str, Any]]:
-    """Read concept frontmatter under ``concepts/*.md`` and ``concepts/*/*.md`` safely."""
+def _scan_concepts_safe(
+    resolved_root: Path, snapshot: VaultYamlSnapshot | None = None,
+) -> list[dict[str, Any]]:
+    """Read concept frontmatter under configured ``concepts_dir`` (default ``concepts/``)."""
 
-    concepts_dir = resolved_root / "concepts"
-    if not _no_symlink_under_root(concepts_dir, resolved_root):
+    from memfw.core.ops_config import resolve_concepts_dir
+
+    default_dir = resolved_root / "concepts"
+    try:
+        concepts_dir = resolve_concepts_dir(resolved_root, snapshot=snapshot)
+    except ValueError:
         return []
+    if concepts_dir == default_dir:
+        if not _no_symlink_under_root(concepts_dir, resolved_root):
+            return []
+        scan_dir = concepts_dir
+        anchor_root = resolved_root
+    else:
+        if concepts_dir.is_symlink() or not concepts_dir.is_dir():
+            return []
+        scan_dir = concepts_dir.resolve()
+        anchor_root = scan_dir
     candidates: list[Path] = []
     try:
-        for entry in sorted(os.scandir(concepts_dir), key=lambda e: e.name):
+        for entry in sorted(os.scandir(scan_dir), key=lambda e: e.name):
             if entry.name.startswith(".") or entry.is_symlink():
                 continue
-            full = concepts_dir / entry.name
+            full = scan_dir / entry.name
             if entry.is_file(follow_symlinks=False) and entry.name.endswith(".md"):
                 candidates.append(full)
             elif entry.is_dir(follow_symlinks=False):
@@ -1517,7 +2043,7 @@ def _scan_concepts_safe(resolved_root: Path) -> list[dict[str, Any]]:
     records: list[dict[str, Any]] = []
     for path in candidates:
         try:
-            raw = _open_regular_under_root(path, resolved_root, max_bytes=_MAX_CONCEPT_BYTES)
+            raw = _open_regular_under_root(path, anchor_root, max_bytes=_MAX_CONCEPT_BYTES)
             fm, _ = _parse_live_memory_markdown(raw.decode("utf-8"))
         except _HOSTILE_READ_ERRORS:
             continue
@@ -1542,8 +2068,10 @@ def _scan_concepts_safe(resolved_root: Path) -> list[dict[str, Any]]:
     return records
 
 
-def _expand_ontology_terms(resolved_root: Path, query: str) -> dict[str, Any]:
-    records = _scan_concepts_safe(resolved_root)
+def _expand_ontology_terms(
+    resolved_root: Path, query: str, snapshot: VaultYamlSnapshot | None = None,
+) -> dict[str, Any]:
+    records = _scan_concepts_safe(resolved_root, snapshot)
     if not records:
         return {"expanded": [], "matched_oids": []}
     q_lower = query.strip().lower()
@@ -1664,6 +2192,29 @@ def _safe_health_label(source_name: str, *, default: str = "unknown") -> str:
 # ---------------------------------------------------------------------------
 
 
+def _projection_keep(
+    root: Path, admission: _FleetSearchAdmission,
+) -> Callable[[MemoryDocument], bool]:
+    """The admission snapshot Fleet uses when it projects a response row."""
+
+    legacy_privacy = admission.legacy_privacy
+
+    def keep(document: MemoryDocument) -> bool:
+        try:
+            live = _inspect_live_memory_file(
+                root / "memories" / f"{document.id}.md",
+                root,
+                legacy_privacy=legacy_privacy,
+                expected_id=document.id,
+            )
+        except FileNotFoundError:
+            return False
+        reason, _, _ = admission.project_row(live)
+        return reason is None
+
+    return keep
+
+
 class FleetCompatEngine:
     """L4 runtime engine implementing all 20 Fleet-compatibility tool handlers."""
 
@@ -1680,6 +2231,8 @@ class FleetCompatEngine:
         self._operator_init_rejected: bool = bool(
             getattr(gateway, "_operator_init_rejected", False)
         )
+        self._notes_gateway_runner = BoundedGatewayRunner()
+        self._recall_log_runner = BoundedGatewayRunner()
 
     def _sync_gateway_state(self) -> None:
         for attr, val in (
@@ -1728,6 +2281,53 @@ class FleetCompatEngine:
     def _notes_gateway(self) -> Any:
         return getattr(self.gateway, "_notes_gateway", None)
 
+    @property
+    def _notes_gateway_state(self) -> NotesGatewayState | None:
+        raw = getattr(self.gateway, "_notes_gateway_state", None)
+        return raw if isinstance(raw, NotesGatewayState) else None
+
+    def _notes_state_for_snapshot(self, snapshot: VaultYamlSnapshot) -> NotesGatewayState | None:
+        state = self._notes_gateway_state
+        if state is None:  # Programmatically injected gateways keep their configuration.
+            return None
+        config = snapshot.config or {}
+        if "mcp" in config and not isinstance(config["mcp"], Mapping):
+            return NotesGatewayState(status="config_error", error_code="config_unreadable")
+        raw = snapshot.mcp.get("notes_gateway")
+        if raw is None:
+            return NotesGatewayState(status="unconfigured")
+        configured = self.gateway._notes_gateway_config
+        if raw is not configured:
+            # The factory receives typed YAML. Python equality treats true and 1 alike.
+            try:
+                matches = yaml.safe_dump(raw) == yaml.safe_dump(configured)
+            except (ValueError, TypeError, RecursionError, yaml.YAMLError):
+                matches = False
+            if not matches:
+                return NotesGatewayState(status="config_error", error_code="config_changed")
+            self.gateway._notes_gateway_config = raw
+        return state
+
+    def _has_remote_notes_gateway(self) -> bool:
+        state = self._notes_gateway_state
+        if state is not None:
+            return state.status == "ready"
+        injected = self._notes_gateway
+        return injected is not None and not _is_local_notes_gateway(injected)
+
+    def _notes_gateway_timeout(self) -> float:
+        state = self._notes_gateway_state
+        if state is not None:
+            return state.timeout_seconds
+        return DEFAULT_NOTES_GATEWAY_TIMEOUT_SECONDS
+
+    def _notes_gateway_clearance(self) -> frozenset[str]:
+        active = self._active_clearance()
+        state = self._notes_gateway_state
+        if state is not None and state.status == "ready":
+            return active & state.clearance
+        return active
+
     def _repo(self) -> Repository:
         repo_fn = getattr(self.gateway, "_repo", None)
         if callable(repo_fn):
@@ -1762,15 +2362,13 @@ class FleetCompatEngine:
                 self._operator_init_rejected = True
                 self._sync_gateway_state()
                 return
-            if (
-                "\x00" not in raw_name
-                and not _CTRL_CHARS_RE.search(raw_name)
-                and ".." not in raw_name
-                and "/" not in raw_name
-                and "\\" not in raw_name
-                and _APP_RE.fullmatch(norm)
-            ):
-                self._locked_caller_app = norm
+            try:
+                aliases = getattr(self.gateway, "_compat_app_aliases", None)
+                mapped = normalize_compat_app_name(raw_name, aliases=aliases, root=self._root)
+            except ValueError:
+                mapped = ""
+            if mapped:
+                self._locked_caller_app = mapped
                 self._operator_init_rejected = False
                 self._sync_gateway_state()
                 return
@@ -1778,13 +2376,27 @@ class FleetCompatEngine:
         self._operator_init_rejected = False
         self._sync_gateway_state()
 
-    def effective_caller_app(self) -> str:
+    def _bound_caller_app(self) -> str:
+        """Return bound caller app (startup or locked ``clientInfo.name``), else ``""``."""
+
+        if self._operator_init_rejected or getattr(
+            self.gateway, "_operator_init_rejected", False
+        ):
+            return ""
         gw_app = str(getattr(self.gateway, "app", "") or "")
         if gw_app:
             return gw_app
-        return self._locked_caller_app or str(getattr(self.gateway, "_locked_caller_app", "") or "")
+        return self._locked_caller_app or str(
+            getattr(self.gateway, "_locked_caller_app", "") or ""
+        )
 
-    def _compat_visible_document(self, document: MemoryDocument) -> bool:
+    def effective_caller_app(self) -> str:
+        """Caller identity: ``MEMFW_APP > FLEET_MEMORY_APP > clientInfo.name > "unknown"``."""
+
+        bound = self._bound_caller_app()
+        return bound if bound else "unknown"
+
+    def _compat_visible_document(self, document: MemoryDocument, legacy_privacy: str) -> bool:
         if document.tenant != self._tenant:
             return False
         if self._allowed_sources and document.source not in self._allowed_sources:
@@ -1793,13 +2405,18 @@ class FleetCompatEngine:
             document.privacy,
             document.tags,
             present=None,
-            legacy=self._runtime.legacy_privacy(),
+            legacy=legacy_privacy,
             sensitivity=document.top_level_sensitivity,
         )
         return bool(admits(self._active_clearance(), level))
 
     def _load_lifecycle_strict(
-        self, repository: Repository
+        self,
+        repository: Repository,
+        *,
+        wiring: RecallWiring | None = None,
+        vault_yaml: VaultYamlSnapshot | None = None,
+        surface_config_error: bool = False,
     ) -> tuple[Lifecycle | None, bool]:
         """Load ``lifecycle_source`` or default ``<vault>/status/memory-meta-index.json``.
 
@@ -1811,13 +2428,20 @@ class FleetCompatEngine:
         """
 
         try:
-            wiring = self._runtime.recall_wiring(repository)
+            wiring = (
+                wiring if wiring is not None
+                else self._runtime.recall_wiring(repository, vault_yaml=vault_yaml)
+            )
+        except RecallConfigError:
+            if surface_config_error:
+                raise
+            return Lifecycle(meta=None, unreadable=True), True
         except (RecallAdapterError, MemfwError, OSError, ValueError):
             return Lifecycle(meta=None, unreadable=True), True
 
         if wiring.lifecycle_source is not None:
             try:
-                lc: Lifecycle | None = self._runtime.configured_lifecycle(repository)
+                lc: Lifecycle | None = self._runtime.configured_lifecycle(repository, wiring=wiring)
             except (RecallAdapterError, MemfwError, OSError, ValueError, ProjectionError):
                 return Lifecycle(meta=None, unreadable=True), False
             if lc is None:
@@ -1896,12 +2520,21 @@ class FleetCompatEngine:
 
     # --- (1) memory_search --------------------------------------------------
 
+    def _memory_request_config(self) -> tuple[Repository, VaultYamlSnapshot]:
+        repository = self._repo()
+        vault_yaml: VaultYamlSnapshot = self._runtime.vault_yaml_snapshot(repository.root)
+        vault_yaml.checked_config()
+        if vault_yaml.generation is None:
+            raise ValueError("vault root does not exist")
+        return repository, vault_yaml
+
     def _compat_memory_search(
         self,
         args: dict[str, Any],
         *,
         shadow_allowed: bool = True,
         allow_missing_after_search: bool = False,
+        request_config: tuple[Repository, VaultYamlSnapshot] | None = None,
     ) -> dict[str, Any]:
         del shadow_allowed
         raw_query = args.get("query")
@@ -1963,13 +2596,17 @@ class FleetCompatEngine:
         if source and self._allowed_sources and source not in self._allowed_sources:
             raise ValueError("source is not allowed for this account")
 
-        repository = self._repo()
+        repository, vault_yaml = (
+            self._memory_request_config() if request_config is None else request_config
+        )
         resolved_root = repository.root
         clearance = self._active_clearance()
-        legacy_privacy = self._runtime.legacy_privacy()
+        legacy_privacy = legacy_default_from_config(vault_yaml.config)
         now = datetime.now(UTC)
 
-        lifecycle, wiring_failed = self._load_lifecycle_strict(repository)
+        lifecycle, wiring_failed = self._load_lifecycle_strict(
+            repository, vault_yaml=vault_yaml, surface_config_error=True,
+        )
         meta_unreadable = wiring_failed or bool(lifecycle is not None and lifecycle.unreadable)
         if meta_unreadable:
             score_kind = "bm25" if mode == "fts" else ("cosine" if mode == "vector" else "rank")
@@ -1990,6 +2627,7 @@ class FleetCompatEngine:
                     "truncated": False,
                     "dropped_by_budget": 0,
                     "withheld": {"privacy": 0, "tenant": 0, "retired": 0, "other": 0},
+                    "withheld_total": 0,
                     "live_read_errors": 0,
                 },
                 health.HEALTH_KEY: rh,
@@ -2013,37 +2651,11 @@ class FleetCompatEngine:
                     "truncated": False,
                     "dropped_by_budget": 0,
                     "withheld": {"privacy": 0, "tenant": 0, "retired": 0, "other": 0},
+                    "withheld_total": 0,
                     "live_read_errors": 0,
                 },
                 health.HEALTH_KEY: rh,
             }
-
-        fetch_limit = min(50, max(limit, 20))
-        caller_app = self.effective_caller_app() or str(getattr(self.gateway, "app", "") or "")
-        base_payload: dict[str, Any] = self._runtime.search(
-            query,
-            fetch_limit,
-            mode=mode,
-            source=source,
-            include_history=bool(include_history or (include_retired and policy != "strict")),
-            as_of=as_of,
-            rounds=rounds,
-            scope=scope,
-            policy=policy,
-            labels=labels,
-            client_message=self._client_message,
-            app=caller_app,
-            include_change_events=include_change_events,
-            intent=intent_raw,
-            search_scope=search_scope,
-        )
-
-        withheld_privacy = 0
-        withheld_tenant = 0
-        withheld_retired = 0
-        withheld_other = 0
-        live_read_errors = 0
-        meta_index_stale = meta_unreadable
 
         if search_scope in ("memories", "events", "all"):
             doc_scope = search_scope
@@ -2070,6 +2682,67 @@ class FleetCompatEngine:
                 change_event_mode=strict_change_event_mode,
             )
 
+        admission = _FleetSearchAdmission(
+            tenant=self._tenant, allowed_sources=self._allowed_sources,
+            clearance=clearance, legacy_privacy=legacy_privacy, lifecycle=lifecycle, now=now,
+            source=source, as_of=as_of_dt, include_history=bool(include_history),
+            include_retired=include_retired, strict_policy=strict_policy,
+            status=status_wanted, fresh_only=fresh_only,
+        )
+
+        fetch_limit = min(50, max(20, limit))
+        if mode == "vector" and doc_scope != "events":
+            # No 50-row lexical probe follows vector search. Read the candidate
+            # budget before status and lifecycle filters, then slice to the page.
+            # Event pages keep the original width, including a small page.
+            fetch_limit = 50
+        caller_app = self._bound_caller_app()
+        retired_matches: dict[str, str] = {}
+        event_view = (
+            replace(admission, strict_policy=replace(strict_policy, change_event_mode="include"))
+            if strict_policy is not None else admission
+        )
+        event_admission = (
+            event_view
+            if strict_policy is not None and (
+                doc_scope == "all" or (doc_scope == "memories" and intent_raw == PROGRESS_INTENT)
+            ) else None
+        )
+        cjk_short_admission = admission.short_cjk(
+            resolved_root, retired_matches, event_admission=event_admission,
+        )
+        history_for_search = bool(include_history or (include_retired and policy != "strict"))
+        base_payload: dict[str, Any] = self._runtime.search(
+            query,
+            fetch_limit,
+            mode=mode,
+            source=source,
+            include_history=history_for_search,
+            as_of=as_of,
+            rounds=rounds,
+            scope=scope,
+            policy=policy,
+            labels=labels,
+            client_message=self._client_message,
+            app=caller_app,
+            include_change_events=include_change_events,
+            intent=intent_raw,
+            search_scope=search_scope,
+            cjk_short_admission=cjk_short_admission,
+            repository=repository,
+            vault_yaml=vault_yaml,
+            shadow_keep=_projection_keep(resolved_root, admission),
+            shadow_event_keep=_projection_keep(resolved_root, event_view),
+            shadow_log_runner=self._recall_log_runner,
+        )
+
+        withheld_privacy = 0
+        withheld_tenant = 0
+        withheld_retired = 0
+        withheld_other = 0
+        live_read_errors = 0
+        meta_index_stale = meta_unreadable
+
         # Probe lexical index when appropriate (NEVER when mode == "vector").
         probe_results: list[dict[str, Any]] = []
         if mode != "vector" and doc_scope != "events":
@@ -2087,8 +2760,12 @@ class FleetCompatEngine:
                     include_history=True,
                     as_of=as_of,
                     scope=probe_scope,
+                    cjk_short_include_history=history_for_search,
                     clearance=None,
+                    cjk_short_clearance=clearance,
+                    cjk_short_admission=cjk_short_admission,
                     include_change_events=include_change_events,
+                    vault_yaml=vault_yaml,
                 )
                 probe_results = list(probe_payload.get("results") or [])
             except Exception:
@@ -2103,9 +2780,9 @@ class FleetCompatEngine:
 
         def count_drop_reason(reason: str) -> None:
             nonlocal withheld_privacy, withheld_tenant, withheld_retired, withheld_other
-            if reason in ("change_event", "not_change_event"):
+            if reason in ("change_event", "not_change_event", "status_filter", "fresh_only"):
                 return
-            cat = health.withheld_category(reason)
+            cat = "retired" if reason == "compat_retired" else health.withheld_category(reason)
             if cat == "privacy":
                 withheld_privacy += 1
             elif cat == "tenant":
@@ -2140,6 +2817,8 @@ class FleetCompatEngine:
                 if allow_missing and not from_probe and policy != "strict":
                     seen_ids.add(mem_id)
                     copied = dict(row)
+                    if _MEM_ID_RE.fullmatch(mem_id):
+                        copied.setdefault("path", f"memories/{mem_id}.md")
                     copied.setdefault(
                         "okf",
                         _okf_block({}, None, effective_lifecycle="active", privacy_level="public"),
@@ -2151,83 +2830,14 @@ class FleetCompatEngine:
                     withheld_other += 1
                 return
 
-            fm = live.frontmatter
-            raw_tenant = fm.get("tenant")
-            if (
-                not isinstance(raw_tenant, (str, type(None)))
-                or str(raw_tenant or "") != self._tenant
-            ):
-                withheld_tenant += 1
-                return
-            live_source = (
-                str(fm.get("source") or "") if "source" in fm else "manual"
-            )
-            if source and live_source != source:
-                withheld_other += 1
-                return
-            if self._allowed_sources and live_source not in self._allowed_sources:
-                withheld_other += 1
-                return
-            if not admits(clearance, live.privacy_level):
-                withheld_privacy += 1
-                return
-
-            raw_tags = fm.get("tags") or []
-            tags_list = [str(t) for t in raw_tags] if isinstance(raw_tags, list) else []
-            meta_item, join_failed = _meta_item_for(mem_id, tags_list, lifecycle)
-
-            admitted, eff_privacy = _meta_privacy_admitted(
-                live.privacy_level, meta_item, clearance, legacy_privacy
-            )
-            if not admitted:
-                withheld_privacy += 1
-                return
-
-            if join_failed:
-                withheld_other += 1
-                return
-
-            eff_lc, sup_by, is_retired = _evaluate_doc_lifecycle(
-                fm,
-                meta_item,
-                now=now,
-                as_of=as_of_dt,
-                include_history=bool(include_history),
-                raw_valid_until=live.raw_valid_until,
-            )
-
-            if strict_policy is not None:
-                meta = _build_strict_memory_meta(
-                    live,
-                    tags_list=tags_list,
-                    meta_item=meta_item,
-                    join_failed=join_failed,
-                    eff_lc=eff_lc,
-                    sup_by=sup_by,
-                )
-                verdict = evaluate(meta, strict_policy, now=now)
-                if not verdict.kept:
-                    count_drop_reason(str(verdict.reason or "other"))
-                    return
-            elif is_retired and not include_retired:
-                withheld_retired += 1
-                return
-
-            okf = _okf_block(
-                fm,
-                meta_item,
-                effective_lifecycle=eff_lc,
-                privacy_level=eff_privacy,
-            )
-            if status_wanted and str(okf.get("status") or "") != status_wanted:
-                return
-            if fresh_only and _is_stale_for_fresh_only(
-                fm, meta_item, okf, now=now, raw_valid_until=live.raw_valid_until
-            ):
+            reason, okf, _ = admission.project_row(live)
+            if reason is not None:
+                count_drop_reason(reason)
                 return
 
             seen_ids.add(mem_id)
             copied = dict(row)
+            copied["path"] = live.rel_path
             copied["okf"] = okf
             admitted_rows.append(copied)
 
@@ -2251,6 +2861,9 @@ class FleetCompatEngine:
             rebuilt = _probe_row_to_search_row(live, pitem)
             evaluate_and_keep(rebuilt, from_probe=True, allow_missing=False)
 
+        for memory_id, reason in retired_matches.copy().items():
+            if memory_id not in evaluated_ids:
+                count_drop_reason(reason)
         pre_limit = admitted_rows[:limit]
         pre_budget_count = len(pre_limit)
         kept_rows: list[dict[str, Any]] = []
@@ -2271,18 +2884,6 @@ class FleetCompatEngine:
         if "events" in base_payload and isinstance(base_payload["events"], list):
             filtered_events = []
             seen_ev_ids: set[str] = set()
-            ev_strict_policy: FilterPolicy | None = None
-            if policy == "strict":
-                ev_strict_policy = FilterPolicy.strict(
-                    tenant=self._tenant,
-                    allowed_sources=self._allowed_sources,
-                    source=source,
-                    as_of=as_of_dt,
-                    include_history=bool(include_history),
-                    include_retired=bool(include_retired),
-                    check_privacy=False,
-                    change_event_mode="include",
-                )
             for ev in base_payload["events"]:
                 if not isinstance(ev, Mapping):
                     continue
@@ -2299,70 +2900,13 @@ class FleetCompatEngine:
                     )
                 except FileNotFoundError:
                     continue
-                ev_fm = live_ev.frontmatter
-                raw_ev_tenant = ev_fm.get("tenant")
-                if (
-                    not isinstance(raw_ev_tenant, (str, type(None)))
-                    or str(raw_ev_tenant or "") != self._tenant
-                ):
-                    continue
-                ev_source = (
-                    str(ev_fm.get("source") or "") if "source" in ev_fm else "manual"
-                )
-                if source and ev_source != source:
-                    continue
-                if self._allowed_sources and ev_source not in self._allowed_sources:
-                    continue
-                if not admits(clearance, live_ev.privacy_level):
-                    if ev_id not in evaluated_ids:
+                event_reason, ev_okf, _ = event_view.project_row(live_ev)
+                if event_reason is not None:
+                    if event_reason == "privacy" and ev_id not in evaluated_ids:
                         withheld_privacy += 1
-                    continue
-                ev_tags_raw = ev_fm.get("tags") or []
-                ev_tags = [str(t) for t in ev_tags_raw] if isinstance(ev_tags_raw, list) else []
-                ev_meta_item, ev_join_failed = _meta_item_for(ev_id, ev_tags, lifecycle)
-                ev_admitted, ev_privacy = _meta_privacy_admitted(
-                    live_ev.privacy_level, ev_meta_item, clearance, legacy_privacy
-                )
-                if not ev_admitted:
-                    if ev_id not in evaluated_ids:
-                        withheld_privacy += 1
-                    continue
-                if ev_join_failed:
-                    continue
-                ev_lc, ev_sup, ev_retired = _evaluate_doc_lifecycle(
-                    ev_fm,
-                    ev_meta_item,
-                    now=now,
-                    as_of=as_of_dt,
-                    include_history=bool(include_history),
-                    raw_valid_until=live_ev.raw_valid_until,
-                )
-                if ev_strict_policy is not None:
-                    ev_meta = _build_strict_memory_meta(
-                        live_ev,
-                        tags_list=ev_tags,
-                        meta_item=ev_meta_item,
-                        join_failed=ev_join_failed,
-                        eff_lc=ev_lc,
-                        sup_by=ev_sup,
-                    )
-                    if not evaluate(ev_meta, ev_strict_policy, now=now).kept:
-                        continue
-                elif ev_retired and not include_retired:
-                    continue
-                ev_okf = _okf_block(
-                    ev_fm,
-                    ev_meta_item,
-                    effective_lifecycle=ev_lc,
-                    privacy_level=ev_privacy,
-                )
-                if status_wanted and str(ev_okf.get("status") or "") != status_wanted:
-                    continue
-                if fresh_only and _is_stale_for_fresh_only(
-                    ev_fm, ev_meta_item, ev_okf, now=now, raw_valid_until=live_ev.raw_valid_until
-                ):
                     continue
                 ev_copy = dict(ev)
+                ev_copy["path"] = live_ev.rel_path
                 ev_copy["okf"] = ev_okf
                 filtered_events.append(ev_copy)
 
@@ -2430,6 +2974,7 @@ class FleetCompatEngine:
                 "retired": withheld_retired,
                 "other": withheld_other,
             },
+            "withheld_total": withheld_total,
             "live_read_errors": live_read_errors,
         }
         out[health.HEALTH_KEY] = rh
@@ -2449,6 +2994,7 @@ class FleetCompatEngine:
             args.get("max_lines", 120), "max_lines", default=120, minimum=1, maximum=2000
         )
 
+        repository, vault_yaml = self._memory_request_config()
         search_payload = self._compat_memory_search(
             {
                 "query": raw_query,
@@ -2457,11 +3003,13 @@ class FleetCompatEngine:
             },
             shadow_allowed=False,
             allow_missing_after_search=True,
+            request_config=(repository, vault_yaml),
         )
 
-        resolved_root = self._resolved_root()
+        resolved_root = repository.root
         clearance = self._active_clearance()
-        legacy_privacy = self._runtime.legacy_privacy()
+        legacy_privacy = legacy_default_from_config(vault_yaml.config)
+        legacy_prefixes = load_compat_legacy_path_prefixes(resolved_root, vault_yaml=vault_yaml)
         items: list[dict[str, Any]] = []
         skipped_without_path = 0
         had_read_error = False
@@ -2476,7 +3024,10 @@ class FleetCompatEngine:
             try:
                 if isinstance(raw_path, str) and raw_path.strip():
                     live = _resolve_memory_by_path(
-                        raw_path, resolved_root, legacy_privacy=legacy_privacy
+                        raw_path,
+                        resolved_root,
+                        legacy_privacy=legacy_privacy,
+                        legacy_prefixes=legacy_prefixes,
                     )
                 else:
                     live = _inspect_live_memory_file(
@@ -2556,9 +3107,9 @@ class FleetCompatEngine:
         if not has_id and not has_path:
             raise ValueError("memory_id or path is required")
 
-        repository = self._repo()
+        repository, vault_yaml = self._memory_request_config()
         resolved_root = repository.root
-        legacy_privacy = self._runtime.legacy_privacy()
+        legacy_privacy = legacy_default_from_config(vault_yaml.config)
         clearance = self._active_clearance()
 
         live_by_id: _LiveMemory | None = None
@@ -2587,8 +3138,14 @@ class FleetCompatEngine:
             if not isinstance(raw_path, str):
                 raise FileNotFoundError("not found")
             if raw_path.strip():
+                legacy_prefixes = load_compat_legacy_path_prefixes(
+                    resolved_root, vault_yaml=vault_yaml,
+                )
                 live_by_path = _resolve_memory_by_path(
-                    raw_path, resolved_root, legacy_privacy=legacy_privacy
+                    raw_path,
+                    resolved_root,
+                    legacy_privacy=legacy_privacy,
+                    legacy_prefixes=legacy_prefixes,
                 )
 
         if live_by_id is not None and live_by_path is not None:
@@ -2610,7 +3167,7 @@ class FleetCompatEngine:
 
         tags_raw = fm.get("tags") or []
         tags_list = [str(t) for t in tags_raw] if isinstance(tags_raw, list) else []
-        lifecycle, wiring_failed = self._load_lifecycle_strict(repository)
+        lifecycle, wiring_failed = self._load_lifecycle_strict(repository, vault_yaml=vault_yaml)
         meta_item, join_failed = _meta_item_for(live.memory_id, tags_list, lifecycle)
         if wiring_failed or join_failed:
             raise FileNotFoundError("not found")
@@ -2686,8 +3243,16 @@ class FleetCompatEngine:
 
     # --- (4) & (14) candidates_stats + memory_status ------------------------
 
-    def _candidates_stats_raw(self, repository: Repository) -> dict[str, Any]:
-        """Metadata-only scan of ``_candidates/`` and proposal decision events."""
+    def _candidates_stats_with_age(
+        self, repository: Repository
+    ) -> tuple[dict[str, Any], float | None]:
+        """Metadata-only scan of ``_candidates/`` and proposal decision events.
+
+        Returns ``(public_stats, oldest_pending_age_days)`` where
+        ``public_stats["oldest_pending_days"]`` is ``int | None`` (floor days for
+        fleet-memory parity) while ``oldest_pending_age_days`` keeps fractional
+        days so fractional ``backlog_min_days`` thresholds take effect.
+        """
 
         resolved_root = repository.root
         candidates_root = resolved_root / "_candidates"
@@ -2702,7 +3267,11 @@ class FleetCompatEngine:
                 top_entries = []
             visited_dirs = 0
             for top_entry in top_entries:
-                if top_entry.name.startswith(".") or top_entry.is_symlink():
+                if (
+                    top_entry.name.startswith(".")
+                    or top_entry.name.lower() in _CANDIDATES_EXCLUDED_DIRS
+                    or top_entry.is_symlink()
+                ):
                     continue
                 if not top_entry.is_dir(follow_symlinks=False):
                     continue
@@ -2721,6 +3290,8 @@ class FleetCompatEngine:
                         if entry.name.startswith(".") or entry.is_symlink():
                             continue
                         if entry.is_dir(follow_symlinks=False):
+                            if entry.name.lower() in _CANDIDATES_EXCLUDED_DIRS:
+                                continue
                             stack.append(cur_dir / entry.name)
                         elif entry.is_file(follow_symlinks=False) and (
                             entry.name.endswith(".md")
@@ -2737,10 +3308,12 @@ class FleetCompatEngine:
                     by_dir[sub_name] = sub_count
                     pending_total += sub_count
 
-        oldest_pending_days: float | None = None
+        oldest_pending_age_days: float | None = None
+        oldest_pending_days: int | None = None
         if oldest_mtime is not None:
-            age_days = max(0.0, (time.time() - oldest_mtime) / 86400.0)
-            oldest_pending_days = round(age_days, 2)
+            age_seconds = max(0.0, time.time() - oldest_mtime)
+            oldest_pending_age_days = age_seconds / 86400.0
+            oldest_pending_days = int(oldest_pending_age_days)
 
         approved = 0
         rejected = 0
@@ -2768,32 +3341,55 @@ class FleetCompatEngine:
         except (MemfwError, OSError, ValueError):
             pass
 
-        return {
-            "pending_total": pending_total,
-            "by_dir": by_dir,
-            "oldest_pending_days": oldest_pending_days,
-            "approved": approved,
-            "rejected": rejected,
-        }
+        return (
+            {
+                "pending_total": pending_total,
+                "by_dir": by_dir,
+                "oldest_pending_days": oldest_pending_days,
+                "approved": approved,
+                "rejected": rejected,
+            },
+            oldest_pending_age_days,
+        )
+
+    def _candidates_stats_raw(self, repository: Repository) -> dict[str, Any]:
+        """Metadata-only scan of ``_candidates/`` and proposal decision events."""
+        stats, _ = self._candidates_stats_with_age(repository)
+        return stats
 
     def _compat_candidates_stats(self, _args: dict[str, Any]) -> dict[str, Any]:
         repository = self._repo()
         return self._candidates_stats_raw(repository)
 
     def _compat_memory_status(self, _args: dict[str, Any]) -> dict[str, Any]:
-        repository = self._repo()
-        base: dict[str, Any] = dict(
-            vault_status(repository, visible=self._compat_visible_document)
+        from memfw.core.ops_config import (
+            StatusConfig,
+            parse_status_config,
+            read_pipeline_state_summary,
         )
-        candidates = self._candidates_stats_raw(repository)
+
+        repository, snapshot = self._memory_request_config()
+        cfg = snapshot.config or {}
+        legacy_privacy = legacy_default_from_config(cfg)
+        base = vault_status(
+            repository, visible=lambda doc: self._compat_visible_document(doc, legacy_privacy),
+        )
+        candidates, oldest_age_days = self._candidates_stats_with_age(repository)
 
         issues: list[str] = []
         info: list[str] = []
+        try:
+            status_cfg = parse_status_config(cfg, root=repository.root)
+        except ValueError:
+            status_cfg = StatusConfig()
+            issues.append("status_config_error:bad_config")
+
         if self._embedder is None:
             issues.append("no_embedder")
-        oldest_days = candidates.get("oldest_pending_days")
-        if oldest_days is not None and oldest_days >= 7:
-            issues.append(f"candidates_backlog:{candidates['pending_total']}:{int(oldest_days)}d")
+        if oldest_age_days is not None and oldest_age_days >= status_cfg.backlog_min_days:
+            issues.append(
+                f"candidates_backlog:{candidates['pending_total']}:{int(oldest_age_days)}d"
+            )
 
         if (
             not repository.index_path.is_file()
@@ -2801,36 +3397,47 @@ class FleetCompatEngine:
         ):
             issues.append("index_stale:vault:0h")
 
+        def adapter_issue(exc: RecallAdapterError) -> str:
+            # Config diagnostics stay on the exception. The public label is the
+            # shared config token, or the same fallback as an unreadable section.
+            label = exc.public_code if isinstance(exc, RecallConfigError) else "bad_config"
+            safe_code = _safe_health_label(str(label), default="bad_config")
+            return f"recall_adapter_error:{safe_code}"
+
         wiring = None
         try:
-            wiring = self._runtime.recall_wiring(repository)
+            wiring = self._runtime.recall_wiring(repository, vault_yaml=snapshot)
         except RecallAdapterError as exc:
-            safe_code = _safe_health_label(str(exc.code), default="bad_config")
-            issues.append(f"recall_adapter_error:{safe_code}")
+            issues.append(adapter_issue(exc))
         except (MemfwError, OSError, ValueError):
             issues.append("recall_adapter_error:bad_config")
 
         if wiring is not None:
-            lifecycle, wiring_failed = self._load_lifecycle_strict(repository)
+            lifecycle, wiring_failed = self._load_lifecycle_strict(repository, wiring=wiring)
             if wiring.lifecycle_source is not None or lifecycle is not None:
                 if wiring_failed or lifecycle is None or lifecycle.unreadable:
                     issues.append("index_stale:meta_index:0h")
                 elif lifecycle.meta is not None and lifecycle.meta.generated_at:
                     gen_dt = _optional_iso_dt(lifecycle.meta.generated_at)
                     if gen_dt is not None:
-                        age_h = max(
-                            0, int((datetime.now(UTC) - gen_dt).total_seconds() // 3600)
-                        )
-                        if age_h >= 24:
-                            issues.append(f"index_stale:meta_index:{age_h}h")
+                        age_hours = max(0.0, (datetime.now(UTC) - gen_dt).total_seconds() / 3600.0)
+                        if age_hours >= status_cfg.stale_after_hours:
+                            issues.append(f"index_stale:meta_index:{int(age_hours)}h")
+
+        if status_cfg.pipeline_state_dir is not None:
+            pipeline_summary = read_pipeline_state_summary(status_cfg.pipeline_state_dir)
+            base["pipeline"] = pipeline_summary
+            if not pipeline_summary.get("available"):
+                issues.append("pipeline_state_unavailable")
+            for stage_name in pipeline_summary.get("unhealthy_stages") or ():
+                issues.append(f"pipeline_stage_unhealthy:{stage_name}")
 
         adapter_summaries: list[dict[str, Any]] = []
         try:
-            adapters = self._runtime.recall_adapters(repository)
+            adapters = self._runtime.recall_adapters(repository, vault_yaml=snapshot)
         except RecallAdapterError as exc:
             adapters = ()
-            safe_code = _safe_health_label(str(exc.code), default="bad_config")
-            issues.append(f"recall_adapter_error:{safe_code}")
+            issues.append(adapter_issue(exc))
         except (MemfwError, OSError, ValueError):
             adapters = ()
             issues.append("recall_adapter_error:bad_config")
@@ -2840,13 +3447,21 @@ class FleetCompatEngine:
             reason = ""
             try:
                 av = loaded.provider.available()
-                avail = bool(getattr(av, "ok", True))
+                # Availability.ok is a constructor. The boolean field is available.
+                avail = bool(getattr(av, "available", True))
                 if not avail:
                     raw_reason = str(getattr(av, "reason", "") or "unavailable")
-                    reason = _sanitize_err(raw_reason, self._root, repository.root)
+                    reason = _safe_health_label(
+                        _sanitize_err(raw_reason, self._root, repository.root),
+                        default="unavailable",
+                    )
             except Exception:
                 avail = False
                 reason = "unavailable"
+            if not avail:
+                issue = f"unavailable:{reason or 'unavailable'}"
+                if issue not in issues:
+                    issues.append(issue)
             adapter_summaries.append(
                 {
                     "name": name,
@@ -2857,7 +3472,6 @@ class FleetCompatEngine:
             )
 
         info.append(f"adapters_mode:{'configured' if adapter_summaries else 'off'}")
-        cfg = _read_vault_yaml_safe(repository.root) or {}
         if cfg.get("max_bytes") is None and cfg.get("max_count") is None:
             info.append("decay_all_retain")
 
@@ -2954,15 +3568,17 @@ class FleetCompatEngine:
             raise ValueError("superseded_by must be a string")
         sup_trimmed = raw_sup.strip()
 
-        repository = self._repo()
+        repository, vault_yaml = self._memory_request_config()
         resolved_root = repository.root
-        legacy_privacy = self._runtime.legacy_privacy()
+        legacy_privacy = legacy_default_from_config(vault_yaml.config)
         clearance = self._active_clearance()
 
         if not isinstance(raw_path, str) or not raw_path.strip():
             raise FileNotFoundError("not found")
 
-        lifecycle_state, wiring_failed = self._load_lifecycle_strict(repository)
+        lifecycle_state, wiring_failed = self._load_lifecycle_strict(
+            repository, vault_yaml=vault_yaml,
+        )
         meta_unreadable = wiring_failed or bool(
             lifecycle_state is not None and lifecycle_state.unreadable
         )
@@ -2992,13 +3608,22 @@ class FleetCompatEngine:
             if not admitted:
                 raise FileNotFoundError("not found")
 
-        target = _resolve_memory_by_path(raw_path, resolved_root, legacy_privacy=legacy_privacy)
+        legacy_prefixes = load_compat_legacy_path_prefixes(resolved_root, vault_yaml=vault_yaml)
+        target = _resolve_memory_by_path(
+            raw_path,
+            resolved_root,
+            legacy_privacy=legacy_privacy,
+            legacy_prefixes=legacy_prefixes,
+        )
         _ensure_propose_visible(target)
 
         resolved_sup_rel = ""
         if sup_trimmed:
             sup_live = _resolve_memory_by_path(
-                sup_trimmed, resolved_root, legacy_privacy=legacy_privacy
+                sup_trimmed,
+                resolved_root,
+                legacy_privacy=legacy_privacy,
+                legacy_prefixes=legacy_prefixes,
             )
             _ensure_propose_visible(sup_live)
             if (
@@ -3009,7 +3634,7 @@ class FleetCompatEngine:
                 raise ValueError("superseded_by cannot refer to target memory")
             resolved_sup_rel = sup_live.rel_path
 
-        caller = self.effective_caller_app() or "anonymous"
+        caller = self.effective_caller_app()
         proposal_id = f"prop-{uuid.uuid4().hex[:12]}"
         created_at = datetime.now(UTC).isoformat()
         proposal = {
@@ -3086,8 +3711,22 @@ class FleetCompatEngine:
 
     # --- (7) & (8) notes_search + notes_explore -----------------------------
 
+    @staticmethod
+    def _notes_gateway_config_error() -> dict[str, Any]:
+        return {
+            "ok": False,
+            "reason_code": "config_error",
+            "error": "notes gateway configuration is invalid",
+            health.HEALTH_KEY: health.derive(
+                result_count=0,
+                reasons=["source_error:qmd"],
+                score_kind="none",
+                failed=True,
+            ),
+        }
+
     def _resolve_notes_target(
-        self, args: dict[str, Any]
+        self, args: dict[str, Any], snapshot: VaultYamlSnapshot,
     ) -> tuple[str, str, dict[str, Any] | None]:
         """Validate source and routing for ``notes_search`` / ``notes_explore``."""
 
@@ -3102,9 +3741,10 @@ class FleetCompatEngine:
             return "", "", {"ok": False, "error": "unsupported notes source"}
         source = raw_source.strip().lower()
 
-        cfg = _read_vault_yaml_safe(self._root) or {}
-        mcp = cfg.get("mcp")
-        mcp_map = mcp if isinstance(mcp, Mapping) else {}
+        if snapshot.error_code:
+            return "", "", self._notes_gateway_config_error()
+
+        mcp_map = snapshot.mcp
         allow_local = mcp_map.get("notes_allow_local") is True
         raw_auto = mcp_map.get("notes_auto_source")
         if raw_auto is None or (isinstance(raw_auto, str) and not raw_auto.strip()):
@@ -3137,12 +3777,13 @@ class FleetCompatEngine:
         return target, auto_source, None
 
     def _notes_backend(
-        self, repository: Repository
-    ) -> tuple[Path, NotesIndex, str, RelatedIndex | None] | None:
+        self, repository: Repository, *, wiring: RecallWiring | None = None,
+        vault_yaml: VaultYamlSnapshot | None = None,
+    ) -> _LocalNotesBackend | None:
         """Return ``(notes_root, notes_index, legacy_privacy, related_index)`` if available."""
 
         injected = self._notes_gateway
-        if _is_local_notes_gateway(injected):
+        if self._notes_gateway_state is None and _is_local_notes_gateway(injected):
             raw_legacy = getattr(
                 injected, "legacy_privacy_default", LEGACY_PRIVACY_FALLBACK
             )
@@ -3153,7 +3794,10 @@ class FleetCompatEngine:
                 getattr(injected, "related", None),
             )
         try:
-            wiring = self._runtime.recall_wiring(repository)
+            wiring = (
+                wiring if wiring is not None
+                else self._runtime.recall_wiring(repository, vault_yaml=vault_yaml)
+            )
         except (RecallAdapterError, MemfwError, OSError, ValueError):
             return None
         if wiring.notes is None:
@@ -3163,7 +3807,7 @@ class FleetCompatEngine:
             notes_db = wiring.notes.index.expanduser()
             if not notes_root.is_dir() or not notes_db.is_file():
                 return None
-            allow_remote = self._runtime.embedding_allow_remote(repository)
+            allow_remote = self._runtime.embedding_allow_remote(repository, vault_yaml=vault_yaml)
             index = NotesIndex(
                 notes_db,
                 embedder=None,
@@ -3174,7 +3818,28 @@ class FleetCompatEngine:
             return None
         return notes_root, index, wiring.notes.legacy_privacy, None
 
-    def _qmd_legacy_privacy(self) -> str:
+    def _notes_request_config(self) -> tuple[Path, VaultYamlSnapshot]:
+        root = self._root
+        try:
+            root = root.resolve()
+        except (OSError, RuntimeError):
+            # Let the bounded reader classify an unresolvable configured root.
+            pass
+        return root, self._runtime.vault_yaml_snapshot(root)
+
+    def _accepted_local_notes_backend(
+        self, root: Path, snapshot: VaultYamlSnapshot,
+    ) -> _LocalNotesBackend | None:
+        if snapshot.generation is None:
+            raise ValueError("vault root does not exist")
+        return self._notes_backend(Repository(root), vault_yaml=snapshot)
+
+    def _qmd_legacy_privacy(
+        self, wiring: RecallWiring | None = None, *, vault_yaml: VaultYamlSnapshot | None = None,
+    ) -> str:
+        state = self._notes_gateway_state
+        if state is not None and state.status == "ready":
+            return state.legacy_privacy
         injected = self._notes_gateway
         raw_legacy = getattr(injected, "legacy_privacy_default", None) or getattr(
             injected, "legacy_privacy", None
@@ -3182,37 +3847,270 @@ class FleetCompatEngine:
         if isinstance(raw_legacy, str):
             return str(legacy_default(raw_legacy))
         try:
-            repo = self._repo()
-            wiring = self._runtime.recall_wiring(repo)
+            wiring = (
+                wiring if wiring is not None
+                else self._runtime.recall_wiring(vault_yaml=vault_yaml)
+            )
             if wiring.notes is not None:
                 return str(legacy_default(wiring.notes.legacy_privacy))
         except (RecallAdapterError, MemfwError, OSError, ValueError):
             pass
         return LEGACY_PRIVACY_FALLBACK
 
-    def _run_qmd_notes(
-        self, query: str, limit: int, args: dict[str, Any]
-    ) -> dict[str, Any] | None:
-        """Query an injected QMD gateway if one is configured; else ``None``."""
+    @staticmethod
+    def _gateway_hit_privacy_level(
+        item: Mapping[str, Any], legacy_privacy: str
+    ) -> str:
+        raw_tags = item.get("tags")
+        if "tags" in item and raw_tags is not None:
+            if isinstance(raw_tags, (list, tuple)):
+                if not all(isinstance(t, str) for t in raw_tags):
+                    return "unknown"
+                norm_tags: Any = raw_tags
+            elif isinstance(raw_tags, str):
+                norm_tags = raw_tags
+            else:
+                return "unknown"
+        else:
+            norm_tags = ()
+        level = _compat_privacy_level(
+            item.get("privacy"),
+            norm_tags,
+            present=("privacy" in item),
+            legacy=legacy_privacy,
+            sensitivity=item.get(SENSITIVITY_KEY),
+        )
+        if "privacy_class" in item:
+            cls_level = _compat_privacy_level(
+                item.get("privacy_class"),
+                (),
+                present=True,
+                legacy=legacy_privacy,
+            )
+            if cls_level not in PRIVACY_LEVELS or level not in PRIVACY_LEVELS:
+                return "unknown"
+            return str(strictest([level, cls_level]))
+        return level
 
-        injected = self._notes_gateway
-        if injected is None or _is_local_notes_gateway(injected):
-            return None
+    def _normalize_gateway_hit(
+        self,
+        item: Any,
+        *,
+        source_name: str,
+        clearance: frozenset[str],
+        legacy_privacy: str,
+    ) -> tuple[dict[str, Any] | None, str | None]:
+        if not isinstance(item, Mapping):
+            return None, None
+        cleaned_path = _clean_safe_note_rel(item.get("path"))
+        if cleaned_path is None:
+            return None, None
+        item_level = self._gateway_hit_privacy_level(item, legacy_privacy)
+        if item_level not in PRIVACY_LEVELS or not admits(clearance, item_level):
+            return None, cleaned_path
+        try:
+            score_val = _check_optional_finite_number(item.get("score"), "score") or 0.0
+        except ValueError:
+            score_val = 0.0
+        raw_title = item.get("title")
+        title_val = raw_title[:512] if isinstance(raw_title, str) else ""
+        raw_snippet = item.get("snippet")
+        snippet_val = raw_snippet[:4000] if isinstance(raw_snippet, str) else ""
+        normalized: dict[str, Any] = {
+            "source": source_name,
+            "path": cleaned_path,
+            "title": title_val,
+            "score": score_val,
+            "snippet": snippet_val,
+        }
+        if "privacy" in item and isinstance(item["privacy"], str):
+            normalized["privacy"] = item["privacy"].strip()[:64]
+        if "privacy_class" in item and isinstance(item["privacy_class"], str):
+            normalized["privacy_class"] = item["privacy_class"].strip()[:64]
+        if SENSITIVITY_KEY in item and isinstance(item[SENSITIVITY_KEY], str):
+            normalized[SENSITIVITY_KEY] = item[SENSITIVITY_KEY].strip()[:64]
+        if "tags" in item:
+            raw_tags = item["tags"]
+            if isinstance(raw_tags, (list, tuple)) and all(isinstance(t, str) for t in raw_tags):
+                normalized["tags"] = [t.strip()[:128] for t in list(raw_tags)[:64]]
+        return normalized, None
+
+    def _invoke_gateway_search(
+        self, injected: Any, query: str, limit: int, args: dict[str, Any]
+    ) -> dict[str, Any] | None:
+        state = self._notes_gateway_state
+        if state is not None:
+            if state.search is None:
+                return None
+            raw = state.search(query, limit)
+            if not isinstance(raw, list) or not all(
+                isinstance(row, dict)
+                and all(isinstance(row.get(field), str) for field in ("path", "title", "snippet"))
+                and isinstance(row.get("score"), (int, float))
+                and not isinstance(row.get("score"), bool)
+                for row in raw
+            ):
+                raise TypeError("invalid notes gateway search result")
+            return {"ok": True, "results": [dict(row) for row in raw]}
+
         if hasattr(injected, "call"):
             raw = injected.call("notes_search", {**args, "query": query, "limit": limit})
             if isinstance(raw, Mapping):
-                return dict(raw)
-        if hasattr(injected, "search"):
-            raw = injected.search(query, limit=limit)
+                out = dict(raw)
+                res_field = out.get("results")
+                if res_field is not None and not isinstance(res_field, (list, tuple)):
+                    raise TypeError("invalid notes gateway search result")
+                return out
+        search_fn = getattr(injected, "search", None)
+        if callable(search_fn):
+            raw = search_fn(query, limit)
+            if isinstance(raw, (list, tuple)):
+                return {"ok": True, "results": list(raw)}
             if isinstance(raw, Mapping):
-                return dict(raw)
+                out = dict(raw)
+                res_field = out.get("results")
+                if res_field is not None and not isinstance(res_field, (list, tuple)):
+                    raise TypeError("invalid notes gateway search result")
+                return out
+            raise TypeError("invalid notes gateway search result")
         return None
+
+    def _run_qmd_notes(
+        self, query: str, limit: int, args: dict[str, Any]
+    ) -> dict[str, Any] | None:
+        """Query a configured or injected QMD gateway bounded by timeout; else ``None``."""
+
+        injected = self._notes_gateway
+        if not self._has_remote_notes_gateway():
+            return None
+        status, value = self._notes_gateway_runner.run(
+            lambda: self._invoke_gateway_search(injected, query, limit, args),
+            self._notes_gateway_timeout(),
+        )
+        if status == "ok":
+            return value if isinstance(value, dict) else None
+        if status == "timeout":
+            raise TimeoutError("notes gateway timed out")
+        if status == "busy":
+            raise RuntimeError("notes gateway busy")
+        if isinstance(value, Exception):
+            raise value
+        raise RuntimeError("notes gateway failed")
+
+    def _extract_gateway_note_body(
+        self,
+        raw_text: str,
+        *,
+        hit: Mapping[str, Any],
+        clearance: frozenset[str],
+        legacy_privacy: str,
+    ) -> str:
+        # Enforce privacy BEFORE enforcing the 300 KiB size cap to prevent an
+        # existence/size oracle on oversized private notes.
+        hit_level = self._gateway_hit_privacy_level(hit, legacy_privacy)
+        if hit_level not in PRIVACY_LEVELS or not admits(clearance, hit_level):
+            raise FileNotFoundError("not found")
+
+        stripped_bom = raw_text.lstrip("\ufeff")
+        head_text = (
+            stripped_bom[:_MAX_NOTE_HEADER_BYTES]
+            .replace("\r\n", "\n")
+            .replace("\r", "\n")
+            .replace("\u2028", "\n")
+            .replace("\u2029", "\n")
+        )
+        head_lines = head_text.split("\n")
+        first_line = head_lines[0] if head_lines else ""
+        has_fm = False
+        if first_line == "---":
+            has_fm = True
+        elif first_line.strip() == "---":
+            # Reject indented or trailing-whitespace frontmatter opener fail-closed.
+            raise FileNotFoundError("not found")
+
+        closing_idx: int | None = None
+        if has_fm:
+            scan_limit = min(len(head_lines), _MAX_FM_LINES + 2)
+            for idx in range(1, scan_limit):
+                if head_lines[idx] == "---":
+                    closing_idx = idx
+                    break
+            if closing_idx is None:
+                raise FileNotFoundError("not found")
+            fm_lines = head_lines[1:closing_idx]
+            if len(fm_lines) > _MAX_FM_LINES:
+                raise FileNotFoundError("not found")
+            fm_text = "\n".join(fm_lines)
+            try:
+                for token in yaml.scan(fm_text):
+                    if isinstance(token, (yaml.AliasToken, yaml.AnchorToken)):
+                        raise FileNotFoundError("not found")
+                node = (
+                    yaml.compose(fm_text, Loader=UniqueSafeLoader)
+                    if fm_text.strip()
+                    else None
+                )
+            except FileNotFoundError:
+                raise
+            except (yaml.YAMLError, RecursionError, ValueError) as exc:
+                raise FileNotFoundError("not found") from exc
+
+            if node is not None:
+                if not isinstance(node, yaml.MappingNode) or node.flow_style:
+                    raise FileNotFoundError("not found")
+                try:
+                    parsed = yaml.load(fm_text, Loader=UniqueSafeLoader)
+                except (yaml.YAMLError, RecursionError, ValueError) as exc:
+                    raise FileNotFoundError("not found") from exc
+                if not isinstance(parsed, Mapping):
+                    raise FileNotFoundError("not found")
+            else:
+                parsed = {}
+
+            if any(k in parsed for k in ("privacy", "privacy_class", SENSITIVITY_KEY)):
+                fm_level = self._gateway_hit_privacy_level(parsed, legacy_privacy)
+                if fm_level not in PRIVACY_LEVELS or not admits(clearance, fm_level):
+                    raise FileNotFoundError("not found")
+            if "tags" in parsed and parsed["tags"] is not None:
+                raw_fm_tags = parsed["tags"]
+                if isinstance(raw_fm_tags, list):
+                    if not all(isinstance(t, str) for t in raw_fm_tags):
+                        raise FileNotFoundError("not found")
+                elif not isinstance(raw_fm_tags, str):
+                    raise FileNotFoundError("not found")
+                tag_level = _compat_privacy_level(
+                    "public",
+                    raw_fm_tags,
+                    present=True,
+                    legacy=legacy_privacy,
+                )
+                if tag_level not in PRIVACY_LEVELS or not admits(clearance, tag_level):
+                    raise FileNotFoundError("not found")
+
+        raw_bytes = raw_text.encode("utf-8")
+        if len(raw_bytes) > _MAX_NOTE_EXPLORE_BYTES:
+            raise ValueError("file exceeds maximum size")
+
+        if not has_fm:
+            return stripped_bom
+
+        assert closing_idx is not None
+        full_lines = (
+            stripped_bom.replace("\r\n", "\n")
+            .replace("\r", "\n")
+            .replace("\u2028", "\n")
+            .replace("\u2029", "\n")
+            .split("\n")
+        )
+        return "\n".join(full_lines[closing_idx + 1 :])
 
     def _compat_notes_search(
         self,
         args: dict[str, Any],
         *,
         default_limit: int = 5,
+        snapshot: VaultYamlSnapshot | None = None,
+        local_backend: Callable[[], _LocalNotesBackend | None] | None = None,
     ) -> dict[str, Any]:
         raw_query = args.get("query")
         if not isinstance(raw_query, str) or "\x00" in raw_query or not raw_query.strip():
@@ -3276,18 +4174,45 @@ class FleetCompatEngine:
         tenant_arg = _check_optional_str(args.get("tenant"), "tenant") or ""
         _rerank_model = _check_optional_str(args.get("rerank_model"), "rerank_model")
 
-        target, _auto, route_err = self._resolve_notes_target(args)
+        root = self._root
+        if snapshot is None:
+            root, snapshot = self._notes_request_config()
+        target, _auto, route_err = self._resolve_notes_target(args, snapshot)
         if route_err is not None:
             return route_err
 
         if target == "qmd":
+            gw_state = self._notes_state_for_snapshot(snapshot)
+            if gw_state is not None and gw_state.status == "config_error":
+                return self._notes_gateway_config_error()
             try:
-                qmd_raw = self._run_qmd_notes(query, limit, args)
-            except Exception as exc:
-                err_text = _sanitize_err(str(exc), self._root, exc=exc)
+                qmd_raw = (
+                    None if gw_state is not None and gw_state.status == "unconfigured"
+                    else self._run_qmd_notes(query, limit, args)
+                )
+            except TimeoutError:
                 return {
                     "query": query,
                     "ok": False,
+                    **({"reason_code": "source_timeout:qmd"} if gw_state is not None else {}),
+                    "sources": ["qmd"],
+                    "results": [],
+                    "errors": ["notes gateway timed out"],
+                    "error": "notes gateway timed out",
+                    "source_count": 0,
+                    health.HEALTH_KEY: health.derive(
+                        result_count=0,
+                        reasons=["source_timeout:qmd"],
+                        score_kind="none",
+                        failed=True,
+                    ),
+                }
+            except Exception:
+                err_text = "notes gateway error"
+                return {
+                    "query": query,
+                    "ok": False,
+                    **({"reason_code": "source_error:qmd"} if gw_state is not None else {}),
                     "sources": ["qmd"],
                     "results": [],
                     "errors": [err_text],
@@ -3350,27 +4275,39 @@ class FleetCompatEngine:
                     fail_payload["reason_code"] = qmd_raw["reason_code"]
                 return fail_payload
 
-            clearance = self._active_clearance()
-            legacy_privacy = self._qmd_legacy_privacy()
+            raw_results_field = qmd_raw.get("results")
+            if raw_results_field is not None and not isinstance(raw_results_field, (list, tuple)):
+                return {
+                    "query": query,
+                    "ok": False,
+                    "sources": ["qmd"],
+                    "results": [],
+                    "errors": ["notes gateway returned invalid results"],
+                    "error": "notes gateway returned invalid results",
+                    "source_count": 0,
+                    health.HEALTH_KEY: health.derive(
+                        result_count=0,
+                        reasons=["source_error:qmd"],
+                        score_kind="none",
+                        failed=True,
+                    ),
+                }
+            clearance = self._notes_gateway_clearance()
+            legacy_privacy = self._qmd_legacy_privacy(vault_yaml=snapshot)
             filtered_hits: list[dict[str, Any]] = []
             withheld_qmd_paths: set[str] = set()
-            for item in list(qmd_raw.get("results") or []):
-                if not isinstance(item, Mapping):
-                    continue
-                cleaned_path = _clean_safe_note_rel(item.get("path"))
-                if cleaned_path is None:
-                    continue
-                item_level = _compat_privacy_level(
-                    item.get("privacy"),
-                    item.get("tags") or (),
-                    present=("privacy" in item),
-                    legacy=legacy_privacy,
-                    sensitivity=item.get("sensitivity"),
+            for item in list(raw_results_field or []):
+                normalized_hit, withheld_path = self._normalize_gateway_hit(
+                    item,
+                    source_name="qmd",
+                    clearance=clearance,
+                    legacy_privacy=legacy_privacy,
                 )
-                if item_level not in PRIVACY_LEVELS or not admits(clearance, item_level):
-                    withheld_qmd_paths.add(cleaned_path)
+                if withheld_path is not None:
+                    withheld_qmd_paths.add(withheld_path)
                     continue
-                filtered_hits.append({**dict(item), "source": "qmd", "path": cleaned_path})
+                if normalized_hit is not None:
+                    filtered_hits.append(normalized_hit)
 
             qmd_degraded = bool(qmd_raw.get("degraded")) or bool(sanitized_qmd_errors)
             qmd_reasons: set[str] = set()
@@ -3378,6 +4315,11 @@ class FleetCompatEngine:
                 qmd_reasons.add("source_error:qmd")
             if withheld_qmd_paths:
                 qmd_reasons.add(f"withheld:privacy:{len(withheld_qmd_paths)}")
+            if min_cov is not None:
+                filtered_hits = [
+                    hit for hit in filtered_hits
+                    if query_coverage(query, f"{hit['title']} {hit['snippet']}") >= min_cov
+                ]
             kept_qmd = filtered_hits[:limit]
             return {
                 "query": query,
@@ -3393,8 +4335,10 @@ class FleetCompatEngine:
                 ),
             }
 
-        repository = self._repo()
-        backend = self._notes_backend(repository)
+        backend = (
+            self._accepted_local_notes_backend(root, snapshot)
+            if local_backend is None else local_backend()
+        )
         if backend is None:
             return {
                 "query": query,
@@ -3414,20 +4358,23 @@ class FleetCompatEngine:
 
         withheld_paths: set[str] = set()
 
+        def admit_path(path: str) -> bool:
+            return _compat_note_admitted(notes_root, path, clearance, legacy_privacy)
+
         def admit_note(hit: NoteHit) -> bool:
-            if _compat_note_admitted(notes_root, hit.path, clearance, legacy_privacy):
+            if admit_path(hit.path):
                 return True
             withheld_paths.add(hit.path)
             return False
 
         injected = self._notes_gateway
-        is_local_gw = _is_local_notes_gateway(injected)
+        is_local_gw = self._notes_gateway_state is None and _is_local_notes_gateway(injected)
         reranker = getattr(injected, "reranker", None) if is_local_gw else None
         trace_store = getattr(injected, "feedback_store", None) if is_local_gw else None
         allow_remote = (
             getattr(injected, "allow_remote", None)
             if is_local_gw
-            else self._runtime.embedding_allow_remote(repository)
+            else self._runtime.embedding_allow_remote(vault_yaml=snapshot)
         )
 
         retriever = NotesRetriever(
@@ -3445,6 +4392,7 @@ class FleetCompatEngine:
             allow_remote=allow_remote,
             admit=admit_note,
         )
+        note_scope: dict[str, Any] = {"path_admit": admit_path} if readonly.has_cjk(query) else {}
         result = retriever.search(
             query,
             limit=limit,
@@ -3457,6 +4405,7 @@ class FleetCompatEngine:
             metadata=meta_arg,
             since=since_val,
             until=until_val,
+            **note_scope,
         )
 
         # Defense-in-depth re-check on cleared pool (preserve withheld_paths!).
@@ -3585,16 +4534,39 @@ class FleetCompatEngine:
         if not isinstance(raw_query, str) or "\x00" in raw_query or not raw_query.strip():
             raise ValueError("query required")
         limit = _check_int(args.get("limit", 3), "limit", default=3, minimum=1, maximum=20)
-        search_payload = self._compat_notes_search({**args, "limit": limit}, default_limit=3)
+        root, snapshot = self._notes_request_config()
+
+        @functools.cache
+        def local_backend() -> _LocalNotesBackend | None:
+            return self._accepted_local_notes_backend(root, snapshot)
+
+        search_payload = self._compat_notes_search(
+            {**args, "limit": limit}, default_limit=3, snapshot=snapshot,
+            local_backend=local_backend,
+        )
         if search_payload.get("ok") is False:
             return search_payload
+        if snapshot.generation is None:
+            raise ValueError("vault root does not exist")
 
-        repository = self._repo()
-        backend = self._notes_backend(repository)
+        injected_gw = self._notes_gateway
+        gw_read_fn = None
+        if search_payload.get("sources") == ["qmd"] and self._has_remote_notes_gateway():
+            state = self._notes_gateway_state
+            gw_read_fn = state.read if state is not None else getattr(injected_gw, "read", None)
+        use_gateway_read = callable(gw_read_fn)
+
+        backend = None if use_gateway_read else local_backend()
         notes_root = backend[0] if backend is not None else self._root
-        legacy_privacy = backend[2] if backend is not None else LEGACY_PRIVACY_FALLBACK
+        legacy_privacy = (
+            self._qmd_legacy_privacy(vault_yaml=snapshot)
+            if use_gateway_read
+            else (backend[2] if backend is not None else LEGACY_PRIVACY_FALLBACK)
+        )
         related_idx: RelatedIndex | None = backend[3] if backend is not None else None
-        clearance = self._active_clearance()
+        clearance = (
+            self._notes_gateway_clearance() if use_gateway_read else self._active_clearance()
+        )
 
         resolved_root: Path | None = (
             notes_root.expanduser().resolve() if backend is not None else None
@@ -3611,66 +4583,104 @@ class FleetCompatEngine:
         explored: list[dict[str, Any]] = []
         errors: list[str] = list(search_payload.get("errors") or [])
         had_read_error = False
+        gw_timeout = self._notes_gateway_timeout()
 
         for hit in list(search_payload.get("results") or []):
             item = dict(hit)
+            for spoof_key in ("read_error", "headings", "sections", "links", "content_chars"):
+                item.pop(spoof_key, None)
             raw_rel = str(item.get("path") or "")
             try:
-                if backend is None or resolved_root is None:
-                    raise FileNotFoundError("not found")
                 cleaned = _clean_safe_note_rel(raw_rel)
                 if cleaned is None:
                     raise FileNotFoundError("not found")
-                rel = cleaned
-                disk = exact_disk_file(resolved_root, rel)
-                if disk is None:
-                    resolution = get_path_map().resolve(cleaned)
-                    if (
-                        resolution.status not in {"exact", "handelized"}
-                        or resolution.resolved is None
-                    ):
+                if use_gateway_read:
+                    assert callable(gw_read_fn)
+                    r_status, r_val = self._notes_gateway_runner.run(
+                        functools.partial(gw_read_fn, cleaned),
+                        gw_timeout,
+                    )
+                    if r_status == "timeout":
+                        raise TimeoutError("notes gateway read timed out")
+                    if r_status == "busy":
+                        raise RuntimeError("notes gateway busy")
+                    if r_status == "error":
+                        if isinstance(r_val, Exception):
+                            raise r_val
+                        raise RuntimeError("notes gateway read failed")
+                    if not isinstance(r_val, str):
+                        raise ValueError("invalid note content")
+                    body = self._extract_gateway_note_body(
+                        r_val,
+                        hit=hit,
+                        clearance=clearance,
+                        legacy_privacy=legacy_privacy,
+                    )
+                    parsed = _parse_markdown_explore(body)
+                    item["path"] = cleaned
+                    item["headings"] = parsed["headings"]
+                    item["sections"] = parsed["sections"]
+                    item["links"] = parsed["links"]
+                    item["content_chars"] = parsed["content_chars"]
+                else:
+                    if backend is None or resolved_root is None:
                         raise FileNotFoundError("not found")
-                    rel = resolution.resolved
+                    rel = cleaned
                     disk = exact_disk_file(resolved_root, rel)
-                if disk is None or not note_file_inside_root(disk, resolved_root):
-                    raise FileNotFoundError("not found")
+                    if disk is None:
+                        resolution = get_path_map().resolve(cleaned)
+                        if (
+                            resolution.status not in {"exact", "handelized"}
+                            or resolution.resolved is None
+                        ):
+                            raise FileNotFoundError("not found")
+                        rel = resolution.resolved
+                        disk = exact_disk_file(resolved_root, rel)
+                    if disk is None or not note_file_inside_root(disk, resolved_root):
+                        raise FileNotFoundError("not found")
 
-                _fm, body = self._explore_read_note(
-                    disk, clearance, legacy_privacy, root=resolved_root
-                )
-                parsed = _parse_markdown_explore(body)
-                item["path"] = rel
-                item["headings"] = parsed["headings"]
-                item["sections"] = parsed["sections"]
-                item["links"] = parsed["links"]
-                item["content_chars"] = parsed["content_chars"]
-                if related_idx is not None:
-                    neighbors: list[dict[str, Any]] = []
-                    for n in related_idx.related("notes", rel, limit=10):
-                        if not isinstance(n, Mapping) or n.get("source") not in (
-                            "notes",
-                            "notes_sections",
-                        ):
-                            continue
-                        n_path = n.get("path") or (
-                            n.get("id") if n.get("source") == "notes" else None
-                        )
-                        if n_path and _compat_note_admitted(
-                            resolved_root,
-                            str(n_path),
-                            clearance,
-                            legacy_privacy,
-                            get_path_map=get_path_map,
-                        ):
-                            neighbors.append(dict(n))
-                    item["graph"] = neighbors
+                    _fm, body = self._explore_read_note(
+                        disk, clearance, legacy_privacy, root=resolved_root
+                    )
+                    parsed = _parse_markdown_explore(body)
+                    item["path"] = rel
+                    item["headings"] = parsed["headings"]
+                    item["sections"] = parsed["sections"]
+                    item["links"] = parsed["links"]
+                    item["content_chars"] = parsed["content_chars"]
+                    if related_idx is not None:
+                        neighbors: list[dict[str, Any]] = []
+                        for n in related_idx.related("notes", rel, limit=10):
+                            if not isinstance(n, Mapping) or n.get("source") not in (
+                                "notes",
+                                "notes_sections",
+                            ):
+                                continue
+                            n_path = n.get("path") or (
+                                n.get("id") if n.get("source") == "notes" else None
+                            )
+                            if n_path and _compat_note_admitted(
+                                resolved_root,
+                                str(n_path),
+                                clearance,
+                                legacy_privacy,
+                                get_path_map=get_path_map,
+                            ):
+                                neighbors.append(dict(n))
+                        item["graph"] = neighbors
             except Exception as exc:
                 had_read_error = True
-                safe_msg = (
-                    "not found"
-                    if isinstance(exc, FileNotFoundError)
-                    else _sanitize_err(str(exc), self._root, notes_root, exc=exc)
-                )
+                if isinstance(exc, FileNotFoundError):
+                    safe_msg = "not found"
+                elif use_gateway_read:
+                    if isinstance(exc, TimeoutError):
+                        safe_msg = "notes gateway read timed out"
+                    elif isinstance(exc, ValueError) and str(exc) == "file exceeds maximum size":
+                        safe_msg = "file exceeds maximum size"
+                    else:
+                        safe_msg = "notes gateway read failed"
+                else:
+                    safe_msg = _sanitize_err(str(exc), self._root, notes_root, exc=exc)
                 item["read_error"] = safe_msg
                 errors.append(safe_msg)
             explored.append(item)
@@ -3696,7 +4706,11 @@ class FleetCompatEngine:
 
     # --- (9) recall ---------------------------------------------------------
 
-    def _compat_recall(self, args: dict[str, Any]) -> dict[str, Any]:
+    def _compat_recall(
+        self, args: dict[str, Any], *, started_mono: float | None = None,
+    ) -> dict[str, Any]:
+        if started_mono is None:
+            started_mono = time.monotonic()
         try:
             validate_compat_tool_app_args(args)
         except ValueError as exc:
@@ -3740,19 +4754,104 @@ class FleetCompatEngine:
             if since_dt is not None:
                 since_iso = since_dt.isoformat()
 
-        started_mono = time.monotonic()
         now = datetime.now(UTC)
-        repository = self._repo()
-        resolved_root = repository.root
         clearance = self._active_clearance()
-        legacy_privacy = self._runtime.legacy_privacy()
-        caller_app = self.effective_caller_app()
+        legacy_privacy = LEGACY_PRIVACY_FALLBACK
+        caller_app = self._bound_caller_app()
         current_session_id = os.environ.get(SESSION_ID_ENV, "").strip()
         weights = _INTENT_WEIGHTS[intent]
 
-        ontology_info = _expand_ontology_terms(resolved_root, query)
-        lifecycle, wiring_failed = self._load_lifecycle_strict(repository)
-        meta_index_stale = wiring_failed or bool(lifecycle is not None and lifecycle.unreadable)
+        # A changed config is read on a bounded worker. Until it completes, the last
+        # validated total is the only explicit budget the server can enforce.
+        cached_wiring: RecallWiring | None = self._runtime.fleet_recall_cached_wiring()
+        config_timeout = (
+            cached_wiring.total_timeout_seconds
+            if cached_wiring is not None and cached_wiring.total_timeout_set
+            else self._runtime.total_timeout
+        )
+
+        def load_config() -> tuple[
+            Repository, VaultYamlSnapshot, RecallWiring, NotesGatewayState | None,
+        ]:
+            try:
+                repo = self._repo()
+            except VaultYamlReadError as exc:
+                raise RecallConfigError(exc.code) from None
+            except OSError:
+                raise RecallConfigError("config_unreadable") from None
+            snapshot, wiring = self._runtime.fleet_recall_config(repo)
+            return repo, snapshot, wiring, self._notes_state_for_snapshot(snapshot)
+
+        config_deadline = started_mono + config_timeout
+        repository: Repository | None = None
+        vault_yaml: VaultYamlSnapshot | None = None
+        recall_wiring: RecallWiring | None = None
+        wiring_error: RecallAdapterError | None = None
+        gw_state = self._notes_gateway_state
+        config_status, config_result = self._notes_gateway_runner.submit(
+            load_config, key="recall:configuration",
+        ).wait(config_deadline)
+        if config_status == "ok":
+            repository, vault_yaml, recall_wiring, gw_state = config_result
+        elif config_status == "error":
+            if not isinstance(config_result, RecallAdapterError):
+                raise config_result
+            wiring_error = config_result
+
+        resolved_root = repository.root if repository is not None else self._root
+        limits = recall_wiring or cached_wiring or RecallWiring()
+        total_cap = limits.max_inflight if limits.max_inflight_set else None
+        recall_deadline = (
+            started_mono + limits.total_timeout_seconds if limits.total_timeout_set else math.inf
+        )
+        memory_deadline = min(
+            recall_deadline, started_mono + limits.timeout_for("memory", math.inf),
+        )
+
+        def wiring_reason(exc: RecallAdapterError) -> str:
+            # Config and load failures share one public token. Other adapter
+            # codes (for example a shadow-log failure) stay as their own reason.
+            return public_config_token(exc) or exc.code
+
+        def run_source(
+            source: str,
+            search: Callable[[], Any],
+            *,
+            error_status: Literal["error", "unavailable"] = "error",
+            error_reason: str = "",
+            deadline: float = math.inf,
+        ) -> tuple[SourceScope, Any]:
+            if wiring_error is not None:
+                return SourceScope(source, "error", wiring_reason(wiring_error), 0, 0, 0), None
+            if config_status != "ok":
+                return SourceScope(source, "timeout", f"source_timeout:{source}", 0, 0, 0), None
+            began = time.monotonic()
+            cutoff = min(
+                recall_deadline, deadline, started_mono + limits.timeout_for(source, math.inf),
+            )
+            if began >= cutoff:
+                return SourceScope(source, "timeout", f"source_timeout:{source}", 0, 0, 0), None
+            pending = self._notes_gateway_runner.submit(
+                search,
+                registry=self._runtime.recall_inflight,
+                key=f"source:{source}",
+                total_limit=total_cap,
+            )
+            status, value = pending.wait(cutoff)
+            elapsed = int((time.monotonic() - began) * 1000)
+            if status == "ok":
+                return SourceScope(source, "ok", "", 0, elapsed, 0), value
+            if status == "timeout" or (status == "error" and isinstance(value, TimeoutError)):
+                reason = f"source_timeout:{source}"
+                return SourceScope(source, "timeout", reason, 0, elapsed, 0), None
+            if status == "busy":
+                return SourceScope(source, "busy", f"source_busy:{source}", 0, elapsed, 0), None
+            reason = error_reason or f"source_error:{source}"
+            return SourceScope(source, error_status, reason, 0, elapsed, 0), None
+
+        ontology_info: dict[str, Any] = {"expanded": [], "matched_oids": []}
+        lifecycle: Lifecycle | None = None
+        meta_index_stale = config_status != "ok"
 
         withheld_privacy_ids: set[str] = set()
         withheld_tenant_ids: set[str] = set()
@@ -3761,18 +4860,147 @@ class FleetCompatEngine:
         withheld_note_paths: set[str] = set()
         own_session_excluded = 0
 
+        # Remote notes can overlap memory unless the request has a single worker slot.
+        injected_gw = self._notes_gateway
+        has_gw_config_error = gw_state is not None and gw_state.status == "config_error"
+        config_read_failed = (
+            wiring_error is not None and wiring_error.code in _VAULT_CONFIG_READ_ERRORS
+        )
+        use_remote_notes_gw = (
+            gw_state.status == "ready" if gw_state is not None else self._has_remote_notes_gateway()
+        )
+        notes_limit = min(20, max(limit * 2, 10))
+        notes_pending: PendingGatewayCall[
+            tuple[list[dict[str, Any]], set[str], int, bool]
+        ] | None = None
+        notes_deadline: float | None = None
+
+        def search_remote_notes() -> tuple[list[dict[str, Any]], set[str], int, bool]:
+            assert notes_deadline is not None
+            cutoff = notes_deadline
+            raw = self._invoke_gateway_search(
+                injected_gw, query, notes_limit,
+                {"query": query, "limit": notes_limit, "source": "qmd"},
+            )
+            if not isinstance(raw, Mapping) or raw.get("ok") is False:
+                raise TypeError("invalid notes gateway response")
+            raw_items = raw.get("results")
+            if raw_items is not None and not isinstance(raw_items, (list, tuple)):
+                raise TypeError("invalid notes gateway results")
+            if time.monotonic() >= cutoff:
+                raise TimeoutError
+            gw_clearance = self._notes_gateway_clearance()
+            gw_legacy = self._qmd_legacy_privacy(recall_wiring, vault_yaml=vault_yaml)
+            hits: list[dict[str, Any]] = []
+            withheld: set[str] = set()
+            for item in raw_items or ():
+                if time.monotonic() >= cutoff:
+                    raise TimeoutError
+                norm_hit, withheld_path = self._normalize_gateway_hit(
+                    item, source_name="notes", clearance=gw_clearance, legacy_privacy=gw_legacy,
+                )
+                if withheld_path is not None:
+                    withheld.add(withheld_path)
+                elif norm_hit is not None:
+                    hits.append({
+                        "source": "notes",
+                        "path": norm_hit["path"],
+                        "title": norm_hit["title"],
+                        "snippet": norm_hit["snippet"][:400],
+                        "providers": ["notes"],
+                    })
+            raw_errors = raw.get("errors")
+            has_errors = bool(raw.get("degraded")) or (
+                isinstance(raw_errors, (list, tuple))
+                and any(str(error).strip() for error in raw_errors)
+            )
+            return hits, withheld, len(raw_items or ()), has_errors
+
+        def start_remote_notes(
+            *, wait_for_slot: bool = False,
+        ) -> PendingGatewayCall[tuple[list[dict[str, Any]], set[str], int, bool]] | None:
+            nonlocal notes_deadline
+            if not use_remote_notes_gw or config_status != "ok":
+                return None
+            submitted = time.monotonic()
+            if notes_deadline is None:
+                notes_deadline = min(
+                    recall_deadline,
+                    started_mono + limits.timeout_for("notes", math.inf),
+                    submitted + self._notes_gateway_timeout(),
+                )
+            if submitted >= notes_deadline:
+                return None
+            return self._notes_gateway_runner.submit(
+                search_remote_notes,
+                registry=self._runtime.recall_inflight,
+                total_limit=total_cap,
+                reservation_deadline=notes_deadline if wait_for_slot else None,
+            )
+
+        if total_cap != 1:
+            notes_pending = start_remote_notes()
+
         # 1) Memory source via RecallKernel (+ ontology-expanded fallback query)
-        self._runtime.ensure_index(repository)
         scope_rows: list[SourceScope] = []
         memory_hits_list: list[dict[str, Any]] = []
         progress_events: list[dict[str, Any]] = []
 
-        try:
-            kernel = self._runtime.build_recall_kernel(
-                repository,
-                include_history=False,
-                include_builtin=True,
+        retired_matches: dict[str, str] = {}
+
+        def prepare_memory_recall() -> tuple[dict[str, Any], _FleetSearchAdmission, bool, Any]:
+            assert repository is not None and vault_yaml is not None
+            legacy = legacy_default_from_config(vault_yaml.config)
+            if time.monotonic() >= memory_deadline:
+                raise TimeoutError
+            ontology = _expand_ontology_terms(resolved_root, query, vault_yaml)
+            if time.monotonic() >= memory_deadline:
+                raise TimeoutError
+            loaded, wiring_failed = self._load_lifecycle_strict(repository, wiring=recall_wiring)
+            if time.monotonic() >= memory_deadline:
+                raise TimeoutError
+            self._runtime.ensure_index(repository)
+            if time.monotonic() >= memory_deadline:
+                raise TimeoutError
+            admission = _FleetSearchAdmission(
+                tenant=self._tenant, allowed_sources=self._allowed_sources, clearance=clearance,
+                legacy_privacy=legacy, lifecycle=loaded, now=now, since=since_dt,
             )
+            kernel = self._runtime.build_recall_kernel(
+                repository, include_history=False, include_builtin=True,
+                cjk_short_admission=admission.short_cjk(resolved_root, retired_matches),
+                adapter_candidate_admit=functools.partial(
+                    admission.adapter_candidate_decision, resolved_root,
+                ),
+                wiring=recall_wiring,
+                vault_yaml=vault_yaml,
+            )
+            return ontology, admission, wiring_failed, kernel
+
+        shadow_boundary: RecallBoundary | None = None
+        admission: _FleetSearchAdmission | None = None
+        preparation_status = config_status
+        try:
+            if wiring_error is not None:
+                raise wiring_error
+            if config_status != "ok" or time.monotonic() >= memory_deadline:
+                raise TimeoutError
+            preparation = self._notes_gateway_runner.submit(
+                prepare_memory_recall,
+                registry=self._runtime.recall_inflight,
+                key="source:memory_setup",
+                total_limit=total_cap,
+            )
+            preparation_status, prepared = preparation.wait(memory_deadline)
+            if preparation_status in ("timeout", "busy"):
+                raise TimeoutError
+            if preparation_status == "error":
+                if isinstance(prepared, Exception):
+                    raise prepared
+                raise RuntimeError("memory recall setup failed")
+            ontology_info, admission, wiring_failed, kernel = prepared
+            lifecycle, legacy_privacy = admission.lifecycle, admission.legacy_privacy
+            meta_index_stale = wiring_failed or bool(lifecycle is not None and lifecycle.unreadable)
             boundary = RecallBoundary(
                 tier="fast",
                 filters=FilterPolicy(
@@ -3789,15 +5017,64 @@ class FleetCompatEngine:
                 sources=tuple(kernel.providers.keys()),
                 scope="memories",
                 intent=intent,
+                total_timeout_seconds=limits.total_timeout_seconds,
+                deadline_monotonic=memory_deadline if math.isfinite(memory_deadline) else None,
+                source_deadlines=tuple(
+                    (name, started_mono + limits.timeout_for(name, math.inf))
+                    for name in kernel.providers if limits.timeout_for(name, math.inf) < math.inf
+                ),
             )
+            if limits.provider_timeout_set or limits.source_timeouts:
+                boundary = replace(boundary, timeout_seconds=max(
+                    limits.provider_timeout_seconds,
+                    *(seconds for _, seconds in limits.source_timeouts),
+                    0.0,
+                ))
             outcome = kernel.search(query, boundary)
+            # Record the boundary before the progress prefilter. File reads
+            # run on the memory source worker below, so a blocked read still
+            # ends as this request's memory timeout and the on-mode shadow
+            # line keeps this boundary's degraded row.
+            shadow_boundary = boundary
+            # The progress kernel keeps five events on the memory-scoped page.
+            # With or without since, choose the 50-candidate budget here.
+            # Events this caller cannot see are dropped before the middle page
+            # (``boundary.limit``). A since bound also drops older events there.
+            # The live projection checks the same predicate, and the timestamp,
+            # again on the parse this loop returns. More than 50 invisible
+            # events can still hide a later visible one.
+            progress_candidates: Sequence[Any] = ()
+            if intent == PROGRESS_INTENT:
+                wide_events = kernel.search(
+                    query,
+                    replace(boundary, scope="events", intent=None, limit=50),
+                )
+                # ``scope="events"`` places that budget on ``hits``. An empty
+                # budget must not erase events the memory-scoped progress
+                # round already returned; those rows are filtered on the
+                # worker under the same deadline.
+                progress_candidates = wide_events.hits or outcome.events
+
+                def _visible_progress_event(live: _LiveMemory) -> bool:
+                    return _progress_event_visible(
+                        live,
+                        tenant=self._tenant,
+                        allowed_sources=self._allowed_sources,
+                        clearance=clearance,
+                        legacy_privacy=legacy_privacy,
+                        lifecycle=lifecycle,
+                        now=now,
+                    )
             scope_rows.extend(row for row in outcome.scope if row.source != "events")
             cand_hits = list(outcome.hits)
+            admission_rejections = dict(outcome._admission_rejections)
 
-            if ontology_info["expanded"]:
+            if ontology_info["expanded"] and time.monotonic() < memory_deadline:
                 exp_query = " ".join([query, *ontology_info["expanded"][:5]])[:500]
                 try:
                     exp_outcome = kernel.search(exp_query, boundary)
+                    for memory_id, reason in exp_outcome._admission_rejections:
+                        admission_rejections.setdefault(memory_id, reason)
                     seen_mem = {h.memory_id for h in cand_hits}
                     for h in exp_outcome.hits:
                         if h.memory_id not in seen_mem:
@@ -3806,294 +5083,342 @@ class FleetCompatEngine:
                 except Exception:
                     pass
 
-            for hit in cand_hits:
-                mem_path = resolved_root / "memories" / f"{hit.memory_id}.md"
-                try:
-                    live = _inspect_live_memory_file(
-                        mem_path,
-                        resolved_root,
-                        legacy_privacy=legacy_privacy,
-                        expected_id=hit.memory_id,
-                    )
-                except FileNotFoundError:
-                    withheld_other_ids.add(hit.memory_id)
-                    continue
-                fm = live.frontmatter
-                if str(fm.get("tenant") or "") != self._tenant:
-                    withheld_tenant_ids.add(live.memory_id)
-                    continue
-                live_source = str(fm.get("source") or "") if "source" in fm else "manual"
-                if self._allowed_sources and live_source not in self._allowed_sources:
-                    withheld_other_ids.add(live.memory_id)
-                    continue
-                if not admits(clearance, live.privacy_level):
-                    withheld_privacy_ids.add(live.memory_id)
-                    continue
-                tags_raw = fm.get("tags") or []
-                tags_list = [str(t) for t in tags_raw] if isinstance(tags_raw, list) else []
-                meta_item, join_failed = _meta_item_for(live.memory_id, tags_list, lifecycle)
-                eff_privacy = live.privacy_level
-                if (
-                    meta_item is not None
-                    and "privacy" in meta_item
-                    and meta_item.get("privacy") is not None
-                ):
-                    meta_priv = _compat_privacy_level(
-                        meta_item.get("privacy"), (), present=True, legacy=legacy_privacy
-                    )
-                    eff_privacy = str(strictest([eff_privacy, meta_priv]))
-                if not admits(clearance, eff_privacy):
-                    withheld_privacy_ids.add(live.memory_id)
-                    continue
-                if join_failed:
-                    withheld_other_ids.add(live.memory_id)
-                    continue
-                eff_lc, sup_by, retired = _evaluate_doc_lifecycle(
-                    fm,
-                    meta_item,
-                    now=now,
-                    as_of=None,
-                    include_history=False,
-                    raw_valid_until=live.raw_valid_until,
-                )
-                if retired:
-                    withheld_retired_ids.add(live.memory_id)
-                    continue
-                doc_ts = (
-                    _optional_iso_dt(fm.get("recorded_at"))
-                    or _optional_iso_dt(fm.get("updated_at"))
-                    or _optional_iso_dt(fm.get("created_at"))
-                )
-                if since_dt is not None and doc_ts is not None and doc_ts < since_dt:
-                    continue
-                raw_about = fm.get("about")
-                about_list = (
-                    [raw_about.strip()]
-                    if isinstance(raw_about, str) and raw_about.strip()
-                    else (
-                        [str(a).strip() for a in raw_about if str(a).strip()]
-                        if isinstance(raw_about, list)
-                        else []
-                    )
-                )
-                memory_hits_list.append(
-                    {
-                        "source": "memory",
-                        "id": live.memory_id,
-                        "title": str(fm.get("title") or ""),
-                        "snippet": " ".join(live.body.split())[:400],
-                        "providers": list(hit.providers),
-                        "recall_labels": list(hit.labels),
-                        "recorded_at": readonly.recorded_at_text(fm),
-                        "updated_at": readonly.iso_string(fm.get("updated_at")),
-                        "about": about_list,
-                        "superseded_by": sup_by,
-                        "_ts": doc_ts,
-                        "okf": _okf_block(
-                            fm,
-                            meta_item,
-                            effective_lifecycle=eff_lc,
-                            privacy_level=eff_privacy,
-                        ),
-                    }
-                )
+            if time.monotonic() >= memory_deadline:
+                raise TimeoutError
 
-            if intent == PROGRESS_INTENT:
-                seen_prog_ev: set[str] = set()
-                for ev in outcome.events:
-                    if not ev.memory_id or ev.memory_id in seen_prog_ev:
-                        continue
-                    seen_prog_ev.add(ev.memory_id)
+            def collect_live_hits() -> tuple[
+                list[dict[str, Any]], list[dict[str, Any]], set[str], set[str], set[str], set[str],
+            ]:
+                memory_hits_list: list[dict[str, Any]] = []
+                progress_events: list[dict[str, Any]] = []
+                rejected = admission_rejections.copy()
+
+                for hit in cand_hits:
+                    if time.monotonic() >= memory_deadline:
+                        raise TimeoutError
+                    mem_path = resolved_root / "memories" / f"{hit.memory_id}.md"
                     try:
-                        live_ev = _inspect_live_memory_file(
-                            resolved_root / "memories" / f"{ev.memory_id}.md",
+                        live = _inspect_live_memory_file(
+                            mem_path,
                             resolved_root,
                             legacy_privacy=legacy_privacy,
-                            expected_id=ev.memory_id,
+                            expected_id=hit.memory_id,
                         )
                     except FileNotFoundError:
+                        rejected[hit.memory_id] = "other"
                         continue
-                    ev_fm = live_ev.frontmatter
-                    if str(ev_fm.get("tenant") or "") != self._tenant:
+                    if time.monotonic() >= memory_deadline:
+                        raise TimeoutError
+                    fm = live.frontmatter
+                    reason, okf, sup_by = admission.project_row(live)
+                    if reason is not None:
+                        rejected[live.memory_id] = reason
                         continue
-                    ev_source = str(ev_fm.get("source") or "") if "source" in ev_fm else "manual"
-                    if self._allowed_sources and ev_source not in self._allowed_sources:
-                        continue
-                    if not admits(clearance, live_ev.privacy_level):
-                        continue
-                    ev_tags_raw = ev_fm.get("tags") or []
-                    ev_tags = (
-                        [str(t) for t in ev_tags_raw] if isinstance(ev_tags_raw, list) else []
-                    )
-                    ev_meta_item, ev_join_failed = _meta_item_for(
-                        live_ev.memory_id, ev_tags, lifecycle
-                    )
-                    if ev_join_failed:
-                        continue
-                    ev_privacy = live_ev.privacy_level
-                    if (
-                        ev_meta_item is not None
-                        and "privacy" in ev_meta_item
-                        and ev_meta_item.get("privacy") is not None
-                    ):
-                        ev_meta_priv = _compat_privacy_level(
-                            ev_meta_item.get("privacy"), (), present=True, legacy=legacy_privacy
+                    rejected.pop(live.memory_id, None)
+                    doc_ts = _recall_document_timestamp(fm)
+                    raw_about = fm.get("about")
+                    about_list = (
+                        [raw_about.strip()]
+                        if isinstance(raw_about, str) and raw_about.strip()
+                        else (
+                            [str(a).strip() for a in raw_about if str(a).strip()]
+                            if isinstance(raw_about, list)
+                            else []
                         )
-                        ev_privacy = str(strictest([ev_privacy, ev_meta_priv]))
-                    if not admits(clearance, ev_privacy):
-                        continue
-                    _ev_lc, _ev_sup, ev_retired = _evaluate_doc_lifecycle(
-                        ev_fm,
-                        ev_meta_item,
-                        now=now,
-                        as_of=None,
-                        include_history=False,
-                        raw_valid_until=live_ev.raw_valid_until,
                     )
-                    if ev_retired:
-                        continue
-                    progress_events.append(
+                    memory_hits_list.append(
                         {
-                            "id": live_ev.memory_id,
-                            "title": str(ev_fm.get("title") or ""),
-                            "kind": CHANGE_EVENT_KIND,
-                            "recorded_at": readonly.recorded_at_text(ev_fm),
+                            "source": "memory",
+                            "id": live.memory_id,
+                            "title": str(fm.get("title") or ""),
+                            "snippet": " ".join(live.body.split())[:400],
+                            "providers": list(hit.providers),
+                            "recall_labels": list(hit.labels),
+                            "recorded_at": readonly.recorded_at_text(fm),
+                            "updated_at": readonly.iso_string(fm.get("updated_at")),
+                            "about": about_list,
+                            "superseded_by": sup_by,
+                            "_ts": doc_ts,
+                            "okf": okf,
                         }
                     )
+
+                if intent == PROGRESS_INTENT:
+                    if time.monotonic() >= memory_deadline:
+                        raise TimeoutError
+                    progress_events_source, progress_event_lives = _events_since_before_page(
+                        progress_candidates,
+                        root=resolved_root,
+                        since=since_dt,
+                        legacy_privacy=legacy_privacy,
+                        page=boundary.limit,
+                        deadline=memory_deadline,
+                        visible=_visible_progress_event,
+                    )
+                    seen_prog_ev: set[str] = set()
+                    for ev in progress_events_source:
+                        if time.monotonic() >= memory_deadline:
+                            raise TimeoutError
+                        if not ev.memory_id or ev.memory_id in seen_prog_ev:
+                            continue
+                        seen_prog_ev.add(ev.memory_id)
+                        live_ev = progress_event_lives.get(ev.memory_id)
+                        if live_ev is None:
+                            try:
+                                live_ev = _inspect_live_memory_file(
+                                    resolved_root / "memories" / f"{ev.memory_id}.md",
+                                    resolved_root,
+                                    legacy_privacy=legacy_privacy,
+                                    expected_id=ev.memory_id,
+                                )
+                            except FileNotFoundError:
+                                continue
+                        if time.monotonic() >= memory_deadline:
+                            raise TimeoutError
+                        ev_fm = live_ev.frontmatter
+                        if not _progress_event_visible(
+                            live_ev,
+                            tenant=self._tenant,
+                            allowed_sources=self._allowed_sources,
+                            clearance=clearance,
+                            legacy_privacy=legacy_privacy,
+                            lifecycle=lifecycle,
+                            now=now,
+                        ):
+                            continue
+                        if since_dt is not None:
+                            event_ts = _recall_document_timestamp(ev_fm)
+                            if event_ts is not None and event_ts < since_dt:
+                                continue
+                        progress_events.append(
+                            {
+                                "id": live_ev.memory_id,
+                                "title": str(ev_fm.get("title") or ""),
+                                "kind": CHANGE_EVENT_KIND,
+                                "recorded_at": readonly.recorded_at_text(ev_fm),
+                            }
+                        )
+                withheld: dict[str, set[str]] = {
+                    category: set() for category in health.WITHHELD_CATEGORIES
+                }
+                for memory_id, reason in rejected.items():
+                    if reason == "since":
+                        continue
+                    category = (
+                        "retired" if reason == "compat_retired"
+                        else health.withheld_category(reason)
+                    )
+                    withheld[category].add(memory_id)
+                return (
+                    memory_hits_list, progress_events, withheld["privacy"], withheld["tenant"],
+                    withheld["retired"], withheld["other"],
+                )
+
+            if cand_hits or outcome.events or admission_rejections:
+                live_scope, live_result = run_source(
+                    "memory", collect_live_hits, deadline=memory_deadline,
+                )
+                if live_result is None:
+                    scope_rows.append(live_scope)
+                else:
+                    (
+                        memory_hits_list, progress_events, withheld_privacy_ids,
+                        withheld_tenant_ids, withheld_retired_ids, withheld_other_ids,
+                    ) = live_result
         except RecallAdapterError as exc:
-            scope_rows.append(SourceScope("memory", "error", exc.code, 0, 0, 0))
+            scope_rows.append(SourceScope("memory", "error", wiring_reason(exc), 0, 0, 0))
+        except TimeoutError:
+            if preparation_status == "busy":
+                scope_rows.append(SourceScope("memory", "busy", "source_busy:memory", 0, 0, 0))
+            else:
+                scope_rows.append(SourceScope(
+                    "memory", "timeout", "source_timeout:memory", 0, 0, 0,
+                ))
         except Exception:
             scope_rows.append(SourceScope("memory", "error", "error", 0, 0, 0))
 
-        # 2) Notes source (when configured or injected)
+        # Local notes and conversations also spend the remaining request budget.
         note_hits_list: list[dict[str, Any]] = []
-        notes_t0 = time.monotonic()
-        notes_backend = self._notes_backend(repository)
         notes_fallback_used = False
-        if notes_backend is not None:
-            notes_root, notes_index, notes_legacy, _ = notes_backend
-            try:
+        notes_scope_row: SourceScope | None = None
+        if not has_gw_config_error and not use_remote_notes_gw and (
+            limits.notes is not None or _is_local_notes_gateway(injected_gw)
+        ):
+            def search_local_notes() -> tuple[list[dict[str, Any]], set[str], bool, int] | None:
+                assert repository is not None
+                backend = self._notes_backend(
+                    repository, wiring=recall_wiring, vault_yaml=vault_yaml,
+                )
+                if backend is None:
+                    return None
+                notes_root, notes_index, notes_legacy, _ = backend
+                withheld: set[str] = set()
+
+                def admit_path(path: str) -> bool:
+                    return _compat_note_admitted(notes_root, path, clearance, notes_legacy)
+
                 def admit_recall_note(nhit: NoteHit) -> bool:
-                    if _compat_note_admitted(notes_root, nhit.path, clearance, notes_legacy):
+                    if admit_path(nhit.path):
                         return True
-                    withheld_note_paths.add(nhit.path)
+                    withheld.add(nhit.path)
                     return False
 
                 notes_ret = NotesRetriever(
                     notes_index,
-                    config=RetrievalConfig(
-                        mode="hybrid",
-                        candidates=50,
-                        final_k=min(20, max(limit * 2, 10)),
+                    config=RetrievalConfig(mode="hybrid", candidates=50, final_k=notes_limit),
+                    allow_remote=self._runtime.embedding_allow_remote(
+                        repository, vault_yaml=vault_yaml,
                     ),
-                    allow_remote=self._runtime.embedding_allow_remote(repository),
                     admit=admit_recall_note,
                 )
-                n_res = notes_ret.search(
+                note_scope: dict[str, Any] = (
+                    {"path_admit": admit_path} if readonly.has_cjk(query) else {}
+                )
+                result = notes_ret.search(
                     query,
-                    limit=min(20, max(limit * 2, 10)),
+                    limit=notes_limit,
                     since=since_dt.timestamp() if since_dt is not None else None,
+                    **note_scope,
                 )
-                if n_res.degraded and n_res.mode_used == "fts" and notes_index.embedder is not None:
-                    notes_fallback_used = True
-                for nhit in n_res.hits:
-                    if not _compat_note_admitted(notes_root, nhit.path, clearance, notes_legacy):
-                        withheld_note_paths.add(nhit.path)
-                        continue
-                    note_hits_list.append(
-                        {
-                            "source": "notes",
-                            "path": nhit.path,
-                            "title": nhit.title,
-                            "heading": nhit.heading,
-                            "snippet": nhit.content[:400],
-                            "providers": ["notes"],
-                        }
-                    )
-                scope_rows.append(
-                    SourceScope(
-                        "notes",
-                        "ok",
-                        "",
-                        n_res.candidates,
-                        int((time.monotonic() - notes_t0) * 1000),
-                        len(note_hits_list),
-                    )
+                hits = [
+                    {
+                        "source": "notes",
+                        "path": hit.path,
+                        "title": hit.title,
+                        "heading": hit.heading,
+                        "snippet": hit.content[:400],
+                        "providers": ["notes"],
+                    }
+                    for hit in result.hits if admit_recall_note(hit)
+                ]
+                fallback = bool(
+                    result.degraded
+                    and result.mode_used == "fts"
+                    and notes_index.embedder is not None
                 )
-            except Exception:
-                scope_rows.append(
-                    SourceScope(
-                        "notes",
-                        "error",
-                        "error",
-                        0,
-                        int((time.monotonic() - notes_t0) * 1000),
-                        0,
-                    )
-                )
+                return hits, withheld, fallback, result.candidates
 
-        # 3) Conversations source (when conversation_store is configured)
+            notes_scope_row, local_result = run_source("notes", search_local_notes)
+            if local_result is not None:
+                note_hits_list, withheld_note_paths, notes_fallback_used, candidates = local_result
+                notes_scope_row = replace(
+                    notes_scope_row, candidate_count=candidates, hit_count=len(note_hits_list),
+                )
+            elif notes_scope_row.status == "ok":
+                notes_scope_row = None
+
         conv_hits_list: list[dict[str, Any]] = []
-        conv_t0 = time.monotonic()
-        cfg = _read_vault_yaml_safe(resolved_root) or {}
-        if cfg.get("conversation_store"):
-            if (
-                not caller_app
-                or caller_app.strip().lower() == "operator"
-                or self._operator_init_rejected
-                or getattr(self.gateway, "_operator_init_rejected", False)
+        conv_scope_row: SourceScope | None = None
+        caller_ready = bool(
+            caller_app
+            and caller_app.strip().lower() != "operator"
+            and not self._operator_init_rejected
+            and not getattr(self.gateway, "_operator_init_rejected", False)
+        )
+
+        def search_conversations() -> tuple[list[dict[str, Any]], int, int] | None:
+            cfg = _read_vault_yaml_safe(resolved_root, vault_yaml)
+            if not cfg.get("conversation_store"):
+                return None
+            cutoff = min(
+                recall_deadline, started_mono + limits.timeout_for("conversations", math.inf),
+            )
+            if time.monotonic() >= cutoff:
+                raise TimeoutError
+            if not caller_ready:
+                return [], 0, 0
+            assert repository is not None and vault_yaml is not None
+            share = self._runtime.conversation_share(
+                caller_app, repository=repository, vault_yaml=vault_yaml,
+            )
+            result = share.search(
+                query, since=since_iso, limit=min(50, max(limit * 3, 20)), offset=0,
+            )
+            raw_items = list(result.get("results") or [])
+            hits = []
+            excluded = 0
+            for item in raw_items:
+                if current_session_id and str(item.get("session_id") or "") == current_session_id:
+                    excluded += 1
+                    continue
+                hits.append({
+                    "source": "conversations",
+                    "app": item.get("app"),
+                    "session_id": item.get("session_id"),
+                    "ref": item.get("ref"),
+                    "role": item.get("role"),
+                    "ts": item.get("ts"),
+                    "snippet": item.get("snippet"),
+                    "providers": ["conversations"],
+                })
+            return hits, excluded, len(raw_items)
+
+        if config_status == "ok" and time.monotonic() < recall_deadline:
+            conv_scope_row, conv_result = run_source(
+                "conversations", search_conversations,
+                error_status="unavailable", error_reason="conversations_unavailable",
+            )
+            if conv_result is not None:
+                conv_hits_list, own_session_excluded, candidates = conv_result
+                if caller_ready:
+                    conv_scope_row = replace(
+                        conv_scope_row, candidate_count=candidates, hit_count=len(conv_hits_list),
+                    )
+                else:
+                    conv_scope_row = SourceScope(
+                        "conversations", "unavailable", "no_caller_app", 0, 0, 0,
+                    )
+            elif conv_scope_row.status in {"ok", "busy"}:
+                conv_scope_row = None
+
+        # Make one bounded reservation attempt after the other sources if the first was busy.
+        if use_remote_notes_gw and (notes_pending is None or notes_pending.busy):
+            notes_pending = start_remote_notes(wait_for_slot=True)
+
+        # Collect parallel remote notes gateway result (bounded by source timeout)
+        if config_read_failed:
+            notes_scope_row = SourceScope("notes", "error", "config_error", 0, 0, 0)
+        elif gw_state is not None and has_gw_config_error:
+            reason = (
+                "config_error"
+                if gw_state.error_code in {*_VAULT_CONFIG_READ_ERRORS, "config_changed"}
+                else "source_error:notes"
+            )
+            notes_scope_row = SourceScope("notes", "error", reason, 0, 0, 0)
+        elif use_remote_notes_gw and notes_pending is None:
+            if wiring_error is not None:
+                notes_scope_row = SourceScope("notes", "error", "source_error:notes", 0, 0, 0)
+            else:
+                notes_scope_row = SourceScope("notes", "timeout", "source_timeout:notes", 0, 0, 0)
+        elif notes_pending is not None:
+            assert notes_deadline is not None
+            n_status, n_val = notes_pending.wait(notes_deadline)
+            elapsed_notes_ms = int((time.monotonic() - notes_pending.started_monotonic) * 1000)
+            if n_status in ("busy", "timeout") or (
+                n_status == "error" and isinstance(n_val, TimeoutError)
             ):
-                scope_rows.append(
-                    SourceScope("conversations", "unavailable", "no_caller_app", 0, 0, 0)
+                notes_scope_row = SourceScope(
+                    "notes", "timeout", "source_timeout:notes", 0, elapsed_notes_ms, 0
+                )
+            elif n_status != "ok":
+                notes_scope_row = SourceScope(
+                    "notes", "error", "source_error:notes", 0, elapsed_notes_ms, 0
                 )
             else:
-                try:
-                    share = self._runtime.conversation_share(caller_app)
-                    conv_res = share.search(
-                        query,
-                        since=since_iso,
-                        limit=min(50, max(limit * 3, 20)),
-                        offset=0,
-                    )
-                    raw_conv = list(conv_res.get("results") or [])
-                    for item in raw_conv:
-                        sid = str(item.get("session_id") or "")
-                        if current_session_id and sid == current_session_id:
-                            own_session_excluded += 1
-                            continue
-                        conv_hits_list.append(
-                            {
-                                "source": "conversations",
-                                "app": item.get("app"),
-                                "session_id": sid,
-                                "ref": item.get("ref"),
-                                "role": item.get("role"),
-                                "ts": item.get("ts"),
-                                "snippet": item.get("snippet"),
-                                "providers": ["conversations"],
-                            }
-                        )
-                    scope_rows.append(
-                        SourceScope(
-                            "conversations",
-                            "ok",
-                            "",
-                            len(raw_conv),
-                            int((time.monotonic() - conv_t0) * 1000),
-                            len(conv_hits_list),
-                        )
-                    )
-                except Exception:
-                    scope_rows.append(
-                        SourceScope(
-                            "conversations",
-                            "unavailable",
-                            "conversations_unavailable",
-                            0,
-                            int((time.monotonic() - conv_t0) * 1000),
-                            0,
-                        )
-                    )
+                note_hits_list, withheld_note_paths, candidates, has_errors = n_val
+                notes_scope_row = SourceScope(
+                    "notes",
+                    "error" if has_errors else "ok",
+                    "source_error:notes" if has_errors else "",
+                    candidates,
+                    elapsed_notes_ms,
+                    len(note_hits_list),
+                )
+
+        if notes_scope_row is not None:
+            scope_rows.append(notes_scope_row)
+        if conv_scope_row is not None:
+            scope_rows.append(conv_scope_row)
 
         # RRF fusion across sources using intent weights
         fused_entries: list[tuple[float, int, str, dict[str, Any]]] = []
@@ -4112,15 +5437,23 @@ class FleetCompatEngine:
         # Stale concept tagging (visible non-retired memories only)
         has_memory_hits = any(r.get("source") == "memory" for r in final_results)
         if has_memory_hits:
-            latest_by_concept, _ = _collect_visible_concept_latest(
-                resolved_root,
-                tenant=self._tenant,
-                allowed_sources=self._allowed_sources,
-                clearance=clearance,
-                legacy_privacy=legacy_privacy,
-                lifecycle=lifecycle,
-                now=now,
+            concept_scope, latest = run_source(
+                "memory_metadata",
+                functools.partial(
+                    _collect_visible_concept_latest,
+                    resolved_root,
+                    tenant=self._tenant,
+                    allowed_sources=self._allowed_sources,
+                    clearance=clearance,
+                    legacy_privacy=legacy_privacy,
+                    lifecycle=lifecycle,
+                    now=now,
+                ),
+                deadline=memory_deadline,
             )
+            if latest is None:
+                scope_rows.append(concept_scope)
+            latest_by_concept = latest[0] if latest is not None else {}
             for row in final_results:
                 if row.get("source") != "memory":
                     continue
@@ -4147,7 +5480,7 @@ class FleetCompatEngine:
 
         withheld_privacy = len(withheld_privacy_ids) + len(withheld_note_paths)
         withheld_tenant = len(withheld_tenant_ids)
-        withheld_retired = len(withheld_retired_ids)
+        withheld_retired = len(withheld_retired_ids | retired_matches.keys())
         withheld_other = len(withheld_other_ids)
 
         by_source = health.source_breakdown_from_scope(scope_rows, hits=final_results)
@@ -4223,34 +5556,115 @@ class FleetCompatEngine:
             health.HEALTH_KEY: rh,
         }
         if intent == PROGRESS_INTENT:
-            payload["events"] = progress_events[:5]
+            visible_events = progress_events
+            if since_dt is not None:
+                visible_events = []
+                for event in progress_events:
+                    recorded = _optional_iso_dt(event.get("recorded_at"))
+                    if recorded is not None and recorded < since_dt:
+                        continue
+                    visible_events.append(event)
+            payload["events"] = visible_events[:5]
+        if (
+            shadow_boundary is not None and admission is not None and repository is not None
+            and limits.shadow_log is not None and limits.adapter_mode != "off"
+        ):
+            # Submit and return. On-mode uses the shared runner inside the
+            # recorder; shadow mode schedules its own budget. Neither waits.
+            self._record_compat_recall_shadow(
+                repository, limits, shadow_boundary, query, memory_hits_list,
+                degraded_map, started_mono, admission, vault_yaml=vault_yaml,
+            )
         return payload
+
+    def _record_compat_recall_shadow(
+        self,
+        repository: Repository,
+        wiring: RecallWiring,
+        boundary: RecallBoundary,
+        query: str,
+        memory_rows: Sequence[Mapping[str, Any]],
+        degraded: Mapping[str, str],
+        started: float,
+        admission: _FleetSearchAdmission,
+        *,
+        vault_yaml: VaultYamlSnapshot | None = None,
+        may_append: Callable[[], bool] | None = None,
+    ) -> bool | None:
+        def evaluate_adapters(deadline: float) -> tuple[list[str], dict[str, str]]:
+            kernel = self._runtime.build_recall_kernel(
+                repository, include_builtin=False, shadow=True, wiring=wiring,
+                adapter_candidate_admit=functools.partial(
+                    admission.adapter_candidate_decision, repository.root,
+                ),
+                vault_yaml=vault_yaml,
+            )
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return [], {"shadow": "timeout"}
+            shadow_boundary = replace(
+                boundary, sources=tuple(kernel.providers), intent=None,
+                total_timeout_seconds=remaining, deadline_monotonic=deadline, source_deadlines=(),
+            )
+            outcome = kernel.search(query, shadow_boundary)
+            return outcome.ids, {
+                row.source: (
+                    f"unavailable:{row.reason}" if row.status == "unavailable" else row.reason
+                )
+                for row in outcome.scope if row.status != "ok"
+            }
+
+        written: bool | None = self._runtime.record_recall_shadow(
+            wiring, repository, query, "memory", [str(row["id"]) for row in memory_rows],
+            degraded, started=started, timeout=boundary.total_timeout_seconds,
+            evaluate=evaluate_adapters, keep=_projection_keep(repository.root, admission),
+            may_append=may_append, vault_yaml=vault_yaml,
+            log_runner=self._recall_log_runner, log_key="recall:shadow_log",
+        )
+        return written
 
     # --- (10)-(13) conversation_* + conversations_* -------------------------
 
-    def _open_compat_share(self) -> tuple[str, Any]:
+    def _open_compat_share(self) -> tuple[str, Any, Mapping[str, str]]:
         if self._operator_init_rejected or getattr(
             self.gateway, "_operator_init_rejected", False
         ):
             raise ValueError("'operator' is reserved; cannot access shared conversations")
-        caller = self.effective_caller_app()
+        caller = self._bound_caller_app()
         if not caller:
             raise ValueError("conversation tools need the calling app")
         if caller.strip().lower() == "operator":
             raise ValueError("'operator' is not permitted")
-        return caller, self._runtime.conversation_share(caller)
+        repository = self._repo()
+        snapshot = self._runtime.vault_yaml_snapshot(repository.root)
+        share = self._runtime.conversation_share(caller, repository=repository, vault_yaml=snapshot)
+        return caller, share, load_compat_app_aliases(repository.root, snapshot=snapshot)
 
     @staticmethod
-    def _compat_app_agent_args(args: dict[str, Any]) -> tuple[str | None, str | None]:
-        app_norm = _check_app_name(args.get("app"), "app")
-        agent_norm = _check_app_name(args.get("agent"), "agent")
+    def _normalize_optional_app_arg(
+        val: Any, field: str, aliases: Mapping[str, str],
+    ) -> str | None:
+        checked = _check_app_name(val, field)
+        if checked is None:
+            return None
+        try:
+            mapped = normalize_compat_app_name(checked, aliases=aliases)
+        except ValueError as exc:
+            raise ValueError(f"invalid {field}") from exc
+        return mapped or None
+
+    def _compat_app_agent_args(
+        self, args: dict[str, Any], aliases: Mapping[str, str],
+    ) -> tuple[str | None, str | None]:
+        app_norm = self._normalize_optional_app_arg(args.get("app"), "app", aliases)
+        agent_norm = self._normalize_optional_app_arg(args.get("agent"), "agent", aliases)
         if app_norm is not None and agent_norm is not None and app_norm != agent_norm:
             raise ValueError("app and agent name different apps; pass one")
         return app_norm, agent_norm
 
     def _compat_conversation_list(self, args: dict[str, Any]) -> dict[str, Any]:
-        caller, share = self._open_compat_share()
-        app_norm, agent_norm = self._compat_app_agent_args(args)
+        caller, share, aliases = self._open_compat_share()
+        app_norm, agent_norm = self._compat_app_agent_args(args, aliases)
         raw_since = args.get("since")
         since_dt = (
             _parse_iso_dt(raw_since, "since")
@@ -4272,8 +5686,8 @@ class FleetCompatEngine:
         return out
 
     def _compat_conversation_search(self, args: dict[str, Any]) -> dict[str, Any]:
-        caller, share = self._open_compat_share()
-        app_norm, agent_norm = self._compat_app_agent_args(args)
+        caller, share, aliases = self._open_compat_share()
+        app_norm, agent_norm = self._compat_app_agent_args(args, aliases)
         raw_query = args.get("query")
         if not isinstance(raw_query, str) or "\x00" in raw_query:
             raise ValueError("query must be a string")
@@ -4293,9 +5707,11 @@ class FleetCompatEngine:
                 if not isinstance(val, str) or "\x00" in val:
                     raise ValueError(f"invalid {key}")
                 extra[key] = val
-        for key in ("windows", "window_turns", "max_bytes"):
+        for key in ("windows", "window_turns"):
             if args.get(key) is not None:
-                extra[key] = _check_int(args[key], key, minimum=1)
+                extra[key] = _check_int(args[key], key, minimum=0)
+        if args.get("max_bytes") is not None:
+            extra["max_bytes"] = _check_int(args["max_bytes"], "max_bytes", minimum=1)
         for key in ("archived_only", "with_archive_state", "with_session_card"):
             if _flag(args, key, False):
                 extra[key] = True
@@ -4320,9 +5736,9 @@ class FleetCompatEngine:
         return out
 
     def _compat_conversation_get(self, args: dict[str, Any]) -> dict[str, Any]:
-        caller, share = self._open_compat_share()
+        caller, share, aliases = self._open_compat_share()
         session_id = _check_session_id(args.get("session_id"), "session_id")
-        app_norm = _check_app_name(args.get("app"), "app")
+        app_norm = self._normalize_optional_app_arg(args.get("app"), "app", aliases)
         start = _check_int(args.get("start", 0), "start", default=0, minimum=0)
         end = _check_int(args["end"], "end", minimum=start) if args.get("end") is not None else None
         max_bytes = _check_int(
@@ -4341,11 +5757,11 @@ class FleetCompatEngine:
         return out
 
     def _compat_conversation_handoff(self, args: dict[str, Any]) -> dict[str, Any]:
-        caller, share = self._open_compat_share()
+        caller, share, aliases = self._open_compat_share()
         session_id = _check_session_id(args.get("session_id"), "session_id")
-        app_norm = _check_app_name(args.get("app"), "app")
-        for_app = _check_app_name(args.get("for_app"), "for_app")
-        for_agent = _check_app_name(args.get("for_agent"), "for_agent")
+        app_norm = self._normalize_optional_app_arg(args.get("app"), "app", aliases)
+        for_app = self._normalize_optional_app_arg(args.get("for_app"), "for_app", aliases)
+        for_agent = self._normalize_optional_app_arg(args.get("for_agent"), "for_agent", aliases)
         if for_app is not None and for_agent is not None and for_app != for_agent:
             raise ValueError("for_app and for_agent name different apps")
         target = for_agent if for_agent is not None else for_app
@@ -4512,7 +5928,7 @@ class FleetCompatEngine:
         )
         generated_at = str(manifest.get("generated_at") or datetime.now(UTC).isoformat())
         created_at = datetime.now(UTC).isoformat()
-        created_by = self.effective_caller_app() or "anonymous"
+        created_by = self.effective_caller_app()
         approval_id = f"okf-{uuid.uuid4().hex[:12]}"
 
         record: dict[str, Any] = {
@@ -4660,11 +6076,18 @@ def _check_clamped_limit_or_strict(
 
 
 __all__ = [
+    "DEFAULT_COMPAT_APP_ALIASES",
+    "DEFAULT_LEGACY_PATH_PREFIXES",
+    "FLEET_APP_ENV",
     "FLEET_COMPAT_ENV",
     "SESSION_ID_ENV",
     "FleetCompatEngine",
     "compat_clearance_is_valid",
+    "load_compat_app_aliases",
+    "load_compat_legacy_path_prefixes",
+    "normalize_compat_app_name",
     "parse_compat_clearance",
+    "resolve_compat_startup_app",
     "resolve_fleet_compat",
     "validate_compat_app_name",
     "validate_compat_tool_app_args",

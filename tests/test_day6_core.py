@@ -454,6 +454,28 @@ def _configure_total_hard_budget(repository: Repository, *, max_count: int) -> N
     repository.configure(config)
 
 
+@pytest.mark.parametrize("oversized", ["current", "candidate"])
+def test_configure_leaves_oversized_configuration_out_of_transactions(
+    tmp_path: Path, oversized: str,
+) -> None:
+    repo = make_repo(tmp_path / "vault")
+    repo.init()
+    config = repo.read_config()
+    if oversized == "current":
+        repo.config_path.write_bytes(b"#" * 1_048_577)
+    else:
+        config["release_fixture_padding"] = "x" * 1_048_577
+    config_before = repo.config_path.read_bytes()
+    events_before = repo.events_path.read_bytes()
+
+    with pytest.raises(IntegrityError, match="^config_error$"):
+        repo.configure(config)
+
+    assert repo.config_path.read_bytes() == config_before
+    assert repo.events_path.read_bytes() == events_before
+    assert not repo.pending_path.exists()
+
+
 def test_total_budget_skips_cited_oldest_source_and_deletes_ordinary_candidate(
     tmp_path: Path,
 ) -> None:

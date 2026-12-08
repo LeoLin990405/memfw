@@ -52,6 +52,7 @@ from pathlib import Path
 from typing import Any
 
 from ._ports import (
+    AdapterVaultConfig,
     SearchableAccountingError,
     note_ref,
     parse_note_ref,
@@ -308,13 +309,14 @@ def _accounted_outgoing(
     clearance: frozenset[str],
     skipped: dict[str, int],
     include_change_events: bool,
+    vault_config: AdapterVaultConfig,
 ) -> tuple[list[Outgoing], dict[str, int]]:
     """``outgoing`` plus its searchable-memory accounting (verified by the caller).
 
     With change events excluded (the default) every sent item is a memory and
     every considered event is counted in ``skipped["change_event"]``, so the
-    accounting follows from those two numbers and ``outgoing`` keeps its
-    three-argument call; the opt-in asks ``outgoing`` for the split.
+    accounting follows from those two numbers. The opt-in asks ``outgoing`` for
+    the split.
     """
 
     if include_change_events:
@@ -324,12 +326,13 @@ def _accounted_outgoing(
                 root,
                 clearance,
                 skipped,
+                vault_config=vault_config,
                 include_change_events=True,
                 accounting=accounting,
             )
         )
         return items, accounting
-    items = list(outgoing(root, clearance, skipped))
+    items = list(outgoing(root, clearance, skipped, vault_config=vault_config))
     events = skipped.get("change_event", 0)
     return items, {
         "memory_documents": len(items),
@@ -343,16 +346,21 @@ def sync(
     *,
     max_seconds: float | None = None,
     clock: Callable[[], float] = time.monotonic,
+    vault_config: AdapterVaultConfig | None = None,
 ) -> SyncReport:
     """Bring the collection in line with the vault (see the module docstring)."""
 
+    settings = provider.settings
     if provider.fingerprint_enabled:
-        return _sync_memory_projection(provider, max_seconds=max_seconds, clock=clock)
+        return _sync_memory_projection(
+            provider, max_seconds=max_seconds, clock=clock,
+            vault_config=settings.checked_vault_config(vault_config),
+        )
     budget = None if max_seconds is None else check_max_seconds(max_seconds)
     started = clock()
+    vault_config = settings.checked_vault_config(vault_config)
     if provider.embedder is None:
         raise QdrantError("no_embedder")
-    settings = provider.settings
     client = provider.client
     dimension = dimension_of(provider.embedder)
     fingerprint = provider.embedder_fingerprint() or fingerprint_of(provider.embedder)
@@ -361,7 +369,8 @@ def sync(
     # embedding anything, so an accounting failure leaves the collection
     # untouched; then delete withdrawn points before anything is embedded/sent.
     sendable, accounting = _accounted_outgoing(
-        provider.root, settings.clearance, report.skipped, settings.include_change_events
+        provider.root, settings.clearance, report.skipped, settings.include_change_events,
+        vault_config,
     )
     try:
         verify_searchable_accounting(**accounting)
@@ -638,10 +647,15 @@ def _sync_memory_projection(
     *,
     max_seconds: float | None,
     clock: Callable[[], float],
+    vault_config: AdapterVaultConfig,
 ) -> SyncReport:
     provider.require_projection_embedder()
     report = SyncReport()
-    candidates = list(outgoing(provider.root, provider.settings.clearance, report.skipped))
+    candidates = list(
+        outgoing(
+            provider.root, provider.settings.clearance, report.skipped, vault_config=vault_config,
+        )
+    )
     items = [
         SourceItem(
             kind="memory",
@@ -666,11 +680,13 @@ def sync_notes(
     notes_root: str | os.PathLike[str],
     max_seconds: float | None = None,
     clock: Callable[[], float] = time.monotonic,
+    vault_config: AdapterVaultConfig | None = None,
 ) -> SyncReport:
     """Explicit note-only sync; never registers a recall lane or authority head."""
 
     if not provider.fingerprint_enabled:
         raise QdrantError("fingerprint_disabled")
+    provider.settings.checked_vault_config(vault_config)
     provider.require_projection_embedder()
     report = SyncReport()
     items = note_items(Path(notes_root), provider.settings.clearance, report.skipped)
@@ -686,11 +702,13 @@ def sync_concepts(
     *,
     max_seconds: float | None = None,
     clock: Callable[[], float] = time.monotonic,
+    vault_config: AdapterVaultConfig | None = None,
 ) -> SyncReport:
     """Explicit metadata-only concept sync from ``<vault>/concepts``."""
 
     if not provider.fingerprint_enabled:
         raise QdrantError("fingerprint_disabled")
+    provider.settings.checked_vault_config(vault_config)
     provider.require_projection_embedder()
     report = SyncReport()
     items = concept_items(

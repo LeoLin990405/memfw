@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "memfw"
-version = "0.8.0"
+version = "0.8.1"
 description = "A local-first, event-backed Markdown memory vault for long-lived AI agents"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -47,6 +47,14 @@ artifacts = ["src/memfw/agents/prompts/*.txt", "src/memfw/eval_data/**/*.json"]
 [tool.hatch.build.targets.wheel.force-include]
 "scripts/memfw_readonly_service.py" = "memfw/memfw_readonly_service.py"
 "licenses/gitleaks-LICENSE" = "memfw/licenses/gitleaks-LICENSE"
+# The core CLI uses catalog admission without installing the standalone wheel.
+"packages/memfw-catalog-contract/src/memfw_catalog_contract/__init__.py" = "memfw/_catalog_contract/__init__.py"
+"packages/memfw-catalog-contract/src/memfw_catalog_contract/admission.py" = "memfw/_catalog_contract/admission.py"
+"packages/memfw-catalog-contract/src/memfw_catalog_contract/fingerprints.py" = "memfw/_catalog_contract/fingerprints.py"
+"packages/memfw-catalog-contract/src/memfw_catalog_contract/models.py" = "memfw/_catalog_contract/models.py"
+"packages/memfw-catalog-contract/src/memfw_catalog_contract/refs.py" = "memfw/_catalog_contract/refs.py"
+"packages/memfw-catalog-contract/src/memfw_catalog_contract/proxies.py" = "memfw/_catalog_contract/proxies.py"
+
 
 # Standalone wheels built from this tree (docs/ports-and-recall.md section 1.1).
 # memfw does not depend on them: it keeps shipping src/memfw/ports and
@@ -66,6 +74,7 @@ members = [
     "packages/adapters/memfw-adapter-bm25s",
     "packages/adapters/memfw-adapter-qdrant",
     "packages/adapters/memfw-adapter-qmd",
+    "packages/adapters/memfw-adapter-remote",
     "packages/adapters/memfw-adapter-ocr",
     "packages/adapters/memfw-adapter-pageindex",
     "packages/adapters/memfw-adapter-langextract",

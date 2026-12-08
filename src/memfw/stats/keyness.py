@@ -10,8 +10,6 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import TYPE_CHECKING
 
-import jieba
-
 if TYPE_CHECKING:
     from memfw.policies import PolicyCandidate
 
@@ -49,6 +47,8 @@ def tokenize(text: str) -> tuple[str, ...]:
     for match in _TOKEN.finditer(text.lower()):
         value = match.group()
         if re.fullmatch(r"[\u3400-\u9fff]+", value):
+            import jieba
+
             tokens.extend(
                 token.strip() for token in jieba.cut(value, cut_all=False) if token.strip()
             )

@@ -7,10 +7,7 @@ from collections.abc import Mapping
 from datetime import datetime
 from importlib import import_module
 from pathlib import Path
-from typing import Any, Literal
-
-import memfw_catalog_contract as _contract
-from memfw_catalog_contract import AdmissionProfile, ObjectRecord, Tombstone
+from typing import TYPE_CHECKING, Any, Literal
 
 from ..ports.privacy import (
     LEGACY_PRIVACY_FALLBACK,
@@ -20,6 +17,24 @@ from ..ports.privacy import (
     strictest,
 )
 from .models import MemoryDocument
+
+if TYPE_CHECKING:
+    from memfw_catalog_contract import AdmissionProfile, ObjectRecord, Tombstone
+
+try:
+    _contract = import_module("memfw_catalog_contract")
+except ModuleNotFoundError as exc:
+    if exc.name != "memfw_catalog_contract":
+        raise
+    # Wheels include the same contract sources in a private namespace.
+    _contract = import_module("memfw._catalog_contract")
+
+if not TYPE_CHECKING:
+    AdmissionProfile = _contract.AdmissionProfile
+    ObjectRecord = _contract.ObjectRecord
+    Tombstone = _contract.Tombstone
+
+catalog_normalize_privacy = _contract.normalize_privacy
 
 
 def object_record_from_document(
@@ -322,7 +337,6 @@ def admit_privacy_values(
         sensitivity=sensitivity,
     )
     try:
-        contract = import_module("memfw_catalog_contract")
         record = ObjectRecord(
             ref="mem:privacy-check",
             kind="memory",
@@ -342,7 +356,7 @@ def admit_privacy_values(
             temporal_mode="index",
             disputed_weight=1.0,
         )
-        verdict = contract.admit(record, profile)
+        verdict = _contract.admit(record, profile)
     except (TypeError, ValueError, UnicodeError, OverflowError):
         return False
     return bool(verdict.kept)
@@ -414,13 +428,12 @@ def contract_privacy_band(
 def vault_content_head(root: Path) -> str:
     """QMD's content-head algorithm over vault memory bytes, without lifecycle metadata."""
 
-    contract = import_module("memfw_catalog_contract")
     files = [
         (path.stem, path.read_bytes())
         for path in sorted((root / "memories").glob("*.md"))
         if path.is_file()
     ]
-    return str(contract.authority_content_head(files, "unavailable"))
+    return str(_contract.authority_content_head(files, "unavailable"))
 
 
 def registered_projection_health(database: str | Path) -> list[dict[str, Any]]:

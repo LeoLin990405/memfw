@@ -44,6 +44,7 @@ from pathlib import Path
 from typing import Any, Final
 
 from memfw.core import local_data
+from memfw.core.ops_config import PathInsideVaultError
 from memfw.ports.usage import UsageSignal
 
 SCHEMA_VERSION: Final = 1
@@ -80,22 +81,6 @@ def projection_path(root: Path | str, *, home: Path | None = None) -> Path:
     return local_data.projection_file(root, "usage", home=home)
 
 
-def _private_dir(path: Path) -> None:
-    """Create the store's directory (and parents) with mode 0700; refuse a symlink.
-
-    An existing directory the current user owns is tightened to 0700 too (its
-    parents are left alone; a directory owned by someone else is not touched).
-    """
-
-    path.mkdir(mode=0o700, parents=True, exist_ok=True)
-    if path.is_symlink() or not path.is_dir():
-        raise UsageStoreError("usage directory is not a directory")
-    info = os.lstat(path)
-    getuid = getattr(os, "getuid", None)
-    if stat.S_IMODE(info.st_mode) != 0o700 and (getuid is None or info.st_uid == getuid()):
-        os.chmod(path, 0o700)
-
-
 def _private_file(path: Path) -> None:
     """Create ``path`` with mode 0600, or check that it is a regular file; keep it 0600."""
 
@@ -120,6 +105,7 @@ class SqliteUsageSink:
         *,
         max_rows: int = DEFAULT_MAX_ROWS,
         max_age_days: int = DEFAULT_MAX_AGE_DAYS,
+        vault_root: Path | None = None,
     ) -> None:
         if type(max_rows) is not int or max_rows < 1:
             raise ValueError("max_rows must be a positive integer")
@@ -128,11 +114,19 @@ class SqliteUsageSink:
         self.path = Path(path)
         self.max_rows = max_rows
         self.max_age_days = max_age_days
+        self.vault_root = vault_root
 
     def record(self, signal: UsageSignal) -> None:
         if not isinstance(signal, UsageSignal):
             raise TypeError("record() takes a UsageSignal")
-        _private_dir(self.path.parent)
+        try:
+            local_data.ensure_private_dir(self.path.parent, vault_root=self.vault_root)
+        except PathInsideVaultError as exc:
+            raise UsageStoreError(
+                "refusing to write the usage projection inside the vault"
+            ) from exc
+        except NotADirectoryError as exc:
+            raise UsageStoreError("usage directory is not a directory") from exc
         _private_file(self.path)
         at = signal.at.isoformat()
         cutoff = (signal.at - timedelta(days=self.max_age_days)).timestamp()

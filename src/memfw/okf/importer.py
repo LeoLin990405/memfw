@@ -1,4 +1,4 @@
-"""Import an OKF v0.2 bundle as staged memory candidates (an Ingestor).
+"""Import an OKF v0.2 or v0.3 bundle as staged memory candidates (an Ingestor).
 
 The importer is the inverse of :mod:`memfw.okf.export`, with one rule the
 export does not need: **it never writes the authoritative vault.** Every
@@ -12,8 +12,8 @@ in-memory snapshot; nothing is read through a path again. The snapshot is
 refused as a whole if it has a symlink that leaves the bundle, a symlinked
 concept or manifest, a non-regular file, invalid UTF-8, a file over its size
 cap, or frontmatter with YAML anchors or aliases (alias bombs, recursive
-nodes). It is then checked by :func:`validate_okf_bundle` on a private copy of
-those same bytes. Staging is all-or-nothing: every candidate document is built
+nodes). The bundle validator checks those same bytes. Staging is all-or-nothing:
+every candidate document is built
 before the first one is published, and a failure while publishing removes the
 files this run already wrote.
 
@@ -29,7 +29,6 @@ import json
 import os
 import re
 import stat
-import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -40,7 +39,7 @@ from yaml.nodes import Node
 
 from memfw.core.errors import MemfwError
 from memfw.core.repository import Repository
-from memfw.ports.privacy import imported_value
+from memfw.ports.privacy import imported_value, tag_levels
 from memfw.ports.staging import trash_staged_file
 from memfw.ports.write_gate import (
     WriteGateHook,
@@ -63,25 +62,43 @@ from memfw.storage.candidate_staging import (
     unpublish_candidate,
 )
 
-from .export import FRONTMATTER_RE, RESERVED, OkfValidation, validate_okf_bundle
-
-#: A concept file may not be larger than a candidate body may be.
-MAX_CONCEPT_BYTES = MAX_CANDIDATE_BYTES
-#: ``manifest.json``, ``index.md`` and ``log.md`` grow with the bundle.
-MAX_NAVIGATION_BYTES = 1024 * 1024
-#: Entries (files and directories) one bundle may hold.
-MAX_BUNDLE_ENTRIES = 10_000
-#: Largest rendered candidate file; frontmatter cannot grow past this.
-MAX_RENDERED_BYTES = 2 * MAX_CANDIDATE_BYTES
-#: OKF frontmatter keys the export writes and the importer maps.
-KNOWN_FIELDS = frozenset(
-    {"type", "title", "description", "resource", "tags", "sources", "generated", "status", "memfw"}
+from .export import RESERVED, OkfValidation, _validate_bundle_snapshot
+from .profile import (
+    FRONTMATTER_RE,
+    MAX_BUNDLE_ENTRIES,
+    MEMFW_CONCEPT_EXTENSION_KEYS,
+    OKF_STANDARD_KEYS,
+    OKF_V03_VERSION,
+    NoAliasLoader,
+    declared_okf_version,
+    is_absent,
+    is_valid_date_or_offset_datetime,
+    normalize_tags_value,
+    parse_bundle_manifest,
+    parse_frontmatter,
 )
+
 #: Namespace prefix for ``okf_import.bundle_key`` provenance identifiers.
 BUNDLE_KEY_PREFIX = "okf:"
 _BUNDLE_KEY_LEGACY_RE = re.compile(r"^[0-9a-f]{16}$")
 _BUNDLE_KEY_CANONICAL_RE = re.compile(r"^okf:([0-9a-f]{8}):([0-9a-f]{8})$")
+#: A concept file may not be larger than a candidate body may be.
+MAX_CONCEPT_BYTES = MAX_CANDIDATE_BYTES
+#: ``manifest.json``, ``index.md`` and ``log.md`` grow with the bundle.
+MAX_NAVIGATION_BYTES = 1024 * 1024
+#: Largest rendered candidate file; frontmatter cannot grow past this.
+MAX_RENDERED_BYTES = 2 * MAX_CANDIDATE_BYTES
+#: OKF frontmatter keys the export writes and the importer maps (v0.2 + v0.3 profile).
+KNOWN_FIELDS = frozenset(
+    set(OKF_STANDARD_KEYS) | set(MEMFW_CONCEPT_EXTENSION_KEYS) | {"memfw"}
+)
 _TITLE_MAX = 200
+#: v0.8.0 kept these when the key was present, even if the value was empty.
+_LEGACY_EMPTY_PROVENANCE = frozenset({
+    "description", "resource", "status", "sources", "generated",
+})
+#: v0.8.0 stored these as unknown bytes on a versionless bundle.
+_LEGACY_UNKNOWN_STANDARD = frozenset({"superseded_by", "verified", "stale_after"})
 _DIR_FLAGS = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
 _FILE_FLAGS = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
 
@@ -162,28 +179,20 @@ class _Snapshot:
     files: dict[str, bytes] = field(default_factory=dict)
     errors: list[str] = field(default_factory=list)
 
-    def concepts(self) -> list[str]:
+    def concepts(self, *, include_dot_prefix: bool = False) -> list[str]:
         return sorted(
             rel
             for rel in self.files
-            if rel.endswith(".md") and rel.rsplit("/", 1)[-1] not in RESERVED
+            if rel.endswith(".md")
+            and rel.rsplit("/", 1)[-1] not in RESERVED
+            and (
+                include_dot_prefix
+                or not any(part.startswith(".") for part in rel.split("/"))
+            )
         )
 
 
-class _NoAliasLoader(yaml.SafeLoader):
-    """A safe loader that refuses anchors and aliases before any node is built.
-
-    Without aliases a document cannot expand past its own size (no alias bombs)
-    and cannot refer to itself (no recursive nodes).
-    """
-
-    def compose_node(self, parent: Node | None, index: Any) -> Node | None:
-        if self.check_event(AliasEvent):
-            raise yaml.YAMLError("YAML aliases are not accepted in an imported bundle")
-        event = self.peek_event()  # type: ignore[no-untyped-call]
-        if getattr(event, "anchor", None) is not None:
-            raise yaml.YAMLError("YAML anchors are not accepted in an imported bundle")
-        return super().compose_node(parent, index)
+_NoAliasLoader = NoAliasLoader
 
 
 def _slug(text: str, limit: int = 48) -> str:
@@ -306,36 +315,43 @@ def check_bundle_paths(bundle: Path | str) -> list[str]:
     return _snapshot(bundle).errors
 
 
-def _parse_concept(rel: str, data: bytes) -> tuple[dict[str, Any], str]:
+class _LegacyNoAliasLoader(yaml.SafeLoader):
+    """Unversioned bundles keep the v0.8.0 scalar rendering, including timestamps."""
+
+    def compose_node(self, parent: Node | None, index: Any) -> Node | None:
+        if self.check_event(AliasEvent):
+            raise yaml.YAMLError("YAML aliases are not accepted in OKF frontmatter")
+        event = self.peek_event()  # type: ignore[no-untyped-call]
+        if getattr(event, "anchor", None) is not None:
+            raise yaml.YAMLError("YAML anchors are not accepted in OKF frontmatter")
+        return super().compose_node(parent, index)
+
+
+def _parse_concept(
+    rel: str, data: bytes, *, legacy: bool = False,
+) -> tuple[dict[str, Any], str]:
     """Frontmatter and body of one concept, re-checked on the bytes read."""
     text = data.decode("utf-8")
     match = FRONTMATTER_RE.match(text)
     if match is None:
         raise OkfImportError(f"{rel}: missing YAML frontmatter")
+    loader = _LegacyNoAliasLoader if legacy else _NoAliasLoader
     try:
-        front = yaml.load(match.group(1), Loader=_NoAliasLoader) or {}  # noqa: S506
-    except yaml.YAMLError as exc:
+        front = yaml.load(match.group(1), Loader=loader) or {}  # noqa: S506
+    except (yaml.YAMLError, ValueError) as exc:
         raise OkfImportError(f"{rel}: invalid YAML: {exc}") from exc
     except RecursionError as exc:
         raise OkfImportError(f"{rel}: frontmatter nests too deeply") from exc
     if not isinstance(front, dict):
         raise OkfImportError(f"{rel}: frontmatter is not a mapping")
     concept_type = front.get("type")
-    if not isinstance(concept_type, str) or not concept_type.strip():
+    if is_absent(concept_type) or not isinstance(concept_type, str):
         raise OkfImportError(f"{rel}: missing non-empty type")
+    for dt_key in ("x-memfw-created", "x-memfw-updated"):
+        if dt_key in front and not is_absent(front[dt_key]):
+            if not is_valid_date_or_offset_datetime(front[dt_key]):
+                raise OkfImportError(f"{rel}: okf_datetime_no_offset:{dt_key}")
     return front, text[match.end() :].strip()
-
-
-def _validate_snapshot(snapshot: _Snapshot) -> OkfValidation:
-    """Run the OKF validator over a private copy of exactly the bytes read."""
-    with tempfile.TemporaryDirectory(prefix="memfw-okf-import-") as scratch:
-        copy_root = Path(scratch) / "bundle"
-        copy_root.mkdir()
-        for rel, data in snapshot.files.items():
-            target = copy_root / rel
-            target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_bytes(data)
-        return validate_okf_bundle(copy_root)
 
 
 def _json_safe(value: Any) -> Any:
@@ -349,17 +365,6 @@ def _text(value: Any) -> str | None:
     return None
 
 
-def _manifest(snapshot: _Snapshot) -> dict[str, Any]:
-    data = snapshot.files.get("manifest.json")
-    if data is None:
-        return {}
-    try:
-        parsed = json.loads(data.decode("utf-8"))
-    except (ValueError, RecursionError) as exc:
-        raise OkfImportError("bundle refused: unreadable manifest.json", [str(exc)]) from exc
-    return parsed if isinstance(parsed, dict) else {}
-
-
 def _bundle_id(base: Path, manifest: dict[str, Any]) -> str:
     """Stable identity of the bundle across re-exports of the same vault."""
     for key in ("bundle_id", "canonical_source"):
@@ -369,10 +374,26 @@ def _bundle_id(base: Path, manifest: dict[str, Any]) -> str:
     return f"name:{base.name}"
 
 
-def _tags(front: dict[str, Any], concept_type: str, warnings: list[str], rel: str) -> list[str]:
+def _tags(
+    front: dict[str, Any], concept_type: str, warnings: list[str], rel: str, *,
+    legacy: bool = False,
+) -> list[str]:
     raw = front.get("tags")
     tags: list[str] = []
-    if isinstance(raw, list):
+    if legacy:
+        # v0.8.0 kept a scalar tags value out of the candidate and warned.
+        if isinstance(raw, list):
+            pass
+        elif raw is not None:
+            warnings.append(f"{rel}: tags is not a list; ignored")
+            raw = None
+    if is_absent(raw):
+        pass
+    elif not legacy and isinstance(raw, (str, int, float)) and not isinstance(raw, bool):
+        text = str(raw).strip()
+        if text and "\n" not in text:
+            tags.append(text)
+    elif isinstance(raw, list):
         for item in raw:
             if isinstance(item, (str, int, float)) and not isinstance(item, bool):
                 text = str(item).strip()
@@ -380,7 +401,7 @@ def _tags(front: dict[str, Any], concept_type: str, warnings: list[str], rel: st
                     tags.append(text)
             else:
                 warnings.append(f"{rel}: dropped non-scalar tag")
-    elif raw is not None:
+    else:
         warnings.append(f"{rel}: tags is not a list; ignored")
     # Inverse of the export: OKF ``type`` comes from the first ``type:`` tag,
     # and ``Memory`` is the fallback for a memory that had none.
@@ -451,6 +472,25 @@ def _live_staged(root: Path) -> tuple[dict[str, Path], dict[str, Path]]:
     return by_proposal, by_hash
 
 
+def _classify_staged_match(
+    item: OkfImportItem, path: Path, proposed_privacy: str | None, same_proposal: bool,
+) -> None:
+    item.candidate = str(path)
+    try:
+        existing = read_candidate(path)
+    except (MemfwError, OSError, ValueError):
+        item.status = "classification_changed"
+        item.reason = "cannot verify privacy; review required"
+        return
+    if existing.privacy != proposed_privacy:
+        item.status = "classification_changed"
+        item.reason = "candidate privacy changed; review required"
+    elif same_proposal:
+        item.status, item.reason = "already_staged", "proposal_id already staged"
+    else:
+        item.status, item.reason = "duplicate", "same content hash as a pending candidate"
+
+
 def _free_filename(directory: Path, stem: str, taken: set[str]) -> str:
     """``stem.md``, or ``stem-N.md`` when an applied/expired candidate holds the name."""
     for attempt in range(1, 100):
@@ -472,18 +512,98 @@ class _Planned:
     extra: dict[str, Any] = field(default_factory=dict)
 
 
-def _imported_privacy(raw_memfw: Any) -> str | None:
-    """``memfw.privacy`` of an imported concept (MM0), carried to the candidate.
+_PRIVACY_STRICTNESS = {"public": 0, "shared": 1, "local-private": 2}
 
-    Absent → ``None`` (the vault's defaults apply when a human applies it).
-    Present but not one of the three levels → ``local-private``: an untrusted
-    bundle can never loosen what it does not spell correctly.
+
+def _imported_sensitivity_scalar(raw: Any) -> str:
+    """Resolve one present sensitivity scalar; anything unrecognised fails closed."""
+    if isinstance(raw, str):
+        folded = raw.strip().lower()
+        if folded == "public":
+            return "public"
+        if folded in {"shared", "fleet"}:
+            return "shared"
+        if folded in {"local-private", "private"}:
+            return "local-private"
+    return "local-private"
+
+
+def _imported_sensitivity_values(raw: Any) -> list[str]:
+    """Resolve a present ``x-memfw-sensitivity`` / ``sensitivity`` value (fail closed)."""
+    if isinstance(raw, list):
+        if not raw:
+            return ["local-private"]
+        return [_imported_sensitivity_scalar(item) for item in raw]
+    return [_imported_sensitivity_scalar(raw)]
+
+
+def _imported_privacy(raw_memfw: Any, front: dict[str, Any] | None = None) -> str | None:
+    """Privacy level of an imported concept (MM0 + okf-profile-v1 §2.2 + catalog-v1 §4).
+
+    Reads ``x-memfw-privacy``, top-level ``privacy``, legacy ``memfw.privacy``,
+    ``x-memfw-sensitivity``, top-level ``sensitivity``, and legacy ``memfw.sensitivity``.
+    When multiple are present, takes the strictest resulting level.
+    Absent everywhere → ``None`` (the vault's defaults apply when a human applies it).
+    Present with blank/empty/null/empty-collection or unrecognised value →
+    ``local-private`` (fail closed: an untrusted bundle can never loosen what it
+    does not spell correctly).
+    """
+    resolved_levels: list[str] = []
+    if isinstance(front, dict):
+        if "x-memfw-privacy" in front:
+            resolved_levels.append(
+                imported_value(front.get("x-memfw-privacy")) or "local-private"
+            )
+        if "privacy" in front:
+            resolved_levels.append(imported_value(front.get("privacy")) or "local-private")
+        if "x-memfw-sensitivity" in front:
+            resolved_levels.extend(
+                _imported_sensitivity_values(front.get("x-memfw-sensitivity"))
+            )
+        if "sensitivity" in front:
+            resolved_levels.extend(_imported_sensitivity_values(front.get("sensitivity")))
+        if "tags" in front:
+            for tag_level in tag_levels(normalize_tags_value(front.get("tags"))):
+                resolved_levels.append(
+                    "local-private" if tag_level == "unknown" else tag_level
+                )
+    if isinstance(raw_memfw, dict):
+        if "privacy" in raw_memfw:
+            resolved_levels.append(imported_value(raw_memfw.get("privacy")) or "local-private")
+        if "sensitivity" in raw_memfw:
+            resolved_levels.extend(_imported_sensitivity_values(raw_memfw.get("sensitivity")))
+    if not resolved_levels:
+        return None
+    return max(resolved_levels, key=lambda lvl: _PRIVACY_STRICTNESS.get(lvl, 2))
+
+
+def _explicit_okf_version(files: dict[str, bytes]) -> str | None:
+    """Version written in this snapshot, or None when nothing declares one.
+
+    v0.3 on either the manifest or ``index.md`` wins, so a disagreement still
+    filters dot-prefix paths. Validation reports the mismatch separately.
     """
 
-    if not isinstance(raw_memfw, dict) or "privacy" not in raw_memfw:
-        return None
-    value = imported_value(raw_memfw.get("privacy"))
-    return value if value is not None else "local-private"
+    versions: list[str] = []
+    try:
+        manifest = parse_bundle_manifest(files.get("manifest.json"))
+    except (UnicodeDecodeError, json.JSONDecodeError, ValueError, RecursionError):
+        manifest = {}
+    manifest_version = declared_okf_version(manifest.get("okf_version"))
+    if manifest_version is not None:
+        versions.append(manifest_version)
+    index = files.get("index.md")
+    if index is not None:
+        try:
+            front, _, _ = parse_frontmatter(index.decode("utf-8"))
+        except UnicodeDecodeError:
+            front = None
+        index_version = declared_okf_version(front.get("okf_version") if front else None)
+        if index_version is not None:
+            versions.append(index_version)
+    if OKF_V03_VERSION in versions:
+        return OKF_V03_VERSION
+    return versions[0] if versions else None
 
 
 def _render(
@@ -498,8 +618,9 @@ def _render(
     bundle_name: str,
     bundle_key: str,
     warnings: list[str],
+    keep_explicit_empty: bool = False,
 ) -> tuple[str, tuple[str, ...], dict[str, Any]]:
-    tags = _tags(front, concept_type, warnings, rel)
+    tags = _tags(front, concept_type, warnings, rel, legacy=keep_explicit_empty)
     provenance: dict[str, Any] = {
         "bundle": bundle_name,
         "bundle_key": bundle_key,
@@ -508,9 +629,29 @@ def _render(
         "type": concept_type,
         "untrusted": True,
     }
-    for key in ("description", "resource", "status", "sources", "generated"):
-        if key in front:
-            provenance[key] = _json_safe(front[key])
+    provenance_keys = (
+        ("description", "resource", "status", "sources", "generated")
+        if keep_explicit_empty
+        else (
+            "description", "resource", "status", "sources", "generated",
+            "verified", "superseded_by", "stale_after",
+        )
+    )
+    for key in provenance_keys:
+        if key not in front:
+            continue
+        if is_absent(front[key]) and not (
+            keep_explicit_empty and key in _LEGACY_EMPTY_PROVENANCE
+        ):
+            continue
+        provenance[key] = _json_safe(front[key])
+    ext_values = {
+        key: _json_safe(front[key])
+        for key in sorted(MEMFW_CONCEPT_EXTENSION_KEYS)
+        if key in front and not is_absent(front[key])
+    }
+    if ext_values:
+        provenance["x_memfw"] = ext_values
     raw_memfw = front.get("memfw")
     if isinstance(raw_memfw, dict) and raw_memfw:
         # layer, tier, epistemic, timestamps and the original source travel
@@ -530,7 +671,7 @@ def _render(
         suggestions=[],
         source=source,
         extra=provenance_extra,
-        privacy=_imported_privacy(raw_memfw),
+        privacy=_imported_privacy(raw_memfw, front),
     )
     size = len(document.encode("utf-8"))
     if size > MAX_RENDERED_BYTES:
@@ -555,19 +696,21 @@ def import_okf(
     snapshot = _snapshot(bundle)
     if snapshot.errors:
         raise OkfImportError("bundle refused: unsafe paths", snapshot.errors)
+    legacy = _explicit_okf_version(snapshot.files) is None
 
     parsed: dict[str, tuple[dict[str, Any], str]] = {}
     parse_errors: list[str] = []
-    for rel in snapshot.concepts():
+    for rel in snapshot.concepts(include_dot_prefix=legacy):
         try:
-            parsed[rel] = _parse_concept(rel, snapshot.files[rel])
+            parsed[rel] = _parse_concept(rel, snapshot.files[rel], legacy=legacy)
         except OkfImportError as exc:
             parse_errors.append(str(exc))
-    if parse_errors:
-        raise OkfImportError("bundle refused: OKF validation failed", parse_errors)
-    validation = _validate_snapshot(snapshot)
-    if not validation.valid:
-        raise OkfImportError("bundle refused: OKF validation failed", validation.errors)
+    validation, manifest = _validate_bundle_snapshot(
+        snapshot.files, require_index=False, include_dot_prefix=legacy,
+    )
+    refused = [*parse_errors, *(validation.errors if not validation.valid else ())]
+    if refused:
+        raise OkfImportError("bundle refused: OKF validation failed", refused)
 
     repository = Repository(Path(root))
     if not repository.events_path.exists() and not repository.config_path.exists():
@@ -576,7 +719,7 @@ def import_okf(
     candidate_dir = vault_root / CANDIDATE_DIR
 
     base = snapshot.base
-    bundle_id = _bundle_id(base, _manifest(snapshot))
+    bundle_id = _bundle_id(base, manifest)
     source = f"okf:{_slug(base.name, 64)}"
     bundle_key = format_bundle_key(bundle_id)
     result = OkfImportResult(
@@ -599,9 +742,20 @@ def import_okf(
     for rel, (front, body) in parsed.items():
         raw_memfw = front.get("memfw")
         memfw_block: dict[str, Any] = raw_memfw if isinstance(raw_memfw, dict) else {}
-        doc_id = _text(memfw_block.get("id")) or rel.removesuffix(".md")
+        doc_id = (
+            _text(front.get("x-memfw-id"))
+            or _text(front.get("oid"))
+            or _text(front.get("id"))
+            or _text(memfw_block.get("id"))
+            or rel.removesuffix(".md")
+        )
         concept_type = str(front["type"]).strip()
-        unknown = sorted(str(key) for key in front if key not in KNOWN_FIELDS)
+        unknown = sorted(
+            str(key)
+            for key in front
+            if (key not in KNOWN_FIELDS or (legacy and key in _LEGACY_UNKNOWN_STANDARD))
+            and (legacy or not is_absent(front[key]))
+        )
         item = OkfImportItem(
             concept=rel,
             doc_id=doc_id,
@@ -622,13 +776,11 @@ def import_okf(
             item.status, item.reason = "duplicate", "same content hash as a vault memory"
             item.memory_id = vault_hashes[content_hash]
             continue
-        if item.proposal_id in staged_proposals:
-            item.status, item.reason = "already_staged", "proposal_id already staged"
-            item.candidate = str(staged_proposals[item.proposal_id])
-            continue
-        if content_hash in staged_hashes:
-            item.status, item.reason = "duplicate", "same content hash as a pending candidate"
-            item.candidate = str(staged_hashes[content_hash])
+        proposed_privacy = _imported_privacy(raw_memfw, front)
+        staged_proposal = staged_proposals.get(item.proposal_id)
+        staged_match = staged_proposal or staged_hashes.get(content_hash)
+        if staged_match is not None:
+            _classify_staged_match(item, staged_match, proposed_privacy, bool(staged_proposal))
             continue
         if content_hash in seen_hashes:
             item.status = "duplicate"
@@ -648,6 +800,7 @@ def import_okf(
                 bundle_name=base.name,
                 bundle_key=bundle_key,
                 warnings=result.warnings,
+                keep_explicit_empty=legacy,
             )
         except OkfImportError as exc:
             render_errors.append(str(exc))
@@ -658,14 +811,13 @@ def import_okf(
         filename = _free_filename(candidate_dir, f"{_slug(item.title)}-{item.proposal_id}", taken)
         item.candidate = str(candidate_dir / filename)
         item.status = "would_stage"
-        raw_memfw = front.get("memfw")
         planned.append(
             _Planned(
                 item,
                 filename,
                 document,
                 body=body,
-                privacy=_imported_privacy(raw_memfw),
+                privacy=proposed_privacy,
                 tags=concept_tags,
                 extra=extra_payload,
             )
@@ -747,7 +899,9 @@ def import_okf(
             try:
                 publish_candidate(vault_root, plan.filename, plan.document, created=created)
             except FileExistsError:
-                plan.item.status, plan.item.reason = "already_staged", "candidate file exists"
+                _classify_staged_match(
+                    plan.item, candidate_dir / plan.filename, plan.privacy, True,
+                )
                 continue
             plan.item.status = "staged"
         completed = True
