@@ -29,7 +29,6 @@ from array import array
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import closing
 from dataclasses import dataclass, field
-from itertools import islice
 from pathlib import Path
 from typing import Any, Final, Protocol, TypedDict
 
@@ -908,6 +907,8 @@ class NotesIndex:
             filters = self._filters(connection, change_event_mode=change_event_mode)
             admitted = self._admitted_note_ids(connection, filters, path_admit)
             if cap is not None:
+                from itertools import islice  # local: keeps the module's line numbers
+
                 admitted = islice(admitted, max(0, cap))
             return sum(1 for _ in admitted)
 
