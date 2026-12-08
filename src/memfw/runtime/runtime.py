@@ -3952,6 +3952,9 @@ class Runtime:
                 deadline=read_deadline,
             )
             catalog_excluded = self._catalog_memory_exclusion()
+            # m-2: this stage's own visibility cache, so an id the history
+            # stage already judged still meets this stage's catalog verdict.
+            working_cache: dict[str, bool] = {}
             return self._filter_working_nodes(
                 repository,
                 nodes,
@@ -3960,7 +3963,7 @@ class Runtime:
                 legacy_privacy=closing_legacy_privacy,
                 lifecycle=closing_lifecycle,
                 clearance=closing_clearance,
-                cache=closing_cache,
+                cache=working_cache,
                 catalog_excluded=catalog_excluded,
             )
 
