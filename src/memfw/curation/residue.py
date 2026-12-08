@@ -640,9 +640,19 @@ def _strict_located(
     out: list[StoreCheck] = []
     seen: set[object] = set()
     if flag is not None:
-        flagged = Path(flag).expanduser()
-        out.append(_strict(store, "flag", lambda: check(flagged, follow=True), flag=True))
-        seen.add(derived._identity(flagged))
+        try:
+            # ``~nosuchuser/x`` raises RuntimeError (audit g3-r4 M-1): one
+            # reason code and one stderr line, no traceback.
+            flagged: Path | None = derived_read.attempt(
+                lambda: Path(flag).expanduser(), location=True
+            )
+        except derived_read.Unverified as exc:
+            flagged = None
+            out.append(_failed(store, "flag", exc, label="unreadable"))
+        if flagged is not None:
+            target = flagged
+            out.append(_strict(store, "flag", lambda: check(target, follow=True), flag=True))
+            seen.add(derived._identity(flagged))
     for path, state in derived.location_states([default, *paths]):
         if state == derived.PROBE_MISSING:
             continue

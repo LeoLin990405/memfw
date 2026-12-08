@@ -244,3 +244,28 @@ def test_other_key_without_failures_still_clean(tmp_path: Path, home: Path) -> N
     residue = _memfw_cli(home, "forget", "residue", TARGET, "-r", str(repository.root))
     assert residue.returncode == 0 and residue.stderr == "", residue.stderr
     assert json.loads(residue.stdout)["clean"] is True
+
+
+# --- Minor items of audit g3-r4 ------------------------------------------------
+
+
+@pytest.mark.parametrize("option", ["--related-db", "--catalog-db"])
+def test_unknown_user_in_flag_is_one_line_not_a_traceback(
+    tmp_path: Path, home: Path, option: str
+) -> None:
+    """M-1: ``~nosuchuser/x`` printed a Rich traceback (RuntimeError)."""
+
+    repository = _vault(tmp_path)
+    root = str(repository.root)
+    assert _memfw_cli(home, "delete", TARGET, "-r", root, "--apply").returncode == 0
+    result = _memfw_cli(
+        home, "forget", "residue", TARGET, "-r", root, option, "~nosuchuser_zq9r5/x.sqlite"
+    )
+    assert result.returncode == 1, result.stderr[-2000:]
+    assert "Traceback" not in result.stderr
+    lines = result.stderr.strip().splitlines()
+    assert len(lines) == 1 and "os_error" in lines[0], result.stderr
+    report = json.loads(result.stdout)
+    store = option.removeprefix("--").removesuffix("-db")
+    (flagged,) = [c for c in report["checks"] if c["store"] == store and c.get("origin") == "flag"]
+    assert (flagged["error"], flagged["reason"]) == ("unreadable", "os_error"), flagged
