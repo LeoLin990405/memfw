@@ -148,7 +148,7 @@ memfw-notebook-sync --snapshot-dir <snapshot-dir> --status --json
 | 加载失败且声明名是 `notebooks`（例如 `link_template` 非法，或写了 `source: notebooks`） | `degraded["notebooks"] = "source_error:notebooks"` | `source_unavailable:notebooks`、`source_error:notebooks` | 身份来自 `SPEC.source_name`。不回显模板字符串。 |
 | 健康适配器省略 `source` | 不降级 | 无 | 以 `SPEC.source_name`（`notebooks`）运行。不是 `adapter_<index>`。 |
 | 配置 `source` 与 `SPEC.source_name` 不一致 | `degraded["adapter_<index>"] = "config_error"` | `source_error:adapter_<index>` | 不调用提供者，记忆行照常返回。不能靠配置改名。 |
-| 模块无法导入且没有声明名，或配置非法，或与保留名重名，或未声明适配器在工厂里失败 | `degraded["adapter_<index>"] = "source_error:adapter_<index>"`（例如 `adapter_0`） | `source_unavailable:adapter_<index>`、`source_error:adapter_<index>` | 只降级该项，记忆行照常返回，不是整请求 `config_error`。没有 `SPEC.source_name` 时，自报名、`options.label` 和配置 `source` 都不是身份。不回显模块名或配置值。 |
+| 模块无法导入且没有声明名，或配置非法，或与保留名重名，或未声明适配器在工厂里失败 | `degraded["adapter_<index>"] = "source_error:adapter_<index>"`（例如 `adapter_0`）；模块无法导入时，键改用配置里写的 `source`（例如 `notebooks`） | `source_unavailable:<键>`、`source_error:<键>` | 只降级该项，记忆行照常返回，不是整请求 `config_error`。缺模块时配置里写的 `source` 作为 degraded 键；其余未声明名一律 `adapter_<index>`，自报名和 `options.label` 都不是身份。不回显模块名或配置值。 |
 | `weight` / `timeout_s` 不是有限数 | `degraded["<source>"]` 为 `bad_weight` 或 `bad_timeout` | `source_unavailable:<source>`、`source_error:<source>` | 只丢掉这一项。前面的健康 `notebooks` 项和记忆行仍返回。不回显原值。 |
 | 调用方来源白名单非空且不含声明名 `notebooks` | 不出现 `notebooks` | 不含 `source_unavailable:notebooks` | 不加载、不调用提供者。加载失败也不写入 `degraded`。这是授权排除，不是故障。空白项 `' notebooks '` 按现有解析去掉空白后仍算允许。 |
 | 公开 `score` | 行内 `score` 等于提供者原始分 | 无 `rrf_score` | RRF 只用于排序，不写进行。 |
@@ -164,7 +164,7 @@ memfw-notebook-sync --snapshot-dir <snapshot-dir> --status --json
 在引入核心改动 (b)（外部来源失败隔离）之后，当 `runtime.recall.adapters` 中存在任意外部适配器**加载失败**时，行为发生了如下变化：
 
 - **改动前**：任一外部适配器在加载阶段失败会导致 `memory` 来源整体降级，兼容 `recall` 返回 `0` 条记忆行并在 `degraded` 中报告 `memory`。
-- **改动后**：只有加载失败的那一个外部适配器会被记入 `degraded`。本适配器的键是 `SPEC.source_name`（`notebooks`）。模块无法导入且没有声明名时键是 `adapter_<index>`，记忆行照常返回。`memory` 与其余健康适配器照常返回，不回显配置值。
+- **改动后**：只有加载失败的那一个外部适配器会被记入 `degraded`。本适配器的键是 `SPEC.source_name`（`notebooks`）。模块无法导入时键是配置里写的 `source`，没写时是 `adapter_<index>`，记忆行照常返回。`memory` 与其余健康适配器照常返回，不回显配置值。
 
 本包不在根工作区成员里，因此不改 `uv.lock`。在包目录单独构建：
 
