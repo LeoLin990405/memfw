@@ -1,15 +1,77 @@
 # Expected breakdowns for `conv_truncation`
 
-The suite has six files.  The round-6 file `test_conv_truncation_r6.py` is
-described first, then round 5, then round 4.  Rounds 1–5 run plain (no
+The suite has seven files.  The round-7 file `test_conv_truncation_r7.py` is
+described first, then round 6, round 5 and round 4.  Rounds 1–5 run plain (no
 xfail marker; round 5 removed the historical R1/R2 markers, which had passed
 on every delivery tip since `6e841d2c`).  Round 6 (spec 「第 6 轮增补」,
 Codex audit #5: I9, I10, `-0`) carries `xfail(strict=True,
 raises=AssertionError, reason="closed by fix-conv-summary-truncation r6
-(...)")` on the 21 nodes that fail on the r5 delivery `c6205456`.  The whole
-directory on `c6205456` is `140 passed, 21 xfailed` (exit 0) on both 3.14 and
-3.11.  Any run whose counts differ from these tables is a regression or a new
-baseline fact and must be investigated, not papered over.
+(...)")` on the 21 nodes that fail on the r5 delivery `c6205456`; those
+markers are kept as they were (they turn `XPASS(strict)` on `3104152c` and
+later -- removing them is left to the planner, as round 5 did for R1/R2).
+Round 7 (planner rulings 「依据 Claude 复审 #6」: I11, I12, M15–M17) carries
+`xfail(strict=True, raises=AssertionError, reason="closed by
+fix-conv-summary-truncation r7 (...)")` on the 26 nodes that fail on the r6
+delivery `3104152c`.  The whole directory on `c6205456` was `140 passed, 21
+xfailed` (exit 0) on both 3.14 and 3.11 before round 7.  Any run whose counts
+differ from these tables is a regression or a new baseline fact and must be
+investigated, not papered over.
+
+## baseline `3104152c` — round-7 file `test_conv_truncation_r7.py`
+
+`12 passed, 26 xfailed` (38 nodes, exit 0).  With `--runxfail`: `26 failed,
+12 passed`, every failure an `AssertionError` (preconditions raise
+`PreconditionError`).
+
+Strict xfail on the baseline (26):
+
+- I11 (7): `test_money_merged_in_as_a_float_is_bad_option[A-in-over-1000-merged|D-limit-1e-22-below-merged|in-0.28-merged|out-0.42-merged|limit-10.5-merged|out-over-1000-nested-merge|limit-merge-list-via-anchor]`
+  (the merged float is accepted: A and the in-range ones send 2 requests, D
+  and the merge-list limit send 1).
+- I12 (7): `test_tiny_positive_price_under_a_zero_cost_limit_sends_nothing[in-1e-1001000-plain|in-1e-1001000-quoted|in-1e-1002000-plain|in-1e-1002000-quoted|in-1e-1001000-yaml-str|out-1e-1002000-plain]`
+  (the reservation underflows to 0, both requests sent under a zero limit);
+  `test_reservation_beyond_the_precision_rounds_up_at_the_gate[price-1e-1001-above-1]`
+  (1002-digit price rounded half-even to the limit, first request sent).
+- M15 (4): `test_empty_vault_yaml_is_an_integrity_error[empty|comment-only|blank-and-comments]`
+  (`AttributeError: 'NoneType' object has no attribute 'tag'`);
+  `test_empty_vault_yaml_cli_status_reports_cleanly` (traceback on stderr).
+- M16 (4): `test_recursive_anchor_is_a_controlled_error[sequence-elsewhere|mapping-elsewhere|in-options|on-a-money-key]`
+  (`RecursionError`).
+- M17 (4): `test_key_sharing_an_anchor_with_a_money_key_keeps_its_type[anchor-on-money-alias-elsewhere|anchor-elsewhere-alias-on-money|sibling-in-options|int-anchor-on-money-alias-elsewhere]`
+  (the shared scalar turns `str`).
+
+Passing on the baseline (12, never marked): the I11 controls
+`test_money_merged_in_as_text_or_int_is_accepted_control[in-quoted-string-merged|out-int-merged|limit-quoted-string-merged]`,
+`test_money_brought_in_by_an_alias_never_sends[alias-in-over-1000|explicit-float-tag-over-1000|alias-limit-1e-22-below]`
+(written so both readings of 「锚点带入」 agree: refused as a float or kept as
+out-of-range / over-limit text), the I12 controls
+`test_tiny_positive_price_under_a_positive_limit_is_sent_control` and
+`test_reservation_beyond_the_precision_rounds_up_at_the_gate[exact-1-with-1001-zeros-control|int-1-control]`,
+`test_empty_document_marker_is_an_integrity_error_control`, and the M17
+merge cases `[merge-source-shared-elsewhere|merged-non-money-key]`.
+
+## delivered tip `fe4e3b1f` — round-7 file and whole directory
+
+- Round-7 file with `--runxfail`: `38 passed`.  Without: `12 passed, 26
+  failed` -- all 26 `XPASS(strict)` (the markers are to be removed).
+- Whole directory with `--runxfail`: `199 passed`.  Without: `152 passed, 47
+  failed`, the 47 being `XPASS(strict)` = 21 round-6 + 26 round-7 markers.
+- Whole directory on `3104152c`: with `--runxfail` `26 failed, 173 passed`;
+  without, `152 passed, 26 xfailed, 21 failed` (the 21 round-6 XPASS(strict)).
+
+### What the round-7 file deliberately does not cover
+
+- A direct alias of an in-range float into a money key (e.g. `x: &p 0.28`,
+  `price_in_per_mtok: *p`): the ruling's 「锚点带入」 may mean "refuse as a
+  float" or the alias may keep the anchored scalar's text; only cases where
+  both readings give zero requests are asserted.
+- An explicit `!!float` tag on an in-range value directly in options (same
+  ambiguity).
+- The direction of display rounding in `usage()` under `ROUND_CEILING`, and
+  equality beyond 1000 significant digits (a limit spelled exactly equal to a
+  reservation that needs more than the context precision is refused under
+  ceiling rounding -- a ruling consequence, not tested).
+- The CHANGELOG wording for octal / `0x` / sexagesimal spellings.
 
 ## baseline `c6205456` — round-6 file `test_conv_truncation_r6.py`
 
@@ -333,6 +395,14 @@ run with `--runxfail` on the delivery tip (the rev38–rev44 convention).
 ## Verification commands
 
 ```
+MEMFW_VENV=$PWD/.venv MEMFW_SUITE_TARGET=tests/acceptance/conv_truncation/test_conv_truncation_r7.py \
+  tests/acceptance/conv_truncation/run_at_ref.sh 3104152c -rxX --tb=line   # 12 passed, 26 xfailed
+
+MEMFW_VENV=$PWD/.venv MEMFW_SUITE_TARGET=tests/acceptance/conv_truncation/test_conv_truncation_r7.py \
+  tests/acceptance/conv_truncation/run_at_ref.sh 3104152c -rxX --tb=line --runxfail   # 26 failed, 12 passed, exit 1
+
+MEMFW_VENV=$PWD/.venv tests/acceptance/conv_truncation/run_at_ref.sh fe4e3b1f -rxX --tb=line --runxfail   # 199 passed (whole directory)
+
 MEMFW_VENV=$PWD/.venv MEMFW_SUITE_TARGET=tests/acceptance/conv_truncation/test_conv_truncation_r6.py \
   tests/acceptance/conv_truncation/run_at_ref.sh c6205456 -rxX --tb=line   # 26 passed, 21 xfailed
 
