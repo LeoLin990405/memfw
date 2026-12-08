@@ -218,6 +218,11 @@ Published from `main` at `9f8ecc93` under the signed `v0.8.0` tag.
 - Optional all-term FTS fallback with bounded query expansion; reranking
   backends for llama.cpp and TEI; embedder fingerprint checks; source-split
   reporting; placement reports; and the `eval.tool` run and tuning commands.
+- Read-only memory graph health diagnostics (`memfw graph health --json`,
+  schema `memfw-graph-health/1`) over existing `related` and typed-edge
+  projections: degree percentiles and fixed-bin histograms, top-in-degree
+  hubs, isolated ratio, weak components, per-type edge coverage, and
+  observational degree-entropy/complexity metrics (observation only).
 
 ### Changed
 

@@ -1,9 +1,8 @@
 """Interface settings from arguments or the environment (moved from the MCP server, A3b).
 
 ``resolve_settings`` is what ``memfw.mcp`` used to do in ``Gateway.__init__``:
-an explicit argument wins, otherwise the ``MEMFW_*`` variable is read. The
-values (and the order they are read in, so the same bad variable fails the
-same way) are unchanged; ``build_runtime`` takes the result.
+an explicit argument wins, otherwise the ``MEMFW_*`` variable is read.
+``build_runtime`` takes the result.
 """
 
 from __future__ import annotations
@@ -27,6 +26,39 @@ from .usage import env_switch
 #: Privacy clearance of the MCP server (MM0): comma separated levels.
 CLEARANCE_ENV = "MEMFW_MCP_CLEARANCE"
 RELEASE_VERSION = __version__
+
+
+@dataclass(frozen=True, slots=True)
+class CallerScope:
+    """Tenant, source allowlist, and privacy clearance for one caller."""
+
+    tenant: str
+    allowed_sources: tuple[str, ...]
+    clearance: frozenset[str] | None
+
+
+def resolve_caller_scope(
+    *,
+    tenant: str | None = None,
+    allowed_sources: tuple[str, ...] | None = None,
+    clearance: str | frozenset[str] | None = None,
+    environ: Mapping[str, str] | None = None,
+) -> CallerScope:
+    """Resolve caller visibility without loading unrelated runtime settings."""
+    env = os.environ if environ is None else environ
+    if tenant is None:
+        tenant = env.get("MEMFW_TENANT", "")
+    if allowed_sources is None:
+        configured_sources = env.get("MEMFW_ALLOWED_SOURCES", "")
+        allowed_sources = tuple(
+            item.strip() for item in configured_sources.split(",") if item.strip()
+        )
+    if clearance is None:
+        clearance = env.get(CLEARANCE_ENV)
+    resolved_clearance = (
+        clearance if isinstance(clearance, frozenset) else parse_clearance(clearance)
+    )
+    return CallerScope(tenant, allowed_sources, resolved_clearance)
 
 
 @dataclass(frozen=True, slots=True)
@@ -92,17 +124,13 @@ def resolve_settings(
 
     env = os.environ if environ is None else environ
     resolved_app = (app if app is not None else env.get("MEMFW_APP", "")).strip()
-    resolved_tenant = tenant if tenant is not None else env.get("MEMFW_TENANT", "")
     resolved_entity = (
         entity_enabled
         if entity_enabled is not None
         else env.get("MEMFW_ENTITY_ENABLED", "").lower() in {"1", "true", "yes"}
     )
-    configured_sources = env.get("MEMFW_ALLOWED_SOURCES", "")
-    resolved_sources = (
-        allowed_sources
-        if allowed_sources is not None
-        else tuple(item.strip() for item in configured_sources.split(",") if item.strip())
+    scope = resolve_caller_scope(
+        tenant=tenant, allowed_sources=allowed_sources, clearance=clearance, environ=env
     )
     if embedder is None:
         embedder = embedder_from_env(env)
@@ -114,12 +142,6 @@ def resolve_settings(
         embedding_allow_remote = env_switch(env, "MEMFW_EMBEDDING_ALLOW_REMOTE")
     if working_graph is None:
         working_graph = env_switch(env, "MEMFW_WORKING_GRAPH")
-    if clearance is None:
-        resolved_clearance = parse_clearance(env.get(CLEARANCE_ENV))
-    elif isinstance(clearance, frozenset):
-        resolved_clearance = clearance
-    else:
-        resolved_clearance = parse_clearance(clearance)
     resolved_term_fallback: FtsTermFallback | None
     if fts_term_fallback is not None:
         resolved_term_fallback = validate_fts_term_fallback(fts_term_fallback)
@@ -133,13 +155,13 @@ def resolve_settings(
     resolved_actor = resolve_actor(actor, environ=env)
     return RuntimeSettings(
         app=resolved_app,
-        tenant=resolved_tenant,
+        tenant=scope.tenant,
         entity_enabled=resolved_entity,
-        allowed_sources=resolved_sources,
+        allowed_sources=scope.allowed_sources,
         embedder=embedder,
         usage_signal=usage_signal,
         record_access=record_access,
-        clearance=resolved_clearance,
+        clearance=scope.clearance,
         embedding_allow_remote=embedding_allow_remote,
         fts_term_fallback=resolved_term_fallback,
         actor=resolved_actor,
@@ -154,4 +176,11 @@ def history_refresh_seconds(environ: Mapping[str, str] | None = None) -> float:
     return float(env.get("MEMFW_HISTORY_REFRESH_SECONDS", "30") or 0)
 
 
-__all__ = ["RuntimeSettings", "embedder_from_env", "history_refresh_seconds", "resolve_settings"]
+__all__ = [
+    "CallerScope",
+    "RuntimeSettings",
+    "embedder_from_env",
+    "history_refresh_seconds",
+    "resolve_caller_scope",
+    "resolve_settings",
+]

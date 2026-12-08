@@ -4105,6 +4105,55 @@ def graph_match_command(
     typer.echo(json.dumps(payload, ensure_ascii=False))
 
 
+@graph_app.command("health")
+def graph_health_command(
+    as_json: Annotated[bool, typer.Option("--json", help="Emit JSON output (default)")] = True,
+    root: Annotated[Path, typer.Option("--root", "-r", help="memfw vault (read only)")] = Path("."),
+    related_db: Annotated[
+        Path,
+        typer.Option("--related-db", help="related projection SQLite file (read only)"),
+    ] = Path(".memfw-related.sqlite"),
+    top: Annotated[
+        int,
+        typer.Option("--top", min=1, max=100, help="top-N hub memories by in-degree"),
+    ] = 10,
+) -> None:
+    """Read-only health report of the memory graph across related and typed-edge projections."""
+    from .graph_health.projections import run_graph_health
+    from .runtime.settings import resolve_caller_scope
+
+    del as_json
+    try:
+        try:
+            repository = _repo(root)
+        except RuntimeError:
+            # pathlib raises RuntimeError for symlink loops on Python 3.11 and 3.12.
+            raise ValueError("vault path resolution failed") from None
+        scope = resolve_caller_scope()
+        exit_code, payload = run_graph_health(
+            repository,
+            tenant=scope.tenant,
+            clearance=scope.clearance,
+            allowed_sources=scope.allowed_sources,
+            related_db=related_db,
+            top=top,
+        )
+    except (
+        typer.BadParameter,
+        MemfwError,
+        OSError,
+        ValueError,
+        TypeError,
+        OverflowError,
+        RecursionError,
+    ):
+        typer.echo("error: graph_health_failed", err=True)
+        raise typer.Exit(code=2) from None
+    typer.echo(json.dumps(payload, ensure_ascii=False))
+    if exit_code != 0:
+        raise typer.Exit(code=exit_code)
+
+
 # --- knowledge links and cards: explicit read-only entries ---------------------
 
 
