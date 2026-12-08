@@ -44,7 +44,7 @@ Whole directory (264 nodes, no marker, no `--runxfail` needed):
   (1) can be read either way; `82d2cd43` (and `fe4e3b1f`) read it as the
   text `0.28`.
 - The exact alias-expansion cap: only "the 470-byte / 9-level samples are
-  refused in < 1 s" and "a 100-leaf reuse still reads" are asserted.
+  refused in < 1 s" and "a 2-level fan-out (1000 leaves) plus a 3-fold reuse still reads" are asserted.
 - CHANGELOG wording.
 
 ## baseline `3104152c` — round-7 file `test_conv_truncation_r7.py` (historical, markers removed in round 8)

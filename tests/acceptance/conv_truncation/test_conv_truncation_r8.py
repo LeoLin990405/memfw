@@ -467,7 +467,7 @@ def test_alias_fanout_is_capped_bad_option_under_a_second(
 
 def test_small_alias_reuse_still_reads_control(tmp_path: Path) -> None:
     """Control for M18: ordinary alias reuse (one anchor used three times,
-    and a 2-level fan-out of 10 = 100 expanded leaves) is far below any cap
+    and a 2-level fan-out of 10 = 1000 expanded leaves) is far below any cap
     and reads as before, quickly, in both readers."""
     text = fanout_yaml(2, 10) + "y-reuse: [*a0, *a0, *a0]\n"
     vault = _write(tmp_path / "vault", text)
