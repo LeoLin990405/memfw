@@ -654,11 +654,15 @@ class Runtime:
             )
         except WorkingTimeoutError as exc:
             raise WorkingStoreError("store_unavailable") from exc
+        # One catalog verdict for this read. Admission off excludes nothing;
+        # an unreadable catalog excludes every memory id and does not raise.
+        catalog_excluded = self._catalog_memory_exclusion()
         payload["nodes"] = self._filter_working_nodes(
             repository,
             payload["nodes"],
             policy_name="compat_fts",
             now=datetime.now(UTC),
+            catalog_excluded=catalog_excluded,
         )
         return payload
 
@@ -1037,12 +1041,15 @@ class Runtime:
 
         def _read(owner_app: str, session_ref: str) -> list[dict[str, Any]]:
             result = store.read(app=owner_app, session_ref=session_ref, include_removed=False)
-            # Same output check as closing. Unset clearance is the remote set.
+            # One catalog verdict for this handoff attachment. Unset clearance
+            # is the remote set. The filter does not read the catalog again.
+            catalog_excluded = self._catalog_memory_exclusion()
             return self._filter_working_nodes(
                 repository,
                 result["nodes"],
                 policy_name="compat_fts",
                 now=datetime.now(UTC),
+                catalog_excluded=catalog_excluded,
             )
 
         return _read
@@ -2041,12 +2048,15 @@ class Runtime:
             def _read_working_slot() -> list[dict[str, Any]]:
                 # The slot's own 2s wait lives in assemble_pack. This read uses
                 # the 5s port budget so a stuck lock cannot outlive that budget.
+                # Catalog is read once for this slot, not once per node.
                 nodes = store.read_for_context(app=norm_app, session_ref=ref)
+                catalog_excluded = self._catalog_memory_exclusion()
                 return self._filter_working_nodes(
                     slot_repo,
                     nodes,
                     policy_name=policy_name,
                     now=datetime.now(UTC),
+                    catalog_excluded=catalog_excluded,
                 )
 
             return WorkingSlotProvider(_read_working_slot)
@@ -2246,8 +2256,13 @@ class Runtime:
         lifecycle: Any = None,
         clearance: frozenset[str] | None = None,
         cache: dict[str, bool] | None = None,
+        catalog_excluded: Callable[[str], bool],
     ) -> list[dict[str, Any]]:
-        """Re-check ``mem:`` / ``task:`` refs the way closing does, at output time."""
+        """Re-check ``mem:`` / ``task:`` refs the way closing does, at output time.
+
+        ``catalog_excluded`` is that stage's one ``_catalog_memory_exclusion``
+        result. This method does not read the catalog again.
+        """
 
         legacy = vault_legacy_privacy(repository.root) if legacy_privacy is None else legacy_privacy
         if clearance is None:
@@ -2267,6 +2282,7 @@ class Runtime:
                 lifecycle=lifecycle,
                 clearance=effective,
                 cache=seen,
+                catalog_excluded=catalog_excluded,
             ),
             task_visible=lambda task_id: self._task_item_visible(
                 task_id, clearance=effective, vault_root=repository.root
@@ -2682,11 +2698,14 @@ class Runtime:
             and not working_app_unpinned
         )
         def _read_closing_nodes() -> list[dict[str, Any]]:
+            # One catalog verdict for this closing working stage. History and
+            # the output phase keep their own reads.
             nodes = self.working_store(repository).read_for_context(
                 app=normalized_app,
                 session_ref=session_ref or "",
                 deadline=read_deadline,
             )
+            catalog_excluded = self._catalog_memory_exclusion()
             return self._filter_working_nodes(
                 repository,
                 nodes,
@@ -2696,6 +2715,7 @@ class Runtime:
                 lifecycle=closing_lifecycle,
                 clearance=closing_clearance,
                 cache=closing_cache,
+                catalog_excluded=catalog_excluded,
             )
 
         working_reader = _read_closing_nodes if working_on and session_ref is not None else None
