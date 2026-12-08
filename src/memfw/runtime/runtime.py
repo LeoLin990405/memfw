@@ -37,6 +37,13 @@ from memfw.core.errors import MemfwError, NotFoundError
 from memfw.core.models import EventKind, MemoryDocument, Tier
 from memfw.core.repository import Repository
 from memfw.index.readonly import CjkShortAdmission, has_cjk
+from memfw.notes.cjk_scoring import (
+    DEFAULT_CJK_SHORT_SCORING,
+    CjkShortScoring,
+    config_cjk_short_scoring,
+    env_cjk_short_scoring,
+    validate_cjk_short_scoring,
+)
 from memfw.ports.context import ContextPack, ContextSlotProvider, SlotRequest
 from memfw.ports.fts import (
     DEFAULT_FTS_TERM_FALLBACK,
@@ -274,7 +281,17 @@ class Runtime:
         write_gate_hook: WriteGateHook | None = None,
         source_app: str | None = None,
         fts_term_fallback: str | None = None,
+        cjk_short_scoring: str | None = None,
     ) -> None:
+        # ``search.fts.cjk_short_scoring``: explicit, else a bad
+        # ``MEMFW_SEARCH_CJK_SHORT_SCORING`` fails here, at startup.
+        self._cjk_short_scoring: CjkShortScoring | None = (
+            validate_cjk_short_scoring(cjk_short_scoring)
+            if cjk_short_scoring is not None
+            else None
+        )
+        if self._cjk_short_scoring is None:
+            env_cjk_short_scoring()
         resolved_term_fallback: FtsTermFallback | None = None
         if fts_term_fallback is not None:
             resolved_term_fallback = validate_fts_term_fallback(fts_term_fallback)
@@ -1260,6 +1277,30 @@ class Runtime:
 
         snapshot = self._fleet_recall_snapshot
         return snapshot[1] if snapshot is not None else None
+
+    def cjk_short_scoring(
+        self, repository: Repository | None = None, *, vault_yaml: VaultYamlSnapshot | None = None,
+    ) -> CjkShortScoring:
+        """Resolved ``search.fts.cjk_short_scoring`` (explicit > env > ``vault.yaml`` > ``'off'``).
+
+        A missing or unreadable ``vault.yaml`` is ``'off'``; a readable one
+        with a value other than ``"off"``/``"bm25"`` raises ``ValueError``
+        (a configuration error, never read as either value).
+        """
+
+        if self._cjk_short_scoring is not None:
+            return self._cjk_short_scoring
+        from_env = env_cjk_short_scoring()
+        if from_env is not None:
+            return from_env
+        try:
+            root = self.root if repository is None else repository.root
+            snapshot = self.vault_yaml_snapshot(root) if vault_yaml is None else vault_yaml
+            config = snapshot.checked_config()
+        except (MemfwError, OSError, ValueError):
+            return DEFAULT_CJK_SHORT_SCORING
+        configured = config_cjk_short_scoring(config)
+        return DEFAULT_CJK_SHORT_SCORING if configured is None else configured
 
     def fts_term_fallback(
         self, repository: Repository | None = None, *, wiring: RecallWiring | None = None,
@@ -2636,6 +2677,7 @@ def build_runtime(
     write_gate_hook: WriteGateHook | None = None,
     source_app: str | None = None,
     fts_term_fallback: str | None = None,
+    cjk_short_scoring: str | None = None,
 ) -> Runtime:
     """The default assembly: today's behaviour unless a switch is set.
 
@@ -2668,6 +2710,7 @@ def build_runtime(
         write_gate_hook=write_gate_hook,
         source_app=source_app,
         fts_term_fallback=fts_term_fallback,
+        cjk_short_scoring=cjk_short_scoring,
     )
 
 

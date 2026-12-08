@@ -15,6 +15,11 @@ from typing import Any
 
 from memfw import __version__
 from memfw.core.ops_config import resolve_actor
+from memfw.notes.cjk_scoring import (
+    CjkShortScoring,
+    env_cjk_short_scoring,
+    validate_cjk_short_scoring,
+)
 from memfw.ports.fts import (
     FTS_TERM_FALLBACK_ENV,
     FtsTermFallback,
@@ -51,6 +56,9 @@ class RuntimeSettings:
     fts_term_fallback: FtsTermFallback | None = None
     #: ``MEMFW_ACTOR`` (K3 P0-5), or None when unset/blank (zero personal default).
     actor: str | None = None
+    #: ``MEMFW_SEARCH_CJK_SHORT_SCORING``, or None: ``vault.yaml``
+    #: ``search.fts.cjk_short_scoring`` decides (default ``off``).
+    cjk_short_scoring: CjkShortScoring | None = None
 
 
 def embedder_from_env(
@@ -77,6 +85,7 @@ def resolve_settings(
     embedding_allow_remote: bool | None = None,
     fts_term_fallback: str | None = None,
     actor: str | None = None,
+    cjk_short_scoring: str | None = None,
 ) -> RuntimeSettings:
     """Explicit values, else ``MEMFW_APP``, ``MEMFW_TENANT``, ``MEMFW_ENTITY_ENABLED``,
     ``MEMFW_ALLOWED_SOURCES`` (comma separated), ``MEMFW_EMBEDDING_*``,
@@ -125,6 +134,11 @@ def resolve_settings(
             if raw_fallback is not None and raw_fallback != ""
             else None
         )
+    resolved_cjk_short_scoring: CjkShortScoring | None = (
+        validate_cjk_short_scoring(cjk_short_scoring)
+        if cjk_short_scoring is not None
+        else env_cjk_short_scoring(env)
+    )
     resolved_actor = resolve_actor(actor, environ=env)
     return RuntimeSettings(
         app=resolved_app,
@@ -138,6 +152,7 @@ def resolve_settings(
         embedding_allow_remote=embedding_allow_remote,
         fts_term_fallback=resolved_term_fallback,
         actor=resolved_actor,
+        cjk_short_scoring=resolved_cjk_short_scoring,
     )
 
 

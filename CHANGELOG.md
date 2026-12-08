@@ -15,6 +15,17 @@ projections out of the vault; see the 0.4.0
 [Compatibility / upgrade notes](#compatibility--upgrade-notes) and, for
 `0.1.x` → `0.2.0`, [Compatibility and upgrade](#compatibility-and-upgrade).
 
+## [Unreleased]
+
+### Added
+
+- `search.fts.cjk_short_scoring` (`"off"` default, or `"bm25"`; environment
+  `MEMFW_SEARCH_CJK_SHORT_SCORING`). With `bm25`, `memory_search` on a trigram
+  notes index ranks a query's two-character CJK terms in the same BM25 score
+  as its longer terms instead of appending them unscored. Only queries with a
+  CJK short term change; no index rebuild. See
+  [docs/cjk-short-term-scoring.md](docs/cjk-short-term-scoring.md).
+
 ## [0.8.1] — 2026-12-03
 
 ### Fixed

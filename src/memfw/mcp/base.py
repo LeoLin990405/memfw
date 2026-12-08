@@ -106,6 +106,7 @@ class GatewayBase:
             embedding_allow_remote=settings.embedding_allow_remote,
             source_app=settings.app or None,
             fts_term_fallback=settings.fts_term_fallback,
+            cjk_short_scoring=settings.cjk_short_scoring,
         )
         if vault_yaml.generation is not None:
             self.runtime.vault_yaml_snapshot(self.root, startup_snapshot=vault_yaml)

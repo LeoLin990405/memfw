@@ -26,6 +26,7 @@ from .entities import EntityIndex, load_dictionary
 from .index.readonly import shared_readonly as shared_readonly  # re-export for old callers
 from .index.readonly import vault_legacy_privacy
 from .notes import HttpEmbeddingProvider, NotesIndex, NotesRetriever, RetrievalConfig
+from .notes.cjk_scoring import CJK_SHORT_SCORING_FAILED, DEFAULT_CJK_SHORT_SCORING
 from .notes.http import embedder_sends_off_host
 from .notes.index import (
     CATALOG_EMBEDDER_HYBRID_ENV,
@@ -139,6 +140,7 @@ class MemoryHybridRetriever:
         embedding_allow_remote: bool = False,
         legacy_privacy_default: str | None = None,
         vault_yaml: VaultYamlSnapshot | None = None,
+        cjk_short_scoring: str = DEFAULT_CJK_SHORT_SCORING,
     ) -> None:
         self.repository = repository
         self._vault_yaml = vault_yaml
@@ -158,6 +160,7 @@ class MemoryHybridRetriever:
             embed_filter=self._embeddable if self.embedding_gated else None,
             allow_remote=embedding_allow_remote,
             catalog_embedder_switch=CATALOG_EMBEDDER_HYBRID_ENV,
+            cjk_short_scoring=cjk_short_scoring,
         )
         self.manifest_path = Path(
             manifest_path or (repository.root / ".memory-hybrid.manifest.json")
@@ -715,6 +718,7 @@ class MemoryHybridRetriever:
         if mode not in {"fts", "hybrid", "vector"}:
             raise ValueError("mode must be fts, hybrid or vector")
         started = time.perf_counter()
+        self.notes_index.cjk_short_scoring_failed = False
 
         def mismatch_result() -> dict[str, Any]:
             model_versions = {}
@@ -916,6 +920,9 @@ class MemoryHybridRetriever:
                 for item in results:
                     item["score"] = scores.get(item["id"], 0.0)
         results = results[:target_limit]
+        if self.notes_index.cjk_short_scoring_failed:
+            # The joint CJK scoring failed; the original order was returned.
+            errors.append(CJK_SHORT_SCORING_FAILED)
         model_versions = {}
         if self.embedder is not None:
             model_versions["embedding"] = str(

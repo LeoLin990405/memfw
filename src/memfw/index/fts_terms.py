@@ -18,6 +18,15 @@ from pathlib import Path
 
 _TERM = re.compile(r"\w+", re.UNICODE)
 MAX_TERMS = 16
+#: CJK ideographs: the same ranges as ``memfw.index.readonly._CJK_CHAR``
+#: (that stdlib copy stays as it is; ``tests`` check the two agree).
+_CJK_CHAR = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]")
+
+
+def has_cjk(text: str) -> bool:
+    """Whether ``text`` contains a CJK ideograph (``readonly.has_cjk`` ranges)."""
+
+    return _CJK_CHAR.search(text) is not None
 
 
 def jieba_segmenter() -> Callable[[str], list[str]]:

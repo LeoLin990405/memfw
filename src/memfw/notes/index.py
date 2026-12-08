@@ -34,10 +34,17 @@ from typing import Any, Final, Protocol, TypedDict
 
 import yaml
 
-from ..index.fts_terms import MAX_TERMS, query_terms, short_terms_clause, split_short_terms
+from ..index.fts_terms import (
+    MAX_TERMS,
+    has_cjk,
+    query_terms,
+    short_terms_clause,
+    split_short_terms,
+)
 from ..note_keywords import plan_note_query, record_note_keywords
 from ..ports.fts import run_fts_match
 from ..ports.searchable import is_change_event
+from . import cjk_scoring
 from . import http as notes_http
 
 HEADING_RE = re.compile(r"^(#{1,6})\s+(.+?)\s*$")
@@ -741,8 +748,17 @@ class NotesIndex:
         allow_remote: bool | None = None,
         legacy_privacy_default: str = "local-private",
         catalog_embedder_switch: str = CATALOG_EMBEDDER_NOTES_ENV,
+        cjk_short_scoring: str = cjk_scoring.DEFAULT_CJK_SHORT_SCORING,
     ) -> None:
         self.db_path = Path(db_path)
+        #: ``search.fts.cjk_short_scoring`` (``memfw.notes.cjk_scoring``):
+        #: ``"bm25"`` scores a query's CJK short terms together with its long
+        #: terms on a trigram index; ``"off"`` (the default) keeps the
+        #: original order. Only ``MemoryHybridRetriever`` passes it.
+        self.cjk_short_scoring = cjk_scoring.validate_cjk_short_scoring(cjk_short_scoring)
+        #: Set (never cleared here) when the joint scoring failed and the
+        #: original order was returned; the caller resets and reports it.
+        self.cjk_short_scoring_failed = False
         self.embedder = embedder
         self.catalog_embedder_switch = catalog_embedder_switch
         self.catalog_embedder_enabled = catalog_embedder_opt_in(
@@ -1524,6 +1540,12 @@ class NotesIndex:
             return []
         terms = self._fts_terms(needle)
         long_terms, short_terms = split_short_terms(terms, self.fts_tokenizer)
+        if self.cjk_short_scoring == "bm25" and short_terms:
+            joint = self._fts_search_cjk_joint(
+                connection, needle, long_terms, short_terms, limit, filters,
+            )
+            if joint is not None:
+                return joint
         rows: list[sqlite3.Row] = []
         if long_terms:
             expression = " OR ".join('"' + term.replace('"', '""') + '"' for term in long_terms)
@@ -1578,6 +1600,46 @@ class NotesIndex:
             # bounded substring probe rather than dropping the query.
             rows = _substring_rows(connection, needle, limit, filters)
         return [(int(row["id"]), float(row["score"])) for row in rows[:limit]]
+
+    def _fts_search_cjk_joint(
+        self,
+        connection: sqlite3.Connection,
+        needle: str,
+        long_terms: list[str],
+        short_terms: list[str],
+        limit: int,
+        filters: Filters,
+    ) -> list[tuple[int, float]] | None:
+        """Joint BM25 ranking (``memfw.notes.cjk_scoring``), or ``None`` for the original path.
+
+        ``None`` unless the index is trigram, the query is not a quoted
+        phrase and a short term contains a CJK character; also ``None``
+        when nothing matched (the original path then probes by substring)
+        and on a database error (``cjk_short_scoring_failed`` is set).
+        """
+
+        if self.fts_tokenizer != "trigram":
+            return None
+        if len(needle) >= 2 and needle[0] == '"' and needle[-1] == '"':
+            return None
+        if not any(has_cjk(term) for term in short_terms):
+            return None
+        suffix, parameters = _where(filters)
+        try:
+            ranked = cjk_scoring.joint_search(
+                connection,
+                long_terms=long_terms,
+                short_terms=short_terms,
+                where_suffix=suffix,
+                where_parameters=parameters,
+                limit=limit,
+                run_match=run_fts_match,
+                short_clause=short_terms_clause,
+            )
+        except sqlite3.Error:
+            self.cjk_short_scoring_failed = True
+            return None
+        return ranked or None
 
     def _vector_search(
         self,
