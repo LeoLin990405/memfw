@@ -35,8 +35,11 @@ projections out of the vault; see the 0.4.0
   which names only the backend, and `memfw status --full` groups the job's
   failure under that backend. The effect is limited to such crashed runs.
 - `memfw status --full --probe`: a bundled adapter that the probe holds back
-  (it could write) is not imported, so options that only its own factory
-  checks are not validated; the probe still checks its provider name.
+  (it could write) is not imported, so only its provider name is checked. A
+  missing or non-callable factory, options that only the adapter validates,
+  PageIndex without options, and QMD or Qdrant with an incomplete catalog
+  configuration read `source_degraded:<name>` where `memfw search --mode
+  two_stage` reports `config_error`; state and exit code are the same.
 - `memfw status --full`: the conversations segment reads the expected
   backend's model name and prompt version from the configured spec's latest
   worker run instead of building the backend. If the backend's configuration

@@ -672,6 +672,34 @@ def test_held_entries_keep_two_stage_config_errors(vault, monkeypatch, entries, 
     assert code  # the public token is config_error; the code is the loader's
 
 
+@pytest.mark.parametrize(
+    "entry",
+    [
+        {"factory": "memfw_adapter_bm25s:no_such_factory"},
+        {"factory": "memfw_adapter_bm25s:factory", "options": {"no_such_key": 1}},
+        {"factory": "memfw_adapter_pageindex:factory"},
+    ],
+)
+def test_held_entries_document_their_unchecked_config(vault, monkeypatch, entry):
+    """Audit r5 M-2 (documented, docs/status-overview.md): a held entry is not
+    imported, so what only the adapter can check reads ``source_degraded``,
+    not ``config_error``; state and exit code match two_stage's degradation."""
+
+    from memfw.runtime import recall_adapters
+
+    def unexpected(*_args, **_kwargs):
+        pytest.fail("probe imported a held adapter")
+
+    monkeypatch.setattr(recall_adapters, "import_factory", unexpected)
+    _adapters_yaml(vault, [entry])
+    MemoryIndex(vault.index_path).rebuild(vault)
+    report = collect_retrieval(vault.root)
+    public = entry["factory"].split("_")[2].partition(":")[0]
+    assert report["reasons"] == [f"source_degraded:{public}"]
+    assert report["state"] == "degraded"
+    assert "error" not in report
+
+
 def test_held_placeholder_names_are_never_other(vault, monkeypatch):
     """M2: placeholders carry the name two_stage would use, never a renamed ``other``."""
 

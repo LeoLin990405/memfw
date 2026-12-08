@@ -22,7 +22,13 @@ bundled adapter by the top-level package of its spec, so
 be read or verified, every bundled adapter package is held back. A held entry
 still gets the checks `two_stage` can make without importing it: its provider
 name must be valid and unique. It is then reported as
-`source_degraded:<name>`. An entry that cannot be loaded, such as a
+`source_degraded:<name>`, so a configured BM25S adapter means `--probe` is
+never `ok`. Everything else about a held entry is not checked: a missing or
+non-callable factory, options that only the adapter validates, PageIndex
+without options, or QMD and Qdrant with an incomplete catalog configuration
+still read `source_degraded:<name>` where `two_stage` stops with
+`config_error`. The state and exit code are the same; only the reason
+differs. An entry that is not held and fails to load, such as a
 module that cannot be imported, a missing factory or a duplicate provider
 name, stops the probe as `two_stage` does. The retrieval segment is then
 `degraded` with `probe_failed`, and `data.error` is `config_error`. An empty
