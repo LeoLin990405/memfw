@@ -904,16 +904,23 @@ class Runtime:
     # --- runtime options and memory_used (C5, C6) ------------------------------
 
     def options(self, *, vault_yaml: VaultYamlSnapshot | None = None) -> RuntimeOptions:
-        """The usage, record-access and ``current`` slot switches (``memfw.runtime.usage``).
+        """The runtime switches from ``vault.yaml`` ``runtime:`` (``memfw.runtime.usage``).
 
-        Explicit values (``build_runtime`` arguments, i.e. ``MEMFW_USAGE_SIGNAL``
-        and ``MEMFW_RECORD_ACCESS``, and ``context_current``) win; for one left
-        ``None`` the vault's ``runtime:`` section decides (``current_ttl_days``
-        always comes from it). A successful read is kept for the Runtime's
-        life; ``vault.yaml`` is not read when the first two are explicit and
-        ``context_current`` is ``False``. No
-        vault, or an unreadable ``vault.yaml``, fails closed (usage off, access
-        not recorded) and is not cached: the next use reads again.
+        Covers usage, record-access, the ``current`` slot, the working graph and
+        the ``runtime.context`` keys (``extended``, ``task``, ``recall``,
+        ``metering``). Explicit values (``build_runtime`` arguments, i.e.
+        ``MEMFW_USAGE_SIGNAL``, ``MEMFW_RECORD_ACCESS``, ``context_current`` and
+        ``MEMFW_WORKING_GRAPH``) win; for one left ``None`` the vault's
+        ``runtime:`` section decides. ``current_ttl_days``, the working-graph
+        limits and the ``runtime.context`` keys always come from the vault.
+
+        Every call takes a ``vault.yaml`` snapshot: the caller's ``vault_yaml``
+        (one snapshot per request, 0.8.1 fix A) or, without one, a fresh read.
+        There is no case in which ``vault.yaml`` is not read. A successful parse
+        is cached for the Runtime's life and reused while the snapshot is
+        readable. No vault, or an unreadable or invalid ``vault.yaml``, fails
+        closed (usage off, access not recorded, extended context and working
+        graph off unless forced) and is not cached: the next use reads again.
         """
 
         with self._options_lock:
