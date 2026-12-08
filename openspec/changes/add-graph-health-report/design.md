@@ -47,7 +47,7 @@
        - `degree_histogram(values)`：8 个固定分箱全出现。
        - `degree_summary(values)`：`{"p50", "p90", "p99", "max", "histogram"}`。
        - `connected_components(node_ids, directed_edges)`：并查集算无向弱连通，孤立节点各计 1 个分量；`n == 0` 时 `count=0, largest=0, largest_ratio=None`。
-       - `compute_type_coverage(nodes, degree_by_id)`：无 `type` 或空白 `type` 写作 `"(none)"`，按 `type` 升序；`ratio` 保留 6 位小数。
+       - `compute_type_coverage(nodes, degree_by_id)`：缺失 `type` 写作 `"(none)"`（`(none)` 只指缺失 type；空串、空白和 JSON null 各自成行），按 `type` 升序；`ratio` 保留 6 位小数。
        - `compute_observational(total_degrees)`：基于 `graphs.merged` 的总度 `in + out` 分布；`n == 0` 返回 `None`；不同总度值个数 `K <= 1` 时 `I = 0.0`、`complexity = 0.0`；否则用**未四舍五入的 `I = H / ln(K)`** 计算 `4 * I * (1 - I)`，输出时两者均保留 4 位小数（与 spec 已知答案 `0.9206` / `0.2923` 精确吻合）。
        - `compute_graph_metrics(nodes, edges, *, top=10)`：过滤端点不在可见节点集合内的边与自环 `src == dst`，对 `(src, dst)` 去重后汇总所有指标；`top_in_degree` 仅列入度 `>= 1`，按 `(-in_degree, id)` 排序取前 `top`。
        - `build_health_report(...) -> tuple[int, dict[str, Any]]`：两份投影均不可用时返回 `(4, {"status": "unavailable", "reason": "graph_projections_missing" | "graph_projections_unreadable"})`；至少一份可用时返回 `(0, payload)`，其中 `graphs.merged` 对可用投影的有向边取并集。
@@ -80,7 +80,7 @@
 
 ## 3. 宪章 §2 逐条核对
 
-1. **默认不变**：新子命令 `memfw graph health`，无配置开关，不调用时已有命令行为、输出、文件与 `v0.8.0` 逐字节一致。
+1. **默认不变**：新子命令 `memfw graph health`，无配置开关，不调用时已有命令行为、输出、文件与 `v0.8.0` 逐字节一致。已批准的两项例外（R5）：`graph --help` 多出一行 `health`；解释器字节码缓存。
 2. **写入边界**：不写 vault，不触碰 `.memfw.lock`，不在 vault、投影目录或其他位置新建任何文件（含 `-wal`/`-shm`/`-journal`）。
 3. **分层**：`memfw.graph_health` 注册为 `L3-capability`，仅向下依赖 `L0-ports`/`L2`/`L1`，不被召回路径导入；CLI 译码在 `L5-interface`（`cli.py`）。
 4. **范围**：一个包、一个 PR，仅新增 `graph_health`、CLI 子命令、测试与文档。
@@ -95,7 +95,7 @@
 ## 4. 失败处理
 
 - 单份投影缺失 → `unavailable` + `related_projection_missing` / `typed_projection_missing`，`projected_at: null`，`graphs.<name>: null`，另一份照常计算并作为 `graphs.merged`，退出码 `0`。
-- 单份投影损坏 / 符号链接 / 缺表 / `schema_version` 或 vault 身份不匹配 → `unavailable` + `*_projection_unreadable`，`projected_at: null`，stderr 静默（不泄露路径与 SQLite 细节），退出码取决于另一份是否可用。
+- 单份投影损坏 / 符号链接 / 缺表 / `schema_version` 不符 → `unavailable` + `*_projection_unreadable`，`projected_at: null`，stderr 静默（不泄露路径与 SQLite 细节），退出码取决于另一份是否可用。vault 身份不匹配 → `stale`，不是 `*_projection_unreadable`。
 - 两份投影均不可用 → 若两份均缺失返回 `{"status": "unavailable", "reason": "graph_projections_missing"}`，其余情况返回 `{"status": "unavailable", "reason": "graph_projections_unreadable"}`，退出码 `4`。
 - `collect_edges` 因本体概念文件损坏抛出 `OntologyError` → 无法确认类型化边投影是否一致时，保守将 `typed` 标为 `stale`（仍输出基于投影的指标，不泄露路径）。
 

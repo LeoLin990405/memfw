@@ -3939,7 +3939,15 @@ def graph_health_command(
             related_db=related_db,
             top=top,
         )
-    except (typer.BadParameter, MemfwError, OSError, ValueError):
+    except (
+        typer.BadParameter,
+        MemfwError,
+        OSError,
+        ValueError,
+        TypeError,
+        OverflowError,
+        RecursionError,
+    ):
         typer.echo("error: graph_health_failed", err=True)
         raise typer.Exit(code=2) from None
     typer.echo(json.dumps(payload, ensure_ascii=False))
