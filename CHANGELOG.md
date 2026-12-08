@@ -15,10 +15,38 @@ projections out of the vault; see the 0.4.0
 [Compatibility / upgrade notes](#compatibility--upgrade-notes) and, for
 `0.1.x` → `0.2.0`, [Compatibility and upgrade](#compatibility-and-upgrade).
 
-## [Unreleased]
+## [0.8.2] — 未发布
+
+Integration branch `release/0.8.2-int` on top of `v0.8.1`. Every new feature
+below is off by default; with all of them off, the CLI, MCP and HTTP answers
+stay byte-for-byte those of 0.8.1, except the new help rows `memfw hook`,
+`memfw working`, `memfw graph health`, `memfw tiers plan` and
+`memfw eval context-usage`.
 
 ### Added
 
+- `extend-memory-context` (ADR-engine-02, L3): `runtime.context.extended`
+  adds `memory_context` `phase` (`start`/`query`/`closing`), `slot_budgets`,
+  `query`, `session_ref`, the optional `task` and `recall` slots, the advisory
+  `phase="closing"` writeback, opt-in `runtime.context.metering` (ids and
+  numbers only, outside the vault) and the read-only
+  `memfw eval context-usage`. Context recall is strictly read-only
+  (`index_unavailable` instead of writing an index or WAL sidecar).
+- `add-session-working-graph` (L3b): `runtime.working.enabled` /
+  `MEMFW_WORKING_GRAPH` add the `working_update` / `working_read` MCP tools,
+  `memfw working`, the `working` context slot and an optional working-graph
+  attachment on conversation handoff, stored outside the vault and filtered by
+  the same clearance and catalog delete markers as closing.
+- `add-native-hooks`: `memfw hook` (`session-start`, `closing`, `ingest`,
+  `capabilities`, `print-config`) for agent lifecycle hooks. Read-only, never
+  writes agent settings; the optional `memfw-adapter-agent-native` package ships
+  the capability declarations.
+- Read-only memory graph health diagnostics (`memfw graph health --json`,
+  schema `memfw-graph-health/1`) over existing `related` and typed-edge
+  projections: degree percentiles and fixed-bin histograms, top-in-degree
+  hubs, isolated ratio, weak components, per-type edge coverage, and
+  observational degree-entropy/complexity metrics (observation only).
+  (`add-graph-health-report`; the entry sat under 0.8.0 on the branch.)
 - `add-notebook-catalog-source`: optional, off-by-default external adapter
   package `memfw-adapter-notebook-catalog` providing:
   - `memfw-notebook-sync`: read-only MCP stdio catalog sync restricted to the
@@ -83,6 +111,54 @@ projections out of the vault; see the 0.4.0
   and does not report it. CLI `two_stage` and `fts` search do not emit
   notebooks rows. The package is not a root workspace member; build it with
   `uv build --wheel --out-dir <dir> packages/adapters/memfw-adapter-notebook-catalog`.
+
+### Not included
+
+- `add-skill-projection` r3 was not merged: its branch is built on the
+  experience store (`add-experience-store`, base `e9743bd3`), whose last audit
+  (r11) failed and which is not part of this release.
+
+### Known issues
+
+- Context (`extend-memory-context`, off by default):
+  - closing can still name a memory deleted during generation as a bare id in
+    `text`/`hint`/extension fields when it is not in `cited_ids`;
+  - the authorization read reads a large frontmatter without an end marker to
+    the end of the file, and accepts a file ending the full parser rejects;
+  - with admission on, a symlinked catalog (or an active WAL or writer that the
+    strict read-only open refuses) leaves search answering while the summary
+    and closing fail closed (reported earlier as "all three agree"; that was
+    not so);
+  - closing reads every tombstone up to three times, with no deadline, so its
+    cost grows with the number of tombstones;
+  - one malformed tombstone row makes admission fail closed as a whole;
+  - closing may cite an expired memory seen in the session history, while the
+    summary and search do not count expired entries.
+- Working graph (`add-session-working-graph`, off by default): the snapshot
+  read path loads the whole store into memory (about four times its size);
+  the closing read budget is shared with the history stage.
+- Native hooks (`add-native-hooks`, off by default):
+  - the 0.3 s record budget includes the notice line and the stderr line; with
+    stdout blocked the net write time can be about 0.1 s;
+  - global options written before `hook` (`memfw --now … hook …`) start the
+    timer about 0.5 s late; `print-config` never writes that form;
+  - after `degraded.jsonl` grows past 1 MiB (only by outside appends or
+    damage) no further degradation is recorded;
+  - the gemini-cli declaration says `stdout_injects_context: true`, but its
+    SessionStart needs JSON output; the declaration is `verified: false`.
+- Graph health (`add-graph-health-report`): an empty main file with committed
+  WAL frames is reported unavailable (the r4 code applied the WAL).
+  The graph snapshot reader (`graph_health/_sqlite_snapshot.py`) and the
+  working-graph one (`core/sqlite_snapshot.py`) are two copies that differ;
+  unifying them is follow-up work.
+- Tier decay (`add-tiered-decay-policy`, off by default): `tiers plan --table`
+  pointing at a FIFO blocks; `tiers plan` reads the table and the budget limits
+  from two `vault.yaml` reads, so a replacement between them mixes two
+  generations in one preview.
+- Context metering (opt-in) can drop a write (`context_metering_dropped`) on a
+  heavily loaded host (seen at load 100+); the 0.8.1 usage-path checks also run
+  inside the 50 ms metering budget. Answers are unchanged; only the metering
+  row is lost.
 
 ## [0.8.1] — 2026-12-03
 
@@ -287,11 +363,6 @@ Published from `main` at `9f8ecc93` under the signed `v0.8.0` tag.
 - Optional all-term FTS fallback with bounded query expansion; reranking
   backends for llama.cpp and TEI; embedder fingerprint checks; source-split
   reporting; placement reports; and the `eval.tool` run and tuning commands.
-- Read-only memory graph health diagnostics (`memfw graph health --json`,
-  schema `memfw-graph-health/1`) over existing `related` and typed-edge
-  projections: degree percentiles and fixed-bin histograms, top-in-degree
-  hubs, isolated ratio, weak components, per-type edge coverage, and
-  observational degree-entropy/complexity metrics (observation only).
 
 ### Changed
 
