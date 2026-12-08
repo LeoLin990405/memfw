@@ -147,3 +147,117 @@ def test_sync_failure_inside_an_open_write_keeps_that_write(
     assert _count(db, "SELECT COUNT(*) FROM conversation_turns WHERE text = 'r4-marker'") == 1
     assert _count(db, "SELECT COUNT(*) FROM conversation_sessions_dirty") >= 1
     assert _state(db) == "stale"
+
+
+# --- M3 ---------------------------------------------------------------------
+
+
+_TURN = (
+    "agent00", "syn-late", 0, 0, "user", "2026-12-01T00:00:00Z", "late", "[]",
+    "/synthetic", "p", "m", "interactive", 0, "1", "x", "d", "",
+)
+
+
+def _insert_late(connection: sqlite3.Connection) -> None:
+    connection.execute(
+        "INSERT INTO conversation_turns VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", _TURN
+    )
+
+
+@pytest.mark.parametrize("trigger", conversation_sessions.TRIGGERS)
+def test_a_missing_trigger_makes_the_table_stale(tmp_path: Path, trigger: str) -> None:
+    """Audit probe p2: DROP TRIGGER, then a write the table never hears of."""
+
+    db = _synthetic_store(tmp_path / "store" / "c.sqlite", 600)
+    _rebuild(db)
+    with closing(sqlite3.connect(db)) as connection:
+        connection.execute(f"DROP TRIGGER {trigger}")
+        if trigger.endswith("delete"):
+            connection.execute("DELETE FROM conversation_turns WHERE session_id = 'syn-00001'")
+        elif trigger.endswith("update"):
+            connection.execute(
+                "UPDATE conversation_turns SET ts = '2026-12-31T00:00:00Z'"
+                " WHERE session_id = 'syn-00001'"
+            )
+        else:
+            _insert_late(connection)
+        connection.commit()
+    assert _state(db) == "stale"
+    assert SqliteStoreSource(db).sessions(limit=200) == _grouped(db, limit=200)
+
+
+@pytest.mark.parametrize("case", ["recreated", "renamed_away"])
+def test_a_replaced_turns_table_makes_the_table_stale(tmp_path: Path, case: str) -> None:
+    """Audit probe p2: the triggers stay on the old table, or go with it."""
+
+    db = _synthetic_store(tmp_path / "store" / "c.sqlite", 600)
+    _rebuild(db)
+    with closing(sqlite3.connect(db)) as connection:
+        sql = connection.execute(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'conversation_turns'"
+        ).fetchone()[0]
+        if case == "recreated":
+            connection.execute("CREATE TABLE turns_copy AS SELECT * FROM conversation_turns")
+            connection.execute("DROP TABLE conversation_turns")
+            connection.execute(sql)
+            connection.execute("INSERT INTO conversation_turns SELECT * FROM turns_copy")
+            connection.execute("DROP TABLE turns_copy")
+        else:
+            connection.execute("ALTER TABLE conversation_turns RENAME TO turns_old")
+            connection.execute(sql)
+        _insert_late(connection)
+        connection.commit()
+    assert _state(db) == "stale"
+    assert SqliteStoreSource(db).sessions(limit=200) == _grouped(db, limit=200)
+
+
+@pytest.mark.parametrize("value", ["lowered", "raised"])
+def test_generation_mismatch_without_dirty_keys_recomputes(tmp_path: Path, value: str) -> None:
+    """Audit probe p3: synced_gen moved by hand; the next sync must recompute the table."""
+
+    db = _synthetic_store(tmp_path / "store" / "c.sqlite", 800)
+    _rebuild(db)
+    with closing(sqlite3.connect(db)) as connection:
+        connection.execute("UPDATE conversation_sessions SET turns = 999999")  # wrong rows
+        connection.execute(
+            "UPDATE conversation_meta SET value = CAST(value AS INTEGER) "
+            + ("- 1" if value == "lowered" else "+ 5")
+            + " WHERE key = 'sessions_synced_gen'"
+        )
+        connection.commit()
+    assert _state(db) == "stale"
+    with closing(sqlite3.connect(db)) as connection:
+        conversation_sessions.sync(connection)
+        connection.commit()
+    assert _state(db) == "ok"
+    assert _count(db, "SELECT COUNT(*) FROM conversation_sessions WHERE turns = 999999") == 0
+    assert SqliteStoreSource(db).sessions(limit=500) == _grouped(db, limit=500)
+
+
+@pytest.mark.parametrize("case", ["dropped", "renamed_away"])
+def test_rebuild_restores_the_triggers(tmp_path: Path, case: str) -> None:
+    db = _synthetic_store(tmp_path / "store" / "c.sqlite", 300)
+    _rebuild(db)
+    with closing(sqlite3.connect(db)) as connection:
+        if case == "dropped":
+            connection.execute(f"DROP TRIGGER {conversation_sessions.TRIGGERS[0]}")
+        else:
+            sql = connection.execute(
+                "SELECT sql FROM sqlite_master WHERE type = 'table'"
+                " AND name = 'conversation_turns'"
+            ).fetchone()[0]
+            connection.execute("ALTER TABLE conversation_turns RENAME TO turns_old")
+            connection.execute(sql)
+            _insert_late(connection)
+        connection.commit()
+    assert _state(db) == "stale"
+    _rebuild(db)
+    assert _state(db) == "ok"
+    with closing(sqlite3.connect(db)) as connection:  # the triggers fire again
+        if case == "dropped":
+            _insert_late(connection)
+        else:
+            connection.execute("DELETE FROM conversation_turns WHERE session_id = 'syn-late'")
+        connection.commit()
+    assert _state(db) == "stale"
+    assert SqliteStoreSource(db).sessions(limit=200) == _grouped(db, limit=200)

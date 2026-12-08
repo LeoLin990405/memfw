@@ -21,9 +21,13 @@ Lifecycle (the operator decides; ingest never creates it):
 * ``memfw conversations sessions drop`` removes the tables, triggers and keys:
   the file's schema is as if the table never existed.
 
-Readers use the table only when :func:`usable` holds: the table exists,
-``sessions_version`` is ``1``, both generations are equal and no dirty key is
-pending. Values are exactly those of the grouping query (``started_at`` and
+Readers use the table only when :func:`usable` holds: the table exists, its
+three triggers sit on the current ``conversation_turns``, ``sessions_version``
+is ``1``, both generations are equal and no dirty key is pending. A missing
+trigger keeps the table stale until ``rebuild`` (which recreates them). Two
+generations that differ with no dirty key pending (moved by hand) make the
+next :func:`sync` re-aggregate every session instead of trusting the keys.
+Values are exactly those of the grouping query (``started_at`` and
 ``updated_at`` are ``memfw_ts_key`` results), so a list answers the same rows
 in the same order either way.
 """
@@ -121,11 +125,30 @@ def _meta(connection: sqlite3.Connection) -> dict[str, str]:
     return {str(row[0]): str(row[1]) for row in rows}
 
 
+def _triggers_attached(connection: sqlite3.Connection) -> bool:
+    """Whether all three triggers exist and sit on the current ``conversation_turns``.
+
+    A dropped trigger, or a turns table recreated or renamed by hand (the
+    triggers stay on the old table or vanish with it), means writes no longer
+    reach the dirty keys: the table can no longer be trusted.
+    """
+
+    placeholders = ", ".join("?" * len(TRIGGERS))
+    rows = connection.execute(
+        "SELECT name FROM sqlite_master WHERE type = 'trigger' AND tbl_name = ?"
+        f" AND name IN ({placeholders})",
+        (TURNS_TABLE, *TRIGGERS),
+    ).fetchall()
+    return {str(row[0]) for row in rows} == set(TRIGGERS)
+
+
 def state(connection: sqlite3.Connection) -> str:
     """``absent``, ``ok`` or ``stale`` (see the module docstring)."""
 
     if not exists(connection):
         return "absent"
+    if not _triggers_attached(connection):
+        return "stale"
     meta = _meta(connection)
     if (
         meta.get(VERSION_KEY) != VERSION
@@ -187,9 +210,21 @@ def sync(connection: sqlite3.Connection) -> int:
         return 0
     _register(connection)
     keys = connection.execute(f"SELECT agent, session_id FROM {DIRTY_TABLE}").fetchall()
-    count = _refresh(connection, [(row[0], row[1]) for row in keys])
-    connection.execute(f"DELETE FROM {DIRTY_TABLE}")
     meta = _meta(connection)
+    if not keys and meta.get(WRITE_GEN_KEY) != meta.get(SYNCED_GEN_KEY):
+        # The generations differ with no dirty key: something other than the
+        # triggers moved them (a hand edit, a restore). The dirty keys cannot
+        # say which sessions changed, so every session is re-aggregated.
+        connection.execute(f"DELETE FROM {TABLE}")
+        connection.execute(
+            f"INSERT INTO {TABLE} ({', '.join(COLUMNS)})"
+            f" SELECT agent, session_id, {AGGREGATE} FROM {TURNS_TABLE}"
+            " GROUP BY agent, session_id"
+        )
+        count = int(connection.execute(f"SELECT COUNT(*) FROM {TABLE}").fetchone()[0])
+    else:
+        count = _refresh(connection, [(row[0], row[1]) for row in keys])
+    connection.execute(f"DELETE FROM {DIRTY_TABLE}")
     if meta.get(VERSION_KEY) == VERSION and WRITE_GEN_KEY in meta:
         connection.execute(
             "INSERT OR REPLACE INTO conversation_meta (key, value) VALUES (?, ?)",
@@ -208,6 +243,10 @@ def rebuild(connection: sqlite3.Connection) -> dict[str, int]:
     _register(connection)
     connection.execute("BEGIN IMMEDIATE")
     try:
+        # A trigger of the same name may sit on a turns table renamed away by
+        # hand; ``CREATE TRIGGER IF NOT EXISTS`` would then keep it there.
+        for trigger in TRIGGERS:
+            connection.execute(f"DROP TRIGGER IF EXISTS {trigger}")
         for statement in _statements(_SCHEMA):
             connection.execute(statement)
         connection.execute(f"DELETE FROM {TABLE}")
