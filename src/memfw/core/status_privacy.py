@@ -11,9 +11,10 @@ _DNS_NAME = re.compile(r"(?:[a-z0-9-]+\.)+[a-z][a-z0-9-]{1,62}\.?", re.IGNORECAS
 _BRACKETED_ADDRESS = re.compile(r"(?:^|:)\[([^\]]+)\](?::[0-9]+)?$")
 _SECRET_PREFIX = re.compile(r"(?:^|[:/])(?:sk[-]|gh[pousr]_|akia)", re.IGNORECASE)
 # Google API keys: 'AIza' and a long tail. Case-sensitive so ordinary words stay.
-_GOOGLE_KEY = re.compile(r"(?:^|[:/])AIza[0-9A-Za-z_-]{16,}")
+_GOOGLE_KEY = re.compile(r"(?:^|[^A-Za-z0-9])AIza[0-9A-Za-z_-]{16,}")
 # A port after a host label ('gen8:11434') and dotted-number shorthand ('127.1').
 _PORT = re.compile(r"[0-9]{2,5}")
+_HOST_LABEL = re.compile(r"[a-z0-9-]+(?:\.[a-z0-9-]+)+\.?", re.IGNORECASE)
 _DOTTED_NUMBER = re.compile(r"[0-9]+(?:\.[0-9]+){1,3}\.?")
 
 
@@ -45,16 +46,31 @@ def status_location_marker(value: str) -> str | None:
                 return "<host>"
     hostname = socket.gethostname().casefold()
     local_aliases = {"localhost", hostname, hostname.partition(".")[0]}
-    for index, label in enumerate(re.split(r"[:/]", value)):
+    labels = re.split(r"[:/]", value)
+    for index, label in enumerate(labels):
         if label.casefold() in local_aliases or _DNS_NAME.fullmatch(label):
             return "<host>"
         if "." in label and _is_ip(label.rstrip(".")):
             return "<host>"
-        if index and _PORT.fullmatch(label) and int(label) <= 65535:
+        if index and _is_port(label, labels[index - 1]):
             return "<host>"
         if _DOTTED_NUMBER.fullmatch(label) and _is_short_ipv4(label.rstrip(".")):
             return "<host>"
     return None
+
+
+def _is_port(label: str, previous: str) -> bool:
+    """A port after a host: any port after a dotted host label ('box.lan:80'),
+    otherwise 80, 443 or an unprivileged port that is not a year ('gen8:11434').
+
+    Model tags such as 'llama3:70', 'yi:34' or 'gpt-4o:2024' stay.
+    """
+    if not _PORT.fullmatch(label) or int(label) > 65535:
+        return False
+    if _HOST_LABEL.fullmatch(previous):
+        return True
+    number = int(label)
+    return number in (80, 443) or (number >= 1024 and not 1900 <= number <= 2099)
 
 
 def _is_short_ipv4(label: str) -> bool:

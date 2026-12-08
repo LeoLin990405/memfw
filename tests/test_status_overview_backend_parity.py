@@ -135,3 +135,95 @@ def test_backend_in_use_needs_a_name_match_and_a_recent_summary() -> None:
     assert backend_in_use("m", {"m", "x:factory"}, 1)
     assert not backend_in_use("m", {"x:factory"}, 1)
     assert not backend_in_use("m", {"m"}, 0)
+
+
+# --- r5 pre-review: inputs, not only the rule, must match -----------------------
+
+
+class _TagBackend(_Backend):
+    prompt_version = "conv-v2"
+
+
+def _insert(work: WorkState, *, summaries: list[tuple[str, str]], runs: list[dict[str, Any]]):
+    now = datetime.now(UTC)
+    with work.open() as connection:
+        for index, (model, version) in enumerate(summaries):
+            connection.execute(
+                "INSERT INTO summaries (app, session_id, chunk_start, chunk_end, prompt_version,"
+                " model, summary, created_at) VALUES ('a', 's', ?, ?, ?, ?, 'x', ?)",
+                (index, index + 1, version, model, (now - timedelta(hours=1)).isoformat()),
+            )
+        for index, extra in enumerate(runs):
+            report = RunReport(backend=MODEL).as_dict()
+            report.update(extra)
+            stamp = (now - timedelta(minutes=30 - index)).isoformat()
+            connection.execute(
+                "INSERT INTO runs VALUES (?, ?, ?, 'ok', ?)",
+                (f"run-0000000001{index:02d}", stamp, stamp, json.dumps(report)),
+            )
+
+
+@pytest.mark.usefixtures("fake_backend")
+@pytest.mark.parametrize(
+    ("summaries", "runs", "expected"),
+    [
+        pytest.param(
+            [("old-model", PROMPT_VERSION)], [{"backend_spec": SPEC}], False,
+            id="a-switched-backend-summaries-of-another-model",
+        ),
+        pytest.param(
+            [(MODEL, PROMPT_VERSION)], [{}], False,
+            id="b-report-without-backend-spec",
+        ),
+        pytest.param(
+            [(MODEL, "conv-v2")], [{"backend_spec": SPEC, "prompt_version": PROMPT_VERSION}], True,
+            id="d-only-another-prompt-version-in-24h",
+        ),
+        pytest.param(
+            [(MODEL, PROMPT_VERSION)],
+            [{"backend_spec": SPEC}, {"backend": "x", "backend_spec": "other_module:factory"}],
+            False,
+            id="e-latest-run-from-another-spec",
+        ),
+    ],
+)
+def test_both_commands_use_the_same_inputs(
+    tmp_path: Path, summaries: list[tuple[str, str]], runs: list[dict[str, Any]], expected: bool,
+) -> None:
+    root, work = _vault(tmp_path, MODEL)
+    _insert(work, summaries=summaries, runs=runs)
+    assert _verdicts(root) == (expected, expected)
+
+
+@pytest.mark.usefixtures("fake_backend")
+def test_a_stored_prompt_version_is_counted_like_the_backend_speaks_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A conv-v2 backend: both commands count conv-v2 summaries, not the default."""
+
+    monkeypatch.setattr(sys.modules[MODULE], "factory", lambda options=None: _TagBackend())
+    root, work = _vault(tmp_path, MODEL)
+    _insert(
+        work,
+        summaries=[(MODEL, "conv-v2")],
+        runs=[{"backend_spec": SPEC, "prompt_version": "conv-v2"}],
+    )
+    assert _verdicts(root) == (False, False)
+    # Without the stored version, the model's newest summary supplies it.
+    root2, work2 = _vault(tmp_path / "second", MODEL)
+    _insert(work2, summaries=[(MODEL, "conv-v2")], runs=[{"backend_spec": SPEC}])
+    assert _verdicts(root2) == (False, False)
+
+
+@pytest.mark.usefixtures("fake_backend")
+def test_known_difference_without_any_run_of_the_spec(tmp_path: Path) -> None:
+    """Documented: with no worker run recorded (only backfilled summaries) the overview
+    cannot learn the model name without building the backend, so an ``expect_backend``
+    naming the model reads as not in use there until the first worker run."""
+
+    root, work = _vault(tmp_path, MODEL)
+    _insert(work, summaries=[(MODEL, PROMPT_VERSION)], runs=[])
+    assert _verdicts(root) == (False, True)
+    root2, work2 = _vault(tmp_path / "spec", SPEC)
+    _insert(work2, summaries=[(MODEL, PROMPT_VERSION)], runs=[])
+    assert _verdicts(root2) == (False, False)

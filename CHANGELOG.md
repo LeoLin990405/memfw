@@ -37,6 +37,12 @@ projections out of the vault; see the 0.4.0
 - `memfw status --full --probe`: a bundled adapter that the probe holds back
   (it could write) is not imported, so options that only its own factory
   checks are not validated; the probe still checks its provider name.
+- `memfw status --full`: the conversations segment reads the expected
+  backend's model name and prompt version from the configured spec's latest
+  worker run instead of building the backend. Until the next worker run it
+  can differ from `memfw conversations status` when no run of that spec is
+  recorded (only backfilled summaries, with `expect_backend` naming the
+  model), or right after an upgrade changes the backend's prompt version.
 - `memfw status --full --watch`: a SIGINT or SIGTERM that arrives during
   interpreter start-up or CLI import, before the command has parsed its
   arguments, still gets Python's default handling.

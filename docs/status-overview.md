@@ -127,12 +127,21 @@ changes during the read, or an unavailable sqlite-vec reader reports
 checkpointing.
 A custom summary backend is checked against recent run and summary identity.
 The conversations segment and `memfw conversations status` share one
-`backend_not_in_use` rule: the expected backend matches a configured or
-recorded name and has summaries from the last 24 hours. A run that is still
-`running` is skipped when the latest finished run is available, and a
-`degraded` latest run does not by itself mean the backend is not in use.
+`backend_not_in_use` rule: `expect_backend` must be the configured spec or
+the backend's model name, and the last 24 hours must hold at least one
+summary of the prompt version that backend speaks. `conversations status`
+learns the model name and prompt version by building the backend. The
+overview never builds it and reads both from the configured spec's latest
+worker run (finished runs first; new reports store `backend_spec` and
+`prompt_version`), so the state of that run (`ok`, `running`, `degraded`)
+does not matter. Two cases can still differ until the next worker run: with
+no worker run of the spec recorded (for example only backfilled summaries),
+an `expect_backend` that names the model reads as not in use in the overview;
+and right after an upgrade that changes the backend's prompt version, the
+overview still counts the version of the last recorded run.
 Backend ids hide Google-style API keys (`AIza…`) as `other`, and `host:port`
-forms and `127.x` shorthand addresses as `<host>`.
+forms (ports 80 and 443, or 1024 and above except year-like numbers, or any
+port after a dotted host) and `127.x` shorthand addresses as `<host>`.
 New worker reports record their factory alias in the local database.
 Older reports can establish the logical model name. A factory alias requires
 a report that identifies its producer.

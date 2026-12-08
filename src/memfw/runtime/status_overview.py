@@ -71,11 +71,6 @@ class ProbeGuard:
         with self._lock:
             self._done = done
 
-    def wait_idle(self, timeout: float) -> bool:
-        with self._lock:
-            done = self._done
-        return done is None or done.wait(timeout)
-
 
 def _collect_before(
     root: Path, collector: Collector, until: float, delay_ms: int, *,

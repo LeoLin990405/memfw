@@ -852,4 +852,6 @@ def test_a_running_row_names_the_configured_backend_spec(tmp_path: Path) -> None
     worker.backend_spec = "fake_module:factory"
     worker.run()
     # status ties a run still in progress to the configured spec.
-    assert seen == [{"backend": "fake", "backend_spec": "fake_module:factory"}]
+    assert seen == [{
+        "backend": "fake", "backend_spec": "fake_module:factory", "prompt_version": "conv-v1",
+    }]

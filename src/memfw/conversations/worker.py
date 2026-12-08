@@ -67,6 +67,7 @@ from .adapter import Ingestor, checked_location, data_dir
 from .backends import (
     OUTPUT_ISSUE_CODES,
     PROMPT_VERSION,
+    PROMPT_VERSIONS,
     ExtractiveBackend,
     ModelBackend,
     accepts,
@@ -771,52 +772,64 @@ def backend_in_use(expected: str, names: Iterable[str], recent_summaries: int) -
     return expected in set(names) and recent_summaries > 0
 
 
+#: Runs the overview searches for the configured spec's latest run.
+_OVERVIEW_BACKEND_RUNS = 200
+
+
 def _overview_backend_active(
     connection: sqlite3.Connection,
     expected: str,
     spec: str,
     cutoff: str,
 ) -> bool:
-    """Feed :func:`backend_in_use` from stored facts, never building the backend.
+    """Feed :func:`backend_in_use` the inputs ``conversations status`` uses.
 
     ``conversations status`` builds the configured backend to learn its model
-    name and prompt version. The overview must not load a factory, so it reads
-    the name from the newest finished run instead: a ``running`` row holds only
-    a provisional report, so it is used only when no run has finished yet. A
-    run's name only speaks for the configured spec when its report stores that
-    ``backend_spec``; reports without one (older runs, ``running`` rows) can
-    still confirm the expected logical model name directly. Summaries are
-    counted by that model name, since the prompt version the backend speaks is
-    not stored.
+    name and prompt version, then counts the last 24 hours of summaries of
+    that prompt version (any model). The overview must not load a factory, so
+    it takes both values from the configured spec's latest run: the newest
+    report whose ``backend_spec`` is the configured spec (finished runs first;
+    a ``running`` row counts only when none has finished), or an older report
+    without ``backend_spec`` whose recorded name is the expected one. The
+    prompt version is the one that report stored; without it, the version of
+    that model's newest summary; else the default. Summaries are then counted
+    exactly as ``conversations status`` counts them.
     """
-    if spec == "extractive":
-        # Same inputs as ``conversations status`` with no backend configured.
-        row = connection.execute(
-            "SELECT COUNT(*) FROM summaries WHERE prompt_version = ? AND created_at >= ?",
-            (PROMPT_VERSION, cutoff),
-        ).fetchone()
-        return backend_in_use(expected, {"extractive"}, int(row[0]))
+    version = PROMPT_VERSION
     names = {spec}
-    recent = 0
-    row = connection.execute(
-        "SELECT report FROM runs"
-        f" ORDER BY status IS 'running', {_OVERVIEW_RUN_ORDER} LIMIT 1"
+    if spec == "extractive":
+        names = {"extractive"}
+    else:
+        for row in connection.execute(
+            "SELECT report FROM runs"
+            f" ORDER BY status IS 'running', {_OVERVIEW_RUN_ORDER} LIMIT ?",
+            (_OVERVIEW_BACKEND_RUNS,),
+        ):
+            report = _status_run_report(row["report"], strict=False)
+            recorded = report.get("backend")
+            factory = report.get("backend_spec")
+            if not isinstance(recorded, str) or not recorded:
+                continue
+            if factory != spec and not (factory is None and recorded == expected):
+                continue
+            names.add(recorded)
+            stored = report.get("prompt_version")
+            if stored in PROMPT_VERSIONS:
+                version = str(stored)
+            else:
+                newest = connection.execute(
+                    "SELECT prompt_version FROM summaries WHERE model = ?"
+                    " ORDER BY created_at DESC LIMIT 1",
+                    (recorded,),
+                ).fetchone()
+                if newest is not None and newest["prompt_version"] in PROMPT_VERSIONS:
+                    version = str(newest["prompt_version"])
+            break
+    count = connection.execute(
+        "SELECT COUNT(*) FROM summaries WHERE prompt_version = ? AND created_at >= ?",
+        (version, cutoff),
     ).fetchone()
-    report = _status_run_report(row["report"], strict=True) if row is not None else {}
-    recorded = report.get("backend")
-    factory = report.get("backend_spec")
-    if (
-        isinstance(recorded, str)
-        and recorded
-        and (factory == spec or (factory is None and recorded == expected))
-    ):
-        names.add(recorded)
-        count = connection.execute(
-            "SELECT COUNT(*) FROM summaries WHERE model = ? AND created_at >= ?",
-            (recorded, cutoff),
-        ).fetchone()
-        recent = int(count[0])
-    return backend_in_use(expected, names, recent)
+    return backend_in_use(expected, names, int(count[0]))
 
 
 class EpisodeQueue:
@@ -1098,8 +1111,10 @@ class ConversationWorker:
                 return self._degraded(report, stamp, refused)
             provisional: dict[str, str] = {"backend": report.backend}
             if self.backend_spec and self.backend_spec != "extractive":
-                # Lets status tie a run still in progress to the configured spec.
+                # Lets status tie a run still in progress to the configured
+                # spec and the prompt version it speaks.
                 provisional["backend_spec"] = self.backend_spec
+                provisional["prompt_version"] = self.prompt_version
             with self.state.open() as connection:
                 connection.execute(
                     "INSERT INTO runs (run_id, started_at, status, report)"
@@ -1130,6 +1145,7 @@ class ConversationWorker:
             payload = report.as_dict()
             if self.backend_spec and self.backend_spec != "extractive":
                 payload["backend_spec"] = self.backend_spec
+                payload["prompt_version"] = self.prompt_version
             with self.state.open() as connection:
                 connection.execute(
                     "UPDATE runs SET finished_at = ?, status = ?, report = ? WHERE run_id = ?",

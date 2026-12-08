@@ -306,7 +306,10 @@ def test_status_watch_probe_does_not_overlap_a_running_probe(
     finally:
         release.set()
 
-    assert guard.wait_idle(5)
+    waited = time.monotonic() + 5
+    while guard.in_flight() and time.monotonic() < waited:
+        time.sleep(0.01)
+    assert not guard.in_flight()
     third, code = status_overview.collect_overview(
         tmp_path, probe=True, deadline_ms=2000, probe_guard=guard,
     )

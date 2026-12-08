@@ -286,3 +286,21 @@ def test_cost_by_backend_hides_a_host_port_backend(vault: tuple[Path, WorkState]
     result = collect_cost(root)
     assert list(result["by_backend"]) == ["<host>"]
     assert "gen8" not in json.dumps(result)
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        ("yi:34", "yi:34"),
+        ("llama3:70", "llama3:70"),
+        ("openai:gpt-4o:2024", "openai:gpt-4o:2024"),
+        ("ollama:gen8:11434", "<host>"),
+        ("gen8:8080", "<host>"),
+        ("gemini-AIzaSyA0123456789abcdef", "other"),
+    ],
+)
+def test_backend_ids_keep_model_tags_and_hide_embedded_keys(value: str, expected: str) -> None:
+    """Pre-review: numeric model tags are not ports; a key after '-' is still hidden."""
+    from memfw.conversations.worker import _overview_backend_id
+
+    assert _overview_backend_id(value) == expected
