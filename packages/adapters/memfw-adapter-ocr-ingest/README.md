@@ -72,7 +72,7 @@ privacy: local-private
 ## CLI 用法
 
 - **用法/参数错误**（参数缺失或非法、`invalid_id`、`invalid_privacy`、`unsupported_type`、`invalid_config`）：退出码 `2`，stderr 输出单行 `error: <原因词>`（或标准 argparse 错误）。
-- **业务/安全/识别拒绝**（`not_found`、`target_exists`、`target_modified`、`publish_conflict`、`unsafe_dest`、`unsafe_vault`、`unsafe_candidate`、`invalid_candidate`、`queue_overlaps_notes`、`lock_timeout`、`source_changed`、`tool_error`、`ocr_failed`、`job_timeout`、`bad_tool_result`）：退出码 `1`，stdout 为空，stderr 恰好一行 `error: <原因词>`（必要时附带 `replaces=<rel>`、`tool=<name>`、`code=<int>`），绝不回显服务错误原文、正文或本机路径。
+- **业务/安全/识别拒绝**（`not_found`、`target_exists`、`target_modified`、`publish_conflict`、`publish_in_progress`、`unsafe_dest`、`unsafe_vault`、`unsafe_candidate`、`invalid_candidate`、`queue_overlaps_notes`、`lock_timeout`、`source_changed`、`tool_error`、`ocr_failed`、`job_timeout`、`bad_tool_result`）：退出码 `1`，stdout 为空，stderr 恰好一行 `error: <原因词>`（必要时附带 `replaces=<rel>`、`tool=<name>`、`code=<int>`），绝不回显服务错误原文、正文或本机路径。
 
 ### 1. 暂存候选（Agent 或人可执行）
 
@@ -114,7 +114,8 @@ memfw-ocr-ingest approve <id> \
 
 - 将 `<id>`（16 位小写十六进制候选 ID）对应的候选写入 `<notes-root>/<subdir>/<slug>.md`，同步写入 `<vault>/note-meta/<sha256(rel)>.md` sidecar（`0700` / `0600`），并在 `<candidates-dir>/ledger.jsonl` 追加 `approved` 记录（唯一提交点），随后移走待审候选。
 - 当目标位置已有笔记且来源哈希不同但 `candidate.json` 的 `supersedes` 指向该路径时，需人工显式传入 `--allow-supersede` 才允许替换（否则以 `error: target_exists replaces=<rel>` 拒绝；成功替换时输出包含 `replaces: <rel>`）。
-- 若前次发布在提交点前中断，再次运行 `approve` 会在核对笔记与 sidecar 哈希一致后补写账本并收尾；哈希不一致则以 `publish_conflict` 停下且不做任何修改。
+- 发布顺序：先在 `<candidates-dir>` 写发布标记 `.publish-<id>.json`（表示「发布未完成」，记下新旧哈希），再把旧笔记、旧 sidecar 备份为 `.publish-<id>.old-note` / `.old-meta`，然后先装 `privacy: local-private` 的过渡 sidecar，再换笔记，再装最终 sidecar，最后追加账本。发布未完成期间 catalog 只会看到 `local-private`，不会比新旧任一版本更松。
+- 若前次发布在提交点前中断（异常或进程被杀），再次运行 `approve`（同一 `--dest`）会先按标记里的哈希核对磁盘：账本已提交的只做收尾；未提交的先对发布前状态做 Q-A10 检查，再恢复成发布前的字节，然后重新完整发布。磁盘字节与标记都对不上（例如被人改过）则以 `publish_conflict` 停下且不做任何修改。
 
 ### 4. 人工拒绝候选（仅限人执行）
 
@@ -123,6 +124,8 @@ memfw-ocr-ingest reject <id> --candidates-dir <candidates-dir>
 ```
 
 采用两阶段提交（先移入 `_trash/.pending-...`，追加 `rejected` 账本记录，再定名为 `_trash/<id>-<YYYYMMDDTHHMMSSZ>`，同秒冲突依次追加 `-2`、`-3` 后缀）。永不硬删，被拒绝的源文件之后可重新 `add`。
+
+该候选有未完成的发布（存在 `.publish-<id>.json`）时，`reject` 以 `error: publish_in_progress`（退出码 `1`）拒绝，不写任何东西；先运行 `approve` 让它完成或恢复。
 
 ### 5. 更新目录并接入 Recall
 

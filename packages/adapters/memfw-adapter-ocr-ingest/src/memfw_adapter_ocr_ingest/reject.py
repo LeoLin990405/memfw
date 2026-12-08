@@ -24,12 +24,15 @@ from .errors import (
     INVALID_CANDIDATE,
     INVALID_CONFIG,
     NOT_FOUND,
+    PUBLISH_IN_PROGRESS,
     UNSAFE_CANDIDATE,
     OcrIngestError,
 )
 from .ledger import (
     CANDIDATE_DIR_MODE,
     PENDING_TRASH_PREFIX,
+    PUBLISH_MARKER_PREFIX,
+    PUBLISH_MARKER_SUFFIX,
     TRASH_DIRNAME,
     append_ledger,
     candidates_lock,
@@ -316,6 +319,24 @@ def _read_candidate_source_sha_readonly(candidate_dir: Path) -> str:
         os.close(cand_fd)
 
 
+def _refuse_if_publish_in_progress(candidates_dir: Path, candidate_id: str) -> None:
+    """An approve of this candidate has not reached its commit point (I-2).
+
+    Rejecting now would archive the candidate while its note and sidecar may
+    already sit in the notes tree and vault, and leave the publish impossible to
+    finish or undo.  Refuse without writing; ``approve`` finishes or undoes it.
+    """
+
+    marker = candidates_dir / f"{PUBLISH_MARKER_PREFIX}{candidate_id}{PUBLISH_MARKER_SUFFIX}"
+    try:
+        os.lstat(marker)
+    except FileNotFoundError:
+        return
+    except OSError:
+        pass
+    raise OcrIngestError(PUBLISH_IN_PROGRESS, exit_code=1)
+
+
 def reject_candidate(
     candidates_dir: Path,
     candidate_id: str,
@@ -355,6 +376,8 @@ def reject_candidate(
     ):
         raise OcrIngestError(INVALID_CONFIG, exit_code=2)
 
+    _refuse_if_publish_in_progress(candidates_dir, valid_id)
+
     # Pre-lock validation of candidate so missing/unsafe/invalid candidate creates no lock
     candidate_dir = candidates_dir / valid_id
     pending_trash_pre = has_any_pending_trash(candidates_dir)
@@ -372,6 +395,7 @@ def reject_candidate(
         raise OcrIngestError(NOT_FOUND, exit_code=1)
 
     with candidates_lock(candidates_dir):
+        _refuse_if_publish_in_progress(candidates_dir, valid_id)
         recovered = recover_pending_trash(candidates_dir)
         if valid_id in recovered:
             try:

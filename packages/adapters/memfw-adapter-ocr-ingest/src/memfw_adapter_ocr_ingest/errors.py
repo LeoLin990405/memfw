@@ -19,6 +19,7 @@ NOT_FOUND: Final[str] = "not_found"
 TARGET_EXISTS: Final[str] = "target_exists"
 TARGET_MODIFIED: Final[str] = "target_modified"
 PUBLISH_CONFLICT: Final[str] = "publish_conflict"
+PUBLISH_IN_PROGRESS: Final[str] = "publish_in_progress"
 UNSAFE_DEST: Final[str] = "unsafe_dest"
 UNSAFE_VAULT: Final[str] = "unsafe_vault"
 UNSAFE_CANDIDATE: Final[str] = "unsafe_candidate"
@@ -50,6 +51,7 @@ REASON_EXIT_CODES: Final[dict[str, int]] = {
     TARGET_EXISTS: 1,
     TARGET_MODIFIED: 1,
     PUBLISH_CONFLICT: 1,
+    PUBLISH_IN_PROGRESS: 1,
     UNSAFE_DEST: 1,
     UNSAFE_VAULT: 1,
     UNSAFE_CANDIDATE: 1,

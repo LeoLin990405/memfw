@@ -347,3 +347,56 @@ def test_i1_unknown_disk_state_still_stops_and_writes_nothing(tmp_path: Path) ->
     assert r.returncode == 1 and r.stderr == "error: publish_conflict\n", r.stderr
     assert snap() == before
     _assert_catalog_not_looser(w, rel, "after refused retry")
+
+
+def _snap(root: Path) -> dict[str, bytes]:
+    return {
+        str(p.relative_to(root)): p.read_bytes()
+        for p in sorted(root.rglob("*"))
+        if p.is_file() and p.name != ".ledger.lock" and not p.name.startswith("catalog-")
+    }
+
+
+def test_i2_reject_refuses_after_failed_new_publish(tmp_path: Path) -> None:
+    """Audit I-2 (p5_reject_after_incomplete_publish): reject during an unfinished
+    publish exits 1 with publish_in_progress and writes nothing; approve then
+    finishes the publish."""
+
+    w = World(tmp_path)
+    cid = w.stage(source_sha=SRC_Y, body=BODY_V1, privacy="local-private")
+    rel = w.rel("Synthetic Replace Note", cid)
+    hooked = {"MEMFW_TESTING": "1", "MEMFW_TEST_FAIL_OCR_APPROVE": "before_ledger"}
+    r = w.approve(cid, extra_env=hooked)
+    assert r.returncode == 1
+    assert (w.root / rel).is_file()  # spec: note + sidecar stay for the retry
+
+    before = _snap(tmp_path)
+    r = w.reject(cid)
+    assert (r.returncode, r.stdout, r.stderr) == (1, "", "error: publish_in_progress\n")
+    assert _snap(tmp_path) == before
+    assert not (w.cands / "_trash").exists()
+
+    r = w.approve(cid)
+    assert r.returncode == 0, r.stderr
+    assert [x["id"] for x in w.approved()] == [cid]
+    assert w.residue() == []
+    # Now an ordinary candidate state: nothing left to refuse.
+    assert w.reject(cid).stderr == "error: not_found\n"
+
+
+def test_i2_reject_refuses_after_killed_replacement(tmp_path: Path) -> None:
+    """Same after a kill mid-replacement; the human's approve then finishes."""
+
+    w = World(tmp_path)
+    cid, rel, _, _ = _approved_once(w, "public")
+    w.stage(source_sha=SRC_X, body=BODY_V2, privacy="local-private", supersedes=rel)
+    assert w.approve(cid, kill="after_note_rename").returncode == 137
+    before = _snap(tmp_path)
+    r = w.reject(cid)
+    assert (r.returncode, r.stderr) == (1, "error: publish_in_progress\n")
+    assert _snap(tmp_path) == before
+    r = w.approve(cid)
+    assert r.returncode == 0, r.stderr
+    assert w.catalog_privacy(rel) == "local-private"
+    led = (w.cands / "ledger.jsonl").read_text(encoding="utf-8")
+    assert '"rejected"' not in led
