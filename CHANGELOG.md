@@ -39,10 +39,10 @@ projections out of the vault; see the 0.4.0
   checks are not validated; the probe still checks its provider name.
 - `memfw status --full`: the conversations segment reads the expected
   backend's model name and prompt version from the configured spec's latest
-  worker run instead of building the backend. Until the next worker run it
-  can differ from `memfw conversations status` when no run of that spec is
-  recorded (only backfilled summaries, with `expect_backend` naming the
-  model), or right after an upgrade changes the backend's prompt version.
+  worker run instead of building the backend. If the backend's configuration
+  or version changed after that run (a new model name, a new prompt version),
+  or no run of the spec exists yet, it can differ from `memfw conversations
+  status` until the next worker run.
 - `memfw status --full --watch`: a SIGINT or SIGTERM that arrives during
   interpreter start-up or CLI import, before the command has parsed its
   arguments, still gets Python's default handling.

@@ -134,11 +134,14 @@ learns the model name and prompt version by building the backend. The
 overview never builds it and reads both from the configured spec's latest
 worker run (finished runs first; new reports store `backend_spec` and
 `prompt_version`), so the state of that run (`ok`, `running`, `degraded`)
-does not matter. Two cases can still differ until the next worker run: with
-no worker run of the spec recorded (for example only backfilled summaries),
-an `expect_backend` that names the model reads as not in use in the overview;
-and right after an upgrade that changes the backend's prompt version, the
-overview still counts the version of the last recorded run.
+does not matter. When the backend's configuration or version changed after
+its last worker run (a new model name in its options, an upgrade that changes
+its prompt version), the overview still uses what that run recorded, so the
+two commands can differ until the next worker run. With no worker run of the
+spec recorded at all (for example only backfilled summaries), an
+`expect_backend` that names the model reads as not in use in the overview
+until the first run. The overview looks for the spec's latest run among the
+newest 200 runs.
 Backend ids hide Google-style API keys (`AIza…`) as `other`, and `host:port`
 forms (ports 80 and 443, or 1024 and above except year-like numbers, or any
 port after a dotted host) and `127.x` shorthand addresses as `<host>`.
