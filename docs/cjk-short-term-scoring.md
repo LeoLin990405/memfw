@@ -26,6 +26,22 @@ search:
   an invalid environment value stops the MCP server at startup.
 - Default `off`: output is byte-for-byte the same as before.
 - No rebuild or migration. The setting only reads the existing index.
+- `search.fts.cjk_short_scoring_max_sections` (environment
+  `MEMFW_SEARCH_CJK_SHORT_SCORING_MAX_SECTIONS`): an integer from 1 to
+  50000, default 10000. When the sections in the search's filtered scope
+  (before the caller's admission, so an upper bound) number more than this,
+  the query keeps the original order and `errors` carries
+  `cjk_short_scoring_skipped:size`. The joint scoring reads every
+  candidate section, so its cost grows with the vault; the cap bounds it.
+  Any other value (a boolean, a string, a float, 0, more than 50000) is a
+  configuration error, like an invalid `cjk_short_scoring`.
+- `search` is a reserved top-level `vault.yaml` key. A bad value of either
+  setting is a configuration error in every `memory_search` mode. A
+  top-level `search` (or `search.fts`) that is not a mapping is refused only
+  where the setting applies (`memory_search` in `hybrid`/`vector` mode, the
+  retriever path); `mode: fts`, `multihop` and `two_stage` ignore it, as
+  0.8.1 did. The environment variables, when set, take precedence and the
+  file is not consulted for that setting.
 
 ## What `bm25` changes
 
@@ -41,13 +57,29 @@ score (k1 1.2, b 0.75):
 
 - a section's text is its heading, content and the memory title;
 - `tf` counts non-overlapping occurrences, ignoring ASCII case, per field;
-- `N`, the average length and `df` use only the sections the current
-  filters and the caller's admission keep, so a memory the caller cannot see
-  never changes the scores of the ones it can;
+- candidates, `N`, the average length and `df` use only the sections of
+  memories this call can return: the current filters, and the memory's
+  tenant, source, history/`as_of` visibility, change-event scope and the
+  caller's privacy admission (a clearance, native or Fleet). A memory the
+  caller cannot see never changes the scores or order of the ones it can.
+  Fleet compatibility already scopes the whole search this way; for any
+  other caller (native MCP, with or without `MEMFW_MCP_CLEARANCE`) the
+  joint scoring alone is scoped, so queries that do not take the joint path
+  are unchanged;
 - ties go to the lower section id.
 
 If the scoring fails in SQLite, the original order is returned and `errors`
-carries `cjk_short_scoring_failed`.
+carries `cjk_short_scoring_failed`. If the caller's admission cannot be
+evaluated (it raises), the joint scoring is not attempted: the original
+order is returned and `errors` carries `cjk_short_scoring_skipped:admission`.
+A failure in the note-keywords shadow query is logged for the shadow only
+and never marks the primary query.
+
+Known, not changed here: with `off`, or for a query that does not take the
+joint path, native MCP with a clearance still ranks long terms with FTS5
+`bm25()`, whose statistics cover the whole index, and reports `score` as the
+rank before the clearance removes rows. Fleet compatibility does not have
+this issue for CJK queries.
 
 Not affected: `memfw search --mode fts`, `memory_search` with `mode: fts`
 (the read-only `search_vault` path), local notes tools, and Fleet `recall`.

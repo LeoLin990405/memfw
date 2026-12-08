@@ -9,6 +9,7 @@ from __future__ import annotations
 import hashlib
 import json
 import sqlite3
+from contextlib import closing
 from pathlib import Path
 from typing import Any
 
@@ -359,3 +360,332 @@ def test_retriever_reports_failure_code(
         row["id"] for row in expected["results"]
     ]
     assert result["errors"] == [*expected["errors"], cjk_scoring.CJK_SHORT_SCORING_FAILED]
+
+
+# --- r2: same-source audit #1 ------------------------------------------------
+#
+# Important 1: native MCP with a clearance; Minor 1: section cap; Minor 2: a
+# top-level ``search`` that is not a mapping; Minor 3: the shadow query.
+
+LEAK_FILLER = "synthetic filler words describe nothing relevant at all here"
+
+
+def _leak_vault(root: Path, *, private: bool, value: str | None) -> Repository:
+    repo = Repository(root.resolve() / "v")
+    repo.init()
+    repo.add("A", f"scheduler scheduler scheduler {LEAK_FILLER} 备份", memory_id="a",
+             privacy="public")
+    repo.add("B", f"pipeline {LEAK_FILLER} 迁移 迁移", memory_id="b", privacy="public")
+    if private:
+        for number in range(15):
+            repo.add(f"P{number}", f"scheduler 备份 {LEAK_FILLER}", memory_id=f"p{number}",
+                     privacy="local-private")
+    if value is not None:
+        _configure(repo, value)
+    return repo
+
+
+def _visible(
+    gateway: Gateway, query: str, capsys: pytest.CaptureFixture[str],
+) -> list[tuple[str, float]]:
+    page, is_error = _call_tool(gateway, "memory_search", {"query": query, "limit": 10},
+                                capsys=capsys)
+    assert not is_error, page
+    return [(row["id"], row["score"]) for row in page["results"]]
+
+
+@pytest.mark.parametrize("fleet", [False, True])
+@pytest.mark.parametrize("value", ["off", "bm25"])
+def test_native_clearance_hidden_memories_do_not_reorder_cjk_results(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], value: str, fleet: bool,
+) -> None:
+    # The audit's minimal example: on a530c8be native + bm25 gave [a, b] -> [b, a].
+    pages = []
+    for private in (False, True):
+        repo = _leak_vault(tmp_path / f"{value}-{fleet}-{private}", private=private, value=value)
+        gateway = Gateway(repo.root, clearance="public,shared", fleet_compat=fleet)
+        pages.append(_visible(gateway, "备份迁移 scheduler", capsys))
+    assert [row_id for row_id, _ in pages[0]] == ["a", "b"]
+    if value == "off" and not fleet:
+        # Known, not this change: native ``score`` is the RRF value of the
+        # pre-clearance rank, so only the order is stable there.
+        assert [row_id for row_id, _ in pages[0]] == [row_id for row_id, _ in pages[1]]
+    else:
+        assert pages[0] == pages[1]
+
+
+def test_native_clearance_english_query_is_the_same_under_bm25(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str],
+) -> None:
+    pages = []
+    repo = _leak_vault(tmp_path, private=True, value=None)
+    for value in ("off", "bm25"):
+        _configure(repo, value)
+        gateway = Gateway(repo.root, clearance="public,shared", fleet_compat=False)
+        pages.append(_call_tool(gateway, "memory_search",
+                                {"query": "scheduler pipeline", "limit": 10}, capsys=capsys))
+    assert json.dumps(pages[0], sort_keys=True) == json.dumps(pages[1], sort_keys=True)
+
+
+def test_retriever_admit_scopes_joint_statistics(tmp_path: Path) -> None:
+    def ranked(private: bool) -> list[tuple[str, float]]:
+        repo = _leak_vault(tmp_path / str(private), private=private, value=None)
+        result = MemoryHybridRetriever(
+            repo, cjk_short_scoring="bm25", admit=lambda doc: doc.privacy != "local-private",
+            record_access=False, autowarm=False,
+        ).search("备份迁移 scheduler", limit=10)
+        assert result["errors"] == []
+        return [(row["id"], row["score"]) for row in result["results"]]
+
+    alone, mixed = ranked(False), ranked(True)
+    assert alone == mixed
+    assert [row_id for row_id, _ in mixed] == ["a", "b"]
+
+
+def test_joint_admission_is_not_set_when_off_or_scoped(tmp_path: Path) -> None:
+    repo = _leak_vault(tmp_path, private=False, value=None)
+    off = MemoryHybridRetriever(repo, cjk_short_scoring="off")
+    off.search("备份迁移 scheduler", limit=5)
+    assert off.notes_index.cjk_joint_admit is None
+    on = MemoryHybridRetriever(repo, cjk_short_scoring="bm25")
+    on.search("备份迁移 scheduler", limit=5)
+    assert on.notes_index.cjk_joint_admit is not None
+    on.search("备份迁移 scheduler", limit=5, cjk_admit=lambda _id: True)
+    assert on.notes_index.cjk_joint_admit is None
+
+
+def test_failing_admission_keeps_the_original_order(tmp_path: Path) -> None:
+    off = _index(tmp_path, _scenario_notes(), scoring="off")
+    on = NotesIndex(off.db_path, cjk_short_scoring="bm25")
+
+    def broken(_path: str) -> bool:
+        raise RuntimeError("injected")
+
+    on.cjk_joint_admit = broken
+    assert _paths(on, QUERY, limit=20) == _paths(off, QUERY, limit=20)
+    assert on.cjk_short_scoring_skipped == "admission"
+    on.cjk_short_scoring_skipped = None
+    on.cjk_joint_admit = lambda path: path != "b.md"
+    paths = [path for path, _ in _paths(on, QUERY, limit=20)]
+    assert paths[0] == "a.md" and "b.md" not in paths
+    assert on.cjk_short_scoring_skipped is None
+
+
+# --- section cap (Minor 1) ----------------------------------------------------
+
+
+@pytest.mark.parametrize("value", [1, 10_000, 50_000])
+def test_max_sections_accepts_one_to_fifty_thousand(value: int) -> None:
+    assert cjk_scoring.validate_max_sections(value) == value
+
+
+@pytest.mark.parametrize("value", [0, -1, 50_001, True, False, "10", 1.5, None, {}])
+def test_max_sections_rejects_anything_else(value: object) -> None:
+    with pytest.raises(ValueError, match="cjk_short_scoring_max_sections must be an integer"):
+        cjk_scoring.validate_max_sections(value)
+
+
+def test_max_sections_env_and_config_readers() -> None:
+    env = cjk_scoring.env_max_sections
+    assert env({}) is None
+    assert env({cjk_scoring.MAX_SECTIONS_ENV: ""}) is None
+    assert env({cjk_scoring.MAX_SECTIONS_ENV: "2000"}) == 2000
+    for bad in ("50001", "0", "1e3", "-5", " 10", "１０"):
+        with pytest.raises(ValueError):
+            env({cjk_scoring.MAX_SECTIONS_ENV: bad})
+    read = cjk_scoring.config_max_sections
+    assert read(None) is None
+    assert read({"search": {"fts": {"cjk_short_scoring": "bm25"}}}) is None
+    assert read({"search": {"fts": {"cjk_short_scoring_max_sections": 7}}}) == 7
+    with pytest.raises(ValueError):
+        read({"search": {"fts": {"cjk_short_scoring_max_sections": 60_000}}})
+
+
+def test_notes_index_over_the_cap_keeps_the_original_order(tmp_path: Path) -> None:
+    off = _index(tmp_path, _scenario_notes(), scoring="off")
+    capped = NotesIndex(off.db_path, cjk_short_scoring="bm25", cjk_short_scoring_max_sections=8)
+    roomy = NotesIndex(off.db_path, cjk_short_scoring="bm25", cjk_short_scoring_max_sections=9)
+    with closing(sqlite3.connect(off.db_path)) as connection:
+        assert connection.execute("SELECT count(*) FROM sections").fetchone()[0] == 9
+    assert _paths(capped, QUERY, limit=20) == _paths(off, QUERY, limit=20)
+    assert capped.cjk_short_scoring_skipped == "size"
+    assert _paths(roomy, QUERY, limit=20)[0][0] == "a.md"
+    assert roomy.cjk_short_scoring_skipped is None
+    with pytest.raises(ValueError):
+        NotesIndex(off.db_path, cjk_short_scoring_max_sections=50_001)
+
+
+def test_retriever_reports_size_skip(tmp_path: Path) -> None:
+    repo = _vault(tmp_path)
+    expected = MemoryHybridRetriever(repo, cjk_short_scoring="off").search(QUERY, limit=20)
+    result = MemoryHybridRetriever(
+        repo, cjk_short_scoring="bm25", cjk_short_scoring_max_sections=1,
+    ).search(QUERY, limit=20)
+    assert [row["id"] for row in result["results"]] == [
+        row["id"] for row in expected["results"]
+    ]
+    assert result["errors"] == [*expected["errors"], "cjk_short_scoring_skipped:size"]
+
+
+def test_runtime_max_sections_resolution(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    repo = _vault(tmp_path)
+    assert build_runtime(repo.root).cjk_short_scoring_max_sections(repo) == 10_000
+    config = repo.read_config()
+    config["search"] = {"fts": {"cjk_short_scoring_max_sections": 500}}
+    repo.configure(config)
+    assert build_runtime(repo.root).cjk_short_scoring_max_sections(repo) == 500
+    monkeypatch.setenv(cjk_scoring.MAX_SECTIONS_ENV, "700")
+    assert build_runtime(repo.root).cjk_short_scoring_max_sections(repo) == 700
+    assert build_runtime(
+        repo.root, cjk_short_scoring_max_sections=900,
+    ).cjk_short_scoring_max_sections(repo) == 900
+    monkeypatch.setenv(cjk_scoring.MAX_SECTIONS_ENV, "50001")
+    with pytest.raises(ValueError, match="max_sections"):
+        resolve_settings()
+    with pytest.raises(ValueError, match="max_sections"):
+        build_runtime(repo.root)
+
+
+def test_mcp_cap_from_vault_yaml_reports_skip(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str],
+) -> None:
+    repo = _vault(tmp_path)
+    config = repo.read_config()
+    config["search"] = {"fts": {"cjk_short_scoring": "bm25", "cjk_short_scoring_max_sections": 1}}
+    repo.configure(config)
+    page, is_error = _search(Gateway(repo.root), capsys)
+    assert not is_error, page
+    assert "cjk_short_scoring_skipped:size" in page["errors"]
+    ids = [row["id"] for row in page["results"]]
+    assert ids.index("b") < ids.index("a")
+
+
+@pytest.mark.parametrize("mode", ["hybrid", "fts"])
+def test_mcp_bad_cap_is_a_config_error(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], mode: str,
+) -> None:
+    repo = _vault(tmp_path)
+    config = repo.read_config()
+    config["search"] = {"fts": {"cjk_short_scoring_max_sections": 50_001}}
+    repo.configure(config)
+    response = _rpc(Gateway(repo.root), "tools/call", {
+        "name": "memory_search", "arguments": {"query": QUERY, "limit": 20, "mode": mode},
+    }, capsys=capsys)
+    assert response["result"]["isError"] is True
+    assert "cjk_short_scoring_max_sections must be an integer" in (
+        response["result"]["content"][0]["text"]
+    )
+
+
+# --- top-level ``search`` that is not a mapping (Minor 2) ---------------------
+
+
+@pytest.mark.parametrize("search", ["plain", ["x"], 3, {"fts": "x"}])
+def test_non_mapping_search_only_fails_where_the_setting_applies(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], search: object,
+) -> None:
+    odd = _vault(tmp_path)
+    fts_args = {"query": QUERY, "limit": 20, "mode": "fts"}
+    expected = _call_tool(Gateway(odd.root), "memory_search", fts_args, capsys=capsys)
+    config = odd.read_config()
+    config["search"] = search
+    odd.configure(config)
+    got = _call_tool(Gateway(odd.root), "memory_search", fts_args, capsys=capsys)
+    assert got[1] is False
+    assert json.dumps(got, sort_keys=True) == json.dumps(expected, sort_keys=True)
+    response = _rpc(Gateway(odd.root), "tools/call", {
+        "name": "memory_search", "arguments": {"query": QUERY, "limit": 20},
+    }, capsys=capsys)
+    assert response["result"]["isError"] is True
+    assert "search.fts.cjk_short_scoring must be 'off' or 'bm25'" in (
+        response["result"]["content"][0]["text"]
+    )
+
+
+def test_non_mapping_search_is_ignored_when_env_decides(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repo = _vault(tmp_path)
+    config = repo.read_config()
+    config["search"] = "plain"
+    repo.configure(config)
+    monkeypatch.setenv(cjk_scoring.CJK_SHORT_SCORING_ENV, "off")
+    monkeypatch.setenv(cjk_scoring.MAX_SECTIONS_ENV, "10000")
+    page, is_error = _search(Gateway(repo.root), capsys)
+    assert not is_error, page
+
+
+def test_config_reader_lenient_structure() -> None:
+    for config in ({"search": []}, {"search": {"fts": "x"}}, {"search": 3}):
+        assert cjk_scoring.config_cjk_short_scoring(config, strict=False) is None
+        assert cjk_scoring.config_max_sections(config, strict=False) is None
+        with pytest.raises(ValueError):
+            cjk_scoring.config_cjk_short_scoring(config)
+    with pytest.raises(ValueError):
+        cjk_scoring.config_cjk_short_scoring(
+            {"search": {"fts": {"cjk_short_scoring": True}}}, strict=False,
+        )
+
+
+# --- shadow query (Minor 3) ----------------------------------------------------
+
+
+def test_shadow_failure_does_not_flag_the_primary_query(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from memfw.note_keywords import NoteQueryPlan
+
+    repo = _vault(tmp_path)
+    monkeypatch.setattr(
+        notes_index_module, "plan_note_query",
+        lambda query: NoteQueryPlan("shadow", query, "迁移 备份", "note_keywords_shadow"),
+    )
+    real = cjk_scoring.joint_search
+    calls: list[int] = []
+
+    def second_fails(*args: Any, **kwargs: Any) -> list[tuple[int, float]]:
+        calls.append(1)
+        if len(calls) % 2 == 0:
+            raise sqlite3.OperationalError("injected")
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(cjk_scoring, "joint_search", second_fails)
+    retriever = MemoryHybridRetriever(repo, cjk_short_scoring="bm25")
+    result = retriever.search(QUERY, limit=20)
+    assert len(calls) >= 2
+    assert cjk_scoring.CJK_SHORT_SCORING_FAILED not in result["errors"]
+    assert result["results"][0]["id"] == "a"
+
+    calls.clear()
+
+    def first_fails(*args: Any, **kwargs: Any) -> list[tuple[int, float]]:
+        calls.append(1)
+        if len(calls) % 2 == 1:
+            raise sqlite3.OperationalError("injected")
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(cjk_scoring, "joint_search", first_fails)
+    result = MemoryHybridRetriever(repo, cjk_short_scoring="bm25").search(QUERY, limit=20)
+    assert cjk_scoring.CJK_SHORT_SCORING_FAILED in result["errors"]
+
+
+def test_joint_admission_parse_cache_follows_file_content(tmp_path: Path) -> None:
+    from memfw import memory_hybrid
+
+    repo = _leak_vault(tmp_path, private=False, value=None)
+    first = memory_hybrid._joint_admission_document(repo, "b")
+    assert memory_hybrid._joint_admission_document(repo, "b") is first
+    path = repo.memories_dir / "b.md"
+    path.write_text(path.read_text(encoding="utf-8").replace("privacy: public",
+                                                            "privacy: local-private"),
+                    encoding="utf-8")
+    second = memory_hybrid._joint_admission_document(repo, "b")
+    assert second is not first
+    assert second.privacy == "local-private"
+    assert second == repo.get("b")
+    with pytest.raises(Exception):  # noqa: B017 - same failure as repository.get
+        memory_hybrid._joint_admission_document(repo, "../b")
+    ranked = MemoryHybridRetriever(
+        repo, cjk_short_scoring="bm25", admit=lambda doc: doc.privacy != "local-private",
+    ).search("备份迁移 scheduler", limit=10)
+    assert [row["id"] for row in ranked["results"]] == ["a"]

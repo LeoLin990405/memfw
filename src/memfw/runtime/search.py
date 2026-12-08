@@ -790,6 +790,9 @@ def _retriever(
         embedding_allow_remote=runtime.embedding_allow_remote(repository, vault_yaml=vault_yaml),
         legacy_privacy_default=legacy_default_from_config(vault_yaml.config),
         cjk_short_scoring=runtime.cjk_short_scoring(repository, vault_yaml=vault_yaml),
+        cjk_short_scoring_max_sections=runtime.cjk_short_scoring_max_sections(
+            repository, vault_yaml=vault_yaml,
+        ),
     )
 
 
@@ -1388,9 +1391,13 @@ def memory_search(
 
     doc_scope, ontology_scope = resolve_scopes(scope, search_scope)
     vault_yaml = runtime.vault_yaml_snapshot(repository.root) if vault_yaml is None else vault_yaml
-    # A bad ``search.fts.cjk_short_scoring`` is a configuration error in
-    # every mode, not only where the setting applies (never silently off).
-    runtime.cjk_short_scoring(repository, vault_yaml=vault_yaml)
+    # A bad ``search.fts.cjk_short_scoring`` value is a configuration error
+    # in every mode, not only where the setting applies (never silently off).
+    # A ``search``/``search.fts`` that is not a mapping is refused only by
+    # ``_retriever``, which applies the setting; other modes ignore it, as
+    # 0.8.1 did.
+    runtime.cjk_short_scoring(repository, vault_yaml=vault_yaml, strict=False)
+    runtime.cjk_short_scoring_max_sections(repository, vault_yaml=vault_yaml, strict=False)
     if mode == "two_stage":
         if vault_yaml.error_code:
             raise RecallConfigError("bad_config", diagnostic=vault_yaml.error_code)

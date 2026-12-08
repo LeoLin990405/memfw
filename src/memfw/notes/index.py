@@ -662,6 +662,8 @@ def note_file_inside_root(path: Path, root: Path) -> bool:
 
 Filters = tuple[list[str], list[object]]
 NO_FILTERS: Filters = ([], [])
+#: Temporary table of the notes ``NotesIndex.cjk_joint_admit`` admits.
+_JOINT_ADMITTED: Final = "memfw_joint_admitted_notes"
 
 
 #: The name this helper had before it was public (kept for existing callers).
@@ -743,6 +745,14 @@ class NotesIndex:
     #: original ``_fts_search`` path (``"off"``).
     cjk_short_scoring: str = cjk_scoring.DEFAULT_CJK_SHORT_SCORING
     cjk_short_scoring_failed: bool = False
+    cjk_short_scoring_max_sections: int = cjk_scoring.DEFAULT_MAX_SECTIONS
+    #: Why the joint scoring was last skipped (``"size"``/``"admission"``), or
+    #: ``None``; set here, reset and reported by the caller like ``_failed``.
+    cjk_short_scoring_skipped: str | None = None
+    #: The caller's admission for the joint scoring only (``note path ->
+    #: visible``), applied when the search has no ``path_admit`` of its own;
+    #: ``MemoryHybridRetriever`` sets it per search. ``None``: the filters alone.
+    cjk_joint_admit: Callable[[str], bool] | None = None
 
     def __init__(
         self,
@@ -754,8 +764,14 @@ class NotesIndex:
         legacy_privacy_default: str = "local-private",
         catalog_embedder_switch: str = CATALOG_EMBEDDER_NOTES_ENV,
         cjk_short_scoring: str = cjk_scoring.DEFAULT_CJK_SHORT_SCORING,
+        cjk_short_scoring_max_sections: int = cjk_scoring.DEFAULT_MAX_SECTIONS,
     ) -> None:
         self.db_path = Path(db_path)
+        self.cjk_short_scoring_max_sections = cjk_scoring.validate_max_sections(
+            cjk_short_scoring_max_sections
+        )
+        self.cjk_short_scoring_skipped = None
+        self.cjk_joint_admit = None
         #: ``search.fts.cjk_short_scoring`` (``memfw.notes.cjk_scoring``):
         #: ``"bm25"`` scores a query's CJK short terms together with its long
         #: terms on a trigram index; ``"off"`` (the default) keeps the
@@ -1548,6 +1564,7 @@ class NotesIndex:
         if self.cjk_short_scoring == "bm25" and short_terms:
             joint = self._fts_search_cjk_joint(
                 connection, needle, long_terms, short_terms, limit, filters,
+                scoped=scoped_corpus,
             )
             if joint is not None:
                 return joint
@@ -1614,13 +1631,22 @@ class NotesIndex:
         short_terms: list[str],
         limit: int,
         filters: Filters,
+        *,
+        scoped: bool = False,
     ) -> list[tuple[int, float]] | None:
         """Joint BM25 ranking (``memfw.notes.cjk_scoring``), or ``None`` for the original path.
 
         ``None`` unless the index is trigram, the query is not a quoted
         phrase and a short term contains a CJK character; also ``None``
-        when nothing matched (the original path then probes by substring)
-        and on a database error (``cjk_short_scoring_failed`` is set).
+        when nothing matched (the original path then probes by substring),
+        on a database error (``cjk_short_scoring_failed`` is set), when the
+        filtered scope holds more sections than the cap, or when
+        ``cjk_joint_admit`` raised (``cjk_short_scoring_skipped``).
+
+        Candidates and statistics use only the sections the filters keep
+        and, when the search is not already ``scoped`` by ``path_admit``,
+        the notes ``cjk_joint_admit`` admits: a section the caller cannot
+        see never changes a visible section's score.
         """
 
         if self.fts_tokenizer != "trigram":
@@ -1631,6 +1657,21 @@ class NotesIndex:
             return None
         suffix, parameters = _where(filters)
         try:
+            # The cap counts the filtered scope before any joint admission,
+            # so an oversized vault is refused before every note is read.
+            in_scope = connection.execute(
+                "SELECT count(*) FROM sections s JOIN notes n ON n.id=s.note_id WHERE 1" + suffix,
+                parameters,
+            ).fetchone()
+            if int(in_scope[0] or 0) > self.cjk_short_scoring_max_sections:
+                self.cjk_short_scoring_skipped = cjk_scoring.SKIPPED_SIZE
+                return None
+            admit = None if scoped else self.cjk_joint_admit
+            if admit is not None:
+                if not self._joint_admission_table(connection, filters, admit):
+                    self.cjk_short_scoring_skipped = cjk_scoring.SKIPPED_ADMISSION
+                    return None
+                suffix += f" AND n.id IN (SELECT id FROM {_JOINT_ADMITTED})"
             ranked = cjk_scoring.joint_search(
                 connection,
                 long_terms=long_terms,
@@ -1645,6 +1686,30 @@ class NotesIndex:
             self.cjk_short_scoring_failed = True
             return None
         return ranked or None
+
+    def _joint_admission_table(
+        self, connection: sqlite3.Connection, filters: Filters, admit: Callable[[str], bool],
+    ) -> bool:
+        """Fill the temporary table of notes ``admit`` keeps (once per connection).
+
+        ``False`` when ``admit`` raised: no table is made and the caller keeps
+        the original order rather than score over unadmitted notes.
+        """
+
+        if connection.execute(
+            "SELECT 1 FROM sqlite_temp_master WHERE name=?", (_JOINT_ADMITTED,)
+        ).fetchone():
+            return True
+        try:
+            admitted = list(self._admitted_note_ids(connection, filters, admit))
+        except sqlite3.Error:
+            raise
+        except Exception:  # noqa: BLE001 - a caller admission that fails admits nothing
+            return False
+        connection.execute("PRAGMA temp_store=MEMORY")
+        connection.execute(f"CREATE TEMP TABLE {_JOINT_ADMITTED}(id INTEGER PRIMARY KEY)")
+        connection.executemany(f"INSERT INTO {_JOINT_ADMITTED}(id) VALUES (?)", admitted)
+        return True
 
     def _vector_search(
         self,
@@ -1786,6 +1851,9 @@ class NotesIndex:
             )
             if plan is not None and plan.shadow_text:
                 started = time.perf_counter()
+                # The shadow query never reports for the primary one: its
+                # joint-scoring flags are dropped (fix-cjk-short-term-scoring).
+                primary_flags = (self.cjk_short_scoring_failed, self.cjk_short_scoring_skipped)
                 try:
                     shadow_rows = self._fts_search(
                         connection, plan.shadow_text, candidate_limit, filters,
@@ -1801,6 +1869,15 @@ class NotesIndex:
                         shadow_hits=len(shadow_rows),
                         elapsed_ms=elapsed_ms,
                     )
+                finally:
+                    if self.cjk_short_scoring_failed and not primary_flags[0]:
+                        # Fixed text, no query: the shadow log only.
+                        import logging
+
+                        logging.getLogger(__name__).info(
+                            "note_keywords_shadow %s", cjk_scoring.CJK_SHORT_SCORING_FAILED,
+                        )
+                    self.cjk_short_scoring_failed, self.cjk_short_scoring_skipped = primary_flags
             elif plan is not None and plan.reason:
                 record_note_keywords(plan.reason)
             semantic = (

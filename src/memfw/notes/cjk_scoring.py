@@ -14,9 +14,16 @@ The setting:
   error, never read as either value.
 * ``MEMFW_SEARCH_CJK_SHORT_SCORING`` overrides ``vault.yaml`` (same values;
   an invalid value fails at startup).
+* ``search.fts.cjk_short_scoring_max_sections`` (environment
+  ``MEMFW_SEARCH_CJK_SHORT_SCORING_MAX_SECTIONS``): an integer from 1 to
+  50,000, default 10,000. A search whose filtered scope holds more sections
+  than this keeps the original order and reports
+  ``cjk_short_scoring_skipped:size``.
 
 The score (k1=1.2, b=0.75, the constants of ``BM25Scorer`` and
-``readonly._rank_short_rows``), over the sections the current filters admit:
+``readonly._rank_short_rows``), over the sections the current filters admit
+and, for ``MemoryHybridRetriever``, only those of memories the call can
+return (``NotesIndex.cjk_joint_admit`` or the caller's ``path_admit``):
 
 * ``N``: admitted sections; ``avgdl``: their mean ``length(T)`` where
   ``T = heading || ' ' || content || ' ' || title``;
@@ -47,6 +54,20 @@ CJK_SHORT_SCORING_BOOL_ERROR = (
 )
 #: ``errors`` code when the joint scoring failed and the unscored order was returned.
 CJK_SHORT_SCORING_FAILED = "cjk_short_scoring_failed"
+#: ``errors`` code prefix when the joint scoring was not attempted and the
+#: original order was returned: ``:size`` (more sections than the cap) or
+#: ``:admission`` (the caller's admission could not be evaluated).
+CJK_SHORT_SCORING_SKIPPED = "cjk_short_scoring_skipped"
+SKIPPED_SIZE = "size"
+SKIPPED_ADMISSION = "admission"
+
+MAX_SECTIONS_SETTING = "search.fts.cjk_short_scoring_max_sections"
+MAX_SECTIONS_ENV = "MEMFW_SEARCH_CJK_SHORT_SCORING_MAX_SECTIONS"
+DEFAULT_MAX_SECTIONS = 10_000
+MAX_SECTIONS_CEILING = 50_000
+MAX_SECTIONS_ERROR = (
+    "search.fts.cjk_short_scoring_max_sections must be an integer from 1 to 50000"
+)
 
 BM25_K1 = 1.2
 BM25_B = 0.75
@@ -81,30 +102,91 @@ def env_cjk_short_scoring(environ: Mapping[str, str] | None = None) -> CjkShortS
     return validate_cjk_short_scoring(raw)
 
 
-def config_cjk_short_scoring(config: Mapping[str, Any] | None) -> CjkShortScoring | None:
-    """``search.fts.cjk_short_scoring`` of a parsed ``vault.yaml``, or ``None`` when absent.
+def _fts_section(
+    config: Mapping[str, Any] | None, *, strict: bool,
+) -> Mapping[str, Any] | None:
+    """``vault.yaml`` ``search.fts`` as a mapping, or ``None`` when absent.
 
-    A ``search`` or ``search.fts`` that is not a mapping, or a value other
-    than ``"off"``/``"bm25"``, raises ``ValueError``.
+    ``search`` or ``search.fts`` that is not a mapping raises ``ValueError``
+    when ``strict`` (the path that applies the setting); otherwise it is
+    ignored, as 0.8.1 ignored a top-level ``search`` it did not know.
     """
 
     if config is None:
         return None
     if not isinstance(config, Mapping):
-        raise ValueError(CJK_SHORT_SCORING_ERROR)
+        if strict:
+            raise ValueError(CJK_SHORT_SCORING_ERROR)
+        return None
     search = config.get("search")
     if search is None:
         return None
     if not isinstance(search, Mapping):
-        raise ValueError(CJK_SHORT_SCORING_ERROR)
+        if strict:
+            raise ValueError(CJK_SHORT_SCORING_ERROR)
+        return None
     fts = search.get("fts")
     if fts is None:
         return None
     if not isinstance(fts, Mapping):
-        raise ValueError(CJK_SHORT_SCORING_ERROR)
-    if "cjk_short_scoring" not in fts:
+        if strict:
+            raise ValueError(CJK_SHORT_SCORING_ERROR)
+        return None
+    return fts
+
+
+def config_cjk_short_scoring(
+    config: Mapping[str, Any] | None, *, strict: bool = True,
+) -> CjkShortScoring | None:
+    """``search.fts.cjk_short_scoring`` of a parsed ``vault.yaml``, or ``None`` when absent.
+
+    A value other than ``"off"``/``"bm25"`` raises ``ValueError``. A
+    ``search`` or ``search.fts`` that is not a mapping raises only when
+    ``strict`` (see :func:`_fts_section`).
+    """
+
+    fts = _fts_section(config, strict=strict)
+    if fts is None or "cjk_short_scoring" not in fts:
         return None
     return validate_cjk_short_scoring(fts["cjk_short_scoring"])
+
+
+def validate_max_sections(value: object) -> int:
+    """``value`` as an integer cap from 1 to 50,000; anything else raises ``ValueError``.
+
+    A boolean, a float or a string in ``vault.yaml`` is refused; the
+    environment variable's decimal string is parsed by :func:`env_max_sections`.
+    The message never echoes the value.
+    """
+
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(MAX_SECTIONS_ERROR)
+    if not 1 <= value <= MAX_SECTIONS_CEILING:
+        raise ValueError(MAX_SECTIONS_ERROR)
+    return value
+
+
+def env_max_sections(environ: Mapping[str, str] | None = None) -> int | None:
+    """``MEMFW_SEARCH_CJK_SHORT_SCORING_MAX_SECTIONS`` validated; ``None`` when unset or empty."""
+
+    env = os.environ if environ is None else environ
+    raw = env.get(MAX_SECTIONS_ENV)
+    if raw is None or raw == "":
+        return None
+    if not (raw.isascii() and raw.isdigit()):
+        raise ValueError(MAX_SECTIONS_ERROR)
+    return validate_max_sections(int(raw))
+
+
+def config_max_sections(
+    config: Mapping[str, Any] | None, *, strict: bool = True,
+) -> int | None:
+    """``search.fts.cjk_short_scoring_max_sections`` of a parsed ``vault.yaml``, or ``None``."""
+
+    fts = _fts_section(config, strict=strict)
+    if fts is None or "cjk_short_scoring_max_sections" not in fts:
+        return None
+    return validate_max_sections(fts["cjk_short_scoring_max_sections"])
 
 
 def ascii_lower(text: str) -> str:
@@ -242,14 +324,25 @@ __all__ = [
     "CJK_SHORT_SCORING_ERROR",
     "CJK_SHORT_SCORING_FAILED",
     "CJK_SHORT_SCORING_SETTING",
+    "CJK_SHORT_SCORING_SKIPPED",
     "CJK_SHORT_SCORING_VALUES",
     "DEFAULT_CJK_SHORT_SCORING",
+    "DEFAULT_MAX_SECTIONS",
+    "MAX_SECTIONS_CEILING",
+    "MAX_SECTIONS_ENV",
+    "MAX_SECTIONS_ERROR",
+    "MAX_SECTIONS_SETTING",
+    "SKIPPED_ADMISSION",
+    "SKIPPED_SIZE",
     "CjkShortScoring",
     "ascii_lower",
     "bm25_rank",
     "config_cjk_short_scoring",
+    "config_max_sections",
     "env_cjk_short_scoring",
+    "env_max_sections",
     "joint_search",
     "joint_terms",
     "validate_cjk_short_scoring",
+    "validate_max_sections",
 ]

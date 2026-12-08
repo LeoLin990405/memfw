@@ -6,11 +6,14 @@ a disposable projection, rebuilt from that directory and never written back.
 
 from __future__ import annotations
 
+import hashlib
 import inspect
 import json
 import os
 import sqlite3
+import threading
 import time
+from collections import OrderedDict
 from collections.abc import Callable, Mapping
 from contextlib import closing
 from datetime import UTC, datetime
@@ -26,7 +29,12 @@ from .entities import EntityIndex, load_dictionary
 from .index.readonly import shared_readonly as shared_readonly  # re-export for old callers
 from .index.readonly import vault_legacy_privacy
 from .notes import HttpEmbeddingProvider, NotesIndex, NotesRetriever, RetrievalConfig
-from .notes.cjk_scoring import CJK_SHORT_SCORING_FAILED, DEFAULT_CJK_SHORT_SCORING
+from .notes.cjk_scoring import (
+    CJK_SHORT_SCORING_FAILED,
+    CJK_SHORT_SCORING_SKIPPED,
+    DEFAULT_CJK_SHORT_SCORING,
+    DEFAULT_MAX_SECTIONS,
+)
 from .notes.http import embedder_sends_off_host
 from .notes.index import (
     CATALOG_EMBEDDER_HYBRID_ENV,
@@ -66,6 +74,39 @@ def _supports_kwarg(target: Any, name: str) -> bool:
     return name in params or any(
         param.kind is inspect.Parameter.VAR_KEYWORD for param in params.values()
     )
+
+
+#: Parsed memories for the CJK joint-scoring admission, keyed by file path and
+#: a digest of the file's exact bytes: a changed file never hits a stale entry.
+#: Parsing (YAML) is what makes admitting every note slow; reading the bytes is
+#: not. Bounded LRU; only ``_joint_admission_document`` reads or writes it.
+_JOINT_PARSED: OrderedDict[tuple[str, bytes], MemoryDocument] = OrderedDict()
+_JOINT_PARSED_MAX = 50_000
+_JOINT_PARSED_LOCK = threading.Lock()
+
+
+def _joint_admission_document(repository: Repository, memory_id: str) -> MemoryDocument:
+    """``repository.get(memory_id)`` for the joint-scoring admission, parse cached by content.
+
+    Same checks and result as ``get`` (pending transaction, id, missing
+    file, ``parse`` with ``expected_id``); the returned document is only read.
+    """
+
+    repository.assert_no_pending()
+    path = repository._current_path(memory_id)
+    raw = path.read_bytes()
+    key = (str(path), hashlib.blake2b(raw, digest_size=16).digest())
+    with _JOINT_PARSED_LOCK:
+        document = _JOINT_PARSED.get(key)
+        if document is not None:
+            _JOINT_PARSED.move_to_end(key)
+            return document
+    document = repository.parse(raw.decode("utf-8"), expected_id=memory_id)
+    with _JOINT_PARSED_LOCK:
+        _JOINT_PARSED[key] = document
+        while len(_JOINT_PARSED) > _JOINT_PARSED_MAX:
+            _JOINT_PARSED.popitem(last=False)
+    return document
 
 
 def _search_notes_retriever(
@@ -141,6 +182,7 @@ class MemoryHybridRetriever:
         legacy_privacy_default: str | None = None,
         vault_yaml: VaultYamlSnapshot | None = None,
         cjk_short_scoring: str = DEFAULT_CJK_SHORT_SCORING,
+        cjk_short_scoring_max_sections: int = DEFAULT_MAX_SECTIONS,
     ) -> None:
         self.repository = repository
         self._vault_yaml = vault_yaml
@@ -161,6 +203,7 @@ class MemoryHybridRetriever:
             allow_remote=embedding_allow_remote,
             catalog_embedder_switch=CATALOG_EMBEDDER_HYBRID_ENV,
             cjk_short_scoring=cjk_short_scoring,
+            cjk_short_scoring_max_sections=cjk_short_scoring_max_sections,
         )
         self.manifest_path = Path(
             manifest_path or (repository.root / ".memory-hybrid.manifest.json")
@@ -719,6 +762,7 @@ class MemoryHybridRetriever:
             raise ValueError("mode must be fts, hybrid or vector")
         started = time.perf_counter()
         self.notes_index.cjk_short_scoring_failed = False
+        self.notes_index.cjk_short_scoring_skipped = None
 
         def mismatch_result() -> dict[str, Any]:
             model_versions = {}
@@ -748,14 +792,9 @@ class MemoryHybridRetriever:
         change_event_mode = (
             "only" if only_change_events else ("include" if include_change_events else "exclude")
         )
-        @cache
-        def scoped_admit(memory_id: str) -> bool:
-            if cjk_admit is None or not cjk_admit(memory_id):
-                return False
-            try:
-                document = self.repository.get(memory_id)
-            except Exception:  # noqa: BLE001 - unreadable live memory cannot influence rank
-                return False
+        def can_return(document: MemoryDocument) -> bool:
+            # What this call can return: tenant, source, history/as_of, event
+            # scope and the caller's ``admit`` (a clearance's privacy_admits).
             return (
                 document.tenant == tenant_value
                 and self._source_allowed(document.source, source)
@@ -767,11 +806,45 @@ class MemoryHybridRetriever:
                 and self._admitted(document)
             )
 
+        @cache
+        def returnable(memory_id: str) -> bool:
+            try:
+                document = self.repository.get(memory_id)
+            except Exception:  # noqa: BLE001 - unreadable live memory cannot influence rank
+                return False
+            return can_return(document)
+
+        @cache
+        def joint_returnable(memory_id: str) -> bool:
+            try:
+                document = _joint_admission_document(self.repository, memory_id)
+            except Exception:  # noqa: BLE001 - unreadable live memory cannot influence rank
+                return False
+            return can_return(document)
+
+        @cache
+        def scoped_admit(memory_id: str) -> bool:
+            return cjk_admit is not None and cjk_admit(memory_id) and returnable(memory_id)
+
         def admit_path(path: str) -> bool:
             memory_id = Path(path).stem
             return path == f"{memory_id}.md" and scoped_admit(memory_id)
 
+        def joint_admit_path(path: str) -> bool:
+            memory_id = Path(path).stem
+            return path == f"{memory_id}.md" and joint_returnable(memory_id)
+
         path_admit = admit_path if cjk_admit is not None else None
+        # The CJK joint scoring (``bm25``) counts only what this call can
+        # return. A ``cjk_admit`` caller already scopes the whole search with
+        # ``path_admit``; any other (native MCP, with or without a clearance)
+        # scopes the joint scoring alone, so every other query is unchanged.
+        self.notes_index.cjk_joint_admit = (
+            joint_admit_path
+            if cjk_admit is None
+            and getattr(self.notes_index, "cjk_short_scoring", "off") == "bm25"
+            else None
+        )
         # Under the gate no query is embedded either (it may be private):
         # hybrid and vector answer from FTS, degraded, with a fixed code.
         if mode != "fts" and self.embedder is not None and not self.embedding_gated:
@@ -923,6 +996,10 @@ class MemoryHybridRetriever:
         if self.notes_index.cjk_short_scoring_failed:
             # The joint CJK scoring failed; the original order was returned.
             errors.append(CJK_SHORT_SCORING_FAILED)
+        skipped = self.notes_index.cjk_short_scoring_skipped
+        if skipped is not None:
+            # Not attempted (over the section cap, or the admission failed).
+            errors.append(f"{CJK_SHORT_SCORING_SKIPPED}:{skipped}")
         model_versions = {}
         if self.embedder is not None:
             model_versions["embedding"] = str(

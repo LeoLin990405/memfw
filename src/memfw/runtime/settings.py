@@ -18,7 +18,9 @@ from memfw.core.ops_config import resolve_actor
 from memfw.notes.cjk_scoring import (
     CjkShortScoring,
     env_cjk_short_scoring,
+    env_max_sections,
     validate_cjk_short_scoring,
+    validate_max_sections,
 )
 from memfw.ports.fts import (
     FTS_TERM_FALLBACK_ENV,
@@ -59,6 +61,9 @@ class RuntimeSettings:
     #: ``MEMFW_SEARCH_CJK_SHORT_SCORING``, or None: ``vault.yaml``
     #: ``search.fts.cjk_short_scoring`` decides (default ``off``).
     cjk_short_scoring: CjkShortScoring | None = None
+    #: ``MEMFW_SEARCH_CJK_SHORT_SCORING_MAX_SECTIONS``, or None: ``vault.yaml``
+    #: ``search.fts.cjk_short_scoring_max_sections`` decides (default 10,000).
+    cjk_short_scoring_max_sections: int | None = None
 
 
 def embedder_from_env(
@@ -86,6 +91,7 @@ def resolve_settings(
     fts_term_fallback: str | None = None,
     actor: str | None = None,
     cjk_short_scoring: str | None = None,
+    cjk_short_scoring_max_sections: int | None = None,
 ) -> RuntimeSettings:
     """Explicit values, else ``MEMFW_APP``, ``MEMFW_TENANT``, ``MEMFW_ENTITY_ENABLED``,
     ``MEMFW_ALLOWED_SOURCES`` (comma separated), ``MEMFW_EMBEDDING_*``,
@@ -139,6 +145,11 @@ def resolve_settings(
         if cjk_short_scoring is not None
         else env_cjk_short_scoring(env)
     )
+    resolved_max_sections: int | None = (
+        validate_max_sections(cjk_short_scoring_max_sections)
+        if cjk_short_scoring_max_sections is not None
+        else env_max_sections(env)
+    )
     resolved_actor = resolve_actor(actor, environ=env)
     return RuntimeSettings(
         app=resolved_app,
@@ -153,6 +164,7 @@ def resolve_settings(
         fts_term_fallback=resolved_term_fallback,
         actor=resolved_actor,
         cjk_short_scoring=resolved_cjk_short_scoring,
+        cjk_short_scoring_max_sections=resolved_max_sections,
     )
 
 

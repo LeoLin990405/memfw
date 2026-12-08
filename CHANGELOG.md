@@ -23,7 +23,13 @@ projections out of the vault; see the 0.4.0
   `MEMFW_SEARCH_CJK_SHORT_SCORING`). With `bm25`, `memory_search` on a trigram
   notes index ranks a query's two-character CJK terms in the same BM25 score
   as its longer terms instead of appending them unscored. Only queries with a
-  CJK short term change; no index rebuild. See
+  CJK short term change; no index rebuild. Candidates and statistics count
+  only memories the caller can return (filters, tenant, source, history and
+  the clearance, native MCP included). A cap,
+  `search.fts.cjk_short_scoring_max_sections` (default 10000, at most
+  50000; `MEMFW_SEARCH_CJK_SHORT_SCORING_MAX_SECTIONS`), keeps the original
+  order above it with `errors` code `cjk_short_scoring_skipped:size`.
+  `search` is now a reserved top-level `vault.yaml` key. See
   [docs/cjk-short-term-scoring.md](docs/cjk-short-term-scoring.md).
 
 ## [0.8.1] — 2026-12-03

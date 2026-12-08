@@ -39,10 +39,14 @@ from memfw.core.repository import Repository
 from memfw.index.readonly import CjkShortAdmission, has_cjk
 from memfw.notes.cjk_scoring import (
     DEFAULT_CJK_SHORT_SCORING,
+    DEFAULT_MAX_SECTIONS,
     CjkShortScoring,
     config_cjk_short_scoring,
+    config_max_sections,
     env_cjk_short_scoring,
+    env_max_sections,
     validate_cjk_short_scoring,
+    validate_max_sections,
 )
 from memfw.ports.context import ContextPack, ContextSlotProvider, SlotRequest
 from memfw.ports.fts import (
@@ -282,6 +286,7 @@ class Runtime:
         source_app: str | None = None,
         fts_term_fallback: str | None = None,
         cjk_short_scoring: str | None = None,
+        cjk_short_scoring_max_sections: int | None = None,
     ) -> None:
         # ``search.fts.cjk_short_scoring``: explicit, else a bad
         # ``MEMFW_SEARCH_CJK_SHORT_SCORING`` fails here, at startup.
@@ -292,6 +297,14 @@ class Runtime:
         )
         if self._cjk_short_scoring is None:
             env_cjk_short_scoring()
+        # ``search.fts.cjk_short_scoring_max_sections``: the same order.
+        self._cjk_short_scoring_max_sections: int | None = (
+            validate_max_sections(cjk_short_scoring_max_sections)
+            if cjk_short_scoring_max_sections is not None
+            else None
+        )
+        if self._cjk_short_scoring_max_sections is None:
+            env_max_sections()
         resolved_term_fallback: FtsTermFallback | None = None
         if fts_term_fallback is not None:
             resolved_term_fallback = validate_fts_term_fallback(fts_term_fallback)
@@ -1278,14 +1291,30 @@ class Runtime:
         snapshot = self._fleet_recall_snapshot
         return snapshot[1] if snapshot is not None else None
 
+    def _cjk_config(
+        self, repository: Repository | None, vault_yaml: VaultYamlSnapshot | None,
+    ) -> Mapping[str, Any] | None:
+        """The parsed ``vault.yaml`` for the CJK settings; ``None`` when missing or unreadable."""
+
+        try:
+            root = self.root if repository is None else repository.root
+            snapshot = self.vault_yaml_snapshot(root) if vault_yaml is None else vault_yaml
+            return snapshot.checked_config()
+        except (MemfwError, OSError, ValueError):
+            return None
+
     def cjk_short_scoring(
         self, repository: Repository | None = None, *, vault_yaml: VaultYamlSnapshot | None = None,
+        strict: bool = True,
     ) -> CjkShortScoring:
         """Resolved ``search.fts.cjk_short_scoring`` (explicit > env > ``vault.yaml`` > ``'off'``).
 
         A missing or unreadable ``vault.yaml`` is ``'off'``; a readable one
         with a value other than ``"off"``/``"bm25"`` raises ``ValueError``
-        (a configuration error, never read as either value).
+        (a configuration error, never read as either value). A ``search``
+        or ``search.fts`` that is not a mapping raises only when ``strict``
+        (the retriever that applies the setting); every other mode ignores
+        it, as 0.8.1 did.
         """
 
         if self._cjk_short_scoring is not None:
@@ -1293,14 +1322,27 @@ class Runtime:
         from_env = env_cjk_short_scoring()
         if from_env is not None:
             return from_env
-        try:
-            root = self.root if repository is None else repository.root
-            snapshot = self.vault_yaml_snapshot(root) if vault_yaml is None else vault_yaml
-            config = snapshot.checked_config()
-        except (MemfwError, OSError, ValueError):
-            return DEFAULT_CJK_SHORT_SCORING
-        configured = config_cjk_short_scoring(config)
+        configured = config_cjk_short_scoring(
+            self._cjk_config(repository, vault_yaml), strict=strict,
+        )
         return DEFAULT_CJK_SHORT_SCORING if configured is None else configured
+
+    def cjk_short_scoring_max_sections(
+        self, repository: Repository | None = None, *, vault_yaml: VaultYamlSnapshot | None = None,
+        strict: bool = True,
+    ) -> int:
+        """Resolved ``search.fts.cjk_short_scoring_max_sections`` (default 10,000, at most 50,000).
+
+        Same order and errors as :meth:`cjk_short_scoring`.
+        """
+
+        if self._cjk_short_scoring_max_sections is not None:
+            return self._cjk_short_scoring_max_sections
+        from_env = env_max_sections()
+        if from_env is not None:
+            return from_env
+        configured = config_max_sections(self._cjk_config(repository, vault_yaml), strict=strict)
+        return DEFAULT_MAX_SECTIONS if configured is None else configured
 
     def fts_term_fallback(
         self, repository: Repository | None = None, *, wiring: RecallWiring | None = None,
@@ -2678,6 +2720,7 @@ def build_runtime(
     source_app: str | None = None,
     fts_term_fallback: str | None = None,
     cjk_short_scoring: str | None = None,
+    cjk_short_scoring_max_sections: int | None = None,
 ) -> Runtime:
     """The default assembly: today's behaviour unless a switch is set.
 
@@ -2711,6 +2754,7 @@ def build_runtime(
         source_app=source_app,
         fts_term_fallback=fts_term_fallback,
         cjk_short_scoring=cjk_short_scoring,
+        cjk_short_scoring_max_sections=cjk_short_scoring_max_sections,
     )
 
 
