@@ -24,6 +24,23 @@ projections out of the vault; see the 0.4.0
   a single synthetic recall. See the [status overview guide](docs/status-overview.md)
   for the JSON fields, reason codes, deadline and exit codes.
 
+### Known issues
+
+- `memfw status --full`: in a log compacted by 0.8.0 or earlier, archived
+  events lost their `lifecycle` detail. Retiring an already retired memory
+  again can then count one extra `memories.data.changed_7d.retired`. Archives
+  written by the current compactor are not affected.
+- `memfw conversations worker` links a job to its run (`tried_run`) when the
+  run starts. If the worker crashes, that run keeps its start-time report,
+  which names only the backend, and `memfw status --full` groups the job's
+  failure under that backend. The effect is limited to such crashed runs.
+- `memfw status --full --probe`: a bundled adapter that the probe holds back
+  (it could write) is not imported, so options that only its own factory
+  checks are not validated; the probe still checks its provider name.
+- `memfw status --full --watch`: a SIGINT or SIGTERM that arrives during
+  interpreter start-up or CLI import, before the command has parsed its
+  arguments, still gets Python's default handling.
+
 ## [0.8.1] — 2026-12-03
 
 ### Fixed

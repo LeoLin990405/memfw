@@ -10,6 +10,11 @@ _ABSOLUTE_PATH = re.compile(r"(?:^|:)[/\\]|(?:^|:)[A-Za-z]:[/\\]")
 _DNS_NAME = re.compile(r"(?:[a-z0-9-]+\.)+[a-z][a-z0-9-]{1,62}\.?", re.IGNORECASE)
 _BRACKETED_ADDRESS = re.compile(r"(?:^|:)\[([^\]]+)\](?::[0-9]+)?$")
 _SECRET_PREFIX = re.compile(r"(?:^|[:/])(?:sk[-]|gh[pousr]_|akia)", re.IGNORECASE)
+# Google API keys: 'AIza' and a long tail. Case-sensitive so ordinary words stay.
+_GOOGLE_KEY = re.compile(r"(?:^|[:/])AIza[0-9A-Za-z_-]{16,}")
+# A port after a host label ('gen8:11434') and dotted-number shorthand ('127.1').
+_PORT = re.compile(r"[0-9]{2,5}")
+_DOTTED_NUMBER = re.compile(r"[0-9]+(?:\.[0-9]+){1,3}\.?")
 
 
 def _is_ip(value: str) -> bool:
@@ -40,13 +45,32 @@ def status_location_marker(value: str) -> str | None:
                 return "<host>"
     hostname = socket.gethostname().casefold()
     local_aliases = {"localhost", hostname, hostname.partition(".")[0]}
-    for label in re.split(r"[:/]", value):
+    for index, label in enumerate(re.split(r"[:/]", value)):
         if label.casefold() in local_aliases or _DNS_NAME.fullmatch(label):
             return "<host>"
         if "." in label and _is_ip(label.rstrip(".")):
             return "<host>"
+        if index and _PORT.fullmatch(label) and int(label) <= 65535:
+            return "<host>"
+        if _DOTTED_NUMBER.fullmatch(label) and _is_short_ipv4(label.rstrip(".")):
+            return "<host>"
     return None
 
 
+def _is_short_ipv4(label: str) -> bool:
+    """Loopback shorthand an IPv4 resolver accepts: '127.1', '127.0.1'.
+
+    Other dotted numbers ('3.5', '2.5.1') read as versions and stay.
+    """
+    parts = label.split(".")
+    if parts[0] != "127" or any(len(part) > 10 for part in parts):
+        return False
+    try:
+        socket.inet_aton(label)
+    except OSError:
+        return False
+    return True
+
+
 def status_secret_prefix(value: str) -> bool:
-    return _SECRET_PREFIX.search(value) is not None
+    return _SECRET_PREFIX.search(value) is not None or _GOOGLE_KEY.search(value) is not None

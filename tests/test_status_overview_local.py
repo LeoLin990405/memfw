@@ -218,10 +218,8 @@ def test_committed_offline_wal_is_unavailable_without_creating_sidecars(
         shutil.copyfile(f"{producer}-wal", f"{target}-wal")
     before = _snapshot(vault.root)
     collector = collect_catalog if filename == "catalog.sqlite3" else collect_notes
-    expected = ("error", "corrupt") if filename == ".memfw-notes.sqlite" else (
-        "degraded", "unreadable",
-    )
-    assert collector(vault.root) == {"state": expected[0], "reasons": [expected[1]]}
+    # M9: uncheckpointed WAL is reduced availability for both sources.
+    assert collector(vault.root) == {"state": "degraded", "reasons": ["unreadable"]}
     assert _snapshot(vault.root) == before
     # Recovery belongs to the source owner. Run it against the synthetic
     # fixture only, then verify that the regular immutable read sees the row.
@@ -253,7 +251,7 @@ def test_sqlite_change_during_read_discards_snapshot(
         return result
 
     monkeypatch.setattr(NotesIndex, "read_status", change_after_read)
-    assert collect_notes(vault.root) == {"state": "error", "reasons": ["corrupt"]}
+    assert collect_notes(vault.root) == {"state": "degraded", "reasons": ["unreadable"]}
 
 
 def test_local_sections_report_corrupt_event_log_without_repair(vault: Repository) -> None:
@@ -322,7 +320,65 @@ def test_notes_vec_index_without_extension_is_unavailable(
 
     monkeypatch.setattr(NotesIndex, "_load_vec", lambda _index, _connection: None)
     before = _snapshot(vault.root)
-    assert collect_notes(vault.root) == {"state": "error", "reasons": ["corrupt"]}
+    assert collect_notes(vault.root) == {"state": "degraded", "reasons": ["unreadable"]}
+    assert _snapshot(vault.root) == before
+
+
+def test_notes_read_only_wal_without_shm_and_journal_residue_degrade(
+    tmp_path: Path, vault: Repository,
+) -> None:
+    """M9: a read-only -wal with no -shm, or a rollback -journal, never reads as corrupt."""
+    from memfw.runtime.status_overview_local import collect_notes
+
+    target = vault.root / ".memfw-notes.sqlite"
+    producer = tmp_path / "producer.sqlite"
+    _notes_fixture(producer)
+    with closing(sqlite3.connect(producer)) as connection:
+        assert connection.execute("PRAGMA journal_mode=WAL").fetchone()[0] == "wal"
+        connection.execute("PRAGMA wal_autocheckpoint=0")
+        connection.execute("INSERT INTO meta(key, value) VALUES ('synthetic', 'row')")
+        connection.commit()
+        shutil.copyfile(producer, target)
+        shutil.copyfile(f"{producer}-wal", f"{target}-wal")
+    os.chmod(f"{target}-wal", 0o444)
+    assert not Path(f"{target}-shm").exists()
+    before = _snapshot(vault.root)
+    assert collect_notes(vault.root) == {"state": "degraded", "reasons": ["unreadable"]}
+    assert _snapshot(vault.root) == before
+    assert not Path(f"{target}-shm").exists()
+
+    os.chmod(f"{target}-wal", 0o644)
+    Path(f"{target}-wal").unlink()
+    target.unlink()
+    _notes_fixture(target)
+    Path(f"{target}-journal").write_bytes(b"\0" * 512)
+    before = _snapshot(vault.root)
+    assert collect_notes(vault.root) == {"state": "degraded", "reasons": ["unreadable"]}
+    assert _snapshot(vault.root) == before
+
+
+def test_notes_pending_journal_exits_degraded_not_error(
+    vault: Repository, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """M9: the overview exits 1 (degraded), not 2, for a pending notes journal."""
+    from typer.testing import CliRunner
+
+    from memfw.cli import app
+
+    monkeypatch.setenv("MEMFW_TESTING", "1")
+    target = vault.root / ".memfw-notes.sqlite"
+    _notes_fixture(target)
+    Path(f"{target}-journal").write_bytes(b"\0" * 512)
+    before = _snapshot(vault.root)
+    result = CliRunner().invoke(
+        app, ["status", "--full", "--json", "--root", str(vault.root), "--deadline-ms", "60000"],
+    )
+    payload = json.loads(result.stdout)
+    assert payload["segments"]["notes"]["state"] == "degraded"
+    assert payload["segments"]["notes"]["reasons"] == ["unreadable"]
+    assert "notes:unreadable" in payload["overall"]["reasons"]
+    assert payload["overall"]["state"] == "degraded"
+    assert result.exit_code == 1, result.output
     assert _snapshot(vault.root) == before
 
 

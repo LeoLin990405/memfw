@@ -83,7 +83,7 @@ def test_status_full_deadline_and_error_isolate_sections(
         assert "synthetic exception body" not in result.output
         payload = json.loads(result.stdout)
         assert payload["overall"] == {
-            "state": "error", "reasons": ["conversations:corrupt", "memories:deadline"],
+            "state": "error", "reasons": ["memories:deadline", "conversations:corrupt"],
         }
         sections = payload["segments"]
         assert sections["memories"] == {"state": "degraded", "reasons": ["deadline"]}
@@ -126,13 +126,18 @@ def test_status_full_probe_exit_and_view_output(
     }
 
 
+@pytest.mark.parametrize("probe", [True, False])
 def test_status_shares_remaining_time_in_order_after_setup(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, probe: bool,
 ) -> None:
+    """Ruling M1: equal base shares with cumulative boundaries, so time an
+    earlier segment leaves unused carries over to the following segments."""
+
     from memfw.runtime import status_overview
 
     clock = 0.0
     calls: list[tuple[str, float]] = []
+    spent = {"memories": 0.5, "conversations": 0.25}
 
     def prepare(*, runs: int, now: datetime):
         nonlocal clock
@@ -140,22 +145,175 @@ def test_status_shares_remaining_time_in_order_after_setup(
         clock += 20
         return {name: name for name in SECTIONS}
 
-    def collect(_root: Path, name: str, until: float, delay_ms: int):
+    def collect(_root: Path, name: str, until: float, delay_ms: int, **_: Any):
         nonlocal clock
         calls.append((name, until - clock))
         assert delay_ms == 0
-        clock += 0.5 if name == "memories" else 0
+        clock += spent.get(name, 0)
         return {"state": "ok", "reasons": []}
 
     monkeypatch.setattr(status_overview, "time", SimpleNamespace(monotonic=lambda: clock))
     monkeypatch.setattr(status_overview, "_section_collectors", prepare)
     monkeypatch.setattr(status_overview, "_collect_before", collect)
-    result = CliRunner().invoke(app, ["status", "--full", "--probe", "--runs", "23"])
+    args = ["status", "--full", "--runs", "23", *(["--probe"] if probe else [])]
+    result = CliRunner().invoke(app, args)
     assert result.exit_code == 0, result.output
-    assert [name for name, _ in calls] == list(SECTIONS)
+    active = [name for name in SECTIONS if probe or name != "retrieval"]
+    assert [name for name, _ in calls] == active
+    share = 5 / len(active)
+    used = [0.0, 0.5, *[0.75] * (len(active) - 2)]
     assert [budget for _, budget in calls] == pytest.approx(
-        [5 / 8, *(4.5 / sections for sections in range(7, 0, -1))]
+        [share * (index + 1) - used[index] for index in range(len(active))]
     )
+    # The last segment always runs to the overall deadline itself.
+    assert calls[-1][1] == pytest.approx(5 - 0.75)
+    # The third segment (notes) gets its own share plus what the first two
+    # segments left unused, not an equal split of what remains.
+    assert calls[2][1] > (5 - 0.75) / (len(active) - 2)
+
+
+def test_status_unused_budget_carries_over_to_the_next_segment(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Ruling M1 end to end: a segment slower than one equal share still
+    finishes when the segments before it were fast, and the total stays
+    within the deadline."""
+
+    from memfw.runtime import status_overview
+
+    def fast(_root: Path) -> dict[str, Any]:
+        return {"state": "ok", "reasons": []}
+
+    def slow_notes(_root: Path) -> dict[str, Any]:
+        time.sleep(0.3)
+        return {"state": "ok", "reasons": [], "notes": 1}
+
+    collectors = dict.fromkeys(SECTIONS, fast)
+    collectors["notes"] = slow_notes
+    monkeypatch.setattr(status_overview, "_section_collectors", lambda **_: collectors)
+    started = time.monotonic()
+    # 7 collected segments share 1400 ms: one share is 200 ms, notes may use
+    # until 600 ms after the start because the first two segments were fast.
+    payload, code = status_overview.collect_overview(tmp_path, probe=False, deadline_ms=1400)
+    assert time.monotonic() - started < 1.4 + 0.5
+    assert code == 0, payload
+    assert payload["segments"]["notes"]["data"] == {"notes": 1}
+
+
+def test_status_reasons_follow_segment_order(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Ruling I-2: overall reasons follow segment order, then each segment's
+    own reason order, without duplicates -- not lexicographic order."""
+
+    from memfw.runtime import status_overview
+
+    returned = {
+        "memories": {"state": "degraded", "reasons": ["zeta", "alpha", "zeta"]},
+        "notes": {"state": "error", "reasons": ["beta"]},
+        "cost": {"state": "degraded", "reasons": ["alpha"]},
+    }
+
+    def make(name: str):
+        return lambda _root: returned.get(name, {"state": "ok", "reasons": []})
+
+    collectors = {name: make(name) for name in SECTIONS}
+    monkeypatch.setattr(status_overview, "_section_collectors", lambda **_: collectors)
+    payload, code = status_overview.collect_overview(tmp_path, probe=False)
+    assert code == 2
+    assert payload["overall"]["reasons"] == [
+        "memories:zeta", "memories:alpha", "notes:beta", "cost:alpha",
+    ]
+
+
+def test_status_deadline_reasons_follow_segment_order(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Ruling I-2 with ``--deadline-ms 1``: every collected segment misses
+    its deadline and the reasons keep segment order."""
+
+    from memfw.runtime import status_overview
+
+    release = threading.Event()
+
+    def blocked(_root: Path) -> dict[str, Any]:
+        release.wait(10)
+        return {"state": "ok", "reasons": []}
+
+    monkeypatch.setattr(
+        status_overview, "_section_collectors", lambda **_: dict.fromkeys(SECTIONS, blocked),
+    )
+    try:
+        result = CliRunner().invoke(app, [
+            "status", "--full", "--probe", "--json", "--deadline-ms", "1",
+            "--root", str(tmp_path),
+        ])
+    finally:
+        release.set()
+    assert result.exit_code == 1, result.output
+    payload = json.loads(result.stdout)
+    assert payload["overall"]["reasons"] == [f"{name}:deadline" for name in SECTIONS]
+
+
+def test_status_watch_probe_does_not_overlap_a_running_probe(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Ruling M6: while the previous frame's probe still runs, the next frame
+    does not start another one; retrieval reports the deadline section."""
+
+    from memfw.runtime import status_overview
+
+    release = threading.Event()
+    entered = threading.Event()
+    probes: list[int] = []
+
+    def healthy(_root: Path) -> dict[str, Any]:
+        return {"state": "ok", "reasons": []}
+
+    def probe(_root: Path) -> dict[str, Any]:
+        probes.append(1)
+        entered.set()
+        release.wait(10)
+        return {"state": "ok", "reasons": [], "semantic": "none"}
+
+    collectors = dict.fromkeys(SECTIONS, healthy)
+    collectors["retrieval"] = probe
+    monkeypatch.setattr(status_overview, "_section_collectors", lambda **_: collectors)
+    guard = status_overview.ProbeGuard()
+    deadline = {"state": "degraded", "reasons": ["deadline"]}
+    try:
+        first, code = status_overview.collect_overview(
+            tmp_path, probe=True, deadline_ms=300, probe_guard=guard,
+        )
+        assert code == 1
+        assert first["segments"]["retrieval"] == deadline
+        assert entered.wait(5)
+
+        # A caller without the loop's guard (another command) is unaffected.
+        other, _code = status_overview.collect_overview(tmp_path, probe=True, deadline_ms=300)
+        assert other["segments"]["retrieval"] == deadline
+        before = len(probes)
+        started = time.monotonic()
+        second, code = status_overview.collect_overview(
+            tmp_path, probe=True, deadline_ms=300, probe_guard=guard,
+        )
+        assert code == 1
+        assert second["segments"]["retrieval"] == deadline
+        assert second["overall"]["reasons"] == ["retrieval:deadline"]
+        assert time.monotonic() - started < 1
+        assert len(probes) == before  # the guarded frame started no probe
+        assert guard.skipped == 1
+    finally:
+        release.set()
+
+    assert guard.wait_idle(5)
+    third, code = status_overview.collect_overview(
+        tmp_path, probe=True, deadline_ms=2000, probe_guard=guard,
+    )
+    assert code == 0, third
+    assert third["segments"]["retrieval"]["data"] == {"semantic": "none"}
+    assert len(probes) == before + 1
+    assert guard.skipped == 1
 
 
 @pytest.mark.parametrize(

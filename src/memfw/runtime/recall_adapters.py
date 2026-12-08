@@ -47,7 +47,7 @@ from typing import Any, Final
 
 from memfw.note_keywords import NoteKeywordProvider
 from memfw.ports.protocols import RecallProvider
-from memfw.ports.types import Availability, ProviderUnavailable
+from memfw.ports.types import Availability, ProviderUnavailable, check_name
 from memfw.ports.vault_yaml_io import AdapterVaultConfig
 
 #: The keys the runtime fills in; ``options`` may not set them.
@@ -246,8 +246,11 @@ def load_adapters(
     return tuple(loaded)
 
 
-# Resolve modules from installed adapter registrations. The core wheel
-# has no static adapter imports or hardcoded adapter module names.
+# Bundled adapter distributions whose factory or lookup can write. The core
+# wheel has no static adapter imports: a probe never imports these packages
+# and classifies an entry by the top-level package of its ``module:factory``
+# spec, so ``memfw_adapter_bm25s.provider:factory`` is the same package as
+# ``memfw_adapter_bm25s:factory``.
 _PROBE_REGISTRATIONS = {
     "pageindex": ("memfw-adapter-pageindex", "factory"),
     "qdrant": ("memfw-adapter-qdrant", "factory"),
@@ -255,30 +258,77 @@ _PROBE_REGISTRATIONS = {
     "qmd-notes": ("memfw-adapter-qmd", "notes_factory"),
     "bm25s": ("memfw-adapter-bm25s", "factory"),
 }
+#: Top-level module of each bundled distribution -> its package category.
+_PROBE_PACKAGES: Final = {
+    distribution.replace("-", "_"): name.partition("-")[0]
+    for name, (distribution, _attribute) in _PROBE_REGISTRATIONS.items()
+}
+#: Provider names fixed by the bundled factories (the others read ``options.name``).
+_FIXED_PROVIDER_NAMES: Final = {
+    ("qmd", attribute): name
+    for name, (distribution, attribute) in _PROBE_REGISTRATIONS.items()
+    if distribution == "memfw-adapter-qmd"
+}
 
 
-def _registered_probe_factories() -> dict[str, str]:
+def _probe_package(spec: str) -> str | None:
+    """The bundled package category of ``spec`` by its top-level module, if any."""
+
+    return _PROBE_PACKAGES.get(spec.partition(":")[0].split(".")[0])
+
+
+def _verified_probe_packages() -> frozenset[str]:
+    """Bundled package categories whose installed registrations are intact.
+
+    Any doubt -- unreadable metadata, a registration that cannot be read or
+    does not belong to its bundled distribution -- leaves the package out, and
+    an unverified bundled package is held back whole (fail closed).
+    """
+
     try:
-        points = entry_points(group="memfw.adapters")
+        points = list(entry_points(group="memfw.adapters"))
     except Exception:
-        # A broken optional install must leave built-in recall available.
-        return {}
+        return frozenset()
 
-    factories = {}
+    verified: set[str] = set()
+    broken: set[str] = set()
     for point in points:
-        registration = _PROBE_REGISTRATIONS.get(point.name)
-        if registration is None or point.dist is None:
-            continue
-        distribution, attribute = registration
         try:
-            module = point.module
-            if point.dist.name != distribution or module != distribution.replace("-", "_"):
-                continue
+            name = point.name
         except Exception:
-            # One bad registration cannot authorize a factory or hide another.
             continue
-        factories[f"{module}:{attribute}"] = point.name
-    return factories
+        registration = _PROBE_REGISTRATIONS.get(name)
+        if registration is None:
+            continue
+        distribution, _attribute = registration
+        category = _PROBE_PACKAGES[distribution.replace("-", "_")]
+        try:
+            ok = (
+                point.dist is not None
+                and point.dist.name == distribution
+                and point.module == distribution.replace("-", "_")
+            )
+        except Exception:
+            ok = False
+        (verified if ok else broken).add(category)
+    return frozenset(verified - broken)
+
+
+def _held_provider_name(category: str, entry: AdapterEntry) -> str:
+    """The provider name ``two_stage`` would give a held entry, checked without importing."""
+
+    attribute = entry.factory.partition(":")[2]
+    fixed = _FIXED_PROVIDER_NAMES.get((category, attribute))
+    if fixed is not None:
+        return fixed
+    if category == "qmd":
+        return "qmd"
+    name = entry.options.get("name", category) if category in {"bm25s", "qdrant"} else category
+    try:
+        return check_name(name, what="provider")
+    except ValueError:
+        # The bundled factory rejects the same value when two_stage builds it.
+        raise RecallAdapterError("factory_error") from None
 
 
 @dataclass(slots=True)
@@ -300,24 +350,29 @@ def load_diagnostic_adapters(
     taken: Sequence[str],
     vault_config: AdapterVaultConfig | None = None,
 ) -> tuple[LoadedAdapter, ...]:
-    """Load entries as ``two_stage`` does, holding back factories with write paths.
+    """Load entries as ``two_stage`` does, holding back packages with write paths.
 
     Each entry goes through :func:`load_adapters`, the loader ``two_stage``
     uses, so an operator ``module:factory`` is imported and built the same way
     and a load-time failure (``not_importable``, ``factory_error`` and the
     rest of :data:`PUBLIC_LOAD_CODES`) raises instead of being disguised as an
-    unavailable source. Only a verified bundled adapter whose factory or
-    lookup can write (BM25S builds a projection; catalog-enabled QMD and
-    Qdrant can open a SQLite database without the diagnostic WAL guard;
-    PageIndex outside ``mode: titles``) is replaced, unimported, by an
-    unavailable placeholder under its category name.
+    unavailable source. An entry whose spec names a bundled adapter package
+    (by its top-level module, whatever the submodule or attribute) is never
+    imported when that package can write: BM25S always (it builds a
+    projection); catalog-enabled QMD and Qdrant (they can open a SQLite
+    database without the diagnostic WAL guard); PageIndex outside
+    ``mode: titles``; and every bundled package whose installed registration
+    cannot be verified. A held entry first gets the checks ``two_stage`` can
+    make without importing it -- its provider name must be valid and unique
+    (``factory_error`` / ``duplicate_name``) -- and is then replaced by an
+    unavailable placeholder under that name.
     """
 
     if not entries:
         return ()
     names = set(taken)
     result: list[LoadedAdapter] = []
-    factories = _registered_probe_factories()
+    verified = _verified_probe_packages()
     blocked = {"bm25s"}
     if os.environ.get("MEMFW_CATALOG_DB"):
         if os.environ.get("MEMFW_CATALOG_ADMIT_QMD") == "1":
@@ -326,10 +381,11 @@ def load_diagnostic_adapters(
             "MEMFW_CATALOG_ADMIT_QDRANT", "MEMFW_CATALOG_EMBEDDER_QDRANT",
         )):
             blocked.add("qdrant")
-    for number, entry in enumerate(entries, start=1):
-        category = factories.get(entry.factory)
+    for entry in entries:
+        category = _probe_package(entry.factory)
         held = category is not None and (
-            category in blocked
+            category not in verified
+            or category in blocked
             or (category == "pageindex" and entry.options.get("mode") != "titles")
         )
         if category is None or not held:
@@ -342,11 +398,9 @@ def load_diagnostic_adapters(
                 diagnostic=True,
             )
         else:
-            name = category if category not in names else f"{category}-status-{number}"
+            name = _held_provider_name(category, entry)
             if name in names:
-                name = next(
-                    f"status-adapter-{n}" for n in range(100) if f"status-adapter-{n}" not in names
-                )
+                raise RecallAdapterError("duplicate_name")
             loaded = LoadedAdapter(_UnavailableAdapter(name), entry.weight, entry.timeout_seconds)
         names.add(loaded.provider.name)
         result.append(loaded)

@@ -47,27 +47,64 @@ def _slow_segment() -> tuple[str, int]:
     return "", 0
 
 
+class ProbeGuard:
+    """One ``--watch`` loop's view of its retrieval probe (ruling M6).
+
+    The probe of a previous frame may still run after its deadline (a daemon
+    thread cannot be cancelled). While it runs, a later frame of the same loop
+    skips the probe instead of piling a second one on top of it, and reports
+    the plain deadline section. ``skipped`` counts those frames for
+    diagnostics only. Each watch loop owns one guard, so a stuck probe never
+    affects another caller in the same process.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._done: threading.Event | None = None
+        self.skipped = 0
+
+    def in_flight(self) -> bool:
+        with self._lock:
+            return self._done is not None and not self._done.is_set()
+
+    def track(self, done: threading.Event) -> None:
+        with self._lock:
+            self._done = done
+
+    def wait_idle(self, timeout: float) -> bool:
+        with self._lock:
+            done = self._done
+        return done is None or done.wait(timeout)
+
+
 def _collect_before(
-    root: Path, collector: Collector, until: float, delay_ms: int,
+    root: Path, collector: Collector, until: float, delay_ms: int, *,
+    guard: ProbeGuard | None = None,
 ) -> Section:
     timed_out = {"state": "degraded", "reasons": ["deadline"]}
     if time.monotonic() >= until:
         return timed_out
     completed: SimpleQueue[tuple[float, Section]] = SimpleQueue()
+    done = threading.Event()
 
     def collect() -> None:
-        if delay_ms:
-            time.sleep(delay_ms / 1000)
-        if time.monotonic() >= until:
-            return
+        # ``done`` is set before the result is published, so whoever receives
+        # the result never sees this probe as still in flight.
         try:
-            section = collector(root)
-        except TimeoutError:
-            section = timed_out
-        except (TypeError, ValueError):
-            section = {"state": "error", "reasons": ["corrupt"]}
-        except Exception:
-            section = {"state": "error", "reasons": ["unreadable"]}
+            if delay_ms:
+                time.sleep(delay_ms / 1000)
+            if time.monotonic() >= until:
+                return
+            try:
+                section = collector(root)
+            except TimeoutError:
+                section = timed_out
+            except (TypeError, ValueError):
+                section = {"state": "error", "reasons": ["corrupt"]}
+            except Exception:
+                section = {"state": "error", "reasons": ["unreadable"]}
+        finally:
+            done.set()
         completed.put((time.monotonic(), section))
 
     # A timed-out I/O call may finish later. It owns this queue and cannot
@@ -77,6 +114,8 @@ def _collect_before(
         worker.start()
     except RuntimeError:
         return {"state": "error", "reasons": ["unreadable"]}
+    if guard is not None:
+        guard.track(done)
     try:
         finished, section = completed.get(timeout=max(0, until - time.monotonic()))
     except Empty:
@@ -86,21 +125,34 @@ def _collect_before(
 
 def collect_overview(
     root: Path, *, probe: bool, deadline_ms: int = 5_000, runs: int = 20,
-    now: datetime | None = None,
+    now: datetime | None = None, probe_guard: ProbeGuard | None = None,
 ) -> tuple[dict[str, Any], int]:
     moment = (now or datetime.now(UTC)).astimezone(UTC)
     collectors = _section_collectors(runs=runs, now=moment)
     slow_name, delay_ms = _slow_segment()
     sections: dict[str, Section] = {}
-    deadline = time.monotonic() + deadline_ms / 1000
-    for index, (name, collector) in enumerate(collectors.items()):
-        if name == "retrieval" and not probe:
+    # Each collected segment gets an equal base share of the deadline, but the
+    # boundaries are cumulative: segment ``i`` must finish by ``(i + 1)`` shares
+    # after the start, so time an earlier segment did not use carries over to
+    # the next one instead of being split again (ruling M1). The last boundary
+    # is the overall deadline itself. An unprobed retrieval takes no share.
+    active = [name for name in collectors if probe or name != "retrieval"]
+    start = time.monotonic()
+    deadline = start + deadline_ms / 1000
+    share = (deadline - start) / max(1, len(active))
+    for name, collector in collectors.items():
+        if name not in active:
             sections[name] = {"state": "not_probed", "reasons": [], "data": {}}
             continue
-        started = time.monotonic()
-        remaining = max(0, deadline - started)
-        until = started + remaining / (len(collectors) - index)
-        section = _collect_before(root, collector, until, delay_ms if name == slow_name else 0)
+        position = active.index(name) + 1
+        until = deadline if position == len(active) else min(deadline, start + position * share)
+        delay = delay_ms if name == slow_name else 0
+        guard = probe_guard if name == "retrieval" else None
+        if guard is not None and guard.in_flight():
+            guard.skipped += 1
+            section: Section = {"state": "degraded", "reasons": ["deadline"]}
+        else:
+            section = _collect_before(root, collector, until, delay, guard=guard)
         state, reasons = section["state"], section["reasons"]
         sections[name] = {"state": state, "reasons": reasons}
         if reasons != ["deadline"]:
@@ -114,9 +166,10 @@ def collect_overview(
     overall = "error" if any(item["state"] == "error" for item in problems.values()) else (
         "degraded" if problems else "ok"
     )
-    reasons = sorted({
+    # Segment collection order, then each segment's own reason order (ruling I-2).
+    reasons = list(dict.fromkeys(
         f"{name}:{code}" for name, item in problems.items() for code in item["reasons"]
-    })
+    ))
     payload = {
         "schema": "status-overview/1",
         "generated_at": moment.isoformat(),

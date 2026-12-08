@@ -22,6 +22,15 @@ _PLACEHOLDERS = {
 }
 
 
+def _reasons(segment: dict[str, Any]) -> str:
+    text = " ".join(segment["reasons"])
+    data = segment.get("data")
+    # The retrieval probe marks an adapter entry that cannot be loaded.
+    if isinstance(data, dict) and data.get("error") == "config_error":
+        text += "（配置错误）"
+    return text
+
+
 def _display(value: object) -> str:
     return "（未知）" if value is None else str(value)
 
@@ -92,7 +101,7 @@ def _actions(segments: dict[str, Any]) -> Iterator[tuple[str, str]]:
         yield f"摘要截断率 {share}", "memfw conversations status"
     retrieval = segments["retrieval"]
     if retrieval["state"] == "degraded":
-        yield f"检索降级：{' '.join(retrieval['reasons'])}", "memfw status --full --probe"
+        yield f"检索降级：{_reasons(retrieval)}", "memfw status --full --probe"
 
 
 def render_overview(
@@ -112,7 +121,7 @@ def render_overview(
         output.append("\n" + title, style="bold")
         for name, label in sections:
             segment = segments[name]
-            state, reasons = segment["state"], " ".join(segment["reasons"])
+            state, reasons = segment["state"], _reasons(segment)
             if state == "error":
                 output.append(f"\n{label} 出错：{reasons}")
             elif state == "degraded":

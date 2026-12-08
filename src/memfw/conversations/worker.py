@@ -44,7 +44,7 @@ import os
 import re
 import sqlite3
 import time
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import closing, contextmanager
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime, timedelta
@@ -620,7 +620,6 @@ class WorkState:
                             connection,
                             expected_backend,
                             backend_spec,
-                            recent,
                             cutoff,
                         )
             except sqlite3.Error:
@@ -761,38 +760,63 @@ class WorkState:
         }
 
 
+def backend_in_use(expected: str, names: Iterable[str], recent_summaries: int) -> bool:
+    """The ``conversations.expect_backend`` rule shared by both status commands.
+
+    The expected backend is in use when it is one of the names the configured
+    backend goes by (its spec or its logical model name) and the last 24 hours
+    stored at least one summary for it. ``conversations status`` and
+    ``memfw status --full`` both decide ``backend_not_in_use`` here.
+    """
+    return expected in set(names) and recent_summaries > 0
+
+
 def _overview_backend_active(
     connection: sqlite3.Connection,
     expected: str,
     spec: str,
-    recent: Sequence[sqlite3.Row],
     cutoff: str,
 ) -> bool:
-    """Match stored worker activity without constructing a configured backend."""
+    """Feed :func:`backend_in_use` from stored facts, never building the backend.
+
+    ``conversations status`` builds the configured backend to learn its model
+    name and prompt version. The overview must not load a factory, so it reads
+    the name from the newest finished run instead: a ``running`` row holds only
+    a provisional report, so it is used only when no run has finished yet. A
+    run's name only speaks for the configured spec when its report stores that
+    ``backend_spec``; reports without one (older runs, ``running`` rows) can
+    still confirm the expected logical model name directly. Summaries are
+    counted by that model name, since the prompt version the backend speaks is
+    not stored.
+    """
     if spec == "extractive":
-        if expected != spec:
-            return False
-        model = spec
-    else:
-        if not recent or recent[0]["status"] != "ok":
-            return False
-        report = _status_run_report(recent[0]["report"], strict=True)
-        recorded = report.get("backend")
-        if not isinstance(recorded, str) or not recorded:
-            return False
-        factory = report.get("backend_spec")
-        if factory is not None and factory != spec:
-            return False
-        # Older reports can establish the logical model name. A factory
-        # alias needs a stored association to the actual run.
-        if expected != recorded and not (expected == spec and factory == spec):
-            return False
-        model = recorded
+        # Same inputs as ``conversations status`` with no backend configured.
+        row = connection.execute(
+            "SELECT COUNT(*) FROM summaries WHERE prompt_version = ? AND created_at >= ?",
+            (PROMPT_VERSION, cutoff),
+        ).fetchone()
+        return backend_in_use(expected, {"extractive"}, int(row[0]))
+    names = {spec}
+    recent = 0
     row = connection.execute(
-        "SELECT 1 FROM summaries WHERE model = ? AND created_at >= ? LIMIT 1",
-        (model, cutoff),
+        "SELECT report FROM runs"
+        f" ORDER BY status IS 'running', {_OVERVIEW_RUN_ORDER} LIMIT 1"
     ).fetchone()
-    return row is not None
+    report = _status_run_report(row["report"], strict=True) if row is not None else {}
+    recorded = report.get("backend")
+    factory = report.get("backend_spec")
+    if (
+        isinstance(recorded, str)
+        and recorded
+        and (factory == spec or (factory is None and recorded == expected))
+    ):
+        names.add(recorded)
+        count = connection.execute(
+            "SELECT COUNT(*) FROM summaries WHERE model = ? AND created_at >= ?",
+            (recorded, cutoff),
+        ).fetchone()
+        recent = int(count[0])
+    return backend_in_use(expected, names, recent)
 
 
 class EpisodeQueue:
@@ -1072,11 +1096,15 @@ class ConversationWorker:
             refused = str(getattr(self.backend, "refused", "") or "")
             if refused:
                 return self._degraded(report, stamp, refused)
+            provisional: dict[str, str] = {"backend": report.backend}
+            if self.backend_spec and self.backend_spec != "extractive":
+                # Lets status tie a run still in progress to the configured spec.
+                provisional["backend_spec"] = self.backend_spec
             with self.state.open() as connection:
                 connection.execute(
                     "INSERT INTO runs (run_id, started_at, status, report)"
                     " VALUES (?, ?, 'running', ?)",
-                    (report.run_id, stamp, json.dumps({"backend": report.backend})),
+                    (report.run_id, stamp, json.dumps(provisional)),
                 )
                 # A run that died mid-job left it running: retry it, unless it keeps dying.
                 connection.execute(

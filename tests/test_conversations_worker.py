@@ -832,3 +832,24 @@ def test_expect_backend_with_no_recent_summary_exits_nonzero(tmp_path: Path) -> 
     status = CliRunner().invoke(cli_app, ["conversations", "status", "--root", str(vault)])
     assert status.exit_code == 1
     assert json.loads(status.output)["degraded"] == "backend_not_in_use"
+
+
+def test_a_running_row_names_the_configured_backend_spec(tmp_path: Path) -> None:
+    seen: list[dict[str, Any]] = []
+    state = tmp_path / "data" / "work.sqlite"
+
+    class _Peek(FakeBackend):
+        def run(self, task: str, data: dict[str, Any], *, max_tokens: int) -> ModelReply:
+            if not seen:
+                with sqlite3.connect(state) as connection:
+                    row = connection.execute(
+                        "SELECT report FROM runs WHERE status = 'running'"
+                    ).fetchone()
+                seen.append(json.loads(row[0]))
+            return super().run(task, data, max_tokens=max_tokens)
+
+    worker = _worker(tmp_path, _Peek(), idle_minutes=0)
+    worker.backend_spec = "fake_module:factory"
+    worker.run()
+    # status ties a run still in progress to the configured spec.
+    assert seen == [{"backend": "fake", "backend_spec": "fake_module:factory"}]

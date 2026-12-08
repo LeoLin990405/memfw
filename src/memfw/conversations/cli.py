@@ -24,7 +24,7 @@ from .schedule import DEFAULT_INTERVAL, default_log_dir, render
 from .service import open_share, open_worker, read_config
 from .share import render_markdown
 from .store import ConversationError
-from .worker import LOCK_NAME, WorkState, run_lock, state_path
+from .worker import LOCK_NAME, WorkState, backend_in_use, run_lock, state_path
 
 app = typer.Typer(
     help="Shared, redacted conversation store: read, process, schedule", no_args_is_help=True
@@ -499,7 +499,7 @@ def status(
                 names = {configured.get("spec", ""), configured.get("name", "")}
                 version = str(configured.get("prompt_version") or PROMPT_VERSION)
             recent = int((result.get("summaries_24h") or {}).get(version, 0))
-            if expected not in names or recent <= 0:
+            if not backend_in_use(expected, names, recent):
                 result["degraded"] = "backend_not_in_use"
         typer.echo(_dump(result))
     except (ConversationError, MemfwError) as exc:

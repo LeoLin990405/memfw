@@ -154,3 +154,80 @@ def test_view_treats_an_absolute_working_directory_as_the_default_root(
     result = CliRunner().invoke(app, ["status", "--full", "--root", str(tmp_path)])
     assert result.exit_code == 0
     assert result.stdout.splitlines()[-1] == "候选 1 条待审，最旧 10 天 → memfw candidates-review"
+
+
+def _render(frame: dict[str, Any], *, custom_root: bool) -> str:
+    import io
+
+    from memfw.runtime.status_overview_view import render_overview
+
+    stream = io.StringIO()
+    render_overview(frame, stream=stream, custom_root=custom_root)
+    return stream.getvalue()
+
+
+def test_view_names_a_retrieval_config_error(frame: dict[str, Any]) -> None:
+    """M11: an adapter entry that cannot be loaded reads as a configuration error."""
+    frame["overall"] = {"state": "degraded", "reasons": ["retrieval:probe_failed"]}
+    frame["segments"]["retrieval"] = _section(
+        "degraded", ("probe_failed",), mode="empty", error="config_error",
+        health_reasons=["probe_failed"], elapsed_ms=7, by_source={}, by_provider={},
+    )
+    text = _render(frame, custom_root=False)
+    assert all(char == "\n" or char.isprintable() for char in text)
+    lines = text.splitlines()
+    assert lines[0] == "总体：degraded retrieval:probe_failed"
+    assert "检索 降级：probe_failed（配置错误）" in lines
+    assert lines[lines.index("需要你处理") + 1:] == [
+        "检索降级：probe_failed（配置错误） → memfw status --full --probe",
+    ]
+    assert "config_error" not in text
+
+    # Without the marker the plain reason code stays unchanged.
+    del frame["segments"]["retrieval"]["data"]["error"]
+    plain = _render(frame, custom_root=False)
+    assert "配置错误" not in plain
+    assert "检索 降级：probe_failed" in plain.splitlines()
+
+
+def test_view_adds_root_only_for_a_nondefault_root(frame: dict[str, Any]) -> None:
+    """M5: the action command carries ``--root <root>`` only for a non-default root."""
+    frame["segments"]["candidates"] = _section(pending_count=1, oldest_age_days=10)
+    action = "候选 1 条待审，最旧 10 天 → memfw candidates-review"
+    assert _render(frame, custom_root=False).splitlines()[-1] == action
+    assert _render(frame, custom_root=True).splitlines()[-1] == f"{action} --root <root>"
+
+
+@pytest.mark.parametrize(
+    ("root_args", "expected_suffix"),
+    [((), ""), (("--root", "."), ""), (("--root", "elsewhere"), " --root <root>")],
+)
+def test_cli_root_default_detection(
+    tmp_path: Path, frame: dict[str, Any], monkeypatch: pytest.MonkeyPatch,
+    root_args: tuple[str, ...], expected_suffix: str,
+) -> None:
+    """M5: no ``--root`` or ``--root`` equal to cwd is the default root."""
+    monkeypatch.chdir(tmp_path)
+    frame["segments"]["candidates"] = _section(pending_count=1, oldest_age_days=10)
+    monkeypatch.setattr(status_overview, "collect_overview", lambda *_a, **_kw: (frame, 0))
+    result = CliRunner().invoke(app, ["status", "--full", *root_args])
+    assert result.exit_code == 0, result.output
+    assert result.stdout.splitlines()[-1] == (
+        f"候选 1 条待审，最旧 10 天 → memfw candidates-review{expected_suffix}"
+    )
+
+
+def test_cli_root_through_a_symlink_to_cwd_is_the_default(
+    tmp_path: Path, frame: dict[str, Any], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """M5: ``--root`` naming the cwd through a symlink (``/tmp`` on macOS) adds no ``--root``."""
+    real = tmp_path / "real"
+    real.mkdir()
+    link = tmp_path / "link"
+    link.symlink_to(real, target_is_directory=True)
+    monkeypatch.chdir(real)
+    frame["segments"]["candidates"] = _section(pending_count=1, oldest_age_days=10)
+    monkeypatch.setattr(status_overview, "collect_overview", lambda *_a, **_kw: (frame, 0))
+    result = CliRunner().invoke(app, ["status", "--full", "--root", str(link)])
+    assert result.exit_code == 0, result.output
+    assert result.stdout.splitlines()[-1] == "候选 1 条待审，最旧 10 天 → memfw candidates-review"

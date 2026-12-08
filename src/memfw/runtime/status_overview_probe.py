@@ -131,11 +131,31 @@ def _by_source(
     return projected
 
 
+def _without_semantic_source(mode: str, raw: list[Any]) -> tuple[str, list[Any]]:
+    """Drop ``semantic_unavailable`` when no semantic source is configured.
+
+    Without it, an empty FTS reply is an ordinary ``no_match`` and a reply with
+    hits is ``full`` unless another reason still degrades it.
+    """
+
+    kept = [code for code in raw if code != "semantic_unavailable"]
+    degrading = any(
+        isinstance(code, str)
+        and _REASON_CLASSES.get(code.partition(":")[0]) in ("yes", "fallback")
+        for code in kept
+    )
+    if degrading:
+        return mode, kept
+    kept = ["no_match" if code == "empty_degraded" else code for code in kept]
+    return ("full" if mode == "degraded" else mode), list(dict.fromkeys(kept))
+
+
 def collect_retrieval(root: Path) -> dict[str, Any]:
     """Run one opt-in diagnostic recall and discard its hits and identifying details."""
 
     started = time.monotonic()
     config_error: str | None = None
+    semantic: str | None = None
     try:
         settings = resolve_settings(usage_signal=False, record_access=False)
         runtime = build_runtime(
@@ -158,9 +178,14 @@ def collect_retrieval(root: Path) -> dict[str, Any]:
         mode, raw = health.get("mode"), health.get("reasons")
         if mode not in MODES or not isinstance(raw, list):
             raise ValueError("invalid health")
-        reasons = _reason_heads(raw)
         metrics = payload.get("recall_metrics")
         configured = runtime.diagnostic_provider_names
+        if runtime.embedder is None and not configured:
+            # Ruling Q-probe-healthy: no semantic source is configured, so
+            # its absence is information (``semantic: none``), not a fault.
+            semantic = "none"
+            mode, raw = _without_semantic_source(mode, raw)
+        reasons = _reason_heads(raw)
 
         def public_name(name: str) -> str:
             return _public_source(name, configured)
@@ -196,6 +221,8 @@ def collect_retrieval(root: Path) -> dict[str, Any]:
         "by_source": by_source,
         "by_provider": by_provider,
     }
+    if semantic is not None:
+        report["semantic"] = semantic
     if config_error is not None:
         report["error"] = config_error
     return report

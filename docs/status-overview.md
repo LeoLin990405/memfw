@@ -15,26 +15,41 @@ The probe loads `vault.yaml` `runtime.recall.adapters` with the loader that
 A configured adapter therefore receives the synthetic query once, so its
 factory and lookup must not write to the vault. Bundled adapters whose lookup
 can write are not imported. These are BM25S, PageIndex outside `mode: titles`,
-and QMD or Qdrant when catalog admission is enabled. They are reported as
-`source_degraded:<category>`. An entry that cannot be loaded, such as a
-module that cannot be imported or a missing factory, stops the probe as
-`two_stage` does. The retrieval segment is then `degraded` with
-`probe_failed`, and `data.error` is `config_error`. An empty vault without an
-FTS index reports retrieval `degraded` and exits with code 1.
+and QMD or Qdrant when catalog admission is enabled. An entry belongs to a
+bundled adapter by the top-level package of its spec, so
+`memfw_adapter_bm25s.provider:factory` is held back like
+`memfw_adapter_bm25s:factory`. When the installed adapter registrations cannot
+be read or verified, every bundled adapter package is held back. A held entry
+still gets the checks `two_stage` can make without importing it: its provider
+name must be valid and unique. It is then reported as
+`source_degraded:<name>`. An entry that cannot be loaded, such as a
+module that cannot be imported, a missing factory or a duplicate provider
+name, stops the probe as `two_stage` does. The retrieval segment is then
+`degraded` with `probe_failed`, and `data.error` is `config_error`. An empty
+vault without an FTS index reports retrieval `degraded` and exits with code 1.
+When the FTS index answers and no semantic source is configured (no embedder
+and no recall adapter), the missing semantic side is not a degradation:
+retrieval is `ok` and `data.semantic` is `"none"`.
 
 `--deadline-ms` accepts integers from 1 through 60000 and defaults to 5000.
-The clock starts with section collection, after CLI startup. Each section
-gets the remaining time divided by the number of remaining sections. The
+The clock starts with section collection, after CLI startup. Each collected
+section gets an equal base share of the deadline (an unprobed retrieval takes
+no share). The boundaries are cumulative: section *i* must finish within *i*
+shares of the start, so time an earlier section leaves unused carries over to
+the next ones. The last section runs to the overall deadline. The
 order is memories, conversations, notes, tiers, catalog, candidates,
 retrieval and cost. A timed-out operation may finish in its daemon thread
 after its result has been discarded. The process can exit without joining it.
 The elapsed process budget allows up to two additional seconds for startup
 and output.
 
-`--runs` accepts integers from 1 through 100 and defaults to 20. The four
-overview options `--probe`, `--deadline-ms`, `--runs` and `--watch` require
-`--full`. A status argument error emits one stderr line, `error: <code>`,
-with exit code 2. The codes are `requires_full`, `invalid_deadline_ms`,
+`--runs` accepts integers from 1 through 100 and defaults to 20. Numeric
+values must be ASCII digits only (no `_`, full-width digits or surrounding
+spaces). The four overview options `--probe`, `--deadline-ms`, `--runs` and
+`--watch` require `--full`. When the arguments include `--full` or one of
+these options, a status argument error emits one stderr line,
+`error: <code>`, with exit code 2. Other argument errors keep the standard
+usage message of plain `memfw status`. The codes are `requires_full`, `invalid_deadline_ms`,
 `invalid_runs`, `invalid_watch`, `invalid_now` and `invalid_status_arguments`.
 
 ## Output fields
@@ -105,10 +120,19 @@ provider names or source categories. Unrecognized job and error labels
 are grouped under `other`.
 The diagnostic uses committed, stable database files. If a pending SQLite
 journal prevents a stable read without filesystem writes, that reader reports
-`unreadable`. The notes segment reports `error` with `corrupt` when it cannot
-open or validate its index, including an index whose vector extension is
-unavailable. The collector opens stable snapshots without checkpointing.
+`unreadable`. The notes segment reports `error` with `corrupt` when its index
+cannot be opened or parsed. A pending `-wal` or `-journal`, a source that
+changes during the read, or an unavailable sqlite-vec reader reports
+`degraded` with `unreadable`. The collector opens stable snapshots without
+checkpointing.
 A custom summary backend is checked against recent run and summary identity.
+The conversations segment and `memfw conversations status` share one
+`backend_not_in_use` rule: the expected backend matches a configured or
+recorded name and has summaries from the last 24 hours. A run that is still
+`running` is skipped when the latest finished run is available, and a
+`degraded` latest run does not by itself mean the backend is not in use.
+Backend ids hide Google-style API keys (`AIza…`) as `other`, and `host:port`
+forms and `127.x` shorthand addresses as `<host>`.
 New worker reports record their factory alias in the local database.
 Older reports can establish the logical model name. A factory alias requires
 a report that identifies its producer.
@@ -126,7 +150,9 @@ a report that identifies its producer.
 
 The top-level `overall.state` is the worst section state, treating `absent`,
 `unknown` and `not_probed` as neutral. `overall.reasons` lists unique
-`<segment>:<code>` values from degraded and errored sections in lexical order.
+`<segment>:<code>` values from degraded and errored sections in segment
+collection order (memories, conversations, notes, tiers, catalog, candidates,
+retrieval, cost), keeping each segment's own reason order.
 
 | Overall | Exit |
 | --- | ---: |
@@ -161,17 +187,20 @@ Retrieval `data.health_reasons`, `data.by_provider` and `data.by_source` use the
 | Empty and informational | `access_not_recorded`, `all_sources_failed`, `empty_degraded`, `keyword_only`, `no_match`, `page_empty`, `withheld`, `withheld_only` |
 
 An empty synthetic lookup with healthy sources is OK. The overall probe keeps
-the public recall health signal. For example, a lexical lookup can report
-`empty` with `no_match` in its source category while the overall probe
-reports `semantic_unavailable` because an embedder is absent.
+the public recall health signal, except that `semantic_unavailable` is dropped
+when no semantic source is configured (`data.semantic: "none"`); an empty
+reply is then `no_match` instead of `empty_degraded`. When an embedder or a
+recall adapter is configured, a missing semantic answer still degrades the
+probe.
 
 ## Human-readable view
 
 The view starts with `总体：<state>` and an optional list of reasons. The
 `记忆` block holds memories, candidates, tiers and retrieval. The `知识库`
 block holds notes and catalog. The `模型处理` block holds conversation and
-cost data. The `需要你处理` block shows applicable actions in the following
-order. Each command is text. For a non-default vault, the command includes
+cost data. A retrieval adapter configuration error (`data.error:
+config_error`) is shown as `（配置错误）` after its reason code. The `需要你处理`
+block shows applicable actions in the following order. Each command is text. For a non-default vault, the command includes
 `--root <root>`.
 
 | Rule | Trigger | Command |
@@ -192,11 +221,17 @@ Use `memfw status --full --watch 5` for a five-second frame interval. A bare
 The interval starts at the beginning of each frame. Each view frame begins
 with `memfw status <generated_at>`. With `--json`, each frame is one compact
 JSON line. The command flushes each completed frame. Adding `--probe`
-requests one probe per frame.
+requests one probe per frame. A frame does not start a new probe while the
+previous frame's probe is still running; that frame reports retrieval as
+`degraded` with `deadline`.
 
-SIGINT and SIGTERM finish the current frame and exit with code 0. Test
+SIGINT and SIGTERM finish the current frame and exit with code 0. The
+handlers are installed as soon as the command knows it is in watch mode, so a
+signal before the first frame also exits with code 0 and no output. Test
 runs can stop automatically after a positive number of frames with
-`MEMFW_TESTING=1 MEMFW_STATUS_WATCH_FRAMES=<n>`.
+`MEMFW_TESTING=1 MEMFW_STATUS_WATCH_FRAMES=<n>`. With `MEMFW_TESTING=1`,
+`MEMFW_STATUS_WATCH_READY_FILE=<path>` makes the command create that file
+after installing its handlers and wait for a signal before the first frame.
 
 ## Synthetic example
 

@@ -155,7 +155,11 @@ def _read_notes(root: Path) -> dict[str, Any] | None:
 def collect_notes(root: Path) -> dict[str, Any]:
     try:
         fields = _read_notes(root)
-    except (StatusDatabaseUnavailable, ImportError, OSError, ValueError, sqlite3.Error):
+    except (StatusDatabaseUnavailable, ImportError):
+        # Pending -wal/-journal state, a source changing mid-read or a
+        # missing sqlite-vec reader is reduced availability, not corruption.
+        return {"state": "degraded", "reasons": ["unreadable"]}
+    except (OSError, ValueError, sqlite3.Error):
         return {"state": "error", "reasons": ["corrupt"]}
     return (
         {"state": "absent", "reasons": []}

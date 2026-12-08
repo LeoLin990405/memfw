@@ -82,7 +82,7 @@ def test_watch_frames_share_one_read_only_overview_each(
 
     def probe(_runtime: Runtime, query: str, **_kwargs: Any) -> dict[str, Any]:
         probes.append(query)
-        return {"retrieval_health": {"mode": "degraded", "reasons": ["semantic_unavailable"]}}
+        return {"retrieval_health": {"mode": "degraded", "reasons": ["semantic_partial"]}}
 
     def snapshot() -> dict[Path, tuple[int, bytes | None]]:
         return {
@@ -181,6 +181,70 @@ app(prog_name="memfw")
     assert json.loads(stdout)["generated_at"] == NOW
 
 
+@pytest.mark.parametrize("signum", [signal.SIGINT, signal.SIGTERM])
+def test_signal_before_first_frame_exits_zero_without_traceback(
+    tmp_path: Path, signum: int,
+) -> None:
+    """Ruling M4: the handlers are in place from the command's entry.
+
+    The gated hook holds the child right after the handlers are installed,
+    before the overview modules are imported or any frame is drawn, and
+    announces that through a file, so the signal lands in that window
+    without depending on timing or load.
+    """
+    root = tmp_path / "vault"
+    Repository(root).init()
+    ready = tmp_path / "handlers-installed"
+    with subprocess.Popen(
+        [
+            sys.executable, "-c", "from memfw.cli import app; app(prog_name='memfw')",
+            "--now", NOW, "status", "--full", "--json", "--watch", "5", "--root", str(root),
+        ],
+        env={
+            "HOME": str(tmp_path / "home"),
+            "TMPDIR": str(tmp_path),
+            "MEMFW_TESTING": "1",
+            "MEMFW_STATUS_WATCH_READY_FILE": str(ready),
+        },
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    ) as process:
+        try:
+            until = time.monotonic() + 30
+            while not ready.exists() and process.poll() is None and time.monotonic() < until:
+                time.sleep(0.01)
+            assert ready.exists(), "the child did not reach the installed handlers"
+            process.send_signal(signum)
+            process.send_signal(signum)
+            stdout, stderr = process.communicate(timeout=10)
+        finally:
+            if process.poll() is None:
+                process.kill()
+    assert process.returncode == 0
+    assert stderr == ""
+    assert stdout == ""
+
+
+def test_pre_frame_hold_is_gated_by_memfw_testing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from memfw.runtime.status_overview_watch import WatchSignals
+
+    ready = tmp_path / "ready"
+    monkeypatch.setenv("MEMFW_STATUS_WATCH_READY_FILE", str(ready))
+    for testing in (None, "0", "true"):
+        if testing is None:
+            monkeypatch.delenv("MEMFW_TESTING", raising=False)
+        else:
+            monkeypatch.setenv("MEMFW_TESTING", testing)
+        started = time.monotonic()
+        WatchSignals().hold_for_tests()
+        assert time.monotonic() - started < 1
+        assert not ready.exists()
+
+
 def test_watch_flushes_to_pipe_and_ignores_ungated_frame_limit(tmp_path: Path) -> None:
     root = tmp_path / "vault"
     Repository(root).init()
@@ -193,6 +257,7 @@ def test_watch_flushes_to_pipe_and_ignores_ungated_frame_limit(tmp_path: Path) -
             "HOME": str(tmp_path / "home"),
             "TMPDIR": str(tmp_path),
             "MEMFW_STATUS_WATCH_FRAMES": "1",
+            "MEMFW_STATUS_WATCH_READY_FILE": str(tmp_path / "ungated-ready"),
             "FORCE_COLOR": "1",
             "TERM": "xterm-256color",
         },
@@ -217,3 +282,4 @@ def test_watch_flushes_to_pipe_and_ignores_ungated_frame_limit(tmp_path: Path) -
     assert stderr == ""
     assert "需要你处理" in stdout
     assert "memfw status " not in stdout
+    assert not (tmp_path / "ungated-ready").exists()

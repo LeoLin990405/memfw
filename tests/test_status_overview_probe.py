@@ -74,6 +74,7 @@ def test_uses_public_recall_once_and_publishes_only_safe_health(vault, monkeypat
             },
             "other": {"mode": "full", "reasons": [], "elapsed_ms": 2},
         },
+        "semantic": "none",
     }
     assert isinstance(report["elapsed_ms"], (int, float))
     assert report["elapsed_ms"] >= 0
@@ -402,9 +403,12 @@ def test_healthy_lexical_source_reports_an_empty_synthetic_lookup(vault):
     MemoryIndex(vault.index_path).rebuild(vault)
     report = collect_retrieval(vault.root)
     assert report["mode"] == "empty"
-    # The overall public signal includes a missing embedder. The FTS source
-    # itself answered the query successfully with no matches.
-    assert "semantic_unavailable" in report["health_reasons"]
+    # Ruling Q-probe-healthy: with no semantic source configured, the missing
+    # embedder is information (semantic: none), not a degradation. The FTS
+    # source itself answered the query successfully with no matches.
+    assert "semantic_unavailable" not in report["health_reasons"]
+    assert report["semantic"] == "none"
+    assert report["state"] == "ok"
     assert report["by_source"]["memory"]["mode"] == "empty"
     assert report["by_source"]["memory"]["reasons"] == ["no_match"]
 
@@ -445,3 +449,261 @@ def test_probe_never_uses_unverifiable_adapter_metadata(tmp_path, monkeypatch, m
     assert caught.value.code == "not_importable"
     # The operator's spec goes through the two_stage loader, never the metadata's.
     assert imported == ["synthetic_unverified:factory"]
+
+
+# --- r5: I-1 (package-level hold, fail closed), M2, Q-probe-healthy -------------
+
+
+def _home_and_vault_snapshot(home: Path, root: Path) -> dict:
+    """Every file under the isolated HOME adapters store and the vault."""
+
+    store = home / ".local" / "share" / "memfw" / "adapters"
+    return {
+        "adapters": {
+            str(path.relative_to(store)): path.read_bytes()
+            for path in store.rglob("*") if path.is_file()
+        } if store.exists() else None,
+        "store_dirs": sorted(
+            str(path.relative_to(store)) for path in store.rglob("*")
+        ) if store.exists() else None,
+        "vault": _snapshot(root),
+    }
+
+
+def _adapters_yaml(vault, entries: list[dict]) -> None:
+    import yaml
+
+    config = vault.read_config()
+    config["runtime"] = {"recall": {"adapter_mode": "on", "adapters": entries}}
+    vault.config_path.write_text(yaml.safe_dump(config), encoding="utf-8")
+
+
+@pytest.fixture
+def isolated_home(tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    for key in ("XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME", "MEMFW_ADAPTER_HOME"):
+        monkeypatch.delenv(key, raising=False)
+    return home
+
+
+@pytest.mark.parametrize(
+    "factory",
+    [
+        "memfw_adapter_bm25s:factory",
+        "memfw_adapter_bm25s.provider:factory",
+        "memfw_adapter_bm25s.provider:BM25SProvider",
+    ],
+)
+def test_bm25s_is_held_by_package_whatever_the_spec_spelling(
+    vault, isolated_home, monkeypatch, factory,
+):
+    """I-1: an alias spec of a bundled write-path package is never imported."""
+
+    from memfw.runtime import recall_adapters
+
+    for module in [name for name in sys.modules if name.startswith("memfw_adapter_bm25s")]:
+        monkeypatch.delitem(sys.modules, module)
+    imported: list[str] = []
+    real_import = recall_adapters.import_factory
+
+    def tracking(spec):
+        imported.append(spec)
+        return real_import(spec)
+
+    monkeypatch.setattr(recall_adapters, "import_factory", tracking)
+    _adapters_yaml(vault, [{"factory": factory}])
+    MemoryIndex(vault.index_path).rebuild(vault)
+
+    before = _home_and_vault_snapshot(isolated_home, vault.root)
+    report = collect_retrieval(vault.root)
+    assert imported == []
+    assert not any(name.startswith("memfw_adapter_bm25s") for name in sys.modules)
+    assert report["reasons"] == ["source_degraded:bm25s"]
+    assert report["by_provider"]["bm25s"]["reasons"] == ["all_sources_failed", "source_unavailable"]
+    assert "error" not in report
+    assert _home_and_vault_snapshot(isolated_home, vault.root) == before
+
+
+@pytest.mark.parametrize("failure", ["raises", "skipped", "foreign"])
+@pytest.mark.parametrize(
+    ("factory", "options", "public"),
+    [
+        ("memfw_adapter_bm25s:factory", {}, "bm25s"),
+        ("memfw_adapter_pageindex:factory", {"mode": "titles"}, "pageindex"),
+        ("memfw_adapter_qmd:notes_factory", {"endpoint": "http://127.0.0.1:9/mcp"}, "qmd-notes"),
+    ],
+)
+def test_unverifiable_registrations_fail_closed(
+    vault, isolated_home, monkeypatch, failure, factory, options, public,
+):
+    """I-1: unreadable or skipped adapter metadata holds every bundled package back."""
+
+    from importlib.metadata import EntryPoint
+
+    from memfw.runtime import recall_adapters
+
+    if failure == "raises":
+        def points(**_kwargs):
+            raise OSError("metadata unreadable")
+    elif failure == "skipped":
+        def points(**_kwargs):
+            return []
+    else:
+        def points(**_kwargs):
+            # Registered under the bundled names by some other distribution.
+            return [
+                EntryPoint(name=name, value=f"elsewhere_{name.replace('-', '_')}:SPEC",
+                           group="memfw.adapters")
+                for name in recall_adapters._PROBE_REGISTRATIONS
+            ]
+
+    def unexpected(*_args, **_kwargs):
+        pytest.fail("probe imported a bundled package it could not verify")
+
+    monkeypatch.setattr(recall_adapters, "entry_points", points)
+    monkeypatch.setattr(recall_adapters, "import_factory", unexpected)
+    _adapters_yaml(vault, [{"factory": factory, "options": options}])
+    MemoryIndex(vault.index_path).rebuild(vault)
+
+    before = _home_and_vault_snapshot(isolated_home, vault.root)
+    report = collect_retrieval(vault.root)
+    assert report["reasons"] == [f"source_degraded:{public}"]
+    assert report["state"] == "degraded"
+    assert _home_and_vault_snapshot(isolated_home, vault.root) == before
+
+
+def test_bm25s_probe_writes_nothing_under_home_end_to_end(vault, isolated_home, tmp_path):
+    """I-1 through the CLI: neither the adapters store nor the vault changes."""
+
+    import os
+    import subprocess
+
+    _adapters_yaml(vault, [
+        {"factory": "memfw_adapter_bm25s.provider:factory"},
+        {"factory": "memfw_adapter_bm25s:factory", "options": {"name": "bm25s-two"}},
+    ])
+    MemoryIndex(vault.index_path).rebuild(vault)
+    env = {
+        key: value for key, value in os.environ.items()
+        if "proxy" not in key.lower() and not key.startswith("MEMFW_")
+    }
+    env.update(HOME=str(isolated_home), TMPDIR=str(tmp_path), PYTHONWARNINGS="ignore")
+    before = _home_and_vault_snapshot(isolated_home, vault.root)
+    result = subprocess.run(
+        [sys.executable, "-c", "from memfw.cli import app; app(prog_name='memfw')",
+         "status", "--full", "--probe", "--json", "--root", str(vault.root)],
+        env=env, capture_output=True, text=True, timeout=120, check=False,
+    )
+    assert result.returncode == 1, result.stderr
+    payload = json.loads(result.stdout)
+    retrieval = payload["segments"]["retrieval"]
+    assert retrieval["reasons"] == ["source_degraded:bm25s", "source_degraded:bm25s-two"]
+    assert _home_and_vault_snapshot(isolated_home, vault.root) == before
+
+
+@pytest.mark.parametrize(
+    ("entries", "code"),
+    [
+        (
+            [{"factory": "memfw_adapter_bm25s:factory"},
+             {"factory": "memfw_adapter_bm25s.provider:factory"}],
+            "duplicate_name",
+        ),
+        (
+            [{"factory": "memfw_adapter_bm25s:factory", "options": {"name": "Bad Name"}}],
+            "factory_error",
+        ),
+        (
+            [{"factory": "memfw_adapter_bm25s:factory", "options": {"name": 7}}],
+            "factory_error",
+        ),
+    ],
+)
+def test_held_entries_keep_two_stage_config_errors(vault, monkeypatch, entries, code):
+    """M2: a held entry still fails closed where two_stage would, without importing it."""
+
+    from memfw.runtime import recall_adapters
+
+    def unexpected(*_args, **_kwargs):
+        pytest.fail("probe imported a held adapter")
+
+    monkeypatch.setattr(recall_adapters, "import_factory", unexpected)
+    _adapters_yaml(vault, entries)
+    MemoryIndex(vault.index_path).rebuild(vault)
+    report = collect_retrieval(vault.root)
+    assert report["reasons"] == ["probe_failed"]
+    assert report["error"] == "config_error"
+    assert report["state"] == "degraded"
+    assert code  # the public token is config_error; the code is the loader's
+
+
+def test_held_placeholder_names_are_never_other(vault, monkeypatch):
+    """M2: placeholders carry the name two_stage would use, never a renamed ``other``."""
+
+    from memfw.runtime import recall_adapters
+
+    monkeypatch.setattr(
+        recall_adapters, "import_factory",
+        lambda *_a, **_k: pytest.fail("probe imported a held adapter"),
+    )
+    _adapters_yaml(vault, [
+        {"factory": "memfw_adapter_bm25s:factory"},
+        {"factory": "memfw_adapter_bm25s:factory", "options": {"name": "bm25s-notes"}},
+    ])
+    MemoryIndex(vault.index_path).rebuild(vault)
+    report = collect_retrieval(vault.root)
+    assert sorted(report["by_provider"]) == ["bm25s", "bm25s-notes", "fts"]
+    assert "source_degraded:other" not in report["reasons"]
+
+
+def test_fts_without_any_semantic_source_is_healthy(vault):
+    """Q-probe-healthy: FTS answers and nothing semantic is configured -> ok, semantic none."""
+
+    MemoryIndex(vault.index_path).rebuild(vault)
+    report = collect_retrieval(vault.root)
+    assert report["state"] == "ok"
+    assert report["reasons"] == []
+    assert report["semantic"] == "none"
+    assert report["mode"] == "empty"
+    assert "semantic_unavailable" not in report["health_reasons"]
+    assert "empty_degraded" not in report["health_reasons"]
+    assert report["by_provider"]["fts"]["reasons"] == ["no_match"]
+
+
+def test_no_fts_index_stays_degraded_with_semantic_none(vault):
+    """Q-probe-exit is unchanged: no FTS index is degraded even without semantic sources."""
+
+    report = collect_retrieval(vault.root)
+    assert report["state"] == "degraded"
+    assert report["reasons"] == ["source_degraded:fts"]
+    assert report["semantic"] == "none"
+
+
+def test_configured_semantic_source_keeps_its_degradation(vault, monkeypatch):
+    """Q-probe-healthy applies only when no semantic source is configured."""
+
+    from memfw.notes.index import HashEmbeddingProvider
+    from memfw.runtime.settings import resolve_settings
+
+    monkeypatch.setattr(
+        "memfw.runtime.status_overview_probe.resolve_settings",
+        lambda **kwargs: resolve_settings(embedder=HashEmbeddingProvider(), **kwargs),
+    )
+    MemoryIndex(vault.index_path).rebuild(vault)
+    report = collect_retrieval(vault.root)
+    assert "semantic" not in report
+
+
+def test_fts_hit_without_semantic_source_is_full():
+    """A reply with hits and no other degrading reason is ``full``, not ``degraded``."""
+
+    from memfw.runtime.status_overview_probe import _without_semantic_source
+
+    assert _without_semantic_source("degraded", ["semantic_unavailable", "keyword_only"]) == (
+        "full", ["keyword_only"],
+    )
+    assert _without_semantic_source(
+        "empty", ["empty_degraded", "semantic_unavailable", "source_timeout:x"],
+    ) == ("empty", ["empty_degraded", "source_timeout:x"])

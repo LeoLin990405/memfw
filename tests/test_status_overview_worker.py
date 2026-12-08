@@ -243,3 +243,46 @@ def test_wal_mode_leaves_files_unchanged(vault: tuple[Path, WorkState]) -> None:
         "last_7_days": {"tokens": None, "cost_usd": None},
         "by_backend": {},
     }
+
+
+GOOGLE_KEY = "AIza" + "SyA0123456789abcdefghijklmnopqrstu"
+
+
+@pytest.mark.parametrize(
+    ("raw", "shown"),
+    [
+        (GOOGLE_KEY, "other"),
+        (f"gemini:{GOOGLE_KEY}", "other"),
+        (f"gemini/{GOOGLE_KEY}", "other"),
+        ("ollama:gen8:11434", "<host>"),
+        ("gen8:11434", "<host>"),
+        ("ollama:gen8:80", "<host>"),
+        ("127.1", "<host>"),
+        ("ollama:127.1", "<host>"),
+        ("ollama:127.0.1:11434", "<host>"),
+        ("deepseek:deepseek-flash", "deepseek:deepseek-flash"),
+        ("extractive", "extractive"),
+        ("memfw_adapter_deepseek:factory", "memfw_adapter_deepseek:factory"),
+        ("qwen:2.5", "qwen:2.5"),
+        ("gemma:2", "gemma:2"),
+        ("llama3:8b", "llama3:8b"),
+        ("Aizawa-model", "Aizawa-model"),
+    ],
+)
+def test_backend_ids_hide_keys_ports_and_loopback_shorthand(raw: str, shown: str) -> None:
+    from memfw.conversations.worker import _overview_backend_id
+
+    assert _overview_backend_id(raw) == shown
+
+
+def test_cost_by_backend_hides_a_host_port_backend(vault: tuple[Path, WorkState]) -> None:
+    from memfw.runtime.status_overview_worker import collect_cost
+
+    root, work = vault
+    report = RunReport(backend="ollama:gen8:11434").as_dict()
+    report["backend_usage"] = {"tokens_in": 1, "tokens_out": 2, "cost_usd": 0.0}
+    with work.open() as connection:
+        _run(connection, "run-000000000001", datetime.now(UTC) - timedelta(minutes=1), report)
+    result = collect_cost(root)
+    assert list(result["by_backend"]) == ["<host>"]
+    assert "gen8" not in json.dumps(result)
