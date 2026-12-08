@@ -50,7 +50,18 @@ projections out of the vault; see the 0.4.0
   `backend_not_in_use` by both commands.
 - `memfw status --full --watch`: a SIGINT or SIGTERM that arrives during
   interpreter start-up or CLI import, before the command has parsed its
-  arguments, still gets Python's default handling.
+  arguments, still gets Python's default handling. The window grows with
+  machine load (several seconds under heavy load).
+- `memfw status --full`: backend ids show single-label host names (`nas`,
+  `nas:22`) as written, because a general rule cannot tell them from model
+  names; a context-length tag such as `llama3:8192` reads as `<host>`.
+- `memfw status --full --probe`: output a configured adapter itself writes to
+  stdout or stderr while it is built or queried is not captured and can mix
+  into the command's output.
+- `memfw status --full --probe` with PageIndex in `mode: titles`: the
+  adapter tightens an existing `index_dir` that others can read to `0700`
+  when it opens it, as it does for `memfw search --mode two_stage`. Contents
+  are not changed; the directory is outside the vault.
 
 ## [0.8.1] — 2026-12-03
 

@@ -155,6 +155,9 @@ newest 200 runs.
 Backend ids hide Google-style API keys (`AIza…`) as `other`, and `host:port`
 forms (ports 80 and 443, or 1024 and above except year-like numbers, or any
 port after a dotted host) and `127.x` shorthand addresses as `<host>`.
+Single-label host names (`nas`, `nas:22`) cannot be told apart from model
+names by a general rule and are shown as written; a context-length tag such
+as `llama3:8192` reads as `<host>`.
 New worker reports record their factory alias in the local database.
 Older reports can establish the logical model name. A factory alias requires
 a report that identifies its producer.
@@ -244,7 +247,8 @@ The interval starts at the beginning of each frame. Each view frame begins
 with `memfw status <generated_at>`. With `--json`, each frame is one compact
 JSON line. The command flushes each completed frame. Adding `--probe`
 requests one probe per frame. A frame does not start a new probe while the
-previous frame's probe is still running; that frame reports retrieval as
+previous frame's probe is still running, including an adapter search that
+the probe started and stopped waiting for; that frame reports retrieval as
 `degraded` with `deadline`.
 
 SIGINT and SIGTERM finish the current frame and exit with code 0. The
