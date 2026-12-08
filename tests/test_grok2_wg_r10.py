@@ -19,6 +19,7 @@ import pytest
 import yaml
 from memfw_catalog.registration import record_projection
 from memfw_catalog.store import create_schema
+
 from memfw.core.models import Layer
 from memfw.core.repository import Repository
 from memfw.mcp.server import Gateway
