@@ -1037,6 +1037,7 @@ class _PublishMarker:
     interim_sidecar_sha256: str | None
     privacy: str | None
     replaces: str | None
+    ledger_count_before: int
 
 
 def _marker_sha(raw: Mapping[str, Any], key: str, *, optional: bool) -> str | None:
@@ -1095,6 +1096,16 @@ def _parse_publish_marker(
     old_note_sha = _marker_sha(raw, "old_note_sha256", optional=True)
     if not legacy and target_existed_before != (old_note_sha is not None):
         raise OcrIngestError(PUBLISH_CONFLICT, exit_code=1)
+    # Only ledger records appended after the marker was written can be this
+    # publish's commit (r3, I-A): an identical earlier approval of the same
+    # bytes (``add --force`` of the same file) must not count as one.
+    count_before = raw.get("ledger_count_before")
+    if isinstance(count_before, bool) or not isinstance(count_before, int):
+        if not legacy:
+            raise OcrIngestError(PUBLISH_CONFLICT, exit_code=1)
+        count_before = 0
+    if count_before < 0:
+        raise OcrIngestError(PUBLISH_CONFLICT, exit_code=1)
     return _PublishMarker(
         path=path,
         note_sha256=str(_marker_sha(raw, "note_sha256", optional=False)),
@@ -1108,6 +1119,7 @@ def _parse_publish_marker(
         ),
         privacy=privacy if isinstance(privacy, str) else None,
         replaces=replaces if isinstance(replaces, str) else None,
+        ledger_count_before=count_before,
     )
 
 
@@ -1155,13 +1167,17 @@ def _recover_interrupted_publish(
             raise OcrIngestError(PUBLISH_CONFLICT, exit_code=1)
 
     ledger = read_ledger(candidates_path)
+    if marker.ledger_count_before > len(ledger):
+        # The ledger is append-only under the candidates lock; a shorter one
+        # than the marker saw was rewritten behind our back.  Stop.
+        raise OcrIngestError(PUBLISH_CONFLICT, exit_code=1)
     committed = any(
         rec.get("event") == "approved"
         and rec.get("id") == cid
         and rec.get("path") == rel
         and rec.get("note_sha256") == marker.note_sha256
         and rec.get("source_sha256") == marker.source_sha256
-        for rec in ledger
+        for rec in ledger[marker.ledger_count_before :]
     )
 
     rec_dest_fd = _verify_existing_dest_prefix(notes_root_fd, dest_segments, error_code=UNSAFE_DEST)

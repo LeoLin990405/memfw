@@ -1,0 +1,236 @@
+"""r3 regressions for memfw-ocr-ingest approve/reject (audit claude-082-audit-ocr-r2).
+
+I-A: the recovery commit check must only look at ledger records appended after
+the publish marker was written.  ``add --force`` of the same file gives
+byte-identical note bytes, so an earlier approval of the same note must not be
+taken as this publish's commit.
+
+Kills are real ``os._exit(137)`` in a child process (no ``except``/``finally``
+runs).  All data here is synthetic.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from tests.test_adapter_ocr_ingest_r2_publish import (
+    ADAPTER_SRC,
+    MCP_SRC,
+    PUBLISH_STAGES,
+    World,
+    _assert_catalog_not_looser,
+    _env,
+    _snap,
+)
+
+# Child driver.  R3_KILL_STAGE: os._exit(137) at that failpoint.
+# R3_FAIL_STAGES (comma list): raise a caught failure at each of those
+# failpoints, so "fail in-process, then fail again while undoing" can be driven.
+# R3_KILL_MID_RMTREE: the candidate rmtree removes ``note.md`` and dies.
+# R3_KILL_AFTER_MARKER_UNLINK: die right after the marker is removed.
+# R3_FIXED_NOW: freeze the ``add`` clock (``created_at`` has one-second
+# resolution, so two adds of one file in the same second are byte-identical).
+_DRIVER = r"""
+import os, sys, shutil
+for p in reversed(sys.argv[1].split(os.pathsep)):
+    sys.path.insert(0, p)
+from memfw_adapter_ocr_ingest import approve as _ap
+from memfw_adapter_ocr_ingest.errors import OcrIngestError
+from memfw_adapter_ocr_ingest.cli import main
+_kill = os.environ.get("R3_KILL_STAGE")
+_fail = set(filter(None, os.environ.get("R3_FAIL_STAGES", "").split(",")))
+_orig = _ap._maybe_fail_approve
+def _hook(stage):
+    if stage == _kill:
+        os._exit(137)
+    if stage in _fail:
+        raise OcrIngestError("internal_error", exit_code=1)
+    return _orig(stage)
+_ap._maybe_fail_approve = _hook
+if os.environ.get("R3_KILL_MID_RMTREE") == "1":
+    def _rmtree(path, *a, **k):
+        os.unlink(os.path.join(path, "note.md"))
+        os._exit(137)
+    _ap.shutil.rmtree = _rmtree
+if os.environ.get("R3_KILL_AFTER_MARKER_UNLINK") == "1":
+    _orig_unlink_marker = _ap._unlink_publish_marker
+    def _unlink_marker(*a, **k):
+        _orig_unlink_marker(*a, **k)
+        os._exit(137)
+    _ap._unlink_publish_marker = _unlink_marker
+if os.environ.get("R3_FIXED_NOW"):
+    import datetime as _dt
+    from memfw_adapter_ocr_ingest import ingest as _ing
+    class _Frozen(_dt.datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return _dt.datetime.fromisoformat(os.environ["R3_FIXED_NOW"])
+    _ing.datetime = _Frozen
+sys.exit(main(sys.argv[2:]))
+"""
+
+_FAKE_SERVER = (
+    f"import sys; sys.path[:0] = [{str(ADAPTER_SRC)!r}, {str(MCP_SRC)!r}]; import runpy; "
+    "runpy.run_module('memfw_adapter_ocr_ingest.fake', run_name='__main__')"
+)
+
+
+def _cli(args: list[str], **hooks: str) -> subprocess.CompletedProcess[str]:
+    env = _env()
+    for k in [k for k in env if k.startswith("R3_")]:
+        env.pop(k)
+    env.update(hooks)
+    return subprocess.run(
+        [sys.executable, "-I", "-c", _DRIVER, os.pathsep.join([str(MCP_SRC), str(ADAPTER_SRC)])]
+        + args,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=120,
+    )
+
+
+class W3(World):
+    def approve3(
+        self, cid: str, *, dest: str = "a", **hooks: str
+    ) -> subprocess.CompletedProcess[str]:
+        return _cli(
+            [
+                "approve",
+                cid,
+                "--candidates-dir",
+                str(self.cands),
+                "--notes-root",
+                str(self.root),
+                "--vault",
+                str(self.vault),
+                "--dest",
+                dest,
+            ],
+            **hooks,
+        )
+
+    def add(self, src: Path, *, privacy: str, force: bool = False) -> dict[str, Any]:
+        r = _cli(
+            [
+                "add",
+                str(src),
+                "--candidates-dir",
+                str(self.cands),
+                "--title",
+                "Synthetic Kappa Title",
+                "--privacy",
+                privacy,
+                "--json",
+                *(["--force"] if force else []),
+                "--server-command",
+                sys.executable,
+                "-I",
+                "-c",
+                _FAKE_SERVER,
+                "--mode",
+                "image",
+                "--text",
+                "synthetic body alpha for the r3 identical re-approve",
+            ],
+            R3_FIXED_NOW="2026-01-02T03:04:05+00:00",
+        )
+        assert r.returncode == 0, r.stderr
+        return json.loads(r.stdout.strip().splitlines()[-1])
+
+
+def _image(tmp: Path) -> Path:
+    src = tmp / "scan.png"
+    src.write_bytes(b"\x89PNG\r\n\x1a\n" + b"synthetic-r3-image-bytes" * 8)
+    return src
+
+
+def _identical_reapprove_setup(w: W3, privacy: str) -> tuple[str, str, bytes, bytes]:
+    """Approve once, then ``add --force`` the same file: same id, same bytes."""
+
+    src = _image(w.tmp)
+    cid = w.add(src, privacy=privacy)["id"]
+    r = w.approve3(cid)
+    assert r.returncode == 0, r.stderr
+    rel = json.loads(r.stdout)["path"]
+    note = (w.root / rel).read_bytes()
+    side = w.sidecar(rel).read_bytes()
+    assert w.add(src, privacy=privacy, force=True)["id"] == cid
+    assert (w.cands / cid / "note.md").read_bytes() == note, "add --force is not byte-identical"
+    return cid, rel, note, side
+
+
+@pytest.mark.parametrize("privacy", ["public", "local-private"])
+@pytest.mark.parametrize("stage", PUBLISH_STAGES)
+def test_ia_identical_reapprove_killed_then_retried(
+    tmp_path: Path, stage: str, privacy: str
+) -> None:
+    """Audit I-A: retry after a kill commits for real (new ledger record, final
+    sidecar), instead of reporting success off the earlier approval."""
+
+    w = W3(tmp_path)
+    cid, rel, note, side = _identical_reapprove_setup(w, privacy)
+    assert len(w.approved()) == 1
+
+    r = w.approve3(cid, R3_KILL_STAGE=stage)
+    assert r.returncode == 137, f"kill at {stage} did not fire: rc={r.returncode} {r.stderr}"
+    _assert_catalog_not_looser(w, rel, f"after kill at {stage}")
+
+    r = w.approve3(cid)
+    assert r.returncode == 0, f"retry after kill at {stage}: rc={r.returncode} {r.stderr}"
+    out = json.loads(r.stdout)
+    assert out["status"] == "approved" and out["privacy"] == privacy and out["path"] == rel
+    assert len(w.approved()) == 2, f"{stage}: no ledger record for the retried approve"
+    assert (w.root / rel).read_bytes() == note
+    assert w.sidecar(rel).read_bytes() == side, f"{stage}: sidecar not back at the approved privacy"
+    assert w.catalog_privacy(rel) == privacy
+    assert not (w.cands / cid).exists()
+    assert w.residue() == []
+    lst = w.list()
+    assert lst.returncode == 0 and lst.stderr == "", lst.stderr
+
+
+@pytest.mark.parametrize("privacy", ["public", "local-private"])
+@pytest.mark.parametrize(
+    "stage", [s for s in PUBLISH_STAGES if s not in ("after_ledger", "after_candidate_removed")]
+)
+def test_ia_identical_reapprove_kill_then_human_edit_is_refused(
+    tmp_path: Path, stage: str, privacy: str
+) -> None:
+    """Audit I-A: before the commit point, a human edit made after the kill is
+    still caught (Q-A10): the retry refuses and writes nothing."""
+
+    w = W3(tmp_path)
+    cid, rel, _, _ = _identical_reapprove_setup(w, privacy)
+    assert w.approve3(cid, R3_KILL_STAGE=stage).returncode == 137
+    note = w.root / rel
+    note.write_bytes(note.read_bytes() + b"\nHuman margin remark.\n")
+    before = _snap(tmp_path)
+    r = w.approve3(cid)
+    assert r.returncode == 1, f"{stage}: rc={r.returncode} {r.stdout} {r.stderr}"
+    assert r.stdout == ""
+    assert r.stderr in ("error: publish_conflict\n", "error: target_modified\n"), r.stderr
+    assert _snap(tmp_path) == before
+    assert len(w.approved()) == 1
+    _assert_catalog_not_looser(w, rel, f"after refused retry at {stage}")
+
+
+def test_ia_shrunken_ledger_stops_recovery(tmp_path: Path) -> None:
+    """A ledger shorter than the marker recorded was rewritten: stop, write nothing."""
+
+    w = W3(tmp_path)
+    cid, rel, _, _ = _identical_reapprove_setup(w, "public")
+    assert w.approve3(cid, R3_KILL_STAGE="after_note_rename").returncode == 137
+    (w.cands / "ledger.jsonl").write_bytes(b"")
+    before = _snap(tmp_path)
+    r = w.approve3(cid)
+    assert r.returncode == 1 and r.stderr == "error: publish_conflict\n", r.stderr
+    assert _snap(tmp_path) == before
