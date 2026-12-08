@@ -3,7 +3,7 @@
   "entries": [
     {
       "path": "CHANGELOG.md",
-      "line": 764,
+      "line": 818,
       "rule": "tailnet_domain",
       "sha256_prefix": "34945e50e15c",
       "reason": "Release notes describing Tailscale MagicDNS domain redaction behavior"
@@ -668,7 +668,7 @@
     },
     {
       "path": "tests/acceptance/add-native-hooks/test_t6_device_selfcheck.py",
-      "line": 807,
+      "line": 815,
       "rule": "home_path",
       "sha256_prefix": "2019db1a9144",
       "reason": "Acceptance test asserting no home path appears in output (literal pattern)"
