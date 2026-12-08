@@ -185,7 +185,9 @@ class Gateway(
             listed = [*listed, CARD_READ_TOOL]
         if self.fleet_compat_enabled():
             listed = compat_tools(listed)
-        if self.working_enabled():
+        # The request's one snapshot decides (0.8.1 fix A); MEMFW_WORKING_GRAPH
+        # still wins over it inside Runtime.options.
+        if self.runtime.working_enabled(vault_yaml=snapshot):
             listed = [
                 (
                     conversations_handoff_tool_with_working(tool)
