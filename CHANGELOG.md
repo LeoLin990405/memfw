@@ -19,9 +19,18 @@ projections out of the vault; see the 0.4.0
 
 Integration branch `release/0.8.2-int` on top of `v0.8.1`. Every new feature
 below is off by default; with all of them off, the CLI, MCP and HTTP answers
-stay byte-for-byte those of 0.8.1, except the new help rows `memfw hook`,
-`memfw working`, `memfw graph health`, `memfw tiers plan` and
-`memfw eval context-usage`.
+stay byte-for-byte those of 0.8.1, except:
+
+- the new help rows `memfw hook`, `memfw working`, `memfw graph health`,
+  `memfw tiers plan` and `memfw eval context-usage`;
+- the three new `memfw conversations handoff` options `--session-ref`,
+  `--no-working` and `--include-working` (`add-session-working-graph`,
+  conversations spec; the option table in that command's help realigns).
+  Without the working graph enabled they change no output;
+- Core Change (b) below, which has no switch: in a vault whose
+  `runtime.recall.adapters` names an external adapter that fails to load, only
+  that adapter is degraded and memory rows are returned (0.8.1 degraded
+  `memory` as a whole). Vaults without `runtime.recall.adapters` are unchanged.
 
 ### Added
 
