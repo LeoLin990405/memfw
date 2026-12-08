@@ -858,12 +858,14 @@ def test_store_rejects_vault_inside_symlinked_home(tmp_path: Path) -> None:
 
     # Vault is the real_home directory; store uses link_home so logical paths differ
     # while resolved parent sits inside the vault!
-    store = SqliteWorkingGraphStore(
-        working_store_path(real_home, home=link_home),
-        vault_root=real_home,
-        home=link_home,
-    )
+    # 0.8.2 integration: 0.8.1 refuses the location while resolving the path,
+    # so the refusal can come from the path itself or from the first update.
     with pytest.raises(WorkingStoreError, match="store_unavailable"):
+        store = SqliteWorkingGraphStore(
+            working_store_path(real_home, home=link_home),
+            vault_root=real_home,
+            home=link_home,
+        )
         store.update(
             app="appx",
             session_ref="s1",

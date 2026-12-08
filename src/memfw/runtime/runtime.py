@@ -1482,9 +1482,10 @@ class Runtime:
     def _working_graph_reader(
         self, repository: Repository
     ) -> Callable[[str, str], list[dict[str, Any]]]:
-        store = self.working_store(repository)
-
         def _read(owner_app: str, session_ref: str) -> list[dict[str, Any]]:
+            # Opened per read: a refused store location surfaces inside the
+            # handoff's own working-graph handling, not as a share error.
+            store = self.working_store(repository)
             result = store.read(app=owner_app, session_ref=session_ref, include_removed=False)
             # One catalog verdict for this handoff attachment. Unset clearance
             # is the remote set. The filter does not read the catalog again.

@@ -258,9 +258,17 @@ _SCHEMA: Final[tuple[str, ...]] = (
 
 
 def working_store_path(root: Path | str, *, home: Path | None = None) -> Path:
-    """``<home>/.local/share/memfw/working/<vault_key>.sqlite3``."""
+    """``<home>/.local/share/memfw/working/<vault_key>.sqlite3``.
 
-    return local_data.projection_file(root, "working", home=home)
+    0.8.1 checks the data directory while resolving it (inside the vault, a
+    symlink on the way, control characters). A refused location is the
+    working graph's ``store_unavailable``, as every other storage refusal.
+    """
+
+    try:
+        return local_data.projection_file(root, "working", home=home)
+    except (OSError, ValueError):
+        raise WorkingStoreError("store_unavailable") from None
 
 
 _UTC_MIN: Final = datetime.min.replace(tzinfo=UTC)
