@@ -210,7 +210,7 @@ rebuild: it detects the missing tables and degrades instead (no temporal filteri
 | Typed-edge graph | `graph rebuild`, `graph match --from X --path "about>broader*1..2><about" [--acyclic]` |
 | Privacy | `add --privacy LEVEL`, `update --privacy LEVEL`, `privacy legacy-default [LEVEL]`, `privacy new-default [LEVEL]` (levels `public`, `shared`, `local-private`) |
 | Review gate | `candidates`, `candidate-apply [--apply]`, `candidates-expire` (30-day TTL, never deletes), `record-proposal`, `approve-proposal`, `review` |
-| Retention | `budget`, `forget` (`fifo`, `lru`, `decay`, `salience`, `consolidate_then_forget`), `forget requests` (deletion requests staged over HTTP), `forget residue ID` (read-only: is a forgotten memory gone from every projection?), `tiers` / `tier` (hot and cold), `cold-archive`, `cold-restore`, `layer` / `layer-set`, `consolidate` |
+| Retention | `budget`, `forget` (`fifo`, `lru`, `decay`, `salience`, `consolidate_then_forget`), `forget requests` (deletion requests staged over HTTP), `forget residue ID` (read-only: is a forgotten memory gone from every projection?), `tiers` / `tiers plan` / `tier` (hot and cold), `cold-archive`, `cold-restore`, `layer` / `layer-set`, `consolidate` |
 | Related memories | `memory-related-build`, `memory-related` |
 | Projections | `okf export` / `okf validate` / `okf import` ([OKF v0.2](https://github.com/GoogleCloudPlatform/open-knowledge-format) bundles), `projection export` (files for an external recall backend such as QMD), `project obsidian` (a read-only Obsidian board), `notes` (a Markdown notes index), `code` (local code retrieval) |
 | Evaluation | `eval context SNAPSHOT` (context-pack coverage, waste, latency and token cost on a read-only snapshot), `eval causal` |
@@ -223,6 +223,32 @@ unless `MEMFW_EMBEDDING_ALLOW_REMOTE=1` (or `runtime.embedding.allow_remote: tru
 `--help`; global `--now` and `--id-seed` make runs deterministic for tests. Which capability is
 reachable from the CLI, MCP and HTTP (and why a gap is there) is in
 [`docs/cli-mcp-parity.md`](docs/cli-mcp-parity.md).
+
+### Optional tier decay
+
+`tier_decay` in `vault.yaml` is optional and off by default. Absent, or `enabled: false`, keeps current behavior.
+
+sample, not a default
+
+```yaml
+tier_decay:
+  enabled: true
+  by_type:
+    decision:         {half_life_days: 180, idle_days: 150}
+    preference:       {half_life_days: 180, idle_days: 150}
+    lesson:           {half_life_days: 90,  idle_days: 90}
+    experience-point: {half_life_days: 90,  idle_days: 90}
+    open-question:    {half_life_days: 14,  idle_days: 14}
+  by_epistemic: {}
+```
+
+Lookup order: anchor exempt, then type (case-sensitive exact), then epistemic (`experience` | `fact` | `judgment` | `inference`), then global (idle 30, strength 0.25, half-life 30, score 0.20).
+
+`memfw tiers run --idle-days` changes only the global idle days. Half-life is used only when the user sets `forget_policy: decay`.
+
+`memfw tiers plan --json [--table FILE] [--idle-days N]` is read-only: no vault writes, JSON counts and ids only, no body, title, or path.
+
+Illegal tables fail config loading the same way other illegal `vault.yaml` values do. Validate a file with `--table` before putting it in `vault.yaml`.
 
 ### Knowing what is not known
 

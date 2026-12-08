@@ -147,7 +147,7 @@ existing vault) and writes nothing.
 | FTS index rebuild | `index rebuild` | — (the Runtime checks the index) | — | by design |
 | Event log replay / verify / compact | `log replay`, `log verify`, `log compact` | `memory_status` (log head) | — | by design |
 | Budget show / configure | `budget show`, `budget configure` | — | — | by design |
-| Forget, tiers, cold archive / restore | `forget run`, `tiers run/status`, `cold-archive`, `cold-restore` | — | — | by design |
+| Forget, tiers, cold archive / restore | `forget run`, `tiers run/status`, `tiers plan` (read-only JSON), `cold-archive`, `cold-restore` | — | — | by design |
 | Evaluations | `eval causal` | — | — | by design |
 | Memory graph health diagnostics | `graph health --json` | — | — | by design (read-only operator diagnostics) |
 

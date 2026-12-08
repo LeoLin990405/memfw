@@ -213,19 +213,31 @@ class ParsedVaultYaml:
     generation: VaultYamlGeneration | None = None
 
 
-def read_document(root: Path, yaml: Any) -> ParsedVaultYaml:
-    raw, generation, error = read_config_bytes(root)
-    if raw is None:
-        return ParsedVaultYaml(error_code=error, generation=generation)
+def load_config_bytes(raw: bytes, yaml: Any) -> tuple[Any, VaultYamlError]:
+    """Decode and load config bytes with the vault.yaml loader (duplicate keys rejected).
+
+    Returns ``(document, "")`` or ``(None, "config_unreadable")``. The caller
+    decides which document shapes it accepts.
+    """
+
     loader = unique_loader(
         yaml.SafeLoader, yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG, allow_merge_overrides=True,
     )
     # SafeLoader constructors can raise ordinary Python exceptions as well as
     # YAMLError. Neither their messages nor the input belong in a public error.
     try:
-        parsed = yaml.load(raw.decode("utf-8"), Loader=loader)
+        return yaml.load(raw.decode("utf-8"), Loader=loader), ""
     except Exception:
-        return ParsedVaultYaml(error_code="config_unreadable", generation=generation)
+        return None, "config_unreadable"
+
+
+def read_document(root: Path, yaml: Any) -> ParsedVaultYaml:
+    raw, generation, error = read_config_bytes(root)
+    if raw is None:
+        return ParsedVaultYaml(error_code=error, generation=generation)
+    parsed, error = load_config_bytes(raw, yaml)
+    if error:
+        return ParsedVaultYaml(error_code=error, generation=generation)
     if parsed is not None and not isinstance(parsed, dict):
         return ParsedVaultYaml(error_code="config_unreadable", generation=generation)
     return ParsedVaultYaml(config=parsed, generation=generation)

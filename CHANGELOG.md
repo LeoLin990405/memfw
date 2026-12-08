@@ -38,6 +38,8 @@ projections out of the vault; see the 0.4.0
     `url`; zero body fields; bypasses the ref path and is not counted in
     `output_meta.withheld`).
 
+- Optional `vault.yaml` key `tier_decay` (default off) selects per-type and per-epistemic idle, strength, half-life, and score thresholds for `memfw tiers run` and `forget_policy: decay`. New read-only `memfw tiers plan --json`. The sample table is not a default, and unconfigured output is unchanged.
+
 ### Changed
 
 - Core Change (b): per-adapter failure isolation (`parse_entries_isolated` and

@@ -15,6 +15,7 @@ from memfw.ports.vault_yaml_io import (
     VaultYamlError,
     VaultYamlGeneration,
     inspect_generation,
+    load_config_bytes,
     read_config_bytes,
     read_document,
     unique_loader,
@@ -65,6 +66,20 @@ def read_vault_yaml_bytes(root: Path) -> bytes | None:
     return raw
 
 
+def load_vault_yaml_bytes(raw: bytes) -> Any:
+    """Parse config bytes held outside ``vault.yaml`` with the ``vault.yaml`` checks.
+
+    Same size bound, duplicate-key loader and fixed public error as
+    ``read_vault_yaml``; the document shape is left to the caller.
+    """
+    if len(raw) > MAX_VAULT_YAML_BYTES:
+        raise VaultYamlReadError("config_too_large")
+    parsed, error = load_config_bytes(raw, yaml)
+    if error:
+        raise VaultYamlReadError(error)
+    return parsed
+
+
 def read_vault_yaml(root: Path) -> VaultYamlSnapshot:
     """Read regular UTF-8 YAML with one bounded, no-follow file descriptor."""
     try:
@@ -83,6 +98,7 @@ __all__ = [
     "VaultYamlReadError",
     "VaultYamlSnapshot",
     "inspect_vault_yaml",
+    "load_vault_yaml_bytes",
     "read_vault_yaml",
     "read_vault_yaml_bytes",
     "vault_yaml_generation",
