@@ -799,6 +799,7 @@ def test_single_quoted_concept_labels_match_native(
     assert payload["degraded"] == {}
 
 
+@pytest.mark.load_sensitive  # audit M3: at load1 >= 100 old and new both fail
 def test_memory_labels_timeout_frees_the_slot_for_the_next_request(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:

@@ -88,6 +88,9 @@ members = [
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["."]
+markers = [
+    "load_sensitive: timing test that cannot tell red from green on a heavily loaded host (rerun alone)",
+]
 
 [tool.ruff]
 line-length = 100
