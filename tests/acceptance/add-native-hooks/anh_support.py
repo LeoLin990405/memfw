@@ -842,6 +842,10 @@ def normalize_rpc_line(line: str) -> str:
 
 #: A command row of the help text's command list, for the ``hook`` command.
 HOOK_ROW = re.compile(r"^│ hook\s")
+#: 0.8.2 integration: rows other approved changes add to ``memfw --help`` in the
+#: same release (add-session-working-graph: ``working``). They are not part of
+#: this change's closed-state rule and are set aside before the ``hook`` check.
+OTHER_APPROVED_ROWS = (re.compile(r"^│ working\s"),)
 
 HelpChange = tuple[str, list[str], list[str]]
 
@@ -870,6 +874,15 @@ def help_difference_is_allowed(changes: Sequence[HelpChange]) -> bool:
     False -- ``test_help_text_gains_exactly_one_line`` needs the row, while
     ``anh_record_golden.py --check`` accepts "no change" separately.
     """
+    changes = [
+        change
+        for change in changes
+        if not (
+            change[0] == "insert"
+            and len(change[2]) == 1
+            and any(row.match(change[2][0]) for row in OTHER_APPROVED_ROWS)
+        )
+    ]
     return (
         len(changes) == 1
         and changes[0][0] == "insert"
