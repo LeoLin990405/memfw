@@ -21,7 +21,9 @@ never undoes or blocks the delete itself:
 * the bm25s adapter's builds under ``~/.local/share/memfw/adapters/bm25s/
   <vault key>/``: every ``idx-*`` build whose ``docs.json`` lists the id (or
   cannot be read) is removed; the next search rebuilds. A directory that
-  exists but cannot be listed fails the step (it cannot be told clean);
+  exists but cannot be listed fails the step (it cannot be told clean), and
+  so does a ``.tmp-*`` directory a killed build left that lists the id or
+  cannot be read (it is never removed: a build may still be writing it);
 * the corroboration and usage projections (ids, counts and times only);
 * pending staged candidates under ``_candidates/`` that reference the id:
   Markdown candidates (frontmatter) and JSON candidate records (a JSON object
@@ -602,15 +604,23 @@ def bm25s_index_dirs(root: Path | str, *, home: Path | None = None) -> list[Path
     return [base / key for key in vault_keys(root)]
 
 
+#: Prefix of the directory the bm25s adapter writes a build into before it
+#: renames it to ``idx-*`` (left behind when a build is killed).
+BM25S_TEMPORARY_PREFIX: Final = ".tmp-"
+
+
 @dataclass(frozen=True)
 class Bm25sSurvey:
     """What the vault's bm25s index directories hold.
 
-    ``builds``: ``idx-*`` directories; ``unreadable``: an index directory
-    exists but could not be inspected or listed.
+    ``builds``: ``idx-*`` directories; ``temporary``: ``.tmp-*`` directories a
+    killed build left behind (never removed here: a build may still be
+    writing one); ``unreadable``: an index directory exists but could not be
+    inspected or listed.
     """
 
     builds: list[Path]
+    temporary: list[Path]
     unreadable: bool
 
 
@@ -618,6 +628,7 @@ def bm25s_survey(root: Path | str, *, home: Path | None = None) -> Bm25sSurvey:
     """Survey every index directory of :func:`bm25s_index_dirs` (symlinks are not followed)."""
 
     builds: list[Path] = []
+    temporary: list[Path] = []
     unreadable = False
     for directory in bm25s_index_dirs(root, home=home):
         try:
@@ -632,11 +643,15 @@ def bm25s_survey(root: Path | str, *, home: Path | None = None) -> Bm25sSurvey:
         try:
             with os.scandir(directory) as entries:
                 for entry in entries:
-                    if entry.name.startswith("idx-") and entry.is_dir(follow_symlinks=False):
+                    if not entry.is_dir(follow_symlinks=False):
+                        continue
+                    if entry.name.startswith("idx-"):
                         builds.append(Path(entry.path))
+                    elif entry.name.startswith(BM25S_TEMPORARY_PREFIX):
+                        temporary.append(Path(entry.path))
         except OSError:
             unreadable = True
-    return Bm25sSurvey(sorted(builds), unreadable)
+    return Bm25sSurvey(sorted(builds), sorted(temporary), unreadable)
 
 
 def bm25s_scan(root: Path | str, *, home: Path | None = None) -> tuple[list[Path], bool]:
@@ -965,7 +980,10 @@ def purge_bm25s(root: Path | str, memory_id: str, *, home: Path | None = None) -
     """Remove every build that lists ``memory_id`` (or cannot be read); builds removed.
 
     Raises ``OSError`` (after removing what it could) when an index directory
-    exists but cannot be listed: the step must not pass as clean.
+    exists but cannot be listed, or when a ``.tmp-*`` directory left by a
+    killed build lists the id or cannot be read: the step must not pass as
+    clean. ``.tmp-*`` directories are never removed (a build may still be
+    writing one); ``memfw forget residue`` reports them.
     """
 
     survey = bm25s_survey(root, home=home)
@@ -977,6 +995,8 @@ def purge_bm25s(root: Path | str, memory_id: str, *, home: Path | None = None) -
         removed += 1
     if survey.unreadable:
         raise OSError("a bm25s index directory cannot be listed")
+    if any(bm25s_build_lists(temp, memory_id) is not False for temp in survey.temporary):
+        raise OSError("a temporary bm25s build may still carry the memory")
     return removed
 
 
@@ -1357,6 +1377,7 @@ __all__ = [
     "CandidateUnreadable",
     "CascadeReport",
     "StepIncomplete",
+    "BM25S_TEMPORARY_PREFIX",
     "PROBE_FILE",
     "PROBE_MISSING",
     "PROBE_OTHER",

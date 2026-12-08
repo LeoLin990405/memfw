@@ -60,7 +60,9 @@ memory's ``meta`` input row and ``legacy_ids``. A default or registered
 related or catalog location that cannot be inspected (an error other than
 ``ENOENT``), and a registry that cannot be read or parsed, give a check with
 ``error: "unverified"`` and a fixed ``reason`` (``permission_denied``,
-``os_error``, ``parse_error``): never clean. Explicit options add a conversation worker state
+``os_error``, ``parse_error``): never clean. ``.tmp-*`` directories a killed
+bm25s build left are checked like builds and never removed.
+Explicit options add a conversation worker state
 (``summaries``: reported as ``retained``, never residue), a handoff directory
 (``handoff``) and OKF export directories (``okf_export``); those match the id
 as a whole token. With the switch off the report has the earlier shape and
@@ -107,6 +109,8 @@ FORGET_DIRECTORY: Final = ("_candidates", "forget")
 UNVERIFIED: Final = "unverified"
 #: Fixed ``reason`` codes: ``permission_denied``, ``os_error``, ``parse_error``.
 REASONS: Final = derived.REASONS
+#: Remedy of a ``.tmp-*`` directory a killed bm25s build left behind.
+TEMPORARY_BUILD_REMEDY: Final = "remove the leftover bm25s temporary directory, then rebuild"
 
 #: Stable remedy codes; the CLI prints them, it never runs them.
 REMEDIES: Final = {
@@ -143,6 +147,8 @@ class StoreCheck:
     origin: str | None = None
     #: A fixed code from ``REASONS`` (with ``error: "unverified"``; switch on only).
     reason: str | None = None
+    #: Overrides ``REMEDIES[store]`` (a bm25s ``.tmp-*`` directory).
+    remedy: str | None = None
 
     def as_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {
@@ -161,7 +167,7 @@ class StoreCheck:
         if self.reason is not None:
             out["reason"] = self.reason
         if self.residue:
-            out["remedy"] = REMEDIES[self.store]
+            out["remedy"] = self.remedy or REMEDIES[self.store]
         return out
 
 
@@ -429,6 +435,28 @@ def _bm25s_build_check(build: Path, memory_id: str, gone: bool) -> StoreCheck:
 
     check = StoreCheck(store="bm25s", present=True, origin="default")
     listed = derived.bm25s_build_lists(build, memory_id)
+    if listed is None:
+        check.error = "unreadable"
+        return check
+    check.rows = {"memory_id": 1 if listed else 0}
+    if gone:
+        check.residue = listed
+    return check
+
+
+def _bm25s_temporary_check(directory: Path, memory_id: str, gone: bool) -> StoreCheck:
+    """A ``.tmp-*`` directory a killed bm25s build left behind (never removed here).
+
+    Same rule as a build: residue when its ``docs.json`` lists the id,
+    ``unreadable`` (residue) when that is missing or cannot be read (a build
+    may also still be writing it: re-run after builds finish). Its remedy is
+    :data:`TEMPORARY_BUILD_REMEDY`.
+    """
+
+    check = StoreCheck(
+        store="bm25s", present=True, origin="default", remedy=TEMPORARY_BUILD_REMEDY
+    )
+    listed = derived.bm25s_build_lists(directory, memory_id)
     if listed is None:
         check.error = "unreadable"
         return check
@@ -772,10 +800,12 @@ def projection_residue(
             checks.append(
                 StoreCheck(store="bm25s", present=True, error="unreadable", origin="default")
             )
-        elif bm25s_manifest is None and not survey.builds:
+        elif bm25s_manifest is None and not survey.builds and not survey.temporary:
             checks.append(StoreCheck(store="bm25s", present=False, origin="default"))
         for build in survey.builds:
             checks.append(_bm25s_build_check(build, memory_id, gone))
+        for temporary in survey.temporary:
+            checks.append(_bm25s_temporary_check(temporary, memory_id, gone))
         for store, manifest in (("qdrant", qdrant_manifest), ("qmd", qmd_manifest)):
             if manifest is not None:
                 checks.append(_json_check(Path(manifest), memory_id, store, gone))

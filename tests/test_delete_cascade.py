@@ -1658,3 +1658,39 @@ def test_frontmatter_strings_that_name_the_memory_are_references(
     assert unrelated.read_bytes() == unrelated_bytes
     report = projection_residue(repository.root, TARGET, home=home)
     assert _checks(report, "candidates")[0]["rows"] == {"pending": 0, "marked": 3, "unreadable": 0}
+
+
+@pytest.mark.parametrize("variant", ["lists-target", "no-docs", "lists-other"])
+def test_leftover_temporary_bm25s_build_is_reported_not_removed(
+    tmp_path: Path, home: Path, variant: str
+) -> None:
+    """M-2: a ``.tmp-*`` directory a killed build left is reported, never removed."""
+
+    repository = _vault(tmp_path)
+    temporary = cascade.bm25s_index_dir(repository.root) / ".tmp-k1ll3d"
+    temporary.mkdir(parents=True)
+    (temporary / "vocab.index.json").write_text("{}")
+    if variant != "no-docs":
+        listed = [TARGET, OTHER] if variant == "lists-target" else [OTHER]
+        (temporary / "docs.json").write_text(json.dumps({"ids": listed, "tenants": ["", ""]}))
+    before = {path.name: path.read_bytes() for path in temporary.iterdir()}
+
+    result = runner.invoke(app, ["delete", TARGET, "--apply", "-r", str(repository.root)])
+    assert result.exit_code == 0, result.output
+    report = projection_residue(repository.root, TARGET, home=home)
+
+    assert {path.name: path.read_bytes() for path in temporary.iterdir()} == before
+    (check,) = _checks(report, "bm25s")
+    if variant == "lists-other":
+        assert check["residue"] is False and check["rows"] == {"memory_id": 0}
+        assert report["clean"] is True, report
+        assert result.stderr == ""
+        return
+    assert "bm25s" in result.stderr and str(tmp_path) not in result.stderr
+    assert check["residue"] is True and check["origin"] == "default"
+    assert check["remedy"] == "remove the leftover bm25s temporary directory, then rebuild"
+    if variant == "no-docs":
+        assert check["error"] == "unreadable"
+    else:
+        assert check["rows"] == {"memory_id": 1} and "error" not in check
+    assert report["clean"] is False and "bm25s" in report["residue"]
