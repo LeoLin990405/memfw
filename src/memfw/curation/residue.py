@@ -86,6 +86,7 @@ import tempfile
 from collections.abc import Callable, Iterator
 from contextlib import closing, contextmanager
 from dataclasses import dataclass, field
+from functools import partial
 from pathlib import Path
 from typing import Any, Final, TypeVar
 from urllib.parse import quote
@@ -97,6 +98,7 @@ from ..core.repository import Repository
 from ..corroboration import legacy_path as corroboration_legacy_path
 from ..corroboration import projection_path as corroboration_path
 from ..storage import cascade as derived
+from ..storage import derived_read
 from ..usage import projection_path as usage_path
 
 _T = TypeVar("_T")
@@ -311,10 +313,21 @@ def memory_state(repository: Repository, memory_id: str) -> str:
     return "deleted" if deleted else "absent"
 
 
-def _catalog_check(path: Path, memory_id: str, gone: bool, *, extended: bool = False) -> StoreCheck:
-    """``extended`` (cascade switch on) also counts the ``meta`` input row and ``legacy_ids``."""
+def _catalog_check(
+    path: Path,
+    memory_id: str,
+    gone: bool,
+    *,
+    extended: bool = False,
+    raise_errors: bool = False,
+) -> StoreCheck:
+    """``extended`` (cascade switch on) also counts the ``meta`` input row and ``legacy_ids``.
 
-    check = StoreCheck(store="catalog", present=path.is_file())
+    ``raise_errors``: the caller (:func:`_strict_catalog`) has checked the
+    location and maps a read failure itself.
+    """
+
+    check = StoreCheck(store="catalog", present=True if raise_errors else path.is_file())
     if not check.present:
         return check
     ref = f"mem:{memory_id}"
@@ -357,10 +370,13 @@ def _catalog_check(path: Path, memory_id: str, gone: bool, *, extended: bool = F
             )
         return rows
 
-    try:
+    if raise_errors:
         check.rows = _read_stable(path, read)
-    except (sqlite3.Error, OSError):
-        check.error = "unreadable"
+    else:
+        try:
+            check.rows = _read_stable(path, read)
+        except (sqlite3.Error, OSError):
+            check.error = "unreadable"
     if check.error is None and gone:
         # A tombstone records the withdrawal event; it does not prove that the
         # exported object or its links were removed from the catalogue.
@@ -377,7 +393,10 @@ def _json_check(path: Path, memory_id: str, store: str, gone: bool) -> StoreChec
     except (OSError, ValueError):
         check.error = "unreadable"
         return check
+    return _json_rows(check, payload, memory_id, gone)
 
+
+def _json_rows(check: StoreCheck, payload: object, memory_id: str, gone: bool) -> StoreCheck:
     found = 0
 
     def visit(value: object) -> None:
@@ -665,6 +684,580 @@ def _summaries_check(path: Path, memory_id: str) -> StoreCheck:
     return check
 
 
+# --- cascade switch on: every read through ``memfw.storage.derived_read`` -------
+
+
+def _failed(
+    store: str, origin: str | None, error: BaseException, *, label: str = UNVERIFIED
+) -> StoreCheck:
+    """A check for a failed read: ``label`` (``unverified``/``unreadable``) and its reason."""
+
+    reason = derived_read.reason_for(error)
+    derived_read.note(store, reason)
+    return StoreCheck(store=store, present=True, error=label, origin=origin, reason=reason)
+
+
+def _content_failed(check: StoreCheck, error: BaseException) -> StoreCheck:
+    """Mark ``check`` unreadable: the location is there but its content could not be read."""
+
+    check.error = "unreadable"
+    check.reason = derived_read.reason_for(error)
+    derived_read.note(check.store, check.reason)
+    return check
+
+
+def _strict(
+    store: str,
+    origin: str | None,
+    action: Callable[[], StoreCheck],
+    *,
+    flag: bool = False,
+) -> StoreCheck:
+    """``action()`` with every failure mapped to a check (never raises).
+
+    A location that cannot be inspected (or is not a regular file) is
+    ``unverified`` with its reason; with ``flag`` (a path the caller named)
+    the baseline label ``unreadable`` is kept, with the reason too.
+    """
+
+    try:
+        check = action()
+    except Exception as exc:  # noqa: BLE001 - every failure maps to a fixed reason
+        return _failed(store, origin, exc, label="unreadable" if flag else UNVERIFIED)
+    check.store = store
+    if origin is not None:
+        check.origin = origin
+    return check
+
+
+def _strict_rows(
+    path: Path,
+    queries: dict[str, tuple[str, str, tuple[Any, ...]]],
+    *,
+    store: str,
+    follow: bool = False,
+) -> StoreCheck:
+    """:func:`_count_rows` through the read helper (raises :class:`derived_read.Unverified`
+    when the location cannot be inspected or is not a regular file)."""
+
+    check = StoreCheck(store=store, present=derived_read.regular_file(path, follow=follow))
+    if not check.present:
+        return check
+    derived_read.sqlite_check(path, follow=follow)
+
+    def read(connection: sqlite3.Connection) -> dict[str, int]:
+        rows: dict[str, int] = {}
+        tables = _tables(connection)
+        for label, (table, where, params) in queries.items():
+            if table not in tables:
+                rows[label] = 0
+                continue
+            row = connection.execute(
+                f'SELECT COUNT(*) FROM "{table}" WHERE {where}', params
+            ).fetchone()
+            rows[label] = int(row[0]) if row else 0
+        return rows
+
+    try:
+        check.rows = _read_stable(path, read)
+    except Exception as exc:  # noqa: BLE001 - content that cannot be read: fail closed
+        return _content_failed(check, exc)
+    return check
+
+
+def _strict_related(
+    path: Path, memory_id: str, state: str, *, follow: bool = False
+) -> StoreCheck:
+    check = _strict_rows(
+        path,
+        {
+            "related_items": ("related_items", "source = 'memory' AND id = ?", (memory_id,)),
+            "related_edges": (
+                "related_edges",
+                "(src_source = 'memory' AND src_id = ?) OR (dst_source = 'memory' AND dst_id = ?)",
+                (memory_id, memory_id),
+            ),
+        },
+        store="related",
+        follow=follow,
+    )
+    if check.present and check.error is None and state in ("deleted", "absent"):
+        try:
+            check.rows["related_vectors"] = _vector_residue(path, memory_id)
+        except Exception as exc:  # noqa: BLE001
+            return _content_failed(check, exc)
+    if check.error is None and state != "live":
+        check.residue = any(check.rows.values())
+    return check
+
+
+def _strict_catalog(path: Path, memory_id: str, gone: bool, *, follow: bool = False) -> StoreCheck:
+    present = derived_read.regular_file(path, follow=follow)
+    if present:
+        derived_read.sqlite_check(path, follow=follow)
+    check = StoreCheck(store="catalog", present=present)
+    if not present:
+        return check
+    try:
+        result = _catalog_check(path, memory_id, gone, extended=True, raise_errors=True)
+    except Exception as exc:  # noqa: BLE001
+        return _content_failed(check, exc)
+    return result
+
+
+def _strict_located(
+    store: str,
+    flag: Path | str | None,
+    default: Path,
+    registered: tuple[list[Path], str | None],
+    check: Callable[..., StoreCheck],
+) -> list[StoreCheck]:
+    """The checks of one store with a default and registered files (related, catalog).
+
+    The explicit path comes first and keeps the baseline label ``unreadable``
+    (it is followed: the caller named it). Default and registered locations
+    are classified by :func:`memfw.storage.cascade.location_states`: a
+    missing one is left out, one that is not a regular file or cannot be
+    inspected is ``unverified`` with its reason. Each real file is checked
+    once (device and inode).
+    """
+
+    paths, registry_reason = registered
+    out: list[StoreCheck] = []
+    seen: set[object] = set()
+    if flag is not None:
+        flagged = Path(flag).expanduser()
+        out.append(_strict(store, "flag", lambda: check(flagged, follow=True), flag=True))
+        seen.add(derived._identity(flagged))
+    for path, state in derived.location_states([default, *paths]):
+        if state == derived.PROBE_MISSING:
+            continue
+        origin = "default" if path == default else "registered"
+        key = derived._identity(path)
+        if derived.inaccessible(state):
+            if state == derived.REASON_OS_ERROR and os.path.islink(path) and key in seen:
+                # A default path linked to the file named by the flag.
+                continue
+            derived_read.note(store, state)
+            out.append(_unverified(store, origin, state))
+            continue
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(_strict(store, origin, partial(check, path)))
+    if not out:
+        out.append(StoreCheck(store=store, present=False, origin="default"))
+    if registry_reason is not None:
+        derived_read.note(store, registry_reason)
+        out.append(_unverified(store, "registered", registry_reason))
+    return out
+
+
+def _strict_json(path: Path, memory_id: str, store: str, gone: bool) -> StoreCheck:
+    """An explicit manifest (``--bm25s-manifest`` etc.): followed; ``unreadable`` if not read."""
+
+    def action() -> StoreCheck:
+        check = StoreCheck(store=store, present=derived_read.regular_file(path, follow=True))
+        if not check.present:
+            return check
+        try:
+            payload = derived_read.read_json(path, follow=True)
+        except Exception as exc:  # noqa: BLE001
+            return _content_failed(check, exc)
+        return _json_rows(check, payload, memory_id, gone)
+
+    return _strict(store, "flag" if store == "bm25s" else None, action, flag=True)
+
+
+def _strict_bm25s_build(build: Path, memory_id: str, gone: bool, *, temporary: bool) -> StoreCheck:
+    check = StoreCheck(
+        store="bm25s",
+        present=True,
+        origin="default",
+        remedy=TEMPORARY_BUILD_REMEDY if temporary else None,
+    )
+    try:
+        listed = derived.bm25s_build_listing(build, memory_id)
+    except Exception as exc:  # noqa: BLE001
+        return _content_failed(check, exc)
+    check.rows = {"memory_id": 1 if listed else 0}
+    if gone:
+        check.residue = listed
+    return check
+
+
+def _strict_token_files(
+    store: str, directory: Path, memory_id: str, gone: bool, suffixes: tuple[str, ...]
+) -> StoreCheck:
+    """``--handoff-dir`` / ``--okf-export``: files naming the id as a whole token.
+
+    The directory itself is not followed when it is a symlink (``unreadable``,
+    ``os_error``); symlinks inside it are skipped.
+    """
+
+    def action() -> StoreCheck:
+        check = StoreCheck(store=store, present=derived_read.directory(directory))
+        if not check.present:
+            return check
+        pattern = derived.token_pattern(memory_id)
+        found = 0
+        try:
+            for path in derived_read.walk_files(
+                directory, keep=lambda name: name.endswith(suffixes)
+            ):
+                raw = derived_read.read_bytes(path)
+                if raw is not None and pattern.search(raw.decode("utf-8", errors="replace")):
+                    found += 1
+        except Exception as exc:  # noqa: BLE001
+            return _content_failed(check, exc)
+        check.rows = {"files": found}
+        if gone:
+            check.residue = found > 0
+        return check
+
+    return _strict(store, None, action, flag=True)
+
+
+def _strict_summaries(path: Path, memory_id: str) -> StoreCheck:
+    """``--worker-state``: followed (the caller named it); a directory is ``unreadable``."""
+
+    def action() -> StoreCheck:
+        check = StoreCheck(
+            store="summaries", present=derived_read.regular_file(path, follow=True)
+        )
+        if not check.present:
+            return check
+        derived_read.sqlite_check(path, follow=True)
+        pattern = derived.token_pattern(memory_id)
+
+        def read(connection: sqlite3.Connection) -> int:
+            if "summaries" not in _tables(connection):
+                return 0
+            found = 0
+            for row in connection.execute("SELECT summary, intent, outcome FROM summaries"):
+                if any(pattern.search(str(value or "")) for value in row):
+                    found += 1
+            return found
+
+        try:
+            found = _read_stable(path, read)
+        except Exception as exc:  # noqa: BLE001
+            return _content_failed(check, exc)
+        check.rows = {"summaries": found}
+        check.retained = found > 0
+        return check
+
+    return _strict("summaries", None, action, flag=True)
+
+
+def _strict_candidates(root: Path, memory_id: str, gone: bool) -> StoreCheck:
+    """Candidates under ``_candidates/`` (module docstring); ``rows`` always has all three keys."""
+
+    check = StoreCheck(store="candidates", present=False)
+    pending = marked = unreadable = 0
+    reason: str | None = None
+    try:
+        check.present = derived_read.directory(derived.candidates_base(root))
+        if not check.present:
+            return check
+        for path in derived.candidate_files(root):
+            try:
+                scan = derived.scan_candidate(path, derived.read_candidate_file(path), memory_id)
+            except Exception as exc:  # noqa: BLE001 - untrusted file: fail closed, never crash
+                # Unreadable, too deep, a cycle or an alias bomb: it cannot be
+                # told clean (and no traceback or path may reach the output).
+                unreadable += 1
+                reason = reason or derived_read.reason_for(exc)
+                continue
+            if not scan.referenced:
+                continue
+            if scan.status == "pending":
+                pending += 1
+            elif scan.status == derived.TARGET_DELETED:
+                marked += 1
+    except Exception as exc:  # noqa: BLE001 - a directory that cannot be listed
+        check.present = True
+        unreadable += 1
+        check.rows = {"pending": pending, "marked": marked, "unreadable": unreadable}
+        if gone:
+            check.residue = pending > 0
+        return _content_failed(check, exc)
+    check.rows = {"pending": pending, "marked": marked, "unreadable": unreadable}
+    if unreadable:
+        check.error = "unreadable"
+        check.reason = reason or derived_read.REASON_PARSE_ERROR
+        derived_read.note("candidates", check.reason)
+    if gone:
+        check.residue = pending > 0
+    return check
+
+
+def _baseline_checks(
+    repository: Repository,
+    memory_id: str,
+    state: str,
+    *,
+    related_db: Path | str | None,
+    entities_db: Path | str | None,
+    home: Path | None,
+    catalog_db: Path | str | None,
+    bm25s_manifest: Path | str | None,
+    qdrant_manifest: Path | str | None,
+    qmd_manifest: Path | str | None,
+) -> list[StoreCheck]:
+    """The checks with the cascade switch off: the baseline reads, unchanged."""
+
+    gone = state in ("deleted", "absent")
+    checks: list[StoreCheck] = []
+
+    index = _count_rows(
+        repository.index_path,
+        _INDEX_QUERIES(memory_id),
+    )
+    index.store = "index"
+    _index_verdict(index, repository, memory_id, state)
+    checks.append(index)
+
+    related_path = (
+        Path(related_db) if related_db is not None else repository.root / DEFAULT_RELATED_NAME
+    )
+    checks.append(_related_check(related_path, memory_id, state))
+
+    mentions = {"mentions": ("mentions", "memory_id = ?", (memory_id,))}
+    used = {"used": ("used", "memory_id = ?", (memory_id,))}
+    corroboration = corroboration_path(repository.root, home=home)
+    usage = usage_path(repository.root, home=home)
+    stores: list[tuple[str, Path, dict[str, tuple[str, str, tuple[Any, ...]]]]] = [
+        ("corroboration", corroboration, mentions)
+    ]
+    legacy = corroboration_legacy_path(repository.root)
+    if legacy.is_file() or legacy.is_symlink():
+        stores.append(("corroboration_legacy", legacy, mentions))
+    stores.append(("usage", usage, used))
+    for store, path, queries in stores:
+        check = _count_rows(path, queries)
+        check.store = store
+        _projection_verdict(check, state)
+        checks.append(check)
+
+    if entities_db is not None:
+        entities = _count_rows(
+            Path(entities_db), {"entities": ("entities", "memory_id = ?", (memory_id,))}
+        )
+        entities.store = "entities"
+        _projection_verdict(entities, state)
+        checks.append(entities)
+
+    if catalog_db is not None:
+        checks.append(_catalog_check(Path(catalog_db), memory_id, gone))
+    for store, manifest in (
+        ("bm25s", bm25s_manifest),
+        ("qdrant", qdrant_manifest),
+        ("qmd", qmd_manifest),
+    ):
+        if manifest is not None:
+            checks.append(_json_check(Path(manifest), memory_id, store, gone))
+
+    vault = StoreCheck(store="vault", present=True)
+    history = repository.history_dir / memory_id
+    vault.rows = {"history": 1 if history.exists() else 0}
+    vault.residue = gone and history.exists()
+    checks.append(vault)
+    return checks
+
+
+def _cascade_checks(
+    repository: Repository,
+    memory_id: str,
+    state: str,
+    *,
+    related_db: Path | str | None,
+    entities_db: Path | str | None,
+    home: Path | None,
+    catalog_db: Path | str | None,
+    bm25s_manifest: Path | str | None,
+    qdrant_manifest: Path | str | None,
+    qmd_manifest: Path | str | None,
+    worker_state: Path | str | None,
+    handoff_dir: Path | str | None,
+    okf_exports: tuple[Path | str, ...] | list[Path | str],
+) -> list[StoreCheck]:
+    """The checks with the cascade switch on: every read through ``derived_read``."""
+
+    gone = state in ("deleted", "absent")
+    root = repository.root
+    checks: list[StoreCheck] = []
+
+    index = _strict(
+        "index",
+        None,
+        lambda: _strict_rows(repository.index_path, _INDEX_QUERIES(memory_id), store="index"),
+    )
+    if index.error is None:
+        _index_verdict(index, repository, memory_id, state)
+    checks.append(index)
+
+    checks.extend(
+        _strict_located(
+            "related",
+            related_db,
+            root / DEFAULT_RELATED_NAME,
+            derived.registered_scan(root, "related", home=home),
+            lambda path, follow=False: _strict_related(path, memory_id, state, follow=follow),
+        )
+    )
+
+    mentions = {"mentions": ("mentions", "memory_id = ?", (memory_id,))}
+    used = {"used": ("used", "memory_id = ?", (memory_id,))}
+    for kind, queries, locate in (
+        ("corroboration", mentions, corroboration_path),
+        ("usage", used, usage_path),
+    ):
+        try:
+            current = derived_read.attempt(partial(locate, root, home=home), location=True)
+            plain = derived_read.attempt(
+                partial(derived.projection_paths, root, kind, home), location=True
+            )
+        except derived_read.Unverified as exc:
+            checks.append(_failed(kind, None, exc))
+            continue
+        # With the switch on, a projection left under the legacy (as-spelled)
+        # vault key is checked too when that key differs.
+        paths = [current, *(current.with_name(path.name) for path in plain[1:])]
+        for path in paths:
+            check = _strict(
+                kind,
+                None,
+                partial(_strict_rows, path, queries, store=kind),
+            )
+            if check.error is None:
+                _projection_verdict(check, state)
+            checks.append(check)
+        if kind == "corroboration":
+            legacy = corroboration_legacy_path(root)
+            try:
+                there = derived_read.lstat(legacy) is not None
+            except derived_read.Unverified as exc:
+                checks.append(_failed("corroboration_legacy", None, exc))
+                there = False
+            if there:
+                check = _strict(
+                    "corroboration_legacy",
+                    None,
+                    partial(_strict_rows, legacy, mentions, store="corroboration_legacy"),
+                )
+                if check.error is None:
+                    _projection_verdict(check, state)
+                checks.append(check)
+
+    if entities_db is not None:
+        entities_path = Path(entities_db)
+        entities = _strict(
+            "entities",
+            None,
+            lambda: _strict_rows(
+                entities_path,
+                {"entities": ("entities", "memory_id = ?", (memory_id,))},
+                store="entities",
+                follow=True,
+            ),
+            flag=True,
+        )
+        if entities.error is None:
+            _projection_verdict(entities, state)
+        checks.append(entities)
+
+    checks.extend(
+        _strict_located(
+            "catalog",
+            catalog_db,
+            root / derived.CATALOG_DEFAULT,
+            derived.registered_scan(root, "catalog", home=home),
+            lambda path, follow=False: _strict_catalog(path, memory_id, gone, follow=follow),
+        )
+    )
+    if bm25s_manifest is not None:
+        checks.append(_strict_json(Path(bm25s_manifest), memory_id, "bm25s", gone))
+    survey = derived.bm25s_survey(root, home=home)
+    if survey.unreadable:
+        # An index directory exists but cannot be listed: fail closed.
+        reason = survey.reason or derived_read.REASON_OS_ERROR
+        derived_read.note("bm25s", reason)
+        checks.append(
+            StoreCheck(
+                store="bm25s", present=True, error="unreadable", origin="default", reason=reason
+            )
+        )
+    elif bm25s_manifest is None and not survey.builds and not survey.temporary:
+        checks.append(StoreCheck(store="bm25s", present=False, origin="default"))
+    for build in survey.builds:
+        checks.append(_strict_bm25s_build(build, memory_id, gone, temporary=False))
+    for temporary in survey.temporary:
+        checks.append(_strict_bm25s_build(temporary, memory_id, gone, temporary=True))
+    for store, manifest in (("qdrant", qdrant_manifest), ("qmd", qmd_manifest)):
+        if manifest is not None:
+            checks.append(_strict_json(Path(manifest), memory_id, store, gone))
+
+    checks.append(_strict_candidates(root, memory_id, gone))
+    if worker_state is not None:
+        checks.append(_strict_summaries(Path(worker_state), memory_id))
+    if handoff_dir is not None:
+        checks.append(
+            _strict_token_files("handoff", Path(handoff_dir), memory_id, gone, (".md", ".json"))
+        )
+    for directory in okf_exports:
+        checks.append(
+            _strict_token_files(
+                "okf_export", Path(directory), memory_id, gone, (".md", ".json", ".yaml", ".yml")
+            )
+        )
+
+    vault = StoreCheck(store="vault", present=True)
+    try:
+        history = derived_read.lstat(repository.history_dir / memory_id) is not None
+    except derived_read.Unverified as exc:
+        checks.append(_failed("vault", None, exc, label="unreadable"))
+        return checks
+    vault.rows = {"history": 1 if history else 0}
+    vault.residue = gone and history
+    checks.append(vault)
+    return checks
+
+
+def _INDEX_QUERIES(memory_id: str) -> dict[str, tuple[str, str, tuple[Any, ...]]]:  # noqa: N802
+    return {
+        "memory_rows": ("memory_rows", "id = ?", (memory_id,)),
+        "memory_temporal": ("memory_temporal", "id = ?", (memory_id,)),
+        "memory_access": ("memory_access", "id = ?", (memory_id,)),
+        "memory_fts": ("memory_fts", "id = ?", (memory_id,)),
+    }
+
+
+def _index_verdict(index: StoreCheck, repository: Repository, memory_id: str, state: str) -> None:
+    if not (index.present and index.error is None):
+        return
+    if state in ("deleted", "absent"):
+        index.residue = any(index.rows.values())
+    elif state == "closed" and any(index.rows.values()):
+        current = _index_current(repository.index_path, memory_id)
+        if current is None:
+            # Rows name the id but whether they list it as current cannot
+            # be told: fail closed.
+            index.residue = True
+            index.detail = "index state of the memory is unknown"
+        elif current:
+            index.residue = True
+            index.detail = "index lists the memory as current"
+
+
+def _projection_verdict(check: StoreCheck, state: str) -> None:
+    if check.error is None:
+        if state in ("deleted", "absent"):
+            check.residue = any(check.rows.values())
+        elif state == "closed":
+            check.retained = any(check.rows.values())
+
+
 def projection_residue(
     root: Path | str,
     memory_id: str,
@@ -701,160 +1294,35 @@ def projection_residue(
             "--worker-state, --handoff-dir and --okf-export need delete.cascade_derived on"
         )
     state = memory_state(repository, memory_id)
-    gone = state in ("deleted", "absent")
-    checks: list[StoreCheck] = []
-
-    index = _count_rows(
-        repository.index_path,
-        {
-            "memory_rows": ("memory_rows", "id = ?", (memory_id,)),
-            "memory_temporal": ("memory_temporal", "id = ?", (memory_id,)),
-            "memory_access": ("memory_access", "id = ?", (memory_id,)),
-            "memory_fts": ("memory_fts", "id = ?", (memory_id,)),
-        },
-    )
-    index.store = "index"
-    if index.present and index.error is None:
-        if gone:
-            index.residue = any(index.rows.values())
-        elif state == "closed" and any(index.rows.values()):
-            current = _index_current(repository.index_path, memory_id)
-            if current is None:
-                # Rows name the id but whether they list it as current cannot
-                # be told: fail closed.
-                index.residue = True
-                index.detail = "index state of the memory is unknown"
-            elif current:
-                index.residue = True
-                index.detail = "index lists the memory as current"
-    checks.append(index)
-
     if enabled:
-        checks.extend(
-            _located_checks(
-                "related",
-                related_db,
-                repository.root / DEFAULT_RELATED_NAME,
-                derived.registered_scan(repository.root, "related", home=home),
-                lambda path: _related_check(path, memory_id, state, vectors=True),
-            )
+        checks = _cascade_checks(
+            repository,
+            memory_id,
+            state,
+            related_db=related_db,
+            entities_db=entities_db,
+            home=home,
+            catalog_db=catalog_db,
+            bm25s_manifest=bm25s_manifest,
+            qdrant_manifest=qdrant_manifest,
+            qmd_manifest=qmd_manifest,
+            worker_state=worker_state,
+            handoff_dir=handoff_dir,
+            okf_exports=okf_exports,
         )
     else:
-        related_path = (
-            Path(related_db) if related_db is not None else repository.root / DEFAULT_RELATED_NAME
+        checks = _baseline_checks(
+            repository,
+            memory_id,
+            state,
+            related_db=related_db,
+            entities_db=entities_db,
+            home=home,
+            catalog_db=catalog_db,
+            bm25s_manifest=bm25s_manifest,
+            qdrant_manifest=qdrant_manifest,
+            qmd_manifest=qmd_manifest,
         )
-        checks.append(_related_check(related_path, memory_id, state))
-
-    mentions = {"mentions": ("mentions", "memory_id = ?", (memory_id,))}
-    used = {"used": ("used", "memory_id = ?", (memory_id,))}
-    corroboration = [corroboration_path(repository.root, home=home)]
-    usage = [usage_path(repository.root, home=home)]
-    if enabled:
-        # With the switch on, a projection left under the legacy (as-spelled)
-        # vault key is checked too when that key differs.
-        for paths, kind in ((corroboration, "corroboration"), (usage, "usage")):
-            current = paths[0]
-            for plain in derived.projection_paths(repository.root, kind, home)[1:]:
-                paths.append(current.with_name(plain.name))
-    stores: list[tuple[str, Path, dict[str, tuple[str, str, tuple[Any, ...]]]]] = [
-        ("corroboration", path, mentions) for path in corroboration
-    ]
-    legacy = corroboration_legacy_path(repository.root)
-    if legacy.is_file() or legacy.is_symlink():
-        stores.append(("corroboration_legacy", legacy, mentions))
-    stores.extend(("usage", path, used) for path in usage)
-    for store, path, queries in stores:
-        located = derived.probe(path) if enabled else derived.PROBE_MISSING
-        if derived.inaccessible(located):
-            checks.append(_unverified(store, None, located))
-            continue
-        check = _count_rows(path, queries)
-        check.store = store
-        if check.error is None:
-            if gone:
-                check.residue = any(check.rows.values())
-            elif state == "closed":
-                check.retained = any(check.rows.values())
-        checks.append(check)
-
-    if entities_db is not None:
-        entities = _count_rows(
-            Path(entities_db), {"entities": ("entities", "memory_id = ?", (memory_id,))}
-        )
-        entities.store = "entities"
-        if entities.error is None:
-            if gone:
-                entities.residue = any(entities.rows.values())
-            elif state == "closed":
-                entities.retained = any(entities.rows.values())
-        checks.append(entities)
-
-    if enabled:
-        checks.extend(
-            _located_checks(
-                "catalog",
-                catalog_db,
-                repository.root / derived.CATALOG_DEFAULT,
-                derived.registered_scan(repository.root, "catalog", home=home),
-                lambda path: _catalog_check(path, memory_id, gone, extended=True),
-            )
-        )
-        if bm25s_manifest is not None:
-            bm25s = _json_check(Path(bm25s_manifest), memory_id, "bm25s", gone)
-            bm25s.origin = "flag"
-            checks.append(bm25s)
-        survey = derived.bm25s_survey(repository.root, home=home)
-        if survey.unreadable:
-            # An index directory exists but cannot be listed: fail closed.
-            checks.append(
-                StoreCheck(store="bm25s", present=True, error="unreadable", origin="default")
-            )
-        elif bm25s_manifest is None and not survey.builds and not survey.temporary:
-            checks.append(StoreCheck(store="bm25s", present=False, origin="default"))
-        for build in survey.builds:
-            checks.append(_bm25s_build_check(build, memory_id, gone))
-        for temporary in survey.temporary:
-            checks.append(_bm25s_temporary_check(temporary, memory_id, gone))
-        for store, manifest in (("qdrant", qdrant_manifest), ("qmd", qmd_manifest)):
-            if manifest is not None:
-                checks.append(_json_check(Path(manifest), memory_id, store, gone))
-    else:
-        if catalog_db is not None:
-            checks.append(_catalog_check(Path(catalog_db), memory_id, gone)
-            )
-        for store, manifest in (
-            ("bm25s", bm25s_manifest),
-            ("qdrant", qdrant_manifest),
-            ("qmd", qmd_manifest),
-        ):
-            if manifest is not None:
-                checks.append(_json_check(Path(manifest), memory_id, store, gone)
-                )
-
-    if enabled:
-        checks.append(_candidates_check(repository.root, memory_id, gone))
-        if worker_state is not None:
-            checks.append(_summaries_check(Path(worker_state), memory_id))
-        if handoff_dir is not None:
-            checks.append(
-                _token_files_check("handoff", Path(handoff_dir), memory_id, gone, (".md", ".json"))
-            )
-        for directory in okf_exports:
-            checks.append(
-                _token_files_check(
-                    "okf_export",
-                    Path(directory),
-                    memory_id,
-                    gone,
-                    (".md", ".json", ".yaml", ".yml"),
-                )
-            )
-
-    vault = StoreCheck(store="vault", present=True)
-    history = repository.history_dir / memory_id
-    vault.rows = {"history": 1 if history.exists() else 0}
-    vault.residue = gone and history.exists()
-    checks.append(vault)
 
     for check in checks:
         if check.error is not None:

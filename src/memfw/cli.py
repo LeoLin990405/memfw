@@ -3086,24 +3086,31 @@ def forget_residue(
     3 when the memory is still live.
     """
     from .curation.residue import projection_residue
+    from .storage.derived_read import collect_unverified, unverified_warning
 
-    try:
-        report = projection_residue(
-            root,
-            memory_id,
-            related_db=related_db,
-            entities_db=entities_db,
-            catalog_db=catalog_db,
-            bm25s_manifest=bm25s_manifest,
-            qdrant_manifest=qdrant_manifest,
-            qmd_manifest=qmd_manifest,
-            worker_state=worker_state,
-            handoff_dir=handoff_dir,
-            okf_exports=tuple(okf_export or ()),
-        )
-    except (MemfwError, ValueError) as exc:
-        raise typer.BadParameter(str(exc)) from exc
+    with collect_unverified() as unverified:
+        try:
+            report = projection_residue(
+                root,
+                memory_id,
+                related_db=related_db,
+                entities_db=entities_db,
+                catalog_db=catalog_db,
+                bm25s_manifest=bm25s_manifest,
+                qdrant_manifest=qdrant_manifest,
+                qmd_manifest=qmd_manifest,
+                worker_state=worker_state,
+                handoff_dir=handoff_dir,
+                okf_exports=tuple(okf_export or ()),
+            )
+        except (MemfwError, ValueError) as exc:
+            raise typer.BadParameter(str(exc)) from exc
     typer.echo(json.dumps(report, ensure_ascii=False, sort_keys=True, indent=2))
+    # Cascade switch on only: one stderr line naming the stores (and reason
+    # codes) whose reads failed; never a path or a traceback.
+    warning = unverified_warning(unverified)
+    if warning is not None:
+        typer.echo(warning, err=True)
     if report["clean"] is None:
         # Not 2: typer uses 2 for usage errors (BadParameter).
         raise typer.Exit(code=3)

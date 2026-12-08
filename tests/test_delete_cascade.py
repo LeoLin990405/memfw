@@ -822,6 +822,7 @@ def test_unlistable_bm25s_directory_fails_the_step_and_residue(tmp_path: Path, h
             "retained": False,
             "origin": "default",
             "error": "unreadable",
+            "reason": "permission_denied",
             "remedy": "rebuild the bm25s projection",
         }
     ]
@@ -1171,7 +1172,8 @@ def test_malformed_candidates_are_unreadable_not_fatal(
     candidates = _checks(report, "candidates")[0]
     assert candidates["error"] == "unreadable" and candidates["residue"] is True
     assert candidates["rows"]["unreadable"] == 1
-    assert residue.stderr == ""
+    assert candidates["reason"] == "parse_error"
+    _residue_warning(residue.stderr, "candidates: parse_error", forbidden=(root,))
 
 
 def test_bounded_walk_refuses_cycles_and_bombs() -> None:
@@ -1328,6 +1330,19 @@ def _one_line_warning(stderr: str, *stores: str, forbidden: tuple[str, ...]) -> 
         assert text not in stderr
 
 
+def _residue_warning(stderr: str, *pairs: str, forbidden: tuple[str, ...] = ()) -> None:
+    """r4: residue prints exactly one stderr line naming ``store: reason`` pairs, no path."""
+
+    lines = stderr.strip().splitlines()
+    assert len(lines) == 1, stderr
+    assert "Traceback" not in stderr and lines[0].startswith("warning: ")
+    for pair in pairs:
+        assert pair in lines[0], stderr
+    for text in forbidden:
+        assert text not in stderr
+    assert "/" not in lines[0], stderr
+
+
 def _registered_outside(tmp_path: Path, repository: Repository) -> tuple[Path, Path]:
     related_dir = tmp_path / "outside-related"
     catalog_dir = tmp_path / "outside-catalog"
@@ -1367,7 +1382,12 @@ def test_registered_store_in_an_unsearchable_directory_is_unverified(
         deleted.stderr, "related", "catalog", forbidden=(str(tmp_path), str(home), root)
     )
     assert residue.returncode == 1, residue.stderr[-2000:]
-    assert residue.stderr == ""
+    _residue_warning(
+        residue.stderr,
+        "related: permission_denied",
+        "catalog: permission_denied",
+        forbidden=(str(tmp_path), str(home), root),
+    )
     report = json.loads(residue.stdout)
     assert report["clean"] is False
     assert {"related", "catalog"} <= set(report["residue"])
@@ -1483,7 +1503,10 @@ def test_unusable_registry_fails_closed(
 
     assert deleted.returncode == 0, deleted.stderr[-2000:]
     _one_line_warning(deleted.stderr, "related", "catalog", forbidden=(str(tmp_path), root))
-    assert residue.returncode == 1 and residue.stderr == "", residue.stderr[-2000:]
+    assert residue.returncode == 1, residue.stderr[-2000:]
+    _residue_warning(
+        residue.stderr, f"related: {reason}", f"catalog: {reason}", forbidden=(str(tmp_path), root)
+    )
     report = json.loads(residue.stdout)
     assert report["clean"] is False and {"related", "catalog"} <= set(report["residue"])
     for store in ("related", "catalog"):

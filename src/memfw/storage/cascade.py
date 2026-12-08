@@ -91,6 +91,7 @@ import yaml
 
 from ..core import local_data
 from ..core.vault_yaml import read_vault_yaml
+from . import derived_read
 from .candidate_files import parse_candidate_bytes, validate_candidate_hash
 
 _LOG = logging.getLogger(__name__)
@@ -178,8 +179,11 @@ def note_failure(name: str) -> None:
         current.add(name)
 
 
-class CandidateUnreadable(Exception):
-    """A candidate that cannot be scanned within bounds (cycle, alias bomb, too deep)."""
+class CandidateUnreadable(ValueError):
+    """A candidate that cannot be scanned within bounds (cycle, alias bomb, too deep).
+
+    A ``ValueError``, so the read helper reports it as ``parse_error``.
+    """
 
 
 class _CandidateLoader(yaml.SafeLoader):
@@ -348,18 +352,18 @@ def vault_keys(root: Path | str) -> list[str]:
 PROBE_FILE: Final = "file"
 PROBE_MISSING: Final = "missing"
 PROBE_OTHER: Final = "other"
-REASON_PERMISSION_DENIED: Final = "permission_denied"
-REASON_OS_ERROR: Final = "os_error"
-REASON_PARSE_ERROR: Final = "parse_error"
+REASON_PERMISSION_DENIED: Final = derived_read.REASON_PERMISSION_DENIED
+REASON_OS_ERROR: Final = derived_read.REASON_OS_ERROR
+REASON_PARSE_ERROR: Final = derived_read.REASON_PARSE_ERROR
 #: Every ``reason`` code (fixed).
-REASONS: Final = (REASON_PERMISSION_DENIED, REASON_OS_ERROR, REASON_PARSE_ERROR)
-_INACCESSIBLE: Final = frozenset({REASON_PERMISSION_DENIED, REASON_OS_ERROR})
+REASONS: Final = derived_read.REASONS
+_INACCESSIBLE: Final = frozenset(REASONS)
 
 
 def os_reason(error: BaseException) -> str:
-    """``permission_denied`` for a permission error (EACCES, EPERM), else ``os_error``."""
+    """The fixed reason code for ``error`` (:func:`memfw.storage.derived_read.reason_for`)."""
 
-    return REASON_PERMISSION_DENIED if isinstance(error, PermissionError) else REASON_OS_ERROR
+    return derived_read.reason_for(error)
 
 
 def probe(path: Path | str) -> str:
@@ -367,21 +371,19 @@ def probe(path: Path | str) -> str:
 
     ``file``, ``other`` (a symlink, a directory, ...), ``missing`` (only
     ``ENOENT``/``ENOTDIR``: nothing there), or, for any other error (a
-    directory on the way that cannot be searched, ``EIO``, a stale mount),
-    ``permission_denied`` / ``os_error`` (:func:`inaccessible`): the
+    directory on the way that cannot be searched, ``EIO``, a stale mount, a
+    NUL byte in the path), its reason code (:func:`inaccessible`): the
     location exists or may exist but cannot be inspected, so it cannot be
     told clean. The same on every Python version (``Path.exists`` swallows
     ``EACCES`` on 3.14 and raises it on 3.11).
     """
 
     try:
-        info = os.lstat(path)
-    except (FileNotFoundError, NotADirectoryError):
+        info = derived_read.lstat(path)
+    except derived_read.Unverified as exc:
+        return exc.reason
+    if info is None:
         return PROBE_MISSING
-    except OSError as exc:
-        return os_reason(exc)
-    except ValueError:
-        return REASON_OS_ERROR
     return PROBE_FILE if stat.S_ISREG(info.st_mode) else PROBE_OTHER
 
 
@@ -427,20 +429,13 @@ def _read_registry(path: Path, *, strict: bool = False) -> dict[str, list[str]]:
     callers must not take it as empty.
     """
 
-    state = probe(path)
-    if state == PROBE_MISSING:
-        return {}
     try:
-        if state != PROBE_FILE:
-            raise RegistryUnreadable(state if inaccessible(state) else REASON_OS_ERROR)
         try:
-            raw = path.read_bytes()
-        except OSError as exc:
-            raise RegistryUnreadable(os_reason(exc)) from exc
-        try:
-            payload = json.loads(raw.decode("utf-8"))
-        except (UnicodeDecodeError, ValueError, RecursionError) as exc:
-            raise RegistryUnreadable(REASON_PARSE_ERROR) from exc
+            payload = derived_read.read_json(path)
+        except derived_read.Unverified as exc:
+            raise RegistryUnreadable(exc.reason) from None
+        if payload is None:
+            return {}
         if not isinstance(payload, dict) or payload.get("format") != REGISTRY_FORMAT:
             raise RegistryUnreadable(REASON_PARSE_ERROR)
         stores = payload.get("stores")
@@ -466,11 +461,11 @@ def registered_scan(
     the list may be incomplete); ``None`` when every registry was read."""
 
     try:
-        registries = _registry_read_paths(root, home=home)
-    except OSError as exc:
-        return [], os_reason(exc)
-    except ValueError:
-        return [], REASON_OS_ERROR
+        registries = derived_read.attempt(
+            lambda: _registry_read_paths(root, home=home), location=True
+        )
+    except derived_read.Unverified as exc:
+        return [], exc.reason
     out: list[Path] = []
     reason: str | None = None
     for registry in registries:
@@ -480,12 +475,12 @@ def registered_scan(
             reason = reason or exc.reason
             continue
         for value in values:
-            candidate = Path(value)
             try:
-                # Only a plain absolute path with no symlink anywhere along it.
-                if not candidate.is_absolute() or candidate.resolve(strict=False) != candidate:
-                    continue
-            except (OSError, RuntimeError):
+                # Only a plain absolute path with no symlink anywhere along it;
+                # anything else is not what the registry writer wrote.
+                candidate = derived_read.plain_absolute(value)
+            except derived_read.Unverified as exc:
+                reason = reason or exc.reason
                 continue
             if candidate not in out:
                 out.append(candidate)
@@ -555,14 +550,13 @@ def register_derived_store(
 def _identity(path: Path) -> object:
     """Same-file key: ``(st_dev, st_ino)`` when it can be read, else the canonical path."""
 
+    identity = derived_read.file_identity(path)
+    if identity is not None:
+        return identity
     try:
-        info = os.stat(path)
-    except (OSError, ValueError):
-        try:
-            return canonical_path(path)
-        except (OSError, ValueError, RuntimeError):
-            return str(path.absolute())
-    return (info.st_dev, info.st_ino)
+        return canonical_path(path)
+    except (OSError, ValueError, RuntimeError):
+        return str(path.absolute())
 
 
 def _unique(paths: list[Path]) -> list[Path]:
@@ -593,15 +587,36 @@ def catalog_paths(root: Path | str, *, home: Path | None = None) -> list[Path]:
 
 def _cascade_targets(paths: list[Path]) -> tuple[list[Path], bool]:
     """``(files, unverified)``: the regular files among ``paths``, one per real
-    file, and whether any location could not be inspected (:func:`probe`).
-
-    Symlinks are dropped *before* deduplication, so a default path that is a
-    symlink to a registered file does not hide the registered (real) path.
+    file, and whether any location could not be handled (:func:`location_states`).
     """
 
-    states = [(path, probe(path)) for path in paths]
+    states = location_states(paths)
     files = _unique([path for path, state in states if state == PROBE_FILE])
     return files, any(inaccessible(state) for _path, state in states)
+
+
+def location_states(paths: list[Path]) -> list[tuple[Path, str]]:
+    """``(path, state)`` for each default or registered location (:func:`probe`).
+
+    A location that is not a regular file (a symlink, a directory, a FIFO) is
+    ``os_error``: it is not followed and not cleaned, so it cannot be told
+    clean. The one exception is a symlink to a regular file that is itself
+    one of ``paths`` (a default path linked to a registered file): that file
+    is handled under its own path, and the link is left out (``missing``).
+    """
+
+    probed = [(path, probe(path)) for path in paths]
+    handled = {
+        derived_read.file_identity(path) for path, state in probed if state == PROBE_FILE
+    }
+    handled.discard(None)
+    out: list[tuple[Path, str]] = []
+    for path, state in probed:
+        if state == PROBE_OTHER:
+            linked = os.path.islink(path) and derived_read.file_identity(path) in handled
+            state = PROBE_MISSING if linked else REASON_OS_ERROR
+        out.append((path, state))
+    return out
 
 
 def bm25s_index_dir(root: Path | str, *, home: Path | None = None) -> Path:
@@ -629,12 +644,14 @@ class Bm25sSurvey:
     ``builds``: ``idx-*`` directories; ``temporary``: ``.tmp-*`` directories a
     killed build left behind (never removed here: a build may still be
     writing one); ``unreadable``: an index directory exists but could not be
-    inspected or listed.
+    inspected or listed, or something other than a directory (a symlink, a
+    file) is in its place; ``reason``: the code of the first such failure.
     """
 
     builds: list[Path]
     temporary: list[Path]
     unreadable: bool
+    reason: str | None = None
 
 
 def bm25s_survey(root: Path | str, *, home: Path | None = None) -> Bm25sSurvey:
@@ -642,36 +659,33 @@ def bm25s_survey(root: Path | str, *, home: Path | None = None) -> Bm25sSurvey:
 
     builds: list[Path] = []
     temporary: list[Path] = []
-    unreadable = False
-    for directory in bm25s_index_dirs(root, home=home):
+    reason: str | None = None
+    try:
+        directories = derived_read.attempt(
+            lambda: bm25s_index_dirs(root, home=home), location=True
+        )
+    except derived_read.Unverified as exc:
+        return Bm25sSurvey([], [], True, exc.reason)
+    for directory in directories:
         try:
-            info = os.lstat(directory)
-        except (FileNotFoundError, NotADirectoryError):
-            continue
-        except OSError:
-            unreadable = True
-            continue
-        if not stat.S_ISDIR(info.st_mode):
-            continue
-        try:
-            with os.scandir(directory) as entries:
-                for entry in entries:
-                    if not entry.is_dir(follow_symlinks=False):
-                        continue
-                    if entry.name.startswith("idx-"):
-                        builds.append(Path(entry.path))
-                    elif entry.name.startswith(BM25S_TEMPORARY_PREFIX):
-                        temporary.append(Path(entry.path))
-        except OSError:
-            unreadable = True
-    return Bm25sSurvey(sorted(builds), sorted(temporary), unreadable)
+            listing = derived_read.entries(directory)
+            for entry in listing or ():
+                if not derived_read.is_dir_entry(entry):
+                    continue
+                if entry.name.startswith("idx-"):
+                    builds.append(directory / entry.name)
+                elif entry.name.startswith(BM25S_TEMPORARY_PREFIX):
+                    temporary.append(directory / entry.name)
+        except derived_read.Unverified as exc:
+            reason = reason or exc.reason
+    return Bm25sSurvey(sorted(builds), sorted(temporary), reason is not None, reason)
 
 
 def bm25s_scan(root: Path | str, *, home: Path | None = None) -> tuple[list[Path], bool]:
     """``(builds, unreadable)`` of :func:`bm25s_survey`.
 
-    A missing directory (or a symlink in its place, which is not followed) is
-    ``([], False)``; one that exists but cannot be inspected or listed is
+    A missing directory is ``([], False)``; one that exists but cannot be
+    inspected or listed, or a symlink or file in its place (not followed), is
     ``(builds listed so far, True)``: it cannot be told clean.
     """
 
@@ -686,48 +700,43 @@ def bm25s_builds(root: Path | str, *, home: Path | None = None) -> list[Path]:
 
 
 def _regular_file(path: Path) -> bool:
-    return probe(path) == PROBE_FILE
+    """True for a regular file, False when missing; :class:`derived_read.Unverified` otherwise."""
+
+    return derived_read.regular_file(path)
+
+
+def _candidate_name(name: str) -> bool:
+    return name.endswith((".md", ".json")) and not name.startswith(".")
+
+
+def candidates_base(root: Path | str) -> Path:
+    """``<vault>/_candidates`` of the resolved vault."""
+
+    return derived_read.attempt(lambda: Path(root).expanduser().resolve()) / "_candidates"
 
 
 def candidate_files(root: Path | str) -> Iterator[Path]:
     """Markdown and JSON files under ``_candidates/`` that may be memory candidates.
 
-    Skips ``forget/`` (deletion requests) and ``dream-rejections/``, symlinked
-    directories and files, and anything that resolves outside the vault.
+    Skips ``forget/``, ``dream-rejections/`` and the settled-outcome
+    directories, and symlinked directories and files inside the tree (never
+    followed, so nothing outside the vault is read). ``_candidates`` itself
+    missing yields nothing; a symlink or a file in its place, or a directory
+    that cannot be listed, raises :class:`derived_read.Unverified`.
     """
 
-    vault = Path(root).expanduser().resolve()
-    base = vault / "_candidates"
-    if base.is_symlink() or not base.is_dir():
-        return
-
-    def unreadable(error: OSError) -> None:
-        raise error
-
-    for directory, subdirs, files in os.walk(base, followlinks=False, onerror=unreadable):
-        current = Path(directory)
-        if current == base:
-            subdirs[:] = [name for name in subdirs if name not in CANDIDATE_SKIP_DIRS]
-        subdirs[:] = sorted(name for name in subdirs if not (current / name).is_symlink())
-        for name in sorted(files):
-            if not name.endswith((".md", ".json")) or name.startswith("."):
-                continue
-            path = current / name
-            if not _regular_file(path):
-                continue
-            try:
-                path.resolve().relative_to(vault)
-            except (OSError, RuntimeError, ValueError):
-                continue
-            yield path
+    yield from derived_read.walk_files(
+        candidates_base(root), keep=_candidate_name, skip_top=CANDIDATE_SKIP_DIRS
+    )
 
 
 # --- SQLite helpers -----------------------------------------------------------
 
 
 def _connect_rw(path: Path) -> sqlite3.Connection:
-    """A read-write connection that never creates ``path``."""
+    """A read-write connection that never creates ``path`` (checked by the read helper)."""
 
+    derived_read.sqlite_check(path)
     uri = f"file:{quote(str(path), safe='/')}?mode=rw"
     return sqlite3.connect(uri, uri=True, timeout=5)
 
@@ -962,13 +971,17 @@ def _purge_projection(vault: Path, kind: str, table: str, memory_id: str, home: 
 
     removed = 0
     unverified = False
-    for plain in projection_paths(vault, kind, home):
-        state = probe(plain)
-        if inaccessible(state):
+    for plain in derived_read.attempt(lambda: projection_paths(vault, kind, home), location=True):
+        try:
+            if not derived_read.regular_file(plain):
+                continue
+            current = derived_read.attempt(
+                lambda: local_data.projection_file(vault, kind, home=home), location=True
+            )
+        except derived_read.Unverified:
             unverified = True
-        elif state == PROBE_FILE:
-            current = local_data.projection_file(vault, kind, home=home)
-            removed += _purge_column(current.with_name(plain.name), table, memory_id)
+            continue
+        removed += _purge_column(current.with_name(plain.name), table, memory_id)
     if unverified:
         raise OSError("a projection location cannot be inspected")
     return removed
@@ -977,15 +990,23 @@ def _purge_projection(vault: Path, kind: str, table: str, memory_id: str, home: 
 def bm25s_build_lists(build: Path, memory_id: str) -> bool | None:
     """Whether one bm25s build's ``docs.json`` lists ``memory_id``; None when unreadable."""
 
-    docs = build / "docs.json"
     try:
-        if docs.is_symlink() or not docs.is_file():
-            return None
-        payload = json.loads(docs.read_text(encoding="utf-8"))
-    except (OSError, ValueError, RecursionError):
+        return bm25s_build_listing(build, memory_id)
+    except derived_read.Unverified:
         return None
+
+
+def bm25s_build_listing(build: Path, memory_id: str) -> bool:
+    """Whether one build's ``docs.json`` lists ``memory_id``.
+
+    Raises :class:`derived_read.Unverified`: ``parse_error`` when the file is
+    missing or is not ``{"ids": [...]}`` (every build writes one), else the
+    read's own reason.
+    """
+
+    payload = derived_read.read_json(build / "docs.json")
     if not isinstance(payload, dict) or not isinstance(payload.get("ids"), list):
-        return None
+        raise derived_read.Unverified(REASON_PARSE_ERROR)
     return memory_id in {item for item in payload["ids"] if isinstance(item, str)}
 
 
@@ -1173,9 +1194,10 @@ def scan_candidate(path: Path, raw: bytes, memory_id: str) -> CandidateScan:
 def read_candidate_file(path: Path) -> bytes:
     """The file's bytes, read at most one byte past ``CANDIDATE_MAX_BYTES``."""
 
-    descriptor = os.open(path, os.O_RDONLY | _O_NOFOLLOW)
-    with os.fdopen(descriptor, "rb") as stream:
-        return stream.read(CANDIDATE_MAX_BYTES + 1)
+    raw = derived_read.read_bytes(path, limit=CANDIDATE_MAX_BYTES)
+    if raw is None:
+        raise derived_read.Unverified(REASON_OS_ERROR)
+    return raw
 
 
 def candidate_references(raw: bytes, memory_id: str) -> tuple[bool, str] | None:
