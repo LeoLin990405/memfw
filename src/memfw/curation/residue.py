@@ -49,13 +49,18 @@ on; :mod:`memfw.storage.cascade`) the check also covers the default and
 registered related and catalog files (each check carries ``origin``:
 ``flag``, ``default`` or ``registered``; a default or registered location with
 no file is not listed, but every store keeps at least one check), every bm25s
-build of the vault's default index, and the staged candidates under
-``_candidates/`` (``candidates``: pending ones that still reference the id are
-residue, ``target-deleted`` ones are counted as ``marked``). Explicit options
-add a conversation worker state (``summaries``: reported as ``retained``,
-never residue), a handoff directory (``handoff``) and OKF export directories
-(``okf_export``); those match the id as a whole token. With the switch off the
-report is the earlier one, byte for byte, and those options are refused.
+build of the vault's default index (an index directory that cannot be listed
+is ``unreadable``), and the staged candidates under ``_candidates/``
+(``candidates``: pending ones that still reference the id are residue,
+``target-deleted`` ones are counted as ``marked``, files that cannot be
+scanned within bounds as ``unreadable``). The related check also counts
+vectors whose rowid names no item (``related_vectors``: a lexical-only rebuild
+left them behind), and the catalog check the memory's ``meta`` input row and
+``legacy_ids``. Explicit options add a conversation worker state
+(``summaries``: reported as ``retained``, never residue), a handoff directory
+(``handoff``) and OKF export directories (``okf_export``); those match the id
+as a whole token. With the switch off the report has the earlier shape and
+checks, and those options are refused.
 
 ``list_forget_requests`` reads the ``memfw-http/3`` ``POST /forget``
 candidates under ``<vault>/_candidates/forget/``; it never applies one.
@@ -284,15 +289,32 @@ def memory_state(repository: Repository, memory_id: str) -> str:
     return "deleted" if deleted else "absent"
 
 
-def _catalog_check(path: Path, memory_id: str, gone: bool) -> StoreCheck:
+def _catalog_check(path: Path, memory_id: str, gone: bool, *, extended: bool = False) -> StoreCheck:
+    """``extended`` (cascade switch on) also counts the ``meta`` input row and ``legacy_ids``."""
+
     check = StoreCheck(store="catalog", present=path.is_file())
     if not check.present:
         return check
     ref = f"mem:{memory_id}"
+    extra = ("meta", "legacy_ids") if extended else ()
 
     def read(connection: sqlite3.Connection) -> dict[str, int]:
         objects = _tables(connection)
         rows = {"objects": 0, "links": 0, "tombstones": 0}
+        if extended:
+            rows.update(meta=0, legacy_ids=0)
+            if "meta" in objects:
+                rows["meta"] = int(
+                    connection.execute(
+                        "SELECT COUNT(*) FROM meta WHERE key = ?", (f"input:{ref}",)
+                    ).fetchone()[0]
+                )
+            if "legacy_ids" in objects:
+                rows["legacy_ids"] = int(
+                    connection.execute(
+                        "SELECT COUNT(*) FROM legacy_ids WHERE ref = ?", (ref,)
+                    ).fetchone()[0]
+                )
         if "objects" in objects:
             rows["objects"] = int(
                 connection.execute(
@@ -320,7 +342,7 @@ def _catalog_check(path: Path, memory_id: str, gone: bool) -> StoreCheck:
     if check.error is None and gone:
         # A tombstone records the withdrawal event; it does not prove that the
         # exported object or its links were removed from the catalogue.
-        check.residue = any(check.rows.get(name, 0) for name in ("objects", "links"))
+        check.residue = any(check.rows.get(name, 0) for name in ("objects", "links", *extra))
     return check
 
 
@@ -357,7 +379,39 @@ def _json_check(path: Path, memory_id: str, store: str, gone: bool) -> StoreChec
     return check
 
 
-def _related_check(path: Path, memory_id: str, state: str) -> StoreCheck:
+def _orphan_vectors(path: Path) -> int:
+    """Vector rowids (vec0 shadow table, readable without sqlite-vec) that name no item."""
+
+    def read(connection: sqlite3.Connection) -> int:
+        tables = _tables(connection)
+        if "related_vectors_rowids" not in tables or "related_items" not in tables:
+            return 0
+        row = connection.execute(
+            "SELECT COUNT(*) FROM related_vectors_rowids "
+            "WHERE rowid NOT IN (SELECT rowid FROM related_items)"
+        ).fetchone()
+        return int(row[0]) if row else 0
+
+    return _read_stable(path, read)
+
+
+def _bm25s_build_check(build: Path, memory_id: str, gone: bool) -> StoreCheck:
+    """One default bm25s build: its ``docs.json`` must be ``{"ids": [...]}`` or it is unreadable."""
+
+    check = StoreCheck(store="bm25s", present=True, origin="default")
+    listed = derived.bm25s_build_lists(build, memory_id)
+    if listed is None:
+        check.error = "unreadable"
+        return check
+    check.rows = {"memory_id": 1 if listed else 0}
+    if gone:
+        check.residue = listed
+    return check
+
+
+def _related_check(path: Path, memory_id: str, state: str, *, vectors: bool = False) -> StoreCheck:
+    """``vectors`` (cascade switch on) also counts vectors whose rowid names no item."""
+
     check = _count_rows(
         path,
         {
@@ -370,6 +424,11 @@ def _related_check(path: Path, memory_id: str, state: str) -> StoreCheck:
         },
     )
     check.store = "related"
+    if vectors and check.present and check.error is None:
+        try:
+            check.rows["related_vectors"] = _orphan_vectors(path)
+        except (sqlite3.Error, OSError):
+            check.error = "unreadable"
     if check.error is None and state != "live":
         check.residue = any(check.rows.values())
     return check
@@ -452,40 +511,28 @@ def _candidates_check(root: Path, memory_id: str, gone: bool) -> StoreCheck:
     check = StoreCheck(store="candidates", present=base.is_dir())
     if not check.present:
         return check
-    pattern = derived.token_pattern(memory_id)
-    pending = marked = 0
+    pending = marked = unreadable = 0
     try:
         for path in derived.candidate_files(root):
-            raw = path.read_bytes()
-            status: str | None
-            referenced: bool
-            parsed = derived.candidate_references(raw, memory_id) if path.suffix == ".md" else None
-            if parsed is not None:
-                referenced, status = parsed
-            else:
-                try:
-                    payload = json.loads(raw.decode("utf-8")) if path.suffix == ".json" else None
-                except (UnicodeDecodeError, ValueError):
-                    payload = None
-                if isinstance(payload, dict):
-                    referenced = derived.references(payload, memory_id)
-                    raw_status = payload.get("status")
-                    status = None if raw_status in (None, "", "pending") else str(raw_status)
-                else:
-                    # Unknown format: a whole-token mention cannot be told apart
-                    # from a live reference, so it counts (fail closed).
-                    referenced = bool(pattern.search(raw.decode("utf-8", errors="replace")))
-                    status = None
-            if not referenced:
+            try:
+                scan = derived.scan_candidate(path, path.read_bytes(), memory_id)
+            except Exception:  # noqa: BLE001 - untrusted file: fail closed, never crash
+                # Unreadable, too deep, a cycle or an alias bomb: it cannot be
+                # told clean (and no traceback or path may reach the output).
+                unreadable += 1
                 continue
-            if status in (None, "pending"):
+            if not scan.referenced:
+                continue
+            if scan.status == "pending":
                 pending += 1
-            elif status == derived.TARGET_DELETED:
+            elif scan.status == derived.TARGET_DELETED:
                 marked += 1
     except OSError:
         check.error = "unreadable"
         return check
-    check.rows = {"pending": pending, "marked": marked}
+    check.rows = {"pending": pending, "marked": marked, "unreadable": unreadable}
+    if unreadable:
+        check.error = "unreadable"
     if gone:
         check.residue = pending > 0
     return check
@@ -496,6 +543,10 @@ def _summaries_check(path: Path, memory_id: str) -> StoreCheck:
 
     check = StoreCheck(store="summaries", present=path.is_file())
     if not check.present:
+        if path.exists() or path.is_symlink():
+            # A directory (or another non-file) where the state should be.
+            check.present = True
+            check.error = "unreadable"
         return check
     pattern = derived.token_pattern(memory_id)
 
@@ -588,7 +639,7 @@ def projection_residue(
             related_db, derived.related_paths(repository.root, home=home), {str(default_related)}
         )
         for path, origin in located or [(default_related, "default")]:
-            related = _related_check(path, memory_id, state)
+            related = _related_check(path, memory_id, state, vectors=True)
             related.origin = origin
             checks.append(related)
     else:
@@ -639,24 +690,23 @@ def projection_residue(
             catalog_db, derived.catalog_paths(repository.root, home=home), {str(default_catalog)}
         )
         for path, origin in located or [(default_catalog, "default")]:
-            catalog = _catalog_check(path, memory_id, gone)
+            catalog = _catalog_check(path, memory_id, gone, extended=True)
             catalog.origin = origin
             checks.append(catalog)
         if bm25s_manifest is not None:
             bm25s = _json_check(Path(bm25s_manifest), memory_id, "bm25s", gone)
             bm25s.origin = "flag"
             checks.append(bm25s)
-        builds = derived.bm25s_builds(repository.root, home=home)
-        if bm25s_manifest is None and not builds:
+        builds, unlisted = derived.bm25s_scan(repository.root, home=home)
+        if unlisted:
+            # The index directory exists but cannot be listed: fail closed.
+            checks.append(
+                StoreCheck(store="bm25s", present=True, error="unreadable", origin="default")
+            )
+        elif bm25s_manifest is None and not builds:
             checks.append(StoreCheck(store="bm25s", present=False, origin="default"))
         for build in builds:
-            bm25s = _json_check(build / "docs.json", memory_id, "bm25s", gone)
-            if not bm25s.present:
-                # A build directory without its docs list cannot be told clean.
-                bm25s.present = True
-                bm25s.error = "unreadable"
-            bm25s.origin = "default"
-            checks.append(bm25s)
+            checks.append(_bm25s_build_check(build, memory_id, gone))
         for store, manifest in (("qdrant", qdrant_manifest), ("qmd", qmd_manifest)):
             if manifest is not None:
                 checks.append(_json_check(Path(manifest), memory_id, store, gone))

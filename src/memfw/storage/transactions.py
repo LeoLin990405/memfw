@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import logging
 import os
 import shutil
 from collections.abc import Callable, Iterator
@@ -17,6 +18,8 @@ from ..core.context import RepositoryHost
 from ..core.errors import IntegrityError
 from ..core.models import EventKind, Tier
 from ..core.vault_yaml import MAX_VAULT_YAML_BYTES, VaultYamlReadError, read_vault_yaml_bytes
+
+_LOG = logging.getLogger(__name__)
 
 P = ParamSpec("P")
 R = TypeVar("R")
@@ -357,6 +360,16 @@ class TransactionMixin:
                         self.index_path.unlink(missing_ok=True)
                         Path(f"{self.index_path}-wal").unlink(missing_ok=True)
                         Path(f"{self.index_path}-shm").unlink(missing_ok=True)
+                        # The DELETE is committed but the interrupted run may
+                        # not have reached the derived-store cascade; replay it
+                        # (idempotent; each step fails on its own, never here).
+                        from .cascade import cascade_delete, note_failure
+
+                        try:
+                            cascade_delete(self.root, memory_id)
+                        except Exception:
+                            _LOG.debug("delete cascade replay for %s failed", memory_id)
+                            note_failure("cascade")
                     continue
                 if self._has_version(memory_id, digest):
                     raw = self._read_version(memory_id, digest)

@@ -99,34 +99,32 @@ def review_root(
 ) -> None:
     if context.invoked_subcommand is not None:
         return
-    try:
-        parsed = json.loads(edited_output) if edited_output is not None else None
-        if parsed is not None and not isinstance(parsed, dict):
-            raise IntegrityError("Edited output must be a JSON object")
-        _emit(
-            review_command(
-                Path(root),
-                approve_all=approve_all,
-                filter_type=filter_type,
-                dry_run=dry_run,
-                proposal_id=proposal_id,
-                decision=decision,
-                payload_hash=payload_hash,
-                edited_output=parsed,
-                apply=apply_proposal,
-            )
-        )
-    except (IntegrityError, ValueError, TypeError) as exc:
-        raise typer.BadParameter(str(exc)) from exc
-    from ..storage.cascade import take_failures
+    from ..storage.cascade import collect_failures, failure_warning
 
-    failed = take_failures()
-    if failed:
-        typer.echo(
-            "warning: some derived stores may still carry the deleted memory "
-            f"({', '.join(sorted(failed))}); run `memfw forget residue <id>`",
-            err=True,
-        )
+    with collect_failures() as failed:
+        try:
+            parsed = json.loads(edited_output) if edited_output is not None else None
+            if parsed is not None and not isinstance(parsed, dict):
+                raise IntegrityError("Edited output must be a JSON object")
+            _emit(
+                review_command(
+                    Path(root),
+                    approve_all=approve_all,
+                    filter_type=filter_type,
+                    dry_run=dry_run,
+                    proposal_id=proposal_id,
+                    decision=decision,
+                    payload_hash=payload_hash,
+                    edited_output=parsed,
+                    apply=apply_proposal,
+                )
+            )
+        except (IntegrityError, ValueError, TypeError) as exc:
+            raise typer.BadParameter(str(exc)) from exc
+        finally:
+            message = failure_warning(failed)
+            if message is not None:
+                typer.echo(message, err=True)
 
 
 @app.command("list")

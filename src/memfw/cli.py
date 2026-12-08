@@ -7,7 +7,8 @@ import json
 import os
 import sys
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from copy import copy
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -1643,22 +1644,22 @@ def review(
         if not isinstance(parsed, dict) or not all(isinstance(key, str) for key in parsed):
             raise typer.BadParameter("--edited-output must be a JSON object")
         output = parsed
-    try:
-        result = run_review(
-            root,
-            approve_all=approve_all,
-            filter_type=filter_type,
-            dry_run=dry_run,
-            proposal_id=proposal_id,
-            decision=decision,
-            payload_hash=payload_hash,
-            edited_output=output,
-            apply=apply_proposal,
-        )
-    except IntegrityError as exc:
-        raise typer.BadParameter(str(exc)) from exc
-    typer.echo(json.dumps(result, ensure_ascii=False, sort_keys=True, indent=2))
-    _warn_delete_cascade()
+    with _delete_cascade_warning():
+        try:
+            result = run_review(
+                root,
+                approve_all=approve_all,
+                filter_type=filter_type,
+                dry_run=dry_run,
+                proposal_id=proposal_id,
+                decision=decision,
+                payload_hash=payload_hash,
+                edited_output=output,
+                apply=apply_proposal,
+            )
+        except IntegrityError as exc:
+            raise typer.BadParameter(str(exc)) from exc
+        typer.echo(json.dumps(result, ensure_ascii=False, sort_keys=True, indent=2))
 
 
 def _json_option(raw: str | None, option: str) -> Any:
@@ -2253,25 +2254,31 @@ def delete(
                 )
             )
             return
-        repository.delete(memory_id)
+        with _delete_cascade_warning():
+            repository.delete(memory_id)
+            typer.echo(f"Deleted {memory_id}; rollback is unavailable")
     except MemfwError as exc:
         raise typer.BadParameter(str(exc)) from exc
-    typer.echo(f"Deleted {memory_id}; rollback is unavailable")
-    _warn_delete_cascade(repository)
 
 
-def _warn_delete_cascade(repository: Repository | None = None) -> None:
-    """One stderr line when a delete could not clean every derived store (no paths, no text)."""
+@contextmanager
+def _delete_cascade_warning() -> Iterator[None]:
+    """Collect the delete-cascade failures of this command; print one stderr line at the end.
 
-    from .storage.cascade import take_failures
+    The line names stores only (no paths, no text) and points to
+    ``memfw forget residue``. It is printed even when the command fails after
+    a delete was committed.
+    """
 
-    failed = take_failures()
-    if failed:
-        typer.echo(
-            "warning: some derived stores may still carry the deleted memory "
-            f"({', '.join(sorted(failed))}); run `memfw forget residue <id>`",
-            err=True,
-        )
+    from .storage.cascade import collect_failures, failure_warning
+
+    with collect_failures() as failed:
+        try:
+            yield
+        finally:
+            message = failure_warning(failed)
+            if message is not None:
+                typer.echo(message, err=True)
 
 
 def _register_derived(root: Path, kind: str, store: Path, default: Path) -> None:
@@ -2441,8 +2448,9 @@ def recover(
     if dry_run:
         typer.echo(json.dumps({"pending": repository.pending_path.exists(), "writes": False}))
         return
-    changed = repository.recover_pending()
-    typer.echo(json.dumps({"reconciled_memory_ids": changed}, ensure_ascii=False))
+    with _delete_cascade_warning():
+        changed = repository.recover_pending()
+        typer.echo(json.dumps({"reconciled_memory_ids": changed}, ensure_ascii=False))
 
 
 @log_app.command("replay")
@@ -2859,20 +2867,20 @@ def approve_proposal(
             repository.check_proposal_approval(proposal_id, data)
             typer.echo(json.dumps({"proposal_id": proposal_id, "payload_valid": True}))
             return
-        result = repository.decide_proposal(proposal_id, payload=data)
+        with _delete_cascade_warning():
+            result = repository.decide_proposal(proposal_id, payload=data)
+            typer.echo(
+                json.dumps(
+                    {
+                        "approved": proposal_id,
+                        "memory_id": data.get("memory_id"),
+                        "deleted": result is None,
+                    },
+                    ensure_ascii=False,
+                )
+            )
     except (ValueError, MemfwError) as exc:
         raise typer.BadParameter(str(exc)) from exc
-    typer.echo(
-        json.dumps(
-            {
-                "approved": proposal_id,
-                "memory_id": data.get("memory_id"),
-                "deleted": result is None,
-            },
-            ensure_ascii=False,
-        )
-    )
-    _warn_delete_cascade(repository)
 
 
 @budget_app.command("show")
@@ -3006,21 +3014,21 @@ def forget_run(
     """Plan policy-driven forgetting; applying soft or hard action is explicit."""
     repository = _repo(root)
     action = {"cold": "soft", "delete": "hard"}.get(action, action)
-    try:
-        result = run_forget(
-            repository,
-            policy,
-            _limits(repository),
-            now=repository._now(),
-            scope=scope,
-            action=action,
-            dry_run=dry_run,
-            actor="human",
-        )
-    except (IntegrityError, ValueError) as exc:
-        raise typer.BadParameter(str(exc)) from exc
-    typer.echo(json.dumps(result.as_dict(), ensure_ascii=False, sort_keys=True, indent=2))
-    _warn_delete_cascade(repository)
+    with _delete_cascade_warning():
+        try:
+            result = run_forget(
+                repository,
+                policy,
+                _limits(repository),
+                now=repository._now(),
+                scope=scope,
+                action=action,
+                dry_run=dry_run,
+                actor="human",
+            )
+        except (IntegrityError, ValueError) as exc:
+            raise typer.BadParameter(str(exc)) from exc
+        typer.echo(json.dumps(result.as_dict(), ensure_ascii=False, sort_keys=True, indent=2))
 
 
 @forget_app.command("residue")

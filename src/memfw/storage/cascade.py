@@ -7,19 +7,34 @@ never undoes or blocks the delete itself:
 
 * the related projection (``related_items``, ``related_edges`` and the
   ``related_vectors`` sqlite-vec rows): the memory's rows are deleted and the
-  file is ``VACUUM``-ed so the text does not stay in free pages. When the
-  vector table exists but sqlite-vec cannot be loaded, the whole file is
-  removed instead (it is derived; ``memfw memory-related-build`` rebuilds it);
-* the catalog (``objects``, ``links``, ``legacy_ids`` for ``mem:<id>``), then
+  file is ``VACUUM``-ed so the text does not stay in free pages. Vectors are
+  keyed by the item's rowid only, and a lexical-only rebuild renumbers the
+  items without touching the vectors; so when the vector table exists but
+  sqlite-vec cannot be loaded, or its rowids are not exactly the items'
+  rowids, the whole file is removed instead (it is derived;
+  ``memfw memory-related-build`` rebuilds it);
+* the catalog (``objects``, ``links``, ``legacy_ids`` for ``mem:<id>`` and the
+  ``meta`` row ``input:mem:<id>`` that records the memory's source input), then
   ``VACUUM``. No catalog tombstone is written here: the next
   ``memfw catalog build`` replays the DELETE event into ``tombstones``;
 * the bm25s adapter's builds under ``~/.local/share/memfw/adapters/bm25s/
   <vault key>/``: every ``idx-*`` build whose ``docs.json`` lists the id (or
-  cannot be read) is removed; the next search rebuilds;
+  cannot be read) is removed; the next search rebuilds. A directory that
+  exists but cannot be listed fails the step (it cannot be told clean);
 * the corroboration and usage projections (ids, counts and times only);
 * pending staged candidates under ``_candidates/`` that reference the id:
-  they are marked ``status: target-deleted`` with ``target_deleted: [<id>]``;
-  the body and ``content_hash`` are left untouched.
+  Markdown candidates (frontmatter) and JSON candidate records (a JSON object
+  with a ``status``, as ``memfw.ports.staging`` writes) are marked
+  ``status: target-deleted`` with ``target_deleted: [<id>]``; the body,
+  ``content_hash`` and ``content_sha256`` are left untouched. A candidate
+  that cannot be marked (hash mismatch, a JSON pack without ``status``, an
+  unknown format, or a file that cannot be scanned within bounds) fails the
+  step and stays pending, so ``memfw forget residue`` still reports it.
+
+Candidate files are untrusted input (agents and sync tools write them):
+parsed values are walked iteratively with a node budget that counts shared
+(YAML alias) nodes as expanded, so cycles and alias bombs read as
+unreadable instead of hanging a delete that is already committed.
 
 Which related and catalog files exist is not knowable from the vault alone:
 ``memfw memory-related-build`` writes where ``--related-db`` says (relative to
@@ -36,12 +51,16 @@ marks, which follow the candidate-expiry precedent
 (``memfw.capture.lifecycle``): frontmatter only, atomic replace.
 
 No function here logs or returns memory text or host paths; reports carry
-store names and counts only.
+store names and counts only. Failed steps are reported in the returned
+:class:`CascadeReport` and to the innermost :func:`collect_failures` block of
+the calling context (the CLI prints one stderr line); nothing is kept
+process-wide.
 """
 
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import json
 import logging
 import os
@@ -51,7 +70,8 @@ import shutil
 import sqlite3
 import stat
 from collections.abc import Callable, Iterator, Mapping
-from contextlib import closing
+from contextlib import closing, contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from functools import partial
 from pathlib import Path
@@ -97,25 +117,63 @@ _DIR_FLAGS: Final = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O
 _O_NOFOLLOW: Final = getattr(os, "O_NOFOLLOW", 0)
 _SIDECARS: Final = ("-wal", "-shm", "-journal")
 
+#: Most nodes one candidate's parsed value may expand to (mappings, lists and
+#: scalars; a node shared through YAML aliases counts once per use). Cycles
+#: and alias bombs exceed it and the file reads as unreadable.
+CANDIDATE_NODE_LIMIT: Final = 100_000
+
 #: Test hook: called with the step name before each step (lets a test fail one).
 _STEP_HOOK: Callable[[str], None] | None = None
-#: Store names whose cascade step failed in this process since the last
-#: :func:`take_failures` (the CLI prints one stderr line and clears it).
-_FAILED: set[str] = set()
+#: The failure set of the innermost :func:`collect_failures` block of this
+#: context (None outside one: failures then live only in the report).
+_COLLECTOR: ContextVar[set[str] | None] = ContextVar("memfw_cascade_failures", default=None)
+
+
+@contextmanager
+def collect_failures() -> Iterator[set[str]]:
+    """Collect the names of cascade steps that fail inside this block.
+
+    Scoped to the calling context (thread or task), so a long-running MCP or
+    HTTP process never carries one request's failures into another.
+    """
+
+    failed: set[str] = set()
+    token = _COLLECTOR.set(failed)
+    try:
+        yield failed
+    finally:
+        _COLLECTOR.reset(token)
+
+
+def failure_warning(failed: set[str]) -> str | None:
+    """The one stderr line for failed cascade steps (store names only), or None."""
+
+    if not failed:
+        return None
+    return (
+        "warning: some derived stores may still carry the deleted memory "
+        f"({', '.join(sorted(failed))}); run `memfw forget residue <id>`"
+    )
 
 
 def note_failure(name: str) -> None:
     """Record that the cascade step (or the whole cascade) ``name`` failed."""
 
-    _FAILED.add(name)
+    current = _COLLECTOR.get()
+    if current is not None:
+        current.add(name)
 
 
-def take_failures() -> set[str]:
-    """The failed step names recorded so far, and clear them."""
+class CandidateUnreadable(Exception):
+    """A candidate that cannot be scanned within bounds (cycle, alias bomb, too deep)."""
 
-    failed = set(_FAILED)
-    _FAILED.clear()
-    return failed
+
+class StepIncomplete(Exception):
+    """A step that did part of its work: ``count`` items done, the rest failed."""
+
+    def __init__(self, count: int) -> None:
+        super().__init__("step incomplete")
+        self.count = count
 
 
 # --- switch -------------------------------------------------------------------
@@ -151,21 +209,88 @@ def token_pattern(memory_id: str) -> re.Pattern[str]:
     return re.compile(rf"(?<![A-Za-z0-9_-]){re.escape(memory_id)}(?![A-Za-z0-9_-])")
 
 
-def references(value: object, memory_id: str) -> bool:
-    """True when ``value`` (nested mappings and lists) holds ``<id>`` or ``mem:<id>`` exactly."""
+def _children(item: object) -> list[object] | None:
+    if isinstance(item, Mapping):
+        return list(item.values())
+    if isinstance(item, (list, tuple)):
+        return list(item)
+    return None
 
-    targets = {memory_id, f"mem:{memory_id}"}
+
+def check_bounded(value: object, limit: int = CANDIDATE_NODE_LIMIT) -> int:
+    """The expanded node count of ``value``; :class:`CandidateUnreadable` past ``limit``.
+
+    Iterative, memoised by object identity (linear in the distinct nodes even
+    for an alias bomb); a container that contains itself is a cycle and is
+    refused outright.
+    """
+
+    sizes: dict[int, int] = {}
+    on_path: set[int] = set()
+    stack: list[tuple[object, bool]] = [(value, False)]
+    while stack:
+        item, done = stack.pop()
+        children = _children(item)
+        if children is None:
+            continue
+        key = id(item)
+        if done:
+            on_path.discard(key)
+            total = 1
+            for child in children:
+                total += sizes.get(id(child), 1) if _children(child) is not None else 1
+                if total > limit:
+                    raise CandidateUnreadable("candidate is too large to scan")
+            sizes[key] = total
+            continue
+        if key in sizes:
+            continue
+        if key in on_path:
+            raise CandidateUnreadable("candidate contains a cycle")
+        on_path.add(key)
+        stack.append((item, True))
+        stack.extend((child, False) for child in children if _children(child) is not None)
+    total = sizes.get(id(value), 1)
+    if total > limit:
+        raise CandidateUnreadable("candidate is too large to scan")
+    return total
+
+
+def _strings(value: object) -> Iterator[str]:
+    """Every string value in ``value`` (nested), each container visited once."""
+
+    seen: set[int] = set()
     stack: list[object] = [value]
     while stack:
         item = stack.pop()
         if isinstance(item, str):
-            if item in targets:
-                return True
-        elif isinstance(item, Mapping):
-            stack.extend(item.values())
-        elif isinstance(item, (list, tuple)):
-            stack.extend(item)
-    return False
+            yield item
+            continue
+        children = _children(item)
+        if children is None or id(item) in seen:
+            continue
+        seen.add(id(item))
+        stack.extend(children)
+
+
+def references(value: object, memory_id: str) -> bool:
+    """True when ``value`` (nested mappings and lists) holds ``<id>`` or ``mem:<id>`` exactly."""
+
+    targets = {memory_id, f"mem:{memory_id}"}
+    return any(item in targets for item in _strings(value))
+
+
+def mentions_ref(value: object, memory_id: str) -> bool:
+    """True when a string in ``value`` (nested) contains ``mem:<id>`` as a whole token."""
+
+    pattern = ref_pattern(memory_id)
+    return any(pattern.search(item) for item in _strings(value))
+
+
+def ref_pattern(memory_id: str) -> re.Pattern[str]:
+    """``mem:<id>`` as a whole token (the Markdown candidate body rule)."""
+
+    return re.compile(rf"(?<![A-Za-z0-9_-])mem:{re.escape(memory_id)}(?![A-Za-z0-9_-])")
 
 
 # --- registry -----------------------------------------------------------------
@@ -283,12 +408,14 @@ def register_derived_store(
 
 
 def _unique(paths: list[Path]) -> list[Path]:
+    """``paths`` without repeats of the same file (compared by real path)."""
+
     seen: set[str] = set()
     out: list[Path] = []
     for path in paths:
         try:
-            key = str(path.resolve(strict=False))
-        except (OSError, RuntimeError):
+            key = os.path.realpath(path)
+        except (OSError, ValueError):
             key = str(path.absolute())
         if key not in seen:
             seen.add(key)
@@ -297,15 +424,25 @@ def _unique(paths: list[Path]) -> list[Path]:
 
 
 def related_paths(root: Path | str, *, home: Path | None = None) -> list[Path]:
-    """Default ``<vault>/.memfw-related.sqlite`` plus registered related files."""
+    """Default ``<vault>/.memfw-related.sqlite`` plus registered related files (may repeat)."""
 
-    return _unique([Path(root) / RELATED_DEFAULT, *registered_stores(root, "related", home=home)])
+    return [Path(root) / RELATED_DEFAULT, *registered_stores(root, "related", home=home)]
 
 
 def catalog_paths(root: Path | str, *, home: Path | None = None) -> list[Path]:
-    """Default ``<vault>/catalog.sqlite3`` plus registered catalog files."""
+    """Default ``<vault>/catalog.sqlite3`` plus registered catalog files (may repeat)."""
 
-    return _unique([Path(root) / CATALOG_DEFAULT, *registered_stores(root, "catalog", home=home)])
+    return [Path(root) / CATALOG_DEFAULT, *registered_stores(root, "catalog", home=home)]
+
+
+def _cascade_targets(paths: list[Path]) -> list[Path]:
+    """The regular files among ``paths``, one per real file.
+
+    Symlinks are dropped *before* deduplication, so a default path that is a
+    symlink to a registered file does not hide the registered (real) path.
+    """
+
+    return _unique([path for path in paths if _regular_file(path)])
 
 
 def bm25s_index_dir(root: Path | str, *, home: Path | None = None) -> Path:
@@ -315,20 +452,39 @@ def bm25s_index_dir(root: Path | str, *, home: Path | None = None) -> Path:
     return base / BM25S_DATA_DIR / local_data.vault_key(root)
 
 
-def bm25s_builds(root: Path | str, *, home: Path | None = None) -> list[Path]:
-    """Every ``idx-*`` build directory (not a symlink) of this vault's default index."""
+def bm25s_scan(root: Path | str, *, home: Path | None = None) -> tuple[list[Path], bool]:
+    """``(builds, unreadable)`` for this vault's default bm25s index directory.
+
+    ``builds`` are the ``idx-*`` build directories (not symlinks). A missing
+    directory (or a symlink in its place, which is not followed) is
+    ``([], False)``; one that exists but cannot be inspected or listed is
+    ``(builds listed so far, True)``: it cannot be told clean.
+    """
 
     directory = bm25s_index_dir(root, home=home)
     try:
-        if directory.is_symlink() or not directory.is_dir():
-            return []
-        return sorted(
-            child
-            for child in directory.iterdir()
-            if child.name.startswith("idx-") and child.is_dir() and not child.is_symlink()
-        )
+        info = os.lstat(directory)
+    except (FileNotFoundError, NotADirectoryError):
+        return [], False
     except OSError:
-        return []
+        return [], True
+    if not stat.S_ISDIR(info.st_mode):
+        return [], False
+    builds: list[Path] = []
+    try:
+        with os.scandir(directory) as entries:
+            for entry in entries:
+                if entry.name.startswith("idx-") and entry.is_dir(follow_symlinks=False):
+                    builds.append(Path(entry.path))
+    except OSError:
+        return sorted(builds), True
+    return sorted(builds), False
+
+
+def bm25s_builds(root: Path | str, *, home: Path | None = None) -> list[Path]:
+    """Every ``idx-*`` build directory (not a symlink) of this vault's default index."""
+
+    return bm25s_scan(root, home=home)[0]
 
 
 def _regular_file(path: Path) -> bool:
@@ -396,11 +552,18 @@ def _has_columns(connection: sqlite3.Connection, table: str, wanted: set[str]) -
 
 
 def _compact(connection: sqlite3.Connection) -> None:
-    """Rewrite the file so deleted rows leave nothing in free pages or the WAL."""
+    """Rewrite the file so deleted rows leave nothing in free pages or the WAL.
+
+    ``wal_checkpoint`` reports ``busy`` instead of failing when a reader holds
+    the WAL; then the deleted rows may still be in the ``-wal`` file, so the
+    step fails (the CLI warns; ``forget residue`` reads the WAL too). Outside
+    WAL mode the pragma is a no-op that reports ``(0, -1, -1)``.
+    """
 
     connection.execute("VACUUM")
-    with contextlib.suppress(sqlite3.Error):
-        connection.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    row = connection.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+    if row is not None and int(row[0]) != 0:
+        raise sqlite3.OperationalError("WAL checkpoint was blocked by a reader")
 
 
 def _remove_store_file(path: Path) -> None:
@@ -421,6 +584,21 @@ def _load_vec(connection: sqlite3.Connection) -> bool:
     return True
 
 
+def _vectors_aligned(connection: sqlite3.Connection) -> bool:
+    """Whether the vector rowids are exactly the item rowids (as a semantic build leaves them).
+
+    ``memory-related-build`` without an embedding URL rewrites ``related_items``
+    (new rowids) and leaves ``related_vectors`` as it was, so a vector's rowid
+    may then name another item. Equal rowid sets do not prove alignment in
+    every case, but unequal ones prove misalignment (or a build that embedded
+    only some items); either way the vectors cannot be edited row by row.
+    """
+
+    vectors = {int(row[0]) for row in connection.execute("SELECT rowid FROM related_vectors")}
+    items = {int(row[0]) for row in connection.execute("SELECT rowid FROM related_items")}
+    return vectors == items
+
+
 def purge_related(path: Path, memory_id: str) -> int:
     """Delete ``memory_id`` from one related projection; the number of rows (or files) removed."""
 
@@ -433,22 +611,22 @@ def purge_related(path: Path, memory_id: str) -> int:
         if not _has_columns(connection, "related_items", {"source", "id", "title", "path"}):
             return 0
         connection.execute("PRAGMA secure_delete=ON")
-        rowids: list[int] = []
-        if "related_items" in tables:
-            rowids = [
-                int(row[0])
-                for row in connection.execute(
-                    "SELECT rowid FROM related_items WHERE source = 'memory' AND id = ?",
-                    (memory_id,),
-                )
-            ]
+        rowids: list[int] = [
+            int(row[0])
+            for row in connection.execute(
+                "SELECT rowid FROM related_items WHERE source = 'memory' AND id = ?",
+                (memory_id,),
+            )
+        ]
         if rowids and "related_vectors" in tables:
-            if _load_vec(connection):
+            if _load_vec(connection) and _vectors_aligned(connection):
                 for rowid in rowids:
                     removed += connection.execute(
                         "DELETE FROM related_vectors WHERE rowid = ?", (rowid,)
                     ).rowcount
             else:
+                # Cannot edit the vectors, or cannot tell which vector is the
+                # memory's: do not keep a file that cannot be proven clean.
                 drop_file = True
         if not drop_file:
             if "related_edges" in tables:
@@ -471,7 +649,7 @@ def purge_related(path: Path, memory_id: str) -> int:
 
 
 def purge_catalog(path: Path, memory_id: str) -> int:
-    """Delete ``mem:<id>`` objects, links and legacy ids from one catalog; rows removed."""
+    """Delete ``mem:<id>`` objects, links, legacy ids and its input ``meta`` row; rows removed."""
 
     if not _regular_file(path):
         return 0
@@ -491,6 +669,9 @@ def purge_catalog(path: Path, memory_id: str) -> int:
             ).rowcount
         if "legacy_ids" in tables:
             removed += connection.execute("DELETE FROM legacy_ids WHERE ref = ?", (ref,)).rowcount
+        # The builder keeps each object's source input (tags, tenant, privacy,
+        # evidence refs) under ``input:<ref>``.
+        removed += connection.execute("DELETE FROM meta WHERE key = ?", (f"input:{ref}",)).rowcount
         connection.commit()
         if removed:
             _compact(connection)
@@ -528,47 +709,65 @@ def bm25s_build_lists(build: Path, memory_id: str) -> bool | None:
         if docs.is_symlink() or not docs.is_file():
             return None
         payload = json.loads(docs.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):
         return None
     if not isinstance(payload, dict) or not isinstance(payload.get("ids"), list):
         return None
-    return memory_id in {str(item) for item in payload["ids"]}
+    return memory_id in {item for item in payload["ids"] if isinstance(item, str)}
 
 
 def purge_bm25s(root: Path | str, memory_id: str, *, home: Path | None = None) -> int:
-    """Remove every build that lists ``memory_id`` (or cannot be read); builds removed."""
+    """Remove every build that lists ``memory_id`` (or cannot be read); builds removed.
 
+    Raises ``OSError`` (after removing what it could) when the index directory
+    exists but cannot be listed: the step must not pass as clean.
+    """
+
+    builds, unreadable = bm25s_scan(root, home=home)
     removed = 0
-    for build in bm25s_builds(root, home=home):
+    for build in builds:
         if bm25s_build_lists(build, memory_id) is False:
             continue
         shutil.rmtree(build)
         removed += 1
+    if unreadable:
+        raise OSError("the bm25s index directory cannot be listed")
     return removed
 
 
 # --- candidates ---------------------------------------------------------------
 
+#: Forms a file under ``_candidates/`` is read as (see :func:`scan_candidate`).
+FORM_MARKDOWN: Final = "markdown"
+FORM_JSON_RECORD: Final = "json-record"
+FORM_JSON_PACK: Final = "json-pack"
+FORM_UNKNOWN: Final = "unknown"
 
-def candidate_references(raw: bytes, memory_id: str) -> tuple[bool, str] | None:
-    """``(references, status)`` for one Markdown candidate, or None when it does not parse."""
 
-    try:
-        candidate = parse_candidate_bytes(Path("candidate.md"), raw)
-    except Exception:  # noqa: BLE001 - an unparseable file is not a candidate here
-        return None
-    referenced = references(candidate.frontmatter, memory_id) or bool(
-        re.search(rf"(?<![A-Za-z0-9_-])mem:{re.escape(memory_id)}(?![A-Za-z0-9_-])", candidate.body)
-    )
-    return referenced, effective_status(candidate.frontmatter, candidate.status)
+@dataclass(frozen=True)
+class CandidateScan:
+    """What one candidate file says about one memory id.
+
+    ``form`` is ``markdown`` (frontmatter candidate), ``json-record`` (a JSON
+    object with a ``status``, top level or under ``metadata``), ``json-pack``
+    (other JSON, e.g. a consolidation packet) or ``unknown``. ``status`` is
+    ``pending``, ``target-deleted`` or a settled status (``SETTLED_STATUSES``).
+    """
+
+    form: str
+    referenced: bool
+    status: str
+    payload: Any = None
 
 
 def effective_status(frontmatter: Mapping[str, Any], parsed: str) -> str:
     """The parsed status, unless an explicit ``status`` (top level or ``metadata``) settles it.
 
-    The candidate parser derives ``pending``/``applied``/``expired`` and ignores
-    a ``status`` key, but review tooling records ``approved``, ``rejected`` or
-    ``quarantined`` there; such a candidate is not pending.
+    One rule for Markdown frontmatter and JSON candidates: a candidate stays
+    pending unless its parsed state (``applied``, ``expired``,
+    ``target-deleted``) or an explicit ``status`` in ``SETTLED_STATUSES``
+    settles it. Any other value (``staged``, ``pending``, an unknown word)
+    is pending: fail closed.
     """
 
     if parsed != "pending":
@@ -581,13 +780,121 @@ def effective_status(frontmatter: Mapping[str, Any], parsed: str) -> str:
     return parsed
 
 
-def _replace_frontmatter(path: Path, raw: bytes, frontmatter: dict[str, Any]) -> None:
-    """Atomically rewrite ``path`` with new frontmatter and the original body bytes."""
+def _has_status(payload: Mapping[str, Any]) -> bool:
+    metadata = payload.get("metadata")
+    return "status" in payload or (isinstance(metadata, Mapping) and "status" in metadata)
 
-    text = raw.decode("utf-8")
-    raw_body = text.split("---\n", 2)[2]
-    header = yaml.safe_dump(frontmatter, allow_unicode=True, sort_keys=False)
-    updated = f"---\n{header}---\n{raw_body}".encode()
+
+def _marked_ids(value: object) -> bool:
+    return isinstance(value, list) and bool(value)
+
+
+def _scan_markdown(raw: bytes, memory_id: str) -> CandidateScan | None:
+    """A frontmatter candidate's scan; None when the file is not one."""
+
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+    pieces = text.split("---\n", 2) if text.startswith("---\n") else []
+    if len(pieces) != 3:
+        return None
+    try:
+        header = yaml.safe_load(pieces[1])
+    except yaml.YAMLError:
+        return None
+    except RecursionError as exc:
+        raise CandidateUnreadable("candidate frontmatter is nested too deeply") from exc
+    if not isinstance(header, dict):
+        return None
+    # Bound the value before the candidate parser stringifies list fields.
+    check_bounded(header)
+    try:
+        candidate = parse_candidate_bytes(Path("candidate.md"), raw)
+    except Exception:  # noqa: BLE001 - not a well-formed candidate: unknown format
+        return None
+    referenced = references(candidate.frontmatter, memory_id) or bool(
+        ref_pattern(memory_id).search(candidate.body)
+    )
+    return CandidateScan(
+        FORM_MARKDOWN, referenced, effective_status(candidate.frontmatter, candidate.status)
+    )
+
+
+def _scan_json(raw: bytes, memory_id: str) -> CandidateScan | None:
+    """A JSON candidate's scan; None when the file is not JSON."""
+
+    try:
+        payload = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        return None
+    except RecursionError as exc:
+        raise CandidateUnreadable("candidate JSON is nested too deeply") from exc
+    check_bounded(payload)
+    referenced = references(payload, memory_id) or mentions_ref(payload, memory_id)
+    if not isinstance(payload, dict):
+        return CandidateScan(FORM_JSON_PACK, referenced, "pending")
+    parsed = TARGET_DELETED if _marked_ids(payload.get(TARGET_DELETED_KEY)) else "pending"
+    form = FORM_JSON_RECORD if _has_status(payload) else FORM_JSON_PACK
+    return CandidateScan(form, referenced, effective_status(payload, parsed), payload)
+
+
+def scan_candidate(path: Path, raw: bytes, memory_id: str) -> CandidateScan:
+    """Read one file under ``_candidates/`` against ``memory_id`` (shared by cascade and residue).
+
+    A file in no known form counts as pending when the id appears in it as a
+    whole token (it cannot be told apart from a live reference: fail closed).
+    Raises :class:`CandidateUnreadable` when the file cannot be scanned within
+    bounds (too deep, a cycle, an alias bomb).
+    """
+
+    scan: CandidateScan | None = None
+    if path.suffix == ".md":
+        scan = _scan_markdown(raw, memory_id)
+    elif path.suffix == ".json":
+        scan = _scan_json(raw, memory_id)
+    if scan is not None:
+        return scan
+    mentioned = bool(token_pattern(memory_id).search(raw.decode("utf-8", errors="replace")))
+    return CandidateScan(FORM_UNKNOWN, mentioned, "pending")
+
+
+def candidate_references(raw: bytes, memory_id: str) -> tuple[bool, str] | None:
+    """``(references, status)`` for one Markdown candidate, or None when it does not parse."""
+
+    try:
+        scan = _scan_markdown(raw, memory_id)
+    except CandidateUnreadable:
+        return None
+    return None if scan is None else (scan.referenced, scan.status)
+
+
+def staged_record_digest(payload: Mapping[str, Any]) -> str | None:
+    """``content_sha256`` as ``memfw.ports.staging`` computes it (title, body, metadata)."""
+
+    metadata = payload.get("metadata")
+    if not isinstance(metadata, Mapping) or "title" not in payload or "body" not in payload:
+        return None
+    try:
+        encoded = json.dumps(
+            {
+                "title": payload["title"],
+                "body": payload["body"],
+                "metadata": dict(sorted(metadata.items())),
+            },
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+            allow_nan=False,
+        )
+    except (TypeError, ValueError):
+        return None
+    return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+
+
+def _atomic_replace(path: Path, raw: bytes, updated: bytes) -> None:
+    """Atomically replace ``path`` (still exactly ``raw``) with ``updated``."""
+
     dir_fd = os.open(path.parent, _DIR_FLAGS)
     temporary = f".{path.name}.{secrets.token_hex(6)}.tmp"
     try:
@@ -618,32 +925,66 @@ def _replace_frontmatter(path: Path, raw: bytes, frontmatter: dict[str, Any]) ->
         os.close(dir_fd)
 
 
-def mark_candidates(root: Path | str, memory_id: str) -> int:
-    """Mark pending Markdown candidates that reference ``memory_id``; candidates marked."""
+def _with_target(record: Mapping[str, Any], memory_id: str) -> dict[str, Any]:
+    updated = dict(record)
+    previous = updated.get(TARGET_DELETED_KEY)
+    ids = [str(item) for item in previous] if isinstance(previous, list) else []
+    if memory_id not in ids:
+        ids.append(memory_id)
+    updated[TARGET_DELETED_KEY] = ids
+    updated["status"] = TARGET_DELETED
+    return updated
 
-    marked = 0
+
+def _mark_markdown(path: Path, raw: bytes, memory_id: str) -> None:
+    candidate = parse_candidate_bytes(path, raw)
+    validate_candidate_hash(candidate)
+    frontmatter = _with_target(candidate.frontmatter, memory_id)
+    raw_body = raw.decode("utf-8").split("---\n", 2)[2]
+    header = yaml.safe_dump(frontmatter, allow_unicode=True, sort_keys=False)
+    _atomic_replace(path, raw, f"---\n{header}---\n{raw_body}".encode())
+
+
+def _mark_json(path: Path, raw: bytes, payload: Mapping[str, Any], memory_id: str) -> None:
+    recorded = payload.get("content_sha256")
+    if recorded is not None and recorded != staged_record_digest(payload):
+        raise ValueError("candidate content_sha256 does not match")
+    updated = _with_target(payload, memory_id)
+    encoded = json.dumps(updated, ensure_ascii=False, sort_keys=True, indent=2, allow_nan=False)
+    _atomic_replace(path, raw, (encoded + "\n").encode("utf-8"))
+
+
+def mark_candidates(root: Path | str, memory_id: str) -> int:
+    """Mark pending candidates that reference ``memory_id``; candidates marked.
+
+    Raises :class:`StepIncomplete` (carrying the count) when a referencing
+    pending candidate could not be marked or a file could not be scanned, so
+    the cascade reports the ``candidates`` step as failed.
+    """
+
+    marked = failed = 0
     for path in candidate_files(root):
-        if path.suffix != ".md":
-            continue
         try:
             raw = path.read_bytes()
-            found = candidate_references(raw, memory_id)
-            if found is None or not found[0] or found[1] != "pending":
+            scan = scan_candidate(path, raw, memory_id)
+            if not scan.referenced or scan.status != "pending":
                 continue
-            candidate = parse_candidate_bytes(path, raw)
-            validate_candidate_hash(candidate)
-            frontmatter = dict(candidate.frontmatter)
-            previous = frontmatter.get(TARGET_DELETED_KEY)
-            ids = [str(item) for item in previous] if isinstance(previous, list) else []
-            if memory_id not in ids:
-                ids.append(memory_id)
-            frontmatter[TARGET_DELETED_KEY] = ids
-            frontmatter["status"] = TARGET_DELETED
-            _replace_frontmatter(path, raw, frontmatter)
+            if scan.form == FORM_MARKDOWN:
+                _mark_markdown(path, raw, memory_id)
+            elif scan.form == FORM_JSON_RECORD:
+                _mark_json(path, raw, scan.payload, memory_id)
+            else:
+                # A JSON pack or an unknown format is not rewritten; it stays
+                # residue for ``forget residue`` to report.
+                failed += 1
+                continue
         except Exception:  # noqa: BLE001 - one bad candidate must not stop the others
             _LOG.debug("could not mark a candidate that references a deleted memory")
+            failed += 1
             continue
         marked += 1
+    if failed:
+        raise StepIncomplete(marked)
     return marked
 
 
@@ -664,7 +1005,9 @@ def _step(report: CascadeReport, name: str, action: Callable[[], int]) -> None:
         if _STEP_HOOK is not None:
             _STEP_HOOK(name)
         report.removed[name] = report.removed.get(name, 0) + int(action())
-    except Exception:  # noqa: BLE001 - the delete is committed; report and go on
+    except Exception as exc:  # noqa: BLE001 - the delete is committed; report and go on
+        if isinstance(exc, StepIncomplete):
+            report.removed[name] = report.removed.get(name, 0) + exc.count
         if name not in report.failed:
             report.failed.append(name)
         note_failure(name)
@@ -689,9 +1032,9 @@ def cascade_delete(
     if not enabled:
         return report
     vault = Path(root)
-    for path in related_paths(vault, home=home):
+    for path in _cascade_targets(related_paths(vault, home=home)):
         _step(report, "related", partial(purge_related, path, memory_id))
-    for path in catalog_paths(vault, home=home):
+    for path in _cascade_targets(catalog_paths(vault, home=home)):
         _step(report, "catalog", partial(purge_catalog, path, memory_id))
     _step(report, "bm25s", partial(purge_bm25s, vault, memory_id, home=home))
     for kind, table in (("corroboration", "mentions"), ("usage", "used")):
@@ -711,9 +1054,21 @@ __all__ = [
     "SWITCH_SECTION",
     "TARGET_DELETED",
     "TARGET_DELETED_KEY",
+    "CANDIDATE_NODE_LIMIT",
+    "CandidateScan",
+    "CandidateUnreadable",
     "CascadeReport",
+    "StepIncomplete",
     "bm25s_build_lists",
     "bm25s_builds",
+    "bm25s_scan",
+    "check_bounded",
+    "collect_failures",
+    "failure_warning",
+    "mentions_ref",
+    "ref_pattern",
+    "scan_candidate",
+    "staged_record_digest",
     "bm25s_index_dir",
     "candidate_files",
     "candidate_references",
@@ -724,7 +1079,6 @@ __all__ = [
     "catalog_paths",
     "mark_candidates",
     "note_failure",
-    "take_failures",
     "purge_bm25s",
     "purge_catalog",
     "purge_related",

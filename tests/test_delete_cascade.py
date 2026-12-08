@@ -14,6 +14,9 @@ import json
 import os
 import sqlite3
 import stat
+import subprocess
+import sys
+import threading
 from collections.abc import Iterator
 from contextlib import closing
 from pathlib import Path
@@ -49,10 +52,8 @@ def home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 
 @pytest.fixture(autouse=True)
 def _no_step_hook() -> Iterator[None]:
-    cascade.take_failures()
     yield
     cascade._STEP_HOOK = None
-    cascade.take_failures()
 
 
 def _vault(tmp_path: Path, *, switch: object = None) -> Repository:
@@ -179,7 +180,8 @@ def test_delete_cleans_default_stores_and_residue_is_clean(tmp_path: Path, home:
     before = projection_residue(repository.root, TARGET, home=home)
     assert before["clean"] is None  # still live
 
-    repository.delete(TARGET)
+    with cascade.collect_failures() as failed:
+        repository.delete(TARGET)
 
     assert _count(related, "SELECT COUNT(*) FROM related_items WHERE id = ?", (TARGET,)) == 0
     assert _count(related, "SELECT COUNT(*) FROM related_items WHERE id = ?", (OTHER,)) == 1
@@ -205,7 +207,7 @@ def test_delete_cleans_default_stores_and_residue_is_clean(tmp_path: Path, home:
     assert target_candidate.read_bytes().split(b"---\n", 2)[2] == target_bytes.split(b"---\n", 2)[2]
     assert marked.content_hash == body_content_hash("follow up on target")
     assert read_candidate(other_candidate).status == "pending"
-    assert cascade.take_failures() == set()
+    assert failed == set()
 
     report = projection_residue(repository.root, TARGET, home=home)
     assert report["state"] == "deleted"
@@ -213,7 +215,7 @@ def test_delete_cleans_default_stores_and_residue_is_clean(tmp_path: Path, home:
     for store in ("related", "catalog", "bm25s", "candidates"):
         assert _checks(report, store), store
         assert all(c["residue"] is False for c in _checks(report, store)), report
-    assert _checks(report, "candidates")[0]["rows"] == {"pending": 0, "marked": 1}
+    assert _checks(report, "candidates")[0]["rows"] == {"pending": 0, "marked": 1, "unreadable": 0}
     raw = json.dumps(report)
     assert SECRET not in raw and str(tmp_path) not in raw
 
@@ -385,7 +387,7 @@ def test_candidate_marking_rules(tmp_path: Path, home: Path) -> None:
     report = projection_residue(repository.root, TARGET, home=home)
     candidates = _checks(report, "candidates")[0]
     # The tampered candidate still references the id and is pending: residue.
-    assert candidates["rows"] == {"pending": 1, "marked": 1}
+    assert candidates["rows"] == {"pending": 1, "marked": 1, "unreadable": 0}
     assert candidates["residue"] is True
     assert candidates["remedy"] == "review or reject the candidates that reference the memory"
     assert report["clean"] is False
@@ -582,7 +584,7 @@ def test_residue_reports_json_candidates_and_unknown_formats(tmp_path: Path, hom
     (base / "dream-rejections").mkdir()
     (base / "dream-rejections" / "r.json").write_text(json.dumps({"id": TARGET}))
     report = projection_residue(repository.root, TARGET, home=home)
-    assert _checks(report, "candidates")[0]["rows"] == {"pending": 2, "marked": 0}
+    assert _checks(report, "candidates")[0]["rows"] == {"pending": 2, "marked": 0, "unreadable": 0}
     assert "candidates" in report["residue"]
 
 
@@ -631,9 +633,10 @@ def test_registered_file_without_expected_tables_is_left_alone(tmp_path: Path, h
     link = tmp_path / "link.sqlite"
     os.symlink(foreign, link)
     cascade.register_derived_store(repository.root, "catalog", link)
-    repository.delete(TARGET)
+    with cascade.collect_failures() as failed:
+        repository.delete(TARGET)
     assert _digest(foreign) == digest
-    assert cascade.take_failures() == set()
+    assert failed == set()
 
 
 # --- review fixes: settled candidates, unreadable dirs, registry paths ---------
@@ -663,7 +666,7 @@ def test_settled_candidates_are_neither_marked_nor_counted(tmp_path: Path, home:
 
     assert {path: path.read_bytes() for path in settled} == before
     report = projection_residue(repository.root, TARGET, home=home)
-    assert _checks(report, "candidates")[0]["rows"] == {"pending": 0, "marked": 0}
+    assert _checks(report, "candidates")[0]["rows"] == {"pending": 0, "marked": 0, "unreadable": 0}
     assert report["clean"] is True, report
 
 
@@ -744,3 +747,481 @@ def test_unknown_explicit_status_still_counts_as_pending(tmp_path: Path, home: P
     draft.write_text(draft.read_text().replace("---\n", "---\nstatus: draft\n", 1))
     repository.delete(TARGET)
     assert read_candidate(draft).status == cascade.TARGET_DELETED
+
+
+# --- round 2 (audit I-1 to I-5, Minor M-1, M-3, M-5 to M-8) ---------------------
+
+
+def _memfw_cli(home: Path, *args: str, timeout: float = 120) -> subprocess.CompletedProcess[str]:
+    """Run the installed ``memfw`` CLI in a child process (bounded; HOME isolated)."""
+
+    env = {
+        key: value
+        for key, value in os.environ.items()
+        if not key.startswith("MEMFW_") and key.lower() not in _PROXY_VARIABLES
+    }
+    env["HOME"] = str(home)
+    binary = Path(sys.executable).with_name("memfw")
+    return subprocess.run(
+        [str(binary), *args], env=env, capture_output=True, text=True, timeout=timeout, check=False
+    )
+
+
+_PROXY_VARIABLES = ("http_proxy", "https_proxy", "all_proxy")
+
+
+def _stage_json(repository: Repository, title: str, body: str, metadata: dict[str, object]) -> Path:
+    from memfw.ports import IngestItem
+    from memfw.ports.staging import stage_candidates
+
+    result = stage_candidates(
+        repository.root,
+        "probeing",
+        [IngestItem(title=title, body=body, external_ref=f"probe:{title}", metadata=metadata)],
+        proposal_id="p-probe-0001",
+        source="probe",
+    )
+    (identifier,) = result.staged
+    return repository.root / "_candidates" / "probeing" / f"{identifier}.json"
+
+
+def _json_record(path: Path, **changes: object) -> Path:
+    record = json.loads(path.read_text(encoding="utf-8"))
+    record.update(changes)
+    path.write_text(json.dumps(record, ensure_ascii=False, sort_keys=True, indent=2) + "\n")
+    return path
+
+
+# I-1: an unlistable default bm25s directory fails closed.
+
+
+def test_unlistable_bm25s_directory_fails_the_step_and_residue(tmp_path: Path, home: Path) -> None:
+    repository = _vault(tmp_path)
+    directory = cascade.bm25s_index_dir(repository.root)
+    build = directory / "idx-one"
+    build.mkdir(parents=True)
+    (build / "docs.json").write_text(json.dumps({"ids": [TARGET, OTHER]}))
+    directory.chmod(0o300)  # can traverse, cannot list (e.g. a build left by another user)
+    try:
+        result = runner.invoke(app, ["delete", TARGET, "--apply", "-r", str(repository.root)])
+        assert result.exit_code == 0, result.output
+        assert "bm25s" in result.stderr and "memfw forget residue" in result.stderr
+        assert str(tmp_path) not in result.stderr
+        report = projection_residue(repository.root, TARGET, home=home)
+        residue = runner.invoke(app, ["forget", "residue", TARGET, "-r", str(repository.root)])
+    finally:
+        directory.chmod(0o755)
+    bm25s = _checks(report, "bm25s")
+    assert bm25s == [
+        {
+            "store": "bm25s",
+            "present": True,
+            "rows": {},
+            "residue": True,
+            "retained": False,
+            "origin": "default",
+            "error": "unreadable",
+            "remedy": "rebuild the bm25s projection",
+        }
+    ]
+    assert report["clean"] is False and "bm25s" in report["residue"]
+    assert residue.exit_code == 1, residue.output
+
+
+def test_an_empty_bm25s_directory_is_clean(tmp_path: Path, home: Path) -> None:
+    repository = _vault(tmp_path)
+    cascade.bm25s_index_dir(repository.root).mkdir(parents=True)
+    with cascade.collect_failures() as failed:
+        repository.delete(TARGET)
+    assert failed == set()
+    report = projection_residue(repository.root, TARGET, home=home)
+    assert _checks(report, "bm25s") == [
+        {
+            "store": "bm25s",
+            "present": False,
+            "rows": {},
+            "residue": False,
+            "retained": False,
+            "origin": "default",
+        }
+    ]
+    assert report["clean"] is True, report
+
+
+def test_bm25s_docs_with_the_wrong_shape_is_unreadable(tmp_path: Path, home: Path) -> None:
+    repository = _vault(tmp_path)
+    repository.delete(TARGET)
+    build = cascade.bm25s_index_dir(repository.root) / "idx-odd"
+    build.mkdir(parents=True)
+    (build / "docs.json").write_text(json.dumps({"id": [[TARGET]]}))  # valid JSON, wrong shape
+    report = projection_residue(repository.root, TARGET, home=home)
+    assert _checks(report, "bm25s")[0]["error"] == "unreadable"
+    assert report["clean"] is False
+
+
+# I-2: JSON candidates follow the Markdown rules and are marked too.
+
+
+def test_staged_json_digest_matches_the_staging_writer() -> None:
+    from memfw.ports import IngestItem
+    from memfw.ports.staging import content_sha256
+
+    item = IngestItem(title="t ü", body="b", external_ref="x:1", metadata={"b": 1, "a": "z"})
+    payload = {"title": item.title, "body": item.body, "metadata": dict(item.metadata)}
+    assert cascade.staged_record_digest(payload) == content_sha256(item)
+
+
+def test_staged_json_candidates_are_marked_like_markdown(tmp_path: Path, home: Path) -> None:
+    repository = _vault(tmp_path)
+    by_metadata = _stage_json(repository, "meta ref", "plain body", {"source_ref": f"mem:{TARGET}"})
+    # A wiki page candidate: the reference sits inside the canonical page JSON body.
+    page = json.dumps({"sources": [{"ref": f"mem:{TARGET}"}], "claims": ["synthetic"]})
+    by_body = _stage_json(repository, "wiki page k1", page, {"kind": "page"})
+    unknown = _json_record(
+        _stage_json(repository, "draft", f"see mem:{TARGET}", {}), status="proposed"
+    )
+    settled = _json_record(
+        _stage_json(repository, "approved", f"see mem:{TARGET}", {}), status="approved"
+    )
+    unrelated = _stage_json(repository, "other", f"see mem:{OTHER} and mem:{TARGET}-2", {})
+    untouched = {path: path.read_bytes() for path in (settled, unrelated)}
+    digests = {
+        path: json.loads(path.read_text())["content_sha256"]
+        for path in (by_metadata, by_body, unknown)
+    }
+
+    with cascade.collect_failures() as failed:
+        repository.delete(TARGET)
+
+    assert failed == set()
+    for path, digest in digests.items():
+        record = json.loads(path.read_text(encoding="utf-8"))
+        assert record["status"] == cascade.TARGET_DELETED, path.name
+        assert record[cascade.TARGET_DELETED_KEY] == [TARGET]
+        assert record["content_sha256"] == digest == cascade.staged_record_digest(record)
+    assert {path: path.read_bytes() for path in untouched} == untouched
+    report = projection_residue(repository.root, TARGET, home=home)
+    assert _checks(report, "candidates")[0]["rows"] == {"pending": 0, "marked": 3, "unreadable": 0}
+    assert report["clean"] is True, report
+
+
+def test_residue_counts_staged_json_as_pending(tmp_path: Path, home: Path) -> None:
+    repository = _vault(tmp_path)
+    repository.delete(TARGET)
+    _stage_json(repository, "late", "plain body", {"source_ref": f"mem:{TARGET}"})
+    page = json.dumps({"sources": [{"ref": f"mem:{TARGET}"}]})
+    _stage_json(repository, "late page", page, {})
+    nested = _stage_json(repository, "nested settled", "x", {"source_ref": f"mem:{TARGET}"})
+    _json_record(nested, metadata={"source_ref": f"mem:{TARGET}", "status": "rejected"})
+    report = projection_residue(repository.root, TARGET, home=home)
+    assert _checks(report, "candidates")[0]["rows"] == {"pending": 2, "marked": 0, "unreadable": 0}
+    assert report["clean"] is False
+
+
+def test_json_that_cannot_be_marked_fails_the_step(tmp_path: Path, home: Path) -> None:
+    repository = _vault(tmp_path)
+    tampered = _json_record(
+        _stage_json(repository, "tampered", "body", {"source_ref": f"mem:{TARGET}"}),
+        body="changed body",
+    )
+    pack = repository.root / "_candidates" / "consolidate" / "consolidate-1.json"
+    pack.parent.mkdir(parents=True)
+    pack.write_text(json.dumps({"candidates": [{"id": TARGET}], "authority": False}))
+    before = {path: path.read_bytes() for path in (tampered, pack)}
+
+    result = runner.invoke(app, ["delete", TARGET, "--apply", "-r", str(repository.root)])
+
+    assert result.exit_code == 0, result.output
+    assert "candidates" in result.stderr and str(tmp_path) not in result.stderr
+    assert {path: path.read_bytes() for path in before} == before
+    report = projection_residue(repository.root, TARGET, home=home)
+    assert _checks(report, "candidates")[0]["rows"] == {"pending": 2, "marked": 0, "unreadable": 0}
+
+
+# M-3: a Markdown candidate that cannot be marked is reported on stderr.
+
+
+def test_markdown_candidate_that_cannot_be_marked_warns(tmp_path: Path, home: Path) -> None:
+    repository = _vault(tmp_path)
+    tampered = _candidate(repository, "c-bad", [TARGET], "body")
+    tampered.write_text(tampered.read_text().replace("body\n", "changed body\n"))
+    _candidate(repository, "c-good", [TARGET], "good body")
+    result = runner.invoke(app, ["delete", TARGET, "--apply", "-r", str(repository.root)])
+    assert result.exit_code == 0, result.output
+    assert result.stderr.count("\n") == 1 and "(candidates)" in result.stderr
+    good = repository.root / "_candidates" / "remember" / "c-good.md"
+    assert read_candidate(good).status == cascade.TARGET_DELETED
+
+
+# I-3: vectors after a lexical-only rebuild.
+
+
+def _semantic(repository: Repository, path: Path) -> None:
+    from memfw.notes.index import HashEmbeddingProvider
+
+    index = RelatedIndex(path)
+    index.rebuild_memory(repository)
+    index.build_semantic(HashEmbeddingProvider(8))
+
+
+def _vector_rowids(path: Path) -> set[int]:
+    with closing(sqlite3.connect(path)) as connection:
+        return {int(r[0]) for r in connection.execute("SELECT rowid FROM related_vectors_rowids")}
+
+
+def test_vectors_misaligned_by_a_lexical_rebuild_drop_the_file(tmp_path: Path, home: Path) -> None:
+    pytest.importorskip("sqlite_vec")
+    repository = _vault(tmp_path)
+    related = repository.root / cascade.RELATED_DEFAULT
+    _semantic(repository, related)
+    assert _vector_rowids(related) == {1, 2}
+    # A memory that sorts first, then a rebuild without embeddings: rowids move.
+    repository.add("Aaa note", "aaa body keyword", memory_id="mem-aaa")
+    RelatedIndex(related).rebuild_memory(repository)
+    assert _count(related, "SELECT COUNT(*) FROM related_items", ()) == 3
+    assert _vector_rowids(related) == {1, 2}
+
+    with cascade.collect_failures() as failed:
+        repository.delete(TARGET)
+
+    assert failed == set()
+    assert not related.exists()  # cannot tell which vector was the target's
+    assert projection_residue(repository.root, TARGET, home=home)["clean"] is True
+
+
+def test_aligned_vectors_are_deleted_row_by_row(tmp_path: Path, home: Path) -> None:
+    pytest.importorskip("sqlite_vec")
+    repository = _vault(tmp_path)
+    related = repository.root / cascade.RELATED_DEFAULT
+    _semantic(repository, related)
+    target_rowid = _count(related, "SELECT rowid FROM related_items WHERE id = ?", (TARGET,))
+    repository.delete(TARGET)
+    assert related.exists()
+    remaining = _vector_rowids(related)
+    assert target_rowid not in remaining and len(remaining) == 1
+    report = projection_residue(repository.root, TARGET, home=home)
+    assert _checks(report, "related")[0]["rows"]["related_vectors"] == 0
+    assert report["clean"] is True, report
+
+
+def test_residue_reports_vectors_without_an_item(tmp_path: Path, home: Path) -> None:
+    pytest.importorskip("sqlite_vec")
+    repository = _vault(tmp_path, switch=False)
+    related = repository.root / cascade.RELATED_DEFAULT
+    _semantic(repository, related)
+    repository.delete(TARGET)  # switch off: nothing cascades
+    RelatedIndex(related).rebuild_memory(repository)  # lexical rebuild: one item, two vectors
+    _set_switch(repository, True)
+    report = projection_residue(repository.root, TARGET, home=home)
+    related_check = _checks(report, "related")[0]
+    assert related_check["rows"] == {"related_items": 0, "related_edges": 0, "related_vectors": 1}
+    assert related_check["residue"] is True and report["clean"] is False
+
+
+# I-4: the catalog's meta input row.
+
+
+def test_catalog_meta_input_row_is_deleted(tmp_path: Path, home: Path) -> None:
+    repository = _vault(tmp_path)
+    catalog = _catalog(repository)
+    sql = "SELECT COUNT(*) FROM meta WHERE key = ?"
+    assert _count(catalog, sql, (f"input:mem:{TARGET}",)) == 1
+    repository.delete(TARGET)
+    assert _count(catalog, sql, (f"input:mem:{TARGET}",)) == 0
+    assert _count(catalog, sql, (f"input:mem:{OTHER}",)) == 1
+    report = projection_residue(repository.root, TARGET, home=home)
+    rows = _checks(report, "catalog")[0]["rows"]
+    assert rows == {"objects": 0, "links": 0, "tombstones": 0, "meta": 0, "legacy_ids": 0}
+    assert report["clean"] is True, report
+    # The next build still works on the edited catalog.
+    _catalog(repository)
+
+
+def test_residue_reports_a_leftover_catalog_meta_row(tmp_path: Path, home: Path) -> None:
+    repository = _vault(tmp_path, switch=False)
+    catalog = _catalog(repository)
+    repository.delete(TARGET)
+    with closing(sqlite3.connect(catalog)) as connection, connection:
+        ref = f"mem:{TARGET}"
+        connection.execute("DELETE FROM links WHERE src = ? OR dst = ?", (ref, ref))
+        connection.execute("DELETE FROM objects WHERE ref = ?", (ref,))
+    _set_switch(repository, True)
+    report = projection_residue(repository.root, TARGET, home=home)
+    check = _checks(report, "catalog")[0]
+    assert check["rows"]["meta"] == 1 and check["rows"]["objects"] == 0
+    assert check["residue"] is True
+
+
+# I-5: malformed candidates never hang a committed delete or crash residue.
+
+_MALFORMED = {
+    "cycle.md": b"---\ntitle: t\nrelated: &a [*a]\n---\nbody\n",
+    "bomb.md": (
+        b"---\ntitle: t\n"
+        + b"a: &a [x, x, x, x, x, x, x, x, x]\n"
+        + b"".join(
+            f"{chr(98 + i)}: &{chr(98 + i)} [{', '.join(['*' + chr(97 + i)] * 9)}]\n".encode()
+            for i in range(8)
+        )
+        + b"related: [*i]\n---\nbody\n"
+    ),
+    "deep.json": b"[" * 200_000 + b"]" * 200_000,
+}
+
+
+@pytest.mark.parametrize("name", sorted(_MALFORMED))
+def test_malformed_candidates_are_unreadable_not_fatal(
+    tmp_path: Path, home: Path, name: str
+) -> None:
+    repository = _vault(tmp_path)
+    directory = repository.root / "_candidates" / "remember"
+    directory.mkdir(parents=True)
+    (directory / name).write_bytes(_MALFORMED[name])
+    good = _candidate(repository, "c-good", [TARGET], "good body")
+    root = str(repository.root)
+
+    deleted = _memfw_cli(home, "delete", TARGET, "-r", root, "--apply", timeout=90)
+
+    assert deleted.returncode == 0, deleted.stderr[-2000:]
+    assert "(candidates)" in deleted.stderr and root not in deleted.stderr
+    assert not (repository.root / ".pending.json").exists()
+    assert read_candidate(good).status == cascade.TARGET_DELETED
+    residue = _memfw_cli(home, "forget", "residue", TARGET, "-r", root, timeout=90)
+    assert residue.returncode == 1, residue.stderr[-2000:]
+    report = json.loads(residue.stdout)
+    candidates = _checks(report, "candidates")[0]
+    assert candidates["error"] == "unreadable" and candidates["residue"] is True
+    assert candidates["rows"]["unreadable"] == 1
+    assert residue.stderr == ""
+
+
+def test_bounded_walk_refuses_cycles_and_bombs() -> None:
+    cyclic: list[object] = []
+    cyclic.append(cyclic)
+    with pytest.raises(cascade.CandidateUnreadable):
+        cascade.check_bounded(cyclic)
+    layer: list[object] = ["x"] * 10
+    for _ in range(8):
+        layer = [layer] * 10  # shared, like YAML aliases: 10**8 nodes expanded
+    with pytest.raises(cascade.CandidateUnreadable):
+        cascade.check_bounded(layer)
+    assert cascade.check_bounded({"a": [1, 2, {"b": "c"}]}) == 6  # 3 containers, 3 scalars
+    assert cascade.references(cyclic, TARGET) is False  # terminates
+
+
+# M-1: recovery of an interrupted delete replays the cascade.
+
+
+def test_recovery_replays_the_cascade(tmp_path: Path, home: Path) -> None:
+    repository = _vault(tmp_path)
+    related = _related(repository)
+    script = (
+        "import os, sys\n"
+        "from memfw.core.repository import Repository\n"
+        "from memfw.storage import cascade\n"
+        "cascade._STEP_HOOK = lambda name: os._exit(9) if name == 'related' else None\n"
+        "Repository(sys.argv[1]).delete(sys.argv[2])\n"
+    )
+    env = {k: v for k, v in os.environ.items() if k.lower() not in _PROXY_VARIABLES}
+    env["HOME"] = str(home)
+    crashed = subprocess.run(
+        [sys.executable, "-c", script, str(repository.root), TARGET],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+    assert crashed.returncode == 9, crashed.stderr
+    assert (repository.root / ".pending.json").exists()
+    assert _count(related, "SELECT COUNT(*) FROM related_items WHERE id = ?", (TARGET,)) == 1
+
+    result = runner.invoke(app, ["recover", "-r", str(repository.root), "--apply"])
+
+    assert result.exit_code == 0, result.output
+    assert result.stderr == ""
+    assert not (repository.root / ".pending.json").exists()
+    assert _count(related, "SELECT COUNT(*) FROM related_items WHERE id = ?", (TARGET,)) == 0
+    assert _count(related, "SELECT COUNT(*) FROM related_items WHERE id = ?", (OTHER,)) == 1
+    assert projection_residue(repository.root, TARGET, home=home)["clean"] is True
+
+
+# M-5: a WAL checkpoint blocked by a reader fails the step.
+
+
+def test_blocked_wal_checkpoint_fails_the_step(tmp_path: Path, home: Path) -> None:
+    repository = _vault(tmp_path)
+    related = _related(repository)
+    with closing(sqlite3.connect(related)) as connection:
+        connection.execute("PRAGMA journal_mode=WAL")
+    reader = sqlite3.connect(related)
+    try:
+        reader.execute("BEGIN")
+        reader.execute("SELECT COUNT(*) FROM related_items").fetchone()
+        with cascade.collect_failures() as failed:
+            repository.delete(TARGET)
+    finally:
+        reader.close()
+    assert failed == {"related"}
+
+
+# M-6: a default path that is a symlink does not hide the registered real file.
+
+
+def test_default_symlink_does_not_hide_the_registered_file(tmp_path: Path, home: Path) -> None:
+    repository = _vault(tmp_path)
+    real = tmp_path / "elsewhere" / "related.sqlite"
+    real.parent.mkdir()
+    _related(repository, real)
+    assert cascade.register_derived_store(repository.root, "related", real)
+    os.symlink(real, repository.root / cascade.RELATED_DEFAULT)
+    repository.delete(TARGET)
+    assert _count(real, "SELECT COUNT(*) FROM related_items WHERE id = ?", (TARGET,)) == 0
+    assert projection_residue(repository.root, TARGET, home=home)["clean"] is True
+
+
+# M-7: --worker-state pointing at a directory.
+
+
+def test_worker_state_directory_is_unreadable(tmp_path: Path, home: Path) -> None:
+    repository = _vault(tmp_path)
+    repository.delete(TARGET)
+    state = tmp_path / "state-dir"
+    state.mkdir()
+    report = projection_residue(repository.root, TARGET, home=home, worker_state=state)
+    summaries = _checks(report, "summaries")[0]
+    assert summaries["error"] == "unreadable" and summaries["residue"] is True
+    assert report["clean"] is False
+
+
+# M-8: failures are scoped to the caller, never kept process-wide.
+
+
+def test_failures_are_scoped_to_the_collecting_block(tmp_path: Path, home: Path) -> None:
+    repository = _vault(tmp_path)
+    _catalog(repository)
+
+    def fail_catalog(name: str) -> None:
+        if name == "catalog":
+            raise RuntimeError("synthetic failure")
+
+    cascade._STEP_HOOK = fail_catalog
+    report = cascade.cascade_delete(repository.root, TARGET)  # no collector: report only
+    assert report.failed == ["catalog"]
+    with cascade.collect_failures() as later:
+        pass
+    assert later == set()
+    seen: dict[str, set[str]] = {}
+
+    def worker(name: str) -> None:
+        with cascade.collect_failures() as mine:
+            if name == "a":
+                cascade.note_failure("related")
+        seen[name] = mine
+
+    threads = [threading.Thread(target=worker, args=(name,)) for name in ("a", "b")]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert seen == {"a": {"related"}, "b": set()}
