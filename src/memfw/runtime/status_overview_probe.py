@@ -208,7 +208,11 @@ def collect_retrieval(root: Path) -> dict[str, Any]:
         mode, reasons, by_source, unhealthy = "empty", ["source_unavailable"], {}, True
         by_provider = {}
         source_reasons = []
-    except Exception:  # A diagnostic never publishes backend or config errors.
+    except KeyboardInterrupt:
+        raise
+    except BaseException:  # A diagnostic never publishes backend or config errors.
+        # Includes SystemExit from adapter code, which would otherwise end the
+        # collection thread silently and read as a deadline.
         mode, reasons, by_source, unhealthy = "empty", ["probe_failed"], {}, True
         by_provider = {}
         source_reasons = []

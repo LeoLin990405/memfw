@@ -329,6 +329,43 @@ def test_unloadable_factory_is_a_config_error_not_a_source(
     assert not counter.exists()
 
 
+@pytest.mark.parametrize("raised", ["SystemExit(3)", "SystemExit('memfw 0.8.1')", "GeneratorExit()"])
+def test_factory_raising_system_exit_is_a_config_error_end_to_end(
+    vault, isolated_home, tmp_path, raised,
+):
+    """Audit r5 M-3: a factory that raises SystemExit (``memfw.cli:app`` as a
+    factory) is a configuration error, not a deadline."""
+
+    import os
+    import subprocess
+
+    adapters = tmp_path / "adapters"
+    adapters.mkdir()
+    (adapters / "status_probe_sysexit_r6.py").write_text(
+        f"def factory(options):\n    raise {raised}\n", encoding="utf-8",
+    )
+    _adapters_yaml(vault, [{"factory": "status_probe_sysexit_r6:factory"}])
+    MemoryIndex(vault.index_path).rebuild(vault)
+    env = {
+        key: value for key, value in os.environ.items()
+        if "proxy" not in key.lower() and not key.startswith("MEMFW_")
+    }
+    env.update(
+        HOME=str(isolated_home), TMPDIR=str(tmp_path), PYTHONWARNINGS="ignore",
+        PYTHONPATH=str(adapters),
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", "from memfw.cli import app; app(prog_name='memfw')",
+         "status", "--full", "--probe", "--json", "--root", str(vault.root)],
+        env=env, capture_output=True, text=True, timeout=120, check=False,
+    )
+    assert result.returncode == 1, result.stderr
+    assert result.stderr == ""
+    retrieval = json.loads(result.stdout)["segments"]["retrieval"]
+    assert retrieval["reasons"] == ["probe_failed"]
+    assert retrieval["data"]["error"] == "config_error"
+
+
 def test_existing_semantic_projection_runs_without_index_or_repository_writes(vault, monkeypatch):
     from memfw.memory_hybrid import MemoryHybridRetriever
     from memfw.notes.index import HashEmbeddingProvider
@@ -768,3 +805,4 @@ def test_fts_hit_without_semantic_source_is_full():
     assert _without_semantic_source(
         "empty", ["empty_degraded", "semantic_unavailable", "source_timeout:x"],
     ) == ("empty", ["empty_degraded", "source_timeout:x"])
+

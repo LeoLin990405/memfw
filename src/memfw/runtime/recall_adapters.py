@@ -213,7 +213,16 @@ def load_adapters(
     names = set(taken)
     loaded: list[LoadedAdapter] = []
     for entry in entries:
-        factory = import_factory(entry.factory)
+        try:
+            factory = import_factory(entry.factory)
+        except (RecallAdapterError, KeyboardInterrupt):
+            raise
+        except BaseException:
+            # The status probe: a module that exits while importing is a
+            # configuration fault, never the end of the diagnostic thread.
+            if not diagnostic:
+                raise
+            raise RecallAdapterError("not_importable") from None
         try:
             # Factories may normalize nested values that YAML shares with other sections.
             settings = {**deepcopy(entry.options), "vault": str(root), "embedder": embedder}
@@ -222,6 +231,15 @@ def load_adapters(
             else:
                 provider = factory(settings)
         except Exception:  # noqa: BLE001 - an adapter's message never reaches the caller
+            raise RecallAdapterError("factory_error") from None
+        except KeyboardInterrupt:
+            raise
+        except BaseException:
+            # SystemExit and the like from a factory (``memfw.cli:app``): the
+            # status probe reports it as ``factory_error``; two_stage keeps
+            # its v0.8.0 behaviour.
+            if not diagnostic:
+                raise
             raise RecallAdapterError("factory_error") from None
         try:
             provider_ok = isinstance(provider, RecallProvider)
