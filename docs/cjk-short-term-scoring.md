@@ -85,7 +85,10 @@ native path keeps that work off the query in two steps:
   default). The generation is the name and file signature (device, inode,
   mode, size, mtime, ctime) of every `memories/*.md` file plus the catalog
   the visibility rule may read (`MEMFW_CATALOG_ADMIT_HYBRID`,
-  `MEMFW_CATALOG_DB` and its `-wal` file). Any memory file written, added,
+  `MEMFW_CATALOG_DB` and its `-wal` file; the path is resolved the way the
+  admission opens it: `~` expanded, relative paths and symlinks resolved).
+  With the catalog switched on, a catalog that cannot be signed is never
+  cached. Any memory file written, added,
   removed or replaced, or any catalog change, makes the next query compute
   the set again. A query therefore costs one `stat` per memory file plus the
   scoring (about 6 ms of `stat` for 2,000 files); the first query after a
@@ -97,14 +100,29 @@ native path keeps that work off the query in two steps:
   on every query.
 
 If the scoring fails in SQLite, the original order is returned and `errors`
-carries `cjk_short_scoring_failed`. If the caller's admission cannot be
-evaluated (it raises), the joint scoring is not attempted: the original
-order is returned and `errors` carries `cjk_short_scoring_skipped:admission`.
-Both skips are by design and return a correct (the original) order:
-`retrieval_health` derives no reason from them (never `source_error`), so
-they never lower the mode or confidence; count them from `errors`.
+carries `cjk_short_scoring_failed`. This is a failure, not a skip:
+`retrieval_health` counts it as `source_error:unknown` in 0.8.2 (known
+issue; it gets its own reason with the `qdrant-recall-v1` revision in
+0.8.3).
+
+If the caller's admission cannot be evaluated (it raises), the joint scoring
+is not attempted: the original order is returned and `errors` carries
+`cjk_short_scoring_skipped:admission`. A single memory that cannot be read
+is not an admission failure: like an unreadable file elsewhere, it is left
+out of the candidates and statistics, with no code. The two skips,
+`cjk_short_scoring_skipped:size` and `cjk_short_scoring_skipped:admission`,
+are by design and return a correct (the original) order: `retrieval_health`
+derives no reason from these two (never `source_error`), so they never lower
+the mode or confidence; count them from `errors`.
 A failure in the note-keywords shadow query is logged for the shadow only
 and never marks the primary query.
+
+Known issues (0.8.2): the latency gate covers 4,000 sections; at the
+default cap of 10,000 sections the joint scoring was measured only (about
++177 ms p95 on native MCP). In a process that serves only `memory_search`
+the parse cache keeps its default 4,096 entries, so with more memories than
+that the first query after a memory change re-parses every memory for the
+admission.
 
 Known, not changed here: with `off`, or for a query that does not take the
 joint path, native MCP with a clearance still ranks long terms with FTS5

@@ -36,6 +36,51 @@ projections out of the vault; see the 0.4.0
   reason (and never `source_error`) from either skip; they stay in `errors`. `search` is now a reserved top-level `vault.yaml` key. See
   [docs/cjk-short-term-scoring.md](docs/cjk-short-term-scoring.md).
 
+### Fixed
+
+- With the catalog switch on (`MEMFW_CATALOG_ADMIT_HYBRID=1`), the CJK joint
+  scoring's admission cache now watches the catalog file the admission
+  actually opens: `~`, relative paths and symlinks resolve through one
+  resolver. Before, a `MEMFW_CATALOG_DB` written as `~/...` (or a symlinked
+  WAL catalog) let a cached search miss a tombstone change. A catalog that
+  cannot be signed makes the search compute without caching.
+- `conversation_sessions` (built by `memfw conversations sessions rebuild`):
+  a sync that fails on a row `memfw_ts_key` cannot read (for example a
+  non-UTF-8 `ts` written by another tool) no longer fails unchanged sessions
+  or the whole ingest; the table stays stale and lists group the turns. The
+  table now also reads as stale when one of its three triggers is missing or
+  `conversation_turns` was recreated or renamed by hand (`rebuild` restores
+  the triggers), and a sync after a hand-edited generation re-aggregates
+  every session.
+
+### Known issues
+
+- `cjk_short_scoring_failed` (the joint scoring failed in SQLite) is still
+  counted by `retrieval_health` as `source_error:unknown`: the
+  `qdrant-recall-v1` reason table is fixed at 32 codes in 0.8.2. It gets its
+  own name with the contract revision in 0.8.3. The two skips,
+  `cjk_short_scoring_skipped:size` and `cjk_short_scoring_skipped:admission`,
+  are not counted as `source_error`.
+- CJK joint scoring latency is gated at 4,000 sections. At 10,000 sections
+  (the default cap) it was measured only, at about +177 ms p95 on native MCP.
+- In a process that only serves `memory_search`, the parse cache keeps its
+  default 4,096 entries. With more memories than that, the first query after
+  any memory change re-parses every memory for the joint admission (no cache
+  hits). Capacity is to be evaluated in 0.8.3.
+- The memory parse cache has no byte limit; it holds about 9.5 times the
+  memories' size on disk per process (about 12.7 KB per memory).
+- `_cached_cjk_live_metadata` (Fleet CJK path) is still its own
+  `lru_cache(4096)` and is swapped out as a whole above 4,096 memories.
+- The `conversation_sessions` table is not tied to the `memfw_ts_key`
+  version. A change to `ts_key` must require `memfw conversations sessions
+  rebuild`.
+- On file systems without a real ctime (FAT/exFAT, some SMB/NFS mounts), an
+  in-place rewrite of the same length that restores the mtime can be served
+  from the parse cache. Not measured.
+- The parse-cache switch takes effect when `Runtime.search`/`recall` runs;
+  other entry points keep using an existing cache object until then (output
+  is unchanged).
+
 ## [0.8.1] — 2026-12-03
 
 ### Fixed
