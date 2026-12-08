@@ -1597,7 +1597,14 @@ def memory_related_build(
             **catalog_embedding_options(switch="MEMFW_CATALOG_EMBEDDER_RELATED"),
         )
         admit = _semantic_admit(embedder, allow_remote, repository=repository)
-        semantic = index.build_semantic(embedder, admit=admit, allow_remote=admit is None)
+        from .storage.cascade import cascade_enabled_for_root
+
+        semantic = index.build_semantic(
+            embedder,
+            admit=admit,
+            allow_remote=admit is None,
+            record_owners=cascade_enabled_for_root(repository.root),
+        )
     typer.echo(
         json.dumps(
             {"related_db": str(related_db), "edges": count, "semantic_edges": semantic},

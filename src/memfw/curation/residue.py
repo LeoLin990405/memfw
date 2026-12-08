@@ -53,10 +53,10 @@ build of the vault's default index (an index directory that cannot be listed
 is ``unreadable``), and the staged candidates under ``_candidates/``
 (``candidates``: pending ones that still reference the id are residue,
 ``target-deleted`` ones are counted as ``marked``, files that cannot be
-scanned within bounds as ``unreadable``). The related check also counts
-vectors whose rowid names no item (``related_vectors``: a lexical-only rebuild
-left them behind), and the catalog check the memory's ``meta`` input row and
-``legacy_ids``. Explicit options add a conversation worker state
+scanned within bounds as ``unreadable``). For a forgotten memory the related
+check also counts vectors that may still be its own (``related_vectors``: owner
+rows naming it, plus vectors with no owner row), and the catalog check the
+memory's ``meta`` input row and ``legacy_ids``. Explicit options add a conversation worker state
 (``summaries``: reported as ``retained``, never residue), a handoff directory
 (``handoff``) and OKF export directories (``okf_export``); those match the id
 as a whole token. With the switch off the report has the earlier shape and
@@ -379,18 +379,33 @@ def _json_check(path: Path, memory_id: str, store: str, gone: bool) -> StoreChec
     return check
 
 
-def _orphan_vectors(path: Path) -> int:
-    """Vector rowids (vec0 shadow table, readable without sqlite-vec) that name no item."""
+def _vector_residue(path: Path, memory_id: str) -> int:
+    """Vectors that may still be the memory's (read without sqlite-vec).
+
+    Owner rows naming it (``memfw_vector_owners``, written with the vectors)
+    plus every vector with no owner row: a vector whose owner is unknown
+    cannot be told apart from the memory's (fail closed). Vector rowids come
+    from the vec0 shadow table ``related_vectors_rowids``.
+    """
+
+    owners = derived.VECTOR_OWNERS
 
     def read(connection: sqlite3.Connection) -> int:
         tables = _tables(connection)
-        if "related_vectors_rowids" not in tables or "related_items" not in tables:
-            return 0
-        row = connection.execute(
-            "SELECT COUNT(*) FROM related_vectors_rowids "
-            "WHERE rowid NOT IN (SELECT rowid FROM related_items)"
-        ).fetchone()
-        return int(row[0]) if row else 0
+        count = 0
+        if owners in tables:
+            count += int(
+                connection.execute(
+                    f"SELECT COUNT(*) FROM \"{owners}\" WHERE source = 'memory' AND id = ?",
+                    (memory_id,),
+                ).fetchone()[0]
+            )
+        if "related_vectors_rowids" in tables:
+            unowned = "SELECT COUNT(*) FROM related_vectors_rowids"
+            if owners in tables:
+                unowned += f' WHERE rowid NOT IN (SELECT rowid FROM "{owners}")'
+            count += int(connection.execute(unowned).fetchone()[0])
+        return count
 
     return _read_stable(path, read)
 
@@ -410,7 +425,8 @@ def _bm25s_build_check(build: Path, memory_id: str, gone: bool) -> StoreCheck:
 
 
 def _related_check(path: Path, memory_id: str, state: str, *, vectors: bool = False) -> StoreCheck:
-    """``vectors`` (cascade switch on) also counts vectors whose rowid names no item."""
+    """``vectors`` (cascade switch on) also counts, for a forgotten memory, vectors that
+    may still be its own (:func:`_vector_residue`)."""
 
     check = _count_rows(
         path,
@@ -424,9 +440,9 @@ def _related_check(path: Path, memory_id: str, state: str, *, vectors: bool = Fa
         },
     )
     check.store = "related"
-    if vectors and check.present and check.error is None:
+    if vectors and check.present and check.error is None and state in ("deleted", "absent"):
         try:
-            check.rows["related_vectors"] = _orphan_vectors(path)
+            check.rows["related_vectors"] = _vector_residue(path, memory_id)
         except (sqlite3.Error, OSError):
             check.error = "unreadable"
     if check.error is None and state != "live":
@@ -515,7 +531,7 @@ def _candidates_check(root: Path, memory_id: str, gone: bool) -> StoreCheck:
     try:
         for path in derived.candidate_files(root):
             try:
-                scan = derived.scan_candidate(path, path.read_bytes(), memory_id)
+                scan = derived.scan_candidate(path, derived.read_candidate_file(path), memory_id)
             except Exception:  # noqa: BLE001 - untrusted file: fail closed, never crash
                 # Unreadable, too deep, a cycle or an alias bomb: it cannot be
                 # told clean (and no traceback or path may reach the output).

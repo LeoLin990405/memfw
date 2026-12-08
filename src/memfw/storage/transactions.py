@@ -360,9 +360,14 @@ class TransactionMixin:
                         self.index_path.unlink(missing_ok=True)
                         Path(f"{self.index_path}-wal").unlink(missing_ok=True)
                         Path(f"{self.index_path}-shm").unlink(missing_ok=True)
-                        # The DELETE is committed but the interrupted run may
-                        # not have reached the derived-store cascade; replay it
-                        # (idempotent; each step fails on its own, never here).
+                    if manifest.get("operation") == "delete" or any(
+                        event.kind == EventKind.DELETE and event.memory_id == memory_id
+                        for event in event_list
+                    ):
+                        # A DELETE is committed (directly, or inside an approved
+                        # proposal or another operation) but the interrupted run
+                        # may not have reached the derived-store cascade; replay
+                        # it (idempotent; each step fails on its own, never here).
                         from .cascade import cascade_delete, note_failure
 
                         try:

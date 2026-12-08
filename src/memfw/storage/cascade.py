@@ -8,11 +8,12 @@ never undoes or blocks the delete itself:
 * the related projection (``related_items``, ``related_edges`` and the
   ``related_vectors`` sqlite-vec rows): the memory's rows are deleted and the
   file is ``VACUUM``-ed so the text does not stay in free pages. Vectors are
-  keyed by the item's rowid only, and a lexical-only rebuild renumbers the
-  items without touching the vectors; so when the vector table exists but
-  sqlite-vec cannot be loaded, or its rowids are not exactly the items'
-  rowids, the whole file is removed instead (it is derived;
-  ``memfw memory-related-build`` rebuilds it);
+  keyed by rowid only, and a lexical-only rebuild renumbers the items without
+  touching the vectors, so the memory's vector is found through the owner
+  rows written with the vectors (:func:`record_vector_owners`). When that is
+  not provable (sqlite-vec cannot be loaded, no owner table, or owner rows
+  that no longer match the stored vectors), the whole file is removed
+  instead (it is derived; ``memfw memory-related-build`` rebuilds it);
 * the catalog (``objects``, ``links``, ``legacy_ids`` for ``mem:<id>`` and the
   ``meta`` row ``input:mem:<id>`` that records the memory's source input), then
   ``VACUUM``. No catalog tombstone is written here: the next
@@ -93,6 +94,8 @@ SWITCH_KEY: Final = "cascade_derived"
 REGISTRY_KIND: Final = "derived"
 REGISTRY_FORMAT: Final = "memfw-derived-stores/1"
 REGISTRY_KINDS: Final = ("related", "catalog")
+#: Table in a related projection recording which item each vector was embedded for.
+VECTOR_OWNERS: Final = "memfw_vector_owners"
 #: Default locations, relative to the vault root.
 RELATED_DEFAULT: Final = ".memfw-related.sqlite"
 CATALOG_DEFAULT: Final = "catalog.sqlite3"
@@ -121,6 +124,9 @@ _SIDECARS: Final = ("-wal", "-shm", "-journal")
 #: scalars; a node shared through YAML aliases counts once per use). Cycles
 #: and alias bombs exceed it and the file reads as unreadable.
 CANDIDATE_NODE_LIMIT: Final = 100_000
+#: Largest candidate file scanned; a bigger one reads as unreadable (staged
+#: candidates are written at most 64 KiB; this leaves room for other writers).
+CANDIDATE_MAX_BYTES: Final = 4 * 1024 * 1024
 
 #: Test hook: called with the step name before each step (lets a test fail one).
 _STEP_HOOK: Callable[[str], None] | None = None
@@ -166,6 +172,21 @@ def note_failure(name: str) -> None:
 
 class CandidateUnreadable(Exception):
     """A candidate that cannot be scanned within bounds (cycle, alias bomb, too deep)."""
+
+
+class _CandidateLoader(yaml.SafeLoader):
+    """``yaml.SafeLoader`` that refuses merge keys (``<<``).
+
+    Merges are the one YAML construct the safe constructor *copies*, so a
+    chain of ``<<: [*a, *a]`` grows exponentially while it is built, before
+    any node budget can look at it. Candidate writers never use them.
+    """
+
+    def flatten_mapping(self, node: yaml.MappingNode) -> None:
+        for key_node, _value in node.value:
+            if key_node.tag == "tag:yaml.org,2002:merge":
+                raise CandidateUnreadable("merge keys are not read in candidates")
+        super().flatten_mapping(node)
 
 
 class StepIncomplete(Exception):
@@ -257,7 +278,7 @@ def check_bounded(value: object, limit: int = CANDIDATE_NODE_LIMIT) -> int:
 
 
 def _strings(value: object) -> Iterator[str]:
-    """Every string value in ``value`` (nested), each container visited once."""
+    """Every string in ``value`` (nested; mapping keys too), each container visited once."""
 
     seen: set[int] = set()
     stack: list[object] = [value]
@@ -270,11 +291,13 @@ def _strings(value: object) -> Iterator[str]:
         if children is None or id(item) in seen:
             continue
         seen.add(id(item))
+        if isinstance(item, Mapping):
+            stack.extend(key for key in item if isinstance(key, str))
         stack.extend(children)
 
 
 def references(value: object, memory_id: str) -> bool:
-    """True when ``value`` (nested mappings and lists) holds ``<id>`` or ``mem:<id>`` exactly."""
+    """True when ``value`` (nested; values and keys) holds ``<id>`` or ``mem:<id>`` exactly."""
 
     targets = {memory_id, f"mem:{memory_id}"}
     return any(item in targets for item in _strings(value))
@@ -584,23 +607,68 @@ def _load_vec(connection: sqlite3.Connection) -> bool:
     return True
 
 
-def _vectors_aligned(connection: sqlite3.Connection) -> bool:
-    """Whether the vector rowids are exactly the item rowids (as a semantic build leaves them).
+def record_vector_owners(connection: sqlite3.Connection) -> int:
+    """Record which item each ``related_vectors`` row was embedded for; rows recorded.
 
-    ``memory-related-build`` without an embedding URL rewrites ``related_items``
-    (new rowids) and leaves ``related_vectors`` as it was, so a vector's rowid
-    may then name another item. Equal rowid sets do not prove alignment in
-    every case, but unequal ones prove misalignment (or a build that embedded
-    only some items); either way the vectors cannot be edited row by row.
+    Called by ``RelatedIndex.build_semantic`` right after it wrote the vectors
+    (same connection, sqlite-vec loaded), when the delete-cascade switch is on.
+    ``VECTOR_OWNERS`` holds ``(rowid, source, id, digest)``; ``digest`` is the
+    sha256 of the stored embedding, so a later rebuild that rewrote the vectors
+    without updating this table is detected (:func:`_vector_owners_valid`).
     """
 
-    vectors = {int(row[0]) for row in connection.execute("SELECT rowid FROM related_vectors")}
-    items = {int(row[0]) for row in connection.execute("SELECT rowid FROM related_items")}
-    return vectors == items
+    connection.execute(f'DROP TABLE IF EXISTS "{VECTOR_OWNERS}"')
+    connection.execute(
+        f'CREATE TABLE "{VECTOR_OWNERS}" (rowid INTEGER PRIMARY KEY, source TEXT NOT NULL, '
+        "id TEXT NOT NULL, digest TEXT NOT NULL)"
+    )
+    rows = connection.execute(
+        "SELECT v.rowid, i.source, i.id, v.embedding FROM related_vectors AS v "
+        "JOIN related_items AS i ON i.rowid = v.rowid"
+    ).fetchall()
+    connection.executemany(
+        f'INSERT INTO "{VECTOR_OWNERS}" (rowid, source, id, digest) VALUES (?, ?, ?, ?)',
+        [
+            (int(rowid), str(source), str(item_id), _vector_digest(embedding))
+            for rowid, source, item_id, embedding in rows
+        ],
+    )
+    return len(rows)
+
+
+def _vector_digest(embedding: object) -> str:
+    raw = embedding if isinstance(embedding, bytes) else str(embedding).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()
+
+
+def _vector_owners_valid(connection: sqlite3.Connection) -> bool:
+    """Whether every stored vector has an owner row whose digest matches it.
+
+    ``related_items`` rowids say nothing about the vectors: a lexical-only
+    ``memory-related-build`` renumbers the items and leaves the vectors as
+    they were. The owner rows written with the vectors do; a vector with no
+    owner row, or whose bytes changed since (another semantic build without
+    the switch), makes the whole table unprovable.
+    """
+
+    owners = {
+        int(rowid): str(digest)
+        for rowid, digest in connection.execute(f'SELECT rowid, digest FROM "{VECTOR_OWNERS}"')
+    }
+    for rowid, embedding in connection.execute("SELECT rowid, embedding FROM related_vectors"):
+        if owners.get(int(rowid)) != _vector_digest(embedding):
+            return False
+    return True
 
 
 def purge_related(path: Path, memory_id: str) -> int:
-    """Delete ``memory_id`` from one related projection; the number of rows (or files) removed."""
+    """Delete ``memory_id`` from one related projection; the number of rows (or files) removed.
+
+    Vectors are removed by their owner rows (:func:`record_vector_owners`).
+    When the memory may have a vector but which one cannot be proven (no
+    sqlite-vec, no owner table, or owner rows that no longer match the
+    vectors), the whole file is removed instead: it is derived.
+    """
 
     if not _regular_file(path):
         return 0
@@ -611,34 +679,46 @@ def purge_related(path: Path, memory_id: str) -> int:
         if not _has_columns(connection, "related_items", {"source", "id", "title", "path"}):
             return 0
         connection.execute("PRAGMA secure_delete=ON")
-        rowids: list[int] = [
-            int(row[0])
-            for row in connection.execute(
-                "SELECT rowid FROM related_items WHERE source = 'memory' AND id = ?",
+        has_item = (
+            connection.execute(
+                "SELECT 1 FROM related_items WHERE source = 'memory' AND id = ? LIMIT 1",
                 (memory_id,),
-            )
-        ]
-        if rowids and "related_vectors" in tables:
-            if _load_vec(connection) and _vectors_aligned(connection):
-                for rowid in rowids:
+            ).fetchone()
+            is not None
+        )
+        owners = VECTOR_OWNERS in tables
+        owned: list[int] = []
+        if owners:
+            owned = [
+                int(row[0])
+                for row in connection.execute(
+                    f"SELECT rowid FROM \"{VECTOR_OWNERS}\" WHERE source = 'memory' AND id = ?",
+                    (memory_id,),
+                )
+            ]
+        if "related_vectors" in tables and (has_item or owned):
+            if owners and _load_vec(connection) and _vector_owners_valid(connection):
+                for rowid in owned:
                     removed += connection.execute(
                         "DELETE FROM related_vectors WHERE rowid = ?", (rowid,)
                     ).rowcount
             else:
-                # Cannot edit the vectors, or cannot tell which vector is the
-                # memory's: do not keep a file that cannot be proven clean.
                 drop_file = True
         if not drop_file:
+            if owned:
+                removed += connection.execute(
+                    f"DELETE FROM \"{VECTOR_OWNERS}\" WHERE source = 'memory' AND id = ?",
+                    (memory_id,),
+                ).rowcount
             if "related_edges" in tables:
                 removed += connection.execute(
                     "DELETE FROM related_edges WHERE (src_source = 'memory' AND src_id = ?) "
                     "OR (dst_source = 'memory' AND dst_id = ?)",
                     (memory_id, memory_id),
                 ).rowcount
-            if "related_items" in tables:
-                removed += connection.execute(
-                    "DELETE FROM related_items WHERE source = 'memory' AND id = ?", (memory_id,)
-                ).rowcount
+            removed += connection.execute(
+                "DELETE FROM related_items WHERE source = 'memory' AND id = ?", (memory_id,)
+            ).rowcount
             connection.commit()
             if removed:
                 _compact(connection)
@@ -800,7 +880,7 @@ def _scan_markdown(raw: bytes, memory_id: str) -> CandidateScan | None:
     if len(pieces) != 3:
         return None
     try:
-        header = yaml.safe_load(pieces[1])
+        header = yaml.load(pieces[1], Loader=_CandidateLoader)  # noqa: S506 - a SafeLoader
     except yaml.YAMLError:
         return None
     except RecursionError as exc:
@@ -845,9 +925,12 @@ def scan_candidate(path: Path, raw: bytes, memory_id: str) -> CandidateScan:
     A file in no known form counts as pending when the id appears in it as a
     whole token (it cannot be told apart from a live reference: fail closed).
     Raises :class:`CandidateUnreadable` when the file cannot be scanned within
-    bounds (too deep, a cycle, an alias bomb).
+    bounds (larger than ``CANDIDATE_MAX_BYTES``, too deep, a cycle, an alias
+    bomb, a YAML merge key).
     """
 
+    if len(raw) > CANDIDATE_MAX_BYTES:
+        raise CandidateUnreadable("candidate is too large to scan")
     scan: CandidateScan | None = None
     if path.suffix == ".md":
         scan = _scan_markdown(raw, memory_id)
@@ -857,6 +940,14 @@ def scan_candidate(path: Path, raw: bytes, memory_id: str) -> CandidateScan:
         return scan
     mentioned = bool(token_pattern(memory_id).search(raw.decode("utf-8", errors="replace")))
     return CandidateScan(FORM_UNKNOWN, mentioned, "pending")
+
+
+def read_candidate_file(path: Path) -> bytes:
+    """The file's bytes, read at most one byte past ``CANDIDATE_MAX_BYTES``."""
+
+    descriptor = os.open(path, os.O_RDONLY | _O_NOFOLLOW)
+    with os.fdopen(descriptor, "rb") as stream:
+        return stream.read(CANDIDATE_MAX_BYTES + 1)
 
 
 def candidate_references(raw: bytes, memory_id: str) -> tuple[bool, str] | None:
@@ -965,7 +1056,7 @@ def mark_candidates(root: Path | str, memory_id: str) -> int:
     marked = failed = 0
     for path in candidate_files(root):
         try:
-            raw = path.read_bytes()
+            raw = read_candidate_file(path)
             scan = scan_candidate(path, raw, memory_id)
             if not scan.referenced or scan.status != "pending":
                 continue
@@ -1054,7 +1145,9 @@ __all__ = [
     "SWITCH_SECTION",
     "TARGET_DELETED",
     "TARGET_DELETED_KEY",
+    "CANDIDATE_MAX_BYTES",
     "CANDIDATE_NODE_LIMIT",
+    "VECTOR_OWNERS",
     "CandidateScan",
     "CandidateUnreadable",
     "CascadeReport",
@@ -1066,6 +1159,8 @@ __all__ = [
     "collect_failures",
     "failure_warning",
     "mentions_ref",
+    "read_candidate_file",
+    "record_vector_owners",
     "ref_pattern",
     "scan_candidate",
     "staged_record_digest",

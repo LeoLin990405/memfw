@@ -293,6 +293,7 @@ def test_semantic_vectors_are_deleted_with_their_item(tmp_path: Path, home: Path
                 "INSERT INTO related_vectors(rowid, embedding) VALUES (?, ?)",
                 (rowid, json.dumps([float(rowid), 1.0])),
             )
+        assert cascade.record_vector_owners(connection) == len(rows)
     target_rowid = next(rowid for rowid, memory_id in rows if memory_id == TARGET)
 
     repository.delete(TARGET)
@@ -956,12 +957,22 @@ def test_markdown_candidate_that_cannot_be_marked_warns(tmp_path: Path, home: Pa
 # I-3: vectors after a lexical-only rebuild.
 
 
-def _semantic(repository: Repository, path: Path) -> None:
+def _semantic(repository: Repository, path: Path, *, owners: bool = True) -> None:
     from memfw.notes.index import HashEmbeddingProvider
 
     index = RelatedIndex(path)
     index.rebuild_memory(repository)
-    index.build_semantic(HashEmbeddingProvider(8))
+    index.build_semantic(HashEmbeddingProvider(8), record_owners=owners)
+
+
+def _embeddings(path: Path) -> dict[int, bytes]:
+    import sqlite_vec
+
+    with closing(sqlite3.connect(path)) as connection:
+        connection.enable_load_extension(True)
+        sqlite_vec.load(connection)
+        rows = connection.execute("SELECT rowid, embedding FROM related_vectors").fetchall()
+    return {int(rowid): bytes(blob) for rowid, blob in rows}
 
 
 def _vector_rowids(path: Path) -> set[int]:
@@ -973,7 +984,7 @@ def test_vectors_misaligned_by_a_lexical_rebuild_drop_the_file(tmp_path: Path, h
     pytest.importorskip("sqlite_vec")
     repository = _vault(tmp_path)
     related = repository.root / cascade.RELATED_DEFAULT
-    _semantic(repository, related)
+    _semantic(repository, related, owners=False)  # no owner rows (switch off, older file)
     assert _vector_rowids(related) == {1, 2}
     # A memory that sorts first, then a rebuild without embeddings: rowids move.
     repository.add("Aaa note", "aaa body keyword", memory_id="mem-aaa")
@@ -987,6 +998,60 @@ def test_vectors_misaligned_by_a_lexical_rebuild_drop_the_file(tmp_path: Path, h
     assert failed == set()
     assert not related.exists()  # cannot tell which vector was the target's
     assert projection_residue(repository.root, TARGET, home=home)["clean"] is True
+
+
+def test_owned_vectors_survive_a_renumbering_rebuild(tmp_path: Path, home: Path) -> None:
+    """Audit pre-review I-A: equal rowid sets, every item shifted by one."""
+
+    pytest.importorskip("sqlite_vec")
+    repository = Repository(tmp_path / "vault")
+    repository.init()
+    for memory_id in ("mem-a1", "mem-b2", "mem-c3", "mem-d4"):
+        repository.add(f"Note {memory_id}", f"body {memory_id} widgets", memory_id=memory_id)
+    related = repository.root / cascade.RELATED_DEFAULT
+    _semantic(repository, related)
+    before = _embeddings(related)
+    owner_of = {
+        memory_id: rowid
+        for rowid, memory_id in sqlite3.connect(related).execute(
+            "SELECT rowid, id FROM related_items"
+        )
+    }
+    # Supersede mem-a1 by a memory that sorts last; a lexical rebuild renumbers 1..4.
+    repository.supersede("mem-a1", "Note z9", "body z9 widgets", memory_id_new="mem-z9")
+    RelatedIndex(related).rebuild_memory(repository)
+    assert _vector_rowids(related) == {1, 2, 3, 4}
+    assert _count(related, "SELECT rowid FROM related_items WHERE id = 'mem-c3'", ()) == 2
+
+    with cascade.collect_failures() as failed:
+        repository.delete("mem-c3")
+
+    assert failed == set()
+    after = _embeddings(related)
+    assert before[owner_of["mem-c3"]] not in after.values()  # its own vector is gone
+    assert after == {k: v for k, v in before.items() if k != owner_of["mem-c3"]}
+    report = projection_residue(repository.root, "mem-c3", home=home)
+    assert _checks(report, "related")[0]["rows"]["related_vectors"] == 0
+    assert report["clean"] is True, report
+
+
+def test_stale_owner_rows_drop_the_file(tmp_path: Path, home: Path) -> None:
+    pytest.importorskip("sqlite_vec")
+    repository = _vault(tmp_path)
+    related = repository.root / cascade.RELATED_DEFAULT
+    _semantic(repository, related)
+    import sqlite_vec
+
+    # Vectors rewritten by a writer that did not record owners: the owner rows
+    # no longer describe the stored vectors.
+    with closing(sqlite3.connect(related)) as connection, connection:
+        connection.enable_load_extension(True)
+        sqlite_vec.load(connection)
+        connection.execute(
+            "UPDATE related_vectors SET embedding = ? WHERE rowid = 1", (json.dumps([0.5] * 8),)
+        )
+    repository.delete(TARGET)
+    assert not related.exists()
 
 
 def test_aligned_vectors_are_deleted_row_by_row(tmp_path: Path, home: Path) -> None:
@@ -1008,13 +1073,14 @@ def test_residue_reports_vectors_without_an_item(tmp_path: Path, home: Path) -> 
     pytest.importorskip("sqlite_vec")
     repository = _vault(tmp_path, switch=False)
     related = repository.root / cascade.RELATED_DEFAULT
-    _semantic(repository, related)
+    _semantic(repository, related, owners=False)
     repository.delete(TARGET)  # switch off: nothing cascades
     RelatedIndex(related).rebuild_memory(repository)  # lexical rebuild: one item, two vectors
     _set_switch(repository, True)
     report = projection_residue(repository.root, TARGET, home=home)
     related_check = _checks(report, "related")[0]
-    assert related_check["rows"] == {"related_items": 0, "related_edges": 0, "related_vectors": 1}
+    # Vectors with no owner rows cannot be told apart from the target's.
+    assert related_check["rows"] == {"related_items": 0, "related_edges": 0, "related_vectors": 2}
     assert related_check["residue"] is True and report["clean"] is False
 
 
@@ -1066,6 +1132,14 @@ _MALFORMED = {
         + b"related: [*i]\n---\nbody\n"
     ),
     "deep.json": b"[" * 200_000 + b"]" * 200_000,
+    "merge.md": (
+        b"---\ntitle: t\na0: &a0 {k0: x}\n"
+        + b"".join(
+            f"a{i}: &a{i} {{<<: [*a{i - 1}, *a{i - 1}], k{i}: x}}\n".encode() for i in range(1, 40)
+        )
+        + b"related: [*a39]\n---\nbody\n"
+    ),
+    "huge.md": b"---\ntitle: t\nrelated: [mem-target]\n---\n" + b"x" * (5 * 1024 * 1024),
 }
 
 
@@ -1107,12 +1181,14 @@ def test_bounded_walk_refuses_cycles_and_bombs() -> None:
         cascade.check_bounded(layer)
     assert cascade.check_bounded({"a": [1, 2, {"b": "c"}]}) == 6  # 3 containers, 3 scalars
     assert cascade.references(cyclic, TARGET) is False  # terminates
+    assert cascade.references({"metadata": {f"mem:{TARGET}": 1}}, TARGET) is True  # keys too
 
 
 # M-1: recovery of an interrupted delete replays the cascade.
 
 
-def test_recovery_replays_the_cascade(tmp_path: Path, home: Path) -> None:
+@pytest.mark.parametrize("operation", ["delete", "decide_proposal"])
+def test_recovery_replays_the_cascade(tmp_path: Path, home: Path, operation: str) -> None:
     repository = _vault(tmp_path)
     related = _related(repository)
     script = (
@@ -1133,8 +1209,15 @@ def test_recovery_replays_the_cascade(tmp_path: Path, home: Path) -> None:
         check=False,
     )
     assert crashed.returncode == 9, crashed.stderr
-    assert (repository.root / ".pending.json").exists()
+    pending = repository.root / ".pending.json"
+    assert pending.exists()
     assert _count(related, "SELECT COUNT(*) FROM related_items WHERE id = ?", (TARGET,)) == 1
+    if operation != "delete":
+        # The same committed DELETE inside another operation (an approved
+        # proposal records ``decide_proposal``): recovery keys on the event.
+        manifest = json.loads(pending.read_text(encoding="utf-8"))
+        manifest["operation"] = operation
+        pending.write_text(json.dumps(manifest), encoding="utf-8")
 
     result = runner.invoke(app, ["recover", "-r", str(repository.root), "--apply"])
 

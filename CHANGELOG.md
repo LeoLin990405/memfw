@@ -21,30 +21,35 @@ projections out of the vault; see the 0.4.0
 
 - A hard delete now carries into the local derived stores (gap G3, derived-store cascade):
   after the DELETE event is committed, the memory's rows are removed from the related
-  projection (items, edges and sqlite-vec vectors; the file is vacuumed, or removed when its
-  vector table cannot be edited or its vector rowids no longer match the items, as after a
-  rebuild without embeddings), the catalog (`objects`, `links`, `legacy_ids` and the memory's
-  `input:mem:<id>` row in `meta`; vacuumed), the corroboration and usage projections, and every
-  bm25s build of the vault's default index that lists it. Pending candidates that reference it
+  projection (items, edges and the memory's own sqlite-vec vector; the file is vacuumed, or
+  removed when it is not provable which vector is the memory's), the catalog (`objects`,
+  `links`, `legacy_ids` and the memory's `input:mem:<id>` row in `meta`; vacuumed), the
+  corroboration and usage projections, and every bm25s build of the vault's default index
+  that lists it. Pending candidates that reference it
   are marked `status: target-deleted` (`target_deleted: [id]`): Markdown candidates (body and
   `content_hash` unchanged) and JSON candidate records with a `status` field, as the staging
   port writes them for wikigen and other ingestors (`content_sha256` unchanged). A failing step
   never undoes the delete; `memfw delete`, `forget run`, `approve-proposal`, `review`,
   `curation review` and `memfw recover` print one stderr line naming the stores and pointing
-  to `memfw forget residue`. `memfw recover` replays the cascade for an interrupted delete.
+  to `memfw forget residue`. `memfw recover` replays the cascade for a committed delete that
+  an interrupted command did not finish (a direct delete, an approved proposal, a budget run).
+  `memfw memory-related-build --embedding-url` records which item each vector was embedded
+  for (table `memfw_vector_owners`, ids and vector digests only), so a later rebuild without
+  embeddings, which renumbers the items, no longer makes a delete remove the wrong vector.
   `memfw memory-related-build --related-db` and `memfw catalog build --db` record a
   non-default file in `<cache root>/derived/<vault key>.json` (cache root
   `~/.local/share/memfw`, or `MEMFW_CACHE_DIR`) so the cascade and the residue check find it.
 - `memfw forget residue` also checks the default and recorded related and catalog files
-  (including vectors whose rowid names no item, the catalog's `meta` input row and
-  `legacy_ids`), the vault's bm25s builds (an index directory that cannot be listed is
-  `unreadable` residue) and the staged candidates (Markdown and JSON alike: pending unless
+  (including vectors recorded for the memory or recorded for no item, the catalog's `meta`
+  input row and `legacy_ids`), the vault's bm25s builds (an index directory that cannot be
+  listed is `unreadable` residue) and the staged candidates (Markdown and JSON alike: pending unless
   settled by an explicit `approved`, `rejected`, `quarantined`, `applied`, `expired` or
   `deployed` status; `mem:<id>` inside any JSON string counts as a reference; a file that
   cannot be scanned within bounds counts as `unreadable`), and takes `--worker-state`
   (summaries are reported as retained), `--handoff-dir` and `--okf-export` (repeatable).
-- Candidate files are treated as untrusted: a YAML cycle, an alias bomb or deeply nested JSON
-  under `_candidates/` no longer hangs a delete or crashes `forget residue`.
+- Candidate files are treated as untrusted: a file under `_candidates/` larger than 4 MiB, a
+  YAML cycle, alias bomb or merge key (`<<`), or deeply nested JSON is reported as unreadable
+  instead of hanging a delete or crashing `forget residue`.
 
 ### Upgrade notes
 
@@ -54,12 +59,17 @@ projections out of the vault; see the 0.4.0
   already cleaned and candidates already marked stay so, and `forget residue --help` still
   lists the three new options, which are refused (exit 2) while the switch is off.
 - Deleting from a large related projection or catalog rewrites the file (`VACUUM`). A related
-  file whose vectors were embedded for only some items (an off-host embedder with the
-  locality gate) is removed on the next delete of one of its memories; rebuild it.
+  file with vectors but no `memfw_vector_owners` table (built before this release, with the
+  switch off, or by `memfw notes related-build`) is removed on the next delete of one of its
+  memories, and `forget residue` counts its vectors as possible residue for a deleted memory;
+  remove the file and rebuild it with `memfw memory-related-build --embedding-url`.
+- One candidate file that cannot be scanned makes every `forget residue` report `candidates`
+  as unreadable residue until the file is fixed or removed.
 - Not cascaded, only checked: conversation summaries, handoff packs, OKF export directories,
   Qdrant and QMD (external), a bm25s index built with a custom `--data-dir`, a catalog built
-  directly with `memfw-catalog` outside `memfw catalog build`, and JSON candidate packs
-  without a `status` (such as `_candidates/consolidate/*.json`), which stay residue.
+  directly with `memfw-catalog` outside `memfw catalog build`, JSON candidate packs without a
+  `status` (such as `_candidates/consolidate/*.json`) and Markdown candidates without YAML
+  frontmatter (such as the reference ingestor's HTML-comment header): those stay residue.
 
 ### Known issues
 
@@ -67,6 +77,8 @@ projections out of the vault; see the 0.4.0
   removes the other vault's projection rows with the same memory id (derived, rebuildable).
 - Marking a candidate can race with a writer that rewrites it at the same moment (the window
   is narrowed by re-reading before the atomic replace, as `candidates-expire` does).
+- A JSON record with a `status` is marked as a whole: a claims batch that cites the deleted
+  memory in one of its items is marked `target-deleted` entirely.
 - Only the CLI entry points print the stderr line; deletes through MCP, HTTP or budget
   enforcement outside the CLI cascade the same way but report a failed step only in the
   debug log (run `memfw forget residue <id>` to check).
