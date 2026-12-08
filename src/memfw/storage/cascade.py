@@ -918,8 +918,12 @@ def _scan_markdown(raw: bytes, memory_id: str) -> CandidateScan | None:
         candidate = parse_candidate_bytes(Path("candidate.md"), raw)
     except Exception:  # noqa: BLE001 - not a well-formed candidate: unknown format
         return None
-    referenced = references(candidate.frontmatter, memory_id) or bool(
-        ref_pattern(memory_id).search(candidate.body)
+    # ``mem:<id>`` inside a frontmatter string (a title, a comma-separated
+    # list, ``{ref: "mem:<id>#L3"}``) counts, as it does in JSON candidates.
+    referenced = (
+        references(candidate.frontmatter, memory_id)
+        or mentions_ref(candidate.frontmatter, memory_id)
+        or bool(ref_pattern(memory_id).search(candidate.body))
     )
     return CandidateScan(
         FORM_MARKDOWN,

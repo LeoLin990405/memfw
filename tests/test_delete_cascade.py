@@ -1460,3 +1460,26 @@ def test_a_mark_for_another_memory_does_not_settle_the_candidate(
     assert read_candidate(markdown).frontmatter[cascade.TARGET_DELETED_KEY] == [OTHER, TARGET]
     report = projection_residue(repository.root, TARGET, home=home)
     assert _checks(report, "candidates")[0]["rows"] == {"pending": 0, "marked": 3, "unreadable": 0}
+
+
+def test_frontmatter_strings_that_name_the_memory_are_references(
+    tmp_path: Path, home: Path
+) -> None:
+    """M-1: ``mem:<id>`` inside a frontmatter string is a reference (as in JSON)."""
+
+    repository = _vault(tmp_path)
+    paths = [
+        _md_candidate(repository, "fm-title", "body", title=f"Follow-up on mem:{TARGET}"),
+        _md_candidate(repository, "fm-list", "body", related=f"mem:{TARGET}, mem:{OTHER}"),
+        _md_candidate(repository, "fm-nested", "body", evidence=[{"ref": f"mem:{TARGET}#L3"}]),
+    ]
+    unrelated = _md_candidate(repository, "fm-other", "body", title=f"on mem:{TARGET}-2")
+    unrelated_bytes = unrelated.read_bytes()
+    with cascade.collect_failures() as failed:
+        repository.delete(TARGET)
+    assert failed == set()
+    for path in paths:
+        assert read_candidate(path).status == cascade.TARGET_DELETED, path.name
+    assert unrelated.read_bytes() == unrelated_bytes
+    report = projection_residue(repository.root, TARGET, home=home)
+    assert _checks(report, "candidates")[0]["rows"] == {"pending": 0, "marked": 3, "unreadable": 0}
