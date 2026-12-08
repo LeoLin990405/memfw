@@ -31,7 +31,9 @@ projections out of the vault; see the 0.4.0
   unreadable projection or any row that cannot be judged or printed with
   `related_unavailable` (exit 2, no path, no traceback). Without a clearance
   the output is unchanged. Rollback: `privacy.related_clearance: false` in
-  `vault.yaml` (a real boolean), read before any runtime setting so those
+  `vault.yaml` (the value must load as a YAML boolean, so `no`/`off` count;
+  any other value there, such as `"false"`, `0` or `null`, is `config_error`
+  under a clearance), read before any runtime setting so those
   cannot block it; an invalid `vault.yaml` still reports `vault_unavailable`
   (known gap G6).
 - Known boundaries (`docs/cli-mcp-parity.md`): MCP `memory_related` keeps its

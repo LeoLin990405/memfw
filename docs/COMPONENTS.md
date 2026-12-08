@@ -411,8 +411,10 @@ withheld memory (or an id the vault cannot hold, echoed escaped as
 memory of another tenant or source `error: memory is not visible in this
 tenant`, an unreadable projection or a row that cannot be judged or printed
 `error: related_unavailable` (exit 2, no path, no traceback).
-`privacy.related_clearance: false` in `vault.yaml` (a real boolean, read
-before any runtime setting; an invalid `vault.yaml` still fails closed)
+`privacy.related_clearance: false` in `vault.yaml` (the value must load as a
+YAML boolean, so `no`/`off` count; any other value there, such as `"false"`,
+`0` or `null`, prints `error: config_error`; read before any runtime setting;
+an invalid `vault.yaml` still fails closed)
 restores the unfiltered read. Without
 a clearance the output is unchanged. Limit and prefetch boundaries against
 MCP are listed in `docs/cli-mcp-parity.md`.

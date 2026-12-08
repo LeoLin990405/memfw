@@ -1647,13 +1647,18 @@ def _cleared_memory_related(
     """``memory-related`` under a clearance, serialized; fail closed, no path in any error.
 
     Returns ``None`` when the switch ``privacy.related_clearance: false`` (a
-    real boolean) in the vault's ``vault.yaml`` restores the unfiltered
-    baseline read. The switch is read with the vault opener and ``vault.yaml``
-    alone, before any ``Runtime`` is built, so an unrelated setting the
-    ``Runtime`` would reject cannot block the rollback.
+    boolean as loaded; any other present value is ``config_error``) in the
+    vault's ``vault.yaml`` restores the unfiltered baseline read. The switch
+    is read with the vault opener and ``vault.yaml`` alone, before any
+    ``Runtime`` is built, so an unrelated setting the ``Runtime`` would reject
+    cannot block the rollback.
     """
     from .ports.types import MEMORY_ID_RE
-    from .runtime.memories import related_clearance_enabled, visible_related_rows
+    from .runtime.memories import (
+        RelatedSwitchError,
+        related_clearance_enabled,
+        visible_related_rows,
+    )
 
     def fail(message: str) -> NoReturn:
         typer.echo(f"error: {message}", err=True)
@@ -1661,6 +1666,9 @@ def _cleared_memory_related(
 
     try:
         enabled = related_clearance_enabled(_repo(root).read_config())
+    except RelatedSwitchError:
+        # The switch is present but does not load as a boolean.
+        fail("config_error")
     except Exception:  # noqa: BLE001 - an unreadable vault or vault.yaml fails closed
         fail("vault_unavailable")
     if not enabled:

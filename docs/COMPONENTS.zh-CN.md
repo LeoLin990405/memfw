@@ -230,7 +230,7 @@ clearance 不允许的关联条目不输出；记忆本身被扣下时输出 `er
 拒绝的运行时设置（如错误的 `MEMFW_RECALL_FTS_TERM_FALLBACK`）时输出
 `error: vault_unavailable`；派生库读不出、或有行无法判定/输出时输出
 `error: related_unavailable`；都是退出码 2，不带路径和 traceback。回滚开关：
-`vault.yaml` 写 `privacy: {related_clearance: false}`（必须是真布尔，先于运行时设置读取，
+`vault.yaml` 写 `privacy: {related_clearance: false}`（值必须被 YAML 解析成布尔，`no`/`off` 也算；写成 `"false"`、`0`、`null` 等其他值时输出 `error: config_error`；先于运行时设置读取，
 所以那些设置挡不住它；`vault.yaml` 本身无效时仍是 `vault_unavailable`），回到不过滤的原输出。
 未设 clearance 时输出不变。与 MCP 在 limit/预取上的边界见 `docs/cli-mcp-parity.md`。
 

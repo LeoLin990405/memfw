@@ -349,18 +349,10 @@ def test_switch_false_restores_unfiltered_read(
 
 @pytest.mark.parametrize(
     "privacy_section",
-    [
-        {"related_clearance": "false"},
-        {"related_clearance": 0},
-        {"related_clearance": None},
-        {"related_clearance": True},
-        {},
-        "related_clearance: false",
-        ["related_clearance"],
-    ],
-    ids=["str", "zero", "null", "true", "empty", "scalar", "list"],
+    [{"related_clearance": True}, {}, "related_clearance: false", ["related_clearance"]],
+    ids=["true", "empty", "scalar", "list"],
 )
-def test_switch_fails_closed_unless_real_false(
+def test_switch_true_or_absent_keeps_the_filter_on(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, privacy_section: Any
 ) -> None:
     repo = _vault(tmp_path)
@@ -372,14 +364,83 @@ def test_switch_fails_closed_unless_real_false(
     assert _ids(_cli(repo, "m-pub")) == ["m-sh"]
 
 
+def _write_switch(repo: Repository, literal: str) -> None:
+    path = repo.root / "vault.yaml"
+    base = path.read_text(encoding="utf-8")
+    assert "privacy" not in base
+    path.write_text(base + f"privacy:\n  related_clearance: {literal}\n", encoding="utf-8")
+
+
+#: Present values that do not load (yaml.safe_load) as a Python bool (M-3n);
+#: PyYAML reads ``y``/``n`` as strings.
+NOT_A_BOOLEAN = [
+    '"false"', "'false'", "'no'", "0", "1", "null", "~", "", "!!str false", "[false]",
+    "{off: true}", "disabled", "n", "y",
+]
+#: Spellings safe_load reads as bool: the YAML 1.1 ones count too (ruling 16:5x).
+BOOLEAN_OFF = ["false", "False", "FALSE", "no", "No", "off", "OFF", "!!bool 'false'"]
+BOOLEAN_ON = ["true", "True", "yes", "on"]
+
+
+@pytest.mark.parametrize("literal", NOT_A_BOOLEAN)
+def test_switch_value_that_is_not_a_boolean_is_config_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, literal: str
+) -> None:
+    """M-3n: a present switch must load as a boolean; anything else is config_error."""
+
+    repo = _vault(tmp_path)
+    _write_switch(repo, literal)
+    monkeypatch.setenv("MEMFW_MCP_CLEARANCE", REMOTE)
+    for memory_id in ("m-pub", "m-priv", "m-nope", "a/b"):
+        _assert_fails_closed(_cli(repo, memory_id), "config_error", repo)
+
+
+@pytest.mark.parametrize("literal", BOOLEAN_OFF + BOOLEAN_ON)
+def test_switch_boolean_spellings_written_by_hand(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, literal: str
+) -> None:
+    repo = _vault(tmp_path)
+    plain = _cli(repo, "m-pub")
+    _write_switch(repo, literal)
+    monkeypatch.setenv("MEMFW_MCP_CLEARANCE", REMOTE)
+    result = _cli(repo, "m-pub")
+    if literal in BOOLEAN_OFF:
+        assert (result.exit_code, result.stdout, result.stderr) == (
+            plain.exit_code,
+            plain.stdout,
+            plain.stderr,
+        )
+    else:
+        assert _ids(result) == ["m-sh"]
+
+
+@pytest.mark.parametrize("literal", ["no", '"false"', "null"])
+def test_bad_switch_is_not_read_without_a_clearance(tmp_path: Path, literal: str) -> None:
+    """Without a clearance the switch is never read: the baseline output stays byte-identical."""
+
+    repo = _vault(tmp_path)
+    plain = _cli(repo, "m-pub")
+    _write_switch(repo, literal)
+    again = _cli(repo, "m-pub")
+    assert (again.exit_code, again.stdout, again.stderr) == (
+        plain.exit_code,
+        plain.stdout,
+        plain.stderr,
+    )
+
+
 def test_related_clearance_enabled_unit() -> None:
-    from memfw.runtime.memories import related_clearance_enabled
+    from memfw.runtime.memories import RelatedSwitchError, related_clearance_enabled
 
     assert related_clearance_enabled({}) is True
     assert related_clearance_enabled(None) is True
-    assert related_clearance_enabled({"privacy": {"related_clearance": False}}) is False
-    assert related_clearance_enabled({"privacy": {"related_clearance": "no"}}) is True
     assert related_clearance_enabled({"privacy": "off"}) is True
+    assert related_clearance_enabled({"privacy": {}}) is True
+    assert related_clearance_enabled({"privacy": {"related_clearance": False}}) is False
+    assert related_clearance_enabled({"privacy": {"related_clearance": True}}) is True
+    for value in ("no", "false", 0, None, [], {}):
+        with pytest.raises(RelatedSwitchError, match="^config_error$"):
+            related_clearance_enabled({"privacy": {"related_clearance": value}})
 
 
 def test_visible_related_rows_unit(tmp_path: Path) -> None:

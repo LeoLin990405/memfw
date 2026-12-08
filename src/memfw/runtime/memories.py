@@ -286,21 +286,33 @@ def visible_related_rows(
 RELATED_CLEARANCE_SWITCH = ("privacy", "related_clearance")
 
 
+class RelatedSwitchError(ValueError):
+    """``privacy.related_clearance`` is present but does not load as a boolean."""
+
+    def __init__(self) -> None:
+        super().__init__("config_error")
+
+
 def related_clearance_enabled(config: object) -> bool:
     """Whether ``memfw memory-related`` applies a set clearance (default on).
 
-    Only a real boolean ``false`` at ``privacy.related_clearance`` in
-    ``vault.yaml`` turns it off; a missing key, a ``privacy`` value that is
-    not a mapping, or a non-boolean value keeps it on (fail closed).
+    A missing key, or a ``privacy`` value that is not a mapping, keeps it on.
+    A present ``privacy.related_clearance`` must load (``yaml.safe_load``) as a
+    Python ``bool``, so the YAML 1.1 spellings ``no``/``off``/``yes``/``on``
+    count; any other value (``"false"``, ``0``, ``null``, a list...) raises
+    :class:`RelatedSwitchError` (``config_error``).
     """
 
     section, key = RELATED_CLEARANCE_SWITCH
     if not isinstance(config, dict):
         return True
     privacy = config.get(section)
-    if not isinstance(privacy, dict):
+    if not isinstance(privacy, dict) or key not in privacy:
         return True
-    return privacy.get(key) is not False
+    value = privacy[key]
+    if not isinstance(value, bool):
+        raise RelatedSwitchError
+    return value
 
 
 def vault_status(repository: Repository, *, visible: Any) -> dict[str, Any]:
@@ -334,6 +346,7 @@ def vault_status(repository: Repository, *, visible: Any) -> dict[str, Any]:
 __all__ = [
     "RELATED_CLEARANCE_SWITCH",
     "REMEMBER_MAX_BYTES",
+    "RelatedSwitchError",
     "related_clearance_enabled",
     "related_memories",
     "stage_remember",
