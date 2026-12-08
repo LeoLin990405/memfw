@@ -32,6 +32,7 @@ import copy
 import os
 import stat
 import threading
+import time
 from collections import OrderedDict
 from collections.abc import Callable, Mapping
 from pathlib import Path
@@ -42,6 +43,11 @@ V = TypeVar("V")
 
 #: Smallest LRU bound per kind (the old CJK metadata cache used 4096 as well).
 MIN_CAPACITY = 4096
+#: A file changed less than this long ago is parsed but not stored. Two writes
+#: within one timestamp tick (coarse on some filesystems) can leave the same
+#: signature, possibly with a reused inode; once a file has been quiet longer
+#: than a tick, any later write gets a later ctime (the "racy git" rule).
+RACY_WINDOW_NS = 2_000_000_000
 #: ``O_NOFOLLOW`` and ``O_NONBLOCK`` (a FIFO named ``*.md`` must not block the open).
 _OPEN_FLAGS = (
     os.O_RDONLY
@@ -62,6 +68,12 @@ def file_signature(info: os.stat_result) -> FileSignature:
         info.st_mtime_ns,
         info.st_ctime_ns,
     )
+
+
+def settled(signature: FileSignature) -> bool:
+    """Whether the revision is old enough to be stored (see ``RACY_WINDOW_NS``)."""
+
+    return time.time_ns() - max(signature[4], signature[5]) >= RACY_WINDOW_NS
 
 
 def enabled_from_config(config: Mapping[str, Any] | None) -> bool:
@@ -187,7 +199,10 @@ class MemoryParseCache:
         document = parse(raw.decode("utf-8"))
         with self._lock:
             self.misses += 1
-            self._documents.put(key, signature, document.model_copy(deep=True), self.capacity)
+        if settled(signature):
+            stored = document.model_copy(deep=True)
+            with self._lock:
+                self._documents.put(key, signature, stored, self.capacity)
         return document
 
     # -- live frontmatter (``_parse_live_memory_markdown`` results) ---------------
@@ -214,9 +229,12 @@ class MemoryParseCache:
         frontmatter: dict[str, Any],
         body: str,
     ) -> None:
-        value = (raw_text, copy.deepcopy(frontmatter), body)
         with self._lock:
             self.misses += 1
+        if not settled(signature):
+            return
+        value = (raw_text, copy.deepcopy(frontmatter), body)
+        with self._lock:
             self._live.put(key, signature, value, self.capacity)
 
 
@@ -272,6 +290,7 @@ def clear() -> None:
 
 __all__ = [
     "MIN_CAPACITY",
+    "RACY_WINDOW_NS",
     "FileSignature",
     "MemoryParseCache",
     "clear",
@@ -280,4 +299,5 @@ __all__ = [
     "file_signature",
     "for_root",
     "read_all",
+    "settled",
 ]

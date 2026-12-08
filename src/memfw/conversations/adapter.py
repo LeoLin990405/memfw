@@ -297,6 +297,9 @@ class SqliteStoreSource:
         having = ""
         since_value = _since(since)
         with self._open() as connection:
+            # One read transaction: the state check and the page see one snapshot
+            # (a concurrent ``sessions drop`` cannot fall between them).
+            connection.execute("BEGIN")
             if conversation_sessions.usable(connection):
                 return self._summary_rows(connection, where, params, since_value, limit, offset)
             if since_value:

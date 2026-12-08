@@ -66,12 +66,34 @@ if getattr(yaml, "__with_libyaml__", False):
 _LIBYAML_UNSAFE = frozenset("\t\r\ufeff\x85\u2028\u2029!>|")
 
 
+#: Nesting bounds for the libyaml path. PyYAML's composer recurses per level
+#: and raises ``RecursionError`` a few hundred levels deep, where libyaml still
+#: succeeds; text that could nest that deep goes to the Python loader alone.
+_MAX_FLOW_OPENERS = 100
+_MAX_BLOCK_DEPTH = 100
+
+
+def _block_depth(line: str) -> int:
+    """Indentation plus leading ``- `` markers of one line: an upper bound of its depth."""
+
+    stripped = line.lstrip(" ")
+    depth = len(line) - len(stripped)
+    while stripped.startswith("-") and stripped[1:2] in (" ", ""):
+        depth += 2
+        stripped = stripped[1:].lstrip(" ")
+    return depth // 2
+
+
 def libyaml_safe(text: str) -> bool:
     """Whether ``text`` may be scanned by libyaml (else only the Python loader runs)."""
 
     if not _LIBYAML_UNSAFE.isdisjoint(text):
         return False
-    return "?" not in text or ("[" not in text and "{" not in text)
+    if "?" in text and ("[" in text or "{" in text):
+        return False
+    if text.count("[") + text.count("{") > _MAX_FLOW_OPENERS:
+        return False
+    return all(_block_depth(line) <= _MAX_BLOCK_DEPTH for line in text.split("\n"))
 
 
 def load_unique_frontmatter(raw: str) -> Any:

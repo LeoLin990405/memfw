@@ -45,10 +45,35 @@ VOLATILE = {"elapsed_ms"}
 
 
 @pytest.fixture(autouse=True)
-def _fresh_registry() -> Any:
+def _fresh_registry(monkeypatch: pytest.MonkeyPatch) -> Any:
     parse_cache.clear()
+    # Files in these tests were written a moment ago; store them anyway (the
+    # racy-window rule has its own test below).
+    monkeypatch.setattr(parse_cache, "RACY_WINDOW_NS", 0)
     yield
     parse_cache.clear()
+
+
+def test_a_file_changed_within_the_racy_window_is_not_stored(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(parse_cache, "RACY_WINDOW_NS", 3600 * 10**9)
+    cache = parse_cache.MemoryParseCache(tmp_path)
+    path = tmp_path / "m1.md"
+    path.write_text(_doc("m1", "fresh"), encoding="utf-8")
+    assert _cached_read(cache, path, "m1").title == "fresh"
+    assert _cached_read(cache, path, "m1").title == "fresh"
+    assert cache.hits == 0 and len(cache) == 0
+
+
+def test_deep_nesting_never_takes_the_libyaml_path() -> None:
+    deep_flow = "x: " + "[" * 600 + "]" * 600 + "\n"
+    deep_block = "x:\n" + "".join("  " * level + "-\n" for level in range(300))
+    dash_chain = "x: 1\ny:\n" + "- " * 300 + "z\n"
+    for text in (deep_flow, deep_block, dash_chain):
+        assert not libyaml_safe(text)
+    assert libyaml_safe("x: [1, [2, [3]]]\ny:\n- - a\n  - b\n")
 
 
 def _strip(value: Any) -> Any:

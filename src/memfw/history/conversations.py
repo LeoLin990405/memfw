@@ -309,15 +309,19 @@ class IngestCounts:
 def _sync_sessions(connection: sqlite3.Connection) -> None:
     """Re-aggregate the sessions this transaction touched (``conversation_sessions``).
 
-    A no-op when the summary table was never built. A failure leaves the dirty
-    keys in place, so readers see the table as stale and group the turns
-    instead; it never fails the ingest.
+    A no-op when the summary table was never built. A failure that leaves the
+    transaction open keeps the dirty keys, so readers see the table as stale
+    and group the turns instead, and the turns are still committed. A failure
+    that rolled the transaction back (a full disk, an I/O error) is raised: the
+    caller then counts the session as failed instead of reporting turns that
+    were never committed.
     """
 
     try:
         conversation_sessions.sync(connection)
     except sqlite3.Error:
-        pass
+        if not connection.in_transaction:
+            raise
 
 
 class ConversationStore:
@@ -701,11 +705,11 @@ class ConversationStore:
         counts.sessions_seen += 1
         try:
             self._ingest_session(connection, reader, root, locator, counts)
+            _sync_sessions(connection)
         except Exception:
             connection.rollback()
             counts.sessions_failed += 1
         else:
-            _sync_sessions(connection)
             connection.commit()
 
     def _ingest_session(

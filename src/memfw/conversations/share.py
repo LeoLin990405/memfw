@@ -359,14 +359,14 @@ class ConversationShare:
         supports = hasattr(self.source, "deadline")
         if timeout is None or not supports:
             return _page(fetch, keep, limit, offset, single_fetch=True)
-        from .adapter import clock
+        from .adapter import StoreDeadline, clock
 
         source: Any = self.source
         previous = source.deadline
         source.deadline = clock() + timeout / 1000.0
         try:
             return _page(fetch, keep, limit, offset, single_fetch=True)
-        except TimeoutError:
+        except StoreDeadline:
             raise ConversationError(LIST_TIMEOUT) from None
         finally:
             source.deadline = previous
