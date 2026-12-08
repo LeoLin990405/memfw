@@ -56,7 +56,11 @@ is ``unreadable``), and the staged candidates under ``_candidates/``
 scanned within bounds as ``unreadable``). For a forgotten memory the related
 check also counts vectors that may still be its own (``related_vectors``: owner
 rows naming it, plus vectors with no owner row), and the catalog check the
-memory's ``meta`` input row and ``legacy_ids``. Explicit options add a conversation worker state
+memory's ``meta`` input row and ``legacy_ids``. A default or registered
+related or catalog location that cannot be inspected (an error other than
+``ENOENT``), and a registry that cannot be read or parsed, give a check with
+``error: "unverified"`` and a fixed ``reason`` (``permission_denied``,
+``os_error``, ``parse_error``): never clean. Explicit options add a conversation worker state
 (``summaries``: reported as ``retained``, never residue), a handoff directory
 (``handoff``) and OKF export directories (``okf_export``); those match the id
 as a whole token. With the switch off the report has the earlier shape and
@@ -98,6 +102,12 @@ _ID_RE: Final = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$")
 DEFAULT_RELATED_NAME: Final = ".memfw-related.sqlite"
 FORGET_DIRECTORY: Final = ("_candidates", "forget")
 
+#: ``error`` of a check whose location exists (or may) but could not be
+#: inspected at all (cascade switch on); ``reason`` then says why.
+UNVERIFIED: Final = "unverified"
+#: Fixed ``reason`` codes: ``permission_denied``, ``os_error``, ``parse_error``.
+REASONS: Final = derived.REASONS
+
 #: Stable remedy codes; the CLI prints them, it never runs them.
 REMEDIES: Final = {
     "index": "memfw index rebuild",
@@ -131,6 +141,8 @@ class StoreCheck:
     #: Where the checked location came from (cascade switch on only):
     #: ``flag``, ``default`` or ``registered``.
     origin: str | None = None
+    #: A fixed code from ``REASONS`` (with ``error: "unverified"``; switch on only).
+    reason: str | None = None
 
     def as_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {
@@ -146,6 +158,8 @@ class StoreCheck:
             out["error"] = self.error
         if self.detail is not None:
             out["detail"] = self.detail
+        if self.reason is not None:
+            out["reason"] = self.reason
         if self.residue:
             out["remedy"] = REMEDIES[self.store]
         return out
@@ -450,34 +464,70 @@ def _related_check(path: Path, memory_id: str, state: str, *, vectors: bool = Fa
     return check
 
 
+def _unverified(store: str, origin: str | None, reason: str) -> StoreCheck:
+    """A location that exists (or may) but could not be inspected: not clean."""
+
+    return StoreCheck(store=store, present=True, error=UNVERIFIED, origin=origin, reason=reason)
+
+
 def _located(
     flag: Path | str | None, located: list[Path], defaults: set[str]
-) -> list[tuple[Path, str]]:
-    """``(path, origin)``: the explicit flag, then default and registered paths that exist.
+) -> list[tuple[Path, str, str]]:
+    """``(path, origin, probe)``: the explicit flag, then default and registered
+    locations that are not missing (:func:`memfw.storage.cascade.probe`).
 
-    Deduplicated by resolved path. A default or registered location with no
-    file is left out (nothing to carry); the caller adds one placeholder
+    Deduplicated by device and inode (or canonical path when that cannot be
+    read), so a path spelled in another letter case on a case-insensitive
+    volume is checked once. A default or registered location with nothing
+    there is left out (nothing to carry); the caller adds one placeholder
     check when the list comes back empty, so every store is still reported.
+    A location that cannot be inspected is kept, as ``inaccessible``.
     """
 
-    out: list[tuple[Path, str]] = []
-    seen: set[str] = set()
-    candidates: list[tuple[Path, str]] = []
+    out: list[tuple[Path, str, str]] = []
+    seen: set[object] = set()
+    candidates: list[tuple[Path, str, str]] = []
     if flag is not None:
-        candidates.append((Path(flag), "flag"))
+        flagged = Path(flag).expanduser()
+        candidates.append((Path(flag), "flag", derived.probe(flagged)))
     for path in located:
-        if not (path.exists() or path.is_symlink()):
+        state = derived.probe(path)
+        if state == derived.PROBE_MISSING:
             continue
-        candidates.append((path, "default" if str(path) in defaults else "registered"))
-    for path, origin in candidates:
-        try:
-            key = str(path.expanduser().resolve(strict=False))
-        except (OSError, RuntimeError):
-            key = str(path)
+        candidates.append((path, "default" if str(path) in defaults else "registered", state))
+    for path, origin, state in candidates:
+        key = derived._identity(path.expanduser())
         if key in seen:
             continue
         seen.add(key)
-        out.append((path, origin))
+        out.append((path, origin, state))
+    return out
+
+
+def _located_checks(
+    store: str,
+    flag: Path | str | None,
+    default: Path,
+    registered: tuple[list[Path], str | None],
+    check: Callable[[Path], StoreCheck],
+) -> list[StoreCheck]:
+    """The checks of one store with a default and registered files (related, catalog)."""
+
+    paths, registry_reason = registered
+    out: list[StoreCheck] = []
+    located = _located(flag, [default, *paths], {str(default)})
+    for path, origin, state in located or [(default, "default", derived.PROBE_MISSING)]:
+        if derived.inaccessible(state) and origin == "flag":
+            # An explicit path keeps the earlier rule: it cannot be read.
+            result = StoreCheck(store=store, present=True, error="unreadable", origin=origin)
+        elif derived.inaccessible(state):
+            result = _unverified(store, origin, state)
+        else:
+            result = check(path)
+            result.origin = origin
+        out.append(result)
+    if registry_reason is not None:
+        out.append(_unverified(store, "registered", registry_reason))
     return out
 
 
@@ -650,14 +700,15 @@ def projection_residue(
     checks.append(index)
 
     if enabled:
-        default_related = repository.root / DEFAULT_RELATED_NAME
-        located = _located(
-            related_db, derived.related_paths(repository.root, home=home), {str(default_related)}
+        checks.extend(
+            _located_checks(
+                "related",
+                related_db,
+                repository.root / DEFAULT_RELATED_NAME,
+                derived.registered_scan(repository.root, "related", home=home),
+                lambda path: _related_check(path, memory_id, state, vectors=True),
+            )
         )
-        for path, origin in located or [(default_related, "default")]:
-            related = _related_check(path, memory_id, state, vectors=True)
-            related.origin = origin
-            checks.append(related)
     else:
         related_path = (
             Path(related_db) if related_db is not None else repository.root / DEFAULT_RELATED_NAME
@@ -665,20 +716,21 @@ def projection_residue(
         checks.append(_related_check(related_path, memory_id, state))
 
     mentions = {"mentions": ("mentions", "memory_id = ?", (memory_id,))}
+    used = {"used": ("used", "memory_id = ?", (memory_id,))}
+    corroboration = [corroboration_path(repository.root, home=home)]
+    usage = [usage_path(repository.root, home=home)]
     stores: list[tuple[str, Path, dict[str, tuple[str, str, tuple[Any, ...]]]]] = [
-        ("corroboration", corroboration_path(repository.root, home=home), mentions),
+        ("corroboration", path, mentions) for path in corroboration
     ]
     legacy = corroboration_legacy_path(repository.root)
     if legacy.is_file() or legacy.is_symlink():
         stores.append(("corroboration_legacy", legacy, mentions))
-    stores.append(
-        (
-            "usage",
-            usage_path(repository.root, home=home),
-            {"used": ("used", "memory_id = ?", (memory_id,))},
-        )
-    )
+    stores.extend(("usage", path, used) for path in usage)
     for store, path, queries in stores:
+        located = derived.probe(path) if enabled else derived.PROBE_MISSING
+        if derived.inaccessible(located):
+            checks.append(_unverified(store, None, located))
+            continue
         check = _count_rows(path, queries)
         check.store = store
         if check.error is None:
@@ -701,27 +753,28 @@ def projection_residue(
         checks.append(entities)
 
     if enabled:
-        default_catalog = repository.root / derived.CATALOG_DEFAULT
-        located = _located(
-            catalog_db, derived.catalog_paths(repository.root, home=home), {str(default_catalog)}
+        checks.extend(
+            _located_checks(
+                "catalog",
+                catalog_db,
+                repository.root / derived.CATALOG_DEFAULT,
+                derived.registered_scan(repository.root, "catalog", home=home),
+                lambda path: _catalog_check(path, memory_id, gone, extended=True),
+            )
         )
-        for path, origin in located or [(default_catalog, "default")]:
-            catalog = _catalog_check(path, memory_id, gone, extended=True)
-            catalog.origin = origin
-            checks.append(catalog)
         if bm25s_manifest is not None:
             bm25s = _json_check(Path(bm25s_manifest), memory_id, "bm25s", gone)
             bm25s.origin = "flag"
             checks.append(bm25s)
-        builds, unlisted = derived.bm25s_scan(repository.root, home=home)
-        if unlisted:
-            # The index directory exists but cannot be listed: fail closed.
+        survey = derived.bm25s_survey(repository.root, home=home)
+        if survey.unreadable:
+            # An index directory exists but cannot be listed: fail closed.
             checks.append(
                 StoreCheck(store="bm25s", present=True, error="unreadable", origin="default")
             )
-        elif bm25s_manifest is None and not builds:
+        elif bm25s_manifest is None and not survey.builds:
             checks.append(StoreCheck(store="bm25s", present=False, origin="default"))
-        for build in builds:
+        for build in survey.builds:
             checks.append(_bm25s_build_check(build, memory_id, gone))
         for store, manifest in (("qdrant", qdrant_manifest), ("qmd", qmd_manifest)):
             if manifest is not None:

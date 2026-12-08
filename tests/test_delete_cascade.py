@@ -1318,6 +1318,181 @@ def test_failures_are_scoped_to_the_collecting_block(tmp_path: Path, home: Path)
 # --- r3 (2026-12-08 audit I-1, I-2, M-1, M-2, M-3; rulings supplement 1-5) ----
 
 
+def _one_line_warning(stderr: str, *stores: str, forbidden: tuple[str, ...]) -> None:
+    lines = stderr.strip().splitlines()
+    assert len(lines) == 1, stderr
+    assert "Traceback" not in stderr and "memfw forget residue" in lines[0]
+    for store in stores:
+        assert store in lines[0], stderr
+    for text in forbidden:
+        assert text not in stderr
+
+
+def _registered_outside(tmp_path: Path, repository: Repository) -> tuple[Path, Path]:
+    related_dir = tmp_path / "outside-related"
+    catalog_dir = tmp_path / "outside-catalog"
+    related_dir.mkdir()
+    catalog_dir.mkdir()
+    related = related_dir / "rel.sqlite"
+    catalog = catalog_dir / "cat.sqlite3"
+    root = str(repository.root)
+    result = runner.invoke(app, ["memory-related-build", "-r", root, "--related-db", str(related)])
+    assert result.exit_code == 0, result.output
+    result = runner.invoke(app, ["catalog", "build", "--root", root, "--db", str(catalog)])
+    assert result.exit_code == 0, result.output
+    assert cascade.registered_stores(repository.root, "related") == [related]
+    assert cascade.registered_stores(repository.root, "catalog") == [catalog]
+    return related, catalog
+
+
+def test_registered_store_in_an_unsearchable_directory_is_unverified(
+    tmp_path: Path, home: Path
+) -> None:
+    """I-1: chmod 0 on the registered stores' directories fails closed, alike on 3.14 and 3.11."""
+
+    repository = _vault(tmp_path)
+    related, catalog = _registered_outside(tmp_path, repository)
+    root = str(repository.root)
+    for directory in (related.parent, catalog.parent):
+        directory.chmod(0)
+    try:
+        deleted = _memfw_cli(home, "delete", TARGET, "-r", root, "--apply")
+        residue = _memfw_cli(home, "forget", "residue", TARGET, "-r", root)
+    finally:
+        for directory in (related.parent, catalog.parent):
+            directory.chmod(0o700)
+
+    assert deleted.returncode == 0, deleted.stderr[-2000:]
+    _one_line_warning(
+        deleted.stderr, "related", "catalog", forbidden=(str(tmp_path), str(home), root)
+    )
+    assert residue.returncode == 1, residue.stderr[-2000:]
+    assert residue.stderr == ""
+    report = json.loads(residue.stdout)
+    assert report["clean"] is False
+    assert {"related", "catalog"} <= set(report["residue"])
+    for store in ("related", "catalog"):
+        unverified = [c for c in _checks(report, store) if c.get("error") == "unverified"]
+        assert unverified == [
+            {
+                "store": store,
+                "present": True,
+                "rows": {},
+                "residue": True,
+                "retained": False,
+                "origin": "registered",
+                "error": "unverified",
+                "reason": "permission_denied",
+                "remedy": residue_remedy(store),
+            }
+        ]
+    assert str(tmp_path) not in residue.stdout
+    # Access restored: the rows are still there (the delete could not reach them).
+    assert _count(related, "SELECT COUNT(*) FROM related_items WHERE id = ?", (TARGET,)) == 1
+    again = projection_residue(repository.root, TARGET, home=home)
+    assert {"related", "catalog"} <= set(again["residue"])
+    assert all(c.get("error") is None for c in again["checks"] if c["store"] == "related")
+
+
+def residue_remedy(store: str) -> str:
+    from memfw.curation.residue import REMEDIES
+
+    return REMEDIES[store]
+
+
+def test_registered_store_that_is_simply_gone_is_clean(tmp_path: Path, home: Path) -> None:
+    """I-1 control: ENOENT stays "no file" (placeholder, no error)."""
+
+    repository = _vault(tmp_path)
+    related, catalog = _registered_outside(tmp_path, repository)
+    related.unlink()
+    catalog.unlink()
+    with cascade.collect_failures() as failed:
+        repository.delete(TARGET)
+    assert failed == set()
+    report = projection_residue(repository.root, TARGET, home=home)
+    for store in ("related", "catalog"):
+        (check,) = _checks(report, store)
+        assert check["present"] is False and "error" not in check and check["residue"] is False
+    assert report["clean"] is True, report
+
+
+def test_probe_maps_errors_to_fixed_reason_codes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """I-1: EACCES/EPERM -> permission_denied, any other OSError (EIO) -> os_error."""
+
+    import errno
+
+    present = tmp_path / "store.sqlite"
+    present.write_bytes(b"")
+    assert cascade.probe(present) == cascade.PROBE_FILE
+    assert cascade.probe(tmp_path / "nope" / "x") == cascade.PROBE_MISSING
+    assert cascade.probe(tmp_path) == cascade.PROBE_OTHER
+    real_lstat = os.lstat
+
+    def failing(code: int) -> object:
+        def lstat(path: object, *args: object, **kwargs: object) -> os.stat_result:
+            if str(path) == str(present):
+                raise OSError(code, os.strerror(code))
+            return real_lstat(path, *args, **kwargs)  # type: ignore[arg-type]
+
+        return lstat
+
+    for code, reason in (
+        (errno.EACCES, "permission_denied"),
+        (errno.EPERM, "permission_denied"),
+        (errno.EIO, "os_error"),
+        (errno.ESTALE, "os_error"),
+    ):
+        monkeypatch.setattr(cascade.os, "lstat", failing(code))
+        assert cascade.probe(present) == reason
+        assert cascade.inaccessible(reason)
+    assert set(cascade.REASONS) == {"permission_denied", "os_error", "parse_error"}
+
+
+@pytest.mark.parametrize(
+    ("variant", "reason"),
+    [("mode0", "permission_denied"), ("notjson", "parse_error"), ("array", "parse_error"),
+     ("directory", "os_error")],
+)
+def test_unusable_registry_fails_closed(
+    tmp_path: Path, home: Path, variant: str, reason: str
+) -> None:
+    """Supplement 4: a registry that cannot be read or parsed is not "no registry"."""
+
+    repository = _vault(tmp_path)
+    related, catalog = _registered_outside(tmp_path, repository)
+    registry = cascade.registry_path(repository.root)
+    if variant == "mode0":
+        registry.chmod(0)
+    elif variant == "notjson":
+        registry.write_text("{not json")
+    elif variant == "array":
+        registry.write_text("[]")
+    else:
+        registry.unlink()
+        registry.mkdir()
+    root = str(repository.root)
+    try:
+        deleted = _memfw_cli(home, "delete", TARGET, "-r", root, "--apply")
+        residue = _memfw_cli(home, "forget", "residue", TARGET, "-r", root)
+    finally:
+        if variant == "mode0":
+            registry.chmod(0o600)
+
+    assert deleted.returncode == 0, deleted.stderr[-2000:]
+    _one_line_warning(deleted.stderr, "related", "catalog", forbidden=(str(tmp_path), root))
+    assert residue.returncode == 1 and residue.stderr == "", residue.stderr[-2000:]
+    report = json.loads(residue.stdout)
+    assert report["clean"] is False and {"related", "catalog"} <= set(report["residue"])
+    for store in ("related", "catalog"):
+        unverified = [c for c in _checks(report, store) if c.get("error") == "unverified"]
+        assert [(c["origin"], c["reason"], c["residue"]) for c in unverified] == [
+            ("registered", reason, True)
+        ]
+
+
 def _staged_with(
     repository: Repository, title: str, top: object, nested: object
 ) -> Path:

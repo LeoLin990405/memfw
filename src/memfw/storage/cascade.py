@@ -44,6 +44,9 @@ commands record the file they wrote in a small registry outside the vault,
 ``<cache root>/derived/<vault key>.json`` (:func:`register_derived_store`).
 The cascade and ``memfw forget residue`` handle the default locations plus
 every registered path that is still a regular file with the expected tables.
+A location that cannot be inspected (an error other than ``ENOENT``) and a
+registry that cannot be read or parsed fail the step (:func:`probe`;
+``forget residue`` reports ``unverified`` with a fixed reason).
 
 The vault switch ``delete: {cascade_derived: false}`` turns all of this off
 (only the boolean ``false`` does; a missing, malformed or unreadable setting
@@ -319,34 +322,118 @@ def ref_pattern(memory_id: str) -> re.Pattern[str]:
 # --- registry -----------------------------------------------------------------
 
 
+def vault_keys(root: Path | str) -> list[str]:
+    """The vault keys a derived store of this vault may sit under."""
+
+    return [local_data.vault_key(root)]
+
+
+#: :func:`probe` results. The two error results are also the ``reason`` codes
+#: ``forget residue`` reports with ``error: "unverified"``.
+PROBE_FILE: Final = "file"
+PROBE_MISSING: Final = "missing"
+PROBE_OTHER: Final = "other"
+REASON_PERMISSION_DENIED: Final = "permission_denied"
+REASON_OS_ERROR: Final = "os_error"
+REASON_PARSE_ERROR: Final = "parse_error"
+#: Every ``reason`` code (fixed).
+REASONS: Final = (REASON_PERMISSION_DENIED, REASON_OS_ERROR, REASON_PARSE_ERROR)
+_INACCESSIBLE: Final = frozenset({REASON_PERMISSION_DENIED, REASON_OS_ERROR})
+
+
+def os_reason(error: BaseException) -> str:
+    """``permission_denied`` for a permission error (EACCES, EPERM), else ``os_error``."""
+
+    return REASON_PERMISSION_DENIED if isinstance(error, PermissionError) else REASON_OS_ERROR
+
+
+def probe(path: Path | str) -> str:
+    """What is at ``path`` (not following a final symlink), without raising.
+
+    ``file``, ``other`` (a symlink, a directory, ...), ``missing`` (only
+    ``ENOENT``/``ENOTDIR``: nothing there), or, for any other error (a
+    directory on the way that cannot be searched, ``EIO``, a stale mount),
+    ``permission_denied`` / ``os_error`` (:func:`inaccessible`): the
+    location exists or may exist but cannot be inspected, so it cannot be
+    told clean. The same on every Python version (``Path.exists`` swallows
+    ``EACCES`` on 3.14 and raises it on 3.11).
+    """
+
+    try:
+        info = os.lstat(path)
+    except (FileNotFoundError, NotADirectoryError):
+        return PROBE_MISSING
+    except OSError as exc:
+        return os_reason(exc)
+    except ValueError:
+        return REASON_OS_ERROR
+    return PROBE_FILE if stat.S_ISREG(info.st_mode) else PROBE_OTHER
+
+
+def inaccessible(state: str) -> bool:
+    """True for a :func:`probe` result that is an error (``permission_denied``, ``os_error``)."""
+
+    return state in _INACCESSIBLE
+
+
 def registry_path(root: Path | str, *, home: Path | None = None) -> Path:
     """``<cache root>/derived/<vault key>.json`` (outside the vault), checked for writing.
 
-    The cache-root checks open the directories; readers use :func:`_registry_read_path`,
-    which only computes the path, so a delete in a vault that never registered
-    anything touches nothing under the home directory beyond ``stat``.
+    The cache-root checks open the directories; readers use
+    :func:`_registry_read_paths`, which only compute paths, so a delete in a
+    vault that never registered anything touches nothing under the home
+    directory beyond ``stat``.
     """
 
     base = local_data.cache_root(home=home, vault_root=Path(root))
-    return base / REGISTRY_KIND / f"{local_data.vault_key(root)}.json"
+    return base / REGISTRY_KIND / f"{vault_keys(root)[0]}.json"
 
 
-def _registry_read_path(root: Path | str, *, home: Path | None = None) -> Path:
+def _registry_read_paths(root: Path | str, *, home: Path | None = None) -> list[Path]:
     base = local_data.cache_root(home=home)
-    return base / REGISTRY_KIND / f"{local_data.vault_key(root)}.json"
+    return [base / REGISTRY_KIND / f"{key}.json" for key in vault_keys(root)]
 
 
-def _read_registry(path: Path) -> dict[str, list[str]]:
+class RegistryUnreadable(Exception):
+    """A registry file is there but cannot be read (``reason`` ``permission_denied``,
+    ``os_error``) or is not a registry (``parse_error``)."""
+
+    def __init__(self, reason: str) -> None:
+        super().__init__("derived-store registry cannot be used")
+        self.reason = reason
+
+
+def _read_registry(path: Path, *, strict: bool = False) -> dict[str, list[str]]:
+    """The registry at ``path``; {} when there is none.
+
+    With ``strict`` a file that is there but cannot be read or is not a
+    regular file (``os_error``; ``permission_denied``), or that does not
+    parse as a registry (``parse_error``), raises :class:`RegistryUnreadable`:
+    callers must not take it as empty.
+    """
+
+    state = probe(path)
+    if state == PROBE_MISSING:
+        return {}
     try:
-        if path.is_symlink() or not path.is_file():
-            return {}
-        payload = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return {}
-    if not isinstance(payload, dict) or payload.get("format") != REGISTRY_FORMAT:
-        return {}
-    stores = payload.get("stores")
-    if not isinstance(stores, dict):
+        if state != PROBE_FILE:
+            raise RegistryUnreadable(state if inaccessible(state) else REASON_OS_ERROR)
+        try:
+            raw = path.read_bytes()
+        except OSError as exc:
+            raise RegistryUnreadable(os_reason(exc)) from exc
+        try:
+            payload = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError, RecursionError) as exc:
+            raise RegistryUnreadable(REASON_PARSE_ERROR) from exc
+        if not isinstance(payload, dict) or payload.get("format") != REGISTRY_FORMAT:
+            raise RegistryUnreadable(REASON_PARSE_ERROR)
+        stores = payload.get("stores")
+        if not isinstance(stores, dict):
+            raise RegistryUnreadable(REASON_PARSE_ERROR)
+    except RegistryUnreadable:
+        if strict:
+            raise
         return {}
     out: dict[str, list[str]] = {}
     for kind in REGISTRY_KINDS:
@@ -356,24 +443,44 @@ def _read_registry(path: Path) -> dict[str, list[str]]:
     return out
 
 
+def registered_scan(
+    root: Path | str, kind: str, *, home: Path | None = None
+) -> tuple[list[Path], str | None]:
+    """``(paths, reason)``: absolute paths registered for ``kind``, and the
+    ``reason`` code when a registry file exists but could not be used (then
+    the list may be incomplete); ``None`` when every registry was read."""
+
+    try:
+        registries = _registry_read_paths(root, home=home)
+    except OSError as exc:
+        return [], os_reason(exc)
+    except ValueError:
+        return [], REASON_OS_ERROR
+    out: list[Path] = []
+    reason: str | None = None
+    for registry in registries:
+        try:
+            values = _read_registry(registry, strict=True).get(kind, [])
+        except RegistryUnreadable as exc:
+            reason = reason or exc.reason
+            continue
+        for value in values:
+            candidate = Path(value)
+            try:
+                # Only a plain absolute path with no symlink anywhere along it.
+                if not candidate.is_absolute() or candidate.resolve(strict=False) != candidate:
+                    continue
+            except (OSError, RuntimeError):
+                continue
+            if candidate not in out:
+                out.append(candidate)
+    return out, reason
+
+
 def registered_stores(root: Path | str, kind: str, *, home: Path | None = None) -> list[Path]:
     """Absolute paths registered for ``kind`` (``related`` or ``catalog``); [] when none."""
 
-    try:
-        path = _registry_read_path(root, home=home)
-    except (OSError, ValueError):
-        return []
-    out: list[Path] = []
-    for value in _read_registry(path).get(kind, []):
-        candidate = Path(value)
-        try:
-            # Only a plain absolute path with no symlink anywhere along it.
-            if not candidate.is_absolute() or candidate.resolve(strict=False) != candidate:
-                continue
-        except (OSError, RuntimeError):
-            continue
-        out.append(candidate)
-    return out
+    return registered_scan(root, kind, home=home)[0]
 
 
 def register_derived_store(
@@ -430,16 +537,27 @@ def register_derived_store(
 # --- locations ----------------------------------------------------------------
 
 
-def _unique(paths: list[Path]) -> list[Path]:
-    """``paths`` without repeats of the same file (compared by real path)."""
+def _identity(path: Path) -> object:
+    """Same-file key: ``(st_dev, st_ino)`` when it can be read, else the canonical path."""
 
-    seen: set[str] = set()
+    try:
+        info = os.stat(path)
+    except (OSError, ValueError):
+        try:
+            return str(Path(path).resolve(strict=False))
+        except (OSError, ValueError, RuntimeError):
+            return str(path.absolute())
+    return (info.st_dev, info.st_ino)
+
+
+def _unique(paths: list[Path]) -> list[Path]:
+    """``paths`` without repeats of the same file (by device and inode: a path
+    spelled in another letter case on a case-insensitive volume is the same file)."""
+
+    seen: set[object] = set()
     out: list[Path] = []
     for path in paths:
-        try:
-            key = os.path.realpath(path)
-        except (OSError, ValueError):
-            key = str(path.absolute())
+        key = _identity(path)
         if key not in seen:
             seen.add(key)
             out.append(path)
@@ -458,63 +576,89 @@ def catalog_paths(root: Path | str, *, home: Path | None = None) -> list[Path]:
     return [Path(root) / CATALOG_DEFAULT, *registered_stores(root, "catalog", home=home)]
 
 
-def _cascade_targets(paths: list[Path]) -> list[Path]:
-    """The regular files among ``paths``, one per real file.
+def _cascade_targets(paths: list[Path]) -> tuple[list[Path], bool]:
+    """``(files, unverified)``: the regular files among ``paths``, one per real
+    file, and whether any location could not be inspected (:func:`probe`).
 
     Symlinks are dropped *before* deduplication, so a default path that is a
     symlink to a registered file does not hide the registered (real) path.
     """
 
-    return _unique([path for path in paths if _regular_file(path)])
+    states = [(path, probe(path)) for path in paths]
+    files = _unique([path for path, state in states if state == PROBE_FILE])
+    return files, any(inaccessible(state) for _path, state in states)
 
 
 def bm25s_index_dir(root: Path | str, *, home: Path | None = None) -> Path:
-    """The bm25s adapter's default index directory for this vault."""
+    """The bm25s adapter's index directory for this vault."""
 
-    base = home if home is not None else Path.home()
-    return base / BM25S_DATA_DIR / local_data.vault_key(root)
+    return bm25s_index_dirs(root, home=home)[0]
+
+
+def bm25s_index_dirs(root: Path | str, *, home: Path | None = None) -> list[Path]:
+    """Every bm25s index directory this vault's builds may sit in (:func:`vault_keys`)."""
+
+    base = (home if home is not None else Path.home()) / BM25S_DATA_DIR
+    return [base / key for key in vault_keys(root)]
+
+
+@dataclass(frozen=True)
+class Bm25sSurvey:
+    """What the vault's bm25s index directories hold.
+
+    ``builds``: ``idx-*`` directories; ``unreadable``: an index directory
+    exists but could not be inspected or listed.
+    """
+
+    builds: list[Path]
+    unreadable: bool
+
+
+def bm25s_survey(root: Path | str, *, home: Path | None = None) -> Bm25sSurvey:
+    """Survey every index directory of :func:`bm25s_index_dirs` (symlinks are not followed)."""
+
+    builds: list[Path] = []
+    unreadable = False
+    for directory in bm25s_index_dirs(root, home=home):
+        try:
+            info = os.lstat(directory)
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        except OSError:
+            unreadable = True
+            continue
+        if not stat.S_ISDIR(info.st_mode):
+            continue
+        try:
+            with os.scandir(directory) as entries:
+                for entry in entries:
+                    if entry.name.startswith("idx-") and entry.is_dir(follow_symlinks=False):
+                        builds.append(Path(entry.path))
+        except OSError:
+            unreadable = True
+    return Bm25sSurvey(sorted(builds), unreadable)
 
 
 def bm25s_scan(root: Path | str, *, home: Path | None = None) -> tuple[list[Path], bool]:
-    """``(builds, unreadable)`` for this vault's default bm25s index directory.
+    """``(builds, unreadable)`` of :func:`bm25s_survey`.
 
-    ``builds`` are the ``idx-*`` build directories (not symlinks). A missing
-    directory (or a symlink in its place, which is not followed) is
+    A missing directory (or a symlink in its place, which is not followed) is
     ``([], False)``; one that exists but cannot be inspected or listed is
     ``(builds listed so far, True)``: it cannot be told clean.
     """
 
-    directory = bm25s_index_dir(root, home=home)
-    try:
-        info = os.lstat(directory)
-    except (FileNotFoundError, NotADirectoryError):
-        return [], False
-    except OSError:
-        return [], True
-    if not stat.S_ISDIR(info.st_mode):
-        return [], False
-    builds: list[Path] = []
-    try:
-        with os.scandir(directory) as entries:
-            for entry in entries:
-                if entry.name.startswith("idx-") and entry.is_dir(follow_symlinks=False):
-                    builds.append(Path(entry.path))
-    except OSError:
-        return sorted(builds), True
-    return sorted(builds), False
+    survey = bm25s_survey(root, home=home)
+    return survey.builds, survey.unreadable
 
 
 def bm25s_builds(root: Path | str, *, home: Path | None = None) -> list[Path]:
-    """Every ``idx-*`` build directory (not a symlink) of this vault's default index."""
+    """Every ``idx-*`` build directory (not a symlink) of this vault's index directories."""
 
     return bm25s_scan(root, home=home)[0]
 
 
 def _regular_file(path: Path) -> bool:
-    try:
-        return stat.S_ISREG(os.lstat(path).st_mode)
-    except OSError:
-        return False
+    return probe(path) == PROBE_FILE
 
 
 def candidate_files(root: Path | str) -> Iterator[Path]:
@@ -772,13 +916,34 @@ def _purge_column(path: Path, table: str, memory_id: str) -> int:
     return int(removed)
 
 
-def _purge_projection(vault: Path, kind: str, table: str, memory_id: str, home: Path | None) -> int:
-    """Delete ``memory_id`` rows from the vault's ``kind`` projection (corroboration, usage)."""
+def projection_paths(vault: Path | str, kind: str, home: Path | None = None) -> list[Path]:
+    """The plain paths the vault's ``kind`` projection may have, one per :func:`vault_keys` key."""
 
-    plain = local_data.cache_root(home=home) / kind / f"{local_data.vault_key(vault)}.sqlite3"
-    if not _regular_file(plain):
-        return 0
-    return _purge_column(local_data.projection_file(vault, kind, home=home), table, memory_id)
+    base = local_data.cache_root(home=home) / kind
+    return [base / f"{key}.sqlite3" for key in vault_keys(vault)]
+
+
+def _purge_projection(vault: Path, kind: str, table: str, memory_id: str, home: Path | None) -> int:
+    """Delete ``memory_id`` rows from the vault's ``kind`` projections (corroboration, usage).
+
+    The current path is checked through ``local_data.projection_file`` (it
+    refuses a path inside the vault); a legacy-key file sits next to it.
+    Raises ``OSError`` (after purging what it could) when a projection
+    location cannot be inspected.
+    """
+
+    removed = 0
+    unverified = False
+    for plain in projection_paths(vault, kind, home):
+        state = probe(plain)
+        if inaccessible(state):
+            unverified = True
+        elif state == PROBE_FILE:
+            current = local_data.projection_file(vault, kind, home=home)
+            removed += _purge_column(current.with_name(plain.name), table, memory_id)
+    if unverified:
+        raise OSError("a projection location cannot be inspected")
+    return removed
 
 
 def bm25s_build_lists(build: Path, memory_id: str) -> bool | None:
@@ -799,19 +964,19 @@ def bm25s_build_lists(build: Path, memory_id: str) -> bool | None:
 def purge_bm25s(root: Path | str, memory_id: str, *, home: Path | None = None) -> int:
     """Remove every build that lists ``memory_id`` (or cannot be read); builds removed.
 
-    Raises ``OSError`` (after removing what it could) when the index directory
+    Raises ``OSError`` (after removing what it could) when an index directory
     exists but cannot be listed: the step must not pass as clean.
     """
 
-    builds, unreadable = bm25s_scan(root, home=home)
+    survey = bm25s_survey(root, home=home)
     removed = 0
-    for build in builds:
+    for build in survey.builds:
         if bm25s_build_lists(build, memory_id) is False:
             continue
         shutil.rmtree(build)
         removed += 1
-    if unreadable:
-        raise OSError("the bm25s index directory cannot be listed")
+    if survey.unreadable:
+        raise OSError("a bm25s index directory cannot be listed")
     return removed
 
 
@@ -1135,6 +1300,10 @@ def _step(report: CascadeReport, name: str, action: Callable[[], int]) -> None:
         _LOG.debug("delete cascade step %s failed", name)
 
 
+def _unverified() -> int:
+    raise OSError("a derived store location cannot be inspected")
+
+
 def cascade_delete(
     root: Path | str,
     memory_id: str,
@@ -1153,10 +1322,16 @@ def cascade_delete(
     if not enabled:
         return report
     vault = Path(root)
-    for path in _cascade_targets(related_paths(vault, home=home)):
-        _step(report, "related", partial(purge_related, path, memory_id))
-    for path in _cascade_targets(catalog_paths(vault, home=home)):
-        _step(report, "catalog", partial(purge_catalog, path, memory_id))
+    for kind, purge in (("related", purge_related), ("catalog", purge_catalog)):
+        registered, registry_reason = registered_scan(vault, kind, home=home)
+        default = vault / (RELATED_DEFAULT if kind == "related" else CATALOG_DEFAULT)
+        files, unverified = _cascade_targets([default, *registered])
+        for path in files:
+            _step(report, kind, partial(purge, path, memory_id))
+        if registry_reason is not None or unverified:
+            # A registry or a store location that cannot be read: the step
+            # cannot be told complete (residue reports it ``unverified``).
+            _step(report, kind, _unverified)
     _step(report, "bm25s", partial(purge_bm25s, vault, memory_id, home=home))
     for kind, table in (("corroboration", "mentions"), ("usage", "used")):
         _step(report, kind, partial(_purge_projection, vault, kind, table, memory_id, home))
@@ -1182,7 +1357,25 @@ __all__ = [
     "CandidateUnreadable",
     "CascadeReport",
     "StepIncomplete",
+    "PROBE_FILE",
+    "PROBE_MISSING",
+    "PROBE_OTHER",
+    "REASONS",
+    "REASON_OS_ERROR",
+    "REASON_PARSE_ERROR",
+    "REASON_PERMISSION_DENIED",
+    "Bm25sSurvey",
+    "RegistryUnreadable",
     "bm25s_build_lists",
+    "bm25s_index_dirs",
+    "bm25s_survey",
+    "inaccessible",
+    "marked_for",
+    "os_reason",
+    "probe",
+    "projection_paths",
+    "registered_scan",
+    "vault_keys",
     "bm25s_builds",
     "bm25s_scan",
     "check_bounded",
@@ -1203,7 +1396,6 @@ __all__ = [
     "cascade_enabled_for_root",
     "catalog_paths",
     "mark_candidates",
-    "marked_for",
     "note_failure",
     "purge_bm25s",
     "purge_catalog",
