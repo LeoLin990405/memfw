@@ -5031,24 +5031,29 @@ class FleetCompatEngine:
                     0.0,
                 ))
             outcome = kernel.search(query, boundary)
-            # Record the boundary before the progress prefilter. A timeout
-            # while that loop reads candidates is still this request's memory
-            # timeout, and the on-mode shadow line has to keep the degraded row.
+            # Record the boundary before the progress prefilter. File reads
+            # run on the memory source worker below, so a blocked read still
+            # ends as this request's memory timeout and the on-mode shadow
+            # line keeps this boundary's degraded row.
             shadow_boundary = boundary
             # The progress kernel keeps five events on the memory-scoped page.
-            # With or without since, fetch the 50-candidate budget first.
+            # With or without since, choose the 50-candidate budget here.
             # Events this caller cannot see are dropped before the middle page
             # (``boundary.limit``). A since bound also drops older events there.
             # The live projection checks the same predicate, and the timestamp,
             # again on the parse this loop returns. More than 50 invisible
             # events can still hide a later visible one.
-            progress_events_source: Sequence[Any] = outcome.events
-            progress_event_lives: dict[str, _LiveMemory] = {}
+            progress_candidates: Sequence[Any] = ()
             if intent == PROGRESS_INTENT:
                 wide_events = kernel.search(
                     query,
                     replace(boundary, scope="events", intent=None, limit=50),
                 )
+                # ``scope="events"`` places that budget on ``hits``. An empty
+                # budget must not erase events the memory-scoped progress
+                # round already returned; those rows are filtered on the
+                # worker under the same deadline.
+                progress_candidates = wide_events.hits or outcome.events
 
                 def _visible_progress_event(live: _LiveMemory) -> bool:
                     return _progress_event_visible(
@@ -5060,16 +5065,6 @@ class FleetCompatEngine:
                         lifecycle=lifecycle,
                         now=now,
                     )
-
-                progress_events_source, progress_event_lives = _events_since_before_page(
-                    wide_events.hits,
-                    root=resolved_root,
-                    since=since_dt,
-                    legacy_privacy=legacy_privacy,
-                    page=boundary.limit,
-                    deadline=memory_deadline,
-                    visible=_visible_progress_event,
-                )
             scope_rows.extend(row for row in outcome.scope if row.source != "events")
             cand_hits = list(outcome.hits)
             admission_rejections = dict(outcome._admission_rejections)
@@ -5149,6 +5144,17 @@ class FleetCompatEngine:
                     )
 
                 if intent == PROGRESS_INTENT:
+                    if time.monotonic() >= memory_deadline:
+                        raise TimeoutError
+                    progress_events_source, progress_event_lives = _events_since_before_page(
+                        progress_candidates,
+                        root=resolved_root,
+                        since=since_dt,
+                        legacy_privacy=legacy_privacy,
+                        page=boundary.limit,
+                        deadline=memory_deadline,
+                        visible=_visible_progress_event,
+                    )
                     seen_prog_ev: set[str] = set()
                     for ev in progress_events_source:
                         if time.monotonic() >= memory_deadline:
