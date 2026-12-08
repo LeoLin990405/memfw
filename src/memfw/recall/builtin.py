@@ -665,6 +665,13 @@ def _indexed_question_ids(
     return [str(row[0]) for row in rows]
 
 
+def _raise_if_pending(repository: Repository, enabled: bool) -> None:
+    """After a failed read: raise when ``enabled`` and a write transaction is pending."""
+
+    if enabled and repository.pending_path.exists():
+        raise IntegrityError("pending transaction")
+
+
 def _check_deadline(deadline: float | None) -> None:
     if deadline is not None and time.monotonic() >= deadline:
         raise TimeoutError
@@ -722,7 +729,7 @@ def open_questions(
     deadline: float | None = None,
     select: Callable[[MemoryDocument], bool] | None = None,
     prefilter: Callable[[bytes], bool] | None = None,
-    raise_integrity: bool = False,
+    raise_pending: bool = False,
 ) -> list[MemoryDocument]:
     """The unresolved open questions ``policy`` lets this caller see, by id.
 
@@ -743,9 +750,9 @@ def open_questions(
     scan. ``select`` drops a parsed question before the policy runs.
     ``prefilter`` sees the raw file bytes first and skips the parse when it
     returns false; it must only reject files ``select`` would reject.
-    ``raise_integrity`` lets an ``IntegrityError`` from the read (a pending
-    transaction, or a file that does not parse) propagate instead of skipping
-    the file.
+    ``raise_pending`` raises ``IntegrityError`` when a read is refused
+    because the vault has a pending transaction (another process is writing),
+    instead of skipping the file; any other unreadable file is still skipped.
     """
 
     _check_deadline(deadline)
@@ -768,11 +775,8 @@ def open_questions(
                 continue
         try:
             document = repository.get(memory_id)
-        except IntegrityError:
-            if raise_integrity:
-                raise
-            continue
         except (MemfwError, OSError, UnicodeDecodeError, ValueError):
+            _raise_if_pending(repository, raise_pending)
             continue
         if document.open_question is None:
             continue
@@ -794,7 +798,7 @@ def open_question_index(
     deadline: float | None = None,
     select: Callable[[MemoryDocument], bool] | None = None,
     prefilter: Callable[[bytes], bool] | None = None,
-    raise_integrity: bool = False,
+    raise_pending: bool = False,
 ) -> OpenQuestionIndex:
     """The open questions ``policy`` lets this caller see, keyed for labelling.
 
@@ -802,12 +806,12 @@ def open_question_index(
     tenant, or one the policy drops, contributes nothing and its id can never
     appear in a label. ``keep`` (the caller's privacy clearance, MM0) drops
     more: a question it refuses gives neither its id nor ``conflicted``.
-    ``raise_integrity`` is passed to :func:`open_questions`.
+    ``raise_pending`` is passed to :func:`open_questions`.
     """
 
     questions = open_questions(
         repository, policy, now=now, lifecycle=lifecycle, deadline=deadline, select=select,
-        prefilter=prefilter, raise_integrity=raise_integrity,
+        prefilter=prefilter, raise_pending=raise_pending,
     )
     kept: list[tuple[str, list[str], list[str]]] = []
     for document in questions:
@@ -831,7 +835,7 @@ def open_question_labels_for(
     lifecycle: Lifecycle | None = None,
     deadline: float | None = None,
     relevant_only: bool = False,
-    raise_integrity: bool = False,
+    raise_pending: bool = False,
 ) -> dict[str, tuple[str, ...]]:
     """Open-question labels for each hit id that has any (others are absent).
 
@@ -848,10 +852,10 @@ def open_question_labels_for(
     ``conflicts`` before ``policy`` and ``keep`` run: the labels are the same,
     with less work when most questions concern other hits.
 
-    ``raise_integrity`` lets an ``IntegrityError`` from reading a hit or a
-    question (for example a pending transaction from a concurrent write)
-    propagate instead of skipping that file, so a caller can report the step
-    as failed rather than return fewer labels. The default skips, as before.
+    ``raise_pending`` raises ``IntegrityError`` when reading a hit or a
+    question fails while the vault has a pending transaction (a concurrent
+    write), instead of skipping that file, so a caller can report the step as
+    failed rather than return fewer labels. The default skips, as before.
     """
 
     if not memory_ids:
@@ -865,11 +869,8 @@ def open_question_labels_for(
                 continue
             try:
                 document = repository.get(memory_id)
-            except IntegrityError:
-                if raise_integrity:
-                    raise
-                continue
             except (MemfwError, OSError, UnicodeDecodeError, ValueError):
+                _raise_if_pending(repository, raise_pending)
                 continue
             if document.tenant != policy.tenant:
                 continue
@@ -898,20 +899,33 @@ def open_question_labels_for(
         # A value with whitespace may be folded: then every question is parsed.
         # A value with an apostrophe may be single-quoted with it doubled
         # (``'#concept:O''Brien'``): then every question is parsed too.
-        # A file with a backslash may hold an escaped value: it is parsed too.
+        # A file with a backslash may hold an escaped value, and one with a YAML
+        # tag (``!!binary``, ``!<...>``) an encoded one: both are parsed too.
+        # A needle UTF-8 cannot encode (a lone surrogate) turns the filter off.
+        encoded: tuple[bytes, ...] | None = None
         if all(
             "'" not in needle and not any(ch.isspace() for ch in needle)
             for needle in needles
         ):
-            encoded = tuple(needle.encode("utf-8") for needle in needles)
+            try:
+                encoded = tuple(needle.encode("utf-8") for needle in needles)
+            except UnicodeEncodeError:
+                encoded = None
+        if encoded is not None:
+            needles_utf8 = encoded
 
             def prefilter(raw: bytes) -> bool:
-                return b"\\" in raw or any(needle in raw for needle in encoded)
+                return (
+                    b"\\" in raw
+                    or b"!!" in raw
+                    or b"!<" in raw
+                    or any(needle in raw for needle in needles_utf8)
+                )
 
     index = open_question_index(
         repository, policy, now=now, keep=keep, lifecycle=lifecycle,
         deadline=deadline, select=select, prefilter=prefilter,
-        raise_integrity=raise_integrity,
+        raise_pending=raise_pending,
     )
     if not index:
         return {}

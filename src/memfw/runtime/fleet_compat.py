@@ -5421,7 +5421,7 @@ class FleetCompatEngine:
                     # A read refused mid-write (pending transaction) fails the
                     # step as ``source_error:memory_labels`` instead of
                     # silently dropping that file's labels.
-                    raise_integrity=True,
+                    raise_pending=True,
                 ),
                 deadline=labels_deadline,
             )

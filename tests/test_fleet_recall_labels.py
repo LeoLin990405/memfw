@@ -890,7 +890,9 @@ def test_pending_transaction_reports_label_error_and_keeps_rows(
     assert _labels(healed)["m-a"] == [OPEN, CONFLICTED]
 
 
-def test_raise_integrity_is_opt_in(tmp_path: Path) -> None:
+def test_raise_pending_is_opt_in(tmp_path: Path) -> None:
+    from memfw.core.errors import IntegrityError
+
     repository = _indexed(_vault(tmp_path))
     (repository.root / ".pending.json").write_text("{}", encoding="utf-8")
     policy = FilterPolicy(tenant="")
@@ -898,11 +900,75 @@ def test_raise_integrity_is_opt_in(tmp_path: Path) -> None:
     assert open_question_labels_for(repository, ["m-a"], policy, now=now) == {}
     assert open_question_labels_for(repository, ["m-a"], policy, now=now,
                                     relevant_only=True) == {}
-    from memfw.core.errors import IntegrityError
-
     with pytest.raises(IntegrityError):
         open_question_labels_for(repository, ["m-a"], policy, now=now,
-                                 relevant_only=True, raise_integrity=True)
+                                 relevant_only=True, raise_pending=True)
+
+
+def test_unparsable_file_is_skipped_not_raised_without_pending(tmp_path: Path) -> None:
+    """Only a pending write fails the Fleet step; a broken file is skipped as natively."""
+
+    repository = _indexed(_vault(tmp_path))
+    (repository.root / "memories" / "z-other.md").write_text(
+        "---\nid: z-other\ntenant: other\nbogus: [\n---\n\n"
+        "notes on open-question handling for concept:zorbix-port\n",
+        encoding="utf-8",
+    )
+    repository.index_path.unlink()  # the fallback scan lists the broken file too
+    policy = FilterPolicy(tenant="")
+    now = datetime.now(UTC)
+    native = open_question_labels_for(repository, ["m-a", "m-run"], policy, now=now)
+    assert native == {"m-a": (OPEN, CONFLICTED), "m-run": (OPEN,)}
+    fleet = open_question_labels_for(
+        repository, ["m-a", "m-run"], policy, now=now, relevant_only=True,
+        raise_pending=True, deadline=time.monotonic() + 30,
+    )
+    assert fleet == native
+
+
+def test_tagged_yaml_question_file_is_still_parsed(tmp_path: Path) -> None:
+    import base64
+
+    repository = Repository(tmp_path / "vault")
+    repository.init()
+    repository.add("Quorbel hit", "the quorbel memory", memory_id="m-hit",
+                   about=["concept:flow"], privacy="public")
+    repository.add(
+        "Unrelated item", "plain words only", memory_id="q-bin", about=["concept:flow"],
+        privacy="public", memory_type=OPEN_QUESTION_TYPE,
+        open_question={"question": "unknown", "conflicts": []},
+    )
+    path = repository.root / "memories" / "q-bin.md"
+    text = path.read_text(encoding="utf-8")
+    encoded = base64.b64encode(b"concept:flow").decode("ascii")
+    assert "- concept:flow\n" in text
+    path.write_text(text.replace("- concept:flow\n", f"- !!binary {encoded}\n"),
+                    encoding="utf-8")
+    _indexed(repository)
+    policy = FilterPolicy(tenant="")
+    now = datetime.now(UTC)
+    full = open_question_labels_for(repository, ["m-hit"], policy, now=now)
+    assert full == {"m-hit": ("open_question:q-bin",)}
+    assert open_question_labels_for(
+        repository, ["m-hit"], policy, now=now, relevant_only=True,
+    ) == full
+
+
+def test_lone_surrogate_concept_turns_the_prefilter_off(tmp_path: Path) -> None:
+    repository = _vault(tmp_path)
+    path = repository.root / "memories" / "m-run.md"
+    text = path.read_text(encoding="utf-8")
+    patched = text.replace(f"- {PORT}\n", f'- {PORT}\n- "x\\ud800"\n', 1)
+    assert patched != text
+    path.write_text(patched, encoding="utf-8")
+    _indexed(repository)
+    policy = FilterPolicy(tenant="")
+    now = datetime.now(UTC)
+    full = open_question_labels_for(repository, ["m-a", "m-run"], policy, now=now)
+    assert full == {"m-a": (OPEN, CONFLICTED), "m-run": (OPEN,)}
+    assert open_question_labels_for(
+        repository, ["m-a", "m-run"], policy, now=now, relevant_only=True,
+    ) == full
 
 
 def test_locked_index_wait_is_bounded_by_the_deadline(tmp_path: Path) -> None:

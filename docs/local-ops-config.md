@@ -163,9 +163,10 @@ from these keys.
   `retrieval_health` (`source_error:`, `source_timeout:` or
   `source_busy:memory_labels`), which also makes `retrieval_health.mode`
   `degraded`. A file that cannot be read because another process is in the
-  middle of a write (or that does not parse) fails the lookup as
+  middle of a write (a pending transaction) fails the lookup as
   `source_error:memory_labels` rather than dropping only its labels; native
-  `memory_search` with `labels: true` still skips such a file.
+  `memory_search` with `labels: true` still skips such a file. A file that
+  does not parse is skipped in both.
 - Check new gateway wiring with `tools/list`, `notes_search`, `notes_explore`
   and `recall` using a synthetic public note. Check the server log for
   `shadow_log_failed` and inspect the shadow file separately. Set
